@@ -254,7 +254,7 @@ function sanitizeWorkspaceTestTarget(rawTarget, workspaceDir, options = {}) {
 	if (targetCanon.loop) throw new Error("Refused test target with a symbolic link loop.");
 	const lexRel = relative(wsResolved, targetResolved).replace(/\\/g, "/").replace(/^(?:\.\/)+/, "").replace(/(?<!\/)\/+$/, "");
 	const canonRel = relative(wsCanon.path, targetCanon.path).replace(/\\/g, "/").replace(/^(?:\.\/)+/, "").replace(/(?<!\/)\/+$/, "");
-	for (const rel of [lexRel, canonRel]) if (!rel || rel === "." || rel === ".." || rel.startsWith("../") || isAbsolute(rel) || rel.includes("\0") || hasControlChars(rel) || hasForbiddenCommandChars(rel) || hasLeadingDashSegment(rel)) throw new Error("Refused unsafe or leading-dash test target.");
+	for (const rel of [lexRel, canonRel]) if (!rel || rel === "." || rel === ".." || rel.startsWith("../") || isAbsolute(rel) || rel.includes("\0") || hasControlChars(rel) || hasForbiddenCommandChars(rel) || /['"]/.test(rel) || options.forbidWhitespace && /\s/.test(rel) || hasLeadingDashSegment(rel)) throw new Error("Refused unsafe or leading-dash test target.");
 	return goEllipsis ? `./${canonRel}/...` : `./${canonRel}`;
 }
 const RUNNER_ARG_POLICIES = {
@@ -461,9 +461,18 @@ function sanitizeAllowedTestCommand(cmd, workspaceDir) {
 		if (policy.positionalKind === "filter") {
 			if (arg.includes("/") || arg.includes("\\")) throw new Error("Refused path-like filter argument.");
 			outExtra.push(assertSafeFilterToken(arg));
-		} else outExtra.push(sanitizeWorkspaceTestTarget(arg, workspaceDir, { ...policy.allowGoEllipsis ? { allowGoEllipsis: true } : {} }));
+		} else {
+			const sanitizedTarget = sanitizeWorkspaceTestTarget(arg, workspaceDir, {
+				forbidWhitespace: true,
+				...policy.allowGoEllipsis ? { allowGoEllipsis: true } : {}
+			});
+			if (/\s/.test(sanitizedTarget)) throw new Error("Refused test target with whitespace in command argument.");
+			outExtra.push(sanitizedTarget);
+		}
 	}
-	return [...baseTokens, ...outExtra].join(" ");
+	const finalTokens = [...baseTokens, ...outExtra];
+	if (finalTokens.some((tok) => /\s/.test(tok))) throw new Error("Refused serialized test runner token containing whitespace.");
+	return finalTokens.join(" ");
 }
 function summarizeGitDiffStat(diffText) {
 	let filesChanged = 0;
@@ -638,6 +647,7 @@ function createCodingCompanionPlugin(deps) {
 					};
 				}
 				case "code.run_tests": {
+					if (typeof args["command"] === "string" && hasControlChars(args["command"])) throw new Error("Refused disallowed test runner command or shell metacharacters.");
 					const sanitizedCmd = sanitizeAllowedTestCommand((typeof args["command"] === "string" && args["command"].trim() ? args["command"].trim() : "") || "npm test", deps.workspace);
 					const isGoCmd = sanitizedCmd === "go test" || sanitizedCmd.startsWith("go test ");
 					let target;
@@ -680,7 +690,12 @@ function createCodingCompanionPlugin(deps) {
 	};
 }
 async function execute(input = {}, context = {}) {
-	const args = typeof input["args"] === "object" && input["args"] !== null && !Array.isArray(input["args"]) ? input["args"] : input;
+	const hasArgsProp = Object.prototype.hasOwnProperty.call(input, "args") && input["args"] !== void 0;
+	const nestedArgs = typeof input["args"] === "object" && input["args"] !== null && !Array.isArray(input["args"]) ? input["args"] : null;
+	if (hasArgsProp && !nestedArgs) throw new Error("Refused malformed input: nested args must be a plain object.");
+	const conflictingTopKeys = Object.keys(input).filter((k) => k !== "tool" && k !== "args" && input[k] !== void 0);
+	if (nestedArgs && conflictingTopKeys.length > 0) throw new Error("Refused ambiguous arguments: cannot combine top-level tool fields with a nested args object.");
+	const args = nestedArgs ?? input;
 	const rawAction = typeof context.action === "string" && context.action.trim() && context.action !== "run" ? context.action.trim() : typeof input["tool"] === "string" && input["tool"].trim() ? input["tool"].trim() : "plugin:code.git_diff_summary";
 	const workspace = typeof context.workspaceDir === "string" && context.workspaceDir.trim() ? context.workspaceDir.trim() : process.cwd();
 	const configuredBridgeUrl = typeof context.settings?.["ideBridgeUrl"] === "string" ? context.settings["ideBridgeUrl"].trim() : "";

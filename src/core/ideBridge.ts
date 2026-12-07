@@ -675,7 +675,7 @@ function hasLeadingDashSegment(rel: string): boolean {
 export function sanitizeWorkspaceTestTarget(
   rawTarget: string,
   workspaceDir: string,
-  options: { allowGoEllipsis?: boolean } = {},
+  options: { allowGoEllipsis?: boolean; forbidWhitespace?: boolean } = {},
 ): string {
   if (typeof rawTarget !== "string") {
     throw new Error("Refused invalid test target.");
@@ -779,6 +779,8 @@ export function sanitizeWorkspaceTestTarget(
       rel.includes("\0") ||
       hasControlChars(rel) ||
       hasForbiddenCommandChars(rel) ||
+      /['"]/.test(rel) ||
+      (options.forbidWhitespace && /\s/.test(rel)) ||
       hasLeadingDashSegment(rel)
     ) {
       throw new Error(`Refused unsafe or leading-dash test target "${trimmed.slice(0, 60)}".`);
@@ -854,11 +856,14 @@ function validateRunnerArgs(
       }
       filters.push(assertSafeFilterValue(arg, "test filter"));
     } else {
-      targets.push(
-        sanitizeWorkspaceTestTarget(arg, workspaceDir, {
-          ...(policy.allowGoEllipsis ? { allowGoEllipsis: true } : {}),
-        }),
-      );
+      const sanitizedTarget = sanitizeWorkspaceTestTarget(arg, workspaceDir, {
+        forbidWhitespace: true,
+        ...(policy.allowGoEllipsis ? { allowGoEllipsis: true } : {}),
+      });
+      if (/\s/.test(sanitizedTarget)) {
+        throw new Error(`Refused test target with whitespace in command argument: "${arg.slice(0, 40)}".`);
+      }
+      targets.push(sanitizedTarget);
     }
   }
   return { flags, targets, filters, hasSubcommand };
@@ -1003,6 +1008,9 @@ export function resolveSafeTestInvocation(
   workspaceDir: string,
   options: { command?: string; target?: string; filter?: string },
 ): ResolvedTestInvocation | null {
+  if (typeof options.command === "string" && hasControlChars(options.command)) {
+    throw new Error("Refused disallowed test runner command with control characters.");
+  }
   const rawCommand = typeof options.command === "string" ? options.command.trim() : "";
   const isGoCommand = rawCommand === "go test" || rawCommand.startsWith("go test ");
 
@@ -1258,6 +1266,63 @@ export function isCodeRunTestsToolName(toolName: string): boolean {
   );
 }
 
+export interface ExtractedCodeRunTestsArgs {
+  command?: string;
+  target?: string;
+  filter?: string;
+  conflictError?: string;
+}
+
+/**
+ * Extracts `command`, `target`, and `filter` from `plugin:code.run_tests` tool input using the
+ * exact same unwrapping rules as `plugins/coding-companion/index.ts`, failing closed with
+ * `conflictError` whenever top-level fields are mixed with a nested `args` object (preventing
+ * approval-prompt spoofing).
+ */
+export function extractCodeRunTestsArgs(input: unknown): ExtractedCodeRunTestsArgs {
+  const rec = (typeof input === "object" && input !== null && !Array.isArray(input)
+    ? input
+    : {}) as Record<string, unknown>;
+  const hasArgsProp = Object.prototype.hasOwnProperty.call(rec, "args") && rec["args"] !== undefined;
+  const nestedArgs =
+    typeof rec["args"] === "object" && rec["args"] !== null && !Array.isArray(rec["args"])
+      ? (rec["args"] as Record<string, unknown>)
+      : null;
+
+  if (hasArgsProp && !nestedArgs) {
+    return {
+      conflictError: "Refused malformed run_tests input: nested args must be a plain object.",
+    };
+  }
+
+  const conflictingTopKeys = Object.keys(rec).filter(
+    (k) => k !== "tool" && k !== "args" && rec[k] !== undefined,
+  );
+  if (nestedArgs && conflictingTopKeys.length > 0) {
+    return {
+      conflictError:
+        "Refused ambiguous run_tests arguments: cannot combine top-level fields with a nested args object.",
+    };
+  }
+
+  const source = nestedArgs ?? rec;
+  const readRaw = (key: string): string | undefined => {
+    const val = source[key];
+    if (typeof val !== "string") return undefined;
+    if (hasControlChars(val)) return val;
+    const trimmed = val.trim();
+    return trimmed ? trimmed : undefined;
+  };
+  const command = readRaw("command");
+  const target = readRaw("target");
+  const filter = readRaw("filter");
+  return {
+    ...(command !== undefined ? { command } : {}),
+    ...(target !== undefined ? { target } : {}),
+    ...(filter !== undefined ? { filter } : {}),
+  };
+}
+
 export function describeCodeRunTestsRequest(
   input: unknown,
   workspaceDir?: string,
@@ -1268,16 +1333,21 @@ export function describeCodeRunTestsRequest(
   note: string;
   preview: IdeTestCommandPreview;
 } {
-  const rec = (typeof input === "object" && input !== null ? input : {}) as Record<string, unknown>;
-  const command = typeof rec["command"] === "string" && rec["command"].trim() ? rec["command"].trim() : undefined;
-  const target = typeof rec["target"] === "string" && rec["target"].trim() ? rec["target"].trim() : undefined;
-  const filter = typeof rec["filter"] === "string" && rec["filter"].trim() ? rec["filter"].trim() : undefined;
+  const extracted = extractCodeRunTestsArgs(input);
   const ws = workspaceDir?.trim() || process.cwd();
-  const preview = previewTestCommand(ws, {
-    ...(command ? { command } : {}),
-    ...(target ? { target } : {}),
-    ...(filter ? { filter } : {}),
-  });
+  const preview: IdeTestCommandPreview = extracted.conflictError
+    ? {
+        ok: false,
+        workspace: ws,
+        command: "(refused: ambiguous arguments)",
+        error: extracted.conflictError,
+        hostExecutionNotice: HOST_TEST_EXECUTION_NOTICE,
+      }
+    : previewTestCommand(ws, {
+        ...(extracted.command !== undefined ? { command: extracted.command } : {}),
+        ...(extracted.target !== undefined ? { target: extracted.target } : {}),
+        ...(extracted.filter !== undefined ? { filter: extracted.filter } : {}),
+      });
   const detailLines = [preview.command, `Workspace: ${preview.workspace}`];
   if (preview.argv && preview.argv.length > 0) {
     detailLines.push(`Argv: ${JSON.stringify(preview.argv)}`);
@@ -2540,10 +2610,13 @@ export class IdeBridgeServer {
     const canonWorkspace = canonicalizeWorkspaceDir(query.workspace);
     this.assertWorkspaceAllowed(canonWorkspace);
     // Validate command / target / filter upfront before dispatching anywhere
+    if (typeof query.command === "string" && hasControlChars(query.command)) {
+      throw new Error("Refused disallowed test runner command with control characters.");
+    }
     const rawCommand = typeof query.command === "string" ? query.command.trim() : "";
     const isGoCommand = rawCommand === "go test" || rawCommand.startsWith("go test ");
     const safeTarget =
-      typeof query.target === "string" && query.target.trim()
+      typeof query.target === "string" && (query.target.trim() || hasControlChars(query.target))
         ? sanitizeWorkspaceTestTarget(query.target, canonWorkspace, {
             ...(isGoCommand || (!rawCommand && existsSync(join(canonWorkspace, "go.mod")))
               ? { allowGoEllipsis: true }
@@ -2551,9 +2624,9 @@ export class IdeBridgeServer {
           })
         : undefined;
     resolveSafeTestInvocation(canonWorkspace, {
-      ...(query.command ? { command: query.command } : {}),
-      ...(safeTarget ? { target: safeTarget } : {}),
-      ...(query.filter ? { filter: query.filter } : {}),
+      ...(query.command !== undefined ? { command: query.command } : {}),
+      ...(safeTarget !== undefined ? { target: safeTarget } : {}),
+      ...(query.filter !== undefined ? { filter: query.filter } : {}),
     });
 
     const timeoutMs = Math.max(

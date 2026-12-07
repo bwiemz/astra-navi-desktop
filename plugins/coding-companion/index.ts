@@ -365,7 +365,7 @@ function isInsideRealWorkspace(targetPath: string, workspaceDir: string): boolea
 export function sanitizeWorkspaceTestTarget(
   rawTarget: string,
   workspaceDir: string,
-  options: { allowGoEllipsis?: boolean } = {},
+  options: { allowGoEllipsis?: boolean; forbidWhitespace?: boolean } = {},
 ): string {
   if (rawTarget.includes("\0") || hasControlChars(rawTarget)) {
     throw new Error("Refused test target with control characters.");
@@ -465,6 +465,8 @@ export function sanitizeWorkspaceTestTarget(
       rel.includes("\0") ||
       hasControlChars(rel) ||
       hasForbiddenCommandChars(rel) ||
+      /['"]/.test(rel) ||
+      (options.forbidWhitespace && /\s/.test(rel)) ||
       hasLeadingDashSegment(rel)
     ) {
       throw new Error("Refused unsafe or leading-dash test target.");
@@ -679,15 +681,22 @@ function sanitizeAllowedTestCommand(cmd: string, workspaceDir: string): string {
       }
       outExtra.push(assertSafeFilterToken(arg));
     } else {
-      outExtra.push(
-        sanitizeWorkspaceTestTarget(arg, workspaceDir, {
-          ...(policy.allowGoEllipsis ? { allowGoEllipsis: true } : {}),
-        }),
-      );
+      const sanitizedTarget = sanitizeWorkspaceTestTarget(arg, workspaceDir, {
+        forbidWhitespace: true,
+        ...(policy.allowGoEllipsis ? { allowGoEllipsis: true } : {}),
+      });
+      if (/\s/.test(sanitizedTarget)) {
+        throw new Error("Refused test target with whitespace in command argument.");
+      }
+      outExtra.push(sanitizedTarget);
     }
   }
 
-  return [...baseTokens, ...outExtra].join(" ");
+  const finalTokens = [...baseTokens, ...outExtra];
+  if (finalTokens.some((tok) => /\s/.test(tok))) {
+    throw new Error("Refused serialized test runner token containing whitespace.");
+  }
+  return finalTokens.join(" ");
 }
 
 export function summarizeGitDiffStat(diffText: string): {
@@ -892,6 +901,9 @@ export function createCodingCompanionPlugin(deps: CodingCompanionDeps) {
           };
         }
         case "code.run_tests": {
+          if (typeof args["command"] === "string" && hasControlChars(args["command"])) {
+            throw new Error("Refused disallowed test runner command or shell metacharacters.");
+          }
           const rawExplicitCmd =
             typeof args["command"] === "string" && args["command"].trim()
               ? args["command"].trim()
@@ -970,10 +982,24 @@ export async function execute(
   input: Record<string, unknown> = {},
   context: PluginExecuteContext = {},
 ): Promise<Record<string, unknown>> {
-  const args =
+  const hasArgsProp =
+    Object.prototype.hasOwnProperty.call(input, "args") && input["args"] !== undefined;
+  const nestedArgs =
     typeof input["args"] === "object" && input["args"] !== null && !Array.isArray(input["args"])
       ? (input["args"] as Record<string, unknown>)
-      : input;
+      : null;
+  if (hasArgsProp && !nestedArgs) {
+    throw new Error("Refused malformed input: nested args must be a plain object.");
+  }
+  const conflictingTopKeys = Object.keys(input).filter(
+    (k) => k !== "tool" && k !== "args" && input[k] !== undefined,
+  );
+  if (nestedArgs && conflictingTopKeys.length > 0) {
+    throw new Error(
+      "Refused ambiguous arguments: cannot combine top-level tool fields with a nested args object.",
+    );
+  }
+  const args = nestedArgs ?? input;
   const rawAction =
     typeof context.action === "string" && context.action.trim() && context.action !== "run"
       ? context.action.trim()

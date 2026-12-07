@@ -443,18 +443,46 @@ export function activate(context: vscode.ExtensionContext): {
       },
       onLog: (msg) => output.appendLine(`[${new Date().toISOString()}] ${msg}`),
       onRpcRequest: async (method, params) => {
+        const assertRequestedWorkspaceOpen = (
+          reqWorkspace: string,
+          actionLabel: string,
+        ): string => {
+          const openWorkspaces = getWorkspacePaths();
+          const canonReq = resolveCanonicalSync(resolve(reqWorkspace));
+          if (canonReq.loop) {
+            throw new Error("Refused workspace path with symbolic link loop.");
+          }
+          const allowedOpen = openWorkspaces.some((ws) => isInsideWorkspace(canonReq.path, ws));
+          if (!allowedOpen) {
+            throw new Error(
+              `Refused ${actionLabel} for a folder not open in this VS Code window.`,
+            );
+          }
+          return canonReq.path;
+        };
+
         switch (method) {
           case "ide/getDiagnostics": {
+            const reqWs =
+              typeof params["workspace"] === "string" ? params["workspace"].trim() : "";
+            const verifiedWs = reqWs
+              ? assertRequestedWorkspaceOpen(reqWs, "diagnostic inspection")
+              : undefined;
             const diagnostics = collectDiagnostics({
-              ...(typeof params["workspace"] === "string" ? { workspace: params["workspace"] } : {}),
+              ...(verifiedWs ? { workspace: verifiedWs } : {}),
               ...(typeof params["file"] === "string" ? { file: params["file"] } : {}),
               ...(typeof params["severity"] === "string" ? { severity: params["severity"] } : {}),
             });
             return { diagnostics };
           }
           case "ide/getCursorContext": {
+            const reqWs =
+              typeof params["workspace"] === "string" ? params["workspace"].trim() : "";
+            const verifiedWs = reqWs
+              ? assertRequestedWorkspaceOpen(reqWs, "cursor inspection")
+              : undefined;
             const cursor = await collectCursorContext({
-              ...(typeof params["workspace"] === "string" ? { workspace: params["workspace"] } : {}),
+              ...(verifiedWs ? { workspace: verifiedWs } : {}),
               ...(typeof params["includeHover"] === "boolean"
                 ? { includeHover: params["includeHover"] }
                 : {}),
@@ -471,21 +499,14 @@ export function activate(context: vscode.ExtensionContext): {
             if (!targetWorkspace) {
               throw new Error("No open VS Code workspace folder to run tests in.");
             }
-            const canonReq = resolveCanonicalSync(resolve(targetWorkspace));
-            if (canonReq.loop) {
-              throw new Error("Refused workspace path with symbolic link loop.");
-            }
-            const allowedOpen = openWorkspaces.some((ws) => isInsideWorkspace(canonReq.path, ws));
-            if (!allowedOpen) {
-              throw new Error("Refused test execution for a folder not open in this VS Code window.");
-            }
+            const verifiedWs = assertRequestedWorkspaceOpen(targetWorkspace, "test execution");
 
             runningTests = true;
             updateStatusBar(client.connectionState);
-            output.appendLine(`\n--- Running tests in ${canonReq.path} ---`);
+            output.appendLine(`\n--- Running tests in ${verifiedWs} ---`);
             try {
               const result = await executeWorkspaceTests({
-                workspace: canonReq.path,
+                workspace: verifiedWs,
                 allowedWorkspaces: openWorkspaces,
                 ...(typeof params["target"] === "string" ? { target: params["target"] } : {}),
                 ...(typeof params["filter"] === "string" ? { filter: params["filter"] } : {}),

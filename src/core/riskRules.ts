@@ -24,7 +24,12 @@ import {
   isSensitiveGitSetting,
 } from "./gitRepoSafety.ts";
 import { scanShell, type ShellWord } from "./shellWords.ts";
-import { isCodeRunTestsToolName, previewTestCommand } from "./ideBridge.ts";
+import {
+  extractCodeRunTestsArgs,
+  HOST_TEST_EXECUTION_NOTICE,
+  isCodeRunTestsToolName,
+  previewTestCommand,
+} from "./ideBridge.ts";
 import type { PolicyContext, RequestSummary } from "./permissions.ts";
 import { normalizeFileUriCandidate } from "./privacyDefaults.ts";
 import { analyzeCommandSnapshotTargets, hasShellExpansion } from "./shellSnapshotTargets.ts";
@@ -4904,21 +4909,31 @@ export function buildActionPreview(
 
   // 1b. Coding Companion host test execution (`plugin:code.run_tests`)
   if (isCodeRunTestsToolName(toolName)) {
-    const commandArg = typeof rec["command"] === "string" ? rec["command"].trim() : undefined;
-    const targetArg = typeof rec["target"] === "string" ? rec["target"].trim() : undefined;
-    const filterArg = typeof rec["filter"] === "string" ? rec["filter"].trim() : undefined;
-    const preview = previewTestCommand(context?.workspace ?? process.cwd(), {
-      ...(commandArg ? { command: commandArg } : {}),
-      ...(targetArg ? { target: targetArg } : {}),
-      ...(filterArg ? { filter: filterArg } : {}),
-    });
+    const extracted = extractCodeRunTestsArgs(input);
+    const ws = context?.workspace ?? process.cwd();
+    const preview = extracted.conflictError
+      ? {
+          ok: false,
+          workspace: ws,
+          command: "(refused: ambiguous arguments)",
+          error: extracted.conflictError,
+          hostExecutionNotice: HOST_TEST_EXECUTION_NOTICE,
+        }
+      : previewTestCommand(ws, {
+          ...(extracted.command !== undefined ? { command: extracted.command } : {}),
+          ...(extracted.target !== undefined ? { target: extracted.target } : {}),
+          ...(extracted.filter !== undefined ? { filter: extracted.filter } : {}),
+        });
     const scrubbedCmd = scrubPreviewText(scrubCredentialTokens(preview.command), 400);
-    const previewTargets = [preview.workspace, ...(targetArg ? [scrubPreviewText(targetArg, 200)] : [])];
+    const previewTargets = [
+      preview.workspace,
+      ...(extracted.target ? [scrubPreviewText(extracted.target, 200)] : []),
+    ];
     return {
       irreversible: false,
       actionType: "other",
       targets: previewTargets,
-      summary: `Run host tests (${scrubbedCmd}) in ${preview.workspace} — ${preview.hostExecutionNotice}`,
+      summary: `Run host tests (${scrubbedCmd}) in ${preview.workspace} — ${preview.hostExecutionNotice}${preview.error ? ` [Refused: ${preview.error}]` : ""}`,
       blastRadius: "workspace",
       previewPayload: {
         command: scrubbedCmd,

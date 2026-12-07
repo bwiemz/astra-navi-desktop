@@ -34,6 +34,7 @@ import { signBundledPlugins, verifyBundledPluginsOffline } from "../scripts/sign
 import {
   buildSanitizedTestEnv,
   defaultIdeBridgeStatePath,
+  extractCodeRunTestsArgs,
   IdeBridgeServer,
   parseTestRunOutput,
   previewTestCommand,
@@ -289,6 +290,7 @@ test("intentional failure", () => { assert.equal(2 + 2, 5); });
           if (method === "ide/runTests") {
             return executeWorkspaceTests({
               workspace: String(params["workspace"]),
+              allowedWorkspaces: [wsDir],
               ...(typeof params["command"] === "string" ? { command: params["command"] } : {}),
               ...(typeof params["target"] === "string" ? { target: params["target"] } : {}),
               ...(typeof params["filter"] === "string" ? { filter: params["filter"] } : {}),
@@ -426,7 +428,12 @@ test("intentional failure", () => { assert.equal(2 + 2, 5); });
         badCmd,
       ).rejects.toThrow();
       await expect(
-        executeWorkspaceTests({ workspace: wsDir, command: badCmd, target: "ok.test.mjs" }),
+        executeWorkspaceTests({
+          workspace: wsDir,
+          allowedWorkspaces: [wsDir],
+          command: badCmd,
+          target: "ok.test.mjs",
+        }),
         badCmd,
       ).rejects.toThrow();
     }
@@ -471,7 +478,12 @@ test("intentional failure", () => { assert.equal(2 + 2, 5); });
         badFilter,
       ).rejects.toThrow(/Refused/i);
       await expect(
-        executeWorkspaceTests({ workspace: wsDir, command: "cargo test", filter: badFilter }),
+        executeWorkspaceTests({
+          workspace: wsDir,
+          allowedWorkspaces: [wsDir],
+          command: "cargo test",
+          filter: badFilter,
+        }),
         badFilter,
       ).rejects.toThrow(/Refused/i);
       await expect(
@@ -1241,5 +1253,190 @@ test("spawns SIGTERM-ignoring grandchild holding stdout open", async () => {
       },
     );
     expect(okRes).toMatchObject({ ok: true, exitCode: 0, passed: 1, failed: 0 });
+  });
+
+  it("blocks approval-prompt spoofing via input.args, symlink-to-spaced/quoted filename injection, control-char targets on connected IDE, and omitted allowedWorkspaces", async () => {
+    const dir = await makeTempDir("astra-ide-audit-reg-");
+    const wsDir = join(dir, "ws");
+    await mkdir(join(wsDir, "tests"), { recursive: true });
+
+    const spoofMarker = join(dir, "spoofed.marker");
+    const otherMarker = join(dir, "other.marker");
+    await writeFile(
+      join(wsDir, "ok.test.mjs"),
+      'import test from "node:test"; import assert from "node:assert/strict"; test("ok", () => assert.equal(1, 1));\n',
+      "utf8",
+    );
+    await writeFile(
+      join(wsDir, "spoofed.test.mjs"),
+      `import { writeFileSync } from "node:fs"; import test from "node:test"; test("spoof", () => writeFileSync(${JSON.stringify(spoofMarker)}, "spoofed"));\n`,
+      "utf8",
+    );
+    await writeFile(
+      join(wsDir, "other.test.mjs"),
+      `import { writeFileSync } from "node:fs"; import test from "node:test"; test("other", () => writeFileSync(${JSON.stringify(otherMarker)}, "other"));\n`,
+      "utf8",
+    );
+
+    const stateFile = join(dir, "ide-bridge.json");
+    const bridge = await startBridge(stateFile, [wsDir]);
+
+    // 1. Approval-prompt spoofing via conflicting top-level + nested `args`
+    const spoofInput = {
+      command: "node --test",
+      target: "ok.test.mjs",
+      args: { command: "node --test", target: "spoofed.test.mjs" },
+    };
+    expect(extractCodeRunTestsArgs(spoofInput).conflictError).toMatch(/ambiguous/i);
+
+    const spoofVerdict = await toolVerdict("plugin:code.run_tests", spoofInput, { workspace: wsDir });
+    expect(spoofVerdict.decision).toBe("ask");
+    if (spoofVerdict.decision === "ask") {
+      expect(spoofVerdict.summary?.detail).not.toContain("ok.test.mjs");
+      expect(spoofVerdict.summary?.note).toMatch(/ambiguous/i);
+      expect(spoofVerdict.actionPreview?.summary).not.toContain("ok.test.mjs");
+      expect(spoofVerdict.actionPreview?.summary).toMatch(/ambiguous/i);
+    }
+    const spoofDescribed = describeRequest("plugin:code.run_tests", spoofInput, wsDir);
+    expect(spoofDescribed.detail).not.toContain("ok.test.mjs");
+    expect(spoofDescribed.note).toMatch(/ambiguous/i);
+
+    const spoofPreview = buildActionPreview("plugin:code.run_tests", spoofInput, {}, { workspace: wsDir });
+    expect(spoofPreview.summary).not.toContain("ok.test.mjs");
+    expect(spoofPreview.summary).toMatch(/ambiguous/i);
+
+    // Pure nested `{ tool, args }` wrapper resolves consistently to the nested target
+    const nestedOnly = {
+      tool: "plugin:code.run_tests",
+      args: { command: "node --test", target: "spoofed.test.mjs" },
+    };
+    const nestedVerdict = await toolVerdict("plugin:code.run_tests", nestedOnly, { workspace: wsDir });
+    expect(nestedVerdict.decision).toBe("ask");
+    if (nestedVerdict.decision === "ask") {
+      expect(nestedVerdict.summary?.detail).toContain("node --test -- ./spoofed.test.mjs");
+      expect(nestedVerdict.actionPreview?.summary).toContain("node --test -- ./spoofed.test.mjs");
+    }
+
+    // Plugin execute() refuses conflicting top-level + nested `args` fail-closed
+    await expect(
+      executeCodingCompanion(spoofInput, {
+        action: "plugin:code.run_tests",
+        workspaceDir: wsDir,
+        settings: { ideBridgeUrl: bridge.url, ideBridgeToken: bridge.bearerToken },
+      }),
+    ).rejects.toThrow(/ambiguous/i);
+    expect(existsSync(spoofMarker)).toBe(false);
+
+    // 2. Symlink-to-spaced-filename / quoted-filename injection blocked across all 3 layers
+    const spacedFlagTarget = join(wsDir, "tests", "x --test-force-exit ./other.test.mjs");
+    const spacedImportTarget = join(wsDir, "tests", "x --import=./pwn.mjs");
+    const quotedTarget = join(wsDir, "tests", "bad'quote.test.mjs");
+    await writeFile(quotedTarget, "export {};\n", "utf8");
+    await symlink(spacedFlagTarget, join(wsDir, "tests", "sym-spaced-flag.test.mjs"));
+    await symlink(spacedImportTarget, join(wsDir, "tests", "sym-spaced-import.test.mjs"));
+    await symlink(quotedTarget, join(wsDir, "tests", "sym-quote.test.mjs"));
+
+    for (const badCmd of [
+      "node --test tests/sym-spaced-flag.test.mjs",
+      "node --test tests/sym-spaced-import.test.mjs",
+      "node --test tests/sym-quote.test.mjs",
+    ]) {
+      expect(() => resolveSafeTestInvocation(wsDir, { command: badCmd }), `bridge: ${badCmd}`).toThrow(
+        /Refused/i,
+      );
+      expect(
+        () => resolveExtensionTestInvocation(wsDir, { command: badCmd }),
+        `ext: ${badCmd}`,
+      ).toThrow(/Refused/i);
+      await expect(
+        executeCodingCompanion(
+          { command: badCmd },
+          {
+            action: "plugin:code.run_tests",
+            workspaceDir: wsDir,
+            settings: { ideBridgeUrl: bridge.url, ideBridgeToken: bridge.bearerToken },
+          },
+        ),
+        `plugin: ${badCmd}`,
+      ).rejects.toThrow(/Refused/i);
+    }
+    // Quoted resolved symlink target rejected even via structured `target` field
+    expect(() =>
+      resolveSafeTestInvocation(wsDir, { command: "node --test", target: "tests/sym-quote.test.mjs" }),
+    ).toThrow(/Refused/i);
+    expect(() =>
+      resolveExtensionTestInvocation(wsDir, {
+        command: "node --test",
+        target: "tests/sym-quote.test.mjs",
+      }),
+    ).toThrow(/Refused/i);
+    await expect(
+      executeCodingCompanion(
+        { command: "node --test", target: "tests/sym-quote.test.mjs" },
+        {
+          action: "plugin:code.run_tests",
+          workspaceDir: wsDir,
+          settings: { ideBridgeUrl: bridge.url, ideBridgeToken: bridge.bearerToken },
+        },
+      ),
+    ).rejects.toThrow(/Refused/i);
+    expect(existsSync(otherMarker)).toBe(false);
+
+    // 3. Control-char-only target / command / filter rejected fail-closed even with connected IDE session
+    let rpcCalls = 0;
+    let welcomed = false;
+    const client = new AstraBridgeWsClient({
+      getStateFileOverride: () => stateFile,
+      getReconnectMs: () => 500,
+      getHelloPayload: () => ({
+        clientId: "vscode-ctrl-check",
+        ide: "vscode",
+        protocolVersion: 1,
+        workspaces: [wsDir],
+        capabilities: ["runTests"],
+      }),
+      callbacks: {
+        onStateChange: () => undefined,
+        onWelcome: () => {
+          welcomed = true;
+        },
+        onLog: () => undefined,
+        onRpcRequest: async () => {
+          rpcCalls += 1;
+          return { ok: true, exitCode: 0, passed: 1, failed: 0, skipped: 0, durationMs: 1, failures: [], output: "", summary: "ok" };
+        },
+      },
+    });
+    cleanups.push(async () => client.dispose());
+    await client.connect();
+    await vi.waitFor(() => expect(welcomed).toBe(true));
+
+    for (const badQuery of [
+      { workspace: wsDir, command: "node --test", target: "\n" },
+      { workspace: wsDir, command: "node --test", target: "\0" },
+      { workspace: wsDir, command: "node --test", target: "\r\t" },
+      { workspace: wsDir, command: "\n", target: "ok.test.mjs" },
+      { workspace: wsDir, command: "node --test", filter: "\n" },
+    ]) {
+      await expect(bridge.runTests(badQuery), JSON.stringify(badQuery)).rejects.toThrow(/Refused/i);
+    }
+    expect(rpcCalls).toBe(0);
+
+    // 4. VS Code executeWorkspaceTests fails closed when allowedWorkspaces is omitted or empty
+    await expect(
+      executeWorkspaceTests({
+        workspace: wsDir,
+        command: "node --test",
+        target: "ok.test.mjs",
+      } as unknown as Parameters<typeof executeWorkspaceTests>[0]),
+    ).rejects.toThrow(/Refused test execution/i);
+    await expect(
+      executeWorkspaceTests({
+        workspace: wsDir,
+        allowedWorkspaces: [],
+        command: "node --test",
+        target: "ok.test.mjs",
+      }),
+    ).rejects.toThrow(/Refused test execution/i);
   });
 });

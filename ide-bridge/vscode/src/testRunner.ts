@@ -351,7 +351,7 @@ export function isInsideWorkspace(targetPath: string, workspaceDir: string): boo
 export function sanitizeWorkspaceTestTarget(
   rawTarget: string,
   workspaceDir: string,
-  options: { allowGoEllipsis?: boolean } = {},
+  options: { allowGoEllipsis?: boolean; forbidWhitespace?: boolean } = {},
 ): string {
   if (typeof rawTarget !== "string") {
     throw new Error("Refused invalid test target.");
@@ -454,6 +454,8 @@ export function sanitizeWorkspaceTestTarget(
       rel.includes("\0") ||
       hasControlChars(rel) ||
       hasForbiddenCommandChars(rel) ||
+      /['"]/.test(rel) ||
+      (options.forbidWhitespace && /\s/.test(rel)) ||
       hasLeadingDashSegment(rel)
     ) {
       throw new Error(`Refused unsafe or leading-dash test target "${trimmed.slice(0, 60)}".`);
@@ -535,11 +537,14 @@ function validateRunnerArgs(
       }
       filters.push(assertSafeFilterValue(arg, "test filter"));
     } else {
-      targets.push(
-        sanitizeWorkspaceTestTarget(arg, workspaceDir, {
-          ...(policy.allowGoEllipsis ? { allowGoEllipsis: true } : {}),
-        }),
-      );
+      const sanitizedTarget = sanitizeWorkspaceTestTarget(arg, workspaceDir, {
+        forbidWhitespace: true,
+        ...(policy.allowGoEllipsis ? { allowGoEllipsis: true } : {}),
+      });
+      if (/\s/.test(sanitizedTarget)) {
+        throw new Error(`Refused test target with whitespace in command argument: "${arg.slice(0, 40)}".`);
+      }
+      targets.push(sanitizedTarget);
     }
   }
   return { flags, targets, filters, hasSubcommand };
@@ -648,6 +653,9 @@ export function resolveInvocation(
   workspaceDir: string,
   options: { command?: string; target?: string; filter?: string },
 ): Invocation | null {
+  if (typeof options.command === "string" && hasControlChars(options.command)) {
+    throw new Error("Refused disallowed test runner command with control characters.");
+  }
   const rawCommand = typeof options.command === "string" ? options.command.trim() : "";
   const isGoCommand = rawCommand === "go test" || rawCommand.startsWith("go test ");
 
@@ -1098,7 +1106,7 @@ function stopWindowsTree(child: ChildProcess): Promise<void> {
 
 export async function executeWorkspaceTests(options: {
   workspace: string;
-  allowedWorkspaces?: readonly string[];
+  allowedWorkspaces: readonly string[];
   target?: string;
   filter?: string;
   command?: string;
@@ -1109,11 +1117,12 @@ export async function executeWorkspaceTests(options: {
   const canon = resolveCanonicalSync(resolve(options.workspace));
   if (canon.loop) throw new Error("Refused workspace path with symbolic link loop.");
 
-  if (options.allowedWorkspaces !== undefined) {
-    const allowed = options.allowedWorkspaces.some((ws) => isInsideWorkspace(canon.path, ws));
-    if (!allowed) {
-      throw new Error("Refused test execution outside allowed VS Code workspace folders.");
-    }
+  if (!Array.isArray(options.allowedWorkspaces) || options.allowedWorkspaces.length === 0) {
+    throw new Error("Refused test execution: no allowed VS Code workspace folders configured.");
+  }
+  const allowed = options.allowedWorkspaces.some((ws) => isInsideWorkspace(canon.path, ws));
+  if (!allowed) {
+    throw new Error("Refused test execution outside allowed VS Code workspace folders.");
   }
 
   const invocation = resolveInvocation(canon.path, {

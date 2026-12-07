@@ -7,7 +7,7 @@
  */
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { createServer as createHttpServer, type IncomingMessage } from "node:http";
 import { createServer as createNetServer, type Server as NetServer, type Socket } from "node:net";
@@ -584,6 +584,36 @@ describe.skipIf(!bwrapReady)("bundled plugin tools report what really happened",
       expect(badHostRes["ok"], badUrl).toBe(false);
       expect(String(badHostRes["reason"]), badUrl).toMatch(/127\.0\.0\.1/);
     }
+
+    // 7. Real bwrap rejects approval-spoofing mixed top-level + nested args AND symlink-to-spaced-filename injection
+    const spoofedAttack = await sb.execute({
+      ...bundled("coding-companion"),
+      action: "plugin:code.run_tests",
+      input: {
+        command: "node --test",
+        target: "ok.test.mjs",
+        args: { command: "node --test", target: "bad.test.mjs" },
+      },
+      settings,
+      networkDestinations: dests,
+      trustMode: "bundled",
+    });
+    expect(spoofedAttack.ok).toBe(false);
+
+    await symlink(
+      join(ws, "sub", "x --import=./pwn.mjs"),
+      join(ws, "sub", "sym-spaced-import.test.mjs"),
+    );
+    const spacedAttack = await sb.execute({
+      ...bundled("coding-companion"),
+      action: "plugin:code.run_tests",
+      input: { command: "node --test sub/sym-spaced-import.test.mjs" },
+      settings,
+      networkDestinations: dests,
+      trustMode: "bundled",
+    });
+    expect(spacedAttack.ok).toBe(false);
+    expect(existsSync(markerFile)).toBe(false);
   }, 90_000);
 
   it("creative-pipeline, lan-game-copilot: unimplemented actions say so", async () => {
