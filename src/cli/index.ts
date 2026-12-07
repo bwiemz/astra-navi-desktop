@@ -66,6 +66,11 @@ import {
   runCustomModelsCommand,
   type CustomModelsCliOverrides,
 } from "./customModels.ts";
+import {
+  DOCTOR_HELP_LINES,
+  runDoctorCommand,
+  type DoctorCliOverrides,
+} from "./doctor.ts";
 
 export interface CliOutputStream {
   write(chunk: string): void;
@@ -85,6 +90,8 @@ export interface CliDeps {
   osKeyring?: () => OsKeyringProbeResult;
   /** Optional custom-model / ResourceGovernor overrides for standalone CLI & offline tests. */
   customModels?: CustomModelsCliOverrides;
+  /** Optional fail-closed doctor diagnostic overrides for offline tests. */
+  doctor?: DoctorCliOverrides;
 }
 
 interface ParsedArgs {
@@ -117,6 +124,7 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
           next !== undefined &&
           !next.startsWith("-") &&
           key !== "json" &&
+          key !== "fix" &&
           key !== "foreground" &&
           key !== "standalone" &&
           key !== "dry-run" &&
@@ -164,6 +172,7 @@ function printHelp(out: CliOutputStream): void {
       "Usage:",
       "  astra health [--json]",
       "  astra status [--json]",
+      ...DOCTOR_HELP_LINES,
       "  astra chat [message] [--task <id>] [--model <provider:model>] [--consent-remote] [--dry-run] [--standalone] [--json]",
       "  astra run <prompt> [--task <id>] [--model <provider:model>] [--consent-remote] [--auto-approve allow|deny] [--dry-run] [--json]",
       "  astra models list [--json]",
@@ -650,6 +659,19 @@ export async function runCli(
   const sub = positional[1];
 
   try {
+    if (cmd === "doctor") {
+      return await runDoctorCommand({
+        positional,
+        flags,
+        asJson,
+        out,
+        err,
+        ...(deps.dataDir !== undefined ? { dataDir: deps.dataDir } : {}),
+        ...(deps.osKeyring !== undefined ? { osKeyring: deps.osKeyring } : {}),
+        ...(deps.doctor !== undefined ? { overrides: deps.doctor } : {}),
+      });
+    }
+
     // Her settings are sealed on disk (config.enc), so no editor can open them: this reads
     // and changes them. Keys, tokens and passwords are hidden unless --show-secrets is given.
     if (cmd === "config") {

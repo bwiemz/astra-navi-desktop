@@ -26,6 +26,10 @@ import {
 } from "./settings/dom.ts";
 import { showOnboarding, wireOnboarding } from "./settings/onboarding.ts";
 import { showPosture, wireSearchAndPresets } from "./settings/searchAndPresets.ts";
+import {
+  wireControlCenterTabs,
+  type ControlCenterController,
+} from "./settings/controlCenterTabs.ts";
 import { showStation, wireDevices } from "./settings/devices.ts";
 import { showMachines, wireFleet } from "./settings/fleet.ts";
 import { showMcpServers, wireMcpSettings } from "./settings/mcp.ts";
@@ -63,6 +67,7 @@ let webcamPresenceChecked = false;
 let hologramModeChecked = false;
 let windowPerchingChecked = false;
 let liveSubtitlesChecked = false;
+let controlCenter: ControlCenterController | null = null;
 
 function showSubtitlesStatus(status: LiveSubtitlesStatus | undefined): void {
   const el = document.getElementById("liveSubtitles-status");
@@ -134,6 +139,7 @@ function showWebcamStatus(status: WebcamPresenceStatus | undefined): void {
 /** Puts the app's settings on the page. */
 function show(view: SettingsView): void {
   setAdvancedMode(view.advancedSettings);
+  controlCenter?.syncAdvancedMode(view.advancedSettings);
   element("days").textContent =
     view.daysTogether === 1 ? "Day 1 aboard." : `Day ${view.daysTogether} aboard.`;
 
@@ -507,10 +513,12 @@ element<HTMLButtonElement>("forget").addEventListener("click", () => {
 
 onChange<HTMLInputElement>("advancedSettings", (control) => {
   setAdvancedMode(control.checked);
+  controlCenter?.syncAdvancedMode(control.checked);
   return { advancedSettings: control.checked };
 });
 
 wireSearchAndPresets(save);
+controlCenter = wireControlCenterTabs();
 wireOnboarding(show, save);
 wireDevices(show);
 wireCharacterAndVision(show, save);
@@ -548,11 +556,16 @@ function markSection(): void {
   const line = sectionStrip.getBoundingClientRect().bottom + 40;
   const page = document.documentElement;
   const atEnd = window.innerHeight + window.scrollY >= page.scrollHeight - 2;
-  let current = sectionLinks[0];
-  for (const entry of sectionLinks) {
+  const visibleEntries = sectionLinks.filter(
+    ({ panel }) =>
+      !panel.classList.contains("cc-tab-hidden") && !panel.classList.contains("search-miss"),
+  );
+  const candidates = visibleEntries.length > 0 ? visibleEntries : sectionLinks;
+  let current = candidates[0];
+  for (const entry of candidates) {
     if (entry.panel.getBoundingClientRect().top <= line) current = entry;
   }
-  if (atEnd) current = sectionLinks[sectionLinks.length - 1];
+  if (atEnd) current = candidates[candidates.length - 1];
   if (!current || current.link === sectionShown) return;
   sectionShown?.removeAttribute("aria-current");
   sectionShown = current.link;

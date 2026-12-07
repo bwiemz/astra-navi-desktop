@@ -8,7 +8,7 @@
     />
     <title>Astra Navi Desktop settings</title>
   </head>
-  <body data-advanced="false">
+  <body data-advanced="false" data-control-tab="all">
     <header class="masthead">
       <div class="masthead-top">
         <div>
@@ -278,10 +278,111 @@
       <a href="#sec-memory">Memory</a>
       <a href="#sec-search" class="advanced-only">Search</a>
       <a href="#sec-mind">Mind</a>
+      <a href="#sec-developer" class="advanced-only">Developer</a>
     </nav>
     <p id="saved" class="saved" role="status" aria-live="polite"></p>
 
-    <main>
+    <div class="control-center-shell">
+      <aside id="control-center-sidebar" class="cc-sidebar" aria-label="Control Center categories">
+        <div class="cc-sidebar-head">
+          <strong>Control Center</strong>
+          <p id="cc-active-tab-label" class="why">All Control Center sections</p>
+        </div>
+        <div
+          id="control-center-tablist"
+          class="cc-tablist"
+          role="tablist"
+          aria-label="Control Center tabs"
+          aria-orientation="vertical"
+        >
+          <button
+            id="cc-tab-all"
+            type="button"
+            class="cc-tab is-active"
+            role="tab"
+            data-cc-tab="all"
+            aria-controls="control-center-main"
+            aria-selected="true"
+          >
+            <span class="cc-tab-title">All Sections</span>
+            <span class="cc-tab-desc">Full overview across tabs</span>
+          </button>
+          <button
+            id="cc-tab-companion"
+            type="button"
+            class="cc-tab"
+            role="tab"
+            data-cc-tab="companion"
+            aria-controls="control-center-main"
+            aria-selected="false"
+          >
+            <span class="cc-tab-title">Companion</span>
+            <span class="cc-tab-desc">Avatar, voice, postures &amp; rituals</span>
+          </button>
+          <button
+            id="cc-tab-brain"
+            type="button"
+            class="cc-tab"
+            role="tab"
+            data-cc-tab="brain"
+            aria-controls="control-center-main"
+            aria-selected="false"
+          >
+            <span class="cc-tab-title">Brain &amp; Performance</span>
+            <span class="cc-tab-desc">VRAM budget, BYO HF &amp; routing</span>
+          </button>
+          <button
+            id="cc-tab-memory"
+            type="button"
+            class="cc-tab"
+            role="tab"
+            data-cc-tab="memory"
+            aria-controls="control-center-main"
+            aria-selected="false"
+          >
+            <span class="cc-tab-title">Memory &amp; Files</span>
+            <span class="cc-tab-desc">Memory manager, forget &amp; connectors</span>
+          </button>
+          <button
+            id="cc-tab-devices"
+            type="button"
+            class="cc-tab"
+            role="tab"
+            data-cc-tab="devices"
+            aria-controls="control-center-main"
+            aria-selected="false"
+          >
+            <span class="cc-tab-title">Devices &amp; Sync</span>
+            <span class="cc-tab-desc">Station, Tailscale mesh &amp; pairing</span>
+          </button>
+          <button
+            id="cc-tab-safety"
+            type="button"
+            class="cc-tab"
+            role="tab"
+            data-cc-tab="safety"
+            aria-controls="control-center-main"
+            aria-selected="false"
+          >
+            <span class="cc-tab-title">Safety &amp; Permissions</span>
+            <span class="cc-tab-desc">Trust postures, grants, MCP &amp; plugins</span>
+          </button>
+          <button
+            id="cc-tab-developer"
+            type="button"
+            class="cc-tab advanced-only"
+            role="tab"
+            data-cc-tab="developer"
+            aria-controls="control-center-main"
+            aria-selected="false"
+          >
+            <span class="cc-tab-title">Developer / X-Ray</span>
+            <span class="cc-tab-desc">Turn X-Ray, audio, doctor &amp; traces</span>
+          </button>
+        </div>
+      </aside>
+
+      <main id="control-center-main">
       <section id="sec-character" class="panel">
         <h2>Character &amp; persona</h2>
         <p class="note">
@@ -364,6 +465,7 @@
           </div>
           <span id="char-status" class="why" role="status" aria-live="polite"></span>
         </div>
+        <div id="anpack-importer-root" class="cc-mount-anchor" data-mount-owner="p1-agency-trust"></div>
         <div id="char-imported" class="row" hidden>
           <span class="what">Imported persona (not in use)</span>
           <div>
@@ -693,6 +795,7 @@
           <input id="startAtLogin" type="checkbox" />
           <span class="what">Start when I log in</span>
         </label>
+        <div id="daily-rituals-root" class="cc-mount-anchor" data-mount-owner="p1-soul-memory"></div>
       </section>
 
       <section id="sec-agenda" class="panel">
@@ -847,6 +950,38 @@
           <span class="what">Send reminders to my phone too</span>
           <span class="why">Through KDE Connect, when the phone is paired and in reach.</span>
         </label>
+        <div class="row">
+          <span class="what">Encrypted LAN &amp; Tailscale Sync</span>
+          <div class="backup-actions">
+            <button id="cc-jump-lan-sync" type="button" class="quiet">
+              Open Encrypted LAN Sync
+            </button>
+          </div>
+          <span class="why"
+            >Manage end-to-end encrypted peer pairing and Tailscale mesh setup.</span
+          >
+        </div>
+        <div id="tailscale-mesh-wizard-root" class="cc-mount-anchor" data-mount-owner="dd0b2e91"></div>
+      </section>
+
+      <section id="sec-safety-overview" class="panel">
+        <h2>Safety, postures &amp; grants</h2>
+        <p class="note">
+          Review active Trust Postures, inspect scoped capability grants and undo snapshots, and
+          manage external MCP tool lockfiles and sandboxed plugins.
+        </p>
+        <div class="row">
+          <span class="what">Trust postures</span>
+          <div class="backup-actions">
+            <button id="cc-jump-postures" type="button" class="quiet">
+              Review Quick Posture Presets
+            </button>
+          </div>
+          <span class="why"
+            >Switch between Companion, Desktop Helper, and Full Ship AI postures at any time.</span
+          >
+        </div>
+        <div id="safety-grants-undo-root" class="cc-mount-anchor" data-mount-owner="p1-agency-trust"></div>
       </section>
 
       <section id="sec-plugins" class="panel">
@@ -1344,6 +1479,7 @@
           <span class="what">Past conversations</span>
           <button id="forget" type="button" class="danger">Forget them all…</button>
         </div>
+        <div id="memory-forget-quick-root" class="cc-mount-anchor" data-mount-owner="p1-soul-memory"></div>
         <h3>Memory connectors (Off by default)</h3>
         <p class="note">
           Every connector starts disabled and requires your explicit per-connector scope
@@ -2306,7 +2442,32 @@
           <ol id="traces" class="trace-list"></ol>
         </details>
       </section>
-    </main>
+      <section id="sec-developer" class="panel advanced-only">
+        <h2>Developer / X-Ray &amp; Diagnostics</h2>
+        <p class="note">
+          Advanced inspection controls (collapsed behind the Advanced toggle by default): Turn
+          X-Ray telemetry, audio calibration, fail-closed <code>astra doctor [--fix]</code> health
+          status, reply traces, and redacted support bundles.
+        </p>
+        <div class="row">
+          <span class="what">Turn X-Ray &amp; traces</span>
+          <div class="backup-actions">
+            <button id="cc-jump-traces" type="button" class="quiet">Open Reply Traces</button>
+            <button id="cc-jump-support-bundle" type="button" class="quiet">
+              Open Support Bundle
+            </button>
+          </div>
+          <span class="why"
+            >Run <code>astra doctor</code> (or <code>astra doctor --fix</code> for safe socket,
+            stale download, cache, and permission repairs) from any terminal.</span
+          >
+        </div>
+        <div id="turn-xray-root" class="cc-mount-anchor"></div>
+        <div id="audio-calibration-root" class="cc-mount-anchor"></div>
+        <div id="doctor-status-root" class="cc-mount-anchor"></div>
+      </section>
+      </main>
+    </div>
 
     <footer>
       Astra Navi Desktop &mdash; Open-source, local-first AI companion. Inference stays on your computer unless you opt into a LAN or cloud provider.
