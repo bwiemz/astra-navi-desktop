@@ -251,6 +251,202 @@ input[type="checkbox"] { width: 26px; height: 26px; flex: none; padding: 0; acce
 .hint p { flex: 1; }
 .hint button { min-height: 40px; padding: 6px 12px; font-size: 0.9rem; box-shadow: 2px 2px 0 #1b1f3b; }
 
+/* ---------- Pocket Astra live 2D sprite stage ---------- */
+.pocket-stage {
+  flex: none;
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  background: var(--card);
+  border-bottom: var(--outline);
+  transition: background-color 0.3s ease;
+}
+.pocket-stage.collapsed {
+  grid-template-columns: 54px minmax(0, 1fr);
+  padding: 6px 12px;
+}
+.pocket-stage.collapsed .pocket-avatar-frame { width: 54px; height: 54px; }
+.pocket-stage.collapsed .pocket-sub,
+.pocket-stage.collapsed .pocket-brief { display: none; }
+.pocket-avatar-frame {
+  position: relative;
+  width: 112px;
+  height: 112px;
+  display: grid;
+  place-items: center;
+  background:
+    radial-gradient(circle at 50% 42%, var(--mood) 0%, transparent 72%),
+    var(--page);
+  border: var(--outline);
+  border-radius: 16px;
+  box-shadow: 3px 3px 0 var(--line);
+  overflow: hidden;
+}
+#pocket-avatar {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.vrm-preview {
+  position: absolute;
+  inset: 0;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  background: rgb(27 31 59 / 88%);
+  color: #fffdf6;
+}
+.vrm-badge {
+  padding: 1px 7px;
+  font-size: 0.68rem;
+  font-weight: 800;
+  color: #1b1f3b;
+  background: var(--lemon);
+  border-radius: 999px;
+}
+.vrm-status {
+  margin-top: 6px;
+  font-size: 0.72rem;
+  line-height: 1.25;
+}
+.pocket-meta { min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+.pocket-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.pocket-title { font-size: 0.96rem; font-weight: 800; }
+.pocket-pill {
+  padding: 1px 8px;
+  font-size: 0.7rem;
+  font-weight: 800;
+  color: #1b1f3b;
+  background: var(--mood);
+  border: 2px solid var(--line);
+  border-radius: 999px;
+}
+.pocket-pill.pocket-dnd { background: var(--blush); }
+.pocket-pill.pocket-presence { background: var(--sky); }
+.pocket-sub { font-size: 0.82rem; color: var(--soft); line-height: 1.3; }
+.pocket-brief {
+  padding: 4px 8px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: #1b1f3b;
+  background: var(--lemon);
+  border: 2px solid var(--line);
+}
+.pocket-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
+.pocket-btn {
+  min-height: 34px;
+  padding: 4px 10px;
+  font-size: 0.78rem;
+  box-shadow: 2px 2px 0 var(--line);
+}
+.pocket-btn[data-active="yes"] { background: var(--lemon); color: #1b1f3b; }
+
+/* ---------- Pocket Astra AR Desk Mode overlay ---------- */
+.ar-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  background: #0d1226;
+  overflow: hidden;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.ar-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0;
+  transition: opacity 0.25s ease;
+}
+.ar-overlay[data-camera="live"] .ar-video { opacity: 1; }
+.ar-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  touch-action: none;
+}
+.ar-hud-top {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  padding: max(12px, env(safe-area-inset-top)) 12px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: linear-gradient(180deg, rgb(9 11 26 / 78%), transparent);
+  pointer-events: none;
+}
+.ar-hud-top > * { pointer-events: auto; }
+.ar-pill-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.ar-badge {
+  padding: 3px 10px;
+  font-size: 0.78rem;
+  font-weight: 800;
+  color: #1b1f3b;
+  background: var(--lemon);
+  border: 2px solid #fffdf6;
+}
+.ar-pill {
+  padding: 3px 9px;
+  font-size: 0.74rem;
+  font-weight: 800;
+  color: #fffdf6;
+  background: rgb(27 31 59 / 84%);
+  border: 2px solid #fffdf6;
+  border-radius: 999px;
+}
+.ar-exit {
+  flex: none;
+  white-space: nowrap;
+  min-height: 40px;
+  padding: 6px 14px;
+  font-size: 0.88rem;
+  background: var(--blush);
+  color: #1b1f3b;
+  border-color: #fffdf6;
+  box-shadow: 2px 2px 0 #090b1a;
+}
+.ar-hud-bottom {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  padding: 10px 14px calc(14px + var(--safe-bottom));
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  background: linear-gradient(0deg, rgb(9 11 26 / 84%), transparent);
+  pointer-events: none;
+}
+.ar-hud-bottom > * { pointer-events: auto; }
+.ar-hint {
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: #fffdf6;
+  text-align: center;
+  text-shadow: 0 1px 3px rgb(0 0 0 / 75%);
+}
+.ar-controls { display: flex; gap: 10px; }
+.ar-btn {
+  min-height: 40px;
+  min-width: 56px;
+  padding: 6px 14px;
+  font-size: 0.9rem;
+}
+
 /* ---------- a mission's step, waiting for a yes or a no ---------- */
 /* Above the conversation and outside what scrolls, so that it cannot be scrolled past
    or missed. It takes no room at all when nothing is being asked. */

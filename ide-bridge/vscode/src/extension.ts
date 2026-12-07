@@ -1,0 +1,613 @@
+import { randomUUID } from "node:crypto";
+import { resolve } from "node:path";
+import * as vscode from "vscode";
+import { AstraBridgeWsClient, type BridgeConnectionState } from "./bridgeClient.ts";
+import { executeWorkspaceTests, isInsideWorkspace, resolveCanonicalSync } from "./testRunner.ts";
+
+const SYMBOL_KIND_NAMES: readonly string[] = [
+  "file",
+  "module",
+  "namespace",
+  "package",
+  "class",
+  "method",
+  "property",
+  "field",
+  "constructor",
+  "enum",
+  "interface",
+  "function",
+  "variable",
+  "constant",
+  "string",
+  "number",
+  "boolean",
+  "array",
+  "object",
+  "key",
+  "null",
+  "enumMember",
+  "struct",
+  "event",
+  "operator",
+  "typeParameter",
+];
+
+interface SerializedRange {
+  startLine: number;
+  startColumn: number;
+  endLine: number;
+  endColumn: number;
+}
+
+interface SerializedSymbol {
+  name: string;
+  kind: string;
+  detail?: string;
+  containerName?: string;
+  range: SerializedRange;
+  selectionRange?: SerializedRange;
+}
+
+interface SerializedDiagnostic {
+  file: string;
+  uri: string;
+  line: number;
+  column: number;
+  endLine: number;
+  endColumn: number;
+  severity: "error" | "warning" | "info" | "hint";
+  message: string;
+  source?: string;
+  code?: string | number;
+}
+
+interface SerializedCursorContext {
+  file: string;
+  uri: string;
+  languageId: string;
+  line: number;
+  column: number;
+  lineText: string;
+  selection: string;
+  word?: string;
+  symbol: SerializedSymbol | null;
+  enclosingSymbol: SerializedSymbol | null;
+  hover?: string[];
+  definitions?: Array<{
+    file: string;
+    line: number;
+    column: number;
+    endLine: number;
+    endColumn: number;
+  }>;
+  active: boolean;
+}
+
+function symbolKindName(kind: number): string {
+  return SYMBOL_KIND_NAMES[kind] ?? "symbol";
+}
+
+function serializeRange(range: vscode.Range): SerializedRange {
+  return {
+    startLine: range.start.line + 1,
+    startColumn: range.start.character + 1,
+    endLine: range.end.line + 1,
+    endColumn: range.end.character + 1,
+  };
+}
+
+function severityName(severity: number): "error" | "warning" | "info" | "hint" {
+  switch (severity) {
+    case vscode.DiagnosticSeverity.Error:
+      return "error";
+    case vscode.DiagnosticSeverity.Warning:
+      return "warning";
+    case vscode.DiagnosticSeverity.Hint:
+      return "hint";
+    default:
+      return "info";
+  }
+}
+
+function serializeDiagnostic(uri: vscode.Uri, diag: vscode.Diagnostic): SerializedDiagnostic {
+  let code: string | number | undefined;
+  if (typeof diag.code === "string" || typeof diag.code === "number") {
+    code = diag.code;
+  } else if (diag.code && typeof diag.code === "object" && "value" in diag.code) {
+    code = diag.code.value;
+  }
+  return {
+    file: uri.fsPath,
+    uri: uri.toString(),
+    line: diag.range.start.line + 1,
+    column: diag.range.start.character + 1,
+    endLine: diag.range.end.line + 1,
+    endColumn: diag.range.end.character + 1,
+    severity: severityName(diag.severity),
+    message: diag.message,
+    ...(diag.source ? { source: diag.source } : {}),
+    ...(code !== undefined ? { code } : {}),
+  };
+}
+
+function getWorkspacePaths(): string[] {
+  return (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath);
+}
+
+function isDocumentSymbol(
+  item: vscode.DocumentSymbol | vscode.SymbolInformation,
+): item is vscode.DocumentSymbol {
+  return "selectionRange" in item && "children" in item;
+}
+
+function isLocationLink(
+  item: vscode.Location | vscode.LocationLink,
+): item is vscode.LocationLink {
+  return "targetUri" in item;
+}
+
+function findSymbolChainAtPosition(
+  symbols: readonly vscode.DocumentSymbol[],
+  position: vscode.Position,
+  ancestors: vscode.DocumentSymbol[] = [],
+): vscode.DocumentSymbol[] {
+  for (const sym of symbols) {
+    if (sym.range.contains(position)) {
+      const deeper = findSymbolChainAtPosition(sym.children ?? [], position, [...ancestors, sym]);
+      return deeper.length > 0 ? deeper : [...ancestors, sym];
+    }
+  }
+  return [];
+}
+
+function extractHoverText(hovers: readonly vscode.Hover[] | undefined): string[] {
+  if (!Array.isArray(hovers)) return [];
+  const out: string[] = [];
+  for (const hover of hovers) {
+    for (const part of hover.contents ?? []) {
+      if (typeof part === "string") {
+        const t = part.trim();
+        if (t) out.push(t);
+      } else if (part && typeof part === "object" && "value" in part) {
+        const t = String(part.value ?? "").trim();
+        if (t) out.push(t);
+      }
+    }
+  }
+  return out;
+}
+
+let activeClient: AstraBridgeWsClient | null = null;
+
+export function activate(context: vscode.ExtensionContext): {
+  getConnectionState: () => BridgeConnectionState;
+  reconnect: () => Promise<void>;
+} {
+  const output = vscode.window.createOutputChannel("Astra IDE Bridge");
+  const statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
+  statusBar.command = "astraIdeBridge.status";
+  statusBar.show();
+
+  const clientId = `vscode-${randomUUID().slice(0, 12)}`;
+  const extVersion =
+    typeof context.extension.packageJSON["version"] === "string"
+      ? context.extension.packageJSON["version"]
+      : "0.1.0";
+
+  let lastTrackedEditor: vscode.TextEditor | undefined = vscode.window.activeTextEditor;
+  let runningTests = false;
+
+  const updateStatusBar = (state: BridgeConnectionState, detail?: string): void => {
+    if (runningTests) {
+      statusBar.text = "$(beaker) Astra IDE: Running tests...";
+      statusBar.tooltip = "Astra Navi IDE Bridge is running workspace tests";
+      return;
+    }
+    if (state === "connected") {
+      statusBar.text = "$(plug) Astra IDE: Connected";
+      statusBar.tooltip = `Astra Navi IDE Bridge connected (${detail ?? "127.0.0.1"})`;
+    } else if (state === "connecting") {
+      statusBar.text = "$(sync~spin) Astra IDE: Connecting...";
+      statusBar.tooltip = `Connecting to Astra Navi IDE Bridge (${detail ?? ""})`;
+    } else {
+      statusBar.text = "$(debug-disconnect) Astra IDE: Disconnected";
+      statusBar.tooltip = `Astra Navi IDE Bridge disconnected${detail ? ` (${detail})` : ""}. Click for options.`;
+    }
+  };
+
+  const isAllowedByOpenScope = (filePath: string, workspace?: string): boolean => {
+    const roots = workspace ? [workspace] : getWorkspacePaths();
+    if (roots.length === 0) return false;
+    return roots.some((root) => isInsideWorkspace(filePath, root));
+  };
+
+  const collectDiagnostics = (filter?: {
+    workspace?: string;
+    file?: string;
+    severity?: string;
+  }): SerializedDiagnostic[] => {
+    const out: SerializedDiagnostic[] = [];
+    for (const [uri, list] of vscode.languages.getDiagnostics()) {
+      if (uri.scheme !== "file") continue;
+      if (!isAllowedByOpenScope(uri.fsPath, filter?.workspace)) continue;
+      if (filter?.file && !isInsideWorkspace(uri.fsPath, filter.file)) continue;
+      for (const d of list) {
+        const serialized = serializeDiagnostic(uri, d);
+        if (filter?.severity && serialized.severity !== filter.severity) continue;
+        out.push(serialized);
+      }
+    }
+    return out;
+  };
+
+  const resolveActiveEditor = (): { editor: vscode.TextEditor | undefined; active: boolean } => {
+    if (vscode.window.activeTextEditor) {
+      lastTrackedEditor = vscode.window.activeTextEditor;
+      return { editor: vscode.window.activeTextEditor, active: true };
+    }
+    if (lastTrackedEditor && vscode.window.visibleTextEditors.includes(lastTrackedEditor)) {
+      return { editor: lastTrackedEditor, active: false };
+    }
+    const visible = vscode.window.visibleTextEditors.find((e) => e.document.uri.scheme === "file");
+    if (visible) {
+      lastTrackedEditor = visible;
+      return { editor: visible, active: false };
+    }
+    return { editor: undefined, active: false };
+  };
+
+  const collectCursorContext = async (options?: {
+    workspace?: string;
+    includeHover?: boolean;
+    includeDefinitions?: boolean;
+  }): Promise<SerializedCursorContext | null> => {
+    const { editor, active } = resolveActiveEditor();
+    if (!editor || editor.document.uri.scheme !== "file") return null;
+
+    const doc = editor.document;
+    if (!isAllowedByOpenScope(doc.uri.fsPath, options?.workspace)) {
+      return null;
+    }
+
+    const pos = editor.selection.active;
+    const lineText = pos.line < doc.lineCount ? doc.lineAt(pos.line).text : "";
+    const selectionText = editor.selection.isEmpty ? "" : doc.getText(editor.selection);
+    const wordRange = doc.getWordRangeAtPosition(pos);
+    const word = wordRange ? doc.getText(wordRange) : undefined;
+
+    let symbol: SerializedSymbol | null = null;
+    let enclosingSymbol: SerializedSymbol | null = null;
+
+    try {
+      const rawSymbols = await vscode.commands.executeCommand<
+        Array<vscode.DocumentSymbol | vscode.SymbolInformation> | undefined
+      >("vscode.executeDocumentSymbolProvider", doc.uri);
+
+      if (Array.isArray(rawSymbols) && rawSymbols.length > 0) {
+        const first = rawSymbols[0];
+        if (first && isDocumentSymbol(first)) {
+          const chain = findSymbolChainAtPosition(
+            rawSymbols as vscode.DocumentSymbol[],
+            pos,
+          );
+          const innermost = chain.at(-1);
+          const parent = chain.length >= 2 ? chain.at(-2) : undefined;
+          if (innermost) {
+            symbol = {
+              name: innermost.name,
+              kind: symbolKindName(innermost.kind),
+              ...(innermost.detail ? { detail: innermost.detail } : {}),
+              ...(parent ? { containerName: parent.name } : {}),
+              range: serializeRange(innermost.range),
+              selectionRange: serializeRange(innermost.selectionRange),
+            };
+          }
+          if (parent) {
+            enclosingSymbol = {
+              name: parent.name,
+              kind: symbolKindName(parent.kind),
+              ...(parent.detail ? { detail: parent.detail } : {}),
+              range: serializeRange(parent.range),
+              selectionRange: serializeRange(parent.selectionRange),
+            };
+          }
+        } else {
+          const infos = (rawSymbols as vscode.SymbolInformation[]).filter((s) =>
+            s.location.range.contains(pos),
+          );
+          infos.sort((a, b) => {
+            const spanA =
+              (a.location.range.end.line - a.location.range.start.line) * 10000 +
+              (a.location.range.end.character - a.location.range.start.character);
+            const spanB =
+              (b.location.range.end.line - b.location.range.start.line) * 10000 +
+              (b.location.range.end.character - b.location.range.start.character);
+            return spanA - spanB;
+          });
+          const best = infos[0];
+          if (best) {
+            symbol = {
+              name: best.name,
+              kind: symbolKindName(best.kind),
+              ...(best.containerName ? { containerName: best.containerName } : {}),
+              range: serializeRange(best.location.range),
+            };
+          }
+        }
+      }
+    } catch {
+      // Document symbol provider unavailable for this document
+    }
+
+    let hover: string[] | undefined;
+    if (options?.includeHover !== false) {
+      try {
+        const rawHovers = await vscode.commands.executeCommand<vscode.Hover[] | undefined>(
+          "vscode.executeHoverProvider",
+          doc.uri,
+          pos,
+        );
+        const texts = extractHoverText(rawHovers);
+        if (texts.length > 0) hover = texts;
+      } catch {
+        // Hover provider unavailable
+      }
+    }
+
+    let definitions: SerializedCursorContext["definitions"];
+    if (options?.includeDefinitions !== false) {
+      try {
+        const rawDefs = await vscode.commands.executeCommand<
+          Array<vscode.Location | vscode.LocationLink> | undefined
+        >("vscode.executeDefinitionProvider", doc.uri, pos);
+        if (Array.isArray(rawDefs) && rawDefs.length > 0) {
+          definitions = rawDefs
+            .map((d) => {
+              const uri = isLocationLink(d) ? d.targetUri : d.uri;
+              const range = isLocationLink(d)
+                ? (d.targetSelectionRange ?? d.targetRange)
+                : d.range;
+              if (uri.scheme !== "file") return null;
+              if (!isAllowedByOpenScope(uri.fsPath, options?.workspace)) {
+                return null;
+              }
+              return {
+                file: uri.fsPath,
+                line: range.start.line + 1,
+                column: range.start.character + 1,
+                endLine: range.end.line + 1,
+                endColumn: range.end.character + 1,
+              };
+            })
+            .filter((d): d is NonNullable<typeof d> => d !== null);
+        }
+      } catch {
+        // Definition provider unavailable
+      }
+    }
+
+    return {
+      file: doc.uri.fsPath,
+      uri: doc.uri.toString(),
+      languageId: doc.languageId,
+      line: pos.line + 1,
+      column: pos.character + 1,
+      lineText,
+      selection: selectionText,
+      ...(word ? { word } : {}),
+      symbol,
+      enclosingSymbol,
+      ...(hover && hover.length > 0 ? { hover } : {}),
+      ...(definitions && definitions.length > 0 ? { definitions } : {}),
+      active,
+    };
+  };
+
+  const client = new AstraBridgeWsClient({
+    getStateFileOverride: () =>
+      vscode.workspace.getConfiguration("astraIdeBridge").get<string>("stateFilePath", ""),
+    getReconnectMs: () =>
+      vscode.workspace.getConfiguration("astraIdeBridge").get<number>("reconnectIntervalMs", 2500),
+    getHelloPayload: () => ({
+      clientId,
+      ide: "vscode",
+      ideVersion: vscode.version,
+      extensionVersion: extVersion,
+      protocolVersion: 1,
+      workspaces: getWorkspacePaths(),
+      capabilities: ["diagnostics", "cursorContext", "runTests"],
+    }),
+    callbacks: {
+      onStateChange: (state, detail) => updateStatusBar(state, detail),
+      onWelcome: (sessionId) => {
+        output.appendLine(`Handshake accepted by Astra IDE Bridge (session ${sessionId}).`);
+        client.sendJson({
+          jsonrpc: "2.0",
+          method: "ide/diagnosticsChanged",
+          params: { fullSync: true, diagnostics: collectDiagnostics() },
+        });
+        void collectCursorContext({ includeHover: false, includeDefinitions: false }).then(
+          (cursor) => {
+            client.sendJson({
+              jsonrpc: "2.0",
+              method: "ide/cursorChanged",
+              params: { cursor },
+            });
+          },
+        );
+      },
+      onLog: (msg) => output.appendLine(`[${new Date().toISOString()}] ${msg}`),
+      onRpcRequest: async (method, params) => {
+        switch (method) {
+          case "ide/getDiagnostics": {
+            const diagnostics = collectDiagnostics({
+              ...(typeof params["workspace"] === "string" ? { workspace: params["workspace"] } : {}),
+              ...(typeof params["file"] === "string" ? { file: params["file"] } : {}),
+              ...(typeof params["severity"] === "string" ? { severity: params["severity"] } : {}),
+            });
+            return { diagnostics };
+          }
+          case "ide/getCursorContext": {
+            const cursor = await collectCursorContext({
+              ...(typeof params["workspace"] === "string" ? { workspace: params["workspace"] } : {}),
+              ...(typeof params["includeHover"] === "boolean"
+                ? { includeHover: params["includeHover"] }
+                : {}),
+              ...(typeof params["includeDefinitions"] === "boolean"
+                ? { includeDefinitions: params["includeDefinitions"] }
+                : {}),
+            });
+            return { cursor };
+          }
+          case "ide/runTests": {
+            const reqWs = typeof params["workspace"] === "string" ? params["workspace"].trim() : "";
+            const openWorkspaces = getWorkspacePaths();
+            const targetWorkspace = reqWs || openWorkspaces[0] || "";
+            if (!targetWorkspace) {
+              throw new Error("No open VS Code workspace folder to run tests in.");
+            }
+            const canonReq = resolveCanonicalSync(resolve(targetWorkspace));
+            if (canonReq.loop) {
+              throw new Error("Refused workspace path with symbolic link loop.");
+            }
+            const allowedOpen = openWorkspaces.some((ws) => isInsideWorkspace(canonReq.path, ws));
+            if (!allowedOpen) {
+              throw new Error("Refused test execution for a folder not open in this VS Code window.");
+            }
+
+            runningTests = true;
+            updateStatusBar(client.connectionState);
+            output.appendLine(`\n--- Running tests in ${canonReq.path} ---`);
+            try {
+              const result = await executeWorkspaceTests({
+                workspace: canonReq.path,
+                ...(typeof params["target"] === "string" ? { target: params["target"] } : {}),
+                ...(typeof params["filter"] === "string" ? { filter: params["filter"] } : {}),
+                ...(typeof params["command"] === "string" ? { command: params["command"] } : {}),
+                ...(typeof params["timeoutMs"] === "number" ? { timeoutMs: params["timeoutMs"] } : {}),
+                onOutput: (chunk) => output.append(chunk),
+              });
+              output.appendLine(`\n--- Test run finished: ${result.summary} ---`);
+              return result;
+            } finally {
+              runningTests = false;
+              updateStatusBar(
+                client.connectionState,
+                client.connectedPort ? `127.0.0.1:${client.connectedPort}` : undefined,
+              );
+            }
+          }
+          default:
+            throw new Error(`Unsupported IDE Bridge RPC method "${method}".`);
+        }
+      },
+    },
+  });
+
+  activeClient = client;
+
+  let cursorTimer: NodeJS.Timeout | null = null;
+  const pushCursorDebounced = (): void => {
+    if (cursorTimer) clearTimeout(cursorTimer);
+    cursorTimer = setTimeout(() => {
+      cursorTimer = null;
+      if (client.connectionState !== "connected") return;
+      void collectCursorContext({ includeHover: false, includeDefinitions: false }).then((cursor) => {
+        client.sendJson({
+          jsonrpc: "2.0",
+          method: "ide/cursorChanged",
+          params: { cursor },
+        });
+      });
+    }, 150);
+    cursorTimer.unref();
+  };
+
+  context.subscriptions.push(
+    output,
+    statusBar,
+    {
+      dispose: () => {
+        if (cursorTimer) clearTimeout(cursorTimer);
+        client.dispose();
+        if (activeClient === client) activeClient = null;
+      },
+    },
+    vscode.languages.onDidChangeDiagnostics((event) => {
+      if (client.connectionState !== "connected") return;
+      for (const uri of event.uris) {
+        if (uri.scheme !== "file") continue;
+        if (!isAllowedByOpenScope(uri.fsPath)) continue;
+        const list = vscode.languages.getDiagnostics(uri).map((d) => serializeDiagnostic(uri, d));
+        client.sendJson({
+          jsonrpc: "2.0",
+          method: "ide/diagnosticsChanged",
+          params: { file: uri.fsPath, diagnostics: list },
+        });
+      }
+    }),
+    vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      if (client.connectionState !== "connected") return;
+      client.sendJson({
+        jsonrpc: "2.0",
+        method: "ide/workspacesChanged",
+        params: { workspaces: getWorkspacePaths() },
+      });
+    }),
+    vscode.window.onDidChangeActiveTextEditor((editor) => {
+      if (editor) lastTrackedEditor = editor;
+      pushCursorDebounced();
+    }),
+    vscode.window.onDidChangeTextEditorSelection((event) => {
+      lastTrackedEditor = event.textEditor;
+      pushCursorDebounced();
+    }),
+    vscode.commands.registerCommand("astraIdeBridge.connect", async () => {
+      await client.connect();
+    }),
+    vscode.commands.registerCommand("astraIdeBridge.disconnect", () => {
+      client.disconnect();
+    }),
+    vscode.commands.registerCommand("astraIdeBridge.status", () => {
+      const state = client.connectionState;
+      const port = client.connectedPort;
+      void vscode.window.showInformationMessage(
+        state === "connected"
+          ? `Astra IDE Bridge: Connected on 127.0.0.1:${port ?? "?"} (${getWorkspacePaths().length} workspace(s)).`
+          : `Astra IDE Bridge: ${state}. Run "Astra IDE Bridge: Connect / Reconnect" when Astra Navi is running.`,
+      );
+    }),
+    vscode.commands.registerCommand("astraIdeBridge.runTests", async () => {
+      const ws = getWorkspacePaths()[0];
+      if (!ws) {
+        void vscode.window.showWarningMessage("Astra IDE Bridge: Open a workspace folder first.");
+        return;
+      }
+      output.show(true);
+      const res = await executeWorkspaceTests({
+        workspace: ws,
+        onOutput: (chunk) => output.append(chunk),
+      });
+      void vscode.window.showInformationMessage(`Astra IDE Tests: ${res.summary}`);
+    }),
+  );
+
+  updateStatusBar("disconnected");
+  const autoConnect = vscode.workspace
+    .getConfiguration("astraIdeBridge")
+    .get<boolean>("autoConnect", true);
+  if (autoConnect) {
+    void client.connect();
+  }
+
+  return {
+    getConnectionState: () => client.connectionState,
+    reconnect: () => client.connect(),
+  };
+}
+
+export function deactivate(): void {
+  activeClient?.dispose();
+  activeClient = null;
+}

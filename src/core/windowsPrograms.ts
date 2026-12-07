@@ -22,6 +22,7 @@ const SYSTEM32_PROGRAMS = {
   "fsutil.exe": ["fsutil.exe"],
   "netsh.exe": ["netsh.exe"],
   "powershell.exe": ["WindowsPowerShell", "v1.0", "powershell.exe"],
+  "rundll32.exe": ["rundll32.exe"],
   "schtasks.exe": ["schtasks.exe"],
   "taskkill.exe": ["taskkill.exe"],
   "where.exe": ["where.exe"],

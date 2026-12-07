@@ -56,6 +56,17 @@ export const STATION_SCRIPT = String.raw`
   var pinnedStop = byId("pinned-stop"), pinnedNote = byId("pinned-note");
   var traceDrawer = byId("trace-drawer"), traceRefresh = byId("trace-refresh");
   var traceStatus = byId("trace-status"), traceList = byId("trace-list");
+  var pocketStage = byId("pocket-stage"), pocketAvatar = byId("pocket-avatar");
+  var pocketExpression = byId("pocket-expression"), pocketDnd = byId("pocket-dnd");
+  var pocketPresence = byId("pocket-presence"), pocketStatus = byId("pocket-status");
+  var pocketBrief = byId("pocket-brief");
+  var arToggle = byId("ar-toggle"), vrmToggle = byId("vrm-toggle");
+  var vrmPreview = byId("vrm-preview"), vrmStatus = byId("vrm-status");
+  var stageCollapse = byId("stage-collapse");
+  var arOverlay = byId("ar-overlay"), arVideo = byId("ar-video"), arCanvas = byId("ar-canvas");
+  var arMoodPill = byId("ar-mood-pill"), arModePill = byId("ar-mode-pill"), arHint = byId("ar-hint");
+  var arExit = byId("ar-exit"), arScaleDown = byId("ar-scale-down");
+  var arScaleUp = byId("ar-scale-up"), arReset = byId("ar-reset");
   // Inside the app the page says so in how it names itself, and does not offer the app again.
   var inApp = /AstraNaviApp\/|AIChanApp\//.test(navigator.userAgent);
   var onAndroid = /Android/.test(navigator.userAgent);
@@ -326,16 +337,920 @@ export const STATION_SCRIPT = String.raw`
     send.hidden = on;
     thread.setAttribute("aria-busy", on ? "true" : "false");
     setActivity(on ? "thinking" : "", on ? "She is thinking" : "");
+    avatarState.thinking = Boolean(on);
+    updatePocketStatusLine();
   }
 
-  function setMood(name) {
-    if (MOODS.indexOf(name) === -1 || body.dataset.mood === name) return;
+  function setMood(name, postureName, postureHint) {
+    if (MOODS.indexOf(name) === -1) return;
+    var changed = body.dataset.mood !== name;
+    var expr = name === "neutral" ? "calm" : name;
     body.dataset.mood = name;
     mood.dataset.mood = name;
-    mood.textContent = name === "neutral" ? "calm" : name;
-    mark.classList.remove("pop");
-    void mark.offsetWidth; // lets the same little jump play again
-    mark.classList.add("pop");
+    mood.textContent = expr;
+    avatarState.mood = name;
+    avatarState.expression = expr;
+    if (postureName) avatarState.posture = String(postureName);
+    if (postureHint && typeof postureHint === "object") {
+      avatarState.headTiltDeg = Number(postureHint.headTiltDeg) || 0;
+      avatarState.energyScale = Number(postureHint.energyScale) || 1;
+    } else {
+      var defaults = MOOD_POSTURES[name] || MOOD_POSTURES.neutral;
+      avatarState.posture = defaults.name;
+      avatarState.headTiltDeg = defaults.tilt;
+      avatarState.energyScale = defaults.energy;
+    }
+    if (pocketStage) {
+      pocketStage.dataset.mood = name;
+      pocketStage.dataset.expression = expr;
+      pocketStage.dataset.posture = avatarState.posture;
+    }
+    if (pocketExpression) pocketExpression.textContent = expr;
+    if (arMoodPill) arMoodPill.textContent = expr;
+    updatePocketStatusLine();
+    if (changed) {
+      mark.classList.remove("pop");
+      void mark.offsetWidth; // lets the same little jump play again
+      mark.classList.add("pop");
+      renderAvatarOnce();
+    }
+  }
+
+  // ----- Pocket Astra live 2D sprite rig & AR Desk Mode -----
+  var MOOD_POSTURES = {
+    neutral: { name: "neutral", tilt: 0, energy: 1.0, aura: "#59c8f5", halo: "#ffe27a" },
+    happy: { name: "perk", tilt: 5, energy: 1.15, aura: "#ffe27a", halo: "#ff6fa3" },
+    excited: { name: "perk", tilt: 7, energy: 1.38, aura: "#ffe27a", halo: "#59c8f5" },
+    thinking: { name: "tilt", tilt: -8, energy: 0.9, aura: "#59c8f5", halo: "#9be2ff" },
+    surprised: { name: "lean-in", tilt: 3, energy: 1.32, aura: "#ff6fa3", halo: "#ffe27a" },
+    smug: { name: "tilt", tilt: 9, energy: 1.05, aura: "#ff6fa3", halo: "#ffe27a" },
+    worried: { name: "slump", tilt: -5, energy: 0.8, aura: "#c9cbe0", halo: "#8ea8e8" },
+    sad: { name: "slump", tilt: -9, energy: 0.72, aura: "#b8bcd6", halo: "#7f8fb5" }
+  };
+  var avatarState = {
+    mood: "neutral",
+    expression: "calm",
+    posture: "neutral",
+    headTiltDeg: 0,
+    energyScale: 1.0,
+    viseme: "closed",
+    visemeUntil: 0,
+    speaking: false,
+    thinking: false,
+    dndActive: false,
+    dndReasons: [],
+    gameActive: false,
+    gameName: null,
+    presenceState: "unknown",
+    unreadNotifications: 0,
+    queuedNotifications: 0,
+    vrmAvailable: false,
+    vrmMode: false,
+    vrmLoadedInfo: null
+  };
+  var avatarRaf = 0;
+  var avatarLoopRunning = false;
+  var arState = {
+    active: false,
+    cameraMode: "idle",
+    stream: null,
+    xrSession: null,
+    placed: true,
+    xFrac: 0.5,
+    yFrac: 0.62,
+    scale: 1.0,
+    reticleAt: 0,
+    pointers: {},
+    dragStart: null,
+    pinchStartDist: 0,
+    pinchStartScale: 1.0
+  };
+
+  function updatePocketStatusLine() {
+    if (!pocketStatus) return;
+    var bits = [];
+    if (avatarState.thinking) bits.push("Thinking…");
+    else if (avatarState.speaking) bits.push("Replying live");
+    else bits.push("Live mood: " + avatarState.expression);
+    if (avatarState.gameActive) bits.push("Game Mode" + (avatarState.gameName ? " (" + avatarState.gameName + ")" : ""));
+    else if (avatarState.dndActive) bits.push("Do Not Disturb");
+    if (avatarState.queuedNotifications > 0) bits.push(avatarState.queuedNotifications + " queued");
+    if (avatarState.unreadNotifications > 0) bits.push(avatarState.unreadNotifications + " phone notice" + (avatarState.unreadNotifications === 1 ? "" : "s"));
+    var pendingCount = Object.keys(cards).length;
+    if (pendingCount > 0) bits.push(pendingCount + " approval" + (pendingCount === 1 ? "" : "s") + " waiting");
+    pocketStatus.textContent = bits.join(" · ");
+    if (pocketDnd) {
+      pocketDnd.hidden = !avatarState.dndActive && !avatarState.gameActive;
+      pocketDnd.textContent = avatarState.gameActive
+        ? ("Game" + (avatarState.queuedNotifications > 0 ? " (" + avatarState.queuedNotifications + ")" : ""))
+        : ("DND" + (avatarState.queuedNotifications > 0 ? " (" + avatarState.queuedNotifications + ")" : ""));
+    }
+    if (pocketPresence) {
+      pocketPresence.hidden = avatarState.presenceState === "unknown";
+      pocketPresence.textContent = avatarState.presenceState;
+    }
+    if (vrmToggle) {
+      vrmToggle.hidden = !avatarState.vrmAvailable;
+      vrmToggle.dataset.active = avatarState.vrmMode ? "yes" : "";
+    }
+  }
+
+  function applyCompanionSnapshot(snap) {
+    if (!snap || typeof snap !== "object") return;
+    if (snap.mood) setMood(String(snap.mood), snap.posture, snap.postureHint);
+    avatarState.dndActive = Boolean(snap.dndActive);
+    avatarState.dndReasons = Array.isArray(snap.dndReasons) ? snap.dndReasons : [];
+    avatarState.gameActive = Boolean(snap.gameActive);
+    avatarState.gameName = snap.gameName ? String(snap.gameName) : null;
+    avatarState.unreadNotifications = Number(snap.unreadNotifications) || 0;
+    avatarState.queuedNotifications = Number(snap.queuedNotifications) || 0;
+    if (snap.presence && snap.presence.state) avatarState.presenceState = String(snap.presence.state);
+    if (typeof snap.vrmAvailable === "boolean") avatarState.vrmAvailable = snap.vrmAvailable;
+    updatePocketStatusLine();
+    renderAvatarOnce();
+  }
+
+  function driveVisemeFromText(delta) {
+    var s = String(delta || "").toLowerCase();
+    var v = "closed";
+    for (var i = s.length - 1; i >= 0; i -= 1) {
+      var ch = s[i];
+      if (ch === "a") { v = "A"; break; }
+      if (ch === "i" || ch === "y") { v = "I"; break; }
+      if (ch === "u" || ch === "w") { v = "U"; break; }
+      if (ch === "e") { v = "E"; break; }
+      if (ch === "o") { v = "O"; break; }
+    }
+    if (v !== "closed") {
+      avatarState.viseme = v;
+      avatarState.visemeUntil = Date.now() + 260;
+      renderAvatarOnce();
+    }
+  }
+
+  function drawStar(ctx, x, y, outerR, innerR, points, fill, stroke) {
+    ctx.beginPath();
+    for (var i = 0; i < points * 2; i += 1) {
+      var r = i % 2 === 0 ? outerR : innerR;
+      var angle = (Math.PI * i) / points - Math.PI / 2;
+      var px = x + Math.cos(angle) * r;
+      var py = y + Math.sin(angle) * r;
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+    if (stroke) { ctx.strokeStyle = stroke; ctx.stroke(); }
+  }
+
+  // Draws Astra Navi's layered 2D sprite rig (halo -> back hair -> body -> face -> eyes/blink -> brows -> mouth/viseme -> front bangs/hairpin -> mood overlays).
+  function drawAstraSprite(ctx, cx, cy, size, state, tSec) {
+    var palette = MOOD_POSTURES[state.mood] || MOOD_POSTURES.neutral;
+    var s = size / 220;
+    var breathe = Math.sin(tSec * (2.2 * state.energyScale)) * (2.4 * state.energyScale);
+    var excitedHop = state.mood === "excited" ? Math.abs(Math.sin(tSec * 5.2)) * -7 : 0;
+    var sadDroop = state.mood === "sad" ? 6 : (state.mood === "worried" ? 3 : 0);
+    var tiltRad = ((state.headTiltDeg + Math.sin(tSec * 1.3) * 1.4) * Math.PI) / 180;
+    // Blink cycle every ~3.4s for 140ms (disabled when happy crescent eyes already curved)
+    var blinkPhase = tSec % 3.4;
+    var blinkAmt = (blinkPhase > 3.24) ? Math.sin(((blinkPhase - 3.24) / 0.16) * Math.PI) : 0;
+    var gazeX = state.mood === "thinking" ? 4.2 : Math.sin(tSec * 0.7) * 1.6;
+    var gazeY = state.mood === "thinking" ? -2.4 : (state.mood === "sad" ? 2.2 : Math.cos(tSec * 0.5) * 0.8);
+    var activeViseme = (Date.now() < state.visemeUntil) ? state.viseme : "closed";
+
+    ctx.save();
+    ctx.translate(cx, cy + breathe * s + excitedHop * s + sadDroop * s);
+    ctx.scale(s, s);
+
+    // Layer 0: Radiant halo & cosmic aura ring
+    ctx.save();
+    var haloGrad = ctx.createRadialGradient(0, -14, 18, 0, -14, 96);
+    haloGrad.addColorStop(0, palette.aura + "55");
+    haloGrad.addColorStop(1, palette.aura + "00");
+    ctx.fillStyle = haloGrad;
+    ctx.beginPath();
+    ctx.arc(0, -14, 96, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.rotate(tSec * (state.mood === "thinking" ? 0.9 : 0.25));
+    ctx.strokeStyle = palette.halo;
+    ctx.lineWidth = 3.2;
+    ctx.setLineDash([12, 8]);
+    ctx.beginPath();
+    ctx.arc(0, -16, 76, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+
+    // Layer 1: Back twin-tail hair silhouettes (moves softly with head tilt)
+    ctx.save();
+    ctx.rotate(tiltRad * 0.45);
+    ctx.fillStyle = "#1b1f3b";
+    ctx.strokeStyle = "#111428";
+    ctx.lineWidth = 3;
+    // Left twin-tail
+    ctx.beginPath();
+    ctx.moveTo(-46, -24);
+    ctx.bezierCurveTo(-86, -8, -94, 48, -68, 84);
+    ctx.bezierCurveTo(-56, 72, -48, 42, -42, 10);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    // Right twin-tail
+    ctx.beginPath();
+    ctx.moveTo(46, -24);
+    ctx.bezierCurveTo(86, -8, 94, 48, 68, 84);
+    ctx.bezierCurveTo(56, 72, 48, 42, 42, 10);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    // Cyan inner hair tips
+    ctx.fillStyle = "#59c8f5";
+    ctx.beginPath();
+    ctx.ellipse(-70, 62, 7, 15, -0.25, 0, Math.PI * 2);
+    ctx.ellipse(70, 62, 7, 15, 0.25, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // Layer 2: Shoulders & sailor-star collar
+    ctx.save();
+    ctx.fillStyle = "#262d59";
+    ctx.strokeStyle = "#1b1f3b";
+    ctx.lineWidth = 3.2;
+    ctx.beginPath();
+    ctx.moveTo(-54, 104);
+    ctx.quadraticCurveTo(-48, 56, -18, 48);
+    ctx.lineTo(18, 48);
+    ctx.quadraticCurveTo(48, 56, 54, 104);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    // Crisp white/paper collar trim
+    ctx.fillStyle = "#fffdf6";
+    ctx.beginPath();
+    ctx.moveTo(-34, 54);
+    ctx.lineTo(0, 74);
+    ctx.lineTo(34, 54);
+    ctx.lineTo(24, 46);
+    ctx.lineTo(0, 60);
+    ctx.lineTo(-24, 46);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    // Blush bow ribbon
+    ctx.fillStyle = "#ff6fa3";
+    ctx.beginPath();
+    ctx.moveTo(0, 72);
+    ctx.lineTo(-14, 65);
+    ctx.lineTo(-12, 81);
+    ctx.closePath();
+    ctx.moveTo(0, 72);
+    ctx.lineTo(14, 65);
+    ctx.lineTo(12, 81);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = "#ffe27a";
+    ctx.beginPath();
+    ctx.arc(0, 72, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    // Neck
+    ctx.fillStyle = "#ffe7d6";
+    ctx.fillRect(-9, 36, 18, 18);
+    ctx.restore();
+
+    // Layer 3+: Head group (rotates with posture headTiltDeg)
+    ctx.save();
+    ctx.rotate(tiltRad);
+
+    // Hair back dome
+    ctx.fillStyle = "#1f254a";
+    ctx.strokeStyle = "#111428";
+    ctx.lineWidth = 3.2;
+    ctx.beginPath();
+    ctx.arc(0, -16, 58, Math.PI * 0.9, Math.PI * 2.1);
+    ctx.quadraticCurveTo(58, 28, 38, 42);
+    ctx.lineTo(-38, 42);
+    ctx.quadraticCurveTo(-58, 28, -58, -16);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Face oval
+    ctx.fillStyle = "#fff0e5";
+    ctx.strokeStyle = "#1b1f3b";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.ellipse(0, -2, 45, 47, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Cheek blush
+    var blushAlpha = (state.mood === "happy" || state.mood === "excited" || state.mood === "smug") ? 0.52 : 0.28;
+    ctx.fillStyle = "rgba(255, 111, 163, " + blushAlpha + ")";
+    ctx.beginPath();
+    ctx.ellipse(-25, 11, 9, 5, -0.1, 0, Math.PI * 2);
+    ctx.ellipse(25, 11, 9, 5, 0.1, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Layer 4: Expressive Eyes
+    function drawEye(ex, side) {
+      ctx.save();
+      ctx.translate(ex, -2);
+      if (state.mood === "happy") {
+        // Joyful smiling crescent arcs
+        ctx.strokeStyle = "#1b1f3b";
+        ctx.lineWidth = 4;
+        ctx.lineCap = "round";
+        ctx.beginPath();
+        ctx.arc(0, 4, 11, Math.PI * 1.12, Math.PI * 1.88);
+        ctx.stroke();
+        ctx.restore();
+        return;
+      }
+      if (blinkAmt > 0.65) {
+        ctx.strokeStyle = "#1b1f3b";
+        ctx.lineWidth = 3.6;
+        ctx.lineCap = "round";
+        ctx.beginPath();
+        ctx.moveTo(-11, 2);
+        ctx.quadraticCurveTo(0, 6, 11, 2);
+        ctx.stroke();
+        ctx.restore();
+        return;
+      }
+      var eyeH = state.mood === "surprised" ? 15 : (state.mood === "smug" ? 9 : 13) * (1 - blinkAmt * 0.7);
+      // Sclera
+      ctx.fillStyle = "#ffffff";
+      ctx.strokeStyle = "#1b1f3b";
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 11.5, Math.max(2.5, eyeH), 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Iris (clipped inside eye)
+      ctx.save();
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 10.5, Math.max(2, eyeH - 1), 0, 0, Math.PI * 2);
+      ctx.clip();
+      var irisGrad = ctx.createLinearGradient(0, -10, 0, 12);
+      irisGrad.addColorStop(0, "#1d2b6c");
+      irisGrad.addColorStop(0.6, "#3a8fe8");
+      irisGrad.addColorStop(1, "#7ee2ff");
+      ctx.fillStyle = irisGrad;
+      ctx.beginPath();
+      ctx.ellipse(gazeX, gazeY, 8.2, 10.2, 0, 0, Math.PI * 2);
+      ctx.fill();
+      // Pupil (starry when excited!)
+      if (state.mood === "excited") {
+        drawStar(ctx, gazeX, gazeY, 6.2, 2.8, 4, "#ffe27a", null);
+      } else {
+        ctx.fillStyle = "#131736";
+        ctx.beginPath();
+        ctx.arc(gazeX, gazeY, state.mood === "surprised" ? 3.2 : 4.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      // Catchlights
+      ctx.fillStyle = "#ffffff";
+      ctx.beginPath();
+      ctx.arc(gazeX - 3.2, gazeY - 3.8, 2.7, 0, Math.PI * 2);
+      ctx.arc(gazeX + 3.4, gazeY + 3.0, 1.4, 0, Math.PI * 2);
+      ctx.fill();
+      // Half-lid overlay for smug
+      if (state.mood === "smug") {
+        ctx.fillStyle = "#fff0e5";
+        ctx.fillRect(-14, -15, 28, 12);
+      }
+      ctx.restore();
+
+      // Upper lash line
+      ctx.strokeStyle = "#1b1f3b";
+      ctx.lineWidth = 3.4;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      if (state.mood === "smug") {
+        ctx.moveTo(-12, -3);
+        ctx.lineTo(12, -1);
+      } else {
+        ctx.moveTo(-12, -eyeH * 0.45);
+        ctx.quadraticCurveTo(0, -eyeH - 3.5, 12, -eyeH * 0.35 + (side * 0.5));
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+    drawEye(-19, -1);
+    drawEye(19, 1);
+
+    // Layer 5: Expressive Brows
+    ctx.strokeStyle = "#1b1f3b";
+    ctx.lineWidth = 3.0;
+    ctx.lineCap = "round";
+    function drawBrow(bx, side) {
+      ctx.beginPath();
+      if (state.mood === "worried" || state.mood === "sad") {
+        ctx.moveTo(bx - 9 * side, -21);
+        ctx.quadraticCurveTo(bx, -23, bx + 9 * side, -16);
+      } else if (state.mood === "surprised" || state.mood === "excited") {
+        ctx.moveTo(bx - 10, -23);
+        ctx.quadraticCurveTo(bx, -29, bx + 10, -23);
+      } else if (state.mood === "smug") {
+        ctx.moveTo(bx - 10, side < 0 ? -18 : -23);
+        ctx.quadraticCurveTo(bx, side < 0 ? -21 : -26, bx + 10, side < 0 ? -17 : -20);
+      } else if (state.mood === "thinking") {
+        ctx.moveTo(bx - 10, side < 0 ? -22 : -18);
+        ctx.quadraticCurveTo(bx, side < 0 ? -26 : -20, bx + 10, side < 0 ? -21 : -19);
+      } else {
+        ctx.moveTo(bx - 9, -20);
+        ctx.quadraticCurveTo(bx, -23, bx + 9, -20);
+      }
+      ctx.stroke();
+    }
+    drawBrow(-19, -1);
+    drawBrow(19, 1);
+
+    // Layer 6: Dynamic Mouth & Lip-Sync Visemes (A/I/U/E/O/closed)
+    ctx.save();
+    ctx.translate(0, 21);
+    ctx.strokeStyle = "#1b1f3b";
+    ctx.lineWidth = 2.8;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    if (activeViseme !== "closed") {
+      ctx.fillStyle = "#e85d87";
+      ctx.beginPath();
+      if (activeViseme === "A") ctx.ellipse(0, 2, 9, 8.5, 0, 0, Math.PI * 2);
+      else if (activeViseme === "O") ctx.ellipse(0, 2, 6.5, 7.5, 0, 0, Math.PI * 2);
+      else if (activeViseme === "U") ctx.ellipse(0, 2, 4.5, 5.2, 0, 0, Math.PI * 2);
+      else if (activeViseme === "I") ctx.ellipse(0, 1, 9.5, 4.2, 0, 0, Math.PI * 2);
+      else ctx.ellipse(0, 1.5, 8.5, 5.8, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    } else if (state.mood === "happy" || state.mood === "excited") {
+      ctx.fillStyle = "#ff6fa3";
+      ctx.beginPath();
+      ctx.moveTo(-10, -2);
+      ctx.quadraticCurveTo(0, 11, 10, -2);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    } else if (state.mood === "surprised") {
+      ctx.fillStyle = "#ff6fa3";
+      ctx.beginPath();
+      ctx.ellipse(0, 2, 5.2, 6.8, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    } else if (state.mood === "smug") {
+      ctx.beginPath();
+      ctx.moveTo(-8, 1);
+      ctx.quadraticCurveTo(2, 5, 11, -3);
+      ctx.stroke();
+    } else if (state.mood === "worried" || state.mood === "sad") {
+      ctx.beginPath();
+      ctx.moveTo(-8, 4);
+      ctx.quadraticCurveTo(0, -3, 8, 4);
+      ctx.stroke();
+    } else if (state.mood === "thinking") {
+      ctx.beginPath();
+      ctx.moveTo(-6, 1);
+      ctx.quadraticCurveTo(1, -1, 7, 2);
+      ctx.stroke();
+    } else {
+      ctx.beginPath();
+      ctx.moveTo(-7, 0);
+      ctx.quadraticCurveTo(0, 5.5, 7, 0);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // Layer 7: Front Bangs + Cyan Rim Sheen + Star Hairpin + Bouncy Ahoge
+    ctx.fillStyle = "#1f254a";
+    ctx.strokeStyle = "#111428";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(-50, -14);
+    ctx.quadraticCurveTo(-48, -64, 0, -68);
+    ctx.quadraticCurveTo(48, -64, 50, -14);
+    ctx.lineTo(41, -4);
+    ctx.lineTo(31, -24);
+    ctx.lineTo(18, -8);
+    ctx.lineTo(4, -29);
+    ctx.lineTo(-10, -9);
+    ctx.lineTo(-24, -27);
+    ctx.lineTo(-37, -6);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Hair highlight arc
+    ctx.strokeStyle = "#59c8f5";
+    ctx.lineWidth = 3.2;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    ctx.arc(0, -34, 34, Math.PI * 1.15, Math.PI * 1.48);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(0, -34, 34, Math.PI * 1.62, Math.PI * 1.82);
+    ctx.stroke();
+
+    // Bouncy ahoge
+    var ahogeWag = Math.sin(tSec * (state.mood === "excited" ? 8 : 2.6)) * 5;
+    ctx.strokeStyle = "#1b1f3b";
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(0, -66);
+    ctx.quadraticCurveTo(10 + ahogeWag, -92, 24 + ahogeWag, -78);
+    ctx.stroke();
+
+    // Signature golden star hairpin
+    drawStar(ctx, 32, -34, 11, 5, 4, "#ffe27a", "#1b1f3b");
+
+    // Layer 8: Mood Overlays
+    if (state.mood === "happy" || state.mood === "excited") {
+      var pulse = 0.85 + Math.sin(tSec * 6) * 0.18;
+      drawStar(ctx, -64, -44, 10 * pulse, 4 * pulse, 4, "#ffe27a", "#1b1f3b");
+      drawStar(ctx, 64, -48, 8 * pulse, 3.2 * pulse, 4, "#ff6fa3", "#1b1f3b");
+    } else if (state.mood === "thinking") {
+      for (var d = 0; d < 3; d += 1) {
+        var dy = Math.sin(tSec * 4 - d * 0.9) * 3;
+        ctx.fillStyle = "#59c8f5";
+        ctx.strokeStyle = "#1b1f3b";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(54 + d * 12, -46 - d * 8 + dy, 4 + d * 1.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+    } else if (state.mood === "worried") {
+      // Comic sweatdrop
+      ctx.fillStyle = "#59c8f5";
+      ctx.strokeStyle = "#1b1f3b";
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.moveTo(46, -24);
+      ctx.quadraticCurveTo(56, -8, 46, -4);
+      ctx.quadraticCurveTo(36, -8, 46, -24);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    } else if (state.mood === "surprised") {
+      ctx.fillStyle = "#ff6fa3";
+      ctx.strokeStyle = "#1b1f3b";
+      ctx.lineWidth = 2.4;
+      ctx.fillRect(54, -56, 8, 22);
+      ctx.strokeRect(54, -56, 8, 22);
+      ctx.beginPath();
+      ctx.arc(58, -26, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    } else if (state.mood === "smug") {
+      drawStar(ctx, -56, -32, 9, 3, 4, "#ff6fa3", "#1b1f3b");
+    }
+
+    ctx.restore(); // head group
+    ctx.restore(); // root
+  }
+
+  function renderAvatarOnce() {
+    var tSec = Date.now() / 1000;
+    if (pocketAvatar && typeof pocketAvatar.getContext === "function" && !avatarState.vrmMode) {
+      var ctx = pocketAvatar.getContext("2d");
+      if (ctx) {
+        var w = pocketAvatar.width || 220;
+        var h = pocketAvatar.height || 220;
+        ctx.clearRect(0, 0, w, h);
+        drawAstraSprite(ctx, w * 0.5, h * 0.54, Math.min(w, h) * 0.92, avatarState, tSec);
+      }
+    }
+    if (arState.active && arCanvas && typeof arCanvas.getContext === "function") {
+      renderArFrame(tSec);
+    }
+  }
+
+  function startAvatarLoop() {
+    if (avatarLoopRunning) return;
+    if (typeof window.requestAnimationFrame !== "function") return;
+    if (!pocketAvatar || typeof pocketAvatar.getContext !== "function") return;
+    avatarLoopRunning = true;
+    function tick() {
+      if (!avatarLoopRunning) return;
+      renderAvatarOnce();
+      avatarRaf = window.requestAnimationFrame(tick);
+    }
+    avatarRaf = window.requestAnimationFrame(tick);
+  }
+
+  function stopAvatarLoop() {
+    avatarLoopRunning = false;
+    if (avatarRaf && typeof window.cancelAnimationFrame === "function") {
+      window.cancelAnimationFrame(avatarRaf);
+    }
+    avatarRaf = 0;
+  }
+
+  // ----- AR Desk Mode (getUserMedia rear camera + WebXR hit-test probe + simulated desk fallback) -----
+  function syncArCanvasSize() {
+    if (!arCanvas) return;
+    var w = Math.max(320, window.innerWidth || 390);
+    var h = Math.max(320, window.innerHeight || 720);
+    if (arCanvas.width !== w || arCanvas.height !== h) {
+      arCanvas.width = w;
+      arCanvas.height = h;
+    }
+  }
+
+  function renderArFrame(tSec) {
+    syncArCanvasSize();
+    var ctx = arCanvas.getContext("2d");
+    if (!ctx) return;
+    var w = arCanvas.width || 390;
+    var h = arCanvas.height || 720;
+    ctx.clearRect(0, 0, w, h);
+
+    // Graceful desk surface simulator backdrop when physical camera is unavailable or denied.
+    if (arState.cameraMode !== "live") {
+      var bg = ctx.createLinearGradient(0, 0, 0, h);
+      bg.addColorStop(0, "#151a36");
+      bg.addColorStop(0.48, "#202952");
+      bg.addColorStop(0.5, "#2b2439");
+      bg.addColorStop(1, "#171422");
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, w, h);
+      // Perspective desk surface grid
+      var horizonY = h * 0.46;
+      ctx.strokeStyle = "rgba(89, 200, 245, 0.28)";
+      ctx.lineWidth = 1.5;
+      for (var row = 1; row <= 8; row += 1) {
+        var frac = (row * row) / 64;
+        var y = horizonY + frac * (h - horizonY);
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(w, y);
+        ctx.stroke();
+      }
+      for (var col = -5; col <= 5; col += 1) {
+        ctx.beginPath();
+        ctx.moveTo(w * 0.5 + col * 24, horizonY);
+        ctx.lineTo(w * 0.5 + col * (w * 0.24), h);
+        ctx.stroke();
+      }
+    }
+
+    var ax = w * arState.xFrac;
+    var ay = h * arState.yFrac;
+    var baseSize = Math.min(w, h) * 0.48 * arState.scale;
+
+    // Grounded elliptical desk contact shadow directly below Astra
+    var shadowY = ay + baseSize * 0.45;
+    var shadowRx = baseSize * 0.34;
+    var shadowRy = baseSize * 0.095;
+    var shGrad = ctx.createRadialGradient(ax, shadowY, shadowRx * 0.1, ax, shadowY, shadowRx);
+    shGrad.addColorStop(0, "rgba(9, 11, 26, 0.58)");
+    shGrad.addColorStop(0.65, "rgba(9, 11, 26, 0.24)");
+    shGrad.addColorStop(1, "rgba(9, 11, 26, 0)");
+    ctx.fillStyle = shGrad;
+    ctx.beginPath();
+    ctx.ellipse(ax, shadowY, shadowRx, shadowRy, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Placement ring pulse when freshly tapped/repositioned
+    var sincePlace = Date.now() - arState.reticleAt;
+    if (sincePlace >= 0 && sincePlace < 1200) {
+      var prog = sincePlace / 1200;
+      ctx.strokeStyle = "rgba(255, 226, 122, " + (1 - prog) + ")";
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.ellipse(ax, shadowY, shadowRx * (0.6 + prog * 0.9), shadowRy * (0.6 + prog * 0.9), 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    drawAstraSprite(ctx, ax, ay, baseSize, avatarState, tSec);
+  }
+
+  function enterArMode() {
+    if (!arOverlay || arState.active) return;
+    arState.active = true;
+    arState.reticleAt = Date.now();
+    arOverlay.hidden = false;
+    arOverlay.dataset.active = "yes";
+    arOverlay.dataset.camera = "starting";
+    if (arToggle) arToggle.dataset.active = "yes";
+    if (arMoodPill) arMoodPill.textContent = avatarState.expression;
+    if (arModePill) arModePill.textContent = "Starting camera…";
+    if (arHint) arHint.textContent = "Tap desk to place Astra, drag to move, pinch or use -/+ to scale.";
+    startAvatarLoop();
+    renderAvatarOnce();
+
+    function startCameraPassthrough(xrNote) {
+      if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== "function") {
+        arState.cameraMode = "fallback";
+        arOverlay.dataset.camera = "fallback";
+        if (arModePill) arModePill.textContent = xrNote || "Desk fallback (no camera)";
+        renderAvatarOnce();
+        return;
+      }
+      navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" } }, audio: false })
+        .then(function (stream) {
+          if (!arState.active) {
+            stream.getTracks().forEach(function (t) { t.stop(); });
+            return;
+          }
+          arState.stream = stream;
+          arState.cameraMode = "live";
+          arOverlay.dataset.camera = "live";
+          if (arVideo) {
+            arVideo.srcObject = stream;
+            if (typeof arVideo.play === "function") arVideo.play().catch(function () {});
+          }
+          if (arModePill) arModePill.textContent = xrNote || "Camera passthrough";
+          renderAvatarOnce();
+        })
+        .catch(function () {
+          if (!arState.active) return;
+          arState.cameraMode = "fallback";
+          arOverlay.dataset.camera = "fallback";
+          if (arModePill) arModePill.textContent = "Desk fallback (camera off)";
+          renderAvatarOnce();
+        });
+    }
+
+    if (navigator.xr && typeof navigator.xr.isSessionSupported === "function") {
+      navigator.xr.isSessionSupported("immersive-ar")
+        .then(function (supported) {
+          if (!arState.active) return;
+          if (supported && typeof navigator.xr.requestSession === "function") {
+            return navigator.xr.requestSession("immersive-ar", { optionalFeatures: ["hit-test", "dom-overlay"], domOverlay: { root: arOverlay } })
+              .then(function (xrSession) {
+                if (!arState.active) { xrSession.end().catch(function () {}); return; }
+                arState.xrSession = xrSession;
+                arState.cameraMode = "webxr";
+                arOverlay.dataset.camera = "webxr";
+                if (arModePill) arModePill.textContent = "WebXR Hit-Test AR";
+                xrSession.addEventListener("end", function () { arState.xrSession = null; });
+              })
+              .catch(function () { startCameraPassthrough("Camera passthrough"); });
+          }
+          startCameraPassthrough("Camera passthrough");
+        })
+        .catch(function () { startCameraPassthrough("Camera passthrough"); });
+    } else {
+      startCameraPassthrough("Camera passthrough");
+    }
+  }
+
+  function exitArMode() {
+    if (!arState.active) return;
+    arState.active = false;
+    arState.cameraMode = "idle";
+    arState.pointers = {};
+    arState.dragStart = null;
+    if (arState.stream) {
+      try { arState.stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) { /* ignore */ }
+      arState.stream = null;
+    }
+    if (arVideo) { try { arVideo.srcObject = null; } catch (e) { /* ignore */ } }
+    if (arState.xrSession) {
+      try { arState.xrSession.end().catch(function () {}); } catch (e) { /* ignore */ }
+      arState.xrSession = null;
+    }
+    if (arOverlay) {
+      arOverlay.hidden = true;
+      arOverlay.dataset.active = "no";
+      arOverlay.dataset.camera = "idle";
+    }
+    if (arToggle) arToggle.dataset.active = "";
+  }
+
+  function toggleVrmPreview() {
+    if (!avatarState.vrmAvailable) return;
+    avatarState.vrmMode = !avatarState.vrmMode;
+    if (pocketStage) pocketStage.dataset.mode = avatarState.vrmMode ? "vrm" : "2d";
+    if (vrmPreview) vrmPreview.hidden = !avatarState.vrmMode;
+    if (vrmToggle) vrmToggle.dataset.active = avatarState.vrmMode ? "yes" : "";
+    if (!avatarState.vrmMode) {
+      renderAvatarOnce();
+      return;
+    }
+    if (avatarState.vrmLoadedInfo) {
+      if (vrmStatus) vrmStatus.textContent = avatarState.vrmLoadedInfo;
+      return;
+    }
+    if (!token || !session) return;
+    if (vrmStatus) vrmStatus.textContent = "Fetching local VRM…";
+    fetch("/api/avatar/vrm", {
+      headers: { Authorization: "Bearer " + token, "X-Session": session },
+      cache: "no-store"
+    })
+      .then(function (resp) {
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
+        var modelName = resp.headers.get("x-avatar-name") || "Local VRM";
+        return resp.arrayBuffer().then(function (buf) { return { name: modelName, bytes: buf.byteLength }; });
+      })
+      .then(function (info) {
+        var kb = Math.max(1, Math.round(info.bytes / 1024));
+        avatarState.vrmLoadedInfo = info.name + " (" + kb + " KB GLB) · " + avatarState.expression;
+        if (vrmStatus) vrmStatus.textContent = avatarState.vrmLoadedInfo;
+      })
+      .catch(function () {
+        avatarState.vrmMode = false;
+        if (vrmPreview) vrmPreview.hidden = true;
+        if (pocketStage) pocketStage.dataset.mode = "2d";
+        if (vrmToggle) vrmToggle.dataset.active = "";
+      });
+  }
+
+  if (arToggle) arToggle.addEventListener("click", enterArMode);
+  if (arExit) arExit.addEventListener("click", exitArMode);
+  if (vrmToggle) vrmToggle.addEventListener("click", toggleVrmPreview);
+  if (stageCollapse) {
+    stageCollapse.addEventListener("click", function () {
+      if (!pocketStage) return;
+      var collapsed = pocketStage.classList.toggle("collapsed");
+      stageCollapse.textContent = collapsed ? "Show" : "Hide";
+      stageCollapse.setAttribute("aria-expanded", collapsed ? "false" : "true");
+    });
+  }
+  if (arScaleDown) {
+    arScaleDown.addEventListener("click", function () {
+      arState.scale = Math.max(0.45, Number((arState.scale - 0.15).toFixed(2)));
+      renderAvatarOnce();
+    });
+  }
+  if (arScaleUp) {
+    arScaleUp.addEventListener("click", function () {
+      arState.scale = Math.min(2.2, Number((arState.scale + 0.15).toFixed(2)));
+      renderAvatarOnce();
+    });
+  }
+  if (arReset) {
+    arReset.addEventListener("click", function () {
+      arState.xFrac = 0.5;
+      arState.yFrac = 0.62;
+      arState.scale = 1.0;
+      arState.reticleAt = Date.now();
+      renderAvatarOnce();
+    });
+  }
+  if (arCanvas) {
+    arCanvas.addEventListener("pointerdown", function (ev) {
+      if (!arState.active) return;
+      var rect = arCanvas.getBoundingClientRect ? arCanvas.getBoundingClientRect() : { left: 0, top: 0, width: 390, height: 720 };
+      var w = rect.width || arCanvas.width || 390;
+      var h = rect.height || arCanvas.height || 720;
+      var px = (ev.clientX || 0) - rect.left;
+      var py = (ev.clientY || 0) - rect.top;
+      arState.pointers[ev.pointerId || 1] = { x: px, y: py };
+      var keys = Object.keys(arState.pointers);
+      if (keys.length === 1) {
+        arState.xFrac = Math.max(0.12, Math.min(0.88, px / w));
+        arState.yFrac = Math.max(0.22, Math.min(0.82, py / h));
+        arState.reticleAt = Date.now();
+        arState.dragStart = { x: px, y: py };
+        renderAvatarOnce();
+      } else if (keys.length === 2) {
+        var p1 = arState.pointers[keys[0]];
+        var p2 = arState.pointers[keys[1]];
+        arState.pinchStartDist = Math.hypot(p2.x - p1.x, p2.y - p1.y) || 1;
+        arState.pinchStartScale = arState.scale;
+      }
+    });
+    arCanvas.addEventListener("pointermove", function (ev) {
+      if (!arState.active) return;
+      var pid = ev.pointerId || 1;
+      if (!arState.pointers[pid]) return;
+      var rect = arCanvas.getBoundingClientRect ? arCanvas.getBoundingClientRect() : { left: 0, top: 0, width: 390, height: 720 };
+      var w = rect.width || arCanvas.width || 390;
+      var h = rect.height || arCanvas.height || 720;
+      var px = (ev.clientX || 0) - rect.left;
+      var py = (ev.clientY || 0) - rect.top;
+      arState.pointers[pid] = { x: px, y: py };
+      var keys = Object.keys(arState.pointers);
+      if (keys.length === 1) {
+        arState.xFrac = Math.max(0.12, Math.min(0.88, px / w));
+        arState.yFrac = Math.max(0.22, Math.min(0.82, py / h));
+        renderAvatarOnce();
+      } else if (keys.length >= 2) {
+        var p1 = arState.pointers[keys[0]];
+        var p2 = arState.pointers[keys[1]];
+        var dist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+        if (arState.pinchStartDist > 0 && dist > 0) {
+          arState.scale = Math.max(0.45, Math.min(2.2, arState.pinchStartScale * (dist / arState.pinchStartDist)));
+          renderAvatarOnce();
+        }
+      }
+    });
+    function releaseArPointer(ev) {
+      delete arState.pointers[ev.pointerId || 1];
+      if (Object.keys(arState.pointers).length < 2) arState.pinchStartDist = 0;
+    }
+    arCanvas.addEventListener("pointerup", releaseArPointer);
+    arCanvas.addEventListener("pointercancel", releaseArPointer);
+    arCanvas.addEventListener("wheel", function (ev) {
+      if (!arState.active) return;
+      if (ev.preventDefault) ev.preventDefault();
+      var delta = (ev.deltaY || 0) > 0 ? -0.08 : 0.08;
+      arState.scale = Math.max(0.45, Math.min(2.2, arState.scale + delta));
+      renderAvatarOnce();
+    }, { passive: false });
   }
 
   // ----- a mission's step, waiting for a yes or a no -----
@@ -563,6 +1478,7 @@ export const STATION_SCRIPT = String.raw`
   function captureCameraCard(id) {
     var card = cameraCards[id];
     if (!card || !card.ready || card.busy || card.done || !token || !session) return;
+    exitArMode();
     activeCameraCaptureId = id;
     if (canNativeCamera()) {
       card.busy = true;
@@ -1058,13 +1974,20 @@ export const STATION_SCRIPT = String.raw`
         myName = String(message.device || "");
         keep(NAME_KEY, myName);
         appOnOffer = message.app === true;
+        if (typeof message.vrmAvailable === "boolean") avatarState.vrmAvailable = message.vrmAvailable;
         offerApp();
+        updatePocketStatusLine();
+        startAvatarLoop();
+        renderAvatarOnce();
         pullNativeOutbox();
         drainOutbox();
         if (pendingCameraHash) {
           pendingCameraHash = null;
           loadPendingCameraRequests();
         }
+        break;
+      case "mood-snapshot":
+        applyCompanionSnapshot(message);
         break;
       case "recent":
         thread.textContent = "";
@@ -1086,12 +2009,15 @@ export const STATION_SCRIPT = String.raw`
         break;
       case "reply-start":
         written = "";
+        avatarState.speaking = true;
+        updatePocketStatusLine();
         bubble = add("hers", "", "");
         break;
       case "text":
         if (!bubble) { written = ""; bubble = add("hers", "", ""); }
         written += String(message.delta || "");
         writeRich(bubble, written);
+        driveVisemeFromText(message.delta);
         // Words are arriving: whatever she was doing or waiting for before them is over.
         if (activity.dataset.kind === "tool" || activity.dataset.kind === "waiting") {
           setActivity("thinking", "She is answering");
@@ -1099,6 +2025,11 @@ export const STATION_SCRIPT = String.raw`
         arrived();
         break;
       case "reply-end":
+        avatarState.speaking = false;
+        avatarState.viseme = "closed";
+        avatarState.visemeUntil = 0;
+        updatePocketStatusLine();
+        renderAvatarOnce();
         if (bubble && !written.trim()) {
           thread.removeChild(bubble.parentNode.parentNode);
           trim();
@@ -1109,7 +2040,39 @@ export const STATION_SCRIPT = String.raw`
         setThinking(message.state === "thinking");
         break;
       case "mood":
-        setMood(String(message.mood || ""));
+        setMood(String(message.mood || ""), message.posture, message.postureHint);
+        break;
+      case "dnd":
+        avatarState.dndActive = Boolean(message.active);
+        avatarState.dndReasons = Array.isArray(message.reasons) ? message.reasons : [];
+        avatarState.gameActive = Boolean(message.gameActive);
+        avatarState.gameName = message.gameName ? String(message.gameName) : null;
+        avatarState.queuedNotifications = Number(message.queuedNotifications) || 0;
+        updatePocketStatusLine();
+        break;
+      case "presence":
+        if (message.state) avatarState.presenceState = String(message.state);
+        updatePocketStatusLine();
+        break;
+      case "phone-notification":
+        avatarState.queuedNotifications = Number(message.queuedNotifications) || 0;
+        avatarState.unreadNotifications = Number(message.unreadNotifications) || 0;
+        if (message.preview && (message.action === "delivered" || message.action === "flushed")) {
+          if (pocketBrief) {
+            pocketBrief.textContent = String(message.preview);
+            pocketBrief.hidden = false;
+          }
+        }
+        updatePocketStatusLine();
+        break;
+      case "welcome-back":
+        if (message.mood) setMood(String(message.mood), "perk");
+        if (message.summary && pocketBrief) {
+          pocketBrief.textContent = String(message.summary);
+          pocketBrief.hidden = false;
+        }
+        if (message.summary) add("note", String(message.summary), "");
+        updatePocketStatusLine();
         break;
       case "activity":
         if (message.label) setActivity("tool", String(message.label));
@@ -1176,6 +2139,8 @@ export const STATION_SCRIPT = String.raw`
   function unpaired(words) {
     token = null;
     session = null;
+    exitArMode();
+    stopAvatarLoop();
     cancelVoiceCapture();
     dropCards();
     renderPinned(null);
@@ -1405,6 +2370,8 @@ export const STATION_SCRIPT = String.raw`
   function signedOut(words) {
     session = null;
     try { if (app && typeof app.setApprovalSession === "function") app.setApprovalSession(""); } catch (e) { /* ignore */ }
+    exitArMode();
+    stopAvatarLoop();
     cancelVoiceCapture();
     dropCards();
     renderPinned(null);
@@ -1505,6 +2472,8 @@ export const STATION_SCRIPT = String.raw`
   // The app has left the foreground: whoever opens it next is asked again.
   window.astraNaviLock = window.aiChanLock = function () {
     if (!token) return;
+    exitArMode();
+    stopAvatarLoop();
     cancelVoiceCapture();
     if (session) post("/sign-out", {}, true).catch(function () { /* it ends here all the same */ });
     session = null;

@@ -2237,3 +2237,96 @@ describe("camera borrow and PC commands on the station page", () => {
     expect(page.byId("command-output").textContent).toBe("");
   });
 });
+
+describe("Pocket Astra live 2D avatar and AR Desk Mode", () => {
+  it("updates Pocket Astra expression, posture, DND badge, presence badge, and welcome-back brief from live SSE events", async () => {
+    const page = openPage({ paired: true });
+    await settle();
+    await page.signIn();
+    const stream = page.streams[0];
+    if (!stream) throw new Error("Expected SSE stream");
+    stream.open();
+    await settle();
+    stream.sendTogether([
+      { type: "hello", device: "Pixel 9", app: false, vrmAvailable: true },
+      {
+        type: "mood-snapshot",
+        mood: "thinking",
+        expression: "thinking",
+        posture: "tilt",
+        dndActive: true,
+        dndReasons: ["game"],
+        gameActive: true,
+        gameName: "Hades II",
+        presence: { state: "home", source: "wifi", deviceName: "Pixel 9", updatedAt: null },
+        unreadNotifications: 0,
+        queuedNotifications: 1,
+        vrmAvailable: true,
+      },
+    ]);
+    await settle();
+
+    expect(page.byId("pocket-stage").dataset["mood"]).toBe("thinking");
+    expect(page.byId("pocket-stage").dataset["posture"]).toBe("tilt");
+    expect(page.byId("pocket-expression").textContent).toBe("thinking");
+    expect(page.byId("pocket-status").textContent).toContain("Live mood: thinking");
+    expect(page.byId("pocket-dnd").hidden).toBe(false);
+    expect(page.byId("pocket-dnd").textContent).toContain("Game (1)");
+    expect(page.byId("pocket-presence").hidden).toBe(false);
+    expect(page.byId("pocket-presence").textContent).toBe("home");
+    expect(page.byId("vrm-toggle").hidden).toBe(false);
+
+    stream.sendTogether([
+      { type: "mood", mood: "excited", posture: "perk" },
+      {
+        type: "welcome-back",
+        summary: "Welcome back! 1 notification (Messages: Mom: Dinner at 7?).",
+        mood: "happy",
+      },
+    ]);
+    await settle();
+
+    expect(page.byId("pocket-stage").dataset["mood"]).toBe("happy");
+    expect(page.byId("pocket-brief").hidden).toBe(false);
+    expect(page.byId("pocket-brief").textContent).toContain("Mom: Dinner at 7?");
+  });
+
+  it("opens AR Desk Mode with graceful fallback and exits cleanly on Exit AR or sign-out", async () => {
+    const page = openPage({ paired: true });
+    await settle();
+    await page.signIn();
+    const stream = page.streams[0];
+    if (!stream) throw new Error("Expected SSE stream");
+    stream.open();
+    await settle();
+    stream.sendTogether([
+      { type: "hello", device: "Pixel 9", app: false },
+      { type: "mood", mood: "smug", posture: "tilt" },
+    ]);
+    await settle();
+
+    expect(page.byId("ar-overlay").hidden).toBe(true);
+    page.byId("ar-toggle").click();
+    await settle();
+
+    expect(page.byId("ar-overlay").hidden).toBe(false);
+    expect(page.byId("ar-overlay").dataset["active"]).toBe("yes");
+    expect(page.byId("ar-overlay").dataset["camera"]).toBe("fallback");
+    expect(page.byId("ar-mood-pill").textContent).toBe("smug");
+
+    // Live mood update propagates into active AR overlay HUD
+    stream.send({ type: "mood", mood: "excited", posture: "perk" });
+    await settle();
+    expect(page.byId("ar-mood-pill").textContent).toBe("excited");
+
+    // Scale controls and exit cleanly deactivate AR overlay
+    page.byId("ar-scale-up").click();
+    page.byId("ar-reset").click();
+    page.byId("ar-exit").click();
+    await settle();
+
+    expect(page.byId("ar-overlay").hidden).toBe(true);
+    expect(page.byId("ar-overlay").dataset["active"]).toBe("no");
+    expect(page.byId("ar-overlay").dataset["camera"]).toBe("idle");
+  });
+});

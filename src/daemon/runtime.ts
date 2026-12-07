@@ -312,6 +312,8 @@ import {
   type SpatialContext,
 } from "../core/spatialBinding.ts";
 import { excerpt, StandingOrders } from "../core/standingOrders.ts";
+import { CompanionSenses } from "../core/companionSenses.ts";
+import { MoodStateChannel } from "../core/moodStream.ts";
 import { sealLegacyStationFiles, tidyDeviceName } from "../core/station.ts";
 import { describeShipStatus, findAlerts, readShipStatus } from "../core/status.ts";
 import { HerStore } from "../core/store.ts";
@@ -793,6 +795,8 @@ export class AstraDaemon {
   private continuity: SessionContinuityManager | null = null;
   /** Shared cross-device dispatcher used by Station `/api/command` and `crossDevice.*` RPCs. */
   private crossDeviceDispatcher: CrossDeviceDispatcher | null = null;
+  private companionSenses: CompanionSenses | null = null;
+  private readonly moodChannel = new MoodStateChannel("neutral");
   private searchBudget: SearchBudget | null = null;
   private fleet: Fleet | null = null;
   private mcpHub: McpHub | null = null;
@@ -4100,6 +4104,50 @@ export class AstraDaemon {
     // Station, and one a phone leaves is the one `continuity.claim` finds.
     this.continuity = new SessionContinuityManager({ enabled: true });
 
+    this.companionSenses = new CompanionSenses({
+      doNotDisturb: () => this.config.value.doNotDisturb,
+      inGame: () => this.gameWatch?.current()?.game ?? null,
+      skipApps: () => this.config.value.notices.skip,
+      adapter: this.platformAdapter ?? undefined,
+      getPendingApprovals: () => this.approvalDesk?.cards() ?? [],
+      getMissionsSummary: () => {
+        const pinned = this.board?.pinnedView() ?? null;
+        return {
+          completed: pinned?.state === "completed" ? [pinned.title] : [],
+          waiting:
+            pinned &&
+            (pinned.state === "awaiting_approval" ||
+              pinned.state === "blocked" ||
+              pinned.state === "planned")
+              ? [pinned.title]
+              : [],
+          running: pinned?.state === "running" ? [pinned.title] : [],
+          pinned,
+        };
+      },
+      onDeliverNotifications: (_items, summary) => {
+        this.initiative?.raise({
+          kind: "alert",
+          requested: false,
+          outsideText: true,
+          text: summary,
+          plain: summary,
+        });
+      },
+      onWelcomeBack: (briefing) => {
+        this.initiative?.raise({
+          kind: "briefing",
+          requested: true,
+          outsideText: true,
+          text: briefing.summary,
+          plain: briefing.summary,
+        });
+      },
+      onMood: (mood, postureHint) => {
+        this.moodChannel.update(mood, postureHint);
+      },
+    });
+
     this.reach = new Reach({
       config: this.config,
       sight: this.sight,
@@ -4137,6 +4185,15 @@ export class AstraDaemon {
       onStationChanged: () => this.uiBridge.onPresenceChanged?.(),
       continuity: this.continuity,
       crossDevice: () => this.crossDeviceDispatcher,
+      companionSenses: this.companionSenses,
+      moodChannel: this.moodChannel,
+      getMemorySyncBridge: () => {
+        try {
+          return this.ensureSyncSubsystem().bridge;
+        } catch {
+          return this.syncBridge;
+        }
+      },
       approvals: {
         cards: () => this.approvalDesk?.cards() ?? [],
         answer: (id, allowed, device) =>
@@ -4709,6 +4766,7 @@ export class AstraDaemon {
       adapter: this.platformAdapter ?? undefined,
       antiCheatGuard: this.antiCheatGuard ?? undefined,
       onStarted: (game) => {
+        this.companionSenses?.onGameStarted(game);
         this.uiBridge.onStageReaction?.("game-started", game);
         this.uiBridge.onFullscreenGameStarted?.(game);
         if (this.config.value.yieldToGames) {
@@ -4716,6 +4774,7 @@ export class AstraDaemon {
         }
       },
       onEnded: (game, minutes) => {
+        this.companionSenses?.onGameEnded(game, minutes);
         this.uiBridge.onStageReaction?.("game-ended", game);
         this.uiBridge.onFullscreenGameEnded?.(game);
         if (this.uiBridge.onGameEnded) {

@@ -1,0 +1,397 @@
+{
+  "about": [
+    "Shared wire protocol fixture for Astra Watch Station (watchOS) and Pocket Astra (iOS).",
+    "Read by both ios-app/Tests/AstraStationCoreTests/WatchCompanionClientTests.swift (macOS Swift XCTest)",
+    "and ios-app/Tests/AstraStationCoreTests/verify-companion-protocol.mjs (live Node/Station conformance verifier on Linux)."
+  ],
+  "contractVersion": 1,
+  "sample": {
+    "address": "https://127.0.0.1:47821/",
+    "deviceToken": "fixture-device-token-000000000000000000000",
+    "session": "fixture-session-AAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "newerSession": "fixture-session-BBBBBBBBBBBBBBBBBBBBBBBBBBB",
+    "approvalId": "approvalCardId_0000012345",
+    "secondApprovalId": "approvalCardId_0000067890",
+    "bssidRaw": "aa:bb:cc:dd:ee:0f",
+    "bssidSha256": "44887ae3ae778719853d7473e5cc2d5dbf3f7fca1c942ff36f0e92791bf9eae7",
+    "deviceName": "Captain iPhone"
+  },
+  "endpoints": {
+    "companionState": "/api/companion/state",
+    "moodStream": "/api/mood/stream",
+    "companionApprove": "/api/companion/approve",
+    "companionPtt": "/api/companion/ptt",
+    "companionDnd": "/api/companion/dnd",
+    "phonePresence": "/api/phone/presence",
+    "offlineTurnsSync": "/api/sync/offline-turns"
+  },
+  "companionState": {
+    "bearerOnly": {
+      "request": {
+        "method": "GET",
+        "path": "/api/companion/state",
+        "headers": {
+          "Authorization": "Bearer {deviceToken}",
+          "Accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "mood": "happy",
+          "expression": "happy",
+          "posture": "attentive",
+          "status": "idle",
+          "activeMission": {
+            "id": "mission-01",
+            "title": "Render nightly build",
+            "state": "running",
+            "doneSteps": 2,
+            "totalSteps": 5,
+            "wake": null
+          },
+          "pendingApprovalsCount": 1,
+          "pendingApprovals": [],
+          "dndActive": false,
+          "dndReasons": [],
+          "gameActive": false,
+          "gameName": null,
+          "presence": {
+            "state": "home",
+            "source": "wifi",
+            "deviceName": "Captain iPhone",
+            "updatedAt": "2026-12-06T18:00:00.000Z"
+          },
+          "unreadNotifications": 2,
+          "queuedNotifications": 0,
+          "vrmAvailable": false,
+          "vrmUrl": null,
+          "authenticatedSession": false,
+          "timestamp": "2026-12-06T18:00:01.000Z"
+        }
+      }
+    },
+    "authenticatedSession": {
+      "request": {
+        "method": "GET",
+        "path": "/api/companion/state",
+        "headers": {
+          "Authorization": "Bearer {deviceToken}",
+          "X-Session": "{session}",
+          "Accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "mood": "thinking",
+          "expression": "thinking",
+          "posture": "focused",
+          "status": "idle",
+          "activeMission": {
+            "id": "mission-01",
+            "title": "Render nightly build",
+            "state": "waiting",
+            "doneSteps": 2,
+            "totalSteps": 5,
+            "wake": "Waiting for approval"
+          },
+          "pendingApprovalsCount": 1,
+          "pendingApprovals": [
+            {
+              "id": "{approvalId}",
+              "mission": "Render nightly build",
+              "missionId": "mission-01",
+              "step": 3,
+              "steps": 5,
+              "title": "Publish artifacts",
+              "where": "this PC",
+              "command": "npm run publish:local",
+              "reason": "Needs your go-ahead before publishing.",
+              "askedAt": "2026-12-06T18:00:00.000Z"
+            }
+          ],
+          "dndActive": false,
+          "dndReasons": [],
+          "gameActive": false,
+          "gameName": null,
+          "presence": {
+            "state": "home",
+            "source": "wifi",
+            "deviceName": "Captain iPhone",
+            "updatedAt": "2026-12-06T18:00:00.000Z"
+          },
+          "unreadNotifications": 0,
+          "queuedNotifications": 0,
+          "vrmAvailable": false,
+          "vrmUrl": null,
+          "authenticatedSession": true,
+          "timestamp": "2026-12-06T18:00:02.000Z"
+        }
+      }
+    }
+  },
+  "approvals": {
+    "approve": {
+      "request": {
+        "method": "POST",
+        "path": "/api/companion/approve",
+        "headers": {
+          "Authorization": "Bearer {deviceToken}",
+          "X-Session": "{session}",
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "id": "{approvalId}",
+          "allow": true
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "ok": true,
+          "id": "{approvalId}",
+          "allow": true
+        }
+      }
+    },
+    "deny": {
+      "request": {
+        "method": "POST",
+        "path": "/api/companion/approve",
+        "headers": {
+          "Authorization": "Bearer {deviceToken}",
+          "X-Session": "{session}",
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "id": "{secondApprovalId}",
+          "allow": false
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "ok": true,
+          "id": "{secondApprovalId}",
+          "allow": false
+        }
+      }
+    },
+    "alreadySettled": {
+      "status": 409,
+      "body": {
+        "error": "That question has been answered already, or is no longer asked."
+      }
+    },
+    "sessionExpired": {
+      "status": 401,
+      "body": {
+        "error": "Sign in first.",
+        "need": "sign-in"
+      }
+    }
+  },
+  "ptt": {
+    "textTurn": {
+      "request": {
+        "method": "POST",
+        "path": "/api/companion/ptt",
+        "headers": {
+          "Authorization": "Bearer {deviceToken}",
+          "X-Session": "{session}",
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "text": "Status check on my build?",
+          "waitForReplyMs": 12000
+        }
+      },
+      "repliedResponse": {
+        "status": 200,
+        "body": {
+          "ok": true,
+          "status": "replied",
+          "transcript": "Status check on my build?",
+          "reply": "All green! Step 2 of 5 finished two minutes ago.",
+          "mood": "happy",
+          "expression": "happy",
+          "at": "2026-12-06T18:01:00.000Z"
+        }
+      },
+      "acceptedResponse": {
+        "status": 202,
+        "body": {
+          "ok": true,
+          "status": "accepted",
+          "transcript": "Status check on my build?",
+          "reply": null,
+          "mood": "thinking",
+          "expression": "thinking",
+          "at": "2026-12-06T18:01:00.000Z"
+        }
+      }
+    },
+    "binaryWavTurn": {
+      "request": {
+        "method": "POST",
+        "path": "/api/companion/ptt",
+        "headers": {
+          "Authorization": "Bearer {deviceToken}",
+          "X-Session": "{session}",
+          "Content-Type": "audio/wav",
+          "X-Wait-Reply-Ms": "12000"
+        }
+      },
+      "maxVoiceBytes": 2097152
+    }
+  },
+  "presence": {
+    "away": {
+      "request": {
+        "method": "POST",
+        "path": "/api/phone/presence",
+        "headers": {
+          "Authorization": "Bearer {deviceToken}",
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "state": "away",
+          "source": "wifi",
+          "deviceName": "Captain iPhone",
+          "bssidHash": "44887ae3ae778719853d7473e5cc2d5dbf3f7fca1c942ff36f0e92791bf9eae7",
+          "timestamp": 1765044060000,
+          "immediate": true
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "ok": true,
+          "state": "away",
+          "previousState": "home",
+          "changed": true,
+          "pendingTransition": false,
+          "action": "lock-dry-run",
+          "locked": false,
+          "welcomeBack": null,
+          "at": "2026-12-06T18:01:00.000Z"
+        }
+      }
+    },
+    "home": {
+      "request": {
+        "method": "POST",
+        "path": "/api/phone/presence",
+        "headers": {
+          "Authorization": "Bearer {deviceToken}",
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "state": "home",
+          "source": "combined",
+          "deviceName": "Captain iPhone",
+          "bssidHash": "44887ae3ae778719853d7473e5cc2d5dbf3f7fca1c942ff36f0e92791bf9eae7",
+          "timestamp": 1765044120000,
+          "immediate": true
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "ok": true,
+          "state": "home",
+          "previousState": "away",
+          "changed": true,
+          "pendingTransition": false,
+          "action": "welcome-back",
+          "locked": false,
+          "welcomeBack": {
+            "deviceName": "Captain iPhone",
+            "summary": "Welcome back! 1 queued message while you were away.",
+            "deliveredCount": 1,
+            "unreadNotifications": 1,
+            "completedMissions": [],
+            "waitingMissions": [],
+            "waitingApprovals": [],
+            "mood": "happy",
+            "at": "2026-12-06T18:02:00.000Z"
+          },
+          "at": "2026-12-06T18:02:00.000Z"
+        }
+      }
+    }
+  },
+  "offlineSync": {
+    "request": {
+      "method": "POST",
+      "path": "/api/sync/offline-turns",
+      "headers": {
+        "Authorization": "Bearer {deviceToken}",
+        "X-Session": "{session}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "deviceId": "ios-pocket-astra-fixture",
+        "turns": [
+          {
+            "id": "watch-turn-0001",
+            "said": "Remember I left the camera battery on the desk charger.",
+            "reply": "Got it, I'll remember the camera battery is on your desk charger.",
+            "at": "2026-12-06T18:03:00.000Z",
+            "mood": "happy",
+            "model": "ios-local-small",
+            "memories": [
+              {
+                "id": "mem-watch-0001",
+                "kind": "fact",
+                "text": "Camera battery is on the desk charger.",
+                "tags": ["gear", "desk"]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "initialResponse": {
+      "status": 200,
+      "body": {
+        "ok": true,
+        "accepted": 1,
+        "duplicates": 0,
+        "rejected": 0,
+        "memoriesSynced": 1,
+        "episodesSynced": 1,
+        "issues": [],
+        "syncedTurnIds": ["watch-turn-0001"]
+      }
+    },
+    "duplicateResponse": {
+      "status": 200,
+      "body": {
+        "ok": true,
+        "accepted": 0,
+        "duplicates": 1,
+        "rejected": 0,
+        "memoriesSynced": 0,
+        "episodesSynced": 0,
+        "issues": [],
+        "syncedTurnIds": ["watch-turn-0001"]
+      }
+    }
+  },
+  "haptics": {
+    "patterns": {
+      "approval_waiting": ["notification", "directionUp"],
+      "mission_complete": ["success"],
+      "urgent": ["retry", "notification", "directionUp"],
+      "acknowledged": ["click"]
+    }
+  },
+  "ancs": {
+    "serviceUUID": "7905F431-B5CE-4E99-A40F-4B1E122D00D0",
+    "notificationSourceUUID": "9FBF120D-6301-42D9-8C58-25E699A21DBD",
+    "controlPointUUID": "69D1D8F3-45E1-49A8-9821-9BBDFDAAD9D9",
+    "dataSourceUUID": "22EAC6E9-24D6-4BB5-BE44-B36ACE7C7BFB"
+  }
+}
