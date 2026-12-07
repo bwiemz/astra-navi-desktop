@@ -86,6 +86,15 @@ import { LocalEngine, type EngineStatus } from "../core/engine.ts";
 import { detectEnvironment, type EnvironmentFacts } from "../core/environment.ts";
 import { EpisodicGraph } from "../core/episodic.ts";
 import { ExclusionPolicy } from "../core/exclusionPolicy.ts";
+import {
+  FastVoiceTimerManager,
+  tryHandleFastVoiceCommand,
+  warmFastVoiceEarcons,
+  type FastVoiceAudioFrame,
+  type FastVoiceCommandResult,
+  type FastVoiceLatencyTelemetry,
+} from "../core/fastVoiceCommands.ts";
+import type { DesktopApp } from "../core/apps.ts";
 import { Fleet } from "../core/fleet.ts";
 import { GameWatch } from "../core/gameWatch.ts";
 import { GuidedCoach, type CoachOverlayPayload } from "../core/guidedCoach.ts";
@@ -149,6 +158,13 @@ import {
   type DreamingWindowState,
 } from "../core/memoryDreamer.ts";
 import { ApprovalDesk, type ApprovalCard } from "../core/missionApproval.ts";
+import {
+  getDefaultMissionInbox,
+  MissionInboxStore,
+  setDefaultMissionInbox,
+  type MissionInboxActRequest,
+  type MissionInboxSource,
+} from "../core/missionInbox.ts";
 import {
   describeFrom,
   describeMission,
@@ -261,6 +277,7 @@ import {
   historyFile,
   journalFile,
   memoryFile,
+  missionInboxFile,
   missionsFile,
   modelsDir,
   ordersFile,
@@ -274,6 +291,7 @@ import {
   storeFile,
   tracesFile,
   trainingPairsFile,
+  voiceTimersFile,
   workspaceDir,
 } from "../core/paths.ts";
 import {
@@ -859,6 +877,10 @@ export class AstraDaemon {
   private missions: MissionControl | null = null;
   private approvalDesk: ApprovalDesk | null = null;
   private board: MissionBoard | null = null;
+  private missionInbox: MissionInboxStore | null = null;
+  private fastVoiceTimers: FastVoiceTimerManager | null = null;
+  private voiceMuteState: { mic: boolean; voice: boolean } = { mic: false, voice: false };
+  private readonly fastVoiceTelemetry: FastVoiceLatencyTelemetry[] = [];
   private semanticResolver: SemanticResolver | null = null;
   private guidedCoach: GuidedCoach | null = null;
   private spatialBinder: SpatialContextBinder | null = null;
@@ -1272,6 +1294,18 @@ export class AstraDaemon {
   }
   getMissionBoard(): MissionBoard | null {
     return this.board;
+  }
+  getMissionInbox(): MissionInboxStore | null {
+    return this.missionInbox;
+  }
+  getFastVoiceTimers(): FastVoiceTimerManager | null {
+    return this.fastVoiceTimers;
+  }
+  getFastVoiceTelemetry(): readonly FastVoiceLatencyTelemetry[] {
+    return [...this.fastVoiceTelemetry];
+  }
+  getVoiceMuteState(): { mic: boolean; voice: boolean } {
+    return { ...this.voiceMuteState };
   }
   getPlatformAdapter(): PlatformAdapter | null {
     return this.platformAdapter;
@@ -4337,6 +4371,55 @@ export class AstraDaemon {
       },
     });
 
+    this.missionInbox = new MissionInboxStore({
+      file: missionInboxFile(this.dataPath),
+      encryptedStore,
+      snapshotUndo: () =>
+        this.safetyHandle?.snapshotUndo ?? this.brain?.getSafetyServices().snapshotUndo,
+      onStopTask: async (task) => {
+        this.uiBridge.onVoiceStopSpeaking?.();
+        if (this.voice) {
+          void this.voice.then((built) => built.interrupt()).catch(() => undefined);
+        }
+        this.brain?.interrupt();
+        if (task.missionId) {
+          await this.board?.cancel(task.missionId, { from: "pc" }).catch(() => undefined);
+        }
+      },
+      stopMission: async (missionId, ctx) =>
+        (await this.board?.cancel(
+          missionId,
+          ctx.source === "phone"
+            ? { from: "device", name: ctx.deviceName ?? "Phone" }
+            : { from: "pc" },
+        )) ?? false,
+      rollbackMission: async (missionId) => (await this.board?.rollback(missionId)) ?? false,
+      answerApproval: (approvalId, allowed, ctx) =>
+        (ctx.source === "phone"
+          ? this.approvalDesk?.answerFromDevice(approvalId, allowed, ctx.deviceName ?? "Phone")
+          : this.approvalDesk?.answerFromPc(approvalId, allowed)) ?? false,
+    });
+    await this.missionInbox.load();
+    setDefaultMissionInbox(this.missionInbox);
+
+    this.fastVoiceTimers = new FastVoiceTimerManager({
+      file: voiceTimersFile(this.dataPath),
+      encryptedStore,
+      onExpired: (timer) => {
+        const label =
+          timer.label === "timer" ? "Your timer is done." : `Your ${timer.label} timer is done.`;
+        this.showNotice(label);
+        this.initiative?.raise({
+          kind: "reminder",
+          requested: true,
+          text: label,
+          plain: label,
+        });
+      },
+    });
+    await this.fastVoiceTimers.start();
+    warmFastVoiceEarcons();
+
     this.reach = new Reach({
       config: this.config,
       sight: this.sight,
@@ -4402,6 +4485,51 @@ export class AstraDaemon {
             from: "device",
             name: tidyDeviceName(device.name),
           }) ?? Promise.resolve(false),
+      },
+      missionInbox: {
+        snapshot: () =>
+          this.missionInbox?.snapshot() ?? {
+            version: 1,
+            activeObjective: null,
+            verifiedOutcomes: [],
+            nextDecision: null,
+            items: [],
+            lastActionableTaskId: null,
+            updatedAt: new Date().toISOString(),
+          },
+        whereWereWe: (taskId) =>
+          this.missionInbox?.whereWereWe(taskId) ?? {
+            taskId: null,
+            objective: null,
+            verified: [],
+            nextDecision: null,
+            spokenSummary: "Nothing is currently active in the Mission Inbox.",
+          },
+        act: async (req, device) => {
+          if (!this.missionInbox) {
+            throw new Error("Mission Inbox is not initialized.");
+          }
+          return this.missionInbox.act(req, {
+            source: "phone",
+            deviceName: tidyDeviceName(device.name),
+          });
+        },
+        subscribe: (listener) => this.missionInbox?.subscribe(listener) ?? (() => undefined),
+      },
+      onFastVoiceCommand: async ({ transcript, device, eosAtMs }) => {
+        const fast = await this.handleFastVoiceUtterance(transcript, {
+          eosAtMs,
+          source: "phone",
+          deviceName: tidyDeviceName(device.name),
+        });
+        if (!fast.matched) return { matched: false };
+        return {
+          matched: true,
+          ok: fast.ok,
+          reply: fast.reply,
+          earcon: fast.earcon,
+          telemetry: fast.telemetry,
+        };
       },
       traces: () => forShow(this.awayTraces.list()),
       onResetAsked: (device) => {
@@ -5121,11 +5249,13 @@ export class AstraDaemon {
       offer: (card) => {
         this.ipcServer?.broadcastEvent("approval:offered", card);
         this.ipcServer?.broadcastEvent("presence:changed", {});
+        void this.missionInbox?.syncFromApprovalCard(card).catch(() => undefined);
         return this.reach?.station?.offerApproval(card);
       },
       withdraw: (id) => {
         this.ipcServer?.broadcastEvent("approval:withdrawn", { id });
         this.ipcServer?.broadcastEvent("presence:changed", {});
+        void this.missionInbox?.clearDecision(id).catch(() => undefined);
         return this.reach?.station?.withdrawApproval(id);
       },
       gameOn: () => (this.gameWatch?.current()?.game ?? null) !== null,
@@ -5187,6 +5317,9 @@ export class AstraDaemon {
         this.reach?.updatePinnedMission(pinned);
         this.ipcServer?.broadcastEvent("mission:changed", { pinned });
         this.ipcServer?.broadcastEvent("presence:changed", {});
+        if (pinned) {
+          void this.missionInbox?.syncFromMission(pinned).catch(() => undefined);
+        }
       },
       onSteered: (mission, entry) => {
         if (entry.by.from === "device") {
@@ -5622,6 +5755,66 @@ export class AstraDaemon {
   }
 
   /**
+   * Zero-LLM instant voice command fast path firing BEFORE any LLM call.
+   * Handles timers, mute/unmute, stop/cancel, undo, safe app launch, and
+   * task status / "Where were we?" with immediate PCM16 earcon sound + telemetry.
+   */
+  async handleFastVoiceUtterance(
+    utterance: string,
+    options: {
+      eosAtMs?: number;
+      source?: MissionInboxSource;
+      deviceName?: string;
+      onAudioFrame?: (frame: FastVoiceAudioFrame) => void;
+      listApps?: () => Promise<DesktopApp[]>;
+      openApp?: (id: string) => Promise<DesktopApp>;
+    } = {},
+  ): Promise<FastVoiceCommandResult> {
+    return tryHandleFastVoiceCommand(utterance, {
+      eosAtMs: options.eosAtMs,
+      source: options.source ?? "voice",
+      ...(options.deviceName ? { deviceName: options.deviceName } : {}),
+      timers: this.fastVoiceTimers,
+      missionInbox: this.missionInbox,
+      gameWatch: this.gameWatch,
+      setMuted: (muted, target) => {
+        if (target === "mic" || target === "all") this.voiceMuteState.mic = muted;
+        if (target === "voice" || target === "all") {
+          this.voiceMuteState.voice = muted;
+          if (muted) {
+            this.uiBridge.onVoiceStopSpeaking?.();
+            if (this.voice) {
+              void this.voice.then((built) => built.interrupt()).catch(() => undefined);
+            }
+          }
+        }
+      },
+      stopSpeaking: () => {
+        this.uiBridge.onVoiceStopSpeaking?.();
+        if (this.voice) {
+          void this.voice.then((built) => built.interrupt()).catch(() => undefined);
+        }
+      },
+      interruptTurn: () => {
+        this.brain?.interrupt();
+      },
+      policyContext: () =>
+        this.brain?.standingPolicy() ?? {
+          workspace: this.workspacePath,
+          privateDirs: this.herPrivateDirs(),
+          handsOff: this.config.value.handsOff,
+        },
+      ...(options.listApps ? { listApps: options.listApps } : {}),
+      ...(options.openApp ? { openApp: options.openApp } : {}),
+      ...(options.onAudioFrame ? { onAudioFrame: options.onAudioFrame } : {}),
+      onTelemetry: (telemetry) => {
+        this.fastVoiceTelemetry.push(telemetry);
+        if (this.fastVoiceTelemetry.length > 200) this.fastVoiceTelemetry.shift();
+      },
+    });
+  }
+
+  /**
    * What turns sound into words here, built by the first request for it. Building it loads no
    * model: the model loads for the first stretch of sound with words in it.
    */
@@ -5810,6 +6003,23 @@ export class AstraDaemon {
     if (!text.trim()) throw new Error("chat.send requires non-empty text.");
     const taskId =
       typeof params.taskId === "string" && params.taskId.trim() ? params.taskId.trim() : "default";
+    if (params.spoken === true) {
+      const fast = await this.handleFastVoiceUtterance(text, {
+        source: params.away === true ? "phone" : "voice",
+        onAudioFrame: (frame) => {
+          onEvent?.("voice.audio", {
+            earcon: frame.earcon,
+            sampleRate: frame.sampleRate,
+            channels: frame.channels,
+            pcm16le: frame.pcm16le.toString("base64"),
+          });
+        },
+      });
+      if (fast.matched) {
+        onEvent?.("text", { delta: fast.reply });
+        return { ok: true, taskId, reply: fast.reply };
+      }
+    }
     const dryRun = params.dryRun === true || this.brain.isDryRunMode();
     let parsedOverride: TurnModelOverride | undefined;
     if (params.modelOverride !== undefined) {
@@ -6446,6 +6656,60 @@ export class AstraDaemon {
           durationMs: Math.round((spoken.samples.length / spoken.sampleRate) * 1000),
           voice: spoken.voice,
         };
+      },
+      "voice.fastCommand": async (params, ctx) => {
+        const utterance = typeof params["utterance"] === "string" ? params["utterance"] : "";
+        if (!utterance.trim()) throw new Error('voice.fastCommand requires "utterance".');
+        const eosAtMs = typeof params["eosAtMs"] === "number" ? params["eosAtMs"] : undefined;
+        const result = await this.handleFastVoiceUtterance(utterance, {
+          eosAtMs,
+          source: "voice",
+          onAudioFrame: (frame) => {
+            ctx.emitEvent("voice.audio", {
+              earcon: frame.earcon,
+              sampleRate: frame.sampleRate,
+              channels: frame.channels,
+              pcm16le: frame.pcm16le.toString("base64"),
+            });
+          },
+        });
+        if (!result.matched) return { matched: false };
+        return {
+          matched: true,
+          ok: result.ok,
+          commandKind: result.commandKind,
+          reply: result.reply,
+          earcon: result.earcon,
+          telemetry: result.telemetry,
+        };
+      },
+      "mission.inbox.get": (params) => {
+        const taskId = typeof params["taskId"] === "string" ? params["taskId"] : undefined;
+        return {
+          ok: true,
+          inbox: this.missionInbox?.snapshot() ?? null,
+          whereWereWe: this.missionInbox?.whereWereWe(taskId) ?? null,
+        };
+      },
+      "mission.inbox.act": async (params) => {
+        if (!this.missionInbox) throw new Error("Mission Inbox is not initialized.");
+        const action = String(params["action"] ?? "");
+        if (
+          action !== "where_were_we" &&
+          action !== "stop" &&
+          action !== "undo" &&
+          action !== "decide"
+        ) {
+          throw new Error('mission.inbox.act requires action "where_were_we", "stop", "undo", or "decide".');
+        }
+        const req: MissionInboxActRequest = {
+          action,
+          ...(typeof params["taskId"] === "string" ? { taskId: params["taskId"] } : {}),
+          ...(typeof params["decisionId"] === "string" ? { decisionId: params["decisionId"] } : {}),
+          ...(typeof params["allow"] === "boolean" ? { allow: params["allow"] } : {}),
+          ...(typeof params["option"] === "string" ? { option: params["option"] } : {}),
+        };
+        return this.missionInbox.act(req, { source: "cli" });
       },
       // Returns at once: the download goes on in the background, and `model.recall.status`
       // tells when it is done.
@@ -7275,6 +7539,7 @@ export class AstraDaemon {
     this.vaultRagRootsKey = "";
     this.vaultRagIndexing = null;
     this.reminders?.stop();
+    this.fastVoiceTimers?.stop();
     this.orders?.dispose();
     this.noticeWatch?.dispose();
     this.agendaWatch?.stop();
@@ -7313,6 +7578,11 @@ export class AstraDaemon {
       this.ipcServer = null;
 
       await this.reach?.dispose().catch(() => undefined);
+      await this.fastVoiceTimers?.flush().catch(() => undefined);
+      await this.missionInbox?.flush().catch(() => undefined);
+      if (getDefaultMissionInbox() === this.missionInbox) {
+        setDefaultMissionInbox(null);
+      }
       await this.visionSidecar?.dispose().catch(() => undefined);
       this.visionSidecar = null;
       await this.windowsAgentPlatform?.dispose().catch(() => undefined);

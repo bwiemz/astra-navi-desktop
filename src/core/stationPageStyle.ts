@@ -552,6 +552,18 @@ input[type="checkbox"] { width: 26px; height: 26px; flex: none; padding: 0; acce
 .pinned-steer button { min-height: 42px; padding: 8px 14px; }
 .pinned-actions { display: flex; gap: 8px; }
 .pinned-actions button { min-height: 40px; padding: 6px 12px; font-size: 0.85rem; }
+.inbox-card { background: var(--card); }
+.inbox-badge { background: var(--lemon); }
+.inbox-section { display: flex; flex-direction: column; gap: 4px; }
+.inbox-label { font-size: 0.76rem; font-weight: 800; text-transform: uppercase; letter-spacing: 0.04em; color: var(--soft); }
+.inbox-verified { margin: 0; padding-left: 1.2em; display: flex; flex-direction: column; gap: 4px; font-size: 0.85rem; }
+.inbox-decision { padding: 8px 10px; background: var(--lemon); color: #1b1f3b; border: 2px solid var(--line); display: flex; flex-direction: column; gap: 6px; }
+.inbox-decision .inbox-label { color: #1b1f3b; }
+.inbox-decision-prompt { font-size: 0.88rem; font-weight: 800; }
+.inbox-decision-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.inbox-decision-actions button { min-height: 36px; padding: 5px 12px; font-size: 0.82rem; box-shadow: 2px 2px 0 var(--line); }
+.inbox-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 2px; }
+.inbox-actions button { min-height: 38px; padding: 6px 11px; font-size: 0.82rem; box-shadow: 2px 2px 0 var(--line); }
 .camera-asks { background: var(--sky); }
 .commands-box select {
   width: 100%;

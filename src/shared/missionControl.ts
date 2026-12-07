@@ -3,6 +3,7 @@ import type { DurableMission, MissionStep, MissionThreadEntry } from "../core/mi
 import type { ReplayReport } from "../core/replay.ts";
 import type { RuleAuditFinding, RuleAuditSeverity } from "../core/ruleAudit.ts";
 import type { CompiledSkillStatus } from "../core/skillCompiler.ts";
+import type { MissionInboxSnapshot } from "./missionInbox.ts";
 
 /**
  * Shared types and pure graph builders for the standalone Mission Control & Memory
@@ -141,6 +142,7 @@ export interface ReplayTurnView {
 
 export interface MissionControlSnapshot {
   generatedAt: string;
+  missionInbox?: MissionInboxSnapshot;
   missions: MissionDagView[];
   memories: MemoryInspectorItem[];
   episodes: EpisodeInspectorItem[];

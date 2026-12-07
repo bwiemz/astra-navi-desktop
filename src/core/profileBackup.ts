@@ -255,6 +255,8 @@ const KEPT_ACROSS_RESTORE: ReadonlySet<string> = new Set([
   SEALED_SINCE_FILE,
   "a2a-nonces.enc",
   "search-count.enc",
+  "mission-inbox.enc",
+  "voice-timers.enc",
 ]);
 /**
  * The same, for files named after what they hold: each recorded workflow

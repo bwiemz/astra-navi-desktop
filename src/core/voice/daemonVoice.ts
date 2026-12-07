@@ -3,6 +3,14 @@ import { join } from "node:path";
 import { env } from "@huggingface/transformers";
 import { KokoroTTS } from "kokoro-js";
 import type { Config } from "../config.ts";
+import {
+  getFastVoiceEarcon,
+  tryHandleFastVoiceCommand,
+  type EarconKind,
+  type FastVoiceCommandContext,
+  type FastVoiceCommandResult,
+  type PreRenderedEarcon,
+} from "../fastVoiceCommands.ts";
 import { LANGUAGE_CODES, LANGUAGES, type LanguageCode } from "../languages.ts";
 import { loadFromVerifiedHub } from "../verifiedHub.ts";
 import { ONNX_VOICE_PRESETS, OnnxVoice, type KokoroLikeEngine } from "./onnxVoice.ts";
@@ -185,6 +193,8 @@ export class DaemonVoice {
   private pending = 0;
   private restTimer: NodeJS.Timeout | null = null;
   private disposed = false;
+  private activeAbort: AbortController | null = null;
+  private interruptGeneration = 0;
   /** Settles when every model that was let go has been freed. */
   private freeing: Promise<void> = Promise.resolve();
 
@@ -246,7 +256,8 @@ export class DaemonVoice {
     this.pending += 1;
     if (this.restTimer) clearTimeout(this.restTimer);
     this.restTimer = null;
-    const spoken = this.queue.then(() => this.speakNow(plan, request));
+    const gen = this.interruptGeneration;
+    const spoken = this.queue.then(() => this.speakNow(plan, request, gen));
     this.queue = spoken.then(
       () => undefined,
       () => undefined,
@@ -257,6 +268,48 @@ export class DaemonVoice {
       this.pending -= 1;
       this.restWhenQuiet();
     }
+  }
+
+  /**
+   * Immediately interrupts active and queued TTS playback (for instant "stop" voice commands).
+   * Returns true if any speech was in flight or queued.
+   */
+  interrupt(): boolean {
+    const hadActive = this.pending > 0 || this.activeAbort !== null;
+    this.interruptGeneration += 1;
+    this.activeAbort?.abort();
+    return hadActive;
+  }
+
+  /** Returns a pre-rendered in-memory PCM16 earcon cue with zero Kokoro load latency. */
+  instantCue(kind: EarconKind): PreRenderedEarcon {
+    return getFastVoiceEarcon(kind);
+  }
+
+  /**
+   * Evaluates an utterance against the zero-LLM fast voice command path before any LLM turn.
+   * Automatically wires `stopSpeaking` to `this.interrupt()` and optional non-blocking short-phrase TTS.
+   */
+  async tryFastCommand(
+    utterance: string,
+    ctx: FastVoiceCommandContext = {},
+  ): Promise<FastVoiceCommandResult> {
+    return tryHandleFastVoiceCommand(utterance, {
+      ...ctx,
+      stopSpeaking: () => {
+        this.interrupt();
+        ctx.stopSpeaking?.();
+      },
+      speakShortPhrase:
+        ctx.speakShortPhrase ??
+        ((phrase) => {
+          if (this.disposed) return;
+          const st = this.status();
+          if (!st.enabled) return;
+          if (!this.engineLoaded && !this.isOnDisk() && !this.options.loadEngine) return;
+          void this.speak({ text: phrase }).catch(() => undefined);
+        }),
+    });
   }
 
   /** Frees the model unless she is speaking. It loads again by itself when next asked. */
@@ -334,44 +387,59 @@ export class DaemonVoice {
     }
   }
 
-  private async speakNow(plan: SpeechPlan, request: SpeechRequest): Promise<Speech> {
+  private async speakNow(plan: SpeechPlan, request: SpeechRequest, gen: number): Promise<Speech> {
     // The settings may have changed, or the daemon stopped, while this waited its turn.
     this.assertOn();
     const cancelled = (): DaemonVoiceError =>
       new DaemonVoiceError("cancelled", "The request ended before she had finished speaking.");
-    if (request.signal?.aborted) throw cancelled();
+    if (gen !== this.interruptGeneration || request.signal?.aborted) throw cancelled();
+    const localAbort = new AbortController();
+    const onExternalAbort = (): void => localAbort.abort();
+    request.signal?.addEventListener("abort", onExternalAbort, { once: true });
+    this.activeAbort = localAbort;
     const maxSamples =
       request.maxAudioBytes === undefined ? Infinity : Math.floor(request.maxAudioBytes / 2);
     const parts: Float32Array[] = [];
     let total = 0;
     let sampleRate = 24_000;
-    // Clause by clause, so that a request that ended or grew too long stops there.
-    for await (const chunk of plan.backend.synthesizeStream(plan.text, plan.language)) {
-      if (this.disposed) {
-        throw new DaemonVoiceError("stopped", "The daemon is stopping, so she cannot speak.");
+    try {
+      // Clause by clause, so that a request that ended or grew too long stops there.
+      for await (const chunk of plan.backend.synthesizeStream(plan.text, plan.language)) {
+        if (this.disposed) {
+          throw new DaemonVoiceError("stopped", "The daemon is stopping, so she cannot speak.");
+        }
+        if (
+          gen !== this.interruptGeneration ||
+          localAbort.signal.aborted ||
+          request.signal?.aborted
+        ) {
+          throw cancelled();
+        }
+        if (parts.length === 0) sampleRate = chunk.sampleRate;
+        total += chunk.samples.length;
+        if (total > maxSamples) {
+          throw new DaemonVoiceError(
+            "audio_too_long",
+            `That is too long to speak in one request (more than about ${Math.floor(maxSamples / sampleRate)} seconds of speech). Send it in parts.`,
+          );
+        }
+        parts.push(chunk.samples);
       }
-      if (request.signal?.aborted) throw cancelled();
-      if (parts.length === 0) sampleRate = chunk.sampleRate;
-      total += chunk.samples.length;
-      if (total > maxSamples) {
-        throw new DaemonVoiceError(
-          "audio_too_long",
-          `That is too long to speak in one request (more than about ${Math.floor(maxSamples / sampleRate)} seconds of speech). Send it in parts.`,
-        );
+      if (total === 0) {
+        // Said as a failure: an empty sound handed back would look like speech that worked.
+        throw new DaemonVoiceError("empty_text", "There was nothing in that text to speak.");
       }
-      parts.push(chunk.samples);
+      const samples = new Float32Array(total);
+      let offset = 0;
+      for (const part of parts) {
+        samples.set(part, offset);
+        offset += part.length;
+      }
+      return { samples, sampleRate, voice: plan.voice };
+    } finally {
+      request.signal?.removeEventListener("abort", onExternalAbort);
+      if (this.activeAbort === localAbort) this.activeAbort = null;
     }
-    if (total === 0) {
-      // Said as a failure: an empty sound handed back would look like speech that worked.
-      throw new DaemonVoiceError("empty_text", "There was nothing in that text to speak.");
-    }
-    const samples = new Float32Array(total);
-    let offset = 0;
-    for (const part of parts) {
-      samples.set(part, offset);
-      offset += part.length;
-    }
-    return { samples, sampleRate, voice: plan.voice };
   }
 
   /** The one loaded model, loading it if this is the first request (or the first since a rest). */

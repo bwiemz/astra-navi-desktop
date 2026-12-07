@@ -1,0 +1,427 @@
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { DesktopApp } from "../src/core/apps.ts";
+import {
+  clearFastVoiceTelemetry,
+  FastVoiceTimerManager,
+  getFastVoiceEarcon,
+  getFastVoiceTelemetry,
+  parseFastVoiceCommand,
+  tryHandleFastVoiceCommand,
+  warmFastVoiceEarcons,
+  type ActiveVoiceTimer,
+  type FastVoiceAudioFrame,
+  type FastVoiceLatencyTelemetry,
+} from "../src/core/fastVoiceCommands.ts";
+import { GameWatch } from "../src/core/gameWatch.ts";
+import { MissionInboxStore } from "../src/core/missionInbox.ts";
+import { SnapshotUndoManager } from "../src/core/snapshotUndo.ts";
+import { DaemonVoice } from "../src/core/voice/daemonVoice.ts";
+import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { standInVoice } from "./helpers/standInVoice.ts";
+
+const cleanups: (() => Promise<void>)[] = [];
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop();
+    if (fn) await fn().catch(() => undefined);
+  }
+  clearFastVoiceTelemetry();
+  vi.restoreAllMocks();
+});
+
+async function tempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  cleanups.push(() => rm(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+const TEST_APPS: readonly DesktopApp[] = [
+  {
+    id: "code",
+    name: "Visual Studio Code",
+    description: "Code Editing",
+    keywords: ["vscode", "vs code", "editor"],
+  },
+  {
+    id: "com.epicgames.UnrealEditor",
+    name: "Unreal Editor",
+    description: "Unreal Engine 5",
+    keywords: ["unreal", "ue5", "engine"],
+  },
+  {
+    id: "firefox",
+    name: "Firefox",
+    description: "Web Browser",
+    keywords: ["browser", "web"],
+  },
+];
+
+describe("fastVoiceCommands", () => {
+  it("parses everyday commands deterministically without hijacking normal conversation", () => {
+    expect(parseFastVoiceCommand("set a 5 minute timer")).toEqual({
+      kind: "timer",
+      subcommand: "set",
+      durationMs: 5 * 60_000,
+      label: "timer",
+    });
+    expect(parseFastVoiceCommand("timer 30 seconds for pasta")).toEqual({
+      kind: "timer",
+      subcommand: "set",
+      durationMs: 30_000,
+      label: "pasta",
+    });
+    expect(parseFastVoiceCommand("Hey Astra, cancel the pasta timer!")).toEqual({
+      kind: "timer",
+      subcommand: "cancel",
+      labelQuery: "pasta",
+      all: false,
+    });
+    expect(parseFastVoiceCommand("cancel timer")).toEqual({
+      kind: "timer",
+      subcommand: "cancel",
+      labelQuery: null,
+      all: false,
+    });
+    expect(parseFastVoiceCommand("how much time left")).toEqual({
+      kind: "timer",
+      subcommand: "status",
+      labelQuery: null,
+    });
+
+    expect(parseFastVoiceCommand("mute")).toEqual({ kind: "mute", muted: true, target: "all" });
+    expect(parseFastVoiceCommand("mute mic")).toEqual({ kind: "mute", muted: true, target: "mic" });
+    expect(parseFastVoiceCommand("mute Astra")).toEqual({
+      kind: "mute",
+      muted: true,
+      target: "voice",
+    });
+    expect(parseFastVoiceCommand("unmute voice")).toEqual({
+      kind: "mute",
+      muted: false,
+      target: "voice",
+    });
+
+    expect(parseFastVoiceCommand("stop")).toEqual({ kind: "stop" });
+    expect(parseFastVoiceCommand("stop that")).toEqual({ kind: "stop" });
+    expect(parseFastVoiceCommand("cancel that")).toEqual({ kind: "stop" });
+    expect(parseFastVoiceCommand("belay that")).toEqual({ kind: "stop" });
+
+    expect(parseFastVoiceCommand("undo that")).toEqual({ kind: "undo" });
+    expect(parseFastVoiceCommand("undo last action")).toEqual({ kind: "undo" });
+
+    expect(parseFastVoiceCommand("open VS Code")).toEqual({
+      kind: "app_launch",
+      query: "VS Code",
+    });
+    expect(parseFastVoiceCommand("launch Unreal")).toEqual({
+      kind: "app_launch",
+      query: "Unreal",
+    });
+    expect(parseFastVoiceCommand("open Firefox")).toEqual({
+      kind: "app_launch",
+      query: "Firefox",
+    });
+
+    expect(parseFastVoiceCommand("where were we?")).toEqual({
+      kind: "task_status",
+      variant: "where_were_we",
+    });
+    expect(parseFastVoiceCommand("task status")).toEqual({
+      kind: "task_status",
+      variant: "status",
+    });
+    expect(parseFastVoiceCommand("what are you doing")).toEqual({
+      kind: "task_status",
+      variant: "status",
+    });
+
+    // Must NOT hijack normal conversation or shell injection attempts!
+    expect(parseFastVoiceCommand("Can you explain how a 5 minute timer works in Rust?")).toBeNull();
+    expect(parseFastVoiceCommand("open Firefox; rm -rf /")).toBeNull();
+    expect(parseFastVoiceCommand("launch $(whoami)")).toBeNull();
+    expect(parseFastVoiceCommand("open https://example.com")).toBeNull();
+    expect(parseFastVoiceCommand("open README.md")).toBeNull();
+    expect(parseFastVoiceCommand("open a discussion about UE5 Lumen")).toBeNull();
+  });
+
+  it("pre-renders non-silent 24kHz PCM16 earcons for every cue kind", () => {
+    warmFastVoiceEarcons();
+    for (const kind of [
+      "confirm",
+      "timer_set",
+      "stopped",
+      "muted",
+      "status",
+      "timer_expired",
+    ] as const) {
+      const earcon = getFastVoiceEarcon(kind);
+      expect(earcon.sampleRate).toBe(24_000);
+      expect(earcon.channels).toBe(1);
+      expect(earcon.pcm16le.length).toBeGreaterThan(200);
+      let peak = 0;
+      for (let i = 0; i + 1 < earcon.pcm16le.length; i += 2) {
+        peak = Math.max(peak, Math.abs(earcon.pcm16le.readInt16LE(i)));
+      }
+      expect(peak).toBeGreaterThan(500);
+    }
+  });
+
+  it("manages timers durably across restarts and emits expiration alerts", async () => {
+    const dir = await tempDir("astra-timers-");
+    const timerFile = join(dir, "voice-timers.json");
+    let now = 1_700_000_000_000;
+    const expired: ActiveVoiceTimer[] = [];
+
+    const mgr1 = new FastVoiceTimerManager({
+      file: timerFile,
+      now: () => now,
+      onExpired: (t) => expired.push(t),
+    });
+    await mgr1.start();
+    cleanups.push(async () => mgr1.stop());
+
+    const setRes = await tryHandleFastVoiceCommand("timer 30 seconds for pasta", {
+      timers: mgr1,
+    });
+    expect(setRes.matched).toBe(true);
+    if (!setRes.matched) throw new Error("expected match");
+    expect(setRes.ok).toBe(true);
+    expect(setRes.earcon).toBe("timer_set");
+    expect(setRes.reply).toContain("30 seconds");
+    expect(setRes.reply).toContain("pasta");
+    expect(existsSync(timerFile)).toBe(true);
+
+    // Reload into a brand-new manager instance to verify durable persistence!
+    mgr1.stop();
+    const mgr2 = new FastVoiceTimerManager({
+      file: timerFile,
+      now: () => now,
+      onExpired: (t) => expired.push(t),
+    });
+    await mgr2.start();
+    cleanups.push(async () => mgr2.stop());
+
+    expect(mgr2.listActive()).toHaveLength(1);
+    expect(mgr2.listActive()[0]?.label).toBe("pasta");
+
+    // Advance 10 seconds and check remaining time
+    now += 10_000;
+    const leftRes = await tryHandleFastVoiceCommand("how much time left", { timers: mgr2 });
+    expect(leftRes.matched).toBe(true);
+    if (leftRes.matched) {
+      expect(leftRes.reply).toContain("20 seconds");
+      expect(leftRes.reply).toContain("pasta");
+    }
+
+    // Advance past expiration and verify expiration alert fires!
+    now += 25_000;
+    const fired = mgr2.tick();
+    expect(fired).toHaveLength(1);
+    expect(expired).toHaveLength(1);
+    expect(expired[0]?.label).toBe("pasta");
+
+    // Set two timers and cancel the named one specifically
+    await tryHandleFastVoiceCommand("set a 5 minute timer for tea", { timers: mgr2 });
+    await tryHandleFastVoiceCommand("set a 10 minute timer for laundry", { timers: mgr2 });
+    expect(mgr2.listActive()).toHaveLength(2);
+
+    const cancelNamed = await tryHandleFastVoiceCommand("cancel the tea timer", { timers: mgr2 });
+    expect(cancelNamed.matched).toBe(true);
+    if (cancelNamed.matched) {
+      expect(cancelNamed.ok).toBe(true);
+      expect(cancelNamed.cancelledTimers?.map((t) => t.label)).toEqual(["tea"]);
+    }
+    expect(mgr2.listActive().map((t) => t.label)).toEqual(["laundry"]);
+  });
+
+  it("routes stop to interrupt active TTS + halt Mission Inbox task, and undo to real snapshotUndo rollback", async () => {
+    const dir = await tempDir("astra-voice-stop-undo-");
+    const targetFile = join(dir, "shader-config.txt");
+    await writeFile(targetFile, "ORIGINAL_CONTENT\n", "utf8");
+
+    const undoMgr = new SnapshotUndoManager({
+      snapshotRoot: join(dir, "snapshots"),
+      unsealedForTestsOnly: true,
+    });
+    const snap = await undoMgr.capturePreChange({
+      tool: "write_file",
+      paths: [targetFile],
+      reason: "Update shader config",
+      workspace: dir,
+    });
+    await writeFile(targetFile, "MODIFIED_BY_TASK\n", "utf8");
+    await undoMgr.recordPostChange(snap.snapshotId);
+
+    const inbox = new MissionInboxStore({
+      file: join(dir, "inbox.json"),
+      snapshotUndo: undoMgr,
+    });
+    await inbox.upsertTask({
+      taskId: "task-shader-1",
+      title: "Update shader config",
+      summary: "Adjusted lighting config",
+      status: "running",
+      progress: "Step 1/2",
+      snapshotId: snap.snapshotId,
+    });
+    await inbox.recordVerifiedOutcome({
+      taskId: "task-shader-1",
+      label: "Config backup captured",
+      detail: snap.snapshotId,
+    });
+
+    // Real DaemonVoice with gated stand-in engine so we prove stop interrupts active TTS!
+    let unblockClause!: () => void;
+    const gate = new Promise<void>((r) => {
+      unblockClause = r;
+    });
+    const stand = standInVoice({ gate });
+    const slowVoice = new DaemonVoice({
+      cacheDir: join(dir, "speech"),
+      settings: () => ({
+        speak: "always",
+        name: "af_heart",
+        design: "bright",
+        speed: 1,
+        engine: "light",
+        alwaysListening: false,
+        otherNames: [],
+        needsName: false,
+      }),
+      language: () => "en",
+      loadEngine: stand.loadEngine,
+    });
+    cleanups.push(() => slowVoice.dispose());
+
+    const activeSpeechOutcome = slowVoice
+      .speak({
+        text: "First long sentence. Second long sentence.",
+      })
+      .then(
+        () => null,
+        (err: unknown) => err,
+      );
+    await new Promise((r) => setTimeout(r, 15));
+
+    const frames: FastVoiceAudioFrame[] = [];
+    const telemetryLog: FastVoiceLatencyTelemetry[] = [];
+    let turnInterrupted = false;
+
+    const stopRes = await slowVoice.tryFastCommand("stop that", {
+      missionInbox: inbox,
+      interruptTurn: () => {
+        turnInterrupted = true;
+      },
+      onAudioFrame: (f) => frames.push(f),
+      onTelemetry: (t) => telemetryLog.push(t),
+    });
+    unblockClause();
+    const activeErr = await activeSpeechOutcome;
+    expect(activeErr).toBeInstanceOf(Error);
+    expect((activeErr as Error).message).toMatch(/ended|interrupted/i);
+
+    expect(stopRes.matched).toBe(true);
+    if (!stopRes.matched) throw new Error("expected stop match");
+    expect(stopRes.ok).toBe(true);
+    expect(stopRes.earcon).toBe("stopped");
+    expect(turnInterrupted).toBe(true);
+    expect(inbox.snapshot().activeObjective?.status).toBe("stopped");
+    expect(inbox.snapshot().lastActionableTaskId).toBe("task-shader-1");
+    expect(frames).toHaveLength(1);
+    expect(telemetryLog).toHaveLength(1);
+
+    // Immediately say "undo that" -> rolls back the EXACT SAME task's file on disk!
+    const undoRes = await slowVoice.tryFastCommand("undo that", {
+      missionInbox: inbox,
+      onAudioFrame: (f) => frames.push(f),
+    });
+    expect(undoRes.matched).toBe(true);
+    if (!undoRes.matched) throw new Error("expected undo match");
+    expect(undoRes.ok).toBe(true);
+    expect(await readFile(targetFile, "utf8")).toBe("ORIGINAL_CONTENT\n");
+    expect(inbox.snapshot().activeObjective?.status).toBe("undone");
+  });
+
+  it("enforces app launch lookup + permission checks and records active GameWatch telemetry", async () => {
+    const dir = await tempDir("astra-voice-app-game-");
+    const gameWatch = new GameWatch({
+      file: join(dir, "play-log.json"),
+      look: async () => "Cyberpunk2077.exe",
+    });
+    await gameWatch.start();
+    await gameWatch.look();
+    await gameWatch.look();
+    cleanups.push(() => gameWatch.stop());
+
+    const launched: string[] = [];
+    const okLaunch = await tryHandleFastVoiceCommand("open VS Code", {
+      gameWatch,
+      listApps: async () => [...TEST_APPS],
+      openApp: async (id) => {
+        launched.push(id);
+        return TEST_APPS.find((a) => a.id === id) as DesktopApp;
+      },
+      policyContext: { workspace: dir },
+    });
+    expect(okLaunch.matched).toBe(true);
+    if (!okLaunch.matched) throw new Error("expected app_launch match");
+    expect(okLaunch.ok).toBe(true);
+    expect(launched).toEqual(["code"]);
+    expect(okLaunch.telemetry.gameActive).toBe(true);
+    expect(okLaunch.telemetry.gameName).toBe("Cyberpunk2077.exe");
+    expect(okLaunch.telemetry.eosToFirstSoundMs).toBeLessThan(100);
+
+    // Permission denied must block launch!
+    const denied = await tryHandleFastVoiceCommand("launch Unreal", {
+      gameWatch,
+      listApps: async () => [...TEST_APPS],
+      openApp: async (id) => {
+        launched.push(id);
+        return TEST_APPS.find((a) => a.id === id) as DesktopApp;
+      },
+      checkAppPermission: () => ({ decision: "refuse", reason: "Blocked by policy" }),
+    });
+    expect(denied.matched).toBe(true);
+    if (denied.matched) {
+      expect(denied.ok).toBe(false);
+      expect(denied.reply).toContain("Blocked by policy");
+    }
+    expect(launched).toEqual(["code"]);
+
+    // Telemetry buffer captured both invocations
+    expect(getFastVoiceTelemetry().length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("handles spoken fast voice commands inside AstraDaemon before any LLM call", async () => {
+    const dataDir = await tempDir("astra-daemon-fast-voice-");
+    const daemon = new AstraDaemon({
+      dataDirOverride: dataDir,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+    });
+    cleanups.push(() => daemon.stop());
+    await daemon.start();
+
+    // No LLM configured — proving fast path runs 100% zero-LLM!
+    const events: { event: string; params: unknown }[] = [];
+    const reply = await daemon.sendChat(
+      { text: "set a 2 minute timer for coffee", spoken: true },
+      (event, params) => events.push({ event, params }),
+    );
+    expect(reply.ok).toBe(true);
+    expect(reply.reply).toContain("2 minutes");
+    expect(reply.reply).toContain("coffee");
+    expect(events.some((e) => e.event === "voice.audio")).toBe(true);
+    expect(daemon.getFastVoiceTimers()?.listActive()).toHaveLength(1);
+
+    const muteReply = await daemon.handleFastVoiceUtterance("mute mic");
+    expect(muteReply.matched).toBe(true);
+    expect(daemon.getVoiceMuteState().mic).toBe(true);
+    expect(daemon.getFastVoiceTelemetry().length).toBeGreaterThanOrEqual(2);
+  });
+});

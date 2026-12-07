@@ -25,6 +25,7 @@ import type { WorkflowRunCheckpoint } from "../core/workflowRunner.ts";
 import { explainWhyRemembered, inferMemorySource } from "../core/learned.ts";
 import type { MemoryKind, MemoryStore } from "../core/memory.ts";
 import type { ApprovalCard, ApprovalDesk } from "../core/missionApproval.ts";
+import { getDefaultMissionInbox, type MissionInboxStore } from "../core/missionInbox.ts";
 import { describeWake, type DurableMission, type MissionBoard } from "../core/missionPlan.ts";
 import type { AttachedDaemonClient } from "../daemon/attachedClient.ts";
 import { exportsDir, herPrivateDirs, replaysDir } from "../core/paths.ts";
@@ -117,6 +118,7 @@ export interface MissionControlM4Snapshot extends MissionControlSnapshot {
 }
 
 export interface MissionControlRuntimeBridge {
+  missionInbox?: MissionInboxStore | null;
   agentQueue?: AgentQueueManager | null;
   workspaces?: IsolatedWorkspaceManager | null;
   workflows?: WorkspaceWorkflowRuntimeRef["workflows"] | null;
@@ -198,6 +200,7 @@ export interface MissionControlSnapshotDeps {
   orders(): StandingOrders | null;
   skills(): CompiledSkillStore | null;
   traces: TraceKeeper;
+  missionInbox?(): MissionInboxStore | null;
   agentQueue?(): AgentQueueManager | null;
   workspaces?(): IsolatedWorkspaceManager | null;
   workflows?(): WorkspaceWorkflowRuntimeRef["workflows"] | null;
@@ -443,6 +446,7 @@ export function buildMissionControlSnapshot(
   }));
 
   const defaultRt = getDefaultWorkspaceWorkflowRuntime();
+  const inboxStore = deps.missionInbox?.() ?? attachedRuntime?.missionInbox ?? getDefaultMissionInbox();
   const queueMgr = deps.agentQueue?.() ?? attachedRuntime?.agentQueue ?? defaultRt?.agentQueue ?? null;
   const wsMgr = deps.workspaces?.() ?? attachedRuntime?.workspaces ?? defaultRt?.workspaces ?? null;
 
@@ -482,6 +486,7 @@ export function buildMissionControlSnapshot(
 
   return {
     generatedAt: now.toISOString(),
+    ...(inboxStore ? { missionInbox: inboxStore.snapshot() } : {}),
     missions,
     memories,
     episodes,
@@ -635,6 +640,46 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
         }
         if (typeof id !== "string" || !id.trim()) {
           return { ok: false, message: "Invalid mission ID." };
+        }
+        if (typeof action === "string" && action.startsWith("inbox:")) {
+          const inbox =
+            deps.missionInbox?.() ?? attachedRuntime?.missionInbox ?? getDefaultMissionInbox();
+          if (!inbox) return { ok: false, message: "Mission Inbox unavailable." };
+          const sub = action.slice("inbox:".length);
+          const taskId = id === "active" ? undefined : id;
+          try {
+            if (sub === "where_were_we") {
+              const res = await inbox.act({ action: "where_were_we", taskId }, { source: "desktop" });
+              return { ok: res.ok, message: res.message, result: res };
+            }
+            if (sub === "stop") {
+              const res = await inbox.act({ action: "stop", taskId }, { source: "desktop" });
+              return { ok: res.ok, message: res.message, result: res };
+            }
+            if (sub === "undo") {
+              const res = await inbox.act({ action: "undo", taskId }, { source: "desktop" });
+              return { ok: res.ok, message: res.message, result: res };
+            }
+            if (sub.startsWith("decide:")) {
+              const rest = sub.slice("decide:".length);
+              const colon = rest.indexOf(":");
+              const verdict = colon >= 0 ? rest.slice(0, colon) : rest;
+              const decisionId = colon >= 0 ? rest.slice(colon + 1) : undefined;
+              const res = await inbox.act(
+                {
+                  action: "decide",
+                  taskId,
+                  ...(decisionId ? { decisionId } : {}),
+                  allow: verdict !== "deny",
+                },
+                { source: "desktop" },
+              );
+              return { ok: res.ok, message: res.message, result: res };
+            }
+            return { ok: false, message: `Unknown inbox action "${sub}".` };
+          } catch (error) {
+            return { ok: false, message: error instanceof Error ? error.message : String(error) };
+          }
         }
         if (typeof action === "string" && action.startsWith("queue:")) {
           const q = resolveQueueMgr();

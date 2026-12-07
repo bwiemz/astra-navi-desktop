@@ -1,0 +1,144 @@
+/**
+ * Shared types for the unified Mission Inbox across desktop Mission Control,
+ * CLI, voice fast-path, and Pocket Astra phone Station.
+ *
+ * Every surface binds to the exact same `lastActionableTaskId` so
+ * "Where were we?", "stop that", and "undo that" always act on the same task.
+ */
+
+export type MissionInboxStatus =
+  | "running"
+  | "waiting_decision"
+  | "paused"
+  | "completed"
+  | "stopped"
+  | "undone"
+  | "failed";
+
+export type MissionInboxSource = "desktop" | "phone" | "voice" | "cli" | "mission";
+
+export interface MissionInboxObjective {
+  taskId: string;
+  missionId?: string;
+  title: string;
+  summary: string;
+  status: MissionInboxStatus;
+  progress: string;
+  updatedAt: string;
+}
+
+/** Explicitly verified outcome — kept strictly separate from drafted/unverified artifacts. */
+export interface MissionInboxVerifiedOutcome {
+  id: string;
+  taskId: string;
+  label: string;
+  detail: string;
+  verifiedAt: string;
+  artifactPath?: string;
+}
+
+/** Drafted or unverified work — never reported as verified in `verifiedOutcomes`. */
+export interface MissionInboxDraftOutcome {
+  id: string;
+  taskId: string;
+  label: string;
+  detail: string;
+  createdAt: string;
+}
+
+export type MissionInboxDecisionKind = "approval" | "clarification" | "review";
+
+export interface MissionInboxDecision {
+  id: string;
+  taskId: string;
+  kind: MissionInboxDecisionKind;
+  prompt: string;
+  options: string[];
+  approvalId?: string;
+  createdAt: string;
+  resolvedAt?: string;
+  resolution?: string;
+}
+
+export interface MissionInboxItem {
+  taskId: string;
+  missionId?: string;
+  title: string;
+  summary: string;
+  status: MissionInboxStatus;
+  progress: string;
+  /** `snapshotUndo` snapshot IDs bound to this task, oldest first (undone in reverse order). */
+  snapshotIds: string[];
+  verifiedOutcomes: MissionInboxVerifiedOutcome[];
+  draftOutcomes: MissionInboxDraftOutcome[];
+  nextDecision: MissionInboxDecision | null;
+  source: MissionInboxSource;
+  createdAt: string;
+  updatedAt: string;
+  stoppedAt?: string;
+  undoneAt?: string;
+  lastUndoSummary?: string;
+}
+
+export interface MissionInboxSnapshot {
+  version: 1;
+  activeObjective: MissionInboxObjective | null;
+  verifiedOutcomes: MissionInboxVerifiedOutcome[];
+  nextDecision: MissionInboxDecision | null;
+  items: MissionInboxItem[];
+  lastActionableTaskId: string | null;
+  updatedAt: string;
+}
+
+export interface WhereWereWeReport {
+  taskId: string | null;
+  objective: MissionInboxObjective | null;
+  verified: MissionInboxVerifiedOutcome[];
+  nextDecision: MissionInboxDecision | null;
+  spokenSummary: string;
+}
+
+export type MissionInboxActionKind = "where_were_we" | "stop" | "undo" | "decide";
+
+export interface MissionInboxActRequest {
+  action: MissionInboxActionKind;
+  taskId?: string;
+  decisionId?: string;
+  allow?: boolean;
+  option?: string;
+}
+
+export interface MissionInboxUndoReport {
+  snapshotIds: string[];
+  restoredPaths: string[];
+  removedPaths: string[];
+  skippedPaths: { path: string; reason: string }[];
+  error?: string;
+}
+
+export interface MissionInboxActResult {
+  ok: boolean;
+  action: MissionInboxActionKind;
+  taskId: string | null;
+  message: string;
+  whereWereWe?: WhereWereWeReport;
+  snapshot: MissionInboxSnapshot;
+  undo?: MissionInboxUndoReport;
+  decisionResolved?: {
+    decisionId: string;
+    allowed?: boolean;
+    option?: string;
+  };
+}
+
+export function emptyMissionInboxSnapshot(nowIso = new Date().toISOString()): MissionInboxSnapshot {
+  return {
+    version: 1,
+    activeObjective: null,
+    verifiedOutcomes: [],
+    nextDecision: null,
+    items: [],
+    lastActionableTaskId: null,
+    updatedAt: nowIso,
+  };
+}
