@@ -1,3 +1,5 @@
+import { desktopIdle, type DesktopIdle } from "./idleCheck.ts";
+import type { OsContextEventBus, OsContextSnapshot } from "./osEventBus.ts";
 import type { PlatformAdapter, PlatformAudioStream } from "./platform/adapter.ts";
 
 /**
@@ -27,6 +29,8 @@ export interface AttentionSignals {
   deepFocusApps?: readonly string[];
   focusMinutes?: number;
   inMeeting?: boolean;
+  micCaptureActive?: boolean;
+  callAppName?: string;
   fullscreenEditor?: boolean;
   activeAudioStreams?: readonly PlatformAudioStream[];
   activeWindowFullScreen?: boolean;
@@ -69,6 +73,7 @@ const MAX_DIGEST_ITEMS = 40;
 const AWAY_IDLE_SECONDS = 300;
 const DEFAULT_MAX_INTERRUPTIONS_PER_HOUR = 12;
 const DEFAULT_BUDGET_WINDOW_MS = 60 * 60_000;
+export const DEFAULT_FOCUS_FLUSH_DELAY_MS = 15_000;
 const DEFAULT_FOCUS_APPS =
   /(?:code|vscode|codium|zed|jetbrains|idea|pycharm|clion|rustrover|webstorm|goland|blender|kdenlive|krita|gimp|inkscape|obsidian|emacs|nvim|vim|latex|texstudio|kicad|freecad)/i;
 const FULLSCREEN_EDITOR_APPS =
@@ -107,6 +112,8 @@ export function parsePipeWireInputStreams(pwDumpJson: string): PlatformAudioStre
 
 export function isMeetingActive(signals: AttentionSignals): boolean {
   if (signals.inMeeting === true) return true;
+  if (signals.micCaptureActive === true) return true;
+  if (signals.callAppName && MEETING_APP_PATTERN.test(signals.callAppName)) return true;
   if (signals.activeApp && MEETING_APP_PATTERN.test(signals.activeApp)) return true;
   for (const stream of signals.activeAudioStreams ?? []) {
     const label = `${stream.app} ${stream.mediaName}`;
@@ -150,10 +157,42 @@ export function deriveAttentionState(signals: AttentionSignals): AttentionState 
   return "idle_at_desk";
 }
 
-/** Probes current platform window layout, fullscreen game/editor state, and PipeWire audio streams. */
+/** Converts a normalized shared OS event bus snapshot directly into `AttentionSignals`. */
+export function signalsFromOsContext(
+  snapshot: OsContextSnapshot,
+  deepFocusApps?: readonly string[],
+): AttentionSignals {
+  const base: AttentionSignals = {
+    gameActive: snapshot.gamingActive,
+    voiceActive: snapshot.voiceActive,
+    screenLocked: snapshot.screenLocked,
+    idleSeconds: snapshot.idleSeconds,
+    phoneOnLan: snapshot.phoneOnLan,
+    ...(snapshot.activeApp ? { activeApp: snapshot.activeApp } : {}),
+    ...(deepFocusApps && deepFocusApps.length > 0 ? { deepFocusApps } : {}),
+    focusMinutes: snapshot.focusMinutes,
+    micCaptureActive: snapshot.micCaptureActive,
+    ...(snapshot.callAppName ? { callAppName: snapshot.callAppName } : {}),
+    activeWindowFullScreen: snapshot.windowFullScreen,
+    ...(snapshot.activeAudioStreams && snapshot.activeAudioStreams.length > 0
+      ? { activeAudioStreams: snapshot.activeAudioStreams }
+      : {}),
+  };
+  return {
+    ...base,
+    inMeeting: isMeetingActive(base),
+    fullscreenEditor: isFullscreenEditorActive(base),
+  };
+}
+
+/** Probes current platform window layout, fullscreen game/editor state, desktop idle, and PipeWire/mic audio streams. */
 export async function detectFocusContext(options: {
+  osEventBus?: OsContextEventBus;
   adapter?: PlatformAdapter;
   listPipeWireNodes?: () => Promise<string>;
+  desktopIdleFn?: () => Promise<DesktopIdle>;
+  /** When true (or when `desktopIdleFn` is provided), probes real OS desktop idle/screen-lock via `desktopIdle()`. */
+  probeIdle?: boolean;
   deepFocusApps?: readonly string[];
   gameActive?: boolean;
   idleSeconds?: number;
@@ -161,11 +200,37 @@ export async function detectFocusContext(options: {
   voiceActive?: boolean;
   phoneOnLan?: boolean;
   focusMinutes?: number;
+  micCaptureActive?: boolean;
+  callAppName?: string;
 } = {}): Promise<AttentionSignals> {
+  if (options.osEventBus && !options.adapter) {
+    const base = options.osEventBus.toAttentionSignals({ deepFocusApps: options.deepFocusApps });
+    const merged: AttentionSignals = {
+      ...base,
+      ...(options.gameActive !== undefined ? { gameActive: options.gameActive } : {}),
+      ...(options.voiceActive !== undefined ? { voiceActive: options.voiceActive } : {}),
+      ...(options.screenLocked !== undefined ? { screenLocked: options.screenLocked } : {}),
+      ...(options.idleSeconds !== undefined ? { idleSeconds: options.idleSeconds } : {}),
+      ...(options.phoneOnLan !== undefined ? { phoneOnLan: options.phoneOnLan } : {}),
+      ...(options.focusMinutes !== undefined ? { focusMinutes: options.focusMinutes } : {}),
+      ...(options.micCaptureActive !== undefined
+        ? { micCaptureActive: options.micCaptureActive }
+        : {}),
+      ...(options.callAppName !== undefined ? { callAppName: options.callAppName } : {}),
+    };
+    return {
+      ...merged,
+      inMeeting: isMeetingActive(merged),
+      fullscreenEditor: isFullscreenEditorActive(merged),
+    };
+  }
+
   let activeApp: string | undefined;
   let activeWindowFullScreen = false;
   let gameActive = options.gameActive ?? false;
   let audioStreams: PlatformAudioStream[] = [];
+  let idleSeconds = options.idleSeconds;
+  let screenLocked = options.screenLocked;
 
   if (options.adapter) {
     const [layoutRes, gameRes, streamsRes] = await Promise.allSettled([
@@ -190,6 +255,28 @@ export async function detectFocusContext(options: {
     }
   }
 
+  if (
+    (options.desktopIdleFn || options.probeIdle === true) &&
+    (idleSeconds === undefined || screenLocked === undefined)
+  ) {
+    try {
+      const idle = await (options.desktopIdleFn ?? desktopIdle)();
+      if (idleSeconds === undefined && idle.idleMs !== null && Number.isFinite(idle.idleMs)) {
+        idleSeconds = Math.max(0, Math.floor(idle.idleMs / 1000));
+      }
+      if (
+        screenLocked === undefined &&
+        idle.signal === "screen-lock" &&
+        idle.idleMs !== null &&
+        idle.idleMs > 0
+      ) {
+        screenLocked = true;
+      }
+    } catch {
+      // Fall back to safe defaults if desktop idle probe is unavailable.
+    }
+  }
+
   let inputStreams: PlatformAudioStream[] = [];
   if (options.listPipeWireNodes) {
     try {
@@ -205,15 +292,19 @@ export async function detectFocusContext(options: {
   }
 
   const combinedStreams = [...audioStreams, ...inputStreams];
+  const micCaptureActive =
+    options.micCaptureActive ?? combinedStreams.some((s) => s.capturing === true);
   const baseSignals: AttentionSignals = {
     gameActive,
     voiceActive: options.voiceActive ?? false,
-    screenLocked: options.screenLocked ?? false,
-    idleSeconds: options.idleSeconds ?? 0,
+    screenLocked: screenLocked ?? false,
+    idleSeconds: idleSeconds ?? 0,
     phoneOnLan: options.phoneOnLan ?? false,
     ...(activeApp ? { activeApp } : {}),
     ...(options.deepFocusApps ? { deepFocusApps: options.deepFocusApps } : {}),
     ...(options.focusMinutes !== undefined ? { focusMinutes: options.focusMinutes } : {}),
+    micCaptureActive,
+    ...(options.callAppName ? { callAppName: options.callAppName } : {}),
     activeWindowFullScreen,
     ...(combinedStreams.length > 0 ? { activeAudioStreams: combinedStreams } : {}),
   };
@@ -225,12 +316,24 @@ export async function detectFocusContext(options: {
   };
 }
 
+export interface AutoFlushDigestEvent {
+  count: number;
+  summary: string;
+  items: DigestItem[];
+  fromState: AttentionState;
+  toState: AttentionState;
+}
+
 export interface AttentionArbiterOptions {
   maxDigest?: number;
   now?: () => Date;
   maxInterruptionsPerHour?: number;
   interruptionBudget?: number;
   budgetWindowMs?: number;
+  /** Delay (ms) after transitioning `deep_focus -> idle_at_desk` before auto-flushing queued digests (default 15_000). */
+  focusFlushDelayMs?: number;
+  /** Callback invoked when focus-transition auto-flush fires. */
+  onAutoFlush?: (event: AutoFlushDigestEvent) => void;
 }
 
 export class AttentionArbiter {
@@ -239,7 +342,12 @@ export class AttentionArbiter {
   private readonly now: () => Date;
   private readonly interruptionBudget: number;
   private readonly budgetWindowMs: number;
+  private readonly focusFlushDelayMs: number;
   private readonly recentInterruptions: number[] = [];
+  private readonly autoFlushListeners = new Set<(event: AutoFlushDigestEvent) => void>();
+  private lastState: AttentionState | null = null;
+  private focusFlushTimer: NodeJS.Timeout | null = null;
+  private busUnsubscribe: (() => void) | null = null;
 
   constructor(options: AttentionArbiterOptions = {}) {
     this.maxDigest = Math.max(1, options.maxDigest ?? MAX_DIGEST_ITEMS);
@@ -253,6 +361,13 @@ export class AttentionArbiter {
       1000,
       Math.trunc(options.budgetWindowMs ?? DEFAULT_BUDGET_WINDOW_MS),
     );
+    this.focusFlushDelayMs = Math.max(
+      0,
+      Math.trunc(options.focusFlushDelayMs ?? DEFAULT_FOCUS_FLUSH_DELAY_MS),
+    );
+    if (options.onAutoFlush) {
+      this.autoFlushListeners.add(options.onAutoFlush);
+    }
   }
 
   get queuedCount(): number {
@@ -261,6 +376,122 @@ export class AttentionArbiter {
 
   queuedDigest(): readonly DigestItem[] {
     return [...this.digest];
+  }
+
+  /** Most recently observed attention state, or null before any observation/route. */
+  currentState(): AttentionState | null {
+    return this.lastState;
+  }
+
+  /** True when the arbiter's latest observed state is `deep_focus`. */
+  isFocusActive(): boolean {
+    return this.lastState === "deep_focus";
+  }
+
+  /** True while a focus-transition auto-flush timer is armed. */
+  hasPendingAutoFlush(): boolean {
+    return this.focusFlushTimer !== null;
+  }
+
+  /** Registers an additional listener notified when focus-transition auto-flush drains the digest. */
+  onAutoFlush(listener: (event: AutoFlushDigestEvent) => void): () => void {
+    this.autoFlushListeners.add(listener);
+    return () => {
+      this.autoFlushListeners.delete(listener);
+    };
+  }
+
+  /** Cancels any pending focus-transition auto-flush timer. */
+  cancelPendingAutoFlush(): void {
+    if (this.focusFlushTimer) {
+      clearTimeout(this.focusFlushTimer);
+      this.focusFlushTimer = null;
+    }
+  }
+
+  /**
+   * Observes a fresh `AttentionSignals` sample and tracks `deep_focus -> idle_at_desk`
+   * transitions, scheduling an auto-flush of queued low-urgency digests after `focusFlushDelayMs`
+   * (~15 s) so post-focus updates surface cleanly once the user actually steps out of focus.
+   */
+  observeSignals(signals: AttentionSignals): {
+    state: AttentionState;
+    previousState: AttentionState | null;
+    autoFlushScheduled: boolean;
+  } {
+    const previousState = this.lastState;
+    const state = deriveAttentionState(signals);
+    this.lastState = state;
+
+    if (state !== "idle_at_desk") {
+      this.cancelPendingAutoFlush();
+      return { state, previousState, autoFlushScheduled: false };
+    }
+
+    if (previousState === "deep_focus" && this.digest.length > 0 && !this.focusFlushTimer) {
+      const fromState: AttentionState = previousState;
+      this.focusFlushTimer = setTimeout(() => {
+        this.focusFlushTimer = null;
+        if (this.lastState !== "idle_at_desk" || this.digest.length === 0) return;
+        const flushed = this.flushDigest("While you were focused:");
+        if (flushed.count === 0) return;
+        const event: AutoFlushDigestEvent = {
+          ...flushed,
+          fromState,
+          toState: "idle_at_desk",
+        };
+        for (const listener of this.autoFlushListeners) {
+          try {
+            listener(event);
+          } catch {
+            // Isolate listener errors.
+          }
+        }
+      }, this.focusFlushDelayMs);
+      this.focusFlushTimer.unref();
+      return { state, previousState, autoFlushScheduled: true };
+    }
+
+    return {
+      state,
+      previousState,
+      autoFlushScheduled: this.focusFlushTimer !== null,
+    };
+  }
+
+  /** Subscribes this arbiter to a shared `OsContextEventBus` so transitions auto-flush digests. */
+  attachOsEventBus(
+    bus: OsContextEventBus,
+    options: {
+      deepFocusApps?: readonly string[];
+      onAutoFlush?: (event: AutoFlushDigestEvent) => void;
+    } = {},
+  ): () => void {
+    this.busUnsubscribe?.();
+    const removeListener = options.onAutoFlush ? this.onAutoFlush(options.onAutoFlush) : null;
+    const initial = bus.lastKnown();
+    if (initial) {
+      this.observeSignals(signalsFromOsContext(initial, options.deepFocusApps));
+    }
+    const unsub = bus.subscribe((change) => {
+      this.observeSignals(signalsFromOsContext(change.snapshot, options.deepFocusApps));
+    });
+    const detach = (): void => {
+      unsub();
+      removeListener?.();
+      if (this.busUnsubscribe === detach) {
+        this.busUnsubscribe = null;
+      }
+    };
+    this.busUnsubscribe = detach;
+    return detach;
+  }
+
+  /** Releases timers and shared OS event bus subscriptions cleanly on shutdown. */
+  dispose(): void {
+    this.cancelPendingAutoFlush();
+    this.busUnsubscribe?.();
+    this.busUnsubscribe = null;
   }
 
   private pruneInterruptions(nowMs: number): void {
@@ -297,6 +528,10 @@ export class AttentionArbiter {
   /** Deterministically decides delivery channel and GPU wake policy for an outbound item. */
   route(item: AttentionItem, signals: AttentionSignals): AttentionRouteDecision {
     const state = deriveAttentionState(signals);
+    this.lastState = state;
+    if (state !== "idle_at_desk") {
+      this.cancelPendingAutoFlush();
+    }
     const nowMs = this.now().getTime();
 
     if (state === "gaming" || state === "deep_focus") {

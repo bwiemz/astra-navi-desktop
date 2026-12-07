@@ -1,13 +1,37 @@
-import type {
-  AttentionArbiter,
-  AttentionItem,
-  AttentionSignals,
-  DigestItem,
-  UrgencyTier,
+import {
+  deriveAttentionState,
+  signalsFromOsContext,
+  type AttentionArbiter,
+  type AttentionItem,
+  type AttentionSignals,
+  type AttentionState,
+  type AutoFlushDigestEvent,
+  type DigestItem,
+  type UrgencyTier,
 } from "./attention.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
+import {
+  buildContextBucket,
+  OBSERVATION_WINDOW_MS,
+  type ContextThresholds,
+  type EpisodicGraph,
+  type ImplicitReactionInput,
+} from "./episodic.ts";
 import { playTime } from "./gameWatch.ts";
+import type { OsContextEventBus } from "./osEventBus.ts";
 import type { VisualCaptureTarget } from "./riskRules.ts";
+
+export interface ProactiveDeliveryRecord {
+  episodeId: number | null;
+  kind: ShipEvent["kind"];
+  channel: "desktop" | "plain" | "overlay" | "mobile";
+  contextBucket: string;
+  activeApp: string;
+  attentionState: AttentionState;
+  summary: string;
+  key?: string;
+  deliveredAtMs: number;
+}
 
 export type TacticalPriority = "critical" | "high" | "normal" | "low";
 
@@ -131,6 +155,12 @@ export interface InitiativeDeps {
   onRaised?(key: string, at: number): void;
   /** Optional adaptive threshold lookup from `EpisodicGraph`. */
   calibratedThresholds?(contextBucket: string): { tauSpeak: number };
+  /** Optional `EpisodicGraph` for logging proactive deliveries, reactions, and adaptive thresholds. */
+  episodic?: EpisodicGraph;
+  /** Optional shared `OsContextEventBus` for live idle/focus/mic/voice/game signals and auto-flush. */
+  osEventBus?: OsContextEventBus;
+  /** Optional observer invoked whenever a proactive delivery is logged. */
+  onProactiveDelivered?(record: ProactiveDeliveryRecord): void;
   /** Optional cross-device attention arbiter for focus/meeting digest batching. */
   attentionArbiter?: AttentionArbiter;
   /** Optional focus/presence signal provider used with `attentionArbiter`. */
@@ -263,6 +293,11 @@ export class Initiative {
   private getSignals: (() => Promise<AttentionSignals> | AttentionSignals) | null;
   private onRouteMobile?: (item: AttentionItem) => void;
   private onOverlayNotice?: (item: AttentionItem) => void;
+  private episodic: EpisodicGraph | null;
+  private osEventBus: OsContextEventBus | null = null;
+  private osBusUnsub: (() => void) | null = null;
+  private arbiterAutoFlushUnsub: (() => void) | null = null;
+  private readonly recentDeliveries: ProactiveDeliveryRecord[] = [];
   private attentionSeq = 0;
   /**
    * What the events put in the attention digest carried, so the digest is told with the same
@@ -279,6 +314,7 @@ export class Initiative {
     this.getSignals = deps.attentionSignals ?? null;
     this.onRouteMobile = deps.onRouteMobile;
     this.onOverlayNotice = deps.onOverlayNotice;
+    this.episodic = deps.episodic ?? null;
     this.tacticalObserver = deps.onTacticalDecision;
     this.tacticalCooldownMs = Math.max(
       0,
@@ -293,6 +329,12 @@ export class Initiative {
       Math.trunc(deps.tacticalBudgetWindowMs ?? DEFAULT_TACTICAL_BUDGET_WINDOW_MS),
     );
     for (const [key, at] of Object.entries(deps.raisedBefore ?? {})) this.lastRaised.set(key, at);
+    if (this.arbiter) {
+      this.bindArbiterAutoFlush(this.arbiter);
+    }
+    if (deps.osEventBus) {
+      this.attachOsEventBus(deps.osEventBus);
+    }
   }
 
   private now(): number {
@@ -384,9 +426,13 @@ export class Initiative {
     return removed;
   }
 
-  /** Releases pending timers cleanly on daemon/app shutdown. */
+  /** Releases pending timers and shared OS bus subscriptions cleanly on daemon/app shutdown. */
   dispose(): void {
     this.clearTacticalTimer();
+    this.osBusUnsub?.();
+    this.osBusUnsub = null;
+    this.arbiterAutoFlushUnsub?.();
+    this.arbiterAutoFlushUnsub = null;
   }
 
   private clearTacticalTimer(): void {
@@ -681,6 +727,41 @@ export class Initiative {
     return true;
   }
 
+  private bindArbiterAutoFlush(arbiter: AttentionArbiter): void {
+    this.arbiterAutoFlushUnsub?.();
+    this.arbiterAutoFlushUnsub = arbiter.onAutoFlush((event: AutoFlushDigestEvent) => {
+      this.enqueueFlushedDigest(event.summary, event.count);
+    });
+  }
+
+  private enqueueFlushedDigest(summary: string, count: number): void {
+    const carries = this.digestCarries;
+    this.digestCarries = { outsideText: false, seenOnScreen: [] };
+    if (count <= 0 || !summary) return;
+    if (this.quiet()) {
+      this.hold({
+        kind: "briefing",
+        requested: false,
+        text: summary,
+        plain: summary,
+        digestSummary: true,
+        ...(carries.outsideText ? { outsideText: true } : {}),
+        ...(carries.seenOnScreen.length > 0 ? { seenOnScreen: carries.seenOnScreen } : {}),
+      });
+      return;
+    }
+    this.waiting.push({
+      kind: "briefing",
+      requested: false,
+      text: summary,
+      plain: summary,
+      digestSummary: true,
+      ...(carries.outsideText ? { outsideText: true } : {}),
+      ...(carries.seenOnScreen.length > 0 ? { seenOnScreen: carries.seenOnScreen } : {}),
+    });
+    void this.drain();
+  }
+
   /** Attaches or replaces the `AttentionArbiter` and focus-signal provider dynamically. */
   attachAttentionArbiter(
     arbiter: AttentionArbiter,
@@ -693,9 +774,48 @@ export class Initiative {
     // Another arbiter's digest is not this one's: what the old one held is never told.
     if (arbiter !== this.arbiter) this.digestCarries = { outsideText: false, seenOnScreen: [] };
     this.arbiter = arbiter;
+    this.bindArbiterAutoFlush(arbiter);
     if (getSignals) this.getSignals = getSignals;
     if (callbacks?.onRouteMobile) this.onRouteMobile = callbacks.onRouteMobile;
     if (callbacks?.onOverlayNotice) this.onOverlayNotice = callbacks.onOverlayNotice;
+  }
+
+  /** Attaches a shared `OsContextEventBus` so live idle/focus/mic/voice signals drive attention and focus auto-flush. */
+  attachOsEventBus(
+    bus: OsContextEventBus,
+    options: { deepFocusApps?: readonly string[] } = {},
+  ): () => void {
+    this.osBusUnsub?.();
+    this.osEventBus = bus;
+    if (!this.getSignals) {
+      this.getSignals = () => bus.toAttentionSignals({ deepFocusApps: options.deepFocusApps });
+    }
+    const syncToArbiter = (signals: AttentionSignals): void => {
+      this.arbiter?.observeSignals(signals);
+    };
+    const initial = bus.lastKnown();
+    if (initial) {
+      syncToArbiter(signalsFromOsContext(initial, options.deepFocusApps));
+    }
+    const unsub = bus.subscribe((change) => {
+      syncToArbiter(signalsFromOsContext(change.snapshot, options.deepFocusApps));
+    });
+    const detach = (): void => {
+      unsub();
+      if (this.osBusUnsub === detach) {
+        this.osBusUnsub = null;
+      }
+      if (this.osEventBus === bus) {
+        this.osEventBus = null;
+      }
+    };
+    this.osBusUnsub = detach;
+    return detach;
+  }
+
+  /** Attaches or clears the `EpisodicGraph` used for proactive delivery logging and EMA threshold feedback. */
+  attachEpisodicGraph(graph: EpisodicGraph | null): void {
+    this.episodic = graph;
   }
 
   get attentionArbiter(): AttentionArbiter | null {
@@ -706,21 +826,156 @@ export class Initiative {
   flushAttentionDigest(lead?: string): { count: number; summary: string; items: DigestItem[] } {
     if (!this.arbiter) return { count: 0, summary: "", items: [] };
     const flushed = this.arbiter.flushDigest(lead);
-    const carries = this.digestCarries;
-    this.digestCarries = { outsideText: false, seenOnScreen: [] };
-    if (flushed.count > 0) {
-      this.waiting.push({
-        kind: "briefing",
-        requested: false,
-        text: flushed.summary,
-        plain: flushed.summary,
-        digestSummary: true,
-        ...(carries.outsideText ? { outsideText: true } : {}),
-        ...(carries.seenOnScreen.length > 0 ? { seenOnScreen: carries.seenOnScreen } : {}),
-      });
-      void this.drain();
-    }
+    this.enqueueFlushedDigest(flushed.summary, flushed.count);
     return flushed;
+  }
+
+  /** Most recently logged proactive delivery (for reaction/dismissal/undo attribution). */
+  lastProactiveDelivery(): ProactiveDeliveryRecord | null {
+    const last = this.recentDeliveries[this.recentDeliveries.length - 1];
+    return last ? { ...last } : null;
+  }
+
+  /** Bounded history of recent proactive deliveries. */
+  recentProactiveDeliveries(): readonly ProactiveDeliveryRecord[] {
+    return this.recentDeliveries.map((entry) => ({ ...entry }));
+  }
+
+  /**
+   * Feeds a user reaction (`dismissed` / `followup` / `undo` / `acted` / `kept_intact` /
+   * `cancelled` / `overridden`) back into `EpisodicGraph.recordReaction()`, updating
+   * per-context `tauSpeak` / `tauAct` thresholds for subsequent proactive deliveries.
+   */
+  recordProactiveReaction(input: {
+    kind: ImplicitReactionInput["kind"];
+    episodeId?: number;
+    delayMs?: number;
+    at?: string;
+  }): ContextThresholds | null {
+    if (!this.episodic) return null;
+    const nowMs = this.now();
+    let target: ProactiveDeliveryRecord | undefined;
+    if (input.episodeId !== undefined) {
+      target = [...this.recentDeliveries]
+        .reverse()
+        .find((entry) => entry.episodeId === input.episodeId);
+    } else {
+      target = [...this.recentDeliveries]
+        .reverse()
+        .find(
+          (entry) =>
+            entry.episodeId !== null && nowMs - entry.deliveredAtMs <= OBSERVATION_WINDOW_MS,
+        );
+    }
+    const episodeId = input.episodeId ?? target?.episodeId ?? null;
+    if (episodeId === null) return null;
+    const delayMs =
+      input.delayMs !== undefined
+        ? input.delayMs
+        : target
+          ? Math.max(0, nowMs - target.deliveredAtMs)
+          : 0;
+    return this.episodic.recordReaction(episodeId, {
+      kind: input.kind,
+      delayMs,
+      ...(input.at ? { at: input.at } : {}),
+    });
+  }
+
+  /** Convenience hook for UI/tray quick-dismiss reaction on a proactive alert. */
+  recordQuickDismiss(options: { episodeId?: number; delayMs?: number; at?: string } = {}): ContextThresholds | null {
+    return this.recordProactiveReaction({ kind: "dismissed", ...options });
+  }
+
+  /** Convenience hook when the user replies to / follows up on a proactive alert. */
+  recordReplyReaction(options: { episodeId?: number; delayMs?: number; at?: string } = {}): ContextThresholds | null {
+    return this.recordProactiveReaction({ kind: "followup", ...options });
+  }
+
+  /** Convenience hook when the user undoes / rejects a proactive action or alert. */
+  recordUndoReaction(options: { episodeId?: number; delayMs?: number; at?: string } = {}): ContextThresholds | null {
+    return this.recordProactiveReaction({ kind: "undo", ...options });
+  }
+
+  private resolveCalibratedThresholds(contextBucket: string): { tauSpeak: number } | null {
+    if (this.deps.calibratedThresholds) {
+      return this.deps.calibratedThresholds(contextBucket);
+    }
+    if (this.episodic) {
+      return this.episodic.thresholdsFor(contextBucket);
+    }
+    return null;
+  }
+
+  private currentAttentionContext(signals?: AttentionSignals | null): {
+    attentionState: AttentionState;
+    activeApp: string;
+    contextBucket: string;
+  } {
+    const resolved = signals ?? this.osEventBus?.toAttentionSignals() ?? this.defaultSignals();
+    const attentionState = deriveAttentionState(resolved);
+    const activeApp = resolved.activeApp?.trim() || "";
+    const hour = new Date(this.now()).getHours();
+    return {
+      attentionState,
+      activeApp,
+      contextBucket: buildContextBucket({
+        mode: attentionState,
+        ...(activeApp ? { app: activeApp } : {}),
+        hour,
+      }),
+    };
+  }
+
+  private logProactiveDeliveries(
+    events: readonly Queued[],
+    channel: ProactiveDeliveryRecord["channel"],
+    signals?: AttentionSignals | null,
+  ): void {
+    const nowMs = this.now();
+    const ctx = this.currentAttentionContext(signals);
+    for (const event of events) {
+      const bucket = event.contextBucket || ctx.contextBucket;
+      const summary = (event.plain ?? event.text).slice(0, 300);
+      let episodeId: number | null = null;
+      if (this.episodic) {
+        try {
+          episodeId = this.episodic.recordEpisode({
+            at: new Date(nowMs).toISOString(),
+            kind: "proactive_alert",
+            contextBucket: bucket,
+            activeApp: ctx.activeApp || "desktop",
+            mode: ctx.attentionState,
+            summary,
+            actionKey: event.key ?? `${event.kind}:${channel}`,
+            provenanceClass: "agent_inferred",
+          });
+        } catch {
+          // Episodic store may be closed during teardown; never disrupt delivery.
+          episodeId = null;
+        }
+      }
+      const record: ProactiveDeliveryRecord = {
+        episodeId,
+        kind: event.kind,
+        channel,
+        contextBucket: bucket,
+        activeApp: ctx.activeApp || "desktop",
+        attentionState: ctx.attentionState,
+        summary,
+        ...(event.key ? { key: event.key } : {}),
+        deliveredAtMs: nowMs,
+      };
+      this.recentDeliveries.push(record);
+      if (this.recentDeliveries.length > 32) {
+        this.recentDeliveries.shift();
+      }
+      try {
+        this.deps.onProactiveDelivered?.(record);
+      } catch {
+        // Isolate observer errors.
+      }
+    }
   }
 
   /** Remembers what an event put in the attention digest carries, for when it is told. */
@@ -733,6 +988,9 @@ export class Initiative {
   }
 
   private defaultSignals(): AttentionSignals {
+    if (this.osEventBus) {
+      return this.osEventBus.toAttentionSignals();
+    }
     const game = this.deps.inGame?.() ?? null;
     return {
       gameActive: game !== null,
@@ -772,14 +1030,10 @@ export class Initiative {
       this.hold(event);
       return true;
     }
-    if (
-      !event.requested &&
-      event.confidence !== undefined &&
-      event.contextBucket &&
-      this.deps.calibratedThresholds
-    ) {
-      const { tauSpeak } = this.deps.calibratedThresholds(event.contextBucket);
-      if (event.confidence < tauSpeak) {
+    if (!event.requested && event.confidence !== undefined) {
+      const bucket = event.contextBucket ?? this.currentAttentionContext().contextBucket;
+      const thresholds = this.resolveCalibratedThresholds(bucket);
+      if (thresholds && event.confidence < thresholds.tauSpeak) {
         this.hold(event);
         return true;
       }
@@ -812,6 +1066,7 @@ export class Initiative {
             if (this.onRouteMobile) {
               this.onRouteMobile(item);
               this.told([event]);
+              this.logProactiveDeliveries([event], "mobile", probeResult);
             }
             return true;
           }
@@ -819,12 +1074,14 @@ export class Initiative {
             if (this.onOverlayNotice) {
               this.onOverlayNotice(item);
               this.told([event]);
+              this.logProactiveDeliveries([event], "overlay", probeResult);
             } else if (this.deps.showPlainly) {
               this.deps.showPlainly(item.plain ?? item.text, {
                 outsideText: event.outsideText === true,
                 kind: event.kind,
               });
               this.told([event]);
+              this.logProactiveDeliveries([event], "plain", probeResult);
             }
             return true;
           }
@@ -1060,6 +1317,7 @@ export class Initiative {
                 if (this.onRouteMobile) {
                   this.onRouteMobile(item);
                   this.told([event]);
+                  this.logProactiveDeliveries([event], "mobile", signals);
                 }
                 continue;
               }
@@ -1067,12 +1325,14 @@ export class Initiative {
                 if (this.onOverlayNotice) {
                   this.onOverlayNotice(item);
                   this.told([event]);
+                  this.logProactiveDeliveries([event], "overlay", signals);
                 } else if (this.deps.showPlainly) {
                   this.deps.showPlainly(item.plain ?? item.text, {
                     outsideText: event.outsideText === true,
                     kind: event.kind,
                   });
                   this.told([event]);
+                  this.logProactiveDeliveries([event], "plain", signals);
                 }
                 continue;
               }
@@ -1106,6 +1366,7 @@ export class Initiative {
             }
           }
           this.told(batch);
+          this.logProactiveDeliveries(batch, "plain");
           continue;
         }
         const text =
@@ -1121,6 +1382,7 @@ export class Initiative {
             ...seenOnScreenOf(batch),
           });
           this.told(batch);
+          this.logProactiveDeliveries(batch, "desktop");
           for (const event of batch) {
             if (event.kind === "tactical") {
               this.emitTacticalDecision(

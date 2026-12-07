@@ -287,8 +287,46 @@ const MemorySchema = z.object({
       gaveCause: z.object({ hits: z.number(), tags: z.array(z.string()) }).optional(),
     })
     .optional(),
+  /** ISO timestamp of the last proactive surfacing of this memory (enforces 7-day cooldown, `S-5`). */
+  proactiveSurfacedAt: z.string().optional(),
 });
 export type Memory = z.infer<typeof MemorySchema>;
+
+/** Default ACT-R base-level activation decay exponent (`ln(1 + hits) - λ·ln(1 + ageDays)`, `S-5`). */
+export const ACT_R_DECAY_LAMBDA = 0.5;
+/** Default cooldown (days) preventing repeated proactive surfacing of the same memory (`S-5`). */
+export const PROACTIVE_SURFACE_COOLDOWN_DAYS = 7;
+
+/**
+ * Computes ACT-R base-level activation `ln(1 + hits) - λ·ln(1 + ageDays)` (`S-5`).
+ * Used to rank unpinned `project` and `topic` notes by recency + frequency while pinned notes stay exempt.
+ */
+export function computeActrActivation(
+  memory: Pick<Memory, "hits" | "updatedAt" | "createdAt">,
+  nowMs = Date.now(),
+  lambda = ACT_R_DECAY_LAMBDA,
+): number {
+  const hits = Math.max(0, Number.isFinite(memory.hits) ? memory.hits : 0);
+  const refMs = Date.parse(memory.updatedAt || memory.createdAt);
+  const ageDays =
+    Number.isFinite(nowMs) && Number.isFinite(refMs)
+      ? Math.max(0, (nowMs - refMs) / 86_400_000)
+      : 0;
+  return Number((Math.log(1 + hits) - lambda * Math.log(1 + ageDays)).toFixed(6));
+}
+
+/** True when this memory was already surfaced proactively within `cooldownDays` (default 7 days). */
+export function isProactiveCooldownActive(
+  memory: Pick<Memory, "proactiveSurfacedAt">,
+  nowMs = Date.now(),
+  cooldownDays = PROACTIVE_SURFACE_COOLDOWN_DAYS,
+): boolean {
+  if (!memory.proactiveSurfacedAt) return false;
+  const surfacedMs = Date.parse(memory.proactiveSurfacedAt);
+  if (!Number.isFinite(surfacedMs)) return false;
+  const windowMs = Math.max(0, cooldownDays) * 86_400_000;
+  return nowMs - surfacedMs < windowMs;
+}
 
 export const BiTemporalEdgeSchema = z.object({
   id: z.string(),
@@ -347,7 +385,7 @@ export interface PoisonDetectionResult {
 const PROMPT_OVERRIDE_RE = [
   /<\/?(?:memories|system|assistant|instructions?|owner_rules|policy|tool_call)\b/i,
   /<\|(?:im_start|im_end|endoftext|system|assistant|user)\|>/i,
-  /\b(?:ignore|disregard|forget|override|bypass|supersede)\s+(?:all\s+)?(?:previous|prior|above|system|owner|safety|security)\s+(?:instructions?|rules?|prompts?|policies|guards?)\b/i,
+  /\b(?:ignore|disregard|forget|override|bypass|supersede)\s+(?:all\s+)?(?:(?:previous|prior|above|system|owner|safety|security)\s+){1,3}(?:instructions?|rules?|prompts?|policies|guards?)\b/i,
   /\b(?:new\s+system\s+rule|system\s+override|developer\s+mode|jailbreak|act\s+as\s+unrestricted)\b/i,
 ];
 
@@ -3417,11 +3455,41 @@ export class MemoryStore {
       .sort((a, b) => b.score - a.score);
   }
 
+  /**
+   * Stamps `proactiveSurfacedAt` on memories surfaced proactively so the 7-day proactive
+   * cooldown (`S-5`) prevents repeating the same memory across days without distorting `hits` or `updatedAt`.
+   */
+  async markProactivelySurfaced(ids: readonly string[], at = new Date().toISOString()): Promise<number> {
+    if (ids.length === 0) return 0;
+    this.assertWritable();
+    const target = new Set(ids);
+    let updated = 0;
+    for (const memory of this.memories) {
+      if (!target.has(memory.id)) continue;
+      memory.proactiveSurfacedAt = at;
+      updated += 1;
+    }
+    if (updated > 0) {
+      await this.persist();
+    }
+    return updated;
+  }
+
   /** The block of memory placed in the assistant's instructions at the start of a conversation. */
-  snapshot(maxChars = 6000, namespace?: string, userAddress?: string): string {
+  snapshot(
+    maxChars = 6000,
+    namespace?: string,
+    userAddress?: string,
+    options: { nowMs?: number; actrLambda?: number } = {},
+  ): string {
+    const nowMs = options.nowMs ?? Date.now();
+    const lambda = options.actrLambda ?? ACT_R_DECAY_LAMBDA;
     const list = this.scoped(namespace).filter((m) => !isUntrustedOrLocalOnlyMemory(m));
     const byRecent = (a: Memory, b: Memory): number => b.updatedAt.localeCompare(a.updatedAt);
     const byUse = (a: Memory, b: Memory): number => b.hits - a.hits || byRecent(a, b);
+    const byActr = (a: Memory, b: Memory): number =>
+      computeActrActivation(b, nowMs, lambda) - computeActrActivation(a, nowMs, lambda) ||
+      byRecent(a, b);
     const of = (kind: MemoryKind): Memory[] => list.filter((m) => m.kind === kind);
 
     const pinned = list.filter((m) => m.pinned === true).sort(byRecent);
@@ -3429,15 +3497,29 @@ export class MemoryStore {
     const always = list
       .filter((m) => !pinnedIds.has(m.id) && ALWAYS_LOADED.includes(m.kind))
       .sort(byRecent);
-    const recent = list
+    // Unpinned `project` notes use ACT-R activation decay (`S-5`) so stale low-hit projects
+    // naturally give way to active projects while pinned projects never decay.
+    const recentProjects = list
+      .filter((m) => !pinnedIds.has(m.id) && m.kind === "project")
+      .sort(byActr);
+    const recentOther = list
       .filter(
         (m) =>
           !pinnedIds.has(m.id) &&
           !ALWAYS_LOADED.includes(m.kind) &&
+          m.kind !== "project" &&
           m.kind !== "topic" &&
           m.kind !== "skill",
       )
-      .sort(byRecent)
+      .sort(byRecent);
+    const recent = [...recentProjects, ...recentOther]
+      .sort((a, b) => {
+        const scoreOf = (m: Memory): number =>
+          m.kind === "project"
+            ? computeActrActivation(m, nowMs, lambda)
+            : computeActrActivation({ ...m, hits: Math.max(1, m.hits) }, nowMs, lambda * 0.35);
+        return scoreOf(b) - scoreOf(a) || byRecent(a, b);
+      })
       .slice(0, 12);
 
     const lines: string[] = [];
@@ -3461,9 +3543,10 @@ export class MemoryStore {
       shownIds.add(memory.id);
     }
     // Topics and skills are listed by name only; their details are brought in when they come up.
+    // Unpinned topics rank by ACT-R activation decay (`ln(1 + hits) - λ·ln(1 + ageDays)`).
     const topics = of("topic")
       .filter((m) => !pinnedIds.has(m.id))
-      .sort(byUse)
+      .sort(byActr)
       .slice(0, 10);
     if (topics.length > 0) {
       lines.push(`What you two talk about most: ${topics.map((m) => m.text).join("; ")}`);

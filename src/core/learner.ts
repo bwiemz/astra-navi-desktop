@@ -1,10 +1,13 @@
 import { z } from "zod";
 import type { EncryptedStore } from "./encryptedStore.ts";
+import type { EpisodicGraph } from "./episodic.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import {
   isUntrustedOrLocalOnlyMemory,
   MemoryContractError,
+  normalizeEntity,
+  normalizeField,
   PROVENANCE_CLASSES,
   type Memory,
   type MemoryStore,
@@ -71,6 +74,8 @@ export interface LearnerDeps {
   encryptedStore?: EncryptedStore | null;
   /** How long after her last reply she waits before writing things up. */
   quietMs: number;
+  /** Optional episodic graph for bi-temporal `memory_mutation` lineage on typed preference triples. */
+  episodic?: EpisodicGraph;
   /** Optional active user form of address so learned notes don't say "Captain" when customized. */
   userAddress?(): string;
   onLearned?(learned: Learned): void;
@@ -126,6 +131,19 @@ const SPEAKS_OF_SELF =
 const FIRST_PERSON = /\b(?:i|i'm|i've|i'll|my|we|we're|our)\b|私|僕|俺|我/i;
 const STATES_A_PREFERENCE =
   /\b(?:prefer|like|love|hate|dislike|favou?rite|always|never|can't stand|rather)\b|好き|嫌い|苦手|いつも|喜欢|讨厌|总是|從不|从不|习惯|習慣/i;
+/** Implicit behavioral corrections (`S-5`: e.g. "stop using...", "keep it shorter", "I switched to..."). */
+export const IMPLICIT_BEHAVIORAL_CORRECTION =
+  /\b(?:stop\s+using|don'?t\s+use|do\s+not\s+use|quit\s+using|no\s+more|keep\s+it\s+(?:short|shorter|brief|concise)|be\s+more\s+(?:concise|brief|direct)|less\s+verbose|too\s+long|shorter\s+(?:replies|answers)|more\s+detail|i\s+(?:switched|moved|migrated)\s+(?:from\s+[\w.+-]+\s+)?to|switched\s+to|use\s+[\w.+-]+(?:\s+[\w.+-]+){0,2}\s+instead(?:\s+of)?|from\s+now\s+on|going\s+forward)\b/i;
+
+/** Schema validating optional `(subject, field, value)` preference/fact triples (`S-2b`). */
+export const ExtractedTripleSchema = z.object({
+  subject: z.string().trim().min(1).max(80),
+  field: z.string().trim().min(1).max(80),
+  value: z.string().trim().min(1).max(240),
+  kind: z.enum(["profile", "preference", "project", "fact"]).default("preference"),
+  text: z.string().trim().min(1).max(300).optional(),
+});
+export type ExtractedTriple = z.infer<typeof ExtractedTripleSchema>;
 /** How many facts picked up by herself are kept; the oldest go first. Ones the user asked her to keep are never dropped. */
 export const MAX_LEARNED_FACTS = 40;
 const ABOUT_THE_USER = ["profile", "preference", "project"] as const;
@@ -147,6 +165,8 @@ export interface WriteUp {
   facts: { kind: "profile" | "preference" | "project"; text: string }[];
   topics: { title: string; points: string[] }[];
   tasks: { title: string; steps: string[] }[];
+  /** Optional schema-validated `(subject, field, value)` triples (`S-2b`); omitted when none present. */
+  triples?: ExtractedTriple[];
 }
 
 /*
@@ -189,13 +209,132 @@ PROJECT: Captain is repainting their home office in sage green.`;
 
 const FACT_LABELS = { PROJECT: "project", PREFERENCE: "preference", PROFILE: "profile" } as const;
 
+const KNOWN_TOOL_FIELDS: readonly (readonly [RegExp, string])[] = [
+  [/\b(?:neovim|nvim|vim|vscode|vs\s*code|codium|zed|emacs|helix|cursor|jetbrains|pycharm|idea|sublime)\b/i, "editor"],
+  [/\b(?:firefox|chrome|chromium|brave|zen|arc|safari|vivaldi|edge|librewolf)\b/i, "browser"],
+  [/\b(?:fish|zsh|bash|nushell|nu|powershell|pwsh)\b/i, "shell"],
+  [/\b(?:arch|ubuntu|fedora|nixos|debian|macos|windows|cachyos|endeavouros|opensuse)\b/i, "os"],
+  [/\b(?:bun|pnpm|npm|yarn|uv|pip|poetry|cargo)\b/i, "package_manager"],
+  [/\b(?:rust|typescript|python|golang|go|zig|c\+\+|kotlin|swift)\b/i, "language"],
+];
+
+function inferToolField(value: string): string {
+  for (const [re, field] of KNOWN_TOOL_FIELDS) {
+    if (re.test(value)) return field;
+  }
+  return "preferred_tool";
+}
+
+/**
+ * Parses an optional `TRIPLE:` line (JSON object or `subject | field | value [| kind]`)
+ * under strict Zod schema validation. Returns `null` on schema miss so 4B models degrade
+ * gracefully without ever failing writes.
+ */
+export function parseTripleLine(raw: string): ExtractedTriple | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsedJson = JSON.parse(trimmed);
+      const checked = ExtractedTripleSchema.safeParse(parsedJson);
+      return checked.success ? checked.data : null;
+    } catch {
+      return null;
+    }
+  }
+  const parts = trimmed.split("|").map((p) => p.trim());
+  if (parts.length < 3 || parts.length > 5) return null;
+  const [subject, field, value, maybeKind, maybeText] = parts;
+  const kindCandidate =
+    maybeKind && ["profile", "preference", "project", "fact"].includes(maybeKind.toLowerCase())
+      ? maybeKind.toLowerCase()
+      : "preference";
+  const textCandidate =
+    maybeText ??
+    (maybeKind && !["profile", "preference", "project", "fact"].includes(maybeKind.toLowerCase())
+      ? maybeKind
+      : undefined);
+  const checked = ExtractedTripleSchema.safeParse({
+    subject,
+    field,
+    value,
+    kind: kindCandidate,
+    ...(textCandidate ? { text: textCandidate } : {}),
+  });
+  return checked.success ? checked.data : null;
+}
+
+/**
+ * Opportunistically extracts a schema-validated `(subject, field, value)` preference triple
+ * from implicit behavioral corrections ("stop using...", "keep it shorter", "I switched to...").
+ * Returns `null` when the text does not clearly encode a structured preference slot.
+ */
+export function extractImplicitCorrectionTriple(
+  userSaid: string,
+  factText?: string,
+): ExtractedTriple | null {
+  const cleanSaid = userSaid.trim();
+  if (!cleanSaid) return null;
+
+  if (/\b(?:keep\s+it\s+(?:short|shorter|brief|concise)|be\s+more\s+(?:concise|brief|direct)|less\s+verbose|too\s+long|shorter\s+(?:replies|answers))\b/i.test(cleanSaid)) {
+    const checked = ExtractedTripleSchema.safeParse({
+      subject: "owner",
+      field: "reply_length",
+      value: "concise",
+      kind: "preference",
+      ...(factText ? { text: factText } : {}),
+    });
+    return checked.success ? checked.data : null;
+  }
+
+  const switchedMatch =
+    /\b(?:i\s+)?(?:switched|moved|migrated)\s+(?:from\s+[\w.+-]+(?:\s+(?!to\b)[\w.+-]+)?\s+)?to\s+([A-Za-z0-9][\w.+-]*(?:\s+(?!(?:for|on|in|at|with|because|since|and|but|instead|as|to|now|today|recently)\b)[A-Za-z0-9][\w.+-]*)?)/i.exec(
+      cleanSaid,
+    ) ??
+    /\buse\s+([A-Za-z0-9][\w.+-]*(?:\s+(?!(?:for|on|in|at|with|because|since|and|but|instead|as|to)\b)[A-Za-z0-9][\w.+-]*)?)\s+instead(?:\s+of\s+[\w.+-]+)?/i.exec(
+      cleanSaid,
+    );
+  if (switchedMatch?.[1]) {
+    const val = switchedMatch[1].replace(/[.,!?;:]+$/, "").trim();
+    const field = inferToolField(val);
+    const checked = ExtractedTripleSchema.safeParse({
+      subject: "owner",
+      field,
+      value: val,
+      kind: "preference",
+      ...(factText ? { text: factText } : {}),
+    });
+    return checked.success ? checked.data : null;
+  }
+
+  const stopMatch =
+    /\b(?:stop\s+using|don'?t\s+use|do\s+not\s+use|quit\s+using|no\s+more)\s+([A-Za-z0-9][\w\s.+-]{1,40}?)(?:[.!?;,\n]|$)/i.exec(
+      cleanSaid,
+    );
+  if (stopMatch?.[1]) {
+    const avoided = stopMatch[1].trim();
+    const fieldSlug = normalizeField(avoided).slice(0, 32) || "style";
+    const checked = ExtractedTripleSchema.safeParse({
+      subject: "owner",
+      field: `avoid_${fieldSlug}`,
+      value: `avoid ${avoided}`,
+      kind: "preference",
+      ...(factText ? { text: factText } : {}),
+    });
+    return checked.success ? checked.data : null;
+  }
+
+  return null;
+}
+
 /** Reads a write-up in the labelled-line form asked for above. Lines in any other form are ignored. */
 export function parseWriteUp(text: string): WriteUp {
   const writeUp: WriteUp = { facts: [], topics: [], tasks: [] };
+  const triples: ExtractedTriple[] = [];
   let list: string[] | null = null;
   for (const raw of text.split("\n")) {
     const line = raw.trim().replace(/^\*\*(.+?)\*\*/, "$1");
-    const labelled = /^(TOPIC|TASK|PROJECT|PREFERENCE|PROFILE)\s*[:：]\s*(.+)$/i.exec(line);
+    const labelled = /^(TOPIC|TASK|PROJECT|PREFERENCE|PROFILE|TRIPLE)\s*[:：]\s*(.+)$/i.exec(line);
     if (labelled) {
       const label = (labelled[1] ?? "").toUpperCase();
       const value = (labelled[2] ?? "").trim();
@@ -206,6 +345,9 @@ export function parseWriteUp(text: string): WriteUp {
       } else if (label === "TASK" && writeUp.tasks.length < 3) {
         list = [];
         writeUp.tasks.push({ title: value, steps: list });
+      } else if (label === "TRIPLE" && triples.length < 3) {
+        const parsedTriple = parseTripleLine(value);
+        if (parsedTriple) triples.push(parsedTriple);
       } else if (label in FACT_LABELS && writeUp.facts.length < 3) {
         writeUp.facts.push({ kind: FACT_LABELS[label as keyof typeof FACT_LABELS], text: value });
       }
@@ -214,6 +356,9 @@ export function parseWriteUp(text: string): WriteUp {
     const point = /^(?:[-*•]|\d+[.)])\s+(.+)$/.exec(line);
     if (point && list && list.length < 5) list.push((point[1] ?? "").trim());
     else if (line.length > 0 && !point) list = null;
+  }
+  if (triples.length > 0) {
+    writeUp.triples = triples;
   }
   return writeUp;
 }
@@ -394,6 +539,9 @@ export class Learner {
     }
 
     const saidChars = cleanBatch.reduce((sum, turn) => sum + turn.said.length, 0);
+    const cleanSaid = cleanBatch.map((turn) => turn.said).join(" ");
+    const hasImplicitCorrection =
+      saidChars >= 12 && IMPLICIT_BEHAVIORAL_CORRECTION.test(cleanSaid);
     // Only actions whose details were kept count. Told merely that "a command worked", the
     // model would make the steps up, and made-up steps would replace good ones.
     const usedTools = cleanBatch.some((turn) =>
@@ -401,7 +549,12 @@ export class Learner {
         (record) => record.ok && record.detail.length > 0 && !JUST_LOOKING.has(record.tool),
       ),
     );
-    if (cleanBatch.length === 0 || (saidChars < MIN_SAID_CHARS && !usedTools)) return null;
+    if (
+      cleanBatch.length === 0 ||
+      (saidChars < MIN_SAID_CHARS && !usedTools && !hasImplicitCorrection)
+    ) {
+      return null;
+    }
 
     const working = new AbortController();
     this.working = working;
@@ -453,15 +606,105 @@ export class Learner {
           new Date().toISOString(),
         ...(blockedTaintedTurns > 0 ? { blockedTaintedTurns } : {}),
       };
+      const mutatedSlots = new Set<string>();
+      const tryApplyTriple = async (
+        triple: ExtractedTriple,
+        fallbackPlainText?: string,
+      ): Promise<"applied" | "blocked" | "fallback"> => {
+        const checked = ExtractedTripleSchema.safeParse(triple);
+        if (!checked.success) return "fallback";
+        const valid = checked.data;
+        const slotKey = `${normalizeEntity(valid.subject)}:${normalizeField(valid.field)}`;
+        try {
+          const res = await this.deps.memory.applyPreferenceMutation(
+            {
+              subject: valid.subject,
+              field: valid.field,
+              value: valid.value,
+              kind: valid.kind,
+              ...(valid.text ?? fallbackPlainText ? { text: valid.text ?? fallbackPlainText } : {}),
+              tags: ["learned"],
+              source: "learned",
+              provenanceClass: "agent_inferred",
+              autonomous: true,
+              reason: "Learned structured preference update after a quiet pause in conversation.",
+              source_event: {
+                ...(sourceTurnId ? { turnId: sourceTurnId } : {}),
+                at: learned.when,
+                summary: `Learned ${valid.subject}.${valid.field} = ${valid.value}`,
+              },
+            },
+            { ...(this.deps.episodic ? { episodic: this.deps.episodic } : {}) },
+          );
+          mutatedSlots.add(slotKey);
+          if (res.created) learned.facts.push(res.memory);
+          return "applied";
+        } catch (error) {
+          if (error instanceof MemoryContractError) {
+            blockedPoisonWrites += 1;
+            return "blocked";
+          }
+          // Non-contract error (e.g. schema/normalization miss from 4B output): degrade gracefully.
+          return "fallback";
+        }
+      };
+
+      const hasPreferenceGate =
+        STATES_A_PREFERENCE.test(said) || IMPLICIT_BEHAVIORAL_CORRECTION.test(said);
+
+      // Apply explicit schema-validated TRIPLE lines first (degrading gracefully if malformed).
+      for (const triple of writeUp.triples ?? []) {
+        if (triple.kind === "preference" && !hasPreferenceGate) continue;
+        if (triple.kind === "profile" && !SPEAKS_OF_SELF.test(said)) continue;
+        if (triple.kind === "project" && !FIRST_PERSON.test(said)) continue;
+        const outcome = await tryApplyTriple(triple);
+        if (outcome === "fallback" && triple.text && triple.text.length >= 12) {
+          try {
+            const { memory, merged } = await this.deps.memory.save({
+              kind: triple.kind,
+              text: triple.text,
+              tags: ["learned"],
+              source: "learned",
+              provenanceClass: "agent_inferred",
+              autonomous: true,
+              enforcePoisonCheck: true,
+              ...(sourceTurnId ? { sourceTurnId } : {}),
+              reason: "Picked up automatically after a quiet pause in conversation.",
+              sourceExcerpt: said.slice(0, 200),
+            });
+            if (!merged) learned.facts.push(memory);
+          } catch (error) {
+            if (error instanceof MemoryContractError) {
+              blockedPoisonWrites += 1;
+              continue;
+            }
+            throw error;
+          }
+        }
+      }
+
       for (const fact of writeUp.facts) {
         const text = fact.text.trim();
         if (text.length < 12) continue;
         // The model is quick to call any choice a preference. One is only kept when the
-        // user's own words show a standing like or dislike.
-        if (fact.kind === "preference" && !STATES_A_PREFERENCE.test(said)) continue;
+        // user's own words show a standing like/dislike or implicit behavioral correction.
+        if (fact.kind === "preference" && !hasPreferenceGate) continue;
         // Likewise it will describe the user from thin air ("a technical user interested in…").
         if (fact.kind === "profile" && !SPEAKS_OF_SELF.test(said)) continue;
         if (fact.kind === "project" && !FIRST_PERSON.test(said)) continue;
+
+        // Opportunistically upgrade clear preference corrections to typed bi-temporal mutations
+        // so "I switched to Zed" supersedes "uses VS Code" cleanly, degrading to plain notes on miss.
+        if (fact.kind === "preference") {
+          const inferredTriple = extractImplicitCorrectionTriple(said, text);
+          if (inferredTriple) {
+            const slotKey = `${normalizeEntity(inferredTriple.subject)}:${normalizeField(inferredTriple.field)}`;
+            if (mutatedSlots.has(slotKey)) continue;
+            const outcome = await tryApplyTriple(inferredTriple, text);
+            if (outcome === "applied" || outcome === "blocked") continue;
+          }
+        }
+
         // Compared with every note about the user: the same thing filed as "who they are"
         // and again as "what they are working on" is still the same thing.
         const near = await this.deps.recall.closest(text, ABOUT_THE_USER);
