@@ -1658,6 +1658,256 @@
           <select id="brain"></select>
           <span class="why">Bigger answers better and takes more of the graphics card.</span>
         </label>
+        <div id="vram-budget-panel" class="mcp-group">
+          <h3>VRAM Budget Profile (ResourceGovernor)</h3>
+          <p class="note">
+            Arbitrates GPU VRAM and host CPU RAM across the main LLM, vision sidecar, 3D stage, and
+            pooled ONNX helpers (16 GB primary target, with profiles for 8 GB, 12 GB, 24 GB, 32 GB,
+            and Enterprise 48–192 GB+).
+          </p>
+          <label class="row">
+            <span class="what">VRAM budget tier</span>
+            <select id="vram-budget-profile">
+              <option value="auto">Auto (Recommended)</option>
+              <option value="8gb">8 GB (Compact — 4B Q4_K_M + CPU TTS)</option>
+              <option value="12gb">12 GB (Balanced — 9B Q4_K_M + 2B Vision)</option>
+              <option value="16gb">16 GB (Primary — 9B Q4_K_M + 2B Vision + GPU TTS)</option>
+              <option value="24gb">24 GB (High — 27B Q4_K_M + 2B Vision)</option>
+              <option value="32gb">32 GB (Workstation — 35B-A3B MoE + GPU TTS)</option>
+              <option value="enterprise">Enterprise (48–192 GB+ — 122B MoE / BYO GGUF)</option>
+            </select>
+            <span id="vram-budget-badge" class="mcp-badge mcp-badge-ok">Auto (Recommended)</span>
+            <span id="vram-budget-summary" class="why" role="status" aria-live="polite"></span>
+          </label>
+          <div class="row">
+            <span class="what">Live governor &amp; CPU RAM cap</span>
+            <div class="backup-actions">
+              <button id="vram-budget-refresh" type="button" class="quiet">
+                Refresh VRAM Profile
+              </button>
+            </div>
+            <span id="vram-budget-ram-cap" class="why" role="status" aria-live="polite"></span>
+          </div>
+          <ul
+            id="vram-budget-warnings"
+            class="machines"
+            aria-label="VRAM profile warnings"
+            hidden
+          ></ul>
+        </div>
+        <div id="custom-brain-panel" class="mcp-group">
+          <h3>Custom &amp; HuggingFace Models (BYO)</h3>
+          <p class="note">
+            Import single or multi-part split GGUFs (<code>-00001-of-NNNNN.gguf</code>) from
+            <code>huggingface.co</code>, bind a local <code>.gguf</code> on disk, or connect an
+            enterprise OpenAI-compatible server. Zero background fetches: every Hugging Face import
+            requires explicit inspection and confirmation first.
+          </p>
+          <p id="custom-brain-status" class="why" role="status" aria-live="polite"></p>
+          <form id="custom-hf-form" autocomplete="off">
+            <label class="row">
+              <span class="what">HuggingFace repo or URL</span>
+              <input
+                id="custom-hf-repo"
+                type="text"
+                maxlength="400"
+                placeholder="org/model-GGUF or hf://org/repo/model-Q4_K_M.gguf"
+                autocomplete="off"
+              />
+              <span class="why"
+                >Accepts <code>org/repo-GGUF</code>, <code>hf://org/repo/file.gguf</code>, or
+                <code>https://huggingface.co/.../resolve/main/file.gguf</code> (strict HTTPS
+                allowlist).</span
+              >
+            </label>
+            <label class="row">
+              <span class="what">GGUF filename (optional)</span>
+              <input
+                id="custom-hf-file"
+                type="text"
+                maxlength="240"
+                placeholder="model-Q4_K_M-00001-of-00004.gguf"
+                autocomplete="off"
+              />
+            </label>
+            <label class="row">
+              <span class="what">Quantization hint (optional)</span>
+              <input
+                id="custom-hf-quant"
+                type="text"
+                maxlength="40"
+                placeholder="Q4_K_M"
+                autocomplete="off"
+              />
+            </label>
+            <label class="row">
+              <span class="what">Expected SHA-256 (optional)</span>
+              <input
+                id="custom-hf-sha256"
+                type="text"
+                maxlength="64"
+                placeholder="64-character hex digest for primary file / shard 1"
+                autocomplete="off"
+              />
+            </label>
+            <label class="row">
+              <span class="what">Display label (optional)</span>
+              <input
+                id="custom-hf-label"
+                type="text"
+                maxlength="120"
+                placeholder="My Workstation Model"
+                autocomplete="off"
+              />
+            </label>
+            <div class="row">
+              <span class="what">HuggingFace import</span>
+              <div class="backup-actions">
+                <button id="custom-hf-inspect" type="submit" class="quiet">
+                  Inspect on HuggingFace
+                </button>
+                <button id="custom-hf-confirm" type="button" disabled>
+                  Confirm &amp; Download
+                </button>
+                <button id="custom-hf-cancel" type="button" class="quiet" hidden>
+                  Clear Preview
+                </button>
+              </div>
+            </div>
+          </form>
+          <div id="custom-hf-preview" class="banner" role="region" aria-label="HuggingFace preflight preview" hidden>
+            <div class="mcp-head">
+              <strong id="custom-hf-preview-title"></strong>
+              <span id="custom-hf-preview-fit-badge" class="mcp-badge mcp-badge-off"></span>
+            </div>
+            <p id="custom-hf-preview-meta" class="why"></p>
+            <ul
+              id="custom-hf-preview-shards"
+              class="machines"
+              aria-label="Resolved GGUF shards"
+            ></ul>
+            <ul
+              id="custom-hf-preview-warnings"
+              class="machines"
+              aria-label="HuggingFace preflight warnings"
+              hidden
+            ></ul>
+            <p id="custom-hf-consent-summary" class="why"></p>
+          </div>
+          <p id="custom-hf-progress" class="why" role="status" aria-live="polite" hidden></p>
+
+          <form id="custom-local-form" autocomplete="off">
+            <label class="row">
+              <span class="what">Local .gguf file path</span>
+              <input
+                id="custom-local-path"
+                type="text"
+                maxlength="500"
+                placeholder="/models/my-model-Q4_K_M.gguf (or shard 1 of a split GGUF)"
+                autocomplete="off"
+              />
+            </label>
+            <label class="row">
+              <span class="what">Local model label (optional)</span>
+              <input
+                id="custom-local-label"
+                type="text"
+                maxlength="120"
+                placeholder="Local GGUF Brain"
+                autocomplete="off"
+              />
+            </label>
+            <label class="row">
+              <span class="what">Local SHA-256 (optional)</span>
+              <input
+                id="custom-local-sha256"
+                type="text"
+                maxlength="64"
+                placeholder="Optional 64-character SHA-256 to verify before binding"
+                autocomplete="off"
+              />
+            </label>
+            <div class="row">
+              <span class="what">Bind local GGUF</span>
+              <div class="backup-actions">
+                <button id="custom-local-bind" type="submit" class="quiet">Bind Local GGUF</button>
+              </div>
+            </div>
+          </form>
+
+          <form id="custom-endpoint-form" autocomplete="off">
+            <label class="row">
+              <span class="what">Enterprise endpoint URL</span>
+              <input
+                id="custom-endpoint-url"
+                type="url"
+                maxlength="300"
+                placeholder="http://192.168.1.50:8080/v1 or https://llm.corp.example/v1"
+                autocomplete="off"
+              />
+              <span id="custom-endpoint-locality-badge" class="mcp-badge mcp-badge-off"
+                >Locality preview</span
+              >
+              <span id="custom-endpoint-locality-note" class="why"></span>
+            </label>
+            <label class="row">
+              <span class="what">Remote model name</span>
+              <input
+                id="custom-endpoint-model"
+                type="text"
+                maxlength="200"
+                placeholder="Qwen/Qwen3-32B"
+                autocomplete="off"
+              />
+            </label>
+            <label class="row">
+              <span class="what">Endpoint label (optional)</span>
+              <input
+                id="custom-endpoint-label"
+                type="text"
+                maxlength="120"
+                placeholder="Workstation vLLM Server"
+                autocomplete="off"
+              />
+            </label>
+            <label class="row">
+              <span class="what">API key env var name (optional)</span>
+              <input
+                id="custom-endpoint-api-key-env"
+                type="text"
+                maxlength="64"
+                placeholder="VLLM_API_KEY (env var name only — never a raw secret)"
+                autocomplete="off"
+              />
+              <span class="why"
+                >Only the environment variable name is recorded; secret values are never stored or
+                displayed in Settings.</span
+              >
+            </label>
+            <div class="row">
+              <span class="what">Bind enterprise endpoint</span>
+              <div class="backup-actions">
+                <button id="custom-endpoint-bind" type="submit" class="quiet">
+                  Bind Enterprise Endpoint
+                </button>
+              </div>
+            </div>
+          </form>
+
+          <div class="row">
+            <span class="what">Installed custom models</span>
+            <div class="backup-actions">
+              <button id="custom-models-refresh" type="button" class="quiet">
+                Refresh Custom Models
+              </button>
+            </div>
+          </div>
+          <ul
+            id="custom-models-list"
+            class="machines"
+            aria-label="Installed custom brain models"
+          ></ul>
+        </div>
         <label class="row">
           <span class="what">Language</span>
           <select id="language"></select>

@@ -42,6 +42,7 @@ import {
 import { showSyncPairing, wireSyncPairing } from "./settings/syncPairing.ts";
 import { showHelperModels } from "./settings/helperModels.ts";
 import { showInferenceBackend, wireInferenceBackend } from "./settings/inference.ts";
+import { showCustomBrainModels, wireCustomBrainModels } from "./settings/customBrainModels.ts";
 import { wireTraces } from "./settings/traces.ts";
 import { showSystem, wireSystem } from "./settings/system.ts";
 import {
@@ -140,6 +141,7 @@ function show(view: SettingsView): void {
   showOnboarding(view);
   showCharacterAndVision(view);
   showInferenceBackend(view);
+  showCustomBrainModels(view, show);
   showSystem(view);
 
   fill(
@@ -520,6 +522,7 @@ wireConnectors(show);
 wireMemoryManager(show);
 wireSyncPairing(show, save);
 wireInferenceBackend(save);
+wireCustomBrainModels(show, save);
 wireFleet(show);
 wireTraces();
 wireSystem(show, save);
