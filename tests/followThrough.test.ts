@@ -537,7 +537,7 @@ describe("offering only the tools a message looks to need", () => {
     await brain.dispose();
   });
 
-  it("lets a tool go again a few replies after it was last called for", async () => {
+  it("keeps routed built-in tools monotonically pinned across a conversation to preserve KV prefix stability, and resets on newConversation", async () => {
     const { brain, prompts, script } = await rig(dir, { fittingTools: true });
     script.reply = (prompt) => prompt.say("[[happy]] Noted, Captain.");
     brain.send("What's the weather like in Kyoto tomorrow?");
@@ -547,10 +547,14 @@ describe("offering only the tools a message looks to need", () => {
       await brain.whenIdle();
     }
     const offered = prompts.map((prompt) => Object.keys(prompt.functions).includes(TOOLS.weather));
-    // The message that named it; her second go (she answered without looking, and is
-    // then offered everything); "Thanks.", read together with the message before it;
-    // the three replies after that; then it is gone.
-    expect(offered).toEqual([true, true, true, true, true, true, false]);
+    // R-3 monotonically additive built-in tool prefix: once `weather` is routed in this
+    // conversation, it stays pinned across subsequent turns (no tool-set oscillation / KV
+    // prefix churn) until a new conversation starts.
+    expect(offered).toEqual([true, true, true, true, true, true, true]);
+    await brain.newConversation({ keepLoaded: true });
+    brain.send("Tell me a joke.");
+    await brain.whenIdle();
+    expect(Object.keys(prompts.at(-1)?.functions ?? {})).not.toContain(TOOLS.weather);
     await brain.dispose();
   });
 

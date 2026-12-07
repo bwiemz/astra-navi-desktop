@@ -3450,6 +3450,7 @@ export class MemoryStore {
       used += rulesText.length + 1;
     }
 
+    const shownIds = new Set<string>();
     for (const memory of [...pinned, ...always, ...recent]) {
       const pointsSuffix =
         memory.pinned && memory.points.length > 0 ? ` — ${memory.points.join("; ")}` : "";
@@ -3457,6 +3458,7 @@ export class MemoryStore {
       if (used + line.length > maxChars) break;
       lines.push(line);
       used += line.length + 1;
+      shownIds.add(memory.id);
     }
     // Topics and skills are listed by name only; their details are brought in when they come up.
     const topics = of("topic")
@@ -3465,6 +3467,7 @@ export class MemoryStore {
       .slice(0, 10);
     if (topics.length > 0) {
       lines.push(`What you two talk about most: ${topics.map((m) => m.text).join("; ")}`);
+      for (const m of topics) shownIds.add(m.id);
     }
     const skills = of("skill")
       .filter((m) => !pinnedIds.has(m.id))
@@ -3476,9 +3479,9 @@ export class MemoryStore {
         userAddress,
       );
       lines.push(`${skillsHeading} ${skills.map((m) => `${m.text} (${m.hits}x)`).join("; ")}`);
+      for (const m of skills) shownIds.add(m.id);
     }
-    const shown = pinned.length + always.length + recent.length + topics.length + skills.length;
-    const hidden = list.length - Math.min(shown, list.length);
+    const hidden = Math.max(0, list.length - shownIds.size);
     if (hidden > 0) lines.push(`(${hidden} more memories are stored; find them with recall.)`);
     return lines.length > 0
       ? lines.join("\n")
