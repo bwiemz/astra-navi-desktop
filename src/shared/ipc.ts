@@ -3,7 +3,7 @@ import type { AvatarEventKind } from "./avatarMotion.ts";
 import type { PermissionRiskLevel } from "../core/riskRules.ts";
 import type { DroppedAttachment } from "../core/dropRouter.ts";
 import type { ModelFraming } from "./spatialStage.ts";
-import type { VisemeFrame } from "./visemes.ts";
+import type { ExpressiveCueFrame, VisemeFrame } from "./visemes.ts";
 import type {
   LiveSubtitlesConfig,
   LiveSubtitlesMode,
@@ -178,19 +178,31 @@ export type BrainEvent =
 
 export type VoiceState = "off" | "starting" | "listening" | "hearing" | "transcribing";
 
+export interface VoicePlaybackAck {
+  chunkId?: number;
+  text?: string;
+  startedAtMs: number;
+  durationMs: number;
+}
+
 export type VoiceEvent =
   | { type: "state"; state: VoiceState }
   /** What the user was understood to have said. */
   /** `from` names the device, for a message sent from one of the user's other devices. */
   /** `noReply` is true for something heard that she will not answer (her name alone). */
   | { type: "heard"; text: string; from?: string; noReply?: boolean }
-  /** A sentence of her speech, ready to play, with optional time-aligned visemes. */
+  /** A sentence/clause of her speech, ready to play, with time-aligned visemes & expressive cues. */
   | {
       type: "audio";
       samples: Float32Array;
       sampleRate: number;
       visemes?: VisemeFrame[];
+      cues?: ExpressiveCueFrame[];
       text?: string;
+      chunkId?: number;
+      streaming?: boolean;
+      gainScale?: number;
+      isFiller?: boolean;
     }
   /** Stop talking now and drop anything queued. */
   | { type: "stop" }
@@ -383,6 +395,8 @@ export interface AppState {
   clickThrough: boolean;
   /** Active inference locality so the UI clearly shows whenever inference leaves this machine. */
   inferenceBackend?: InferenceLocalityView;
+  /** Optional Day-1 background brain download state so the avatar greets immediately. */
+  brainDownloading?: { label: string; progress: number | null } | null;
 }
 
 /** What she is taking in or held back from right now. Each is shown as a small badge when true. */
@@ -419,6 +433,8 @@ export interface Presence {
   webcamPausedReason?: WebcamPauseReason;
   /** Count of background missions/research/board jobs currently active. */
   activeJobs?: number;
+  /** True when the active conversation context carries untrusted screen/outside text (`T-1`). */
+  contextTainted?: boolean;
   senses: Senses;
 }
 
@@ -579,6 +595,16 @@ export interface AichanBridge {
   sendAudio(samples: Float32Array): void;
   /** Tells the app whether her voice is coming out of the speakers right now. */
   setSpeaking(speaking: boolean): void;
+  /** Reports exact `AudioContext` `source.start()` wall-clock scheduling ACK to sync `BargeInController`. */
+  reportPlaybackAck?(ack: VoicePlaybackAck): void;
+  /** Updates automatic CPU silhouette click-through without altering the user's Click-Through Lock. */
+  setSilhouettePassThrough?(passThrough: boolean): void;
+  /** Toggles calm 1-hour Quiet / Tuck posture from the hover Controls Island. */
+  setQuietForOneHour?(active: boolean): void;
+  /** Excises tainted screen/outside turns and starts a clean topic (`T-1`). */
+  clearContextTaint?(): Promise<{ cleared: boolean }>;
+  /** Receives live updates when the conversation context taint state changes (`T-1`). */
+  onContextTaintChange?(listener: (tainted: boolean) => void): void;
   onVoiceEvent(listener: (event: VoiceEvent) => void): void;
   onBrainEvent(listener: (event: BrainEvent) => void): void;
   onAppState(listener: (state: AppState) => void): void;

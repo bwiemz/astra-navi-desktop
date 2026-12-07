@@ -328,7 +328,7 @@ export function scrollHint(
  * since the question before, and let go on this one, answers nothing.
  */
 export interface StatusPillState {
-  kind: "ready" | "listening" | "thinking" | "job" | "vram-yielded" | "hands-off";
+  kind: "ready" | "listening" | "thinking" | "job" | "vram-yielded" | "quiet" | "hands-off";
   label: string;
   showStop: boolean;
 }
@@ -342,6 +342,9 @@ export function computeStatusPill(input: {
   activeJobs: number;
   asleep: boolean;
   asleepFor: string | null;
+  /** True while the user activated 1-click "Quiet 1h / Tuck" from the Controls Island. */
+  quietMode?: boolean;
+  quietLabel?: string | null;
 }): StatusPillState {
   if (input.handsOff) {
     return {
@@ -375,14 +378,142 @@ export function computeStatusPill(input: {
       showStop: false,
     };
   }
+  if (input.quietMode) {
+    return {
+      kind: "quiet",
+      label: input.quietLabel?.trim() || "Quiet for 1h",
+      showStop: false,
+    };
+  }
   if (input.asleep) {
     return {
       kind: "vram-yielded",
-      label: input.asleepFor ? `VRAM Yielded (${input.asleepFor})` : "VRAM Yielded",
+      label: input.asleepFor
+        ? `Resting while you play (${input.asleepFor})`
+        : "Resting while you play",
       showStop: false,
     };
   }
   return { kind: "ready", label: "Ready", showStop: false };
+}
+
+export interface WakeUpGreetingView {
+  visible: boolean;
+  stage: "downloading" | "loading" | "ready";
+  title: string;
+  body: string;
+  progressPercent: number | null;
+  statusLine: string;
+}
+
+/**
+ * Computes the zero-wait Avatar-First Day-1 Wake-Up greeting state while the local brain
+ * downloads or warms up in the background (`R-4a`).
+ */
+export function computeWakeUpGreetingState(
+  setup: {
+    stage: "downloading" | "loading" | "ready";
+    label?: string;
+    progress: number | null;
+  } | null,
+  options: { dismissed?: boolean; hasReplied?: boolean } = {},
+): WakeUpGreetingView {
+  if (!setup || options.dismissed || options.hasReplied) {
+    return {
+      visible: false,
+      stage: setup?.stage ?? "ready",
+      title: "",
+      body: "",
+      progressPercent: null,
+      statusLine: "",
+    };
+  }
+  if (setup.stage === "downloading") {
+    const pct =
+      setup.progress !== null && Number.isFinite(setup.progress)
+        ? Math.max(0, Math.min(100, Math.round(setup.progress * 100)))
+        : null;
+    const modelLabel = setup.label?.trim() || "local brain";
+    return {
+      visible: true,
+      stage: "downloading",
+      title: "Hi! I'm waking up…",
+      body: "Getting my local brain ready on your PC. You can pat my head, try emotes, or explore voices while it finishes.",
+      progressPercent: pct,
+      statusLine: pct !== null ? `Downloading ${modelLabel} · ${pct}%` : `Downloading ${modelLabel}…`,
+    };
+  }
+  if (setup.stage === "loading") {
+    return {
+      visible: true,
+      stage: "loading",
+      title: "Almost awake…",
+      body: "Loading my local brain into memory — I'll be ready to chat in just a moment.",
+      progressPercent: 100,
+      statusLine: "Warming up local brain…",
+    };
+  }
+  return {
+    visible: true,
+    stage: "ready",
+    title: "I'm awake!",
+    body: "Ready whenever you are — click me to type or press the mic to talk.",
+    progressPercent: 100,
+    statusLine: "Local brain ready",
+  };
+}
+
+export interface ClickThroughArbitrationInput {
+  /** User explicitly locked Click-Through mode from tray or Controls Island. */
+  userLock: boolean;
+  /** PR #13 Window Perching cursor-dodge is actively yielding mouse events. */
+  perchDodging: boolean;
+  /** Floating transparent overlay vs opaque solid-docked window. */
+  windowMode: "floating" | "solid-docked";
+  /** Pointer currently lies inside a visible interactive DOM panel or control. */
+  overInteractiveUi: boolean;
+  /** Pointer currently hits the 5-capsule avatar silhouette. */
+  overAvatarSilhouette: boolean;
+  /** True when a 3D/2D avatar model is mounted on stage. */
+  hasModel: boolean;
+}
+
+export interface ClickThroughArbitrationResult {
+  ignore: boolean;
+  forward: boolean;
+  reason:
+    | "user-lock"
+    | "perch-dodge"
+    | "solid-docked"
+    | "ui-hit"
+    | "silhouette-hit"
+    | "empty-space";
+}
+
+/**
+ * Single composed `setIgnoreMouseEvents` arbitrator (`A-3a` + PR #13 Window Perching).
+ * Guarantees silhouette hover NEVER unlocks user Click-Through Lock and NEVER clobbers
+ * active Window Perching cursor-dodge pass-through.
+ */
+export function computeComposedIgnoreMouseEvents(
+  input: ClickThroughArbitrationInput,
+): ClickThroughArbitrationResult {
+  if (input.userLock) {
+    return { ignore: true, forward: true, reason: "user-lock" };
+  }
+  if (input.perchDodging) {
+    return { ignore: true, forward: true, reason: "perch-dodge" };
+  }
+  if (input.windowMode === "solid-docked") {
+    return { ignore: false, forward: false, reason: "solid-docked" };
+  }
+  if (input.overInteractiveUi) {
+    return { ignore: false, forward: false, reason: "ui-hit" };
+  }
+  if (input.hasModel && input.overAvatarSilhouette) {
+    return { ignore: false, forward: false, reason: "silhouette-hit" };
+  }
+  return { ignore: true, forward: true, reason: "empty-space" };
 }
 
 export function mayAnswer(attempt: {

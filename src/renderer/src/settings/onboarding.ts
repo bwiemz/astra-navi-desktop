@@ -1,11 +1,16 @@
-import type {
-  ModelDownloadStatusView,
-  SettingsPatch,
-  SettingsView,
+import {
+  planHonestVoicePreview,
+  type HonestVoicePreviewPlan,
+  type ModelDownloadStatusView,
+  type SettingsPatch,
+  type SettingsView,
 } from "../../../shared/settings.ts";
 import { bridge, element, fill, ipcErrorText, stamped } from "./dom.ts";
 
+export { planHonestVoicePreview, type HonestVoicePreviewPlan };
+
 const BUNDLED_VOICE_NAMES: readonly string[] = ["aria", "bright", "perky"];
+const BUILTIN_ONNX_VOICE_NAMES = new Set(["astra", "bright", "calm", "warm", "crisp", "narrator"]);
 
 let latestView: SettingsView | null = null;
 let wizardStep = 1;
@@ -267,10 +272,14 @@ export function showOnboarding(view: SettingsView): void {
   const voiceList = view.voices.length > 0 ? view.voices : [...BUNDLED_VOICE_NAMES];
   fill(
     element<HTMLSelectElement>("wiz-voice"),
-    voiceList.map((name) => ({
-      value: name,
-      label: `${name[0]?.toUpperCase() ?? ""}${name.slice(1)}`,
-    })),
+    voiceList.map((name) => {
+      const cap = `${name[0]?.toUpperCase() ?? ""}${name.slice(1)}`;
+      if (view.designedVoicesReady) return { value: name, label: cap };
+      const tag = BUILTIN_ONNX_VOICE_NAMES.has(name.toLowerCase())
+        ? "built-in ONNX ready"
+        : "sample — needs Full Voice";
+      return { value: name, label: `${cap} (${tag})` };
+    }),
     voiceList.includes(view.voiceDesign) ? view.voiceDesign : (voiceList[0] ?? "aria"),
   );
   element<HTMLInputElement>("wiz-always-listening").checked = view.alwaysListening;
@@ -371,9 +380,10 @@ export function wireOnboarding(
         if (activePreviewAudio) activePreviewAudio.pause();
         activePreviewAudio = new Audio(dataUri);
         void activePreviewAudio.play();
-        note.textContent = `Playing "${voice}".`;
-        if (latestView?.designedVoicesReady) {
-          void savePatch({ voice: { engine: "full", design: voice } });
+        const plan = planHonestVoicePreview(voice, latestView?.designedVoicesReady === true);
+        note.textContent = plan.statusText;
+        if (plan.patch) {
+          void savePatch(plan.patch);
         }
       })
       .catch(() => {

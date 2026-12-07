@@ -90,6 +90,8 @@ export function computeErleDb(mic: Float32Array, residual: Float32Array): number
 
 /**
  * Software Normalized Least-Mean-Squares (NLMS) adaptive FIR residual echo canceller.
+ * Retained for offline room calibration (`evaluateRoomCalibration`) and explicit test/legacy
+ * injection; the live desktop hot path uses single-`AudioContext` WebRTC APM + OS AEC instead.
  */
 export class NlmsEchoCanceller {
   private readonly filterLength: number;
@@ -139,9 +141,20 @@ export class NlmsEchoCanceller {
   }
 }
 
+interface BargeInSegment {
+  chunkId?: number;
+  text: string;
+  durationMs: number;
+  startedAtMs: number;
+  acked: boolean;
+}
+
 /**
  * Continuous voice barge-in detector: triggers playback interruption once residual human speech
  * persists >= 120ms (`<= 150ms` response target) and records exact spoken word offset heard.
+ *
+ * Maintains a multi-segment playback timeline synced from renderer `AudioContext` `source.start()`
+ * ACKs so pre-synthesized sentence/chunk N+1 never overwrites sentence/chunk N while N is playing.
  */
 export class BargeInController {
   private readonly frameMs: number;
@@ -149,7 +162,7 @@ export class BargeInController {
   private readonly speechThreshold: number;
   private readonly minResidualRms: number;
   private readonly onBargeIn?: (event: BargeInEvent) => void;
-  private active: { text: string; durationMs: number; startedAtMs: number } | null = null;
+  private timeline: BargeInSegment[] = [];
   private consecutiveSpeechMs = 0;
   /** End of the last speech frame counted, when the caller timestamps its frames. */
   private lastSpeechFrameAtMs: number | null = null;
@@ -171,17 +184,120 @@ export class BargeInController {
   }
 
   get speaking(): boolean {
-    return this.active !== null;
+    return this.timeline.length > 0;
+  }
+
+  /** Number of queued/active speech segments tracked on the playback timeline. */
+  get queuedSegments(): number {
+    return this.timeline.length;
   }
 
   beginSpeaking(text: string, durationMs: number, startedAtMs = Date.now()): void {
-    this.active = { text, durationMs: Math.max(1, durationMs), startedAtMs };
+    this.timeline = [
+      {
+        text,
+        durationMs: Math.max(1, durationMs),
+        startedAtMs,
+        acked: true,
+      },
+    ];
     this.consecutiveSpeechMs = 0;
     this.lastSpeechFrameAtMs = null;
   }
 
+  /**
+   * Appends a synthesized sentence or streaming clause onto the playback timeline without
+   * overwriting an earlier still-playing segment.
+   */
+  enqueueSpeaking(segment: {
+    chunkId?: number;
+    text: string;
+    durationMs: number;
+    startedAtMs?: number;
+    nowMs?: number;
+    gapMs?: number;
+  }): void {
+    const now = segment.nowMs ?? segment.startedAtMs ?? Date.now();
+    const durationMs = Math.max(1, segment.durationMs);
+    const gapMs = Math.max(0, segment.gapMs ?? 120);
+    // Drop already-expired timeline segments so the queue stays bounded.
+    while (
+      this.timeline.length > 0 &&
+      (this.timeline[0]?.startedAtMs ?? 0) + (this.timeline[0]?.durationMs ?? 0) <= now
+    ) {
+      this.timeline.shift();
+    }
+    const prev = this.timeline[this.timeline.length - 1];
+    const estimatedStart =
+      segment.startedAtMs !== undefined
+        ? segment.startedAtMs
+        : prev
+          ? Math.max(now, prev.startedAtMs + prev.durationMs + gapMs)
+          : now;
+    this.timeline.push({
+      ...(segment.chunkId !== undefined ? { chunkId: segment.chunkId } : {}),
+      text: segment.text,
+      durationMs,
+      startedAtMs: estimatedStart,
+      acked: false,
+    });
+  }
+
+  /**
+   * Locks a queued segment's start time to the renderer's actual `AudioContext` `source.start()`
+   * wall-clock ACK so barge-in word offsets stay exact under synthesis/IPC jitter.
+   */
+  ackPlaybackStart(ack: {
+    chunkId?: number;
+    text?: string;
+    startedAtMs: number;
+    durationMs?: number;
+  }): boolean {
+    if (!Number.isFinite(ack.startedAtMs)) return false;
+    let idx = -1;
+    if (ack.chunkId !== undefined) {
+      idx = this.timeline.findIndex((seg) => seg.chunkId === ack.chunkId);
+    }
+    if (idx === -1 && ack.text) {
+      idx = this.timeline.findIndex((seg) => !seg.acked && seg.text === ack.text);
+    }
+    if (idx === -1) {
+      idx = this.timeline.findIndex((seg) => !seg.acked);
+    }
+    const target = idx !== -1 ? this.timeline[idx] : undefined;
+    if (!target) {
+      if (ack.text && ack.durationMs && ack.durationMs > 0) {
+        this.timeline.push({
+          ...(ack.chunkId !== undefined ? { chunkId: ack.chunkId } : {}),
+          text: ack.text,
+          durationMs: Math.max(1, ack.durationMs),
+          startedAtMs: ack.startedAtMs,
+          acked: true,
+        });
+        return true;
+      }
+      return false;
+    }
+    target.startedAtMs = ack.startedAtMs;
+    if (ack.durationMs !== undefined && Number.isFinite(ack.durationMs) && ack.durationMs > 0) {
+      target.durationMs = Math.max(1, ack.durationMs);
+    }
+    target.acked = true;
+    // Shift any subsequent unacked segments forward so they never overlap this confirmed segment.
+    let cursor = target.startedAtMs + target.durationMs;
+    for (let i = idx + 1; i < this.timeline.length; i += 1) {
+      const next = this.timeline[i];
+      if (!next || next.acked) continue;
+      if (next.startedAtMs < cursor) {
+        next.startedAtMs = cursor + 15;
+      }
+      cursor = next.startedAtMs + next.durationMs;
+    }
+    return true;
+  }
+
   endSpeaking(): void {
-    this.active = null;
+    this.timeline = [];
     this.consecutiveSpeechMs = 0;
     this.lastSpeechFrameAtMs = null;
   }
@@ -195,7 +311,7 @@ export class BargeInController {
     residualRms: number;
     nowMs?: number;
   }): BargeInEvent | null {
-    if (!this.active) return null;
+    if (this.timeline.length === 0) return null;
     if (
       frame.speechProbability >= this.speechThreshold &&
       frame.residualRms >= this.minResidualRms
@@ -217,9 +333,19 @@ export class BargeInController {
 
     if (this.consecutiveSpeechMs < this.triggerMs) return null;
 
-    const current = this.active;
+    const nowMs = frame.nowMs ?? Date.now();
+    const snapshot = [...this.timeline];
     this.endSpeaking();
-    const elapsedMs = Math.max(0, (frame.nowMs ?? Date.now()) - current.startedAtMs);
+    const current =
+      snapshot.find(
+        (seg) => nowMs >= seg.startedAtMs && nowMs < seg.startedAtMs + seg.durationMs,
+      ) ??
+      [...snapshot].reverse().find((seg) => nowMs >= seg.startedAtMs + seg.durationMs) ??
+      snapshot.find((seg) => nowMs < seg.startedAtMs) ??
+      snapshot[snapshot.length - 1];
+    if (!current) return null;
+
+    const elapsedMs = Math.max(0, Math.min(current.durationMs, nowMs - current.startedAtMs));
     const offset = estimateSpokenOffset(current.text, elapsedMs, current.durationMs);
     const event: BargeInEvent = {
       fullText: current.text,

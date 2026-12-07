@@ -41,6 +41,22 @@
         ×
       </button>
       <div id="live" class="live">
+        <div id="taint-context-pill" class="taint-context-pill" role="status" aria-live="polite" hidden>
+          <span class="taint-pill-label">Using screen info</span>
+          <span aria-hidden="true">·</span>
+          <button id="taint-start-fresh" type="button" class="taint-fresh-btn">Start fresh topic</button>
+        </div>
+        <div id="wakeup-card" class="wakeup-card" role="status" aria-live="polite" hidden>
+          <p id="wakeup-title" class="wakeup-title">Hi! I'm waking up…</p>
+          <p id="wakeup-body" class="wakeup-body">
+            Getting my local brain ready on your PC. You can pat my head, try emotes, or explore voices while it finishes.
+          </p>
+          <progress id="wakeup-progress" class="wakeup-progress" max="100" value="0"></progress>
+          <div class="wakeup-foot">
+            <span id="wakeup-status" class="wakeup-status">Downloading local brain…</span>
+            <button id="wakeup-dismiss" type="button" class="copy">Hide</button>
+          </div>
+        </div>
         <div id="live-scroll" class="live-scroll">
           <p id="heard" class="heard" hidden></p>
           <!-- Rewritten as each word lands, so it is not read out from here: the finished
@@ -49,8 +65,23 @@
           <p id="caution" class="caution" role="alert" hidden></p>
           <ol id="trail" class="trail" hidden aria-label="What she did"></ol>
           <div id="live-footer" class="live-footer" hidden>
-            <button id="live-report-output" type="button" class="copy">Report AI Output</button>
-            <button id="live-forget-last" type="button" class="copy">Forget Last Turn</button>
+            <div class="reply-overflow-wrap">
+              <button
+                id="live-overflow-toggle"
+                type="button"
+                class="copy reply-overflow-btn"
+                aria-haspopup="menu"
+                aria-expanded="false"
+                aria-label="More reply actions"
+                title="More actions"
+              >
+                ⋯
+              </button>
+              <div id="live-overflow-menu" class="reply-overflow-menu" role="menu" hidden>
+                <button id="live-report-output" type="button" class="copy" role="menuitem">Report AI Output</button>
+                <button id="live-forget-last" type="button" class="copy" role="menuitem">Forget Last Turn</button>
+              </div>
+            </div>
           </div>
           <div id="ai-report-dialog" class="ai-report-dialog" hidden role="dialog" aria-label="Report AI Output">
             <p class="ai-report-title">Report AI Output</p>
@@ -173,36 +204,43 @@
     <div id="stage-wrap" class="stage-wrap">
       <canvas id="stage" class="stage"></canvas>
 
-      <div id="mini-toolbar" class="mini-toolbar" role="toolbar" aria-label="Quick controls">
-        <button id="tb-ptt" type="button" class="mini-tb-btn" title="Push-to-Talk / Mute" aria-pressed="false">
-          <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
-            <rect x="9" y="3" width="6" height="11" rx="3" fill="currentColor" />
-            <path d="M6 11a6 6 0 0 0 12 0M12 17v4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
-          </svg>
-        </button>
-        <button id="tb-avatar-only" type="button" class="mini-tb-btn" title="Avatar-Only Mode (Collapse Chat)" aria-pressed="false">
-          <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
-            <path d="M4 7h16v9H9l-4 3.5V16H4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" />
-            <path d="M9 11.5h6" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
-          </svg>
-        </button>
-        <button id="tb-click-through" type="button" class="mini-tb-btn" title="Click-Through Lock" aria-pressed="false">
-          <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
-            <path d="M5 3l6.5 16 2.3-5.2L19 11.5 5 3z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" />
-          </svg>
-        </button>
-        <button id="tb-hands-off" type="button" class="mini-tb-btn" title="Hands-Off Kill Switch" aria-pressed="false">
-          <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
-            <path d="M8 11V6.5a1.5 1.5 0 0 1 3 0V10m0-4.5a1.5 1.5 0 0 1 3 0V10m0-3a1.5 1.5 0 0 1 3 0v6c0 4-2.5 7-6 7-2.6 0-4.3-1.4-5.6-4L4 13.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
-            <path d="M4 4l16 16" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" />
-          </svg>
-        </button>
-      </div>
+      <div id="controls-island" class="controls-island" aria-label="Stage controls island">
+        <div id="mini-toolbar" class="mini-toolbar" role="toolbar" aria-label="Quick controls">
+          <button id="tb-ptt" type="button" class="mini-tb-btn" title="Push-to-Talk / Mute" aria-pressed="false">
+            <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
+              <rect x="9" y="3" width="6" height="11" rx="3" fill="currentColor" />
+              <path d="M6 11a6 6 0 0 0 12 0M12 17v4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+            </svg>
+          </button>
+          <button id="tb-avatar-only" type="button" class="mini-tb-btn" title="Avatar-Only Mode (Collapse Chat)" aria-pressed="false">
+            <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
+              <path d="M4 7h16v9H9l-4 3.5V16H4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" />
+              <path d="M9 11.5h6" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+            </svg>
+          </button>
+          <button id="tb-quiet-tuck" type="button" class="mini-tb-btn quiet-tuck-btn" title="Quiet 1h / Tuck" aria-pressed="false">
+            <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
+              <path d="M19 14.5A7.5 7.5 0 0 1 9.5 5a7.5 7.5 0 1 0 9.5 9.5z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" />
+            </svg>
+          </button>
+          <button id="tb-click-through" type="button" class="mini-tb-btn" title="Click-Through Lock" aria-pressed="false">
+            <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
+              <path d="M5 3l6.5 16 2.3-5.2L19 11.5 5 3z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" />
+            </svg>
+          </button>
+          <button id="tb-hands-off" type="button" class="mini-tb-btn" title="Hands-Off Kill Switch" aria-pressed="false">
+            <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
+              <path d="M8 11V6.5a1.5 1.5 0 0 1 3 0V10m0-4.5a1.5 1.5 0 0 1 3 0V10m0-3a1.5 1.5 0 0 1 3 0v6c0 4-2.5 7-6 7-2.6 0-4.3-1.4-5.6-4L4 13.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+              <path d="M4 4l16 16" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" />
+            </svg>
+          </button>
+        </div>
 
-      <div id="framing-controls" class="framing-controls">
-        <button id="auto-frame" type="button" class="framing-btn" title="Auto-Frame / Reset Camera">Auto-Frame</button>
-        <button id="framing-tune-toggle" type="button" class="framing-btn" title="Tune Rim Light & Outline" aria-expanded="false">Tune</button>
-        <button id="emote-popover-toggle" type="button" class="framing-btn" title="Emotes, Idle Loops & VRMA/VMD Motion Clips" aria-expanded="false">Emotes</button>
+        <div id="framing-controls" class="framing-controls">
+          <button id="auto-frame" type="button" class="framing-btn" title="Auto-Frame / Reset Camera">Auto-Frame</button>
+          <button id="framing-tune-toggle" type="button" class="framing-btn" title="Tune Rim Light & Outline" aria-expanded="false">Tune</button>
+          <button id="emote-popover-toggle" type="button" class="framing-btn" title="Emotes, Idle Loops & VRMA/VMD Motion Clips" aria-expanded="false">Emotes</button>
+        </div>
       </div>
 
       <div id="framing-popover" class="framing-popover" hidden>
