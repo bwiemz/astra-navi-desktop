@@ -204,6 +204,13 @@ export class Reach {
     };
   }
 
+  /** True when `ShipEars` is active for PC-audio recall (never when leased solely for Live Subtitles). */
+  private isPcAudioHearingActive(): boolean {
+    if (!this.ears) return false;
+    if (this.hearingReasons.has("pcAudio")) return true;
+    return this.hearingReasons.size === 0 && this.deps.config.value.hearing.pcAudio;
+  }
+
   /** The parts of her desktop tools that depend on what is switched on right now. */
   get desktopExtras(): Pick<
     DesktopServices,
@@ -212,7 +219,7 @@ export class Reach {
     return {
       watch: () => this.watch,
       ears: () =>
-        this.ears && this.hearingReasons.has("pcAudio")
+        this.ears && this.isPcAudioHearingActive()
           ? { heard: this.ears, transcribe: (samples) => this.transcribe(samples) }
           : null,
       ...(this.deps.antiCheatGuard ? { antiCheatGuard: this.deps.antiCheatGuard } : {}),
@@ -583,7 +590,7 @@ export class Reach {
       hands: await this.hands.abilities().catch(() => null),
       watching: this.watch?.running ?? false,
       front: front ? programName(front.app) : null,
-      hearing: this.hearingReasons.has("pcAudio") && (this.ears?.running ?? false),
+      hearing: this.isPcAudioHearingActive() && (this.ears?.running ?? false),
       station: {
         running: station?.running ?? false,
         addresses: station?.addresses() ?? [],
