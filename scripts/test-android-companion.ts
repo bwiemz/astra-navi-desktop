@@ -3397,6 +3397,22 @@ async function main(): Promise<void> {
       "pcOnly recovery relay MUST NEVER reach Station",
     );
 
+    // PTT relay MUST NEVER persist user prompt prose into watch_station.xml SharedPreferences
+    await adbShell(
+      `am broadcast -n ${WATCH_PKG}/.WatchActionReceiver -a ${WATCH_PKG}.ACTION_RELAY_FALLBACK ` +
+        `--es op ptt --es text "SECRET_CANARY_PTT_PROSE_991"`,
+    );
+    await waitFor(async () => {
+      const val = await readPrefString(WATCH_PKG, "watch_station.xml", "wear_last_relay_status");
+      return val === "queued-bluetooth" ? val : null;
+    }, 10_000);
+    const watchPrefsAfterPttRelay = await adbShell(`cat /data/data/${WATCH_PKG}/shared_prefs/watch_station.xml`);
+    assert.equal(
+      watchPrefsAfterPttRelay.includes("SECRET_CANARY_PTT_PROSE_991"),
+      false,
+      "PTT relay prompt prose MUST NEVER be persisted in watch_station.xml",
+    );
+
     console.log(
       JSON.stringify(
         {

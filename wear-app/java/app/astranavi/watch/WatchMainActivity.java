@@ -45,10 +45,6 @@ public final class WatchMainActivity extends Activity {
     static final String EXTRA_AMBIENT_MODE = "app.astranavi.watch.AMBIENT_MODE";
     static final String EXTRA_AMBIENT_TICK = "app.astranavi.watch.AMBIENT_TICK";
     static final String ACTION_SET_AMBIENT = "app.astranavi.watch.SET_AMBIENT";
-    static final String ACTION_RELAY_RECOVERY = "app.astranavi.watch.RELAY_RECOVERY";
-    static final String EXTRA_RELAY_PROPOSAL_ID = "proposal_id";
-    static final String EXTRA_RELAY_ALLOW = "allow";
-    static final String EXTRA_RELAY_PC_ONLY = "pc_only";
     private static final int REQ_RECORD_AUDIO = 201;
     private static final int VOICE_RATE = 16000;
     private static final int MAX_PCM_BYTES = 640_000;
@@ -472,24 +468,14 @@ public final class WatchMainActivity extends Activity {
                 setAmbientMode(nextAmbient);
             }
         }
-        if (ACTION_RELAY_RECOVERY.equals(intent.getAction())) {
-            String propId = intent.getStringExtra(EXTRA_RELAY_PROPOSAL_ID);
-            boolean allow = intent.getBooleanExtra(EXTRA_RELAY_ALLOW, false);
-            boolean pcOnly = intent.getBooleanExtra(EXTRA_RELAY_PC_ONLY, false);
-            intent.removeExtra(EXTRA_RELAY_PROPOSAL_ID);
-            intent.removeExtra(EXTRA_RELAY_ALLOW);
-            intent.removeExtra(EXTRA_RELAY_PC_ONLY);
-            WearPhoneRelayClient.RelayAttempt attempt =
-                    WearPhoneRelayClient.relayRecoveryDecision(this, propId, allow, pcOnly);
-            if (replyView != null) replyView.setText(attempt.detail);
-        }
         String tileAction = intent.getStringExtra(EXTRA_TILE_ACTION);
         if (tileAction != null && !tileAction.trim().isEmpty()) {
             intent.removeExtra(EXTRA_TILE_ACTION);
             setAmbientMode(false);
             Log.i(TAG, "Watch tile launch action=" + tileAction.trim());
         }
-        // Security: prefill only — never auto-send PTT commands from an exported Activity intent.
+        // Security: exported Activity MUST NEVER auto-relay approvals/recoveries or auto-send
+        // PTT commands from incoming intents — prefill text only.
         String pttText = intent.getStringExtra(EXTRA_PTT_TEXT);
         if (pttText != null && !pttText.trim().isEmpty()) {
             intent.removeExtra(EXTRA_PTT_TEXT);

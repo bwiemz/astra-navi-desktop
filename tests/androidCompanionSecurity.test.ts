@@ -644,11 +644,25 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     expect(wearRelay).toContain('"pc-only-approval"');
     expect(wearRelay).toContain("resolveActivity(");
     expect(wearRelay).toContain("MAX_RELAY_PAYLOAD_BYTES = 65_536");
+    // Never persist plaintext PTT prompt prose to watch_station.xml SharedPreferences
+    expect(wearRelay).toContain("sanitizeEnvelopeForPrefs(");
+    expect(wearRelay).toContain('if ("ptt".equals(op)) return null;');
+    expect(wearRelay).toContain('obj.remove("text");');
 
     const watchMain = await readFile(join(WEAR_JAVA, "WatchMainActivity.java"), "utf8");
     expect(watchMain).toContain("WearPhoneRelayClient.openHandoffOnPhone(");
     expect(watchMain).toContain("WatchAmbientController");
     expect(watchMain).toContain("WatchComplicationProvider.buildComplicationSnapshot(");
+    // Exported WatchMainActivity MUST NEVER auto-relay approvals/recoveries from incoming intents
+    expect(watchMain).not.toContain("ACTION_RELAY_RECOVERY");
+    const handleIntentStart = watchMain.indexOf("private void handleIntent(");
+    expect(handleIntentStart).toBeGreaterThan(-1);
+    const handleIntentEnd = watchMain.indexOf("public void setAmbientMode(", handleIntentStart);
+    expect(handleIntentEnd).toBeGreaterThan(handleIntentStart);
+    const handleIntentBody = watchMain.slice(handleIntentStart, handleIntentEnd);
+    expect(handleIntentBody).not.toContain("WearPhoneRelayClient.relayRecoveryDecision(");
+    expect(handleIntentBody).not.toContain("WearPhoneRelayClient.relayApproval(");
+    expect(handleIntentBody).not.toContain("WearPhoneRelayClient.relayPttText(");
 
     const watchTile = await readFile(join(WEAR_JAVA, "AstraWatchTileService.java"), "utf8");
     expect(watchTile).toContain('"protoLayout"');

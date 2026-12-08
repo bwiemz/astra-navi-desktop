@@ -263,6 +263,23 @@ final class WearPhoneRelayClient {
         return false;
     }
 
+    /**
+     * Strips user prose before storing any relay envelope in plaintext SharedPreferences.
+     * Never persists op="ptt" envelopes or any "text" field to watch_station.xml.
+     */
+    private static String sanitizeEnvelopeForPrefs(String envelopeJson) {
+        if (envelopeJson == null || envelopeJson.isEmpty()) return null;
+        try {
+            JSONObject obj = new JSONObject(envelopeJson);
+            String op = obj.optString("op", "");
+            if ("ptt".equals(op)) return null;
+            obj.remove("text");
+            return obj.toString();
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
     private static RelayAttempt record(Context context, RelayAttempt attempt) {
         if (context != null) {
             SharedPreferences.Editor ed =
@@ -270,8 +287,9 @@ final class WearPhoneRelayClient {
                             .edit()
                             .putString(KEY_LAST_RELAY_STATUS, attempt.transport)
                             .putString(KEY_LAST_RELAY_ERROR, attempt.errorCode);
-            if (attempt.envelopeJson != null && !attempt.envelopeJson.isEmpty()) {
-                ed.putString(KEY_LAST_RELAY_ENVELOPE, attempt.envelopeJson);
+            String safeEnvelope = sanitizeEnvelopeForPrefs(attempt.envelopeJson);
+            if (safeEnvelope != null && !safeEnvelope.isEmpty()) {
+                ed.putString(KEY_LAST_RELAY_ENVELOPE, safeEnvelope);
             }
             ed.apply();
         }
