@@ -124,13 +124,15 @@ public struct StationWebView: UIViewRepresentable {
 
     @MainActor
     public final class Coordinator {
-        let navigation: PinnedNavigationDelegate
+        var navigation: PinnedNavigationDelegate
         let ui: StationUIDelegate
         let bridge: StationBridgeHandler
+        let biometricBridge: BiometricStepUpMessageHandler
         let arBridge: ARDeskMessageHandler
         /// The address the web view was last sent to by the app (not where the page has
         /// since gone by itself).
         var loaded: URL
+        var loadedPin: String
 
         init(
             url: URL,
@@ -142,8 +144,10 @@ public struct StationWebView: UIViewRepresentable {
             navigation = PinnedNavigationDelegate(pinnedSha256Hex: pinnedSha256Hex)
             ui = StationUIDelegate(address: stationAddress)
             bridge = StationBridgeHandler(address: stationAddress, onSignedIn: onSignedIn)
+            biometricBridge = BiometricStepUpMessageHandler(address: stationAddress)
             arBridge = ARDeskMessageHandler(address: stationAddress, onCommand: onARCommand)
             loaded = url
+            loadedPin = pinnedSha256Hex
         }
     }
 
@@ -172,6 +176,16 @@ public struct StationWebView: UIViewRepresentable {
         )
         config.userContentController.addUserScript(
             WKUserScript(
+                source: BiometricStepUpBridge.script(
+                    biometricsAvailable: BiometricStepUpManager.shared.isBiometricsAvailable,
+                    hasStoredKey: BiometricStepUpManager.shared.hasStoredUnlockKeySync
+                ),
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true
+            )
+        )
+        config.userContentController.addUserScript(
+            WKUserScript(
                 source: ARDeskBridge.script,
                 injectionTime: .atDocumentStart,
                 forMainFrameOnly: true
@@ -182,10 +196,15 @@ public struct StationWebView: UIViewRepresentable {
             name: StationPageBridge.handlerName
         )
         config.userContentController.add(
+            context.coordinator.biometricBridge,
+            name: BiometricStepUpBridge.handlerName
+        )
+        config.userContentController.add(
             context.coordinator.arBridge,
             name: ARDeskBridge.handlerName
         )
         let webView = WKWebView(frame: .zero, configuration: config)
+        context.coordinator.biometricBridge.webView = webView
         webView.navigationDelegate = context.coordinator.navigation
         webView.uiDelegate = context.coordinator.ui
         webView.scrollView.contentInsetAdjustmentBehavior = .automatic
@@ -195,12 +214,19 @@ public struct StationWebView: UIViewRepresentable {
 
     @MainActor
     public func updateUIView(_ webView: WKWebView, context: Context) {
-        // Only when the app is given another address. The page is not loaded again for
-        // anything else (an alert shown over it, say): that would end its sign-in.
-        guard context.coordinator.loaded != url else { return }
+        // Only when the app is given another address or TLS pin. The page is not loaded again
+        // for anything else (an alert shown over it, say): that would end its sign-in.
+        guard context.coordinator.loaded != url || context.coordinator.loadedPin != pinnedSha256Hex else {
+            return
+        }
         context.coordinator.loaded = url
+        context.coordinator.loadedPin = pinnedSha256Hex
         let stationAddress = StationAddress(url: url)
+        context.coordinator.navigation = PinnedNavigationDelegate(pinnedSha256Hex: pinnedSha256Hex)
+        webView.navigationDelegate = context.coordinator.navigation
         context.coordinator.bridge.address = stationAddress
+        context.coordinator.biometricBridge.address = stationAddress
+        context.coordinator.biometricBridge.webView = webView
         context.coordinator.arBridge.address = stationAddress
         context.coordinator.ui.address = stationAddress
         webView.load(URLRequest(url: url))

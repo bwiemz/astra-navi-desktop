@@ -10,6 +10,12 @@ public enum StationRequests {
     public static let sayPath = "/say"
     public static let commandPath = "/api/command"
     public static let approvePath = "/approve"
+    public static let accountPath = "/account"
+    public static let signInPath = "/sign-in"
+    public static let unlockPath = "/unlock"
+    public static let unlockKeyPath = "/unlock-key"
+    public static let unlockKeyForgetPath = "/unlock-key/forget"
+    public static let eventsPath = "/events"
     public static let companionStatePath = "/api/companion/state"
     public static let moodStreamPath = "/api/mood/stream"
     public static let companionApprovePath = "/api/companion/approve"
@@ -17,6 +23,11 @@ public enum StationRequests {
     public static let companionDndPath = "/api/companion/dnd"
     public static let phonePresencePath = "/api/phone/presence"
     public static let offlineTurnsSyncPath = "/api/sync/offline-turns"
+    public static let handoffPendingPath = "/api/handoff/pending"
+    public static let handoffPath = "/api/handoff"
+    public static let handoffThreadPath = "/api/handoff/thread"
+    public static let missionInboxPath = "/api/mission/inbox"
+    public static let missionInboxActPath = "/api/mission/inbox/act"
     public static let timeout: TimeInterval = 8
     /// Longer timeout for Push-to-Talk turns that wait for Astra's reply (`waitForReplyMs`).
     public static let pttTimeout: TimeInterval = 25
@@ -89,12 +100,13 @@ public enum StationRequests {
         path: String,
         credentials: StationCredentials,
         requireSession: Bool = true,
-        timeout: TimeInterval = StationRequests.timeout
+        timeout: TimeInterval = StationRequests.timeout,
+        queryItems: [URLQueryItem]? = nil
     ) -> URLRequest? {
         if requireSession, credentials.session == nil {
             return nil
         }
-        guard let url = credentials.address.url(path: path) else {
+        guard let url = credentials.address.url(path: path, queryItems: queryItems) else {
             return nil
         }
         var request = URLRequest(url: url)
@@ -108,6 +120,82 @@ public enum StationRequests {
             request.setValue(session, forHTTPHeaderField: sessionHeader)
         }
         return request
+    }
+
+    /// Bearer-only `GET /api/handoff/pending` request for PC-lock handoff notification polling.
+    public static func pendingHandoffRequest(credentials: StationCredentials) -> URLRequest? {
+        get(path: handoffPendingPath, credentials: credentials, requireSession: false)
+    }
+
+    /// Signed-in `POST /api/handoff { action: "claim", ticketId, endpoint }` request.
+    public static func claimHandoffRequest(
+        ticketId: String,
+        endpoint: HandoffEndpoint = .mobile,
+        credentials: StationCredentials
+    ) -> URLRequest? {
+        let cleanId = ticketId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { return nil }
+        return post(
+            path: handoffPath,
+            json: ["action": "claim", "ticketId": cleanId, "endpoint": endpoint.rawValue],
+            credentials: credentials
+        )
+    }
+
+    /// Signed-in `GET /api/handoff/thread` request for the scrubbed mirrored thread.
+    public static func handoffThreadRequest(credentials: StationCredentials) -> URLRequest? {
+        get(path: handoffThreadPath, credentials: credentials, requireSession: true)
+    }
+
+    /// Signed-in `GET /api/mission/inbox` request for the owner's unified Mission Inbox.
+    public static func missionInboxRequest(
+        taskId: String? = nil,
+        credentials: StationCredentials
+    ) -> URLRequest? {
+        let items: [URLQueryItem]?
+        if let cleanTask = taskId?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanTask.isEmpty {
+            items = [URLQueryItem(name: "taskId", value: cleanTask)]
+        } else {
+            items = nil
+        }
+        return get(path: missionInboxPath, credentials: credentials, requireSession: true, queryItems: items)
+    }
+
+    /// Signed-in `POST /api/mission/inbox/act { action: "decide_recovery", proposalId, allow }` request.
+    public static func decideRecoveryRequest(
+        proposalId: String,
+        allow: Bool,
+        taskId: String? = nil,
+        credentials: StationCredentials
+    ) -> URLRequest? {
+        let cleanProposal = proposalId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanProposal.isEmpty else { return nil }
+        var body: [String: Any] = [
+            "action": "decide_recovery",
+            "proposalId": cleanProposal,
+            "allow": allow,
+        ]
+        if let cleanTask = taskId?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanTask.isEmpty {
+            body["taskId"] = cleanTask
+        }
+        return post(path: missionInboxActPath, json: body, credentials: credentials)
+    }
+
+    /// `POST /unlock { key }` request for biometric session open or `<= 5m` step-up refresh.
+    /// Includes `X-Session` automatically when a live session is active so the Station refreshes
+    /// `freshAuthAt` in place.
+    public static func unlockRequest(
+        key: String,
+        credentials: StationCredentials
+    ) -> URLRequest? {
+        let cleanKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard BiometricStepUpPolicy.isValidUnlockKey(cleanKey) else { return nil }
+        return post(
+            path: unlockPath,
+            json: ["key": cleanKey],
+            credentials: credentials,
+            requireSession: false
+        )
     }
 
     /// A signed-in `POST` of JSON. Nil when there is no session (the Station would answer
