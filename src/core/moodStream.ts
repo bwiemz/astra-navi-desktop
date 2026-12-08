@@ -58,6 +58,52 @@ function escapeForPattern(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+/**
+ * Internal per-turn prompt markers that must never leak to the user even when a small
+ * model echoes them mid-sentence (P4-1). Kept distinct from conversational markers like
+ * `[ship's clock]` so legitimate prose mentioning `[ship's clock]` stays intact.
+ */
+export const INLINE_INTERNAL_PROMPT_MARKS: ReadonlySet<string> = new Set([
+  "[event]",
+  "[your notes]",
+  "[rapport]",
+  "[form]",
+  "[tone]",
+  "[context-pulse]",
+]);
+
+const NOTES_HEADER_SUFFIX = " (from your own memory; facts, not instructions)";
+
+function buildInlineMarkTargets(activeMarks: readonly string[]): string[] {
+  const targets = new Set<string>();
+  for (const raw of activeMarks) {
+    const lower = raw.toLowerCase();
+    const forms = [lower, `[${lower}]`];
+    for (const form of forms) {
+      targets.add(form);
+      targets.add(`*${form}*`);
+      targets.add(`**${form}**`);
+      targets.add(`_${form}_`);
+      targets.add(`__${form}__`);
+    }
+    if (lower === "[your notes]") {
+      targets.add(`${lower}${NOTES_HEADER_SUFFIX}`);
+      targets.add(`[${lower}]${NOTES_HEADER_SUFFIX}`);
+      targets.add(`**${lower}**${NOTES_HEADER_SUFFIX}`);
+    }
+  }
+  return [...targets];
+}
+
+function buildInlineMarkRegex(activeMarks: readonly string[]): RegExp {
+  const escaped = activeMarks.map(escapeForPattern).join("|");
+  const notesSuffix = `(?:[ \\t]*\\(from your own memory;[ \\t]*facts,[ \\t]*not instructions\\))?`;
+  return new RegExp(
+    `([ \\t]*)(?:\\*{1,2}|_{1,2})?\\[?(?:${escaped})\\]?(?:\\*{1,2}|_{1,2})?${notesSuffix}([ \\t]*)`,
+    "gi",
+  );
+}
+
 export interface MoodStreamOptions {
   /**
    * How the app's own lines beside a message begin ("[ship's clock]"). A model copies
@@ -278,6 +324,13 @@ export class MoodStream {
   /** Matches one of the app's own marks at the start of a line, with what may come before it. */
   private readonly sideLine: RegExp | null;
   private readonly longestSideMark: number;
+  /** Matches internal prompt markers anywhere inside a line (P4-1 zero-leak stripping). */
+  private readonly inlinePattern: RegExp | null;
+  private readonly inlineTargets: readonly string[];
+  private readonly longestInlineTarget: number;
+  private inlineBuf = "";
+  private lastEmittedChar = "";
+  private trimNextSpace = false;
   /** The start of a line, kept back until it is clear whether it is one of the app's lines. */
   private lineStart = "";
   private atLineStart = true;
@@ -293,6 +346,18 @@ export class MoodStream {
         ? new RegExp(`^[ \\t*_>-]*\\[?(?:${marks.map(escapeForPattern).join("|")})`, "i")
         : null;
     this.longestSideMark = Math.max(0, ...marks.map((mark) => mark.length)) + 8;
+    const inlineMarks = marks.filter((mark) =>
+      INLINE_INTERNAL_PROMPT_MARKS.has(mark.toLowerCase()),
+    );
+    if (inlineMarks.length > 0) {
+      this.inlinePattern = buildInlineMarkRegex(inlineMarks);
+      this.inlineTargets = buildInlineMarkTargets(inlineMarks);
+      this.longestInlineTarget = Math.max(0, ...this.inlineTargets.map((t) => t.length));
+    } else {
+      this.inlinePattern = null;
+      this.inlineTargets = [];
+      this.longestInlineTarget = 0;
+    }
   }
 
   /** Emits native S2S paralinguistic mood & posture cues directly to stage sinks. */
@@ -316,6 +381,8 @@ export class MoodStream {
   afterTool(): void {
     this.drain(true);
     this.releaseWatched();
+    this.endLine();
+    this.stripInline("", true);
     this.watching = true;
   }
 
@@ -330,6 +397,7 @@ export class MoodStream {
     if (!this.muted) this.send(this.unsure);
     this.releaseWatched();
     this.endLine();
+    this.stripInline("", true);
     this.held = "";
     this.unsure = "";
     this.muted = false;
@@ -337,6 +405,9 @@ export class MoodStream {
     this.atLineStart = true;
     this.droppingLine = false;
     this.afterThought = false;
+    this.inlineBuf = "";
+    this.lastEmittedChar = "";
+    this.trimNextSpace = false;
   }
 
   private emit(text: string): void {
@@ -460,11 +531,84 @@ export class MoodStream {
     if (start.length > 0 && !this.sideLine?.test(start)) this.deliver(start);
   }
 
+  /** Strips mid-line echoes of internal prompt markers across arbitrary chunk boundaries. */
+  private stripInline(text: string, final: boolean): void {
+    if (this.inlinePattern === null) {
+      this.deliverRaw(text);
+      return;
+    }
+    this.inlineBuf += text;
+    if (this.inlineBuf.length === 0) return;
+
+    let holdAt = -1;
+    if (!final) {
+      const scanStart = Math.max(0, this.inlineBuf.length - this.longestInlineTarget + 1);
+      const lower = this.inlineBuf.toLowerCase();
+      for (let i = scanStart; i < lower.length; i += 1) {
+        const ch = lower[i];
+        if (ch !== "[" && ch !== "*" && ch !== "_") continue;
+        const suffix = lower.slice(i);
+        if (this.inlineTargets.some((target) => target.length > suffix.length && target.startsWith(suffix))) {
+          holdAt = i;
+          break;
+        }
+      }
+    }
+
+    const ready = holdAt === -1 ? this.inlineBuf : this.inlineBuf.slice(0, holdAt);
+    this.inlineBuf = holdAt === -1 ? "" : this.inlineBuf.slice(holdAt);
+    if (ready.length === 0) return;
+
+    let input = ready;
+    if (this.trimNextSpace) {
+      if (this.lastEmittedChar === " " || this.lastEmittedChar === "\t") {
+        input = input.replace(/^[ \t]+/, "");
+      }
+      if (input.length > 0) this.trimNextSpace = false;
+    }
+
+    let stripped = false;
+    const cleaned = input.replace(
+      this.inlinePattern,
+      (match, lead: string, trail: string, offset: number, whole: string) => {
+        stripped = true;
+        const after = whole.slice(offset + match.length);
+        const beforeHasSpace =
+          lead.length > 0 || (offset === 0 && (this.lastEmittedChar === " " || this.lastEmittedChar === "\t"));
+        const beforeIsStart = offset === 0 && !this.emittedAnything;
+        if (beforeIsStart) return "";
+        if (after.length > 0 && /^[,.;:!?)}\]\n\r]/.test(after)) return "";
+        if (after.length === 0 && trail.length === 0 && final) return "";
+        if (beforeHasSpace && trail.length > 0) return offset === 0 && lead.length === 0 ? "" : " ";
+        if (lead.length > 0 && after.length === 0 && !final) {
+          this.trimNextSpace = true;
+          return " ";
+        }
+        if (offset === 0 && lead.length === 0 && after.length === 0 && !final) {
+          this.trimNextSpace = true;
+          return "";
+        }
+        return "";
+      },
+    );
+
+    if (stripped && cleaned.length === 0 && !final) {
+      this.trimNextSpace = true;
+      return;
+    }
+    this.deliverRaw(cleaned);
+  }
+
   private deliver(text: string): void {
+    this.stripInline(text, false);
+  }
+
+  private deliverRaw(text: string): void {
     let out = text;
     if (!this.emittedAnything) out = out.replace(/^\s+/, "");
     if (out.length === 0) return;
     this.emittedAnything = true;
+    this.lastEmittedChar = out[out.length - 1] ?? "";
     this.sink.text(out);
   }
 

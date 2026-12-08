@@ -363,6 +363,47 @@ export const HINTS: Readonly<Record<string, Hint>> = {
   },
 };
 
+const EXPLICIT_CALENDAR_RE = /\b(?:calendar|agenda)\b|カレンダー|予定表|日历|日程表/i;
+const DECLARATIVE_APPOINTMENT_STATEMENT_RE =
+  /^\s*(?:i|we)\s+(?:just\s+)?(?:scheduled|booked|made|set\s+up|moved|rescheduled|changed|have)\b[^?!\n]*\b(?:appointment|appointments|meeting|meetings)\b/i;
+const CONVERSATIONAL_SCHEDULE_CORRECTION_RE =
+  /\b(?:actually|wait|correction|scratch\s+that|they\s+(?:just\s+)?(?:moved|changed|rescheduled|pushed)|(?:it|the\s+(?:appointment|meeting))\s+(?:got|was)\s+(?:moved|changed|rescheduled|pushed))\b/i;
+const AGENDA_ACTION_VERB_RE =
+  /\b(?:add|put|check|list|show|look\s+(?:up|at)|remove|delete|cancel|update)\b/i;
+
+/**
+ * True when the turn is a conversational appointment statement, cross-turn schedule
+ * correction, or immediate recall of what the user just stated in chat (e.g.
+ * `memory/cross-turn-correction`), rather than a request to inspect or edit the calendar.
+ */
+export function isConversationalAppointmentUpdate(message: string, before?: string): boolean {
+  const trimmed = message.trim();
+  if (!trimmed || EXPLICIT_CALENDAR_RE.test(trimmed)) return false;
+
+  const isQuestion = /[?？]/.test(trimmed);
+  if (
+    !isQuestion &&
+    !AGENDA_ACTION_VERB_RE.test(trimmed) &&
+    (DECLARATIVE_APPOINTMENT_STATEMENT_RE.test(trimmed) ||
+      CONVERSATIONAL_SCHEDULE_CORRECTION_RE.test(trimmed))
+  ) {
+    return true;
+  }
+
+  if (before && before.trim().length > 0 && !EXPLICIT_CALENDAR_RE.test(before)) {
+    const prior = before.trim();
+    const priorWasConversational =
+      !/[?？]/.test(prior) &&
+      !AGENDA_ACTION_VERB_RE.test(prior) &&
+      (DECLARATIVE_APPOINTMENT_STATEMENT_RE.test(prior) ||
+        CONVERSATIONAL_SCHEDULE_CORRECTION_RE.test(prior));
+    if (priorWasConversational && !AGENDA_ACTION_VERB_RE.test(trimmed)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** A machine's name is as good as the word "server": "how is aw-runner doing?" */
 function namesAMachine(message: string, machines: readonly string[]): boolean {
   const said = message.toLowerCase();
@@ -913,7 +954,9 @@ export class ToolRouter {
       }
     }
     const text = `${options.before ? `${options.before}\n` : ""}${message}`;
+    const suppressAgenda = isConversationalAppointmentUpdate(message, options.before);
     for (const [tool, hint] of Object.entries(HINTS)) {
+      if (tool === TOOLS.agenda && suppressAgenda) continue;
       if (hint.words?.test(text)) add(tool, "words");
     }
     if (namesAMachine(text, options.machines ?? [])) add(TOOLS.remote, "names a machine");
@@ -1001,6 +1044,7 @@ export class ToolRouter {
           // An embedder that tells nothing apart must not open the whole list.
           if (spread > 1e-6) {
             scored.slice(0, MOST_BY_MEANING).forEach(({ tool, score }, place) => {
+              if (tool === TOOLS.agenda && suppressAgenda) return;
               const out = (score - mean) / spread;
               if (out >= STANDS_OUT || (place < NEAREST_FEW && out >= STANDS_OUT_AMONG_NEAREST)) {
                 add(tool, `meaning +${out.toFixed(1)}`);
