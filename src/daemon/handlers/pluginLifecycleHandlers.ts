@@ -30,6 +30,7 @@ import {
   unpinPluginApproval,
   type PluginApprovalCheck,
   type PluginApprovalState,
+  type PluginApprovalTrustMetadata,
   type PluginReach,
 } from "../../core/pluginApproval.ts";
 import {
@@ -67,6 +68,8 @@ import {
 } from "../../core/pluginSigning.ts";
 import type { ResourceGovernor } from "../../core/resourceGovernor.ts";
 import type { PluginActionTraits, ToolSequenceGuard } from "../../core/riskRules.ts";
+import type { TransientDirs } from "../../core/transientDirs.ts";
+import { WasmActiveProcessRegistry } from "../../core/wasmPluginHost.ts";
 import type {
   PluginConnectionActionResult,
   PluginConnectionRef,
@@ -111,6 +114,9 @@ export interface PluginLifecycleHandlerDeps {
   getCommunityKeyStore: () => CommunityPublisherKeyring | null;
   getMcpHub: () => McpHub | null;
   getOfflineCoordinator: () => OfflineCoordinator | null;
+  getDynamicLoopbackPorts?: () => readonly number[];
+  getTransientDirs?: () => Pick<TransientDirs, "scratch"> | null | undefined;
+  wasmActiveProcessRegistry?: WasmActiveProcessRegistry;
   sequenceGuard: ToolSequenceGuard;
 }
 
@@ -154,6 +160,7 @@ export interface PluginLifecycleController {
   getPluginRegistry(): PluginRegistry | null;
   getPluginExecutors(): ReadonlyMap<string, PluginToolExecutor>;
   getPluginSandbox(): PluginSandbox | null;
+  getWasmActiveProcessRegistry(): WasmActiveProcessRegistry;
   getPluginSandboxStatus(): Promise<PluginSandboxPlatformSummary>;
   pluginActionTraitsFor(toolName: string): PluginActionTraits | undefined;
   syncPluginsFromConfig(): Promise<void>;
@@ -244,10 +251,45 @@ export function createPluginLifecycleHandlers(
 ): PluginLifecycleController {
   let pluginRegistry: PluginRegistry | null = null;
   let pluginSandbox: PluginSandbox | null = null;
+  const wasmActiveProcessRegistry =
+    deps.wasmActiveProcessRegistry ?? new WasmActiveProcessRegistry();
   const verifiedPlugins = new Map<string, Extract<LoadedVerifiedPlugin, { ok: true }>>();
   const pluginVerificationErrors = new Map<string, string>();
   const pluginApprovalChecks = new Map<string, PluginApprovalCheck>();
   const pluginExecutors = new Map<string, PluginToolExecutor>();
+
+  function reservedLoopbackPorts(): number[] {
+    return astraListenerPorts(deps.config.value, deps.getDynamicLoopbackPorts?.());
+  }
+
+  function resolveCommunityPublisherFingerprint(publisherKeyId?: string): string | null {
+    if (!publisherKeyId) return null;
+    const store = deps.getCommunityKeyStore();
+    if (!store || store.isLocked()) return null;
+    try {
+      const matched = store.listPublisherKeys().find((k) => k.id === publisherKeyId);
+      return matched?.fingerprintSha256 ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  function pluginTrustFor(verified: {
+    trustTier?: WasmPluginTrustTier;
+    publisherKeyId?: string;
+  }): PluginApprovalTrustMetadata {
+    const trustTier: WasmPluginTrustTier = verified.trustTier ?? "first-party";
+    if (trustTier === "community-publisher") {
+      return {
+        trustTier,
+        publisherFingerprintSha256: resolveCommunityPublisherFingerprint(verified.publisherKeyId),
+      };
+    }
+    if (trustTier === "dev-unsigned") {
+      return { trustTier, publisherFingerprintSha256: null };
+    }
+    return { trustTier: "first-party" };
+  }
 
   async function peekPluginRuntimeHint(pluginDir: string): Promise<PluginRuntimeKind> {
     try {
@@ -274,11 +316,18 @@ export function createPluginLifecycleHandlers(
     return mcpHub.loadedLockfile();
   }
 
-  /** What this plugin can reach with the connections saved for it now. */
-  function pluginReachFor(manifest: PluginManifest): PluginReach {
+  /** What this plugin can reach with the connections saved for it now, bound to its verified trust metadata. */
+  function pluginReachFor(
+    manifest: PluginManifest,
+    trust?: PluginApprovalTrustMetadata,
+  ): PluginReach {
     return describePluginReach(manifest, {
       configured: deps.config.value.wave2.pluginConnections[manifest.id]?.destinations ?? [],
-      reservedLoopbackPorts: astraListenerPorts(deps.config.value),
+      reservedLoopbackPorts: reservedLoopbackPorts(),
+      ...(trust?.trustTier !== undefined ? { trustTier: trust.trustTier } : {}),
+      ...(trust?.publisherFingerprintSha256 !== undefined
+        ? { publisherFingerprintSha256: trust.publisherFingerprintSha256 }
+        : {}),
     });
   }
 
@@ -337,7 +386,10 @@ export function createPluginLifecycleHandlers(
 
   async function verifiedPluginForConnections(
     pluginId: string,
-  ): Promise<{ ok: true; manifest: PluginManifest } | { ok: false; message: string }> {
+  ): Promise<
+    | { ok: true; manifest: PluginManifest; trust: PluginApprovalTrustMetadata }
+    | { ok: false; message: string }
+  > {
     const cleanId = pluginId.trim();
     if (!/^[a-z0-9][a-z0-9._-]{1,63}$/.test(cleanId)) {
       return {
@@ -357,14 +409,17 @@ export function createPluginLifecycleHandlers(
         message: `"${cleanId}" cannot be set up: ${verified.reason} Reinstall the app to restore its plugins.`,
       };
     }
-    return { ok: true, manifest: verified.manifest };
+    return { ok: true, manifest: verified.manifest, trust: pluginTrustFor(verified) };
   }
 
   /** After a connection is saved: whether the plugin can use it yet, and what to do if not. */
-  async function pluginApprovalNote(manifest: PluginManifest): Promise<string> {
+  async function pluginApprovalNote(
+    manifest: PluginManifest,
+    trust?: PluginApprovalTrustMetadata,
+  ): Promise<string> {
     const pins = await pluginPins().catch(() => null);
     const check: PluginApprovalCheck = pins
-      ? checkPluginApproval(pins, manifest, pluginReachFor(manifest))
+      ? checkPluginApproval(pins, manifest, pluginReachFor(manifest, trust))
       : { state: "not-approved", changes: [] };
     const wanted = deps.config.value.wave2.enabledPlugins.includes(manifest.id);
     if (wanted && check.state === "approved") return "The plugin is approved and can use it.";
@@ -466,7 +521,7 @@ export function createPluginLifecycleHandlers(
       approval = checkPluginApproval(
         await pluginPins(),
         verified.manifest,
-        pluginReachFor(verified.manifest),
+        pluginReachFor(verified.manifest, pluginTrustFor(verified)),
       );
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
@@ -533,11 +588,13 @@ export function createPluginLifecycleHandlers(
         costAudit: () => deps.getCostAudit(),
         policyContext: deps.getPluginPolicyContext(),
         exclusionPolicy: () => deps.getExclusionPolicy(),
-        reservedLoopbackPorts: () => astraListenerPorts(deps.config.value),
+        reservedLoopbackPorts: () => reservedLoopbackPorts(),
         resourceGovernor: () => deps.getResourceGovernor(),
         embedder: () => deps.getEmbedder(),
         encryptedStore: () => deps.getEncryptedStore(),
         communityKeyStore: () => deps.getCommunityKeyStore(),
+        transientDirs: () => deps.getTransientDirs?.() ?? null,
+        wasmActiveProcessRegistry,
         ...(sandboxOpts?.resolveHost !== undefined ? { resolveHost: sandboxOpts.resolveHost } : {}),
         ...(sandboxOpts?.platform !== undefined ? { platform: sandboxOpts.platform } : {}),
         ...(sandboxOpts?.probeBwrap !== undefined ? { probeBwrap: sandboxOpts.probeBwrap } : {}),
@@ -606,7 +663,7 @@ export function createPluginLifecycleHandlers(
         itemRuntime === "wasm" ? wasmPlatformSupport : nativePlatformSupport;
       const wanted = approvedIds.has(item.id);
       const check: PluginApprovalCheck = pins
-        ? checkPluginApproval(pins, item.manifest, pluginReachFor(item.manifest))
+        ? checkPluginApproval(pins, item.manifest, pluginReachFor(item.manifest, pluginTrustFor(item)))
         : { state: "not-approved", changes: [] };
       if (wanted) pluginApprovalChecks.set(item.id, check);
       const shouldApprove = itemPlatformSupport.ok && wanted && check.state === "approved";
@@ -711,7 +768,7 @@ export function createPluginLifecycleHandlers(
         itemPlatformCheck.ok &&
         approvedSet.has(item.id) &&
         Boolean(pluginRegistry?.isPluginApproved(item.id));
-      const reach = pluginReachFor(item.manifest);
+      const reach = pluginReachFor(item.manifest, pluginTrustFor(item));
       const check: PluginApprovalCheck = pins
         ? checkPluginApproval(pins, item.manifest, reach)
         : { state: "not-approved", changes: [] };
@@ -768,7 +825,7 @@ export function createPluginLifecycleHandlers(
         errors[item.id] = item.reason;
         continue;
       }
-      const reach = pluginReachFor(item.manifest);
+      const reach = pluginReachFor(item.manifest, pluginTrustFor(item));
       const check = checkPluginApproval(pins, item.manifest, reach);
       if (check.state === "approved") continue;
       if (check.state === "refused") {
@@ -830,7 +887,7 @@ export function createPluginLifecycleHandlers(
         return { ok: false, message: recheck.reason };
       }
     }
-    const reach = pluginReachFor(verified.manifest);
+    const reach = pluginReachFor(verified.manifest, pluginTrustFor(verified));
     if (reach.error) {
       return { ok: false, message: reach.lines.join("\n") };
     }
@@ -876,6 +933,10 @@ export function createPluginLifecycleHandlers(
     await deps.config.update({
       wave2: { ...deps.config.value.wave2, enabledPlugins: nextEnabled },
     });
+    await wasmActiveProcessRegistry.abortByPluginId(
+      cleanId,
+      `Approval for plugin "${cleanId}" was revoked.`,
+    );
     const pins = await pluginPins().catch(() => null);
     if (pins) await unpinPluginApproval(pins, cleanId);
     await syncPluginsFromConfig();
@@ -930,7 +991,7 @@ export function createPluginLifecycleHandlers(
       }
       const runtime = getPluginRuntime(item.manifest);
       const itemPlatformCheck = runtime === "wasm" ? wasmCheck : nativeCheck;
-      const reach = pluginReachFor(item.manifest);
+      const reach = pluginReachFor(item.manifest, pluginTrustFor(item));
       const check: PluginApprovalCheck = pins
         ? checkPluginApproval(pins, item.manifest, reach)
         : { state: "not-approved", changes: [] };
@@ -986,7 +1047,7 @@ export function createPluginLifecycleHandlers(
     await syncPluginsFromConfig();
     return {
       ok: true,
-      message: `${change.message} ${await pluginApprovalNote(plugin.manifest)}`,
+      message: `${change.message} ${await pluginApprovalNote(plugin.manifest, plugin.trust)}`,
     };
   }
 
@@ -1046,7 +1107,7 @@ export function createPluginLifecycleHandlers(
     const sandboxOpts = deps.getPluginSandboxOptions();
     return testPluginConnectionAddress(checked, {
       origin: "user",
-      reservedLoopbackPorts: astraListenerPorts(deps.config.value),
+      reservedLoopbackPorts: reservedLoopbackPorts(),
       offline: deps.getOfflineCoordinator()?.isOffline() ?? false,
       ...(sandboxOpts?.resolveHost !== undefined ? { resolveHost: sandboxOpts.resolveHost } : {}),
     });
@@ -1140,6 +1201,10 @@ export function createPluginLifecycleHandlers(
           callerOrigin,
           keyId: typeof params["keyId"] === "string" ? params["keyId"] : "",
         });
+        await wasmActiveProcessRegistry.abortByPublisherKey(
+          { keyId: revoked.id, fingerprintSha256: revoked.fingerprintSha256 },
+          `Community publisher key "${revoked.id}" was revoked.`,
+        );
         await syncPluginsFromConfig().catch(() => undefined);
         return revoked;
       },
@@ -1152,10 +1217,21 @@ export function createPluginLifecycleHandlers(
           );
         }
         const callerOrigin = resolveCommunityKeyCallerOrigin(params, ctx);
+        const keyId = typeof params["keyId"] === "string" ? params["keyId"] : "";
+        const existingKey = store.listPublisherKeys().find((k) => k.id === keyId.trim());
         const removed = await store.removePublisherKey({
           callerOrigin,
-          keyId: typeof params["keyId"] === "string" ? params["keyId"] : "",
+          keyId,
         });
+        if (removed) {
+          await wasmActiveProcessRegistry.abortByPublisherKey(
+            {
+              keyId: keyId.trim(),
+              ...(existingKey ? { fingerprintSha256: existingKey.fingerprintSha256 } : {}),
+            },
+            `Community publisher key "${keyId.trim()}" was removed.`,
+          );
+        }
         await syncPluginsFromConfig().catch(() => undefined);
         return { removed };
       },
@@ -1197,10 +1273,17 @@ export function createPluginLifecycleHandlers(
           );
         }
         const callerOrigin = resolveCommunityKeyCallerOrigin(params, ctx);
+        const pluginId = typeof params["pluginId"] === "string" ? params["pluginId"] : "";
         const unpinned = await store.unpinDevUnsignedWasm({
           callerOrigin,
-          pluginId: typeof params["pluginId"] === "string" ? params["pluginId"] : "",
+          pluginId,
         });
+        if (unpinned) {
+          await wasmActiveProcessRegistry.abortByPluginId(
+            pluginId.trim(),
+            `Dev-unsigned WASM pin for "${pluginId.trim()}" was removed.`,
+          );
+        }
         await syncPluginsFromConfig().catch(() => undefined);
         return { unpinned };
       },
@@ -1309,6 +1392,7 @@ export function createPluginLifecycleHandlers(
   }
 
   async function dispose(): Promise<void> {
+    await wasmActiveProcessRegistry.abortAll("Daemon plugin lifecycle disposed.");
     await pluginSandbox?.dispose().catch(() => undefined);
     pluginSandbox = null;
     pluginRegistry = null;
@@ -1322,6 +1406,7 @@ export function createPluginLifecycleHandlers(
     getPluginRegistry: () => pluginRegistry,
     getPluginExecutors: () => pluginExecutors,
     getPluginSandbox: () => pluginSandbox,
+    getWasmActiveProcessRegistry: () => wasmActiveProcessRegistry,
     getPluginSandboxStatus,
     pluginActionTraitsFor,
     syncPluginsFromConfig,

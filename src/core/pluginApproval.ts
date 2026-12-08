@@ -8,6 +8,8 @@ import {
 } from "./pluginNetBroker.ts";
 import { describePluginNetDestinations } from "./pluginSandbox.ts";
 import type { PluginManifest, PluginPermissionScope } from "./pluginSdk.ts";
+import type { WasmPluginTrustTier } from "../shared/wasmCommunityIpc.ts";
+import { DEFAULT_WASM_WASI_TARGET, type WasmWasiTarget } from "../shared/wasmPluginSandbox.ts";
 
 /**
  * What a plugin can reach, as shown to the user when they approve it, and the pin that binds
@@ -37,6 +39,17 @@ export interface PluginReachDestination {
   refused?: string;
 }
 
+export interface PluginApprovalTrustMetadata {
+  /** Verified trust tier of the plugin bundle (`"first-party"`, `"community-publisher"`, or `"dev-unsigned"`). */
+  trustTier?: WasmPluginTrustTier;
+  /** Canonical lowercase 64-hex Ed25519 SPKI DER fingerprint of the signing publisher key, when applicable. */
+  publisherFingerprintSha256?: string | null;
+  /** Effective WebAssembly WASI execution target (`"wasi-0.2"` | `"wasi-0.3"`), or `null` for native JS. */
+  wasiTarget?: WasmWasiTarget | null;
+  /** Manifest-declared linear memory ceiling in MiB for WASM plugins, or `null` when unset / native JS. */
+  wasmMaxMemoryMb?: number | null;
+}
+
 export interface PluginReach {
   pluginId: string;
   name: string;
@@ -46,6 +59,14 @@ export interface PluginReach {
   destinations: PluginReachDestination[];
   /** `read_web`: public internet addresses on ports 80 and 443. */
   publicWeb: boolean;
+  /** Verified trust tier bound into this reach snapshot's approval pin. */
+  trustTier?: WasmPluginTrustTier;
+  /** Canonical publisher key fingerprint bound into this reach snapshot's approval pin. */
+  publisherFingerprintSha256?: string | null;
+  /** Effective WASI target for WASM plugins bound into this reach snapshot's approval pin. */
+  wasiTarget?: WasmWasiTarget | null;
+  /** Manifest-declared WASM linear memory ceiling (MiB) bound into this reach snapshot's approval pin. */
+  wasmMaxMemoryMb?: number | null;
   /** Set when the plugin cannot be approved or run as it is. */
   error: string | null;
   /** Names everything in `lines`; empty when `error` is set. */
@@ -116,7 +137,12 @@ function serverSentence(server: NonNullable<PluginReach["server"]>): string {
 /** Everything a plugin can reach with these settings, and the words that say so. */
 export function describePluginReach(
   manifest: PluginManifest,
-  options: { configured?: readonly string[]; reservedLoopbackPorts?: readonly number[] } = {},
+  options: {
+    configured?: readonly string[];
+    reservedLoopbackPorts?: readonly number[];
+    trustTier?: WasmPluginTrustTier;
+    publisherFingerprintSha256?: string | null;
+  } = {},
 ): PluginReach {
   const permissions = [...manifest.permissions];
   const allowMcp = permissions.includes("connect_mcp");
@@ -132,7 +158,26 @@ export function describePluginReach(
             : [declared.command ?? "", ...(declared.args ?? [])].join(" ").trim(),
       }
     : null;
-  const base = { pluginId: manifest.id, name: manifest.name, permissions, server };
+  const trustTier: WasmPluginTrustTier = options.trustTier ?? "first-party";
+  const publisherFingerprintSha256 =
+    typeof options.publisherFingerprintSha256 === "string" &&
+    options.publisherFingerprintSha256.trim().length > 0
+      ? options.publisherFingerprintSha256.trim().toLowerCase()
+      : null;
+  const wasiTarget: WasmWasiTarget | null =
+    manifest.runtime === "wasm" ? (manifest.wasiTarget ?? DEFAULT_WASM_WASI_TARGET) : null;
+  const wasmMaxMemoryMb: number | null =
+    manifest.runtime === "wasm" ? (manifest.wasmMaxMemoryMb ?? null) : null;
+  const base = {
+    pluginId: manifest.id,
+    name: manifest.name,
+    permissions,
+    server,
+    trustTier,
+    publisherFingerprintSha256,
+    wasiTarget,
+    wasmMaxMemoryMb,
+  };
   const network = describePluginNetDestinations(manifest, {
     allowMcp,
     allowWeb,
@@ -185,7 +230,16 @@ export function describePluginReach(
     `"${manifest.name}" (${manifest.id}) asks for: ${permissions.join(", ") || "no permissions"}.`,
   ];
   if (manifest.runtime === "wasm") {
-    lines.push("Runtime: WebAssembly (Wasmtime + WASI 0.3 sandbox).");
+    const targetLabel = wasiTarget === "wasi-0.2" ? "WASI 0.2" : "WASI 0.3";
+    const memLabel = wasmMaxMemoryMb !== null ? `, max memory ${wasmMaxMemoryMb} MiB` : "";
+    lines.push(`Runtime: WebAssembly (Wasmtime + ${targetLabel} sandbox${memLabel}).`);
+  }
+  if (trustTier !== "first-party" || publisherFingerprintSha256) {
+    lines.push(
+      publisherFingerprintSha256
+        ? `Trust tier: ${trustTier} (publisher ${publisherFingerprintSha256.slice(0, 12)}…).`
+        : `Trust tier: ${trustTier}.`,
+    );
   }
   if (destinations.length === 0 && !allowWeb) {
     lines.push("It cannot connect anywhere: it has no network of its own.");
@@ -202,22 +256,69 @@ export function describePluginReach(
 
 /**
  * What is pinned for a plugin, in the pin file's own shape (one entry a thing): its
- * permissions, its manifest's server, each destination, the public web, and each tool it
- * declares, as an MCP server's tools are pinned.
+ * permissions, its trust tier & publisher fingerprint, its runtime / WASI target / WASM memory
+ * ceiling, its manifest's server, each destination, the public web, and each tool it declares,
+ * as an MCP server's tools are pinned.
  */
-export function pluginPinItems(manifest: PluginManifest, reach: PluginReach): PluginPinItem[] {
+export function pluginPinItems(
+  manifest: PluginManifest,
+  reach: PluginReach,
+  trust?: PluginApprovalTrustMetadata,
+): PluginPinItem[] {
+  const effectiveTrustTier: WasmPluginTrustTier =
+    trust?.trustTier ?? reach.trustTier ?? "first-party";
+  const rawFingerprint =
+    trust?.publisherFingerprintSha256 !== undefined
+      ? trust.publisherFingerprintSha256
+      : reach.publisherFingerprintSha256;
+  const effectivePublisherFingerprint =
+    typeof rawFingerprint === "string" && rawFingerprint.trim().length > 0
+      ? rawFingerprint.trim().toLowerCase()
+      : null;
+  const effectiveWasiTarget: WasmWasiTarget | null =
+    manifest.runtime === "wasm"
+      ? (trust?.wasiTarget ?? reach.wasiTarget ?? manifest.wasiTarget ?? DEFAULT_WASM_WASI_TARGET)
+      : null;
+  const effectiveWasmMaxMemoryMb: number | null =
+    manifest.runtime === "wasm"
+      ? (trust?.wasmMaxMemoryMb !== undefined
+          ? trust.wasmMaxMemoryMb
+          : reach.wasmMaxMemoryMb !== undefined
+            ? reach.wasmMaxMemoryMb
+            : (manifest.wasmMaxMemoryMb ?? null))
+      : null;
+
   const items: PluginPinItem[] = [
     {
       name: "reach:permissions",
       description: `Permissions: ${[...reach.permissions].sort().join(", ") || "none"}`,
       inputSchema: { permissions: [...reach.permissions].sort() },
     },
+    {
+      name: "reach:trust",
+      description: effectivePublisherFingerprint
+        ? `Trust tier: ${effectiveTrustTier} (publisher ${effectivePublisherFingerprint.slice(0, 12)}…)`
+        : `Trust tier: ${effectiveTrustTier}`,
+      inputSchema: {
+        trustTier: effectiveTrustTier,
+        publisherFingerprintSha256: effectivePublisherFingerprint,
+        wasiTarget: effectiveWasiTarget,
+        wasmMaxMemoryMb: effectiveWasmMaxMemoryMb,
+      },
+    },
   ];
   if (manifest.runtime === "wasm") {
+    const targetLabel = effectiveWasiTarget === "wasi-0.2" ? "WASI 0.2" : "WASI 0.3";
+    const memLabel =
+      effectiveWasmMaxMemoryMb !== null ? `, max memory ${effectiveWasmMaxMemoryMb} MiB` : "";
     items.push({
       name: "reach:runtime",
-      description: "Runtime: WebAssembly (Wasmtime + WASI 0.3)",
-      inputSchema: { runtime: "wasm" },
+      description: `Runtime: WebAssembly (Wasmtime + ${targetLabel}${memLabel})`,
+      inputSchema: {
+        runtime: "wasm",
+        wasiTarget: effectiveWasiTarget,
+        wasmMaxMemoryMb: effectiveWasmMaxMemoryMb,
+      },
     });
   }
   if (reach.server) {
@@ -261,11 +362,12 @@ export function checkPluginApproval(
   lockfile: McpLockfileStore,
   manifest: PluginManifest,
   reach: PluginReach,
+  trust?: PluginApprovalTrustMetadata,
 ): PluginApprovalCheck {
   if (reach.error) return { state: "refused", changes: [reach.error] };
   const pinId = pluginPinId(manifest.id);
   if (!lockfile.hasServer(pinId)) return { state: "not-approved", changes: [] };
-  const verified = lockfile.verifyServerTools(pinId, pluginPinItems(manifest, reach));
+  const verified = lockfile.verifyServerTools(pinId, pluginPinItems(manifest, reach, trust));
   if (verified.ok) return { state: "approved", changes: [] };
   const changes = verified.diffs.map((diff) => {
     const before = diff.before?.description ?? "";
@@ -282,9 +384,10 @@ export async function pinPluginApproval(
   lockfile: McpLockfileStore,
   manifest: PluginManifest,
   reach: PluginReach,
+  trust?: PluginApprovalTrustMetadata,
 ): Promise<void> {
   if (reach.error) throw new Error(reach.error);
-  await lockfile.approveServerTools(pluginPinId(manifest.id), pluginPinItems(manifest, reach));
+  await lockfile.approveServerTools(pluginPinId(manifest.id), pluginPinItems(manifest, reach, trust));
 }
 
 export async function unpinPluginApproval(

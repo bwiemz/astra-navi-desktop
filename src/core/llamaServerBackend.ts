@@ -1,13 +1,18 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { createServer } from "node:net";
+import { totalmem } from "node:os";
+import { basename } from "node:path";
 import type { ChatHistoryItem } from "node-llama-cpp";
 import {
   buildLlamaCpp10Args,
+  estimateHybridKvCacheBreakdown,
+  findCatalogEntry,
   resolveMtpLaunchConfig,
   type BrainModel,
   type LlamaCliKvPrecision,
+  type LlamaCliSupportedFlags,
 } from "./models.ts";
 import {
   buildOpenAiToolNameMap,
@@ -99,6 +104,13 @@ export interface ManagedLlamaServerConfig {
   moeTensorOverride?: string | null;
   moeCacheSizeMb?: number;
   moeCacheCpuShare?: number;
+  /**
+   * Explicit prompt-cache RAM ceiling in MiB (`--cache-ram <MiB>`).
+   * When omitted, scales automatically with host RAM (`1024` for `<= 16 GiB`,
+   * `2048` for `<= 32 GiB`, `4096` for `> 32 GiB`) so `llama-server` never
+   * silently defaults to `8192 MiB`.
+   */
+  cacheRamMb?: number;
   /** Parallel request slots (`-np`, forced to `1` when MTP is active). */
   parallelSlots?: number;
   /** Optional explicit `llama-server` executable path. */
@@ -159,9 +171,374 @@ export interface ManagedLlamaServerBackendOptions {
   requestTimeoutMs?: number;
   idleUnloadMs?: number;
   killTimeoutMs?: number;
+  /** Optional host system RAM override (bytes) for deterministic `--cache-ram` sizing in tests. */
+  hostRamBytes?: number;
+  /** Optional `llama-server --help` capability probe override for deterministic tests. */
+  probeCapabilities?: (binaryPath: string) => Promise<LlamaServerCapabilities>;
   fetchImpl?: typeof fetch;
   spawnImpl?: ManagedLlamaSpawnFn;
   allocatePort?: () => Promise<number>;
+}
+
+const HELP_PROBE_DEFAULT_TIMEOUT_MS = 3_000;
+const HELP_PROBE_MAX_BUFFER_BYTES = 1024 * 1024;
+const HELP_PROBE_CACHE_MAX_ENTRIES = 32;
+
+export interface LlamaServerCapabilities {
+  probed: boolean;
+  binaryPath: string;
+  mtimeMs: number;
+  supportsCacheRam: boolean;
+  /** Probed supported MoE cache size flag (e.g. `"--moe-cache-mib"`), or `null` if unsupported. */
+  moeCacheSizeFlag: string | null;
+  supportsMoeCacheCpuShare: boolean;
+  supportsNCpuMoe: boolean;
+  supportsCpuMoe: boolean;
+  supportsSpecType: boolean;
+  supportsMmproj: boolean;
+  supportsNoMmprojOffload: boolean;
+}
+
+const capabilityCache = new Map<string, LlamaServerCapabilities>();
+
+function hasHelpFlag(helpText: string, flag: string): boolean {
+  const escaped = flag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?:^|[\\s,])${escaped}(?=$|[\\s,=])`, "m").test(helpText);
+}
+
+/** Parses `llama-server --help` output into verified CLI capability flags. */
+export function parseLlamaServerHelpOutput(
+  helpText: string,
+  binaryPath = "",
+  mtimeMs = 0,
+): LlamaServerCapabilities {
+  const moeCacheSizeFlag = hasHelpFlag(helpText, "--moe-cache-mib")
+    ? "--moe-cache-mib"
+    : hasHelpFlag(helpText, "--moe-cache-mb")
+      ? "--moe-cache-mb"
+      : hasHelpFlag(helpText, "--moe-cache-size")
+        ? "--moe-cache-size"
+        : null;
+  return {
+    probed: true,
+    binaryPath,
+    mtimeMs,
+    supportsCacheRam: hasHelpFlag(helpText, "--cache-ram"),
+    moeCacheSizeFlag,
+    supportsMoeCacheCpuShare: hasHelpFlag(helpText, "--moe-cache-cpu-share"),
+    supportsNCpuMoe: hasHelpFlag(helpText, "--n-cpu-moe"),
+    supportsCpuMoe: hasHelpFlag(helpText, "--cpu-moe"),
+    supportsSpecType: hasHelpFlag(helpText, "--spec-type"),
+    supportsMmproj: hasHelpFlag(helpText, "--mmproj"),
+    supportsNoMmprojOffload: hasHelpFlag(helpText, "--no-mmproj-offload"),
+  };
+}
+
+function unprobedFallbackCapabilities(binaryPath: string, mtimeMs: number): LlamaServerCapabilities {
+  return {
+    probed: false,
+    binaryPath,
+    mtimeMs,
+    // Keep explicit --cache-ram active on fallback so 16 GB PCs never hit llama-server's 8192 MiB default,
+    // while strictly omitting unverified MoE cache flags.
+    supportsCacheRam: true,
+    moeCacheSizeFlag: null,
+    supportsMoeCacheCpuShare: false,
+    supportsNCpuMoe: true,
+    supportsCpuMoe: true,
+    supportsSpecType: true,
+    supportsMmproj: true,
+    supportsNoMmprojOffload: true,
+  };
+}
+
+export function clearLlamaServerCapabilityCache(): void {
+  capabilityCache.clear();
+}
+
+export type ExecFileHelpFn = (
+  binaryPath: string,
+  args: readonly string[],
+  options: { timeout: number; maxBuffer: number; windowsHide: true; env: NodeJS.ProcessEnv },
+) => Promise<{ stdout: string; stderr: string }>;
+
+function defaultExecFileHelp(
+  binaryPath: string,
+  args: readonly string[],
+  options: { timeout: number; maxBuffer: number; windowsHide: true; env: NodeJS.ProcessEnv },
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    execFile(binaryPath, [...args], { ...options, encoding: "utf8" }, (err, stdout, stderr) => {
+      const out = typeof stdout === "string" ? stdout : "";
+      const errText = typeof stderr === "string" ? stderr : "";
+      if (!err) {
+        resolve({ stdout: out, stderr: errText });
+        return;
+      }
+      // Some llama-server builds print full --help text while exiting non-zero.
+      const combined = `${out}\n${errText}`;
+      if (hasHelpFlag(combined, "--ctx-size") || hasHelpFlag(combined, "--host") || hasHelpFlag(combined, "--port")) {
+        resolve({ stdout: out, stderr: errText });
+        return;
+      }
+      reject(err);
+    });
+  });
+}
+
+/**
+ * Probes `llama-server --help` once per `(binaryPath, mtimeMs)` with zero shell interpolation
+ * (`execFile`) and a bounded timeout so only verified flags are emitted on launch.
+ */
+export async function probeLlamaServerCapabilities(
+  binaryPath: string,
+  options?: {
+    timeoutMs?: number;
+    execFileImpl?: ExecFileHelpFn;
+    forceRefresh?: boolean;
+  },
+): Promise<LlamaServerCapabilities> {
+  let mtimeMs: number;
+  try {
+    mtimeMs = Math.trunc(statSync(binaryPath).mtimeMs);
+  } catch {
+    mtimeMs = 0;
+  }
+  const cacheKey = `${binaryPath}\0${mtimeMs}`;
+  if (!options?.forceRefresh && !options?.execFileImpl) {
+    const cached = capabilityCache.get(cacheKey);
+    if (cached) return cached;
+  }
+
+  const timeout = Math.max(250, Math.min(10_000, Math.trunc(options?.timeoutMs ?? HELP_PROBE_DEFAULT_TIMEOUT_MS)));
+  const runner = options?.execFileImpl ?? defaultExecFileHelp;
+  let caps: LlamaServerCapabilities;
+  try {
+    const { stdout, stderr } = await runner(binaryPath, ["--help"], {
+      timeout,
+      maxBuffer: HELP_PROBE_MAX_BUFFER_BYTES,
+      windowsHide: true,
+      env: buildLlamaServerEnv(binaryPath, "0"),
+    });
+    const combined = `${stdout}\n${stderr}`;
+    const looksLikeLlamaHelp =
+      hasHelpFlag(combined, "--ctx-size") ||
+      hasHelpFlag(combined, "--host") ||
+      hasHelpFlag(combined, "--port") ||
+      hasHelpFlag(combined, "--cache-ram") ||
+      hasHelpFlag(combined, "--n-cpu-moe") ||
+      hasHelpFlag(combined, "--moe-cache-mib");
+    caps = looksLikeLlamaHelp
+      ? parseLlamaServerHelpOutput(combined, binaryPath, mtimeMs)
+      : unprobedFallbackCapabilities(binaryPath, mtimeMs);
+  } catch {
+    caps = unprobedFallbackCapabilities(binaryPath, mtimeMs);
+  }
+
+  if (!options?.execFileImpl && mtimeMs > 0) {
+    if (capabilityCache.size >= HELP_PROBE_CACHE_MAX_ENTRIES) {
+      const oldestKey = capabilityCache.keys().next().value;
+      if (oldestKey !== undefined) capabilityCache.delete(oldestKey);
+    }
+    capabilityCache.set(cacheKey, caps);
+  }
+  return caps;
+}
+
+/**
+ * Computes a safe explicit `--cache-ram <MiB>` ceiling scaled to host RAM so `llama-server`
+ * never silently defaults to `8192 MiB` and thrashes 16 GB PCs:
+ * - `<= 16 GiB` host RAM -> `1024 MiB`
+ * - `<= 32 GiB` host RAM -> `2048 MiB`
+ * - `> 32 GiB` host RAM  -> `4096 MiB`
+ */
+export function resolveDefaultCacheRamMb(hostRamBytes: number = totalmem()): number {
+  const safeBytes = Number.isFinite(hostRamBytes) && hostRamBytes > 0 ? hostRamBytes : 16 * GIB;
+  if (safeBytes <= 16 * GIB) return 1024;
+  if (safeBytes <= 32 * GIB) return 2048;
+  return 4096;
+}
+
+export interface ManagedLlamaResourceFootprintInput {
+  modelPath: string;
+  mmprojPath?: string | null;
+  modelId?: string;
+  gpuLayers: string;
+  contextSize: number;
+  kvKeyPrecision: LlamaCliKvPrecision;
+  kvValuePrecision: LlamaCliKvPrecision;
+  parallelSlots: number;
+  mtpEnabled: boolean;
+  cpuMoeLayers: number | null;
+  moeTensorOverride?: string | null;
+  cacheRamMb: number;
+  /** Optional weight overrides for deterministic unit tests (defaults to `statSync`). */
+  modelBytesOverride?: number;
+  mmprojBytesOverride?: number;
+}
+
+export interface ManagedLlamaResourceFootprint {
+  vramBytes: number;
+  ramBytes: number;
+  breakdown: {
+    modelWeightsVramBytes: number;
+    modelWeightsRamBytes: number;
+    moeCpuSpillBytes: number;
+    kvCacheBytes: number;
+    mmprojWeightsBytes: number;
+    vitScratchBytes: number;
+    cacheRamBytes: number;
+    runtimeOverheadVramBytes: number;
+    runtimeOverheadRamBytes: number;
+  };
+}
+
+const KV_PRECISION_BYTE_FACTOR: Readonly<Record<LlamaCliKvPrecision, number>> = {
+  f16: 1.0,
+  q8_0: 0.55,
+  f8_e4m3: 0.52,
+  q4_0: 0.3,
+};
+
+/**
+ * Accurately accounts for managed `llama-server` GPU VRAM and host CPU RAM usage across:
+ * model weights, KV cache (hybrid-aware for catalog models, scaled by parallel slots & MTP),
+ * multimodal projector (`mmproj`) weights + ViT tile scratch, host `--cache-ram`, and
+ * MoE expert CPU spill (`--n-cpu-moe` / `-ot ...=CPU`).
+ */
+export function estimateManagedLlamaResourceFootprint(
+  input: ManagedLlamaResourceFootprintInput,
+): ManagedLlamaResourceFootprint {
+  const catalogModel =
+    (input.modelId ? findCatalogEntry(input.modelId)?.model : null) ??
+    findCatalogEntry(basename(input.modelPath))?.model ??
+    null;
+
+  let modelBytes = input.modelBytesOverride;
+  if (modelBytes === undefined) {
+    try {
+      modelBytes = statSync(input.modelPath).size;
+    } catch {
+      modelBytes = catalogModel?.sizeBytes ?? 4 * GIB;
+    }
+  }
+  modelBytes = Math.max(0, Math.round(modelBytes));
+
+  let mmprojWeightsBytes = 0;
+  if (input.mmprojPath) {
+    if (input.mmprojBytesOverride !== undefined) {
+      mmprojWeightsBytes = Math.max(0, Math.round(input.mmprojBytesOverride));
+    } else {
+      try {
+        mmprojWeightsBytes = statSync(input.mmprojPath).size;
+      } catch {
+        mmprojWeightsBytes = catalogModel?.mmproj?.sizeBytes ?? 512 * MIB;
+      }
+    }
+  }
+
+  // ViT vision encoder activations / tile compute scratch when multimodal projection is active.
+  const vitScratchBytes = input.mmprojPath
+    ? Math.max(384 * MIB, Math.round(mmprojWeightsBytes * 0.5))
+    : 0;
+
+  const isCpu = input.gpuLayers === "0";
+  const totalLayers =
+    catalogModel?.attentionLayout?.totalLayers ??
+    (modelBytes >= 14 * GIB ? 48 : modelBytes >= 6 * GIB ? 36 : 32);
+
+  // Estimate MoE routed-expert fraction spilled to host CPU RAM when offloading experts.
+  const expertFraction =
+    catalogModel?.totalParamsB &&
+    catalogModel?.activeParamsB &&
+    catalogModel.totalParamsB > catalogModel.activeParamsB
+      ? Math.max(0.55, Math.min(0.85, 1 - catalogModel.activeParamsB / catalogModel.totalParamsB))
+      : 0.78;
+
+  let moeCpuSpillBytes = 0;
+  if (!isCpu) {
+    if (input.moeTensorOverride && /cpu/i.test(input.moeTensorOverride)) {
+      moeCpuSpillBytes = Math.round(modelBytes * expertFraction);
+    } else if (typeof input.cpuMoeLayers === "number" && input.cpuMoeLayers > 0) {
+      const layerFraction = Math.min(1, input.cpuMoeLayers / Math.max(1, totalLayers));
+      moeCpuSpillBytes = Math.round(modelBytes * expertFraction * layerFraction);
+    }
+  }
+
+  let modelWeightsVramBytes: number;
+  let modelWeightsRamBytes: number;
+  if (isCpu) {
+    modelWeightsVramBytes = 0;
+    modelWeightsRamBytes = modelBytes;
+    moeCpuSpillBytes = 0;
+  } else {
+    const parsedNgl = Number.parseInt(input.gpuLayers, 10);
+    const gpuLayerFrac =
+      input.gpuLayers === "99" || !Number.isFinite(parsedNgl) || parsedNgl >= totalLayers
+        ? 1
+        : Math.max(0, Math.min(1, parsedNgl / Math.max(1, totalLayers)));
+    const residentAfterMoeSpill = Math.max(0, modelBytes - moeCpuSpillBytes);
+    modelWeightsVramBytes = Math.round(residentAfterMoeSpill * gpuLayerFrac);
+    modelWeightsRamBytes = Math.max(0, modelBytes - modelWeightsVramBytes);
+  }
+
+  const effectiveSlots = input.mtpEnabled
+    ? 1
+    : Math.max(1, Math.min(8, Math.floor(input.parallelSlots || 1)));
+  const effectiveCtx = Math.max(512, Math.trunc(input.contextSize || 16_384));
+  let baseKvBytes: number;
+  if (catalogModel) {
+    const kBytes = estimateHybridKvCacheBreakdown(catalogModel, effectiveCtx, input.kvKeyPrecision).totalBytes;
+    const vBytes = estimateHybridKvCacheBreakdown(catalogModel, effectiveCtx, input.kvValuePrecision).totalBytes;
+    baseKvBytes = Math.round((kBytes + vBytes) / 2) * effectiveSlots;
+  } else {
+    const f16BytesPerToken = Math.max(
+      16_384,
+      Math.min(262_144, Math.round((Math.max(modelBytes, GIB) / (4 * GIB)) * 49_152)),
+    );
+    const avgPrecisionFactor =
+      (KV_PRECISION_BYTE_FACTOR[input.kvKeyPrecision] +
+        KV_PRECISION_BYTE_FACTOR[input.kvValuePrecision]) /
+      2;
+    baseKvBytes = Math.round(effectiveCtx * f16BytesPerToken * avgPrecisionFactor) * effectiveSlots;
+  }
+  const mtpDraftKvBytes = input.mtpEnabled ? 64 * MIB : 0;
+  const kvCacheBytes = baseKvBytes + mtpDraftKvBytes;
+
+  // Host prompt-cache RAM (`--cache-ram <MiB>`) always lives in CPU RAM.
+  const cacheRamBytes = Math.max(0, Math.round(input.cacheRamMb)) * MIB;
+  const runtimeOverheadVramBytes = isCpu ? 0 : 384 * MIB;
+  const runtimeOverheadRamBytes = 256 * MIB;
+
+  const vramBytes = isCpu
+    ? 0
+    : modelWeightsVramBytes +
+      kvCacheBytes +
+      mmprojWeightsBytes +
+      vitScratchBytes +
+      runtimeOverheadVramBytes;
+  const ramBytes =
+    (isCpu
+      ? modelWeightsRamBytes + kvCacheBytes + mmprojWeightsBytes + vitScratchBytes
+      : modelWeightsRamBytes) +
+    cacheRamBytes +
+    runtimeOverheadRamBytes;
+
+  return {
+    vramBytes,
+    ramBytes,
+    breakdown: {
+      modelWeightsVramBytes,
+      modelWeightsRamBytes,
+      moeCpuSpillBytes,
+      kvCacheBytes,
+      mmprojWeightsBytes,
+      vitScratchBytes,
+      cacheRamBytes,
+      runtimeOverheadVramBytes,
+      runtimeOverheadRamBytes,
+    },
+  };
 }
 
 const THINK_REJECTION_RE =
@@ -266,12 +643,17 @@ export interface ManagedLlamaServerArgsInput {
   port: number;
   apiKey: string;
   gpuBusy?: boolean;
+  /** Host system RAM in bytes used to size default `--cache-ram` when `config.cacheRamMb` is unset. */
+  hostRamBytes?: number;
+  /** Optional capabilities returned by `probeLlamaServerCapabilities()`. */
+  capabilities?: LlamaServerCapabilities | null;
 }
 
 /**
  * Builds deterministic loopback-only `llama-server` arguments combining `buildLlamaCpp10Args`
- * (MTP, MoE `--n-cpu-moe` / `-ot`, Vulkan-safe KV quantization) with `--host 127.0.0.1`,
- * `--port`, `--api-key`, `-ngl`, and optional unified `--mmproj` vision projector.
+ * (MTP, MoE `--n-cpu-moe` / `-ot`, Vulkan-safe KV quantization, host-RAM-scaled `--cache-ram`,
+ * and probed MoE cache flags) with `--host 127.0.0.1`, `--port`, `--api-key`, `-ngl`, and
+ * optional unified `--mmproj` vision projector.
  */
 export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput): {
   args: string[];
@@ -279,6 +661,10 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
   mtpEnabled: boolean;
   cpuMoeLayers: number | null;
   unifiedVision: boolean;
+  cacheRamMb: number;
+  kvKeyPrecision: LlamaCliKvPrecision;
+  kvValuePrecision: LlamaCliKvPrecision;
+  parallelSlots: number;
 } {
   const cfg = input.config;
   const gpuLayers = normalizeGpuLayers(cfg.gpuLayers, input.gpuBusy === true);
@@ -290,6 +676,23 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     preferQuantizedMainKv: (cfg.kvCachePrecision ?? "q8_0") !== "f16",
   });
   const cpuMoeLayers = normalizeCpuMoeLayers(cfg.cpuMoeLayers, gpuLayers);
+  const requestedCacheRamMb =
+    typeof cfg.cacheRamMb === "number" && Number.isFinite(cfg.cacheRamMb) && cfg.cacheRamMb >= 0
+      ? Math.round(cfg.cacheRamMb)
+      : resolveDefaultCacheRamMb(input.hostRamBytes);
+  const caps = input.capabilities ?? null;
+  const emitCacheRam = caps ? caps.supportsCacheRam : true;
+  const supportedFlags: LlamaCliSupportedFlags = {
+    cacheRam: emitCacheRam,
+    moeCacheSizeFlag: caps?.moeCacheSizeFlag ?? null,
+    moeCacheCpuShare: caps?.supportsMoeCacheCpuShare ?? false,
+  };
+  const kvKeyPrecision: LlamaCliKvPrecision =
+    cfg.kvCacheKeyPrecision ?? cfg.kvCachePrecision ?? mtpResolved.mainKvKeyPrecision;
+  const requestedKvVal: LlamaCliKvPrecision =
+    cfg.kvCacheValuePrecision ?? cfg.kvCachePrecision ?? mtpResolved.mainKvValuePrecision;
+  const kvValuePrecision: LlamaCliKvPrecision = flashAttention ? requestedKvVal : "f16";
+
   const baseArgs = buildLlamaCpp10Args({
     modelPath: cfg.modelPath,
     contextSize: cfg.contextSize ?? 16_384,
@@ -307,6 +710,8 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     ...(cfg.moeTensorOverride ? { moeTensorOverride: cfg.moeTensorOverride } : {}),
     ...(cfg.moeCacheSizeMb ? { moeCacheSizeMb: cfg.moeCacheSizeMb } : {}),
     ...(cfg.moeCacheCpuShare ? { moeCacheCpuShare: cfg.moeCacheCpuShare } : {}),
+    ...(emitCacheRam ? { cacheRamMb: requestedCacheRamMb } : {}),
+    supportedFlags,
     flashAttention,
   });
 
@@ -331,8 +736,13 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     }
   }
 
+  const effectiveParallelSlots = mtpResolved.enabled
+    ? 1
+    : typeof cfg.parallelSlots === "number" && cfg.parallelSlots >= 1
+      ? Math.min(8, Math.floor(cfg.parallelSlots))
+      : 1;
   if (!mtpResolved.enabled && typeof cfg.parallelSlots === "number" && cfg.parallelSlots >= 1) {
-    args.push("-np", String(Math.min(8, Math.floor(cfg.parallelSlots))));
+    args.push("-np", String(effectiveParallelSlots));
   }
 
   return {
@@ -341,6 +751,10 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     mtpEnabled: mtpResolved.enabled,
     cpuMoeLayers,
     unifiedVision,
+    cacheRamMb: emitCacheRam ? requestedCacheRamMb : 0,
+    kvKeyPrecision,
+    kvValuePrecision,
+    parallelSlots: effectiveParallelSlots,
   };
 }
 
@@ -685,7 +1099,7 @@ class ManagedLlamaChatSession implements ChatSessionLike {
         model: this.modelId || conn.modelId,
         messages,
         temperature: 0,
-        max_tokens: 512,
+        max_tokens: 1024,
         stream: false,
       },
       extra?.signal,
@@ -719,6 +1133,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
   private runningGpuLayers = "99";
   private runningMtpEnabled = false;
   private runningCpuMoeLayers: number | null = null;
+  private lastCapabilities: LlamaServerCapabilities | null = null;
   private supportsChatTemplateKwargs = true;
   private starting: Promise<RunningConnection> | null = null;
   private idleTimer: NodeJS.Timeout | null = null;
@@ -886,6 +1301,8 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     const gpuBusy = this.opts.gpuBusy?.() === true;
     const desiredGpuLayers = normalizeGpuLayers(cfg.gpuLayers, gpuBusy);
     const desiredCpuMoe = normalizeCpuMoeLayers(cfg.cpuMoeLayers, desiredGpuLayers);
+    const hostRamBytes =
+      this.opts.hostRamBytes ?? this.opts.resourceGovernor?.getSnapshot().systemRamBytes ?? totalmem();
     const desiredKey = JSON.stringify({
       binaryPath,
       modelPath,
@@ -898,6 +1315,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       mtpDraftTokens: cfg.mtpDraftTokens ?? 0,
       cpuMoeLayers: desiredCpuMoe,
       moeTensorOverride: cfg.moeTensorOverride ?? null,
+      cacheRamMb: cfg.cacheRamMb ?? resolveDefaultCacheRamMb(hostRamBytes),
     });
 
     if (this.child && this.conn && this.runningKey === desiredKey) {
@@ -914,6 +1332,14 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       if (this.child) {
         await this.stopInternal();
       }
+      if (this.disposeGeneration !== gen || signal?.aborted) {
+        throw new Error("Managed llama-server startup cancelled.");
+      }
+
+      const capabilities = this.opts.probeCapabilities
+        ? await this.opts.probeCapabilities(binaryPath)
+        : await probeLlamaServerCapabilities(binaryPath);
+      this.lastCapabilities = capabilities;
       if (this.disposeGeneration !== gen || signal?.aborted) {
         throw new Error("Managed llama-server startup cancelled.");
       }
@@ -935,6 +1361,8 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         port,
         apiKey,
         gpuBusy,
+        hostRamBytes,
+        capabilities,
       });
 
       let stderrTail = "";
@@ -995,7 +1423,21 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         this.conn = conn;
         this.runningKey = desiredKey;
         this.lastError = null;
-        this.registerResourceSlot(modelPath, mmprojPath, built.gpuLayers, built.unifiedVision);
+        this.registerResourceSlot({
+          modelPath,
+          mmprojPath,
+          modelId: cfg.modelId,
+          gpuLayers: built.gpuLayers,
+          unifiedVision: built.unifiedVision,
+          contextSize: cfg.contextSize ?? 16_384,
+          kvKeyPrecision: built.kvKeyPrecision,
+          kvValuePrecision: built.kvValuePrecision,
+          parallelSlots: built.parallelSlots,
+          mtpEnabled: built.mtpEnabled,
+          cpuMoeLayers: built.cpuMoeLayers,
+          moeTensorOverride: cfg.moeTensorOverride ?? null,
+          cacheRamMb: built.cacheRamMb,
+        });
         this.scheduleIdleUnload();
         return conn;
       } catch (err) {
@@ -1016,6 +1458,10 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     }
   }
 
+  getLastCapabilities(): LlamaServerCapabilities | null {
+    return this.lastCapabilities ? { ...this.lastCapabilities } : null;
+  }
+
   private clearActiveChildState(): void {
     this.clearIdleTimer();
     this.child = null;
@@ -1024,29 +1470,31 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     void this.opts.resourceGovernor?.releaseSlot("llm");
   }
 
-  private registerResourceSlot(
-    modelPath: string,
-    mmprojPath: string | null,
-    gpuLayers: string,
-    unifiedVision: boolean,
-  ): void {
+  private registerResourceSlot(input: {
+    modelPath: string;
+    mmprojPath: string | null;
+    modelId?: string;
+    gpuLayers: string;
+    unifiedVision: boolean;
+    contextSize: number;
+    kvKeyPrecision: LlamaCliKvPrecision;
+    kvValuePrecision: LlamaCliKvPrecision;
+    parallelSlots: number;
+    mtpEnabled: boolean;
+    cpuMoeLayers: number | null;
+    moeTensorOverride: string | null;
+    cacheRamMb: number;
+  }): void {
     if (!this.opts.resourceGovernor) return;
-    let totalBytes = 0;
-    try {
-      totalBytes += statSync(modelPath).size;
-      if (mmprojPath) totalBytes += statSync(mmprojPath).size;
-    } catch {
-      totalBytes = 4 * GIB;
-    }
-    const isCpu = gpuLayers === "0";
+    const footprint = estimateManagedLlamaResourceFootprint(input);
     this.opts.resourceGovernor.registerSlot({
       id: "llm",
       kind: "llm",
-      label: unifiedVision
+      label: input.unifiedVision
         ? "Managed llama-server (Unified LLM + Vision)"
         : "Managed llama-server (LLM)",
-      vramBytes: isCpu ? 0 : totalBytes + 512 * MIB,
-      ramBytes: isCpu ? totalBytes + 512 * MIB : 512 * MIB,
+      vramBytes: footprint.vramBytes,
+      ramBytes: footprint.ramBytes,
       priority: 100,
       evictable: false,
     });

@@ -2143,28 +2143,52 @@ internal static partial class Win32Bridge
         return "null";
     }
 
+    private static string ResolveAudioStreamMediaName(string app, string streamName)
+    {
+        string trimmed = streamName.Trim();
+        // Indirect Windows MUI resource paths (e.g. "@%SystemRoot%\System32\AudioSrv.Dll,-202")
+        // are not user-readable titles; fall back to the active session's process name.
+        if (string.IsNullOrEmpty(trimmed) || trimmed.StartsWith('@'))
+        {
+            var (safeFallback, _) = RedactPrivateWindowTitle(app, app);
+            return string.IsNullOrEmpty(safeFallback) ? app : safeFallback;
+        }
+        var (safeName, _) = RedactPrivateWindowTitle(app, trimmed);
+        return string.IsNullOrEmpty(safeName) ? app : safeName;
+    }
+
     private static string HandleWasapiStreams()
     {
+        int selfPid = Environment.ProcessId;
+        var excludePids = new HashSet<int>();
+        var seenPids = new HashSet<int>();
         var list = new List<AudioStreamResult>();
-        foreach (var proc in Process.GetProcesses())
+
+        IntPtr enumerator = IntPtr.Zero;
+        try
         {
-            try
+            EnsureComInitialized();
+            int hr = CoCreateInstance(in ClsidMmDeviceEnumerator, IntPtr.Zero, ClsCtxAll, in IidMmDeviceEnumerator, out enumerator);
+            if (hr >= 0 && enumerator != IntPtr.Zero)
             {
-                if (!string.IsNullOrWhiteSpace(proc.MainWindowTitle))
+                CollectActiveWasapiSessions(enumerator, AudioFlowRender, selfPid, excludePids, (pid, app, streamName) =>
                 {
-                    list.Add(new AudioStreamResult(proc.Id.ToString(), proc.ProcessName, proc.MainWindowTitle));
-                    if (list.Count >= 12) break;
-                }
-            }
-            catch
-            {
-                // skip protected process metadata
-            }
-            finally
-            {
-                proc.Dispose();
+                    if (list.Count >= 32 || !seenPids.Add(pid)) return;
+                    string safeApp = string.IsNullOrWhiteSpace(app) ? "unknown" : app;
+                    string mediaName = ResolveAudioStreamMediaName(safeApp, streamName);
+                    list.Add(new AudioStreamResult(pid.ToString(CultureInfo.InvariantCulture), safeApp, mediaName));
+                });
             }
         }
+        catch
+        {
+            // Return empty array when WASAPI COM activation is unavailable (e.g. non-Windows hosts).
+        }
+        finally
+        {
+            ReleaseComObject(enumerator);
+        }
+
         return JsonSerializer.Serialize(list.ToArray(), WinHandsJsonContext.Default.AudioStreamResultArray);
     }
 

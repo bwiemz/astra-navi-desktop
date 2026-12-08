@@ -1,25 +1,36 @@
 import { randomUUID } from "node:crypto";
 import { readdirSync, statSync } from "node:fs";
-import { mkdir, readFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { constants as fsConstants, lstat, rm } from "node:fs/promises";
+import { join } from "node:path";
 import { z } from "zod";
 import { deriveAttentionState, isMeetingActive, type AttentionSignals } from "./attention.ts";
 import type { CompanionSenses } from "./companionSenses.ts";
-import { assertDataDirWritable } from "./dataDirFreeze.ts";
-import { writeFileDurably } from "./durableFile.ts";
+import { readFileNoFollow, type EncryptedStore } from "./encryptedStore.ts";
 import type { GameWatch } from "./gameWatch.ts";
+import { openNoFollow } from "./noFollowOpen.ts";
 import { plainText } from "./notices.ts";
+import { SealedDocument } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
 
 /**
  * Conversationally Tunable Proactivity Engine.
  *
  * Manages 4 first-class proactive event categories (`build_result`, `missed_backup`,
- * `reminder`, `post_activity_recap`), persists user-tuned rules durably via
- * `writeFileDurably`, connects with `CompanionSenses` / `GameWatch` / `AttentionSignals`
- * busy state (game matches and calls), and attaches an explicit human-readable `reason`
- * to every emitted interruption.
+ * `reminder`, `post_activity_recap`), persists user-tuned rules sealed at rest in
+ * `proactive-rules.enc` via `EncryptedStore` / `SealedDocument` (with one-time legacy
+ * `proactive-rules.json` migration, secure unlink, and fail-closed lock guards),
+ * connects with `CompanionSenses` / `GameWatch` / `AttentionSignals` busy state
+ * (game matches and calls), and attaches an explicit human-readable `reason` to
+ * every emitted interruption.
  */
+
+/** Sealed filename inside `EncryptedStore`'s data directory. */
+export const PROACTIVE_RULES_SEALED_FILE = "proactive-rules.enc" as const;
+
+/** Legacy plaintext filename migrated once into `proactive-rules.enc` and securely unlinked. */
+export const LEGACY_PROACTIVE_RULES_FILE = "proactive-rules.json" as const;
+
+const MAX_LEGACY_RULES_BYTES = 256 * 1024;
 
 export const PROACTIVE_CATEGORIES = [
   "build_result",
@@ -139,8 +150,16 @@ export interface BackupFreshnessResult {
 }
 
 export interface ProactiveTuningEngineOptions {
-  /** Optional durable JSON file for persisted rules (written via `writeFileDurably`). */
+  /**
+   * Optional legacy/plain rules file path (`proactive-rules.json`).
+   * When `encryptedStore` is supplied, rules are sealed in `proactive-rules.enc` via
+   * `SealedDocument` and any existing legacy plaintext file is migrated once and securely unlinked.
+   */
   rulesFilePath?: string | null;
+  /** `EncryptedStore` backing sealed `proactive-rules.enc` persistence with fail-closed lock guards. */
+  encryptedStore?: EncryptedStore | null;
+  /** Optional external lock predicate combined with `encryptedStore.getKeyStatus().available`. */
+  isLocked?: () => boolean;
   /** Initial rule overrides. */
   initialRules?: Partial<Record<ProactiveCategory, Partial<ProactiveTopicRule>>>;
   /** Callback fired whenever a proactive interruption or recap is emitted. */
@@ -299,8 +318,38 @@ function parseConsecutiveCount(utterance: string): number | null {
   return null;
 }
 
+async function secureUnlinkLegacyPlainFile(filePath: string): Promise<void> {
+  try {
+    const st = await lstat(filePath);
+    if (st.isSymbolicLink() || !st.isFile()) return;
+    if (st.size > 0 && st.size <= MAX_LEGACY_RULES_BYTES) {
+      try {
+        const fh = await openNoFollow(filePath, fsConstants.O_WRONLY);
+        try {
+          await fh.write(Buffer.alloc(st.size, 0), 0, st.size, 0);
+          await fh.datasync();
+        } finally {
+          await fh.close();
+        }
+      } catch {
+        // Proceed with unlink even if overwrite is rejected on read-only filesystems.
+      }
+    }
+    await rm(filePath, { force: true });
+    await rm(`${filePath}.tmp`, { force: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw error;
+    }
+  }
+}
+
 export class ProactiveTuningEngine {
   private readonly options: ProactiveTuningEngineOptions;
+  private readonly encryptedStore: EncryptedStore | null;
+  private readonly doc: SealedDocument | null;
+  private readonly legacyPlainPath: string | null;
+  private readonly isLockedCallback: (() => boolean) | undefined;
   private rules: Record<ProactiveCategory, ProactiveTopicRule>;
   private readonly streaks = new Map<string, number>();
   private readonly held: HeldProactiveItem[] = [];
@@ -317,8 +366,37 @@ export class ProactiveTuningEngine {
   private lastCategory: ProactiveCategory = "build_result";
   private writeChain: Promise<void> = Promise.resolve();
 
-  constructor(options: ProactiveTuningEngineOptions = {}) {
+  constructor(options?: ProactiveTuningEngineOptions);
+  constructor(
+    rulesFilePath: string,
+    options?: Omit<ProactiveTuningEngineOptions, "rulesFilePath">,
+  );
+  constructor(
+    optionsOrPath: ProactiveTuningEngineOptions | string = {},
+    extraOptions?: Omit<ProactiveTuningEngineOptions, "rulesFilePath">,
+  ) {
+    const options: ProactiveTuningEngineOptions =
+      typeof optionsOrPath === "string"
+        ? { ...extraOptions, rulesFilePath: optionsOrPath }
+        : optionsOrPath;
     this.options = options;
+    this.encryptedStore = options.encryptedStore ?? null;
+    this.isLockedCallback = options.isLocked;
+    if (this.encryptedStore) {
+      const plainPath =
+        options.rulesFilePath?.trim() ||
+        join(this.encryptedStore.dataDir, LEGACY_PROACTIVE_RULES_FILE);
+      this.legacyPlainPath = plainPath;
+      this.doc = new SealedDocument(plainPath, this.encryptedStore, PROACTIVE_RULES_SEALED_FILE);
+    } else if (options.rulesFilePath?.trim()) {
+      const plainPath = options.rulesFilePath.trim();
+      this.legacyPlainPath = plainPath;
+      this.doc = new SealedDocument(plainPath, null, PROACTIVE_RULES_SEALED_FILE);
+    } else {
+      this.legacyPlainPath = null;
+      this.doc = null;
+    }
+
     const nowIso = this.now().toISOString();
     this.rules = {
       build_result: defaultRule("build_result", nowIso),
@@ -333,6 +411,29 @@ export class ProactiveTuningEngine {
           this.rules[cat] = { ...this.rules[cat], ...patch, category: cat };
         }
       }
+    }
+  }
+
+  /** True when rules are persisted sealed via `EncryptedStore` (`proactive-rules.enc`). */
+  get sealed(): boolean {
+    return this.doc !== null && this.doc.sealed;
+  }
+
+  /** True when backed by an `EncryptedStore` whose key is unavailable or externally locked. */
+  isLocked(): boolean {
+    if (this.isLockedCallback?.()) return true;
+    return Boolean(this.encryptedStore && !this.encryptedStore.getKeyStatus().available);
+  }
+
+  /** Fail-closed guard refusing reads/writes/mutations whenever encrypted storage is locked. */
+  assertUnlocked(): void {
+    if (this.isLocked()) {
+      throw new Error(
+        "Encrypted storage is locked; proactive tuning rules cannot be accessed or modified until Astra Navi is unlocked.",
+      );
+    }
+    if (this.encryptedStore) {
+      this.encryptedStore.verifyKeyAccess();
     }
   }
 
@@ -399,6 +500,7 @@ export class ProactiveTuningEngine {
     category: ProactiveCategory,
     patch: Partial<Omit<ProactiveTopicRule, "category" | "updatedAt">>,
   ): ProactiveTopicRule {
+    this.assertUnlocked();
     const cur = this.rules[category];
     const next: ProactiveTopicRule = {
       ...cur,
@@ -413,12 +515,15 @@ export class ProactiveTuningEngine {
     };
     this.rules[category] = next;
     this.lastCategory = category;
-    void this.save();
+    void this.save().catch((error: unknown) => {
+      console.warn("[proactive-tuning] could not save rules:", error);
+    });
     return { ...next };
   }
 
   /** Resets all 4 proactive categories back to their defaults and persists durably. */
   resetRules(): Record<ProactiveCategory, ProactiveTopicRule> {
+    this.assertUnlocked();
     const nowIso = this.now().toISOString();
     this.rules = {
       build_result: defaultRule("build_result", nowIso),
@@ -427,7 +532,9 @@ export class ProactiveTuningEngine {
       post_activity_recap: defaultRule("post_activity_recap", nowIso),
     };
     this.streaks.clear();
-    void this.save();
+    void this.save().catch((error: unknown) => {
+      console.warn("[proactive-tuning] could not save rules:", error);
+    });
     return this.getRules();
   }
 
@@ -1005,21 +1112,90 @@ export class ProactiveTuningEngine {
     };
   }
 
-  // ---------- Durable Persistence via `writeFileDurably` ----------
+  // ---------- Sealed Persistence via `SealedDocument` (`proactive-rules.enc`) ----------
+
+  private applySerializedRules(raw: string): boolean {
+    const parsed = PersistedRulesFileSchema.safeParse(JSON.parse(raw));
+    if (!parsed.success) return false;
+    this.rules = {
+      build_result: { ...parsed.data.rules.build_result },
+      missed_backup: { ...parsed.data.rules.missed_backup },
+      reminder: { ...parsed.data.rules.reminder },
+      post_activity_recap: { ...parsed.data.rules.post_activity_recap },
+    };
+    return true;
+  }
+
+  private serializeRules(): string {
+    return `${JSON.stringify(
+      {
+        version: 1,
+        rules: this.rules,
+      },
+      null,
+      2,
+    )}\n`;
+  }
 
   async load(): Promise<void> {
-    const file = this.options.rulesFilePath;
-    if (!file) return;
+    if (this.encryptedStore || this.isLockedCallback) {
+      this.assertUnlocked();
+    }
+    if (!this.doc) return;
+
+    if (this.encryptedStore) {
+      // 1. Prefer existing sealed `proactive-rules.enc`; fail-closed on tamper/wrong key.
+      let sealedFound = false;
+      try {
+        const sealedBytes = await this.encryptedStore.readEncrypted(PROACTIVE_RULES_SEALED_FILE);
+        sealedFound = true;
+        this.applySerializedRules(sealedBytes.toString("utf8"));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+          throw error;
+        }
+      }
+      if (sealedFound) return;
+
+      // 2. One-time legacy plaintext migration from `proactive-rules.json` -> `proactive-rules.enc` + secure unlink.
+      if (!this.legacyPlainPath) return;
+      let st: Awaited<ReturnType<typeof lstat>>;
+      try {
+        st = await lstat(this.legacyPlainPath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+        throw error;
+      }
+      if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_LEGACY_RULES_BYTES) {
+        return;
+      }
+      try {
+        const raw = (await readFileNoFollow(this.legacyPlainPath)).toString("utf8");
+        const parsed = PersistedRulesFileSchema.safeParse(JSON.parse(raw));
+        if (!parsed.success) return;
+        const canonical = `${JSON.stringify({ version: 1, rules: parsed.data.rules }, null, 2)}\n`;
+        await this.doc.write(canonical);
+        const verified = await this.encryptedStore.readEncrypted(PROACTIVE_RULES_SEALED_FILE);
+        if (!verified.equals(Buffer.from(canonical, "utf8"))) {
+          throw new Error(`Could not verify sealed proactive rules "${PROACTIVE_RULES_SEALED_FILE}".`);
+        }
+        await secureUnlinkLegacyPlainFile(this.legacyPlainPath);
+        this.rules = {
+          build_result: { ...parsed.data.rules.build_result },
+          missed_backup: { ...parsed.data.rules.missed_backup },
+          reminder: { ...parsed.data.rules.reminder },
+          post_activity_recap: { ...parsed.data.rules.post_activity_recap },
+        };
+      } catch (error) {
+        console.warn("[proactive-tuning] could not migrate legacy rules:", error);
+      }
+      return;
+    }
+
     try {
-      const raw = await readFile(file, "utf8");
-      const parsed = PersistedRulesFileSchema.safeParse(JSON.parse(raw));
-      if (!parsed.success) return;
-      this.rules = {
-        build_result: { ...parsed.data.rules.build_result },
-        missed_backup: { ...parsed.data.rules.missed_backup },
-        reminder: { ...parsed.data.rules.reminder },
-        post_activity_recap: { ...parsed.data.rules.post_activity_recap },
-      };
+      const raw = await this.doc.read();
+      if (raw === null) return;
+      this.applySerializedRules(raw);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
         console.warn("[proactive-tuning] could not load rules:", error);
@@ -1028,26 +1204,22 @@ export class ProactiveTuningEngine {
   }
 
   async save(): Promise<void> {
-    const file = this.options.rulesFilePath;
-    if (!file) return;
-    const payload = JSON.stringify(
-      {
-        version: 1,
-        rules: this.rules,
-      },
-      null,
-      2,
-    );
-    this.writeChain = this.writeChain
+    this.assertUnlocked();
+    const doc = this.doc;
+    if (!doc) return;
+    const payload = this.serializeRules();
+    const run = this.writeChain
       .catch(() => undefined)
       .then(async () => {
-        assertDataDirWritable(file);
-        await mkdir(dirname(file), { recursive: true });
-        await writeFileDurably(file, Buffer.from(`${payload}\n`, "utf8"));
-      })
-      .catch((error: unknown) => {
-        console.warn("[proactive-tuning] could not save rules:", error);
+        this.assertUnlocked();
+        await doc.write(payload);
       });
-    return this.writeChain;
+    this.writeChain = run.catch(() => undefined);
+    return run;
+  }
+
+  /** Waits for any queued background persistence writes triggered by `setRule` / `resetRules`. */
+  async flush(): Promise<void> {
+    await this.writeChain;
   }
 }
