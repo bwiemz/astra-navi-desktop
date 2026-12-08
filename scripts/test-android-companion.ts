@@ -249,6 +249,19 @@ class LiveCompanionStation {
     pcOnly?: boolean;
     sensitive?: boolean;
   }[] = [];
+  pendingRecovery: {
+    proposalId: string;
+    missionId: string;
+    stepNumber: number;
+    totalSteps: number;
+    failedStepTitle: string;
+    proposedStepTitle: string;
+    recoveryAttempt: number;
+    maxAttempts: number;
+    pcOnly: boolean;
+    sensitive?: boolean;
+    status: string;
+  } | null = null;
   approvalsAnswered: { id: string; allow: boolean }[] = [];
   freshAuthAt = Date.now();
   staleBiometricRejections = 0;
@@ -503,6 +516,9 @@ class LiveCompanionStation {
         activeMission: this.activeMission,
         pendingApprovalsCount: this.pendingApprovals.length,
         pendingApprovals: authedSession ? this.pendingApprovals : [],
+        pendingRecoveryCount: this.pendingRecovery ? 1 : 0,
+        pendingRecoverySummary: this.pendingRecovery,
+        recoveryProposals: authedSession && this.pendingRecovery ? [this.pendingRecovery] : [],
         dndActive: this.dndActive,
         dndReasons: this.gameActive ? ["game-mode"] : [],
         gameActive: this.gameActive,
@@ -849,7 +865,7 @@ class LiveCompanionStation {
           mood: "happy",
           expression: "happy",
           status: "idle",
-          activeMissionTitle: "Deploy Companion Update",
+          activeMissionTitle: ${JSON.stringify(this.activeMission?.title ?? "Deploy Companion Update")},
           pendingApprovalsCount: 0,
           online: true
         }));
@@ -2115,6 +2131,348 @@ async function main(): Promise<void> {
       await realStation.stop();
     }
 
+    // ------------------------------------------------------------------
+    // 11. Phase 3 Daily-Driver Polish:
+    //     - Android 15 Native PTT Reply Banner + Opt-in DND/Mute TTS Guard +
+    //       Mid-PTT Automatic Fallback to Real SmolLM2-135M + Cached Mission Context +
+    //       Instant "Where were we?" + Automatic Reconnect Sync via PresenceMonitorService
+    //     - Wear OS Low-Bit OLED Ambient / Quick-Glance Mode + Dynamic Tile States
+    //       ("Step 2 (1/2)", "PC-only", "Continue", "Ready", "Offline")
+    // ------------------------------------------------------------------
+    station.activeMission = {
+      id: "mission-p3-polish",
+      title: "Phase 3 Polish Verification",
+      state: "running",
+      doneSteps: 3,
+      totalSteps: 4,
+      wake: "in 2m",
+    };
+    station.pendingApprovals = [];
+    station.pendingRecovery = {
+      proposalId: "rec_p3_step2_live",
+      missionId: "mission-p3-polish",
+      stepNumber: 2,
+      totalSteps: 4,
+      failedStepTitle: "Lint Wear OS tile",
+      proposedStepTitle: "Rebuild signed Wear APK",
+      recoveryAttempt: 1,
+      maxAttempts: 2,
+      pcOnly: false,
+      status: "pending",
+    };
+    station.pendingHandoff = {
+      id: "hoff_p3_polish_001",
+      title: "PC locked — continue polish",
+      summary: "Resume Phase 3 checks on phone",
+      missionId: "mission-p3-polish",
+      missionTitle: "Phase 3 Polish Verification",
+      from: "desktop",
+      to: "mobile",
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 5 * 60_000,
+    };
+    station.dndActive = false;
+    station.gameActive = false;
+    station.freshAuthAt = Date.now();
+
+    await writeSharedPrefs(PHONE_PKG, "station.xml", {
+      address: emuAddr,
+      fingerprint: station.fingerprintHex,
+      alert_enabled: true,
+      alert_token: station.token,
+      session_token: station.session,
+      fresh_auth_at: station.freshAuthAt,
+      notif_forward_enabled: true,
+      presence_enabled: true,
+      presence_home_ssid: "AndroidWifi",
+      presence_debounce_ms: 0,
+      ptt_spoken_reply_enabled: false,
+      allow_capture_for_debug: true,
+    });
+    await adbShell(`rm -f /data/data/${PHONE_PKG}/files/offline_turns.json`);
+
+    // Register AlertPollerService and poll live Station so non-secret Mission Inbox summary caches locally!
+    await adbShell(`am start -n ${PHONE_PKG}/.MainActivity`);
+    await waitFor(async () => {
+      const state = await adbShell(
+        `cmd jobscheduler get-job-state ${PHONE_PKG} 47821 2>&1 || true`,
+      );
+      return /\b(ready|waiting|active)\b/i.test(state) && !/\bunknown\b/i.test(state)
+        ? true
+        : null;
+    }, 10_000, 300);
+    await adbShell(`cmd jobscheduler run -f ${PHONE_PKG} 47821`);
+    const cachedPrefsXml = await waitFor(async () => {
+      const xml = await adbShell(`cat /data/data/${PHONE_PKG}/shared_prefs/station.xml`);
+      return xml.includes("Phase 3 Polish Verification") &&
+        xml.includes("Step 2 (1/2): Rebuild signed Wear APK") &&
+        xml.includes("PC locked — continue polish") &&
+        xml.includes('name="offline_model_ready" value="true"')
+        ? xml
+        : null;
+    }, 12_000);
+    assert.ok(cachedPrefsXml.includes("Phase 3 Polish Verification"));
+
+    // 11a. Online Native PTT: crisp state transitions (Sending... -> Replied), default-OFF TTS, zero reply in logcat
+    await adb(["logcat", "-c"]);
+    await adbShell(
+      `am start -n ${PHONE_PKG}/.MainActivity -a ${PHONE_PKG}.NATIVE_PTT --es ${PHONE_PKG}.PTT_PROMPT "Check station status"`,
+    );
+    await sleep(1000);
+    const tappedOnlinePtt = await tapUiText(/^Send PTT$/i);
+    assert.ok(tappedOnlinePtt, "Expected to tap 'Send PTT' button in Native PTT UI");
+    await waitFor(
+      () => station.pttRequests.find((p) => p.text?.includes("Check station status")) ?? null,
+      10_000,
+    );
+    const pttOnlineUi = await waitFor(async () => {
+      const ui = await dumpUiXml();
+      return ui.includes("Replied") && ui.includes("all systems green") ? ui : null;
+    }, 10_000);
+    assert.ok(pttOnlineUi.includes("Replied"));
+    const onlinePttLogs = await adb(["logcat", "-d", "-s", "AstraPtt:I", "AstraPttSpeech:I"]);
+    assert.ok(onlinePttLogs.includes("PTT state=sending"), "Expected PTT state=sending log");
+    assert.ok(
+      onlinePttLogs.includes("PTT state=replied") && onlinePttLogs.includes("replyLen="),
+      "Expected PTT state=replied with replyLen=",
+    );
+    assert.ok(
+      onlinePttLogs.includes("Spoken PTT reply suppressed optIn=false"),
+      "Expected opt-in default OFF TTS suppression log",
+    );
+    assert.equal(
+      onlinePttLogs.includes("all systems green"),
+      false,
+      "Private PTT reply text MUST NEVER be logged to logcat",
+    );
+
+    // 11b. Mid-PTT Station Unreachable -> Automatic Fallback to Real SmolLM2-135M + OfflineTurnQueue!
+    await station.stop();
+    await adb(["logcat", "-c"]);
+    await adbShell(
+      `am start -n ${PHONE_PKG}/.MainActivity -a ${PHONE_PKG}.NATIVE_PTT --es ${PHONE_PKG}.PTT_PROMPT "What is the capital of Japan?"`,
+    );
+    await sleep(1000);
+    const tappedFallbackPtt = await tapUiText(/^Send PTT$/i);
+    assert.ok(tappedFallbackPtt, "Expected to tap 'Send PTT' for offline PTT fallback");
+
+    const pttFallbackLog = await waitFor(async () => {
+      const logs = await adb(["logcat", "-d", "-s", "AstraPtt:I"]);
+      return (
+        logs
+          .split("\n")
+          .find((l) => l.includes("PTT offline fallback ok=true") && !l.includes("tokens=0")) ??
+        null
+      );
+    }, 90_000, 1000);
+    assert.ok(pttFallbackLog.includes("ok=true"));
+
+    const pttFallbackUi = await waitFor(async () => {
+      const ui = await dumpUiXml();
+      return ui.includes("Station unreachable — switched to Offline Astra") &&
+        ui.includes("Offline Mode Ready (SmolLM2-135M) — 1 turn queued for sync")
+        ? ui
+        : null;
+    }, 10_000);
+    assert.ok(pttFallbackUi.includes("Station unreachable — switched to Offline Astra"));
+    const pttFallbackShot = join(screenshotsDir, "12-android-ptt-offline-fallback.png");
+    await captureScreen(pttFallbackShot);
+    screenshots.androidPttOfflineFallback = pttFallbackShot;
+
+    const pttOfflineQueueRaw = await adbShell(`cat /data/data/${PHONE_PKG}/files/offline_turns.json`);
+    const pttOfflineTurns = JSON.parse(pttOfflineQueueRaw) as Array<{
+      id: string;
+      said: string;
+      reply: string;
+      model: string;
+      synced: boolean;
+    }>;
+    const pttFallbackTurn = pttOfflineTurns[pttOfflineTurns.length - 1];
+    assert.ok(pttFallbackTurn, "Expected PTT fallback turn persisted in offline_turns.json");
+    assert.equal(pttFallbackTurn.said, "What is the capital of Japan?");
+    assert.ok(pttFallbackTurn.reply.length > 3, "Expected non-empty SmolLM2-135M reply");
+    assert.equal(pttFallbackTurn.synced, false);
+
+    // Ensure private SmolLM2-135M reply was NEVER leaked to logcat
+    const pttFallbackFullLogs = await adb(["logcat", "-d", "-s", "AstraPtt:I", "AstraPttSpeech:I"]);
+    const replySnippet = pttFallbackTurn.reply.slice(0, 18);
+    assert.equal(
+      pttFallbackFullLogs.includes(replySnippet),
+      false,
+      "Private offline SmolLM2-135M reply MUST NEVER be logged to logcat",
+    );
+
+    // 11c. Offline Mode Displays Cached Non-Secret Mission Context & Instant "Where were we?"
+    await adbShell(`am start -n ${PHONE_PKG}/.MainActivity -a ${PHONE_PKG}.OFFLINE_CHAT`);
+    const offlineContextUi = await waitFor(async () => {
+      const ui = await dumpUiXml();
+      return ui.includes("Offline Mode Ready (SmolLM2-135M) — 1 turn queued for sync") &&
+        ui.includes("Phase 3 Polish Verification") &&
+        ui.includes("Step 2 (1/2): Rebuild signed Wear APK") &&
+        ui.includes("PC locked — continue polish")
+        ? ui
+        : null;
+    }, 10_000);
+    assert.ok(offlineContextUi.includes("Phase 3 Polish Verification"));
+
+    const tappedWhereWereWe = await tapUiText(/^Where were we\?$/i);
+    assert.ok(tappedWhereWereWe, "Expected to tap instant 'Where were we?' button in Offline Mode");
+    const recapUi = await waitFor(async () => {
+      const ui = await dumpUiXml();
+      return ui.includes("Active objective: Phase 3 Polish Verification") ? ui : null;
+    }, 8_000);
+    assert.ok(recapUi.includes("Active objective: Phase 3 Polish Verification"));
+    const offlineContextShot = join(screenshotsDir, "13-android-offline-mission-context.png");
+    await captureScreen(offlineContextShot);
+    screenshots.androidOfflineMissionContext = offlineContextShot;
+
+    // 11d. Station Back Online -> PresenceMonitorService Automatically Flushes OfflineSyncManager!
+    await station.start(port);
+    await adbShell(
+      `am broadcast -n ${PHONE_PKG}/.PresenceReceiver -a ${PHONE_PKG}.EVALUATE_PRESENCE --ez immediate true`,
+    );
+    const pttSyncedTurn = await waitFor(
+      () => station.syncedTurns.find((t) => t.id === pttFallbackTurn.id) ?? null,
+      12_000,
+    );
+    assert.equal(pttSyncedTurn.said, pttFallbackTurn.said);
+    assert.equal(pttSyncedTurn.reply, pttFallbackTurn.reply);
+    await waitFor(async () => {
+      const xml = await adbShell(`cat /data/data/${PHONE_PKG}/shared_prefs/station.xml`);
+      return xml.includes('name="offline_queued_turn_count" value="0"') ? xml : null;
+    }, 8_000);
+
+    // 11e. Wear OS Low-Bit OLED Ambient Mode + Quick-Glance Pill + Dynamic Tile States
+    await writeSharedPrefs(WATCH_PKG, "watch_station.xml", {
+      address: emuAddr,
+      fingerprint: station.fingerprintHex,
+      token: station.token,
+      session_token: station.session,
+    });
+
+    // State 1: Recovery Step 2 (1/2) in OLED Ambient / Quick-Glance Mode
+    station.pendingHandoff = null;
+    station.pendingApprovals = [];
+    station.pendingRecovery = {
+      proposalId: "rec_wear_p3_step2",
+      missionId: "mission-p3-polish",
+      stepNumber: 2,
+      totalSteps: 4,
+      failedStepTitle: "Lint Wear OS tile",
+      proposedStepTitle: "Rebuild signed Wear APK",
+      recoveryAttempt: 1,
+      maxAttempts: 2,
+      pcOnly: false,
+      status: "pending",
+    };
+    await adbShell(
+      `am start -n ${WATCH_PKG}/.WatchMainActivity -a ${WATCH_PKG}.SET_AMBIENT --ez ${WATCH_PKG}.AMBIENT_MODE true`,
+    );
+    const wearAmbientRecUi = await waitFor(async () => {
+      const ui = await dumpUiXml();
+      return ui.includes("Step 2 (1/2)") && ui.includes("1 pending") && ui.includes("Wake")
+        ? ui
+        : null;
+    }, 10_000);
+    assert.equal(
+      wearAmbientRecUi.includes("Send Text PTT"),
+      false,
+      "Ambient OLED mode must hide interactive PTT clutter",
+    );
+    const wearAmbientShot = join(screenshotsDir, "14-wear-ambient-recovery.png");
+    await captureScreen(wearAmbientShot);
+    screenshots.wearAmbientRecovery = wearAmbientShot;
+    const watchPrefsRec = await adbShell(`cat /data/data/${WATCH_PKG}/shared_prefs/watch_station.xml`);
+    assert.ok(watchPrefsRec.includes('name="tile_subtitle">Step 2 (1/2)</string>'));
+    assert.ok(watchPrefsRec.includes('name="tile_action">recovery</string>'));
+    assert.ok(watchPrefsRec.includes('name="watch_ambient_mode" value="true"'));
+
+    // State 2: PC-only Recovery ("PC-only", Approve strictly hidden!)
+    station.pendingRecovery = {
+      proposalId: "rec_wear_p3_pconly",
+      missionId: "mission-p3-polish",
+      stepNumber: 3,
+      totalSteps: 4,
+      failedStepTitle: "Unlock signing keyring",
+      proposedStepTitle: "Run mission_resume with signing key",
+      recoveryAttempt: 1,
+      maxAttempts: 2,
+      pcOnly: true,
+      sensitive: true,
+      status: "pending",
+    };
+    await adbShell(
+      `am start -n ${WATCH_PKG}/.WatchMainActivity -a ${WATCH_PKG}.SET_AMBIENT --ez ${WATCH_PKG}.AMBIENT_MODE false`,
+    );
+    const wearPcOnlyGlanceUi = await waitFor(async () => {
+      const ui = await dumpUiXml();
+      return ui.includes("PC-only") && ui.includes("Approve on PC only") ? ui : null;
+    }, 10_000);
+    assert.equal(
+      wearPcOnlyGlanceUi.includes('text="Approve"'),
+      false,
+      "Wear OS MUST keep Approve strictly hidden for pcOnly recovery",
+    );
+    const watchPrefsPcOnly = await adbShell(
+      `cat /data/data/${WATCH_PKG}/shared_prefs/watch_station.xml`,
+    );
+    assert.ok(watchPrefsPcOnly.includes('name="tile_subtitle">PC-only</string>'));
+    assert.ok(watchPrefsPcOnly.includes('name="tile_action">pconly</string>'));
+
+    // State 3: Handoff Ready ("Handoff ready" + Tile "Continue")
+    station.pendingRecovery = null;
+    station.pendingHandoff = {
+      id: "hoff_wear_p3_tile",
+      title: "PC locked — wrist handoff",
+      summary: "Resume on wrist",
+      missionId: "mission-p3-polish",
+      missionTitle: "Phase 3 Polish Verification",
+      from: "desktop",
+      to: "mobile",
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 5 * 60_000,
+    };
+    await adbShell(`am start -n ${WATCH_PKG}/.WatchMainActivity`);
+    const wearHandoffGlanceUi = await waitFor(async () => {
+      const ui = await dumpUiXml();
+      return ui.includes("Handoff ready") && ui.includes("Continue on Watch") ? ui : null;
+    }, 10_000);
+    assert.ok(wearHandoffGlanceUi.includes("Handoff ready"));
+    const wearHandoffGlanceShot = join(screenshotsDir, "15-wear-quick-glance-handoff.png");
+    await captureScreen(wearHandoffGlanceShot);
+    screenshots.wearQuickGlanceHandoff = wearHandoffGlanceShot;
+    const watchPrefsHandoff = await adbShell(
+      `cat /data/data/${WATCH_PKG}/shared_prefs/watch_station.xml`,
+    );
+    assert.ok(watchPrefsHandoff.includes('name="tile_label">Continue</string>'));
+    assert.ok(watchPrefsHandoff.includes('name="tile_subtitle">Continue</string>'));
+    assert.ok(watchPrefsHandoff.includes('name="tile_action">handoff</string>'));
+
+    // State 4: Ready ("Ready" + Tile "ptt")
+    station.pendingHandoff = null;
+    station.activeMission = null;
+    await adbShell(`am start -n ${WATCH_PKG}/.WatchMainActivity`);
+    const watchPrefsReady = await waitFor(async () => {
+      const xml = await adbShell(`cat /data/data/${WATCH_PKG}/shared_prefs/watch_station.xml`);
+      return xml.includes('name="tile_subtitle">Ready</string>') &&
+        xml.includes('name="tile_action">ptt</string>')
+        ? xml
+        : null;
+    }, 10_000);
+    assert.ok(watchPrefsReady.includes('name="tile_subtitle">Ready</string>'));
+
+    // State 5: Offline ("Offline" quick-glance state when Station stops)
+    await station.stop();
+    await adbShell(`am start -n ${WATCH_PKG}/.WatchMainActivity`);
+    const watchPrefsOffline = await waitFor(async () => {
+      const xml = await adbShell(`cat /data/data/${WATCH_PKG}/shared_prefs/watch_station.xml`);
+      return xml.includes('name="tile_subtitle">Offline</string>') &&
+        xml.includes('name="glance_status">Offline</string>')
+        ? xml
+        : null;
+    }, 10_000);
+    assert.ok(watchPrefsOffline.includes('name="glance_status">Offline</string>'));
+
     console.log(
       JSON.stringify(
         {
@@ -2157,6 +2515,19 @@ async function main(): Promise<void> {
               memberActStatus: hybridMemberActStatus,
               memberMissionInboxSseFrames: 0,
               wearApprovalWaitingHaptic: hybridWatchHapticLine.trim(),
+            },
+            p3DailyDriverPolishLiveVerified: {
+              androidOnlinePttRepliedAndTtsOptInOff: true,
+              androidZeroPrivateReplyInLogcat: true,
+              androidMidPttOfflineFallbackModel: pttFallbackTurn.model,
+              androidMidPttOfflineFallbackReply: pttFallbackTurn.reply,
+              androidOfflineCachedMissionContextAndInstantRecap: true,
+              androidPresenceReconnectAutoSyncedTurnId: pttSyncedTurn.id,
+              wearAmbientOledRecoveryTile: "Step 2 (1/2)",
+              wearPcOnlyTileAndApproveHidden: "PC-only",
+              wearHandoffTile: "Continue",
+              wearReadyTile: "Ready",
+              wearOfflineGlance: "Offline",
             },
           },
           screenshots,

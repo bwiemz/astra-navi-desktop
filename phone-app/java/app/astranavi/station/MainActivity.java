@@ -130,10 +130,12 @@ public final class MainActivity extends Activity {
     static final String EXTRA_START_VOICE = "app.astranavi.station.START_VOICE";
     static final String ACTION_OPEN_COMPANION_SETTINGS = "app.astranavi.station.COMPANION_SETTINGS";
     static final String ACTION_OPEN_OFFLINE_CHAT = "app.astranavi.station.OFFLINE_CHAT";
+    static final String ACTION_NATIVE_PTT = "app.astranavi.station.NATIVE_PTT";
     static final String ACTION_PIN_STATUS_WIDGET = "app.astranavi.station.PIN_STATUS_WIDGET";
     static final String ACTION_CLAIM_HANDOFF = "app.astranavi.station.CLAIM_HANDOFF";
     static final String ACTION_BIOMETRIC_STEP_UP = "app.astranavi.station.BIOMETRIC_STEP_UP";
     static final String EXTRA_OFFLINE_PROMPT = "app.astranavi.station.OFFLINE_PROMPT";
+    static final String EXTRA_PTT_PROMPT = "app.astranavi.station.PTT_PROMPT";
     static final String EXTRA_HANDOFF_TICKET_ID = "app.astranavi.station.HANDOFF_TICKET_ID";
     static final String EXTRA_HANDOFF_NOTIFY_ID = "app.astranavi.station.HANDOFF_NOTIFY_ID";
     private static final Pattern HANDOFF_TICKET_ID = Pattern.compile("^[A-Za-z0-9_-]{8,96}$");
@@ -203,6 +205,18 @@ public final class MainActivity extends Activity {
     private ConnectivityManager.NetworkCallback presenceNetCallback;
     private PresenceReceiver dynamicBtReceiver;
     private volatile boolean offlineGenerating;
+    private final PttSpeechHelper pttSpeechHelper = new PttSpeechHelper();
+    private volatile boolean pttInFlight;
+    private boolean pttBannerVisible;
+    private String pttBannerStateText = "";
+    private String pttBannerReplyText = "";
+    private AstraFaceRenderer.Expression pttBannerExpr = AstraFaceRenderer.Expression.HAPPY_CALM;
+    private LinearLayout pttOverlayBanner;
+    private TextView pttOverlayStateView;
+    private TextView pttOverlayReplyView;
+    private Button pttOverlaySpeakBtn;
+    private ImageView pttOverlayFaceView;
+    private boolean nativePttRecording;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -293,6 +307,12 @@ public final class MainActivity extends Activity {
             String prompt = intent.getStringExtra(EXTRA_OFFLINE_PROMPT);
             intent.removeExtra(EXTRA_OFFLINE_PROMPT);
             showOfflineChat(prompt);
+            return true;
+        }
+        if (ACTION_NATIVE_PTT.equals(action)) {
+            String prompt = intent.getStringExtra(EXTRA_PTT_PROMPT);
+            intent.removeExtra(EXTRA_PTT_PROMPT);
+            showNativePtt(prompt);
             return true;
         }
         if (ACTION_PIN_STATUS_WIDGET.equals(action)) {
@@ -554,6 +574,7 @@ public final class MainActivity extends Activity {
         stopNsdDiscovery();
         denyPendingWebPermission();
         cancelVoiceNow();
+        pttSpeechHelper.stop();
         endCheck();
         // Returning from the system camera intent for a single scoped borrow must keep the
         // signed-in session alive just long enough to upload that frame; any other exit locks.
@@ -581,6 +602,7 @@ public final class MainActivity extends Activity {
         stopNsdDiscovery();
         denyPendingWebPermission();
         cancelVoiceNow();
+        pttSpeechHelper.shutdown();
         endCheck();
         if (asking != null) asking.dismiss();
         asking = null;
@@ -1125,9 +1147,19 @@ public final class MainActivity extends Activity {
                 root.post(() -> {
                     if (alive() && view == web) {
                         CompanionStateStore.markOffline(MainActivity.this);
+                        CompanionStateStore.refreshOfflineCache(MainActivity.this);
                         AstraStatusWidgetProvider.refreshAll(MainActivity.this);
                         VoiceWidgetProvider.refreshAll(MainActivity.this);
-                        showProblem(R.string.unreachable_title, R.string.unreachable_words, at, true);
+                        if (pendingVoiceStart) {
+                            pendingVoiceStart = false;
+                            showPttBanner(
+                                    AstraFaceRenderer.Expression.OFFLINE,
+                                    getString(R.string.ptt_state_offline_fallback),
+                                    "");
+                            showOfflineChat(null);
+                        } else {
+                            showProblem(R.string.unreachable_title, R.string.unreachable_words, at, true);
+                        }
                     }
                 });
             }
@@ -1135,6 +1167,7 @@ public final class MainActivity extends Activity {
         root.removeAllViews();
         root.addView(web, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        attachPttOverlayIfVisible();
         String code = pendingCode;
         pendingCode = null;
         web.loadUrl(origin + "/" + (code == null ? "" : "#pair=" + code));
@@ -1346,10 +1379,17 @@ public final class MainActivity extends Activity {
         public String getOfflineStatus() {
             if (prefs.getString(KEY_FINGERPRINT, null) == null) return "{}";
             try {
+                CompanionStateStore.OfflineContextSummary summary =
+                        CompanionStateStore.refreshOfflineCache(MainActivity.this);
                 return new JSONObject()
-                        .put("modelReady", OnDeviceLlmEngine.findModelFile(MainActivity.this) != null)
+                        .put("modelReady", summary.modelReady)
+                        .put("modelLabel", summary.modelLabel)
                         .put("modelSummary", OnDeviceLlmEngine.modelStatusSummary(MainActivity.this))
-                        .put("queuedTurns", OfflineTurnQueue.pendingCount(MainActivity.this))
+                        .put("queuedTurns", summary.queuedTurnCount)
+                        .put("queuedTurnCount", summary.queuedTurnCount)
+                        .put("activeObjectiveTitle", summary.activeObjectiveTitle)
+                        .put("pendingRecoveryStep", summary.pendingRecoveryStep)
+                        .put("pendingHandoffTitle", summary.pendingHandoffTitle)
                         .toString();
             } catch (Exception err) {
                 return "{}";
@@ -1388,6 +1428,53 @@ public final class MainActivity extends Activity {
         public void openOfflineMode() {
             root.post(() -> {
                 if (herPage(page, origin)) showOfflineChat(null);
+            });
+        }
+
+        @JavascriptInterface
+        public void openNativePtt() {
+            root.post(() -> {
+                if (herPage(page, origin)) showNativePtt(null);
+            });
+        }
+
+        @JavascriptInterface
+        public boolean isPttSpokenReplyEnabled() {
+            if (prefs.getString(KEY_FINGERPRINT, null) == null) return false;
+            return CompanionStateStore.isPttSpokenReplyEnabled(MainActivity.this);
+        }
+
+        @JavascriptInterface
+        public void setPttSpokenReplyEnabled(final boolean enabled) {
+            root.post(() -> {
+                if (!herPage(page, origin)) return;
+                CompanionStateStore.setPttSpokenReplyEnabled(MainActivity.this, enabled);
+                if (!enabled) pttSpeechHelper.stop();
+                refreshPttOverlaySpeakChip();
+            });
+        }
+
+        @JavascriptInterface
+        public void notifyPttState(final String state) {
+            root.post(() -> {
+                if (!herPage(page, origin)) return;
+                applyPttStateFromBridge(state);
+            });
+        }
+
+        @JavascriptInterface
+        public void notifyPttReply(final String reply, final String mood) {
+            root.post(() -> {
+                if (!herPage(page, origin)) return;
+                handlePttReplyBanner(reply, mood, false);
+            });
+        }
+
+        @JavascriptInterface
+        public void notifyPttStationUnreachable(final String fallbackPrompt) {
+            root.post(() -> {
+                if (!herPage(page, origin)) return;
+                triggerMidPttOfflineFallback(fallbackPrompt);
             });
         }
 
@@ -1511,6 +1598,11 @@ public final class MainActivity extends Activity {
             voiceTargetPage = page;
             voiceActive = true;
             recorder.startRecording();
+            showPttBanner(
+                    AstraFaceRenderer.Expression.FOCUSED_MISSION,
+                    getString(R.string.ptt_state_listening),
+                    "");
+            Log.i("AstraPtt", "PTT state=listening source=webview");
             Thread t =
                     new Thread(
                             () -> {
@@ -1574,6 +1666,11 @@ public final class MainActivity extends Activity {
         }
         byte[] wav = wrapPcm16MonoWav(pcm.toByteArray());
         String b64 = Base64.encodeToString(wav, Base64.NO_WRAP);
+        showPttBanner(
+                AstraFaceRenderer.Expression.FOCUSED_MISSION,
+                getString(R.string.ptt_state_sending),
+                "");
+        Log.i("AstraPtt", "PTT state=sending source=webview audioBytes=" + wav.length);
         tell(page, "window.astraNaviVoiceReady && window.astraNaviVoiceReady(" + JSONObject.quote(b64) + ")");
     }
 
@@ -2786,6 +2883,7 @@ public final class MainActivity extends Activity {
         root.removeAllViews();
         root.addView(whole, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        attachPttOverlayIfVisible();
         return panel;
     }
 
@@ -3000,9 +3098,25 @@ public final class MainActivity extends Activity {
         told.setPadding(0, 0, 0, dp(14));
         sheet.addView(told);
         if (mayRetry && prefs.getString(KEY_FINGERPRINT, null) != null) {
+            CompanionStateStore.OfflineContextSummary summary =
+                    CompanionStateStore.refreshOfflineCache(this);
+            TextView offlineBanner = words(formatOfflineBanner(summary), 13f, true);
+            offlineBanner.setTextColor(getColor(R.color.ink));
+            offlineBanner.setBackground(box(getColor(R.color.sun), 2f));
+            offlineBanner.setPadding(dp(10), dp(8), dp(10), dp(8));
+            LinearLayout.LayoutParams bannerLp =
+                    new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            bannerLp.setMargins(0, 0, 0, dp(10));
+            sheet.addView(offlineBanner, bannerLp);
+
             Button offlineChat = button(R.string.offline_open_button, true);
             offlineChat.setOnClickListener((View v) -> showOfflineChat(null));
             sheet.addView(offlineChat);
+
+            Button pttBtn = button(R.string.ptt_open_button, false);
+            pttBtn.setOnClickListener((View v) -> showNativePtt(null));
+            sheet.addView(pttBtn);
 
             EditText draft = new EditText(this);
             draft.setHint(R.string.outbox_hint);
@@ -3044,11 +3158,15 @@ public final class MainActivity extends Activity {
 
     /**
      * Native Pocket Astra Offline Mode backed by our on-device GGUF small language model
-     * (OnDeviceLlmEngine) and durable OfflineTurnQueue -> POST /api/sync/offline-turns.
+     * (OnDeviceLlmEngine), cached non-secret Mission Inbox continuity summary, and durable
+     * OfflineTurnQueue -> POST /api/sync/offline-turns.
      */
     private void showOfflineChat(final String autoPrompt) {
         screen = () -> showOfflineChat(null);
         LinearLayout panel = sheet();
+
+        final CompanionStateStore.OfflineContextSummary initialSummary =
+                CompanionStateStore.refreshOfflineCache(this);
 
         LinearLayout headerRow = new LinearLayout(this);
         headerRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -3062,20 +3180,33 @@ public final class MainActivity extends Activity {
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
         titleCol.addView(words(getString(R.string.offline_chat_title), 20f, true));
-        final TextView modelInfo =
-                words(
-                        "On-device model: "
-                                + OnDeviceLlmEngine.modelStatusSummary(this)
-                                + " · Pending sync: "
-                                + OfflineTurnQueue.pendingCount(this),
-                        13f,
-                        false);
+        final TextView modelInfo = words(formatOfflineBanner(initialSummary), 13f, true);
         modelInfo.setTextColor(getColor(R.color.soft));
         titleCol.addView(modelInfo);
         headerRow.addView(
                 titleCol,
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         panel.addView(headerRow);
+
+        // Cached non-secret Mission Inbox continuity summary card (instant "Where were we?" offline)
+        LinearLayout missionCard = new LinearLayout(this);
+        missionCard.setOrientation(LinearLayout.VERTICAL);
+        missionCard.setBackground(box(getColor(R.color.page), 2f));
+        missionCard.setPadding(dp(12), dp(10), dp(12), dp(10));
+        LinearLayout.LayoutParams missionCardLp =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        missionCardLp.setMargins(0, dp(4), 0, dp(8));
+
+        TextView missionHeader = words(getString(R.string.offline_mission_context_title), 14f, true);
+        missionHeader.setPadding(0, 0, 0, dp(4));
+        missionCard.addView(missionHeader);
+
+        final TextView missionBody = words(formatMissionContextLines(initialSummary), 13f, false);
+        missionBody.setTextColor(getColor(R.color.soft));
+        missionBody.setPadding(0, 0, 0, dp(6));
+        missionCard.addView(missionBody);
+        panel.addView(missionCard, missionCardLp);
 
         final LinearLayout transcript = new LinearLayout(this);
         transcript.setOrientation(LinearLayout.VERTICAL);
@@ -3091,12 +3222,35 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams inputLp =
                 new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        inputLp.setMargins(0, dp(8), 0, dp(8));
+        inputLp.setMargins(0, dp(4), 0, dp(8));
         panel.addView(input, inputLp);
 
         final TextView statusLine = words("", 13f, true);
         statusLine.setTextColor(getColor(R.color.soft));
         panel.addView(statusLine);
+
+        final Runnable showInstantRecap =
+                () -> {
+                    CompanionStateStore.OfflineContextSummary snap =
+                            CompanionStateStore.refreshOfflineCache(MainActivity.this);
+                    String recap = snap.buildWhereWereWeSummary();
+                    modelInfo.setText(formatOfflineBanner(snap));
+                    missionBody.setText(formatMissionContextLines(snap));
+                    TextView u = words("You: " + getString(R.string.offline_where_were_we_button), 15f, true);
+                    TextView a = words("Astra (cached context): " + recap, 15f, false);
+                    a.setBackground(box(getColor(R.color.sun), 2f));
+                    a.setTextColor(getColor(R.color.ink));
+                    a.setPadding(dp(10), dp(8), dp(10), dp(8));
+                    transcript.addView(a, 0);
+                    transcript.addView(u, 0);
+                    statusLine.setText("Instant local mission recap (offline cache)");
+                    pttSpeechHelper.speakIfAllowed(MainActivity.this, recap);
+                    Log.i("AstraOfflineUi", "Instant offline recap served replyLen=" + recap.length());
+                };
+
+        Button whereBtn = button(R.string.offline_where_were_we_button, false);
+        whereBtn.setOnClickListener((View v) -> showInstantRecap.run());
+        panel.addView(whereBtn);
 
         final Button sendBtn = button(R.string.offline_chat_send, true);
         final Runnable submitOffline =
@@ -3106,6 +3260,10 @@ public final class MainActivity extends Activity {
                             input.getText() == null ? "" : input.getText().toString().trim();
                     if (prompt.isEmpty()) return;
                     input.setText("");
+                    if (isWhereWereWePrompt(prompt)) {
+                        showInstantRecap.run();
+                        return;
+                    }
                     offlineGenerating = true;
                     sendBtn.setEnabled(false);
                     statusLine.setText(R.string.offline_chat_thinking);
@@ -3150,9 +3308,12 @@ public final class MainActivity extends Activity {
                                                     res.reply,
                                                     "offline",
                                                     modelLabel);
+                                            CompanionStateStore.refreshOfflineCache(MainActivity.this);
                                             AstraStatusWidgetProvider.refreshAll(MainActivity.this);
                                             VoiceWidgetProvider.refreshAll(MainActivity.this);
                                         }
+                                        final CompanionStateStore.OfflineContextSummary updatedSummary =
+                                                CompanionStateStore.refreshOfflineCache(MainActivity.this);
                                         Log.i(
                                                 "AstraOfflineUi",
                                                 "Offline turn ok="
@@ -3163,9 +3324,10 @@ public final class MainActivity extends Activity {
                                                         + res.generatedTokens
                                                         + " ms="
                                                         + res.durationMs
+                                                        + " replyLen="
+                                                        + finalReply.length()
                                                         + " queued="
-                                                        + OfflineTurnQueue.pendingCount(
-                                                                MainActivity.this));
+                                                        + updatedSummary.queuedTurnCount);
                                         root.post(
                                                 () -> {
                                                     offlineGenerating = false;
@@ -3181,15 +3343,13 @@ public final class MainActivity extends Activity {
                                                                             + res.durationMs
                                                                             + " ms · Queued for PC sync")
                                                                     : finalReply);
-                                                    modelInfo.setText(
-                                                            "On-device model: "
-                                                                    + OnDeviceLlmEngine
-                                                                            .modelStatusSummary(
-                                                                                    MainActivity
-                                                                                            .this)
-                                                                    + " · Pending sync: "
-                                                                    + OfflineTurnQueue.pendingCount(
-                                                                            MainActivity.this));
+                                                    modelInfo.setText(formatOfflineBanner(updatedSummary));
+                                                    missionBody.setText(
+                                                            formatMissionContextLines(updatedSummary));
+                                                    if (res.ok && !res.reply.isEmpty()) {
+                                                        pttSpeechHelper.speakIfAllowed(
+                                                                MainActivity.this, res.reply);
+                                                    }
                                                 });
                                     },
                                     "astra-offline-chat");
@@ -3212,20 +3372,23 @@ public final class MainActivity extends Activity {
                                     root.post(
                                             () -> {
                                                 if (!alive()) return;
+                                                CompanionStateStore.OfflineContextSummary syncedSummary =
+                                                        CompanionStateStore.refreshOfflineCache(
+                                                                MainActivity.this);
                                                 statusLine.setText(detail);
-                                                modelInfo.setText(
-                                                        "On-device model: "
-                                                                + OnDeviceLlmEngine
-                                                                        .modelStatusSummary(
-                                                                                MainActivity.this)
-                                                                + " · Pending sync: "
-                                                                + remaining);
+                                                modelInfo.setText(formatOfflineBanner(syncedSummary));
+                                                missionBody.setText(
+                                                        formatMissionContextLines(syncedSummary));
                                                 renderOfflineTranscript(transcript);
                                                 AstraStatusWidgetProvider.refreshAll(
                                                         MainActivity.this);
                                             }));
                 });
         panel.addView(syncBtn);
+
+        Button pttBtn = button(R.string.ptt_open_button, false);
+        pttBtn.setOnClickListener((View v) -> showNativePtt(null));
+        panel.addView(pttBtn);
 
         Button settingsBtn = button(R.string.companion_settings_button, false);
         settingsBtn.setOnClickListener((View v) -> showCompanionSettings());
@@ -3239,6 +3402,841 @@ public final class MainActivity extends Activity {
         if (autoPrompt != null && !autoPrompt.trim().isEmpty()) {
             input.setText(autoPrompt.trim());
         }
+    }
+
+    private String formatOfflineBanner(CompanionStateStore.OfflineContextSummary summary) {
+        if (summary == null) {
+            return getString(R.string.offline_mode_no_model_banner, 0);
+        }
+        if (summary.modelReady) {
+            String modelTag = summary.modelLabel.isEmpty() ? "SmolLM2-135M" : summary.modelLabel;
+            if (summary.queuedTurnCount == 1) {
+                return getString(R.string.offline_mode_ready_banner_one, modelTag);
+            }
+            return getString(
+                    R.string.offline_mode_ready_banner, modelTag, summary.queuedTurnCount);
+        }
+        return getString(R.string.offline_mode_no_model_banner, summary.queuedTurnCount);
+    }
+
+    private String formatMissionContextLines(CompanionStateStore.OfflineContextSummary summary) {
+        if (summary == null || !summary.hasMissionContext()) {
+            return getString(R.string.offline_mission_context_empty);
+        }
+        StringBuilder sb = new StringBuilder();
+        if (!summary.activeObjectiveTitle.isEmpty()) {
+            sb.append("Objective: ").append(summary.activeObjectiveTitle);
+        }
+        if (!summary.pendingRecoveryStep.isEmpty()) {
+            if (sb.length() > 0) sb.append("\n");
+            sb.append("Recovery: ").append(summary.pendingRecoveryStep);
+        }
+        if (!summary.pendingHandoffTitle.isEmpty()) {
+            if (sb.length() > 0) sb.append("\n");
+            sb.append("Handoff: ").append(summary.pendingHandoffTitle);
+        }
+        return sb.toString();
+    }
+
+    private static boolean isWhereWereWePrompt(String prompt) {
+        if (prompt == null) return false;
+        String lower = prompt.trim().toLowerCase(Locale.ROOT).replaceAll("[?!.,]+$", "").trim();
+        return "where were we".equals(lower)
+                || "catch me up".equals(lower)
+                || "mission status".equals(lower)
+                || "what were we doing".equals(lower);
+    }
+
+    /**
+     * Native Push-to-Talk panel with crisp reply banner, opt-in spoken reply toggle (default OFF,
+     * honors DND/mute), explicit state transitions (Listening… -> Sending… -> Replied / Station
+     * unreachable — switched to Offline Astra), and automatic SmolLM2-135M fallback + OfflineTurnQueue.
+     */
+    private void showNativePtt(final String prefillPrompt) {
+        screen = () -> showNativePtt(null);
+        LinearLayout panel = sheet();
+
+        final CompanionStateStore.OfflineContextSummary initialSummary =
+                CompanionStateStore.refreshOfflineCache(this);
+
+        LinearLayout headerRow = new LinearLayout(this);
+        headerRow.setOrientation(LinearLayout.HORIZONTAL);
+        headerRow.setGravity(Gravity.CENTER_VERTICAL);
+        final ImageView face = new ImageView(this);
+        face.setImageBitmap(
+                AstraFaceRenderer.render(
+                        CompanionStateStore.read(this).online
+                                ? AstraFaceRenderer.Expression.HAPPY_CALM
+                                : AstraFaceRenderer.Expression.OFFLINE,
+                        180));
+        LinearLayout.LayoutParams faceLp = new LinearLayout.LayoutParams(dp(64), dp(64));
+        faceLp.setMargins(0, 0, dp(12), dp(8));
+        headerRow.addView(face, faceLp);
+
+        LinearLayout titleCol = new LinearLayout(this);
+        titleCol.setOrientation(LinearLayout.VERTICAL);
+        titleCol.addView(words(getString(R.string.ptt_title), 20f, true));
+        final TextView statePill = words(getString(R.string.ptt_state_ready), 14f, true);
+        statePill.setTextColor(getColor(R.color.ink));
+        statePill.setBackground(box(getColor(R.color.sun), 2f));
+        statePill.setPadding(dp(10), dp(6), dp(10), dp(6));
+        titleCol.addView(statePill);
+        headerRow.addView(
+                titleCol,
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        panel.addView(headerRow);
+
+        // Crisp native PTT reply banner card
+        final LinearLayout replyBannerCard = new LinearLayout(this);
+        replyBannerCard.setOrientation(LinearLayout.VERTICAL);
+        replyBannerCard.setBackground(box(getColor(R.color.page), 2f));
+        replyBannerCard.setPadding(dp(12), dp(10), dp(12), dp(10));
+        LinearLayout.LayoutParams replyCardLp =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        replyCardLp.setMargins(0, dp(6), 0, dp(8));
+
+        final TextView replyBannerTitle = words(getString(R.string.ptt_state_ready), 13f, true);
+        replyBannerTitle.setTextColor(getColor(R.color.soft));
+        replyBannerTitle.setPadding(0, 0, 0, dp(4));
+        replyBannerCard.addView(replyBannerTitle);
+
+        final TextView replyBannerBody =
+                words(
+                        pttBannerReplyText.isEmpty()
+                                ? formatOfflineBanner(initialSummary)
+                                : ("Astra: " + pttBannerReplyText),
+                        15f,
+                        false);
+        replyBannerBody.setPadding(0, 0, 0, dp(4));
+        replyBannerCard.addView(replyBannerBody);
+
+        final TextView offlineBannerNote = words(formatOfflineBanner(initialSummary), 12f, false);
+        offlineBannerNote.setTextColor(getColor(R.color.soft));
+        offlineBannerNote.setPadding(0, 0, 0, 0);
+        replyBannerCard.addView(offlineBannerNote);
+        panel.addView(replyBannerCard, replyCardLp);
+
+        // Opt-in spoken reply toggle (default OFF; honors Station DND, system DND, & mute)
+        final CheckBox spokenToggle = new CheckBox(this);
+        spokenToggle.setText(R.string.ptt_spoken_toggle_label);
+        spokenToggle.setTextColor(getColor(R.color.text));
+        spokenToggle.setChecked(CompanionStateStore.isPttSpokenReplyEnabled(this));
+        spokenToggle.setOnCheckedChangeListener(
+                (btn, isChecked) -> {
+                    CompanionStateStore.setPttSpokenReplyEnabled(MainActivity.this, isChecked);
+                    if (!isChecked) pttSpeechHelper.stop();
+                    refreshPttOverlaySpeakChip();
+                });
+        panel.addView(spokenToggle);
+
+        final EditText pttInput = new EditText(this);
+        pttInput.setHint(R.string.ptt_input_hint);
+        pttInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        pttInput.setMinLines(2);
+        pttInput.setTextColor(getColor(R.color.text));
+        pttInput.setHintTextColor(getColor(R.color.soft));
+        pttInput.setBackground(box(getColor(R.color.page), 2f));
+        pttInput.setPadding(dp(12), dp(10), dp(12), dp(10));
+        LinearLayout.LayoutParams pttInLp =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pttInLp.setMargins(0, dp(8), 0, dp(8));
+        panel.addView(pttInput, pttInLp);
+
+        final Button voiceBtn = button(R.string.ptt_hold_voice_button, false);
+        final Button sendPttBtn = button(R.string.ptt_send_button, true);
+
+        voiceBtn.setOnClickListener(
+                (View v) -> {
+                    if (nativePttRecording) {
+                        byte[] wav = stopNativePttVoiceCapture();
+                        voiceBtn.setText(R.string.ptt_hold_voice_button);
+                        if (wav == null) {
+                            statePill.setText(R.string.ptt_state_ready);
+                            replyBannerTitle.setText(R.string.ptt_state_ready);
+                            replyBannerBody.setText("Hold a bit longer while speaking.");
+                            return;
+                        }
+                        executeNativePttAudioAsync(
+                                wav,
+                                face,
+                                statePill,
+                                replyBannerTitle,
+                                replyBannerBody,
+                                offlineBannerNote,
+                                sendPttBtn);
+                    } else {
+                        if (startNativePttVoiceCapture()) {
+                            voiceBtn.setText(R.string.ptt_stop_voice_button);
+                            statePill.setText(R.string.ptt_state_listening);
+                            replyBannerTitle.setText(R.string.ptt_state_listening);
+                            replyBannerBody.setText("Listening to microphone…");
+                            face.setImageBitmap(
+                                    AstraFaceRenderer.render(
+                                            AstraFaceRenderer.Expression.FOCUSED_MISSION, 180));
+                            showPttBanner(
+                                    AstraFaceRenderer.Expression.FOCUSED_MISSION,
+                                    getString(R.string.ptt_state_listening),
+                                    "");
+                            Log.i("AstraPtt", "PTT state=listening source=native");
+                        } else {
+                            replyBannerBody.setText("Allow microphone permission or type below.");
+                        }
+                    }
+                });
+        panel.addView(voiceBtn);
+
+        sendPttBtn.setOnClickListener(
+                (View v) -> {
+                    if (pttInFlight) return;
+                    String prompt =
+                            pttInput.getText() == null ? "" : pttInput.getText().toString().trim();
+                    if (prompt.isEmpty()) return;
+                    pttInput.setText("");
+                    executeNativePttTextAsync(
+                            prompt,
+                            face,
+                            statePill,
+                            replyBannerTitle,
+                            replyBannerBody,
+                            offlineBannerNote,
+                            sendPttBtn);
+                });
+        panel.addView(sendPttBtn);
+
+        Button offlineBtn = button(R.string.offline_open_button, false);
+        offlineBtn.setOnClickListener((View v) -> showOfflineChat(null));
+        panel.addView(offlineBtn);
+
+        Button reconnectBtn = button(R.string.offline_back_station, false);
+        reconnectBtn.setOnClickListener((View v) -> showStation());
+        panel.addView(reconnectBtn);
+
+        // Security: prefill only — never auto-submit prompts from an exported Activity intent.
+        if (prefillPrompt != null && !prefillPrompt.trim().isEmpty()) {
+            pttInput.setText(prefillPrompt.trim());
+        }
+    }
+
+    private boolean startNativePttVoiceCapture() {
+        cancelVoiceNow();
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
+            return false;
+        }
+        int minBuf =
+                AudioRecord.getMinBufferSize(
+                        VOICE_RATE,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT);
+        int bufSize = Math.max(minBuf > 0 ? minBuf * 2 : 6400, 6400);
+        try {
+            AudioFormat format =
+                    new AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(VOICE_RATE)
+                            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                            .build();
+            AudioRecord recorder =
+                    new AudioRecord.Builder()
+                            .setAudioSource(MediaRecorder.AudioSource.MIC)
+                            .setAudioFormat(format)
+                            .setBufferSizeInBytes(bufSize)
+                            .build();
+            if (recorder.getState() != AudioRecord.STATE_INITIALIZED) {
+                recorder.release();
+                return false;
+            }
+            ByteArrayOutputStream pcm = new ByteArrayOutputStream(32_000);
+            voiceRecorder = recorder;
+            voicePcm = pcm;
+            voiceActive = true;
+            nativePttRecording = true;
+            recorder.startRecording();
+            Thread t =
+                    new Thread(
+                            () -> {
+                                byte[] chunk = new byte[2048];
+                                while (voiceActive) {
+                                    int n = recorder.read(chunk, 0, chunk.length);
+                                    if (n > 0) {
+                                        if (pcm.size() + n > MAX_VOICE_PCM_BYTES) break;
+                                        pcm.write(chunk, 0, n);
+                                    } else if (n < 0) {
+                                        break;
+                                    }
+                                }
+                            },
+                            "astranavi-native-ptt-rec");
+            voiceThread = t;
+            t.start();
+            return true;
+        } catch (SecurityException | IllegalStateException | IllegalArgumentException err) {
+            cancelVoiceNow();
+            nativePttRecording = false;
+            return false;
+        }
+    }
+
+    private byte[] stopNativePttVoiceCapture() {
+        nativePttRecording = false;
+        AudioRecord recorder = voiceRecorder;
+        Thread t = voiceThread;
+        ByteArrayOutputStream pcm = voicePcm;
+        voiceActive = false;
+        voiceRecorder = null;
+        voiceThread = null;
+        voicePcm = null;
+        if (recorder != null) {
+            try {
+                if (recorder.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
+                    recorder.stop();
+                }
+            } catch (IllegalStateException ignored) {
+                // already stopped
+            }
+            recorder.release();
+        }
+        if (t != null) {
+            try {
+                t.join(500L);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        if (pcm == null || pcm.size() < 1600) return null;
+        return wrapPcm16MonoWav(pcm.toByteArray());
+    }
+
+    private void executeNativePttTextAsync(
+            final String prompt,
+            final ImageView face,
+            final TextView statePill,
+            final TextView replyTitle,
+            final TextView replyBody,
+            final TextView offlineNote,
+            final Button sendBtn) {
+        pttInFlight = true;
+        sendBtn.setEnabled(false);
+        final String sendingLabel = getString(R.string.ptt_state_sending);
+        statePill.setText(sendingLabel);
+        replyTitle.setText(sendingLabel);
+        replyBody.setText("Sending to PC Station…");
+        face.setImageBitmap(
+                AstraFaceRenderer.render(AstraFaceRenderer.Expression.FOCUSED_MISSION, 180));
+        showPttBanner(AstraFaceRenderer.Expression.FOCUSED_MISSION, sendingLabel, "");
+        Log.i("AstraPtt", "PTT state=sending source=native promptLen=" + prompt.length());
+
+        Thread t =
+                new Thread(
+                        () -> {
+                            String at = prefs.getString(KEY_ADDRESS, null);
+                            String fp = prefs.getString(KEY_FINGERPRINT, null);
+                            String bearer = prefs.getString(KEY_ALERT_TOKEN, null);
+                            String session = prefs.getString(KEY_SESSION_TOKEN, null);
+
+                            boolean stationOk = false;
+                            String stationReply = "";
+                            String stationMood = "happy";
+                            String fallbackReason = "unreachable";
+
+                            if (at != null
+                                    && fp != null
+                                    && bearer != null
+                                    && !bearer.isEmpty()
+                                    && session != null
+                                    && UNLOCK_KEY.matcher(session).matches()) {
+                                HttpsURLConnection conn = null;
+                                try {
+                                    conn = PinnedTls.openPinned(at, fp, "/api/companion/ptt");
+                                    conn.setConnectTimeout(4_000);
+                                    conn.setReadTimeout(8_000);
+                                    conn.setRequestMethod("POST");
+                                    conn.setDoOutput(true);
+                                    conn.setRequestProperty("Authorization", "Bearer " + bearer);
+                                    conn.setRequestProperty("X-Session", session);
+                                    conn.setRequestProperty("Content-Type", "application/json");
+                                    conn.setRequestProperty("Accept", "application/json");
+                                    byte[] payload =
+                                            new JSONObject()
+                                                    .put("text", prompt)
+                                                    .put("waitForReplyMs", 8_000)
+                                                    .toString()
+                                                    .getBytes(StandardCharsets.UTF_8);
+                                    conn.setFixedLengthStreamingMode(payload.length);
+                                    try (OutputStream out = conn.getOutputStream()) {
+                                        out.write(payload);
+                                    }
+                                    int status = conn.getResponseCode();
+                                    if (status >= 200 && status < 300) {
+                                        JSONObject json =
+                                                new JSONObject(readStreamFully(conn.getInputStream()));
+                                        stationReply = json.optString("reply", "").trim();
+                                        stationMood = json.optString("mood", "happy").trim();
+                                        stationOk = true;
+                                    } else {
+                                        fallbackReason = "http-" + status;
+                                    }
+                                } catch (Exception err) {
+                                    fallbackReason = err.getClass().getSimpleName();
+                                } finally {
+                                    if (conn != null) conn.disconnect();
+                                }
+                            } else {
+                                fallbackReason = "unpaired-or-no-session";
+                            }
+
+                            if (stationOk) {
+                                final String reply =
+                                        stationReply.isEmpty() ? "Heard you!" : stationReply;
+                                final String mood = stationMood.isEmpty() ? "happy" : stationMood;
+                                CompanionStateStore.updateMood(MainActivity.this, mood, mood);
+                                AstraStatusWidgetProvider.refreshAll(MainActivity.this);
+                                VoiceWidgetProvider.refreshAll(MainActivity.this);
+                                Log.i(
+                                        "AstraPtt",
+                                        "PTT state=replied source=station replyLen="
+                                                + reply.length());
+                                root.post(
+                                        () -> {
+                                            pttInFlight = false;
+                                            if (!alive()) return;
+                                            sendBtn.setEnabled(true);
+                                            String replied = getString(R.string.ptt_state_replied);
+                                            face.setImageBitmap(
+                                                    AstraFaceRenderer.render(
+                                                            AstraFaceRenderer.Expression.HAPPY_CALM,
+                                                            180));
+                                            statePill.setText(replied);
+                                            replyTitle.setText(replied);
+                                            replyBody.setText("Astra: " + reply);
+                                            showPttBanner(
+                                                    AstraFaceRenderer.Expression.HAPPY_CALM,
+                                                    replied,
+                                                    reply);
+                                            pttSpeechHelper.speakIfAllowed(MainActivity.this, reply);
+                                        });
+                                return;
+                            }
+
+                            // Graceful automatic fallback to local SmolLM2-135M when Station is unreachable
+                            CompanionStateStore.markOffline(MainActivity.this);
+                            CompanionStateStore.refreshOfflineCache(MainActivity.this);
+                            AstraStatusWidgetProvider.refreshAll(MainActivity.this);
+                            VoiceWidgetProvider.refreshAll(MainActivity.this);
+                            final String fallbackLabel =
+                                    getString(R.string.ptt_state_offline_fallback);
+                            Log.i(
+                                    "AstraPtt",
+                                    "PTT state=offline_fallback reason=" + fallbackReason);
+                            root.post(
+                                    () -> {
+                                        if (!alive()) return;
+                                        face.setImageBitmap(
+                                                AstraFaceRenderer.render(
+                                                        AstraFaceRenderer.Expression.OFFLINE, 180));
+                                        statePill.setText(fallbackLabel);
+                                        replyTitle.setText(fallbackLabel);
+                                        replyBody.setText(getString(R.string.offline_chat_thinking));
+                                        showPttBanner(
+                                                AstraFaceRenderer.Expression.OFFLINE,
+                                                fallbackLabel,
+                                                getString(R.string.offline_chat_thinking));
+                                    });
+
+                            OnDeviceLlmEngine.ReplyResult res =
+                                    OnDeviceLlmEngine.generateOfflineReply(
+                                            MainActivity.this,
+                                            prompt,
+                                            64,
+                                            partial ->
+                                                    root.post(
+                                                            () -> {
+                                                                if (alive()) {
+                                                                    replyBody.setText(
+                                                                            "Astra (local): "
+                                                                                    + partial);
+                                                                    showPttBanner(
+                                                                            AstraFaceRenderer
+                                                                                    .Expression
+                                                                                    .OFFLINE,
+                                                                            fallbackLabel,
+                                                                            partial);
+                                                                }
+                                                            }));
+                            String modelLabel = res.ok ? res.modelName : "on-device-unavailable";
+                            String finalReply =
+                                    res.ok && !res.reply.isEmpty()
+                                            ? res.reply
+                                            : ("Error: "
+                                                    + (res.error == null
+                                                            ? "Model unavailable"
+                                                            : res.error));
+                            if (res.ok && !res.reply.isEmpty()) {
+                                OfflineTurnQueue.enqueue(
+                                        MainActivity.this, prompt, res.reply, "offline", modelLabel);
+                                AstraStatusWidgetProvider.refreshAll(MainActivity.this);
+                                VoiceWidgetProvider.refreshAll(MainActivity.this);
+                            }
+                            final CompanionStateStore.OfflineContextSummary updatedSummary =
+                                    CompanionStateStore.refreshOfflineCache(MainActivity.this);
+                            Log.i(
+                                    "AstraPtt",
+                                    "PTT offline fallback ok="
+                                            + res.ok
+                                            + " model="
+                                            + modelLabel
+                                            + " tokens="
+                                            + res.generatedTokens
+                                            + " ms="
+                                            + res.durationMs
+                                            + " replyLen="
+                                            + finalReply.length()
+                                            + " queued="
+                                            + updatedSummary.queuedTurnCount);
+                            root.post(
+                                    () -> {
+                                        pttInFlight = false;
+                                        if (!alive()) return;
+                                        sendBtn.setEnabled(true);
+                                        statePill.setText(fallbackLabel);
+                                        replyTitle.setText(fallbackLabel);
+                                        replyBody.setText(
+                                                "Astra (" + modelLabel + "): " + finalReply);
+                                        offlineNote.setText(formatOfflineBanner(updatedSummary));
+                                        showPttBanner(
+                                                AstraFaceRenderer.Expression.OFFLINE,
+                                                fallbackLabel,
+                                                finalReply);
+                                        if (res.ok && !res.reply.isEmpty()) {
+                                            pttSpeechHelper.speakIfAllowed(
+                                                    MainActivity.this, res.reply);
+                                        }
+                                    });
+                        },
+                        "astra-native-ptt-text");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void executeNativePttAudioAsync(
+            final byte[] wavBytes,
+            final ImageView face,
+            final TextView statePill,
+            final TextView replyTitle,
+            final TextView replyBody,
+            final TextView offlineNote,
+            final Button sendBtn) {
+        pttInFlight = true;
+        sendBtn.setEnabled(false);
+        final String sendingLabel = getString(R.string.ptt_state_sending);
+        statePill.setText(sendingLabel);
+        replyTitle.setText(sendingLabel);
+        replyBody.setText("Sending voice clip to PC Station…");
+        showPttBanner(AstraFaceRenderer.Expression.FOCUSED_MISSION, sendingLabel, "");
+        Log.i("AstraPtt", "PTT state=sending source=native-audio bytes=" + wavBytes.length);
+
+        Thread t =
+                new Thread(
+                        () -> {
+                            String at = prefs.getString(KEY_ADDRESS, null);
+                            String fp = prefs.getString(KEY_FINGERPRINT, null);
+                            String bearer = prefs.getString(KEY_ALERT_TOKEN, null);
+                            String session = prefs.getString(KEY_SESSION_TOKEN, null);
+                            boolean stationOk = false;
+                            String stationReply = "";
+                            String stationMood = "happy";
+                            if (at != null
+                                    && fp != null
+                                    && bearer != null
+                                    && !bearer.isEmpty()
+                                    && session != null
+                                    && UNLOCK_KEY.matcher(session).matches()) {
+                                HttpsURLConnection conn = null;
+                                try {
+                                    conn = PinnedTls.openPinned(at, fp, "/api/companion/ptt");
+                                    conn.setConnectTimeout(4_000);
+                                    conn.setReadTimeout(10_000);
+                                    conn.setRequestMethod("POST");
+                                    conn.setDoOutput(true);
+                                    conn.setRequestProperty("Authorization", "Bearer " + bearer);
+                                    conn.setRequestProperty("X-Session", session);
+                                    conn.setRequestProperty("Content-Type", "application/json");
+                                    conn.setRequestProperty("Accept", "application/json");
+                                    byte[] payload =
+                                            new JSONObject()
+                                                    .put(
+                                                            "audioBase64",
+                                                            Base64.encodeToString(
+                                                                    wavBytes, Base64.NO_WRAP))
+                                                    .put("mimeType", "audio/wav")
+                                                    .put("waitForReplyMs", 8_000)
+                                                    .toString()
+                                                    .getBytes(StandardCharsets.UTF_8);
+                                    conn.setFixedLengthStreamingMode(payload.length);
+                                    try (OutputStream out = conn.getOutputStream()) {
+                                        out.write(payload);
+                                    }
+                                    int status = conn.getResponseCode();
+                                    if (status >= 200 && status < 300) {
+                                        JSONObject json =
+                                                new JSONObject(readStreamFully(conn.getInputStream()));
+                                        stationReply = json.optString("reply", "").trim();
+                                        stationMood = json.optString("mood", "happy").trim();
+                                        stationOk = true;
+                                    }
+                                } catch (Exception ignored) {
+                                    stationOk = false;
+                                } finally {
+                                    if (conn != null) conn.disconnect();
+                                }
+                            }
+
+                            if (stationOk) {
+                                final String reply =
+                                        stationReply.isEmpty() ? "Heard you!" : stationReply;
+                                CompanionStateStore.updateMood(
+                                        MainActivity.this, stationMood, stationMood);
+                                Log.i(
+                                        "AstraPtt",
+                                        "PTT state=replied source=native-audio replyLen="
+                                                + reply.length());
+                                root.post(
+                                        () -> {
+                                            pttInFlight = false;
+                                            if (!alive()) return;
+                                            sendBtn.setEnabled(true);
+                                            String replied = getString(R.string.ptt_state_replied);
+                                            face.setImageBitmap(
+                                                    AstraFaceRenderer.render(
+                                                            AstraFaceRenderer.Expression.HAPPY_CALM,
+                                                            180));
+                                            statePill.setText(replied);
+                                            replyTitle.setText(replied);
+                                            replyBody.setText("Astra: " + reply);
+                                            showPttBanner(
+                                                    AstraFaceRenderer.Expression.HAPPY_CALM,
+                                                    replied,
+                                                    reply);
+                                            pttSpeechHelper.speakIfAllowed(MainActivity.this, reply);
+                                        });
+                            } else {
+                                CompanionStateStore.markOffline(MainActivity.this);
+                                CompanionStateStore.OfflineContextSummary summary =
+                                        CompanionStateStore.refreshOfflineCache(MainActivity.this);
+                                AstraStatusWidgetProvider.refreshAll(MainActivity.this);
+                                VoiceWidgetProvider.refreshAll(MainActivity.this);
+                                Log.i("AstraPtt", "PTT state=offline_fallback source=native-audio");
+                                root.post(
+                                        () -> {
+                                            pttInFlight = false;
+                                            if (!alive()) return;
+                                            sendBtn.setEnabled(true);
+                                            String fallback =
+                                                    getString(R.string.ptt_state_offline_fallback);
+                                            face.setImageBitmap(
+                                                    AstraFaceRenderer.render(
+                                                            AstraFaceRenderer.Expression.OFFLINE,
+                                                            180));
+                                            statePill.setText(fallback);
+                                            replyTitle.setText(fallback);
+                                            replyBody.setText(formatOfflineBanner(summary));
+                                            offlineNote.setText(formatOfflineBanner(summary));
+                                            showPttBanner(
+                                                    AstraFaceRenderer.Expression.OFFLINE,
+                                                    fallback,
+                                                    formatOfflineBanner(summary));
+                                            showOfflineChat(null);
+                                        });
+                            }
+                        },
+                        "astra-native-ptt-audio");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void applyPttStateFromBridge(String rawState) {
+        if (rawState == null) return;
+        String lower = rawState.trim().toLowerCase(Locale.ROOT);
+        if ("listening".equals(lower)) {
+            showPttBanner(
+                    AstraFaceRenderer.Expression.FOCUSED_MISSION,
+                    getString(R.string.ptt_state_listening),
+                    "");
+        } else if ("sending".equals(lower)) {
+            showPttBanner(
+                    AstraFaceRenderer.Expression.FOCUSED_MISSION,
+                    getString(R.string.ptt_state_sending),
+                    "");
+        } else if ("replied".equals(lower)) {
+            showPttBanner(
+                    AstraFaceRenderer.Expression.HAPPY_CALM,
+                    getString(R.string.ptt_state_replied),
+                    pttBannerReplyText);
+        } else if ("offline".equals(lower) || "unreachable".equals(lower)) {
+            showPttBanner(
+                    AstraFaceRenderer.Expression.OFFLINE,
+                    getString(R.string.ptt_state_offline_fallback),
+                    pttBannerReplyText);
+        } else if ("idle".equals(lower) || "dismiss".equals(lower)) {
+            dismissPttBanner();
+        }
+    }
+
+    private void handlePttReplyBanner(String reply, String mood, boolean offline) {
+        String clean = reply == null ? "" : reply.trim();
+        if (clean.isEmpty()) return;
+        AstraFaceRenderer.Expression expr =
+                offline
+                        ? AstraFaceRenderer.Expression.OFFLINE
+                        : AstraFaceRenderer.Expression.HAPPY_CALM;
+        String stateLabel =
+                offline
+                        ? getString(R.string.ptt_state_offline_fallback)
+                        : getString(R.string.ptt_state_replied);
+        showPttBanner(expr, stateLabel, clean);
+        Log.i(
+                "AstraPtt",
+                "PTT banner updated offline="
+                        + offline
+                        + " mood="
+                        + (mood == null ? "happy" : mood)
+                        + " replyLen="
+                        + clean.length());
+        pttSpeechHelper.speakIfAllowed(this, clean);
+    }
+
+    private void triggerMidPttOfflineFallback(String fallbackPrompt) {
+        CompanionStateStore.markOffline(this);
+        CompanionStateStore.refreshOfflineCache(this);
+        AstraStatusWidgetProvider.refreshAll(this);
+        VoiceWidgetProvider.refreshAll(this);
+        String fallbackLabel = getString(R.string.ptt_state_offline_fallback);
+        showPttBanner(AstraFaceRenderer.Expression.OFFLINE, fallbackLabel, "");
+        Log.i("AstraPtt", "PTT state=offline_fallback source=bridge");
+        showOfflineChat(fallbackPrompt);
+    }
+
+    private void showPttBanner(
+            AstraFaceRenderer.Expression expr, String stateText, String replyText) {
+        if (!alive() || root == null) return;
+        pttBannerExpr = expr == null ? AstraFaceRenderer.Expression.HAPPY_CALM : expr;
+        pttBannerStateText = stateText == null ? "" : stateText;
+        pttBannerReplyText = replyText == null ? "" : replyText;
+        pttBannerVisible = true;
+        ensurePttOverlayView();
+        pttOverlayFaceView.setImageBitmap(AstraFaceRenderer.render(pttBannerExpr, 96));
+        pttOverlayStateView.setText(pttBannerStateText);
+        if (pttBannerReplyText.isEmpty()) {
+            pttOverlayReplyView.setVisibility(View.GONE);
+        } else {
+            pttOverlayReplyView.setVisibility(View.VISIBLE);
+            pttOverlayReplyView.setText(pttBannerReplyText);
+        }
+        refreshPttOverlaySpeakChip();
+        attachPttOverlayIfVisible();
+    }
+
+    private void dismissPttBanner() {
+        pttBannerVisible = false;
+        pttSpeechHelper.stop();
+        if (pttOverlayBanner != null && pttOverlayBanner.getParent() instanceof ViewGroup) {
+            ((ViewGroup) pttOverlayBanner.getParent()).removeView(pttOverlayBanner);
+        }
+    }
+
+    private void ensurePttOverlayView() {
+        if (pttOverlayBanner != null) return;
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setFilterTouchesWhenObscured(true);
+        card.setBackground(raised(box(getColor(R.color.card), 2.5f), getColor(R.color.text), dp(4)));
+        card.setPadding(dp(12), dp(10), dp(14), dp(12));
+        card.setElevation(dp(8));
+
+        LinearLayout topRow = new LinearLayout(this);
+        topRow.setOrientation(LinearLayout.HORIZONTAL);
+        topRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        pttOverlayFaceView = new ImageView(this);
+        LinearLayout.LayoutParams fLp = new LinearLayout.LayoutParams(dp(36), dp(36));
+        fLp.setMargins(0, 0, dp(8), 0);
+        topRow.addView(pttOverlayFaceView, fLp);
+
+        pttOverlayStateView = words("", 13f, true);
+        pttOverlayStateView.setPadding(0, 0, dp(8), 0);
+        topRow.addView(
+                pttOverlayStateView,
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        pttOverlaySpeakBtn = new Button(this);
+        pttOverlaySpeakBtn.setAllCaps(false);
+        pttOverlaySpeakBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        pttOverlaySpeakBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        pttOverlaySpeakBtn.setTextColor(getColor(R.color.ink));
+        pttOverlaySpeakBtn.setBackground(box(getColor(R.color.sun), 1.5f));
+        pttOverlaySpeakBtn.setPadding(dp(8), dp(4), dp(8), dp(4));
+        pttOverlaySpeakBtn.setMinHeight(dp(32));
+        pttOverlaySpeakBtn.setMinimumHeight(dp(32));
+        pttOverlaySpeakBtn.setOnClickListener(
+                (View v) -> {
+                    boolean next = !CompanionStateStore.isPttSpokenReplyEnabled(MainActivity.this);
+                    CompanionStateStore.setPttSpokenReplyEnabled(MainActivity.this, next);
+                    if (!next) pttSpeechHelper.stop();
+                    refreshPttOverlaySpeakChip();
+                });
+        LinearLayout.LayoutParams chipLp =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        chipLp.setMargins(0, 0, dp(6), 0);
+        topRow.addView(pttOverlaySpeakBtn, chipLp);
+
+        Button closeBtn = new Button(this);
+        closeBtn.setText(R.string.ptt_dismiss_button);
+        closeBtn.setAllCaps(false);
+        closeBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        closeBtn.setTextColor(getColor(R.color.text));
+        closeBtn.setBackground(box(getColor(R.color.page), 1.5f));
+        closeBtn.setPadding(dp(8), dp(4), dp(8), dp(4));
+        closeBtn.setMinHeight(dp(32));
+        closeBtn.setMinimumHeight(dp(32));
+        closeBtn.setOnClickListener((View v) -> dismissPttBanner());
+        topRow.addView(
+                closeBtn,
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        card.addView(topRow);
+
+        pttOverlayReplyView = words("", 14f, false);
+        pttOverlayReplyView.setPadding(0, dp(6), 0, 0);
+        pttOverlayReplyView.setMaxLines(4);
+        card.addView(pttOverlayReplyView);
+
+        pttOverlayBanner = card;
+    }
+
+    private void refreshPttOverlaySpeakChip() {
+        if (pttOverlaySpeakBtn == null) return;
+        boolean on = CompanionStateStore.isPttSpokenReplyEnabled(this);
+        pttOverlaySpeakBtn.setText(on ? R.string.ptt_spoken_chip_on : R.string.ptt_spoken_chip_off);
+    }
+
+    private void attachPttOverlayIfVisible() {
+        if (!pttBannerVisible || root == null) return;
+        ensurePttOverlayView();
+        if (pttOverlayBanner.getParent() instanceof ViewGroup) {
+            ((ViewGroup) pttOverlayBanner.getParent()).removeView(pttOverlayBanner);
+        }
+        FrameLayout.LayoutParams lp =
+                new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        Gravity.TOP);
+        lp.setMargins(dp(12), dp(10), dp(12), 0);
+        root.addView(pttOverlayBanner, lp);
+        pttOverlayBanner.bringToFront();
     }
 
     private void renderOfflineTranscript(LinearLayout container) {
@@ -3324,12 +4322,20 @@ public final class MainActivity extends Activity {
         btLp.setMargins(0, dp(8), 0, dp(8));
         panel.addView(btInput, btLp);
 
+        // 2b. Push-to-Talk & Spoken Replies (strictly opt-in, OFF by default; honors DND & mute)
+        panel.addView(words(getString(R.string.ptt_section_title), 17f, true));
+        final CheckBox pttSpokenToggle = new CheckBox(this);
+        pttSpokenToggle.setText(R.string.ptt_spoken_toggle_label);
+        pttSpokenToggle.setTextColor(getColor(R.color.text));
+        pttSpokenToggle.setChecked(CompanionStateStore.isPttSpokenReplyEnabled(this));
+        panel.addView(pttSpokenToggle);
+
         final TextView savedStatus =
                 words(
                         "Presence state: "
                                 + prefs.getString(CompanionStateStore.KEY_PRESENCE_STATE, "unknown")
-                                + " · Offline model: "
-                                + OnDeviceLlmEngine.modelStatusSummary(this),
+                                + " · "
+                                + formatOfflineBanner(CompanionStateStore.refreshOfflineCache(this)),
                         13f,
                         false);
         savedStatus.setTextColor(getColor(R.color.soft));
@@ -3350,7 +4356,11 @@ public final class MainActivity extends Activity {
                             ssidInput.getText() == null ? "" : ssidInput.getText().toString(),
                             null,
                             btInput.getText() == null ? "" : btInput.getText().toString());
-                    savedStatus.setText("Saved opt-in senses configuration.");
+                    CompanionStateStore.setPttSpokenReplyEnabled(
+                            this, pttSpokenToggle.isChecked());
+                    if (!pttSpokenToggle.isChecked()) pttSpeechHelper.stop();
+                    refreshPttOverlaySpeakChip();
+                    savedStatus.setText("Saved opt-in senses & PTT configuration.");
                 });
         panel.addView(saveBtn);
 

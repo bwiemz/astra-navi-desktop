@@ -2,6 +2,8 @@ package app.astranavi.station;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import app.astranavi.station.llm.OnDeviceLlmEngine;
+import java.io.File;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -52,6 +54,16 @@ final class CompanionStateStore {
     // Private Mesh metadata ("lan", "tailscale", "wireguard")
     static final String KEY_MESH_TYPE = "mesh_type";
 
+    // Cached non-secret Mission Inbox & Offline AI continuity summary
+    static final String KEY_ACTIVE_OBJECTIVE_TITLE = "offline_active_objective_title";
+    static final String KEY_PENDING_RECOVERY_STEP = "offline_pending_recovery_step";
+    static final String KEY_QUEUED_TURN_COUNT = "offline_queued_turn_count";
+    static final String KEY_MODEL_READY = "offline_model_ready";
+    static final String KEY_MODEL_LABEL = "offline_model_label";
+
+    // Opt-in spoken PTT replies (OFF by default; also honors DND & mute)
+    static final String KEY_PTT_SPOKEN_REPLY_ENABLED = "ptt_spoken_reply_enabled";
+
     // Opt-in senses config keys (OFF by default)
     static final String KEY_NOTIF_FORWARD_ENABLED = "notif_forward_enabled";
     static final String KEY_NOTIF_ALLOWLIST = "notif_allowlist";
@@ -67,6 +79,61 @@ final class CompanionStateStore {
     static final String KEY_PRESENCE_PENDING_SINCE = "presence_pending_since";
 
     static final long DEFAULT_PRESENCE_DEBOUNCE_MS = 15_000L;
+
+    static final class OfflineContextSummary {
+        final String activeObjectiveTitle;
+        final String pendingRecoveryStep;
+        final String pendingHandoffTitle;
+        final int queuedTurnCount;
+        final boolean modelReady;
+        final String modelLabel;
+
+        OfflineContextSummary(
+                String activeObjectiveTitle,
+                String pendingRecoveryStep,
+                String pendingHandoffTitle,
+                int queuedTurnCount,
+                boolean modelReady,
+                String modelLabel) {
+            this.activeObjectiveTitle = activeObjectiveTitle;
+            this.pendingRecoveryStep = pendingRecoveryStep;
+            this.pendingHandoffTitle = pendingHandoffTitle;
+            this.queuedTurnCount = queuedTurnCount;
+            this.modelReady = modelReady;
+            this.modelLabel = modelLabel;
+        }
+
+        boolean hasMissionContext() {
+            return !activeObjectiveTitle.isEmpty()
+                    || !pendingRecoveryStep.isEmpty()
+                    || !pendingHandoffTitle.isEmpty();
+        }
+
+        String buildWhereWereWeSummary() {
+            StringBuilder sb = new StringBuilder();
+            if (!activeObjectiveTitle.isEmpty()) {
+                sb.append("Active objective: ").append(activeObjectiveTitle).append(".");
+            }
+            if (!pendingRecoveryStep.isEmpty()) {
+                if (sb.length() > 0) sb.append(" ");
+                sb.append("Pending recovery: ").append(pendingRecoveryStep).append(".");
+            }
+            if (!pendingHandoffTitle.isEmpty()) {
+                if (sb.length() > 0) sb.append(" ");
+                sb.append("Pending handoff: ").append(pendingHandoffTitle).append(".");
+            }
+            if (sb.length() == 0) {
+                sb.append("No active mission cached from PC yet.");
+            }
+            if (queuedTurnCount > 0) {
+                sb.append(" ")
+                        .append(queuedTurnCount)
+                        .append(queuedTurnCount == 1 ? " offline turn" : " offline turns")
+                        .append(" queued for sync.");
+            }
+            return sb.toString();
+        }
+    }
 
     static final class Snapshot {
         final String mood;
@@ -167,7 +234,11 @@ final class CompanionStateStore {
         if (state.has("activeMission")) {
             JSONObject mission = state.optJSONObject("activeMission");
             if (mission != null) {
-                ed.putString(KEY_MISSION_TITLE, clip(mission.optString("title", ""), 80));
+                String mTitle = clip(mission.optString("title", ""), 80);
+                ed.putString(KEY_MISSION_TITLE, mTitle);
+                if (!mTitle.isEmpty()) {
+                    ed.putString(KEY_ACTIVE_OBJECTIVE_TITLE, mTitle);
+                }
                 int done = mission.optInt("doneSteps", -1);
                 int total = mission.optInt("totalSteps", -1);
                 ed.putString(
@@ -177,7 +248,19 @@ final class CompanionStateStore {
                 ed.putString(KEY_MISSION_TITLE, "").putString(KEY_MISSION_PROGRESS, "");
             }
         } else if (state.has("activeMissionTitle")) {
-            ed.putString(KEY_MISSION_TITLE, clip(state.optString("activeMissionTitle", ""), 80));
+            String mTitle = clip(state.optString("activeMissionTitle", ""), 80);
+            ed.putString(KEY_MISSION_TITLE, mTitle);
+            if (!mTitle.isEmpty()) {
+                ed.putString(KEY_ACTIVE_OBJECTIVE_TITLE, mTitle);
+            }
+        }
+        if (state.has("activeObjectiveTitle")) {
+            ed.putString(
+                    KEY_ACTIVE_OBJECTIVE_TITLE, clip(state.optString("activeObjectiveTitle", ""), 100));
+        }
+        if (state.has("pendingHandoffTitle")) {
+            ed.putString(
+                    KEY_PENDING_HANDOFF_TITLE, clip(state.optString("pendingHandoffTitle", ""), 100));
         }
 
         if (state.has("pendingApprovalsCount")) {
@@ -254,17 +337,27 @@ final class CompanionStateStore {
                 boolean pcOnly =
                         firstRecovery.optBoolean("pcOnly", false)
                                 || firstRecovery.optBoolean("sensitive", false);
+                String failedTitle = clip(firstRecovery.optString("failedStepTitle", ""), 120);
+                String proposedTitle = clip(firstRecovery.optString("proposedStepTitle", ""), 120);
+                String stepDetail = !proposedTitle.isEmpty() ? proposedTitle : failedTitle;
+                String recoveryStepLabel =
+                        "Step "
+                                + stepNum
+                                + " ("
+                                + attempt
+                                + "/"
+                                + maxAttempts
+                                + ")"
+                                + (stepDetail.isEmpty() ? "" : (": " + stepDetail))
+                                + (pcOnly ? " · PC-only" : "");
                 ed.putString(
                                 KEY_RECOVERY_PROPOSAL_ID,
                                 clip(firstRecovery.optString("proposalId", ""), 80))
                         .putInt(KEY_RECOVERY_STEP_NUMBER, stepNum)
                         .putInt(KEY_RECOVERY_TOTAL_STEPS, totalSteps)
-                        .putString(
-                                KEY_RECOVERY_FAILED_TITLE,
-                                clip(firstRecovery.optString("failedStepTitle", ""), 120))
-                        .putString(
-                                KEY_RECOVERY_PROPOSED_TITLE,
-                                clip(firstRecovery.optString("proposedStepTitle", ""), 120))
+                        .putString(KEY_RECOVERY_FAILED_TITLE, failedTitle)
+                        .putString(KEY_RECOVERY_PROPOSED_TITLE, proposedTitle)
+                        .putString(KEY_PENDING_RECOVERY_STEP, clip(recoveryStepLabel, 140))
                         .putInt(KEY_RECOVERY_ATTEMPT, attempt)
                         .putInt(KEY_RECOVERY_MAX_ATTEMPTS, maxAttempts)
                         .putBoolean(KEY_RECOVERY_PC_ONLY, pcOnly);
@@ -274,6 +367,7 @@ final class CompanionStateStore {
                         .putInt(KEY_RECOVERY_TOTAL_STEPS, 0)
                         .putString(KEY_RECOVERY_FAILED_TITLE, "")
                         .putString(KEY_RECOVERY_PROPOSED_TITLE, "")
+                        .putString(KEY_PENDING_RECOVERY_STEP, "")
                         .putInt(KEY_RECOVERY_ATTEMPT, 0)
                         .putInt(KEY_RECOVERY_MAX_ATTEMPTS, 2)
                         .putBoolean(KEY_RECOVERY_PC_ONLY, false);
@@ -348,6 +442,7 @@ final class CompanionStateStore {
                     .putInt(KEY_RECOVERY_TOTAL_STEPS, 0)
                     .putString(KEY_RECOVERY_FAILED_TITLE, "")
                     .putString(KEY_RECOVERY_PROPOSED_TITLE, "")
+                    .putString(KEY_PENDING_RECOVERY_STEP, "")
                     .putInt(KEY_RECOVERY_ATTEMPT, 0)
                     .putBoolean(KEY_RECOVERY_PC_ONLY, false);
         }
@@ -362,15 +457,23 @@ final class CompanionStateStore {
                 && p.getString(KEY_RECOVERY_PROPOSAL_ID, "").isEmpty()) {
             ed.putString(KEY_RECOVERY_PROPOSAL_ID, clip(proposalId, 80));
         }
+        String step = nonNull(p.getString(KEY_PENDING_RECOVERY_STEP, ""), "");
+        if (!step.isEmpty() && !step.contains("PC-only")) {
+            ed.putString(KEY_PENDING_RECOVERY_STEP, clip(step + " · PC-only", 140));
+        }
         ed.putLong(KEY_UPDATED_AT, System.currentTimeMillis()).apply();
     }
 
     static void updatePendingHandoff(
             Context context, String ticketId, String title, String missionTitle, long expiresAtMs) {
+        String effectiveTitle =
+                (title != null && !title.trim().isEmpty())
+                        ? title
+                        : (missionTitle == null ? "" : missionTitle);
         prefs(context)
                 .edit()
                 .putString(KEY_PENDING_HANDOFF_ID, clip(ticketId, 96))
-                .putString(KEY_PENDING_HANDOFF_TITLE, clip(title, 100))
+                .putString(KEY_PENDING_HANDOFF_TITLE, clip(effectiveTitle, 100))
                 .putString(KEY_PENDING_HANDOFF_MISSION, clip(missionTitle, 80))
                 .putLong(KEY_PENDING_HANDOFF_EXPIRES_AT, Math.max(0L, expiresAtMs))
                 .apply();
@@ -384,6 +487,81 @@ final class CompanionStateStore {
                 .remove(KEY_PENDING_HANDOFF_MISSION)
                 .remove(KEY_PENDING_HANDOFF_EXPIRES_AT)
                 .apply();
+    }
+
+    static boolean isPttSpokenReplyEnabled(Context context) {
+        return prefs(context).getBoolean(KEY_PTT_SPOKEN_REPLY_ENABLED, false);
+    }
+
+    static void setPttSpokenReplyEnabled(Context context, boolean enabled) {
+        prefs(context).edit().putBoolean(KEY_PTT_SPOKEN_REPLY_ENABLED, enabled).apply();
+    }
+
+    static void updateQueuedTurnCount(Context context, int queuedCount) {
+        prefs(context).edit().putInt(KEY_QUEUED_TURN_COUNT, Math.max(0, queuedCount)).apply();
+    }
+
+    static OfflineContextSummary refreshOfflineCache(Context context) {
+        int queued = OfflineTurnQueue.pendingCount(context);
+        File modelFile = OnDeviceLlmEngine.findModelFile(context);
+        boolean ready = modelFile != null;
+        String label = formatShortModelLabel(modelFile);
+        prefs(context)
+                .edit()
+                .putInt(KEY_QUEUED_TURN_COUNT, Math.max(0, queued))
+                .putBoolean(KEY_MODEL_READY, ready)
+                .putString(KEY_MODEL_LABEL, label)
+                .apply();
+        return readOfflineContextSummary(context);
+    }
+
+    static OfflineContextSummary readOfflineContextSummary(Context context) {
+        SharedPreferences p = prefs(context);
+        String objective = nonNull(p.getString(KEY_ACTIVE_OBJECTIVE_TITLE, ""), "");
+        if (objective.isEmpty()) {
+            objective = nonNull(p.getString(KEY_MISSION_TITLE, ""), "");
+        }
+        String recoveryStep = nonNull(p.getString(KEY_PENDING_RECOVERY_STEP, ""), "");
+        if (recoveryStep.isEmpty() && p.getInt(KEY_RECOVERY_COUNT, 0) > 0) {
+            int stepNum = Math.max(1, p.getInt(KEY_RECOVERY_STEP_NUMBER, 1));
+            int attempt = Math.max(1, p.getInt(KEY_RECOVERY_ATTEMPT, 1));
+            int max = Math.max(1, p.getInt(KEY_RECOVERY_MAX_ATTEMPTS, 2));
+            String proposed = nonNull(p.getString(KEY_RECOVERY_PROPOSED_TITLE, ""), "");
+            String failed = nonNull(p.getString(KEY_RECOVERY_FAILED_TITLE, ""), "");
+            String detail = !proposed.isEmpty() ? proposed : failed;
+            recoveryStep =
+                    "Step "
+                            + stepNum
+                            + " ("
+                            + attempt
+                            + "/"
+                            + max
+                            + ")"
+                            + (detail.isEmpty() ? "" : (": " + detail))
+                            + (p.getBoolean(KEY_RECOVERY_PC_ONLY, false) ? " · PC-only" : "");
+        }
+        String handoffTitle = nonNull(p.getString(KEY_PENDING_HANDOFF_TITLE, ""), "");
+        if (handoffTitle.isEmpty()) {
+            handoffTitle = nonNull(p.getString(KEY_PENDING_HANDOFF_MISSION, ""), "");
+        }
+        int queued = Math.max(0, p.getInt(KEY_QUEUED_TURN_COUNT, OfflineTurnQueue.pendingCount(context)));
+        boolean ready = p.getBoolean(KEY_MODEL_READY, false);
+        String label = nonNull(p.getString(KEY_MODEL_LABEL, ""), "");
+        if (label.isEmpty() && ready) label = "SmolLM2-135M";
+        return new OfflineContextSummary(
+                objective, recoveryStep, handoffTitle, queued, ready, label);
+    }
+
+    static String formatShortModelLabel(File modelFile) {
+        if (modelFile == null) return "";
+        String name = modelFile.getName();
+        if (name.contains("SmolLM2-135M")) return "SmolLM2-135M";
+        int idx = name.indexOf("-Instruct");
+        if (idx > 0) return name.substring(0, idx);
+        if (name.endsWith(".gguf") && name.length() > 5) {
+            return name.substring(0, name.length() - 5);
+        }
+        return clip(name, 40);
     }
 
     static boolean isNotifForwardEnabled(Context context) {

@@ -238,4 +238,86 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     expect(pinned).toContain('conn.setRequestProperty("Connection", "close")');
     expect(watchPinned).toContain('conn.setRequestProperty("Connection", "close")');
   });
+
+  it("enforces Phase 3 Android 15 PTT banner, opt-in DND/mute-aware TTS, SmolLM2-135M fallback, and cached offline context", async () => {
+    const store = await readFile(join(PHONE_JAVA, "CompanionStateStore.java"), "utf8");
+    expect(store).toContain("getBoolean(KEY_PTT_SPOKEN_REPLY_ENABLED, false)");
+    expect(store).toContain("KEY_ACTIVE_OBJECTIVE_TITLE");
+    expect(store).toContain("KEY_PENDING_RECOVERY_STEP");
+    expect(store).toContain("KEY_QUEUED_TURN_COUNT");
+    expect(store).toContain("KEY_MODEL_READY");
+    expect(store).toContain("OfflineContextSummary");
+    expect(store).toContain("buildWhereWereWeSummary");
+
+    const speech = await readFile(join(PHONE_JAVA, "PttSpeechHelper.java"), "utf8");
+    expect(speech).toContain("isPttSpokenReplyEnabled");
+    expect(speech).toContain("getCurrentInterruptionFilter");
+    expect(speech).toContain("RINGER_MODE_NORMAL");
+    expect(speech).toContain("isStreamMute");
+    expect(speech).toContain("getStreamVolume");
+    expect(speech).toContain("replyLen=");
+    expect(speech).not.toMatch(/\+\s*utterance(?!\.length\(\))/);
+    expect(speech).not.toMatch(/\+\s*clean(?!\.length\(\))/);
+
+    const main = await readFile(join(PHONE_JAVA, "MainActivity.java"), "utf8");
+    expect(main).toContain("ACTION_NATIVE_PTT");
+    expect(main).toContain("EXTRA_PTT_PROMPT");
+    expect(main).toContain("R.string.ptt_state_listening");
+    expect(main).toContain("R.string.ptt_state_sending");
+    expect(main).toContain("R.string.ptt_state_replied");
+    expect(main).toContain("R.string.ptt_state_offline_fallback");
+    expect(main).toContain("OnDeviceLlmEngine.generateOfflineReply");
+    expect(main).toContain("OfflineTurnQueue.enqueue");
+    expect(main).toContain("R.string.offline_where_were_we_button");
+    expect(main).toContain("R.string.offline_mode_ready_banner");
+    expect(main).not.toContain("root.post(submitOffline)");
+    expect(main).not.toMatch(
+      /Log\.[a-z]\([^;]*\+\s*(?:reply|finalReply|stationReply|res\.reply)(?!\.length\(\))/,
+    );
+
+    const presence = await readFile(join(PHONE_JAVA, "PresenceMonitorService.java"), "utf8");
+    expect(presence).toContain("OfflineSyncManager.syncNowBlocking");
+    expect(presence).toContain("CompanionStateStore.refreshOfflineCache");
+
+    const poller = await readFile(join(PHONE_JAVA, "AlertPollerService.java"), "utf8");
+    expect(poller).toContain("OfflineSyncManager.syncNowBlocking");
+    expect(poller).toContain("CompanionStateStore.refreshOfflineCache");
+  });
+
+  it("enforces Phase 3 Wear OS OLED ambient mode, quick-glance pill, dynamic tiles, and pcOnly Approve hiding", async () => {
+    const face = await readFile(join(WEAR_JAVA, "WatchFaceRenderer.java"), "utf8");
+    expect(face).toContain("render(Expression expr, int sizePx, boolean ambientMode)");
+    expect(face).toContain("renderAmbient");
+    expect(face).toContain("renderQuickGlanceIcon");
+    expect(face).toContain("Color.BLACK");
+
+    const watchStore = await readFile(join(WEAR_JAVA, "WatchStateStore.java"), "utf8");
+    expect(watchStore).toContain("computeGlance");
+    expect(watchStore).toContain('"PC-only"');
+    expect(watchStore).toContain('"Handoff ready"');
+    expect(watchStore).toContain('"Offline"');
+    expect(watchStore).toContain('"Continue"');
+    expect(watchStore).toContain('"Ready"');
+
+    const watchMain = await readFile(join(WEAR_JAVA, "WatchMainActivity.java"), "utf8");
+    expect(watchMain).toContain("public void setAmbientMode(boolean ambient)");
+    expect(watchMain).toContain("quickGlancePill");
+    expect(watchMain).toContain("EXTRA_TILE_ACTION");
+    expect(watchMain).toContain("recoveryApproveBtn.setVisibility(View.GONE)");
+    expect(watchMain).toContain("approveBtn.setVisibility(View.GONE)");
+    expect(watchMain).not.toContain("+ res.reply");
+
+    const watchTile = await readFile(join(WEAR_JAVA, "AstraWatchTileService.java"), "utf8");
+    expect(watchTile).toContain("WatchStateStore.saveGlance");
+    expect(watchTile).toContain('"quickGlanceStatus"');
+    expect(watchTile).toContain('"primaryAction"');
+    expect(watchTile).toContain("if (!recoveryPcOnly)");
+
+    const quickTile = await readFile(join(WEAR_JAVA, "WatchQuickTileService.java"), "utf8");
+    expect(quickTile).toContain("WatchStateStore.readCachedGlance");
+    expect(quickTile).toContain("tile.setLabel(glance.tileLabel)");
+    expect(quickTile).toContain("tile.setSubtitle(glance.tileSubtitle)");
+    expect(quickTile).toContain("tile.setIcon(");
+    expect(quickTile).toContain("buildLaunchIntent");
+  });
 });
