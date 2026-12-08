@@ -142,13 +142,13 @@ const LEGACY_EXCLUSIONS_FILE = "exclusions.json";
  * and what each mission step printed (`mission-artifact.<mission>.<file>.enc`). Without them a
  * restored profile would have lost its reply records, and its missions' outputs would not open.
  */
-const PROFILE_STATE_NAME_PATTERNS: readonly RegExp[] = [
+export const PROFILE_STATE_NAME_PATTERNS: readonly RegExp[] = [
   /^(?:traces|training-pairs|training-sft)(?:-\d{10})?\.enc$/,
   /^mission-artifact\.[A-Za-z0-9._-]{1,200}\.enc$/,
   WASM_PLUGIN_KV_FILE_PATTERN,
 ];
 /** True for a name `PROFILE_STATE_NAME_PATTERNS` takes. */
-function isPatternStateFile(name: string): boolean {
+export function isPatternStateFile(name: string): boolean {
   return PROFILE_STATE_NAME_PATTERNS.some((pattern) => pattern.test(name));
 }
 /**

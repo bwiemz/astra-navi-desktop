@@ -730,7 +730,7 @@ export interface Expected {
 const ASIDE = String.raw`(?:quarantined-locked\/q-[0-9a-f]{16}\/)?`;
 
 /** Her files sealed whole under her data key, each under its own name: `<name>.enc`. */
-const SEALED_FILES: readonly (readonly [string, string])[] = [
+export const SEALED_FILES: readonly (readonly [string, string])[] = [
   ["config", "her settings"],
   ["exclusions", "what the user told her never to look at or keep"],
   ["memory", "her notes, kept beside her.db"],
@@ -786,7 +786,7 @@ const SEALED_FILES: readonly (readonly [string, string])[] = [
   ],
 ];
 
-const SEALED_NAME_PATTERNS: readonly (readonly [string, string])[] = [
+export const SEALED_NAME_PATTERNS: readonly (readonly [string, string])[] = [
   [String.raw`workflow-[0-9a-f]{16}`, "a recorded workflow, named by a keyed digest"],
   [String.raw`fleet-[0-9a-f]{16}`, "a machine's keys, named by a keyed digest"],
   [
@@ -810,7 +810,7 @@ const SEALED_NAME_PATTERNS: readonly (readonly [string, string])[] = [
 const escapeName = (name: string): string => name.replace(/[.]/g, "\\.");
 
 /** A sealed file's own name (no folder), as the closed list allows it. */
-const SEALED_NAME = new RegExp(
+export const SEALED_NAME = new RegExp(
   `^(?:${[
     ...SEALED_FILES.map(([name]) => escapeName(name)),
     ...SEALED_NAME_PATTERNS.map(([pattern]) => pattern),

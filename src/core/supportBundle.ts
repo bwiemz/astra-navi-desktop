@@ -86,7 +86,7 @@ export interface RedactedSupportBundle {
   redactionsApplied: number;
 }
 
-const FORBIDDEN_BUNDLE_FIELDS = [
+export const FORBIDDEN_BUNDLE_FIELDS = [
   "conversations",
   "conversationHistory",
   "pastExchanges",
@@ -121,6 +121,13 @@ const FORBIDDEN_BUNDLE_FIELDS = [
   "keyPem",
   "privateKeyPem",
   "publicKeyPem",
+  "clientKeyPem",
+  "clientCertPem",
+  "caCertPem",
+  "caPem",
+  "certPem",
+  "pinnedCertSha256",
+  "tlsCertSha256",
   "communityPublisherKeys",
   // Per-plugin connection settings can hold service URLs and tokens (e.g. Home Assistant).
   "pluginConnections",
@@ -139,16 +146,24 @@ const FORBIDDEN_BUNDLE_FIELDS = [
   "open_loops",
   "scrapbook",
   "sharedScrapbook",
+  // Passive episodes & episodic graph / context pulse (strictly local-only).
+  "passiveEpisodes",
+  "passive_episodes",
+  "episodes",
+  "episodicGraph",
+  "contextPulse",
   // S-6b Manual Static Cloud Profile Card (sealed at rest, never exported in diagnostics).
   "cloudProfileCard",
   "cloud_profile_card",
   "staticBio",
   "tonePreferences",
   "displayPreferences",
-  // T-3 WASM KV/WS tokens, O-1 IDE bridge tokens, T-6 publisher keys, R-5 Tailscale identifiers.
+  // T-3 WASM KV/WS tokens, O-1 IDE bridge tokens, T-6b publisher keys & dev pins, R-5 Tailscale/mesh identifiers.
   "wasmKv",
   "wasmPluginKv",
   "wasmWsToken",
+  "wasmWsTokens",
+  "wasmKvSecrets",
   "pluginKv",
   "ideBridge",
   "ideBridgeToken",
@@ -157,9 +172,44 @@ const FORBIDDEN_BUNDLE_FIELDS = [
   "publisherKeys",
   "trustedPublicKeysPem",
   "trustedPublisherKeys",
+  "devUnsignedPins",
   "tailscaleHostname",
   "tailscaleIp",
+  "tailscaleIps",
+  "magicDnsHost",
   "tailnet",
+  "pairingToken",
+  "meshDeepLink",
+  // T-4b MCP Directory secrets, pins, lockfile, and approval nonces.
+  "mcpLockfile",
+  "mcp_lockfile",
+  "mcpToolsLock",
+  "mcpPins",
+  "mcp_pins",
+  "mcpDirectorySecrets",
+  "approvalNonce",
+  "canonicalSha256",
+  "toolHashesSha256",
+  // Mission Inbox, hybrid recovery proposals, and mission step artifacts.
+  "missionInbox",
+  "mission_inbox",
+  "recoveryProposals",
+  "pendingRecovery",
+  "missionArtifacts",
+  // R-7 Managed Llama Server, V-4b LAN/Expressive GPU TTS, vision/CDP endpoints.
+  "managedLlamaServer",
+  "managed_llama_server",
+  "llamaServerToken",
+  "llamaServerUrl",
+  "expressiveGpuTts",
+  "lanTts",
+  "lanTtsUrl",
+  "lanTtsToken",
+  "lanTtsHost",
+  "ttsToken",
+  "ttsAuthToken",
+  "visionEndpoint",
+  "userCdpUrl",
 ] as const;
 
 const COMMON_NON_SECRET_LITERALS = new Set([
@@ -248,20 +298,61 @@ const CREDENTIAL_MCP_ENV_KEY_RE =
 /** Secret-shaped value prefixes for unlisted env keys. */
 const SECRET_VALUE_PREFIX_RE = /^(?:sk-|ghp_|gho_|github_pat_|xox[baprs]-|AIza|AKIA|Bearer\s|Basic\s)/i;
 
+/** CLI flag names in MCP server `args` that carry credentials. */
+const SECRET_CLI_FLAG_RE =
+  /^--?(?:[a-z0-9_-]*[_-])?(?:token|secret|password|passwd|pwd|api[-_]?key|auth|bearer|credential|key|pin)$/i;
+
 /**
- * Separates MCP server headers and environment variables into `credentials` (headers, tokens,
- * passwords, PINs) and `identifiers` (HOST, HOSTNAME, *_HOST, *_USER, *_URL), while skipping
- * benign numeric/config env keys (`*_PORT`, `*TIMEOUT*`, `*_MS`, `MAX_*`, `*LIMIT*`, `REGION`)
- * and never treating short unlisted config values like `REGION=us` as unrestricted credentials.
+ * Separates MCP server headers, CLI args, and environment variables into `credentials`
+ * (headers, tokens, passwords, PINs) and `identifiers` (HOST, HOSTNAME, *_HOST, *_USER, *_URL),
+ * while skipping benign numeric/config env keys (`*_PORT`, `*TIMEOUT*`, `*_MS`, `MAX_*`,
+ * `*LIMIT*`, `REGION`) and never treating short unlisted config values like `REGION=us` as
+ * unrestricted credentials.
  */
 export function collectMcpRedactionLists(
-  servers: readonly { headers?: Record<string, string>; env?: Record<string, string> }[],
+  servers: readonly {
+    headers?: Record<string, string>;
+    env?: Record<string, string>;
+    args?: readonly string[];
+  }[],
 ): { credentials: string[]; identifiers: string[] } {
   const credentials: string[] = [];
   const identifiers: string[] = [];
   for (const server of servers) {
     for (const val of Object.values(server.headers ?? {})) {
       if (typeof val === "string" && val.trim().length > 0) credentials.push(val);
+    }
+    const args = server.args ?? [];
+    for (let i = 0; i < args.length; i += 1) {
+      const arg = args[i];
+      if (typeof arg !== "string") continue;
+      const trimmed = arg.trim();
+      if (!trimmed) continue;
+      const eqIdx = trimmed.indexOf("=");
+      if (eqIdx > 1 && trimmed.startsWith("-")) {
+        const flagName = trimmed.slice(0, eqIdx);
+        const flagVal = trimmed.slice(eqIdx + 1).trim();
+        if (flagVal && SECRET_CLI_FLAG_RE.test(flagName)) {
+          credentials.push(flagVal);
+          continue;
+        }
+        if (/^(?:https?|wss?):\/\//i.test(flagVal)) {
+          identifiers.push(flagVal);
+          continue;
+        }
+      } else if (SECRET_CLI_FLAG_RE.test(trimmed)) {
+        const next = args[i + 1];
+        if (typeof next === "string" && next.trim() && !next.trim().startsWith("-")) {
+          credentials.push(next.trim());
+          i += 1;
+          continue;
+        }
+      }
+      if (/^(?:https?|wss?):\/\//i.test(trimmed)) {
+        identifiers.push(trimmed);
+      } else if (SECRET_VALUE_PREFIX_RE.test(trimmed)) {
+        credentials.push(trimmed);
+      }
     }
     for (const [rawKey, val] of Object.entries(server.env ?? {})) {
       if (typeof val !== "string") continue;
@@ -288,15 +379,51 @@ export function collectMcpRedactionLists(
 
 /** Backwards-compatible wrapper returning all MCP secrets (credentials + host/user identifiers) except non-secret config keys. */
 export function collectMcpEnvSecrets(
-  servers: readonly { headers?: Record<string, string>; env?: Record<string, string> }[],
+  servers: readonly {
+    headers?: Record<string, string>;
+    env?: Record<string, string>;
+    args?: readonly string[];
+  }[],
 ): string[] {
   const { credentials, identifiers } = collectMcpRedactionLists(servers);
   return [...credentials, ...identifiers];
 }
 
+export interface LanTtsRedactionSource {
+  endpointUrl?: string | null;
+  baseUrl?: string | null;
+  host?: string | null;
+  authToken?: string | null;
+  bearerToken?: string | null;
+  apiKey?: string | null;
+  pinnedCertSha256?: string | null;
+}
+
 export interface ConfigRedactionSource {
   search?: { braveApiKey?: string | null; searxngUrl?: string | null };
-  inference?: { apiKey?: string | null; baseUrl?: string | null };
+  inference?: {
+    apiKey?: string | null;
+    baseUrl?: string | null;
+    managedLlamaServer?: {
+      baseUrl?: string | null;
+      bearerToken?: string | null;
+      authToken?: string | null;
+      modelPath?: string | null;
+      mmprojPath?: string | null;
+      binaryPath?: string | null;
+    } | null;
+  };
+  sight?: {
+    visionEndpoint?: string | null;
+    llamaServerPath?: string | null;
+  };
+  voice?: {
+    engine?: string;
+    lanTts?: LanTtsRedactionSource | null;
+    expressiveGpuTts?: LanTtsRedactionSource | null;
+  };
+  lanTts?: LanTtsRedactionSource | null;
+  expressiveGpuTts?: LanTtsRedactionSource | null;
   providers?: {
     openai?: { apiKey?: string | null; baseUrl?: string | null };
     anthropic?: { apiKey?: string | null; baseUrl?: string | null };
@@ -304,11 +431,18 @@ export interface ConfigRedactionSource {
   };
   routing?: {
     bindings?: Record<string, { baseUrl?: string | null }>;
-    cascadeTarget?: { baseUrl?: string | null; apiKey?: string | null } | null;
+    cascadeTarget?: {
+      baseUrl?: string | null;
+      apiKey?: string | null;
+      tlsCertSha256?: string | null;
+    } | null;
     gameModeLanFailover?: {
       baseUrl?: string | null;
       apiKey?: string | null;
+      tlsCertSha256?: string | null;
       clientKeyPem?: string | null;
+      clientCertPem?: string | null;
+      caCertPem?: string | null;
     } | null;
   };
   browser?: {
@@ -337,16 +471,36 @@ export interface ConfigRedactionSource {
       url?: string | null;
       headers?: Record<string, string>;
       env?: Record<string, string>;
+      args?: readonly string[];
     }[];
+  };
+  /** T-4b MCP Directory secrets and pinned digest tokens. */
+  mcpDirectory?: {
+    secrets?: readonly (string | null | undefined)[];
+    pins?: readonly (string | null | undefined)[];
   };
   listeners?: {
     localApi?: { bearerToken?: string | null; tokens?: readonly { token?: string | null }[] };
     mcpServer?: { bearerToken?: string | null; tokens?: readonly { token?: string | null }[] };
-    a2a?: { bearerToken?: string | null; privateKeyPem?: string | null; keyPem?: string | null };
-    wyoming?: { authToken?: string | null; psk?: string | null; bearerToken?: string | null };
+    a2a?: {
+      host?: string | null;
+      bearerToken?: string | null;
+      privateKeyPem?: string | null;
+      keyPem?: string | null;
+    };
+    wyoming?: {
+      host?: string | null;
+      authToken?: string | null;
+      psk?: string | null;
+      bearerToken?: string | null;
+    };
+    sync?: {
+      host?: string | null;
+    };
   };
   tacticalOfficer?: {
     valveGsi?: { authToken?: string | null };
+    eliteDangerous?: { journalDir?: string | null };
   };
   /** O-1 IDE bridge auth token & endpoint. */
   ideBridge?: {
@@ -361,11 +515,21 @@ export interface ConfigRedactionSource {
     kvSecrets?: readonly (string | null | undefined)[];
     publisherKeys?: readonly (string | null | undefined)[];
   };
-  /** R-5 Station Tailscale MagicDNS / tailnet address. */
+  /** R-5 Station Tailscale MagicDNS / tailnet addresses & pairing token. */
   station?: {
     tailscaleHostname?: string | null;
+    magicDnsHost?: string | null;
     tailscaleIp?: string | null;
+    tailscaleIps?: readonly (string | null | undefined)[];
+    pairingToken?: string | null;
   };
+  /** S-6b Manual Static Cloud Profile Card contents (scrubbed if ever echoed in error text). */
+  cloudProfileCard?: {
+    displayName?: string | null;
+    tonePreferences?: string | null;
+    displayPreferences?: string | null;
+    staticBio?: string | null;
+  } | null;
   /** T-6 Enrolled community Ed25519 publisher keys. */
   publisherKeys?: readonly (string | null | undefined)[];
   /** Phase 0 BYO custom brain enterprise endpoints. */
@@ -411,16 +575,35 @@ export function collectConfigRedactionLists(
   const looksLikeSecretSetting = (name: string): boolean =>
     /(token|secret|password|passwd|pass|pin|api[-_]?key|key|auth|credential|bearer)/i.test(name);
 
+  const lanTtsSources = [
+    config.voice?.lanTts,
+    config.voice?.expressiveGpuTts,
+    config.lanTts,
+    config.expressiveGpuTts,
+  ].filter((src): src is LanTtsRedactionSource => Boolean(src));
+
   const credentials = nonEmpty([
     ...pluginSettingStrings(looksLikeSecretSetting),
     config.search?.braveApiKey,
     config.inference?.apiKey,
+    config.inference?.managedLlamaServer?.bearerToken,
+    config.inference?.managedLlamaServer?.authToken,
     config.providers?.openai?.apiKey,
     config.providers?.anthropic?.apiKey,
     config.providers?.gemini?.apiKey,
     config.routing?.cascadeTarget?.apiKey,
+    config.routing?.cascadeTarget?.tlsCertSha256,
     config.routing?.gameModeLanFailover?.apiKey,
+    config.routing?.gameModeLanFailover?.tlsCertSha256,
     config.routing?.gameModeLanFailover?.clientKeyPem,
+    config.routing?.gameModeLanFailover?.clientCertPem,
+    config.routing?.gameModeLanFailover?.caCertPem,
+    ...lanTtsSources.flatMap((src) => [
+      src.authToken,
+      src.bearerToken,
+      src.apiKey,
+      src.pinnedCertSha256,
+    ]),
     config.listeners?.localApi?.bearerToken,
     ...(config.listeners?.localApi?.tokens ?? []).map((t) => t?.token),
     config.listeners?.mcpServer?.bearerToken,
@@ -435,15 +618,37 @@ export function collectConfigRedactionLists(
     config.ideBridge?.token,
     config.ideBridge?.authToken,
     config.ideBridge?.bearerToken,
+    config.station?.pairingToken,
+    ...(config.mcpDirectory?.secrets ?? []),
+    ...(config.mcpDirectory?.pins ?? []),
     ...(config.wasmPlugins?.wsTokens ?? []),
     ...(config.wasmPlugins?.kvSecrets ?? []),
     ...(config.wasmPlugins?.publisherKeys ?? []),
     ...(config.publisherKeys ?? []),
   ]);
 
+  const isLoopbackHostname = (host: string): boolean => {
+    const h = host.toLowerCase();
+    return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]" || h === "0.0.0.0";
+  };
+
+  const nonLoopbackHost = (host: string | null | undefined): string | null => {
+    if (typeof host !== "string") return null;
+    const trimmed = host.trim();
+    if (!trimmed || isLoopbackHostname(trimmed)) return null;
+    return trimmed;
+  };
+
   const rawIdentifiers = nonEmpty([
     config.search?.searxngUrl,
     config.inference?.baseUrl,
+    config.inference?.managedLlamaServer?.baseUrl,
+    config.inference?.managedLlamaServer?.modelPath,
+    config.inference?.managedLlamaServer?.mmprojPath,
+    config.inference?.managedLlamaServer?.binaryPath,
+    config.sight?.visionEndpoint,
+    config.sight?.llamaServerPath,
+    ...lanTtsSources.flatMap((src) => [src.endpointUrl, src.baseUrl, nonLoopbackHost(src.host)]),
     config.providers?.openai?.baseUrl,
     config.providers?.anthropic?.baseUrl,
     config.providers?.gemini?.baseUrl,
@@ -457,9 +662,19 @@ export function collectConfigRedactionLists(
     ...(config.wave2?.lanPeers ?? []).flatMap((p) => [p?.id, p?.label, p?.endpoint]),
     ...pluginConnections.flatMap((c) => c?.destinations ?? []),
     ...pluginSettingStrings((name) => !looksLikeSecretSetting(name)),
+    nonLoopbackHost(config.listeners?.a2a?.host),
+    nonLoopbackHost(config.listeners?.wyoming?.host),
+    nonLoopbackHost(config.listeners?.sync?.host),
+    config.tacticalOfficer?.eliteDangerous?.journalDir,
     config.ideBridge?.endpoint,
     config.station?.tailscaleHostname,
+    config.station?.magicDnsHost,
     config.station?.tailscaleIp,
+    ...(config.station?.tailscaleIps ?? []),
+    config.cloudProfileCard?.displayName,
+    config.cloudProfileCard?.tonePreferences,
+    config.cloudProfileCard?.displayPreferences,
+    config.cloudProfileCard?.staticBio,
     options.stationUsername,
     ...(config.fleet?.machines ?? []).flatMap((m) => [m?.name, m?.host, m?.user]),
     ...mcpRedaction.identifiers,
@@ -475,13 +690,9 @@ export function collectConfigRedactionLists(
     seenId.add(val);
     identifiers.push(val);
   };
-  const isLoopbackHostname = (host: string): boolean => {
-    const h = host.toLowerCase();
-    return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]" || h === "0.0.0.0";
-  };
   for (const item of rawIdentifiers) {
     addId(item);
-    if (/^https?:\/\//i.test(item)) {
+    if (/^(?:https?|wss?):\/\//i.test(item)) {
       try {
         const parsed = new URL(item);
         if (parsed.password) {
@@ -549,10 +760,10 @@ export function scrubCredentialTokens(text: string): string {
 
 /** A secret's name as the old name rule had it: one of these words at the start of a word. */
 const OLD_SECRET_NAME_WORD =
-  /\b(?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|auth|ide[_-]?bridge[_-]?token|ide[_-]?token|bridge[_-]?token|wasm[_-]?(?:kv|ws)[_-]?token|ws[_-]?token|kv[_-]?token|publisher[_-]?key|signing[_-]?key)/i;
+  /\b(?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|auth|ide[_-]?bridge[_-]?token|ide[_-]?token|bridge[_-]?token|wasm[_-]?(?:kv|ws)[_-]?token|ws[_-]?token|kv[_-]?token|publisher[_-]?key|signing[_-]?key|llama[_-]?server[_-]?token|lan[_-]?tts[_-]?token|tts[_-]?(?:auth[_-]?)?token|pairing[_-]?token|approval[_-]?nonce|pinned[_-]?cert(?:[_-]?sha256)?|tls[_-]?cert[_-]?sha256)/i;
 /** The same words anywhere in a quoted JSON name. */
 const OLD_SECRET_JSON_NAME_WORD =
-  /(?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|auth|ide[_-]?bridge[_-]?token|ide[_-]?token|bridge[_-]?token|wasm[_-]?(?:kv|ws)[_-]?token|ws[_-]?token|kv[_-]?token|publisher[_-]?key|signing[_-]?key)/i;
+  /(?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|auth|ide[_-]?bridge[_-]?token|ide[_-]?token|bridge[_-]?token|wasm[_-]?(?:kv|ws)[_-]?token|ws[_-]?token|kv[_-]?token|publisher[_-]?key|signing[_-]?key|llama[_-]?server[_-]?token|lan[_-]?tts[_-]?token|tts[_-]?(?:auth[_-]?)?token|pairing[_-]?token|approval[_-]?nonce|pinned[_-]?cert(?:[_-]?sha256)?|tls[_-]?cert[_-]?sha256)/i;
 
 /**
  * Where the values of `name=value` and `name: value` sit, for every name holding one of
@@ -604,7 +815,7 @@ function oldJsonSecretValueSpans(text: string): { start: number; end: number }[]
  * a later one in the same stretch ends where it does.
  */
 function urlQuerySpans(text: string): { start: number; end: number }[] {
-  const scheme = /https?:\/\//gi;
+  const scheme = /(?:https?|wss?):\/\//gi;
   const address = /[^\s"'?#]+/y;
   const query = /\?[^\s"'#]+/y;
   const spans: { start: number; end: number }[] = [];
@@ -780,7 +991,7 @@ export function redactSupportText(
   collectFullSpans(/\b(?:sk|pk|ghp|gho|github_pat|xox[abp]|hf)[-_][A-Za-z0-9_-]{16,}\b/g, "[hidden]", 3);
   collectFullSpans(/\bastra_tok_[A-Za-z0-9_-]{16,}\b/g, "[hidden]", 3);
   collectFullSpans(
-    /\bastra_(?:wasm|kv|ws|ide|bridge|pub)(?:_tok)?_[A-Za-z0-9_-]{12,}\b/g,
+    /\bastra_(?:wasm|kv|ws|ide|bridge|pub|llama|tts|mcp)(?:_tok)?_[A-Za-z0-9_-]{12,}\b/g,
     "[hidden]",
     3,
   );
@@ -854,11 +1065,12 @@ export function redactSupportText(
     "[redacted-ssh-target]",
   );
 
-  // Embedded credentials and query parameters on HTTP(S) URLs
-  collectGroup2Spans(/(https?:\/\/)([^/\s@"'#?]+)@/gi, "[redacted]", 2);
+  // Embedded credentials and query parameters on HTTP(S)/WS(S) URLs and pair-mesh deep links
+  collectGroup2Spans(/((?:https?|wss?):\/\/)([^/\s@"'#?]+)@/gi, "[redacted]", 2);
   for (const span of urlQuerySpans(out)) {
     spans.push({ ...span, replacement: "?[redacted-query]", priority: 2 });
   }
+  collectGroup2Spans(/(astranavi:\/\/pair-mesh)(\?[^\s"'#]+)/gi, "?[redacted-query]", 2);
 
   // IPv6 addresses validated with `net.isIPv6()`
   collectRegexSpans(
@@ -1101,7 +1313,9 @@ export function assertSupportBundleSafe(jsonText: string): void {
   if (
     /\b(?:sk|pk|ghp|gho|github_pat|xox[abp]|hf)[-_][A-Za-z0-9_-]{16,}\b/.test(jsonText) ||
     /\bastra_tok_[A-Za-z0-9_-]{16,}\b/.test(jsonText) ||
-    /\bastra_(?:wasm|kv|ws|ide|bridge|pub)(?:_tok)?_[A-Za-z0-9_-]{12,}\b/.test(jsonText) ||
+    /\bastra_(?:wasm|kv|ws|ide|bridge|pub|llama|tts|mcp)(?:_tok)?_[A-Za-z0-9_-]{12,}\b/.test(
+      jsonText,
+    ) ||
     /\bed25519_pub_[A-Za-z0-9+/=_-]{16,}\b/.test(jsonText) ||
     /\bAIza[0-9A-Za-z_-]{20,}\b/.test(jsonText) ||
     /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/.test(jsonText)
@@ -1110,6 +1324,16 @@ export function assertSupportBundleSafe(jsonText: string): void {
   }
   if (/(?<![A-Za-z0-9._-])(?:[A-Za-z0-9-]+\.)+ts\.net\b/i.test(jsonText)) {
     throw new Error("Unsafe support bundle: unredacted Tailscale hostname detected.");
+  }
+  if (
+    /(?<![vV.\d])100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![.\d])/.test(
+      jsonText,
+    )
+  ) {
+    throw new Error("Unsafe support bundle: unredacted Tailscale CGNAT IP detected.");
+  }
+  if (/astranavi:\/\/pair-mesh\?(?!\[redacted-query\])/i.test(jsonText)) {
+    throw new Error("Unsafe support bundle: unredacted mesh pairing deep link detected.");
   }
 }
 
