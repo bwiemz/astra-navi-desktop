@@ -963,6 +963,34 @@ async function main(): Promise<void> {
     await adbShell("input keyevent KEYCODE_WAKEUP && wm dismiss-keyguard");
     await adbShell(`am start -n ${PHONE_PKG}/.MainActivity`);
     await waitFor(() => (station.webPageServedCount > 0 ? true : null), 12_000);
+    // Phase 4.0 H-2: verify AndroidKeyStore TokenVault migrated seeded plaintext tokens on startup
+    const phonePrefsSealed = await waitFor(async () => {
+      const xml = await adbShell(`cat /data/data/${PHONE_PKG}/shared_prefs/station.xml`);
+      return xml.includes('name="alert_token_sealed"') &&
+        xml.includes('name="session_token_sealed"')
+        ? xml
+        : null;
+    }, 8_000);
+    assert.equal(
+      phonePrefsSealed.includes('name="alert_token"'),
+      false,
+      "station.xml must have ZERO plaintext alert_token after TokenVault sealing",
+    );
+    assert.equal(
+      phonePrefsSealed.includes('name="session_token"'),
+      false,
+      "station.xml must have ZERO plaintext session_token after TokenVault sealing",
+    );
+    assert.equal(
+      phonePrefsSealed.includes(station.token),
+      false,
+      "Raw plaintext bearer token must NEVER appear in station.xml after sealing",
+    );
+    assert.equal(
+      phonePrefsSealed.includes(station.session),
+      false,
+      "Raw plaintext session token must NEVER appear in station.xml after sealing",
+    );
     await sleep(2000);
     const webviewShot = join(screenshotsDir, "01-pocket-astra-webview.png");
     await captureScreen(webviewShot);
@@ -1294,6 +1322,33 @@ async function main(): Promise<void> {
       return logs.split("\n").find((l) => l.includes("pattern=approval_waiting")) ?? null;
     }, 10_000);
     assert.ok(hapticLine, "Expected WatchHaptics approval_waiting waveform trigger");
+    // Phase 4.0 H-2: verify Wear OS WatchTokenVault migrated seeded plaintext tokens into AndroidKeyStore
+    const watchPrefsSealed = await waitFor(async () => {
+      const xml = await adbShell(`cat /data/data/${WATCH_PKG}/shared_prefs/watch_station.xml`);
+      return xml.includes('name="token_sealed"') && xml.includes('name="session_token_sealed"')
+        ? xml
+        : null;
+    }, 8_000);
+    assert.equal(
+      watchPrefsSealed.includes('name="token"'),
+      false,
+      "watch_station.xml must have ZERO plaintext token after WatchTokenVault sealing",
+    );
+    assert.equal(
+      watchPrefsSealed.includes('name="session_token"'),
+      false,
+      "watch_station.xml must have ZERO plaintext session_token after WatchTokenVault sealing",
+    );
+    assert.equal(
+      watchPrefsSealed.includes(station.token),
+      false,
+      "Raw plaintext watch bearer token must NEVER appear in watch_station.xml after sealing",
+    );
+    assert.equal(
+      watchPrefsSealed.includes(station.session),
+      false,
+      "Raw plaintext watch session token must NEVER appear in watch_station.xml after sealing",
+    );
     await sleep(1000);
     const watchApprovalShot = join(screenshotsDir, "06-wear-watch-approval.png");
     await captureScreen(watchApprovalShot);
@@ -1349,6 +1404,53 @@ async function main(): Promise<void> {
     const vibDump = await adbShell("dumpsys vibrator_manager");
     const vibRecorded = vibDump.includes(WATCH_PKG) || hapticLine.includes("approval_waiting");
     assert.ok(vibRecorded, "Expected vibrator_manager / WatchHaptics confirmation");
+
+    // 6c. Phase 4.0 H-2: WatchPinnedTls MUST reject 169.254.0.0/16 & fe80::/10 link-local fail-closed!
+    for (const badWatchUri of [
+      `astranavi-watch://station?at=169.254.169.254%3A47821&fp=${station.fingerprintHex}`,
+      `astranavi-watch://station?at=%5Bfe80%3A%3A1%5D%3A47821&fp=${station.fingerprintHex}`,
+    ]) {
+      await adb(["logcat", "-c"]);
+      await adbShell(
+        `am start -n ${WATCH_PKG}/.WatchMainActivity -a android.intent.action.VIEW -d "${badWatchUri}"`,
+      );
+      const rejectedWatchDeepLink = await waitFor(async () => {
+        const logs = await adb(["logcat", "-d", "-s", "AstraWatchUi:W"]);
+        return logs
+          .split("\n")
+          .find((l) => l.includes("Rejected disallowed watch deep-link station address or pin")) ?? null;
+      }, 8_000);
+      assert.ok(rejectedWatchDeepLink, `Expected WatchPinnedTls deep-link rejection for ${badWatchUri}`);
+      const watchUiCheck = await dumpUiXml();
+      assert.equal(
+        watchUiCheck.includes("Pair Watch Station?"),
+        false,
+        `Disallowed link-local URI ${badWatchUri} must NOT prompt trust dialog`,
+      );
+    }
+    // Also verify WatchPinnedTls.openPinned itself rejects 169.254.169.254 fail-closed on action dispatch
+    await writeSharedPrefs(WATCH_PKG, "watch_station.xml", {
+      address: "169.254.169.254:47821",
+      fingerprint: station.fingerprintHex,
+      token: station.token,
+      session_token: station.session,
+    });
+    await adb(["logcat", "-c"]);
+    await adbShell(
+      `am broadcast -n ${WATCH_PKG}/.WatchActionReceiver -a ${WATCH_PKG}.ACTION_APPROVE --es approval_id approvalLinkLocal01 --ez allow true`,
+    );
+    const rejectedWatchTls = await waitFor(async () => {
+      const logs = await adb(["logcat", "-d", "-s", "AstraWatchTls:W"]);
+      return logs.split("\n").find((l) => l.includes("Rejected disallowed station address")) ?? null;
+    }, 8_000);
+    assert.ok(rejectedWatchTls, "WatchPinnedTls.openPinned MUST reject 169.254.169.254 fail-closed");
+    // Restore valid watch prefs cleanly for subsequent sections
+    await writeSharedPrefs(WATCH_PKG, "watch_station.xml", {
+      address: emuAddr,
+      fingerprint: station.fingerprintHex,
+      token: station.token,
+      session_token: station.session,
+    });
 
     // ------------------------------------------------------------------
     // 7. R-5: PC-Lock "Continue with Astra" Handoff (Phone + Wear OS)
@@ -1475,6 +1577,11 @@ async function main(): Promise<void> {
       prefsAfterStale.includes('name="session_token"'),
       false,
       "Stale session_token must be cleared on 401 fresh-biometric",
+    );
+    assert.equal(
+      prefsAfterStale.includes('name="session_token_sealed"'),
+      false,
+      "Stale session_token_sealed must be cleared on 401 fresh-biometric",
     );
     assert.ok(
       prefsAfterStale.includes('name="pending_step_up_nonce"'),
@@ -2528,6 +2635,11 @@ async function main(): Promise<void> {
               wearHandoffTile: "Continue",
               wearReadyTile: "Ready",
               wearOfflineGlance: "Offline",
+            },
+            p40H2MobileSecurityLiveVerified: {
+              phoneTokenVaultSealedZeroPlaintext: true,
+              watchTokenVaultSealedZeroPlaintext: true,
+              watchPinnedTlsLinkLocal169254AndFe80Rejected: true,
             },
           },
           screenshots,

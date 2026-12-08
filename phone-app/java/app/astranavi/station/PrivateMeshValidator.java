@@ -13,10 +13,9 @@ import java.util.regex.Pattern;
  *   DER SHA-256 certificate fingerprint.
  * - Accepts ONLY https:// endpoints targeting private mesh addresses:
  *   Tailscale CGNAT (100.64.0.0/10), Tailscale MagicDNS (*.ts.net), WireGuard / LAN RFC1918
- *   (10/8, 172.16/12, 192.168/16), link-local (169.254/16), ULA IPv6 (fc00::/7), or loopback
- *   (127.0.0.1 / ::1).
- * - Rejects cleartext http://, public hosts/IPs, userinfo, paths, queries, fragments, or
- *   malformed ports/fingerprints.
+ *   (10/8, 172.16/12, 192.168/16), ULA IPv6 (fc00::/7), or loopback (127.0.0.1 / ::1).
+ * - Rejects link-local (169.254.0.0/16, fe80::/10), cleartext http://, public hosts/IPs,
+ *   userinfo, paths, queries, fragments, or malformed ports/fingerprints.
  */
 final class PrivateMeshValidator {
     private static final Pattern FINGERPRINT_64 = Pattern.compile("^[0-9A-F]{64}$");
@@ -114,8 +113,8 @@ final class PrivateMeshValidator {
     }
 
     static boolean isPrivateOrLoopbackIpv4(String host) {
+        if (isLinkLocalIpv4(host)) return false;
         return isRfc1918Ipv4(host)
-                || isLinkLocalIpv4(host)
                 || isTailscaleCgnatIpv4(host)
                 || isLoopbackIpv4(host);
     }
@@ -141,6 +140,8 @@ final class PrivateMeshValidator {
             }
         }
         if (isLoopback && groups[7] == 1) return true;
+        // Reject link-local fe80::/10 explicitly
+        if ((groups[0] & 0xFFC0) == 0xFE80) return false;
         // ULA fc00::/7 (fc00..fdff)
         return (groups[0] & 0xFE00) == 0xFC00;
     }
