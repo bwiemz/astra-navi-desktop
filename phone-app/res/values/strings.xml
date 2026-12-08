@@ -117,4 +117,14 @@
     <string name="offline_mission_context_title">Last known mission context</string>
     <string name="offline_mission_context_empty">No active mission cached from PC yet.</string>
     <string name="offline_where_were_we_button">Where were we?</string>
+    <string name="mesh_scan_qr_button">Scan Desktop QR</string>
+    <string name="mesh_vpn_hint">Connect Tailscale on this phone before scanning</string>
+    <string name="qr_scanner_title">Scan Desktop QR</string>
+    <string name="qr_scanner_hint">Point your camera at the Private Mesh QR code shown in Astra Navi Desktop.</string>
+    <string name="qr_scanner_no_camera">Camera permission or hardware is unavailable.</string>
+    <string name="ptt_stream_opus_button">Start 20ms Opus Voice Stream</string>
+    <string name="ptt_stream_stop_button">Stop Opus Stream</string>
+    <string name="ptt_barge_in_button">Interrupt (Barge-In)</string>
+    <string name="ptt_state_streaming">Streaming 20ms Opus…</string>
+    <string name="ptt_state_interrupted">Interrupted (barge-in)</string>
 </resources>

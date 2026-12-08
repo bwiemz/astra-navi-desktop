@@ -1,22 +1,63 @@
 #if os(iOS)
 import AstraStationCore
+import Network
 import SwiftUI
 
+/// Passive local OS VPN interface observer (`utun` / VPN tunnel check via `NWPathMonitor`).
+/// Emits zero network probes and never grants raw-subnet trust; used strictly for UX guidance.
+@MainActor
+private final class PassiveVpnHintMonitor: ObservableObject {
+    @Published private(set) var isVpnActive = false
+
+    private var monitor: NWPathMonitor?
+    private let queue = DispatchQueue(label: "app.astranavi.station.vpn.hint")
+
+    func start() {
+        guard monitor == nil else { return }
+        let nextMonitor = NWPathMonitor()
+        nextMonitor.pathUpdateHandler = { [weak self] path in
+            let vpnUp = Self.hasVpnInterface(path)
+            Task { @MainActor [weak self] in
+                self?.isVpnActive = vpnUp
+            }
+        }
+        monitor = nextMonitor
+        nextMonitor.start(queue: queue)
+    }
+
+    func stop() {
+        monitor?.cancel()
+        monitor = nil
+    }
+
+    private nonisolated static func hasVpnInterface(_ path: NWPath) -> Bool {
+        for iface in path.availableInterfaces {
+            let lower = iface.name.lowercased()
+            if lower.hasPrefix("utun") || lower.hasPrefix("ppp") || lower.hasPrefix("ipsec") {
+                return true
+            }
+        }
+        return false
+    }
+}
+
 /// Guided Tailscale / WireGuard Private Mesh setup view with strict pre-transmit 64-hex
-/// DER SHA-256 certificate pinning validation and explicit confirmation before saving
-/// (never silently overwriting an existing Station pairing).
+/// DER SHA-256 certificate pinning validation, native QR camera scanning, passive VPN hint,
+/// and explicit confirmation before saving (never silently overwriting an existing Station pairing).
 public struct PrivateMeshSetupView: View {
     public let existingAddress: String
     public let existingPinHex: String
     public let onConfirmTarget: (PrivateMeshTarget) -> Void
     public let onClose: () -> Void
 
+    @StateObject private var vpnMonitor = PassiveVpnHintMonitor()
     @State private var selectedMesh: PrivateMeshKind = .tailscale
     @State private var endpointInput = ""
     @State private var fingerprintInput = ""
     @State private var deepLinkInput = ""
     @State private var validationError: String?
     @State private var pendingConfirmation: PrivateMeshTarget?
+    @State private var showingQrScanner = false
 
     public init(
         existingAddress: String = "",
@@ -52,9 +93,25 @@ public struct PrivateMeshSetupView: View {
                     )
                     .font(.caption)
                     .foregroundStyle(.secondary)
+
+                    if selectedMesh == .tailscale && !vpnMonitor.isVpnActive {
+                        Label(
+                            "Connect Tailscale on this iPhone before scanning",
+                            systemImage: "exclamationmark.shield"
+                        )
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.orange)
+                    }
                 }
 
-                Section("Paste astranavi://pair-mesh Link") {
+                Section("Scan or Paste astranavi://pair-mesh Link") {
+                    Button {
+                        showingQrScanner = true
+                    } label: {
+                        Label("Scan Desktop QR", systemImage: "qrcode.viewfinder")
+                    }
+                    .buttonStyle(.borderedProminent)
+
                     TextField("astranavi://pair-mesh?addr=...&fp=...&token=...&mesh=tailscale", text: $deepLinkInput)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
@@ -117,6 +174,24 @@ public struct PrivateMeshSetupView: View {
                 }
             }
             .navigationTitle("Private Mesh Setup")
+            .onAppear {
+                vpnMonitor.start()
+            }
+            .onDisappear {
+                vpnMonitor.stop()
+            }
+            .sheet(isPresented: $showingQrScanner) {
+                QrMeshScannerView(
+                    onScannedPayload: { payload in
+                        showingQrScanner = false
+                        deepLinkInput = payload
+                        validateDeepLink()
+                    },
+                    onCancel: {
+                        showingQrScanner = false
+                    }
+                )
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Close", action: onClose)

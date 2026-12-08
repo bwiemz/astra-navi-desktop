@@ -1,5 +1,9 @@
 package app.astranavi.station;
 
+import android.content.Context;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import java.net.URI;
 import java.util.Locale;
@@ -211,6 +215,57 @@ final class PrivateMeshValidator {
             return host.substring(1, host.length() - 1);
         }
         return host;
+    }
+
+    /**
+     * Passive, zero-packet local OS check for whether a VPN tunnel (such as Tailscale or WireGuard)
+     * is currently active on this phone. Used strictly as a UX hint — never grants subnet trust.
+     */
+    static boolean isActiveVpnTransport(Context context) {
+        if (context == null) return false;
+        try {
+            ConnectivityManager cm = context.getSystemService(ConnectivityManager.class);
+            if (cm == null) return false;
+            Network active = cm.getActiveNetwork();
+            if (active != null) {
+                NetworkCapabilities activeCaps = cm.getNetworkCapabilities(active);
+                if (activeCaps != null
+                        && activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                    return true;
+                }
+            }
+            @SuppressWarnings("deprecation")
+            Network[] all = cm.getAllNetworks();
+            if (all != null) {
+                for (Network net : all) {
+                    if (net == null) continue;
+                    NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                    if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                        return true;
+                    }
+                }
+            }
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+        return false;
+    }
+
+    /**
+     * Parses and validates a raw {@code astranavi://pair-mesh?...} string (e.g. from QR scan)
+     * fail-closed. Rejects empty/oversized inputs, fragments, cleartext {@code http://}, link-local
+     * addresses, missing/invalid 64-hex TLS fingerprints, and long-lived bearer tokens.
+     */
+    static ParseResult parsePairMeshDeepLink(String rawUri) {
+        if (rawUri == null) return ParseResult.fail("Missing deep link.");
+        String trimmed = rawUri.trim();
+        if (trimmed.isEmpty() || trimmed.length() > 2048) {
+            return ParseResult.fail("Malformed pair-mesh deep link.");
+        }
+        if (trimmed.indexOf('#') >= 0) {
+            return ParseResult.fail("Fragments are not permitted in pair-mesh deep links.");
+        }
+        return parsePairMeshUri(Uri.parse(trimmed));
     }
 
     static ParseResult parsePairMeshUri(Uri uri) {

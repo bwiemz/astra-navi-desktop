@@ -276,4 +276,49 @@ describe("the iOS offline outbox and what the station answers", () => {
     expect(job).toMatch(/run: swift build\b/);
     expect(job).toMatch(/run: swift test\b/);
   });
+
+  it("enforces Phase 4 Swift macOS CI discipline, pinned 20ms Opus wss:// voice, native QR scanner, and passive VPN hint", async () => {
+    // Every AstraStationCore file must avoid AVFoundation as well as UIKit/SwiftUI/WebKit/AppIntents
+    for (const file of await readdir(CORE)) {
+      const swift = await core(file);
+      expect(swift, file).not.toMatch(/^import (UIKit|WebKit|SwiftUI|AppIntents|AVFoundation)$/m);
+      // Any struct with custom init(from decoder:) MUST declare explicit CodingKeys for Swift 5.9/6 CI
+      if (/init\(from\s+decoder:\s*Decoder\)/.test(swift)) {
+        expect(swift, `${file} custom init(from:) missing CodingKeys`).toMatch(
+          /enum\s+CodingKeys\s*:\s*String\s*,\s*CodingKey/,
+        );
+      }
+    }
+
+    const voiceClient = await core("VoiceStreamClient.swift");
+    expect(voiceClient).toContain("PinnedSessionDelegate(expectedPinHex:");
+    expect(voiceClient).toContain("webSocketTask(with: request)");
+    expect(voiceClient).toContain("maxFrameBytes = 65_536");
+    expect(voiceClient).toContain("public func sendInterrupt()");
+    expect(voiceClient).toContain("supportsOpusWss");
+    expect(voiceClient).toContain("closeCodeReplaced = 4009");
+    expect(voiceClient).toContain("closeCodeOversize = 1009");
+
+    const opusEngine = await app("OpusAudioEngine.swift");
+    expect(opusEngine).toMatch(/^#if os\(iOS\)/);
+    expect(opusEngine).toContain(".playAndRecord");
+    expect(opusEngine).toContain(".voiceChat");
+    expect(opusEngine).toContain("setVoiceProcessingEnabled(true)");
+    expect(opusEngine).toContain("kAudioFormatOpus");
+    expect(opusEngine).toContain("AVAudioCompressedBuffer");
+    expect(opusEngine).toContain("public func bargeInFlush()");
+
+    const qrScanner = await app("QrMeshScannerView.swift");
+    expect(qrScanner).toMatch(/^#if os\(iOS\)/);
+    expect(qrScanner).toContain("#if targetEnvironment(simulator)");
+    expect(qrScanner).toContain("AVCaptureSession");
+    expect(qrScanner).toContain("AVCaptureMetadataOutput");
+
+    const meshSetup = await app("PrivateMeshSetupView.swift");
+    expect(meshSetup).toMatch(/^#if os\(iOS\)/);
+    expect(meshSetup).toContain("NWPathMonitor");
+    expect(meshSetup).toContain("Scan Desktop QR");
+    expect(meshSetup).toContain("Connect Tailscale on this iPhone before scanning");
+    expect(meshSetup).toContain("PrivateMeshValidator.parsePairMeshDeepLink");
+  });
 });

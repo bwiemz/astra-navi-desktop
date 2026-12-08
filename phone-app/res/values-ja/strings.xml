@@ -117,4 +117,14 @@
     <string name="offline_mission_context_title">最後に取得したミッション状況</string>
     <string name="offline_mission_context_empty">PC からキャッシュされた進行中ミッションはありません。</string>
     <string name="offline_where_were_we_button">どこまで進んでいた？</string>
+    <string name="mesh_scan_qr_button">PC の QR コードをスキャン</string>
+    <string name="mesh_vpn_hint">スキャン前にこの端末で Tailscale に接続してください</string>
+    <string name="qr_scanner_title">PC の QR コードをスキャン</string>
+    <string name="qr_scanner_hint">Astra Navi Desktop に表示されたプライベートメッシュ QR コードにカメラを向けてください。</string>
+    <string name="qr_scanner_no_camera">カメラ権限またはカメラ機器を利用できません。</string>
+    <string name="ptt_stream_opus_button">20ms Opus 音声ストリームを開始</string>
+    <string name="ptt_stream_stop_button">Opus ストリームを停止</string>
+    <string name="ptt_barge_in_button">割り込み停止（バージイン）</string>
+    <string name="ptt_state_streaming">20ms Opus ストリーミング中…</string>
+    <string name="ptt_state_interrupted">割り込み停止しました</string>
 </resources>

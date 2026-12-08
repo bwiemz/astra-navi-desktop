@@ -22,6 +22,11 @@ public final class PinnedSessionDelegate: NSObject, URLSessionTaskDelegate {
         self.init(pin: StationPin(expectedSha256Hex))
     }
 
+    /// Alias accepting `expectedPinHex:` for streaming WebSocket and HTTP callers.
+    public convenience init(expectedPinHex: String) {
+        self.init(pin: StationPin(expectedPinHex))
+    }
+
     public static func evaluateServerTrust(_ trust: SecTrust, expectedHex: String) -> Bool {
         guard let pin = StationPin(expectedHex) else { return false }
         return pin.matches(trust: trust)
