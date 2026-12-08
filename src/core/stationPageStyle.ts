@@ -890,6 +890,7 @@ body[data-link="lost"] .start .away { display: inline; }
   -webkit-tap-highlight-color: transparent;
 }
 .voice-hold[data-recording="yes"] { background: var(--blush); color: #1b1f3b; }
+.voice-interrupt { background: var(--lemon); color: #1b1f3b; }
 .outbox {
   margin: 0 14px 8px;
   padding: 8px 10px;

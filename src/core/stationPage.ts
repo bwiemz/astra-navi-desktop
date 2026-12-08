@@ -328,6 +328,7 @@ export function stationPage(nonce: string): string {
   <form class="composer" id="say-form">
     <textarea id="say" rows="1" maxlength="2000" placeholder="Say something to her" aria-label="Message to her" enterkeyhint="send"></textarea>
     <button type="button" class="quiet voice-hold" id="voice-hold" aria-label="Hold to talk">Hold</button>
+    <button type="button" class="quiet voice-interrupt" id="voice-interrupt" aria-label="Interrupt voice reply" hidden>Interrupt</button>
     <button type="button" id="stop" hidden>Stop</button>
     <button type="submit" id="send">Send</button>
   </form>
