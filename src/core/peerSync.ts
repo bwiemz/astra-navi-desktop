@@ -1,15 +1,20 @@
 import {
   createCipheriv,
   createDecipheriv,
+  createHash,
   generateKeyPairSync,
   randomBytes,
   sign,
+  timingSafeEqual,
   verify,
 } from "node:crypto";
 import { request as httpRequest, type IncomingMessage, type ServerResponse } from "node:http";
+import { request as httpsRequest } from "node:https";
+import { isIP, type Socket } from "node:net";
+import type { TLSSocket } from "node:tls";
 import { sanitizeHandoff } from "./continuity.ts";
 import { hidePrivateKeyBlocks } from "./secrets.ts";
-import { isPrivateLanHost } from "./workerMesh.ts";
+import { isPrivateLanHost, parseIpv6Groups } from "./workerMesh.ts";
 
 /**
  * Encrypted Peer-to-Peer LAN State Sync Engine (Tier 10 §5).
@@ -593,19 +598,262 @@ export class PeerStateSyncEngine {
   }
 }
 
-/** Exchanging encrypted CRDT state strictly with a private-LAN / loopback / Tailscale peer. */
+const SHA256_PIN_HEX_RE = /^[0-9a-f]{64}$/i;
+const SHA256_PIN_COLON_RE = /^[0-9a-f]{2}(?::[0-9a-f]{2}){31}$/i;
+
+/**
+ * Validates and normalizes a DER SHA-256 TLS certificate fingerprint pin to 64 lowercase hex chars.
+ * Accepts continuous 64-hex or 32 colon-separated hex octets; returns `null` otherwise.
+ */
+export function normalizeSyncTlsPin(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (SHA256_PIN_HEX_RE.test(trimmed)) return trimmed.toLowerCase();
+  if (SHA256_PIN_COLON_RE.test(trimmed)) return trimmed.replaceAll(":", "").toLowerCase();
+  return null;
+}
+
+/** True only for loopback hosts (`127.0.0.0/8`, `::1`, `::ffff:127.x.y.z`, `localhost`). */
+export function isLoopbackSyncHost(rawHost: string): boolean {
+  const clean = rawHost.trim().replace(/^\[(.*)\]$/, "$1").toLowerCase();
+  if (!clean) return false;
+  if (clean === "localhost" || clean === "::1") return true;
+  if (isIP(clean) === 4) return clean.startsWith("127.");
+  const groups = parseIpv6Groups(clean);
+  if (!groups) return false;
+  const [g0 = 0, g1 = 0, g2 = 0, g3 = 0, g4 = 0, g5 = 0, g6 = 0, g7 = 0] = groups;
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && g7 === 1) {
+    return true;
+  }
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) {
+    return ((g6 >>> 8) & 0xff) === 127;
+  }
+  return false;
+}
+
+function extractUrlTlsPin(url: URL): { pin: string | null; invalid: boolean } {
+  const candidates: string[] = [];
+  const collect = (params: URLSearchParams): void => {
+    for (const key of ["pin", "fp", "sha256"]) {
+      for (const value of params.getAll(key)) {
+        candidates.push(value);
+      }
+    }
+  };
+  if (url.hash.length > 1) {
+    collect(new URLSearchParams(url.hash.slice(1)));
+  }
+  if (url.search.length > 1) {
+    collect(url.searchParams);
+  }
+  if (candidates.length === 0) return { pin: null, invalid: false };
+  let resolved: string | null = null;
+  for (const raw of candidates) {
+    const norm = normalizeSyncTlsPin(raw);
+    if (!norm) return { pin: null, invalid: true };
+    if (resolved !== null && resolved !== norm) return { pin: null, invalid: true };
+    resolved = norm;
+  }
+  return { pin: resolved, invalid: false };
+}
+
+export type SyncEndpointTargetResult =
+  | {
+      ok: true;
+      protocol: "http:" | "https:";
+      host: string;
+      port: number;
+      tlsCertSha256?: string;
+      normalizedEndpoint: string;
+    }
+  | {
+      ok: false;
+      code:
+        | "invalid-url"
+        | "disallowed-host"
+        | "insecure-non-loopback-http"
+        | "missing-or-invalid-tls-pin"
+        | "tls-pin-on-http";
+      reason: string;
+    };
+
+/**
+ * Parses and validates a peer sync endpoint URL with strict transport security:
+ * - Only private LAN, loopback, or Tailscale hosts are permitted (`isPrivateLanHost`).
+ * - Plaintext `http://` is strictly restricted to loopback (`127.0.0.1`, `::1`, `localhost`).
+ * - `https://` strictly requires a valid 64-hex DER SHA-256 TLS certificate pin (either via
+ *   `explicitTlsPin` or embedded `#pin=<64-hex>` / `?fp=<64-hex>`) and never downgrades to HTTP.
+ */
+export function parseSyncEndpointTarget(
+  rawEndpoint: string,
+  explicitTlsPin?: string,
+): SyncEndpointTargetResult {
+  let url: URL;
+  try {
+    url = new URL(rawEndpoint.trim());
+  } catch {
+    return { ok: false, code: "invalid-url", reason: "Malformed sync endpoint URL." };
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    return {
+      ok: false,
+      code: "invalid-url",
+      reason: `Unsupported sync endpoint protocol "${url.protocol}".`,
+    };
+  }
+  if (url.username || url.password) {
+    return {
+      ok: false,
+      code: "invalid-url",
+      reason: "Sync endpoint URL must not include credentials.",
+    };
+  }
+  const host = url.hostname.replace(/^\[(.*)\]$/, "$1").toLowerCase();
+  if (!isPrivateLanHost(host)) {
+    return {
+      ok: false,
+      code: "disallowed-host",
+      reason: `Refused sync target "${host}": only private LAN / loopback / Tailscale hosts are permitted.`,
+    };
+  }
+  const port = url.port ? Number(url.port) : url.protocol === "https:" ? 443 : 80;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return {
+      ok: false,
+      code: "invalid-url",
+      reason: `Sync endpoint port (${port}) must be between 1 and 65535.`,
+    };
+  }
+
+  const urlPinInfo = extractUrlTlsPin(url);
+  if (urlPinInfo.invalid) {
+    return {
+      ok: false,
+      code: "missing-or-invalid-tls-pin",
+      reason: `Sync endpoint "${host}" carries a malformed or conflicting SHA-256 TLS certificate pin.`,
+    };
+  }
+  let explicitPin: string | null = null;
+  if (explicitTlsPin !== undefined && explicitTlsPin.trim() !== "") {
+    explicitPin = normalizeSyncTlsPin(explicitTlsPin);
+    if (!explicitPin) {
+      return {
+        ok: false,
+        code: "missing-or-invalid-tls-pin",
+        reason: `Sync target "${host}" requires a valid 64-hex SHA-256 TLS certificate fingerprint pin.`,
+      };
+    }
+  }
+
+  const hostForUrl = isIP(host) === 6 ? `[${host}]` : host;
+  if (url.protocol === "http:") {
+    if (explicitPin || urlPinInfo.pin) {
+      return {
+        ok: false,
+        code: "tls-pin-on-http",
+        reason: `Refused plaintext http:// sync target "${host}" with a TLS pin; use https://.`,
+      };
+    }
+    if (!isLoopbackSyncHost(host)) {
+      return {
+        ok: false,
+        code: "insecure-non-loopback-http",
+        reason: `Refused plaintext http:// sync target "${host}": non-loopback LAN/mesh sync strictly requires pinned https://.`,
+      };
+    }
+    return {
+      ok: true,
+      protocol: "http:",
+      host,
+      port,
+      normalizedEndpoint: `http://${hostForUrl}:${port}`,
+    };
+  }
+
+  if (explicitPin && urlPinInfo.pin && explicitPin !== urlPinInfo.pin) {
+    return {
+      ok: false,
+      code: "missing-or-invalid-tls-pin",
+      reason: `Conflicting TLS certificate pins provided for HTTPS sync target "${host}".`,
+    };
+  }
+  const resolvedPin = explicitPin ?? urlPinInfo.pin;
+  if (!resolvedPin) {
+    return {
+      ok: false,
+      code: "missing-or-invalid-tls-pin",
+      reason: `Refused HTTPS sync target "${host}": a valid 64-hex SHA-256 TLS certificate fingerprint pin is strictly required.`,
+    };
+  }
+  return {
+    ok: true,
+    protocol: "https:",
+    host,
+    port,
+    tlsCertSha256: resolvedPin,
+    normalizedEndpoint: `https://${hostForUrl}:${port}#pin=${resolvedPin}`,
+  };
+}
+
+/**
+ * Exchanges encrypted CRDT state strictly with a private-LAN / loopback / Tailscale peer.
+ * - `https://` ALWAYS uses pinned TLS (`node:https`, never downgraded to `node:http`) and holds
+ *   `req.write`/`req.end` until `secureConnect` verifies BOTH private `remoteAddress` AND
+ *   `timingSafeEqual` 64-hex DER SHA-256 certificate pin (0 HTTP bytes written to a MITM).
+ * - Plaintext `http://` is strictly restricted to loopback (`127.0.0.1` / `::1` / `localhost`);
+ *   non-loopback `http://` is rejected fail-closed.
+ */
 export async function syncWithLanPeer(options: {
   engine: PeerStateSyncEngine;
   host: string;
   port: number;
+  /** Transport protocol (`"https:"` or `"http:"`). Plaintext `"http:"` is loopback-only. */
+  protocol?: "http:" | "https:";
+  /** Required 64-hex DER SHA-256 TLS certificate fingerprint for HTTPS pre-transmit pinning. */
+  tlsCertSha256?: string;
   /** The paired device expected at host:port. Required when the engine is in pairwise mode. */
   peerNodeId?: string;
   timeoutMs?: number;
 }): Promise<{ ok: boolean; appliedFromPeer: number; totalLocal: number; statusCode?: number; reason?: string }> {
-  const host = options.host.trim();
+  const host = options.host.trim().replace(/^\[(.*)\]$/, "$1");
   if (!isPrivateLanHost(host)) {
     throw new Error(`Refused sync target "${host}": only private LAN / loopback / Tailscale hosts are permitted.`);
   }
+  if (!Number.isInteger(options.port) || options.port < 1 || options.port > 65535) {
+    throw new Error(`Refused sync target "${host}": invalid port (${options.port}).`);
+  }
+
+  const protocol: "http:" | "https:" =
+    options.protocol ??
+    (options.tlsCertSha256 !== undefined
+      ? "https:"
+      : isLoopbackSyncHost(host)
+        ? "http:"
+        : "https:");
+
+  let expectedPin: Buffer | null = null;
+  if (protocol === "http:") {
+    if (options.tlsCertSha256 !== undefined && options.tlsCertSha256.trim() !== "") {
+      throw new Error(
+        `Refused plaintext http:// sync target "${host}" when a TLS certificate pin was specified; use https://.`,
+      );
+    }
+    if (!isLoopbackSyncHost(host)) {
+      throw new Error(
+        `Refused plaintext http:// sync target "${host}": non-loopback LAN/mesh sync strictly requires https:// with a 64-hex TLS certificate pin.`,
+      );
+    }
+  } else {
+    const normalizedPin = normalizeSyncTlsPin(options.tlsCertSha256);
+    if (!normalizedPin) {
+      throw new Error(
+        `Refused HTTPS sync target "${host}": a valid 64-hex SHA-256 TLS certificate fingerprint pin is strictly required.`,
+      );
+    }
+    expectedPin = Buffer.from(normalizedPin, "hex");
+  }
+
   const envelope = options.engine.exportEncryptedEnvelope(
     undefined,
     options.peerNodeId ? { recipientNodeId: options.peerNodeId } : {},
@@ -614,87 +862,209 @@ export async function syncWithLanPeer(options: {
   const timeoutMs = options.timeoutMs ?? 6_000;
 
   return new Promise((resolve, reject) => {
-    const req = httpRequest(
-      {
-        hostname: host,
-        port: options.port,
-        path: "/sync/merge",
-        method: "POST",
-        timeout: timeoutMs,
-        headers: {
-          "Content-Type": "application/json",
-          "Content-Length": Buffer.byteLength(body),
-        },
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on("data", (chunk: Buffer) => chunks.push(chunk));
-        res.on("end", () => {
-          const raw = Buffer.concat(chunks).toString("utf8");
-          try {
-            const data = JSON.parse(raw) as {
-              ok?: boolean;
-              reason?: string;
-              responseEnvelope?: EncryptedSyncEnvelope;
-            };
-            if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300 || !data.ok) {
-              resolve({
-                ok: false,
-                appliedFromPeer: 0,
-                totalLocal: options.engine.allRecords(true).length,
-                ...(res.statusCode !== undefined ? { statusCode: res.statusCode } : {}),
-                reason: data.reason ?? `HTTP ${res.statusCode ?? 0}`,
-              });
-              return;
-            }
-            let appliedFromPeer = 0;
-            if (data.responseEnvelope) {
-              if (options.peerNodeId && data.responseEnvelope.senderNodeId !== options.peerNodeId) {
-                resolve({
-                  ok: false,
-                  appliedFromPeer: 0,
-                  totalLocal: options.engine.allRecords(true).length,
-                  statusCode: res.statusCode,
-                  reason: `Answer came from "${data.responseEnvelope.senderNodeId}", not the paired device "${options.peerNodeId}".`,
-                });
-                return;
-              }
-              const resImport = options.engine.importEncryptedEnvelope(data.responseEnvelope);
-              if (!resImport.ok) {
-                resolve({
-                  ok: false,
-                  appliedFromPeer: 0,
-                  totalLocal: options.engine.allRecords(true).length,
-                  statusCode: res.statusCode,
-                  reason: resImport.reason ?? "Invalid response envelope.",
-                });
-                return;
-              }
-              appliedFromPeer = resImport.applied;
-            }
-            resolve({
-              ok: true,
-              appliedFromPeer,
-              totalLocal: options.engine.allRecords(true).length,
-              statusCode: res.statusCode,
-            });
-          } catch {
-            resolve({
+    let settled = false;
+    const fail = (err: Error): void => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+    const succeed = (result: {
+      ok: boolean;
+      appliedFromPeer: number;
+      totalLocal: number;
+      statusCode?: number;
+      reason?: string;
+    }): void => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+
+    const handleResponse = (res: IncomingMessage): void => {
+      const chunks: Buffer[] = [];
+      res.on("data", (chunk: Buffer) => chunks.push(chunk));
+      res.on("error", (err) => fail(err));
+      res.on("end", () => {
+        const raw = Buffer.concat(chunks).toString("utf8");
+        try {
+          const data = JSON.parse(raw) as {
+            ok?: boolean;
+            reason?: string;
+            responseEnvelope?: EncryptedSyncEnvelope;
+          };
+          if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300 || !data.ok) {
+            succeed({
               ok: false,
               appliedFromPeer: 0,
               totalLocal: options.engine.allRecords(true).length,
               ...(res.statusCode !== undefined ? { statusCode: res.statusCode } : {}),
-              reason: "Malformed JSON response from peer.",
+              reason: data.reason ?? `HTTP ${res.statusCode ?? 0}`,
             });
+            return;
           }
+          let appliedFromPeer = 0;
+          if (data.responseEnvelope) {
+            if (options.peerNodeId && data.responseEnvelope.senderNodeId !== options.peerNodeId) {
+              succeed({
+                ok: false,
+                appliedFromPeer: 0,
+                totalLocal: options.engine.allRecords(true).length,
+                statusCode: res.statusCode,
+                reason: `Answer came from "${data.responseEnvelope.senderNodeId}", not the paired device "${options.peerNodeId}".`,
+              });
+              return;
+            }
+            const resImport = options.engine.importEncryptedEnvelope(data.responseEnvelope);
+            if (!resImport.ok) {
+              succeed({
+                ok: false,
+                appliedFromPeer: 0,
+                totalLocal: options.engine.allRecords(true).length,
+                statusCode: res.statusCode,
+                reason: resImport.reason ?? "Invalid response envelope.",
+              });
+              return;
+            }
+            appliedFromPeer = resImport.applied;
+          }
+          succeed({
+            ok: true,
+            appliedFromPeer,
+            totalLocal: options.engine.allRecords(true).length,
+            statusCode: res.statusCode,
+          });
+        } catch {
+          succeed({
+            ok: false,
+            appliedFromPeer: 0,
+            totalLocal: options.engine.allRecords(true).length,
+            ...(res.statusCode !== undefined ? { statusCode: res.statusCode } : {}),
+            reason: "Malformed JSON response from peer.",
+          });
+        }
+      });
+    };
+
+    const headers = {
+      "Content-Type": "application/json",
+      "Content-Length": Buffer.byteLength(body),
+    };
+
+    const req =
+      protocol === "https:"
+        ? httpsRequest(
+            {
+              hostname: host,
+              port: options.port,
+              path: "/sync/merge",
+              method: "POST",
+              rejectUnauthorized: false,
+              agent: false,
+              timeout: timeoutMs,
+              headers,
+            },
+            handleResponse,
+          )
+        : httpRequest(
+            {
+              hostname: host,
+              port: options.port,
+              path: "/sync/merge",
+              method: "POST",
+              agent: false,
+              timeout: timeoutMs,
+              headers,
+            },
+            handleResponse,
+          );
+
+    const attachSocket = (socket: Socket): void => {
+      socket.once("lookup", (lookupErr: NodeJS.ErrnoException | null, address: string) => {
+        if (lookupErr) return;
+        const allowed =
+          protocol === "http:" ? Boolean(address) && isLoopbackSyncHost(address) : Boolean(address) && isPrivateLanHost(address);
+        if (!allowed) {
+          const err = new Error(
+            protocol === "http:"
+              ? `Refused plaintext http:// sync target "${host}" resolved to non-loopback address "${address || "unknown"}".`
+              : `Refused HTTPS sync target "${host}" resolved to non-LAN address "${address || "unknown"}".`,
+          );
+          req.destroy(err);
+          fail(err);
+        }
+      });
+
+      if (protocol === "https:") {
+        socket.once("secureConnect", () => {
+          const tlsSocket = socket as TLSSocket;
+          const remoteAddress = tlsSocket.remoteAddress;
+          if (!remoteAddress || !isPrivateLanHost(remoteAddress)) {
+            const err = new Error(
+              `Refused HTTPS sync target "${host}" connected to non-LAN address "${remoteAddress ?? "unknown"}".`,
+            );
+            req.destroy(err);
+            fail(err);
+            return;
+          }
+          const cert = tlsSocket.getPeerCertificate(false);
+          const raw = cert?.raw;
+          if (!raw || !Buffer.isBuffer(raw) || raw.byteLength === 0) {
+            const err = new Error(`Sync peer "${host}:${options.port}" presented no TLS certificate.`);
+            req.destroy(err);
+            fail(err);
+            return;
+          }
+          const actualPin = createHash("sha256").update(raw).digest();
+          if (
+            !expectedPin ||
+            actualPin.length !== expectedPin.length ||
+            !timingSafeEqual(actualPin, expectedPin)
+          ) {
+            const err = new Error(
+              `TLS fingerprint mismatch for sync peer "${host}:${options.port}".`,
+            );
+            req.destroy(err);
+            fail(err);
+            return;
+          }
+          // Hold HTTP headers + encrypted sync envelope strictly until BOTH private remoteAddress
+          // AND DER SHA-256 TLS pin verification succeed (0 application bytes transmitted to MITM).
+          req.write(body);
+          req.end();
         });
-      },
-    );
+      } else {
+        const writeAfterLoopbackCheck = (): void => {
+          const remoteAddress = socket.remoteAddress;
+          if (!remoteAddress || !isLoopbackSyncHost(remoteAddress)) {
+            const err = new Error(
+              `Refused plaintext http:// sync target "${host}" connected to non-loopback address "${remoteAddress ?? "unknown"}".`,
+            );
+            req.destroy(err);
+            fail(err);
+            return;
+          }
+          req.write(body);
+          req.end();
+        };
+        if (!socket.connecting) {
+          writeAfterLoopbackCheck();
+        } else {
+          socket.once("connect", writeAfterLoopbackCheck);
+        }
+      }
+    };
+
+    if (req.socket) {
+      attachSocket(req.socket);
+    } else {
+      req.once("socket", attachSocket);
+    }
+
     req.on("timeout", () => {
-      req.destroy(new Error(`Sync request to ${host}:${options.port} timed out.`));
+      const err = new Error(`Sync request to ${host}:${options.port} timed out.`);
+      req.destroy(err);
+      fail(err);
     });
-    req.on("error", reject);
-    req.write(body);
-    req.end();
+    req.on("error", (err) => fail(err));
   });
 }
