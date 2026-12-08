@@ -487,6 +487,18 @@ export function selectSpeculativeDraft(
 
 export type LlamaCliKvPrecision = "f16" | "f8_e4m3" | "q8_0" | "q4_0";
 
+export interface LlamaCliSupportedFlags {
+  /** Whether `llama-server --help` advertises `--cache-ram`. */
+  cacheRam?: boolean;
+  /**
+   * Probed MoE host-cache size CLI flag actually advertised by `--help` (e.g. `"--moe-cache-mib"`),
+   * or `null`/omitted when the binary does not advertise a MoE cache-size flag.
+   */
+  moeCacheSizeFlag?: string | null;
+  /** Whether `llama-server --help` advertises `--moe-cache-cpu-share`. */
+  moeCacheCpuShare?: boolean;
+}
+
 export interface LlamaCpp10LaunchConfig {
   modelPath: string;
   contextSize: number;
@@ -504,8 +516,12 @@ export interface LlamaCpp10LaunchConfig {
   kvCacheKeyPrecision?: LlamaCliKvPrecision;
   /** Optional independent Value cache precision (forced to `f16` when `flashAttention === false`). */
   kvCacheValuePrecision?: LlamaCliKvPrecision;
+  /** Explicit prompt-cache RAM ceiling (`--cache-ram <MiB>`). */
+  cacheRamMb?: number;
   moeCacheSizeMb?: number;
   moeCacheCpuShare?: number;
+  /** Optional probed CLI flags from `llama-server --help`; unprobed MoE cache flags are never emitted. */
+  supportedFlags?: LlamaCliSupportedFlags;
   /** Granular MoE expert CPU offloading (`--n-cpu-moe N`) for 8–12 GB VRAM cards. */
   moeCpuOffloadLayers?: number;
   /** Regex tensor override (`-ot ".ffn_.*_exps.=CPU"`) when offloading all routed MoE experts to CPU RAM. */
@@ -572,9 +588,9 @@ export function resolveMtpLaunchConfig(
 
 /**
  * Builds llama.cpp 1.0.0 CLI/server flags (`-md`, `--spec-type draft-mtp`, `-ctk`/`-ctv`,
- * unquantized `-ctkd f16`/`-ctvd f16` for MTP, `--n-cpu-moe` / `-ot`, and `--moe-cache-*`),
- * enforcing the Vulkan safety invariant that V-cache quantization is never emitted when
- * `flashAttention === false`.
+ * unquantized `-ctkd f16`/`-ctvd f16` for MTP, `--n-cpu-moe` / `-ot`, `--cache-ram`, and
+ * probed MoE cache flags when advertised by `--help`), enforcing the Vulkan safety invariant
+ * that V-cache quantization is never emitted when `flashAttention === false`.
  */
 export function buildLlamaCpp10Args(cfg: LlamaCpp10LaunchConfig): string[] {
   const args: string[] = [
@@ -619,10 +635,26 @@ export function buildLlamaCpp10Args(cfg: LlamaCpp10LaunchConfig): string[] {
     args.push("--n-cpu-moe", String(Math.trunc(cfg.moeCpuOffloadLayers)));
   }
 
-  if (typeof cfg.moeCacheSizeMb === "number" && cfg.moeCacheSizeMb > 0) {
-    args.push("--moe-cache-size", String(Math.round(cfg.moeCacheSizeMb)));
+  if (
+    typeof cfg.cacheRamMb === "number" &&
+    Number.isFinite(cfg.cacheRamMb) &&
+    cfg.cacheRamMb >= 0 &&
+    cfg.supportedFlags?.cacheRam !== false
+  ) {
+    args.push("--cache-ram", String(Math.round(cfg.cacheRamMb)));
+  }
+
+  const moeCacheFlag = cfg.supportedFlags?.moeCacheSizeFlag?.trim() || null;
+  if (
+    moeCacheFlag &&
+    /^--[a-z0-9-]+$/i.test(moeCacheFlag) &&
+    typeof cfg.moeCacheSizeMb === "number" &&
+    cfg.moeCacheSizeMb > 0
+  ) {
+    args.push(moeCacheFlag, String(Math.round(cfg.moeCacheSizeMb)));
   }
   if (
+    cfg.supportedFlags?.moeCacheCpuShare === true &&
     typeof cfg.moeCacheCpuShare === "number" &&
     cfg.moeCacheCpuShare > 0 &&
     cfg.moeCacheCpuShare <= 1

@@ -557,10 +557,10 @@ describe("PlatformAdapter & Windows/Linux backends", () => {
         },
       });
       expect(adapter.activeWorkerKind()).toBe("native");
+      expect(await adapter.abilities()).toEqual({ controls: true, controlsProblem: "", input: true });
       expect(await adapter.audioLoopback.isAvailable()).toBe(true);
       await adapter.accessibilityTree.controls({ pid: 1, title: "App" });
-      expect(commands[0]).toBe(fakeExe);
-      expect(commands[1]).toBe("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+      expect(commands).toEqual([fakeExe]);
       adapter.dispose();
       void nativeDir;
     } finally {

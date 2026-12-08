@@ -1,3 +1,5 @@
+import * as electron from "electron";
+import type { BrowserWindow } from "electron";
 import { PRIVATE_WINDOW_TITLE, type DesktopLayout, type WindowDetail } from "../core/desktop.ts";
 import type { ExclusionPolicy } from "../core/exclusionPolicy.ts";
 import { isPrivate } from "../core/watch.ts";
@@ -60,6 +62,12 @@ export interface WindowPerchControllerOptions {
   backend: PerchBackend;
   /** True when `getLayout()` returns physical pixels rather than logical DIPs (e.g. Win32/X11). */
   sourceIsPhysicalPixels?: boolean;
+  /** Optional platform override for deterministic unit tests (defaults to `process.platform`). */
+  platform?: NodeJS.Platform;
+  /** Optional stage `BrowserWindow` getter passed to Electron's `screen.screenToDipRect` on `win32`. */
+  getMainWindow?: () => BrowserWindow | null;
+  /** Optional Win32 physical-to-DIP converter override (defaults to Electron `screen.screenToDipRect`). */
+  screenToDipRect?: (window: BrowserWindow | null, physicalRect: PerchRect) => PerchRect;
   /** Companion appId/title/scriptDir used when `backend === "kwin-wayland"`. */
   kwin?: {
     appId: string;
@@ -118,6 +126,118 @@ function sameRect(a: PerchRect | null, b: PerchRect | null): boolean {
   if (a === b) return true;
   if (!a || !b) return false;
   return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+}
+
+function isValidPerchRect(rect: unknown): rect is PerchRect {
+  if (!rect || typeof rect !== "object") return false;
+  const r = rect as Record<string, unknown>;
+  return (
+    typeof r["x"] === "number" &&
+    Number.isFinite(r["x"]) &&
+    typeof r["y"] === "number" &&
+    Number.isFinite(r["y"]) &&
+    typeof r["width"] === "number" &&
+    Number.isFinite(r["width"]) &&
+    r["width"] > 0 &&
+    typeof r["height"] === "number" &&
+    Number.isFinite(r["height"]) &&
+    r["height"] > 0
+  );
+}
+
+function resolveDefaultElectronMainWindow(): BrowserWindow | null {
+  try {
+    const bwCtor = electron.BrowserWindow;
+    if (!bwCtor || typeof bwCtor.getAllWindows !== "function") return null;
+    return bwCtor.getAllWindows().find((win) => !win.isDestroyed()) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Converts a Win32/X11 window rect into Electron logical DIP coordinates.
+ *
+ * On `win32` with physical `GetWindowRect` pixels, uses Electron's `screen.screenToDipRect`
+ * so mixed-DPI multi-monitor arrangements (e.g. 4K@150% + 1080p@100%) resolve accurate
+ * per-monitor DIP origins and sizes instead of dividing global physical coordinates by one scale.
+ * Falls back to `normalizeWindowRectToDip` on non-win32 platforms or when `screen.screenToDipRect`
+ * is unavailable (e.g. unit tests without Electron).
+ */
+export function convertPhysicalWindowRectToDip(
+  rawRect: PerchRect,
+  options: {
+    sourceIsPhysicalPixels?: boolean;
+    dpiScale?: number;
+    displays: readonly PerchDisplay[];
+    platform?: NodeJS.Platform;
+    getMainWindow?: () => BrowserWindow | null;
+    screenToDipRect?: (window: BrowserWindow | null, physicalRect: PerchRect) => PerchRect;
+  },
+): { dipRect: PerchRect; scaleFactor: number; usedScreenToDipRect: boolean } {
+  const roundedRaw: PerchRect = {
+    x: Math.round(rawRect.x),
+    y: Math.round(rawRect.y),
+    width: Math.max(1, Math.round(rawRect.width)),
+    height: Math.max(1, Math.round(rawRect.height)),
+  };
+
+  if (!options.sourceIsPhysicalPixels) {
+    const dipRect = normalizeWindowRectToDip(roundedRaw, {
+      sourceIsPhysicalPixels: false,
+      dpiScale: options.dpiScale,
+    });
+    const scaleFactor =
+      typeof options.dpiScale === "number" && Number.isFinite(options.dpiScale) && options.dpiScale > 0
+        ? options.dpiScale
+        : resolveDisplayForRect(options.displays, dipRect).scaleFactor;
+    return { dipRect, scaleFactor, usedScreenToDipRect: false };
+  }
+
+  const platform = options.platform ?? process.platform;
+  if (platform === "win32") {
+    const converter =
+      options.screenToDipRect ??
+      (typeof electron.screen?.screenToDipRect === "function"
+        ? (win: BrowserWindow | null, rect: PerchRect) => electron.screen.screenToDipRect(win, rect)
+        : null);
+    if (converter) {
+      try {
+        const mainWin = options.getMainWindow
+          ? options.getMainWindow()
+          : resolveDefaultElectronMainWindow();
+        const converted = converter(mainWin, roundedRaw);
+        if (isValidPerchRect(converted)) {
+          const dipRect: PerchRect = {
+            x: Math.round(converted.x),
+            y: Math.round(converted.y),
+            width: Math.max(1, Math.round(converted.width)),
+            height: Math.max(1, Math.round(converted.height)),
+          };
+          const resolvedDisplay = resolveDisplayForRect(options.displays, dipRect);
+          const scaleFactor =
+            typeof options.dpiScale === "number" &&
+            Number.isFinite(options.dpiScale) &&
+            options.dpiScale > 0
+              ? options.dpiScale
+              : resolvedDisplay.scaleFactor;
+          return { dipRect, scaleFactor, usedScreenToDipRect: true };
+        }
+      } catch {
+        // Fall through to pure scalar normalization when Electron screen API is unavailable.
+      }
+    }
+  }
+
+  const inferredScale =
+    typeof options.dpiScale === "number" && Number.isFinite(options.dpiScale) && options.dpiScale > 0
+      ? options.dpiScale
+      : resolveDisplayForRect(options.displays, roundedRaw).scaleFactor;
+  const dipRect = normalizeWindowRectToDip(roundedRaw, {
+    sourceIsPhysicalPixels: true,
+    dpiScale: inferredScale,
+  });
+  return { dipRect, scaleFactor: inferredScale, usedScreenToDipRect: false };
 }
 
 /**
@@ -747,14 +867,13 @@ export class WindowPerchController {
       width: active.width,
       height: active.height,
     };
-    const inferredScale =
-      active.dpiScale ??
-      (this.options.sourceIsPhysicalPixels
-        ? resolveDisplayForRect(displays, rawRect).scaleFactor
-        : 1);
-    const dipRect = normalizeWindowRectToDip(rawRect, {
+    const { dipRect, scaleFactor: inferredScale } = convertPhysicalWindowRectToDip(rawRect, {
       sourceIsPhysicalPixels: this.options.sourceIsPhysicalPixels,
-      dpiScale: inferredScale,
+      dpiScale: active.dpiScale,
+      displays,
+      platform: this.options.platform,
+      getMainWindow: this.options.getMainWindow,
+      screenToDipRect: this.options.screenToDipRect,
     });
 
     if (dipRect.width < 160 || dipRect.height < 90) {
