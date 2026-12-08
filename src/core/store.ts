@@ -2,20 +2,21 @@ import { chmodSync, existsSync, lstatSync, mkdirSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import { DatabaseSync, type StatementSync, type SQLInputValue } from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
+import { detectExistingCiphertextSync } from "./cryptoPrimitives.ts";
+import { assertDataDirWritable } from "./dataDirFreeze.ts";
+import { EncryptedStore } from "./encryptedStore.ts";
+import { isSealedVector, openVectorBytes, sealVectorBytes } from "./sealedColumns.ts";
+import { noteBroughtIn, plainFileIsHers } from "./sealedSince.ts";
+import { resolveDefaultEncryptedStoreOptions } from "./secrets.ts";
 import {
   createSqlitePreMigrationBackupSync,
-  detectExistingCiphertextSync,
-  EncryptedStore,
   migrateStorePlaintextToSealedSync,
   probeSqliteMigrationNeedSync,
+  registerHerStoreOpener,
   sealingWouldChangeRows,
   sealStoreRowsInTransaction,
   storeMayNeedSealing,
-} from "./encryptedStore.ts";
-import { assertDataDirWritable } from "./dataDirFreeze.ts";
-import { resolveDefaultEncryptedStoreOptions } from "./secrets.ts";
-import { isSealedVector, openVectorBytes, sealVectorBytes } from "./sealedColumns.ts";
-import { noteBroughtIn, plainFileIsHers } from "./sealedSince.ts";
+} from "./storeMigration.ts";
 
 /**
  * Her records in one database file on this computer: the conversations word for word
@@ -1283,3 +1284,5 @@ export function unpackVector(
   copy.set(bytes);
   return new Float32Array(copy.buffer);
 }
+
+registerHerStoreOpener((file, options) => HerStore.open(file, options));
