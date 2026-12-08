@@ -136,8 +136,10 @@ import {
   acquireDedicated2DContext,
   Canvas2DAvatarRenderer,
   createBrowserImageAssetLoader,
+  type BrowserImageLike,
   type Canvas2DContextLike,
 } from "./canvas2dStage.ts";
+import { getBundledYield2DOptions } from "./bundled2dRig.ts";
 import {
   CortanaHologramController,
   type CortanaHologramOptions,
@@ -654,6 +656,88 @@ interface Rig {
 }
 
 /** The 3D character: loads the model and keeps it alive with small procedural motion. */
+export type StageHardwareTier =
+  | "8gb"
+  | "12gb"
+  | "16gb"
+  | "24gb"
+  | "32gb"
+  | "enterprise"
+  | "desktop"
+  | "laptop"
+  | "battery"
+  | "low-power";
+
+/**
+ * Computes Babylon.js `hardwareScalingLevel` (`1 / effectiveDpr`) for crisp HiDPI rendering
+ * bounded by hardware tier & low-power / battery state:
+ * - `>= 16 GB` / `desktop`: cap effective DPR at `Math.min(dpr, 1.75)`
+ * - `12 GB` / `laptop`:     cap effective DPR at `Math.min(dpr, 1.5)`
+ * - `8 GB` / low-power / battery: lock effective DPR at `1.0` (`hardwareScalingLevel = 1`)
+ */
+export function computeStageHardwareScalingLevel(
+  dpr: number,
+  tier: StageHardwareTier | string = "desktop",
+  lowPower = false,
+): number {
+  if (lowPower) return 1;
+  const normalized = String(tier ?? "desktop")
+    .trim()
+    .toLowerCase();
+  if (
+    normalized === "8gb" ||
+    normalized === "8" ||
+    normalized === "low-power" ||
+    normalized === "lowpower" ||
+    normalized === "battery"
+  ) {
+    return 1;
+  }
+  const safeDpr = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+  const maxDpr =
+    normalized === "12gb" || normalized === "12" || normalized === "laptop" ? 1.5 : 1.75;
+  const effectiveDpr = Math.max(1, Math.min(safeDpr, maxDpr));
+  return 1 / effectiveDpr;
+}
+
+export interface StageYield2DStatus {
+  yielded: boolean;
+  source: "none" | "manifest" | "portrait-snapshot" | "procedural";
+  manifestName: string | null;
+  loadedAssets: number;
+}
+
+function decodePortraitSnapshotDataUrl(dataUrl: string): Promise<unknown | null> {
+  if (!dataUrl || !dataUrl.startsWith("data:image/")) {
+    return Promise.resolve(null);
+  }
+  const globalImage = (globalThis as unknown as { Image?: new () => BrowserImageLike }).Image;
+  if (typeof globalImage !== "function") {
+    return Promise.resolve({ src: dataUrl });
+  }
+  return new Promise<unknown | null>((resolve) => {
+    const img = new globalImage();
+    let settled = false;
+    const finish = (value: unknown | null): void => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) clearTimeout(timer);
+      img.onload = null;
+      img.onerror = null;
+      resolve(value);
+    };
+    const timer =
+      typeof setTimeout === "function" ? setTimeout(() => finish(null), 2000) : null;
+    img.decoding = "async";
+    img.onload = () => finish((img.naturalWidth ?? 1) > 0 ? img : null);
+    img.onerror = () => finish(null);
+    img.src = dataUrl;
+    if (img.complete && (img.naturalWidth ?? 0) > 0) {
+      finish(img);
+    }
+  });
+}
+
 export class Stage {
   private readonly canvas: HTMLCanvasElement;
   private readonly canvas2d: HTMLCanvasElement | null;
@@ -809,7 +893,16 @@ export class Stage {
   private suspended = false;
   private gpuYieldedTo2D = false;
   private yield2DRenderer: Canvas2DAvatarRenderer | null = null;
+  private yield2DCtx: Canvas2DContextLike | null = null;
+  private yield2DPortraitImage: unknown | null = null;
+  private yield2DCachedPortraitDataUrl: string | null = null;
+  private yield2DSource: StageYield2DStatus["source"] = "none";
+  private yield2DManifestName: string | null = null;
   private visibilityListenerCleanup: (() => void) | null = null;
+  private resizeListenerCleanup: (() => void) | null = null;
+  private dprMediaCleanup: (() => void) | null = null;
+  private hardwareTier: StageHardwareTier = "desktop";
+  private appliedHardwareScalingLevel = 1;
   private characterStateFrame: CharacterStateFrame | null = null;
   private readonly avatarHiddenFallbackListeners = new Set<(frame: CharacterStateFrame) => void>();
   private livelyUntil = 0;
@@ -839,15 +932,24 @@ export class Stage {
   /** Sets up the scene. Hair and cloth physics are loaded first; the character still works without them. */
   static async create(
     canvas: HTMLCanvasElement,
-    options: { canvas2d?: HTMLCanvasElement | null } = {},
+    options: {
+      canvas2d?: HTMLCanvasElement | null;
+      hardwareTier?: StageHardwareTier;
+      lowPower?: boolean;
+    } = {},
   ): Promise<Stage> {
-    const engine = new Engine(canvas, true, {
-      alpha: true,
-      premultipliedAlpha: true,
-      stencil: true,
-      preserveDrawingBuffer: false,
-      powerPreference: "low-power",
-    });
+    const engine = new Engine(
+      canvas,
+      true,
+      {
+        alpha: true,
+        premultipliedAlpha: true,
+        stencil: true,
+        preserveDrawingBuffer: false,
+        powerPreference: "low-power",
+      },
+      true,
+    );
     // Lets the loader's spherical deformation (smoother elbows and knees) work.
     SdefInjector.OverrideEngineCreateEffect(engine);
     const scene = new Scene(engine);
@@ -875,7 +977,10 @@ export class Stage {
     if (resolvedCanvas2d === canvas) {
       resolvedCanvas2d = null;
     }
-    return new Stage(canvas, resolvedCanvas2d, engine, scene, physics, physicsRuntime);
+    return new Stage(canvas, resolvedCanvas2d, engine, scene, physics, physicsRuntime, {
+      hardwareTier: options.hardwareTier,
+      lowPower: options.lowPower,
+    });
   }
 
   private constructor(
@@ -885,6 +990,7 @@ export class Stage {
     scene: Scene,
     physics: MmdBulletPhysics | null,
     physicsRuntime: MultiPhysicsRuntime | null,
+    options: { hardwareTier?: StageHardwareTier; lowPower?: boolean } = {},
   ) {
     this.canvas = canvas;
     this.canvas2d = canvas2d;
@@ -893,6 +999,11 @@ export class Stage {
     this.physicsRuntime = physicsRuntime;
     this.hasPhysics = physics !== null;
     this.physicsRegistered = physicsRuntime !== null;
+    this.hardwareTier = options.hardwareTier ?? "desktop";
+    this.lowPower = options.lowPower === true;
+    if (this.lowPower) {
+      this.fpsLimiter.setLowPower(true);
+    }
     this.cortanaHologram = new CortanaHologramController(this.scene);
     this.scene.clearColor = new Color4(0, 0, 0, 0);
     this.scene.ambientColor = new Color3(0.5, 0.5, 0.5);
@@ -950,12 +1061,31 @@ export class Stage {
       }
     }
 
+    this.syncHardwareScalingLevel(false);
     this.syncPhysicsPauseState();
     this.scheduleImmediateTick();
 
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      const onWindowResize = (): void => {
+        if (this.disposed) return;
+        this.syncHardwareScalingLevel(true);
+        this.sync2DCanvasBackingSize();
+        if (this.isHologramActive()) {
+          this.applyOffAxisHologramCamera();
+        }
+        this.stir();
+        this.watchDprChanges();
+      };
+      window.addEventListener("resize", onWindowResize);
+      this.resizeListenerCleanup = () => {
+        window.removeEventListener?.("resize", onWindowResize);
+      };
+      this.watchDprChanges();
+    }
+
     if (typeof ResizeObserver !== "undefined") {
       this.resizeObserver = new ResizeObserver(() => {
-        this.engine.resize();
+        this.syncHardwareScalingLevel(true);
         this.sync2DCanvasBackingSize();
         if (this.isHologramActive()) {
           this.applyOffAxisHologramCamera();
@@ -964,6 +1094,80 @@ export class Stage {
       });
       this.resizeObserver.observe(canvas);
     }
+  }
+
+  private readCurrentDpr(): number {
+    if (typeof window === "undefined") return 1;
+    const raw = (window as { devicePixelRatio?: number }).devicePixelRatio;
+    return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? raw : 1;
+  }
+
+  private syncHardwareScalingLevel(resizeFirst = true): number {
+    const dpr = this.readCurrentDpr();
+    const targetLevel = computeStageHardwareScalingLevel(dpr, this.hardwareTier, this.lowPower);
+    // Sync Babylon's internal `_lastDevicePixelRatio` via `resize()` BEFORE applying the
+    // tier-capped hardware scaling level so DPR changes across monitors never double-scale.
+    if (resizeFirst) {
+      this.engine.resize();
+    }
+    this.appliedHardwareScalingLevel = targetLevel;
+    this.engine.setHardwareScalingLevel(targetLevel);
+    return targetLevel;
+  }
+
+  private watchDprChanges(): void {
+    if (this.dprMediaCleanup) {
+      this.dprMediaCleanup();
+      this.dprMediaCleanup = null;
+    }
+    if (this.disposed || typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const dpr = this.readCurrentDpr();
+    let mql: MediaQueryList | null = null;
+    try {
+      mql = window.matchMedia(`(resolution: ${dpr}dppx)`);
+    } catch {
+      return;
+    }
+    if (!mql || typeof mql.addEventListener !== "function") return;
+    const onDprChange = (): void => {
+      if (this.disposed) return;
+      this.syncHardwareScalingLevel(true);
+      this.sync2DCanvasBackingSize();
+      if (this.isHologramActive()) {
+        this.applyOffAxisHologramCamera();
+      }
+      this.stir();
+      this.watchDprChanges();
+    };
+    mql.addEventListener("change", onDprChange);
+    this.dprMediaCleanup = () => {
+      mql?.removeEventListener?.("change", onDprChange);
+    };
+  }
+
+  /** Updates the active hardware VRAM tier and recalculates HiDPI hardware scaling. */
+  setHardwareTier(tier: StageHardwareTier): number {
+    this.hardwareTier = tier;
+    const level = this.syncHardwareScalingLevel(false);
+    this.stir();
+    return level;
+  }
+
+  /** Returns the currently applied Babylon.js hardware scaling level (`1 / effectiveDpr`). */
+  getHardwareScalingLevel(): number {
+    return this.appliedHardwareScalingLevel;
+  }
+
+  /** Returns live diagnostics for GPU-yield 2D rendering mode and its active visual source. */
+  getYield2DStatus(): StageYield2DStatus {
+    return {
+      yielded: this.gpuYieldedTo2D,
+      source: this.yield2DSource,
+      manifestName: this.yield2DManifestName,
+      loadedAssets: this.yield2DRenderer?.getLoadedAssetCount() ?? 0,
+    };
   }
 
   get hasModel(): boolean {
@@ -1194,8 +1398,10 @@ export class Stage {
 
   /**
    * Real GPU-yield 2D mode (`A-7`): suspends WebGL 3D rendering & physics immediately and
-   * renders Astra onto the dedicated `<canvas id="stage-2d">` with live blink, visemes,
-   * gaze, and mood at zero WebGL overhead.
+   * renders Astra onto the dedicated `<canvas id="stage-2d">` using the bundled MIT 2D layered
+   * sprite rig (`assets/models/sample-2d-rig/rig.json`) by default — with live blink, visemes,
+   * gaze, and mood at zero WebGL draw calls — gracefully falling back to a cached 2D avatar
+   * portrait snapshot or `drawProcedural2DCompanion` only if the manifest fails to load.
    */
   async yieldGpuTo2D(
     options: {
@@ -1203,8 +1409,24 @@ export class Stage {
       baseUrl?: string;
       ctx?: Canvas2DContextLike | null;
       loadAsset?: (assetPath: string) => Promise<unknown>;
+      portraitSnapshot?: string | null;
     } = {},
   ): Promise<{ yielded: true; mode: "2d-sprite"; webglPaused: true }> {
+    // Capture an optional 2D portrait snapshot BEFORE hiding the WebGL canvas (zero extra WebGL
+    // draw calls) so we have a graceful visual fallback if a 2D manifest ever fails to load.
+    if (!this.gpuYieldedTo2D && this.rig && this.rig.kind !== "sprite2d") {
+      try {
+        if (typeof this.canvas.toDataURL === "function") {
+          const captured = this.canvas.toDataURL("image/png");
+          if (typeof captured === "string" && captured.startsWith("data:image/")) {
+            this.yield2DCachedPortraitDataUrl = captured;
+          }
+        }
+      } catch {
+        // Ignore tainted or headless canvas snapshot errors cleanly.
+      }
+    }
+
     this.gpuYieldedTo2D = true;
     this.syncPhysicsPauseState();
     this.sync2DCanvasBackingSize();
@@ -1215,16 +1437,68 @@ export class Stage {
         await this.yield2DRenderer.dispose();
         this.yield2DRenderer = null;
       }
+      this.yield2DPortraitImage = null;
+      this.yield2DSource = "none";
+      this.yield2DManifestName = null;
+
       const ctx = options.ctx !== undefined ? options.ctx : acquireDedicated2DContext(this.canvas2d);
-      const renderer = new Canvas2DAvatarRenderer({
-        ctx,
-        baseUrl: options.baseUrl,
-        loadAsset: options.loadAsset,
-      });
-      if (options.manifest) {
-        await renderer.load(options.manifest);
+      this.yield2DCtx = ctx;
+
+      let resolvedManifest = options.manifest;
+      let resolvedLoadAsset = options.loadAsset;
+      if (!resolvedManifest) {
+        try {
+          const bundled = getBundledYield2DOptions();
+          resolvedManifest = bundled.manifest;
+          if (!resolvedLoadAsset && !options.baseUrl) {
+            resolvedLoadAsset = bundled.loadAsset;
+          }
+        } catch (error) {
+          console.warn("[stage] bundled sample-2d-rig unavailable; using fallback:", error);
+        }
       }
-      this.yield2DRenderer = renderer;
+
+      let loadedManifestRenderer: Canvas2DAvatarRenderer | null = null;
+      if (resolvedManifest) {
+        const candidate = new Canvas2DAvatarRenderer({
+          ctx,
+          baseUrl: options.baseUrl,
+          loadAsset: resolvedLoadAsset,
+        });
+        try {
+          await candidate.load(resolvedManifest);
+          if (candidate.getLoadedAssetCount() > 0) {
+            loadedManifestRenderer = candidate;
+            this.yield2DSource = "manifest";
+            this.yield2DManifestName = resolvedManifest.name;
+          } else {
+            await candidate.dispose();
+          }
+        } catch (error) {
+          console.warn("[stage] 2D yield rig failed to load; falling back:", error);
+          await candidate.dispose();
+        }
+      }
+
+      if (loadedManifestRenderer) {
+        this.yield2DRenderer = loadedManifestRenderer;
+      } else {
+        // Fallback 1: cached 2D avatar portrait snapshot (when available and decodable).
+        const snapshotUrl =
+          options.portraitSnapshot !== undefined
+            ? options.portraitSnapshot
+            : this.yield2DCachedPortraitDataUrl;
+        const portraitImg = snapshotUrl ? await decodePortraitSnapshotDataUrl(snapshotUrl) : null;
+        if (portraitImg) {
+          this.yield2DPortraitImage = portraitImg;
+          this.yield2DSource = "portrait-snapshot";
+          this.yield2DRenderer = null;
+        } else {
+          // Fallback 2 (last resort): lightweight zero-WebGL procedural 2D companion.
+          this.yield2DRenderer = new Canvas2DAvatarRenderer({ ctx });
+          this.yield2DSource = "procedural";
+        }
+      }
     }
 
     // Draw one immediate 2D frame so `#stage-2d` is never blank on transition.
@@ -1245,6 +1519,10 @@ export class Stage {
       void this.yield2DRenderer.dispose();
       this.yield2DRenderer = null;
     }
+    this.yield2DCtx = null;
+    this.yield2DPortraitImage = null;
+    this.yield2DSource = "none";
+    this.yield2DManifestName = null;
     const still2D = this.rig?.kind === "sprite2d";
     this.setCanvasVisibilityForMode(still2D);
     this.syncPhysicsPauseState();
@@ -1423,12 +1701,12 @@ export class Stage {
     return this.fpsLimiter.getCap();
   }
 
-  /** Caps stage FPS (30/15/4) and lowers render resolution scaling for battery-conscious laptops. */
+  /** Caps stage FPS (30/15/4) and locks DPR scaling to 1.0x for battery-conscious laptops. */
   setLowPowerMode(on: boolean): void {
     if (on === this.lowPower) return;
     this.lowPower = on;
     this.fpsLimiter.setLowPower(on);
-    this.engine.setHardwareScalingLevel(on ? 1.5 : 1);
+    this.syncHardwareScalingLevel(false);
     this.stir();
   }
 
@@ -2058,6 +2336,10 @@ export class Stage {
   /** Updates non-secret BYO custom brain & VRAM budget telemetry for `window.aichanDebug()`. */
   setCustomBrainTelemetry(status: CustomBrainDebugTelemetry): void {
     this.customBrainTelemetry = structuredClone(status);
+    if (status.resolvedVramTier && status.resolvedVramTier !== this.hardwareTier) {
+      this.hardwareTier = status.resolvedVramTier;
+      this.syncHardwareScalingLevel(false);
+    }
   }
 
   getCustomBrainTelemetry(): CustomBrainDebugTelemetry | null {
@@ -3399,6 +3681,8 @@ export class Stage {
         focusCompanyMode: this.focusCompanyMode,
         musicReactive: this.getMusicReactiveState(),
         renderLoop: this.getRenderLoopStatus(),
+        yield2D: this.getYield2DStatus(),
+        hardwareScalingLevel: this.appliedHardwareScalingLevel,
         characterState: this.getCharacterStateFrame(),
         webcamPresence: this.getWebcamPresenceStatus(),
         webcamParallax: this.getWebcamParallaxOffset(),
@@ -3834,9 +4118,25 @@ export class Stage {
       safeDt,
     );
 
-    if (this.gpuYieldedTo2D && this.yield2DRenderer && this.rig?.kind !== "sprite2d") {
+    if (this.gpuYieldedTo2D && this.rig?.kind !== "sprite2d") {
       const drive = this.build2DDriveState(this.mouthOpen);
-      this.yield2DRenderer.renderFrame(drive);
+      if (this.yield2DRenderer) {
+        this.yield2DRenderer.renderFrame(drive);
+      } else if (this.yield2DPortraitImage && this.yield2DCtx) {
+        const ctx = this.yield2DCtx;
+        const cw = ctx.canvas?.width || this.canvas2d?.width || 280;
+        const ch = ctx.canvas?.height || this.canvas2d?.height || 430;
+        ctx.clearRect(0, 0, cw, ch);
+        const breathe = 1 + Math.sin(this.clock * 2.1) * 0.008;
+        const px = (drive.parallax?.offsetX ?? 0) * cw * 0.04;
+        const py = -(drive.parallax?.offsetY ?? 0) * ch * 0.03;
+        ctx.save();
+        ctx.globalAlpha = 1;
+        ctx.translate(cw * 0.5 + px, ch * 0.5 + py);
+        ctx.scale(breathe, breathe);
+        ctx.drawImage(this.yield2DPortraitImage, -cw * 0.5, -ch * 0.5, cw, ch);
+        ctx.restore();
+      }
     } else {
       this.runStageLayers(safeDt);
     }
@@ -4363,6 +4663,14 @@ export class Stage {
       this.visibilityListenerCleanup();
       this.visibilityListenerCleanup = null;
     }
+    if (this.resizeListenerCleanup) {
+      this.resizeListenerCleanup();
+      this.resizeListenerCleanup = null;
+    }
+    if (this.dprMediaCleanup) {
+      this.dprMediaCleanup();
+      this.dprMediaCleanup = null;
+    }
     if (this.reactionRevertTimer !== null) {
       window.clearTimeout(this.reactionRevertTimer);
       this.reactionRevertTimer = null;
@@ -4372,6 +4680,11 @@ export class Stage {
       void this.yield2DRenderer.dispose();
       this.yield2DRenderer = null;
     }
+    this.yield2DCtx = null;
+    this.yield2DPortraitImage = null;
+    this.yield2DCachedPortraitDataUrl = null;
+    this.yield2DSource = "none";
+    this.yield2DManifestName = null;
     this.cortanaHologram.dispose();
     this.hologramEnabled = false;
     this.activeWindowDir = null;

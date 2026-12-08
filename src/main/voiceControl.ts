@@ -1,8 +1,20 @@
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { app, type BrowserWindow } from "electron";
+import type { DesktopApp } from "../core/apps.ts";
 import type { Brain } from "../core/brain.ts";
 import type { Config, ConfigStore } from "../core/config.ts";
+import {
+  parseFastVoiceCommand,
+  tryHandleFastVoiceCommand,
+  warmFastVoiceEarcons,
+  type FastVoiceAudioFrame,
+  type FastVoiceCommandContext,
+  type FastVoiceCommandResult,
+  type FastVoiceLatencyTelemetry,
+  type FastVoiceTimerManager,
+} from "../core/fastVoiceCommands.ts";
+import type { GameWatch } from "../core/gameWatch.ts";
 import {
   dispatchVoiceCommand,
   type GuidedCoach,
@@ -15,7 +27,9 @@ import {
   type MayDownloadHelper,
 } from "../core/helperModels.ts";
 import { LANGUAGES, type LanguageCode } from "../core/languages.ts";
+import type { MissionInboxStore } from "../core/missionInbox.ts";
 import { modelsDir, resolveBundledRoot, voiceEnvPython } from "../core/paths.ts";
+import { TOOLS, toolVerdict } from "../core/permissions.ts";
 import type { ResourceGovernor } from "../core/resourceGovernor.ts";
 import {
   isDeicticUtterance,
@@ -329,6 +343,25 @@ export interface VoiceControllerDeps {
   guidedCoach?: GuidedCoach | (() => GuidedCoach | null);
   /** Optional custom voice command handlers merged into `dispatchVoiceCommand`. */
   voiceCommandHandlers?: Partial<VoiceCommandHandlers>;
+  /** Optional durable timer manager for zero-LLM fast voice timer commands. */
+  fastVoiceTimers?: FastVoiceTimerManager | (() => FastVoiceTimerManager | null);
+  /** Optional Mission Inbox store for zero-LLM fast voice status/stop/undo commands. */
+  missionInbox?: MissionInboxStore | (() => MissionInboxStore | null);
+  /** Optional GameWatch instance for fast-voice latency telemetry. */
+  gameWatch?: Pick<GameWatch, "current"> | (() => Pick<GameWatch, "current"> | null);
+  /** Optional lock-screen predicate preserving locked-screen security invariants on voice commands. */
+  isScreenLocked?: () => boolean;
+  /** Optional pending-approval predicate preserving approval invariants on voice commands. */
+  hasPendingApproval?: () => boolean;
+  /** Optional overrides and observers for desktop `tryHandleFastVoiceCommand` wiring. */
+  fastVoice?: {
+    listApps?: () => Promise<DesktopApp[]>;
+    openApp?: (id: string) => Promise<DesktopApp>;
+    checkAppPermission?: FastVoiceCommandContext["checkAppPermission"];
+    onAudioFrame?: (frame: FastVoiceAudioFrame) => void;
+    onResult?: (result: FastVoiceCommandResult) => void;
+    onTelemetry?: (telemetry: FastVoiceLatencyTelemetry) => void;
+  };
   /** Optional legacy software NLMS AEC override for tests (unused on default WebRTC-APM hot path). */
   aec?: NlmsEchoCanceller;
   /** Optional BargeInController override for tests. */
@@ -437,13 +470,16 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   let interruptedForCurrentSpeech = false;
   let pendingSpatialContext: SpatialContext | null = null;
   let pendingSpatialPromise: Promise<SpatialContext | null> | null = null;
+  let spatialCaptureGen = 0;
   let currentMood: Mood = "neutral";
   let lastFillerAtMs = 0;
   let explicitPushToTalk = false;
   let gameModeActive = false;
+  const pendingPermissionIds = new Set<string>();
   const MAX_TONE_PCM_SAMPLES = 16_000 * 5;
   let utterancePcmChunks: Float32Array[] = [];
   let utterancePcmSamples = 0;
+  let pendingVadTrimmedAudio: Float32Array | null = null;
   let activeCallHushingMonitor: CallHushingMonitor | null = deps.callHushingMonitor ?? null;
   let callHushingSignalState: CallHushingSignal = activeCallHushingMonitor
     ? activeCallHushingMonitor.getSignal()
@@ -454,6 +490,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   const legacyRefRing = legacyAec ? new PlaybackReferenceRing() : null;
   const bargeIn = deps.bargeInController ?? new BargeInController();
   const fillerCache = new VoiceMicroFillerCache();
+  warmFastVoiceEarcons();
   const nowDate = deps.now ?? (() => new Date());
   const currentProsody = (): ProsodyHints => ({
     ...computeProsodyModulation(currentMood, { lateNight: isLateNightHour(nowDate()) }),
@@ -467,6 +504,14 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     fallbackSpatialBinder;
   const resolveGuidedCoach = (): GuidedCoach | undefined =>
     (typeof deps.guidedCoach === "function" ? deps.guidedCoach() : deps.guidedCoach) ?? undefined;
+  const resolveFastVoiceTimers = (): FastVoiceTimerManager | null =>
+    (typeof deps.fastVoiceTimers === "function"
+      ? deps.fastVoiceTimers()
+      : deps.fastVoiceTimers) ?? null;
+  const resolveMissionInbox = (): MissionInboxStore | null =>
+    (typeof deps.missionInbox === "function" ? deps.missionInbox() : deps.missionInbox) ?? null;
+  const resolveGameWatch = (): Pick<GameWatch, "current"> | null =>
+    (typeof deps.gameWatch === "function" ? deps.gameWatch() : deps.gameWatch) ?? null;
   /** Rebuilds of the voice wait their turn here, so two never overlap and leave a server behind. */
   let voiceRebuild: Promise<void> = Promise.resolve();
 
@@ -554,9 +599,18 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   function clearUtterancePcm(): void {
     utterancePcmChunks = [];
     utterancePcmSamples = 0;
+    pendingVadTrimmedAudio = null;
   }
 
-  function takeUtterancePcm(): Float32Array {
+  function takeUtteranceTonePcm(): Float32Array {
+    // Prefer `Listener`'s VAD-trimmed utterance PCM so pre-speech room noise cannot skew vocal
+    // tone classification; fall back to the bounded raw PCM ring only when VAD audio is absent.
+    const vadAudio =
+      pendingVadTrimmedAudio && pendingVadTrimmedAudio.length > 0 ? pendingVadTrimmedAudio : null;
+    if (vadAudio) {
+      clearUtterancePcm();
+      return vadAudio;
+    }
     if (utterancePcmSamples === 0 || utterancePcmChunks.length === 0) {
       clearUtterancePcm();
       return new Float32Array(0);
@@ -616,10 +670,13 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   }
 
   function captureSpatialForTurn(): Promise<SpatialContext | null> {
+    const gen = ++spatialCaptureGen;
     const captureTask = resolveSpatialBinder()
       .capture()
       .then((ctx) => {
-        pendingSpatialContext = ctx;
+        if (gen === spatialCaptureGen) {
+          pendingSpatialContext = ctx;
+        }
         return ctx;
       })
       .catch(() => null);
@@ -657,6 +714,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     // A-3b: During an active OS call (Discord, Zoom, Meet, Teams, etc.), automatically hush
     // always-listening / wake-word interruptions while still allowing explicit push-to-talk / click.
     if (callHushingSignalState.active && nameRequired() && !explicitPushToTalk) {
+      clearUtterancePcm();
       return;
     }
     if (process.env["AI_CHAN_DEBUG"]) console.log(`[debug] heard: ${JSON.stringify(text)}`);
@@ -676,7 +734,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
             : {}),
           ...(deps.minWakeSnrDb !== undefined ? { minSnrDb: deps.minWakeSnrDb } : {}),
         });
-        if (!gate.accepted) return;
+        if (!gate.accepted) {
+          clearUtterancePcm();
+          return;
+        }
         rest = gate.remainder;
       } else {
         rest = afterWakeName(
@@ -686,7 +747,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         );
       }
       // Not addressed to her, and not a follow-up to what she just said: not for her.
-      if (rest === null && !conversationOpen()) return;
+      if (rest === null && !conversationOpen()) {
+        clearUtterancePcm();
+        return;
+      }
       if (rest !== null) {
         // Her name was said: come forward, wherever she was.
         const window = deps.mainWindow();
@@ -695,6 +759,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         conversationOpenUntil = Date.now() + CONVERSATION_WINDOW_MS;
         if (rest.length === 0) {
           // Just her name. Answer at once, without waiting on a whole reply, and listen.
+          clearUtterancePcm();
           playMicroFiller("wake");
           sendVoice({ type: "heard", text, noReply: true });
           if (!voiceMuted && speaker?.canSpeak) {
@@ -710,8 +775,17 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     }
     conversationOpenUntil = Date.now() + CONVERSATION_WINDOW_MS;
 
+    // Snapshot VAD-trimmed utterance PCM synchronously before any await so a subsequent
+    // utterance cannot overwrite or bleed into this turn's vocal tone classification.
+    const capturedPcm = takeUtteranceTonePcm();
+
     // O-3a: Do NOT intercept "show me how to ..." before Brain — let Brain answer directly.
     // Only route step navigation commands when an explicit GuidedCoach session is already active.
+    const isLocked = deps.isScreenLocked?.() === true;
+    const isHandsOff = deps.config.value.handsOff === true;
+    const pendingApproval =
+      pendingPermissionIds.size > 0 || deps.hasPendingApproval?.() === true;
+    const parsedFast = parseFastVoiceCommand(said);
     const activeCoach = resolveGuidedCoach();
     const coachActive = activeCoach?.getSession()?.active === true;
     const commandHandlers: VoiceCommandHandlers = {
@@ -723,25 +797,168 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
             coachStop: () => activeCoach.stop(),
           }
         : {}),
-      stopListening: () => setListening(false),
-      setHandsOff: (enabled) => deps.config.update({ handsOff: enabled }),
+      // Route mute/unmute variants to `tryHandleFastVoiceCommand` so `muteState()` and
+      // instant earcons stay consistent; keep "stop listening" / "go to sleep" routed here.
+      ...(parsedFast?.kind === "mute" ? {} : { stopListening: () => setListening(false) }),
+      // Preserve lock-screen security: allow fail-closed "hands off", block "resume hands" while locked.
+      setHandsOff: (enabled) => {
+        if (isLocked && !enabled) return;
+        return deps.config.update({ handsOff: enabled });
+      },
       ...deps.voiceCommandHandlers,
     };
     const cmdResult = await dispatchVoiceCommand(said, commandHandlers);
     if (cmdResult.handled) {
+      spatialCaptureGen += 1;
+      pendingSpatialPromise = null;
+      pendingSpatialContext = null;
       sendVoice({ type: "heard", text: said, noReply: true });
       return;
     }
 
-    if (pendingSpatialPromise) {
-      await Promise.race([
-        pendingSpatialPromise,
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 800)),
-      ]);
-      pendingSpatialPromise = null;
+    // Zero-LLM desktop fast voice command path (< 30 ms): handles safe deterministic local
+    // commands (mute/unmute, quiet/stop, quick status, timers, permitted app launches) without
+    // hitting the LLM while strictly preserving handsOff / screen-locked / approval invariants.
+    if (parsedFast) {
+      const blockedByLock =
+        isLocked &&
+        !(parsedFast.kind === "stop" || (parsedFast.kind === "mute" && parsedFast.muted));
+      const blockedMutation =
+        (parsedFast.kind === "undo" && (isHandsOff || pendingApproval)) ||
+        (parsedFast.kind === "timer" && parsedFast.subcommand !== "status" && pendingApproval);
+      if (blockedByLock || blockedMutation) {
+        spatialCaptureGen += 1;
+        pendingSpatialPromise = null;
+        pendingSpatialContext = null;
+        sendVoice({ type: "heard", text: said, noReply: true });
+        return;
+      }
+
+      const timers = resolveFastVoiceTimers();
+      const missionInbox =
+        isLocked || (pendingApproval && parsedFast.kind !== "task_status")
+          ? null
+          : resolveMissionInbox();
+      const gameWatch = resolveGameWatch();
+      const canEmitFastAudio =
+        !voiceMuted &&
+        !isLocked &&
+        deps.config.value.voice.speak !== "never" &&
+        !(callHushingSignalState.active && !explicitPushToTalk);
+      const canSpeakFastReply =
+        canEmitFastAudio &&
+        speaker?.canSpeak === true &&
+        (voiceBackend?.modelsMissing?.().length ?? 0) === 0;
+
+      const fastResult = await tryHandleFastVoiceCommand(said, {
+        source: "voice",
+        timers,
+        missionInbox,
+        gameWatch,
+        setMuted: (muted, target) => {
+          setMuted({
+            ...(target === "mic" || target === "all" ? { mic: muted } : {}),
+            ...(target === "voice" || target === "all" ? { voice: muted } : {}),
+          });
+          deps.rebuildTrayMenu();
+        },
+        stopSpeaking: () => {
+          stopSpeaking();
+        },
+        interruptTurn: () => {
+          if (!pendingApproval && !isLocked) {
+            deps.interruptBrain();
+          }
+        },
+        policyContext: () =>
+          deps.brain()?.standingPolicy?.() ?? {
+            workspace: process.cwd(),
+            handsOff: isHandsOff,
+          },
+        checkAppPermission: async (targetApp) => {
+          if (isLocked) {
+            return { decision: "refuse", reason: "The screen is locked." };
+          }
+          if (isHandsOff) {
+            return { decision: "refuse", reason: "Hands-off mode is enabled." };
+          }
+          if (pendingApproval) {
+            return {
+              decision: "ask",
+              reason: "An approval request is already waiting for your decision.",
+            };
+          }
+          if (deps.fastVoice?.checkAppPermission) {
+            return deps.fastVoice.checkAppPermission(targetApp);
+          }
+          const policy = deps.brain()?.standingPolicy?.() ?? {
+            workspace: process.cwd(),
+            handsOff: isHandsOff,
+          };
+          const verdict = await toolVerdict(TOOLS.openApp, { id: targetApp.id }, policy);
+          return verdict.decision === "allow"
+            ? { decision: "allow" }
+            : { decision: "ask", reason: verdict.reason };
+        },
+        ...(deps.fastVoice?.listApps ? { listApps: deps.fastVoice.listApps } : {}),
+        ...(deps.fastVoice?.openApp ? { openApp: deps.fastVoice.openApp } : {}),
+        onAudioFrame: (frame) => {
+          deps.fastVoice?.onAudioFrame?.(frame);
+          if (!canEmitFastAudio) return;
+          sendVoice({
+            type: "audio",
+            samples: frame.samples,
+            sampleRate: frame.sampleRate,
+            cues: extractExpressiveCues(frame.samples, frame.sampleRate),
+            gainScale: currentProsody().gainScale,
+            isFiller: true,
+          });
+        },
+        speakShortPhrase: (reply) => {
+          if (!canSpeakFastReply || voiceMuted) return;
+          speaker?.say(reply);
+        },
+        ...(deps.fastVoice?.onTelemetry ? { onTelemetry: deps.fastVoice.onTelemetry } : {}),
+      });
+
+      if (fastResult.matched) {
+        deps.fastVoice?.onResult?.(fastResult);
+        spatialCaptureGen += 1;
+        pendingSpatialPromise = null;
+        pendingSpatialContext = null;
+        sendVoice({ type: "heard", text: said, noReply: true });
+        return;
+      }
     }
-    const spatial = pendingSpatialContext;
-    pendingSpatialContext = null;
+
+    // Check deictic intent BEFORE awaiting slow spatial capture (up to 800 ms) so normal
+    // non-deictic voice turns never block on UIA / window-under-cursor probes.
+    const deictic = isDeicticUtterance(said);
+    let spatial: SpatialContext | null = null;
+    if (deictic) {
+      if (pendingSpatialPromise) {
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        try {
+          const raced = await Promise.race([
+            pendingSpatialPromise,
+            new Promise<null>((resolve) => {
+              timer = setTimeout(() => resolve(null), 800);
+            }),
+          ]);
+          if (raced) pendingSpatialContext = raced;
+        } finally {
+          if (timer !== null) clearTimeout(timer);
+        }
+        pendingSpatialPromise = null;
+      }
+      spatial = pendingSpatialContext;
+      pendingSpatialContext = null;
+      spatialCaptureGen += 1;
+    } else {
+      spatialCaptureGen += 1;
+      pendingSpatialPromise = null;
+      pendingSpatialContext = null;
+    }
 
     const now = Date.now();
     const barge = lastBargeInSnapshot;
@@ -756,10 +973,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     // provider off this computer it would leave with the words: "what is the weather" must
     // not carry the title of whatever happened to be under the pointer.
     if (
+      deictic &&
       spatial &&
       !spatial.stale &&
-      now - spatial.capturedAtMs <= SPATIAL_CAPTURE_FRESH_MS &&
-      isDeicticUtterance(said)
+      now - spatial.capturedAtMs <= SPATIAL_CAPTURE_FRESH_MS
     ) {
       const formatted = resolveSpatialBinder().formatForPrompt(spatial);
       if (formatted) {
@@ -768,7 +985,6 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     }
 
     sendVoice({ type: "heard", text: said });
-    const capturedPcm = takeUtterancePcm();
     const toneRes =
       capturedPcm.length >= 4_000 ? classifyUserVocalTone(capturedPcm, REF_SAMPLE_RATE) : null;
     const localBrain = deps.brain();
@@ -966,11 +1182,18 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         if (listening) sendVoice({ type: "state", state });
       },
       onSpeechStart: () => {
+        pendingVadTrimmedAudio = null;
         void captureSpatialForTurn();
         // Talking over her while she is speaking interrupts her, the way it would with a
         // person. While she is silently working, speech is just the next thing to answer:
         // a noise in the room must not cancel a running task or an approval question.
         triggerSpeechInterruption();
+      },
+      onUtteranceAudio: async (audio) => {
+        // Capture `Listener`'s VAD-trimmed 16 kHz utterance PCM for vocal tone classification
+        // without pre-speech room noise, then return `false` so cascaded STT proceeds normally.
+        pendingVadTrimmedAudio = audio;
+        return false;
       },
       onUtterance: (text, sttMs, _speaker, audioStats) => {
         void handleUtterance(text, sttMs, audioStats);
@@ -1112,10 +1335,17 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           }
           replyWasInitiated = event.initiated;
         } else {
+          pendingPermissionIds.clear();
           if (speakThisReply) speaker?.end();
           // After she spoke first, speech in the room is not a reply to her until her name is said.
           if (!replyWasInitiated) conversationOpenUntil = Date.now() + CONVERSATION_WINDOW_MS;
         }
+        break;
+      case "permission":
+        pendingPermissionIds.add(event.request.id);
+        break;
+      case "permission-resolved":
+        pendingPermissionIds.delete(event.id);
         break;
       case "mood":
         currentMood = event.mood;

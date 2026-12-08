@@ -68,6 +68,7 @@ import {
 } from "./controlsIsland.ts";
 import type { CortanaHologramOptions } from "./hologramShader.ts";
 import { HologramWebcamDriver, type WebcamWorkerPortLike } from "./hologramWebcam.ts";
+import { getBundledYield2DOptions } from "./bundled2dRig.ts";
 import { computeComposedIgnoreMouseEvents, setCoachGuideState, Stage } from "./stage.ts";
 import { VoiceIO } from "./voice.ts";
 
@@ -2705,7 +2706,7 @@ async function start(): Promise<void> {
     syncControlsIsland();
     stage?.setWebcamResourcePressure?.(webcamResourcePressure);
     if (req.yield) {
-      void stage?.yieldGpuTo2D?.();
+      void stage?.yieldGpuTo2D?.(getBundledYield2DOptions());
     } else {
       stage?.restoreGpuFrom2D?.();
     }
@@ -2806,7 +2807,7 @@ async function start(): Promise<void> {
     }
     if (pendingPhase1.stageYield2D === true) {
       stage.setWebcamResourcePressure?.(true);
-      void stage.yieldGpuTo2D?.();
+      void stage.yieldGpuTo2D?.(getBundledYield2DOptions());
     }
     if (pendingPhase1.stageSuspended !== undefined) {
       stage.suspendRender?.(pendingPhase1.stageSuspended);
