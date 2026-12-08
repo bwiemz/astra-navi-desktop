@@ -13,12 +13,13 @@ import { MissionInboxStore } from "../src/core/missionInbox.ts";
 import { MoodStateChannel } from "../src/core/moodStream.ts";
 import { generatePeerKeypair, PeerStateSyncEngine } from "../src/core/peerSync.ts";
 import { SnapshotUndoManager } from "../src/core/snapshotUndo.ts";
-import { Station } from "../src/core/station.ts";
+import { classifyCompanionTransport, Station } from "../src/core/station.ts";
 import { HerStore } from "../src/core/store.ts";
 import { MemorySyncBridge } from "../src/core/sync/memorySyncBridge.ts";
 
 interface HttpReply {
   status: number;
+  headers: Record<string, string | string[] | undefined>;
   json: Record<string, unknown>;
   text: string;
   raw: Buffer;
@@ -40,6 +41,7 @@ function call(
   options: {
     token?: string;
     session?: string;
+    hostHeader?: string;
     body?: unknown;
     rawBody?: Buffer;
     contentType?: string;
@@ -49,6 +51,7 @@ function call(
     const headers: Record<string, string> = {};
     if (options.token) headers["Authorization"] = `Bearer ${options.token}`;
     if (options.session) headers["X-Session"] = options.session;
+    if (options.hostHeader) headers["Host"] = options.hostHeader;
     let payload: Buffer | null = null;
     if (options.rawBody) {
       payload = options.rawBody;
@@ -80,7 +83,13 @@ function call(
           } catch {
             // non-JSON response
           }
-          resolve({ status: res.statusCode ?? 0, json, text, raw });
+          resolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            json,
+            text,
+            raw,
+          });
         });
       },
     );
@@ -1034,5 +1043,234 @@ describe("Station Companion API end-to-end over live HTTPS", () => {
     expect(decideById.json["ok"]).toBe(true);
     expect(inbox.getPendingRecoveryProposals()).toHaveLength(0);
     expect(memberEventsSse.messages.some((m) => m["type"] === "mission-inbox")).toBe(false);
+  });
+
+  it("serves CSP-hardened PWA, owner-safe meshStatus (lan/tailscale/wireguard/loopback), live SSE reconnect catch-up, and preserves member redaction", async () => {
+    // Unit-verify all 4 transport classifications deterministically
+    expect(classifyCompanionTransport({ callerAddress: "127.0.0.1", hostHeader: "127.0.0.1:47821" })).toBe(
+      "loopback",
+    );
+    expect(classifyCompanionTransport({ callerAddress: "192.168.1.44", hostHeader: "192.168.1.10:47821" })).toBe(
+      "lan",
+    );
+    expect(
+      classifyCompanionTransport({ callerAddress: "100.88.12.4", hostHeader: "100.88.12.1:47821" }),
+    ).toBe("tailscale");
+    expect(
+      classifyCompanionTransport({
+        callerAddress: "127.0.0.1",
+        hostHeader: "workstation.tail9a2b.ts.net:47821",
+      }),
+    ).toBe("tailscale");
+    expect(
+      classifyCompanionTransport(
+        { callerAddress: "10.9.0.2", localAddress: "10.9.0.1", hostHeader: "10.9.0.1:47821" },
+        new Set(["10.9.0.1"]),
+      ),
+    ).toBe("wireguard");
+
+    const dir = await mkdtemp(join(tmpdir(), "astra-station-p3-pwa-"));
+    const household = new HouseholdIsolationManager({ enabled: true });
+    const inbox = new MissionInboxStore({ file: join(dir, "mission-inbox.json") });
+    await inbox.upsertTask({
+      taskId: "task-p3-reconnect",
+      title: "Mesh Reconnect Sync",
+      summary: "Catch-up after SSE drop",
+      status: "running",
+      progress: "Step 1/2",
+      source: "desktop",
+    });
+
+    const station = new Station({
+      dir: join(dir, "station"),
+      port: 0,
+      mdns: false,
+      passwordCost: 1 << 14,
+      localAddresses: () => ["127.0.0.1"],
+      household,
+      missionInbox: {
+        snapshot: () => inbox.snapshot(),
+        whereWereWe: (taskId) => inbox.whereWereWe(taskId),
+        act: (req, device) => inbox.act(req, { source: "phone", deviceName: device.name }),
+        subscribe: (listener) => inbox.subscribe(listener),
+      },
+      onSay: () => true,
+      onStop: () => undefined,
+    });
+    await station.start();
+    await station.setAccount("captain", "correct horse battery");
+    const addr = station.addresses()[0];
+    if (!addr) throw new Error("Station address missing");
+    const port = Number(new URL(addr).port);
+    cleanups.push(async () => {
+      await station.stop();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    // 1. Live HTTPS GET / serves upgraded PWA with hardened CSP and zero unsafe sinks
+    const pwaRes = await call(port, "GET", "/");
+    expect(pwaRes.status).toBe(200);
+    const csp = String(pwaRes.headers["content-security-policy"] ?? "");
+    expect(csp).toContain("default-src 'none'");
+    expect(csp).toContain("script-src-attr 'none'");
+    expect(csp).toContain("object-src 'none'");
+    expect(csp).toContain("frame-ancestors 'none'");
+    expect(csp).not.toContain("unsafe-inline");
+    expect(pwaRes.headers["cross-origin-resource-policy"]).toBe("same-origin");
+    expect(pwaRes.text).toContain('id="mesh-card"');
+    expect(pwaRes.text).toContain('id="reconnect"');
+    expect(pwaRes.text).toContain('id="handoff-live-badge"');
+    expect(pwaRes.text).toContain('id="handoff-blocked-notice"');
+    expect(pwaRes.text).toContain('id="stepup-badge"');
+
+    // Pair owner + household member
+    const ownerPair = await call(port, "POST", "/pair", {
+      body: { code: station.beginPairing().code, name: "Owner Phone" },
+    });
+    const ownerToken = String(ownerPair.json["token"]);
+    await station.setDeviceIdentity(String((ownerPair.json["device"] as Record<string, unknown>)["id"]), {
+      role: "owner",
+      userId: "owner-1",
+    });
+    const ownerSession = String(
+      (
+        await call(port, "POST", "/sign-in", {
+          token: ownerToken,
+          body: { username: "captain", password: "correct horse battery" },
+        })
+      ).json["session"],
+    );
+
+    const memberPair = await call(port, "POST", "/pair", {
+      body: { code: station.beginPairing().code, name: "Member Tablet" },
+    });
+    const memberToken = String(memberPair.json["token"]);
+    await station.setDeviceIdentity(String((memberPair.json["device"] as Record<string, unknown>)["id"]), {
+      role: "member",
+      userId: "guest-1",
+    });
+    const memberSession = String(
+      (
+        await call(port, "POST", "/sign-in", {
+          token: memberToken,
+          body: { username: "captain", password: "correct horse battery" },
+        })
+      ).json["session"],
+    );
+
+    const fullFp64 = (station.fingerprint() ?? "").replaceAll(":", "").trim().toUpperCase();
+    expect(fullFp64).toMatch(/^[0-9A-F]{64}$/);
+    const expectedTruncated = `${fullFp64.slice(0, 12)}…${fullFp64.slice(-12)}`;
+
+    // 2. Owner GET /api/companion/state exposes owner-safe meshStatus (loopback, LAN, Tailscale)
+    const loopbackState = await call(port, "GET", "/api/companion/state", {
+      token: ownerToken,
+      session: ownerSession,
+    });
+    expect(loopbackState.status).toBe(200);
+    expect(loopbackState.json["meshStatus"]).toEqual({
+      transport: "loopback",
+      transportLabel: "Local Loopback (TLS)",
+      pinnedFingerprintDisplay: expectedTruncated,
+      fingerprintLength: 64,
+      tlsPinVerified: true,
+      deviceCertPinned: false,
+      privateMeshActive: false,
+      zeroRawSubnetTrust: true,
+    });
+
+    const tailscaleState = await call(port, "GET", "/api/companion/state", {
+      token: ownerToken,
+      session: ownerSession,
+      hostHeader: `captain-pc.tail9a2b.ts.net:${port}`,
+    });
+    expect(tailscaleState.status).toBe(200);
+    expect(tailscaleState.json["meshStatus"]).toMatchObject({
+      transport: "tailscale",
+      transportLabel: "Pinned Tailscale Mesh",
+      pinnedFingerprintDisplay: expectedTruncated,
+      tlsPinVerified: true,
+      privateMeshActive: true,
+      zeroRawSubnetTrust: true,
+    });
+    // Never leaks full raw private key or full raw fingerprint string in truncated display
+    expect(
+      String((tailscaleState.json["meshStatus"] as Record<string, unknown>)["pinnedFingerprintDisplay"]),
+    ).not.toBe(fullFp64);
+
+    const lanState = await call(port, "GET", "/api/companion/state", {
+      token: ownerToken,
+      session: ownerSession,
+      hostHeader: `192.168.1.44:${port}`,
+    });
+    expect(lanState.status).toBe(200);
+    expect((lanState.json["meshStatus"] as Record<string, unknown>)["transport"]).toBe("lan");
+
+    // 3. Household member gets meshStatus: null + 0 leaks across state, handoff, and inbox!
+    const memberState = await call(port, "GET", "/api/companion/state", {
+      token: memberToken,
+      session: memberSession,
+      hostHeader: `captain-pc.tail9a2b.ts.net:${port}`,
+    });
+    expect(memberState.status).toBe(200);
+    expect(memberState.json["meshStatus"]).toBeNull();
+    expect(memberState.json["pendingRecoveryCount"]).toBe(0);
+    expect(memberState.json["pendingRecoverySummary"]).toBeNull();
+    expect(memberState.json["recoveryProposals"]).toEqual([]);
+    expect(
+      (await call(port, "GET", "/api/handoff/pending", { token: memberToken, session: memberSession })).status,
+    ).toBe(403);
+    expect(
+      (await call(port, "GET", "/api/handoff/thread", { token: memberToken, session: memberSession })).status,
+    ).toBe(403);
+    expect(
+      (await call(port, "GET", "/api/mission/inbox", { token: memberToken, session: memberSession })).status,
+    ).toBe(403);
+
+    // 4. Live HTTPS SSE disconnect -> state mutation -> reconnect + 4-endpoint catch-up
+    const sse1 = openSse(port, "/events", ownerToken, ownerSession);
+    cleanups.push(async () => sse1.close());
+    await sse1.waitFor((m) => m["type"] === "hello");
+    sse1.close();
+
+    // Mutate state while SSE is disconnected
+    station.setMood("excited");
+    const createdHandoff = await call(port, "POST", "/api/handoff", {
+      token: ownerToken,
+      session: ownerSession,
+      body: { action: "create", from: "desktop", to: "mobile", summary: "Continuing over mesh" },
+    });
+    expect(createdHandoff.status).toBe(201);
+
+    // Reconnect /events + /api/mood/stream and run the 4 catch-up endpoints
+    const sse2 = openSse(port, "/events", ownerToken, ownerSession);
+    const mood2 = openSse(port, "/api/mood/stream", ownerToken, ownerSession);
+    cleanups.push(async () => {
+      sse2.close();
+      mood2.close();
+    });
+    const reconnectedSnap = await sse2.waitFor((m) => m["type"] === "mood-snapshot");
+    expect(reconnectedSnap["mood"]).toBe("excited");
+    expect((reconnectedSnap["meshStatus"] as Record<string, unknown>)["tlsPinVerified"]).toBe(true);
+    await mood2.waitFor((m) => m["type"] === "mood-snapshot");
+
+    const [cState, cPending, cInbox, cThread] = await Promise.all([
+      call(port, "GET", "/api/companion/state", { token: ownerToken, session: ownerSession }),
+      call(port, "GET", "/api/handoff/pending", { token: ownerToken, session: ownerSession }),
+      call(port, "GET", "/api/mission/inbox", { token: ownerToken, session: ownerSession }),
+      call(port, "GET", "/api/handoff/thread", { token: ownerToken, session: ownerSession }),
+    ]);
+    expect(cState.status).toBe(200);
+    expect(cState.json["mood"]).toBe("excited");
+    expect(cPending.status).toBe(200);
+    expect(cPending.json["pending"]).not.toBeNull();
+    expect(cInbox.status).toBe(200);
+    expect(
+      ((cInbox.json["inbox"] as Record<string, unknown>)["activeObjective"] as Record<string, unknown>)?.[
+        "title"
+      ],
+    ).toBe("Mesh Reconnect Sync");
+    expect(cThread.status).toBe(200);
+    expect(Array.isArray(cThread.json["turns"])).toBe(true);
   });
 });
