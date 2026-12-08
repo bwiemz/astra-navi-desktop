@@ -1,5 +1,6 @@
 import { createHash, randomBytes, sign, timingSafeEqual, verify } from "node:crypto";
 import { request as httpsRequest } from "node:https";
+import type { Socket } from "node:net";
 import type { TLSSocket } from "node:tls";
 import { redactDataImageUris } from "./continuity.ts";
 import { canonicalJsonBytes } from "./pluginSdk.ts";
@@ -215,7 +216,8 @@ export class StationFederation {
 
 /**
  * Sends a signed federation envelope over HTTPS to a private-LAN peer's `/api/federation`
- * endpoint while enforcing SHA-256 TLS certificate fingerprint pinning via `timingSafeEqual`.
+ * endpoint while enforcing pre-transmit SHA-256 TLS certificate fingerprint pinning via
+ * `timingSafeEqual` and private-LAN resolved socket verification (0 HTTP bytes written on mismatch).
  */
 export function sendFederationEnvelope(
   peer: PeerStation,
@@ -232,6 +234,7 @@ export function sendFederationEnvelope(
       new Error(`Peer "${peer.name}" requires a valid 64-hex SHA-256 TLS fingerprint.`),
     );
   }
+  const targetHost = peer.host.trim().replace(/^\[(.*)\]$/, "$1");
   const expectedPin = Buffer.from(peer.fingerprintSha256.toLowerCase(), "hex");
   const payload = JSON.stringify(envelope);
 
@@ -245,7 +248,7 @@ export function sendFederationEnvelope(
 
     const req = httpsRequest(
       {
-        host: peer.host,
+        hostname: targetHost,
         port: peer.port,
         path: "/api/federation",
         method: "POST",
@@ -260,6 +263,7 @@ export function sendFederationEnvelope(
       (res) => {
         const chunks: Buffer[] = [];
         res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("error", (err) => fail(err));
         res.on("end", () => {
           if (settled) return;
           settled = true;
@@ -278,25 +282,55 @@ export function sendFederationEnvelope(
       },
     );
 
-    req.on("socket", (socket) => {
-      socket.on("secureConnect", () => {
+    const attachSocket = (socket: Socket): void => {
+      socket.once("lookup", (lookupErr: NodeJS.ErrnoException | null, address: string) => {
+        if (lookupErr) return;
+        if (!address || !isPrivateLanHost(address)) {
+          const err = new Error(
+            `Refused federation peer "${peer.name}" resolved to non-LAN address "${address || "unknown"}".`,
+          );
+          req.destroy(err);
+          fail(err);
+        }
+      });
+      socket.once("secureConnect", () => {
         const tlsSocket = socket as TLSSocket;
+        const remoteAddress = tlsSocket.remoteAddress;
+        if (!remoteAddress || !isPrivateLanHost(remoteAddress)) {
+          const err = new Error(
+            `Refused federation peer "${peer.name}" connected to non-LAN address "${remoteAddress ?? "unknown"}".`,
+          );
+          req.destroy(err);
+          fail(err);
+          return;
+        }
         const cert = tlsSocket.getPeerCertificate(false);
         const raw = cert?.raw;
-        if (!raw) {
+        if (!raw || !Buffer.isBuffer(raw) || raw.byteLength === 0) {
           const err = new Error(`Peer "${peer.name}" presented no TLS certificate.`);
-          socket.destroy(err);
+          req.destroy(err);
           fail(err);
           return;
         }
         const actualPin = createHash("sha256").update(raw).digest();
         if (actualPin.length !== expectedPin.length || !timingSafeEqual(actualPin, expectedPin)) {
           const err = new Error(`TLS fingerprint mismatch for federation peer "${peer.name}".`);
-          socket.destroy(err);
+          req.destroy(err);
           fail(err);
+          return;
         }
+        // Hold HTTP request headers + body strictly until BOTH private remoteAddress AND DER
+        // SHA-256 TLS pin verification succeed (0 application bytes transmitted to MITM).
+        req.write(payload);
+        req.end();
       });
-    });
+    };
+
+    if (req.socket) {
+      attachSocket(req.socket);
+    } else {
+      req.once("socket", attachSocket);
+    }
 
     req.on("timeout", () => {
       const err = new Error(`Federation request to peer "${peer.name}" timed out.`);
@@ -304,6 +338,5 @@ export function sendFederationEnvelope(
       fail(err);
     });
     req.on("error", (err) => fail(err));
-    req.end(payload);
   });
 }

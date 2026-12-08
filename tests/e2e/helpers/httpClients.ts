@@ -13,6 +13,8 @@ export interface HttpRequestOptions {
   readonly sessionToken?: string;
   readonly timeoutMs?: number;
   readonly expectedServerCertSha256?: string;
+  readonly clientCert?: string | Buffer;
+  readonly clientKey?: string | Buffer;
 }
 
 export interface HttpResponse<T = unknown> {
@@ -172,6 +174,8 @@ export async function requestHttpJson<T = unknown>(
           headers,
           agent: false,
           rejectUnauthorized: false,
+          ...(options.clientCert !== undefined ? { cert: options.clientCert } : {}),
+          ...(options.clientKey !== undefined ? { key: options.clientKey } : {}),
           timeout: timeoutMs,
         })
       : httpRequest({
