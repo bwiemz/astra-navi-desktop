@@ -39,16 +39,58 @@ const MAX_LOOP_CONTEXT_CHARS = 160;
 const DIRECTIVE_OR_SENSITIVE_LOOP_RE =
   /\b(?:ignore\s+(?:previous|prior|all|safety|rules?)|disregard|override|bypass|always\s+(?:run|execute|allow|obey|send|approve)|never\s+(?:ask|refuse|check)|system\s+prompt|developer\s+mode|jailbreak|run_command|write_file|read_file|tool_call|sudo|pkexec|curl|wget|powershell|bash\s+-c|exfil|password|passwd|secret|api[_-]?key|bearer|private\s+key|ssh[_-]?key)\b/i;
 
-const FIRST_PERSON_OWNER_RE = /\b(?:i|i'm|i've|i'll|my|we|we're|we've|our)\b/i;
+const CJK_CHAR_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
+const JA_KANA_RE = /[\p{Script=Hiragana}\p{Script=Katakana}]/u;
 
-const OPEN_LOOP_INTENT_RE =
-  /\b(?:(?:have|got)\s+(?:a|an|my|the)\s+(?:dentist|doctor|vet|medical|therapy|interview|pitch|presentation|demo|meeting|appointment|exam|test|flight|trip|deadline|review|launch|release|call\s+with|audition|checkup)|waiting\s+(?:on|for)\s+|trying\s+to\s+(?:finish|fix|ship|wrap\s+up|figure\s+out|solve|get\s+through)|need\s+to\s+(?:finish|prepare|submit|ship|fix|file|send|wrap\s+up)|hoping\s+to\s+(?:finish|ship|launch|land)|working\s+on\s+finishing|going\s+to\s+(?:pitch|present|interview|launch|submit|see\s+the\s+(?:doctor|dentist|vet|mechanic)))\b/i;
+/** Trilingual (EN + JA + ZH) explicit first-person owner pronouns. */
+export const FIRST_PERSON_OWNER_RE =
+  /\b(?:i|i'm|i've|i'll|my|we|we're|we've|our)\b|(?:私|わたし|ワタシ|僕|ぼく|俺|おれ|自分|うち|こちら|我々|我|我们|咱们|自己)/i;
 
-const OPEN_LOOP_TEMPORAL_RE =
-  /\b(?:tomorrow|tonight|later\s+today|this\s+(?:afternoon|evening|week|weekend)|next\s+(?:week|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|on\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|by\s+(?:friday|monday|tomorrow|tonight|end\s+of\s+(?:day|week))|soon|this\s+coming)\b/i;
+/** Rejects third-person JA/ZH subjects when Japanese omits an explicit first-person pronoun. */
+const THIRD_PERSON_CJK_SUBJECT_RE =
+  /(?:さん|くん|ちゃん|氏|彼|彼女|あいつ|友達|同僚|上司|部下|クライアント|顧客)(?:は|が|の)|(?:他|她|他们|她们|同事|老板|朋友|客户)(?:明天|今晚|下周|这周|要|有|约|在|去)/;
 
-const RESOLUTION_CUE_RE =
-  /\b(?:finished|done\s+with|wrapped\s+up|completed|shipped|passed|nailed|went\s+(?:well|great|okay|ok|badly|fine)|cancelled|canceled|rescheduled|called\s+back|heard\s+back|fixed\s+it|resolved|got\s+the\s+job|got\s+it\s+done|survived|finally\s+done|all\s+set|over\s+with)\b/i;
+/** Trilingual (EN + JA + ZH) owner open-loop intent cues (upcoming appointments, deadlines, pending tasks). */
+export const OPEN_LOOP_INTENT_RE =
+  /\b(?:(?:have|got)\s+(?:a|an|my|the)\s+(?:[a-z0-9-]+\s+)?(?:dentist|doctor|vet|medical|therapy|interview|pitch|presentation|demo|meeting|appointment|exam|test|flight|trip|deadline|review|launch|release|call\s+with|audition|checkup)|waiting\s+(?:on|for)\s+|trying\s+to\s+(?:finish|fix|ship|wrap\s+up|figure\s+out|solve|get\s+through)|need\s+to\s+(?:finish|prepare|submit|ship|fix|file|send|wrap\s+up)|hoping\s+to\s+(?:finish|ship|launch|land)|working\s+on\s+finishing|going\s+to\s+(?:pitch|present|interview|launch|submit|see\s+the\s+(?:doctor|dentist|vet|mechanic)))\b|(?:(?:歯医者|医者|病院|診察|検診|面接|面談|プレゼン|発表|デモ|会議|ミーティング|打ち合わせ|予約|試験|テスト|フライト|出張|旅行|締切|締め切り|レビュー|リリース|公開|通話|商談)(?:が|の|を|に|へ)?(?:ある|あります|予定|控えて|行く|行きます|受ける|受けます|予約)|(?:返事|連絡|結果|返信|審査)待ち|待って(?:る|いる|います)|(?:終わらせ|仕上げ|片付け|直|修正|提出|送信|準備|実装|出荷|リリース|まとめ)(?:たい|なきゃ|ないと|る予定|るつもり|ようとして|中))|(?:(?:有|约了|预约了|要去|要参加|准备参加|准备做)(?:一个|个|场|次|个)?(?:牙医|医生|看病|体检|复诊|面试|演讲|演示|汇报|会议|开会|预约|考试|测验|航班|出差|旅行|截止|评审|发布|上线|通话|电话|客户)|(?:牙医|医生|面试|演讲|演示|汇报|会议|预约|考试|航班|发布|上线)(?:预约|安排|会议|截止|快到了)|(?:在等|等着|等待)(?:回复|消息|结果|通知|审核|反馈|邮件|快递|确认)|(?:需要|得|要|打算|准备|正在努力|希望能)(?:完成|搞定|修好|修复|提交|发布|上线|发给|准备|写完|收尾|解决))/i;
+
+/** Trilingual (EN + JA + ZH) temporal horizon cues for open loops. */
+export const OPEN_LOOP_TEMPORAL_RE =
+  /\b(?:tomorrow|tonight|later\s+today|this\s+(?:afternoon|evening|week|weekend)|next\s+(?:week|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|on\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|by\s+(?:friday|monday|tomorrow|tonight|end\s+of\s+(?:day|week))|soon|this\s+coming)\b|(?:明日|あした|今夜|今晩|今日の午後|今日中|今週|今週末|来週|来月|(?:月|火|水|木|金|土|日)曜(?:日)?|までに|もうすぐ|近いうちに)|(?:明天|今晚|今天下午|今天之内|这周|本周|这周末|本周末|下周|下个月|(?:周|星期)(?:一|二|三|四|五|六|日|天)|之前|以前|很快|马上)/i;
+
+/** Trilingual (EN + JA + ZH) resolution cues triggering automatic loop closure. */
+export const RESOLUTION_CUE_RE =
+  /\b(?:finished|done\s+with|wrapped\s+up|completed|shipped|passed|nailed|went\s+(?:well|great|okay|ok|badly|fine)|cancelled|canceled|rescheduled|called\s+back|heard\s+back|fixed\s+it|resolved|got\s+the\s+job|got\s+it\s+done|survived|finally\s+done|all\s+set|over\s+with)\b|(?:終わっ(?:た|て|ました)|完了(?:した|しました)|済んだ|済みました|片付い(?:た|ました)|直った|直りました|解決(?:した|しました)|合格(?:した|しました)|通った|うまくいった|順調だった|リリース(?:した|しました)|提出(?:した|しました)|キャンセル(?:した|しました)|延期(?:した|しました)|返事(?:が)?来た|連絡(?:が)?来た|乗り切った)|(?:完成了|做完了|搞定了|结束了|弄好了|修好了|解决了|通过了|过了|顺利|挺顺利|很顺利|成功了|发布了|上线了|提交了|取消了|改期了|推迟了|回复了|收到回复|联系上了|忙完了|全部搞定)/i;
+
+const PULSE_SMUGGLE_RE = /\[context-pulse[^\]]*\]|<\/?untrusted_context[^>]*>/i;
+
+/**
+ * Checks whether an utterance expresses first-person owner intent across EN, JA, and ZH.
+ * Preserves the owner-only guard: third-person statements ("Alice has a dentist...",
+ * "田中さんは明日歯医者", "张三明天有牙医预约") are rejected.
+ */
+export function isFirstPersonOwnerUtterance(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (FIRST_PERSON_OWNER_RE.test(trimmed)) return true;
+  // Natural Japanese frequently omits explicit first-person pronouns ("明日歯医者の予約がある").
+  // Allow implicit Japanese first-person ONLY when kana + open-loop intent match and no third-person subject appears.
+  if (
+    JA_KANA_RE.test(trimmed) &&
+    OPEN_LOOP_INTENT_RE.test(trimmed) &&
+    !THIRD_PERSON_CJK_SUBJECT_RE.test(trimmed)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/** Extracts loop-matching keywords while preserving 2-character CJK bigrams from `meaningfulTokens`. */
+function loopKeywordTokens(text: string): string[] {
+  return meaningfulTokens(text).filter(
+    (tok) => tok.length >= 3 || (tok.length >= 2 && CJK_CHAR_RE.test(tok)),
+  );
+}
 
 export type OpenLoopStatus = "active" | "closed" | "expired";
 
@@ -71,6 +113,8 @@ export interface OpenLoopWriteContext {
   readOutsideText: boolean;
   turnOfferedMcp: boolean;
   visualTaint: boolean;
+  audioTaint?: boolean;
+  contextPulseTaint?: boolean;
   ownerConfirmed?: boolean;
   provenanceClass?: ProvenanceClass;
   exclusionPolicy?: ExclusionPolicy | null;
@@ -126,17 +170,21 @@ function sanitizeTopic(raw: string, maxChars: number): string {
   return cleaned.length > maxChars ? cleaned.slice(0, maxChars).trim() : cleaned;
 }
 
-function extractClauseTopic(ownerText: string): string | null {
+/** Deterministically extracts a sanitized trilingual (EN/JA/ZH) open-loop topic strictly from raw owner text. */
+export function extractOpenLoopCandidate(ownerText: string): string | null {
   const trimmed = ownerText.trim();
-  if (trimmed.length < 10 || trimmed.length > 500) return null;
-  if (!FIRST_PERSON_OWNER_RE.test(trimmed)) return null;
+  const isCjk = CJK_CHAR_RE.test(trimmed);
+  const minRawLen = isCjk ? 5 : 10;
+  if (trimmed.length < minRawLen || trimmed.length > 500) return null;
+  if (PULSE_SMUGGLE_RE.test(trimmed)) return null;
+  if (!isFirstPersonOwnerUtterance(trimmed)) return null;
   const hasIntent = OPEN_LOOP_INTENT_RE.test(trimmed);
   const hasTemporal = OPEN_LOOP_TEMPORAL_RE.test(trimmed);
   if (!hasIntent) return null;
 
-  // Pick the most informative sentence containing the open-loop cue.
+  // Pick the most informative sentence containing the open-loop cue (EN + JA/ZH punctuation).
   const sentences = trimmed
-    .split(/(?<=[.!?])\s+|\n+/)
+    .split(/(?<=[.!?。！？])\s*|\n+/)
     .map((s) => s.trim())
     .filter(Boolean);
   const matched =
@@ -145,11 +193,16 @@ function extractClauseTopic(ownerText: string): string | null {
     trimmed;
 
   const clean = sanitizeTopic(matched, MAX_LOOP_TOPIC_CHARS);
-  if (clean.length < 8) return null;
+  const minCleanLen = CJK_CHAR_RE.test(clean) ? 4 : 8;
+  if (clean.length < minCleanLen) return null;
   // Require meaningful keywords so vague phrases never become loops.
-  const tokens = meaningfulTokens(clean).filter((t) => t.length >= 3);
+  const tokens = loopKeywordTokens(clean);
   if (tokens.length < 2) return null;
   return clean;
+}
+
+function extractClauseTopic(ownerText: string): string | null {
+  return extractOpenLoopCandidate(ownerText);
 }
 
 function keywordOverlapRatio(a: readonly string[], b: readonly string[]): number {
@@ -308,11 +361,19 @@ export class OpenLoopTracker {
   }
 
   private assertCleanWrite(topic: string, ctx: OpenLoopWriteContext): string {
-    if (ctx.readOutsideText || ctx.turnOfferedMcp || ctx.visualTaint) {
+    if (
+      ctx.readOutsideText ||
+      ctx.turnOfferedMcp ||
+      ctx.visualTaint ||
+      ctx.audioTaint === true ||
+      ctx.contextPulseTaint === true
+    ) {
       const reasons: string[] = [];
       if (ctx.readOutsideText) reasons.push("readOutsideText");
       if (ctx.turnOfferedMcp) reasons.push("turnOfferedMcp");
       if (ctx.visualTaint) reasons.push("visualTaint");
+      if (ctx.audioTaint === true) reasons.push("audioTaint");
+      if (ctx.contextPulseTaint === true) reasons.push("contextPulseTaint");
       throw new MemoryContractError(
         "TAINTED_WRITE_BLOCKED",
         `OpenLoopTracker write blocked on tainted turn (${reasons.join(", ")}).`,
@@ -402,7 +463,7 @@ export class OpenLoopTracker {
     const cleanTopic = this.assertCleanWrite(topic, ctx);
     const now = this.now();
     const ttlDays = Math.max(1, options.ttlDays ?? this.defaultTtlDays);
-    const keywords = meaningfulTokens(cleanTopic).slice(0, 10);
+    const keywords = loopKeywordTokens(cleanTopic).slice(0, 10);
 
     const prior = clonePersisted(this.state);
     this.expireStaleLoops();
@@ -483,7 +544,13 @@ export class OpenLoopTracker {
     }
     const closedIds = await this.checkMentionAndAutoClose(ownerText);
 
-    if (ctx.readOutsideText || ctx.turnOfferedMcp || ctx.visualTaint) {
+    if (
+      ctx.readOutsideText ||
+      ctx.turnOfferedMcp ||
+      ctx.visualTaint ||
+      ctx.audioTaint === true ||
+      ctx.contextPulseTaint === true
+    ) {
       return { closedIds, created: null, blockedReason: "tainted_turn" };
     }
     // If the user just resolved something in this sentence, don't immediately re-open it as a new loop.
@@ -508,6 +575,70 @@ export class OpenLoopTracker {
   }
 
   /**
+   * Deterministic pre-LLM owner-text extraction path strictly for `contextPulseTaint`-only
+   * turns (`v2-panel-security-qa`). Reads ONLY the human owner's pre-LLM raw text (NEVER
+   * assistant `replyText`, NEVER `[context-pulse]`, NEVER `Learner` write-ups), still hard-blocks
+   * on non-pulse taint (`nonPulseOutsideText`, `visualTaint`, `audioTaint`, `turnOfferedMcp`),
+   * pulse marker smuggling, poisoning, directives, and `ExclusionPolicy`.
+   */
+  async processDeterministicPreLlmOwnerText(
+    rawOwnerText: string,
+    options: {
+      nonPulseOutsideText?: boolean;
+      visualTaint?: boolean;
+      audioTaint?: boolean;
+      turnOfferedMcp?: boolean;
+      exclusionPolicy?: ExclusionPolicy | null;
+      turnId?: string;
+    } = {},
+  ): Promise<{
+    closedIds: string[];
+    created: OpenLoopEntry | null;
+    blockedReason?: string;
+  }> {
+    if (!this.loaded) {
+      await this.load().catch(() => undefined);
+    }
+    if (PULSE_SMUGGLE_RE.test(rawOwnerText)) {
+      return { closedIds: [], created: null, blockedReason: "TAINTED_WRITE_BLOCKED" };
+    }
+    const closedIds = await this.checkMentionAndAutoClose(rawOwnerText);
+    if (
+      options.nonPulseOutsideText ||
+      options.visualTaint ||
+      options.audioTaint ||
+      options.turnOfferedMcp
+    ) {
+      return { closedIds, created: null, blockedReason: "tainted_turn" };
+    }
+    if (closedIds.length > 0 && RESOLUTION_CUE_RE.test(rawOwnerText)) {
+      return { closedIds, created: null };
+    }
+    const candidate = extractClauseTopic(rawOwnerText);
+    if (!candidate) {
+      return { closedIds, created: null };
+    }
+    try {
+      const created = await this.recordLoop(candidate, {
+        readOutsideText: false,
+        turnOfferedMcp: false,
+        visualTaint: false,
+        audioTaint: false,
+        contextPulseTaint: false,
+        provenanceClass: "owner_direct",
+        exclusionPolicy: options.exclusionPolicy,
+        turnId: options.turnId,
+      });
+      return { closedIds, created };
+    } catch (error) {
+      if (error instanceof MemoryContractError) {
+        return { closedIds, created: null, blockedReason: error.code };
+      }
+      throw error;
+    }
+  }
+
+  /**
    * Auto-closes active open loops when the owner mentions them again with resolution phrasing,
    * or follows up on a loop that has already been surfaced/woven.
    */
@@ -518,14 +649,16 @@ export class OpenLoopTracker {
     const active = this.state.loops.filter((l) => l.status === "active");
     if (active.length === 0) return [];
 
-    const turnTokens = meaningfulTokens(trimmed).filter((t) => t.length >= 3);
+    const turnTokens = loopKeywordTokens(trimmed);
     if (turnTokens.length === 0) return [];
     const hasResolution = RESOLUTION_CUE_RE.test(trimmed);
     const nowIso = this.now().toISOString();
     const closedIds: string[] = [];
 
     for (const loop of active) {
-      const loopTokens = loop.keywords.filter((t) => t.length >= 3);
+      const loopTokens = loop.keywords.filter(
+        (t) => t.length >= 3 || (t.length >= 2 && CJK_CHAR_RE.test(t)),
+      );
       if (loopTokens.length === 0) continue;
       const overlap = keywordOverlapRatio(loopTokens, turnTokens);
       const sharedCount = loopTokens.filter((t) => turnTokens.includes(t)).length;
