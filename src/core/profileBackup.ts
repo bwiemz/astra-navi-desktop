@@ -48,6 +48,7 @@ import { COMMUNITY_PUBLISHER_KEYS_FILE } from "./communityPublisherKeys.ts";
 import { COMPANION_STATE_SEALED_FILE } from "./companionState.ts";
 import { DAILY_RITUALS_SEALED_FILE } from "./dailyRituals.ts";
 import { OPEN_LOOPS_SEALED_FILE } from "./openLoops.ts";
+import { PROACTIVE_RULES_SEALED_FILE } from "./proactiveTuning.ts";
 import { WASM_PLUGIN_KV_FILE_PATTERN } from "./wasmPluginKv.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import {
@@ -146,6 +147,7 @@ export const PROFILE_STATE_NAME_PATTERNS: readonly RegExp[] = [
   /^(?:traces|training-pairs|training-sft)(?:-\d{10})?\.enc$/,
   /^mission-artifact\.[A-Za-z0-9._-]{1,200}\.enc$/,
   WASM_PLUGIN_KV_FILE_PATTERN,
+  new RegExp(`^${PROACTIVE_RULES_SEALED_FILE.replaceAll(".", "\\.")}$`),
 ];
 /** True for a name `PROFILE_STATE_NAME_PATTERNS` takes. */
 export function isPatternStateFile(name: string): boolean {

@@ -634,24 +634,6 @@ export class WindowsPlatformAdapter implements PlatformAdapter {
 
     const nativeBin = resolveNativeWinHandsBinary(options.scriptPath, options.nativeBinaryPath);
     const hasFallbackScript = this.hasFallbackScript;
-    const psArgs = [
-      "-NoProfile",
-      "-NonInteractive",
-      "-ExecutionPolicy",
-      "Bypass",
-      "-File",
-      this.scriptPath,
-      "-Serve",
-    ];
-    const psWorker =
-      hasFallbackScript && powershell !== null
-        ? new PersistentWinWorker({
-            command: powershell,
-            args: psArgs,
-            requestTimeoutMs: options.requestTimeoutMs,
-            spawnProcess: options.spawnProcess,
-          })
-        : null;
     if (nativeBin) {
       this.workerKind = "native";
       const nativeWorker = new PersistentWinWorker({
@@ -661,29 +643,27 @@ export class WindowsPlatformAdapter implements PlatformAdapter {
         spawnProcess: options.spawnProcess,
       });
       this.primaryWorker = nativeWorker;
-      this.fallbackWorker = psWorker;
-      this.runScript = async (verb, payload) => {
-        if (verb === "controls" || verb === "press" || verb === "fill") {
-          if (!psWorker) {
-            throw new Error(
-              hasFallbackScript
-                ? `Action "${verb}" is unavailable. ${powershellProblem}`
-                : `Action "${verb}" requires hands/win_hands.ps1 which is excluded from packaged Windows builds.`,
-            );
-          }
-          return psWorker.call(verb, payload);
-        }
-        try {
-          return await nativeWorker.call(verb, payload);
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          if (msg.includes("UIA_FALLBACK") && psWorker) {
-            return psWorker.call(verb, payload);
-          }
-          throw err;
-        }
-      };
+      this.fallbackWorker = null;
+      this.runScript = (verb, payload) => nativeWorker.call(verb, payload);
     } else {
+      const psArgs = [
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        this.scriptPath,
+        "-Serve",
+      ];
+      const psWorker =
+        hasFallbackScript && powershell !== null
+          ? new PersistentWinWorker({
+              command: powershell,
+              args: psArgs,
+              requestTimeoutMs: options.requestTimeoutMs,
+              spawnProcess: options.spawnProcess,
+            })
+          : null;
       this.workerKind = "powershell";
       this.primaryWorker = psWorker;
       this.fallbackWorker = null;
@@ -707,18 +687,14 @@ export class WindowsPlatformAdapter implements PlatformAdapter {
   }
 
   async abilities(): Promise<HandsAbilities> {
-    const scriptRuns = this.hasFallbackScript && this.powershell !== null;
     if (this.workerKind === "native") {
       return {
-        controls: scriptRuns,
-        controlsProblem: scriptRuns
-          ? ""
-          : this.hasFallbackScript
-            ? `Using Windows screen reading, pointer, and keyboard controls. ${this.powershellProblem}`
-            : "Using Windows screen reading, pointer, and keyboard controls.",
+        controls: true,
+        controlsProblem: "",
         input: true,
       };
     }
+    const scriptRuns = this.hasFallbackScript && this.powershell !== null;
     if (this.workerKind === "custom" || scriptRuns) {
       return { controls: true, controlsProblem: "", input: true };
     }
