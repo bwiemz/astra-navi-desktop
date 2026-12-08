@@ -1,4 +1,4 @@
-appId: app.astranavi.desktop
+appId: app.astranavi.Desktop
 productName: Astra Navi Desktop
 copyright: Copyright © 2026 Astra Navi Contributors (MIT)
 npmRebuild: false
@@ -46,6 +46,10 @@ extraResources:
       - "!linux-hands-native/target/**"
       - "!linux-hands-native/src/**"
       - "!linux-hands-native/Cargo.*"
+      - "!darwin-hands-native/Sources/**"
+      - "!darwin-hands-native/Tests/**"
+      - "!darwin-hands-native/.build/**"
+      - "!darwin-hands-native/Package.*"
   - from: voice-server
     to: voice-server
   - from: browser-bridge
@@ -74,6 +78,14 @@ win:
     - portable
   icon: assets/icon.ico
   signAndEditExecutable: true
+  verifyUpdateCodeSignature: true
+  azureSignOptions:
+    publisherName: "${env.AZURE_CODE_SIGNING_PUBLISHER}"
+    endpoint: "${env.AZURE_CODE_SIGNING_ENDPOINT}"
+    certificateProfileName: "${env.AZURE_CODE_SIGNING_CERT_PROFILE}"
+    codeSigningAccountName: "${env.AZURE_CODE_SIGNING_ACCOUNT}"
+    timestampRfc3161: http://timestamp.acs.microsoft.com
+    timestampDigest: sha256
 nsis:
   oneClick: false
   perMachine: false
@@ -85,10 +97,21 @@ nsis:
 mac:
   category: public.app-category.productivity
   target:
-    - dmg
-    - zip
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+    - target: zip
+      arch:
+        - arm64
+        - x64
   hardenedRuntime: true
   gatekeeperAssess: false
   entitlements: build/entitlements.mac.plist
   entitlementsInherit: build/entitlements.mac.plist
   notarize: true
+  extendInfo:
+    NSAudioCaptureUsageDescription: "Astra Navi Desktop uses local audio capture for optional Live Subtitles and on-device hearing. Audio never leaves your Mac unless you explicitly opt into a cloud provider."
+    NSMicrophoneUsageDescription: "Astra Navi Desktop uses your microphone for optional local voice dictation and wake-word detection."
+    NSCameraUsageDescription: "Astra Navi Desktop uses your camera only when you explicitly enable optional local visual assistance or face tracking."
+    NSAppleEventsUsageDescription: "Astra Navi Desktop uses Apple Events only for explicit user-approved window management and desktop actions via darwin-hands."

@@ -5,8 +5,155 @@ import {
   shouldCheckGithubUpdates,
   type UpdateCheckResult,
 } from "../shared/edition.ts";
+import {
+  DEFAULT_PINNED_MANIFEST_ORIGINS,
+  DEFAULT_SIGNED_MANIFEST_URL,
+  DEFAULT_TRUSTED_MANIFEST_PUBLIC_KEYS_PEM,
+  negotiateCompanionProtocol,
+  selectManifestArtifact,
+  validatePinnedHttpsUrl,
+  verifySignedRuntimeManifest,
+  type CompanionProtocolNegotiationResult,
+  type PinnedOriginRule,
+  type SignedRuntimeArch,
+  type SignedRuntimeArtifact,
+  type SignedRuntimeManifest,
+  type SignedRuntimePlatform,
+  type UpdateFloorState,
+  type UpdateFloorStore,
+} from "./signedRuntimeManifest.ts";
 
 export type { UpdateCheckResult };
+
+/**
+ * Distribution channels recognized by the update subsystem.
+ * Any non-`standalone` channel is managed by an external storefront or OS package manager
+ * (`flatpak`, `msix`, `steam`, `itch`, `homebrew`, `deb`, `rpm`, `aur`) so in-app updates
+ * are automatically disabled.
+ */
+export type ManagedDistributionChannel =
+  | "standalone"
+  | "steam"
+  | "itch"
+  | "flatpak"
+  | "msix"
+  | "homebrew"
+  | "deb"
+  | "rpm"
+  | "aur";
+
+export const IN_APP_UPDATE_DISABLED_CHANNELS: ReadonlySet<ManagedDistributionChannel> = new Set([
+  "flatpak",
+  "msix",
+  "steam",
+  "itch",
+  "homebrew",
+  "deb",
+  "rpm",
+  "aur",
+]);
+
+const EXPLICIT_MANAGED_CHANNELS: ReadonlySet<string> = new Set<ManagedDistributionChannel>([
+  "standalone",
+  "steam",
+  "itch",
+  "flatpak",
+  "msix",
+  "homebrew",
+  "deb",
+  "rpm",
+  "aur",
+]);
+
+/**
+ * Detects whether this installation is managed by a storefront or OS package manager
+ * (`flatpak`, `msix`, `steam`, `itch`, `homebrew`, `deb`, `rpm`, `aur`) so standalone
+ * in-app updates auto-disable cleanly.
+ */
+export function detectManagedDistributionChannel(
+  env?: Record<string, string | undefined>,
+  exists: (path: string) => boolean = existsSync,
+  options: { execPath?: string; platform?: NodeJS.Platform; windowsStore?: boolean } = {},
+): ManagedDistributionChannel {
+  const source = env ?? process.env;
+  const explicit = source["ASTRA_NAVI_DISTRIBUTION"]?.trim().toLowerCase();
+  if (explicit && EXPLICIT_MANAGED_CHANNELS.has(explicit)) {
+    return explicit as ManagedDistributionChannel;
+  }
+
+  const baseChannel = detectDistributionChannel(source, exists);
+  if (baseChannel !== "standalone") {
+    return baseChannel;
+  }
+
+  const pkgMgr = source["ASTRA_NAVI_PACKAGE_MANAGER"]?.trim().toLowerCase();
+  if (pkgMgr && EXPLICIT_MANAGED_CHANNELS.has(pkgMgr)) {
+    return pkgMgr as ManagedDistributionChannel;
+  }
+
+  const platform = options.platform ?? process.platform;
+  const execPath = (options.execPath ?? process.execPath ?? "").replace(/\\/g, "/");
+  const isWindowsStore =
+    options.windowsStore ??
+    Boolean((process as NodeJS.Process & { windowsStore?: boolean }).windowsStore);
+
+  if (
+    isWindowsStore ||
+    Boolean(source["ASTRA_NAVI_MSIX"]?.trim()) ||
+    Boolean(source["PACKAGE_FAMILY_NAME"]?.trim()) ||
+    /\/WindowsApps\//i.test(execPath)
+  ) {
+    return "msix";
+  }
+
+  if (
+    Boolean(source["ASTRA_NAVI_HOMEBREW"]?.trim()) ||
+    (platform === "darwin" &&
+      (/^\/opt\/homebrew\/Caskroom\//i.test(execPath) ||
+        /^\/usr\/local\/Caskroom\//i.test(execPath) ||
+        exists("/opt/homebrew/Caskroom/astra-navi-desktop") ||
+        exists("/usr/local/Caskroom/astra-navi-desktop")))
+  ) {
+    return "homebrew";
+  }
+
+  if (platform === "linux") {
+    if (
+      exists("/usr/share/astra-navi-desktop/.aur-managed") ||
+      (exists("/opt/astra-navi-desktop/astra-navi-desktop") &&
+        exists("/usr/share/licenses/astra-navi-desktop") &&
+        exists("/var/lib/pacman/local"))
+    ) {
+      return "aur";
+    }
+    if (
+      exists("/usr/share/astra-navi-desktop/.rpm-managed") ||
+      (exists("/usr/lib/astra-navi-desktop/.rpm-managed") && exists("/var/lib/rpm"))
+    ) {
+      return "rpm";
+    }
+    if (
+      exists("/var/lib/dpkg/info/astra-navi-desktop.list") &&
+      (/^\/opt\/Astra Navi Desktop\//i.test(execPath) ||
+        /^\/usr\/(?:lib|bin)\/astra-navi-desktop/i.test(execPath))
+    ) {
+      return "deb";
+    }
+  }
+
+  return "standalone";
+}
+
+/** True ONLY when this build is a standalone distribution allowed to run in-app updates. */
+export function shouldAllowInAppUpdates(
+  env?: Record<string, string | undefined>,
+  exists: (path: string) => boolean = existsSync,
+  options: { execPath?: string; platform?: NodeJS.Platform; windowsStore?: boolean } = {},
+): boolean {
+  if (!shouldCheckGithubUpdates(env, exists)) return false;
+  const managedChannel = detectManagedDistributionChannel(env, exists, options);
+  return !IN_APP_UPDATE_DISABLED_CHANNELS.has(managedChannel);
+}
 
 const GITHUB_RELEASES_API =
   "https://api.github.com/repos/bwiemz/astra-navi-desktop/releases/latest";
@@ -423,18 +570,35 @@ export async function checkGithubReleaseUpdate(options: {
   currentVersion: string;
   env?: Record<string, string | undefined>;
   exists?: (path: string) => boolean;
+  execPath?: string;
+  platform?: NodeJS.Platform;
+  windowsStore?: boolean;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
 }): Promise<UpdateCheckResult> {
   const checkExists = options.exists ?? existsSync;
   const channel = detectDistributionChannel(options.env, checkExists);
+  const managedChannel = detectManagedDistributionChannel(options.env, checkExists, {
+    ...(options.execPath !== undefined ? { execPath: options.execPath } : {}),
+    ...(options.platform !== undefined ? { platform: options.platform } : {}),
+    ...(options.windowsStore !== undefined ? { windowsStore: options.windowsStore } : {}),
+  });
 
-  if (!shouldCheckGithubUpdates(options.env, checkExists)) {
+  if (
+    !shouldCheckGithubUpdates(options.env, checkExists) ||
+    IN_APP_UPDATE_DISABLED_CHANNELS.has(managedChannel)
+  ) {
+    const label =
+      managedChannel !== "standalone"
+        ? managedChannel
+        : channel === "standalone"
+          ? "your storefront"
+          : channel;
     return {
       status: "disabled",
       channel,
       currentVersion: options.currentVersion,
-      reason: `Updates are managed by ${channel === "standalone" ? "your storefront" : channel}; standalone GitHub update checks are disabled.`,
+      reason: `Updates are managed by ${label}; standalone GitHub update checks are disabled.`,
     };
   }
 
@@ -579,6 +743,219 @@ export async function checkGithubReleaseUpdate(options: {
       status: "error",
       channel,
       currentVersion: options.currentVersion,
+      reason: error instanceof Error ? error.message : String(error),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export interface CheckSignedRuntimeUpdateOptions {
+  currentVersion: string;
+  manifestUrl?: string;
+  pinnedManifestOrigins?: readonly PinnedOriginRule[];
+  trustedPublicKeysPem?: readonly string[];
+  floorStore?: UpdateFloorStore;
+  floorState?: UpdateFloorState | null;
+  recordFloor?: boolean;
+  env?: Record<string, string | undefined>;
+  exists?: (path: string) => boolean;
+  execPath?: string;
+  platform?: NodeJS.Platform;
+  arch?: string;
+  windowsStore?: boolean;
+  companionProtocolVersion?: number;
+  companionCapabilities?: readonly string[];
+  isCompanionAwayFromHome?: boolean;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+  nowMs?: () => number;
+}
+
+export interface SignedRuntimeUpdateCheckResult extends UpdateCheckResult {
+  managedChannel: ManagedDistributionChannel;
+  manifest?: SignedRuntimeManifest;
+  selectedArtifact?: SignedRuntimeArtifact | null;
+  companionProtocol?: CompanionProtocolNegotiationResult;
+  errorCode?: string;
+}
+
+function normalizeRuntimePlatform(platform: NodeJS.Platform): SignedRuntimePlatform | null {
+  if (platform === "linux" || platform === "win32" || platform === "darwin") return platform;
+  return null;
+}
+
+function normalizeRuntimeArch(arch: string): SignedRuntimeArch | null {
+  if (arch === "x64" || arch === "arm64") return arch;
+  return null;
+}
+
+/**
+ * Fetches and verifies the unified Ed25519-signed `SignedRuntimeManifest` over a pinned
+ * HTTPS origin with redirects blocked, enforcing the `<= 30 days` validity window, sealed
+ * TUF anti-rollback floor (`update-floor.enc`), and managed distribution channel opt-out
+ * (`flatpak`, `msix`, `steam`, `itch`, `homebrew`, `deb`, `rpm`, `aur`).
+ */
+export async function checkSignedRuntimeUpdate(
+  options: CheckSignedRuntimeUpdateOptions,
+): Promise<SignedRuntimeUpdateCheckResult> {
+  const checkExists = options.exists ?? existsSync;
+  const channel = detectDistributionChannel(options.env, checkExists);
+  const managedChannel = detectManagedDistributionChannel(options.env, checkExists, {
+    ...(options.execPath !== undefined ? { execPath: options.execPath } : {}),
+    ...(options.platform !== undefined ? { platform: options.platform } : {}),
+    ...(options.windowsStore !== undefined ? { windowsStore: options.windowsStore } : {}),
+  });
+
+  if (
+    !shouldCheckGithubUpdates(options.env, checkExists) ||
+    IN_APP_UPDATE_DISABLED_CHANNELS.has(managedChannel)
+  ) {
+    const label =
+      managedChannel !== "standalone"
+        ? managedChannel
+        : channel === "standalone"
+          ? "your storefront"
+          : channel;
+    return {
+      status: "disabled",
+      channel,
+      managedChannel,
+      currentVersion: options.currentVersion,
+      reason: `Updates are managed by ${label}; in-app updates are disabled.`,
+    };
+  }
+
+  const manifestUrl = options.manifestUrl ?? DEFAULT_SIGNED_MANIFEST_URL;
+  const manifestOriginRules = options.pinnedManifestOrigins ?? DEFAULT_PINNED_MANIFEST_ORIGINS;
+  const pinnedManifestUrl = validatePinnedHttpsUrl(manifestUrl, manifestOriginRules);
+  if (!pinnedManifestUrl) {
+    return {
+      status: "error",
+      channel,
+      managedChannel,
+      currentVersion: options.currentVersion,
+      errorCode: "UNTRUSTED_ORIGIN",
+      reason: `Refused unpinned SignedRuntimeManifest URL (${manifestUrl}).`,
+    };
+  }
+
+  const fetchFn = options.fetchImpl ?? fetch;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 10_000);
+  try {
+    const response = await fetchFn(pinnedManifestUrl, {
+      redirect: "error",
+      headers: {
+        Accept: "application/json",
+        "User-Agent": `AstraNaviDesktop/${options.currentVersion}`,
+      },
+      signal: controller.signal,
+    });
+    if (response.url) {
+      const checkedRespUrl = validatePinnedHttpsUrl(response.url, manifestOriginRules);
+      if (!checkedRespUrl) {
+        return {
+          status: "error",
+          channel,
+          managedChannel,
+          currentVersion: options.currentVersion,
+          errorCode: "CROSS_ORIGIN_REDIRECT",
+          reason: `Refused unexpected manifest response origin (${response.url}).`,
+        };
+      }
+    }
+    if (!response.ok) {
+      return {
+        status: "error",
+        channel,
+        managedChannel,
+        currentVersion: options.currentVersion,
+        errorCode: "HTTP_ERROR",
+        reason: `Signed runtime manifest endpoint returned HTTP ${response.status}.`,
+      };
+    }
+
+    const rawBody = await readBoundedText(response, MAX_RELEASE_RESPONSE_BYTES);
+    const parsedJson: unknown = JSON.parse(rawBody);
+
+    const floorState = options.floorStore ? await options.floorStore.load() : (options.floorState ?? null);
+    const verified = verifySignedRuntimeManifest(parsedJson, {
+      currentVersion: options.currentVersion,
+      trustedPublicKeysPem: options.trustedPublicKeysPem ?? DEFAULT_TRUSTED_MANIFEST_PUBLIC_KEYS_PEM,
+      floorState,
+      ...(options.nowMs ? { nowMs: options.nowMs } : {}),
+    });
+
+    if (!verified.ok) {
+      return {
+        status: "error",
+        channel,
+        managedChannel,
+        currentVersion: options.currentVersion,
+        errorCode: verified.code,
+        reason: verified.reason,
+      };
+    }
+
+    if (options.floorStore && options.recordFloor !== false) {
+      await options.floorStore.advanceFloor({
+        sequenceNumber: verified.manifest.sequenceNumber,
+        minInstalledVersion:
+          floorState && compareSemver(floorState.minInstalledVersion, verified.manifest.appVersion) > 0
+            ? floorState.minInstalledVersion
+            : verified.manifest.appVersion,
+        lastManifestIssuedAt: verified.manifest.issuedAt,
+      });
+    }
+
+    const runtimePlatform = normalizeRuntimePlatform(options.platform ?? process.platform);
+    const runtimeArch = normalizeRuntimeArch(options.arch ?? process.arch);
+    const selectedArtifact =
+      runtimePlatform && runtimeArch
+        ? selectManifestArtifact(verified.manifest, {
+            kind: "app",
+            platform: runtimePlatform,
+            arch: runtimeArch,
+            deltaFromVersion: options.currentVersion,
+          })
+        : null;
+
+    const companionProtocol =
+      options.companionProtocolVersion !== undefined
+        ? negotiateCompanionProtocol({
+            manifest: verified.manifest,
+            companionProtocolVersion: options.companionProtocolVersion,
+            ...(options.companionCapabilities
+              ? { companionCapabilities: options.companionCapabilities }
+              : {}),
+            ...(options.isCompanionAwayFromHome !== undefined
+              ? { isAwayFromHome: options.isCompanionAwayFromHome }
+              : {}),
+          })
+        : undefined;
+
+    return {
+      status: verified.updateAvailable ? "update-available" : "up-to-date",
+      channel,
+      managedChannel,
+      currentVersion: options.currentVersion,
+      latestVersion: verified.manifest.appVersion,
+      releaseUrl: sanitizePinnedReleaseUrl(verified.manifest.releaseUrl),
+      manifest: verified.manifest,
+      selectedArtifact,
+      ...(companionProtocol ? { companionProtocol } : {}),
+      reason: verified.updateAvailable
+        ? `Verified Astra Navi Desktop v${verified.manifest.appVersion} (seq #${verified.manifest.sequenceNumber}) is available.`
+        : `You are running the latest verified release (v${options.currentVersion}, seq #${verified.manifest.sequenceNumber}).`,
+    };
+  } catch (error) {
+    return {
+      status: "error",
+      channel,
+      managedChannel,
+      currentVersion: options.currentVersion,
+      errorCode: "NETWORK_OR_PARSE_ERROR",
       reason: error instanceof Error ? error.message : String(error),
     };
   } finally {

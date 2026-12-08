@@ -537,6 +537,9 @@ async function checkZeroPlaintextRegistryParity(root) {
   const zpText = await readTextIfExists(join(root, "tests", "helpers", "zpDataDir.ts"));
   const backupText = await readTextIfExists(join(root, "src", "core", "profileBackup.ts"));
   const encStoreText = await readTextIfExists(join(root, "src", "core", "encryptedStore.ts"));
+  const cryptoPrimitivesText = await readTextIfExists(
+    join(root, "src", "core", "cryptoPrimitives.ts"),
+  );
 
   if (!zpText) failures.push("Missing tests/helpers/zpDataDir.ts");
   if (!backupText) failures.push("Missing src/core/profileBackup.ts");
@@ -577,16 +580,24 @@ async function checkZeroPlaintextRegistryParity(root) {
   }
 
   // Extract sealed files referenced directly or via imported constant in profileBackup.ts + SELF_CHECKED_SEALED_FILES
+  // (`SELF_CHECKED_SEALED_FILES` lives in cryptoPrimitives.ts and is re-exported by encryptedStore.ts).
   const backupFiles = new Set();
   for (const m of backupText.matchAll(/"([A-Za-z0-9._-]+\.enc)"/g)) {
     if (m[1]) backupFiles.add(m[1]);
   }
-  for (const m of encStoreText.matchAll(/"([A-Za-z0-9._-]+\.enc)"/g)) {
-    if (m[1]) backupFiles.add(m[1]);
+  for (const text of [encStoreText, cryptoPrimitivesText]) {
+    if (!text) continue;
+    for (const m of text.matchAll(/"([A-Za-z0-9._-]+\.enc)"/g)) {
+      if (m[1]) backupFiles.add(m[1]);
+    }
   }
   for (const [sym, file] of constToFile.entries()) {
     const symRe = new RegExp(`\\b${sym}\\b`);
-    if (symRe.test(backupText) || symRe.test(encStoreText)) {
+    if (
+      symRe.test(backupText) ||
+      symRe.test(encStoreText) ||
+      (cryptoPrimitivesText !== null && symRe.test(cryptoPrimitivesText))
+    ) {
       backupFiles.add(file);
     }
   }

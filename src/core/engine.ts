@@ -1,21 +1,33 @@
 import { createHash } from "node:crypto";
 import { mkdir, stat } from "node:fs/promises";
 import { basename } from "node:path";
-import {
-  getLlama,
+import type * as NodeLlamaCpp from "node-llama-cpp";
+import type {
+  ChatHistoryItem,
+  ChatSessionModelFunctions,
+  Llama,
   LlamaChatSession,
-  QwenChatWrapper,
+  LlamaContext,
+  LlamaContextOptions,
+  LlamaContextSequence,
+  LlamaModel,
+  LlamaModelOptions,
+  Token,
   TokenBias,
-  type ChatHistoryItem,
-  type ChatSessionModelFunctions,
-  type Llama,
-  type LlamaContext,
-  type LlamaContextOptions,
-  type LlamaContextSequence,
-  type LlamaModel,
-  type LlamaModelOptions,
-  type Token,
 } from "node-llama-cpp";
+import type { WordLogitBiasCarrier } from "./llamaServerBackend.ts";
+
+type NodeLlamaCppModule = typeof NodeLlamaCpp;
+let nodeLlamaCppPromise: Promise<NodeLlamaCppModule> | null = null;
+
+/** Lazily loads `node-llama-cpp` on first local GGUF use so daemon cold-boot stays <1.5 s / <300 MiB RSS. */
+async function loadNodeLlamaCpp(): Promise<NodeLlamaCppModule> {
+  nodeLlamaCppPromise ??= import("node-llama-cpp").catch((error: unknown) => {
+    nodeLlamaCppPromise = null;
+    throw error;
+  });
+  return nodeLlamaCppPromise;
+}
 import type { CustomBrainModelEntry } from "./customBrainModel.ts";
 import {
   detectVulkanFlashAttentionDrop,
@@ -591,6 +603,8 @@ export interface EngineWorker {
 }
 
 interface Loaded {
+  /** Lazily loaded `node-llama-cpp` runtime module bound to this loaded model. */
+  llamaMod: NodeLlamaCppModule;
   /** The model file in use. */
   path: string;
   model: LlamaModel;
@@ -1131,9 +1145,12 @@ export class LocalEngine {
     const target = choice ?? this.options.choice;
     let totalVram: number | null = null;
     try {
-      this.llama ??= this.options.processorOnly
-        ? await getLlama({ gpu: false, maxThreads: this.options.processorOnly.threads })
-        : await getLlama();
+      if (!this.llama) {
+        const { getLlama } = await loadNodeLlamaCpp();
+        this.llama = this.options.processorOnly
+          ? await getLlama({ gpu: false, maxThreads: this.options.processorOnly.threads })
+          : await getLlama();
+      }
       if (this.llama.gpu !== false) {
         totalVram = (await this.llama.getVramState()).total;
         this.lastTotalVramBytes = totalVram;
@@ -2282,6 +2299,7 @@ export class LocalEngine {
     if (this.loaded) {
       if (this.loaded.stale) {
         // Started over with the model kept in memory: same working space, new instructions.
+        const { LlamaChatSession } = this.loaded.llamaMod;
         this.loaded.session = new LlamaChatSession({
           contextSequence: this.loaded.sequence,
           systemPrompt,
@@ -2405,6 +2423,7 @@ export class LocalEngine {
     if (loaded.anchor === key) return;
     // Read on a session of its own that holds the instructions and nothing else, so
     // the conversation is never out of the real one's hands, whatever happens meanwhile.
+    const { LlamaChatSession } = loaded.llamaMod;
     const alone = new LlamaChatSession({
       contextSequence: sequence,
       chatWrapper: session.chatWrapper,
@@ -2465,8 +2484,27 @@ export class LocalEngine {
     words: readonly { text: string; logit: number }[],
   ): { on: TokenBias; off: TokenBias } | null {
     const { loaded } = this;
-    if (!loaded) return null;
+    if (!loaded) {
+      // When routed through ManagedLlamaServerBackend, return a lightweight word-bias carrier
+      // that ManagedLlamaChatSession translates once per model via POST /tokenize (strictly when
+      // enable_thinking === false), without eagerly importing node-llama-cpp.
+      const routed = this.routedSession?.session as
+        | (ChatSessionLike & { supportsWordLogitBias?: boolean })
+        | undefined;
+      if (routed?.supportsWordLogitBias) {
+        const onCarrier: WordLogitBiasCarrier = {
+          __astraWordLogitBias: words.map((entry) => ({ text: entry.text, logit: entry.logit })),
+        };
+        const offCarrier: WordLogitBiasCarrier = { __astraWordLogitBias: [] };
+        return {
+          on: onCarrier as unknown as TokenBias,
+          off: offCarrier as unknown as TokenBias,
+        };
+      }
+      return null;
+    }
     if (loaded.bias) return loaded.bias;
+    const { TokenBias } = loaded.llamaMod;
     const on = TokenBias.for(loaded.model);
     for (const { text, logit } of words) {
       const tokens = loaded.model.tokenize(text);
@@ -2694,6 +2732,7 @@ export class LocalEngine {
         // again: a model that would think first is asked to answer straight away.
         // Between a refresh and the next message there is no session to copy the form from.
         const usual = loaded.stale ? null : loaded.session.chatWrapper;
+        const { LlamaChatSession, QwenChatWrapper } = loaded.llamaMod;
         const session = new LlamaChatSession({
           contextSequence: context.getSequence(),
           systemPrompt: instructions,
@@ -2891,6 +2930,7 @@ export class LocalEngine {
           flashAttention: false,
         });
       }
+      const { LlamaChatSession } = loaded.llamaMod;
       const session = new LlamaChatSession({
         contextSequence: context.getSequence(),
         systemPrompt: instructions,
@@ -3068,9 +3108,10 @@ export class LocalEngine {
 
   private async load(systemPrompt: string, mayDownload = true): Promise<Loaded> {
     const { options } = this;
+    const llamaMod = await loadNodeLlamaCpp();
     this.llama ??= options.processorOnly
-      ? await getLlama({ gpu: false, maxThreads: options.processorOnly.threads })
-      : await getLlama();
+      ? await llamaMod.getLlama({ gpu: false, maxThreads: options.processorOnly.threads })
+      : await llamaMod.getLlama();
     const llama = this.llama;
     const card = llama.gpu === false ? null : await llama.getVramState();
     if (card) this.lastTotalVramBytes = card.total;
@@ -3295,12 +3336,13 @@ export class LocalEngine {
       evictable: false,
     });
     const sequence = context.getSequence();
-    const session = new LlamaChatSession({ contextSequence: sequence, systemPrompt });
+    const session = new llamaMod.LlamaChatSession({ contextSequence: sequence, systemPrompt });
     if (this.history.length > 0) {
       const system = session.getChatHistory().filter((item) => item.type === "system");
       session.setChatHistory([...system, ...this.history]);
     }
     const loaded: Loaded = {
+      llamaMod,
       path: chosen.path,
       model,
       context,

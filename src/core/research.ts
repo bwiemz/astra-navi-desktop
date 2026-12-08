@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
-import { defineChatSessionFunction, type ChatSessionModelFunctions } from "node-llama-cpp";
+import { defineChatSessionFunction, type ChatSessionModelFunctions } from "./toolFunction.ts";
 import { describeLinks, guarded, type ToolHost, type WebAccess } from "./agentTools.ts";
 import type { ActionLog } from "./actionLog.ts";
 import { calculate } from "./calc.ts";

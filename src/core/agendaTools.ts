@@ -1,4 +1,4 @@
-import { defineChatSessionFunction, type ChatSessionModelFunctions } from "node-llama-cpp";
+import { defineChatSessionFunction, type ChatSessionModelFunctions } from "./toolFunction.ts";
 import {
   describeAgenda,
   describeOccurrence,

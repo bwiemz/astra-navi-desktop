@@ -390,4 +390,164 @@ final class DarwinHandsTests: XCTestCase {
         let mediaText = try XCTUnwrap(String(data: outgoing[6].payload, encoding: .utf8))
         XCTAssertTrue(mediaText.contains("\"micActive\""))
     }
+
+    func testExcludePidParsingDedupAndEffectiveList() throws {
+        // Repeatable --exclude-pid (both space-separated and = syntax), deduplicated in order
+        let cfg = try AudioCaptureConfig.parseCLIArgs([
+            "--source", "system",
+            "--exclude-pid", "4242",
+            "--exclude-pid=9001",
+            "--exclude-pid", "4242",
+        ])
+        XCTAssertEqual(cfg.source, .system)
+        XCTAssertTrue(cfg.excludeSelfPid)
+        XCTAssertEqual(cfg.excludePids, [4242, 9001])
+
+        // Combines selfPid + explicit excludePids without duplicates
+        XCTAssertEqual(cfg.effectiveExcludedPids(selfPid: 1000), [1000, 4242, 9001])
+        XCTAssertEqual(cfg.effectiveExcludedPids(selfPid: 4242), [4242, 9001])
+
+        // Mic source does not auto-include selfPid unless requested, still preserves explicit excludePids
+        let micCfg = try AudioCaptureConfig.parseCLIArgs([
+            "--source", "mic",
+            "--exclude-pid", "5555",
+        ])
+        XCTAssertFalse(micCfg.excludeSelfPid)
+        XCTAssertEqual(micCfg.effectiveExcludedPids(selfPid: 1000), [5555])
+
+        // Invalid / zero / negative / missing PID rejected fail-closed
+        XCTAssertThrowsError(try AudioCaptureConfig.parseCLIArgs(["--exclude-pid", "0"])) { err in
+            XCTAssertEqual(err as? AudioCaptureValidationError, .invalidPid("0"))
+        }
+        XCTAssertThrowsError(try AudioCaptureConfig.parseCLIArgs(["--exclude-pid", "-42"])) { err in
+            XCTAssertEqual(err as? AudioCaptureValidationError, .invalidPid("-42"))
+        }
+        XCTAssertThrowsError(try AudioCaptureConfig.parseCLIArgs(["--exclude-pid", "abc"])) { err in
+            XCTAssertEqual(err as? AudioCaptureValidationError, .invalidPid("abc"))
+        }
+        XCTAssertThrowsError(try AudioCaptureConfig.parseCLIArgs(["--exclude-pid"])) { err in
+            XCTAssertEqual(err as? AudioCaptureValidationError, .missingFlagValue("--exclude-pid"))
+        }
+        XCTAssertThrowsError(try AudioCaptureConfig.parseCLIArgs(["--exclude-pid="])) { err in
+            XCTAssertEqual(err as? AudioCaptureValidationError, .missingFlagValue("--exclude-pid"))
+        }
+    }
+
+    func testSequoiaTapFormatRetryBackoffScheduleAndBehavior() {
+        // Exponential backoff clamped to 20..200 ms across 5 retries
+        XCTAssertEqual(TapFormatRetryHelper.backoffDelayMs(forRetryIndex: 0), 20)
+        XCTAssertEqual(TapFormatRetryHelper.backoffDelayMs(forRetryIndex: 1), 40)
+        XCTAssertEqual(TapFormatRetryHelper.backoffDelayMs(forRetryIndex: 2), 80)
+        XCTAssertEqual(TapFormatRetryHelper.backoffDelayMs(forRetryIndex: 3), 160)
+        XCTAssertEqual(TapFormatRetryHelper.backoffDelayMs(forRetryIndex: 4), 200)
+        XCTAssertEqual(TapFormatRetryHelper.backoffDelayMs(forRetryIndex: 8), 200)
+
+        // Recovers on attempt 4 after transient kAudioHardwareBadObjectError
+        var callCount = 0
+        var recordedSleeps: [UInt32] = []
+        let recovered = TapFormatRetryHelper.retryWithBackoff(
+            maxAttempts: 5,
+            retryableStatuses: [TapFormatRetryHelper.badObjectErrorStatus],
+            sleepMs: { recordedSleeps.append($0) }
+        ) { () -> (value: Int?, status: Int32) in
+            callCount += 1
+            if callCount < 4 {
+                return (nil, TapFormatRetryHelper.badObjectErrorStatus)
+            }
+            return (48_000, 0)
+        }
+        XCTAssertEqual(recovered.value, 48_000)
+        XCTAssertEqual(recovered.attempts, 4)
+        XCTAssertEqual(recovered.lastStatus, 0)
+        XCTAssertEqual(recordedSleeps, [20, 40, 80])
+
+        // Stops after 5 attempts when bad-object persists
+        var exhaustedSleeps: [UInt32] = []
+        let exhausted = TapFormatRetryHelper.retryWithBackoff(
+            maxAttempts: 5,
+            retryableStatuses: [TapFormatRetryHelper.badObjectErrorStatus],
+            sleepMs: { exhaustedSleeps.append($0) }
+        ) { () -> (value: Int?, status: Int32) in
+            return (nil, TapFormatRetryHelper.badObjectErrorStatus)
+        }
+        XCTAssertNil(exhausted.value)
+        XCTAssertEqual(exhausted.attempts, 5)
+        XCTAssertEqual(exhausted.lastStatus, TapFormatRetryHelper.badObjectErrorStatus)
+        XCTAssertEqual(exhaustedSleeps, [20, 40, 80, 160])
+
+        // Non-retryable error aborts immediately without sleeping
+        var nonRetrySleeps: [UInt32] = []
+        let fatal = TapFormatRetryHelper.retryWithBackoff(
+            maxAttempts: 5,
+            retryableStatuses: [TapFormatRetryHelper.badObjectErrorStatus],
+            sleepMs: { nonRetrySleeps.append($0) }
+        ) { () -> (value: Int?, status: Int32) in
+            return (nil, -50)
+        }
+        XCTAssertNil(fatal.value)
+        XCTAssertEqual(fatal.attempts, 1)
+        XCTAssertEqual(fatal.lastStatus, -50)
+        XCTAssertEqual(nonRetrySleeps, [])
+    }
+
+    func testProcessListCallHushingExclusionFiltering() {
+        let snapshots: [CoreAudioProcessSnapshot] = [
+            // Astra helper itself (selfPid) using mic -> must be excluded
+            CoreAudioProcessSnapshot(pid: 100, bundleID: "app.astranavi.darwin-hands", isRunningInput: true, isRunningOutput: false),
+            // Astra Electron main/audio PID passed in excludePids -> must be excluded so Call-Hushing never self-triggers!
+            CoreAudioProcessSnapshot(pid: 200, bundleID: "app.astranavi.Desktop", isRunningInput: true, isRunningOutput: true),
+            // Duplicate external Zoom call process -> included once
+            CoreAudioProcessSnapshot(pid: 300, bundleID: "us.zoom.xos", isRunningInput: true, isRunningOutput: true),
+            CoreAudioProcessSnapshot(pid: 300, bundleID: "us.zoom.xos", isRunningInput: true, isRunningOutput: true),
+            // External music player output-only
+            CoreAudioProcessSnapshot(pid: 400, bundleID: "com.spotify.client", isRunningInput: false, isRunningOutput: true),
+            // Process without bundle ID
+            CoreAudioProcessSnapshot(pid: 500, bundleID: nil, isRunningInput: true, isRunningOutput: false),
+            // Invalid PID <= 0 ignored
+            CoreAudioProcessSnapshot(pid: 0, bundleID: "com.invalid.proc", isRunningInput: true, isRunningOutput: true),
+        ]
+
+        // When only Astra (self + Electron) uses mic, micActive must be false
+        let onlySelf = MacProbes.buildMediaStateFromProcesses(
+            Array(snapshots.prefix(2)),
+            selfPid: 100,
+            excludePids: [200]
+        )
+        XCTAssertFalse(onlySelf.micActive)
+        XCTAssertTrue(onlySelf.micActiveClients.isEmpty)
+        XCTAssertFalse(onlySelf.mediaPlaying)
+        XCTAssertEqual(onlySelf.source, "coreaudio-process-list")
+
+        // With external Zoom + Spotify + pid 500 active alongside Astra
+        let mixed = MacProbes.buildMediaStateFromProcesses(
+            snapshots,
+            selfPid: 100,
+            excludePids: [200]
+        )
+        XCTAssertTrue(mixed.micActive)
+        XCTAssertEqual(mixed.micActiveClients.map(\.pid), [300, 500])
+        XCTAssertEqual(mixed.micActiveClients.map(\.app), ["us.zoom.xos", "pid:500"])
+        XCTAssertTrue(mixed.mediaPlaying)
+        XCTAssertEqual(mixed.players.map(\.player), ["us.zoom.xos", "com.spotify.client"])
+        XCTAssertEqual(mixed.source, "coreaudio-process-list")
+
+        // Server RPC accepts excludePids parameter without error
+        let token = String(repeating: "f", count: 64)
+        let server = DarwinHandsServer(expectedToken: token)
+        var incoming: [FdReadFrameResult] = [
+            .frame(NativeFrame(type: .hello, payload: Data(#"{"token":"\#(token)","nonce":"media-ex-1"}"#.utf8))),
+            .frame(NativeFrame(type: .jsonRpcReq, payload: Data(#"{"id":"m1","method":"media_state","params":{"excludePids":[1234,5678,true,-5]}}"#.utf8))),
+            .frame(NativeFrame(type: .jsonRpcReq, payload: Data(#"{"id":"m2","method":"shutdown","params":{}}"#.utf8))),
+        ]
+        var outgoing: [NativeFrame] = []
+        let rc = server.run(
+            readFrame: { incoming.isEmpty ? .eof : incoming.removeFirst() },
+            writeFrame: { outgoing.append($0); return true }
+        )
+        XCTAssertEqual(rc, 0)
+        XCTAssertEqual(outgoing.count, 3)
+        let rpcText = String(data: outgoing[1].payload, encoding: .utf8) ?? ""
+        XCTAssertTrue(rpcText.contains("\"ok\":true"))
+        XCTAssertTrue(rpcText.contains("\"micActive\""))
+    }
 }

@@ -9,15 +9,19 @@ const RUNTIME_PATH = join(ROOT, "src", "daemon", "runtime.ts");
 const DAEMON_HANDLERS_DIR = join(ROOT, "src", "daemon", "handlers");
 const SETTINGS_IPC_PATH = join(ROOT, "src", "main", "settingsIpc.ts");
 const SETTINGS_HANDLERS_DIR = join(ROOT, "src", "main", "settingsHandlers");
+const RISK_RULES_BARREL_PATH = join(ROOT, "src", "core", "riskRules.ts");
+const RISK_RULES_MODULES_DIR = join(ROOT, "src", "core", "riskRules");
 
-/** Size ceilings preventing monolith re-bloat (baselines: runtime.ts=10,560, settingsIpc.ts=5,295). */
+/** Size ceilings preventing monolith re-bloat (baselines: runtime.ts=10,560, settingsIpc.ts=5,295, riskRules.ts=5,110). */
 const RUNTIME_MAX_LOC = 5_500;
 const SETTINGS_IPC_MAX_LOC = 2_800;
 const HANDLER_MODULE_MAX_LOC = 1_750;
+const RISK_RULES_BARREL_MAX_LOC = 250;
+const RISK_RULES_MODULE_MAX_LOC = 1_750;
 
-/** Value-import SCC ceiling across src/core, src/daemon, src/main (baseline: 4 SCCs / 39 files). */
-const MAX_VALUE_IMPORT_SCCS = 1;
-const MAX_VALUE_IMPORT_SCC_FILES = 4;
+/** Value-import SCC ceiling across src/core, src/daemon, src/main (P3 baseline: 4 SCCs / 39 files -> P4-3b: 0 SCCs / 0 files). */
+const MAX_VALUE_IMPORT_SCCS = 0;
+const MAX_VALUE_IMPORT_SCC_FILES = 0;
 
 function collectTsFiles(dir: string): string[] {
   const out: string[] = [];
@@ -234,6 +238,7 @@ function collectSettingsIpcHandlers(filePaths: readonly string[]): DiscoveredIpc
 describe("Phase 3 Architecture Boundaries & Static Security Invariants", () => {
   const daemonHandlerFiles = collectTsFiles(DAEMON_HANDLERS_DIR);
   const settingsHandlerFiles = collectTsFiles(SETTINGS_HANDLERS_DIR);
+  const riskRuleModuleFiles = collectTsFiles(RISK_RULES_MODULES_DIR);
   const allBackendFiles = [
     ...collectTsFiles(join(ROOT, "src", "core")),
     ...collectTsFiles(join(ROOT, "src", "daemon")),
@@ -297,15 +302,25 @@ describe("Phase 3 Architecture Boundaries & Static Security Invariants", () => {
     expect(totalSccFiles).toBeLessThanOrEqual(MAX_VALUE_IMPORT_SCC_FILES);
   });
 
-  it("enforces LOC size ceilings on runtime.ts, settingsIpc.ts, and extracted handler modules", () => {
+  it("enforces LOC size ceilings on runtime.ts, settingsIpc.ts, riskRules.ts barrel, and extracted modules", () => {
     expect(countLines(RUNTIME_PATH)).toBeLessThanOrEqual(RUNTIME_MAX_LOC);
     expect(countLines(SETTINGS_IPC_PATH)).toBeLessThanOrEqual(SETTINGS_IPC_MAX_LOC);
+    expect(countLines(RISK_RULES_BARREL_PATH)).toBeLessThanOrEqual(RISK_RULES_BARREL_MAX_LOC);
 
     for (const filePath of [...daemonHandlerFiles, ...settingsHandlerFiles]) {
       const loc = countLines(filePath);
       expect(loc, `${relative(ROOT, filePath)} should be non-empty`).toBeGreaterThan(20);
       expect(loc, `${relative(ROOT, filePath)} exceeded module LOC ceiling`).toBeLessThanOrEqual(
         HANDLER_MODULE_MAX_LOC,
+      );
+    }
+
+    expect(riskRuleModuleFiles.length).toBeGreaterThanOrEqual(5);
+    for (const filePath of riskRuleModuleFiles) {
+      const loc = countLines(filePath);
+      expect(loc, `${relative(ROOT, filePath)} should be non-empty`).toBeGreaterThan(20);
+      expect(loc, `${relative(ROOT, filePath)} exceeded riskRules module LOC ceiling`).toBeLessThanOrEqual(
+        RISK_RULES_MODULE_MAX_LOC,
       );
     }
   });
