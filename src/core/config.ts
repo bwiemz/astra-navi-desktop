@@ -218,6 +218,8 @@ export const ConfigSchema = z.object({
        * be asked what was just said. Never written to disk.
        */
       pcAudio: z.boolean().default(false),
+      /** Narrowed V-6b RAM-only AcousticEventClassifier (match_found / alarm only, off by default). */
+      acousticEvents: z.boolean().default(false),
     })
     .prefault({}),
   /**

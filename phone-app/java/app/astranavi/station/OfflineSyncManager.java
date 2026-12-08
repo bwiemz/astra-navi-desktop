@@ -170,6 +170,9 @@ final class OfflineSyncManager {
                 totalMarked += OfflineTurnQueue.markSynced(context, confirmed);
             }
             int remaining = OfflineTurnQueue.pendingCount(context);
+            CompanionStateStore.refreshOfflineCache(context);
+            AstraStatusWidgetProvider.refreshAll(context);
+            VoiceWidgetProvider.refreshAll(context);
             Log.i(
                     TAG,
                     "Synced "

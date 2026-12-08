@@ -1590,6 +1590,39 @@ body[data-searching="true"][data-advanced="false"] .cc-tab.advanced-only {
   background: rgb(27 31 59 / 4%);
 }
 
+.mesh-parity-matrix {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 10px;
+}
+
+.mesh-parity-card {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+
+.mesh-parity-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 8px;
+}
+
+.mesh-parity-status {
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.mesh-parity-caps {
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
 @media (min-width: 960px) {
   .control-center-shell {
     grid-template-columns: 232px minmax(0, 1fr);

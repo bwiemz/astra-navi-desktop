@@ -61,13 +61,18 @@ import {
   deserializeMagneticChatState,
   MagneticChatController,
 } from "./magneticChat.ts";
+import {
+  mountControlsIslandQuickPills,
+  type ControlsIslandController,
+  type StageLightingMood,
+} from "./controlsIsland.ts";
 import type { CortanaHologramOptions } from "./hologramShader.ts";
 import { HologramWebcamDriver, type WebcamWorkerPortLike } from "./hologramWebcam.ts";
 import { computeComposedIgnoreMouseEvents, setCoachGuideState, Stage } from "./stage.ts";
 import { VoiceIO } from "./voice.ts";
 
 /**
- * Optional Phase 1 preload bridge hooks wired by `p1-integrator` in `src/preload/index.ts`.
+ * Optional Phase 1 / Phase 3 preload bridge hooks wired in `src/preload/index.ts`.
  * Kept optional here so `main.ts` compiles cleanly both standalone and after integration.
  */
 interface Phase1StageBridgeHooks {
@@ -80,6 +85,8 @@ interface Phase1StageBridgeHooks {
   ) => unknown;
   onStageYield2D?: (listener: (req: { yield: boolean }) => void) => unknown;
   onStageSuspend?: (listener: (suspended: boolean) => void) => unknown;
+  setHologramShaderEnabled?: (enabled: boolean) => void;
+  setLiveSubtitlesEnabled?: (enabled: boolean) => void;
 }
 
 declare global {
@@ -219,6 +226,25 @@ let webcamPausedReason: WebcamPauseReason = null;
 let webcamActiveDesired = false;
 let hologramWebcamDriver: HologramWebcamDriver | null = null;
 let webcamResourcePressure = false;
+let hologramShaderEnabled = false;
+let stageLightingMood: StageLightingMood = "studio";
+let liveSubtitlesActive = false;
+let stageYieldedTo2D = false;
+let stageSuspended = false;
+let controlsIsland: ControlsIslandController | null = null;
+
+function syncControlsIsland(): void {
+  controlsIsland?.syncState({
+    hologramShader: hologramShaderEnabled,
+    lightingMood: stageLightingMood,
+    liveSubtitles: liveSubtitlesActive,
+    clickThrough,
+    antiCheatActive: webcamPausedReason === "game-mode" || (asleep && asleepFor !== null),
+    yieldedTo2D: stageYieldedTo2D,
+    suspended: stageSuspended,
+    handsOff: senses?.handsOff === true,
+  });
+}
 
 function ensureHologramWebcamDriver(): HologramWebcamDriver {
   if (!hologramWebcamDriver) {
@@ -1736,8 +1762,10 @@ function onPresence(presence: Presence): void {
     setContextTainted(presence.contextTainted);
   }
   senses = presence.senses;
+  liveSubtitlesActive = presence.senses.liveSubtitles === true;
   voice.setHotplugBlockedState({ handsOff: presence.senses.handsOff });
   syncWebcamPresence();
+  syncControlsIsland();
   renderBadges();
   renderChips();
   updateStatusPill();
@@ -2305,8 +2333,10 @@ async function applyState(state: AppState): Promise<void> {
   stage?.setLowPowerMode(state.lowPowerStage);
   stage?.setSolidBackdrop(state.windowMode === "solid-docked");
   if (typeof state.hologramShader === "boolean") {
+    hologramShaderEnabled = state.hologramShader;
     stage?.setHologramShader?.(state.hologramShader);
   }
+  syncControlsIsland();
   if (typeof state.musicReactive === "boolean") {
     stage?.setMusicReactiveEnabled?.(state.musicReactive);
   }
@@ -2616,6 +2646,8 @@ async function start(): Promise<void> {
   let pendingSubtitlesTelemetry: LiveSubtitlesTelemetry | null = null;
   bridge.onSubtitlesTelemetry?.((telemetry) => {
     pendingSubtitlesTelemetry = telemetry;
+    liveSubtitlesActive = telemetry.enabled === true;
+    syncControlsIsland();
     stage?.setSubtitlesTelemetry(telemetry);
   });
   let pendingTacticalTelemetry: TacticalOfficerStatus | null = null;
@@ -2662,11 +2694,15 @@ async function start(): Promise<void> {
   });
   phase1Bridge.onHologramShader?.((cfg) => {
     pendingPhase1.hologramShader = cfg;
+    hologramShaderEnabled = cfg.enabled === true;
+    syncControlsIsland();
     stage?.setHologramShader?.(cfg.enabled, cfg.options);
   });
   phase1Bridge.onStageYield2D?.((req) => {
     pendingPhase1.stageYield2D = req.yield;
+    stageYieldedTo2D = req.yield === true;
     webcamResourcePressure = req.yield === true;
+    syncControlsIsland();
     stage?.setWebcamResourcePressure?.(webcamResourcePressure);
     if (req.yield) {
       void stage?.yieldGpuTo2D?.();
@@ -2676,8 +2712,43 @@ async function start(): Promise<void> {
   });
   phase1Bridge.onStageSuspend?.((suspended) => {
     pendingPhase1.stageSuspended = suspended;
+    stageSuspended = suspended === true;
+    syncControlsIsland();
     stage?.suspendRender?.(suspended);
   });
+  const controlsIslandEl = document.getElementById("controls-island");
+  if (controlsIslandEl) {
+    controlsIsland = mountControlsIslandQuickPills(controlsIslandEl, {
+      initialState: {
+        hologramShader: hologramShaderEnabled,
+        lightingMood: stageLightingMood,
+        liveSubtitles: liveSubtitlesActive,
+        clickThrough,
+        antiCheatActive: webcamPausedReason === "game-mode" || (asleep && asleepFor !== null),
+        yieldedTo2D: stageYieldedTo2D,
+        suspended: stageSuspended,
+        handsOff: senses?.handsOff === true,
+      },
+      onToggleHologramShader: (enabled) => {
+        hologramShaderEnabled = enabled;
+        stage?.setHologramShader?.(enabled);
+        phase1Bridge.setHologramShaderEnabled?.(enabled);
+      },
+      onChangeLightingMood: (mood) => {
+        stageLightingMood = mood;
+        document.body.dataset["lightingMood"] = mood;
+        stage?.setLightingMood?.(mood);
+      },
+      onToggleLiveSubtitles: (enabled) => {
+        liveSubtitlesActive = enabled;
+        if (typeof phase1Bridge.setLiveSubtitlesEnabled === "function") {
+          phase1Bridge.setLiveSubtitlesEnabled(enabled);
+        } else {
+          bridge.openSettings();
+        }
+      },
+    });
+  }
   bridge.onMicDevicePreference?.((pref) => {
     void voice.selectMicDevice(pref).catch(() => undefined);
   });
@@ -2730,6 +2801,9 @@ async function start(): Promise<void> {
         pendingPhase1.hologramShader.options,
       );
     }
+    if (stageLightingMood !== "studio") {
+      stage.setLightingMood?.(stageLightingMood);
+    }
     if (pendingPhase1.stageYield2D === true) {
       stage.setWebcamResourcePressure?.(true);
       void stage.yieldGpuTo2D?.();
@@ -2775,6 +2849,8 @@ async function start(): Promise<void> {
     closing?.setHologramModeEnabled(false);
     void closing?.setWebcamPresenceEnabled(false);
     closing?.dispose();
+    controlsIsland?.unmount();
+    controlsIsland = null;
     voice.dispose();
   };
   window.addEventListener("pagehide", disposeStageOnUnload);

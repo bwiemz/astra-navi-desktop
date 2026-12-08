@@ -95,4 +95,26 @@
     <string name="mesh_rejected_title">已拒绝私有网格链接</string>
     <string name="mesh_pin_required_setup">Tailscale 地址必须提供明确的 64 位十六进制证书指纹，请使用私有网格设置或带指纹的配对链接。</string>
     <string name="setup_open_mesh">配置私有网格（Tailscale / WireGuard）</string>
+    <string name="ptt_section_title">按住说话与语音播报</string>
+    <string name="ptt_spoken_toggle_label">朗读 Astra 的 PTT 回复（勿扰/静音时自动关闭）</string>
+    <string name="ptt_spoken_chip_on">播报: 开</string>
+    <string name="ptt_spoken_chip_off">播报: 关</string>
+    <string name="ptt_title">Pocket Astra · 按住说话</string>
+    <string name="ptt_open_button">按住说话</string>
+    <string name="ptt_hold_voice_button">开始语音 PTT</string>
+    <string name="ptt_stop_voice_button">停止并发送语音</string>
+    <string name="ptt_input_hint">或输入快捷 PTT 消息…</string>
+    <string name="ptt_send_button">发送 PTT</string>
+    <string name="ptt_state_ready">就绪</string>
+    <string name="ptt_state_listening">正在聆听…</string>
+    <string name="ptt_state_sending">正在发送…</string>
+    <string name="ptt_state_replied">已回复</string>
+    <string name="ptt_state_offline_fallback">无法连接站点 — 已切换至离线 Astra</string>
+    <string name="ptt_dismiss_button">关闭</string>
+    <string name="offline_mode_ready_banner">离线模式就绪 (%1$s) — %2$d 条对话待同步</string>
+    <string name="offline_mode_ready_banner_one">离线模式就绪 (%1$s) — 1 条对话待同步</string>
+    <string name="offline_mode_no_model_banner">离线模式（未安装模型）— %1$d 条对话待同步</string>
+    <string name="offline_mission_context_title">最近缓存的任务上下文</string>
+    <string name="offline_mission_context_empty">尚未从电脑缓存进行中的任务。</string>
+    <string name="offline_where_were_we_button">我们刚才做到哪了？</string>
 </resources>

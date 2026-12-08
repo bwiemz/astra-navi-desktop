@@ -6,6 +6,7 @@ import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.media.AudioFormat;
@@ -40,12 +41,23 @@ public final class WatchMainActivity extends Activity {
     private static final String TAG = "AstraWatchUi";
     static final String EXTRA_START_PTT = "app.astranavi.watch.START_PTT";
     static final String EXTRA_PTT_TEXT = "app.astranavi.watch.PTT_TEXT";
+    static final String EXTRA_TILE_ACTION = "app.astranavi.watch.TILE_ACTION";
+    static final String EXTRA_AMBIENT_MODE = "app.astranavi.watch.AMBIENT_MODE";
+    static final String ACTION_SET_AMBIENT = "app.astranavi.watch.SET_AMBIENT";
     private static final int REQ_RECORD_AUDIO = 201;
     private static final int VOICE_RATE = 16000;
     private static final int MAX_PCM_BYTES = 640_000;
 
+    private ScrollView rootScroll;
     private ImageView faceView;
+    private TextView titleView;
+    private LinearLayout quickGlancePill;
+    private ImageView glanceMoodIcon;
+    private TextView glanceStatusView;
+    private TextView glancePendingView;
     private TextView statusView;
+    private Button ambientToggleBtn;
+    private LinearLayout interactiveContainer;
     private LinearLayout handoffCard;
     private TextView handoffTitleView;
     private LinearLayout recoveryCard;
@@ -65,6 +77,7 @@ public final class WatchMainActivity extends Activity {
     private volatile WatchStationClient.CompanionState currentState =
             WatchStationClient.CompanionState.offline();
     private volatile WatchStationClient.HandoffCard currentHandoff;
+    private boolean ambientMode;
     private AudioRecord audioRecord;
     private Thread recordThread;
     private ByteArrayOutputStream pcmBuffer;
@@ -73,8 +86,10 @@ public final class WatchMainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        ambientMode = WatchStateStore.isAmbientMode(this);
         buildWatchUi();
         handleIntent(getIntent());
+        applyAmbientVisuals(WatchStateStore.readCachedGlance(this));
         WatchPollerService.schedule(this);
         refreshStateAsync();
     }
@@ -94,9 +109,9 @@ public final class WatchMainActivity extends Activity {
     }
 
     private void buildWatchUi() {
-        ScrollView scroll = new ScrollView(this);
-        scroll.setBackgroundColor(getColor(R.color.watch_bg));
-        scroll.setFillViewport(true);
+        rootScroll = new ScrollView(this);
+        rootScroll.setBackgroundColor(getColor(R.color.watch_bg));
+        rootScroll.setFillViewport(true);
 
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
@@ -105,18 +120,53 @@ public final class WatchMainActivity extends Activity {
         col.setPadding(pad, dp(22), pad, dp(26));
 
         faceView = new ImageView(this);
-        faceView.setImageBitmap(WatchFaceRenderer.render(WatchFaceRenderer.Expression.HAPPY_CALM, 192));
+        faceView.setImageBitmap(
+                WatchFaceRenderer.render(WatchFaceRenderer.Expression.HAPPY_CALM, 192, ambientMode));
         LinearLayout.LayoutParams faceLp = new LinearLayout.LayoutParams(dp(92), dp(92));
         faceLp.bottomMargin = dp(8);
         col.addView(faceView, faceLp);
 
-        TextView title = new TextView(this);
-        title.setText(R.string.app_name);
-        title.setTextColor(getColor(R.color.watch_text));
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setGravity(Gravity.CENTER);
-        col.addView(title);
+        titleView = new TextView(this);
+        titleView.setText(R.string.app_name);
+        titleView.setTextColor(getColor(R.color.watch_text));
+        titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
+        titleView.setTypeface(Typeface.DEFAULT_BOLD);
+        titleView.setGravity(Gravity.CENTER);
+        col.addView(titleView);
+
+        // Quick-Glance status pill (mood icon + live glance status + pending count)
+        quickGlancePill = new LinearLayout(this);
+        quickGlancePill.setOrientation(LinearLayout.HORIZONTAL);
+        quickGlancePill.setGravity(Gravity.CENTER_VERTICAL);
+        quickGlancePill.setPadding(dp(10), dp(5), dp(10), dp(5));
+        quickGlancePill.setOnClickListener(v -> setAmbientMode(!ambientMode));
+
+        glanceMoodIcon = new ImageView(this);
+        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(18), dp(18));
+        iconLp.rightMargin = dp(6);
+        quickGlancePill.addView(glanceMoodIcon, iconLp);
+
+        glanceStatusView = new TextView(this);
+        glanceStatusView.setText(R.string.status_ready);
+        glanceStatusView.setTextColor(getColor(R.color.watch_text));
+        glanceStatusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        glanceStatusView.setTypeface(Typeface.DEFAULT_BOLD);
+        quickGlancePill.addView(glanceStatusView);
+
+        glancePendingView = new TextView(this);
+        glancePendingView.setTextColor(getColor(R.color.watch_sun));
+        glancePendingView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+        glancePendingView.setTypeface(Typeface.DEFAULT_BOLD);
+        glancePendingView.setPadding(dp(6), 0, 0, 0);
+        glancePendingView.setVisibility(View.GONE);
+        quickGlancePill.addView(glancePendingView);
+
+        LinearLayout.LayoutParams pillLp =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pillLp.topMargin = dp(4);
+        pillLp.bottomMargin = dp(4);
+        col.addView(quickGlancePill, pillLp);
 
         statusView = new TextView(this);
         statusView.setText(R.string.status_ready);
@@ -124,8 +174,28 @@ public final class WatchMainActivity extends Activity {
         statusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
         statusView.setTypeface(Typeface.DEFAULT_BOLD);
         statusView.setGravity(Gravity.CENTER);
-        statusView.setPadding(0, dp(2), 0, dp(8));
+        statusView.setPadding(0, dp(2), 0, dp(6));
         col.addView(statusView);
+
+        ambientToggleBtn =
+                pillButton(
+                        getString(R.string.btn_ambient_on),
+                        getColor(R.color.watch_card),
+                        getColor(R.color.watch_soft));
+        ambientToggleBtn.setOnClickListener(v -> setAmbientMode(!ambientMode));
+        LinearLayout.LayoutParams ambLp =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ambLp.bottomMargin = dp(8);
+        col.addView(ambientToggleBtn, ambLp);
+
+        interactiveContainer = new LinearLayout(this);
+        interactiveContainer.setOrientation(LinearLayout.VERTICAL);
+        interactiveContainer.setGravity(Gravity.CENTER_HORIZONTAL);
+        col.addView(
+                interactiveContainer,
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         // 1-tap "Continue with Astra" handoff card (visible when PC-lock handoff ticket is pending)
         handoffCard = new LinearLayout(this);
@@ -181,7 +251,7 @@ public final class WatchMainActivity extends Activity {
                 new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         cardLp.bottomMargin = dp(8);
-        col.addView(handoffCard, cardLp);
+        interactiveContainer.addView(handoffCard, cardLp);
 
         // Phase 2 Hybrid Recovery card ("Step N failed — Revised step (X/2)")
         recoveryCard = new LinearLayout(this);
@@ -244,14 +314,14 @@ public final class WatchMainActivity extends Activity {
                 new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         recCardLp.bottomMargin = dp(8);
-        col.addView(recoveryCard, recCardLp);
+        interactiveContainer.addView(recoveryCard, recCardLp);
 
         approvalTitleView = new TextView(this);
         approvalTitleView.setTextColor(getColor(R.color.watch_sun));
         approvalTitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         approvalTitleView.setGravity(Gravity.CENTER);
         approvalTitleView.setVisibility(View.GONE);
-        col.addView(approvalTitleView);
+        interactiveContainer.addView(approvalTitleView);
 
         pcOnlyNoticeView = new TextView(this);
         pcOnlyNoticeView.setText(R.string.status_pc_only);
@@ -261,7 +331,7 @@ public final class WatchMainActivity extends Activity {
         pcOnlyNoticeView.setGravity(Gravity.CENTER);
         pcOnlyNoticeView.setPadding(0, dp(4), 0, dp(4));
         pcOnlyNoticeView.setVisibility(View.GONE);
-        col.addView(pcOnlyNoticeView);
+        interactiveContainer.addView(pcOnlyNoticeView);
 
         approvalRow = new LinearLayout(this);
         approvalRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -281,7 +351,7 @@ public final class WatchMainActivity extends Activity {
         half.setMargins(dp(4), 0, dp(4), 0);
         approvalRow.addView(approveBtn, half);
         approvalRow.addView(denyBtn, new LinearLayout.LayoutParams(half));
-        col.addView(approvalRow, rowLp);
+        interactiveContainer.addView(approvalRow, rowLp);
 
         pttButton = pillButton(getString(R.string.btn_ptt), getColor(R.color.watch_card), getColor(R.color.watch_sky));
         pttButton.setOnClickListener(v -> toggleVoicePtt());
@@ -290,7 +360,7 @@ public final class WatchMainActivity extends Activity {
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         full.topMargin = dp(4);
         full.bottomMargin = dp(6);
-        col.addView(pttButton, full);
+        interactiveContainer.addView(pttButton, full);
 
         quickInput = new EditText(this);
         quickInput.setHint("Quick message to Astra…");
@@ -305,7 +375,7 @@ public final class WatchMainActivity extends Activity {
         inBg.setStroke(dp(1), getColor(R.color.watch_sky));
         quickInput.setBackground(inBg);
         quickInput.setPadding(dp(10), dp(6), dp(10), dp(6));
-        col.addView(quickInput, new LinearLayout.LayoutParams(full));
+        interactiveContainer.addView(quickInput, new LinearLayout.LayoutParams(full));
 
         Button sendTextBtn = pillButton("Send Text PTT", getColor(R.color.watch_sky), 0xFF090B1A);
         sendTextBtn.setOnClickListener(
@@ -317,7 +387,7 @@ public final class WatchMainActivity extends Activity {
                         sendTextPttAsync(txt);
                     }
                 });
-        col.addView(sendTextBtn, new LinearLayout.LayoutParams(full));
+        interactiveContainer.addView(sendTextBtn, new LinearLayout.LayoutParams(full));
 
         replyView = new TextView(this);
         replyView.setTextColor(getColor(R.color.watch_text));
@@ -327,14 +397,14 @@ public final class WatchMainActivity extends Activity {
         String cachedReply =
                 WatchStationClient.prefs(this).getString(WatchStationClient.KEY_LAST_REPLY, "");
         if (!cachedReply.isEmpty()) replyView.setText("Astra: " + cachedReply);
-        col.addView(replyView);
+        interactiveContainer.addView(replyView);
 
         Button refreshBtn = pillButton(getString(R.string.btn_refresh), getColor(R.color.watch_card), getColor(R.color.watch_soft));
         refreshBtn.setOnClickListener(v -> refreshStateAsync());
-        col.addView(refreshBtn, new LinearLayout.LayoutParams(full));
+        interactiveContainer.addView(refreshBtn, new LinearLayout.LayoutParams(full));
 
-        scroll.addView(col);
-        setContentView(scroll);
+        rootScroll.addView(col);
+        setContentView(rootScroll);
     }
 
     private void handleIntent(Intent intent) {
@@ -372,11 +442,114 @@ public final class WatchMainActivity extends Activity {
                 }
             }
         }
+        // Explicit ambient/quick-glance display toggle via intent
+        if (ACTION_SET_AMBIENT.equals(intent.getAction()) || intent.hasExtra(EXTRA_AMBIENT_MODE)) {
+            boolean nextAmbient = intent.getBooleanExtra(EXTRA_AMBIENT_MODE, false);
+            intent.removeExtra(EXTRA_AMBIENT_MODE);
+            setAmbientMode(nextAmbient);
+        }
+        String tileAction = intent.getStringExtra(EXTRA_TILE_ACTION);
+        if (tileAction != null && !tileAction.trim().isEmpty()) {
+            intent.removeExtra(EXTRA_TILE_ACTION);
+            setAmbientMode(false);
+            Log.i(TAG, "Watch tile launch action=" + tileAction.trim());
+        }
         // Security: prefill only — never auto-send PTT commands from an exported Activity intent.
         String pttText = intent.getStringExtra(EXTRA_PTT_TEXT);
         if (pttText != null && !pttText.trim().isEmpty()) {
             intent.removeExtra(EXTRA_PTT_TEXT);
+            setAmbientMode(false);
             quickInput.setText(pttText.trim());
+        }
+    }
+
+    /**
+     * Switches between full-color interactive Watch Station mode and low-bit OLED power-saving
+     * monochrome outline ambient / quick-glance mode showing Astra's mood icon, live status pill,
+     * and pending count at a glance.
+     */
+    public void setAmbientMode(boolean ambient) {
+        this.ambientMode = ambient;
+        WatchStateStore.setAmbientMode(this, ambient);
+        if (ambient && recording) {
+            stopRecordingInternal(false);
+            if (pttButton != null) pttButton.setText(R.string.btn_ptt);
+        }
+        WatchStateStore.TileGlance glance =
+                WatchStateStore.computeGlance(currentState, currentHandoff);
+        applyAmbientVisuals(glance);
+        Log.i(
+                TAG,
+                "Watch ambientMode="
+                        + ambient
+                        + " glance="
+                        + glance.quickGlanceStatus
+                        + " pending="
+                        + glance.pendingCount);
+    }
+
+    private void applyAmbientVisuals(WatchStateStore.TileGlance glance) {
+        if (rootScroll == null || faceView == null || quickGlancePill == null) return;
+        WatchStateStore.TileGlance safeGlance =
+                glance == null
+                        ? WatchStateStore.computeGlance(currentState, currentHandoff)
+                        : glance;
+        WatchFaceRenderer.Expression expr = safeGlance.expression;
+        faceView.setImageBitmap(WatchFaceRenderer.render(expr, 192, ambientMode));
+        glanceMoodIcon.setImageBitmap(
+                WatchFaceRenderer.renderQuickGlanceIcon(expr, 48, ambientMode));
+        glanceStatusView.setText(safeGlance.quickGlanceStatus);
+        if (safeGlance.pendingCount > 0) {
+            glancePendingView.setVisibility(View.VISIBLE);
+            glancePendingView.setText(
+                    safeGlance.pendingCount == 1
+                            ? getString(R.string.glance_pending_one)
+                            : getString(R.string.glance_pending_many, safeGlance.pendingCount));
+        } else {
+            glancePendingView.setVisibility(View.GONE);
+        }
+
+        GradientDrawable pillBg = new GradientDrawable();
+        pillBg.setCornerRadius(dp(16));
+        if (ambientMode) {
+            rootScroll.setBackgroundColor(Color.BLACK);
+            titleView.setTextColor(0xFFE6EBF5);
+            statusView.setVisibility(View.GONE);
+            interactiveContainer.setVisibility(View.GONE);
+            pillBg.setColor(Color.BLACK);
+            pillBg.setStroke(dp(1), 0xFFE6EBF5);
+            quickGlancePill.setBackground(pillBg);
+            glanceStatusView.setTextColor(0xFFE6EBF5);
+            glancePendingView.setTextColor(0xFFB4B8D6);
+            ambientToggleBtn.setText(R.string.btn_ambient_off);
+            GradientDrawable ambBtnBg = new GradientDrawable();
+            ambBtnBg.setColor(Color.BLACK);
+            ambBtnBg.setCornerRadius(dp(16));
+            ambBtnBg.setStroke(dp(1), 0xFF9AA3B5);
+            ambientToggleBtn.setBackground(ambBtnBg);
+            ambientToggleBtn.setTextColor(0xFFE6EBF5);
+        } else {
+            rootScroll.setBackgroundColor(getColor(R.color.watch_bg));
+            titleView.setTextColor(getColor(R.color.watch_text));
+            statusView.setVisibility(View.VISIBLE);
+            interactiveContainer.setVisibility(View.VISIBLE);
+            int stroke =
+                    safeGlance.pcOnly
+                            ? getColor(R.color.watch_blush)
+                            : safeGlance.urgent
+                                    ? getColor(R.color.watch_sun)
+                                    : getColor(R.color.watch_sky);
+            pillBg.setColor(getColor(R.color.watch_card));
+            pillBg.setStroke(dp(1), stroke);
+            quickGlancePill.setBackground(pillBg);
+            glanceStatusView.setTextColor(getColor(R.color.watch_text));
+            glancePendingView.setTextColor(getColor(R.color.watch_sun));
+            ambientToggleBtn.setText(R.string.btn_ambient_on);
+            GradientDrawable ambBtnBg = new GradientDrawable();
+            ambBtnBg.setColor(getColor(R.color.watch_card));
+            ambBtnBg.setCornerRadius(dp(16));
+            ambientToggleBtn.setBackground(ambBtnBg);
+            ambientToggleBtn.setTextColor(getColor(R.color.watch_soft));
         }
     }
 
@@ -403,8 +576,8 @@ public final class WatchMainActivity extends Activity {
 
     private void renderState(
             WatchStationClient.CompanionState state, WatchStationClient.HandoffCard handoff) {
-        WatchFaceRenderer.Expression expr = WatchFaceRenderer.resolve(state);
-        faceView.setImageBitmap(WatchFaceRenderer.render(expr, 192));
+        WatchStateStore.TileGlance glance = WatchStateStore.saveGlance(this, state, handoff);
+        applyAmbientVisuals(glance);
         statusView.setText(WatchStationClient.describeState(state));
 
         if (handoff != null && !handoff.id.isEmpty()) {
@@ -505,6 +678,10 @@ public final class WatchMainActivity extends Activity {
                                         if (res.ok) {
                                             currentHandoff = null;
                                             handoffCard.setVisibility(View.GONE);
+                                            WatchStateStore.TileGlance updated =
+                                                    WatchStateStore.saveGlance(
+                                                            this, currentState, null);
+                                            applyAmbientVisuals(updated);
                                             WatchHaptics.vibrateMissionComplete(this);
                                             String heading =
                                                     res.missionTitle.isEmpty()
@@ -669,7 +846,8 @@ public final class WatchMainActivity extends Activity {
                                             faceView.setImageBitmap(
                                                     WatchFaceRenderer.render(
                                                             WatchFaceRenderer.Expression.HAPPY_CALM,
-                                                            192));
+                                                            192,
+                                                            ambientMode));
                                             replyView.setText(
                                                     "Astra: "
                                                             + (res.reply.isEmpty()
@@ -680,7 +858,8 @@ public final class WatchMainActivity extends Activity {
                                             faceView.setImageBitmap(
                                                     WatchFaceRenderer.render(
                                                             WatchFaceRenderer.Expression.OFFLINE,
-                                                            192));
+                                                            192,
+                                                            ambientMode));
                                             replyView.setText("PTT error: " + res.error);
                                             statusView.setText("Offline");
                                         }

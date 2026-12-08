@@ -30,14 +30,27 @@ public struct StationAddress: Equatable, Sendable {
         port = url.port
     }
 
-    /// The address of one of the Station's paths (`/say`). Whatever path or query the stored
-    /// address had is not carried over.
-    public func url(path: String) -> URL? {
-        var parts = URLComponents()
-        parts.scheme = "https"
-        parts.host = host
-        parts.port = port
+    /// The address of one of the Station's paths (`/say`), with optional query parameters.
+    /// Whatever path or query the stored address had is not carried over.
+    public func url(path: String, queryItems: [URLQueryItem]? = nil) -> URL? {
+        var parts: URLComponents
+        if host.contains(":") {
+            let bare = host.hasPrefix("[") && host.hasSuffix("]") ? String(host.dropFirst().dropLast()) : host
+            let portSuffix = port.map { ":\($0)" } ?? ""
+            guard let base = URLComponents(string: "https://[\(bare)]\(portSuffix)") else {
+                return nil
+            }
+            parts = base
+        } else {
+            parts = URLComponents()
+            parts.scheme = "https"
+            parts.host = host
+            parts.port = port
+        }
         parts.path = path
+        if let queryItems, !queryItems.isEmpty {
+            parts.queryItems = queryItems
+        }
         return parts.url
     }
 

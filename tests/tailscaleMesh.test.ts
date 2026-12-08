@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import type { NetworkInterfaceInfo } from "node:os";
 import { join } from "node:path";
+import { Window } from "happy-dom";
 import { describe, expect, it, vi } from "vitest";
 import {
   buildMeshPairingDeepLink,
@@ -29,7 +30,11 @@ import {
   type TailscaleMeshWizardApi,
 } from "../src/shared/tailscaleMesh.ts";
 import {
+  COMPANION_PARITY_PLATFORMS,
+  generateMeshQrMatrix,
+  maskMeshDeepLinkToken,
   mountTailscaleMeshWizard,
+  type MeshQrMatrix,
   type WizardDomDocument,
   type WizardDomElement,
 } from "../src/renderer/src/settings/tailscaleMeshWizard.ts";
@@ -561,5 +566,453 @@ describe("Tailscale / WireGuard Private Mesh validator & zero raw-subnet trust",
     });
 
     vi.doUnmock("electron");
+  });
+
+  it("generates mathematically valid ISO/IEC 18004 QR matrices (V1-10, ECC L & M) with 0 RS syndrome and exact payload round-trip", () => {
+    const GF_EXP = new Uint8Array(512);
+    const GF_LOG = new Uint8Array(256);
+    let x = 1;
+    for (let i = 0; i < 255; i += 1) {
+      GF_EXP[i] = x;
+      GF_LOG[x] = i;
+      x <<= 1;
+      if (x & 0x100) x ^= 0x11d;
+    }
+    for (let i = 255; i < 512; i += 1) GF_EXP[i] = GF_EXP[i - 255] ?? 0;
+    const gfMul = (a: number, b: number): number =>
+      a === 0 || b === 0 ? 0 : (GF_EXP[((GF_LOG[a] ?? 0) + (GF_LOG[b] ?? 0)) % 255] ?? 0);
+
+    const alignmentByVersion: Record<number, readonly number[]> = {
+      1: [],
+      2: [6, 18],
+      3: [6, 22],
+      4: [6, 26],
+      5: [6, 30],
+      6: [6, 34],
+      7: [6, 22, 38],
+      8: [6, 24, 42],
+      9: [6, 26, 46],
+      10: [6, 28, 50],
+    };
+
+    const blockLayout: Record<string, { g1b: number; g1d: number; g2b: number; g2d: number; ecc: number }> = {
+      "1-L": { g1b: 1, g1d: 19, g2b: 0, g2d: 0, ecc: 7 },
+      "1-M": { g1b: 1, g1d: 16, g2b: 0, g2d: 0, ecc: 10 },
+      "2-L": { g1b: 1, g1d: 34, g2b: 0, g2d: 0, ecc: 10 },
+      "2-M": { g1b: 1, g1d: 28, g2b: 0, g2d: 0, ecc: 16 },
+      "3-L": { g1b: 1, g1d: 55, g2b: 0, g2d: 0, ecc: 15 },
+      "3-M": { g1b: 1, g1d: 44, g2b: 0, g2d: 0, ecc: 26 },
+      "4-L": { g1b: 1, g1d: 80, g2b: 0, g2d: 0, ecc: 20 },
+      "4-M": { g1b: 2, g1d: 32, g2b: 0, g2d: 0, ecc: 18 },
+      "5-L": { g1b: 1, g1d: 108, g2b: 0, g2d: 0, ecc: 26 },
+      "5-M": { g1b: 2, g1d: 43, g2b: 0, g2d: 0, ecc: 24 },
+      "6-L": { g1b: 2, g1d: 68, g2b: 0, g2d: 0, ecc: 18 },
+      "6-M": { g1b: 4, g1d: 27, g2b: 0, g2d: 0, ecc: 16 },
+      "7-L": { g1b: 2, g1d: 78, g2b: 0, g2d: 0, ecc: 20 },
+      "7-M": { g1b: 4, g1d: 31, g2b: 0, g2d: 0, ecc: 18 },
+      "8-L": { g1b: 2, g1d: 97, g2b: 0, g2d: 0, ecc: 24 },
+      "8-M": { g1b: 2, g1d: 38, g2b: 2, g2d: 39, ecc: 22 },
+      "9-L": { g1b: 2, g1d: 116, g2b: 0, g2d: 0, ecc: 30 },
+      "9-M": { g1b: 3, g1d: 36, g2b: 2, g2d: 37, ecc: 22 },
+      "10-L": { g1b: 2, g1d: 68, g2b: 2, g2d: 69, ecc: 18 },
+      "10-M": { g1b: 4, g1d: 43, g2b: 1, g2d: 44, ecc: 26 },
+    };
+
+    const maskFn = (mask: number, r: number, c: number): boolean => {
+      switch (mask) {
+        case 0: return (r + c) % 2 === 0;
+        case 1: return r % 2 === 0;
+        case 2: return c % 3 === 0;
+        case 3: return (r + c) % 3 === 0;
+        case 4: return (Math.floor(r / 2) + Math.floor(c / 3)) % 2 === 0;
+        case 5: return ((r * c) % 2) + ((r * c) % 3) === 0;
+        case 6: return (((r * c) % 2) + ((r * c) % 3)) % 2 === 0;
+        default: return (((r + c) % 2) + ((r * c) % 3)) % 2 === 0;
+      }
+    };
+
+    const verifyAndDecode = (matrix: MeshQrMatrix): string => {
+      const n = matrix.size;
+      expect(n).toBe(17 + 4 * matrix.version);
+
+      // 1. Verify 7x7 finder patterns at all 3 corners
+      for (const [r0, c0] of [[0, 0], [0, n - 7], [n - 7, 0]] as const) {
+        for (let r = 0; r < 7; r += 1) {
+          for (let c = 0; c < 7; c += 1) {
+            const want = r === 0 || r === 6 || c === 0 || c === 6 || (r >= 2 && r <= 4 && c >= 2 && c <= 4);
+            expect(matrix.modules[r0 + r]?.[c0 + c]).toBe(want);
+          }
+        }
+      }
+      // 2. Verify timing patterns & dark module
+      for (let i = 8; i < n - 8; i += 1) {
+        expect(matrix.modules[6]?.[i]).toBe(i % 2 === 0);
+        expect(matrix.modules[i]?.[6]).toBe(i % 2 === 0);
+      }
+      expect(matrix.modules[n - 8]?.[8]).toBe(true);
+
+      // 3. Read both format copies in ISO/IEC 18004 Figure 25 order and verify BCH + identical copies
+      let fmt1 = 0;
+      for (let i = 0; i <= 5; i += 1) if (matrix.modules[i]?.[8]) fmt1 |= 1 << i;
+      if (matrix.modules[7]?.[8]) fmt1 |= 1 << 6;
+      if (matrix.modules[8]?.[8]) fmt1 |= 1 << 7;
+      if (matrix.modules[8]?.[7]) fmt1 |= 1 << 8;
+      for (let i = 9; i < 15; i += 1) if (matrix.modules[8]?.[14 - i]) fmt1 |= 1 << i;
+
+      let fmt2 = 0;
+      for (let i = 0; i < 8; i += 1) if (matrix.modules[8]?.[n - 1 - i]) fmt2 |= 1 << i;
+      for (let i = 8; i < 15; i += 1) if (matrix.modules[n - 15 + i]?.[8]) fmt2 |= 1 << i;
+      expect(fmt1).toBe(fmt2);
+
+      const unmaskedFmt = fmt1 ^ 0x5412;
+      let fmtRem = unmaskedFmt;
+      for (let i = 14; i >= 10; i -= 1) if ((fmtRem >>> i) & 1) fmtRem ^= 0x537 << (i - 10);
+      expect(fmtRem).toBe(0);
+      const ecBits = (unmaskedFmt >>> 13) & 0b11;
+      const mask = (unmaskedFmt >>> 10) & 0b111;
+      expect(ecBits).toBe(matrix.eccLevel === "L" ? 0b01 : 0b00);
+      expect(mask).toBe(matrix.mask);
+
+      // 4. Mark function cells, read zig-zag unmasked bits, de-interleave, check RS syndrome === 0
+      const func: boolean[][] = Array.from({ length: n }, () => Array<boolean>(n).fill(false));
+      const markRect = (r0: number, c0: number, h: number, w: number): void => {
+        for (let r = r0; r < r0 + h; r += 1) {
+          for (let c = c0; c < c0 + w; c += 1) {
+            if (r >= 0 && r < n && c >= 0 && c < n) {
+              const row = func[r];
+              if (row) row[c] = true;
+            }
+          }
+        }
+      };
+      markRect(0, 0, 9, 9);
+      markRect(0, n - 8, 9, 8);
+      markRect(n - 8, 0, 8, 9);
+      for (let i = 0; i < n; i += 1) {
+        if (func[6]) func[6][i] = true;
+        const row = func[i];
+        if (row) row[6] = true;
+      }
+      for (const ar of alignmentByVersion[matrix.version] ?? []) {
+        for (const ac of alignmentByVersion[matrix.version] ?? []) {
+          if (func[ar]?.[ac]) continue;
+          markRect(ar - 2, ac - 2, 5, 5);
+        }
+      }
+      if (matrix.version >= 7) {
+        markRect(0, n - 11, 6, 3);
+        markRect(n - 11, 0, 3, 6);
+      }
+
+      const layout = blockLayout[`${matrix.version}-${matrix.eccLevel}`];
+      if (!layout) throw new Error(`missing layout for ${matrix.version}-${matrix.eccLevel}`);
+      const totalCodewords = layout.g1b * (layout.g1d + layout.ecc) + layout.g2b * (layout.g2d + layout.ecc);
+      const rawBits: number[] = [];
+      for (let right = n - 1; right >= 1; right -= 2) {
+        if (right === 6) right = 5;
+        const upward = ((n - 1 - right) >> 1) % 2 === 0;
+        for (let step = 0; step < n; step += 1) {
+          const r = upward ? n - 1 - step : step;
+          for (const c of [right, right - 1]) {
+            if (func[r]?.[c]) continue;
+            const bit = Boolean(matrix.modules[r]?.[c]) !== maskFn(mask, r, c);
+            rawBits.push(bit ? 1 : 0);
+          }
+        }
+      }
+      const codewords: number[] = [];
+      for (let i = 0; i < totalCodewords; i += 1) {
+        let b = 0;
+        for (let k = 0; k < 8; k += 1) b = (b << 1) | (rawBits[i * 8 + k] ?? 0);
+        codewords.push(b);
+      }
+
+      const dataBlocks: number[][] = [];
+      const eccBlocks: number[][] = [];
+      const blockCount = layout.g1b + layout.g2b;
+      for (let i = 0; i < blockCount; i += 1) {
+        dataBlocks.push([]);
+        eccBlocks.push([]);
+      }
+      let idx = 0;
+      const maxD = Math.max(layout.g1d, layout.g2d);
+      for (let col = 0; col < maxD; col += 1) {
+        for (let b = 0; b < blockCount; b += 1) {
+          const cap = b < layout.g1b ? layout.g1d : layout.g2d;
+          if (col < cap) {
+            dataBlocks[b]?.push(codewords[idx] ?? 0);
+            idx += 1;
+          }
+        }
+      }
+      for (let col = 0; col < layout.ecc; col += 1) {
+        for (let b = 0; b < blockCount; b += 1) {
+          eccBlocks[b]?.push(codewords[idx] ?? 0);
+          idx += 1;
+        }
+      }
+      // Verify every block's Reed-Solomon syndromes equal 0 at alpha^0 .. alpha^(ecc-1)
+      for (let b = 0; b < blockCount; b += 1) {
+        const cw = [...(dataBlocks[b] ?? []), ...(eccBlocks[b] ?? [])];
+        for (let s = 0; s < layout.ecc; s += 1) {
+          const root = GF_EXP[s] ?? 1;
+          let acc = 0;
+          for (const coef of cw) acc = gfMul(acc, root) ^ coef;
+          expect(acc, `RS syndrome s=${s} on block ${b}`).toBe(0);
+        }
+      }
+
+      const dataStream = dataBlocks.flat();
+      let bitCursor = 0;
+      const readBits = (count: number): number => {
+        let out = 0;
+        for (let k = 0; k < count; k += 1) {
+          const byte = dataStream[bitCursor >> 3] ?? 0;
+          out = (out << 1) | ((byte >>> (7 - (bitCursor & 7))) & 1);
+          bitCursor += 1;
+        }
+        return out;
+      };
+      expect(readBits(4)).toBe(0b0100); // Byte mode
+      const byteLen = readBits(matrix.version <= 9 ? 8 : 16);
+      const outBytes = new Uint8Array(byteLen);
+      for (let i = 0; i < byteLen; i += 1) outBytes[i] = readBits(8);
+      return new TextDecoder().decode(outBytes);
+    };
+
+    const shortUri = "astranavi://hi";
+    const meshUri =
+      `astranavi://pair-mesh?addr=${encodeURIComponent("https://captain-pc.tail1234.ts.net:47821")}` +
+      `&fp=${VALID_FP}&token=654321&mesh=tailscale`;
+    const longUri =
+      `astranavi://pair-mesh?addr=${encodeURIComponent("https://very-long-workstation-hostname-for-v10.tail1234567890abcdef.ts.net:47821")}` +
+      `&fp=${VALID_FP}&token=OneTimeToken_1234567890_ABCDEF_9876543210&mesh=tailscale`;
+
+    for (const [payload, ecc] of [
+      [shortUri, "M"],
+      [shortUri, "L"],
+      [meshUri, "M"],
+      [meshUri, "L"],
+      [longUri, "M"],
+      [longUri, "L"],
+    ] as const) {
+      const mat = generateMeshQrMatrix(payload, ecc);
+      expect(mat.version).toBeGreaterThanOrEqual(1);
+      expect(mat.version).toBeLessThanOrEqual(10);
+      expect(verifyAndDecode(mat)).toBe(payload);
+    }
+  });
+
+  it("mounts #tailscale-mesh-wizard-root in live happy-dom with 5-platform parity strip, scannable <svg>+<rect> QR, masked/expiring token, and zero innerHTML", async () => {
+    vi.useFakeTimers();
+    const win = new Window();
+    try {
+      const doc = win.document;
+      const rootEl = doc.createElement("div");
+      rootEl.id = TAILSCALE_MESH_WIZARD_ROOT_ID;
+      doc.body.appendChild(rootEl);
+
+      const copied: string[] = [];
+      const origNavigator = globalThis.navigator;
+      Object.defineProperty(globalThis, "navigator", {
+        configurable: true,
+        value: {
+          clipboard: {
+            writeText: async (value: string) => {
+              copied.push(value);
+            },
+          },
+        },
+      });
+
+      const discovery: PrivateMeshDiscoveryResult = {
+        detected: true,
+        tailscaleInstalled: true,
+        tailscaleRunning: true,
+        tailscaleBackendState: "Running",
+        magicDnsHost: "captain-pc.tail9a2b.ts.net",
+        stationRunning: true,
+        stationPort: 47821,
+        certFingerprintSha256: VALID_FP,
+        interfaces: [
+          { name: "tailscale0", mesh: "tailscale", address: "100.88.12.4", family: "IPv4" },
+        ],
+        recommendedEndpoints: [
+          {
+            mesh: "tailscale",
+            label: "Tailscale MagicDNS (captain-pc.tail9a2b.ts.net)",
+            addr: "https://captain-pc.tail9a2b.ts.net:47821",
+            host: "captain-pc.tail9a2b.ts.net",
+            port: 47821,
+            isMagicDns: true,
+          },
+        ],
+        guidanceSteps: ["Confirm Tailscale is connected on both PC and phone."],
+      };
+
+      const validateCalls: unknown[] = [];
+      const expiresAt = Date.now() + 60_000;
+      const api: TailscaleMeshWizardApi = {
+        discover: vi.fn(async () => discovery),
+        validate: vi.fn(async (input) => {
+          validateCalls.push(input);
+          return validatePrivateMeshEndpoint({
+            ...input,
+            certFingerprintSha256: input.certFingerprintSha256 || VALID_FP,
+          });
+        }),
+        createPairing: vi.fn(
+          async ({ addr, mesh }: PrivateMeshPairingCreateRequest): Promise<PrivateMeshPairingCreateResult> => {
+            const built = buildMeshPairingDeepLink({
+              addr,
+              certFingerprintSha256: VALID_FP,
+              token: "847291",
+              mesh,
+            });
+            if (!built.ok) return built;
+            return {
+              ok: true,
+              deepLink: built.deepLink,
+              qrMatrix: built.qrMatrix,
+              normalizedAddr: built.normalizedAddr,
+              certFingerprintSha256: built.certFingerprintSha256,
+              mesh: built.mesh,
+              code: "847291",
+              expiresAt,
+            };
+          },
+        ),
+      };
+
+      const handle = mountTailscaleMeshWizard(
+        rootEl as unknown as WizardDomElement,
+        api,
+        doc as unknown as WizardDomDocument,
+        {
+          autoDiscover: false,
+          pairedDevices: [
+            { name: "Pixel 9 Pro", role: "owner", certPinned: true, lastSeenAt: "just now" },
+          ],
+        },
+      );
+
+      // 1. autoDiscover: false does NOT call api.discover() on mount
+      expect(api.discover).not.toHaveBeenCalled();
+
+      // 2. Multi-Device Parity Matrix renders all 5 companion platforms + capabilities + paired device
+      const parityCards = rootEl.querySelectorAll(".mesh-parity-card");
+      expect(parityCards.length).toBe(COMPANION_PARITY_PLATFORMS.length);
+      expect(parityCards.length).toBe(5);
+      const parityText = rootEl.textContent ?? "";
+      for (const expectedText of [
+        "Android",
+        "Wear OS",
+        "iOS",
+        "watchOS",
+        "Station PWA",
+        "TLS Pinning",
+        "Biometric Step-Up <= 5m",
+        "/api/handoff",
+        "Hybrid Recovery",
+        "Offline SmolLM2-135M",
+        "ANCS Notifications",
+        "Pixel 9 Pro",
+      ]) {
+        expect(parityText).toContain(expectedText);
+      }
+
+      // 3. Pre-scan Validate sends useStationFingerprint: true
+      const addrInput = rootEl.querySelector("input") as unknown as { value: string } | null;
+      const validateBtn = rootEl.querySelector('[data-action="validate"]') as unknown as {
+        click(): void;
+      } | null;
+      expect(addrInput).not.toBeNull();
+      expect(validateBtn).not.toBeNull();
+      if (addrInput) addrInput.value = "https://captain-pc.tail9a2b.ts.net:47821";
+      validateBtn?.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(validateCalls[0]).toMatchObject({
+        addr: "https://captain-pc.tail9a2b.ts.net:47821",
+        mesh: "tailscale",
+        useStationFingerprint: true,
+      });
+
+      // 4. Generate Pair Link renders scannable <svg>+<rect> QR, masked URI, fingerprint badge, copy & expiry
+      const pairBtn = rootEl.querySelector('[data-action="pair"]') as unknown as { click(): void } | null;
+      expect(pairBtn).not.toBeNull();
+      pairBtn?.click();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const svg = rootEl.querySelector(".mesh-wizard-qr svg");
+      expect(svg).not.toBeNull();
+      expect(svg?.querySelectorAll("path").length).toBe(0);
+      const bgRect = svg?.querySelector('rect[data-qr-bg="1"]');
+      expect(bgRect).not.toBeNull();
+      const moduleRects = svg?.querySelectorAll('rect[data-qr-module="1"]') ?? [];
+      expect(moduleRects.length).toBeGreaterThan(200);
+
+      // Reconstruct dark coordinate set directly from rendered <rect x="..." y="..."> and verify 3 7x7 finder patterns!
+      const qrSize = Number(svg?.getAttribute("data-qr-size") ?? "0");
+      expect(qrSize).toBeGreaterThanOrEqual(21);
+      const darkCoords = new Set<string>();
+      for (const rect of moduleRects) {
+        expect(rect.getAttribute("width")).toBe("1");
+        expect(rect.getAttribute("height")).toBe("1");
+        darkCoords.add(`${rect.getAttribute("x")},${rect.getAttribute("y")}`);
+      }
+      const quiet = 4;
+      for (const [r0, c0] of [[0, 0], [0, qrSize - 7], [qrSize - 7, 0]] as const) {
+        for (let r = 0; r < 7; r += 1) {
+          for (let c = 0; c < 7; c += 1) {
+            const want = r === 0 || r === 6 || c === 0 || c === 6 || (r >= 2 && r <= 4 && c >= 2 && c <= 4);
+            expect(darkCoords.has(`${c0 + c + quiet},${r0 + r + quiet}`)).toBe(want);
+          }
+        }
+      }
+
+      // Human-verifiable truncated 64-hex SHA-256 fingerprint badge is displayed
+      const fpBadge = rootEl.querySelector('[data-role="fingerprint-badge"]');
+      expect(fpBadge?.textContent).toContain(`${VALID_FP.slice(0, 12)}…${VALID_FP.slice(-12)}`);
+
+      // One-time token is masked by default in visible deep-link text, revealed only on toggle, copied cleanly via button
+      const linkPre = rootEl.querySelector(".mesh-wizard-link");
+      expect(linkPre?.textContent).toContain("astranavi://pair-mesh?addr=");
+      expect(linkPre?.textContent).toContain(`&fp=${VALID_FP}`);
+      expect(linkPre?.textContent).toContain("&token=••••••");
+      expect(linkPre?.textContent).not.toContain("847291");
+      expect(maskMeshDeepLinkToken("astranavi://pair-mesh?addr=x&token=847291&mesh=tailscale")).toBe(
+        "astranavi://pair-mesh?addr=x&token=••••••&mesh=tailscale",
+      );
+
+      const copyBtn = rootEl.querySelector('[data-action="copy-link"]') as unknown as {
+        click(): void;
+      } | null;
+      copyBtn?.click();
+      await Promise.resolve();
+      expect(copied).toHaveLength(1);
+      expect(copied[0]).toContain("token=847291");
+
+      const toggleBtn = rootEl.querySelector('[data-action="toggle-token"]') as unknown as {
+        click(): void;
+      } | null;
+      toggleBtn?.click();
+      expect(linkPre?.textContent).toContain("token=847291");
+      toggleBtn?.click();
+      expect(linkPre?.textContent).not.toContain("847291");
+
+      // Automatic expiry clears QR SVG and token cleanly!
+      vi.advanceTimersByTime(61_000);
+      expect(rootEl.querySelector(".mesh-wizard-qr svg")).toBeNull();
+      expect(rootEl.querySelector(".mesh-wizard-link")?.textContent).toBe("");
+
+      handle.unmount();
+      expect(rootEl.children.length).toBe(0);
+      Object.defineProperty(globalThis, "navigator", { configurable: true, value: origNavigator });
+    } finally {
+      await win.happyDOM.close();
+      vi.useRealTimers();
+    }
   });
 });

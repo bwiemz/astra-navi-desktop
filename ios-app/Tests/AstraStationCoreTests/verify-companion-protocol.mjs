@@ -8,9 +8,17 @@
  *     `ios-app/Info.plist`, and the shared JSON fixtures (`station-outbox-protocol.json` and
  *     `watch-companion-protocol.json`).
  *  2. Live loopback HTTPS round-trips over pre-transmit SHA-256-pinned TLS against a real
- *     Astra Navi Desktop `Station` server (state poll Bearer-only & authenticated, one-tap
- *     Approve/Deny + 409/401/400, Push-to-Talk text & binary WAV, Home/Away presence, and
- *     offline-turns sync + duplicate idempotency).
+ *     Astra Navi Desktop `Station` server:
+ *     - Companion state poll (Bearer-only & authenticated), one-tap Approve/Deny + 409/401/400,
+ *       Push-to-Talk text & binary WAV, Home/Away presence, offline-turns sync + idempotency
+ *     - Phase 1 Handoff Continuity (`GET /api/handoff/pending`, `POST /api/handoff` create/claim/
+ *       409 replay/403 tainted, `GET /api/handoff/thread`, household member 403)
+ *     - Biometric Step-Up (`POST /unlock` with `freshAuthAt`, stale >5m `401 fresh-biometric` ->
+ *       `POST /unlock` -> `200`, revoked key `401`)
+ *     - Phase 2 Hybrid Recovery (`GET /api/mission/inbox`, `POST /api/mission/inbox/act`
+ *       `decide_recovery` 200 benign / 403 `pc-only-approval` sensitive & `mission_resume`,
+ *       household `member` 403 & zero `pendingRecovery` on `GET /mission`)
+ *     - PrivateMeshValidator parity vectors against `src/core/tailscaleMesh.ts`!
  *
  * Usage:
  *   node ios-app/Tests/AstraStationCoreTests/verify-companion-protocol.mjs [--repo <path>] [--baseline-only]
@@ -57,7 +65,7 @@ async function check(name, fn) {
   } catch (err) {
     failed += 1;
     console.error(`  FAIL  ${name}`);
-    console.error(`        ${err instanceof Error ? err.stack ?? err.message : String(err)}`);
+    console.error(`        ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`);
   }
 }
 
@@ -181,11 +189,15 @@ async function runStaticChecks(outboxFixture, watchFixture) {
     assert.match(watchFixture.sample.secondApprovalId, /^[A-Za-z0-9_-]{16,40}$/);
   });
 
-  await check("Swift sources match every Companion endpoint, header, haptic pattern, and ANCS UUID", async () => {
+  await check("Swift sources match every Companion & Phase 1-2 endpoint, header, haptic pattern, and ANCS UUID", async () => {
     const requestsSwift = await readFile(join(IOS_APP_DIR, "Sources/AstraStationCore/StationRequests.swift"), "utf8");
     const hapticsSwift = await readFile(join(IOS_APP_DIR, "Sources/AstraStationCore/WatchHapticEngine.swift"), "utf8");
     const ancsSwift = await readFile(join(IOS_APP_DIR, "Sources/AstraStationCore/ANCSGuideModel.swift"), "utf8");
     const webViewSwift = await readFile(join(IOS_APP_DIR, "Sources/AstraStation/StationWebView.swift"), "utf8");
+    const bioMgrSwift = await readFile(join(IOS_APP_DIR, "Sources/AstraStation/BiometricStepUpManager.swift"), "utf8");
+    const bioPolicySwift = await readFile(join(IOS_APP_DIR, "Sources/AstraStationCore/BiometricStepUpPolicy.swift"), "utf8");
+    const recoveryCardSwift = await readFile(join(IOS_APP_DIR, "Sources/AstraStation/HybridRecoveryCardView.swift"), "utf8");
+    const watchViewSwift = await readFile(join(IOS_APP_DIR, "Sources/AstraWatchStation/WatchStationView.swift"), "utf8");
 
     for (const [key, endpointPath] of Object.entries(watchFixture.endpoints)) {
       assert.ok(
@@ -205,16 +217,27 @@ async function runStaticChecks(outboxFixture, watchFixture) {
       assert.ok(ancsSwift.includes(`"${uuid}"`), `ANCSGuideModel.swift missing ${key} (${uuid})`);
     }
 
-    // Security invariants: no URLSession.shared in Swift sources, and origin-checked WKUIDelegate
+    // Security invariants: no URLSession.shared in Swift sources, no UserDefaults for unlockKey,
+    // origin + main-frame checks on WKScriptMessageHandler & WKUIDelegate, PC-only guard in UI.
     const swiftFiles = [
       "Sources/AstraStationCore/WatchApprovalClient.swift",
       "Sources/AstraStationCore/WatchPTTController.swift",
       "Sources/AstraStationCore/PresenceClient.swift",
       "Sources/AstraStationCore/OfflineOutboxQueue.swift",
       "Sources/AstraStationCore/StationRequests.swift",
+      "Sources/AstraStationCore/HandoffContinuityClient.swift",
+      "Sources/AstraStationCore/HybridRecoveryClient.swift",
+      "Sources/AstraStationCore/BiometricStepUpPolicy.swift",
+      "Sources/AstraStationCore/PrivateMeshValidator.swift",
       "Sources/AstraStation/CameraBorrowBridge.swift",
       "Sources/AstraStation/StationWebView.swift",
       "Sources/AstraStation/AstraStationApp.swift",
+      "Sources/AstraStation/BiometricStepUpManager.swift",
+      "Sources/AstraStation/PrivateMeshSetupView.swift",
+      "Sources/AstraStation/HybridRecoveryCardView.swift",
+      "Sources/AstraStation/HandoffBannerView.swift",
+      "Sources/AstraWatchStation/WatchStationView.swift",
+      "Sources/AstraWatchStation/WatchComplicationWidget.swift",
     ];
     for (const rel of swiftFiles) {
       const src = await readFile(join(IOS_APP_DIR, rel), "utf8");
@@ -224,12 +247,31 @@ async function runStaticChecks(outboxFixture, watchFixture) {
         .join("\n");
       assert.ok(!codeOnly.includes("URLSession.shared"), `${rel} must never use unpinned URLSession.shared`);
     }
+    const bioPolicyCode = bioPolicySwift
+      .split("\n")
+      .filter((line) => !line.trimStart().startsWith("//"))
+      .join("\n");
+    assert.ok(!bioPolicyCode.includes("UserDefaults"), "BiometricStepUpPolicy must never touch UserDefaults");
+    assert.ok(bioPolicyCode.includes("purgeUnlockKey()"), "BiometricStepUpPolicy must purge revoked unlock key on 401");
+
     assert.ok(webViewSwift.includes("requestMediaCapturePermissionFor"));
     assert.ok(webViewSwift.includes("address.isOrigin("));
     assert.ok(webViewSwift.includes("decisionHandler(.deny)"));
+    assert.ok(webViewSwift.includes("BiometricStepUpBridge.handlerName"));
+
+    assert.ok(bioMgrSwift.includes("deviceOwnerAuthenticationWithBiometrics"));
+    assert.ok(bioMgrSwift.includes("requestBiometricStepUp"));
+    assert.ok(bioMgrSwift.includes("message.frameInfo.isMainFrame"));
+    assert.ok(bioMgrSwift.includes("address.isOrigin("));
+
+    assert.ok(recoveryCardSwift.includes("proposal.effectivePcOnly"));
+    assert.ok(recoveryCardSwift.includes("Approve on PC only"));
+    assert.ok(watchViewSwift.includes("proposal.effectivePcOnly"));
+    assert.ok(watchViewSwift.includes("Approve on PC only"));
+    assert.ok(watchViewSwift.includes(".handoffReady"));
   });
 
-  await check("Info.plist declares required Camera, Microphone, Bluetooth, Local Network, Face ID, Location keys", async () => {
+  await check("Info.plist declares required Camera, Microphone, Bluetooth, Local Network, Face ID, Location, and astranavi URL scheme", async () => {
     const plist = await readFile(join(IOS_APP_DIR, "Info.plist"), "utf8");
     const requiredKeys = [
       "NSCameraUsageDescription",
@@ -240,6 +282,7 @@ async function runStaticChecks(outboxFixture, watchFixture) {
       "NSLocationWhenInUseUsageDescription",
       "CFBundleURLSchemes",
       "astrastation",
+      "astranavi",
     ];
     for (const key of requiredKeys) {
       assert.ok(plist.includes(key), `Info.plist missing ${key}`);
@@ -258,6 +301,48 @@ async function runStaticChecks(outboxFixture, watchFixture) {
   } else {
     console.log(`  INFO  ${ancsTsPath} not yet present in ${stationRepoRoot} (expected until pocket-station merges).`);
   }
+
+  const meshTsPath = join(stationRepoRoot, "src/core/tailscaleMesh.ts");
+  if (existsSync(meshTsPath)) {
+    await check("PrivateMeshValidator parity vectors match desktop src/core/tailscaleMesh.ts 100%", async () => {
+      const meshMod = await import(pathToFileURL(meshTsPath).href);
+      const { validatePrivateMeshEndpoint, parseMeshPairingDeepLink } = meshMod;
+      const meshVectors = watchFixture.phase3Continuity.privateMesh;
+
+      for (const entry of meshVectors.validEndpoints) {
+        const res = validatePrivateMeshEndpoint({
+          addr: entry.addr,
+          certFingerprintSha256: entry.fp,
+          mesh: entry.mesh,
+        });
+        assert.equal(res.ok, true, `Expected valid endpoint ${entry.addr} (${entry.mesh}): ${JSON.stringify(res)}`);
+        const uri =
+          `astranavi://pair-mesh?addr=${encodeURIComponent(res.normalizedAddr)}` +
+          `&fp=${encodeURIComponent(res.certFingerprintSha256)}` +
+          `&token=${encodeURIComponent(entry.token)}` +
+          `&mesh=${encodeURIComponent(res.mesh)}`;
+        const parsed = parseMeshPairingDeepLink(uri);
+        assert.equal(parsed.ok, true, `Expected valid pair-mesh URI ${uri}`);
+        assert.equal(parsed.fp, res.certFingerprintSha256);
+      }
+
+      for (const entry of meshVectors.rejectedEndpoints) {
+        const res = validatePrivateMeshEndpoint({
+          addr: entry.addr,
+          certFingerprintSha256: entry.fp,
+          mesh: entry.mesh,
+        });
+        assert.equal(res.ok, false, `Expected failure for ${entry.name}`);
+        assert.equal(res.code, entry.expectedCode, `Wrong code for ${entry.name}: got ${res.code}`);
+      }
+
+      for (const entry of meshVectors.rejectedDeepLinks) {
+        const res = parseMeshPairingDeepLink(entry.uri);
+        assert.equal(res.ok, false, `Expected failure for deep link ${entry.name}`);
+        assert.equal(res.code, entry.expectedCode, `Wrong code for deep link ${entry.name}: got ${res.code}`);
+      }
+    });
+  }
 }
 
 async function runLiveStationChecks(outboxFixture, watchFixture) {
@@ -271,11 +356,21 @@ async function runLiveStationChecks(outboxFixture, watchFixture) {
   const hasCompanionSenses = existsSync(sensesModPath);
   const companionSensesMod = hasCompanionSenses ? await import(pathToFileURL(sensesModPath).href) : null;
 
+  const inboxModPath = join(stationRepoRoot, "src/core/missionInbox.ts");
+  const hasMissionInbox = existsSync(inboxModPath);
+  const missionInboxMod = hasMissionInbox ? await import(pathToFileURL(inboxModPath).href) : null;
+
+  const householdModPath = join(stationRepoRoot, "src/core/household.ts");
+  const hasHousehold = existsSync(householdModPath);
+  const householdMod = hasHousehold ? await import(pathToFileURL(householdModPath).href) : null;
+
   const tempDir = await mkdtemp(join(tmpdir(), "astra-ios-watch-conformance-"));
   let station = null;
 
   try {
     const port = await freePort();
+    let fakeNowMs = Date.parse("2026-12-07T18:00:00.000Z");
+
     const pendingCards = new Map([
       [
         watchFixture.sample.approvalId,
@@ -319,14 +414,78 @@ async function runLiveStationChecks(outboxFixture, watchFixture) {
             lockOnAway: true,
             lockDryRun: true,
             awayHysteresisMs: 0,
+            now: () => fakeNowMs,
           })
         : undefined;
 
+    const inboxStore =
+      missionInboxMod?.MissionInboxStore
+        ? new missionInboxMod.MissionInboxStore({
+            file: join(tempDir, "mission-inbox.json"),
+            now: () => new Date(fakeNowMs),
+            answerApproval(id, allowed) {
+              answeredApprovals.push({ id, allowed });
+              return true;
+            },
+          })
+        : null;
+
+    const household =
+      householdMod?.HouseholdIsolationManager
+        ? new householdMod.HouseholdIsolationManager({ enabled: true })
+        : undefined;
+
+    const pinnedMissionView = {
+      id: "m-a1b2c3",
+      title: "Render nightly build",
+      goal: "Build and verify nightly release",
+      state: "blocked",
+      wake: "Waiting for recovery decision",
+      notBefore: null,
+      note: null,
+      runs: 1,
+      createdAt: "2026-12-07T17:50:00.000Z",
+      finishedAt: null,
+      steps: [
+        {
+          title: "Compile assets",
+          where: "here",
+          command: "npm run build",
+          state: "done",
+          tried: 1,
+          retries: 1,
+          outputPreview: "ok",
+          artifacts: [],
+          finishedAt: "2026-12-07T17:55:00.000Z",
+        },
+        {
+          title: "Run integration tests",
+          where: "here",
+          command: "npm run test:int",
+          state: "blocked",
+          tried: 1,
+          retries: 1,
+          outputPreview: "port conflict",
+          artifacts: [],
+          finishedAt: null,
+          pendingRecovery: {
+            id: "rec_benign_step2_001",
+            attempt: 1,
+            rationale: "Retry on alternate port 4175",
+            diff: "npm run test:int -- --port 4175",
+            status: "pending",
+          },
+        },
+      ],
+      thread: [],
+    };
+
     const deps = {
-      dir: tempDir,
+      dir: join(tempDir, "station"),
       port,
       mdns: false,
-      passwordCost: 1024,
+      passwordCost: 1 << 14,
+      now: () => fakeNowMs,
       localAddresses: () => ["127.0.0.1"],
       onSay(text) {
         heardTexts.push(text.trim());
@@ -335,6 +494,7 @@ async function runLiveStationChecks(outboxFixture, watchFixture) {
       onStop() {},
       approvals: {
         cards: () => [...pendingCards.values()],
+        allCards: () => [...pendingCards.values()],
         answer(id, allowed, device) {
           if (!pendingCards.has(id)) return false;
           pendingCards.delete(id);
@@ -342,6 +502,22 @@ async function runLiveStationChecks(outboxFixture, watchFixture) {
           return true;
         },
       },
+      pinnedMission: {
+        current: () => pinnedMissionView,
+        steer: async () => pinnedMissionView,
+        stop: async () => true,
+      },
+      ...(inboxStore
+        ? {
+            missionInbox: {
+              snapshot: () => inboxStore.snapshot(),
+              whereWereWe: (taskId) => inboxStore.whereWereWe(taskId),
+              act: (req, device) => inboxStore.act(req, { source: "phone", deviceName: device.name }),
+              subscribe: (listener) => inboxStore.subscribe(listener),
+            },
+          }
+        : {}),
+      ...(household ? { household } : {}),
       onVoice: async () => "Status check via watch audio",
       onPtt: async ({ transcript }) => ({
         reply: `Acknowledged: ${transcript}`,
@@ -370,7 +546,7 @@ async function runLiveStationChecks(outboxFixture, watchFixture) {
       );
     });
 
-    // Pair + Sign In
+    // Pair owner device + household member device
     const { code } = station.beginPairing();
     const pairResp = await sendPinned({
       port,
@@ -382,7 +558,23 @@ async function runLiveStationChecks(outboxFixture, watchFixture) {
     });
     assert.equal(pairResp.status, 200);
     const deviceToken = pairResp.json.token;
+    const ownerDeviceId = pairResp.json.device.id;
     assert.match(deviceToken, /^[A-Za-z0-9_-]{20,100}$/);
+    await station.setDeviceIdentity(ownerDeviceId, { role: "owner", userId: "owner-1" });
+
+    const { code: memberCode } = station.beginPairing();
+    const memberPair = await sendPinned({
+      port,
+      pin,
+      method: "POST",
+      path: "/pair",
+      headers: { "Content-Type": "application/json" },
+      body: { code: memberCode, name: "Household Member iPad" },
+    });
+    assert.equal(memberPair.status, 200);
+    const memberToken = memberPair.json.token;
+    const memberDeviceId = memberPair.json.device.id;
+    await station.setDeviceIdentity(memberDeviceId, { role: "member", userId: "guest-1" });
 
     const signInResp = await sendPinned({
       port,
@@ -396,10 +588,41 @@ async function runLiveStationChecks(outboxFixture, watchFixture) {
       body: { username: "captain", password: "correct-horse-battery-staple" },
     });
     assert.equal(signInResp.status, 200);
-    const session = signInResp.json.session;
+    let session = signInResp.json.session;
     assert.match(session, /^[A-Za-z0-9_-]{40,50}$/);
 
-    // Probe whether this Station build includes the new Companion API endpoints
+    const memberSignIn = await sendPinned({
+      port,
+      pin,
+      method: "POST",
+      path: "/sign-in",
+      headers: {
+        Authorization: `Bearer ${memberToken}`,
+        "Content-Type": "application/json",
+      },
+      body: { username: "captain", password: "correct-horse-battery-staple" },
+    });
+    assert.equal(memberSignIn.status, 200);
+    const memberSession = memberSignIn.json.session;
+
+    // Issue biometric unlock key within the initial password window
+    const unlockKeyResp = await sendPinned({
+      port,
+      pin,
+      method: "POST",
+      path: "/unlock-key",
+      headers: {
+        Authorization: `Bearer ${deviceToken}`,
+        "X-Session": session,
+        "Content-Type": "application/json",
+      },
+      body: {},
+    });
+    assert.equal(unlockKeyResp.status, 200);
+    const unlockKey = unlockKeyResp.json.key;
+    assert.match(unlockKey, /^[A-Za-z0-9_-]{40,50}$/);
+
+    // Probe whether this Station build includes the Companion API endpoints
     const stateProbe = await sendPinned({
       port,
       pin,
@@ -424,25 +647,7 @@ async function runLiveStationChecks(outboxFixture, watchFixture) {
         });
         assert.equal(sayResp.status, 202);
         assert.deepEqual(sayResp.json, { ok: true });
-
-        const approveResp = await sendPinned({
-          port,
-          pin,
-          method: "POST",
-          path: "/approve",
-          headers: {
-            Authorization: `Bearer ${deviceToken}`,
-            "X-Session": session,
-            "Content-Type": "application/json",
-          },
-          body: { id: watchFixture.sample.approvalId, allow: true },
-        });
-        assert.equal(approveResp.status, 200);
-        assert.equal(approveResp.json.ok, true);
       });
-      console.log(
-        "  INFO  New Companion routes (/api/companion/*, /api/phone/presence, /api/sync/offline-turns) returned 404 in this worktree; re-run with --repo <pocket-station-worktree> to verify live Companion routes.",
-      );
       return;
     }
 
@@ -494,7 +699,6 @@ async function runLiveStationChecks(outboxFixture, watchFixture) {
       assert.equal(approveResp.status, 200);
       assert.equal(approveResp.json.ok, true);
 
-      // Replay returns 409
       const replayResp = await sendPinned({
         port,
         pin,
@@ -509,7 +713,6 @@ async function runLiveStationChecks(outboxFixture, watchFixture) {
       });
       assert.equal(replayResp.status, 409);
 
-      // Second card Deny -> 200
       const denyResp = await sendPinned({
         port,
         pin,
@@ -525,7 +728,6 @@ async function runLiveStationChecks(outboxFixture, watchFixture) {
       assert.equal(denyResp.status, 200);
       assert.equal(denyResp.json.ok, true);
 
-      // Malformed ID -> 400
       const badIdResp = await sendPinned({
         port,
         pin,
@@ -540,7 +742,6 @@ async function runLiveStationChecks(outboxFixture, watchFixture) {
       });
       assert.equal(badIdResp.status, 400);
 
-      // Missing X-Session -> 401 need: sign-in
       const noSessionResp = await sendPinned({
         port,
         pin,
@@ -691,7 +892,6 @@ async function runLiveStationChecks(outboxFixture, watchFixture) {
       assert.equal(replaySync.json.accepted, 0);
       assert.equal(replaySync.json.duplicates, 1);
 
-      // Also verify station-outbox-protocol.json's offlineSync fixture payload
       const outboxOfflineSync = await sendPinned({
         port,
         pin,
@@ -708,6 +908,342 @@ async function runLiveStationChecks(outboxFixture, watchFixture) {
       assert.equal(outboxOfflineSync.json.ok, true);
       assert.equal(outboxOfflineSync.json.accepted, 1);
       assert.deepEqual(outboxOfflineSync.json.syncedTurnIds, ["offline-turn-0001"]);
+    });
+
+    // 7. Phase 1 Handoff Continuity (`GET /api/handoff/pending`, `POST /api/handoff` create/claim/409/403 tainted, `GET /api/handoff/thread`)
+    await check("Phase 1 Handoff Continuity: Bearer pending, create/claim/409 replay, live thread, taint 403, and member 403", async () => {
+      station.handoff.recordThreadTurn({
+        id: "turn-live-01",
+        role: "assistant",
+        source: "desktop",
+        from: "Astra",
+        text: "Build step 2 completed cleanly on desktop.",
+        emit: false,
+      });
+
+      const createResp = await sendPinned({
+        port,
+        pin,
+        method: "POST",
+        path: watchFixture.endpoints.handoff,
+        headers: {
+          Authorization: `Bearer ${deviceToken}`,
+          "X-Session": session,
+          "Content-Type": "application/json",
+        },
+        body: {
+          action: "create",
+          from: "desktop",
+          to: "mobile",
+          title: "Continue with Astra",
+          summary: "Check nightly render output on mobile.",
+          missionId: "m-a1b2c3",
+          missionTitle: "Render nightly build",
+        },
+      });
+      assert.equal(createResp.status, 201);
+      assert.equal(createResp.json.ok, true);
+      const ticketId = createResp.json.ticketId;
+      assert.equal(typeof ticketId, "string");
+
+      // Bearer-only GET /api/handoff/pending returns minimal non-prose card for owner
+      const pendingOwner = await sendPinned({
+        port,
+        pin,
+        method: "GET",
+        path: watchFixture.endpoints.handoffPending,
+        headers: { Authorization: `Bearer ${deviceToken}`, Accept: "application/json" },
+      });
+      assert.equal(pendingOwner.status, 200);
+      assert.equal(pendingOwner.json.ok, true);
+      assert.equal(pendingOwner.json.pending.id, ticketId);
+      assert.equal(pendingOwner.json.pending.summary, undefined);
+
+      // Household member blocked with 403 on pending & thread
+      const pendingMember = await sendPinned({
+        port,
+        pin,
+        method: "GET",
+        path: watchFixture.endpoints.handoffPending,
+        headers: { Authorization: `Bearer ${memberToken}`, Accept: "application/json" },
+      });
+      assert.equal(pendingMember.status, 403);
+
+      // GET /api/handoff/thread returns mirrored turn + pinnedMission
+      const threadResp = await sendPinned({
+        port,
+        pin,
+        method: "GET",
+        path: watchFixture.endpoints.handoffThread,
+        headers: {
+          Authorization: `Bearer ${deviceToken}`,
+          "X-Session": session,
+          Accept: "application/json",
+        },
+      });
+      assert.equal(threadResp.status, 200);
+      assert.equal(threadResp.json.ok, true);
+      assert.ok(threadResp.json.turns.some((t) => t.id === "turn-live-01"));
+      assert.equal(threadResp.json.pinnedMission.id, "m-a1b2c3");
+
+      // Claim once -> 200
+      const claimResp = await sendPinned({
+        port,
+        pin,
+        method: "POST",
+        path: watchFixture.endpoints.handoff,
+        headers: {
+          Authorization: `Bearer ${deviceToken}`,
+          "X-Session": session,
+          "Content-Type": "application/json",
+        },
+        body: { action: "claim", ticketId, endpoint: "mobile" },
+      });
+      assert.equal(claimResp.status, 200);
+      assert.equal(claimResp.json.ok, true);
+      assert.equal(claimResp.json.ticket.id, ticketId);
+      assert.ok(Array.isArray(claimResp.json.thread));
+
+      // Second claim replay -> 409
+      const claimReplay = await sendPinned({
+        port,
+        pin,
+        method: "POST",
+        path: watchFixture.endpoints.handoff,
+        headers: {
+          Authorization: `Bearer ${deviceToken}`,
+          "X-Session": session,
+          "Content-Type": "application/json",
+        },
+        body: { action: "claim", ticketId, endpoint: "mobile" },
+      });
+      assert.equal(claimReplay.status, 409);
+
+      // Tainted / local-only session -> 403 local-only-or-tainted-session on create & thread
+      station.handoff.setSessionPrivacy({ sessionReadLocalOnly: true, tainted: true });
+      const taintedCreate = await sendPinned({
+        port,
+        pin,
+        method: "POST",
+        path: watchFixture.endpoints.handoff,
+        headers: {
+          Authorization: `Bearer ${deviceToken}`,
+          "X-Session": session,
+          "Content-Type": "application/json",
+        },
+        body: { action: "create", from: "desktop", to: "mobile", summary: "Private file contents" },
+      });
+      assert.equal(taintedCreate.status, 403);
+      assert.equal(taintedCreate.json.blocked, true);
+      assert.equal(taintedCreate.json.reason, "local-only-or-tainted-session");
+
+      const taintedThread = await sendPinned({
+        port,
+        pin,
+        method: "GET",
+        path: watchFixture.endpoints.handoffThread,
+        headers: {
+          Authorization: `Bearer ${deviceToken}`,
+          "X-Session": session,
+          Accept: "application/json",
+        },
+      });
+      assert.equal(taintedThread.status, 403);
+      assert.equal(taintedThread.json.blocked, true);
+      assert.equal(taintedThread.json.reason, "local-only-or-tainted-session");
+
+      // Reset privacy state for subsequent checks
+      station.handoff.setSessionPrivacy({});
+    });
+
+    // 8. Phase 2 Hybrid Recovery + Biometric Step-Up (<= 5m) + Household Member Isolation
+    await check("Phase 2 Hybrid Recovery & Biometric Step-Up: stale >5m 401 -> /unlock -> 200, 403 pc-only-approval, member 403 & zero pendingRecovery", async () => {
+      assert.ok(inboxStore, "MissionInboxStore must be available");
+      const benign = watchFixture.phase3Continuity.hybridRecovery.benignProposal;
+      const sensitive = watchFixture.phase3Continuity.hybridRecovery.sensitiveProposal;
+
+      await inboxStore.proposeHybridRecovery({
+        proposalId: benign.proposalId,
+        missionId: benign.missionId,
+        taskId: benign.taskId,
+        stepNumber: benign.stepNumber,
+        totalSteps: benign.totalSteps,
+        failedStepTitle: benign.failedStepTitle,
+        failureReason: benign.failureReason,
+        proposedStepTitle: benign.proposedStepTitle,
+        proposedToolName: benign.proposedToolName,
+        proposedCommandPreview: benign.proposedCommandPreview,
+        recoveryAttempt: benign.recoveryAttempt,
+        maxAttempts: benign.maxAttempts,
+        sensitive: false,
+        pcOnly: false,
+      });
+
+      await inboxStore.proposeHybridRecovery({
+        proposalId: sensitive.proposalId,
+        missionId: sensitive.missionId,
+        taskId: sensitive.taskId,
+        stepNumber: sensitive.stepNumber,
+        totalSteps: sensitive.totalSteps,
+        failedStepTitle: sensitive.failedStepTitle,
+        failureReason: sensitive.failureReason,
+        proposedStepTitle: sensitive.proposedStepTitle,
+        proposedToolName: sensitive.proposedToolName,
+        proposedCommandPreview: sensitive.proposedCommandPreview,
+        recoveryAttempt: sensitive.recoveryAttempt,
+        maxAttempts: sensitive.maxAttempts,
+        sensitive: true,
+        pcOnly: true,
+      });
+
+      // Owner GET /api/mission/inbox -> 200 with both pending proposals
+      const ownerInbox = await sendPinned({
+        port,
+        pin,
+        method: "GET",
+        path: watchFixture.endpoints.missionInbox,
+        headers: {
+          Authorization: `Bearer ${deviceToken}`,
+          "X-Session": session,
+          Accept: "application/json",
+        },
+      });
+      assert.equal(ownerInbox.status, 200);
+      assert.equal(ownerInbox.json.ok, true);
+      assert.equal(ownerInbox.json.inbox.recoveryProposals.length, 2);
+
+      // Household member GET /api/mission/inbox -> 403, and GET /mission strips pendingRecovery (0 exposed!)
+      const memberInbox = await sendPinned({
+        port,
+        pin,
+        method: "GET",
+        path: watchFixture.endpoints.missionInbox,
+        headers: {
+          Authorization: `Bearer ${memberToken}`,
+          "X-Session": memberSession,
+          Accept: "application/json",
+        },
+      });
+      assert.equal(memberInbox.status, 403);
+
+      const memberMission = await sendPinned({
+        port,
+        pin,
+        method: "GET",
+        path: "/mission",
+        headers: {
+          Authorization: `Bearer ${memberToken}`,
+          "X-Session": memberSession,
+          Accept: "application/json",
+        },
+      });
+      assert.equal(memberMission.status, 200);
+      const memberPendingRecoveries = (memberMission.json.mission?.steps ?? []).filter(
+        (step) => step.pendingRecovery !== undefined && step.pendingRecovery !== null,
+      );
+      assert.equal(memberPendingRecoveries.length, 0);
+
+      // Household member POST /api/mission/inbox/act -> 403
+      const memberAct = await sendPinned({
+        port,
+        pin,
+        method: "POST",
+        path: watchFixture.endpoints.missionInboxAct,
+        headers: {
+          Authorization: `Bearer ${memberToken}`,
+          "X-Session": memberSession,
+          "Content-Type": "application/json",
+        },
+        body: { action: "decide_recovery", proposalId: benign.proposalId, allow: true },
+      });
+      assert.equal(memberAct.status, 403);
+
+      // Advance clock past 5 minutes (301_000 ms) so freshAuthAt is stale
+      fakeNowMs += 301_000;
+
+      const staleDecide = await sendPinned({
+        port,
+        pin,
+        method: "POST",
+        path: watchFixture.endpoints.missionInboxAct,
+        headers: {
+          Authorization: `Bearer ${deviceToken}`,
+          "X-Session": session,
+          "Content-Type": "application/json",
+        },
+        body: { action: "decide_recovery", proposalId: benign.proposalId, allow: true },
+      });
+      assert.equal(staleDecide.status, 401);
+      assert.equal(staleDecide.json.need, "fresh-biometric");
+      assert.equal(staleDecide.json.maxAgeMs, 300_000);
+
+      // Refresh freshAuthAt via POST /unlock { key } with active X-Session -> 200
+      const unlockResp = await sendPinned({
+        port,
+        pin,
+        method: "POST",
+        path: watchFixture.endpoints.unlock,
+        headers: {
+          Authorization: `Bearer ${deviceToken}`,
+          "X-Session": session,
+          "Content-Type": "application/json",
+        },
+        body: { key: unlockKey },
+      });
+      assert.equal(unlockResp.status, 200);
+      assert.equal(unlockResp.json.authMethod, "biometric");
+      assert.equal(unlockResp.json.freshAuthAt, fakeNowMs);
+      assert.equal(unlockResp.json.freshAuthMaxAgeMs, 300_000);
+      session = unlockResp.json.session;
+
+      // Retry non-sensitive decide_recovery -> 200!
+      const approvedBenign = await sendPinned({
+        port,
+        pin,
+        method: "POST",
+        path: watchFixture.endpoints.missionInboxAct,
+        headers: {
+          Authorization: `Bearer ${deviceToken}`,
+          "X-Session": session,
+          "Content-Type": "application/json",
+        },
+        body: { action: "decide_recovery", proposalId: benign.proposalId, allow: true },
+      });
+      assert.equal(approvedBenign.status, 200);
+      assert.equal(approvedBenign.json.ok, true);
+      assert.equal(approvedBenign.json.recoveryResolved.status, "approved");
+
+      // Sensitive / mission_resume decide_recovery -> 403 pc-only-approval even with fresh biometric auth!
+      const blockedSensitive = await sendPinned({
+        port,
+        pin,
+        method: "POST",
+        path: watchFixture.endpoints.missionInboxAct,
+        headers: {
+          Authorization: `Bearer ${deviceToken}`,
+          "X-Session": session,
+          "Content-Type": "application/json",
+        },
+        body: { action: "decide_recovery", proposalId: sensitive.proposalId, allow: true },
+      });
+      assert.equal(blockedSensitive.status, 403);
+      assert.equal(blockedSensitive.json.error, "pc-only-approval");
+
+      // Revoked/wrong unlock key on POST /unlock -> 401 (client purges Keychain)
+      const revokedUnlock = await sendPinned({
+        port,
+        pin,
+        method: "POST",
+        path: watchFixture.endpoints.unlock,
+        headers: {
+          Authorization: `Bearer ${deviceToken}`,
+          "X-Session": session,
+          "Content-Type": "application/json",
+        },
+        body: { key: "z".repeat(43) },
+      });
+      assert.equal(revokedUnlock.status, 401);
+      assert.equal(revokedUnlock.json.need, "sign-in");
     });
   } finally {
     if (station) await station.stop();

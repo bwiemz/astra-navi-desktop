@@ -17,6 +17,7 @@ import { quarantineLockedDataDir } from "../src/core/keyRecovery.ts";
 import {
   exportProfileBackup,
   inspectProfileBackup,
+  isPatternStateFile,
   keptAcrossRestore,
   PROFILE_STATE_FILES,
 } from "../src/core/profileBackup.ts";
@@ -1014,6 +1015,7 @@ describe("nothing readable under the data folder", () => {
       (name) =>
         name.endsWith(".enc") &&
         !PROFILE_STATE_FILES.some((known) => known === name) &&
+        !isPatternStateFile(name) &&
         !keptAcrossRestore(name) &&
         !SELF_CHECKED_SEALED_FILES.has(name) &&
         !takenOutByARestore.test(name),

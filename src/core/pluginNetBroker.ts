@@ -8,7 +8,7 @@ import {
   type Server,
   type Socket,
 } from "node:net";
-import { isPublicIp } from "./riskRules.ts";
+import { isPublicIp } from "./netAddress.ts";
 
 /**
  * Host-side network broker for sandboxed plugins.

@@ -1,6 +1,6 @@
 import { isIP } from "node:net";
 import type { Fleet, Machine } from "./fleet.ts";
-import { isPrivateIpv4 } from "./permissions.ts";
+import { isPrivateIpv4 } from "./netAddress.ts";
 
 /** Latency/scheduling class of a local or LAN compute request. */
 export type WorkloadClass = "interactive" | "background_mission" | "batch_maintenance";

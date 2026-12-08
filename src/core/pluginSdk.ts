@@ -2,18 +2,17 @@ import { createHash, sign, timingSafeEqual, verify } from "node:crypto";
 import { z } from "zod";
 import { validateMcpHttpUrl } from "./mcpClient.ts";
 import { toolVerdict, type PolicyContext, type Verdict } from "./permissions.ts";
+import type { PluginTrustVerifier } from "./pluginSigning.ts";
 import {
   DEFAULT_TRUSTED_PLUGIN_KEYS_PEM,
-  type PluginTrustVerifier,
-} from "./pluginSigning.ts";
-import { inspectWasmBinary } from "./wasmPluginHost.ts";
+  getPluginWasiTarget,
+  inspectWasmBinary,
+} from "./pluginWasmMeta.ts";
 import { isPrivateLanHost } from "./workerMesh.ts";
 import {
-  DEFAULT_WASM_WASI_TARGET,
   PLUGIN_RUNTIME_KINDS,
   WASM_WASI_TARGETS,
   type PluginRuntimeKind,
-  type WasmWasiTarget,
 } from "../shared/wasmPluginSandbox.ts";
 
 /**
@@ -197,9 +196,7 @@ export function getPluginRuntime(manifest: Pick<PluginManifest, "runtime">): Plu
 }
 
 /** Resolves a WASM manifest's WASI target (`"wasi-0.2"` or `"wasi-0.3"`). */
-export function getPluginWasiTarget(manifest: Pick<PluginManifest, "wasiTarget">): WasmWasiTarget {
-  return manifest.wasiTarget ?? DEFAULT_WASM_WASI_TARGET;
-}
+export { getPluginWasiTarget };
 
 function sortJsonValue(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(sortJsonValue);

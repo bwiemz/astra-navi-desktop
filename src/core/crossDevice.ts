@@ -18,7 +18,7 @@ import {
   StationFederation,
 } from "./federation.ts";
 import type { Fleet } from "./fleet.ts";
-import { GuidedCoach } from "./guidedCoach.ts";
+import { GuidedCoach } from "./guidedCoachCore.ts";
 import type { HandoffContinuityManager } from "./handoffContinuity.ts";
 import {
   HouseholdIsolationManager,

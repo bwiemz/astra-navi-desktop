@@ -28,11 +28,18 @@ import {
   type PluginNetBrokerEvent,
   type PluginNetDestination,
 } from "./pluginNetBroker.ts";
+import type {
+  PluginManifest,
+  PluginPermissionScope,
+} from "./pluginSdk.ts";
 import {
   getPluginWasiTarget,
-  type PluginManifest,
-  type PluginPermissionScope,
-} from "./pluginSdk.ts";
+  inspectWasmBinary as inspectWasmBinaryImpl,
+  MAX_WASM_PLUGIN_BYTES as MAX_WASM_PLUGIN_BYTES_META,
+  type WasmBinaryFormat,
+  type WasmBinaryInspection,
+  type WasmBinaryInspectionFailure,
+} from "./pluginWasmMeta.ts";
 import type { ResourceGovernor } from "./resourceGovernor.ts";
 import { isInside, isPrivatePath, isSensitivePath } from "./riskRules.ts";
 import { withoutSecrets } from "./secrets.ts";
@@ -93,7 +100,7 @@ import {
  *    stdout/stderr byte caps.
  */
 
-export const MAX_WASM_PLUGIN_BYTES = 8 * 1024 * 1024;
+export const MAX_WASM_PLUGIN_BYTES = MAX_WASM_PLUGIN_BYTES_META;
 export const DEFAULT_WASM_FUEL = 500_000_000;
 export const MIN_WASM_FUEL = 10_000;
 export const MAX_WASM_FUEL = 5_000_000_000;
@@ -122,60 +129,12 @@ export const WASM_EMBED_MAX_BATCH = 16;
 export const WASM_EMBED_MAX_TEXT_CHARS = 1_200;
 export const WASM_EMBED_MAX_DIMENSIONS = 4_096;
 
-export type WasmBinaryFormat = "component" | "core-module";
-
-export interface WasmBinaryInspection {
-  ok: true;
-  format: WasmBinaryFormat;
-  byteLength: number;
-}
-
-export interface WasmBinaryInspectionFailure {
-  ok: false;
-  reason: string;
-}
-
-/**
- * Verifies the 8-byte WebAssembly binary header (`\0asm` + version/layer).
- * - Core module: `00 61 73 6d 01 00 00 00`
- * - Component Model (WASI 0.2 / 0.3): `00 61 73 6d <version u16le> 01 00` (e.g. `0d 00 01 00`)
- */
-export function inspectWasmBinary(
-  bytes: Uint8Array,
-): WasmBinaryInspection | WasmBinaryInspectionFailure {
-  if (!(bytes instanceof Uint8Array) || bytes.byteLength < 8) {
-    return {
-      ok: false,
-      reason: "WebAssembly plugin binary is empty or shorter than the 8-byte WASM header.",
-    };
-  }
-  if (bytes.byteLength > MAX_WASM_PLUGIN_BYTES) {
-    return {
-      ok: false,
-      reason: `WebAssembly plugin binary exceeds maximum size (${bytes.byteLength} > ${MAX_WASM_PLUGIN_BYTES} bytes).`,
-    };
-  }
-  if (bytes[0] !== 0x00 || bytes[1] !== 0x61 || bytes[2] !== 0x73 || bytes[3] !== 0x6d) {
-    return {
-      ok: false,
-      reason: "WebAssembly plugin entry does not start with valid \\0asm magic bytes.",
-    };
-  }
-  const versionLo = bytes[4] ?? 0;
-  const versionHi = bytes[5] ?? 0;
-  const layerLo = bytes[6] ?? 0;
-  const layerHi = bytes[7] ?? 0;
-  if (layerLo === 0x01 && layerHi === 0x00) {
-    return { ok: true, format: "component", byteLength: bytes.byteLength };
-  }
-  if (versionLo === 0x01 && versionHi === 0x00 && layerLo === 0x00 && layerHi === 0x00) {
-    return { ok: true, format: "core-module", byteLength: bytes.byteLength };
-  }
-  return {
-    ok: false,
-    reason: `Unsupported WebAssembly binary header version/layer (${versionLo}.${versionHi}/${layerLo}.${layerHi}).`,
-  };
-}
+export const inspectWasmBinary = inspectWasmBinaryImpl;
+export type {
+  WasmBinaryFormat,
+  WasmBinaryInspection,
+  WasmBinaryInspectionFailure,
+};
 
 export interface ParsedWasmtimeVersion {
   version: string;

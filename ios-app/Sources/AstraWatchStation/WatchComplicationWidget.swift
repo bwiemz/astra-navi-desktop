@@ -14,8 +14,9 @@ public struct WatchComplicationEntry: TimelineEntry {
     }
 }
 
-/// Refreshes watch complication state via `GET /api/companion/state` (Bearer-only, pinned TLS),
-/// falling back to the App Group `CompanionWidgetSnapshot` when offline.
+/// Refreshes watch complication state via `GET /api/companion/state` and
+/// `GET /api/handoff/pending` (Bearer-only, pinned TLS), falling back to the App Group
+/// `CompanionWidgetSnapshot` when offline.
 public struct WatchComplicationProvider: TimelineProvider {
     public init() {}
 
@@ -39,9 +40,15 @@ public struct WatchComplicationProvider: TimelineProvider {
                 requireSession: false,
                 using: StationCredentialStore.shared
             )
+            let pendingHandoff: PendingHandoffCard?
+            if case let .ok(handoffResp) = await client.fetchPendingHandoff(using: StationCredentialStore.shared) {
+                pendingHandoff = handoffResp.pending
+            } else {
+                pendingHandoff = nil
+            }
             let snapshot: CompanionWidgetSnapshot
             if case let .ok(state) = outcome {
-                snapshot = CompanionWidgetSnapshot(from: state)
+                snapshot = CompanionWidgetSnapshot(from: state, pendingHandoff: pendingHandoff)
                 snapshot.save()
             } else {
                 snapshot = CompanionWidgetSnapshot.load()
@@ -56,13 +63,60 @@ public struct WatchComplicationProvider: TimelineProvider {
     }
 }
 
-/// Smart Stack & Complication view rendering Astra's mood face and status across watchOS families.
+/// Smart Stack & Complication view rendering Astra's mood face, pending approvals,
+/// Phase 2 hybrid recovery status, and 1-tap PC-lock handoff readiness across watchOS families.
 public struct WatchComplicationEntryView: View {
     @Environment(\.widgetFamily) private var family
     public let entry: WatchComplicationEntry
 
     public init(entry: WatchComplicationEntry) {
         self.entry = entry
+    }
+
+    private var totalPendingCount: Int {
+        entry.snapshot.pendingApprovalsCount + entry.snapshot.pendingRecoveryCount
+    }
+
+    private var hasPendingHandoff: Bool {
+        if let title = entry.snapshot.pendingHandoffTitle, !title.isEmpty {
+            return true
+        }
+        return entry.snapshot.pendingHandoffTicketId != nil
+    }
+
+    private var recoverySubtitle: String {
+        let step = entry.snapshot.pendingRecoveryStepNumber ?? 1
+        let attempt = entry.snapshot.pendingRecoveryAttempt ?? 1
+        let maxAttempts = entry.snapshot.pendingRecoveryMaxAttempts
+        if entry.snapshot.pendingRecoveryPcOnly {
+            return "Step \(step) \u{2014} Approve on PC only"
+        }
+        return "Step \(step) failed (\(attempt)/\(maxAttempts))"
+    }
+
+    private var inlineText: String {
+        if entry.snapshot.pendingApprovalsCount > 0 {
+            return "Astra: \(entry.snapshot.pendingApprovalsCount) approval"
+        }
+        if entry.snapshot.pendingRecoveryCount > 0 {
+            return entry.snapshot.pendingRecoveryPcOnly
+                ? "Astra: PC-only recovery"
+                : "Astra: \(recoverySubtitle)"
+        }
+        if hasPendingHandoff {
+            return "Astra: Continue handoff"
+        }
+        return "Astra: \(entry.snapshot.displayStatus.rawValue)"
+    }
+
+    private var cornerLabel: String {
+        if entry.snapshot.pendingRecoveryCount > 0 {
+            return entry.snapshot.pendingRecoveryPcOnly ? "PC Only" : "Recovery"
+        }
+        if hasPendingHandoff {
+            return "Continue"
+        }
+        return entry.snapshot.displayStatus.rawValue
     }
 
     public var body: some View {
@@ -74,12 +128,21 @@ public struct WatchComplicationEntryView: View {
                     status: entry.snapshot.displayStatus,
                     size: 40
                 )
-                if entry.snapshot.pendingApprovalsCount > 0 {
-                    Text("\(min(9, entry.snapshot.pendingApprovalsCount))")
+                if totalPendingCount > 0 {
+                    Text("\(min(9, totalPendingCount))")
                         .font(.system(size: 10, weight: .bold))
                         .padding(3)
-                        .background(Color.pink, in: Circle())
+                        .background(
+                            entry.snapshot.pendingRecoveryPcOnly ? Color.orange : Color.pink,
+                            in: Circle()
+                        )
                         .foregroundStyle(.white)
+                } else if hasPendingHandoff {
+                    Image(systemName: "arrow.forward")
+                        .font(.system(size: 8, weight: .bold))
+                        .padding(3)
+                        .background(Color.cyan, in: Circle())
+                        .foregroundStyle(.black)
                 }
             }
         case .accessoryRectangular:
@@ -98,13 +161,23 @@ public struct WatchComplicationEntryView: View {
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                    } else if entry.snapshot.pendingRecoveryCount > 0 {
+                        Text(recoverySubtitle)
+                            .font(.caption2)
+                            .foregroundStyle(entry.snapshot.pendingRecoveryPcOnly ? Color.orange : Color.pink)
+                            .lineLimit(1)
+                    } else if let handoffTitle = entry.snapshot.pendingHandoffTitle, !handoffTitle.isEmpty {
+                        Text("Continue: \(handoffTitle)")
+                            .font(.caption2)
+                            .foregroundStyle(.cyan)
+                            .lineLimit(1)
                     } else if let title = entry.snapshot.activeMissionTitle {
                         Text("\(title) \(entry.snapshot.activeMissionDoneSteps)/\(entry.snapshot.activeMissionTotalSteps)")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     } else {
-                        Text("Astra · \(entry.snapshot.mood.displayLabel)")
+                        Text("Astra \u{00B7} \(entry.snapshot.mood.displayLabel)")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -113,11 +186,7 @@ public struct WatchComplicationEntryView: View {
                 Spacer(minLength: 0)
             }
         case .accessoryInline:
-            if entry.snapshot.pendingApprovalsCount > 0 {
-                Text("Astra: \(entry.snapshot.pendingApprovalsCount) approval")
-            } else {
-                Text("Astra: \(entry.snapshot.displayStatus.rawValue)")
-            }
+            Text(inlineText)
         case .accessoryCorner:
             WatchMoodFaceView(
                 mood: entry.snapshot.mood,
@@ -125,7 +194,7 @@ public struct WatchComplicationEntryView: View {
                 size: 28
             )
             .widgetLabel {
-                Text(entry.snapshot.displayStatus.rawValue)
+                Text(cornerLabel)
             }
         default:
             WatchMoodFaceView(
@@ -148,7 +217,7 @@ public struct WatchComplicationWidget: Widget {
             WatchComplicationEntryView(entry: entry)
         }
         .configurationDisplayName("Astra Watch Station")
-        .description("Shows Astra's live mood, active mission, and pending approvals.")
+        .description("Shows Astra's live mood, active mission, pending approvals, hybrid recovery, and PC handoff status.")
         .supportedFamilies([
             .accessoryCircular,
             .accessoryRectangular,

@@ -1,0 +1,383 @@
+import { join } from "node:path";
+import type { DesktopApp } from "../../core/apps.ts";
+import type { Brain } from "../../core/brain.ts";
+import type { ConfigStore } from "../../core/config.ts";
+import {
+  tryHandleFastVoiceCommand,
+  type FastVoiceAudioFrame,
+  type FastVoiceCommandResult,
+  type FastVoiceLatencyTelemetry,
+  type FastVoiceTimerManager,
+} from "../../core/fastVoiceCommands.ts";
+import type { GameWatch } from "../../core/gameWatch.ts";
+import type { MayDownloadHelper } from "../../core/helperModels.ts";
+import type { MissionInboxSource, MissionInboxStore } from "../../core/missionInbox.ts";
+import { modelsDir } from "../../core/paths.ts";
+import { ClipTranscriber } from "../../core/transcriber.ts";
+import type {
+  DaemonVoice,
+  DaemonVoiceStatus,
+  ShippedVoice,
+  Speech,
+  SpeechRequest,
+} from "../../core/voice/daemonVoice.ts";
+import {
+  MAX_WAITING_TO_BE_HEARD,
+  MIN_HEARD_SAMPLES,
+  pcm16leTo16kMono,
+  type HeardAudioFormat,
+} from "../../core/voice/heardAudio.ts";
+import type { KokoroLikeEngine } from "../../core/voice/onnxVoice.ts";
+import { floatToPcm16le } from "../../core/voice/pcm16.ts";
+import type { DaemonIpcServer, DaemonRpcHandler } from "../ipcServer.ts";
+
+/** What turns sound into words for the daemon: the Whisper model, or a test's stand-in. */
+export interface HearingTranscriber {
+  /** The words in the sound (16 kHz, one channel), or "" when there are none. */
+  transcribe(samples: Float32Array): Promise<string>;
+  /** True while the model is neither on this computer nor allowed to be downloaded. */
+  modelMissing(): boolean;
+  /** Lets the loaded model go. */
+  rest(): Promise<void>;
+}
+
+/** What `voice.say` may be given; anything else (a recording to imitate, say) is refused. */
+const VOICE_SAY_PARAMS: readonly string[] = ["text", "voice", "language"];
+/** The most sound one `voice.say` returns, as 16-bit PCM (about six minutes of speech). */
+const VOICE_SAY_MAX_AUDIO_BYTES = 16 * 1024 * 1024;
+/** The size of each piece of sound `voice.say` sends, well under the IPC frame limit. */
+const VOICE_SAY_PIECE_BYTES = 256 * 1024;
+
+export interface VoiceAudioHandlerDeps {
+  config: ConfigStore;
+  dataPath: string;
+  workspacePath: string;
+  getPrivateDirs: () => string[];
+  mayDownloadHelper: MayDownloadHelper;
+  voiceOverrides?: {
+    loadEngine?: (cacheDir: string) => Promise<KokoroLikeEngine>;
+    mayDownload?: () => boolean;
+    idleRestMs?: number;
+  };
+  hearingOverrides?: {
+    transcriber?: HearingTranscriber;
+  };
+  getBrain: () => Brain | null;
+  getFastVoiceTimers: () => FastVoiceTimerManager | null;
+  getMissionInbox: () => MissionInboxStore | null;
+  getGameWatch: () => GameWatch | null;
+  getIpcServer: () => DaemonIpcServer | null;
+  onVoiceStopSpeaking?: () => void;
+  onVoiceMuteChanged?: (state: { mic: boolean; voice: boolean }) => void;
+}
+
+export interface VoiceAudioController {
+  open(): void;
+  interruptSpeaking(): void;
+  beginClose(): { voiceClosed: Promise<void>; earsClosed: Promise<void> };
+  getFastVoiceTelemetry(): readonly FastVoiceLatencyTelemetry[];
+  getVoiceMuteState(): { mic: boolean; voice: boolean };
+  setVoiceMuteState(patch: { mic?: boolean; voice?: boolean }): { mic: boolean; voice: boolean };
+  speak(request: SpeechRequest): Promise<Speech>;
+  voiceStatus(): Promise<DaemonVoiceStatus>;
+  speechVoices(): Promise<ShippedVoice[]>;
+  handleFastVoiceUtterance(
+    utterance: string,
+    options?: {
+      eosAtMs?: number;
+      source?: MissionInboxSource;
+      deviceName?: string;
+      onAudioFrame?: (frame: FastVoiceAudioFrame) => void;
+      listApps?: () => Promise<DesktopApp[]>;
+      openApp?: (id: string) => Promise<DesktopApp>;
+    },
+  ): Promise<FastVoiceCommandResult>;
+  hearSpeech(pcm: Buffer, format: HeardAudioFormat): Promise<{ text: string }>;
+  canHearSpeech(): boolean;
+  buildRpcHandlers(): Record<string, DaemonRpcHandler>;
+}
+
+export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudioController {
+  let voice: Promise<DaemonVoice> | null = null;
+  let voiceOpen = false;
+  let ears: HearingTranscriber | null = null;
+  let hearingTurn: Promise<unknown> = Promise.resolve();
+  let waitingToBeHeard = 0;
+  const voiceMuteState: { mic: boolean; voice: boolean } = { mic: false, voice: false };
+  const fastVoiceTelemetry: FastVoiceLatencyTelemetry[] = [];
+
+  function herVoice(): Promise<DaemonVoice> {
+    if (!voiceOpen) {
+      return Promise.reject(new Error("The daemon is not running, so she cannot speak."));
+    }
+    if (!voice) {
+      const building = import("../../core/voice/daemonVoice.ts").then(
+        ({ DaemonVoice: Voice }) =>
+          new Voice({
+            cacheDir: join(modelsDir(deps.dataPath), "speech"),
+            settings: () => deps.config.value.voice,
+            language: () => deps.config.value.language,
+            mayDownload:
+              deps.voiceOverrides?.mayDownload ?? (() => deps.mayDownloadHelper("kokoro")),
+            idleRestMs: () =>
+              deps.voiceOverrides?.idleRestMs ?? deps.config.value.idleUnloadMinutes * 60_000,
+            loadEngine: deps.voiceOverrides?.loadEngine,
+          }),
+      );
+      voice = building;
+      building.catch(() => {
+        if (voice === building) voice = null;
+      });
+    }
+    return voice;
+  }
+
+  function herEars(): HearingTranscriber {
+    if (!voiceOpen) {
+      throw new Error("The daemon is not running, so she cannot listen.");
+    }
+    ears ??=
+      deps.hearingOverrides?.transcriber ??
+      new ClipTranscriber(join(modelsDir(deps.dataPath), "speech"), {
+        mayDownload: deps.mayDownloadHelper,
+      });
+    return ears;
+  }
+
+  function interruptSpeaking(): void {
+    if (voice) {
+      void voice.then((built) => built.interrupt()).catch(() => undefined);
+    }
+  }
+
+  function setVoiceMuteState(patch: { mic?: boolean; voice?: boolean }): {
+    mic: boolean;
+    voice: boolean;
+  } {
+    if (typeof patch.mic === "boolean") {
+      voiceMuteState.mic = patch.mic;
+    }
+    if (typeof patch.voice === "boolean") {
+      voiceMuteState.voice = patch.voice;
+      if (patch.voice) {
+        deps.onVoiceStopSpeaking?.();
+        interruptSpeaking();
+      }
+    }
+    const snapshot = { ...voiceMuteState };
+    deps.onVoiceMuteChanged?.(snapshot);
+    deps.getIpcServer()?.broadcastEvent("voice:muteChanged", snapshot);
+    return snapshot;
+  }
+
+  async function speak(request: SpeechRequest): Promise<Speech> {
+    if (voiceMuteState.voice) {
+      return {
+        samples: new Float32Array(0),
+        sampleRate: 24_000,
+        voice: request.voice ?? deps.config.value.voice.name,
+      };
+    }
+    return (await herVoice()).speak(request);
+  }
+
+  async function voiceStatus(): Promise<DaemonVoiceStatus> {
+    return (await herVoice()).status();
+  }
+
+  async function speechVoices(): Promise<ShippedVoice[]> {
+    const { shippedVoicePresets } = await import("../../core/voice/daemonVoice.ts");
+    return shippedVoicePresets();
+  }
+
+  async function handleFastVoiceUtterance(
+    utterance: string,
+    options: {
+      eosAtMs?: number;
+      source?: MissionInboxSource;
+      deviceName?: string;
+      onAudioFrame?: (frame: FastVoiceAudioFrame) => void;
+      listApps?: () => Promise<DesktopApp[]>;
+      openApp?: (id: string) => Promise<DesktopApp>;
+    } = {},
+  ): Promise<FastVoiceCommandResult> {
+    return tryHandleFastVoiceCommand(utterance, {
+      eosAtMs: options.eosAtMs,
+      source: options.source ?? "voice",
+      ...(options.deviceName ? { deviceName: options.deviceName } : {}),
+      timers: deps.getFastVoiceTimers(),
+      missionInbox: deps.getMissionInbox(),
+      gameWatch: deps.getGameWatch(),
+      setMuted: (muted, target) => {
+        setVoiceMuteState({
+          ...(target === "mic" || target === "all" ? { mic: muted } : {}),
+          ...(target === "voice" || target === "all" ? { voice: muted } : {}),
+        });
+      },
+      stopSpeaking: () => {
+        deps.onVoiceStopSpeaking?.();
+        interruptSpeaking();
+      },
+      interruptTurn: () => {
+        deps.getBrain()?.interrupt();
+      },
+      policyContext: () =>
+        deps.getBrain()?.standingPolicy() ?? {
+          workspace: deps.workspacePath,
+          privateDirs: deps.getPrivateDirs(),
+          handsOff: deps.config.value.handsOff,
+        },
+      ...(options.listApps ? { listApps: options.listApps } : {}),
+      ...(options.openApp ? { openApp: options.openApp } : {}),
+      ...(options.onAudioFrame ? { onAudioFrame: options.onAudioFrame } : {}),
+      onTelemetry: (telemetry) => {
+        fastVoiceTelemetry.push(telemetry);
+        if (fastVoiceTelemetry.length > 200) fastVoiceTelemetry.shift();
+      },
+    });
+  }
+
+  async function hearSpeech(pcm: Buffer, format: HeardAudioFormat): Promise<{ text: string }> {
+    if (voiceMuteState.mic) return { text: "" };
+    const builtEars = herEars();
+    if (waitingToBeHeard > MAX_WAITING_TO_BE_HEARD) {
+      throw new Error(
+        "She is still working through what she was already sent to hear. Try again in a moment.",
+      );
+    }
+    const samples = pcm16leTo16kMono(pcm, format);
+    if (samples.length < MIN_HEARD_SAMPLES) return { text: "" };
+    waitingToBeHeard += 1;
+    const heard = hearingTurn.then(() => {
+      if (!voiceOpen) throw new Error("The daemon is not running, so she cannot listen.");
+      return builtEars.transcribe(samples);
+    });
+    hearingTurn = heard.catch(() => undefined);
+    try {
+      return { text: await heard };
+    } finally {
+      waitingToBeHeard -= 1;
+    }
+  }
+
+  function canHearSpeech(): boolean {
+    try {
+      return !herEars().modelMissing();
+    } catch {
+      return false;
+    }
+  }
+
+  function beginClose(): { voiceClosed: Promise<void>; earsClosed: Promise<void> } {
+    voiceOpen = false;
+    const currentVoice = voice;
+    voice = null;
+    const voiceClosed = currentVoice
+      ? currentVoice.then((built) => built.dispose()).catch(() => undefined)
+      : Promise.resolve();
+    const currentEars = ears;
+    ears = null;
+    const earsClosed = currentEars
+      ? hearingTurn.then(() => currentEars.rest()).catch(() => undefined)
+      : Promise.resolve();
+    return { voiceClosed, earsClosed };
+  }
+
+  function buildRpcHandlers(): Record<string, DaemonRpcHandler> {
+    return {
+      "voice.status": () => voiceStatus(),
+      "voice.say": async (params, ctx) => {
+        const unknown = Object.keys(params).filter((key) => !VOICE_SAY_PARAMS.includes(key));
+        if (unknown.length > 0) {
+          throw new Error(
+            `voice.say takes "text", "voice" and "language" only (not ${unknown.map((key) => `"${key.slice(0, 40)}"`).join(", ")}).`,
+          );
+        }
+        const { text, voice: voiceName, language } = params;
+        if (typeof text !== "string") throw new Error('voice.say requires "text".');
+        if (voiceName !== undefined && typeof voiceName !== "string") {
+          throw new Error('voice.say: "voice" must be the name of one of her voices.');
+        }
+        if (language !== undefined && typeof language !== "string") {
+          throw new Error('voice.say: "language" must be a language code such as "en".');
+        }
+        if (voiceMuteState.voice) {
+          return {
+            muted: true,
+            text,
+            sampleRate: 24_000,
+            channels: 1,
+            width: 2,
+            bytes: 0,
+            durationMs: 0,
+            voice: voiceName ?? deps.config.value.voice.name,
+          };
+        }
+        const spoken = await speak({
+          text,
+          voice: voiceName,
+          language,
+          maxAudioBytes: VOICE_SAY_MAX_AUDIO_BYTES,
+        });
+        const pcm = floatToPcm16le(spoken.samples);
+        for (let from = 0; from < pcm.length; from += VOICE_SAY_PIECE_BYTES) {
+          ctx.emitEvent("voice.audio", {
+            pcm16le: pcm.subarray(from, from + VOICE_SAY_PIECE_BYTES).toString("base64"),
+          });
+        }
+        return {
+          sampleRate: spoken.sampleRate,
+          channels: 1,
+          width: 2,
+          bytes: pcm.length,
+          durationMs: Math.round((spoken.samples.length / spoken.sampleRate) * 1000),
+          voice: spoken.voice,
+        };
+      },
+      "voice.fastCommand": async (params, ctx) => {
+        const utterance = typeof params["utterance"] === "string" ? params["utterance"] : "";
+        if (!utterance.trim()) throw new Error('voice.fastCommand requires "utterance".');
+        const eosAtMs = typeof params["eosAtMs"] === "number" ? params["eosAtMs"] : undefined;
+        const result = await handleFastVoiceUtterance(utterance, {
+          eosAtMs,
+          source: "voice",
+          onAudioFrame: (frame) => {
+            ctx.emitEvent("voice.audio", {
+              earcon: frame.earcon,
+              sampleRate: frame.sampleRate,
+              channels: frame.channels,
+              pcm16le: frame.pcm16le.toString("base64"),
+            });
+          },
+        });
+        if (!result.matched) return { matched: false };
+        return {
+          matched: true,
+          ok: result.ok,
+          commandKind: result.commandKind,
+          reply: result.reply,
+          earcon: result.earcon,
+          telemetry: result.telemetry,
+        };
+      },
+    };
+  }
+
+  return {
+    open: () => {
+      voiceOpen = true;
+    },
+    interruptSpeaking,
+    beginClose,
+    getFastVoiceTelemetry: () => [...fastVoiceTelemetry],
+    getVoiceMuteState: () => ({ ...voiceMuteState }),
+    setVoiceMuteState,
+    speak,
+    voiceStatus,
+    speechVoices,
+    handleFastVoiceUtterance,
+    hearSpeech,
+    canHearSpeech,
+    buildRpcHandlers,
+  };
+}

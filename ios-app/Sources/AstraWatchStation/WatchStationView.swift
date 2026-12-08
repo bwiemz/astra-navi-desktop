@@ -1,5 +1,6 @@
 #if os(watchOS)
 import AstraStationCore
+import Combine
 import Foundation
 import SwiftUI
 #if canImport(WatchConnectivity)
@@ -11,15 +12,20 @@ import WidgetKit
 
 /// Observable state coordinator for the Apple Watch Station companion UI.
 ///
-/// Polls `GET /api/companion/state` over SHA-256 pinned TLS (`WatchApprovalClient`), triggers
-/// DND-aware WatchKit haptics (`WatchHapticEngine`), executes one-tap Approve/Deny with
-/// idempotency + offline outbox fallback, and drives Push-to-Talk (`WatchPTTController`).
+/// Polls `GET /api/companion/state` and `GET /api/handoff/pending` over SHA-256 pinned TLS
+/// (`WatchApprovalClient`), triggers DND-aware WatchKit haptics (`WatchHapticEngine` including
+/// `handoffReady`), executes one-tap Approve/Deny and Phase 2 Hybrid Recovery (`decide_recovery`,
+/// strictly enforcing `pcOnly` & `<= 2` attempts), and drives Push-to-Talk (`WatchPTTController`).
 @MainActor
 public final class WatchStationViewModel: ObservableObject {
     @Published public private(set) var state: CompanionState?
+    @Published public private(set) var pendingHandoff: PendingHandoffCard?
+    @Published public private(set) var claimedHandoffSummary: String?
+    @Published public private(set) var handoffBusy = false
     @Published public private(set) var isReachable = false
     @Published public private(set) var isRefreshing = false
     @Published public private(set) var busyApprovalIds: Set<String> = []
+    @Published public private(set) var busyRecoveryIds: Set<String> = []
     @Published public private(set) var pttBusy = false
     @Published public private(set) var lastTranscript: String?
     @Published public private(set) var lastReply: String?
@@ -37,6 +43,8 @@ public final class WatchStationViewModel: ObservableObject {
     private let credentialStore: StationCredentialStore
     private let outbox: OfflineOutboxQueue
     private var previousApprovalIds: Set<String> = []
+    private var previousRecoveryIds: Set<String> = []
+    private var previousHandoffId: String?
     private var previousMissionState: String?
     private var pollTask: Task<Void, Never>?
 
@@ -63,7 +71,17 @@ public final class WatchStationViewModel: ObservableObject {
 
     public var displayStatus: CompanionDisplayStatus {
         guard isReachable, let state else { return .offline }
+        if state.pendingApprovalsCount == 0
+            && state.pendingRecoveryCount == 0
+            && pendingHandoff != nil
+        {
+            return .handoffReady
+        }
         return state.displayStatus
+    }
+
+    public var pendingRecoveryProposals: [HybridRecoveryProposal] {
+        (state?.recoveryProposals ?? []).filter { $0.status == .pending }
     }
 
     public func startPolling(intervalSeconds: TimeInterval = 12) {
@@ -91,20 +109,30 @@ public final class WatchStationViewModel: ObservableObject {
             requireSession: false,
             using: credentialStore
         )
+        let handoffOutcome = await approvalClient.fetchPendingHandoff(using: credentialStore)
         queuedOutboxCount = await outbox.list().count
+
+        let nextHandoff: PendingHandoffCard?
+        if case let .ok(handoffResp) = handoffOutcome {
+            nextHandoff = handoffResp.pending
+        } else {
+            nextHandoff = nil
+        }
 
         switch outcome {
         case let .ok(newState):
             isReachable = true
-            await triggerTransitionHaptics(newState)
+            await triggerTransitionHaptics(newState, pendingHandoff: nextHandoff)
             state = newState
+            pendingHandoff = nextHandoff
             bannerMessage = nil
-            CompanionWidgetSnapshot(from: newState).save()
+            CompanionWidgetSnapshot(from: newState, pendingHandoff: nextHandoff).save()
             #if canImport(WidgetKit)
             WidgetCenter.shared.reloadAllTimelines()
             #endif
         case .unpaired:
             isReachable = false
+            pendingHandoff = nil
             bannerMessage = "Pair in Astra Station on iPhone first."
         case let .signInRequired(reason):
             isReachable = false
@@ -118,8 +146,60 @@ public final class WatchStationViewModel: ObservableObject {
         }
     }
 
-    /// One-tap Approve / Deny with immediate tactile click, idempotency, and offline fallback.
+    /// 1-tap *"Continue with Astra"* handoff claim (`POST /api/handoff { action: "claim" }`).
+    public func claimHandoff(_ card: PendingHandoffCard) async {
+        guard !handoffBusy else { return }
+        handoffBusy = true
+        defer { handoffBusy = false }
+
+        _ = await hapticEngine.trigger(
+            .acknowledged,
+            dndActive: state?.dndActive ?? false,
+            localQuietMode: localQuietMode,
+            userInitiated: true
+        )
+
+        let outcome = await approvalClient.claimHandoff(
+            ticketId: card.id,
+            endpoint: .mobile,
+            using: credentialStore
+        )
+        switch outcome {
+        case let .claimed(resp):
+            pendingHandoff = nil
+            let summaryText = resp.ticket.summary.isEmpty
+                ? (resp.ticket.missionTitle ?? resp.ticket.title ?? "Continued on Watch.")
+                : resp.ticket.summary
+            claimedHandoffSummary = summaryText
+            if let lastTurn = resp.thread.last {
+                lastReply = "\(lastTurn.from): \(lastTurn.text)"
+            }
+            bannerMessage = "Continued: \(resp.ticket.missionTitle ?? resp.ticket.title ?? "Astra")"
+            await refresh()
+        case let .alreadyClaimedOrExpired(reason):
+            pendingHandoff = nil
+            bannerMessage = reason
+        case let .blocked(_, message):
+            bannerMessage = message
+        case let .signInRequired(reason):
+            bannerMessage = reason
+        case let .ownerOnlyForbidden(reason):
+            bannerMessage = reason
+        case .unpaired:
+            bannerMessage = OfflineOutboxQueue.notPairedNotice
+        case let .refused(_, reason):
+            bannerMessage = reason
+        case let .unreachable(reason):
+            bannerMessage = reason
+        }
+    }
+
+    /// One-tap Approve / Deny with immediate tactile click, PC-only guard, idempotency, and offline fallback.
     public func decide(card: ApprovalCard, allow: Bool) async {
+        if card.effectivePcOnly {
+            bannerMessage = "Approve on PC only."
+            return
+        }
         guard !busyApprovalIds.contains(card.id) else { return }
         busyApprovalIds.insert(card.id)
         defer { busyApprovalIds.remove(card.id) }
@@ -150,9 +230,13 @@ public final class WatchStationViewModel: ObservableObject {
         case .inFlight:
             break
         case .queuedOffline:
-            bannerMessage = "Station unreachable — decision queued."
+            bannerMessage = "Station unreachable \u{2014} decision queued."
         case .invalidApprovalId:
             bannerMessage = "Invalid approval ID."
+        case let .pcOnlyApproval(reason):
+            bannerMessage = "Approve on PC only. \(reason)"
+        case .freshBiometricRequired:
+            bannerMessage = "Fresh biometric sign-in (<=5m) required on iPhone."
         case .unpaired:
             bannerMessage = OfflineOutboxQueue.notPairedNotice
         case let .signInRequired(reason):
@@ -160,6 +244,64 @@ public final class WatchStationViewModel: ObservableObject {
         case let .refused(_, reason):
             bannerMessage = reason
         case let .unreachable(reason):
+            bannerMessage = reason
+        }
+    }
+
+    /// Phase 2 Hybrid Recovery Approve / Deny (`POST /api/mission/inbox/act { action: "decide_recovery" }`).
+    /// Strictly refuses `pcOnly` proposals locally and surfaces `403 pc-only-approval` / `401 fresh-biometric`.
+    public func decideRecovery(proposal: HybridRecoveryProposal, allow: Bool) async {
+        if proposal.effectivePcOnly {
+            bannerMessage = "Approve on PC only."
+            return
+        }
+        guard proposal.isWithinAttemptCap else {
+            bannerMessage = "Recovery attempt limit (2/2) reached."
+            return
+        }
+        guard !busyRecoveryIds.contains(proposal.proposalId) else { return }
+        busyRecoveryIds.insert(proposal.proposalId)
+        defer { busyRecoveryIds.remove(proposal.proposalId) }
+
+        _ = await hapticEngine.trigger(
+            .acknowledged,
+            dndActive: state?.dndActive ?? false,
+            localQuietMode: localQuietMode,
+            userInitiated: true
+        )
+
+        let result = await approvalClient.decideRecovery(
+            proposal: proposal,
+            allow: allow,
+            using: credentialStore
+        )
+        switch result {
+        case let .success(actResp):
+            bannerMessage = allow
+                ? "Approved step \(proposal.stepNumber) retry."
+                : "Denied step \(proposal.stepNumber) retry."
+            if !actResp.message.isEmpty {
+                bannerMessage = actResp.message
+            }
+            await refresh()
+        case let .failure(.pcOnlyApproval(reason)):
+            bannerMessage = "Approve on PC only. \(reason)"
+        case .failure(.freshBiometricRequired):
+            bannerMessage = "Fresh biometric verification (<=5m) required on iPhone."
+        case let .failure(.maxAttemptsExceeded(_, maxAttempts)):
+            bannerMessage = "Recovery limit (\(maxAttempts)/\(maxAttempts)) reached."
+        case let .failure(.ownerOnlyForbidden(reason)):
+            bannerMessage = reason
+        case let .failure(.signInRequired(reason)):
+            bannerMessage = reason
+        case let .failure(.conflict(reason)):
+            bannerMessage = reason
+            await refresh()
+        case .failure(.unpaired):
+            bannerMessage = OfflineOutboxQueue.notPairedNotice
+        case let .failure(.refused(_, reason)):
+            bannerMessage = reason
+        case let .failure(.unreachable(reason)):
             bannerMessage = reason
         }
     }
@@ -231,7 +373,7 @@ public final class WatchStationViewModel: ObservableObject {
             lastReply = response.reply ?? "Astra heard you and is replying on desktop."
             bannerMessage = nil
         case .queuedOffline:
-            bannerMessage = "Offline — queued for when PC returns."
+            bannerMessage = "Offline \u{2014} queued for when PC returns."
         case .unpaired:
             bannerMessage = OfflineOutboxQueue.notPairedNotice
         case let .signInRequired(reason):
@@ -258,20 +400,42 @@ public final class WatchStationViewModel: ObservableObject {
         await refresh()
     }
 
-    private func triggerTransitionHaptics(_ next: CompanionState) async {
+    private func triggerTransitionHaptics(
+        _ next: CompanionState,
+        pendingHandoff nextHandoff: PendingHandoffCard?
+    ) async {
         let nextIds = Set(next.pendingApprovals.map(\.id))
         let hasNewApproval = !nextIds.subtracting(previousApprovalIds).isEmpty
+
+        let nextRecoveryIds = Set(
+            next.recoveryProposals
+                .filter { $0.status == .pending }
+                .map(\.proposalId)
+        )
+        let hasNewRecovery = !nextRecoveryIds.subtracting(previousRecoveryIds).isEmpty
+
+        let nextHandoffId = nextHandoff?.id
+        let hasNewHandoff = nextHandoffId != nil && nextHandoffId != previousHandoffId
+
         let missionCompleted =
             previousMissionState != nil
             && previousMissionState != "completed"
             && next.activeMission?.state == "completed"
 
         previousApprovalIds = nextIds
+        previousRecoveryIds = nextRecoveryIds
+        previousHandoffId = nextHandoffId
         previousMissionState = next.activeMission?.state
 
-        if hasNewApproval {
+        if hasNewApproval || hasNewRecovery {
             await hapticEngine.trigger(
                 .approvalWaiting,
+                dndActive: next.dndActive,
+                localQuietMode: localQuietMode
+            )
+        } else if hasNewHandoff {
+            await hapticEngine.trigger(
+                .handoffReady,
                 dndActive: next.dndActive,
                 localQuietMode: localQuietMode
             )
@@ -309,6 +473,8 @@ public struct WatchStationView: View {
                         .multilineTextAlignment(.center)
                 }
 
+                handoffSection
+                recoverySection
                 approvalsSection
                 pushToTalkSection
 
@@ -362,6 +528,127 @@ public struct WatchStationView: View {
     }
 
     @ViewBuilder
+    private var handoffSection: some View {
+        if let card = model.pendingHandoff {
+            VStack(alignment: .leading, spacing: 6) {
+                Label("Continue with Astra", systemImage: "arrow.forward.circle.fill")
+                    .font(.caption.bold())
+                    .foregroundStyle(.yellow)
+                Text(card.missionTitle ?? card.title)
+                    .font(.caption2)
+                    .lineLimit(2)
+                Button {
+                    Task { await model.claimHandoff(card) }
+                } label: {
+                    Label(
+                        model.handoffBusy ? "Claiming\u{2026}" : "Continue with Astra",
+                        systemImage: "play.fill"
+                    )
+                    .font(.caption2.bold())
+                    .frame(maxWidth: .infinity)
+                }
+                .tint(.cyan)
+                .buttonStyle(.borderedProminent)
+                .disabled(model.handoffBusy)
+            }
+            .padding(8)
+            .background(Color.cyan.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+        } else if let claimed = model.claimedHandoffSummary, !claimed.isEmpty {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Handoff active")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.cyan)
+                Text(claimed)
+                    .font(.caption2)
+                    .lineLimit(3)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(7)
+            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+        }
+    }
+
+    @ViewBuilder
+    private var recoverySection: some View {
+        let proposals = model.pendingRecoveryProposals
+        if !proposals.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Hybrid Recovery (\(proposals.count))")
+                    .font(.caption.bold())
+                    .foregroundStyle(.pink)
+                ForEach(proposals) { proposal in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(proposal.compactHeadline)
+                            .font(.caption.bold())
+                            .foregroundStyle(.yellow)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if !proposal.proposedStepTitle.isEmpty {
+                            Text(proposal.proposedStepTitle)
+                                .font(.caption2)
+                                .lineLimit(2)
+                        }
+                        if proposal.effectivePcOnly {
+                            Label("Approve on PC only", systemImage: "lock.fill")
+                                .font(.caption2.bold())
+                                .foregroundStyle(.orange)
+                        } else if !proposal.isWithinAttemptCap {
+                            Text("Max attempts (2/2) reached")
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                        } else {
+                            HStack(spacing: 6) {
+                                Button {
+                                    Task { await model.decideRecovery(proposal: proposal, allow: true) }
+                                } label: {
+                                    Label("Approve", systemImage: "checkmark")
+                                        .font(.caption2.bold())
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .tint(.green)
+                                .buttonStyle(.borderedProminent)
+                                .disabled(model.busyRecoveryIds.contains(proposal.proposalId))
+
+                                Button(role: .destructive) {
+                                    Task { await model.decideRecovery(proposal: proposal, allow: false) }
+                                } label: {
+                                    Label("Deny", systemImage: "xmark")
+                                        .font(.caption2.bold())
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(.bordered)
+                                .disabled(model.busyRecoveryIds.contains(proposal.proposalId))
+                            }
+                        }
+                    }
+                    .padding(8)
+                    .background(Color.pink.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+                }
+            }
+        } else if let summary = model.state?.pendingRecoverySummary {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(summary.compactHeadline)
+                    .font(.caption.bold())
+                    .foregroundStyle(.yellow)
+                Text(summary.proposedStepTitle.isEmpty ? summary.failedStepTitle : summary.proposedStepTitle)
+                    .font(.caption2)
+                    .lineLimit(2)
+                if summary.effectivePcOnly {
+                    Label("Approve on PC only", systemImage: "lock.fill")
+                        .font(.caption2.bold())
+                        .foregroundStyle(.orange)
+                } else {
+                    Text("Sign in on iPhone to approve or deny.")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(8)
+            .background(Color.pink.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+        }
+    }
+
+    @ViewBuilder
     private var approvalsSection: some View {
         let cards = model.state?.pendingApprovals ?? []
         if !cards.isEmpty {
@@ -378,27 +665,33 @@ public struct WatchStationView: View {
                             .font(.system(.caption2, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .lineLimit(2)
-                        HStack(spacing: 6) {
-                            Button {
-                                Task { await model.decide(card: card, allow: true) }
-                            } label: {
-                                Label("Approve", systemImage: "checkmark")
-                                    .font(.caption2.bold())
-                                    .frame(maxWidth: .infinity)
-                            }
-                            .tint(.green)
-                            .buttonStyle(.borderedProminent)
-                            .disabled(model.busyApprovalIds.contains(card.id))
+                        if card.effectivePcOnly {
+                            Label("Approve on PC only", systemImage: "lock.fill")
+                                .font(.caption2.bold())
+                                .foregroundStyle(.orange)
+                        } else {
+                            HStack(spacing: 6) {
+                                Button {
+                                    Task { await model.decide(card: card, allow: true) }
+                                } label: {
+                                    Label("Approve", systemImage: "checkmark")
+                                        .font(.caption2.bold())
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .tint(.green)
+                                .buttonStyle(.borderedProminent)
+                                .disabled(model.busyApprovalIds.contains(card.id))
 
-                            Button(role: .destructive) {
-                                Task { await model.decide(card: card, allow: false) }
-                            } label: {
-                                Label("Deny", systemImage: "xmark")
-                                    .font(.caption2.bold())
-                                    .frame(maxWidth: .infinity)
+                                Button(role: .destructive) {
+                                    Task { await model.decide(card: card, allow: false) }
+                                } label: {
+                                    Label("Deny", systemImage: "xmark")
+                                        .font(.caption2.bold())
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(.bordered)
+                                .disabled(model.busyApprovalIds.contains(card.id))
                             }
-                            .buttonStyle(.bordered)
-                            .disabled(model.busyApprovalIds.contains(card.id))
                         }
                     }
                     .padding(8)
@@ -406,7 +699,7 @@ public struct WatchStationView: View {
                 }
             }
         } else if (model.state?.pendingApprovalsCount ?? 0) > 0 {
-            Text("\(model.state?.pendingApprovalsCount ?? 0) approval waiting — sign in on iPhone to view.")
+            Text("\(model.state?.pendingApprovalsCount ?? 0) approval waiting \u{2014} sign in on iPhone to view.")
                 .font(.caption2)
                 .foregroundStyle(.yellow)
         }
@@ -418,17 +711,17 @@ public struct WatchStationView: View {
                 Task { await model.toggleVoicePushToTalk() }
             } label: {
                 Label(
-                    model.audio.isRecording ? "Stop & Send" : (model.pttBusy ? "Sending…" : "Push to Talk"),
+                    model.audio.isRecording ? "Stop & Send" : (model.pttBusy ? "Sending\u{2026}" : "Push to Talk"),
                     systemImage: model.audio.isRecording ? "stop.circle.fill" : "mic.fill"
                 )
                 .font(.caption.bold())
                 .frame(maxWidth: .infinity)
             }
-            .tint(model.audio.isRecording ? .red : .pink)
+            .tint(model.audio.isRecording ? Color.red : Color.pink)
             .buttonStyle(.borderedProminent)
             .disabled(model.pttBusy)
 
-            TextField("Dictate to Astra…", text: $model.quickPrompt)
+            TextField("Dictate to Astra\u{2026}", text: $model.quickPrompt)
                 .onSubmit {
                     Task { await model.sendTextPushToTalk() }
                 }

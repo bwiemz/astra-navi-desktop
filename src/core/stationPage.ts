@@ -48,7 +48,10 @@ export function stationPage(nonce: string): string {
     <p class="fan">Local-first AI companion</p>
   </div>
   <div class="state">
-    <p class="link" id="link" role="status">not paired</p>
+    <div class="link-row">
+      <p class="link" id="link" role="status">Not paired</p>
+      <button type="button" class="link-reconnect" id="reconnect" hidden>Reconnect</button>
+    </div>
     <p class="mood" id="mood" data-mood="neutral" hidden>calm</p>
   </div>
   <button type="button" class="menu" id="menu-open" aria-label="This device and the app" hidden>
@@ -117,11 +120,15 @@ export function stationPage(nonce: string): string {
         <button type="button" class="quiet" id="handoff-dismiss">Dismiss</button>
       </div>
     </div>
+    <p class="handoff-blocked-notice" id="handoff-banner-blocked" role="alert" hidden></p>
     <p class="note" id="handoff-banner-note" role="status"></p>
   </section>
   <section class="stepup-banner" id="stepup-banner" aria-live="assertive" aria-label="Fresh verification required" hidden>
-    <p class="stepup-title">Fresh verification required</p>
-    <p class="stepup-text" id="stepup-text">Verify with fingerprint/face or re-enter your password to complete this action.</p>
+    <div class="stepup-head">
+      <span class="pinned-badge stepup-badge" id="stepup-badge">&lt;= 5m Step-Up</span>
+      <p class="stepup-title">Fresh verification required</p>
+    </div>
+    <p class="stepup-text" id="stepup-text">Verify with fingerprint/face or re-enter your password (within 5 minutes) to automatically complete this action.</p>
     <div class="stepup-actions">
       <button type="button" id="stepup-biometric" hidden>Verify with fingerprint or face</button>
       <button type="button" class="quiet" id="stepup-sign-in">Sign in with password</button>
@@ -133,10 +140,12 @@ export function stationPage(nonce: string): string {
     <details id="handoff-details" open>
       <summary>
         <span class="pinned-badge handoff-badge">Mirrored Thread</span>
+        <span class="pinned-badge handoff-live-badge" id="handoff-live-badge" data-state="live">Live mirror</span>
         <span class="pinned-title" id="handoff-summary-title"></span>
         <span class="pinned-meta" id="handoff-summary-meta"></span>
       </summary>
       <div class="pinned-body">
+        <p class="handoff-blocked-notice" id="handoff-blocked-notice" role="alert" hidden></p>
         <p class="pinned-goal" id="handoff-summary-text" hidden></p>
         <ol class="pinned-thread handoff-thread" id="handoff-thread"></ol>
         <div class="pinned-actions">
@@ -170,6 +179,14 @@ export function stationPage(nonce: string): string {
         <button type="button" class="quiet pocket-btn" id="stage-collapse" aria-expanded="true">Hide</button>
       </div>
     </div>
+  </section>
+  <section class="mesh-card" id="mesh-card" data-transport="loopback" aria-label="Private Mesh connection status" hidden>
+    <div class="mesh-card-head">
+      <span class="pinned-badge mesh-transport-badge" id="mesh-transport" data-transport="loopback">Local LAN</span>
+      <span class="pinned-badge mesh-pin-badge" id="mesh-tls-pin" data-verified="no">TLS pin pending</span>
+    </div>
+    <p class="mesh-fp" id="mesh-fp"></p>
+    <p class="mesh-note" id="mesh-note"></p>
   </section>
   <section class="pinned inbox-card" id="mission-inbox" aria-label="Mission Inbox" hidden>
     <details id="inbox-details" open>
@@ -305,7 +322,7 @@ export function stationPage(nonce: string): string {
   </section>
   <div class="offline" id="offline" hidden>
     <p><span id="offline-words" role="status"></span> <span id="offline-count" aria-hidden="true"></span></p>
-    <button type="button" class="quiet" id="retry">Try now</button>
+    <button type="button" class="quiet" id="retry">Reconnect</button>
   </div>
   <p class="activity" id="activity" role="status"></p>
   <form class="composer" id="say-form">

@@ -51,6 +51,8 @@ public enum AstraMood: String, Codable, CaseIterable, Sendable {
 /// High-level companion status shown on iOS Home-Screen Widgets and Apple Watch Complications.
 public enum CompanionDisplayStatus: String, Codable, Equatable, Sendable {
     case approvalWaiting = "Approval waiting"
+    case recoveryWaiting = "Recovery waiting"
+    case handoffReady = "Continue with Astra"
     case missionRunning = "Mission running"
     case thinking = "Thinking"
     case ready = "Ready"
@@ -89,7 +91,7 @@ public struct CompanionActiveMission: Codable, Equatable, Sendable {
     }
 }
 
-/// Mission approval card matching `ApprovalCard` in desktop `src/core/missionApproval.ts`.
+/// Mission approval card matching `StationApprovalCard` in desktop `src/core/station.ts`.
 public struct ApprovalCard: Codable, Identifiable, Equatable, Sendable {
     public let id: String
     public let mission: String
@@ -101,6 +103,11 @@ public struct ApprovalCard: Codable, Identifiable, Equatable, Sendable {
     public let command: String
     public let reason: String
     public let askedAt: String
+    public let pcOnly: Bool?
+    public let sensitive: Bool?
+    public let missionResume: Bool?
+    public let kind: String?
+    public let category: String?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -113,6 +120,11 @@ public struct ApprovalCard: Codable, Identifiable, Equatable, Sendable {
         case command
         case reason
         case askedAt
+        case pcOnly
+        case sensitive
+        case missionResume
+        case kind
+        case category
     }
 
     public init(
@@ -125,7 +137,12 @@ public struct ApprovalCard: Codable, Identifiable, Equatable, Sendable {
         whereLocation: String,
         command: String,
         reason: String,
-        askedAt: String
+        askedAt: String,
+        pcOnly: Bool? = nil,
+        sensitive: Bool? = nil,
+        missionResume: Bool? = nil,
+        kind: String? = nil,
+        category: String? = nil
     ) {
         self.id = id
         self.mission = mission
@@ -137,6 +154,24 @@ public struct ApprovalCard: Codable, Identifiable, Equatable, Sendable {
         self.command = command
         self.reason = reason
         self.askedAt = askedAt
+        self.pcOnly = pcOnly
+        self.sensitive = sensitive
+        self.missionResume = missionResume
+        self.kind = kind
+        self.category = category
+    }
+
+    /// Fail-closed PC-only classification matching desktop `isPcOnlyApprovalCard`.
+    public var effectivePcOnly: Bool {
+        if pcOnly == true || sensitive == true || missionResume == true {
+            return true
+        }
+        return HybridRecoveryProposal.matchesPcOnlyText([
+            kind ?? "",
+            category ?? "",
+            reason,
+            title,
+        ])
     }
 
     /// Matches the Station's approval ID validator (`^[A-Za-z0-9_-]{16,40}$`).
@@ -297,6 +332,9 @@ public struct CompanionState: Codable, Equatable, Sendable {
     public let activeMission: CompanionActiveMission?
     public let pendingApprovalsCount: Int
     public let pendingApprovals: [ApprovalCard]
+    public let pendingRecoveryCount: Int
+    public let pendingRecoverySummary: HybridRecoverySummary?
+    public let recoveryProposals: [HybridRecoveryProposal]
     public let dndActive: Bool
     public let dndReasons: [String]
     public let gameActive: Bool
@@ -310,6 +348,31 @@ public struct CompanionState: Codable, Equatable, Sendable {
     public let welcomeBack: WelcomeBackSummary?
     public let timestamp: String
 
+    enum CodingKeys: String, CodingKey {
+        case mood
+        case expression
+        case posture
+        case status
+        case activeMission
+        case pendingApprovalsCount
+        case pendingApprovals
+        case pendingRecoveryCount
+        case pendingRecoverySummary
+        case recoveryProposals
+        case dndActive
+        case dndReasons
+        case gameActive
+        case gameName
+        case presence
+        case unreadNotifications
+        case queuedNotifications
+        case vrmAvailable
+        case vrmUrl
+        case authenticatedSession
+        case welcomeBack
+        case timestamp
+    }
+
     public init(
         mood: String = "neutral",
         expression: String = "neutral",
@@ -318,6 +381,9 @@ public struct CompanionState: Codable, Equatable, Sendable {
         activeMission: CompanionActiveMission? = nil,
         pendingApprovalsCount: Int = 0,
         pendingApprovals: [ApprovalCard] = [],
+        pendingRecoveryCount: Int = 0,
+        pendingRecoverySummary: HybridRecoverySummary? = nil,
+        recoveryProposals: [HybridRecoveryProposal] = [],
         dndActive: Bool = false,
         dndReasons: [String] = [],
         gameActive: Bool = false,
@@ -338,6 +404,9 @@ public struct CompanionState: Codable, Equatable, Sendable {
         self.activeMission = activeMission
         self.pendingApprovalsCount = pendingApprovalsCount
         self.pendingApprovals = pendingApprovals
+        self.pendingRecoveryCount = pendingRecoveryCount
+        self.pendingRecoverySummary = pendingRecoverySummary
+        self.recoveryProposals = recoveryProposals
         self.dndActive = dndActive
         self.dndReasons = dndReasons
         self.gameActive = gameActive
@@ -362,6 +431,12 @@ public struct CompanionState: Codable, Equatable, Sendable {
         pendingApprovals = try c.decodeIfPresent([ApprovalCard].self, forKey: .pendingApprovals) ?? []
         pendingApprovalsCount =
             try c.decodeIfPresent(Int.self, forKey: .pendingApprovalsCount) ?? pendingApprovals.count
+        recoveryProposals =
+            try c.decodeIfPresent([HybridRecoveryProposal].self, forKey: .recoveryProposals) ?? []
+        pendingRecoverySummary =
+            try c.decodeIfPresent(HybridRecoverySummary.self, forKey: .pendingRecoverySummary)
+        pendingRecoveryCount =
+            try c.decodeIfPresent(Int.self, forKey: .pendingRecoveryCount) ?? recoveryProposals.count
         dndActive = try c.decodeIfPresent(Bool.self, forKey: .dndActive) ?? false
         dndReasons = try c.decodeIfPresent([String].self, forKey: .dndReasons) ?? []
         gameActive = try c.decodeIfPresent(Bool.self, forKey: .gameActive) ?? false
@@ -386,6 +461,9 @@ public struct CompanionState: Codable, Equatable, Sendable {
     public var displayStatus: CompanionDisplayStatus {
         if pendingApprovalsCount > 0 || !pendingApprovals.isEmpty {
             return .approvalWaiting
+        }
+        if pendingRecoveryCount > 0 || !recoveryProposals.isEmpty {
+            return .recoveryWaiting
         }
         if let mission = activeMission,
            mission.state != "completed" && mission.state != "stopped" && mission.state != "failed"
@@ -492,6 +570,17 @@ public struct OfflineTurnsSyncResponse: Codable, Equatable, Sendable {
     public let issues: [OfflineSyncIssue]
     public let syncedTurnIds: [String]
 
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case accepted
+        case duplicates
+        case rejected
+        case memoriesSynced
+        case episodesSynced
+        case issues
+        case syncedTurnIds
+    }
+
     public init(
         ok: Bool,
         accepted: Int,
@@ -526,7 +615,8 @@ public struct OfflineTurnsSyncResponse: Codable, Equatable, Sendable {
 }
 
 /// Non-secret companion snapshot persisted in the shared App Group so WidgetKit and watchOS
-/// Complications can render Astra's latest mood & status without ever touching secrets.
+/// Complications can render Astra's latest mood, handoff, & hybrid recovery status without
+/// ever touching secrets or private thread prose.
 public struct CompanionWidgetSnapshot: Codable, Equatable, Sendable {
     public static let appGroupSuite = "group.app.astranavi.station"
     public static let storageKey = "astra_companion_widget_snapshot_v1"
@@ -537,12 +627,41 @@ public struct CompanionWidgetSnapshot: Codable, Equatable, Sendable {
     public let activeMissionDoneSteps: Int
     public let activeMissionTotalSteps: Int
     public let pendingApprovalsCount: Int
+    public let pendingRecoveryCount: Int
+    public let pendingRecoveryPcOnly: Bool
+    public let pendingRecoveryStepNumber: Int?
+    public let pendingRecoveryAttempt: Int?
+    public let pendingRecoveryMaxAttempts: Int
+    public let pendingHandoffTitle: String?
+    public let pendingHandoffTicketId: String?
     public let dndActive: Bool
     public let gameName: String?
     public let unreadNotifications: Int
     public let queuedNotifications: Int
     public let presenceState: PresenceState
     public let updatedAt: Date
+
+    enum CodingKeys: String, CodingKey {
+        case mood
+        case displayStatus
+        case activeMissionTitle
+        case activeMissionDoneSteps
+        case activeMissionTotalSteps
+        case pendingApprovalsCount
+        case pendingRecoveryCount
+        case pendingRecoveryPcOnly
+        case pendingRecoveryStepNumber
+        case pendingRecoveryAttempt
+        case pendingRecoveryMaxAttempts
+        case pendingHandoffTitle
+        case pendingHandoffTicketId
+        case dndActive
+        case gameName
+        case unreadNotifications
+        case queuedNotifications
+        case presenceState
+        case updatedAt
+    }
 
     public init(
         mood: AstraMood = .neutral,
@@ -551,6 +670,13 @@ public struct CompanionWidgetSnapshot: Codable, Equatable, Sendable {
         activeMissionDoneSteps: Int = 0,
         activeMissionTotalSteps: Int = 0,
         pendingApprovalsCount: Int = 0,
+        pendingRecoveryCount: Int = 0,
+        pendingRecoveryPcOnly: Bool = false,
+        pendingRecoveryStepNumber: Int? = nil,
+        pendingRecoveryAttempt: Int? = nil,
+        pendingRecoveryMaxAttempts: Int = HybridRecoveryProposal.hardMaxAttempts,
+        pendingHandoffTitle: String? = nil,
+        pendingHandoffTicketId: String? = nil,
         dndActive: Bool = false,
         gameName: String? = nil,
         unreadNotifications: Int = 0,
@@ -564,6 +690,13 @@ public struct CompanionWidgetSnapshot: Codable, Equatable, Sendable {
         self.activeMissionDoneSteps = activeMissionDoneSteps
         self.activeMissionTotalSteps = activeMissionTotalSteps
         self.pendingApprovalsCount = pendingApprovalsCount
+        self.pendingRecoveryCount = pendingRecoveryCount
+        self.pendingRecoveryPcOnly = pendingRecoveryPcOnly
+        self.pendingRecoveryStepNumber = pendingRecoveryStepNumber
+        self.pendingRecoveryAttempt = pendingRecoveryAttempt
+        self.pendingRecoveryMaxAttempts = max(1, min(pendingRecoveryMaxAttempts, HybridRecoveryProposal.hardMaxAttempts))
+        self.pendingHandoffTitle = pendingHandoffTitle
+        self.pendingHandoffTicketId = pendingHandoffTicketId
         self.dndActive = dndActive
         self.gameName = gameName
         self.unreadNotifications = unreadNotifications
@@ -572,19 +705,75 @@ public struct CompanionWidgetSnapshot: Codable, Equatable, Sendable {
         self.updatedAt = updatedAt
     }
 
-    public init(from state: CompanionState, updatedAt: Date = Date()) {
+    public init(
+        from state: CompanionState,
+        pendingHandoff: PendingHandoffCard? = nil,
+        updatedAt: Date = Date()
+    ) {
         self.mood = state.astraMood
-        self.displayStatus = state.displayStatus
+        if state.pendingApprovalsCount > 0 || !state.pendingApprovals.isEmpty {
+            self.displayStatus = .approvalWaiting
+        } else if state.pendingRecoveryCount > 0 || !state.recoveryProposals.isEmpty {
+            self.displayStatus = .recoveryWaiting
+        } else if pendingHandoff != nil {
+            self.displayStatus = .handoffReady
+        } else {
+            self.displayStatus = state.displayStatus
+        }
         self.activeMissionTitle = state.activeMission?.title
         self.activeMissionDoneSteps = state.activeMission?.doneSteps ?? 0
         self.activeMissionTotalSteps = state.activeMission?.totalSteps ?? 0
         self.pendingApprovalsCount = state.pendingApprovalsCount
+        self.pendingRecoveryCount = state.pendingRecoveryCount
+        if let summary = state.pendingRecoverySummary {
+            self.pendingRecoveryPcOnly = summary.effectivePcOnly
+            self.pendingRecoveryStepNumber = summary.stepNumber
+            self.pendingRecoveryAttempt = summary.recoveryAttempt
+            self.pendingRecoveryMaxAttempts = max(1, min(summary.maxAttempts, HybridRecoveryProposal.hardMaxAttempts))
+        } else if let firstProposal = state.recoveryProposals.first(where: { $0.status == .pending }) {
+            self.pendingRecoveryPcOnly = firstProposal.effectivePcOnly
+            self.pendingRecoveryStepNumber = firstProposal.stepNumber
+            self.pendingRecoveryAttempt = firstProposal.recoveryAttempt
+            self.pendingRecoveryMaxAttempts = firstProposal.boundedMaxAttempts
+        } else {
+            self.pendingRecoveryPcOnly = false
+            self.pendingRecoveryStepNumber = nil
+            self.pendingRecoveryAttempt = nil
+            self.pendingRecoveryMaxAttempts = HybridRecoveryProposal.hardMaxAttempts
+        }
+        self.pendingHandoffTitle = pendingHandoff?.missionTitle ?? pendingHandoff?.title
+        self.pendingHandoffTicketId = pendingHandoff?.id
         self.dndActive = state.dndActive
         self.gameName = state.gameActive ? state.gameName : nil
         self.unreadNotifications = state.unreadNotifications
         self.queuedNotifications = state.queuedNotifications
         self.presenceState = state.presence.state
         self.updatedAt = updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        mood = try c.decodeIfPresent(AstraMood.self, forKey: .mood) ?? .neutral
+        displayStatus = try c.decodeIfPresent(CompanionDisplayStatus.self, forKey: .displayStatus) ?? .offline
+        activeMissionTitle = try c.decodeIfPresent(String.self, forKey: .activeMissionTitle)
+        activeMissionDoneSteps = try c.decodeIfPresent(Int.self, forKey: .activeMissionDoneSteps) ?? 0
+        activeMissionTotalSteps = try c.decodeIfPresent(Int.self, forKey: .activeMissionTotalSteps) ?? 0
+        pendingApprovalsCount = try c.decodeIfPresent(Int.self, forKey: .pendingApprovalsCount) ?? 0
+        pendingRecoveryCount = try c.decodeIfPresent(Int.self, forKey: .pendingRecoveryCount) ?? 0
+        pendingRecoveryPcOnly = try c.decodeIfPresent(Bool.self, forKey: .pendingRecoveryPcOnly) ?? false
+        pendingRecoveryStepNumber = try c.decodeIfPresent(Int.self, forKey: .pendingRecoveryStepNumber)
+        pendingRecoveryAttempt = try c.decodeIfPresent(Int.self, forKey: .pendingRecoveryAttempt)
+        pendingRecoveryMaxAttempts =
+            try c.decodeIfPresent(Int.self, forKey: .pendingRecoveryMaxAttempts)
+            ?? HybridRecoveryProposal.hardMaxAttempts
+        pendingHandoffTitle = try c.decodeIfPresent(String.self, forKey: .pendingHandoffTitle)
+        pendingHandoffTicketId = try c.decodeIfPresent(String.self, forKey: .pendingHandoffTicketId)
+        dndActive = try c.decodeIfPresent(Bool.self, forKey: .dndActive) ?? false
+        gameName = try c.decodeIfPresent(String.self, forKey: .gameName)
+        unreadNotifications = try c.decodeIfPresent(Int.self, forKey: .unreadNotifications) ?? 0
+        queuedNotifications = try c.decodeIfPresent(Int.self, forKey: .queuedNotifications) ?? 0
+        presenceState = try c.decodeIfPresent(PresenceState.self, forKey: .presenceState) ?? .unknown
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
     }
 
     /// Reads the last non-secret widget snapshot from the given `UserDefaults` suite.

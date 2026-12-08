@@ -1,6 +1,8 @@
 #if os(iOS)
 import AstraStationCore
+#if canImport(LocalAuthentication)
 import LocalAuthentication
+#endif
 import SwiftUI
 #if canImport(WatchConnectivity)
 import WatchConnectivity
@@ -17,6 +19,7 @@ public struct AstraStationApp: App {
     // it is kept in the Keychain (`StationCredentialStore`), never here.
     @AppStorage("astra_station_url") private var stationUrlString = ""
     @AppStorage("astra_station_cert_sha256") private var stationCertSha256 = ""
+    @AppStorage("astra_station_mesh_kind") private var stationMeshKind = ""
     @State private var unlocked = false
     @State private var authError = ""
     /// Queued messages the station refused for good (dropped from the outbox), or why it
@@ -24,6 +27,24 @@ public struct AstraStationApp: App {
     @State private var outboxRefusals: String?
     @State private var activeSheet: CompanionSheet?
     @State private var liveMood: AstraMood = .neutral
+
+    // Phase 1-2 continuity, hybrid recovery, and Private Mesh deep-link confirmation state
+    @State private var pendingMeshConfirmation: PrivateMeshTarget?
+    @State private var meshLinkError: String?
+    @State private var pendingHandoff: PendingHandoffCard?
+    @State private var claimedHandoffTicket: HandoffTicket?
+    @State private var handoffPinnedMission: HandoffPinnedMission?
+    @State private var mirroredTurns: [MirroredThreadTurn] = []
+    @State private var handoffLoading = false
+    @State private var handoffNotice: String?
+    @State private var handoffPrivacyBlocked = false
+
+    @State private var recoveryProposals: [HybridRecoveryProposal] = []
+    @State private var recoveryLoading = false
+    @State private var busyRecoveryIds: Set<String> = []
+    @State private var recoveryNotes: [String: String] = [:]
+    @State private var recoveryBanner: String?
+
     private let outbox = OfflineOutboxQueue.shared
     private let companionClient = WatchApprovalClient()
 
@@ -31,12 +52,18 @@ public struct AstraStationApp: App {
         case arDesk
         case ancsGuide
         case presenceSettings
+        case privateMeshSetup
+        case handoffThread
+        case hybridRecovery
 
         var id: Int {
             switch self {
             case .arDesk: return 1
             case .ancsGuide: return 2
             case .presenceSettings: return 3
+            case .privateMeshSetup: return 4
+            case .handoffThread: return 5
+            case .hybridRecovery: return 6
             }
         }
     }
@@ -49,12 +76,17 @@ public struct AstraStationApp: App {
         #endif
     }
 
+    private var hasExistingPairing: Bool {
+        !stationUrlString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !stationCertSha256.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     public var body: some Scene {
         WindowGroup {
             Group {
                 if let url = URL(string: stationUrlString), !stationCertSha256.isEmpty {
                     if unlocked {
-                        ZStack(alignment: .topTrailing) {
+                        ZStack(alignment: .top) {
                             // What is queued goes out when the page's user has signed in: the
                             // outbox sends under that session, and has none before.
                             StationWebView(
@@ -65,9 +97,24 @@ public struct AstraStationApp: App {
                             )
                             .ignoresSafeArea(.container, edges: .bottom)
 
-                            companionToolsMenu
+                            VStack(spacing: 8) {
+                                HStack {
+                                    Spacer()
+                                    companionToolsMenu
+                                }
                                 .padding(.top, 8)
                                 .padding(.trailing, 10)
+
+                                if let card = pendingHandoff {
+                                    HandoffBannerView(
+                                        card: card,
+                                        isClaiming: handoffLoading,
+                                        onClaim: { claimHandoff(card) },
+                                        onDismiss: { pendingHandoff = nil }
+                                    )
+                                    .padding(.horizontal, 12)
+                                }
+                            }
                         }
                     } else {
                         unlockView
@@ -83,6 +130,7 @@ public struct AstraStationApp: App {
                 let pinHex = stationCertSha256
                 Task {
                     await StationCredentialStore.shared.setStation(address: address, pinHex: pinHex)
+                    await refreshContinuitySignals()
                 }
                 if presence.enabled {
                     presence.start()
@@ -100,6 +148,40 @@ public struct AstraStationApp: App {
                     ANCSCompanionView { activeSheet = nil }
                 case .presenceSettings:
                     presenceSheet
+                case .privateMeshSetup:
+                    PrivateMeshSetupView(
+                        existingAddress: stationUrlString,
+                        existingPinHex: stationCertSha256,
+                        onConfirmTarget: { target in
+                            applyConfirmedMeshTarget(target)
+                            activeSheet = nil
+                        },
+                        onClose: { activeSheet = nil }
+                    )
+                case .handoffThread:
+                    HandoffThreadSheetView(
+                        pendingCard: pendingHandoff,
+                        claimedTicket: claimedHandoffTicket,
+                        pinnedMission: handoffPinnedMission,
+                        turns: mirroredTurns,
+                        isLoading: handoffLoading,
+                        noticeMessage: handoffNotice,
+                        isPrivacyBlocked: handoffPrivacyBlocked,
+                        onClaimPending: { card in claimHandoff(card) },
+                        onRefreshThread: { refreshHandoffThread() },
+                        onClose: { activeSheet = nil }
+                    )
+                case .hybridRecovery:
+                    HybridRecoverySheetView(
+                        proposals: recoveryProposals,
+                        isLoading: recoveryLoading,
+                        busyProposalIds: busyRecoveryIds,
+                        statusNotes: recoveryNotes,
+                        bannerMessage: recoveryBanner,
+                        onRefresh: { refreshRecoveryProposals() },
+                        onDecide: { proposal, allow in decideRecovery(proposal: proposal, allow: allow) },
+                        onClose: { activeSheet = nil }
+                    )
                 }
             }
             .alert(
@@ -113,11 +195,73 @@ public struct AstraStationApp: App {
             } message: {
                 Text(outboxRefusals ?? "")
             }
+            .alert(
+                "Private Mesh Link Rejected",
+                isPresented: Binding(
+                    get: { meshLinkError != nil },
+                    set: { shown in if !shown { meshLinkError = nil } }
+                )
+            ) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(meshLinkError ?? "")
+            }
+            .alert(
+                hasExistingPairing ? "Replace Paired Station?" : "Confirm Private Mesh Pairing",
+                isPresented: Binding(
+                    get: { pendingMeshConfirmation != nil },
+                    set: { shown in if !shown { pendingMeshConfirmation = nil } }
+                ),
+                presenting: pendingMeshConfirmation
+            ) { target in
+                Button("Cancel", role: .cancel) {
+                    pendingMeshConfirmation = nil
+                }
+                Button(hasExistingPairing ? "Replace & Pin" : "Confirm & Pin") {
+                    let confirmed = target
+                    pendingMeshConfirmation = nil
+                    applyConfirmedMeshTarget(confirmed)
+                }
+            } message: { target in
+                let overwriteWarning = hasExistingPairing
+                    ? "\n\nThis replaces your current paired Station (\(stationUrlString)) and requires signing in again."
+                    : ""
+                Text(
+                    "Endpoint: \(target.normalizedAddr)\nMesh: \(target.mesh.displayName)\nTLS Pin: \(target.truncatedFingerprint)\(overwriteWarning)"
+                )
+            }
         }
     }
 
+    @MainActor
     private var companionToolsMenu: some View {
         Menu {
+            Button {
+                activeSheet = .handoffThread
+                refreshHandoffThread()
+            } label: {
+                Label(
+                    pendingHandoff != nil ? "Continue with Astra (Ready)" : "Continue with Astra",
+                    systemImage: "iphone.and.arrow.forward"
+                )
+            }
+            Button {
+                activeSheet = .hybridRecovery
+                refreshRecoveryProposals()
+            } label: {
+                Label(
+                    recoveryProposals.isEmpty
+                        ? "Hybrid Recovery"
+                        : "Hybrid Recovery (\(recoveryProposals.count))",
+                    systemImage: "arrow.triangle.2.circlepath.circle"
+                )
+            }
+            Button {
+                activeSheet = .privateMeshSetup
+            } label: {
+                Label("Private Mesh (Tailscale / WireGuard)", systemImage: "lock.shield")
+            }
+            Divider()
             Button {
                 activeSheet = .arDesk
             } label: {
@@ -160,12 +304,12 @@ public struct AstraStationApp: App {
 
                 Section("Home Router Privacy Hash") {
                     if let hash = presence.homeBssidHash {
-                        LabeledContent("BSSID SHA-256", value: "\(hash.prefix(12))…")
+                        LabeledContent("BSSID SHA-256", value: "\(hash.prefix(12))\u{2026}")
                     }
                     Button("Pin Current Wi-Fi as Home") {
                         Task { await presence.registerCurrentWifiAsHome() }
                     }
-                    Text("Only a SHA-256 hash of your router BSSID is stored or sent—never your Wi-Fi name or raw MAC address.")
+                    Text("Only a SHA-256 hash of your router BSSID is stored or sent\u{2014}never your Wi-Fi name or raw MAC address.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -217,7 +361,7 @@ public struct AstraStationApp: App {
             Form {
                 Section("Discovered on Home Wi-Fi (_astranavi._tcp)") {
                     if discovery.stations.isEmpty {
-                        Text("Searching local network…")
+                        Text("Searching local network\u{2026}")
                             .foregroundColor(.secondary)
                     } else {
                         ForEach(discovery.stations) { station in
@@ -236,7 +380,12 @@ public struct AstraStationApp: App {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled(true)
                 }
-                Section("Companion Setup") {
+                Section("Private Mesh & Companion Setup") {
+                    Button {
+                        activeSheet = .privateMeshSetup
+                    } label: {
+                        Label("Private Mesh (Tailscale / WireGuard)", systemImage: "lock.shield")
+                    }
                     Button {
                         activeSheet = .ancsGuide
                     } label: {
@@ -248,15 +397,16 @@ public struct AstraStationApp: App {
         }
     }
 
-    /// Sends queued outbox items + offline turns, refreshes the App Group widget snapshot, and
-    /// relays updated session context to a paired Apple Watch.
+    /// Sends queued outbox items + offline turns, refreshes continuity/recovery/widget snapshots,
+    /// and relays updated session context to a paired Apple Watch.
+    @MainActor
     private func sendQueued() {
         syncNonSecretPairingToAppGroup()
         let address = stationUrlString
         let pinHex = stationCertSha256
         let queue = outbox
         let client = companionClient
-        Task {
+        Task { @MainActor in
             let store = StationCredentialStore.shared
             await store.setStation(address: address, pinHex: pinHex)
 
@@ -264,15 +414,30 @@ public struct AstraStationApp: App {
             _ = await client.flushOfflineTurns(from: queue, using: store)
             let flushed = await queue.flush(using: store)
             if let notice = flushed.notice {
-                await MainActor.run { outboxRefusals = notice }
+                outboxRefusals = notice
+            }
+
+            let pendingCard: PendingHandoffCard?
+            if case let .ok(resp) = await client.fetchPendingHandoff(using: store) {
+                pendingCard = resp.pending
+            } else {
+                pendingCard = nil
             }
 
             if case let .ok(state) = await client.fetchCompanionState(requireSession: false, using: store) {
-                CompanionWidgetSnapshot(from: state).save()
-                await MainActor.run { liveMood = state.astraMood }
+                CompanionWidgetSnapshot(from: state, pendingHandoff: pendingCard).save()
+                liveMood = state.astraMood
+                pendingHandoff = pendingCard
+                if !state.recoveryProposals.isEmpty {
+                    recoveryProposals = state.recoveryProposals.filter { $0.status == .pending }
+                }
                 #if canImport(WidgetKit)
                 WidgetCenter.shared.reloadAllTimelines()
                 #endif
+            }
+
+            if case let .success(inboxResp) = await client.fetchMissionInbox(using: store) {
+                recoveryProposals = inboxResp.inbox.pendingRecoveryProposals
             }
 
             #if canImport(WatchConnectivity)
@@ -285,6 +450,207 @@ public struct AstraStationApp: App {
                 )
             }
             #endif
+        }
+    }
+
+    @MainActor
+    private func refreshContinuitySignals() async {
+        let client = companionClient
+        let store = StationCredentialStore.shared
+        if case let .ok(resp) = await client.fetchPendingHandoff(using: store) {
+            pendingHandoff = resp.pending
+        }
+    }
+
+    @MainActor
+    private func claimHandoff(_ card: PendingHandoffCard) {
+        guard !handoffLoading else { return }
+        handoffLoading = true
+        handoffNotice = nil
+        handoffPrivacyBlocked = false
+        let client = companionClient
+        Task { @MainActor in
+            let outcome = await client.claimHandoff(
+                ticketId: card.id,
+                endpoint: .mobile,
+                using: StationCredentialStore.shared
+            )
+            handoffLoading = false
+            switch outcome {
+            case let .claimed(resp):
+                pendingHandoff = nil
+                claimedHandoffTicket = resp.ticket
+                handoffPinnedMission = resp.pinnedMission
+                mirroredTurns = resp.thread
+                handoffPrivacyBlocked = false
+                handoffNotice = nil
+                activeSheet = .handoffThread
+            case let .alreadyClaimedOrExpired(reason):
+                pendingHandoff = nil
+                handoffNotice = reason
+                activeSheet = .handoffThread
+            case let .blocked(_, message):
+                handoffPrivacyBlocked = true
+                handoffNotice = message
+                activeSheet = .handoffThread
+            case let .signInRequired(reason):
+                handoffNotice = reason
+                activeSheet = .handoffThread
+            case let .ownerOnlyForbidden(reason):
+                handoffNotice = reason
+            case .unpaired:
+                handoffNotice = OfflineOutboxQueue.notPairedNotice
+            case let .refused(_, reason):
+                handoffNotice = reason
+            case let .unreachable(reason):
+                handoffNotice = reason
+            }
+        }
+    }
+
+    @MainActor
+    private func refreshHandoffThread() {
+        guard !handoffLoading else { return }
+        handoffLoading = true
+        handoffNotice = nil
+        let client = companionClient
+        Task { @MainActor in
+            let outcome = await client.fetchHandoffThread(using: StationCredentialStore.shared)
+            handoffLoading = false
+            switch outcome {
+            case let .ok(resp):
+                mirroredTurns = resp.turns
+                handoffPinnedMission = resp.pinnedMission
+                pendingHandoff = resp.pendingHandoff
+                handoffPrivacyBlocked = false
+                handoffNotice = nil
+            case let .blocked(_, message):
+                handoffPrivacyBlocked = true
+                handoffNotice = message
+            case let .signInRequired(reason):
+                handoffNotice = reason
+            case let .ownerOnlyForbidden(reason):
+                handoffNotice = reason
+            case .unpaired:
+                handoffNotice = OfflineOutboxQueue.notPairedNotice
+            case let .refused(_, reason):
+                handoffNotice = reason
+            case let .unreachable(reason):
+                handoffNotice = reason
+            }
+        }
+    }
+
+    @MainActor
+    private func refreshRecoveryProposals() {
+        guard !recoveryLoading else { return }
+        recoveryLoading = true
+        recoveryBanner = nil
+        let client = companionClient
+        Task { @MainActor in
+            let result = await client.fetchMissionInbox(using: StationCredentialStore.shared)
+            recoveryLoading = false
+            switch result {
+            case let .success(resp):
+                recoveryProposals = resp.inbox.pendingRecoveryProposals
+                recoveryBanner = nil
+            case let .failure(.ownerOnlyForbidden(reason)):
+                recoveryProposals = []
+                recoveryBanner = reason
+            case let .failure(.signInRequired(reason)):
+                recoveryBanner = reason
+            case .failure(.unpaired):
+                recoveryBanner = OfflineOutboxQueue.notPairedNotice
+            case let .failure(.refused(_, reason)):
+                recoveryBanner = reason
+            case let .failure(.unreachable(reason)):
+                recoveryBanner = reason
+            case let .failure(err):
+                recoveryBanner = String(describing: err)
+            }
+        }
+    }
+
+    @MainActor
+    private func decideRecovery(proposal: HybridRecoveryProposal, allow: Bool) {
+        if proposal.effectivePcOnly {
+            recoveryNotes[proposal.proposalId] = "Approve on PC only."
+            return
+        }
+        guard !busyRecoveryIds.contains(proposal.proposalId) else { return }
+        busyRecoveryIds.insert(proposal.proposalId)
+        recoveryNotes[proposal.proposalId] = nil
+
+        let client = companionClient
+        let stepUp = BiometricStepUpManager.shared
+        Task { @MainActor in
+            let store = StationCredentialStore.shared
+            var result = await client.decideRecovery(proposal: proposal, allow: allow, using: store)
+
+            if case .failure(.freshBiometricRequired) = result {
+                let refreshed = await stepUp.performStepUpRefresh(
+                    reason: "Verify with Face ID or Touch ID to approve revised step \(proposal.stepNumber).",
+                    using: store
+                )
+                switch refreshed {
+                case .refreshed:
+                    result = await client.decideRecovery(proposal: proposal, allow: allow, using: store)
+                case let .revokedUnlockKey(reason):
+                    busyRecoveryIds.remove(proposal.proposalId)
+                    recoveryNotes[proposal.proposalId] = reason
+                    return
+                case .missingUnlockKey:
+                    busyRecoveryIds.remove(proposal.proposalId)
+                    recoveryNotes[proposal.proposalId] = "Fresh verification required. Sign in again in Station."
+                    return
+                case let .rateLimited(reason), let .refused(_, reason), let .unreachable(reason):
+                    busyRecoveryIds.remove(proposal.proposalId)
+                    recoveryNotes[proposal.proposalId] = reason
+                    return
+                case .unpaired:
+                    busyRecoveryIds.remove(proposal.proposalId)
+                    recoveryNotes[proposal.proposalId] = OfflineOutboxQueue.notPairedNotice
+                    return
+                }
+            }
+
+            busyRecoveryIds.remove(proposal.proposalId)
+            switch result {
+            case let .success(actResp):
+                recoveryProposals = actResp.snapshot.pendingRecoveryProposals
+                recoveryNotes[proposal.proposalId] = actResp.message
+            case let .failure(.pcOnlyApproval(reason)):
+                recoveryNotes[proposal.proposalId] = "Approve on PC only. \(reason)"
+            case .failure(.freshBiometricRequired):
+                recoveryNotes[proposal.proposalId] = "Fresh biometric verification (within 5 minutes) is required."
+            case let .failure(.maxAttemptsExceeded(_, maxAttempts)):
+                recoveryNotes[proposal.proposalId] = "Recovery attempt limit (\(maxAttempts)/\(maxAttempts)) reached."
+            case let .failure(.ownerOnlyForbidden(reason)):
+                recoveryNotes[proposal.proposalId] = reason
+            case let .failure(.signInRequired(reason)):
+                recoveryNotes[proposal.proposalId] = reason
+            case let .failure(.conflict(reason)):
+                recoveryNotes[proposal.proposalId] = reason
+                refreshRecoveryProposals()
+            case let .failure(.refused(_, reason)):
+                recoveryNotes[proposal.proposalId] = reason
+            case let .failure(.unreachable(reason)):
+                recoveryNotes[proposal.proposalId] = reason
+            case .failure(.unpaired):
+                recoveryNotes[proposal.proposalId] = OfflineOutboxQueue.notPairedNotice
+            }
+        }
+    }
+
+    private func applyConfirmedMeshTarget(_ target: PrivateMeshTarget) {
+        stationUrlString = target.normalizedAddr
+        stationCertSha256 = target.certFingerprintSha256.lowercased()
+        stationMeshKind = target.mesh.rawValue
+        syncNonSecretPairingToAppGroup()
+        let address = stationUrlString
+        let pinHex = stationCertSha256
+        Task {
+            await StationCredentialStore.shared.setStation(address: address, pinHex: pinHex)
         }
     }
 
@@ -309,8 +675,23 @@ public struct AstraStationApp: App {
         }
     }
 
+    @MainActor
     private func handleDeepLink(_ url: URL) {
-        guard url.scheme?.lowercased() == "astrastation" else { return }
+        let scheme = url.scheme?.lowercased() ?? ""
+        if scheme == "astranavi" {
+            // Strictly validate `astranavi://pair-mesh?...` fail-closed and ALWAYS prompt confirmation.
+            switch PrivateMeshValidator.parsePairMeshDeepLink(url) {
+            case let .success(target):
+                meshLinkError = nil
+                pendingMeshConfirmation = target
+            case let .failure(err):
+                pendingMeshConfirmation = nil
+                meshLinkError = err.reason
+            }
+            return
+        }
+
+        guard scheme == "astrastation" else { return }
         switch url.host?.lowercased() {
         case "ar":
             activeSheet = .arDesk
@@ -318,12 +699,21 @@ public struct AstraStationApp: App {
             activeSheet = .ancsGuide
         case "presence":
             activeSheet = .presenceSettings
+        case "mesh":
+            activeSheet = .privateMeshSetup
+        case "handoff":
+            activeSheet = .handoffThread
+            refreshHandoffThread()
+        case "recovery":
+            activeSheet = .hybridRecovery
+            refreshRecoveryProposals()
         default:
             break
         }
     }
 
     private func authenticateDevice() {
+        #if canImport(LocalAuthentication)
         let context = LAContext()
         var error: NSError?
         guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else {
@@ -340,6 +730,9 @@ public struct AstraStationApp: App {
                 }
             }
         }
+        #else
+        unlocked = true
+        #endif
     }
 }
 

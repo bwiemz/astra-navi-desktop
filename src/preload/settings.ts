@@ -106,6 +106,28 @@ import type {
   WindowsAgentPlatformStatus,
   WebcamPresenceStatus,
 } from "../shared/ipc.ts";
+import type {
+  AcousticClassifierStatusView,
+  BrowserAgencyConfigView,
+  BrowserAgencySavePatch,
+  CascadeConfigureInput,
+  CascadeStatusView,
+  CloudCostAuditSummaryView,
+  CloudProfileCardBridgeReply,
+  CloudProfileCardSetInput,
+  ContextPulseBridgeSnapshot,
+  GuidedCoachStatusView,
+  ManagedLlamaConfigureInput,
+  ManagedLlamaStatusBridgeView,
+  PassiveEpisodeTimelineItem,
+  TurnXrayDiagnosticsSnapshot,
+} from "../shared/phase3SettingsIpc.ts";
+import type {
+  VmcAvatarFrame,
+  VmcBridgeConfigPatch,
+  VmcBridgeSendResult,
+  VmcBridgeStatusView,
+} from "../shared/vmcBridgeIpc.ts";
 
 const bridge: SettingsBridge = {
   load: () => ipcRenderer.invoke("settings:load") as Promise<SettingsView>,
@@ -661,6 +683,94 @@ const bridge: SettingsBridge = {
         "mcp-directory:approve-and-install",
         req,
       ) as Promise<McpDirectoryApproveAndInstallResponse>,
+  },
+  cloudProfileCard: {
+    get: () =>
+      ipcRenderer.invoke("settings:cloud-profile-card-get") as Promise<CloudProfileCardBridgeReply>,
+    set: (input: CloudProfileCardSetInput) =>
+      ipcRenderer.invoke(
+        "settings:cloud-profile-card-set",
+        input,
+      ) as Promise<CloudProfileCardBridgeReply>,
+    clear: () =>
+      ipcRenderer.invoke(
+        "settings:cloud-profile-card-clear",
+      ) as Promise<CloudProfileCardBridgeReply>,
+  },
+  runDoctorFix: () => ipcRenderer.invoke("settings:doctor-fix") as Promise<DoctorReport>,
+  getCostAuditSummary: () =>
+    ipcRenderer.invoke("settings:cost-audit-summary") as Promise<CloudCostAuditSummaryView | null>,
+  cascade: {
+    getStatus: () =>
+      ipcRenderer.invoke("settings:cascade-status") as Promise<CascadeStatusView | null>,
+    configure: (input: CascadeConfigureInput) =>
+      ipcRenderer.invoke("settings:cascade-configure", input) as Promise<CascadeStatusView | null>,
+  },
+  managedLlamaServer: {
+    getStatus: () =>
+      ipcRenderer.invoke(
+        "settings:managed-llama-status",
+      ) as Promise<ManagedLlamaStatusBridgeView | null>,
+    configure: (input: ManagedLlamaConfigureInput) =>
+      ipcRenderer.invoke(
+        "settings:managed-llama-configure",
+        input,
+      ) as Promise<ManagedLlamaStatusBridgeView | null>,
+  },
+  browserAgency: {
+    getConfig: () =>
+      ipcRenderer.invoke("settings:browser-agency-get") as Promise<BrowserAgencyConfigView | null>,
+    saveConfig: (patch: BrowserAgencySavePatch) =>
+      ipcRenderer.invoke(
+        "settings:browser-agency-save",
+        patch,
+      ) as Promise<BrowserAgencyConfigView | null>,
+  },
+  contextPulse: {
+    getStatus: () =>
+      ipcRenderer.invoke(
+        "settings:context-pulse-status",
+      ) as Promise<ContextPulseBridgeSnapshot | null>,
+    setEnabled: (enabled: boolean) =>
+      ipcRenderer.invoke("settings:context-pulse-set-enabled", {
+        enabled,
+      }) as Promise<ContextPulseBridgeSnapshot | null>,
+  },
+  guidedCoach: {
+    getStatus: () =>
+      ipcRenderer.invoke("settings:guided-coach-status") as Promise<GuidedCoachStatusView | null>,
+    stop: () => ipcRenderer.invoke("settings:guided-coach-stop") as Promise<{ stopped: boolean }>,
+  },
+  acousticClassifier: {
+    getStatus: () =>
+      ipcRenderer.invoke(
+        "settings:acoustic-classifier-status",
+      ) as Promise<AcousticClassifierStatusView | null>,
+    setEnabled: (enabled: boolean) =>
+      ipcRenderer.invoke("settings:acoustic-classifier-set-enabled", {
+        enabled,
+      }) as Promise<AcousticClassifierStatusView | null>,
+  },
+  listPassiveEpisodes: (options?: { limit?: number }) =>
+    ipcRenderer.invoke("settings:episodic-list", options ?? {}) as Promise<
+      PassiveEpisodeTimelineItem[]
+    >,
+  getTurnXrayDiagnostics: () =>
+    ipcRenderer.invoke(
+      "settings:turn-xray-diagnostics",
+    ) as Promise<TurnXrayDiagnosticsSnapshot | null>,
+  vmcBridge: {
+    status: () => ipcRenderer.invoke("vmc-bridge:status") as Promise<VmcBridgeStatusView>,
+    configure: (patch: VmcBridgeConfigPatch) =>
+      ipcRenderer.invoke("vmc-bridge:configure", patch) as Promise<VmcBridgeStatusView>,
+    setEnabled: (enabled: boolean) =>
+      ipcRenderer.invoke("vmc-bridge:set-enabled", { enabled }) as Promise<VmcBridgeStatusView>,
+    sendFrame: (frame: VmcAvatarFrame) =>
+      ipcRenderer.invoke("vmc-bridge:send-frame", frame) as Promise<VmcBridgeSendResult>,
+    setHandsOff: (active: boolean) =>
+      ipcRenderer.invoke("vmc-bridge:set-hands-off", { active }) as Promise<VmcBridgeStatusView>,
+    connectVts: () => ipcRenderer.invoke("vmc-bridge:connect-vts") as Promise<VmcBridgeStatusView>,
+    disconnect: () => ipcRenderer.invoke("vmc-bridge:disconnect") as Promise<VmcBridgeStatusView>,
   },
 };
 

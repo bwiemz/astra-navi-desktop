@@ -16,7 +16,7 @@ import {
   WINDOW_ARRANGE_PRESETS,
   type ClipboardQuickAction,
   type WindowArrangePreset,
-} from "./desktopTools.ts";
+} from "./desktopActions.ts";
 import { isDocument, readDocument } from "./documents.ts";
 import {
   analyzeCommandSnapshotTargets,

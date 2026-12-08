@@ -6,6 +6,7 @@ import WatchKit
 /// Station alert categories mapped to watchOS haptic patterns.
 public enum StationAlertKind: String, Codable, CaseIterable, Sendable {
     case approvalWaiting = "approval_waiting"
+    case handoffReady = "handoff_ready"
     case missionComplete = "mission_complete"
     case urgent = "urgent"
     case acknowledged = "acknowledged"
@@ -72,6 +73,11 @@ public struct WatchHapticEngine: Sendable {
             return [
                 HapticStep(cue: .notification, delayMs: 0),
                 HapticStep(cue: .directionUp, delayMs: 180),
+            ]
+        case .handoffReady:
+            return [
+                HapticStep(cue: .directionUp, delayMs: 0),
+                HapticStep(cue: .click, delayMs: 140),
             ]
         case .missionComplete:
             return [

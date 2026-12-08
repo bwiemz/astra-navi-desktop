@@ -114,6 +114,8 @@ interface StreamCall {
   send(message: Record<string, unknown>): void;
   /** Sends several in one piece, as they arrive when the station wrote them close together. */
   sendTogether(messages: Record<string, unknown>[]): void;
+  /** Ends the stream with EOF (`done: true`). */
+  end(): void;
   bodyCancelled: boolean;
   readerCancelled: boolean;
 }
@@ -154,6 +156,7 @@ interface Page {
   byId(id: string): FakeElement;
   fireOnDocument(type: string): void;
   streams: StreamCall[];
+  moodStreams: StreamCall[];
   /** When true, every request fails as it does with the PC switched off. */
   down: boolean;
   /** Every request but those for the stream, in order. */
@@ -209,6 +212,7 @@ function openPage(options: {
   app?: FakeApp;
   account?: Reply["data"];
   injected?: Injected;
+  enableMoodStream?: boolean;
 }): Page {
   const html = stationPage("abc");
   const script = /<script nonce="[^"]*">([\s\S]*?)<\/script>/.exec(html)?.[1] ?? "";
@@ -231,6 +235,7 @@ function openPage(options: {
       for (const listener of documentListeners.get(type) ?? []) listener({});
     },
     streams: [],
+    moodStreams: [],
     down: false,
     asked: [],
     streamRefusal: null,
@@ -309,7 +314,9 @@ function openPage(options: {
       ok: reply.status >= 200 && reply.status < 300,
       json: () => Promise.resolve(reply.data),
     });
-    if (path !== "/events") {
+    const isSsePath =
+      path === "/events" || (options.enableMoodStream === true && path === "/api/mood/stream");
+    if (!isSsePath) {
       const made: Asked = {
         method: asked.method ?? "GET",
         path,
@@ -362,8 +369,12 @@ function openPage(options: {
         const text = messages.map((message) => `data: ${JSON.stringify(message)}\n\n`).join("");
         waiting.shift()?.({ done: false, value: new TextEncoder().encode(text) });
       },
+      end: () => {
+        waiting.shift()?.({ done: true });
+      },
     };
-    page.streams.push(call);
+    if (path === "/api/mood/stream") page.moodStreams.push(call);
+    else page.streams.push(call);
     return new Promise((resolve) => {
       answer = resolve;
     });
@@ -2815,5 +2826,301 @@ describe("Pocket Astra live 2D avatar and AR Desk Mode", () => {
       allow: true,
     });
     expect(page.byId("inbox-recovery-box").hidden).toBe(true);
+  });
+});
+
+describe("Phase 3 PWA Companion Parity: SSE reconnect badge, catch-up refresh, mesh card, handoff privacy & step-up indicator", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  const sent = (page: Page, path: string): Asked[] =>
+    page.asked.filter((asked) => asked.path === path);
+
+  it("drives Live / Reconnecting… / Offline badge across /events + /api/mood/stream, uses bounded backoff, supports manual Reconnect, and catches up all 4 endpoints", async () => {
+    const page = openPage({ paired: true, enableMoodStream: true });
+    let stateCalls = 0;
+    page.answers["GET /api/companion/state"] = () => {
+      stateCalls += 1;
+      return {
+        status: 200,
+        data: {
+          mood: stateCalls >= 2 ? "excited" : "happy",
+          expression: stateCalls >= 2 ? "excited" : "happy",
+          posture: "perk",
+          dndActive: false,
+          dndReasons: [],
+          gameActive: false,
+          gameName: null,
+          presence: { state: "home", source: "wifi", deviceName: "Pixel 9", updatedAt: null },
+          unreadNotifications: 0,
+          queuedNotifications: 0,
+          vrmAvailable: false,
+          meshStatus: {
+            transport: "tailscale",
+            transportLabel: "Pinned Tailscale Mesh",
+            pinnedFingerprintDisplay: "A1B2C3D4E5F6…5C6D7E8F90A1",
+            fingerprintLength: 64,
+            tlsPinVerified: true,
+            deviceCertPinned: false,
+            privateMeshActive: true,
+            zeroRawSubnetTrust: true,
+          },
+        },
+      };
+    };
+    page.answers["GET /api/handoff/pending"] = () => ({
+      status: 200,
+      data: {
+        ok: true,
+        pending: {
+          id: "handoff_catchup_001",
+          title: "Continue with Astra",
+          missionTitle: "Phase 3 Polish",
+          expiresAt: Date.now() + 240_000,
+        },
+        tickets: [],
+      },
+    });
+    page.answers["GET /api/mission/inbox"] = () => ({
+      status: 200,
+      data: {
+        ok: true,
+        inbox: {
+          version: 1,
+          lastActionableTaskId: "task-p3-1",
+          activeObjective: {
+            taskId: "task-p3-1",
+            title: "Verify mesh reconnect",
+            summary: "Catch-up synced",
+            status: "running",
+            progress: "Step 1/2",
+            updatedAt: "2026-12-08T00:00:00Z",
+          },
+          verifiedOutcomes: [],
+          nextDecision: null,
+          recoveryProposals: [],
+          items: [],
+          updatedAt: "2026-12-08T00:00:00Z",
+        },
+      },
+    });
+    page.answers["GET /api/handoff/thread"] = () => ({
+      status: 200,
+      data: {
+        ok: true,
+        turns: [
+          {
+            id: "mirror-1",
+            role: "assistant",
+            source: "desktop",
+            from: "Astra",
+            text: "Ready on Tailscale mesh.",
+            at: "2026-12-08T00:00:00Z",
+          },
+        ],
+        pinnedMission: null,
+        pendingHandoff: null,
+      },
+    });
+
+    await settle();
+    await page.signIn();
+    expect(page.byId("link").textContent).toBe("Reconnecting…");
+    expect(page.byId("reconnect").hidden).toBe(false);
+
+    // Open both /events and /api/mood/stream -> Live badge + Private Mesh card rendered!
+    page.streams[0]?.open();
+    await settle();
+    expect(page.moodStreams).toHaveLength(1);
+    page.moodStreams[0]?.open();
+    await settle();
+
+    expect(page.byId("link").textContent).toBe("Live");
+    expect(page.byId("link").dataset["state"]).toBe("on");
+    expect(page.byId("reconnect").hidden).toBe(true);
+    expect(page.byId("mesh-card").hidden).toBe(false);
+    expect(page.byId("mesh-transport").textContent).toBe("Pinned Tailscale Mesh");
+    expect(page.byId("mesh-tls-pin").textContent).toBe("TLS pin verified");
+    expect(page.byId("mesh-fp").textContent).toContain("A1B2C3D4E5F6…5C6D7E8F90A1");
+    expect(page.byId("handoff-banner").hidden).toBe(false);
+    expect(page.byId("handoff-live-badge").textContent).toBe("Live mirror");
+    expect(page.byId("inbox-title").textContent).toBe("Verify mesh reconnect");
+    expect(page.byId("handoff-thread").textContent).toContain("Ready on Tailscale mesh.");
+
+    // Drop /events -> Reconnecting… on first drop, then Offline on consecutive drop
+    page.down = true;
+    page.streams[0]?.end();
+    await settle();
+    expect(page.byId("link").textContent).toBe("Reconnecting…");
+    expect(page.byId("reconnect").hidden).toBe(false);
+
+    // Advance past first backoff + jitter (<= 1.25s) -> fails while down -> transitions to Offline!
+    await vi.advanceTimersByTimeAsync(1500);
+    await settle();
+    expect(page.byId("link").textContent).toBe("Offline");
+    expect(page.byId("link").dataset["state"]).toBe("lost");
+    expect(page.byId("reconnect").hidden).toBe(false);
+
+    // Bring server back and click manual Reconnect button (#reconnect)
+    const beforeStateCount = sent(page, "/api/companion/state").length;
+    const beforePendingCount = sent(page, "/api/handoff/pending").length;
+    const beforeInboxCount = sent(page, "/api/mission/inbox").length;
+    const beforeThreadCount = sent(page, "/api/handoff/thread").length;
+
+    page.down = false;
+    page.byId("reconnect").click();
+    await settle();
+    expect(page.byId("link").textContent).toBe("Reconnecting…");
+    page.streams[page.streams.length - 1]?.open();
+    await settle();
+    page.moodStreams[page.moodStreams.length - 1]?.open();
+    await settle();
+
+    expect(page.byId("link").textContent).toBe("Live");
+    expect(page.byId("reconnect").hidden).toBe(true);
+    expect(sent(page, "/api/companion/state").length).toBeGreaterThan(beforeStateCount);
+    expect(sent(page, "/api/handoff/pending").length).toBeGreaterThan(beforePendingCount);
+    expect(sent(page, "/api/mission/inbox").length).toBeGreaterThan(beforeInboxCount);
+    expect(sent(page, "/api/handoff/thread").length).toBeGreaterThan(beforeThreadCount);
+    expect(page.byId("pocket-stage").dataset["mood"]).toBe("excited");
+
+    // Dropping /api/mood/stream alone transitions badge to Reconnecting… and recovers cleanly
+    const beforeMoodCatchUp = sent(page, "/api/companion/state").length;
+    page.moodStreams[page.moodStreams.length - 1]?.end();
+    await settle();
+    expect(page.byId("link").textContent).toBe("Reconnecting…");
+    await vi.advanceTimersByTimeAsync(1500);
+    await settle();
+    page.moodStreams[page.moodStreams.length - 1]?.open();
+    await settle();
+    expect(page.byId("link").textContent).toBe("Live");
+    expect(sent(page, "/api/companion/state").length).toBeGreaterThan(beforeMoodCatchUp);
+
+    // Sign out clears mesh card and hides private state
+    page.byId("menu-open").click();
+    page.byId("sign-out").click();
+    await settle();
+    expect(page.byId("mesh-card").hidden).toBe(true);
+    expect(page.byId("mesh-fp").textContent).toBe("");
+  });
+
+  it("shows explicit local-only-or-tainted-session notices on handoff block and updates <= 5m biometric step-up indicator on recovery cards", async () => {
+    const page = openPage({ paired: true });
+    page.answers["POST /api/handoff"] = () => ({
+      status: 403,
+      data: { ok: false, blocked: true, reason: "local-only-or-tainted-session" },
+    });
+    page.answers["GET /api/handoff/thread"] = () => ({
+      status: 403,
+      data: { ok: false, blocked: true, reason: "local-only-or-tainted-session" },
+    });
+
+    let recoveryCalls = 0;
+    page.answers["POST /api/mission/inbox/act"] = () => {
+      recoveryCalls += 1;
+      if (recoveryCalls === 1) {
+        return {
+          status: 401,
+          data: { ok: false, need: "fresh-biometric", maxAgeMs: 300_000, error: "Fresh verification required." },
+        };
+      }
+      return { status: 200, data: { ok: true, message: "Approved revised step." } };
+    };
+
+    await settle();
+    await page.signIn();
+    const stream = page.streams[0];
+    if (!stream) throw new Error("expected stream");
+    stream.open();
+    await settle();
+    stream.sendTogether([
+      { type: "hello", device: "Pixel 9", app: true },
+      {
+        type: "handoff-ready",
+        ticket: {
+          id: "handoff_tainted_01",
+          title: "Continue with Astra",
+          missionTitle: "Private Audit",
+          expiresAt: Date.now() + 300_000,
+        },
+      },
+      {
+        type: "mission-inbox",
+        inbox: {
+          version: 1,
+          lastActionableTaskId: "task-rec-5m",
+          activeObjective: {
+            taskId: "task-rec-5m",
+            title: "Build check",
+            summary: "Step 1 failed",
+            status: "waiting_decision",
+            progress: "Step 1/2",
+            updatedAt: "2026-12-08T00:00:00Z",
+          },
+          verifiedOutcomes: [],
+          nextDecision: null,
+          recoveryProposals: [
+            {
+              proposalId: "rec_stepup_01",
+              missionId: "m-rec-5m",
+              taskId: "task-rec-5m",
+              stepNumber: 1,
+              totalSteps: 2,
+              failedStepTitle: "Lint",
+              failureReason: "Cache stale",
+              proposedStepTitle: "Clear cache and re-run lint",
+              proposedToolName: "run_command",
+              proposedCommandPreview: "npm run lint",
+              recoveryAttempt: 1,
+              maxAttempts: 2,
+              sensitive: false,
+              pcOnly: false,
+              status: "pending",
+              createdAt: "2026-12-08T00:00:00Z",
+            },
+          ],
+          items: [],
+          updatedAt: "2026-12-08T00:00:00Z",
+        },
+      },
+    ]);
+    await settle();
+
+    // Claiming tainted handoff displays explicit local-only-or-tainted-session banner notice
+    page.byId("handoff-claim").click();
+    await settle();
+    expect(page.byId("handoff-banner-blocked").hidden).toBe(false);
+    expect(page.byId("handoff-banner-blocked").textContent).toContain("local-only-or-tainted-session");
+    expect(page.byId("handoff-live-badge").dataset["state"]).toBe("blocked");
+
+    // Refreshing mirrored thread displays explicit local-only-or-tainted-session panel notice
+    page.byId("handoff-refresh").click();
+    await settle();
+    expect(page.byId("handoff-blocked-notice").hidden).toBe(false);
+    expect(page.byId("handoff-blocked-notice").textContent).toContain("local-only-or-tainted-session");
+
+    // Recovery card shows <= 5m step-up badge and switches to required when 401 fresh-biometric arrives
+    const recBox = page.byId("inbox-recovery-box");
+    const recCard = recBox.children.find((c) => c.tagName === "ARTICLE");
+    const stepUpPill = recCard?.children.find((c) => c.className === "inbox-recovery-stepup");
+    expect(stepUpPill?.textContent).toContain("<= 5m");
+    expect(stepUpPill?.dataset["fresh"]).toBe("yes");
+
+    const recActions = recCard?.children.find((c) => c.className === "inbox-recovery-actions");
+    recActions?.children[0]?.click();
+    await settle();
+    expect(recoveryCalls).toBe(1);
+    expect(page.byId("stepup-banner").hidden).toBe(false);
+    const updatedCard = recBox.children.find((c) => c.tagName === "ARTICLE");
+    const updatedPill = updatedCard?.children.find((c) => c.className === "inbox-recovery-stepup");
+    expect(updatedPill?.dataset["fresh"]).toBe("no");
+
+    const bridge = (page.window as Record<string, unknown>)["AstraStationBridge"] as {
+      onBiometricStepUpKey(key: string): void;
+    };
+    bridge.onBiometricStepUpKey(KEY);
+    await settle();
+    expect(recoveryCalls).toBe(2);
+    expect(page.byId("stepup-banner").hidden).toBe(true);
   });
 });

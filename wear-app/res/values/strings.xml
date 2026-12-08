@@ -15,4 +15,14 @@
     <string name="btn_continue_phone">Continue on Phone</string>
     <string name="status_pc_only">Approve on PC only</string>
     <string name="recovery_card_header">Step %1$d failed — Revised step (%2$d/%3$d)</string>
+    <string name="btn_ambient_on">Ambient</string>
+    <string name="btn_ambient_off">Wake</string>
+    <string name="glance_handoff_ready">Handoff ready</string>
+    <string name="glance_pc_only">PC-only</string>
+    <string name="glance_pending_one">1 pending</string>
+    <string name="glance_pending_many">%1$d pending</string>
+    <string name="tile_action_continue">Continue</string>
+    <string name="tile_label_recovery">Astra Recovery</string>
+    <string name="tile_label_approval">Astra Approval</string>
+    <string name="tile_label_handoff">Continue</string>
 </resources>

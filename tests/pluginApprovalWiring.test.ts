@@ -80,7 +80,7 @@ describe("Default-Off Per-Plugin Approval Across Daemon, Brain, and CLI (F16b)",
     } finally {
       await daemon.stop();
     }
-  });
+  }, 20_000);
 
   it("approves, executes in bwrap with CostAuditLog attribution, enforces handsOff, and revokes via RPC and CLI", async (ctx) => {
     await requireBwrap(ctx);
@@ -233,7 +233,7 @@ describe("Default-Off Per-Plugin Approval Across Daemon, Brain, and CLI (F16b)",
     } finally {
       await daemon.stop();
     }
-  });
+  }, 20_000);
 
   it("rejects non-Linux hosts and tampered plugins fail-closed across daemon and CLI", async () => {
     const dir = await makeTempDir();

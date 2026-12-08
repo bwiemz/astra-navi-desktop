@@ -207,6 +207,20 @@ public final class PresenceMonitorService extends JobService {
                     .remove(CompanionStateStore.KEY_PRESENCE_PENDING_STATE)
                     .remove(CompanionStateStore.KEY_PRESENCE_PENDING_SINCE)
                     .apply();
+            if ("home".equals(obs.state) && OfflineTurnQueue.pendingCount(context) > 0) {
+                OfflineSyncManager.SyncOutcome syncOutcome =
+                        OfflineSyncManager.syncNowBlocking(context);
+                CompanionStateStore.refreshOfflineCache(context);
+                if (syncOutcome.ok && syncOutcome.syncedCount > 0) {
+                    prefs.edit()
+                            .putBoolean(CompanionStateStore.KEY_ONLINE, true)
+                            .putLong(
+                                    CompanionStateStore.KEY_UPDATED_AT, System.currentTimeMillis())
+                            .apply();
+                    AstraStatusWidgetProvider.refreshAll(context);
+                    VoiceWidgetProvider.refreshAll(context);
+                }
+            }
             return;
         }
 
@@ -281,6 +295,19 @@ public final class PresenceMonitorService extends JobService {
                         .putBoolean(CompanionStateStore.KEY_ONLINE, true)
                         .putLong(CompanionStateStore.KEY_UPDATED_AT, System.currentTimeMillis())
                         .apply();
+                if (OfflineTurnQueue.pendingCount(context) > 0) {
+                    OfflineSyncManager.SyncOutcome syncOutcome =
+                            OfflineSyncManager.syncNowBlocking(context);
+                    Log.i(
+                            TAG,
+                            "Presence reconnect offline sync ok="
+                                    + syncOutcome.ok
+                                    + " synced="
+                                    + syncOutcome.syncedCount
+                                    + " remaining="
+                                    + syncOutcome.remainingCount);
+                }
+                CompanionStateStore.refreshOfflineCache(context);
                 AstraStatusWidgetProvider.refreshAll(context);
                 VoiceWidgetProvider.refreshAll(context);
                 Log.i(
