@@ -12,7 +12,8 @@ import {
   type McpSchemaFieldChange,
   type McpToolSchemaDiff,
 } from "./mcpLockfile.ts";
-import { isPrivateIpv4, type PolicyContext, type Verdict } from "./permissions.ts";
+import { isPrivateIpv4 } from "./netAddress.ts";
+import type { PolicyContext, Verdict } from "./permissions.ts";
 import { ToolSequenceGuard } from "./riskRules.ts";
 import { isPrivateLanHost } from "./workerMesh.ts";
 

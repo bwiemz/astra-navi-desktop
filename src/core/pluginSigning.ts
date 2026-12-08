@@ -5,6 +5,11 @@ import { basename, join, resolve } from "node:path";
 import { probeBwrapAvailable } from "./microSandbox.ts";
 import type { PolicyContext } from "./permissions.ts";
 import {
+  BUNDLED_PLUGIN_RELEASE_PUBLIC_KEY_PEM as BUNDLED_PLUGIN_RELEASE_PUBLIC_KEY_PEM_META,
+  DEFAULT_TRUSTED_PLUGIN_KEYS_PEM as DEFAULT_TRUSTED_PLUGIN_KEYS_PEM_META,
+  FIRST_PARTY_RELEASE_KEY_ID as FIRST_PARTY_RELEASE_KEY_ID_META,
+} from "./pluginWasmMeta.ts";
+import {
   PluginManifestSchema,
   verifyPluginBundle,
   verifyPluginSignature,
@@ -26,20 +31,9 @@ import {
   type WasmtimeProbeStatus,
 } from "../shared/wasmPluginSandbox.ts";
 
-/**
- * Embedded Ed25519 release verification public key for bundled Astra Navi plugins (`F16b`).
- * The corresponding private signing key is never stored in the repository.
- */
-export const BUNDLED_PLUGIN_RELEASE_PUBLIC_KEY_PEM = `-----BEGIN PUBLIC KEY-----
-MCowBQYDK2VwAyEAT1LLa1xav/AtloWxreovzAjzikQdbL2s2aw7ZLTWTz0=
------END PUBLIC KEY-----
-`;
-
-export const FIRST_PARTY_RELEASE_KEY_ID = "astra-first-party-release" as const;
-
-export const DEFAULT_TRUSTED_PLUGIN_KEYS_PEM: readonly string[] = [
-  BUNDLED_PLUGIN_RELEASE_PUBLIC_KEY_PEM,
-];
+export const BUNDLED_PLUGIN_RELEASE_PUBLIC_KEY_PEM = BUNDLED_PLUGIN_RELEASE_PUBLIC_KEY_PEM_META;
+export const FIRST_PARTY_RELEASE_KEY_ID = FIRST_PARTY_RELEASE_KEY_ID_META;
+export const DEFAULT_TRUSTED_PLUGIN_KEYS_PEM = DEFAULT_TRUSTED_PLUGIN_KEYS_PEM_META;
 
 const MAX_PUBLIC_KEY_PEM_CHARS = 4096;
 const ED25519_SPKI_DER_BYTES = 44;
