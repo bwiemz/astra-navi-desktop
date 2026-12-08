@@ -1,6 +1,6 @@
 # Astra Navi Desktop — Distribution, Store Compliance & Focus Playbook
 
-This playbook translates roadmap items **8, 9, and 10** plus the **Qwen3.5 MTP GGUF** runtime audit into concrete release checklists for shipping Astra Navi Desktop cleanly across **Steam**, **Microsoft Store (MSIX)**, **GitHub / itch.io**, and **Linux**.
+This playbook translates roadmap items **8, 9, and 10**, **Phase 4 (`P4-6b`) Signed Shipping & Auto-Update**, and the **Qwen3.5 MTP GGUF** runtime audit into concrete release checklists for shipping Astra Navi Desktop cleanly across **Windows (Azure Artifact Signing & MSIX)**, **macOS (Developer ID + Notarization)**, **Steam**, **GitHub / itch.io**, and **Linux**.
 
 ---
 
@@ -33,7 +33,42 @@ This playbook translates roadmap items **8, 9, and 10** plus the **Qwen3.5 MTP G
 ### Policy 11.16 (Live Generative AI) Checklist
 - [x] **In-app AI output reporting (`src/core/aiReport.ts`, `#live-report-output`, `#ai-report-dialog`):** Users can report inaccurate, harmful/unsafe, out-of-character, or injection-related AI replies directly from the companion balloon. Reports scrub secrets (`withoutSecrets`), save locally under `exports/ai-reports/` in her folder in the user's Documents, and offer an explicit opt-in GitHub Issue link with zero automatic telemetry.
 - [x] **Clear off-machine inference disclosure:** `#remote-inference-badge` visibly indicates whenever an effective route leaves this computer (via `ModelRouter` cloud providers `Anthropic`/`OpenAI`/`Gemini`, `routing.bindings`, single-turn `--model`/`modelOverride`, or an OpenAI-compatible LAN/external endpoint).
-- [ ] **MSIX Packaging & Signing:** Microsoft Store signs submitted MSIX packages using Microsoft's own certificate at no annual cost (removing the SmartScreen blocker for individual developers who cannot use Azure Trusted Signing's 3-year organization requirement). Keep direct GitHub/itch.io NSIS builds signed with an individual IV code-signing certificate (e.g., Certum SimplySign or SSL.com IV + eSigner) once provisioned.
+- [ ] **Windows Code Signing (2026 Azure Artifact Signing + MSIX):**
+  - **Azure Artifact Signing (2026 Public Trust for Individual Developers):** Individual developers in the **United States and Canada** are now eligible for **Azure Artifact Signing Individual Public Trust** at **$9.99/month** (no 3-year organization requirement, no hardware USB token). Every signed binary receives an immediate publicly trusted short-lived (72-hour) certificate paired with an RFC 3161 timestamp (`http://timestamp.acs.microsoft.com`), passing **Windows Smart App Control** and SmartScreen cleanly.
+  - **Inner NSIS Uninstaller & Unpacked Binaries (`electron-builder.yml`):** `win.azureSignOptions` (env-gated via `AZURE_CODE_SIGNING_ENDPOINT`, `AZURE_CODE_SIGNING_ACCOUNT`, `AZURE_CODE_SIGNING_CERT_PROFILE`, `AZURE_CODE_SIGNING_PUBLISHER`) and `win.verifyUpdateCodeSignature: true` ensure `electron-builder` signs both unpacked executables AND the inner NSIS uninstaller in addition to the outer installer and NativeAOT `win-hands.exe` (`win-x64` + `win-arm64` matrix legs in `.github/workflows/release.yml`).
+  - **Microsoft Store (MSIX):** Microsoft Store also signs submitted MSIX packages using Microsoft's own store certificate at no extra per-release signing fee; in-app updates auto-disable automatically whenever `detectManagedDistributionChannel()` detects `msix`.
+
+---
+
+## 2b. macOS Signed & Notarized Release Pipeline (`package-macos`)
+
+- **Canonical Bundle ID & Hardened Runtime (`electron-builder.yml`):**
+  - Unified `appId: app.astranavi.Desktop` across macOS, Linux Flatpak, and native messaging manifests.
+  - `mac.hardenedRuntime: true`, `mac.entitlements: build/entitlements.mac.plist`, `mac.entitlementsInherit: build/entitlements.mac.plist`, and `mac.notarize: true`.
+  - **TCC `Info.plist` Usage Descriptions (`mac.extendInfo`):** Declares `NSAudioCaptureUsageDescription`, `NSMicrophoneUsageDescription`, `NSCameraUsageDescription`, and `NSAppleEventsUsageDescription` so macOS Privacy & Security prompts show clear local-first explanations.
+  - **Clean Resource Packaging:** Excludes `hands/darwin-hands-native/{Sources,Tests,.build}/**` from `extraResources` so only the compiled & signed `darwin-hands` binary ships inside `.app/Contents/Resources/hands/darwin-hands-native/bin/darwin-hands`.
+- **Separate Architecture Artifacts (`macos-15` Matrix):**
+  - `.github/workflows/release.yml` (`package-macos`) builds separate Apple Silicon (`arm64`) and Intel (`x64`) `.dmg` and `.zip` artifacts on `macos-15` via `node scripts/package-release.ts --platform mac --arch <arm64|x64> --checksums`, avoiding bloated universal binaries while keeping native Swift `darwin-hands` builds lean.
+  - **Signing & Notarization Guardrails:** Restricted to trusted release refs (`refs/heads/main`, `refs/tags/v*`). When `MAC_CSC_LINK`, `MAC_CSC_KEY_PASSWORD`, and App Store Connect API (`APPLE_API_KEY_B64`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER`) or Apple ID notarization secrets are configured, `package-macos` signs `darwin-hands`, signs & notarizes `.app`/`.dmg`/`.zip`, and verifies `codesign --verify --deep --strict` + `xcrun stapler validate`. When secrets are absent (and `require_macos_signing` is false), it cleanly falls back to an unsigned draft build matching Windows.
+
+---
+
+## 2c. Unified `SignedRuntimeManifest`, Dual-Verified Auto-Updater & Verified `wasmtime` Provisioning
+
+- **Unified `SignedRuntimeManifest` (`src/core/signedRuntimeManifest.ts` + `src/core/updateCheck.ts`):**
+  - Single Ed25519-signed JSON manifest (domain-separated with `astra-navi signed runtime manifest v1\n`) covering desktop app updates (`kind: "app"`), opt-in `wasmtime` runtime archives (`kind: "wasmtime"`), `llama-server` GPU runtime plugins (`kind: "llama-server"`), and companion protocol metadata (`minCompanionProtocolVersion`).
+  - **Strict Freshness & TUF Anti-Rollback Floor:** Enforces `expiresAt - issuedAt <= 30 days` and persists a monotonic `sequenceNumber` + `minInstalledVersion` sealed inside **`update-floor.enc`** via `EncryptedStore` / `SealedDocument` (registered in `profileBackup.ts` and `tests/helpers/zpDataDir.ts`; zero plaintext files in `dataDir`). Even validly signed older manifests are rejected fail-closed.
+  - **Graceful Companion Degradation:** `negotiateCompanionProtocol()` degrades older paired phones (`protocolVersion < minCompanionProtocolVersion`) cleanly into compatibility mode instead of hard-locking users out while away from home.
+  - **Pinned HTTPS Origins & Pre-Spawn Re-Hash:** Rejects cross-origin redirects off pinned HTTPS origins, verifies downloaded bytes with constant-time `timingSafeEqual` SHA-256, stages atomically via `openNoFollow` + `writeFileDurably`, and re-hashes via `verifyPinnedBinaryBeforeSpawn()` before execution.
+  - **Managed Channel Auto-Disable:** `detectManagedDistributionChannel()` automatically disables in-app updates on `flatpak`, `msix`, `steam`, `itch`, `homebrew`, `deb`, `rpm`, and `aur`.
+- **Dual-Verified Auto-Updater (`src/main/autoUpdater.ts`):**
+  - Requires BOTH Ed25519 `SignedRuntimeManifest` verification AND OS native signature verification (Authenticode + RFC 3161 timestamp + pinned `publisherName` on Windows; `codesign --verify --deep --strict` on macOS; Ed25519 + SHA-256 on Linux).
+  - **`UpdateInhibitor` Deferral:** `acquireInhibitor("voice-session" | "call-hushing" | "game-mode" | "mission-active")` strictly defers restarts while active — never interrupting live calls, voice turns, games, or missions.
+  - **Crash-Rollback Guard:** `BootCrashTracker` offers rollback automatically after 2 unclean boots within 15 seconds.
+- **Explicit-Consent `wasmtime` Provisioning (`src/core/wasmtimeProvisioner.ts` + `src/core/doctorFix.ts`):**
+  - Strictly opt-in (`explicitUserConsent: true` required; zero hidden background downloads on boot).
+  - Verifies archive SHA-256, rejects ZipSlip traversal / symlinks / hardlinks / zip bombs, verifies extracted `wasmtime(.exe)` SHA-256 via `openNoFollow` + `timingSafeEqual`, and stages into a dedicated managed runtime directory strictly **outside** sealed `dataDir`.
+  - `astra doctor` includes a strictly read-only `wasmtime-runtime` audit reporting binary status, version, WASI 0.2/0.3 tier, and pin check without ever downloading or modifying pins.
 
 ---
 

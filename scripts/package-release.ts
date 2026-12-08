@@ -4,6 +4,7 @@
  *
  *   npm run package:dry
  *   node scripts/package-release.ts --edition supporter --platform win --dry-run
+ *   node scripts/package-release.ts --edition community --platform mac --arch arm64 --dry-run
  *   node scripts/package-release.ts --edition community --platform linux --checksums
  */
 import { spawn } from "node:child_process";
@@ -19,6 +20,10 @@ import {
 } from "../src/shared/edition.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
+
+type ReleasePlatform = "linux" | "win" | "mac" | "all";
+type ReleaseArch = "x64" | "arm64";
+type ReleaseStage = "all" | "unpacked" | "installers";
 
 function runCommand(
   command: string,
@@ -60,20 +65,58 @@ const dryRun = process.argv.includes("--dry-run");
 const generateChecksums = process.argv.includes("--checksums");
 const rawEdition = parseFlag("--edition");
 const edition: Edition =
-  rawEdition === "supporter" || rawEdition === "community"
-    ? rawEdition
-    : resolveEdition();
-const platform = (parseFlag("--platform") ?? (process.platform === "win32" ? "win" : "linux")) as
-  | "linux"
-  | "win"
-  | "all";
+  rawEdition === "supporter" || rawEdition === "community" ? rawEdition : resolveEdition();
+
+const defaultPlatform: ReleasePlatform =
+  process.platform === "win32" ? "win" : process.platform === "darwin" ? "mac" : "linux";
+const rawPlatform = parseFlag("--platform") ?? defaultPlatform;
+if (
+  rawPlatform !== "linux" &&
+  rawPlatform !== "win" &&
+  rawPlatform !== "mac" &&
+  rawPlatform !== "all"
+) {
+  throw new Error(
+    `Invalid --platform value "${rawPlatform}" (expected linux, win, mac, or all).`,
+  );
+}
+const platform: ReleasePlatform = rawPlatform;
+
+const rawArch = parseFlag("--arch");
+if (rawArch !== null && rawArch !== "x64" && rawArch !== "arm64") {
+  throw new Error(`Invalid --arch value "${rawArch}" (expected x64 or arm64).`);
+}
+const arch: ReleaseArch | null = rawArch;
+
 const rawStage = parseFlag("--stage") ?? "all";
 if (rawStage !== "all" && rawStage !== "unpacked" && rawStage !== "installers") {
   throw new Error(`Invalid --stage value "${rawStage}" (expected all, unpacked, or installers).`);
 }
-const stage = rawStage as "all" | "unpacked" | "installers";
+const stage: ReleaseStage = rawStage;
 if (stage !== "all" && platform === "all") {
-  throw new Error(`--stage ${stage} requires a single --platform (win or linux).`);
+  throw new Error(`--stage ${stage} requires a single --platform (win, mac, or linux).`);
+}
+
+function hasAzureArtifactSigningEnv(env: NodeJS.ProcessEnv = process.env): boolean {
+  const has = (k: string): boolean => typeof env[k] === "string" && env[k].trim().length > 0;
+  return (
+    has("AZURE_CODE_SIGNING_ENDPOINT") &&
+    has("AZURE_CODE_SIGNING_ACCOUNT") &&
+    has("AZURE_CODE_SIGNING_CERT_PROFILE") &&
+    has("AZURE_CODE_SIGNING_PUBLISHER")
+  );
+}
+
+function hasMacSigningAndNotarizationEnv(env: NodeJS.ProcessEnv = process.env): boolean {
+  const has = (k: string): boolean => typeof env[k] === "string" && env[k].trim().length > 0;
+  if (env["ASTRA_NAVI_MAC_UNSIGNED_DRAFT"] === "1") return false;
+  const hasIdentity = has("CSC_LINK") && has("CSC_KEY_PASSWORD");
+  const hasApiKey =
+    has("APPLE_API_KEY") && has("APPLE_API_KEY_ID") && has("APPLE_API_ISSUER");
+  const hasAppleId =
+    has("APPLE_ID") && has("APPLE_APP_SPECIFIC_PASSWORD") && has("APPLE_TEAM_ID");
+  const hasKeychain = has("APPLE_KEYCHAIN") && has("APPLE_KEYCHAIN_PROFILE");
+  return hasIdentity && (hasApiKey || hasAppleId || hasKeychain);
 }
 
 function readManifestVersion(path: string, fallback = "0.1.0"): string {
@@ -94,11 +137,35 @@ const bundledPacks = detectBundledPacks({
   readDir: (dir) => readdirSync(dir),
 });
 const features = editionFeatures(edition, bundledPacks);
-const nativeExe = join(ROOT, "hands", "win-hands-native", "bin", "Release", "net9.0", "win-x64", "publish", "win-hands.exe");
+const nativeWinHandsX64 = join(
+  ROOT,
+  "hands",
+  "win-hands-native",
+  "bin",
+  "Release",
+  "net9.0",
+  "win-x64",
+  "publish",
+  "win-hands.exe",
+);
+const nativeWinHandsArm64 = join(
+  ROOT,
+  "hands",
+  "win-hands-native",
+  "bin",
+  "Release",
+  "net9.0",
+  "win-arm64",
+  "publish",
+  "win-hands.exe",
+);
+const nativeDarwinHands = join(ROOT, "hands", "darwin-hands-native", "bin", "darwin-hands");
 const apk = join(ROOT, "phone-app", "build", "astra-navi.apk");
 const winIcon = join(ROOT, "assets", "icon.ico");
 const extChromiumZip = join(ROOT, "dist", `astra-navi-browser-bridge-chromium-${extVersion}.zip`);
 const extFirefoxZip = join(ROOT, "dist", `astra-navi-browser-bridge-firefox-${extVersion}.zip`);
+
+const macArches: readonly ReleaseArch[] = arch ? [arch] : ["arm64", "x64"];
 
 const plan = {
   edition,
@@ -107,20 +174,39 @@ const plan = {
   features,
   bundledPacks,
   platform,
+  arch: arch ?? "default",
   stage,
   dryRun,
   checksums: generateChecksums,
   builderConfig: join(ROOT, "electron-builder.yml"),
+  signing: {
+    azureArtifactSigningEnabled: hasAzureArtifactSigningEnv(),
+    macSigningAndNotarizationEnabled: hasMacSigningAndNotarizationEnv(),
+  },
   outputs: [
     ...(platform === "linux" || platform === "all"
-      ? [`dist/Astra Navi Desktop-${pkgVersion}.AppImage`, `dist/astra-navi-desktop_${pkgVersion}_amd64.deb`]
+      ? [
+          `dist/Astra Navi Desktop-${pkgVersion}.AppImage`,
+          `dist/astra-navi-desktop_${pkgVersion}_amd64.deb`,
+        ]
       : []),
     ...(platform === "win" || platform === "all"
-      ? [`dist/Astra Navi Desktop Setup ${pkgVersion}.exe`, `dist/Astra Navi Desktop ${pkgVersion}.exe`]
+      ? [
+          `dist/Astra Navi Desktop Setup ${pkgVersion}.exe`,
+          `dist/Astra Navi Desktop ${pkgVersion}.exe`,
+        ]
+      : []),
+    ...(platform === "mac" || platform === "all"
+      ? macArches.flatMap((macArch) => [
+          `dist/Astra Navi Desktop-${pkgVersion}-${macArch}.dmg`,
+          `dist/Astra Navi Desktop-${pkgVersion}-${macArch}-mac.zip`,
+        ])
       : []),
   ],
   bundledAssets: {
-    nativeWinHandsPresent: existsSync(nativeExe),
+    nativeWinHandsPresent: existsSync(nativeWinHandsX64),
+    nativeWinHandsArm64Present: existsSync(nativeWinHandsArm64),
+    nativeDarwinHandsPresent: existsSync(nativeDarwinHands),
     windowsIconPresent: existsSync(winIcon),
     androidApkPresent: existsSync(apk),
   },
@@ -152,26 +238,70 @@ if (stage === "all" || stage === "unpacked") {
 }
 
 const builderArgs = ["--config", "electron-builder.yml", "--publish", "never"];
+
+// Env-gate Windows Azure Artifact Signing so unsigned draft/local builds don't fail on unset env vars.
+if ((platform === "win" || platform === "all") && !hasAzureArtifactSigningEnv()) {
+  builderArgs.push("-c.win.azureSignOptions=null");
+}
+
+// Env-gate macOS notarization so unsigned draft/dry-run builds degrade cleanly like Windows.
+const macUnsignedFallback =
+  (platform === "mac" || platform === "all") && !hasMacSigningAndNotarizationEnv();
+if (macUnsignedFallback) {
+  builderArgs.push("-c.mac.notarize=false");
+}
+
+const archArgs: string[] = arch === "arm64" ? ["--arm64"] : arch === "x64" ? ["--x64"] : [];
+
 if (stage === "unpacked") {
-  if (platform === "linux") builderArgs.push("--linux", "--dir");
-  else builderArgs.push("--win", "--dir");
+  if (platform === "linux") builderArgs.push("--linux", "--dir", ...archArgs);
+  else if (platform === "mac") builderArgs.push("--mac", "--dir", ...archArgs);
+  else builderArgs.push("--win", "--dir", ...archArgs);
 } else if (stage === "installers") {
-  const prepackagedDir = join(distDir, platform === "win" ? "win-unpacked" : "linux-unpacked");
+  const prepackagedDirName =
+    platform === "win"
+      ? arch === "arm64"
+        ? "win-arm64-unpacked"
+        : "win-unpacked"
+      : platform === "mac"
+        ? arch === "arm64"
+          ? "mac-arm64"
+          : "mac"
+        : "linux-unpacked";
+  const prepackagedDir = join(distDir, prepackagedDirName);
   if (!existsSync(prepackagedDir)) {
-    throw new Error(`--stage installers requires prepackaged directory at ${prepackagedDir}. Run --stage unpacked first.`);
+    throw new Error(
+      `--stage installers requires prepackaged directory at ${prepackagedDir}. Run --stage unpacked first.`,
+    );
   }
-  if (platform === "linux") builderArgs.push("--linux", "AppImage", "deb");
-  else builderArgs.push("--win", "nsis", "portable");
+  if (platform === "linux") builderArgs.push("--linux", "AppImage", "deb", ...archArgs);
+  else if (platform === "mac") builderArgs.push("--mac", "dmg", "zip", ...archArgs);
+  else builderArgs.push("--win", "nsis", "portable", ...archArgs);
   builderArgs.push("--prepackaged", prepackagedDir);
 } else {
-  if (platform === "linux") builderArgs.push("--linux", "AppImage", "deb");
-  else if (platform === "win") builderArgs.push("--win", "nsis", "portable");
-  else builderArgs.push("--linux", "AppImage", "deb", "--win", "nsis", "portable");
+  if (platform === "linux") builderArgs.push("--linux", "AppImage", "deb", ...archArgs);
+  else if (platform === "win") builderArgs.push("--win", "nsis", "portable", ...archArgs);
+  else if (platform === "mac") builderArgs.push("--mac", "dmg", "zip", ...archArgs);
+  else {
+    builderArgs.push(
+      "--linux",
+      "AppImage",
+      "deb",
+      "--win",
+      "nsis",
+      "portable",
+      "--mac",
+      "dmg",
+      "zip",
+      ...archArgs,
+    );
+  }
 }
 
 await runCommand("npx", ["--yes", "electron-builder", ...builderArgs], {
   ...process.env,
   ASTRA_NAVI_EDITION: edition,
+  ...(macUnsignedFallback ? { CSC_IDENTITY_AUTO_DISCOVERY: "false" } : {}),
 });
 
 if (stage !== "unpacked") {
