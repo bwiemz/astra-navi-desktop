@@ -12,9 +12,14 @@
  */
 
 export type InferenceProvider = "local" | "openai-compatible";
-export type OpenAiServerPreset = "ollama" | "lm-studio" | "llama-server" | "custom";
 export type EnterpriseOpenAiServerPreset = "vllm" | "sglang";
-export type ExtendedOpenAiServerPreset = OpenAiServerPreset | EnterpriseOpenAiServerPreset;
+export type OpenAiServerPreset =
+  | "ollama"
+  | "lm-studio"
+  | "llama-server"
+  | EnterpriseOpenAiServerPreset
+  | "custom";
+export type ExtendedOpenAiServerPreset = OpenAiServerPreset;
 
 export interface OpenAiPresetMetadata {
   readonly label: string;
@@ -64,6 +69,16 @@ export const OPENAI_SERVER_PRESETS: Record<
     label: "llama-server (llama.cpp)",
     defaultUrl: "http://127.0.0.1:8080/v1",
     placeholderModel: "qwen3.5-9b",
+  },
+  vllm: {
+    label: "vLLM (PagedAttention / MTP / reasoning_parser)",
+    defaultUrl: "https://127.0.0.1:8000/v1",
+    placeholderModel: "Qwen/Qwen3.5-35B-A3B",
+  },
+  sglang: {
+    label: "SGLang (RadixAttention Prefix Cache)",
+    defaultUrl: "https://127.0.0.1:30000/v1",
+    placeholderModel: "Qwen/Qwen3.5-35B-A3B",
   },
   custom: {
     label: "Custom OpenAI-compatible",

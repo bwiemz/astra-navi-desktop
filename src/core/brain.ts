@@ -57,6 +57,8 @@ import {
 } from "./exclusionPolicy.ts";
 import { scrubTextForCloud } from "./hybridPipeline.ts";
 import { withoutSecrets, type Learner, type ToolRecord } from "./learner.ts";
+import type { OmniAudioTransportEnvelope } from "./llamaServerBackend.ts";
+import { buildAudioTaintContext, type AudioTaintContext } from "./omniAudioInput.ts";
 import type { EnvironmentFacts } from "./environment.ts";
 import {
   isOwnerRecallCue,
@@ -367,6 +369,10 @@ export interface SendOptions {
   allowHistoryTransfer?: boolean;
   /** Use this model for this message's turn only; the task's own binding is back afterwards. */
   modelOverride?: TurnModelOverride;
+  /** Optional RAM-only `libmtmd` omni audio input (`VO-8a`). Always latches `audioTaint` and stays local-only. */
+  omniAudio?: OmniAudioTransportEnvelope | null;
+  /** Explicitly latches WhisperInject `audioTaint` on this turn (e.g. ambient/voice audio input). */
+  audioTaint?: boolean;
 }
 
 interface QueuedMessage {
@@ -400,6 +406,10 @@ interface QueuedMessage {
   allowHistoryTransfer?: boolean;
   /** A one-off model for this message's turn only (`--model`). */
   modelOverride?: TurnModelOverride;
+  /** Optional RAM-only `libmtmd` omni audio clip (`VO-8a`), scrubbed in `finally`. */
+  omniAudio?: OmniAudioTransportEnvelope | null;
+  /** Explicit WhisperInject `audioTaint` latch on this turn. */
+  audioTaint?: boolean;
   ticket?: TurnTicket;
 }
 
@@ -1173,6 +1183,8 @@ export class Brain {
         ? { allowHistoryTransfer: options.allowHistoryTransfer }
         : {}),
       ...(options.modelOverride !== undefined ? { modelOverride: options.modelOverride } : {}),
+      ...(options.omniAudio ? { omniAudio: options.omniAudio } : {}),
+      ...(options.audioTaint === true ? { audioTaint: true } : {}),
       ...(options.ticket ? { ticket: options.ticket } : {}),
     });
     return true;
@@ -2034,6 +2046,35 @@ export class Brain {
       // Latched again here: a new conversation may have begun since it was announced, and
       // this turn puts the text into whichever conversation is current.
       if (message.seenOnScreen) this.latchScreenSeen(message.seenOnScreen);
+      const latchOmniAudioTaint = (taint?: AudioTaintContext): void => {
+        const resolved =
+          taint ??
+          message.omniAudio?.taint ??
+          message.omniAudio?.payload?.taint ??
+          buildAudioTaintContext(
+            message.omniAudio?.source === "ambient" ? "ambient-audio" : "omni-audio-input",
+          );
+        this.audioTaint = true;
+        this.readOutsideText = true;
+        this.nonPulseOutsideText = true;
+        this.sessionReadLocalOnly = true;
+        this.sessionReadUntrustedLocalOnly = true;
+        this.lanOwnerHandoffBlocked = true;
+        this.nonPulseLanHandoffBlocked = true;
+        this.sessionLocalOnlySources.add(`audio:${resolved.source}`);
+        deps.engine.markSessionLocalOnly?.();
+      };
+      if (message.omniAudio || message.audioTaint === true) {
+        latchOmniAudioTaint();
+        if (message.omniAudio && deps.config.value.handsOff) {
+          message.omniAudio.payload?.scrub();
+          message.omniAudio = undefined;
+          this.openReply();
+          this.moodStream.push("Hands-off mode is active, so audio input is disabled.");
+          this.moodStream.flush();
+          return;
+        }
+      }
       if (message.outsideText && this.quarantinedReader) {
         this.readOutsideText = true;
         this.nonPulseOutsideText = true;
@@ -2068,6 +2109,10 @@ export class Brain {
       );
       const turnDataKinds = new Set<string>(["prompt"]);
       if (this.sessionReadLocalOnly) turnDataKinds.add("local-only");
+      if (this.audioTaint || message.omniAudio || message.audioTaint === true) {
+        turnDataKinds.add("local-only");
+        turnProvenance.add("outside_tainted");
+      }
       // An announcement carrying outside text (a notification, a job's output, a calendar
       // entry someone else wrote) is told by the local model: that text is local-only.
       if (message.outsideText) turnDataKinds.add("local-only");
@@ -3033,7 +3078,18 @@ export class Brain {
               ? Math.min(96, deps.config.value.thinkingTokens)
               : deps.config.value.thinkingTokens,
         },
-        ...({ beforeModelStep } as Record<string, unknown>),
+        ...({
+          beforeModelStep,
+          ...(message.omniAudio && !activeLocality?.leavesMachine
+            ? {
+                omniAudio: message.omniAudio,
+                handsOff: deps.config.value.handsOff,
+                onAudioTaint: (taint: AudioTaintContext) => {
+                  latchOmniAudioTaint(taint);
+                },
+              }
+            : {}),
+        } as Record<string, unknown>),
         onFunctionCallParamsChunk: (chunk) => {
           const check = paramGuard.pushChunk(chunk);
           if (!check.ok && !promptController.signal.aborted) {
@@ -3672,6 +3728,10 @@ export class Brain {
         } catch (error) {
           console.warn("[brain] could not put the task's own model back:", error);
         }
+      }
+      if (message.omniAudio) {
+        message.omniAudio.payload?.scrub();
+        message.omniAudio = undefined;
       }
       this.turnDryRun = false;
       this.finishReply(turnDryRun);

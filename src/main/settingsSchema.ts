@@ -3,6 +3,7 @@ import { z } from "zod";
 import { LANGUAGE_CODES } from "../core/languages.ts";
 import { isStrictLoopbackHost, validateListenerBindHost } from "../core/listenerSecurity.ts";
 import { BRAIN_MODELS, findCatalogEntry } from "../core/models.ts";
+import { ALL_OPENAI_SERVER_PRESET_IDS } from "../shared/openaiPresets.ts";
 
 /**
  * What the settings page may send. The page is her own, but what arrives from it is
@@ -201,7 +202,7 @@ export const SettingsPatchSchema = z
     inference: z
       .object({
         provider: z.enum(["local", "openai-compatible"]),
-        preset: z.enum(["ollama", "lm-studio", "llama-server", "custom"]),
+        preset: z.enum(ALL_OPENAI_SERVER_PRESET_IDS),
         baseUrl: z.string().max(300),
         model: z.string().max(200),
         apiKey: z.string().max(400),

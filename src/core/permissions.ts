@@ -345,6 +345,9 @@ export const TOOLS = {
   arrangeWindows: "arrange_windows",
   batchOrganize: "batch_organize",
   clipboardQuickAction: "clipboard_quick_action",
+  ideContext: "ide_context",
+  browserTab: "browser_tab",
+  summarizeLecture: "summarize_lecture",
 } as const;
 
 /**
@@ -361,6 +364,9 @@ export const LOCAL_ONLY_RESULT_TOOLS: ReadonlySet<string> = new Set([
   TOOLS.notifications,
   TOOLS.agenda,
   TOOLS.listenToPc,
+  TOOLS.ideContext,
+  TOOLS.browserTab,
+  TOOLS.summarizeLecture,
 ]);
 
 const ALWAYS_ALLOWED: ReadonlySet<string> = new Set([
@@ -396,6 +402,9 @@ const ONLY_LOOKS: ReadonlySet<string> = new Set([
   // Reading them is switched on by the user; the switch is the consent.
   TOOLS.notifications,
   TOOLS.searchConnectors,
+  TOOLS.ideContext,
+  TOOLS.browserTab,
+  TOOLS.summarizeLecture,
 ]);
 
 /** The standing order the user was asked about for a keep_watch call, by its arguments object. */
@@ -1195,6 +1204,9 @@ const LOCAL_ONLY_IN_PLAIN_WORDS: Readonly<Record<string, string>> = {
   [TOOLS.agenda]: "your calendar",
   [TOOLS.searchConnectors]: "records from your connected accounts",
   [TOOLS.listenToPc]: "what this PC was playing",
+  [TOOLS.ideContext]: "your active IDE context",
+  [TOOLS.browserTab]: "your active browser tab",
+  [TOOLS.summarizeLecture]: "a local lecture recording",
 };
 
 /** What a private read read, in words for the user. */

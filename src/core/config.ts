@@ -23,6 +23,7 @@ import {
   type RejectedConfig,
   type SealedConfigStorage,
 } from "./sealedConfig.ts";
+import { ALL_OPENAI_SERVER_PRESET_IDS } from "../shared/openaiPresets.ts";
 import { extractSafeLegacyFirstWordAlias, sanitizeLegacyWakeAliases } from "./wakeName.ts";
 
 const CalendarSchema = z.object({
@@ -129,7 +130,7 @@ export const ConfigSchema = z.object({
   inference: z
     .object({
       provider: z.enum(["local", "openai-compatible"]).default("local"),
-      preset: z.enum(["ollama", "lm-studio", "llama-server", "custom"]).default("ollama"),
+      preset: z.enum(ALL_OPENAI_SERVER_PRESET_IDS).default("ollama"),
       baseUrl: z.string().max(300).default(""),
       model: z.string().max(200).default(""),
       apiKey: z.string().max(400).default(""),
@@ -585,7 +586,7 @@ export const ConfigSchema = z.object({
             provider: z.enum(["local-llama", "mlx", "openai", "anthropic", "gemini"]),
             modelId: z.string().max(200),
             baseUrl: z.string().max(300).optional(),
-            preset: z.enum(["ollama", "lm-studio", "llama-server", "custom"]).optional(),
+            preset: z.enum(ALL_OPENAI_SERVER_PRESET_IDS).optional(),
           }),
         )
         .default({}),
@@ -610,7 +611,7 @@ export const ConfigSchema = z.object({
           provider: z.enum(["local-llama", "mlx", "openai", "anthropic", "gemini"]),
           modelId: z.string().max(200),
           baseUrl: z.string().max(300).optional(),
-          preset: z.enum(["ollama", "lm-studio", "llama-server", "custom"]).optional(),
+          preset: z.enum(ALL_OPENAI_SERVER_PRESET_IDS).optional(),
           tlsCertSha256: z.string().max(96).optional(),
           apiKey: z.string().max(400).optional(),
           estimatedVramBytes: z.number().nonnegative().optional(),
@@ -628,7 +629,7 @@ export const ConfigSchema = z.object({
           modelId: z.string().max(200).default(""),
           tlsCertSha256: z.string().max(96).default(""),
           apiKey: z.string().max(400).default(""),
-          preset: z.enum(["ollama", "lm-studio", "llama-server", "custom"]).default("llama-server"),
+          preset: z.enum(ALL_OPENAI_SERVER_PRESET_IDS).default("llama-server"),
           clientCertPem: z.string().max(16_384).optional(),
           clientKeyPem: z.string().max(16_384).optional(),
           caCertPem: z.string().max(16_384).optional(),

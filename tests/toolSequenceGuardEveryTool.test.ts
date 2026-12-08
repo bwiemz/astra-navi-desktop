@@ -80,6 +80,9 @@ const EVERY_TOOL: Record<ToolName, Row> = {
   },
   [TOOLS.searchConnectors]: { call: { query: "invoice" }, role: "private_read" },
   [TOOLS.listenToPc]: { call: {}, role: "private_read" },
+  [TOOLS.ideContext]: { call: {}, role: "private_read" },
+  [TOOLS.browserTab]: { call: {}, role: "private_read" },
+  [TOOLS.summarizeLecture]: { call: { path: "lecture.wav" }, role: "private_read" },
   // Calls whose arguments leave this computer.
   [TOOLS.webSearch]: { call: { query: "typescript tips" }, role: "exfil_egress" },
   [TOOLS.readWebPage]: { call: { url: "https://example.org/a" }, role: "exfil_egress" },
@@ -383,14 +386,21 @@ describe("the tool-sequence guard sees every tool call", () => {
         offered.add(match[1] ?? "");
       }
     }
-    // Every name in the table is defined in one of those files (research lives in research.ts).
-    const research = await readFile(join(dir, "research.ts"), "utf8");
-    for (const match of research.matchAll(/\[TOOLS\.(\w+)\]: defineChatSessionFunction\(/g)) {
-      offered.add(match[1] ?? "");
+    // Every name in the table is defined in one of those files (research lives in research.ts;
+    // SA-6 direct safe hands live in directHands.ts).
+    for (const extraFile of ["research.ts", "directHands.ts"] as const) {
+      const extraSource = await readFile(join(dir, extraFile), "utf8");
+      const extraDefs = extraSource.split(/(?=defineChatSessionFunction\()/).slice(1);
+      for (const definition of extraDefs) {
+        const handler = /\n\s+handler: ([^\n]*)/.exec(definition);
+        expect(handler, `${extraFile}: a tool without a handler line`).not.toBeNull();
+        const line = handler?.[1] ?? "";
+        expect(line.startsWith("guarded"), `${extraFile}: handler: ${line}`).toBe(true);
+      }
+      for (const match of extraSource.matchAll(/\[TOOLS\.(\w+)\]: defineChatSessionFunction\(/g)) {
+        offered.add(match[1] ?? "");
+      }
     }
-    expect(research.match(/defineChatSessionFunction\(/g)?.length).toBe(
-      research.match(/handler: guarded/g)?.length,
-    );
     expect([...offered].sort()).toEqual(Object.keys(TOOLS).sort());
   });
 });

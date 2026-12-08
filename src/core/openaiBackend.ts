@@ -4,6 +4,8 @@ import type {
   ChatModelResponse,
   ChatSessionModelFunctions,
 } from "node-llama-cpp";
+import type { OmniAudioTransportEnvelope } from "./llamaServerBackend.ts";
+import type { AudioTaintContext } from "./omniAudioInput.ts";
 import { sameOriginRedirectsOnly } from "./sameOriginFetch.ts";
 import {
   OPENAI_SERVER_PRESETS,
@@ -945,6 +947,12 @@ export interface ChatSessionPromptOptions {
     done: boolean;
   }) => void;
   onTextChunk?: (chunk: string) => void;
+  /** Optional RAM-only `libmtmd` audio clip (strictly local-only, never sent off-machine). */
+  omniAudio?: OmniAudioTransportEnvelope | null;
+  /** Explicit Hands-Off override blocking multimodal audio transport fail-closed. */
+  handsOff?: boolean;
+  /** Callback invoked with the frozen WhisperInject `AudioTaintContext` when audio input runs. */
+  onAudioTaint?: (taint: AudioTaintContext) => void;
 }
 
 /** Structural chat session interface shared between `LlamaChatSession` and `OpenAiCompatibleSession`. */
@@ -1241,6 +1249,11 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
   }
 
   async prompt(text: string, options: ChatSessionPromptOptions = {}): Promise<string> {
+    if (options.omniAudio && this.locality.leavesMachine) {
+      throw new Error(
+        "Refused omniAudio input on off-machine OpenAI-compatible session (WhisperInject local-only policy).",
+      );
+    }
     const userItem: ChatHistoryItem = { type: "user", text };
     const knownToolNames = new Set<string>(Object.keys(options.functions ?? {}));
     for (const item of this.history) {

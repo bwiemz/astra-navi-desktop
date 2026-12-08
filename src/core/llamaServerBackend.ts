@@ -30,6 +30,16 @@ import {
   type ChatSessionPromptOptions,
   type OpenAiToolNameMap,
 } from "./openaiBackend.ts";
+import {
+  buildAudioTaintContext,
+  OmniAudioValidationError,
+  scrubAudioBuffer,
+  validateAndBuildOmniAudioInput,
+  withScrubbedOmniAudioPayload,
+  type AudioTaintContext,
+  type OmniAudioInputPayload,
+  type OmniAudioTaintSource,
+} from "./omniAudioInput.ts";
 import { dataDir as defaultDataDir } from "./paths.ts";
 import {
   assertProviderClassificationAllowed,
@@ -101,20 +111,55 @@ const STRICT_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 
 export type OmniAudioSource = "mic-ptt" | "mic-wake" | "ambient" | "remote-opus";
 
+function toAudioTaintSource(source?: OmniAudioSource): OmniAudioTaintSource {
+  return source === "ambient" ? "ambient-audio" : "omni-audio-input";
+}
+
 /**
  * Clean RAM-only envelope exchanged between `omniAudioInput.ts` and `ManagedLlamaServerBackend`
  * for native `libmtmd` `{ type: "input_audio", input_audio: { data, format: "wav" } }` transport.
- * NEVER persisted to disk; references are cleared immediately after each request.
+ * NEVER persisted to disk; RAM buffers & wire references are zeroed/cleared immediately in `finally`.
  */
 export interface OmniAudioTransportEnvelope {
   /** Base64-encoded 16 kHz PCM WAV bytes held strictly in RAM. */
-  pcm16kWavBase64: string;
-  /** Audio clip duration in milliseconds (`> 0` and `<= 30_000`). */
-  durationMs: number;
+  pcm16kWavBase64?: string;
+  /** Optional raw WAV bytes validated via `validateAndBuildOmniAudioInput` and scrubbed in `finally`. */
+  wavBytes?: Buffer | Uint8Array;
+  /** Optional pre-validated `OmniAudioInputPayload` from `omniAudioInput.ts` (scrubbed in `finally`). */
+  payload?: OmniAudioInputPayload;
+  /** Audio clip duration in milliseconds (`> 0` and `<= 30_000`). Optional when `wavBytes` or `payload` is provided. */
+  durationMs?: number;
   /** Audio wire format — strictly `"wav"` (omitted defaults to `"wav"`). */
   format?: "wav";
   /** Provenance tag for auditability and privacy policies. */
   source?: OmniAudioSource;
+  /** Optional frozen WhisperInject `AudioTaintContext` (auto-built via `buildAudioTaintContext` if omitted). */
+  taint?: AudioTaintContext;
+}
+
+/**
+ * Validates raw WAV bytes through `omniAudioInput.ts` (`validateAndBuildOmniAudioInput`) and wraps
+ * the scrubbable `OmniAudioInputPayload` + frozen `AudioTaintContext` into an `OmniAudioTransportEnvelope`.
+ */
+export function createOmniAudioEnvelope(
+  bytes: Buffer | Uint8Array,
+  options: { source?: OmniAudioSource; now?: Date } = {},
+): OmniAudioTransportEnvelope {
+  const source = options.source ?? "mic-ptt";
+  const payload = validateAndBuildOmniAudioInput({
+    bytes,
+    format: "wav",
+    source: toAudioTaintSource(source),
+    ...(options.now ? { now: options.now } : {}),
+  });
+  return {
+    payload,
+    pcm16kWavBase64: payload.data.toString("base64"),
+    durationMs: Math.round(payload.durationSec * 1000),
+    format: "wav",
+    source,
+    taint: payload.taint,
+  };
 }
 
 export interface OpenAiTextPart {
@@ -147,6 +192,8 @@ export type OmniAudioValidationResult =
       format: "wav";
       durationMs: number;
       decodedBytes: number;
+      taint: AudioTaintContext;
+      payload: OmniAudioInputPayload;
     }
   | {
       ok: false;
@@ -154,12 +201,65 @@ export type OmniAudioValidationResult =
         | "HANDS_OFF"
         | "AUDIO_UNSUPPORTED"
         | "INVALID_FORMAT"
+        | "INVALID_WAV_HEADER"
         | "DURATION_EXCEEDED"
         | "EMPTY_AUDIO"
         | "INVALID_BASE64"
         | "BYTE_BUDGET_EXCEEDED";
       reason: string;
     };
+
+function mapOmniValidationError(err: OmniAudioValidationError): {
+  ok: false;
+  code:
+    | "INVALID_WAV_HEADER"
+    | "DURATION_EXCEEDED"
+    | "EMPTY_AUDIO"
+    | "BYTE_BUDGET_EXCEEDED";
+  reason: string;
+} {
+  if (err.code === "empty-buffer") {
+    return { ok: false, code: "EMPTY_AUDIO", reason: err.message };
+  }
+  if (err.code === "too-large") {
+    return { ok: false, code: "BYTE_BUDGET_EXCEEDED", reason: err.message };
+  }
+  if (err.code === "duration-exceeded" || err.code === "sample-bound-exceeded") {
+    return { ok: false, code: "DURATION_EXCEEDED", reason: err.message };
+  }
+  return { ok: false, code: "INVALID_WAV_HEADER", reason: err.message };
+}
+
+function buildCompactRiffPayload(
+  decoded: Buffer,
+  durationMs: number,
+  taint: AudioTaintContext,
+): OmniAudioInputPayload {
+  const ownedCopy = Buffer.from(decoded);
+  let scrubbed = false;
+  return {
+    type: "input_audio",
+    format: "wav",
+    mimeType: "audio/wav",
+    sampleRate: 16_000,
+    channels: 1,
+    durationSec: Number((durationMs / 1000).toFixed(3)),
+    byteLength: ownedCopy.byteLength,
+    sampleCount: Math.max(1, Math.round((durationMs / 1000) * 16_000)),
+    data: ownedCopy,
+    taint,
+    createdAtIso: taint.taintedAtIso,
+    scrub(): void {
+      if (!scrubbed) {
+        scrubAudioBuffer(ownedCopy);
+        scrubbed = true;
+      }
+    },
+    isScrubbed(): boolean {
+      return scrubbed;
+    },
+  };
+}
 
 /** Detects whether a model identifier/filename supports native `libmtmd` audio input. */
 export function isOmniAudioCapableModel(
@@ -173,9 +273,11 @@ export function isOmniAudioCapableModel(
 }
 
 /**
- * Validates a RAM-only `OmniAudioTransportEnvelope` fail-closed before emitting `input_audio`:
+ * Validates a RAM-only `OmniAudioTransportEnvelope` fail-closed via `omniAudioInput.ts`
+ * (`validateAndBuildOmniAudioInput` + `buildAudioTaintContext`) before emitting `input_audio`:
  * - Requires `handsOff === false` and `supportsAudioInput === true`.
- * - Enforces `format === "wav"`, `0 < durationMs <= 30_000`, strict base64, and byte budget.
+ * - Enforces `format === "wav"`, `0 < durationMs <= 30_000`, strict WAV/RIFF validation,
+ *   base64 hygiene, byte budget, and immutable WhisperInject `AudioTaintContext`.
  */
 export function validateOmniAudioEnvelope(
   envelope: OmniAudioTransportEnvelope,
@@ -207,6 +309,90 @@ export function validateOmniAudioEnvelope(
       reason: `Unsupported omniAudio format "${String(format)}": only "wav" is permitted.`,
     };
   }
+  const maxBytes = Math.max(
+    1,
+    Math.min(MAX_OMNI_AUDIO_WAV_BYTES, Math.trunc(options.maxBytes ?? MAX_OMNI_AUDIO_WAV_BYTES)),
+  );
+  const taintSource = toAudioTaintSource(envelope.source);
+
+  if (envelope.payload) {
+    const payload = envelope.payload;
+    if (payload.format !== "wav") {
+      return {
+        ok: false,
+        code: "INVALID_FORMAT",
+        reason: `Unsupported omniAudio payload format "${String(payload.format)}": only "wav" is permitted.`,
+      };
+    }
+    if (payload.isScrubbed() || payload.byteLength === 0) {
+      return {
+        ok: false,
+        code: "EMPTY_AUDIO",
+        reason: "omniAudio payload has already been scrubbed or is empty.",
+      };
+    }
+    const durationMs = Math.round(payload.durationSec * 1000);
+    if (durationMs <= 0 || durationMs > MAX_OMNI_AUDIO_DURATION_MS) {
+      return {
+        ok: false,
+        code: "DURATION_EXCEEDED",
+        reason: `omniAudio durationMs (${durationMs}) must be > 0 and <= ${MAX_OMNI_AUDIO_DURATION_MS} ms.`,
+      };
+    }
+    if (payload.byteLength > maxBytes) {
+      return {
+        ok: false,
+        code: "BYTE_BUDGET_EXCEEDED",
+        reason: `omniAudio decoded size (${payload.byteLength} bytes) exceeds ${maxBytes} byte budget.`,
+      };
+    }
+    return {
+      ok: true,
+      data: payload.data.toString("base64"),
+      format: "wav",
+      durationMs,
+      decodedBytes: payload.byteLength,
+      taint: payload.taint,
+      payload,
+    };
+  }
+
+  if (envelope.wavBytes) {
+    if (envelope.wavBytes.byteLength > maxBytes) {
+      return {
+        ok: false,
+        code: "BYTE_BUDGET_EXCEEDED",
+        reason: `omniAudio WAV size (${envelope.wavBytes.byteLength} bytes) exceeds ${maxBytes} byte budget.`,
+      };
+    }
+    try {
+      const payload = validateAndBuildOmniAudioInput({
+        bytes: envelope.wavBytes,
+        format: "wav",
+        source: taintSource,
+      });
+      const durationMs = Math.round(payload.durationSec * 1000);
+      return {
+        ok: true,
+        data: payload.data.toString("base64"),
+        format: "wav",
+        durationMs,
+        decodedBytes: payload.byteLength,
+        taint: payload.taint,
+        payload,
+      };
+    } catch (error) {
+      if (error instanceof OmniAudioValidationError) {
+        return mapOmniValidationError(error);
+      }
+      return {
+        ok: false,
+        code: "INVALID_WAV_HEADER",
+        reason: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
   if (
     typeof envelope.durationMs !== "number" ||
     !Number.isFinite(envelope.durationMs) ||
@@ -234,10 +420,6 @@ export function validateOmniAudioEnvelope(
       reason: "omniAudio pcm16kWavBase64 is empty.",
     };
   }
-  const maxBytes = Math.max(
-    1,
-    Math.min(MAX_OMNI_AUDIO_WAV_BYTES, Math.trunc(options.maxBytes ?? MAX_OMNI_AUDIO_WAV_BYTES)),
-  );
   const maxB64Chars = Math.min(
     MAX_OMNI_AUDIO_BASE64_CHARS,
     Math.ceil((maxBytes * 4) / 3) + 64,
@@ -272,13 +454,113 @@ export function validateOmniAudioEnvelope(
       reason: `omniAudio decoded size (${decodedBytes} bytes) exceeds ${maxBytes} byte budget.`,
     };
   }
-  return {
-    ok: true,
-    data: cleaned,
-    format: "wav",
-    durationMs: envelope.durationMs,
-    decodedBytes,
-  };
+
+  const decoded = Buffer.from(cleaned, "base64");
+  try {
+    if (decoded.byteLength >= 44) {
+      const payload = validateAndBuildOmniAudioInput({
+        bytes: decoded,
+        format: "wav",
+        source: taintSource,
+      });
+      return {
+        ok: true,
+        data: cleaned,
+        format: "wav",
+        durationMs: Math.min(envelope.durationMs, Math.round(payload.durationSec * 1000)),
+        decodedBytes,
+        taint: payload.taint,
+        payload,
+      };
+    }
+    if (
+      decoded.byteLength < 12 ||
+      decoded.toString("ascii", 0, 4) !== "RIFF" ||
+      decoded.toString("ascii", 8, 12) !== "WAVE"
+    ) {
+      return {
+        ok: false,
+        code: "INVALID_WAV_HEADER",
+        reason: "omniAudio payload does not begin with a valid RIFF/WAVE header.",
+      };
+    }
+    const taint = envelope.taint ?? buildAudioTaintContext(taintSource);
+    const payload = buildCompactRiffPayload(decoded, envelope.durationMs, taint);
+    return {
+      ok: true,
+      data: cleaned,
+      format: "wav",
+      durationMs: envelope.durationMs,
+      decodedBytes,
+      taint,
+      payload,
+    };
+  } catch (error) {
+    if (error instanceof OmniAudioValidationError) {
+      return mapOmniValidationError(error);
+    }
+    return {
+      ok: false,
+      code: "INVALID_WAV_HEADER",
+      reason: error instanceof Error ? error.message : String(error),
+    };
+  } finally {
+    scrubAudioBuffer(decoded);
+  }
+}
+
+interface PreparedMultimodalUserContent {
+  parts: OpenAiMultimodalContentPart[];
+  audioPayload: OmniAudioInputPayload | null;
+  audioTaint: AudioTaintContext | null;
+}
+
+function prepareMultimodalUserContent(input: {
+  text?: string;
+  imagePngBase64?: string | null;
+  imageMimeType?: "image/png" | "image/jpeg" | "image/webp";
+  omniAudio?: OmniAudioTransportEnvelope | null;
+  handsOff?: boolean;
+  supportsAudioInput?: boolean;
+  supportsVision?: boolean;
+  maxAudioBytes?: number;
+}): PreparedMultimodalUserContent {
+  const parts: OpenAiMultimodalContentPart[] = [];
+  if (input.text && input.text.length > 0) {
+    parts.push({ type: "text", text: input.text });
+  }
+  if (input.imagePngBase64 && input.imagePngBase64.trim().length > 0) {
+    if (input.supportsVision === false) {
+      throw new Error("Refused image_url payload when unified vision (--mmproj) is not active.");
+    }
+    const mime = input.imageMimeType ?? "image/png";
+    parts.push({
+      type: "image_url",
+      image_url: { url: `data:${mime};base64,${input.imagePngBase64.trim()}` },
+    });
+  }
+  let audioPayload: OmniAudioInputPayload | null = null;
+  let audioTaint: AudioTaintContext | null = null;
+  if (input.omniAudio) {
+    const audioCheck = validateOmniAudioEnvelope(input.omniAudio, {
+      handsOff: input.handsOff === true,
+      supportsAudioInput: input.supportsAudioInput === true,
+      ...(input.maxAudioBytes !== undefined ? { maxBytes: input.maxAudioBytes } : {}),
+    });
+    if (!audioCheck.ok) {
+      throw new Error(audioCheck.reason);
+    }
+    audioPayload = audioCheck.payload;
+    audioTaint = audioCheck.taint;
+    parts.push({
+      type: "input_audio",
+      input_audio: {
+        data: audioCheck.data,
+        format: audioCheck.format,
+      },
+    });
+  }
+  return { parts, audioPayload, audioTaint };
 }
 
 /**
@@ -296,38 +578,11 @@ export function buildMultimodalUserContent(input: {
   supportsVision?: boolean;
   maxAudioBytes?: number;
 }): OpenAiMultimodalContentPart[] {
-  const parts: OpenAiMultimodalContentPart[] = [];
-  if (input.text && input.text.length > 0) {
-    parts.push({ type: "text", text: input.text });
+  const prepared = prepareMultimodalUserContent(input);
+  if (prepared.audioPayload && prepared.audioPayload !== input.omniAudio?.payload) {
+    prepared.audioPayload.scrub();
   }
-  if (input.imagePngBase64 && input.imagePngBase64.trim().length > 0) {
-    if (input.supportsVision === false) {
-      throw new Error("Refused image_url payload when unified vision (--mmproj) is not active.");
-    }
-    const mime = input.imageMimeType ?? "image/png";
-    parts.push({
-      type: "image_url",
-      image_url: { url: `data:${mime};base64,${input.imagePngBase64.trim()}` },
-    });
-  }
-  if (input.omniAudio) {
-    const audioCheck = validateOmniAudioEnvelope(input.omniAudio, {
-      handsOff: input.handsOff === true,
-      supportsAudioInput: input.supportsAudioInput === true,
-      ...(input.maxAudioBytes !== undefined ? { maxBytes: input.maxAudioBytes } : {}),
-    });
-    if (!audioCheck.ok) {
-      throw new Error(audioCheck.reason);
-    }
-    parts.push({
-      type: "input_audio",
-      input_audio: {
-        data: audioCheck.data,
-        format: audioCheck.format,
-      },
-    });
-  }
-  return parts;
+  return prepared.parts;
 }
 
 /** Clears RAM-only `input_audio` data strings from an array of wire parts immediately after use. */
@@ -1837,6 +2092,8 @@ export interface ManagedLlamaSessionPromptOptions extends ChatSessionPromptOptio
   imagePng?: Buffer | null;
   /** Explicit Hands-Off override blocking `libmtmd` audio transport fail-closed. */
   handsOff?: boolean;
+  /** Callback invoked with frozen WhisperInject `AudioTaintContext` when `omniAudio` runs. */
+  onAudioTaint?: (taint: AudioTaintContext) => void;
 }
 
 export interface ManagedLlamaMultimodalRequest {
@@ -1846,6 +2103,7 @@ export interface ManagedLlamaMultimodalRequest {
   imageMimeType?: "image/png" | "image/jpeg" | "image/webp";
   omniAudio?: OmniAudioTransportEnvelope | null;
   handsOff?: boolean;
+  onAudioTaint?: (taint: AudioTaintContext) => void;
   temperature?: number;
   maxTokens?: number;
   signal?: AbortSignal;
@@ -1892,9 +2150,10 @@ class ManagedLlamaChatSession implements ChatSessionLike {
     const nameMap = buildOpenAiToolNameMap(knownToolNames);
     const wire = historyToWireMessages(this.systemPrompt, [...this.history, userItem], nameMap);
     let ephemeralMultimodalParts: OpenAiMultimodalContentPart[] | null = null;
+    let ephemeralAudioPayload: OmniAudioInputPayload | null = null;
     if (options.omniAudio || options.imagePng) {
       const effectiveHandsOff = this.backend.isEffectiveHandsOff(options.handsOff);
-      ephemeralMultimodalParts = buildMultimodalUserContent({
+      const prepared = prepareMultimodalUserContent({
         text,
         imagePngBase64: options.imagePng ? options.imagePng.toString("base64") : null,
         omniAudio: options.omniAudio ?? null,
@@ -1902,6 +2161,11 @@ class ManagedLlamaChatSession implements ChatSessionLike {
         supportsAudioInput: conn.supportsAudioInput,
         supportsVision: conn.unifiedVision,
       });
+      ephemeralMultimodalParts = prepared.parts;
+      ephemeralAudioPayload = prepared.audioPayload;
+      if (prepared.audioTaint) {
+        options.onAudioTaint?.(prepared.audioTaint);
+      }
       const lastMsg = wire[wire.length - 1];
       if (lastMsg && lastMsg.role === "user") {
         lastMsg.content = ephemeralMultimodalParts;
@@ -1912,8 +2176,7 @@ class ManagedLlamaChatSession implements ChatSessionLike {
     let finalAssistantText = "";
     let completedNormally = false;
 
-    this.backend.beginActiveTurn("chat");
-    try {
+    const runLoop = async (): Promise<void> => {
       for (let step = 0; step < MAX_TOOL_STEPS; step += 1) {
         if (options.signal?.aborted) break;
 
@@ -2045,8 +2308,18 @@ class ManagedLlamaChatSession implements ChatSessionLike {
         }
       }
       completedNormally = true;
+    };
+
+    this.backend.beginActiveTurn("chat");
+    try {
+      if (ephemeralAudioPayload) {
+        await withScrubbedOmniAudioPayload(ephemeralAudioPayload, () => runLoop());
+      } else {
+        await runLoop();
+      }
     } finally {
       // Clear RAM-only audio references immediately even when the turn throws or aborts.
+      ephemeralAudioPayload?.scrub();
       if (ephemeralMultimodalParts) {
         scrubMultimodalAudioParts(ephemeralMultimodalParts);
         ephemeralMultimodalParts.length = 0;
@@ -3301,7 +3574,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       throw new Error("Refused libmtmd input_audio transport while Hands-Off / privacy lock is active.");
     }
     const conn = await this.ensureStarted(req.signal);
-    const parts = buildMultimodalUserContent({
+    const prepared = prepareMultimodalUserContent({
       text: req.text,
       imagePngBase64: req.imagePng ? req.imagePng.toString("base64") : null,
       imageMimeType: req.imageMimeType,
@@ -3310,8 +3583,13 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       supportsAudioInput: conn.supportsAudioInput,
       supportsVision: conn.unifiedVision,
     });
+    const { parts, audioPayload, audioTaint } = prepared;
     if (parts.length === 0) {
+      audioPayload?.scrub();
       throw new Error("Multimodal request requires at least text, imagePng, or omniAudio.");
+    }
+    if (audioTaint) {
+      req.onAudioTaint?.(audioTaint);
     }
 
     const messages: WireMessage[] = [
@@ -3319,8 +3597,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       { role: "user" as const, content: parts },
     ];
     const statelessSlot = conn.parallelSlots >= 2 ? STATELESS_SLOT_ID : CHAT_SLOT_ID;
-    this.beginActiveTurn("stateless");
-    try {
+    const executeRequest = async (): Promise<ProviderResponse> => {
       const res = await this.postChatCompletion(
         conn,
         {
@@ -3352,6 +3629,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         provider: "local-llama",
         modelId: conn.modelId,
         locality: "local-loopback",
+        ...(audioTaint ? { audioTaint } : {}),
         ...(data.usage
           ? {
               usage: {
@@ -3362,8 +3640,16 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
             }
           : {}),
       };
+    };
+
+    this.beginActiveTurn("stateless");
+    try {
+      return audioPayload
+        ? await withScrubbedOmniAudioPayload(audioPayload, () => executeRequest())
+        : await executeRequest();
     } finally {
       // Strictly clear RAM-only audio payload references immediately after request completes.
+      audioPayload?.scrub();
       scrubMultimodalAudioParts(parts);
       messages.length = 0;
       this.endActiveTurn("stateless");
@@ -3384,6 +3670,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     options: VisionDescribeOptions & {
       omniAudio?: OmniAudioTransportEnvelope | null;
       handsOff?: boolean;
+      onAudioTaint?: (taint: AudioTaintContext) => void;
     },
   ): Promise<string | null> {
     const cfg = this.currentConfig();
@@ -3402,6 +3689,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       content: string | OpenAiMultimodalContentPart[];
     }[];
     let audioPart: OpenAiInputAudioPart | null = null;
+    let audioPayload: OmniAudioInputPayload | null = null;
     if (options.omniAudio) {
       const audioCheck = validateOmniAudioEnvelope(options.omniAudio, {
         handsOff: effectiveHandsOff,
@@ -3410,6 +3698,8 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       if (!audioCheck.ok) {
         throw new Error(audioCheck.reason);
       }
+      audioPayload = audioCheck.payload;
+      options.onAudioTaint?.(audioCheck.taint);
       audioPart = {
         type: "input_audio",
         input_audio: {
@@ -3424,8 +3714,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     }
 
     const statelessSlot = conn.parallelSlots >= 2 ? STATELESS_SLOT_ID : CHAT_SLOT_ID;
-    this.beginActiveTurn("stateless");
-    try {
+    const executeDescribe = async (): Promise<string | null> => {
       const res = await this.postChatCompletion(
         conn,
         {
@@ -3463,7 +3752,15 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
             : "";
       const cleaned = sanitizeVisionOutput(stripThinkingBlocks(rawText));
       return cleaned.length > 0 ? cleaned : null;
+    };
+
+    this.beginActiveTurn("stateless");
+    try {
+      return audioPayload
+        ? await withScrubbedOmniAudioPayload(audioPayload, () => executeDescribe())
+        : await executeDescribe();
     } finally {
+      audioPayload?.scrub();
       if (audioPart) {
         audioPart.input_audio.data = "";
       }

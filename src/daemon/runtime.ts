@@ -654,6 +654,8 @@ export class AstraDaemon {
   private ecosystemHandle: EcosystemSubsystemHandle | null = null;
   private agentQueue: AgentQueueManager | null = null;
   private workspaceManager: IsolatedWorkspaceManager | null = null;
+  private acousticEventLoop: { setHandsOff(active: boolean): void } | null = null;
+  private vmcBridge: { setHandsOff(active: boolean): Promise<unknown> | unknown } | null = null;
   private workflowRecorder: WorkflowRecorder | null = null;
   private workflowRunner: WorkflowRunner | null = null;
   private ipcServer: DaemonIpcServer | null = null;
@@ -1522,6 +1524,24 @@ export class AstraDaemon {
   getWorkspaceManager(): IsolatedWorkspaceManager | null {
     return this.workspaceManager;
   }
+  setAcousticEventLoop(loop: { setHandsOff(active: boolean): void } | null): void {
+    this.acousticEventLoop = loop;
+    if (loop && this.config.value.handsOff) {
+      loop.setHandsOff(true);
+    }
+  }
+  getAcousticEventLoop(): { setHandsOff(active: boolean): void } | null {
+    return this.acousticEventLoop;
+  }
+  setVmcBridge(bridge: { setHandsOff(active: boolean): Promise<unknown> | unknown } | null): void {
+    this.vmcBridge = bridge;
+    if (bridge && this.config.value.handsOff) {
+      void Promise.resolve(bridge.setHandsOff(true)).catch(() => undefined);
+    }
+  }
+  getVmcBridge(): { setHandsOff(active: boolean): Promise<unknown> | unknown } | null {
+    return this.vmcBridge;
+  }
   getWorkflowRecorder(): WorkflowRecorder | null {
     return this.workflowRecorder;
   }
@@ -1572,12 +1592,19 @@ export class AstraDaemon {
       this.safetyHandle?.grantStore.revokeAll("hands-off");
       this.brain?.revokeAllGrants("hands-off");
     }
-    await this.config.update({ handsOff: off });
+    this.acousticEventLoop?.setHandsOff(off);
     this.reach?.station?.setHandsOff(off);
+    this.ipcServer?.getBinaryAudioPlane()?.setHandsOff(off);
+    await Promise.resolve(this.vmcBridge?.setHandsOff(off)).catch(() => undefined);
+    await this.config.update({ handsOff: off });
+    await this.tacticalOfficer?.syncGates().catch(() => undefined);
     if (!off) return;
+    this.spatialBinder?.clearCursorPosition();
     this.brain?.interrupt();
+    await this.guidedCoach?.stop().catch(() => undefined);
     await this.research?.stopAll();
     await this.missions?.stopAll();
+    await this.workspaceManager?.cleanupAllWorktrees("handsOff").catch(() => undefined);
     await this.pauseActiveQueueJobs("hands-off enabled");
   }
   async runQueuedTask(
@@ -4891,22 +4918,7 @@ export class AstraDaemon {
       status: () => this.status(),
       "handsOff.set": async (params) => {
         const off = params["off"] === true;
-        if (off) {
-          this.safetyHandle?.grantStore.revokeAll("hands-off");
-          this.brain?.revokeAllGrants("hands-off");
-        }
-        await this.config.update({ handsOff: off });
-        this.reach?.station?.setHandsOff(off);
-        this.ipcServer?.getBinaryAudioPlane()?.setHandsOff(off);
-        await this.tacticalOfficer?.syncGates().catch(() => undefined);
-        if (off) {
-          this.spatialBinder?.clearCursorPosition();
-          this.brain?.interrupt();
-          await this.guidedCoach?.stop().catch(() => undefined);
-          await this.research?.stopAll();
-          await this.missions?.stopAll();
-          await this.pauseActiveQueueJobs("hands-off enabled");
-        }
+        await this.setHandsOff(off);
         this.ipcServer?.broadcastEvent("config:changed", { path: "handsOff" });
         this.ipcServer?.broadcastEvent("presence:changed", {});
         this.uiBridge.onPresenceChanged?.();

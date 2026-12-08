@@ -138,7 +138,12 @@ import {
 } from "./liveSubtitles.ts";
 import type { PinnedMissionView } from "../core/missionPlan.ts";
 import { SubtitlesOverlayWindow } from "./subtitlesOverlay.ts";
-import { WindowPerchController } from "./windowPerching.ts";
+import {
+  WindowPerchController,
+  resolvePerchBackend as resolveMultiCompositorPerchBackend,
+  toSharedPerchBackend,
+  type MultiCompositorPerchBackend,
+} from "./windowPerching.ts";
 import type { CoachOverlayPayload } from "../core/guidedCoach.ts";
 import { registerAgendaIpc } from "./agendaIpc.ts";
 import { BrowserDeck } from "./browser.ts";
@@ -444,12 +449,12 @@ function syncDesktopCursorGazeTimer(): void {
   desktopCursorGazeTimer.unref();
 }
 
+function resolveCompositorPerchBackend(): MultiCompositorPerchBackend {
+  return resolveMultiCompositorPerchBackend({ env: process.env, platform: process.platform });
+}
+
 function resolvePerchBackend(): PerchBackend {
-  if (linuxDesktopEnv?.isKdeWayland) return "kwin-wayland";
-  if (process.platform === "linux" && linuxDesktopEnv?.sessionType === "wayland") {
-    return "unsupported";
-  }
-  return "electron-bounds";
+  return toSharedPerchBackend(resolveCompositorPerchBackend());
 }
 
 function getEffectivePerchStatus(): PerchStatus {
@@ -695,9 +700,9 @@ function syncWindowPerching(): void {
     return;
   }
   if (!windowPerchController) {
-    const backend = resolvePerchBackend();
+    const compositorBackend = resolveCompositorPerchBackend();
     windowPerchController = new WindowPerchController({
-      backend,
+      backend: compositorBackend,
       sourceIsPhysicalPixels:
         process.platform === "win32" ||
         (process.platform === "linux" && linuxDesktopEnv?.sessionType === "x11"),
@@ -720,6 +725,12 @@ function syncWindowPerching(): void {
             },
           }
         : undefined,
+      wayland: {
+        appId: app.getName(),
+        title: WINDOW_TITLE,
+        env: process.env,
+      },
+      inputRegion: linuxInputRegion,
       getLayout: async () => (await daemon?.getPlatformAdapter()?.windowManager.layout()) ?? null,
       getDisplays: perchDisplaysNow,
       getCursorPoint: () => {
@@ -2387,6 +2398,7 @@ function ensureCoachOverlay(): GuidedCoachOverlayWindow {
 async function setHandsOff(off: boolean): Promise<void> {
   // Synchronous <1ms grant kill-switch before any async IPC/config I/O (`SA-5b`).
   grantKillSwitch.onHandsOff(off);
+  daemon?.getAcousticEventLoop()?.setHandsOff(off);
   void coachOverlayWindow?.setHandsOff(off);
   await vmcBridge?.setHandsOff(off).catch(() => undefined);
   if (attachedMode && attachedClient) {
@@ -2414,6 +2426,7 @@ async function setHandsOff(off: boolean): Promise<void> {
   await daemon?.getGuidedCoach()?.stop().catch(() => undefined);
   await daemon?.getResearch()?.stopAll();
   await daemon?.getMissions()?.stopAll();
+  await daemon?.getWorkspaceManager()?.cleanupAllWorktrees("handsOff").catch(() => undefined);
   await daemon?.pauseActiveQueueJobs("hands-off enabled");
 }
 
@@ -3421,6 +3434,7 @@ async function main(): Promise<void> {
     fromSettingsWindow: settings.fromSettingsWindow,
   });
   vmcBridge = new VmcBridge({ handsOff: config.value.handsOff === true });
+  daemon?.setVmcBridge(vmcBridge);
   vmcBridgeIpc = registerVmcBridgeIpc<Electron.IpcMainInvokeEvent>(ipcMain, {
     bridge: vmcBridge,
     fromTrustedWindow: (event) => settings.fromSettingsWindow(event),

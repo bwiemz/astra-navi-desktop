@@ -24,7 +24,7 @@ import {
 } from "./lectureSummarizer.ts";
 import { forbidden, isBankingOrFinancialOrigin } from "./operateRules.ts";
 import { isNetworkPath } from "./pathIdentity.ts";
-import type { PolicyContext } from "./permissions.ts";
+import { TOOLS, type PolicyContext } from "./permissions.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
 import {
   isBankingWindowTitle,
@@ -55,9 +55,9 @@ import {
  */
 
 export const DIRECT_HAND_TOOLS = {
-  ideContext: "ide_context",
-  browserTab: "browser_tab",
-  summarizeLecture: "summarize_lecture",
+  ideContext: TOOLS.ideContext,
+  browserTab: TOOLS.browserTab,
+  summarizeLecture: TOOLS.summarizeLecture,
 } as const;
 
 export type DirectHandToolName = (typeof DIRECT_HAND_TOOLS)[keyof typeof DIRECT_HAND_TOOLS];
@@ -865,7 +865,7 @@ export function createDirectHandTools(
   services: DirectHandsServices = {},
 ): ChatSessionModelFunctions {
   return {
-    [DIRECT_HAND_TOOLS.ideContext]: defineChatSessionFunction({
+    [TOOLS.ideContext]: defineChatSessionFunction({
       description:
         "Read-only snapshot of the active IDE file, cursor symbol, compiler/linter diagnostics, and git status/diff stat. Strips secrets/tokens and never modifies files.",
       params: {
@@ -918,7 +918,7 @@ export function createDirectHandTools(
       ),
     }),
 
-    [DIRECT_HAND_TOOLS.browserTab]: defineChatSessionFunction({
+    [TOOLS.browserTab]: defineChatSessionFunction({
       description:
         "Read-only snapshot of the active browser tab title, URL, and visible text (excludes private/incognito and banking tabs). Output is always treated as untrusted external content.",
       params: {
@@ -959,7 +959,7 @@ export function createDirectHandTools(
       ),
     }),
 
-    [DIRECT_HAND_TOOLS.summarizeLecture]: defineChatSessionFunction({
+    [TOOLS.summarizeLecture]: defineChatSessionFunction({
       description:
         "Quarantined local-file audio/video lecture summarizer. Accepts ONLY local audio/video files (never URLs, streams, playlists, network shares, or symlinks), extracts audio with ffmpeg into temporary scratch storage, and returns a quarantined summary tagged with audioTaint.",
       params: {
