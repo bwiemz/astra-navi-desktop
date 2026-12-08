@@ -87,6 +87,25 @@ public struct MicActiveClient: Codable, Sendable, Equatable {
     }
 }
 
+public struct CoreAudioProcessSnapshot: Codable, Sendable, Equatable {
+    public let pid: Int
+    public let bundleID: String?
+    public let isRunningInput: Bool
+    public let isRunningOutput: Bool
+
+    public init(
+        pid: Int,
+        bundleID: String?,
+        isRunningInput: Bool,
+        isRunningOutput: Bool
+    ) {
+        self.pid = pid
+        self.bundleID = bundleID
+        self.isRunningInput = isRunningInput
+        self.isRunningOutput = isRunningOutput
+    }
+}
+
 public struct MediaStatePayload: Codable, Sendable, Equatable {
     public let mediaPlaying: Bool
     public let players: [MediaPlayerInfo]
@@ -423,10 +442,163 @@ public enum MacProbes {
         }
         return "CoreAudio Input"
     }
+    @available(macOS 14.2, *)
+    private static func queryProcessPid(_ processObjID: AudioObjectID) -> Int? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyPID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var pid: pid_t = 0
+        var size = UInt32(MemoryLayout<pid_t>.size)
+        let status = AudioObjectGetPropertyData(processObjID, &addr, 0, nil, &size, &pid)
+        guard status == noErr, pid > 0 else { return nil }
+        return Int(pid)
+    }
+
+    @available(macOS 14.2, *)
+    private static func queryProcessBoolFlag(
+        _ processObjID: AudioObjectID,
+        selector: AudioObjectPropertySelector
+    ) -> Bool {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: selector,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var running: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(processObjID, &addr, 0, nil, &size, &running) == noErr else {
+            return false
+        }
+        return running != 0
+    }
+
+    @available(macOS 14.2, *)
+    private static func queryProcessBundleID(_ processObjID: AudioObjectID) -> String? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyBundleID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var unmanagedBundleID: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        let status = withUnsafeMutablePointer(to: &unmanagedBundleID) { ptr in
+            AudioObjectGetPropertyData(processObjID, &addr, 0, nil, &size, ptr)
+        }
+        guard status == noErr, let cfStr = unmanagedBundleID?.takeRetainedValue() else {
+            return nil
+        }
+        let trimmed = (cfStr as String).trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    @available(macOS 14.2, *)
+    private static func queryRunningAudioProcesses() -> [CoreAudioProcessSnapshot]? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyProcessObjectList,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        let sysObj = AudioObjectID(kAudioObjectSystemObject)
+        guard AudioObjectGetPropertyDataSize(sysObj, &addr, 0, nil, &size) == noErr else {
+            return nil
+        }
+        if size == 0 {
+            return []
+        }
+        let count = Int(size) / MemoryLayout<AudioObjectID>.size
+        guard count > 0 else { return [] }
+        var processObjects = [AudioObjectID](repeating: 0, count: count)
+        var readSize = size
+        let dataStatus = processObjects.withUnsafeMutableBytes { rawBuf -> OSStatus in
+            guard let base = rawBuf.baseAddress else { return -1 }
+            return AudioObjectGetPropertyData(sysObj, &addr, 0, nil, &readSize, base)
+        }
+        guard dataStatus == noErr else { return nil }
+
+        let actualCount = min(count, Int(readSize) / MemoryLayout<AudioObjectID>.size)
+        var snapshots: [CoreAudioProcessSnapshot] = []
+        snapshots.reserveCapacity(actualCount)
+        for idx in 0..<actualCount {
+            let procObj = processObjects[idx]
+            guard procObj != AudioObjectID(kAudioObjectUnknown) else { continue }
+            guard let pid = queryProcessPid(procObj) else { continue }
+            let isInput = queryProcessBoolFlag(procObj, selector: kAudioProcessPropertyIsRunningInput)
+            let isOutput = queryProcessBoolFlag(procObj, selector: kAudioProcessPropertyIsRunningOutput)
+            if !isInput && !isOutput { continue }
+            let bundleID = queryProcessBundleID(procObj)
+            snapshots.append(
+                CoreAudioProcessSnapshot(
+                    pid: pid,
+                    bundleID: bundleID,
+                    isRunningInput: isInput,
+                    isRunningOutput: isOutput
+                )
+            )
+        }
+        return snapshots
+    }
     #endif
 
-    public static func queryMediaState() -> MediaStatePayload {
+    /// Builds a `MediaStatePayload` from CoreAudio process snapshots while excluding `selfPid`
+    /// and any caller-supplied `excludePids` so Call-Hushing never self-triggers on Astra's own mic.
+    public static func buildMediaStateFromProcesses(
+        _ processes: [CoreAudioProcessSnapshot],
+        selfPid: Int,
+        excludePids: Set<Int> = []
+    ) -> MediaStatePayload {
+        var micClients: [MicActiveClient] = []
+        var activePlayers: [MediaPlayerInfo] = []
+        var seenMicPids = Set<Int>()
+        var seenOutputPids = Set<Int>()
+
+        for proc in processes {
+            guard proc.pid > 0 else { continue }
+            if proc.pid == selfPid || excludePids.contains(proc.pid) { continue }
+            let trimmedBundle: String?
+            if let rawBundle = proc.bundleID?.trimmingCharacters(in: .whitespacesAndNewlines), !rawBundle.isEmpty {
+                trimmedBundle = rawBundle
+            } else {
+                trimmedBundle = nil
+            }
+            let appLabel = trimmedBundle ?? "pid:\(proc.pid)"
+            if proc.isRunningInput && seenMicPids.insert(proc.pid).inserted {
+                micClients.append(
+                    MicActiveClient(
+                        pid: proc.pid,
+                        app: appLabel,
+                        streamName: trimmedBundle ?? "coreaudio-process-input"
+                    )
+                )
+            }
+            if proc.isRunningOutput && seenOutputPids.insert(proc.pid).inserted {
+                activePlayers.append(MediaPlayerInfo(player: appLabel, status: "playing"))
+            }
+        }
+
+        return MediaStatePayload(
+            mediaPlaying: !activePlayers.isEmpty,
+            players: activePlayers,
+            micActive: !micClients.isEmpty,
+            micActiveClients: micClients,
+            source: "coreaudio-process-list"
+        )
+    }
+
+    public static func queryMediaState(excludePids: Set<Int> = []) -> MediaStatePayload {
         #if os(macOS)
+        if #available(macOS 14.2, *) {
+            if let snapshots = queryRunningAudioProcesses() {
+                let selfPid = Int(ProcessInfo.processInfo.processIdentifier)
+                return buildMediaStateFromProcesses(
+                    snapshots,
+                    selfPid: selfPid,
+                    excludePids: excludePids
+                )
+            }
+        }
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
             mScope: kAudioObjectPropertyScopeGlobal,

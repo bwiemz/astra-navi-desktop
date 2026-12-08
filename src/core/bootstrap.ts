@@ -17,6 +17,9 @@ import { windowsSystemProgram } from "./windowsPrograms.ts";
 
 const execFileAsync = promisify(execFile);
 
+/** Canonical reverse-DNS desktop application ID unified across Wayland, Flatpak, Electron, and XDG autostart. */
+export const CANONICAL_APP_ID = "app.astranavi.Desktop" as const;
+
 export type BootstrapTask = "voice" | "voice-onnx" | "ocr" | "launcher" | "browser-bridge" | "all";
 
 export interface BootstrapProgress {
@@ -192,7 +195,60 @@ export function launcherTargetPath(deps: BootstrapDeps = {}): string {
   if (env.platform === "darwin") {
     return join(env.home, "Applications", "Astra Navi Desktop.command");
   }
-  return join(env.xdgDataHome, "applications", "astra-navi-desktop.desktop");
+  return join(env.xdgDataHome, "applications", `${CANONICAL_APP_ID}.desktop`);
+}
+
+/** Verifies real compiled `darwin-hands` binary existence on disk instead of assuming macOS readiness. */
+export function hasNativeDarwinHandsBinary(
+  appRoot: string,
+  env: NodeJS.ProcessEnv = process.env,
+  resourcesPath?: string,
+  checkExists: (path: string) => boolean = existsSync,
+): boolean {
+  const candidates = [
+    env["ASTRA_NAVI_DARWIN_HANDS_BIN"],
+    join(appRoot, "hands", "darwin-hands-native", "bin", "darwin-hands"),
+    join(appRoot, "hands", "darwin-hands-native", ".build", "release", "darwin-hands"),
+    join(appRoot, "hands", "darwin-hands-native", ".build", "debug", "darwin-hands"),
+    ...(resourcesPath
+      ? [
+          join(resourcesPath, "hands", "darwin-hands-native", "bin", "darwin-hands"),
+          join(resourcesPath, "hands", "darwin-hands-native", ".build", "release", "darwin-hands"),
+        ]
+      : []),
+  ].filter((p): p is string => typeof p === "string" && p.trim().length > 0);
+  return candidates.some((candidate) => checkExists(candidate));
+}
+
+function hasNativeWinHandsBinary(
+  appRoot: string,
+  env: NodeJS.ProcessEnv = process.env,
+  resourcesPath?: string,
+  checkExists: (path: string) => boolean = existsSync,
+): boolean {
+  const candidates = [
+    env["ASTRA_NAVI_WIN_HANDS_BIN"],
+    join(appRoot, "hands", "win-hands-native", "win-hands.exe"),
+    join(appRoot, "hands", "win-hands-native", "bin", "win-hands.exe"),
+    join(
+      appRoot,
+      "hands",
+      "win-hands-native",
+      "bin",
+      "Release",
+      "net9.0",
+      "win-x64",
+      "publish",
+      "win-hands.exe",
+    ),
+    ...(resourcesPath
+      ? [
+          join(resourcesPath, "hands", "win-hands-native", "win-hands.exe"),
+          join(resourcesPath, "hands", "win-hands-native", "bin", "win-hands.exe"),
+        ]
+      : []),
+  ].filter((p): p is string => typeof p === "string" && p.trim().length > 0);
+  return candidates.some((candidate) => checkExists(candidate));
 }
 
 /** True when the optional Qwen-TTS Python environment exists and finished installing `qwen-tts`. */
@@ -254,12 +310,14 @@ export async function checkBootstrapStatus(deps: BootstrapDeps = {}): Promise<Bo
   const onnxSpeechDir = join(env.modelsRoot, "speech");
   const nativeLinuxBin = join(env.appRoot, "hands", "linux-hands-native", "target", "release", "linux-hands");
   const bundledLinuxBin = join(env.appRoot, "hands", "linux-hands-native", "bin", "linux-hands");
-  const nativeWinBin = join(env.appRoot, "hands", "win-hands-native", "bin", "Release", "net9.0", "win-x64", "publish", "win-hands.exe");
+  const resourcesPath = deps.appRoot
+    ? undefined
+    : (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
   const handsNativeReady =
     env.platform === "win32"
-      ? existsSync(nativeWinBin)
+      ? hasNativeWinHandsBinary(env.appRoot, env.processEnv, resourcesPath)
       : env.platform === "darwin"
-        ? true
+        ? hasNativeDarwinHandsBinary(env.appRoot, env.processEnv, resourcesPath)
         : existsSync(bundledLinuxBin) || existsSync(nativeLinuxBin);
 
   return {
@@ -514,25 +572,36 @@ async function setupLauncher(env: ReturnType<typeof resolveEnv>): Promise<string
     );
     chmodSync(target, 0o755);
   } else {
-    const iconDest = join(env.xdgDataHome, "icons", "hicolor", "256x256", "apps", "astra-navi-desktop.png");
+    const iconDir = join(env.xdgDataHome, "icons", "hicolor", "256x256", "apps");
+    const canonicalIconDest = join(iconDir, `${CANONICAL_APP_ID}.png`);
+    const legacyIconDest = join(iconDir, "astra-navi-desktop.png");
     const iconSrc = join(env.appRoot, "assets", "icon.png");
     await mkdir(dirname(target), { recursive: true });
-    await mkdir(dirname(iconDest), { recursive: true });
+    await mkdir(iconDir, { recursive: true });
     if (existsSync(iconSrc)) {
-      await copyFile(iconSrc, iconDest);
+      await copyFile(iconSrc, canonicalIconDest);
+      await copyFile(iconSrc, legacyIconDest);
     }
-    const execScript = join(env.appRoot, "scripts", "launch.sh");
+    const appImagePath = env.processEnv["APPIMAGE"]?.trim();
+    const devScript = join(env.appRoot, "scripts", "launch.sh");
+    const isDevNodeRuntime = /^(?:node|electron)$/i.test(basename(process.execPath));
+    const execTarget =
+      appImagePath && appImagePath.startsWith("/")
+        ? appImagePath
+        : !existsSync(devScript) && !isDevNodeRuntime
+          ? process.execPath
+          : devScript;
     const entry = [
       "[Desktop Entry]",
       "Type=Application",
       "Name=Astra Navi Desktop",
       "GenericName=Local AI Navigator",
       "Comment=Local-first AI desktop companion with 3D MMD avatar.",
-      `Exec=${desktopExecEscape(execScript)}`,
+      `Exec=${desktopExecEscape(execTarget)}`,
       "Icon=astra-navi-desktop",
       "Terminal=false",
       "Categories=Utility;",
-      "StartupWMClass=astra-navi-desktop",
+      `StartupWMClass=${CANONICAL_APP_ID}`,
       "StartupNotify=false",
       "",
     ].join("\n");

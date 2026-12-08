@@ -436,6 +436,10 @@ export interface MacOsAudioCaptureOptions {
   format?: MacOsAudioCaptureFormat;
   /** Optional AVFoundation audio input index or device name used only for the `ffmpeg` fallback. */
   avfoundationInput?: string;
+  /** Additional PIDs (e.g. Electron audio/TTS worker PIDs) to exclude from macOS CoreAudio Process Tap. */
+  excludePids?: readonly number[];
+  /** Exclude the current host process (`process.pid`) on system audio capture (default `true`). */
+  excludeSelfPid?: boolean;
 }
 
 export interface MacOsAudioCapturePlan {
@@ -447,6 +451,7 @@ export interface MacOsAudioCapturePlan {
   rate: number;
   channels: number;
   format: MacOsAudioCaptureFormat;
+  excludePids?: number[];
 }
 
 export interface MacOsAudioCaptureResolveDeps {
@@ -460,6 +465,7 @@ export interface MacOsAudioCaptureResolveDeps {
   ) => { ok: true; resolvedPath: string } | { ok: false; reason: string };
   resolvePathExecutable?: (name: string, env: NodeJS.ProcessEnv) => string | null;
   allowedBinaryRoots?: readonly string[];
+  selfPid?: number;
 }
 
 const AVFOUNDATION_INPUT_RE = /^[A-Za-z0-9_.\s-]{1,64}$/;
@@ -624,6 +630,33 @@ export function resolveMacOsAudioCapturePlan(
   if (candidateNative) {
     const validation = validateBinary(candidateNative);
     if (validation.ok) {
+      const seenExcludePids = new Set<number>();
+      const effectiveExcludePids: number[] = [];
+      const addExcludePid = (pid: number | undefined): void => {
+        if (
+          typeof pid === "number" &&
+          Number.isInteger(pid) &&
+          pid > 0 &&
+          pid <= 0x7fffffff &&
+          !seenExcludePids.has(pid)
+        ) {
+          seenExcludePids.add(pid);
+          effectiveExcludePids.push(pid);
+        }
+      };
+      const includeSelf =
+        options.excludeSelfPid !== undefined
+          ? options.excludeSelfPid
+          : normalizedSource === "system";
+      if (includeSelf) {
+        addExcludePid(deps.selfPid ?? process.pid);
+      }
+      if (options.excludePids) {
+        for (const pid of options.excludePids) {
+          addExcludePid(pid);
+        }
+      }
+
       const args = [
         "capture-audio",
         "--rate",
@@ -633,6 +666,7 @@ export function resolveMacOsAudioCapturePlan(
         "--source",
         normalizedSource,
         ...(format !== "s16le" ? ["--format", format] : []),
+        ...effectiveExcludePids.flatMap((pid) => ["--exclude-pid", String(pid)]),
       ];
       return {
         backend: "darwin-hands",
@@ -643,6 +677,7 @@ export function resolveMacOsAudioCapturePlan(
         rate,
         channels,
         format,
+        ...(effectiveExcludePids.length > 0 ? { excludePids: effectiveExcludePids } : {}),
       };
     }
     nativeRejectReason = validation.reason;
@@ -1297,7 +1332,7 @@ export class MacOsPlatformAdapter implements PlatformAdapter {
         diagnostics: () => sup.diagnostics(),
         queryMediaState: async () => {
           const res = await sup.withFallback<NativeMediaStateResult>(
-            (s) => s.queryMediaState(),
+            (s) => s.queryMediaState({ excludePids: [process.pid] }),
             async () => {
               const playing = await this.media.nowPlaying().catch(() => []);
               return {

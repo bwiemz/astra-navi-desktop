@@ -167,6 +167,8 @@ describe("Phase 3 Track 4b: macOS CoreAudio spawnCapture parity in macos.ts", ()
       "system",
       "--format",
       "f32le",
+      "--exclude-pid",
+      String(process.pid),
     ]);
   });
 
@@ -421,6 +423,8 @@ describe("Phase 3 Track 4b: macOS CoreAudio spawnCapture parity in macos.ts", ()
       "1",
       "--source",
       "system",
+      "--exclude-pid",
+      String(process.pid),
     ]);
     ears.stop();
 

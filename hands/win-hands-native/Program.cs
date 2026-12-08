@@ -252,6 +252,11 @@ internal static class Program
             return RunBinaryServeLoop();
         }
 
+        if (args.Length > 0 && args[0] == "wasapi-capture")
+        {
+            return WasapiCaptureCli.Run(args.Length > 1 ? args[1..] : Array.Empty<string>());
+        }
+
         // Use BOM-free UTF-8 stream readers/writers without mutating the parent Windows console's
         // shared codepage (SetConsoleCP(65001) causes .NET Framework hosts to emit a stdin UTF-8 BOM).
         var utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
@@ -265,7 +270,7 @@ internal static class Program
 
         if (args.Length == 0)
         {
-            Console.Error.WriteLine("Usage: win-hands [serve | --serve | <verb>]");
+            Console.Error.WriteLine("Usage: win-hands [serve | --serve | wasapi-capture [options] | <verb>]");
             return 2;
         }
 

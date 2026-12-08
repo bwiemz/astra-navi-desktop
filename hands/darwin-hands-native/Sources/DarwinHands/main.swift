@@ -19,7 +19,7 @@ if !dangerousEnv.isEmpty {
 let args = Array(CommandLine.arguments.dropFirst())
 
 guard let first = args.first else {
-    let usage = "Usage: darwin-hands [ping | version | audio-capture-info | capture-audio [--rate 16000] [--channels 1] [--source mic|system] [--format s16le|f32le] | serve [--auth-fd 3]]\n"
+    let usage = "Usage: darwin-hands [ping | version | audio-capture-info | capture-audio [--rate 16000] [--channels 1] [--source mic|system] [--format s16le|f32le] [--exclude-pid <pid>] | serve [--auth-fd 3]]\n"
     if let data = usage.data(using: .utf8) {
         FileHandle.standardError.write(data)
     }
