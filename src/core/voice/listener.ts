@@ -4,6 +4,7 @@ import {
   type HouseholdIsolationManager,
   type HouseholdProfile,
 } from "../household.ts";
+import { MIB, type ResourceGovernor } from "../resourceGovernor.ts";
 import {
   computeRms,
   type BargeInController,
@@ -34,6 +35,13 @@ export const MOONSHINE_V2_STT_MODELS = {
 } as const;
 export type MoonshineV2ModelTier = keyof typeof MOONSHINE_V2_STT_MODELS;
 
+/** Pipecat `smart-turn-v3` semantic endpointing model identifier (`int8` CPU ONNX). */
+export const SMART_TURN_V3_MODEL_ID = "pipecat-ai/smart-turn-v3" as const;
+export const SMART_TURN_V3_PAUSE_TRIGGER_MS = 180;
+export const SMART_TURN_V3_MAX_HOLD_MS = 1_400;
+export const SMART_TURN_V3_NEUTRAL_SILENCE_MS = 700;
+const SMART_TURN_V3_MAX_AUDIO_MS = 8_000;
+
 export interface MoonshineStreamingEvent {
   text: string;
   stablePrefix: string;
@@ -43,18 +51,51 @@ export interface MoonshineStreamingEvent {
   modelId: string;
 }
 
+export interface MoonshineStreamingDecodeState {
+  stepIndex: number;
+  totalSamples: number;
+  windowSamples: number;
+  committedPrefix: string;
+  isFinal: boolean;
+}
+
+export interface MoonshineStreamingGateStats {
+  windowCapacitySamples: number;
+  ringFilledSamples: number;
+  totalSamples: number;
+  decodeCalls: number;
+  maxDecodedWindowSamples: number;
+  committedPrefix: string;
+  latestText: string;
+}
+
 export interface MoonshineV2StreamingGateOptions {
   tier?: MoonshineV2ModelTier;
   sampleRate?: number;
   /** Minimum new audio ms before re-evaluating streaming partial decode (default 160 ms). */
   hopMs?: number;
+  /** Bounded sliding window capacity in ms (default 4000 ms) — prevents O(N^2) re-decoding. */
+  windowMs?: number;
   /** Minimum active RMS level when explicit Silero-VAD probability is omitted (default 0.015). */
   minSpeechRms?: number;
-  /** Trailing silence ms required to commit a final utterance (default 480 ms). */
+  /** Trailing silence ms required to auto-commit when `autoFlushOnSilence` is true (default 480 ms). */
   endSilenceMs?: number;
+  /** Whether internal silence duration triggers `flush()` automatically (default `true`). */
+  autoFlushOnSilence?: boolean;
   /** Number of consecutive hypotheses that must agree on a token prefix before committing it (default 2). */
   stabilityWindow?: number;
-  decodeWindow: (pcm16k: Float32Array) => Promise<string>;
+  /**
+   * Optional stateful incremental frame decoder receiving ONLY the newly arrived delta samples
+   * since the previous decode step (O(hop) per frame). When omitted, falls back to bounded
+   * sliding-window `decodeWindow` (O(windowCapacity), never O(N^2)).
+   */
+  decodeStep?: (deltaPcm16k: Float32Array, state: MoonshineStreamingDecodeState) => Promise<string>;
+  /** Bounded sliding-window decoder (receives at most `windowMs` of trailing 16 kHz audio). */
+  decodeWindow?: (pcm16k: Float32Array) => Promise<string>;
+  /** Optional `ResourceGovernor` (or lazy getter) registering `"voice:stt:moonshine-v2"` in `onnxPool`. */
+  resourceGovernor?: ResourceGovernor | (() => ResourceGovernor | null);
+  /** Optional disposer invoked by `ResourceGovernor.onnxPool` after 5-min idle eviction. */
+  onDisposeSession?: () => Promise<void> | void;
   onPartial?: (event: MoonshineStreamingEvent) => void;
   onFinal?: (event: MoonshineStreamingEvent) => void;
 }
@@ -71,6 +112,34 @@ function commonWordPrefix(a: string, b: string): string {
   return shared.join(" ");
 }
 
+function mergeOverlappingTranscript(anchor: string, windowText: string): string {
+  const cleanAnchor = anchor.trim();
+  const cleanWindow = windowText.trim();
+  if (!cleanAnchor) return cleanWindow;
+  if (!cleanWindow) return cleanAnchor;
+  const anchorWords = cleanAnchor.split(/\s+/);
+  const windowWords = cleanWindow.split(/\s+/);
+  const maxOverlap = Math.min(anchorWords.length, windowWords.length);
+  let overlap = 0;
+  for (let len = maxOverlap; len >= 1; len -= 1) {
+    let matches = true;
+    for (let i = 0; i < len; i += 1) {
+      if (
+        anchorWords[anchorWords.length - len + i]?.toLowerCase() !==
+        windowWords[i]?.toLowerCase()
+      ) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) {
+      overlap = len;
+      break;
+    }
+  }
+  return [...anchorWords, ...windowWords.slice(overlap)].join(" ");
+}
+
 function frameRms(samples: Float32Array): number {
   if (samples.length === 0) return 0;
   let sumSq = 0;
@@ -82,64 +151,237 @@ function frameRms(samples: Float32Array): number {
 }
 
 /**
- * Moonshine v2 Streaming ASR Gate:
- * Buffers 16 kHz microphone frames, gates decoding on VAD/RMS speech activity,
- * stabilizes streaming partials across consecutive hop windows, and commits
- * finalized utterances once end-of-speech silence elapses.
+ * Stateful Moonshine v2 Streaming ASR Gate (`VO-1`):
+ * Maintains a fixed pre-allocated circular sliding-window ring buffer (zero O(N^2) chunk
+ * re-concatenation), supports O(hop) stateful incremental `decodeStep` or bounded sliding-window
+ * `decodeWindow`, anchors committed prefixes across window slides, and exposes explicit `flush()`
+ * on turn commit.
  */
 export class MoonshineV2StreamingGate {
   readonly modelId: string;
   private readonly sampleRate: number;
   private readonly hopSamples: number;
+  private readonly windowCapacity: number;
   private readonly minSpeechRms: number;
   private readonly endSilenceMs: number;
+  private readonly autoFlushOnSilence: boolean;
   private readonly stabilityWindow: number;
-  private readonly decodeWindow: (pcm16k: Float32Array) => Promise<string>;
+  private readonly decodeStep?: (
+    deltaPcm16k: Float32Array,
+    state: MoonshineStreamingDecodeState,
+  ) => Promise<string>;
+  private readonly decodeWindow?: (pcm16k: Float32Array) => Promise<string>;
+  private readonly resourceGovernorSource?: ResourceGovernor | (() => ResourceGovernor | null);
+  private readonly onDisposeSession?: () => Promise<void> | void;
   private readonly onPartial?: (event: MoonshineStreamingEvent) => void;
   private readonly onFinal?: (event: MoonshineStreamingEvent) => void;
 
+  /** Pre-allocated circular sliding-window ring buffer (fixed O(1) memory). */
+  private readonly ringBuffer: Float32Array;
+  /** Pre-allocated linear scratch view for bounded window reads (zero per-hop heap churn). */
+  private readonly scratchWindow: Float32Array;
+  /** Pre-allocated incremental delta scratch buffer for stateful `decodeStep`. */
+  private deltaScratch: Float32Array;
+
   private active = false;
-  private chunks: Float32Array[] = [];
+  private ringWritePos = 0;
+  private ringFilled = 0;
   private totalSamples = 0;
   private samplesSinceDecode = 0;
+  private stepIndex = 0;
+  private decodeCalls = 0;
+  private maxDecodedWindowSamples = 0;
   private silenceMs = 0;
   private recentHypotheses: string[] = [];
   private committedPrefix = "";
+  private anchoredPrefix = "";
+  private lastHypothesis = "";
+  private poolRegistered = false;
 
   constructor(options: MoonshineV2StreamingGateOptions) {
+    if (!options.decodeStep && !options.decodeWindow) {
+      throw new Error("MoonshineV2StreamingGate requires either decodeStep or decodeWindow.");
+    }
     this.modelId = MOONSHINE_V2_STT_MODELS[options.tier ?? "small"];
     this.sampleRate = options.sampleRate ?? SAMPLE_RATE;
     this.hopSamples = Math.max(320, Math.round((this.sampleRate * (options.hopMs ?? 160)) / 1000));
+    const windowMs = Math.max(800, Math.min(12_000, options.windowMs ?? 4_000));
+    this.windowCapacity = Math.max(
+      this.hopSamples * 2,
+      Math.round((this.sampleRate * windowMs) / 1000),
+    );
     this.minSpeechRms = Math.max(0.002, options.minSpeechRms ?? 0.015);
     this.endSilenceMs = Math.max(120, options.endSilenceMs ?? 480);
+    this.autoFlushOnSilence = options.autoFlushOnSilence ?? true;
     this.stabilityWindow = Math.max(1, Math.min(5, options.stabilityWindow ?? 2));
+    this.decodeStep = options.decodeStep;
     this.decodeWindow = options.decodeWindow;
+    this.resourceGovernorSource = options.resourceGovernor;
+    this.onDisposeSession = options.onDisposeSession;
     this.onPartial = options.onPartial;
     this.onFinal = options.onFinal;
+
+    this.ringBuffer = new Float32Array(this.windowCapacity);
+    this.scratchWindow = new Float32Array(this.windowCapacity);
+    this.deltaScratch = new Float32Array(Math.max(this.hopSamples * 2, 4096));
   }
 
   get isSpeaking(): boolean {
     return this.active;
   }
 
+  /** Latest non-empty partial or stabilized hypothesis for real-time semantic endpointing. */
+  get latestText(): string {
+    return this.lastHypothesis || this.committedPrefix;
+  }
+
+  getStats(): MoonshineStreamingGateStats {
+    return {
+      windowCapacitySamples: this.windowCapacity,
+      ringFilledSamples: this.ringFilled,
+      totalSamples: this.totalSamples,
+      decodeCalls: this.decodeCalls,
+      maxDecodedWindowSamples: this.maxDecodedWindowSamples,
+      committedPrefix: this.committedPrefix,
+      latestText: this.latestText,
+    };
+  }
+
   reset(): void {
     this.active = false;
-    this.chunks = [];
+    this.ringWritePos = 0;
+    this.ringFilled = 0;
     this.totalSamples = 0;
     this.samplesSinceDecode = 0;
+    this.stepIndex = 0;
     this.silenceMs = 0;
     this.recentHypotheses = [];
     this.committedPrefix = "";
+    this.anchoredPrefix = "";
+    this.lastHypothesis = "";
   }
 
-  private mergeBuffer(): Float32Array {
-    const out = new Float32Array(this.totalSamples);
-    let offset = 0;
-    for (const chunk of this.chunks) {
-      out.set(chunk, offset);
-      offset += chunk.length;
+  async dispose(): Promise<void> {
+    this.reset();
+    this.resolveOnnxPool()?.unregister("voice:stt:moonshine-v2");
+    this.poolRegistered = false;
+    await this.onDisposeSession?.();
+  }
+
+  private resolveOnnxPool() {
+    const gov =
+      typeof this.resourceGovernorSource === "function"
+        ? this.resourceGovernorSource()
+        : this.resourceGovernorSource;
+    return gov?.onnxPool ?? null;
+  }
+
+  private ensurePoolRegistered(): void {
+    if (this.poolRegistered) return;
+    const pool = this.resolveOnnxPool();
+    if (!pool) return;
+    this.poolRegistered = true;
+    pool.register({
+      id: "voice:stt:moonshine-v2",
+      label: `Moonshine v2 Streaming ASR (${this.modelId})`,
+      executionProvider: "cpu",
+      estimatedRamBytes: 120 * MIB,
+      estimatedVramBytes: 0,
+      priority: 12,
+      dispose: async () => {
+        this.poolRegistered = false;
+        this.reset();
+        await this.onDisposeSession?.();
+      },
+    });
+  }
+
+  private appendToRing(samples: Float32Array): void {
+    const cap = this.windowCapacity;
+    if (samples.length >= cap) {
+      // Frame larger than entire sliding window: anchor committed prefix and keep trailing `cap`.
+      if (this.committedPrefix.length > this.anchoredPrefix.length) {
+        this.anchoredPrefix = this.committedPrefix;
+      }
+      this.ringBuffer.set(samples.subarray(samples.length - cap), 0);
+      this.ringWritePos = 0;
+      this.ringFilled = cap;
+      return;
     }
-    return out;
+
+    const willSlide = this.ringFilled + samples.length > cap;
+    if (willSlide && this.committedPrefix.length > this.anchoredPrefix.length) {
+      // Anchor stabilized words before oldest samples rotate out of the circular window.
+      this.anchoredPrefix = this.committedPrefix;
+    }
+
+    const firstPart = Math.min(samples.length, cap - this.ringWritePos);
+    this.ringBuffer.set(samples.subarray(0, firstPart), this.ringWritePos);
+    const remaining = samples.length - firstPart;
+    if (remaining > 0) {
+      this.ringBuffer.set(samples.subarray(firstPart), 0);
+      this.ringWritePos = remaining;
+    } else {
+      this.ringWritePos = (this.ringWritePos + firstPart) % cap;
+    }
+    this.ringFilled = Math.min(cap, this.ringFilled + samples.length);
+  }
+
+  private readTailFromRing(sampleCount: number, target: Float32Array): Float32Array {
+    const count = Math.min(sampleCount, this.ringFilled, target.length);
+    if (count <= 0) return target.subarray(0, 0);
+    const cap = this.windowCapacity;
+    const startPos = (this.ringWritePos - count + cap) % cap;
+    if (startPos + count <= cap) {
+      target.set(this.ringBuffer.subarray(startPos, startPos + count), 0);
+    } else {
+      const firstPart = cap - startPos;
+      target.set(this.ringBuffer.subarray(startPos, cap), 0);
+      target.set(this.ringBuffer.subarray(0, count - firstPart), firstPart);
+    }
+    return target.subarray(0, count);
+  }
+
+  private async runBoundedDecode(isFinal: boolean): Promise<string> {
+    this.ensurePoolRegistered();
+    const pool = this.resolveOnnxPool();
+    const leased = pool?.acquire("voice:stt:moonshine-v2") === true;
+    try {
+      this.decodeCalls += 1;
+      let rawText: string;
+      if (this.decodeStep) {
+        const deltaLen = Math.min(
+          Math.max(0, this.samplesSinceDecode),
+          this.ringFilled,
+        );
+        if (deltaLen > this.deltaScratch.length) {
+          this.deltaScratch = new Float32Array(Math.min(this.windowCapacity, deltaLen));
+        }
+        const deltaView = this.readTailFromRing(deltaLen, this.deltaScratch);
+        this.maxDecodedWindowSamples = Math.max(this.maxDecodedWindowSamples, deltaView.length);
+        rawText = (
+          await this.decodeStep(deltaView, {
+            stepIndex: this.stepIndex,
+            totalSamples: this.totalSamples,
+            windowSamples: this.ringFilled,
+            committedPrefix: this.committedPrefix,
+            isFinal,
+          })
+        ).trim();
+      } else if (this.decodeWindow) {
+        const windowView = this.readTailFromRing(this.ringFilled, this.scratchWindow);
+        this.maxDecodedWindowSamples = Math.max(this.maxDecodedWindowSamples, windowView.length);
+        rawText = (await this.decodeWindow(windowView)).trim();
+      } else {
+        rawText = "";
+      }
+      this.stepIndex += 1;
+      pool?.touch("voice:stt:moonshine-v2");
+      if (!rawText) return this.anchoredPrefix;
+      return this.anchoredPrefix ? mergeOverlappingTranscript(this.anchoredPrefix, rawText) : rawText;
+    } finally {
+      if (leased) pool?.release("voice:stt:moonshine-v2");
+    }
   }
 
   async pushFrame(
@@ -159,7 +401,7 @@ export class MoonshineV2StreamingGate {
       this.silenceMs = 0;
     }
 
-    this.chunks.push(new Float32Array(samples));
+    this.appendToRing(samples);
     this.totalSamples += samples.length;
     this.samplesSinceDecode += samples.length;
 
@@ -167,16 +409,17 @@ export class MoonshineV2StreamingGate {
       this.silenceMs = 0;
     } else {
       this.silenceMs += frameMs;
-      if (this.silenceMs >= this.endSilenceMs) {
+      if (this.autoFlushOnSilence && this.silenceMs >= this.endSilenceMs) {
         return this.flush();
       }
     }
 
     if (this.samplesSinceDecode < this.hopSamples) return null;
-    this.samplesSinceDecode = 0;
 
-    const hypothesis = (await this.decodeWindow(this.mergeBuffer())).trim();
+    const hypothesis = await this.runBoundedDecode(false);
+    this.samplesSinceDecode = 0;
     if (!hypothesis) return null;
+    this.lastHypothesis = hypothesis;
 
     this.recentHypotheses.push(hypothesis);
     if (this.recentHypotheses.length > this.stabilityWindow) {
@@ -190,7 +433,10 @@ export class MoonshineV2StreamingGate {
         prefix = commonWordPrefix(prefix, this.recentHypotheses[i] ?? "");
       }
       if (prefix.length > stable.length) {
-        stable = prefix;
+        stable =
+          stable && !prefix.toLowerCase().startsWith(stable.toLowerCase())
+            ? mergeOverlappingTranscript(stable, prefix)
+            : prefix;
       }
     }
 
@@ -211,17 +457,17 @@ export class MoonshineV2StreamingGate {
     return event;
   }
 
+  /** Explicitly flushes remaining bounded frames on turn commit and resets sliding-window cursors. */
   async flush(): Promise<MoonshineStreamingEvent | null> {
     if (!this.active || this.totalSamples === 0) {
       this.reset();
       return null;
     }
-    const audio = this.mergeBuffer();
-    const durationMs = Math.round((audio.length / this.sampleRate) * 1000);
+    const durationMs = Math.round((this.totalSamples / this.sampleRate) * 1000);
     const prevCommitted = this.committedPrefix;
+    const finalText = await this.runBoundedDecode(true);
     this.reset();
 
-    const finalText = (await this.decodeWindow(audio)).trim();
     if (!finalText) return null;
     const delta = finalText.startsWith(prevCommitted)
       ? finalText.slice(prevCommitted.length).trim()
@@ -236,6 +482,413 @@ export class MoonshineV2StreamingGate {
     };
     this.onFinal?.(event);
     return event;
+  }
+}
+
+// --- Pipecat `smart-turn-v3` Semantic End-of-Turn Endpointing (`VO-1`) ---
+
+export interface SmartTurnOnnxSession {
+  /** Scores turn completeness probability `[0, 1]` over trailing `<= 8 s` 16 kHz mono audio. */
+  score(audio16k: Float32Array): Promise<number>;
+  dispose?(): Promise<void> | void;
+}
+
+export interface SmartTurnEndpointInput {
+  /** Trailing 16 kHz mono utterance PCM (up to 8 s window). */
+  audio16k: Float32Array;
+  /** Consecutive trailing silence duration in ms. */
+  silenceMs: number;
+  /** Accumulated voiced speech duration in ms. */
+  speechMs: number;
+  /** Optional streaming partial transcript from Moonshine v2 / ASR gate. */
+  partialText?: string;
+  /** Sample rate in Hz (default 16_000). */
+  sampleRate?: number;
+}
+
+export type SmartTurnDecisionKind = "continue" | "commit" | "hold-hesitation";
+
+export interface SmartTurnEndpointDecision {
+  decision: SmartTurnDecisionKind;
+  /** Estimated probability `[0, 1]` that the user's conversational turn is semantically complete. */
+  completenessProbability: number;
+  /** Scoring engine used (`"onnx-int8"` when opted-in & loaded, else zero-dep prosody/lexical fallback). */
+  source: "onnx-int8" | "prosody-lexical-fallback";
+  /** Effective silence hold threshold in ms for this utterance (`180..1400 ms`). */
+  targetSilenceMs: number;
+  /** Human-readable diagnostic rationale. */
+  reason: string;
+}
+
+export interface SmartTurnV3EndpointDetectorOptions {
+  /** Pause length in ms before invoking semantic endpoint scoring (default `180 ms`). */
+  pauseTriggerMs?: number;
+  /** Maximum graceful hold in ms for mid-thought hesitations (default `1400 ms`). */
+  maxHoldMs?: number;
+  /** Fallback silence duration in ms when completeness is ambiguous (default `700 ms`). */
+  neutralSilenceMs?: number;
+  /** Completeness probability threshold for immediate commit at `~180-220 ms` (default `0.65`). */
+  completeThreshold?: number;
+  /** Completeness probability threshold below which hesitation hold extends to `maxHoldMs` (default `0.4`). */
+  hesitationThreshold?: number;
+  /** Opt-in flag enabling `smart-turn-v3` `int8` ONNX inference when `loadOnnxSession` is provided (default `false`). */
+  optInOnnx?: boolean;
+  /** Optional lazy loader for a verified local `smart-turn-v3` `int8` ONNX session. */
+  loadOnnxSession?: () => Promise<SmartTurnOnnxSession | null>;
+  /** Optional `ResourceGovernor` (or lazy getter) registering `"voice:endpoint:smart-turn-v3"` in `onnxPool`. */
+  resourceGovernor?: ResourceGovernor | (() => ResourceGovernor | null);
+}
+
+const HESITATION_TAIL_RE =
+  /(?:\b(?:um+|uh+|uhm+|er+|erm+|hmm+|hm+|ah+|mm+|like|well|you\s+know|i\s+mean)\b[.…,\s]*$|(?:\.\.\.|…)\s*$|(?:えー+と|あのー*|うーん|そのー*|ええと|那个|嗯+|呃+)[、，…\s]*$)/i;
+const TRAILING_CONTINUATION_RE =
+  /(?:\b(?:and|but|or|so|because|while|although|though|however|if|when|where|which|who|that|to|for|with|from|about|into|onto|then|than|the|a|an|my|your|our|their|is|are|was|were|have|has|had|will|would|can|could|should|must|let's)\s*$|[,;:\-—–]\s*$|(?:けど|けれど|ので|から|そして|でも|だから|それで|ていうか|但是|而且|因为|所以|如果|然后|就是|还是)[、，\s]*$)/i;
+const TERMINAL_PUNCT_RE = /(?:(?<!\.)[.!?]|[。！？])\s*$/;
+const COMPLETE_PHRASE_START_RE =
+  /^(?:what|where|when|who|how|why|can|could|would|will|is|are|do|does|did|open|close|mute|unmute|stop|play|pause|resume|set|check|tell|show|find|list|run|start|cancel|hey|hi|hello|thanks|thank\s+you|yes|no|yeah|yep|nope|okay|ok|sure|got\s+it|done|never\s+mind)\b/i;
+
+function estimateQuickF0(frame: Float32Array, sampleRate: number): number {
+  const len = frame.length;
+  if (len < 64 || sampleRate < 8_000) return 0;
+  let zeroLag = 0;
+  for (let i = 0; i < len; i += 1) {
+    const s = frame[i] ?? 0;
+    zeroLag += s * s;
+  }
+  const rms = Math.sqrt(zeroLag / len);
+  if (rms < 0.012 || zeroLag <= 1e-8) return 0;
+  const minLag = Math.max(4, Math.floor(sampleRate / 400));
+  const maxLag = Math.min(len - 4, Math.floor(sampleRate / 85));
+  let bestLag = -1;
+  let bestCorr = 0;
+  for (let lag = minLag; lag <= maxLag; lag += 2) {
+    let dot = 0;
+    let eA = 0;
+    let eB = 0;
+    const limit = len - lag;
+    for (let i = 0; i < limit; i += 2) {
+      const a = frame[i] ?? 0;
+      const b = frame[i + lag] ?? 0;
+      dot += a * b;
+      eA += a * a;
+      eB += b * b;
+    }
+    const denom = Math.sqrt(eA * eB);
+    const corr = denom > 1e-9 ? dot / denom : 0;
+    if (corr > bestCorr) {
+      bestCorr = corr;
+      bestLag = lag;
+    }
+  }
+  if (bestLag <= 0 || bestCorr < 0.42) return 0;
+  return sampleRate / bestLag;
+}
+
+function scoreProsodyAndLexicalCompleteness(input: SmartTurnEndpointInput): {
+  probability: number;
+  reason: string;
+} {
+  const sampleRate = input.sampleRate ?? SAMPLE_RATE;
+  const partial = (input.partialText ?? "").trim();
+  let score = 0.5;
+  const cues: string[] = [];
+  let lexicalHesitation = false;
+
+  // 1. Lexical turn-completion & hesitation markers
+  if (partial.length > 0) {
+    if (HESITATION_TAIL_RE.test(partial)) {
+      score -= 0.42;
+      lexicalHesitation = true;
+      cues.push("hesitation-filler");
+    } else if (TRAILING_CONTINUATION_RE.test(partial)) {
+      score -= 0.36;
+      lexicalHesitation = true;
+      cues.push("trailing-conjunction");
+    } else if (TERMINAL_PUNCT_RE.test(partial)) {
+      score += 0.34;
+      cues.push("terminal-punctuation");
+    } else {
+      const words = partial.split(/\s+/).filter(Boolean);
+      const hasCjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(
+        partial,
+      );
+      if ((words.length >= 2 && COMPLETE_PHRASE_START_RE.test(partial)) || (hasCjk && partial.length >= 3)) {
+        score += 0.24;
+        cues.push("complete-intent-phrase");
+      } else if (words.length >= 3 && input.speechMs >= 500) {
+        score += 0.16;
+        cues.push("multi-word-clause");
+      }
+    }
+  }
+
+  // 2. Prosodic terminal pitch + energy contour over the last voiced region before the pause
+  const audio = input.audio16k;
+  if (audio.length >= 512) {
+    const hop = 320; // 20 ms at 16 kHz
+    const tailMax = Math.min(audio.length, Math.round(sampleRate * 1.6));
+    const slice = audio.subarray(audio.length - tailMax);
+    const frameRmsList: number[] = [];
+    const frameF0List: number[] = [];
+    let peakRms = 0;
+    for (let off = 0; off + hop <= slice.length; off += hop) {
+      const sub = slice.subarray(off, Math.min(slice.length, off + hop * 2));
+      const rms = frameRms(sub);
+      if (rms > peakRms) peakRms = rms;
+      frameRmsList.push(rms);
+      frameF0List.push(rms >= 0.012 ? estimateQuickF0(sub, sampleRate) : 0);
+    }
+
+    if (peakRms >= 0.015) {
+      // Locate last active voiced speech frame before the trailing silence
+      const activeFloor = Math.max(0.01, peakRms * 0.22);
+      let lastActive = frameRmsList.length - 1;
+      while (lastActive >= 0 && (frameRmsList[lastActive] ?? 0) < activeFloor) {
+        lastActive -= 1;
+      }
+      if (lastActive >= 4) {
+        const regionStart = Math.max(0, lastActive - 18); // up to ~360 ms before silence
+        const mid = regionStart + Math.floor((lastActive - regionStart) / 2);
+        const earlyF0s: number[] = [];
+        const lateF0s: number[] = [];
+        let earlyRmsSum = 0;
+        let earlyRmsCount = 0;
+        let lateRmsSum = 0;
+        let lateRmsCount = 0;
+
+        for (let idx = regionStart; idx <= lastActive; idx += 1) {
+          const f0 = frameF0List[idx] ?? 0;
+          const r = frameRmsList[idx] ?? 0;
+          if (idx <= mid) {
+            if (f0 > 0) earlyF0s.push(f0);
+            earlyRmsSum += r;
+            earlyRmsCount += 1;
+          } else {
+            if (f0 > 0) lateF0s.push(f0);
+            lateRmsSum += r;
+            lateRmsCount += 1;
+          }
+        }
+
+        const meanEarlyRms = earlyRmsCount > 0 ? earlyRmsSum / earlyRmsCount : peakRms;
+        const meanLateRms = lateRmsCount > 0 ? lateRmsSum / lateRmsCount : peakRms;
+        const energyDropRatio = meanEarlyRms > 1e-6 ? meanLateRms / meanEarlyRms : 1;
+
+        if (earlyF0s.length >= 2 && lateF0s.length >= 2) {
+          const earlyF0 = earlyF0s.reduce((s, v) => s + v, 0) / earlyF0s.length;
+          const lateF0 = lateF0s.reduce((s, v) => s + v, 0) / lateF0s.length;
+          const pitchRatio = earlyF0 > 0 ? lateF0 / earlyF0 : 1;
+
+          if (pitchRatio <= 0.94 && energyDropRatio <= 0.85) {
+            // Falling declarative cadence + natural energy decay -> end-of-turn!
+            score += 0.22;
+            cues.push("falling-declarative-cadence");
+          } else if (pitchRatio >= 1.1 && !lexicalHesitation) {
+            // Clear question rise without hesitation filler -> complete question!
+            score += 0.18;
+            cues.push("rising-question-cadence");
+          } else if (Math.abs(pitchRatio - 1) <= 0.035 && energyDropRatio >= 0.88) {
+            // Flat sustained mid-pitch vowel prolongation ("ummm...", "and...") -> hesitation!
+            score -= 0.24;
+            cues.push("flat-sustained-prolongation");
+          }
+        } else if (energyDropRatio <= 0.62 && !lexicalHesitation) {
+          score += 0.14;
+          cues.push("terminal-energy-decay");
+        }
+      }
+    }
+  }
+
+  const probability = Number(Math.max(0.02, Math.min(0.98, score)).toFixed(3));
+  return {
+    probability,
+    reason: cues.length > 0 ? cues.join("+") : "neutral-prosody",
+  };
+}
+
+/**
+ * Pluggable Semantic End-of-Turn Detector (`SmartTurnV3EndpointDetector`, `VO-1`):
+ * Paired with Silero VAD to evaluate turn completion on a `180 ms` pause:
+ * - Uses `smart-turn-v3` `int8` ONNX session (pooled in `ResourceGovernor.onnxPool`) when
+ *   opted-in & available,
+ * - Falls back seamlessly to zero-dependency prosody + lexical scoring when weights aren't
+ *   downloaded yet,
+ * - Commits immediately (`~180–220 ms` vs `700 ms` fixed silence) on complete turns,
+ * - Extends hold gracefully up to `1,400 ms` on mid-thought hesitations without cutting off!
+ */
+export class SmartTurnV3EndpointDetector {
+  readonly modelId = SMART_TURN_V3_MODEL_ID;
+  readonly pauseTriggerMs: number;
+  readonly maxHoldMs: number;
+  readonly neutralSilenceMs: number;
+  readonly completeThreshold: number;
+  readonly hesitationThreshold: number;
+  private readonly optInOnnx: boolean;
+  private readonly loadOnnxSession?: () => Promise<SmartTurnOnnxSession | null>;
+  private readonly resourceGovernorSource?: ResourceGovernor | (() => ResourceGovernor | null);
+  private sessionPromise: Promise<SmartTurnOnnxSession | null> | null = null;
+  private sessionLoaded = false;
+
+  constructor(options: SmartTurnV3EndpointDetectorOptions = {}) {
+    this.pauseTriggerMs = Math.max(80, Math.min(400, options.pauseTriggerMs ?? SMART_TURN_V3_PAUSE_TRIGGER_MS));
+    this.maxHoldMs = Math.max(600, Math.min(3_000, options.maxHoldMs ?? SMART_TURN_V3_MAX_HOLD_MS));
+    this.neutralSilenceMs = Math.max(
+      this.pauseTriggerMs,
+      Math.min(this.maxHoldMs, options.neutralSilenceMs ?? SMART_TURN_V3_NEUTRAL_SILENCE_MS),
+    );
+    this.completeThreshold = Math.max(0.45, Math.min(0.95, options.completeThreshold ?? 0.65));
+    this.hesitationThreshold = Math.max(0.05, Math.min(0.55, options.hesitationThreshold ?? 0.4));
+    this.optInOnnx = options.optInOnnx === true;
+    this.loadOnnxSession = options.loadOnnxSession;
+    this.resourceGovernorSource = options.resourceGovernor;
+  }
+
+  get hasLoadedOnnxSession(): boolean {
+    return this.sessionLoaded;
+  }
+
+  private resolveOnnxPool() {
+    const gov =
+      typeof this.resourceGovernorSource === "function"
+        ? this.resourceGovernorSource()
+        : this.resourceGovernorSource;
+    return gov?.onnxPool ?? null;
+  }
+
+  private async getOnnxSession(): Promise<SmartTurnOnnxSession | null> {
+    if (!this.optInOnnx || !this.loadOnnxSession) return null;
+    if (!this.sessionPromise) {
+      const pending = this.loadOnnxSession()
+        .then((session) => {
+          if (session) {
+            this.sessionLoaded = true;
+            this.resolveOnnxPool()?.register({
+              id: "voice:endpoint:smart-turn-v3",
+              label: "Pipecat Smart Turn v3 Endpointing (ONNX int8)",
+              executionProvider: "cpu",
+              estimatedRamBytes: 24 * MIB,
+              estimatedVramBytes: 0,
+              priority: 15,
+              dispose: () => this.disposeOnnxSession(),
+            });
+          }
+          return session;
+        })
+        .catch(() => {
+          this.sessionPromise = null;
+          this.sessionLoaded = false;
+          return null;
+        });
+      this.sessionPromise = pending;
+    }
+    return this.sessionPromise;
+  }
+
+  async disposeOnnxSession(): Promise<void> {
+    const pending = this.sessionPromise;
+    this.sessionPromise = null;
+    this.sessionLoaded = false;
+    this.resolveOnnxPool()?.unregister("voice:endpoint:smart-turn-v3");
+    if (!pending) return;
+    try {
+      const session = await pending;
+      await session?.dispose?.();
+    } catch {
+      // Ignore teardown errors on already-failed sessions.
+    }
+  }
+
+  async evaluate(input: SmartTurnEndpointInput): Promise<SmartTurnEndpointDecision> {
+    // 1. Do not commit or spend inference CPU before the 180 ms pause window is reached.
+    if (input.silenceMs < this.pauseTriggerMs) {
+      return {
+        decision: "continue",
+        completenessProbability: 0,
+        source: this.sessionLoaded ? "onnx-int8" : "prosody-lexical-fallback",
+        targetSilenceMs: this.pauseTriggerMs,
+        reason: "below-pause-trigger",
+      };
+    }
+
+    // 2. Hard upper bound: commit cleanly once max hesitation hold (1,400 ms) is reached.
+    if (input.silenceMs >= this.maxHoldMs) {
+      return {
+        decision: "commit",
+        completenessProbability: 1,
+        source: this.sessionLoaded ? "onnx-int8" : "prosody-lexical-fallback",
+        targetSilenceMs: this.maxHoldMs,
+        reason: "max-hold-timeout",
+      };
+    }
+
+    // 3. Score turn completeness via opted-in `smart-turn-v3` int8 ONNX session or zero-dep fallback.
+    const sampleRate = input.sampleRate ?? SAMPLE_RATE;
+    const maxAudioSamples = Math.round((sampleRate * SMART_TURN_V3_MAX_AUDIO_MS) / 1000);
+    const boundedAudio =
+      input.audio16k.length > maxAudioSamples
+        ? input.audio16k.subarray(input.audio16k.length - maxAudioSamples)
+        : input.audio16k;
+
+    let probability: number;
+    let source: SmartTurnEndpointDecision["source"] = "prosody-lexical-fallback";
+    let reason: string;
+
+    const onnx = await this.getOnnxSession();
+    if (onnx) {
+      const pool = this.resolveOnnxPool();
+      const leased = pool?.acquire("voice:endpoint:smart-turn-v3") === true;
+      try {
+        const rawProb = await onnx.score(boundedAudio);
+        probability = Number(
+          Math.max(0, Math.min(1, Number.isFinite(rawProb) ? rawProb : 0.5)).toFixed(3),
+        );
+        source = "onnx-int8";
+        reason = "smart-turn-v3-int8";
+        pool?.touch("voice:endpoint:smart-turn-v3");
+      } catch {
+        const fallback = scoreProsodyAndLexicalCompleteness({ ...input, audio16k: boundedAudio });
+        probability = fallback.probability;
+        reason = `onnx-fallback:${fallback.reason}`;
+      } finally {
+        if (leased) pool?.release("voice:endpoint:smart-turn-v3");
+      }
+    } else {
+      const fallback = scoreProsodyAndLexicalCompleteness({ ...input, audio16k: boundedAudio });
+      probability = fallback.probability;
+      reason = fallback.reason;
+    }
+
+    // 4. Turn-commit vs graceful hesitation hold decision
+    if (probability >= this.completeThreshold) {
+      return {
+        decision: "commit",
+        completenessProbability: probability,
+        source,
+        targetSilenceMs: this.pauseTriggerMs,
+        reason,
+      };
+    }
+
+    if (probability <= this.hesitationThreshold) {
+      return {
+        decision: "hold-hesitation",
+        completenessProbability: probability,
+        source,
+        targetSilenceMs: this.maxHoldMs,
+        reason,
+      };
+    }
+
+    const decision: SmartTurnDecisionKind =
+      input.silenceMs >= this.neutralSilenceMs ? "commit" : "continue";
+    return {
+      decision,
+      completenessProbability: probability,
+      source,
+      targetSilenceMs: this.neutralSilenceMs,
+      reason,
+    };
   }
 }
 
@@ -302,6 +955,16 @@ export interface ListenerOptions {
    */
   streamingAsrGate?: MoonshineV2StreamingGate;
   /**
+   * Optional Pipecat `smart-turn-v3` semantic endpoint detector paired with Silero VAD
+   * (commits complete turns at `~180-220 ms`, extends hesitations gracefully up to `1,400 ms`).
+   */
+  endpointDetector?: SmartTurnV3EndpointDetector;
+  /**
+   * Optional `ResourceGovernor` (or lazy getter) registering Silero VAD and STT sessions
+   * in `onnxPool` for 5-min idle eviction.
+   */
+  resourceGovernor?: ResourceGovernor | (() => ResourceGovernor | null);
+  /**
    * Optional household speaker isolation manager. When enabled, identifies the speaker's
    * voice-print locally and forwards the matched `HouseholdProfile` (or null) to `onUtterance`.
    */
@@ -325,11 +988,14 @@ export interface ListenerOptions {
 
 interface VadModel {
   (inputs: Record<string, Tensor>): Promise<{ output: Tensor; stateN: Tensor }>;
+  dispose?: () => Promise<void> | void;
 }
-type Transcriber = (
+type Transcriber = ((
   audio: Float32Array,
   options?: { language: string; task: "transcribe" },
-) => Promise<{ text: string } | { text: string }[]>;
+) => Promise<{ text: string } | { text: string }[]>) & {
+  dispose?: () => Promise<void> | void;
+};
 
 /**
  * Hears the user. Microphone audio comes in as a stream; a voice detector finds where
@@ -339,6 +1005,7 @@ type Transcriber = (
 export class Listener {
   private readonly options: ListenerOptions;
   private models: Promise<{ vad: VadModel; transcribe: Transcriber }> | null = null;
+  private loadedModels: { vad: VadModel; transcribe: Transcriber } | null = null;
   private vadState = new Tensor("float32", new Float32Array(2 * 128), [2, 1, 128]);
   private readonly sampleRateTensor = new Tensor(
     "int64",
@@ -362,6 +1029,67 @@ export class Listener {
 
   constructor(options: ListenerOptions) {
     this.options = options;
+  }
+
+  private resolveOnnxPool() {
+    const src = this.options.resourceGovernor;
+    const gov = typeof src === "function" ? src() : src;
+    return gov?.onnxPool ?? null;
+  }
+
+  private sttPoolSessionId(): string {
+    return this.options.language === null ? "voice:stt:moonshine" : "voice:stt:whisper";
+  }
+
+  /** True when Silero VAD + STT models are already loaded in memory (zero network/disk load). */
+  hasLoadedModels(): boolean {
+    return this.loadedModels !== null;
+  }
+
+  /**
+   * Decodes a bounded 16 kHz audio window using the already-loaded local STT pipeline without
+   * triggering implicit downloads or failing when models haven't been warmed yet.
+   */
+  async transcribeWindowIfLoaded(audio16k: Float32Array): Promise<string> {
+    if (!this.loadedModels || audio16k.length === 0) return "";
+    const pool = this.resolveOnnxPool();
+    const sttId = this.sttPoolSessionId();
+    const leased = pool?.acquire(sttId) === true;
+    try {
+      const { transcribe } = this.loadedModels;
+      const { language } = this.options;
+      const result = await (language === null
+        ? transcribe(audio16k)
+        : transcribe(audio16k, { language, task: "transcribe" }));
+      pool?.touch(sttId);
+      return (Array.isArray(result) ? (result[0]?.text ?? "") : result.text).trim();
+    } catch {
+      return "";
+    } finally {
+      if (leased) pool?.release(sttId);
+    }
+  }
+
+  /** Releases loaded VAD & STT ONNX sessions and unregisters them from `ResourceGovernor.onnxPool`. */
+  async dispose(): Promise<void> {
+    this.reset();
+    const pending = this.models;
+    this.models = null;
+    this.loadedModels = null;
+    const pool = this.resolveOnnxPool();
+    pool?.unregister("voice:vad");
+    pool?.unregister(this.sttPoolSessionId());
+    if (pending) {
+      try {
+        const loaded = await pending;
+        await loaded.vad.dispose?.();
+        await loaded.transcribe.dispose?.();
+      } catch {
+        // Ignore teardown errors from failed loads.
+      }
+    }
+    await this.options.streamingAsrGate?.dispose?.();
+    await this.options.endpointDetector?.disposeOnnxSession?.();
   }
 
   warm(): Promise<void> {
@@ -449,10 +1177,46 @@ export class Listener {
             ? "q8"
             : { encoder_model: "fp32", decoder_model_merged: "q8" },
         })) as unknown as Transcriber;
-        return { vad, transcribe };
+        const loaded = { vad, transcribe };
+        this.loadedModels = loaded;
+        const pool = this.resolveOnnxPool();
+        if (pool) {
+          const sttId = this.sttPoolSessionId();
+          const disposeLoaded = async (): Promise<void> => {
+            if (this.loadedModels !== loaded) return;
+            this.models = null;
+            this.loadedModels = null;
+            pool.unregister("voice:vad");
+            pool.unregister(sttId);
+            await loaded.vad.dispose?.();
+            await loaded.transcribe.dispose?.();
+          };
+          pool.register({
+            id: "voice:vad",
+            label: "Silero VAD (ONNX)",
+            executionProvider: "cpu",
+            estimatedRamBytes: 18 * MIB,
+            estimatedVramBytes: 0,
+            priority: 20,
+            dispose: disposeLoaded,
+          });
+          pool.register({
+            id: sttId,
+            label: stt.includes("moonshine")
+              ? "Moonshine Base STT (ONNX q8)"
+              : "Whisper Small STT (ONNX)",
+            executionProvider: "cpu",
+            estimatedRamBytes: (stt.includes("moonshine") ? 140 : 340) * MIB,
+            estimatedVramBytes: 0,
+            priority: 12,
+            dispose: disposeLoaded,
+          });
+        }
+        return loaded;
       });
       this.models.catch(() => {
         this.models = null;
+        this.loadedModels = null;
       });
     }
     return this.models;
@@ -465,6 +1229,7 @@ export class Listener {
     joined.set(this.leftover);
     joined.set(samples, this.leftover.length);
 
+    const pool = this.resolveOnnxPool();
     let offset = 0;
     for (; offset + FRAME <= joined.length; offset += FRAME) {
       let frame: Float32Array = joined.slice(offset, offset + FRAME);
@@ -474,11 +1239,18 @@ export class Listener {
           frame = this.options.aec.process(frame, ref);
         }
       }
-      const result = await vad({
-        input: new Tensor("float32", frame, [1, FRAME]),
-        sr: this.sampleRateTensor,
-        state: this.vadState,
-      });
+      const vadLeased = pool?.acquire("voice:vad") === true;
+      let result: { output: Tensor; stateN: Tensor };
+      try {
+        result = await vad({
+          input: new Tensor("float32", frame, [1, FRAME]),
+          sr: this.sampleRateTensor,
+          state: this.vadState,
+        });
+        pool?.touch("voice:vad");
+      } finally {
+        if (vadLeased) pool?.release("voice:vad");
+      }
       if (epoch !== this.epoch) return;
       this.vadState = result.stateN;
       await this.onFrame(frame, Number(result.output.data[0]), epoch);
@@ -571,7 +1343,31 @@ export class Listener {
     }
 
     const tooLong = this.utterance.length * FRAME_MS >= MAX_UTTERANCE_MS;
-    if (this.silenceMs < END_SILENCE_MS && !tooLong) return;
+    if (!tooLong) {
+      const detector = this.options.endpointDetector;
+      if (detector && this.announcedStart) {
+        if (this.silenceMs < detector.pauseTriggerMs) return;
+        const maxTailFrames = Math.ceil(SMART_TURN_V3_MAX_AUDIO_MS / FRAME_MS);
+        const startFrame = Math.max(0, this.utterance.length - maxTailFrames);
+        const tailCount = this.utterance.length - startFrame;
+        const tailAudio = new Float32Array(tailCount * FRAME);
+        for (let i = 0; i < tailCount; i += 1) {
+          const chunk = this.utterance[startFrame + i];
+          if (chunk) tailAudio.set(chunk, i * FRAME);
+        }
+        const decision = await detector.evaluate({
+          audio16k: tailAudio,
+          silenceMs: this.silenceMs,
+          speechMs: this.speechMs,
+          partialText: this.options.streamingAsrGate?.latestText,
+          sampleRate: SAMPLE_RATE,
+        });
+        if (epoch !== this.epoch) return;
+        if (decision.decision !== "commit") return;
+      } else if (this.silenceMs < END_SILENCE_MS) {
+        return;
+      }
+    }
 
     const frames = this.utterance;
     const wasSpeech = this.announcedStart;
@@ -580,31 +1376,53 @@ export class Listener {
     this.speechMs = 0;
     this.silenceMs = 0;
     this.announcedStart = false;
-    if (!wasSpeech) return;
+    if (!wasSpeech) {
+      this.options.streamingAsrGate?.reset();
+      return;
+    }
 
     this.options.onState("transcribing");
     const audio = new Float32Array(frames.length * FRAME);
     frames.forEach((part, index) => audio.set(part, index * FRAME));
-    let text: string;
-    let sttMs: number;
+    let text = "";
+    let sttMs = 0;
     try {
       if (this.options.onUtteranceAudio && (await this.options.onUtteranceAudio(audio))) {
+        this.options.streamingAsrGate?.reset();
         return;
       }
       const sttStart = Date.now();
       if (this.options.multilingualAsrClient) {
+        this.options.streamingAsrGate?.reset();
         const asrResult = await this.options.multilingualAsrClient.transcribePcm(audio, SAMPLE_RATE);
         sttMs = Date.now() - sttStart;
         text = asrResult.text.trim();
       } else {
-        const { transcribe } = await this.load();
-        const { language } = this.options;
-        // Naming the language stops the recogniser guessing, which it does badly on short phrases.
-        const result = await (language === null
-          ? transcribe(audio)
-          : transcribe(audio, { language, task: "transcribe" }));
-        sttMs = Date.now() - sttStart;
-        text = (Array.isArray(result) ? (result[0]?.text ?? "") : result.text).trim();
+        if (this.options.streamingAsrGate && this.options.language === null) {
+          const flushed = await this.options.streamingAsrGate.flush();
+          if (flushed && hasRecognizedSpeechText(flushed.text)) {
+            text = flushed.text.trim();
+            sttMs = Date.now() - sttStart;
+          }
+        }
+        if (!text) {
+          const { transcribe } = await this.load();
+          const { language } = this.options;
+          const pool = this.resolveOnnxPool();
+          const sttId = this.sttPoolSessionId();
+          const sttLeased = pool?.acquire(sttId) === true;
+          try {
+            // Naming the language stops the recogniser guessing, which it does badly on short phrases.
+            const result = await (language === null
+              ? transcribe(audio)
+              : transcribe(audio, { language, task: "transcribe" }));
+            pool?.touch(sttId);
+            sttMs = Date.now() - sttStart;
+            text = (Array.isArray(result) ? (result[0]?.text ?? "") : result.text).trim();
+          } finally {
+            if (sttLeased) pool?.release(sttId);
+          }
+        }
       }
     } finally {
       // Whatever happened, she is listening again; the window must not stay on "working it out".

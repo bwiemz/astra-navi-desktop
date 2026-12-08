@@ -26,6 +26,11 @@ export interface ProsodyHints {
   mood?: string;
   /** Optional natural-language delivery/style cue for expressive GPU TTS servers. */
   styleInstruction?: string;
+  /** Optional local `UserVocalTone` hint for empathetic speech synthesis pacing. */
+  userVocalTone?: "whisper" | "rushed" | "tired" | "upbeat" | "neutral";
+  /** Optional local `CompanionState` affect hints. */
+  companionMood?: string;
+  companionEnergy?: "low" | "steady" | "bright";
 }
 
 export type VoiceBackendKind =
