@@ -210,6 +210,9 @@ export const FORBIDDEN_BUNDLE_FIELDS = [
   "ttsAuthToken",
   "visionEndpoint",
   "userCdpUrl",
+  // A-8 Loopback VMC / VTube Studio bridge credentials (in-memory only, never exported).
+  "vtsAuthToken",
+  "vts_auth_token",
 ] as const;
 
 const COMMON_NON_SECRET_LITERALS = new Set([

@@ -929,18 +929,27 @@ describe("reading the user's calendars with care", () => {
 
   it("does not keep an answer that arrives after what was read has been let go", async () => {
     let release: () => void = () => undefined;
+    let markFetchStarted: () => void = () => undefined;
+    const fetchStarted = new Promise<void>((resolve) => {
+      markFetchStarted = resolve;
+    });
     let asked = 0;
     const agenda = new Agenda({
       file: join(dir, "a.json"),
       sources: () => [{ name: "Work", source: FEED }],
       fetch: (async () => {
         asked += 1;
-        if (asked === 1) await new Promise<void>((resolve) => (release = resolve));
+        if (asked === 1) {
+          await new Promise<void>((resolve) => {
+            release = resolve;
+            markFetchStarted();
+          });
+        }
         return new Response(WORK);
       }) as typeof fetch,
     });
     const first = today(agenda);
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    await fetchStarted;
     agenda.forgetWhatWasRead();
     release();
     await first;

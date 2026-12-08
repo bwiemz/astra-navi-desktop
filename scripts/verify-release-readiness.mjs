@@ -404,23 +404,25 @@ function canonicalManifestBytes(manifest) {
 async function checkBundledPluginSignatures(root) {
   const failures = [];
   const signingSrc = await readTextIfExists(join(root, "src", "core", "pluginSigning.ts"));
-  if (!signingSrc) {
+  const wasmMetaSrc = await readTextIfExists(join(root, "src", "core", "pluginWasmMeta.ts"));
+  if (!signingSrc && !wasmMetaSrc) {
     return {
       id: "bundled-plugins-signatures",
       ok: false,
-      detail: "Missing src/core/pluginSigning.ts",
-      failures: ["Missing src/core/pluginSigning.ts"],
+      detail: "Missing src/core/pluginSigning.ts and src/core/pluginWasmMeta.ts",
+      failures: ["Missing src/core/pluginSigning.ts and src/core/pluginWasmMeta.ts"],
     };
   }
 
-  const pemMatch = signingSrc.match(
-    /BUNDLED_PLUGIN_RELEASE_PUBLIC_KEY_PEM\s*=\s*`(-----BEGIN PUBLIC KEY-----[\s\S]*?-----END PUBLIC KEY-----)\s*`/,
-  );
+  const pemRe =
+    /BUNDLED_PLUGIN_RELEASE_PUBLIC_KEY_PEM\s*=\s*`(-----BEGIN PUBLIC KEY-----[\s\S]*?-----END PUBLIC KEY-----)\s*`/;
+  const pemMatch = signingSrc?.match(pemRe) ?? wasmMetaSrc?.match(pemRe);
   if (!pemMatch?.[1]) {
     return {
       id: "bundled-plugins-signatures",
       ok: false,
-      detail: "Could not locate BUNDLED_PLUGIN_RELEASE_PUBLIC_KEY_PEM in src/core/pluginSigning.ts",
+      detail:
+        "Could not locate BUNDLED_PLUGIN_RELEASE_PUBLIC_KEY_PEM in src/core/pluginSigning.ts or src/core/pluginWasmMeta.ts",
       failures: ["Could not locate BUNDLED_PLUGIN_RELEASE_PUBLIC_KEY_PEM"],
     };
   }

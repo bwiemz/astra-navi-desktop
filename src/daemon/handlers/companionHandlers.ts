@@ -550,6 +550,20 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
         if (!utterance) throw new Error('proactive.tune requires non-empty "utterance".');
         return proactiveTuning.tuneProactivityFromSpeech(utterance);
       },
+      "episodic.listRecent": (params) => {
+        const episodicGraph = deps.getEpisodicGraph();
+        if (!episodicGraph) return [];
+        const rawLimit = typeof params["limit"] === "number" ? params["limit"] : 50;
+        const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.trunc(rawLimit))) : 50;
+        return episodicGraph.listRecent(limit).map((ep) => ({
+          id: ep.id,
+          at: ep.at,
+          kind: ep.kind,
+          activeApp: ep.activeApp,
+          contextBucket: ep.contextBucket,
+          summary: ep.summary,
+        }));
+      },
       "episodic.forgetToday": async (params) => {
         const episodicGraph = deps.getEpisodicGraph();
         const res = episodicGraph

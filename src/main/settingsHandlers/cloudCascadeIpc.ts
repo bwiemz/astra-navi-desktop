@@ -5,15 +5,29 @@ import type {
   CloudProfileCardState,
   CloudProfileCardStore,
 } from "../../core/cloudProfileCard.ts";
+import { CLOUD_PROFILE_CARD_DISCLOSED_KIND } from "../../core/cloudProfileCard.ts";
 import type { ConfigStore } from "../../core/config.ts";
+import type { CostAuditLog } from "../../core/costAudit.ts";
 import type { CustomBrainModelManager } from "../../core/customBrainModel.ts";
 import type { LocalEngine } from "../../core/engine.ts";
 import { isHelperModelKey, type HelperModelKey } from "../../core/helperModels.ts";
+import {
+  DEFAULT_MANAGED_LLAMA_SERVER_CONFIG,
+  LOOPBACK_LLAMA_HOST,
+  type ManagedLlamaServerBackend,
+  type ManagedLlamaServerStatus,
+} from "../../core/llamaServerBackend.ts";
+import type { ModelRouter } from "../../core/modelRouter.ts";
 import { BRAIN_MODELS, findCatalogEntry } from "../../core/models.ts";
 import type { OfflineState } from "../../core/offlineCoordinator.ts";
 import { probeOpenAiModels, type OpenAiProbeResult } from "../../core/openaiBackend.ts";
-import type { ResourceGovernor } from "../../core/resourceGovernor.ts";
+import { GIB, type ResourceGovernor } from "../../core/resourceGovernor.ts";
 import type { LlamaVisionSidecar } from "../../core/visionSidecar.ts";
+import type {
+  CascadeFailoverMode,
+  CascadeStatusView,
+  CloudCostAuditSummaryView,
+} from "../../shared/phase3SettingsIpc.ts";
 import {
   classifyEndpointLocality,
   CUSTOM_BRAIN_IPC_CHANNELS,
@@ -98,6 +112,12 @@ export interface CloudCascadeIpcDeps {
   ) => Promise<CustomBrainRpcMap[M]["response"]>;
   onCustomBrainChanged?: () => void;
   cloudProfileCard?: () => CloudProfileCardStore | null;
+  costAudit?: () => CostAuditLog | null;
+  isSessionReadLocalOnly?: () => boolean;
+  modelRouter?: () => ModelRouter | null;
+  managedLlamaServer?: () => ManagedLlamaServerBackend | null;
+  onInferenceChanged?: () => Promise<void>;
+  onCascadeChanged?: () => Promise<void> | void;
   attachedClient?: () => {
     call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
   } | null;
@@ -768,6 +788,218 @@ export function registerCloudCascadeIpc(deps: CloudCascadeIpcDeps): void {
         }>("cloudProfileCard.clear", {});
       }
       return { state: null, preview: null };
+    },
+  );
+
+  let cascadeModeOverride: CascadeFailoverMode | null = null;
+
+  const buildCascadeStatus = (): CascadeStatusView => {
+    const controller = deps.modelRouter?.()?.getCascadeController() ?? null;
+    const ctrlCfg = controller?.getConfig();
+    const enabled = ctrlCfg?.enabled ?? config.value.tier10.modelCascade === true;
+    const target = controller?.getEscalationTarget() ?? null;
+    const snap = deps.resourceGovernor?.()?.getSnapshot() ?? null;
+    const totalVramBytes = snap?.totalVramBytes ?? 0;
+    const vramGuardActive = totalVramBytes > 0 && totalVramBytes <= 16 * GIB;
+    const mode: CascadeFailoverMode = !enabled
+      ? "local-only"
+      : cascadeModeOverride && cascadeModeOverride !== "local-only"
+        ? cascadeModeOverride
+        : config.value.yieldToGames && target && Boolean(target.baseUrl)
+          ? "game-mode-lan-failover"
+          : "small-to-large";
+    return {
+      enabled,
+      mode,
+      confidenceThreshold: ctrlCfg?.confidenceThreshold ?? 0.72,
+      targetLabel: target ? `${target.provider}:${target.modelId}` : null,
+      vramGuardActive,
+      stats: controller?.getStats() ?? null,
+    };
+  };
+
+  const buildManagedLlamaStatus = (): ManagedLlamaServerStatus => {
+    const live = deps.managedLlamaServer?.();
+    if (live) return live.status();
+    const saved = config.value.inference.managedLlamaServer;
+    return {
+      enabled: saved?.enabled === true,
+      running: false,
+      available: false,
+      host: LOOPBACK_LLAMA_HOST,
+      port: saved && saved.port > 0 ? saved.port : null,
+      endpoint: null,
+      binaryPath: saved?.binaryPath?.trim() || null,
+      modelPath: saved?.modelPath?.trim() || "",
+      modelId: saved?.modelId?.trim() || "",
+      mmprojPath: saved?.mmprojPath?.trim() || null,
+      unifiedVisionActive: false,
+      estimatedCudaContextSavedMb: 0,
+      gpuLayers: String(DEFAULT_MANAGED_LLAMA_SERVER_CONFIG.gpuLayers ?? "99"),
+      mtpEnabled: saved?.enableMtp === true,
+      cpuMoeLayers: saved?.cpuMoeLayers ?? null,
+      lastError: null,
+    };
+  };
+
+  ipcMain.handle(
+    "settings:cost-audit-summary",
+    async (event): Promise<CloudCostAuditSummaryView | null> => {
+      assertSettingsWindow(event);
+      const sessionReadLocalOnly =
+        deps.isSessionReadLocalOnly?.() ?? deps.engine()?.isSessionLocalOnly?.() === true;
+      const sessionLocalOnlyReason = sessionReadLocalOnly
+        ? "Session read local-only or tainted context; off-machine egress blocked."
+        : null;
+      const audit = deps.costAudit?.() ?? null;
+      if (audit) {
+        const summary = audit.summarize();
+        const entries = audit.query({ limit: 500 });
+        const cardEntries = entries.filter((entry) =>
+          entry.disclosedDataKinds.includes(CLOUD_PROFILE_CARD_DISCLOSED_KIND),
+        );
+        const offMachineCalls = Object.values(summary.byProvider).reduce(
+          (sum, provider) => sum + provider.calls,
+          0,
+        );
+        return {
+          offMachineCalls,
+          blockedCalls: summary.blockedCount,
+          estimatedCostUsd: summary.totalCostUsd,
+          cloudProfileCardDisclosures: cardEntries.length,
+          lastDisclosedAt: cardEntries[0]?.at ?? null,
+          sessionReadLocalOnly,
+          sessionLocalOnlyReason,
+        };
+      }
+      const remote = deps.attachedClient?.() ?? null;
+      if (remote) {
+        const res = await remote
+          .call<{
+            summary?: {
+              byProvider?: Record<string, { calls?: number }>;
+              blockedCount?: number;
+              totalCostUsd?: number;
+            };
+          }>("safety.costAudit.summary", {})
+          .catch(() => null);
+        if (res?.summary) {
+          const offMachineCalls = Object.values(res.summary.byProvider ?? {}).reduce(
+            (sum, provider) => sum + (provider.calls ?? 0),
+            0,
+          );
+          return {
+            offMachineCalls,
+            blockedCalls: res.summary.blockedCount ?? 0,
+            estimatedCostUsd: res.summary.totalCostUsd ?? 0,
+            cloudProfileCardDisclosures: 0,
+            lastDisclosedAt: null,
+            sessionReadLocalOnly,
+            sessionLocalOnlyReason,
+          };
+        }
+      }
+      return {
+        offMachineCalls: 0,
+        blockedCalls: 0,
+        estimatedCostUsd: 0,
+        cloudProfileCardDisclosures: 0,
+        lastDisclosedAt: null,
+        sessionReadLocalOnly,
+        sessionLocalOnlyReason,
+      };
+    },
+  );
+
+  ipcMain.handle(
+    "settings:cascade-status",
+    async (event): Promise<CascadeStatusView> => {
+      assertSettingsWindow(event);
+      return buildCascadeStatus();
+    },
+  );
+
+  ipcMain.handle(
+    "settings:cascade-configure",
+    async (event, raw?: unknown): Promise<CascadeStatusView> => {
+      assertSettingsWindow(event);
+      assertDataUnlocked("configuring model cascade");
+      const rec =
+        raw && typeof raw === "object" && !Array.isArray(raw)
+          ? (raw as Record<string, unknown>)
+          : {};
+      const nextEnabled =
+        typeof rec["enabled"] === "boolean"
+          ? rec["enabled"]
+          : config.value.tier10.modelCascade === true;
+      if (nextEnabled && config.value.handsOff) {
+        throw new Error("Refused enabling model cascade while Hands-Off is active.");
+      }
+      const rawMode = rec["mode"];
+      const nextMode: CascadeFailoverMode = !nextEnabled
+        ? "local-only"
+        : rawMode === "game-mode-lan-failover" || rawMode === "small-to-large"
+          ? rawMode
+          : "small-to-large";
+      cascadeModeOverride = nextMode;
+      const rawThreshold = rec["confidenceThreshold"];
+      const nextThreshold =
+        typeof rawThreshold === "number" && Number.isFinite(rawThreshold)
+          ? Math.max(0.5, Math.min(0.95, rawThreshold))
+          : 0.72;
+      await config.update({
+        tier10: { ...config.value.tier10, modelCascade: nextEnabled },
+      });
+      const controller = deps.modelRouter?.()?.getCascadeController() ?? null;
+      controller?.configure({
+        enabled: nextEnabled,
+        confidenceThreshold: nextThreshold,
+      });
+      await deps.onCascadeChanged?.();
+      return buildCascadeStatus();
+    },
+  );
+
+  ipcMain.handle(
+    "settings:managed-llama-status",
+    async (event): Promise<ManagedLlamaServerStatus> => {
+      assertSettingsWindow(event);
+      return buildManagedLlamaStatus();
+    },
+  );
+
+  ipcMain.handle(
+    "settings:managed-llama-configure",
+    async (event, raw?: unknown): Promise<ManagedLlamaServerStatus> => {
+      assertSettingsWindow(event);
+      assertDataUnlocked("configuring managed llama-server");
+      const rec =
+        raw && typeof raw === "object" && !Array.isArray(raw)
+          ? (raw as Record<string, unknown>)
+          : {};
+      const enabled = rec["enabled"] === true;
+      if (enabled && config.value.handsOff) {
+        throw new Error("Refused enabling managed llama-server while Hands-Off is active.");
+      }
+      const prev = config.value.inference.managedLlamaServer;
+      await config.update({
+        inference: {
+          ...config.value.inference,
+          managedLlamaServer: {
+            enabled,
+            modelPath: prev?.modelPath ?? "",
+            modelId: prev?.modelId ?? "",
+            mmprojPath: prev?.mmprojPath ?? "",
+            binaryPath: prev?.binaryPath ?? "",
+            port: prev?.port ?? 0,
+            enableMtp: typeof rec["enableMtp"] === "boolean" ? rec["enableMtp"] : (prev?.enableMtp ?? false),
+            cpuMoeLayers: prev?.cpuMoeLayers ?? null,
+            parallelSlots: prev?.parallelSlots ?? 1,
+          },
+        },
+      });
+      await deps.onInferenceChanged?.();
+      return buildManagedLlamaStatus();
     },
   );
 }

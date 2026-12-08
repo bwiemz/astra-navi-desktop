@@ -202,9 +202,12 @@ describe("the iOS offline outbox and what the station answers", () => {
     for (const [file, swift] of sources) {
       expect(swift, file).not.toMatch(/@AppStorage\("astra_station_token"\)/);
       expect(swift, file).not.toMatch(/forKey: "astra_station_token"/);
-      // The only things kept in UserDefaults are the address and the fingerprint.
+      // The only things kept in UserDefaults are the non-secret station address, pin, and mesh transport kind.
       for (const kept of swift.matchAll(/@AppStorage\("([^"]+)"\)/g)) {
-        expect(["astra_station_url", "astra_station_cert_sha256"], file).toContain(kept[1]);
+        expect(
+          ["astra_station_url", "astra_station_cert_sha256", "astra_station_mesh_kind"],
+          file,
+        ).toContain(kept[1]);
       }
       for (const set of swift.matchAll(/(?:defaults|UserDefaults\.standard)\.set\(/g)) {
         expect(set[0], `${file} writes to UserDefaults`).toBe("");

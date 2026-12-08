@@ -25,8 +25,14 @@ import {
 import type { LocalEngine } from "../core/engine.ts";
 import type { EpisodicGraph } from "../core/episodic.ts";
 import type { DailyRitualsManager } from "../core/dailyRituals.ts";
+import type { AttentionArbiter } from "../core/attention.ts";
 import type { CloudProfileCardStore } from "../core/cloudProfileCard.ts";
 import type { CommunityPublisherKeyring } from "../core/communityPublisherKeys.ts";
+import type { SemanticContextPulse } from "../core/contextPulse.ts";
+import type { CostAuditLog } from "../core/costAudit.ts";
+import type { GuidedCoach } from "../core/guidedCoach.ts";
+import type { ManagedLlamaServerBackend } from "../core/llamaServerBackend.ts";
+import type { ModelRouter } from "../core/modelRouter.ts";
 import type { OpenLoopTracker } from "../core/openLoops.ts";
 import { type CallHushingState, type ExpressiveGpuTtsStatus, type MicDevicePreference, type MicHotplugState } from "../shared/nativeVoiceIpc.ts";
 import { benchmarkFirstLaunchHardware } from "../core/hardwareTuner.ts";
@@ -293,6 +299,17 @@ export interface SettingsIpcDeps {
   openLoops?(): OpenLoopTracker | null;
   cloudProfileCard?(): CloudProfileCardStore | null;
   communityKeyStore?(): CommunityPublisherKeyring | null;
+  costAudit?(): CostAuditLog | null;
+  isSessionReadLocalOnly?(): boolean;
+  modelRouter?(): ModelRouter | null;
+  managedLlamaServer?(): ManagedLlamaServerBackend | null;
+  onCascadeChanged?(): Promise<void> | void;
+  contextPulse?(): SemanticContextPulse | null;
+  guidedCoach?(): GuidedCoach | null;
+  attentionArbiter?(): AttentionArbiter | null;
+  isFullscreenGameActive?(): boolean;
+  latestTtfaMs?(): number | null;
+  latestAecErleDb?(): number | null;
   approveMissionRecovery?(
     missionId: string,
     proposalId: string,
@@ -1032,7 +1049,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
 
   async function setHearingPc(on: boolean): Promise<void> {
     deps.reach()?.setHearing(on);
-    await config.update({ hearing: { pcAudio: on } });
+    await config.update({ hearing: { ...config.value.hearing, pcAudio: on } });
     deps.rebuildTrayMenu();
   }
 
@@ -2235,6 +2252,13 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       episodicGraph: deps.episodicGraph,
       dailyRituals: deps.dailyRituals,
       openLoops: deps.openLoops,
+      isDataLocked,
+      resourceGovernor: deps.resourceGovernor,
+      attentionArbiter: deps.attentionArbiter,
+      modelRouter: deps.modelRouter,
+      traces: () => forShow(deps.traces.list()),
+      latestTtfaMs: deps.latestTtfaMs,
+      latestAecErleDb: deps.latestAecErleDb,
       attachedClient: deps.attachedClient,
       encryptedStore: deps.encryptedStore,
       dataDir: deps.dataDir,
@@ -2260,6 +2284,12 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       customBrainCall: deps.customBrainCall,
       onCustomBrainChanged: deps.onCustomBrainChanged,
       cloudProfileCard: deps.cloudProfileCard,
+      costAudit: deps.costAudit,
+      isSessionReadLocalOnly: deps.isSessionReadLocalOnly,
+      modelRouter: deps.modelRouter,
+      managedLlamaServer: deps.managedLlamaServer,
+      onInferenceChanged: deps.onInferenceChanged,
+      onCascadeChanged: deps.onCascadeChanged,
       attachedClient: deps.attachedClient,
       sendDownloadProgress,
       sendCustomBrainDownloadProgress,
@@ -2281,6 +2311,9 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       windowsAgentPlatformStatus: deps.windowsAgentPlatformStatus,
       onWindowsAgentPlatformChanged: deps.onWindowsAgentPlatformChanged,
       sendWindowsAgentStatus,
+      contextPulse: deps.contextPulse,
+      guidedCoach: deps.guidedCoach,
+      isFullscreenGameActive: deps.isFullscreenGameActive,
     });
 
     registerSecurityGrantsIpc({

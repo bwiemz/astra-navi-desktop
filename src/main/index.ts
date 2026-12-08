@@ -6,6 +6,7 @@ import {
   BrowserWindow,
   dialog,
   globalShortcut,
+  ipcMain,
   Notification,
   powerMonitor,
   protocol,
@@ -132,6 +133,11 @@ import { scheduleDebugAids } from "./debugAids.ts";
 import { registerDesktopIpc } from "./desktopIpc.ts";
 import { registerFleetIpc } from "./fleetIpc.ts";
 import { autoStartIdeBridge, type IdeBridgeServer } from "../core/ideBridge.ts";
+import {
+  registerVmcBridgeIpc,
+  VmcBridge,
+  type VmcBridgeIpcRegistration,
+} from "../core/vmcBridge.ts";
 import { registerIdeBridgeIpc } from "./ideBridgeIpc.ts";
 import {
   NATIVE_VOICE_IPC_CHANNELS,
@@ -280,6 +286,8 @@ let latestPerchStatus: PerchStatus = { ...DEFAULT_PERCH_STATUS };
 let latestPerchTelemetry: PerchTelemetry = { ...DEFAULT_PERCH_TELEMETRY };
 let liveSubtitlesController: LiveSubtitlesController | null = null;
 let coachOverlayWindow: GuidedCoachOverlayWindow | null = null;
+let vmcBridge: VmcBridge | null = null;
+let vmcBridgeIpc: VmcBridgeIpcRegistration | null = null;
 let latestSubtitlesStatus: LiveSubtitlesStatus = { ...DEFAULT_LIVE_SUBTITLES_STATUS };
 let latestSubtitlesTelemetry: LiveSubtitlesTelemetry = { ...DEFAULT_LIVE_SUBTITLES_TELEMETRY };
 let latestPluginSandboxTelemetry: PluginSandboxPlatformSummary =
@@ -1893,6 +1901,23 @@ const settings = createSettingsController({
   openLoops: () => daemon?.getOpenLoops() ?? null,
   cloudProfileCard: () => daemon?.getCloudProfileCard() ?? null,
   communityKeyStore: () => daemon?.getCommunityKeyStore() ?? null,
+  costAudit: () =>
+    daemon?.getSafetyHandle()?.costAudit ?? daemon?.getBrain()?.getSafetyServices().costAudit ?? null,
+  isSessionReadLocalOnly: () => daemon?.getEngine()?.isSessionLocalOnly() === true,
+  modelRouter: () => daemon?.getModelRouter() ?? null,
+  managedLlamaServer: () => daemon?.getManagedLlamaServer() ?? null,
+  onCascadeChanged: () => {
+    daemon?.syncRoutingAndOfflineFromConfig();
+  },
+  contextPulse: () => daemon?.getContextPulse() ?? null,
+  guidedCoach: () => daemon?.getGuidedCoach() ?? null,
+  attentionArbiter: () => daemon?.getAttentionArbiter() ?? null,
+  isFullscreenGameActive: () => fullscreenGameActive,
+  latestTtfaMs: () => {
+    const samples = daemon?.getFastVoiceTelemetry() ?? [];
+    const last = samples.at(-1);
+    return last && Number.isFinite(last.eosToFirstSoundMs) ? Math.round(last.eosToFirstSoundMs) : null;
+  },
   attachedClient: () => attachedClient,
   micHotplugState: () => latestMicHotplugState,
   selectMicDevice: (pref) => {
@@ -2081,6 +2106,9 @@ async function refreshAttachedSnapshots(): Promise<void> {
   if (cfg) config.applyRemoteSnapshot(cfg);
   if (presence) attachedPresence = presence;
   if (sandbox) latestPluginSandboxTelemetry = sandbox;
+  if (config.value.handsOff || attachedPresence?.handsOff) {
+    void vmcBridge?.setHandsOff(true).catch(() => undefined);
+  }
   sendPresence();
   rebuildTrayMenu();
 }
@@ -2196,6 +2224,7 @@ function ensureCoachOverlay(): GuidedCoachOverlayWindow {
 
 async function setHandsOff(off: boolean): Promise<void> {
   void coachOverlayWindow?.setHandsOff(off);
+  await vmcBridge?.setHandsOff(off).catch(() => undefined);
   if (attachedMode && attachedClient) {
     await attachedClient.setHandsOff(off);
     if (off) {
@@ -2308,6 +2337,13 @@ async function shutDown(): Promise<void> {
     const coachWin = coachOverlayWindow;
     coachOverlayWindow = null;
     await coachWin.dispose().catch(() => undefined);
+  }
+  vmcBridgeIpc?.dispose();
+  vmcBridgeIpc = null;
+  if (vmcBridge) {
+    const activeVmcBridge = vmcBridge;
+    vmcBridge = null;
+    await activeVmcBridge.close().catch(() => undefined);
   }
   voice.beginShutdown();
   globalShortcut.unregisterAll();
@@ -2977,6 +3013,30 @@ async function main(): Promise<void> {
     setClickThrough,
     setSilhouettePassThrough,
     setQuietForOneHour,
+    setHologramShaderEnabled: async (enabled) => {
+      if (lockedEncryptionError) {
+        sendToWindow("app:state", appState(false));
+        return;
+      }
+      await config.update({ hologramShader: enabled });
+      sendToWindow("stage:hologram-shader", { enabled });
+      sendToWindow("app:state", appState(false));
+      sendPresence();
+    },
+    setLiveSubtitlesEnabled: async (enabled) => {
+      if (lockedEncryptionError) {
+        sendToWindow("app:state", appState(false));
+        return;
+      }
+      // Fail-closed: never enable live subtitles while Hands-Off or a fullscreen game is active.
+      if (enabled && (config.value.handsOff || fullscreenGameActive)) {
+        syncLiveSubtitles();
+        sendToWindow("app:state", appState(false));
+        sendPresence();
+        return;
+      }
+      await setLiveSubtitlesEnabled(enabled);
+    },
     clearContextTaint,
     setHandsOff,
     onWebcamStatus: (status) => {
@@ -3083,7 +3143,7 @@ async function main(): Promise<void> {
     mcpServersToConnect: async (servers) =>
       daemon ? daemon.mcpServersToConnect(servers) : [...servers],
     fromSettingsWindow: settings.fromSettingsWindow,
-    isHandsOff: () => config.value.handsOff === true,
+    isHandsOff: () => config.value.handsOff === true || attachedPresence?.handsOff === true,
     encryptionLockState: () =>
       lockedEncryptionError
         ? { locked: true, reason: "locked", message: lockedEncryptionError.message }
@@ -3092,6 +3152,20 @@ async function main(): Promise<void> {
   registerPluginConnectionsIpc({
     plugins: () => daemon,
     fromSettingsWindow: settings.fromSettingsWindow,
+  });
+  vmcBridge = new VmcBridge({ handsOff: config.value.handsOff === true });
+  vmcBridgeIpc = registerVmcBridgeIpc<Electron.IpcMainInvokeEvent>(ipcMain, {
+    bridge: vmcBridge,
+    fromTrustedWindow: (event) => settings.fromSettingsWindow(event),
+    assertDataUnlocked: (actionLabel) => {
+      if (lockedEncryptionError) {
+        throw new Error(
+          lockedEncryptionError.message ||
+            `Her encrypted data is locked; unlock it before ${actionLabel}.`,
+        );
+      }
+    },
+    isHandsOff: () => config.value.handsOff === true || attachedPresence?.handsOff === true,
   });
   const daemonIdeBridge = daemon?.getIdeBridgeServer() ?? null;
   if (daemonIdeBridge) {

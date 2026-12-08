@@ -46,6 +46,28 @@ import type {
   UnpinDevUnsignedWasmRequest,
 } from "./wasmCommunityIpc.ts";
 import type {
+  AcousticClassifierStatusView,
+  BrowserAgencyConfigView,
+  BrowserAgencySavePatch,
+  CascadeConfigureInput,
+  CascadeStatusView,
+  CloudCostAuditSummaryView,
+  CloudProfileCardBridgeReply,
+  CloudProfileCardSetInput,
+  ContextPulseBridgeSnapshot,
+  GuidedCoachStatusView,
+  ManagedLlamaConfigureInput,
+  ManagedLlamaStatusBridgeView,
+  PassiveEpisodeTimelineItem,
+  TurnXrayDiagnosticsSnapshot,
+} from "./phase3SettingsIpc.ts";
+import type {
+  VmcAvatarFrame,
+  VmcBridgeConfigPatch,
+  VmcBridgeSendResult,
+  VmcBridgeStatusView,
+} from "./vmcBridgeIpc.ts";
+import type {
   LiveSubtitlesConfig,
   LiveSubtitlesStatus,
   OdrManifestPreviewResult,
@@ -1198,6 +1220,60 @@ export interface SettingsBridge {
     listDevPins(): Promise<DevUnsignedWasmPinView[]>;
     pinDevWasm(input: PinDevUnsignedWasmRequest): Promise<DevUnsignedWasmPinView>;
     unpinDevWasm(input: UnpinDevUnsignedWasmRequest): Promise<{ unpinned: boolean }>;
+  };
+  /** Phase 3 Track 1 (`S-6b`): Sealed default-OFF manual static Cloud Profile Card hooks. */
+  cloudProfileCard?: {
+    get(): Promise<CloudProfileCardBridgeReply>;
+    set(input: CloudProfileCardSetInput): Promise<CloudProfileCardBridgeReply>;
+    clear(): Promise<CloudProfileCardBridgeReply>;
+  };
+  /** Phase 3 Track 1 (`R-4b`): Runs fail-closed safe `astra doctor --fix` repairs. */
+  runDoctorFix?(): Promise<DoctorReport>;
+  /** Phase 3 Track 1 (`S-6b`): Reads off-machine CostAuditLog & session local-only summary. */
+  getCostAuditSummary?(): Promise<CloudCostAuditSummaryView | null>;
+  /** Phase 3 Track 1: Small→Large / Game-Mode LAN failover cascade controller hooks. */
+  cascade?: {
+    getStatus(): Promise<CascadeStatusView | null>;
+    configure(input: CascadeConfigureInput): Promise<CascadeStatusView | null>;
+  };
+  /** Phase 3 Track 1 (`R-7`): Opt-in loopback unified `llama-server` LLM+Vision hooks. */
+  managedLlamaServer?: {
+    getStatus(): Promise<ManagedLlamaStatusBridgeView | null>;
+    configure(input: ManagedLlamaConfigureInput): Promise<ManagedLlamaStatusBridgeView | null>;
+  };
+  /** Phase 3 Track 1 (`O-1b`): Background browser agency default-OFF toggle + allowlist. */
+  browserAgency?: {
+    getConfig(): Promise<BrowserAgencyConfigView | null>;
+    saveConfig(patch: BrowserAgencySavePatch): Promise<BrowserAgencyConfigView | null>;
+  };
+  /** Phase 3 Track 1 (`O-4`): Passive event-driven Semantic Context Pulse controls. */
+  contextPulse?: {
+    getStatus(): Promise<ContextPulseBridgeSnapshot | null>;
+    setEnabled(enabled: boolean): Promise<ContextPulseBridgeSnapshot | null>;
+  };
+  /** Phase 3 Track 1 (`O-3b`): Guided Coach status & immediate stop controls. */
+  guidedCoach?: {
+    getStatus(): Promise<GuidedCoachStatusView | null>;
+    stop(): Promise<{ stopped: boolean }>;
+  };
+  /** Phase 3 Track 1 (`V-6b`): Narrowed RAM-only AcousticEventClassifier controls. */
+  acousticClassifier?: {
+    getStatus(): Promise<AcousticClassifierStatusView | null>;
+    setEnabled(enabled: boolean): Promise<AcousticClassifierStatusView | null>;
+  };
+  /** Phase 3 Track 1 (`S-2b`): Lists local-only passive episodic records for Scrapbook Timeline. */
+  listPassiveEpisodes?(options?: { limit?: number }): Promise<PassiveEpisodeTimelineItem[]>;
+  /** Phase 3 Track 1: Reads live Turn X-Ray & Companion Diagnostics snapshot. */
+  getTurnXrayDiagnostics?(): Promise<TurnXrayDiagnosticsSnapshot | null>;
+  /** Phase 3 Track 4 (`A-8`): Loopback-only VMC (UDP OSC 1.0) & VTube Studio WS bridge controls. */
+  vmcBridge?: {
+    status(): Promise<VmcBridgeStatusView>;
+    configure(patch: VmcBridgeConfigPatch): Promise<VmcBridgeStatusView>;
+    setEnabled(enabled: boolean): Promise<VmcBridgeStatusView>;
+    sendFrame(frame: VmcAvatarFrame): Promise<VmcBridgeSendResult>;
+    setHandsOff(active: boolean): Promise<VmcBridgeStatusView>;
+    connectVts(): Promise<VmcBridgeStatusView>;
+    disconnect(): Promise<VmcBridgeStatusView>;
   };
 }
 

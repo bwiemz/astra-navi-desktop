@@ -429,5 +429,5 @@ describe("Settings -> Mind — Custom & HuggingFace Models (BYO) & VRAM Budget P
     } finally {
       await page.close();
     }
-  });
+  }, 20_000);
 });

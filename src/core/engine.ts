@@ -904,6 +904,7 @@ export class LocalEngine {
 
   clearSessionLocalOnly(): void {
     this.sessionLocalOnly = false;
+    this.activeTaskBaseContext = {};
     this.refreshActiveTaskContext();
   }
 

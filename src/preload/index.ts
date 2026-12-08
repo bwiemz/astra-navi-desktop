@@ -169,6 +169,10 @@ const bridge: AichanBridge = {
       (_event, cfg: { enabled: boolean; options?: Record<string, unknown> }) => listener(cfg),
     );
   },
+  setHologramShaderEnabled: (enabled: boolean) =>
+    ipcRenderer.send("stage:set-hologram-shader", enabled),
+  setLiveSubtitlesEnabled: (enabled: boolean) =>
+    ipcRenderer.send("stage:set-live-subtitles", enabled),
   onStageYield2D: (listener) => {
     ipcRenderer.on("stage:yield-2d", (_event, req: { yield: boolean }) => listener(req));
   },

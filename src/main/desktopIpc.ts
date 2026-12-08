@@ -74,6 +74,8 @@ export interface DesktopIpcDeps {
   setClickThrough?(on: boolean): void;
   setSilhouettePassThrough?(passThrough: boolean): void;
   setQuietForOneHour?(active: boolean): Promise<void> | void;
+  setHologramShaderEnabled?(enabled: boolean): Promise<void> | void;
+  setLiveSubtitlesEnabled?(enabled: boolean): Promise<void> | void;
   clearContextTaint?(): Promise<{ cleared: boolean }>;
   setHandsOff?(off: boolean): Promise<void>;
   onWebcamStatus?(status: WebcamPresenceStatus): void;
@@ -398,6 +400,18 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
     if (!fromMainWindow(event) || typeof active !== "boolean") return;
     void Promise.resolve(deps.setQuietForOneHour?.(active)).catch((error: unknown) =>
       console.warn("[stage] quiet-1h update failed:", error),
+    );
+  });
+  ipcMain.on("stage:set-hologram-shader", (event, enabled: unknown) => {
+    if (!fromMainWindow(event) || typeof enabled !== "boolean") return;
+    void Promise.resolve(deps.setHologramShaderEnabled?.(enabled)).catch((error: unknown) =>
+      console.warn("[stage] hologram-shader update failed:", error),
+    );
+  });
+  ipcMain.on("stage:set-live-subtitles", (event, enabled: unknown) => {
+    if (!fromMainWindow(event) || typeof enabled !== "boolean") return;
+    void Promise.resolve(deps.setLiveSubtitlesEnabled?.(enabled)).catch((error: unknown) =>
+      console.warn("[stage] live-subtitles update failed:", error),
     );
   });
   ipcMain.handle("chat:clear-context-taint", async (event): Promise<{ cleared: boolean }> => {

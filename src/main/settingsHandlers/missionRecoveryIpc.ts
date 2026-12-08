@@ -1,7 +1,9 @@
 import { resolve } from "node:path";
 import { dialog, ipcMain, type BrowserWindow } from "electron";
 import type { ConfigStore } from "../../core/config.ts";
+import type { SemanticContextPulse, SemanticContextPulseSnapshot } from "../../core/contextPulse.ts";
 import { writeFileDurably } from "../../core/durableFile.ts";
+import type { GuidedCoach } from "../../core/guidedCoach.ts";
 import type { MissionBoard } from "../../core/missionPlan.ts";
 import { dataDir } from "../../core/paths.ts";
 import { isInside } from "../../core/riskRules.ts";
@@ -12,6 +14,12 @@ import {
   writeOdrManifestDurably,
   type WindowsAgentPlatformController,
 } from "../../core/windowsAgentPlatform/index.ts";
+import {
+  normalizeBrowserAgencyAllowlist,
+  type AcousticClassifierStatusView,
+  type BrowserAgencyConfigView,
+  type GuidedCoachStatusView,
+} from "../../shared/phase3SettingsIpc.ts";
 import type { SettingsView } from "../../shared/settings.ts";
 import type { TacticalGsiConfigResult } from "../../shared/tacticalOfficer.ts";
 import {
@@ -42,6 +50,9 @@ export interface MissionRecoveryIpcDeps {
   windowsAgentPlatformStatus?: () => WindowsAgentPlatformStatus;
   onWindowsAgentPlatformChanged?: () => Promise<void> | void;
   sendWindowsAgentStatus: (status: WindowsAgentPlatformStatus) => void;
+  contextPulse?: () => SemanticContextPulse | null;
+  guidedCoach?: () => GuidedCoach | null;
+  isFullscreenGameActive?: () => boolean;
 }
 
 export function registerMissionRecoveryIpc(deps: MissionRecoveryIpcDeps): void {
@@ -481,6 +492,175 @@ export function registerMissionRecoveryIpc(deps: MissionRecoveryIpcDeps): void {
       } catch (error) {
         return { ok: false, error: error instanceof Error ? error.message : String(error) };
       }
+    },
+  );
+
+  ipcMain.handle(
+    "settings:browser-agency-get",
+    async (event): Promise<BrowserAgencyConfigView> => {
+      assertSettingsWindow(event);
+      return {
+        interactiveBrowserActionsEnabled: config.value.browser.interactiveBrowserActionsEnabled,
+        allowlist: [...config.value.browser.allowlist],
+        userCdpUrl: config.value.browser.userCdpUrl,
+      };
+    },
+  );
+
+  ipcMain.handle(
+    "settings:browser-agency-save",
+    async (event, raw?: unknown): Promise<BrowserAgencyConfigView> => {
+      assertSettingsWindow(event);
+      assertDataUnlocked("updating browser agency settings");
+      const rec =
+        raw && typeof raw === "object" && !Array.isArray(raw)
+          ? (raw as Record<string, unknown>)
+          : {};
+      const nextEnabled =
+        typeof rec["interactiveBrowserActionsEnabled"] === "boolean"
+          ? rec["interactiveBrowserActionsEnabled"]
+          : config.value.browser.interactiveBrowserActionsEnabled;
+      if (nextEnabled && config.value.handsOff) {
+        throw new Error("Refused enabling interactive browser actions while Hands-Off is active.");
+      }
+      let nextAllowlist = [...config.value.browser.allowlist];
+      if (Array.isArray(rec["allowlist"])) {
+        const normalized = normalizeBrowserAgencyAllowlist(rec["allowlist"]);
+        if (!normalized.ok) {
+          throw new Error(normalized.error);
+        }
+        nextAllowlist = normalized.values;
+      }
+      await config.update({
+        browser: {
+          ...config.value.browser,
+          interactiveBrowserActionsEnabled: nextEnabled,
+          allowlist: nextAllowlist,
+        },
+      });
+      return {
+        interactiveBrowserActionsEnabled: config.value.browser.interactiveBrowserActionsEnabled,
+        allowlist: [...config.value.browser.allowlist],
+        userCdpUrl: config.value.browser.userCdpUrl,
+      };
+    },
+  );
+
+  const fallbackPulseSnapshot = (enabled: boolean): SemanticContextPulseSnapshot => ({
+    enabled,
+    privacyRedacted: false,
+    screenLocked: false,
+    gamingActive: deps.isFullscreenGameActive?.() === true,
+    activeApp: "",
+    windowTitle: "",
+    focusMinutes: 0,
+    diagnostics: [],
+    browser: null,
+    sources: [],
+  });
+
+  ipcMain.handle(
+    "settings:context-pulse-status",
+    async (event): Promise<SemanticContextPulseSnapshot> => {
+      assertSettingsWindow(event);
+      const pulse = deps.contextPulse?.() ?? null;
+      return pulse ? pulse.snapshot() : fallbackPulseSnapshot(config.value.contextPulse.enabled);
+    },
+  );
+
+  ipcMain.handle(
+    "settings:context-pulse-set-enabled",
+    async (event, raw?: unknown): Promise<SemanticContextPulseSnapshot> => {
+      assertSettingsWindow(event);
+      assertDataUnlocked("updating Semantic Context Pulse");
+      const rec =
+        raw && typeof raw === "object" && !Array.isArray(raw)
+          ? (raw as Record<string, unknown>)
+          : {};
+      const enabled = typeof raw === "boolean" ? raw : rec["enabled"] === true;
+      if (enabled && config.value.handsOff) {
+        throw new Error("Refused enabling Semantic Context Pulse while Hands-Off is active.");
+      }
+      await config.update({ contextPulse: { enabled } });
+      const pulse = deps.contextPulse?.() ?? null;
+      pulse?.setEnabled(enabled);
+      return pulse ? pulse.snapshot() : fallbackPulseSnapshot(enabled);
+    },
+  );
+
+  ipcMain.handle(
+    "settings:guided-coach-status",
+    async (event): Promise<GuidedCoachStatusView> => {
+      assertSettingsWindow(event);
+      const session = deps.guidedCoach?.()?.getSession() ?? null;
+      const blockedReason = config.value.handsOff
+        ? "hands-off"
+        : deps.isFullscreenGameActive?.()
+          ? "fullscreen-game"
+          : null;
+      return {
+        active: Boolean(session?.active),
+        blockedReason,
+        session,
+      };
+    },
+  );
+
+  ipcMain.handle(
+    "settings:guided-coach-stop",
+    async (event): Promise<{ stopped: boolean }> => {
+      assertSettingsWindow(event);
+      assertDataUnlocked("stopping Guided Coach");
+      const coach = deps.guidedCoach?.() ?? null;
+      if (coach) {
+        await coach.stop();
+        return { stopped: true };
+      }
+      const remote = deps.attachedClient?.() ?? null;
+      if (remote) {
+        await remote.call("coach.stop", {}).catch(() => undefined);
+        return { stopped: true };
+      }
+      return { stopped: false };
+    },
+  );
+
+  ipcMain.handle(
+    "settings:acoustic-classifier-status",
+    async (event): Promise<AcousticClassifierStatusView> => {
+      assertSettingsWindow(event);
+      return {
+        enabled: config.value.hearing.acousticEvents === true,
+        narrowedOnly: true,
+        lastEvent: null,
+      };
+    },
+  );
+
+  ipcMain.handle(
+    "settings:acoustic-classifier-set-enabled",
+    async (event, raw?: unknown): Promise<AcousticClassifierStatusView> => {
+      assertSettingsWindow(event);
+      assertDataUnlocked("updating acoustic event classifier");
+      const rec =
+        raw && typeof raw === "object" && !Array.isArray(raw)
+          ? (raw as Record<string, unknown>)
+          : {};
+      const enabled = typeof raw === "boolean" ? raw : rec["enabled"] === true;
+      if (enabled && config.value.handsOff) {
+        throw new Error("Refused enabling AcousticEventClassifier while Hands-Off is active.");
+      }
+      await config.update({
+        hearing: {
+          ...config.value.hearing,
+          acousticEvents: enabled,
+        },
+      });
+      return {
+        enabled: config.value.hearing.acousticEvents === true,
+        narrowedOnly: true,
+        lastEvent: null,
+      };
     },
   );
 }

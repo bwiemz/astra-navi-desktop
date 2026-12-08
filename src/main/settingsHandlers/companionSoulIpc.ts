@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import { dialog, ipcMain, type BrowserWindow } from "electron";
+import type { AttentionArbiter } from "../../core/attention.ts";
 import {
   characterFromImportedCard,
   defaultCharacterConfig,
@@ -17,11 +18,18 @@ import {
   type MemoryKind,
   type MemoryStore,
 } from "../../core/memory.ts";
+import type { ModelRouter } from "../../core/modelRouter.ts";
 import type { OpenLoopTracker } from "../../core/openLoops.ts";
 import { dataDir, memoryFile, workspaceDir } from "../../core/paths.ts";
 import { importPersonaCardFile } from "../../core/personaCard.ts";
 import type { Recall } from "../../core/recall.ts";
+import type { ResourceGovernor } from "../../core/resourceGovernor.ts";
+import type { ShownTrace } from "../../core/trace.ts";
 import { installCommunityAnpack } from "../../core/workshopPack.ts";
+import type {
+  PassiveEpisodeTimelineItem,
+  TurnXrayDiagnosticsSnapshot,
+} from "../../shared/phase3SettingsIpc.ts";
 import type {
   CommunityAnpackInstallView,
   DailyRitualsSettingsPatch,
@@ -44,6 +52,13 @@ export interface CompanionSoulIpcDeps {
   episodicGraph?: () => EpisodicGraph | null;
   dailyRituals?: () => DailyRitualsManager | null;
   openLoops?: () => OpenLoopTracker | null;
+  isDataLocked?: () => boolean;
+  resourceGovernor?: () => ResourceGovernor | null;
+  attentionArbiter?: () => AttentionArbiter | null;
+  modelRouter?: () => ModelRouter | null;
+  traces?: () => ShownTrace[];
+  latestTtfaMs?: () => number | null;
+  latestAecErleDb?: () => number | null;
   attachedClient?: () => {
     call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
   } | null;
@@ -653,4 +668,102 @@ export function registerCompanionSoulIpc(deps: CompanionSoulIpcDeps): void {
       encryptedStore: deps.encryptedStore?.() ?? null,
     });
   });
+
+  ipcMain.handle("settings:doctor-fix", async (event): Promise<DoctorReport> => {
+    assertSettingsWindow(event);
+    assertDataUnlocked("running Astra Doctor repairs");
+    return runDoctor({
+      fix: true,
+      dataDir: deps.dataDir?.() ?? dataDir(),
+      encryptedStore: deps.encryptedStore?.() ?? null,
+    });
+  });
+
+  ipcMain.handle(
+    "settings:episodic-list",
+    async (event, raw?: unknown): Promise<PassiveEpisodeTimelineItem[]> => {
+      assertSettingsWindow(event);
+      if (deps.isDataLocked?.()) return [];
+      const rec =
+        raw && typeof raw === "object" && !Array.isArray(raw)
+          ? (raw as Record<string, unknown>)
+          : {};
+      const rawLimit = typeof rec["limit"] === "number" ? rec["limit"] : 50;
+      const limit = Number.isFinite(rawLimit)
+        ? Math.max(1, Math.min(200, Math.trunc(rawLimit)))
+        : 50;
+      const graph = deps.episodicGraph?.() ?? null;
+      if (graph) {
+        return graph.listRecent(limit).map((ep) => ({
+          id: ep.id,
+          at: ep.at,
+          kind: ep.kind,
+          activeApp: ep.activeApp,
+          contextBucket: ep.contextBucket,
+          summary: ep.summary,
+        }));
+      }
+      const remote = deps.attachedClient?.() ?? null;
+      if (remote) {
+        const res = await remote
+          .call<PassiveEpisodeTimelineItem[]>("episodic.listRecent", { limit })
+          .catch(() => []);
+        return Array.isArray(res) ? res : [];
+      }
+      return [];
+    },
+  );
+
+  ipcMain.handle(
+    "settings:turn-xray-diagnostics",
+    async (event): Promise<TurnXrayDiagnosticsSnapshot> => {
+      assertSettingsWindow(event);
+      const govSnap = deps.resourceGovernor?.()?.getSnapshot() ?? null;
+      const arbiter = deps.attentionArbiter?.() ?? null;
+      const router = deps.modelRouter?.() ?? null;
+      const cascadeCfg = router?.getCascadeConfig() ?? null;
+      const cascadeTarget = router?.getEscalationTarget() ?? null;
+      const traces = deps.traces?.() ?? [];
+      let ttfaMs: number | null = deps.latestTtfaMs?.() ?? null;
+      if (ttfaMs === null) {
+        for (const trace of traces) {
+          const firstWord = typeof trace.ms.firstWord === "number" ? trace.ms.firstWord : null;
+          const tts = typeof trace.ms.tts === "number" ? trace.ms.tts : null;
+          if (firstWord !== null && tts !== null) {
+            ttfaMs = Math.round(firstWord + tts);
+            break;
+          }
+          if (firstWord !== null) {
+            ttfaMs = Math.round(firstWord);
+            break;
+          }
+        }
+      }
+      const toMb = (bytes: number | null | undefined): number | null =>
+        typeof bytes === "number" && Number.isFinite(bytes) && bytes >= 0
+          ? Math.round(bytes / (1024 * 1024))
+          : null;
+      const cascadeRoute =
+        cascadeCfg?.enabled && cascadeTarget
+          ? `cascade -> ${cascadeTarget.provider}:${cascadeTarget.modelId}`
+          : cascadeCfg?.enabled
+            ? "cascade (standby)"
+            : "local";
+      return {
+        ttfaMs,
+        vramUsedMb: toMb(govSnap?.allocatedVramBytes),
+        vramTotalMb: govSnap && govSnap.totalVramBytes > 0 ? toMb(govSnap.totalVramBytes) : null,
+        cpuRamUsedMb: toMb(govSnap?.currentRssBytes),
+        cpuRamCapMb: govSnap && govSnap.cpuRamCapBytes > 0 ? toMb(govSnap.cpuRamCapBytes) : null,
+        onnxPoolLoaded: govSnap ? govSnap.onnxSessions.length : null,
+        onnxPoolCapacity: govSnap ? Math.max(govSnap.onnxSessions.length, 4) : null,
+        activeTier: config.value.customBrain.activeCustomBrainId || config.value.brain,
+        cascadeRoute,
+        aecErleDb: deps.latestAecErleDb?.() ?? null,
+        attentionState: arbiter?.currentState() ?? null,
+        queuedDigestCount: arbiter?.queuedCount ?? 0,
+        takenAt: new Date().toISOString(),
+      };
+    },
+  );
 }

@@ -751,6 +751,10 @@ export interface AichanBridge {
   onHologramShader?(
     listener: (config: { enabled: boolean; options?: Record<string, unknown> }) => void,
   ): void;
+  /** Persists & broadcasts Cortana Hologram Shader (`A-5`) toggle from the Controls Island. */
+  setHologramShaderEnabled?(enabled: boolean): void;
+  /** Persists & syncs RAM-only Live Subtitles (`V-6b`) toggle from the Controls Island. */
+  setLiveSubtitlesEnabled?(enabled: boolean): void;
   /** Yields or restores the 3D GPU stage to the dedicated `#stage-2d` canvas (`R-2`/`A-7`). */
   onStageYield2D?(listener: (req: { yield: boolean }) => void): void;
   /** Hard-suspends or resumes stage rendering during fullscreen occlusion / game yield (`A-5`). */

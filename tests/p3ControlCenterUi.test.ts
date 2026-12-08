@@ -34,7 +34,7 @@ function createHappyDomSandbox(): DomSandbox {
     cleanup: () => {
       for (const entry of saved) {
         if (entry.had) target[entry.key] = entry.value;
-        else delete target[entry.key];
+        else Reflect.deleteProperty(target, entry.key);
       }
       void win.happyDOM.close();
     },
