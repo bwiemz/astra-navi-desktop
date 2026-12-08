@@ -38,7 +38,21 @@ body {
   opacity: 1;
 }
 
+.coach-spotlight-svg,
+.coach-opaque-fallback-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  z-index: 0;
+}
+
+.coach-overlay-root[data-fallback-mode="opaque-canvas"] {
+  background: #0b1020;
+}
+
 .coach-highlight-ring {
+  z-index: 2;
   position: fixed;
   border-radius: 10px;
   border: 3px solid #38bdf8;
@@ -72,6 +86,7 @@ body {
 
 .coach-step-card {
   position: fixed;
+  z-index: 3;
   width: 380px;
   max-width: calc(100vw - 32px);
   padding: 13px 16px 12px;

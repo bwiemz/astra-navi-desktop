@@ -4,7 +4,8 @@ import "babylon-mmd/esm/Loader/mmdOutlineRenderer";
 import "babylon-mmd/esm/Runtime/Animation/mmdRuntimeModelAnimation";
 
 import { FreeCamera } from "@babylonjs/core/Cameras/freeCamera";
-import { Engine } from "@babylonjs/core/Engines/engine";
+import type { AbstractEngine } from "@babylonjs/core/Engines/abstractEngine";
+import type { Engine } from "@babylonjs/core/Engines/engine";
 import { DirectionalLight } from "@babylonjs/core/Lights/directionalLight";
 import { HemisphericLight } from "@babylonjs/core/Lights/hemisphericLight";
 import { LoadAssetContainerAsync } from "@babylonjs/core/Loading/sceneLoader";
@@ -142,10 +143,17 @@ import {
 } from "./canvas2dStage.ts";
 import { getBundledYield2DOptions } from "./bundled2dRig.ts";
 import {
+  computeEyeHighlightParallax,
   CortanaHologramController,
   type CortanaHologramOptions,
   type CortanaHologramShaderState,
+  type EyeHighlightParallaxResult,
 } from "./hologramShader.ts";
+import {
+  createStageGraphicsEngine,
+  type CreateStageGraphicsEngineOptions,
+  type StageGraphicsBackendStatus,
+} from "./stageGraphicsBackend.ts";
 import type {
   HologramWebcamDriver,
   HologramWebcamDriverStatus,
@@ -172,6 +180,7 @@ import {
   TactileSittingController,
   TactileTouchController,
   WindPhysicsModulator,
+  type HighRefreshPacingDecision,
   type MusicReactiveConfig,
   type MusicReactiveFrame,
   type SittingMode,
@@ -219,12 +228,15 @@ export {
   type CompanionMicroBlendshapes,
   type CortanaHologramOptions,
   type CortanaHologramShaderState,
+  type EyeHighlightParallaxResult,
   type Gesture,
   type GestureMotionSample,
+  type HighRefreshPacingDecision,
   type StageCompanionEnergy,
   type StageCompanionMood,
   type StageCompanionStateEnums,
   type StageCompanionTrustTier,
+  type StageGraphicsBackendStatus,
   type StageLightingMood,
 };
 
@@ -863,7 +875,14 @@ function decodePortraitSnapshotDataUrl(dataUrl: string): Promise<unknown | null>
 export class Stage {
   private readonly canvas: HTMLCanvasElement;
   private readonly canvas2d: HTMLCanvasElement | null;
-  private readonly engine: Engine;
+  private readonly engine: AbstractEngine;
+  private readonly graphicsBackendStatus: StageGraphicsBackendStatus;
+  private readonly detachGraphicsBackendListeners: () => void;
+  private readonly eyeHighlightParallax: EyeHighlightParallaxResult = {
+    offsetX: 0,
+    offsetY: 0,
+    intensity: 0.72,
+  };
   private readonly scene: Scene;
   private readonly camera: FreeCamera;
   private readonly skyLight: HemisphericLight;
@@ -1097,22 +1116,23 @@ export class Stage {
       canvas2d?: HTMLCanvasElement | null;
       hardwareTier?: StageHardwareTier;
       lowPower?: boolean;
-    } = {},
+      onBattery?: boolean;
+      highRefresh120Hz?: boolean;
+    } & CreateStageGraphicsEngineOptions = {},
   ): Promise<Stage> {
-    const engine = new Engine(
-      canvas,
-      true,
-      {
-        alpha: true,
-        premultipliedAlpha: true,
-        stencil: true,
-        preserveDrawingBuffer: false,
-        powerPreference: "low-power",
-      },
-      true,
-    );
-    // Lets the loader's spherical deformation (smoother elbows and knees) work.
-    SdefInjector.OverrideEngineCreateEffect(engine);
+    const graphics = await createStageGraphicsEngine(canvas, {
+      preferWebGpu: options.preferWebGpu,
+      startupGuard: options.startupGuard,
+      onFallbackToWebGl2: options.onFallbackToWebGl2,
+      navigatorGpu: options.navigatorGpu,
+      createWebGpuEngine: options.createWebGpuEngine,
+      powerPreference: options.powerPreference,
+    });
+    const engine = graphics.engine;
+    // Ensure SDEF override is always applied on WebGL2 engines (WebGPU handles skinning natively).
+    if (graphics.status.activeBackend === "webgl2") {
+      SdefInjector.OverrideEngineCreateEffect(engine as Engine);
+    }
     const scene = new Scene(engine);
     let resolvedCanvas2d: HTMLCanvasElement | null = options.canvas2d ?? null;
     if (
@@ -1129,22 +1149,42 @@ export class Stage {
     return new Stage(canvas, resolvedCanvas2d, engine, scene, {
       hardwareTier: options.hardwareTier,
       lowPower: options.lowPower,
+      onBattery: options.onBattery,
+      highRefresh120Hz: options.highRefresh120Hz,
+      graphicsBackendStatus: graphics.status,
+      detachGraphicsBackendListeners: graphics.detachListeners,
     });
   }
 
   private constructor(
     canvas: HTMLCanvasElement,
     canvas2d: HTMLCanvasElement | null,
-    engine: Engine,
+    engine: AbstractEngine,
     scene: Scene,
-    options: { hardwareTier?: StageHardwareTier; lowPower?: boolean } = {},
+    options: {
+      hardwareTier?: StageHardwareTier;
+      lowPower?: boolean;
+      onBattery?: boolean;
+      highRefresh120Hz?: boolean;
+      graphicsBackendStatus: StageGraphicsBackendStatus;
+      detachGraphicsBackendListeners: () => void;
+    },
   ) {
     this.canvas = canvas;
     this.canvas2d = canvas2d;
     this.engine = engine;
+    this.graphicsBackendStatus = options.graphicsBackendStatus;
+    this.detachGraphicsBackendListeners = options.detachGraphicsBackendListeners;
     this.scene = scene;
     this.hardwareTier = options.hardwareTier ?? "desktop";
     this.lowPower = options.lowPower === true;
+    this.fpsLimiter.setVramTier(this.hardwareTier);
+    if (options.onBattery) {
+      this.fpsLimiter.setBatteryPower(true);
+    }
+    if (options.highRefresh120Hz) {
+      this.fpsLimiter.setHighRefresh120Hz(true);
+    }
     if (this.lowPower) {
       this.fpsLimiter.setLowPower(true);
     }
@@ -1351,12 +1391,13 @@ export class Stage {
     if (changed) this.stir();
   }
 
-  /** Sets reduced-motion preference for transient props, seated leg swing, and micro-motion. */
+  /** Sets reduced-motion preference for transient props, seated leg swing, Cortana FX, and micro-motion. */
   setReducedMotion(reduced: boolean): void {
     const next = Boolean(reduced);
     if (next === this.reducedMotion) return;
     this.reducedMotion = next;
     this.procedural.setReducedMotion(next);
+    this.cortanaHologram.setReducedMotion(next);
     this.stir();
   }
 
@@ -1597,12 +1638,23 @@ export class Stage {
     };
   }
 
-  /** Updates the active hardware VRAM tier and recalculates HiDPI hardware scaling. */
+  /** Updates the active hardware VRAM tier, recalculates HiDPI scaling, and enforces 120 Hz clamp on 8gb. */
   setHardwareTier(tier: StageHardwareTier): number {
     this.hardwareTier = tier;
+    this.fpsLimiter.setVramTier(tier);
     const level = this.syncHardwareScalingLevel(false);
     this.stir();
     return level;
+  }
+
+  /** Returns active graphics backend status (WebGL2 default or opt-in WebGPU + WGSL + fallback telemetry). */
+  getGraphicsBackendStatus(): StageGraphicsBackendStatus {
+    return { ...this.graphicsBackendStatus };
+  }
+
+  /** Returns latest computed cornea catchlight UV parallax offset (`EM-1B`). */
+  getEyeHighlightParallax(): EyeHighlightParallaxResult {
+    return { ...this.eyeHighlightParallax };
   }
 
   /** Returns the currently applied Babylon.js hardware scaling level (`1 / effectiveDpr`). */
@@ -2161,6 +2213,24 @@ export class Stage {
     this.stir();
   }
 
+  /** Opt-in 120 Hz lively pacing toggle (hard-clamped <= 60 Hz on battery power or 8gb VRAM tier). */
+  setHighRefresh120Hz(enabled: boolean): HighRefreshPacingDecision {
+    const decision = this.fpsLimiter.setHighRefresh120Hz(enabled);
+    this.stir();
+    return decision;
+  }
+
+  /** Updates battery power state, hard-clamping 120 Hz pacing <= 60 Hz while unplugged. */
+  setBatteryPower(onBattery: boolean): HighRefreshPacingDecision {
+    const decision = this.fpsLimiter.setBatteryPower(onBattery);
+    this.stir();
+    return decision;
+  }
+
+  getHighRefreshPacingPolicy(): HighRefreshPacingDecision {
+    return this.fpsLimiter.getPacingPolicy();
+  }
+
   // --- Phase 3.3 Tactile Embodied Presence Controls ------------------------
 
   /** Configures optional window-top / taskbar sitting mode (`off | window-top | taskbar | auto`). */
@@ -2500,6 +2570,20 @@ export class Stage {
   }
 
   getHologramShaderState(): CortanaHologramShaderState {
+    return this.cortanaHologram.getState();
+  }
+
+  /** Triggers a Cortana beam-in materialization sweep on the active hologram shader (`EM-1B`). */
+  triggerCortanaBeamIn(durationSec?: number): CortanaHologramShaderState {
+    this.cortanaHologram.triggerBeamIn(durationSec);
+    if (!this.suspended && !this.gpuYieldedTo2D) this.stir();
+    return this.cortanaHologram.getState();
+  }
+
+  /** Fires a bounded brief Cortana hologram glitch pulse (suppressed under reduced-motion). */
+  triggerCortanaGlitchPulse(intensity?: number, durationSec?: number): CortanaHologramShaderState {
+    this.cortanaHologram.triggerGlitchPulse(intensity, durationSec);
+    if (!this.suspended && !this.gpuYieldedTo2D) this.stir();
     return this.cortanaHologram.getState();
   }
 
@@ -4898,6 +4982,22 @@ export class Stage {
     });
 
     this.cortanaHologram.step(dt);
+    if (rig.vrmRig) {
+      rig.vrmRig.setMaterialTime(t);
+      computeEyeHighlightParallax(
+        this.eyeGaze.x,
+        this.eyeGaze.y,
+        this.gaze.x * 0.45,
+        this.gaze.y * 0.35,
+        0.045,
+        this.eyeHighlightParallax,
+      );
+      rig.vrmRig.setEyeHighlightParallax(
+        this.eyeHighlightParallax.offsetX,
+        this.eyeHighlightParallax.offsetY,
+        this.eyeHighlightParallax.intensity,
+      );
+    }
     this.syncPhysicsPauseState();
     const physicsPaused = this.shouldPausePhysics();
 
@@ -5458,6 +5558,7 @@ export class Stage {
     this.yield2DSource = "none";
     this.yield2DManifestName = null;
     this.cortanaHologram.dispose();
+    this.detachGraphicsBackendListeners();
     this.disposeTransientProps();
     this.hologramEnabled = false;
     this.activeWindowDir = null;

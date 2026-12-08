@@ -1527,14 +1527,6 @@ function sub3(a: Vec3Tuple, b: Vec3Tuple): [number, number, number] {
   return [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
 }
 
-function add3(a: Vec3Tuple, b: Vec3Tuple): [number, number, number] {
-  return [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
-}
-
-function scale3(a: Vec3Tuple, s: number): [number, number, number] {
-  return [a[0] * s, a[1] * s, a[2] * s];
-}
-
 function len3(a: Vec3Tuple): number {
   return Math.hypot(a[0], a[1], a[2]);
 }
@@ -1642,10 +1634,16 @@ export function computeParentSpaceSpringRotation(input: {
 
 /**
  * Simulates VRM `VRMC_springBone` secondary motion (hair, ribbons, skirts, accessories)
- * using parent-space rest-axis Verlet integration and sphere/capsule collision projection.
+ * using parent-space rest-axis Verlet integration and sphere/capsule collision projection
+ * with pre-allocated scratch buffers (zero per-frame heap allocations inside `step()`).
  */
 export class VerletSpringSolver {
   readonly chains: SpringRuntimeChainState[] = [];
+  private readonly scratchHead: [number, number, number] = [0, 0, 0];
+  private readonly scratchTail: [number, number, number] = [0, 0, 0];
+  private readonly scratchAxis: [number, number, number] = [0, -1, 0];
+  private readonly scratchColOrigin: [number, number, number] = [0, 0, 0];
+  private readonly scratchColTail: [number, number, number] = [0, 0, 0];
 
   constructor(
     springDefs: readonly VrmSpringChain[],
@@ -1690,7 +1688,7 @@ export class VerletSpringSolver {
   }
 
   /**
-   * Advances spring chains by `dt` seconds.
+   * Advances spring chains by `dt` seconds with zero intermediate array allocations.
    * Transforms each joint's rest axis by its parent's current world rotation/transform when supplied
    * via `hooks`, and calls `applyJointAim(node, headPos, nextTailPos)` to orient each bone.
    */
@@ -1702,76 +1700,632 @@ export class VerletSpringSolver {
     hooks?: VerletSpringStepHooks,
   ): void {
     const clampedDt = Math.max(0.001, Math.min(0.05, Number.isFinite(dt) ? dt : 0.016));
-    for (const chain of this.chains) {
-      for (let idx = 0; idx < chain.joints.length; idx += 1) {
-        const state = chain.joints[idx];
+    const extX = Number.isFinite(externalForce[0]) ? externalForce[0] : 0;
+    const extY = Number.isFinite(externalForce[1]) ? externalForce[1] : 0;
+    const extZ = Number.isFinite(externalForce[2]) ? externalForce[2] : 0;
+    const headScratch = this.scratchHead;
+    const tailScratch = this.scratchTail;
+    const axisScratch = this.scratchAxis;
+    const colOriginScratch = this.scratchColOrigin;
+    const colTailScratch = this.scratchColTail;
+
+    for (let cIdx = 0; cIdx < this.chains.length; cIdx += 1) {
+      const chain = this.chains[cIdx];
+      if (!chain) continue;
+      const joints = chain.joints;
+      const colliders = chain.colliders;
+
+      for (let idx = 0; idx < joints.length; idx += 1) {
+        const state = joints[idx];
         if (!state) continue;
-        const headPos =
-          idx === 0
-            ? readWorldPos(state.node)
-            : chain.joints[idx - 1]?.currentTail ?? readWorldPos(state.node);
 
-        const worldRestAxis = hooks?.readRestAxisWorld
-          ? norm3(hooks.readRestAxisWorld(state.node, state.localBoneAxis))
-          : hooks?.readParentWorldRotation
-            ? norm3(rotateVec3ByQuat(state.localBoneAxis, hooks.readParentWorldRotation(state.node)))
-            : state.boneAxis;
+        let hx: number;
+        let hy: number;
+        let hz: number;
+        if (idx === 0) {
+          const wp = readWorldPos(state.node);
+          hx = wp[0];
+          hy = wp[1];
+          hz = wp[2];
+        } else {
+          const prevJoint = joints[idx - 1];
+          if (prevJoint) {
+            hx = prevJoint.currentTail[0];
+            hy = prevJoint.currentTail[1];
+            hz = prevJoint.currentTail[2];
+          } else {
+            const wp = readWorldPos(state.node);
+            hx = wp[0];
+            hy = wp[1];
+            hz = wp[2];
+          }
+        }
 
-        const inertia = scale3(sub3(state.currentTail, state.prevTail), 1 - state.joint.dragForce);
-        const restTail = add3(headPos, scale3(worldRestAxis, state.boneLength));
-        const stiffnessVec = scale3(
-          sub3(restTail, state.currentTail),
-          state.joint.stiffness * clampedDt,
-        );
-        const gravityVec = scale3(
-          state.joint.gravityDir,
-          state.joint.gravityPower * clampedDt,
-        );
-        const extVec = scale3(externalForce, clampedDt);
+        // Compute normalized world rest axis into scalar registers (zero heap allocations).
+        let ax: number;
+        let ay: number;
+        let az: number;
+        if (hooks?.readRestAxisWorld) {
+          const rawAxis = hooks.readRestAxisWorld(state.node, state.localBoneAxis);
+          ax = rawAxis[0];
+          ay = rawAxis[1];
+          az = rawAxis[2];
+        } else if (hooks?.readParentWorldRotation) {
+          const q = hooks.readParentWorldRotation(state.node);
+          const qLen = Math.hypot(q[0], q[1], q[2], q[3]);
+          const qx = qLen > 1e-8 ? q[0] / qLen : 0;
+          const qy = qLen > 1e-8 ? q[1] / qLen : 0;
+          const qz = qLen > 1e-8 ? q[2] / qLen : 0;
+          const qw = qLen > 1e-8 ? q[3] / qLen : 1;
+          const vx = state.localBoneAxis[0];
+          const vy = state.localBoneAxis[1];
+          const vz = state.localBoneAxis[2];
+          const tx = 2 * (qy * vz - qz * vy);
+          const ty = 2 * (qz * vx - qx * vz);
+          const tz = 2 * (qx * vy - qy * vx);
+          ax = vx + qw * tx + (qy * tz - qz * ty);
+          ay = vy + qw * ty + (qz * tx - qx * tz);
+          az = vz + qw * tz + (qx * ty - qy * tx);
+        } else {
+          ax = state.boneAxis[0];
+          ay = state.boneAxis[1];
+          az = state.boneAxis[2];
+        }
+        const aLen = Math.hypot(ax, ay, az);
+        if (aLen < 1e-8) {
+          axisScratch[0] = 0;
+          axisScratch[1] = -1;
+          axisScratch[2] = 0;
+        } else {
+          axisScratch[0] = ax / aLen;
+          axisScratch[1] = ay / aLen;
+          axisScratch[2] = az / aLen;
+        }
 
-        let nextTail = add3(
-          state.currentTail,
-          add3(inertia, add3(stiffnessVec, add3(gravityVec, extVec))),
-        );
+        const curX = state.currentTail[0];
+        const curY = state.currentTail[1];
+        const curZ = state.currentTail[2];
+        const prevX = state.prevTail[0];
+        const prevY = state.prevTail[1];
+        const prevZ = state.prevTail[2];
+        const keepInertia = 1 - state.joint.dragForce;
+        const boneLen = state.boneLength;
+        const stiffDt = state.joint.stiffness * clampedDt;
+        const gravDt = state.joint.gravityPower * clampedDt;
+
+        const restX = hx + axisScratch[0] * boneLen;
+        const restY = hy + axisScratch[1] * boneLen;
+        const restZ = hz + axisScratch[2] * boneLen;
+
+        let nx =
+          curX +
+          (curX - prevX) * keepInertia +
+          (restX - curX) * stiffDt +
+          state.joint.gravityDir[0] * gravDt +
+          extX * clampedDt;
+        let ny =
+          curY +
+          (curY - prevY) * keepInertia +
+          (restY - curY) * stiffDt +
+          state.joint.gravityDir[1] * gravDt +
+          extY * clampedDt;
+        let nz =
+          curZ +
+          (curZ - prevZ) * keepInertia +
+          (restZ - curZ) * stiffDt +
+          state.joint.gravityDir[2] * gravDt +
+          extZ * clampedDt;
 
         // Constrain segment to constant rest bone length.
-        const dirFromHead = norm3(sub3(nextTail, headPos));
-        nextTail = add3(headPos, scale3(dirFromHead, state.boneLength));
+        let dx = nx - hx;
+        let dy = ny - hy;
+        let dz = nz - hz;
+        let dLen = Math.hypot(dx, dy, dz);
+        if (dLen < 1e-8) {
+          nx = hx;
+          ny = hy - boneLen;
+          nz = hz;
+        } else {
+          const inv = boneLen / dLen;
+          nx = hx + dx * inv;
+          ny = hy + dy * inv;
+          nz = hz + dz * inv;
+        }
 
-        // Resolve sphere & capsule colliders (in world space, respecting collider bone rotation).
-        for (const col of chain.colliders) {
-          const colOrigin = hooks?.transformColliderPoint
-            ? hooks.transformColliderPoint(col.node, col.offset)
-            : add3(readWorldPos(col.node), col.offset);
-          const minDist = col.radius + state.joint.hitRadius;
-          if (col.shape === "capsule" && col.tail) {
-            const segEnd = hooks?.transformColliderPoint
-              ? hooks.transformColliderPoint(col.node, col.tail)
-              : add3(readWorldPos(col.node), col.tail);
-            const ab = sub3(segEnd, colOrigin);
-            const abLenSq = Math.max(1e-8, dot3(ab, ab));
-            const t = Math.max(0, Math.min(1, dot3(sub3(nextTail, colOrigin), ab) / abLenSq));
-            const closest = add3(colOrigin, scale3(ab, t));
-            const diff = sub3(nextTail, closest);
-            const d = len3(diff);
-            if (d < minDist) {
-              nextTail = add3(closest, scale3(norm3(diff), minDist));
-              nextTail = add3(headPos, scale3(norm3(sub3(nextTail, headPos)), state.boneLength));
-            }
+        // Resolve sphere & capsule colliders in-place (zero allocations).
+        for (let k = 0; k < colliders.length; k += 1) {
+          const col = colliders[k];
+          if (!col) continue;
+          if (hooks?.transformColliderPoint) {
+            const pt = hooks.transformColliderPoint(col.node, col.offset);
+            colOriginScratch[0] = pt[0];
+            colOriginScratch[1] = pt[1];
+            colOriginScratch[2] = pt[2];
           } else {
-            const diff = sub3(nextTail, colOrigin);
-            const d = len3(diff);
-            if (d < minDist) {
-              nextTail = add3(colOrigin, scale3(norm3(diff), minDist));
-              nextTail = add3(headPos, scale3(norm3(sub3(nextTail, headPos)), state.boneLength));
+            const wp = readWorldPos(col.node);
+            colOriginScratch[0] = wp[0] + col.offset[0];
+            colOriginScratch[1] = wp[1] + col.offset[1];
+            colOriginScratch[2] = wp[2] + col.offset[2];
+          }
+
+          const minDist = col.radius + state.joint.hitRadius;
+          let cx = colOriginScratch[0];
+          let cy = colOriginScratch[1];
+          let cz = colOriginScratch[2];
+
+          if (col.shape === "capsule" && col.tail) {
+            if (hooks?.transformColliderPoint) {
+              const pt = hooks.transformColliderPoint(col.node, col.tail);
+              colTailScratch[0] = pt[0];
+              colTailScratch[1] = pt[1];
+              colTailScratch[2] = pt[2];
+            } else {
+              const wp = readWorldPos(col.node);
+              colTailScratch[0] = wp[0] + col.tail[0];
+              colTailScratch[1] = wp[1] + col.tail[1];
+              colTailScratch[2] = wp[2] + col.tail[2];
+            }
+            const abx = colTailScratch[0] - cx;
+            const aby = colTailScratch[1] - cy;
+            const abz = colTailScratch[2] - cz;
+            const abLenSq = Math.max(1e-8, abx * abx + aby * aby + abz * abz);
+            const proj = ((nx - cx) * abx + (ny - cy) * aby + (nz - cz) * abz) / abLenSq;
+            const t = proj < 0 ? 0 : proj > 1 ? 1 : proj;
+            cx += abx * t;
+            cy += aby * t;
+            cz += abz * t;
+          }
+
+          const cdx = nx - cx;
+          const cdy = ny - cy;
+          const cdz = nz - cz;
+          const cdLen = Math.hypot(cdx, cdy, cdz);
+          if (cdLen < minDist) {
+            if (cdLen < 1e-8) {
+              nx = cx;
+              ny = cy - minDist;
+              nz = cz;
+            } else {
+              const push = minDist / cdLen;
+              nx = cx + cdx * push;
+              ny = cy + cdy * push;
+              nz = cz + cdz * push;
+            }
+            dx = nx - hx;
+            dy = ny - hy;
+            dz = nz - hz;
+            dLen = Math.hypot(dx, dy, dz);
+            if (dLen < 1e-8) {
+              nx = hx;
+              ny = hy - boneLen;
+              nz = hz;
+            } else {
+              const inv = boneLen / dLen;
+              nx = hx + dx * inv;
+              ny = hy + dy * inv;
+              nz = hz + dz * inv;
             }
           }
         }
 
-        state.prevTail = state.currentTail;
-        state.currentTail = nextTail;
-        applyJointAim?.(state.node, headPos, nextTail);
+        // Swap in-place without allocating new tuples!
+        state.prevTail[0] = curX;
+        state.prevTail[1] = curY;
+        state.prevTail[2] = curZ;
+        state.currentTail[0] = nx;
+        state.currentTail[1] = ny;
+        state.currentTail[2] = nz;
+
+        if (applyJointAim) {
+          headScratch[0] = hx;
+          headScratch[1] = hy;
+          headScratch[2] = hz;
+          tailScratch[0] = nx;
+          tailScratch[1] = ny;
+          tailScratch[2] = nz;
+          applyJointAim(state.node, headScratch, tailScratch);
+        }
       }
     }
+  }
+}
+
+// --- Zero-GC Flat-Float32Array Verlet Hair & Cloth Secondary-Motion Solver (`EM-6`) ---
+
+export interface ZeroGcVerletParticleInit {
+  x: number;
+  y: number;
+  z: number;
+  /** Pinned root particles (`invMass === 0`) track their animated anchor directly. */
+  pinned?: boolean;
+  /** Per-particle damping in `[0, 0.99]` (default `0.08`). */
+  drag?: number;
+  /** Return-to-rest stiffness in `[0, 12]` (default `1.2`). */
+  stiffness?: number;
+  /** Collision radius (default `0.02`). */
+  radius?: number;
+}
+
+export interface ZeroGcVerletConstraintInit {
+  a: number;
+  b: number;
+  restLength?: number;
+  /** Compliance/stiffness factor in `[0.05, 1]` (1 = rigid hair strand, <1 = soft cloth/bend). */
+  stiffness?: number;
+}
+
+export interface ZeroGcVerletSphereCollider {
+  x: number;
+  y: number;
+  z: number;
+  radius: number;
+}
+
+export interface ZeroGcVerletConfig {
+  /** Gravity vector in world units/s^2 (default `[0, -9.81, 0]`). */
+  gravity?: Vec3Tuple;
+  /** Constraint relaxation iterations per substep (default `3`, bounded `1..8`). */
+  constraintIterations?: number;
+  /** Fixed max substep seconds for 120 Hz / 60 Hz deterministic stability (default `1/120`). */
+  maxSubstepSec?: number;
+  /** Maximum substeps executed per `step()` call to prevent spiral of death (default `4`). */
+  maxSubsteps?: number;
+}
+
+/**
+ * Struct-of-Arrays (SoA) flat-`Float32Array` Verlet secondary-motion solver for hair strands
+ * and cloth ribbons (`EM-6`). Pre-allocates all TypedArrays once in the constructor and executes
+ * `step()` using strictly stack-local primitive floats — ZERO heap object or array allocations
+ * per frame even at 120 Hz.
+ */
+export class ZeroGcVerletSolver {
+  readonly particleCount: number;
+  readonly constraintCount: number;
+
+  readonly posX: Float32Array;
+  readonly posY: Float32Array;
+  readonly posZ: Float32Array;
+  readonly prevX: Float32Array;
+  readonly prevY: Float32Array;
+  readonly prevZ: Float32Array;
+  readonly restX: Float32Array;
+  readonly restY: Float32Array;
+  readonly restZ: Float32Array;
+  readonly invMass: Float32Array;
+  readonly drag: Float32Array;
+  readonly stiffness: Float32Array;
+  readonly radius: Float32Array;
+
+  private readonly conA: Int32Array;
+  private readonly conB: Int32Array;
+  private readonly conLen: Float32Array;
+  private readonly conStiff: Float32Array;
+
+  private readonly maxColliders: number;
+  private colliderCount = 0;
+  private readonly colX: Float32Array;
+  private readonly colY: Float32Array;
+  private readonly colZ: Float32Array;
+  private readonly colR: Float32Array;
+
+  private gravityX: number;
+  private gravityY: number;
+  private gravityZ: number;
+  private readonly constraintIterations: number;
+  private readonly maxSubstepSec: number;
+  private readonly maxSubsteps: number;
+  private stepCount = 0;
+
+  constructor(
+    particles: readonly ZeroGcVerletParticleInit[],
+    constraints: readonly ZeroGcVerletConstraintInit[] = [],
+    config: ZeroGcVerletConfig = {},
+    maxColliders = 32,
+  ) {
+    const n = Math.min(2048, Math.max(0, particles.length));
+    this.particleCount = n;
+    this.posX = new Float32Array(n);
+    this.posY = new Float32Array(n);
+    this.posZ = new Float32Array(n);
+    this.prevX = new Float32Array(n);
+    this.prevY = new Float32Array(n);
+    this.prevZ = new Float32Array(n);
+    this.restX = new Float32Array(n);
+    this.restY = new Float32Array(n);
+    this.restZ = new Float32Array(n);
+    this.invMass = new Float32Array(n);
+    this.drag = new Float32Array(n);
+    this.stiffness = new Float32Array(n);
+    this.radius = new Float32Array(n);
+
+    for (let i = 0; i < n; i += 1) {
+      const p = particles[i];
+      const x = p && Number.isFinite(p.x) ? p.x : 0;
+      const y = p && Number.isFinite(p.y) ? p.y : 0;
+      const z = p && Number.isFinite(p.z) ? p.z : 0;
+      this.posX[i] = x;
+      this.posY[i] = y;
+      this.posZ[i] = z;
+      this.prevX[i] = x;
+      this.prevY[i] = y;
+      this.prevZ[i] = z;
+      this.restX[i] = x;
+      this.restY[i] = y;
+      this.restZ[i] = z;
+      this.invMass[i] = p?.pinned ? 0 : 1;
+      this.drag[i] = Math.max(0, Math.min(0.99, p?.drag ?? 0.08));
+      this.stiffness[i] = Math.max(0, Math.min(12, p?.stiffness ?? 1.2));
+      this.radius[i] = Math.max(0, Math.min(2, p?.radius ?? 0.02));
+    }
+
+    const validConstraints: ZeroGcVerletConstraintInit[] = [];
+    for (const c of constraints) {
+      if (
+        Number.isInteger(c.a) &&
+        Number.isInteger(c.b) &&
+        c.a >= 0 &&
+        c.a < n &&
+        c.b >= 0 &&
+        c.b < n &&
+        c.a !== c.b
+      ) {
+        validConstraints.push(c);
+      }
+    }
+    const m = Math.min(4096, validConstraints.length);
+    this.constraintCount = m;
+    this.conA = new Int32Array(m);
+    this.conB = new Int32Array(m);
+    this.conLen = new Float32Array(m);
+    this.conStiff = new Float32Array(m);
+
+    for (let i = 0; i < m; i += 1) {
+      const c = validConstraints[i];
+      if (!c) continue;
+      this.conA[i] = c.a;
+      this.conB[i] = c.b;
+      const dx = (this.posX[c.b] ?? 0) - (this.posX[c.a] ?? 0);
+      const dy = (this.posY[c.b] ?? 0) - (this.posY[c.a] ?? 0);
+      const dz = (this.posZ[c.b] ?? 0) - (this.posZ[c.a] ?? 0);
+      const autoLen = Math.max(1e-4, Math.hypot(dx, dy, dz));
+      this.conLen[i] =
+        typeof c.restLength === "number" && Number.isFinite(c.restLength) && c.restLength > 0
+          ? c.restLength
+          : autoLen;
+      this.conStiff[i] = Math.max(0.05, Math.min(1, c.stiffness ?? 1));
+    }
+
+    this.maxColliders = Math.max(1, Math.min(128, Math.trunc(maxColliders)));
+    this.colX = new Float32Array(this.maxColliders);
+    this.colY = new Float32Array(this.maxColliders);
+    this.colZ = new Float32Array(this.maxColliders);
+    this.colR = new Float32Array(this.maxColliders);
+
+    const g = config.gravity ?? [0, -9.81, 0];
+    this.gravityX = Number.isFinite(g[0]) ? g[0] : 0;
+    this.gravityY = Number.isFinite(g[1]) ? g[1] : -9.81;
+    this.gravityZ = Number.isFinite(g[2]) ? g[2] : 0;
+    this.constraintIterations = Math.max(1, Math.min(8, Math.trunc(config.constraintIterations ?? 3)));
+    this.maxSubstepSec = Math.max(1 / 240, Math.min(1 / 30, config.maxSubstepSec ?? 1 / 120));
+    this.maxSubsteps = Math.max(1, Math.min(8, Math.trunc(config.maxSubsteps ?? 4)));
+  }
+
+  get totalSteps(): number {
+    return this.stepCount;
+  }
+
+  /** Updates a pinned anchor particle's position in-place with zero allocations. */
+  setPinnedAnchor(index: number, x: number, y: number, z: number): void {
+    if (index < 0 || index >= this.particleCount) return;
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return;
+    this.posX[index] = x;
+    this.posY[index] = y;
+    this.posZ[index] = z;
+    this.prevX[index] = x;
+    this.prevY[index] = y;
+    this.prevZ[index] = z;
+    this.restX[index] = x;
+    this.restY[index] = y;
+    this.restZ[index] = z;
+  }
+
+  /** Updates a particle's world rest target in-place without allocation. */
+  setRestTarget(index: number, x: number, y: number, z: number): void {
+    if (index < 0 || index >= this.particleCount) return;
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return;
+    this.restX[index] = x;
+    this.restY[index] = y;
+    this.restZ[index] = z;
+  }
+
+  /** Writes sphere collider slot in-place (zero allocation). */
+  setSphereCollider(slot: number, x: number, y: number, z: number, radius: number): void {
+    if (slot < 0 || slot >= this.maxColliders) return;
+    this.colX[slot] = Number.isFinite(x) ? x : 0;
+    this.colY[slot] = Number.isFinite(y) ? y : 0;
+    this.colZ[slot] = Number.isFinite(z) ? z : 0;
+    this.colR[slot] = Number.isFinite(radius) && radius > 0 ? radius : 0;
+    if (slot + 1 > this.colliderCount) {
+      this.colliderCount = slot + 1;
+    }
+  }
+
+  clearColliders(): void {
+    this.colliderCount = 0;
+  }
+
+  /**
+   * Advances all hair/cloth particles by `dtSec` with strictly ZERO heap allocations.
+   */
+  step(dtSec: number, windX = 0, windY = 0, windZ = 0): void {
+    if (this.particleCount === 0) return;
+    const clampedDt =
+      Number.isFinite(dtSec) && dtSec > 0 ? Math.min(0.05, dtSec) : this.maxSubstepSec;
+    const substeps = Math.max(
+      1,
+      Math.min(this.maxSubsteps, Math.ceil(clampedDt / this.maxSubstepSec)),
+    );
+    const h = clampedDt / substeps;
+    const h2 = h * h;
+    const wx = Number.isFinite(windX) ? windX : 0;
+    const wy = Number.isFinite(windY) ? windY : 0;
+    const wz = Number.isFinite(windZ) ? windZ : 0;
+    const gx = this.gravityX + wx;
+    const gy = this.gravityY + wy;
+    const gz = this.gravityZ + wz;
+
+    const n = this.particleCount;
+    const m = this.constraintCount;
+    const posX = this.posX;
+    const posY = this.posY;
+    const posZ = this.posZ;
+    const prevX = this.prevX;
+    const prevY = this.prevY;
+    const prevZ = this.prevZ;
+    const restX = this.restX;
+    const restY = this.restY;
+    const restZ = this.restZ;
+    const invMass = this.invMass;
+    const drag = this.drag;
+    const stiffness = this.stiffness;
+    const radius = this.radius;
+    const conA = this.conA;
+    const conB = this.conB;
+    const conLen = this.conLen;
+    const conStiff = this.conStiff;
+    const colCount = this.colliderCount;
+    const colX = this.colX;
+    const colY = this.colY;
+    const colZ = this.colZ;
+    const colR = this.colR;
+
+    const dampingScale = h * 60;
+    for (let s = 0; s < substeps; s += 1) {
+      // 1. Frame-rate-independent Verlet integration + Hookean rest-pose spring pull
+      for (let i = 0; i < n; i += 1) {
+        if ((invMass[i] ?? 0) === 0) continue;
+        const cx = posX[i] ?? 0;
+        const cy = posY[i] ?? 0;
+        const cz = posZ[i] ?? 0;
+        const damp = Math.max(0.5, 1 - (drag[i] ?? 0.08) * dampingScale);
+        const st = Math.min(0.35, (stiffness[i] ?? 1.2) * 12 * h2);
+        const nx = cx + (cx - (prevX[i] ?? cx)) * damp + ((restX[i] ?? cx) - cx) * st + gx * h2;
+        const ny = cy + (cy - (prevY[i] ?? cy)) * damp + ((restY[i] ?? cy) - cy) * st + gy * h2;
+        const nz = cz + (cz - (prevZ[i] ?? cz)) * damp + ((restZ[i] ?? cz) - cz) * st + gz * h2;
+        prevX[i] = cx;
+        prevY[i] = cy;
+        prevZ[i] = cz;
+        posX[i] = nx;
+        posY[i] = ny;
+        posZ[i] = nz;
+      }
+
+      // 2. Distance & cloth-bend constraint relaxation
+      for (let iter = 0; iter < this.constraintIterations; iter += 1) {
+        for (let c = 0; c < m; c += 1) {
+          const ia = conA[c] ?? 0;
+          const ib = conB[c] ?? 0;
+          const wa = invMass[ia] ?? 0;
+          const wb = invMass[ib] ?? 0;
+          const wSum = wa + wb;
+          if (wSum <= 0) continue;
+          const ax = posX[ia] ?? 0;
+          const ay = posY[ia] ?? 0;
+          const az = posZ[ia] ?? 0;
+          const bx = posX[ib] ?? 0;
+          const by = posY[ib] ?? 0;
+          const bz = posZ[ib] ?? 0;
+          const dx = bx - ax;
+          const dy = by - ay;
+          const dz = bz - az;
+          const dist = Math.hypot(dx, dy, dz);
+          if (dist < 1e-7) continue;
+          const diff = ((dist - (conLen[c] ?? dist)) / dist) * (conStiff[c] ?? 1);
+          const corrA = (wa / wSum) * diff;
+          const corrB = (wb / wSum) * diff;
+          if (wa > 0) {
+            posX[ia] = ax + dx * corrA;
+            posY[ia] = ay + dy * corrA;
+            posZ[ia] = az + dz * corrA;
+          }
+          if (wb > 0) {
+            posX[ib] = bx - dx * corrB;
+            posY[ib] = by - dy * corrB;
+            posZ[ib] = bz - dz * corrB;
+          }
+        }
+
+        // 3. Sphere collider push-out
+        for (let k = 0; k < colCount; k += 1) {
+          const cr = colR[k] ?? 0;
+          if (cr <= 0) continue;
+          const ox = colX[k] ?? 0;
+          const oy = colY[k] ?? 0;
+          const oz = colZ[k] ?? 0;
+          for (let i = 0; i < n; i += 1) {
+            if ((invMass[i] ?? 0) === 0) continue;
+            const minDist = cr + (radius[i] ?? 0);
+            const dx = (posX[i] ?? 0) - ox;
+            const dy = (posY[i] ?? 0) - oy;
+            const dz = (posZ[i] ?? 0) - oz;
+            const distSq = dx * dx + dy * dy + dz * dz;
+            if (distSq < minDist * minDist) {
+              const dist = Math.sqrt(distSq);
+              if (dist < 1e-7) {
+                posY[i] = oy + minDist;
+              } else {
+                const scale = minDist / dist;
+                posX[i] = ox + dx * scale;
+                posY[i] = oy + dy * scale;
+                posZ[i] = oz + dz * scale;
+              }
+            }
+          }
+        }
+      }
+    }
+    this.stepCount += 1;
+  }
+
+  /** Helper factory for a single hair strand or cloth ribbon anchored at `(rootX, rootY, rootZ)`. */
+  static createStrand(options: {
+    root: Vec3Tuple;
+    segmentCount: number;
+    segmentLength: number;
+    direction?: Vec3Tuple;
+    drag?: number;
+    stiffness?: number;
+    bendStiffness?: number;
+    radius?: number;
+    config?: ZeroGcVerletConfig;
+  }): ZeroGcVerletSolver {
+    const segs = Math.max(1, Math.min(64, Math.trunc(options.segmentCount)));
+    const segLen = Math.max(0.01, options.segmentLength);
+    const dir = norm3(options.direction ?? [0, -1, 0]);
+    const particles: ZeroGcVerletParticleInit[] = [];
+    const constraints: ZeroGcVerletConstraintInit[] = [];
+    for (let i = 0; i <= segs; i += 1) {
+      particles.push({
+        x: options.root[0] + dir[0] * segLen * i,
+        y: options.root[1] + dir[1] * segLen * i,
+        z: options.root[2] + dir[2] * segLen * i,
+        pinned: i === 0,
+        drag: options.drag ?? 0.08,
+        stiffness: options.stiffness ?? 1.2,
+        radius: options.radius ?? 0.02,
+      });
+      if (i > 0) {
+        constraints.push({ a: i - 1, b: i, restLength: segLen, stiffness: 1 });
+      }
+      if (i > 1 && (options.bendStiffness ?? 0.35) > 0) {
+        constraints.push({
+          a: i - 2,
+          b: i,
+          restLength: segLen * 2,
+          stiffness: options.bendStiffness ?? 0.35,
+        });
+      }
+    }
+    return new ZeroGcVerletSolver(particles, constraints, options.config);
   }
 }
