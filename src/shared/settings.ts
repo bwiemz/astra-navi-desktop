@@ -32,8 +32,13 @@ import type {
   ExpressiveGpuTtsEngine,
   ExpressiveGpuTtsMode,
   ExpressiveGpuTtsStatus,
+  LiveRoomCalibrationView,
   MicDevicePreference,
   MicHotplugState,
+  PipeWireAecStatusView,
+  PipeWireAecToggleRequest,
+  VoiceStudioPackBuildRequest,
+  VoiceStudioPackResultView,
 } from "./nativeVoiceIpc.ts";
 import type { TailscaleMeshWizardApi } from "./tailscaleMesh.ts";
 import type { McpDirectoryApi } from "./mcpDirectoryIpc.ts";
@@ -1234,6 +1239,16 @@ export interface SettingsBridge {
   getCallHushingState?(): Promise<CallHushingState | null>;
   /** Track 4 `V-4b`: reads live `>= 16 GB` / LAN Expressive GPU TTS status. */
   getExpressiveTtsStatus?(): Promise<ExpressiveGpuTtsStatus | null>;
+  /** Phase 5 `VO-5`: inspects canonical PipeWire `module-echo-cancel` status. */
+  getPipeWireAecStatus?(): Promise<PipeWireAecStatusView>;
+  /** Phase 5 `VO-5`: 1-click canonical PipeWire `module-echo-cancel` toggle (zero duplicates). */
+  togglePipeWireAec?(req: PipeWireAecToggleRequest): Promise<PipeWireAecStatusView>;
+  /** Phase 5 `VO-5`: runs live-room AEC3 + Polyphase FIR calibration check. */
+  runLiveRoomCalibration?(): Promise<LiveRoomCalibrationView>;
+  /** Phase 5 `VO-7`: builds a consent-gated data-only `.anpack` Voice Studio pack. */
+  buildVoiceStudioPack?(req: VoiceStudioPackBuildRequest): Promise<VoiceStudioPackResultView>;
+  /** Phase 5 `VO-7`: validates an unpacked `.anpack` Voice Studio pack directory. */
+  validateVoiceStudioPack?(packDir: string): Promise<VoiceStudioPackResultView>;
   /** Track 5 `R-5`: Guided Tailscale / WireGuard Private Mesh Wizard IPC bridge. */
   tailscaleMesh?: TailscaleMeshWizardApi;
   /** Phase 2 Track 5 (`T-4b`): Curated 1-Click MCP Directory, Auto-Pinner & OWASP MCP03 Diff Gate. */
