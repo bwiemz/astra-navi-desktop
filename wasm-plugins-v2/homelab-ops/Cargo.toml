@@ -1,0 +1,19 @@
+[package]
+name = "homelab-ops-wasm"
+version = "2.0.0"
+edition = "2021"
+license = "MIT"
+description = "Cross-OS WebAssembly (WASI 0.2) Proxmox VE / Docker / K8s / Home Assistant / SMART / ZFS / UPS Homelab Ops plugin for Astra Navi Desktop"
+
+[[bin]]
+name = "homelab-ops"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

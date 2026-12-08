@@ -1,0 +1,19 @@
+[package]
+name = "creative-pipeline-wasm"
+version = "2.0.0"
+edition = "2021"
+license = "MIT"
+description = "Cross-OS WebAssembly (WASI 0.2) Blender / UE5 Cook-UBT / ComfyUI / OBS WebSocket v5 Creative Pipeline plugin for Astra Navi Desktop"
+
+[[bin]]
+name = "creative-pipeline"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
