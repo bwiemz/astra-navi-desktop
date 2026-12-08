@@ -5,9 +5,14 @@ import {
   request as httpsRequest,
   type Server as HttpsServer,
 } from "node:https";
-import type { AddressInfo } from "node:net";
+import { isIP, type AddressInfo } from "node:net";
 import type { TLSSocket } from "node:tls";
 import { isPrivateLanIpv4 } from "./mdns.ts";
+import {
+  isStrictTailscaleIp,
+  isTailscaleMagicDnsHost,
+  resolvePinnedTailscaleTarget,
+} from "./tailscaleMesh.ts";
 import { isPrivateLanHost, type PrivacyScope } from "./workerMesh.ts";
 
 /**
@@ -24,14 +29,18 @@ export const ASTRA_PAIR_ALIAS_SERVICE = "_astranavi-pair._tcp.local";
 const MAX_MDNS_PACKET_BYTES = 1500;
 const MAX_DNS_LABELS = 128;
 
-export type PairPeerBackendKind = "llama-server" | "vllm" | "sglang" | "mlx";
+export type PairPeerBackendKind = "llama-server" | "vllm" | "vllm-omni" | "sglang" | "mlx";
 
 export const PAIR_PEER_BACKEND_KINDS: readonly PairPeerBackendKind[] = [
   "llama-server",
   "vllm",
+  "vllm-omni",
   "sglang",
   "mlx",
 ] as const;
+
+/** Minimum enterprise remote VRAM (MB) required before `vllm-omni` `talker_audio_out` is permitted (`>= 48 GB`). */
+export const MIN_VLLM_OMNI_TALKER_VRAM_MB = 48_000 as const;
 
 /**
  * Capability descriptor strictly attested by the peer over pre-transmit 64-hex DER SHA-256
@@ -41,6 +50,15 @@ export interface PairPeerCapabilities {
   backend: PairPeerBackendKind;
   supportsVision: boolean;
   supportsAudioInput: boolean;
+  /** True when a `vllm-omni` peer attests Thinker audio input (`thinker_audio_in`). */
+  thinkerAudioIn?: boolean;
+  /**
+   * True ONLY when a `vllm-omni` peer attests `talker_audio_out` AND has verified `>= 48 GB`
+   * remote enterprise VRAM (`>= 48_000 MB`). Strictly forced `false` below 48 GB!
+   */
+  talkerAudioOut?: boolean;
+  /** Verified remote GPU VRAM total in MB attested over pinned mTLS (used for `>= 48 GB` Talker gate). */
+  remoteVramTotalMb?: number;
   supportsMtp: boolean;
   supportsPrefixCache: boolean;
   /** 64-hex DER SHA-256 of the peer server certificate verified during the mTLS handshake. */
@@ -48,10 +66,15 @@ export interface PairPeerCapabilities {
   verifiedAtMs: number;
 }
 
-export type PairPeerCapabilitiesDeclaration = Omit<
-  PairPeerCapabilities,
-  "verifiedCertSha256" | "verifiedAtMs"
->;
+export interface PairPeerCapabilitiesDeclaration
+  extends Omit<PairPeerCapabilities, "verifiedCertSha256" | "verifiedAtMs"> {
+  /** Wire alias supported by `vllm-omni` `/v1/capabilities` responses. */
+  thinker_audio_in?: boolean;
+  /** Wire alias supported by `vllm-omni` `/v1/capabilities` responses (gated strictly on `>= 48 GB`). */
+  talker_audio_out?: boolean;
+  /** Wire alias for total remote GPU VRAM in MB. */
+  vram_total_mb?: number;
+}
 
 export interface PairPeerRecord {
   id: string;
@@ -95,6 +118,9 @@ export interface PairMtlsConfig {
   expectedServerCertSha256: string;
   /** Request timeout in ms (default 30_000). */
   timeoutMs?: number;
+  /** Privacy / Hands-Off gate: when true (or `isHandsOff()` returns true), refuses all remote probes/offloads fail-closed. */
+  handsOff?: boolean;
+  isHandsOff?: () => boolean;
 }
 
 export interface PairChatRequest {
@@ -104,6 +130,12 @@ export interface PairChatRequest {
   temperature?: number;
   minVramMb?: number;
   privacy?: PrivacyScope;
+  /** Per-request Hands-Off override (hard-refuses offload fail-closed). */
+  handsOff?: boolean;
+  /** True when the request carries audio input (requires `fullMirrorTrusted` & `thinkerAudioIn`/`supportsAudioInput`). */
+  containsAudioInput?: boolean;
+  /** True when requesting remote `vllm-omni` Talker audio output (ONLY permitted on `>= 48 GB` enterprise remotes). */
+  requestTalkerAudioOut?: boolean;
 }
 
 export interface PairChatResponse {
@@ -135,37 +167,93 @@ function isPairPeerBackendKind(value: unknown): value is PairPeerBackendKind {
   return (
     value === "llama-server" ||
     value === "vllm" ||
+    value === "vllm-omni" ||
     value === "sglang" ||
     value === "mlx"
   );
 }
 
+/** True when `host` is a private-LAN IP/hostname, strict Tailscale overlay IP, or Tailscale MagicDNS `*.ts.net`. */
+export function isPrivateLanOrTailscaleHost(host: string): boolean {
+  const clean = host.trim().replace(/^\[(.*)\]$/, "$1");
+  if (!clean) return false;
+  if (isStrictTailscaleIp(clean)) return true;
+  if (isTailscaleMagicDnsHost(clean)) return true;
+  return isPrivateLanHost(clean);
+}
+
+function extractRemoteVramTotalMb(rec: Record<string, unknown>, fallbackVramMb?: number): number | undefined {
+  for (const key of ["remoteVramTotalMb", "vram_total_mb", "remote_vram_total_mb", "vramTotalMb"] as const) {
+    const val = rec[key];
+    if (typeof val === "number" && Number.isFinite(val) && val > 0) {
+      return Math.round(val);
+    }
+  }
+  if (typeof fallbackVramMb === "number" && Number.isFinite(fallbackVramMb) && fallbackVramMb > 0) {
+    return Math.round(fallbackVramMb);
+  }
+  return undefined;
+}
+
 /**
  * Strictly validates an mTLS-received peer capability payload and binds it to the
  * pre-transmit verified 64-hex DER SHA-256 certificate digest of the peer.
+ *
+ * For `vllm-omni` peers:
+ * - Detects `thinker_audio_in` / `thinkerAudioIn` (setting `supportsAudioInput: true` when attested).
+ * - Gates `talker_audio_out` / `talkerAudioOut` STRICTLY on `remoteVramTotalMb >= 48_000` (`>= 48 GB`);
+ *   peers below 48 GB (or with unknown VRAM) ALWAYS have `talkerAudioOut: false`.
  */
 export function parseVerifiedPairCapabilities(
   raw: unknown,
   verifiedCertSha256: string,
   verifiedAtMs = Date.now(),
+  peerVramTotalMb?: number,
 ): PairPeerCapabilities | null {
   const cleanCertSha = normalizeSha256Hex(verifiedCertSha256);
   if (cleanCertSha.length !== 64) return null;
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const rec = raw as Record<string, unknown>;
   if (!isPairPeerBackendKind(rec["backend"])) return null;
+  const backend = rec["backend"];
+
+  const rawThinkerAudioIn =
+    rec["thinker_audio_in"] === true || rec["thinkerAudioIn"] === true;
+  const rawTalkerAudioOut =
+    rec["talker_audio_out"] === true || rec["talkerAudioOut"] === true;
+  const supportsAudioInput =
+    typeof rec["supportsAudioInput"] === "boolean"
+      ? rec["supportsAudioInput"] || (backend === "vllm-omni" && rawThinkerAudioIn)
+      : backend === "vllm-omni"
+        ? rawThinkerAudioIn
+        : null;
+
   if (
     typeof rec["supportsVision"] !== "boolean" ||
-    typeof rec["supportsAudioInput"] !== "boolean" ||
+    typeof supportsAudioInput !== "boolean" ||
     typeof rec["supportsMtp"] !== "boolean" ||
     typeof rec["supportsPrefixCache"] !== "boolean"
   ) {
     return null;
   }
+
+  const remoteVramTotalMb = extractRemoteVramTotalMb(rec, peerVramTotalMb);
+  const isVllmOmni = backend === "vllm-omni";
+  const thinkerAudioIn = isVllmOmni ? rawThinkerAudioIn || supportsAudioInput : undefined;
+  // Hard gate: `talker_audio_out` is ONLY permitted on `>= 48 GB` enterprise `vllm-omni` remotes!
+  const talkerAudioOut = isVllmOmni
+    ? rawTalkerAudioOut &&
+      remoteVramTotalMb !== undefined &&
+      remoteVramTotalMb >= MIN_VLLM_OMNI_TALKER_VRAM_MB
+    : undefined;
+
   return {
-    backend: rec["backend"],
+    backend,
     supportsVision: rec["supportsVision"],
-    supportsAudioInput: rec["supportsAudioInput"],
+    supportsAudioInput,
+    ...(thinkerAudioIn !== undefined ? { thinkerAudioIn } : {}),
+    ...(talkerAudioOut !== undefined ? { talkerAudioOut } : {}),
+    ...(remoteVramTotalMb !== undefined ? { remoteVramTotalMb } : {}),
     supportsMtp: rec["supportsMtp"],
     supportsPrefixCache: rec["supportsPrefixCache"],
     verifiedCertSha256: cleanCertSha,
@@ -494,8 +582,8 @@ export class PairMdnsDiscovery {
   }
 
   registerPeer(peer: PairPeerRecord): void {
-    if (!isPrivateLanHost(peer.address)) {
-      throw new Error(`Refused non-LAN PAIR peer address "${peer.address}".`);
+    if (!isPrivateLanOrTailscaleHost(peer.address)) {
+      throw new Error(`Refused non-LAN/non-Tailscale PAIR peer address "${peer.address}".`);
     }
     this.peers.set(peer.id, {
       ...peer,
@@ -541,6 +629,7 @@ export class PairMdnsDiscovery {
       capabilities,
       capabilities.verifiedCertSha256,
       capabilities.verifiedAtMs,
+      existing.vramTotalMb,
     );
     if (!validated) return false;
     if (
@@ -573,22 +662,29 @@ export class PairMdnsDiscovery {
     return [...this.peers.values()];
   }
 
-  /** Selects the highest-scoring eligible LAN PAIR peer, respecting privacy scope, VRAM, and mTLS-verified capabilities. */
+  /** Selects the highest-scoring eligible LAN PAIR peer, respecting privacy scope, Hands-Off, VRAM, and mTLS-verified capabilities. */
   selectBestPeer(request: {
     model?: string;
     minVramMb?: number;
     privacy?: PrivacyScope;
+    handsOff?: boolean;
     requireVision?: boolean;
     requireAudioInput?: boolean;
+    requireThinkerAudioIn?: boolean;
+    requireTalkerAudioOut?: boolean;
     requireMtp?: boolean;
     requirePrefixCache?: boolean;
     preferredBackend?: PairPeerBackendKind;
   }): PairPeerRecord | null {
+    if (request.handsOff === true) return null;
     this.pruneExpired();
     const sensitive =
       request.privacy?.containsScreenCapture === true ||
       request.privacy?.containsNotifications === true ||
-      request.privacy?.containsPrivateFiles === true;
+      request.privacy?.containsPrivateFiles === true ||
+      request.requireAudioInput === true ||
+      request.requireThinkerAudioIn === true ||
+      request.requireTalkerAudioOut === true;
 
     let best: PairPeerRecord | null = null;
     let bestScore = -Infinity;
@@ -601,6 +697,22 @@ export class PairMdnsDiscovery {
       const caps = peer.verifiedCapabilities;
       if (request.requireVision && caps?.supportsVision !== true) continue;
       if (request.requireAudioInput && caps?.supportsAudioInput !== true) continue;
+      if (
+        request.requireThinkerAudioIn &&
+        !(caps?.backend === "vllm-omni" && caps.thinkerAudioIn === true)
+      ) {
+        continue;
+      }
+      if (request.requireTalkerAudioOut) {
+        const effectiveVramMb = Math.max(peer.vramTotalMb ?? 0, caps?.remoteVramTotalMb ?? 0);
+        if (
+          caps?.backend !== "vllm-omni" ||
+          caps.talkerAudioOut !== true ||
+          effectiveVramMb < MIN_VLLM_OMNI_TALKER_VRAM_MB
+        ) {
+          continue;
+        }
+      }
       if (request.requireMtp && caps?.supportsMtp !== true) continue;
       if (request.requirePrefixCache && caps?.supportsPrefixCache !== true) continue;
 
@@ -624,9 +736,9 @@ export class PairMdnsDiscovery {
 // --- mTLS Pinned LAN Inference Offloading Client & Server -----------------
 
 function assertPrivatePeer(peer: Pick<PairPeerRecord, "address" | "port">): void {
-  if (!isPrivateLanHost(peer.address)) {
+  if (!isPrivateLanOrTailscaleHost(peer.address)) {
     throw new Error(
-      `Refusing non-LAN PAIR offload target "${peer.address}"; inference offloading is strictly private LAN only.`,
+      `Refusing non-LAN/non-Tailscale PAIR offload target "${peer.address}"; inference offloading is strictly private LAN or pinned Tailscale only.`,
     );
   }
   if (!Number.isInteger(peer.port) || peer.port < 1 || peer.port > 65535) {
@@ -653,12 +765,22 @@ export class PairMtlsClient {
     };
   }
 
+  private isEffectiveHandsOff(override?: boolean): boolean {
+    return override === true || this.tls.handsOff === true || this.tls.isHandsOff?.() === true;
+  }
+
   private async requestJson(
     peer: Pick<PairPeerRecord, "address" | "port" | "certFingerprintSha256">,
     method: "GET" | "POST",
     path: string,
     body?: unknown,
+    options?: { handsOff?: boolean },
   ): Promise<{ status: number; json: Record<string, unknown>; serverCertSha256: string }> {
+    if (this.isEffectiveHandsOff(options?.handsOff)) {
+      throw new Error(
+        "Refused PAIR mTLS request while Hands-Off / privacy lock is active (zero bytes transmitted).",
+      );
+    }
     assertPrivatePeer(peer);
     // Always enforce the client's pinned SHA-256; fail closed if peer metadata conflicts with it.
     const expectedPin = this.tls.expectedServerCertSha256;
@@ -670,6 +792,20 @@ export class PairMtlsClient {
         `PAIR peer certificate pin conflict (peer metadata does not match client expectedServerCertSha256 pin).`,
       );
     }
+
+    // For Tailscale MagicDNS (`*.ts.net`), resolve & pin strictly to verified Tailscale overlay IPs
+    // BEFORE opening any socket (preventing DNS rebinding or Tailscale Funnel public IP bypass).
+    let connectHost = peer.address.trim().replace(/^\[(.*)\]$/, "$1");
+    let tlsServername: string | undefined;
+    if (isIP(connectHost) === 0 && isTailscaleMagicDnsHost(connectHost)) {
+      const pinned = await resolvePinnedTailscaleTarget(
+        `https://${connectHost}:${peer.port}`,
+        expectedPin,
+      );
+      tlsServername = pinned.servername;
+      connectHost = pinned.primaryAddress;
+    }
+
     const payload = body === undefined ? undefined : JSON.stringify(body);
     const timeoutMs = Math.max(1_000, this.tls.timeoutMs ?? 30_000);
 
@@ -710,8 +846,9 @@ export class PairMtlsClient {
 
       const req = httpsRequest(
         {
-          host: peer.address,
+          host: connectHost,
           port: peer.port,
+          ...(tlsServername ? { servername: tlsServername } : {}),
           path,
           method,
           cert: this.tls.clientCertPem,
@@ -798,19 +935,27 @@ export class PairMtlsClient {
 
   /** Probes a PAIR LAN peer's `/v1/models` endpoint over pre-transmit pinned mTLS. */
   async probePeer(
-    peer: Pick<PairPeerRecord, "address" | "port" | "certFingerprintSha256">,
+    peer: Pick<PairPeerRecord, "address" | "port" | "certFingerprintSha256"> & {
+      vramTotalMb?: number;
+    },
+    options?: { handsOff?: boolean },
   ): Promise<{
     ok: boolean;
     models: string[];
     serverCertSha256: string;
     capabilities?: PairPeerCapabilities;
   }> {
-    const res = await this.requestJson(peer, "GET", "/v1/models");
+    const res = await this.requestJson(peer, "GET", "/v1/models", undefined, options);
     const data = Array.isArray(res.json["data"]) ? (res.json["data"] as { id?: string }[]) : [];
     const models = data.map((m) => (typeof m.id === "string" ? m.id : "")).filter(Boolean);
     const ok = res.status >= 200 && res.status < 300;
     const capabilities = ok
-      ? parseVerifiedPairCapabilities(res.json["capabilities"], res.serverCertSha256)
+      ? parseVerifiedPairCapabilities(
+          res.json["capabilities"],
+          res.serverCertSha256,
+          Date.now(),
+          peer.vramTotalMb,
+        )
       : null;
     return {
       ok,
@@ -823,22 +968,32 @@ export class PairMtlsClient {
   /**
    * Performs a pre-transmit 64-hex DER SHA-256 pinned mTLS capability handshake against the
    * peer's `/v1/capabilities` endpoint (with fallback to `/v1/models`), returning validated
-   * `{ backend, supportsVision, supportsAudioInput, supportsMtp, supportsPrefixCache }`
+   * `{ backend, supportsVision, supportsAudioInput, thinkerAudioIn, talkerAudioOut, supportsMtp, supportsPrefixCache }`
    * cryptographically bound to the verified server certificate digest.
+   *
+   * Strictly refuses on `handsOff === true` and forces `talkerAudioOut = false` on `< 48 GB` peers.
    */
   async probePeerCapabilities(
-    peer: Pick<PairPeerRecord, "address" | "port" | "certFingerprintSha256">,
+    peer: Pick<PairPeerRecord, "address" | "port" | "certFingerprintSha256"> & {
+      vramTotalMb?: number;
+    },
+    options?: { handsOff?: boolean },
   ): Promise<{
     ok: boolean;
     capabilities: PairPeerCapabilities | null;
     models: string[];
     serverCertSha256: string;
   }> {
-    const capRes = await this.requestJson(peer, "GET", "/v1/capabilities");
+    const capRes = await this.requestJson(peer, "GET", "/v1/capabilities", undefined, options);
     if (capRes.status >= 200 && capRes.status < 300) {
       const capObj =
         capRes.json["capabilities"] !== undefined ? capRes.json["capabilities"] : capRes.json;
-      const capabilities = parseVerifiedPairCapabilities(capObj, capRes.serverCertSha256);
+      const capabilities = parseVerifiedPairCapabilities(
+        capObj,
+        capRes.serverCertSha256,
+        Date.now(),
+        peer.vramTotalMb,
+      );
       const rawModels = Array.isArray(capRes.json["models"])
         ? (capRes.json["models"] as unknown[]).filter((m): m is string => typeof m === "string")
         : [];
@@ -851,7 +1006,7 @@ export class PairMtlsClient {
     }
 
     if (capRes.status === 404 || capRes.status === 405) {
-      const modelsProbe = await this.probePeer(peer);
+      const modelsProbe = await this.probePeer(peer, options);
       return {
         ok: modelsProbe.ok && Boolean(modelsProbe.capabilities),
         capabilities: modelsProbe.capabilities ?? null,
@@ -868,29 +1023,104 @@ export class PairMtlsClient {
     };
   }
 
+  /**
+   * Dedicated BYO Enterprise `vLLM-Omni` capability probe over pre-transmit 64-hex DER SHA-256
+   * pinned mTLS (`handsOff` gated, private-LAN / pinned-Tailscale only):
+   * - Verifies `backend === "vllm-omni"` & `thinker_audio_in`.
+   * - Permits `talker_audio_out` ONLY when attested AND verified remote VRAM `>= 48 GB` (`>= 48_000 MB`).
+   */
+  async probeVllmOmniPeer(
+    peer: Pick<PairPeerRecord, "address" | "port" | "certFingerprintSha256"> & {
+      vramTotalMb?: number;
+    },
+    options?: { handsOff?: boolean },
+  ): Promise<{
+    ok: boolean;
+    isVllmOmni: boolean;
+    thinkerAudioIn: boolean;
+    talkerAudioOut: boolean;
+    talkerBlockedReason: string | null;
+    remoteVramTotalMb: number | null;
+    capabilities: PairPeerCapabilities | null;
+    models: string[];
+    serverCertSha256: string;
+  }> {
+    const probed = await this.probePeerCapabilities(peer, options);
+    const caps = probed.capabilities;
+    const isVllmOmni = probed.ok && caps?.backend === "vllm-omni";
+    const remoteVramTotalMb = caps?.remoteVramTotalMb ?? peer.vramTotalMb ?? null;
+    const thinkerAudioIn = isVllmOmni && caps.thinkerAudioIn === true;
+    const talkerAudioOut = isVllmOmni && caps.talkerAudioOut === true;
+    let talkerBlockedReason: string | null = null;
+    if (isVllmOmni && !talkerAudioOut) {
+      talkerBlockedReason =
+        remoteVramTotalMb === null || remoteVramTotalMb < MIN_VLLM_OMNI_TALKER_VRAM_MB
+          ? `vllm-omni talker_audio_out disabled: requires >= 48 GB enterprise remote VRAM (peer reported ${remoteVramTotalMb ?? 0} MB).`
+          : "vllm-omni peer did not advertise talker_audio_out capability.";
+    }
+    return {
+      ok: isVllmOmni,
+      isVllmOmni,
+      thinkerAudioIn,
+      talkerAudioOut,
+      talkerBlockedReason,
+      remoteVramTotalMb,
+      capabilities: caps,
+      models: probed.models,
+      serverCertSha256: probed.serverCertSha256,
+    };
+  }
+
   /** Sends an OpenAI-compatible chat completion offload request over pinned mTLS. */
   async offloadChatCompletion(
     peer: PairPeerRecord,
     request: PairChatRequest,
   ): Promise<PairChatResponse> {
+    if (this.isEffectiveHandsOff(request.handsOff)) {
+      throw new Error(
+        `Refused offloading chat completion to PAIR peer "${peer.instanceName}" while Hands-Off is active.`,
+      );
+    }
     const sensitive =
       request.privacy?.containsScreenCapture === true ||
       request.privacy?.containsNotifications === true ||
-      request.privacy?.containsPrivateFiles === true;
+      request.privacy?.containsPrivateFiles === true ||
+      request.containsAudioInput === true ||
+      request.requestTalkerAudioOut === true;
     if (sensitive && !peer.fullMirrorTrusted) {
       throw new Error(
         `Refused offloading sensitive payload to untrusted PAIR peer "${peer.instanceName}".`,
       );
     }
+    if (request.requestTalkerAudioOut === true) {
+      const caps = peer.verifiedCapabilities;
+      const effectiveVramMb = Math.max(peer.vramTotalMb ?? 0, caps?.remoteVramTotalMb ?? 0);
+      if (
+        caps?.backend !== "vllm-omni" ||
+        caps.talkerAudioOut !== true ||
+        effectiveVramMb < MIN_VLLM_OMNI_TALKER_VRAM_MB
+      ) {
+        throw new Error(
+          `Refused vllm-omni talker_audio_out on PAIR peer "${peer.instanceName}": requires verified vllm-omni peer with >= 48 GB enterprise VRAM.`,
+        );
+      }
+    }
 
     const started = Date.now();
-    const res = await this.requestJson(peer, "POST", "/v1/chat/completions", {
-      model: request.model,
-      messages: request.messages,
-      max_tokens: request.maxTokens ?? 512,
-      temperature: request.temperature ?? 0.2,
-      stream: false,
-    });
+    const res = await this.requestJson(
+      peer,
+      "POST",
+      "/v1/chat/completions",
+      {
+        model: request.model,
+        messages: request.messages,
+        max_tokens: request.maxTokens ?? 512,
+        temperature: request.temperature ?? 0.2,
+        stream: false,
+        ...(request.requestTalkerAudioOut === true ? { modalities: ["text", "audio"] } : {}),
+      },
+      { handsOff: request.handsOff },
+    );
     if (res.status < 200 || res.status >= 300) {
       throw new Error(`PAIR peer "${peer.instanceName}" returned HTTP ${res.status}.`);
     }
