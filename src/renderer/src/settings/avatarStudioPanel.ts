@@ -305,6 +305,12 @@ export function mountAvatarStudioPanel(
   const inspectBtn = makeEl("button", "quiet", "Inspect & Auto-Map");
   inspectBtn.type = "button";
   inspectBtn.id = "avatar-studio-inspect-btn";
+  sourceInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      inspectBtn.click();
+    }
+  });
   inspectRow.append(sourceInput, inspectBtn);
 
   // --- VRAM & Triangle Tier Diagnostics ---
@@ -522,6 +528,14 @@ export function mountAvatarStudioPanel(
   const exportBtn = makeEl("button", undefined, "Export Data-Only .anpack");
   exportBtn.type = "button";
   exportBtn.id = "avatar-studio-export-btn";
+  for (const field of [outDirInput, packIdInput, packNameInput, packAuthorInput, packLicenseInput]) {
+    field.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        exportBtn.click();
+      }
+    });
+  }
   const validateBtn = makeEl("button", "quiet", "Audit Exported .anpack");
   validateBtn.type = "button";
   validateBtn.id = "avatar-studio-validate-btn";

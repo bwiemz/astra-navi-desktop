@@ -203,6 +203,12 @@ export function assertReadOnlyGitHubMcpTool(rawToolName: string): string {
  * Enforces strictly `GET`-only requests against the allowlisted read-only GitHub REST paths.
  * Refuses `POST`, `PUT`, `PATCH`, `DELETE`, and mutating endpoints such as `/merge` or `/git/`.
  */
+function stripTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47) end -= 1;
+  return end === value.length ? value : value.slice(0, end);
+}
+
 export function assertReadOnlyGitHubRequest(method: string, pathname: string): void {
   const upper = method.trim().toUpperCase();
   if (upper !== "GET") {
@@ -211,7 +217,7 @@ export function assertReadOnlyGitHubRequest(method: string, pathname: string): v
       `Refused mutating GitHub HTTP method "${upper}": GitHubTriageConnector is strictly read-only (GET only).`,
     );
   }
-  const cleanPath = pathname.replace(/\/+$/, "");
+  const cleanPath = stripTrailingSlashes(pathname);
   if (cleanPath.includes("..") || cleanPath.includes("\\")) {
     throw new ConnectorSecurityError("INVALID_URL", "Refused path traversal in GitHub API path.");
   }
@@ -456,7 +462,7 @@ export class GitHubTriageConnector {
   private readonly config: GitHubTriageConnectorConfig;
 
   constructor(config: GitHubTriageConnectorConfig = {}) {
-    const rawBase = (config.apiBaseUrl ?? DEFAULT_GITHUB_API_BASE_URL).trim().replace(/\/+$/, "");
+    const rawBase = stripTrailingSlashes((config.apiBaseUrl ?? DEFAULT_GITHUB_API_BASE_URL).trim());
     let parsed: URL;
     try {
       parsed = new URL(rawBase);
@@ -497,7 +503,7 @@ export class GitHubTriageConnector {
   ): Promise<unknown> {
     const normalizedRel = relativePath.startsWith("/") ? relativePath : `/${relativePath}`;
     const baseParsed = new URL(this.baseUrl);
-    const basePrefix = baseParsed.pathname.replace(/\/+$/, "");
+    const basePrefix = stripTrailingSlashes(baseParsed.pathname);
     const fullPath = `${basePrefix}${normalizedRel}`;
     assertReadOnlyGitHubRequest(method, fullPath);
 

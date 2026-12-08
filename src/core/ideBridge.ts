@@ -624,7 +624,7 @@ function normalizeRemotePosixPath(rawPath: string): string | null {
     }
   }
   const collapsed = decoded.replace(/\/+/g, "/");
-  return collapsed.length > 1 ? collapsed.replace(/\/+$/, "") : collapsed;
+  return collapsed.length > 1 && collapsed.endsWith("/") ? collapsed.slice(0, -1) : collapsed;
 }
 
 function parseVscodeRemoteUri(rawUri: string): { authority: string; remotePath: string } | null {

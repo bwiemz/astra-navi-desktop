@@ -1630,7 +1630,11 @@ export async function resolveAirgappedLanTarget(
     queueMicrotask(() => callback(null, chosen.address, chosen.family));
   };
 
-  const basePath = parsed.pathname.replace(/\/+$/, "");
+  let basePathEnd = parsed.pathname.length;
+  while (basePathEnd > 0 && parsed.pathname.charCodeAt(basePathEnd - 1) === 47) {
+    basePathEnd -= 1;
+  }
+  const basePath = parsed.pathname.slice(0, basePathEnd);
   const hostForUrl = isIP(host) === 6 ? `[${host}]` : host;
   return {
     normalizedBaseUrl: `https://${hostForUrl}:${port}${basePath}`,
