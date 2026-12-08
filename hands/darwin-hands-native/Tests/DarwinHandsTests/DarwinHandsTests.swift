@@ -163,4 +163,231 @@ final class DarwinHandsTests: XCTestCase {
         XCTAssertEqual(out3[4].type, .jsonRpcRes)
         XCTAssertEqual(out3[5].type, .jsonRpcRes)
     }
+
+    func testAudioCaptureCliArgParsingAndBoundsValidation() throws {
+        // Default configuration
+        let def = try AudioCaptureConfig.parseCLIArgs([])
+        XCTAssertEqual(def.sampleRateHz, 16_000)
+        XCTAssertEqual(def.channels, 1)
+        XCTAssertEqual(def.source, .mic)
+        XCTAssertEqual(def.format, .s16le)
+        XCTAssertEqual(def.bytesPerFrame, 2)
+
+        // Explicit flags (space-separated)
+        let explicit = try AudioCaptureConfig.parseCLIArgs([
+            "--rate", "48000",
+            "--channels", "2",
+            "--source", "system",
+            "--format", "f32le",
+        ])
+        XCTAssertEqual(explicit.sampleRateHz, 48_000)
+        XCTAssertEqual(explicit.channels, 2)
+        XCTAssertEqual(explicit.source, .system)
+        XCTAssertEqual(explicit.format, .f32le)
+        XCTAssertTrue(explicit.excludeSelfPid)
+        XCTAssertEqual(explicit.bytesPerFrame, 8)
+
+        // Explicit flags (= syntax, minimum bounds)
+        let minCfg = try AudioCaptureConfig.parseCLIArgs([
+            "--rate=8000",
+            "--channels=1",
+            "--source=mic",
+            "--format=s16le",
+        ])
+        XCTAssertEqual(minCfg.sampleRateHz, 8_000)
+        XCTAssertEqual(minCfg.channels, 1)
+        XCTAssertEqual(minCfg.source, .mic)
+        XCTAssertEqual(minCfg.format, .s16le)
+
+        // Out-of-bounds rate rejection
+        XCTAssertThrowsError(try AudioCaptureConfig.parseCLIArgs(["--rate", "7999"])) { err in
+            XCTAssertEqual(err as? AudioCaptureValidationError, .invalidSampleRate(7999))
+        }
+        XCTAssertThrowsError(try AudioCaptureConfig.parseCLIArgs(["--rate", "48001"])) { err in
+            XCTAssertEqual(err as? AudioCaptureValidationError, .invalidSampleRate(48001))
+        }
+        XCTAssertThrowsError(try AudioCaptureConfig.parseCLIArgs(["--rate", "abc"])) { err in
+            XCTAssertEqual(err as? AudioCaptureValidationError, .invalidSampleRate(-1))
+        }
+
+        // Out-of-bounds channels rejection
+        XCTAssertThrowsError(try AudioCaptureConfig.parseCLIArgs(["--channels", "0"])) { err in
+            XCTAssertEqual(err as? AudioCaptureValidationError, .invalidChannels(0))
+        }
+        XCTAssertThrowsError(try AudioCaptureConfig.parseCLIArgs(["--channels", "3"])) { err in
+            XCTAssertEqual(err as? AudioCaptureValidationError, .invalidChannels(3))
+        }
+
+        // Invalid source / format / missing values / unknown args
+        XCTAssertThrowsError(try AudioCaptureConfig.parseCLIArgs(["--source", "parec"])) { err in
+            XCTAssertEqual(err as? AudioCaptureValidationError, .invalidSource("parec"))
+        }
+        XCTAssertThrowsError(try AudioCaptureConfig.parseCLIArgs(["--format", "mp3"])) { err in
+            XCTAssertEqual(err as? AudioCaptureValidationError, .invalidFormat("mp3"))
+        }
+        XCTAssertThrowsError(try AudioCaptureConfig.parseCLIArgs(["--rate"])) { err in
+            XCTAssertEqual(err as? AudioCaptureValidationError, .missingFlagValue("--rate"))
+        }
+        XCTAssertThrowsError(try AudioCaptureConfig.parseCLIArgs(["--source="])) { err in
+            XCTAssertEqual(err as? AudioCaptureValidationError, .missingFlagValue("--source"))
+        }
+        XCTAssertThrowsError(try AudioCaptureConfig.parseCLIArgs(["--unknown"])) { err in
+            XCTAssertEqual(err as? AudioCaptureValidationError, .unknownArgument("--unknown"))
+        }
+    }
+
+    func testAudioPcmConverterFloat32ToInt16AndClamping() {
+        XCTAssertEqual(AudioPcmConverter.float32ToInt16Sample(0.0), 0)
+        XCTAssertEqual(AudioPcmConverter.float32ToInt16Sample(1.0), Int16.max)
+        XCTAssertEqual(AudioPcmConverter.float32ToInt16Sample(-1.0), Int16.min)
+        XCTAssertEqual(AudioPcmConverter.float32ToInt16Sample(2.5), Int16.max)
+        XCTAssertEqual(AudioPcmConverter.float32ToInt16Sample(-4.0), Int16.min)
+        XCTAssertEqual(AudioPcmConverter.float32ToInt16Sample(Float.nan), 0)
+        XCTAssertEqual(AudioPcmConverter.float32ToInt16Sample(Float.infinity), 0)
+        XCTAssertEqual(AudioPcmConverter.float32ToInt16Sample(-Float.infinity), 0)
+        XCTAssertEqual(AudioPcmConverter.float32ToInt16Sample(0.5), 16_384)
+
+        // Verify exact little-endian s16le byte encoding: [0.0, 1.0, -1.0]
+        let s16 = AudioPcmConverter.float32ToS16LE([0.0, 1.0, -1.0])
+        XCTAssertEqual([UInt8](s16), [0x00, 0x00, 0xFF, 0x7F, 0x00, 0x80])
+
+        // Verify f32le replaces NaN with 0.0 and clamps out-of-range
+        let f32 = AudioPcmConverter.float32ToF32LE([Float.nan, 2.0])
+        XCTAssertEqual(f32.count, 8)
+        let firstBits = UInt32(f32[0]) | (UInt32(f32[1]) << 8) | (UInt32(f32[2]) << 16) | (UInt32(f32[3]) << 24)
+        let secondBits = UInt32(f32[4]) | (UInt32(f32[5]) << 8) | (UInt32(f32[6]) << 16) | (UInt32(f32[7]) << 24)
+        XCTAssertEqual(Float(bitPattern: firstBits), 0.0)
+        XCTAssertEqual(Float(bitPattern: secondBits), 1.0)
+    }
+
+    func testAudioPcmConverterDownmixChannelAdaptationAndResampling() throws {
+        // Interleaved stereo -> mono downmix
+        let mono = AudioPcmConverter.downmixInterleavedToMono([1.0, -1.0, 0.5, 0.5, 0.8, 0.2], inputChannels: 2)
+        XCTAssertEqual(mono.count, 3)
+        XCTAssertEqual(mono[0], 0.0, accuracy: 0.0001)
+        XCTAssertEqual(mono[1], 0.5, accuracy: 0.0001)
+        XCTAssertEqual(mono[2], 0.5, accuracy: 0.0001)
+
+        // Non-interleaved stereo -> mono downmix & interleave
+        let nonInterleavedMono = AudioPcmConverter.downmixNonInterleavedToMono([[0.6, -0.4], [0.2, -0.4]])
+        XCTAssertEqual(nonInterleavedMono.count, 2)
+        XCTAssertEqual(nonInterleavedMono[0], 0.4, accuracy: 0.0001)
+        XCTAssertEqual(nonInterleavedMono[1], -0.4, accuracy: 0.0001)
+
+        let interleaved = AudioPcmConverter.interleaveChannels([[0.1, 0.2], [0.3, 0.4]])
+        XCTAssertEqual(interleaved.count, 4)
+        XCTAssertEqual(interleaved[0], 0.1, accuracy: 0.0001)
+        XCTAssertEqual(interleaved[1], 0.3, accuracy: 0.0001)
+        XCTAssertEqual(interleaved[2], 0.2, accuracy: 0.0001)
+        XCTAssertEqual(interleaved[3], 0.4, accuracy: 0.0001)
+
+        // Mono -> stereo duplication
+        let stereo = AudioPcmConverter.convertChannelsInterleaved([0.25, -0.5], fromChannels: 1, toChannels: 2)
+        XCTAssertEqual(stereo, [0.25, 0.25, -0.5, -0.5])
+
+        // 48 kHz -> 16 kHz linear decimation (30 frames -> 10 frames)
+        let src48k = [Float](repeating: 0.5, count: 30)
+        let dst16k = AudioPcmConverter.resampleLinear(src48k, channels: 1, fromRate: 48_000, toRate: 16_000)
+        XCTAssertEqual(dst16k.count, 10)
+        XCTAssertEqual(dst16k[0], 0.5, accuracy: 0.0001)
+
+        // Full pipeline: 48 kHz stereo -> 16 kHz mono s16le (30 stereo frames = 60 floats -> 10 mono samples = 20 bytes)
+        let cfg = try AudioCaptureConfig(sampleRateHz: 16_000, channels: 1, source: .system, format: .s16le)
+        let stereo48k = [Float](repeating: 0.25, count: 60)
+        let pcmOut = AudioPcmConverter.convertFloatBufferToOutputPcm(
+            samples: stereo48k,
+            inputChannels: 2,
+            inputSampleRate: 48_000,
+            config: cfg
+        )
+        XCTAssertEqual(pcmOut.count, 20)
+    }
+
+    func testProcessTapAggregateConfigBuilderAndUnescapedJson() throws {
+        let tapUUID = UUID(uuidString: "11111111-2222-3333-4444-555555555555")!
+        let aggUUID = UUID(uuidString: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")!
+        let cfg = ProcessTapAggregateConfig.build(
+            channels: 1,
+            tapUUID: tapUUID,
+            aggregateUUID: aggUUID,
+            excludedProcessCount: 1
+        )
+        XCTAssertEqual(cfg.tapUUID, tapUUID.uuidString)
+        XCTAssertTrue(cfg.aggregateDeviceUID.contains(aggUUID.uuidString))
+        XCTAssertTrue(cfg.isPrivate)
+        XCTAssertTrue(cfg.isExclusive)
+        XCTAssertTrue(cfg.driftCompensation)
+        XCTAssertTrue(cfg.tapAutoStart)
+        XCTAssertEqual(cfg.muteBehavior, "unmuted")
+        XCTAssertEqual(cfg.excludedProcessCount, 1)
+        XCTAssertEqual(cfg.channels, 1)
+
+        #if os(macOS) && canImport(CoreAudio)
+        if #available(macOS 14.2, *) {
+            let dict = cfg.toCoreAudioDictionary()
+            XCTAssertFalse(dict.isEmpty)
+        }
+        #endif
+
+        // Ensure JSON serialization never escapes forward slashes (d7c411e invariant)
+        let tapStatus = MacProbes.processTapStatus()
+        let jsonBytes = try AudioPcmConverter.encodeJsonWithoutEscapedSlashes(tapStatus)
+        let jsonStr = try XCTUnwrap(String(data: jsonBytes, encoding: .utf8))
+        XCTAssertFalse(jsonStr.contains(#"\/"#))
+        #if os(macOS)
+        if #available(macOS 14.2, *) {
+            XCTAssertTrue(tapStatus.available)
+            XCTAssertTrue(tapStatus.aggregateDeviceWiringReady)
+            XCTAssertEqual(tapStatus.api, "CoreAudio.CATapDescription/AudioHardwareCreateProcessTap")
+            XCTAssertEqual(tapStatus.permissionState, .requiresRuntimeProbe)
+            XCTAssertTrue(jsonStr.contains("CoreAudio.CATapDescription/AudioHardwareCreateProcessTap"))
+        }
+        #endif
+    }
+
+    func testServerAudioCaptureInfoAndProcessTapStatusRpcs() throws {
+        let token = String(repeating: "e", count: 64)
+        let server = DarwinHandsServer(expectedToken: token)
+        var incoming: [FdReadFrameResult] = [
+            .frame(NativeFrame(type: .hello, payload: Data(#"{"token":"\#(token)","nonce":"audio-rpc-1"}"#.utf8))),
+            .frame(NativeFrame(type: .jsonRpcReq, payload: Data(#"{"id":"a1","method":"audio_capture_info","params":{}}"#.utf8))),
+            .frame(NativeFrame(type: .jsonRpcReq, payload: Data(#"{"id":"a2","method":"audio-capture-info","params":{}}"#.utf8))),
+            .frame(NativeFrame(type: .jsonRpcReq, payload: Data(#"{"id":"a3","method":"process_tap_status","params":{}}"#.utf8))),
+            .frame(NativeFrame(type: .jsonRpcReq, payload: Data(#"{"id":"a4","method":"process-tap-status","params":{}}"#.utf8))),
+            .frame(NativeFrame(type: .jsonRpcReq, payload: Data(#"{"id":"a5","method":"audio_pcm_probe","params":{}}"#.utf8))),
+            .frame(NativeFrame(type: .jsonRpcReq, payload: Data(#"{"id":"a6","method":"media_state","params":{}}"#.utf8))),
+            .frame(NativeFrame(type: .jsonRpcReq, payload: Data(#"{"id":"a7","method":"shutdown","params":{}}"#.utf8))),
+        ]
+        var outgoing: [NativeFrame] = []
+        let rc = server.run(
+            readFrame: { incoming.isEmpty ? .eof : incoming.removeFirst() },
+            writeFrame: { outgoing.append($0); return true }
+        )
+        XCTAssertEqual(rc, 0)
+        XCTAssertEqual(outgoing.count, 8)
+
+        let helloText = try XCTUnwrap(String(data: outgoing[0].payload, encoding: .utf8))
+        XCTAssertTrue(helloText.contains("audio_capture_info"))
+        XCTAssertTrue(helloText.contains("process_tap_status"))
+
+        let infoText1 = try XCTUnwrap(String(data: outgoing[1].payload, encoding: .utf8))
+        let infoText2 = try XCTUnwrap(String(data: outgoing[2].payload, encoding: .utf8))
+        XCTAssertTrue(infoText1.contains("\"supportedSampleRateRange\":[8000,48000]"))
+        XCTAssertTrue(infoText1.contains("\"supportedChannelsRange\":[1,2]"))
+        XCTAssertTrue(infoText1.contains("\"microphonePermission\""))
+        XCTAssertFalse(infoText1.contains(#"\/"#))
+        XCTAssertTrue(infoText2.contains("\"id\":\"a2\""))
+
+        let tapText1 = try XCTUnwrap(String(data: outgoing[3].payload, encoding: .utf8))
+        let tapText2 = try XCTUnwrap(String(data: outgoing[4].payload, encoding: .utf8))
+        XCTAssertTrue(tapText1.contains("\"minMacOSVersion\":\"14.2\""))
+        XCTAssertFalse(tapText1.contains(#"\/"#))
+        XCTAssertTrue(tapText2.contains("\"id\":\"a4\""))
+
+        let probeText = try XCTUnwrap(String(data: outgoing[5].payload, encoding: .utf8))
+        XCTAssertTrue(probeText.contains("\"streamed\":false"))
+
+        let mediaText = try XCTUnwrap(String(data: outgoing[6].payload, encoding: .utf8))
+        XCTAssertTrue(mediaText.contains("\"micActive\""))
+    }
 }

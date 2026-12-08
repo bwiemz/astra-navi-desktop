@@ -19,7 +19,7 @@ if !dangerousEnv.isEmpty {
 let args = Array(CommandLine.arguments.dropFirst())
 
 guard let first = args.first else {
-    let usage = "Usage: darwin-hands [ping | version | serve [--auth-fd 3]]\n"
+    let usage = "Usage: darwin-hands [ping | version | audio-capture-info | capture-audio [--rate 16000] [--channels 1] [--source mic|system] [--format s16le|f32le] | serve [--auth-fd 3]]\n"
     if let data = usage.data(using: .utf8) {
         FileHandle.standardError.write(data)
     }
@@ -33,6 +33,31 @@ case "ping":
 case "version", "--version", "-V":
     print("darwin-hands \(NativeFrameConstants.helperVersion)")
     exit(0)
+case "audio-capture-info":
+    let info = MacProbes.audioCaptureInfo()
+    do {
+        let encoded = try AudioPcmConverter.encodeJsonWithoutEscapedSlashes(info)
+        if let json = String(data: encoded, encoding: .utf8) {
+            print(json)
+            exit(0)
+        }
+        FileHandle.standardError.write(Data("Failed to encode audio-capture-info as UTF-8.\n".utf8))
+        exit(1)
+    } catch {
+        FileHandle.standardError.write(Data("Failed to serialize audio-capture-info: \(error)\n".utf8))
+        exit(1)
+    }
+case "capture-audio":
+    let captureArgs = Array(args.dropFirst())
+    let config: AudioCaptureConfig
+    do {
+        config = try AudioCaptureConfig.parseCLIArgs(captureArgs)
+    } catch {
+        FileHandle.standardError.write(Data("\(error)\n".utf8))
+        exit(2)
+    }
+    let code = CoreAudioCaptureBackend.runCaptureLoop(config: config, outputFd: STDOUT_FILENO)
+    exit(code)
 case "serve":
     var authFd: Int32? = nil
     var idx = 1

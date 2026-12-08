@@ -121,6 +121,10 @@ public struct CapabilitiesPayload: Codable, Sendable, Equatable {
     public let axTrusted: Bool
     public let processTapAvailable: Bool
     public let screenCaptureKitAvailable: Bool
+    public let audioQueueInputAvailable: Bool
+    public let microphonePermission: AudioPermissionState
+    public let systemAudioPermission: AudioPermissionState
+    public let defaultInputDeviceName: String?
 
     public init(
         platform: String,
@@ -133,7 +137,11 @@ public struct CapabilitiesPayload: Codable, Sendable, Equatable {
         mediaState: Bool,
         axTrusted: Bool,
         processTapAvailable: Bool,
-        screenCaptureKitAvailable: Bool
+        screenCaptureKitAvailable: Bool,
+        audioQueueInputAvailable: Bool = false,
+        microphonePermission: AudioPermissionState = .unsupported,
+        systemAudioPermission: AudioPermissionState = .unsupported,
+        defaultInputDeviceName: String? = nil
     ) {
         self.platform = platform
         self.backend = backend
@@ -146,26 +154,18 @@ public struct CapabilitiesPayload: Codable, Sendable, Equatable {
         self.axTrusted = axTrusted
         self.processTapAvailable = processTapAvailable
         self.screenCaptureKitAvailable = screenCaptureKitAvailable
-    }
-}
-
-public struct ProcessTapScaffoldStatus: Sendable, Equatable {
-    public let available: Bool
-    public let api: String
-    public let detail: String
-
-    public init(available: Bool, api: String, detail: String) {
-        self.available = available
-        self.api = api
-        self.detail = detail
+        self.audioQueueInputAvailable = audioQueueInputAvailable
+        self.microphonePermission = microphonePermission
+        self.systemAudioPermission = systemAudioPermission
+        self.defaultInputDeviceName = defaultInputDeviceName
     }
 }
 
 public enum MacProbes {
     public static func capabilities() -> CapabilitiesPayload {
+        let audioInfo = audioCaptureInfo()
         #if os(macOS)
         let trusted = AXIsProcessTrusted()
-        let tapStatus = processTapScaffoldStatus()
         return CapabilitiesPayload(
             platform: "darwin",
             backend: "darwin-hands-native",
@@ -176,8 +176,12 @@ public enum MacProbes {
             cursorAndWindow: true,
             mediaState: true,
             axTrusted: trusted,
-            processTapAvailable: tapStatus.available,
-            screenCaptureKitAvailable: tapStatus.available
+            processTapAvailable: audioInfo.processTap.available,
+            screenCaptureKitAvailable: audioInfo.processTap.available,
+            audioQueueInputAvailable: audioInfo.audioQueueInputAvailable,
+            microphonePermission: audioInfo.microphonePermission,
+            systemAudioPermission: audioInfo.systemAudioPermission,
+            defaultInputDeviceName: audioInfo.defaultInputDevice?.name
         )
         #else
         return CapabilitiesPayload(
@@ -191,39 +195,64 @@ public enum MacProbes {
             mediaState: false,
             axTrusted: false,
             processTapAvailable: false,
-            screenCaptureKitAvailable: false
+            screenCaptureKitAvailable: false,
+            audioQueueInputAvailable: audioInfo.audioQueueInputAvailable,
+            microphonePermission: audioInfo.microphonePermission,
+            systemAudioPermission: audioInfo.systemAudioPermission,
+            defaultInputDeviceName: audioInfo.defaultInputDevice?.name
         )
         #endif
     }
 
-    /// Probes macOS 14.2+ CoreAudio Process Tap API availability cleanly gated with `#available(macOS 14.2, *)`.
-    public static func processTapScaffoldStatus() -> ProcessTapScaffoldStatus {
-        #if os(macOS)
+    /// Probes macOS 14.2+ CoreAudio Process Tap + Aggregate Device wiring without triggering a TCC prompt.
+    public static func processTapStatus() -> ProcessTapCapabilityStatus {
+        let osVer = CoreAudioCaptureBackend.currentOSVersionString()
+        #if os(macOS) && canImport(CoreAudio)
         if #available(macOS 14.2, *) {
-            // Validate CATapDescription scaffold without triggering a live TCC audio tap prompt during probes.
+            // Construct and validate CATapDescription + private aggregate descriptor without starting a live tap.
             let desc = CATapDescription(stereoGlobalTapButExcludeProcesses: [])
+            desc.uuid = UUID()
             desc.muteBehavior = .unmuted
             desc.isPrivate = true
             desc.isExclusive = true
-            return ProcessTapScaffoldStatus(
+            let aggConfig = ProcessTapAggregateConfig.build(channels: 1, tapUUID: desc.uuid)
+            let aggDict = aggConfig.toCoreAudioDictionary()
+            return ProcessTapCapabilityStatus(
                 available: true,
+                minMacOSVersion: "14.2",
+                currentOSVersion: osVer,
                 api: "CoreAudio.CATapDescription/AudioHardwareCreateProcessTap",
-                detail: "macOS 14.2+ Process Tap binary PCM framing ready (excluded=\(desc.processes.count))."
+                aggregateDeviceWiringReady: !aggDict.isEmpty,
+                permissionState: .requiresRuntimeProbe,
+                detail: "macOS \(osVer) CoreAudio Process Tap + Aggregate Device capture ready (excluded=\(desc.processes.count), permission verified on live tap start)."
             )
         } else {
-            return ProcessTapScaffoldStatus(
+            return ProcessTapCapabilityStatus(
                 available: false,
+                minMacOSVersion: "14.2",
+                currentOSVersion: osVer,
                 api: "CoreAudio.Legacy",
-                detail: "CoreAudio Process Tap requires macOS 14.2 or later."
+                aggregateDeviceWiringReady: false,
+                permissionState: .unsupported,
+                detail: "CoreAudio Process Tap requires macOS 14.2 or later (detected macOS \(osVer))."
             )
         }
         #else
-        return ProcessTapScaffoldStatus(
+        return ProcessTapCapabilityStatus(
             available: false,
+            minMacOSVersion: "14.2",
+            currentOSVersion: osVer,
             api: "unavailable",
+            aggregateDeviceWiringReady: false,
+            permissionState: .unsupported,
             detail: "macOS only."
         )
         #endif
+    }
+
+    /// Returns structured CoreAudio capture backend capabilities, OS gate, default devices, and explicit permission states.
+    public static func audioCaptureInfo() -> AudioCaptureCapabilitiesPayload {
+        CoreAudioCaptureBackend.queryCapabilities()
     }
 
     public static func queryCursorAndWindow() -> CursorAndWindowPayload {
@@ -331,10 +360,10 @@ public enum MacProbes {
         return FocusedElementInfo(role: role ?? "AXUnknown", name: safeName, redacted: nameRedacted)
     }
 
-    private static func queryDeviceInputChannelCount(_ deviceID: AudioObjectID) -> Int {
+    private static func queryDeviceChannelCount(_ deviceID: AudioObjectID, scope: AudioObjectPropertyScope) -> Int {
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyStreamConfiguration,
-            mScope: kAudioDevicePropertyScopeInput,
+            mScope: scope,
             mElement: kAudioObjectPropertyElementMain
         )
         var size: UInt32 = 0
@@ -354,6 +383,14 @@ public enum MacProbes {
         let ablPtr = rawMem.bindMemory(to: AudioBufferList.self, capacity: 1)
         let buffers = UnsafeMutableAudioBufferListPointer(ablPtr)
         return buffers.reduce(0) { $0 + Int($1.mNumberChannels) }
+    }
+
+    private static func queryDeviceInputChannelCount(_ deviceID: AudioObjectID) -> Int {
+        queryDeviceChannelCount(deviceID, scope: kAudioDevicePropertyScopeInput)
+    }
+
+    private static func queryDeviceOutputChannelCount(_ deviceID: AudioObjectID) -> Int {
+        queryDeviceChannelCount(deviceID, scope: kAudioDevicePropertyScopeOutput)
     }
 
     private static func queryDeviceIsRunningSomewhere(_ deviceID: AudioObjectID) -> Bool {
@@ -425,15 +462,21 @@ public enum MacProbes {
         }
 
         var micClients: [MicActiveClient] = []
+        var activePlayers: [MediaPlayerInfo] = []
         for dev in devices {
-            if queryDeviceInputChannelCount(dev) > 0 && queryDeviceIsRunningSomewhere(dev) {
-                let name = queryDeviceName(dev)
+            let isRunning = queryDeviceIsRunningSomewhere(dev)
+            if !isRunning { continue }
+            let name = queryDeviceName(dev)
+            if queryDeviceInputChannelCount(dev) > 0 {
                 micClients.append(MicActiveClient(pid: nil, app: name, streamName: "coreaudio-input"))
+            }
+            if queryDeviceOutputChannelCount(dev) > 0 {
+                activePlayers.append(MediaPlayerInfo(player: name, status: "playing"))
             }
         }
         return MediaStatePayload(
-            mediaPlaying: false,
-            players: [],
+            mediaPlaying: !activePlayers.isEmpty,
+            players: activePlayers,
             micActive: !micClients.isEmpty,
             micActiveClients: micClients,
             source: "coreaudio"

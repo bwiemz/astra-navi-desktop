@@ -19,7 +19,14 @@ let package = Package(
     targets: [
         .target(
             name: "DarwinHandsCore",
-            path: "Sources/DarwinHandsCore"
+            path: "Sources/DarwinHandsCore",
+            linkerSettings: [
+                .linkedFramework("CoreAudio", .when(platforms: [.macOS])),
+                .linkedFramework("AudioToolbox", .when(platforms: [.macOS])),
+                .linkedFramework("AVFoundation", .when(platforms: [.macOS])),
+                .linkedFramework("ApplicationServices", .when(platforms: [.macOS])),
+                .linkedFramework("CoreGraphics", .when(platforms: [.macOS])),
+            ]
         ),
         .executableTarget(
             name: "DarwinHands",
