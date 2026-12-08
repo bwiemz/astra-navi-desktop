@@ -58,6 +58,13 @@ export function stationPage(nonce: string): string {
     <span></span><span></span><span></span>
   </button>
 </header>
+<section class="offline-shell-banner" id="offline-shell-banner" role="status" aria-live="polite" hidden>
+  <div class="offline-shell-copy">
+    <span class="pinned-badge offline-shell-badge">Offline Shell</span>
+    <p class="offline-shell-text" id="offline-shell-text">Loaded from offline cache — Station PC is unreachable. Auto catch-up will resume once reconnected.</p>
+  </div>
+  <button type="button" class="quiet offline-shell-retry" id="offline-shell-retry">Reconnect</button>
+</section>
 <main id="pair" class="pairing" hidden>
   <section class="panel">
     <h2>Pair this phone with her</h2>
