@@ -9,13 +9,10 @@ import {
   readSync,
 } from "node:fs";
 import { isAbsolute, join, posix, relative, resolve, sep } from "node:path";
-import {
-  detectExistingCiphertextSync,
-  herDbHoldsUnsealedRowsSync,
-  isOlderSealedHerDbSync,
-  type EncryptedStore,
-} from "./encryptedStore.ts";
+import { detectExistingCiphertextSync } from "./cryptoPrimitives.ts";
+import type { EncryptedStore } from "./encryptedStore.ts";
 import { openNoFollowSync } from "./noFollowOpen.ts";
+import { herDbHoldsUnsealedRowsSync, isOlderSealedHerDbSync } from "./storeMigration.ts";
 import type { LeftBehind } from "./transientDirs.ts";
 
 /**

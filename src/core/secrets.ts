@@ -9,8 +9,12 @@ import {
   whatAPassphraseOpens,
   type EncryptedStoreOptions,
   type KeyringSecretBackend,
-} from "./encryptedStore.ts";
+  type LocalSecretBackendProbe,
+  type LocalSecretBackendResolution,
+} from "./cryptoPrimitives.ts";
 import { windowsSystemProgram } from "./windowsPrograms.ts";
+
+export type { LocalSecretBackendProbe, LocalSecretBackendResolution };
 
 export const PRIVATE_KEY_HEADER_RE =
   /-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY[A-Z0-9 -]{0,40}-----/g;
@@ -373,18 +377,6 @@ export function withoutSecrets(text: string): string {
       HIDDEN,
     );
   return out;
-}
-
-export interface LocalSecretBackendProbe {
-  platform: NodeJS.Platform;
-  safeStorageAvailable: boolean;
-  hasSecretService?: boolean;
-}
-
-export interface LocalSecretBackendResolution {
-  backend: "os-keyring" | "owner-file-0600";
-  degraded: boolean;
-  notice: string | null;
 }
 
 /**
