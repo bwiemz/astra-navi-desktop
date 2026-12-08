@@ -281,6 +281,26 @@ export function mountVoiceStudioPanel(
     statusLine.textContent = `Blocked: ${res.message}${detail}`;
   };
 
+  const refreshDraftStatus = (): void => {
+    const check = validateVoiceStudioDraft(getDraft());
+    statusLine.textContent = check.message;
+  };
+  for (const textInput of [
+    packDirInput,
+    idInput,
+    nameInput,
+    authorInput,
+    licenseInput,
+    speakerNameInput,
+    attestedByInput,
+    statementInput,
+  ]) {
+    textInput.addEventListener("input", refreshDraftStatus);
+  }
+  for (const choiceControl of [engineSelect, roleSelect, consentBox, noImpersonationBox]) {
+    choiceControl.addEventListener("change", refreshDraftStatus);
+  }
+
   buildBtn.addEventListener("click", () => {
     const draft = getDraft();
     const check = validateVoiceStudioDraft(draft);

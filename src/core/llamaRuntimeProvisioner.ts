@@ -1035,7 +1035,7 @@ export type VerifyGpuPluginBeforeLoadResult =
 /**
  * Mandatory pre-spawn gate for dynamically loaded GGML GPU backend plugins:
  * 1. Refuses directories, trailing slashes, relative/UNC paths, and non-library filenames.
- * 2. Opens `pluginPath` strictly via `openNoFollow` (`O_NOFOLLOW` on POSIX / inode-checked
+ * 2. Opens `pluginPath` strictly via `openNoFollow` (no-follow open on POSIX / inode-checked
  *    on Windows), asserts regular file via `fstat`, streams SHA-256 directly from the open
  *    descriptor, and verifies in constant time (`timingSafeEqual`) against `expectedSha256`.
  */

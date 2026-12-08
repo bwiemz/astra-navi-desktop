@@ -1304,8 +1304,7 @@ export class CapabilityGrantStore {
     }
 
     const queryPrincipal = query.principal?.trim() || undefined;
-    const requiresPath =
-      PATH_BEARING_GRANT_TOOLS.has(query.toolName) || query.requiresPathMatch === true;
+    const isPathBearingTool = PATH_BEARING_GRANT_TOOLS.has(query.toolName);
     for (const grant of this.grants.values()) {
       if (grant.taskId !== taskId) continue;
       if (grant.principal) {
@@ -1324,12 +1323,12 @@ export class CapabilityGrantStore {
       }
 
       const pathGlobs = grant.pathGlobs;
-      if (requiresPath && (!pathGlobs || pathGlobs.length === 0)) {
+      if (isPathBearingTool && (!pathGlobs || pathGlobs.length === 0)) {
         continue;
       }
       if (pathGlobs && pathGlobs.length > 0) {
         const rawPaths = query.paths ?? [];
-        if (requiresPath && rawPaths.length === 0) continue;
+        if ((isPathBearingTool || query.requiresPathMatch) && rawPaths.length === 0) continue;
         if (rawPaths.length > 0) {
           const matchesTarget = (target: string): boolean => {
             const canonicalTarget = canonicalizeGrantPathSync(target, {

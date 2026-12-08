@@ -346,7 +346,7 @@ export async function validateLocalLecturePath(
     cur = parent;
   }
 
-  // Open without following symlinks (O_NOFOLLOW on POSIX, verified inode/dev check on Windows).
+  // Open without following symlinks (via openNoFollow on POSIX and inode/dev verification on Windows).
   let handle;
   try {
     handle = await openNoFollow(resolved, fsConstants.O_RDONLY);

@@ -443,12 +443,15 @@ const OWNED_PROFILE_FIELDS: ReadonlySet<string> = new Set([
 ]);
 
 function cleanTripleValue(raw: string): string {
-  return raw
+  const cleaned = raw
     .replace(/\s+(?:and|but)\s+(?:my|i(?:'m|'ve|'ll)?)\b.*$/i, "")
     .replace(/[<>[\]`]/g, "")
-    .replace(/\s+/g, " ")
-    .replace(/[.!?;:,]+$/, "")
-    .trim();
+    .replace(/\s+/g, " ");
+  let end = cleaned.length;
+  while (end > 0 && ".!?;:,".includes(cleaned[end - 1] ?? "")) {
+    end -= 1;
+  }
+  return cleaned.slice(0, end).trim();
 }
 
 /**

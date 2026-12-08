@@ -806,7 +806,10 @@ const TAILSCALE_MAGIC_DNS_HOST_RE =
  * browser-trusted HTTPS certificates enabling the Station PWA Service Worker offline shell.
  */
 export function formatTailscaleCertCommand(magicDnsHost?: string | null): string {
-  const clean = typeof magicDnsHost === "string" ? magicDnsHost.trim().replace(/\.+$/, "") : "";
+  let clean = typeof magicDnsHost === "string" ? magicDnsHost.trim() : "";
+  while (clean.endsWith(".")) {
+    clean = clean.slice(0, -1);
+  }
   if (clean && clean.length <= 253 && TAILSCALE_MAGIC_DNS_HOST_RE.test(clean)) {
     return `tailscale cert ${clean}`;
   }
