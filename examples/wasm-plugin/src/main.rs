@@ -1,11 +1,14 @@
 //! Astra Navi Desktop — Reference Cross-Platform WebAssembly Plugin Component.
 //!
 //! Compiles with zero external dependencies directly to a genuine WebAssembly Component Model
-//! binary (`wasm32-wasip2`, runnable under Wasmtime 46+ with WASI 0.3 enabled by default):
+//! binary (`wasm32-wasip2`, runnable under Wasmtime 46+ in BOTH WASI 0.2 `-S p3=n` and
+//! WASI 0.3 `-S p3=y -W component-model-async=y` modes):
 //!   rustc --target wasm32-wasip2 -C opt-level=z -C strip=symbols -C lto=yes -C panic=abort \
 //!     examples/wasm-plugin/src/main.rs -o examples/wasm-plugin/plugin.wasm
 //!
-//! Speaks Astra's `astra-wasm-v1` NDJSON stdio framing (aligned with `wit/astra-plugin.wit`).
+//! Speaks Astra's `astra-wasm-v1` NDJSON stdio framing (aligned with `wit/astra-plugin.wit`),
+//! exercising host-mediated RO VFS, sealed per-plugin KV, local-only LocalEmbedder, mediated
+//! HTTP, mediated WebSocket, and deterministic fuel/memory/timeout limits.
 
 use std::fs;
 use std::io::{self, BufRead, Write};
@@ -48,6 +51,13 @@ impl JsonVal {
     fn as_bool(&self) -> Option<bool> {
         match self {
             JsonVal::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    fn as_arr(&self) -> Option<&[JsonVal]> {
+        match self {
+            JsonVal::Arr(items) => Some(items.as_slice()),
             _ => None,
         }
     }
@@ -174,7 +184,6 @@ impl<'a> JsonParser<'a> {
             } else if b < 0x80 {
                 out.push(b as char);
             } else {
-                // Multi-byte UTF-8 sequence.
                 let start = self.pos - 1;
                 let width = if b & 0xe0 == 0xc0 {
                     2
@@ -199,7 +208,7 @@ impl<'a> JsonParser<'a> {
 
     fn parse_array(&mut self, depth: usize) -> Result<JsonVal, String> {
         self.skip_ws();
-        self.pos += 1; // '['
+        self.pos += 1;
         let mut items = Vec::new();
         if self.peek() == Some(b']') {
             self.pos += 1;
@@ -220,7 +229,7 @@ impl<'a> JsonParser<'a> {
 
     fn parse_object(&mut self, depth: usize) -> Result<JsonVal, String> {
         self.skip_ws();
-        self.pos += 1; // '{'
+        self.pos += 1;
         let mut entries = Vec::new();
         if self.peek() == Some(b'}') {
             self.pos += 1;
@@ -266,6 +275,49 @@ fn json_escape(s: &str) -> String {
     out
 }
 
+fn json_stringify(val: &JsonVal) -> String {
+    match val {
+        JsonVal::Null => "null".to_string(),
+        JsonVal::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+        JsonVal::Num(n) => {
+            if n.is_finite() {
+                if n.fract() == 0.0 && *n >= -9007199254740991.0 && *n <= 9007199254740991.0 {
+                    format!("{}", *n as i64)
+                } else {
+                    format!("{}", n)
+                }
+            } else {
+                "null".to_string()
+            }
+        }
+        JsonVal::Str(s) => json_escape(s),
+        JsonVal::Arr(items) => {
+            let mut out = String::from("[");
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&json_stringify(item));
+            }
+            out.push(']');
+            out
+        }
+        JsonVal::Obj(entries) => {
+            let mut out = String::from("{");
+            for (i, (k, v)) in entries.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&json_escape(k));
+                out.push(':');
+                out.push_str(&json_stringify(v));
+            }
+            out.push('}');
+            out
+        }
+    }
+}
+
 fn emit_ok(result_json: &str) {
     println!(
         "{{\"protocol\":\"astra-wasm-v1\",\"kind\":\"result\",\"ok\":true,\"result\":{}}}",
@@ -280,6 +332,32 @@ fn emit_err(error_msg: &str) {
         json_escape(error_msg)
     );
     let _ = io::stdout().flush();
+}
+
+fn host_call(frame_json: &str, channel_label: &str) -> Result<JsonVal, String> {
+    println!("{}", frame_json);
+    let _ = io::stdout().flush();
+
+    let mut resp_line = String::new();
+    let n = io::stdin().lock().read_line(&mut resp_line).unwrap_or(0);
+    if n == 0 || resp_line.trim().is_empty() {
+        return Err(format!(
+            "Plugin {} access denied: host closed broker channel.",
+            channel_label
+        ));
+    }
+    let parsed = JsonParser::new(resp_line.trim())
+        .parse_value(0)
+        .map_err(|e| format!("Malformed {} hostcall response: {}", channel_label, e))?;
+    let ok = parsed.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    if !ok {
+        let err = parsed
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Host refused hostcall.");
+        return Err(err.to_string());
+    }
+    Ok(parsed)
 }
 
 fn resolve_guest_path(input: &JsonVal, default_rel: &str) -> String {
@@ -307,41 +385,440 @@ fn handle_broker_http(input: &JsonVal) {
         .get("method")
         .and_then(|v| v.as_str())
         .unwrap_or("GET");
-    println!(
+    let frame = format!(
         "{{\"protocol\":\"astra-wasm-v1\",\"kind\":\"host_http\",\"id\":\"req-1\",\"method\":{},\"url\":{}}}",
         json_escape(method),
         json_escape(url)
     );
-    let _ = io::stdout().flush();
-
-    let mut resp_line = String::new();
-    let n = io::stdin().lock().read_line(&mut resp_line).unwrap_or(0);
-    if n == 0 || resp_line.trim().is_empty() {
-        emit_err("Plugin network access denied: host closed broker channel.");
-        return;
+    match host_call(&frame, "network") {
+        Ok(parsed) => {
+            let status = parsed.get("status").and_then(|v| v.as_f64()).unwrap_or(0.0) as u16;
+            let body = parsed.get("body").and_then(|v| v.as_str()).unwrap_or("");
+            emit_ok(&format!(
+                "{{\"status\":{},\"body\":{},\"mediated\":true}}",
+                status,
+                json_escape(body)
+            ));
+        }
+        Err(e) => emit_err(&e),
     }
-    let parsed = match JsonParser::new(resp_line.trim()).parse_value(0) {
-        Ok(v) => v,
-        Err(e) => {
-            emit_err(&format!("Malformed host_http_result: {}", e));
+}
+
+fn handle_vfs_read(input: &JsonVal) {
+    let path = input
+        .get("path")
+        .and_then(|v| v.as_str())
+        .or_else(|| input.get("filePath").and_then(|v| v.as_str()))
+        .unwrap_or("hello.txt");
+    let mut extras = String::new();
+    if let Some(off) = input.get("offset").and_then(|v| v.as_f64()) {
+        extras.push_str(&format!(",\"offset\":{}", off as i64));
+    }
+    if let Some(max_b) = input.get("maxBytes").and_then(|v| v.as_f64()) {
+        extras.push_str(&format!(",\"maxBytes\":{}", max_b as i64));
+    }
+    if let Some(enc) = input.get("encoding").and_then(|v| v.as_str()) {
+        extras.push_str(&format!(",\"encoding\":{}", json_escape(enc)));
+    }
+    let frame = format!(
+        "{{\"protocol\":\"astra-wasm-v1\",\"kind\":\"host_vfs_read\",\"id\":\"vfs-1\",\"path\":{}{}}}",
+        json_escape(path),
+        extras
+    );
+    match host_call(&frame, "VFS") {
+        Ok(parsed) => {
+            let out_path = parsed.get("path").and_then(|v| v.as_str()).unwrap_or(path);
+            let content = parsed.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            let bytes_read = parsed.get("bytesRead").and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
+            let size = parsed.get("size").and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
+            let truncated = parsed.get("truncated").and_then(|v| v.as_bool()).unwrap_or(false);
+            let read_only = parsed.get("readOnly").and_then(|v| v.as_bool()).unwrap_or(true);
+            emit_ok(&format!(
+                "{{\"path\":{},\"content\":{},\"bytesRead\":{},\"size\":{},\"truncated\":{},\"readOnly\":{},\"mediated\":true}}",
+                json_escape(out_path),
+                json_escape(content),
+                bytes_read,
+                size,
+                truncated,
+                read_only
+            ));
+        }
+        Err(e) => emit_err(&e),
+    }
+}
+
+fn handle_vfs_list(input: &JsonVal) {
+    let path = input.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let mut extras = String::new();
+    if let Some(limit) = input.get("limit").and_then(|v| v.as_f64()) {
+        extras.push_str(&format!(",\"limit\":{}", limit as i64));
+    }
+    let frame = format!(
+        "{{\"protocol\":\"astra-wasm-v1\",\"kind\":\"host_vfs_list\",\"id\":\"vfs-2\",\"path\":{}{}}}",
+        json_escape(path),
+        extras
+    );
+    match host_call(&frame, "VFS") {
+        Ok(parsed) => {
+            let out_path = parsed.get("path").and_then(|v| v.as_str()).unwrap_or("/workspace");
+            let entries_json = parsed
+                .get("entries")
+                .map(json_stringify)
+                .unwrap_or_else(|| "[]".to_string());
+            let truncated = parsed.get("truncated").and_then(|v| v.as_bool()).unwrap_or(false);
+            let read_only = parsed.get("readOnly").and_then(|v| v.as_bool()).unwrap_or(true);
+            emit_ok(&format!(
+                "{{\"path\":{},\"entries\":{},\"truncated\":{},\"readOnly\":{},\"mediated\":true}}",
+                json_escape(out_path),
+                entries_json,
+                truncated,
+                read_only
+            ));
+        }
+        Err(e) => emit_err(&e),
+    }
+}
+
+fn handle_vfs_stat(input: &JsonVal) {
+    let path = input.get("path").and_then(|v| v.as_str()).unwrap_or("hello.txt");
+    let frame = format!(
+        "{{\"protocol\":\"astra-wasm-v1\",\"kind\":\"host_vfs_stat\",\"id\":\"vfs-3\",\"path\":{}}}",
+        json_escape(path)
+    );
+    match host_call(&frame, "VFS") {
+        Ok(parsed) => {
+            let out_path = parsed.get("path").and_then(|v| v.as_str()).unwrap_or(path);
+            let exists = parsed.get("exists").and_then(|v| v.as_bool()).unwrap_or(false);
+            let entry_kind = parsed
+                .get("entryKind")
+                .map(json_stringify)
+                .unwrap_or_else(|| "null".to_string());
+            let size = parsed.get("size").and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
+            let read_only = parsed.get("readOnly").and_then(|v| v.as_bool()).unwrap_or(true);
+            emit_ok(&format!(
+                "{{\"path\":{},\"exists\":{},\"entryKind\":{},\"size\":{},\"readOnly\":{},\"mediated\":true}}",
+                json_escape(out_path),
+                exists,
+                entry_kind,
+                size,
+                read_only
+            ));
+        }
+        Err(e) => emit_err(&e),
+    }
+}
+
+fn handle_kv_set(input: &JsonVal) {
+    let key = input.get("key").and_then(|v| v.as_str()).unwrap_or("");
+    let value = input.get("value").and_then(|v| v.as_str()).unwrap_or("");
+    let frame = format!(
+        "{{\"protocol\":\"astra-wasm-v1\",\"kind\":\"host_kv_set\",\"id\":\"kv-set-1\",\"key\":{},\"value\":{}}}",
+        json_escape(key),
+        json_escape(value)
+    );
+    match host_call(&frame, "KV") {
+        Ok(parsed) => {
+            let bytes_written = parsed
+                .get("bytesWritten")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0) as u64;
+            let key_count = parsed
+                .get("keyCount")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0) as u64;
+            let total_bytes = parsed
+                .get("totalBytes")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0) as u64;
+            emit_ok(&format!(
+                "{{\"key\":{},\"bytesWritten\":{},\"keyCount\":{},\"totalBytes\":{},\"sealed\":true}}",
+                json_escape(key),
+                bytes_written,
+                key_count,
+                total_bytes
+            ));
+        }
+        Err(e) => emit_err(&e),
+    }
+}
+
+fn handle_kv_get(input: &JsonVal) {
+    let key = input.get("key").and_then(|v| v.as_str()).unwrap_or("");
+    let frame = format!(
+        "{{\"protocol\":\"astra-wasm-v1\",\"kind\":\"host_kv_get\",\"id\":\"kv-get-1\",\"key\":{}}}",
+        json_escape(key)
+    );
+    match host_call(&frame, "KV") {
+        Ok(parsed) => {
+            let found = parsed.get("found").and_then(|v| v.as_bool()).unwrap_or(false);
+            let value_json = parsed
+                .get("value")
+                .map(json_stringify)
+                .unwrap_or_else(|| "null".to_string());
+            emit_ok(&format!(
+                "{{\"key\":{},\"found\":{},\"value\":{}}}",
+                json_escape(key),
+                found,
+                value_json
+            ));
+        }
+        Err(e) => emit_err(&e),
+    }
+}
+
+fn handle_kv_delete(input: &JsonVal) {
+    let key = input.get("key").and_then(|v| v.as_str()).unwrap_or("");
+    let frame = format!(
+        "{{\"protocol\":\"astra-wasm-v1\",\"kind\":\"host_kv_delete\",\"id\":\"kv-del-1\",\"key\":{}}}",
+        json_escape(key)
+    );
+    match host_call(&frame, "KV") {
+        Ok(parsed) => {
+            let deleted = parsed.get("deleted").and_then(|v| v.as_bool()).unwrap_or(false);
+            let key_count = parsed
+                .get("keyCount")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0) as u64;
+            let total_bytes = parsed
+                .get("totalBytes")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0) as u64;
+            emit_ok(&format!(
+                "{{\"key\":{},\"deleted\":{},\"keyCount\":{},\"totalBytes\":{}}}",
+                json_escape(key),
+                deleted,
+                key_count,
+                total_bytes
+            ));
+        }
+        Err(e) => emit_err(&e),
+    }
+}
+
+fn handle_kv_list(input: &JsonVal) {
+    let prefix = input.get("prefix").and_then(|v| v.as_str()).unwrap_or("");
+    let mut extras = String::new();
+    if let Some(limit) = input.get("limit").and_then(|v| v.as_f64()) {
+        extras.push_str(&format!(",\"limit\":{}", limit as i64));
+    }
+    let frame = format!(
+        "{{\"protocol\":\"astra-wasm-v1\",\"kind\":\"host_kv_list\",\"id\":\"kv-list-1\",\"prefix\":{}{}}}",
+        json_escape(prefix),
+        extras
+    );
+    match host_call(&frame, "KV") {
+        Ok(parsed) => {
+            let keys_json = parsed
+                .get("keys")
+                .map(json_stringify)
+                .unwrap_or_else(|| "[]".to_string());
+            let total_keys = parsed
+                .get("totalKeys")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0) as u64;
+            let total_bytes = parsed
+                .get("totalBytes")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0) as u64;
+            let truncated = parsed.get("truncated").and_then(|v| v.as_bool()).unwrap_or(false);
+            emit_ok(&format!(
+                "{{\"keys\":{},\"totalKeys\":{},\"totalBytes\":{},\"truncated\":{}}}",
+                keys_json, total_keys, total_bytes, truncated
+            ));
+        }
+        Err(e) => emit_err(&e),
+    }
+}
+
+fn handle_embed(input: &JsonVal) {
+    let texts_json = if let Some(arr) = input.get("texts") {
+        json_stringify(arr)
+    } else if let Some(single) = input.get("text").and_then(|v| v.as_str()) {
+        format!("[{}]", json_escape(single))
+    } else {
+        "[]".to_string()
+    };
+    let embed_kind = input
+        .get("embedKind")
+        .or_else(|| input.get("kind"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("passage");
+    let frame = format!(
+        "{{\"protocol\":\"astra-wasm-v1\",\"kind\":\"host_embed\",\"id\":\"embed-1\",\"texts\":{},\"embedKind\":{}}}",
+        texts_json,
+        json_escape(embed_kind)
+    );
+    match host_call(&frame, "embed") {
+        Ok(parsed) => {
+            let dimensions = parsed
+                .get("dimensions")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0) as u64;
+            let vectors_json = parsed
+                .get("vectors")
+                .map(json_stringify)
+                .unwrap_or_else(|| "[]".to_string());
+            emit_ok(&format!(
+                "{{\"dimensions\":{},\"vectors\":{},\"localOnly\":true}}",
+                dimensions, vectors_json
+            ));
+        }
+        Err(e) => emit_err(&e),
+    }
+}
+
+fn handle_ws_exchange(input: &JsonVal) {
+    let url = match input.get("url").and_then(|v| v.as_str()) {
+        Some(u) if !u.is_empty() => u,
+        _ => {
+            emit_err("ws_exchange requires a non-empty 'url' input.");
             return;
         }
     };
-    let ok = parsed.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-    if !ok {
-        let err = parsed
-            .get("error")
-            .and_then(|v| v.as_str())
-            .unwrap_or("Host HTTP broker refused request.");
-        emit_err(err);
+    let msgs_json = if let Some(arr) = input.get("sendMessages").or_else(|| input.get("messages")) {
+        json_stringify(arr)
+    } else if let Some(single) = input.get("message").and_then(|v| v.as_str()) {
+        format!("[{}]", json_escape(single))
+    } else {
+        "[]".to_string()
+    };
+    let mut extras = String::new();
+    if let Some(expect_n) = input.get("expectReplies").and_then(|v| v.as_f64()) {
+        extras.push_str(&format!(",\"expectReplies\":{}", expect_n as i64));
+    }
+    if let Some(t_ms) = input.get("timeoutMs").and_then(|v| v.as_f64()) {
+        extras.push_str(&format!(",\"timeoutMs\":{}", t_ms as i64));
+    }
+    if let Some(protos) = input.get("protocols").filter(|v| v.as_arr().is_some()) {
+        extras.push_str(&format!(",\"protocols\":{}", json_stringify(protos)));
+    }
+    let frame = format!(
+        "{{\"protocol\":\"astra-wasm-v1\",\"kind\":\"host_ws_exchange\",\"id\":\"ws-ex-1\",\"url\":{},\"sendMessages\":{}{}}}",
+        json_escape(url),
+        msgs_json,
+        extras
+    );
+    match host_call(&frame, "WebSocket") {
+        Ok(parsed) => {
+            let messages_json = parsed
+                .get("messages")
+                .map(json_stringify)
+                .unwrap_or_else(|| "[]".to_string());
+            let closed_cleanly = parsed
+                .get("closedCleanly")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let proto = parsed
+                .get("protocolSelected")
+                .map(json_stringify)
+                .unwrap_or_else(|| "null".to_string());
+            emit_ok(&format!(
+                "{{\"protocolSelected\":{},\"messages\":{},\"closedCleanly\":{},\"mediated\":true}}",
+                proto, messages_json, closed_cleanly
+            ));
+        }
+        Err(e) => emit_err(&e),
+    }
+}
+
+fn handle_ws_session(input: &JsonVal) {
+    let url = match input.get("url").and_then(|v| v.as_str()) {
+        Some(u) if !u.is_empty() => u,
+        _ => {
+            emit_err("ws_session requires a non-empty 'url' input.");
+            return;
+        }
+    };
+    let open_frame = format!(
+        "{{\"protocol\":\"astra-wasm-v1\",\"kind\":\"host_ws_open\",\"id\":\"ws-open-1\",\"url\":{}}}",
+        json_escape(url)
+    );
+    let opened = match host_call(&open_frame, "WebSocket") {
+        Ok(v) => v,
+        Err(e) => {
+            emit_err(&e);
+            return;
+        }
+    };
+    let session_id = opened
+        .get("sessionId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let mut second_open_blocked = false;
+    let mut second_open_error = String::new();
+    if input
+        .get("attemptSecondOpen")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        let second_frame = format!(
+            "{{\"protocol\":\"astra-wasm-v1\",\"kind\":\"host_ws_open\",\"id\":\"ws-open-2\",\"url\":{}}}",
+            json_escape(url)
+        );
+        if let Err(err) = host_call(&second_frame, "WebSocket") {
+            second_open_blocked = true;
+            second_open_error = err;
+        }
+    }
+
+    let send_msg = input
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("ping");
+    let send_frame = format!(
+        "{{\"protocol\":\"astra-wasm-v1\",\"kind\":\"host_ws_send\",\"id\":\"ws-send-1\",\"sessionId\":{},\"message\":{}}}",
+        json_escape(&session_id),
+        json_escape(send_msg)
+    );
+    if let Err(e) = host_call(&send_frame, "WebSocket") {
+        let _ = host_call(
+            &format!(
+                "{{\"protocol\":\"astra-wasm-v1\",\"kind\":\"host_ws_close\",\"id\":\"ws-close-err\",\"sessionId\":{}}}",
+                json_escape(&session_id)
+            ),
+            "WebSocket",
+        );
+        emit_err(&e);
         return;
     }
-    let status = parsed.get("status").and_then(|v| v.as_f64()).unwrap_or(0.0) as u16;
-    let body = parsed.get("body").and_then(|v| v.as_str()).unwrap_or("");
+
+    let recv_frame = format!(
+        "{{\"protocol\":\"astra-wasm-v1\",\"kind\":\"host_ws_recv\",\"id\":\"ws-recv-1\",\"sessionId\":{}}}",
+        json_escape(&session_id)
+    );
+    let received = match host_call(&recv_frame, "WebSocket") {
+        Ok(v) => v
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("")
+            .to_string(),
+        Err(e) => {
+            let _ = host_call(
+                &format!(
+                    "{{\"protocol\":\"astra-wasm-v1\",\"kind\":\"host_ws_close\",\"id\":\"ws-close-err2\",\"sessionId\":{}}}",
+                    json_escape(&session_id)
+                ),
+                "WebSocket",
+            );
+            emit_err(&e);
+            return;
+        }
+    };
+
+    let close_frame = format!(
+        "{{\"protocol\":\"astra-wasm-v1\",\"kind\":\"host_ws_close\",\"id\":\"ws-close-1\",\"sessionId\":{}}}",
+        json_escape(&session_id)
+    );
+    let _ = host_call(&close_frame, "WebSocket");
+
     emit_ok(&format!(
-        "{{\"status\":{},\"body\":{},\"mediated\":true}}",
-        status,
-        json_escape(body)
+        "{{\"sessionId\":{},\"received\":{},\"secondOpenBlocked\":{},\"secondOpenError\":{},\"mediated\":true}}",
+        json_escape(&session_id),
+        json_escape(&received),
+        second_open_blocked,
+        json_escape(&second_open_error)
     ));
 }
 
@@ -385,13 +862,25 @@ fn main() {
                 .and_then(|s| s.get("label"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
+            let wasi_target = context
+                .get("capabilities")
+                .and_then(|c| c.get("wasiTarget"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let memory_cap_bytes = context
+                .get("capabilities")
+                .and_then(|c| c.get("memoryCapBytes"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0) as u64;
             emit_ok(&format!(
-                "{{\"runtime\":\"wasm\",\"echo\":{},\"sum\":{},\"envVarCount\":{},\"settingLabel\":{},\"secretEcho\":{}}}",
+                "{{\"runtime\":\"wasm\",\"echo\":{},\"sum\":{},\"envVarCount\":{},\"settingLabel\":{},\"secretEcho\":{},\"wasiTarget\":{},\"memoryCapBytes\":{}}}",
                 json_escape(msg),
                 a + b,
                 env_count,
                 json_escape(setting_label),
-                json_escape(secret_echo)
+                json_escape(secret_echo),
+                json_escape(wasi_target),
+                memory_cap_bytes
             ));
         }
         "plugin:wasm_demo.read_file" => {
@@ -435,7 +924,17 @@ fn main() {
                 Err(e) => emit_err(&format!("Blocked file read '{}': {}", target, e)),
             }
         }
-        "plugin:wasm_demo.raw_network" => {
+        "plugin:wasm_demo.vfs_read" => handle_vfs_read(input),
+        "plugin:wasm_demo.vfs_list" => handle_vfs_list(input),
+        "plugin:wasm_demo.vfs_stat" => handle_vfs_stat(input),
+        "plugin:wasm_demo.kv_set" => handle_kv_set(input),
+        "plugin:wasm_demo.kv_get" => handle_kv_get(input),
+        "plugin:wasm_demo.kv_delete" => handle_kv_delete(input),
+        "plugin:wasm_demo.kv_list" => handle_kv_list(input),
+        "plugin:wasm_demo.embed" => handle_embed(input),
+        "plugin:wasm_demo.ws_exchange" => handle_ws_exchange(input),
+        "plugin:wasm_demo.ws_session" => handle_ws_session(input),
+        "plugin:wasm_demo.raw_network" | "plugin:wasm_demo.raw_tcp" => {
             let addr = input
                 .get("addr")
                 .and_then(|v| v.as_str())
@@ -451,21 +950,21 @@ fn main() {
         "plugin:wasm_demo.broker_http" => {
             handle_broker_http(input);
         }
-        "plugin:wasm_demo.infinite_loop" => {
+        "plugin:wasm_demo.infinite_loop" | "plugin:wasm_demo.spin_forever" => {
             let mut acc: u64 = 0;
             loop {
                 acc = acc.wrapping_add(1);
                 std::hint::black_box(acc);
             }
         }
-        "plugin:wasm_demo.memory_bomb" => {
+        "plugin:wasm_demo.memory_bomb" | "plugin:wasm_demo.oom" => {
             let mut chunks: Vec<Vec<u8>> = Vec::new();
             loop {
                 chunks.push(vec![0x5au8; 4 * 1024 * 1024]);
                 std::hint::black_box(&chunks);
             }
         }
-        "plugin:wasm_demo.sleep_timeout" => {
+        "plugin:wasm_demo.sleep_timeout" | "plugin:wasm_demo.sleep" => {
             let ms = input
                 .get("sleepMs")
                 .and_then(|v| v.as_f64())

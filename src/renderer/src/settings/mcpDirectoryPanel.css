@@ -1,0 +1,309 @@
+/* Standalone Control Center stylesheet for `#mcp-directory-root`.
+ * Matches Astra Navi's Settings comic-panel tokens with clean standalone fallbacks.
+ */
+
+.mcp-dir-panel {
+  display: grid;
+  gap: 16px;
+  color: var(--ink, #1b1f3b);
+}
+
+.mcp-dir-header {
+  display: grid;
+  gap: 4px;
+}
+
+.mcp-dir-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 800;
+}
+
+.mcp-dir-lead,
+.mcp-dir-notes,
+.mcp-dir-status,
+.mcp-dir-feedback {
+  margin: 0;
+  font-size: 13px;
+  color: var(--ink-soft, #5c6187);
+}
+
+.mcp-dir-status,
+.mcp-dir-feedback {
+  font-weight: 700;
+  color: var(--ink, #1b1f3b);
+}
+
+.mcp-dir-section {
+  display: grid;
+  gap: 10px;
+  padding: 14px 16px;
+  background: var(--paper, #fffdf6);
+  border: var(--outline, 2.5px solid #1b1f3b);
+  border-radius: 14px;
+  box-shadow: var(--drop, 4px 4px 0 #1b1f3b);
+}
+
+.mcp-dir-section-title,
+.mcp-dir-drawer-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 800;
+}
+
+.mcp-dir-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.mcp-dir-search,
+.mcp-dir-select,
+.mcp-dir-input,
+.mcp-dir-textarea {
+  font: inherit;
+  color: var(--ink, #1b1f3b);
+  background: var(--paper, #fffdf6);
+  border: 2px solid var(--ink, #1b1f3b);
+  border-radius: 9px;
+  padding: 6px 10px;
+}
+
+.mcp-dir-search {
+  flex: 1 1 240px;
+  min-height: 36px;
+}
+
+.mcp-dir-select {
+  flex: 0 0 auto;
+  min-height: 36px;
+}
+
+.mcp-dir-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 10px;
+}
+
+.mcp-dir-card {
+  display: grid;
+  gap: 6px;
+  align-content: start;
+  padding: 12px;
+  background: #ffffff;
+  border: 2px solid var(--ink, #1b1f3b);
+  border-radius: 12px;
+}
+
+.mcp-dir-card-head,
+.mcp-dir-review-head,
+.mcp-dir-diff-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.mcp-dir-card-title {
+  font-size: 14px;
+  font-weight: 800;
+}
+
+.mcp-dir-card-meta,
+.mcp-dir-card-desc,
+.mcp-dir-diff-meta,
+.mcp-dir-diff-desc {
+  margin: 0;
+  font-size: 12.5px;
+}
+
+.mcp-dir-card-meta,
+.mcp-dir-diff-meta {
+  color: var(--ink-soft, #5c6187);
+}
+
+.mcp-dir-card-spec,
+.mcp-dir-pin-code,
+.mcp-dir-digest,
+.mcp-dir-tool-name {
+  display: inline-block;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: #f3f5fc;
+  border: 1px solid rgb(27 31 59 / 20%);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.mcp-dir-badge,
+.mcp-dir-pill,
+.mcp-dir-flag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1.5px solid var(--ink, #1b1f3b);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+}
+
+.mcp-dir-risk-read-only-default,
+.mcp-dir-badge-unchanged,
+.mcp-dir-pill-unchanged {
+  background: #dff7e7;
+}
+
+.mcp-dir-risk-approval-gated,
+.mcp-dir-badge-first-connect,
+.mcp-dir-pill-added {
+  background: var(--lemon, #ffe27a);
+}
+
+.mcp-dir-risk-network,
+.mcp-dir-badge-drifted,
+.mcp-dir-pill-modified,
+.mcp-dir-pill-removed {
+  background: #ffd6e5;
+}
+
+.mcp-dir-drawer {
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px;
+  background: #f4faff;
+  border: 2px dashed var(--ink, #1b1f3b);
+  border-radius: 12px;
+}
+
+.mcp-dir-form-fields {
+  display: grid;
+  gap: 10px;
+}
+
+.mcp-dir-label {
+  display: grid;
+  gap: 4px;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.mcp-dir-field-help {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-soft, #5c6187);
+}
+
+.mcp-dir-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.mcp-dir-code-preview,
+.mcp-dir-diff-pre {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1.5px solid rgb(27 31 59 / 25%);
+  background: #f7f8fd;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.mcp-dir-pin-result {
+  display: grid;
+  gap: 8px;
+}
+
+.mcp-dir-pin-diff-list,
+.mcp-dir-warnings,
+.mcp-dir-diff-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 8px;
+}
+
+.mcp-dir-pin-diff-item {
+  font-size: 12.5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.mcp-dir-warning-item {
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1.5px solid #a11a3b;
+  background: #fff0f4;
+  color: #8c1230;
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.mcp-dir-approval {
+  background: #fff9e6;
+}
+
+.mcp-dir-diff-item {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  background: #ffffff;
+  border: 2px solid var(--ink, #1b1f3b);
+  border-radius: 10px;
+}
+
+.mcp-dir-change-modified {
+  border-color: #a11a3b;
+  background: #fff5f8;
+}
+
+.mcp-dir-flags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mcp-dir-flag {
+  background: #eef1fa;
+}
+
+.mcp-dir-flag-destructive,
+.mcp-dir-flag-prompt-injection-markers,
+.mcp-dir-flag-schema-drifted,
+.mcp-dir-flag-shadow-tool {
+  background: #ffccd9;
+  border-color: #a11a3b;
+  color: #7c0d28;
+}
+
+.mcp-dir-confirm-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  background: #ffffff;
+  border: 2px solid var(--ink, #1b1f3b);
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.mcp-dir-confirm-box {
+  margin-top: 2px;
+  flex: none;
+}
+
+.mcp-dir-empty,
+.mcp-dir-diff-empty {
+  margin: 0;
+  font-size: 13px;
+  color: var(--ink-soft, #5c6187);
+}

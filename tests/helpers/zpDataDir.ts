@@ -737,6 +737,11 @@ const SEALED_FILES: readonly (readonly [string, string])[] = [
   ["companion-state", "her local-only affective continuity state (mood, energy, trust tier, and rapport)"],
   ["daily-rituals", "her opt-in daily rituals, celebrated milestones, and local-only shared scrapbook"],
   ["open-loops", "her local-only soft owner open loops"],
+  ["cloud-profile-card", "her opt-in default-off manual static Cloud Profile Card"],
+  [
+    "community-publisher-keys",
+    "her PC-only sealed WASM-only community publisher keyring and dev-unsigned WASM pins",
+  ],
   ["conversation", "the conversation so far"],
   ["conversations", "the archive of turns where no database is used"],
   ["journal", "turns not yet written up"],
@@ -795,6 +800,10 @@ const SEALED_NAME_PATTERNS: readonly (readonly [string, string])[] = [
   [
     String.raw`mission-artifact\.m-[0-9a-f]{6}\.step-\d+-try-\d+\.txt`,
     "what a mission step printed, named by the mission's random id and the step's number",
+  ],
+  [
+    String.raw`wasm-plugin-kv\.[0-9a-f]{32}`,
+    "sealed per-plugin WASM KV storage, named by a keyed SHA-256 digest of plugin id",
   ],
 ];
 

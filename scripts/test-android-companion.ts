@@ -46,11 +46,15 @@ import { createHash, randomBytes, X509Certificate } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { createServer, type Server } from "node:https";
-import { tmpdir } from "node:os";
+import { createServer, request as httpsRequest, type Server } from "node:https";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
+import { HouseholdIsolationManager } from "../src/core/household.ts";
+import { HybridRecoveryLimitError, MissionInboxStore } from "../src/core/missionInbox.ts";
 import { generateSelfSignedCertPem } from "../src/core/selfSignedCert.ts";
+import { Station } from "../src/core/station.ts";
+import { FRESH_AUTH_MAX_AGE_MS } from "../src/core/stationAccount.ts";
 
 const execFileAsync = promisify(execFile);
 const ADB = process.env.ADB || "/home/brandon/Android/Sdk/platform-tools/adb";
@@ -969,10 +973,17 @@ async function main(): Promise<void> {
     // ------------------------------------------------------------------
     // 2. Opt-In Phone Notification Forwarding + DND / Game Mode Hold -> Flush
     // ------------------------------------------------------------------
+    await adb(["logcat", "-c"]);
     await adbShell(
       `cmd notification allow_listener ${PHONE_PKG}/${PHONE_PKG}.AstraNotificationListenerService`,
     );
-    await sleep(2000);
+    await waitFor(async () => {
+      const logs = await adb(["logcat", "-d", "-s", "AstraNotifForward:I"]);
+      return logs.includes("NotificationListener connected") ? true : null;
+    }, 8_000, 300).catch(async () => {
+      await sleep(2000);
+    });
+    await sleep(500);
 
     // Enable Game Mode (DND active) on live Station
     station.setGameMode(true, "Wuthering Waves");
@@ -1154,12 +1165,26 @@ async function main(): Promise<void> {
     // ------------------------------------------------------------------
     // 5. On-Device Small Model (Offline Mode) + Sync Bridge (Station DOWN -> UP)
     // ------------------------------------------------------------------
-    const modelCheck = await adbShell(
-      `ls -l /sdcard/Android/data/${PHONE_PKG}/files/models/*.gguf 2>&1 || true`,
-    );
+    const remoteModelDir = `/sdcard/Android/data/${PHONE_PKG}/files/models`;
+    let modelCheck = await adbShell(`ls -l ${remoteModelDir}/*.gguf 2>/dev/null || true`);
+    if (!modelCheck.includes(".gguf")) {
+      const hostGguf = join(
+        homedir(),
+        ".local",
+        "share",
+        "ai-chan-android",
+        "models",
+        "SmolLM2-135M-Instruct-Q4_K_M.gguf",
+      );
+      if (existsSync(hostGguf)) {
+        await adbShell(`mkdir -p ${remoteModelDir}`);
+        await adb(["push", hostGguf, `${remoteModelDir}/SmolLM2-135M-Instruct-Q4_K_M.gguf`]);
+        modelCheck = await adbShell(`ls -l ${remoteModelDir}/*.gguf 2>/dev/null || true`);
+      }
+    }
     assert.ok(
       modelCheck.includes(".gguf"),
-      `No GGUF model provisioned on emulator at /sdcard/Android/data/${PHONE_PKG}/files/models/ (${modelCheck})`,
+      `No GGUF model provisioned on emulator at ${remoteModelDir}/ (${modelCheck})`,
     );
 
     // Reset any stale offline turns left over from prior emulator runs before testing Offline Mode.
@@ -1638,6 +1663,458 @@ async function main(): Promise<void> {
       return xml.includes('name="mesh_type">wireguard</string>') ? xml : null;
     }, 12_000);
 
+    // ------------------------------------------------------------------
+    // 10. Phase 2 Hybrid Mission Recovery Live E2E against REAL Station + MissionInboxStore
+    // ------------------------------------------------------------------
+    const httpsJson = (
+      targetPort: number,
+      method: string,
+      path: string,
+      opts: { token?: string; session?: string; body?: unknown } = {},
+    ): Promise<{ status: number; json: Record<string, unknown> }> =>
+      new Promise((resolveReq, rejectReq) => {
+        const headers: Record<string, string> = { Connection: "close" };
+        if (opts.token) headers["Authorization"] = `Bearer ${opts.token}`;
+        if (opts.session) headers["X-Session"] = opts.session;
+        let payload: Buffer | null = null;
+        if (opts.body !== undefined) {
+          payload = Buffer.from(JSON.stringify(opts.body), "utf8");
+          headers["Content-Type"] = "application/json";
+          headers["Content-Length"] = String(payload.length);
+        }
+        const req = httpsRequest(
+          {
+            hostname: "127.0.0.1",
+            port: targetPort,
+            path,
+            method,
+            headers,
+            agent: false,
+            rejectUnauthorized: false,
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (c: Buffer) => chunks.push(c));
+            res.on("end", () => {
+              const raw = Buffer.concat(chunks).toString("utf8");
+              let parsed: Record<string, unknown> = {};
+              try {
+                parsed = JSON.parse(raw) as Record<string, unknown>;
+              } catch {
+                // ignore
+              }
+              resolveReq({ status: res.statusCode ?? 0, json: parsed });
+            });
+          },
+        );
+        req.on("error", rejectReq);
+        if (payload) req.write(payload);
+        req.end();
+      });
+
+    const realClock = { now: Date.now() };
+    const realInbox = new MissionInboxStore({
+      file: join(tmpDir, "real-mission-inbox.json"),
+      now: () => new Date(realClock.now),
+    });
+    const realHousehold = new HouseholdIsolationManager({ enabled: true });
+    const realStation = new Station({
+      dir: join(tmpDir, "real-station"),
+      port: 0,
+      mdns: false,
+      passwordCost: 1 << 14,
+      now: () => realClock.now,
+      localAddresses: () => ["10.0.2.2", "127.0.0.1"],
+      household: realHousehold,
+      missionInbox: {
+        snapshot: () => realInbox.snapshot(),
+        whereWereWe: (taskId) => realInbox.whereWereWe(taskId),
+        act: (req, device) => realInbox.act(req, { source: "phone", deviceName: device.name }),
+        subscribe: (listener) => realInbox.subscribe(listener),
+      },
+      onSay: () => true,
+      onStop: () => undefined,
+    });
+
+    await realStation.start();
+    await realStation.setAccount("captain", "correct horse battery");
+    const realPort = realStation.port;
+    const realFpRaw = realStation.fingerprint();
+    assert.ok(realFpRaw, "Real Station certificate fingerprint missing");
+    const realFpHex = realFpRaw.replaceAll(":", "").toUpperCase();
+    const realEmuAddr = `10.0.2.2:${realPort}`;
+
+    // Pair owner & household member devices on REAL Station
+    const ownerPairRes = await httpsJson(realPort, "POST", "/pair", {
+      body: { code: realStation.beginPairing().code, name: "Android15 Owner" },
+    });
+    assert.equal(ownerPairRes.status, 200);
+    const realOwnerToken = String(ownerPairRes.json["token"]);
+    const realOwnerDevId = String((ownerPairRes.json["device"] as Record<string, unknown>)["id"]);
+    await realStation.setDeviceIdentity(realOwnerDevId, { role: "owner", userId: "owner-1" });
+
+    const memberPairRes = await httpsJson(realPort, "POST", "/pair", {
+      body: { code: realStation.beginPairing().code, name: "Guest Tablet" },
+    });
+    assert.equal(memberPairRes.status, 200);
+    const realMemberToken = String(memberPairRes.json["token"]);
+    const realMemberDevId = String((memberPairRes.json["device"] as Record<string, unknown>)["id"]);
+    await realStation.setDeviceIdentity(realMemberDevId, { role: "member", userId: "guest-1" });
+
+    const realOwnerSign = await httpsJson(realPort, "POST", "/sign-in", {
+      token: realOwnerToken,
+      body: { username: "captain", password: "correct horse battery" },
+    });
+    assert.equal(realOwnerSign.status, 200);
+    const realOwnerSession = String(realOwnerSign.json["session"]);
+    const realUnlockIssued = await httpsJson(realPort, "POST", "/unlock-key", {
+      token: realOwnerToken,
+      session: realOwnerSession,
+      body: {},
+    });
+    assert.equal(realUnlockIssued.status, 200);
+    const realOwnerUnlockKey = String(realUnlockIssued.json["key"]);
+
+    const realMemberSign = await httpsJson(realPort, "POST", "/sign-in", {
+      token: realMemberToken,
+      body: { username: "captain", password: "correct horse battery" },
+    });
+    assert.equal(realMemberSign.status, 200);
+    const realMemberSession = String(realMemberSign.json["session"]);
+
+    // Open household member SSE stream and assert 0 mission-inbox frames throughout!
+    const memberSseFrames: Record<string, unknown>[] = [];
+    const memberSseReq = httpsRequest(
+      {
+        hostname: "127.0.0.1",
+        port: realPort,
+        path: "/events",
+        method: "GET",
+        rejectUnauthorized: false,
+        headers: {
+          Authorization: `Bearer ${realMemberToken}`,
+          "X-Session": realMemberSession,
+          Accept: "text/event-stream",
+        },
+      },
+      (res) => {
+        let buf = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk: string) => {
+          buf += chunk;
+          let cut: number;
+          while ((cut = buf.indexOf("\n\n")) !== -1) {
+            const block = buf.slice(0, cut);
+            buf = buf.slice(cut + 2);
+            for (const line of block.split("\n")) {
+              if (!line.startsWith("data: ")) continue;
+              try {
+                memberSseFrames.push(JSON.parse(line.slice(6)) as Record<string, unknown>);
+              } catch {
+                // ignore
+              }
+            }
+          }
+        });
+      },
+    );
+    memberSseReq.on("error", () => undefined);
+    memberSseReq.end();
+
+    let hybridAttempt3Rejected = false;
+    let hybridPcOnlyStatus = 0;
+    let hybridMemberInboxStatus = 0;
+    let hybridMemberActStatus = 0;
+    let hybridWatchHapticLine = "";
+    try {
+      await waitFor(() => (memberSseFrames.some((m) => m["type"] === "hello") ? true : null), 5_000);
+
+      // 10a. Non-sensitive Step 2 failure proposal (Attempt 1/2)
+      const step2Prop = await realInbox.proposeHybridRecovery({
+        proposalId: "rec_live_step2_attempt1",
+        missionId: "m-hybrid-live",
+        taskId: "mission:m-hybrid-live",
+        missionTitle: "Phase 2 Build Pipeline",
+        stepNumber: 2,
+        totalSteps: 4,
+        failedStepTitle: "Run integration tests",
+        failureReason: "Port 4173 already in use",
+        proposedStepTitle: "Retry integration tests on port 4175",
+        proposedToolName: "run_command",
+        proposedCommandPreview: "npm run test:int -- --port 4175",
+        recoveryAttempt: 1,
+        maxAttempts: 2,
+        sensitive: false,
+        pcOnly: false,
+      });
+
+      // Household member gets 403 on GET /api/mission/inbox and POST /api/mission/inbox/act!
+      hybridMemberInboxStatus = (
+        await httpsJson(realPort, "GET", "/api/mission/inbox", {
+          token: realMemberToken,
+          session: realMemberSession,
+        })
+      ).status;
+      assert.equal(hybridMemberInboxStatus, 403);
+      hybridMemberActStatus = (
+        await httpsJson(realPort, "POST", "/api/mission/inbox/act", {
+          token: realMemberToken,
+          session: realMemberSession,
+          body: { action: "decide_recovery", proposalId: step2Prop.proposalId, allow: true },
+        })
+      ).status;
+      assert.equal(hybridMemberActStatus, 403);
+
+      // Point Android phone app & Wear OS app at REAL Station
+      await writeSharedPrefs(PHONE_PKG, "station.xml", {
+        address: realEmuAddr,
+        fingerprint: realFpHex,
+        alert_enabled: true,
+        alert_token: realOwnerToken,
+        session_token: realOwnerSession,
+        fresh_auth_at: realClock.now,
+        allow_capture_for_debug: true,
+      });
+      await writeSharedPrefs(WATCH_PKG, "watch_station.xml", {
+        address: realEmuAddr,
+        fingerprint: realFpHex,
+        token: realOwnerToken,
+        session_token: realOwnerSession,
+      });
+
+      // Start MainActivity so AlertPollerService JobScheduler job (47821) is re-registered after force-stop
+      await adbShell(`am start -n ${PHONE_PKG}/.MainActivity`);
+      await waitFor(async () => {
+        const state = await adbShell(
+          `cmd jobscheduler get-job-state ${PHONE_PKG} 47821 2>&1 || true`,
+        );
+        return /\b(ready|waiting|active)\b/i.test(state) && !/\bunknown\b/i.test(state)
+          ? true
+          : null;
+      }, 10_000, 300);
+
+      // Trigger Android AlertPollerService -> posts "Step 2 failed; approve revised step? (Attempt 1/2)"!
+      await adbShell(`cmd jobscheduler run -f ${PHONE_PKG} 47821`);
+      const recPhoneNotif = await waitFor(async () => {
+        const dump = await adbShell("dumpsys notification --noredact");
+        return dump.includes("Step 2 failed; approve revised step?") ? dump : null;
+      }, 12_000);
+      assert.ok(recPhoneNotif.includes("Step 2 failed; approve revised step? (Attempt 1/2)"));
+
+      // Launch Wear OS WatchMainActivity -> fires approval_waiting haptic & displays recovery card!
+      await adb(["logcat", "-c"]);
+      await adbShell(`am start -n ${WATCH_PKG}/.WatchMainActivity`);
+      hybridWatchHapticLine = await waitFor(async () => {
+        const logs = await adb(["logcat", "-d", "-s", "AstraWatchHaptics:I"]);
+        return logs.split("\n").find((l) => l.includes("pattern=approval_waiting")) ?? null;
+      }, 10_000);
+      const watchRecUi = await waitFor(async () => {
+        const ui = await dumpUiXml();
+        return ui.includes("Step 2 failed — Revised step (1/2)") ? ui : null;
+      }, 10_000);
+      assert.ok(watchRecUi.includes("Step 2 failed — Revised step (1/2)"));
+      assert.ok(watchRecUi.includes('text="Approve"'));
+      const watchRecShot = join(screenshotsDir, "10-wear-hybrid-recovery.png");
+      await captureScreen(watchRecShot);
+      screenshots.wearHybridRecovery = watchRecShot;
+
+      // 10b. Stale session (> 5m) -> 401 fresh-biometric -> forged nonce rejected -> biometric /unlock -> Approve 200 OK!
+      realClock.now += FRESH_AUTH_MAX_AGE_MS + 5_000;
+      await adbShell(
+        `am broadcast -n ${PHONE_PKG}/.ApprovalActionReceiver -a ${PHONE_PKG}.APPROVAL_RESPOND --es proposal_id ${step2Prop.proposalId} --ez is_recovery true --ez allow true --ei notify_id 47893`,
+      );
+      await waitFor(async () => {
+        const xml = await adbShell(`cat /data/data/${PHONE_PKG}/shared_prefs/station.xml`);
+        return xml.includes('name="pending_step_up_nonce"') &&
+          xml.includes('name="pending_step_up_is_recovery" value="true"')
+          ? xml
+          : null;
+      }, 10_000);
+      assert.equal(
+        realInbox.getPendingRecoveryProposals().length,
+        1,
+        "Stale session must NOT settle recovery proposal",
+      );
+
+      // Forged external ACTION_BIOMETRIC_STEP_UP with wrong nonce MUST fail closed!
+      await adb(["logcat", "-c"]);
+      await adbShell(
+        `am start -n ${PHONE_PKG}/.MainActivity -a ${PHONE_PKG}.BIOMETRIC_STEP_UP --es proposal_id ${step2Prop.proposalId} --ez is_recovery true --ez allow true --es step_up_nonce forged-recovery-nonce`,
+      );
+      const forgedRecLog = await waitFor(async () => {
+        const logs = await adb(["logcat", "-d", "-s", "AstraApproval:W"]);
+        return (
+          logs.split("\n").find((l) => l.includes("Rejected unauthenticated ACTION_BIOMETRIC_STEP_UP intent")) ??
+          null
+        );
+      }, 10_000);
+      assert.ok(forgedRecLog, "Forged recovery step-up intent must be rejected fail-closed");
+
+      // Complete real biometric /unlock on Station -> persist fresh session -> Approve 200 OK settles in MissionInboxStore!
+      const bioUnlockRes = await httpsJson(realPort, "POST", "/unlock", {
+        token: realOwnerToken,
+        session: realOwnerSession,
+        body: { key: realOwnerUnlockKey },
+      });
+      assert.equal(bioUnlockRes.status, 200);
+      assert.equal(bioUnlockRes.json["authMethod"], "biometric");
+
+      await writeSharedPrefs(PHONE_PKG, "station.xml", {
+        address: realEmuAddr,
+        fingerprint: realFpHex,
+        alert_enabled: true,
+        alert_token: realOwnerToken,
+        session_token: String(bioUnlockRes.json["session"]),
+        fresh_auth_at: realClock.now,
+        allow_capture_for_debug: true,
+      });
+      await adbShell(`am start -n ${PHONE_PKG}/.MainActivity`);
+      await waitFor(async () => {
+        const state = await adbShell(
+          `cmd jobscheduler get-job-state ${PHONE_PKG} 47821 2>&1 || true`,
+        );
+        return /\b(ready|waiting|active)\b/i.test(state) && !/\bunknown\b/i.test(state)
+          ? true
+          : null;
+      }, 10_000, 300);
+      await adbShell(
+        `am broadcast -n ${PHONE_PKG}/.ApprovalActionReceiver -a ${PHONE_PKG}.APPROVAL_RESPOND --es proposal_id ${step2Prop.proposalId} --ez is_recovery true --ez allow true --ei notify_id 47893`,
+      );
+      await waitFor(
+        () => (realInbox.getPendingRecoveryProposals().length === 0 ? true : null),
+        10_000,
+      );
+      assert.equal(realInbox.findRecoveryProposal(step2Prop.proposalId)?.status, "approved");
+
+      // 10c. Attempt 2/2 succeeds, Attempt 3/2 strictly rejected fail-closed (max-recovery-attempts-exceeded)!
+      const step2Prop2 = await realInbox.proposeHybridRecovery({
+        proposalId: "rec_live_step2_attempt2",
+        missionId: "m-hybrid-live",
+        taskId: "mission:m-hybrid-live",
+        stepNumber: 2,
+        totalSteps: 4,
+        failedStepTitle: "Run integration tests",
+        failureReason: "Port 4175 also busy",
+        proposedStepTitle: "Retry integration tests with random port",
+        proposedToolName: "run_command",
+        proposedCommandPreview: "npm run test:int -- --port 0",
+        recoveryAttempt: 2,
+        maxAttempts: 2,
+      });
+      await realInbox.decideHybridRecovery(step2Prop2.proposalId, { allow: false, via: "desktop" });
+      try {
+        await realInbox.proposeHybridRecovery({
+          missionId: "m-hybrid-live",
+          stepNumber: 2,
+          totalSteps: 4,
+          failedStepTitle: "Run integration tests",
+          failureReason: "Still failing",
+          proposedStepTitle: "Attempt 3 should fail closed",
+          proposedToolName: "run_command",
+          proposedCommandPreview: "npm run test:int",
+          recoveryAttempt: 3,
+          maxAttempts: 2,
+        });
+      } catch (err) {
+        if (err instanceof HybridRecoveryLimitError && err.code === "max-recovery-attempts-exceeded") {
+          hybridAttempt3Rejected = true;
+        }
+      }
+      assert.equal(hybridAttempt3Rejected, true, "Attempt 3/2 MUST reject fail-closed");
+
+      // 10d. Sensitive / key / mission_resume recovery proposal -> 403 pc-only-approval even with fresh biometric!
+      const pcOnlyProp = await realInbox.proposeHybridRecovery({
+        proposalId: "rec_live_pconly_resume",
+        missionId: "m-hybrid-live",
+        taskId: "mission:m-hybrid-live",
+        stepNumber: 3,
+        totalSteps: 4,
+        failedStepTitle: "Unlock signing keyring",
+        failureReason: "Keyring session closed during mission_resume",
+        proposedStepTitle: "Run mission_resume with signing key check",
+        proposedToolName: "mission_resume",
+        proposedCommandPreview: "astra mission_resume m-hybrid-live",
+        recoveryAttempt: 1,
+        maxAttempts: 2,
+      });
+      assert.equal(pcOnlyProp.pcOnly, true);
+
+      const pcOnlyAct = await httpsJson(realPort, "POST", "/api/mission/inbox/act", {
+        token: realOwnerToken,
+        session: String(bioUnlockRes.json["session"]),
+        body: { action: "decide_recovery", proposalId: pcOnlyProp.proposalId, allow: true },
+      });
+      hybridPcOnlyStatus = pcOnlyAct.status;
+      assert.equal(pcOnlyAct.status, 403);
+      assert.equal(pcOnlyAct.json["error"], "pc-only-approval");
+
+      // Android AlertPollerService posts pcOnly notification omitting remote Approve & showing "Approve on PC only"
+      await adbShell(`cmd jobscheduler run -f ${PHONE_PKG} 47821`);
+      const phonePcOnlyDump = await waitFor(async () => {
+        const dump = await adbShell("dumpsys notification --noredact");
+        return dump.includes("Step 3 failed; approve revised step? (Attempt 1/2)") &&
+          dump.includes("Approve on PC only")
+          ? dump
+          : null;
+      }, 12_000);
+      assert.ok(phonePcOnlyDump.includes("Approve on PC only"));
+      // Verify the recovery notification record (id=47893) omits remote Approve action!
+      const recBlockIdx = phonePcOnlyDump.indexOf("Step 3 failed; approve revised step? (Attempt 1/2)");
+      const recBlock =
+        recBlockIdx >= 0
+          ? phonePcOnlyDump.slice(Math.max(0, recBlockIdx - 600), recBlockIdx + 1200)
+          : "";
+      assert.equal(
+        recBlock.includes("APPROVAL_RESPOND"),
+        false,
+        "PC-only hybrid recovery notification must omit remote Approve action",
+      );
+
+      // Even direct broadcast to ApprovalActionReceiver returns 403 pc-only-approval and never settles!
+      await adbShell(
+        `am broadcast -n ${PHONE_PKG}/.ApprovalActionReceiver -a ${PHONE_PKG}.APPROVAL_RESPOND --es proposal_id ${pcOnlyProp.proposalId} --ez is_recovery true --ez allow true --ei notify_id 47893`,
+      );
+      await sleep(1500);
+      assert.equal(
+        realInbox.findRecoveryProposal(pcOnlyProp.proposalId)?.status,
+        "pending",
+        "PC-only recovery proposal MUST remain pending after remote attempt",
+      );
+
+      // Wear OS shows "Step 3 failed — Revised step (1/2)" + "Approve on PC only" with Approve button HIDDEN!
+      await adbShell(`am start -n ${WATCH_PKG}/.WatchMainActivity`);
+      const watchPcOnlyRecUi = await waitFor(async () => {
+        const ui = await dumpUiXml();
+        return ui.includes("Step 3 failed — Revised step (1/2)") && ui.includes("Approve on PC only")
+          ? ui
+          : null;
+      }, 10_000);
+      assert.ok(watchPcOnlyRecUi.includes("Approve on PC only"));
+      assert.equal(
+        watchPcOnlyRecUi.includes('text="Approve"'),
+        false,
+        "Wear OS MUST hide Approve button for pcOnly hybrid recovery proposals",
+      );
+      const watchPcOnlyRecShot = join(screenshotsDir, "11-wear-hybrid-recovery-pconly.png");
+      await captureScreen(watchPcOnlyRecShot);
+      screenshots.wearHybridRecoveryPcOnly = watchPcOnlyRecShot;
+
+      // Household member received 0 mission-inbox SSE frames throughout the entire Phase 2 flow!
+      realStation.setMood("happy");
+      await waitFor(
+        () => (memberSseFrames.some((m) => m["type"] === "mood" && m["mood"] === "happy") ? true : null),
+        5_000,
+      );
+      assert.equal(
+        memberSseFrames.some((m) => m["type"] === "mission-inbox"),
+        false,
+        "Household member MUST receive 0 mission-inbox SSE frames",
+      );
+    } finally {
+      memberSseReq.destroy();
+      await realStation.stop();
+    }
+
     console.log(
       JSON.stringify(
         {
@@ -1672,6 +2149,15 @@ async function main(): Promise<void> {
             },
             r5PcOnlyApprovalBlocked: station.pcOnlyRejections,
             r5PrivateMeshFailClosedAndVerified: true,
+            p2HybridRecoveryLiveVerified: {
+              step2ApprovedAfterBiometricUnlock: true,
+              attempt3FailClosed: hybridAttempt3Rejected,
+              pcOnlyStatus: hybridPcOnlyStatus,
+              memberInboxStatus: hybridMemberInboxStatus,
+              memberActStatus: hybridMemberActStatus,
+              memberMissionInboxSseFrames: 0,
+              wearApprovalWaitingHaptic: hybridWatchHapticLine.trim(),
+            },
           },
           screenshots,
         },

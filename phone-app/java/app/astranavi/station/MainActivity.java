@@ -302,22 +302,33 @@ public final class MainActivity extends Activity {
         }
         if (ACTION_BIOMETRIC_STEP_UP.equals(action)) {
             String nonce = intent.getStringExtra(ApprovalActionReceiver.EXTRA_STEP_UP_NONCE);
+            boolean isRecovery =
+                    intent.getBooleanExtra(ApprovalActionReceiver.EXTRA_IS_RECOVERY, false);
+            String proposalId = intent.getStringExtra(ApprovalActionReceiver.EXTRA_PROPOSAL_ID);
             String approvalId = intent.getStringExtra(ApprovalActionReceiver.EXTRA_APPROVAL_ID);
+            String targetId =
+                    isRecovery
+                            ? (proposalId != null && !proposalId.trim().isEmpty()
+                                    ? proposalId.trim()
+                                    : approvalId)
+                            : approvalId;
             boolean hasAllow = intent.hasExtra(ApprovalActionReceiver.EXTRA_ALLOW);
             boolean allow = intent.getBooleanExtra(ApprovalActionReceiver.EXTRA_ALLOW, false);
             int notifyId = intent.getIntExtra(ApprovalActionReceiver.EXTRA_NOTIFY_ID, 0);
             intent.removeExtra(ApprovalActionReceiver.EXTRA_STEP_UP_NONCE);
             intent.removeExtra(ApprovalActionReceiver.EXTRA_APPROVAL_ID);
+            intent.removeExtra(ApprovalActionReceiver.EXTRA_PROPOSAL_ID);
+            intent.removeExtra(ApprovalActionReceiver.EXTRA_IS_RECOVERY);
             intent.removeExtra(ApprovalActionReceiver.EXTRA_ALLOW);
             intent.removeExtra(ApprovalActionReceiver.EXTRA_NOTIFY_ID);
-            if (!consumeValidStepUpNonce(nonce, approvalId, hasAllow, allow)) {
+            if (!consumeValidStepUpNonce(nonce, targetId, isRecovery, hasAllow, allow)) {
                 Log.w("AstraApproval", "Rejected unauthenticated ACTION_BIOMETRIC_STEP_UP intent");
                 return false;
             }
             NotificationManager nm = getSystemService(NotificationManager.class);
             if (nm != null) nm.cancel(ApprovalActionReceiver.STEP_UP_NOTIFY_ID);
             render();
-            runNativeBiometricStepUpForApproval(approvalId, allow, notifyId);
+            runNativeBiometricStepUpForApproval(targetId, isRecovery, allow, notifyId);
             return true;
         }
         return false;
@@ -329,10 +340,12 @@ public final class MainActivity extends Activity {
      * third-party apps cannot forge or replay ACTION_BIOMETRIC_STEP_UP on exported MainActivity.
      */
     private boolean consumeValidStepUpNonce(
-            String nonce, String approvalId, boolean hasAllow, boolean allow) {
+            String nonce, String targetId, boolean isRecovery, boolean hasAllow, boolean allow) {
         String storedNonce = prefs.getString(ApprovalActionReceiver.KEY_PENDING_STEP_UP_NONCE, null);
         String storedId =
                 prefs.getString(ApprovalActionReceiver.KEY_PENDING_STEP_UP_APPROVAL_ID, null);
+        boolean storedIsRecovery =
+                prefs.getBoolean(ApprovalActionReceiver.KEY_PENDING_STEP_UP_IS_RECOVERY, false);
         boolean hasStoredAllow = prefs.contains(ApprovalActionReceiver.KEY_PENDING_STEP_UP_ALLOW);
         boolean storedAllow =
                 prefs.getBoolean(ApprovalActionReceiver.KEY_PENDING_STEP_UP_ALLOW, false);
@@ -340,16 +353,21 @@ public final class MainActivity extends Activity {
         // Single-use: purge immediately on read to prevent replay or repeated guessing.
         ApprovalActionReceiver.clearPendingStepUp(prefs);
 
+        boolean validId =
+                targetId != null
+                        && (isRecovery
+                                ? ApprovalActionReceiver.PROPOSAL_ID.matcher(targetId).matches()
+                                : targetId.matches("^[A-Za-z0-9_-]{16,40}$"));
         if (nonce == null
                 || nonce.isEmpty()
                 || storedNonce == null
                 || storedNonce.isEmpty()
+                || isRecovery != storedIsRecovery
                 || !hasAllow
                 || !hasStoredAllow
                 || allow != storedAllow
-                || approvalId == null
-                || !approvalId.matches("^[A-Za-z0-9_-]{16,40}$")
-                || !approvalId.equals(storedId)
+                || !validId
+                || !targetId.equals(storedId)
                 || expiresAt <= System.currentTimeMillis()) {
             return false;
         }
@@ -2318,7 +2336,7 @@ public final class MainActivity extends Activity {
      * Never bypasses 403 { error: "pc-only-approval" }.
      */
     private void runNativeBiometricStepUpForApproval(
-            final String approvalId, final boolean allow, final int notifyId) {
+            final String targetId, final boolean isRecovery, final boolean allow, final int notifyId) {
         String sealed = prefs.getString(KEY_SEALED, null);
         String start = prefs.getString(KEY_SEAL_START, null);
         final String at = prefs.getString(KEY_ADDRESS, null);
@@ -2355,7 +2373,7 @@ public final class MainActivity extends Activity {
                         }
                         prefs.edit().putLong(KEY_FRESH_AUTH_AT, System.currentTimeMillis()).apply();
                         retryApprovalAfterUnlockAsync(
-                                at, fp, bearer, unlockKey, approvalId, allow, notifyId);
+                                at, fp, bearer, unlockKey, targetId, isRecovery, allow, notifyId);
                     },
                     () -> {
                         // Cancelled: leave user on Station screen to sign in manually.
@@ -2372,7 +2390,8 @@ public final class MainActivity extends Activity {
             final String fp,
             final String bearer,
             final String unlockKey,
-            final String approvalId,
+            final String targetId,
+            final boolean isRecovery,
             final boolean allow,
             final int notifyId) {
         Thread t =
@@ -2416,19 +2435,25 @@ public final class MainActivity extends Activity {
                                 unlockConn.disconnect();
                                 unlockConn = null;
 
-                                approveConn = PinnedTls.openPinned(at, fp, "/approve");
+                                String endpoint = isRecovery ? "/api/mission/inbox/act" : "/approve";
+                                approveConn = PinnedTls.openPinned(at, fp, endpoint);
                                 approveConn.setRequestMethod("POST");
                                 approveConn.setDoOutput(true);
                                 approveConn.setRequestProperty("Authorization", "Bearer " + bearer);
                                 approveConn.setRequestProperty("X-Session", freshSession);
                                 approveConn.setRequestProperty("Content-Type", "application/json");
                                 approveConn.setRequestProperty("Accept", "application/json");
+                                JSONObject approveJson =
+                                        isRecovery
+                                                ? new JSONObject()
+                                                        .put("action", "decide_recovery")
+                                                        .put("proposalId", targetId)
+                                                        .put("allow", allow)
+                                                : new JSONObject()
+                                                        .put("id", targetId)
+                                                        .put("allow", allow);
                                 byte[] approvePayload =
-                                        new JSONObject()
-                                                .put("id", approvalId)
-                                                .put("allow", allow)
-                                                .toString()
-                                                .getBytes(StandardCharsets.UTF_8);
+                                        approveJson.toString().getBytes(StandardCharsets.UTF_8);
                                 approveConn.setFixedLengthStreamingMode(approvePayload.length);
                                 try (OutputStream out = approveConn.getOutputStream()) {
                                     out.write(approvePayload);
@@ -2438,8 +2463,16 @@ public final class MainActivity extends Activity {
                                     NotificationManager nm =
                                             getSystemService(NotificationManager.class);
                                     if (nm != null && notifyId != 0) nm.cancel(notifyId);
-                                    CompanionStateStore.noteApprovalAnswered(
-                                            MainActivity.this, approvalId);
+                                    if (isRecovery) {
+                                        if (nm != null) {
+                                            nm.cancel(AlertPollerService.RECOVERY_NOTIFY_ID);
+                                        }
+                                        CompanionStateStore.noteRecoveryAnswered(
+                                                MainActivity.this, targetId);
+                                    } else {
+                                        CompanionStateStore.noteApprovalAnswered(
+                                                MainActivity.this, targetId);
+                                    }
                                     AstraStatusWidgetProvider.refreshAll(MainActivity.this);
                                     VoiceWidgetProvider.refreshAll(MainActivity.this);
                                     AlertPollerService.pollNow(MainActivity.this);
@@ -2454,8 +2487,13 @@ public final class MainActivity extends Activity {
                                                 errJson.optString(
                                                         "reason",
                                                         getString(R.string.approval_pc_only_body));
-                                        CompanionStateStore.markApprovalPcOnly(
-                                                MainActivity.this, approvalId);
+                                        if (isRecovery) {
+                                            CompanionStateStore.markRecoveryPcOnly(
+                                                    MainActivity.this, targetId);
+                                        } else {
+                                            CompanionStateStore.markApprovalPcOnly(
+                                                    MainActivity.this, targetId);
+                                        }
                                         AstraStatusWidgetProvider.refreshAll(MainActivity.this);
                                         root.post(() -> showPcOnlyApprovalDialog(reason));
                                     }

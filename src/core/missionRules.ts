@@ -1,5 +1,6 @@
 import { connectionProblem, type Fleet, type Machine } from "./fleet.ts";
 import {
+  stepKindOf,
   unseenInCommand,
   type MissionStep,
   type StepResult,
@@ -103,6 +104,17 @@ export function noteStepRan(
  */
 export function stepFingerprint(step: MissionStep, machines: readonly Machine[]): string {
   const machine = step.where === "here" ? null : machines.find((entry) => entry.id === step.where);
+  const kind = stepKindOf(step);
+  if (kind !== "shell") {
+    return JSON.stringify([
+      step.command,
+      step.where,
+      step.whereName,
+      machine ? [machine.id, machine.name, machine.host, machine.port, machine.user] : null,
+      kind,
+      step.toolCall ?? null,
+    ]);
+  }
   return JSON.stringify([
     step.command,
     step.where,

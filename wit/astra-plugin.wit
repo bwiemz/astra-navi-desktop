@@ -1,20 +1,33 @@
-/// Astra Navi Desktop — Cross-Platform WebAssembly Plugin Contract (WASI 0.3 / Component Model).
+/// Astra Navi Desktop — Cross-Platform WebAssembly Plugin Contract (WASI 0.2 + WASI 0.3 / Component Model).
 ///
 /// Plugins declaring `"runtime": "wasm"` in `manifest.json` execute inside a fail-closed
-/// Wasmtime 46+ (WASI 0.3) sandbox across Linux, Windows, and macOS. Capabilities granted
-/// to the component strictly mirror the plugin's Ed25519-signed manifest and user approval:
+/// Wasmtime 46+ sandbox supporting BOTH stable WASI 0.2 (`"wasiTarget": "wasi-0.2"`,
+/// `-S p3=n -W component-model=y -W component-model-async=n`) and WASI 0.3
+/// (`"wasiTarget": "wasi-0.3"`, `-S p3=y -W component-model=y -W component-model-async=y`)
+/// across Linux, Windows, and macOS.
 ///
-/// - Zero permissions => no filesystem preopens, no host networking, zero env inheritance,
-///   strict fuel, linear memory, wall-clock timeout, and output byte caps.
-/// - `read_workspace` => materialized read-only, ExclusionPolicy-filtered shadow preopen
-///   mounted at `/workspace` (real host workspace is never writable).
-/// - `write_workspace` => canonicalized, ExclusionPolicy- and private-dir-checked preopen
+/// Capabilities granted to the component strictly mirror the plugin's Ed25519-signed manifest
+/// and user approval (CLM-82 zero ambient authority):
+///
+/// - Zero permissions => zero `--dir` preopens, no host networking, zero env inheritance
+///   (`inherit-env=n`, `inherit-network=n`, `allow-ip-name-lookup=n`, `tcp=n`, `udp=n`,
+///   `http=n`, `tls=n`, `nn=n`, `config=n`, `keyvalue=n`), strict fuel, R-2 governor-clamped
+///   linear memory (`max-memory-size`), wall-clock timeout, and output byte caps.
+/// - `read_workspace` => zero-copy host-mediated read-only VFS (`host-vfs` / `host_vfs_read`,
+///   `host_vfs_list`, `host_vfs_stat`) with ZERO `--dir` preopens, per-component `lstat` /
+///   `O_NOFOLLOW` symlink/junction rejection, `ExclusionPolicy` + `.env`/key + `.git` refusal,
+///   and read-only by construction (no write/create/unlink hostcalls exist).
+/// - `write_workspace` => canonicalized, `ExclusionPolicy`- and `privateDirs`-checked preopen
 ///   mounted at `/workspace`.
-/// - `connect_mcp` / `read_web` => raw WASI sockets and WASI HTTP remain disabled
-///   (`inherit-network=n`, `tcp=n`, `udp=n`, `http=n`, `allow-ip-name-lookup=n`);
-///   approved HTTP calls are mediated strictly through `host-http` (or the equivalent
-///   `astra-wasm-v1` NDJSON stdio framing when invoked via `wasmtime run`) with SSRF,
-///   private-IP, reserved-loopback-port, offline, and secret-binding enforcement.
+/// - `embed` => local-only `LocalEmbedder` hostcall (`host-embed` / `host_embed`), never
+///   triggering model downloads, with batch and per-text caps.
+/// - `kv` => sealed per-plugin KV store (`host-kv` / `host_kv_get|set|delete|list`) persisted
+///   strictly through `EncryptedStore` (`SealedDocument`) with zero plaintext on disk.
+/// - `connect_mcp` / `read_web` => raw WASI sockets and WASI HTTP remain disabled; approved
+///   HTTP (`host-http` / `host_http`) and bounded WebSocket (`host-ws` / `host_ws_*`) calls are
+///   mediated through Astra's host broker enforcing `judgeResolvedPluginDestination` (SSRF,
+///   private-IP, IPv4-mapped IPv6, link-local/metadata, reserved-loopback-port, offline hold,
+///   DNS-pinned sockets, secret binding, and secret scrubbing).
 
 package astra:plugin@0.3.0;
 
@@ -29,14 +42,22 @@ interface types {
     register-tool,
     register-theme,
     connect-mcp,
+    embed,
+    kv,
   }
 
   /// Read-only summary of capabilities granted to this invocation.
   record capability-summary {
     fs-read: bool,
     fs-write: bool,
+    vfs-read: bool,
     network: bool,
     public-web: bool,
+    embed: bool,
+    kv: bool,
+    ws: bool,
+    wasi-target: string,
+    memory-cap-bytes: u64,
     allowed-destinations: list<string>,
     workspace-guest-path: option<string>,
   }
@@ -87,25 +108,178 @@ interface types {
     network(string),
     too-large(string),
   }
+
+  record vfs-read-request {
+    path: string,
+    offset: option<u64>,
+    max-bytes: option<u32>,
+  }
+
+  record vfs-read-response {
+    bytes: list<u8>,
+    size: u64,
+    truncated: bool,
+  }
+
+  record vfs-dir-entry {
+    name: string,
+    is-dir: bool,
+    size: option<u64>,
+  }
+
+  record vfs-list-response {
+    entries: list<vfs-dir-entry>,
+    truncated: bool,
+  }
+
+  record vfs-stat-response {
+    exists: bool,
+    is-dir: bool,
+    size: u64,
+    mtime-ms: u64,
+    read-only: bool,
+  }
+
+  variant vfs-error {
+    denied(string),
+    not-found(string),
+    too-large(string),
+    io(string),
+  }
+
+  record embed-request {
+    texts: list<string>,
+    /// `"query"` or `"passage"`.
+    kind: string,
+  }
+
+  record embed-response {
+    dimensions: u32,
+    vectors: list<list<f32>>,
+  }
+
+  variant embed-error {
+    denied(string),
+    unavailable(string),
+    invalid-input(string),
+  }
+
+  record kv-list-response {
+    keys: list<string>,
+    total-keys: u32,
+    total-bytes: u64,
+    truncated: bool,
+  }
+
+  variant kv-error {
+    denied(string),
+    unavailable(string),
+    invalid-key(string),
+    quota-exceeded(string),
+  }
+
+  record ws-exchange-request {
+    url: string,
+    headers: list<http-header>,
+    protocols: list<string>,
+    send-messages: list<string>,
+    expect-replies: option<u32>,
+    timeout-ms: option<u32>,
+  }
+
+  record ws-exchange-response {
+    protocol-selected: option<string>,
+    messages: list<string>,
+    closed-cleanly: bool,
+  }
+
+  variant ws-error {
+    denied(string),
+    offline(string),
+    timeout(string),
+    network(string),
+    too-large(string),
+    concurrency-limit(string),
+  }
 }
 
-/// Host-mediated, allowlisted, SSRF-checked HTTP capability.
-/// Raw WASI sockets and unrestricted WASI HTTP are never granted to plugins.
+/// Host-mediated, allowlisted, SSRF-checked HTTP capability (WASI 0.2 synchronous form).
+interface host-http-sync {
+  use types.{http-request, http-response, http-error};
+
+  send: func(req: http-request) -> result<http-response, http-error>;
+}
+
+/// Host-mediated, allowlisted, SSRF-checked HTTP capability (WASI 0.3 async form).
 interface host-http {
   use types.{http-request, http-response, http-error};
 
   send: async func(req: http-request) -> result<http-response, http-error>;
 }
 
-/// Entry interface implemented by an Astra WebAssembly plugin component.
+/// Host-mediated, zero-copy read-only VFS (zero WASI `--dir` preopens, read-only by construction).
+interface host-vfs {
+  use types.{vfs-read-request, vfs-read-response, vfs-list-response, vfs-stat-response, vfs-error};
+
+  read-file: func(req: vfs-read-request) -> result<vfs-read-response, vfs-error>;
+  list-dir: func(path: string, limit: option<u32>) -> result<vfs-list-response, vfs-error>;
+  stat-path: func(path: string) -> result<vfs-stat-response, vfs-error>;
+}
+
+/// Host-mediated strictly local `LocalEmbedder` capability (never triggers model downloads).
+interface host-embed {
+  use types.{embed-request, embed-response, embed-error};
+
+  embed-texts: func(req: embed-request) -> result<embed-response, embed-error>;
+}
+
+/// Sealed per-plugin KV store backed by `EncryptedStore` (`SealedDocument`, zero plaintext on disk).
+interface host-kv {
+  use types.{kv-list-response, kv-error};
+
+  get: func(key: string) -> result<option<string>, kv-error>;
+  set: func(key: string, value: string) -> result<_, kv-error>;
+  delete: func(key: string) -> result<bool, kv-error>;
+  list-keys: func(prefix: option<string>, limit: option<u32>) -> result<kv-list-response, kv-error>;
+}
+
+/// Host-mediated, DNS-pinned, allowlisted WebSocket capability (max 1 concurrent socket).
+interface host-ws {
+  use types.{ws-exchange-request, ws-exchange-response, ws-error};
+
+  exchange: func(req: ws-exchange-request) -> result<ws-exchange-response, ws-error>;
+}
+
+/// Synchronous entry interface implemented by a WASI 0.2 (`wasm32-wasip2`) plugin component.
+interface handler-sync {
+  use types.{invoke-request, invoke-response};
+
+  invoke: func(req: invoke-request) -> invoke-response;
+}
+
+/// Asynchronous entry interface implemented by a WASI 0.3 plugin component.
 interface handler {
   use types.{invoke-request, invoke-response};
 
   invoke: async func(req: invoke-request) -> invoke-response;
 }
 
-/// Canonical WASI 0.3 world for Astra Navi WebAssembly plugins.
+/// Stable WASI 0.2 (`wasm32-wasip2`) world for Astra Navi WebAssembly plugins.
+world astra-plugin-wasi02 {
+  import host-http-sync;
+  import host-vfs;
+  import host-embed;
+  import host-kv;
+  import host-ws;
+  export handler-sync;
+}
+
+/// Canonical WASI 0.3 async world for Astra Navi WebAssembly plugins.
 world astra-plugin {
   import host-http;
+  import host-vfs;
+  import host-embed;
+  import host-kv;
+  import host-ws;
   export handler;
 }

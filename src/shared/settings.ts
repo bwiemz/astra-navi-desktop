@@ -34,6 +34,17 @@ import type {
   MicHotplugState,
 } from "./nativeVoiceIpc.ts";
 import type { TailscaleMeshWizardApi } from "./tailscaleMesh.ts";
+import type { McpDirectoryApi } from "./mcpDirectoryIpc.ts";
+import type {
+  AddCommunityPublisherKeyRequest,
+  CommunityKeyringSummaryView,
+  CommunityPublisherKeyView,
+  DevUnsignedWasmPinView,
+  PinDevUnsignedWasmRequest,
+  RemoveCommunityPublisherKeyRequest,
+  RevokeCommunityPublisherKeyRequest,
+  UnpinDevUnsignedWasmRequest,
+} from "./wasmCommunityIpc.ts";
 import type {
   LiveSubtitlesConfig,
   LiveSubtitlesStatus,
@@ -1175,6 +1186,19 @@ export interface SettingsBridge {
   getExpressiveTtsStatus?(): Promise<ExpressiveGpuTtsStatus | null>;
   /** Track 5 `R-5`: Guided Tailscale / WireGuard Private Mesh Wizard IPC bridge. */
   tailscaleMesh?: TailscaleMeshWizardApi;
+  /** Phase 2 Track 5 (`T-4b`): Curated 1-Click MCP Directory, Auto-Pinner & OWASP MCP03 Diff Gate. */
+  mcpDirectory?: McpDirectoryApi;
+  /** Phase 2 Track 4 (`T-6b`): PC-only sealed WASM-only community publisher keyring & dev `.wasm` pins. */
+  communityPublisherKeys?: {
+    listKeys(options?: { activeOnly?: boolean }): Promise<CommunityPublisherKeyView[]>;
+    summary(): Promise<CommunityKeyringSummaryView>;
+    addKey(input: AddCommunityPublisherKeyRequest): Promise<CommunityPublisherKeyView>;
+    revokeKey(input: RevokeCommunityPublisherKeyRequest): Promise<CommunityPublisherKeyView>;
+    removeKey(input: RemoveCommunityPublisherKeyRequest): Promise<{ removed: boolean }>;
+    listDevPins(): Promise<DevUnsignedWasmPinView[]>;
+    pinDevWasm(input: PinDevUnsignedWasmRequest): Promise<DevUnsignedWasmPinView>;
+    unpinDevWasm(input: UnpinDevUnsignedWasmRequest): Promise<{ unpinned: boolean }>;
+  };
 }
 
 export type PosturePresetId = "companion" | "desktop-helper" | "full-ship-ai";

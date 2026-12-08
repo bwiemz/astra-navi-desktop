@@ -19,6 +19,8 @@ import type { TLSSocket } from "node:tls";
 import type { Mood } from "../shared/ipc.ts";
 import {
   emptyMissionInboxSnapshot,
+  type HybridRecoveryProposal,
+  type HybridRecoverySummary,
   type MissionInboxActRequest,
   type MissionInboxActResult,
   type MissionInboxSnapshot,
@@ -71,6 +73,10 @@ import {
 import type { HouseholdIsolationManager, HouseholdRole } from "./household.ts";
 import { detectMemoryPoisoning } from "./memory.ts";
 import type { ApprovalCard } from "./missionApproval.ts";
+import {
+  isPcOnlyRecoveryProposal as isPcOnlyRecoveryProposalContent,
+  toHybridRecoverySummary,
+} from "./missionInbox.ts";
 import {
   MoodStateChannel,
   moodExpressionLabel,
@@ -1209,6 +1215,7 @@ export class Station {
   private unsubMissionInbox: (() => void) | null = null;
   private unsubHandoff: (() => void) | null = null;
   private readonly knownPcOnlyApprovalIds = new Set<string>();
+  private readonly knownPcOnlyRecoveryIds = new Set<string>();
   private readonly fallbackOfflineTurns: OfflinePhoneTurnRecord[] = [];
   private readonly fallbackOfflineTurnIds = new Set<string>();
   private readonly pttWaiters: {
@@ -1429,7 +1436,10 @@ export class Station {
   }
 
   /** Structured state snapshot served on `/api/companion/state` and `/api/mood/stream`. */
-  companionState(includePrivate: boolean): {
+  companionState(
+    includePrivate: boolean,
+    isOwner = includePrivate,
+  ): {
     mood: Mood;
     expression: string;
     posture: CompanionPostureName;
@@ -1445,6 +1455,9 @@ export class Station {
     } | null;
     pendingApprovalsCount: number;
     pendingApprovals: (StationApprovalCard & { pcOnly: boolean })[];
+    pendingRecoveryCount: number;
+    pendingRecoverySummary: HybridRecoverySummary | null;
+    recoveryProposals: HybridRecoveryProposal[];
     dndActive: boolean;
     dndReasons: DndReason[];
     gameActive: boolean;
@@ -1467,6 +1480,7 @@ export class Station {
     const dnd = this.companionSensesInstance.dndState();
     const pres = this.companionSensesInstance.presenceSnapshot();
     const cards = (this.deps.approvals?.cards() ?? []).map(annotateApprovalCard);
+    const pendingRecoveries = isOwner ? this.pendingRecoveryProposals() : [];
     const pinned = this.deps.pinnedMission?.current() ?? null;
     const activeMission = pinned
       ? {
@@ -1488,6 +1502,10 @@ export class Station {
       activeMission,
       pendingApprovalsCount: cards.length,
       pendingApprovals: includePrivate ? cards : [],
+      pendingRecoveryCount: isOwner ? pendingRecoveries.length : 0,
+      pendingRecoverySummary:
+        isOwner && pendingRecoveries[0] ? toHybridRecoverySummary(pendingRecoveries[0]) : null,
+      recoveryProposals: includePrivate ? pendingRecoveries : [],
       dndActive: dnd.dndActive,
       dndReasons: dnd.reasons,
       gameActive: dnd.gameActive,
@@ -1686,6 +1704,7 @@ export class Station {
     this.pendingCameraRequests.clear();
     this.commandNonces.clear();
     this.knownPcOnlyApprovalIds.clear();
+    this.knownPcOnlyRecoveryIds.clear();
     for (const waiter of this.cameraWaiters.values()) {
       clearTimeout(waiter.timer);
       waiter.cleanup?.();
@@ -1817,7 +1836,7 @@ export class Station {
 
   /** Broadcasts the live unified Mission Inbox snapshot to connected owner devices. */
   pushMissionInbox(inbox: MissionInboxSnapshot): void {
-    this.broadcast({ type: "mission-inbox", inbox });
+    this.broadcast({ type: "mission-inbox", inbox: this.annotateInboxSnapshot(inbox) });
   }
 
   /** Pushes a triggered standing-order alert to connected signed-in devices. */
@@ -1877,6 +1896,22 @@ export class Station {
     );
   }
 
+  private redactPinnedMissionForRole(
+    mission: PinnedMissionView | null,
+    isOwner: boolean,
+  ): PinnedMissionView | null {
+    if (!mission || isOwner) return mission;
+    return {
+      ...mission,
+      steps: mission.steps.map((step) => {
+        if (!("pendingRecovery" in step) || step.pendingRecovery === undefined) return step;
+        const safeStep = { ...step };
+        delete safeStep.pendingRecovery;
+        return safeStep;
+      }),
+    };
+  }
+
   private deliverToStreams(event: StationEvent): void {
     const moodAllowed = this.isMoodStreamEvent(event);
     for (const stream of [...this.streams]) {
@@ -1901,6 +1936,13 @@ export class Station {
           event.type === "handoff-ready" ||
           event.type === "thread-mirror"
         ) {
+          continue;
+        }
+        if (event.type === "pinned-mission") {
+          this.write(stream, {
+            type: "pinned-mission",
+            mission: this.redactPinnedMissionForRole(event.mission, false),
+          });
           continue;
         }
         if (event.type === "phone-notification") {
@@ -2064,9 +2106,10 @@ export class Station {
     }
     if (route === "GET /api/companion/state") {
       const device = this.authenticate(request, address);
+      const isOwner = this.isOwnerDevice(device);
       const hasSession = this.account.alive(device.id, sessionIn(request));
-      const includePrivate = hasSession && this.isOwnerDevice(device);
-      return sendJson(response, 200, this.companionState(includePrivate));
+      const includePrivate = hasSession && isOwner;
+      return sendJson(response, 200, this.companionState(includePrivate, isOwner));
     }
     if (route === "GET /api/mood/stream") {
       const device = this.authenticate(request, address);
@@ -2191,7 +2234,11 @@ export class Station {
     if (route === "GET /mission") {
       const device = this.authenticate(request, address);
       this.requireSession(request, device, false);
-      return sendJson(response, 200, { mission: this.deps.pinnedMission?.current() ?? null });
+      const mission = this.redactPinnedMissionForRole(
+        this.deps.pinnedMission?.current() ?? null,
+        this.isOwnerDevice(device),
+      );
+      return sendJson(response, 200, { mission });
     }
     if (route === "POST /mission/steer") {
       const device = this.authenticate(request, address);
@@ -2290,6 +2337,81 @@ export class Station {
     return offered.find((entry) => entry.id === id);
   }
 
+  private rememberPcOnlyRecoveryId(id: string | undefined): void {
+    const clean = id?.trim();
+    if (!clean) return;
+    if (this.knownPcOnlyRecoveryIds.size >= 500) {
+      const oldest = this.knownPcOnlyRecoveryIds.values().next().value;
+      if (oldest) this.knownPcOnlyRecoveryIds.delete(oldest);
+    }
+    this.knownPcOnlyRecoveryIds.add(clean);
+  }
+
+  private isPcOnlyRecoveryProposal(
+    proposal: Partial<HybridRecoveryProposal> | null | undefined,
+  ): boolean {
+    if (!proposal) return false;
+    if (proposal.pcOnly === true || proposal.sensitive === true) return true;
+    if (proposal.proposalId && this.knownPcOnlyRecoveryIds.has(proposal.proposalId)) return true;
+    if (proposal.approvalId) {
+      if (
+        this.knownPcOnlyApprovalIds.has(proposal.approvalId) ||
+        isPcOnlyApprovalCard(this.findApprovalCardById(proposal.approvalId))
+      ) {
+        return true;
+      }
+    }
+    return isPcOnlyRecoveryProposalContent(proposal);
+  }
+
+  private annotateRecoveryProposal(proposal: HybridRecoveryProposal): HybridRecoveryProposal {
+    const pcOnly = this.isPcOnlyRecoveryProposal(proposal);
+    if (pcOnly) {
+      this.rememberPcOnlyRecoveryId(proposal.proposalId);
+      if (proposal.approvalId) {
+        if (this.knownPcOnlyApprovalIds.size >= 500) {
+          const oldest = this.knownPcOnlyApprovalIds.values().next().value;
+          if (oldest) this.knownPcOnlyApprovalIds.delete(oldest);
+        }
+        this.knownPcOnlyApprovalIds.add(proposal.approvalId);
+      }
+    }
+    return {
+      ...proposal,
+      pcOnly,
+    };
+  }
+
+  private annotateInboxSnapshot(inbox: MissionInboxSnapshot): MissionInboxSnapshot {
+    const rawList = Array.isArray(inbox.recoveryProposals) ? inbox.recoveryProposals : [];
+    const annotated = rawList.map((proposal) => this.annotateRecoveryProposal(proposal));
+    return {
+      ...inbox,
+      recoveryProposals: annotated,
+    };
+  }
+
+  private pendingRecoveryProposals(): HybridRecoveryProposal[] {
+    const snap = this.deps.missionInbox?.snapshot();
+    if (!snap || !Array.isArray(snap.recoveryProposals)) return [];
+    return snap.recoveryProposals
+      .filter((proposal) => proposal.status === "pending")
+      .map((proposal) => this.annotateRecoveryProposal(proposal));
+  }
+
+  private findPendingRecoveryProposal(id: string): HybridRecoveryProposal | undefined {
+    const needle = id.trim();
+    if (!needle) return undefined;
+    const stripped = needle.startsWith("approval:") ? needle.slice("approval:".length) : needle;
+    return this.pendingRecoveryProposals().find(
+      (proposal) =>
+        proposal.proposalId === needle ||
+        proposal.proposalId === stripped ||
+        proposal.approvalId === needle ||
+        proposal.approvalId === stripped,
+    );
+  }
+
   private isOwnerDevice(device: StoredDevice): boolean {
     const household = this.deps.household;
     if (!household?.enabled) {
@@ -2349,7 +2471,9 @@ export class Station {
   ): Promise<void> {
     this.requireOwnerRole(device);
     const body = await readJson(request);
-    const id = String(field(body, "id") ?? field(body, "approvalId") ?? "").trim();
+    const id = String(
+      field(body, "id") ?? field(body, "approvalId") ?? field(body, "proposalId") ?? "",
+    ).trim();
     const rawAllow = field(body, "allow");
     const rawDecision = field(body, "decision");
     const allow =
@@ -2360,17 +2484,46 @@ export class Station {
           : rawDecision === "deny"
             ? false
             : null;
-    if (!/^[A-Za-z0-9_-]{16,40}$/.test(id) || allow === null) {
+    const matchingRecovery = this.findPendingRecoveryProposal(id);
+    const validApprovalId = /^[A-Za-z0-9_-]{16,40}$/.test(id);
+    const validRecoveryId =
+      /^[A-Za-z0-9_:-]{6,80}$/.test(id) &&
+      (matchingRecovery !== undefined || this.knownPcOnlyRecoveryIds.has(id));
+    if ((!validApprovalId && !validRecoveryId) || allow === null) {
       throw new Refusal(400, "That is not an answer to a question.");
     }
     const matchingCard = this.findApprovalCardById(id);
-    if (this.knownPcOnlyApprovalIds.has(id) || isPcOnlyApprovalCard(matchingCard)) {
+    if (
+      this.knownPcOnlyApprovalIds.has(id) ||
+      this.knownPcOnlyRecoveryIds.has(id) ||
+      isPcOnlyApprovalCard(matchingCard) ||
+      this.isPcOnlyRecoveryProposal(matchingRecovery)
+    ) {
       throw new Refusal(403, "pc-only-approval", null, {
         ok: false,
         reason: PC_ONLY_APPROVAL_REASON,
       });
     }
     this.requireFreshAuth(request, device);
+    if (matchingRecovery && this.deps.missionInbox) {
+      const result = await this.deps.missionInbox.act(
+        { action: "decide_recovery", proposalId: matchingRecovery.proposalId, allow },
+        publicView(device),
+      );
+      if (!this.unsubMissionInbox) {
+        this.pushMissionInbox(result.snapshot);
+      }
+      if (!result.ok) {
+        throw new Refusal(409, result.message);
+      }
+      sendJson(response, 200, {
+        ok: true,
+        id: matchingRecovery.proposalId,
+        proposalId: matchingRecovery.proposalId,
+        allow,
+      });
+      return;
+    }
     // No "approval token" is asked for or read. One was once checked here, but only when a
     // client chose to send it, against a secret no phone was ever given: it gated nothing.
     // What gates an answer is above: paired device token, owner role, PC-only guard, and <= 5m fresh auth.
@@ -2387,9 +2540,10 @@ export class Station {
     if (taskId && taskId.length > 120) {
       throw new Refusal(400, "That taskId is too long.");
     }
-    const inbox =
+    const rawInbox =
       this.deps.missionInbox?.snapshot() ??
       emptyMissionInboxSnapshot(new Date(this.now()).toISOString());
+    const inbox = this.annotateInboxSnapshot(rawInbox);
     const whereWereWe = this.deps.missionInbox?.whereWereWe(taskId) ?? {
       taskId: null,
       objective: null,
@@ -2414,15 +2568,17 @@ export class Station {
       actionRaw !== "where_were_we" &&
       actionRaw !== "stop" &&
       actionRaw !== "undo" &&
-      actionRaw !== "decide"
+      actionRaw !== "decide" &&
+      actionRaw !== "decide_recovery"
     ) {
       throw new Refusal(
         400,
-        'Mission Inbox action must be "where_were_we", "stop", "undo", or "decide".',
+        'Mission Inbox action must be "where_were_we", "stop", "undo", "decide", or "decide_recovery".',
       );
     }
     const rawTaskId = field(body, "taskId");
     const rawDecisionId = field(body, "decisionId");
+    const rawProposalId = field(body, "proposalId");
     const rawAllow = field(body, "allow");
     const rawOption = field(body, "option");
     if (rawTaskId !== undefined && (typeof rawTaskId !== "string" || rawTaskId.length > 120)) {
@@ -2433,6 +2589,14 @@ export class Station {
       (typeof rawDecisionId !== "string" || rawDecisionId.length > 120)
     ) {
       throw new Refusal(400, "Invalid decisionId.");
+    }
+    if (
+      rawProposalId !== undefined &&
+      (typeof rawProposalId !== "string" ||
+        rawProposalId.trim().length === 0 ||
+        rawProposalId.length > 120)
+    ) {
+      throw new Refusal(400, "Invalid proposalId.");
     }
     if (rawAllow !== undefined && typeof rawAllow !== "boolean") {
       throw new Refusal(400, "allow must be a boolean.");
@@ -2447,23 +2611,90 @@ export class Station {
       ...(typeof rawDecisionId === "string" && rawDecisionId.trim()
         ? { decisionId: rawDecisionId.trim() }
         : {}),
+      ...(typeof rawProposalId === "string" && rawProposalId.trim()
+        ? { proposalId: rawProposalId.trim() }
+        : {}),
       ...(typeof rawAllow === "boolean" ? { allow: rawAllow } : {}),
       ...(typeof rawOption === "string" && rawOption.trim() ? { option: rawOption.trim() } : {}),
     };
 
+    if (actionRaw === "decide_recovery") {
+      const targetProposalId = reqPayload.proposalId ?? reqPayload.decisionId ?? "";
+      if (!targetProposalId || typeof reqPayload.allow !== "boolean") {
+        throw new Refusal(400, "decide_recovery requires a proposalId and boolean allow.");
+      }
+      reqPayload.proposalId = targetProposalId;
+
+      const snap = this.annotateInboxSnapshot(this.deps.missionInbox.snapshot());
+      const strippedId = targetProposalId.startsWith("approval:")
+        ? targetProposalId.slice("approval:".length)
+        : targetProposalId;
+      const proposal = (snap.recoveryProposals ?? []).find(
+        (entry) =>
+          entry.proposalId === targetProposalId ||
+          entry.proposalId === strippedId ||
+          entry.approvalId === targetProposalId ||
+          entry.approvalId === strippedId,
+      );
+      const linkedItem = snap.items.find(
+        (entry) =>
+          entry.nextDecision?.proposalId === targetProposalId ||
+          entry.nextDecision?.id === targetProposalId ||
+          entry.nextDecision?.approvalId === targetProposalId ||
+          (proposal && entry.taskId === proposal.taskId),
+      );
+      const linkedDecision =
+        linkedItem?.nextDecision && !linkedItem.nextDecision.resolvedAt
+          ? linkedItem.nextDecision
+          : undefined;
+      const linkedApprovalId = proposal?.approvalId ?? linkedDecision?.approvalId;
+      const isPcOnly =
+        this.knownPcOnlyRecoveryIds.has(targetProposalId) ||
+        this.knownPcOnlyRecoveryIds.has(strippedId) ||
+        this.knownPcOnlyApprovalIds.has(targetProposalId) ||
+        this.knownPcOnlyApprovalIds.has(strippedId) ||
+        isPcOnlyApprovalCard(this.findApprovalCardById(targetProposalId)) ||
+        isPcOnlyApprovalCard(this.findApprovalCardById(strippedId)) ||
+        this.isPcOnlyRecoveryProposal(proposal) ||
+        (linkedApprovalId !== undefined &&
+          (this.knownPcOnlyApprovalIds.has(linkedApprovalId) ||
+            isPcOnlyApprovalCard(this.findApprovalCardById(linkedApprovalId)))) ||
+        linkedDecision?.pcOnly === true ||
+        linkedDecision?.sensitive === true;
+      if (isPcOnly) {
+        throw new Refusal(403, "pc-only-approval", null, {
+          ok: false,
+          reason: PC_ONLY_APPROVAL_REASON,
+        });
+      }
+    }
+
     if (actionRaw === "decide") {
-      // 1. Check caller-supplied decisionId directly against known/open PC-only approval IDs
-      //    (including MissionInbox's `approval:<cardId>` convention).
+      const snap = this.annotateInboxSnapshot(this.deps.missionInbox.snapshot());
+      const proposals = snap.recoveryProposals ?? [];
+
+      // 1. Check caller-supplied decisionId directly against known/open PC-only approval & recovery IDs
+      //    (including MissionInbox's `approval:<cardId>` convention and recovery `proposalId`).
       if (reqPayload.decisionId) {
         const rawDecId = reqPayload.decisionId;
         const strippedDecId = rawDecId.startsWith("approval:")
           ? rawDecId.slice("approval:".length)
           : rawDecId;
+        const matchedProposal = proposals.find(
+          (entry) =>
+            entry.proposalId === rawDecId ||
+            entry.proposalId === strippedDecId ||
+            entry.approvalId === rawDecId ||
+            entry.approvalId === strippedDecId,
+        );
         if (
           this.knownPcOnlyApprovalIds.has(rawDecId) ||
           this.knownPcOnlyApprovalIds.has(strippedDecId) ||
+          this.knownPcOnlyRecoveryIds.has(rawDecId) ||
+          this.knownPcOnlyRecoveryIds.has(strippedDecId) ||
           isPcOnlyApprovalCard(this.findApprovalCardById(rawDecId)) ||
-          isPcOnlyApprovalCard(this.findApprovalCardById(strippedDecId))
+          isPcOnlyApprovalCard(this.findApprovalCardById(strippedDecId)) ||
+          this.isPcOnlyRecoveryProposal(matchedProposal)
         ) {
           throw new Refusal(403, "pc-only-approval", null, {
             ok: false,
@@ -2474,7 +2705,6 @@ export class Station {
 
       // 2. Resolve the target item/decision with the exact same precedence as
       //    `MissionInboxStore.resolveDecision` across ALL `snap.items`.
-      const snap = this.deps.missionInbox.snapshot();
       const findSnapItem = (id?: string | null) => {
         const trimmed = id?.trim();
         if (!trimmed) return undefined;
@@ -2487,6 +2717,7 @@ export class Station {
         ? snap.items.find(
             (entry) =>
               entry.nextDecision?.id === reqPayload.decisionId ||
+              entry.nextDecision?.proposalId === reqPayload.decisionId ||
               entry.nextDecision?.approvalId === reqPayload.decisionId,
           )
         : undefined;
@@ -2506,12 +2737,22 @@ export class Station {
 
       if (decision) {
         const decisionRecord = decision as unknown as Record<string, unknown>;
+        const linkedProposal = decision.proposalId
+          ? proposals.find((entry) => entry.proposalId === decision.proposalId)
+          : proposals.find(
+              (entry) =>
+                entry.proposalId === decision.id ||
+                (decision.approvalId !== undefined && entry.approvalId === decision.approvalId),
+            );
         const linkedCard = decision.approvalId
           ? this.findApprovalCardById(decision.approvalId)
           : undefined;
         const linkedPcOnly =
           (decision.approvalId !== undefined &&
             this.knownPcOnlyApprovalIds.has(decision.approvalId)) ||
+          (decision.proposalId !== undefined &&
+            this.knownPcOnlyRecoveryIds.has(decision.proposalId)) ||
+          this.isPcOnlyRecoveryProposal(linkedProposal) ||
           isPcOnlyApprovalCard(linkedCard) ||
           isPcOnlyApprovalCard({
             sensitive: decisionRecord["sensitive"] === true,
@@ -2534,17 +2775,19 @@ export class Station {
       }
     }
 
-    if (actionRaw === "decide" || actionRaw === "undo") {
+    if (actionRaw === "decide" || actionRaw === "decide_recovery" || actionRaw === "undo") {
       this.requireFreshAuth(request, device);
     }
 
     const result = await this.deps.missionInbox.act(reqPayload, publicView(device));
+    const annotatedSnap = this.annotateInboxSnapshot(result.snapshot);
     if (!this.unsubMissionInbox && actionRaw !== "where_were_we") {
-      this.pushMissionInbox(result.snapshot);
+      this.pushMissionInbox(annotatedSnap);
     }
-    sendJson(response, result.ok ? 200 : 409, {
+    sendJson(response, result.ok ? 200 : (result.statusCode ?? 409), {
       ...result,
-      inbox: result.snapshot,
+      snapshot: annotatedSnap,
+      inbox: annotatedSnap,
     });
   }
 
@@ -4399,7 +4642,7 @@ export class Station {
     response.on("close", () => this.closeStream(stream));
 
     const isOwner = this.isOwnerDevice(device);
-    const snap = this.companionState(isOwner);
+    const snap = this.companionState(isOwner, isOwner);
     const moodSnapshotFrame: Wire = {
       type: "mood-snapshot",
       mood: snap.mood,
@@ -4433,7 +4676,10 @@ export class Station {
         }
         if (this.deps.missionInbox) {
           try {
-            this.write(stream, { type: "mission-inbox", inbox: this.deps.missionInbox.snapshot() });
+            this.write(stream, {
+              type: "mission-inbox",
+              inbox: this.annotateInboxSnapshot(this.deps.missionInbox.snapshot()),
+            });
           } catch (error) {
             console.warn("[station] the mission inbox could not be read:", error);
           }
@@ -4446,7 +4692,10 @@ export class Station {
       try {
         this.write(stream, {
           type: "pinned-mission",
-          mission: this.deps.pinnedMission?.current() ?? null,
+          mission: this.redactPinnedMissionForRole(
+            this.deps.pinnedMission?.current() ?? null,
+            isOwner,
+          ),
         });
       } catch (error) {
         console.warn("[station] the pinned mission could not be read:", error);
@@ -4480,7 +4729,10 @@ export class Station {
       }
       if (this.deps.missionInbox) {
         try {
-          this.write(stream, { type: "mission-inbox", inbox: this.deps.missionInbox.snapshot() });
+          this.write(stream, {
+            type: "mission-inbox",
+            inbox: this.annotateInboxSnapshot(this.deps.missionInbox.snapshot()),
+          });
         } catch (error) {
           console.warn("[station] the mission inbox could not be read:", error);
         }
@@ -4506,7 +4758,10 @@ export class Station {
     try {
       this.write(stream, {
         type: "pinned-mission",
-        mission: this.deps.pinnedMission?.current() ?? null,
+        mission: this.redactPinnedMissionForRole(
+          this.deps.pinnedMission?.current() ?? null,
+          isOwner,
+        ),
       });
     } catch (error) {
       console.warn("[station] the pinned mission could not be read:", error);

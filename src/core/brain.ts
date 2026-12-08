@@ -28,6 +28,7 @@ import { CLAIM_CHECK, checkReply } from "./followThrough.ts";
 import { CLOCK_MARK, ClockTeller, daysAboard } from "./clock.ts";
 import { compact, EARLIER_MARK, historyText, trimOldResults } from "./compaction.ts";
 import { RAPPORT_MARK, type CompanionStateStore } from "./companionState.ts";
+import { CONTEXT_PULSE_MARK, type SemanticContextPulse } from "./contextPulse.ts";
 import type { ConfigStore } from "./config.ts";
 import { computeCostUsd, disclosedKindsForTool, type CostAuditLog } from "./costAudit.ts";
 import {
@@ -232,6 +233,8 @@ export interface BrainDeps {
   workflowRunner?: WorkflowRunner | (() => WorkflowRunner | undefined);
   /** Strict-priority semantic UI resolver (OS API -> connector/MCP -> accessibility -> screenshot). */
   semanticResolver?: SemanticResolver;
+  /** Default-OFF gated Semantic Context Pulse injected strictly into per-turn local user `aside` (`O-4`). */
+  contextPulse?: SemanticContextPulse | (() => SemanticContextPulse | undefined);
   /** Whether an interactive UI permission responder is attached for off-machine consent prompts. */
   canPromptOffMachineConsent?: boolean;
   /** Called whenever Brain grants per-session off-machine consent for a target key. */
@@ -854,6 +857,7 @@ export class Brain {
           NOTES_MARK,
           RAPPORT_MARK,
           TONE_MARK,
+          CONTEXT_PULSE_MARK,
           EVENT_MARK,
           AWAY_MARK,
           VOICE_MARK,
@@ -1149,6 +1153,11 @@ export class Brain {
 
   /** Latches untrusted outside-text taint from a dropped file inspection (`O-7`). */
   noteDroppedOutsideText(): void {
+    this.readOutsideText = true;
+  }
+
+  /** Latches untrusted outside-text taint from an external browser DOM or background browser read (`O-1b`/`O-6`). */
+  noteBrowserOutsideText(): void {
     this.readOutsideText = true;
   }
 
@@ -2335,6 +2344,7 @@ export class Brain {
                   provenance: [...turnProvenance],
                   dataKinds: [...turnDataKinds],
                 });
+                const tracedBefore = this.tracedCalls.length;
                 const result = await origHandler(params as never);
                 collectPrivacySignalsFromValue(result, privacyBuckets, {
                   scanAppsInStrings: true,
@@ -2357,6 +2367,34 @@ export class Brain {
                   provenance: [...turnProvenance],
                   dataKinds: [...turnDataKinds],
                 });
+                // O-5: Live tool-call trace capture into active WorkflowRecorder (zero OS input hooks).
+                if (!turnDryRun && !message.event) {
+                  const liveRecorder = this.resolveWorkflowRecorder();
+                  if (liveRecorder?.isRecording()) {
+                    const lastTraced =
+                      this.tracedCalls.length > tracedBefore
+                        ? this.tracedCalls[this.tracedCalls.length - 1]
+                        : undefined;
+                    const callFailed =
+                      lastTraced !== undefined && lastTraced.outcome !== "done";
+                    if (!callFailed) {
+                      await liveRecorder
+                        .recordLiveToolCall({
+                          tool: toolName,
+                          args: params,
+                          result,
+                          ok: true,
+                          readOutsideText: this.readOutsideText,
+                          visualTaint: this.visualTaint !== null,
+                          provenanceClass:
+                            this.readOutsideText || this.visualTaint !== null
+                              ? "outside_tainted"
+                              : "owner_direct",
+                        })
+                        .catch(() => undefined);
+                    }
+                  }
+                }
                 if (activeLocality?.leavesMachine && typeof result === "string") {
                   return scrubTextForCloud(
                     result,
@@ -2432,8 +2470,47 @@ export class Brain {
         this.sessionLocalOnlySources.add("vocal-tone");
         deps.engine.markSessionLocalOnly?.();
       }
-      // Lines from the ship itself, beside the message: the time, where Captain is, local rapport, and vocal tone.
-      const aside = [this.clock.next(deps.lab?.now?.()), onScreen, rapportAside, toneAside]
+      // O-4: Inject default-OFF Semantic Context Pulse strictly into per-turn local user aside
+      // (NEVER mutating KV-cached system prompt!). All desktop/IDE/browser pulse fields are
+      // attacker-controlled untrusted data, so any emitted pulse unconditionally latches BOTH
+      // `T-1` scoped taint (`readOutsideText`) AND unified `sessionReadLocalOnly` blocking cloud egress.
+      const resolvedPulse =
+        typeof deps.contextPulse === "function" ? deps.contextPulse() : deps.contextPulse;
+      const contextPulseAside =
+        !message.event &&
+        !activeLocality?.leavesMachine &&
+        !deps.config.value.handsOff &&
+        resolvedPulse?.isEnabled()
+          ? resolvedPulse.formatTurnAside({
+              handsOff: deps.config.value.handsOff,
+              leavesMachine: activeLocality?.leavesMachine === true,
+            })
+          : null;
+      if (contextPulseAside) {
+        this.readOutsideText = true;
+        turnProvenance.add("outside_tainted");
+        turnDataKinds.add("local-only");
+        this.turnReadLocalOnly = true;
+        this.sessionReadLocalOnly = true;
+        this.sessionLocalOnlySources.add("context-pulse");
+        deps.engine.markSessionLocalOnly?.();
+        deps.engine.setActiveTask?.(turnTaskId, {
+          paths: [...turnPaths],
+          apps: [...turnApps],
+          urls: [...turnUrls],
+          titles: [...turnTitles],
+          provenance: [...turnProvenance],
+          dataKinds: [...turnDataKinds],
+        });
+      }
+      // Lines from the ship itself, beside the message: the time, where Captain is, local rapport, vocal tone, and gated context pulse.
+      const aside = [
+        this.clock.next(deps.lab?.now?.()),
+        onScreen,
+        rapportAside,
+        toneAside,
+        contextPulseAside?.text ?? null,
+      ]
         .filter(Boolean)
         .join("\n");
       // Last, so that it is the nearest thing to her answer. Not when she is telling
@@ -3245,7 +3322,7 @@ export class Brain {
           contextTokens: meter.size,
           // Her instructions and tools: what is held beyond the conversation itself.
           fixedTokens: Math.max(0, meter.held - historyTokens),
-          notesMark: [NOTES_MARK, FORM_MARK, RAPPORT_MARK, TONE_MARK],
+          notesMark: [NOTES_MARK, FORM_MARK, RAPPORT_MARK, TONE_MARK, CONTEXT_PULSE_MARK],
           fromTheShip: (text) => text.startsWith(EVENT_MARK),
           userAddress: this.deps.config.value.character.userAddress,
         },
@@ -3961,7 +4038,13 @@ export class Brain {
       const conversation = this.conversationsStarted;
       const { items, localOnly, turnTaints } = await this.loadHistory();
       // What old tool calls returned is not needed word for word after a restart.
-      const saved = trimOldResults(items, undefined, [NOTES_MARK, FORM_MARK, RAPPORT_MARK, TONE_MARK]);
+      const saved = trimOldResults(items, undefined, [
+        NOTES_MARK,
+        FORM_MARK,
+        RAPPORT_MARK,
+        TONE_MARK,
+        CONTEXT_PULSE_MARK,
+      ]);
       if (this.conversationsStarted !== conversation) return;
       this.deps.engine.setHistory(saved);
       const savedExchangeCount = splitHistoryExchanges(saved).exchanges.length;

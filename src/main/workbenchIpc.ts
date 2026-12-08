@@ -15,6 +15,7 @@ import type { CompiledSkillStore } from "../core/skillCompiler.ts";
 import type { StandingOrders } from "../core/standingOrders.ts";
 import type { MemorySyncBridge } from "../core/sync/memorySyncBridge.ts";
 import type { TraceKeeper } from "../core/trace.ts";
+import type { PluginTrustVerifier } from "../core/pluginSigning.ts";
 import type { VaultReindexStats } from "../core/vaultRag.ts";
 import type { AttachedDaemonClient } from "../daemon/attachedClient.ts";
 import { WORKBENCH_TABS, type WorkbenchTab } from "../shared/workbench.ts";
@@ -35,6 +36,7 @@ export interface WorkbenchDeps {
   dataDir(): string;
   workspaceDir: string;
   pluginsDir?: string;
+  communityKeyStore?: () => PluginTrustVerifier | null;
   /** The daemon's sealed pin file, where plugin approvals are kept. */
   pluginPins?: () => Promise<McpLockfileStore | null> | McpLockfileStore | null;
   onPluginsChanged?: () => Promise<void> | void;
@@ -107,6 +109,7 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     workspaceDir: deps.workspaceDir,
     dataDir: deps.dataDir(),
     pluginsDir: deps.pluginsDir,
+    communityKeyStore: deps.communityKeyStore,
     encryptedStore: deps.encryptedStore,
     memoryStore: deps.memoryStore,
     episodicGraph: deps.episodic,

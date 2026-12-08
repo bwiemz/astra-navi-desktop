@@ -8,7 +8,16 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import type { IdeBridgeServer, IdeDiagnostic } from "./ideBridge.ts";
+import {
+  forbiddenBrowserAction,
+  isBankingOrFinancialOrigin,
+} from "./operateRules.ts";
 import { isPrivateIpv4, type PolicyContext } from "./permissions.ts";
+import {
+  isBankingWindowTitle,
+  isPrivateWindowTitle,
+} from "./privacyDefaults.ts";
+import type { ToolSequenceGuard } from "./riskRules.ts";
 import type { McpCallResult, McpHub } from "./mcpClient.ts";
 
 const execFileAsync = promisify(execFile);
@@ -639,6 +648,7 @@ export interface BrowserDomState {
   title: string;
   articleText: string;
   selection?: string;
+  incognito?: boolean;
   mediaPlaying?: {
     title: string;
     paused: boolean;
@@ -649,31 +659,165 @@ export interface BrowserDomState {
   } | null;
 }
 
+export type TaggedBrowserDomState = BrowserDomState & {
+  /** Always true: returned DOM content is attacker-controlled untrusted outside text (`O-1b`). */
+  readonly outsideText: true;
+  readonly outsideTextTainted: true;
+  readonly provenanceClass: "outside_tainted";
+};
+
+export interface BrowserOutsideTextEvent {
+  url: string;
+  title: string;
+  action: "read-page" | InteractiveBrowserAction;
+}
+
+export interface BrowserStepUpRequest {
+  action: InteractiveBrowserAction;
+  url: string;
+  reason: string;
+  severity: "none" | "high" | "critical";
+  pair?: string;
+}
+
+export interface BrowserInteractiveActionBase {
+  /** Current page URL (must match allowlist and pass ExclusionPolicy & operateRules). */
+  url: string;
+  /** Optional current tab title for privacy/sign-in/banking checks. */
+  title?: string;
+  /** True when operating on a private/incognito tab (always refused). */
+  incognito?: boolean;
+  /** True when the action should execute in a non-focus-stealing background tab (`O-6`). */
+  backgroundTab?: boolean;
+  /** True when the turn/session already read outside text (enforces MAX_TYPED_CHARS on fill). */
+  readOutsideText?: boolean;
+  /** Optional per-call ToolSequenceGuard override (defaults to client's configured guard). */
+  sequenceGuard?: ToolSequenceGuard;
+  /** Optional ToolSequenceGuard session key. */
+  sequenceSession?: string;
+  /** Optional per-call step-up confirmation handler when ToolSequenceGuard flags toxic egress. */
+  confirmStepUp?: (req: BrowserStepUpRequest) => Promise<boolean> | boolean;
+  /** Mark this call as sensitive for ToolSequenceGuard classification. */
+  sensitive?: boolean;
+}
+
+export interface BrowserClickRequest extends BrowserInteractiveActionBase {
+  /** Element selector cue (CSS / ARIA / semantic descriptor). */
+  selector: string;
+  inputType?: string;
+  inputName?: string;
+  inputId?: string;
+  autocomplete?: string;
+  ariaLabel?: string;
+  placeholder?: string;
+}
+
+export interface BrowserFillRequest extends BrowserInteractiveActionBase {
+  /** Target input selector cue. */
+  selector: string;
+  /** Text to type/fill into the element. */
+  text: string;
+  inputType?: string;
+  inputName?: string;
+  inputId?: string;
+  autocomplete?: string;
+  ariaLabel?: string;
+  placeholder?: string;
+}
+
+export interface BrowserNavigateRequest extends BrowserInteractiveActionBase {
+  /** Destination URL (defaults to `url` when omitted). */
+  targetUrl?: string;
+}
+
+export interface BrowserInteractiveActionResult {
+  ok: boolean;
+  action: InteractiveBrowserAction;
+  url: string;
+  /** Explicit MCP10 role under which this browser write/navigation was evaluated. */
+  readonly sequenceGuardRole: "exfil_egress";
+  /** Always true: any DOM context returned by a browser action is untrusted outside text. */
+  readonly outsideText: true;
+  readonly outsideTextTainted: true;
+  readonly provenanceClass: "outside_tainted";
+  backgroundTab: boolean;
+  page: TaggedBrowserDomState | null;
+  detail?: string;
+}
+
+export interface NativeBrowserBridgeRequest {
+  id: string;
+  action: "read-page" | "ping" | InteractiveBrowserAction;
+  url?: string;
+  targetUrl?: string;
+  selector?: string;
+  text?: string;
+  backgroundTab?: boolean;
+  active?: boolean;
+}
+
+export interface NativeBrowserBridgeResponse {
+  ok: boolean;
+  data?: BrowserDomState | null;
+  detail?: string;
+  error?: string;
+}
+
+function tagBrowserDomState(page: BrowserDomState): TaggedBrowserDomState {
+  return {
+    ...page,
+    outsideText: true,
+    outsideTextTainted: true,
+    provenanceClass: "outside_tainted",
+  };
+}
+
+function attachNonEnumerableOutsideTextProvenance(page: BrowserDomState): BrowserDomState {
+  // Non-enumerable provenance tags preserve exact enumerable `toEqual` shape for read-only
+  // `BrowserDomState` callers while ensuring runtime provenance inspection sees outsideText=true.
+  const copy: BrowserDomState = { ...page };
+  Object.defineProperties(copy, {
+    outsideText: { value: true, enumerable: false, configurable: false },
+    outsideTextTainted: { value: true, enumerable: false, configurable: false },
+    provenanceClass: { value: "outside_tainted", enumerable: false, configurable: false },
+  });
+  return copy;
+}
+
 export class BrowserDomBridge {
   private readonly allowlist: () => readonly string[];
   private readonly queryExtension: (url: string) => Promise<BrowserDomState | null>;
   private readonly exclusionPolicy: ExclusionPolicy | undefined;
+  private readonly onOutsideText: ((event: BrowserOutsideTextEvent) => void) | undefined;
 
   constructor(options: {
     allowlist: () => readonly string[];
     queryExtension: (url: string) => Promise<BrowserDomState | null>;
     exclusionPolicy?: ExclusionPolicy;
+    onOutsideText?: (event: BrowserOutsideTextEvent) => void;
   }) {
     this.allowlist = options.allowlist;
     this.queryExtension = options.queryExtension;
     this.exclusionPolicy = options.exclusionPolicy;
+    this.onOutsideText = options.onOutsideText;
   }
 
   async readPage(url: string): Promise<BrowserDomState | null> {
     if (this.exclusionPolicy?.isExcluded({ url })) {
       throw new Error(`Browser DOM bridge refused excluded URL: ${url}`);
     }
+    if (isBankingOrFinancialOrigin(url)) {
+      throw new Error(`Browser DOM bridge refused banking/financial URL: ${url}`);
+    }
     if (!isBrowserOriginAllowed(url, this.allowlist())) {
       throw new Error(`Browser DOM bridge refused unlisted or restricted origin: ${url}`);
     }
     const page = await this.queryExtension(url);
+    if (!page) return null;
+    if (page.incognito === true) {
+      throw new Error("Private browsing tabs are excluded from local DOM inspection.");
+    }
     if (
-      page &&
       this.exclusionPolicy?.isExcluded({
         url: page.url || url,
         title: page.title,
@@ -681,7 +825,19 @@ export class BrowserDomBridge {
     ) {
       throw new Error("Browser DOM bridge refused excluded page title or URL.");
     }
-    return page;
+    if (
+      isBankingOrFinancialOrigin(page.url || url) ||
+      isPrivateWindowTitle(page.title) ||
+      isBankingWindowTitle(page.title)
+    ) {
+      throw new Error("Browser DOM bridge refused private or banking page.");
+    }
+    this.onOutsideText?.({
+      url: page.url || url,
+      title: page.title,
+      action: "read-page",
+    });
+    return attachNonEnumerableOutsideTextProvenance(page);
   }
 }
 
@@ -786,14 +942,33 @@ export function defaultDomBridgeSocketPath(platform = process.platform): string 
 
 /**
  * Connects over local Native Messaging IPC socket/pipe (`native-host.mjs`) to request
- * read-only page state from the browser extension, gated strictly by `allowlist` and `ExclusionPolicy`.
- * Interactive browser actions (`click`/`fill`/`navigate`) remain strictly default-OFF (`O-1a`).
+ * read-only page state (`O-1a`) or explicit opt-in interactive actions (`O-1b`: `click`,
+ * `fill`, `navigate`) from the browser extension.
+ *
+ * Security invariants (`O-1b`):
+ * - Interactive browser writes remain strictly default-OFF unless explicitly opted in via
+ *   `interactiveBrowserActionsEnabled: true` (or `allowInteractiveActions: true`).
+ * - Every write/navigation enforces `ExclusionPolicy`, exact origin allowlist, `operateRules`
+ *   hard blocks (password/sign-in inputs, banking/financial origins, incognito/private tabs),
+ *   and `ToolSequenceGuard` `exfil_egress` classification BEFORE execution.
+ * - Every returned DOM context is tagged with `outsideText` provenance (`outside_tainted`).
  */
 export class NativeBrowserDomClient {
-  readonly interactiveActionsEnabled: boolean;
+  private readonly isInteractiveEnabled: () => boolean;
   private readonly allowlist: () => readonly string[];
   private readonly socketPath: () => string;
   private readonly timeoutMs: number;
+  private readonly exclusionPolicy: ExclusionPolicy | undefined;
+  private readonly sequenceGuard: ToolSequenceGuard | undefined;
+  private readonly sequenceSession: string | undefined;
+  private readonly onOutsideText: ((event: BrowserOutsideTextEvent) => void) | undefined;
+  private readonly confirmStepUp:
+    | ((req: BrowserStepUpRequest) => Promise<boolean> | boolean)
+    | undefined;
+  private readonly userAddress: string | undefined;
+  private readonly transport:
+    | ((req: NativeBrowserBridgeRequest) => Promise<NativeBrowserBridgeResponse>)
+    | undefined;
   private readonly bridge: BrowserDomBridge;
 
   constructor(options: {
@@ -801,47 +976,96 @@ export class NativeBrowserDomClient {
     socketPath?: () => string;
     timeoutMs?: number;
     exclusionPolicy?: ExclusionPolicy;
-    /** Strictly default-OFF (deferred to P2 `O-1b`). */
-    allowInteractiveActions?: boolean;
+    /** Separate explicit default-OFF opt-in for O-1b `click`/`fill`/`navigate` writes (static or dynamic getter). */
+    interactiveBrowserActionsEnabled?: boolean | (() => boolean);
+    /** Legacy alias for `interactiveBrowserActionsEnabled` (still strictly default-OFF). */
+    allowInteractiveActions?: boolean | (() => boolean);
+    /** OWASP MCP10 sequence guard classifying interactive browser writes as `exfil_egress`. */
+    sequenceGuard?: ToolSequenceGuard;
+    sequenceSession?: string;
+    /** Provenance hook invoked whenever DOM text/context is returned from the browser. */
+    onOutsideText?: (event: BrowserOutsideTextEvent) => void;
+    /** Step-up confirmation hook invoked when `ToolSequenceGuard` flags a toxic read->egress pair. */
+    confirmStepUp?: (req: BrowserStepUpRequest) => Promise<boolean> | boolean;
+    userAddress?: string;
+    /** Optional transport override for deterministic offline tests or background-tab adapters. */
+    transport?: (req: NativeBrowserBridgeRequest) => Promise<NativeBrowserBridgeResponse>;
   }) {
-    this.interactiveActionsEnabled = options.allowInteractiveActions === true;
+    const rawOpt =
+      options.interactiveBrowserActionsEnabled !== undefined
+        ? options.interactiveBrowserActionsEnabled
+        : options.allowInteractiveActions;
+    this.isInteractiveEnabled =
+      typeof rawOpt === "function" ? () => rawOpt() === true : () => rawOpt === true;
     this.allowlist = options.allowlist;
     this.socketPath = options.socketPath ?? (() => defaultDomBridgeSocketPath());
     this.timeoutMs = options.timeoutMs ?? 5000;
+    this.exclusionPolicy = options.exclusionPolicy;
+    this.sequenceGuard = options.sequenceGuard;
+    this.sequenceSession = options.sequenceSession;
+    this.onOutsideText = options.onOutsideText;
+    this.confirmStepUp = options.confirmStepUp;
+    this.userAddress = options.userAddress;
+    this.transport = options.transport;
     this.bridge = new BrowserDomBridge({
       allowlist: this.allowlist,
-      queryExtension: (url) => this.requestNative("read-page", url),
+      queryExtension: async (url) => {
+        const res = await this.sendNativeRequest({
+          id: randomUUID(),
+          action: "read-page",
+          url,
+        });
+        return res.data ?? null;
+      },
       ...(options.exclusionPolicy ? { exclusionPolicy: options.exclusionPolicy } : {}),
+      ...(options.onOutsideText ? { onOutsideText: options.onOutsideText } : {}),
     });
+  }
+
+  /** Dynamic O-1b opt-in status (`false` by default). */
+  get interactiveBrowserActionsEnabled(): boolean {
+    return this.isInteractiveEnabled();
+  }
+
+  /** Legacy alias for `interactiveBrowserActionsEnabled`. */
+  get interactiveActionsEnabled(): boolean {
+    return this.isInteractiveEnabled();
   }
 
   /**
    * Fail-closed guard keeping interactive browser `click`/`fill`/`navigate` strictly default-OFF
-   * in Phase 1 `O-1a` read-only mode (deferred to Phase 2 `O-1b`).
+   * until the user explicitly opts in (`interactiveBrowserActionsEnabled === true`, `O-1b`).
    */
   assertInteractiveActionAllowed(action: InteractiveBrowserAction): void {
-    if (!this.interactiveActionsEnabled) {
+    if (!this.interactiveBrowserActionsEnabled) {
       throw new Error(
-        `Interactive browser DOM action "${action}" is disabled by default (O-1a read-only mode; deferred to O-1b).`,
+        `Interactive browser DOM action "${action}" is disabled by default (O-1b opt-in required: interactiveBrowserActionsEnabled must be true).`,
       );
     }
   }
 
-  private requestNative(action: "read-page" | "ping", url?: string): Promise<BrowserDomState | null> {
+  private sendNativeRequest(req: NativeBrowserBridgeRequest): Promise<NativeBrowserBridgeResponse> {
+    if (this.transport) {
+      return this.transport(req).then((res) => {
+        if (!res.ok) {
+          throw new Error(res.error ?? "Browser DOM bridge failed.");
+        }
+        return res;
+      });
+    }
     return new Promise((resolve, reject) => {
       const targetSocket = this.socketPath();
-      const id = randomUUID();
       const socket = connect(targetSocket);
       let recv = Buffer.alloc(0);
       let settled = false;
 
-      const finish = (err: Error | null, value: BrowserDomState | null): void => {
+      const finish = (err: Error | null, value: NativeBrowserBridgeResponse | null): void => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
         socket.destroy();
         if (err) reject(err);
-        else resolve(value);
+        else resolve(value ?? { ok: true, data: null });
       };
 
       const timer = setTimeout(
@@ -850,7 +1074,7 @@ export class NativeBrowserDomClient {
       );
 
       socket.on("connect", () => {
-        socket.write(encodeNativeMessage({ id, action, ...(url ? { url } : {}) }));
+        socket.write(encodeNativeMessage(req));
       });
       socket.on("data", (chunk: Buffer) => {
         const combined = Buffer.concat([recv, chunk]);
@@ -859,13 +1083,18 @@ export class NativeBrowserDomClient {
         for (const msg of decoded.messages) {
           if (typeof msg !== "object" || msg === null) continue;
           const record = msg as Record<string, unknown>;
-          if (record["id"] !== id) continue;
+          if (record["id"] !== req.id) continue;
           if (record["ok"] !== true) {
             finish(new Error(String(record["error"] ?? "Browser DOM bridge failed.")), null);
             return;
           }
           const data = record["data"] as BrowserDomState | undefined;
-          finish(null, data ?? null);
+          const detail = typeof record["detail"] === "string" ? record["detail"] : undefined;
+          finish(null, {
+            ok: true,
+            data: data ?? null,
+            ...(detail ? { detail } : {}),
+          });
           return;
         }
       });
@@ -876,7 +1105,7 @@ export class NativeBrowserDomClient {
 
   async ping(): Promise<boolean> {
     try {
-      await this.requestNative("ping");
+      await this.sendNativeRequest({ id: randomUUID(), action: "ping" });
       return true;
     } catch {
       return false;
@@ -885,6 +1114,236 @@ export class NativeBrowserDomClient {
 
   async readPage(url: string): Promise<BrowserDomState | null> {
     return this.bridge.readPage(url);
+  }
+
+  /**
+   * Read-only DOM extraction returning explicit enumerable `outsideText` provenance tags.
+   */
+  async readPageWithProvenance(url: string): Promise<{
+    page: TaggedBrowserDomState | null;
+    readonly outsideText: true;
+    readonly outsideTextTainted: true;
+    readonly provenanceClass: "outside_tainted";
+  }> {
+    const page = await this.readPage(url);
+    return {
+      page: page ? tagBrowserDomState(page) : null,
+      outsideText: true,
+      outsideTextTainted: true,
+      provenanceClass: "outside_tainted",
+    };
+  }
+
+  private async executeInteractiveAction(
+    action: InteractiveBrowserAction,
+    request: BrowserInteractiveActionBase & {
+      targetUrl?: string;
+      selector?: string;
+      text?: string;
+      inputType?: string;
+      inputName?: string;
+      inputId?: string;
+      autocomplete?: string;
+      ariaLabel?: string;
+      placeholder?: string;
+    },
+  ): Promise<BrowserInteractiveActionResult> {
+    // 1. Separate explicit default-OFF opt-in check
+    this.assertInteractiveActionAllowed(action);
+
+    const currentUrl = request.url.trim();
+    const destinationUrl =
+      action === "navigate" ? (request.targetUrl?.trim() || currentUrl) : currentUrl;
+
+    // 2. ExclusionPolicy check on source URL, destination URL, and title BEFORE anything runs
+    if (
+      this.exclusionPolicy?.isExcluded({
+        url: currentUrl,
+        ...(request.title ? { title: request.title } : {}),
+      })
+    ) {
+      throw new Error(`Browser DOM ${action} refused excluded URL or title: ${currentUrl}`);
+    }
+    if (
+      destinationUrl !== currentUrl &&
+      this.exclusionPolicy?.isExcluded({ url: destinationUrl })
+    ) {
+      throw new Error(`Browser DOM ${action} refused excluded destination URL: ${destinationUrl}`);
+    }
+
+    // 3. Hard-block rules from operateRules (incognito, banking/financial, password/sign-in, scheme, MAX_TYPED_CHARS)
+    const refusal = forbiddenBrowserAction(
+      {
+        action,
+        url: currentUrl,
+        ...(action === "navigate" ? { targetUrl: destinationUrl } : {}),
+        ...(request.title !== undefined ? { title: request.title } : {}),
+        ...(request.incognito !== undefined ? { incognito: request.incognito } : {}),
+        ...(request.selector !== undefined ? { selector: request.selector } : {}),
+        ...(request.inputType !== undefined ? { inputType: request.inputType } : {}),
+        ...(request.inputName !== undefined ? { inputName: request.inputName } : {}),
+        ...(request.inputId !== undefined ? { inputId: request.inputId } : {}),
+        ...(request.autocomplete !== undefined ? { autocomplete: request.autocomplete } : {}),
+        ...(request.ariaLabel !== undefined ? { ariaLabel: request.ariaLabel } : {}),
+        ...(request.placeholder !== undefined ? { placeholder: request.placeholder } : {}),
+        ...(request.text !== undefined ? { text: request.text } : {}),
+        ...(request.readOutsideText !== undefined ? { readOutsideText: request.readOutsideText } : {}),
+      },
+      this.userAddress,
+    );
+    if (refusal) {
+      throw new Error(refusal);
+    }
+
+    // 4. Exact origin allowlist enforcement on both source and destination URLs
+    const allowed = this.allowlist();
+    if (!isBrowserOriginAllowed(currentUrl, allowed)) {
+      throw new Error(`Browser DOM ${action} refused unlisted or restricted origin: ${currentUrl}`);
+    }
+    if (destinationUrl !== currentUrl && !isBrowserOriginAllowed(destinationUrl, allowed)) {
+      throw new Error(
+        `Browser DOM ${action} refused unlisted or restricted destination origin: ${destinationUrl}`,
+      );
+    }
+
+    if ((action === "click" || action === "fill") && !request.selector?.trim()) {
+      throw new Error(`Browser DOM ${action} requires a non-empty element selector.`);
+    }
+
+    // 5. OWASP MCP10 ToolSequenceGuard `exfil_egress` classification BEFORE executing write/navigation
+    const guard = request.sequenceGuard ?? this.sequenceGuard;
+    const guardOrigin = new URL(destinationUrl).origin;
+    const sequenceClassification = {
+      role: "exfil_egress" as const,
+      sensitive: action === "fill" || request.sensitive === true,
+      target: destinationUrl,
+      what: `browser ${action} on ${guardOrigin}`,
+    };
+    const sequenceToolName = `browser_dom:${action}`;
+    const sequenceSession = request.sequenceSession ?? this.sequenceSession;
+    const sequenceInput = {
+      action,
+      url: destinationUrl,
+      ...(request.selector ? { selector: request.selector } : {}),
+    };
+
+    if (guard) {
+      const evaluation = guard.evaluate(sequenceToolName, sequenceInput, {
+        classified: sequenceClassification,
+        ...(sequenceSession !== undefined ? { session: sequenceSession } : {}),
+      });
+      if (evaluation.blocked) {
+        throw new Error(
+          evaluation.reason ??
+            `Blocked interactive browser ${action} on ${guardOrigin} by ToolSequenceGuard [MCP10].`,
+        );
+      }
+      if (evaluation.stepUpRequired) {
+        const confirmFn = request.confirmStepUp ?? this.confirmStepUp;
+        const confirmed = confirmFn
+          ? await confirmFn({
+              action,
+              url: destinationUrl,
+              reason:
+                evaluation.reason ??
+                `Step-up confirmation required before browser ${action} on ${guardOrigin} [MCP10].`,
+              severity: evaluation.severity,
+              ...(evaluation.pair ? { pair: evaluation.pair } : {}),
+            })
+          : false;
+        if (!confirmed) {
+          throw new Error(
+            evaluation.reason ??
+              `Step-up confirmation declined or missing for browser ${action} on ${guardOrigin} [MCP10].`,
+          );
+        }
+      }
+      guard.record(sequenceToolName, sequenceInput, {
+        classified: sequenceClassification,
+        ...(sequenceSession !== undefined ? { session: sequenceSession } : {}),
+      });
+    }
+
+    // 6. Execute over local native messaging host (or injected transport)
+    const response = await this.sendNativeRequest({
+      id: randomUUID(),
+      action,
+      url: currentUrl,
+      ...(action === "navigate" ? { targetUrl: destinationUrl } : {}),
+      ...(request.selector ? { selector: request.selector.trim() } : {}),
+      ...(action === "fill" ? { text: request.text ?? "" } : {}),
+      ...(request.backgroundTab === true ? { backgroundTab: true, active: false } : {}),
+    });
+
+    // 7. Post-action validation on returned DOM context (blocks redirects into incognito/banking/excluded origins)
+    const rawPage = response.data ?? null;
+    if (rawPage) {
+      const returnedUrl = rawPage.url || destinationUrl;
+      if (rawPage.incognito === true) {
+        throw new Error("Private browsing tabs are excluded from interactive browser actions.");
+      }
+      if (
+        this.exclusionPolicy?.isExcluded({
+          url: returnedUrl,
+          title: rawPage.title,
+        })
+      ) {
+        throw new Error("Browser DOM action landed on an excluded page title or URL.");
+      }
+      if (!isBrowserOriginAllowed(returnedUrl, allowed)) {
+        throw new Error(
+          `Browser DOM action redirected to an unlisted or restricted origin: ${returnedUrl}`,
+        );
+      }
+      const postRefusal = forbiddenBrowserAction(
+        {
+          action,
+          url: returnedUrl,
+          title: rawPage.title,
+          incognito: rawPage.incognito,
+        },
+        this.userAddress,
+      );
+      if (postRefusal) {
+        throw new Error(postRefusal);
+      }
+    }
+
+    const finalUrl = rawPage?.url || destinationUrl;
+    const taggedPage = rawPage ? tagBrowserDomState(rawPage) : null;
+    this.onOutsideText?.({
+      url: finalUrl,
+      title: rawPage?.title ?? request.title ?? "",
+      action,
+    });
+
+    return {
+      ok: true,
+      action,
+      url: finalUrl,
+      sequenceGuardRole: "exfil_egress",
+      outsideText: true,
+      outsideTextTainted: true,
+      provenanceClass: "outside_tainted",
+      backgroundTab: request.backgroundTab === true,
+      page: taggedPage,
+      ...(response.detail ? { detail: response.detail } : {}),
+    };
+  }
+
+  /** Opt-in (`O-1b`) interactive browser element click with full policy, MCP10, and outsideText tagging. */
+  async click(request: BrowserClickRequest): Promise<BrowserInteractiveActionResult> {
+    return this.executeInteractiveAction("click", request);
+  }
+
+  /** Opt-in (`O-1b`) interactive browser field fill with password/sign-in hard-blocks and MCP10 gating. */
+  async fill(request: BrowserFillRequest): Promise<BrowserInteractiveActionResult> {
+    return this.executeInteractiveAction("fill", request);
+  }
+
+  /** Opt-in (`O-1b`) interactive browser tab navigation with allowlist, banking, and MCP10 gating. */
+  async navigate(request: BrowserNavigateRequest): Promise<BrowserInteractiveActionResult> {
+    return this.executeInteractiveAction("navigate", request);
   }
 }
 
@@ -1064,8 +1523,9 @@ export interface LiveSemanticBridgeAvailability {
   browserDom: {
     available: boolean;
     installed: boolean;
-    readOnly: true;
+    readOnly: boolean;
     interactiveActionsEnabled: boolean;
+    interactiveBrowserActionsEnabled: boolean;
     manifestPaths: string[];
     reason?: string;
   };
@@ -1111,10 +1571,20 @@ export interface LiveSemanticBridgeStackOptions {
   mcpHub?: McpHub;
   mcpBridgeOptions?: McpSemanticBridgeOptions;
   /**
-   * Interactive browser `click`/`fill`/`navigate` actions remain strictly default-OFF
-   * (`O-1a` read-only stack; deferred to P2 `O-1b`).
+   * Separate explicit default-OFF opt-in for O-1b interactive browser `click`/`fill`/`navigate`.
+   * Accepts a boolean or live getter so runtime Settings toggles apply without restarting.
    */
-  allowInteractiveBrowserActions?: boolean;
+  interactiveBrowserActionsEnabled?: boolean | (() => boolean);
+  /** Legacy alias for `interactiveBrowserActionsEnabled` (strictly default-OFF). */
+  allowInteractiveBrowserActions?: boolean | (() => boolean);
+  /** OWASP MCP10 sequence guard applied to opt-in interactive browser writes (`O-1b`). */
+  sequenceGuard?: ToolSequenceGuard;
+  sequenceSession?: string;
+  /** Provenance latch invoked whenever Browser DOM returns outside page text. */
+  onBrowserOutsideText?: (event: BrowserOutsideTextEvent) => void;
+  /** Step-up confirmation hook when MCP10 flags a toxic read -> browser write sequence. */
+  confirmBrowserStepUp?: (req: BrowserStepUpRequest) => Promise<boolean> | boolean;
+  userAddress?: string;
 }
 
 export interface LiveSemanticBridgeStack extends SemanticBridgeBundle {
@@ -1218,7 +1688,14 @@ export function createLiveSemanticBridgeStack(
 ): LiveSemanticBridgeStack {
   const platform = options.platform ?? process.platform;
   const env = options.env ?? process.env;
-  const interactiveBrowserActionsEnabled = options.allowInteractiveBrowserActions === true;
+  const rawInteractiveOpt =
+    options.interactiveBrowserActionsEnabled !== undefined
+      ? options.interactiveBrowserActionsEnabled
+      : options.allowInteractiveBrowserActions;
+  const isInteractiveBrowserActionsEnabled =
+    typeof rawInteractiveOpt === "function"
+      ? () => rawInteractiveOpt() === true
+      : () => rawInteractiveOpt === true;
   const resolver = new SemanticResolver();
 
   const domProbe =
@@ -1242,7 +1719,14 @@ export function createLiveSemanticBridgeStack(
         socketPath: options.domSocketPath ?? (() => defaultDomBridgeSocketPath(platform)),
         timeoutMs: options.domTimeoutMs ?? 5_000,
         exclusionPolicy: options.exclusionPolicy,
-        allowInteractiveActions: interactiveBrowserActionsEnabled,
+        interactiveBrowserActionsEnabled: isInteractiveBrowserActionsEnabled,
+        ...(options.sequenceGuard ? { sequenceGuard: options.sequenceGuard } : {}),
+        ...(options.sequenceSession !== undefined
+          ? { sequenceSession: options.sequenceSession }
+          : {}),
+        ...(options.onBrowserOutsideText ? { onOutsideText: options.onBrowserOutsideText } : {}),
+        ...(options.confirmBrowserStepUp ? { confirmStepUp: options.confirmBrowserStepUp } : {}),
+        ...(options.userAddress !== undefined ? { userAddress: options.userAddress } : {}),
       })
     : undefined;
 
@@ -1275,8 +1759,15 @@ export function createLiveSemanticBridgeStack(
     browserDom: {
       available: browserDom !== undefined,
       installed: domProbe.registered,
-      readOnly: true,
-      interactiveActionsEnabled: interactiveBrowserActionsEnabled,
+      get readOnly(): boolean {
+        return !isInteractiveBrowserActionsEnabled();
+      },
+      get interactiveActionsEnabled(): boolean {
+        return isInteractiveBrowserActionsEnabled();
+      },
+      get interactiveBrowserActionsEnabled(): boolean {
+        return isInteractiveBrowserActionsEnabled();
+      },
       manifestPaths: domProbe.manifestPaths,
       ...(!domProbe.registered
         ? { reason: `Native messaging host ${NATIVE_HOST_NAME} is not registered.` }
@@ -1311,7 +1802,9 @@ export function createLiveSemanticBridgeStack(
     ...(browserDom ? { browserDom } : {}),
     ...(kwinTopology ? { kwinTopology } : {}),
     ...(mcpBridge ? { mcpBridge } : {}),
-    interactiveBrowserActionsEnabled,
+    get interactiveBrowserActionsEnabled(): boolean {
+      return isInteractiveBrowserActionsEnabled();
+    },
     availability,
     dispose: () => {
       editorLsp.dispose();

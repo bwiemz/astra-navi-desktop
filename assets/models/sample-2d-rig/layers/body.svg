@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="hairGrad" x1="20%" y1="0%" x2="80%" y2="100%">
+      <stop offset="0%" stop-color="#4f46e5"/>
+      <stop offset="55%" stop-color="#312e81"/>
+      <stop offset="100%" stop-color="#1e1b4b"/>
+    </linearGradient>
+    <linearGradient id="skinGrad" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#fff4ec"/>
+      <stop offset="100%" stop-color="#fde2d1"/>
+    </linearGradient>
+    <linearGradient id="jacketGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1e293b"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="trimGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#a855f7"/>
+    </linearGradient>
+  </defs>
+  <!-- Back hair silhouette -->
+  <path d="M138 232 C122 308 134 398 164 434 L348 434 C378 398 390 308 374 232 C366 146 318 112 256 112 C194 112 146 146 138 232 Z" fill="url(#hairGrad)" stroke="#0f172a" stroke-width="5"/>
+  <!-- Shoulders & navigator tunic -->
+  <path d="M150 478 C158 394 196 356 256 356 C316 356 354 394 362 478 Z" fill="url(#jacketGrad)" stroke="#0f172a" stroke-width="5"/>
+  <path d="M214 358 L256 408 L298 358 L322 374 L256 446 L190 374 Z" fill="#e2e8f0" stroke="#0f172a" stroke-width="3.5"/>
+  <path d="M196 376 L256 436 L316 376" fill="none" stroke="url(#trimGrad)" stroke-width="5" stroke-linecap="round"/>
+  <polygon points="256,416 266,432 256,448 246,432" fill="#38bdf8" stroke="#0f172a" stroke-width="2.5"/>
+  <!-- Neck -->
+  <rect x="236" y="324" width="40" height="44" rx="16" fill="#f7d1bd" stroke="#0f172a" stroke-width="4"/>
+  <!-- Face -->
+  <path d="M168 230 C168 172 206 144 256 144 C306 144 344 172 344 230 C344 294 308 338 256 340 C204 338 168 294 168 230 Z" fill="url(#skinGrad)" stroke="#1e293b" stroke-width="4.5"/>
+  <!-- Front hair bangs & side locks -->
+  <path d="M148 240 C152 154 196 116 256 116 C316 116 360 154 364 240 C354 206 342 184 326 176 L312 222 L292 174 L268 220 L250 172 L222 222 L202 176 L184 214 C172 192 158 208 148 240 Z" fill="url(#hairGrad)" stroke="#0f172a" stroke-width="4.5" stroke-linejoin="round"/>
+  <!-- Hair highlight ribbon -->
+  <path d="M194 166 Q256 144 318 166" fill="none" stroke="#818cf8" stroke-width="6" stroke-linecap="round" stroke-opacity="0.55"/>
+  <!-- Side cyber hairpin -->
+  <rect x="314" y="176" width="24" height="9" rx="4.5" transform="rotate(24 326 180)" fill="#38bdf8" stroke="#0f172a" stroke-width="2"/>
+</svg>

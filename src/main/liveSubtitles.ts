@@ -146,6 +146,200 @@ class AdaptiveSubtitleVad implements SubtitleVadScorer {
   }
 }
 
+export type SubtitleTranslationBackend = "cpu-nmt" | "glossary" | "idle-llm" | "custom";
+
+export interface SubtitleTranslateLineRequest {
+  text: string;
+  sourceLanguage: string | null;
+  targetLanguage: string;
+  speaker: LiveSubtitlesSpeaker;
+  mode: LiveSubtitlesMode;
+  isFinal: boolean;
+  signal?: AbortSignal;
+}
+
+export interface SubtitleTranslateLineResult {
+  translatedText: string;
+  backend: SubtitleTranslationBackend;
+  /** GPU VRAM bytes consumed by this translation pass (0 for CPU/glossary NMT). */
+  vramBytes?: number;
+}
+
+/**
+ * Pluggable non-contending dual-line translator (`V-6b`).
+ * Prefer a tiny 0-VRAM CPU/glossary NMT pass or an idle-only local LLM strictly gated on
+ * `!isBrainTurnActive()` so live subtitles never contend with `LocalEngine` chat turns.
+ */
+export type SubtitleLineTranslator = (
+  request: SubtitleTranslateLineRequest,
+) =>
+  | Promise<SubtitleTranslateLineResult | string | null>
+  | SubtitleTranslateLineResult
+  | string
+  | null;
+
+export interface NonContendingSubtitleTranslatorOptions {
+  /** Preferred 0-VRAM CPU NMT pass (e.g. ONNX Marian/NLLB/CTranslate2 on CPU). */
+  cpuNmt?: (
+    request: SubtitleTranslateLineRequest,
+  ) => Promise<string | null> | string | null;
+  /** Optional custom 0-VRAM phrase glossary merged over the built-in gaming/stream glossary. */
+  glossary?: ReadonlyMap<string, string> | Readonly<Record<string, string>>;
+  /** Include built-in 0-VRAM JA→EN gaming/stream phrase glossary (default true). */
+  useBuiltInGlossary?: boolean;
+  /**
+   * Optional idle-only local LLM translator fallback. Strictly skipped whenever
+   * `isBrainTurnActive()` or `isLocalLlmBusy()` returns true so `LocalEngine` turns never stall.
+   */
+  idleLlmTranslate?: (
+    request: SubtitleTranslateLineRequest,
+  ) => Promise<string | null> | string | null;
+  /** Live predicate returning true while `LocalEngine` / `Brain` is executing a chat turn. */
+  isBrainTurnActive?: () => boolean;
+  /** Optional live guard returning true when GPU/local LLM is busy (e.g. fullscreen game). */
+  isLocalLlmBusy?: () => boolean;
+  /** Callback notified when an idle-LLM pass is skipped to avoid contending with `LocalEngine`. */
+  onContentionSkipped?: () => void;
+}
+
+export interface SubtitleTranslationStats {
+  translatedLinesCount: number;
+  skippedContendingCount: number;
+  lastTranslationBackend: SubtitleTranslationBackend | null;
+}
+
+/** Lightweight 0-VRAM built-in Japanese→English callout/dialogue glossary (strictly in RAM). */
+export const DEFAULT_JA_EN_SUBTITLE_GLOSSARY: Readonly<Record<string, string>> = {
+  おはよう: "Good morning",
+  おはようございます: "Good morning",
+  こんにちは: "Hello",
+  こんばんは: "Good evening",
+  お疲れ様: "Good work",
+  お疲れ様です: "Good work today",
+  お疲れ様でした: "Great job today",
+  ありがとう: "Thank you",
+  ありがとうございます: "Thank you very much",
+  ごめんなさい: "I'm sorry",
+  すみません: "Excuse me",
+  ちょっと待って: "Wait a second",
+  待って: "Wait",
+  気をつけて: "Be careful",
+  危ない: "Watch out!",
+  大丈夫: "It's okay",
+  大丈夫ですか: "Are you okay?",
+  分かりました: "Understood",
+  わかった: "Got it",
+  了解: "Roger that",
+  ナイス: "Nice!",
+  ナイスファイト: "Nice fight!",
+  ナイスショット: "Nice shot!",
+  やった: "We did it!",
+  やばい: "Uh oh!",
+  助けて: "Help me!",
+  回復して: "Heal me!",
+  後ろ: "Behind you!",
+  左: "Left!",
+  右: "Right!",
+  行くぞ: "Let's go!",
+  行きましょう: "Let's go!",
+  準備完了: "Ready!",
+  マッチングしました: "Match found!",
+};
+
+function normalizeGlossaryKey(raw: string): string {
+  return raw
+    .trim()
+    .replace(/(?<![。、！？!?.,\s])[。、！？!?.,\s]+$/u, "")
+    .replace(/^[「『"']|[」』"']$/gu, "")
+    .trim();
+}
+
+/** Creates a 0-VRAM CPU glossary translator strictly in RAM (never blocks or allocates GPU VRAM). */
+export function createDefaultCpuGlossaryTranslator(
+  customGlossary?: ReadonlyMap<string, string> | Readonly<Record<string, string>>,
+  useBuiltIn = true,
+): (request: SubtitleTranslateLineRequest) => SubtitleTranslateLineResult | null {
+  const dict = new Map<string, string>();
+  if (useBuiltIn) {
+    for (const [k, v] of Object.entries(DEFAULT_JA_EN_SUBTITLE_GLOSSARY)) {
+      dict.set(normalizeGlossaryKey(k), v);
+    }
+  }
+  if (customGlossary) {
+    const entries =
+      customGlossary instanceof Map
+        ? [...customGlossary.entries()]
+        : Object.entries(customGlossary);
+    for (const [k, v] of entries) {
+      const nk = normalizeGlossaryKey(k);
+      const nv = v.trim();
+      if (nk && nv) dict.set(nk, nv);
+    }
+  }
+  return (request) => {
+    if (request.targetLanguage.toLowerCase() !== "en") return null;
+    const key = normalizeGlossaryKey(request.text);
+    if (!key) return null;
+    const hit = dict.get(key);
+    if (!hit) return null;
+    return { translatedText: hit, backend: "glossary", vramBytes: 0 };
+  };
+}
+
+/**
+ * Builds a tiered `V-6b` non-contending dual-line translator:
+ * 1. Preferred 0-VRAM `cpuNmt` pass (works even during active conversation turns).
+ * 2. 0-VRAM CPU/glossary lookup (instant, 0 GPU VRAM).
+ * 3. Idle-only local LLM pass strictly gated on `!isBrainTurnActive() && !isLocalLlmBusy()`
+ *    and `request.isFinal === true` — NEVER contending with active `LocalEngine` chat turns.
+ */
+export function createNonContendingSubtitleTranslator(
+  options: NonContendingSubtitleTranslatorOptions,
+): SubtitleLineTranslator {
+  const glossaryFn =
+    options.useBuiltInGlossary !== false || options.glossary !== undefined
+      ? createDefaultCpuGlossaryTranslator(options.glossary, options.useBuiltInGlossary !== false)
+      : null;
+
+  return async (request): Promise<SubtitleTranslateLineResult | null> => {
+    if (request.signal?.aborted) return null;
+    const trimmed = request.text.trim();
+    if (!trimmed) return null;
+
+    // 1. Preferred 0-VRAM CPU NMT pass (never contends with LocalEngine GPU/session).
+    if (options.cpuNmt) {
+      const cpuOut = await options.cpuNmt(request);
+      if (request.signal?.aborted) return null;
+      const clean = typeof cpuOut === "string" ? cpuOut.trim() : "";
+      if (clean) {
+        return { translatedText: clean, backend: "cpu-nmt", vramBytes: 0 };
+      }
+    }
+
+    // 2. 0-VRAM in-RAM glossary pass.
+    if (glossaryFn) {
+      const hit = glossaryFn(request);
+      if (hit) return hit;
+    }
+
+    // 3. Idle-only local LLM pass: strictly gated on `!isBrainTurnActive()` & final captions only.
+    if (options.idleLlmTranslate && request.isFinal) {
+      if (options.isBrainTurnActive?.() === true || options.isLocalLlmBusy?.() === true) {
+        options.onContentionSkipped?.();
+        return null;
+      }
+      const llmOut = await options.idleLlmTranslate(request);
+      if (request.signal?.aborted) return null;
+      const clean = typeof llmOut === "string" ? llmOut.trim() : "";
+      if (clean) {
+        return { translatedText: clean, backend: "idle-llm" };
+      }
+    }
+
+    return null;
+  };
+}
+
 export interface LiveSubtitlesGateState {
   config: LiveSubtitlesConfig;
   handsOff: boolean;
@@ -163,6 +357,20 @@ export interface LiveSubtitlesControllerOptions {
   getTranscriber(): SubtitleTranscriberLike | null;
   /** Dedicated click-through overlay window controller. */
   overlay: SubtitlesOverlayTarget;
+  /** Optional pluggable non-contending dual-line translator (`V-6b`). */
+  translateLine?: SubtitleLineTranslator;
+  /** Live predicate returning true while `Brain`/`LocalEngine` is executing a conversation turn. */
+  isBrainTurnActive?: () => boolean;
+  /**
+   * Set true if the provided `translateLine` uses `LocalEngine` directly so the controller skips
+   * calling it whenever `isBrainTurnActive()` is true (default false for 0-VRAM CPU/glossary NMT).
+   */
+  translationContendsWithBrain?: boolean;
+  /**
+   * When true and `translateLine` is configured, Whisper runs a single fast `transcribe` pass and
+   * `translateLine` produces the English dual-line translation (falling back cleanly to source).
+   */
+  preferExternalDualLineTranslation?: boolean;
   /** Optional platform check override for spawning local mic `parec` in Calls mode. */
   platform?: NodeJS.Platform;
   /** Optional custom `ShipEars` spawn for deterministic local mic capture tests. */
@@ -255,6 +463,11 @@ export class LiveSubtitlesController {
   private droppedHallucinations = 0;
   private droppedEchoDuplicates = 0;
   private totalChunksProcessed = 0;
+  private translatedLinesCount = 0;
+  private skippedContendingCount = 0;
+  private lastTranslationBackend: SubtitleTranslationBackend | null = null;
+  private activeTranslationAbort: AbortController | null = null;
+  private activeTranslationSpeaker: LiveSubtitlesSpeaker | null = null;
 
   private speakerEars: ShipEars | null = null;
   private unsubscribeSpeaker: (() => void) | null = null;
@@ -287,6 +500,15 @@ export class LiveSubtitlesController {
 
   get overlayBackend(): LiveSubtitlesOverlayBackend {
     return this.options.overlay.backend;
+  }
+
+  /** Returns RAM-only V-6b dual-line translator statistics (0 disk persistence). */
+  getTranslationStats(): SubtitleTranslationStats {
+    return {
+      translatedLinesCount: this.translatedLinesCount,
+      skippedContendingCount: this.skippedContendingCount,
+      lastTranslationBackend: this.lastTranslationBackend,
+    };
   }
 
   get isActive(): boolean {
@@ -387,7 +609,12 @@ export class LiveSubtitlesController {
     // Mode changed while active -> rebuild chunker cadence and clear stale captions cleanly.
     if (prevMode !== this.config.mode) {
       this.epoch += 1;
+      this.activeTranslationAbort?.abort();
+      this.activeTranslationAbort = null;
+      this.activeTranslationSpeaker = null;
+      for (const pending of this.finalQueue) pending.event.samples.fill(0);
       this.finalQueue.length = 0;
+      this.latestPartialJob?.event.samples.fill(0);
       this.latestPartialJob = null;
       this.speakerChunker.reset();
       this.localChunker.reset();
@@ -609,13 +836,20 @@ export class LiveSubtitlesController {
     this.localLeftover.fill(0);
     this.localLeftover = new Float32Array(0);
     this.vad.reset("local");
-    // Drop any queued local decode jobs immediately on mute/disable.
+    // Drop any queued local decode jobs immediately on mute/disable and abort any in-flight local translation.
+    if (this.activeTranslationSpeaker === "local") {
+      this.activeTranslationAbort?.abort();
+      this.activeTranslationAbort = null;
+      this.activeTranslationSpeaker = null;
+    }
     for (let i = this.finalQueue.length - 1; i >= 0; i -= 1) {
       if (this.finalQueue[i]?.speaker === "local") {
+        this.finalQueue[i]?.event.samples.fill(0);
         this.finalQueue.splice(i, 1);
       }
     }
     if (this.latestPartialJob?.speaker === "local") {
+      this.latestPartialJob.event.samples.fill(0);
       this.latestPartialJob = null;
     }
   }
@@ -626,6 +860,9 @@ export class LiveSubtitlesController {
     errorDetail?: string,
   ): void {
     this.epoch += 1;
+    this.activeTranslationAbort?.abort();
+    this.activeTranslationAbort = null;
+    this.activeTranslationSpeaker = null;
     this.state = nextState;
     this.pauseReason = pauseReason;
     if (errorDetail !== undefined) this.lastError = errorDetail;
@@ -644,7 +881,9 @@ export class LiveSubtitlesController {
     this.speakerLeftover = new Float32Array(0);
     this.vad.reset();
 
+    for (const pending of this.finalQueue) pending.event.samples.fill(0);
     this.finalQueue.length = 0;
+    this.latestPartialJob?.event.samples.fill(0);
     this.latestPartialJob = null;
     this.captions.clear();
     this.clearFadeTimer();
@@ -756,8 +995,20 @@ export class LiveSubtitlesController {
 
   private buildProcessOptions(job: PendingDecodeJob): ClipProcessOptions {
     const isFinal = job.event.kind === "final";
+    const externalDualLine =
+      this.options.preferExternalDualLineTranslation === true &&
+      this.options.translateLine !== undefined;
     switch (job.mode) {
       case "ja-en":
+        if (externalDualLine) {
+          return {
+            task: "transcribe",
+            language: "ja",
+            includeOriginal: false,
+            noRepeatNgramSize: 4,
+            maxNewTokens: 128,
+          };
+        }
         return {
           task: "translate",
           language: "ja",
@@ -766,6 +1017,15 @@ export class LiveSubtitlesController {
           maxNewTokens: 128,
         };
       case "auto-en":
+        if (externalDualLine) {
+          return {
+            task: "transcribe",
+            language: "auto",
+            includeOriginal: false,
+            noRepeatNgramSize: 4,
+            maxNewTokens: 128,
+          };
+        }
         return {
           task: "translate",
           language: "auto",
@@ -782,6 +1042,15 @@ export class LiveSubtitlesController {
           maxNewTokens: 128,
         };
       case "calls":
+        if (externalDualLine && job.callsTranslateToEnglish) {
+          return {
+            task: "transcribe",
+            language: "auto",
+            includeOriginal: false,
+            noRepeatNgramSize: 4,
+            maxNewTokens: 128,
+          };
+        }
         return {
           task: job.callsTranslateToEnglish ? "translate" : "transcribe",
           language: "auto",
@@ -789,6 +1058,90 @@ export class LiveSubtitlesController {
           noRepeatNgramSize: 4,
           maxNewTokens: 128,
         };
+    }
+  }
+
+  private shouldRunLineTranslator(job: PendingDecodeJob, result: ClipProcessResult): boolean {
+    if (!this.options.translateLine) return false;
+    const wantsTranslation =
+      job.mode === "ja-en" ||
+      job.mode === "auto-en" ||
+      (job.mode === "calls" && job.callsTranslateToEnglish);
+    if (!wantsTranslation) return false;
+    const lang = (result.language ?? "").trim().toLowerCase();
+    if (lang === "en" && result.translated) return false;
+    if (this.options.preferExternalDualLineTranslation === true) return true;
+    return job.dualLine && (Boolean(result.originalText?.trim()) || !result.translated);
+  }
+
+  private async runOptionalLineTranslation(
+    job: PendingDecodeJob,
+    result: ClipProcessResult,
+  ): Promise<{ text: string; originalText: string | null; translated: boolean }> {
+    const fallback = {
+      text: result.text,
+      originalText: result.originalText ?? null,
+      translated: result.translated,
+    };
+    const translator = this.options.translateLine;
+    if (!translator || !this.shouldRunLineTranslator(job, result)) {
+      return fallback;
+    }
+    const sourceLine = (result.originalText?.trim() || result.text.trim());
+    if (!sourceLine) return fallback;
+
+    // Never contend with an active LocalEngine brain turn when the configured translator uses the brain LLM.
+    if (
+      this.options.translationContendsWithBrain === true &&
+      this.options.isBrainTurnActive?.() === true
+    ) {
+      this.skippedContendingCount += 1;
+      return fallback;
+    }
+
+    const abort = new AbortController();
+    this.activeTranslationAbort = abort;
+    this.activeTranslationSpeaker = job.speaker;
+    try {
+      const rawOut = await translator({
+        text: sourceLine,
+        sourceLanguage: result.language ?? (job.mode === "ja-en" ? "ja" : null),
+        targetLanguage: "en",
+        speaker: job.speaker,
+        mode: job.mode,
+        isFinal: job.event.kind === "final",
+        signal: abort.signal,
+      });
+      if (abort.signal.aborted || job.epoch !== this.epoch || !this.canProcessAudio()) {
+        return fallback;
+      }
+      if (job.speaker === "local" && !this.shouldCaptureLocalMic()) {
+        return fallback;
+      }
+      if (rawOut === null || rawOut === undefined) {
+        return fallback;
+      }
+      const translatedText =
+        typeof rawOut === "string" ? rawOut.trim() : rawOut.translatedText.trim();
+      const backend: SubtitleTranslationBackend =
+        typeof rawOut === "string" ? "custom" : rawOut.backend;
+      if (!translatedText) return fallback;
+
+      this.translatedLinesCount += 1;
+      this.lastTranslationBackend = backend;
+      return {
+        text: translatedText,
+        originalText: job.dualLine ? sourceLine : null,
+        translated: true,
+      };
+    } catch {
+      // Never drop a caption if optional NMT/idle-LLM translation fails or aborts.
+      return fallback;
+    } finally {
+      if (this.activeTranslationAbort === abort) {
+        this.activeTranslationAbort = null;
+        this.activeTranslationSpeaker = null;
+      }
     }
   }
 
@@ -806,6 +1159,10 @@ export class LiveSubtitlesController {
       if (job.epoch !== this.epoch || !this.canProcessAudio()) return;
       if (job.speaker === "local" && !this.shouldCaptureLocalMic()) return;
 
+      const translatedCaption = await this.runOptionalLineTranslation(job, result);
+      if (job.epoch !== this.epoch || !this.canProcessAudio()) return;
+      if (job.speaker === "local" && !this.shouldCaptureLocalMic()) return;
+
       this.whisperReady = true;
       this.whisperModelMissing = false;
       this.lastLatencyMs = result.latencyMs;
@@ -814,10 +1171,10 @@ export class LiveSubtitlesController {
 
       const applied = this.captions.apply({
         speaker: job.speaker,
-        text: result.text,
-        originalText: result.originalText,
+        text: translatedCaption.text,
+        originalText: translatedCaption.originalText,
         language: result.language,
-        translated: result.translated,
+        translated: translatedCaption.translated,
         isFinal: job.event.kind === "final",
         nowMs: this.now(),
         fadeMs: Math.round(this.config.fadeSeconds * 1000),

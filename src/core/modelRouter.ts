@@ -1,13 +1,20 @@
+import { request as httpsRequest } from "node:https";
+import type { TLSSocket } from "node:tls";
 import type { ChatHistoryItem } from "node-llama-cpp";
 import {
   buildStitchPrompt,
+  CascadeController,
   DEFAULT_CASCADE_CONFIG,
   EscalationRefusedError,
-  shouldEscalate,
   type CascadeConfig,
-  type CascadeDecision,
+  type CascadeEscalationTarget,
   type PlannedToolCall,
 } from "./cascade.ts";
+import {
+  appendCloudProfileCardToSystemPrompt,
+  type CloudProfileCardStore,
+} from "./cloudProfileCard.ts";
+import type { CostAuditLog } from "./costAudit.ts";
 import {
   DataRoutingPolicy,
   DataRoutingPolicyViolationError,
@@ -19,7 +26,9 @@ import {
   findExclusionPolicyViolation,
   type PrivacySignalBuckets,
 } from "./exclusionPolicy.ts";
+import type { GameWatch } from "./gameWatch.ts";
 import { scrubTextForCloud } from "./hybridPipeline.ts";
+import { certDerSha256, fingerprintsEqual } from "./lanOffload.ts";
 import type { ProvenanceClass } from "./memory.ts";
 import {
   adapterCallTarget,
@@ -44,6 +53,7 @@ import { listCloudModels } from "./providers/catalog.ts";
 import { MlxAdapter } from "./providers/mlx.ts";
 import { OpenAiAdapter } from "./providers/openai.ts";
 import {
+  assertProviderClassificationAllowed,
   isLocalOnlyLocality,
   type DataClassification,
   type ModelSpec,
@@ -53,6 +63,8 @@ import {
   type ProviderLocality,
   type ProviderResponse,
 } from "./providers/types.ts";
+import type { ResourceGovernor } from "./resourceGovernor.ts";
+import { isPrivateLanHost } from "./workerMesh.ts";
 
 export interface ModelBinding {
   taskId: string;
@@ -73,6 +85,10 @@ export interface TaskRoutingContext {
   dataKinds?: readonly string[];
   dataClassification?: DataClassification;
   strictPinned?: boolean;
+  /** True when the session has read local-only data (blocks off-machine failover, escalation, and cloud profile card). */
+  sessionReadLocalOnly?: boolean;
+  /** True when the session/turn carries untrusted/outside/visual taint (blocks cloud profile card). */
+  tainted?: boolean;
 }
 
 export interface ResolvedTaskRoute {
@@ -90,6 +106,394 @@ export interface ResolvedTaskRoute {
      */
     locality?: ProviderLocality;
   };
+  /** Set when fullscreen gaming failed over a local GPU binding to a TLS-pinned private LAN inference server. */
+  failoverFrom?: {
+    provider: ProviderKind;
+    modelId: string;
+    reason: string;
+    gameName?: string | null;
+  };
+}
+
+/**
+ * Optional Game-Mode LAN GPU Failover configuration (`R-7`).
+ * Strictly OFF by default (`enabled: false`), requires `https://` on a private LAN host
+ * (`isPrivateLanHost`) plus a 64-hex DER SHA-256 TLS certificate pin enforced pre-transmit on
+ * `secureConnect`, and always honors `modelCallGate`, `sessionReadLocalOnly`, `DataRoutingPolicy`,
+ * and `ExclusionPolicy` (never silent egress).
+ */
+export interface GameModeLanFailoverConfig {
+  /** Strictly OFF by default. */
+  enabled: boolean;
+  /** Private LAN HTTPS OpenAI-compatible server URL (e.g. `https://192.168.1.50:8443/v1`). */
+  baseUrl: string;
+  /** Model ID served by the LAN GPU host. */
+  modelId: string;
+  /** Mandatory 64-hex SHA-256 digest of the peer server certificate DER, checked on `secureConnect`. */
+  tlsCertSha256: string;
+  /** Optional bearer token / API key for the LAN inference server. */
+  apiKey?: string;
+  preset?: OpenAiServerPreset;
+  /** Optional mTLS client certificate / key / CA PEMs. */
+  clientCertPem?: string;
+  clientKeyPem?: string;
+  caCertPem?: string;
+  timeoutMs?: number;
+}
+
+export interface PinnedLanTargetConfig {
+  baseUrl: string;
+  tlsCertSha256: string;
+  clientCertPem?: string;
+  clientKeyPem?: string;
+  caCertPem?: string;
+  timeoutMs?: number;
+}
+
+export interface ValidatedPinnedLanTarget {
+  origin: string;
+  apiBaseUrl: string;
+  hostname: string;
+  port: number;
+  expectedPinSha256: string;
+}
+
+function normalizePinSha256(raw: string): string {
+  return raw.replace(/[^0-9a-fA-F]/g, "").toLowerCase();
+}
+
+/**
+ * Validates that a LAN inference failover/escalation target uses `https://` on a verified
+ * private LAN host (`isPrivateLanHost`), carries no embedded credentials, and specifies a
+ * full 64-hex DER SHA-256 TLS certificate pin.
+ */
+export function validatePinnedLanTarget(
+  rawUrl: string,
+  tlsCertSha256: string,
+): ValidatedPinnedLanTarget {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    throw new Error("Pinned LAN inference URL is empty.");
+  }
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid pinned LAN inference URL: "${trimmed}".`);
+  }
+  if (url.protocol !== "https:") {
+    throw new Error(
+      `Pinned LAN inference server must use https:// (got ${url.protocol}); plaintext http:// is refused.`,
+    );
+  }
+  if (url.username || url.password) {
+    throw new Error("Pinned LAN inference URL must not embed credentials.");
+  }
+  const hostname = url.hostname.replace(/^\[(.*)\]$/, "$1").toLowerCase();
+  if (!hostname || !isPrivateLanHost(hostname)) {
+    throw new Error(
+      `Refused non-LAN host "${hostname || rawUrl}" for pinned LAN inference failover; only private LAN hosts are allowed.`,
+    );
+  }
+  const checked = classifyInferenceEndpoint(trimmed);
+  if (!checked.ok) {
+    throw new Error(`Unsafe pinned LAN inference endpoint: ${checked.reason}`);
+  }
+  const expectedPinSha256 = normalizePinSha256(tlsCertSha256);
+  if (expectedPinSha256.length !== 64) {
+    throw new Error(
+      "Pinned LAN inference server requires a full 64-hex DER SHA-256 tlsCertSha256 certificate pin.",
+    );
+  }
+  const port = url.port ? Number.parseInt(url.port, 10) : 443;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`Invalid pinned LAN inference port: ${port}.`);
+  }
+  return {
+    origin: url.origin,
+    apiBaseUrl: checked.apiBaseUrl,
+    hostname,
+    port,
+    expectedPinSha256,
+  };
+}
+
+/**
+ * Creates a `fetch`-compatible HTTPS transport pinned to a private LAN server's DER SHA-256
+ * certificate digest. Enforces pre-transmit pin verification on `secureConnect` before writing
+ * HTTP headers/body bytes to the TLS socket, and refuses redirects and cross-origin URLs.
+ */
+export function createPinnedLanFetch(config: PinnedLanTargetConfig): typeof fetch {
+  const validated = validatePinnedLanTarget(config.baseUrl, config.tlsCertSha256);
+  const timeoutMs = Math.max(1_000, config.timeoutMs ?? 30_000);
+
+  return async (input, init): Promise<Response> => {
+    const rawTarget =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+    const reqUrl = new URL(rawTarget);
+    if (reqUrl.origin !== validated.origin) {
+      throw new Error(
+        `Refused cross-origin request to "${reqUrl.origin}"; pinned LAN transport is bound strictly to "${validated.origin}".`,
+      );
+    }
+    const method = (init?.method ?? "GET").toUpperCase();
+    const headersObj: Record<string, string> = {};
+    if (init?.headers) {
+      const h = new Headers(init.headers);
+      h.forEach((value, key) => {
+        headersObj[key] = value;
+      });
+    }
+    let bodyBuf: Buffer | undefined;
+    if (typeof init?.body === "string") {
+      bodyBuf = Buffer.from(init.body, "utf8");
+    } else if (init?.body instanceof Uint8Array) {
+      bodyBuf = Buffer.from(init.body);
+    } else if (init?.body instanceof ArrayBuffer) {
+      bodyBuf = Buffer.from(init.body);
+    }
+    if (bodyBuf && !headersObj["content-length"]) {
+      headersObj["content-length"] = String(bodyBuf.length);
+    }
+
+    return new Promise<Response>((resolve, reject) => {
+      let settled = false;
+      let requestSent = false;
+      const fail = (err: Error): void => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      };
+
+      const verifyAndSend = (tlsSocket: TLSSocket): void => {
+        if (settled || requestSent) return;
+        const peerCert = tlsSocket.getPeerCertificate(true);
+        if (!peerCert.raw || peerCert.raw.length === 0) {
+          const err = new Error("Pinned LAN inference server did not present a TLS certificate.");
+          tlsSocket.destroy(err);
+          fail(err);
+          return;
+        }
+        const actualSha = certDerSha256(peerCert.raw);
+        if (!fingerprintsEqual(actualSha, validated.expectedPinSha256)) {
+          const err = new Error(
+            `Pinned LAN inference server TLS certificate mismatch (expected ${validated.expectedPinSha256.slice(0, 12)}…, got ${actualSha.slice(0, 12)}…).`,
+          );
+          tlsSocket.destroy(err);
+          fail(err);
+          return;
+        }
+        requestSent = true;
+        // Write request body ONLY AFTER pre-transmit DER SHA-256 verification succeeds!
+        if (bodyBuf && bodyBuf.length > 0) {
+          req.write(bodyBuf);
+        }
+        req.end();
+      };
+
+      const req = httpsRequest(
+        {
+          host: validated.hostname,
+          port: validated.port,
+          path: `${reqUrl.pathname}${reqUrl.search}`,
+          method,
+          headers: headersObj,
+          ...(config.clientCertPem ? { cert: config.clientCertPem } : {}),
+          ...(config.clientKeyPem ? { key: config.clientKeyPem } : {}),
+          ...(config.caCertPem ? { ca: config.caCertPem } : {}),
+          // Pin verification is enforced pre-transmit on `secureConnect` AND in `checkServerIdentity` when CA is set.
+          rejectUnauthorized: Boolean(config.caCertPem),
+          checkServerIdentity: (_hostname, cert) => {
+            if (!cert.raw || cert.raw.length === 0) {
+              return new Error("Pinned LAN inference server did not present a TLS certificate.");
+            }
+            const actualSha = certDerSha256(cert.raw);
+            if (!fingerprintsEqual(actualSha, validated.expectedPinSha256)) {
+              return new Error(
+                `Pinned LAN inference server TLS certificate mismatch (expected ${validated.expectedPinSha256.slice(0, 12)}…, got ${actualSha.slice(0, 12)}…).`,
+              );
+            }
+            return undefined;
+          },
+          agent: false,
+          timeout: timeoutMs,
+        },
+        (res) => {
+          const tlsSocket = res.socket as TLSSocket;
+          const peerCert = tlsSocket.getPeerCertificate(true);
+          if (!peerCert.raw || peerCert.raw.length === 0) {
+            req.destroy();
+            fail(new Error("Pinned LAN inference server certificate missing after TLS handshake."));
+            return;
+          }
+          const actualSha = certDerSha256(peerCert.raw);
+          if (!fingerprintsEqual(actualSha, validated.expectedPinSha256)) {
+            req.destroy();
+            fail(new Error("Pinned LAN inference server TLS certificate mismatch."));
+            return;
+          }
+          const status = res.statusCode ?? 500;
+          if (status >= 300 && status < 400 && res.headers.location) {
+            req.destroy();
+            fail(
+              new Error(
+                `Pinned LAN inference server attempted redirect (HTTP ${status}); redirects are refused.`,
+              ),
+            );
+            return;
+          }
+          const resHeaders = new Headers();
+          for (const [k, v] of Object.entries(res.headers)) {
+            if (Array.isArray(v)) {
+              for (const item of v) resHeaders.append(k, item);
+            } else if (typeof v === "string") {
+              resHeaders.set(k, v);
+            }
+          }
+          const contentType = resHeaders.get("content-type") ?? "";
+          if (contentType.includes("text/event-stream")) {
+            const stream = new ReadableStream<Uint8Array>({
+              start(controller) {
+                res.on("data", (chunk: Buffer) => controller.enqueue(new Uint8Array(chunk)));
+                res.on("end", () => controller.close());
+                res.on("error", (err) => controller.error(err));
+              },
+              cancel() {
+                res.destroy();
+              },
+            });
+            if (!settled) {
+              settled = true;
+              resolve(new Response(stream, { status, headers: resHeaders }));
+            }
+            return;
+          }
+          const chunks: Buffer[] = [];
+          res.on("data", (chunk: Buffer) => chunks.push(chunk));
+          res.on("end", () => {
+            if (settled) return;
+            settled = true;
+            resolve(new Response(Buffer.concat(chunks), { status, headers: resHeaders }));
+          });
+          res.on("error", (err) => fail(err));
+        },
+      );
+
+      req.on("socket", (rawSocket) => {
+        const tlsSocket = rawSocket as TLSSocket;
+        if (tlsSocket.encrypted && tlsSocket.getPeerCertificate(true).raw?.length) {
+          verifyAndSend(tlsSocket);
+        } else {
+          tlsSocket.once("secureConnect", () => verifyAndSend(tlsSocket));
+        }
+      });
+
+      const onAbort = (): void => {
+        const err = new Error("Pinned LAN inference request aborted.");
+        err.name = "AbortError";
+        req.destroy(err);
+        fail(err);
+      };
+      if (init?.signal) {
+        if (init.signal.aborted) {
+          onAbort();
+          return;
+        }
+        init.signal.addEventListener("abort", onAbort, { once: true });
+        req.once("close", () => init.signal?.removeEventListener("abort", onAbort));
+      }
+
+      req.on("timeout", () => {
+        const err = new Error(`Pinned LAN inference request timed out after ${timeoutMs} ms.`);
+        req.destroy(err);
+        fail(err);
+      });
+      req.on("error", (err) => fail(err));
+    });
+  };
+}
+
+/**
+ * `ProviderAdapter` wrapping an HTTPS private LAN OpenAI-compatible inference server with
+ * mandatory pre-transmit DER SHA-256 TLS certificate pinning and strict `private-lan` locality
+ * (so `modelCallGate`, `sessionReadLocalOnly`, `DataRoutingPolicy`, and `ExclusionPolicy` are
+ * always enforced even when pointing at loopback in offline tests).
+ */
+export class PinnedLanOpenAiAdapter implements ProviderAdapter {
+  readonly id = "openai" as const;
+  readonly locality = "private-lan" as const;
+  private readonly inner: OpenAiAdapter;
+  private readonly defaultModel: string;
+  private readonly apiBaseUrl: string;
+  readonly expectedCertSha256: string;
+
+  constructor(config: Omit<GameModeLanFailoverConfig, "enabled"> & { fetchImpl?: typeof fetch }) {
+    const validated = validatePinnedLanTarget(config.baseUrl, config.tlsCertSha256);
+    this.apiBaseUrl = validated.apiBaseUrl;
+    this.expectedCertSha256 = validated.expectedPinSha256;
+    this.defaultModel = config.modelId.trim() || "auto";
+    const pinnedFetch =
+      config.fetchImpl ??
+      createPinnedLanFetch({
+        baseUrl: config.baseUrl,
+        tlsCertSha256: config.tlsCertSha256,
+        clientCertPem: config.clientCertPem,
+        clientKeyPem: config.clientKeyPem,
+        caCertPem: config.caCertPem,
+        timeoutMs: config.timeoutMs,
+      });
+    this.inner = new OpenAiAdapter({
+      baseUrl: config.baseUrl,
+      model: this.defaultModel,
+      apiKey: config.apiKey ?? "",
+      preset: config.preset ?? "llama-server",
+      fetchImpl: pinnedFetch,
+    });
+  }
+
+  getModelSpec(modelId = this.defaultModel): ModelSpec {
+    const innerSpec = this.inner.getModelSpec(modelId);
+    return {
+      ...innerSpec,
+      locality: "private-lan",
+      baseUrl: this.apiBaseUrl,
+      label: `${modelId || this.defaultModel} (TLS-pinned LAN GPU)`,
+    };
+  }
+
+  isAvailable(): Promise<{ ok: boolean; reason?: string }> {
+    return this.inner.isAvailable();
+  }
+
+  async complete(req: ProviderCompletionRequest): Promise<ProviderResponse> {
+    assertProviderClassificationAllowed(req.dataClassification, this.locality, this.id);
+    const res = await this.inner.complete({
+      ...req,
+      modelId: req.modelId?.trim() || this.defaultModel,
+    });
+    return { ...res, locality: "private-lan" };
+  }
+
+  createSession(options: {
+    taskId: string;
+    modelId: string;
+    systemPrompt: string;
+    dataClassification?: DataClassification;
+  }): ChatSessionLike {
+    assertProviderClassificationAllowed(
+      options.dataClassification ?? "workspace",
+      this.locality,
+      this.id,
+    );
+    return this.inner.createSession({
+      ...options,
+      modelId: options.modelId?.trim() || this.defaultModel,
+    });
+  }
 }
 
 export interface ModelRouterOptions {
@@ -99,7 +503,12 @@ export interface ModelRouterOptions {
   offlineCoordinator?: OfflineCoordinator;
   initialBindings?: readonly ModelBinding[];
   cascadeConfig?: CascadeConfig;
-  escalationTarget?: { provider: ProviderKind; modelId: string };
+  cascadeController?: CascadeController;
+  escalationTarget?: CascadeEscalationTarget;
+  resourceGovernor?: ResourceGovernor;
+  gameModeLanFailover?: GameModeLanFailoverConfig;
+  cloudProfileCard?: CloudProfileCardStore;
+  costAudit?: CostAuditLog | (() => CostAuditLog | null);
   userAddress?: () => string;
   home?: string;
   userName?: string;
@@ -148,6 +557,8 @@ function mergeRoutingContext(
   if (provenance) merged.provenance = provenance;
   if (dataKinds) merged.dataKinds = dataKinds;
   if (extra.dataClassification === "local-only") merged.dataClassification = "local-only";
+  if (extra.sessionReadLocalOnly === true) merged.sessionReadLocalOnly = true;
+  if (extra.tainted === true) merged.tainted = true;
   return merged;
 }
 
@@ -169,6 +580,7 @@ interface EscalationInput {
   text: string;
   primaryReply: string;
   toolResults: readonly { tool: string; result: string }[];
+  plannedToolCalls: readonly PlannedToolCall[];
   /**
    * The session has read something that stays on this computer (a memory, a connector
    * record...), in this turn or an earlier one: any reply of it may quote that.
@@ -198,7 +610,7 @@ function callsLocalOnlyTool(item: ChatHistoryItem): boolean {
 class CascadeAwareSession implements ChatSessionLike {
   private readonly primary: ChatSessionLike;
   private readonly escalateSessionFactory?: EscalationSessionFactory;
-  private readonly cascadeConfig: CascadeConfig;
+  private readonly cascadeController: CascadeController;
   private readonly userAddress?: () => string;
   private readonly home?: string;
   private readonly userName?: string;
@@ -208,7 +620,7 @@ class CascadeAwareSession implements ChatSessionLike {
 
   constructor(
     primary: ChatSessionLike,
-    cascadeConfig: CascadeConfig,
+    cascadeController: CascadeController,
     escalateSessionFactory?: EscalationSessionFactory,
     userAddress?: () => string,
     home?: string,
@@ -217,7 +629,7 @@ class CascadeAwareSession implements ChatSessionLike {
   ) {
     this.primary = primary;
     this.isSessionLocalOnly = isSessionLocalOnly;
-    this.cascadeConfig = cascadeConfig;
+    this.cascadeController = cascadeController;
     this.escalateSessionFactory = escalateSessionFactory;
     this.userAddress = userAddress;
     this.home = home;
@@ -236,7 +648,7 @@ class CascadeAwareSession implements ChatSessionLike {
 
   async prompt(text: string, options?: ChatSessionPromptOptions): Promise<string> {
     const primaryReply = await this.primary.prompt(text, options);
-    if (!this.cascadeConfig.enabled || !this.escalateSessionFactory) {
+    if (!this.cascadeController.getConfig().enabled || !this.escalateSessionFactory) {
       return primaryReply;
     }
 
@@ -261,21 +673,11 @@ class CascadeAwareSession implements ChatSessionLike {
       }
     }
 
-    const decision: CascadeDecision = shouldEscalate(
-      {
-        text,
-        plannedToolCalls,
-      },
-      this.cascadeConfig,
-    );
-    if (!decision.escalate) {
-      return primaryReply;
-    }
-
     const target = await this.escalateSessionFactory({
       text,
       primaryReply,
       toolResults,
+      plannedToolCalls,
       sessionReadLocalOnly,
     });
     if (!target) {
@@ -303,10 +705,12 @@ class CascadeAwareSession implements ChatSessionLike {
         // Refused before anything was sent (no consent for that model): the reply already
         // given stands.
         if (error instanceof EscalationRefusedError || error instanceof OffMachineRefusedError) {
+          this.cascadeController.recordPolicyBlock();
           return primaryReply;
         }
         throw error;
       }
+      this.cascadeController.recordEscalated();
       if (!target.leavesMachine) {
         this.primary.setChatHistory(target.session.getChatHistory());
       } else {
@@ -351,8 +755,14 @@ export class ModelRouter {
   private readonly dataRoutingPolicy: DataRoutingPolicy;
   private exclusionPolicy: ExclusionPolicy;
   private readonly offlineCoordinator?: OfflineCoordinator;
-  private cascadeConfig: CascadeConfig;
-  private escalationTarget?: { provider: ProviderKind; modelId: string };
+  private readonly cascadeController: CascadeController;
+  private resourceGovernor?: ResourceGovernor;
+  private gameModeLanFailover: GameModeLanFailoverConfig | null = null;
+  private gameModeLanAdapter: PinnedLanOpenAiAdapter | null = null;
+  private gameActive = false;
+  private activeGameName: string | null = null;
+  private cloudProfileCard?: CloudProfileCardStore;
+  private costAuditSource?: CostAuditLog | (() => CostAuditLog | null);
   private readonly userAddress?: () => string;
   private readonly home?: string;
   private readonly userName?: string;
@@ -369,8 +779,27 @@ export class ModelRouter {
         workspace: this.dataRoutingPolicy.getWorkspace(),
       });
     this.offlineCoordinator = options.offlineCoordinator;
-    this.cascadeConfig = options.cascadeConfig ?? { ...DEFAULT_CASCADE_CONFIG };
-    this.escalationTarget = options.escalationTarget;
+    this.resourceGovernor = options.resourceGovernor;
+    this.cascadeController =
+      options.cascadeController ??
+      new CascadeController({
+        config: options.cascadeConfig ?? { ...DEFAULT_CASCADE_CONFIG },
+        escalationTarget: options.escalationTarget,
+        resourceGovernor: options.resourceGovernor,
+      });
+    if (options.cascadeController) {
+      if (options.cascadeConfig || options.escalationTarget) {
+        this.cascadeController.configure(
+          options.cascadeConfig ?? {},
+          options.escalationTarget,
+        );
+      }
+      if (options.resourceGovernor) {
+        this.cascadeController.setResourceGovernor(options.resourceGovernor);
+      }
+    }
+    this.cloudProfileCard = options.cloudProfileCard;
+    this.costAuditSource = options.costAudit;
     this.userAddress = options.userAddress;
     this.home = options.home ?? this.dataRoutingPolicy.getHome();
     this.userName = options.userName;
@@ -383,6 +812,88 @@ export class ModelRouter {
     for (const binding of options.initialBindings ?? []) {
       this.bindings.set(binding.taskId, { ...binding });
     }
+    if (options.gameModeLanFailover) {
+      this.setGameModeLanFailover(options.gameModeLanFailover);
+    }
+  }
+
+  /** Attaches the unified `ResourceGovernor` for `<= 16 GB` dual-local-GGUF cascade guards. */
+  setResourceGovernor(governor: ResourceGovernor | undefined): void {
+    this.resourceGovernor = governor;
+    this.cascadeController.setResourceGovernor(governor);
+  }
+
+  /** Returns the `CascadeController` managing configurable Small→Large escalation & VRAM guards. */
+  getCascadeController(): CascadeController {
+    return this.cascadeController;
+  }
+
+  /** Attaches the optional default-OFF manual static `CloudProfileCardStore` (`S-6b`). */
+  setCloudProfileCard(card: CloudProfileCardStore | undefined): void {
+    this.cloudProfileCard = card;
+  }
+
+  /** Attaches the `CostAuditLog` used for Cloud Profile Card disclosure entries. */
+  setCostAudit(costAudit: CostAuditLog | (() => CostAuditLog | null) | undefined): void {
+    this.costAuditSource = costAudit;
+  }
+
+  private currentCostAudit(): CostAuditLog | null {
+    if (!this.costAuditSource) return null;
+    return typeof this.costAuditSource === "function"
+      ? this.costAuditSource()
+      : this.costAuditSource;
+  }
+
+  /**
+   * Configures optional Game-Mode LAN GPU failover (`R-7`).
+   * Strictly OFF unless `enabled: true`; validates `https://`, `isPrivateLanHost`, and 64-hex
+   * DER SHA-256 `tlsCertSha256` immediately so invalid or public hosts fail closed.
+   */
+  setGameModeLanFailover(config: GameModeLanFailoverConfig | null): void {
+    if (!config || !config.enabled) {
+      this.gameModeLanFailover = config ? { ...config, enabled: false } : null;
+      this.gameModeLanAdapter = null;
+      return;
+    }
+    const adapter = new PinnedLanOpenAiAdapter({
+      baseUrl: config.baseUrl,
+      modelId: config.modelId,
+      tlsCertSha256: config.tlsCertSha256,
+      apiKey: config.apiKey,
+      preset: config.preset,
+      clientCertPem: config.clientCertPem,
+      clientKeyPem: config.clientKeyPem,
+      caCertPem: config.caCertPem,
+      timeoutMs: config.timeoutMs,
+    });
+    this.gameModeLanFailover = { ...config, enabled: true };
+    this.gameModeLanAdapter = adapter;
+  }
+
+  getGameModeLanFailover(): Readonly<GameModeLanFailoverConfig> | null {
+    return this.gameModeLanFailover ? { ...this.gameModeLanFailover } : null;
+  }
+
+  /** Updates live fullscreen game state (normally driven by `attachGameWatch()`). */
+  setGameActive(active: boolean, gameName: string | null = null): void {
+    this.gameActive = active === true;
+    this.activeGameName = this.gameActive ? gameName : null;
+  }
+
+  isGameActive(): boolean {
+    return this.gameActive;
+  }
+
+  /** Connects `GameWatch` fullscreen transitions to `ModelRouter` LAN GPU failover. */
+  attachGameWatch(
+    gameWatch: Pick<GameWatch, "onLanFailover" | "isGamingActive" | "current">,
+  ): () => void {
+    const cur = gameWatch.current();
+    this.setGameActive(gameWatch.isGamingActive(), cur?.game ?? null);
+    return gameWatch.onLanFailover((event) => {
+      this.setGameActive(event.active, event.active ? event.game : null);
+    });
   }
 
   /** Attaches the consent gate every call off this machine must pass; see `ModelRouterOptions`. */
@@ -569,18 +1080,99 @@ export class ModelRouter {
     };
   }
 
-  setCascadeConfig(config: Partial<CascadeConfig>, target?: { provider: ProviderKind; modelId: string }): void {
-    this.cascadeConfig = { ...this.cascadeConfig, ...config };
-    if (target) this.escalationTarget = target;
+  setCascadeConfig(
+    config: Partial<CascadeConfig>,
+    target?: CascadeEscalationTarget | null,
+  ): void {
+    this.cascadeController.configure(config, target);
   }
 
   /** The model a cascade escalates to, when one is set. */
-  getEscalationTarget(): { provider: ProviderKind; modelId: string } | undefined {
-    return this.escalationTarget ? { ...this.escalationTarget } : undefined;
+  getEscalationTarget(): CascadeEscalationTarget | undefined {
+    return this.cascadeController.getEscalationTarget();
   }
 
   getCascadeConfig(): CascadeConfig {
-    return { ...this.cascadeConfig };
+    return this.cascadeController.getConfig();
+  }
+
+  private resolveEscalationAdapter(target: CascadeEscalationTarget): ProviderAdapter | undefined {
+    const baseUrl = target.baseUrl?.trim();
+    if (baseUrl && target.tlsCertSha256?.trim()) {
+      const cacheKey = `pinned-lan:${baseUrl}:${target.tlsCertSha256.trim().toLowerCase()}:${target.modelId}`;
+      const existing = this.scopedAdapters.get(cacheKey);
+      if (existing) return existing;
+      const created = new PinnedLanOpenAiAdapter({
+        baseUrl,
+        modelId: target.modelId,
+        tlsCertSha256: target.tlsCertSha256,
+        apiKey: target.apiKey,
+        preset: target.preset,
+      });
+      this.scopedAdapters.set(cacheKey, created);
+      return created;
+    }
+    const registered = this.providers.get(target.provider);
+    if (registered && baseUrl && providerSendsToBindingBaseUrl(target.provider)) {
+      const tempBinding: ModelBinding = {
+        taskId: "cascade-escalation",
+        provider: target.provider,
+        modelId: target.modelId,
+        baseUrl,
+        ...(target.preset ? { preset: target.preset } : {}),
+        pinnedAt: new Date(0).toISOString(),
+      };
+      return this.resolveScopedAdapter(registered, tempBinding);
+    }
+    if (!registered && target.provider === "openai" && baseUrl) {
+      const checked = classifyInferenceEndpoint(baseUrl);
+      if (!checked.ok) return undefined;
+      const cacheKey = `esc-openai:${checked.apiBaseUrl}:${target.preset ?? "custom"}:${target.modelId}`;
+      const existing = this.scopedAdapters.get(cacheKey);
+      if (existing) return existing;
+      const created = new OpenAiAdapter({
+        baseUrl: checked.apiBaseUrl,
+        model: target.modelId,
+        apiKey: target.apiKey ?? "",
+        preset: target.preset ?? "custom",
+        fetchImpl: this.fetchImpl,
+      });
+      this.scopedAdapters.set(cacheKey, created);
+      return created;
+    }
+    return registered;
+  }
+
+  private applyCloudProfileCardToPrompt(
+    systemPrompt: string,
+    info: {
+      taskId: string;
+      adapter: ProviderAdapter;
+      modelId: string;
+      sessionReadLocalOnly: boolean;
+      tainted: boolean;
+      exclusionBlocked: boolean;
+    },
+  ): string {
+    if (!this.cloudProfileCard || isLocalOnlyLocality(info.adapter.locality)) {
+      return systemPrompt;
+    }
+    const res = this.cloudProfileCard.prepareForOffMachineTurn({
+      taskId: info.taskId,
+      provider: info.adapter.id,
+      modelId: info.modelId,
+      locality: info.adapter.locality,
+      sessionReadLocalOnly: info.sessionReadLocalOnly,
+      tainted: info.tainted,
+      exclusionBlocked: info.exclusionBlocked,
+      exclusionPolicy: this.exclusionPolicy,
+      dataRoutingPolicy: this.dataRoutingPolicy,
+      costAudit: this.currentCostAudit(),
+      home: this.home,
+      userName: this.userName,
+    });
+    if (!res.included) return systemPrompt;
+    return appendCloudProfileCardToSystemPrompt(systemPrompt, res.text);
   }
 
   bindTask(input: {
@@ -751,7 +1343,7 @@ export class ModelRouter {
       ? this.resolveScopedAdapter(registered, binding)
       : this.resolveExplicitLoopbackOpenAi(binding);
     const effectiveDataKinds =
-      context.dataClassification === "local-only" &&
+      (context.dataClassification === "local-only" || context.sessionReadLocalOnly === true) &&
       !(context.dataKinds ?? []).some((k) => k.trim().toLowerCase() === "local-only")
         ? [...(context.dataKinds ?? []), "local-only"]
         : context.dataKinds;
@@ -884,6 +1476,62 @@ export class ModelRouter {
       };
     }
 
+    // Game-Mode LAN GPU failover (R-7): while a fullscreen game holds local VRAM, optionally
+    // fail over local-GPU turns to the user's pre-transmit TLS-pinned private LAN inference
+    // server — strictly honoring sessionReadLocalOnly, DataRoutingPolicy, ExclusionPolicy,
+    // OfflineCoordinator, and modelCallGate (never silent egress).
+    if (
+      this.gameActive &&
+      this.gameModeLanFailover?.enabled === true &&
+      this.gameModeLanAdapter !== null &&
+      !context.strictPinned &&
+      context.sessionReadLocalOnly !== true &&
+      context.dataClassification !== "local-only" &&
+      !(effectiveDataKinds ?? []).some((k) => k.trim().toLowerCase() === "local-only") &&
+      isLocalOnlyLocality(preferred.locality)
+    ) {
+      const lanAdapter = this.gameModeLanAdapter;
+      const lanDecision = this.dataRoutingPolicy.evaluate({
+        paths: context.paths,
+        apps: context.apps,
+        urls: context.urls,
+        titles: context.titles,
+        provenance: context.provenance,
+        dataKinds: effectiveDataKinds,
+        targetProvider: lanAdapter.id,
+        targetLocality: lanAdapter.locality,
+      });
+      const lanExcl = lanDecision.allowed
+        ? findExclusionPolicyViolation(contextBuckets, this.exclusionPolicy)
+        : null;
+      const lanOfflineBlocked =
+        this.offlineCoordinator !== undefined &&
+        !this.offlineCoordinator.isProviderLocalityAvailable(lanAdapter.locality);
+      if (lanDecision.allowed && lanExcl === null && !lanOfflineBlocked) {
+        const lanBinding: ModelBinding = {
+          ...binding,
+          provider: lanAdapter.id,
+          modelId: this.gameModeLanFailover.modelId,
+          baseUrl: this.gameModeLanFailover.baseUrl,
+          preset: this.gameModeLanFailover.preset ?? "llama-server",
+        };
+        return {
+          adapter: lanAdapter,
+          binding: lanBinding,
+          decision: lanDecision,
+          dataClassification: lanDecision.mode === "local-only" ? "local-only" : "workspace",
+          failoverFrom: {
+            provider: preferred.id,
+            modelId: binding.modelId,
+            reason: this.activeGameName
+              ? `Fullscreen game "${this.activeGameName}" holds local GPU; failing over to TLS-pinned private LAN GPU server.`
+              : "Fullscreen game holds local GPU; failing over to TLS-pinned private LAN GPU server.",
+            gameName: this.activeGameName,
+          },
+        };
+      }
+    }
+
     return {
       adapter: preferred,
       binding,
@@ -922,7 +1570,7 @@ export class ModelRouter {
       titles: new Set((request.titles ?? []).map((t) => t.trim()).filter(Boolean)),
       dataKinds: new Set((request.dataKinds ?? []).map((k) => k.trim()).filter(Boolean)),
     };
-    if (request.dataClassification === "local-only") {
+    if (request.dataClassification === "local-only" || request.sessionReadLocalOnly === true) {
       buckets.dataKinds.add("local-only");
     }
     collectOffMachinePrivacySignals(
@@ -939,6 +1587,8 @@ export class ModelRouter {
       dataKinds: [...buckets.dataKinds],
       dataClassification: request.dataClassification,
       strictPinned: request.allowFallback === false,
+      ...(request.sessionReadLocalOnly === true ? { sessionReadLocalOnly: true } : {}),
+      ...(request.tainted === true ? { tainted: true } : {}),
     };
 
     if (request.providerOverride) {
@@ -1051,10 +1701,31 @@ export class ModelRouter {
         );
       }
     }
-    const outbound = !isLocalOnlyLocality(route.adapter.locality)
+    const rawOutbound = !isLocalOnlyLocality(route.adapter.locality)
       ? this.scrubRequestForOffMachine(request, route.adapter)
       : request;
     const modelId = request.modelId ?? route.binding.modelId;
+    const isTainted =
+      request.tainted === true ||
+      (request.provenance ?? []).some((p) => p === "outside_tainted" || p === "imported");
+    const outboundSystemPrompt =
+      !isLocalOnlyLocality(route.adapter.locality) && this.cloudProfileCard
+        ? this.applyCloudProfileCardToPrompt(rawOutbound.systemPrompt ?? "", {
+            taskId: request.taskId?.trim() || "default",
+            adapter: route.adapter,
+            modelId,
+            sessionReadLocalOnly:
+              request.sessionReadLocalOnly === true ||
+              request.dataClassification === "local-only" ||
+              buckets.dataKinds.has("local-only"),
+            tainted: isTainted,
+            exclusionBlocked: false,
+          })
+        : rawOutbound.systemPrompt;
+    const outbound =
+      outboundSystemPrompt !== rawOutbound.systemPrompt
+        ? { ...rawOutbound, systemPrompt: outboundSystemPrompt }
+        : rawOutbound;
     return this.completeThroughGate(route.adapter, modelId, request, () =>
       route.adapter.complete({
         ...outbound,
@@ -1115,16 +1786,29 @@ export class ModelRouter {
     systemPrompt: string;
     context?: TaskRoutingContext;
     /**
-     * Asked at each escalation: whether the conversation has read something that stays on
-     * this computer. Live, because the session outlives the turn that read it.
+     * Asked at each escalation and off-machine failover step: whether the conversation has read
+     * something that stays on this computer. Live, because the session outlives the turn that read it.
      */
     isSessionLocalOnly?: () => boolean;
+    /** Live taint predicate for gating optional off-machine `CloudProfileCard` inclusion. */
+    isSessionTainted?: () => boolean;
     /** Routes this session by this binding instead of the task's own (a one-off model). */
     binding?: ModelBinding;
   }): { session: ChatSessionLike; route: ResolvedTaskRoute } {
+    const initialSessionLocalOnly =
+      options.context?.sessionReadLocalOnly === true || options.isSessionLocalOnly?.() === true;
+    const initialTainted =
+      options.context?.tainted === true ||
+      options.isSessionTainted?.() === true ||
+      (options.context?.provenance ?? []).some((p) => p === "outside_tainted" || p === "imported");
+    const effectiveContext: TaskRoutingContext = {
+      ...options.context,
+      ...(initialSessionLocalOnly ? { sessionReadLocalOnly: true } : {}),
+      ...(initialTainted ? { tainted: true } : {}),
+    };
     const route = options.binding
-      ? this.resolveForBinding({ ...options.binding, taskId: options.taskId }, options.context)
-      : this.resolveForTask(options.taskId, options.context);
+      ? this.resolveForBinding({ ...options.binding, taskId: options.taskId }, effectiveContext)
+      : this.resolveForTask(options.taskId, effectiveContext);
     // A session off this machine asks the gate at each model step, unless its caller brings
     // its own step check (the brain's turn, which asks the same consent per model).
     const gated = (session: ChatSessionLike, adapter: ProviderAdapter, modelId: string) =>
@@ -1141,28 +1825,139 @@ export class ModelRouter {
             },
             { trustCallerHook: true },
           );
-    const primary = gated(
+    const basePrimarySystemPrompt =
+      route.failoverFrom && !isLocalOnlyLocality(route.adapter.locality)
+        ? scrubTextForCloud(
+            stripMemoriesForCloud(options.systemPrompt),
+            new Map(),
+            this.home,
+            this.userName,
+          )
+        : options.systemPrompt;
+    const primarySystemPrompt =
+      !isLocalOnlyLocality(route.adapter.locality) && this.cloudProfileCard
+        ? this.applyCloudProfileCardToPrompt(basePrimarySystemPrompt, {
+            taskId: options.taskId,
+            adapter: route.adapter,
+            modelId: route.binding.modelId,
+            sessionReadLocalOnly:
+              initialSessionLocalOnly || route.dataClassification === "local-only",
+            tainted: initialTainted,
+            exclusionBlocked: false,
+          })
+        : basePrimarySystemPrompt;
+    let primary = gated(
       route.adapter.createSession({
         taskId: options.taskId,
         modelId: route.binding.modelId,
-        systemPrompt: options.systemPrompt,
+        systemPrompt: primarySystemPrompt,
         dataClassification: route.dataClassification,
       }),
       route.adapter,
       route.binding.modelId,
     );
 
-    if (!this.cascadeConfig.enabled || !this.escalationTarget) {
+    // If Game-Mode LAN failover routed this session off-machine, re-assert `isSessionLocalOnly`,
+    // privacy exclusions, and note/secret scrubbing before every prompt/decide step.
+    if (route.failoverFrom && !isLocalOnlyLocality(route.adapter.locality)) {
+      const inner = primary;
+      const checkFailoverSafe = (promptText?: string): void => {
+        if (options.isSessionLocalOnly?.() === true) {
+          throw new DataRoutingPolicyViolationError(
+            {
+              allowed: false,
+              mode: "local-only",
+              reason: "Session read local-only data; refusing Game-Mode LAN GPU failover transmission.",
+              matchedRuleId: "session-read-local-only",
+            },
+            route.adapter.locality,
+            route.adapter.id,
+          );
+        }
+        if (promptText) {
+          const turnBuckets: PrivacySignalBuckets = {
+            paths: new Set<string>(options.context?.paths ?? []),
+            urls: new Set<string>(options.context?.urls ?? []),
+            apps: new Set<string>(options.context?.apps ?? []),
+            titles: new Set<string>(options.context?.titles ?? []),
+            dataKinds: new Set<string>(options.context?.dataKinds ?? []),
+          };
+          collectOffMachinePrivacySignals([promptText], turnBuckets, this.exclusionPolicy);
+          const excl = findExclusionPolicyViolation(turnBuckets, this.exclusionPolicy);
+          if (excl) {
+            throw new DataRoutingPolicyViolationError(
+              {
+                allowed: false,
+                mode: "local-only",
+                reason: excl.reason,
+                matchedRuleId: "exclusion-policy",
+              },
+              route.adapter.locality,
+              route.adapter.id,
+            );
+          }
+          const turnDecision = this.dataRoutingPolicy.evaluate({
+            paths: [...turnBuckets.paths],
+            apps: [...turnBuckets.apps],
+            urls: [...turnBuckets.urls],
+            titles: [...turnBuckets.titles],
+            provenance: options.context?.provenance,
+            dataKinds: [...turnBuckets.dataKinds],
+            targetProvider: route.adapter.id,
+            targetLocality: route.adapter.locality,
+          });
+          if (!turnDecision.allowed) {
+            throw new DataRoutingPolicyViolationError(
+              turnDecision,
+              route.adapter.locality,
+              route.adapter.id,
+            );
+          }
+        }
+      };
+      primary = {
+        getChatHistory: () => inner.getChatHistory(),
+        setChatHistory: (items) => inner.setChatHistory(items),
+        dispose: () => inner.dispose(),
+        prompt: async (text, promptOpts) => {
+          checkFailoverSafe(text);
+          const safePrompt = scrubTextForCloud(
+            stripNotesForCloud(text),
+            new Map(),
+            this.home,
+            this.userName,
+          );
+          return await inner.prompt(safePrompt, promptOpts);
+        },
+        decide: async (spec, extra) => {
+          checkFailoverSafe();
+          return await inner.decide(spec, extra);
+        },
+      };
+    }
+
+    if (!this.cascadeController.getConfig().enabled || !this.cascadeController.getEscalationTarget()) {
       return { session: primary, route };
     }
 
-    const escTarget = this.escalationTarget;
     const wrapped = new CascadeAwareSession(
       primary,
-      this.cascadeConfig,
+      this.cascadeController,
       async (escalationInput) => {
-        const targetAdapter = this.providers.get(escTarget.provider);
-        if (!targetAdapter) return null;
+        const escTarget = this.cascadeController.getEscalationTarget();
+        if (!escTarget) return null;
+        const targetAdapter = this.resolveEscalationAdapter(escTarget);
+        const evaluation = this.cascadeController.evaluate({
+          text: escalationInput.text,
+          plannedToolCalls: escalationInput.plannedToolCalls,
+          primaryProvider: route.adapter.id,
+          primaryLocality: route.adapter.locality,
+          primaryModelId: route.binding.modelId,
+          targetLocality: targetAdapter?.locality,
+        });
+        if (!evaluation.escalate || !targetAdapter) {
+          return null;
+        }
         const leavesMachine = !isLocalOnlyLocality(targetAdapter.locality);
         // What a local-only tool returned (a memory, a connector record, a notification)
         // may be quoted anywhere in a later local reply, so a session that read any is not
@@ -1172,6 +1967,7 @@ export class ModelRouter {
           (escalationInput.sessionReadLocalOnly ||
             escalationInput.toolResults.some((entry) => LOCAL_ONLY_RESULT_TOOLS.has(entry.tool)))
         ) {
+          this.cascadeController.recordPolicyBlock();
           return null;
         }
         const buckets: PrivacySignalBuckets = {
@@ -1204,16 +2000,41 @@ export class ModelRouter {
           targetProvider: targetAdapter.id,
           targetLocality: targetAdapter.locality,
         });
-        if (!decision.allowed) return null;
+        if (!decision.allowed) {
+          this.cascadeController.recordPolicyBlock();
+          return null;
+        }
         if (leavesMachine && findExclusionPolicyViolation(buckets, this.exclusionPolicy) !== null) {
+          this.cascadeController.recordPolicyBlock();
           return null;
         }
         if (
           this.offlineCoordinator &&
           !this.offlineCoordinator.isProviderLocalityAvailable(targetAdapter.locality)
         ) {
+          this.cascadeController.recordPolicyBlock();
           return null;
         }
+        const baseEscalatedSystemPrompt = leavesMachine
+          ? scrubTextForCloud(
+              stripMemoriesForCloud(options.systemPrompt),
+              new Map(),
+              this.home,
+              this.userName,
+            )
+          : options.systemPrompt;
+        const escalatedSystemPrompt =
+          leavesMachine && this.cloudProfileCard
+            ? this.applyCloudProfileCardToPrompt(baseEscalatedSystemPrompt, {
+                taskId: options.taskId,
+                adapter: targetAdapter,
+                modelId: escTarget.modelId,
+                sessionReadLocalOnly:
+                  escalationInput.sessionReadLocalOnly || decision.mode === "local-only",
+                tainted: initialTainted || options.isSessionTainted?.() === true,
+                exclusionBlocked: false,
+              })
+            : baseEscalatedSystemPrompt;
         return {
           targetLabel: `${targetAdapter.id}:${escTarget.modelId}`,
           leavesMachine,
@@ -1221,14 +2042,7 @@ export class ModelRouter {
             targetAdapter.createSession({
               taskId: options.taskId,
               modelId: escTarget.modelId,
-              systemPrompt: leavesMachine
-                ? scrubTextForCloud(
-                    stripMemoriesForCloud(options.systemPrompt),
-                    new Map(),
-                    this.home,
-                    this.userName,
-                  )
-                : options.systemPrompt,
+              systemPrompt: escalatedSystemPrompt,
               dataClassification: decision.mode === "local-only" ? "local-only" : "workspace",
             }),
             targetAdapter,

@@ -78,6 +78,8 @@
     <string name="approval_pc_only_title">PC のみで承認可能</string>
     <string name="approval_pc_only_body">機密操作・鍵管理・ミッション再開の承認は PC 上で直接行う必要があります。</string>
     <string name="approval_pc_only_badge">PC のみで承認可能</string>
+    <string name="recovery_notif_title">ステップ %1$d が失敗しました — 修正案を承認しますか？（試行 %2$d/%3$d）</string>
+    <string name="recovery_notif_fallback_body">修正されたステップを確認し、承認または拒否してください。</string>
     <string name="mesh_section_title">プライベートメッシュ（Tailscale / WireGuard）</string>
     <string name="mesh_addr_hint">https://100.64.x.y:47821 または https://pc.tailnet.ts.net:47821</string>
     <string name="mesh_fp_hint">64 桁の DER SHA-256 証明書フィンガープリント（必須）</string>

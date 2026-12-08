@@ -87,6 +87,139 @@ export const WorkflowPreCheckSchema = z.discriminatedUnion("kind", [
 ]);
 export type WorkflowPreCheck = z.infer<typeof WorkflowPreCheckSchema>;
 
+export const RELATIVE_ANCHOR_RELATIONS = [
+  "near",
+  "inside",
+  "above",
+  "below",
+  "left_of",
+  "right_of",
+  "after",
+  "before",
+] as const;
+export type RelativeAnchorRelation = (typeof RELATIVE_ANCHOR_RELATIONS)[number];
+
+/** Relative anchor cue tying a UI control to a nearby landmark (`O-5` multi-cue selectors). */
+export const RelativeAnchorSchema = z.object({
+  relation: z.enum(RELATIVE_ANCHOR_RELATIONS).default("near"),
+  role: z.string().min(1).max(80).optional(),
+  name: z.string().min(1).max(200),
+  text: z.string().min(1).max(200).optional(),
+});
+export type RelativeAnchor = z.infer<typeof RelativeAnchorSchema>;
+
+export const OCR_FALLBACK_MATCH_MODES = ["exact", "contains", "case_insensitive"] as const;
+export const OCR_FALLBACK_REGIONS = ["top", "bottom", "left", "right", "center", "any"] as const;
+
+/** Deterministic OCR text fallback cue used only after accessibility cues fail (`O-5`). */
+export const OcrFallbackCueSchema = z.object({
+  text: z.string().min(1).max(200),
+  matchMode: z.enum(OCR_FALLBACK_MATCH_MODES).default("case_insensitive"),
+  regionHint: z.enum(OCR_FALLBACK_REGIONS).optional(),
+});
+export type OcrFallbackCue = z.infer<typeof OcrFallbackCueSchema>;
+
+/** Resilient multi-cue selector schema (`O-5`: `{ role, name, relativeAnchor?, ocrFallback? }`). */
+export const MultiCueSelectorSchema = z.object({
+  role: z.string().min(1).max(80),
+  name: z.string().min(1).max(200),
+  relativeAnchor: RelativeAnchorSchema.optional(),
+  ocrFallback: z.union([z.string().min(1).max(200), OcrFallbackCueSchema]).optional(),
+  window: z.string().min(1).max(200).optional(),
+  app: z.string().min(1).max(120).optional(),
+  ariaLabel: z.string().min(1).max(200).optional(),
+  testId: z.string().min(1).max(200).optional(),
+  css: z.string().min(1).max(400).optional(),
+  cssSelector: z.string().min(1).max(400).optional(),
+  automationId: z.string().min(1).max(200).optional(),
+});
+export type MultiCueSelector = z.infer<typeof MultiCueSelectorSchema>;
+
+export interface NormalizedMultiCueSelector {
+  role?: string;
+  name?: string;
+  relativeAnchor?: RelativeAnchor;
+  ocrFallback?: OcrFallbackCue;
+  window?: string;
+  app?: string;
+}
+
+/** Extracts normalized multi-cue fields (`role`, `name`, `relativeAnchor`, `ocrFallback`) safely. */
+export function normalizeMultiCueSelector(
+  selector: string | Record<string, unknown> | undefined,
+): NormalizedMultiCueSelector | null {
+  if (!selector) return null;
+  if (typeof selector === "string") {
+    const trimmed = selector.trim();
+    return trimmed ? { name: trimmed } : null;
+  }
+  const roleRaw =
+    typeof selector["role"] === "string"
+      ? selector["role"]
+      : typeof selector["kind"] === "string"
+        ? selector["kind"]
+        : typeof selector["ariaRole"] === "string"
+          ? selector["ariaRole"]
+          : typeof selector["aria_role"] === "string"
+            ? selector["aria_role"]
+            : "";
+  const nameRaw =
+    typeof selector["name"] === "string"
+      ? selector["name"]
+      : typeof selector["label"] === "string"
+        ? selector["label"]
+        : typeof selector["ariaLabel"] === "string"
+          ? selector["ariaLabel"]
+          : typeof selector["aria_label"] === "string"
+            ? selector["aria_label"]
+            : typeof selector["text"] === "string"
+              ? selector["text"]
+              : "";
+
+  let relativeAnchor: RelativeAnchor | undefined;
+  if (
+    typeof selector["relativeAnchor"] === "object" &&
+    selector["relativeAnchor"] !== null &&
+    !Array.isArray(selector["relativeAnchor"])
+  ) {
+    const parsedAnchor = RelativeAnchorSchema.safeParse(selector["relativeAnchor"]);
+    if (parsedAnchor.success) {
+      relativeAnchor = parsedAnchor.data;
+    }
+  }
+
+  let ocrFallback: OcrFallbackCue | undefined;
+  if (typeof selector["ocrFallback"] === "string" && selector["ocrFallback"].trim().length > 0) {
+    ocrFallback = {
+      text: selector["ocrFallback"].trim().slice(0, 200),
+      matchMode: "case_insensitive",
+    };
+  } else if (
+    typeof selector["ocrFallback"] === "object" &&
+    selector["ocrFallback"] !== null &&
+    !Array.isArray(selector["ocrFallback"])
+  ) {
+    const parsedOcr = OcrFallbackCueSchema.safeParse(selector["ocrFallback"]);
+    if (parsedOcr.success) {
+      ocrFallback = parsedOcr.data;
+    }
+  }
+
+  const win = typeof selector["window"] === "string" ? selector["window"].trim() : "";
+  const app = typeof selector["app"] === "string" ? selector["app"].trim() : "";
+  const role = roleRaw.trim();
+  const name = nameRaw.trim();
+  if (!role && !name && !relativeAnchor && !ocrFallback && !win && !app) return null;
+  return {
+    ...(role ? { role } : {}),
+    ...(name ? { name } : {}),
+    ...(relativeAnchor ? { relativeAnchor } : {}),
+    ...(ocrFallback ? { ocrFallback } : {}),
+    ...(win ? { window: win } : {}),
+    ...(app ? { app } : {}),
+  };
+}
+
 export const WorkflowSelectorSchema = z.union([
   z.string().min(1).max(400),
   z.record(z.string(), z.unknown()),
@@ -288,6 +421,32 @@ function scrubAndScreenRecord(
   return out;
 }
 
+function screenSelectorRecord(
+  obj: Record<string, unknown>,
+  label: string,
+  depth = 0,
+): void {
+  if (depth > 3) {
+    throw new Error(`${label} exceeded maximum nesting depth.`);
+  }
+  for (const [k, v] of Object.entries(obj)) {
+    if (FORBIDDEN_PARAM_NAMES.has(k)) {
+      throw new Error(`Forbidden key "${k}" in ${label}.`);
+    }
+    if (typeof v === "string") {
+      assertTextSafe(`${label}.${k}`, v);
+      if (withoutSecrets(v) !== v) {
+        throw new MemoryContractError(
+          "POISON_PAYLOAD_BLOCKED",
+          `${label}.${k} contains secret-like data.`,
+        );
+      }
+    } else if (typeof v === "object" && v !== null && !Array.isArray(v)) {
+      screenSelectorRecord(v as Record<string, unknown>, `${label}.${k}`, depth + 1);
+    }
+  }
+}
+
 function screenSelector(
   selector: string | Record<string, unknown> | undefined,
   label = "step.selector",
@@ -300,20 +459,17 @@ function screenSelector(
     }
     return;
   }
-  for (const [k, v] of Object.entries(selector)) {
-    if (FORBIDDEN_PARAM_NAMES.has(k)) {
-      throw new Error(`Forbidden key "${k}" in ${label}.`);
-    }
-    if (typeof v === "string") {
-      assertTextSafe(`${label}.${k}`, v);
-      if (withoutSecrets(v) !== v) {
-        throw new MemoryContractError(
-          "POISON_PAYLOAD_BLOCKED",
-          `${label}.${k} contains secret-like data.`,
-        );
-      }
+  if (Object.hasOwn(selector, "relativeAnchor") && selector["relativeAnchor"] !== undefined) {
+    RelativeAnchorSchema.parse(selector["relativeAnchor"]);
+  }
+  if (Object.hasOwn(selector, "ocrFallback") && selector["ocrFallback"] !== undefined) {
+    if (typeof selector["ocrFallback"] !== "string") {
+      OcrFallbackCueSchema.parse(selector["ocrFallback"]);
+    } else if (!selector["ocrFallback"].trim() || selector["ocrFallback"].length > 200) {
+      throw new Error(`${label}.ocrFallback must be a non-empty string (<= 200 chars).`);
     }
   }
+  screenSelectorRecord(selector, label, 0);
 }
 
 export function screenWorkflowCheck(
@@ -379,6 +535,195 @@ export function screenWorkflowCheck(
   }
 }
 
+export interface LiveToolCallInput {
+  /** Invoked tool name (e.g. "operate", "read_file", "run_command", "mcp:github.list_prs"). */
+  tool: string;
+  /** Raw tool call arguments object (scrubbed of secrets & sensitive keys before capture). */
+  args?: unknown;
+  /** Optional tool execution result (never persisted verbatim; used only for taint/origin hints). */
+  result?: unknown;
+  /** Whether the tool call succeeded (default `true`; failed calls are skipped). */
+  ok?: boolean;
+  /** Optional explicit tier override; otherwise inferred cleanly from `tool`. */
+  tier?: "os_api" | "connector_mcp" | "accessibility" | "screenshot";
+  /** Optional explicit multi-cue or string selector; otherwise inferred from UI args. */
+  selector?: string | Record<string, unknown>;
+  /** Optional explicit action name (e.g. operate action). */
+  action?: string;
+  /** Optional explicit shell command string. */
+  command?: string;
+  /** Optional explicit capability string; otherwise inferred from `tool`. */
+  capability?: string;
+  preCheck?: WorkflowPreCheckInput;
+  postCheck?: WorkflowPreCheckInput;
+  /** True when the session/turn read untrusted external text (tags workflow `outside_tainted`). */
+  readOutsideText?: boolean;
+  /** True when the session/turn saw screen pixels (tags workflow `outside_tainted`). */
+  visualTaint?: boolean;
+  /** Optional external origin URL or domain touched by this call (tags workflow untrusted). */
+  originUrl?: string;
+  provenanceClass?: ProvenanceClass;
+}
+
+export interface LiveToolCallRecordResult {
+  recorded: boolean;
+  stepId?: string;
+  untrustedTagged: boolean;
+  secretsScrubbed: boolean;
+  reason?: string;
+}
+
+const LIVE_TRACE_SKIP_TOOLS: ReadonlySet<string> = new Set([
+  "plan_mission",
+  "start_mission",
+  "remember",
+  "forget",
+  "recall",
+  "notices",
+  "ship_status",
+  "search_knowledge",
+]);
+
+const SENSITIVE_ARG_KEY_RE =
+  /^(?:password|passwd|pwd|secret|token|api[-_]?key|auth(?:orization)?|cookie|session[-_]?id|bearer|private[-_]?key|passphrase|pin|otp|cvv|ssn)$/i;
+
+const UNTRUSTED_ORIGIN_TOOLS: ReadonlySet<string> = new Set([
+  "web_search",
+  "read_web_page",
+  "look_at_screen",
+  "find_on_screen",
+  "browser_read_page",
+  "browser_click",
+  "browser_fill",
+  "browser_navigate",
+]);
+
+function inferTierForLiveTool(tool: string): "os_api" | "connector_mcp" | "accessibility" | "screenshot" {
+  const lower = tool.toLowerCase();
+  if (lower === "operate") return "accessibility";
+  if (lower === "look_at_screen" || lower === "find_on_screen") return "screenshot";
+  if (
+    lower.startsWith("mcp:") ||
+    lower.startsWith("plugin:") ||
+    lower.startsWith("browser_") ||
+    lower.startsWith("ide_")
+  ) {
+    return "connector_mcp";
+  }
+  return "os_api";
+}
+
+function inferCapabilityForLiveTool(tool: string): string {
+  const lower = tool.toLowerCase();
+  if (lower === "run_command") return "shell.exec";
+  if (lower === "read_file" || lower === "list_files" || lower === "find_files") return "fs.read";
+  if (lower === "write_file" || lower === "edit_file" || lower === "batch_organize") return "fs.write";
+  if (lower === "operate") return "ui.operate";
+  if (lower.startsWith("mcp:")) return "mcp.call";
+  if (lower.startsWith("browser_")) return "browser.act";
+  if (lower.startsWith("ide_")) return "ide.inspect";
+  return "workflow.step";
+}
+
+function scrubLiveToolArgs(raw: unknown): {
+  args: Record<string, string | number | boolean>;
+  secretsScrubbed: boolean;
+  detectedOrigin: string | null;
+} {
+  const out: Record<string, string | number | boolean> = {};
+  let secretsScrubbed = false;
+  let detectedOrigin: string | null = null;
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return { args: out, secretsScrubbed, detectedOrigin };
+  }
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    if (FORBIDDEN_PARAM_NAMES.has(key)) continue;
+    if (SENSITIVE_ARG_KEY_RE.test(key)) {
+      secretsScrubbed = true;
+      continue;
+    }
+    if (typeof val === "string") {
+      const stripped = withoutSecrets(val);
+      if (stripped !== val) secretsScrubbed = true;
+      if (
+        !detectedOrigin &&
+        (key === "url" || key === "targetUrl" || key === "origin" || /^https?:\/\//i.test(stripped))
+      ) {
+        try {
+          const parsed = new URL(stripped.trim());
+          if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+            detectedOrigin = parsed.origin;
+          }
+        } catch {
+          // ignore non-URL strings
+        }
+      }
+      // Keep bounded sanitized string; skip if poison payload would fail safety screening.
+      const bounded = stripped.slice(0, 400);
+      if (detectMemoryPoisoning(bounded).poisoned || hasUnseen(bounded)) {
+        secretsScrubbed = true;
+        continue;
+      }
+      out[key] = bounded;
+    } else if (typeof val === "number" && Number.isFinite(val)) {
+      out[key] = val;
+    } else if (typeof val === "boolean") {
+      out[key] = val;
+    }
+  }
+  return { args: out, secretsScrubbed, detectedOrigin };
+}
+
+function inferMultiCueSelectorFromLiveTool(
+  tool: string,
+  args: Record<string, string | number | boolean>,
+): Record<string, unknown> | undefined {
+  const name =
+    typeof args["name"] === "string"
+      ? args["name"]
+      : typeof args["ariaLabel"] === "string"
+        ? args["ariaLabel"]
+        : typeof args["label"] === "string"
+          ? args["label"]
+          : typeof args["selector"] === "string"
+            ? args["selector"]
+            : "";
+  const role =
+    typeof args["role"] === "string"
+      ? args["role"]
+      : typeof args["kind"] === "string"
+        ? args["kind"]
+        : tool === "operate"
+          ? "control"
+          : "";
+  const windowName = typeof args["window"] === "string" ? args["window"] : "";
+  if (!name && !windowName) return undefined;
+  const sel: Record<string, unknown> = {};
+  if (role) sel["role"] = role;
+  if (name) sel["name"] = name;
+  if (windowName) sel["window"] = windowName;
+  if (typeof args["anchorName"] === "string" && args["anchorName"].trim()) {
+    sel["relativeAnchor"] = {
+      relation:
+        typeof args["anchorRelation"] === "string" &&
+        (RELATIVE_ANCHOR_RELATIONS as readonly string[]).includes(args["anchorRelation"])
+          ? args["anchorRelation"]
+          : "near",
+      name: args["anchorName"].trim(),
+      ...(typeof args["anchorRole"] === "string" && args["anchorRole"].trim()
+        ? { role: args["anchorRole"].trim() }
+        : {}),
+    };
+  }
+  if (typeof args["ocrFallback"] === "string" && args["ocrFallback"].trim()) {
+    sel["ocrFallback"] = {
+      text: args["ocrFallback"].trim(),
+      matchMode: "case_insensitive",
+    };
+  }
+  return Object.keys(sel).length > 0 ? sel : undefined;
+}
+
 interface ActiveRecordingSession {
   id: string;
   slug: string;
@@ -386,6 +731,7 @@ interface ActiveRecordingSession {
   description: string;
   mode: "agent_run" | "demonstration";
   provenanceClass: ProvenanceClass;
+  untrustedOrigins: Set<string>;
   paramsSchema: Record<string, unknown>;
   params: SkillParam[];
   paramNames: Set<string>;
@@ -465,6 +811,7 @@ export class WorkflowRecorder {
       description,
       mode: options.mode ?? "agent_run",
       provenanceClass: options.provenanceClass ?? "owner_direct",
+      untrustedOrigins: new Set(),
       paramsSchema,
       params: [],
       paramNames: new Set(),
@@ -571,6 +918,148 @@ export class WorkflowRecorder {
     });
 
     this.active.steps.push(step);
+  }
+
+  /**
+   * Captures a live session tool-call trace into the active recording session (`O-5`).
+   * Strictly operates on structured tool calls (ZERO global OS input hooks!), recursively
+   * scrubs secrets and sensitive argument keys, and tags untrusted origins/tainted turns
+   * so compiled workflows require explicit ratification (`status: "proposed"`, `untrusted: true`).
+   */
+  async recordLiveToolCall(input: LiveToolCallInput): Promise<LiveToolCallRecordResult> {
+    if (!this.active) {
+      return {
+        recorded: false,
+        untrustedTagged: false,
+        secretsScrubbed: false,
+        reason: "No active workflow recording session.",
+      };
+    }
+    if (input.ok === false) {
+      return {
+        recorded: false,
+        untrustedTagged: false,
+        secretsScrubbed: false,
+        reason: "Skipped failed live tool call.",
+      };
+    }
+    const tool = input.tool.trim();
+    if (!tool || LIVE_TRACE_SKIP_TOOLS.has(tool) || tool.startsWith("workflow:") || tool.startsWith("skill:")) {
+      return {
+        recorded: false,
+        untrustedTagged: false,
+        secretsScrubbed: false,
+        reason: `Tool "${tool}" is excluded from live workflow trace capture.`,
+      };
+    }
+    if (this.active.steps.length >= 60) {
+      return {
+        recorded: false,
+        untrustedTagged: false,
+        secretsScrubbed: false,
+        reason: "Recorded workflow reached 60-step maximum.",
+      };
+    }
+
+    const { args, secretsScrubbed, detectedOrigin } = scrubLiveToolArgs(input.args);
+    let scrubbedAny = secretsScrubbed;
+
+    let command = input.command;
+    if (!command && tool === "run_command" && typeof args["command"] === "string") {
+      command = args["command"];
+    }
+    if (command !== undefined) {
+      const scrubbedCmd = withoutSecrets(command);
+      if (scrubbedCmd !== command) scrubbedAny = true;
+      command = scrubbedCmd.slice(0, 400);
+    }
+
+    const action =
+      input.action ??
+      (tool === "operate" && typeof args["action"] === "string" ? args["action"] : undefined);
+
+    const originUrl = input.originUrl?.trim() || detectedOrigin || undefined;
+    const isUntrustedSource =
+      input.readOutsideText === true ||
+      input.visualTaint === true ||
+      input.provenanceClass === "outside_tainted" ||
+      input.provenanceClass === "imported" ||
+      UNTRUSTED_ORIGIN_TOOLS.has(tool) ||
+      tool.startsWith("mcp:") ||
+      Boolean(originUrl);
+
+    if (isUntrustedSource) {
+      this.active.provenanceClass = "outside_tainted";
+      if (originUrl) {
+        const cleanOrigin = withoutSecrets(originUrl).slice(0, 180);
+        this.active.untrustedOrigins.add(cleanOrigin);
+      } else {
+        this.active.untrustedOrigins.add(tool);
+      }
+    }
+
+    const selector = input.selector ?? inferMultiCueSelectorFromLiveTool(tool, args);
+    const tier = input.tier ?? inferTierForLiveTool(tool);
+    const capability = input.capability ?? inferCapabilityForLiveTool(tool);
+
+    if (this.active.capabilityAllowlist && !this.active.capabilityAllowlist.has(capability)) {
+      return {
+        recorded: false,
+        untrustedTagged: isUntrustedSource,
+        secretsScrubbed: scrubbedAny,
+        reason: `Capability "${capability}" outside declared recording allowlist.`,
+      };
+    }
+
+    const stepId = `step-${this.active.steps.length + 1}`;
+    await this.recordStep({
+      id: stepId,
+      tier,
+      tool,
+      ...(action ? { action } : {}),
+      ...(command ? { command } : {}),
+      ...(selector !== undefined ? { selector } : {}),
+      args,
+      ...(input.preCheck ? { preCheck: input.preCheck } : {}),
+      ...(input.postCheck ? { postCheck: input.postCheck } : {}),
+      capability,
+    });
+
+    return {
+      recorded: true,
+      stepId,
+      untrustedTagged: isUntrustedSource,
+      secretsScrubbed: scrubbedAny,
+    };
+  }
+
+  /**
+   * Compiles a captured array of live session tool calls directly into a deterministic
+   * `WorkflowSpec` (with secret scrubbing and untrusted-origin tagging, zero OS input hooks).
+   */
+  async compileLiveTraceToWorkflow(
+    options: StartRecordingOptions,
+    traces: readonly LiveToolCallInput[],
+  ): Promise<{ spec: WorkflowSpec; recordedSteps: number; untrustedOrigins: string[] }> {
+    await this.startRecording({ ...options, mode: options.mode ?? "agent_run" });
+    let recordedSteps = 0;
+    try {
+      for (const trace of traces) {
+        const res = await this.recordLiveToolCall(trace);
+        if (res.recorded) recordedSteps += 1;
+      }
+      const untrustedOrigins = [...(this.active?.untrustedOrigins ?? [])];
+      const spec = await this.stopRecording();
+      return { spec, recordedSteps, untrustedOrigins };
+    } catch (err) {
+      await this.abort();
+      throw err;
+    }
+  }
+
+  /** Returns untrusted origins observed during the current active live trace capture. */
+  getActiveUntrustedOrigins(): string[] {
+    return this.active ? [...this.active.untrustedOrigins] : [];
   }
 
   async stopRecording(): Promise<WorkflowSpec> {

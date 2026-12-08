@@ -48,6 +48,12 @@ public final class WatchMainActivity extends Activity {
     private TextView statusView;
     private LinearLayout handoffCard;
     private TextView handoffTitleView;
+    private LinearLayout recoveryCard;
+    private TextView recoveryHeaderView;
+    private TextView recoveryDetailView;
+    private TextView recoveryPcOnlyView;
+    private LinearLayout recoveryRow;
+    private Button recoveryApproveBtn;
     private TextView approvalTitleView;
     private TextView pcOnlyNoticeView;
     private LinearLayout approvalRow;
@@ -176,6 +182,69 @@ public final class WatchMainActivity extends Activity {
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         cardLp.bottomMargin = dp(8);
         col.addView(handoffCard, cardLp);
+
+        // Phase 2 Hybrid Recovery card ("Step N failed — Revised step (X/2)")
+        recoveryCard = new LinearLayout(this);
+        recoveryCard.setOrientation(LinearLayout.VERTICAL);
+        recoveryCard.setGravity(Gravity.CENTER_HORIZONTAL);
+        recoveryCard.setVisibility(View.GONE);
+        GradientDrawable recoveryBg = new GradientDrawable();
+        recoveryBg.setColor(getColor(R.color.watch_card));
+        recoveryBg.setCornerRadius(dp(14));
+        recoveryBg.setStroke(dp(1), getColor(R.color.watch_blush));
+        recoveryCard.setBackground(recoveryBg);
+        recoveryCard.setPadding(dp(10), dp(8), dp(10), dp(8));
+
+        recoveryHeaderView = new TextView(this);
+        recoveryHeaderView.setTextColor(getColor(R.color.watch_sun));
+        recoveryHeaderView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        recoveryHeaderView.setTypeface(Typeface.DEFAULT_BOLD);
+        recoveryHeaderView.setGravity(Gravity.CENTER);
+        recoveryCard.addView(recoveryHeaderView);
+
+        recoveryDetailView = new TextView(this);
+        recoveryDetailView.setTextColor(getColor(R.color.watch_text));
+        recoveryDetailView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        recoveryDetailView.setGravity(Gravity.CENTER);
+        recoveryDetailView.setPadding(0, dp(2), 0, dp(4));
+        recoveryCard.addView(recoveryDetailView);
+
+        recoveryPcOnlyView = new TextView(this);
+        recoveryPcOnlyView.setText(R.string.status_pc_only);
+        recoveryPcOnlyView.setTextColor(getColor(R.color.watch_blush));
+        recoveryPcOnlyView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        recoveryPcOnlyView.setTypeface(Typeface.DEFAULT_BOLD);
+        recoveryPcOnlyView.setGravity(Gravity.CENTER);
+        recoveryPcOnlyView.setPadding(0, dp(4), 0, dp(4));
+        recoveryPcOnlyView.setVisibility(View.GONE);
+        recoveryCard.addView(recoveryPcOnlyView);
+
+        recoveryRow = new LinearLayout(this);
+        recoveryRow.setOrientation(LinearLayout.HORIZONTAL);
+        recoveryRow.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams recRowLp =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        recRowLp.topMargin = dp(4);
+
+        recoveryApproveBtn =
+                pillButton(getString(R.string.btn_approve), getColor(R.color.watch_sky), 0xFF090B1A);
+        recoveryApproveBtn.setOnClickListener(v -> submitRecoveryDecision(true));
+        Button recoveryDenyBtn =
+                pillButton(getString(R.string.btn_deny), getColor(R.color.watch_blush), 0xFF090B1A);
+        recoveryDenyBtn.setOnClickListener(v -> submitRecoveryDecision(false));
+        LinearLayout.LayoutParams recHalf =
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        recHalf.setMargins(dp(4), 0, dp(4), 0);
+        recoveryRow.addView(recoveryApproveBtn, recHalf);
+        recoveryRow.addView(recoveryDenyBtn, new LinearLayout.LayoutParams(recHalf));
+        recoveryCard.addView(recoveryRow, recRowLp);
+
+        LinearLayout.LayoutParams recCardLp =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        recCardLp.bottomMargin = dp(8);
+        col.addView(recoveryCard, recCardLp);
 
         approvalTitleView = new TextView(this);
         approvalTitleView.setTextColor(getColor(R.color.watch_sun));
@@ -355,6 +424,40 @@ public final class WatchMainActivity extends Activity {
             handoffCard.setVisibility(View.GONE);
         }
 
+        boolean hasRecovery =
+                state.online
+                        && state.pendingRecoveryCount > 0
+                        && state.pendingRecovery != null
+                        && state.pendingRecovery.proposalId != null
+                        && !state.pendingRecovery.proposalId.isEmpty();
+        recoveryCard.setVisibility(hasRecovery ? View.VISIBLE : View.GONE);
+        if (hasRecovery) {
+            WatchStationClient.RecoveryCard rec = state.pendingRecovery;
+            recoveryHeaderView.setText(
+                    getString(
+                            R.string.recovery_card_header,
+                            rec.stepNumber,
+                            rec.recoveryAttempt,
+                            rec.maxAttempts));
+            String detail =
+                    !rec.proposedStepTitle.isEmpty()
+                            ? rec.proposedStepTitle
+                            : rec.failedStepTitle;
+            recoveryDetailView.setText(detail);
+            recoveryDetailView.setVisibility(detail.isEmpty() ? View.GONE : View.VISIBLE);
+            if (rec.pcOnly) {
+                recoveryPcOnlyView.setVisibility(View.VISIBLE);
+                recoveryApproveBtn.setEnabled(false);
+                recoveryApproveBtn.setVisibility(View.GONE);
+            } else {
+                recoveryPcOnlyView.setVisibility(View.GONE);
+                recoveryApproveBtn.setEnabled(true);
+                recoveryApproveBtn.setVisibility(View.VISIBLE);
+            }
+        } else {
+            recoveryPcOnlyView.setVisibility(View.GONE);
+        }
+
         boolean hasApproval =
                 state.online
                         && state.pendingApprovalsCount > 0
@@ -441,6 +544,57 @@ public final class WatchMainActivity extends Activity {
         } catch (Exception err) {
             replyView.setText("Open Astra Navi on your phone to continue.");
         }
+    }
+
+    private void submitRecoveryDecision(final boolean allow) {
+        final WatchStationClient.CompanionState snap = currentState;
+        final WatchStationClient.RecoveryCard rec = snap.pendingRecovery;
+        if (rec == null || rec.proposalId == null || rec.proposalId.isEmpty()) return;
+        if (allow && rec.pcOnly) {
+            recoveryPcOnlyView.setVisibility(View.VISIBLE);
+            recoveryApproveBtn.setEnabled(false);
+            recoveryApproveBtn.setVisibility(View.GONE);
+            replyView.setText(R.string.status_pc_only);
+            return;
+        }
+        WatchHaptics.vibrateTapConfirm(this);
+        statusView.setText(allow ? "Approving step…" : "Denying step…");
+        Thread t =
+                new Thread(
+                        () -> {
+                            WatchStationClient.ApprovalResult res =
+                                    WatchStationClient.respondRecovery(this, rec.proposalId, allow);
+                            Log.i(
+                                    TAG,
+                                    "Watch recovery id="
+                                            + rec.proposalId
+                                            + " allow="
+                                            + allow
+                                            + " ok="
+                                            + res.ok
+                                            + " status="
+                                            + res.httpStatus
+                                            + " code="
+                                            + res.errorCode);
+                            runOnUiThread(
+                                    () -> {
+                                        if ("pc-only-approval".equals(res.errorCode)) {
+                                            recoveryPcOnlyView.setVisibility(View.VISIBLE);
+                                            recoveryApproveBtn.setEnabled(false);
+                                            recoveryApproveBtn.setVisibility(View.GONE);
+                                            replyView.setText(R.string.status_pc_only);
+                                        } else {
+                                            replyView.setText(
+                                                    res.ok
+                                                            ? ("Revised step " + res.detail)
+                                                            : ("Recovery error: " + res.detail));
+                                        }
+                                        refreshStateAsync();
+                                    });
+                        },
+                        "astra-watch-recovery");
+        t.setDaemon(true);
+        t.start();
     }
 
     private void submitApproval(final boolean allow) {

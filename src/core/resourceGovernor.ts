@@ -32,8 +32,11 @@ export type VramBudgetTierId = "8gb" | "12gb" | "16gb" | "24gb" | "32gb" | "ente
 /** Config setting value allowing automatic detection or explicit tier pinning. */
 export type VramBudgetProfileSetting = "auto" | VramBudgetTierId;
 
+/** Default per-invocation WebAssembly linear memory ceiling (`R-2`, 256 MiB). */
+export const DEFAULT_WASM_MEMORY_CAP_BYTES = 256 * MIB;
+
 /** Managed resource slot categories arbitrated by `ResourceGovernor`. */
-export type ResourceSlotKind = "llm" | "vision" | "stage" | "embedder" | "voice" | "onnx";
+export type ResourceSlotKind = "llm" | "vision" | "stage" | "embedder" | "voice" | "onnx" | "wasm";
 
 /** Stage GPU-yield mode requested when VRAM headroom gets tight. */
 export type StageYieldMode = "none" | "0fps-pause" | "2d-fallback";
@@ -679,6 +682,8 @@ export interface ResourceGovernorOptions {
   vramBudgetProfile?: VramBudgetProfileSetting | (() => VramBudgetProfileSetting);
   /** Optional explicit CPU RAM cap in MiB from `config.hardware.cpuRamCapMb` (0 = auto). */
   cpuRamCapMb?: number | (() => number);
+  /** Optional explicit R-2 per-invocation WebAssembly RAM budget ceiling in bytes. */
+  wasmMaxMemoryBytes?: number | (() => number);
   /** Optional live probe for free GPU VRAM bytes (e.g. `engine.freeVramBytes()`). */
   freeVramBytes?: () => Promise<number | null>;
   /** Injectable process RSS sampler (default `() => process.memoryUsage().rss`). */
@@ -723,6 +728,7 @@ export class ResourceGovernor {
   private hardwareProfileSource: HardwareProfile | null | (() => HardwareProfile | null);
   private vramBudgetOverrideSource: VramBudgetProfileSetting | (() => VramBudgetProfileSetting);
   private cpuRamCapMbSource: number | (() => number);
+  private wasmMaxMemoryBytesSource?: number | (() => number);
   private readonly freeVramProbe?: () => Promise<number | null>;
   private readonly rssBytes: () => number;
   private onStageYieldCb?: ResourceGovernorOptions["onStageYield"];
@@ -739,6 +745,7 @@ export class ResourceGovernor {
     this.hardwareProfileSource = options.hardwareProfile ?? null;
     this.vramBudgetOverrideSource = options.vramBudgetProfile ?? "auto";
     this.cpuRamCapMbSource = options.cpuRamCapMb ?? 0;
+    this.wasmMaxMemoryBytesSource = options.wasmMaxMemoryBytes;
     this.freeVramProbe = options.freeVramBytes;
     this.rssBytes = options.rssBytes ?? (() => process.memoryUsage().rss);
     this.onStageYieldCb = options.onStageYield;
@@ -805,6 +812,41 @@ export class ResourceGovernor {
     const hw = this.currentHardware();
     const sysRam = hw?.systemRamBytes && hw.systemRamBytes > 0 ? hw.systemRamBytes : totalmem();
     return computeCpuRamCapBytes(sysRam, this.currentCpuRamCapMb());
+  }
+
+  /** Updates the optional R-2 per-invocation WebAssembly RAM budget override in bytes. */
+  setWasmMaxMemoryBytes(limitBytes?: number | (() => number)): void {
+    this.wasmMaxMemoryBytesSource = limitBytes;
+  }
+
+  /**
+   * Returns the effective R-2 WebAssembly linear memory budget ceiling in bytes for a single
+   * plugin invocation, clamped to explicit `wasmMaxMemoryBytes` (when configured), the host's
+   * CPU RAM cap (`getCpuRamCapBytes()`), and current headroom plus reclaimable idle RAM.
+   */
+  getWasmMemoryBudgetBytes(): number {
+    const cpuRamCapBytes = this.getCpuRamCapBytes();
+    const rawExplicit =
+      typeof this.wasmMaxMemoryBytesSource === "function"
+        ? this.wasmMaxMemoryBytesSource()
+        : this.wasmMaxMemoryBytesSource;
+    const configuredCap =
+      typeof rawExplicit === "number" && Number.isFinite(rawExplicit) && rawExplicit > 0
+        ? Math.min(Math.trunc(rawExplicit), cpuRamCapBytes)
+        : Math.min(
+            DEFAULT_WASM_MEMORY_CAP_BYTES,
+            Math.max(32 * MIB, Math.floor(cpuRamCapBytes * 0.1)),
+          );
+    const baselineRam = Math.max(this.rssBytes(), this.allocatedRamBytes());
+    let reclaimableRam = 0;
+    for (const s of this.onnxPool.list()) {
+      if (s.activeUsers === 0 && s.estimatedRamBytes > 0) reclaimableRam += s.estimatedRamBytes;
+    }
+    for (const s of this.slots.values()) {
+      if (s.evictable && s.priority < 30 && s.ramBytes > 0) reclaimableRam += s.ramBytes;
+    }
+    const availableRam = Math.max(0, cpuRamCapBytes - baselineRam + reclaimableRam);
+    return Math.min(configuredCap, availableRam);
   }
 
   /**

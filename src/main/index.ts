@@ -118,9 +118,14 @@ import {
   type PluginSandboxPlatformSummary,
 } from "../shared/wasmPluginSandbox.ts";
 import { ActiveWindowDirectionTracker } from "./activeWindowGaze.ts";
-import { LiveSubtitlesController } from "./liveSubtitles.ts";
+import { GuidedCoachOverlayWindow } from "./guidedCoachOverlay.ts";
+import {
+  createNonContendingSubtitleTranslator,
+  LiveSubtitlesController,
+} from "./liveSubtitles.ts";
 import { SubtitlesOverlayWindow } from "./subtitlesOverlay.ts";
 import { WindowPerchController } from "./windowPerching.ts";
+import type { CoachOverlayPayload } from "../core/guidedCoach.ts";
 import { registerAgendaIpc } from "./agendaIpc.ts";
 import { BrowserDeck } from "./browser.ts";
 import { scheduleDebugAids } from "./debugAids.ts";
@@ -139,6 +144,7 @@ import {
   type LinuxDesktopEnvironment,
 } from "./kwin.ts";
 import { startsAtLogin } from "./loginStart.ts";
+import { registerMcpDirectoryIpc } from "./mcpDirectoryIpc.ts";
 import { registerMcpIpc } from "./mcpIpc.ts";
 import { createModelFiles } from "./modelFiles.ts";
 import { registerPluginConnectionsIpc } from "./pluginConnectionsIpc.ts";
@@ -273,6 +279,7 @@ let perchTempClickThrough = false;
 let latestPerchStatus: PerchStatus = { ...DEFAULT_PERCH_STATUS };
 let latestPerchTelemetry: PerchTelemetry = { ...DEFAULT_PERCH_TELEMETRY };
 let liveSubtitlesController: LiveSubtitlesController | null = null;
+let coachOverlayWindow: GuidedCoachOverlayWindow | null = null;
 let latestSubtitlesStatus: LiveSubtitlesStatus = { ...DEFAULT_LIVE_SUBTITLES_STATUS };
 let latestSubtitlesTelemetry: LiveSubtitlesTelemetry = { ...DEFAULT_LIVE_SUBTITLES_TELEMETRY };
 let latestPluginSandboxTelemetry: PluginSandboxPlatformSummary =
@@ -699,12 +706,30 @@ function syncLiveSubtitles(): void {
       appOrigin: APP_ORIGIN,
       linuxDesktopEnv,
     });
+    const isBrainTurnActive = (): boolean =>
+      brain?.isTurnActive() === true || daemon?.getBrain()?.isTurnActive() === true;
+    const translateLine = createNonContendingSubtitleTranslator({
+      isBrainTurnActive,
+      idleLlmTranslate: async (req) => {
+        const activeEngine = engine ?? daemon?.getEngine() ?? null;
+        if (!activeEngine?.isLoaded() || activeEngine.effectiveLocality?.().leavesMachine) {
+          return null;
+        }
+        return activeEngine.sideQuestion(
+          `Translate this short caption line to natural ${req.targetLanguage || "English"}. Reply ONLY with the translated caption line.`,
+          req.text,
+          req.signal,
+        );
+      },
+    });
     liveSubtitlesController = new LiveSubtitlesController({
       modelsCacheDir: join(modelsDir(), "speech"),
       mayDownload: (key) => config.value.helperModels[key] === true,
       acquireSpeakerEars: (on) => daemon?.getReach()?.setHearingReason("liveSubtitles", on) ?? null,
       getTranscriber: () => daemon?.getReach()?.clipTranscriber ?? null,
       overlay,
+      translateLine,
+      isBrainTurnActive,
       onStatusChange: (status) => {
         latestSubtitlesStatus = status;
         settings?.sendSubtitlesStatus(status);
@@ -1423,6 +1448,23 @@ const settings = createSettingsController({
   mcpHub: () => daemon?.getMcpHub() ?? null,
   visionSidecar: () => daemon?.getVisionSidecar() ?? null,
   board: () => daemon?.getMissionBoard() ?? null,
+  approveMissionRecovery: (missionId, proposalId) =>
+    daemon
+      ? daemon.approveMissionRecoveryProposal(missionId, proposalId, { from: "pc" })
+      : attachedClient
+        ? attachedClient.call<{ ok: boolean; reason?: string }>("mission.approveRecoveryProposal", {
+            missionId,
+            proposalId,
+          })
+        : Promise.resolve({ ok: false, reason: "Mission board is not initialized." }),
+  rejectMissionRecovery: (missionId, proposalId) =>
+    daemon
+      ? daemon.rejectMissionRecoveryProposal(missionId, proposalId, { from: "pc" })
+      : attachedClient
+        ? attachedClient
+            .call<{ ok: boolean }>("mission.rejectRecoveryProposal", { missionId, proposalId })
+            .then((r) => r.ok)
+        : Promise.resolve(false),
   searchBudget: () => daemon?.getSearchBudget() ?? null,
   designedVoices: () => voice.designedVoices(),
   fullVoiceReady: () => voice.fullVoiceReady(),
@@ -1812,6 +1854,7 @@ const settings = createSettingsController({
     syncLiveSubtitles();
   },
   resourceGovernor: () => daemon?.getResourceGovernor() ?? null,
+  hydrateHardwareProfile: () => daemon?.waitForHardwareProfile(2_500) ?? Promise.resolve(),
   customBrainManager: () => daemon?.getCustomBrainManager() ?? null,
   customBrainCall: async <M extends CustomBrainRpcMethod>(
     method: M,
@@ -1848,6 +1891,8 @@ const settings = createSettingsController({
   episodicGraph: () => daemon?.getEpisodicGraph() ?? null,
   dailyRituals: () => daemon?.getDailyRituals() ?? null,
   openLoops: () => daemon?.getOpenLoops() ?? null,
+  cloudProfileCard: () => daemon?.getCloudProfileCard() ?? null,
+  communityKeyStore: () => daemon?.getCommunityKeyStore() ?? null,
   attachedClient: () => attachedClient,
   micHotplugState: () => latestMicHotplugState,
   selectMicDevice: (pref) => {
@@ -1868,6 +1913,7 @@ const workbench = createWorkbenchController({
   dataDir,
   workspaceDir: workspaceDir(),
   pluginsDir: join(resolveBundledRoot(app.getAppPath()), "plugins"),
+  communityKeyStore: () => daemon?.getCommunityKeyStore() ?? null,
   // Plugin approvals are pinned in the daemon's sealed pin file, beside the MCP tool pins.
   pluginPins: async () => (await daemon?.getMcpHub()?.loadedLockfile()) ?? null,
   onPluginsChanged: async () => {
@@ -2135,7 +2181,21 @@ async function importFromCommandLine(): Promise<boolean> {
   return true;
 }
 
+function ensureCoachOverlay(): GuidedCoachOverlayWindow {
+  if (!coachOverlayWindow) {
+    coachOverlayWindow = new GuidedCoachOverlayWindow({
+      appOrigin: APP_ORIGIN,
+      linuxDesktopEnv,
+      antiCheatGuard: daemon?.getAntiCheatGuard() ?? null,
+    });
+    void coachOverlayWindow.setHandsOff(config.value.handsOff);
+    void coachOverlayWindow.setGameActive(fullscreenGameActive);
+  }
+  return coachOverlayWindow;
+}
+
 async function setHandsOff(off: boolean): Promise<void> {
+  void coachOverlayWindow?.setHandsOff(off);
   if (attachedMode && attachedClient) {
     await attachedClient.setHandsOff(off);
     if (off) {
@@ -2157,6 +2217,7 @@ async function setHandsOff(off: boolean): Promise<void> {
   rebuildTrayMenu();
   if (!off) return;
   interruptBrain();
+  await daemon?.getGuidedCoach()?.stop().catch(() => undefined);
   await daemon?.getResearch()?.stopAll();
   await daemon?.getMissions()?.stopAll();
   await daemon?.pauseActiveQueueJobs("hands-off enabled");
@@ -2243,6 +2304,11 @@ async function shutDown(): Promise<void> {
     liveSubtitlesController = null;
     await subs.dispose().catch(() => undefined);
   }
+  if (coachOverlayWindow) {
+    const coachWin = coachOverlayWindow;
+    coachOverlayWindow = null;
+    await coachWin.dispose().catch(() => undefined);
+  }
   voice.beginShutdown();
   globalShortcut.unregisterAll();
   browserDeck?.dispose();
@@ -2300,6 +2366,22 @@ async function main(): Promise<void> {
   app.on("window-all-closed", () => {
     if (lockedEncryptionError && !quitting) app.quit();
   });
+  const handleTerminationSignal = (): void => {
+    if (quitting) return;
+    quitting = true;
+    // When booted with locked encryption, no daemon/voice runtime was initialized;
+    // tear down open windows and exit cleanly with code 0 instead of hanging on SIGTERM.
+    if (lockedEncryptionError) {
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) win.destroy();
+      }
+      app.exit(0);
+      return;
+    }
+    app.quit();
+  };
+  process.once("SIGTERM", handleTerminationSignal);
+  process.once("SIGINT", handleTerminationSignal);
   app.on("before-quit", () => {
     quitting = true;
   });
@@ -2308,6 +2390,13 @@ async function main(): Promise<void> {
     if (cleanedUp) return;
     event.preventDefault();
     cleanedUp = true;
+    if (lockedEncryptionError) {
+      void Promise.race([
+        shutDown().catch(() => undefined),
+        new Promise<void>((resolve) => setTimeout(resolve, 1_500)),
+      ]).finally(() => app.exit(0));
+      return;
+    }
     void shutDown().finally(() => app.quit());
   });
 
@@ -2447,6 +2536,7 @@ async function main(): Promise<void> {
         onError: (source, err) => recordRecentError(source, err),
         onFullscreenGameStarted: (game) => {
           fullscreenGameActive = true;
+          void coachOverlayWindow?.setGameActive(true);
           syncMainWebcamStatus();
           syncDesktopCursorGazeTimer();
           sendPresence();
@@ -2461,6 +2551,7 @@ async function main(): Promise<void> {
         },
         onFullscreenGameEnded: () => {
           fullscreenGameActive = false;
+          void coachOverlayWindow?.setGameActive(false);
           syncMainWebcamStatus();
           syncDesktopCursorGazeTimer();
           sendPresence();
@@ -2511,6 +2602,11 @@ async function main(): Promise<void> {
         rereadStationAccount: () => settings.rereadStationAccount(),
         detectFirewall: () => settings.detectFirewall(),
         onCoachStep: (payload) => {
+          if (payload && payload.active) {
+            void ensureCoachOverlay().showStep(payload).catch(() => undefined);
+          } else {
+            void coachOverlayWindow?.showStep(null).catch(() => undefined);
+          }
           sendToWindow(
             "coach:step",
             payload && payload.active
@@ -2640,14 +2736,12 @@ async function main(): Promise<void> {
       } else if (ev.event === "stage:reaction" && ev.params && typeof ev.params === "object") {
         sendToWindow("stage:reaction", ev.params);
       } else if (ev.event === "coach:step") {
-        const payload = ev.params as {
-          active?: boolean;
-          title?: string;
-          instruction?: string;
-          stepIndex?: number;
-          totalSteps?: number;
-          ariaAnnouncement?: string;
-        } | null;
+        const payload = ev.params as CoachOverlayPayload | null;
+        if (payload && payload.active) {
+          void ensureCoachOverlay().showStep(payload).catch(() => undefined);
+        } else {
+          void coachOverlayWindow?.showStep(null).catch(() => undefined);
+        }
         sendToWindow(
           "coach:step",
           payload && payload.active
@@ -2979,6 +3073,21 @@ async function main(): Promise<void> {
       daemon ? daemon.mcpServersToConnect(servers) : [...servers],
     fromSettingsWindow: settings.fromSettingsWindow,
     settingsView: settings.settingsView,
+  });
+  registerMcpDirectoryIpc({
+    config,
+    // Strictly reuse the daemon's sealed McpLockfileStore; never instantiate a plaintext
+    // fallback inside dataDir() when attached to a headless daemon or locked.
+    lockfileStore: () => daemon?.getMcpLockfileStore() ?? null,
+    mcpHub: () => daemon?.getMcpHub() ?? null,
+    mcpServersToConnect: async (servers) =>
+      daemon ? daemon.mcpServersToConnect(servers) : [...servers],
+    fromSettingsWindow: settings.fromSettingsWindow,
+    isHandsOff: () => config.value.handsOff === true,
+    encryptionLockState: () =>
+      lockedEncryptionError
+        ? { locked: true, reason: "locked", message: lockedEncryptionError.message }
+        : { locked: false },
   });
   registerPluginConnectionsIpc({
     plugins: () => daemon,

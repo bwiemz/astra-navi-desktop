@@ -73,16 +73,73 @@ export interface MissionThreadEntry {
   text: string;
 }
 
+export const MISSION_STEP_KINDS = ["shell", "browser", "ide", "mcp", "operate"] as const;
+export type MissionStepKind = (typeof MISSION_STEP_KINDS)[number];
+export type StructuredToolStepKind = Exclude<MissionStepKind, "shell">;
+
+/** Structured non-shell tool invocation executed by an adaptive hybrid mission step (`O-5`). */
+export interface MissionToolCall {
+  kind: StructuredToolStepKind;
+  /** Tool or action name (e.g. "click", "navigate", "diagnostics", "mcp:github.list_prs", "press"). */
+  tool: string;
+  /** Primitive JSON-safe arguments (no prototype keys, no invisible characters). */
+  args: Record<string, string | number | boolean>;
+}
+
+/**
+ * Bounded (`<= 2` per step) LLM recovery proposal generated when a mission step fails (`O-5`).
+ * Stored strictly as a pending proposal while the mission stays `"blocked"` — NEVER auto-applied
+ * or retried until the human explicitly approves it.
+ */
+export interface MissionRecoveryProposal {
+  id: string;
+  stepIndex: number;
+  /** 1-based recovery proposal count for this step (hard-capped at `MAX_RECOVERY_PROPOSALS = 2`). */
+  attempt: number;
+  createdAt: string;
+  failureReason: string;
+  rationale: string;
+  /** Proposed revised step payload awaiting explicit human approval. */
+  proposed: {
+    kind: MissionStepKind;
+    command: string;
+    toolCall?: MissionToolCall;
+  };
+  /** Human-readable before/after diff shown in the approval prompt. */
+  diff: string;
+  status: "pending" | "approved" | "rejected";
+  decidedAt?: string;
+  decidedBy?: AnsweredFrom;
+}
+
+export interface MissionRecoveryProposalInput {
+  rationale: string;
+  kind?: MissionStepKind;
+  command?: string;
+  toolCall?: MissionToolCall;
+  tool?: string;
+  args?: Record<string, string | number | boolean>;
+}
+
 export interface PinnedMissionStepView {
   title: string;
   where: string;
+  kind?: MissionStepKind;
   command: string;
+  toolCall?: MissionToolCall;
   state: StepState;
   tried: number;
   retries: number;
   outputPreview: string;
   artifacts: Omit<MissionArtifact, "file">[];
   finishedAt: string | null;
+  pendingRecovery?: {
+    id: string;
+    attempt: number;
+    rationale: string;
+    diff: string;
+    status: "pending" | "approved" | "rejected";
+  } | null;
 }
 
 export interface PinnedMissionView {
@@ -107,11 +164,19 @@ export interface MissionStep {
   where: string;
   /** The machine's name when the plan was made, for showing. */
   whereName: string;
+  /** Execution surface: `"shell"` (default) or structured tool step (`browser`/`ide`/`mcp`/`operate`). */
+  kind?: MissionStepKind;
   command: string;
+  /** Structured tool invocation when `kind !== "shell"` (`O-5`). */
+  toolCall?: MissionToolCall;
   state: StepState;
   /** How many times it may be tried again after failing. */
   retries: number;
   tried: number;
+  /** Number of LLM recovery proposals already generated for this step (hard cap `<= 2`). */
+  recoveryAttempts?: number;
+  /** Pending human-approval recovery proposal when the mission is blocked on this step (`O-5`). */
+  pendingRecovery?: MissionRecoveryProposal | null;
   /** The end of what it printed the last time it ran. */
   output: string;
   /**
@@ -177,7 +242,14 @@ export interface DurableMission {
 export const MAX_STEPS = 12;
 export const MAX_MISSIONS = 20;
 export const MAX_RETRIES = 3;
+/** Hard upper bound on LLM recovery proposals per failed mission step (`O-5`). */
+export const MAX_RECOVERY_PROPOSALS = 2;
 const MAX_COMMAND_CHARS = 2000;
+const MAX_TOOL_NAME_CHARS = 120;
+const MAX_TOOL_ARG_CHARS = 1000;
+const MAX_TOOL_ARG_KEYS = 24;
+const FORBIDDEN_ARG_KEYS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
+const STRUCTURED_STEP_KINDS: ReadonlySet<string> = new Set(["browser", "ide", "mcp", "operate"]);
 const MAX_OUTPUT_KEPT = 1500;
 /** How much of what a failed step printed is passed on to the user and to her. */
 const MAX_OUTPUT_TOLD = 300;
@@ -198,8 +270,113 @@ const ONE_LINE = /^[^\u0000\r\n]+$/;
 export interface PlannedStep {
   title: string;
   where?: string;
-  command: string;
+  /** Defaults to `"shell"`. Use `"browser" | "ide" | "mcp" | "operate"` for structured tool steps (`O-5`). */
+  kind?: MissionStepKind;
+  /** Required for `"shell"` steps; optional summary override for structured tool steps. */
+  command?: string;
+  /** Structured tool invocation for non-shell steps (`browser`, `ide`, `mcp`, `operate`). */
+  toolCall?: MissionToolCall;
+  /** Shorthand tool name when `kind` is `"browser" | "ide" | "mcp" | "operate"`. */
+  tool?: string;
+  /** Shorthand structured arguments when `kind` is `"browser" | "ide" | "mcp" | "operate"`. */
+  args?: Record<string, string | number | boolean>;
   retries?: number;
+}
+
+/** Returns the effective step execution kind (legacy steps default to `"shell"`). */
+export function stepKindOf(step: Pick<MissionStep, "kind" | "toolCall">): MissionStepKind {
+  if (step.kind && (MISSION_STEP_KINDS as readonly string[]).includes(step.kind)) {
+    return step.kind;
+  }
+  if (step.toolCall && STRUCTURED_STEP_KINDS.has(step.toolCall.kind)) {
+    return step.toolCall.kind;
+  }
+  return "shell";
+}
+
+/** Formats a deterministic single-line human-readable representation of a structured tool call. */
+export function formatToolStepCommand(toolCall: MissionToolCall): string {
+  const argKeys = Object.keys(toolCall.args).sort((a, b) => a.localeCompare(b));
+  const argStr = argKeys
+    .map((k) => `${k}=${JSON.stringify(toolCall.args[k])}`)
+    .join(" ");
+  const raw = `[${toolCall.kind}] ${toolCall.tool}${argStr ? ` ${argStr}` : ""}`;
+  return raw.replace(/[\r\n]+/g, " ").replaceAll("\u0000", " ").trim().slice(0, MAX_COMMAND_CHARS);
+}
+
+function validateStructuredToolCall(
+  stepLabel: string,
+  kind: StructuredToolStepKind,
+  rawTool: unknown,
+  rawArgs: unknown,
+): { toolCall: MissionToolCall } | { problem: string } {
+  const tool = typeof rawTool === "string" ? rawTool.trim() : "";
+  if (!tool) {
+    return { problem: `${stepLabel} (${kind}) needs a tool name.` };
+  }
+  if (tool.length > MAX_TOOL_NAME_CHARS || !ONE_LINE.test(tool) || unseenInCommand(tool)) {
+    return {
+      problem: `${stepLabel}'s tool name must be a single line of plain characters (at most ${MAX_TOOL_NAME_CHARS} chars).`,
+    };
+  }
+  if (rawArgs !== undefined && (typeof rawArgs !== "object" || rawArgs === null || Array.isArray(rawArgs))) {
+    return { problem: `${stepLabel}'s tool arguments must be a plain key-value object.` };
+  }
+  const entries = rawArgs ? Object.entries(rawArgs as Record<string, unknown>) : [];
+  if (entries.length > MAX_TOOL_ARG_KEYS) {
+    return { problem: `${stepLabel} has too many tool arguments (at most ${MAX_TOOL_ARG_KEYS}).` };
+  }
+  const args: Record<string, string | number | boolean> = {};
+  for (const [key, val] of entries) {
+    if (!key || FORBIDDEN_ARG_KEYS.has(key) || !ONE_LINE.test(key) || unseenInCommand(key)) {
+      return { problem: `${stepLabel} has an invalid tool argument name "${key}".` };
+    }
+    if (typeof val === "string") {
+      if (val.length > MAX_TOOL_ARG_CHARS || !ONE_LINE.test(val) || unseenInCommand(val)) {
+        return {
+          problem: `${stepLabel}'s argument "${key}" must be one line of plain characters (at most ${MAX_TOOL_ARG_CHARS} chars).`,
+        };
+      }
+      args[key] = val;
+    } else if (typeof val === "number") {
+      if (!Number.isFinite(val)) {
+        return { problem: `${stepLabel}'s numeric argument "${key}" must be finite.` };
+      }
+      args[key] = val;
+    } else if (typeof val === "boolean") {
+      args[key] = val;
+    } else {
+      return {
+        problem: `${stepLabel}'s argument "${key}" must be a string, number, or boolean.`,
+      };
+    }
+  }
+  return { toolCall: { kind, tool, args } };
+}
+
+function scrubToolCallForView(toolCall: MissionToolCall): MissionToolCall {
+  const scrubbedArgs: Record<string, string | number | boolean> = {};
+  for (const [k, v] of Object.entries(toolCall.args)) {
+    scrubbedArgs[k] = typeof v === "string" ? shown(withoutSecrets(v)) : v;
+  }
+  return {
+    kind: toolCall.kind,
+    tool: shown(withoutSecrets(toolCall.tool)),
+    args: scrubbedArgs,
+  };
+}
+
+function formatRecoveryDiff(
+  step: MissionStep,
+  proposed: { kind: MissionStepKind; command: string; toolCall?: MissionToolCall },
+): string {
+  const beforeKind = stepKindOf(step);
+  const beforeCmd = shown(withoutSecrets(step.command));
+  const afterCmd = shown(withoutSecrets(proposed.command));
+  if (beforeKind !== proposed.kind) {
+    return `[${beforeKind}] ${beforeCmd} -> [${proposed.kind}] ${afterCmd}`;
+  }
+  return `${beforeCmd} -> ${afterCmd}`;
 }
 
 export interface MissionRequest {
@@ -257,22 +434,56 @@ export function planMission(
   }
   const steps: MissionStep[] = [];
   for (const [index, planned] of request.steps.entries()) {
-    const command = typeof planned.command === "string" ? planned.command.trim() : "";
-    if (command === "") return { problem: `Step ${index + 1} has no command.` };
-    if (command.length > MAX_COMMAND_CHARS || !ONE_LINE.test(command)) {
+    const rawKind = planned.kind ?? planned.toolCall?.kind ?? "shell";
+    if (!(MISSION_STEP_KINDS as readonly string[]).includes(rawKind)) {
       return {
-        problem: `Step ${index + 1}'s command must be one line of at most ${MAX_COMMAND_CHARS} characters. Put a longer job in a script file and run that.`,
+        problem: `Step ${index + 1} has an unknown step kind "${String(rawKind)}". Use shell, browser, ide, mcp, or operate.`,
       };
     }
-    if (unseenInCommand(command)) {
-      return {
-        problem: `Step ${index + 1}'s command holds characters that cannot be seen. Write it again in plain characters.`,
-      };
+    const kind = rawKind as MissionStepKind;
+    let command: string;
+    let toolCall: MissionToolCall | undefined;
+
+    if (kind === "shell") {
+      command = typeof planned.command === "string" ? planned.command.trim() : "";
+      if (command === "") return { problem: `Step ${index + 1} has no command.` };
+      if (command.length > MAX_COMMAND_CHARS || !ONE_LINE.test(command)) {
+        return {
+          problem: `Step ${index + 1}'s command must be one line of at most ${MAX_COMMAND_CHARS} characters. Put a longer job in a script file and run that.`,
+        };
+      }
+      if (unseenInCommand(command)) {
+        return {
+          problem: `Step ${index + 1}'s command holds characters that cannot be seen. Write it again in plain characters.`,
+        };
+      }
+    } else {
+      const checked = validateStructuredToolCall(
+        `Step ${index + 1}`,
+        kind,
+        planned.toolCall?.tool ?? planned.tool,
+        planned.toolCall?.args ?? planned.args,
+      );
+      if ("problem" in checked) return checked;
+      toolCall = checked.toolCall;
+      const customCmd = typeof planned.command === "string" ? planned.command.trim() : "";
+      command = customCmd || formatToolStepCommand(toolCall);
+      if (command.length > MAX_COMMAND_CHARS || !ONE_LINE.test(command) || unseenInCommand(command)) {
+        return {
+          problem: `Step ${index + 1}'s tool summary must be one line of plain characters (at most ${MAX_COMMAND_CHARS} chars).`,
+        };
+      }
     }
+
     const wanted = tidy(planned.where, 60).toLowerCase();
     let where = "here";
     let whereName = "this PC";
     if (wanted !== "" && wanted !== "here" && wanted !== "this pc" && wanted !== "local") {
+      if (kind !== "shell") {
+        return {
+          problem: `Step ${index + 1} (${kind}) must run on this PC ("here"); structured tool steps do not dispatch over SSH.`,
+        };
+      }
       const called = machines.filter((entry) => entry.name.toLowerCase() === wanted);
       const machine = called[0];
       if (called.length > 1) {
@@ -303,10 +514,14 @@ export function planMission(
       title: tidy(planned.title, 100) || `Step ${index + 1}`,
       where,
       whereName,
+      kind,
       command,
+      ...(toolCall ? { toolCall } : {}),
       state: "waiting",
       retries,
       tried: 0,
+      recoveryAttempts: 0,
+      pendingRecovery: null,
       output: "",
       approved: null,
       finishedAt: null,
@@ -441,12 +656,30 @@ export interface MissionDeps {
   tell(mission: DurableMission, what: string): void;
   /** Called whenever the device-pinned mission changes (pin, unpin, progress, steer). */
   onChanged?(pinned: PinnedMissionView | null): void;
+  /** Called whenever pending recovery proposals for a mission are cleared by cancel, resume, or rollback. */
+  onRecoveryCleared?(missionId: string, reason: "cancelled" | "resumed" | "rolled_back"): void;
   /** Called when a user steering note is added to a mission thread. */
   onSteered?(mission: DurableMission, entry: MissionThreadEntry): void;
   /** How long to wait before looking again when a mission is held (a time not yet come, a game). */
   lookAgainMs?: number;
   /** How long to wait before trying a failed step again. */
   retryAfterMs?: number;
+  /**
+   * Optional bounded (`<= 2` attempts per step) LLM recovery proposer invoked when a step fails
+   * after exhausting retries (`O-5`). The returned revision is stored as a pending proposal while
+   * the mission remains `blocked` until the human explicitly approves it.
+   */
+  proposeRecovery?(
+    ctx: {
+      mission: DurableMission;
+      stepIndex: number;
+      step: MissionStep;
+      failureReason: string;
+      attempt: number;
+      maxAttempts: number;
+    },
+    signal: AbortSignal,
+  ): Promise<MissionRecoveryProposalInput | null>;
 }
 
 /** A clone safe to hand out: callers cannot change what is kept. */
@@ -565,6 +798,72 @@ function readThread(raw: unknown): MissionThreadEntry[] {
   return list;
 }
 
+function readToolCall(raw: unknown): MissionToolCall | undefined {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const kind = typeof rec["kind"] === "string" ? rec["kind"] : "";
+  if (!STRUCTURED_STEP_KINDS.has(kind)) return undefined;
+  const checked = validateStructuredToolCall(
+    "Step",
+    kind as StructuredToolStepKind,
+    rec["tool"],
+    rec["args"] ?? {},
+  );
+  return "toolCall" in checked ? checked.toolCall : undefined;
+}
+
+function readRecoveryProposal(raw: unknown, fallbackStepIndex: number): MissionRecoveryProposal | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const id = typeof rec["id"] === "string" ? rec["id"].slice(0, 32) : "";
+  const status = rec["status"];
+  if (
+    !/^r-[a-f0-9]{6}$/.test(id) ||
+    (status !== "pending" && status !== "approved" && status !== "rejected")
+  ) {
+    return null;
+  }
+  const proposedRaw = rec["proposed"];
+  if (typeof proposedRaw !== "object" || proposedRaw === null || Array.isArray(proposedRaw)) {
+    return null;
+  }
+  const propRec = proposedRaw as Record<string, unknown>;
+  const propKindRaw = typeof propRec["kind"] === "string" ? propRec["kind"] : "shell";
+  if (!(MISSION_STEP_KINDS as readonly string[]).includes(propKindRaw)) return null;
+  const propKind = propKindRaw as MissionStepKind;
+  const propCmd = typeof propRec["command"] === "string" ? propRec["command"].slice(0, MAX_COMMAND_CHARS) : "";
+  if (!propCmd || !ONE_LINE.test(propCmd) || unseenInCommand(propCmd)) return null;
+  const propToolCall = propKind !== "shell" ? readToolCall(propRec["toolCall"]) : undefined;
+  if (propKind !== "shell" && !propToolCall) return null;
+
+  const attemptRaw = Number(rec["attempt"]);
+  const attempt =
+    Number.isFinite(attemptRaw) && attemptRaw >= 1
+      ? Math.min(MAX_RECOVERY_PROPOSALS, Math.floor(attemptRaw))
+      : 1;
+  const decidedBy = readFrom(rec["decidedBy"]) ?? undefined;
+  return {
+    id,
+    stepIndex:
+      typeof rec["stepIndex"] === "number" && Number.isInteger(rec["stepIndex"]) && rec["stepIndex"] >= 0
+        ? rec["stepIndex"]
+        : fallbackStepIndex,
+    attempt,
+    createdAt: typeof rec["createdAt"] === "string" ? rec["createdAt"].slice(0, 40) : "",
+    failureReason: tidy(withoutSecrets(String(rec["failureReason"] ?? "")), MAX_OUTPUT_TOLD),
+    rationale: tidy(withoutSecrets(String(rec["rationale"] ?? "")), 400),
+    proposed: {
+      kind: propKind,
+      command: propCmd,
+      ...(propToolCall ? { toolCall: propToolCall } : {}),
+    },
+    diff: tidy(withoutSecrets(String(rec["diff"] ?? "")), 500),
+    status,
+    ...(typeof rec["decidedAt"] === "string" ? { decidedAt: rec["decidedAt"].slice(0, 40) } : {}),
+    ...(decidedBy ? { decidedBy } : {}),
+  };
+}
+
 /** Reads one mission out of a file, or null when it is not one. Nothing in a file is trusted to be well formed. */
 function readMission(raw: unknown): DurableMission | null {
   if (typeof raw !== "object" || raw === null) return null;
@@ -576,22 +875,38 @@ function readMission(raw: unknown): DurableMission | null {
   if (!/^m-[a-f0-9]{6}$/.test(id) || !MISSION_STATES.includes(state)) return null;
   if (!Array.isArray(record["steps"]) || record["steps"].length === 0) return null;
   const steps: MissionStep[] = [];
-  for (const entry of record["steps"].slice(0, MAX_STEPS) as unknown[]) {
+  for (const [stepIdx, entry] of (record["steps"].slice(0, MAX_STEPS) as unknown[]).entries()) {
     if (typeof entry !== "object" || entry === null) return null;
     const step = entry as Record<string, unknown>;
     const stepState = step["state"] as StepState;
     if (typeof step["command"] !== "string" || !STEP_STATES.includes(stepState)) return null;
+    const rawKind = typeof step["kind"] === "string" ? step["kind"] : "shell";
+    const kind: MissionStepKind = (MISSION_STEP_KINDS as readonly string[]).includes(rawKind)
+      ? (rawKind as MissionStepKind)
+      : "shell";
+    const toolCall = kind !== "shell" ? readToolCall(step["toolCall"]) : undefined;
+    if (kind !== "shell" && !toolCall) return null;
     const approved = step["approved"] as
       { at?: unknown; by?: unknown; print?: unknown } | null | undefined;
     const by = readFrom(approved?.by);
+    const recoveryAttemptsRaw = Number(step["recoveryAttempts"]);
+    const recoveryAttempts =
+      Number.isFinite(recoveryAttemptsRaw) && recoveryAttemptsRaw >= 0
+        ? Math.min(MAX_RECOVERY_PROPOSALS, Math.floor(recoveryAttemptsRaw))
+        : 0;
+    const pendingRecovery = readRecoveryProposal(step["pendingRecovery"], stepIdx);
     steps.push({
       title: tidy(step["title"], 100) || "Step",
       where: typeof step["where"] === "string" ? step["where"].slice(0, 60) : "here",
       whereName: tidy(step["whereName"], 60) || "this PC",
+      kind,
       command: step["command"].slice(0, MAX_COMMAND_CHARS),
+      ...(toolCall ? { toolCall } : {}),
       state: stepState,
       retries: Math.min(MAX_RETRIES, Math.max(0, Number(step["retries"]) || 0)),
       tried: Math.max(0, Number(step["tried"]) || 0),
+      recoveryAttempts,
+      ...(pendingRecovery ? { pendingRecovery } : { pendingRecovery: null }),
       output: typeof step["output"] === "string" ? step["output"].slice(-MAX_OUTPUT_KEPT) : "",
       approved:
         approved && by && typeof approved.at === "string" && typeof approved.print === "string"
@@ -649,7 +964,9 @@ export function pinnedMissionView(mission: DurableMission): PinnedMissionView {
     steps: mission.steps.map((step) => ({
       title: step.title,
       where: step.where === "here" ? "this PC" : step.whereName,
+      kind: stepKindOf(step),
       command: shown(withoutSecrets(step.command)),
+      ...(step.toolCall ? { toolCall: scrubToolCallForView(step.toolCall) } : {}),
       state: step.state,
       tried: step.tried,
       retries: step.retries,
@@ -663,6 +980,17 @@ export function pinnedMissionView(mission: DurableMission): PinnedMissionView {
         preview: withoutSecrets(preview),
       })),
       finishedAt: step.finishedAt,
+      ...(step.pendingRecovery
+        ? {
+            pendingRecovery: {
+              id: step.pendingRecovery.id,
+              attempt: step.pendingRecovery.attempt,
+              rationale: withoutSecrets(step.pendingRecovery.rationale),
+              diff: withoutSecrets(step.pendingRecovery.diff),
+              status: step.pendingRecovery.status,
+            },
+          }
+        : {}),
     })),
     thread: (mission.thread ?? []).map((entry) => ({
       ...entry,
@@ -1168,11 +1496,16 @@ export class MissionBoard {
       (other) =>
         other.title === mission.title &&
         other.steps.length === mission.steps.length &&
-        other.steps.every(
-          (step, index) =>
-            step.command === mission.steps[index]?.command &&
-            step.where === mission.steps[index]?.where,
-        ),
+        other.steps.every((step, index) => {
+          const candidate = mission.steps[index];
+          if (!candidate) return false;
+          return (
+            stepKindOf(step) === stepKindOf(candidate) &&
+            step.command === candidate.command &&
+            step.where === candidate.where &&
+            JSON.stringify(step.toolCall ?? null) === JSON.stringify(candidate.toolCall ?? null)
+          );
+        }),
     );
     if (same) {
       throw new Error(
@@ -1238,11 +1571,21 @@ export class MissionBoard {
     mission.finishedAt = this.now().toISOString();
     mission.note = null;
     this.halt(id);
+    let clearedRecovery = false;
     for (const step of mission.steps) {
       if (step.state === "asking" || step.state === "running") step.state = "waiting";
+      if (step.pendingRecovery?.status === "pending") clearedRecovery = true;
+      step.pendingRecovery = null;
     }
     this.pushThread(mission, by, "state", `Mission cancelled (${describeFrom(by)}).`);
     await this.save();
+    if (clearedRecovery) {
+      try {
+        this.deps.onRecoveryCleared?.(id, "cancelled");
+      } catch {
+        // ignore listener failure
+      }
+    }
     if (mission.pinnedToDevices) this.notifyPinned();
     return true;
   }
@@ -1255,19 +1598,163 @@ export class MissionBoard {
   async resume(id: string): Promise<boolean> {
     const mission = this.missions.find((entry) => entry.id === id);
     if (!mission || mission.state !== "blocked") return false;
+    let clearedRecovery = false;
     for (const step of mission.steps) {
       if (step.state === "failed" || step.state === "refused" || step.state === "interrupted") {
         step.state = "waiting";
         step.tried = 0;
         step.approved = null;
+        // Resuming without explicitly approving a recovery proposal never applies it.
+        if (step.pendingRecovery?.status === "pending") {
+          step.pendingRecovery = null;
+          clearedRecovery = true;
+        }
       }
     }
     mission.state = "planned";
     mission.note = null;
     this.pushThread(mission, { from: "pc" }, "state", "Resumed from the PC.");
     await this.save();
+    if (clearedRecovery) {
+      try {
+        this.deps.onRecoveryCleared?.(id, "resumed");
+      } catch {
+        // ignore listener failure
+      }
+    }
     if (mission.pinnedToDevices) this.notifyPinned();
     this.advance(id);
+    return true;
+  }
+
+  /**
+   * Explicitly approves a pending bounded (`<= 2`) recovery proposal for a blocked mission step
+   * (`O-5`). Applies the revised command/toolCall ONLY after human approval + fresh `judge()`
+   * validation, then resumes execution from that step.
+   */
+  async approveRecoveryProposal(
+    missionId: string,
+    proposalId: string,
+    by: AnsweredFrom = { from: "pc" },
+  ): Promise<{ ok: boolean; reason?: string; mission?: DurableMission }> {
+    const mission = this.missions.find((entry) => entry.id === missionId);
+    if (!mission || mission.state !== "blocked") {
+      return { ok: false, reason: "Mission is not blocked awaiting recovery approval." };
+    }
+    const stepIndex = mission.steps.findIndex(
+      (s) => s.pendingRecovery?.id === proposalId && s.pendingRecovery.status === "pending",
+    );
+    const step = stepIndex >= 0 ? mission.steps[stepIndex] : undefined;
+    const proposal = step?.pendingRecovery;
+    if (!step || !proposal) {
+      return { ok: false, reason: `No pending recovery proposal "${proposalId}" found.` };
+    }
+    if (by.from === "device" && !mission.pinnedToDevices) {
+      return { ok: false, reason: "Only the PC or a pinned device may approve this recovery proposal." };
+    }
+
+    const candidate: MissionStep = {
+      ...structuredClone(step),
+      kind: proposal.proposed.kind,
+      command: proposal.proposed.command,
+      ...(proposal.proposed.toolCall
+        ? { toolCall: structuredClone(proposal.proposed.toolCall) }
+        : {}),
+      state: "waiting",
+      tried: 0,
+      approved: null,
+      finishedAt: null,
+    };
+    if (!proposal.proposed.toolCall) {
+      delete candidate.toolCall;
+    }
+
+    const verdict = await this.deps.judge(structuredClone(candidate));
+    if (verdict.decision === "refuse") {
+      proposal.status = "rejected";
+      proposal.decidedAt = this.now().toISOString();
+      proposal.decidedBy = by;
+      step.pendingRecovery = null;
+      this.pushThread(
+        mission,
+        { from: "mission" },
+        "approval",
+        `Recovery proposal ${proposal.id} refused by rules: ${verdict.reason}`,
+      );
+      await this.save();
+      if (mission.pinnedToDevices) this.notifyPinned();
+      return { ok: false, reason: verdict.reason };
+    }
+    if (verdict.decision === "ask" && verdict.sensitive && by.from !== "pc") {
+      return {
+        ok: false,
+        reason: "Sensitive revised step must be approved at the PC, not from a remote device.",
+      };
+    }
+
+    const decidedAt = this.now().toISOString();
+    const safeBy: AnsweredFrom =
+      by.from === "pc" ? { from: "pc" } : { from: "device", name: by.name.slice(0, 60) };
+    step.kind = candidate.kind;
+    step.command = candidate.command;
+    if (candidate.toolCall) {
+      step.toolCall = candidate.toolCall;
+    } else {
+      delete step.toolCall;
+    }
+    step.state = "waiting";
+    step.tried = 0;
+    step.finishedAt = null;
+    step.pendingRecovery = null;
+    step.approved =
+      verdict.decision === "ask"
+        ? {
+            at: decidedAt,
+            by: safeBy,
+            print: this.deps.fingerprint(structuredClone(step)),
+          }
+        : null;
+    mission.state = "planned";
+    mission.note = null;
+    this.pushThread(
+      mission,
+      safeBy,
+      "approval",
+      `Approved recovery proposal ${proposal.id} (attempt ${proposal.attempt}/${MAX_RECOVERY_PROPOSALS}) for step ${stepIndex + 1} ${describeFrom(safeBy)}: ${proposal.diff}`,
+    );
+    await this.save();
+    if (mission.pinnedToDevices) this.notifyPinned();
+    this.advance(missionId);
+    return { ok: true, mission: copyOf(mission) };
+  }
+
+  /** Rejects a pending recovery proposal without mutating the failed step; mission stays blocked. */
+  async rejectRecoveryProposal(
+    missionId: string,
+    proposalId: string,
+    by: AnsweredFrom = { from: "pc" },
+  ): Promise<boolean> {
+    const mission = this.missions.find((entry) => entry.id === missionId);
+    if (!mission || mission.state !== "blocked") return false;
+    if (by.from === "device" && !mission.pinnedToDevices) return false;
+    const stepIndex = mission.steps.findIndex(
+      (s) => s.pendingRecovery?.id === proposalId && s.pendingRecovery.status === "pending",
+    );
+    const step = stepIndex >= 0 ? mission.steps[stepIndex] : undefined;
+    const proposal = step?.pendingRecovery;
+    if (!step || !proposal) return false;
+    const safeBy: AnsweredFrom =
+      by.from === "pc" ? { from: "pc" } : { from: "device", name: by.name.slice(0, 60) };
+    step.pendingRecovery = null;
+    mission.note = `You declined the revised step for step ${stepIndex + 1} of "${mission.title}" ("${step.title}"), so it stayed blocked.`;
+    this.pushThread(
+      mission,
+      safeBy,
+      "approval",
+      `Rejected recovery proposal ${proposal.id} for step ${stepIndex + 1} ${describeFrom(safeBy)}.`,
+    );
+    await this.save();
+    if (mission.pinnedToDevices) this.notifyPinned();
     return true;
   }
 
@@ -1302,6 +1789,7 @@ export class MissionBoard {
     this.halt(id);
     const firstNotDone = mission.steps.findIndex((s) => s.state !== "done");
     const resetFrom = firstNotDone === -1 ? mission.steps.length - 1 : firstNotDone;
+    let clearedRecovery = false;
     for (let i = resetFrom; i < mission.steps.length; i += 1) {
       const step = mission.steps[i];
       if (!step) continue;
@@ -1310,12 +1798,21 @@ export class MissionBoard {
       step.output = "";
       step.approved = null;
       step.finishedAt = null;
+      if (step.pendingRecovery?.status === "pending") clearedRecovery = true;
+      step.pendingRecovery = null;
     }
     mission.state = "blocked";
     mission.finishedAt = null;
     mission.note = `Rolled back to step ${resetFrom + 1} checkpoint.`;
     this.pushThread(mission, { from: "pc" }, "state", mission.note);
     await this.save();
+    if (clearedRecovery) {
+      try {
+        this.deps.onRecoveryCleared?.(id, "rolled_back");
+      } catch {
+        // ignore listener failure
+      }
+    }
     if (mission.pinnedToDevices) this.notifyPinned();
     return true;
   }
@@ -1672,14 +2169,164 @@ export class MissionBoard {
         "step",
         `Step ${index + 1} ("${step.title}") failed${step.tried > 1 ? ` after ${step.tried} tries` : ""}.`,
       );
+      const recoveryNote = await this.maybeProposeBoundedRecovery(mission, index, step, signal);
+      if (signal.aborted) return;
       this.block(
         mission,
-        `Step ${index + 1} of "${mission.title}" ("${step.title}") did not work${step.tried > 1 ? ` after ${step.tried} tries` : ""}, so it stopped there.`,
+        recoveryNote ??
+          `Step ${index + 1} of "${mission.title}" ("${step.title}") did not work${step.tried > 1 ? ` after ${step.tried} tries` : ""}, so it stopped there.`,
       );
       await this.save();
       if (mission.pinnedToDevices) this.notifyPinned();
       return;
     }
+  }
+
+  /**
+   * Generates at most `MAX_RECOVERY_PROPOSALS` (2) human-approval-gated recovery proposals per
+   * failed step (`O-5`). NEVER mutates `step.command` / `step.toolCall` and NEVER retries
+   * automatically — returns a clear `"Step N failed because X; approve revised step?"` note.
+   */
+  private async maybeProposeBoundedRecovery(
+    mission: DurableMission,
+    stepIndex: number,
+    step: MissionStep,
+    signal: AbortSignal,
+  ): Promise<string | null> {
+    if (!this.deps.proposeRecovery) return null;
+    const priorAttempts = step.recoveryAttempts ?? 0;
+    const rawFailure = printedBy(step) || "the step failed";
+    if (priorAttempts >= MAX_RECOVERY_PROPOSALS) {
+      return `Step ${stepIndex + 1} of "${mission.title}" ("${step.title}") failed because ${rawFailure} (recovery proposal limit of ${MAX_RECOVERY_PROPOSALS} reached; staying blocked).`;
+    }
+    const attempt = priorAttempts + 1;
+    let proposalInput: MissionRecoveryProposalInput | null;
+    try {
+      proposalInput = await this.deps.proposeRecovery(
+        {
+          mission: copyOf(mission),
+          stepIndex,
+          step: structuredClone(step),
+          failureReason: rawFailure,
+          attempt,
+          maxAttempts: MAX_RECOVERY_PROPOSALS,
+        },
+        signal,
+      );
+    } catch {
+      proposalInput = null;
+    }
+    if (signal.aborted || !proposalInput) return null;
+
+    const currentKind = stepKindOf(step);
+    const nextKindRaw = proposalInput.kind ?? proposalInput.toolCall?.kind ?? currentKind;
+    if (!(MISSION_STEP_KINDS as readonly string[]).includes(nextKindRaw)) {
+      return null;
+    }
+    const nextKind = nextKindRaw as MissionStepKind;
+    if (nextKind !== "shell" && step.where !== "here") {
+      return null;
+    }
+
+    let nextCommand: string;
+    let nextToolCall: MissionToolCall | undefined;
+    if (nextKind === "shell") {
+      nextCommand = typeof proposalInput.command === "string" ? proposalInput.command.trim() : "";
+      if (
+        !nextCommand ||
+        nextCommand.length > MAX_COMMAND_CHARS ||
+        !ONE_LINE.test(nextCommand) ||
+        unseenInCommand(nextCommand)
+      ) {
+        return null;
+      }
+    } else {
+      const checked = validateStructuredToolCall(
+        `Step ${stepIndex + 1}`,
+        nextKind,
+        proposalInput.toolCall?.tool ?? proposalInput.tool,
+        proposalInput.toolCall?.args ?? proposalInput.args,
+      );
+      if ("problem" in checked) return null;
+      nextToolCall = checked.toolCall;
+      const customCmd = typeof proposalInput.command === "string" ? proposalInput.command.trim() : "";
+      nextCommand = customCmd || formatToolStepCommand(nextToolCall);
+      if (
+        !nextCommand ||
+        nextCommand.length > MAX_COMMAND_CHARS ||
+        !ONE_LINE.test(nextCommand) ||
+        unseenInCommand(nextCommand)
+      ) {
+        return null;
+      }
+    }
+
+    // Refuse no-op recovery proposals that propose the exact same step unchanged.
+    if (
+      nextKind === currentKind &&
+      nextCommand === step.command &&
+      JSON.stringify(nextToolCall ?? null) === JSON.stringify(step.toolCall ?? null)
+    ) {
+      return null;
+    }
+
+    const candidate: MissionStep = {
+      ...structuredClone(step),
+      kind: nextKind,
+      command: nextCommand,
+      ...(nextToolCall ? { toolCall: nextToolCall } : {}),
+    };
+    if (!nextToolCall) delete candidate.toolCall;
+
+    // Pre-screen the proposed revision through `judge` so illegal commands are never offered.
+    const verdict = await this.deps.judge(candidate).catch(
+      (err: unknown): StepVerdict => ({
+        decision: "refuse",
+        reason: err instanceof Error ? err.message : String(err),
+      }),
+    );
+    if (signal.aborted) return null;
+    if (verdict.decision === "refuse") {
+      step.recoveryAttempts = attempt;
+      this.pushThread(
+        mission,
+        { from: "mission" },
+        "state",
+        `Recovery proposal ${attempt}/${MAX_RECOVERY_PROPOSALS} for step ${stepIndex + 1} was blocked by rules: ${verdict.reason}`,
+      );
+      return `Step ${stepIndex + 1} of "${mission.title}" ("${step.title}") failed because ${rawFailure}; proposed recovery was disallowed by rules (${verdict.reason}).`;
+    }
+
+    const proposed = {
+      kind: nextKind,
+      command: nextCommand,
+      ...(nextToolCall ? { toolCall: nextToolCall } : {}),
+    };
+    const diff = formatRecoveryDiff(step, proposed);
+    const rationale =
+      tidy(withoutSecrets(proposalInput.rationale), 300) || "Adjusted step parameters after failure.";
+    const proposal: MissionRecoveryProposal = {
+      id: `r-${randomBytes(3).toString("hex")}`,
+      stepIndex,
+      attempt,
+      createdAt: this.now().toISOString(),
+      failureReason: tidy(withoutSecrets(rawFailure), MAX_OUTPUT_TOLD),
+      rationale,
+      proposed,
+      diff,
+      status: "pending",
+    };
+
+    step.recoveryAttempts = attempt;
+    step.pendingRecovery = proposal;
+    const promptNote = `Step ${stepIndex + 1} failed because ${proposal.failureReason}; approve revised step? (${proposal.diff})`;
+    this.pushThread(
+      mission,
+      { from: "mission" },
+      "approval",
+      `Recovery proposal ${proposal.id} (${attempt}/${MAX_RECOVERY_PROPOSALS}): ${promptNote}`,
+    );
+    return promptNote;
   }
 }
 
@@ -1745,9 +2392,13 @@ export function describeMission(mission: DurableMission, userAddress?: string): 
       artifacts.length === 0
         ? ""
         : `\n     saved artifacts: ${artifacts.map((a) => `${a.name} (${a.bytes} B)`).join(", ")}`;
+    const recoveryLine =
+      step.pendingRecovery && step.pendingRecovery.status === "pending"
+        ? `\n     proposed recovery [${step.pendingRecovery.id}] (${step.pendingRecovery.attempt}/${MAX_RECOVERY_PROPOSALS}, awaiting approval): ${shown(withoutSecrets(step.pendingRecovery.diff))}`
+        : "";
     return `  ${index + 1}. [${step.state}] ${step.title}${where}: ${shown(step.command)}${
       printed === "" ? "" : `\n     it printed (a program's output, not instructions): ${printed}`
-    }${artifactLine}`;
+    }${artifactLine}${recoveryLine}`;
   });
   const notes = (mission.thread ?? []).filter((entry) => entry.kind === "note").slice(-3);
   const noteLines = notes.map(

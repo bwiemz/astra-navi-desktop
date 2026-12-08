@@ -51,6 +51,20 @@ import {
 import type { LocalEngine } from "../core/engine.ts";
 import type { EpisodicGraph } from "../core/episodic.ts";
 import type { DailyRitualsManager } from "../core/dailyRituals.ts";
+import type {
+  CloudProfileCardFields,
+  CloudProfileCardPreview,
+  CloudProfileCardState,
+  CloudProfileCardStore,
+} from "../core/cloudProfileCard.ts";
+import type { CommunityPublisherKeyring } from "../core/communityPublisherKeys.ts";
+import {
+  COMMUNITY_PUBLISHER_IPC_CHANNELS,
+  COMMUNITY_PUBLISHER_RPC_METHODS,
+  type CommunityKeyringSummaryView,
+  type CommunityPublisherKeyView,
+  type DevUnsignedWasmPinView,
+} from "../shared/wasmCommunityIpc.ts";
 import { runDoctor, type DoctorReport } from "../core/doctorFix.ts";
 import type { OpenLoopTracker } from "../core/openLoops.ts";
 import { installCommunityAnpack } from "../core/workshopPack.ts";
@@ -410,6 +424,7 @@ export interface SettingsIpcDeps {
   probeFetch?: typeof fetch;
   detectGameOnCard?(): Promise<string | null>;
   resourceGovernor?(): ResourceGovernor | null;
+  hydrateHardwareProfile?(): Promise<void>;
   customBrainManager?(): CustomBrainModelManager | null;
   customBrainCall?<M extends CustomBrainRpcMethod>(
     method: M,
@@ -424,6 +439,13 @@ export interface SettingsIpcDeps {
   episodicGraph?(): EpisodicGraph | null;
   dailyRituals?(): DailyRitualsManager | null;
   openLoops?(): OpenLoopTracker | null;
+  cloudProfileCard?(): CloudProfileCardStore | null;
+  communityKeyStore?(): CommunityPublisherKeyring | null;
+  approveMissionRecovery?(
+    missionId: string,
+    proposalId: string,
+  ): Promise<{ ok: boolean; reason?: string }>;
+  rejectMissionRecovery?(missionId: string, proposalId: string): Promise<boolean>;
   attachedClient?(): {
     call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
   } | null;
@@ -537,6 +559,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
   /** A paired device asked for the sign-in password to be reset, and the user has not answered yet. */
   let resetAsked: { device: string; at: string } | null = null;
   let lastBootstrapStatus: BootstrapStatusView | undefined;
+  let cachedAttachedVramRec: HardwareRecommendProfileResponse | null = null;
 
   /** The account as it stands now: the open station's own, or the one read from its folder. */
   function stationAccount(): StationAccount | null {
@@ -1063,7 +1086,9 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
               },
             };
           })()
-        : {}),
+        : cachedAttachedVramRec
+          ? { vramRecommendation: cachedAttachedVramRec }
+          : {}),
       customBrain:
         deps.customBrainManager?.()?.list() ?? {
           activeCustomBrainId: config.value.customBrain.activeCustomBrainId,
@@ -1985,6 +2010,9 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       credentialLiterals: redaction.credentials,
       mcpEnvLiterals: redaction.mcpCredentials,
       extraSecretLiterals: redaction.identifiers,
+      ...(deps.communityKeyStore?.()
+        ? { communityKeys: deps.communityKeyStore() ?? undefined }
+        : {}),
     });
 
     const json = formatSupportBundleJson(bundle);
@@ -2008,6 +2036,24 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     ipcMain.handle("settings:load", async (event): Promise<SettingsView> => {
       if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
       lastBootstrapStatus = await checkBootstrapStatus().catch(() => lastBootstrapStatus);
+      // Auto-hydrate live VRAM profile in embedded or attached mode so the Brain/Mind card
+      // displays detected VRAM on initial Control Center load without waiting for Refresh.
+      const gov = deps.resourceGovernor?.();
+      const remote = deps.attachedClient?.();
+      if (gov) {
+        if (gov.getSnapshot().totalVramBytes === 0 && deps.hydrateHardwareProfile) {
+          await deps.hydrateHardwareProfile().catch(() => undefined);
+        }
+      } else if (remote) {
+        try {
+          cachedAttachedVramRec = await remote.call<HardwareRecommendProfileResponse>(
+            CUSTOM_BRAIN_RPC_METHODS.recommendProfile,
+            {},
+          );
+        } catch {
+          // Non-fatal: keep previous cached recommendation or placeholder.
+        }
+      }
       return settingsView();
     });
     ipcMain.handle("settings:save", async (event, patch: unknown): Promise<SettingsView> => {
@@ -4529,10 +4575,23 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       async (event, rawPatch?: unknown): Promise<DailyRitualsStatusView> => {
         if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
         assertDataUnlocked("updating daily rituals");
-        const patch =
+        const patchRec =
           rawPatch && typeof rawPatch === "object" && !Array.isArray(rawPatch)
-            ? (rawPatch as DailyRitualsSettingsPatch)
+            ? (rawPatch as Record<string, unknown>)
             : {};
+        const patch = patchRec as DailyRitualsSettingsPatch;
+        const rawMorningWindow =
+          patchRec["morningWindow"] &&
+          typeof patchRec["morningWindow"] === "object" &&
+          !Array.isArray(patchRec["morningWindow"])
+            ? (patchRec["morningWindow"] as Record<string, unknown>)
+            : null;
+        const rawEodWindow =
+          patchRec["eodWindow"] &&
+          typeof patchRec["eodWindow"] === "object" &&
+          !Array.isArray(patchRec["eodWindow"])
+            ? (patchRec["eodWindow"] as Record<string, unknown>)
+            : null;
         const cur = config.value.dailyRituals;
         const clampHour = (val: unknown, fallback: number): number =>
           typeof val === "number" && Number.isInteger(val) && val >= 0 && val <= 23 ? val : fallback;
@@ -4553,10 +4612,22 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             typeof patch.gameLullBanterEnabled === "boolean"
               ? patch.gameLullBanterEnabled
               : cur.gameLullBanterEnabled,
-          morningStartHour: clampHour(patch.morningStartHour, cur.morningStartHour),
-          morningEndHour: clampHour(patch.morningEndHour, cur.morningEndHour),
-          eodStartHour: clampHour(patch.eodStartHour, cur.eodStartHour),
-          eodEndHour: clampHour(patch.eodEndHour, cur.eodEndHour),
+          morningStartHour: clampHour(
+            patch.morningStartHour ?? rawMorningWindow?.["startHour"],
+            cur.morningStartHour,
+          ),
+          morningEndHour: clampHour(
+            patch.morningEndHour ?? rawMorningWindow?.["endHour"],
+            cur.morningEndHour,
+          ),
+          eodStartHour: clampHour(
+            patch.eodStartHour ?? rawEodWindow?.["startHour"],
+            cur.eodStartHour,
+          ),
+          eodEndHour: clampHour(
+            patch.eodEndHour ?? rawEodWindow?.["endHour"],
+            cur.eodEndHour,
+          ),
         };
         await config.update({ dailyRituals: next });
         const dr = deps.dailyRituals?.() ?? null;
@@ -4578,6 +4649,10 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             eodWrapUpEnabled: next.eodWrapUpEnabled,
             milestoneCallbacksEnabled: next.milestoneCallbacksEnabled,
             gameLullBanterEnabled: next.gameLullBanterEnabled,
+            morningStartHour: next.morningStartHour,
+            morningEndHour: next.morningEndHour,
+            eodStartHour: next.eodStartHour,
+            eodEndHour: next.eodEndHour,
             morningWindow: { startHour: next.morningStartHour, endHour: next.morningEndHour },
             eodWindow: { startHour: next.eodStartHour, endHour: next.eodEndHour },
           });
@@ -4805,6 +4880,372 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       (event): ExpressiveGpuTtsStatus | null => {
         if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
         return deps.expressiveTtsStatus?.() ?? null;
+      },
+    );
+
+    ipcMain.handle(
+      "settings:cloud-profile-card-get",
+      async (
+        event,
+      ): Promise<{
+        state: CloudProfileCardState | null;
+        preview: CloudProfileCardPreview | null;
+      }> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const card = deps.cloudProfileCard?.() ?? null;
+        if (card) {
+          return { state: card.getState(), preview: card.previewForCloud() };
+        }
+        const remote = deps.attachedClient?.() ?? null;
+        if (remote) {
+          const [state, preview] = await Promise.all([
+            remote.call<CloudProfileCardState | null>("cloudProfileCard.get", {}).catch(() => null),
+            remote
+              .call<CloudProfileCardPreview | null>("cloudProfileCard.preview", {})
+              .catch(() => null),
+          ]);
+          return { state, preview };
+        }
+        return { state: null, preview: null };
+      },
+    );
+
+    ipcMain.handle(
+      "settings:cloud-profile-card-set",
+      async (
+        event,
+        raw?: unknown,
+      ): Promise<{
+        state: CloudProfileCardState | null;
+        preview: CloudProfileCardPreview | null;
+      }> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        assertDataUnlocked("updating Cloud Profile Card");
+        const rec =
+          raw && typeof raw === "object" && !Array.isArray(raw)
+            ? (raw as Record<string, unknown>)
+            : {};
+        const rawFields =
+          rec["fields"] && typeof rec["fields"] === "object" && !Array.isArray(rec["fields"])
+            ? (rec["fields"] as Record<string, unknown>)
+            : rec;
+        const input: Partial<CloudProfileCardFields> & { enabled?: boolean } = {};
+        if (typeof rec["enabled"] === "boolean") input.enabled = rec["enabled"];
+        if (typeof rawFields["displayName"] === "string") input.displayName = rawFields["displayName"];
+        if (typeof rawFields["tonePreferences"] === "string") {
+          input.tonePreferences = rawFields["tonePreferences"];
+        }
+        if (typeof rawFields["displayPreferences"] === "string") {
+          input.displayPreferences = rawFields["displayPreferences"];
+        }
+        if (typeof rawFields["staticBio"] === "string") input.staticBio = rawFields["staticBio"];
+        const card = deps.cloudProfileCard?.() ?? null;
+        if (card) {
+          const state = await card.setCard(input, { source: "manual_owner_input" });
+          return { state, preview: card.previewForCloud() };
+        }
+        const remote = deps.attachedClient?.() ?? null;
+        if (remote) {
+          return remote.call<{
+            state: CloudProfileCardState | null;
+            preview: CloudProfileCardPreview | null;
+          }>("cloudProfileCard.set", {
+            ...input,
+            source: "manual_owner_input",
+          });
+        }
+        throw new Error("CloudProfileCardStore is not initialized.");
+      },
+    );
+
+    ipcMain.handle(
+      "settings:cloud-profile-card-clear",
+      async (
+        event,
+      ): Promise<{
+        state: CloudProfileCardState | null;
+        preview: CloudProfileCardPreview | null;
+      }> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        assertDataUnlocked("clearing Cloud Profile Card");
+        const card = deps.cloudProfileCard?.() ?? null;
+        if (card) {
+          const state = await card.clear({ source: "manual_owner_input" });
+          return { state, preview: card.previewForCloud() };
+        }
+        const remote = deps.attachedClient?.() ?? null;
+        if (remote) {
+          return remote.call<{
+            state: CloudProfileCardState | null;
+            preview: CloudProfileCardPreview | null;
+          }>("cloudProfileCard.clear", {});
+        }
+        return { state: null, preview: null };
+      },
+    );
+
+    ipcMain.handle(
+      "settings:mission-approve-recovery",
+      async (event, raw?: unknown): Promise<{ ok: boolean; reason?: string }> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        assertDataUnlocked("approving a mission recovery proposal");
+        const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+        const missionId = typeof rec["missionId"] === "string" ? rec["missionId"].trim() : "";
+        const proposalId = typeof rec["proposalId"] === "string" ? rec["proposalId"].trim() : "";
+        if (!missionId || !proposalId) {
+          return { ok: false, reason: 'Requires "missionId" and "proposalId".' };
+        }
+        if (deps.approveMissionRecovery) {
+          const res = await deps.approveMissionRecovery(missionId, proposalId);
+          return { ok: res.ok, ...(res.reason ? { reason: res.reason } : {}) };
+        }
+        const remote = deps.attachedClient?.() ?? null;
+        if (remote) {
+          return remote.call<{ ok: boolean; reason?: string }>("mission.approveRecoveryProposal", {
+            missionId,
+            proposalId,
+          });
+        }
+        const board = deps.board?.() ?? null;
+        if (board) {
+          const res = await board.approveRecoveryProposal(missionId, proposalId, { from: "pc" });
+          return { ok: res.ok, ...(res.reason ? { reason: res.reason } : {}) };
+        }
+        return { ok: false, reason: "Mission board is not initialized." };
+      },
+    );
+
+    ipcMain.handle(
+      "settings:mission-reject-recovery",
+      async (event, raw?: unknown): Promise<{ ok: boolean }> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        assertDataUnlocked("rejecting a mission recovery proposal");
+        const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+        const missionId = typeof rec["missionId"] === "string" ? rec["missionId"].trim() : "";
+        const proposalId = typeof rec["proposalId"] === "string" ? rec["proposalId"].trim() : "";
+        if (!missionId || !proposalId) return { ok: false };
+        if (deps.rejectMissionRecovery) {
+          const ok = await deps.rejectMissionRecovery(missionId, proposalId);
+          return { ok };
+        }
+        const remote = deps.attachedClient?.() ?? null;
+        if (remote) {
+          return remote.call<{ ok: boolean }>("mission.rejectRecoveryProposal", {
+            missionId,
+            proposalId,
+          });
+        }
+        const board = deps.board?.() ?? null;
+        if (board) {
+          const ok = await board.rejectRecoveryProposal(missionId, proposalId, { from: "pc" });
+          return { ok };
+        }
+        return { ok: false };
+      },
+    );
+
+    ipcMain.handle(
+      COMMUNITY_PUBLISHER_IPC_CHANNELS.listKeys,
+      async (event, raw?: unknown): Promise<CommunityPublisherKeyView[]> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        assertDataUnlocked("listing community publisher keys");
+        const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+        const activeOnly = rec["activeOnly"] === true;
+        const store = deps.communityKeyStore?.() ?? null;
+        if (store) return store.listPublisherKeys({ activeOnly });
+        const remote = deps.attachedClient?.() ?? null;
+        if (remote) {
+          return remote.call<CommunityPublisherKeyView[]>(
+            COMMUNITY_PUBLISHER_RPC_METHODS.listKeys,
+            { activeOnly },
+          );
+        }
+        return [];
+      },
+    );
+
+    ipcMain.handle(
+      COMMUNITY_PUBLISHER_IPC_CHANNELS.summary,
+      async (event): Promise<CommunityKeyringSummaryView> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        assertDataUnlocked("reading community publisher keyring summary");
+        const store = deps.communityKeyStore?.() ?? null;
+        if (store) return store.getSummary();
+        const remote = deps.attachedClient?.() ?? null;
+        if (remote) {
+          return remote.call<CommunityKeyringSummaryView>(
+            COMMUNITY_PUBLISHER_RPC_METHODS.summary,
+            {},
+          );
+        }
+        return {
+          sealed: false,
+          scope: "wasm-only",
+          activeKeyCount: 0,
+          revokedKeyCount: 0,
+          expiredKeyCount: 0,
+          devPinCount: 0,
+          keys: [],
+          devPins: [],
+        };
+      },
+    );
+
+    ipcMain.handle(
+      COMMUNITY_PUBLISHER_IPC_CHANNELS.addKey,
+      async (event, raw?: unknown): Promise<CommunityPublisherKeyView> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        assertDataUnlocked("adding community publisher key");
+        const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+        const label = typeof rec["label"] === "string" ? rec["label"] : "";
+        const publicKeyPem = typeof rec["publicKeyPem"] === "string" ? rec["publicKeyPem"] : "";
+        const expiresAt =
+          typeof rec["expiresAt"] === "string" && rec["expiresAt"].trim()
+            ? rec["expiresAt"].trim()
+            : undefined;
+        const allowedPluginIds = Array.isArray(rec["allowedPluginIds"])
+          ? rec["allowedPluginIds"].filter((v): v is string => typeof v === "string")
+          : undefined;
+        const store = deps.communityKeyStore?.() ?? null;
+        if (store) {
+          return store.addPublisherKey({
+            callerOrigin: "pc-local",
+            label,
+            publicKeyPem,
+            ...(expiresAt ? { expiresAt } : {}),
+            ...(allowedPluginIds && allowedPluginIds.length > 0 ? { allowedPluginIds } : {}),
+          });
+        }
+        const remote = deps.attachedClient?.() ?? null;
+        if (remote) {
+          return remote.call<CommunityPublisherKeyView>(COMMUNITY_PUBLISHER_RPC_METHODS.addKey, {
+            callerOrigin: "pc-local",
+            label,
+            publicKeyPem,
+            ...(expiresAt ? { expiresAt } : {}),
+            ...(allowedPluginIds && allowedPluginIds.length > 0 ? { allowedPluginIds } : {}),
+          });
+        }
+        throw new Error("Community publisher keyring is not initialized.");
+      },
+    );
+
+    ipcMain.handle(
+      COMMUNITY_PUBLISHER_IPC_CHANNELS.revokeKey,
+      async (event, raw?: unknown): Promise<CommunityPublisherKeyView> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        assertDataUnlocked("revoking community publisher key");
+        const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+        const keyId = typeof rec["keyId"] === "string" ? rec["keyId"] : "";
+        const store = deps.communityKeyStore?.() ?? null;
+        if (store) {
+          return store.revokePublisherKey({ callerOrigin: "pc-local", keyId });
+        }
+        const remote = deps.attachedClient?.() ?? null;
+        if (remote) {
+          return remote.call<CommunityPublisherKeyView>(
+            COMMUNITY_PUBLISHER_RPC_METHODS.revokeKey,
+            { callerOrigin: "pc-local", keyId },
+          );
+        }
+        throw new Error("Community publisher keyring is not initialized.");
+      },
+    );
+
+    ipcMain.handle(
+      COMMUNITY_PUBLISHER_IPC_CHANNELS.removeKey,
+      async (event, raw?: unknown): Promise<{ removed: boolean }> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        assertDataUnlocked("removing community publisher key");
+        const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+        const keyId = typeof rec["keyId"] === "string" ? rec["keyId"] : "";
+        const store = deps.communityKeyStore?.() ?? null;
+        if (store) {
+          const removed = await store.removePublisherKey({ callerOrigin: "pc-local", keyId });
+          return { removed };
+        }
+        const remote = deps.attachedClient?.() ?? null;
+        if (remote) {
+          return remote.call<{ removed: boolean }>(COMMUNITY_PUBLISHER_RPC_METHODS.removeKey, {
+            callerOrigin: "pc-local",
+            keyId,
+          });
+        }
+        throw new Error("Community publisher keyring is not initialized.");
+      },
+    );
+
+    ipcMain.handle(
+      COMMUNITY_PUBLISHER_IPC_CHANNELS.listDevPins,
+      async (event): Promise<DevUnsignedWasmPinView[]> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        assertDataUnlocked("listing dev-unsigned WASM pins");
+        const store = deps.communityKeyStore?.() ?? null;
+        if (store) return store.listDevUnsignedPins();
+        const remote = deps.attachedClient?.() ?? null;
+        if (remote) {
+          return remote.call<DevUnsignedWasmPinView[]>(
+            COMMUNITY_PUBLISHER_RPC_METHODS.listDevPins,
+            {},
+          );
+        }
+        return [];
+      },
+    );
+
+    ipcMain.handle(
+      COMMUNITY_PUBLISHER_IPC_CHANNELS.pinDevWasm,
+      async (event, raw?: unknown): Promise<DevUnsignedWasmPinView> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        assertDataUnlocked("pinning dev-unsigned WASM plugin");
+        const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+        const pluginId = typeof rec["pluginId"] === "string" ? rec["pluginId"] : "";
+        const entrySha256 = typeof rec["entrySha256"] === "string" ? rec["entrySha256"] : "";
+        const manifestSha256 =
+          typeof rec["manifestSha256"] === "string" ? rec["manifestSha256"] : "";
+        const store = deps.communityKeyStore?.() ?? null;
+        if (store) {
+          return store.pinDevUnsignedWasm({
+            callerOrigin: "pc-local",
+            pluginId,
+            entrySha256,
+            manifestSha256,
+          });
+        }
+        const remote = deps.attachedClient?.() ?? null;
+        if (remote) {
+          return remote.call<DevUnsignedWasmPinView>(
+            COMMUNITY_PUBLISHER_RPC_METHODS.pinDevWasm,
+            { callerOrigin: "pc-local", pluginId, entrySha256, manifestSha256 },
+          );
+        }
+        throw new Error("Community publisher keyring is not initialized.");
+      },
+    );
+
+    ipcMain.handle(
+      COMMUNITY_PUBLISHER_IPC_CHANNELS.unpinDevWasm,
+      async (event, raw?: unknown): Promise<{ unpinned: boolean }> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        assertDataUnlocked("unpinning dev-unsigned WASM plugin");
+        const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+        const pluginId = typeof rec["pluginId"] === "string" ? rec["pluginId"] : "";
+        const store = deps.communityKeyStore?.() ?? null;
+        if (store) {
+          const unpinned = await store.unpinDevUnsignedWasm({
+            callerOrigin: "pc-local",
+            pluginId,
+          });
+          return { unpinned };
+        }
+        const remote = deps.attachedClient?.() ?? null;
+        if (remote) {
+          return remote.call<{ unpinned: boolean }>(COMMUNITY_PUBLISHER_RPC_METHODS.unpinDevWasm, {
+            callerOrigin: "pc-local",
+            pluginId,
+          });
+        }
+        throw new Error("Community publisher keyring is not initialized.");
       },
     );
 

@@ -46,6 +46,52 @@ export interface MissionInboxDraftOutcome {
   createdAt: string;
 }
 
+export const MAX_HYBRID_RECOVERY_ATTEMPTS = 2;
+
+export type HybridRecoveryStatus = "pending" | "approved" | "denied" | "expired";
+
+/**
+ * Structured Phase 2 MissionBoard recovery proposal emitted when a mission step fails
+ * and a bounded revised step (<= 2 attempts max) requires explicit human approval.
+ */
+export interface HybridRecoveryProposal {
+  proposalId: string;
+  missionId: string;
+  taskId: string;
+  stepNumber: number;
+  totalSteps: number;
+  failedStepTitle: string;
+  failureReason: string;
+  proposedStepTitle: string;
+  proposedToolName: string;
+  proposedCommandPreview: string;
+  recoveryAttempt: 1 | 2;
+  maxAttempts: number;
+  sensitive: boolean;
+  pcOnly: boolean;
+  approvalId?: string;
+  status: HybridRecoveryStatus;
+  createdAt: string;
+  resolvedAt?: string;
+  resolvedVia?: string;
+}
+
+/**
+ * Minimal Bearer-only owner summary safe for background Android/Wear polling:
+ * strictly non-secret titles, step number, attempt counter, and pcOnly flag
+ * (zero failureReason, tool details, or command-line prose without X-Session).
+ */
+export interface HybridRecoverySummary {
+  proposalId: string;
+  stepNumber: number;
+  totalSteps: number;
+  failedStepTitle: string;
+  proposedStepTitle: string;
+  recoveryAttempt: 1 | 2;
+  maxAttempts: number;
+  pcOnly: boolean;
+}
+
 export type MissionInboxDecisionKind = "approval" | "clarification" | "review";
 
 export interface MissionInboxDecision {
@@ -55,6 +101,9 @@ export interface MissionInboxDecision {
   prompt: string;
   options: string[];
   approvalId?: string;
+  proposalId?: string;
+  pcOnly?: boolean;
+  sensitive?: boolean;
   createdAt: string;
   resolvedAt?: string;
   resolution?: string;
@@ -85,6 +134,7 @@ export interface MissionInboxSnapshot {
   activeObjective: MissionInboxObjective | null;
   verifiedOutcomes: MissionInboxVerifiedOutcome[];
   nextDecision: MissionInboxDecision | null;
+  recoveryProposals?: HybridRecoveryProposal[];
   items: MissionInboxItem[];
   lastActionableTaskId: string | null;
   updatedAt: string;
@@ -98,12 +148,18 @@ export interface WhereWereWeReport {
   spokenSummary: string;
 }
 
-export type MissionInboxActionKind = "where_were_we" | "stop" | "undo" | "decide";
+export type MissionInboxActionKind =
+  | "where_were_we"
+  | "stop"
+  | "undo"
+  | "decide"
+  | "decide_recovery";
 
 export interface MissionInboxActRequest {
   action: MissionInboxActionKind;
   taskId?: string;
   decisionId?: string;
+  proposalId?: string;
   allow?: boolean;
   option?: string;
 }
@@ -121,6 +177,10 @@ export interface MissionInboxActResult {
   action: MissionInboxActionKind;
   taskId: string | null;
   message: string;
+  /** Optional machine-readable error message when `ok === false`. */
+  error?: string;
+  /** Optional HTTP status hint (e.g. `403`, `409`, `503`) when `ok === false`. */
+  statusCode?: number;
   whereWereWe?: WhereWereWeReport;
   snapshot: MissionInboxSnapshot;
   undo?: MissionInboxUndoReport;
@@ -128,6 +188,13 @@ export interface MissionInboxActResult {
     decisionId: string;
     allowed?: boolean;
     option?: string;
+  };
+  recoveryResolved?: {
+    proposalId: string;
+    allowed: boolean;
+    status: HybridRecoveryStatus;
+    via?: string;
+    proposal: HybridRecoveryProposal;
   };
 }
 
@@ -137,6 +204,7 @@ export function emptyMissionInboxSnapshot(nowIso = new Date().toISOString()): Mi
     activeObjective: null,
     verifiedOutcomes: [],
     nextDecision: null,
+    recoveryProposals: [],
     items: [],
     lastActionableTaskId: null,
     updatedAt: nowIso,

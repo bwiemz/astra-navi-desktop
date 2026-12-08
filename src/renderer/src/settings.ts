@@ -1,4 +1,5 @@
 import "./settings.css";
+import "./settings/mcpDirectoryPanel.css";
 import type {
   SettingsPage,
   SettingsPatch,
@@ -32,6 +33,8 @@ import {
 } from "./settings/controlCenterTabs.ts";
 import { mountPhase1ControlCenterPanels } from "./settings/phase1Panels.ts";
 import { mountTailscaleMeshWizardById } from "./settings/tailscaleMeshWizard.ts";
+import { mountMcpDirectoryPanelById } from "./settings/mcpDirectoryPanel.ts";
+import { mountWasmCommunityKeysPanel } from "./settings/wasmCommunityPanel.ts";
 import { showStation, wireDevices } from "./settings/devices.ts";
 import { showMachines, wireFleet } from "./settings/fleet.ts";
 import { showMcpServers, wireMcpSettings } from "./settings/mcp.ts";
@@ -522,6 +525,10 @@ onChange<HTMLInputElement>("advancedSettings", (control) => {
 wireSearchAndPresets(save);
 controlCenter = wireControlCenterTabs();
 mountPhase1ControlCenterPanels(bridge);
+mountWasmCommunityKeysPanel(bridge);
+if (bridge.mcpDirectory) {
+  mountMcpDirectoryPanelById(bridge.mcpDirectory, undefined, { autoLoad: false });
+}
 if (bridge.tailscaleMesh) {
   mountTailscaleMeshWizardById(bridge.tailscaleMesh, undefined, { autoDiscover: false });
 }

@@ -1,7 +1,13 @@
 import { isIPv6 } from "node:net";
 import { homedir } from "node:os";
 import type { BootstrapStatusView, HardwareRecommendationView } from "../shared/settings.ts";
+import type { RedactedCommunityKeysSupportView } from "../shared/wasmCommunityIpc.ts";
+import { redactCommunityKeysForSupportBundle } from "./communityPublisherKeys.ts";
 import type { SelfCheckResult } from "./selfCheck.ts";
+import {
+  redactWasmKvTelemetry,
+  type RedactedWasmKvTelemetry,
+} from "./wasmPluginKv.ts";
 import {
   findPrivateKeyBlocks,
   hidePrivateKeyBlocks,
@@ -45,6 +51,10 @@ export interface SupportBundleInput {
   extraSecretLiterals?: readonly string[];
   /** Legacy MCP env/header values (treated as credentials excluding obvious boolean/log-level values). */
   mcpEnvLiterals?: readonly string[];
+  /** Optional T-6b community publisher keyring (redacted to aggregate counts & 8-hex prefixes). */
+  communityKeys?: Parameters<typeof redactCommunityKeysForSupportBundle>[0];
+  /** Optional T-3 WASM plugin KV telemetry (redacted to aggregate counts & bytes only). */
+  wasmKvTelemetry?: Parameters<typeof redactWasmKvTelemetry>[0];
 }
 
 export interface RedactedSupportBundle {
@@ -71,6 +81,8 @@ export interface RedactedSupportBundle {
   } | null;
   settingsSummary: SupportBundleInput["settingsSummary"] | null;
   recentErrors: string[];
+  communityKeys?: RedactedCommunityKeysSupportView;
+  wasmKvTelemetry?: RedactedWasmKvTelemetry;
   redactionsApplied: number;
 }
 
@@ -108,6 +120,8 @@ const FORBIDDEN_BUNDLE_FIELDS = [
   "authToken",
   "keyPem",
   "privateKeyPem",
+  "publicKeyPem",
+  "communityPublisherKeys",
   // Per-plugin connection settings can hold service URLs and tokens (e.g. Home Assistant).
   "pluginConnections",
   "listeners",
@@ -125,6 +139,12 @@ const FORBIDDEN_BUNDLE_FIELDS = [
   "open_loops",
   "scrapbook",
   "sharedScrapbook",
+  // S-6b Manual Static Cloud Profile Card (sealed at rest, never exported in diagnostics).
+  "cloudProfileCard",
+  "cloud_profile_card",
+  "staticBio",
+  "tonePreferences",
+  "displayPreferences",
   // T-3 WASM KV/WS tokens, O-1 IDE bridge tokens, T-6 publisher keys, R-5 Tailscale identifiers.
   "wasmKv",
   "wasmPluginKv",
@@ -284,6 +304,15 @@ export interface ConfigRedactionSource {
   };
   routing?: {
     bindings?: Record<string, { baseUrl?: string | null }>;
+    cascadeTarget?: { baseUrl?: string | null; apiKey?: string | null } | null;
+    gameModeLanFailover?: {
+      baseUrl?: string | null;
+      apiKey?: string | null;
+      clientKeyPem?: string | null;
+    } | null;
+  };
+  browser?: {
+    userCdpUrl?: string | null;
   };
   agenda?: {
     calendars?: readonly { source?: string | null }[];
@@ -389,6 +418,9 @@ export function collectConfigRedactionLists(
     config.providers?.openai?.apiKey,
     config.providers?.anthropic?.apiKey,
     config.providers?.gemini?.apiKey,
+    config.routing?.cascadeTarget?.apiKey,
+    config.routing?.gameModeLanFailover?.apiKey,
+    config.routing?.gameModeLanFailover?.clientKeyPem,
     config.listeners?.localApi?.bearerToken,
     ...(config.listeners?.localApi?.tokens ?? []).map((t) => t?.token),
     config.listeners?.mcpServer?.bearerToken,
@@ -416,6 +448,9 @@ export function collectConfigRedactionLists(
     config.providers?.anthropic?.baseUrl,
     config.providers?.gemini?.baseUrl,
     ...Object.values(config.routing?.bindings ?? {}).map((b) => b?.baseUrl),
+    config.routing?.cascadeTarget?.baseUrl,
+    config.routing?.gameModeLanFailover?.baseUrl,
+    config.browser?.userCdpUrl,
     ...(config.customBrain?.models ?? []).map((m) => m?.baseUrl),
     ...(config.agenda?.calendars ?? []).map((c) => c?.source),
     ...mcpServers.map((s) => s?.url),
@@ -1024,6 +1059,12 @@ export function buildRedactedSupportBundle(input: SupportBundleInput): RedactedS
         }
       : null,
     recentErrors: (input.recentErrors ?? []).slice(-30).map((err) => scrub(err)),
+    ...(input.communityKeys !== undefined
+      ? { communityKeys: redactCommunityKeysForSupportBundle(input.communityKeys) }
+      : {}),
+    ...(input.wasmKvTelemetry !== undefined
+      ? { wasmKvTelemetry: redactWasmKvTelemetry(input.wasmKvTelemetry) }
+      : {}),
     redactionsApplied,
   };
 }
