@@ -147,6 +147,11 @@ import { describeRecalled, type Recall } from "./recall.ts";
 import { desktopLayout } from "./desktop.ts";
 import { SCREEN_MARK } from "./watch.ts";
 import { createDesktopTools, type DesktopServices } from "./desktopTools.ts";
+import {
+  createDirectHandTools,
+  DIRECT_HAND_TOOLS,
+  type DirectHandsServices,
+} from "./directHands.ts";
 import { MORE_OF_THE_FILE, type Fleet, type Machine } from "./fleet.ts";
 import { FILE_TOO_LONG } from "./fleetRules.ts";
 import { createFleetTools } from "./fleetTools.ts";
@@ -208,6 +213,8 @@ export interface BrainDeps {
   ship?: ShipServices;
   /** Her hands inside other programs. */
   hands?: HandsServices;
+  /** Optional SA-6 direct safe read-only chat hands (`ide_context`, `browser_tab`, `summarize_lecture`). */
+  directHands?: DirectHandsServices;
   /** True when the phone link (KDE Connect) is installed. */
   phone?: boolean;
   /** Optional phone camera-borrow transport (Station TLS + optional KDE Connect handoff). */
@@ -2265,6 +2272,20 @@ export class Brain {
                   ? createFleetTools(host, deps.fleet)
                   : {}),
                 ...(deps.ship ? createShipTools(host, deps.ship) : {}),
+                ...(deps.directHands
+                  ? createDirectHandTools(host, {
+                      ...deps.directHands,
+                      onAudioTaint: (taint) => {
+                        this.audioTaint = true;
+                        this.readOutsideText = true;
+                        this.nonPulseOutsideText = true;
+                        this.lanOwnerHandoffBlocked = true;
+                        this.nonPulseLanHandoffBlocked = true;
+                        deps.engine.markSessionLocalOnly?.();
+                        deps.directHands?.onAudioTaint?.(taint);
+                      },
+                    })
+                  : {}),
               },
               deps.config.value.character.userAddress,
             );
@@ -4431,13 +4452,20 @@ export class Brain {
         // What it returns stays on this computer (a memory, a notification, an agenda entry):
         // from now on every turn of this conversation stays on this machine, whatever model
         // the task is bound to, a one-turn override or consent, until a new conversation.
-        if (LOCAL_ONLY_RESULT_TOOLS.has(toolName)) {
+        if (
+          LOCAL_ONLY_RESULT_TOOLS.has(toolName) ||
+          toolName === DIRECT_HAND_TOOLS.ideContext ||
+          toolName === DIRECT_HAND_TOOLS.browserTab ||
+          toolName === DIRECT_HAND_TOOLS.summarizeLecture
+        ) {
           this.turnReadLocalOnly = true;
           this.sessionReadLocalOnly = true;
           this.sessionReadUntrustedLocalOnly = true;
           this.lanOwnerHandoffBlocked = true;
           this.nonPulseLanHandoffBlocked = true;
-          if (toolName === TOOLS.listenToPc) this.audioTaint = true;
+          if (toolName === TOOLS.listenToPc || toolName === DIRECT_HAND_TOOLS.summarizeLecture) {
+            this.audioTaint = true;
+          }
           deps.engine.markSessionLocalOnly?.();
         }
         if (

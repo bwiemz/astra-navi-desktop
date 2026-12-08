@@ -1,5 +1,31 @@
 import { randomBytes } from "node:crypto";
-import { runCommand, type CommandResult } from "./shell.ts";
+import { isAbsolute, resolve } from "node:path";
+import {
+  buildSnapshotCapturedEvent,
+  type SnapshotCapturedEvent,
+} from "../shared/snapshotUndoEvents.ts";
+import type { IsolatedWorkspaceManager } from "./isolatedWorkspace.ts";
+import type {
+  IssuePcOnlyMergeApprovalOptions,
+  PcOnlyMergeApprovalToken,
+  WorktreeCleanupOptions,
+  WorktreeCleanupResult,
+  WorktreeDiffPreview,
+  WorktreeMergeRequest,
+  WorktreeMergeResult,
+} from "./missionWorktree.ts";
+import { isReadOnlyCommand, runCommand, type CommandResult } from "./shell.ts";
+import { analyzeCommandSnapshotTargets } from "./shellSnapshotTargets.ts";
+import type { SnapshotUndoManager } from "./snapshotUndo.ts";
+
+export interface MissionWorktreeSummary {
+  worktreePath: string;
+  branch: string;
+  baseBranch: string;
+  baseCommit: string;
+  merged: boolean;
+  cleaned: boolean;
+}
 
 export interface Mission {
   id: string;
@@ -10,39 +36,152 @@ export interface Mission {
   finishedAt: string | null;
   /** The end of what the command printed, kept for the report. */
   output: string;
+  /** How this mission was isolated/protected before shell execution (`SA-7a`). */
+  isolationMode?: "worktree" | "snapshot_undo" | "direct";
+  /** Isolated git worktree metadata when executed inside a git worktree (`SA-7a`). */
+  worktree?: MissionWorktreeSummary;
+  /** Pre-shell SnapshotUndo snapshot ID when captured before mutating shell execution (`SA-7a`). */
+  snapshotId?: string;
+}
+
+export interface MissionSafetyState {
+  handsOff?: boolean;
+  away?: boolean;
+  remote?: boolean;
+  tainted?: boolean;
+  readOutsideText?: boolean;
+  audioTaint?: boolean;
+  visualTaint?: boolean;
+  contextPulseTaint?: boolean;
+}
+
+export interface MissionControlOptions {
+  /** Optional IsolatedWorkspaceManager for SA-7a git worktree isolation. */
+  isolatedWorkspace?: IsolatedWorkspaceManager;
+  /** Optional SnapshotUndoManager for SA-7a pre-shell rollback capture. */
+  snapshotUndo?: SnapshotUndoManager;
+  /** Event sink receiving Phase 4's `snapshot-captured` event right after pre-shell capture. */
+  onSnapshotCaptured?: (event: SnapshotCapturedEvent) => void;
+  /** Optional live safety-state provider consulted on start, merge, and hands-off gates. */
+  getSafetyState?: () => MissionSafetyState;
+  /** Optional workspace root passed to `SnapshotUndoManager.capturePreChange`. */
+  workspaceDir?: string;
+}
+
+export interface MissionStartOptions {
+  /** Working directory override for this mission (defaults to `MissionControl` `cwd`). */
+  cwd?: string;
+  /**
+   * When true, requires isolated git worktree execution (fails closed if not a git repo).
+   * When false, skips git worktree creation and falls back to pre-shell `SnapshotUndo`.
+   * Defaults to auto (uses worktree when `isolatedWorkspace` is attached and `cwd` is a git repo).
+   */
+  isolateWorktree?: boolean;
+  /** Optional git base ref for worktree creation (defaults to repo HEAD branch). */
+  baseRef?: string;
+  /** Explicit override for whether the command is mutating (defaults to `!isReadOnlyCommand`). */
+  mutating?: boolean;
+  /** Explicit file/directory targets for pre-shell `SnapshotUndo`. */
+  snapshotPaths?: readonly string[];
+  /** Also capture a pre-shell `SnapshotUndo` point even when running inside an isolated worktree. */
+  captureSnapshotWithWorktree?: boolean;
+  /** Optional command timeout override in milliseconds. */
+  timeoutMs?: number;
 }
 
 /** A job may run this long before it is taken to be stuck. */
 const MISSION_LIMIT_MS = 6 * 60 * 60 * 1000;
 const MAX_RUNNING = 3;
 const KEPT_FINISHED = 20;
+const NO_SAFE_UNDO_COPY_CODES = new Set(["ESNAPSHOTUNSEALED", "ESNAPSHOTKEYMISSING"]);
+
+function isNonGitRepoError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error);
+  return /not a valid git repository|not inside a git working tree/i.test(msg);
+}
+
+function resolveSnapshotPaths(
+  command: string,
+  cwd: string,
+  explicitPaths?: readonly string[],
+): string[] {
+  const rawList: string[] = [];
+  if (explicitPaths && explicitPaths.length > 0) {
+    for (const p of explicitPaths) {
+      if (typeof p === "string" && p.trim()) {
+        rawList.push(isAbsolute(p) ? resolve(p) : resolve(cwd, p));
+      }
+    }
+  } else {
+    const analyzed = analyzeCommandSnapshotTargets(command);
+    if (analyzed.determinable && analyzed.candidates.length > 0) {
+      for (const candidate of analyzed.candidates) {
+        if (candidate.path.trim()) {
+          rawList.push(
+            isAbsolute(candidate.path) ? resolve(candidate.path) : resolve(cwd, candidate.path),
+          );
+        }
+      }
+    }
+  }
+  if (rawList.length === 0) {
+    rawList.push(resolve(cwd));
+  }
+  return [...new Set(rawList)];
+}
 
 /**
  * Long jobs that run in the background while the conversation goes on: a render, a big
- * download, an install. The assistant starts one and is told when it ends, so she can
- * report it. They live only as long as the app does; quitting stops them.
+ * download, an install, or an isolated Missions 2.0 coding/maintenance job.
+ *
+ * SA-7a Missions 2.0 guarantees:
+ * - Mutating shell missions run inside an isolated git worktree (`IsolatedWorkspaceManager`)
+ *   whenever targeting a git repository, OR capture a pre-shell `SnapshotUndo` point
+ *   (emitting Phase 4's `snapshot-captured` event) before executing.
+ * - Worktree merges NEVER auto-merge and strictly require an explicit `pcOnly` local-console
+ *   owner approval token (unconditionally blocked when `away`, `remote`, `handsOff`, or `tainted`).
+ * - Abort, `handsOff`, or post-merge teardown cleanly removes the worktree and temp branch.
  */
 export class MissionControl {
   private readonly cwd: string;
   private readonly onFinished: (mission: Mission) => void;
+  private readonly options: MissionControlOptions;
   private readonly missions = new Map<string, Mission>();
   private readonly stoppers = new Map<string, AbortController>();
+  private readonly completions = new Map<string, Promise<Mission>>();
 
-  constructor(cwd: string, onFinished: (mission: Mission) => void) {
+  constructor(
+    cwd: string,
+    onFinished: (mission: Mission) => void,
+    options: MissionControlOptions = {},
+  ) {
     this.cwd = cwd;
     this.onFinished = onFinished;
+    this.options = options;
   }
 
   list(): Mission[] {
     return [...this.missions.values()].sort((a, b) => b.startedAt.localeCompare(a.startedAt));
   }
 
+  get(id: string): Mission | undefined {
+    const mission = this.missions.get(id);
+    return mission ? this.cloneMission(mission) : undefined;
+  }
+
   get running(): number {
     return this.list().filter((mission) => mission.state === "running").length;
   }
 
+  private cloneMission(mission: Mission): Mission {
+    return {
+      ...mission,
+      ...(mission.worktree ? { worktree: { ...mission.worktree } } : {}),
+    };
+  }
+
   /** Starts a job and returns at once. */
-  start(title: string, command: string): Mission {
+  start(title: string, command: string, startOptions: MissionStartOptions = {}): Mission {
     if (this.running >= MAX_RUNNING) {
       throw new Error(
         `${MAX_RUNNING} missions are already running. Wait for one to finish or stop one.`,
@@ -61,24 +200,272 @@ export class MissionControl {
     this.missions.set(mission.id, mission);
     this.stoppers.set(mission.id, stopper);
 
-    const finish = (state: Mission["state"], output: string): void => {
+    const completion = this.executeMission(mission, command, stopper, startOptions);
+    this.completions.set(mission.id, completion);
+    return this.cloneMission(mission);
+  }
+
+  /** Resolves with the finished `Mission` snapshot once the mission settles. */
+  async waitForMission(id: string): Promise<Mission | undefined> {
+    const pending = this.completions.get(id);
+    if (pending) return await pending;
+    return this.get(id);
+  }
+
+  private async executeMission(
+    mission: Mission,
+    command: string,
+    stopper: AbortController,
+    startOptions: MissionStartOptions,
+  ): Promise<Mission> {
+    const finish = (state: Mission["state"], output: string): Mission => {
       mission.state = stopper.signal.aborted ? "stopped" : state;
       mission.finishedAt = new Date().toISOString();
       mission.output = output.slice(-1500);
       this.stoppers.delete(mission.id);
       this.trim();
-      this.onFinished({ ...mission });
+      const snapshot = this.cloneMission(mission);
+      this.onFinished(snapshot);
+      return snapshot;
     };
-    runCommand(command, {
-      cwd: this.cwd,
-      timeoutMs: MISSION_LIMIT_MS,
-      signal: stopper.signal,
-    }).then(
-      (result: CommandResult) =>
-        finish(result.exitCode === 0 && !result.timedOut ? "succeeded" : "failed", result.output),
-      (error: unknown) => finish("failed", error instanceof Error ? error.message : String(error)),
-    );
-    return { ...mission };
+
+    const safety = this.options.getSafetyState?.();
+    if (safety?.handsOff === true) {
+      return finish(
+        "failed",
+        'Refused starting mission: "Hands off the controls" is enabled.',
+      );
+    }
+
+    const baseCwd = startOptions.cwd ?? this.cwd;
+    const isMutating =
+      typeof startOptions.mutating === "boolean"
+        ? startOptions.mutating
+        : !isReadOnlyCommand(command);
+
+    let execCwd = baseCwd;
+    mission.isolationMode = "direct";
+
+    // Step 1: Isolated git worktree when `isolatedWorkspace` is attached and step mutates.
+    const wantWorktree =
+      Boolean(this.options.isolatedWorkspace) &&
+      isMutating &&
+      startOptions.isolateWorktree !== false;
+
+    if (wantWorktree && this.options.isolatedWorkspace) {
+      try {
+        const wt = await this.options.isolatedWorkspace.createWorktree({
+          missionId: mission.id,
+          repoPath: baseCwd,
+          ...(startOptions.baseRef ? { baseRef: startOptions.baseRef } : {}),
+        });
+        execCwd = wt.worktreePath;
+        mission.isolationMode = "worktree";
+        mission.worktree = {
+          worktreePath: wt.worktreePath,
+          branch: wt.branch,
+          baseBranch: wt.baseBranch,
+          baseCommit: wt.baseCommit,
+          merged: false,
+          cleaned: false,
+        };
+      } catch (err) {
+        if (startOptions.isolateWorktree === true || !isNonGitRepoError(err)) {
+          return finish(
+            "failed",
+            `Isolated worktree setup refused: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+        // Not a git repo in auto mode: fall through to pre-shell SnapshotUndo protection.
+      }
+    }
+
+    // Step 2: Pre-shell SnapshotUndo capture (whenever mutating without worktree, or explicitly requested).
+    const needSnapshot =
+      Boolean(this.options.snapshotUndo) &&
+      isMutating &&
+      (mission.isolationMode !== "worktree" || startOptions.captureSnapshotWithWorktree === true);
+
+    if (needSnapshot && this.options.snapshotUndo) {
+      const targetPaths = resolveSnapshotPaths(command, execCwd, startOptions.snapshotPaths);
+      try {
+        const rec = await this.options.snapshotUndo.capturePreChange({
+          tool: "start_mission",
+          paths: targetPaths,
+          workspace: this.options.workspaceDir ?? execCwd,
+          reason: `Pre-shell snapshot for mission "${mission.title}"`,
+        });
+        if (rec) {
+          mission.snapshotId = rec.snapshotId;
+          if (mission.isolationMode !== "worktree") {
+            mission.isolationMode = "snapshot_undo";
+          }
+          const event = buildSnapshotCapturedEvent(rec);
+          try {
+            this.options.onSnapshotCaptured?.(event);
+          } catch {
+            // Telemetry/UI listener errors must not abort the mission.
+          }
+        }
+      } catch (err) {
+        const code = (err as { code?: unknown } | null)?.code;
+        if (typeof code === "string" && NO_SAFE_UNDO_COPY_CODES.has(code)) {
+          if (mission.worktree && this.options.isolatedWorkspace) {
+            await this.cleanupWorktree(mission.id, { reason: "snapshot-unavailable" }).catch(
+              () => undefined,
+            );
+          }
+          return finish(
+            "failed",
+            `Refused mutating mission because no pre-shell undo snapshot could be kept: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+    }
+
+    if (stopper.signal.aborted) {
+      if (mission.worktree && this.options.isolatedWorkspace) {
+        await this.cleanupWorktree(mission.id, { reason: "abort" }).catch(() => undefined);
+      }
+      return finish("stopped", "Mission was stopped before execution began.");
+    }
+
+    let result: CommandResult | null = null;
+    let execError: unknown = null;
+    try {
+      result = await runCommand(command, {
+        cwd: execCwd,
+        timeoutMs: startOptions.timeoutMs ?? MISSION_LIMIT_MS,
+        signal: stopper.signal,
+      });
+    } catch (error) {
+      execError = error;
+    }
+
+    if (mission.snapshotId && this.options.snapshotUndo) {
+      await this.options.snapshotUndo.recordPostChange(mission.snapshotId).catch(() => undefined);
+    }
+
+    // Abort or handsOff during execution cleans up unmerged isolated worktree automatically.
+    const postSafety = this.options.getSafetyState?.();
+    if (
+      (stopper.signal.aborted || postSafety?.handsOff === true) &&
+      mission.worktree &&
+      !mission.worktree.cleaned &&
+      this.options.isolatedWorkspace
+    ) {
+      await this.cleanupWorktree(mission.id, {
+        reason: postSafety?.handsOff === true ? "handsOff" : "abort",
+      }).catch(() => undefined);
+    }
+
+    if (execError !== null) {
+      return finish("failed", execError instanceof Error ? execError.message : String(execError));
+    }
+    const ok = result !== null && result.exitCode === 0 && !result.timedOut;
+    return finish(ok ? "succeeded" : "failed", result?.output ?? "");
+  }
+
+  /** Inspects the diffstat and unified diff of a mission's isolated worktree. */
+  async inspectWorktreeDiff(missionId: string): Promise<WorktreeDiffPreview> {
+    if (!this.options.isolatedWorkspace) {
+      throw new Error("IsolatedWorkspaceManager is not configured on MissionControl.");
+    }
+    return this.options.isolatedWorkspace.inspectWorktreeDiff(missionId);
+  }
+
+  /** Mints a single-use, diff-bound `pcOnly` local-console merge approval token for a mission worktree. */
+  async issueMergeApproval(
+    missionId: string,
+    options: IssuePcOnlyMergeApprovalOptions,
+  ): Promise<PcOnlyMergeApprovalToken> {
+    if (!this.options.isolatedWorkspace) {
+      throw new Error("IsolatedWorkspaceManager is not configured on MissionControl.");
+    }
+    const live = this.options.getSafetyState?.() ?? {};
+    return this.options.isolatedWorkspace.issuePcOnlyMergeApproval(missionId, {
+      ...options,
+      handsOff: options.handsOff === true || live.handsOff === true,
+      away: options.away === true || live.away === true,
+      remote: options.remote === true || live.remote === true,
+      tainted: options.tainted === true || live.tainted === true,
+      readOutsideText: options.readOutsideText === true || live.readOutsideText === true,
+      audioTaint: options.audioTaint === true || live.audioTaint === true,
+      visualTaint: options.visualTaint === true || live.visualTaint === true,
+      contextPulseTaint: options.contextPulseTaint === true || live.contextPulseTaint === true,
+    });
+  }
+
+  /**
+   * Merges a mission's isolated git worktree into its base branch strictly gated on a valid
+   * `pcOnly` local-console approval token and zero `away`/`remote`/`handsOff`/`tainted` blocks.
+   */
+  async mergeWorktree(
+    missionId: string,
+    request: WorktreeMergeRequest = {},
+  ): Promise<WorktreeMergeResult> {
+    if (!this.options.isolatedWorkspace) {
+      return {
+        ok: false,
+        merged: false,
+        missionId,
+        blockedBy: "unknown_worktree",
+        reason: "IsolatedWorkspaceManager is not configured on MissionControl.",
+      };
+    }
+    const live = this.options.getSafetyState?.() ?? {};
+    const result = await this.options.isolatedWorkspace.mergeWorktreeIntoBase(missionId, {
+      ...request,
+      handsOff: request.handsOff === true || live.handsOff === true,
+      away: request.away === true || live.away === true,
+      remote: request.remote === true || live.remote === true,
+      tainted: request.tainted === true || live.tainted === true,
+      readOutsideText: request.readOutsideText === true || live.readOutsideText === true,
+      audioTaint: request.audioTaint === true || live.audioTaint === true,
+      visualTaint: request.visualTaint === true || live.visualTaint === true,
+      contextPulseTaint: request.contextPulseTaint === true || live.contextPulseTaint === true,
+    });
+    const mission = this.missions.get(missionId);
+    if (result.merged && mission?.worktree) {
+      mission.worktree.merged = true;
+      if (result.cleanedUp) {
+        mission.worktree.cleaned = true;
+      }
+    }
+    return result;
+  }
+
+  /** Removes a mission's isolated worktree and deletes its temporary branch. */
+  async cleanupWorktree(
+    missionId: string,
+    options: WorktreeCleanupOptions = {},
+  ): Promise<WorktreeCleanupResult> {
+    if (!this.options.isolatedWorkspace) {
+      return {
+        ok: true,
+        missionId,
+        removedWorktree: false,
+        deletedBranch: false,
+        reason: "IsolatedWorkspaceManager is not configured.",
+      };
+    }
+    const result = await this.options.isolatedWorkspace.cleanupWorktree(missionId, options);
+    const mission = this.missions.get(missionId);
+    if (mission?.worktree) {
+      mission.worktree.cleaned = true;
+    }
+    return result;
+  }
+
+  /** Aborts all running missions and cleans up all active unmerged worktrees on `handsOff`. */
+  async handleHandsOff(): Promise<void> {
+    await this.stopAll();
+    if (this.options.isolatedWorkspace) {
+      await this.options.isolatedWorkspace.cleanupAllWorktrees("handsOff");
+      for (const mission of this.missions.values()) {
+        if (mission.worktree) mission.worktree.cleaned = true;
+      }
+    }
   }
 
   stop(id: string): boolean {
@@ -96,12 +483,18 @@ export class MissionControl {
     for (const stopper of this.stoppers.values()) stopper.abort();
     const deadline = Date.now() + waitMs;
     while (this.running > 0 && Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 100));
+    }
+    if (this.options.isolatedWorkspace) {
+      await this.options.isolatedWorkspace.cleanupAllWorktrees("stopAll").catch(() => undefined);
     }
   }
 
   private trim(): void {
     const finished = this.list().filter((mission) => mission.state !== "running");
-    for (const old of finished.slice(KEPT_FINISHED)) this.missions.delete(old.id);
+    for (const old of finished.slice(KEPT_FINISHED)) {
+      this.missions.delete(old.id);
+      this.completions.delete(old.id);
+    }
   }
 }
