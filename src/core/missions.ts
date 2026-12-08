@@ -5,6 +5,19 @@ import {
   type SnapshotCapturedEvent,
 } from "../shared/snapshotUndoEvents.ts";
 import type { IsolatedWorkspaceManager } from "./isolatedWorkspace.ts";
+import {
+  createCleanSubWorkerTaint,
+  mergeSubWorkerTaint,
+  MissionSubWorkerPool,
+  type SubWorkerAbortReport,
+  type SubWorkerInferenceRoute,
+  type SubWorkerPoolMetrics,
+  type SubWorkerResult,
+  type SubWorkerTaintPropagationEvent,
+  type SubWorkerTaintState,
+  type SubWorkerTask,
+  type SubWorkerToolHandler,
+} from "./missionSubWorkers.ts";
 import type {
   IssuePcOnlyMergeApprovalOptions,
   PcOnlyMergeApprovalToken,
@@ -14,6 +27,7 @@ import type {
   WorktreeMergeRequest,
   WorktreeMergeResult,
 } from "./missionWorktree.ts";
+import type { ResourceGovernor, VramBudgetTierId } from "./resourceGovernor.ts";
 import { isReadOnlyCommand, runCommand, type CommandResult } from "./shell.ts";
 import { analyzeCommandSnapshotTargets } from "./shellSnapshotTargets.ts";
 import type { SnapshotUndoManager } from "./snapshotUndo.ts";
@@ -42,17 +56,24 @@ export interface Mission {
   worktree?: MissionWorktreeSummary;
   /** Pre-shell SnapshotUndo snapshot ID when captured before mutating shell execution (`SA-7a`). */
   snapshotId?: string;
+  /** Upward-propagated taint latched by read-only sub-workers attached to this mission (`SA-7b`). */
+  subWorkerTaint?: SubWorkerTaintState;
 }
 
 export interface MissionSafetyState {
   handsOff?: boolean;
   away?: boolean;
   remote?: boolean;
+  locked?: boolean;
   tainted?: boolean;
   readOutsideText?: boolean;
   audioTaint?: boolean;
   visualTaint?: boolean;
   contextPulseTaint?: boolean;
+  vaultRagTaint?: boolean;
+  grantBlocked?: boolean;
+  cloudEgressBlocked?: boolean;
+  dreamingExcluded?: boolean;
 }
 
 export interface MissionControlOptions {
@@ -66,6 +87,20 @@ export interface MissionControlOptions {
   getSafetyState?: () => MissionSafetyState;
   /** Optional workspace root passed to `SnapshotUndoManager.capturePreChange`. */
   workspaceDir?: string;
+  /** Optional pre-configured SA-7b bounded read-only sub-worker pool. */
+  subWorkerPool?: MissionSubWorkerPool;
+  /** Optional ResourceGovernor consulted for SA-7b VRAM-tier local GPU decode serialization. */
+  resourceGovernor?: Pick<ResourceGovernor, "getTierProfile">;
+  /** Optional explicit VRAM tier override for SA-7b local GPU decode serialization. */
+  vramTier?: VramBudgetTierId;
+  /** Optional inference route for SA-7b sub-workers (default `"local-gpu"`). */
+  subWorkerInferenceRoute?: SubWorkerInferenceRoute;
+  /** Explicitly permits 2 concurrent decode slots on >= 24 GB / LAN / cloud (ignored on <= 16 GB). */
+  allowDualSubWorkerDecodeSlots?: boolean;
+  /** Default read-only tools exposed to SA-7b sub-workers (write tools are structurally stripped). */
+  subWorkerTools?: Readonly<Record<string, SubWorkerToolHandler>>;
+  /** Callback notified immediately whenever a sub-worker propagates untrusted taint upward. */
+  onSubWorkerTaint?: (event: SubWorkerTaintPropagationEvent) => void;
 }
 
 export interface MissionStartOptions {
@@ -149,6 +184,9 @@ export class MissionControl {
   private readonly missions = new Map<string, Mission>();
   private readonly stoppers = new Map<string, AbortController>();
   private readonly completions = new Map<string, Promise<Mission>>();
+  private readonly subWorkerPool: MissionSubWorkerPool;
+  private readonly missionSubWorkerTaints = new Map<string, SubWorkerTaintState>();
+  private runSubWorkerTaint: SubWorkerTaintState = createCleanSubWorkerTaint();
 
   constructor(
     cwd: string,
@@ -158,6 +196,113 @@ export class MissionControl {
     this.cwd = cwd;
     this.onFinished = onFinished;
     this.options = options;
+    this.subWorkerPool =
+      options.subWorkerPool ??
+      new MissionSubWorkerPool({
+        resourceGovernor: options.resourceGovernor,
+        vramTier: options.vramTier,
+        inferenceRoute: options.subWorkerInferenceRoute,
+        allowDualDecodeSlots: options.allowDualSubWorkerDecodeSlots,
+        tools: options.subWorkerTools,
+        getSafetyState: options.getSafetyState,
+      });
+    this.subWorkerPool.addTaintListener((event) => {
+      this.latchSubWorkerTaint(event);
+    });
+  }
+
+  /** Exposes the bounded read-only sub-worker pool (`SA-7b`) owned by this `MissionControl`. */
+  get subWorkers(): MissionSubWorkerPool {
+    return this.subWorkerPool;
+  }
+
+  /** Runs a single bounded read-only sub-worker task (`<= 2` concurrent, `<= 8` tool calls, `0` write tools). */
+  runSubWorker<TResult = unknown>(
+    task: SubWorkerTask<TResult>,
+  ): Promise<SubWorkerResult<TResult>> {
+    return this.subWorkerPool.submit(task);
+  }
+
+  /** Fans out bounded read-only research/triage sub-workers safely without touching user files. */
+  fanOutSubWorkers<TResult = unknown>(
+    tasks: readonly SubWorkerTask<TResult>[],
+  ): Promise<SubWorkerResult<TResult>[]> {
+    return this.subWorkerPool.fanOut(tasks);
+  }
+
+  /** Returns live telemetry and structural cap metrics for the sub-worker pool. */
+  getSubWorkerMetrics(): SubWorkerPoolMetrics {
+    return this.subWorkerPool.getMetrics();
+  }
+
+  /**
+   * Returns upward-propagated sub-worker taint (`grantBlocked`, `cloudEgressBlocked`,
+   * `dreamingExcluded`, and all granular taint flags) for a specific mission or the whole run.
+   */
+  getSubWorkerTaint(parentMissionId?: string): SubWorkerTaintState {
+    const poolLevel = this.subWorkerPool.getPropagatedTaint(parentMissionId);
+    if (parentMissionId) {
+      const recorded = this.missionSubWorkerTaints.get(parentMissionId) ?? createCleanSubWorkerTaint();
+      return mergeSubWorkerTaint(recorded, poolLevel);
+    }
+    return mergeSubWorkerTaint(this.runSubWorkerTaint, poolLevel);
+  }
+
+  /** Returns effective safety state merging live provider flags with upward-propagated sub-worker taint. */
+  getEffectiveSafetyState(parentMissionId?: string): MissionSafetyState {
+    const live = this.options.getSafetyState?.() ?? {};
+    const swTaint = parentMissionId
+      ? mergeSubWorkerTaint(this.getSubWorkerTaint(), this.getSubWorkerTaint(parentMissionId))
+      : this.getSubWorkerTaint();
+    const anyTaint =
+      live.tainted === true ||
+      live.readOutsideText === true ||
+      live.audioTaint === true ||
+      live.visualTaint === true ||
+      live.contextPulseTaint === true ||
+      live.vaultRagTaint === true ||
+      swTaint.tainted;
+    return {
+      ...live,
+      tainted: anyTaint,
+      readOutsideText: live.readOutsideText === true || swTaint.readOutsideText,
+      audioTaint: live.audioTaint === true || swTaint.audioTaint,
+      visualTaint: live.visualTaint === true || swTaint.visualTaint,
+      contextPulseTaint: live.contextPulseTaint === true || swTaint.contextPulseTaint,
+      vaultRagTaint: live.vaultRagTaint === true || swTaint.vaultRagTaint,
+      grantBlocked: live.grantBlocked === true || swTaint.grantBlocked || anyTaint,
+      cloudEgressBlocked: live.cloudEgressBlocked === true || swTaint.cloudEgressBlocked || anyTaint,
+      dreamingExcluded: live.dreamingExcluded === true || swTaint.dreamingExcluded || anyTaint,
+    };
+  }
+
+  /** Synchronously aborts every active and queued sub-worker (`< 100 ms`). */
+  abortAllSubWorkers(reason = "aborted"): SubWorkerAbortReport {
+    return this.subWorkerPool.abortAll(reason);
+  }
+
+  /** Synchronously aborts all sub-workers when the encrypted vault locks (`< 100 ms`). */
+  handleVaultLock(): SubWorkerAbortReport {
+    return this.subWorkerPool.abortAll("vault-locked");
+  }
+
+  private latchSubWorkerTaint(event: SubWorkerTaintPropagationEvent): void {
+    this.runSubWorkerTaint = mergeSubWorkerTaint(this.runSubWorkerTaint, event.taint, event.source);
+    if (event.parentMissionId) {
+      const prev =
+        this.missionSubWorkerTaints.get(event.parentMissionId) ?? createCleanSubWorkerTaint();
+      const merged = mergeSubWorkerTaint(prev, event.taint, event.source);
+      this.missionSubWorkerTaints.set(event.parentMissionId, merged);
+      const mission = this.missions.get(event.parentMissionId);
+      if (mission) {
+        mission.subWorkerTaint = merged;
+      }
+    }
+    try {
+      this.options.onSubWorkerTaint?.(event);
+    } catch {
+      // Telemetry/observer errors must never disrupt upward taint latching.
+    }
   }
 
   list(): Mission[] {
@@ -177,6 +322,14 @@ export class MissionControl {
     return {
       ...mission,
       ...(mission.worktree ? { worktree: { ...mission.worktree } } : {}),
+      ...(mission.subWorkerTaint
+        ? {
+            subWorkerTaint: {
+              ...mission.subWorkerTaint,
+              sources: [...mission.subWorkerTaint.sources],
+            },
+          }
+        : {}),
     };
   }
 
@@ -382,13 +535,13 @@ export class MissionControl {
     if (!this.options.isolatedWorkspace) {
       throw new Error("IsolatedWorkspaceManager is not configured on MissionControl.");
     }
-    const live = this.options.getSafetyState?.() ?? {};
+    const live = this.getEffectiveSafetyState(missionId);
     return this.options.isolatedWorkspace.issuePcOnlyMergeApproval(missionId, {
       ...options,
       handsOff: options.handsOff === true || live.handsOff === true,
       away: options.away === true || live.away === true,
       remote: options.remote === true || live.remote === true,
-      tainted: options.tainted === true || live.tainted === true,
+      tainted: options.tainted === true || live.tainted === true || live.vaultRagTaint === true,
       readOutsideText: options.readOutsideText === true || live.readOutsideText === true,
       audioTaint: options.audioTaint === true || live.audioTaint === true,
       visualTaint: options.visualTaint === true || live.visualTaint === true,
@@ -413,13 +566,13 @@ export class MissionControl {
         reason: "IsolatedWorkspaceManager is not configured on MissionControl.",
       };
     }
-    const live = this.options.getSafetyState?.() ?? {};
+    const live = this.getEffectiveSafetyState(missionId);
     const result = await this.options.isolatedWorkspace.mergeWorktreeIntoBase(missionId, {
       ...request,
       handsOff: request.handsOff === true || live.handsOff === true,
       away: request.away === true || live.away === true,
       remote: request.remote === true || live.remote === true,
-      tainted: request.tainted === true || live.tainted === true,
+      tainted: request.tainted === true || live.tainted === true || live.vaultRagTaint === true,
       readOutsideText: request.readOutsideText === true || live.readOutsideText === true,
       audioTaint: request.audioTaint === true || live.audioTaint === true,
       visualTaint: request.visualTaint === true || live.visualTaint === true,
@@ -457,8 +610,9 @@ export class MissionControl {
     return result;
   }
 
-  /** Aborts all running missions and cleans up all active unmerged worktrees on `handsOff`. */
+  /** Aborts all running missions and sub-workers synchronously and cleans up all active unmerged worktrees on `handsOff`. */
   async handleHandsOff(): Promise<void> {
+    this.subWorkerPool.abortAll("handsOff");
     await this.stopAll();
     if (this.options.isolatedWorkspace) {
       await this.options.isolatedWorkspace.cleanupAllWorktrees("handsOff");
@@ -469,8 +623,11 @@ export class MissionControl {
   }
 
   stop(id: string): boolean {
+    const subAbort = this.subWorkerPool.abortForMission(id, "mission-cancelled");
     const stopper = this.stoppers.get(id);
-    if (!stopper) return false;
+    if (!stopper) {
+      return subAbort.abortedActiveCount > 0 || subAbort.cancelledQueuedCount > 0;
+    }
     stopper.abort();
     return true;
   }
@@ -480,6 +637,7 @@ export class MissionControl {
    * are really gone (a stubborn one is killed outright after two seconds).
    */
   async stopAll(waitMs = 2600): Promise<void> {
+    this.subWorkerPool.abortAll("stopAll");
     for (const stopper of this.stoppers.values()) stopper.abort();
     const deadline = Date.now() + waitMs;
     while (this.running > 0 && Date.now() < deadline) {
