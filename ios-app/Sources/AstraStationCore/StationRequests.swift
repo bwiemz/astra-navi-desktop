@@ -20,6 +20,7 @@ public enum StationRequests {
     public static let moodStreamPath = "/api/mood/stream"
     public static let companionApprovePath = "/api/companion/approve"
     public static let companionPttPath = "/api/companion/ptt"
+    public static let voiceStreamPath = "/api/voice/stream"
     public static let companionDndPath = "/api/companion/dnd"
     public static let phonePresencePath = "/api/phone/presence"
     public static let offlineTurnsSyncPath = "/api/sync/offline-turns"
@@ -214,6 +215,31 @@ public enum StationRequests {
             timeout: timeout,
             extraHeaders: [:]
         )
+    }
+
+    /// Builds an authenticated `wss://.../api/voice/stream` WebSocket upgrade request carrying
+    /// `Authorization: Bearer` and `X-Session` strictly in HTTP headers (never in URL query).
+    public static func voiceStreamRequest(
+        credentials: StationCredentials,
+        timeout: TimeInterval = StationRequests.pttTimeout
+    ) -> URLRequest? {
+        guard let session = credentials.session,
+              let httpsURL = credentials.address.url(path: voiceStreamPath),
+              var comps = URLComponents(url: httpsURL, resolvingAgainstBaseURL: false)
+        else {
+            return nil
+        }
+        comps.scheme = "wss"
+        comps.query = nil
+        comps.fragment = nil
+        guard let wssURL = comps.url else { return nil }
+        var request = URLRequest(url: wssURL)
+        request.timeoutInterval = timeout
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.httpShouldHandleCookies = false
+        request.setValue("Bearer \(credentials.deviceToken)", forHTTPHeaderField: "Authorization")
+        request.setValue(session, forHTTPHeaderField: sessionHeader)
+        return request
     }
 
     /// A `POST` of JSON to the paired Station, with optional session enforcement for

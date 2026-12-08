@@ -33,6 +33,7 @@ export const STATION_SCRIPT = String.raw`
   var link = byId("link"), reconnectBtn = byId("reconnect"), mood = byId("mood"), mark = byId("mark"), activity = byId("activity");
   var say = byId("say"), send = byId("send"), stop = byId("stop"), jump = byId("jump");
   var voiceHold = byId("voice-hold");
+  var voiceInterrupt = byId("voice-interrupt");
   var outbox = byId("outbox"), outboxCount = byId("outbox-count");
   var outboxList = byId("outbox-list"), outboxClear = byId("outbox-clear");
   var alertsSetting = byId("alerts-setting"), alertsSwitch = byId("alerts-switch"), alertsNote = byId("alerts-note");
@@ -155,7 +156,17 @@ export const STATION_SCRIPT = String.raw`
   var outboxItems = [];   // queued messages saved while out of range
   var drainingOutbox = false;
   var voiceRecording = false;
-  var webAudio = null;    // active Web Audio capture state when outside the APK
+  var webAudio = null;    // active AudioWorkletNode / MediaRecorder capture state when outside the APK
+  var voiceWs = null;     // active same-origin wss://.../api/voice/stream WebSocket
+  var voiceWsConnecting = false;
+  var voiceWsReady = false;
+  var voiceWsQueue = [];
+  var voiceSpeaking = false;
+  var activeVoiceTurnId = "";
+  var voiceTurnSeq = 0;
+  var voicePlaybackCtx = null;
+  var voicePlaybackNextAt = 0;
+  var voicePlaybackSources = [];
 
   function isBrowserOffline() {
     return typeof navigator !== "undefined" && navigator.onLine === false;
@@ -307,9 +318,12 @@ export const STATION_SCRIPT = String.raw`
     catch (e) { return false; }
   }
   function canWebVoice() {
-    return Boolean(typeof navigator !== "undefined" && navigator.mediaDevices &&
-      typeof navigator.mediaDevices.getUserMedia === "function" &&
-      (window.AudioContext || window.webkitAudioContext));
+    if (typeof navigator === "undefined" || !navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== "function") {
+      return false;
+    }
+    var hasAudioCtx = Boolean(window.AudioContext || window.webkitAudioContext);
+    var hasMediaRecorder = typeof window.MediaRecorder === "function";
+    return hasAudioCtx || hasMediaRecorder;
   }
   if (voiceHold) voiceHold.hidden = !(canNativeVoice() || canWebVoice());
 
@@ -3808,45 +3822,252 @@ export const STATION_SCRIPT = String.raw`
   loadOutbox();
   renderOutbox();
 
-  function encodePcm16Wav(chunks, sampleRate) {
-    var total = 0;
-    for (var i = 0; i < chunks.length; i += 1) total += chunks[i].length;
-    var mono = new Float32Array(total);
-    var offset = 0;
-    for (var j = 0; j < chunks.length; j += 1) {
-      mono.set(chunks[j], offset);
-      offset += chunks[j].length;
-    }
-    var targetRate = 16000;
-    var outLen = sampleRate === targetRate ? mono.length : Math.max(1, Math.round(mono.length * targetRate / sampleRate));
-    var buf = new ArrayBuffer(44 + outLen * 2);
+  function encodePcm16Int16Wav(int16Chunks, sampleRate) {
+    var totalSamples = 0;
+    for (var i = 0; i < int16Chunks.length; i += 1) totalSamples += int16Chunks[i].length;
+    var rate = sampleRate || 16000;
+    var buf = new ArrayBuffer(44 + totalSamples * 2);
     var view = new DataView(buf);
     function writeStr(pos, s) {
       for (var k = 0; k < s.length; k += 1) view.setUint8(pos + k, s.charCodeAt(k));
     }
     writeStr(0, "RIFF");
-    view.setUint32(4, 36 + outLen * 2, true);
+    view.setUint32(4, 36 + totalSamples * 2, true);
     writeStr(8, "WAVE");
     writeStr(12, "fmt ");
     view.setUint32(16, 16, true);
     view.setUint16(20, 1, true);
     view.setUint16(22, 1, true);
-    view.setUint32(24, targetRate, true);
-    view.setUint32(28, targetRate * 2, true);
+    view.setUint32(24, rate, true);
+    view.setUint32(28, rate * 2, true);
     view.setUint16(32, 2, true);
     view.setUint16(34, 16, true);
     writeStr(36, "data");
-    view.setUint32(40, outLen * 2, true);
-    var ratio = sampleRate / targetRate;
-    for (var n = 0; n < outLen; n += 1) {
-      var pos = n * ratio;
-      var i0 = Math.min(mono.length - 1, Math.floor(pos));
-      var i1 = Math.min(mono.length - 1, i0 + 1);
-      var sample = mono[i0] + (mono[i1] - mono[i0]) * (pos - i0);
-      var clamped = Math.max(-1, Math.min(1, sample));
-      view.setInt16(44 + n * 2, clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767), true);
+    view.setUint32(40, totalSamples * 2, true);
+    var offset = 44;
+    for (var j = 0; j < int16Chunks.length; j += 1) {
+      var chunk = int16Chunks[j];
+      for (var n = 0; n < chunk.length; n += 1) {
+        view.setInt16(offset, chunk[n], true);
+        offset += 2;
+      }
     }
     return new Uint8Array(buf);
+  }
+  function packVoiceStreamFrame(codecId, seq, payloadBytes) {
+    var out = new Uint8Array(2 + payloadBytes.byteLength);
+    out[0] = codecId & 0xff;
+    out[1] = seq & 0xff;
+    out.set(payloadBytes, 2);
+    return out;
+  }
+  function setVoiceSpeaking(speaking) {
+    voiceSpeaking = Boolean(speaking);
+    if (voiceInterrupt) voiceInterrupt.hidden = !voiceSpeaking;
+  }
+  function stopVoicePlayback() {
+    for (var i = 0; i < voicePlaybackSources.length; i += 1) {
+      try { voicePlaybackSources[i].stop(); } catch (e) { /* ignore */ }
+      try { voicePlaybackSources[i].disconnect(); } catch (e) { /* ignore */ }
+    }
+    voicePlaybackSources = [];
+    voicePlaybackNextAt = 0;
+    setVoiceSpeaking(false);
+  }
+  function playVoiceReplyChunk(arrayBuffer) {
+    if (!arrayBuffer || arrayBuffer.byteLength <= 2) return;
+    setVoiceSpeaking(true);
+    var AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    try {
+      if (!voicePlaybackCtx) voicePlaybackCtx = new AudioCtx();
+      var bytes = new Uint8Array(arrayBuffer);
+      var codecId = bytes[0];
+      // PCM16 framed chunks (codecId === 0x02) play directly with zero decoder latency.
+      if (codecId === 0x02 && bytes.byteLength > 2) {
+        var pcmView = new DataView(bytes.buffer, bytes.byteOffset + 2, bytes.byteLength - 2);
+        var sampleCount = Math.floor(pcmView.byteLength / 2);
+        if (sampleCount <= 0) return;
+        var audioBuf = voicePlaybackCtx.createBuffer(1, sampleCount, 16000);
+        var ch = audioBuf.getChannelData(0);
+        for (var i = 0; i < sampleCount; i += 1) {
+          ch[i] = pcmView.getInt16(i * 2, true) / 32768;
+        }
+        var bufferSource = voicePlaybackCtx.createBufferSource();
+        bufferSource.buffer = audioBuf;
+        bufferSource.connect(voicePlaybackCtx.destination);
+        var startAt = Math.max(voicePlaybackCtx.currentTime, voicePlaybackNextAt);
+        voicePlaybackNextAt = startAt + audioBuf.duration;
+        voicePlaybackSources.push(bufferSource);
+        bufferSource.onended = function () {
+          var idx = voicePlaybackSources.indexOf(bufferSource);
+          if (idx >= 0) voicePlaybackSources.splice(idx, 1);
+          if (voicePlaybackSources.length === 0) setVoiceSpeaking(false);
+        };
+        bufferSource.start(startAt);
+      }
+    } catch (e) { /* ignore headless playback errors */ }
+  }
+  function closeVoiceWs() {
+    var sock = voiceWs;
+    voiceWs = null;
+    voiceWsConnecting = false;
+    voiceWsReady = false;
+    voiceWsQueue = [];
+    if (sock) {
+      try { sock.close(1000, "client-close"); } catch (e) { /* ignore */ }
+    }
+  }
+  function sendVoiceWsPayload(payload) {
+    if (voiceWs && voiceWsReady && voiceWs.readyState === 1) {
+      try { voiceWs.send(payload); return true; } catch (e) { return false; }
+    }
+    if ((voiceWs || voiceWsConnecting) && voiceWsQueue.length < 256) {
+      voiceWsQueue.push(payload);
+      return true;
+    }
+    return false;
+  }
+  function flushVoiceWsQueue() {
+    if (!voiceWs || !voiceWsReady || voiceWs.readyState !== 1) return;
+    while (voiceWsQueue.length > 0) {
+      var item = voiceWsQueue.shift();
+      try { voiceWs.send(item); } catch (e) { break; }
+    }
+  }
+  function interruptVoiceReply() {
+    stopVoicePlayback();
+    setActivity("", "");
+    if (voiceWs && voiceWs.readyState === 1) {
+      try {
+        voiceWs.send(JSON.stringify({
+          type: "interrupt",
+          turnId: activeVoiceTurnId || "",
+          reason: "user-barge-in"
+        }));
+      } catch (e) { /* ignore */ }
+    }
+  }
+  if (voiceInterrupt) {
+    voiceInterrupt.addEventListener("click", function () {
+      interruptVoiceReply();
+    });
+  }
+  function openVoiceStreamSocket(turnId, sampleRate, onFallback) {
+    var WsCtor = window.WebSocket;
+    if (typeof WsCtor !== "function" || !token || !session) {
+      if (onFallback) onFallback();
+      return;
+    }
+    if (voiceWs && voiceWsReady && voiceWs.readyState === 1) {
+      sendVoiceWsPayload(JSON.stringify({
+        type: "start",
+        turnId: turnId,
+        codec: "pcm16",
+        sampleRate: sampleRate,
+        frameMs: 20
+      }));
+      return;
+    }
+    closeVoiceWs();
+    voiceWsConnecting = true;
+    post("/api/voice/ticket", {}, true)
+      .then(function (result) {
+        if (!voiceRecording && activeVoiceTurnId !== turnId) {
+          voiceWsConnecting = false;
+          voiceWsQueue = [];
+          return;
+        }
+        if (refused(result.status, result.data)) {
+          voiceWsConnecting = false;
+          cancelVoiceCapture();
+          return;
+        }
+        if (result.status !== 200 || !result.data || !result.data.ticket) {
+          voiceWsConnecting = false;
+          voiceWsQueue = [];
+          if (onFallback) onFallback();
+          return;
+        }
+        var scheme = location.protocol === "http:" ? "ws:" : "wss:";
+        var wsUrl = scheme + "//" + location.host + "/api/voice/stream";
+        var sock;
+        try {
+          sock = new WsCtor(wsUrl, ["astra-voice-v1", "astra-ticket." + String(result.data.ticket)]);
+          sock.binaryType = "arraybuffer";
+        } catch (e) {
+          voiceWsConnecting = false;
+          voiceWsQueue = [];
+          if (onFallback) onFallback();
+          return;
+        }
+        voiceWs = sock;
+        voiceWsReady = false;
+        sock.addEventListener("open", function () {
+          if (voiceWs !== sock) return;
+          voiceWsConnecting = false;
+          voiceWsReady = true;
+          try {
+            sock.send(JSON.stringify({
+              type: "start",
+              turnId: turnId,
+              codec: "pcm16",
+              sampleRate: sampleRate,
+              frameMs: 20
+            }));
+          } catch (e) { /* ignore */ }
+          flushVoiceWsQueue();
+        });
+        sock.addEventListener("message", function (ev) {
+          if (voiceWs !== sock) return;
+          var data = ev && ev.data;
+          if (typeof data === "string") {
+            var msg = null;
+            try { msg = JSON.parse(data); } catch (e) { return; }
+            if (!msg || typeof msg !== "object") return;
+            if (msg.type === "lane" && msg.lane === "cpu_fast") {
+              setActivity("thinking", "Voice (0-VRAM Game Mode)");
+            } else if (msg.type === "interrupted") {
+              stopVoicePlayback();
+              setActivity("", "");
+            } else if (msg.type === "reply-end") {
+              setActivity("", "");
+              if (voicePlaybackSources.length === 0) setVoiceSpeaking(false);
+            } else if (msg.type === "error") {
+              setActivity("", "");
+              setVoiceSpeaking(false);
+              add("caution", String(msg.error || "Voice stream error."), "");
+            }
+            return;
+          }
+          if (data instanceof ArrayBuffer) {
+            playVoiceReplyChunk(data);
+          } else if (data && typeof data.arrayBuffer === "function") {
+            data.arrayBuffer().then(playVoiceReplyChunk).catch(function () {});
+          }
+        });
+        sock.addEventListener("error", function () {
+          if (voiceWs !== sock) return;
+          var hadReady = voiceWsReady;
+          closeVoiceWs();
+          if (!hadReady && onFallback) onFallback();
+        });
+        sock.addEventListener("close", function () {
+          if (voiceWs !== sock) return;
+          var hadReady = voiceWsReady;
+          voiceWs = null;
+          voiceWsConnecting = false;
+          voiceWsReady = false;
+          voiceWsQueue = [];
+          setVoiceSpeaking(false);
+          if (!hadReady && onFallback) onFallback();
+        });
+      })
+      .catch(function () {
+        voiceWsConnecting = false;
+        voiceWsQueue = [];
+        if (onFallback) onFallback();
+      });
   }
   function sendVoiceBytes(bytes, contentType) {
     if (!token || !session || !bytes || !bytes.length) return;
@@ -3889,15 +4110,45 @@ export const STATION_SCRIPT = String.raw`
     var active = webAudio;
     webAudio = null;
     if (!active) return;
-    try { active.proc.disconnect(); } catch (e) { /* ignore */ }
-    try { active.source.disconnect(); } catch (e) { /* ignore */ }
+    if (active.mode === "recorder") {
+      try {
+        active.shouldSend = Boolean(shouldSend);
+        if (active.recorder && active.recorder.state !== "inactive") {
+          active.recorder.stop();
+        }
+      } catch (e) { /* ignore */ }
+      try { active.stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) { /* ignore */ }
+      return;
+    }
+    try {
+      if (active.node && active.node.port && typeof active.node.port.postMessage === "function") {
+        active.node.port.postMessage({ type: "stop" });
+      }
+    } catch (e) { /* ignore */ }
+    try { if (active.node) active.node.disconnect(); } catch (e) { /* ignore */ }
+    try { if (active.source) active.source.disconnect(); } catch (e) { /* ignore */ }
     try { active.stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) { /* ignore */ }
-    try { if (active.ctx.close) active.ctx.close(); } catch (e) { /* ignore */ }
-    if (shouldSend && active.chunks.length > 0) {
-      sendVoiceBytes(encodePcm16Wav(active.chunks, active.sampleRate), "audio/wav");
+    try { if (active.ctx && active.ctx.close) active.ctx.close(); } catch (e) { /* ignore */ }
+    if (!shouldSend) {
+      if (active.useWs && voiceWs && voiceWs.readyState === 1) {
+        sendVoiceWsPayload(JSON.stringify({ type: "interrupt", turnId: active.turnId, reason: "cancelled" }));
+      }
+      return;
+    }
+    if (active.useWs && (voiceWs || voiceWsConnecting)) {
+      active.endedOnWs = true;
+      setActivity("thinking", "Listening…");
+      sendVoiceWsPayload(JSON.stringify({ type: "end", turnId: active.turnId }));
+      return;
+    }
+    if (active.int16Chunks && active.int16Chunks.length > 0 && !active.fallbackSent) {
+      active.fallbackSent = true;
+      sendVoiceBytes(encodePcm16Int16Wav(active.int16Chunks, active.sampleRate), "audio/wav");
     }
   }
   function cancelVoiceCapture() {
+    stopVoicePlayback();
+    closeVoiceWs();
     if (!voiceRecording && !webAudio) return;
     resetVoiceButton();
     if (webAudio) stopWebVoice(false);
@@ -3931,6 +4182,7 @@ export const STATION_SCRIPT = String.raw`
       try { voiceHold.setPointerCapture(event.pointerId); } catch (e) { /* ignore */ }
     }
     if (voiceRecording || !token || !session) return;
+    if (voiceSpeaking) interruptVoiceReply();
     voiceRecording = true;
     voiceHold.dataset.recording = "yes";
     voiceHold.textContent = "Release";
@@ -3938,8 +4190,7 @@ export const STATION_SCRIPT = String.raw`
       try { app.startVoice(); } catch (e) { window.aiChanVoiceError("Could not start voice recording."); }
       return;
     }
-    var AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (!AudioCtx || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       window.aiChanVoiceError("Voice recording is not available on this browser.");
       return;
     }
@@ -3949,23 +4200,116 @@ export const STATION_SCRIPT = String.raw`
           stream.getTracks().forEach(function (t) { t.stop(); });
           return;
         }
-        var ctx = new AudioCtx();
-        var source = ctx.createMediaStreamSource(stream);
-        var proc = ctx.createScriptProcessor(4096, 1, 1);
-        var chunks = [];
-        proc.onaudioprocess = function (ev) {
-          if (!voiceRecording) return;
-          var input = ev.inputBuffer.getChannelData(0);
-          chunks.push(new Float32Array(input));
-        };
-        source.connect(proc);
-        proc.connect(ctx.destination);
-        webAudio = { ctx: ctx, stream: stream, source: source, proc: proc, chunks: chunks, sampleRate: ctx.sampleRate || 16000 };
+        var AudioCtx = window.AudioContext || window.webkitAudioContext;
+        var WorkletNodeCtor = window.AudioWorkletNode;
+        var ctx = AudioCtx ? new AudioCtx() : null;
+        if (ctx && ctx.audioWorklet && typeof ctx.audioWorklet.addModule === "function" && typeof WorkletNodeCtor === "function") {
+          voiceTurnSeq += 1;
+          var turnId = "pwa-" + String(Date.now()) + "-" + String(voiceTurnSeq);
+          activeVoiceTurnId = turnId;
+          var targetRate = 16000;
+          var canStreamWs = typeof window.WebSocket === "function";
+          var state = {
+            mode: "worklet",
+            ctx: ctx,
+            stream: stream,
+            source: null,
+            node: null,
+            turnId: turnId,
+            sampleRate: targetRate,
+            useWs: canStreamWs,
+            endedOnWs: false,
+            fallbackSent: false,
+            int16Chunks: []
+          };
+          webAudio = state;
+          if (canStreamWs) {
+            openVoiceStreamSocket(turnId, targetRate, function () {
+              state.useWs = false;
+              if (state.endedOnWs && !state.fallbackSent && state.int16Chunks.length > 0) {
+                state.fallbackSent = true;
+                sendVoiceBytes(encodePcm16Int16Wav(state.int16Chunks, state.sampleRate), "audio/wav");
+              }
+            });
+          }
+          ctx.audioWorklet.addModule("/audio-worklet.js")
+            .then(function () {
+              if (webAudio !== state || !voiceRecording) {
+                try { stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) { /* ignore */ }
+                try { if (ctx.close) ctx.close(); } catch (e) { /* ignore */ }
+                return;
+              }
+              var source = ctx.createMediaStreamSource(stream);
+              var node = new WorkletNodeCtor(ctx, "astra-pcm16-processor", {
+                processorOptions: { targetSampleRate: targetRate, frameMs: 20 }
+              });
+              state.source = source;
+              state.node = node;
+              node.port.onmessage = function (ev) {
+                var data = ev && ev.data;
+                if (!data || data.type !== "pcm16-frame" || !data.buffer) return;
+                var pcmBytes = new Uint8Array(data.buffer);
+                var int16 = new Int16Array(data.buffer);
+                if (state.int16Chunks.length < 3000) state.int16Chunks.push(int16);
+                if (state.useWs && (voiceWs || voiceWsConnecting)) {
+                  var framed = packVoiceStreamFrame(0x02, Number(data.seq || 0), pcmBytes);
+                  sendVoiceWsPayload(framed.buffer);
+                }
+              };
+              source.connect(node);
+              node.connect(ctx.destination);
+            })
+            .catch(function () {
+              try { if (ctx.close) ctx.close(); } catch (e) { /* ignore */ }
+              if (webAudio === state) {
+                webAudio = null;
+                startMediaRecorderFallback(stream);
+              }
+            });
+          return;
+        }
+        if (ctx && ctx.close) {
+          try { ctx.close(); } catch (e) { /* ignore */ }
+        }
+        startMediaRecorderFallback(stream);
       })
       .catch(function () {
         window.aiChanVoiceError("Microphone access was not allowed.");
       });
   });
+  function startMediaRecorderFallback(stream) {
+    var RecorderCtor = window.MediaRecorder;
+    if (typeof RecorderCtor !== "function") {
+      try { stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) { /* ignore */ }
+      window.aiChanVoiceError("Voice recording is not available on this browser.");
+      return;
+    }
+    try {
+      var recorder = new RecorderCtor(stream);
+      var chunks = [];
+      var state = { mode: "recorder", stream: stream, recorder: recorder, chunks: chunks, shouldSend: false };
+      webAudio = state;
+      recorder.ondataavailable = function (ev) {
+        if (ev && ev.data && ev.data.size > 0) chunks.push(ev.data);
+      };
+      recorder.onstop = function () {
+        if (!state.shouldSend || chunks.length === 0) return;
+        var mimeType = (chunks[0] && chunks[0].type) || recorder.mimeType || "audio/webm";
+        var blob = new Blob(chunks, { type: mimeType });
+        if (typeof blob.arrayBuffer === "function") {
+          blob.arrayBuffer().then(function (buf) {
+            sendVoiceBytes(new Uint8Array(buf), mimeType);
+          }).catch(function () {
+            add("caution", "Voice note could not be read.", "");
+          });
+        }
+      };
+      recorder.start();
+    } catch (e) {
+      try { stream.getTracks().forEach(function (t) { t.stop(); }); } catch (err) { /* ignore */ }
+      window.aiChanVoiceError("Voice recording is not available on this browser.");
+    }
+  }
   voiceHold.addEventListener("pointerup", function () {
     if (!voiceRecording) return;
     resetVoiceButton();

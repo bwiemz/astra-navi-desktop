@@ -37,6 +37,7 @@ export interface WizardDomDocument {
 
 export interface TailscaleMeshWizardHandle {
   refresh(): Promise<void>;
+  setTrustLedgerDevices(devices: readonly CompanionPairedDeviceSummary[]): void;
   unmount(): void;
 }
 
@@ -55,17 +56,61 @@ export interface CompanionParityPlatformSpec {
   readonly capabilities: readonly string[];
 }
 
+export type TrustLedgerPlatformKind =
+  | "phone"
+  | "watch"
+  | "laptop"
+  | "lan-gpu"
+  | "android"
+  | "wear-os"
+  | "ios"
+  | "watchos"
+  | "station-pwa"
+  | "unknown";
+
+export type TrustLedgerTransport = "lan" | "tailscale" | "wireguard" | "loopback" | "unknown";
+
 export interface CompanionPairedDeviceSummary {
   readonly id?: string;
   readonly name: string;
+  readonly platform?: TrustLedgerPlatformKind;
+  readonly platformLabel?: string;
   readonly role?: string;
+  readonly transport?: TrustLedgerTransport;
+  readonly transportLabel?: string;
+  readonly certSha256?: string | null;
   readonly lastSeenAt?: string | null;
   readonly certPinned?: boolean;
+  readonly activeVoiceStream?: boolean;
+  readonly activeSseStreams?: number;
 }
+
+export interface TrustLedgerDeviceEntry extends CompanionPairedDeviceSummary {
+  readonly id: string;
+}
+
+export interface RevokeEverywhereResult {
+  readonly ok: boolean;
+  readonly deviceId: string;
+  readonly elapsedMs?: number;
+  readonly droppedSseStreams?: number;
+  readonly droppedVoiceStreams?: number;
+  readonly reason?: string;
+  readonly error?: string;
+}
+
+export type RevokeEverywhereHandler =
+  | ((
+      deviceId: string,
+      opts?: { reason?: string },
+    ) => Promise<RevokeEverywhereResult | undefined> | RevokeEverywhereResult | undefined)
+  | ((deviceId: string, opts?: { reason?: string }) => Promise<void> | void);
 
 /** Optional backward-compatible extension of `TailscaleMeshWizardApi`. */
 export interface ExtendedTailscaleMeshWizardApi extends TailscaleMeshWizardApi {
   listDevices?(): Promise<readonly CompanionPairedDeviceSummary[]>;
+  listTrustLedger?(): Promise<readonly TrustLedgerDeviceEntry[]>;
+  revokeEverywhere?: RevokeEverywhereHandler;
 }
 
 /**
@@ -690,6 +735,89 @@ export function maskMeshDeepLinkToken(deepLink: string): string {
   return deepLink.replace(/([?&]token=)[^&#]*/i, "$1••••••");
 }
 
+/** Formats a device's 64-hex SHA-256 certificate pin into a human-verifiable truncated form. */
+export function formatTruncatedCertPin(
+  pin: string | null | undefined,
+  certPinned?: boolean,
+): string {
+  if (typeof pin === "string") {
+    const clean = pin.replaceAll(":", "").trim().toUpperCase();
+    if (/^[0-9A-F]{64}$/.test(clean)) {
+      return `${clean.slice(0, 12)}…${clean.slice(-12)}`;
+    }
+  }
+  return certPinned ? "Pinned (64-hex SHA-256)" : "Token-only";
+}
+
+/** Resolves a normalized platform kind + display label for a Unified Trust Ledger device entry. */
+export function classifyTrustLedgerPlatform(entry: CompanionPairedDeviceSummary): {
+  kind: TrustLedgerPlatformKind;
+  label: string;
+} {
+  if (entry.platformLabel && entry.platformLabel.trim()) {
+    return {
+      kind: entry.platform ?? "unknown",
+      label: entry.platformLabel.trim(),
+    };
+  }
+  switch (entry.platform) {
+    case "phone":
+      return { kind: "phone", label: "Phone" };
+    case "watch":
+      return { kind: "watch", label: "Watch" };
+    case "laptop":
+      return { kind: "laptop", label: "Laptop" };
+    case "lan-gpu":
+      return { kind: "lan-gpu", label: "LAN GPU" };
+    case "android":
+      return { kind: "android", label: "Phone · Android" };
+    case "ios":
+      return { kind: "ios", label: "Phone · iOS" };
+    case "wear-os":
+      return { kind: "wear-os", label: "Watch · Wear OS" };
+    case "watchos":
+      return { kind: "watchos", label: "Watch · watchOS" };
+    case "station-pwa":
+      return { kind: "station-pwa", label: "Station PWA" };
+    default:
+      break;
+  }
+  const lower = entry.name.toLowerCase();
+  if (/\b(?:gpu|rtx|radeon|cuda|vram|worker|server|rig)\b/.test(lower)) {
+    return { kind: "lan-gpu", label: "LAN GPU" };
+  }
+  if (/\b(?:watch|wear|wrist)\b/.test(lower)) {
+    return { kind: "watch", label: "Watch" };
+  }
+  if (/\b(?:laptop|macbook|thinkpad|notebook|desktop|workstation|pc)\b/.test(lower)) {
+    return { kind: "laptop", label: "Laptop" };
+  }
+  if (/\b(?:phone|pixel|iphone|galaxy|android|ios|mobile)\b/.test(lower)) {
+    return { kind: "phone", label: "Phone" };
+  }
+  return { kind: "unknown", label: "Paired Device" };
+}
+
+/** Formats a transport label for a Trust Ledger entry. */
+export function formatTrustLedgerTransport(
+  transport?: TrustLedgerTransport,
+  label?: string,
+): string {
+  if (label && label.trim()) return label.trim();
+  switch (transport) {
+    case "tailscale":
+      return "Tailscale";
+    case "wireguard":
+      return "WireGuard";
+    case "lan":
+      return "LAN";
+    case "loopback":
+      return "Loopback";
+    default:
+      return "Pinned LAN / Mesh";
+  }
+}
+
 function getDoc(): WizardDomDocument | null {
   const doc = (globalThis as { document?: WizardDomDocument }).document;
   return doc ?? null;
@@ -718,8 +846,12 @@ function appendAll(parent: WizardDomElement, children: readonly WizardDomElement
 export interface MountTailscaleMeshWizardOptions {
   /** Whether to immediately invoke `api.discover()` on mount. Defaults to `true`. */
   autoDiscover?: boolean;
-  /** Optional live paired-device summaries to render in the Multi-Device Parity strip. */
+  /** Optional live paired-device summaries to render in the Multi-Device Parity strip & Trust Ledger. */
   pairedDevices?: readonly CompanionPairedDeviceSummary[];
+  /** Optional Unified Trust Ledger entries (Phones, Watches, Laptops, LAN GPUs). */
+  trustLedgerDevices?: readonly TrustLedgerDeviceEntry[];
+  /** Optional One-Tap "Revoke Everywhere" handler (overrides `api.revokeEverywhere`). */
+  revokeEverywhere?: RevokeEverywhereHandler;
 }
 
 export function mountTailscaleMeshWizard(
@@ -732,6 +864,7 @@ export function mountTailscaleMeshWizard(
   if (!container || !doc) {
     return {
       refresh: async () => undefined,
+      setTrustLedgerDevices: () => undefined,
       unmount: () => undefined,
     };
   }
@@ -739,6 +872,7 @@ export function mountTailscaleMeshWizard(
 
   let disposed = false;
   let lastDiscovery: PrivateMeshDiscoveryResult | null = null;
+  let currentLedgerDevices: TrustLedgerDeviceEntry[] = [];
   let activeDeepLink = "";
   let activeCode = "";
   let activeFp = "";
@@ -796,6 +930,38 @@ export function mountTailscaleMeshWizard(
     parityGrid.appendChild(card);
   }
   appendAll(paritySection, [parityHeading, parityLead, pairedSummaryLine, pairedList, parityGrid]);
+
+  // ---- Unified Trust Ledger & One-Tap Revoke Everywhere ----
+  const ledgerSection = el(doc, "section", "cc-subpanel trust-ledger-section");
+  ledgerSection.setAttribute("aria-label", "Unified Trust Ledger");
+  ledgerSection.dataset["role"] = "trust-ledger";
+  const ledgerHeading = el(
+    doc,
+    "h3",
+    "mesh-wizard-title trust-ledger-title",
+    "Unified Trust Ledger (Phones, Watches, Laptops & LAN GPUs)",
+  );
+  const ledgerLead = el(
+    doc,
+    "p",
+    "mesh-wizard-lead trust-ledger-lead",
+    "Every paired Phone, Watch, Laptop, and LAN GPU with its SHA-256 certificate pin, transport, and active Voice/SSE stream badges. One-Tap Revoke Everywhere drops active streams and invalidates credentials in < 100 ms.",
+  );
+  const ledgerStatus = el(
+    doc,
+    "p",
+    "mesh-wizard-status trust-ledger-status",
+    "Trust Ledger: 0 paired devices.",
+  );
+  ledgerStatus.setAttribute("role", "status");
+  ledgerStatus.dataset["role"] = "trust-ledger-status";
+  const ledgerConfirmNote = el(doc, "p", "mesh-wizard-feedback trust-ledger-confirm", "");
+  ledgerConfirmNote.setAttribute("role", "status");
+  ledgerConfirmNote.dataset["role"] = "trust-ledger-confirm";
+  const ledgerList = el(doc, "ul", "cc-phase1-list trust-ledger-list");
+  ledgerList.dataset["role"] = "trust-ledger-list";
+  ledgerList.hidden = true;
+  appendAll(ledgerSection, [ledgerHeading, ledgerLead, ledgerStatus, ledgerConfirmNote, ledgerList]);
 
   // ---- Guided Tailscale / WireGuard Private Mesh Setup Wizard ----
   const heading = el(
@@ -880,13 +1046,151 @@ export function mountTailscaleMeshWizard(
   appendAll(pairingBox, [qrHolder, fpBadge, codeLine, linkPre, pairActionRow]);
 
   appendAll(controls, [meshLabel, addrLabel, btnRow, feedback, pairingBox]);
-  appendAll(root, [paritySection, heading, lead, summaryBox, controls]);
+  appendAll(root, [paritySection, ledgerSection, heading, lead, summaryBox, controls]);
 
   container.textContent = "";
   container.appendChild(root);
 
+  const normalizeLedgerEntries = (
+    devices: readonly CompanionPairedDeviceSummary[],
+  ): TrustLedgerDeviceEntry[] =>
+    devices.map((dev, index) => ({
+      ...dev,
+      id: dev.id && dev.id.trim() ? dev.id.trim() : `device-${index + 1}`,
+    }));
+
+  const resolveRevokeHandler = (): RevokeEverywhereHandler | undefined =>
+    options?.revokeEverywhere ?? api.revokeEverywhere;
+
+  const renderTrustLedger = (devices: readonly CompanionPairedDeviceSummary[]): void => {
+    if (disposed) return;
+    currentLedgerDevices = normalizeLedgerEntries(devices);
+    ledgerList.textContent = "";
+
+    if (currentLedgerDevices.length === 0) {
+      ledgerStatus.textContent =
+        "Trust Ledger: 0 paired devices · pair a Phone, Watch, Laptop, or LAN GPU to populate this ledger.";
+      ledgerList.hidden = true;
+      return;
+    }
+
+    let activeVoiceCount = 0;
+    let activeSseTotal = 0;
+    for (const dev of currentLedgerDevices) {
+      if (dev.activeVoiceStream) activeVoiceCount += 1;
+      if (typeof dev.activeSseStreams === "number" && dev.activeSseStreams > 0) {
+        activeSseTotal += dev.activeSseStreams;
+      }
+    }
+    ledgerStatus.textContent = `Trust Ledger (${currentLedgerDevices.length} trusted): ${activeVoiceCount} active voice · ${activeSseTotal} active SSE`;
+
+    for (const dev of currentLedgerDevices) {
+      const platform = classifyTrustLedgerPlatform(dev);
+      const roleText = dev.role?.trim() ? dev.role.trim() : "owner";
+      const transportText = formatTrustLedgerTransport(dev.transport, dev.transportLabel);
+      const pinText = formatTruncatedCertPin(dev.certSha256, dev.certPinned);
+      const seenText = dev.lastSeenAt ? `Last seen: ${dev.lastSeenAt}` : "Last seen: never";
+      const sseCount =
+        typeof dev.activeSseStreams === "number" && dev.activeSseStreams > 0
+          ? Math.trunc(dev.activeSseStreams)
+          : 0;
+      const hasVoice = dev.activeVoiceStream === true;
+      const liveText =
+        hasVoice && sseCount > 0
+          ? `Live: Voice + ${sseCount} SSE`
+          : hasVoice
+            ? "Live: Voice"
+            : sseCount > 0
+              ? `Live: ${sseCount} SSE`
+              : "Idle";
+
+      const row = el(doc, "li", "machine-row trust-ledger-row");
+      row.dataset["deviceId"] = dev.id;
+      row.dataset["platform"] = platform.kind;
+      row.dataset["role"] = roleText;
+
+      const metaGroup = el(doc, "div", "trust-ledger-meta");
+      const nameEl = el(doc, "strong", "trust-ledger-name", dev.name);
+      const platformBadge = el(
+        doc,
+        "span",
+        "trust-ledger-badge trust-ledger-platform-badge",
+        `${platform.label} · ${roleText}`,
+      );
+      platformBadge.dataset["role"] = "platform-badge";
+      const transportBadge = el(
+        doc,
+        "span",
+        "trust-ledger-badge trust-ledger-transport-badge",
+        transportText,
+      );
+      transportBadge.dataset["role"] = "transport-badge";
+      const pinBadge = el(doc, "span", "trust-ledger-pin", `Pin: ${pinText}`);
+      pinBadge.dataset["role"] = "device-pin";
+      const seenBadge = el(doc, "span", "trust-ledger-seen", seenText);
+      const liveBadge = el(doc, "span", "trust-ledger-live-badge", liveText);
+      liveBadge.dataset["role"] = "live-badge";
+      liveBadge.dataset["voice"] = hasVoice ? "yes" : "no";
+      liveBadge.dataset["sse"] = String(sseCount);
+      appendAll(metaGroup, [
+        nameEl,
+        platformBadge,
+        transportBadge,
+        pinBadge,
+        seenBadge,
+        liveBadge,
+      ]);
+
+      const revokeBtn = el(doc, "button", "quiet trust-ledger-revoke-btn", "Revoke Everywhere");
+      revokeBtn.type = "button";
+      revokeBtn.dataset["action"] = "revoke-everywhere";
+      revokeBtn.dataset["deviceId"] = dev.id;
+      revokeBtn.setAttribute("aria-label", `Revoke ${dev.name} everywhere`);
+      revokeBtn.addEventListener("click", () => {
+        const handler = resolveRevokeHandler();
+        if (!handler) {
+          ledgerConfirmNote.textContent = `Revoke Everywhere handler is not connected for ${dev.name}.`;
+          return;
+        }
+        revokeBtn.disabled = true;
+        revokeBtn.textContent = "Revoking…";
+        ledgerConfirmNote.textContent = `Revoking ${dev.name} everywhere…`;
+        void Promise.resolve(handler(dev.id, { reason: "owner-revoke-everywhere" }))
+          .then((result) => {
+            if (disposed) return;
+            if (result && result.ok === false) {
+              revokeBtn.disabled = false;
+              revokeBtn.textContent = "Revoke Everywhere";
+              ledgerConfirmNote.textContent = `Revoke failed for ${dev.name}: ${result.error || "unknown error"}.`;
+              return;
+            }
+            const remaining = currentLedgerDevices.filter((entry) => entry.id !== dev.id);
+            renderPairedDevices(remaining);
+            const timing =
+              result && typeof result.elapsedMs === "number" && Number.isFinite(result.elapsedMs)
+                ? ` (${Math.max(0, Math.round(result.elapsedMs))} ms)`
+                : "";
+            ledgerConfirmNote.textContent = `Revoked ${dev.name} everywhere${timing} — active SSE/voice streams dropped and credentials purged.`;
+          })
+          .catch((error: unknown) => {
+            if (disposed) return;
+            revokeBtn.disabled = false;
+            revokeBtn.textContent = "Revoke Everywhere";
+            ledgerConfirmNote.textContent = `Revoke failed for ${dev.name}: ${
+              error instanceof Error ? error.message : "unknown error"
+            }.`;
+          });
+      });
+
+      appendAll(row, [metaGroup, revokeBtn]);
+      ledgerList.appendChild(row);
+    }
+    ledgerList.hidden = false;
+  };
+
   const renderPairedDevices = (devices: readonly CompanionPairedDeviceSummary[]): void => {
     if (disposed) return;
+    renderTrustLedger(devices);
     pairedList.textContent = "";
     if (devices.length === 0) {
       pairedSummaryLine.textContent =
@@ -897,7 +1201,7 @@ export function mountTailscaleMeshWizard(
     pairedSummaryLine.textContent = `Paired devices (${devices.length}):`;
     for (const dev of devices) {
       const rolePart = dev.role ? ` · ${dev.role}` : "";
-      const pinPart = dev.certPinned ? " · device cert pinned" : "";
+      const pinPart = dev.certPinned || dev.certSha256 ? " · device cert pinned" : "";
       const seenPart = dev.lastSeenAt ? ` · last seen ${dev.lastSeenAt}` : "";
       pairedList.appendChild(
         el(doc, "li", "cc-phase1-item-text", `${dev.name}${rolePart}${pinPart}${seenPart}`),
@@ -906,7 +1210,9 @@ export function mountTailscaleMeshWizard(
     pairedList.hidden = false;
   };
 
-  if (options?.pairedDevices) {
+  if (options?.trustLedgerDevices) {
+    renderPairedDevices(options.trustLedgerDevices);
+  } else if (options?.pairedDevices) {
     renderPairedDevices(options.pairedDevices);
   }
 
@@ -964,7 +1270,12 @@ export function mountTailscaleMeshWizard(
         "No Tailscale (100.64.0.0/10) or WireGuard (wg*) interface detected yet.";
     }
     fpLine.textContent = `Certificate pin: ${formatMeshFingerprintBadge(info.certFingerprintSha256)}`;
-    if (!options?.pairedDevices && typeof api.listDevices !== "function") {
+    if (
+      !options?.pairedDevices &&
+      !options?.trustLedgerDevices &&
+      typeof api.listTrustLedger !== "function" &&
+      typeof api.listDevices !== "function"
+    ) {
       pairedSummaryLine.textContent = info.stationRunning
         ? `Station online on port ${info.stationPort ?? 47821} · 64-hex TLS pin ready · ${info.recommendedEndpoints.length} mesh endpoint(s) detected.`
         : "Station offline · start Station above to pair mobile and watch companions.";
@@ -996,17 +1307,22 @@ export function mountTailscaleMeshWizard(
     }
   };
 
+  const loadDevices = (): Promise<readonly CompanionPairedDeviceSummary[] | null> => {
+    if (typeof api.listTrustLedger === "function") {
+      return api.listTrustLedger().catch(() => null);
+    }
+    if (typeof api.listDevices === "function") {
+      return api.listDevices().catch(() => null);
+    }
+    return Promise.resolve(null);
+  };
+
   const refresh = async (): Promise<void> => {
     if (disposed) return;
     scanBtn.disabled = true;
     statusLine.textContent = "Scanning local Tailscale / WireGuard interfaces…";
     try {
-      const [info, devices] = await Promise.all([
-        api.discover(),
-        typeof api.listDevices === "function"
-          ? api.listDevices().catch(() => null)
-          : Promise.resolve(null),
-      ]);
+      const [info, devices] = await Promise.all([api.discover(), loadDevices()]);
       renderDiscovery(info);
       if (devices) renderPairedDevices(devices);
     } catch (error) {
@@ -1157,15 +1473,17 @@ export function mountTailscaleMeshWizard(
 
   if (autoDiscover) {
     void refresh();
-  } else if (typeof api.listDevices === "function") {
-    void api
-      .listDevices()
-      .then((devices) => renderPairedDevices(devices))
-      .catch(() => undefined);
+  } else if (typeof api.listTrustLedger === "function" || typeof api.listDevices === "function") {
+    void loadDevices().then((devices) => {
+      if (devices) renderPairedDevices(devices);
+    });
   }
 
   return {
     refresh,
+    setTrustLedgerDevices: (devices) => {
+      renderPairedDevices(devices);
+    },
     unmount: () => {
       if (disposed) return;
       disposed = true;

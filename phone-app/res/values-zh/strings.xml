@@ -117,4 +117,14 @@
     <string name="offline_mission_context_title">最近缓存的任务上下文</string>
     <string name="offline_mission_context_empty">尚未从电脑缓存进行中的任务。</string>
     <string name="offline_where_were_we_button">我们刚才做到哪了？</string>
+    <string name="mesh_scan_qr_button">扫描电脑端二维码</string>
+    <string name="mesh_vpn_hint">扫码前请先在此手机上连接 Tailscale</string>
+    <string name="qr_scanner_title">扫描电脑端二维码</string>
+    <string name="qr_scanner_hint">将相机对准 Astra Navi Desktop 显示的私有网格配对二维码。</string>
+    <string name="qr_scanner_no_camera">相机权限或硬件不可用。</string>
+    <string name="ptt_stream_opus_button">开启 20ms Opus 语音流</string>
+    <string name="ptt_stream_stop_button">停止 Opus 语音流</string>
+    <string name="ptt_barge_in_button">打断播报（Barge-In）</string>
+    <string name="ptt_state_streaming">正在传输 20ms Opus 语音流…</string>
+    <string name="ptt_state_interrupted">已打断播报</string>
 </resources>

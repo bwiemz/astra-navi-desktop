@@ -47,11 +47,14 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer, request as httpsRequest, type Server } from "node:https";
+import type { Duplex } from "node:stream";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
+import { deflateSync } from "node:zlib";
 import { HouseholdIsolationManager } from "../src/core/household.ts";
 import { HybridRecoveryLimitError, MissionInboxStore } from "../src/core/missionInbox.ts";
+import { encodeQrMatrix, type QrMatrix } from "../src/core/qrCode.ts";
 import { generateSelfSignedCertPem } from "../src/core/selfSignedCert.ts";
 import { Station } from "../src/core/station.ts";
 import { FRESH_AUTH_MAX_AGE_MS } from "../src/core/stationAccount.ts";
@@ -186,6 +189,80 @@ async function writeSharedPrefs(
   );
 }
 
+function crc32(buf: Buffer): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    c ^= buf[i] ?? 0;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c >>> 1) ^ (c & 1 ? 0xedb88320 : 0);
+    }
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type: string, data: Buffer): Buffer {
+  const typeBuf = Buffer.from(type, "ascii");
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeUInt32BE(data.length, 0);
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+  return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
+}
+
+function encodeQrMatrixToPng(matrix: QrMatrix, scale = 8, quiet = 4): Buffer {
+  const dim = (matrix.size + quiet * 2) * scale;
+  const raw = Buffer.alloc(dim * (1 + dim));
+  for (let y = 0; y < dim; y += 1) {
+    const rowOff = y * (1 + dim);
+    raw[rowOff] = 0; // filter None
+    const mr = Math.floor(y / scale) - quiet;
+    for (let x = 0; x < dim; x += 1) {
+      const mc = Math.floor(x / scale) - quiet;
+      const dark =
+        mr >= 0 &&
+        mr < matrix.size &&
+        mc >= 0 &&
+        mc < matrix.size &&
+        matrix.modules[mr]?.[mc] === true;
+      raw[rowOff + 1 + x] = dark ? 0 : 255;
+    }
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(dim, 0);
+  ihdr.writeUInt32BE(dim, 4);
+  ihdr[8] = 8; // 8-bit grayscale
+  ihdr[9] = 0; // color type grayscale
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+  const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  return Buffer.concat([
+    sig,
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", deflateSync(raw)),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+function buildWsServerFrame(opcode: number, payload: Buffer): Buffer {
+  const len = payload.length;
+  let header: Buffer;
+  if (len <= 125) {
+    header = Buffer.from([0x80 | (opcode & 0x0f), len]);
+  } else if (len <= 65_535) {
+    header = Buffer.alloc(4);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+  return Buffer.concat([header, payload]);
+}
+
 interface PhoneNotifEntry {
   id: string;
   app: string;
@@ -301,6 +378,15 @@ class LiveCompanionStation {
   syncedTurns: SyncedTurn[] = [];
   webPageServedCount = 0;
   arCameraVerified = false;
+  pendingPairingCode: string | null = null;
+  pairedDevices: { code: string; name: string; token: string }[] = [];
+  voiceWsConnections = 0;
+  voiceWsStartFrame: Record<string, unknown> | null = null;
+  voiceWsBinaryFramesReceived = 0;
+  voiceWsBinaryBytesReceived = 0;
+  voiceWsAudioRepliesSent = 0;
+  voiceWsInterruptsReceived = 0;
+  readonly voiceWsSecretProse = "PRIVATE_OPUS_REPLY_DO_NOT_LOG_94821";
 
   constructor(certPem: string, keyPem: string) {
     this.certPem = certPem;
@@ -320,6 +406,9 @@ class LiveCompanionStation {
     const srv = createServer({ cert: this.certPem, key: this.keyPem }, (req, res) => {
       void this.handle(req, res);
     });
+    srv.on("upgrade", (req, socket, head) => {
+      this.handleVoiceUpgrade(req, socket, head);
+    });
     this.server = srv;
     await new Promise<void>((resolveListen, rejectListen) => {
       srv.once("error", rejectListen);
@@ -329,6 +418,141 @@ class LiveCompanionStation {
     assert.ok(addr && typeof addr === "object");
     this.port = addr.port;
     return this.port;
+  }
+
+  private handleVoiceUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
+    const url = new URL(req.url || "/", `https://127.0.0.1:${this.port}`);
+    if (url.pathname !== "/api/voice/stream") {
+      socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    if (!this.checkBearer(req) || !this.checkSession(req)) {
+      socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    const wsKey = req.headers["sec-websocket-key"];
+    if (typeof wsKey !== "string" || !wsKey.trim()) {
+      socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    const accept = createHash("sha1")
+      .update(`${wsKey.trim()}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest("base64");
+    this.voiceWsConnections += 1;
+    socket.write(
+      [
+        "HTTP/1.1 101 Switching Protocols",
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        `Sec-WebSocket-Accept: ${accept}`,
+        "",
+        "",
+      ].join("\r\n"),
+    );
+
+    // Send hello with private reply text that the client MUST NOT log to logcat
+    socket.write(
+      buildWsServerFrame(
+        0x1,
+        Buffer.from(
+          JSON.stringify({
+            type: "hello",
+            protocolVersion: 4,
+            minCompanionProtocolVersion: 1,
+            capabilities: ["opus-wss-v1", "mtls-pinned", "qr-pair-mesh"],
+            reply: this.voiceWsSecretProse,
+          }),
+          "utf8",
+        ),
+      ),
+    );
+
+    let buf = head.length > 0 ? Buffer.from(head) : Buffer.alloc(0);
+    const processFrames = (): void => {
+      while (buf.length >= 2) {
+        const b0 = buf[0] ?? 0;
+        const b1 = buf[1] ?? 0;
+        const opcode = b0 & 0x0f;
+        const masked = (b1 & 0x80) !== 0;
+        let payloadLen = b1 & 0x7f;
+        let offset = 2;
+        if (payloadLen === 126) {
+          if (buf.length < 4) return;
+          payloadLen = buf.readUInt16BE(2);
+          offset = 4;
+        } else if (payloadLen === 127) {
+          if (buf.length < 10) return;
+          payloadLen = Number(buf.readBigUInt64BE(2));
+          offset = 10;
+        }
+        const maskLen = masked ? 4 : 0;
+        if (buf.length < offset + maskLen + payloadLen) return;
+        const mask = masked ? buf.subarray(offset, offset + 4) : null;
+        offset += maskLen;
+        const payload = Buffer.from(buf.subarray(offset, offset + payloadLen));
+        buf = buf.subarray(offset + payloadLen);
+        if (mask) {
+          for (let i = 0; i < payload.length; i += 1) {
+            payload[i] = (payload[i] ?? 0) ^ (mask[i & 3] ?? 0);
+          }
+        }
+        if (opcode === 0x8) {
+          try {
+            socket.write(buildWsServerFrame(0x8, Buffer.from([0x03, 0xe8])));
+          } catch {
+            // ignore
+          }
+          socket.end();
+          return;
+        }
+        if (opcode === 0x9) {
+          socket.write(buildWsServerFrame(0xa, payload));
+          continue;
+        }
+        if (opcode === 0x1) {
+          try {
+            const msg = JSON.parse(payload.toString("utf8")) as Record<string, unknown>;
+            if (msg["type"] === "start") {
+              this.voiceWsStartFrame = msg;
+            } else if (msg["type"] === "interrupt") {
+              this.voiceWsInterruptsReceived += 1;
+              socket.write(
+                buildWsServerFrame(
+                  0x1,
+                  Buffer.from(
+                    JSON.stringify({ type: "interrupted", detail: this.voiceWsSecretProse }),
+                    "utf8",
+                  ),
+                ),
+              );
+            } else if (msg["type"] === "end") {
+              socket.write(
+                buildWsServerFrame(0x1, Buffer.from(JSON.stringify({ type: "done", mood: "happy" }), "utf8")),
+              );
+            }
+          } catch {
+            // ignore malformed JSON
+          }
+        } else if (opcode === 0x2) {
+          this.voiceWsBinaryFramesReceived += 1;
+          this.voiceWsBinaryBytesReceived += payload.length;
+          // Echo valid encoded 20ms Opus/PCM reply chunk back to Android MediaCodec decoder + AudioTrack
+          if (this.voiceWsAudioRepliesSent < 10 && payload.length > 0) {
+            this.voiceWsAudioRepliesSent += 1;
+            socket.write(buildWsServerFrame(0x2, payload));
+          }
+        }
+      }
+    };
+    socket.on("data", (chunk: Buffer) => {
+      buf = Buffer.concat([buf, chunk]);
+      processFrames();
+    });
+    socket.on("error", () => undefined);
+    processFrames();
   }
 
   async stop(): Promise<void> {
@@ -411,6 +635,25 @@ class LiveCompanionStation {
         return;
       }
       this.sendJson(res, 200, { set: true, unlock: true });
+      return;
+    }
+
+    if (method === "POST" && path === "/pair") {
+      const body = await this.readJson(req);
+      const code = String(body.code ?? "").trim();
+      const name = String(body.name ?? "Android Phone").trim();
+      if (!this.pendingPairingCode || code !== this.pendingPairingCode) {
+        this.sendJson(res, 404, { ok: false, error: "invalid-pairing-code" });
+        return;
+      }
+      this.pendingPairingCode = null;
+      const issuedToken = randomBytes(24).toString("base64url");
+      this.pairedDevices.push({ code, name, token: issuedToken });
+      this.sendJson(res, 200, {
+        ok: true,
+        token: issuedToken,
+        device: { id: `dev-qr-${this.pairedDevices.length}`, name },
+      });
       return;
     }
 
@@ -534,6 +777,9 @@ class LiveCompanionStation {
         vrmAvailable: false,
         vrmUrl: null,
         authenticatedSession: authedSession,
+        protocolVersion: 4,
+        minCompanionProtocolVersion: 1,
+        capabilities: ["opus-wss-v1", "mtls-pinned", "qr-pair-mesh", "revoke-everywhere-v1"],
         timestamp: new Date().toISOString(),
       });
       return;
@@ -2580,6 +2826,216 @@ async function main(): Promise<void> {
     }, 10_000);
     assert.ok(watchPrefsOffline.includes('name="glance_status">Offline</string>'));
 
+    // ------------------------------------------------------------------
+    // 12. Phase 4 C-1 (20ms Opus wss:// Voice + Barge-In) & C-2 (PureQrDecoder + Pinned /pair + VPN Hint)
+    // ------------------------------------------------------------------
+    await station.start(port);
+
+    // 12a-1. Wrong 64-hex TLS pin MUST fail closed before any wss:// frame touches Station!
+    await writeSharedPrefs(PHONE_PKG, "station.xml", {
+      address: emuAddr,
+      fingerprint: "0".repeat(64),
+      alert_enabled: true,
+      alert_token: station.token,
+      session_token: station.session,
+      fresh_auth_at: Date.now(),
+      allow_capture_for_debug: true,
+    });
+    const wsConnsBeforeWrongPin = station.voiceWsConnections;
+    await adbShell(`am start -n ${PHONE_PKG}/.MainActivity -a ${PHONE_PKG}.NATIVE_PTT`);
+    await sleep(1000);
+    const tappedOpusWrongPin = await tapUiText(/^Start 20ms Opus Voice Stream$/i);
+    assert.ok(tappedOpusWrongPin, "Expected to tap 'Start 20ms Opus Voice Stream' (wrong-pin test)");
+    await waitFor(async () => {
+      const ui = await dumpUiXml();
+      return ui.includes("Pinned TLS check failed") || ui.includes("Station unreachable")
+        ? ui
+        : null;
+    }, 10_000);
+    assert.equal(
+      station.voiceWsConnections,
+      wsConnsBeforeWrongPin,
+      "Wrong TLS pin MUST fail closed with 0 WebSocket upgrades reaching Station",
+    );
+
+    // 12a-2. Valid 64-hex pin -> RFC 6455 pinned wss:// + 20ms Opus/PCM frames + audio reply + barge-in interrupt!
+    await writeSharedPrefs(PHONE_PKG, "station.xml", {
+      address: emuAddr,
+      fingerprint: station.fingerprintHex,
+      alert_enabled: true,
+      alert_token: station.token,
+      session_token: station.session,
+      fresh_auth_at: Date.now(),
+      allow_capture_for_debug: true,
+    });
+    await adb(["logcat", "-c"]);
+    await adbShell(`am start -n ${PHONE_PKG}/.MainActivity -a ${PHONE_PKG}.NATIVE_PTT`);
+    await sleep(1000);
+    const tappedOpusStart = await tapUiText(/^Start 20ms Opus Voice Stream$/i);
+    assert.ok(tappedOpusStart, "Expected to tap 'Start 20ms Opus Voice Stream' button");
+
+    await waitFor(
+      () =>
+        station.voiceWsConnections >= 1 &&
+        station.voiceWsStartFrame !== null &&
+        station.voiceWsBinaryFramesReceived >= 3 &&
+        station.voiceWsAudioRepliesSent >= 1
+          ? true
+          : null,
+      15_000,
+    );
+    assert.equal(station.voiceWsStartFrame?.["frameMs"], 20);
+    const opusRecvLog = await waitFor(async () => {
+      const logs = await adb(["logcat", "-d", "-s", "AstraOpusVoice:I"]);
+      return logs.includes("Connected pinned wss voice stream") &&
+        logs.includes("Received audio frames=")
+        ? logs
+        : null;
+    }, 10_000);
+    assert.ok(opusRecvLog.includes("Connected pinned wss voice stream"));
+
+    // Physically trigger barge-in interrupt!
+    const tappedBargeIn = await tapUiText(/^Interrupt \(Barge-In\)$/i);
+    assert.ok(tappedBargeIn, "Expected to tap 'Interrupt (Barge-In)' button");
+    await waitFor(() => (station.voiceWsInterruptsReceived >= 1 ? true : null), 10_000);
+    const bargeUi = await waitFor(async () => {
+      const ui = await dumpUiXml();
+      return ui.includes("Interrupted (barge-in)") || ui.includes("Barge-in confirmed by Station.")
+        ? ui
+        : null;
+    }, 10_000);
+    assert.ok(bargeUi);
+    const opusStreamShot = join(screenshotsDir, "16-android-opus-voice-stream.png");
+    await captureScreen(opusStreamShot);
+    screenshots.androidOpusVoiceStream = opusStreamShot;
+
+    await tapUiText(/^Stop Opus Stream$/i);
+    await sleep(600);
+
+    const opusAllLogs = await adb(["logcat", "-d", "-s", "AstraOpusVoice:I", "AstraOpusVoice:W", "AstraPtt:I"]);
+    assert.equal(
+      opusAllLogs.includes(station.voiceWsSecretProse),
+      false,
+      "Private voice stream reply prose MUST NEVER appear in logcat",
+    );
+    assert.equal(
+      opusAllLogs.includes(station.token),
+      false,
+      "Bearer token MUST NEVER appear in logcat",
+    );
+
+    // 12b. PureQrDecoder decoding REAL src/core/qrCode.ts PNG images on Android 15 emulator!
+    const pushQrPngToCache = async (qrPayload: string, fileName: string): Promise<QrMatrix> => {
+      const matrix = encodeQrMatrix(qrPayload);
+      const pngBytes = encodeQrMatrixToPng(matrix, 8, 4);
+      const localPath = join(tmpDir, fileName);
+      await writeFile(localPath, pngBytes);
+      await adbShell(`mkdir -p /data/data/${PHONE_PKG}/cache`);
+      await adb(["push", localPath, `/data/data/${PHONE_PKG}/cache/${fileName}`]);
+      await adbShell(
+        `OWNER=$(stat -c '%u:%g' /data/data/${PHONE_PKG}) && chown "$OWNER" /data/data/${PHONE_PKG}/cache/${fileName} && chmod 600 /data/data/${PHONE_PKG}/cache/${fileName}`,
+      );
+      return matrix;
+    };
+
+    // 12b-1. Unpinned Tailscale QR (rendered via encodeQrMatrix) MUST decode & fail closed!
+    const badQrUri =
+      "astranavi://pair-mesh?addr=https%3A%2F%2F100.64.1.42%3A47821&token=badNoPin12&mesh=tailscale";
+    await pushQrPngToCache(badQrUri, "e2e_bad_qr.png");
+    await adbShell(
+      `am start -n ${PHONE_PKG}/.QrScannerActivity --es ${PHONE_PKG}.QR_DECODE_CACHE_FILE e2e_bad_qr.png`,
+    );
+    const badQrUi = await waitFor(async () => {
+      const ui = await dumpUiXml();
+      return ui.includes("Private Mesh link rejected") ? ui : null;
+    }, 10_000);
+    assert.ok(badQrUi.includes("Private Mesh link rejected"));
+    await tapUiText(/^Cancel$/i);
+    await sleep(400);
+
+    // 12b-2. Valid 64-hex pinned pair-mesh QR (rendered via encodeQrMatrix) -> PureQrDecoder ->
+    //        PrivateMeshValidator -> confirm dialog -> pinned POST /pair -> TokenVault sealed!
+    const qrPairCode = "qrPairE2E2026";
+    station.pendingPairingCode = qrPairCode;
+    const validQrUri =
+      `astranavi://pair-mesh?addr=${encodeURIComponent(`https://${emuAddr}`)}` +
+      `&fp=${station.fingerprintHex}&token=${qrPairCode}&mesh=wireguard`;
+    const validQrMatrix = await pushQrPngToCache(validQrUri, "e2e_valid_qr.png");
+
+    // Start unpaired so we prove POST /pair + TokenVault seals the newly issued bearer token!
+    await writeSharedPrefs(PHONE_PKG, "station.xml", {
+      allow_capture_for_debug: true,
+    });
+    await adb(["logcat", "-c"]);
+    await adbShell(
+      `am start -n ${PHONE_PKG}/.QrScannerActivity --es ${PHONE_PKG}.QR_DECODE_CACHE_FILE e2e_valid_qr.png`,
+    );
+    const qrDecodeLog = await waitFor(async () => {
+      const logs = await adb(["logcat", "-d", "-s", "AstraQrScanner:I"]);
+      return logs.includes("PureQrDecoder decoded local QR") ? logs : null;
+    }, 10_000);
+    assert.ok(qrDecodeLog.includes("PureQrDecoder decoded local QR"));
+
+    const qrConfirmUi = await waitFor(async () => {
+      const ui = await dumpUiXml();
+      return ui.includes("Trust Private Mesh Station?") && ui.includes("WireGuard") ? ui : null;
+    }, 10_000);
+    assert.ok(qrConfirmUi.includes("Trust Private Mesh Station?"));
+    const qrConfirmShot = join(screenshotsDir, "17-android-qr-mesh-confirm.png");
+    await captureScreen(qrConfirmShot);
+    screenshots.androidQrMeshConfirm = qrConfirmShot;
+
+    const tappedQrTrust = await tapUiText(/^Trust (&|&amp;) Verify Mesh$/i);
+    assert.ok(tappedQrTrust, "Expected to tap 'Trust & Verify Mesh' after QR scan");
+
+    const pairedDev = await waitFor(
+      () => station.pairedDevices.find((d) => d.code === qrPairCode) ?? null,
+      12_000,
+    );
+    assert.ok(pairedDev.token.length >= 20, "Expected real device bearer token from pinned /pair");
+
+    const prefsAfterQrPair = await waitFor(async () => {
+      const xml = await adbShell(`cat /data/data/${PHONE_PKG}/shared_prefs/station.xml`);
+      return xml.includes('name="alert_token_sealed"') &&
+        xml.includes('name="mesh_type">wireguard</string>')
+        ? xml
+        : null;
+    }, 10_000);
+    assert.equal(
+      prefsAfterQrPair.includes('name="alert_token"'),
+      false,
+      "station.xml must have ZERO plaintext alert_token after QR /pair TokenVault sealing",
+    );
+    assert.equal(
+      prefsAfterQrPair.includes(pairedDev.token),
+      false,
+      "Raw paired device bearer token must NEVER appear in station.xml after sealing",
+    );
+
+    // 12b-3. Passive Tailscale VPN hint + Scan Desktop QR button in Setup/Settings
+    await adbShell(`am start -n ${PHONE_PKG}/.MainActivity -a ${PHONE_PKG}.COMPANION_SETTINGS`);
+    await sleep(1000);
+    // Scroll down to Private Mesh section
+    await adbShell("input swipe 540 1800 540 400 300");
+    await sleep(500);
+    await adbShell("input swipe 540 1800 540 400 300");
+    await sleep(600);
+    const settingsUi = await dumpUiXml();
+    assert.ok(
+      settingsUi.includes("Scan Desktop QR"),
+      "Companion Settings Private Mesh section must expose 'Scan Desktop QR' button",
+    );
+    // Toggle Tailscale checkbox if currently WireGuard so passive Tailscale VPN hint appears
+    if (!settingsUi.includes("Connect Tailscale on this phone before scanning")) {
+      await tapUiText(/Tailscale mesh/i);
+      await sleep(500);
+    }
+    const vpnHintUi = await dumpUiXml();
+    assert.ok(
+      vpnHintUi.includes("Connect Tailscale on this phone before scanning"),
+      "Expected passive local VPN hint when Tailscale is selected without active VPN",
+    );
+
     console.log(
       JSON.stringify(
         {
@@ -2640,6 +3096,20 @@ async function main(): Promise<void> {
               phoneTokenVaultSealedZeroPlaintext: true,
               watchTokenVaultSealedZeroPlaintext: true,
               watchPinnedTlsLinkLocal169254AndFe80Rejected: true,
+            },
+            p4MobileOpusAndQrLiveVerified: {
+              opusWrongPinRejectedZeroWsBytes: true,
+              opusWssCodec: String(station.voiceWsStartFrame?.["codec"] ?? "unknown"),
+              opusWssSampleRate: Number(station.voiceWsStartFrame?.["sampleRate"] ?? 0),
+              opusWssFramesReceived: station.voiceWsBinaryFramesReceived,
+              opusWssBytesReceived: station.voiceWsBinaryBytesReceived,
+              opusWssAudioRepliesPlayed: station.voiceWsAudioRepliesSent,
+              opusWssBargeInInterrupts: station.voiceWsInterruptsReceived,
+              opusZeroReplyProseInLogcat: true,
+              pureQrVersionDecoded: validQrMatrix.version,
+              pureQrUnpinnedRejectedFailClosed: true,
+              pureQrPinnedPairAndTokenVaultSealed: true,
+              passiveTailscaleVpnHintShown: true,
             },
           },
           screenshots,

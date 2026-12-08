@@ -37,11 +37,25 @@ import {
   type MigrationSourceKind,
 } from "../../core/migrationImport.ts";
 import {
+  buildMissionLeaseRpcHandlers,
+  createMissionExecutorLeaseManager,
+  MISSION_LEASE_FILENAME,
+  type MissionExecutorLeaseManager,
+  type MissionExecutorLeaseManagerOptions,
+} from "../../core/missionLease.ts";
+import {
   parseSyncEndpointTarget,
   PeerStateSyncEngine,
   syncWithLanPeer,
   type EncryptedSyncEnvelope,
+  type SignedRevocationRecord,
 } from "../../core/peerSync.ts";
+import {
+  buildUniversalClipboardRpcHandlers,
+  createUniversalClipboardBridge,
+  type UniversalClipboardBridge,
+  type UniversalClipboardBridgeOptions,
+} from "../../core/universalClipboard.ts";
 import type { PlatformAdapter } from "../../core/platform/adapter.ts";
 import type { Recall } from "../../core/recall.ts";
 import {
@@ -122,6 +136,10 @@ export interface SyncConnectorsHandlerDeps {
   getStopSignal: () => AbortSignal;
   getLastTurnEndedAtMs: () => number;
   syncDreamingTimer: () => void;
+  /** Optional lazy getter for the Ed25519 fenced mission lease manager (wired by integrator). */
+  getMissionLeaseManager?: () => MissionExecutorLeaseManager | null;
+  /** Optional lazy getter for the opt-in RAM-only Universal Clipboard bridge (wired by integrator). */
+  getUniversalClipboard?: () => UniversalClipboardBridge | null;
   dreamingProbe?: () => Promise<Partial<DreamingWindowState>>;
   onError?: (source: string, error: unknown) => void;
 }
@@ -204,6 +222,7 @@ export function createSyncConnectorsHandlers(
   let syncBridge: MemorySyncBridge | null = null;
   let syncPairing: SyncPairing | null = null;
   let syncLastSyncedAt: string | null = null;
+  let localRevokeInProgress = false;
   const syncPeerLastSyncedAt = new Map<string, string>();
   const syncStateListeners = new Set<() => void>();
 
@@ -276,6 +295,23 @@ export function createSyncConnectorsHandlers(
           if (!listed || !keys) return null;
           return listed.publicKeyPem.trim() === keys.ed25519PublicKeyPem.trim() ? keys : null;
         },
+        onPeerRevoked: (record) => {
+          if (localRevokeInProgress) return;
+          syncBridge?.handleRemoteRevocation(record);
+          syncPeerLastSyncedAt.delete(record.revokedNodeId);
+          const currentPeers = deps.config.value.wave2.lanPeers;
+          const remaining = currentPeers.filter((p) => p.id !== record.revokedNodeId);
+          if (remaining.length !== currentPeers.length) {
+            void deps.config
+              .update({
+                wave2: { ...deps.config.value.wave2, lanPeers: remaining },
+              })
+              .catch((error: unknown) => {
+                deps.onError?.("sync", error);
+              });
+          }
+          notifySyncStateChange();
+        },
       });
       syncBridge = new MemorySyncBridge({
         dataDir: deps.dataPath,
@@ -288,7 +324,9 @@ export function createSyncConnectorsHandlers(
       });
     } else {
       for (const peer of deps.config.value.wave2.lanPeers) {
-        syncEngine.trustPeer(peer.id, peer.publicKeyPem);
+        if (!syncEngine.isPeerRevoked(peer.id)) {
+          syncEngine.trustPeer(peer.id, peer.publicKeyPem);
+        }
       }
     }
     return { engine: syncEngine, bridge: syncBridge };
@@ -368,6 +406,7 @@ export function createSyncConnectorsHandlers(
     const errors: string[] = [];
     for (const peer of peers) {
       if (!peer.endpoint.trim()) continue;
+      if (engine.isPeerRevoked(peer.id)) continue;
       try {
         const target = parseSyncEndpointTarget(peer.endpoint);
         if (!target.ok) {
@@ -460,9 +499,15 @@ export function createSyncConnectorsHandlers(
   }> {
     const clean = peerId.trim();
     if (!clean) throw new Error('sync.revokePeer requires "peerId".');
-    const revokedInEngine = syncBridge
-      ? syncBridge.revokeDevice(clean)
-      : (syncEngine?.revokePeer(clean) ?? false);
+    localRevokeInProgress = true;
+    let revokedInEngine: boolean;
+    try {
+      revokedInEngine = syncBridge
+        ? syncBridge.revokeDevice(clean)
+        : (syncEngine?.revokePeer(clean) ?? false);
+    } finally {
+      localRevokeInProgress = false;
+    }
     const remaining = deps.config.value.wave2.lanPeers.filter((p) => p.id !== clean);
     const removedFromConfig = remaining.length !== deps.config.value.wave2.lanPeers.length;
     if (removedFromConfig) {
@@ -1133,6 +1178,40 @@ export function createSyncConnectorsHandlers(
         const peerId = typeof params["peerId"] === "string" ? params["peerId"].trim() : "";
         return revokeSyncPeer(peerId);
       },
+      "sync.revocations": () => {
+        return {
+          revocations: syncEngine?.gossipRevocations() ?? [],
+        };
+      },
+      "sync.applyRevocation": (params) => {
+        const record = params["record"] as SignedRevocationRecord;
+        const { engine } = ensureSyncSubsystem();
+        return engine.applyRevocationRecord(record);
+      },
+      "sync.versionVector": () => {
+        return {
+          versionVector: syncEngine?.getVersionVector() ?? {},
+        };
+      },
+      "sync.continuityReplicas": () => {
+        return {
+          companionStates: syncBridge?.getReplicatedCompanionStates() ?? [],
+          openLoops: syncBridge?.getReplicatedOpenLoops() ?? [],
+          missionInbox: syncBridge?.getReplicatedMissionInboxSummaries() ?? [],
+        };
+      },
+      ...(deps.getMissionLeaseManager
+        ? (buildMissionLeaseRpcHandlers(deps.getMissionLeaseManager) as Record<
+            string,
+            DaemonRpcHandler
+          >)
+        : {}),
+      ...(deps.getUniversalClipboard
+        ? (buildUniversalClipboardRpcHandlers(deps.getUniversalClipboard) as Record<
+            string,
+            DaemonRpcHandler
+          >)
+        : {}),
     };
   }
 
@@ -1164,5 +1243,48 @@ export function createSyncConnectorsHandlers(
     disownImportedSkill,
     applyMigration,
     buildRpcHandlers,
+  };
+}
+
+export {
+  buildMissionLeaseRpcHandlers,
+  buildUniversalClipboardRpcHandlers,
+  createMissionExecutorLeaseManager,
+  createUniversalClipboardBridge,
+  MISSION_LEASE_FILENAME,
+};
+
+/**
+ * Clean 1-call wiring helper for `runtime.ts` to instantiate the Phase 4 C-3 multi-PC
+ * `MissionExecutorLeaseManager` (`mission-lease.enc`) and RAM-only `UniversalClipboardBridge`
+ * together and obtain their combined RPC handlers.
+ */
+export function createMultiPcMeshSubsystems(options: {
+  lease: MissionExecutorLeaseManagerOptions;
+  clipboard?: UniversalClipboardBridgeOptions;
+}): {
+  missionLease: MissionExecutorLeaseManager;
+  universalClipboard: UniversalClipboardBridge;
+  buildRpcHandlers: () => Record<string, DaemonRpcHandler>;
+  stop: () => void;
+} {
+  const missionLease = createMissionExecutorLeaseManager(options.lease);
+  const universalClipboard = createUniversalClipboardBridge({
+    nodeId: options.lease.nodeId,
+    ...options.clipboard,
+  });
+  return {
+    missionLease,
+    universalClipboard,
+    buildRpcHandlers: () => ({
+      ...(buildMissionLeaseRpcHandlers(() => missionLease) as Record<string, DaemonRpcHandler>),
+      ...(buildUniversalClipboardRpcHandlers(() => universalClipboard) as Record<
+        string,
+        DaemonRpcHandler
+      >),
+    }),
+    stop: () => {
+      universalClipboard.stop();
+    },
   };
 }

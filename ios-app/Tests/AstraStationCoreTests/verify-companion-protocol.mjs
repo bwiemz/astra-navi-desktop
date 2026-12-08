@@ -229,7 +229,10 @@ async function runStaticChecks(outboxFixture, watchFixture) {
       "Sources/AstraStationCore/HybridRecoveryClient.swift",
       "Sources/AstraStationCore/BiometricStepUpPolicy.swift",
       "Sources/AstraStationCore/PrivateMeshValidator.swift",
+      "Sources/AstraStationCore/VoiceStreamClient.swift",
       "Sources/AstraStation/CameraBorrowBridge.swift",
+      "Sources/AstraStation/OpusAudioEngine.swift",
+      "Sources/AstraStation/QrMeshScannerView.swift",
       "Sources/AstraStation/StationWebView.swift",
       "Sources/AstraStation/AstraStationApp.swift",
       "Sources/AstraStation/BiometricStepUpManager.swift",
@@ -246,7 +249,30 @@ async function runStaticChecks(outboxFixture, watchFixture) {
         .filter((line) => !line.trimStart().startsWith("//"))
         .join("\n");
       assert.ok(!codeOnly.includes("URLSession.shared"), `${rel} must never use unpinned URLSession.shared`);
+      assert.ok(!codeOnly.includes("performDefaultHandling"), `${rel} must never call performDefaultHandling`);
     }
+
+    // Phase 4 C-1 & C-2 Swift voice stream, Opus engine, QR scanner & passive VPN hint invariants
+    const voiceClientSwift = await readFile(join(IOS_APP_DIR, "Sources/AstraStationCore/VoiceStreamClient.swift"), "utf8");
+    const opusEngineSwift = await readFile(join(IOS_APP_DIR, "Sources/AstraStation/OpusAudioEngine.swift"), "utf8");
+    const qrScannerSwift = await readFile(join(IOS_APP_DIR, "Sources/AstraStation/QrMeshScannerView.swift"), "utf8");
+    const meshViewSwift = await readFile(join(IOS_APP_DIR, "Sources/AstraStation/PrivateMeshSetupView.swift"), "utf8");
+    assert.ok(requestsSwift.includes(`"/api/voice/stream"`), "StationRequests.swift missing /api/voice/stream");
+    assert.ok(voiceClientSwift.includes("PinnedSessionDelegate(expectedPinHex:"), "VoiceStreamClient must use PinnedSessionDelegate(expectedPinHex:)");
+    assert.ok(voiceClientSwift.includes("webSocketTask(with: request)"), "VoiceStreamClient must use pinned webSocketTask");
+    assert.ok(voiceClientSwift.includes("maxFrameBytes = 65_536"), "VoiceStreamClient must enforce 64 KiB frame cap");
+    assert.ok(voiceClientSwift.includes("func sendInterrupt()"), "VoiceStreamClient must support barge-in sendInterrupt()");
+    assert.ok(voiceClientSwift.includes("supportsOpusWss"), "VoiceStreamClient must support capability negotiation");
+    assert.ok(opusEngineSwift.startsWith("#if os(iOS)"), "OpusAudioEngine.swift must start with #if os(iOS)");
+    assert.ok(opusEngineSwift.includes("setVoiceProcessingEnabled(true)"), "OpusAudioEngine must enable VoiceProcessingIO AEC");
+    assert.ok(opusEngineSwift.includes("kAudioFormatOpus"), "OpusAudioEngine must use kAudioFormatOpus");
+    assert.ok(opusEngineSwift.includes("func bargeInFlush()"), "OpusAudioEngine must expose bargeInFlush()");
+    assert.ok(qrScannerSwift.startsWith("#if os(iOS)"), "QrMeshScannerView.swift must start with #if os(iOS)");
+    assert.ok(qrScannerSwift.includes("#if targetEnvironment(simulator)"), "QrMeshScannerView must guard simulator builds");
+    assert.ok(qrScannerSwift.includes("AVCaptureMetadataOutput"), "QrMeshScannerView must use native AVCaptureMetadataOutput");
+    assert.ok(meshViewSwift.includes("NWPathMonitor"), "PrivateMeshSetupView must use passive NWPathMonitor VPN hint");
+    assert.ok(meshViewSwift.includes("Scan Desktop QR"), "PrivateMeshSetupView must expose Scan Desktop QR action");
+    assert.ok(meshViewSwift.includes("Connect Tailscale on this iPhone before scanning"), "PrivateMeshSetupView must display passive Tailscale VPN hint");
     const bioPolicyCode = bioPolicySwift
       .split("\n")
       .filter((line) => !line.trimStart().startsWith("//"))
