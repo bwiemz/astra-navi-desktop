@@ -1,6 +1,9 @@
 # Astra Navi IDE Bridge Protocol (v1)
 
-This document specifies the authenticated loopback protocol spoken between **Astra Navi Desktop** (`src/core/ideBridge.ts`) and IDE extensions (VS Code in `ide-bridge/vscode/`, as well as future JetBrains / Neovim / Zed plugins).
+This document specifies the authenticated loopback protocol spoken between **Astra Navi Desktop** (`src/core/ideBridge.ts`) and IDE extensions:
+- **VS Code / Remote-SSH / WSL**: `ide-bridge/vscode/`
+- **JetBrains (Rider, CLion, IntelliJ IDEA, PyCharm, WebStorm, GoLand, RustRover)**: `ide-bridge/jetbrains/`
+- **Neovim (Zero-Dependency LuaJIT `vim.uv`)**: `ide-bridge/neovim/`
 
 ## 1. Discovery & Authentication
 
@@ -180,9 +183,59 @@ All endpoints listen on `http://127.0.0.1:<port>` and require `Authorization: Be
 | `POST /v1/open-location` | `{ workspace?, file, line, column?, preserveFocus?, preview? }` | `{ ok, file?, line?, column?, source, clientId?, reason? }` |
 | `POST /v1/run-tests` | `{ workspace, target?, filter?, command?, timeoutMs? }` | `IdeTestRunResult` |
 
-### Implementing a JetBrains Plugin
-A JetBrains IntelliJ Platform plugin (Kotlin/Java) implements Section 1 & Section 2 only:
-1. Read `ide-bridge.json` (watch parent directory for restarts).
-2. Connect via OkHttp/Java `HttpClient` WebSocket to `ws://127.0.0.1:<port>/ws` with `Authorization: Bearer <token>`.
-3. Send `ide/hello` with `ide: "jetbrains"`, open project `basePath` list as `workspaces`, and `capabilities: ["diagnostics", "cursorContext", "runTests"]`.
-4. Answer `ide/getDiagnostics` via `DaemonCodeAnalyzerImpl.getFileLevelHighlights` / `MarkupModel`, `ide/getCursorContext` via `FileEditorManager` + PSI (`PsiElement` / `DocumentationProvider`), and `ide/runTests` via IntelliJ Run Configurations or direct workspace execution.
+## 4. Multi-IDE Implementations
+
+### 4.1 JetBrains Rider / CLion / IntelliJ / PyCharm / WebStorm (`ide-bridge/jetbrains/`)
+
+A single cross-IDE Kotlin/JVM IntelliJ Platform plugin targeting `2024.3+` (build `243+`) with **only** `<depends>com.intellij.modules.platform</depends>` and **ZERO C# ReSharper backend DLLs**:
+
+1. **Discovery (`DiscoveryWatcher.kt`)**: Watches `ide-bridge.json` via `java.nio.file.WatchService`, strictly rejects any non-`127.0.0.1` host or query string, and passes `Authorization: Bearer <token>` exclusively via HTTP header (never in URLs or logs).
+2. **Frontend Diagnostics (`DiagnosticsCollector.kt`)**: Reads `DocumentMarkupModel.forDocument(doc, project, false)` / `MarkupModelEx` via `HighlightInfo.fromRangeHighlighter(highlighter)`. In JetBrains Rider, ReSharper projects C++/UHT/Clang diagnostics onto the IntelliJ frontend `DocumentMarkupModel`, capturing live diagnostics with zero C# backend code. Debounced and capped at `<= 200` diagnostics/file (`<= 5,000` total).
+3. **Cursor & Containment (`CursorAndNavigation.kt`)**: Reads active editor file, 1-based line/col, selection, word, and PSI / `StructureView` symbol context. Executes `ide/openLocation` only after canonicalizing both project `basePath` and target with `Path.toRealPath()`, strictly rejecting `..`, NUL/control characters, symlink escapes, and non-regular files.
+4. **Transport (`IdeBridgeClient.kt` & `AstraIdeBridgeService.kt`)**: Uses JDK 17 `java.net.http.HttpClient` WebSocket with exponential reconnect backoff (`1 s` -> `30 s`), advertises `ide` / `clientName` (e.g. `"jetbrains-rider"`, `"jetbrains-clion"`, `"jetbrains-intellij"`), and delegates `ide/runTests` cleanly via `{ "delegateToDirect": true }`.
+
+### 4.2 Zero-Dependency Neovim LuaJIT Plugin (`ide-bridge/neovim/`)
+
+A 100% pure LuaJIT plugin with **zero external dependencies** (uses built-in `vim.uv` + LuaJIT `bit`, with an injectable transport/POSIX FFI fallback for direct standalone `luajit` testing):
+
+1. **RFC 6455 Client (`lua/astra_bridge/ws.lua`)**: Pure-Lua SHA-1 (RFC 3174), Base64, random 4-byte masking keys (`/dev/urandom` or `vim.uv.random`), fragmented text/ping/pong/close framing, strictly restricted to `127.0.0.1` loopback.
+2. **Canonical Containment (`lua/astra_bridge/workspace.lua`)**: Resolves workspace roots and target paths via `vim.uv.fs_realpath` (or POSIX `realpath(3)`), strictly rejecting `..`, NUL/control bytes, symlink escapes outside open workspaces, and non-regular files.
+3. **Protocol & Autocmds (`lua/astra_bridge/protocol.lua`, `init.lua`, `plugin/astra_bridge.lua`)**: Discovers `ide-bridge.json`, sends `ide/hello` (`ide: "neovim"`, `clientName: "neovim"`), maps `vim.diagnostic.get()` on `DiagnosticChanged`, publishes debounced cursor + cached `vim.lsp` `textDocument/documentSymbol` context on `CursorMoved` / `BufEnter`, handles `ide/openLocation` via `vim.cmd.edit` + `nvim_win_set_cursor`, and exposes `:AstraBridgeStatus`, `:AstraBridgeReconnect`, and `:AstraBridgeDisconnect`.
+
+---
+
+## 5. VS Code Remote-SSH / WSL (`remoteWorkspaceMap`)
+
+Both `ide-bridge/vscode` (`astraIdeBridge.remoteWorkspaceMap`) and `IdeBridgeServer` (`options.remoteWorkspaceMap`) support opt-in URI mapping for Remote-SSH and WSL workspaces:
+
+```json
+[
+  {
+    "remoteAuthority": "ssh-remote+devbox",
+    "remoteRoot": "/home/dev/project",
+    "localRoot": "/mnt/devbox/project"
+  },
+  {
+    "remoteAuthority": "wsl+Ubuntu",
+    "remoteRoot": "/home/dev/project",
+    "localRoot": "/mnt/wsl-share/project"
+  }
+]
+```
+
+### Security Rules (Fail-Closed)
+- Defaults to `[]` (fail-closed): when empty, ALL `vscode-remote://...` URIs are strictly rejected (`undefined`).
+- Only `ssh-remote+<host>` and `wsl+<distro>` authorities matching a configured entry are accepted (percent-decoded before comparison).
+- `remoteRoot` MUST be a non-root POSIX path (bare `/` is refused).
+- Any `..` traversal segment (raw or percent-decoded), NUL/control character, backslash, query/fragment, or symlink inside `localRoot` resolving outside `localRoot` is **strictly rejected**.
+- Mapped `localRoot` and resolved target paths are **strictly intersected with `allowedWorkspaces`** on `IdeBridgeServer`.
+
+---
+
+## 6. Async Long-Build Streaming to Phone & Watch (`AsyncLongBuildTracker`)
+
+Sync `ide/runTests` calls remain hard-capped at `<= 25,000 ms` inside `PluginSandbox`'s `30 s` ceiling. Long-running builds (`> 25 s`) for **Unreal (`UnrealBuildTool`)**, **CMake**, **CTest**, **Gradle**, and **Maven** run asynchronously outside the plugin sandbox via `AsyncLongBuildTracker` (`src/core/unrealBuildWatch.ts`):
+
+- **Tracked State**: `buildId`, `tool` (`unreal | cmake | ctest | gradle | maven`), `projectName`, `status` (`queued | building | failed | succeeded | cancelled`), `progressPct` (`0..100`), `elapsedMs`, `errorCount`, `warningCount`, and scrubbed `firstError` (`{ file, line, column?, code?, message }`).
+- **Live Line Streaming (`ingestOutputLine`)**: Parses UBT/UHT/MSVC/Clang/CMake/CTest/Gradle/Maven progress (`[12/40]`, `[42%]`, `> Task :app:compile`, etc.) and emits `LongBuildCompanionUpdate` snapshots via `onCompanionProgress` with concise Phone/Watch Mission Inbox cards (e.g., `"Unreal Build: 42% (2 errors — Player.cpp:118)"`) and automatic `jumpToError` metadata on red builds.
+- **Safety & Memory Bounds**: Strictly in-memory (`0` disk plaintext), hard-capped at `<= 8` tracked builds and `<= 100` diagnostics per build, all messages/codes scrubbed via `withoutSecrets`, and immediate `handsOff` cancellation via `cancelAll(reason)`.

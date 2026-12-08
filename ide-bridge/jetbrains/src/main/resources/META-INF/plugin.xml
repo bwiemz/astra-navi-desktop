@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<idea-plugin>
+    <id>app.astranavi.idebridge</id>
+    <name>Astra Navi IDE Bridge</name>
+    <vendor url="https://astranavi.app">Astra Navi</vendor>
+
+    <description><![CDATA[
+        Authenticated loopback (<code>127.0.0.1</code>) bridge connecting JetBrains IDEs
+        (Rider, CLion, IntelliJ IDEA, PyCharm, WebStorm, GoLand, RustRover) to Astra Navi Desktop.
+        <ul>
+            <li>Streams live frontend <code>DocumentMarkupModel</code> diagnostics (including Rider ReSharper C++/UHT/Clang diagnostics with zero C# backend DLL).</li>
+            <li>Publishes active editor cursor, selection, and PSI/StructureView symbol context.</li>
+            <li>Executes strictly workspace-contained <code>ide/openLocation</code> navigation using canonical <code>Path.toRealPath()</code> verification.</li>
+        </ul>
+    ]]></description>
+
+    <!-- Platform-only module dependency: compatible across all JetBrains IntelliJ Platform IDEs -->
+    <depends>com.intellij.modules.platform</depends>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <postStartupActivity implementation="app.astranavi.idebridge.AstraIdeBridgeStartupActivity"/>
+        <projectService serviceImplementation="app.astranavi.idebridge.AstraIdeBridgeService"/>
+        <notificationGroup id="Astra Navi IDE Bridge" displayType="BALLOON"/>
+    </extensions>
+
+    <actions>
+        <group id="AstraIdeBridge.ToolsMenu" text="Astra Navi IDE Bridge" popup="true">
+            <add-to-group group-id="ToolsMenu" anchor="last"/>
+            <action id="AstraIdeBridge.Status"
+                    class="app.astranavi.idebridge.AstraIdeBridgeStatusAction"
+                    text="Show Connection Status"
+                    description="Show Astra Navi IDE Bridge loopback connection status"/>
+            <action id="AstraIdeBridge.Reconnect"
+                    class="app.astranavi.idebridge.AstraIdeBridgeReconnectAction"
+                    text="Reconnect"
+                    description="Reload ide-bridge.json and reconnect to Astra Navi Desktop"/>
+        </group>
+    </actions>
+</idea-plugin>
