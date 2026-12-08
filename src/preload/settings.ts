@@ -91,6 +91,7 @@ import type {
   PrivateMeshEndpointInput,
   PrivateMeshPairingCreateRequest,
   PrivateMeshPairingCreateResult,
+  PrivateMeshRevokeEverywhereResult,
   PrivateMeshValidationResult,
 } from "../shared/tailscaleMesh.ts";
 import type {
@@ -618,6 +619,11 @@ const bridge: SettingsBridge = {
         "tailscale-mesh:create-pairing",
         input,
       ) as Promise<PrivateMeshPairingCreateResult>,
+    revokeEverywhere: (deviceId: string, opts?: { reason?: string }) =>
+      ipcRenderer.invoke("settings:device-revoke-everywhere", {
+        deviceId,
+        ...(opts?.reason ? { reason: opts.reason } : {}),
+      }) as Promise<PrivateMeshRevokeEverywhereResult>,
   },
   communityPublisherKeys: {
     listKeys: (options?: { activeOnly?: boolean }) =>

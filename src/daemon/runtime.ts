@@ -118,7 +118,7 @@ import {
 } from "../core/memoryDreamer.ts";
 import { ApprovalDesk, type ApprovalCard } from "../core/missionApproval.ts";
 import { getDefaultMissionInbox, MissionInboxStore, setDefaultMissionInbox, type MissionInboxSource } from "../core/missionInbox.ts";
-import { describeFrom, describeMission, failedStep, MissionBoard, pinnedMissionView, printedBy, stepKindOf, type AnsweredFrom, type DurableMission, type MissionRecoveryProposalInput, type MissionStep, type StepResult, type StepVerdict } from "../core/missionPlan.ts";
+import { describeFrom, describeMission, failedStep, MissionBoard, pinnedMissionView, printedBy, stepKindOf, type AnsweredFrom, type DurableMission, type MissionRecoveryProposalInput, type MissionStep, type PinnedMissionView, type StepResult, type StepVerdict } from "../core/missionPlan.ts";
 import { noteStepRan, runStep, stepFingerprint } from "../core/missionRules.ts";
 import { MissionControl } from "../core/missions.ts";
 import { consentRequiredMessage, createModelCallGate, OffMachineRefusedError, type ModelCallGate } from "../core/modelCallGate.ts";
@@ -185,7 +185,16 @@ import { CompanionSenses } from "../core/companionSenses.ts";
 import { MoodStateChannel } from "../core/moodStream.ts";
 import { ProactiveTuningEngine, type ProactiveEmission } from "../core/proactiveTuning.ts";
 import { SharedAttention } from "../core/sharedAttention.ts";
-import { createOutcomeHonestyHook, TurnHookPipeline } from "../core/turnHooks.ts";
+import {
+  attachCalmProactivityFabric,
+  type CalmProactivityFabricHandle,
+} from "../core/calmProactivityFabric.ts";
+import { SemanticCommandCache } from "../core/semanticCache.ts";
+import {
+  createOutcomeHonestyHook,
+  createSemanticCacheHook,
+  TurnHookPipeline,
+} from "../core/turnHooks.ts";
 import { type DiagnoseRedBuildContext, type UnrealBuildWatcher, type UnrealRedBuildDiagnosis } from "../core/unrealBuildWatch.ts";
 import { sealLegacyStationFiles, tidyDeviceName } from "../core/station.ts";
 import { findAlerts, readShipStatus } from "../core/status.ts";
@@ -348,6 +357,7 @@ export interface DaemonUiBridge {
   onFocusCompanyMode?: (active: boolean) => void;
   onStageYield2D?: (req: { yield: boolean }) => void;
   onStageSuspend?: (suspended: boolean) => void;
+  onMissionChanged?: (pinned: PinnedMissionView | null) => void;
   onRouteChanged?: () => void;
   supportsPermissionPrompts?: boolean;
   onReady?: () => Promise<void> | void;
@@ -609,6 +619,7 @@ export class AstraDaemon {
   private readonly turnHooks = new TurnHookPipeline();
   private sharedAttention: SharedAttention | null = null;
   private proactiveTuning: ProactiveTuningEngine | null = null;
+  private calmFabric: CalmProactivityFabricHandle | null = null;
   private readonly unrealBuildWatchers = new Map<string, UnrealBuildWatcher>();
   private searchBudget: SearchBudget | null = null;
   private fleet: Fleet | null = null;
@@ -813,6 +824,7 @@ export class AstraDaemon {
       getMemoryStore: () => this.memoryStore,
       getEncryptedStore: () => this.encryptedStore,
       getEpisodicGraph: () => this.episodicGraph,
+      getCompanionState: () => this.companionState,
       getBrain: () => this.brain,
       getEngine: () => this.engine,
       getRecall: () => this.recall,
@@ -1039,6 +1051,44 @@ export class AstraDaemon {
   }
   getAttentionArbiter(): AttentionArbiter | null {
     return this.attentionArbiter;
+  }
+  getCalmProactivityFabric(): CalmProactivityFabricHandle | null {
+    return this.calmFabric;
+  }
+  getMissionLeaseManager() {
+    return this.syncConnectors.getMissionLeaseManager();
+  }
+  getUniversalClipboard() {
+    return this.syncConnectors.getUniversalClipboard();
+  }
+  async revokeDeviceEverywhere(deviceId: string, opts?: { reason?: string }) {
+    const clean = deviceId.trim().slice(0, 120);
+    const station = this.reach?.station ?? null;
+    const stationResult = station
+      ? await station.revokeDeviceEverywhere(clean, opts)
+      : null;
+    let gossipQueued = false;
+    try {
+      if (this.syncConnectors.getSyncEngine() || this.config.value.wave2.lanPeers.length > 0) {
+        const { engine } = this.ensureSyncSubsystem();
+        if (clean && clean !== engine.nodeId) {
+          engine.issueRevocationRecord(clean, opts?.reason ?? "owner-revoke-everywhere");
+          gossipQueued = true;
+        }
+      }
+    } catch {
+      // Sync subsystem may not be unlocked/initialized; Station revocation still succeeded.
+    }
+    this.uiBridge.onPresenceChanged?.();
+    return {
+      ok: true,
+      deviceId: clean,
+      existed: stationResult?.existed ?? gossipQueued,
+      droppedSseStreams: stationResult?.droppedSseStreams ?? 0,
+      droppedVoiceStreams: stationResult?.droppedVoiceStreams ?? 0,
+      elapsedMs: stationResult?.elapsedMs ?? 0,
+      gossipQueued,
+    };
   }
   getOpenLoops(): OpenLoopTracker | null {
     return this.openLoops;
@@ -1515,6 +1565,7 @@ export class AstraDaemon {
   }
   async setHandsOff(off: boolean): Promise<void> {
     await this.config.update({ handsOff: off });
+    this.reach?.station?.setHandsOff(off);
     if (!off) return;
     this.brain?.interrupt();
     await this.research?.stopAll();
@@ -2642,6 +2693,10 @@ export class AstraDaemon {
     });
     this.embedder = embedder;
     this.recall = new Recall(memory, embedder, store);
+    const semanticCache = new SemanticCommandCache({ embedder });
+    this.turnHooks.register(
+      createSemanticCacheHook(semanticCache, () => !this.config.value.handsOff),
+    );
     this.memoryDreamer = new MemoryDreamer({
       memory,
       db: store,
@@ -2750,6 +2805,7 @@ export class AstraDaemon {
       adapter: this.platformAdapter ?? undefined,
       gpuBusy: () => (this.gameWatch?.current()?.game ?? null) !== null,
       visionSidecar: unifiedVisionDescriber,
+      resourceGovernor: this.resourceGovernor,
       visualGrounder: this.visualGrounder,
     });
 
@@ -2994,6 +3050,18 @@ export class AstraDaemon {
     if (!this.proactiveTuning.isLocked()) {
       await this.proactiveTuning.load();
     }
+    if (this.initiative) {
+      this.calmFabric?.dispose();
+      this.calmFabric = attachCalmProactivityFabric({
+        initiative: this.initiative,
+        attentionArbiter: this.attentionArbiter,
+        osEventBus: this.osEventBus,
+        proactiveTuning: this.proactiveTuning,
+        agendaWatch: this.agendaWatch,
+        routines: this.routines,
+        userAddress: () => this.config.value.character.userAddress,
+      });
+    }
 
     this.fastVoiceTimers = new FastVoiceTimerManager({
       file: voiceTimersFile(this.dataPath),
@@ -3024,6 +3092,20 @@ export class AstraDaemon {
       handsScript: join(this.bundledRoot, "hands", "hands.py"),
       adapter: this.platformAdapter ?? undefined,
       antiCheatGuard: this.antiCheatGuard ?? undefined,
+      resourceGovernor: this.resourceGovernor,
+      isGameActive: () => (this.gameWatch?.current()?.game ?? null) !== null,
+      onDeviceRevoked: (event) => {
+        try {
+          if (this.syncConnectors.getSyncEngine() || this.config.value.wave2.lanPeers.length > 0) {
+            const { engine } = this.ensureSyncSubsystem();
+            if (event.deviceId && event.deviceId !== engine.nodeId) {
+              engine.issueRevocationRecord(event.deviceId, event.reason);
+            }
+          }
+        } catch {
+          // Best-effort peer revocation gossip when sync is initialized.
+        }
+      },
       ownApps: [this.appName, "astra-navi-desktop", "ai-chan-desktop"],
       stationDir: stationDir(this.dataPath),
       encryptedStore,
@@ -3693,6 +3775,9 @@ export class AstraDaemon {
       this.guidedCoach = new GuidedCoach({
         spatialBinder: this.spatialBinder,
         antiCheatGuard: this.antiCheatGuard,
+        exclusionPolicy: () => this.memoryStore?.getExclusionPolicy() ?? null,
+        platformAdapter: this.platformAdapter ?? undefined,
+        semanticResolver: new SemanticResolver(),
         isHandsOff: () => this.config.value.handsOff,
         onHighlight: (payload) => {
           this.uiBridge.onCoachStep?.(payload);
@@ -3828,7 +3913,6 @@ export class AstraDaemon {
     if (!this.options.agendaConfig?.startManually) {
       this.agendaWatch?.startAfter(8000);
     }
-    addTimer(() => void this.recall?.warm().catch(() => undefined), 3000);
     addTimer(() => void this.morningBriefing().catch(() => undefined), 8000);
     addTimer(() => void this.board?.load().catch(() => undefined), 5000);
     this.osEventBus?.start();
@@ -3995,6 +4079,12 @@ export class AstraDaemon {
           ? this.options.agendaConfig.minutes()
           : this.config.value.agenda.headsUpMinutes,
       userAddress: () => this.config.value.character.userAddress,
+      memory: this.memoryStore,
+      openLoops: {
+        listActive: () => this.openLoops?.listActive() ?? [],
+      },
+      exclusionPolicy: this.memoryStore?.getExclusionPolicy() ?? null,
+      leavesMachine: () => this.getEffectiveInferenceLocality().leavesMachine,
       raise: (event) => void this.initiative?.raise(event),
     });
 
@@ -4045,6 +4135,7 @@ export class AstraDaemon {
           : mission.state === "stopped"
             ? "was stopped"
             : "failed";
+      this.calmFabric?.buildWatcher.observeMission(mission);
       this.initiative?.raise({
         kind: "mission",
         requested: true,
@@ -4165,6 +4256,7 @@ export class AstraDaemon {
       gpuBusy: gpuUtilization,
       onChanged: (pinned) => {
         this.reach?.updatePinnedMission(pinned);
+        this.uiBridge.onMissionChanged?.(pinned);
         this.ipcServer?.broadcastEvent("mission:changed", { pinned });
         this.ipcServer?.broadcastEvent("presence:changed", {});
         if (pinned) {
@@ -4790,6 +4882,7 @@ export class AstraDaemon {
       "handsOff.set": async (params) => {
         const off = params["off"] === true;
         await this.config.update({ handsOff: off });
+        this.reach?.station?.setHandsOff(off);
         this.ipcServer?.getBinaryAudioPlane()?.setHandsOff(off);
         await this.tacticalOfficer?.syncGates().catch(() => undefined);
         if (off) {
@@ -4926,6 +5019,8 @@ export class AstraDaemon {
     this.episodicOsBusUnsub?.();
     this.episodicOsBusUnsub = null;
     this.lastFocusCompanyActive = false;
+    this.calmFabric?.dispose();
+    this.calmFabric = null;
     this.attentionArbiter?.dispose();
     this.attentionArbiter = null;
     this.callHushingMonitor?.dispose();

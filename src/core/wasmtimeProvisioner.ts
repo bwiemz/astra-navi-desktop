@@ -65,6 +65,14 @@ export interface ArchiveEntryPathCheck {
   reason?: string;
 }
 
+function trimTrailingChar(raw: string, char: string): string {
+  let end = raw.length;
+  while (end > 0 && raw[end - 1] === char) {
+    end -= 1;
+  }
+  return end === raw.length ? raw : raw.slice(0, end);
+}
+
 /**
  * Strictly validates an archive entry path against ZipSlip / path traversal, absolute
  * paths, Windows drive-letter injection, NUL/control characters, and empty segments.
@@ -85,7 +93,7 @@ export function validateArchiveEntryPath(rawPath: string): ArchiveEntryPathCheck
   if (/^[A-Za-z]:/.test(rawPath)) {
     return { ok: false, reason: `Refused Windows drive-letter archive entry path "${withoutSecrets(rawPath)}".` };
   }
-  const normalized = rawPath.replace(/\\/g, "/").replace(/\/+$/, "");
+  const normalized = trimTrailingChar(rawPath.replace(/\\/g, "/"), "/");
   if (!normalized) {
     return { ok: false, reason: "Archive entry path normalizes to empty." };
   }
@@ -253,7 +261,7 @@ export function extractWasmtimeFromZip(
       }
     } else {
       // Still check directory entries for ZipSlip traversal.
-      const trimmedDir = rawName.replace(/\/+$/, "");
+      const trimmedDir = trimTrailingChar(rawName, "/");
       if (trimmedDir.length > 0) {
         const dirCheck = validateArchiveEntryPath(trimmedDir);
         if (!dirCheck.ok) {
@@ -381,7 +389,7 @@ export function extractWasmtimeFromTar(
       if (size > 4096) {
         return { ok: false, code: "ARCHIVE_MALFORMED", reason: "TAR GNU longname exceeds 4096 bytes." };
       }
-      pendingLongName = tarBytes.subarray(dataStart, dataEnd).toString("utf8").replace(/\0+$/, "");
+      pendingLongName = trimTrailingChar(tarBytes.subarray(dataStart, dataEnd).toString("utf8"), "\0");
       continue;
     }
     // Skip PAX extended metadata blocks safely.
@@ -401,7 +409,7 @@ export function extractWasmtimeFromTar(
     }
 
     const isDir = typeFlag === "5" || fullRawName.endsWith("/");
-    const trimmedName = fullRawName.replace(/^\.\//, "").replace(/\/+$/, "");
+    const trimmedName = trimTrailingChar(fullRawName.replace(/^\.\//, ""), "/");
     if (trimmedName.length > 0) {
       const pathCheck = validateArchiveEntryPath(trimmedName);
       if (!pathCheck.ok || !pathCheck.normalized) {
@@ -522,7 +530,7 @@ async function extractWasmtimeFromTarXzViaSystemTar(
       const rawName = parts.slice(5).join(" ").replace(/^\.\//, "");
       if (!rawName) continue;
       const isDir = trimmed.startsWith("d") || rawName.endsWith("/");
-      const check = validateArchiveEntryPath(rawName.replace(/\/+$/, ""));
+      const check = validateArchiveEntryPath(trimTrailingChar(rawName, "/"));
       if (!check.ok || !check.normalized) {
         return {
           ok: false,

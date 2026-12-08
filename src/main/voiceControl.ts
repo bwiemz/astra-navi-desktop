@@ -59,7 +59,7 @@ import {
 import { FullVoice } from "../core/voice/fullVoice.ts";
 import {
   Listener,
-  MoonshineV2StreamingGate,
+  type MoonshineV2StreamingGate,
   SmartTurnV3EndpointDetector,
   type ListenerUtteranceAudioStats,
 } from "../core/voice/listener.ts";
@@ -1546,19 +1546,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       new SmartTurnV3EndpointDetector({
         resourceGovernor: resolveResourceGovernor,
       });
-    activeStreamingAsrGate =
-      deps.streamingAsrGate ??
-      (recogniseLang === null
-        ? new MoonshineV2StreamingGate({
-            tier: "small",
-            hopMs: 160,
-            windowMs: 4_000,
-            autoFlushOnSilence: false,
-            resourceGovernor: resolveResourceGovernor,
-            decodeWindow: (windowAudio) =>
-              listener ? listener.transcribeWindowIfLoaded(windowAudio) : Promise.resolve(""),
-          })
-        : null);
+    // Streaming ASR gate is opt-in (provided via `deps.streamingAsrGate` when Moonshine v2
+    // streaming is enabled) so default batch Moonshine Base runs once per committed utterance
+    // instead of re-decoding the full window every 160 ms.
+    activeStreamingAsrGate = deps.streamingAsrGate ?? null;
     listener = new Listener({
       cacheDir,
       mayDownload: mayDownloadHelper,

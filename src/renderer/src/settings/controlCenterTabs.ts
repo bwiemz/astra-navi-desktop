@@ -683,10 +683,16 @@ export function wireControlCenterTabs(options?: {
       closeQuickJump();
     }
   };
-  document.addEventListener("keydown", onDocumentKeydown);
-  activeQuickJumpKeydownCleanup = () => {
-    document.removeEventListener("keydown", onDocumentKeydown);
-  };
+  if (typeof document.addEventListener === "function") {
+    document.addEventListener("keydown", onDocumentKeydown);
+    activeQuickJumpKeydownCleanup = () => {
+      if (typeof document.removeEventListener === "function") {
+        document.removeEventListener("keydown", onDocumentKeydown);
+      }
+    };
+  } else {
+    activeQuickJumpKeydownCleanup = null;
+  }
 
   // Wire Control Center quick-jump actions (ensuring every button in settings.html is active).
   const jumpBindings: readonly [string, string][] = [

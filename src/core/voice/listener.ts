@@ -4,7 +4,7 @@ import {
   type HouseholdIsolationManager,
   type HouseholdProfile,
 } from "../household.ts";
-import { MIB, type ResourceGovernor } from "../resourceGovernor.ts";
+import { MIB, type OnnxPoolRegistration, type ResourceGovernor } from "../resourceGovernor.ts";
 import {
   computeRms,
   type BargeInController,
@@ -276,14 +276,15 @@ export class MoonshineV2StreamingGate {
     return gov?.onnxPool ?? null;
   }
 
-  private ensurePoolRegistered(): void {
+  private async ensurePoolRegistered(): Promise<void> {
     if (this.poolRegistered) return;
     const pool = this.resolveOnnxPool();
     if (!pool) return;
     this.poolRegistered = true;
-    pool.register({
+    const reg: OnnxPoolRegistration = {
       id: "voice:stt:moonshine-v2",
       label: `Moonshine v2 Streaming ASR (${this.modelId})`,
+      owner: "listener",
       executionProvider: "cpu",
       estimatedRamBytes: 120 * MIB,
       estimatedVramBytes: 0,
@@ -293,7 +294,13 @@ export class MoonshineV2StreamingGate {
         this.reset();
         await this.onDisposeSession?.();
       },
+    };
+    await pool.prepareAllocation({
+      id: reg.id,
+      label: reg.label,
+      estimatedRamBytes: reg.estimatedRamBytes,
     });
+    pool.register(reg);
   }
 
   private appendToRing(samples: Float32Array): void {
@@ -343,10 +350,9 @@ export class MoonshineV2StreamingGate {
   }
 
   private async runBoundedDecode(isFinal: boolean): Promise<string> {
-    this.ensurePoolRegistered();
+    await this.ensurePoolRegistered();
     const pool = this.resolveOnnxPool();
-    const leased = pool?.acquire("voice:stt:moonshine-v2") === true;
-    try {
+    const decodeCore = async (): Promise<string> => {
       this.decodeCalls += 1;
       let rawText: string;
       if (this.decodeStep) {
@@ -376,12 +382,10 @@ export class MoonshineV2StreamingGate {
         rawText = "";
       }
       this.stepIndex += 1;
-      pool?.touch("voice:stt:moonshine-v2");
       if (!rawText) return this.anchoredPrefix;
       return this.anchoredPrefix ? mergeOverlappingTranscript(this.anchoredPrefix, rawText) : rawText;
-    } finally {
-      if (leased) pool?.release("voice:stt:moonshine-v2");
-    }
+    };
+    return pool ? pool.withLease("voice:stt:moonshine-v2", decodeCore) : decodeCore();
   }
 
   async pushFrame(
@@ -414,7 +418,7 @@ export class MoonshineV2StreamingGate {
       }
     }
 
-    if (this.samplesSinceDecode < this.hopSamples) return null;
+    if (!voiced || this.samplesSinceDecode < this.hopSamples) return null;
 
     const hypothesis = await this.runBoundedDecode(false);
     this.samplesSinceDecode = 0;
@@ -465,7 +469,9 @@ export class MoonshineV2StreamingGate {
     }
     const durationMs = Math.round((this.totalSamples / this.sampleRate) * 1000);
     const prevCommitted = this.committedPrefix;
-    const finalText = await this.runBoundedDecode(true);
+    const prevHypothesis = this.lastHypothesis;
+    const decodedFinal = await this.runBoundedDecode(true);
+    const finalText = decodedFinal || prevHypothesis;
     this.reset();
 
     if (!finalText) return null;
@@ -687,7 +693,11 @@ function scoreProsodyAndLexicalCompleteness(input: SmartTurnEndpointInput): {
             // Clear question rise without hesitation filler -> complete question!
             score += 0.18;
             cues.push("rising-question-cadence");
-          } else if (Math.abs(pitchRatio - 1) <= 0.035 && energyDropRatio >= 0.88) {
+          } else if (
+            (partial.length > 0 || input.speechMs >= 500) &&
+            Math.abs(pitchRatio - 1) <= 0.035 &&
+            energyDropRatio >= 0.88
+          ) {
             // Flat sustained mid-pitch vowel prolongation ("ummm...", "and...") -> hesitation!
             score -= 0.24;
             cues.push("flat-sustained-prolongation");
@@ -759,27 +769,37 @@ export class SmartTurnV3EndpointDetector {
   private async getOnnxSession(): Promise<SmartTurnOnnxSession | null> {
     if (!this.optInOnnx || !this.loadOnnxSession) return null;
     if (!this.sessionPromise) {
-      const pending = this.loadOnnxSession()
-        .then((session) => {
-          if (session) {
-            this.sessionLoaded = true;
-            this.resolveOnnxPool()?.register({
-              id: "voice:endpoint:smart-turn-v3",
-              label: "Pipecat Smart Turn v3 Endpointing (ONNX int8)",
-              executionProvider: "cpu",
-              estimatedRamBytes: 24 * MIB,
-              estimatedVramBytes: 0,
-              priority: 15,
-              dispose: () => this.disposeOnnxSession(),
-            });
-          }
-          return session;
-        })
-        .catch(() => {
-          this.sessionPromise = null;
-          this.sessionLoaded = false;
-          return null;
-        });
+      const load = this.loadOnnxSession;
+      const pending = (async (): Promise<SmartTurnOnnxSession | null> => {
+        const pool = this.resolveOnnxPool();
+        const reg: OnnxPoolRegistration = {
+          id: "voice:endpoint:smart-turn-v3",
+          label: "Pipecat Smart Turn v3 Endpointing (ONNX int8)",
+          owner: "listener",
+          executionProvider: "cpu",
+          estimatedRamBytes: 24 * MIB,
+          estimatedVramBytes: 0,
+          priority: 15,
+          dispose: () => this.disposeOnnxSession(),
+        };
+        if (pool) {
+          await pool.prepareAllocation({
+            id: reg.id,
+            label: reg.label,
+            estimatedRamBytes: reg.estimatedRamBytes,
+          });
+        }
+        const session = await load();
+        if (session) {
+          this.sessionLoaded = true;
+          this.resolveOnnxPool()?.register(reg);
+        }
+        return session;
+      })().catch(() => {
+        this.sessionPromise = null;
+        this.sessionLoaded = false;
+        return null;
+      });
       this.sessionPromise = pending;
     }
     return this.sessionPromise;
@@ -837,21 +857,19 @@ export class SmartTurnV3EndpointDetector {
     const onnx = await this.getOnnxSession();
     if (onnx) {
       const pool = this.resolveOnnxPool();
-      const leased = pool?.acquire("voice:endpoint:smart-turn-v3") === true;
       try {
-        const rawProb = await onnx.score(boundedAudio);
+        const rawProb = pool
+          ? await pool.withLease("voice:endpoint:smart-turn-v3", () => onnx.score(boundedAudio))
+          : await onnx.score(boundedAudio);
         probability = Number(
           Math.max(0, Math.min(1, Number.isFinite(rawProb) ? rawProb : 0.5)).toFixed(3),
         );
         source = "onnx-int8";
         reason = "smart-turn-v3-int8";
-        pool?.touch("voice:endpoint:smart-turn-v3");
       } catch {
         const fallback = scoreProsodyAndLexicalCompleteness({ ...input, audio16k: boundedAudio });
         probability = fallback.probability;
         reason = `onnx-fallback:${fallback.reason}`;
-      } finally {
-        if (leased) pool?.release("voice:endpoint:smart-turn-v3");
       }
     } else {
       const fallback = scoreProsodyAndLexicalCompleteness({ ...input, audio16k: boundedAudio });
@@ -1054,19 +1072,18 @@ export class Listener {
     if (!this.loadedModels || audio16k.length === 0) return "";
     const pool = this.resolveOnnxPool();
     const sttId = this.sttPoolSessionId();
-    const leased = pool?.acquire(sttId) === true;
-    try {
-      const { transcribe } = this.loadedModels;
-      const { language } = this.options;
+    const { transcribe } = this.loadedModels;
+    const { language } = this.options;
+    const run = async (): Promise<string> => {
       const result = await (language === null
         ? transcribe(audio16k)
         : transcribe(audio16k, { language, task: "transcribe" }));
-      pool?.touch(sttId);
       return (Array.isArray(result) ? (result[0]?.text ?? "") : result.text).trim();
+    };
+    try {
+      return pool ? await pool.withLease(sttId, run) : await run();
     } catch {
       return "";
-    } finally {
-      if (leased) pool?.release(sttId);
     }
   }
 
@@ -1166,6 +1183,23 @@ export class Listener {
         },
       };
       this.models = loadFromVerifiedHub(env, options, async () => {
+        const pool = this.resolveOnnxPool();
+        const sttId = this.sttPoolSessionId();
+        const sttRamBytes = (stt.includes("moonshine") ? 140 : 340) * MIB;
+        if (pool) {
+          await pool.prepareAllocation({
+            id: "voice:vad",
+            label: "Silero VAD (ONNX)",
+            estimatedRamBytes: 18 * MIB,
+          });
+          await pool.prepareAllocation({
+            id: sttId,
+            label: stt.includes("moonshine")
+              ? "Moonshine Base STT (ONNX q8)"
+              : "Whisper Small STT (ONNX)",
+            estimatedRamBytes: sttRamBytes,
+          });
+        }
         const vad = (await AutoModel.from_pretrained(VAD_MODEL, {
           // The detector is a plain ONNX graph with no model class of its own.
           config: { model_type: "custom" } as never,
@@ -1179,9 +1213,7 @@ export class Listener {
         })) as unknown as Transcriber;
         const loaded = { vad, transcribe };
         this.loadedModels = loaded;
-        const pool = this.resolveOnnxPool();
         if (pool) {
-          const sttId = this.sttPoolSessionId();
           const disposeLoaded = async (): Promise<void> => {
             if (this.loadedModels !== loaded) return;
             this.models = null;
@@ -1191,26 +1223,30 @@ export class Listener {
             await loaded.vad.dispose?.();
             await loaded.transcribe.dispose?.();
           };
-          pool.register({
+          const vadReg: OnnxPoolRegistration = {
             id: "voice:vad",
             label: "Silero VAD (ONNX)",
+            owner: "listener",
             executionProvider: "cpu",
             estimatedRamBytes: 18 * MIB,
             estimatedVramBytes: 0,
             priority: 20,
             dispose: disposeLoaded,
-          });
-          pool.register({
+          };
+          const sttReg: OnnxPoolRegistration = {
             id: sttId,
             label: stt.includes("moonshine")
               ? "Moonshine Base STT (ONNX q8)"
               : "Whisper Small STT (ONNX)",
+            owner: "listener",
             executionProvider: "cpu",
-            estimatedRamBytes: (stt.includes("moonshine") ? 140 : 340) * MIB,
+            estimatedRamBytes: sttRamBytes,
             estimatedVramBytes: 0,
             priority: 12,
             dispose: disposeLoaded,
-          });
+          };
+          pool.register(vadReg);
+          pool.register(sttReg);
         }
         return loaded;
       });
@@ -1239,18 +1275,15 @@ export class Listener {
           frame = this.options.aec.process(frame, ref);
         }
       }
-      const vadLeased = pool?.acquire("voice:vad") === true;
-      let result: { output: Tensor; stateN: Tensor };
-      try {
-        result = await vad({
+      const runVad = () =>
+        vad({
           input: new Tensor("float32", frame, [1, FRAME]),
           sr: this.sampleRateTensor,
           state: this.vadState,
         });
-        pool?.touch("voice:vad");
-      } finally {
-        if (vadLeased) pool?.release("voice:vad");
-      }
+      const result: { output: Tensor; stateN: Tensor } = pool
+        ? await pool.withLease("voice:vad", runVad)
+        : await runVad();
       if (epoch !== this.epoch) return;
       this.vadState = result.stateN;
       await this.onFrame(frame, Number(result.output.data[0]), epoch);
@@ -1410,18 +1443,12 @@ export class Listener {
           const { language } = this.options;
           const pool = this.resolveOnnxPool();
           const sttId = this.sttPoolSessionId();
-          const sttLeased = pool?.acquire(sttId) === true;
-          try {
-            // Naming the language stops the recogniser guessing, which it does badly on short phrases.
-            const result = await (language === null
-              ? transcribe(audio)
-              : transcribe(audio, { language, task: "transcribe" }));
-            pool?.touch(sttId);
-            sttMs = Date.now() - sttStart;
-            text = (Array.isArray(result) ? (result[0]?.text ?? "") : result.text).trim();
-          } finally {
-            if (sttLeased) pool?.release(sttId);
-          }
+          const runStt = () =>
+            language === null ? transcribe(audio) : transcribe(audio, { language, task: "transcribe" });
+          // Naming the language stops the recogniser guessing, which it does badly on short phrases.
+          const result = pool ? await pool.withLease(sttId, runStt) : await runStt();
+          sttMs = Date.now() - sttStart;
+          text = (Array.isArray(result) ? (result[0]?.text ?? "") : result.text).trim();
         }
       }
     } finally {

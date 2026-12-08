@@ -278,7 +278,26 @@ const HIGHLIGHT_PHRASE_RE =
 
 const PULSE_SMUGGLE_RE = /\[context-pulse[^\]]*\]|<\/?untrusted_context[^>]*>/i;
 
+const BARE_GREETING_OR_ACK_RE =
+  /^(?:hi|hello|hey|yo|sup|howdy|good\s+(?:morning|afternoon|evening|night)|morning|evening|thanks|thank\s+you|thx|ok|okay|sure|yep|yeah|yes|no|nope|got\s+it|sounds\s+good)(?:\s+(?:there|astra|buddy|friend|again))?[.!?,\s]*$/i;
+
+function trimTrailingPunctuation(raw: string): string {
+  let end = raw.length;
+  while (end > 0) {
+    const ch = raw[end - 1];
+    if (ch === "." || ch === "," || ch === "!" || ch === "?" || ch === ";" || ch === ":") {
+      end -= 1;
+    } else {
+      break;
+    }
+  }
+  return end === raw.length ? raw : raw.slice(0, end);
+}
+
 function extractConciseTopicOrHighlight(rawOwnerText: string, maxChars: number): string | null {
+  if (BARE_GREETING_OR_ACK_RE.test(rawOwnerText.trim())) {
+    return null;
+  }
   const firstSentence =
     rawOwnerText
       .split(/(?<=[.!?。！？])\s*|\n+/)
@@ -286,14 +305,13 @@ function extractConciseTopicOrHighlight(rawOwnerText: string, maxChars: number):
       .find((part) => part.length > 0) ?? rawOwnerText.trim();
   const phraseMatch = HIGHLIGHT_PHRASE_RE.exec(firstSentence);
   const candidate = phraseMatch?.[1]
-    ? phraseMatch[1].replace(/[.,!?;:]+$/, "").trim()
-    : firstSentence
-        .replace(
+    ? trimTrailingPunctuation(phraseMatch[1]).trim()
+    : trimTrailingPunctuation(
+        firstSentence.replace(
           /^(?:hey\s+astra[,!\s]*|astra[,!\s]*|i(?:'m|\s+am|\s+just|'ve)?\s+|we(?:'re|\s+just|'ve)?\s+|just\s+)/i,
           "",
-        )
-        .replace(/[.,!?;:]+$/, "")
-        .trim();
+        ),
+      ).trim();
   const clean = sanitizeNonDirectiveSlot(candidate, maxChars);
   return clean.length >= 3 ? clean : null;
 }

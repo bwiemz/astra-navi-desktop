@@ -1,6 +1,7 @@
 import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import type { Brain } from "../../core/brain.ts";
+import type { CompanionStateStore } from "../../core/companionState.ts";
 import type { Config, ConfigStore } from "../../core/config.ts";
 import { probeDreamingWindow } from "../../core/dreamingProbe.ts";
 import type { EncryptedStore } from "../../core/encryptedStore.ts";
@@ -122,6 +123,7 @@ export interface SyncConnectorsHandlerDeps {
   getMemoryStore: () => MemoryStore | null;
   getEncryptedStore: () => EncryptedStore | null;
   getEpisodicGraph: () => EpisodicGraph | null;
+  getCompanionState?: () => CompanionStateStore | null;
   getBrain: () => Brain | null;
   getEngine: () => LocalEngine | null;
   getRecall: () => Recall | null;
@@ -147,6 +149,8 @@ export interface SyncConnectorsHandlerDeps {
 export interface SyncConnectorsController {
   getSyncEngine(): PeerStateSyncEngine | null;
   getSyncBridge(): MemorySyncBridge | null;
+  getMissionLeaseManager(): MissionExecutorLeaseManager | null;
+  getUniversalClipboard(): UniversalClipboardBridge | null;
   ensureSyncSubsystem(): { engine: PeerStateSyncEngine; bridge: MemorySyncBridge };
   onSyncStateChange(listener: () => void): () => void;
   notifySyncStateChange(): void;
@@ -220,7 +224,13 @@ export function createSyncConnectorsHandlers(
 ): SyncConnectorsController {
   let syncEngine: PeerStateSyncEngine | null = null;
   let syncBridge: MemorySyncBridge | null = null;
+  let syncIdentityKeys: {
+    nodeId: string;
+    ed25519PrivateKeyPem: string;
+    ed25519PublicKeyPem: string;
+  } | null = null;
   let syncPairing: SyncPairing | null = null;
+  let multiPcMesh: ReturnType<typeof createMultiPcMeshSubsystems> | null = null;
   let syncLastSyncedAt: string | null = null;
   let localRevokeInProgress = false;
   const syncPeerLastSyncedAt = new Map<string, string>();
@@ -269,6 +279,11 @@ export function createSyncConnectorsHandlers(
         enc,
       );
       const { nodeId } = identity;
+      syncIdentityKeys = {
+        nodeId: identity.nodeId,
+        ed25519PrivateKeyPem: identity.ed25519PrivateKeyPem,
+        ed25519PublicKeyPem: identity.ed25519PublicKeyPem,
+      };
       const aliases = identity.nodeIdAliases ?? {};
       const lanPeers = deps.config.value.wave2.lanPeers;
       if (lanPeers.some((p) => aliases[p.id])) {
@@ -330,6 +345,61 @@ export function createSyncConnectorsHandlers(
       }
     }
     return { engine: syncEngine, bridge: syncBridge };
+  }
+
+  function ensureMultiPcMesh(): ReturnType<typeof createMultiPcMeshSubsystems> | null {
+    if (multiPcMesh) return multiPcMesh;
+    try {
+      ensureSyncSubsystem();
+      if (!syncIdentityKeys) return null;
+      const enc = deps.getEncryptedStore() ?? deps.getStore()?.getEncryptedStore() ?? null;
+      multiPcMesh = createMultiPcMeshSubsystems({
+        lease: {
+          nodeId: syncIdentityKeys.nodeId,
+          privateKeyPem: syncIdentityKeys.ed25519PrivateKeyPem,
+          publicKeyPem: syncIdentityKeys.ed25519PublicKeyPem,
+          encryptedStore: enc,
+          peerPublicKeys: (peerId) =>
+            deps.config.value.wave2.lanPeers.find((p) => p.id === peerId)?.publicKeyPem ?? null,
+        },
+      });
+      return multiPcMesh;
+    } catch {
+      return null;
+    }
+  }
+
+  function resolveMissionLeaseManager(): MissionExecutorLeaseManager | null {
+    return deps.getMissionLeaseManager?.() ?? ensureMultiPcMesh()?.missionLease ?? null;
+  }
+
+  function resolveUniversalClipboard(): UniversalClipboardBridge | null {
+    return deps.getUniversalClipboard?.() ?? ensureMultiPcMesh()?.universalClipboard ?? null;
+  }
+
+  function syncCompanionStateWithBridge(bridge: MemorySyncBridge): void {
+    const companionState = deps.getCompanionState?.();
+    if (!companionState) return;
+    const exclusionPolicy = deps.getMemoryStore()?.getExclusionPolicy() ?? null;
+    const payload = companionState.toSyncablePayload({ exclusionPolicy });
+    bridge.publishCompanionState({
+      mood: payload.mood,
+      energy: payload.energy,
+      trustTier: payload.trustTier,
+      recentTopic: payload.recentTopic,
+      updatedAt: payload.updatedAt,
+    });
+  }
+
+  async function mergeCompanionStateReplicasFromBridge(bridge: MemorySyncBridge): Promise<void> {
+    const companionState = deps.getCompanionState?.();
+    if (!companionState) return;
+    const exclusionPolicy = deps.getMemoryStore()?.getExclusionPolicy() ?? null;
+    for (const replica of bridge.getReplicatedCompanionStates()) {
+      await companionState
+        .mergeFromPeer(replica, { exclusionPolicy, peerNodeId: replica.originNodeId })
+        .catch(() => undefined);
+    }
   }
 
   function cancelSyncPairingIfActive(): boolean {
@@ -400,6 +470,7 @@ export function createSyncConnectorsHandlers(
       return { syncedPeers: 0, appliedFromPeers: 0, errors: [] };
     }
     const { engine, bridge } = ensureSyncSubsystem();
+    syncCompanionStateWithBridge(bridge);
     await bridge.pushLocalChanges();
     let syncedPeers = 0;
     let appliedFromPeers = 0;
@@ -434,6 +505,7 @@ export function createSyncConnectorsHandlers(
       }
     }
     const memory = await bridge.applyRemoteChanges();
+    await mergeCompanionStateReplicasFromBridge(bridge);
     return { syncedPeers, appliedFromPeers, errors, memory };
   }
 
@@ -526,6 +598,9 @@ export function createSyncConnectorsHandlers(
   }
 
   function resetSyncHandles(): void {
+    multiPcMesh?.stop();
+    multiPcMesh = null;
+    syncIdentityKeys = null;
     syncBridge = null;
     syncEngine = null;
     syncPairing = null;
@@ -1200,24 +1275,22 @@ export function createSyncConnectorsHandlers(
           missionInbox: syncBridge?.getReplicatedMissionInboxSummaries() ?? [],
         };
       },
-      ...(deps.getMissionLeaseManager
-        ? (buildMissionLeaseRpcHandlers(deps.getMissionLeaseManager) as Record<
-            string,
-            DaemonRpcHandler
-          >)
-        : {}),
-      ...(deps.getUniversalClipboard
-        ? (buildUniversalClipboardRpcHandlers(deps.getUniversalClipboard) as Record<
-            string,
-            DaemonRpcHandler
-          >)
-        : {}),
+      ...(buildMissionLeaseRpcHandlers(() => resolveMissionLeaseManager()) as Record<
+        string,
+        DaemonRpcHandler
+      >),
+      ...(buildUniversalClipboardRpcHandlers(() => resolveUniversalClipboard()) as Record<
+        string,
+        DaemonRpcHandler
+      >),
     };
   }
 
   return {
     getSyncEngine: () => syncEngine,
     getSyncBridge: () => syncBridge,
+    getMissionLeaseManager: () => resolveMissionLeaseManager(),
+    getUniversalClipboard: () => resolveUniversalClipboard(),
     ensureSyncSubsystem,
     onSyncStateChange,
     notifySyncStateChange,

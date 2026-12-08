@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
-import {
-  defineChatSessionFunction,
-  type ChatHistoryItem,
-  type ChatModelResponse,
-  type ChatSessionModelFunctions,
+import type {
+  ChatHistoryItem,
+  ChatModelResponse,
+  ChatSessionModelFunctions,
 } from "node-llama-cpp";
 import type { BrainEvent, InferenceLocalityView, PermissionDecision } from "../shared/ipc.ts";
+import { buildSnapshotCapturedEvent } from "../shared/snapshotUndoEvents.ts";
+import { defineChatSessionFunction } from "./toolFunction.ts";
 import {
   createBridgeOfficerTools,
   createTools,
@@ -29,6 +30,14 @@ import { CLOCK_MARK, ClockTeller, daysAboard } from "./clock.ts";
 import { compact, EARLIER_MARK, historyText, trimOldResults } from "./compaction.ts";
 import { RAPPORT_MARK, type CompanionStateStore } from "./companionState.ts";
 import { CONTEXT_PULSE_MARK, type SemanticContextPulse } from "./contextPulse.ts";
+import {
+  applyDeterministicOwnerTurnCues,
+  canClearContextPulseTaintForNextTurn,
+  evaluateContextPulseTurnPolicy,
+  extractDeterministicOwnerTurnCues,
+  hasContextPulseInHistory,
+  stripContextPulseFromHistory,
+} from "./contextPulseTaint.ts";
 import type { ConfigStore } from "./config.ts";
 import { computeCostUsd, disclosedKindsForTool, type CostAuditLog } from "./costAudit.ts";
 import {
@@ -796,12 +805,21 @@ export class Brain {
   private turnReadLocalOnly = false;
   private sessionReadLocalOnly = false;
   /**
+   * True once this session has read untrusted/connector/local-only tool data (connectors,
+   * imported skills, `LOCAL_ONLY_RESULT_TOOLS`, `context-pulse`, `open-loops`) — distinct from
+   * clean owner-authored `[rapport]` / `[tone]`, which lock cloud egress without tainting
+   * subsequent explicit `remember` notes as `imported`/`untrusted`.
+   */
+  private sessionReadUntrustedLocalOnly = false;
+  /**
    * Owner-pinned mTLS LAN/Tailscale PC<->Phone handoff & thread-mirror block latch.
    * Latched ONLY by `readOutsideText`, `visualTaint`, `audioTaint`, `contextPulseTaint`,
    * `ExclusionPolicy` hits, `LOCAL_ONLY_RESULT_TOOLS`, and local-file secret reads —
    * NOT by clean untainted `CompanionState` `[rapport]` or vocal `[tone]`.
    */
   private lanOwnerHandoffBlocked = false;
+  private nonPulseOutsideText = false;
+  private nonPulseLanHandoffBlocked = false;
   private audioTaint = false;
   private contextPulseTaint = false;
   private exclusionPolicyHit = false;
@@ -1153,7 +1171,11 @@ export class Brain {
   ): void {
     const trimmed = text.trim();
     if (trimmed.length === 0 || this.disposed) return;
-    if (options.outsideText) this.readOutsideText = true;
+    if (options.outsideText) {
+      this.readOutsideText = true;
+      this.nonPulseOutsideText = true;
+      this.nonPulseLanHandoffBlocked = true;
+    }
     if (options.seenOnScreen) this.latchScreenSeen(options.seenOnScreen);
     this.enqueue({
       text: trimmed,
@@ -1172,6 +1194,8 @@ export class Brain {
     const latch = {
       noteOutsideText: () => {
         this.readOutsideText = true;
+        this.nonPulseOutsideText = true;
+        this.nonPulseLanHandoffBlocked = true;
       },
       noteVisualTaint: (target: VisualCaptureTarget) => {
         this.visualTaint = { source: target.app ?? target.source };
@@ -1185,16 +1209,22 @@ export class Brain {
   /** Latches untrusted outside-text taint from a dropped file inspection (`O-7`). */
   noteDroppedOutsideText(): void {
     this.readOutsideText = true;
+    this.nonPulseOutsideText = true;
+    this.nonPulseLanHandoffBlocked = true;
   }
 
   /** Latches untrusted outside-text taint from an external browser DOM or background browser read (`O-1b`/`O-6`). */
   noteBrowserOutsideText(): void {
     this.readOutsideText = true;
+    this.nonPulseOutsideText = true;
+    this.nonPulseLanHandoffBlocked = true;
   }
 
   /** Latches visual + outside-text taint from a dropped image / OCR inspection (`O-7`). */
   noteDroppedVisualTaint(target: VisualCaptureTarget): void {
     this.readOutsideText = true;
+    this.nonPulseOutsideText = true;
+    this.nonPulseLanHandoffBlocked = true;
     this.visualTaint = { source: target.app ?? target.source };
   }
 
@@ -1474,6 +1504,8 @@ export class Brain {
 
     // STEP 2: Only after excision & persistence succeeded, clear context taint latches.
     this.readOutsideText = false;
+    this.nonPulseOutsideText = false;
+    this.contextPulseTaint = false;
     this.visualTaint = null;
 
     return {
@@ -1519,10 +1551,13 @@ export class Brain {
     this.revokeAllSessionGrants();
     this.deps.desktop?.sight?.resetVisualTaint?.();
     this.readOutsideText = false;
+    this.nonPulseOutsideText = false;
     this.visualTaint = null;
     this.turnReadLocalOnly = false;
     this.sessionReadLocalOnly = false;
+    this.sessionReadUntrustedLocalOnly = false;
     this.lanOwnerHandoffBlocked = false;
+    this.nonPulseLanHandoffBlocked = false;
     this.audioTaint = false;
     this.contextPulseTaint = false;
     this.exclusionPolicyHit = false;
@@ -1984,6 +2019,8 @@ export class Brain {
       if (message.seenOnScreen) this.latchScreenSeen(message.seenOnScreen);
       if (message.outsideText && this.quarantinedReader) {
         this.readOutsideText = true;
+        this.nonPulseOutsideText = true;
+        this.nonPulseLanHandoffBlocked = true;
         // Runs before this turn's off-machine consent is asked for, so it must never leave
         // the machine: what it reads (a notification, a job's output) is local-only.
         const q = await this.quarantinedReader.summarizeUntrusted({
@@ -2034,6 +2071,7 @@ export class Brain {
       if (activeExclusion && findExclusionPolicyViolation(privacyBuckets, activeExclusion)) {
         this.exclusionPolicyHit = true;
         this.lanOwnerHandoffBlocked = true;
+        this.nonPulseLanHandoffBlocked = true;
       }
       deps.engine.setActiveTask?.(turnTaskId, {
         paths: [...turnPaths],
@@ -2046,12 +2084,52 @@ export class Brain {
 
       const visualTaintedNow =
         this.visualTaint !== null || deps.desktop?.sight?.isVisuallyTainted?.() === true;
+      const resolvedPulse =
+        typeof deps.contextPulse === "function" ? deps.contextPulse() : deps.contextPulse;
+      const preliminaryLocality =
+        deps.engine.effectiveLocality?.(turnTaskId) ?? deps.engine.inferenceLocality?.();
+      const pendingContextPulseAside =
+        !message.event &&
+        !preliminaryLocality?.leavesMachine &&
+        !deps.config.value.handsOff &&
+        resolvedPulse?.isEnabled()
+          ? resolvedPulse.formatTurnAside({
+              handsOff: deps.config.value.handsOff,
+              leavesMachine: preliminaryLocality?.leavesMachine === true,
+            })
+          : null;
+      if (this.contextPulseTaint && !message.event) {
+        const pulseClear = canClearContextPulseTaintForNextTurn({
+          history: deps.engine.getHistory(),
+          nextTurnHasPulse: Boolean(pendingContextPulseAside),
+          nextTurnReadOutsideText: Boolean(message.outsideText),
+          nextTurnVisualTaint: visualTaintedNow,
+          nextTurnAudioTaint: this.audioTaint,
+          nextTurnOfferedMcp: false,
+          priorExchangeNonPulseTaint: this.nonPulseOutsideText,
+        });
+        if (pulseClear.canClear) {
+          this.contextPulseTaint = false;
+          this.readOutsideText = false;
+          taintBeforeTurn.outsideText = false;
+          if (!this.nonPulseLanHandoffBlocked) {
+            this.lanOwnerHandoffBlocked = false;
+          }
+        }
+      }
+      const preTurnPulsePolicy = evaluateContextPulseTurnPolicy({
+        contextPulseTaint: this.contextPulseTaint || Boolean(pendingContextPulseAside),
+        nonPulseOutsideText: this.nonPulseOutsideText,
+        visualTaint: visualTaintedNow,
+        audioTaint: this.audioTaint,
+      });
       const antiCheatLockedNow =
         deps.desktop?.antiCheatGuard?.isVirtualHidLocked?.() === true ||
         deps.hands?.antiCheatGuard?.isVirtualHidLocked?.() === true;
       const cacheBypassActive =
         message.event ||
         this.readOutsideText ||
+        preTurnPulsePolicy.cacheBypassActive ||
         visualTaintedNow ||
         this.turnAway ||
         turnDryRun ||
@@ -2649,15 +2727,29 @@ export class Brain {
       if (notes?.usedLocalOpenLoops) {
         turnDataKinds.add("local-only");
         this.sessionReadLocalOnly = true;
+        this.sessionReadUntrustedLocalOnly = true;
         this.lanOwnerHandoffBlocked = true;
+        this.nonPulseLanHandoffBlocked = true;
         this.sessionLocalOnlySources.add("open-loops");
         deps.engine.markSessionLocalOnly?.();
       }
       this.moodStream.hideToolMarkup = Object.keys(functions).length === 0;
+      const isQueuedBackgroundTask = turnTaskId.startsWith("queue:");
       // S-1: Inject `[rapport]` strictly in per-turn user aside on local routes only (KV-safe,
       // never mutating the cached system prompt, never leaving this computer to cloud models).
+      // When Cloud Cascade is enabled and the session has not yet read any local-only data,
+      // skip `[rapport]` so clean turns remain eligible for cascade escalation.
+      // Queued background task jobs (`queue:*`) are non-conversational and skip `[rapport]`.
+      const cascadeMayEscalate =
+        deps.engine.getModelRouter?.()?.getCascadeConfig?.()?.enabled === true &&
+        !this.sessionReadLocalOnly &&
+        deps.engine.isSessionLocalOnly?.() !== true;
       const rapportAside =
-        !message.event && !activeLocality?.leavesMachine && deps.companionState
+        !message.event &&
+        !isQueuedBackgroundTask &&
+        !activeLocality?.leavesMachine &&
+        !cascadeMayEscalate &&
+        deps.companionState
           ? deps.companionState.formatRapportAside({
               now: deps.lab?.now?.(),
               consumeJoke: !turnDryRun && !this.readOutsideText && !visualTaintedNow,
@@ -2687,26 +2779,26 @@ export class Brain {
       // (NEVER mutating KV-cached system prompt!). All desktop/IDE/browser pulse fields are
       // attacker-controlled untrusted data, so any emitted pulse unconditionally latches BOTH
       // `T-1` scoped taint (`readOutsideText`), `lanOwnerHandoffBlocked`, AND cloud-egress lock.
-      const resolvedPulse =
-        typeof deps.contextPulse === "function" ? deps.contextPulse() : deps.contextPulse;
-      const contextPulseAside =
-        !message.event &&
-        !activeLocality?.leavesMachine &&
-        !deps.config.value.handsOff &&
-        resolvedPulse?.isEnabled()
-          ? resolvedPulse.formatTurnAside({
-              handsOff: deps.config.value.handsOff,
-              leavesMachine: activeLocality?.leavesMachine === true,
-            })
-          : null;
+      const contextPulseAside = !activeLocality?.leavesMachine ? pendingContextPulseAside : null;
       if (contextPulseAside) {
-        this.readOutsideText = true;
+        const pulseTurnPolicy = evaluateContextPulseTurnPolicy({
+          contextPulseTaint: true,
+          nonPulseOutsideText: this.nonPulseOutsideText,
+          visualTaint: visualTaintedNow,
+          audioTaint: this.audioTaint,
+        });
+        if (pulseTurnPolicy.policyContext.readOutsideText) {
+          this.readOutsideText = true;
+        }
         this.contextPulseTaint = true;
-        this.lanOwnerHandoffBlocked = true;
+        if (pulseTurnPolicy.lanOwnerHandoffBlocked) {
+          this.lanOwnerHandoffBlocked = true;
+        }
         turnProvenance.add("outside_tainted");
         turnDataKinds.add("local-only");
         this.turnReadLocalOnly = true;
         this.sessionReadLocalOnly = true;
+        this.sessionReadUntrustedLocalOnly = true;
         this.sessionLocalOnlySources.add("context-pulse");
         deps.engine.markSessionLocalOnly?.();
         deps.engine.setActiveTask?.(turnTaskId, {
@@ -2876,18 +2968,22 @@ export class Brain {
       else signal.addEventListener("abort", () => promptController.abort(), { once: true });
       const promptBegan = Date.now();
       let receivedTextChunk = false;
+      let receivedResponseChunk = false;
       const rawPromptReturn: unknown = await session.prompt(prompt, {
         ...(bias
           ? {
               tokenBias: () => (thinking ? bias.off : bias.on),
-              onResponseChunk: (chunk) => {
-                thinking =
-                  chunk.type === "segment" &&
-                  chunk.segmentType === "thought" &&
-                  chunk.segmentEndTime === undefined;
-              },
             }
           : {}),
+        onResponseChunk: (chunk) => {
+          receivedResponseChunk = true;
+          if (bias) {
+            thinking =
+              chunk.type === "segment" &&
+              chunk.segmentType === "thought" &&
+              chunk.segmentEndTime === undefined;
+          }
+        },
         functions,
         maxParallelFunctionCalls: 1,
         signal: promptController.signal,
@@ -3070,6 +3166,7 @@ export class Brain {
         !message.emptyRetry &&
         !this.replyHasText &&
         !hasVisibleNonStreamReturn &&
+        (receivedTextChunk || receivedResponseChunk || this.toolsDone > 0) &&
         !this.turnRefused &&
         !followUps.some((followUp) => followUp.correction !== undefined) &&
         !this.backlog.some((waiting) => !waiting.event)
@@ -3193,36 +3290,102 @@ export class Brain {
           const turnOfferedMcp = this.offeredNow.some((name) => name.startsWith("mcp:"));
           const visualTaintAfter =
             this.visualTaint !== null || deps.desktop?.sight?.isVisuallyTainted?.() === true;
-          if (
-            deps.companionState &&
-            !message.event &&
-            !message.correction &&
-            !falseClaim &&
-            !this.readOutsideText &&
-            !turnOfferedMcp &&
-            !visualTaintAfter
-          ) {
-            await deps.companionState
-              .update({
-                incrementCleanTurn: true,
-                readOutsideText: false,
-                turnOfferedMcp: false,
-                visualTaint: false,
+          const postTurnHasPulse = Boolean(contextPulseAside) || this.contextPulseTaint;
+          const postTurnPulsePolicy = evaluateContextPulseTurnPolicy({
+            contextPulseTaint: postTurnHasPulse,
+            nonPulseOutsideText:
+              this.nonPulseOutsideText || (this.readOutsideText && !postTurnHasPulse),
+            visualTaint: visualTaintAfter,
+            audioTaint: this.audioTaint,
+            turnOfferedMcp,
+            replyText: this.replyText,
+          });
+          if (!message.event && !message.correction && !falseClaim && !isQueuedBackgroundTask) {
+            if (
+              deps.companionState &&
+              !postTurnPulsePolicy.llmCompanionWriteBlocked &&
+              !this.readOutsideText &&
+              !turnOfferedMcp &&
+              !visualTaintAfter
+            ) {
+              const skipTopicSynthesis =
+                this.turnReadLocalOnly ||
+                this.turnRefused ||
+                this.tracedCalls.some(
+                  (c) =>
+                    c.tool === TOOLS.activateSkill ||
+                    c.outcome === "declined" ||
+                    c.outcome === "refused",
+                );
+              if (skipTopicSynthesis) {
+                // Memory/connector lookup or declined/skill-activation turn: increment clean turn
+                // count without echoing the lookup/command verbatim into `recentTopic`.
+                await deps.companionState
+                  .update({
+                    incrementCleanTurn: true,
+                    readOutsideText: false,
+                    turnOfferedMcp: false,
+                    visualTaint: false,
+                    exclusionPolicy: activeExclusion,
+                    turnId: turnRecordId,
+                  })
+                  .catch(() => undefined);
+              } else {
+                await deps.companionState
+                  .applyCleanTurnSynthesis({
+                    ownerText: effectiveMessageText,
+                    replyText: this.replyText,
+                    ...(message.vocalTone ? { vocalTone: message.vocalTone } : {}),
+                    readOutsideText: false,
+                    turnOfferedMcp: false,
+                    visualTaint: false,
+                    audioTaint: this.audioTaint,
+                    contextPulseTaint: false,
+                    exclusionPolicy: activeExclusion,
+                    turnId: turnRecordId,
+                    ...(deps.lab?.now ? { now: deps.lab.now() } : {}),
+                  })
+                  .catch(() => undefined);
+              }
+              if (deps.openLoops) {
+                await deps.openLoops
+                  .processOwnerTurn(effectiveMessageText, {
+                    readOutsideText: false,
+                    turnOfferedMcp: false,
+                    visualTaint: false,
+                    exclusionPolicy: activeExclusion,
+                    turnId: turnRecordId,
+                  })
+                  .catch(() => undefined);
+              }
+            } else if (postTurnHasPulse && postTurnPulsePolicy.deterministicOwnerExtractionAllowed) {
+              const cues = extractDeterministicOwnerTurnCues(effectiveMessageText, {
                 exclusionPolicy: activeExclusion,
-                turnId: turnRecordId,
-              })
-              .catch(() => undefined);
-          }
-          if (deps.openLoops && !message.event && !message.correction && !falseClaim) {
-            await deps.openLoops
-              .processOwnerTurn(effectiveMessageText, {
-                readOutsideText: this.readOutsideText,
-                turnOfferedMcp,
+              });
+              await applyDeterministicOwnerTurnCues(cues, {
+                openLoops: deps.openLoops,
+                companionState: deps.companionState,
+                nonPulseOutsideText: this.nonPulseOutsideText,
                 visualTaint: visualTaintAfter,
+                audioTaint: this.audioTaint,
+                turnOfferedMcp,
                 exclusionPolicy: activeExclusion,
                 turnId: turnRecordId,
-              })
-              .catch(() => undefined);
+              }).catch(() => undefined);
+            } else if (deps.openLoops) {
+              await deps.openLoops
+                .processOwnerTurn(effectiveMessageText, {
+                  readOutsideText: this.readOutsideText,
+                  turnOfferedMcp,
+                  visualTaint: visualTaintAfter,
+                  exclusionPolicy: activeExclusion,
+                  turnId: turnRecordId,
+                })
+                .catch(() => undefined);
+            }
+          }
+          if (postTurnHasPulse || hasContextPulseInHistory(deps.engine.getHistory())) {
+            deps.engine.setHistory(stripContextPulseFromHistory(deps.engine.getHistory()));
           }
           if (
             deps.semanticCache &&
@@ -4167,15 +4330,19 @@ export class Brain {
             snapshotsAvailable: async () => {
               await this.snapshotUndo?.assertCanKeepCopies();
             },
-            snapshotBeforeChange: (req) => {
+            snapshotBeforeChange: async (req) => {
               const undoMgr = this.snapshotUndo;
-              if (!undoMgr) return Promise.resolve(null);
-              return undoMgr.capturePreChange({
+              if (!undoMgr) return null;
+              const rec = await undoMgr.capturePreChange({
                 tool: req.tool,
                 paths: req.paths,
                 reason: req.reason,
                 workspace: req.workspace ?? deps.environment.workspace,
               });
+              if (rec) {
+                deps.emit(buildSnapshotCapturedEvent(rec));
+              }
+              return rec;
             },
             snapshotAfterChange: (snapshotId) => {
               const undoMgr = this.snapshotUndo;
@@ -4194,7 +4361,9 @@ export class Brain {
       learnAddresses: (urls) => urls.forEach((url) => this.learnAddress(url)),
       noteOutsideText: () => {
         this.readOutsideText = true;
+        this.nonPulseOutsideText = true;
         this.lanOwnerHandoffBlocked = true;
+        this.nonPulseLanHandoffBlocked = true;
       },
       // Every tool that pictures the screen (looking, finding words to click, grounding a
       // click, a workflow step that does either) latches here, through `noteScreenSeen`.
@@ -4206,6 +4375,7 @@ export class Brain {
       noteLocalOnly: (sources) => {
         this.turnReadLocalOnly = true;
         this.sessionReadLocalOnly = true;
+        this.sessionReadUntrustedLocalOnly = true;
         this.lanOwnerHandoffBlocked = true;
         for (const source of sources ?? []) {
           this.sessionLocalOnlySources.add(source);
@@ -4213,7 +4383,12 @@ export class Brain {
         }
         deps.engine.markSessionLocalOnly?.();
       },
-      localOnlyRead: () => (this.sessionReadLocalOnly ? [...this.sessionLocalOnlySources] : null),
+      localOnlyRead: () =>
+        this.sessionReadUntrustedLocalOnly
+          ? [...this.sessionLocalOnlySources].filter(
+              (s) => s !== "companion-state" && s !== "vocal-tone",
+            )
+          : null,
       isOffMachineRoute: () => {
         const loc =
           deps.engine.effectiveLocality?.(this.activeTaskId) ?? deps.engine.inferenceLocality?.();
@@ -4231,8 +4406,11 @@ export class Brain {
         // from now on every turn of this conversation stays on this machine, whatever model
         // the task is bound to, a one-turn override or consent, until a new conversation.
         if (LOCAL_ONLY_RESULT_TOOLS.has(toolName)) {
+          this.turnReadLocalOnly = true;
           this.sessionReadLocalOnly = true;
+          this.sessionReadUntrustedLocalOnly = true;
           this.lanOwnerHandoffBlocked = true;
+          this.nonPulseLanHandoffBlocked = true;
           if (toolName === TOOLS.listenToPc) this.audioTaint = true;
           deps.engine.markSessionLocalOnly?.();
         }
@@ -4462,6 +4640,9 @@ export class Brain {
           lanOwnerHandoffBlocked !== undefined
             ? lanOwnerHandoffBlocked || historyReadLocalOnly
             : true;
+        if (lanBlocked) {
+          this.sessionReadUntrustedLocalOnly = true;
+        }
         if (lanBlocked) this.lanOwnerHandoffBlocked = true;
         this.deps.engine.markSessionLocalOnly?.({ cloudOnly: !lanBlocked });
       } else if (lanOwnerHandoffBlocked === true) {

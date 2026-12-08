@@ -259,6 +259,18 @@ export interface SettingsIpcDeps {
   syncPairJoinCancel?(ticket?: string): boolean;
   syncRunNow?(): Promise<SyncRunResultView>;
   syncUnpairPeer?(peerId: string): Promise<{ ok: boolean; peerId: string }>;
+  revokeDeviceEverywhere?(
+    deviceId: string,
+    opts?: { reason?: string },
+  ): Promise<{
+    ok: boolean;
+    deviceId: string;
+    existed?: boolean;
+    droppedSseStreams?: number;
+    droppedVoiceStreams?: number;
+    elapsedMs?: number;
+    gossipQueued?: boolean;
+  }>;
   listSkills?(): Promise<SkillIndexEntry[]>;
   previewMigration?(input: {
     from: MigrationSourceKind;
@@ -1734,7 +1746,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     });
     // The page is the app's own and goes nowhere else.
     attachNavigationGuards(window.webContents, { kind: "deny-all" });
-    void window.loadURL(`${deps.appOrigin}/settings.html`);
+    void window.loadURL(`${deps.appOrigin}/settings.html?tab=companion`);
   }
 
   /**
@@ -2337,6 +2349,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     registerConnectorsSyncIpc({
       config,
       assertSettingsWindow,
+      assertDataUnlocked,
       isDataLocked,
       settingsView,
       connectorsViewNow,
@@ -2359,6 +2372,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       syncPairJoinCancel: deps.syncPairJoinCancel,
       syncRunNow: deps.syncRunNow,
       syncUnpairPeer: deps.syncUnpairPeer,
+      revokeDeviceEverywhere: deps.revokeDeviceEverywhere,
     });
 
     registerTailscaleMeshIpc({

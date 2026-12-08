@@ -1299,6 +1299,7 @@ textarea:focus-visible {
 
 .cc-tablist {
   display: flex;
+  justify-content: safe center;
   gap: 8px;
   overflow-x: auto;
   padding-bottom: 2px;
@@ -1666,6 +1667,7 @@ body[data-searching="true"][data-advanced="false"] .cc-tab.advanced-only {
 
   .cc-tablist {
     flex-direction: column;
+    justify-content: flex-start;
     overflow-x: visible;
     padding-bottom: 0;
   }

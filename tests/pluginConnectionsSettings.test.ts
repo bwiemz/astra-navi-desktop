@@ -370,7 +370,7 @@ async function openSettings(options: { daemonReady?: boolean } = {}): Promise<Ri
 describe("Settings: plugin connections", () => {
   it("is a section of the Settings page and shows each plugin with what it asks for and what it can reach", async () => {
     expect(SETTINGS_HTML).toMatch(/<section id="sec-plugins" class="panel">/);
-    expect(SETTINGS_HTML).toMatch(/<a href="#sec-plugins">Plugins<\/a>/);
+    expect(SETTINGS_HTML).toMatch(/id="cc-tab-safety"/);
 
     const rig = await openSettings();
     expect(rig.calls).toEqual(["plugins:view"]);

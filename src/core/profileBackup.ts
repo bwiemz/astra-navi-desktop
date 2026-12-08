@@ -48,6 +48,7 @@ import { COMMUNITY_PUBLISHER_KEYS_FILE } from "./communityPublisherKeys.ts";
 import { COMPANION_STATE_SEALED_FILE } from "./companionState.ts";
 import { DAILY_RITUALS_SEALED_FILE } from "./dailyRituals.ts";
 import { OPEN_LOOPS_SEALED_FILE } from "./openLoops.ts";
+import { MISSION_LEASE_FILENAME } from "./missionLease.ts";
 import { PROACTIVE_RULES_SEALED_FILE } from "./proactiveTuning.ts";
 import { UPDATE_FLOOR_SEALED_FILE } from "./signedRuntimeManifest.ts";
 import { WASM_PLUGIN_KV_FILE_PATTERN } from "./wasmPluginKv.ts";
@@ -272,6 +273,7 @@ const KEPT_ACROSS_RESTORE: ReadonlySet<string> = new Set([
   "a2a-nonces.enc",
   "search-count.enc",
   "mission-inbox.enc",
+  MISSION_LEASE_FILENAME,
   "voice-timers.enc",
 ]);
 /**

@@ -751,6 +751,7 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
   ["reminders", "the user's reminders"],
   ["routines", "the routines she noticed"],
   ["missions", "her missions"],
+  ["mission-lease", "her fenced multi-PC mission executor leases and idempotent outbox ledger"],
   ["missions.json.bad", "an older version's missions file that did not read, kept sealed"],
   ["mission-inbox", "her unified Mission Inbox state"],
   ["voice-timers", "her active fast-voice countdown timers"],

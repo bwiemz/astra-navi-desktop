@@ -1111,7 +1111,9 @@ export class SyncPairing {
             publicKeyPem: pending.joiner.ed25519PublicKeyPem,
             pairedAt,
           });
-          engine.trustPeer(pending.joiner.nodeId, pending.joiner.ed25519PublicKeyPem);
+          engine.trustPeer(pending.joiner.nodeId, pending.joiner.ed25519PublicKeyPem, {
+            allowReTrustRevoked: true,
+          });
         } catch (error) {
           const undone = await this.undoHalfPairing(bridge, pending.joiner.nodeId, newPin, wasListed);
           this.notifyState();
@@ -1473,7 +1475,9 @@ export class SyncPairing {
       if (undone) throw new Error(`${messageOf(error)}${undone}`, { cause: error });
       throw error;
     }
-    engine.trustPeer(responder.nodeId, responder.ed25519PublicKeyPem);
+    engine.trustPeer(responder.nodeId, responder.ed25519PublicKeyPem, {
+      allowReTrustRevoked: true,
+    });
     this.notifyState();
     if (confirmUnanswered !== null) {
       throw new Error(

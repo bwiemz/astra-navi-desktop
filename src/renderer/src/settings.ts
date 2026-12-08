@@ -541,7 +541,12 @@ if (bridge.mcpDirectory) {
   mountMcpDirectoryPanelById(bridge.mcpDirectory, undefined, { autoLoad: false });
 }
 if (bridge.tailscaleMesh) {
-  mountTailscaleMeshWizardById(bridge.tailscaleMesh, undefined, { autoDiscover: false });
+  mountTailscaleMeshWizardById(bridge.tailscaleMesh, undefined, {
+    autoDiscover: false,
+    ...(bridge.tailscaleMesh.revokeEverywhere
+      ? { revokeEverywhere: bridge.tailscaleMesh.revokeEverywhere }
+      : {}),
+  });
 }
 wireOnboarding(show, save);
 wireDevices(show);

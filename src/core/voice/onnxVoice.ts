@@ -1,6 +1,4 @@
 import { resolve } from "node:path";
-import { env } from "@huggingface/transformers";
-import { KokoroTTS } from "kokoro-js";
 import {
   HELPER_MODELS,
   HelperModelNotDownloadedError,
@@ -12,7 +10,7 @@ import {
 import { loadFromVerifiedHub } from "../verifiedHub.ts";
 import type { ExpressiveCueFrame } from "../../shared/visemes.ts";
 import type { LanguageCode } from "../languages.ts";
-import { MIB, type ResourceGovernor } from "../resourceGovernor.ts";
+import { MIB, type OnnxPoolRegistration, type ResourceGovernor } from "../resourceGovernor.ts";
 import {
   DEFAULT_REFERENCE_TRAILING_SILENCE_SEC,
   padTrailingSilence,
@@ -250,6 +248,10 @@ export class OnnxVoice implements VoiceBackend {
         // Only the pinned files of the model, each checked against its digest (verifiedHub.ts);
         // one that is missing or does not match is fetched only once the user has allowed it.
         // The voices ship inside the kokoro-js package and are read from disk.
+        const [{ env }, { KokoroTTS }] = await Promise.all([
+          import("@huggingface/transformers"),
+          import("kokoro-js"),
+        ]);
         const tts = await loadFromVerifiedHub(
           env,
           { repos: [ONNX_TTS_MODEL], cacheDir: dir, mayDownload: mayDownload("kokoro") },
@@ -319,10 +321,17 @@ export class OnnxVoice implements VoiceBackend {
     if (clauses.length === 0) return;
     this.synthesizing = true;
     const pool = this.resolveOnnxPool();
-    let leased = false;
     try {
       const tts = await this.getEngine();
-      leased = pool?.acquire(this.onnxPoolSessionId) === true;
+      const runGenerate = async (
+        clause: string,
+        opts: { voice: string; speed: number },
+      ): Promise<{ audio: Float32Array; sampling_rate: number }> => {
+        if (pool) {
+          return pool.withLease(this.onnxPoolSessionId, () => tts.generate(clause, opts));
+        }
+        return tts.generate(clause, opts);
+      };
       const resolved = resolveOnnxVoicePreset(this.voice, language);
       const speedScale =
         prosody?.speedScale !== undefined && Number.isFinite(prosody.speedScale)
@@ -335,11 +344,10 @@ export class OnnxVoice implements VoiceBackend {
         const clause = clauses[i];
         if (!clause) continue;
         try {
-          const audio = await tts.generate(clause, {
+          const audio = await runGenerate(clause, {
             voice: resolved.kokoroVoice,
             speed,
           });
-          pool?.touch(this.onnxPoolSessionId);
           emitted += 1;
           yield {
             chunkIndex: i,
@@ -359,7 +367,6 @@ export class OnnxVoice implements VoiceBackend {
         throw lastError;
       }
     } finally {
-      if (leased) pool?.release(this.onnxPoolSessionId);
       this.synthesizing = false;
     }
   }
@@ -421,29 +428,46 @@ export class OnnxVoice implements VoiceBackend {
     }
   }
 
-  private registerPoolSession(): void {
-    const pool = this.resolveOnnxPool();
-    if (!pool) return;
+  private buildPoolRegistration(): OnnxPoolRegistration {
     const ramMb = this.quantization === "fp32" ? 420 : this.quantization === "q4" ? 180 : 255;
-    pool.register({
+    return {
       id: this.onnxPoolSessionId,
       label: `Kokoro-82M TTS (${this.quantization}, ONNX)`,
+      owner: "voice",
       executionProvider: "cpu",
       estimatedRamBytes: ramMb * MIB,
       estimatedVramBytes: 0,
       priority: 15,
       dispose: () => this.evictFromPool(),
-    });
+    };
+  }
+
+  private registerPoolSession(): void {
+    const pool = this.resolveOnnxPool();
+    if (!pool) return;
+    pool.register(this.buildPoolRegistration());
+  }
+
+  private async prepareAndLoadEngine(): Promise<KokoroLikeEngine> {
+    const pool = this.resolveOnnxPool();
+    const reg = this.buildPoolRegistration();
+    if (pool) {
+      await pool.prepareAllocation({
+        id: reg.id,
+        label: reg.label,
+        estimatedRamBytes: reg.estimatedRamBytes,
+      });
+    }
+    const instance = await this.loadEngine(this.cacheDir);
+    this.registerPoolSession();
+    return instance;
   }
 
   private getEngine(): Promise<KokoroLikeEngine> {
     if (this.usesSharedEngine) {
       let shared = SHARED_KOKORO_ENGINES.get(this.cacheKey);
       if (!shared) {
-        shared = this.loadEngine(this.cacheDir).then((instance) => {
-          this.registerPoolSession();
-          return instance;
-        });
+        shared = this.prepareAndLoadEngine();
         SHARED_KOKORO_ENGINES.set(this.cacheKey, shared);
         const created = shared;
         created.catch(() => {
@@ -459,10 +483,7 @@ export class OnnxVoice implements VoiceBackend {
     }
 
     if (!this.engine) {
-      const pending = this.loadEngine(this.cacheDir).then((instance) => {
-        this.registerPoolSession();
-        return instance;
-      });
+      const pending = this.prepareAndLoadEngine();
       this.engine = pending;
       pending.catch(() => {
         if (this.engine === pending) this.engine = null;
