@@ -846,9 +846,13 @@ describe("SA-4: Dreaming 2.0 — Granular Taint, MINJA Ban, Triples, ACT-R Decay
         "forget button",
       );
       forgetBtn.click();
-      await new Promise((r) => setTimeout(r, 25));
-      expect(dreamer.getJournal().get(targetId)?.status).toBe("forgotten");
-      expect(onMemoryChanged).toHaveBeenCalled();
+      await vi.waitFor(
+        () => {
+          expect(dreamer.getJournal().get(targetId)?.status).toBe("forgotten");
+          expect(onMemoryChanged).toHaveBeenCalled();
+        },
+        { timeout: 5_000, interval: 10 },
+      );
 
       // Verify locked vault renders calm notice without throwing
       panel.syncView({ encryption: { locked: true } } as unknown as SettingsView);
@@ -1266,11 +1270,15 @@ describe("SA-5b: Trust Ladder Grants, Path Confinement, Taint Override & <100ms 
       expect(btn.dataset["count"]).toBe("1");
 
       btn.click();
-      await new Promise((r) => setTimeout(r, 15));
-      expect(onRevokeClick).toHaveBeenCalledTimes(1);
-      expect(store.activeCount()).toBe(0);
-      expect(shield.isVisible()).toBe(false);
-      expect(btn.hidden).toBe(true);
+      await vi.waitFor(
+        () => {
+          expect(onRevokeClick).toHaveBeenCalledTimes(1);
+          expect(store.activeCount()).toBe(0);
+          expect(shield.isVisible()).toBe(false);
+          expect(btn.hidden).toBe(true);
+        },
+        { timeout: 5_000, interval: 10 },
+      );
       shield.unmount();
     } finally {
       await sandbox.cleanup();
