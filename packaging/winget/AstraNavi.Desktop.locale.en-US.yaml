@@ -1,0 +1,35 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: AstraNavi.Desktop
+PackageVersion: 1.0.0-rc.1
+PackageLocale: en-US
+Publisher: Astra Navi Contributors
+PublisherUrl: https://github.com/bwiemz/astra-navi-desktop
+PublisherSupportUrl: https://github.com/bwiemz/astra-navi-desktop/issues
+PrivacyUrl: https://github.com/bwiemz/astra-navi-desktop/blob/main/PRIVACY.md
+Author: Astra Navi Contributors
+PackageName: Astra Navi Desktop
+PackageUrl: https://github.com/bwiemz/astra-navi-desktop
+License: MIT
+LicenseUrl: https://github.com/bwiemz/astra-navi-desktop/blob/main/LICENSE
+Copyright: Copyright (c) 2026 Astra Navi Contributors
+ShortDescription: Local-first AI desktop companion with 3D VRM/MMD avatar, encrypted local memory, and explicit permission gating.
+Description: >-
+  Astra Navi Desktop (app.astranavi.Desktop) is an open-source, local-first AI desktop
+  navigator featuring an original 3D VRM/MMD companion avatar, encrypted on-device memory,
+  explicit per-action permission gating, and live MCP tool integration. All inference and
+  memory stay on your machine by default with zero telemetry; optional cloud providers and
+  on-demand local language models are configured explicitly by the user.
+Moniker: astra-navi
+Tags:
+  - ai
+  - assistant
+  - desktop-companion
+  - electron
+  - local-first
+  - mcp
+  - mmd
+  - privacy
+  - vrm
+ReleaseNotesUrl: https://github.com/bwiemz/astra-navi-desktop/blob/main/CHANGELOG.md
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0
