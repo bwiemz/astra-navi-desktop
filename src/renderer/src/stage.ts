@@ -15,7 +15,8 @@ import { Matrix, Quaternion, Vector3 } from "@babylonjs/core/Maths/math.vector";
 import { VertexBuffer } from "@babylonjs/core/Buffers/buffer";
 import { CreateBox } from "@babylonjs/core/Meshes/Builders/boxBuilder";
 import { CreateGround } from "@babylonjs/core/Meshes/Builders/groundBuilder";
-import type { Mesh } from "@babylonjs/core/Meshes/mesh";
+import { Mesh } from "@babylonjs/core/Meshes/mesh";
+import { VertexData } from "@babylonjs/core/Meshes/mesh.vertexData";
 import { TransformNode } from "@babylonjs/core/Meshes/transformNode";
 import { Scene } from "@babylonjs/core/scene";
 import { MmdStandardMaterialBuilder } from "babylon-mmd/esm/Loader/mmdStandardMaterialBuilder";
@@ -186,6 +187,21 @@ import { loadVrmIntoScene, type LoadedVrmRig } from "./vrmLoader.ts";
 import { createCanvas2DLayer, StageLayerManager, type StageLayer } from "./stageLayers.ts";
 import { VrmaStageBridge } from "./vrmaStageBridge.ts";
 import {
+  computeCompanionStateModulation,
+  computeSeatedAndPeekBones,
+  DEFAULT_STAGE_COMPANION_STATE,
+  ProceduralAvatarController,
+  sanitizeCompanionStateEnums,
+  STAGE_COMPANION_ENERGIES,
+  STAGE_COMPANION_MOODS,
+  STAGE_COMPANION_TRUST_TIERS,
+  type CompanionMicroBlendshapes,
+  type StageCompanionEnergy,
+  type StageCompanionMood,
+  type StageCompanionStateEnums,
+  type StageCompanionTrustTier,
+} from "./avatarAnimator.ts";
+import {
   computeComposedIgnoreMouseEvents,
   type ClickThroughArbitrationInput,
   type ClickThroughArbitrationResult,
@@ -195,12 +211,20 @@ export {
   computeComposedIgnoreMouseEvents,
   GESTURES,
   evaluateGestureMotion,
+  STAGE_COMPANION_ENERGIES,
+  STAGE_COMPANION_MOODS,
+  STAGE_COMPANION_TRUST_TIERS,
   type ClickThroughArbitrationInput,
   type ClickThroughArbitrationResult,
+  type CompanionMicroBlendshapes,
   type CortanaHologramOptions,
   type CortanaHologramShaderState,
   type Gesture,
   type GestureMotionSample,
+  type StageCompanionEnergy,
+  type StageCompanionMood,
+  type StageCompanionStateEnums,
+  type StageCompanionTrustTier,
   type StageLightingMood,
 };
 
@@ -307,6 +331,7 @@ export interface StageRenderLoopStatus {
   gpuYieldedTo2D: boolean;
   is2DOnly: boolean;
   physicsPaused: boolean;
+  bulletPhysicsInitialized: boolean;
   focusCompanyMode: boolean;
   sleep: number;
   currentBlink: number;
@@ -314,6 +339,30 @@ export interface StageRenderLoopStatus {
   twoDRenderCount: number;
   rafScheduled: boolean;
   paceTimerActive: boolean;
+}
+
+export interface StageTransientPropInfo {
+  active: boolean;
+  triangles: number;
+  drawCalls: number;
+}
+
+export interface StageTransientPropsState {
+  datapad: StageTransientPropInfo;
+  halo: StageTransientPropInfo & { mode: "none" | "focus" | "beat-drop" };
+  reducedMotion: boolean;
+}
+
+export interface StageEmbodimentState {
+  seatedBlend: number;
+  edgePeekBlend: number;
+  edgePeekSide: "left" | "right";
+  companionState: StageCompanionStateEnums;
+  microBlendshapes: CompanionMicroBlendshapes;
+  lastWinkSide: "left" | "right" | null;
+  bulletPhysicsInitialized: boolean;
+  clipLayeredGazeActive: boolean;
+  transientProps: StageTransientPropsState;
 }
 
 export interface StageCharacterStateApplication {
@@ -415,6 +464,19 @@ export const PMX_EXPRESSION_MORPHS = {
   blush: ["照れ", "赤面", "ほっぺ", "blush"],
   wink: ["ウィンク", "ウィンク２", "ウィンク右", "wink"],
   halo: ["ヘイロー", "halo"],
+} as const;
+
+const WINK_LEFT_MORPHS = ["WinkL", "winkL", "blinkLeft", "eyeBlinkLeft", "ウィンク", "ウィンク２"] as const;
+const WINK_RIGHT_MORPHS = ["WinkR", "winkR", "blinkRight", "eyeBlinkRight", "ウィンク右", "ｳｨﾝｸ２右"] as const;
+
+const ARKIT_MICRO_BLENDSHAPE_CANDIDATES = {
+  eyeSquint: ["eyeSquint"] as const,
+  eyeSquintLeft: ["eyeSquintLeft"] as const,
+  eyeSquintRight: ["eyeSquintRight"] as const,
+  browInnerUp: ["browInnerUp"] as const,
+  mouthSmileLeft: ["mouthSmileLeft"] as const,
+  mouthSmileRight: ["mouthSmileRight"] as const,
+  cheekPuff: ["cheekPuff"] as const,
 } as const;
 
 export type PmxExpressionKind = keyof typeof PMX_EXPRESSION_MORPHS;
@@ -621,20 +683,31 @@ function approach(current: number, target: number, perSecond: number, dt: number
   return current + (target - current) * (1 - Math.exp(-perSecond * dt));
 }
 
-type RigBoneKey =
-  | "hips"
-  | "upper"
-  | "neck"
-  | "head"
-  | "eyes"
-  | "leftEye"
-  | "rightEye"
-  | "leftShoulder"
-  | "rightShoulder"
-  | "leftArm"
-  | "rightArm"
-  | "leftElbow"
-  | "rightElbow";
+export const RIG_BONE_KEYS = [
+  "hips",
+  "upper",
+  "neck",
+  "head",
+  "eyes",
+  "leftEye",
+  "rightEye",
+  "leftShoulder",
+  "rightShoulder",
+  "leftArm",
+  "rightArm",
+  "leftElbow",
+  "rightElbow",
+  "leftHand",
+  "rightHand",
+  "leftUpperLeg",
+  "rightUpperLeg",
+  "leftLowerLeg",
+  "rightLowerLeg",
+  "leftFoot",
+  "rightFoot",
+] as const;
+
+export type RigBoneKey = (typeof RIG_BONE_KEYS)[number];
 
 interface Rig {
   readonly kind: "mmd" | "vrm" | "glb" | "sprite2d";
@@ -648,11 +721,60 @@ interface Rig {
   visemeWeights: VisemeWeights;
   setMorphWeight(name: string, weight: number): void;
   setBoneRotation(bone: RigBoneKey, rotation: Quaternion): void;
+  multiplyBoneRotation?(bone: RigBoneKey, delta: Quaternion): void;
   stepPhysics(dt: number, windForce?: readonly [number, number, number]): void;
   /** Everything the loader created for this model, so it can all be released together. */
   dispose(): void;
   /** Morph weights currently applied for the mood, eased toward their targets. */
   face: Map<string, number>;
+}
+
+/**
+ * Builds a single-draw-call flat annular halo ring (`segments * 2` triangles; 24 segments = 48 tris,
+ * well below the 150-triangle transient prop budget) using Babylon `VertexData`.
+ */
+function createTransientHaloRingMesh(
+  name: string,
+  scene: Scene,
+  innerRadius = 2.4,
+  outerRadius = 2.75,
+  segments = 24,
+): { mesh: Mesh; triangles: number } {
+  const segs = Math.max(8, Math.min(36, Math.floor(segments)));
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+
+  for (let i = 0; i < segs; i += 1) {
+    const theta = (i / segs) * Math.PI * 2;
+    const cos = Math.cos(theta);
+    const sin = Math.sin(theta);
+    positions.push(cos * innerRadius, sin * innerRadius, 0);
+    normals.push(0, 0, -1);
+    uvs.push(i / segs, 0);
+
+    positions.push(cos * outerRadius, sin * outerRadius, 0);
+    normals.push(0, 0, -1);
+    uvs.push(i / segs, 1);
+
+    const next = (i + 1) % segs;
+    const i0 = i * 2;
+    const i1 = i * 2 + 1;
+    const n0 = next * 2;
+    const n1 = next * 2 + 1;
+    indices.push(i0, i1, n1, i0, n1, n0);
+  }
+
+  const mesh = new Mesh(name, scene);
+  const data = new VertexData();
+  data.positions = positions;
+  data.normals = normals;
+  data.uvs = uvs;
+  data.indices = indices;
+  data.applyToMesh(mesh, false);
+  mesh.isPickable = false;
+  return { mesh, triangles: segs * 2 };
 }
 
 /** The 3D character: loads the model and keeps it alive with small procedural motion. */
@@ -746,10 +868,45 @@ export class Stage {
   private readonly camera: FreeCamera;
   private readonly skyLight: HemisphericLight;
   private readonly sunLight: DirectionalLight;
-  private readonly mmdRuntime: MmdRuntime;
-  private readonly physicsRuntime: MultiPhysicsRuntime | null;
-  private readonly hasPhysics: boolean;
-  private physicsRegistered: boolean;
+  private mmdRuntime: MmdRuntime | null = null;
+  private mmdRuntimeHasPhysics = false;
+  private physicsRuntime: MultiPhysicsRuntime | null = null;
+  private bulletPhysics: MmdBulletPhysics | null = null;
+  private hasPhysics = false;
+  private bulletWasmInitialized = false;
+  private bulletWasmInitPromise: Promise<boolean> | null = null;
+  private physicsRegistered = false;
+  private readonly procedural = new ProceduralAvatarController();
+  private companionState: StageCompanionStateEnums = { ...DEFAULT_STAGE_COMPANION_STATE };
+  private whisperPeekActive = false;
+  private whisperPeekSide: "left" | "right" = "right";
+  private reducedMotion = false;
+  private missionPropActive = false;
+  private lastBlinkWasPeak = false;
+  private activeWinkSide: "left" | "right" = "left";
+  private lastMicroBlendshapes: CompanionMicroBlendshapes = {
+    eyeSquint: 0,
+    browInnerUp: 0,
+    mouthSmileLeft: 0,
+    mouthSmileRight: 0,
+    cheekPuff: 0,
+  };
+  private transientPropDatapad: {
+    mesh: Mesh;
+    material: StandardMaterial;
+    triangles: number;
+  } | null = null;
+  private transientPropHalo: {
+    mesh: Mesh;
+    material: StandardMaterial;
+    triangles: number;
+  } | null = null;
+  private transientPropsState: StageTransientPropsState = {
+    datapad: { active: false, triangles: 0, drawCalls: 0 },
+    halo: { active: false, triangles: 0, drawCalls: 0, mode: "none" },
+    reducedMotion: false,
+  };
+  private lastClipLayeredGazeActive = false;
   private readonly cortanaHologram: CortanaHologramController;
   private rig: Rig | null = null;
   private loadToken = 0;
@@ -929,7 +1086,11 @@ export class Stage {
   private lastMusicFrame: MusicReactiveFrame | null = null;
   private lastSlideOffsetPx = 0;
 
-  /** Sets up the scene. Hair and cloth physics are loaded first; the character still works without them. */
+  /**
+   * Sets up the scene without eagerly loading Bullet WASM (`EM-7` lazy pull-up):
+   * Bullet WASM (`MmdWasmInstanceTypeSPR`) stays unloaded until a `.pmx`/`.pmd` with physics
+   * actually loads, saving ~15-25 MiB RAM and ~120 ms boot on `.vrm`/`.glb`/`2d` rigs.
+   */
   static async create(
     canvas: HTMLCanvasElement,
     options: {
@@ -953,18 +1114,6 @@ export class Stage {
     // Lets the loader's spherical deformation (smoother elbows and knees) work.
     SdefInjector.OverrideEngineCreateEffect(engine);
     const scene = new Scene(engine);
-    let physics: MmdBulletPhysics | null = null;
-    let physicsRuntime: MultiPhysicsRuntime | null;
-    try {
-      const wasm = await GetMmdWasmInstance(new MmdWasmInstanceTypeSPR());
-      physicsRuntime = new MultiPhysicsRuntime(wasm);
-      physicsRuntime.setGravity(new Vector3(0, -98, 0));
-      physicsRuntime.register(scene);
-      physics = new MmdBulletPhysics(physicsRuntime);
-    } catch (error) {
-      physicsRuntime = null;
-      console.warn("Physics engine did not load; hair and cloth will not move.", error);
-    }
     let resolvedCanvas2d: HTMLCanvasElement | null = options.canvas2d ?? null;
     if (
       !resolvedCanvas2d &&
@@ -977,7 +1126,7 @@ export class Stage {
     if (resolvedCanvas2d === canvas) {
       resolvedCanvas2d = null;
     }
-    return new Stage(canvas, resolvedCanvas2d, engine, scene, physics, physicsRuntime, {
+    return new Stage(canvas, resolvedCanvas2d, engine, scene, {
       hardwareTier: options.hardwareTier,
       lowPower: options.lowPower,
     });
@@ -988,17 +1137,12 @@ export class Stage {
     canvas2d: HTMLCanvasElement | null,
     engine: Engine,
     scene: Scene,
-    physics: MmdBulletPhysics | null,
-    physicsRuntime: MultiPhysicsRuntime | null,
     options: { hardwareTier?: StageHardwareTier; lowPower?: boolean } = {},
   ) {
     this.canvas = canvas;
     this.canvas2d = canvas2d;
     this.engine = engine;
     this.scene = scene;
-    this.physicsRuntime = physicsRuntime;
-    this.hasPhysics = physics !== null;
-    this.physicsRegistered = physicsRuntime !== null;
     this.hardwareTier = options.hardwareTier ?? "desktop";
     this.lowPower = options.lowPower === true;
     if (this.lowPower) {
@@ -1019,10 +1163,9 @@ export class Stage {
     this.sunLight = new DirectionalLight("sun", new Vector3(0.4, -1, 1), this.scene);
     this.sunLight.intensity = 0.85;
 
-    this.mmdRuntime = new MmdRuntime(this.scene, physics);
-    // Our motion has to be written to the bones before the runtime reads them each frame.
+    // Our motion has to be written to the bones before any MMD runtime reads them each frame.
     this.scene.onBeforeAnimationsObservable.add(() => this.animate());
-    this.mmdRuntime.register(this.scene);
+    this.watchReducedMotionPreference();
     this.layers.attachHost({
       canvas: this.canvas,
       scene: this.scene,
@@ -1094,6 +1237,313 @@ export class Stage {
       });
       this.resizeObserver.observe(canvas);
     }
+  }
+
+  private watchReducedMotionPreference(): void {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    try {
+      const reduce = window.matchMedia("(prefers-reduced-motion: reduce)");
+      const noPref = window.matchMedia("(prefers-reduced-motion: no-preference)");
+      // Avoid false positives from catch-all test mocks that return `{ matches: true }` for every query.
+      const isReduced = Boolean(reduce?.matches) && !noPref?.matches;
+      this.reducedMotion = isReduced;
+      this.procedural.setReducedMotion(isReduced);
+    } catch {
+      // Ignore unavailable matchMedia cleanly.
+    }
+  }
+
+  /** Lazily initializes Bullet WASM physics only when an MMD `.pmx`/`.pmd` with physics loads. */
+  private async ensureBulletPhysicsForMmd(): Promise<boolean> {
+    if (this.disposed) return false;
+    if (this.bulletWasmInitialized) return this.hasPhysics;
+    if (this.bulletWasmInitPromise) return this.bulletWasmInitPromise;
+
+    const pending = (async (): Promise<boolean> => {
+      try {
+        const wasm = await GetMmdWasmInstance(new MmdWasmInstanceTypeSPR());
+        if (this.disposed) return false;
+        const physicsRuntime = new MultiPhysicsRuntime(wasm);
+        physicsRuntime.setGravity(new Vector3(0, -98, 0));
+        if (!this.shouldPausePhysics()) {
+          physicsRuntime.register(this.scene);
+          this.physicsRegistered = true;
+        } else {
+          this.physicsRegistered = false;
+        }
+        this.physicsRuntime = physicsRuntime;
+        this.bulletPhysics = new MmdBulletPhysics(physicsRuntime);
+        this.hasPhysics = true;
+        this.bulletWasmInitialized = true;
+        return true;
+      } catch (error) {
+        this.physicsRuntime = null;
+        this.bulletPhysics = null;
+        this.hasPhysics = false;
+        this.bulletWasmInitialized = false;
+        this.physicsRegistered = false;
+        console.warn("Physics engine did not load; hair and cloth will not move.", error);
+        return false;
+      } finally {
+        this.bulletWasmInitPromise = null;
+      }
+    })();
+
+    this.bulletWasmInitPromise = pending;
+    return pending;
+  }
+
+  /** Lazily instantiates `MmdRuntime` only when loading an MMD `.pmx`/`.pmd` model. */
+  private async ensureMmdRuntime(needsPhysics: boolean): Promise<MmdRuntime> {
+    if (needsPhysics && !this.bulletWasmInitialized) {
+      await this.ensureBulletPhysicsForMmd();
+    }
+    const wantPhysics = needsPhysics && this.bulletPhysics !== null;
+    if (this.mmdRuntime && (!wantPhysics || this.mmdRuntimeHasPhysics)) {
+      return this.mmdRuntime;
+    }
+    if (this.mmdRuntime) {
+      try {
+        this.mmdRuntime.dispose(this.scene);
+      } catch {
+        // Ignore already-disposed runtime cleanly.
+      }
+      this.mmdRuntime = null;
+      this.mmdRuntimeHasPhysics = false;
+    }
+    const runtime = new MmdRuntime(this.scene, wantPhysics ? this.bulletPhysics : null);
+    runtime.register(this.scene);
+    this.mmdRuntime = runtime;
+    this.mmdRuntimeHasPhysics = wantPhysics;
+    return runtime;
+  }
+
+  /** Reports whether Bullet WASM physics has been lazily initialized for an MMD rig. */
+  isBulletPhysicsInitialized(): boolean {
+    return this.bulletWasmInitialized;
+  }
+
+  /**
+   * Feeds strictly non-sensitive companion state enums (`mood`, `energy`, `trustTier`) to
+   * modulate breathing cadence, posture energy, and ARKit-52 / VRM 1.0 micro-blendshapes.
+   * Free-text fields such as `recentTopic` are unconditionally dropped.
+   */
+  setCompanionStateEnums(input: unknown): StageCompanionStateEnums {
+    const sanitized = sanitizeCompanionStateEnums(input);
+    this.companionState = sanitized;
+    this.procedural.setCompanionStateEnums(sanitized);
+    this.stir();
+    return { ...sanitized };
+  }
+
+  /** Returns the current sanitized non-sensitive companion state enums. */
+  getCompanionStateEnums(): StageCompanionStateEnums {
+    return { ...this.companionState };
+  }
+
+  /** Enables or disables the subtle screen-edge peek posture for soft/whisper turns. */
+  setWhisperPeek(active: boolean, side?: "left" | "right"): void {
+    const nextSide = side === "left" || side === "right" ? side : this.whisperPeekSide;
+    const changed = active !== this.whisperPeekActive || nextSide !== this.whisperPeekSide;
+    this.whisperPeekActive = Boolean(active);
+    this.whisperPeekSide = nextSide;
+    this.procedural.setEdgePeek(this.whisperPeekActive, this.whisperPeekSide);
+    if (changed) this.stir();
+  }
+
+  /** Sets reduced-motion preference for transient props, seated leg swing, and micro-motion. */
+  setReducedMotion(reduced: boolean): void {
+    const next = Boolean(reduced);
+    if (next === this.reducedMotion) return;
+    this.reducedMotion = next;
+    this.procedural.setReducedMotion(next);
+    this.stir();
+  }
+
+  /** Toggles visibility of the transient Mission Datapad prop while an agent mission runs. */
+  setMissionPropActive(active: boolean): void {
+    const next = Boolean(active);
+    if (next === this.missionPropActive) return;
+    this.missionPropActive = next;
+    this.stir();
+  }
+
+  /** Returns triangle & draw-call telemetry for the 2 transient holographic props. */
+  getTransientPropsState(): StageTransientPropsState {
+    return {
+      datapad: { ...this.transientPropsState.datapad },
+      halo: { ...this.transientPropsState.halo },
+      reducedMotion: this.transientPropsState.reducedMotion,
+    };
+  }
+
+  /** Returns live Phase 4 embodiment diagnostics (seated/edge-peek blends, wink side, props). */
+  getEmbodimentState(): StageEmbodimentState {
+    return {
+      seatedBlend: Number(this.procedural.getSeatedBlend().toFixed(4)),
+      edgePeekBlend: Number(this.procedural.getEdgePeekBlend().toFixed(4)),
+      edgePeekSide: this.whisperPeekSide,
+      companionState: { ...this.companionState },
+      microBlendshapes: { ...this.lastMicroBlendshapes },
+      lastWinkSide: this.procedural.getLastWinkSide(),
+      bulletPhysicsInitialized: this.bulletWasmInitialized,
+      clipLayeredGazeActive: this.lastClipLayeredGazeActive,
+      transientProps: {
+        datapad: { ...this.transientPropsState.datapad },
+        halo: { ...this.transientPropsState.halo },
+        reducedMotion: this.transientPropsState.reducedMotion,
+      },
+    };
+  }
+
+  private ensureTransientProps(): void {
+    if (this.disposed) return;
+    if (!this.transientPropDatapad) {
+      const mat = new StandardMaterial("p4-prop-datapad-mat", this.scene);
+      mat.emissiveColor = new Color3(0.28, 0.78, 0.98);
+      mat.diffuseColor = new Color3(0.14, 0.48, 0.72);
+      mat.specularColor = new Color3(0.2, 0.35, 0.45);
+      mat.alpha = 0.56;
+      mat.disableLighting = true;
+      const mesh = CreateBox(
+        "p4-prop-mission-datapad",
+        { width: 2.1, height: 1.45, depth: 0.1 },
+        this.scene,
+      );
+      mesh.material = mat;
+      mesh.isPickable = false;
+      mesh.isVisible = false;
+      mesh.setEnabled(false);
+      this.transientPropDatapad = { mesh, material: mat, triangles: 12 };
+    }
+    if (!this.transientPropHalo) {
+      const mat = new StandardMaterial("p4-prop-halo-mat", this.scene);
+      mat.emissiveColor = new Color3(0.42, 0.85, 1.0);
+      mat.diffuseColor = new Color3(0.25, 0.62, 0.88);
+      mat.specularColor = new Color3(0, 0, 0);
+      mat.alpha = 0.4;
+      mat.backFaceCulling = false;
+      mat.disableLighting = true;
+      const { mesh, triangles } = createTransientHaloRingMesh(
+        "p4-prop-focus-halo",
+        this.scene,
+        2.35,
+        2.68,
+        24,
+      );
+      mesh.material = mat;
+      mesh.isVisible = false;
+      mesh.setEnabled(false);
+      this.transientPropHalo = { mesh, material: mat, triangles };
+    }
+  }
+
+  private disposeTransientProps(): void {
+    if (this.transientPropDatapad) {
+      this.transientPropDatapad.material.dispose();
+      this.transientPropDatapad.mesh.dispose();
+      this.transientPropDatapad = null;
+    }
+    if (this.transientPropHalo) {
+      this.transientPropHalo.material.dispose();
+      this.transientPropHalo.mesh.dispose();
+      this.transientPropHalo = null;
+    }
+    this.transientPropsState = {
+      datapad: { active: false, triangles: 0, drawCalls: 0 },
+      halo: { active: false, triangles: 0, drawCalls: 0, mode: "none" },
+      reducedMotion: this.reducedMotion,
+    };
+  }
+
+  private stepTransientProps(t: number, musicFrame: MusicReactiveFrame | null): void {
+    const canShow = !this.asleep && !this.gpuYieldedTo2D && this.visible;
+    const showDatapad = canShow && (this.toolChoreographyActive || this.missionPropActive);
+    const beatDrop =
+      !this.reducedMotion &&
+      Boolean(
+        musicFrame?.active &&
+          (musicFrame.beatPulse >= 0.55 || musicFrame.overallEnergy >= 0.65),
+      );
+    const showHalo = canShow && (this.focusCompanyMode || beatDrop);
+
+    if (showDatapad || showHalo) {
+      this.ensureTransientProps();
+    }
+
+    const scale = Math.max(0.5, this.baseBounds.height / 20);
+    if (this.transientPropDatapad) {
+      const { mesh, material } = this.transientPropDatapad;
+      mesh.setEnabled(showDatapad);
+      mesh.isVisible = showDatapad;
+      if (showDatapad) {
+        const bob = this.reducedMotion ? 0 : Math.sin(t * 2.2) * 0.22 * scale;
+        mesh.position = new Vector3(
+          this.baseBounds.centerX + 4.4 * scale,
+          this.baseBounds.centerY + 1.1 * scale + bob,
+          -2.4 * scale,
+        );
+        mesh.scaling = new Vector3(scale, scale, scale);
+        mesh.rotation = new Vector3(
+          0.14,
+          -0.42 + (this.reducedMotion ? 0 : Math.sin(t * 1.1) * 0.08),
+          0.04,
+        );
+        material.alpha = this.reducedMotion ? 0.54 : 0.52 + Math.sin(t * 3.1) * 0.06;
+      }
+    }
+
+    if (this.transientPropHalo) {
+      const { mesh, material } = this.transientPropHalo;
+      mesh.setEnabled(showHalo);
+      mesh.isVisible = showHalo;
+      if (showHalo) {
+        const pulse =
+          !this.reducedMotion && beatDrop && musicFrame
+            ? 1 + Math.min(0.18, musicFrame.beatPulse * 0.16)
+            : 1 + (this.reducedMotion ? 0 : Math.sin(t * 1.4) * 0.025);
+        mesh.position = new Vector3(
+          this.baseBounds.centerX,
+          this.baseBounds.centerY + this.baseBounds.height * 0.36,
+          1.4 * scale,
+        );
+        mesh.scaling = new Vector3(scale * pulse, scale * pulse, scale);
+        mesh.rotation = new Vector3(
+          0.2,
+          0,
+          this.reducedMotion ? 0 : t * (beatDrop ? 0.95 : 0.25),
+        );
+        if (beatDrop) {
+          material.emissiveColor = new Color3(0.96, 0.58, 0.92);
+          material.alpha = 0.46;
+        } else {
+          material.emissiveColor = new Color3(0.38, 0.84, 0.98);
+          material.alpha = 0.34;
+        }
+      }
+    }
+
+    const datapadTris = showDatapad && this.transientPropDatapad ? this.transientPropDatapad.triangles : 0;
+    const haloTris = showHalo && this.transientPropHalo ? this.transientPropHalo.triangles : 0;
+    const haloMode: "none" | "focus" | "beat-drop" = !showHalo
+      ? "none"
+      : beatDrop
+        ? "beat-drop"
+        : "focus";
+    this.transientPropsState = {
+      datapad: {
+        active: showDatapad,
+        triangles: datapadTris,
+        drawCalls: showDatapad ? 1 : 0,
+      },
+      halo: {
+        active: showHalo,
+        triangles: haloTris,
+        drawCalls: showHalo ? 1 : 0,
+        mode: haloMode,
+      },
+      reducedMotion: this.reducedMotion,
+    };
   }
 
   private readCurrentDpr(): number {
@@ -1586,6 +2036,7 @@ export class Stage {
       gpuYieldedTo2D: this.gpuYieldedTo2D,
       is2DOnly: this.is2DOnlyMode(),
       physicsPaused: this.shouldPausePhysics(),
+      bulletPhysicsInitialized: this.bulletWasmInitialized,
       focusCompanyMode: this.focusCompanyMode,
       sleep: Number(this.sleep.toFixed(4)),
       currentBlink: Number(this.currentBlink.toFixed(4)),
@@ -1775,6 +2226,7 @@ export class Stage {
       this.pmxBlushTarget = clamped;
       this.pmxBlushUntil = Math.max(this.pmxBlushUntil, until);
     } else if (kind === "wink") {
+      this.activeWinkSide = this.procedural.consumeAlternatingWinkSide();
       this.pmxWinkTarget = clamped;
       this.pmxWinkUntil = Math.max(this.pmxWinkUntil, until);
     } else if (kind === "halo") {
@@ -3028,7 +3480,7 @@ export class Stage {
         frameTime30: 0,
         maxFrameTime30: Math.max(1, animation.endFrame),
       };
-      void this.mmdRuntime.seekAnimation(0, true);
+      void this.mmdRuntime?.seekAnimation(0, true);
       this.stir();
       return { ok: true, kind: "vmd", name };
     } catch (error) {
@@ -3133,7 +3585,7 @@ export class Stage {
     this.setCanvasVisibilityForMode(this.gpuYieldedTo2D);
     if (!rig) return;
     if (rig.kind === "mmd" && rig.mmdModel) {
-      this.mmdRuntime.destroyMmdModel(rig.mmdModel);
+      this.mmdRuntime?.destroyMmdModel(rig.mmdModel);
     }
     rig.dispose();
   }
@@ -3157,6 +3609,14 @@ export class Stage {
       rightArm: ["rightUpperArm"],
       leftElbow: ["leftLowerArm"],
       rightElbow: ["rightLowerArm"],
+      leftHand: ["leftHand"],
+      rightHand: ["rightHand"],
+      leftUpperLeg: ["leftUpperLeg"],
+      rightUpperLeg: ["rightUpperLeg"],
+      leftLowerLeg: ["leftLowerLeg"],
+      rightLowerLeg: ["rightLowerLeg"],
+      leftFoot: ["leftFoot"],
+      rightFoot: ["rightFoot"],
     };
 
     this.rig = {
@@ -3212,6 +3672,14 @@ export class Stage {
       rightArm: ["rightUpperArm"],
       leftElbow: ["leftLowerArm"],
       rightElbow: ["rightLowerArm"],
+      leftHand: ["leftHand"],
+      rightHand: ["rightHand"],
+      leftUpperLeg: ["leftUpperLeg"],
+      rightUpperLeg: ["rightUpperLeg"],
+      leftLowerLeg: ["leftLowerLeg"],
+      rightLowerLeg: ["rightLowerLeg"],
+      leftFoot: ["leftFoot"],
+      rightFoot: ["rightFoot"],
     };
 
     this.rig = {
@@ -3537,23 +4005,33 @@ export class Stage {
       container.dispose();
       return false;
     }
-    container.addAllToScene();
     const mesh = container.meshes[0] as Mesh | undefined;
+    const mmdMeta = mesh?.metadata as { rigidBodies?: readonly unknown[] } | undefined;
+    const modelNeedsPhysics = Array.isArray(mmdMeta?.rigidBodies)
+      ? mmdMeta.rigidBodies.length > 0
+      : true;
+    const mmdRuntime = await this.ensureMmdRuntime(modelNeedsPhysics);
+    if (token !== this.loadToken) {
+      container.dispose();
+      return false;
+    }
+    container.addAllToScene();
 
     let model: MmdModel;
     try {
       if (!mesh) throw new Error("The model file contains no mesh.");
+      const buildPhysics = modelNeedsPhysics && this.hasPhysics;
       try {
-        model = this.mmdRuntime.createMmdModel(mesh, {
+        model = mmdRuntime.createMmdModel(mesh, {
           materialProxyConstructor: MmdStandardMaterialProxy,
-          buildPhysics: this.hasPhysics,
+          buildPhysics,
         });
       } catch (error) {
         console.warn(
           "Hair and cloth physics could not be set up for this model; showing it without.",
           error,
         );
-        model = this.mmdRuntime.createMmdModel(mesh, {
+        model = mmdRuntime.createMmdModel(mesh, {
           materialProxyConstructor: MmdStandardMaterialProxy,
           buildPhysics: false,
         });
@@ -3584,6 +4062,14 @@ export class Stage {
       rightArm: bone("右腕"),
       leftElbow: bone("左ひじ"),
       rightElbow: bone("右ひじ"),
+      leftHand: bone("左手首", "左手"),
+      rightHand: bone("右手首", "右手"),
+      leftUpperLeg: bone("左足"),
+      rightUpperLeg: bone("右足"),
+      leftLowerLeg: bone("左ひざ"),
+      rightLowerLeg: bone("右ひざ"),
+      leftFoot: bone("左足首"),
+      rightFoot: bone("右足首"),
     };
     const morphNames = new Set(model.morph.morphs.map((morph) => morph.name));
     const visemeMorph = (key: VowelViseme): string | null =>
@@ -3605,6 +4091,13 @@ export class Stage {
       setBoneRotation: (boneKey, rotation) => {
         const b = mmdBones[boneKey];
         if (b) b.rotationQuaternion = rotation;
+      },
+      multiplyBoneRotation: (boneKey, delta) => {
+        const b = mmdBones[boneKey];
+        if (!b) return;
+        b.rotationQuaternion = b.rotationQuaternion
+          ? b.rotationQuaternion.multiply(delta)
+          : delta;
       },
       stepPhysics: (_dt, windForce) => {
         if (!this.physicsRuntime) return;
@@ -3681,6 +4174,10 @@ export class Stage {
         focusCompanyMode: this.focusCompanyMode,
         musicReactive: this.getMusicReactiveState(),
         renderLoop: this.getRenderLoopStatus(),
+        bulletPhysicsInitialized: this.bulletWasmInitialized,
+        companionState: this.getCompanionStateEnums(),
+        transientProps: this.getTransientPropsState(),
+        embodiment: this.getEmbodimentState(),
         yield2D: this.getYield2DStatus(),
         hardwareScalingLevel: this.appliedHardwareScalingLevel,
         characterState: this.getCharacterStateFrame(),
@@ -4028,6 +4525,12 @@ export class Stage {
         blink = Math.sin(phase * Math.PI);
       }
     }
+    if (blink >= 0.72 && !this.lastBlinkWasPeak) {
+      this.lastBlinkWasPeak = true;
+      this.procedural.triggerBlinkCoupledSaccade();
+    } else if (blink < 0.35) {
+      this.lastBlinkWasPeak = false;
+    }
     const effectiveBlink = this.pmxWink > 0.15 ? 0 : blink;
     this.currentBlink = Math.max(effectiveBlink, this.sleep);
 
@@ -4207,6 +4710,12 @@ export class Stage {
         blink = Math.sin(phase * Math.PI);
       }
     }
+    if (blink >= 0.72 && !this.lastBlinkWasPeak) {
+      this.lastBlinkWasPeak = true;
+      this.procedural.triggerBlinkCoupledSaccade();
+    } else if (blink < 0.35) {
+      this.lastBlinkWasPeak = false;
+    }
 
     this.talkLevel = approach(this.talkLevel, t < this.talkUntil ? 1 : 0, 14, dt);
     const visemeSample = this.visemeTimeline.sampleAt(this.nowAudioSec());
@@ -4296,13 +4805,68 @@ export class Stage {
     if (blushMorph) {
       applied.set(blushMorph, Math.max(applied.get(blushMorph) ?? 0, this.pmxBlush));
     }
-    const winkMorph = PMX_EXPRESSION_MORPHS.wink.find((name) => rig.morphNames.has(name));
-    if (winkMorph) {
-      applied.set(winkMorph, Math.max(applied.get(winkMorph) ?? 0, this.pmxWink));
+    const leftWinkMorph = WINK_LEFT_MORPHS.find((name) => rig.morphNames.has(name));
+    const rightWinkMorph = WINK_RIGHT_MORPHS.find((name) => rig.morphNames.has(name));
+    if (leftWinkMorph || rightWinkMorph) {
+      const activeMorph =
+        this.activeWinkSide === "left"
+          ? (leftWinkMorph ?? rightWinkMorph)
+          : (rightWinkMorph ?? leftWinkMorph);
+      const inactiveMorph =
+        activeMorph === leftWinkMorph ? rightWinkMorph : leftWinkMorph;
+      if (activeMorph) {
+        applied.set(activeMorph, Math.max(applied.get(activeMorph) ?? 0, this.pmxWink));
+      }
+      if (inactiveMorph && !rig.face.has(inactiveMorph)) {
+        applied.set(inactiveMorph, 0);
+      }
+    } else {
+      const winkMorph = PMX_EXPRESSION_MORPHS.wink.find((name) => rig.morphNames.has(name));
+      if (winkMorph) {
+        applied.set(winkMorph, Math.max(applied.get(winkMorph) ?? 0, this.pmxWink));
+      }
     }
     const haloMorph = PMX_EXPRESSION_MORPHS.halo.find((name) => rig.morphNames.has(name));
     if (haloMorph) {
       applied.set(haloMorph, Math.max(applied.get(haloMorph) ?? 0, this.pmxHalo));
+    }
+    // Companion-state ARKit-52 / VRM 1.0 micro-blendshapes (enum-only, zero free-text).
+    const companionMod = computeCompanionStateModulation(this.companionState);
+    this.lastMicroBlendshapes = {
+      eyeSquint: Number((companionMod.microBlendshapes.eyeSquint * awakeNow).toFixed(4)),
+      browInnerUp: Number((companionMod.microBlendshapes.browInnerUp * awakeNow).toFixed(4)),
+      mouthSmileLeft: Number((companionMod.microBlendshapes.mouthSmileLeft * awakeNow).toFixed(4)),
+      mouthSmileRight: Number((companionMod.microBlendshapes.mouthSmileRight * awakeNow).toFixed(4)),
+      cheekPuff: Number((companionMod.microBlendshapes.cheekPuff * awakeNow).toFixed(4)),
+    };
+    const microKeys: readonly (keyof CompanionMicroBlendshapes)[] = [
+      "eyeSquint",
+      "browInnerUp",
+      "mouthSmileLeft",
+      "mouthSmileRight",
+      "cheekPuff",
+    ];
+    for (const microKey of microKeys) {
+      const microWeight = this.lastMicroBlendshapes[microKey];
+      const candidates = ARKIT_MICRO_BLENDSHAPE_CANDIDATES[microKey];
+      if (microKey === "eyeSquint") {
+        // Apply to bilateral pair if both exist, else single unified candidate.
+        const hasLeft = rig.morphNames.has("eyeSquintLeft");
+        const hasRight = rig.morphNames.has("eyeSquintRight");
+        if (hasLeft || hasRight) {
+          if (hasLeft) applied.set("eyeSquintLeft", Math.max(applied.get("eyeSquintLeft") ?? 0, microWeight));
+          if (hasRight) applied.set("eyeSquintRight", Math.max(applied.get("eyeSquintRight") ?? 0, microWeight));
+          continue;
+        }
+      }
+      const match = candidates.find((candidate) => rig.morphNames.has(candidate));
+      if (match) {
+        if (microWeight > 0.002) {
+          applied.set(match, Math.max(applied.get(match) ?? 0, microWeight));
+        } else if (!rig.face.has(match)) {
+          applied.set(match, 0);
+        }
+      }
     }
     const surprise = SURPRISE_MORPHS.find((name) => rig.morphNames.has(name));
     if (surprise && this.startle > 0.02) {
@@ -4337,43 +4901,7 @@ export class Stage {
     this.syncPhysicsPauseState();
     const physicsPaused = this.shouldPausePhysics();
 
-    // --- body + motion clips (VMD / VRMA) + procedural idle polish ---------
-    if (this.activeVmd && rig.kind === "mmd" && rig.mmdModel) {
-      this.activeVmd.frameTime30 += dt * 30;
-      if (this.activeVmd.frameTime30 >= this.activeVmd.maxFrameTime30) {
-        if (this.activeVmd.loop) {
-          this.activeVmd.frameTime30 %= this.activeVmd.maxFrameTime30;
-        } else {
-          this.stopMotionClip();
-          this.onMotionClipEnded?.();
-        }
-      }
-      if (this.activeVmd) {
-        void this.mmdRuntime.seekAnimation(this.activeVmd.frameTime30, true);
-        this.runStageLayers(dt);
-        if (!physicsPaused) rig.stepPhysics(dt, windSample.vector);
-        return;
-      }
-    }
-
-    if (this.vrmaClipName !== null && rig.kind === "vrm" && rig.vrmRig) {
-      const vrmaPose = this.vrmaBridge.step(dt);
-      for (const [boneName, q] of Object.entries(vrmaPose.boneRotations)) {
-        rig.vrmRig.setBoneLocalRotation(boneName, new Quaternion(q[0], q[1], q[2], q[3]));
-      }
-      for (const [exprName, w] of Object.entries(vrmaPose.expressions)) {
-        rig.vrmRig.setExpression(exprName, Math.max(applied.get(exprName) ?? 0, w));
-      }
-      if (!vrmaPose.clipActive && vrmaPose.clipBlendWeight <= 0.001) {
-        this.vrmaClipName = null;
-        rig.vrmRig.resetAllHumanoidBones();
-        this.onMotionClipEnded?.();
-      }
-      this.runStageLayers(dt);
-      if (!physicsPaused) rig.stepPhysics(dt, windSample.vector);
-      return;
-    }
-
+    // --- body + motion clips (VMD / VRMA) + unified procedural soul --------
     const awake = 1 - this.sleep;
     const idleProfile = IDLE_LOOP_PROFILES[this.idlePreset] ?? IDLE_LOOP_PROFILES["calm-breathe"];
     if (t >= this.nextSaccadeAt) {
@@ -4396,7 +4924,7 @@ export class Stage {
     this.saccade.x = approach(this.saccade.x, this.saccadeTarget.x * awake, 14, dt);
     this.saccade.y = approach(this.saccade.y, this.saccadeTarget.y * awake, 14, dt);
 
-    // 3-tier layered gaze tracking: independent eyes lead fastest -> head follows -> spine trails.
+    // 3-tier layered gaze tracking driven by ProceduralAvatarController critically damped springs.
     // Includes Electron-local 12 Hz geometry-only screen cursor tracking when idle (zero webcam/text).
     const hologramActive = this.isHologramActive();
     const hologramGazeActive = hologramActive && this.lastHologramGaze.gazeTarget !== "idle";
@@ -4431,65 +4959,156 @@ export class Stage {
         : this.gazeTarget.y;
     const saccadeScale = hologramGazeActive ? 0.3 : 1;
 
-    this.eyeGaze.x = approach(this.eyeGaze.x, desiredEyeX * awake, 26, dt);
-    this.eyeGaze.y = approach(this.eyeGaze.y, desiredEyeY * awake, 26, dt);
-    this.gaze.x = approach(this.gaze.x, desiredHeadX * awake, 7.5, dt);
-    this.gaze.y = approach(this.gaze.y, desiredHeadY * awake, 7.5, dt);
+    const perchSeated =
+      this.perchTelemetry.enabled &&
+      (this.perchTelemetry.state === "perched" || this.perchTelemetry.state === "dodging") &&
+      this.perchTelemetry.anchor === "titlebar-top";
+    const isSeated =
+      (perchSeated || this.sitting.currentPlacement()?.seated === true) && !this.asleep;
+    const isEdgePeek = this.whisperPeekActive && !this.asleep;
+
+    this.procedural.setCompanionStateEnums(this.companionState);
+    this.procedural.setReducedMotion(this.reducedMotion);
+    this.procedural.setSeated(isSeated);
+    this.procedural.setEdgePeek(isEdgePeek, this.whisperPeekSide);
+    this.procedural.setCursorTarget(desiredEyeX * awake, desiredEyeY * awake);
+    this.procedural.setMusicReactiveFrame(musicFrame);
+    const procPose = this.procedural.step(dt);
+
+    // Sync public gaze diagnostics directly from ProceduralAvatarController's critically damped springs.
+    this.eyeGaze.x = Math.max(
+      -1,
+      Math.min(1, (procPose.eyeYawDeg + procPose.headYawDeg * 0.65) / 42),
+    );
+    this.eyeGaze.y = Math.max(
+      -1,
+      Math.min(1, (procPose.eyePitchDeg + procPose.headPitchDeg * 0.65) / 26),
+    );
+    this.gaze.x = Math.max(
+      -1,
+      Math.min(
+        1,
+        (procPose.headYawDeg / (42 * 0.72)) * 0.75 +
+          approach(this.gaze.x, desiredHeadX * awake, 7.5, dt) * 0.25,
+      ),
+    );
+    this.gaze.y = Math.max(
+      -1,
+      Math.min(
+        1,
+        (procPose.headPitchDeg / (26 * 0.7)) * 0.75 +
+          approach(this.gaze.y, desiredHeadY * awake, 7.5, dt) * 0.25,
+      ),
+    );
     this.spineGaze.x = approach(this.spineGaze.x, this.gaze.x * awake, 3.0, dt);
     this.spineGaze.y = approach(this.spineGaze.y, this.gaze.y * awake, 3.0, dt);
     this.touchSquishDeg = approach(this.touchSquishDeg, 0, 8.5, dt);
 
-    this.dockFacingDeg = approach(this.dockFacingDeg, this.dockFacingDegTarget * awake, 3, dt);
-    this.tilt = approach(this.tilt, mood === "thinking" ? 1 : 0, 3, dt);
-    this.lookUp = approach(this.lookUp, mood === "thinking" ? 1 : mood === "sad" ? -1 : 0, 3, dt);
+    const liveEyeYawRad =
+      (procPose.eyeYawDeg * 0.72 +
+        (this.saccade.x * 3.5 + procPose.saccadeYawDeg) * saccadeScale) *
+      DEG *
+      awake;
+    const liveEyePitchRad =
+      (procPose.eyePitchDeg * 0.72 +
+        (this.saccade.y * 2.5 + procPose.saccadePitchDeg) * saccadeScale) *
+      DEG *
+      awake;
+    const eyeRotation = Quaternion.RotationYawPitchRoll(liveEyeYawRad, liveEyePitchRad, 0);
 
-    this.paralinguistic.leanForward = approach(
-      this.paralinguistic.leanForward,
-      this.paralinguisticTarget.leanForward,
-      4,
-      dt,
-    );
-    this.paralinguistic.headTiltDeg = approach(
-      this.paralinguistic.headTiltDeg,
-      this.paralinguisticTarget.headTiltDeg,
-      4,
-      dt,
-    );
-    this.paralinguistic.energyScale = approach(
-      this.paralinguistic.energyScale,
-      this.paralinguisticTarget.energyScale,
-      4,
-      dt,
-    );
-    const { breath, sway, weightShift, drift } = evaluateIdleLoop(
-      this.idlePreset,
-      t,
-      awake,
-      this.sleep,
-      this.breathingScale,
-      this.talkGestureScale,
-      this.paralinguistic.energyScale,
-    );
-    const musicYaw = musicFrame?.active ? musicFrame.swayYawDeg * awake : 0;
-    const musicRoll = musicFrame?.active ? musicFrame.swayRollDeg * awake : 0;
-    const musicNod = musicFrame?.active ? musicFrame.headNodDeg * awake : 0;
-    const listenNod = this.attention * Math.sin(t * 3.1) * 1.6;
-    const lean =
-      -this.attention * 3 -
-      this.paralinguistic.leanForward * 4 * awake +
-      motion.perk * 2 -
-      motion.bow * 22 -
-      this.sleep * 4;
+    // Step VMD / VRMA clips WITHOUT early return so live eye gaze, blink-coupled saccades,
+    // and additive head/neck look-at always layer cleanly ON TOP of clips.
+    let clipDrivingBody = false;
 
-    const eyeRotation = Quaternion.RotationYawPitchRoll(
-      (this.eyeGaze.x * 9.5 + this.saccade.x * 5 * saccadeScale) * DEG * awake,
-      (this.eyeGaze.y * 7 + this.saccade.y * 4 * saccadeScale) * DEG * awake,
-      0,
-    );
-    rig.setBoneRotation("eyes", eyeRotation);
-    rig.setBoneRotation("leftEye", eyeRotation.clone());
-    rig.setBoneRotation("rightEye", eyeRotation.clone());
-    // Drive VRM blendshape lookAt expressions when a VRM avatar has no eye bones.
+    if (this.activeVmd && rig.kind === "mmd" && rig.mmdModel) {
+      this.activeVmd.frameTime30 += dt * 30;
+      if (this.activeVmd.frameTime30 >= this.activeVmd.maxFrameTime30) {
+        if (this.activeVmd.loop) {
+          this.activeVmd.frameTime30 %= this.activeVmd.maxFrameTime30;
+        } else {
+          this.stopMotionClip();
+          this.onMotionClipEnded?.();
+        }
+      }
+      if (this.activeVmd) {
+        void this.mmdRuntime?.seekAnimation(this.activeVmd.frameTime30, true);
+        clipDrivingBody = true;
+        // Layer live eye gaze + subtle additive head/neck look-at on top of VMD animation.
+        const additiveNeck = Quaternion.RotationYawPitchRoll(
+          procPose.headYawDeg * 0.18 * DEG * awake,
+          procPose.headPitchDeg * 0.14 * DEG * awake,
+          0,
+        );
+        const additiveHead = Quaternion.RotationYawPitchRoll(
+          procPose.headYawDeg * 0.36 * DEG * awake,
+          procPose.headPitchDeg * 0.32 * DEG * awake,
+          0,
+        );
+        if (rig.multiplyBoneRotation) {
+          rig.multiplyBoneRotation("neck", additiveNeck);
+          rig.multiplyBoneRotation("head", additiveHead);
+        } else {
+          rig.setBoneRotation("neck", additiveNeck);
+          rig.setBoneRotation("head", additiveHead);
+        }
+        rig.setBoneRotation("eyes", eyeRotation);
+        rig.setBoneRotation("leftEye", eyeRotation.clone());
+        rig.setBoneRotation("rightEye", eyeRotation.clone());
+      }
+    }
+
+    if (!clipDrivingBody && this.vrmaClipName !== null && rig.kind === "vrm" && rig.vrmRig) {
+      const vrmaPose = this.vrmaBridge.step(dt);
+      const additiveNeck = Quaternion.RotationYawPitchRoll(
+        procPose.headYawDeg * 0.2 * DEG * awake,
+        procPose.headPitchDeg * 0.16 * DEG * awake,
+        0,
+      );
+      const additiveHead = Quaternion.RotationYawPitchRoll(
+        procPose.headYawDeg * 0.42 * DEG * awake,
+        procPose.headPitchDeg * 0.36 * DEG * awake,
+        0,
+      );
+      let clipWroteHead = false;
+      let clipWroteNeck = false;
+      let clipWroteLeftEye = false;
+      let clipWroteRightEye = false;
+
+      for (const [boneName, q] of Object.entries(vrmaPose.boneRotations)) {
+        let rot = new Quaternion(q[0], q[1], q[2], q[3]);
+        if (boneName === "head") {
+          rot = rot.multiply(additiveHead);
+          clipWroteHead = true;
+        } else if (boneName === "neck") {
+          rot = rot.multiply(additiveNeck);
+          clipWroteNeck = true;
+        } else if (boneName === "leftEye") {
+          rot = rot.multiply(eyeRotation);
+          clipWroteLeftEye = true;
+        } else if (boneName === "rightEye") {
+          rot = rot.multiply(eyeRotation);
+          clipWroteRightEye = true;
+        }
+        rig.vrmRig.setBoneLocalRotation(boneName, rot);
+      }
+      if (!clipWroteNeck) rig.setBoneRotation("neck", additiveNeck);
+      if (!clipWroteHead) rig.setBoneRotation("head", additiveHead);
+      if (!clipWroteLeftEye) rig.setBoneRotation("leftEye", eyeRotation.clone());
+      if (!clipWroteRightEye) rig.setBoneRotation("rightEye", eyeRotation.clone());
+
+      for (const [exprName, w] of Object.entries(vrmaPose.expressions)) {
+        rig.vrmRig.setExpression(exprName, Math.max(applied.get(exprName) ?? 0, w));
+      }
+      if (!vrmaPose.clipActive && vrmaPose.clipBlendWeight <= 0.001) {
+        this.vrmaClipName = null;
+        rig.vrmRig.resetAllHumanoidBones();
+        this.onMotionClipEnded?.();
+      } else {
+        clipDrivingBody = true;
+      }
+    }
+
+    // Drive VRM blendshape lookAt expressions when a VRM avatar has no eye bones (even during VRMA).
     if (
       rig.kind === "vrm" &&
       rig.vrmRig &&
@@ -4504,115 +5123,268 @@ export class Stage {
       if (rig.morphNames.has("lookDown")) rig.setMorphWeight("lookDown", Math.max(0, -gy));
     }
 
-    rig.setBoneRotation(
-      "hips",
-      Quaternion.RotationYawPitchRoll(
-        (weightShift * 0.9 + musicYaw * 0.35) * DEG,
-        0,
-        (weightShift * 0.7 + musicRoll * 0.35) * DEG,
-      ),
-    );
-    const parallaxYaw = hologramActive ? 0 : this.webcamParallax.yawDeg * awake;
-    rig.setBoneRotation(
-      "upper",
-      Quaternion.RotationYawPitchRoll(
-        (sway * 1.2 + this.spineGaze.x * 4.2 + (this.dockFacingDeg + parallaxYaw * 0.75) * 0.45 + musicYaw * 0.55) * DEG -
-          motion.point * 7 * DEG,
-        (breath * 0.75 + lean + this.spineGaze.y * 1.8) * DEG,
-        (drift * 0.8 - weightShift * 0.5 + musicRoll * 0.5) * DEG,
-      ),
-    );
-    rig.setBoneRotation(
-      "neck",
-      Quaternion.RotationYawPitchRoll(
-        (this.gaze.x * 6 + this.dockFacingDeg * 0.25 + parallaxYaw * 0.25) * DEG,
-        (this.gaze.y * 3 - motion.bow * 6 + this.touchSquishDeg * 0.35 + musicNod * 0.35) * DEG,
-        (this.touchSquishDeg * 0.25) * DEG,
-      ),
-    );
-    rig.setBoneRotation(
-      "head",
-      Quaternion.RotationYawPitchRoll(
-        this.gaze.x * 10 * DEG +
-          parallaxYaw * 0.4 * DEG +
-          sway * 1.5 * DEG +
-          motion.shake * 12 * DEG +
-          motion.think * 6 * DEG,
-        this.gaze.y * 7 * DEG +
-          this.lookUp * 6 * DEG * awake -
-          breath * 0.5 * DEG -
-          (motion.nod * 9 + listenNod + motion.bow * 14 + musicNod * 0.65 + this.audioCueSmoothed.nodDrive * 4.5) * DEG -
-          this.sleep * 20 * DEG +
-          this.startle * 6 * DEG +
-          this.touchSquishDeg * 0.65 * DEG,
-        this.tilt * 9 * DEG * awake +
-          (this.paralinguistic.headTiltDeg +
-            this.audioCueSmoothed.headTiltDeg * 0.45 +
-            this.speechCueBoost.headTiltDeg) *
-            DEG *
-            awake +
-          drift * 1.5 * DEG +
-          this.attention * 5 * DEG +
-          motion.think * 11 * DEG +
-          motion.shrug * 7 * DEG +
-          this.sleep * 6 * DEG +
-          (this.touchSquishDeg * 0.4 + musicRoll * 0.3) * DEG,
-      ),
-    );
+    this.lastClipLayeredGazeActive = clipDrivingBody;
+    if (!clipDrivingBody) {
+      this.dockFacingDeg = approach(this.dockFacingDeg, this.dockFacingDegTarget * awake, 3, dt);
+      this.tilt = approach(this.tilt, mood === "thinking" ? 1 : 0, 3, dt);
+      this.lookUp = approach(this.lookUp, mood === "thinking" ? 1 : mood === "sad" ? -1 : 0, 3, dt);
 
-    const shoulderBreath = breath * 1.1 * DEG + motion.shrug * 14 * DEG;
-    rig.setBoneRotation("leftShoulder", Quaternion.RotationYawPitchRoll(0, 0, shoulderBreath));
-    rig.setBoneRotation("rightShoulder", Quaternion.RotationYawPitchRoll(0, 0, -shoulderBreath));
+      this.paralinguistic.leanForward = approach(
+        this.paralinguistic.leanForward,
+        this.paralinguisticTarget.leanForward,
+        4,
+        dt,
+      );
+      this.paralinguistic.headTiltDeg = approach(
+        this.paralinguistic.headTiltDeg,
+        this.paralinguisticTarget.headTiltDeg,
+        4,
+        dt,
+      );
+      this.paralinguistic.energyScale = approach(
+        this.paralinguistic.energyScale,
+        this.paralinguisticTarget.energyScale,
+        4,
+        dt,
+      );
+      const effectiveEnergy = this.paralinguistic.energyScale * companionMod.postureEnergyScale;
+      const effectiveBreathing = this.breathingScale * companionMod.breathAmplitudeScale;
+      const { breath, sway, weightShift, drift } = evaluateIdleLoop(
+        this.idlePreset,
+        t * companionMod.breathCadenceScale,
+        awake,
+        this.sleep,
+        effectiveBreathing,
+        this.talkGestureScale,
+        effectiveEnergy,
+      );
+      const musicYaw = musicFrame?.active ? musicFrame.swayYawDeg * awake : 0;
+      const musicRoll = musicFrame?.active ? musicFrame.swayRollDeg * awake : 0;
+      const musicNod = musicFrame?.active ? musicFrame.headNodDeg * awake : 0;
+      const listenNod = this.attention * Math.sin(t * 3.1) * 1.6;
+      const seatedPeek = computeSeatedAndPeekBones({
+        seatedBlend: procPose.seatedBlend,
+        edgePeekBlend: procPose.edgePeekBlend,
+        edgePeekSide: this.whisperPeekSide,
+        elapsedSec: t,
+        awake,
+        energy: effectiveEnergy,
+        reducedMotion: this.reducedMotion,
+      });
+      const lean =
+        -this.attention * 3 -
+        this.paralinguistic.leanForward * 4 * awake +
+        procPose.spinePitchDeg * 0.45 * awake +
+        motion.perk * 2 -
+        motion.bow * 22 -
+        this.sleep * 4 +
+        seatedPeek.upperPitchDeg;
 
-    const armDrop = 36 * DEG + breath * 0.6 * DEG - motion.perk * 7 * DEG - motion.shrug * 12 * DEG;
-    const elbowForward = 14 * DEG + breath * 0.8 * DEG;
-    const elbowIn = 8 * DEG;
-    const rightBusy = Math.max(motion.wave, motion.think, motion.point, motion.salute, motion.cheer, motion.shrug);
-    const leftBusy = Math.max(motion.cheer, motion.shrug);
-    const rightEase = 1 - rightBusy;
-    const leftEase = 1 - leftBusy;
+      rig.setBoneRotation("eyes", eyeRotation);
+      rig.setBoneRotation("leftEye", eyeRotation.clone());
+      rig.setBoneRotation("rightEye", eyeRotation.clone());
 
-    rig.setBoneRotation(
-      "leftArm",
-      Quaternion.RotationYawPitchRoll(
-        motion.cheer * 14 * DEG,
-        0,
-        -armDrop + motion.cheer * 78 * DEG - motion.shrug * 10 * DEG,
-      ),
-    );
-    rig.setBoneRotation(
-      "leftElbow",
-      Quaternion.RotationYawPitchRoll(
-        elbowForward * leftEase,
-        0,
-        -elbowIn * leftEase + motion.cheer * (58 - motion.waveSwing * 22) * DEG - motion.shrug * 35 * DEG,
-      ),
-    );
-
-    rig.setBoneRotation(
-      "rightArm",
-      Quaternion.RotationYawPitchRoll(
-        (motion.wave * -15 + motion.point * -32 + motion.think * -24 + motion.salute * -28 + motion.cheer * -14) * DEG,
-        motion.point * -38 * DEG,
-        armDrop - (motion.wave * 86 + motion.cheer * 78 + motion.salute * 68 + motion.think * 42 + motion.point * 44) * DEG,
-      ),
-    );
-    rig.setBoneRotation(
-      "rightElbow",
-      Quaternion.RotationYawPitchRoll(
-        -elbowForward * rightEase,
-        0,
-        elbowIn * rightEase +
-          (motion.wave * (-70 + motion.waveSwing * 28) +
-            motion.cheer * (-58 + motion.waveSwing * 22) +
-            motion.salute * -105 +
-            motion.think * -92 +
-            motion.point * 6 +
-            motion.shrug * 35) *
+      rig.setBoneRotation(
+        "hips",
+        Quaternion.RotationYawPitchRoll(
+          (weightShift * 0.9 + musicYaw * 0.35) * DEG,
+          seatedPeek.hipsPitchDeg * DEG,
+          (weightShift * 0.7 + musicRoll * 0.35) * DEG,
+        ),
+      );
+      const parallaxYaw = hologramActive ? 0 : this.webcamParallax.yawDeg * awake;
+      rig.setBoneRotation(
+        "upper",
+        Quaternion.RotationYawPitchRoll(
+          (sway * 1.2 +
+            this.spineGaze.x * 4.2 +
+            (this.dockFacingDeg + parallaxYaw * 0.75) * 0.45 +
+            musicYaw * 0.55 +
+            seatedPeek.upperYawDeg) *
+            DEG -
+            motion.point * 7 * DEG,
+          (breath * 0.75 + lean + this.spineGaze.y * 1.8) * DEG,
+          (drift * 0.8 - weightShift * 0.5 + musicRoll * 0.5 + seatedPeek.upperRollDeg) * DEG,
+        ),
+      );
+      rig.setBoneRotation(
+        "neck",
+        Quaternion.RotationYawPitchRoll(
+          (this.gaze.x * 6 + this.dockFacingDeg * 0.25 + parallaxYaw * 0.25) * DEG,
+          (this.gaze.y * 3 - motion.bow * 6 + this.touchSquishDeg * 0.35 + musicNod * 0.35) * DEG,
+          this.touchSquishDeg * 0.25 * DEG,
+        ),
+      );
+      rig.setBoneRotation(
+        "head",
+        Quaternion.RotationYawPitchRoll(
+          (procPose.headYawDeg * 0.42 +
+            parallaxYaw * 0.4 +
+            sway * 1.5 +
+            motion.shake * 12 +
+            motion.think * 6 +
+            seatedPeek.headYawDeg) *
             DEG,
-      ),
-    );
+          (procPose.headPitchDeg * 0.52 +
+            this.lookUp * 6 * awake -
+            breath * 0.5 -
+            (motion.nod * 9 +
+              listenNod +
+              motion.bow * 14 +
+              musicNod * 0.65 +
+              this.audioCueSmoothed.nodDrive * 4.5) -
+            this.sleep * 20 +
+            this.startle * 6 +
+            this.touchSquishDeg * 0.65) *
+            DEG,
+          (this.tilt * 9 * awake +
+            procPose.headTiltDeg * 0.5 * awake +
+            companionMod.warmTiltDeg * awake +
+            (this.paralinguistic.headTiltDeg +
+              this.audioCueSmoothed.headTiltDeg * 0.45 +
+              this.speechCueBoost.headTiltDeg) *
+              awake +
+            drift * 1.5 +
+            this.attention * 5 +
+            motion.think * 11 +
+            motion.shrug * 7 +
+            this.sleep * 6 +
+            this.touchSquishDeg * 0.4 +
+            musicRoll * 0.3 +
+            seatedPeek.headRollDeg) *
+            DEG,
+        ),
+      );
 
+      const shoulderBreath = breath * 1.1 * DEG + motion.shrug * 14 * DEG;
+      rig.setBoneRotation("leftShoulder", Quaternion.RotationYawPitchRoll(0, 0, shoulderBreath));
+      rig.setBoneRotation("rightShoulder", Quaternion.RotationYawPitchRoll(0, 0, -shoulderBreath));
+
+      const armDrop = 36 * DEG + breath * 0.6 * DEG - motion.perk * 7 * DEG - motion.shrug * 12 * DEG;
+      const elbowForward = 14 * DEG + breath * 0.8 * DEG;
+      const elbowIn = 8 * DEG;
+      const rightBusy = Math.max(motion.wave, motion.think, motion.point, motion.salute, motion.cheer, motion.shrug);
+      const leftBusy = Math.max(motion.cheer, motion.shrug);
+      const rightEase = 1 - rightBusy;
+      const leftEase = 1 - leftBusy;
+
+      rig.setBoneRotation(
+        "leftArm",
+        Quaternion.RotationYawPitchRoll(
+          motion.cheer * 14 * DEG,
+          0,
+          -armDrop + motion.cheer * 78 * DEG - motion.shrug * 10 * DEG,
+        ),
+      );
+      rig.setBoneRotation(
+        "leftElbow",
+        Quaternion.RotationYawPitchRoll(
+          elbowForward * leftEase,
+          0,
+          -elbowIn * leftEase + motion.cheer * (58 - motion.waveSwing * 22) * DEG - motion.shrug * 35 * DEG,
+        ),
+      );
+
+      rig.setBoneRotation(
+        "rightArm",
+        Quaternion.RotationYawPitchRoll(
+          (motion.wave * -15 + motion.point * -32 + motion.think * -24 + motion.salute * -28 + motion.cheer * -14) * DEG,
+          motion.point * -38 * DEG,
+          armDrop - (motion.wave * 86 + motion.cheer * 78 + motion.salute * 68 + motion.think * 42 + motion.point * 44) * DEG,
+        ),
+      );
+      rig.setBoneRotation(
+        "rightElbow",
+        Quaternion.RotationYawPitchRoll(
+          -elbowForward * rightEase,
+          0,
+          elbowIn * rightEase +
+            (motion.wave * (-70 + motion.waveSwing * 28) +
+              motion.cheer * (-58 + motion.waveSwing * 22) +
+              motion.salute * -105 +
+              motion.think * -92 +
+              motion.point * 6 +
+              motion.shrug * 35) *
+              DEG,
+        ),
+      );
+
+      // Drive extended lower-body & hand bones for seated titlebar-top perch and whisper edge-peek.
+      rig.setBoneRotation(
+        "leftUpperLeg",
+        new Quaternion(
+          seatedPeek.leftUpperLeg[0],
+          seatedPeek.leftUpperLeg[1],
+          seatedPeek.leftUpperLeg[2],
+          seatedPeek.leftUpperLeg[3],
+        ),
+      );
+      rig.setBoneRotation(
+        "rightUpperLeg",
+        new Quaternion(
+          seatedPeek.rightUpperLeg[0],
+          seatedPeek.rightUpperLeg[1],
+          seatedPeek.rightUpperLeg[2],
+          seatedPeek.rightUpperLeg[3],
+        ),
+      );
+      rig.setBoneRotation(
+        "leftLowerLeg",
+        new Quaternion(
+          seatedPeek.leftLowerLeg[0],
+          seatedPeek.leftLowerLeg[1],
+          seatedPeek.leftLowerLeg[2],
+          seatedPeek.leftLowerLeg[3],
+        ),
+      );
+      rig.setBoneRotation(
+        "rightLowerLeg",
+        new Quaternion(
+          seatedPeek.rightLowerLeg[0],
+          seatedPeek.rightLowerLeg[1],
+          seatedPeek.rightLowerLeg[2],
+          seatedPeek.rightLowerLeg[3],
+        ),
+      );
+      rig.setBoneRotation(
+        "leftFoot",
+        new Quaternion(
+          seatedPeek.leftFoot[0],
+          seatedPeek.leftFoot[1],
+          seatedPeek.leftFoot[2],
+          seatedPeek.leftFoot[3],
+        ),
+      );
+      rig.setBoneRotation(
+        "rightFoot",
+        new Quaternion(
+          seatedPeek.rightFoot[0],
+          seatedPeek.rightFoot[1],
+          seatedPeek.rightFoot[2],
+          seatedPeek.rightFoot[3],
+        ),
+      );
+      rig.setBoneRotation(
+        "leftHand",
+        new Quaternion(
+          seatedPeek.leftHand[0],
+          seatedPeek.leftHand[1],
+          seatedPeek.leftHand[2],
+          seatedPeek.leftHand[3],
+        ),
+      );
+      rig.setBoneRotation(
+        "rightHand",
+        new Quaternion(
+          seatedPeek.rightHand[0],
+          seatedPeek.rightHand[1],
+          seatedPeek.rightHand[2],
+          seatedPeek.rightHand[3],
+        ),
+      );
+    }
+
+    this.stepTransientProps(t, musicFrame);
     this.runStageLayers(dt);
     if (!physicsPaused) {
       rig.stepPhysics(dt, windSample.vector);
@@ -4686,6 +5458,7 @@ export class Stage {
     this.yield2DSource = "none";
     this.yield2DManifestName = null;
     this.cortanaHologram.dispose();
+    this.disposeTransientProps();
     this.hologramEnabled = false;
     this.activeWindowDir = null;
     if (this.hologramWebcamDriverCleanup) {
@@ -4706,6 +5479,25 @@ export class Stage {
     this.resizeObserver = null;
     this.disposeRoomScene();
     this.clearModel();
+    if (this.mmdRuntime) {
+      try {
+        this.mmdRuntime.dispose(this.scene);
+      } catch {
+        // Ignore already-disposed runtime cleanly.
+      }
+      this.mmdRuntime = null;
+      this.mmdRuntimeHasPhysics = false;
+    }
+    if (this.physicsRuntime) {
+      try {
+        if (this.physicsRegistered) this.physicsRuntime.unregister();
+      } catch {
+        // Ignore already-unregistered physics runtime cleanly.
+      }
+      this.physicsRuntime = null;
+      this.bulletPhysics = null;
+      this.physicsRegistered = false;
+    }
     this.engine.dispose();
   }
 

@@ -66,14 +66,28 @@ import {
   type ControlsIslandController,
   type StageLightingMood,
 } from "./controlsIsland.ts";
+import {
+  createLiveUndoChipsController,
+  createMissionHudController,
+  type LiveUndoChipsController,
+  type MissionHudController,
+  type MissionHudUpdate,
+  type SnapshotCapturedEvent,
+  type SnapshotUndoResult,
+} from "./stageHud.ts";
 import type { CortanaHologramOptions } from "./hologramShader.ts";
 import { HologramWebcamDriver, type WebcamWorkerPortLike } from "./hologramWebcam.ts";
 import { getBundledYield2DOptions } from "./bundled2dRig.ts";
-import { computeComposedIgnoreMouseEvents, setCoachGuideState, Stage } from "./stage.ts";
+import {
+  computeComposedIgnoreMouseEvents,
+  setCoachGuideState,
+  Stage,
+  type StageCompanionStateEnums,
+} from "./stage.ts";
 import { VoiceIO } from "./voice.ts";
 
 /**
- * Optional Phase 1 / Phase 3 preload bridge hooks wired in `src/preload/index.ts`.
+ * Optional Phase 1 / Phase 3 / Phase 4 preload bridge hooks wired in `src/preload/index.ts`.
  * Kept optional here so `main.ts` compiles cleanly both standalone and after integration.
  */
 interface Phase1StageBridgeHooks {
@@ -88,6 +102,11 @@ interface Phase1StageBridgeHooks {
   onStageSuspend?: (listener: (suspended: boolean) => void) => unknown;
   setHologramShaderEnabled?: (enabled: boolean) => void;
   setLiveSubtitlesEnabled?: (enabled: boolean) => void;
+  onCompanionStateEnums?: (listener: (state: Partial<StageCompanionStateEnums>) => void) => unknown;
+  onMissionUpdate?: (listener: (update: MissionHudUpdate | null) => void) => unknown;
+  missionAction?: (action: "pause" | "resume" | "cancel", missionId: string) => void | Promise<void>;
+  onSnapshotCaptured?: (listener: (event: SnapshotCapturedEvent) => void) => unknown;
+  undoSnapshot?: (snapshotId: string) => Promise<SnapshotUndoResult>;
 }
 
 declare global {
@@ -203,6 +222,8 @@ let activeJobsCount = 0;
 let currentActivityLabel: string | null = null;
 let toolStepsThisTurn = false;
 let avatarOnly = false;
+let missionHud: MissionHudController | null = null;
+let liveUndoChips: LiveUndoChipsController | null = null;
 let clickThrough = false;
 let windowMode: "floating" | "solid-docked" = "floating";
 let quietMode = false;
@@ -473,8 +494,15 @@ function liveHasContent(): boolean {
     !activity.hidden ||
     contextTainted ||
     (taintContextPill !== null && !taintContextPill.hidden) ||
-    (wakeupCard !== null && !wakeupCard.hidden)
+    (wakeupCard !== null && !wakeupCard.hidden) ||
+    (liveUndoChips !== null && liveUndoChips.count() > 0)
   );
+}
+
+function syncLiveFooterVisibility(): void {
+  const hasReplyActions = replyText !== "" && !reply.classList.contains("is-error");
+  const hasUndoChips = (liveUndoChips?.count() ?? 0) > 0;
+  liveFooter.hidden = !hasReplyActions && !hasUndoChips;
 }
 
 function showBalloon(): void {
@@ -500,7 +528,7 @@ function setReply(text: string, isError = false): void {
   reply.classList.toggle("is-error", isError);
   reply.innerHTML = renderMarkdown(text);
   enhanceCodeBlocks(reply, (code) => bridge.copyText(code));
-  liveFooter.hidden = true;
+  syncLiveFooterVisibility();
   closeLiveOverflowMenu();
   // Something put up whole (an error, the notice) is read out once; a reply that is
   // being written is read out when it is finished, not as each word lands.
@@ -1788,7 +1816,8 @@ function onBrainEvent(event: BrainEvent): void {
         lastProactiveReplyAt = event.initiated ? Date.now() : null;
         toolStepsThisTurn = false;
         stage?.resetSpeechChoreography?.();
-        liveFooter.hidden = true;
+        stage?.setWhisperPeek?.(false);
+        syncLiveFooterVisibility();
         window.clearTimeout(faceResetTimer);
         // What was said to her is matched to this reply: from the PC or from another device,
         // each from its own list. A thing she brings up herself has none.
@@ -1804,7 +1833,7 @@ function onBrainEvent(event: BrainEvent): void {
         setActivity(null);
         reply.classList.remove("is-streaming");
         finishEntry();
-        liveFooter.hidden = replyText === "" || reply.classList.contains("is-error");
+        syncLiveFooterVisibility();
         if (logOpen) clearLive();
         else if (!liveHasContent()) hideBalloon();
         window.clearTimeout(faceResetTimer);
@@ -1866,7 +1895,7 @@ function onBrainEvent(event: BrainEvent): void {
       // The whole reply, read out once now that it is finished.
       reply.innerHTML = renderMarkdown(replyText);
       enhanceCodeBlocks(reply, (code) => bridge.copyText(code));
-      liveFooter.hidden = replyText === "" || reply.classList.contains("is-error");
+      syncLiveFooterVisibility();
       replyAloud.textContent = reply.textContent ?? "";
       break;
     case "mood":
@@ -1999,6 +2028,12 @@ function onVoiceEvent(event: VoiceEvent): void {
       break;
     }
     case "audio": {
+      const whisperTurn =
+        typeof event.gainScale === "number" &&
+        Number.isFinite(event.gainScale) &&
+        event.gainScale > 0 &&
+        event.gainScale <= 0.65;
+      stage?.setWhisperPeek?.(whisperTurn);
       const scheduled = voice.play(event.samples, event.sampleRate, {
         ...(event.gainScale !== undefined ? { gainScale: event.gainScale } : {}),
         ...(event.chunkId !== undefined ? { chunkId: event.chunkId } : {}),
@@ -2022,6 +2057,7 @@ function onVoiceEvent(event: VoiceEvent): void {
     case "stop":
       voice.stopPlayback();
       stage?.clearVisemes?.();
+      stage?.setWhisperPeek?.(false);
       break;
     case "error":
       setReply(event.message, true);
@@ -2075,9 +2111,12 @@ framingReset.addEventListener("click", () => {
   scheduleFramingSave(reset);
 });
 framingTuneToggle.addEventListener("click", () => {
-  const open = framingPopover.hidden;
+  const open = Boolean(framingPopover.hidden);
+  const emotePop = document.getElementById("emote-popover");
+  if (open && emotePop) emotePop.hidden = true;
   framingPopover.hidden = !open;
   document.body.dataset["framingOpen"] = String(open);
+  controlsIsland?.setPopoverPinned(open);
   framingTuneToggle.setAttribute("aria-expanded", String(open));
 });
 framingRim.addEventListener("input", () => {
@@ -2126,6 +2165,7 @@ const INTERACTIVE_UI_IDS = [
   "controls-island",
   "framing-popover",
   "emote-popover",
+  "mission-hud-pill",
   "status-pill",
   "mic",
   "log-toggle",
@@ -2140,6 +2180,13 @@ function isPointOverInteractiveUi(clientX: number, clientY: number): boolean {
   for (const id of INTERACTIVE_UI_IDS) {
     const el = document.getElementById(id);
     if (!el || el.hidden) continue;
+    if (
+      id === "controls-island" &&
+      el.dataset["dockVisible"] === "false" &&
+      document.body.dataset["framingOpen"] !== "true"
+    ) {
+      continue;
+    }
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) continue;
     if (
@@ -2415,10 +2462,12 @@ function wireEmotePopover(): void {
   if (!toggleBtn || !popover || !grid) return;
 
   toggleBtn.addEventListener("click", () => {
-    const opening = popover.hidden;
+    const opening = Boolean(popover.hidden);
     const framingPop = document.getElementById("framing-popover");
     if (opening && framingPop) framingPop.hidden = true;
     popover.hidden = !opening;
+    document.body.dataset["framingOpen"] = String(opening);
+    controlsIsland?.setPopoverPinned(opening);
     toggleBtn.setAttribute("aria-expanded", String(opening));
   });
 
@@ -2678,7 +2727,64 @@ async function start(): Promise<void> {
     musicReactive?: boolean;
     stageYield2D?: boolean;
     stageSuspended?: boolean;
+    companionState?: Partial<StageCompanionStateEnums>;
+    missionPropActive?: boolean;
   } = {};
+  phase1Bridge.onCompanionStateEnums?.((state) => {
+    pendingPhase1.companionState = state;
+    stage?.setCompanionStateEnums?.(state);
+  });
+  const missionRoot = document.getElementById("mission-hud-pill");
+  const missionToggle = document.getElementById("mission-hud-toggle") as HTMLButtonElement | null;
+  const missionStep = document.getElementById("mission-hud-step");
+  const missionControls = document.getElementById("mission-hud-controls");
+  const missionPause = document.getElementById("mission-hud-pause") as HTMLButtonElement | null;
+  const missionCancel = document.getElementById("mission-hud-cancel") as HTMLButtonElement | null;
+  if (missionRoot && missionToggle && missionStep && missionControls && missionPause && missionCancel) {
+    missionHud = createMissionHudController(
+      {
+        root: missionRoot,
+        toggleBtn: missionToggle,
+        stepLabel: missionStep,
+        controlsWrap: missionControls,
+        pauseResumeBtn: missionPause,
+        cancelBtn: missionCancel,
+      },
+      {
+        onAction: (action, missionId) => {
+          if (typeof phase1Bridge.missionAction === "function") {
+            return phase1Bridge.missionAction(action, missionId);
+          }
+          if (action === "cancel") bridge.interrupt();
+        },
+        onMissionPropChange: (active) => {
+          pendingPhase1.missionPropActive = active;
+          stage?.setMissionPropActive?.(active);
+        },
+      },
+    );
+    phase1Bridge.onMissionUpdate?.((update) => {
+      missionHud?.update(update);
+    });
+  }
+  const liveUndoContainer = document.getElementById("live-undo-chips");
+  if (liveUndoContainer) {
+    liveUndoChips = createLiveUndoChipsController(liveUndoContainer, {
+      onUndo: async (snapshotId) => {
+        if (typeof phase1Bridge.undoSnapshot === "function") {
+          return phase1Bridge.undoSnapshot(snapshotId);
+        }
+        return { ok: false, message: "Undo bridge unavailable." };
+      },
+      onChange: (count) => {
+        syncLiveFooterVisibility();
+        if (count > 0) showBalloon();
+      },
+    });
+    phase1Bridge.onSnapshotCaptured?.((event) => {
+      liveUndoChips?.pushSnapshot(event);
+    });
+  }
   phase1Bridge.onDesktopCursorDirection?.((dir) => {
     stage?.setDesktopCursorDirection?.(dir.dx, dir.dy);
   });
@@ -2811,6 +2917,12 @@ async function start(): Promise<void> {
     }
     if (pendingPhase1.stageSuspended !== undefined) {
       stage.suspendRender?.(pendingPhase1.stageSuspended);
+    }
+    if (pendingPhase1.companionState !== undefined) {
+      stage.setCompanionStateEnums?.(pendingPhase1.companionState);
+    }
+    if (pendingPhase1.missionPropActive !== undefined) {
+      stage.setMissionPropActive?.(pendingPhase1.missionPropActive);
     }
     stage.onWebcamStatusChange((status) => {
       const pauseReason = effectiveWebcamPauseReason();
