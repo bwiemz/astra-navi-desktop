@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type * as TransformersModule from "@huggingface/transformers";
 import type { RawImage } from "@huggingface/transformers";
 import { loadFromVerifiedHub } from "./verifiedHub.ts";
-import sharp from "sharp";
+import { loadSharp } from "./lazySharp.ts";
 import type { Control } from "./hands.ts";
 import {
   HELPER_MODELS,
@@ -289,6 +289,7 @@ const SMALL_PICTURE_WIDTH = 1100;
  */
 async function enlargeIfSmall(file: string): Promise<void> {
   try {
+    const sharp = await loadSharp();
     const meta = await sharp(file).metadata();
     const width = meta.width ?? 0;
     const height = meta.height ?? 0;
@@ -670,6 +671,7 @@ export class Sight {
         ...(options.window.app ? { app: options.window.app } : {}),
         ...(options.window.title ? { title: options.window.title } : {}),
       });
+      const sharp = await loadSharp();
       const meta = await sharp(screenFile).metadata();
       const screenW = meta.width ?? options.desktop.width;
       const screenH = meta.height ?? options.desktop.height;
@@ -824,6 +826,7 @@ export class Sight {
         ...(options.window.app ? { app: options.window.app } : {}),
         ...(options.window.title ? { title: options.window.title } : {}),
       });
+      const sharp = await loadSharp();
       const meta = await sharp(screenFile).metadata();
       const screenW = meta.width ?? options.desktop.width;
       const screenH = meta.height ?? options.desktop.height;
@@ -956,6 +959,7 @@ export class Sight {
     try {
       await this.captureWholeScreen(file, signal);
       this.noteVisualCapture({ source: "find_on_screen" });
+      const sharp = await loadSharp();
       const meta = await sharp(file).metadata();
       const screen = { width: meta.width ?? 0, height: meta.height ?? 0 };
       if (screen.width <= 0 || screen.height <= 0) return [];
@@ -1048,6 +1052,7 @@ export class Sight {
   ): Promise<Seen & { width?: number; height?: number }> {
     const source: VisualCaptureSource = options?.source ?? "phone_camera";
     const latch = this.noteVisualCapture({ source });
+    const sharp = await loadSharp();
     const meta = await sharp(imageBytes, { limitInputPixels: 25_000_000 }).metadata();
     const width = meta.width && meta.width > 0 ? meta.width : undefined;
     const height = meta.height && meta.height > 0 ? meta.height : undefined;

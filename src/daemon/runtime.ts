@@ -1067,17 +1067,19 @@ export class AstraDaemon {
     const stationResult = station
       ? await station.revokeDeviceEverywhere(clean, opts)
       : null;
-    let gossipQueued = false;
-    try {
-      if (this.syncConnectors.getSyncEngine() || this.config.value.wave2.lanPeers.length > 0) {
-        const { engine } = this.ensureSyncSubsystem();
-        if (clean && clean !== engine.nodeId) {
-          engine.issueRevocationRecord(clean, opts?.reason ?? "owner-revoke-everywhere");
-          gossipQueued = true;
+    let gossipQueued = stationResult?.hookNotified === true;
+    if (!gossipQueued) {
+      try {
+        if (this.syncConnectors.getSyncEngine() || this.config.value.wave2.lanPeers.length > 0) {
+          const { engine } = this.ensureSyncSubsystem();
+          if (clean && clean !== engine.nodeId) {
+            engine.issueRevocationRecord(clean, opts?.reason ?? "owner-revoke-everywhere");
+            gossipQueued = true;
+          }
         }
+      } catch {
+        // Sync subsystem may not be unlocked/initialized; Station revocation still succeeded.
       }
-    } catch {
-      // Sync subsystem may not be unlocked/initialized; Station revocation still succeeded.
     }
     this.uiBridge.onPresenceChanged?.();
     return {
@@ -4941,6 +4943,17 @@ export class AstraDaemon {
           },
           (event, evParams) => ctx.emitEvent(event, evParams),
         );
+      },
+      "devices.revokeEverywhere": async (params) => {
+        const deviceId = typeof params["deviceId"] === "string" ? params["deviceId"].trim() : "";
+        if (!deviceId) {
+          throw new Error('devices.revokeEverywhere requires a non-empty "deviceId".');
+        }
+        const reason =
+          typeof params["reason"] === "string" && params["reason"].trim().length > 0
+            ? params["reason"].trim().slice(0, 160)
+            : undefined;
+        return this.revokeDeviceEverywhere(deviceId, reason ? { reason } : undefined);
       },
       ...this.companion.buildRpcHandlers(),
       ...this.cloudCascade.buildRpcHandlers(),

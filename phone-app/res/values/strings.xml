@@ -124,6 +124,7 @@
     <string name="qr_scanner_no_camera">Camera permission or hardware is unavailable.</string>
     <string name="ptt_stream_opus_button">Start 20ms Opus Voice Stream</string>
     <string name="ptt_stream_stop_button">Stop Opus Stream</string>
+    <string name="ptt_stream_disconnect_button">Disconnect Opus Stream</string>
     <string name="ptt_barge_in_button">Interrupt (Barge-In)</string>
     <string name="ptt_state_streaming">Streaming 20ms Opus…</string>
     <string name="ptt_state_interrupted">Interrupted (barge-in)</string>

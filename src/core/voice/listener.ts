@@ -1,4 +1,5 @@
-import { AutoModel, env, pipeline, Tensor } from "@huggingface/transformers";
+import type * as TransformersModule from "@huggingface/transformers";
+import type { Tensor } from "@huggingface/transformers";
 import {
   extractVoicePrint,
   type HouseholdIsolationManager,
@@ -1022,14 +1023,18 @@ type Transcriber = ((
  */
 export class Listener {
   private readonly options: ListenerOptions;
-  private models: Promise<{ vad: VadModel; transcribe: Transcriber }> | null = null;
-  private loadedModels: { vad: VadModel; transcribe: Transcriber } | null = null;
-  private vadState = new Tensor("float32", new Float32Array(2 * 128), [2, 1, 128]);
-  private readonly sampleRateTensor = new Tensor(
-    "int64",
-    BigInt64Array.from([BigInt(SAMPLE_RATE)]),
-    [],
-  );
+  private models: Promise<{
+    vad: VadModel;
+    transcribe: Transcriber;
+    TensorCtor: typeof TransformersModule.Tensor;
+  }> | null = null;
+  private loadedModels: {
+    vad: VadModel;
+    transcribe: Transcriber;
+    TensorCtor: typeof TransformersModule.Tensor;
+  } | null = null;
+  private vadState: Tensor | null = null;
+  private sampleRateTensor: Tensor | null = null;
   private leftover = new Float32Array(0);
   private preRoll: Float32Array[] = [];
   private utterance: Float32Array[] = [];
@@ -1158,11 +1163,15 @@ export class Listener {
     this.speechMs = 0;
     this.silenceMs = 0;
     this.announcedStart = false;
-    this.vadState = new Tensor("float32", new Float32Array(2 * 128), [2, 1, 128]);
+    this.vadState = null;
     this.options.streamingAsrGate?.reset();
   }
 
-  private load(): Promise<{ vad: VadModel; transcribe: Transcriber }> {
+  private load(): Promise<{
+    vad: VadModel;
+    transcribe: Transcriber;
+    TensorCtor: typeof TransformersModule.Tensor;
+  }> {
     if (!this.models) {
       const stt = this.options.language === null ? ENGLISH_STT_MODEL : MULTILINGUAL_STT_MODEL;
       // Not here and not allowed: refused before the library is asked, so nothing is fetched.
@@ -1182,74 +1191,76 @@ export class Listener {
           [stt]: mayDownload(stt === ENGLISH_STT_MODEL ? "moonshine" : "whisper"),
         },
       };
-      this.models = loadFromVerifiedHub(env, options, async () => {
-        const pool = this.resolveOnnxPool();
-        const sttId = this.sttPoolSessionId();
-        const sttRamBytes = (stt.includes("moonshine") ? 140 : 340) * MIB;
-        if (pool) {
-          await pool.prepareAllocation({
-            id: "voice:vad",
-            label: "Silero VAD (ONNX)",
-            estimatedRamBytes: 18 * MIB,
-          });
-          await pool.prepareAllocation({
-            id: sttId,
-            label: stt.includes("moonshine")
-              ? "Moonshine Base STT (ONNX q8)"
-              : "Whisper Small STT (ONNX)",
-            estimatedRamBytes: sttRamBytes,
-          });
-        }
-        const vad = (await AutoModel.from_pretrained(VAD_MODEL, {
-          // The detector is a plain ONNX graph with no model class of its own.
-          config: { model_type: "custom" } as never,
-          dtype: "fp32",
-        })) as unknown as VadModel;
-        const transcribe = (await pipeline("automatic-speech-recognition", stt, {
-          device: "cpu",
-          dtype: stt.includes("moonshine")
-            ? "q8"
-            : { encoder_model: "fp32", decoder_model_merged: "q8" },
-        })) as unknown as Transcriber;
-        const loaded = { vad, transcribe };
-        this.loadedModels = loaded;
-        if (pool) {
-          const disposeLoaded = async (): Promise<void> => {
-            if (this.loadedModels !== loaded) return;
-            this.models = null;
-            this.loadedModels = null;
-            pool.unregister("voice:vad");
-            pool.unregister(sttId);
-            await loaded.vad.dispose?.();
-            await loaded.transcribe.dispose?.();
-          };
-          const vadReg: OnnxPoolRegistration = {
-            id: "voice:vad",
-            label: "Silero VAD (ONNX)",
-            owner: "listener",
-            executionProvider: "cpu",
-            estimatedRamBytes: 18 * MIB,
-            estimatedVramBytes: 0,
-            priority: 20,
-            dispose: disposeLoaded,
-          };
-          const sttReg: OnnxPoolRegistration = {
-            id: sttId,
-            label: stt.includes("moonshine")
-              ? "Moonshine Base STT (ONNX q8)"
-              : "Whisper Small STT (ONNX)",
-            owner: "listener",
-            executionProvider: "cpu",
-            estimatedRamBytes: sttRamBytes,
-            estimatedVramBytes: 0,
-            priority: 12,
-            dispose: disposeLoaded,
-          };
-          pool.register(vadReg);
-          pool.register(sttReg);
-        }
-        return loaded;
-      });
+      this.models = import("@huggingface/transformers").then(({ AutoModel, env, pipeline, Tensor }) =>
+        loadFromVerifiedHub(env, options, async () => {
+          const pool = this.resolveOnnxPool();
+          const sttId = this.sttPoolSessionId();
+          const sttRamBytes = (stt.includes("moonshine") ? 140 : 340) * MIB;
+          if (pool) {
+            await pool.prepareAllocation({
+              id: "voice:vad",
+              label: "Silero VAD (ONNX)",
+              estimatedRamBytes: 18 * MIB,
+            });
+            await pool.prepareAllocation({
+              id: sttId,
+              label: stt.includes("moonshine")
+                ? "Moonshine Base STT (ONNX q8)"
+                : "Whisper Small STT (ONNX)",
+              estimatedRamBytes: sttRamBytes,
+            });
+          }
+          const vad = (await AutoModel.from_pretrained(VAD_MODEL, {
+            // The detector is a plain ONNX graph with no model class of its own.
+            config: { model_type: "custom" } as never,
+            dtype: "fp32",
+          })) as unknown as VadModel;
+          const transcribe = (await pipeline("automatic-speech-recognition", stt, {
+            device: "cpu",
+            dtype: stt.includes("moonshine")
+              ? "q8"
+              : { encoder_model: "fp32", decoder_model_merged: "q8" },
+          })) as unknown as Transcriber;
+          const loaded = { vad, transcribe, TensorCtor: Tensor };
+          this.loadedModels = loaded;
+          if (pool) {
+            const disposeLoaded = async (): Promise<void> => {
+              if (this.loadedModels !== loaded) return;
+              this.models = null;
+              this.loadedModels = null;
+              pool.unregister("voice:vad");
+              pool.unregister(sttId);
+              await loaded.vad.dispose?.();
+              await loaded.transcribe.dispose?.();
+            };
+            const vadReg: OnnxPoolRegistration = {
+              id: "voice:vad",
+              label: "Silero VAD (ONNX)",
+              owner: "listener",
+              executionProvider: "cpu",
+              estimatedRamBytes: 18 * MIB,
+              estimatedVramBytes: 0,
+              priority: 20,
+              dispose: disposeLoaded,
+            };
+            const sttReg: OnnxPoolRegistration = {
+              id: sttId,
+              label: stt.includes("moonshine")
+                ? "Moonshine Base STT (ONNX q8)"
+                : "Whisper Small STT (ONNX)",
+              owner: "listener",
+              executionProvider: "cpu",
+              estimatedRamBytes: sttRamBytes,
+              estimatedVramBytes: 0,
+              priority: 12,
+              dispose: disposeLoaded,
+            };
+            pool.register(vadReg);
+            pool.register(sttReg);
+          }
+          return loaded;
+        }),
+      );
       this.models.catch(() => {
         this.models = null;
         this.loadedModels = null;
@@ -1259,8 +1270,17 @@ export class Listener {
   }
 
   private async process(samples: Float32Array, epoch: number): Promise<void> {
-    const { vad } = await this.load();
+    const loaded = await this.load();
+    const { vad } = loaded;
+    const TensorCtor =
+      loaded.TensorCtor ?? (await import("@huggingface/transformers")).Tensor;
     if (epoch !== this.epoch) return; // the microphone was switched off meanwhile
+    this.vadState ??= new TensorCtor("float32", new Float32Array(2 * 128), [2, 1, 128]);
+    this.sampleRateTensor ??= new TensorCtor(
+      "int64",
+      BigInt64Array.from([BigInt(SAMPLE_RATE)]),
+      [],
+    );
     const joined = new Float32Array(this.leftover.length + samples.length);
     joined.set(this.leftover);
     joined.set(samples, this.leftover.length);
@@ -1275,11 +1295,13 @@ export class Listener {
           frame = this.options.aec.process(frame, ref);
         }
       }
+      const vadState = this.vadState;
+      const sampleRateTensor = this.sampleRateTensor;
       const runVad = () =>
         vad({
-          input: new Tensor("float32", frame, [1, FRAME]),
-          sr: this.sampleRateTensor,
-          state: this.vadState,
+          input: new TensorCtor("float32", frame, [1, FRAME]),
+          sr: sampleRateTensor,
+          state: vadState,
         });
       const result: { output: Tensor; stateN: Tensor } = pool
         ? await pool.withLease("voice:vad", runVad)

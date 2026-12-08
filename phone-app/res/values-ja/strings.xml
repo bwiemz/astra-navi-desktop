@@ -124,6 +124,7 @@
     <string name="qr_scanner_no_camera">カメラ権限またはカメラ機器を利用できません。</string>
     <string name="ptt_stream_opus_button">20ms Opus 音声ストリームを開始</string>
     <string name="ptt_stream_stop_button">Opus ストリームを停止</string>
+    <string name="ptt_stream_disconnect_button">Opus ストリームを切断</string>
     <string name="ptt_barge_in_button">割り込み停止（バージイン）</string>
     <string name="ptt_state_streaming">20ms Opus ストリーミング中…</string>
     <string name="ptt_state_interrupted">割り込み停止しました</string>

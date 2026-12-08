@@ -29,6 +29,8 @@ import type { DoctorReport } from "../core/doctorFix.ts";
 import type { UpdateCheckResult } from "./edition.ts";
 import type {
   CallHushingState,
+  ExpressiveGpuTtsEngine,
+  ExpressiveGpuTtsMode,
   ExpressiveGpuTtsStatus,
   MicDevicePreference,
   MicHotplugState,
@@ -193,6 +195,8 @@ export interface SettingsView {
   voices: string[];
   /** The designed voices have been set up on this computer. */
   designedVoicesReady: boolean;
+  /** Optional >= 16 GB local / pinned-LAN Expressive GPU Voice settings (write-only token never returned). */
+  expressiveGpuTts?: ExpressiveGpuTtsSettingsView;
   speed: number;
   speak: "when-spoken-to" | "always" | "never";
   alwaysListening: boolean;
@@ -631,11 +635,35 @@ export interface StationView {
   openMissions?: { id: string; title: string; state: string; pinned: boolean }[];
 }
 
+export interface ExpressiveGpuTtsSettingsView {
+  enabled: boolean;
+  userConsented: boolean;
+  mode: ExpressiveGpuTtsMode;
+  engine: ExpressiveGpuTtsEngine;
+  endpointUrl: string;
+  pinnedCertSha256: string;
+  /** True when a sealed write-only authToken is stored (the raw token is never returned to Settings). */
+  hasAuthToken: boolean;
+}
+
+export interface ExpressiveGpuTtsSettingsPatch {
+  enabled?: boolean;
+  userConsented?: boolean;
+  mode?: ExpressiveGpuTtsMode | "local_gpu" | "pinned_lan_https";
+  engine?: ExpressiveGpuTtsEngine;
+  endpointUrl?: string;
+  pinnedCertSha256?: string;
+  /** Write-only auth token: non-empty updates sealed secret; omitted/blank preserves unless clearAuthToken is true. */
+  authToken?: string;
+  clearAuthToken?: boolean;
+}
+
 /** A change from the panel: any subset of what can be changed. */
 export interface SettingsPatch {
   brain?: string;
   language?: LanguageCode;
   voice?: { engine: "full" | "light"; design: string };
+  expressiveGpuTts?: ExpressiveGpuTtsSettingsPatch;
   speed?: number;
   speak?: "when-spoken-to" | "always" | "never";
   alwaysListening?: boolean;

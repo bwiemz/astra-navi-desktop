@@ -1,11 +1,11 @@
 import { execFile, type ExecException } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
+import { closeSync, constants as fsConstants, fstatSync, readFileSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { writeFileDurably } from "../core/durableFile.ts";
 import type { EncryptedStore } from "../core/encryptedStore.ts";
-import { openNoFollow } from "../core/noFollowOpen.ts";
+import { openNoFollow, openNoFollowSync } from "../core/noFollowOpen.ts";
 import { withoutSecrets } from "../core/secrets.ts";
 import {
   DEFAULT_TRUSTED_MANIFEST_PUBLIC_KEYS_PEM,
@@ -434,6 +434,50 @@ export class BootCrashTracker {
     this.forbiddenDataDir = options.dataDir ? resolve(options.dataDir) : null;
   }
 
+  private parseLoadedBootHealth(rawText: string): void {
+    const raw = JSON.parse(rawText) as Partial<BootHealthState>;
+    if (raw.version === 1) {
+      this.state = {
+        version: 1,
+        activeBoot: raw.activeBoot ?? null,
+        consecutiveRapidCrashes:
+          typeof raw.consecutiveRapidCrashes === "number" &&
+          Number.isInteger(raw.consecutiveRapidCrashes) &&
+          raw.consecutiveRapidCrashes >= 0
+            ? raw.consecutiveRapidCrashes
+            : 0,
+        rapidCrashTimestampsMs: Array.isArray(raw.rapidCrashTimestampsMs)
+          ? raw.rapidCrashTimestampsMs.filter((n): n is number => typeof n === "number")
+          : [],
+        previousStableVersion:
+          typeof raw.previousStableVersion === "string" ? raw.previousStableVersion : null,
+      };
+    }
+  }
+
+  loadFromDiskSync(): BootHealthState {
+    if (!this.stateFilePath) return this.getState();
+    let fd: number | null = null;
+    try {
+      fd = openNoFollowSync(this.stateFilePath, fsConstants.O_RDONLY);
+      const st = fstatSync(fd);
+      if (st.isFile() && st.size <= MAX_BOOT_HEALTH_BYTES) {
+        this.parseLoadedBootHealth(readFileSync(fd, "utf8"));
+      }
+    } catch {
+      // Missing or unreadable -> retain clean in-memory state.
+    } finally {
+      if (fd !== null) {
+        try {
+          closeSync(fd);
+        } catch {
+          // ignore close errors
+        }
+      }
+    }
+    return this.getState();
+  }
+
   async loadFromDisk(): Promise<BootHealthState> {
     if (!this.stateFilePath) return this.getState();
     try {
@@ -441,24 +485,7 @@ export class BootCrashTracker {
       try {
         const st = await handle.stat();
         if (!st.isFile() || st.size > MAX_BOOT_HEALTH_BYTES) return this.getState();
-        const raw = JSON.parse(await handle.readFile("utf8")) as Partial<BootHealthState>;
-        if (raw.version === 1) {
-          this.state = {
-            version: 1,
-            activeBoot: raw.activeBoot ?? null,
-            consecutiveRapidCrashes:
-              typeof raw.consecutiveRapidCrashes === "number" &&
-              Number.isInteger(raw.consecutiveRapidCrashes) &&
-              raw.consecutiveRapidCrashes >= 0
-                ? raw.consecutiveRapidCrashes
-                : 0,
-            rapidCrashTimestampsMs: Array.isArray(raw.rapidCrashTimestampsMs)
-              ? raw.rapidCrashTimestampsMs.filter((n): n is number => typeof n === "number")
-              : [],
-            previousStableVersion:
-              typeof raw.previousStableVersion === "string" ? raw.previousStableVersion : null,
-          };
-        }
+        this.parseLoadedBootHealth(await handle.readFile("utf8"));
       } finally {
         await handle.close().catch(() => undefined);
       }
@@ -723,6 +750,9 @@ export class AutoUpdaterController {
       ...(options.stagingDir ? { stateFilePath: join(options.stagingDir, "boot-health.json") } : {}),
       ...(options.dataDir ? { dataDir: options.dataDir } : {}),
     });
+    if (options.stagingDir) {
+      this.bootTracker.loadFromDiskSync();
+    }
 
     this.unsubInhibitors = this.inhibitors.onChange((active) => {
       if (active.length === 0 && this.deferredRestart && this.staged) {
@@ -746,6 +776,9 @@ export class AutoUpdaterController {
       version: this.options.currentVersion,
       ...(previousStableVersion !== undefined ? { previousStableVersion } : {}),
     });
+    if (this.options.stagingDir) {
+      void this.bootTracker.flush().catch(() => undefined);
+    }
     if (assessment.rollbackRecommended) {
       this.options.onRollbackRecommended?.(assessment);
     }
@@ -755,6 +788,9 @@ export class AutoUpdaterController {
 
   recordBootCrash(nowMs?: number): RollbackAssessment {
     const assessment = this.bootTracker.recordBootCrash(nowMs);
+    if (this.options.stagingDir) {
+      void this.bootTracker.flush().catch(() => undefined);
+    }
     if (assessment.rollbackRecommended) {
       this.options.onRollbackRecommended?.(assessment);
     }
@@ -764,7 +800,14 @@ export class AutoUpdaterController {
 
   markBootHealthy(): void {
     this.bootTracker.markBootHealthy();
+    if (this.options.stagingDir) {
+      void this.bootTracker.flush().catch(() => undefined);
+    }
     this.emitState();
+  }
+
+  async flushBootHealth(): Promise<void> {
+    await this.bootTracker.flush();
   }
 
   shouldOfferRollback(): RollbackAssessment {

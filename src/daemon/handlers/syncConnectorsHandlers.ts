@@ -363,6 +363,7 @@ export function createSyncConnectorsHandlers(
             deps.config.value.wave2.lanPeers.find((p) => p.id === peerId)?.publicKeyPem ?? null,
         },
       });
+      void multiPcMesh.missionLease.ensureLoaded().catch(() => undefined);
       return multiPcMesh;
     } catch {
       return null;
@@ -397,7 +398,10 @@ export function createSyncConnectorsHandlers(
     const exclusionPolicy = deps.getMemoryStore()?.getExclusionPolicy() ?? null;
     for (const replica of bridge.getReplicatedCompanionStates()) {
       await companionState
-        .mergeFromPeer(replica, { exclusionPolicy, peerNodeId: replica.originNodeId })
+        .mergeFromPeer(
+          { ...replica, version: 1 },
+          { exclusionPolicy, peerNodeId: replica.originNodeId },
+        )
         .catch(() => undefined);
     }
   }

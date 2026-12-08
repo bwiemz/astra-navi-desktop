@@ -5,7 +5,7 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { cpus, tmpdir } from "node:os";
 import { dirname, extname, join } from "node:path";
 import type * as OrtModule from "onnxruntime-node";
-import sharp from "sharp";
+import { loadSharp } from "./lazySharp.ts";
 import {
   DEFAULT_ONNX_IDLE_EVICT_MS,
   MIB,
@@ -628,6 +628,7 @@ export class FastOcr {
     this.busy += 1;
     if (this.restTimer) clearTimeout(this.restTimer);
     try {
+      const sharp = await loadSharp();
       const meta = await sharp(input).metadata();
       const origW = options.imageSize?.width ?? meta.width ?? 0;
       const origH = options.imageSize?.height ?? meta.height ?? 0;
@@ -682,6 +683,7 @@ export class FastOcr {
     const scale = Math.min(1, DET_MAX_SIDE / Math.max(origW, origH));
     const detW = Math.max(32, Math.round((origW * scale) / 32) * 32);
     const detH = Math.max(32, Math.round((origH * scale) / 32) * 32);
+    const sharp = await loadSharp();
     const { data: rgbDet } = await sharp(input)
       .resize(detW, detH, { fit: "fill" })
       .removeAlpha()
@@ -831,6 +833,7 @@ export class FastOcr {
 
       const stripFile = join(tmpdir(), `aichan-strip-${randomBytes(6).toString("hex")}.png`);
       tempFiles.push(stripFile);
+      const sharp = await loadSharp();
       const stripBuf = await sharp(input)
         .extract({ left: 0, top: 0, width: origW, height: stripHeight })
         .resize(origW * 2, stripHeight * 2)

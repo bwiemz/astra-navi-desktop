@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import sharp from "sharp";
+import { loadSharp } from "../lazySharp.ts";
 import {
   assertAntiCheatBoundary,
   findProtectedGameTarget,
@@ -488,6 +488,7 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
       const fullTmp = `${outPath}.${randomBytes(6).toString("hex")}.full.png`;
       try {
         await this.captureFullScreenTo(fullTmp);
+        const sharp = await loadSharp();
         const meta = await sharp(fullTmp).metadata();
         const imgW = meta.width ?? 0;
         const imgH = meta.height ?? 0;

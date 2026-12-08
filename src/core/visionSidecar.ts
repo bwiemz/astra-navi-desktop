@@ -4,7 +4,7 @@ import { existsSync, statSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { createServer } from "node:net";
 import { delimiter, dirname, join } from "node:path";
-import sharp from "sharp";
+import { loadSharp } from "./lazySharp.ts";
 import { downloadModelResumable } from "./modelBundle.ts";
 import { ensureFileMatchesPin } from "./pinnedDigest.ts";
 import {
@@ -381,6 +381,7 @@ async function allocateLoopbackPort(): Promise<number> {
 
 async function normalizeImageForVision(imagePng: Buffer): Promise<Buffer> {
   try {
+    const sharp = await loadSharp();
     const img = sharp(imagePng);
     const meta = await img.metadata();
     const w = meta.width ?? 0;

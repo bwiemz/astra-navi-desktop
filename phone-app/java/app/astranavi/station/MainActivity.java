@@ -3799,13 +3799,32 @@ public final class MainActivity extends Activity {
                 (View v) -> {
                     OpusVoiceStreamClient existing = opusStreamClient;
                     if (existing != null && existing.isActive()) {
+                        if (existing.isCapturing()) {
+                            // Phase 1: finish speaking — stop mic and send end-of-speech while
+                            // keeping the pinned wss:// socket open to receive reply audio + reply-end.
+                            opusStreamBtn.setText(R.string.ptt_stream_disconnect_button);
+                            statePill.setText(R.string.ptt_state_sending);
+                            replyBannerTitle.setText(R.string.ptt_state_sending);
+                            replyBannerBody.setText(
+                                    "Sent end-of-speech — waiting for Astra's audio reply…");
+                            Thread endTurnThread =
+                                    new Thread(
+                                            () -> {
+                                                existing.stopMicrophoneCapture();
+                                                existing.sendEndOfSpeech();
+                                            },
+                                            "astra-opus-end-turn");
+                            endTurnThread.setDaemon(true);
+                            endTurnThread.start();
+                            return;
+                        }
+                        // Phase 2: explicit disconnect after end-of-speech / reply playback.
                         opusStreamBtn.setText(R.string.ptt_stream_opus_button);
                         bargeInBtn.setEnabled(false);
                         Thread stopThread =
                                 new Thread(
                                         () -> {
                                             existing.stopMicrophoneCapture();
-                                            existing.sendEndOfSpeech();
                                             existing.close();
                                         },
                                         "astra-opus-stop");
@@ -4124,6 +4143,10 @@ public final class MainActivity extends Activity {
                                                                 if (!alive()) return;
                                                                 statePill.setText(
                                                                         R.string.ptt_state_replied);
+                                                                replyTitle.setText(
+                                                                        R.string.ptt_state_replied);
+                                                                replyBody.setText(
+                                                                        "Turn complete — tap Disconnect Opus Stream to close.");
                                                                 face.setImageBitmap(
                                                                         AstraFaceRenderer.render(
                                                                                 AstraFaceRenderer

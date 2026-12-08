@@ -1,5 +1,4 @@
-import { env } from "@huggingface/transformers";
-import { KokoroTTS } from "kokoro-js";
+import type { KokoroTTS } from "kokoro-js";
 import {
   HELPER_MODELS,
   HelperModelNotDownloadedError,
@@ -74,10 +73,15 @@ export class LightVoice implements VoiceBackend {
       }
       // Only the pinned files of the model, each checked against its digest (verifiedHub.ts);
       // one that is missing or does not match is fetched only once the user has allowed it.
-      const loading = loadFromVerifiedHub(
-        env,
-        { repos: [TTS_MODEL], cacheDir: this.cacheDir, mayDownload: this.mayDownload("kokoro") },
-        () => KokoroTTS.from_pretrained(TTS_MODEL, { dtype: "q8", device: "cpu" }),
+      const loading = Promise.all([
+        import("@huggingface/transformers"),
+        import("kokoro-js"),
+      ]).then(([{ env }, { KokoroTTS }]) =>
+        loadFromVerifiedHub(
+          env,
+          { repos: [TTS_MODEL], cacheDir: this.cacheDir, mayDownload: this.mayDownload("kokoro") },
+          () => KokoroTTS.from_pretrained(TTS_MODEL, { dtype: "q8", device: "cpu" }),
+        ),
       );
       this.tts = loading;
       // A failed load (no network on first use) should be retried next time, not remembered.

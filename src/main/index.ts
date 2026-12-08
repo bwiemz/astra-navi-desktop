@@ -13,6 +13,7 @@ import {
   safeStorage,
   screen,
   session,
+  shell,
 } from "electron";
 import { safeBrainLabel } from "../core/aiReport.ts";
 import type { Agenda } from "../core/agenda.ts";
@@ -294,6 +295,7 @@ let activeWindowDirectionTracker: ActiveWindowDirectionTracker | null = null;
 let autoUpdaterHandle: RegisteredAutoUpdaterHandle | null = null;
 let autoUpdaterBootHealthyTimer: NodeJS.Timeout | null = null;
 const updaterInhibitors = new Map<UpdateInhibitorKind, UpdateInhibitorLease>();
+const desiredUpdaterInhibitors = new Map<UpdateInhibitorKind, string | undefined>();
 let linuxInputRegion: LinuxInputRegionController | null = null;
 let windowPerchController: WindowPerchController | null = null;
 let perchTempClickThrough = false;
@@ -465,14 +467,27 @@ function perchDisplaysNow(): PerchDisplay[] {
 function syncUpdaterInhibitor(kind: UpdateInhibitorKind, active: boolean, detail?: string): void {
   const existing = updaterInhibitors.get(kind);
   if (active) {
+    desiredUpdaterInhibitors.set(kind, detail);
     if (!existing && autoUpdaterHandle) {
       updaterInhibitors.set(kind, autoUpdaterHandle.acquireInhibitor(kind, detail));
     }
     return;
   }
+  desiredUpdaterInhibitors.delete(kind);
   if (existing) {
     updaterInhibitors.delete(kind);
     existing.release();
+  }
+}
+
+function replayUpdaterInhibitors(): void {
+  for (const lease of updaterInhibitors.values()) {
+    lease.release();
+  }
+  updaterInhibitors.clear();
+  if (!autoUpdaterHandle) return;
+  for (const [kind, detail] of desiredUpdaterInhibitors.entries()) {
+    updaterInhibitors.set(kind, autoUpdaterHandle.acquireInhibitor(kind, detail));
   }
 }
 
@@ -1917,8 +1932,14 @@ const settings = createSettingsController({
     return daemon.revokeSyncPeer(peerId);
   },
   revokeDeviceEverywhere: async (deviceId, opts) => {
-    if (!daemon) throw new Error("AstraDaemon is not running.");
-    return daemon.revokeDeviceEverywhere(deviceId, opts);
+    if (daemon) return daemon.revokeDeviceEverywhere(deviceId, opts);
+    if (attachedClient) {
+      return attachedClient.call("devices.revokeEverywhere", {
+        deviceId,
+        ...(opts?.reason ? { reason: opts.reason } : {}),
+      });
+    }
+    throw new Error("AstraDaemon is not running.");
   },
   listSkills: async () => {
     if (daemon) return daemon.listSkills();
@@ -2358,6 +2379,7 @@ async function setHandsOff(off: boolean): Promise<void> {
     return;
   }
   await config.update({ handsOff: off });
+  daemon?.getReach()?.station?.setHandsOff(off);
   daemon?.getIpcServer()?.getBinaryAudioPlane()?.setHandsOff(off);
   if (off) {
     daemon?.getSpatialBinder()?.clearCursorPosition();
@@ -3122,6 +3144,14 @@ async function main(): Promise<void> {
     currentVersion: app.getVersion(),
     encryptedStore: daemon?.getEncryptedStore() ?? null,
     dataDir: daemon?.getDataDir() ?? dataDir(),
+    stagingDir: join(userCacheDir(), "updates"),
+    launchInstallerAndQuit: async (staged) => {
+      const openErr = await shell.openPath(staged.stagedPath);
+      if (openErr) {
+        throw new Error(`Could not launch staged update installer: ${openErr}`);
+      }
+      app.quit();
+    },
     registerIpcHandle: (channel, handler) => {
       ipcMain.handle(channel, (event, ...args) => {
         if (!settings.fromSettingsWindow(event) && !fromMainWindow(event)) {
@@ -3131,6 +3161,7 @@ async function main(): Promise<void> {
       });
     },
   });
+  replayUpdaterInhibitors();
   autoUpdaterBootHealthyTimer = setTimeout(() => {
     autoUpdaterHandle?.markBootHealthy();
     autoUpdaterBootHealthyTimer = null;

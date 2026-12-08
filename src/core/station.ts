@@ -127,7 +127,11 @@ import {
   type OfflineTurnSyncResult,
 } from "./sync/memorySyncBridge.ts";
 import type { ShownTrace } from "./trace.ts";
-import { decodeAudioTo16kMono, MAX_VOICE_BYTES } from "./voiceWav.ts";
+import {
+  decodeAudioTo16kMono,
+  decodeOpusFramesTo16kMono,
+  MAX_VOICE_BYTES,
+} from "./voiceWav.ts";
 
 export {
   COMPANION_CAPABILITIES,
@@ -521,6 +525,22 @@ export interface StationDeps {
    * `preferZeroVramTts`, and a live `AbortSignal` triggered immediately on barge-in `interrupt`.
    */
   onVoiceStreamTurn?: VoiceStreamTurnHandler;
+  /** Optional custom decoder turning streamed raw Opus frames into 16 kHz mono float32 PCM. */
+  decodeOpusFrames?(
+    packets: readonly Buffer[],
+    opts: { sampleRate: number; frameMs: number; signal: AbortSignal },
+  ): Promise<Float32Array>;
+  /** Optional voice reply synthesizer returning binary reply frames streamed before `reply-end`. */
+  synthesizeVoiceReply?(
+    replyText: string,
+    opts: {
+      codec: "opus" | "pcm16";
+      sampleRate: 48_000 | 16_000;
+      frameMs: number;
+      preferZeroVramTts: boolean;
+      signal: AbortSignal;
+    },
+  ): Promise<AsyncIterable<Uint8Array> | Iterable<Uint8Array> | null>;
   /** Optional per-frame streaming callback invoked as 20 ms Opus/PCM16 frames arrive over WSS. */
   onVoiceStreamFrame?(
     frame: VoiceStreamAudioFrame,
@@ -4908,28 +4928,41 @@ export class Station {
       return handled ?? undefined;
     }
     let transcript = turn.transcript?.trim() ?? "";
-    if (!transcript && turn.codec === "pcm16" && turn.frames.length > 0 && this.deps.onVoice) {
-      const pcmBytes = Buffer.concat(turn.frames.map((frame) => frame.payload));
-      const sampleCount = Math.floor(pcmBytes.byteLength / 2);
-      if (sampleCount > 0) {
-        const rawFloat = new Float32Array(sampleCount);
-        for (let i = 0; i < sampleCount; i += 1) {
-          rawFloat[i] = pcmBytes.readInt16LE(i * 2) / 32768;
-        }
-        let samples = rawFloat;
-        if (turn.sampleRate !== 16_000) {
-          const outLen = Math.max(1, Math.round((rawFloat.length * 16_000) / turn.sampleRate));
-          const resampled = new Float32Array(outLen);
-          const ratio = turn.sampleRate / 16_000;
-          for (let i = 0; i < outLen; i += 1) {
-            const pos = i * ratio;
-            const i0 = Math.min(rawFloat.length - 1, Math.floor(pos));
-            const i1 = Math.min(rawFloat.length - 1, i0 + 1);
-            const frac = pos - i0;
-            resampled[i] = (rawFloat[i0] ?? 0) + ((rawFloat[i1] ?? 0) - (rawFloat[i0] ?? 0)) * frac;
+    if (!transcript && turn.frames.length > 0 && this.deps.onVoice) {
+      let samples: Float32Array | null = null;
+      if (turn.codec === "pcm16") {
+        const pcmBytes = Buffer.concat(turn.frames.map((frame) => frame.payload));
+        const sampleCount = Math.floor(pcmBytes.byteLength / 2);
+        if (sampleCount > 0) {
+          const rawFloat = new Float32Array(sampleCount);
+          for (let i = 0; i < sampleCount; i += 1) {
+            rawFloat[i] = pcmBytes.readInt16LE(i * 2) / 32768;
           }
-          samples = resampled;
+          samples = rawFloat;
+          if (turn.sampleRate !== 16_000) {
+            const outLen = Math.max(1, Math.round((rawFloat.length * 16_000) / turn.sampleRate));
+            const resampled = new Float32Array(outLen);
+            const ratio = turn.sampleRate / 16_000;
+            for (let i = 0; i < outLen; i += 1) {
+              const pos = i * ratio;
+              const i0 = Math.min(rawFloat.length - 1, Math.floor(pos));
+              const i1 = Math.min(rawFloat.length - 1, i0 + 1);
+              const frac = pos - i0;
+              resampled[i] = (rawFloat[i0] ?? 0) + ((rawFloat[i1] ?? 0) - (rawFloat[i0] ?? 0)) * frac;
+            }
+            samples = resampled;
+          }
         }
+      } else if (turn.codec === "opus") {
+        const decodeOpus = this.deps.decodeOpusFrames ?? decodeOpusFramesTo16kMono;
+        const packets = turn.frames.map((frame) => frame.payload);
+        samples = await decodeOpus(packets, {
+          sampleRate: turn.sampleRate,
+          frameMs: turn.frameMs,
+          signal: turn.signal,
+        });
+      }
+      if (samples && samples.length > 0) {
         if (turn.signal.aborted) return;
         transcript = (await this.deps.onVoice(samples, turn.device))
           .replace(/\s+/g, " ")
@@ -4938,6 +4971,17 @@ export class Station {
       }
     }
     if (!transcript || turn.signal.aborted) return;
+
+    const synthesizeReply = async (replyText: string) => {
+      if (!replyText || !this.deps.synthesizeVoiceReply || turn.signal.aborted) return null;
+      return this.deps.synthesizeVoiceReply(replyText, {
+        codec: turn.codec,
+        sampleRate: turn.sampleRate,
+        frameMs: turn.frameMs,
+        preferZeroVramTts: turn.preferZeroVramTts,
+        signal: turn.signal,
+      });
+    };
 
     if (this.deps.onFastVoiceCommand) {
       const fast = await this.deps.onFastVoiceCommand({
@@ -4951,7 +4995,12 @@ export class Station {
         this.broadcastToTarget({ type: "reply-start" }, undefined, true);
         if (reply) this.broadcastToTarget({ type: "text", delta: reply }, undefined, true);
         this.broadcastToTarget({ type: "reply-end" }, undefined, true);
-        return { transcript, reply };
+        const audioChunks = await synthesizeReply(reply);
+        return {
+          transcript,
+          reply,
+          ...(audioChunks ? { audioChunks, codec: turn.codec } : {}),
+        };
       }
     }
     if (this.deps.onPtt) {
@@ -4961,7 +5010,12 @@ export class Station {
       this.broadcast({ type: "reply-start" });
       if (reply) this.broadcast({ type: "text", delta: reply });
       this.broadcast({ type: "reply-end" });
-      return { transcript, reply };
+      const audioChunks = await synthesizeReply(reply);
+      return {
+        transcript,
+        reply,
+        ...(audioChunks ? { audioChunks, codec: turn.codec } : {}),
+      };
     }
     if (this.deps.onSay(transcript, turn.device)) {
       this.broadcast({ type: "said", text: transcript, from: turn.device.name });

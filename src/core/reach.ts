@@ -125,6 +125,12 @@ export interface ReachDeps {
   onPtt?: StationDeps["onPtt"];
   /** Optional zero-LLM fast voice command hook forwarded into Station `/api/companion/ptt`. */
   onFastVoiceCommand?: StationDeps["onFastVoiceCommand"];
+  /** Optional streaming voice turn override forwarded into Station `/api/voice/stream`. */
+  onVoiceStreamTurn?: StationDeps["onVoiceStreamTurn"];
+  /** Optional Opus frame decoder forwarded into Station `/api/voice/stream`. */
+  decodeOpusFrames?: StationDeps["decodeOpusFrames"];
+  /** Optional voice reply synthesizer forwarded into Station `/api/voice/stream`. */
+  synthesizeVoiceReply?: StationDeps["synthesizeVoiceReply"];
   /** Optional local VRM model provider forwarded into Station `/api/avatar/vrm`. */
   vrmModel?: StationDeps["vrmModel"];
   /** Optional strict-priority semantic resolver forwarded to desktop and hands tools. */
@@ -499,6 +505,11 @@ export class Reach {
         : {}),
       ...(this.deps.onPtt ? { onPtt: this.deps.onPtt } : {}),
       ...(this.deps.onFastVoiceCommand ? { onFastVoiceCommand: this.deps.onFastVoiceCommand } : {}),
+      ...(this.deps.onVoiceStreamTurn ? { onVoiceStreamTurn: this.deps.onVoiceStreamTurn } : {}),
+      ...(this.deps.decodeOpusFrames ? { decodeOpusFrames: this.deps.decodeOpusFrames } : {}),
+      ...(this.deps.synthesizeVoiceReply
+        ? { synthesizeVoiceReply: this.deps.synthesizeVoiceReply }
+        : {}),
       ...(this.deps.vrmModel ? { vrmModel: this.deps.vrmModel } : {}),
       handsOff: this.deps.config.value.handsOff,
       isHandsOff: () => this.deps.config.value.handsOff,

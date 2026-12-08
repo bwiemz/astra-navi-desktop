@@ -386,6 +386,9 @@ class LiveCompanionStation {
   voiceWsBinaryBytesReceived = 0;
   voiceWsAudioRepliesSent = 0;
   voiceWsInterruptsReceived = 0;
+  voiceWsEndFramesReceived = 0;
+  voiceWsPostEndAudioRepliesSent = 0;
+  voiceWsLastInboundBinary: Buffer | null = null;
   readonly voiceWsSecretProse = "PRIVATE_OPUS_REPLY_DO_NOT_LOG_94821";
 
   constructor(certPem: string, keyPem: string) {
@@ -529,8 +532,24 @@ class LiveCompanionStation {
                 ),
               );
             } else if (msg["type"] === "end") {
+              this.voiceWsEndFramesReceived += 1;
+              if (this.voiceWsLastInboundBinary && this.voiceWsLastInboundBinary.length > 0) {
+                this.voiceWsPostEndAudioRepliesSent += 1;
+                this.voiceWsAudioRepliesSent += 1;
+                socket.write(buildWsServerFrame(0x2, this.voiceWsLastInboundBinary));
+              }
               socket.write(
-                buildWsServerFrame(0x1, Buffer.from(JSON.stringify({ type: "done", mood: "happy" }), "utf8")),
+                buildWsServerFrame(
+                  0x1,
+                  Buffer.from(
+                    JSON.stringify({
+                      type: "reply-end",
+                      mood: "happy",
+                      reply: this.voiceWsSecretProse,
+                    }),
+                    "utf8",
+                  ),
+                ),
               );
             }
           } catch {
@@ -539,6 +558,7 @@ class LiveCompanionStation {
         } else if (opcode === 0x2) {
           this.voiceWsBinaryFramesReceived += 1;
           this.voiceWsBinaryBytesReceived += payload.length;
+          if (payload.length > 0) this.voiceWsLastInboundBinary = payload;
           // Echo valid encoded 20ms Opus/PCM reply chunk back to Android MediaCodec decoder + AudioTrack
           if (this.voiceWsAudioRepliesSent < 10 && payload.length > 0) {
             this.voiceWsAudioRepliesSent += 1;
@@ -2909,7 +2929,25 @@ async function main(): Promise<void> {
     await captureScreen(opusStreamShot);
     screenshots.androidOpusVoiceStream = opusStreamShot;
 
-    await tapUiText(/^Stop Opus Stream$/i);
+    // First tap stops mic capture + sends end-of-speech while keeping socket open for reply audio + reply-end!
+    const tappedEndTurn = await tapUiText(/^Stop Opus Stream$/i);
+    assert.ok(tappedEndTurn, "Expected to tap 'Stop Opus Stream' to send end-of-speech");
+    await waitFor(
+      () =>
+        station.voiceWsEndFramesReceived >= 1 && station.voiceWsPostEndAudioRepliesSent >= 1
+          ? true
+          : null,
+      10_000,
+    );
+    const repliedUi = await waitFor(async () => {
+      const ui = await dumpUiXml();
+      return ui.includes("Replied") || ui.includes("Turn complete") ? ui : null;
+    }, 10_000);
+    assert.ok(repliedUi, "Expected Android UI to complete turn and receive reply-end before disconnect");
+
+    // Second tap explicitly disconnects the pinned wss:// voice stream cleanly.
+    const tappedDisconnect = await tapUiText(/^Disconnect Opus Stream$/i);
+    assert.ok(tappedDisconnect, "Expected to tap 'Disconnect Opus Stream' to close socket");
     await sleep(600);
 
     const opusAllLogs = await adb(["logcat", "-d", "-s", "AstraOpusVoice:I", "AstraOpusVoice:W", "AstraPtt:I"]);
@@ -3104,6 +3142,8 @@ async function main(): Promise<void> {
               opusWssFramesReceived: station.voiceWsBinaryFramesReceived,
               opusWssBytesReceived: station.voiceWsBinaryBytesReceived,
               opusWssAudioRepliesPlayed: station.voiceWsAudioRepliesSent,
+              opusWssEndTurnsCompleted: station.voiceWsEndFramesReceived,
+              opusWssPostEndRepliesPlayed: station.voiceWsPostEndAudioRepliesSent,
               opusWssBargeInInterrupts: station.voiceWsInterruptsReceived,
               opusZeroReplyProseInLogcat: true,
               pureQrVersionDecoded: validQrMatrix.version,

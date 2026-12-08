@@ -1,4 +1,4 @@
-import sharp from "sharp";
+import { loadSharp } from "./lazySharp.ts";
 import type { Control } from "./hands.ts";
 import type { OcrBox } from "./ocr.ts";
 import {
@@ -244,6 +244,7 @@ export async function renderSomOverlay(
   marks: readonly SomMark[],
   size: { width: number; height: number },
 ): Promise<Buffer> {
+  const sharp = await loadSharp();
   if (marks.length === 0) {
     return sharp(image).png().toBuffer();
   }

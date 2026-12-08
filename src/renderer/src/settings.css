@@ -1389,6 +1389,11 @@ body[data-searching="true"][data-advanced="false"] .cc-tab.advanced-only {
   gap: 8px;
 }
 
+.cc-quick-jump-head button {
+  width: auto;
+  flex: 0 0 auto;
+}
+
 .cc-quick-jump-card input[type="search"] {
   width: 100%;
   padding: 8px 10px;

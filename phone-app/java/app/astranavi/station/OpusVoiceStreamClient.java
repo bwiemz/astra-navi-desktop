@@ -227,6 +227,10 @@ final class OpusVoiceStreamClient {
         return active.get();
     }
 
+    boolean isCapturing() {
+        return captureRunning.get();
+    }
+
     String getActiveCodec() {
         return activeCodec;
     }

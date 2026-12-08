@@ -428,6 +428,7 @@ export class PeerStateSyncEngine {
     }
     if (options.allowReTrustRevoked === true) {
       this.revokedPeers.delete(clean);
+      this.revocationRecords.delete(clean);
     }
     this.trustedPeers.set(clean, publicKeyPem);
   }

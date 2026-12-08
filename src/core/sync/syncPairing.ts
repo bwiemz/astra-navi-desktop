@@ -1114,6 +1114,7 @@ export class SyncPairing {
           engine.trustPeer(pending.joiner.nodeId, pending.joiner.ed25519PublicKeyPem, {
             allowReTrustRevoked: true,
           });
+          bridge.clearPeerRevocation(pending.joiner.nodeId);
         } catch (error) {
           const undone = await this.undoHalfPairing(bridge, pending.joiner.nodeId, newPin, wasListed);
           this.notifyState();
@@ -1478,6 +1479,7 @@ export class SyncPairing {
     engine.trustPeer(responder.nodeId, responder.ed25519PublicKeyPem, {
       allowReTrustRevoked: true,
     });
+    bridge.clearPeerRevocation(responder.nodeId);
     this.notifyState();
     if (confirmUnanswered !== null) {
       throw new Error(

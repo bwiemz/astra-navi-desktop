@@ -1143,20 +1143,35 @@ export class LocalEngine {
 
   private async resolveModelForSetup(choice?: BrainChoice): Promise<ResolvedModel> {
     const target = choice ?? this.options.choice;
-    let totalVram: number | null = null;
-    try {
-      if (!this.llama) {
-        const { getLlama } = await loadNodeLlamaCpp();
-        this.llama = this.options.processorOnly
-          ? await getLlama({ gpu: false, maxThreads: this.options.processorOnly.threads })
-          : await getLlama();
-      }
-      if (this.llama.gpu !== false) {
+    let totalVram: number | null = this.lastTotalVramBytes;
+    // Never load `node-llama-cpp` / `getLlama()` on first boot just to read VRAM for disk-space
+    // or setup checks (avoids +350 MiB CUDA context init on cold boot). Reuse an already-live
+    // llama handle if present; otherwise consult ResourceGovernor or the lightweight OS/hardware
+    // profiler (`hardwareTuner`).
+    if (this.llama && this.llama.gpu !== false) {
+      try {
         totalVram = (await this.llama.getVramState()).total;
         this.lastTotalVramBytes = totalVram;
+      } catch {
+        // Fall through to cached or lightweight hardware VRAM probe.
       }
-    } catch {
-      totalVram = null;
+    }
+    if (totalVram === null && !this.options.processorOnly) {
+      const govTotal = this.options.resourceGovernor?.getSnapshot().totalVramBytes ?? 0;
+      if (govTotal > 0) {
+        totalVram = govTotal;
+        this.lastTotalVramBytes = totalVram;
+      } else if (this.options.hardwareProfile) {
+        try {
+          const hw = await this.options.hardwareProfile();
+          if (hw.totalVramBytes > 0) {
+            totalVram = hw.totalVramBytes;
+            this.lastTotalVramBytes = totalVram;
+          }
+        } catch {
+          totalVram = null;
+        }
+      }
     }
     return resolveBrain(target, this.options.modelsDir, totalVram, this.options.customBrains?.());
   }

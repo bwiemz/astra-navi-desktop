@@ -11,7 +11,11 @@ import {
 } from "../core/bootstrap.ts";
 import { gameOnCard as cardGameOnCard } from "../core/cardWatch.ts";
 import { daysAboard } from "../core/clock.ts";
-import { characterFreeTextDefaults, type ConfigStore } from "../core/config.ts";
+import {
+  characterFreeTextDefaults,
+  SETTINGS_LOCKED_NOTHING_SAVED,
+  type ConfigStore,
+} from "../core/config.ts";
 import { registerTailscaleMeshIpc } from "./tailscaleMeshIpc.ts";
 import { type WindowsAgentPlatformController } from "../core/windowsAgentPlatform/index.ts";
 import { createOffTacticalOfficerStatus, MIN_TACTICAL_GSI_TOKEN_LENGTH, toTacticalOfficerSettingsView, type TacticalOfficerStatus } from "../shared/tacticalOfficer.ts";
@@ -124,7 +128,11 @@ import { registerCompanionSoulIpc } from "./settingsHandlers/companionSoulIpc.ts
 import { registerConnectorsSyncIpc } from "./settingsHandlers/connectorsSyncIpc.ts";
 import { registerMissionRecoveryIpc } from "./settingsHandlers/missionRecoveryIpc.ts";
 import { registerSecurityGrantsIpc } from "./settingsHandlers/securityGrantsIpc.ts";
-import { registerVoiceHardwareIpc } from "./settingsHandlers/voiceHardwareIpc.ts";
+import {
+  applyExpressiveGpuTtsPatch,
+  buildExpressiveGpuTtsSettingsView,
+  registerVoiceHardwareIpc,
+} from "./settingsHandlers/voiceHardwareIpc.ts";
 
 export { resolveProbeApiKey };
 
@@ -616,6 +624,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       voiceDesign: voice.design,
       voices: designedVoices,
       designedVoicesReady: fullVoiceReady,
+      expressiveGpuTts: buildExpressiveGpuTtsSettingsView(voice.expressiveGpuTts),
       speed: voice.speed,
       speak: voice.speak,
       alwaysListening: voice.alwaysListening,
@@ -1261,6 +1270,12 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             name.length >= 2 ||
             (name.length === 1 && /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(name)),
         );
+    }
+    if (patch.expressiveGpuTts !== undefined) {
+      voice.expressiveGpuTts = applyExpressiveGpuTtsPatch(
+        voice.expressiveGpuTts,
+        patch.expressiveGpuTts,
+      );
     }
     const sightChanged =
       patch.lookWithoutAsking !== undefined ||
@@ -1920,6 +1935,9 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     });
     ipcMain.handle("settings:save", async (event, patch: unknown): Promise<SettingsView> => {
       assertSettingsWindow(event);
+      if (deps.encryptionLockState?.()?.locked) {
+        throw new Error(SETTINGS_LOCKED_NOTHING_SAVED);
+      }
       const parsed = SettingsPatchSchema.safeParse(patch);
       if (!parsed.success) {
         const issue = parsed.error.issues[0];
@@ -2235,6 +2253,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     registerVoiceHardwareIpc({
       config,
       assertSettingsWindow,
+      assertDataUnlocked,
       settingsView,
       reach: deps.reach,
       board: deps.board,

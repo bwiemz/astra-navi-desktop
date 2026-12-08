@@ -176,7 +176,15 @@ export function decodeWavTo16kMono(data: Buffer): Float32Array {
   return resampled;
 }
 
-function transcodeViaFfmpeg(data: Buffer): Promise<Float32Array> {
+function transcodeViaFfmpeg(
+  data: Buffer,
+  options?: { minSamples?: number; signal?: AbortSignal },
+): Promise<Float32Array> {
+  const minSamples = options?.minSamples ?? MIN_VOICE_SAMPLES;
+  const signal = options?.signal;
+  if (signal?.aborted) {
+    return Promise.reject(new Error("Voice note decoding aborted."));
+  }
   return new Promise((resolve, reject) => {
     const child = spawn(
       "ffmpeg",
@@ -200,10 +208,22 @@ function transcodeViaFfmpeg(data: Buffer): Promise<Float32Array> {
     const chunks: Buffer[] = [];
     let totalBytes = 0;
     let settled = false;
+    const onAbort = (): void => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        /* ignore */
+      }
+      finishError(new Error("Voice note decoding aborted."));
+    };
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
     const finishError = (err: Error): void => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      cleanup();
       reject(err);
     };
     const timer = setTimeout(() => {
@@ -214,6 +234,7 @@ function transcodeViaFfmpeg(data: Buffer): Promise<Float32Array> {
       }
       finishError(new Error("Voice note took too long to decode."));
     }, 15_000);
+    signal?.addEventListener("abort", onAbort, { once: true });
 
     child.on("error", (err) => {
       const missing = (err as NodeJS.ErrnoException).code === "ENOENT";
@@ -241,7 +262,7 @@ function transcodeViaFfmpeg(data: Buffer): Promise<Float32Array> {
     });
     child.on("close", (code) => {
       if (settled) return;
-      clearTimeout(timer);
+      cleanup();
       if (code !== 0) {
         settled = true;
         reject(new Error("Could not decode that audio recording."));
@@ -253,7 +274,7 @@ function transcodeViaFfmpeg(data: Buffer): Promise<Float32Array> {
       for (let i = 0; i < samples.length; i += 1) {
         samples[i] = raw.readFloatLE(i * 4);
       }
-      if (samples.length < MIN_VOICE_SAMPLES) {
+      if (samples.length < minSamples) {
         settled = true;
         reject(new Error("That voice note was too short to hear."));
         return;
@@ -264,6 +285,132 @@ function transcodeViaFfmpeg(data: Buffer): Promise<Float32Array> {
     child.stdin.on("error", () => undefined);
     child.stdin.end(data);
   });
+}
+
+const OGG_CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let r = i << 24;
+    for (let j = 0; j < 8; j += 1) {
+      r = (r & 0x80000000) !== 0 ? ((r << 1) ^ 0x04c11db7) >>> 0 : (r << 1) >>> 0;
+    }
+    table[i] = r >>> 0;
+  }
+  return table;
+})();
+
+function oggCrc32(buf: Buffer): number {
+  let crc = 0;
+  for (let i = 0; i < buf.length; i += 1) {
+    crc = ((crc << 8) ^ (OGG_CRC_TABLE[((crc >>> 24) ^ (buf[i] ?? 0)) & 0xff] ?? 0)) >>> 0;
+  }
+  return crc >>> 0;
+}
+
+function buildOggPage(
+  payload: Buffer,
+  opts: { headerType: number; granulePosition: bigint; serial: number; sequence: number },
+): Buffer {
+  const fullSegs = Math.floor(payload.length / 255);
+  const rem = payload.length % 255;
+  const segCount = fullSegs + 1;
+  if (segCount > 255) {
+    throw new Error("Opus packet exceeds single Ogg page segment limit.");
+  }
+  const page = Buffer.alloc(27 + segCount + payload.length);
+  page.write("OggS", 0, "ascii");
+  page.writeUInt8(0, 4);
+  page.writeUInt8(opts.headerType & 0xff, 5);
+  page.writeBigInt64LE(opts.granulePosition, 6);
+  page.writeUInt32LE(opts.serial >>> 0, 14);
+  page.writeUInt32LE(opts.sequence >>> 0, 18);
+  page.writeUInt32LE(0, 22);
+  page.writeUInt8(segCount, 26);
+  for (let i = 0; i < fullSegs; i += 1) {
+    page.writeUInt8(255, 27 + i);
+  }
+  page.writeUInt8(rem, 27 + fullSegs);
+  payload.copy(page, 27 + segCount);
+  page.writeUInt32LE(oggCrc32(page), 22);
+  return page;
+}
+
+/**
+ * Encapsulates raw mono Opus packets (e.g. 20 ms 48 kHz frames from Android `MediaCodec` or
+ * iOS `AVAudioConverter`) into an RFC 7845 OggOpus stream so `ffmpeg` can decode them cleanly.
+ */
+export function wrapRawOpusPacketsInOgg(
+  packets: readonly Buffer[],
+  options?: { sampleRate?: number; frameMs?: number },
+): Buffer {
+  const inputSampleRate = options?.sampleRate ?? 48_000;
+  const frameMs = Math.max(2.5, Math.min(120, options?.frameMs ?? 20));
+  const ticksPerFrame = BigInt(Math.max(1, Math.round((48_000 * frameMs) / 1000)));
+  const serial = 0x41535452;
+
+  const opusHead = Buffer.alloc(19);
+  opusHead.write("OpusHead", 0, "ascii");
+  opusHead.writeUInt8(1, 8); // version
+  opusHead.writeUInt8(1, 9); // mono
+  opusHead.writeUInt16LE(0, 10); // pre-skip
+  opusHead.writeUInt32LE(inputSampleRate >>> 0, 12);
+  opusHead.writeInt16LE(0, 16); // output gain
+  opusHead.writeUInt8(0, 18); // channel mapping family 0
+
+  const vendor = Buffer.from("astra", "ascii");
+  const opusTags = Buffer.alloc(8 + 4 + vendor.length + 4);
+  opusTags.write("OpusTags", 0, "ascii");
+  opusTags.writeUInt32LE(vendor.length, 8);
+  vendor.copy(opusTags, 12);
+  opusTags.writeUInt32LE(0, 12 + vendor.length);
+
+  const pages: Buffer[] = [
+    buildOggPage(opusHead, { headerType: 0x02, granulePosition: 0n, serial, sequence: 0 }),
+    buildOggPage(opusTags, { headerType: 0x00, granulePosition: 0n, serial, sequence: 1 }),
+  ];
+
+  const nonEmpty = packets.filter((p) => p.length > 0);
+  let granule = 0n;
+  for (let i = 0; i < nonEmpty.length; i += 1) {
+    const packet = nonEmpty[i];
+    if (!packet) continue;
+    granule += ticksPerFrame;
+    const isLast = i === nonEmpty.length - 1;
+    pages.push(
+      buildOggPage(packet, {
+        headerType: isLast ? 0x04 : 0x00,
+        granulePosition: granule,
+        serial,
+        sequence: i + 2,
+      }),
+    );
+  }
+  return Buffer.concat(pages);
+}
+
+/**
+ * Decodes streamed raw Opus packets (or already-Ogg-encapsulated Opus frames) into
+ * 16 kHz mono float32 PCM samples suitable for `ClipTranscriber` (`onVoice`).
+ */
+export async function decodeOpusFramesTo16kMono(
+  packets: readonly Buffer[],
+  options?: { sampleRate?: number; frameMs?: number; signal?: AbortSignal },
+): Promise<Float32Array> {
+  const nonEmpty = packets.filter((p) => p.length > 0);
+  if (nonEmpty.length === 0) {
+    throw new Error("Opus voice stream contained no audio frames.");
+  }
+  let totalBytes = 0;
+  for (const p of nonEmpty) totalBytes += p.length;
+  if (totalBytes > MAX_VOICE_BYTES) {
+    throw new Error("Voice stream exceeded the 2 MB size limit.");
+  }
+  const first = nonEmpty[0];
+  const isAlreadyOgg = first !== undefined && first.length >= 4 && first.toString("ascii", 0, 4) === "OggS";
+  const container = isAlreadyOgg
+    ? Buffer.concat(nonEmpty)
+    : wrapRawOpusPacketsInOgg(nonEmpty, options);
+  return transcodeViaFfmpeg(container, { minSamples: 1, signal: options?.signal });
 }
 
 /** Validates and decodes an uploaded voice note buffer into 16 kHz mono float32 PCM samples. */

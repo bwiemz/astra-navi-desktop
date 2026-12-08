@@ -673,6 +673,11 @@ export function wireControlCenterTabs(options?: {
 
   const onDocumentKeydown = (event: KeyboardEvent): void => {
     if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "k") {
+      // Suppress Quick Jump while the blocking first-run onboarding wizard is open.
+      const wizard = document.getElementById("onboarding-wizard");
+      if (wizard && !wizard.hidden) {
+        return;
+      }
       event.preventDefault();
       if (isQuickJumpOpen()) closeQuickJump();
       else openQuickJump("");

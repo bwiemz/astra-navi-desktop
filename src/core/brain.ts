@@ -3890,7 +3890,8 @@ export class Brain {
     // P4-1 (1): Recency-safe formatting, units, diet & constraint preference reminder.
     // Keeps `skipKinds: ["profile", "preference"]` above so generic profile dumps never bloat
     // turns, while surfacing a concise 1-line clean preference reminder relevant to this turn.
-    if (memory && trimmed.length > 0) {
+    // Strictly skipped on tainted turns so tainted outside text cannot steer memory recall.
+    if (!options.tainted && memory && trimmed.length > 0) {
       const relevantPrefs = selectRelevantPreferencesForTurn(memory.all(), trimmed, {
         exclusionPolicy: activeExclusion,
         limit: 2,

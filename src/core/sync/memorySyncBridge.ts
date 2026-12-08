@@ -289,6 +289,7 @@ export type SyncContinuityTaintMeta = {
 
 /** Clean untainted companion continuity snapshot (zero raw private prose). */
 export interface SyncedCompanionState {
+  version: 1;
   mood: CompanionMood;
   energy: CompanionEnergy;
   recentTopic: string | null;
@@ -297,6 +298,7 @@ export interface SyncedCompanionState {
 }
 
 export interface PublishCompanionStateInput extends SyncContinuityTaintMeta {
+  version?: 1;
   key?: string;
   mood: CompanionMood;
   energy: CompanionEnergy;
@@ -476,6 +478,10 @@ function parseSyncedCompanionState(
       return `Companion state carries forbidden raw prose field "${key}".`;
     }
   }
+  const rawVersion = value["version"];
+  if (rawVersion !== undefined && rawVersion !== 1) {
+    return "Companion state version is unsupported.";
+  }
   const mood = value["mood"];
   const energy = value["energy"];
   const trustTier = value["trustTier"];
@@ -514,6 +520,7 @@ function parseSyncedCompanionState(
       ? updatedAtRaw
       : new Date().toISOString();
   return {
+    version: 1,
     mood: mood as CompanionMood,
     energy: energy as CompanionEnergy,
     recentTopic,
@@ -1183,6 +1190,12 @@ export class MemorySyncBridge {
     );
   }
 
+  private deleteSyncMeta(name: string): void {
+    if (!this.store.isOpen || !this.store.hasTable("sync_meta")) return;
+    const key = lookupKey(this.rowEnc(), "sync-meta", name);
+    this.store.run("DELETE FROM sync_meta WHERE key = ?", key);
+  }
+
   /** A record forgotten on `originNodeId`, kept so the forget outlasts a restart. */
   private writeTombstone(
     key: string,
@@ -1492,6 +1505,20 @@ export class MemorySyncBridge {
     if (!this.store.isOpen || !this.store.hasTable("sync_meta")) return;
     const records = this.syncEngine.gossipRevocations();
     this.writeSyncMeta(REVOCATION_RECORDS_META_KEY, JSON.stringify(records));
+  }
+
+  /**
+   * Clears persisted revocation markers for a peer explicitly re-paired by the owner
+   * (`allowReTrustRevoked: true`) so restart and subsequent revocation gossip do not
+   * re-revoke the re-trusted peer.
+   */
+  clearPeerRevocation(peerNodeId: string): void {
+    const clean = peerNodeId.trim();
+    if (!clean) return;
+    if (this.store.isOpen && this.store.hasTable("sync_meta")) {
+      this.deleteSyncMeta(`revoked:${clean}`);
+      this.persistRevocations();
+    }
   }
 
   private loadPersistedRevocations(): void {

@@ -32,12 +32,21 @@ import {
   wireControlCenterTabs,
   type ControlCenterController,
 } from "./settings/controlCenterTabs.ts";
-import { mountPhase1ControlCenterPanels } from "./settings/phase1Panels.ts";
+import {
+  mountPhase1ControlCenterPanels,
+  type Phase1ControlCenterHandle,
+} from "./settings/phase1Panels.ts";
 import {
   mountPhase3ControlCenterPanels,
   type Phase3ControlCenterHandle,
 } from "./settings/phase3Panels.ts";
-import { mountTailscaleMeshWizardById } from "./settings/tailscaleMeshWizard.ts";
+import {
+  mountTailscaleMeshWizardById,
+  type CompanionPairedDeviceSummary,
+  type TailscaleMeshWizardHandle,
+  type TrustLedgerPlatformKind,
+  type TrustLedgerTransport,
+} from "./settings/tailscaleMeshWizard.ts";
 import { mountMcpDirectoryPanelById } from "./settings/mcpDirectoryPanel.ts";
 import { mountWasmCommunityKeysPanel } from "./settings/wasmCommunityPanel.ts";
 import { showStation, wireDevices } from "./settings/devices.ts";
@@ -78,7 +87,64 @@ let hologramModeChecked = false;
 let windowPerchingChecked = false;
 let liveSubtitlesChecked = false;
 let controlCenter: ControlCenterController | null = null;
+let phase1Panels: Phase1ControlCenterHandle | null = null;
 let phase3Panels: Phase3ControlCenterHandle | null = null;
+let meshWizardHandle: TailscaleMeshWizardHandle | null = null;
+
+function inferStationDevicePlatform(name: string): TrustLedgerPlatformKind {
+  const lower = name.toLowerCase();
+  if (lower.includes("wear") || lower.includes("watch")) return "watch";
+  if (lower.includes("iphone") || lower.includes("ipad") || lower.includes("ios")) return "ios";
+  if (lower.includes("android") || lower.includes("pixel") || lower.includes("galaxy")) {
+    return "android";
+  }
+  return "phone";
+}
+
+function inferEndpointTransport(endpoint: string): TrustLedgerTransport {
+  const lower = endpoint.toLowerCase();
+  if (lower.includes("127.0.0.1") || lower.includes("localhost") || lower.includes("[::1]")) {
+    return "loopback";
+  }
+  if (/https?:\/\/100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(lower)) return "tailscale";
+  return "lan";
+}
+
+function buildTrustLedgerDevices(view: SettingsView): CompanionPairedDeviceSummary[] {
+  const out: CompanionPairedDeviceSummary[] = [];
+  const seen = new Set<string>();
+  const stationHasTailscale = view.station.addresses.some((addr) =>
+    /100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(addr),
+  );
+  for (const dev of view.station.devices) {
+    if (!dev.id || seen.has(dev.id)) continue;
+    seen.add(dev.id);
+    out.push({
+      id: dev.id,
+      name: dev.name,
+      platform: inferStationDevicePlatform(dev.name),
+      transport: stationHasTailscale ? "tailscale" : "lan",
+      certSha256: view.station.fingerprint,
+      certPinned: Boolean(view.station.fingerprint),
+      lastSeenAt: dev.lastSeenAt ?? dev.pairedAt,
+    });
+  }
+  for (const peer of view.sync?.peers ?? []) {
+    if (!peer.nodeId || seen.has(peer.nodeId)) continue;
+    seen.add(peer.nodeId);
+    out.push({
+      id: peer.nodeId,
+      name: peer.label || peer.nodeId,
+      platform: "laptop",
+      role: "sync-peer",
+      transport: inferEndpointTransport(peer.endpoint),
+      certSha256: peer.fingerprint,
+      certPinned: Boolean(peer.fingerprint),
+      lastSeenAt: peer.lastSyncedAt ?? peer.pairedAt,
+    });
+  }
+  return out;
+}
 
 function showSubtitlesStatus(status: LiveSubtitlesStatus | undefined): void {
   const el = document.getElementById("liveSubtitles-status");
@@ -160,7 +226,9 @@ function show(view: SettingsView): void {
   showInferenceBackend(view);
   showCustomBrainModels(view, show);
   showSystem(view);
+  phase1Panels?.syncView(view);
   phase3Panels?.syncView(view);
+  meshWizardHandle?.setTrustLedgerDevices(buildTrustLedgerDevices(view));
 
   fill(
     element<HTMLSelectElement>("brain"),
@@ -531,7 +599,7 @@ onChange<HTMLInputElement>("advancedSettings", (control) => {
 
 wireSearchAndPresets(save);
 controlCenter = wireControlCenterTabs();
-mountPhase1ControlCenterPanels(bridge);
+phase1Panels = mountPhase1ControlCenterPanels(bridge, { onViewUpdated: show });
 phase3Panels = mountPhase3ControlCenterPanels(bridge, {
   autoLoad: false,
   onViewUpdated: show,
@@ -541,10 +609,19 @@ if (bridge.mcpDirectory) {
   mountMcpDirectoryPanelById(bridge.mcpDirectory, undefined, { autoLoad: false });
 }
 if (bridge.tailscaleMesh) {
-  mountTailscaleMeshWizardById(bridge.tailscaleMesh, undefined, {
+  const revokeFn = bridge.tailscaleMesh.revokeEverywhere;
+  meshWizardHandle = mountTailscaleMeshWizardById(bridge.tailscaleMesh, undefined, {
     autoDiscover: false,
-    ...(bridge.tailscaleMesh.revokeEverywhere
-      ? { revokeEverywhere: bridge.tailscaleMesh.revokeEverywhere }
+    ...(revokeFn
+      ? {
+          revokeEverywhere: async (deviceId: string, opts?: { reason?: string }) => {
+            const res = await revokeFn(deviceId, opts);
+            if (!res || res.ok !== false) {
+              void reload();
+            }
+            return res || undefined;
+          },
+        }
       : {}),
   });
 }

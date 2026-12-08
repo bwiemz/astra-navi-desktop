@@ -1290,7 +1290,14 @@ a:focus-visible,
   pointer-events: none;
   transition:
     opacity 0.16s ease,
-    transform 0.16s ease;
+    transform 0.16s ease,
+    bottom 0.16s ease;
+}
+
+/* Lift hover controls island above the active-only Mission HUD pill so neither overlaps
+   while remaining strictly below DEFAULT_TOUCH_HITBOXES.head. */
+body[data-mission-hud-visible="true"] .controls-island {
+  bottom: clamp(92px, calc(var(--ask-clear, 0px) + 78px), calc(var(--stage-height) - 210px));
 }
 
 .controls-island[data-dock-visible="true"],

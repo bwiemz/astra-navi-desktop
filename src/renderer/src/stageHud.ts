@@ -89,6 +89,17 @@ export function createMissionHudController(
     }
   };
 
+  const syncBodyMissionHudFlag = (next: boolean): void => {
+    const body =
+      elements.root.ownerDocument?.body ?? (typeof document !== "undefined" ? document.body : null);
+    if (!body) return;
+    if (next) {
+      body.dataset["missionHudVisible"] = "true";
+    } else {
+      delete body.dataset["missionHudVisible"];
+    }
+  };
+
   const emitPropActive = (next: boolean): void => {
     if (next === propActive) return;
     propActive = next;
@@ -96,6 +107,7 @@ export function createMissionHudController(
   };
 
   const emitVisible = (next: boolean): void => {
+    syncBodyMissionHudFlag(next);
     if (next === visible) return;
     visible = next;
     options.onVisibilityChange?.(next);

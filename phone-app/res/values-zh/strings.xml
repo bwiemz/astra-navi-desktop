@@ -124,6 +124,7 @@
     <string name="qr_scanner_no_camera">相机权限或硬件不可用。</string>
     <string name="ptt_stream_opus_button">开启 20ms Opus 语音流</string>
     <string name="ptt_stream_stop_button">停止 Opus 语音流</string>
+    <string name="ptt_stream_disconnect_button">断开 Opus 语音流</string>
     <string name="ptt_barge_in_button">打断播报（Barge-In）</string>
     <string name="ptt_state_streaming">正在传输 20ms Opus 语音流…</string>
     <string name="ptt_state_interrupted">已打断播报</string>

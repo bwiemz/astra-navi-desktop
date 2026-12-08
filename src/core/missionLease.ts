@@ -327,6 +327,8 @@ export class MissionExecutorLeaseManager {
   private readonly maxSeenEpochs = new Map<string, number>();
   private readonly outboxLedger: StepExecutionRecord[] = [];
   private writeChain: Promise<void> = Promise.resolve();
+  private loaded = false;
+  private loadPromise: Promise<void> | null = null;
 
   constructor(options: MissionExecutorLeaseManagerOptions) {
     const cleanNodeId = options.nodeId.trim();
@@ -355,16 +357,25 @@ export class MissionExecutorLeaseManager {
 
   /** Loads persisted leases and outbox execution ledger from sealed/durable storage. */
   async load(): Promise<void> {
-    if (!this.sealed && !this.filePath) return;
+    if (!this.sealed && !this.filePath) {
+      this.loaded = true;
+      return;
+    }
     try {
       const raw = this.sealed
         ? await this.sealed.read()
         : this.filePath
           ? await readFile(this.filePath, "utf8")
           : null;
-      if (raw === null) return;
+      if (raw === null) {
+        this.loaded = true;
+        return;
+      }
       const parsed = PersistedLeaseStateSchema.safeParse(JSON.parse(raw));
-      if (!parsed.success) return;
+      if (!parsed.success) {
+        this.loaded = true;
+        return;
+      }
       this.leases.clear();
       this.maxSeenEpochs.clear();
       this.outboxLedger.length = 0;
@@ -380,11 +391,24 @@ export class MissionExecutorLeaseManager {
       for (const rec of parsed.data.outboxLedger.slice(-MAX_OUTBOX_LEDGER_ENTRIES)) {
         this.outboxLedger.push(cloneExecution(rec));
       }
+      this.loaded = true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") {
         throw error;
       }
+      this.loaded = true;
     }
+  }
+
+  /** Idempotently loads persisted lease state once, coalescing concurrent callers. */
+  async ensureLoaded(): Promise<void> {
+    if (this.loaded) return;
+    if (!this.loadPromise) {
+      this.loadPromise = this.load().finally(() => {
+        this.loadPromise = null;
+      });
+    }
+    await this.loadPromise;
   }
 
   /** Waits for any pending durable persistence writes to finish. */
@@ -843,8 +867,9 @@ export function buildMissionLeaseRpcHandlers(
     return mgr;
   };
   return {
-    "missionLease.list": () => {
+    "missionLease.list": async () => {
       const mgr = getManager();
+      if (mgr) await mgr.ensureLoaded();
       return {
         initialized: Boolean(mgr),
         nodeId: mgr?.nodeId ?? null,
@@ -853,6 +878,7 @@ export function buildMissionLeaseRpcHandlers(
     },
     "missionLease.acquire": async (params) => {
       const mgr = requireManager();
+      await mgr.ensureLoaded();
       const missionId = typeof params["missionId"] === "string" ? params["missionId"] : "";
       const checkpointSeq = typeof params["checkpointSeq"] === "number" ? params["checkpointSeq"] : 0;
       const ttlMs = typeof params["ttlMs"] === "number" ? params["ttlMs"] : undefined;
@@ -860,6 +886,7 @@ export function buildMissionLeaseRpcHandlers(
     },
     "missionLease.transfer": async (params) => {
       const mgr = requireManager();
+      await mgr.ensureLoaded();
       const missionId = typeof params["missionId"] === "string" ? params["missionId"] : "";
       const nextOwnerNodeId =
         typeof params["nextOwnerNodeId"] === "string" ? params["nextOwnerNodeId"] : "";
@@ -872,19 +899,21 @@ export function buildMissionLeaseRpcHandlers(
     },
     "missionLease.applyRemote": async (params) => {
       const mgr = requireManager();
+      await mgr.ensureLoaded();
       const lease = params["lease"] as SignedMissionLease;
-      const peerPublicKey =
-        typeof params["peerPublicKey"] === "string" ? params["peerPublicKey"] : undefined;
-      return mgr.verifyAndApplyRemoteLease(lease, peerPublicKey);
+      // Strictly verify against pinned peerPublicKeys only — NEVER trust caller-supplied keys.
+      return mgr.verifyAndApplyRemoteLease(lease);
     },
-    "missionLease.checkPcOnly": (params) => {
+    "missionLease.checkPcOnly": async (params) => {
       const mgr = requireManager();
+      await mgr.ensureLoaded();
       const missionId = typeof params["missionId"] === "string" ? params["missionId"] : "";
       const authSource = typeof params["authSource"] === "string" ? params["authSource"] : "unknown";
       return mgr.checkPcOnlyApproval(missionId, authSource);
     },
-    "missionLease.outboxStatus": (params) => {
+    "missionLease.outboxStatus": async (params) => {
       const mgr = requireManager();
+      await mgr.ensureLoaded();
       const missionId = typeof params["missionId"] === "string" ? params["missionId"] : undefined;
       return { executions: mgr.listStepExecutions(missionId) };
     },
