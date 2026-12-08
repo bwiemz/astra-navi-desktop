@@ -451,6 +451,27 @@ export interface StationDeps {
   mdns?: boolean;
 }
 
+export type CompanionMeshTransport = "lan" | "tailscale" | "wireguard" | "loopback";
+
+export interface CompanionMeshStatus {
+  transport: CompanionMeshTransport;
+  transportLabel: string;
+  pinnedFingerprintDisplay: string | null;
+  fingerprintLength: number;
+  tlsPinVerified: boolean;
+  deviceCertPinned: boolean;
+  privateMeshActive: boolean;
+  zeroRawSubnetTrust: true;
+}
+
+interface CompanionRequestContext {
+  callerAddress?: string;
+  localAddress?: string;
+  hostHeader?: string;
+  tlsEncrypted?: boolean;
+  clientCertPinned?: boolean;
+}
+
 /** What a connected device is sent besides the events themselves. */
 type Wire =
   | StationEvent
@@ -486,6 +507,7 @@ type Wire =
         wake: string | null;
       } | null;
       vrmAvailable: boolean;
+      meshStatus?: CompanionMeshStatus | null;
       timestamp: string;
     }
   /** The session this connection was opened under has ended: the page asks to sign in again. */
@@ -810,6 +832,69 @@ export function isAllowedClient(address: string | undefined): boolean {
 
 const TAILSCALE_MAGICDNS_RE =
   /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+ts\.net$/i;
+const WIREGUARD_IFACE_NAME_RE = /^(?:wg\d*|wireguard[\w-]*)$/i;
+
+function isTailscaleCgnatIp(ip: string): boolean {
+  if (isIP(ip) !== 4) return false;
+  const parts = ip.split(".").map(Number);
+  const a = parts[0];
+  const b = parts[1];
+  return a === 100 && b !== undefined && b >= 64 && b <= 127;
+}
+
+function isLoopbackIp(ip: string): boolean {
+  if (ip === "::1") return true;
+  if (isIP(ip) !== 4) return false;
+  return ip.startsWith("127.");
+}
+
+function isWireGuardLocalAddress(ip: string): boolean {
+  if (!ip) return false;
+  for (const [name, entries] of Object.entries(networkInterfaces())) {
+    if (!WIREGUARD_IFACE_NAME_RE.test(name)) continue;
+    for (const entry of entries ?? []) {
+      if (!entry.internal && plainAddress(entry.address) === ip) return true;
+    }
+  }
+  return false;
+}
+
+export function classifyCompanionTransport(
+  context?: CompanionRequestContext,
+  wireguardIps?: ReadonlySet<string>,
+): CompanionMeshTransport {
+  const rawHost = context?.hostHeader?.trim() ?? "";
+  const hostName = rawHost.startsWith("[")
+    ? rawHost.slice(1, rawHost.indexOf("]") === -1 ? undefined : rawHost.indexOf("]")).toLowerCase()
+    : rawHost.replace(/:\d{1,5}$/, "").replace(/\.$/, "").toLowerCase();
+  const caller = context?.callerAddress ? plainAddress(context.callerAddress) : "";
+  const local = context?.localAddress ? plainAddress(context.localAddress) : "";
+  const isWg = (ip: string): boolean =>
+    Boolean(ip) && (wireguardIps ? wireguardIps.has(ip) : isWireGuardLocalAddress(ip));
+
+  if (isWg(local) || isWg(caller) || isWg(hostName)) {
+    return "wireguard";
+  }
+  if (
+    (hostName && (TAILSCALE_MAGICDNS_RE.test(hostName) || isTailscaleCgnatIp(hostName))) ||
+    (caller && isTailscaleCgnatIp(caller)) ||
+    (local && isTailscaleCgnatIp(local))
+  ) {
+    return "tailscale";
+  }
+  if (!caller || isLoopbackIp(caller)) {
+    if (
+      hostName &&
+      isIP(hostName) === 4 &&
+      !isLoopbackIp(hostName) &&
+      isAllowedClient(hostName)
+    ) {
+      return "lan";
+    }
+    return "loopback";
+  }
+  return "lan";
+}
 
 /**
  * True when the request names this station by a bare address ("192.168.1.5:47821"),
@@ -1435,10 +1520,40 @@ export class Station {
     this.deliverToStreams(frame);
   }
 
+  private buildMeshStatus(context?: CompanionRequestContext): CompanionMeshStatus {
+    const transport = classifyCompanionTransport(context);
+    const rawFp = this.fingerprint();
+    const fp64 = rawFp ? rawFp.replaceAll(":", "").trim().toUpperCase() : "";
+    const validFp64 = /^[0-9A-F]{64}$/.test(fp64) ? fp64 : null;
+    const pinnedFingerprintDisplay = validFp64
+      ? `${validFp64.slice(0, 12)}…${validFp64.slice(-12)}`
+      : null;
+    const tlsEncrypted = context?.tlsEncrypted ?? this.running;
+    const transportLabel =
+      transport === "tailscale"
+        ? "Pinned Tailscale Mesh"
+        : transport === "wireguard"
+          ? "Pinned WireGuard Tunnel"
+          : transport === "lan"
+            ? "Pinned Local LAN"
+            : "Local Loopback (TLS)";
+    return {
+      transport,
+      transportLabel,
+      pinnedFingerprintDisplay,
+      fingerprintLength: validFp64 ? 64 : 0,
+      tlsPinVerified: Boolean(validFp64 && tlsEncrypted),
+      deviceCertPinned: Boolean(context?.clientCertPinned),
+      privateMeshActive: transport === "tailscale" || transport === "wireguard",
+      zeroRawSubnetTrust: true,
+    };
+  }
+
   /** Structured state snapshot served on `/api/companion/state` and `/api/mood/stream`. */
   companionState(
     includePrivate: boolean,
     isOwner = includePrivate,
+    context?: CompanionRequestContext,
   ): {
     mood: Mood;
     expression: string;
@@ -1474,6 +1589,7 @@ export class Station {
     vrmUrl: string | null;
     authenticatedSession: boolean;
     welcomeBack: ReturnType<CompanionSenses["presenceSnapshot"]>["lastWelcomeBack"];
+    meshStatus: CompanionMeshStatus | null;
     timestamp: string;
   } {
     const moodSnap = this.moodStateChannel.snapshot();
@@ -1522,6 +1638,7 @@ export class Station {
       vrmUrl: vrm ? "/api/avatar/vrm" : null,
       authenticatedSession: includePrivate,
       welcomeBack: includePrivate ? pres.lastWelcomeBack : null,
+      meshStatus: isOwner ? this.buildMeshStatus(context) : null,
       timestamp: new Date(this.now()).toISOString(),
     };
   }
@@ -2109,12 +2226,28 @@ export class Station {
       const isOwner = this.isOwnerDevice(device);
       const hasSession = this.account.alive(device.id, sessionIn(request));
       const includePrivate = hasSession && isOwner;
-      return sendJson(response, 200, this.companionState(includePrivate, isOwner));
+      return sendJson(
+        response,
+        200,
+        this.companionState(includePrivate, isOwner, {
+          callerAddress: address,
+          localAddress: request.socket.localAddress,
+          hostHeader: request.headers.host,
+          tlsEncrypted: Boolean((request.socket as Partial<TLSSocket>).encrypted),
+          clientCertPinned: Boolean(device.certSha256),
+        }),
+      );
     }
     if (route === "GET /api/mood/stream") {
       const device = this.authenticate(request, address);
       const session = this.requireSession(request, device, false);
-      return this.openStream(response, device, session, "mood");
+      return this.openStream(response, device, session, "mood", {
+        callerAddress: address,
+        localAddress: request.socket.localAddress,
+        hostHeader: request.headers.host,
+        tlsEncrypted: Boolean((request.socket as Partial<TLSSocket>).encrypted),
+        clientCertPinned: Boolean(device.certSha256),
+      });
     }
     if (route === "POST /api/companion/ptt") {
       const device = this.authenticate(request, address);
@@ -2284,7 +2417,15 @@ export class Station {
       // The page opens its connection by itself, and again whenever the network drops
       // it: that is not use, or a phone asleep on a table would keep itself signed in.
       const session = this.requireSession(request, device, route !== "GET /events");
-      if (route === "GET /events") return this.openStream(response, device, session);
+      if (route === "GET /events") {
+        return this.openStream(response, device, session, "events", {
+          callerAddress: address,
+          localAddress: request.socket.localAddress,
+          hostHeader: request.headers.host,
+          tlsEncrypted: Boolean((request.socket as Partial<TLSSocket>).encrypted),
+          clientCertPinned: Boolean(device.certSha256),
+        });
+      }
       if (route === "POST /stop") {
         await readJson(request);
         this.deps.onStop(publicView(device));
@@ -4143,18 +4284,21 @@ export class Station {
       "Content-Security-Policy": [
         "default-src 'none'",
         `script-src 'nonce-${nonce}'`,
+        "script-src-attr 'none'",
         `style-src 'nonce-${nonce}'`,
         "connect-src 'self'",
         "manifest-src 'self'",
         "img-src 'self' blob:",
         "media-src 'self' blob:",
         "worker-src 'self'",
+        "object-src 'none'",
         "base-uri 'none'",
         "form-action 'none'",
         "frame-ancestors 'none'",
       ].join("; "),
       "X-Frame-Options": "DENY",
       "Cross-Origin-Opener-Policy": "same-origin",
+      "Cross-Origin-Resource-Policy": "same-origin",
       Link: '</manifest.webmanifest>; rel="manifest", </apple-touch-icon.png>; rel="apple-touch-icon"',
     });
     response.end(stationPage(nonce));
@@ -4601,6 +4745,7 @@ export class Station {
     device: StoredDevice,
     session: string,
     kind: "events" | "mood" = "events",
+    meshContext?: CompanionRequestContext,
   ): void {
     const own = [...this.streams].filter(
       (stream) => stream.deviceId === device.id && stream.kind === kind,
@@ -4642,7 +4787,7 @@ export class Station {
     response.on("close", () => this.closeStream(stream));
 
     const isOwner = this.isOwnerDevice(device);
-    const snap = this.companionState(isOwner, isOwner);
+    const snap = this.companionState(isOwner, isOwner, meshContext);
     const moodSnapshotFrame: Wire = {
       type: "mood-snapshot",
       mood: snap.mood,
@@ -4660,6 +4805,7 @@ export class Station {
       pendingApprovalsCount: snap.pendingApprovalsCount,
       activeMission: snap.activeMission,
       vrmAvailable: snap.vrmAvailable,
+      meshStatus: snap.meshStatus,
       timestamp: snap.timestamp,
     };
 

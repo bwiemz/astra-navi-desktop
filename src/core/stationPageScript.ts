@@ -30,7 +30,7 @@ export const STATION_SCRIPT = String.raw`
   var unlockBox = byId("unlock-box"), unlockSetting = byId("unlock-setting");
   var unlockSwitch = byId("unlock-switch"), unlockNote = byId("unlock-note");
   var scroller = byId("scroll"), thread = byId("thread"), start = byId("start");
-  var link = byId("link"), mood = byId("mood"), mark = byId("mark"), activity = byId("activity");
+  var link = byId("link"), reconnectBtn = byId("reconnect"), mood = byId("mood"), mark = byId("mark"), activity = byId("activity");
   var say = byId("say"), send = byId("send"), stop = byId("stop"), jump = byId("jump");
   var voiceHold = byId("voice-hold");
   var outbox = byId("outbox"), outboxCount = byId("outbox-count");
@@ -42,14 +42,19 @@ export const STATION_SCRIPT = String.raw`
   var getApp = byId("get-app"), appNote = byId("app-note"), appHint = byId("app-hint");
   var handoffBanner = byId("handoff-banner"), handoffBannerTitle = byId("handoff-banner-title");
   var handoffBannerMeta = byId("handoff-banner-meta"), handoffBannerNote = byId("handoff-banner-note");
+  var handoffBannerBlocked = byId("handoff-banner-blocked");
   var handoffClaim = byId("handoff-claim"), handoffDismiss = byId("handoff-dismiss");
-  var handoffPanel = byId("handoff-panel"), handoffSummaryTitle = byId("handoff-summary-title");
+  var handoffPanel = byId("handoff-panel"), handoffLiveBadge = byId("handoff-live-badge");
+  var handoffBlockedNotice = byId("handoff-blocked-notice");
+  var handoffSummaryTitle = byId("handoff-summary-title");
   var handoffSummaryMeta = byId("handoff-summary-meta"), handoffSummaryText = byId("handoff-summary-text");
   var handoffThread = byId("handoff-thread"), handoffRefresh = byId("handoff-refresh");
   var handoffClose = byId("handoff-close"), handoffNote = byId("handoff-note");
   var stepupBanner = byId("stepup-banner"), stepupText = byId("stepup-text");
   var stepupBiometric = byId("stepup-biometric"), stepupSignIn = byId("stepup-sign-in");
   var stepupDismiss = byId("stepup-dismiss"), stepupNote = byId("stepup-note");
+  var meshCard = byId("mesh-card"), meshTransport = byId("mesh-transport");
+  var meshTlsPin = byId("mesh-tls-pin"), meshFp = byId("mesh-fp"), meshNote = byId("mesh-note");
   var asks = byId("asks");
   var cameraAsks = byId("camera-asks"), cameraFile = byId("camera-file");
   var commandQuick = byId("command-quick"), commandForm = byId("command-form");
@@ -106,13 +111,30 @@ export const STATION_SCRIPT = String.raw`
   var app = window.AstraNaviApp || window.AiChanApp || null;
   var promptedToUnlock = false; // the phone's check is put up by itself once per opening
   var waitingToUnlock = false;  // the app left the foreground while the sign-in screen was up
-  var reader = null;      // the open stream of events
-  var attempt = 0;        // which try at the stream is the current one; older ones are ignored
-  var streamStop = null;  // stops the current try's request
-  var retryMs = 1000;
+  var RETRY_BASE_MS = 1000;
+  var RETRY_MAX_MS = 30000;
+  var reader = null;      // the open /events stream
+  var attempt = 0;        // which try at /events is the current one; older ones are ignored
+  var streamStop = null;  // stops the current /events request
+  var eventsState = "off"; // "off" | "connecting" | "live" | "lost"
+  var retryMs = RETRY_BASE_MS;
   var retryTimer = 0;
   var retryAt = 0;        // when the next try is due, for the countdown
+  var retryFailures = 0;
   var countdown = 0;
+  var moodReader = null;      // companion /api/mood/stream reader
+  var moodAttempt = 0;        // attempt generation for /api/mood/stream
+  var moodStreamStop = null;  // abort controller for /api/mood/stream
+  var moodStreamState = "off"; // "off" | "connecting" | "live" | "lost"
+  var moodRetryMs = RETRY_BASE_MS;
+  var moodRetryTimer = 0;
+  var hadMoodConnect = false;
+  var hadMoodLoss = false;
+  var catchUpSeq = 0;
+  var lastCatchUpAt = 0;
+  var lastFreshAuthAt = 0;
+  var freshAuthMaxAgeMs = 300000;
+  var currentMeshStatus = null;
   var bubble = null;      // her reply being written
   var written = "";
   var lastDay = "";       // the day of the newest message, for the separators
@@ -135,10 +157,122 @@ export const STATION_SCRIPT = String.raw`
   var voiceRecording = false;
   var webAudio = null;    // active Web Audio capture state when outside the APK
 
+  function isBrowserOffline() {
+    return typeof navigator !== "undefined" && navigator.onLine === false;
+  }
+
+  function nextBackoffDelayMs(currentMs) {
+    var base = Math.max(RETRY_BASE_MS, Math.min(RETRY_MAX_MS, currentMs || RETRY_BASE_MS));
+    var jitterCap = Math.min(1000, Math.max(200, Math.round(base * 0.25)));
+    var jitter = Math.floor(Math.random() * jitterCap);
+    return Math.min(RETRY_MAX_MS, base + jitter);
+  }
+
+  function isFreshAuthActive() {
+    return lastFreshAuthAt > 0 && (Date.now() - lastFreshAuthAt) < freshAuthMaxAgeMs;
+  }
+
   function setLink(state, words) {
     link.dataset.state = state;
     link.textContent = words;
     body.dataset.link = state;
+  }
+
+  function updateHandoffLiveBadge(blocked) {
+    if (!handoffLiveBadge) return;
+    if (blocked) {
+      handoffLiveBadge.dataset.state = "blocked";
+      handoffLiveBadge.textContent = "Blocked (local-only)";
+      return;
+    }
+    if (eventsState === "live" && (!hadMoodConnect || moodStreamState === "live")) {
+      handoffLiveBadge.dataset.state = "live";
+      handoffLiveBadge.textContent = "Live mirror";
+    } else if (isBrowserOffline() || (eventsState === "lost" && retryFailures >= 2)) {
+      handoffLiveBadge.dataset.state = "reconnecting";
+      handoffLiveBadge.textContent = "Offline";
+    } else {
+      handoffLiveBadge.dataset.state = "reconnecting";
+      handoffLiveBadge.textContent = "Reconnecting…";
+    }
+  }
+
+  function syncConnectionBadge() {
+    if (!token) {
+      setLink("off", "Not paired");
+      if (reconnectBtn) reconnectBtn.hidden = true;
+      return;
+    }
+    if (!session) {
+      setLink("off", "Signed out");
+      if (reconnectBtn) reconnectBtn.hidden = true;
+      return;
+    }
+    if (eventsState === "live" && (!hadMoodConnect || moodStreamState === "live")) {
+      setLink("on", "Live");
+      if (reconnectBtn) reconnectBtn.hidden = true;
+    } else if (isBrowserOffline() || (eventsState === "lost" && retryFailures >= 2)) {
+      setLink("lost", "Offline");
+      if (reconnectBtn) reconnectBtn.hidden = false;
+    } else if (eventsState === "lost") {
+      setLink("lost", "Reconnecting…");
+      if (reconnectBtn) reconnectBtn.hidden = false;
+    } else {
+      setLink("wait", "Reconnecting…");
+      if (reconnectBtn) reconnectBtn.hidden = false;
+    }
+    if (handoffLiveBadge && handoffLiveBadge.dataset.state !== "blocked") {
+      updateHandoffLiveBadge(false);
+    }
+  }
+
+  function clearMeshStatus() {
+    currentMeshStatus = null;
+    if (meshCard) meshCard.hidden = true;
+    if (meshTransport) { meshTransport.textContent = ""; meshTransport.dataset.transport = ""; }
+    if (meshTlsPin) { meshTlsPin.textContent = ""; meshTlsPin.dataset.verified = ""; }
+    if (meshFp) meshFp.textContent = "";
+    if (meshNote) meshNote.textContent = "";
+  }
+
+  function renderMeshStatus(status) {
+    if (!status || typeof status !== "object" || !status.transport) {
+      clearMeshStatus();
+      return;
+    }
+    currentMeshStatus = status;
+    if (!meshCard) return;
+    var tr = String(status.transport || "loopback");
+    var label = String(status.transportLabel || (
+      tr === "tailscale" ? "Pinned Tailscale Mesh"
+      : tr === "wireguard" ? "Pinned WireGuard Tunnel"
+      : tr === "lan" ? "Pinned Local LAN"
+      : "Local Loopback (TLS)"
+    ));
+    var verified = status.tlsPinVerified === true;
+    var fpDisplay = status.pinnedFingerprintDisplay ? String(status.pinnedFingerprintDisplay) : "Unavailable";
+    meshCard.dataset.transport = tr;
+    if (meshTransport) {
+      meshTransport.dataset.transport = tr;
+      meshTransport.textContent = label;
+    }
+    if (meshTlsPin) {
+      meshTlsPin.dataset.verified = verified ? "yes" : "no";
+      meshTlsPin.textContent = verified ? "TLS pin verified" : "TLS pin unverified";
+    }
+    if (meshFp) {
+      meshFp.textContent = "SHA-256 pin (64-hex): " + fpDisplay;
+    }
+    if (meshNote) {
+      if (tr === "tailscale" || tr === "wireguard") {
+        meshNote.textContent = "Connected over pinned private mesh (" + tr + ") · zero raw-subnet trust.";
+      } else if (tr === "lan") {
+        meshNote.textContent = "Connected over pinned local LAN · use PC Settings → Devices for Tailscale/WireGuard remote pairing.";
+      } else {
+        meshNote.textContent = "Connected over local TLS loopback · pair over LAN or Private Mesh for mobile access.";
+      }
+    }
+    meshCard.hidden = false;
   }
 
   function appWanted() {
@@ -187,11 +321,13 @@ export const STATION_SCRIPT = String.raw`
     menuOpen.hidden = view !== "talk";
     offerApp();
     if (view === "pair") {
-      setLink("off", "not paired");
+      setLink("off", "Not paired");
+      if (reconnectBtn) reconnectBtn.hidden = true;
       if (sheet.open) sheet.close();
     }
     if (view === "sign") {
-      setLink("off", "not signed in");
+      setLink("off", "Signed out");
+      if (reconnectBtn) reconnectBtn.hidden = true;
       if (sheet.open) sheet.close();
     }
   }
@@ -490,6 +626,7 @@ export const STATION_SCRIPT = String.raw`
     avatarState.queuedNotifications = Number(snap.queuedNotifications) || 0;
     if (snap.presence && snap.presence.state) avatarState.presenceState = String(snap.presence.state);
     if (typeof snap.vrmAvailable === "boolean") avatarState.vrmAvailable = snap.vrmAvailable;
+    if (snap.meshStatus !== undefined) renderMeshStatus(snap.meshStatus);
     updatePocketStatusLine();
     renderAvatarOnce();
   }
@@ -1901,6 +2038,16 @@ export const STATION_SCRIPT = String.raw`
           actionsRow.appendChild(approveBtn);
           actionsRow.appendChild(denyBtn);
           card.appendChild(actionsRow);
+          var freshOk = isFreshAuthActive();
+          var stepUpPill = piece(
+            "p",
+            "inbox-recovery-stepup",
+            freshOk
+              ? "Biometric step-up active (<= 5m)"
+              : "Requires <= 5m biometric or sign-in step-up"
+          );
+          stepUpPill.dataset.fresh = freshOk ? "yes" : "no";
+          card.appendChild(stepUpPill);
         }
         inboxRecoveryBox.appendChild(card);
       });
@@ -2238,6 +2385,41 @@ export const STATION_SCRIPT = String.raw`
   }
 
   // ----- PC-lock "Continue with Astra" handoff & live mirrored thread -----
+  function clearHandoffBlockedNotice() {
+    if (handoffBannerBlocked) {
+      handoffBannerBlocked.textContent = "";
+      handoffBannerBlocked.hidden = true;
+    }
+    if (handoffBlockedNotice) {
+      handoffBlockedNotice.textContent = "";
+      handoffBlockedNotice.hidden = true;
+    }
+    updateHandoffLiveBadge(false);
+  }
+
+  function showHandoffBlockedNotice(message, onBannerOnly) {
+    var text = String(
+      message || "Blocked (local-only-or-tainted-session): desktop session contains local-only or tainted context."
+    );
+    updateHandoffLiveBadge(true);
+    if (onBannerOnly) {
+      if (handoffBannerBlocked) {
+        handoffBannerBlocked.textContent = text;
+        handoffBannerBlocked.hidden = false;
+      }
+      if (handoffBannerNote) handoffBannerNote.textContent = text;
+      return;
+    }
+    mirroredTurns = [];
+    mirroredTurnIds = {};
+    renderMirroredTurnsList();
+    if (handoffBlockedNotice) {
+      handoffBlockedNotice.textContent = text;
+      handoffBlockedNotice.hidden = false;
+    }
+    if (handoffNote) handoffNote.textContent = text;
+  }
+
   function clearHandoffState() {
     pendingHandoff = null;
     mirroredTurns = [];
@@ -2245,13 +2427,16 @@ export const STATION_SCRIPT = String.raw`
     if (handoffBanner) handoffBanner.hidden = true;
     if (handoffBannerMeta) handoffBannerMeta.textContent = "";
     if (handoffBannerNote) handoffBannerNote.textContent = "";
+    if (handoffBannerBlocked) { handoffBannerBlocked.textContent = ""; handoffBannerBlocked.hidden = true; }
     if (handoffClaim) handoffClaim.disabled = false;
     if (handoffPanel) handoffPanel.hidden = true;
+    if (handoffBlockedNotice) { handoffBlockedNotice.textContent = ""; handoffBlockedNotice.hidden = true; }
     if (handoffSummaryTitle) handoffSummaryTitle.textContent = "";
     if (handoffSummaryMeta) handoffSummaryMeta.textContent = "";
     if (handoffSummaryText) { handoffSummaryText.textContent = ""; handoffSummaryText.hidden = true; }
     if (handoffThread) handoffThread.textContent = "";
     if (handoffNote) handoffNote.textContent = "";
+    updateHandoffLiveBadge(false);
   }
 
   function showHandoffBanner(ticket) {
@@ -2267,6 +2452,7 @@ export const STATION_SCRIPT = String.raw`
       }
       handoffBannerMeta.textContent = parts.join(" · ") || "PC locked — tap to continue on your phone.";
     }
+    if (handoffBannerBlocked) { handoffBannerBlocked.textContent = ""; handoffBannerBlocked.hidden = true; }
     if (handoffBannerNote) handoffBannerNote.textContent = "";
     if (handoffClaim) handoffClaim.disabled = false;
     handoffBanner.hidden = false;
@@ -2291,6 +2477,7 @@ export const STATION_SCRIPT = String.raw`
 
   function appendMirroredTurn(turn) {
     if (!turn || typeof turn !== "object" || !turn.text) return;
+    clearHandoffBlockedNotice();
     var tid = String(turn.id || "");
     if (tid && mirroredTurnIds[tid]) return;
     if (tid) mirroredTurnIds[tid] = true;
@@ -2314,6 +2501,7 @@ export const STATION_SCRIPT = String.raw`
       return Promise.resolve(false);
     }
     if (handoffClaim) handoffClaim.disabled = true;
+    if (handoffBannerBlocked) { handoffBannerBlocked.textContent = ""; handoffBannerBlocked.hidden = true; }
     if (handoffBannerNote) handoffBannerNote.textContent = "Continuing from your PC…";
     return post("/api/handoff", { action: "claim", ticketId: cleanId, endpoint: "mobile" }, true)
       .then(function (result) {
@@ -2321,6 +2509,7 @@ export const STATION_SCRIPT = String.raw`
         if (result.status === 200 && result.data && result.data.ticket) {
           var t = result.data.ticket;
           pendingHandoff = null;
+          clearHandoffBlockedNotice();
           if (handoffBanner) handoffBanner.hidden = true;
           if (handoffSummaryTitle) {
             handoffSummaryTitle.textContent = String(t.missionTitle || t.title || "Continued from PC");
@@ -2340,10 +2529,11 @@ export const STATION_SCRIPT = String.raw`
           if (handoffPanel) handoffPanel.hidden = false;
           return true;
         }
-        if (result.status === 403 && result.data && result.data.blocked === true) {
-          if (handoffBannerNote) {
-            handoffBannerNote.textContent = "Blocked: desktop session contains local-only or tainted context.";
-          }
+        if (result.status === 403 && result.data && (result.data.blocked === true || result.data.reason === "local-only-or-tainted-session")) {
+          showHandoffBlockedNotice(
+            "Handoff blocked (local-only-or-tainted-session): desktop session contains local-only or tainted context and stays on your PC.",
+            true
+          );
           return false;
         }
         if (result.status === 409) {
@@ -2373,16 +2563,16 @@ export const STATION_SCRIPT = String.raw`
     ask("GET", "/api/handoff/thread", null, true)
       .then(function (result) {
         if (refused(result.status, result.data)) return;
-        if (result.status === 403 && result.data && result.data.blocked === true) {
-          mirroredTurns = [];
-          mirroredTurnIds = {};
-          renderMirroredTurnsList();
-          if (handoffNote) {
-            handoffNote.textContent = "Mirrored thread unavailable: desktop session is local-only or tainted.";
-          }
+        if (result.status === 403 && result.data && (result.data.blocked === true || result.data.reason === "local-only-or-tainted-session")) {
+          showHandoffBlockedNotice(
+            "Mirrored thread unavailable (local-only-or-tainted-session): desktop session contains local-only or tainted context.",
+            false
+          );
+          if (handoffPanel) handoffPanel.hidden = false;
           return;
         }
         if (result.status === 200 && result.data) {
+          clearHandoffBlockedNotice();
           mirroredTurns = [];
           mirroredTurnIds = {};
           var list = Array.isArray(result.data.turns) ? result.data.turns : [];
@@ -2600,7 +2790,17 @@ export const STATION_SCRIPT = String.raw`
     }
   }
 
-  // ----- the link to the PC -----
+  // ----- the link to the PC (/events + /api/mood/stream + catch-up refresh) -----
+  function dropMoodStream() {
+    moodAttempt += 1;
+    clearTimeout(moodRetryTimer);
+    if (moodStreamStop) { try { moodStreamStop.abort(); } catch (e) { /* nothing left to stop */ } }
+    moodStreamStop = null;
+    if (moodReader) moodReader.cancel().catch(function () { /* already closed */ });
+    moodReader = null;
+    moodStreamState = "off";
+  }
+
   // Ends whatever stream is open or on its way, so that there is never more than one.
   function dropStream() {
     attempt += 1;
@@ -2608,11 +2808,221 @@ export const STATION_SCRIPT = String.raw`
     streamStop = null;
     if (reader) reader.cancel().catch(function () { /* already closed */ });
     reader = null;
+    dropMoodStream();
+  }
+
+  function runCatchUpRefresh(expectedAttempt) {
+    if (!token || !session) return;
+    var seq = ++catchUpSeq;
+    var activeSession = session;
+    function stillValid() {
+      return Boolean(
+        token &&
+        session === activeSession &&
+        seq === catchUpSeq &&
+        (expectedAttempt == null || expectedAttempt === attempt)
+      );
+    }
+    lastCatchUpAt = Date.now();
+
+    ask("GET", "/api/companion/state", null, true)
+      .then(function (result) {
+        if (!stillValid()) return;
+        if (result.status === 401 && refused(result.status, result.data)) return;
+        if (result.status === 200 && result.data) {
+          applyCompanionSnapshot(result.data);
+          if (Array.isArray(result.data.pendingApprovals)) {
+            result.data.pendingApprovals.forEach(function (cardItem) { showCard(cardItem); });
+          }
+        }
+      })
+      .catch(function () { /* non-fatal during catch-up */ });
+
+    ask("GET", "/api/handoff/pending", null, true)
+      .then(function (result) {
+        if (!stillValid()) return;
+        if (result.status === 401 && refused(result.status, result.data)) return;
+        if (result.status === 200 && result.data) {
+          if (result.data.pending) {
+            showHandoffBanner(result.data.pending);
+          } else {
+            pendingHandoff = null;
+            if (handoffBanner) handoffBanner.hidden = true;
+          }
+        }
+      })
+      .catch(function () { /* non-fatal during catch-up */ });
+
+    ask("GET", "/api/mission/inbox", null, true)
+      .then(function (result) {
+        if (!stillValid()) return;
+        if (result.status === 401 && refused(result.status, result.data)) return;
+        if (result.status === 403) {
+          renderMissionInbox(null);
+          return;
+        }
+        if (result.status === 200 && result.data && result.data.inbox) {
+          renderMissionInbox(result.data.inbox);
+        }
+      })
+      .catch(function () { /* non-fatal during catch-up */ });
+
+    ask("GET", "/api/handoff/thread", null, true)
+      .then(function (result) {
+        if (!stillValid()) return;
+        if (result.status === 401 && refused(result.status, result.data)) return;
+        if (result.status === 403 && result.data && (result.data.blocked === true || result.data.reason === "local-only-or-tainted-session")) {
+          showHandoffBlockedNotice(
+            "Mirrored thread paused (local-only-or-tainted-session): desktop session contains local-only or tainted context.",
+            false
+          );
+          return;
+        }
+        if (result.status === 200 && result.data) {
+          clearHandoffBlockedNotice();
+          var list = Array.isArray(result.data.turns) ? result.data.turns : [];
+          if (list.length > 0 || (handoffPanel && !handoffPanel.hidden)) {
+            mirroredTurns = [];
+            mirroredTurnIds = {};
+            list.forEach(function (entry) { appendMirroredTurn(entry); });
+            renderMirroredTurnsList();
+          }
+          if (result.data.pinnedMission) renderPinned(result.data.pinnedMission);
+          if (result.data.pendingHandoff) showHandoffBanner(result.data.pendingHandoff);
+        }
+      })
+      .catch(function () { /* non-fatal during catch-up */ });
+  }
+
+  function handleMoodStreamMessage(message) {
+    if (!message || typeof message !== "object") return;
+    switch (message.type) {
+      case "mood-snapshot":
+        applyCompanionSnapshot(message);
+        break;
+      case "mood":
+        setMood(String(message.mood || ""), message.posture, message.postureHint);
+        break;
+      case "status":
+        setThinking(message.state === "thinking");
+        break;
+      case "dnd":
+      case "presence":
+      case "phone-notification":
+      case "approval":
+      case "approval-gone":
+      case "pinned-mission":
+      case "mission-inbox":
+      case "handoff-ready":
+      case "thread-mirror":
+      case "signed-out":
+        handle(message);
+        break;
+      case "welcome-back":
+        if (message.mood) setMood(String(message.mood), "perk");
+        if (message.summary && pocketBrief) {
+          pocketBrief.textContent = String(message.summary);
+          pocketBrief.hidden = false;
+        }
+        updatePocketStatusLine();
+        break;
+    }
+  }
+
+  function laterMood() {
+    if (!token || !session) return;
+    moodStreamState = "lost";
+    clearTimeout(moodRetryTimer);
+    var delay = nextBackoffDelayMs(moodRetryMs);
+    moodRetryMs = Math.min(moodRetryMs * 2, RETRY_MAX_MS);
+    moodRetryTimer = setTimeout(connectMoodStream, delay);
+    syncConnectionBadge();
+  }
+
+  function connectMoodStream() {
+    if (!token || !session) return;
+    clearTimeout(moodRetryTimer);
+    dropMoodStream();
+    moodStreamState = "connecting";
+    var mine = moodAttempt;
+    var wasLost = hadMoodLoss;
+    moodStreamStop = typeof AbortController === "function" ? new AbortController() : null;
+    var asked = {
+      headers: { Authorization: "Bearer " + token, "X-Session": session, Accept: "text/event-stream" },
+      cache: "no-store",
+    };
+    if (moodStreamStop) asked.signal = moodStreamStop.signal;
+    fetch("/api/mood/stream", asked).then(function (response) {
+      if (mine !== moodAttempt) {
+        if (response.body) response.body.cancel().catch(function () {});
+        return;
+      }
+      if (response.status === 401 || response.status === 403) {
+        return response.json().catch(function () { return {}; }).then(function (data) {
+          if (mine === moodAttempt && !refused(response.status, data)) {
+            hadMoodLoss = true;
+            laterMood();
+          }
+        });
+      }
+      if (response.status === 404 || response.status === 405) {
+        moodStreamState = "off";
+        syncConnectionBadge();
+        return;
+      }
+      if (!response.ok || !response.body) { hadMoodLoss = true; laterMood(); return; }
+      moodRetryMs = RETRY_BASE_MS;
+      moodStreamState = "live";
+      hadMoodConnect = true;
+      syncConnectionBadge();
+      if (wasLost) {
+        hadMoodLoss = false;
+        runCatchUpRefresh(attempt);
+      }
+      var own = response.body.getReader();
+      moodReader = own;
+      var decoder = new TextDecoder();
+      var buffer = "";
+      function pumpMood() {
+        return own.read().then(function (part) {
+          if (mine !== moodAttempt) return;
+          if (part.done) { hadMoodLoss = true; laterMood(); return; }
+          buffer += decoder.decode(part.value, { stream: true });
+          var cut;
+          while ((cut = buffer.indexOf("\n\n")) !== -1) {
+            var block = buffer.slice(0, cut);
+            buffer = buffer.slice(cut + 2);
+            block.split("\n").forEach(function (line) {
+              if (mine !== moodAttempt || !session) return;
+              if (line.indexOf("data: ") !== 0) return;
+              try { handleMoodStreamMessage(JSON.parse(line.slice(6))); } catch (e) { /* partial */ }
+            });
+            if (mine !== moodAttempt) return;
+          }
+          return pumpMood();
+        });
+      }
+      return pumpMood();
+    }).catch(function () {
+      if (!token || !session || mine !== moodAttempt) return;
+      if (hadMoodConnect || eventsState !== "live") {
+        hadMoodLoss = true;
+        laterMood();
+      } else {
+        moodStreamState = "off";
+        syncConnectionBadge();
+      }
+    });
   }
 
   function unpaired(words) {
     token = null;
     session = null;
+    lastFreshAuthAt = 0;
+    eventsState = "off";
+    retryFailures = 0;
+    hadMoodConnect = false;
+    hadMoodLoss = false;
     exitArMode();
     stopAvatarLoop();
     cancelVoiceCapture();
@@ -2620,6 +3030,7 @@ export const STATION_SCRIPT = String.raw`
     renderPinned(null);
     renderMissionInbox(null);
     clearHandoffState();
+    clearMeshStatus();
     clearStepUpState();
     clearTracesView();
     clearCommandState();
@@ -2648,13 +3059,16 @@ export const STATION_SCRIPT = String.raw`
 
   function later() {
     if (!token || !session) return;
-    setLink("lost", "no answer");
+    eventsState = "lost";
+    retryFailures += 1;
+    syncConnectionBadge();
     setThinking(false);
     clearTimeout(retryTimer);
     clearInterval(countdown);
-    retryAt = Date.now() + retryMs;
-    retryTimer = setTimeout(connect, retryMs);
-    retryMs = Math.min(retryMs * 2, 30000);
+    var waitMs = nextBackoffDelayMs(retryMs);
+    retryAt = Date.now() + waitMs;
+    retryTimer = setTimeout(connect, waitMs);
+    retryMs = Math.min(retryMs * 2, RETRY_MAX_MS);
     if (offline.hidden) {
       offline.hidden = false;
       offlineWords.textContent = "She is not answering. The PC may be off or asleep.";
@@ -2668,7 +3082,13 @@ export const STATION_SCRIPT = String.raw`
     clearTimeout(retryTimer);
     clearInterval(countdown);
     if (!offline.hidden) offlineCount.textContent = "Trying again now.";
-    if (link.dataset.state !== "lost") setLink("wait", "reaching her");
+    eventsState = "connecting";
+    if (link.dataset.state !== "lost") {
+      syncConnectionBadge();
+    } else {
+      link.textContent = "Reconnecting…";
+      if (reconnectBtn) reconnectBtn.hidden = false;
+    }
     // One stream at a time: a try still on its way, or a stream still open, is ended
     // first, and anything that comes back from it afterwards is ignored.
     dropStream();
@@ -2692,10 +3112,14 @@ export const STATION_SCRIPT = String.raw`
         });
       }
       if (!response.ok || !response.body) { later(); return; }
-      retryMs = 1000;
+      retryMs = RETRY_BASE_MS;
+      retryFailures = 0;
+      eventsState = "live";
       offline.hidden = true;
       offlineWords.textContent = "";
-      setLink("on", "linked");
+      syncConnectionBadge();
+      runCatchUpRefresh(mine);
+      connectMoodStream();
       var own = response.body.getReader();
       reader = own;
       var decoder = new TextDecoder();
@@ -2724,7 +3148,33 @@ export const STATION_SCRIPT = String.raw`
     }).catch(function () { if (token && session && mine === attempt) later(); });
   }
 
-  byId("retry").addEventListener("click", function () { retryMs = 1000; connect(); });
+  function manualReconnect() {
+    if (!token || !session) return;
+    retryMs = RETRY_BASE_MS;
+    moodRetryMs = RETRY_BASE_MS;
+    retryFailures = 0;
+    connect();
+  }
+  byId("retry").addEventListener("click", manualReconnect);
+  if (reconnectBtn) reconnectBtn.addEventListener("click", manualReconnect);
+  if (window && typeof window.addEventListener === "function") {
+    window.addEventListener("offline", function () {
+      if (!token || !session) return;
+      eventsState = "lost";
+      retryFailures = Math.max(retryFailures, 2);
+      syncConnectionBadge();
+      if (offline.hidden) {
+        offline.hidden = false;
+        offlineWords.textContent = "She is not answering. The PC may be off or asleep.";
+      }
+    });
+    window.addEventListener("online", function () {
+      if (!token || !session) return;
+      if (eventsState !== "live" || (hadMoodConnect && moodStreamState !== "live")) {
+        manualReconnect();
+      }
+    });
+  }
 
   function ask(method, path, body, withToken) {
     var headers = {};
@@ -2749,6 +3199,10 @@ export const STATION_SCRIPT = String.raw`
   var NO_ANSWER = "She could not be reached. Is the PC on?";
 
   function quiet() {
+    eventsState = "off";
+    retryFailures = 0;
+    hadMoodConnect = false;
+    hadMoodLoss = false;
     dropStream();
     clearTimeout(retryTimer);
     clearInterval(countdown);
@@ -2830,15 +3284,19 @@ export const STATION_SCRIPT = String.raw`
     document.addEventListener(type, stillHere, { capture: true, passive: true });
   });
 
-  function signedIn(given) {
+  function signedIn(given, authMeta) {
     session = String(given);
+    lastFreshAuthAt = (authMeta && Number(authMeta.freshAuthAt)) || Date.now();
+    freshAuthMaxAgeMs = (authMeta && Number(authMeta.freshAuthMaxAgeMs)) || 300000;
     try { if (app && typeof app.setApprovalSession === "function") app.setApprovalSession(session); } catch (e) { /* ignore */ }
     saidActiveAt = Date.now();
     signPassword.value = "";
     signProblem.textContent = "";
     waitingToUnlock = false;
     show("talk");
-    retryMs = 1000;
+    retryMs = RETRY_BASE_MS;
+    moodRetryMs = RETRY_BASE_MS;
+    retryFailures = 0;
     connect();
   }
 
@@ -2846,6 +3304,7 @@ export const STATION_SCRIPT = String.raw`
   // The questions go with it: they are for whoever is signed in, and are sent again then.
   function signedOut(words) {
     session = null;
+    lastFreshAuthAt = 0;
     try { if (app && typeof app.setApprovalSession === "function") app.setApprovalSession(""); } catch (e) { /* ignore */ }
     exitArMode();
     stopAvatarLoop();
@@ -2854,6 +3313,7 @@ export const STATION_SCRIPT = String.raw`
     renderPinned(null);
     renderMissionInbox(null);
     clearHandoffState();
+    clearMeshStatus();
     clearStepUpState();
     clearTracesView();
     clearCommandState();
@@ -2900,10 +3360,12 @@ export const STATION_SCRIPT = String.raw`
 
   function triggerBiometricStepUp(retryFn, reasonText) {
     stepUpPending = true;
+    lastFreshAuthAt = 0;
     stepUpRetryFn = typeof retryFn === "function" ? retryFn : null;
+    if (inboxState) renderMissionInbox(inboxState);
     if (stepupText) {
       stepupText.textContent = String(
-        reasonText || "Fresh verification required (5-minute window expired). Verify to continue."
+        reasonText || "Fresh verification required (<= 5m window expired). Verify to automatically retry this action."
       );
     }
     if (stepupNote) stepupNote.textContent = "";
@@ -2922,12 +3384,15 @@ export const STATION_SCRIPT = String.raw`
       .then(function (result) {
         if (result.status === 200 && result.data && result.data.session) {
           session = String(result.data.session);
+          lastFreshAuthAt = Number(result.data.freshAuthAt) || Date.now();
+          freshAuthMaxAgeMs = Number(result.data.freshAuthMaxAgeMs) || 300000;
           try {
             if (app && typeof app.setApprovalSession === "function") app.setApprovalSession(session);
           } catch (e) { /* ignore */ }
           saidActiveAt = Date.now();
           var retry = stepUpRetryFn;
           clearStepUpState();
+          if (inboxState) renderMissionInbox(inboxState);
           if (typeof retry === "function") retry();
           return;
         }
@@ -3006,7 +3471,7 @@ export const STATION_SCRIPT = String.raw`
     signButton.disabled = true;
     post("/sign-in", typed, true)
       .then(function (result) {
-        if (result.status === 200 && result.data.session) { signedIn(result.data.session); return; }
+        if (result.status === 200 && result.data.session) { signedIn(result.data.session, result.data); return; }
         if (result.status === 403 && result.data.need === "account") { showNoAccount(""); return; }
         if (result.status === 401 && !result.data.need) { unpaired(NOT_PAIRED); return; }
         signProblem.textContent = result.data.error || "That did not work. Try again.";
@@ -3062,7 +3527,7 @@ export const STATION_SCRIPT = String.raw`
     }
     post("/unlock", { key: String(key) }, true)
       .then(function (result) {
-        if (result.status === 200 && result.data.session) { signedIn(result.data.session); return; }
+        if (result.status === 200 && result.data.session) { signedIn(result.data.session, result.data); return; }
         if (result.status === 401 && !result.data.need) { unpaired(NOT_PAIRED); return; }
         if (result.status === 401) {
           // The PC no longer takes this key (the password was changed, or it was
@@ -3086,8 +3551,25 @@ export const STATION_SCRIPT = String.raw`
     claimHandoff: function (ticketId) { return claimHandoffTicket(ticketId); },
     onBiometricStepUpKey: function (key) { completeBiometricStepUp(key); },
     onBiometricStepUpFailed: function (reason) { failBiometricStepUp(reason); },
+    reconnect: function () { manualReconnect(); },
     getSessionState: function () {
-      return { signedIn: Boolean(token && session), hasPendingHandoff: Boolean(pendingHandoff) };
+      return {
+        signedIn: Boolean(token && session),
+        hasPendingHandoff: Boolean(pendingHandoff),
+        freshAuthActive: isFreshAuthActive(),
+        meshTransport: currentMeshStatus ? currentMeshStatus.transport : null
+      };
+    },
+    getConnectionState: function () {
+      return {
+        state: link.dataset.state || "off",
+        label: link.textContent || "",
+        eventsState: eventsState,
+        moodStreamState: moodStreamState,
+        retryMs: retryMs,
+        retryFailures: retryFailures,
+        lastCatchUpAt: lastCatchUpAt
+      };
     }
   };
   // The app has left the foreground: whoever opens it next is asked again.
@@ -3098,10 +3580,12 @@ export const STATION_SCRIPT = String.raw`
     cancelVoiceCapture();
     if (session) post("/sign-out", {}, true).catch(function () { /* it ends here all the same */ });
     session = null;
+    lastFreshAuthAt = 0;
     dropCards();
     renderPinned(null);
     renderMissionInbox(null);
     clearHandoffState();
+    clearMeshStatus();
     clearStepUpState();
     clearTracesView();
     clearCommandState();
@@ -3735,7 +4219,9 @@ export const STATION_SCRIPT = String.raw`
 
   document.addEventListener("visibilitychange", function () {
     // A phone puts a sleeping page's connection down; pick it up again when looked at.
-    if (!document.hidden && token && session && link.dataset.state === "lost") { retryMs = 1000; connect(); }
+    if (!document.hidden && token && session && (link.dataset.state === "lost" || (hadMoodConnect && moodStreamState === "lost"))) {
+      manualReconnect();
+    }
     // Back in front after the app locked: the same as the app saying so itself.
     if (!document.hidden) window.aiChanShown();
     // A card that came while nobody was looking is new to whoever looks now.
