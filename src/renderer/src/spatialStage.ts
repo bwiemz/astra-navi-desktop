@@ -1188,14 +1188,40 @@ export class MusicReactiveController {
   }
 }
 
-// --- 5. Strict User-Selectable FPS Cap (`15 | 30 | 60`) --------------------
+// --- 5. Strict User-Selectable FPS Cap (`15 | 30 | 60` + Opt-In `120 Hz` Policy) ---
 
 export const STAGE_FPS_CAPS = [15, 30, 60] as const;
 export type StageFpsCap = (typeof STAGE_FPS_CAPS)[number];
+export const STAGE_EXTENDED_FPS_CAPS = [15, 30, 60, 120] as const;
+export type ExtendedStageFpsCap = (typeof STAGE_EXTENDED_FPS_CAPS)[number];
 export type StagePace = "lively" | "idle" | "asleep";
+
+export interface HighRefreshPacingPolicyInput {
+  requestedCap: number;
+  /** Strictly opt-in (`false` by default) to unlock 120 Hz lively pacing. */
+  allowHighRefresh120Hz?: boolean;
+  /** Hard-clamps ceiling to `<= 60 Hz` whenever running on battery power. */
+  onBattery?: boolean;
+  /** Low-power thermal/battery saver mode (caps lively to 30 Hz, hard-clamps <= 60 Hz). */
+  lowPower?: boolean;
+  /** Hardware VRAM tier; `"8gb"` (or `"battery"`/`"low-power"`) hard-clamps `<= 60 Hz`. */
+  vramTier?: string;
+}
+
+export interface HighRefreshPacingDecision {
+  effectiveCap: ExtendedStageFpsCap;
+  highRefreshAllowed: boolean;
+  clampReason: "opt-in-disabled" | "battery-power" | "low-power" | "vram-tier-8gb" | null;
+}
 
 const BASE_PACE_FPS: Record<StagePace, number> = {
   lively: 60,
+  idle: 20,
+  asleep: 6,
+};
+
+const HIGH_REFRESH_PACE_FPS: Record<StagePace, number> = {
+  lively: 120,
   idle: 20,
   asleep: 6,
 };
@@ -1205,6 +1231,18 @@ const LOW_POWER_PACE_FPS: Record<StagePace, number> = {
   idle: 15,
   asleep: 4,
 };
+
+function isConstrainedVramTier(tier: string | undefined): boolean {
+  if (typeof tier !== "string") return false;
+  const norm = tier.trim().toLowerCase();
+  return (
+    norm === "8gb" ||
+    norm === "8" ||
+    norm === "battery" ||
+    norm === "low-power" ||
+    norm === "lowpower"
+  );
+}
 
 /** Validates or snaps an arbitrary user/config value strictly into `15 | 30 | 60`. */
 export function normalizeFpsCap(value: unknown, fallback: StageFpsCap = 60): StageFpsCap {
@@ -1218,18 +1256,67 @@ export function normalizeFpsCap(value: unknown, fallback: StageFpsCap = 60): Sta
 }
 
 /**
+ * Resolves the effective FPS ceiling with opt-in 120 Hz support (`EM-6`), strictly
+ * hard-clamping to `<= 60 Hz` whenever on battery power, low-power mode, or `8gb` VRAM tier.
+ */
+export function resolveEffectiveFpsCap(
+  input: HighRefreshPacingPolicyInput,
+): HighRefreshPacingDecision {
+  const wants120 =
+    typeof input.requestedCap === "number" &&
+    Number.isFinite(input.requestedCap) &&
+    input.requestedCap >= 90;
+
+  if (!wants120) {
+    return {
+      effectiveCap: normalizeFpsCap(input.requestedCap, 60),
+      highRefreshAllowed: false,
+      clampReason: null,
+    };
+  }
+  if (input.allowHighRefresh120Hz !== true) {
+    return { effectiveCap: 60, highRefreshAllowed: false, clampReason: "opt-in-disabled" };
+  }
+  if (input.onBattery === true) {
+    return { effectiveCap: 60, highRefreshAllowed: false, clampReason: "battery-power" };
+  }
+  if (input.lowPower === true) {
+    return { effectiveCap: 60, highRefreshAllowed: false, clampReason: "low-power" };
+  }
+  if (isConstrainedVramTier(input.vramTier)) {
+    return { effectiveCap: 60, highRefreshAllowed: false, clampReason: "vram-tier-8gb" };
+  }
+  return { effectiveCap: 120, highRefreshAllowed: true, clampReason: null };
+}
+
+/**
  * Deterministic strict frame-rate limiter enforcing the user-selected FPS ceiling
- * (`15 | 30 | 60`) across arbitrary host display refresh rates (60/120/144/240 Hz).
+ * (`15 | 30 | 60`, or strictly opt-in `120 Hz` hard-clamped `<= 60 Hz` on battery / `8gb` VRAM)
+ * across arbitrary host display refresh rates (60/120/144/240 Hz).
  */
 export class StrictFrameRateLimiter {
   private cap: StageFpsCap;
   private lowPower: boolean;
+  private highRefresh120Hz: boolean;
+  private onBattery: boolean;
+  private vramTier: string;
   private lastRenderedAtMs: number | null = null;
   private renderedCount = 0;
 
-  constructor(options: { cap?: StageFpsCap; lowPower?: boolean } = {}) {
+  constructor(
+    options: {
+      cap?: StageFpsCap;
+      lowPower?: boolean;
+      highRefresh120Hz?: boolean;
+      onBattery?: boolean;
+      vramTier?: string;
+    } = {},
+  ) {
     this.cap = normalizeFpsCap(options.cap, 60);
     this.lowPower = options.lowPower ?? false;
+    this.highRefresh120Hz = options.highRefresh120Hz === true;
+    this.onBattery = options.onBattery === true;
+    this.vramTier = options.vramTier ?? "desktop";
   }
 
   getCap(): StageFpsCap {
@@ -1249,6 +1336,45 @@ export class StrictFrameRateLimiter {
     this.lowPower = on;
   }
 
+  isHighRefresh120HzEnabled(): boolean {
+    return this.highRefresh120Hz;
+  }
+
+  /** Opt-in toggle for 120 Hz lively pacing (still hard-clamped <= 60 Hz on battery or 8gb VRAM). */
+  setHighRefresh120Hz(enabled: boolean): HighRefreshPacingDecision {
+    this.highRefresh120Hz = enabled === true;
+    return this.getPacingPolicy();
+  }
+
+  isOnBattery(): boolean {
+    return this.onBattery;
+  }
+
+  setBatteryPower(onBattery: boolean): HighRefreshPacingDecision {
+    this.onBattery = onBattery === true;
+    return this.getPacingPolicy();
+  }
+
+  getVramTier(): string {
+    return this.vramTier;
+  }
+
+  setVramTier(vramTier: string): HighRefreshPacingDecision {
+    this.vramTier = vramTier;
+    return this.getPacingPolicy();
+  }
+
+  getPacingPolicy(): HighRefreshPacingDecision {
+    const requestedCap = this.highRefresh120Hz && this.cap >= 60 ? 120 : this.cap;
+    return resolveEffectiveFpsCap({
+      requestedCap,
+      allowHighRefresh120Hz: this.highRefresh120Hz,
+      onBattery: this.onBattery,
+      lowPower: this.lowPower,
+      vramTier: this.vramTier,
+    });
+  }
+
   get renderedFrames(): number {
     return this.renderedCount;
   }
@@ -1258,10 +1384,15 @@ export class StrictFrameRateLimiter {
     this.renderedCount = 0;
   }
 
-  /** Effective target FPS for the current pace, never exceeding the user's strict cap. */
+  /** Effective target FPS for the current pace, never exceeding the user's strict cap or hardware clamp. */
   effectiveFps(pace: StagePace): number {
-    const paceFps = this.lowPower ? LOW_POWER_PACE_FPS[pace] : BASE_PACE_FPS[pace];
-    return Math.min(this.cap, paceFps);
+    const policy = this.getPacingPolicy();
+    const paceTable = this.lowPower
+      ? LOW_POWER_PACE_FPS
+      : policy.highRefreshAllowed
+        ? HIGH_REFRESH_PACE_FPS
+        : BASE_PACE_FPS;
+    return Math.min(policy.effectiveCap, paceTable[pace]);
   }
 
   /**

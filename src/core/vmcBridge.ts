@@ -44,10 +44,39 @@ const VTS_API_VERSION = "1.0" as const;
 const VTS_DEFAULT_CONNECT_TIMEOUT_MS = 3_000;
 const VTS_DEFAULT_RPC_TIMEOUT_MS = 3_000;
 const VTS_MAX_INCOMING_FRAME_BYTES = 256 * 1024;
-const NEUTRAL_STOP_TIMEOUT_MS = 250;
+const NEUTRAL_STOP_TIMEOUT_MS = 25;
 const RAD_TO_DEG = 180 / Math.PI;
 const VTS_MAX_FACE_ANGLE_DEG = 30;
 const OSC_IMMEDIATE_TIMETAG = 1n;
+
+/** Hardened VMC OSC protocol limits (`EM-8`). */
+export const MAX_OSC_PACKET_BYTES = 4096 as const;
+export const MAX_OSC_BUNDLE_DEPTH = 2 as const;
+export const MAX_OSC_BUNDLE_ITEMS = 64 as const;
+export const MAX_OSC_STRING_BYTES = 256 as const;
+export const MAX_OSC_ARGS_PER_MESSAGE = 16 as const;
+export const VMC_INBOUND_MAX_RATE_HZ = 120 as const;
+
+/** Strictly allowlisted `/VMC/Ext/*` OSC address patterns and expected argument tags (`EM-8`). */
+export const VMC_EXT_ADDRESS_ALLOWLIST: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  "/VMC/Ext/Bone/Pos": ["sfffffff"],
+  "/VMC/Ext/Root/Pos": ["sfffffff"],
+  "/VMC/Ext/Blend/Val": ["sf"],
+  "/VMC/Ext/Blend/Apply": [""],
+  "/VMC/Ext/T": ["f"],
+  "/VMC/Ext/OK": ["i", "iii"],
+  "/VMC/Ext/Hmd/Pos": ["sfffffff"],
+  "/VMC/Ext/Con/Pos": ["sfffffff"],
+  "/VMC/Ext/Tra/Pos": ["sfffffff"],
+  "/VMC/Ext/Cam": ["sffffffff"],
+});
+
+const VMC_SAFE_IDENTIFIER_RE = /^[A-Za-z0-9_.-]{1,64}$/;
+const VMC_FORBIDDEN_IDENTIFIERS: ReadonlySet<string> = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
 
 // =========================================================================
 // Pure-TS OSC 1.0 Encoder & Decoder (Zero External Dependencies)
@@ -155,37 +184,130 @@ export function encodeOscBundle(
   return Buffer.concat(parts);
 }
 
+export interface DecodeOscOptions {
+  /** Maximum packet size cap in bytes (default `4096`). */
+  maxPacketBytes?: number;
+  /** Maximum OSC `#bundle` nesting depth (default `2`). */
+  maxBundleDepth?: number;
+  /** Maximum total items/messages across packet/bundle tree (default `64`). */
+  maxItems?: number;
+  /** When `true`, strictly enforces `/VMC/Ext/*` allowlist + exact argument schema. */
+  allowlistVmcOnly?: boolean;
+}
+
+export type SafeVmcOscDecodeResult =
+  | { ok: true; packet: OscPacket; messages: OscMessage[] }
+  | {
+      ok: false;
+      code:
+        | "PACKET_TOO_LARGE"
+        | "MALFORMED_LENGTH"
+        | "MALFORMED_PADDING"
+        | "BUNDLE_DEPTH_EXCEEDED"
+        | "BUNDLE_ITEMS_EXCEEDED"
+        | "NON_FINITE_FLOAT"
+        | "OVERSIZED_STRING"
+        | "DISALLOWED_ADDRESS"
+        | "INVALID_VMC_SCHEMA"
+        | "PARSE_ERROR";
+      reason: string;
+    };
+
+function hasOscControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
 function readOscString(buf: Buffer, offset: number): { value: string; nextOffset: number } {
   let nulIdx = -1;
-  for (let i = offset; i < buf.byteLength; i += 1) {
+  const maxScan = Math.min(buf.byteLength, offset + MAX_OSC_STRING_BYTES + 1);
+  for (let i = offset; i < maxScan; i += 1) {
     if (buf[i] === 0) {
       nulIdx = i;
       break;
     }
   }
   if (nulIdx < 0) {
+    if (offset + MAX_OSC_STRING_BYTES < buf.byteLength) {
+      throw new Error(`Oversized OSC string (exceeds ${MAX_OSC_STRING_BYTES} bytes).`);
+    }
     throw new Error("Unterminated OSC string (missing NUL terminator).");
   }
-  const value = buf.subarray(offset, nulIdx).toString("utf8");
-  const lenWithNul = nulIdx - offset + 1;
+  const strBytes = nulIdx - offset;
+  if (strBytes > MAX_OSC_STRING_BYTES) {
+    throw new Error(`Oversized OSC string (${strBytes} > ${MAX_OSC_STRING_BYTES} bytes).`);
+  }
+  const lenWithNul = strBytes + 1;
   const paddedLen = (lenWithNul + 3) & ~3;
   const nextOffset = offset + paddedLen;
   if (nextOffset > buf.byteLength) {
     throw new Error("Truncated OSC string padding.");
   }
+  // Strictly require every trailing alignment pad byte after NUL to be 0x00.
+  for (let p = nulIdx + 1; p < nextOffset; p += 1) {
+    if (buf[p] !== 0) {
+      throw new Error("Malformed OSC string padding (non-zero pad byte).");
+    }
+  }
+  const value = buf.subarray(offset, nulIdx).toString("utf8");
+  if (hasOscControlChars(value)) {
+    throw new Error("OSC string contains forbidden control characters.");
+  }
   return { value, nextOffset };
 }
 
-/** Decodes an OSC 1.0 message or `#bundle` packet from wire bytes. */
-export function decodeOscPacket(buf: Buffer, depth = 0): OscPacket {
-  if (depth > 8) {
-    throw new Error("OSC bundle nesting depth exceeded.");
+/** Validates a decoded OSC message against the strict `/VMC/Ext/*` allowlist & finite-float rules. */
+export function validateVmcOscMessage(msg: OscMessage): { ok: true } | { ok: false; reason: string } {
+  const allowedTagSignatures = VMC_EXT_ADDRESS_ALLOWLIST[msg.address];
+  if (!allowedTagSignatures) {
+    return {
+      ok: false,
+      reason: `Disallowed OSC address "${msg.address}": only allowlisted /VMC/Ext/* paths are permitted.`,
+    };
+  }
+  let actualSig = "";
+  for (const arg of msg.args) {
+    actualSig += arg.type;
+    if (arg.type === "f" && !Number.isFinite(arg.value)) {
+      return { ok: false, reason: `Non-finite float argument in "${msg.address}".` };
+    }
+    if (arg.type === "s") {
+      if (!VMC_SAFE_IDENTIFIER_RE.test(arg.value) || VMC_FORBIDDEN_IDENTIFIERS.has(arg.value)) {
+        return { ok: false, reason: `Invalid VMC identifier "${arg.value}" in "${msg.address}".` };
+      }
+    }
+  }
+  if (!allowedTagSignatures.includes(actualSig)) {
+    return {
+      ok: false,
+      reason: `Invalid VMC argument signature "${actualSig}" for "${msg.address}".`,
+    };
+  }
+  return { ok: true };
+}
+
+function decodeOscPacketInternal(
+  buf: Buffer,
+  depth: number,
+  maxDepth: number,
+  maxItems: number,
+  allowlistVmcOnly: boolean,
+  counter: { items: number },
+): OscPacket {
+  if (depth > maxDepth) {
+    throw new Error(`OSC bundle nesting depth exceeded (max ${maxDepth}).`);
   }
   if (buf.byteLength < 4 || buf.byteLength % 4 !== 0) {
     throw new Error(`Invalid OSC packet length (${buf.byteLength}).`);
   }
   const first = readOscString(buf, 0);
   if (first.value === "#bundle") {
+    if (depth >= maxDepth) {
+      throw new Error(`OSC bundle nesting depth exceeded (max ${maxDepth}).`);
+    }
     if (first.nextOffset + 8 > buf.byteLength) {
       throw new Error("Truncated OSC #bundle timetag.");
     }
@@ -201,18 +323,34 @@ export function decodeOscPacket(buf: Buffer, depth = 0): OscPacket {
       if (size <= 0 || size % 4 !== 0 || offset + size > buf.byteLength) {
         throw new Error(`Invalid OSC #bundle element size (${size}).`);
       }
-      elements.push(decodeOscPacket(buf.subarray(offset, offset + size), depth + 1));
+      counter.items += 1;
+      if (counter.items > maxItems) {
+        throw new Error(`OSC bundle item count exceeded (max ${maxItems}).`);
+      }
+      elements.push(
+        decodeOscPacketInternal(
+          buf.subarray(offset, offset + size),
+          depth + 1,
+          maxDepth,
+          maxItems,
+          allowlistVmcOnly,
+          counter,
+        ),
+      );
       offset += size;
     }
     return { kind: "bundle", timetag, elements };
   }
 
-  if (!first.value.startsWith("/")) {
+  if (!first.value.startsWith("/") || first.value.length > 128) {
     throw new Error(`Invalid OSC message address "${first.value}".`);
   }
   const typeTagRes = readOscString(buf, first.nextOffset);
   if (!typeTagRes.value.startsWith(",")) {
     throw new Error(`Invalid OSC type tag string "${typeTagRes.value}".`);
+  }
+  if (typeTagRes.value.length - 1 > MAX_OSC_ARGS_PER_MESSAGE) {
+    throw new Error(`OSC argument count exceeded (max ${MAX_OSC_ARGS_PER_MESSAGE}).`);
   }
   let offset = typeTagRes.nextOffset;
   const args: OscArg[] = [];
@@ -228,7 +366,11 @@ export function decodeOscPacket(buf: Buffer, depth = 0): OscPacket {
       }
       case "f": {
         if (offset + 4 > buf.byteLength) throw new Error("Truncated OSC float32 argument.");
-        args.push({ type: "f", value: buf.readFloatBE(offset) });
+        const f = buf.readFloatBE(offset);
+        if (!Number.isFinite(f)) {
+          throw new Error("Non-finite OSC float32 argument (NaN or Infinity rejected).");
+        }
+        args.push({ type: "f", value: f });
         offset += 4;
         break;
       }
@@ -242,9 +384,17 @@ export function decodeOscPacket(buf: Buffer, depth = 0): OscPacket {
         if (offset + 4 > buf.byteLength) throw new Error("Truncated OSC blob size.");
         const size = buf.readInt32BE(offset);
         offset += 4;
+        if (size < 0 || size > MAX_OSC_PACKET_BYTES) {
+          throw new Error("Invalid OSC blob size.");
+        }
         const padded = (size + 3) & ~3;
-        if (size < 0 || offset + padded > buf.byteLength) {
+        if (offset + padded > buf.byteLength) {
           throw new Error("Truncated OSC blob payload.");
+        }
+        for (let p = offset + size; p < offset + padded; p += 1) {
+          if (buf[p] !== 0) {
+            throw new Error("Malformed OSC blob padding (non-zero pad byte).");
+          }
         }
         args.push({ type: "b", value: new Uint8Array(buf.subarray(offset, offset + size)) });
         offset += padded;
@@ -255,7 +405,115 @@ export function decodeOscPacket(buf: Buffer, depth = 0): OscPacket {
     }
   }
 
-  return { kind: "message", address: first.value, args };
+  if (offset !== buf.byteLength) {
+    throw new Error("Malformed OSC message: trailing unconsumed bytes.");
+  }
+
+  const msg: OscMessage = { kind: "message", address: first.value, args };
+  if (allowlistVmcOnly) {
+    const check = validateVmcOscMessage(msg);
+    if (!check.ok) {
+      throw new Error(check.reason);
+    }
+  }
+  return msg;
+}
+
+/**
+ * Decodes an OSC 1.0 message or `#bundle` packet from wire bytes (`EM-8` hardened):
+ * - Enforces packet size cap `<= 4096 B`
+ * - Enforces `#bundle` nesting depth `<= 2` and `<= 64` total items
+ * - Rejects `NaN` / `±Infinity` float32s, oversized strings, malformed non-zero padding,
+ *   and trailing unconsumed bytes
+ * - Optional `allowlistVmcOnly: true` enforces strict `/VMC/Ext/*` address & schema allowlist.
+ */
+export function decodeOscPacket(
+  buf: Buffer,
+  depthOrOptions: number | DecodeOscOptions = 0,
+): OscPacket {
+  const opts: DecodeOscOptions =
+    typeof depthOrOptions === "number" ? {} : (depthOrOptions ?? {});
+  const startDepth = typeof depthOrOptions === "number" ? depthOrOptions : 0;
+  const maxPacketBytes = Math.min(
+    MAX_OSC_PACKET_BYTES,
+    Math.max(4, Math.trunc(opts.maxPacketBytes ?? MAX_OSC_PACKET_BYTES)),
+  );
+  const maxDepth = Math.min(
+    MAX_OSC_BUNDLE_DEPTH,
+    Math.max(0, Math.trunc(opts.maxBundleDepth ?? MAX_OSC_BUNDLE_DEPTH)),
+  );
+  const maxItems = Math.min(
+    MAX_OSC_BUNDLE_ITEMS,
+    Math.max(1, Math.trunc(opts.maxItems ?? MAX_OSC_BUNDLE_ITEMS)),
+  );
+  if (!Buffer.isBuffer(buf)) {
+    throw new Error("OSC packet must be a Buffer.");
+  }
+  if (buf.byteLength > maxPacketBytes) {
+    throw new Error(
+      `OSC packet exceeds maximum size cap (${buf.byteLength} > ${maxPacketBytes} bytes).`,
+    );
+  }
+  const counter = { items: 0 };
+  return decodeOscPacketInternal(
+    buf,
+    startDepth,
+    maxDepth,
+    maxItems,
+    opts.allowlistVmcOnly === true,
+    counter,
+  );
+}
+
+function flattenOscMessages(packet: OscPacket, out: OscMessage[] = []): OscMessage[] {
+  if (packet.kind === "message") {
+    out.push(packet);
+  } else {
+    for (const el of packet.elements) {
+      flattenOscMessages(el, out);
+    }
+  }
+  return out;
+}
+
+/**
+ * Total, non-throwing VMC OSC packet decoder enforcing ALL `EM-8` invariants:
+ * `<= 4096 B`, bundle depth `<= 2`, `<= 64` items, strict `/VMC/Ext/*` allowlist,
+ * finite floats only, and strict zero-byte alignment padding.
+ */
+export function safeDecodeVmcOscPacket(buf: Buffer): SafeVmcOscDecodeResult {
+  if (!Buffer.isBuffer(buf)) {
+    return { ok: false, code: "PARSE_ERROR", reason: "OSC packet must be a Buffer." };
+  }
+  if (buf.byteLength > MAX_OSC_PACKET_BYTES) {
+    return {
+      ok: false,
+      code: "PACKET_TOO_LARGE",
+      reason: `OSC packet exceeds ${MAX_OSC_PACKET_BYTES} byte cap (${buf.byteLength} bytes).`,
+    };
+  }
+  try {
+    const packet = decodeOscPacket(buf, {
+      maxPacketBytes: MAX_OSC_PACKET_BYTES,
+      maxBundleDepth: MAX_OSC_BUNDLE_DEPTH,
+      maxItems: MAX_OSC_BUNDLE_ITEMS,
+      allowlistVmcOnly: true,
+    });
+    return { ok: true, packet, messages: flattenOscMessages(packet) };
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    let code: Extract<SafeVmcOscDecodeResult, { ok: false }>["code"] = "PARSE_ERROR";
+    if (/exceeds maximum size/i.test(reason)) code = "PACKET_TOO_LARGE";
+    else if (/padding/i.test(reason)) code = "MALFORMED_PADDING";
+    else if (/nesting depth/i.test(reason)) code = "BUNDLE_DEPTH_EXCEEDED";
+    else if (/item count/i.test(reason)) code = "BUNDLE_ITEMS_EXCEEDED";
+    else if (/Non-finite/i.test(reason)) code = "NON_FINITE_FLOAT";
+    else if (/Oversized OSC string/i.test(reason)) code = "OVERSIZED_STRING";
+    else if (/Disallowed OSC address/i.test(reason)) code = "DISALLOWED_ADDRESS";
+    else if (/Invalid VMC/i.test(reason)) code = "INVALID_VMC_SCHEMA";
+    else if (/Invalid OSC packet length/i.test(reason)) code = "MALFORMED_LENGTH";
+    return { ok: false, code, reason };
+  }
 }
 
 // =========================================================================
@@ -986,12 +1244,365 @@ export class VtsLoopbackClient {
 }
 
 // =========================================================================
+// Bi-Directional 127.0.0.1 Loopback VMC OSC Inbound Receiver (`EM-8`)
+// =========================================================================
+
+export interface VmcInboundBonePose {
+  pos: { x: number; y: number; z: number };
+  rot: VmcQuaternion;
+}
+
+export interface VmcInboundPoseSnapshot {
+  bones: Record<string, VmcInboundBonePose>;
+  rootPos: VmcInboundBonePose | null;
+  blendshapes: Record<string, number>;
+  lastTimestampSec: number | null;
+  updatedAtMs: number | null;
+}
+
+export interface VmcInboundStats {
+  listening: boolean;
+  bindHost: "127.0.0.1";
+  port: number | null;
+  packetsAccepted: number;
+  packetsDroppedOversize: number;
+  packetsDroppedRateLimit: number;
+  packetsDroppedMalformed: number;
+  packetsDroppedNonLoopback: number;
+  lastTeardownMs: number | null;
+}
+
+export interface VmcInboundReceiverOptions {
+  /** Strictly `"127.0.0.1"` ONLY — wildcard `0.0.0.0` and non-loopback binds are rejected fail-closed. */
+  bindHost?: string;
+  /** Port to bind on `127.0.0.1` (`0` picks an ephemeral port, or `1..65535`). */
+  port?: number;
+  /** Maximum inbound packet rate in Hz (default & hard ceiling `120`). */
+  maxRateHz?: number;
+  /** Optional clock for deterministic rate-limit testing. */
+  now?: () => number;
+  /** Listener invoked on every accepted `/VMC/Ext/*` pose update. */
+  onPoseUpdate?: (snapshot: VmcInboundPoseSnapshot) => void;
+}
+
+/**
+ * Sliding-window + token-bucket inbound rate limiter strictly capping packet ingestion
+ * at `<= 120 Hz` (`EM-8`). Drops excess packets cleanly in O(1) amortized time.
+ */
+export class OscInboundRateLimiter {
+  private readonly maxPerSecond: number;
+  private readonly timestamps: number[] = [];
+  private head = 0;
+
+  constructor(maxRateHz: number = VMC_INBOUND_MAX_RATE_HZ) {
+    this.maxPerSecond = Math.max(
+      1,
+      Math.min(VMC_INBOUND_MAX_RATE_HZ, Math.trunc(Number.isFinite(maxRateHz) ? maxRateHz : VMC_INBOUND_MAX_RATE_HZ)),
+    );
+  }
+
+  get limitHz(): number {
+    return this.maxPerSecond;
+  }
+
+  /** Returns `true` if the packet is admitted within the `<= 120 Hz` 1-second window, else `false`. */
+  allow(nowMs: number): boolean {
+    if (!Number.isFinite(nowMs)) return false;
+    const cutoff = nowMs - 1000;
+    while (this.head < this.timestamps.length && (this.timestamps[this.head] ?? -Infinity) <= cutoff) {
+      this.head += 1;
+    }
+    if (this.head > 256 && this.head * 2 >= this.timestamps.length) {
+      this.timestamps.splice(0, this.head);
+      this.head = 0;
+    }
+    const activeCount = this.timestamps.length - this.head;
+    if (activeCount >= this.maxPerSecond) {
+      return false;
+    }
+    this.timestamps.push(nowMs);
+    return true;
+  }
+
+  reset(): void {
+    this.timestamps.length = 0;
+    this.head = 0;
+  }
+}
+
+/** Strictly requires exact literal `"127.0.0.1"` for inbound UDP VMC socket binding (`EM-8`). */
+export function validateVmcInboundBindHost(rawHost: unknown): { ok: true; host: "127.0.0.1" } | { ok: false; reason: string } {
+  if (typeof rawHost !== "string") {
+    return { ok: false, reason: "VMC inbound bind host must be a string (127.0.0.1 only)." };
+  }
+  const trimmed = rawHost.trim();
+  if (trimmed !== "127.0.0.1") {
+    return {
+      ok: false,
+      reason: `Refused VMC inbound bind host "${trimmed}": strictly 127.0.0.1 loopback ONLY (0.0.0.0 and non-loopback binds are forbidden).`,
+    };
+  }
+  return { ok: true, host: "127.0.0.1" };
+}
+
+function normalizeFiniteQuat(x: number, y: number, z: number, w: number): VmcQuaternion {
+  const len = Math.hypot(x, y, z, w);
+  if (!Number.isFinite(len) || len < 1e-8) return { x: 0, y: 0, z: 0, w: 1 };
+  return { x: x / len, y: y / len, z: z / len, w: w / len };
+}
+
+/**
+ * Hardened `127.0.0.1`-only inbound VMC OSC UDP receiver (`EM-8`):
+ * - Binds strictly to `127.0.0.1` (rejects `0.0.0.0` / non-loopback binds & drops non-127.0.0.1 datagrams)
+ * - Enforces `<= 4096 B` packet cap, `<= 120 Hz` rate cap, bundle depth `<= 2`, `<= 64` items,
+ *   strict `/VMC/Ext/*` allowlist, and finite floats only
+ * - Supports instant `< 50 ms` socket close + pose-state wipe on `handsOff` or vault lock.
+ */
+export class VmcInboundOscReceiver {
+  private readonly bindHost: "127.0.0.1";
+  private readonly requestedPort: number;
+  private readonly rateLimiter: OscInboundRateLimiter;
+  private readonly now: () => number;
+  private readonly onPoseUpdate?: (snapshot: VmcInboundPoseSnapshot) => void;
+
+  private socket: UdpSocket | null = null;
+  private boundPort: number | null = null;
+  private closedOrLocked = false;
+  private readonly bones = new Map<string, VmcInboundBonePose>();
+  private rootPos: VmcInboundBonePose | null = null;
+  private readonly pendingBlends = new Map<string, number>();
+  private readonly committedBlends = new Map<string, number>();
+  private lastTimestampSec: number | null = null;
+  private updatedAtMs: number | null = null;
+
+  private packetsAccepted = 0;
+  private packetsDroppedOversize = 0;
+  private packetsDroppedRateLimit = 0;
+  private packetsDroppedMalformed = 0;
+  private packetsDroppedNonLoopback = 0;
+  private lastTeardownMs: number | null = null;
+
+  constructor(options: VmcInboundReceiverOptions = {}) {
+    const hostCheck = validateVmcInboundBindHost(options.bindHost ?? "127.0.0.1");
+    if (!hostCheck.ok) {
+      throw new Error(hostCheck.reason);
+    }
+    const rawPort = options.port ?? 0;
+    if (!Number.isInteger(rawPort) || rawPort < 0 || rawPort > 65535) {
+      throw new Error(`Invalid VMC inbound UDP port "${String(rawPort)}".`);
+    }
+    this.bindHost = hostCheck.host;
+    this.requestedPort = rawPort;
+    this.rateLimiter = new OscInboundRateLimiter(options.maxRateHz ?? VMC_INBOUND_MAX_RATE_HZ);
+    this.now = options.now ?? (() => Date.now());
+    this.onPoseUpdate = options.onPoseUpdate;
+  }
+
+  get isListening(): boolean {
+    return this.socket !== null && this.boundPort !== null;
+  }
+
+  get port(): number | null {
+    return this.boundPort;
+  }
+
+  getStats(): VmcInboundStats {
+    return {
+      listening: this.isListening,
+      bindHost: this.bindHost,
+      port: this.boundPort,
+      packetsAccepted: this.packetsAccepted,
+      packetsDroppedOversize: this.packetsDroppedOversize,
+      packetsDroppedRateLimit: this.packetsDroppedRateLimit,
+      packetsDroppedMalformed: this.packetsDroppedMalformed,
+      packetsDroppedNonLoopback: this.packetsDroppedNonLoopback,
+      lastTeardownMs: this.lastTeardownMs,
+    };
+  }
+
+  getPoseSnapshot(): VmcInboundPoseSnapshot {
+    const bonesObj: Record<string, VmcInboundBonePose> = {};
+    for (const [k, v] of this.bones.entries()) {
+      bonesObj[k] = { pos: { ...v.pos }, rot: { ...v.rot } };
+    }
+    const blendsObj: Record<string, number> = {};
+    for (const [k, v] of this.committedBlends.entries()) {
+      blendsObj[k] = v;
+    }
+    return {
+      bones: bonesObj,
+      rootPos: this.rootPos ? { pos: { ...this.rootPos.pos }, rot: { ...this.rootPos.rot } } : null,
+      blendshapes: blendsObj,
+      lastTimestampSec: this.lastTimestampSec,
+      updatedAtMs: this.updatedAtMs,
+    };
+  }
+
+  clearPoseState(): void {
+    this.bones.clear();
+    this.rootPos = null;
+    this.pendingBlends.clear();
+    this.committedBlends.clear();
+    this.lastTimestampSec = null;
+    this.updatedAtMs = null;
+    this.rateLimiter.reset();
+  }
+
+  async start(): Promise<number> {
+    if (this.socket && this.boundPort !== null) {
+      return this.boundPort;
+    }
+    this.closedOrLocked = false;
+    const sock = createSocket("udp4");
+    sock.on("message", (msg, rinfo) => {
+      this.ingestDatagram(msg, rinfo.address);
+    });
+    sock.on("error", () => {
+      // Isolated socket errors never crash the daemon/main process.
+    });
+
+    await new Promise<void>((resolveBind, rejectBind) => {
+      const onErr = (err: Error): void => {
+        try {
+          sock.close();
+        } catch {
+          // ignore
+        }
+        rejectBind(err);
+      };
+      sock.once("error", onErr);
+      sock.bind(this.requestedPort, "127.0.0.1", () => {
+        sock.off("error", onErr);
+        resolveBind();
+      });
+    });
+
+    this.socket = sock;
+    this.boundPort = sock.address().port;
+    return this.boundPort;
+  }
+
+  /**
+   * Processes one raw UDP datagram (also directly callable for deterministic fuzz/rate testing).
+   * Enforces loopback source, `<= 4096 B`, `<= 120 Hz`, and `safeDecodeVmcOscPacket()`.
+   */
+  ingestDatagram(
+    msg: Buffer,
+    remoteAddress = "127.0.0.1",
+    nowMs = this.now(),
+  ): { accepted: boolean; reason?: string } {
+    if (this.closedOrLocked) {
+      return { accepted: false, reason: "RECEIVER_STOPPED" };
+    }
+    if (remoteAddress !== "127.0.0.1") {
+      this.packetsDroppedNonLoopback += 1;
+      return { accepted: false, reason: "NON_LOOPBACK_SOURCE" };
+    }
+    if (!Buffer.isBuffer(msg) || msg.byteLength > MAX_OSC_PACKET_BYTES) {
+      this.packetsDroppedOversize += 1;
+      return { accepted: false, reason: "PACKET_TOO_LARGE" };
+    }
+    if (!this.rateLimiter.allow(nowMs)) {
+      this.packetsDroppedRateLimit += 1;
+      return { accepted: false, reason: "RATE_LIMITED" };
+    }
+
+    const decoded = safeDecodeVmcOscPacket(msg);
+    if (!decoded.ok) {
+      this.packetsDroppedMalformed += 1;
+      return { accepted: false, reason: decoded.code };
+    }
+
+    for (const m of decoded.messages) {
+      if (m.address === "/VMC/Ext/Bone/Pos") {
+        const boneName = (m.args[0] as { type: "s"; value: string }).value;
+        const px = (m.args[1] as { type: "f"; value: number }).value;
+        const py = (m.args[2] as { type: "f"; value: number }).value;
+        const pz = (m.args[3] as { type: "f"; value: number }).value;
+        const qx = (m.args[4] as { type: "f"; value: number }).value;
+        const qy = (m.args[5] as { type: "f"; value: number }).value;
+        const qz = (m.args[6] as { type: "f"; value: number }).value;
+        const qw = (m.args[7] as { type: "f"; value: number }).value;
+        if (this.bones.size < 128 || this.bones.has(boneName)) {
+          this.bones.set(boneName, {
+            pos: { x: px, y: py, z: pz },
+            rot: normalizeFiniteQuat(qx, qy, qz, qw),
+          });
+        }
+      } else if (m.address === "/VMC/Ext/Root/Pos") {
+        const px = (m.args[1] as { type: "f"; value: number }).value;
+        const py = (m.args[2] as { type: "f"; value: number }).value;
+        const pz = (m.args[3] as { type: "f"; value: number }).value;
+        const qx = (m.args[4] as { type: "f"; value: number }).value;
+        const qy = (m.args[5] as { type: "f"; value: number }).value;
+        const qz = (m.args[6] as { type: "f"; value: number }).value;
+        const qw = (m.args[7] as { type: "f"; value: number }).value;
+        this.rootPos = {
+          pos: { x: px, y: py, z: pz },
+          rot: normalizeFiniteQuat(qx, qy, qz, qw),
+        };
+      } else if (m.address === "/VMC/Ext/Blend/Val") {
+        const blendName = (m.args[0] as { type: "s"; value: string }).value;
+        const weight = clampUnitWeight((m.args[1] as { type: "f"; value: number }).value);
+        if (this.pendingBlends.size < 128 || this.pendingBlends.has(blendName)) {
+          this.pendingBlends.set(blendName, weight);
+        }
+      } else if (m.address === "/VMC/Ext/Blend/Apply") {
+        for (const [k, v] of this.pendingBlends.entries()) {
+          if (this.committedBlends.size < 128 || this.committedBlends.has(k)) {
+            this.committedBlends.set(k, v);
+          }
+        }
+        this.pendingBlends.clear();
+      } else if (m.address === "/VMC/Ext/T") {
+        this.lastTimestampSec = Math.max(0, (m.args[0] as { type: "f"; value: number }).value);
+      }
+    }
+
+    this.packetsAccepted += 1;
+    this.updatedAtMs = nowMs;
+    if (this.onPoseUpdate) {
+      try {
+        this.onPoseUpdate(this.getPoseSnapshot());
+      } catch {
+        // Isolate consumer errors.
+      }
+    }
+    return { accepted: true };
+  }
+
+  /** Instant `< 50 ms` socket close + full pose-state wipe. */
+  async stopAndClear(): Promise<number> {
+    const startMs = performance.now();
+    this.closedOrLocked = true;
+    this.clearPoseState();
+    const sock = this.socket;
+    this.socket = null;
+    this.boundPort = null;
+    if (sock) {
+      sock.removeAllListeners();
+      await new Promise<void>((resolveClose) => {
+        try {
+          sock.close(() => resolveClose());
+        } catch {
+          resolveClose();
+        }
+      });
+    }
+    const elapsed = Number(Math.max(0, performance.now() - startMs).toFixed(3));
+    this.lastTeardownMs = elapsed;
+    return elapsed;
+  }
+}
+
+// =========================================================================
 // Unified Loopback VMC / VTube Studio Bridge Controller
 // =========================================================================
 
 export interface VmcBridgeOptions {
   initialConfig?: VmcBridgeConfigPatch;
   handsOff?: boolean;
+  vaultLocked?: boolean;
   vtsConnectTimeoutMs?: number;
   vtsRpcTimeoutMs?: number;
   now?: () => number;
@@ -1000,17 +1611,20 @@ export interface VmcBridgeOptions {
 export class VmcBridge {
   private config: VmcBridgeConfig;
   private handsOff: boolean;
+  private vaultLocked: boolean;
   private readonly vtsConnectTimeoutMs: number;
   private readonly vtsRpcTimeoutMs: number;
   private readonly now: () => number;
 
   private udpSocket: UdpSocket | null = null;
   private udpFamily: 4 | 6 | null = null;
+  private inboundReceiver: VmcInboundOscReceiver | null = null;
   private vtsClient: VtsLoopbackClient | null = null;
   private framesSentVmc = 0;
   private framesSentVts = 0;
   private lastFrameAt: number | null = null;
   private lastError: string | null = null;
+  private lastTeardownMs: number | null = null;
 
   constructor(options: VmcBridgeOptions = {}) {
     const validated = validateVmcBridgeConfig(
@@ -1021,7 +1635,9 @@ export class VmcBridge {
       throw new Error(validated.reason);
     }
     this.handsOff = options.handsOff === true;
-    this.config = this.handsOff ? { ...validated.value, enabled: false } : validated.value;
+    this.vaultLocked = options.vaultLocked === true;
+    this.config =
+      this.handsOff || this.vaultLocked ? { ...validated.value, enabled: false } : validated.value;
     this.vtsConnectTimeoutMs = options.vtsConnectTimeoutMs ?? VTS_DEFAULT_CONNECT_TIMEOUT_MS;
     this.vtsRpcTimeoutMs = options.vtsRpcTimeoutMs ?? VTS_DEFAULT_RPC_TIMEOUT_MS;
     this.now = options.now ?? (() => Date.now());
@@ -1043,14 +1659,14 @@ export class VmcBridge {
     const hostCheck = validateLoopbackHost(this.config.vmcHost);
     const vtsCheck = validateLoopbackWsUrl(this.config.vtsUrl);
     return {
-      enabled: this.config.enabled && !this.handsOff,
+      enabled: this.config.enabled && !this.handsOff && !this.vaultLocked,
       handsOff: this.handsOff,
       mode: this.config.mode,
       vmcTarget: {
         host: this.config.vmcHost,
         resolvedAddress: hostCheck.ok ? hostCheck.resolvedAddress : "127.0.0.1",
         port: this.config.vmcPort,
-        active: this.udpSocket !== null,
+        active: this.udpSocket !== null || (this.inboundReceiver?.isListening ?? false),
       },
       vtsTarget: {
         url: this.config.vtsUrl,
@@ -1068,6 +1684,53 @@ export class VmcBridge {
     };
   }
 
+  /** Starts bi-directional inbound VMC OSC UDP listening strictly on `127.0.0.1` (`EM-8`). */
+  async startInboundReceiver(options: VmcInboundReceiverOptions = {}): Promise<number> {
+    if (this.handsOff) {
+      throw new Error("Refused inbound VMC receiver: handsOff is active.");
+    }
+    if (this.vaultLocked) {
+      throw new Error("Refused inbound VMC receiver: vault is locked.");
+    }
+    if (!this.config.enabled) {
+      throw new Error("Refused inbound VMC receiver: bridge is disabled (opt-in required).");
+    }
+    await this.stopInboundReceiver();
+    const receiver = new VmcInboundOscReceiver({
+      ...options,
+      bindHost: options.bindHost ?? "127.0.0.1",
+      now: options.now ?? this.now,
+    });
+    const boundPort = await receiver.start();
+    this.inboundReceiver = receiver;
+    return boundPort;
+  }
+
+  /** Stops the inbound VMC OSC UDP receiver and wipes pose state cleanly. */
+  async stopInboundReceiver(): Promise<void> {
+    const rx = this.inboundReceiver;
+    this.inboundReceiver = null;
+    if (rx) {
+      await rx.stopAndClear();
+    }
+  }
+
+  getInboundPoseSnapshot(): VmcInboundPoseSnapshot | null {
+    return this.inboundReceiver ? this.inboundReceiver.getPoseSnapshot() : null;
+  }
+
+  getInboundStats(): VmcInboundStats | null {
+    return this.inboundReceiver ? this.inboundReceiver.getStats() : null;
+  }
+
+  getLastTeardownMs(): number | null {
+    return this.lastTeardownMs;
+  }
+
+  get isVaultLocked(): boolean {
+    return this.vaultLocked;
+  }
+
   /** Updates bridge configuration fail-closed with strict loopback enforcement. */
   async configure(patch: VmcBridgeConfigPatch): Promise<VmcBridgeStatusView> {
     const validated = validateVmcBridgeConfig(patch, this.config);
@@ -1078,6 +1741,11 @@ export class VmcBridge {
     if (this.handsOff && next.enabled) {
       throw new Error(
         "Cannot enable VMC/VTube Studio bridge while handsOff is active. Clear handsOff first.",
+      );
+    }
+    if (this.vaultLocked && next.enabled) {
+      throw new Error(
+        "Cannot enable VMC/VTube Studio bridge while vault is locked. Unlock vault first.",
       );
     }
 
@@ -1121,13 +1789,32 @@ export class VmcBridge {
    */
   async setHandsOff(active: boolean): Promise<VmcBridgeStatusView> {
     if (active) {
+      const startMs = performance.now();
       this.handsOff = true;
       await this.emitNeutralBestEffort();
       this.config = { ...this.config, enabled: false };
       await this.closeSockets();
+      this.lastTeardownMs = Number(Math.max(0, performance.now() - startMs).toFixed(3));
       return this.getStatus();
     }
     this.handsOff = false;
+    return this.getStatus();
+  }
+
+  /**
+   * Instant `< 50 ms` vault-lock teardown (`EM-8`): immediately blocks sends, closes inbound
+   * and outbound UDP sockets + VTS WebSocket, clears inbound pose state, and clears `enabled`.
+   */
+  async setVaultLocked(locked: boolean): Promise<VmcBridgeStatusView> {
+    if (locked) {
+      const startMs = performance.now();
+      this.vaultLocked = true;
+      this.config = { ...this.config, enabled: false };
+      await this.closeSockets();
+      this.lastTeardownMs = Number(Math.max(0, performance.now() - startMs).toFixed(3));
+      return this.getStatus();
+    }
+    this.vaultLocked = false;
     return this.getStatus();
   }
 
@@ -1168,6 +1855,13 @@ export class VmcBridge {
         ok: false,
         code: "HANDS_OFF",
         error: "VMC/VTube Studio bridge is stopped because handsOff is active.",
+      };
+    }
+    if (this.vaultLocked) {
+      return {
+        ok: false,
+        code: "DISABLED",
+        error: "VMC/VTube Studio bridge is stopped because the vault is locked.",
       };
     }
     if (!this.config.enabled) {
@@ -1368,7 +2062,11 @@ export class VmcBridge {
   }
 
   private async closeSockets(): Promise<void> {
-    await Promise.all([this.closeUdpSocket(), this.closeVtsClient()]);
+    await Promise.all([
+      this.closeUdpSocket(),
+      this.stopInboundReceiver(),
+      this.closeVtsClient(),
+    ]);
   }
 }
 
