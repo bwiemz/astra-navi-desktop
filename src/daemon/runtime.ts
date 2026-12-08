@@ -138,6 +138,7 @@ import { OsContextEventBus } from "../core/osEventBus.ts";
 import type { PluginSandbox } from "../core/pluginSandbox.ts";
 import type { PluginRegistry } from "../core/pluginSdk.ts";
 import type { PluginSandboxPlatformSummary, WasmtimeProbeStatus } from "../shared/wasmPluginSandbox.ts";
+import { killActiveWorkflows } from "../core/wasmWorkflowRunner.ts";
 import { ToolSequenceGuard, type PluginActionTraits } from "../core/riskRules.ts";
 import { actionsFile, agendaFile, archiveFile, configFile, dataDir, deckLogFile, distilledSftFile, exportsDir, fleetDir, herPrivateDirs, historyFile, journalFile, memoryFile, missionInboxFile, missionsFile, modelsDir, ordersFile, playLogFile, remindersFile, resolveBundledRoot, routinesFile, searchCountFile, stationDir, storeFile, tracesFile, trainingPairsFile, voiceTimersFile, workspaceDir } from "../core/paths.ts";
 import {
@@ -1656,10 +1657,12 @@ export class AstraDaemon {
     return paused;
   }
   async setHandsOff(off: boolean): Promise<void> {
+    let workflowKillPromise: Promise<unknown> | null = null;
     if (off) {
-      // Synchronous <1ms kill-switch for all scoped capability grants before async I/O (`SA-5b`).
+      // Synchronous <1ms kill-switch for scoped capability grants & active WASM workflows before async I/O (`SA-5b` / `P6-4`).
       this.safetyHandle?.grantStore.revokeAll("hands-off");
       this.brain?.revokeAllGrants("hands-off");
+      workflowKillPromise = killActiveWorkflows("hands-off").catch(() => undefined);
     }
     this.acousticEventLoop?.setHandsOff(off);
     this.reach?.station?.setHandsOff(off);
@@ -1679,6 +1682,7 @@ export class AstraDaemon {
     await this.guidedCoach?.stop().catch(() => undefined);
     await this.research?.stopAll();
     await this.missions?.stopAll();
+    if (workflowKillPromise) await workflowKillPromise;
     await this.workspaceManager?.cleanupAllWorktrees("handsOff").catch(() => undefined);
     await this.pauseActiveQueueJobs("hands-off enabled");
   }

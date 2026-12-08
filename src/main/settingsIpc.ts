@@ -142,6 +142,10 @@ import {
   registerAvatarStudioIpc,
   StageContextYieldController,
 } from "./settingsHandlers/avatarStudioIpc.ts";
+import {
+  attachNativeSurfaceController,
+  type NativeSurfaceController,
+} from "./nativeSurfaces.ts";
 
 export { resolveProbeApiKey };
 
@@ -416,6 +420,7 @@ export interface SettingsController {
   setHandsAbilities(abilities: SettingsView["hands"]): void;
   setPhoneLink(on: boolean): void;
   setCanAskPassword(can: boolean): void;
+  setGameModeYield(active: boolean): void;
 }
 
 export function createSettingsController(deps: SettingsIpcDeps): SettingsController {
@@ -424,6 +429,8 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     deps.detectGameOnCard ? deps.detectGameOnCard() : cardGameOnCard();
   let connectorsSyncHandle: ConnectorsSyncIpcHandle | null = null;
   let settingsWindow: BrowserWindow | null = null;
+  let settingsSurfaceController: NativeSurfaceController | null = null;
+  let settingsGameModeYield = false;
   const avatarStudioStageYield = new StageContextYieldController({
     onYield: ({ reason }) => deps.onAvatarStudioStageYield?.({ yield: true, reason }),
     onRestore: ({ reason }) => deps.onAvatarStudioStageYield?.({ yield: false, reason }),
@@ -1776,9 +1783,17 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       }),
     });
     settingsWindow = window;
+    settingsSurfaceController?.dispose();
+    settingsSurfaceController = attachNativeSurfaceController(window, {
+      windowRole: "settings",
+      isTransparentOverlay: false,
+      gameModeYield: settingsGameModeYield || Boolean(deps.isFullscreenGameActive?.()),
+    });
     window.removeMenu();
     window.once("ready-to-show", () => window.show());
     window.on("closed", () => {
+      settingsSurfaceController?.dispose();
+      settingsSurfaceController = null;
       avatarStudioStageYield.releaseAll("settings-window-closed");
       if (settingsWindow === window) settingsWindow = null;
     });
@@ -2486,6 +2501,10 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     },
     setCanAskPassword: (can) => {
       canAskPassword = can;
+    },
+    setGameModeYield: (active) => {
+      settingsGameModeYield = Boolean(active);
+      settingsSurfaceController?.setGameModeYield(settingsGameModeYield);
     },
   };
 }

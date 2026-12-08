@@ -1,5 +1,5 @@
 import { release as defaultOsRelease } from "node:os";
-import { nativeTheme as electronNativeTheme } from "electron";
+import * as electron from "electron";
 
 /**
  * Cross-OS Native Backdrop Surface Controller (`P6-4` / `NS-6.x`).
@@ -227,12 +227,17 @@ export function resolveWindowsBackdropTier(releaseString: string): WindowsBackdr
 }
 
 function resolveDefaultNativeTheme(): NativeThemeLike | null {
-  if (
-    typeof electronNativeTheme === "object" &&
-    electronNativeTheme !== null &&
-    typeof electronNativeTheme.on === "function"
-  ) {
-    return electronNativeTheme as unknown as NativeThemeLike;
+  try {
+    const theme = (electron as { nativeTheme?: unknown }).nativeTheme;
+    if (
+      typeof theme === "object" &&
+      theme !== null &&
+      typeof (theme as { on?: unknown }).on === "function"
+    ) {
+      return theme as NativeThemeLike;
+    }
+  } catch {
+    // Partial `electron` module mocks in unit tests may omit `nativeTheme`.
   }
   return null;
 }

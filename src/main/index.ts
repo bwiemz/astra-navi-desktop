@@ -120,6 +120,7 @@ import {
   createDefaultPluginSandboxPlatformSummary,
   type PluginSandboxPlatformSummary,
 } from "../shared/wasmPluginSandbox.ts";
+import { killActiveWorkflows } from "../core/wasmWorkflowRunner.ts";
 import { ActiveWindowDirectionTracker } from "./activeWindowGaze.ts";
 import {
   registerAutoUpdater,
@@ -2443,8 +2444,9 @@ function ensureCoachOverlay(): GuidedCoachOverlayWindow {
 }
 
 async function setHandsOff(off: boolean): Promise<void> {
-  // Synchronous <1ms grant + live Station/BinaryAudioPlane kill-switch BEFORE any async IPC/fsync (`SA-5b`).
+  // Synchronous <1ms grant, Station/AudioPlane & WASM workflow kill-switch before async I/O.
   grantKillSwitch.onHandsOff(off);
+  const killWf = off ? killActiveWorkflows("hands-off").catch(() => undefined) : null;
   daemon?.getReach()?.station?.setHandsOff(off);
   daemon?.getIpcServer()?.getBinaryAudioPlane()?.setHandsOff(off);
   daemon?.getAcousticEventLoop()?.setHandsOff(off);
@@ -2455,9 +2457,8 @@ async function setHandsOff(off: boolean): Promise<void> {
   await vmcBridge?.setHandsOff(off).catch(() => undefined);
   if (attachedMode && attachedClient) {
     await attachedClient.setHandsOff(off);
-    if (off) {
-      void attachedClient.call("spatial.clearCursor").catch(() => undefined);
-    }
+    if (off) void attachedClient.call("spatial.clearCursor").catch(() => undefined);
+    if (killWf) await killWf;
     await refreshAttachedSnapshots();
     syncMainWebcamStatus();
     if (off) toldStopped();
@@ -2476,6 +2477,7 @@ async function setHandsOff(off: boolean): Promise<void> {
   await daemon?.getGuidedCoach()?.stop().catch(() => undefined);
   await daemon?.getResearch()?.stopAll();
   await daemon?.getMissions()?.stopAll();
+  if (killWf) await killWf;
   await daemon?.getWorkspaceManager()?.cleanupAllWorktrees("handsOff").catch(() => undefined);
   await daemon?.pauseActiveQueueJobs("hands-off enabled");
 }
@@ -2821,6 +2823,7 @@ async function main(): Promise<void> {
         onFullscreenGameStarted: (game) => {
           fullscreenGameActive = true;
           syncUpdaterInhibitor("game-mode", true, game);
+          settings.setGameModeYield(true);
           void coachOverlayWindow?.setGameActive(true);
           syncMainWebcamStatus();
           syncDesktopCursorGazeTimer();
@@ -2837,6 +2840,7 @@ async function main(): Promise<void> {
         onFullscreenGameEnded: () => {
           fullscreenGameActive = false;
           syncUpdaterInhibitor("game-mode", false);
+          settings.setGameModeYield(false);
           void coachOverlayWindow?.setGameActive(false);
           syncMainWebcamStatus();
           syncDesktopCursorGazeTimer();
