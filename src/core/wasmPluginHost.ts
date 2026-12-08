@@ -12,7 +12,7 @@ import {
 import { request as httpRequest, type ClientRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
-import { isAbsolute, join, parse, posix, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, posix, resolve } from "node:path";
 import type { Embedder } from "./embedder.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
@@ -1538,8 +1538,24 @@ async function stageWasmInTransientScratch(options: {
   workspaceDir?: string;
 }): Promise<PreparedWasmStaging> {
   const protectedDirs = new Set<string>();
+  const resolvedTransientScratch =
+    !options.transientScratchDir?.trim() && options.transientDirs?.scratch?.trim()
+      ? resolve(options.transientDirs.scratch.trim())
+      : null;
+  const isCanonicalTransientScratch =
+    resolvedTransientScratch !== null &&
+    basename(resolvedTransientScratch) === "scratch" &&
+    /^i-\d+-[0-9a-f]{8}$/.test(basename(dirname(resolvedTransientScratch)));
   for (const d of options.policyContext.privateDirs ?? []) {
-    if (typeof d === "string" && d.trim().length > 1) protectedDirs.add(d.trim());
+    if (typeof d !== "string" || d.trim().length <= 1) continue;
+    const trimmedDir = d.trim();
+    // `AstraDaemon.getPrivateDirs()` includes `TransientDirs.scratch` so guest tools cannot
+    // inspect Astra's own scratch folder. Do not reject the host's own canonical `TransientDirs`
+    // scratch handle against itself, while still blocking `dataDir`, exports, and all other private dirs.
+    if (isCanonicalTransientScratch && resolve(trimmedDir) === resolvedTransientScratch) {
+      continue;
+    }
+    protectedDirs.add(trimmedDir);
   }
   if (options.encryptedStore?.dataDir) {
     protectedDirs.add(options.encryptedStore.dataDir);

@@ -725,6 +725,19 @@ export class AstraDaemon {
       getCommunityKeyStore: () => this.communityKeyStore,
       getMcpHub: () => this.mcpHub,
       getOfflineCoordinator: () => this.offlineCoordinator,
+      getTransientDirs: () => this.transient,
+      getDynamicLoopbackPorts: () => {
+        const ports: number[] = [];
+        const managedLlamaPort = this.cloudCascade.getManagedLlamaServer()?.status().port;
+        if (typeof managedLlamaPort === "number" && managedLlamaPort > 0) {
+          ports.push(managedLlamaPort);
+        }
+        const valveGsiPort = this.tacticalOfficer?.getStatus().sources.valveGsi.port;
+        if (typeof valveGsiPort === "number" && valveGsiPort > 0) {
+          ports.push(valveGsiPort);
+        }
+        return ports;
+      },
       sequenceGuard: this.sequenceGuard,
     });
     this.agencyMission = createAgencyMissionHandlers({
@@ -2967,6 +2980,9 @@ export class AstraDaemon {
       exclusionPolicy: () => this.memoryStore?.getExclusionPolicy() ?? null,
     });
     this.proactiveTuning = new ProactiveTuningEngine({
+      rulesFilePath: join(this.dataPath, "proactive-rules.json"),
+      encryptedStore,
+      isLocked: () => !this.encryptedStore || !this.encryptedStore.getKeyStatus().available,
       onEmit: (emission) => this.handleProactiveEmission(emission),
       onPhoneAlert: (emission) => {
         this.reach?.recordAlert({
@@ -2975,6 +2991,9 @@ export class AstraDaemon {
         });
       },
     });
+    if (!this.proactiveTuning.isLocked()) {
+      await this.proactiveTuning.load();
+    }
 
     this.fastVoiceTimers = new FastVoiceTimerManager({
       file: voiceTimersFile(this.dataPath),
@@ -4951,6 +4970,7 @@ export class AstraDaemon {
       this.disconnectCharacterState?.();
       this.disconnectCharacterState = null;
       this.sharedAttention = null;
+      await this.proactiveTuning?.flush().catch(() => undefined);
       this.proactiveTuning = null;
       this.handoffContinuity = null;
       await this.reach?.dispose().catch(() => undefined);
