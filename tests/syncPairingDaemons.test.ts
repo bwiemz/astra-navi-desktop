@@ -902,6 +902,20 @@ describe("E2E memory sync between two real daemons paired with a one-time code",
     const { a, b } = await twoDevices();
     await listen(a);
 
+    const waitForJoinerConfirmed = async (expectedNodeId: string, timeoutMs = 5_000): Promise<void> => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const pending = a.daemon.getSyncStatus().pendingIncoming;
+        if (pending?.nodeId === expectedNodeId && pending.joinerConfirmed) {
+          return;
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      throw new Error(
+        `Timed out waiting for A to receive joiner confirmation from ${expectedNodeId} (last=${JSON.stringify(a.daemon.getSyncStatus().pendingIncoming)})`,
+      );
+    };
+
     // 1. Explicit rejection on A aborts pairing and leaves both sides with zero pins.
     const begun1 = await rpc<PairingCodeInfo>(a.daemon, "sync.pairBegin", {
       requireLocalConfirm: true,
@@ -911,19 +925,20 @@ describe("E2E memory sync between two real daemons paired with a one-time code",
       "sync.pairJoinStart",
       { endpoint: begun1.endpoint, code: begun1.code, label: "Laptop" },
     );
+    const bNodeId = b.daemon.getSyncStatus().nodeId ?? "";
     expect(pending1.nodeId).toBe(begun1.nodeId);
     expect(pending1.fingerprint).toBe(begun1.fingerprint);
-    expect(a.daemon.getSyncStatus().pendingIncoming?.nodeId).toBe(b.daemon.getSyncStatus().nodeId);
+    expect(a.daemon.getSyncStatus().pendingIncoming?.nodeId).toBe(bNodeId);
     expect(a.daemon.getSyncStatus().pairedPeers).toBe(0);
     expect(b.daemon.getSyncStatus().pairedPeers).toBe(0);
 
     const confirmPending1 = rpc<PairedDeviceInfo>(b.daemon, "sync.pairJoinConfirm", {
       ticket: pending1.ticket,
     });
-    await new Promise((r) => setTimeout(r, 80));
+    await waitForJoinerConfirmed(bNodeId);
     expect(
       await rpc<{ rejected: boolean }>(a.daemon, "sync.pairRejectIncoming", {
-        nodeId: b.daemon.getSyncStatus().nodeId ?? "",
+        nodeId: bNodeId,
       }),
     ).toEqual({ rejected: true });
     await expect(confirmPending1).rejects.toThrow(/rejected on the other device/i);
@@ -942,12 +957,12 @@ describe("E2E memory sync between two real daemons paired with a one-time code",
     const confirmPending2 = rpc<PairedDeviceInfo>(b.daemon, "sync.pairJoinConfirm", {
       ticket: pending2.ticket,
     });
-    await new Promise((r) => setTimeout(r, 80));
+    await waitForJoinerConfirmed(bNodeId);
     expect(a.daemon.getSyncStatus().pairedPeers).toBe(0);
     const confirmedOnA = await rpc<{ status: string; peer?: PairedDeviceInfo }>(
       a.daemon,
       "sync.pairConfirmIncoming",
-      { nodeId: b.daemon.getSyncStatus().nodeId ?? "" },
+      { nodeId: bNodeId },
     );
     expect(confirmedOnA.status).toBe("paired");
     const confirmedOnB = await confirmPending2;
