@@ -1,10 +1,20 @@
 import { readFile } from "node:fs/promises";
-import { env, pipeline } from "@huggingface/transformers";
+import type * as TransformersModule from "@huggingface/transformers";
 import { z } from "zod";
 import { HELPER_MODELS, helperModelOnDisk, helperModelSizeMb } from "./helperModels.ts";
 import { cosineSimilarity } from "./hygiene.ts";
 import { DEFAULT_ONNX_IDLE_EVICT_MS, type ResourceGovernor } from "./resourceGovernor.ts";
 import { loadFromVerifiedHub } from "./verifiedHub.ts";
+
+let transformersPromise: Promise<typeof TransformersModule> | null = null;
+
+function loadTransformers(): Promise<typeof TransformersModule> {
+  transformersPromise ??= import("@huggingface/transformers").catch((error: unknown) => {
+    transformersPromise = null;
+    throw error;
+  });
+  return transformersPromise;
+}
 
 /** Default idle eviction window for `LocalEmbedder` ONNX pipeline (5 minutes). */
 export const DEFAULT_EMBEDDER_IDLE_EVICT_MS = DEFAULT_ONNX_IDLE_EVICT_MS;
@@ -316,17 +326,29 @@ export class LocalEmbedder implements Embedder {
       // Only the pinned files of the model, each checked against its digest (verifiedHub.ts).
       // Files already here are read and checked without asking anyone; one that is missing or
       // does not match its pin is fetched only once the user has allowed it.
-      const loading = this.customLoader
-        ? this.customLoader()
-        : loadFromVerifiedHub(
-            env,
-            { repos: [MODEL], cacheDir: this.cacheDir, mayDownload },
-            () =>
-              pipeline("feature-extraction", MODEL, {
-                device: "cpu",
-                dtype: "q8",
-              }) as unknown as Promise<Extractor>,
-          );
+      const loading = (async (): Promise<Extractor> => {
+        await this.resourceGovernor?.onnxPool.prepareAllocation({
+          id: ONNX_POOL_EMBEDDER_ID,
+          label: `Recall Embedder (${RECALL_MODEL_NAME})`,
+          estimatedRamBytes: ESTIMATED_EMBEDDER_RAM_BYTES,
+        });
+        if (this.generation !== gen) {
+          throw new Error("Embedder load cancelled during ONNX pool preparation.");
+        }
+        if (this.customLoader) {
+          return this.customLoader();
+        }
+        const { env, pipeline } = await loadTransformers();
+        return loadFromVerifiedHub(
+          env,
+          { repos: [MODEL], cacheDir: this.cacheDir, mayDownload },
+          () =>
+            pipeline("feature-extraction", MODEL, {
+              device: "cpu",
+              dtype: "q8",
+            }) as unknown as Promise<Extractor>,
+        );
+      })();
       this.extractor = loading;
       loading.then(
         (ext) => {
@@ -343,6 +365,7 @@ export class LocalEmbedder implements Embedder {
           this.resourceGovernor?.onnxPool.register({
             id: ONNX_POOL_EMBEDDER_ID,
             label: `Recall Embedder (${RECALL_MODEL_NAME})`,
+            owner: "embedder",
             executionProvider: "cpu",
             estimatedRamBytes: ESTIMATED_EMBEDDER_RAM_BYTES,
             estimatedVramBytes: 0,
