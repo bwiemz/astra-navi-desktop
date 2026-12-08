@@ -41,11 +41,12 @@ public final class WatchPollerService extends JobService {
                                 WatchStationClient.CompanionState state =
                                         WatchStationClient.fetchState(this);
                                 detectTransitionsAndVibrate(this, state);
-                                if (!Thread.currentThread().isInterrupted()) {
-                                    WatchStationClient.HandoffCard handoff =
-                                            WatchStationClient.fetchPendingHandoff(this);
+                                WatchStationClient.HandoffCard handoff = null;
+                                if (state.online && !Thread.currentThread().isInterrupted()) {
+                                    handoff = WatchStationClient.fetchPendingHandoff(this);
                                     detectHandoffAndVibrate(this, handoff);
                                 }
+                                WatchStateStore.saveGlance(this, state, handoff);
                             } finally {
                                 worker = null;
                                 jobFinished(params, false);

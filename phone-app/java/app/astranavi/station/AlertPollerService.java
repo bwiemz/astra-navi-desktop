@@ -147,10 +147,14 @@ public final class AlertPollerService extends JobService {
                                                 && OfflineTurnQueue.pendingCount(this) > 0) {
                                             OfflineSyncManager.syncNowBlocking(this);
                                         }
+                                        if (!isCancelled(cancelled)) {
+                                            CompanionStateStore.refreshOfflineCache(this);
+                                        }
                                     } else if (!reachable
                                             && !isCancelled(cancelled)
                                             && !Thread.currentThread().isInterrupted()) {
                                         CompanionStateStore.markOffline(this);
+                                        CompanionStateStore.refreshOfflineCache(this);
                                     }
                                     if (!isCancelled(cancelled)) {
                                         AstraStatusWidgetProvider.refreshAll(this);

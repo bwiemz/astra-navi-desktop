@@ -1,5 +1,6 @@
 #if os(iOS)
 import AstraStationCore
+import Combine
 import CoreBluetooth
 import Foundation
 import Network

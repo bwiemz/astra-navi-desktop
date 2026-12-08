@@ -16,6 +16,8 @@ public enum ApprovalSubmitOutcome: Equatable, Sendable {
     case inFlight
     case queuedOffline(OfflineOutboxQueue.OutboxItem)
     case invalidApprovalId
+    case pcOnlyApproval(String)
+    case freshBiometricRequired(maxAgeMs: Int)
     case unpaired
     case signInRequired(String)
     case refused(status: Int, reason: String)
@@ -224,6 +226,19 @@ public actor WatchApprovalClient {
                 return .alreadySettled(reason)
             }
 
+            if http.statusCode == 403,
+               let pcOnlyReason = HybridRecoveryClient.parsePcOnlyApprovalReason(from: data)
+            {
+                return .pcOnlyApproval(pcOnlyReason)
+            }
+
+            if let maxAgeMs = BiometricStepUpPolicy.parseFreshBiometricChallenge(
+                status: http.statusCode,
+                data: data
+            ) {
+                return .freshBiometricRequired(maxAgeMs: maxAgeMs)
+            }
+
             let need = OfflineOutboxQueue.need(in: data)
             if http.statusCode == 401, need == OfflineOutboxQueue.needsSignIn, !askedToRenew {
                 askedToRenew = true
@@ -356,4 +371,101 @@ public actor WatchApprovalClient {
         }
         return outcome
     }
+
+    // MARK: - Phase 1-2 Handoff, Hybrid Recovery & Biometric Step-Up Facade
+
+    private let handoffClient = HandoffContinuityClient()
+    private let recoveryClient = HybridRecoveryClient()
+
+    /// Polls `GET /api/handoff/pending` (Bearer-only, pinned TLS) for pending PC-lock handoffs.
+    public func fetchPendingHandoff(
+        using source: any StationSessionSource,
+        transport: StationTransport = .pinned
+    ) async -> HandoffPendingOutcome {
+        await handoffClient.fetchPendingHandoff(using: source, transport: transport)
+    }
+
+    /// Claims a single-use `"Continue with Astra"` handoff ticket via `POST /api/handoff`.
+    public func claimHandoff(
+        ticketId: String,
+        endpoint: HandoffEndpoint = .mobile,
+        using source: any StationSessionSource,
+        transport: StationTransport = .pinned
+    ) async -> HandoffClaimOutcome {
+        await handoffClient.claimHandoff(
+            ticketId: ticketId,
+            endpoint: endpoint,
+            using: source,
+            transport: transport
+        )
+    }
+
+    /// Reads the scrubbed live mirrored thread via `GET /api/handoff/thread`.
+    public func fetchHandoffThread(
+        using source: any StationSessionSource,
+        transport: StationTransport = .pinned
+    ) async -> HandoffThreadOutcome {
+        await handoffClient.fetchThread(using: source, transport: transport)
+    }
+
+    /// Reads the owner's unified Mission Inbox (`GET /api/mission/inbox`).
+    public func fetchMissionInbox(
+        taskId: String? = nil,
+        using source: any StationSessionSource,
+        transport: StationTransport = .pinned
+    ) async -> Result<MissionInboxResponse, HybridRecoveryError> {
+        await recoveryClient.fetchMissionInbox(taskId: taskId, using: source, transport: transport)
+    }
+
+    /// Submits a Phase 2 Hybrid Recovery proposal decision (`decide_recovery`) enforcing
+    /// client-side `<= 2` attempt cap and fail-closed `pcOnly` checks.
+    public func decideRecovery(
+        proposal: HybridRecoveryProposal,
+        allow: Bool,
+        using source: any StationSessionSource,
+        transport: StationTransport = .pinned
+    ) async -> Result<MissionInboxActResponse, HybridRecoveryError> {
+        await recoveryClient.decideRecovery(
+            proposal: proposal,
+            allow: allow,
+            using: source,
+            transport: transport
+        )
+    }
+
+    /// Submits `POST /api/mission/inbox/act { action: "decide_recovery", proposalId, allow }`.
+    public func decideRecovery(
+        proposalId: String,
+        allow: Bool,
+        taskId: String? = nil,
+        using source: any StationSessionSource,
+        transport: StationTransport = .pinned
+    ) async -> Result<MissionInboxActResponse, HybridRecoveryError> {
+        await recoveryClient.decideRecovery(
+            proposalId: proposalId,
+            allow: allow,
+            taskId: taskId,
+            using: source,
+            transport: transport
+        )
+    }
+
+    /// Refreshes `<= 5m` fresh biometric verification via `POST /unlock { key }` using `policy`.
+    public func refreshBiometricStepUp(
+        policy: BiometricStepUpPolicy,
+        unlockKey: String? = nil,
+        using source: any StationSessionSource,
+        onSessionUpdated: (@Sendable (StationPageBridge.HandOver) async -> Void)? = nil,
+        transport: StationTransport = .pinned
+    ) async -> BiometricStepUpOutcome {
+        await policy.refreshFreshAuth(
+            unlockKey: unlockKey,
+            using: source,
+            onSessionUpdated: onSessionUpdated,
+            transport: transport
+        )
+    }
 }
+
+/// Companion client alias for cross-surface consistency across iOS & watchOS.
+public typealias WatchCompanionClient = WatchApprovalClient

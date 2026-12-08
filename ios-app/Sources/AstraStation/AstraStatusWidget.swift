@@ -257,10 +257,16 @@ public struct AstraStatusWidgetProvider: TimelineProvider {
                 requireSession: false,
                 using: StationCredentialStore.shared
             )
+            let pendingHandoff: PendingHandoffCard?
+            if case let .ok(handoffResp) = await client.fetchPendingHandoff(using: StationCredentialStore.shared) {
+                pendingHandoff = handoffResp.pending
+            } else {
+                pendingHandoff = nil
+            }
 
             let snapshot: CompanionWidgetSnapshot
             if case let .ok(state) = outcome {
-                snapshot = CompanionWidgetSnapshot(from: state)
+                snapshot = CompanionWidgetSnapshot(from: state, pendingHandoff: pendingHandoff)
                 snapshot.save()
             } else {
                 let cached = CompanionWidgetSnapshot.load()
@@ -401,6 +407,20 @@ public struct AstraStatusWidgetEntryView: View {
         }
         if entry.snapshot.pendingApprovalsCount > 0 {
             return "\(entry.snapshot.pendingApprovalsCount) mission step(s) waiting"
+        }
+        if entry.snapshot.pendingRecoveryCount > 0 {
+            if entry.snapshot.pendingRecoveryPcOnly {
+                return "Step \(entry.snapshot.pendingRecoveryStepNumber ?? 1) recovery \u{2014} Approve on PC only"
+            }
+            if let step = entry.snapshot.pendingRecoveryStepNumber,
+               let attempt = entry.snapshot.pendingRecoveryAttempt
+            {
+                return "Step \(step) failed (Attempt \(attempt)/\(entry.snapshot.pendingRecoveryMaxAttempts))"
+            }
+            return "\(entry.snapshot.pendingRecoveryCount) recovery proposal(s) waiting"
+        }
+        if let handoffTitle = entry.snapshot.pendingHandoffTitle, !handoffTitle.isEmpty {
+            return "Continue: \(handoffTitle)"
         }
         if let title = entry.snapshot.activeMissionTitle {
             return "\(title) (\(entry.snapshot.activeMissionDoneSteps)/\(entry.snapshot.activeMissionTotalSteps))"

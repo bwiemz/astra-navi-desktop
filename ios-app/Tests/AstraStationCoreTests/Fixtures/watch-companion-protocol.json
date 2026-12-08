@@ -17,13 +17,20 @@
     "deviceName": "Captain iPhone"
   },
   "endpoints": {
+    "account": "/account",
+    "unlock": "/unlock",
     "companionState": "/api/companion/state",
     "moodStream": "/api/mood/stream",
     "companionApprove": "/api/companion/approve",
     "companionPtt": "/api/companion/ptt",
     "companionDnd": "/api/companion/dnd",
     "phonePresence": "/api/phone/presence",
-    "offlineTurnsSync": "/api/sync/offline-turns"
+    "offlineTurnsSync": "/api/sync/offline-turns",
+    "handoffPending": "/api/handoff/pending",
+    "handoff": "/api/handoff",
+    "handoffThread": "/api/handoff/thread",
+    "missionInbox": "/api/mission/inbox",
+    "missionInboxAct": "/api/mission/inbox/act"
   },
   "companionState": {
     "bearerOnly": {
@@ -383,6 +390,7 @@
   "haptics": {
     "patterns": {
       "approval_waiting": ["notification", "directionUp"],
+      "handoff_ready": ["directionUp", "click"],
       "mission_complete": ["success"],
       "urgent": ["retry", "notification", "directionUp"],
       "acknowledged": ["click"]
@@ -393,5 +401,190 @@
     "notificationSourceUUID": "9FBF120D-6301-42D9-8C58-25E699A21DBD",
     "controlPointUUID": "69D1D8F3-45E1-49A8-9821-9BBDFDAAD9D9",
     "dataSourceUUID": "22EAC6E9-24D6-4BB5-BE44-B36ACE7C7BFB"
+  },
+  "phase3Continuity": {
+    "freshAuthMaxAgeMs": 300000,
+    "maxRecoveryAttempts": 2,
+    "handoff": {
+      "blockedReason": "local-only-or-tainted-session",
+      "sampleCard": {
+        "id": "hoff_ticket_0000001234",
+        "title": "Continue with Astra",
+        "missionTitle": "Render nightly build",
+        "missionId": "m-a1b2c3",
+        "from": "desktop",
+        "to": "mobile",
+        "createdAt": 1765044000000,
+        "expiresAt": 1765044300000
+      },
+      "sampleTurn": {
+        "id": "turn-0001",
+        "role": "assistant",
+        "source": "desktop",
+        "from": "Astra",
+        "text": "Build step 2 completed cleanly on desktop.",
+        "at": "2026-12-06T18:01:00.000Z"
+      }
+    },
+    "hybridRecovery": {
+      "pcOnlyError": "pc-only-approval",
+      "freshBiometricNeed": "fresh-biometric",
+      "benignProposal": {
+        "proposalId": "rec_benign_step2_001",
+        "missionId": "m-a1b2c3",
+        "taskId": "mission:m-a1b2c3",
+        "stepNumber": 2,
+        "totalSteps": 4,
+        "failedStepTitle": "Run integration tests",
+        "failureReason": "Transient port conflict on 4173",
+        "proposedStepTitle": "Run integration tests on port 4175",
+        "proposedToolName": "run_command",
+        "proposedCommandPreview": "npm run test:int -- --port 4175",
+        "recoveryAttempt": 1,
+        "maxAttempts": 2,
+        "sensitive": false,
+        "pcOnly": false,
+        "status": "pending",
+        "createdAt": "2026-12-06T18:02:00.000Z"
+      },
+      "sensitiveProposal": {
+        "proposalId": "rec_sensitive_resume_002",
+        "missionId": "m-d4e5f6",
+        "taskId": "mission:m-d4e5f6",
+        "stepNumber": 3,
+        "totalSteps": 4,
+        "failedStepTitle": "Resume mission_resume signing task",
+        "failureReason": "Keyring locked",
+        "proposedStepTitle": "Unlock signing key and run mission_resume",
+        "proposedToolName": "mission_resume",
+        "proposedCommandPreview": "vault unseal --signing-key",
+        "recoveryAttempt": 1,
+        "maxAttempts": 2,
+        "sensitive": true,
+        "pcOnly": true,
+        "status": "pending",
+        "createdAt": "2026-12-06T18:03:00.000Z"
+      }
+    },
+    "privateMesh": {
+      "samplePinHex": "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789",
+      "sampleToken": "oneTimePairCode_9911",
+      "validEndpoints": [
+        {
+          "addr": "https://100.64.12.34:47821",
+          "mesh": "tailscale",
+          "fp": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+          "token": "oneTimePairCode_9911"
+        },
+        {
+          "addr": "https://my-pc.tailnet-abc.ts.net:47821",
+          "mesh": "tailscale",
+          "fp": "AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89",
+          "token": "oneTimePairCode_9912"
+        },
+        {
+          "addr": "https://10.8.0.2:47821",
+          "mesh": "wireguard",
+          "fp": "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789",
+          "token": "oneTimePairCode_9913"
+        },
+        {
+          "addr": "https://[::1]:47821",
+          "mesh": "tailscale",
+          "fp": "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789",
+          "token": "oneTimePairCode_9914"
+        }
+      ],
+      "rejectedEndpoints": [
+        {
+          "name": "unpinned Tailscale CGNAT 100.64.x.y",
+          "addr": "https://100.64.12.34:47821",
+          "mesh": "tailscale",
+          "fp": "",
+          "expectedCode": "missing-cert-fingerprint"
+        },
+        {
+          "name": "unpinned Tailscale MagicDNS *.ts.net",
+          "addr": "https://my-pc.tailnet-abc.ts.net:47821",
+          "mesh": "tailscale",
+          "fp": "",
+          "expectedCode": "missing-cert-fingerprint"
+        },
+        {
+          "name": "malformed short fingerprint",
+          "addr": "https://100.64.12.34:47821",
+          "mesh": "tailscale",
+          "fp": "ABCDEF0123456789",
+          "expectedCode": "invalid-cert-fingerprint"
+        },
+        {
+          "name": "link-local cloud metadata 169.254.169.254",
+          "addr": "https://169.254.169.254:47821",
+          "mesh": "wireguard",
+          "fp": "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789",
+          "expectedCode": "disallowed-host"
+        },
+        {
+          "name": "RFC1918 under mesh=tailscale",
+          "addr": "https://192.168.1.25:47821",
+          "mesh": "tailscale",
+          "fp": "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789",
+          "expectedCode": "disallowed-host"
+        },
+        {
+          "name": "cleartext http:// scheme",
+          "addr": "http://100.64.12.34:47821",
+          "mesh": "tailscale",
+          "fp": "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789",
+          "expectedCode": "insecure-scheme"
+        },
+        {
+          "name": "public IP 8.8.8.8",
+          "addr": "https://8.8.8.8:47821",
+          "mesh": "wireguard",
+          "fp": "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789",
+          "expectedCode": "disallowed-host"
+        },
+        {
+          "name": "extra path inside addr",
+          "addr": "https://100.64.12.34:47821/evil",
+          "mesh": "tailscale",
+          "fp": "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789",
+          "expectedCode": "forbidden-url-parts"
+        }
+      ],
+      "rejectedDeepLinks": [
+        {
+          "name": "long-lived astra_tok_ token",
+          "uri": "astranavi://pair-mesh?addr=https%3A%2F%2F100.64.12.34%3A47821&fp=ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789&token=astra_tok_0123456789abcdef&mesh=tailscale",
+          "expectedCode": "invalid-token"
+        },
+        {
+          "name": "Bearer prefixed token",
+          "uri": "astranavi://pair-mesh?addr=https%3A%2F%2F100.64.12.34%3A47821&fp=ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789&token=Bearer_secret_token123&mesh=tailscale",
+          "expectedCode": "invalid-token"
+        },
+        {
+          "name": "extra path on pair-mesh URI",
+          "uri": "astranavi://pair-mesh/extra?addr=https%3A%2F%2F100.64.12.34%3A47821&fp=ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789&token=oneTimePairCode_9911&mesh=tailscale",
+          "expectedCode": "forbidden-url-parts"
+        },
+        {
+          "name": "userinfo on pair-mesh URI",
+          "uri": "astranavi://attacker@pair-mesh?addr=https%3A%2F%2F100.64.12.34%3A47821&fp=ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789&token=oneTimePairCode_9911&mesh=tailscale",
+          "expectedCode": "forbidden-url-parts"
+        },
+        {
+          "name": "explicit port on pair-mesh URI",
+          "uri": "astranavi://pair-mesh:443?addr=https%3A%2F%2F100.64.12.34%3A47821&fp=ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789&token=oneTimePairCode_9911&mesh=tailscale",
+          "expectedCode": "forbidden-url-parts"
+        },
+        {
+          "name": "fragment on pair-mesh URI",
+          "uri": "astranavi://pair-mesh?addr=https%3A%2F%2F100.64.12.34%3A47821&fp=ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789&token=oneTimePairCode_9911&mesh=tailscale#evil",
+          "expectedCode": "forbidden-url-parts"
+        }
+      ]
+    }
   }
 }
