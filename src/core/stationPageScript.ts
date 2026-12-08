@@ -609,9 +609,9 @@ export const STATION_SCRIPT = String.raw`
   var avatarRaf = 0;
   var avatarLoopRunning = false;
 
-  // Shared MIT sample-2d-rig schema & allowlisted layer compositor (mirrors src/shared/sample2dRig.ts).
+  // Shared MIT sample-2d-rig schema & allowlisted layer compositor (mirrors src/shared/sample2dRig.ts & rig2dSchema.ts).
   var SAMPLE_2D_RIG_PREFIX = "/assets/sample-2d-rig/";
-  var SAMPLE_2D_RIG_IDLE_BOB = { amplitudePx: 3, periodMs: 2800 };
+  var SAMPLE_2D_RIG_IDLE_BOB = { amplitudePx: 3.5, periodSec: 3.6, swayDeg: 1.8 };
   var SAMPLE_2D_RIG_MOOD_OVERLAYS = {
     neutral: "layers/expr_neutral.svg",
     happy: "layers/expr_happy.svg",
@@ -623,14 +623,24 @@ export const STATION_SCRIPT = String.raw`
     sad: "layers/expr_sad.svg"
   };
   var SAMPLE_2D_RIG_EXPRESSIONS = {
-    neutral: { overlay: "layers/expr_neutral.svg", blushOpacity: 0.65 },
-    happy: { overlay: "layers/expr_happy.svg", blushOpacity: 0.85 },
-    warm: { overlay: "layers/expr_happy.svg", blushOpacity: 0.9 },
-    focused: { overlay: "layers/expr_thinking.svg", blushOpacity: 0.45 },
-    thinking: { overlay: "layers/expr_thinking.svg", blushOpacity: 0.45 },
-    surprised: { overlay: "layers/expr_surprised.svg", blushOpacity: 0.75 },
-    sleepy: { overlay: "layers/expr_sad.svg", blushOpacity: 0.4 },
-    alert: { overlay: "layers/expr_worried.svg", blushOpacity: 0.5 }
+    neutral: "layers/expr_neutral.svg",
+    happy: "layers/expr_happy.svg",
+    warm: "layers/expr_excited.svg",
+    focused: "layers/expr_smug.svg",
+    thinking: "layers/expr_thinking.svg",
+    surprised: "layers/expr_surprised.svg",
+    sleepy: "layers/expr_sad.svg",
+    alert: "layers/expr_worried.svg"
+  };
+  var SAMPLE_2D_RIG_BLUSH_OPACITY = {
+    neutral: 0.65,
+    happy: 0.85,
+    warm: 0.9,
+    focused: 0.45,
+    thinking: 0.45,
+    surprised: 0.75,
+    sleepy: 0.4,
+    alert: 0.5
   };
   var SAMPLE_2D_RIG_MOUTH_VISEMES = {
     closed: "layers/mouth_closed.svg",
@@ -667,8 +677,8 @@ export const STATION_SCRIPT = String.raw`
 
   function normalizeSample2dMood(raw) {
     var k = String(raw || "").trim().toLowerCase();
-    if (k === "warm") return "happy";
-    if (k === "focused") return "thinking";
+    if (k === "warm") return "excited";
+    if (k === "focused") return "smug";
     if (k === "sleepy") return "sad";
     if (k === "alert") return "worried";
     if (SAMPLE_2D_RIG_MOOD_OVERLAYS[k]) return k;
@@ -677,8 +687,8 @@ export const STATION_SCRIPT = String.raw`
 
   function normalizeSample2dExpression(raw) {
     var k = String(raw || "").trim().toLowerCase();
-    if (k === "excited") return "happy";
-    if (k === "smug") return "warm";
+    if (k === "excited") return "warm";
+    if (k === "smug") return "focused";
     if (k === "sad") return "sleepy";
     if (k === "worried") return "alert";
     if (SAMPLE_2D_RIG_EXPRESSIONS[k]) return k;
@@ -708,8 +718,8 @@ export const STATION_SCRIPT = String.raw`
         mouthKey = "aa";
       }
     }
-    var exprSpec = SAMPLE_2D_RIG_EXPRESSIONS[expr] || SAMPLE_2D_RIG_EXPRESSIONS.neutral;
-    var overlayAsset = SAMPLE_2D_RIG_MOOD_OVERLAYS[mood] || exprSpec.overlay;
+    var overlayAsset = SAMPLE_2D_RIG_EXPRESSIONS[expr] || SAMPLE_2D_RIG_MOOD_OVERLAYS[mood] || SAMPLE_2D_RIG_EXPRESSIONS.neutral;
+    var blushOpacity = typeof SAMPLE_2D_RIG_BLUSH_OPACITY[expr] === "number" ? SAMPLE_2D_RIG_BLUSH_OPACITY[expr] : 0.65;
     var eyesAsset = blink ? "layers/eyes_blink.svg" : "layers/eyes_open.svg";
     var mouthAsset = SAMPLE_2D_RIG_MOUTH_VISEMES[mouthKey] || "layers/mouth_closed.svg";
     return {
@@ -722,7 +732,7 @@ export const STATION_SCRIPT = String.raw`
       layers: [
         { id: "halo-base", role: "base", asset: "layers/base.svg", url: SAMPLE_2D_RIG_PREFIX + "layers/base.svg", zIndex: 0, opacity: 1 },
         { id: "body", role: "body", asset: "layers/body.svg", url: SAMPLE_2D_RIG_PREFIX + "layers/body.svg", zIndex: 10, opacity: 1 },
-        { id: "blush", role: "overlay", asset: "layers/blush.svg", url: SAMPLE_2D_RIG_PREFIX + "layers/blush.svg", zIndex: 20, opacity: exprSpec.blushOpacity },
+        { id: "blush", role: "overlay", asset: "layers/blush.svg", url: SAMPLE_2D_RIG_PREFIX + "layers/blush.svg", zIndex: 20, opacity: blushOpacity },
         { id: "eyes", role: "eyes", asset: eyesAsset, url: SAMPLE_2D_RIG_PREFIX + eyesAsset, zIndex: 30, opacity: 1 },
         { id: "brows", role: "brows", asset: "layers/brows.svg", url: SAMPLE_2D_RIG_PREFIX + "layers/brows.svg", zIndex: 40, opacity: 1 },
         { id: "mouth", role: "mouth", asset: mouthAsset, url: SAMPLE_2D_RIG_PREFIX + mouthAsset, zIndex: 50, opacity: 1 },
@@ -792,7 +802,7 @@ export const STATION_SCRIPT = String.raw`
     }
 
     var scale = size / 220;
-    var bobPhase = ((tSec * 1000) / SAMPLE_2D_RIG_IDLE_BOB.periodMs) * Math.PI * 2;
+    var bobPhase = (tSec / SAMPLE_2D_RIG_IDLE_BOB.periodSec) * Math.PI * 2;
     var bobY = Math.sin(bobPhase) * SAMPLE_2D_RIG_IDLE_BOB.amplitudePx * scale * (state.energyScale || 1);
     var excitedHop = state.mood === "excited" ? Math.abs(Math.sin(tSec * 5.2)) * -5 * scale : 0;
     var tiltRad = (((state.headTiltDeg || 0) * 0.35 + Math.sin(tSec * 1.3) * 1.1) * Math.PI) / 180;

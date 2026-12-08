@@ -1403,7 +1403,9 @@ async function evaluateRuleVerdict(
     (toolName === TOOLS.listenToPc ||
       toolName === TOOLS.lookAtScreen ||
       // What the desktop showed is likewise for whoever is at the PC.
-      toolName === TOOLS.notifications)
+      toolName === TOOLS.notifications ||
+      toolName === TOOLS.ideContext ||
+      toolName === TOOLS.browserTab)
   ) {
     return {
       decision: "ask",

@@ -1063,7 +1063,7 @@ export class CapabilityGrantStore {
       input.contextPulseTaint === true ||
       input.visualTaint === true ||
       input.mcpTaint === true ||
-      (isScoped && input.readOutsideText === true)
+      (input.readOutsideText === true && (isScoped || input.allowUnderReadOutsideText !== true))
     ) {
       throw new Error("CapabilityGrant cannot be issued while an active taint latch is set.");
     }

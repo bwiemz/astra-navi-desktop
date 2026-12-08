@@ -1161,10 +1161,23 @@ export function createSyncConnectorsHandlers(
         if (!dreamer || !memory) {
           return { ok: false, tombstoned: false, error: "Dreaming journal is not initialized." };
         }
-        return dreamer.getJournal().forgetEntry(entryId, {
+        const res = await dreamer.getJournal().forgetEntry(entryId, {
           memory,
           recall: deps.getRecall() ?? undefined,
         });
+        if (!res.ok || !res.entry) return res;
+        const exclusion = memory.getExclusionPolicy();
+        const mem = res.entry.memoryId ? memory.get(res.entry.memoryId) : undefined;
+        const excluded = mem !== undefined && exclusion?.isMemoryExcluded(mem) === true;
+        return {
+          ...res,
+          entry: {
+            ...res.entry,
+            ...(excluded
+              ? { summary: "Excluded memory", value: null, liveMemoryText: null }
+              : { liveMemoryText: mem?.text ?? null }),
+          },
+        };
       },
       "dreaming.journal.restore": async (params) => {
         const entryId = typeof params["entryId"] === "string" ? params["entryId"].trim() : "";
@@ -1174,11 +1187,24 @@ export function createSyncConnectorsHandlers(
         if (!dreamer || !memory) {
           return { ok: false, error: "Dreaming journal is not initialized." };
         }
-        return dreamer.getJournal().restoreEntry(entryId, {
+        const res = await dreamer.getJournal().restoreEntry(entryId, {
           memory,
           openLoops: deps.getOpenLoops?.() ?? null,
           recall: deps.getRecall() ?? undefined,
         });
+        if (!res.ok || !res.entry) return res;
+        const exclusion = memory.getExclusionPolicy();
+        const mem = res.entry.memoryId ? memory.get(res.entry.memoryId) : undefined;
+        const excluded = mem !== undefined && exclusion?.isMemoryExcluded(mem) === true;
+        return {
+          ...res,
+          entry: {
+            ...res.entry,
+            ...(excluded
+              ? { summary: "Excluded memory", value: null, liveMemoryText: null }
+              : { liveMemoryText: mem?.text ?? null }),
+          },
+        };
       },
       "skills.list": () => listSkills(),
       "skills.recordImported": async (params) => {

@@ -281,6 +281,8 @@ export function createCloudCascadeHandlers(
                 deps.config.value.idleUnloadMinutes > 0
                   ? deps.config.value.idleUnloadMinutes * 60_000
                   : 0,
+              handsOff: deps.config.value.handsOff === true,
+              dataDir: deps.dataPath,
             };
           },
           extraBinDirs: [join(deps.dataPath, "bin")],
@@ -288,6 +290,8 @@ export function createCloudCascadeHandlers(
             deps.config.value.idleUnloadMinutes > 0
               ? deps.config.value.idleUnloadMinutes * 60_000
               : 0,
+          isHandsOff: () => deps.config.value.handsOff === true,
+          dataDir: deps.dataPath,
           ...(resourceGovernor ? { resourceGovernor } : {}),
           gpuBusy: () => (deps.getGameWatch()?.current()?.game ?? null) !== null,
           fetchImpl: deps.fetchImpl,

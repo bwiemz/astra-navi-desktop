@@ -326,9 +326,9 @@ body:not([data-mood="neutral"]) {
   position: absolute;
   right: 20px;
   width: 404px;
-  bottom: calc(var(--stage-height) - 22px);
+  bottom: calc(var(--stage-height) - 10px);
   /* Everything above her head, less a margin: the reply scrolls inside this. */
-  max-height: calc(100vh - var(--stage-height) + 8px);
+  max-height: calc(100vh - var(--stage-height) - 4px);
   display: flex;
   flex-direction: column;
   background: var(--paper);

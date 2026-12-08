@@ -1498,6 +1498,41 @@ body[data-searching="true"][data-advanced="false"] .cc-tab.advanced-only {
   cursor: pointer;
 }
 
+/* Aligned grid layout for Voice Studio (.anpack) text/select fields so placeholders never clip. */
+.voice-studio-field {
+  display: grid;
+  grid-template-columns: 165px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.voice-studio-label {
+  font-weight: 700;
+}
+
+.voice-studio-field input[type="text"],
+.voice-studio-field select {
+  width: 100%;
+  min-width: 0;
+}
+
+/* Keep Inference backend & Setup Wizard Brain tier selects wide enough so labels never clip. */
+.row:has(> #inf-provider) {
+  grid-template-columns: minmax(150px, 210px) minmax(0, 1fr);
+}
+
+.row:has(> #wiz-brain-select) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+#wiz-brain-select {
+  flex: 1 1 260px;
+  min-width: 240px;
+}
+
 .cc-phase1-actions,
 .mesh-wizard-actions {
   display: flex;

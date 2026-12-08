@@ -302,7 +302,7 @@ export function mountDreamingJournalPanel(
       hasLoadedOnce = true;
       statusLine.textContent =
         entries.length === 0
-          ? "No Dreaming 2.0 entries recorded yet."
+          ? ""
           : `${entries.length} Dreaming Journal ${entries.length === 1 ? "entry" : "entries"}`;
       render();
     } catch (err) {

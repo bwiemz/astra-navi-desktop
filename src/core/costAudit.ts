@@ -1585,6 +1585,22 @@ export function registerSafetySubsystem(
         const tools = Array.isArray(rec["tools"])
           ? rec["tools"].filter((t): t is string => typeof t === "string")
           : [];
+        const liveBrain = attachedBrain ?? daemon.getBrain();
+        const brainGrantCtx = liveBrain?.getGrantIssuanceContext();
+        const liveHandsOff =
+          daemon.getConfigStore().value.handsOff === true ||
+          brainGrantCtx?.handsOff === true ||
+          rec["handsOff"] === true;
+        const liveVaultLocked = daemon.isLocked() || rec["vaultLocked"] === true;
+        const liveAway = brainGrantCtx?.away === true || rec["away"] === true;
+        const liveReadOutsideText =
+          brainGrantCtx?.readOutsideText === true || rec["readOutsideText"] === true;
+        const liveAudioTaint = brainGrantCtx?.audioTaint === true || rec["audioTaint"] === true;
+        const liveContextPulseTaint =
+          brainGrantCtx?.contextPulseTaint === true || rec["contextPulseTaint"] === true;
+        const liveVisualTaint = brainGrantCtx?.visualTaint === true || rec["visualTaint"] === true;
+        const liveMcpTaint = brainGrantCtx?.mcpTaint === true || rec["mcpTaint"] === true;
+
         const input: IssueCapabilityGrantInput = {
           taskId,
           principal,
@@ -1619,8 +1635,15 @@ export function registerSafetySubsystem(
           rec["callerOrigin"] === "peer"
             ? { callerOrigin: rec["callerOrigin"] }
             : {}),
-          ...(rec["away"] === true ? { away: true } : {}),
+          ...(liveAway ? { away: true } : {}),
           ...(rec["remote"] === true ? { remote: true } : {}),
+          ...(liveHandsOff ? { handsOff: true } : {}),
+          ...(liveVaultLocked ? { vaultLocked: true } : {}),
+          ...(liveReadOutsideText ? { readOutsideText: true } : {}),
+          ...(liveAudioTaint ? { audioTaint: true } : {}),
+          ...(liveContextPulseTaint ? { contextPulseTaint: true } : {}),
+          ...(liveVisualTaint ? { visualTaint: true } : {}),
+          ...(liveMcpTaint ? { mcpTaint: true } : {}),
           home: daemon.getEnvironment()?.home ?? homedir(),
           ...(workspaceDir ? { workspace: workspaceDir } : {}),
         };

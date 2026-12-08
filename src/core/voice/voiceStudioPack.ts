@@ -1,11 +1,13 @@
 import { createHash, sign } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { mkdir, readdir } from "node:fs/promises";
-import { extname, join, relative, resolve } from "node:path";
+import { lstat, mkdir, readdir } from "node:fs/promises";
+import { dirname, extname, join, relative, resolve } from "node:path";
 import { z } from "zod";
 import { writeFileDurably } from "../durableFile.ts";
 import { openNoFollow } from "../noFollowOpen.ts";
 import { scrubAudioBuffer } from "../omniAudioInput.ts";
+import { dataDir as defaultDataDir } from "../paths.ts";
+import { isInsideDataDir } from "../transientDirs.ts";
 import {
   analyzeVoiceReferenceClip,
   DEFAULT_REFERENCE_TRAILING_SILENCE_SEC,
@@ -95,6 +97,8 @@ export interface BuildVoiceStudioAnpackOptions {
   privateKeyPem?: string;
   /** When true, zeroes `referenceSamples` after encoding `voice-ref.wav` (default `true`). */
   scrubReferenceAfterBuild?: boolean;
+  /** Optional sealed `dataDir` path; writing a plaintext `.anpack` inside `dataDir` is strictly refused. */
+  dataDir?: string;
 }
 
 export interface BuildVoiceStudioAnpackResult {
@@ -181,6 +185,50 @@ export function assertValidSpeakerConsent(raw: unknown): SpeakerConsentAttestati
   return parsed.data;
 }
 
+const DARWIN_SYSTEM_ROOT_SYMLINKS: ReadonlySet<string> = new Set(["/var", "/tmp", "/etc"]);
+
+/**
+ * Verifies that `rawPackDir` is a safe local folder strictly OUTSIDE Astra's sealed `dataDir`
+ * and does not traverse any symlink ancestor (`zeroPlaintextDataDir` / BLOCKER-7).
+ */
+export async function assertSafeVoiceStudioPackDir(
+  rawPackDir: string,
+  sealedDataDir?: string,
+): Promise<string> {
+  const trimmed = rawPackDir.trim();
+  if (!trimmed) {
+    throw new Error("Voice Studio .anpack folder path is required.");
+  }
+  const resolvedPackDir = resolve(trimmed);
+  const effectiveDataDir = resolve(sealedDataDir?.trim() || defaultDataDir());
+
+  if (await isInsideDataDir(resolvedPackDir, effectiveDataDir)) {
+    throw new Error(
+      "Refused to write a plain Voice Studio .anpack inside Astra's sealed data folder. Choose a folder outside dataDir.",
+    );
+  }
+
+  // Reject any symlink at target or any existing ancestor directory (preventing symlink escapes into dataDir).
+  let cur = resolvedPackDir;
+  for (;;) {
+    const info = await lstat(cur).catch(() => null);
+    if (info?.isSymbolicLink()) {
+      const isDarwinSystemRoot =
+        process.platform === "darwin" && DARWIN_SYSTEM_ROOT_SYMLINKS.has(cur);
+      if (!isDarwinSystemRoot) {
+        throw new Error(
+          "Refused symlink target or symlink ancestor directory when writing Voice Studio .anpack.",
+        );
+      }
+    }
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+
+  return resolvedPackDir;
+}
+
 /**
  * Builds a strictly data-only, consent-gated `.anpack` Voice Studio directory using durable
  * atomic writes (`writeFileDurably`), optional quality-gated
@@ -189,6 +237,7 @@ export function assertValidSpeakerConsent(raw: unknown): SpeakerConsentAttestati
 export async function buildVoiceStudioAnpack(
   options: BuildVoiceStudioAnpackOptions,
 ): Promise<BuildVoiceStudioAnpackResult> {
+  const packDir = await assertSafeVoiceStudioPackDir(options.packDir, options.dataDir);
   const consent = assertValidSpeakerConsent(options.consent);
 
   const id = options.id.trim();
@@ -263,7 +312,6 @@ export async function buildVoiceStudioAnpack(
     entryFile: VOICE_STUDIO_PROFILE_FILE,
   };
 
-  const packDir = resolve(options.packDir);
   await mkdir(packDir, { recursive: true, mode: 0o700 });
 
   const fileMap: Array<{ rel: string; bytes: Buffer }> = [

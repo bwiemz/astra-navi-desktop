@@ -116,6 +116,7 @@ import {
   DEFAULT_LIVE_SUBTITLES_OFF_DETAIL,
   DEFAULT_LIVE_SUBTITLES_STATUS,
 } from "../shared/liveSubtitles.ts";
+import type { AcousticClassifierStatusView } from "../shared/phase3SettingsIpc.ts";
 import { DEFAULT_PERCH_OFF_DETAIL } from "../shared/windowPerching.ts";
 import { setStartAtLogin } from "./loginStart.ts";
 import { buildMcpServerViews } from "./mcpIpc.ts";
@@ -330,6 +331,8 @@ export interface SettingsIpcDeps {
   guidedCoach?(): GuidedCoach | null;
   attentionArbiter?(): AttentionArbiter | null;
   isFullscreenGameActive?(): boolean;
+  acousticClassifierStatus?(): Promise<AcousticClassifierStatusView> | AcousticClassifierStatusView;
+  setAcousticClassifierEnabled?(enabled: boolean): Promise<AcousticClassifierStatusView>;
   latestTtfaMs?(): number | null;
   latestAecErleDb?(): number | null;
   approveMissionRecovery?(
@@ -2268,6 +2271,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       selectMicDevice: deps.selectMicDevice,
       callHushingState: deps.callHushingState,
       expressiveTtsStatus: deps.expressiveTtsStatus,
+      dataDir: deps.dataDir,
     });
 
     registerCompanionSoulIpc({
@@ -2347,6 +2351,8 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       contextPulse: deps.contextPulse,
       guidedCoach: deps.guidedCoach,
       isFullscreenGameActive: deps.isFullscreenGameActive,
+      acousticClassifierStatus: deps.acousticClassifierStatus,
+      setAcousticClassifierEnabled: deps.setAcousticClassifierEnabled,
     });
 
     registerSecurityGrantsIpc({

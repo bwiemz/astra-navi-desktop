@@ -27,6 +27,7 @@ import {
   type StationAlert,
   type StationDeps,
   type StationEvent,
+  type StationSayOptions,
 } from "./station.ts";
 import {
   isHelperModelNotDownloaded,
@@ -81,8 +82,8 @@ export interface ReachDeps {
    * text was read off a picture of it.
    */
   onNotice(text: string, seen?: VisualCaptureTarget): void;
-  /** A message typed on another device. False when it could not be taken. */
-  onAwayMessage(text: string, device: PairedDevice): boolean;
+  /** A message typed or spoken on another device. False when it could not be taken. */
+  onAwayMessage(text: string, device: PairedDevice, options?: StationSayOptions): boolean;
   onAwayStop(): void;
   /** A problem the user should hear about, in plain words. */
   onProblem(message: string): void;
@@ -205,6 +206,11 @@ export class Reach {
       ...(deps.mayDownloadHelper ? { mayDownload: deps.mayDownloadHelper } : {}),
       ...(deps.resourceGovernor ? { resourceGovernor: deps.resourceGovernor } : {}),
     });
+  }
+
+  /** Turns a clip into words; a refusal for want of the model is also told to the user. */
+  transcribeAudio(samples: Float32Array): Promise<string> {
+    return this.transcribe(samples);
   }
 
   /** Turns a clip into words; a refusal for want of the model is also told to the user. */
@@ -471,8 +477,8 @@ export class Reach {
       port: this.deps.config.value.devices.stationPort,
       encryptedStore: this.deps.encryptedStore ?? null,
       ...this.deps.stationOptions,
-      onSay: (text, device) => {
-        const taken = this.deps.onAwayMessage(text, device);
+      onSay: (text, device, options) => {
+        const taken = this.deps.onAwayMessage(text, device, options);
         if (taken) this.awaySaid.push(text);
         return taken;
       },

@@ -102,6 +102,8 @@ import {
 import { McpHub, type McpPendingDriftReview, type McpServerConfig } from "../core/mcpClient.ts";
 import { freezeDataDir, ProfileQuiesceError } from "../core/dataDirFreeze.ts";
 import { McpLockfileStore, mcpLockfilePath } from "../core/mcpLockfile.ts";
+import type { AcousticClassification } from "../core/acousticEvents.ts";
+import type { AcousticClassifierStatusView } from "../shared/phase3SettingsIpc.ts";
 import type {
   PluginConnectionActionResult,
   PluginConnectionRef,
@@ -654,7 +656,15 @@ export class AstraDaemon {
   private ecosystemHandle: EcosystemSubsystemHandle | null = null;
   private agentQueue: AgentQueueManager | null = null;
   private workspaceManager: IsolatedWorkspaceManager | null = null;
-  private acousticEventLoop: { setHandsOff(active: boolean): void } | null = null;
+  private acousticEventLoop: {
+    start?(): void;
+    stop?(): void;
+    dispose?(): Promise<void> | void;
+    setHandsOff(active: boolean): void;
+    setScreenLocked?(locked: boolean): void;
+    isRunning?(): boolean;
+  } | null = null;
+  private lastAcousticEvent: AcousticClassification | null = null;
   private vmcBridge: { setHandsOff(active: boolean): Promise<unknown> | unknown } | null = null;
   private workflowRecorder: WorkflowRecorder | null = null;
   private workflowRunner: WorkflowRunner | null = null;
@@ -1524,14 +1534,73 @@ export class AstraDaemon {
   getWorkspaceManager(): IsolatedWorkspaceManager | null {
     return this.workspaceManager;
   }
-  setAcousticEventLoop(loop: { setHandsOff(active: boolean): void } | null): void {
+  setAcousticEventLoop(
+    loop: {
+      start?(): void;
+      stop?(): void;
+      dispose?(): Promise<void> | void;
+      setHandsOff(active: boolean): void;
+      setScreenLocked?(locked: boolean): void;
+      isRunning?(): boolean;
+    } | null,
+  ): void {
     this.acousticEventLoop = loop;
     if (loop && this.config.value.handsOff) {
       loop.setHandsOff(true);
     }
   }
-  getAcousticEventLoop(): { setHandsOff(active: boolean): void } | null {
+  getAcousticEventLoop(): {
+    start?(): void;
+    stop?(): void;
+    dispose?(): Promise<void> | void;
+    setHandsOff(active: boolean): void;
+    setScreenLocked?(locked: boolean): void;
+    isRunning?(): boolean;
+  } | null {
     return this.acousticEventLoop;
+  }
+  getAcousticClassifierStatus(): AcousticClassifierStatusView {
+    return {
+      enabled: this.config.value.hearing.acousticEvents === true,
+      narrowedOnly: true,
+      lastEvent: this.lastAcousticEvent,
+    };
+  }
+  async setAcousticClassifierEnabled(enabled: boolean): Promise<AcousticClassifierStatusView> {
+    if (enabled && this.config.value.handsOff) {
+      throw new Error("Refused enabling AcousticEventClassifier while Hands-Off is active.");
+    }
+    if (this.config.value.hearing.acousticEvents !== enabled) {
+      await this.config.update({
+        hearing: {
+          ...this.config.value.hearing,
+          acousticEvents: enabled,
+        },
+      });
+    }
+    if (!enabled) {
+      this.acousticEventLoop?.stop?.();
+      await Promise.resolve(this.acousticEventLoop?.dispose?.()).catch(() => undefined);
+      this.acousticEventLoop = null;
+      return this.getAcousticClassifierStatus();
+    }
+    if (!this.acousticEventLoop) {
+      const { LiveAcousticEventLoop } = await import("../core/voice/acousticEventClassifier.ts");
+      const loop = new LiveAcousticEventLoop({
+        narrowedOnly: true,
+        ...(this.attentionArbiter ? { attentionArbiter: this.attentionArbiter } : {}),
+        ...(this.resourceGovernor ? { resourceGovernor: this.resourceGovernor } : {}),
+        isHandsOff: () => this.config.value.handsOff === true,
+        readAudioWindow: () => null,
+        onAlert: ({ classification }) => {
+          this.lastAcousticEvent = classification;
+        },
+      });
+      this.acousticEventLoop = loop;
+    }
+    this.acousticEventLoop.setHandsOff(this.config.value.handsOff === true);
+    this.acousticEventLoop.start?.();
+    return this.getAcousticClassifierStatus();
   }
   setVmcBridge(bridge: { setHandsOff(active: boolean): Promise<unknown> | unknown } | null): void {
     this.vmcBridge = bridge;
@@ -1595,6 +1664,12 @@ export class AstraDaemon {
     this.acousticEventLoop?.setHandsOff(off);
     this.reach?.station?.setHandsOff(off);
     this.ipcServer?.getBinaryAudioPlane()?.setHandsOff(off);
+    if (off) {
+      await this.cloudCascade
+        .getManagedLlamaServer()
+        ?.onPrivacyBoundary("hands-off")
+        .catch(() => undefined);
+    }
     await Promise.resolve(this.vmcBridge?.setHandsOff(off)).catch(() => undefined);
     await this.config.update({ handsOff: off });
     await this.tacticalOfficer?.syncGates().catch(() => undefined);
@@ -3159,9 +3234,12 @@ export class AstraDaemon {
           ...(seen ? { seenOnScreen: [seen] } : {}),
           text,
         }),
-      onAwayMessage: (text, device) =>
-        takeAwayMessage(this.brain, text, () =>
-          this.uiBridge.onVoiceSpeak?.(text, device.name),
+      onAwayMessage: (text, device, options) =>
+        takeAwayMessage(
+          this.brain,
+          text,
+          () => this.uiBridge.onVoiceSpeak?.(text, device.name),
+          options,
         ),
       onAwayStop: () => {
         this.uiBridge.onAwayStop?.();
@@ -3636,6 +3714,36 @@ export class AstraDaemon {
             ...(this.mcpSemanticBridge ? { mcpBridge: this.mcpSemanticBridge } : {}),
           }
         : undefined,
+      directHands: {
+        ide: {
+          ...(this.ideBridgeServer ? { ideBridge: this.ideBridgeServer } : {}),
+          ...(this.semanticBridgeStack.editorLsp
+            ? { editorLsp: this.semanticBridgeStack.editorLsp }
+            : {}),
+          workspace: this.environment.workspace,
+          exclusionPolicy,
+        },
+        browser: {
+          ...(this.semanticBridgeStack.browserDom
+            ? { browserDom: this.semanticBridgeStack.browserDom }
+            : {}),
+          hands: this.reach.hands,
+          adapter: this.platformAdapter ?? undefined,
+          antiCheatGuard: this.antiCheatGuard ?? undefined,
+          exclusionPolicy,
+          ownApps: [this.appName],
+          scriptDir: join(scratch, "scripts"),
+        },
+        lecture: {
+          transientDirs: this.transient,
+          baseDir: this.environment.workspace,
+          dataDir: this.dataPath,
+          transcribe: ({ pcm16kMono }) => {
+            if (!this.reach) throw new Error("Local audio transcriber is not initialized.");
+            return this.reach.transcribeAudio(pcm16kMono);
+          },
+        },
+      },
       phone: hasPhoneLink,
       cameraTransport: createStationCameraTransport({
         getStation: () => this.reach?.station ?? null,
@@ -4924,6 +5032,11 @@ export class AstraDaemon {
         this.uiBridge.onPresenceChanged?.();
         return { ok: true, handsOff: off };
       },
+      "acoustic.status": () => this.getAcousticClassifierStatus(),
+      "acoustic.setEnabled": async (params) => {
+        const enabled = params["enabled"] === true;
+        return this.setAcousticClassifierEnabled(enabled);
+      },
       shutdown: () => {
         setTimeout(() => {
           void this.stop();
@@ -5129,6 +5242,9 @@ export class AstraDaemon {
       this.openLoops = null;
       this.contextPulse?.dispose();
       this.contextPulse = null;
+      this.acousticEventLoop?.stop?.();
+      await Promise.resolve(this.acousticEventLoop?.dispose?.()).catch(() => undefined);
+      this.acousticEventLoop = null;
       await this.backgroundBrowserHands?.dispose().catch(() => undefined);
       this.backgroundBrowserHands = null;
       this.semanticBridgeStack?.dispose();

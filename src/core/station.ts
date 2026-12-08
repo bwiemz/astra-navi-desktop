@@ -387,13 +387,18 @@ export interface RevokeDeviceEverywhereResult {
   readonly hookNotified: boolean;
 }
 
+export interface StationSayOptions {
+  /** True when the remote turn originated from a Station voice/PTT route (`WhisperInject` audio taint). */
+  readonly audioTaint?: boolean;
+}
+
 export interface StationDeps {
   /** A private folder for the certificate, its key and the list of paired devices. */
   dir: string;
   port: number;
-  /** A message typed on another device. */
+  /** A message typed or spoken on another device. */
   /** Returning false means the message was not taken (she is too busy); the device is told so. */
-  onSay(text: string, device: PairedDevice): boolean;
+  onSay(text: string, device: PairedDevice, options?: StationSayOptions): boolean;
   onStop(device: PairedDevice): void;
   /** The last few exchanges, shown when a device connects. */
   recent?(): { said: string; reply: string; at: string }[];
@@ -485,6 +490,7 @@ export interface StationDeps {
   onPtt?(input: {
     transcript: string;
     device: PairedDevice;
+    audioTaint?: boolean;
   }): Promise<{ reply: string; mood?: Mood }> | { reply: string; mood?: Mood };
   /**
    * Optional zero-LLM fast voice command hook invoked on owner PTT requests BEFORE LLM dispatch.
@@ -3583,7 +3589,7 @@ export class Station {
     }
     if (this.deps.onPtt) {
       this.broadcast({ type: "said", text: transcript, from: device.name });
-      const res = await this.deps.onPtt({ transcript, device: view });
+      const res = await this.deps.onPtt({ transcript, device: view, audioTaint: true });
       const reply = withoutSecrets(redactDataImageUris(res.reply)).slice(0, MAX_REPLY_KEPT_CHARS);
       const moodSnap = res.mood ? this.setMood(res.mood) : this.moodStateChannel.snapshot();
       this.broadcast({ type: "reply-start" });
@@ -3621,7 +3627,7 @@ export class Station {
           })
         : null;
 
-    if (!this.deps.onSay(transcript, view)) {
+    if (!this.deps.onSay(transcript, view, { audioTaint: true })) {
       if (waiterPromise) {
         const last = this.pttWaiters.pop();
         if (last) clearTimeout(last.timer);
@@ -5293,7 +5299,11 @@ export class Station {
     }
     if (this.deps.onPtt) {
       this.broadcast({ type: "said", text: transcript, from: turn.device.name });
-      const res = await this.deps.onPtt({ transcript, device: turn.device });
+      const res = await this.deps.onPtt({
+        transcript,
+        device: turn.device,
+        audioTaint: turn.auth.audioTaint,
+      });
       const reply = withoutSecrets(redactDataImageUris(res.reply)).slice(0, MAX_REPLY_KEPT_CHARS);
       this.broadcast({ type: "reply-start" });
       if (reply) this.broadcast({ type: "text", delta: reply });
@@ -5305,7 +5315,7 @@ export class Station {
         ...(audioChunks ? { audioChunks, codec: turn.codec } : {}),
       };
     }
-    if (this.deps.onSay(transcript, turn.device)) {
+    if (this.deps.onSay(transcript, turn.device, { audioTaint: turn.auth.audioTaint })) {
       this.broadcast({ type: "said", text: transcript, from: turn.device.name });
     }
     return { transcript };
@@ -5582,7 +5592,7 @@ export class Station {
       throw new Refusal(422, "I could not make out any words in that voice note.");
     }
     const text = transcribed.slice(0, MAX_SAY_CHARS);
-    if (!this.deps.onSay(text, publicView(device))) {
+    if (!this.deps.onSay(text, publicView(device), { audioTaint: true })) {
       throw new Refusal(429, "She already has a few messages waiting. Give her a moment.");
     }
     this.broadcast({ type: "said", text, from: device.name });

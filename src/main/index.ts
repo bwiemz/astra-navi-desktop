@@ -1548,6 +1548,12 @@ const voice = createVoiceController({
   isOffline: () => daemon?.getOfflineCoordinator()?.getState().online === false,
   companionState: () => daemon?.getCompanionState()?.snapshot() ?? null,
   isScreenLocked: () => screenLocked,
+  voiceCommandHandlers: {
+    setHandsOff: (enabled) => {
+      if (screenLocked && !enabled) return;
+      return setHandsOff(enabled);
+    },
+  },
   sendToWindow: (channel, ...args) => {
     if (channel === "voice:event" && args[0] && typeof args[0] === "object") {
       const ev = args[0] as { type?: string; state?: string };
@@ -2077,6 +2083,34 @@ const settings = createSettingsController({
   guidedCoach: () => daemon?.getGuidedCoach() ?? null,
   attentionArbiter: () => daemon?.getAttentionArbiter() ?? null,
   isFullscreenGameActive: () => fullscreenGameActive,
+  acousticClassifierStatus: () => {
+    if (daemon) return daemon.getAcousticClassifierStatus();
+    if (attachedMode && attachedClient) {
+      return attachedClient.call("acoustic.status", {});
+    }
+    return {
+      enabled: config.value.hearing.acousticEvents === true,
+      narrowedOnly: true,
+      lastEvent: null,
+    };
+  },
+  setAcousticClassifierEnabled: async (enabled) => {
+    if (daemon) return daemon.setAcousticClassifierEnabled(enabled);
+    if (attachedMode && attachedClient) {
+      return attachedClient.call("acoustic.setEnabled", { enabled });
+    }
+    await config.update({
+      hearing: {
+        ...config.value.hearing,
+        acousticEvents: enabled,
+      },
+    });
+    return {
+      enabled: config.value.hearing.acousticEvents === true,
+      narrowedOnly: true,
+      lastEvent: null,
+    };
+  },
   latestTtfaMs: () => {
     const samples = daemon?.getFastVoiceTelemetry() ?? [];
     const last = samples.at(-1);
@@ -2396,10 +2430,15 @@ function ensureCoachOverlay(): GuidedCoachOverlayWindow {
 }
 
 async function setHandsOff(off: boolean): Promise<void> {
-  // Synchronous <1ms grant kill-switch before any async IPC/config I/O (`SA-5b`).
+  // Synchronous <1ms grant + live Station/BinaryAudioPlane kill-switch BEFORE any async IPC/fsync (`SA-5b`).
   grantKillSwitch.onHandsOff(off);
+  daemon?.getReach()?.station?.setHandsOff(off);
+  daemon?.getIpcServer()?.getBinaryAudioPlane()?.setHandsOff(off);
   daemon?.getAcousticEventLoop()?.setHandsOff(off);
   void coachOverlayWindow?.setHandsOff(off);
+  if (off) {
+    await daemon?.getManagedLlamaServer()?.onPrivacyBoundary("hands-off").catch(() => undefined);
+  }
   await vmcBridge?.setHandsOff(off).catch(() => undefined);
   if (attachedMode && attachedClient) {
     await attachedClient.setHandsOff(off);
@@ -2412,8 +2451,6 @@ async function setHandsOff(off: boolean): Promise<void> {
     return;
   }
   await config.update({ handsOff: off });
-  daemon?.getReach()?.station?.setHandsOff(off);
-  daemon?.getIpcServer()?.getBinaryAudioPlane()?.setHandsOff(off);
   if (off) {
     daemon?.getSpatialBinder()?.clearCursorPosition();
   }
@@ -3101,6 +3138,8 @@ async function main(): Promise<void> {
     const wasLocked = screenLocked;
     screenLocked = true;
     grantKillSwitch.onVaultLock(true);
+    daemon?.getAcousticEventLoop()?.setScreenLocked?.(true);
+    void daemon?.getManagedLlamaServer()?.onPrivacyBoundary("screen-lock").catch(() => undefined);
     const osBus = daemon?.getOsEventBus() ?? null;
     osBus?.setScreenLocked(true);
     daemon?.getSpatialBinder()?.clearCursorPosition();

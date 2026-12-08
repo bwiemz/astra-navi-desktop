@@ -9,12 +9,22 @@ import type { Brain } from "./brain.ts";
  * answers, and one shown after the reply had started would be matched to the next reply
  * instead. A message she will not take (too many are already waiting) is never shown.
  */
+export interface AwayMessageOptions {
+  /** True when the remote turn originated from voice/audio input (latches WhisperInject `audioTaint`). */
+  readonly audioTaint?: boolean;
+}
+
 export function takeAwayMessage(
   brain: Pick<Brain, "wouldTake" | "send"> | null | undefined,
   text: string,
   show: () => void,
+  options: AwayMessageOptions = {},
 ): boolean {
-  if (!brain?.wouldTake(text, { away: true })) return false;
+  const sendOptions = {
+    away: true,
+    ...(options.audioTaint === true ? { audioTaint: true } : {}),
+  };
+  if (!brain?.wouldTake(text, sendOptions)) return false;
   show();
-  return brain.send(text, { away: true });
+  return brain.send(text, sendOptions);
 }

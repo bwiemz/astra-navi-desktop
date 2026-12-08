@@ -1,6 +1,7 @@
 import { ipcMain } from "electron";
 import type { Config, ConfigStore } from "../../core/config.ts";
 import type { MissionBoard } from "../../core/missionPlan.ts";
+import { dataDir as defaultDataDir } from "../../core/paths.ts";
 import { buildPairingUri, encodeQrMatrix, type QrMatrix } from "../../core/qrCode.ts";
 import type { Reach } from "../../core/reach.ts";
 import { whyNotThese, type StationAccount } from "../../core/stationAccount.ts";
@@ -13,11 +14,6 @@ import {
   normalizeSha256Pin,
   validateExpressiveGpuTtsEndpoint,
 } from "../../core/voice/expressiveGpuTts.ts";
-import {
-  assertValidSpeakerConsent,
-  buildVoiceStudioAnpack,
-  validateVoiceStudioAnpack,
-} from "../../core/voice/voiceStudioPack.ts";
 import {
   NATIVE_VOICE_IPC_CHANNELS,
   type CallHushingState,
@@ -182,6 +178,8 @@ export interface VoiceHardwareIpcDeps {
   buildVoiceStudioPack?: (req: VoiceStudioPackBuildRequest) => Promise<VoiceStudioPackResultView>;
   /** Optional VO-7 Voice Studio `.anpack` validator override. */
   validateVoiceStudioPack?: (packDir: string) => Promise<VoiceStudioPackResultView>;
+  /** Optional sealed `dataDir` provider (refuses writing plaintext `.anpack` inside sealed `dataDir`). */
+  dataDir?: () => string;
 }
 
 export function registerVoiceHardwareIpc(deps: VoiceHardwareIpcDeps): void {
@@ -415,6 +413,7 @@ export function registerVoiceHardwareIpc(deps: VoiceHardwareIpcDeps): void {
         };
       }
       if (deps.validateVoiceStudioPack) return deps.validateVoiceStudioPack(packDir);
+      const { validateVoiceStudioAnpack } = await import("../../core/voice/voiceStudioPack.ts");
       const res = await validateVoiceStudioAnpack(packDir);
       return {
         ok: res.ok,
@@ -462,9 +461,16 @@ export function registerVoiceHardwareIpc(deps: VoiceHardwareIpcDeps): void {
         };
       }
       try {
+        const {
+          assertSafeVoiceStudioPackDir,
+          assertValidSpeakerConsent,
+          buildVoiceStudioAnpack,
+        } = await import("../../core/voice/voiceStudioPack.ts");
+        const sealedDataDir = deps.dataDir?.() ?? defaultDataDir();
+        const safePackDir = await assertSafeVoiceStudioPackDir(packDir, sealedDataDir);
         const consent = assertValidSpeakerConsent(rec["consent"]);
         const req: VoiceStudioPackBuildRequest = {
-          packDir,
+          packDir: safePackDir,
           id,
           name,
           author,
@@ -493,6 +499,7 @@ export function registerVoiceHardwareIpc(deps: VoiceHardwareIpcDeps): void {
           defaultSpeed: req.defaultSpeed,
           voiceDesignPrompt: req.voiceDesignPrompt,
           consent,
+          dataDir: sealedDataDir,
         });
         return {
           ok: true,

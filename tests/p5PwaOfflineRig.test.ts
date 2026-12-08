@@ -38,6 +38,7 @@ import {
   type Sample2dRigLegacyViseme,
   type Sample2dRigMood,
 } from "../src/shared/sample2dRig.ts";
+import { validateRig2dManifest } from "../src/shared/rig2dSchema.ts";
 import {
   TAILSCALE_MESH_WIZARD_ROOT_ID,
   type PrivateMeshDiscoveryResult,
@@ -167,17 +168,16 @@ describe("Phase 5 C-6: Shared MIT 2D sample-2d-rig schema & frame resolver", () 
     const manifest = normalizeSample2dRigManifest(rawJson);
 
     expect(manifest.schemaVersion).toBe(SAMPLE_2D_RIG_SCHEMA_VERSION);
-    expect(manifest.version).toBe(1);
     expect(manifest.rigId).toBe(SAMPLE_2D_RIG_ID);
     expect(manifest.canvas).toEqual({ width: 512, height: 512 });
-    expect(manifest.width).toBe(512);
-    expect(manifest.height).toBe(512);
     expect(manifest.blinkFrames).toEqual({
       open: "layers/eyes_open.svg",
       closed: "layers/eyes_blink.svg",
     });
     expect(manifest.idleBob.amplitudePx).toBeGreaterThan(0);
-    expect(manifest.idleBob.periodMs).toBeGreaterThan(0);
+    expect(manifest.idleBob.periodSec).toBeGreaterThan(0);
+    expect(validateRig2dManifest(manifest, { source: "bundled-internal" }).ok).toBe(true);
+    expect(validateRig2dManifest(manifest, { source: "third-party-anpack" }).ok).toBe(false);
 
     const expectedExpressions: Sample2dRigContractExpression[] = [
       "neutral",
@@ -238,9 +238,9 @@ describe("Phase 5 C-6: Shared MIT 2D sample-2d-rig schema & frame resolver", () 
       }
     }
 
-    // Contract expression aliases map cleanly to allowlisted SVG overlays
-    expect(resolveSample2dRigFrame({ mood: "warm" }).layers[6]?.asset).toBe("layers/expr_happy.svg");
-    expect(resolveSample2dRigFrame({ mood: "focused" }).layers[6]?.asset).toBe("layers/expr_thinking.svg");
+    // Contract expression aliases map 1-to-1 with src/shared/rig2dSchema.ts SVG overlays
+    expect(resolveSample2dRigFrame({ mood: "warm" }).layers[6]?.asset).toBe("layers/expr_excited.svg");
+    expect(resolveSample2dRigFrame({ mood: "focused" }).layers[6]?.asset).toBe("layers/expr_smug.svg");
     expect(resolveSample2dRigFrame({ mood: "sleepy" }).layers[6]?.asset).toBe("layers/expr_sad.svg");
     expect(resolveSample2dRigFrame({ mood: "alert" }).layers[6]?.asset).toBe("layers/expr_worried.svg");
 
@@ -330,6 +330,9 @@ describe("Phase 5 C-6: Live HTTPS Station static PWA shell, allowlisted 2D rig e
     expect(rigJson["mouthVisemes"]).toBeTruthy();
     expect(rigJson["blinkFrames"]).toBeTruthy();
     expect(rigJson["idleBob"]).toBeTruthy();
+    const rigValidation = validateRig2dManifest(rigJson, { source: "bundled-internal" });
+    expect(rigValidation.ok, rigValidation.ok ? "" : rigValidation.errors.join("; ")).toBe(true);
+    expect(validateRig2dManifest(rigJson, { source: "third-party-anpack" }).ok).toBe(false);
 
     // 5. GET /assets/sample-2d-rig/layers/base.svg (and body.svg) with sandboxed SVG CSP
     for (const svgPath of [

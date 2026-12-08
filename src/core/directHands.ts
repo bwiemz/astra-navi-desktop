@@ -15,12 +15,9 @@ import type {
   IdeCursorContext,
   IdeDiagnostic,
 } from "./ideBridge.ts";
-import {
-  LECTURE_AUDIO_TAINT,
-  LectureInputRefusedError,
-  summarizeLocalLecture,
-  type LectureSummarizerOptions,
-  type LectureTaintMetadata,
+import type {
+  LectureSummarizerOptions,
+  LectureTaintMetadata,
 } from "./lectureSummarizer.ts";
 import { forbidden, isBankingOrFinancialOrigin } from "./operateRules.ts";
 import { isNetworkPath } from "./pathIdentity.ts";
@@ -53,6 +50,15 @@ import {
  * guarded via `guarded()` + OWASP MCP10 `ToolSequenceGuard`, secret-scrubbed, and
  * taint-latched (`readOutsideText`, plus `audioTaint` for `summarize_lecture`).
  */
+
+const DIRECT_HAND_LECTURE_AUDIO_TAINT: LectureTaintMetadata = Object.freeze({
+  readOutsideText: true,
+  audioTaint: true,
+  cloudEgressBlocked: true,
+  lanOwnerHandoffBlocked: true,
+  grantBlocked: true,
+  provenanceClass: "audio_outside_tainted",
+});
 
 export const DIRECT_HAND_TOOLS = {
   ideContext: TOOLS.ideContext,
@@ -994,12 +1000,15 @@ export function createDirectHandTools(
           };
           host.noteOutsideText();
           host.noteLocalOnly?.(["audio:summarize_lecture", "direct-hand:summarize_lecture"]);
-          emitAudioTaint(LECTURE_AUDIO_TAINT);
+          emitAudioTaint(DIRECT_HAND_LECTURE_AUDIO_TAINT);
 
           if (!services.lecture) {
             return "That failed: local lecture transcription service is not configured.";
           }
           const policy = host.policy();
+          const { LectureInputRefusedError, summarizeLocalLecture } = await import(
+            "./lectureSummarizer.ts"
+          );
           try {
             const res = await summarizeLocalLecture(
               {

@@ -58,7 +58,11 @@ import {
 import { scrubTextForCloud } from "./hybridPipeline.ts";
 import { withoutSecrets, type Learner, type ToolRecord } from "./learner.ts";
 import type { OmniAudioTransportEnvelope } from "./llamaServerBackend.ts";
-import { buildAudioTaintContext, type AudioTaintContext } from "./omniAudioInput.ts";
+import {
+  buildAudioTaintContext,
+  scrubAudioBuffer,
+  type AudioTaintContext,
+} from "./omniAudioInput.ts";
 import type { EnvironmentFacts } from "./environment.ts";
 import {
   isOwnerRecallCue,
@@ -840,6 +844,7 @@ export class Brain {
   private nonPulseLanHandoffBlocked = false;
   private audioTaint = false;
   private contextPulseTaint = false;
+  private mcpTaint = false;
   private exclusionPolicyHit = false;
   /** Where the local-only data read this session came from (`connector:email`, ...). */
   private readonly sessionLocalOnlySources = new Set<string>();
@@ -1005,19 +1010,52 @@ export class Brain {
     return this.quarantinedReader;
   }
 
+  /** Live server-side grant-issuance context (`SA-5b`): callers can NEVER bypass live handsOff/away/taint latches. */
+  getGrantIssuanceContext(): {
+    away: boolean;
+    handsOff: boolean;
+    readOutsideText: boolean;
+    audioTaint: boolean;
+    contextPulseTaint: boolean;
+    visualTaint: boolean;
+    mcpTaint: boolean;
+  } {
+    return {
+      away: this.turnAway,
+      handsOff: this.deps.config.value.handsOff === true,
+      readOutsideText: this.readOutsideText,
+      audioTaint: this.audioTaint,
+      contextPulseTaint: this.contextPulseTaint,
+      visualTaint:
+        this.visualTaint !== null || this.deps.desktop?.sight?.isVisuallyTainted?.() === true,
+      mcpTaint: this.mcpTaint || this.turnTools.some((rec) => rec.tool.startsWith("mcp:")),
+    };
+  }
+
   grantCapability(
     input: Omit<IssueCapabilityGrantInput, "taskId"> & { taskId?: string },
   ): CapabilityGrant {
     this.capabilityGrants ??= new CapabilityGrantStore({ home: this.deps.environment.home });
     const taskId = input.taskId ?? this.activeTaskId;
-    this.sessionTaskIds.add(taskId);
-    return this.capabilityGrants.issue({
+    const live = this.getGrantIssuanceContext();
+    const grant = this.capabilityGrants.issue({
       home: this.deps.environment.home,
       workspace: this.deps.environment.workspace,
       principal: this.principal,
       ...input,
       taskId,
+      ...(live.away || input.away === true ? { away: true } : {}),
+      ...(live.handsOff || input.handsOff === true ? { handsOff: true } : {}),
+      ...(live.readOutsideText || input.readOutsideText === true ? { readOutsideText: true } : {}),
+      ...(live.audioTaint || input.audioTaint === true ? { audioTaint: true } : {}),
+      ...(live.contextPulseTaint || input.contextPulseTaint === true
+        ? { contextPulseTaint: true }
+        : {}),
+      ...(live.visualTaint || input.visualTaint === true ? { visualTaint: true } : {}),
+      ...(live.mcpTaint || input.mcpTaint === true ? { mcpTaint: true } : {}),
     });
+    this.sessionTaskIds.add(taskId);
+    return grant;
   }
 
   private revokeAllSessionGrants(): void {
@@ -1535,6 +1573,7 @@ export class Brain {
     this.readOutsideText = false;
     this.nonPulseOutsideText = false;
     this.contextPulseTaint = false;
+    this.mcpTaint = false;
     this.visualTaint = null;
 
     return {
@@ -1589,6 +1628,7 @@ export class Brain {
     this.nonPulseLanHandoffBlocked = false;
     this.audioTaint = false;
     this.contextPulseTaint = false;
+    this.mcpTaint = false;
     this.exclusionPolicyHit = false;
     this.sessionLocalOnlySources.clear();
     this.deps.engine.clearSessionLocalOnly?.();
@@ -2068,6 +2108,9 @@ export class Brain {
         latchOmniAudioTaint();
         if (message.omniAudio && deps.config.value.handsOff) {
           message.omniAudio.payload?.scrub();
+          if (message.omniAudio.wavBytes) {
+            scrubAudioBuffer(message.omniAudio.wavBytes);
+          }
           message.omniAudio = undefined;
           this.openReply();
           this.moodStream.push("Hands-off mode is active, so audio input is disabled.");
@@ -3731,6 +3774,9 @@ export class Brain {
       }
       if (message.omniAudio) {
         message.omniAudio.payload?.scrub();
+        if (message.omniAudio.wavBytes) {
+          scrubAudioBuffer(message.omniAudio.wavBytes);
+        }
         message.omniAudio = undefined;
       }
       this.turnDryRun = false;
@@ -4107,14 +4153,17 @@ export class Brain {
     // Never journal turns where an MCP tool actually ran (untrusted MCP tool outputs).
     if (turnCalledMcp) return;
     const turnOfferedMcp = this.offeredNow.some((name) => name.startsWith("mcp:"));
+    const learnerTainted = this.readOutsideText || this.audioTaint;
     learner.record({
       at: new Date().toISOString(),
       said: message.correction ? "(the same request, now carried out)" : message.text,
-      // Withhold the assistant reply whenever MCP schemas were offered (or outside text / false
-      // claim) so background learning still remembers what the USER typed even with `alwaysOffer`
-      // enabled, while untrusted MCP tool descriptions can never seed long-term memory.
-      reply: this.readOutsideText || turnOfferedMcp || falseClaim ? null : this.replyText,
+      // Withhold the assistant reply whenever MCP schemas were offered (or outside/audio taint /
+      // false claim) so background learning never seeds long-term memory from untrusted content.
+      reply: learnerTainted || turnOfferedMcp || falseClaim ? null : this.replyText,
       did: this.turnTools,
+      ...(learnerTainted
+        ? { readOutsideText: true, provenanceClass: "outside_tainted" as const }
+        : {}),
     });
   }
 
@@ -4358,7 +4407,7 @@ export class Brain {
           : {}),
         ...(this.audioTaint ? { audioTaint: true } : {}),
         ...(this.contextPulseTaint ? { contextPulseTaint: true } : {}),
-        ...(this.turnTools.some((rec) => rec.tool.startsWith("mcp:"))
+        ...(this.mcpTaint || this.turnTools.some((rec) => rec.tool.startsWith("mcp:"))
           ? { mcpTaint: true }
           : {}),
         mcpSchemasOffered: this.offeredNow.some((name) => name.startsWith("mcp:")),
@@ -4556,6 +4605,7 @@ export class Brain {
             : {}),
         }),
       finished: (record) => {
+        if (record.tool.startsWith("mcp:")) this.mcpTaint = true;
         if (NEVER_SAVED.has(record.tool)) this.turnReadUnsaved = true;
         // An action that did not work is no action: a reminder whose time could not be
         // understood set nothing, and "timer set!" after it is as empty as with no call.

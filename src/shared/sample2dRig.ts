@@ -138,46 +138,37 @@ export interface Sample2dRigLayerSpec {
   readonly role: Sample2dRigLayerRole;
 }
 
-export interface Sample2dRigExpressionSpec {
-  readonly overlay: Sample2dRigAssetPath;
-  readonly blushOpacity: number;
-}
-
 export interface Sample2dRigBlinkFrames {
   readonly open: Sample2dRigAssetPath;
+  readonly half?: Sample2dRigAssetPath;
   readonly closed: Sample2dRigAssetPath;
 }
 
 export interface Sample2dRigIdleBob {
   readonly amplitudePx: number;
-  readonly periodMs: number;
+  readonly periodSec: number;
+  readonly swayDeg?: number;
 }
 
 /**
- * Unified v1 MIT 2D rig manifest combining the on-disk `assets/models/sample-2d-rig/rig.json`
- * fields (`version`, `width`, `height`, `layers`, `visemeAssets`, `blinkEyeAsset`, `moodOverlays`)
- * with the cross-surface v1 rig contract fields (`schemaVersion`, `rigId`, `canvas`, `expressions`,
- * `mouthVisemes`, `blinkFrames`, `idleBob`).
+ * Canonical v1 MIT 2D rig manifest conforming strictly to `src/shared/rig2dSchema.ts`
+ * (`validateRig2dManifest(manifest, { source: "bundled-internal" })`) across Desktop GPU-Yield,
+ * Station PWA (`GET /assets/sample-2d-rig/rig.json`), and Mobile Pocket Astra.
  */
 export interface Sample2dRigManifest {
   readonly schemaVersion: typeof SAMPLE_2D_RIG_SCHEMA_VERSION;
-  readonly version: 1;
   readonly rigId: string;
   readonly name: string;
-  readonly width: number;
-  readonly height: number;
+  readonly license?: string;
   readonly canvas: {
     readonly width: number;
     readonly height: number;
   };
   readonly layers: readonly Sample2dRigLayerSpec[];
-  readonly expressions: Readonly<Record<Sample2dRigContractExpression, Sample2dRigExpressionSpec>>;
+  readonly expressions: Readonly<Record<Sample2dRigContractExpression, Sample2dRigAssetPath>>;
   readonly mouthVisemes: Readonly<Record<Sample2dRigContractViseme, Sample2dRigAssetPath>>;
   readonly blinkFrames: Sample2dRigBlinkFrames;
   readonly idleBob: Sample2dRigIdleBob;
-  readonly visemeAssets: Readonly<Record<Sample2dRigLegacyViseme, Sample2dRigAssetPath>>;
-  readonly blinkEyeAsset: Sample2dRigAssetPath;
-  readonly moodOverlays: Readonly<Record<Sample2dRigMood, Sample2dRigAssetPath>>;
 }
 
 export const SAMPLE_2D_RIG_MOOD_OVERLAYS: Readonly<Record<Sample2dRigMood, Sample2dRigAssetPath>> = {
@@ -191,17 +182,32 @@ export const SAMPLE_2D_RIG_MOOD_OVERLAYS: Readonly<Record<Sample2dRigMood, Sampl
   sad: "layers/expr_sad.svg",
 };
 
+/** Canonical expression-to-asset paths aligned 1-to-1 with `src/shared/rig2dSchema.ts`. */
 export const SAMPLE_2D_RIG_EXPRESSIONS: Readonly<
-  Record<Sample2dRigContractExpression, Sample2dRigExpressionSpec>
+  Record<Sample2dRigContractExpression, Sample2dRigAssetPath>
 > = {
-  neutral: { overlay: "layers/expr_neutral.svg", blushOpacity: 0.65 },
-  happy: { overlay: "layers/expr_happy.svg", blushOpacity: 0.85 },
-  warm: { overlay: "layers/expr_happy.svg", blushOpacity: 0.9 },
-  focused: { overlay: "layers/expr_thinking.svg", blushOpacity: 0.45 },
-  thinking: { overlay: "layers/expr_thinking.svg", blushOpacity: 0.45 },
-  surprised: { overlay: "layers/expr_surprised.svg", blushOpacity: 0.75 },
-  sleepy: { overlay: "layers/expr_sad.svg", blushOpacity: 0.4 },
-  alert: { overlay: "layers/expr_worried.svg", blushOpacity: 0.5 },
+  neutral: "layers/expr_neutral.svg",
+  happy: "layers/expr_happy.svg",
+  warm: "layers/expr_excited.svg",
+  focused: "layers/expr_smug.svg",
+  thinking: "layers/expr_thinking.svg",
+  surprised: "layers/expr_surprised.svg",
+  sleepy: "layers/expr_sad.svg",
+  alert: "layers/expr_worried.svg",
+};
+
+/** Per-expression blush layer opacity used internally by the 2D compositor (not emitted into `rig.json`). */
+export const SAMPLE_2D_RIG_EXPRESSION_BLUSH_OPACITY: Readonly<
+  Record<Sample2dRigContractExpression, number>
+> = {
+  neutral: 0.65,
+  happy: 0.85,
+  warm: 0.9,
+  focused: 0.45,
+  thinking: 0.45,
+  surprised: 0.75,
+  sleepy: 0.4,
+  alert: 0.5,
 };
 
 export const SAMPLE_2D_RIG_MOUTH_VISEMES: Readonly<
@@ -295,11 +301,9 @@ export const SAMPLE_2D_RIG_DEFAULT_LAYERS: readonly Sample2dRigLayerSpec[] = [
 /** Canonical default manifest for the bundled MIT `sample-2d-rig`. */
 export const SAMPLE_2D_RIG_MANIFEST: Sample2dRigManifest = {
   schemaVersion: SAMPLE_2D_RIG_SCHEMA_VERSION,
-  version: 1,
   rigId: SAMPLE_2D_RIG_ID,
   name: "Nova Sprite (MIT Sample 2D Rig)",
-  width: 512,
-  height: 512,
+  license: "MIT",
   canvas: { width: 512, height: 512 },
   layers: SAMPLE_2D_RIG_DEFAULT_LAYERS,
   expressions: SAMPLE_2D_RIG_EXPRESSIONS,
@@ -309,12 +313,10 @@ export const SAMPLE_2D_RIG_MANIFEST: Sample2dRigManifest = {
     closed: "layers/eyes_blink.svg",
   },
   idleBob: {
-    amplitudePx: 3,
-    periodMs: 2800,
+    amplitudePx: 3.5,
+    periodSec: 3.6,
+    swayDeg: 1.8,
   },
-  visemeAssets: SAMPLE_2D_RIG_VISEME_ASSETS,
-  blinkEyeAsset: "layers/eyes_blink.svg",
-  moodOverlays: SAMPLE_2D_RIG_MOOD_OVERLAYS,
 };
 
 const VALID_LAYER_IDS = new Set<Sample2dRigLayerId>([
@@ -357,10 +359,20 @@ export function normalizeSample2dRigManifest(raw?: unknown): Sample2dRigManifest
       ? (obj["canvas"] as Record<string, unknown>)
       : null;
   const width = Math.round(
-    clampFinite(obj["width"] ?? canvasObj?.["width"], 64, 4096, SAMPLE_2D_RIG_MANIFEST.width),
+    clampFinite(
+      canvasObj?.["width"] ?? obj["width"],
+      64,
+      4096,
+      SAMPLE_2D_RIG_MANIFEST.canvas.width,
+    ),
   );
   const height = Math.round(
-    clampFinite(obj["height"] ?? canvasObj?.["height"], 64, 4096, SAMPLE_2D_RIG_MANIFEST.height),
+    clampFinite(
+      canvasObj?.["height"] ?? obj["height"],
+      64,
+      4096,
+      SAMPLE_2D_RIG_MANIFEST.canvas.height,
+    ),
   );
 
   const rawLayers = Array.isArray(obj["layers"]) ? obj["layers"] : null;
@@ -400,12 +412,16 @@ export function normalizeSample2dRigManifest(raw?: unknown): Sample2dRigManifest
       : SAMPLE_2D_RIG_DEFAULT_LAYERS;
 
   return {
-    ...SAMPLE_2D_RIG_MANIFEST,
+    schemaVersion: SAMPLE_2D_RIG_SCHEMA_VERSION,
+    rigId: SAMPLE_2D_RIG_ID,
     name,
-    width,
-    height,
+    license: SAMPLE_2D_RIG_MANIFEST.license,
     canvas: { width, height },
     layers,
+    expressions: SAMPLE_2D_RIG_EXPRESSIONS,
+    mouthVisemes: SAMPLE_2D_RIG_MOUTH_VISEMES,
+    blinkFrames: SAMPLE_2D_RIG_MANIFEST.blinkFrames,
+    idleBob: SAMPLE_2D_RIG_MANIFEST.idleBob,
   };
 }
 
@@ -414,18 +430,18 @@ export function normalizeSample2dRigMood(raw?: string | null): Sample2dRigMood {
   const key = typeof raw === "string" ? raw.trim().toLowerCase() : "";
   switch (key) {
     case "happy":
-    case "warm":
       return "happy";
-    case "thinking":
+    case "excited":
+    case "warm":
+      return "excited";
+    case "smug":
     case "focused":
+      return "smug";
+    case "thinking":
       return "thinking";
     case "worried":
     case "alert":
       return "worried";
-    case "excited":
-      return "excited";
-    case "smug":
-      return "smug";
     case "surprised":
       return "surprised";
     case "sad":
@@ -443,12 +459,12 @@ export function normalizeSample2dRigExpression(raw?: string | null): Sample2dRig
   const key = typeof raw === "string" ? raw.trim().toLowerCase() : "";
   switch (key) {
     case "happy":
-    case "excited":
       return "happy";
     case "warm":
-    case "smug":
+    case "excited":
       return "warm";
     case "focused":
+    case "smug":
       return "focused";
     case "thinking":
       return "thinking";
@@ -553,9 +569,11 @@ export function resolveSample2dRigFrame(
   }
 
   const speaking = input.speaking !== undefined ? Boolean(input.speaking) : visemePair.legacy !== "closed";
-  const exprSpec = manifest.expressions[expression];
-  const moodOverlayAsset = manifest.moodOverlays[mood] ?? exprSpec.overlay;
-  const mouthAsset = manifest.mouthVisemes[visemePair.contract] ?? manifest.visemeAssets[visemePair.legacy];
+  const exprAsset = manifest.expressions[expression] ?? SAMPLE_2D_RIG_EXPRESSIONS[expression];
+  const blushOpacity = SAMPLE_2D_RIG_EXPRESSION_BLUSH_OPACITY[expression] ?? 0.65;
+  const moodOverlayAsset = exprAsset ?? SAMPLE_2D_RIG_MOOD_OVERLAYS[mood];
+  const mouthAsset =
+    manifest.mouthVisemes[visemePair.contract] ?? SAMPLE_2D_RIG_VISEME_ASSETS[visemePair.legacy];
   const eyesAsset = blink ? manifest.blinkFrames.closed : manifest.blinkFrames.open;
 
   const sorted = [...manifest.layers].sort((a, b) => a.zIndex - b.zIndex);
@@ -568,8 +586,8 @@ export function resolveSample2dRigFrame(
       asset = mouthAsset;
     } else if (layer.id === "mood-overlay") {
       asset = moodOverlayAsset;
-    } else if (layer.id === "blush" && exprSpec) {
-      opacity = exprSpec.blushOpacity;
+    } else if (layer.id === "blush") {
+      opacity = blushOpacity;
     }
     return {
       id: layer.id,

@@ -157,9 +157,15 @@ export function registerDreamingIpc(deps: DreamingIpcDeps): void {
         if (!res.ok || !res.entry) {
           return { ok: false, error: res.error ?? "Could not forget Dreaming Journal entry." };
         }
+        const sanitizedEntry = memory
+          ? toJournalView(res.entry, memory)
+          : {
+              ...res.entry,
+              liveMemoryText: res.entry.liveMemoryText ?? null,
+            };
         return {
           ok: true,
-          entry: res.entry,
+          entry: sanitizedEntry,
           tombstoned: res.tombstoned === true,
           view: settingsView(),
         };
@@ -213,9 +219,15 @@ export function registerDreamingIpc(deps: DreamingIpcDeps): void {
         if (!res.ok || !res.entry) {
           return { ok: false, error: res.error ?? "Could not restore Dreaming Journal entry." };
         }
+        const sanitizedEntry = memory
+          ? toJournalView(res.entry, memory)
+          : {
+              ...res.entry,
+              liveMemoryText: res.entry.liveMemoryText ?? null,
+            };
         return {
           ok: true,
-          entry: res.entry,
+          entry: sanitizedEntry,
           view: settingsView(),
         };
       }

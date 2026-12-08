@@ -120,7 +120,7 @@ export function mountVoiceStudioPanel(
     "Package data-only voice profiles (zero .svg, zero executable code) with mandatory speaker consent attestation.",
   );
 
-  const fields = makeEl("div", "cc-phase1-toggles");
+  const fields = makeEl("div", "cc-phase1-toggles voice-studio-fields");
 
   const makeTextField = (
     id: string,
@@ -128,8 +128,8 @@ export function mountVoiceStudioPanel(
     placeholder: string,
     initialValue = "",
   ): HTMLInputElement => {
-    const label = makeEl("label", "cc-phase1-toggle");
-    const span = makeEl("span", undefined, labelText);
+    const label = makeEl("label", "cc-phase1-toggle voice-studio-field");
+    const span = makeEl("span", "voice-studio-label", labelText);
     const input = makeEl("input");
     input.type = "text";
     input.id = id;
@@ -168,8 +168,8 @@ export function mountVoiceStudioPanel(
     "MIT",
   );
 
-  const engineLabel = makeEl("label", "cc-phase1-toggle");
-  const engineSpan = makeEl("span", undefined, "Target TTS preset: ");
+  const engineLabel = makeEl("label", "cc-phase1-toggle voice-studio-field");
+  const engineSpan = makeEl("span", "voice-studio-label", "Target TTS preset:");
   const engineSelect = makeEl("select");
   engineSelect.id = "voice-studio-target-engine";
   const engines: readonly { value: VoiceStudioTargetEngine; label: string }[] = [
@@ -186,8 +186,8 @@ export function mountVoiceStudioPanel(
   engineLabel.append(engineSpan, engineSelect);
   fields.append(engineLabel);
 
-  const roleLabel = makeEl("label", "cc-phase1-toggle");
-  const roleSpan = makeEl("span", undefined, "Speaker role: ");
+  const roleLabel = makeEl("label", "cc-phase1-toggle voice-studio-field");
+  const roleSpan = makeEl("span", "voice-studio-label", "Speaker role:");
   const roleSelect = makeEl("select");
   roleSelect.id = "voice-studio-speaker-role";
   const roles: readonly { value: VoiceStudioSpeakerRole; label: string }[] = [
@@ -205,18 +205,18 @@ export function mountVoiceStudioPanel(
 
   const speakerNameInput = makeTextField(
     "voice-studio-speaker-name",
-    "Speaker identity: ",
+    "Speaker identity:",
     "Speaker name or synthetic persona",
   );
   const attestedByInput = makeTextField(
     "voice-studio-attested-by",
-    "Attested by: ",
+    "Attested by:",
     "Your full name",
   );
   const statementInput = makeTextField(
     "voice-studio-consent-statement",
-    "Consent attestation: ",
-    "I confirm explicit permission from the speaker to package this voice data-only.",
+    "Consent attestation:",
+    "I confirm explicit speaker permission to package this voice.",
   );
 
   const makeCheck = (id: string, text: string): HTMLInputElement => {
