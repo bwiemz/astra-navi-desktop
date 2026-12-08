@@ -1,8 +1,8 @@
 import { execFile, type ExecException } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { closeSync, constants as fsConstants, fstatSync, readFileSync } from "node:fs";
-import { mkdir, rm } from "node:fs/promises";
-import { basename, join, resolve } from "node:path";
+import { lstat, mkdir, rm } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import { writeFileDurably } from "../core/durableFile.ts";
 import type { EncryptedStore } from "../core/encryptedStore.ts";
 import { openNoFollow, openNoFollowSync } from "../core/noFollowOpen.ts";
@@ -500,6 +500,29 @@ export class BootCrashTracker {
     if (this.forbiddenDataDir && (await isInsideDataDir(this.stateFilePath, this.forbiddenDataDir))) {
       throw new Error("Refused writing boot-health state inside sealed dataDir.");
     }
+    const parentDir = dirname(this.stateFilePath);
+    const parentStat = await lstat(parentDir).catch(() => null);
+    if (parentStat?.isSymbolicLink()) {
+      throw new Error("Refused symlinked parent directory for boot-health state.");
+    }
+    if (parentStat && !parentStat.isDirectory()) {
+      throw new Error("Boot-health state parent path exists and is not a directory.");
+    }
+    await mkdir(parentDir, { recursive: true, mode: 0o700 });
+
+    // Refuse symlink at the target path via openNoFollow / lstat before durable replacement.
+    const targetStat = await lstat(this.stateFilePath).catch(() => null);
+    if (targetStat) {
+      if (targetStat.isSymbolicLink()) {
+        throw new Error("Refused symlink at boot-health state path.");
+      }
+      if (!targetStat.isFile()) {
+        throw new Error("Refused non-regular file at boot-health state path.");
+      }
+      const existingHandle = await openNoFollow(this.stateFilePath, fsConstants.O_RDONLY);
+      await existingHandle.close().catch(() => undefined);
+    }
+
     await writeFileDurably(
       this.stateFilePath,
       `${JSON.stringify(this.state, null, 2)}\n`,
