@@ -11,6 +11,7 @@ import type {
   PrivateMeshValidationResult,
 } from "../shared/tailscaleMesh.ts";
 import { encodeQrMatrix, type QrMatrix } from "./qrCode.ts";
+import { parseIpv6Groups } from "./workerMesh.ts";
 
 /**
  * Tailscale & WireGuard Private Mesh discovery, strict pre-transmit certificate-pinning
@@ -56,6 +57,27 @@ export function isTailscaleCgnatIpv4(ip: string): boolean {
   return a === 100 && b >= 64 && b <= 127;
 }
 
+/** True when `ip` is a valid Tailscale IPv6 ULA address (`fd7a:115c:a1e0::/48`). */
+export function isTailscaleIpv6(ip: string): boolean {
+  const clean = ip.trim().replace(/^\[|\]$/g, "").toLowerCase();
+  if (isIP(clean) !== 6) return false;
+  const groups = parseIpv6Groups(clean);
+  return (
+    groups !== null &&
+    groups[0] === 0xfd7a &&
+    groups[1] === 0x115c &&
+    groups[2] === 0xa1e0
+  );
+}
+
+/** True when `ip` is a valid RFC 4193 IPv6 Unique Local Address (`fc00::/7`, excluding link-local `fe80::/10` and multicast `ff00::/8`). */
+export function isPrivateUlaIpv6(ip: string): boolean {
+  const clean = ip.trim().replace(/^\[|\]$/g, "").toLowerCase();
+  if (isIP(clean) !== 6) return false;
+  const groups = parseIpv6Groups(clean);
+  return groups !== null && ((groups[0] ?? 0) & 0xfe00) === 0xfc00;
+}
+
 /** True when `host` is a syntactically valid Tailscale MagicDNS hostname (`*.ts.net`). */
 export function isTailscaleMagicDnsHost(host: string): boolean {
   const clean = host.trim().replace(/\.$/, "");
@@ -65,8 +87,10 @@ export function isTailscaleMagicDnsHost(host: string): boolean {
 
 /**
  * True when `ip` is a private WireGuard / VPN / loopback address reachable by Station
- * (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `127.0.0.0/8`, or `::1`).
- * Non-loopback IPv6 ULA is excluded to stay strictly aligned with `Station.isAllowedClient`.
+ * (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `127.0.0.0/8`,
+ * `::1`, or RFC 4193 ULA `fc00::/7` including Tailscale `fd7a:115c:a1e0::/48`).
+ * Strictly rejects IPv4 link-local (`169.254/16`), IPv6 link-local (`fe80::/10`),
+ * multicast (`ff00::/8`), and public addresses.
  */
 export function isWireGuardPrivateIp(ip: string): boolean {
   const clean = ip.trim().replace(/^\[|\]$/g, "");
@@ -86,7 +110,13 @@ export function isWireGuardPrivateIp(ip: string): boolean {
     );
   }
   if (kind === 6) {
-    return clean.toLowerCase() === "::1";
+    const groups = parseIpv6Groups(clean);
+    if (!groups) return false;
+    const [g0 = 0, g1 = 0, g2 = 0, g3 = 0, g4 = 0, g5 = 0, g6 = 0, g7 = 0] = groups;
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && g7 === 1) {
+      return true;
+    }
+    return (g0 & 0xfe00) === 0xfc00;
   }
   return false;
 }
@@ -178,6 +208,7 @@ export function validatePrivateMeshEndpoint(
 
   const host = parsed.hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "");
   const isCgnat = isTailscaleCgnatIpv4(host);
+  const isTsIpv6 = isTailscaleIpv6(host);
   const isMagicDns = isTailscaleMagicDnsHost(host);
   const isWgPrivate = isWireGuardPrivateIp(host);
   const isLoopback = host === "127.0.0.1" || host === "::1";
@@ -197,12 +228,12 @@ export function validatePrivateMeshEndpoint(
 
   let mesh: PrivateMeshKind;
   if (requestedMesh === "tailscale") {
-    if (!isCgnat && !isMagicDns && !isLoopback) {
+    if (!isCgnat && !isTsIpv6 && !isMagicDns && !isLoopback) {
       return {
         ok: false,
         code: "disallowed-host",
         reason:
-          "Tailscale endpoints must use a 100.64.0.0/10 Tailscale IP or *.ts.net MagicDNS hostname.",
+          "Tailscale endpoints must use a 100.64.0.0/10 Tailscale IPv4, fd7a:115c:a1e0::/48 Tailscale IPv6, or *.ts.net MagicDNS hostname.",
       };
     }
     mesh = "tailscale";
@@ -212,12 +243,12 @@ export function validatePrivateMeshEndpoint(
         ok: false,
         code: "disallowed-host",
         reason:
-          "WireGuard endpoints must use a private tunnel IPv4 (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10) or loopback.",
+          "WireGuard endpoints must use a private tunnel IPv4 (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10), RFC 4193 IPv6 ULA (fc00::/7), or loopback.",
       };
     }
     mesh = "wireguard";
   } else {
-    if (isCgnat || isMagicDns) {
+    if (isCgnat || isTsIpv6 || isMagicDns) {
       mesh = "tailscale";
     } else if (isWgPrivate) {
       mesh = "wireguard";
@@ -226,7 +257,7 @@ export function validatePrivateMeshEndpoint(
         ok: false,
         code: "disallowed-host",
         reason:
-          "Refused public or unrecognized endpoint. Use a Tailscale (100.64.0.0/10 or *.ts.net) or private WireGuard address.",
+          "Refused public or unrecognized endpoint. Use a Tailscale (100.64.0.0/10, fd7a:115c:a1e0::/48, or *.ts.net) or private WireGuard address.",
       };
     }
   }
@@ -455,7 +486,8 @@ export async function probeLocalTailscaleStatus(): Promise<TailscaleStatusProbeR
           const tailscaleIps = Array.isArray(raw.Self?.TailscaleIPs)
             ? raw.Self.TailscaleIPs.filter(
                 (entry): entry is string =>
-                  typeof entry === "string" && isTailscaleCgnatIpv4(entry.trim()),
+                  typeof entry === "string" &&
+                  (isTailscaleCgnatIpv4(entry.trim()) || isTailscaleIpv6(entry.trim())),
               ).map((entry) => entry.trim())
             : [];
           resolve({
@@ -497,7 +529,9 @@ export function inspectPrivateMeshInterfaces(
       let mesh: PrivateMeshKind | null = null;
       if (family === "IPv4" && isTailscaleCgnatIpv4(addr)) {
         mesh = WIREGUARD_IFACE_RE.test(name) ? "wireguard" : "tailscale";
-      } else if (family === "IPv4" && WIREGUARD_IFACE_RE.test(name) && isWireGuardPrivateIp(addr)) {
+      } else if (family === "IPv6" && isTailscaleIpv6(addr)) {
+        mesh = WIREGUARD_IFACE_RE.test(name) ? "wireguard" : "tailscale";
+      } else if (WIREGUARD_IFACE_RE.test(name) && isWireGuardPrivateIp(addr)) {
         mesh = "wireguard";
       }
 
@@ -540,14 +574,14 @@ export async function discoverPrivateMesh(
   );
   const tsProbe = await (options.probeTailscaleStatus ?? probeLocalTailscaleStatus)();
 
-  // Merge any Tailscale CGNAT IPs returned by `tailscale status --json` not yet in interfaces.
+  // Merge any Tailscale IPv4/IPv6 addresses returned by `tailscale status --json` not yet in interfaces.
   for (const ip of tsProbe.tailscaleIps) {
     if (!interfaces.some((entry) => entry.address === ip)) {
       interfaces.push({
         name: "tailscale0",
         mesh: "tailscale",
         address: ip,
-        family: "IPv4",
+        family: isIP(ip) === 6 ? "IPv6" : "IPv4",
       });
     }
   }

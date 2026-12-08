@@ -336,13 +336,10 @@ jobs:
           fi
 
   # The app itself (SwiftUI, WKWebView, App Intents) compiles for iOS only; `swift build` on a
-  # Mac leaves it out (`#if os(iOS)`). This builds it for the simulator, unsigned: it shows
-  # whether the app's sources compile, never that the app works on a phone. Those sources had
-  # never been compiled before this job existed, so it does not fail the run yet: once it has
-  # been seen green, remove `continue-on-error` so that it does.
+  # Mac leaves it out (`#if os(iOS)`). This hard CI gate builds `AstraStation` unsigned for the
+  # iOS Simulator so any iOS compilation regression fails CI immediately.
   verify-ios-app-build:
     runs-on: macos-latest
-    continue-on-error: true
     defaults:
       run:
         working-directory: ios-app
@@ -358,6 +355,39 @@ jobs:
           -destination 'generic/platform=iOS Simulator'
           -derivedDataPath .build/xcode
           CODE_SIGNING_ALLOWED=NO
+
+  # Builds both Android companion and Wear OS Watch Station APKs on Linux using the pinned,
+  # SHA-256-verified Temurin JDK 21 and Android API 35 build-tools (`javac -Xlint:all -Werror`,
+  # 16 KB ELF page alignment `zipalign -c -P 16`, `apksigner verify`), and runs the Android
+  # companion security, manifest, and release-hardening Vitest suites.
+  verify-android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Cache Android SDK & Temurin JDK
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/share/astra-navi-android
+          key: ${{ runner.os }}-android-sdk-${{ hashFiles('scripts/setup-android.sh') }}
+          restore-keys: |
+            ${{ runner.os }}-android-sdk-
+      - name: Provision pinned Temurin JDK 21 & Android API 35 build-tools
+        run: bash scripts/setup-android.sh
+      - name: Build & verify Android phone APK (javac -Werror, 16 KB zipalign, apksigner)
+        run: bash scripts/build-android.sh
+      - name: Build & verify Wear OS APK (javac -Werror, 16 KB zipalign, apksigner)
+        run: bash scripts/build-wear.sh
+      - name: Run Android & Wear OS security, manifest, and release hardening tests
+        run: >
+          npx vitest run
+          tests/androidCompanionSecurity.test.ts
+          tests/android15Manifest.test.ts
+          tests/releaseHardening.test.ts
 
   verify-model-sizes:
     if: github.event_name == 'push'

@@ -172,7 +172,7 @@ public final class PresenceMonitorService extends JobService {
 
         String address = prefs.getString(MainActivity.KEY_ADDRESS, null);
         String fingerprint = prefs.getString(MainActivity.KEY_FINGERPRINT, null);
-        String token = prefs.getString(MainActivity.KEY_ALERT_TOKEN, null);
+        String token = TokenVault.getToken(prefs, MainActivity.KEY_ALERT_TOKEN);
         if (address == null || fingerprint == null || token == null || token.isEmpty()) return;
 
         String homeSsid = prefs.getString(CompanionStateStore.KEY_PRESENCE_HOME_SSID, "").trim();

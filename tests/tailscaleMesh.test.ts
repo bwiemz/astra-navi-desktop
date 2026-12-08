@@ -7,7 +7,9 @@ import {
   buildMeshPairingDeepLink,
   discoverPrivateMesh,
   inspectPrivateMeshInterfaces,
+  isPrivateUlaIpv6,
   isTailscaleCgnatIpv4,
+  isTailscaleIpv6,
   isTailscaleMagicDnsHost,
   isWireGuardPrivateIp,
   normalizeCertFingerprintSha256,
@@ -57,11 +59,28 @@ describe("Tailscale / WireGuard Private Mesh validator & zero raw-subnet trust",
     expect(isTailscaleMagicDnsHost("evil.example.com")).toBe(false);
     expect(isTailscaleMagicDnsHost("pc.ts.net.evil.com")).toBe(false);
 
+    expect(isTailscaleIpv6("fd7a:115c:a1e0::1")).toBe(true);
+    expect(isTailscaleIpv6("fd12:3456::1")).toBe(false);
+    expect(isTailscaleIpv6("fe80::1")).toBe(false);
+    expect(isTailscaleIpv6("ff02::1")).toBe(false);
+    expect(isTailscaleIpv6("2001:4860:4860::8888")).toBe(false);
+
+    expect(isPrivateUlaIpv6("fd7a:115c:a1e0::1")).toBe(true);
+    expect(isPrivateUlaIpv6("fd12:3456::1")).toBe(true);
+    expect(isPrivateUlaIpv6("fc00::1")).toBe(true);
+    expect(isPrivateUlaIpv6("fe80::1")).toBe(false);
+    expect(isPrivateUlaIpv6("ff02::1")).toBe(false);
+    expect(isPrivateUlaIpv6("2001:4860:4860::8888")).toBe(false);
+
     expect(isWireGuardPrivateIp("10.8.0.2")).toBe(true);
     expect(isWireGuardPrivateIp("172.20.0.5")).toBe(true);
     expect(isWireGuardPrivateIp("192.168.50.10")).toBe(true);
     expect(isWireGuardPrivateIp("::1")).toBe(true);
-    expect(isWireGuardPrivateIp("fd7a:115c:a1e0::1")).toBe(false);
+    expect(isWireGuardPrivateIp("fd7a:115c:a1e0::1")).toBe(true);
+    expect(isWireGuardPrivateIp("fd12:3456::1")).toBe(true);
+    expect(isWireGuardPrivateIp("fe80::1")).toBe(false);
+    expect(isWireGuardPrivateIp("ff02::1")).toBe(false);
+    expect(isWireGuardPrivateIp("169.254.1.1")).toBe(false);
     expect(isWireGuardPrivateIp("1.1.1.1")).toBe(false);
     expect(isWireGuardPrivateIp("2001:4860:4860::8888")).toBe(false);
 
@@ -232,7 +251,7 @@ describe("Tailscale / WireGuard Private Mesh validator & zero raw-subnet trust",
           cidr: "100.101.202.5/32",
         },
         {
-          // Non-loopback IPv6 ULA on tailscale0 must NOT be recommended because Station.isAllowedClient rejects it
+          // Tailscale IPv6 (fd7a:115c:a1e0::/48) IS supported and aligned with Station.isAllowedClient
           address: "fd7a:115c:a1e0::1",
           netmask: "ffff:ffff:ffff:ffff::",
           family: "IPv6",
@@ -240,6 +259,16 @@ describe("Tailscale / WireGuard Private Mesh validator & zero raw-subnet trust",
           internal: false,
           cidr: "fd7a:115c:a1e0::1/128",
           scopeid: 0,
+        },
+        {
+          // Link-local IPv6 (fe80::/10) must NEVER be recommended
+          address: "fe80::1",
+          netmask: "ffff:ffff:ffff:ffff::",
+          family: "IPv6",
+          mac: "00:00:00:00:00:00",
+          internal: false,
+          cidr: "fe80::1/64",
+          scopeid: 1,
         },
       ],
       wg0: [
@@ -257,6 +286,7 @@ describe("Tailscale / WireGuard Private Mesh validator & zero raw-subnet trust",
     const ifaces = inspectPrivateMeshInterfaces(fakeNet());
     expect(ifaces.map((i) => `${i.mesh}:${i.name}:${i.address}`)).toEqual([
       "tailscale:tailscale0:100.101.202.5",
+      "tailscale:tailscale0:fd7a:115c:a1e0::1",
       "wireguard:wg0:10.9.0.1",
     ]);
 
@@ -270,7 +300,7 @@ describe("Tailscale / WireGuard Private Mesh validator & zero raw-subnet trust",
         running: true,
         backendState: "Running",
         magicDnsHost: "pc.tail7788.ts.net",
-        tailscaleIps: ["100.101.202.5"],
+        tailscaleIps: ["100.101.202.5", "fd7a:115c:a1e0::1"],
       }),
     });
     expect(discovered.detected).toBe(true);
@@ -278,6 +308,7 @@ describe("Tailscale / WireGuard Private Mesh validator & zero raw-subnet trust",
     expect(discovered.recommendedEndpoints.map((e) => e.addr)).toEqual([
       "https://pc.tail7788.ts.net:47821",
       "https://100.101.202.5:47821",
+      "https://[fd7a:115c:a1e0::1]:47821",
       "https://10.9.0.1:47821",
     ]);
     // Every discovered endpoint MUST validate cleanly AND (when IP) pass Station.isAllowedClient

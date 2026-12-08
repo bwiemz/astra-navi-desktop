@@ -222,14 +222,16 @@ public final class MainActivity extends Activity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        final String alertToken = TokenVault.getToken(prefs, KEY_ALERT_TOKEN);
+        TokenVault.getToken(prefs, KEY_SESSION_TOKEN);
         if (prefs.getBoolean(KEY_ALERT_ENABLED, false)
-                && prefs.getString(KEY_ALERT_TOKEN, null) != null
+                && alertToken != null
                 && prefs.getString(KEY_ADDRESS, null) != null
                 && prefs.getString(KEY_FINGERPRINT, null) != null) {
             AlertPollerService.schedule(this);
         }
         if (CompanionStateStore.isPresenceEnabled(this)
-                && prefs.getString(KEY_ALERT_TOKEN, null) != null
+                && alertToken != null
                 && prefs.getString(KEY_ADDRESS, null) != null
                 && prefs.getString(KEY_FINGERPRINT, null) != null) {
             PresenceMonitorService.schedule(this);
@@ -789,7 +791,8 @@ public final class MainActivity extends Activity {
                                                                         prefs.getString(
                                                                                 KEY_FINGERPRINT,
                                                                                 null))
-                                                        ? prefs.getString(KEY_ALERT_TOKEN, null)
+                                                        ? TokenVault.getToken(
+                                                                prefs, KEY_ALERT_TOKEN)
                                                         : null;
                                         PinnedTls.ProbeResult probe =
                                                 PinnedTls.probeReachability(
@@ -977,10 +980,10 @@ public final class MainActivity extends Activity {
             forgetUnlock();
             AlertPollerService.cancel(this);
             synchronized (outboxLock) {
+                TokenVault.clearToken(prefs, KEY_ALERT_TOKEN);
+                TokenVault.clearToken(prefs, KEY_SESSION_TOKEN);
                 prefs.edit()
                         .remove(KEY_ALERT_ENABLED)
-                        .remove(KEY_ALERT_TOKEN)
-                        .remove(KEY_SESSION_TOKEN)
                         .remove(KEY_FRESH_AUTH_AT)
                         .remove(KEY_LAST_ALERT_ID)
                         .remove(KEY_OUTBOX)
@@ -1279,17 +1282,20 @@ public final class MainActivity extends Activity {
             root.post(() -> {
                 if (!herPage(page, origin)) return;
                 if (sessionToken != null && UNLOCK_KEY.matcher(sessionToken).matches()) {
-                    prefs.edit()
-                            .putString(KEY_SESSION_TOKEN, sessionToken)
-                            .putLong(KEY_FRESH_AUTH_AT, System.currentTimeMillis())
-                            .apply();
-                    if (OfflineTurnQueue.pendingCount(MainActivity.this) > 0) {
-                        OfflineSyncManager.syncNowAsync(MainActivity.this, null);
+                    if (TokenVault.putToken(prefs, KEY_SESSION_TOKEN, sessionToken)) {
+                        prefs.edit()
+                                .putLong(KEY_FRESH_AUTH_AT, System.currentTimeMillis())
+                                .apply();
+                        if (OfflineTurnQueue.pendingCount(MainActivity.this) > 0) {
+                            OfflineSyncManager.syncNowAsync(MainActivity.this, null);
+                        }
+                        AlertPollerService.pollNow(MainActivity.this);
+                    } else {
+                        prefs.edit().remove(KEY_FRESH_AUTH_AT).apply();
                     }
-                    AlertPollerService.pollNow(MainActivity.this);
                 } else {
+                    TokenVault.clearToken(prefs, KEY_SESSION_TOKEN);
                     prefs.edit()
-                            .remove(KEY_SESSION_TOKEN)
                             .remove(KEY_FRESH_AUTH_AT)
                             .apply();
                 }
@@ -1529,17 +1535,23 @@ public final class MainActivity extends Activity {
 
     private void setAlertPollingNow(boolean on, String token) {
         if (!on || token == null || !DEVICE_TOKEN.matcher(token).matches()) {
+            TokenVault.clearToken(prefs, KEY_ALERT_TOKEN);
             prefs.edit()
                     .remove(KEY_ALERT_ENABLED)
-                    .remove(KEY_ALERT_TOKEN)
                     .remove(KEY_LAST_ALERT_ID)
+                    .apply();
+            AlertPollerService.cancel(this);
+            return;
+        }
+        if (!TokenVault.putToken(prefs, KEY_ALERT_TOKEN, token)) {
+            prefs.edit()
+                    .remove(KEY_ALERT_ENABLED)
                     .apply();
             AlertPollerService.cancel(this);
             return;
         }
         prefs.edit()
                 .putBoolean(KEY_ALERT_ENABLED, true)
-                .putString(KEY_ALERT_TOKEN, token)
                 .apply();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
@@ -1935,11 +1947,11 @@ public final class MainActivity extends Activity {
         final String b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP);
         final String address = prefs.getString(KEY_ADDRESS, null);
         final String fingerprint = prefs.getString(KEY_FINGERPRINT, null);
-        final String sessionToken = prefs.getString(KEY_SESSION_TOKEN, null);
+        final String sessionToken = TokenVault.getToken(prefs, KEY_SESSION_TOKEN);
         final String authToken =
                 (bearer != null && DEVICE_TOKEN.matcher(bearer).matches())
                         ? bearer
-                        : prefs.getString(KEY_ALERT_TOKEN, null);
+                        : TokenVault.getToken(prefs, KEY_ALERT_TOKEN);
         if (address == null || fingerprint == null || authToken == null) {
             tell(
                     targetPage,
@@ -2180,10 +2192,10 @@ public final class MainActivity extends Activity {
 
     /** Throws the kept key away, and the keystore key that sealed it. */
     private void forgetUnlock() {
+        TokenVault.clearToken(prefs, KEY_SESSION_TOKEN);
         prefs.edit()
                 .remove(KEY_SEALED)
                 .remove(KEY_SEAL_START)
-                .remove(KEY_SESSION_TOKEN)
                 .remove(KEY_FRESH_AUTH_AT)
                 .apply();
         ApprovalActionReceiver.clearPendingStepUp(prefs);
@@ -2438,7 +2450,7 @@ public final class MainActivity extends Activity {
         String start = prefs.getString(KEY_SEAL_START, null);
         final String at = prefs.getString(KEY_ADDRESS, null);
         final String fp = prefs.getString(KEY_FINGERPRINT, null);
-        final String bearer = prefs.getString(KEY_ALERT_TOKEN, null);
+        final String bearer = TokenVault.getToken(prefs, KEY_ALERT_TOKEN);
         if (sealed == null
                 || start == null
                 || at == null
@@ -2525,10 +2537,11 @@ public final class MainActivity extends Activity {
                                 if (!UNLOCK_KEY.matcher(freshSession).matches()) return;
                                 long serverFreshAt =
                                         unlockJson.optLong("freshAuthAt", System.currentTimeMillis());
-                                prefs.edit()
-                                        .putString(KEY_SESSION_TOKEN, freshSession)
-                                        .putLong(KEY_FRESH_AUTH_AT, serverFreshAt)
-                                        .apply();
+                                if (TokenVault.putToken(prefs, KEY_SESSION_TOKEN, freshSession)) {
+                                    prefs.edit()
+                                            .putLong(KEY_FRESH_AUTH_AT, serverFreshAt)
+                                            .apply();
+                                }
                                 unlockConn.disconnect();
                                 unlockConn = null;
 
@@ -3734,8 +3747,8 @@ public final class MainActivity extends Activity {
                         () -> {
                             String at = prefs.getString(KEY_ADDRESS, null);
                             String fp = prefs.getString(KEY_FINGERPRINT, null);
-                            String bearer = prefs.getString(KEY_ALERT_TOKEN, null);
-                            String session = prefs.getString(KEY_SESSION_TOKEN, null);
+                            String bearer = TokenVault.getToken(prefs, KEY_ALERT_TOKEN);
+                            String session = TokenVault.getToken(prefs, KEY_SESSION_TOKEN);
 
                             boolean stationOk = false;
                             String stationReply = "";
@@ -3943,8 +3956,8 @@ public final class MainActivity extends Activity {
                         () -> {
                             String at = prefs.getString(KEY_ADDRESS, null);
                             String fp = prefs.getString(KEY_FINGERPRINT, null);
-                            String bearer = prefs.getString(KEY_ALERT_TOKEN, null);
-                            String session = prefs.getString(KEY_SESSION_TOKEN, null);
+                            String bearer = TokenVault.getToken(prefs, KEY_ALERT_TOKEN);
+                            String session = TokenVault.getToken(prefs, KEY_SESSION_TOKEN);
                             boolean stationOk = false;
                             String stationReply = "";
                             String stationMood = "happy";
@@ -4466,7 +4479,7 @@ public final class MainActivity extends Activity {
                 (View v) -> {
                     final String savedAt = address();
                     final String savedFp = prefs.getString(KEY_FINGERPRINT, null);
-                    final String savedBearer = prefs.getString(KEY_ALERT_TOKEN, null);
+                    final String savedBearer = TokenVault.getToken(prefs, KEY_ALERT_TOKEN);
                     if (savedAt == null || savedFp == null) {
                         meshStatus.setText("No pinned Station configured yet.");
                         return;

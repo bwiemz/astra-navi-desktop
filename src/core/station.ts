@@ -86,6 +86,7 @@ import {
 } from "./moodStream.ts";
 import type { PostureHint } from "./multimodal.ts";
 import { isPrivateIpv4 } from "./permissions.ts";
+import { parseIpv6Groups } from "./workerMesh.ts";
 import type { CameraBorrowPurpose } from "./phone.ts";
 import { startMdnsAdvertiser, type MdnsAdvertiserHandle } from "./mdns.ts";
 import type { PinnedMissionView } from "./missionPlan.ts";
@@ -810,24 +811,40 @@ function plainAddress(address: string): string {
 
 /**
  * True for a caller on this computer or on the local network: the only ones she answers.
- * The ranges are the ones home networks and private VPN meshes use; anything else,
- * including every address on the public internet, is refused before it can say a word.
+ * Allows loopback (127.0.0.0/8, ::1), RFC 1918 private IPv4 (10/8, 172.16/12, 192.168/16),
+ * RFC 6598 CGNAT / Tailscale IPv4 (100.64/10), and RFC 4193 ULA IPv6 (fc00::/7, including
+ * Tailscale IPv6 fd7a:115c:a1e0::/48). Strictly rejects IPv4 link-local/metadata (169.254/16),
+ * IPv6 link-local (fe80::/10), multicast (ff00::/8), and all public addresses.
  */
 export function isAllowedClient(address: string | undefined): boolean {
   if (!address) return false;
-  if (address === "::1") return true;
-  const plain = plainAddress(address);
-  if (isIP(plain) !== 4 || !isPrivateIpv4(plain)) return false;
-  const [a, b] = plain.split(".").map(Number);
-  if (a === undefined || b === undefined) return false;
-  return (
-    a === 127 ||
-    a === 10 ||
-    (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 168) ||
-    (a === 169 && b === 254) ||
-    (a === 100 && b >= 64 && b <= 127) // private VPN meshes hand out these
-  );
+  const trimmed = address.trim();
+  if (!trimmed) return false;
+  if (trimmed === "::1") return true;
+  const plain = plainAddress(trimmed);
+  const family = isIP(plain);
+  if (family === 4) {
+    if (!isPrivateIpv4(plain)) return false;
+    const [a, b] = plain.split(".").map(Number);
+    if (a === undefined || b === undefined) return false;
+    return (
+      a === 127 ||
+      a === 10 ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127) // private VPN meshes hand out these
+    );
+  }
+  if (family === 6) {
+    const groups = parseIpv6Groups(plain);
+    if (!groups) return false;
+    const [g0 = 0, g1 = 0, g2 = 0, g3 = 0, g4 = 0, g5 = 0, g6 = 0, g7 = 0] = groups;
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && g7 === 1) {
+      return true;
+    }
+    return (g0 & 0xfe00) === 0xfc00;
+  }
+  return false;
 }
 
 const TAILSCALE_MAGICDNS_RE =
@@ -842,10 +859,41 @@ function isTailscaleCgnatIp(ip: string): boolean {
   return a === 100 && b !== undefined && b >= 64 && b <= 127;
 }
 
+function isTailscaleIpv6(ip: string): boolean {
+  const clean = ip.trim().replace(/^\[(.*)\]$/, "$1").toLowerCase();
+  if (isIP(clean) !== 6) return false;
+  const groups = parseIpv6Groups(clean);
+  return (
+    groups !== null &&
+    groups[0] === 0xfd7a &&
+    groups[1] === 0x115c &&
+    groups[2] === 0xa1e0
+  );
+}
+
+function isTailscaleMeshIp(ip: string): boolean {
+  return isTailscaleCgnatIp(ip) || isTailscaleIpv6(ip);
+}
+
 function isLoopbackIp(ip: string): boolean {
   if (ip === "::1") return true;
-  if (isIP(ip) !== 4) return false;
-  return ip.startsWith("127.");
+  const family = isIP(ip);
+  if (family === 4) return ip.startsWith("127.");
+  if (family === 6) {
+    const groups = parseIpv6Groups(ip);
+    return (
+      groups !== null &&
+      groups[0] === 0 &&
+      groups[1] === 0 &&
+      groups[2] === 0 &&
+      groups[3] === 0 &&
+      groups[4] === 0 &&
+      groups[5] === 0 &&
+      groups[6] === 0 &&
+      groups[7] === 1
+    );
+  }
+  return false;
 }
 
 function isWireGuardLocalAddress(ip: string): boolean {
@@ -876,16 +924,16 @@ export function classifyCompanionTransport(
     return "wireguard";
   }
   if (
-    (hostName && (TAILSCALE_MAGICDNS_RE.test(hostName) || isTailscaleCgnatIp(hostName))) ||
-    (caller && isTailscaleCgnatIp(caller)) ||
-    (local && isTailscaleCgnatIp(local))
+    (hostName && (TAILSCALE_MAGICDNS_RE.test(hostName) || isTailscaleMeshIp(hostName))) ||
+    (caller && isTailscaleMeshIp(caller)) ||
+    (local && isTailscaleMeshIp(local))
   ) {
     return "tailscale";
   }
   if (!caller || isLoopbackIp(caller)) {
     if (
       hostName &&
-      isIP(hostName) === 4 &&
+      isIP(hostName) !== 0 &&
       !isLoopbackIp(hostName) &&
       isAllowedClient(hostName)
     ) {
@@ -1689,7 +1737,14 @@ export class Station {
     if (sealed) await rmdir(dir).catch(() => undefined);
 
     const server = createServer(
-      { cert, key, minVersion: "TLSv1.2", handshakeTimeout: 10_000 },
+      {
+        cert,
+        key,
+        minVersion: "TLSv1.2",
+        handshakeTimeout: 10_000,
+        requestCert: true,
+        rejectUnauthorized: false,
+      },
       (request, response) => {
         this.handle(request, response)
           .catch((error: unknown) => answerFailure(request, response, error))
@@ -4402,22 +4457,24 @@ export class Station {
       throw new Refusal(401, NOT_PAIRED);
     }
     if (found.certSha256) {
-      let presentedHex = "";
       const maybeTls = request.socket as Partial<TLSSocket>;
       const peerCert =
         typeof maybeTls.getPeerCertificate === "function"
           ? maybeTls.getPeerCertificate(false)
           : undefined;
-      if (peerCert?.raw) {
-        presentedHex = createHash("sha256").update(peerCert.raw).digest("hex");
-      } else if (typeof request.headers["x-client-cert-sha256"] === "string") {
-        presentedHex = request.headers["x-client-cert-sha256"].trim().toLowerCase();
-      }
-      const expectedBuf = Buffer.from(found.certSha256, "hex");
-      const actualBuf = /^[0-9a-f]{64}$/.test(presentedHex)
-        ? Buffer.from(presentedHex, "hex")
+      const rawCert =
+        peerCert && Buffer.isBuffer(peerCert.raw) && peerCert.raw.byteLength > 0
+          ? peerCert.raw
+          : null;
+      const expectedBuf = /^[0-9a-f]{64}$/i.test(found.certSha256)
+        ? Buffer.from(found.certSha256, "hex")
         : Buffer.alloc(0);
-      if (actualBuf.length !== expectedBuf.length || !timingSafeEqual(actualBuf, expectedBuf)) {
+      const actualBuf = rawCert ? createHash("sha256").update(rawCert).digest() : Buffer.alloc(0);
+      if (
+        expectedBuf.length !== 32 ||
+        actualBuf.length !== expectedBuf.length ||
+        !timingSafeEqual(actualBuf, expectedBuf)
+      ) {
         this.failedAuth.add(address, now);
         throw new Refusal(401, "Device certificate pin mismatch.");
       }

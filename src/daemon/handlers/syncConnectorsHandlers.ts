@@ -37,6 +37,7 @@ import {
   type MigrationSourceKind,
 } from "../../core/migrationImport.ts";
 import {
+  parseSyncEndpointTarget,
   PeerStateSyncEngine,
   syncWithLanPeer,
   type EncryptedSyncEnvelope,
@@ -368,12 +369,17 @@ export function createSyncConnectorsHandlers(
     for (const peer of peers) {
       if (!peer.endpoint.trim()) continue;
       try {
-        const parsed = new URL(peer.endpoint);
-        const port = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
+        const target = parseSyncEndpointTarget(peer.endpoint);
+        if (!target.ok) {
+          errors.push(`${peer.id}: ${target.reason}`);
+          continue;
+        }
         const res = await syncWithLanPeer({
           engine,
-          host: parsed.hostname,
-          port,
+          protocol: target.protocol,
+          host: target.host,
+          port: target.port,
+          ...(target.tlsCertSha256 ? { tlsCertSha256: target.tlsCertSha256 } : {}),
           peerNodeId: peer.id,
           timeoutMs: 4000,
         });
@@ -404,24 +410,30 @@ export function createSyncConnectorsHandlers(
     memoryRejected: number;
     errors: string[];
   }> {
-    const trustedPeers = deps.config.value.wave2.lanPeers.filter(
-      (peer) => syncEngine?.isPeerTrusted(peer.id) === true,
+    const noPeersResult = {
+      exported: 0,
+      skipped: 0,
+      tombstones: 0,
+      episodesExported: 0,
+      episodeTombstones: 0,
+      syncedPeers: 0,
+      appliedFromPeers: 0,
+      memoryApplied: 0,
+      memoryRejected: 0,
+      errors: ["No paired devices to sync with yet."],
+    };
+    if (deps.config.value.wave2.lanPeers.length === 0) {
+      return noPeersResult;
+    }
+    // Initialize the lazy sync subsystem BEFORE checking trust so syncing works immediately
+    // after a daemon restart when paired peers exist in config + sealed sync-identity.enc.
+    const { engine, bridge } = ensureSyncSubsystem();
+    const trustedPeers = deps.config.value.wave2.lanPeers.filter((peer) =>
+      engine.isPeerTrusted(peer.id),
     );
     if (trustedPeers.length === 0) {
-      return {
-        exported: 0,
-        skipped: 0,
-        tombstones: 0,
-        episodesExported: 0,
-        episodeTombstones: 0,
-        syncedPeers: 0,
-        appliedFromPeers: 0,
-        memoryApplied: 0,
-        memoryRejected: 0,
-        errors: ["No paired devices to sync with yet."],
-      };
+      return noPeersResult;
     }
-    const { bridge } = ensureSyncSubsystem();
     const pushed = await bridge.pushLocalChanges();
     const peerRes = await syncWithPairedPeers();
     const pulled = await bridge.applyRemoteChanges();
@@ -1084,7 +1096,14 @@ export function createSyncConnectorsHandlers(
           throw new Error('sync.pairJoinStart requires "endpoint" and "code".');
         }
         const label = typeof params["label"] === "string" ? params["label"] : undefined;
-        return getSyncPairing().startJoin({ endpoint, code, ...(label ? { label } : {}) });
+        const tlsCertSha256 =
+          typeof params["tlsCertSha256"] === "string" ? params["tlsCertSha256"] : undefined;
+        return getSyncPairing().startJoin({
+          endpoint,
+          code,
+          ...(label ? { label } : {}),
+          ...(tlsCertSha256 ? { tlsCertSha256 } : {}),
+        });
       },
       "sync.pairJoinConfirm": async (params) => {
         const ticket = typeof params["ticket"] === "string" ? params["ticket"].trim() : "";
@@ -1100,7 +1119,14 @@ export function createSyncConnectorsHandlers(
         const code = typeof params["code"] === "string" ? params["code"] : "";
         if (!endpoint || !code) throw new Error('sync.pairJoin requires "endpoint" and "code".');
         const label = typeof params["label"] === "string" ? params["label"] : undefined;
-        return getSyncPairing().join({ endpoint, code, ...(label ? { label } : {}) });
+        const tlsCertSha256 =
+          typeof params["tlsCertSha256"] === "string" ? params["tlsCertSha256"] : undefined;
+        return getSyncPairing().join({
+          endpoint,
+          code,
+          ...(label ? { label } : {}),
+          ...(tlsCertSha256 ? { tlsCertSha256 } : {}),
+        });
       },
       "sync.pairCancel": () => ({ cancelled: syncPairing?.cancel() ?? false }),
       "sync.revokePeer": async (params) => {

@@ -227,8 +227,8 @@ final class WatchStationClient {
         SharedPreferences p = prefs(context);
         String address = p.getString(KEY_ADDRESS, null);
         String fp = p.getString(KEY_FINGERPRINT, null);
-        String token = p.getString(KEY_TOKEN, null);
-        String session = p.getString(KEY_SESSION, null);
+        String token = WatchTokenVault.getToken(p, KEY_TOKEN);
+        String session = WatchTokenVault.getToken(p, KEY_SESSION);
         if (address == null || fp == null || token == null || token.isEmpty()) {
             return CompanionState.offline();
         }
@@ -349,7 +349,7 @@ final class WatchStationClient {
         SharedPreferences p = prefs(context);
         String address = p.getString(KEY_ADDRESS, null);
         String fp = p.getString(KEY_FINGERPRINT, null);
-        String token = p.getString(KEY_TOKEN, null);
+        String token = WatchTokenVault.getToken(p, KEY_TOKEN);
         if (address == null || fp == null || token == null || token.isEmpty()) {
             return null;
         }
@@ -397,8 +397,8 @@ final class WatchStationClient {
         SharedPreferences p = prefs(context);
         String address = p.getString(KEY_ADDRESS, null);
         String fp = p.getString(KEY_FINGERPRINT, null);
-        String token = p.getString(KEY_TOKEN, null);
-        String session = p.getString(KEY_SESSION, null);
+        String token = WatchTokenVault.getToken(p, KEY_TOKEN);
+        String session = WatchTokenVault.getToken(p, KEY_SESSION);
         if (address == null || fp == null || token == null || token.isEmpty()) {
             return new HandoffClaimResult(false, 0, "", "", "Watch not paired");
         }
@@ -426,7 +426,7 @@ final class WatchStationClient {
             }
             int status = conn.getResponseCode();
             if (status == 401) {
-                p.edit().remove(KEY_SESSION).apply();
+                WatchTokenVault.clearToken(p, KEY_SESSION);
                 return new HandoffClaimResult(false, 401, "", "", "Sign in on phone to claim");
             }
             if (status == 403 || status == 409) {
@@ -462,8 +462,8 @@ final class WatchStationClient {
         SharedPreferences p = prefs(context);
         String address = p.getString(KEY_ADDRESS, null);
         String fp = p.getString(KEY_FINGERPRINT, null);
-        String token = p.getString(KEY_TOKEN, null);
-        String session = p.getString(KEY_SESSION, null);
+        String token = WatchTokenVault.getToken(p, KEY_TOKEN);
+        String session = WatchTokenVault.getToken(p, KEY_SESSION);
         if (address == null || fp == null || token == null || token.isEmpty()) {
             return new ApprovalResult(false, 0, "Watch not paired", "unpaired");
         }
@@ -492,7 +492,7 @@ final class WatchStationClient {
             if (status == 401) {
                 String errBody = readErrorBody(conn);
                 String need = parseField(errBody, "need");
-                p.edit().remove(KEY_SESSION).apply();
+                WatchTokenVault.clearToken(p, KEY_SESSION);
                 if ("fresh-biometric".equals(need)) {
                     return new ApprovalResult(
                             false, 401, "Biometric verify on phone required (<=5m)", "fresh-biometric");
@@ -526,8 +526,8 @@ final class WatchStationClient {
         SharedPreferences p = prefs(context);
         String address = p.getString(KEY_ADDRESS, null);
         String fp = p.getString(KEY_FINGERPRINT, null);
-        String token = p.getString(KEY_TOKEN, null);
-        String session = p.getString(KEY_SESSION, null);
+        String token = WatchTokenVault.getToken(p, KEY_TOKEN);
+        String session = WatchTokenVault.getToken(p, KEY_SESSION);
         if (address == null || fp == null || token == null || token.isEmpty()) {
             return new ApprovalResult(false, 0, "Watch not paired", "unpaired");
         }
@@ -557,7 +557,7 @@ final class WatchStationClient {
             if (status == 401) {
                 String errBody = readErrorBody(conn);
                 String need = parseField(errBody, "need");
-                p.edit().remove(KEY_SESSION).apply();
+                WatchTokenVault.clearToken(p, KEY_SESSION);
                 if ("fresh-biometric".equals(need)) {
                     return new ApprovalResult(
                             false, 401, "Biometric verify on phone required (<=5m)", "fresh-biometric");
@@ -619,8 +619,8 @@ final class WatchStationClient {
         SharedPreferences p = prefs(context);
         String address = p.getString(KEY_ADDRESS, null);
         String fp = p.getString(KEY_FINGERPRINT, null);
-        String token = p.getString(KEY_TOKEN, null);
-        String session = p.getString(KEY_SESSION, null);
+        String token = WatchTokenVault.getToken(p, KEY_TOKEN);
+        String session = WatchTokenVault.getToken(p, KEY_SESSION);
         if (address == null || fp == null || token == null || token.isEmpty()) {
             return new PttResult(false, 0, "", "", "offline", "Watch not paired");
         }
@@ -642,7 +642,7 @@ final class WatchStationClient {
             }
             int status = conn.getResponseCode();
             if (status == 401) {
-                p.edit().remove(KEY_SESSION).apply();
+                WatchTokenVault.clearToken(p, KEY_SESSION);
                 return new PttResult(false, 401, "", "", "neutral", "Sign-in required");
             }
             if (status < 200 || status >= 300) {

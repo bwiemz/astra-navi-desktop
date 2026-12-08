@@ -86,6 +86,9 @@ public final class WatchMainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        SharedPreferences watchPrefs = WatchStationClient.prefs(this);
+        WatchTokenVault.getToken(watchPrefs, WatchStationClient.KEY_TOKEN);
+        WatchTokenVault.getToken(watchPrefs, WatchStationClient.KEY_SESSION);
         ambientMode = WatchStateStore.isAmbientMode(this);
         buildWatchUi();
         handleIntent(getIntent());
@@ -429,6 +432,8 @@ public final class WatchMainActivity extends Activity {
                             .setPositiveButton(
                                     "Trust",
                                     (d, w) -> {
+                                        WatchTokenVault.clearToken(p, WatchStationClient.KEY_TOKEN);
+                                        WatchTokenVault.clearToken(p, WatchStationClient.KEY_SESSION);
                                         p.edit()
                                                 .putString(WatchStationClient.KEY_ADDRESS, at)
                                                 .putString(WatchStationClient.KEY_FINGERPRINT, fp)
@@ -440,6 +445,8 @@ public final class WatchMainActivity extends Activity {
                             .setNegativeButton("Cancel", null)
                             .show();
                 }
+            } else {
+                Log.w(TAG, "Rejected disallowed watch deep-link station address or pin");
             }
         }
         // Explicit ambient/quick-glance display toggle via intent
