@@ -11,7 +11,10 @@ import {
   ToolLoopGuard,
   validateToolArguments,
 } from "./grammarGuard.ts";
+import { DIRECT_HAND_HINTS, DIRECT_HAND_TOOLS } from "./directHands.ts";
 import { TOOLS } from "./permissions.ts";
+
+export { DIRECT_HAND_HINTS, DIRECT_HAND_TOOLS };
 
 export {
   canonicalizeArgs,
@@ -866,7 +869,9 @@ export class ToolRouter {
     this.sayings ??= (async () => {
       const made = new Map<string, Float32Array[]>();
       if (!this.embedder) return made;
-      const entries = Object.entries(HINTS).filter(([, hint]) => hint.sayings.length > 0);
+      const entries = [...Object.entries(HINTS), ...Object.entries(DIRECT_HAND_HINTS)].filter(
+        ([, hint]) => hint.sayings.length > 0,
+      );
       const flat = entries.flatMap(([, hint]) => hint.sayings);
       if (flat.length === 0) return made;
       const vectors = await this.embedder.embed(flat, "passage");
@@ -949,13 +954,17 @@ export class ToolRouter {
         workflowTools.push(tool);
       } else if (isPluginToolName(tool)) {
         pluginTools.push(tool);
-      } else if (!CORE_TOOLS.includes(tool) && HINTS[tool] === undefined) {
+      } else if (
+        !CORE_TOOLS.includes(tool) &&
+        HINTS[tool] === undefined &&
+        !(tool in DIRECT_HAND_HINTS)
+      ) {
         add(tool, "no hints");
       }
     }
     const text = `${options.before ? `${options.before}\n` : ""}${message}`;
     const suppressAgenda = isConversationalAppointmentUpdate(message, options.before);
-    for (const [tool, hint] of Object.entries(HINTS)) {
+    for (const [tool, hint] of [...Object.entries(HINTS), ...Object.entries(DIRECT_HAND_HINTS)]) {
       if (tool === TOOLS.agenda && suppressAgenda) continue;
       if (hint.words?.test(text)) add(tool, "words");
     }
@@ -1155,8 +1164,9 @@ export class ToolRouter {
       // Without the embedding model the words and recent use still stand.
     }
     // Last, what goes with what: once, not chained.
+    const allHints: Readonly<Record<string, Hint>> = { ...HINTS, ...DIRECT_HAND_HINTS };
     for (const tool of Object.keys(why)) {
-      for (const companion of HINTS[tool]?.with ?? []) add(companion, `goes with ${tool}`);
+      for (const companion of allHints[tool]?.with ?? []) add(companion, `goes with ${tool}`);
     }
     return {
       offered: options.available.filter((tool) => CORE_TOOLS.includes(tool) || tool in why),

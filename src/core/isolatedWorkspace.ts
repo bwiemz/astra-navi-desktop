@@ -8,6 +8,19 @@ import { dirname, isAbsolute, join, posix, resolve } from "node:path";
 import type { Readable } from "node:stream";
 import { promisify } from "node:util";
 import { z } from "zod";
+import {
+  MissionWorktreeManager,
+  type CreateMissionWorktreeOptions,
+  type GitExecRunner,
+  type IssuePcOnlyMergeApprovalOptions,
+  type MissionWorktreeInfo,
+  type PcOnlyMergeApprovalToken,
+  type WorktreeCleanupOptions,
+  type WorktreeCleanupResult,
+  type WorktreeDiffPreview,
+  type WorktreeMergeRequest,
+  type WorktreeMergeResult,
+} from "./missionWorktree.ts";
 import type { PolicyContext } from "./permissions.ts";
 import { generateSecondaryDesktopScript, generateWindowsSandboxConfig } from "./platform/winSandbox.ts";
 import {
@@ -53,6 +66,24 @@ import {
   X_CAPTURE_PYTHON_SCRIPT,
   XImageHeaderSchema,
 } from "./workspaceXDisplay.ts";
+
+export {
+  MissionWorktreeManager,
+  validateGitRefName,
+  validateMissionWorktreeId,
+  type CreateMissionWorktreeOptions,
+  type GitExecRunner,
+  type IssuePcOnlyMergeApprovalOptions,
+  type MissionWorktreeInfo,
+  type MissionWorktreeManagerOptions,
+  type PcOnlyMergeApprovalToken,
+  type WorktreeCleanupOptions,
+  type WorktreeCleanupResult,
+  type WorktreeDiffPreview,
+  type WorktreeMergeBlockReason,
+  type WorktreeMergeRequest,
+  type WorktreeMergeResult,
+} from "./missionWorktree.ts";
 
 export {
   DEFAULT_WORKSPACE_BACKENDS,
@@ -228,6 +259,12 @@ export interface IsolatedWorkspaceManagerOptions {
     args: readonly string[],
     options?: { env?: Record<string, string>; timeoutMs?: number },
   ) => Promise<{ stdout: string; stderr: string }>;
+  /** Optional custom git runner for isolated mission worktrees (`SA-7a`). */
+  gitExec?: GitExecRunner;
+  /** Optional HMAC secret for `pcOnly` worktree merge approval tokens (`SA-7a`). */
+  worktreeApprovalSecret?: Buffer;
+  /** Platform override for cross-platform path validation tests. */
+  platform?: NodeJS.Platform;
   now?: () => Date;
 }
 
@@ -1502,6 +1539,7 @@ export class IsolatedWorkspaceManager {
   private readonly workspaces = new Map<string, InternalWorkspaceEntry>();
   private readonly pendingCreates = new Map<string, Promise<IsolatedWorkspaceInfo>>();
   private readonly controlListeners = new Set<WorkspaceControlListener>();
+  private readonly gitWorktrees: MissionWorktreeManager;
   private disposed = false;
 
   constructor(options: IsolatedWorkspaceManagerOptions) {
@@ -1530,6 +1568,15 @@ export class IsolatedWorkspaceManager {
     this.driverFactory = options.driverFactory;
     this.execRunner = options.execRunner;
     this.now = options.now ?? (() => new Date());
+    this.gitWorktrees = new MissionWorktreeManager({
+      runtimeDir: this.runtimeDir,
+      ...(this.dataDir ? { dataDir: this.dataDir } : {}),
+      homeDir: this.homeDir,
+      now: this.now,
+      ...(options.gitExec ? { gitExec: options.gitExec } : {}),
+      ...(options.worktreeApprovalSecret ? { approvalSecret: options.worktreeApprovalSecret } : {}),
+      ...(options.platform ? { platform: options.platform } : {}),
+    });
   }
 
   onControlChange(listener: WorkspaceControlListener): () => void {
@@ -1941,6 +1988,76 @@ export class IsolatedWorkspaceManager {
     return structuredClone(entry.info);
   }
 
+  // ---------- SA-7a Isolated Git Worktrees for Missions 2.0 ----------
+
+  /**
+   * Creates an isolated git worktree (`git worktree add -b astra/mission-<id> <path> <baseRef>`)
+   * strictly via `execFile("git", ...)` outside the repository source tree.
+   */
+  async createWorktree(options: CreateMissionWorktreeOptions): Promise<MissionWorktreeInfo> {
+    if (this.disposed) {
+      throw new Error("IsolatedWorkspaceManager is disposed.");
+    }
+    return this.gitWorktrees.createWorktree(options);
+  }
+
+  getWorktree(missionId: string): MissionWorktreeInfo | undefined {
+    return this.gitWorktrees.getWorktree(missionId);
+  }
+
+  listWorktrees(options: { includeCleaned?: boolean } = {}): MissionWorktreeInfo[] {
+    return this.gitWorktrees.listWorktrees(options);
+  }
+
+  /** Inspects diffstat + unified diff preview for an active mission worktree. */
+  async inspectWorktreeDiff(missionId: string): Promise<WorktreeDiffPreview> {
+    return this.gitWorktrees.inspectWorktreeDiff(missionId);
+  }
+
+  /** Mints a single-use, diff-bound `pcOnly` local-console owner approval token for merging. */
+  async issuePcOnlyMergeApproval(
+    missionId: string,
+    options: IssuePcOnlyMergeApprovalOptions,
+  ): Promise<PcOnlyMergeApprovalToken> {
+    if (this.disposed) {
+      throw new Error("IsolatedWorkspaceManager is disposed.");
+    }
+    return this.gitWorktrees.issuePcOnlyMergeApproval(missionId, options);
+  }
+
+  /**
+   * Merges an isolated mission worktree into its base branch ONLY with a valid `pcOnly`
+   * local-console approval token; blocked on `away`, `remote`, `handsOff`, or any taint.
+   */
+  async mergeWorktreeIntoBase(
+    missionId: string,
+    request: WorktreeMergeRequest = {},
+  ): Promise<WorktreeMergeResult> {
+    if (this.disposed) {
+      return {
+        ok: false,
+        merged: false,
+        missionId,
+        blockedBy: "not_active",
+        reason: "IsolatedWorkspaceManager is disposed.",
+      };
+    }
+    return this.gitWorktrees.mergeWorktreeIntoBase(missionId, request);
+  }
+
+  /** Removes a mission worktree (`git worktree remove --force`) and deletes its temp branch. */
+  async cleanupWorktree(
+    missionId: string,
+    options: WorktreeCleanupOptions = {},
+  ): Promise<WorktreeCleanupResult> {
+    return this.gitWorktrees.cleanupWorktree(missionId, options);
+  }
+
+  /** Removes all active mission worktrees (e.g. on `handsOff` kill switch or shutdown). */
+  async cleanupAllWorktrees(reason = "handsOff"): Promise<WorktreeCleanupResult[]> {
+    return this.gitWorktrees.cleanupAllWorktrees(reason);
+  }
+
   async dispose(): Promise<void> {
     this.disposed = true;
     if (this.pendingCreates.size > 0) {
@@ -1951,5 +2068,6 @@ export class IsolatedWorkspaceManager {
       await this.stop(id).catch(() => undefined);
     }
     this.workspaces.clear();
+    await this.gitWorktrees.cleanupAllWorktrees("dispose").catch(() => undefined);
   }
 }
