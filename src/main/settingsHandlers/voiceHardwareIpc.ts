@@ -1,9 +1,15 @@
 import { ipcMain } from "electron";
 import type { Config, ConfigStore } from "../../core/config.ts";
 import type { MissionBoard } from "../../core/missionPlan.ts";
+import { dataDir as defaultDataDir } from "../../core/paths.ts";
 import { buildPairingUri, encodeQrMatrix, type QrMatrix } from "../../core/qrCode.ts";
 import type { Reach } from "../../core/reach.ts";
 import { whyNotThese, type StationAccount } from "../../core/stationAccount.ts";
+import {
+  inspectPipeWireAecStatus,
+  runLiveRoomCalibration,
+  togglePipeWireAec,
+} from "../../core/voice/aec3.ts";
 import {
   normalizeSha256Pin,
   validateExpressiveGpuTtsEndpoint,
@@ -13,8 +19,13 @@ import {
   type CallHushingState,
   type ExpressiveGpuTtsMode,
   type ExpressiveGpuTtsStatus,
+  type LiveRoomCalibrationView,
   type MicDevicePreference,
   type MicHotplugState,
+  type PipeWireAecStatusView,
+  type PipeWireAecToggleRequest,
+  type VoiceStudioPackBuildRequest,
+  type VoiceStudioPackResultView,
 } from "../../shared/nativeVoiceIpc.ts";
 import type {
   ExpressiveGpuTtsSettingsPatch,
@@ -157,6 +168,18 @@ export interface VoiceHardwareIpcDeps {
   selectMicDevice?: (pref: Partial<MicDevicePreference>) => Promise<void> | void;
   callHushingState?: () => CallHushingState | null;
   expressiveTtsStatus?: () => ExpressiveGpuTtsStatus | null;
+  /** Optional VO-5 PipeWire AEC status probe override. */
+  inspectPipeWireAec?: () => Promise<PipeWireAecStatusView>;
+  /** Optional VO-5 PipeWire AEC 1-click toggle override. */
+  togglePipeWireAec?: (req: PipeWireAecToggleRequest) => Promise<PipeWireAecStatusView>;
+  /** Optional VO-5 Live-Room AEC3 calibration runner override. */
+  runLiveRoomCalibration?: () => Promise<LiveRoomCalibrationView> | LiveRoomCalibrationView;
+  /** Optional VO-7 Voice Studio `.anpack` builder override. */
+  buildVoiceStudioPack?: (req: VoiceStudioPackBuildRequest) => Promise<VoiceStudioPackResultView>;
+  /** Optional VO-7 Voice Studio `.anpack` validator override. */
+  validateVoiceStudioPack?: (packDir: string) => Promise<VoiceStudioPackResultView>;
+  /** Optional sealed `dataDir` provider (refuses writing plaintext `.anpack` inside sealed `dataDir`). */
+  dataDir?: () => string;
 }
 
 export function registerVoiceHardwareIpc(deps: VoiceHardwareIpcDeps): void {
@@ -299,6 +322,206 @@ export function registerVoiceHardwareIpc(deps: VoiceHardwareIpcDeps): void {
     (event): ExpressiveGpuTtsStatus | null => {
       assertSettingsWindow(event);
       return deps.expressiveTtsStatus?.() ?? null;
+    },
+  );
+
+  ipcMain.handle(
+    NATIVE_VOICE_IPC_CHANNELS.pipewireAecStatus,
+    async (event): Promise<PipeWireAecStatusView> => {
+      assertSettingsWindow(event);
+      if (deps.inspectPipeWireAec) return deps.inspectPipeWireAec();
+      const res = await inspectPipeWireAecStatus();
+      return {
+        ok: res.ok,
+        supported: res.supported,
+        enabled: res.enabled,
+        canonicalTrack: true,
+        moduleId: res.moduleId,
+        alreadyLoaded: res.alreadyLoaded,
+        deduplicated: res.deduplicated,
+        duplicateNativeAecDetected: res.duplicateNativeAecDetected,
+        activeCount: res.activeEchoCancelModules.length,
+        message: res.message,
+      };
+    },
+  );
+
+  ipcMain.handle(
+    NATIVE_VOICE_IPC_CHANNELS.pipewireAecToggle,
+    async (event, raw?: unknown): Promise<PipeWireAecStatusView> => {
+      assertSettingsWindow(event);
+      assertDataUnlocked("toggling PipeWire echo cancellation");
+      const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+      const req: PipeWireAecToggleRequest = {
+        enabled: rec["enabled"] === true,
+        ...(typeof rec["nodeName"] === "string"
+          ? { nodeName: rec["nodeName"].trim().slice(0, 64) }
+          : {}),
+        ...(typeof rec["captureTarget"] === "string"
+          ? { captureTarget: rec["captureTarget"].trim().slice(0, 64) }
+          : {}),
+        ...(typeof rec["playbackTarget"] === "string"
+          ? { playbackTarget: rec["playbackTarget"].trim().slice(0, 64) }
+          : {}),
+      };
+      if (deps.togglePipeWireAec) return deps.togglePipeWireAec(req);
+      const res = await togglePipeWireAec(req);
+      return {
+        ok: res.ok,
+        supported: res.supported,
+        enabled: res.enabled,
+        canonicalTrack: true,
+        moduleId: res.moduleId,
+        alreadyLoaded: res.alreadyLoaded,
+        deduplicated: res.deduplicated,
+        duplicateNativeAecDetected: res.duplicateNativeAecDetected,
+        activeCount: res.activeEchoCancelModules.length,
+        message: res.message,
+      };
+    },
+  );
+
+  ipcMain.handle(
+    NATIVE_VOICE_IPC_CHANNELS.liveRoomCalibrationRun,
+    async (event): Promise<LiveRoomCalibrationView> => {
+      assertSettingsWindow(event);
+      assertDataUnlocked("running live-room voice calibration");
+      if (deps.runLiveRoomCalibration) {
+        return deps.runLiveRoomCalibration();
+      }
+      return runLiveRoomCalibration({
+        otherNames: config.value.voice.otherNames,
+      });
+    },
+  );
+
+  ipcMain.handle(
+    NATIVE_VOICE_IPC_CHANNELS.voiceStudioPackValidate,
+    async (event, raw?: unknown): Promise<VoiceStudioPackResultView> => {
+      assertSettingsWindow(event);
+      const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+      const packDir = typeof rec["packDir"] === "string" ? rec["packDir"].trim().slice(0, 400) : "";
+      if (!packDir) {
+        return {
+          ok: false,
+          packDir: "",
+          packId: null,
+          signed: false,
+          filesWritten: [],
+          violations: ["packDir is required to validate a Voice Studio .anpack."],
+          message: "Provide a local Voice Studio .anpack folder path to validate.",
+        };
+      }
+      if (deps.validateVoiceStudioPack) return deps.validateVoiceStudioPack(packDir);
+      const { validateVoiceStudioAnpack } = await import("../../core/voice/voiceStudioPack.ts");
+      const res = await validateVoiceStudioAnpack(packDir);
+      return {
+        ok: res.ok,
+        packDir: res.packDir,
+        packId: res.manifest?.id ?? null,
+        signed: res.audit.signatureStatus === "verified",
+        filesWritten: [],
+        violations: res.violations,
+        message: res.ok
+          ? `Validated consent-gated Voice Studio .anpack "${res.manifest?.name ?? packDir}".`
+          : `Voice Studio .anpack validation failed (${res.violations.length} violation(s)).`,
+      };
+    },
+  );
+
+  ipcMain.handle(
+    NATIVE_VOICE_IPC_CHANNELS.voiceStudioPackBuild,
+    async (event, raw?: unknown): Promise<VoiceStudioPackResultView> => {
+      assertSettingsWindow(event);
+      assertDataUnlocked("building a Voice Studio .anpack");
+      const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+      const packDir = typeof rec["packDir"] === "string" ? rec["packDir"].trim().slice(0, 400) : "";
+      const id = typeof rec["id"] === "string" ? rec["id"].trim().slice(0, 64) : "";
+      const name = typeof rec["name"] === "string" ? rec["name"].trim().slice(0, 64) : "";
+      const author = typeof rec["author"] === "string" ? rec["author"].trim().slice(0, 64) : "";
+      const license =
+        typeof rec["license"] === "string" && rec["license"].trim()
+          ? rec["license"].trim().slice(0, 64)
+          : "MIT";
+      const targetEngine =
+        rec["targetEngine"] === "kokoro-82m" ||
+        rec["targetEngine"] === "qwen3-tts-0.6b" ||
+        rec["targetEngine"] === "qwen3-tts-1.7b"
+          ? rec["targetEngine"]
+          : "pocket-tts";
+      if (!packDir) {
+        return {
+          ok: false,
+          packDir: "",
+          packId: null,
+          signed: false,
+          filesWritten: [],
+          violations: ["packDir is required."],
+          message: "Specify a local folder path for the Voice Studio .anpack.",
+        };
+      }
+      try {
+        const {
+          assertSafeVoiceStudioPackDir,
+          assertValidSpeakerConsent,
+          buildVoiceStudioAnpack,
+        } = await import("../../core/voice/voiceStudioPack.ts");
+        const sealedDataDir = deps.dataDir?.() ?? defaultDataDir();
+        const safePackDir = await assertSafeVoiceStudioPackDir(packDir, sealedDataDir);
+        const consent = assertValidSpeakerConsent(rec["consent"]);
+        const req: VoiceStudioPackBuildRequest = {
+          packDir: safePackDir,
+          id,
+          name,
+          author,
+          license,
+          targetEngine,
+          ...(typeof rec["description"] === "string"
+            ? { description: rec["description"].trim().slice(0, 400) }
+            : {}),
+          ...(typeof rec["voiceDesignPrompt"] === "string"
+            ? { voiceDesignPrompt: rec["voiceDesignPrompt"].trim().slice(0, 400) }
+            : {}),
+          ...(typeof rec["defaultSpeed"] === "number" && Number.isFinite(rec["defaultSpeed"])
+            ? { defaultSpeed: rec["defaultSpeed"] }
+            : {}),
+          consent,
+        };
+        if (deps.buildVoiceStudioPack) return deps.buildVoiceStudioPack(req);
+        const built = await buildVoiceStudioAnpack({
+          packDir: req.packDir,
+          id: req.id,
+          name: req.name,
+          author: req.author,
+          license: req.license,
+          description: req.description,
+          targetEngine: req.targetEngine,
+          defaultSpeed: req.defaultSpeed,
+          voiceDesignPrompt: req.voiceDesignPrompt,
+          consent,
+          dataDir: sealedDataDir,
+        });
+        return {
+          ok: true,
+          packDir: built.packDir,
+          packId: built.manifest.id,
+          signed: built.signed,
+          filesWritten: built.filesWritten,
+          violations: [],
+          message: `Built data-only Voice Studio .anpack "${built.manifest.name}" (${built.filesWritten.length} files).`,
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return {
+          ok: false,
+          packDir,
+          packId: id || null,
+          signed: false,
+          filesWritten: [],
+          violations: [msg],
+          message: msg,
+        };
+      }
     },
   );
 }

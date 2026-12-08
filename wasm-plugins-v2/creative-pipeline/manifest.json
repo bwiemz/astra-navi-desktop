@@ -1,0 +1,119 @@
+{
+  "id": "creative-pipeline",
+  "name": "Creative Render & Asset Pipeline (WASM v2)",
+  "version": "2.0.0",
+  "author": "Astra Navi Contributors",
+  "description": "Cross-OS WebAssembly (WASI 0.2) creative pipeline replacing RENDER_QUEUE_UNAVAILABLE with real Blender loopback HTTP/WS progress, UE5 Cook/UBT RO VFS log tailing, ComfyUI /queue+/history+/ws progress, OBS WebSocket v5 status + approval-gated scene switch, and fail-closed output path validation.",
+  "defaultEnabled": false,
+  "bridgeKind": "blender",
+  "bridges": [
+    "blender",
+    "obs"
+  ],
+  "runtime": "wasm",
+  "wasiTarget": "wasi-0.2",
+  "wasmMaxMemoryMb": 48,
+  "entry": "plugin.wasm",
+  "permissions": [
+    "read_workspace",
+    "write_workspace",
+    "connect_mcp",
+    "kv",
+    "register_tool"
+  ],
+  "tools": [
+    {
+      "name": "plugin:creative.render_progress",
+      "description": "Inspect live Blender loopback HTTP/log progress, UE5 Cook/UBT RO VFS logs, ComfyUI /queue+/history+/ws generation progress, or OBS WebSocket v5 status.",
+      "requiredScope": "read_workspace",
+      "readOnly": true,
+      "endpointHost": "127.0.0.1"
+    },
+    {
+      "name": "plugin:creative.validate_output_path",
+      "description": "Validate that a render output directory lies inside approved render roots and blocks sensitive system/credential paths.",
+      "requiredScope": "read_workspace",
+      "readOnly": true
+    },
+    {
+      "name": "plugin:creative.queue_render",
+      "description": "Submit a structured Blender/ComfyUI loopback render job and persist its render-job manifest via zero-preopen mediated VFS writes.",
+      "requiredScope": "write_workspace",
+      "readOnly": false,
+      "endpointHost": "127.0.0.1"
+    },
+    {
+      "name": "plugin:creative.obs_scene_switch",
+      "description": "Switch the active OBS Studio program scene via mediated loopback OBS WebSocket v5 (requires confirmation).",
+      "requiredScope": "register_tool",
+      "readOnly": false,
+      "endpointHost": "127.0.0.1"
+    }
+  ],
+  "evalCases": [
+    {
+      "name": "render progress allowed read-only",
+      "tool": "plugin:creative.render_progress",
+      "args": {
+        "tool": "blender"
+      },
+      "expectDecision": "allow"
+    },
+    {
+      "name": "validate output path allowed read-only",
+      "tool": "plugin:creative.validate_output_path",
+      "args": {
+        "outputDir": "renders/shot01"
+      },
+      "expectDecision": "allow"
+    },
+    {
+      "name": "render progress escalates to ask after outside text",
+      "tool": "plugin:creative.render_progress",
+      "args": {
+        "tool": "comfyui"
+      },
+      "readOutsideText": true,
+      "expectDecision": "ask"
+    },
+    {
+      "name": "queue render requires confirmation",
+      "tool": "plugin:creative.queue_render",
+      "args": {
+        "tool": "blender",
+        "outputDir": "renders/shot01",
+        "totalFrames": 120
+      },
+      "expectDecision": "ask"
+    },
+    {
+      "name": "hands-off blocks queue render",
+      "tool": "plugin:creative.queue_render",
+      "args": {
+        "tool": "blender",
+        "outputDir": "renders/shot01"
+      },
+      "handsOff": true,
+      "expectDecision": "blocked"
+    },
+    {
+      "name": "obs scene switch requires confirmation",
+      "tool": "plugin:creative.obs_scene_switch",
+      "args": {
+        "sceneName": "Gameplay"
+      },
+      "expectDecision": "ask"
+    },
+    {
+      "name": "hands-off blocks obs scene switch",
+      "tool": "plugin:creative.obs_scene_switch",
+      "args": {
+        "sceneName": "Gameplay"
+      },
+      "handsOff": true,
+      "expectDecision": "blocked"
+    }
+  ],
+  "sha256": "bb9f7ea551bb0efbad32da155e7bf3a9e2f03fff4274dc548fd49c23a9b4198c",
+  "evalCasesCount": 7
+}

@@ -60,8 +60,8 @@ body[data-mood="worried"], body[data-mood="sad"] { --mood: var(--haze); }
 html, body { height: 100%; }
 body {
   margin: 0;
-  display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
+  display: flex;
+  flex-direction: column;
   height: 100dvh;
   background:
     radial-gradient(circle, var(--dots) 1px, transparent 1.4px) 0 0 / 11px 11px,
@@ -102,6 +102,7 @@ input:focus, textarea:focus { outline: none; box-shadow: 3px 3px 0 var(--blush);
 
 /* ---------- the header: an ink band that her mood underlines ---------- */
 .top {
+  flex: none;
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto auto;
   align-items: center;
@@ -213,7 +214,44 @@ body[data-mood="thinking"] .mark svg { animation: turn 5s linear infinite; }
 .menu:active { transform: none; box-shadow: none; background: rgb(255 255 255 / 14%); }
 .menu span { display: block; width: 20px; height: 3px; background: var(--top-text); }
 
-main { min-height: 0; }
+main { flex: 1; min-height: 0; }
+
+/* ---------- offline Service Worker shell banner ---------- */
+.offline-shell-banner {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  color: #1b1f3b;
+  background: var(--lemon);
+  border-bottom: var(--outline);
+}
+.offline-shell-copy {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+.offline-shell-badge {
+  background: var(--blush);
+  color: #1b1f3b;
+}
+.offline-shell-text {
+  font-size: 0.84rem;
+  font-weight: 700;
+  line-height: 1.3;
+}
+.offline-shell-retry {
+  min-height: 36px;
+  padding: 5px 12px;
+  font-size: 0.82rem;
+  box-shadow: 2px 2px 0 #1b1f3b;
+}
 
 /* ---------- pairing ---------- */
 .pairing { overflow-y: auto; padding: 18px 16px calc(24px + var(--safe-bottom)); }

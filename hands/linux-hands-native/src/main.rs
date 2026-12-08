@@ -1,3 +1,4 @@
+mod atspi;
 mod substrate;
 
 use std::collections::HashMap;
@@ -17,7 +18,7 @@ const MAX_LINE_BYTES: usize = 65_536;
 const MAX_JSON_DEPTH: usize = 32;
 const MAX_JSON_ITEMS: usize = 256;
 const MAX_STR_LEN: usize = 4096;
-const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug)]
 pub(crate) enum JsonVal {
@@ -305,7 +306,7 @@ pub(crate) fn has_binary(name: &str) -> bool {
     find_in_path(name).is_some()
 }
 
-fn run_argv_timeout(cmd: &str, args: &[&str], timeout: Duration) -> Result<(), String> {
+pub(crate) fn run_argv_timeout(cmd: &str, args: &[&str], timeout: Duration) -> Result<(), String> {
     let resolved = find_in_path(cmd).ok_or_else(|| format!("{cmd} not found on PATH"))?;
     let mut child = Command::new(&resolved)
         .args(args)
@@ -369,9 +370,103 @@ fn is_valid_key_token(s: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+fn wtype_modifier_name(token: &str) -> Option<&'static str> {
+    match token.to_ascii_lowercase().as_str() {
+        "ctrl" | "control" | "control_l" | "control_r" => Some("ctrl"),
+        "shift" | "shift_l" | "shift_r" => Some("shift"),
+        "alt" | "alt_l" | "alt_r" => Some("alt"),
+        "super" | "meta" | "win" | "logo" | "super_l" | "super_r" => Some("logo"),
+        "altgr" => Some("altgr"),
+        _ => None,
+    }
+}
+
+fn wtype_keysym_name(token: &str) -> String {
+    match token.to_ascii_lowercase().as_str() {
+        "enter" | "return" => "Return".to_string(),
+        "esc" | "escape" => "Escape".to_string(),
+        "tab" => "Tab".to_string(),
+        "space" => "space".to_string(),
+        "backspace" => "BackSpace".to_string(),
+        "del" | "delete" | "forwarddelete" => "Delete".to_string(),
+        "insert" => "Insert".to_string(),
+        "home" => "Home".to_string(),
+        "end" => "End".to_string(),
+        "pageup" | "page_up" => "Page_Up".to_string(),
+        "pagedown" | "page_down" => "Page_Down".to_string(),
+        "up" | "arrowup" => "Up".to_string(),
+        "down" | "arrowdown" => "Down".to_string(),
+        "left" | "arrowleft" => "Left".to_string(),
+        "right" | "arrowright" => "Right".to_string(),
+        "f1" => "F1".to_string(),
+        "f2" => "F2".to_string(),
+        "f3" => "F3".to_string(),
+        "f4" => "F4".to_string(),
+        "f5" => "F5".to_string(),
+        "f6" => "F6".to_string(),
+        "f7" => "F7".to_string(),
+        "f8" => "F8".to_string(),
+        "f9" => "F9".to_string(),
+        "f10" => "F10".to_string(),
+        "f11" => "F11".to_string(),
+        "f12" => "F12".to_string(),
+        _ => token.to_string(),
+    }
+}
+
+/// Builds proper `wtype` argv preserving held modifiers (`-M ctrl -k v -m ctrl`) and repeat counts.
+pub(crate) fn build_wtype_args(keys: &[String], times: i64) -> Vec<String> {
+    let repeat = times.clamp(1, 20) as usize;
+    let mut modifiers: Vec<&'static str> = Vec::new();
+    let mut main_keys: Vec<String> = Vec::new();
+
+    for key in keys {
+        if let Some(m) = wtype_modifier_name(key) {
+            if !modifiers.contains(&m) {
+                modifiers.push(m);
+            }
+        } else {
+            main_keys.push(wtype_keysym_name(key));
+        }
+    }
+
+    let mut args = Vec::new();
+    if main_keys.is_empty() {
+        // Modifier-only combo (e.g. ["super"]) -> press & release cleanly.
+        for _ in 0..repeat {
+            for &m in &modifiers {
+                args.push("-M".to_string());
+                args.push(m.to_string());
+            }
+            for &m in modifiers.iter().rev() {
+                args.push("-m".to_string());
+                args.push(m.to_string());
+            }
+        }
+        return args;
+    }
+
+    for &m in &modifiers {
+        args.push("-M".to_string());
+        args.push(m.to_string());
+    }
+    for _ in 0..repeat {
+        for k in &main_keys {
+            args.push("-k".to_string());
+            args.push(k.clone());
+        }
+    }
+    for &m in modifiers.iter().rev() {
+        args.push("-m".to_string());
+        args.push(m.to_string());
+    }
+    args
+}
+
 pub(crate) struct InputSessionGuard {
     injected_live: bool,
     has_xdotool: bool,
+    pub(crate) atspi: atspi::AtspiSession,
 }
 
 impl InputSessionGuard {
@@ -379,6 +474,7 @@ impl InputSessionGuard {
         Self {
             injected_live: false,
             has_xdotool,
+            atspi: atspi::AtspiSession::new(),
         }
     }
 
@@ -387,6 +483,7 @@ impl InputSessionGuard {
     }
 
     pub(crate) fn release_all(&mut self) {
+        self.atspi.switch_off();
         if !self.injected_live {
             return;
         }
@@ -483,7 +580,7 @@ pub(crate) fn handle_request(req: &HashMap<String, JsonVal>, guard: &mut InputSe
     let has_xdotool = has_binary("xdotool");
     let has_ydotool = has_binary("ydotool");
     let has_wtype = has_binary("wtype");
-    let has_busctl = has_binary("busctl");
+    let has_atspi = atspi::is_atspi_available();
     let has_uinput = Path::new("/dev/uinput").exists();
     let can_input = has_xdotool || has_ydotool || has_wtype || has_uinput;
     if has_xdotool {
@@ -492,26 +589,107 @@ pub(crate) fn handle_request(req: &HashMap<String, JsonVal>, guard: &mut InputSe
 
     match op {
         "hello" | "abilities" | "ping" => {
-            let problem = if has_busctl {
+            let problem = if has_atspi {
                 ""
             } else {
-                "busctl is unavailable for D-Bus introspection on this system."
+                "AT-SPI2 D-Bus session socket is unavailable on this system."
             };
             format!(
-                "{{\"id\":{id_str},\"ok\":true,\"switchOn\":false,\"backend\":\"linux-hands-native\",\"version\":{},\"controls\":{has_busctl},\"controlsProblem\":{},\"input\":{can_input}}}",
+                "{{\"id\":{id_str},\"ok\":true,\"switchOn\":{},\"backend\":\"linux-hands-native\",\"version\":{},\"controlsImplemented\":true,\"controls\":{has_atspi},\"atspiDbus\":{has_atspi},\"controlsProblem\":{},\"input\":{can_input}}}",
+                guard.atspi.is_switch_on(),
                 json_escape(VERSION),
                 json_escape(problem)
             )
         }
         "controls" => {
+            let pid = req.get("pid").and_then(|v| v.as_i64()).unwrap_or(0);
             let title = req.get("title").and_then(|v| v.as_str()).unwrap_or("");
-            format!(
-                "{{\"id\":{id_str},\"ok\":true,\"switchOn\":false,\"window\":{},\"controls\":[],\"more\":0,\"text\":[]}}",
-                json_escape(title)
-            )
+            let words = req
+                .get("words")
+                .or_else(|| req.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            match guard.atspi.list_controls(pid, title, words) {
+                Ok(res) => format!(
+                    "{{\"id\":{id_str},\"ok\":true,\"switchOn\":{},{}}}",
+                    guard.atspi.is_switch_on(),
+                    res.to_json_fields()
+                ),
+                Err(err) => format!(
+                    "{{\"id\":{id_str},\"ok\":false,\"switchOn\":{},\"error\":{}}}",
+                    guard.atspi.is_switch_on(),
+                    json_escape(&err)
+                ),
+            }
         }
-        "press" | "fill" => {
-            format!("{{\"id\":{id_str},\"ok\":false,\"switchOn\":false,\"error\":\"NOMATCH\"}}")
+        "press" => {
+            let pid = req.get("pid").and_then(|v| v.as_i64()).unwrap_or(0);
+            let title = req.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            let name = req.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let which = req
+                .get("which")
+                .and_then(|v| v.as_i64())
+                .and_then(|n| if n > 0 { Some(n as usize) } else { None });
+            match guard
+                .atspi
+                .press_control(pid, title, name, which, rehearse, has_xdotool)
+            {
+                Ok(res) => {
+                    let on_part = match res.on {
+                        Some(b) => format!(",\"on\":{b}"),
+                        None => String::new(),
+                    };
+                    let reh_part = if res.rehearsed {
+                        ",\"rehearsed\":true"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "{{\"id\":{id_str},\"ok\":true,\"switchOn\":{},\"pressed\":{{\"kind\":{},\"name\":{}}}{on_part}{reh_part}}}",
+                        guard.atspi.is_switch_on(),
+                        json_escape(&res.kind),
+                        json_escape(&res.name)
+                    )
+                }
+                Err(err) => format!(
+                    "{{\"id\":{id_str},\"ok\":false,\"switchOn\":{},\"error\":{}}}",
+                    guard.atspi.is_switch_on(),
+                    json_escape(&err)
+                ),
+            }
+        }
+        "fill" => {
+            let pid = req.get("pid").and_then(|v| v.as_i64()).unwrap_or(0);
+            let title = req.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            let name = req.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let which = req
+                .get("which")
+                .and_then(|v| v.as_i64())
+                .and_then(|n| if n > 0 { Some(n as usize) } else { None });
+            let text = req.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            match guard
+                .atspi
+                .fill_control(pid, title, name, which, text, rehearse)
+            {
+                Ok(res) => {
+                    let reh_part = if res.rehearsed {
+                        ",\"rehearsed\":true"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "{{\"id\":{id_str},\"ok\":true,\"switchOn\":{},\"filled\":{},\"now\":{}{reh_part}}}",
+                        guard.atspi.is_switch_on(),
+                        json_escape(&res.field),
+                        json_escape(&res.now)
+                    )
+                }
+                Err(err) => format!(
+                    "{{\"id\":{id_str},\"ok\":false,\"switchOn\":{},\"error\":{}}}",
+                    guard.atspi.is_switch_on(),
+                    json_escape(&err)
+                ),
+            }
         }
         "pointer" => {
             let Some(x) = req.get("x").and_then(|v| v.as_f64()) else {
@@ -665,9 +843,11 @@ pub(crate) fn handle_request(req: &HashMap<String, JsonVal>, guard: &mut InputSe
                 return format!("{{\"id\":{id_str},\"ok\":true,\"switchOn\":false}}");
             }
             if has_wtype {
-                let last = keys.last().cloned().unwrap_or_default();
+                let times = req.get("times").and_then(|v| v.as_i64()).unwrap_or(1).clamp(1, 20);
+                let wtype_args = build_wtype_args(&keys, times);
+                let wtype_refs: Vec<&str> = wtype_args.iter().map(|s| s.as_str()).collect();
                 guard.mark_injected();
-                if let Err(err) = run_argv_timeout("wtype", &["--", &last], SUBPROCESS_TIMEOUT) {
+                if let Err(err) = run_argv_timeout("wtype", &wtype_refs, SUBPROCESS_TIMEOUT) {
                     return format!(
                         "{{\"id\":{id_str},\"ok\":false,\"error\":{}}}",
                         json_escape(&err)
@@ -822,5 +1002,28 @@ mod tests {
         let resp_rest = handle_request(rest.as_obj().unwrap(), &mut guard);
         assert!(resp_rest.contains("\"ok\":true"));
         assert!(!guard.injected_live);
+    }
+
+    #[test]
+    fn builds_wtype_modifier_combos_and_special_keys() {
+        assert_eq!(
+            build_wtype_args(&["ctrl".to_string(), "v".to_string()], 1),
+            vec!["-M", "ctrl", "-k", "v", "-m", "ctrl"]
+        );
+        assert_eq!(
+            build_wtype_args(
+                &["ctrl".to_string(), "shift".to_string(), "s".to_string()],
+                1
+            ),
+            vec!["-M", "ctrl", "-M", "shift", "-k", "s", "-m", "shift", "-m", "ctrl"]
+        );
+        assert_eq!(
+            build_wtype_args(&["super".to_string(), "enter".to_string()], 2),
+            vec!["-M", "logo", "-k", "Return", "-k", "Return", "-m", "logo"]
+        );
+        assert_eq!(
+            build_wtype_args(&["escape".to_string()], 1),
+            vec!["-k", "Escape"]
+        );
     }
 }

@@ -583,6 +583,17 @@ function shapeProblems(value: unknown, shape: Shape, path: string): string[] {
  */
 export const STARTUP_REASON_CODES: readonly string[] = ["tray"];
 
+/**
+ * Closed fallback reason codes `gpu-backend-state.json` may record when opt-in WebGPU falls
+ * back to WebGL2 (`WebGpuFallbackReason` of src/core/safeMode.ts): never free text or paths.
+ */
+export const WEBGPU_FALLBACK_REASON_CODES: readonly string[] = [
+  "init-failed",
+  "device-lost",
+  "unsupported-adapter",
+  "shader-compile-failed",
+];
+
 /** The KDF settings written beside a wrapped key (an older file has none). */
 const KDF_PARAMS_SHAPE: Readonly<Record<"scrypt" | "hkdf", Shape>> = {
   scrypt: {
@@ -660,6 +671,16 @@ const STARTUP_STATE_SHAPE: Shape = {
     consecutiveCrashes: { t: "int", min: 0, max: 1000 },
     safeMode: { t: "bool" },
     manualReason: oneOf([null, ...STARTUP_REASON_CODES]),
+  },
+};
+
+const GPU_BACKEND_STATE_SHAPE: Shape = {
+  t: "obj",
+  fields: {
+    backend: oneOf(["webgl2", "webgpu"]),
+    webgpuDisabled: { t: "bool" },
+    fallbackReason: oneOf([null, ...WEBGPU_FALLBACK_REASON_CODES]),
+    failureCount: { t: "int", min: 0, max: 1000 },
   },
 };
 
@@ -953,6 +974,14 @@ export const DATA_DIR_LAYOUT: readonly Expected[] = [
     viaTemp: true,
     reason:
       "What stops a start that keeps crashing, read before her key is: a count, a yes or no, a code.",
+  },
+  {
+    match: /^gpu-backend-state\.json$/,
+    kind: "readable",
+    shape: GPU_BACKEND_STATE_SHAPE,
+    viaTemp: true,
+    reason:
+      "Durable opt-in WebGPU -> WebGL2 fallback latch, read before her key is: backend enum, boolean, closed reason code, count.",
   },
   {
     match: new RegExp(String.raw`^${ASIDE}key-slots\.json$`),
@@ -1833,6 +1862,7 @@ const RANDOM_ID = {
   order: { t: "id", shape: /^w-[0-9a-f]{6}$/ } as ColumnRule,
   connectorItem: { t: "connector-id" } as ColumnRule,
   connectorSetAside: { t: "id", shape: /^sa-[0-9a-f]{16}$/ } as ColumnRule,
+  dreamingJournal: { t: "id", shape: /^dj-[0-9a-f]{16}$/ } as ColumnRule,
 };
 
 /** The markers her program notes in `brought_over`, from the code that writes each. */
@@ -2022,6 +2052,14 @@ export const HER_DB_COLUMNS: Record<string, Record<string, ColumnRule>> = {
     entry_hash: CHAIN,
     meta: meta("cost_audit", "seq"),
   },
+  dreaming_journal: {
+    id: RANDOM_ID.dreamingJournal,
+    meta: meta("dreaming_journal", "id"),
+  },
+  dreaming_tombstones: {
+    fingerprint: DIGEST,
+    meta: meta("dreaming_tombstones", "fingerprint"),
+  },
   sqlite_sequence: { name: { t: "fixed", values: ["screen_timeline"] }, seq: INTEGER },
 };
 
@@ -2154,7 +2192,7 @@ export function dbContextShapes(
     /^cost:\d+:(?:seen_summary|disclosed_targets)$/,
     /^vector$/,
     new RegExp(
-      `^meta:[a-z_]+:(?:\\d+|w-[0-9a-f]{6}|[0-9a-f]{8}|edge-[0-9a-f]{10}|or-[0-9a-f]{8}|${conn}|hm1:[0-9a-f]{64}|memory)(?:\\|(?:hm1:[0-9a-f]{64}|memory))*$`,
+      `^meta:[a-z_]+:(?:\\d+|w-[0-9a-f]{6}|[0-9a-f]{8}|edge-[0-9a-f]{10}|or-[0-9a-f]{8}|dj-[0-9a-f]{16}|${conn}|hm1:[0-9a-f]{64}|memory)(?:\\|(?:hm1:[0-9a-f]{64}|memory))*$`,
     ),
   ];
 }

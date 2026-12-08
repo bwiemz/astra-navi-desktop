@@ -69,11 +69,13 @@ import {
 import {
   createLiveUndoChipsController,
   createMissionHudController,
+  createStatusPillGrantShield,
   type LiveUndoChipsController,
   type MissionHudController,
   type MissionHudUpdate,
   type SnapshotCapturedEvent,
   type SnapshotUndoResult,
+  type StatusPillGrantShieldController,
 } from "./stageHud.ts";
 import type { CortanaHologramOptions } from "./hologramShader.ts";
 import { HologramWebcamDriver, type WebcamWorkerPortLike } from "./hologramWebcam.ts";
@@ -107,6 +109,13 @@ interface Phase1StageBridgeHooks {
   missionAction?: (action: "pause" | "resume" | "cancel", missionId: string) => void | Promise<void>;
   onSnapshotCaptured?: (listener: (event: SnapshotCapturedEvent) => void) => unknown;
   undoSnapshot?: (snapshotId: string) => Promise<SnapshotUndoResult>;
+  revokeAllGrants?: () => Promise<{
+    ok: boolean;
+    revokedCount: number;
+    activeCount: number;
+    elapsedMs: number;
+  }>;
+  onGrantsChanged?: (listener: (payload: { activeCount: number; reason?: string }) => void) => unknown;
 }
 
 declare global {
@@ -224,6 +233,7 @@ let toolStepsThisTurn = false;
 let avatarOnly = false;
 let missionHud: MissionHudController | null = null;
 let liveUndoChips: LiveUndoChipsController | null = null;
+let grantShield: StatusPillGrantShieldController | null = null;
 let clickThrough = false;
 let windowMode: "floating" | "solid-docked" = "floating";
 let quietMode = false;
@@ -1787,6 +1797,9 @@ function onPresence(presence: Presence): void {
   asleep = presence.asleep;
   asleepFor = presence.asleep ? (presence.asleepFor ?? null) : null;
   activeJobsCount = presence.activeJobs ?? 0;
+  if (presence.activeGrants !== undefined) {
+    grantShield?.setActiveCount(presence.activeGrants);
+  }
   if (presence.contextTainted !== undefined) {
     setContextTainted(presence.contextTainted);
   }
@@ -2783,6 +2796,20 @@ async function start(): Promise<void> {
     });
     phase1Bridge.onSnapshotCaptured?.((event) => {
       liveUndoChips?.pushSnapshot(event);
+    });
+  }
+  const grantRevokeBtn = document.getElementById("status-grant-revoke") as HTMLButtonElement | null;
+  if (grantRevokeBtn) {
+    grantShield = createStatusPillGrantShield(grantRevokeBtn, {
+      onRevokeAll: async () => {
+        if (typeof phase1Bridge.revokeAllGrants === "function") {
+          return phase1Bridge.revokeAllGrants();
+        }
+        return { ok: true, activeCount: 0 };
+      },
+    });
+    phase1Bridge.onGrantsChanged?.((payload) => {
+      grantShield?.setActiveCount(payload.activeCount);
     });
   }
   phase1Bridge.onDesktopCursorDirection?.((dir) => {

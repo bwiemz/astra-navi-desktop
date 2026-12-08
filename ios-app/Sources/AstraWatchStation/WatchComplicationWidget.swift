@@ -1,4 +1,7 @@
 #if os(watchOS) && canImport(WidgetKit)
+#if canImport(ActivityKit)
+import ActivityKit
+#endif
 import AstraStationCore
 import SwiftUI
 import WidgetKit
@@ -7,10 +10,16 @@ import WidgetKit
 public struct WatchComplicationEntry: TimelineEntry {
     public let date: Date
     public let snapshot: CompanionWidgetSnapshot
+    public let mirroredLiveActivity: AstraLiveActivitySnapshotState?
 
-    public init(date: Date = Date(), snapshot: CompanionWidgetSnapshot) {
+    public init(
+        date: Date = Date(),
+        snapshot: CompanionWidgetSnapshot,
+        mirroredLiveActivity: AstraLiveActivitySnapshotState? = AstraLiveActivitySnapshotState.load()
+    ) {
         self.date = date
         self.snapshot = snapshot
+        self.mirroredLiveActivity = mirroredLiveActivity
     }
 }
 
@@ -55,7 +64,13 @@ public struct WatchComplicationProvider: TimelineProvider {
             }
             let nextRefresh = Calendar.current.date(byAdding: .minute, value: 15, to: Date()) ?? Date().addingTimeInterval(900)
             let timeline = Timeline(
-                entries: [WatchComplicationEntry(date: Date(), snapshot: snapshot)],
+                entries: [
+                    WatchComplicationEntry(
+                        date: Date(),
+                        snapshot: snapshot,
+                        mirroredLiveActivity: AstraLiveActivitySnapshotState.load()
+                    ),
+                ],
                 policy: .after(nextRefresh)
             )
             completion(timeline)
@@ -171,6 +186,11 @@ public struct WatchComplicationEntryView: View {
                             .font(.caption2)
                             .foregroundStyle(.cyan)
                             .lineLimit(1)
+                    } else if let mirrored = entry.mirroredLiveActivity {
+                        Text("\(mirrored.badgeTitle): \(mirrored.headline)")
+                            .font(.caption2)
+                            .foregroundStyle(mirrored.isLiveStreamActive ? Color.cyan : Color.orange)
+                            .lineLimit(1)
                     } else if let title = entry.snapshot.activeMissionTitle {
                         Text("\(title) \(entry.snapshot.activeMissionDoneSteps)/\(entry.snapshot.activeMissionTotalSteps)")
                             .font(.caption2)
@@ -226,4 +246,94 @@ public struct WatchComplicationWidget: Widget {
         ])
     }
 }
+
+/// Compact watchOS 11 Smart Stack surface rendering a mirrored iPhone Live Activity snapshot
+/// (`voiceCall`, `missionActive`, `dockedMonitoring`, or honest `snapshotSuspended`).
+public struct WatchSmartStackLiveActivityView: View {
+    public let state: AstraLiveActivitySnapshotState
+
+    public init(state: AstraLiveActivitySnapshotState) {
+        self.state = state
+    }
+
+    public var body: some View {
+        HStack(spacing: 8) {
+            WatchMoodFaceView(
+                mood: state.mood,
+                status: state.isLiveStreamActive ? .missionRunning : .ready,
+                size: 34
+            )
+            VStack(alignment: .leading, spacing: 2) {
+                Text(state.badgeTitle)
+                    .font(.caption2.bold())
+                    .foregroundStyle(state.isLiveStreamActive ? Color.cyan : Color.orange)
+                    .lineLimit(1)
+                Text(state.headline)
+                    .font(.caption2)
+                    .lineLimit(1)
+                if state.progress > 0 {
+                    ProgressView(value: state.progress, total: 1.0)
+                        .tint(.cyan)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+#if canImport(ActivityKit)
+/// watchOS 11+ Smart Stack Live Activity mirroring configuration using `.supplementalActivityFamilies([.small])`
+/// when `ActivityKit` is available on the watchOS SDK (paired with iOS 18 `AstraSmartStackLiveActivityWidget`).
+@available(watchOS 11.0, *)
+public struct WatchMirroredLiveActivityAttributes: ActivityAttributes {
+    public struct ContentState: Codable, Hashable, Sendable {
+        public var snapshot: AstraLiveActivitySnapshotState
+
+        private enum CodingKeys: String, CodingKey {
+            case snapshot
+        }
+
+        public init(snapshot: AstraLiveActivitySnapshotState) {
+            self.snapshot = snapshot
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            snapshot = try c.decode(AstraLiveActivitySnapshotState.self, forKey: .snapshot)
+        }
+    }
+
+    public var stationName: String
+
+    public init(stationName: String = "Astra Station") {
+        self.stationName = stationName
+    }
+}
+
+@available(watchOS 11.0, *)
+public struct WatchSmartStackMirroredActivityWidget: Widget {
+    public init() {}
+
+    public var body: some WidgetConfiguration {
+        ActivityConfiguration(for: WatchMirroredLiveActivityAttributes.self) { context in
+            WatchSmartStackLiveActivityView(state: context.state.snapshot)
+        } dynamicIsland: { context in
+            DynamicIsland {
+                DynamicIslandExpandedRegion(.bottom) {
+                    WatchSmartStackLiveActivityView(state: context.state.snapshot)
+                }
+            } compactLeading: {
+                Image(systemName: context.state.snapshot.phase == .voiceCall ? "waveform" : "sparkles")
+            } compactTrailing: {
+                Text(context.state.snapshot.badgeTitle)
+                    .font(.caption2)
+            } minimal: {
+                Image(systemName: "sparkles")
+            }
+        }
+        .supplementalActivityFamilies([.small])
+    }
+}
+#endif
 #endif

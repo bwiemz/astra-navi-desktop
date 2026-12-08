@@ -647,6 +647,7 @@ class CascadeAwareSession implements ChatSessionLike {
   }
 
   async prompt(text: string, options?: ChatSessionPromptOptions): Promise<string> {
+    if (options?.omniAudio) this.readLocalOnly = true;
     const primaryReply = await this.primary.prompt(text, options);
     if (!this.cascadeController.getConfig().enabled || !this.escalateSessionFactory) {
       return primaryReply;
@@ -699,8 +700,11 @@ class CascadeAwareSession implements ChatSessionLike {
         ? scrubTextForCloud(rawStitchedPrompt, new Map(), this.home, this.userName)
         : rawStitchedPrompt;
       let escalatedReply: string;
+      const escalationOptions: ChatSessionPromptOptions | undefined = options?.omniAudio
+        ? { ...options, omniAudio: null }
+        : options;
       try {
-        escalatedReply = await target.session.prompt(stitchedPrompt, options);
+        escalatedReply = await target.session.prompt(stitchedPrompt, escalationOptions);
       } catch (error) {
         // Refused before anything was sent (no consent for that model): the reply already
         // given stands.

@@ -56,7 +56,7 @@ import type {
 } from "../core/sync/syncPairing.ts";
 import { BRAIN_MODELS, MOE_WORKSTATION_MODELS } from "../core/models.ts";
 import { type MemoryStore } from "../core/memory.ts";
-import type { DreamingReport } from "../core/memoryDreamer.ts";
+import type { DreamingReport, MemoryDreamer } from "../core/memoryDreamer.ts";
 import { type MigrationImportReport, type MigrationSourceKind } from "../core/migrationImport.ts";
 import { type SkillIndexEntry } from "../core/skillMdLoader.ts";
 import { CONNECTOR_KINDS, CONNECTOR_SCOPE_PROMPTS, connectorConfigKey, type MemoryConnectorManager } from "../core/memoryConnectors/index.ts";
@@ -116,6 +116,7 @@ import {
   DEFAULT_LIVE_SUBTITLES_OFF_DETAIL,
   DEFAULT_LIVE_SUBTITLES_STATUS,
 } from "../shared/liveSubtitles.ts";
+import type { AcousticClassifierStatusView } from "../shared/phase3SettingsIpc.ts";
 import { DEFAULT_PERCH_OFF_DETAIL } from "../shared/windowPerching.ts";
 import { setStartAtLogin } from "./loginStart.ts";
 import { buildMcpServerViews } from "./mcpIpc.ts";
@@ -126,6 +127,7 @@ import {
 import { registerCloudCascadeIpc, resolveProbeApiKey } from "./settingsHandlers/cloudCascadeIpc.ts";
 import { registerCompanionSoulIpc } from "./settingsHandlers/companionSoulIpc.ts";
 import { registerConnectorsSyncIpc } from "./settingsHandlers/connectorsSyncIpc.ts";
+import { registerDreamingIpc } from "./settingsHandlers/dreamingIpc.ts";
 import { registerMissionRecoveryIpc } from "./settingsHandlers/missionRecoveryIpc.ts";
 import { registerSecurityGrantsIpc } from "./settingsHandlers/securityGrantsIpc.ts";
 import {
@@ -242,6 +244,7 @@ export interface SettingsIpcDeps {
   connectorManager?(): MemoryConnectorManager | null;
   onConnectorsChanged?(): Promise<void>;
   dreamingStatus?(): DreamingStatusView;
+  memoryDreamer?(): MemoryDreamer | null;
   onDreamingChanged?(): void;
   runDreamingNow?(): Promise<DreamingReport>;
   offlineState?(): OfflineState | null;
@@ -328,6 +331,8 @@ export interface SettingsIpcDeps {
   guidedCoach?(): GuidedCoach | null;
   attentionArbiter?(): AttentionArbiter | null;
   isFullscreenGameActive?(): boolean;
+  acousticClassifierStatus?(): Promise<AcousticClassifierStatusView> | AcousticClassifierStatusView;
+  setAcousticClassifierEnabled?(enabled: boolean): Promise<AcousticClassifierStatusView>;
   latestTtfaMs?(): number | null;
   latestAecErleDb?(): number | null;
   approveMissionRecovery?(
@@ -2266,6 +2271,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       selectMicDevice: deps.selectMicDevice,
       callHushingState: deps.callHushingState,
       expressiveTtsStatus: deps.expressiveTtsStatus,
+      dataDir: deps.dataDir,
     });
 
     registerCompanionSoulIpc({
@@ -2345,6 +2351,8 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       contextPulse: deps.contextPulse,
       guidedCoach: deps.guidedCoach,
       isFullscreenGameActive: deps.isFullscreenGameActive,
+      acousticClassifierStatus: deps.acousticClassifierStatus,
+      setAcousticClassifierEnabled: deps.setAcousticClassifierEnabled,
     });
 
     registerSecurityGrantsIpc({
@@ -2392,6 +2400,18 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       syncRunNow: deps.syncRunNow,
       syncUnpairPeer: deps.syncUnpairPeer,
       revokeDeviceEverywhere: deps.revokeDeviceEverywhere,
+    });
+
+    registerDreamingIpc({
+      assertSettingsWindow,
+      assertDataUnlocked,
+      settingsView,
+      memoryDreamer: deps.memoryDreamer,
+      memoryStore: deps.memoryStore,
+      openLoops: deps.openLoops,
+      recall: deps.recall,
+      onMemoryChanged: deps.onMemoryChanged,
+      attachedClient: deps.attachedClient,
     });
 
     registerTailscaleMeshIpc({

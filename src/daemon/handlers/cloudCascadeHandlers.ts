@@ -95,6 +95,7 @@ import {
   isVramBudgetProfileSetting,
   selectGgufFromHfTree,
 } from "../../shared/customBrainIpc.ts";
+import { ALL_OPENAI_SERVER_PRESET_IDS } from "../../shared/openaiPresets.ts";
 import type { DaemonIpcServer, DaemonRpcHandler } from "../ipcServer.ts";
 
 /** Whether her notes are found by meaning (the recall model) or by their words only. */
@@ -122,12 +123,7 @@ const VALID_ROUTING_MODES: readonly RoutingMode[] = [
   "cloud-redacted",
   "cloud-allowed",
 ];
-const VALID_OPENAI_PRESETS: readonly OpenAiServerPreset[] = [
-  "ollama",
-  "lm-studio",
-  "llama-server",
-  "custom",
-];
+const VALID_OPENAI_PRESETS: readonly OpenAiServerPreset[] = ALL_OPENAI_SERVER_PRESET_IDS;
 
 export function isValidProviderKind(value: string): value is ProviderKind {
   return (VALID_PROVIDER_KINDS as readonly string[]).includes(value);
@@ -285,6 +281,8 @@ export function createCloudCascadeHandlers(
                 deps.config.value.idleUnloadMinutes > 0
                   ? deps.config.value.idleUnloadMinutes * 60_000
                   : 0,
+              handsOff: deps.config.value.handsOff === true,
+              dataDir: deps.dataPath,
             };
           },
           extraBinDirs: [join(deps.dataPath, "bin")],
@@ -292,6 +290,8 @@ export function createCloudCascadeHandlers(
             deps.config.value.idleUnloadMinutes > 0
               ? deps.config.value.idleUnloadMinutes * 60_000
               : 0,
+          isHandsOff: () => deps.config.value.handsOff === true,
+          dataDir: deps.dataPath,
           ...(resourceGovernor ? { resourceGovernor } : {}),
           gpuBusy: () => (deps.getGameWatch()?.current()?.game ?? null) !== null,
           fetchImpl: deps.fetchImpl,

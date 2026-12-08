@@ -232,6 +232,19 @@ const bridge: AichanBridge = {
       restoredCount?: number;
       message?: string;
     }>,
+  revokeAllGrants: () =>
+    ipcRenderer.invoke("stage:revoke-all-grants") as Promise<{
+      ok: boolean;
+      revokedCount: number;
+      activeCount: number;
+      elapsedMs: number;
+    }>,
+  onGrantsChanged: (listener) => {
+    ipcRenderer.on(
+      "stage:grants-changed",
+      (_event, payload: { activeCount: number; reason?: string }) => listener(payload),
+    );
+  },
 };
 
 contextBridge.exposeInMainWorld("aichan", bridge);

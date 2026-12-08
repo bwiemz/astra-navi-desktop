@@ -3292,4 +3292,92 @@ describe("Phase 3 PWA Companion Parity: SSE reconnect badge, catch-up refresh, m
     expect(page.byId("voice-interrupt").hidden).toBe(true);
     expect(JSON.parse(String(wsSent[wsSent.length - 1]))).toMatchObject({ type: "interrupt" });
   });
+
+  it("composites MIT sample-2d-rig SVG layers from live SSE mood/viseme events and toggles #offline-shell-banner across disconnect/reconnect", async () => {
+    const drawn: string[] = [];
+    class FakeImage {
+      decoding = "async";
+      complete = false;
+      naturalWidth = 0;
+      width = 0;
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      private _src = "";
+      get src(): string {
+        return this._src;
+      }
+      set src(url: string) {
+        this._src = url;
+        this.complete = true;
+        this.naturalWidth = 512;
+        this.width = 512;
+        if (this.onload) this.onload();
+      }
+    }
+
+    const page = openPage({
+      paired: true,
+      windowExtras: { Image: FakeImage },
+    });
+    const canvas = page.byId("pocket-avatar") as unknown as {
+      width: number;
+      height: number;
+      getContext?: (kind: string) => Record<string, unknown>;
+    };
+    canvas.width = 220;
+    canvas.height = 220;
+    canvas.getContext = () => ({
+      clearRect: () => undefined,
+      save: () => undefined,
+      restore: () => undefined,
+      translate: () => undefined,
+      rotate: () => undefined,
+      scale: () => undefined,
+      drawImage: (img: { src: string }) => {
+        drawn.push(img.src);
+      },
+      globalAlpha: 1,
+    });
+
+    await settle();
+    await page.signIn();
+    const stream = page.streams[0];
+    if (!stream) throw new Error("expected live /events stream");
+    stream.open();
+    await settle();
+
+    expect(page.byId("offline-shell-banner").hidden).toBe(true);
+    expect(page.byId("pocket-stage").dataset["rig"]).toBe("sample-2d-rig");
+
+    // Live mood + text streaming drives expr_happy.svg + mouth_o.svg in exact z-order
+    stream.sendTogether([
+      { type: "mood", mood: "happy" },
+      { type: "reply-start" },
+      { type: "text", delta: "Hello" },
+    ]);
+    await settle();
+    const lastFrame = drawn.slice(-7);
+    expect(lastFrame).toEqual([
+      "/assets/sample-2d-rig/layers/base.svg",
+      "/assets/sample-2d-rig/layers/body.svg",
+      "/assets/sample-2d-rig/layers/blush.svg",
+      expect.stringMatching(/^\/assets\/sample-2d-rig\/layers\/eyes_(?:open|blink)\.svg$/),
+      "/assets/sample-2d-rig/layers/brows.svg",
+      "/assets/sample-2d-rig/layers/mouth_o.svg",
+      "/assets/sample-2d-rig/layers/expr_happy.svg",
+    ]);
+
+    // Stream drop -> #offline-shell-banner surfaces; manual Reconnect clears it when stream returns
+    stream.end();
+    await settle();
+    expect(page.byId("offline-shell-banner").hidden).toBe(false);
+
+    page.byId("offline-shell-retry").click();
+    await settle();
+    const retryStream = page.streams[page.streams.length - 1];
+    if (!retryStream || retryStream === stream) throw new Error("expected reconnect stream");
+    retryStream.open();
+    await settle();
+    expect(page.byId("offline-shell-banner").hidden).toBe(true);
+  });
 });

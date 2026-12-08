@@ -76,6 +76,8 @@ final class WatchStationClient {
         final String expression;
         final String status;
         final String activeMissionTitle;
+        final int missionDoneSteps;
+        final int missionTotalSteps;
         final int pendingApprovalsCount;
         final String approvalId;
         final String approvalTitle;
@@ -91,6 +93,8 @@ final class WatchStationClient {
                 String expression,
                 String status,
                 String activeMissionTitle,
+                int missionDoneSteps,
+                int missionTotalSteps,
                 int pendingApprovalsCount,
                 String approvalId,
                 String approvalTitle,
@@ -104,6 +108,8 @@ final class WatchStationClient {
             this.expression = expression;
             this.status = status;
             this.activeMissionTitle = activeMissionTitle;
+            this.missionDoneSteps = Math.max(0, missionDoneSteps);
+            this.missionTotalSteps = Math.max(0, missionTotalSteps);
             this.pendingApprovalsCount = pendingApprovalsCount;
             this.approvalId = approvalId;
             this.approvalTitle = approvalTitle;
@@ -121,6 +127,8 @@ final class WatchStationClient {
                     "offline",
                     "offline",
                     "",
+                    0,
+                    0,
                     0,
                     "",
                     "",
@@ -250,6 +258,8 @@ final class WatchStationClient {
             String state = json.optString("status", "idle");
             JSONObject mission = json.optJSONObject("activeMission");
             String missionTitle = mission == null ? "" : mission.optString("title", "");
+            int missionDone = mission == null ? 0 : Math.max(0, mission.optInt("doneSteps", 0));
+            int missionTotal = mission == null ? 0 : Math.max(0, mission.optInt("totalSteps", 0));
             int approvalsCount = Math.max(0, json.optInt("pendingApprovalsCount", 0));
             String approvalId = "";
             String approvalTitle = "";
@@ -322,6 +332,8 @@ final class WatchStationClient {
                             expression,
                             state,
                             missionTitle,
+                            missionDone,
+                            missionTotal,
                             approvalsCount,
                             approvalId,
                             approvalTitle,

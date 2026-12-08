@@ -35,6 +35,8 @@ export interface CoachOverlayRenderPayload {
   ariaAnnouncement: string;
   reanchorRequired: boolean;
   viewport: { width: number; height: number };
+  /** False when OS compositor transparency is unavailable, activating opaque-canvas fallback (`EM-5b`). */
+  compositorTransparent?: boolean;
 }
 
 export interface CoachOverlayWindowLike {

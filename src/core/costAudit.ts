@@ -1585,6 +1585,22 @@ export function registerSafetySubsystem(
         const tools = Array.isArray(rec["tools"])
           ? rec["tools"].filter((t): t is string => typeof t === "string")
           : [];
+        const liveBrain = attachedBrain ?? daemon.getBrain();
+        const brainGrantCtx = liveBrain?.getGrantIssuanceContext();
+        const liveHandsOff =
+          daemon.getConfigStore().value.handsOff === true ||
+          brainGrantCtx?.handsOff === true ||
+          rec["handsOff"] === true;
+        const liveVaultLocked = daemon.isLocked() || rec["vaultLocked"] === true;
+        const liveAway = brainGrantCtx?.away === true || rec["away"] === true;
+        const liveReadOutsideText =
+          brainGrantCtx?.readOutsideText === true || rec["readOutsideText"] === true;
+        const liveAudioTaint = brainGrantCtx?.audioTaint === true || rec["audioTaint"] === true;
+        const liveContextPulseTaint =
+          brainGrantCtx?.contextPulseTaint === true || rec["contextPulseTaint"] === true;
+        const liveVisualTaint = brainGrantCtx?.visualTaint === true || rec["visualTaint"] === true;
+        const liveMcpTaint = brainGrantCtx?.mcpTaint === true || rec["mcpTaint"] === true;
+
         const input: IssueCapabilityGrantInput = {
           taskId,
           principal,
@@ -1610,11 +1626,46 @@ export function registerSafetySubsystem(
           ...(rec["allowUnderReadOutsideText"] === true
             ? { allowUnderReadOutsideText: true }
             : {}),
+          ...(rec["trustTier"] === "scoped" || rec["trustTier"] === "legacy"
+            ? { trustTier: rec["trustTier"] }
+            : {}),
+          ...(rec["callerOrigin"] === "pc-local" ||
+          rec["callerOrigin"] === "mobile" ||
+          rec["callerOrigin"] === "remote" ||
+          rec["callerOrigin"] === "peer"
+            ? { callerOrigin: rec["callerOrigin"] }
+            : {}),
+          ...(liveAway ? { away: true } : {}),
+          ...(rec["remote"] === true ? { remote: true } : {}),
+          ...(liveHandsOff ? { handsOff: true } : {}),
+          ...(liveVaultLocked ? { vaultLocked: true } : {}),
+          ...(liveReadOutsideText ? { readOutsideText: true } : {}),
+          ...(liveAudioTaint ? { audioTaint: true } : {}),
+          ...(liveContextPulseTaint ? { contextPulseTaint: true } : {}),
+          ...(liveVisualTaint ? { visualTaint: true } : {}),
+          ...(liveMcpTaint ? { mcpTaint: true } : {}),
           home: daemon.getEnvironment()?.home ?? homedir(),
           ...(workspaceDir ? { workspace: workspaceDir } : {}),
         };
         const grant = grantStore.issue(input);
         return { ok: true, grant };
+      },
+      "safety.revokeAll": (params, ctx) => {
+        const principal = ctx.principal?.trim();
+        if (!principal) {
+          throw new Error("safety.revokeAll requires an authenticated client principal.");
+        }
+        const rec = (typeof params === "object" && params !== null ? params : {}) as Record<
+          string,
+          unknown
+        >;
+        const reason =
+          typeof rec["reason"] === "string" && rec["reason"].trim()
+            ? rec["reason"].trim().slice(0, 120)
+            : "rpc";
+        const result = grantStore.revokeAll(reason);
+        attachedBrain?.revokeAllGrants(reason);
+        return { ok: true, ...result };
       },
       "safety.revoke": (params, ctx) => {
         const principal = ctx.principal?.trim();

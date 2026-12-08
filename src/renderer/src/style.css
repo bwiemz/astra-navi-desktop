@@ -326,9 +326,9 @@ body:not([data-mood="neutral"]) {
   position: absolute;
   right: 20px;
   width: 404px;
-  bottom: calc(var(--stage-height) - 22px);
+  bottom: calc(var(--stage-height) - 10px);
   /* Everything above her head, less a margin: the reply scrolls inside this. */
-  max-height: calc(100vh - var(--stage-height) + 8px);
+  max-height: calc(100vh - var(--stage-height) - 4px);
   display: flex;
   flex-direction: column;
   background: var(--paper);
@@ -1575,6 +1575,36 @@ body[data-click-through="true"] .controls-island:focus-within {
 
 .status-stop:hover {
   background: var(--lemon);
+}
+
+.status-grant-revoke {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  padding: 0;
+  border: 1.5px solid var(--ink);
+  border-radius: 999px;
+  background: #fff3c4;
+  cursor: pointer;
+}
+
+.status-grant-revoke[hidden] {
+  display: none;
+}
+
+.status-grant-revoke:hover {
+  background: #ffb0c2;
+}
+
+.status-grant-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 2px 2px 4px 4px;
+  background: #d97706;
+  border: 1px solid var(--ink);
 }
 
 /* Active-only collapsible Mission Progress HUD pill (ZERO permanent chrome when idle). */

@@ -445,6 +445,8 @@ export function detectForbiddenSyncTaint(value: Record<string, unknown>): string
     value["tainted"] === true ||
     value["trust"] === "untrusted" ||
     value["provenanceClass"] === "outside_tainted" ||
+    value["provenanceClass"] === "passive_os_event" ||
+    value["sourceKind"] === "passive_os_event" ||
     value["connectorKind"] !== undefined ||
     value["turnOfferedMcp"] === true
   ) {
@@ -784,6 +786,9 @@ function episodeWithheld(ep: EpisodeRecord, exclusion: ExclusionPolicy | undefin
   if (ep.validUntil !== null && ep.validUntil !== undefined) return "no longer current";
   if (
     ep.provenanceClass === "outside_tainted" ||
+    ep.provenanceClass === "passive_os_event" ||
+    ep.passiveOsEvent === true ||
+    ep.sourceKind === "passive_os_event" ||
     ep.activeApp === "screen_timeline" ||
     ep.contextBucket.startsWith("connector:")
   ) {

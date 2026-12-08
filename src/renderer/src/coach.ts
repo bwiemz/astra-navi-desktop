@@ -1,6 +1,10 @@
 import "./coach.css";
 import type { CoachOverlayRenderPayload } from "../../main/guidedCoachOverlay.ts";
 import type { CoachOverlayBridge } from "../../preload/coach.ts";
+import {
+  renderGuidedCoachVisuals,
+  type GuidedCoachVisualMode,
+} from "./guidedCoachOverlay.ts";
 
 declare global {
   interface Window {
@@ -20,9 +24,21 @@ export interface CoachOverlayDebugSnapshot {
   targetVerified: boolean;
   reanchorRequired: boolean;
   ariaAnnouncement: string;
+  renderMode: GuidedCoachVisualMode;
+  hasSpotlightCutout: boolean;
+  hasDirectionalArrow: boolean;
 }
 
 let latestPayload: CoachOverlayRenderPayload | null = null;
+let latestVisuals: {
+  mode: GuidedCoachVisualMode;
+  hasSpotlightCutout: boolean;
+  hasDirectionalArrow: boolean;
+} = {
+  mode: "inactive",
+  hasSpotlightCutout: false,
+  hasDirectionalArrow: false,
+};
 
 function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
@@ -112,6 +128,19 @@ export function renderCoachOverlay(payload: CoachOverlayRenderPayload | null): v
     }
     if (voiceHints) voiceHints.textContent = "";
     if (ariaLive) ariaLive.textContent = "";
+    const cleared = renderGuidedCoachVisuals(root, {
+      active: false,
+      viewport: { width: 1280, height: 720 },
+      targetRect: null,
+      targetVerified: false,
+      reanchorRequired: false,
+      cardRect: null,
+    });
+    latestVisuals = {
+      mode: cleared.mode,
+      hasSpotlightCutout: cleared.hasSpotlightCutout,
+      hasDirectionalArrow: cleared.hasDirectionalArrow,
+    };
     return;
   }
 
@@ -166,13 +195,33 @@ export function renderCoachOverlay(payload: CoachOverlayRenderPayload | null): v
     ringLabel.textContent = "";
   }
 
+  const cardWidth = 380;
+  const cardHeight = 148;
   const pos = computeCoachCardPosition(
     payload.targetVerified && !payload.reanchorRequired ? payload.targetRect : null,
     payload.viewport,
+    cardWidth,
+    cardHeight,
   );
   card.hidden = false;
   card.style.left = `${pos.left}px`;
   card.style.top = `${pos.top}px`;
+
+  const visuals = renderGuidedCoachVisuals(root, {
+    active: true,
+    viewport: payload.viewport,
+    targetRect: payload.targetRect,
+    targetVerified: payload.targetVerified,
+    reanchorRequired: payload.reanchorRequired,
+    cardRect: { x: pos.left, y: pos.top, width: cardWidth, height: cardHeight },
+    label: payload.label || payload.title,
+    compositorTransparent: payload.compositorTransparent !== false,
+  });
+  latestVisuals = {
+    mode: visuals.mode,
+    hasSpotlightCutout: visuals.hasSpotlightCutout,
+    hasDirectionalArrow: visuals.hasDirectionalArrow,
+  };
 }
 
 export function getCoachOverlayDebugSnapshot(): CoachOverlayDebugSnapshot {
@@ -188,6 +237,9 @@ export function getCoachOverlayDebugSnapshot(): CoachOverlayDebugSnapshot {
       targetVerified: false,
       reanchorRequired: false,
       ariaAnnouncement: "",
+      renderMode: "inactive",
+      hasSpotlightCutout: false,
+      hasDirectionalArrow: false,
     };
   }
   return {
@@ -201,6 +253,9 @@ export function getCoachOverlayDebugSnapshot(): CoachOverlayDebugSnapshot {
     targetVerified: latestPayload.targetVerified,
     reanchorRequired: latestPayload.reanchorRequired,
     ariaAnnouncement: latestPayload.ariaAnnouncement,
+    renderMode: latestVisuals.mode,
+    hasSpotlightCutout: latestVisuals.hasSpotlightCutout,
+    hasDirectionalArrow: latestVisuals.hasDirectionalArrow,
   };
 }
 

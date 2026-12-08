@@ -527,13 +527,18 @@ export const ONNX_SHOOTOUT_CATALOG: readonly VoiceShootoutEntry[] = [
   },
 ];
 
-// --- Lightweight CPU Streaming TTS Adapters (Pocket TTS / Phonon) ---------
+// --- Lightweight CPU Streaming TTS Adapters (Kyutai Pocket TTS / Kokoro-82M) ---
 
-export type LightweightCpuTtsId = "kokoro-82m" | "pocket-tts" | "phonon";
+export type LightweightCpuTtsId = "pocket-tts" | "kokoro-82m";
+
+export const DEFAULT_EN_CPU_TTS_PRESET: LightweightCpuTtsId = "pocket-tts";
+export const FALLBACK_EN_CPU_TTS_PRESET: LightweightCpuTtsId = "kokoro-82m";
 
 export interface LightweightCpuTtsDescriptor {
   id: LightweightCpuTtsId;
   label: string;
+  license: "MIT" | "Apache-2.0";
+  defaultEnPreset: boolean;
   vramMb: 0;
   approxCpuRamMb: number;
   sampleRate: number;
@@ -543,40 +548,35 @@ export interface LightweightCpuTtsDescriptor {
   notes: string;
 }
 
-/** Extended CPU-only streaming TTS adapter catalog alongside Kokoro-82M (0 MB VRAM). */
+/** Promoted zero-Python CPU-only streaming TTS preset catalog (0 MB VRAM). */
 export const LIGHTWEIGHT_CPU_TTS_CATALOG: readonly LightweightCpuTtsDescriptor[] = [
   {
-    id: "kokoro-82m",
-    label: "Kokoro-82M (ONNX)",
-    vramMb: 0,
-    approxCpuRamMb: 255,
-    sampleRate: 24_000,
-    supportsStreamingChunks: true,
-    supportsVoiceConditioning: false,
-    languages: ["en"],
-    notes: "Default in-process ONNX Runtime CPU synthesizer with shared session pooling.",
-  },
-  {
     id: "pocket-tts",
-    label: "Pocket TTS (100M CPU Streaming)",
+    label: "Kyutai Pocket TTS 100M (ONNX/Rust CPU)",
+    license: "MIT",
+    defaultEnPreset: true,
     vramMb: 0,
     approxCpuRamMb: 220,
     sampleRate: 24_000,
     supportsStreamingChunks: true,
     supportsVoiceConditioning: true,
     languages: ["en"],
-    notes: "Sub-100ms CPU streaming (~6x real-time) with optional reference clip conditioning.",
+    notes:
+      "Promoted EN CPU default preset (MIT, <= 250 MiB RAM, 0 MB VRAM, sub-100ms streaming with optional voice conditioning); falls back cleanly to Kokoro-82M q8 if ONNX assets are not yet downloaded.",
   },
   {
-    id: "phonon",
-    label: "Phonon (Ultra-Light CPU Streaming)",
+    id: "kokoro-82m",
+    label: "Kokoro-82M q8 (ONNX CPU)",
+    license: "Apache-2.0",
+    defaultEnPreset: false,
     vramMb: 0,
-    approxCpuRamMb: 140,
+    approxCpuRamMb: 255,
     sampleRate: 24_000,
     supportsStreamingChunks: true,
     supportsVoiceConditioning: false,
-    languages: ["en", "ja"],
-    notes: "Minimal-footprint CPU clause/frame streamer designed for low-power laptops and game-mode fallback.",
+    languages: ["en"],
+    notes:
+      "Selectable CPU ONNX preset and automatic fallback synthesizer with shared session pooling.",
   },
 ];
 
@@ -865,171 +865,6 @@ export class PocketTtsStreamingBackend implements VoiceBackend {
 
   async dispose(): Promise<void> {
     this.referenceClip = null;
-    await this.rest();
-  }
-}
-
-export interface PhononTtsOptions {
-  voice?: string;
-  speed?: number;
-  sampleRate?: number;
-  endpointUrl?: string;
-  authToken?: string;
-  fetchImpl?: typeof fetch;
-  runner?: CpuTtsStreamRunner;
-  languages?: readonly LanguageCode[];
-}
-
-/**
- * Lightweight CPU-only Phonon streaming TTS contract alongside Kokoro-82M & Pocket TTS (`0 MB` VRAM).
- */
-export class PhononStreamingTtsBackend implements VoiceBackend {
-  readonly label = "phonon (CPU stream)";
-  readonly vramBytes = 0;
-  private readonly voice: string;
-  private readonly speed: number;
-  private readonly sampleRate: number;
-  private readonly baseUrl: URL | null;
-  private readonly authToken?: string;
-  private readonly fetchImpl: typeof fetch;
-  private readonly runner?: CpuTtsStreamRunner;
-  private readonly supportedLanguages: ReadonlySet<LanguageCode>;
-
-  constructor(options: PhononTtsOptions = {}) {
-    this.voice = options.voice?.trim() || "astra-lite";
-    this.speed = Math.max(0.5, Math.min(2.0, options.speed ?? 1.0));
-    this.sampleRate = options.sampleRate ?? 24_000;
-    this.baseUrl = options.endpointUrl ? assertPrivateCpuTtsEndpoint(options.endpointUrl) : null;
-    this.authToken = options.authToken;
-    this.fetchImpl = sameOriginRedirectsOnly(options.fetchImpl ?? fetch);
-    this.runner = options.runner;
-    this.supportedLanguages = new Set(options.languages ?? ["en", "ja"]);
-    if (!this.baseUrl && !this.runner) {
-      throw new Error("PhononStreamingTtsBackend requires either an in-process runner or a local endpointUrl.");
-    }
-  }
-
-  supports(language: LanguageCode): boolean {
-    return this.supportedLanguages.has(language);
-  }
-
-  async warm(): Promise<void> {
-    if (this.runner?.warm) {
-      await this.runner.warm();
-      return;
-    }
-    if (this.baseUrl) {
-      const headers: Record<string, string> = {};
-      if (this.authToken) headers["Authorization"] = `Bearer ${this.authToken}`;
-      const res = await this.fetchImpl(new URL("/health", this.baseUrl).toString(), {
-        method: "GET",
-        headers,
-      });
-      if (!res.ok) throw new Error(`${this.label} warmup failed with HTTP ${res.status}.`);
-    }
-  }
-
-  async *synthesizeStream(
-    sentence: string,
-    language: LanguageCode,
-    prosody?: ProsodyHints,
-  ): AsyncGenerator<SpokenAudioChunk> {
-    if (!this.supports(language)) {
-      throw new Error(`${this.label} does not support language "${language}".`);
-    }
-    const clauses = splitStreamingClauses(sentence);
-    if (clauses.length === 0) return;
-    const speedScale =
-      prosody?.speedScale !== undefined && Number.isFinite(prosody.speedScale)
-        ? Math.max(0.75, Math.min(1.35, prosody.speedScale))
-        : 1.0;
-    const effectiveSpeed = Math.max(0.5, Math.min(2.0, this.speed * speedScale));
-
-    let chunkIndex = 0;
-    for (const clause of clauses) {
-      if (this.runner) {
-        const out = this.runner.synthesizeClause(clause, {
-          language,
-          voice: this.voice,
-          speed: effectiveSpeed,
-        });
-        if (isAsyncIterable<SpokenAudio>(out)) {
-          for await (const frame of out) {
-            yield {
-              chunkIndex,
-              text: clause,
-              samples: frame.samples,
-              sampleRate: frame.sampleRate,
-              cues: extractExpressiveCues(frame.samples, frame.sampleRate),
-            };
-            chunkIndex += 1;
-          }
-        } else {
-          const audio = await out;
-          yield {
-            chunkIndex,
-            text: clause,
-            samples: audio.samples,
-            sampleRate: audio.sampleRate,
-            cues: extractExpressiveCues(audio.samples, audio.sampleRate),
-          };
-          chunkIndex += 1;
-        }
-        continue;
-      }
-
-      if (!this.baseUrl) continue;
-      const headers: Record<string, string> = { "Content-Type": "application/json" };
-      if (this.authToken) headers["Authorization"] = `Bearer ${this.authToken}`;
-      const res = await this.fetchImpl(new URL("/v1/phonon/stream", this.baseUrl).toString(), {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          engine: "phonon",
-          device: "cpu",
-          text: clause,
-          language,
-          voice: this.voice,
-          speed: this.speed,
-          sample_rate: this.sampleRate,
-          format: "pcm_s16le",
-        }),
-      });
-      if (!res.ok) {
-        throw new Error(`${this.label} synthesis failed with HTTP ${res.status}.`);
-      }
-      const samples = decodePcm16Le(new Uint8Array(await res.arrayBuffer()));
-      yield {
-        chunkIndex,
-        text: clause,
-        samples,
-        sampleRate: this.sampleRate,
-        cues: extractExpressiveCues(samples, this.sampleRate),
-      };
-      chunkIndex += 1;
-    }
-  }
-
-  async synthesize(sentence: string, language: LanguageCode): Promise<SpokenAudio> {
-    const chunks: SpokenAudio[] = [];
-    for await (const chunk of this.synthesizeStream(sentence, language)) {
-      chunks.push(chunk);
-    }
-    const total = chunks.reduce((sum, c) => sum + c.samples.length, 0);
-    const merged = new Float32Array(total);
-    let offset = 0;
-    for (const chunk of chunks) {
-      merged.set(chunk.samples, offset);
-      offset += chunk.samples.length;
-    }
-    return { samples: merged, sampleRate: chunks[0]?.sampleRate ?? this.sampleRate };
-  }
-
-  async rest(): Promise<void> {
-    await this.runner?.dispose?.();
-  }
-
-  async dispose(): Promise<void> {
     await this.rest();
   }
 }

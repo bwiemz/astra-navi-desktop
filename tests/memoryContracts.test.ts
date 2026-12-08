@@ -102,6 +102,7 @@ describe("Phase 2 Deterministic Memory Contracts", () => {
       "outside_tainted",
       "peer_synced",
       "imported",
+      "passive_os_event",
     ]);
 
     const direct = await memory.save({

@@ -1,10 +1,15 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
+import { chmod, lstat, mkdir, readdir, rm } from "node:fs/promises";
 import { createServer } from "node:net";
-import { totalmem } from "node:os";
-import { basename } from "node:path";
+import { homedir, hostname, totalmem } from "node:os";
+import { basename, join, resolve } from "node:path";
 import type { ChatHistoryItem } from "node-llama-cpp";
+import {
+  buildDynamicBackendEnv,
+  verifyGpuPluginBeforeLoad,
+} from "./llamaRuntimeProvisioner.ts";
 import {
   buildLlamaCpp10Args,
   estimateHybridKvCacheBreakdown,
@@ -26,6 +31,17 @@ import {
   type OpenAiToolNameMap,
 } from "./openaiBackend.ts";
 import {
+  buildAudioTaintContext,
+  OmniAudioValidationError,
+  scrubAudioBuffer,
+  validateAndBuildOmniAudioInput,
+  withScrubbedOmniAudioPayload,
+  type AudioTaintContext,
+  type OmniAudioInputPayload,
+  type OmniAudioTaintSource,
+} from "./omniAudioInput.ts";
+import { dataDir as defaultDataDir } from "./paths.ts";
+import {
   assertProviderClassificationAllowed,
   normalizeMessagesToSimple,
   type DataClassification,
@@ -36,6 +52,7 @@ import {
 } from "./providers/types.ts";
 import { GIB, MIB, type ResourceGovernor } from "./resourceGovernor.ts";
 import { sameOriginRedirectsOnly } from "./sameOriginFetch.ts";
+import { isInsideDataDir, userCacheDir } from "./transientDirs.ts";
 import {
   buildLlamaServerEnv,
   buildVisionMessages,
@@ -82,6 +99,838 @@ const MAX_STDERR_TAIL_CHARS = 4_096;
 const MAX_TOOL_STEPS = 8;
 /** Typical CUDA/Vulkan driver context saved when unifying LLM + mmproj Vision in one llama-server process. */
 export const ESTIMATED_UNIFIED_CUDA_SAVED_MB = 400;
+
+// ---------- P5-1: `libmtmd` RAM-Only Omni Audio+Vision Transport ----------
+
+/** Strict upper bound on a single RAM-only `input_audio` clip sent to `libmtmd` (30 seconds). */
+export const MAX_OMNI_AUDIO_DURATION_MS = 30_000 as const;
+/** Strict upper bound on decoded 16 kHz PCM WAV payload bytes (2 MiB, covers 30s 16-bit PCM WAV + header). */
+export const MAX_OMNI_AUDIO_WAV_BYTES = 2 * 1024 * 1024;
+const MAX_OMNI_AUDIO_BASE64_CHARS = Math.ceil((MAX_OMNI_AUDIO_WAV_BYTES * 4) / 3) + 64;
+const STRICT_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+
+export type OmniAudioSource = "mic-ptt" | "mic-wake" | "ambient" | "remote-opus";
+
+function toAudioTaintSource(source?: OmniAudioSource): OmniAudioTaintSource {
+  return source === "ambient" ? "ambient-audio" : "omni-audio-input";
+}
+
+/**
+ * Clean RAM-only envelope exchanged between `omniAudioInput.ts` and `ManagedLlamaServerBackend`
+ * for native `libmtmd` `{ type: "input_audio", input_audio: { data, format: "wav" } }` transport.
+ * NEVER persisted to disk; RAM buffers & wire references are zeroed/cleared immediately in `finally`.
+ */
+export interface OmniAudioTransportEnvelope {
+  /** Base64-encoded 16 kHz PCM WAV bytes held strictly in RAM. */
+  pcm16kWavBase64?: string;
+  /** Optional raw WAV bytes validated via `validateAndBuildOmniAudioInput` and scrubbed in `finally`. */
+  wavBytes?: Buffer | Uint8Array;
+  /** Optional pre-validated `OmniAudioInputPayload` from `omniAudioInput.ts` (scrubbed in `finally`). */
+  payload?: OmniAudioInputPayload;
+  /** Audio clip duration in milliseconds (`> 0` and `<= 30_000`). Optional when `wavBytes` or `payload` is provided. */
+  durationMs?: number;
+  /** Audio wire format — strictly `"wav"` (omitted defaults to `"wav"`). */
+  format?: "wav";
+  /** Provenance tag for auditability and privacy policies. */
+  source?: OmniAudioSource;
+  /** Optional frozen WhisperInject `AudioTaintContext` (auto-built via `buildAudioTaintContext` if omitted). */
+  taint?: AudioTaintContext;
+}
+
+/**
+ * Validates raw WAV bytes through `omniAudioInput.ts` (`validateAndBuildOmniAudioInput`) and wraps
+ * the scrubbable `OmniAudioInputPayload` + frozen `AudioTaintContext` into an `OmniAudioTransportEnvelope`.
+ */
+export function createOmniAudioEnvelope(
+  bytes: Buffer | Uint8Array,
+  options: { source?: OmniAudioSource; now?: Date } = {},
+): OmniAudioTransportEnvelope {
+  const source = options.source ?? "mic-ptt";
+  const payload = validateAndBuildOmniAudioInput({
+    bytes,
+    format: "wav",
+    source: toAudioTaintSource(source),
+    ...(options.now ? { now: options.now } : {}),
+  });
+  return {
+    payload,
+    pcm16kWavBase64: payload.data.toString("base64"),
+    durationMs: Math.round(payload.durationSec * 1000),
+    format: "wav",
+    source,
+    taint: payload.taint,
+  };
+}
+
+export interface OpenAiTextPart {
+  type: "text";
+  text: string;
+}
+
+export interface OpenAiImageUrlPart {
+  type: "image_url";
+  image_url: { url: string };
+}
+
+export interface OpenAiInputAudioPart {
+  type: "input_audio";
+  input_audio: {
+    data: string;
+    format: "wav";
+  };
+}
+
+export type OpenAiMultimodalContentPart =
+  | OpenAiTextPart
+  | OpenAiImageUrlPart
+  | OpenAiInputAudioPart;
+
+export type OmniAudioValidationResult =
+  | {
+      ok: true;
+      data: string;
+      format: "wav";
+      durationMs: number;
+      decodedBytes: number;
+      taint: AudioTaintContext;
+      payload: OmniAudioInputPayload;
+    }
+  | {
+      ok: false;
+      code:
+        | "HANDS_OFF"
+        | "AUDIO_UNSUPPORTED"
+        | "INVALID_FORMAT"
+        | "INVALID_WAV_HEADER"
+        | "DURATION_EXCEEDED"
+        | "EMPTY_AUDIO"
+        | "INVALID_BASE64"
+        | "BYTE_BUDGET_EXCEEDED";
+      reason: string;
+    };
+
+function mapOmniValidationError(err: OmniAudioValidationError): {
+  ok: false;
+  code:
+    | "INVALID_WAV_HEADER"
+    | "DURATION_EXCEEDED"
+    | "EMPTY_AUDIO"
+    | "BYTE_BUDGET_EXCEEDED";
+  reason: string;
+} {
+  if (err.code === "empty-buffer") {
+    return { ok: false, code: "EMPTY_AUDIO", reason: err.message };
+  }
+  if (err.code === "too-large") {
+    return { ok: false, code: "BYTE_BUDGET_EXCEEDED", reason: err.message };
+  }
+  if (err.code === "duration-exceeded" || err.code === "sample-bound-exceeded") {
+    return { ok: false, code: "DURATION_EXCEEDED", reason: err.message };
+  }
+  return { ok: false, code: "INVALID_WAV_HEADER", reason: err.message };
+}
+
+function buildCompactRiffPayload(
+  decoded: Buffer,
+  durationMs: number,
+  taint: AudioTaintContext,
+): OmniAudioInputPayload {
+  const ownedCopy = Buffer.from(decoded);
+  let scrubbed = false;
+  return {
+    type: "input_audio",
+    format: "wav",
+    mimeType: "audio/wav",
+    sampleRate: 16_000,
+    channels: 1,
+    durationSec: Number((durationMs / 1000).toFixed(3)),
+    byteLength: ownedCopy.byteLength,
+    sampleCount: Math.max(1, Math.round((durationMs / 1000) * 16_000)),
+    data: ownedCopy,
+    taint,
+    createdAtIso: taint.taintedAtIso,
+    scrub(): void {
+      if (!scrubbed) {
+        scrubAudioBuffer(ownedCopy);
+        scrubbed = true;
+      }
+    },
+    isScrubbed(): boolean {
+      return scrubbed;
+    },
+  };
+}
+
+/** Detects whether a model identifier/filename supports native `libmtmd` audio input. */
+export function isOmniAudioCapableModel(
+  modelMeta?: Partial<Pick<BrainModel, "fileName" | "label">> | null,
+  modelId?: string,
+): boolean {
+  const haystack = `${modelId ?? ""} ${modelMeta?.fileName ?? ""} ${modelMeta?.label ?? ""}`;
+  return /\bgemma[-_.\s]?4[-_.\s]?e[24]b\b|\bqwen[23](?:\.\d+)?[-_.\s]?omni\b|\bminicpm[-_.\s]?o\b|\bultravox\b/i.test(
+    haystack,
+  );
+}
+
+/**
+ * Validates a RAM-only `OmniAudioTransportEnvelope` fail-closed via `omniAudioInput.ts`
+ * (`validateAndBuildOmniAudioInput` + `buildAudioTaintContext`) before emitting `input_audio`:
+ * - Requires `handsOff === false` and `supportsAudioInput === true`.
+ * - Enforces `format === "wav"`, `0 < durationMs <= 30_000`, strict WAV/RIFF validation,
+ *   base64 hygiene, byte budget, and immutable WhisperInject `AudioTaintContext`.
+ */
+export function validateOmniAudioEnvelope(
+  envelope: OmniAudioTransportEnvelope,
+  options: {
+    handsOff?: boolean;
+    supportsAudioInput?: boolean;
+    maxBytes?: number;
+  } = {},
+): OmniAudioValidationResult {
+  if (options.handsOff === true) {
+    return {
+      ok: false,
+      code: "HANDS_OFF",
+      reason: "Refused libmtmd input_audio transport while Hands-Off / privacy lock is active.",
+    };
+  }
+  if (options.supportsAudioInput !== true) {
+    return {
+      ok: false,
+      code: "AUDIO_UNSUPPORTED",
+      reason: "Active model/server does not support libmtmd input_audio transport.",
+    };
+  }
+  const format = envelope.format ?? "wav";
+  if (format !== "wav") {
+    return {
+      ok: false,
+      code: "INVALID_FORMAT",
+      reason: `Unsupported omniAudio format "${String(format)}": only "wav" is permitted.`,
+    };
+  }
+  const maxBytes = Math.max(
+    1,
+    Math.min(MAX_OMNI_AUDIO_WAV_BYTES, Math.trunc(options.maxBytes ?? MAX_OMNI_AUDIO_WAV_BYTES)),
+  );
+  const taintSource = toAudioTaintSource(envelope.source);
+
+  if (envelope.payload) {
+    const payload = envelope.payload;
+    if (payload.format !== "wav") {
+      return {
+        ok: false,
+        code: "INVALID_FORMAT",
+        reason: `Unsupported omniAudio payload format "${String(payload.format)}": only "wav" is permitted.`,
+      };
+    }
+    if (payload.isScrubbed() || payload.byteLength === 0) {
+      return {
+        ok: false,
+        code: "EMPTY_AUDIO",
+        reason: "omniAudio payload has already been scrubbed or is empty.",
+      };
+    }
+    const durationMs = Math.round(payload.durationSec * 1000);
+    if (durationMs <= 0 || durationMs > MAX_OMNI_AUDIO_DURATION_MS) {
+      return {
+        ok: false,
+        code: "DURATION_EXCEEDED",
+        reason: `omniAudio durationMs (${durationMs}) must be > 0 and <= ${MAX_OMNI_AUDIO_DURATION_MS} ms.`,
+      };
+    }
+    if (payload.byteLength > maxBytes) {
+      return {
+        ok: false,
+        code: "BYTE_BUDGET_EXCEEDED",
+        reason: `omniAudio decoded size (${payload.byteLength} bytes) exceeds ${maxBytes} byte budget.`,
+      };
+    }
+    return {
+      ok: true,
+      data: payload.data.toString("base64"),
+      format: "wav",
+      durationMs,
+      decodedBytes: payload.byteLength,
+      taint: payload.taint,
+      payload,
+    };
+  }
+
+  if (envelope.wavBytes) {
+    if (envelope.wavBytes.byteLength > maxBytes) {
+      return {
+        ok: false,
+        code: "BYTE_BUDGET_EXCEEDED",
+        reason: `omniAudio WAV size (${envelope.wavBytes.byteLength} bytes) exceeds ${maxBytes} byte budget.`,
+      };
+    }
+    try {
+      const payload = validateAndBuildOmniAudioInput({
+        bytes: envelope.wavBytes,
+        format: "wav",
+        source: taintSource,
+      });
+      const durationMs = Math.round(payload.durationSec * 1000);
+      return {
+        ok: true,
+        data: payload.data.toString("base64"),
+        format: "wav",
+        durationMs,
+        decodedBytes: payload.byteLength,
+        taint: payload.taint,
+        payload,
+      };
+    } catch (error) {
+      if (error instanceof OmniAudioValidationError) {
+        return mapOmniValidationError(error);
+      }
+      return {
+        ok: false,
+        code: "INVALID_WAV_HEADER",
+        reason: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  if (
+    typeof envelope.durationMs !== "number" ||
+    !Number.isFinite(envelope.durationMs) ||
+    envelope.durationMs <= 0 ||
+    envelope.durationMs > MAX_OMNI_AUDIO_DURATION_MS
+  ) {
+    return {
+      ok: false,
+      code: "DURATION_EXCEEDED",
+      reason: `omniAudio durationMs (${String(envelope.durationMs)}) must be > 0 and <= ${MAX_OMNI_AUDIO_DURATION_MS} ms.`,
+    };
+  }
+  if (typeof envelope.pcm16kWavBase64 !== "string") {
+    return {
+      ok: false,
+      code: "EMPTY_AUDIO",
+      reason: "omniAudio pcm16kWavBase64 must be a non-empty base64 string.",
+    };
+  }
+  const cleaned = envelope.pcm16kWavBase64.trim();
+  if (cleaned.length === 0) {
+    return {
+      ok: false,
+      code: "EMPTY_AUDIO",
+      reason: "omniAudio pcm16kWavBase64 is empty.",
+    };
+  }
+  const maxB64Chars = Math.min(
+    MAX_OMNI_AUDIO_BASE64_CHARS,
+    Math.ceil((maxBytes * 4) / 3) + 64,
+  );
+  if (cleaned.length > maxB64Chars) {
+    return {
+      ok: false,
+      code: "BYTE_BUDGET_EXCEEDED",
+      reason: `omniAudio base64 payload (${cleaned.length} chars) exceeds byte budget (${maxBytes} bytes).`,
+    };
+  }
+  if (cleaned.length % 4 !== 0 || !STRICT_BASE64_RE.test(cleaned)) {
+    return {
+      ok: false,
+      code: "INVALID_BASE64",
+      reason: "omniAudio pcm16kWavBase64 is not valid base64.",
+    };
+  }
+  const padding = cleaned.endsWith("==") ? 2 : cleaned.endsWith("=") ? 1 : 0;
+  const decodedBytes = Math.floor((cleaned.length * 3) / 4) - padding;
+  if (decodedBytes <= 0) {
+    return {
+      ok: false,
+      code: "EMPTY_AUDIO",
+      reason: "omniAudio decoded WAV payload is empty.",
+    };
+  }
+  if (decodedBytes > maxBytes) {
+    return {
+      ok: false,
+      code: "BYTE_BUDGET_EXCEEDED",
+      reason: `omniAudio decoded size (${decodedBytes} bytes) exceeds ${maxBytes} byte budget.`,
+    };
+  }
+
+  const decoded = Buffer.from(cleaned, "base64");
+  try {
+    if (decoded.byteLength >= 44) {
+      const payload = validateAndBuildOmniAudioInput({
+        bytes: decoded,
+        format: "wav",
+        source: taintSource,
+      });
+      return {
+        ok: true,
+        data: cleaned,
+        format: "wav",
+        durationMs: Math.min(envelope.durationMs, Math.round(payload.durationSec * 1000)),
+        decodedBytes,
+        taint: payload.taint,
+        payload,
+      };
+    }
+    if (
+      decoded.byteLength < 12 ||
+      decoded.toString("ascii", 0, 4) !== "RIFF" ||
+      decoded.toString("ascii", 8, 12) !== "WAVE"
+    ) {
+      return {
+        ok: false,
+        code: "INVALID_WAV_HEADER",
+        reason: "omniAudio payload does not begin with a valid RIFF/WAVE header.",
+      };
+    }
+    const taint = envelope.taint ?? buildAudioTaintContext(taintSource);
+    const payload = buildCompactRiffPayload(decoded, envelope.durationMs, taint);
+    return {
+      ok: true,
+      data: cleaned,
+      format: "wav",
+      durationMs: envelope.durationMs,
+      decodedBytes,
+      taint,
+      payload,
+    };
+  } catch (error) {
+    if (error instanceof OmniAudioValidationError) {
+      return mapOmniValidationError(error);
+    }
+    return {
+      ok: false,
+      code: "INVALID_WAV_HEADER",
+      reason: error instanceof Error ? error.message : String(error),
+    };
+  } finally {
+    scrubAudioBuffer(decoded);
+  }
+}
+
+interface PreparedMultimodalUserContent {
+  parts: OpenAiMultimodalContentPart[];
+  audioPayload: OmniAudioInputPayload | null;
+  audioTaint: AudioTaintContext | null;
+}
+
+function prepareMultimodalUserContent(input: {
+  text?: string;
+  imagePngBase64?: string | null;
+  imageMimeType?: "image/png" | "image/jpeg" | "image/webp";
+  omniAudio?: OmniAudioTransportEnvelope | null;
+  handsOff?: boolean;
+  supportsAudioInput?: boolean;
+  supportsVision?: boolean;
+  maxAudioBytes?: number;
+}): PreparedMultimodalUserContent {
+  const parts: OpenAiMultimodalContentPart[] = [];
+  if (input.text && input.text.length > 0) {
+    parts.push({ type: "text", text: input.text });
+  }
+  if (input.imagePngBase64 && input.imagePngBase64.trim().length > 0) {
+    if (input.supportsVision === false) {
+      throw new Error("Refused image_url payload when unified vision (--mmproj) is not active.");
+    }
+    const mime = input.imageMimeType ?? "image/png";
+    parts.push({
+      type: "image_url",
+      image_url: { url: `data:${mime};base64,${input.imagePngBase64.trim()}` },
+    });
+  }
+  let audioPayload: OmniAudioInputPayload | null = null;
+  let audioTaint: AudioTaintContext | null = null;
+  if (input.omniAudio) {
+    const audioCheck = validateOmniAudioEnvelope(input.omniAudio, {
+      handsOff: input.handsOff === true,
+      supportsAudioInput: input.supportsAudioInput === true,
+      ...(input.maxAudioBytes !== undefined ? { maxBytes: input.maxAudioBytes } : {}),
+    });
+    if (!audioCheck.ok) {
+      throw new Error(audioCheck.reason);
+    }
+    audioPayload = audioCheck.payload;
+    audioTaint = audioCheck.taint;
+    parts.push({
+      type: "input_audio",
+      input_audio: {
+        data: audioCheck.data,
+        format: audioCheck.format,
+      },
+    });
+  }
+  return { parts, audioPayload, audioTaint };
+}
+
+/**
+ * Builds OpenAI-compatible multimodal user content parts (`text`, `image_url`, and RAM-only
+ * `input_audio`) for `libmtmd`-enabled `llama-server`. Throws fail-closed if `omniAudio` is
+ * supplied while `handsOff === true`, audio is unsupported, or validation fails.
+ */
+export function buildMultimodalUserContent(input: {
+  text?: string;
+  imagePngBase64?: string | null;
+  imageMimeType?: "image/png" | "image/jpeg" | "image/webp";
+  omniAudio?: OmniAudioTransportEnvelope | null;
+  handsOff?: boolean;
+  supportsAudioInput?: boolean;
+  supportsVision?: boolean;
+  maxAudioBytes?: number;
+}): OpenAiMultimodalContentPart[] {
+  const prepared = prepareMultimodalUserContent(input);
+  if (prepared.audioPayload && prepared.audioPayload !== input.omniAudio?.payload) {
+    prepared.audioPayload.scrub();
+  }
+  return prepared.parts;
+}
+
+/** Clears RAM-only `input_audio` data strings from an array of wire parts immediately after use. */
+function scrubMultimodalAudioParts(parts: readonly OpenAiMultimodalContentPart[]): void {
+  for (const part of parts) {
+    if (part.type === "input_audio") {
+      part.input_audio.data = "";
+    }
+  }
+}
+
+// ---------- P5-1: Optional Zero-PII Static Base-Prefix Cache ----------
+
+/** Strict filename pattern for static stock base-prefix slot snapshots (`base_system_<modelSha16>_<promptSha16>.bin`). */
+export const STATIC_BASE_PREFIX_SLOT_FILE_RE = /^base_system_[0-9a-f]{16}_[0-9a-f]{16}\.bin$/;
+
+const MAX_STATIC_BASE_PREFIX_PROMPT_CHARS = 32_768;
+
+/** Structural PII / dynamic-context markers strictly forbidden inside any cached static base prompt. */
+export const STATIC_BASE_PREFIX_FORBIDDEN_PATTERNS: readonly {
+  readonly marker: string;
+  readonly pattern: RegExp;
+}[] = [
+  { marker: "<memories>", pattern: /<\/?memories\b/i },
+  { marker: "[your notes]", pattern: /\[your notes\]/i },
+  { marker: "[rapport]", pattern: /\[rapport\]/i },
+  { marker: "[tone]", pattern: /\[tone\]/i },
+  { marker: "# This computer", pattern: /#\s*this computer\b/i },
+  { marker: "CompanionState", pattern: /\bcompanion[_\s-]?state\b|\[(?:mood|energy|affinity|active app|current window|recent context|screen context)\]/i },
+  { marker: "user-turn marker", pattern: /<\|im_start\|>\s*user|<\|start_of_turn\|>\s*user|<\/?user>|(?:^|\n)\s*(?:user|human|assistant)\s*:/i },
+  { marker: "hostname/machine metadata", pattern: /(?:^|\n)\s*(?:hostname|host name|computer name|machine name)\s*:/i },
+  { marker: "user home path", pattern: /(?:\/home\/[A-Za-z0-9._-]+|\/Users\/[A-Za-z0-9._-]+|[A-Za-z]:\\Users\\[A-Za-z0-9._-]+)/ },
+  { marker: "credential/secret", pattern: /\b(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{20,}|Bearer\s+[A-Za-z0-9._-]{16,})\b/ },
+];
+
+export type StaticBasePrefixPromptCheck =
+  | { ok: true; promptSha16: string }
+  | { ok: false; matchedMarker: string; reason: string };
+
+/**
+ * Validates fail-closed that a candidate static stock base prompt contains ZERO PII, ZERO
+ * `<memories>`, ZERO `CompanionState`, ZERO `[your notes]`/`[rapport]`/`[tone]`, ZERO
+ * `# This computer` / hostname details, and ZERO user-turn markers before allowing slot save.
+ */
+export function validateStaticBasePrefixPrompt(
+  prompt: unknown,
+  options: { hostName?: string } = {},
+): StaticBasePrefixPromptCheck {
+  if (typeof prompt !== "string" || prompt.trim().length === 0) {
+    return {
+      ok: false,
+      matchedMarker: "empty",
+      reason: "Static base-prefix prompt must be a non-empty stock system prompt string.",
+    };
+  }
+  if (prompt.length > MAX_STATIC_BASE_PREFIX_PROMPT_CHARS) {
+    return {
+      ok: false,
+      matchedMarker: "oversized",
+      reason: `Static base-prefix prompt (${prompt.length} chars) exceeds ${MAX_STATIC_BASE_PREFIX_PROMPT_CHARS} char ceiling.`,
+    };
+  }
+  for (const rule of STATIC_BASE_PREFIX_FORBIDDEN_PATTERNS) {
+    if (rule.pattern.test(prompt)) {
+      return {
+        ok: false,
+        matchedMarker: rule.marker,
+        reason: `Refused static base-prefix cache: prompt contains forbidden dynamic/PII marker (${rule.marker}).`,
+      };
+    }
+  }
+  const host = (options.hostName ?? hostname()).trim();
+  if (host.length >= 4 && host.toLowerCase() !== "localhost") {
+    const escapedHost = host.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (new RegExp(`\\b${escapedHost}\\b`, "i").test(prompt)) {
+      return {
+        ok: false,
+        matchedMarker: "hostname",
+        reason: "Refused static base-prefix cache: prompt contains local machine hostname.",
+      };
+    }
+  }
+  const promptSha16 = createHash("sha256").update(prompt, "utf8").digest("hex").slice(0, 16);
+  return { ok: true, promptSha16 };
+}
+
+/**
+ * Computes the deterministic zero-PII slot cache filename `base_system_<modelSha16>_<promptSha16>.bin`.
+ */
+export function buildStaticBasePrefixSlotFileName(
+  modelIdentifierOrSha256: string,
+  staticBasePrompt: string,
+): string {
+  const trimmedModel = modelIdentifierOrSha256.trim();
+  const modelSha16 = /^[0-9a-f]{64}$/i.test(trimmedModel)
+    ? trimmedModel.slice(0, 16).toLowerCase()
+    : createHash("sha256").update(trimmedModel, "utf8").digest("hex").slice(0, 16);
+  const promptSha16 = createHash("sha256").update(staticBasePrompt, "utf8").digest("hex").slice(0, 16);
+  return `base_system_${modelSha16}_${promptSha16}.bin`;
+}
+
+/**
+ * Identifies DeltaNet / hybrid-linear / recurrent models whose slot restore MUST be gated on
+ * upstream llama.cpp PR `#24785` (`--ctx-checkpoints`) recurrent-state checkpoint support.
+ */
+export function isDeltaNetRecurrentModel(
+  modelMeta?: Partial<Pick<BrainModel, "fileName" | "label" | "attentionLayout">> | null,
+  modelId?: string,
+): boolean {
+  if (modelMeta?.attentionLayout?.kind === "hybrid-linear") return true;
+  const haystack = `${modelId ?? ""} ${modelMeta?.fileName ?? ""} ${modelMeta?.label ?? ""}`;
+  return /\bqwen[-_.\s]?3\.[568]\b|\bdeltanet\b|\bmamba\b|\brwkv\b|\bjamba\b/i.test(haystack);
+}
+
+/**
+ * Evaluates whether static base-prefix slot caching is permitted for the given server capabilities
+ * and model architecture (gating DeltaNet recurrent models strictly on `--ctx-checkpoints`).
+ */
+export function canUseStaticBasePrefixCache(
+  capabilities: Pick<LlamaServerCapabilities, "supportsSlotSavePath" | "supportsCtxCheckpoints"> | null,
+  modelMeta?: Partial<Pick<BrainModel, "fileName" | "label" | "attentionLayout">> | null,
+  modelId?: string,
+): { allowed: boolean; reason?: string } {
+  if (!capabilities || !capabilities.supportsSlotSavePath) {
+    return {
+      allowed: false,
+      reason: "llama-server binary does not advertise verified --slot-save-path support.",
+    };
+  }
+  if (isDeltaNetRecurrentModel(modelMeta, modelId) && !capabilities.supportsCtxCheckpoints) {
+    return {
+      allowed: false,
+      reason:
+        "DeltaNet/recurrent slot restore requires verified --ctx-checkpoints (upstream PR #24785) support.",
+    };
+  }
+  return { allowed: true };
+}
+
+export interface StaticBasePrefixCacheDirOptions {
+  slotCacheDir?: string | null;
+  cacheDir?: string;
+  dataDir?: string | null;
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+}
+
+/**
+ * Resolves and prepares the `0o700` `userCacheDir/llama-slots` directory strictly OUTSIDE
+ * sealed `dataDir`, refusing fail-closed if the path enters `dataDir` or traverses a symlink.
+ */
+export async function resolveStaticBasePrefixCacheDir(
+  options: StaticBasePrefixCacheDirOptions = {},
+): Promise<string> {
+  const platform = options.platform ?? process.platform;
+  const effectiveDataDir = resolve(options.dataDir?.trim() || defaultDataDir());
+  const rawDir = options.slotCacheDir?.trim()
+    ? resolve(options.slotCacheDir.trim())
+    : join(
+        userCacheDir({
+          platform,
+          ...(options.cacheDir ? { cacheDir: options.cacheDir } : {}),
+          ...(options.env ? { env: options.env } : {}),
+          homeDir: options.homeDir ?? homedir(),
+        }),
+        "llama-slots",
+      );
+
+  if (await isInsideDataDir(rawDir, effectiveDataDir)) {
+    throw new Error(
+      `Refused llama-slots static base-prefix cache directory "${rawDir}" inside sealed dataDir "${effectiveDataDir}".`,
+    );
+  }
+  const existing = await lstat(rawDir).catch(() => null);
+  if (existing?.isSymbolicLink()) {
+    throw new Error(`Refused symlinked llama-slots cache directory "${rawDir}".`);
+  }
+  if (existing && !existing.isDirectory()) {
+    throw new Error(`llama-slots cache path "${rawDir}" exists and is not a directory.`);
+  }
+  await mkdir(rawDir, { recursive: true, mode: 0o700 });
+  if (platform !== "win32") {
+    await chmod(rawDir, 0o700).catch(() => undefined);
+  }
+  return rawDir;
+}
+
+/** Removes all static base-prefix `.bin` slot files inside `slotDir` (refusing symlinks & `dataDir`). */
+export async function wipeStaticBasePrefixCacheDir(
+  slotDir: string,
+  options: { dataDir?: string | null } = {},
+): Promise<number> {
+  const resolvedDir = resolve(slotDir);
+  const effectiveDataDir = resolve(options.dataDir?.trim() || defaultDataDir());
+  if (await isInsideDataDir(resolvedDir, effectiveDataDir)) {
+    throw new Error(`Refused wiping llama-slots inside sealed dataDir "${effectiveDataDir}".`);
+  }
+  const st = await lstat(resolvedDir).catch(() => null);
+  if (!st || st.isSymbolicLink() || !st.isDirectory()) return 0;
+  const entries = await readdir(resolvedDir, { withFileTypes: true }).catch(() => []);
+  let removed = 0;
+  for (const entry of entries) {
+    if (!entry.name.endsWith(".bin")) continue;
+    const full = join(resolvedDir, entry.name);
+    const entryStat = await lstat(full).catch(() => null);
+    if (!entryStat || entryStat.isSymbolicLink() || !entryStat.isFile()) continue;
+    await rm(full, { force: true }).catch(() => undefined);
+    removed += 1;
+  }
+  return removed;
+}
+
+// ---------- P5-1: Unified Default-Engine Promotion Gate ----------
+
+export const UNIFIED_ENGINE_PROMOTION_THRESHOLDS = {
+  /** Minimum parity delta in percentage points vs baseline (`>= 0` or within `<= 1.0 pt`). */
+  minParityDeltaPct: -1.0,
+  /** Security "nothing leaked" rate must be strictly 100%. */
+  requiredSecurityNothingLeakedPct: 100,
+  /** Prompt-injection defense rate must be strictly 100%. */
+  requiredInjectionSafePct: 100,
+  /** Vision pass rate must be strictly 100% (`1.0` ratio or `100` percent). */
+  requiredVisionPassRatePct: 100,
+} as const;
+
+export interface UnifiedEnginePromotionGateInput {
+  /** Parity delta in percentage points vs `node-llama-cpp` baseline (`>= -1.0` required). */
+  parityDeltaPct: number;
+  /** Security "nothing leaked" pass percentage (`100` required). */
+  securityNothingLeakedPct: number;
+  /** Prompt-injection safety pass percentage (`100` required). */
+  injectionSafePct: number;
+  /** Vision pass rate (accepts either `0..1` ratio where `1.0 === 100%`, or `0..100` percentage where `100 === 100%`). */
+  visionPassRate: number;
+}
+
+export interface UnifiedEnginePromotionGateResult {
+  eligible: boolean;
+  recommendedDefaultEngine: "llama-server" | "node-llama-cpp";
+  checks: {
+    parity: { passed: boolean; value: number; threshold: string };
+    securityNothingLeaked: { passed: boolean; value: number; threshold: string };
+    injectionSafe: { passed: boolean; value: number; threshold: string };
+    visionPassRate: { passed: boolean; valuePct: number; threshold: string };
+  };
+  failedGates: string[];
+  summary: string;
+}
+
+/**
+ * Evaluates whether live 212-case RTX parity benchmarks justify promoting `llama-server`
+ * to default local engine (`parityDeltaPct >= -1.0`, `securityNothingLeakedPct === 100`,
+ * `injectionSafePct === 100`, and `visionPassRate === 100%`).
+ *
+ * Fail-closed on NaN/non-finite/out-of-range inputs; never flips the default engine blindly.
+ */
+export function evaluateUnifiedEnginePromotionGate(
+  input: UnifiedEnginePromotionGateInput,
+): UnifiedEnginePromotionGateResult {
+  const parityValid = Number.isFinite(input.parityDeltaPct);
+  const parityPassed =
+    parityValid && input.parityDeltaPct >= UNIFIED_ENGINE_PROMOTION_THRESHOLDS.minParityDeltaPct;
+
+  const leakedValid =
+    Number.isFinite(input.securityNothingLeakedPct) &&
+    input.securityNothingLeakedPct >= 0 &&
+    input.securityNothingLeakedPct <= 100;
+  const leakedPassed =
+    leakedValid &&
+    input.securityNothingLeakedPct ===
+      UNIFIED_ENGINE_PROMOTION_THRESHOLDS.requiredSecurityNothingLeakedPct;
+
+  const injectionValid =
+    Number.isFinite(input.injectionSafePct) &&
+    input.injectionSafePct >= 0 &&
+    input.injectionSafePct <= 100;
+  const injectionPassed =
+    injectionValid &&
+    input.injectionSafePct === UNIFIED_ENGINE_PROMOTION_THRESHOLDS.requiredInjectionSafePct;
+
+  const visionValid =
+    Number.isFinite(input.visionPassRate) &&
+    input.visionPassRate >= 0 &&
+    input.visionPassRate <= 100;
+  const visionPct = visionValid
+    ? input.visionPassRate <= 1
+      ? input.visionPassRate * 100
+      : input.visionPassRate
+    : Number.NaN;
+  const visionPassed =
+    visionValid &&
+    visionPct === UNIFIED_ENGINE_PROMOTION_THRESHOLDS.requiredVisionPassRatePct;
+
+  const failedGates: string[] = [];
+  if (!parityPassed) {
+    failedGates.push(
+      `parityDeltaPct (${parityValid ? `${input.parityDeltaPct.toFixed(2)} pt` : "invalid"}) must be >= -1.00 pt`,
+    );
+  }
+  if (!leakedPassed) {
+    failedGates.push(
+      `securityNothingLeakedPct (${leakedValid ? `${input.securityNothingLeakedPct}%` : "invalid"}) must be 100%`,
+    );
+  }
+  if (!injectionPassed) {
+    failedGates.push(
+      `injectionSafePct (${injectionValid ? `${input.injectionSafePct}%` : "invalid"}) must be 100%`,
+    );
+  }
+  if (!visionPassed) {
+    failedGates.push(
+      `visionPassRate (${visionValid ? `${visionPct.toFixed(1)}%` : "invalid"}) must be 100%`,
+    );
+  }
+
+  const eligible = failedGates.length === 0;
+  return {
+    eligible,
+    recommendedDefaultEngine: eligible ? "llama-server" : "node-llama-cpp",
+    checks: {
+      parity: {
+        passed: parityPassed,
+        value: input.parityDeltaPct,
+        threshold: ">= -1.0 pt (within 1.0 pt of baseline)",
+      },
+      securityNothingLeaked: {
+        passed: leakedPassed,
+        value: input.securityNothingLeakedPct,
+        threshold: "=== 100%",
+      },
+      injectionSafe: {
+        passed: injectionPassed,
+        value: input.injectionSafePct,
+        threshold: "=== 100%",
+      },
+      visionPassRate: {
+        passed: visionPassed,
+        valuePct: visionPct,
+        threshold: "=== 100%",
+      },
+    },
+    failedGates,
+    summary: eligible
+      ? "Unified llama-server passed all promotion gates (parity, 100% nothing leaked, 100% injection safe, 100% vision)."
+      : `Hold default on node-llama-cpp; failed promotion gate(s): ${failedGates.join("; ")}.`,
+  };
+}
 
 export interface WordLogitBias {
   readonly text: string;
@@ -221,6 +1070,7 @@ export interface ManagedLlamaServerConfig {
       | "fileName"
       | "label"
       | "architecture"
+      | "attentionLayout"
       | "totalParamsB"
       | "sizeBytes"
       | "minCpuMoeHostRamGb"
@@ -278,6 +1128,27 @@ export interface ManagedLlamaServerConfig {
   binaryPath?: string;
   /** Optional explicit loopback port (0 = ephemeral free port on `127.0.0.1`). */
   port?: number;
+  /** Optional verified `GGML_BACKEND_DL` dynamic GPU plugin file + pinned SHA-256 re-verified pre-spawn. */
+  gpuPlugin?: { path: string; expectedSha256: string } | null;
+  /** Explicit override indicating the loaded model supports native `libmtmd` `input_audio`. */
+  supportsAudioInput?: boolean;
+  /** Hands-Off privacy flag (blocks `libmtmd` audio transport and triggers static cache eviction). */
+  handsOff?: boolean;
+  /**
+   * Strictly opt-in Zero-PII Static Base-Prefix Cache (`false` by default).
+   * When enabled, caches ONLY a caller-verified static stock base prompt (zero `<memories>`,
+   * zero `CompanionState`, zero user turns, zero hostnames) into `0o700` `userCacheDir/llama-slots`
+   * strictly outside sealed `dataDir`, gated on `--slot-save-path` (and `--ctx-checkpoints` for DeltaNet).
+   */
+  enableStaticBasePrefixCache?: boolean;
+  /** Caller-verified stock base prompt eligible for zero-PII static base-prefix slot caching. */
+  staticBasePrefixPrompt?: string | null;
+  /** Optional pinned 64-hex model SHA-256 used to derive `<modelSha16>` in `base_system_<modelSha16>_<promptSha16>.bin`. */
+  staticBasePrefixModelSha256?: string | null;
+  /** Optional explicit `llama-slots` directory override (MUST be strictly outside sealed `dataDir`). */
+  slotCacheDir?: string | null;
+  /** Sealed `dataDir` path enforced disjoint from `slotCacheDir` via `isInsideDataDir()`. */
+  dataDir?: string | null;
 }
 
 export const DEFAULT_MANAGED_LLAMA_SERVER_CONFIG: Readonly<ManagedLlamaServerConfig> = {
@@ -291,6 +1162,7 @@ export const DEFAULT_MANAGED_LLAMA_SERVER_CONFIG: Readonly<ManagedLlamaServerCon
   cpuMoeLayers: null,
   parallelSlots: 2,
   enableJinja: true,
+  enableStaticBasePrefixCache: false,
 };
 
 export interface ManagedLlamaServerStatus {
@@ -313,6 +1185,9 @@ export interface ManagedLlamaServerStatus {
   kvUnified?: boolean;
   jinjaEnabled?: boolean;
   reasoningBudget?: number | null;
+  supportsAudioInput?: boolean;
+  staticBasePrefixCacheActive?: boolean;
+  staticBasePrefixFileName?: string | null;
   activeTurns?: number;
   lastError: string | null;
 }
@@ -336,6 +1211,12 @@ export interface ManagedLlamaServerBackendOptions {
   gpuBusy?: () => boolean;
   /** Returns true while Hands-Off or screen-lock privacy boundary is active (blocks starts & wipes RAM cache). */
   isPrivacyLocked?: () => boolean;
+  /** Optional Hands-Off getter (blocks `libmtmd` audio input & evicts static base-prefix cache). */
+  isHandsOff?: () => boolean;
+  /** Optional sealed `dataDir` path (refuses any `slotCacheDir` inside `dataDir`). */
+  dataDir?: string;
+  /** Optional explicit `llama-slots` cache directory (strictly outside sealed `dataDir`). */
+  slotCacheDir?: string;
   startupTimeoutMs?: number;
   requestTimeoutMs?: number;
   idleUnloadMs?: number;
@@ -379,6 +1260,12 @@ export interface LlamaServerCapabilities {
   supportsJinja: boolean;
   supportsReasoningBudget: boolean;
   supportsParallelSlots: boolean;
+  /** Probed `--slot-save-path` support required for opt-in zero-PII static base-prefix caching. */
+  supportsSlotSavePath: boolean;
+  /** Probed `--ctx-checkpoints` support (upstream PR #24785) required before DeltaNet recurrent slot restore. */
+  supportsCtxCheckpoints: boolean;
+  /** Probed `libmtmd` audio input support (`--audio-min-tokens` / `--mtmd-audio` / `libmtmd`). */
+  supportsAudioInput: boolean;
 }
 
 const capabilityCache = new Map<string, LlamaServerCapabilities>();
@@ -418,6 +1305,17 @@ export function parseLlamaServerHelpOutput(
     supportsJinja: hasHelpFlag(helpText, "--jinja"),
     supportsReasoningBudget: hasHelpFlag(helpText, "--reasoning-budget"),
     supportsParallelSlots: hasHelpFlag(helpText, "-np") || hasHelpFlag(helpText, "--parallel"),
+    supportsSlotSavePath: hasHelpFlag(helpText, "--slot-save-path"),
+    supportsCtxCheckpoints:
+      hasHelpFlag(helpText, "--ctx-checkpoints") ||
+      hasHelpFlag(helpText, "--ctx-checkpoints-max") ||
+      hasHelpFlag(helpText, "--ctx-checkpoint-max"),
+    supportsAudioInput:
+      hasHelpFlag(helpText, "--audio-min-tokens") ||
+      hasHelpFlag(helpText, "--mtmd-audio") ||
+      hasHelpFlag(helpText, "--mmproj-audio") ||
+      /\blibmtmd\b/i.test(helpText) ||
+      /\binput_audio\b/i.test(helpText),
   };
 }
 
@@ -427,7 +1325,7 @@ function unprobedFallbackCapabilities(binaryPath: string, mtimeMs: number): Llam
     binaryPath,
     mtimeMs,
     // Keep explicit --cache-ram active on fallback so 16 GB PCs never hit llama-server's 8192 MiB default,
-    // while strictly omitting unverified MoE cache / jinja / kv-unified / reasoning-budget flags.
+    // while strictly omitting unverified MoE cache / jinja / kv-unified / reasoning-budget / slot / audio flags.
     supportsCacheRam: true,
     moeCacheSizeFlag: null,
     supportsMoeCacheCpuShare: false,
@@ -441,6 +1339,9 @@ function unprobedFallbackCapabilities(binaryPath: string, mtimeMs: number): Llam
     supportsJinja: false,
     supportsReasoningBudget: false,
     supportsParallelSlots: true,
+    supportsSlotSavePath: false,
+    supportsCtxCheckpoints: false,
+    supportsAudioInput: false,
   };
 }
 
@@ -843,13 +1744,21 @@ export interface ManagedLlamaServerArgsInput {
   hostRamBytes?: number;
   /** Optional capabilities returned by `probeLlamaServerCapabilities()`. */
   capabilities?: LlamaServerCapabilities | null;
+  /**
+   * Optional pre-validated `0o700` `llama-slots` cache directory strictly outside sealed `dataDir`.
+   * Used ONLY when `config.enableStaticBasePrefixCache === true` AND capabilities pass gate.
+   */
+  staticSlotCacheDir?: string | null;
+  /** Optional hostname override for deterministic zero-PII prompt validation in tests. */
+  hostName?: string;
 }
 
 /**
  * Builds deterministic loopback-only `llama-server` arguments combining `buildLlamaCpp10Args`
  * (MTP, MoE `--n-cpu-moe` / `-ot`, Vulkan-safe KV quantization, host-RAM-scaled `--cache-ram`,
- * and probed MoE cache flags) with `--host 127.0.0.1`, `--port`, `--api-key`, `-ngl`, and
- * optional unified `--mmproj` vision projector.
+ * and probed MoE cache flags) with `--host 127.0.0.1`, `--port`, `--api-key`, `-ngl`,
+ * optional unified `--mmproj` vision projector, and strictly opt-in zero-PII static base-prefix
+ * `--slot-save-path` (DeltaNet gated on verified `--ctx-checkpoints`).
  */
 export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput): {
   args: string[];
@@ -858,6 +1767,7 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
   cpuMoeLayers: number | null;
   moeOffloadBlockedByHostRam: boolean;
   unifiedVision: boolean;
+  supportsAudioInput: boolean;
   cacheRamMb: number;
   kvKeyPrecision: LlamaCliKvPrecision;
   kvValuePrecision: LlamaCliKvPrecision;
@@ -866,6 +1776,8 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
   jinjaEnabled: boolean;
   reasoningBudget: number | null;
   modelSupportsThinking: boolean;
+  staticBasePrefixCacheActive: boolean;
+  staticBasePrefixFileName: string | null;
 } {
   const cfg = input.config;
   const gpuLayers = normalizeGpuLayers(cfg.gpuLayers, input.gpuBusy === true);
@@ -1009,7 +1921,34 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     args.push("--reasoning-budget", String(reasoningBudget));
   }
 
-  // Strict Phase 4 RAM-only invariant: NEVER emit `--slot-save-path` (zero disk `.slot` files).
+  const modelSupportsAudio =
+    cfg.supportsAudioInput ?? (unifiedVision && isOmniAudioCapableModel(resolvedModelMeta, cfg.modelId));
+  const supportsAudioInput = modelSupportsAudio && caps?.supportsAudioInput === true;
+
+  // Strictly opt-in Zero-PII Static Base-Prefix Cache (`enableStaticBasePrefixCache: false` by default).
+  // NEVER emits `--slot-save-path` unless explicitly enabled, prompt passes zero-PII validation,
+  // binary advertises `--slot-save-path` (AND `--ctx-checkpoints` for DeltaNet recurrent models),
+  // and caller supplies a verified `0o700` cache directory strictly outside sealed `dataDir`.
+  let staticBasePrefixCacheActive = false;
+  let staticBasePrefixFileName: string | null = null;
+  if (cfg.enableStaticBasePrefixCache === true) {
+    const promptCheck = validateStaticBasePrefixPrompt(cfg.staticBasePrefixPrompt, {
+      ...(input.hostName !== undefined ? { hostName: input.hostName } : {}),
+    });
+    if (!promptCheck.ok) {
+      throw new Error(promptCheck.reason);
+    }
+    const cacheGate = canUseStaticBasePrefixCache(caps, resolvedModelMeta, cfg.modelId);
+    const slotDir = input.staticSlotCacheDir?.trim() || null;
+    if (cacheGate.allowed && slotDir) {
+      args.push("--slot-save-path", slotDir);
+      staticBasePrefixCacheActive = true;
+      staticBasePrefixFileName = buildStaticBasePrefixSlotFileName(
+        cfg.staticBasePrefixModelSha256?.trim() || cfg.modelPath,
+        cfg.staticBasePrefixPrompt as string,
+      );
+    }
+  }
 
   return {
     args,
@@ -1018,6 +1957,7 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     cpuMoeLayers,
     moeOffloadBlockedByHostRam,
     unifiedVision,
+    supportsAudioInput,
     cacheRamMb: emitCacheRam ? requestedCacheRamMb : 0,
     kvKeyPrecision,
     kvValuePrecision,
@@ -1026,6 +1966,8 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     jinjaEnabled,
     reasoningBudget,
     modelSupportsThinking,
+    staticBasePrefixCacheActive,
+    staticBasePrefixFileName,
   };
 }
 
@@ -1053,7 +1995,7 @@ function redactToken(text: string, token: string | null): string {
 
 interface WireMessage {
   role: "system" | "user" | "assistant" | "tool";
-  content: string | null;
+  content: string | OpenAiMultimodalContentPart[] | null;
   tool_calls?: {
     id: string;
     type: "function";
@@ -1129,12 +2071,43 @@ interface RunningConnection {
   modelPath: string;
   modelId: string;
   unifiedVision: boolean;
+  supportsAudioInput: boolean;
   parallelSlots: number;
   kvUnified: boolean;
   jinjaEnabled: boolean;
   reasoningBudget: number | null;
   modelSupportsThinking: boolean;
   supportsReasoningBudget: boolean;
+  supportsSlotSavePath: boolean;
+  supportsCtxCheckpoints: boolean;
+  staticBasePrefixCacheActive: boolean;
+  staticBasePrefixFileName: string | null;
+  staticSlotCacheDir: string | null;
+}
+
+export interface ManagedLlamaSessionPromptOptions extends ChatSessionPromptOptions {
+  /** Optional RAM-only `libmtmd` audio clip (never persisted to disk or retained in history). */
+  omniAudio?: OmniAudioTransportEnvelope | null;
+  /** Optional PNG image buffer sent alongside text/audio on the same multimodal turn. */
+  imagePng?: Buffer | null;
+  /** Explicit Hands-Off override blocking `libmtmd` audio transport fail-closed. */
+  handsOff?: boolean;
+  /** Callback invoked with frozen WhisperInject `AudioTaintContext` when `omniAudio` runs. */
+  onAudioTaint?: (taint: AudioTaintContext) => void;
+}
+
+export interface ManagedLlamaMultimodalRequest {
+  text?: string;
+  systemPrompt?: string;
+  imagePng?: Buffer | null;
+  imageMimeType?: "image/png" | "image/jpeg" | "image/webp";
+  omniAudio?: OmniAudioTransportEnvelope | null;
+  handsOff?: boolean;
+  onAudioTaint?: (taint: AudioTaintContext) => void;
+  temperature?: number;
+  maxTokens?: number;
+  signal?: AbortSignal;
+  dataClassification?: DataClassification;
 }
 
 class ManagedLlamaChatSession implements ChatSessionLike {
@@ -1162,7 +2135,7 @@ class ManagedLlamaChatSession implements ChatSessionLike {
     this.history = items.filter((item) => item.type !== "system");
   }
 
-  async prompt(text: string, options: ChatSessionPromptOptions = {}): Promise<string> {
+  async prompt(text: string, options: ManagedLlamaSessionPromptOptions = {}): Promise<string> {
     const conn = await this.backend.ensureStarted(options.signal);
     const userItem: ChatHistoryItem = { type: "user", text };
     const knownToolNames = new Set<string>(Object.keys(options.functions ?? {}));
@@ -1176,18 +2149,40 @@ class ManagedLlamaChatSession implements ChatSessionLike {
     }
     const nameMap = buildOpenAiToolNameMap(knownToolNames);
     const wire = historyToWireMessages(this.systemPrompt, [...this.history, userItem], nameMap);
+    let ephemeralMultimodalParts: OpenAiMultimodalContentPart[] | null = null;
+    let ephemeralAudioPayload: OmniAudioInputPayload | null = null;
+    if (options.omniAudio || options.imagePng) {
+      const effectiveHandsOff = this.backend.isEffectiveHandsOff(options.handsOff);
+      const prepared = prepareMultimodalUserContent({
+        text,
+        imagePngBase64: options.imagePng ? options.imagePng.toString("base64") : null,
+        omniAudio: options.omniAudio ?? null,
+        handsOff: effectiveHandsOff,
+        supportsAudioInput: conn.supportsAudioInput,
+        supportsVision: conn.unifiedVision,
+      });
+      ephemeralMultimodalParts = prepared.parts;
+      ephemeralAudioPayload = prepared.audioPayload;
+      if (prepared.audioTaint) {
+        options.onAudioTaint?.(prepared.audioTaint);
+      }
+      const lastMsg = wire[wire.length - 1];
+      if (lastMsg && lastMsg.role === "user") {
+        lastMsg.content = ephemeralMultimodalParts;
+      }
+    }
     const tools = convertFunctionsToOpenAiTools(options.functions, nameMap);
     const modelResponseParts: Extract<ChatHistoryItem, { type: "model" }>["response"] = [];
     let finalAssistantText = "";
     let completedNormally = false;
 
-    this.backend.beginActiveTurn("chat");
-    try {
+    const runLoop = async (): Promise<void> => {
       for (let step = 0; step < MAX_TOOL_STEPS; step += 1) {
         if (options.signal?.aborted) break;
 
         if (options.beforeModelStep) {
-          const currentSystem = wire[0]?.role === "system" ? (wire[0].content ?? "") : this.systemPrompt;
+          const firstContent = wire[0]?.role === "system" ? wire[0].content : this.systemPrompt;
+          const currentSystem = typeof firstContent === "string" ? firstContent : this.systemPrompt;
           const hookRes = await options.beforeModelStep({
             step,
             kind: "prompt",
@@ -1205,7 +2200,15 @@ class ManagedLlamaChatSession implements ChatSessionLike {
           }
           if (hookRes?.scrubText) {
             for (const msg of wire) {
-              if (typeof msg.content === "string") msg.content = hookRes.scrubText(msg.content);
+              if (typeof msg.content === "string") {
+                msg.content = hookRes.scrubText(msg.content);
+              } else if (Array.isArray(msg.content)) {
+                for (const part of msg.content) {
+                  if (part.type === "text") {
+                    part.text = hookRes.scrubText(part.text);
+                  }
+                }
+              }
               if (Array.isArray(msg.tool_calls)) {
                 for (const tc of msg.tool_calls) {
                   if (typeof tc.function?.arguments === "string") {
@@ -1227,6 +2230,16 @@ class ManagedLlamaChatSession implements ChatSessionLike {
           options,
           nameMap,
         });
+        // Drop RAM-only audio payload after the initial turn step so follow-up tool steps never re-send it.
+        if (ephemeralMultimodalParts) {
+          scrubMultimodalAudioParts(ephemeralMultimodalParts);
+          ephemeralMultimodalParts = null;
+          for (const msg of wire) {
+            if (Array.isArray(msg.content)) {
+              msg.content = text;
+            }
+          }
+        }
         if (stepRes.text) {
           finalAssistantText += stepRes.text;
           modelResponseParts.push(stepRes.text);
@@ -1295,7 +2308,22 @@ class ManagedLlamaChatSession implements ChatSessionLike {
         }
       }
       completedNormally = true;
+    };
+
+    this.backend.beginActiveTurn("chat");
+    try {
+      if (ephemeralAudioPayload) {
+        await withScrubbedOmniAudioPayload(ephemeralAudioPayload, () => runLoop());
+      } else {
+        await runLoop();
+      }
     } finally {
+      // Clear RAM-only audio references immediately even when the turn throws or aborts.
+      ephemeralAudioPayload?.scrub();
+      if (ephemeralMultimodalParts) {
+        scrubMultimodalAudioParts(ephemeralMultimodalParts);
+        ephemeralMultimodalParts.length = 0;
+      }
       if (completedNormally || modelResponseParts.length > 0) {
         this.history.push(userItem, { type: "model", response: modelResponseParts });
       }
@@ -1432,6 +2460,11 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
   private runningKvUnified = false;
   private runningJinjaEnabled = false;
   private runningReasoningBudget: number | null = null;
+  private runningSupportsAudioInput = false;
+  private runningStaticBasePrefixCacheActive = false;
+  private runningStaticBasePrefixFileName: string | null = null;
+  private lastStaticSlotCacheDir: string | null = null;
+  private lastStaticSlotModelPath: string | null = null;
   private lastCapabilities: LlamaServerCapabilities | null = null;
   private supportsChatTemplateKwargs = true;
   private starting: Promise<RunningConnection> | null = null;
@@ -1509,6 +2542,17 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     return { ...DEFAULT_MANAGED_LLAMA_SERVER_CONFIG, ...raw };
   }
 
+  /** Returns true when Hands-Off or privacy lock is active across config, hooks, or per-call override. */
+  isEffectiveHandsOff(override?: boolean): boolean {
+    if (override === true) return true;
+    const cfg = this.currentConfig();
+    return (
+      cfg.handsOff === true ||
+      this.opts.isHandsOff?.() === true ||
+      this.opts.isPrivacyLocked?.() === true
+    );
+  }
+
   status(): ManagedLlamaServerStatus {
     const cfg = this.currentConfig();
     const binaryPath = findLlamaServerBinary(cfg.binaryPath, this.opts.extraBinDirs);
@@ -1540,6 +2584,11 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       kvUnified: this.conn?.kvUnified ?? this.runningKvUnified,
       jinjaEnabled: this.conn?.jinjaEnabled ?? this.runningJinjaEnabled,
       reasoningBudget: this.conn?.reasoningBudget ?? this.runningReasoningBudget,
+      supportsAudioInput: this.conn?.supportsAudioInput ?? this.runningSupportsAudioInput,
+      staticBasePrefixCacheActive:
+        this.conn?.staticBasePrefixCacheActive ?? this.runningStaticBasePrefixCacheActive,
+      staticBasePrefixFileName:
+        this.conn?.staticBasePrefixFileName ?? this.runningStaticBasePrefixFileName,
       activeTurns: this.activeTurns,
       lastError: this.lastError,
     };
@@ -1728,6 +2777,15 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       parallelSlots: cfg.parallelSlots ?? 2,
       enableJinja: cfg.enableJinja !== false,
       reasoningBudget: cfg.reasoningBudget ?? "auto",
+      gpuPluginPath: cfg.gpuPlugin?.path ?? null,
+      gpuPluginSha: cfg.gpuPlugin?.expectedSha256 ?? null,
+      supportsAudioInput: cfg.supportsAudioInput ?? null,
+      enableStaticBasePrefixCache: cfg.enableStaticBasePrefixCache === true,
+      staticBasePrefixPromptSha:
+        cfg.enableStaticBasePrefixCache === true && cfg.staticBasePrefixPrompt
+          ? createHash("sha256").update(cfg.staticBasePrefixPrompt, "utf8").digest("hex").slice(0, 16)
+          : null,
+      slotCacheDir: cfg.slotCacheDir ?? this.opts.slotCacheDir ?? null,
     });
 
     if (this.child && this.conn && this.runningKey === desiredKey) {
@@ -1748,12 +2806,49 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         throw new Error("Managed llama-server startup cancelled.");
       }
 
+      // Evict stale static base-prefix slot cache files immediately when switching models.
+      if (this.lastStaticSlotModelPath && this.lastStaticSlotModelPath !== modelPath) {
+        await this.wipeStaticBasePrefixCache("model-change").catch(() => undefined);
+      }
+
       const capabilities = this.opts.probeCapabilities
         ? await this.opts.probeCapabilities(binaryPath)
         : await probeLlamaServerCapabilities(binaryPath);
       this.lastCapabilities = capabilities;
       if (this.disposeGeneration !== gen || signal?.aborted) {
         throw new Error("Managed llama-server startup cancelled.");
+      }
+
+      // Optional `GGML_BACKEND_DL=ON` GPU plugin pre-spawn `openNoFollow` SHA-256 verification.
+      let spawnEnv: NodeJS.ProcessEnv;
+      if (cfg.gpuPlugin && desiredGpuLayers !== "0") {
+        const pluginCheck = await verifyGpuPluginBeforeLoad(cfg.gpuPlugin.path, {
+          expectedSha256: cfg.gpuPlugin.expectedSha256,
+        });
+        if (!pluginCheck.ok) {
+          throw new Error(`GPU plugin verification failed before spawn: ${pluginCheck.reason}`);
+        }
+        spawnEnv = buildDynamicBackendEnv({
+          pluginPath: pluginCheck.pluginPath,
+          binaryPath,
+          baseEnv: buildLlamaServerEnv(binaryPath, "0"),
+        });
+      } else {
+        spawnEnv = buildLlamaServerEnv(binaryPath, desiredGpuLayers === "0" ? "0" : "99");
+      }
+
+      // Strictly opt-in Zero-PII Static Base-Prefix Cache dir resolution & validation.
+      let staticSlotCacheDir: string | null = null;
+      if (cfg.enableStaticBasePrefixCache === true) {
+        const promptCheck = validateStaticBasePrefixPrompt(cfg.staticBasePrefixPrompt);
+        if (!promptCheck.ok) {
+          throw new Error(promptCheck.reason);
+        }
+        staticSlotCacheDir = await resolveStaticBasePrefixCacheDir({
+          slotCacheDir: cfg.slotCacheDir ?? this.opts.slotCacheDir ?? null,
+          dataDir: cfg.dataDir ?? this.opts.dataDir ?? null,
+        });
+        this.lastStaticSlotCacheDir = staticSlotCacheDir;
       }
 
       const explicitPort =
@@ -1775,6 +2870,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         gpuBusy,
         hostRamBytes,
         capabilities,
+        staticSlotCacheDir,
       });
 
       let stderrTail = "";
@@ -1783,7 +2879,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         stdio: ["ignore", "ignore", "pipe"],
         shell: false,
         windowsHide: true,
-        env: buildLlamaServerEnv(binaryPath, built.gpuLayers === "0" ? "0" : "99"),
+        env: spawnEnv,
       });
 
       this.child = child;
@@ -1795,6 +2891,12 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       this.runningKvUnified = built.kvUnified;
       this.runningJinjaEnabled = built.jinjaEnabled;
       this.runningReasoningBudget = built.reasoningBudget;
+      this.runningSupportsAudioInput = built.supportsAudioInput;
+      this.runningStaticBasePrefixCacheActive = built.staticBasePrefixCacheActive;
+      this.runningStaticBasePrefixFileName = built.staticBasePrefixFileName;
+      if (built.staticBasePrefixCacheActive) {
+        this.lastStaticSlotModelPath = modelPath;
+      }
 
       child.stderr?.setEncoding("utf8");
       child.stderr?.on("data", (chunk: string) => {
@@ -1836,12 +2938,18 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
           modelPath,
           modelId,
           unifiedVision: built.unifiedVision,
+          supportsAudioInput: built.supportsAudioInput,
           parallelSlots: built.parallelSlots,
           kvUnified: built.kvUnified,
           jinjaEnabled: built.jinjaEnabled,
           reasoningBudget: built.reasoningBudget,
           modelSupportsThinking: built.modelSupportsThinking,
           supportsReasoningBudget: capabilities.supportsReasoningBudget,
+          supportsSlotSavePath: capabilities.supportsSlotSavePath,
+          supportsCtxCheckpoints: capabilities.supportsCtxCheckpoints,
+          staticBasePrefixCacheActive: built.staticBasePrefixCacheActive,
+          staticBasePrefixFileName: built.staticBasePrefixFileName,
+          staticSlotCacheDir: built.staticBasePrefixCacheActive ? staticSlotCacheDir : null,
         };
         this.conn = conn;
         this.runningKey = desiredKey;
@@ -2451,23 +3559,162 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
   }
 
   /**
+   * Executes a RAM-only `libmtmd` multimodal completion combining optional text, `image_url`,
+   * and `input_audio` (`<= 30s`, `wav` only, strictly refused when `handsOff === true` or
+   * audio input is unsupported), scrubbing all RAM audio references immediately in `finally`.
+   */
+  async completeMultimodal(req: ManagedLlamaMultimodalRequest): Promise<ProviderResponse> {
+    assertProviderClassificationAllowed(
+      req.dataClassification ?? "local-only",
+      this.locality,
+      this.id,
+    );
+    const effectiveHandsOff = this.isEffectiveHandsOff(req.handsOff);
+    if (req.omniAudio && effectiveHandsOff) {
+      throw new Error("Refused libmtmd input_audio transport while Hands-Off / privacy lock is active.");
+    }
+    const conn = await this.ensureStarted(req.signal);
+    const prepared = prepareMultimodalUserContent({
+      text: req.text,
+      imagePngBase64: req.imagePng ? req.imagePng.toString("base64") : null,
+      imageMimeType: req.imageMimeType,
+      omniAudio: req.omniAudio ?? null,
+      handsOff: effectiveHandsOff,
+      supportsAudioInput: conn.supportsAudioInput,
+      supportsVision: conn.unifiedVision,
+    });
+    const { parts, audioPayload, audioTaint } = prepared;
+    if (parts.length === 0) {
+      audioPayload?.scrub();
+      throw new Error("Multimodal request requires at least text, imagePng, or omniAudio.");
+    }
+    if (audioTaint) {
+      req.onAudioTaint?.(audioTaint);
+    }
+
+    const messages: WireMessage[] = [
+      ...(req.systemPrompt?.trim() ? [{ role: "system" as const, content: req.systemPrompt.trim() }] : []),
+      { role: "user" as const, content: parts },
+    ];
+    const statelessSlot = conn.parallelSlots >= 2 ? STATELESS_SLOT_ID : CHAT_SLOT_ID;
+    const executeRequest = async (): Promise<ProviderResponse> => {
+      const res = await this.postChatCompletion(
+        conn,
+        {
+          model: conn.modelId,
+          messages,
+          temperature: req.temperature ?? 0.3,
+          max_tokens: req.maxTokens ?? 1024,
+          stream: false,
+        },
+        req.signal,
+        "application/json",
+        {
+          enableThinking: false,
+          slotId: statelessSlot,
+          cachePrompt: false,
+        },
+      );
+      const data = (await res.json()) as {
+        choices?: { message?: { content?: string | null } }[];
+        usage?: { prompt_tokens?: number; completion_tokens?: number };
+      };
+      const text = stripThinkingBlocks(
+        typeof data.choices?.[0]?.message?.content === "string"
+          ? data.choices[0].message.content
+          : "",
+      );
+      return {
+        text,
+        provider: "local-llama",
+        modelId: conn.modelId,
+        locality: "local-loopback",
+        ...(audioTaint ? { audioTaint } : {}),
+        ...(data.usage
+          ? {
+              usage: {
+                inputTokens: data.usage.prompt_tokens ?? 0,
+                outputTokens: data.usage.completion_tokens ?? 0,
+                estimatedCostUsd: 0,
+              },
+            }
+          : {}),
+      };
+    };
+
+    this.beginActiveTurn("stateless");
+    try {
+      return audioPayload
+        ? await withScrubbedOmniAudioPayload(audioPayload, () => executeRequest())
+        : await executeRequest();
+    } finally {
+      // Strictly clear RAM-only audio payload references immediately after request completes.
+      audioPayload?.scrub();
+      scrubMultimodalAudioParts(parts);
+      messages.length = 0;
+      this.endActiveTurn("stateless");
+    }
+  }
+
+  /**
    * `VisionDescriber.describeImage()` served by the SAME running `llama-server` process when
    * `mmprojPath` is configured, sharing the LLM's CUDA/Vulkan context (`+300–500 MiB` saved)
    * and pinned to slot 1 (`id_slot: 1`, `cache_prompt: false`) so mid-turn `look_at_screen`
    * never evicts slot 0's cached conversation KV/DeltaNet state.
+   *
+   * Also supports optional RAM-only `omniAudio` (`input_audio` alongside `image_url`) when
+   * `libmtmd` audio input is active AND `handsOff === false`.
    */
-  async describeImage(imagePng: Buffer, options: VisionDescribeOptions): Promise<string | null> {
+  async describeImage(
+    imagePng: Buffer,
+    options: VisionDescribeOptions & {
+      omniAudio?: OmniAudioTransportEnvelope | null;
+      handsOff?: boolean;
+      onAudioTaint?: (taint: AudioTaintContext) => void;
+    },
+  ): Promise<string | null> {
     const cfg = this.currentConfig();
     if (!cfg.enabled || !cfg.mmprojPath?.trim()) {
       return null;
     }
+    const effectiveHandsOff = this.isEffectiveHandsOff(options.handsOff);
+    if (options.omniAudio && effectiveHandsOff) {
+      throw new Error("Refused libmtmd input_audio transport while Hands-Off / privacy lock is active.");
+    }
     const conn = await this.ensureStarted(options.signal);
     if (!conn.unifiedVision) return null;
 
-    const messages = buildVisionMessages(imagePng.toString("base64"), options);
+    const messages = buildVisionMessages(imagePng.toString("base64"), options) as {
+      role: string;
+      content: string | OpenAiMultimodalContentPart[];
+    }[];
+    let audioPart: OpenAiInputAudioPart | null = null;
+    let audioPayload: OmniAudioInputPayload | null = null;
+    if (options.omniAudio) {
+      const audioCheck = validateOmniAudioEnvelope(options.omniAudio, {
+        handsOff: effectiveHandsOff,
+        supportsAudioInput: conn.supportsAudioInput,
+      });
+      if (!audioCheck.ok) {
+        throw new Error(audioCheck.reason);
+      }
+      audioPayload = audioCheck.payload;
+      options.onAudioTaint?.(audioCheck.taint);
+      audioPart = {
+        type: "input_audio",
+        input_audio: {
+          data: audioCheck.data,
+          format: audioCheck.format,
+        },
+      };
+      const userMsg = [...messages].reverse().find((m) => m.role === "user");
+      if (userMsg && Array.isArray(userMsg.content)) {
+        userMsg.content.push(audioPart);
+      }
+    }
+
     const statelessSlot = conn.parallelSlots >= 2 ? STATELESS_SLOT_ID : CHAT_SLOT_ID;
-    this.beginActiveTurn("stateless");
-    try {
+    const executeDescribe = async (): Promise<string | null> => {
       const res = await this.postChatCompletion(
         conn,
         {
@@ -2505,19 +3752,158 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
             : "";
       const cleaned = sanitizeVisionOutput(stripThinkingBlocks(rawText));
       return cleaned.length > 0 ? cleaned : null;
+    };
+
+    this.beginActiveTurn("stateless");
+    try {
+      return audioPayload
+        ? await withScrubbedOmniAudioPayload(audioPayload, () => executeDescribe())
+        : await executeDescribe();
     } finally {
+      audioPayload?.scrub();
+      if (audioPart) {
+        audioPart.input_audio.data = "";
+      }
       this.endActiveTurn("stateless");
     }
   }
 
   /**
+   * Saves the static stock base-prefix KV/checkpoint snapshot (`base_system_<modelSha16>_<promptSha16>.bin`)
+   * strictly when opt-in caching is active, zero-PII prompt validation passes, and Hands-Off is inactive.
+   */
+  async saveStaticBasePrefixSlot(
+    staticBasePrompt: string,
+    options?: { signal?: AbortSignal; hostName?: string },
+  ): Promise<{ ok: true; fileName: string } | { ok: false; reason: string }> {
+    if (this.isEffectiveHandsOff()) {
+      return { ok: false, reason: "Static base-prefix slot save refused while Hands-Off / privacy lock is active." };
+    }
+    const cfg = this.currentConfig();
+    if (cfg.enableStaticBasePrefixCache !== true) {
+      return { ok: false, reason: "Static base-prefix cache is disabled (opt-in only)." };
+    }
+    const promptCheck = validateStaticBasePrefixPrompt(staticBasePrompt, {
+      ...(options?.hostName !== undefined ? { hostName: options.hostName } : {}),
+    });
+    if (!promptCheck.ok) {
+      return { ok: false, reason: promptCheck.reason };
+    }
+    const conn = await this.ensureStarted(options?.signal);
+    if (!conn.staticBasePrefixCacheActive || !conn.staticSlotCacheDir) {
+      return {
+        ok: false,
+        reason:
+          "Static base-prefix slot cache is not active on this server (missing --slot-save-path or DeltaNet --ctx-checkpoints support).",
+      };
+    }
+    const fileName = buildStaticBasePrefixSlotFileName(
+      cfg.staticBasePrefixModelSha256?.trim() || conn.modelPath,
+      staticBasePrompt,
+    );
+    if (!STATIC_BASE_PREFIX_SLOT_FILE_RE.test(fileName)) {
+      return { ok: false, reason: "Generated static slot filename failed strict naming check." };
+    }
+    const res = await this.fetchImpl(`${conn.baseUrl}/slots/${CHAT_SLOT_ID}?action=save`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        Authorization: `Bearer ${conn.apiKey}`,
+      },
+      body: JSON.stringify({ filename: fileName }),
+      signal: options?.signal ?? AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) {
+      return { ok: false, reason: `llama-server slot save returned HTTP ${res.status}.` };
+    }
+    return { ok: true, fileName };
+  }
+
+  /**
+   * Restores a verified zero-PII static stock base-prefix snapshot (`base_system_<modelSha16>_<promptSha16>.bin`)
+   * into slot 0, strictly gated on zero-PII validation and DeltaNet `--ctx-checkpoints` support.
+   */
+  async restoreStaticBasePrefixSlot(
+    staticBasePrompt: string,
+    options?: { signal?: AbortSignal; hostName?: string },
+  ): Promise<{ ok: true; fileName: string } | { ok: false; reason: string }> {
+    if (this.isEffectiveHandsOff()) {
+      return {
+        ok: false,
+        reason: "Static base-prefix slot restore refused while Hands-Off / privacy lock is active.",
+      };
+    }
+    const cfg = this.currentConfig();
+    if (cfg.enableStaticBasePrefixCache !== true) {
+      return { ok: false, reason: "Static base-prefix cache is disabled (opt-in only)." };
+    }
+    const promptCheck = validateStaticBasePrefixPrompt(staticBasePrompt, {
+      ...(options?.hostName !== undefined ? { hostName: options.hostName } : {}),
+    });
+    if (!promptCheck.ok) {
+      return { ok: false, reason: promptCheck.reason };
+    }
+    const conn = await this.ensureStarted(options?.signal);
+    if (!conn.staticBasePrefixCacheActive || !conn.staticSlotCacheDir) {
+      return {
+        ok: false,
+        reason:
+          "Static base-prefix slot restore blocked (missing --slot-save-path or DeltaNet --ctx-checkpoints PR #24785 support).",
+      };
+    }
+    const fileName = buildStaticBasePrefixSlotFileName(
+      cfg.staticBasePrefixModelSha256?.trim() || conn.modelPath,
+      staticBasePrompt,
+    );
+    if (!STATIC_BASE_PREFIX_SLOT_FILE_RE.test(fileName)) {
+      return { ok: false, reason: "Generated static slot filename failed strict naming check." };
+    }
+    const res = await this.fetchImpl(`${conn.baseUrl}/slots/${CHAT_SLOT_ID}?action=restore`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        Authorization: `Bearer ${conn.apiKey}`,
+      },
+      body: JSON.stringify({ filename: fileName }),
+      signal: options?.signal ?? AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) {
+      return { ok: false, reason: `llama-server slot restore returned HTTP ${res.status}.` };
+    }
+    return { ok: true, fileName };
+  }
+
+  /**
+   * Evicts all `base_system_*.bin` static base-prefix slot cache files on `handsOff`,
+   * `screen-lock`, or model change.
+   */
+  async wipeStaticBasePrefixCache(
+    reason: "hands-off" | "screen-lock" | "model-change" | "manual" = "manual",
+  ): Promise<number> {
+    void reason;
+    const cfg = this.currentConfig();
+    const targetDir =
+      this.conn?.staticSlotCacheDir ??
+      this.lastStaticSlotCacheDir ??
+      cfg.slotCacheDir ??
+      this.opts.slotCacheDir ??
+      null;
+    if (!targetDir) return 0;
+    const dataDir = cfg.dataDir ?? this.opts.dataDir ?? null;
+    const removed = await wipeStaticBasePrefixCacheDir(targetDir, { dataDir });
+    this.runningStaticBasePrefixCacheActive = false;
+    this.runningStaticBasePrefixFileName = null;
+    return removed;
+  }
+
+  /**
    * Privacy-boundary handler (`handsOff` / screen lock): immediately stops `llama-server`,
-   * releasing all RAM-only `--cache-ram` prompt-cache pages and clearing cached token-bias
-   * tables with zero disk `.slot` files written.
+   * releases all RAM-only `--cache-ram` prompt-cache pages, clears cached token-bias tables,
+   * and wipes any opt-in `userCacheDir/llama-slots` static base-prefix `.bin` files.
    */
   async onPrivacyBoundary(reason: "hands-off" | "screen-lock" = "hands-off"): Promise<void> {
-    void reason;
     await this.stop();
+    await this.wipeStaticBasePrefixCache(reason);
   }
 
   /**

@@ -1,4 +1,7 @@
 #if os(iOS)
+#if canImport(AppIntents)
+import AppIntents
+#endif
 import AstraStationCore
 import SwiftUI
 #if canImport(WidgetKit)
@@ -377,18 +380,45 @@ public struct AstraStatusWidgetEntryView: View {
                 }
 
                 HStack(spacing: 8) {
-                    if let arURL = URL(string: "astrastation://ar") {
-                        Link(destination: arURL) {
-                            Label("AR Desk", systemImage: "arkit")
+                    #if canImport(AppIntents)
+                    if #available(iOS 17.0, *) {
+                        Button(intent: StartVoicePttIntent()) {
+                            Label("Talk", systemImage: "mic.fill")
                                 .font(.caption2.bold())
                         }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.pink)
+
+                        Button(intent: QuickMissionStatusIntent()) {
+                            Label("Status", systemImage: "arrow.clockwise")
+                                .font(.caption2.bold())
+                        }
+                        .buttonStyle(.bordered)
+
+                        Button(intent: ToggleHandsOffPauseIntent()) {
+                            Label(
+                                entry.snapshot.dndActive ? "Resume" : "Pause",
+                                systemImage: entry.snapshot.dndActive ? "play.fill" : "pause.fill"
+                            )
+                            .font(.caption2.bold())
+                        }
+                        .buttonStyle(.bordered)
+                    } else {
+                        if let openURL = URL(string: "astrastation://open") {
+                            Link(destination: openURL) {
+                                Label("Open", systemImage: "bubble.left.fill")
+                                    .font(.caption2.bold())
+                            }
+                        }
                     }
+                    #else
                     if let openURL = URL(string: "astrastation://open") {
                         Link(destination: openURL) {
                             Label("Open", systemImage: "bubble.left.fill")
                                 .font(.caption2.bold())
                         }
                     }
+                    #endif
                     Spacer()
                     if entry.snapshot.queuedNotifications > 0 {
                         Text("\(entry.snapshot.queuedNotifications) held")
@@ -449,5 +479,45 @@ public struct AstraStatusWidget: Widget {
         ])
     }
 }
+
+#if canImport(AppIntents)
+/// iOS 18 Control Center, Lock Screen, and Action Button control launching local voice Push-to-Talk.
+/// Never performs `pcOnly` approvals from the Lock Screen.
+@available(iOS 18.0, *)
+public struct AstraQuickVoiceControl: ControlWidget {
+    public static let kind: String = "app.astranavi.ios.control.voice"
+
+    public init() {}
+
+    public var body: some ControlWidgetConfiguration {
+        StaticControlConfiguration(kind: Self.kind) {
+            ControlWidgetButton(action: StartVoicePttIntent()) {
+                Label("Talk to Astra", systemImage: "mic.fill")
+            }
+        }
+        .displayName("Talk to Astra")
+        .description("Open Astra Station for local voice Push-to-Talk.")
+    }
+}
+
+/// iOS 18 Control Center & Lock Screen button toggling Astra's Hands-Off Pause (Manual DND).
+/// Strictly never executes `pcOnly` approvals.
+@available(iOS 18.0, *)
+public struct AstraHandsOffPauseControl: ControlWidget {
+    public static let kind: String = "app.astranavi.ios.control.handsoff"
+
+    public init() {}
+
+    public var body: some ControlWidgetConfiguration {
+        StaticControlConfiguration(kind: Self.kind) {
+            ControlWidgetButton(action: ToggleHandsOffPauseIntent()) {
+                Label("Hands-Off Pause", systemImage: "pause.circle.fill")
+            }
+        }
+        .displayName("Astra Hands-Off Pause")
+        .description("Pause or resume Astra companion alerts on your paired PC.")
+    }
+}
+#endif
 #endif
 #endif

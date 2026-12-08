@@ -5,6 +5,16 @@
  * floating chat drawer against the companion stage bounds across multi-monitor work areas.
  * Designed for direct wiring into `src/renderer/src/main.ts` and offline unit testing.
  */
+export {
+  computeMagneticSnapBounds,
+  type ComputedMagneticSnapBounds,
+  type ComputeMagneticSnapBoundsInput,
+  type MagneticCorner,
+  type MagneticDisplayEdge,
+  type MagneticDisplayWorkArea,
+  type MagneticSnapRect,
+  type MagneticStageEdge,
+} from "../../shared/magneticChatSnap.ts";
 
 export interface MagneticRect {
   x: number;

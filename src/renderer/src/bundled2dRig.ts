@@ -4,6 +4,13 @@ import {
   type LayeredSpriteRigManifest,
 } from "../../shared/avatar2d.ts";
 import {
+  BUNDLED_SAMPLE_2D_RIG_ID,
+  fromLayeredSpriteRigManifest,
+  toLayeredSpriteRigManifest,
+  validateRig2dManifest,
+  type Rig2dManifest,
+} from "../../shared/rig2dSchema.ts";
+import {
   createBrowserImageAssetLoader,
   type BrowserImageLike,
 } from "./canvas2dStage.ts";
@@ -12,8 +19,13 @@ import {
  * Bundled MIT 2D layered-sprite rig (`assets/models/sample-2d-rig/rig.json`) loader shared
  * between `main.ts` and `stage.ts` so `yieldGpuTo2D()` never drops Astra into a flat procedural
  * circle in either dev or packaged Electron builds.
+ *
+ * Conforms to the canonical shared MIT 2D schema (`src/shared/rig2dSchema.ts`, `EM-7B`) while
+ * keeping bundled internal `.svg` sprites strictly internal-only (third-party `.anpack` 2D rigs
+ * remain raster `.png`/`.webp` ONLY).
  */
 export const BUNDLED_SAMPLE_2D_RIG_PATH = "assets/models/sample-2d-rig/rig.json";
+export { BUNDLED_SAMPLE_2D_RIG_ID };
 
 const SAMPLE_RIG_SVG_MODULES = import.meta.glob(
   "../../../assets/models/sample-2d-rig/layers/*.svg",
@@ -21,20 +33,39 @@ const SAMPLE_RIG_SVG_MODULES = import.meta.glob(
 ) as Record<string, string>;
 
 export interface BundledSample2DRig {
+  /** Legacy Desktop `Canvas2DAvatarRenderer` view derived from the canonical schema. */
   manifest: LayeredSpriteRigManifest;
+  /** Canonical versioned MIT 2D rig manifest (`schemaVersion: 1`, shared with PWA & Mobile). */
+  canonicalManifest: Rig2dManifest;
   svgByRelPath: ReadonlyMap<string, string>;
 }
 
 let cachedBundledRig: BundledSample2DRig | null = null;
 
 /**
- * Returns the validated bundled MIT 2D layered-sprite rig manifest and its inlined SVG layers.
+ * Returns the validated bundled MIT 2D layered-sprite rig manifest (both canonical `Rig2dManifest`
+ * and `LayeredSpriteRigManifest`) along with its inlined internal-only SVG layers.
  * Bundling via static JSON import + Vite `import.meta.glob` guarantees clean resolution in dev,
  * packaged Electron (`asar`), and Vitest without runtime 404 probes or filesystem path drift.
  */
 export function getBundledSample2DRig(): BundledSample2DRig {
   if (cachedBundledRig) return cachedBundledRig;
-  const manifest = LayeredSpriteRigManifestSchema.parse(sampleRigJson);
+  const legacyParsed = LayeredSpriteRigManifestSchema.parse(sampleRigJson);
+  const canonicalManifest = fromLayeredSpriteRigManifest(legacyParsed, {
+    rigId: BUNDLED_SAMPLE_2D_RIG_ID,
+    license: "MIT",
+    source: "bundled-internal",
+    idleBob: {
+      amplitudePx: 3.5,
+      periodSec: 3.6,
+      swayDeg: 1.8,
+    },
+  });
+  const check = validateRig2dManifest(canonicalManifest, { source: "bundled-internal" });
+  if (!check.ok) {
+    throw new Error(`Bundled sample-2d-rig failed canonical schema validation: ${check.errors.join("; ")}`);
+  }
+  const manifest = toLayeredSpriteRigManifest(check.value);
   const svgByRelPath = new Map<string, string>();
   const marker = "/sample-2d-rig/";
   for (const [fullPath, svgRaw] of Object.entries(SAMPLE_RIG_SVG_MODULES)) {
@@ -44,8 +75,13 @@ export function getBundledSample2DRig(): BundledSample2DRig {
       svgByRelPath.set(normalizedPath.slice(idx + marker.length), svgRaw);
     }
   }
-  cachedBundledRig = { manifest, svgByRelPath };
+  cachedBundledRig = { manifest, canonicalManifest: check.value, svgByRelPath };
   return cachedBundledRig;
+}
+
+/** Exposes the bundled MIT `sample-2d-rig` directly in the canonical shared `Rig2dManifest` schema. */
+export function getBundledCanonical2DRig(): Rig2dManifest {
+  return getBundledSample2DRig().canonicalManifest;
 }
 
 /**

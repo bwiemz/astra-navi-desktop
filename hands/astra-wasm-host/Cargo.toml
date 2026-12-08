@@ -1,0 +1,26 @@
+[package]
+name = "astra-wasm-host"
+version = "0.4.0"
+edition = "2021"
+license = "MIT"
+description = "Lean Rust WebAssembly plugin sidecar host (WASI 0.2 baseline + feature-gated WASI 0.3 async streams) for Astra Navi Desktop"
+
+[[bin]]
+name = "astra-wasm-host"
+path = "src/main.rs"
+
+[features]
+default = ["wasi-p2"]
+# Stable WASI 0.2 (wasm32-wasip2) baseline.
+wasi-p2 = []
+# Feature-gated WASI 0.3 (Preview 3) async streams (subscribe-events, stream<T>, future<T>).
+wasi-p3 = []
+
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

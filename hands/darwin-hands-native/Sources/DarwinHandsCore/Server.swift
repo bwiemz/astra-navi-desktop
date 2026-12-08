@@ -154,6 +154,14 @@ public final class DarwinHandsServer {
                         "audio_capture_info",
                         "process_tap_status",
                         "audio_pcm_probe",
+                        "layout",
+                        "controls",
+                        "press",
+                        "fill",
+                        "pointer",
+                        "keys",
+                        "scroll",
+                        "rest",
                         "shutdown",
                     ]
                 )
@@ -273,6 +281,134 @@ public final class DarwinHandsServer {
                         )
                         if !sendRpcOk(writeFrame: writeFrame, id: reqId, result: ack) { return 0 }
                     }
+                case "layout":
+                    let res = MacAccessibility.queryLayout()
+                    let flags = res.titleRedacted
+                        ? NativeFrameConstants.flagPrivacyRedacted
+                        : NativeFrameConstants.flagNone
+                    if !sendRpcOk(writeFrame: writeFrame, id: reqId, result: res, flags: flags) { return 0 }
+                case "controls":
+                    let pid = Self.parseInt(from: params["pid"]) ?? 0
+                    let title = (params["title"] as? String) ?? ""
+                    let words = (params["words"] as? String) ?? (params["name"] as? String) ?? ""
+                    do {
+                        let res = try MacAccessibility.queryControls(pid: pid, title: title, words: words)
+                        let flags = res.redactedCount > 0
+                            ? NativeFrameConstants.flagPrivacyRedacted
+                            : NativeFrameConstants.flagNone
+                        if !sendRpcOk(writeFrame: writeFrame, id: reqId, result: res, flags: flags) { return 0 }
+                    } catch {
+                        if !sendRpcError(writeFrame: writeFrame, id: reqId, error: "\(error)") { return 0 }
+                    }
+                case "press":
+                    let pid = Self.parseInt(from: params["pid"]) ?? 0
+                    let title = (params["title"] as? String) ?? (params["windowTitle"] as? String) ?? ""
+                    let name = params["name"] as? String
+                    let which = Self.parseInt(from: params["which"])
+                    let axPath = Self.parseIntArray(from: params["axPath"])
+                    let expectedRole = params["expectedRole"] as? String
+                    let rehearse = (params["rehearse"] as? Bool) ?? false
+                    do {
+                        let res = try MacAccessibility.pressControl(
+                            pid: pid,
+                            title: title,
+                            name: name,
+                            which: which,
+                            axPath: axPath,
+                            expectedRole: expectedRole,
+                            rehearse: rehearse
+                        )
+                        if !sendRpcOk(writeFrame: writeFrame, id: reqId, result: res) { return 0 }
+                    } catch {
+                        if !sendRpcError(writeFrame: writeFrame, id: reqId, error: "\(error)") { return 0 }
+                    }
+                case "fill":
+                    let pid = Self.parseInt(from: params["pid"]) ?? 0
+                    let title = (params["title"] as? String) ?? (params["windowTitle"] as? String) ?? ""
+                    let name = params["name"] as? String
+                    let which = Self.parseInt(from: params["which"])
+                    let axPath = Self.parseIntArray(from: params["axPath"])
+                    let expectedRole = params["expectedRole"] as? String
+                    let text = (params["text"] as? String) ?? ""
+                    let rehearse = (params["rehearse"] as? Bool) ?? false
+                    do {
+                        let res = try MacAccessibility.fillControl(
+                            pid: pid,
+                            title: title,
+                            name: name,
+                            which: which,
+                            axPath: axPath,
+                            expectedRole: expectedRole,
+                            text: text,
+                            rehearse: rehearse
+                        )
+                        if !sendRpcOk(writeFrame: writeFrame, id: reqId, result: res) { return 0 }
+                    } catch {
+                        if !sendRpcError(writeFrame: writeFrame, id: reqId, error: "\(error)") { return 0 }
+                    }
+                case "pointer":
+                    guard let x = Self.parseDouble(from: params["x"]),
+                          let y = Self.parseDouble(from: params["y"]) else {
+                        if !sendRpcError(writeFrame: writeFrame, id: reqId, error: "Missing pointer x/y coordinates.") {
+                            return 0
+                        }
+                        continue
+                    }
+                    let normalized = (params["normalized"] as? Bool) ?? (x >= 0.0 && x <= 1.0 && y >= 0.0 && y <= 1.0)
+                    let button = params["button"] as? String
+                    let clicks = Self.parseInt(from: params["clicks"]) ?? 0
+                    let rehearse = (params["rehearse"] as? Bool) ?? false
+                    do {
+                        let res = try MacAccessibility.injectPointer(
+                            x: x,
+                            y: y,
+                            normalized: normalized,
+                            button: button,
+                            clicks: clicks,
+                            rehearse: rehearse
+                        )
+                        if !sendRpcOk(writeFrame: writeFrame, id: reqId, result: res) { return 0 }
+                    } catch {
+                        if !sendRpcError(writeFrame: writeFrame, id: reqId, error: "\(error)") { return 0 }
+                    }
+                case "keys", "key":
+                    guard let rawKeys = params["keys"] as? [Any] else {
+                        if !sendRpcError(writeFrame: writeFrame, id: reqId, error: "Missing keys array.") { return 0 }
+                        continue
+                    }
+                    var keys: [String] = []
+                    var badToken = false
+                    for item in rawKeys {
+                        if let s = item as? String {
+                            keys.append(s)
+                        } else {
+                            badToken = true
+                            break
+                        }
+                    }
+                    if badToken {
+                        if !sendRpcError(writeFrame: writeFrame, id: reqId, error: "All key tokens must be strings.") {
+                            return 0
+                        }
+                        continue
+                    }
+                    let times = Self.parseInt(from: params["times"]) ?? 1
+                    let rehearse = (params["rehearse"] as? Bool) ?? false
+                    do {
+                        let res = try MacAccessibility.injectKeys(keys: keys, times: times, rehearse: rehearse)
+                        if !sendRpcOk(writeFrame: writeFrame, id: reqId, result: res) { return 0 }
+                    } catch {
+                        if !sendRpcError(writeFrame: writeFrame, id: reqId, error: "\(error)") { return 0 }
+                    }
+                case "scroll":
+                    let notches = Self.parseInt(from: params["notches"]) ?? 0
+                    let rehearse = (params["rehearse"] as? Bool) ?? false
+                    do {
+                        let res = try MacAccessibility.injectScroll(notches: notches, rehearse: rehearse)
+                        if !sendRpcOk(writeFrame: writeFrame, id: reqId, result: res) { return 0 }
+                    } catch {
+                        if !sendRpcError(writeFrame: writeFrame, id: reqId, error: "\(error)") { return 0 }
+                    }
                 case "rest":
                     if !sendRpcOk(writeFrame: writeFrame, id: reqId, result: RestReply(rested: true)) { return 0 }
                 case "shutdown":
@@ -302,6 +438,32 @@ public final class DarwinHandsServer {
             }
         }
         return excluded
+    }
+
+    private static func parseInt(from raw: Any?) -> Int? {
+        if raw is Bool { return nil }
+        if let i = raw as? Int { return i }
+        if let n = raw as? NSNumber { return n.intValue }
+        return nil
+    }
+
+    private static func parseDouble(from raw: Any?) -> Double? {
+        if raw is Bool { return nil }
+        if let d = raw as? Double { return d }
+        if let i = raw as? Int { return Double(i) }
+        if let n = raw as? NSNumber { return n.doubleValue }
+        return nil
+    }
+
+    private static func parseIntArray(from raw: Any?) -> [Int]? {
+        guard let list = raw as? [Any], !list.isEmpty else { return nil }
+        var out: [Int] = []
+        out.reserveCapacity(list.count)
+        for item in list {
+            guard let iv = parseInt(from: item), iv >= 0 else { return nil }
+            out.append(iv)
+        }
+        return out
     }
 
     private func sendError(writeFrame: (NativeFrame) -> Bool, code: String, message: String) -> Bool {

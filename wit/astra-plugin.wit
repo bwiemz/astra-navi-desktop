@@ -283,3 +283,188 @@ world astra-plugin {
   import host-ws;
   export handler;
 }
+
+/// ============================================================================
+/// Astra Navi Desktop — Additive WebAssembly Plugin Contract v0.4.0 (`P5-5`).
+///
+/// Preserves every `astra:plugin@0.3.0` contract intact above while adding:
+/// - Feature-gated WASI 0.3 (`wasi-p3`) async event streams (`subscribe-events`
+///   returning `result<stream<telemetry-event>, stream-error>`) bounded by
+///   `maxConcurrentStreams = 4` and backpressure FIFO queue `<= 64` items.
+/// - Streaming mediated HTTP (`host-http.send-stream -> future<...>`).
+/// - Stateful mediated WebSocket channels (`host-ws.connect -> result<ws-channel, ws-error>`).
+/// - Zero-preopen mediated VFS writes (`host-vfs-write`, zero `--dir` preopens,
+///   atomic durable temp+rename writes, per-run quota, refused for `dev-unsigned`).
+/// - Dual fuel + rolling epoch deadline metering (pausing fuel during async yields)
+///   and host-keyed `0o700` `.cwasm` AOT cache in `astra-wasm-host`.
+/// ============================================================================
+package astra:plugin@0.4.0 {
+  interface types {
+    use astra:plugin/types@0.3.0.{
+      permission-scope,
+      capability-summary,
+      invoke-request,
+      invoke-response,
+      http-header,
+      http-request,
+      http-response,
+      http-error,
+      vfs-read-request,
+      vfs-read-response,
+      vfs-dir-entry,
+      vfs-list-response,
+      vfs-stat-response,
+      vfs-error,
+      embed-request,
+      embed-response,
+      embed-error,
+      kv-list-response,
+      kv-error,
+      ws-exchange-request,
+      ws-exchange-response,
+      ws-error,
+    };
+
+    /// Structured telemetry/event item delivered over a bounded WASI 0.3 async stream.
+    /// Always tagged with `outside-text` so Astra's taint/sequence guards preserve framing.
+    record telemetry-event {
+      seq: u64,
+      topic: string,
+      source: string,
+      timestamp-ms: u64,
+      payload-json: string,
+      outside-text: bool,
+    }
+
+    /// Subscription filter for `subscribe-events`.
+    /// Host clamps `max-queue-depth` to `<= 64` items and enforces `maxConcurrentStreams = 4`.
+    record stream-filter {
+      topics: list<string>,
+      max-queue-depth: option<u32>,
+      coalesce-ms: option<u32>,
+    }
+
+    variant stream-error {
+      denied(string),
+      feature-disabled(string),
+      backpressure-full(string),
+      concurrency-limit(string),
+      closed(string),
+      timeout(string),
+    }
+
+    record http-stream-chunk {
+      seq: u64,
+      bytes: list<u8>,
+      eof: bool,
+    }
+
+    record http-stream-response {
+      status: u16,
+      headers: list<http-header>,
+      body-stream: stream<http-stream-chunk>,
+    }
+
+    record ws-connect-request {
+      url: string,
+      headers: list<http-header>,
+      protocols: list<string>,
+      timeout-ms: option<u32>,
+    }
+
+    record vfs-write-request {
+      path: string,
+      bytes: list<u8>,
+      create-parents: bool,
+    }
+
+    record vfs-write-response {
+      path: string,
+      bytes-written: u64,
+      quota-remaining-bytes: u64,
+    }
+
+    record vfs-mkdir-request {
+      path: string,
+      recursive: bool,
+    }
+
+    record vfs-rename-request {
+      from-path: string,
+      to-path: string,
+    }
+  }
+
+  /// Host-mediated, zero-preopen durable VFS writes (`write_workspace`, strictly non-`dev-unsigned`).
+  /// Enforces per-component `lstat`/`O_NOFOLLOW`, `.git`/`.env`/`ExclusionPolicy` blocks, atomic
+  /// temp+rename writes, and per-run byte quotas with ZERO WASI `--dir` preopens.
+  interface host-vfs-write {
+    use types.{vfs-write-request, vfs-write-response, vfs-mkdir-request, vfs-rename-request, vfs-error};
+
+    write-file: func(req: vfs-write-request) -> result<vfs-write-response, vfs-error>;
+    mkdir: func(req: vfs-mkdir-request) -> result<string, vfs-error>;
+    rename: func(req: vfs-rename-request) -> result<string, vfs-error>;
+  }
+
+  /// Host-mediated allowlisted HTTP v0.4.0 with additive streaming `send-stream -> future<...>`.
+  interface host-http {
+    use types.{http-request, http-response, http-stream-response, http-error};
+
+    send: async func(req: http-request) -> result<http-response, http-error>;
+    send-stream: func(req: http-request) -> future<result<http-stream-response, http-error>>;
+  }
+
+  /// Host-mediated DNS-pinned WebSocket v0.4.0 with additive stateful `ws-channel` resource.
+  interface host-ws {
+    use types.{ws-exchange-request, ws-exchange-response, ws-connect-request, ws-error};
+
+    resource ws-channel {
+      protocol-selected: func() -> option<string>;
+      send: async func(message: string) -> result<_, ws-error>;
+      recv-stream: func() -> stream<string>;
+      close: func();
+    }
+
+    exchange: func(req: ws-exchange-request) -> result<ws-exchange-response, ws-error>;
+    connect: func(req: ws-connect-request) -> result<ws-channel, ws-error>;
+  }
+
+  /// Host-mediated bounded async event stream subscription (`wasi-p3`, `<= 64` items, max `4` streams).
+  interface host-events {
+    use types.{stream-filter, telemetry-event, stream-error};
+
+    subscribe-events: func(filter: stream-filter) -> result<stream<telemetry-event>, stream-error>;
+  }
+
+  /// Streaming async handler world export implemented by WASI 0.3 (`wasi-p3`) plugin components.
+  interface handler-streaming {
+    use types.{invoke-request, invoke-response, stream-filter, telemetry-event, stream-error};
+
+    invoke: async func(req: invoke-request) -> invoke-response;
+    subscribe-events: func(filter: stream-filter) -> result<stream<telemetry-event>, stream-error>;
+  }
+
+  /// Stable WASI 0.2 (`wasm32-wasip2`) world v0.4.0 adding zero-preopen `host-vfs-write`.
+  world astra-plugin-wasi02 {
+    import astra:plugin/host-http-sync@0.3.0;
+    import astra:plugin/host-vfs@0.3.0;
+    import host-vfs-write;
+    import astra:plugin/host-embed@0.3.0;
+    import astra:plugin/host-kv@0.3.0;
+    import astra:plugin/host-ws@0.3.0;
+    export astra:plugin/handler-sync@0.3.0;
+  }
+
+  /// WASI 0.3 (`wasi-p3`) async streaming world v0.4.0.
+  world astra-plugin {
+    import host-http;
+    import astra:plugin/host-vfs@0.3.0;
+    import host-vfs-write;
+    import astra:plugin/host-embed@0.3.0;
+    import astra:plugin/host-kv@0.3.0;
+    import host-ws;
+    import host-events;
+    export astra:plugin/handler@0.3.0;
+    export handler-streaming;
+  }
+}
