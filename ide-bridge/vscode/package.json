@@ -53,6 +53,30 @@
           "minimum": 500,
           "maximum": 60000,
           "description": "Interval in milliseconds between automatic reconnect attempts."
+        },
+        "astraIdeBridge.remoteWorkspaceMap": {
+          "type": "array",
+          "default": [],
+          "description": "Opt-in Remote-SSH and WSL workspace URI mappings (default [] = fail-closed). Maps vscode-remote://ssh-remote+<host>/<remoteRoot> and vscode-remote://wsl+<distro>/<remoteRoot> URIs to canonical local roots.",
+          "items": {
+            "type": "object",
+            "required": ["remoteAuthority", "remoteRoot", "localRoot"],
+            "additionalProperties": false,
+            "properties": {
+              "remoteAuthority": {
+                "type": "string",
+                "description": "VS Code remote authority (e.g. 'ssh-remote+devbox' or 'wsl+Ubuntu')."
+              },
+              "remoteRoot": {
+                "type": "string",
+                "description": "Absolute POSIX path on the remote host or WSL distro (e.g. '/home/dev/project')."
+              },
+              "localRoot": {
+                "type": "string",
+                "description": "Canonical local host path mapped to remoteRoot."
+              }
+            }
+          }
         }
       }
     }
