@@ -318,6 +318,7 @@ let latestPluginSandboxTelemetry: PluginSandboxPlatformSummary =
 let clickThrough = false;
 let silhouettePassThrough = false;
 let stageYieldLowPower = false;
+let avatarStudioStageYielded = false;
 let quietOneHourTimer: NodeJS.Timeout | null = null;
 let latestContextTainted = false;
 let brainDownloading: { label: string; progress: number | null } | null = null;
@@ -2083,6 +2084,18 @@ const settings = createSettingsController({
   guidedCoach: () => daemon?.getGuidedCoach() ?? null,
   attentionArbiter: () => daemon?.getAttentionArbiter() ?? null,
   isFullscreenGameActive: () => fullscreenGameActive,
+  onAvatarStudioStageYield: (req) => {
+    avatarStudioStageYielded = req.yield === true;
+    if (avatarStudioStageYielded) {
+      sendToWindow("stage:yield-2d", { yield: true });
+      syncDesktopCursorGazeTimer();
+      return;
+    }
+    if (!stageYieldLowPower && !(fullscreenGameActive && config.value.yieldToGames)) {
+      sendToWindow("stage:yield-2d", { yield: false });
+      syncDesktopCursorGazeTimer();
+    }
+  },
   acousticClassifierStatus: () => {
     if (daemon) return daemon.getAcousticClassifierStatus();
     if (attachedMode && attachedClient) {
@@ -2832,7 +2845,9 @@ async function main(): Promise<void> {
           if (mpoTransition.changed) {
             applyStageOptions({ preserveFocus: mpoTransition.preserveFocus });
           }
-          sendToWindow("stage:yield-2d", { yield: false });
+          if (!avatarStudioStageYielded && !stageYieldLowPower) {
+            sendToWindow("stage:yield-2d", { yield: false });
+          }
           void voice.resumeAfterGame().catch(() => undefined);
         },
         onVoiceSpeak: (text, from) => voice.sendVoice({ type: "heard", text, from }),
@@ -3099,7 +3114,9 @@ async function main(): Promise<void> {
       },
       onStageRestore: () => {
         stageYieldLowPower = false;
-        sendToWindow("stage:yield-2d", { yield: false });
+        if (!avatarStudioStageYielded && !(fullscreenGameActive && config.value.yieldToGames)) {
+          sendToWindow("stage:yield-2d", { yield: false });
+        }
         sendToWindow("app:state", appState(false));
         syncDesktopCursorGazeTimer();
       },

@@ -1068,6 +1068,9 @@ export class Stage {
   private occluded = false;
   private suspended = false;
   private gpuYieldedTo2D = false;
+  private studioContextYieldLeases = new Set<string>();
+  private studioYieldOwnedGpu2D = false;
+  private studioYieldReason: string | null = null;
   private yield2DRenderer: Canvas2DAvatarRenderer | null = null;
   private yield2DCtx: Canvas2DContextLike | null = null;
   private yield2DPortraitImage: unknown | null = null;
@@ -2035,6 +2038,92 @@ export class Stage {
     }
     return { yielded: false, webglPaused: still2D };
   }
+
+  /**
+   * Mandatory VRAM Invariant (`EM-9` / Roadmap v2 §3A):
+   * Clean `stageContextYield` controller hook so Avatar Studio yields the main Stage's 3D
+   * WebGL/WebGPU context BEFORE creating a Studio 3D context (8–16 GB GPUs never hold two
+   * active 3D contexts simultaneously) and automatically restores main Stage 3D on Studio
+   * close, unmount, or error.
+   */
+  readonly stageContextYield = {
+    acquire: async (
+      sessionId: string,
+      reason = "avatar-studio-open",
+      yieldOptions?: {
+        manifest?: LayeredSpriteRigManifest;
+        baseUrl?: string;
+        ctx?: Canvas2DContextLike | null;
+        loadAsset?: (assetPath: string) => Promise<unknown>;
+        portraitSnapshot?: string | null;
+      },
+    ): Promise<{ yielded: true; webglPaused: true; activeSessions: string[] }> => {
+      const id = sessionId.trim() || "studio-default";
+      this.studioContextYieldLeases.add(id);
+      this.studioYieldReason = reason;
+      if (!this.gpuYieldedTo2D) {
+        this.studioYieldOwnedGpu2D = true;
+        await this.yieldGpuTo2D(yieldOptions ?? getBundledYield2DOptions());
+      }
+      return {
+        yielded: true,
+        webglPaused: true,
+        activeSessions: [...this.studioContextYieldLeases],
+      };
+    },
+    release: (
+      sessionId: string,
+    ): { yielded: boolean; webglPaused: boolean; activeSessions: string[] } => {
+      const id = sessionId.trim() || "studio-default";
+      this.studioContextYieldLeases.delete(id);
+      if (this.studioContextYieldLeases.size === 0) {
+        this.studioYieldReason = null;
+        if (this.studioYieldOwnedGpu2D) {
+          this.studioYieldOwnedGpu2D = false;
+          const restored = this.restoreGpuFrom2D();
+          return {
+            yielded: restored.yielded,
+            webglPaused: restored.webglPaused,
+            activeSessions: [],
+          };
+        }
+      }
+      return {
+        yielded: this.gpuYieldedTo2D,
+        webglPaused: this.gpuYieldedTo2D || this.rig?.kind === "sprite2d",
+        activeSessions: [...this.studioContextYieldLeases],
+      };
+    },
+    releaseAll: (): { yielded: boolean; webglPaused: boolean; activeSessions: string[] } => {
+      this.studioContextYieldLeases.clear();
+      this.studioYieldReason = null;
+      if (this.studioYieldOwnedGpu2D) {
+        this.studioYieldOwnedGpu2D = false;
+        const restored = this.restoreGpuFrom2D();
+        return {
+          yielded: restored.yielded,
+          webglPaused: restored.webglPaused,
+          activeSessions: [],
+        };
+      }
+      return {
+        yielded: this.gpuYieldedTo2D,
+        webglPaused: this.gpuYieldedTo2D || this.rig?.kind === "sprite2d",
+        activeSessions: [],
+      };
+    },
+    status: (): {
+      active: boolean;
+      mainStageYielded: boolean;
+      activeSessions: string[];
+      reason: string | null;
+    } => ({
+      active: this.studioContextYieldLeases.size > 0,
+      mainStageYielded: this.gpuYieldedTo2D,
+      activeSessions: [...this.studioContextYieldLeases],
+      reason: this.studioYieldReason,
+    }),
+  };
 
   /**
    * Calm 15 FPS "body-doubling" posture for `deep_focus` (`A-4`): switches to `focused-stand`,

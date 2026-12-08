@@ -28,6 +28,7 @@ import type { ShownTrace } from "../core/trace.ts";
 import type { DailyRitualsConfig, ScrapbookEntry } from "../core/dailyRituals.ts";
 import type { DoctorReport } from "../core/doctorFix.ts";
 import type { UpdateCheckResult } from "./edition.ts";
+import type { AvatarStudioBridge } from "./avatarStudioIpc.ts";
 import type {
   CallHushingState,
   ExpressiveGpuTtsEngine,
@@ -1332,6 +1333,8 @@ export interface SettingsBridge {
     connectVts(): Promise<VmcBridgeStatusView>;
     disconnect(): Promise<VmcBridgeStatusView>;
   };
+  /** Phase 6 (`EM-9`): Creator-Grade 3D/2D Avatar Studio & 1-Click MIT Data-Only `.anpack` Workbench. */
+  avatarStudio?: AvatarStudioBridge;
 }
 
 export type PosturePresetId = "companion" | "desktop-helper" | "full-ship-ai";

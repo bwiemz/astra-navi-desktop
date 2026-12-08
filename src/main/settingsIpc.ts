@@ -135,6 +135,10 @@ import {
   buildExpressiveGpuTtsSettingsView,
   registerVoiceHardwareIpc,
 } from "./settingsHandlers/voiceHardwareIpc.ts";
+import {
+  registerAvatarStudioIpc,
+  StageContextYieldController,
+} from "./settingsHandlers/avatarStudioIpc.ts";
 
 export { resolveProbeApiKey };
 
@@ -333,6 +337,8 @@ export interface SettingsIpcDeps {
   isFullscreenGameActive?(): boolean;
   acousticClassifierStatus?(): Promise<AcousticClassifierStatusView> | AcousticClassifierStatusView;
   setAcousticClassifierEnabled?(enabled: boolean): Promise<AcousticClassifierStatusView>;
+  /** Phase 6 (`EM-9`): yields/restores main Stage 3D WebGL/WebGPU context for Avatar Studio. */
+  onAvatarStudioStageYield?(req: { yield: boolean; reason: string }): void;
   latestTtfaMs?(): number | null;
   latestAecErleDb?(): number | null;
   approveMissionRecovery?(
@@ -414,6 +420,10 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
   const gameOnCard = (): Promise<string | null> =>
     deps.detectGameOnCard ? deps.detectGameOnCard() : cardGameOnCard();
   let settingsWindow: BrowserWindow | null = null;
+  const avatarStudioStageYield = new StageContextYieldController({
+    onYield: ({ reason }) => deps.onAvatarStudioStageYield?.({ yield: true, reason }),
+    onRestore: ({ reason }) => deps.onAvatarStudioStageYield?.({ yield: false, reason }),
+  });
   let startAtLogin = false;
   let handsAbilities: SettingsView["hands"] = null;
   let phoneLink = false;
@@ -1762,7 +1772,11 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     window.removeMenu();
     window.once("ready-to-show", () => window.show());
     window.on("closed", () => {
+      avatarStudioStageYield.releaseAll("settings-window-closed");
       if (settingsWindow === window) settingsWindow = null;
+    });
+    window.webContents.on("render-process-gone", () => {
+      avatarStudioStageYield.releaseAll("settings-renderer-crashed");
     });
     // The page is the app's own and goes nowhere else.
     attachNavigationGuards(window.webContents, { kind: "deny-all" });
@@ -2417,6 +2431,14 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     registerTailscaleMeshIpc({
       station: () => deps.reach()?.station ?? null,
       fromTrustedWindow: (event) => fromSettingsWindow(event),
+    });
+
+    registerAvatarStudioIpc({
+      assertSettingsWindow,
+      assertDataUnlocked,
+      dataDir: deps.dataDir,
+      bundledRootDir: () => resolveBundledRoot(app.getAppPath()),
+      stageContextYield: avatarStudioStageYield,
     });
   }
 
