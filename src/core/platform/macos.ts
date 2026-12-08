@@ -1,4 +1,6 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { existsSync, lstatSync } from "node:fs";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import {
   assertAntiCheatBoundary,
@@ -9,10 +11,13 @@ import type { DesktopLayout, MediaAction, NowPlaying, WindowAction, WindowDetail
 import type { Control, ControlList, ControlRect } from "../hands.ts";
 import type { MonitorChild } from "../notices.ts";
 import { resolveBundledRoot } from "../paths.ts";
+import type { EarsProcess } from "../shipEars.ts";
 import type { PlatformAdapter, PlatformAudioStream, PlatformGpuVramStatus } from "./adapter.ts";
 import {
   NativeSubstrateSupervisor,
   resolveNativeDarwinHandsBinary,
+  scrubNativeHelperEnv,
+  validateNativeBinaryPath,
   type NativeCursorAndWindowResult,
   type NativeMediaStateResult,
   type NativeSubstrateAdapterConfig,
@@ -27,11 +32,24 @@ export type MacOsCommandRunner = (
   args: readonly string[],
 ) => Promise<{ stdout: string; stderr: string }>;
 
+export type MacOsSpawnCommand = (
+  command: string,
+  args: readonly string[],
+  options?: { env?: NodeJS.ProcessEnv },
+) => ChildProcess;
+
 export interface MacOsAdapterOptions {
   runCommand?: MacOsCommandRunner;
-  spawnCommand?: (command: string, args: readonly string[]) => ChildProcess;
+  spawnCommand?: MacOsSpawnCommand;
   antiCheatGuard?: AntiCheatBoundaryGuard;
   nativeSubstrate?: NativeSubstrateSupervisor | NativeSubstrateAdapterConfig;
+  env?: NodeJS.ProcessEnv;
+  darwinHandsBinaryPath?: string | null;
+  appRoot?: string;
+  checkFileExists?: (path: string) => boolean;
+  validateBinaryPath?: MacOsAudioCaptureResolveDeps["validateBinaryPath"];
+  resolvePathExecutable?: MacOsAudioCaptureResolveDeps["resolvePathExecutable"];
+  allowedBinaryRoots?: readonly string[];
 }
 
 const KNOWN_MAC_GAME_APPS = [
@@ -399,6 +417,332 @@ export function parseCoreAudioDevices(rawJson: string): PlatformAudioStream[] {
     }
   }
   return streams;
+}
+
+export const MACOS_CAPTURE_MIN_RATE = 8_000;
+export const MACOS_CAPTURE_MAX_RATE = 48_000;
+export const MACOS_CAPTURE_DEFAULT_RATE = 16_000;
+export const MACOS_CAPTURE_MIN_CHANNELS = 1;
+export const MACOS_CAPTURE_MAX_CHANNELS = 2;
+export const MACOS_CAPTURE_DEFAULT_CHANNELS = 1;
+
+export type MacOsAudioCaptureSource = "mic" | "system";
+export type MacOsAudioCaptureFormat = "s16le" | "f32le";
+export type MacOsAudioCaptureBackend = "darwin-hands" | "rec" | "sox" | "ffmpeg";
+
+export interface MacOsAudioCaptureOptions {
+  rate?: number;
+  channels?: number;
+  format?: MacOsAudioCaptureFormat;
+  /** Optional AVFoundation audio input index or device name used only for the `ffmpeg` fallback. */
+  avfoundationInput?: string;
+}
+
+export interface MacOsAudioCapturePlan {
+  backend: MacOsAudioCaptureBackend;
+  command: string;
+  args: string[];
+  env: NodeJS.ProcessEnv;
+  source: MacOsAudioCaptureSource;
+  rate: number;
+  channels: number;
+  format: MacOsAudioCaptureFormat;
+}
+
+export interface MacOsAudioCaptureResolveDeps {
+  /** Explicit `darwin-hands` binary path; pass `null` to skip native lookup and test fallbacks. */
+  darwinHandsBinaryPath?: string | null;
+  appRoot?: string;
+  env?: NodeJS.ProcessEnv;
+  checkExists?: (path: string) => boolean;
+  validateBinaryPath?: (
+    binaryPath: string,
+  ) => { ok: true; resolvedPath: string } | { ok: false; reason: string };
+  resolvePathExecutable?: (name: string, env: NodeJS.ProcessEnv) => string | null;
+  allowedBinaryRoots?: readonly string[];
+}
+
+const AVFOUNDATION_INPUT_RE = /^[A-Za-z0-9_.\s-]{1,64}$/;
+
+/** Clamps macOS capture sample rate into `[8000..48000]` Hz (default `16000`). */
+export function clampMacOsCaptureRate(rate?: number): number {
+  if (typeof rate !== "number" || !Number.isFinite(rate)) {
+    return MACOS_CAPTURE_DEFAULT_RATE;
+  }
+  return Math.max(MACOS_CAPTURE_MIN_RATE, Math.min(MACOS_CAPTURE_MAX_RATE, Math.round(rate)));
+}
+
+/** Clamps macOS capture channel count into `[1..2]` (default `1`). */
+export function clampMacOsCaptureChannels(channels?: number): number {
+  if (typeof channels !== "number" || !Number.isFinite(channels)) {
+    return MACOS_CAPTURE_DEFAULT_CHANNELS;
+  }
+  return Math.max(
+    MACOS_CAPTURE_MIN_CHANNELS,
+    Math.min(MACOS_CAPTURE_MAX_CHANNELS, Math.round(channels)),
+  );
+}
+
+/**
+ * Normalizes a requested audio capture source onto `"system"` or `"mic"`.
+ * Maps Linux/PipeWire defaults (`"@DEFAULT_MONITOR@"`, `"default"`) to `"system"` and
+ * `"@DEFAULT_SOURCE@"` / `"microphone"` to `"mic"`, rejecting control chars and flag injection.
+ */
+export function normalizeMacOsCaptureSource(source?: string): MacOsAudioCaptureSource {
+  if (source === undefined) return "system";
+  if (CONTROL_CHAR_RE.test(source)) {
+    throw new Error("Audio capture source must not contain control characters.");
+  }
+  const trimmed = source.trim();
+  if (!trimmed) return "system";
+  if (trimmed.startsWith("-")) {
+    throw new Error(`Refused flag-like audio capture source "${trimmed}".`);
+  }
+  const lower = trimmed.toLowerCase();
+  if (
+    lower === "system" ||
+    lower === "loopback" ||
+    lower === "@default_monitor@" ||
+    lower === "default" ||
+    lower === "monitor" ||
+    lower === "desktop"
+  ) {
+    return "system";
+  }
+  if (
+    lower === "mic" ||
+    lower === "microphone" ||
+    lower === "input" ||
+    lower === "@default_source@" ||
+    lower === "default-mic"
+  ) {
+    return "mic";
+  }
+  throw new Error(
+    `Unsupported macOS audio capture source "${trimmed}". Expected "mic" or "system".`,
+  );
+}
+
+function validateAvfoundationInput(input?: string): string {
+  if (input === undefined) return "0";
+  if (CONTROL_CHAR_RE.test(input)) {
+    throw new Error("AVFoundation input identifier must not contain control characters.");
+  }
+  const trimmed = input.trim();
+  if (!trimmed) return "0";
+  if (trimmed.startsWith("-") || !AVFOUNDATION_INPUT_RE.test(trimmed)) {
+    throw new Error(`Invalid AVFoundation audio input identifier "${trimmed}".`);
+  }
+  return trimmed;
+}
+
+/**
+ * Searches absolute directories in POSIX `PATH` for an executable binary.
+ * Ignores relative PATH entries (such as `.`) and refuses traversal or non-executable files.
+ */
+export function findExecutableOnMacOsPath(
+  name: string,
+  env: NodeJS.ProcessEnv = process.env,
+  checkExists?: (path: string) => boolean,
+): string | null {
+  if (!name || CONTROL_CHAR_RE.test(name) || name.includes("/") || name.includes("\\")) {
+    return null;
+  }
+  const rawPath = env["PATH"] ?? "";
+  if (!rawPath) return null;
+  for (const rawDir of rawPath.split(":")) {
+    const dir = rawDir.trim();
+    if (!dir || !dir.startsWith("/") || dir.split("/").includes("..")) {
+      continue;
+    }
+    const candidate = join(dir, name);
+    if (checkExists) {
+      if (checkExists(candidate)) return candidate;
+      continue;
+    }
+    try {
+      const st = lstatSync(candidate);
+      if (st.isFile() && (st.mode & 0o111) !== 0 && (st.mode & 0o002) === 0) {
+        return candidate;
+      }
+      // Allow Homebrew/system symlinked CLI wrappers (e.g. /opt/homebrew/bin/ffmpeg -> ../Cellar/...)
+      // as long as the resolved target exists; native darwin-hands still uses strict rejectSymlinks.
+      if (st.isSymbolicLink() && existsSync(candidate)) {
+        return candidate;
+      }
+    } catch {
+      // candidate absent
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolves the macOS CoreAudio capture command plan:
+ * 1. Native `darwin-hands capture-audio` binary (strictly validated with `validateNativeBinaryPath`)
+ * 2. Fallback `rec` (SoX) on `PATH`
+ * 3. Fallback `sox` on `PATH`
+ * 4. Fallback `ffmpeg -f avfoundation` on `PATH`
+ *
+ * Scrubs `DYLD_*` / `LD_*` loader variables from the child environment and NEVER invokes Linux `parec`.
+ */
+export function resolveMacOsAudioCapturePlan(
+  source?: string,
+  options: MacOsAudioCaptureOptions = {},
+  deps: MacOsAudioCaptureResolveDeps = {},
+): MacOsAudioCapturePlan {
+  const normalizedSource = normalizeMacOsCaptureSource(source);
+  const rate = clampMacOsCaptureRate(options.rate);
+  const channels = clampMacOsCaptureChannels(options.channels);
+  const format: MacOsAudioCaptureFormat = options.format === "f32le" ? "f32le" : "s16le";
+  const baseEnv = deps.env ?? process.env;
+  const cleanEnv = scrubNativeHelperEnv(baseEnv);
+
+  const checkExists = deps.checkExists ?? existsSync;
+  const validateBinary =
+    deps.validateBinaryPath ??
+    ((binPath: string) =>
+      validateNativeBinaryPath(binPath, {
+        platform: "darwin",
+        checkDisk: true,
+        rejectSymlinks: true,
+        ...(deps.allowedBinaryRoots ? { allowedRoots: deps.allowedBinaryRoots } : {}),
+      }));
+
+  let nativeRejectReason: string | null = null;
+  let candidateNative: string | null = null;
+  if (deps.darwinHandsBinaryPath !== null) {
+    if (typeof deps.darwinHandsBinaryPath === "string" && deps.darwinHandsBinaryPath.trim()) {
+      candidateNative = deps.darwinHandsBinaryPath.trim();
+    } else {
+      const root = deps.appRoot ?? resolveBundledRoot(process.cwd());
+      const envOverride = baseEnv["ASTRA_NAVI_DARWIN_HANDS_BIN"];
+      candidateNative = resolveNativeDarwinHandsBinary(root, envOverride, checkExists);
+    }
+  }
+
+  if (candidateNative) {
+    const validation = validateBinary(candidateNative);
+    if (validation.ok) {
+      const args = [
+        "capture-audio",
+        "--rate",
+        String(rate),
+        "--channels",
+        String(channels),
+        "--source",
+        normalizedSource,
+        ...(format !== "s16le" ? ["--format", format] : []),
+      ];
+      return {
+        backend: "darwin-hands",
+        command: validation.resolvedPath,
+        args,
+        env: cleanEnv,
+        source: normalizedSource,
+        rate,
+        channels,
+        format,
+      };
+    }
+    nativeRejectReason = validation.reason;
+  }
+
+  const findOnPath =
+    deps.resolvePathExecutable ??
+    ((name: string, env: NodeJS.ProcessEnv) =>
+      findExecutableOnMacOsPath(name, env, deps.checkExists));
+
+  const soxSampleFlags =
+    format === "f32le"
+      ? ["-b", "32", "-e", "floating-point"]
+      : ["-b", "16", "-e", "signed-integer"];
+
+  const recBin = findOnPath("rec", cleanEnv);
+  if (recBin) {
+    return {
+      backend: "rec",
+      command: recBin,
+      args: [
+        "-q",
+        "-t",
+        "raw",
+        ...soxSampleFlags,
+        "-L",
+        "-r",
+        String(rate),
+        "-c",
+        String(channels),
+        "-",
+      ],
+      env: cleanEnv,
+      source: normalizedSource,
+      rate,
+      channels,
+      format,
+    };
+  }
+
+  const soxBin = findOnPath("sox", cleanEnv);
+  if (soxBin) {
+    return {
+      backend: "sox",
+      command: soxBin,
+      args: [
+        "-q",
+        "-d",
+        "-t",
+        "raw",
+        ...soxSampleFlags,
+        "-L",
+        "-r",
+        String(rate),
+        "-c",
+        String(channels),
+        "-",
+      ],
+      env: cleanEnv,
+      source: normalizedSource,
+      rate,
+      channels,
+      format,
+    };
+  }
+
+  const ffmpegBin = findOnPath("ffmpeg", cleanEnv);
+  if (ffmpegBin) {
+    const avInput = validateAvfoundationInput(options.avfoundationInput);
+    return {
+      backend: "ffmpeg",
+      command: ffmpegBin,
+      args: [
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-f",
+        "avfoundation",
+        "-i",
+        `:${avInput}`,
+        "-ac",
+        String(channels),
+        "-ar",
+        String(rate),
+        "-f",
+        format,
+        "pipe:1",
+      ],
+      env: cleanEnv,
+      source: normalizedSource,
+      rate,
+      channels,
+      format,
+    };
+  }
+
+  const rejectNote = nativeRejectReason ? ` (native binary rejected: ${nativeRejectReason})` : "";
+  throw new Error(
+    `macOS CoreAudio capture is unavailable: native darwin-hands binary was not found${rejectNote} and no fallback recorder ("rec", "sox", or "ffmpeg") is installed on PATH. Build hands/darwin-hands-native ("swift build -c release") or install SoX ("brew install sox") or FFmpeg ("brew install ffmpeg").`,
+  );
 }
 
 /**
@@ -886,8 +1230,15 @@ function run(argv) {
 export class MacOsPlatformAdapter implements PlatformAdapter {
   readonly platform = "darwin" as const;
   private readonly runCommand: MacOsCommandRunner;
-  private readonly spawnCommand: (command: string, args: readonly string[]) => ChildProcess;
+  private readonly spawnCommand: MacOsSpawnCommand;
   private readonly antiCheatGuard: AntiCheatBoundaryGuard | null;
+  private readonly env: NodeJS.ProcessEnv;
+  private readonly darwinHandsBinaryPath?: string | null;
+  private readonly appRoot?: string;
+  private readonly checkFileExists?: (path: string) => boolean;
+  private readonly validateBinaryPath?: MacOsAudioCaptureResolveDeps["validateBinaryPath"];
+  private readonly resolvePathExecutable?: MacOsAudioCaptureResolveDeps["resolvePathExecutable"];
+  private readonly allowedBinaryRoots?: readonly string[];
   private readonly substrate: NativeSubstrateSupervisor | null;
   private readonly ownsSubstrate: boolean;
   readonly nativeSubstrate?: NativeSubstrateProbe;
@@ -895,10 +1246,29 @@ export class MacOsPlatformAdapter implements PlatformAdapter {
   constructor(options: MacOsAdapterOptions = {}) {
     this.runCommand = options.runCommand ?? defaultRun;
     this.antiCheatGuard = options.antiCheatGuard ?? null;
+    this.env = options.env ?? process.env;
+    this.appRoot = options.appRoot;
+    this.checkFileExists = options.checkFileExists;
+    this.validateBinaryPath = options.validateBinaryPath;
+    this.resolvePathExecutable = options.resolvePathExecutable;
+    this.allowedBinaryRoots = options.allowedBinaryRoots;
+    if (options.darwinHandsBinaryPath !== undefined) {
+      this.darwinHandsBinaryPath = options.darwinHandsBinaryPath;
+    } else if (
+      options.nativeSubstrate &&
+      !(options.nativeSubstrate instanceof NativeSubstrateSupervisor) &&
+      options.nativeSubstrate.binaryPath !== undefined
+    ) {
+      this.darwinHandsBinaryPath = options.nativeSubstrate.binaryPath;
+    }
     this.spawnCommand =
       options.spawnCommand ??
-      ((command, args) =>
-        spawn(command, [...args], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true }));
+      ((command, args, spawnOpts) =>
+        spawn(command, [...args], {
+          stdio: ["ignore", "pipe", "pipe"],
+          ...(spawnOpts?.env ? { env: spawnOpts.env } : {}),
+          windowsHide: true,
+        }));
 
     if (options.nativeSubstrate instanceof NativeSubstrateSupervisor) {
       this.substrate = options.nativeSubstrate;
@@ -1343,10 +1713,25 @@ export class MacOsPlatformAdapter implements PlatformAdapter {
     },
   };
 
-  readonly audioLoopback: PlatformAdapter["audioLoopback"] = {
+  readonly audioLoopback: PlatformAdapter["audioLoopback"] & {
+    spawnCapture(source?: string, options?: MacOsAudioCaptureOptions): EarsProcess;
+  } = {
     isAvailable: async () => {
-      const streams = await this.audioLoopback.listStreams();
-      return streams.length > 0;
+      try {
+        resolveMacOsAudioCapturePlan("system", undefined, {
+          darwinHandsBinaryPath: this.darwinHandsBinaryPath,
+          appRoot: this.appRoot,
+          env: this.env,
+          checkExists: this.checkFileExists,
+          validateBinaryPath: this.validateBinaryPath,
+          resolvePathExecutable: this.resolvePathExecutable,
+          allowedBinaryRoots: this.allowedBinaryRoots,
+        });
+        return true;
+      } catch {
+        const streams = await this.audioLoopback.listStreams();
+        return streams.length > 0;
+      }
     },
     listStreams: async () => {
       try {
@@ -1355,6 +1740,20 @@ export class MacOsPlatformAdapter implements PlatformAdapter {
       } catch {
         return [];
       }
+    },
+    spawnCapture: (source?: string, options?: MacOsAudioCaptureOptions): EarsProcess => {
+      const plan = resolveMacOsAudioCapturePlan(source, options, {
+        darwinHandsBinaryPath: this.darwinHandsBinaryPath,
+        appRoot: this.appRoot,
+        env: this.env,
+        checkExists: this.checkFileExists,
+        validateBinaryPath: this.validateBinaryPath,
+        resolvePathExecutable: this.resolvePathExecutable,
+        allowedBinaryRoots: this.allowedBinaryRoots,
+      });
+      return this.spawnCommand(plan.command, plan.args, {
+        env: plan.env,
+      }) as unknown as EarsProcess;
     },
   };
 

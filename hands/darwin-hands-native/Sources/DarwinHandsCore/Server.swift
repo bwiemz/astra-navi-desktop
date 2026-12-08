@@ -151,6 +151,8 @@ public final class DarwinHandsServer {
                         "capabilities",
                         "cursor_and_window",
                         "media_state",
+                        "audio_capture_info",
+                        "process_tap_status",
                         "audio_pcm_probe",
                         "shutdown",
                     ]
@@ -210,6 +212,12 @@ public final class DarwinHandsServer {
                 case "media_state":
                     let res = MacProbes.queryMediaState()
                     if !sendRpcOk(writeFrame: writeFrame, id: reqId, result: res) { return 0 }
+                case "audio_capture_info", "audio-capture-info":
+                    let res = MacProbes.audioCaptureInfo()
+                    if !sendRpcOk(writeFrame: writeFrame, id: reqId, result: res) { return 0 }
+                case "process_tap_status", "process-tap-status":
+                    let res = MacProbes.processTapStatus()
+                    if !sendRpcOk(writeFrame: writeFrame, id: reqId, result: res) { return 0 }
                 case "audio_pcm_probe":
                     let rawFrames = (params["testToneFrames"] as? NSNumber)?.intValue ?? 0
                     if rawFrames > 0 {
@@ -253,7 +261,7 @@ public final class DarwinHandsServer {
                             if !sendRpcOk(writeFrame: writeFrame, id: reqId, result: ack) { return 0 }
                         }
                     } else {
-                        let tapStatus = MacProbes.processTapScaffoldStatus()
+                        let tapStatus = MacProbes.processTapStatus()
                         let ack = AudioPcmProbeReply(
                             streamed: false,
                             sampleRateHz: nil,
