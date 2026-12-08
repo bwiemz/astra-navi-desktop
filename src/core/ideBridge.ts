@@ -242,6 +242,22 @@ export interface IdeBridgeTokenReadyEvent {
   redaction: IdeBridgeRedactionConfig;
 }
 
+export interface RemoteWorkspaceMapping {
+  /** Remote authority, e.g. `"ssh-remote+devbox"` or `"wsl+Ubuntu"`. */
+  remoteAuthority: string;
+  /** Absolute POSIX root path on the remote host/distro, e.g. `"/home/dev/project"`. */
+  remoteRoot: string;
+  /** Canonical local host directory mapped to `remoteRoot`, e.g. `"/mnt/devbox/project"`. */
+  localRoot: string;
+}
+
+export interface IdeBridgeContextSnapshot {
+  clients: IdeConnectedClientView[];
+  workspaces: string[];
+  cursor: IdeCursorContext | null;
+  diagnostics: IdeDiagnostic[];
+}
+
 export interface IdeBridgeServerOptions {
   /** Port to listen on (0 = ephemeral loopback port). */
   port?: number;
@@ -257,6 +273,15 @@ export interface IdeBridgeServerOptions {
    * any workspace folder advertised by a connected IDE is strictly intersected with these roots.
    */
   allowedWorkspaces?: readonly string[] | (() => readonly string[]);
+  /**
+   * Opt-in Remote-SSH / WSL URI mappings (`vscode-remote://ssh-remote+<host>/...` and
+   * `vscode-remote://wsl+<distro>/...` -> canonical local host paths).
+   * Defaults to `[]` (fail-closed: all remote URIs are rejected unless explicitly mapped
+   * AND strictly intersected with `allowedWorkspaces`).
+   */
+  remoteWorkspaceMap?:
+    | readonly RemoteWorkspaceMapping[]
+    | (() => readonly RemoteWorkspaceMapping[]);
   /**
    * Whether workspaces opened in actively connected IDE sessions are permitted when
    * `allowedWorkspaces` is empty. Defaults to `false` (fail closed). Even when `true`,
@@ -567,6 +592,195 @@ export function canonicalizeWorkspaceDir(workspaceDir: string): string {
     throw new Error(`Workspace path is not a directory: ${canon.path}`);
   }
   return canon.path;
+}
+
+// ---------- Opt-In VS Code Remote-SSH / WSL Workspace URI Mapping (Fail-Closed) ----------
+
+const VSCODE_REMOTE_SCHEME_RE = /^vscode-remote:\/\//i;
+const VALID_REMOTE_AUTHORITY_RE = /^(?:ssh-remote|wsl)\+[A-Za-z0-9._:@-]+$/i;
+
+export function isVscodeRemoteUri(raw: string): boolean {
+  return typeof raw === "string" && VSCODE_REMOTE_SCHEME_RE.test(raw.trim());
+}
+
+function normalizeRemotePosixPath(rawPath: string): string | null {
+  if (!rawPath || rawPath.includes("\0") || hasControlChars(rawPath) || rawPath.includes("\\")) {
+    return null;
+  }
+  const decoded = safePercentDecode(rawPath);
+  if (
+    !decoded ||
+    decoded.includes("\0") ||
+    hasControlChars(decoded) ||
+    decoded.includes("\\") ||
+    !decoded.startsWith("/")
+  ) {
+    return null;
+  }
+  // Reject ANY `..` segment on both raw and decoded forms so traversal is always fail-closed.
+  for (const variant of [rawPath, decoded]) {
+    if (variant.split("/").some((seg) => seg === "..")) {
+      return null;
+    }
+  }
+  const collapsed = decoded.replace(/\/+/g, "/");
+  return collapsed.length > 1 ? collapsed.replace(/\/+$/, "") : collapsed;
+}
+
+function parseVscodeRemoteUri(rawUri: string): { authority: string; remotePath: string } | null {
+  if (typeof rawUri !== "string") return null;
+  if (rawUri.includes("\0") || hasControlChars(rawUri)) return null;
+  const trimmed = rawUri.trim();
+  if (!VSCODE_REMOTE_SCHEME_RE.test(trimmed) || trimmed.length > MAX_DIAGNOSTIC_URI_CHARS) {
+    return null;
+  }
+  if (trimmed.includes("?") || trimmed.includes("#") || trimmed.includes("\\")) {
+    return null;
+  }
+  const rest = trimmed.slice("vscode-remote://".length);
+  const slashIdx = rest.indexOf("/");
+  if (slashIdx <= 0) return null;
+  const rawAuthority = rest.slice(0, slashIdx);
+  const rawPath = rest.slice(slashIdx);
+
+  const authority = safePercentDecode(rawAuthority).trim();
+  if (!VALID_REMOTE_AUTHORITY_RE.test(authority)) {
+    return null;
+  }
+  const remotePath = normalizeRemotePosixPath(rawPath);
+  if (!remotePath) return null;
+  return { authority, remotePath };
+}
+
+/**
+ * Maps an opt-in VS Code Remote-SSH (`vscode-remote://ssh-remote+<host>/<remoteRoot>/...`)
+ * or WSL (`vscode-remote://wsl+<distro>/<remoteRoot>/...`) URI to a canonical local path
+ * strictly contained inside the mapped `localRoot` AND intersected with `allowedWorkspaces`.
+ *
+ * Fail-closed: returns `undefined` whenever `mappings` is empty, the authority is unmapped,
+ * the path escapes `remoteRoot`, contains `..` / control chars / NUL, traverses a symlink
+ * escaping `localRoot`, or falls outside `allowedWorkspaces`.
+ */
+export function mapRemoteWorkspaceUri(
+  rawUri: string,
+  mappings: readonly RemoteWorkspaceMapping[],
+  allowedWorkspaces?: readonly string[],
+): string | undefined {
+  if (!Array.isArray(mappings) || mappings.length === 0) return undefined;
+  const parsed = parseVscodeRemoteUri(rawUri);
+  if (!parsed) return undefined;
+
+  const allowedCanon: string[] = [];
+  if (allowedWorkspaces && allowedWorkspaces.length > 0) {
+    for (const root of allowedWorkspaces) {
+      if (typeof root !== "string" || !root.trim()) continue;
+      try {
+        allowedCanon.push(canonicalizeWorkspaceDir(root));
+      } catch {
+        // ignore invalid root
+      }
+    }
+    if (allowedCanon.length === 0) return undefined;
+  }
+
+  for (const entry of mappings) {
+    if (!entry || typeof entry !== "object") continue;
+    const rawAuth = typeof entry.remoteAuthority === "string" ? entry.remoteAuthority.trim() : "";
+    const decodedAuth = safePercentDecode(rawAuth);
+    if (!VALID_REMOTE_AUTHORITY_RE.test(decodedAuth)) continue;
+    if (decodedAuth.toLowerCase() !== parsed.authority.toLowerCase()) continue;
+
+    const normRemoteRoot =
+      typeof entry.remoteRoot === "string" ? normalizeRemotePosixPath(entry.remoteRoot.trim()) : null;
+    // Refuse bare `/` as remoteRoot so a mapping can never expose an entire remote filesystem.
+    if (!normRemoteRoot || normRemoteRoot === "/") continue;
+
+    if (
+      parsed.remotePath !== normRemoteRoot &&
+      !parsed.remotePath.startsWith(`${normRemoteRoot}/`)
+    ) {
+      continue;
+    }
+
+    if (typeof entry.localRoot !== "string" || !entry.localRoot.trim()) continue;
+    let canonLocalRoot: string;
+    try {
+      canonLocalRoot = canonicalizeWorkspaceDir(entry.localRoot);
+    } catch {
+      continue;
+    }
+
+    if (
+      allowedCanon.length > 0 &&
+      !allowedCanon.some((root) => isPathInsideWorkspace(canonLocalRoot, root))
+    ) {
+      continue;
+    }
+
+    const relPart =
+      parsed.remotePath === normRemoteRoot
+        ? ""
+        : parsed.remotePath.slice(normRemoteRoot.length + 1);
+    const relSegs = relPart ? relPart.split("/").filter(Boolean) : [];
+    if (relSegs.some((seg) => seg === "." || seg === ".." || seg.includes("\0"))) {
+      return undefined;
+    }
+
+    const candidateLocal =
+      relSegs.length === 0 ? canonLocalRoot : join(canonLocalRoot, ...relSegs);
+    const canonTarget = resolveCanonicalPathSync(resolve(candidateLocal));
+    if (canonTarget.loop) return undefined;
+
+    if (!isPathInsideWorkspace(canonTarget.path, canonLocalRoot)) {
+      return undefined;
+    }
+    if (
+      allowedCanon.length > 0 &&
+      !allowedCanon.some((root) => isPathInsideWorkspace(canonTarget.path, root))
+    ) {
+      return undefined;
+    }
+    return canonTarget.path;
+  }
+
+  return undefined;
+}
+
+/**
+ * Reverse-maps a canonical local path back into its configured `vscode-remote://` URI.
+ * Returns `undefined` if `localPath` does not reside inside any configured mapping's `localRoot`.
+ */
+export function mapLocalPathToRemoteUri(
+  localPath: string,
+  mappings: readonly RemoteWorkspaceMapping[],
+): string | undefined {
+  if (!localPath || !Array.isArray(mappings) || mappings.length === 0) return undefined;
+  if (localPath.includes("\0") || hasControlChars(localPath)) return undefined;
+  const canonTarget = resolveCanonicalPathSync(resolve(decodeFileUriInput(localPath)));
+  if (canonTarget.loop) return undefined;
+
+  for (const entry of mappings) {
+    if (!entry || typeof entry !== "object") continue;
+    const rawAuth = typeof entry.remoteAuthority === "string" ? entry.remoteAuthority.trim() : "";
+    const decodedAuth = safePercentDecode(rawAuth);
+    if (!VALID_REMOTE_AUTHORITY_RE.test(decodedAuth)) continue;
+    const normRemoteRoot =
+      typeof entry.remoteRoot === "string" ? normalizeRemotePosixPath(entry.remoteRoot.trim()) : null;
+    if (!normRemoteRoot || normRemoteRoot === "/") continue;
+    if (typeof entry.localRoot !== "string" || !entry.localRoot.trim()) continue;
+    let canonLocalRoot: string;
+    try {
+      canonLocalRoot = canonicalizeWorkspaceDir(entry.localRoot);
+    } catch {
+      continue;
+    }
+    if (!isPathInsideWorkspace(canonTarget.path, canonLocalRoot)) continue;
+    const rel = relative(canonLocalRoot, canonTarget.path).replace(/\\/g, "/");
+    if (rel.startsWith("..") || isAbsolute(rel)) continue;
+    const remotePath = rel ? `${normRemoteRoot}/${rel}` : normRemoteRoot;
+    return `vscode-remote://${decodedAuth}${remotePath}`;
+  }
+  return undefined;
 }
 
 // ---------- Auth & HTTP Security Helpers ----------
@@ -2280,15 +2494,25 @@ function normalizeSeverity(raw: unknown): IdeDiagnosticSeverity {
   return "info";
 }
 
-function normalizeDiagnostic(raw: unknown): IdeDiagnostic | null {
+function normalizeDiagnostic(
+  raw: unknown,
+  remoteMapper?: (uri: string) => string | undefined,
+): IdeDiagnostic | null {
   if (!raw || typeof raw !== "object") return null;
   const r = raw as Record<string, unknown>;
-  const fileRaw =
+  let fileRaw =
     typeof r["file"] === "string"
       ? r["file"].trim()
       : typeof r["uri"] === "string"
-        ? decodeFileUriInput(r["uri"]).trim()
+        ? isVscodeRemoteUri(r["uri"])
+          ? r["uri"].trim()
+          : decodeFileUriInput(r["uri"]).trim()
         : "";
+  if (isVscodeRemoteUri(fileRaw)) {
+    const mapped = remoteMapper?.(fileRaw);
+    if (!mapped) return null;
+    fileRaw = mapped;
+  }
   const message = typeof r["message"] === "string" ? r["message"].trim() : "";
   if (!fileRaw || fileRaw.length > MAX_DIAGNOSTIC_FILE_PATH_CHARS || !message) return null;
   const line = typeof r["line"] === "number" && Number.isFinite(r["line"]) ? Math.max(1, Math.round(r["line"])) : 1;
@@ -2356,10 +2580,21 @@ function normalizeSymbol(raw: unknown): IdeSymbolInfo | null {
   };
 }
 
-function normalizeCursorContext(raw: unknown): IdeCursorContext | null {
+function normalizeCursorContext(
+  raw: unknown,
+  remoteMapper?: (uri: string) => string | undefined,
+): IdeCursorContext | null {
   if (!raw || typeof raw !== "object") return null;
   const r = raw as Record<string, unknown>;
-  const file = typeof r["file"] === "string" ? r["file"] : "";
+  let file = typeof r["file"] === "string" ? r["file"].trim() : "";
+  if (!file && typeof r["uri"] === "string" && isVscodeRemoteUri(r["uri"])) {
+    file = r["uri"].trim();
+  }
+  if (isVscodeRemoteUri(file)) {
+    const mapped = remoteMapper?.(file);
+    if (!mapped) return null;
+    file = mapped;
+  }
   if (!file) return null;
   const line = typeof r["line"] === "number" && Number.isFinite(r["line"]) ? Math.max(1, Math.round(r["line"])) : 1;
   const column = typeof r["column"] === "number" && Number.isFinite(r["column"]) ? Math.max(1, Math.round(r["column"])) : 1;
@@ -2375,8 +2610,14 @@ function normalizeCursorContext(raw: unknown): IdeCursorContext | null {
           if (!d || typeof d !== "object") return null;
           const loc = d as Record<string, unknown>;
           if (typeof loc["file"] !== "string" || !loc["file"]) return null;
+          let defFile = loc["file"].trim();
+          if (isVscodeRemoteUri(defFile)) {
+            const mapped = remoteMapper?.(defFile);
+            if (!mapped) return null;
+            defFile = mapped;
+          }
           return {
-            file: loc["file"],
+            file: defFile,
             line: Math.max(1, Math.round(Number(loc["line"] ?? 1))),
             column: Math.max(1, Math.round(Number(loc["column"] ?? 1))),
             ...(typeof loc["endLine"] === "number" ? { endLine: Math.max(1, Math.round(loc["endLine"])) } : {}),
@@ -2414,6 +2655,9 @@ export class IdeBridgeServer {
   private readonly stateFilePath: string | null;
   private readonly rpcTimeoutMs: number;
   private readonly allowedWorkspacesSource: readonly string[] | (() => readonly string[]);
+  private readonly remoteWorkspaceMapSource:
+    | readonly RemoteWorkspaceMapping[]
+    | (() => readonly RemoteWorkspaceMapping[]);
   private readonly allowConnectedIdeWorkspaces: boolean;
   private readonly maxSessions: number;
   private readonly maxDiagnosticFilesPerSession: number;
@@ -2436,6 +2680,7 @@ export class IdeBridgeServer {
       options.stateFilePath === undefined ? defaultIdeBridgeStatePath() : options.stateFilePath;
     this.rpcTimeoutMs = options.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
     this.allowedWorkspacesSource = options.allowedWorkspaces ?? [];
+    this.remoteWorkspaceMapSource = options.remoteWorkspaceMap ?? [];
     this.allowConnectedIdeWorkspaces = options.allowConnectedIdeWorkspaces ?? false;
     this.maxSessions = Math.max(
       1,
@@ -2547,6 +2792,81 @@ export class IdeBridgeServer {
         bearerToken: this.token,
         ...(this.url ? { endpoint: this.url } : {}),
       },
+    };
+  }
+
+  private getRemoteWorkspaceMap(): readonly RemoteWorkspaceMapping[] {
+    const raw =
+      typeof this.remoteWorkspaceMapSource === "function"
+        ? this.remoteWorkspaceMapSource()
+        : this.remoteWorkspaceMapSource;
+    return Array.isArray(raw) ? raw : [];
+  }
+
+  private mapRemoteUriForServer(rawUri: string): string | undefined {
+    const configured = this.getConfiguredAllowedWorkspaces();
+    // Fail closed when no allowedWorkspaces AND connected IDE workspaces are disabled.
+    if (configured.length === 0 && !this.allowConnectedIdeWorkspaces) {
+      return undefined;
+    }
+    return mapRemoteWorkspaceUri(
+      rawUri,
+      this.getRemoteWorkspaceMap(),
+      configured.length > 0 ? configured : undefined,
+    );
+  }
+
+  /**
+   * Returns a live workspace-contained context snapshot across connected IDE sessions
+   * (clients, approved workspaces, most-recent allowed cursor, and cached diagnostics).
+   */
+  getContext(query: { workspace?: string } = {}): IdeBridgeContextSnapshot {
+    let scopeRoots: string[] | null = null;
+    if (typeof query.workspace === "string" && query.workspace.trim()) {
+      const rawWs = query.workspace.trim();
+      const mapped = isVscodeRemoteUri(rawWs) ? this.mapRemoteUriForServer(rawWs) : rawWs;
+      if (!mapped) {
+        return { clients: this.listClients(), workspaces: this.listWorkspaces(), cursor: null, diagnostics: [] };
+      }
+      const canonWs = canonicalizeWorkspaceDir(mapped);
+      this.assertWorkspaceAllowed(canonWs);
+      scopeRoots = [canonWs];
+    }
+
+    const permitted = this.getAllowedWorkspaces();
+    const isAllowed = (filePath: string): boolean => {
+      const roots = scopeRoots ?? permitted;
+      return roots.length > 0 && roots.some((root) => isPathInsideWorkspace(filePath, root));
+    };
+
+    const orderedSessions = [...this.sessions.values()].sort((a, b) =>
+      b.lastSeenAt.localeCompare(a.lastSeenAt),
+    );
+
+    let cursor: IdeCursorContext | null = null;
+    for (const s of orderedSessions) {
+      if (s.lastCursor && isAllowed(s.lastCursor.file)) {
+        cursor = { ...s.lastCursor };
+        break;
+      }
+    }
+
+    const diagnostics: IdeDiagnostic[] = [];
+    for (const s of orderedSessions) {
+      for (const list of s.diagnosticsByFile.values()) {
+        for (const diag of list) {
+          if (isAllowed(diag.file)) {
+            diagnostics.push({ ...diag });
+          }
+        }
+      }
+    }
+
+    return {
+      clients: this.listClients(),
+      workspaces: this.listWorkspaces(),
+      cursor,
+      diagnostics,
     };
   }
 
@@ -2849,13 +3169,24 @@ export class IdeBridgeServer {
   async getDiagnostics(query: IdeDiagnosticsQuery = {}): Promise<IdeDiagnosticsResponse> {
     let canonWorkspace: string | undefined;
     if (typeof query.workspace === "string" && query.workspace.trim()) {
-      canonWorkspace = canonicalizeWorkspaceDir(query.workspace);
+      const rawWs = query.workspace.trim();
+      const resolvedWs = isVscodeRemoteUri(rawWs) ? this.mapRemoteUriForServer(rawWs) : rawWs;
+      if (!resolvedWs) {
+        throw new Error("Refused unmapped or unsafe remote workspace URI.");
+      }
+      canonWorkspace = canonicalizeWorkspaceDir(resolvedWs);
       this.assertWorkspaceAllowed(canonWorkspace);
     }
 
     let targetFileCanon: string | undefined;
     if (typeof query.file === "string" && query.file.trim()) {
-      const rawFile = query.file.trim();
+      const rawFileInput = query.file.trim();
+      const rawFile = isVscodeRemoteUri(rawFileInput)
+        ? this.mapRemoteUriForServer(rawFileInput)
+        : rawFileInput;
+      if (!rawFile) {
+        throw new Error("Refused unmapped or unsafe remote file URI.");
+      }
       if (canonWorkspace) {
         if (!isPathInsideWorkspace(rawFile, canonWorkspace)) {
           throw new Error("Refused diagnostic inspection outside the workspace.");
@@ -2936,7 +3267,7 @@ export class IdeBridgeServer {
     }
 
     let items = rawList
-      .map(normalizeDiagnostic)
+      .map((item) => normalizeDiagnostic(item, (uri) => this.mapRemoteUriForServer(uri)))
       .filter((d): d is IdeDiagnostic => d !== null)
       .filter((d) => isAllowedFile(d.file));
     if (targetFileCanon) {
@@ -2971,7 +3302,12 @@ export class IdeBridgeServer {
   async getCursorContext(query: IdeCursorQuery = {}): Promise<IdeCursorResponse> {
     let canonWorkspace: string | undefined;
     if (typeof query.workspace === "string" && query.workspace.trim()) {
-      canonWorkspace = canonicalizeWorkspaceDir(query.workspace);
+      const rawWs = query.workspace.trim();
+      const resolvedWs = isVscodeRemoteUri(rawWs) ? this.mapRemoteUriForServer(rawWs) : rawWs;
+      if (!resolvedWs) {
+        throw new Error("Refused unmapped or unsafe remote workspace URI.");
+      }
+      canonWorkspace = canonicalizeWorkspaceDir(resolvedWs);
       this.assertWorkspaceAllowed(canonWorkspace);
     }
 
@@ -3014,7 +3350,9 @@ export class IdeBridgeServer {
           includeHover: query.includeHover ?? true,
           includeDefinitions: query.includeDefinitions ?? true,
         })) as Record<string, unknown> | null;
-        cursor = normalizeCursorContext(rpcRes?.["cursor"] ?? null);
+        cursor = normalizeCursorContext(rpcRes?.["cursor"] ?? null, (uri) =>
+          this.mapRemoteUriForServer(uri),
+        );
       } catch {
         cursor = session.lastCursor;
       }
@@ -3080,14 +3418,26 @@ export class IdeBridgeServer {
 
     let canonWorkspace: string | undefined;
     if (typeof query.workspace === "string" && query.workspace.trim()) {
-      canonWorkspace = canonicalizeWorkspaceDir(query.workspace);
-      this.assertWorkspaceAllowed(canonWorkspace);
-      if (!isPathInsideWorkspace(rawFile, canonWorkspace)) {
-        throw new Error("Refused opening file outside the workspace.");
+      const rawWs = query.workspace.trim();
+      const resolvedWs = isVscodeRemoteUri(rawWs) ? this.mapRemoteUriForServer(rawWs) : rawWs;
+      if (!resolvedWs) {
+        throw new Error("Refused unmapped or unsafe remote workspace URI.");
       }
+      canonWorkspace = canonicalizeWorkspaceDir(resolvedWs);
+      this.assertWorkspaceAllowed(canonWorkspace);
     }
 
-    const decodedFile = decodeFileUriInput(rawFile).trim();
+    const mappedRemoteFile = isVscodeRemoteUri(rawFile)
+      ? this.mapRemoteUriForServer(rawFile)
+      : rawFile;
+    if (!mappedRemoteFile) {
+      throw new Error("Refused unmapped or unsafe remote file URI.");
+    }
+    if (canonWorkspace && !isPathInsideWorkspace(mappedRemoteFile, canonWorkspace)) {
+      throw new Error("Refused opening file outside the workspace.");
+    }
+
+    const decodedFile = decodeFileUriInput(mappedRemoteFile).trim();
     if (!decodedFile || decodedFile.includes("\0") || hasControlChars(decodedFile)) {
       throw new Error("Refused invalid or unsafe file path.");
     }
@@ -3184,8 +3534,14 @@ export class IdeBridgeServer {
       };
     }
 
-    const openedFileRaw = typeof rpcRes["file"] === "string" ? rpcRes["file"] : targetFileCanon;
-    if (!sessionAllowedRoots.some((ws) => isPathInsideWorkspace(openedFileRaw, ws))) {
+    const openedFileInput = typeof rpcRes["file"] === "string" ? rpcRes["file"] : targetFileCanon;
+    const openedFileRaw = isVscodeRemoteUri(openedFileInput)
+      ? this.mapRemoteUriForServer(openedFileInput)
+      : openedFileInput;
+    if (
+      !openedFileRaw ||
+      !sessionAllowedRoots.some((ws) => isPathInsideWorkspace(openedFileRaw, ws))
+    ) {
       throw new Error("Refused IDE response referencing a file outside the approved workspace.");
     }
 
@@ -3798,8 +4154,17 @@ export class IdeBridgeServer {
     for (const item of raw) {
       if (valid.length >= MAX_SESSION_WORKSPACES) break;
       if (typeof item !== "string" || !item.trim()) continue;
+      const trimmedItem = item.trim();
+      const resolvedItem = isVscodeRemoteUri(trimmedItem)
+        ? mapRemoteWorkspaceUri(
+            trimmedItem,
+            this.getRemoteWorkspaceMap(),
+            configured.length > 0 ? configured : undefined,
+          )
+        : trimmedItem;
+      if (!resolvedItem) continue;
       try {
-        const canon = canonicalizeWorkspaceDir(item);
+        const canon = canonicalizeWorkspaceDir(resolvedItem);
         // Whenever allowedWorkspaces is configured (non-empty), strictly intersect so a connected
         // IDE can NEVER widen the allowlist to `/` or `$HOME`.
         if (configured.length > 0 && !configured.some((root) => isPathInsideWorkspace(canon, root))) {
@@ -3833,7 +4198,7 @@ export class IdeBridgeServer {
       let total = 0;
       for (const item of rawList) {
         if (total >= this.maxTotalDiagnosticsPerSession) break;
-        const diag = normalizeDiagnostic(item);
+        const diag = normalizeDiagnostic(item, (uri) => this.mapRemoteUriForServer(uri));
         if (!diag) continue;
         const key = normalizeCompare(diag.file);
         let bucket = session.diagnosticsByFile.get(key);
@@ -3853,7 +4218,10 @@ export class IdeBridgeServer {
       return;
     }
 
-    const rawFile = typeof params["file"] === "string" ? params["file"].trim() : "";
+    const rawFileInput = typeof params["file"] === "string" ? params["file"].trim() : "";
+    const rawFile = isVscodeRemoteUri(rawFileInput)
+      ? (this.mapRemoteUriForServer(rawFileInput) ?? "")
+      : rawFileInput;
     if (!rawFile || rawFile.length > MAX_DIAGNOSTIC_FILE_PATH_CHARS) return;
 
     const key = normalizeCompare(rawFile);
@@ -3864,7 +4232,7 @@ export class IdeBridgeServer {
     const list: IdeDiagnostic[] = [];
     for (const item of rawList) {
       if (list.length >= maxForThisFile) break;
-      const diag = normalizeDiagnostic(item);
+      const diag = normalizeDiagnostic(item, (uri) => this.mapRemoteUriForServer(uri));
       if (diag) list.push(diag);
     }
 
@@ -3933,6 +4301,8 @@ export class IdeBridgeServer {
         }
         if (typeof params["ide"] === "string" && params["ide"].trim()) {
           session.ide = params["ide"].trim().slice(0, 64);
+        } else if (typeof params["clientName"] === "string" && params["clientName"].trim()) {
+          session.ide = params["clientName"].trim().slice(0, 64);
         }
         if (typeof params["ideVersion"] === "string") {
           session.ideVersion = params["ideVersion"].slice(0, 64);
@@ -3968,13 +4338,17 @@ export class IdeBridgeServer {
         session.workspaces = this.sanitizeWorkspaceList(params["workspaces"]);
         break;
       }
-      case "ide/diagnosticsChanged": {
+      case "ide/diagnosticsChanged":
+      case "ide/diagnostics": {
         this.applySessionDiagnostics(session, params);
         this.emitDiagnosticsSnapshot();
         break;
       }
-      case "ide/cursorChanged": {
-        session.lastCursor = normalizeCursorContext(params["cursor"]);
+      case "ide/cursorChanged":
+      case "ide/cursor": {
+        session.lastCursor = normalizeCursorContext(params["cursor"], (uri) =>
+          this.mapRemoteUriForServer(uri),
+        );
         break;
       }
       case "ide/ping": {

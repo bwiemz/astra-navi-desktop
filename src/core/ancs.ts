@@ -377,15 +377,22 @@ export class AncsDataSourceAssembler {
     notificationUid: number,
     attributes: readonly AncsAttributeSpec[] = DEFAULT_ANCS_ATTRIBUTES,
   ): void {
+    if (this.buffer.length > 0) this.buffer.fill(0);
     this.buffer = Buffer.alloc(0);
     this.expectedUid = notificationUid >>> 0;
     this.expectedAttrIds = attributes.map((a) => a.id);
   }
 
   reset(): void {
+    if (this.buffer.length > 0) this.buffer.fill(0);
     this.buffer = Buffer.alloc(0);
     this.expectedUid = null;
     this.expectedAttrIds = [];
+  }
+
+  /** Number of currently buffered Data Source bytes in RAM (0 after reset/pause). */
+  get bufferedBytes(): number {
+    return this.buffer.length;
   }
 
   /**
@@ -430,8 +437,10 @@ export class AncsDataSourceAssembler {
       found.set(attrId, text);
     }
 
-    // Consume parsed response bytes cleanly (keeping any trailing bytes if coalesced).
-    this.buffer = this.buffer.subarray(offset);
+    // Consume parsed response bytes cleanly (zeroing consumed slice and keeping any trailing bytes if coalesced).
+    const trailing = offset < this.buffer.length ? Buffer.from(this.buffer.subarray(offset)) : Buffer.alloc(0);
+    this.buffer.fill(0);
+    this.buffer = trailing;
     const finishedUid = this.expectedUid;
     this.expectedUid = null;
     this.expectedAttrIds = [];
@@ -480,6 +489,10 @@ export interface AncsSessionOptions {
   includePreExisting?: boolean;
   /** Per-request timeout awaiting Data Source response (default 4000 ms). */
   requestTimeoutMs?: number;
+  /** Start session fail-closed paused (e.g. handsOff or vault locked). */
+  paused?: boolean;
+  /** Optional human-readable reason while paused ("hands-off" | "locked"). */
+  pauseReason?: string | null;
   onNotificationIngested?: (
     event: AncsNotificationSourceEvent,
     attrs: AncsNotificationAttributes,
@@ -507,10 +520,81 @@ export class AncsClientSession {
   private unsubNotif: (() => void) | null = null;
   private unsubData: (() => void) | null = null;
   private started = false;
+  private paused = false;
+  private pauseReason: string | null = null;
 
   constructor(options: AncsSessionOptions) {
     this.options = options;
     this.attributes = options.attributes ?? DEFAULT_ANCS_ATTRIBUTES;
+    this.paused = options.paused === true;
+    this.pauseReason = this.paused ? (options.pauseReason ?? "paused") : null;
+  }
+
+  get deviceId(): string {
+    return this.options.transport.deviceId;
+  }
+
+  get deviceName(): string {
+    return this.options.transport.deviceName;
+  }
+
+  get isPaused(): boolean {
+    return this.paused;
+  }
+
+  get pendingCount(): number {
+    return this.pendingQueue.length + (this.inFlight ? 1 : 0);
+  }
+
+  get bufferedAttributeBytes(): number {
+    return this.assembler.bufferedBytes;
+  }
+
+  /**
+   * Synchronously pauses or resumes ANCS ingestion & Control Point dispatch.
+   * When paused, immediately clears all timers, drops pending notifications, and zeros
+   * buffered Data Source attribute bytes in RAM (fail-closed < 1 ms).
+   */
+  setPaused(paused: boolean, reason?: string | null): void {
+    this.paused = paused;
+    this.pauseReason = paused ? (reason ?? "paused") : null;
+    if (paused) {
+      this.dropAndZeroPending();
+    }
+  }
+
+  /** Drops all queued/in-flight notifications and zeros buffered TLV attribute bytes in RAM. */
+  dropAndZeroPending(): void {
+    if (this.inFlight) {
+      clearTimeout(this.inFlight.timer);
+      this.inFlight = null;
+    }
+    this.pendingQueue.length = 0;
+    this.assembler.reset();
+  }
+
+  /** Writes a raw ANCS Control Point command, failing closed when paused or stopped. */
+  async writeControlPoint(data: Buffer): Promise<void> {
+    if (this.paused) {
+      throw new Error(
+        `Refused ANCS Control Point write: session paused (${this.pauseReason ?? "paused"}).`,
+      );
+    }
+    if (!this.started) {
+      throw new Error("Refused ANCS Control Point write: session is not started.");
+    }
+    await this.options.transport.writeControlPoint(data);
+  }
+
+  /** Dispatches a Positive or Negative ANCS notification action, failing closed when paused. */
+  async performAction(notificationUid: number, action: "positive" | "negative"): Promise<void> {
+    if (this.paused) {
+      throw new Error(
+        `Refused ANCS notification action: session paused (${this.pauseReason ?? "paused"}).`,
+      );
+    }
+    const cmd = buildPerformNotificationActionCommand(notificationUid, action);
+    await this.writeControlPoint(cmd);
   }
 
   start(): void {
@@ -531,16 +615,12 @@ export class AncsClientSession {
     this.unsubData?.();
     this.unsubNotif = null;
     this.unsubData = null;
-    if (this.inFlight) {
-      clearTimeout(this.inFlight.timer);
-      this.inFlight = null;
-    }
-    this.pendingQueue.length = 0;
-    this.assembler.reset();
+    this.dropAndZeroPending();
     await this.options.transport.close?.();
   }
 
   private handleNotificationSourcePacket(packet: Buffer): void {
+    if (this.paused || !this.started) return;
     let event: AncsNotificationSourceEvent;
     try {
       event = parseAncsNotificationSource(packet);
@@ -569,7 +649,7 @@ export class AncsClientSession {
   }
 
   private async pumpNext(): Promise<void> {
-    if (!this.started || this.inFlight) return;
+    if (!this.started || this.paused || this.inFlight) return;
     const next = this.pendingQueue.shift();
     if (!next) return;
 
@@ -592,6 +672,10 @@ export class AncsClientSession {
 
     try {
       const cmd = buildGetNotificationAttributesCommand(next.notificationUid, this.attributes);
+      if (this.paused || !this.started) {
+        this.dropAndZeroPending();
+        return;
+      }
       await this.options.transport.writeControlPoint(cmd);
     } catch (error) {
       if (this.inFlight?.event.notificationUid === next.notificationUid) {
@@ -599,12 +683,15 @@ export class AncsClientSession {
         this.inFlight = null;
         this.assembler.reset();
       }
-      this.options.onError?.(error instanceof Error ? error : new Error(String(error)));
-      void this.pumpNext();
+      if (!this.paused) {
+        this.options.onError?.(error instanceof Error ? error : new Error(String(error)));
+        void this.pumpNext();
+      }
     }
   }
 
   private handleDataSourceChunk(chunk: Buffer): void {
+    if (this.paused || !this.started) return;
     const active = this.inFlight;
     if (!active) return;
 
@@ -623,6 +710,7 @@ export class AncsClientSession {
 
     clearTimeout(active.timer);
     this.inFlight = null;
+    if (this.paused || !this.started) return;
 
     const priority: NotificationPriority = active.event.important
       ? "high"
@@ -836,22 +924,859 @@ export function parseBluezCharacteristicSignal(
   return { path, value: Buffer.from(bytes) };
 }
 
+// ---------- Persistent D-Bus GATT Worker (Zero per-write busctl spawns) ----------
+
+export type DbusBusKind = "system" | "session";
+
+export type ManagedObjectsTree = Record<string, Record<string, Record<string, unknown>>>;
+
+export interface PersistentDbusGattClientOptions {
+  /** D-Bus bus kind: `"system"` (default in production) or `"session"` (private dbus-daemon E2E). */
+  bus?: DbusBusKind;
+  /** Optional explicit D-Bus address (e.g. `unix:path=...` from a private test `dbus-daemon`). */
+  busAddress?: string;
+  /** Target D-Bus service owning ObjectManager + GattCharacteristic1 (default `"org.bluez"`). */
+  serviceName?: string;
+  /** BlueZ adapter name (default `"hci0"`). */
+  adapterName?: string;
+  /** Local peripheral advertisement name (default `"Astra Navi"`). */
+  localName?: string;
+  /** Whether to register an ANCS `LEAdvertisement1` when adapter supports it (default `true`). */
+  advertise?: boolean;
+  /** Python3 executable (default `"python3"`, injectable for graceful-degradation tests). */
+  pythonBinary?: string;
+  /** Timeout for startup & RPC calls in milliseconds (default `5000`). */
+  requestTimeoutMs?: number;
+  /** Bounded SIGTERM -> SIGKILL teardown ceiling in milliseconds (default `1500`). */
+  stopTimeoutMs?: number;
+  /** Optional spawn override (useful for auditing zero `busctl` spawns). */
+  spawnProcess?: typeof spawn;
+  onInterfacesAdded?: (path: string, interfaces: Record<string, Record<string, unknown>>) => void;
+  onInterfacesRemoved?: (path: string, interfaces: string[]) => void;
+  onCharacteristicValue?: (path: string, value: Buffer) => void;
+  onError?: (error: Error) => void;
+  onExit?: (info: { code: number | null; signal: NodeJS.Signals | null }) => void;
+}
+
+export interface PersistentDbusStartResult {
+  available: boolean;
+  adapterPath: string | null;
+  adapterPresentInSysfs: boolean;
+  dbusReachable: boolean;
+  advertised: boolean;
+  code:
+    | "ready"
+    | "missing-python-dbus"
+    | "dbus-connect-failed"
+    | "bluez-unavailable"
+    | "adapter-missing"
+    | "spawn-failed"
+    | "timeout";
+  reason: string;
+  objects: ManagedObjectsTree;
+}
+
+export interface PersistentDbusClientStats {
+  workerSpawns: number;
+  busctlSpawns: number;
+  writeCalls: number;
+  startNotifyCalls: number;
+  stopNotifyCalls: number;
+  interfacesAddedEvents: number;
+  interfacesRemovedEvents: number;
+  characteristicValueEvents: number;
+}
+
+const DBUS_OBJECT_PATH_RE = /^\/(?:[A-Za-z0-9_]+(?:\/[A-Za-z0-9_]+)*)?$/;
+const DBUS_SERVICE_NAME_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+const MAX_WORKER_IPC_LINE_BYTES = 2 * 1024 * 1024;
+
+/**
+ * Single long-lived Python3 `dbus` + `gi.repository.GLib` NDJSON GATT worker script.
+ * - Subscribes to `InterfacesAdded`, `InterfacesRemoved`, and `PropertiesChanged` BEFORE
+ *   calling `GetManagedObjects` (eliminates startup race conditions).
+ * - Executes `StartNotify`, `StopNotify`, `WriteValue`, and `GetManagedObjects` over persistent
+ *   D-Bus proxies (ZERO per-write `busctl` subprocesses!).
+ * - Handles `SIGTERM` / `SIGINT` / stdin EOF cleanly with zero orphan processes.
+ */
+const PERSISTENT_DBUS_GATT_WORKER_PY = [
+  "import argparse, base64, json, os, signal, sys",
+  "parser = argparse.ArgumentParser()",
+  "parser.add_argument('--bus', choices=['system', 'session'], default='system')",
+  "parser.add_argument('--bus-address', default='')",
+  "parser.add_argument('--service', default='org.bluez')",
+  "parser.add_argument('--adapter', default='/org/bluez/hci0')",
+  "parser.add_argument('--advertise', action='store_true')",
+  "parser.add_argument('--local-name', default='Astra Navi')",
+  "parser.add_argument('--solicit-uuid', default='7905F431-B5CE-4E99-A40F-4B1E122D00D0')",
+  "args = parser.parse_args()",
+  "",
+  "def emit(obj):",
+  "    try:",
+  "        sys.stdout.write(json.dumps(obj, separators=(',', ':')) + '\\n')",
+  "        sys.stdout.flush()",
+  "    except Exception:",
+  "        pass",
+  "",
+  "try:",
+  "    import dbus",
+  "    import dbus.bus",
+  "    import dbus.service",
+  "    import dbus.mainloop.glib",
+  "    from gi.repository import GLib",
+  "except Exception as exc:",
+  "    emit({'type': 'unavailable', 'code': 'missing-python-dbus', 'dbusReachable': False, 'reason': f'Python dbus/GLib bindings unavailable: {exc}'})",
+  "    sys.exit(0)",
+  "",
+  "def to_json_val(val, depth=0):",
+  "    if depth > 8:",
+  "        return str(val)",
+  "    if isinstance(val, (bool, dbus.Boolean)):",
+  "        return bool(val)",
+  "    if isinstance(val, (int, dbus.Byte, dbus.Int16, dbus.UInt16, dbus.Int32, dbus.UInt32, dbus.Int64, dbus.UInt64)):",
+  "        return int(val)",
+  "    if isinstance(val, (float, dbus.Double)):",
+  "        return float(val)",
+  "    if isinstance(val, (str, dbus.String, dbus.ObjectPath, dbus.Signature)):",
+  "        return str(val)",
+  "    if isinstance(val, (dict, dbus.Dictionary)):",
+  "        return {str(k): to_json_val(v, depth + 1) for k, v in val.items()}",
+  "    if isinstance(val, (list, tuple, dbus.Array, dbus.Struct)):",
+  "        return [to_json_val(item, depth + 1) for item in val]",
+  "    return str(val)",
+  "",
+  "dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)",
+  "try:",
+  "    if args.bus_address:",
+  "        bus = dbus.bus.BusConnection(args.bus_address)",
+  "    elif args.bus == 'session':",
+  "        bus = dbus.SessionBus()",
+  "    else:",
+  "        bus = dbus.SystemBus()",
+  "except Exception as exc:",
+  "    emit({'type': 'unavailable', 'code': 'dbus-connect-failed', 'dbusReachable': False, 'reason': f'Failed to connect to D-Bus ({args.bus}): {exc}'})",
+  "    sys.exit(0)",
+  "",
+  "loop = GLib.MainLoop()",
+  "char_proxies = {}",
+  "ad_registered = False",
+  "ad_obj = None",
+  "ad_path = '/app/astranavi/ancs_ad0'",
+  "",
+  "def get_char_iface(path):",
+  "    iface = char_proxies.get(path)",
+  "    if iface is None:",
+  "        obj = bus.get_object(args.service, path, introspect=False)",
+  "        iface = dbus.Interface(obj, 'org.bluez.GattCharacteristic1')",
+  "        char_proxies[path] = iface",
+  "    return iface",
+  "",
+  "def on_interfaces_added(object_path, interfaces_and_properties):",
+  "    try:",
+  "        emit({'type': 'interfaces_added', 'path': str(object_path), 'interfaces': to_json_val(interfaces_and_properties)})",
+  "    except Exception as exc:",
+  "        emit({'type': 'error', 'error': str(exc)})",
+  "",
+  "def on_interfaces_removed(object_path, interfaces):",
+  "    try:",
+  "        path_str = str(object_path)",
+  "        iface_list = [str(i) for i in interfaces]",
+  "        if 'org.bluez.GattCharacteristic1' in iface_list:",
+  "            char_proxies.pop(path_str, None)",
+  "        for existing in list(char_proxies.keys()):",
+  "            if existing == path_str or existing.startswith(path_str + '/'):",
+  "                char_proxies.pop(existing, None)",
+  "        emit({'type': 'interfaces_removed', 'path': path_str, 'interfaces': iface_list})",
+  "    except Exception as exc:",
+  "        emit({'type': 'error', 'error': str(exc)})",
+  "",
+  "def on_properties_changed(iface, changed, invalidated, path=None):",
+  "    try:",
+  "        if str(iface) != 'org.bluez.GattCharacteristic1':",
+  "            return",
+  "        if 'Value' not in changed:",
+  "            return",
+  "        raw = bytes(int(b) & 0xff for b in changed['Value'])",
+  "        if not raw:",
+  "            return",
+  "        emit({'type': 'characteristic_value', 'path': str(path or ''), 'valueBase64': base64.b64encode(raw).decode('ascii')})",
+  "    except Exception as exc:",
+  "        emit({'type': 'error', 'error': str(exc)})",
+  "",
+  "# Subscribe to ObjectManager + PropertiesChanged signals BEFORE initial enumeration.",
+  "bus.add_signal_receiver(on_interfaces_added, signal_name='InterfacesAdded', dbus_interface='org.freedesktop.DBus.ObjectManager', bus_name=args.service)",
+  "bus.add_signal_receiver(on_interfaces_removed, signal_name='InterfacesRemoved', dbus_interface='org.freedesktop.DBus.ObjectManager', bus_name=args.service)",
+  "bus.add_signal_receiver(on_properties_changed, signal_name='PropertiesChanged', dbus_interface='org.freedesktop.DBus.Properties', bus_name=args.service, path_keyword='path')",
+  "",
+  "try:",
+  "    root_obj = bus.get_object(args.service, '/', introspect=False)",
+  "    obj_mgr = dbus.Interface(root_obj, 'org.freedesktop.DBus.ObjectManager')",
+  "    raw_objects = obj_mgr.GetManagedObjects()",
+  "except Exception as exc:",
+  "    emit({'type': 'unavailable', 'code': 'bluez-unavailable', 'dbusReachable': True, 'reason': f'BlueZ ObjectManager unreachable ({exc})'})",
+  "    sys.exit(0)",
+  "",
+  "objects_json = to_json_val(raw_objects)",
+  "if args.adapter not in objects_json:",
+  "    emit({'type': 'unavailable', 'code': 'adapter-missing', 'dbusReachable': True, 'reason': f'BlueZ D-Bus is reachable, but {args.adapter} was not found.'})",
+  "    sys.exit(0)",
+  "",
+  "if args.advertise:",
+  "    try:",
+  "        class AncsAd(dbus.service.Object):",
+  "            def __init__(self, conn, path):",
+  "                super().__init__(conn, path)",
+  "            @dbus.service.method('org.freedesktop.DBus.Properties', in_signature='s', out_signature='a{sv}')",
+  "            def GetAll(self, iface):",
+  "                if iface != 'org.bluez.LEAdvertisement1':",
+  "                    return {}",
+  "                return {",
+  "                    'Type': 'peripheral',",
+  "                    'LocalName': args.local_name,",
+  "                    'SolicitUUIDs': dbus.Array([args.solicit_uuid], signature='s'),",
+  "                    'Discoverable': dbus.Boolean(True),",
+  "                }",
+  "            @dbus.service.method('org.bluez.LEAdvertisement1')",
+  "            def Release(self):",
+  "                pass",
+  "        ad_obj = AncsAd(bus, ad_path)",
+  "        ad_mgr = dbus.Interface(bus.get_object(args.service, args.adapter, introspect=False), 'org.bluez.LEAdvertisingManager1')",
+  "        ad_mgr.RegisterAdvertisement(dbus.ObjectPath(ad_path), dbus.Dictionary({}, signature='sv'), reply_handler=lambda: None, error_handler=lambda _e: None)",
+  "        ad_registered = True",
+  "    except Exception:",
+  "        ad_registered = False",
+  "",
+  "def cleanup_and_quit(*_args):",
+  "    if ad_registered:",
+  "        try:",
+  "            ad_mgr = dbus.Interface(bus.get_object(args.service, args.adapter, introspect=False), 'org.bluez.LEAdvertisingManager1')",
+  "            ad_mgr.UnregisterAdvertisement(dbus.ObjectPath(ad_path))",
+  "        except Exception:",
+  "            pass",
+  "    if loop.is_running():",
+  "        loop.quit()",
+  "    return False",
+  "",
+  "try:",
+  "    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, cleanup_and_quit)",
+  "    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, cleanup_and_quit)",
+  "except Exception:",
+  "    signal.signal(signal.SIGTERM, lambda *_: cleanup_and_quit())",
+  "    signal.signal(signal.SIGINT, lambda *_: cleanup_and_quit())",
+  "",
+  "def handle_command(req):",
+  "    req_id = req.get('id')",
+  "    cmd = req.get('cmd')",
+  "    def ok(result=None):",
+  "        emit({'type': 'reply', 'id': req_id, 'ok': True, 'result': result})",
+  "    def fail(err):",
+  "        emit({'type': 'reply', 'id': req_id, 'ok': False, 'error': str(err)})",
+  "    try:",
+  "        if cmd == 'shutdown':",
+  "            ok(True)",
+  "            GLib.idle_add(cleanup_and_quit)",
+  "            return",
+  "        if cmd == 'get_managed_objects':",
+  "            obj_mgr.GetManagedObjects(reply_handler=lambda objs: ok(to_json_val(objs)), error_handler=fail)",
+  "            return",
+  "        path = req.get('path')",
+  "        if not isinstance(path, str) or not path.startswith('/'):",
+  "            fail('Invalid D-Bus object path')",
+  "            return",
+  "        iface = get_char_iface(path)",
+  "        if cmd == 'start_notify':",
+  "            iface.StartNotify(reply_handler=lambda *_r: ok(True), error_handler=fail)",
+  "            return",
+  "        if cmd == 'stop_notify':",
+  "            iface.StopNotify(reply_handler=lambda *_r: ok(True), error_handler=fail)",
+  "            return",
+  "        if cmd == 'write_value':",
+  "            raw = base64.b64decode(req.get('valueBase64', ''))",
+  "            byte_arr = dbus.Array([dbus.Byte(b) for b in raw], signature='y')",
+  "            raw_opts = req.get('options') or {}",
+  "            dbus_opts = dbus.Dictionary({str(k): v for k, v in raw_opts.items()}, signature='sv')",
+  "            iface.WriteValue(byte_arr, dbus_opts, signature='aya{sv}', reply_handler=lambda *_r: ok(True), error_handler=fail)",
+  "            return",
+  "        fail(f'Unknown command: {cmd}')",
+  "    except Exception as exc:",
+  "        fail(exc)",
+  "",
+  "stdin_fd = sys.stdin.fileno()",
+  "os.set_blocking(stdin_fd, False)",
+  "stdin_buf = b''",
+  "def on_stdin(fd, cond):",
+  "    global stdin_buf",
+  "    if cond & (GLib.IO_HUP | GLib.IO_ERR):",
+  "        cleanup_and_quit()",
+  "        return False",
+  "    try:",
+  "        while True:",
+  "            chunk = os.read(fd, 65536)",
+  "            if not chunk:",
+  "                cleanup_and_quit()",
+  "                return False",
+  "            stdin_buf += chunk",
+  "            while b'\\n' in stdin_buf:",
+  "                line, stdin_buf = stdin_buf.split(b'\\n', 1)",
+  "                text = line.decode('utf-8', errors='replace').strip()",
+  "                if not text:",
+  "                    continue",
+  "                try:",
+  "                    req = json.loads(text)",
+  "                    handle_command(req)",
+  "                except Exception as exc:",
+  "                    emit({'type': 'error', 'error': f'Invalid worker command: {exc}'})",
+  "            if len(stdin_buf) > 1048576:",
+  "                stdin_buf = b''",
+  "    except BlockingIOError:",
+  "        pass",
+  "    except Exception:",
+  "        cleanup_and_quit()",
+  "        return False",
+  "    return True",
+  "",
+  "GLib.io_add_watch(stdin_fd, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, on_stdin)",
+  "emit({'type': 'ready', 'bus': args.bus, 'adapterPath': args.adapter, 'adapterOnline': True, 'advertised': ad_registered, 'dbusReachable': True, 'objects': objects_json})",
+  "loop.run()",
+].join("\n");
+
+interface PendingWorkerRpc {
+  resolve: (value: unknown) => void;
+  reject: (err: Error) => void;
+  timer: NodeJS.Timeout;
+}
+
+/**
+ * Persistent D-Bus GATT client backed by a single long-lived Python3 `dbus`/`GLib` session
+ * communicating over stdin/stdout NDJSON.
+ *
+ * Supports both `--bus=system` (production BlueZ) and `--bus=session` / custom `busAddress`
+ * (live private `dbus-daemon` verification), hot-attaches/detaches devices via ObjectManager
+ * `InterfacesAdded`/`InterfacesRemoved`, and executes all GATT writes directly over the
+ * persistent D-Bus proxy with zero per-write `busctl` spawns.
+ */
+export class PersistentDbusGattClient {
+  private readonly options: PersistentDbusGattClientOptions;
+  private readonly bus: DbusBusKind;
+  private readonly serviceName: string;
+  private readonly adapterName: string;
+  private readonly adapterPath: string;
+  private readonly localName: string;
+  private readonly pythonBinary: string;
+  private readonly requestTimeoutMs: number;
+  private readonly stopTimeoutMs: number;
+  private readonly spawnProcess: typeof spawn;
+  private child: ChildProcess | null = null;
+  private running = false;
+  private stopping = false;
+  private nextRpcId = 1;
+  private readonly pendingRpcs = new Map<number, PendingWorkerRpc>();
+  private readonly counters: PersistentDbusClientStats = {
+    workerSpawns: 0,
+    busctlSpawns: 0,
+    writeCalls: 0,
+    startNotifyCalls: 0,
+    stopNotifyCalls: 0,
+    interfacesAddedEvents: 0,
+    interfacesRemovedEvents: 0,
+    characteristicValueEvents: 0,
+  };
+
+  constructor(options: PersistentDbusGattClientOptions = {}) {
+    this.options = options;
+    this.bus = options.bus === "session" ? "session" : "system";
+    this.serviceName =
+      options.serviceName && DBUS_SERVICE_NAME_RE.test(options.serviceName)
+        ? options.serviceName
+        : "org.bluez";
+    this.adapterName = /^[a-z0-9]{2,12}$/i.test(options.adapterName ?? "hci0")
+      ? (options.adapterName ?? "hci0")
+      : "hci0";
+    this.adapterPath = `/org/bluez/${this.adapterName}`;
+    this.localName =
+      (options.localName ?? "Astra Navi").replace(/[^A-Za-z0-9 _-]/g, "").slice(0, 24) ||
+      "Astra Navi";
+    this.pythonBinary = options.pythonBinary ?? "python3";
+    this.requestTimeoutMs = Math.max(500, Math.min(30_000, options.requestTimeoutMs ?? 5000));
+    this.stopTimeoutMs = Math.max(200, Math.min(10_000, options.stopTimeoutMs ?? 1500));
+    this.spawnProcess = options.spawnProcess ?? spawn;
+  }
+
+  get isRunning(): boolean {
+    return this.running && this.child !== null && this.child.exitCode === null;
+  }
+
+  get pid(): number | null {
+    return this.child?.pid ?? null;
+  }
+
+  get stats(): PersistentDbusClientStats {
+    return { ...this.counters };
+  }
+
+  async start(): Promise<PersistentDbusStartResult> {
+    const adapterPresentInSysfs = existsSync(`/sys/class/bluetooth/${this.adapterName}`);
+    if (this.isRunning) {
+      const objects = await this.getManagedObjects();
+      return {
+        available: true,
+        adapterPath: this.adapterPath,
+        adapterPresentInSysfs,
+        dbusReachable: true,
+        advertised: this.options.advertise !== false,
+        code: "ready",
+        reason: `BlueZ adapter ${this.adapterPath} is online (persistent D-Bus session active).`,
+        objects,
+      };
+    }
+
+    this.stopping = false;
+    const args: string[] = [
+      "-u",
+      "-c",
+      PERSISTENT_DBUS_GATT_WORKER_PY,
+      `--bus=${this.bus}`,
+      `--service=${this.serviceName}`,
+      `--adapter=${this.adapterPath}`,
+      `--local-name=${this.localName}`,
+      `--solicit-uuid=${ANCS_SERVICE_UUID_UPPER}`,
+    ];
+    if (this.options.busAddress) {
+      args.push(`--bus-address=${this.options.busAddress}`);
+    }
+    if (this.options.advertise !== false) {
+      args.push("--advertise");
+    }
+
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    if (this.options.busAddress) {
+      if (this.bus === "session") {
+        env["DBUS_SESSION_BUS_ADDRESS"] = this.options.busAddress;
+      } else {
+        env["DBUS_SYSTEM_BUS_ADDRESS"] = this.options.busAddress;
+      }
+    }
+
+    let child: ChildProcess;
+    try {
+      this.counters.workerSpawns += 1;
+      child = this.spawnProcess(this.pythonBinary, args, {
+        stdio: ["pipe", "pipe", "pipe"],
+        env,
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      return {
+        available: false,
+        adapterPath: null,
+        adapterPresentInSysfs,
+        dbusReachable: false,
+        advertised: false,
+        code: "spawn-failed",
+        reason: `Failed to launch persistent D-Bus GATT worker (${msg}).`,
+        objects: {},
+      };
+    }
+
+    this.child = child;
+    let stderrTail = "";
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (chunk: string) => {
+      stderrTail = (stderrTail + chunk).slice(-1024);
+    });
+
+    return await new Promise<PersistentDbusStartResult>((resolveStart) => {
+      let settled = false;
+      let lineBuf = "";
+
+      const finish = (result: PersistentDbusStartResult): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(startupTimer);
+        if (!result.available) {
+          this.running = false;
+          void this.stop();
+        }
+        resolveStart(result);
+      };
+
+      const startupTimer = setTimeout(() => {
+        finish({
+          available: false,
+          adapterPath: null,
+          adapterPresentInSysfs,
+          dbusReachable: false,
+          advertised: false,
+          code: "timeout",
+          reason: `Persistent D-Bus GATT worker timed out during startup (${this.requestTimeoutMs} ms).`,
+          objects: {},
+        });
+      }, this.requestTimeoutMs);
+      startupTimer.unref?.();
+
+      const processLine = (line: string): void => {
+        if (!line) return;
+        let msg: Record<string, unknown>;
+        try {
+          const parsed: unknown = JSON.parse(line);
+          if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return;
+          msg = parsed as Record<string, unknown>;
+        } catch {
+          return;
+        }
+        const kind = msg["type"];
+        if (kind === "ready") {
+          this.running = true;
+          const rawObjects = msg["objects"];
+          const objects: ManagedObjectsTree =
+            typeof rawObjects === "object" && rawObjects !== null && !Array.isArray(rawObjects)
+              ? (rawObjects as ManagedObjectsTree)
+              : {};
+          finish({
+            available: true,
+            adapterPath: typeof msg["adapterPath"] === "string" ? msg["adapterPath"] : this.adapterPath,
+            adapterPresentInSysfs,
+            dbusReachable: true,
+            advertised: msg["advertised"] === true,
+            code: "ready",
+            reason: `BlueZ adapter ${this.adapterPath} is online via persistent D-Bus session.`,
+            objects,
+          });
+          return;
+        }
+        if (kind === "unavailable") {
+          const codeRaw = msg["code"];
+          const code: PersistentDbusStartResult["code"] =
+            codeRaw === "missing-python-dbus" ||
+            codeRaw === "dbus-connect-failed" ||
+            codeRaw === "bluez-unavailable" ||
+            codeRaw === "adapter-missing"
+              ? codeRaw
+              : "dbus-connect-failed";
+          finish({
+            available: false,
+            adapterPath: null,
+            adapterPresentInSysfs,
+            dbusReachable: msg["dbusReachable"] === true,
+            advertised: false,
+            code,
+            reason:
+              typeof msg["reason"] === "string" && msg["reason"]
+                ? msg["reason"]
+                : `BlueZ persistent D-Bus unavailable (${code}).`,
+            objects: {},
+          });
+          return;
+        }
+        if (kind === "reply") {
+          const id = typeof msg["id"] === "number" ? msg["id"] : -1;
+          const pending = this.pendingRpcs.get(id);
+          if (!pending) return;
+          this.pendingRpcs.delete(id);
+          clearTimeout(pending.timer);
+          if (msg["ok"] === true) {
+            pending.resolve(msg["result"]);
+          } else {
+            pending.reject(
+              new Error(typeof msg["error"] === "string" ? msg["error"] : "D-Bus worker RPC failed."),
+            );
+          }
+          return;
+        }
+        if (kind === "interfaces_added") {
+          const path = typeof msg["path"] === "string" ? msg["path"] : "";
+          const interfaces = msg["interfaces"];
+          if (path && typeof interfaces === "object" && interfaces !== null && !Array.isArray(interfaces)) {
+            this.counters.interfacesAddedEvents += 1;
+            this.options.onInterfacesAdded?.(
+              path,
+              interfaces as Record<string, Record<string, unknown>>,
+            );
+          }
+          return;
+        }
+        if (kind === "interfaces_removed") {
+          const path = typeof msg["path"] === "string" ? msg["path"] : "";
+          const interfaces = Array.isArray(msg["interfaces"])
+            ? msg["interfaces"].filter((i): i is string => typeof i === "string")
+            : [];
+          if (path) {
+            this.counters.interfacesRemovedEvents += 1;
+            this.options.onInterfacesRemoved?.(path, interfaces);
+          }
+          return;
+        }
+        if (kind === "characteristic_value") {
+          const path = typeof msg["path"] === "string" ? msg["path"] : "";
+          const valueBase64 = typeof msg["valueBase64"] === "string" ? msg["valueBase64"] : "";
+          if (path && valueBase64) {
+            const value = Buffer.from(valueBase64, "base64");
+            if (value.length > 0) {
+              this.counters.characteristicValueEvents += 1;
+              this.options.onCharacteristicValue?.(path, value);
+            }
+          }
+          return;
+        }
+        if (kind === "error") {
+          const errMsg = typeof msg["error"] === "string" ? msg["error"] : "D-Bus worker error";
+          this.options.onError?.(new Error(errMsg));
+        }
+      };
+
+      child.stdout?.setEncoding("utf8");
+      child.stdout?.on("data", (chunk: string) => {
+        lineBuf += chunk;
+        let cut: number;
+        while ((cut = lineBuf.indexOf("\n")) !== -1) {
+          const line = lineBuf.slice(0, cut).trim();
+          lineBuf = lineBuf.slice(cut + 1);
+          processLine(line);
+        }
+        if (lineBuf.length > MAX_WORKER_IPC_LINE_BYTES) {
+          lineBuf = "";
+        }
+      });
+
+      child.on("error", (error: Error) => {
+        if (this.child === child) this.child = null;
+        this.running = false;
+        this.rejectAllPending(error);
+        finish({
+          available: false,
+          adapterPath: null,
+          adapterPresentInSysfs,
+          dbusReachable: false,
+          advertised: false,
+          code: "spawn-failed",
+          reason: `Failed to spawn persistent D-Bus GATT worker (${error.message}).`,
+          objects: {},
+        });
+      });
+
+      child.on("exit", (code, signal) => {
+        if (this.child === child) this.child = null;
+        this.running = false;
+        this.rejectAllPending(
+          new Error(`Persistent D-Bus GATT worker exited (code=${String(code)}, signal=${String(signal)}).`),
+        );
+        if (!settled) {
+          const detail = stderrTail.trim().split("\n")[0] ?? `exit code ${String(code)}`;
+          finish({
+            available: false,
+            adapterPath: null,
+            adapterPresentInSysfs,
+            dbusReachable: false,
+            advertised: false,
+            code: "dbus-connect-failed",
+            reason: `Persistent D-Bus GATT worker exited before ready (${detail}).`,
+            objects: {},
+          });
+        }
+        if (!this.stopping) {
+          this.options.onExit?.({ code, signal });
+        }
+      });
+    });
+  }
+
+  async stop(): Promise<void> {
+    this.stopping = true;
+    this.running = false;
+    this.rejectAllPending(new Error("Persistent D-Bus GATT client stopped."));
+    const child = this.child;
+    this.child = null;
+    if (!child) return;
+
+    if (child.exitCode !== null) {
+      return;
+    }
+
+    await new Promise<void>((resolveStop) => {
+      let done = false;
+      let killTimer: NodeJS.Timeout | null = null;
+      let finalTimer: NodeJS.Timeout | null = null;
+      const finish = (): void => {
+        if (done) return;
+        done = true;
+        if (killTimer !== null) {
+          clearTimeout(killTimer);
+          killTimer = null;
+        }
+        if (finalTimer !== null) {
+          clearTimeout(finalTimer);
+          finalTimer = null;
+        }
+        resolveStop();
+      };
+
+      child.once("exit", finish);
+      try {
+        if (child.stdin && !child.stdin.destroyed && child.stdin.writable) {
+          child.stdin.write(`${JSON.stringify({ id: 0, cmd: "shutdown" })}\n`);
+          child.stdin.end();
+        }
+      } catch {
+        // Ignore broken pipe during teardown.
+      }
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        finish();
+        return;
+      }
+
+      killTimer = setTimeout(() => {
+        if (child.exitCode === null) {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Process already gone.
+          }
+        }
+        // Final bounded fallback in case kernel exit notification lags.
+        finalTimer = setTimeout(finish, 250);
+        finalTimer.unref?.();
+      }, this.stopTimeoutMs);
+      killTimer.unref?.();
+    });
+  }
+
+  async startNotify(charPath: string): Promise<void> {
+    this.assertValidObjectPath(charPath);
+    this.counters.startNotifyCalls += 1;
+    await this.sendRpc({ cmd: "start_notify", path: charPath });
+  }
+
+  async stopNotify(charPath: string): Promise<void> {
+    this.assertValidObjectPath(charPath);
+    this.counters.stopNotifyCalls += 1;
+    await this.sendRpc({ cmd: "stop_notify", path: charPath });
+  }
+
+  async writeValue(
+    charPath: string,
+    data: Buffer,
+    options: Record<string, string | number | boolean> = {},
+  ): Promise<void> {
+    this.assertValidObjectPath(charPath);
+    this.counters.writeCalls += 1;
+    await this.sendRpc({
+      cmd: "write_value",
+      path: charPath,
+      valueBase64: data.toString("base64"),
+      options,
+    });
+  }
+
+  async getManagedObjects(): Promise<ManagedObjectsTree> {
+    const res = await this.sendRpc({ cmd: "get_managed_objects" });
+    if (typeof res === "object" && res !== null && !Array.isArray(res)) {
+      return res as ManagedObjectsTree;
+    }
+    return {};
+  }
+
+  private assertValidObjectPath(path: string): void {
+    if (!DBUS_OBJECT_PATH_RE.test(path)) {
+      throw new Error(`Invalid BlueZ D-Bus object path "${path}".`);
+    }
+  }
+
+  private rejectAllPending(error: Error): void {
+    for (const [id, pending] of this.pendingRpcs) {
+      this.pendingRpcs.delete(id);
+      clearTimeout(pending.timer);
+      pending.reject(error);
+    }
+  }
+
+  private sendRpc(payload: Record<string, unknown>): Promise<unknown> {
+    const child = this.child;
+    if (!this.running || !child || child.exitCode !== null || !child.stdin || child.stdin.destroyed) {
+      return Promise.reject(new Error("Persistent D-Bus GATT client is not running."));
+    }
+    const id = this.nextRpcId;
+    this.nextRpcId += 1;
+    return new Promise<unknown>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingRpcs.delete(id);
+        reject(new Error(`Persistent D-Bus GATT RPC "${String(payload["cmd"])}" timed out.`));
+      }, this.requestTimeoutMs);
+      timer.unref?.();
+
+      this.pendingRpcs.set(id, { resolve, reject, timer });
+      try {
+        child.stdin?.write(`${JSON.stringify({ ...payload, id })}\n`);
+      } catch (error) {
+        this.pendingRpcs.delete(id);
+        clearTimeout(timer);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
+  }
+}
+
+export type BluezAncsRuntimeState = "stopped" | "active" | "paused" | "unavailable";
+
+export type BluezAncsPauseReason = "hands-off" | "locked" | "hands-off-and-locked" | null;
+
+export interface BluezAncsStateEvent {
+  state: BluezAncsRuntimeState;
+  running: boolean;
+  paused: boolean;
+  handsOff: boolean;
+  locked: boolean;
+  pauseReason: BluezAncsPauseReason;
+  activeSessions: number;
+  attachedDevices: string[];
+  reason?: string;
+  at: number;
+}
+
 export interface BluezAncsManagerOptions {
   senses: CompanionSenses;
   adapterName?: string;
   localName?: string;
+  /** Optional `busctl` runner used only by `probe()` when explicitly injected. */
   runner?: BluezCommandRunner;
+  /** D-Bus bus kind: `"system"` (default) or `"session"` (private `dbus-daemon` E2E). */
+  bus?: DbusBusKind;
+  /** Optional explicit D-Bus address (e.g. `DBUS_SESSION_BUS_ADDRESS` of a private test bus). */
+  busAddress?: string;
+  /** Target D-Bus service name (default `"org.bluez"`). */
+  serviceName?: string;
+  /** Register BlueZ `LEAdvertisement1` soliciting ANCS UUID (default `true`). */
+  advertise?: boolean;
+  /** Python3 executable for the persistent D-Bus GATT worker (default `"python3"`). */
+  pythonBinary?: string;
+  /** Optional spawn override passed to `PersistentDbusGattClient`. */
+  spawnProcess?: typeof spawn;
+  /** Initial fail-closed `handsOff` state (default `false`). */
+  handsOff?: boolean;
+  /** Initial fail-closed vault/session `locked` state (default `false`). */
+  locked?: boolean;
+  /** Request timeout for ANCS Data Source & D-Bus RPCs (default `5000 ms`). */
+  requestTimeoutMs?: number;
   onError?: (error: Error) => void;
   onNotificationIngested?: AncsSessionOptions["onNotificationIngested"];
+  onStateChange?: (event: BluezAncsStateEvent) => void;
+  onDeviceAttached?: (device: BluezAncsCharacteristics) => void;
+  onDeviceDetached?: (devicePath: string) => void;
 }
 
 /**
- * Linux BlueZ D-Bus ANCS peripheral advertiser & GATT client manager.
+ * Linux BlueZ D-Bus ANCS peripheral advertiser & persistent GATT client manager.
  *
- * Advertises ANCS solicitation UUID (`7905F431-B5CE-4E99-A40F-4B1E122D00D0`) via
- * `org.bluez.LEAdvertisingManager1`, subscribes to Notification Source & Data Source
- * characteristics via `org.bluez.GattCharacteristic1.StartNotify` + `busctl monitor`,
- * and routes every iOS notification through `CompanionSenses`.
+ * Uses a single long-lived `PersistentDbusGattClient` (`python3` + `dbus` + `GLib`) to:
+ * - Advertise ANCS solicitation UUID (`7905F431-B5CE-4E99-A40F-4B1E122D00D0`),
+ * - Dynamically hot-attach/detach paired iOS devices via `ObjectManager.InterfacesAdded` /
+ *   `InterfacesRemoved` (including iPhones connecting after daemon startup),
+ * - Execute all GATT `StartNotify`, `StopNotify`, and `WriteValue` calls directly over the
+ *   persistent D-Bus proxy (ZERO per-write `busctl` subprocesses),
+ * - Enforce an immediate (< 50 ms) fail-closed `handsOff` & `locked` gate that suppresses all
+ *   incoming notifications, rejects all Control Point writes/actions, and zeros buffered RAM,
+ * - Route every iOS notification through `CompanionSenses` with zero disk persistence.
  */
 export class BluezAncsManager {
   private readonly options: BluezAncsManagerOptions;
@@ -859,18 +1784,32 @@ export class BluezAncsManager {
   private readonly localName: string;
   private readonly runner: BluezCommandRunner;
   private readonly sessions = new Map<string, AncsClientSession>();
-  private monitorProcess: ChildProcess | null = null;
-  private advertiserProcess: ChildProcess | null = null;
+  private readonly bluezDevices = new Map<
+    string,
+    { deviceId: string; chars: BluezAncsCharacteristics }
+  >();
+  private readonly attachingDevices = new Set<string>();
+  private readonly managedObjects = new Map<string, Record<string, Record<string, unknown>>>();
+  private readonly notifListeners = new Map<string, (buf: Buffer) => void>();
+  private readonly dataListeners = new Map<string, (buf: Buffer) => void>();
+  private persistentClient: PersistentDbusGattClient | null = null;
   private running = false;
+  private handsOff = false;
+  private locked = false;
   private lastProbe: BluezAvailability | null = null;
+  private busctlSpawnCount = 0;
 
   constructor(options: BluezAncsManagerOptions) {
     this.options = options;
     this.adapterName = /^[a-z0-9]{2,12}$/i.test(options.adapterName ?? "hci0")
       ? (options.adapterName ?? "hci0")
       : "hci0";
-    this.localName = (options.localName ?? "Astra Navi").replace(/[^A-Za-z0-9 _-]/g, "").slice(0, 24) || "Astra Navi";
+    this.localName =
+      (options.localName ?? "Astra Navi").replace(/[^A-Za-z0-9 _-]/g, "").slice(0, 24) ||
+      "Astra Navi";
     this.runner = options.runner ?? defaultBluezRunner;
+    this.handsOff = options.handsOff === true;
+    this.locked = options.locked === true;
   }
 
   /** Specification of the LEAdvertisement1 payload soliciting ANCS from paired iOS devices. */
@@ -894,60 +1833,219 @@ export class BluezAncsManager {
     return this.running;
   }
 
+  get isHandsOff(): boolean {
+    return this.handsOff;
+  }
+
+  get isLocked(): boolean {
+    return this.locked;
+  }
+
+  get isPaused(): boolean {
+    return this.handsOff || this.locked;
+  }
+
+  pauseReason(): BluezAncsPauseReason {
+    if (this.handsOff && this.locked) return "hands-off-and-locked";
+    if (this.handsOff) return "hands-off";
+    if (this.locked) return "locked";
+    return null;
+  }
+
+  /**
+   * Immediate fail-closed `handsOff` gate (< 50 ms).
+   * When `true`, immediately suppresses all incoming ANCS notifications, refuses all GATT Control
+   * Point writes & actions, drops/zeros buffered pending notification attributes in RAM, and emits
+   * a clean paused state event.
+   */
+  setHandsOff(off: boolean): void {
+    const next = Boolean(off);
+    if (this.handsOff === next) return;
+    this.handsOff = next;
+    this.applyPauseGateChange();
+  }
+
+  /**
+   * Immediate fail-closed vault/session lock gate (< 50 ms).
+   * When `true`, immediately suppresses all incoming ANCS notifications, refuses all GATT Control
+   * Point writes & actions, drops/zeros buffered pending notification attributes in RAM, and emits
+   * a clean paused state event.
+   */
+  setLocked(locked: boolean): void {
+    const next = Boolean(locked);
+    if (this.locked === next) return;
+    this.locked = next;
+    this.applyPauseGateChange();
+  }
+
   status(): {
     running: boolean;
+    state: BluezAncsRuntimeState;
+    paused: boolean;
+    handsOff: boolean;
+    locked: boolean;
+    pauseReason: BluezAncsPauseReason;
     activeSessions: number;
+    attachedDevices: string[];
     availability: BluezAvailability | null;
     solicitationUuid: string;
+    transportMode: "persistent-dbus" | "idle";
+    busctlSpawnCount: number;
+    workerPid: number | null;
+    workerStats: PersistentDbusClientStats | null;
   } {
+    const state: BluezAncsRuntimeState = this.isPaused
+      ? "paused"
+      : this.running
+        ? "active"
+        : this.lastProbe && !this.lastProbe.available
+          ? "unavailable"
+          : "stopped";
     return {
       running: this.running,
+      state,
+      paused: this.isPaused,
+      handsOff: this.handsOff,
+      locked: this.locked,
+      pauseReason: this.pauseReason(),
       activeSessions: this.sessions.size,
+      attachedDevices: [...this.bluezDevices.keys()],
       availability: this.lastProbe,
       solicitationUuid: ANCS_SERVICE_UUID_UPPER,
+      transportMode: this.persistentClient?.isRunning ? "persistent-dbus" : "idle",
+      busctlSpawnCount: this.busctlSpawnCount,
+      workerPid: this.persistentClient?.pid ?? null,
+      workerStats: this.persistentClient ? this.persistentClient.stats : null,
     };
   }
 
   async probe(): Promise<BluezAvailability> {
-    this.lastProbe = await probeBluezAvailability({
+    if (this.persistentClient?.isRunning && this.lastProbe) {
+      return this.lastProbe;
+    }
+    if (this.options.runner) {
+      this.busctlSpawnCount += 1;
+      this.lastProbe = await probeBluezAvailability({
+        adapterName: this.adapterName,
+        runner: this.runner,
+      });
+      return this.lastProbe;
+    }
+    const tempClient = new PersistentDbusGattClient({
+      ...(this.options.bus ? { bus: this.options.bus } : {}),
+      ...(this.options.busAddress ? { busAddress: this.options.busAddress } : {}),
+      ...(this.options.serviceName ? { serviceName: this.options.serviceName } : {}),
       adapterName: this.adapterName,
-      runner: this.runner,
+      localName: this.localName,
+      advertise: false,
+      ...(this.options.pythonBinary ? { pythonBinary: this.options.pythonBinary } : {}),
+      ...(this.options.spawnProcess ? { spawnProcess: this.options.spawnProcess } : {}),
+      ...(this.options.requestTimeoutMs ? { requestTimeoutMs: this.options.requestTimeoutMs } : {}),
     });
+    const res = await tempClient.start();
+    await tempClient.stop();
+    this.lastProbe = {
+      available: res.available,
+      adapterPath: res.adapterPath,
+      adapterPresentInSysfs: res.adapterPresentInSysfs,
+      dbusReachable: res.dbusReachable,
+      reason: res.reason,
+    };
     return this.lastProbe;
   }
 
   /**
-   * Starts BlueZ ANCS discovery & monitoring when BlueZ is reachable on the system D-Bus.
-   * Returns availability details cleanly without crashing when BlueZ/hardware is absent.
+   * Starts the persistent D-Bus GATT ANCS worker, hot-attaching already-connected iOS devices
+   * AND listening live for `InterfacesAdded` / `InterfacesRemoved` / `PropertiesChanged`.
+   * Gracefully degrades without throwing when `dbus-python`/`gi` or BlueZ `hci0` is absent.
    */
   async start(): Promise<BluezAvailability> {
-    const avail = await this.probe();
-    if (!avail.available) return avail;
-    if (this.running) return avail;
-    this.running = true;
+    if (this.running && this.lastProbe) {
+      return this.lastProbe;
+    }
 
-    await this.attachConnectedIosDevices().catch((error) => {
+    const client = new PersistentDbusGattClient({
+      ...(this.options.bus ? { bus: this.options.bus } : {}),
+      ...(this.options.busAddress ? { busAddress: this.options.busAddress } : {}),
+      ...(this.options.serviceName ? { serviceName: this.options.serviceName } : {}),
+      adapterName: this.adapterName,
+      localName: this.localName,
+      advertise: this.options.advertise !== false,
+      ...(this.options.pythonBinary ? { pythonBinary: this.options.pythonBinary } : {}),
+      ...(this.options.spawnProcess ? { spawnProcess: this.options.spawnProcess } : {}),
+      ...(this.options.requestTimeoutMs ? { requestTimeoutMs: this.options.requestTimeoutMs } : {}),
+      onInterfacesAdded: (path, interfaces) => {
+        this.handleInterfacesAdded(path, interfaces);
+      },
+      onInterfacesRemoved: (path, interfaces) => {
+        this.handleInterfacesRemoved(path, interfaces);
+      },
+      onCharacteristicValue: (path, value) => {
+        this.handleCharacteristicValue(path, value);
+      },
+      onError: (error) => {
+        this.options.onError?.(error);
+      },
+      onExit: () => {
+        if (this.persistentClient === client && this.running) {
+          this.running = false;
+          this.emitStateChange("unavailable", "Persistent D-Bus GATT worker exited unexpectedly.");
+        }
+      },
+    });
+
+    const started = await client.start();
+    this.lastProbe = {
+      available: started.available,
+      adapterPath: started.adapterPath,
+      adapterPresentInSysfs: started.adapterPresentInSysfs,
+      dbusReachable: started.dbusReachable,
+      reason: started.reason,
+    };
+
+    if (!started.available) {
+      this.running = false;
+      this.persistentClient = null;
+      this.emitStateChange("unavailable", started.reason);
+      return this.lastProbe;
+    }
+
+    this.persistentClient = client;
+    this.running = true;
+    this.managedObjects.clear();
+    for (const [path, ifaces] of Object.entries(started.objects)) {
+      this.managedObjects.set(path, { ...ifaces });
+    }
+
+    await this.reconcileBluezDevices().catch((error) => {
       this.options.onError?.(error instanceof Error ? error : new Error(String(error)));
     });
-    this.startDbusMonitor();
-    this.startBluezSolicitationAdvertiser();
-    return avail;
+
+    this.emitStateChange(this.isPaused ? "paused" : "active", started.reason);
+    return this.lastProbe;
   }
 
   async stop(): Promise<void> {
     this.running = false;
-    if (this.monitorProcess) {
-      this.monitorProcess.kill("SIGTERM");
-      this.monitorProcess = null;
-    }
-    if (this.advertiserProcess) {
-      this.advertiserProcess.kill("SIGTERM");
-      this.advertiserProcess = null;
-    }
-    for (const session of this.sessions.values()) {
+    const activeSessions = [...this.sessions.values()];
+    this.sessions.clear();
+    this.bluezDevices.clear();
+    this.attachingDevices.clear();
+    this.managedObjects.clear();
+    this.notifListeners.clear();
+    this.dataListeners.clear();
+
+    for (const session of activeSessions) {
       await session.stop().catch(() => undefined);
     }
-    this.sessions.clear();
+
+    const client = this.persistentClient;
+    this.persistentClient = null;
+    if (client) {
+      await client.stop().catch(() => undefined);
+    }
+
+    this.emitStateChange("stopped");
   }
 
   /** Attaches a custom `AncsGattTransport` (e.g. local virtual GATT harness or bridged BLE). */
@@ -957,6 +2055,9 @@ export class BluezAncsManager {
     const session = new AncsClientSession({
       senses: this.options.senses,
       transport,
+      paused: this.isPaused,
+      pauseReason: this.pauseReason(),
+      ...(this.options.requestTimeoutMs ? { requestTimeoutMs: this.options.requestTimeoutMs } : {}),
       onNotificationIngested: this.options.onNotificationIngested,
       onError: this.options.onError,
     });
@@ -965,185 +2066,272 @@ export class BluezAncsManager {
     return session;
   }
 
-  private readonly notifListeners = new Map<string, (buf: Buffer) => void>();
-  private readonly dataListeners = new Map<string, (buf: Buffer) => void>();
+  /** Dispatches a Positive or Negative ANCS action to an attached device, failing closed if paused. */
+  async performAction(
+    deviceId: string,
+    notificationUid: number,
+    action: "positive" | "negative",
+  ): Promise<void> {
+    if (this.isPaused) {
+      throw new Error(
+        `Refused ANCS Control Point action: paused (${this.pauseReason() ?? "paused"}).`,
+      );
+    }
+    const session = this.sessions.get(deviceId);
+    if (!session) {
+      throw new Error(`No attached ANCS session for device "${deviceId}".`);
+    }
+    await session.performAction(notificationUid, action);
+  }
 
-  private async attachConnectedIosDevices(): Promise<void> {
-    const { stdout } = await this.runner(
-      "busctl",
-      [
-        "--system",
-        "--json=short",
-        "call",
-        "org.bluez",
-        "/",
-        "org.freedesktop.DBus.ObjectManager",
-        "GetManagedObjects",
-      ],
-      5000,
-    );
-    const parsed = JSON.parse(stdout) as { data?: unknown[] };
-    const objects = parsed.data?.[0];
-    if (typeof objects !== "object" || objects === null) return;
-    const found = findBluezAncsCharacteristics(
-      objects as Record<string, Record<string, Record<string, unknown>>>,
-    );
+  /** Writes raw bytes to an attached device's ANCS Control Point, failing closed if paused. */
+  async writeControlPoint(deviceId: string, data: Buffer): Promise<void> {
+    if (this.isPaused) {
+      throw new Error(
+        `Refused ANCS Control Point write: paused (${this.pauseReason() ?? "paused"}).`,
+      );
+    }
+    const session = this.sessions.get(deviceId);
+    if (!session) {
+      throw new Error(`No attached ANCS session for device "${deviceId}".`);
+    }
+    await session.writeControlPoint(data);
+  }
 
-    for (const entry of found) {
-      if (this.sessions.has(entry.devicePath)) continue;
-      // Enable notifications on Notification Source and Data Source characteristics.
-      await this.runner("busctl", [
-        "--system",
-        "call",
-        "org.bluez",
-        entry.notificationSourcePath,
-        "org.bluez.GattCharacteristic1",
-        "StartNotify",
-      ]);
-      await this.runner("busctl", [
-        "--system",
-        "call",
-        "org.bluez",
-        entry.dataSourcePath,
-        "org.bluez.GattCharacteristic1",
-        "StartNotify",
-      ]);
+  /** Returns an attached session by `deviceId` (or BlueZ `devicePath`). */
+  getSession(deviceIdOrPath: string): AncsClientSession | undefined {
+    const direct = this.sessions.get(deviceIdOrPath);
+    if (direct) return direct;
+    const bluez = this.bluezDevices.get(deviceIdOrPath);
+    return bluez ? this.sessions.get(bluez.deviceId) : undefined;
+  }
 
-      const transport: AncsGattTransport = {
-        deviceId: entry.devicePath.replace(/[^A-Za-z0-9_-]/g, "_"),
-        deviceName: entry.deviceName,
-        writeControlPoint: async (data: Buffer) => {
-          const byteArgs = [...data].map((b) => String(b));
-          await this.runner("busctl", [
-            "--system",
-            "call",
-            "org.bluez",
-            entry.controlPointPath,
-            "org.bluez.GattCharacteristic1",
-            "WriteValue",
-            "aya{sv}",
-            String(byteArgs.length),
-            ...byteArgs,
-            "0",
-          ]);
-        },
-        onNotificationSource: (listener) => {
-          this.notifListeners.set(entry.notificationSourcePath, listener);
-          return () => this.notifListeners.delete(entry.notificationSourcePath);
-        },
-        onDataSource: (listener) => {
-          this.dataListeners.set(entry.dataSourcePath, listener);
-          return () => this.dataListeners.delete(entry.dataSourcePath);
-        },
-        close: async () => {
-          this.notifListeners.delete(entry.notificationSourcePath);
-          this.dataListeners.delete(entry.dataSourcePath);
-          await this.runner("busctl", [
-            "--system",
-            "call",
-            "org.bluez",
-            entry.notificationSourcePath,
-            "org.bluez.GattCharacteristic1",
-            "StopNotify",
-          ]).catch(() => undefined);
-          await this.runner("busctl", [
-            "--system",
-            "call",
-            "org.bluez",
-            entry.dataSourcePath,
-            "org.bluez.GattCharacteristic1",
-            "StopNotify",
-          ]).catch(() => undefined);
-        },
-      };
-      this.attachTransport(transport);
+  private applyPauseGateChange(): void {
+    const paused = this.isPaused;
+    const reason = this.pauseReason();
+    for (const session of this.sessions.values()) {
+      session.setPaused(paused, reason);
+    }
+    if (paused) {
+      this.emitStateChange("paused", reason ?? undefined);
+    } else {
+      if (this.running) {
+        void this.reconcileBluezDevices().catch((error) => {
+          this.options.onError?.(error instanceof Error ? error : new Error(String(error)));
+        });
+        this.emitStateChange("active");
+      } else {
+        this.emitStateChange("stopped");
+      }
     }
   }
 
-  private startDbusMonitor(): void {
-    if (this.monitorProcess) return;
-    const child = spawn(
-      "busctl",
-      [
-        "--system",
-        "monitor",
-        "--json=short",
-        "--match",
-        "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'",
-      ],
-      { stdio: ["ignore", "pipe", "ignore"] },
-    );
-    this.monitorProcess = child;
-    let pending = "";
-    child.stdout.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => {
-      pending += chunk;
-      let cut: number;
-      while ((cut = pending.indexOf("\n")) !== -1) {
-        const line = pending.slice(0, cut).trim();
-        pending = pending.slice(cut + 1);
-        const sig = parseBluezCharacteristicSignal(line);
-        if (!sig) continue;
-        this.notifListeners.get(sig.path)?.(sig.value);
-        this.dataListeners.get(sig.path)?.(sig.value);
+  private emitStateChange(state: BluezAncsRuntimeState, reason?: string): void {
+    this.options.onStateChange?.({
+      state,
+      running: this.running,
+      paused: this.isPaused,
+      handsOff: this.handsOff,
+      locked: this.locked,
+      pauseReason: this.pauseReason(),
+      activeSessions: this.sessions.size,
+      attachedDevices: [...this.bluezDevices.keys()],
+      ...(reason ? { reason } : {}),
+      at: Date.now(),
+    });
+  }
+
+  private handleCharacteristicValue(path: string, value: Buffer): void {
+    if (this.isPaused || !this.running) {
+      value.fill(0);
+      return;
+    }
+    this.notifListeners.get(path)?.(value);
+    this.dataListeners.get(path)?.(value);
+  }
+
+  private handleInterfacesAdded(
+    path: string,
+    interfaces: Record<string, Record<string, unknown>>,
+  ): void {
+    const existing = this.managedObjects.get(path) ?? {};
+    this.managedObjects.set(path, { ...existing, ...interfaces });
+    if (this.running) {
+      void this.reconcileBluezDevices().catch((error) => {
+        this.options.onError?.(error instanceof Error ? error : new Error(String(error)));
+      });
+    }
+  }
+
+  private handleInterfacesRemoved(path: string, interfaces: string[]): void {
+    const existing = this.managedObjects.get(path);
+    if (existing) {
+      const removed = new Set(interfaces);
+      const remainingEntries = Object.entries(existing).filter(([key]) => !removed.has(key));
+      if (remainingEntries.length === 0) {
+        this.managedObjects.delete(path);
+      } else {
+        this.managedObjects.set(path, Object.fromEntries(remainingEntries));
       }
-      if (pending.length > 131_072) pending = "";
-    });
-    child.on("error", () => {
-      if (this.monitorProcess === child) this.monitorProcess = null;
-    });
-    child.on("exit", () => {
-      if (this.monitorProcess === child) this.monitorProcess = null;
-    });
+    }
+    // If a parent device or service path lost its Device1/GattService1 interface, prune child objects too.
+    if (
+      interfaces.includes("org.bluez.Device1") ||
+      interfaces.includes("org.bluez.GattService1")
+    ) {
+      const prefix = `${path}/`;
+      for (const key of [...this.managedObjects.keys()]) {
+        if (key.startsWith(prefix)) {
+          this.managedObjects.delete(key);
+        }
+      }
+    }
+    if (this.running) {
+      void this.reconcileBluezDevices().catch((error) => {
+        this.options.onError?.(error instanceof Error ? error : new Error(String(error)));
+      });
+    }
   }
 
-  /**
-   * Registers an `org.bluez.LEAdvertisement1` soliciting ANCS UUID via python3/dbus-python
-   * or PyGObject if installed on Linux (fixed inline script, zero shell interpolation).
-   */
-  private startBluezSolicitationAdvertiser(): void {
-    if (this.advertiserProcess) return;
-    const spec = this.advertisementSpec();
-    const pyScript = [
-      "import sys",
-      "adapter_path, local_name, solicit_uuid = sys.argv[1], sys.argv[2], sys.argv[3]",
-      "try:",
-      "    import dbus, dbus.service, dbus.mainloop.glib",
-      "    from gi.repository import GLib",
-      "except Exception:",
-      "    sys.exit(0)",
-      "dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)",
-      "bus = dbus.SystemBus()",
-      "AD_PATH = '/app/astranavi/ancs_ad0'",
-      "class AncsAd(dbus.service.Object):",
-      "    def __init__(self, bus, path):",
-      "        super().__init__(bus, path)",
-      "    @dbus.service.method('org.freedesktop.DBus.Properties', in_signature='s', out_signature='a{sv}')",
-      "    def GetAll(self, iface):",
-      "        if iface != 'org.bluez.LEAdvertisement1': return {}",
-      "        return {",
-      "            'Type': 'peripheral',",
-      "            'LocalName': local_name,",
-      "            'SolicitUUIDs': dbus.Array([solicit_uuid], signature='s'),",
-      "            'Discoverable': dbus.Boolean(True),",
-      "        }",
-      "    @dbus.service.method('org.bluez.LEAdvertisement1')",
-      "    def Release(self): pass",
-      "ad = AncsAd(bus, AD_PATH)",
-      "mgr = dbus.Interface(bus.get_object('org.bluez', adapter_path), 'org.bluez.LEAdvertisingManager1')",
-      "mgr.RegisterAdvertisement(AD_PATH, {}, reply_handler=lambda: None, error_handler=lambda e: sys.exit(1))",
-      "GLib.MainLoop().run()",
-    ].join("\n");
+  private async reconcileBluezDevices(): Promise<void> {
+    const client = this.persistentClient;
+    if (!this.running || !client?.isRunning) return;
 
-    const child = spawn("python3", ["-c", pyScript, spec.adapterPath, spec.localName, ANCS_SERVICE_UUID_UPPER], {
-      stdio: ["ignore", "ignore", "ignore"],
-    });
-    this.advertiserProcess = child;
-    child.on("error", () => {
-      if (this.advertiserProcess === child) this.advertiserProcess = null;
-    });
-    child.on("exit", () => {
-      if (this.advertiserProcess === child) this.advertiserProcess = null;
-    });
+    const snapshot: ManagedObjectsTree = {};
+    for (const [path, ifaces] of this.managedObjects) {
+      snapshot[path] = ifaces;
+    }
+    const discovered = findBluezAncsCharacteristics(snapshot);
+    const discoveredByDevice = new Map<string, BluezAncsCharacteristics>();
+    for (const entry of discovered) {
+      discoveredByDevice.set(entry.devicePath, entry);
+    }
+
+    // 1. Detach any previously attached BlueZ device whose ANCS characteristics were removed.
+    for (const [devicePath, attached] of [...this.bluezDevices.entries()]) {
+      if (!discoveredByDevice.has(devicePath)) {
+        this.bluezDevices.delete(devicePath);
+        const session = this.sessions.get(attached.deviceId);
+        this.sessions.delete(attached.deviceId);
+        if (session) {
+          await session.stop().catch(() => undefined);
+        }
+        this.options.onDeviceDetached?.(devicePath);
+      }
+    }
+
+    // 2. While paused (handsOff/locked), do not call StartNotify or attach new live streams.
+    if (this.isPaused) return;
+
+    // 3. Hot-attach newly discovered ANCS devices via persistent D-Bus proxies (0 busctl spawns).
+    for (const [devicePath, entry] of discoveredByDevice) {
+      if (this.bluezDevices.has(devicePath) || this.attachingDevices.has(devicePath)) continue;
+      this.attachingDevices.add(devicePath);
+      let startedNotif = false;
+      let startedData = false;
+      try {
+        await client.startNotify(entry.notificationSourcePath);
+        startedNotif = true;
+        if (!this.running || this.persistentClient !== client || this.isPaused) {
+          await client.stopNotify(entry.notificationSourcePath).catch(() => undefined);
+          continue;
+        }
+        await client.startNotify(entry.dataSourcePath);
+        startedData = true;
+        // Re-verify running, unpaused, and that device + all ANCS chars are still present in managedObjects.
+        const currentSnapshot: ManagedObjectsTree = {};
+        for (const [p, ifaces] of this.managedObjects) {
+          currentSnapshot[p] = ifaces;
+        }
+        const stillPresent =
+          this.managedObjects.has(devicePath) &&
+          findBluezAncsCharacteristics(currentSnapshot).some((d) => d.devicePath === devicePath);
+        if (!this.running || this.persistentClient !== client || this.isPaused || !stillPresent) {
+          await client.stopNotify(entry.notificationSourcePath).catch(() => undefined);
+          await client.stopNotify(entry.dataSourcePath).catch(() => undefined);
+          continue;
+        }
+        const deviceId = entry.devicePath.replace(/[^A-Za-z0-9_-]/g, "_");
+        const transport: AncsGattTransport = {
+          deviceId,
+          deviceName: entry.deviceName,
+          writeControlPoint: async (data: Buffer) => {
+            if (this.isPaused) {
+              throw new Error(
+                `Refused ANCS Control Point write: paused (${this.pauseReason() ?? "paused"}).`,
+              );
+            }
+            if (!this.running || this.persistentClient !== client || !client.isRunning) {
+              throw new Error("Refused ANCS Control Point write: persistent D-Bus client stopped.");
+            }
+            await client.writeValue(entry.controlPointPath, data);
+          },
+          onNotificationSource: (listener) => {
+            this.notifListeners.set(entry.notificationSourcePath, listener);
+            return () => this.notifListeners.delete(entry.notificationSourcePath);
+          },
+          onDataSource: (listener) => {
+            this.dataListeners.set(entry.dataSourcePath, listener);
+            return () => this.dataListeners.delete(entry.dataSourcePath);
+          },
+          close: async () => {
+            this.notifListeners.delete(entry.notificationSourcePath);
+            this.dataListeners.delete(entry.dataSourcePath);
+            if (client.isRunning) {
+              await client.stopNotify(entry.notificationSourcePath).catch(() => undefined);
+              await client.stopNotify(entry.dataSourcePath).catch(() => undefined);
+            }
+          },
+        };
+        this.bluezDevices.set(devicePath, { deviceId, chars: entry });
+        this.attachTransport(transport);
+        this.options.onDeviceAttached?.(entry);
+      } catch (error) {
+        if (startedNotif) {
+          await client.stopNotify(entry.notificationSourcePath).catch(() => undefined);
+        }
+        if (startedData) {
+          await client.stopNotify(entry.dataSourcePath).catch(() => undefined);
+        }
+        this.options.onError?.(error instanceof Error ? error : new Error(String(error)));
+      } finally {
+        this.attachingDevices.delete(devicePath);
+      }
+    }
   }
+}
+
+export type AncsSubsystemOptions = BluezAncsManagerOptions;
+
+export interface AncsSubsystem {
+  readonly manager: BluezAncsManager;
+  start(): Promise<BluezAvailability>;
+  stop(): Promise<void>;
+  setHandsOff(off: boolean): void;
+  setLocked(locked: boolean): void;
+  performAction(
+    deviceId: string,
+    notificationUid: number,
+    action: "positive" | "negative",
+  ): Promise<void>;
+  attachTransport(transport: AncsGattTransport): AncsClientSession;
+  status(): ReturnType<BluezAncsManager["status"]>;
+}
+
+/**
+ * Clean 3-line wiring factory for integrating live persistent D-Bus ANCS into `src/daemon/runtime.ts`.
+ */
+export function createAncsSubsystem(options: AncsSubsystemOptions): AncsSubsystem {
+  const manager = new BluezAncsManager(options);
+  return {
+    manager,
+    start: () => manager.start(),
+    stop: () => manager.stop(),
+    setHandsOff: (off: boolean) => manager.setHandsOff(off),
+    setLocked: (locked: boolean) => manager.setLocked(locked),
+    performAction: (deviceId, notificationUid, action) =>
+      manager.performAction(deviceId, notificationUid, action),
+    attachTransport: (transport) => manager.attachTransport(transport),
+    status: () => manager.status(),
+  };
 }

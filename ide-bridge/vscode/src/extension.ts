@@ -4,6 +4,14 @@ import { isAbsolute, join, resolve } from "node:path";
 import * as vscode from "vscode";
 import { AstraBridgeWsClient, type BridgeConnectionState } from "./bridgeClient.ts";
 import {
+  isVscodeRemoteUri,
+  mapLocalPathToRemoteUri,
+  mapRemoteWorkspaceUri,
+  resolveVscodeUriToLocalPath,
+  sanitizeRemoteWorkspaceMap,
+  type RemoteWorkspaceMapping,
+} from "./remoteWorkspace.ts";
+import {
   executeWorkspaceTests,
   isInsideWorkspace,
   matchesCancelTestRunFilter,
@@ -116,7 +124,11 @@ function severityName(severity: number): "error" | "warning" | "info" | "hint" {
   }
 }
 
-function serializeDiagnostic(uri: vscode.Uri, diag: vscode.Diagnostic): SerializedDiagnostic {
+function serializeDiagnostic(
+  uri: vscode.Uri,
+  diag: vscode.Diagnostic,
+  resolvedLocalPath?: string,
+): SerializedDiagnostic {
   let code: string | number | undefined;
   if (typeof diag.code === "string" || typeof diag.code === "number") {
     code = diag.code;
@@ -124,7 +136,7 @@ function serializeDiagnostic(uri: vscode.Uri, diag: vscode.Diagnostic): Serializ
     code = diag.code.value;
   }
   return {
-    file: uri.fsPath,
+    file: resolvedLocalPath ?? uri.fsPath,
     uri: uri.toString(),
     line: diag.range.start.line + 1,
     column: diag.range.start.character + 1,
@@ -137,8 +149,21 @@ function serializeDiagnostic(uri: vscode.Uri, diag: vscode.Diagnostic): Serializ
   };
 }
 
+function getRemoteWorkspaceMap(): RemoteWorkspaceMapping[] {
+  const raw = vscode.workspace
+    .getConfiguration("astraIdeBridge")
+    .get<unknown>("remoteWorkspaceMap", []);
+  return sanitizeRemoteWorkspaceMap(raw);
+}
+
 function getWorkspacePaths(): string[] {
-  return (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath);
+  const remoteMap = getRemoteWorkspaceMap();
+  const out: string[] = [];
+  for (const folder of vscode.workspace.workspaceFolders ?? []) {
+    const resolved = resolveVscodeUriToLocalPath(folder.uri, remoteMap);
+    if (resolved) out.push(resolved);
+  }
+  return out;
 }
 
 function isDocumentSymbol(
@@ -251,12 +276,14 @@ export function activate(context: vscode.ExtensionContext): {
     severity?: string;
   }): SerializedDiagnostic[] => {
     const out: SerializedDiagnostic[] = [];
+    const remoteMap = getRemoteWorkspaceMap();
     for (const [uri, list] of vscode.languages.getDiagnostics()) {
-      if (uri.scheme !== "file") continue;
-      if (!isAllowedByOpenScope(uri.fsPath, filter?.workspace)) continue;
-      if (filter?.file && !isInsideWorkspace(uri.fsPath, filter.file)) continue;
+      const localPath = resolveVscodeUriToLocalPath(uri, remoteMap);
+      if (!localPath) continue;
+      if (!isAllowedByOpenScope(localPath, filter?.workspace)) continue;
+      if (filter?.file && !isInsideWorkspace(localPath, filter.file)) continue;
       for (const d of list) {
-        const serialized = serializeDiagnostic(uri, d);
+        const serialized = serializeDiagnostic(uri, d, localPath);
         if (filter?.severity && serialized.severity !== filter.severity) continue;
         out.push(serialized);
       }
@@ -265,6 +292,7 @@ export function activate(context: vscode.ExtensionContext): {
   };
 
   const resolveActiveEditor = (): { editor: vscode.TextEditor | undefined; active: boolean } => {
+    const remoteMap = getRemoteWorkspaceMap();
     if (vscode.window.activeTextEditor) {
       lastTrackedEditor = vscode.window.activeTextEditor;
       return { editor: vscode.window.activeTextEditor, active: true };
@@ -272,7 +300,9 @@ export function activate(context: vscode.ExtensionContext): {
     if (lastTrackedEditor && vscode.window.visibleTextEditors.includes(lastTrackedEditor)) {
       return { editor: lastTrackedEditor, active: false };
     }
-    const visible = vscode.window.visibleTextEditors.find((e) => e.document.uri.scheme === "file");
+    const visible = vscode.window.visibleTextEditors.find(
+      (e) => resolveVscodeUriToLocalPath(e.document.uri, remoteMap) !== undefined,
+    );
     if (visible) {
       lastTrackedEditor = visible;
       return { editor: visible, active: false };
@@ -286,10 +316,12 @@ export function activate(context: vscode.ExtensionContext): {
     includeDefinitions?: boolean;
   }): Promise<SerializedCursorContext | null> => {
     const { editor, active } = resolveActiveEditor();
-    if (!editor || editor.document.uri.scheme !== "file") return null;
+    if (!editor) return null;
 
     const doc = editor.document;
-    if (!isAllowedByOpenScope(doc.uri.fsPath, options?.workspace)) {
+    const remoteMap = getRemoteWorkspaceMap();
+    const docLocalPath = resolveVscodeUriToLocalPath(doc.uri, remoteMap);
+    if (!docLocalPath || !isAllowedByOpenScope(docLocalPath, options?.workspace)) {
       return null;
     }
 
@@ -391,12 +423,13 @@ export function activate(context: vscode.ExtensionContext): {
               const range = isLocationLink(d)
                 ? (d.targetSelectionRange ?? d.targetRange)
                 : d.range;
-              if (uri.scheme !== "file") return null;
-              if (!isAllowedByOpenScope(uri.fsPath, options?.workspace)) {
+              const defLocalPath = resolveVscodeUriToLocalPath(uri, remoteMap);
+              if (!defLocalPath) return null;
+              if (!isAllowedByOpenScope(defLocalPath, options?.workspace)) {
                 return null;
               }
               return {
-                file: uri.fsPath,
+                file: defLocalPath,
                 line: range.start.line + 1,
                 column: range.start.character + 1,
                 endLine: range.end.line + 1,
@@ -411,7 +444,7 @@ export function activate(context: vscode.ExtensionContext): {
     }
 
     return {
-      file: doc.uri.fsPath,
+      file: docLocalPath,
       uri: doc.uri.toString(),
       languageId: doc.languageId,
       line: pos.line + 1,
@@ -483,7 +516,16 @@ export function activate(context: vscode.ExtensionContext): {
           actionLabel: string,
         ): string => {
           const openWorkspaces = getWorkspacePaths();
-          const canonReq = resolveCanonicalSync(resolve(reqWorkspace));
+          const remoteMap = getRemoteWorkspaceMap();
+          const mappedWs = isVscodeRemoteUri(reqWorkspace)
+            ? mapRemoteWorkspaceUri(reqWorkspace, remoteMap, openWorkspaces)
+            : reqWorkspace;
+          if (!mappedWs) {
+            throw new Error(
+              `Refused ${actionLabel} for an unmapped or unsafe remote workspace URI.`,
+            );
+          }
+          const canonReq = resolveCanonicalSync(resolve(mappedWs));
           if (canonReq.loop) {
             throw new Error("Refused workspace path with symbolic link loop.");
           }
@@ -542,14 +584,22 @@ export function activate(context: vscode.ExtensionContext): {
             const verifiedWs = reqWs
               ? assertRequestedWorkspaceOpen(reqWs, "file navigation")
               : undefined;
-            if (!isAbsolute(rawFile) && !verifiedWs) {
+            const remoteMap = getRemoteWorkspaceMap();
+            const openWorkspaces = getWorkspacePaths();
+            const mappedFile = isVscodeRemoteUri(rawFile)
+              ? mapRemoteWorkspaceUri(rawFile, remoteMap, verifiedWs ? [verifiedWs] : openWorkspaces)
+              : rawFile;
+            if (!mappedFile) {
+              throw new Error("Refused unmapped or unsafe remote file URI for ide/openLocation.");
+            }
+            if (!isAbsolute(mappedFile) && !verifiedWs) {
               throw new Error(
                 "Refused relative file path without an open workspace for ide/openLocation.",
               );
             }
-            const absCandidate = isAbsolute(rawFile)
-              ? rawFile
-              : join(verifiedWs ?? "", rawFile);
+            const absCandidate = isAbsolute(mappedFile)
+              ? mappedFile
+              : join(verifiedWs ?? "", mappedFile);
             if (!isAllowedByOpenScope(absCandidate, verifiedWs)) {
               throw new Error("Refused opening file outside open VS Code workspace folders.");
             }
@@ -579,7 +629,19 @@ export function activate(context: vscode.ExtensionContext): {
                 ? Math.max(1, Math.round(params["column"]))
                 : 1;
 
-            const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(canonFile.path));
+            const matchingRemoteFolder = (vscode.workspace.workspaceFolders ?? []).find((folder) => {
+              if (folder.uri.scheme !== "vscode-remote") return false;
+              const folderLocal = resolveVscodeUriToLocalPath(folder.uri, remoteMap);
+              return Boolean(folderLocal && isInsideWorkspace(canonFile.path, folderLocal));
+            });
+            const remoteTargetUri = matchingRemoteFolder
+              ? mapLocalPathToRemoteUri(canonFile.path, remoteMap, matchingRemoteFolder.uri.authority)
+              : undefined;
+            const openUri = remoteTargetUri
+              ? vscode.Uri.parse(remoteTargetUri, true)
+              : vscode.Uri.file(canonFile.path);
+
+            const doc = await vscode.workspace.openTextDocument(openUri);
             const editor = await vscode.window.showTextDocument(doc, {
               preview: params["preview"] === true,
               preserveFocus: params["preserveFocus"] === true,
@@ -608,7 +670,7 @@ export function activate(context: vscode.ExtensionContext): {
 
             return {
               ok: true,
-              file: doc.uri.fsPath,
+              file: canonFile.path,
               line: line0 + 1,
               column: col0 + 1,
             };
@@ -706,14 +768,18 @@ export function activate(context: vscode.ExtensionContext): {
     },
     vscode.languages.onDidChangeDiagnostics((event) => {
       if (client.connectionState !== "connected") return;
+      const remoteMap = getRemoteWorkspaceMap();
       for (const uri of event.uris) {
-        if (uri.scheme !== "file") continue;
-        if (!isAllowedByOpenScope(uri.fsPath)) continue;
-        const list = vscode.languages.getDiagnostics(uri).map((d) => serializeDiagnostic(uri, d));
+        const localPath = resolveVscodeUriToLocalPath(uri, remoteMap);
+        if (!localPath) continue;
+        if (!isAllowedByOpenScope(localPath)) continue;
+        const list = vscode.languages
+          .getDiagnostics(uri)
+          .map((d) => serializeDiagnostic(uri, d, localPath));
         client.sendJson({
           jsonrpc: "2.0",
           method: "ide/diagnosticsChanged",
-          params: { file: uri.fsPath, diagnostics: list },
+          params: { file: localPath, diagnostics: list },
         });
       }
     }),
@@ -724,6 +790,18 @@ export function activate(context: vscode.ExtensionContext): {
         method: "ide/workspacesChanged",
         params: { workspaces: getWorkspacePaths() },
       });
+    }),
+    vscode.workspace.onDidChangeConfiguration((event) => {
+      if (
+        client.connectionState === "connected" &&
+        event.affectsConfiguration("astraIdeBridge.remoteWorkspaceMap")
+      ) {
+        client.sendJson({
+          jsonrpc: "2.0",
+          method: "ide/workspacesChanged",
+          params: { workspaces: getWorkspacePaths() },
+        });
+      }
     }),
     vscode.window.onDidChangeActiveTextEditor((editor) => {
       if (editor) lastTrackedEditor = editor;
