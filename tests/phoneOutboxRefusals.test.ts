@@ -321,4 +321,124 @@ describe("the iOS offline outbox and what the station answers", () => {
     expect(meshSetup).toContain("Connect Tailscale on this iPhone before scanning");
     expect(meshSetup).toContain("PrivateMeshValidator.parsePairMeshDeepLink");
   });
+
+  it("enforces Phase 5 C-4/C-5 Swift macOS CI guards, 3-tier edge routing, honest Live Activities, ControlWidget, watch relay, and XcodeGen spec", async () => {
+    const WATCH = join(IOS, "Sources", "AstraWatchStation");
+    const watch = (file: string): Promise<string> => readFile(join(WATCH, file), "utf8");
+
+    // 1. AstraStationCore MUST remain 100% pure Foundation/CryptoKit/Network/Security (zero UI/iOS-only frameworks)
+    for (const file of await readdir(CORE)) {
+      const swift = await core(file);
+      expect(swift, file).not.toMatch(
+        /^import (UIKit|WebKit|SwiftUI|AppIntents|AVFoundation|WidgetKit|ActivityKit|FoundationModels|WatchConnectivity|MLX)$/m,
+      );
+      if (/init\(from\s+decoder:\s*Decoder\)/.test(swift)) {
+        expect(swift, `${file} custom init(from:) missing CodingKeys`).toMatch(
+          /enum\s+CodingKeys\s*:\s*String\s*,\s*CodingKey/,
+        );
+      }
+    }
+
+    // 2. Every AstraStation file starts with #if os(iOS) and checks CodingKeys on custom Decodable
+    for (const file of await readdir(APP)) {
+      const swift = await app(file);
+      expect(swift, file).toMatch(/^#if os\(iOS\)/);
+      if (/init\(from\s+decoder:\s*Decoder\)/.test(swift)) {
+        expect(swift, `${file} custom init(from:) missing CodingKeys`).toMatch(
+          /enum\s+CodingKeys\s*:\s*String\s*,\s*CodingKey/,
+        );
+      }
+    }
+
+    // 3. Every AstraWatchStation file guards watchOS-only code and NEVER has @main in the .library target
+    for (const file of await readdir(WATCH)) {
+      const swift = await watch(file);
+      expect(swift, file).toMatch(/^#if os\(watchOS\)/);
+      expect(swift, `${file} must not declare @main in a SwiftPM .library target`).not.toMatch(
+        /^\s*@main\b/m,
+      );
+      expect(swift, file).not.toMatch(/URLSession\s*\.\s*shared/);
+      expect(swift, file).not.toMatch(/performDefaultHandling/);
+      if (/init\(from\s+decoder:\s*Decoder\)/.test(swift)) {
+        expect(swift, `${file} custom init(from:) missing CodingKeys`).toMatch(
+          /enum\s+CodingKeys\s*:\s*String\s*,\s*CodingKey/,
+        );
+      }
+    }
+
+    // 4. Zero new external SwiftPM dependencies in Package.swift (keeps macOS CI 100% offline-safe)
+    const pkgManifest = await readFile(join(IOS, "Package.swift"), "utf8");
+    expect(pkgManifest).not.toContain(".package(");
+
+    // 5. C-4 3-tier edge routing & SDK-safe guards
+    const edgeRouter = await core("OfflineEdgeRouter.swift");
+    expect(edgeRouter).toContain("7_500_000_000");
+    expect(edgeRouter).toContain("4_096");
+    expect(edgeRouter).toContain('"qwen3.5-0.8b"');
+    expect(edgeRouter).toContain('"qwen3.5-2b"');
+    expect(edgeRouter).toContain('"gemma-4-e2b"');
+    expect(edgeRouter).toContain('"qwen2.5-omni-3b"');
+    expect(edgeRouter).toContain('"gemma-3n"');
+    expect(edgeRouter).toContain("ContextWindowRollover");
+
+    const appleEngine = await app("AppleFoundationModelEngine.swift");
+    expect(appleEngine).toContain("#if canImport(FoundationModels)");
+    expect(appleEngine).toContain("@available(iOS 26.0, *)");
+    expect(appleEngine).toContain("exceededContextWindowSize");
+
+    const mlxManager = await app("EdgeMlxModelManager.swift");
+    expect(mlxManager).toContain("didReceiveMemoryWarningNotification");
+    expect(mlxManager).toContain("unloadModel");
+    expect(mlxManager).toContain("cacheLimit = 0");
+
+    // 6. C-5 Honest Live Activities, interactive WidgetKit, iOS 18 ControlWidget, WatchConnectivity relay, watchOS 11 Double Tap & Smart Stack
+    const livePolicy = await core("AstraLiveActivityPolicy.swift");
+    expect(livePolicy).toContain("snapshotSuspended");
+
+    const liveMgr = await app("AstraLiveActivityManager.swift");
+    expect(liveMgr).toContain("#if canImport(ActivityKit)");
+    expect(liveMgr).toContain("@available(iOS 16.2, *)");
+    expect(liveMgr).toContain("snapshotSuspended");
+    expect(liveMgr).toContain(".supplementalActivityFamilies([.small])");
+
+    const widget = await app("AstraStatusWidget.swift");
+    expect(widget).toContain("Button(intent: StartVoicePttIntent())");
+    expect(widget).toContain("Button(intent: QuickMissionStatusIntent())");
+    expect(widget).toContain("Button(intent: ToggleHandsOffPauseIntent())");
+    expect(widget).toContain("@available(iOS 18.0, *)");
+    expect(widget).toContain("AstraQuickVoiceControl: ControlWidget");
+
+    const intents = await app("AstraAppIntents.swift");
+    expect(intents).toContain("StartVoicePttIntent");
+    expect(intents).toContain("QuickMissionStatusIntent");
+    expect(intents).toContain("ToggleHandsOffPauseIntent");
+
+    const relayProto = await core("WatchRelayProtocol.swift");
+    expect(relayProto).toContain("maxPayloadBytes = 64 * 1024");
+    expect(relayProto).toContain("pcOnlyRefused");
+    expect(relayProto).toContain("WatchRelayExecutor");
+
+    const stationApp = await app("AstraStationApp.swift");
+    expect(stationApp).toContain("didReceiveMessage message: [String: Any]");
+    expect(stationApp).toContain("replyHandler:");
+
+    const watchView = await watch("WatchStationView.swift");
+    expect(watchView).toContain("func sendRelayRequest(");
+    expect(watchView).toContain(".handGestureShortcut(.primaryAction)");
+    expect(watchView).toContain("#available(watchOS 11.0, *)");
+
+    const watchComp = await watch("WatchComplicationWidget.swift");
+    expect(watchComp).toContain(".supplementalActivityFamilies([.small])");
+    expect(watchComp).toContain("@available(watchOS 11.0, *)");
+
+    // 7. XcodeGen spec & entitlements present and valid
+    const projectYml = await readFile(join(IOS, "project.yml"), "utf8");
+    expect(projectYml).toContain("AstraStationApp:");
+    expect(projectYml).toContain("AstraStatusWidgetExtension:");
+    expect(projectYml).toContain("AstraWatchApp:");
+
+    const appEnt = await readFile(join(IOS, "Entitlements", "AstraStationApp.entitlements"), "utf8");
+    expect(appEnt).toContain("group.app.astranavi.station");
+    expect(appEnt).toContain("com.apple.developer.kernel.increased-memory-limit");
+  });
 });

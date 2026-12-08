@@ -48,6 +48,10 @@
   <string>Detect your paired Astra Navi PC for Home/Away presence and guide Apple Notification Center Service (ANCS) pairing.</string>
   <key>NSLocationWhenInUseUsageDescription</key>
   <string>Locally hash your home Wi-Fi router BSSID to report Home/Away presence to your paired PC without sharing your location or Wi-Fi name.</string>
+  <key>NSSupportsLiveActivities</key>
+  <true/>
+  <key>NSSupportsLiveActivitiesFrequentUpdates</key>
+  <false/>
   <key>UILaunchScreen</key>
   <dict/>
 </dict>
