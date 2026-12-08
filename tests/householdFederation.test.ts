@@ -1,4 +1,4 @@
-import { generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync, X509Certificate } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { request } from "node:https";
 import { tmpdir } from "node:os";
@@ -13,6 +13,7 @@ import {
 } from "../src/core/federation.ts";
 import { extractVoicePrint, HouseholdIsolationManager } from "../src/core/household.ts";
 import { MemoryStore } from "../src/core/memory.ts";
+import { generateSelfSignedCertPem } from "../src/core/selfSignedCert.ts";
 import { Station } from "../src/core/station.ts";
 
 describe("Multi-User Household Isolation & Station-to-Station Federation", () => {
@@ -269,7 +270,14 @@ describe("Multi-User Household Isolation & Station-to-Station Federation", () =>
       port: number,
       method: string,
       path: string,
-      opts: { token?: string; session?: string; body?: unknown; headers?: Record<string, string> } = {},
+      opts: {
+        token?: string;
+        session?: string;
+        body?: unknown;
+        headers?: Record<string, string>;
+        cert?: string;
+        key?: string;
+      } = {},
     ): Promise<{ status: number; json: Record<string, unknown> }> =>
       new Promise((resolve, reject) => {
         const bodyStr = opts.body === undefined ? undefined : JSON.stringify(opts.body);
@@ -281,6 +289,8 @@ describe("Multi-User Household Isolation & Station-to-Station Federation", () =>
             path,
             rejectUnauthorized: false,
             agent: false,
+            ...(opts.cert ? { cert: opts.cert } : {}),
+            ...(opts.key ? { key: opts.key } : {}),
             headers: {
               ...(bodyStr ? { "Content-Type": "application/json" } : {}),
               ...(opts.token ? { Authorization: `Bearer ${opts.token}` } : {}),
@@ -311,13 +321,17 @@ describe("Multi-User Household Isolation & Station-to-Station Federation", () =>
       const port = Number(new URL(station.addresses()[0] ?? "").port);
       await station.setAccount("captain", "correct horse battery");
 
-      // Pair a household member device (not owner) + pin a device cert hash.
+      // Pair a household member device (not owner) + pin a real mTLS client certificate hash.
       const { code } = station.beginPairing();
       const paired = await jsonReq(port, "POST", "/pair", { body: { code, name: "MemberTablet" } });
       expect(paired.status).toBe(200);
       const memberToken = String(paired.json["token"]);
       const memberDeviceId = String((paired.json["device"] as { id: string }).id);
-      const pinHex = "ab".repeat(32);
+      const memberClientCert = generateSelfSignedCertPem({ commonName: "MemberTablet" });
+      const wrongClientCert = generateSelfSignedCertPem({ commonName: "RogueTablet" });
+      const pinHex = createHash("sha256")
+        .update(new X509Certificate(memberClientCert.certPem).raw)
+        .digest("hex");
       await station.setDeviceIdentity(memberDeviceId, {
         role: "member",
         userId: "alex",
@@ -332,28 +346,40 @@ describe("Multi-User Household Isolation & Station-to-Station Federation", () =>
         calendarIds: [],
       });
 
-      const signed = await jsonReq(port, "POST", "/sign-in", {
+      // Spoofing x-client-cert-sha256 header without a live TLS client cert MUST fail closed (401).
+      const spoofedSignIn = await jsonReq(port, "POST", "/sign-in", {
         token: memberToken,
         headers: { "x-client-cert-sha256": pinHex },
+        body: { username: "captain", password: "correct horse battery" },
+      });
+      expect(spoofedSignIn.status).toBe(401);
+
+      // Presenting the matching real TLS client certificate succeeds on /sign-in.
+      const signed = await jsonReq(port, "POST", "/sign-in", {
+        token: memberToken,
+        cert: memberClientCert.certPem,
+        key: memberClientCert.keyPem,
         body: { username: "captain", password: "correct horse battery" },
       });
       expect(signed.status).toBe(200);
       const session = String(signed.json["session"]);
 
-      // Wrong cert pin rejected with 401.
+      // Wrong TLS client cert rejected with 401.
       const wrongPin = await jsonReq(port, "POST", "/approve", {
         token: memberToken,
         session,
-        headers: { "x-client-cert-sha256": "cd".repeat(32) },
+        cert: wrongClientCert.certPem,
+        key: wrongClientCert.keyPem,
         body: { id: "card_1234567890123456", allow: true },
       });
       expect(wrongPin.status).toBe(401);
 
-      // Member role rejected with 403 on owner-only approve / mission steer routes.
+      // Member role with matching real TLS client cert rejected with 403 on owner-only approve route.
       const forbiddenApprove = await jsonReq(port, "POST", "/approve", {
         token: memberToken,
         session,
-        headers: { "x-client-cert-sha256": pinHex },
+        cert: memberClientCert.certPem,
+        key: memberClientCert.keyPem,
         body: { id: "card_1234567890123456", allow: true },
       });
       expect(forbiddenApprove.status).toBe(403);

@@ -65,6 +65,11 @@
                 <data android:host="pair-mesh" android:scheme="astranavi" />
             </intent-filter>
         </activity>
+        <activity
+            android:name=".QrScannerActivity"
+            android:exported="false"
+            android:hardwareAccelerated="true"
+            android:screenOrientation="portrait" />
         <service
             android:name=".AlertPollerService"
             android:exported="false"

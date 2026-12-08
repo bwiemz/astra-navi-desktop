@@ -1,6 +1,8 @@
 import type { Gesture } from "../../shared/gestures.ts";
 import type { ExpressiveCueFrame } from "../../shared/visemes.ts";
+import type { CompanionStateData } from "../companionState.ts";
 import { LANGUAGES, type LanguageCode } from "../languages.ts";
+import type { UserVocalTone } from "./expressiveAudio.ts";
 
 /**
  * Turns what the assistant wrote into what she should say: no markup, no code, nothing
@@ -9,49 +11,84 @@ import { LANGUAGES, type LanguageCode } from "../languages.ts";
  */
 
 const PROSODY_MARKER_RE = /\[(pause\s+\d+(?:ms|s)|sigh|whisper|emphasis|quiet)\]/gi;
+const MOOD_TAG_RE = /\[\[[a-z]{3,12}\]\]/gi;
+
+/**
+ * Strips prosody stage markers (`[pause 300ms]`, `[sigh]`, `[whisper]`, `[emphasis]`, `[quiet]`)
+ * from visible chat text while preserving normal markdown, links, and line breaks.
+ */
+export function stripProsodyMarkers(text: string): string {
+  return text
+    .replace(PROSODY_MARKER_RE, "")
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n[ \t]+/g, "\n")
+    .trim();
+}
+
+function cleanMarkupForSpeech(text: string, stripProsody: boolean): string {
+  let out = text
+    // Fenced code is never read out; inline code keeps its words.
+    .replace(/```[\s\S]*?(```|$)/g, " ")
+    .replace(/`([^`]*)`/g, "$1")
+    .replace(MOOD_TAG_RE, " ");
+  if (stripProsody) {
+    out = out.replace(PROSODY_MARKER_RE, " ");
+  }
+  return out
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, "$1")
+    .replace(/https?:\/\/\S+/g, " a link ")
+    .replace(/^\s*(?:[-*•]|\d+[.)])\s+/gm, "")
+    .replace(/^#{1,6}\s+/gm, "")
+    .replace(/[*_~|>#]/g, "")
+    // File paths are noise aloud; keep the last part, which is usually the name that matters.
+    .replace(/(?:~|\/)[\w.-]*(?:\/[\w.-]+)+/g, (path) => path.split("/").pop() ?? "")
+    .replace(/\p{Extended_Pictographic}/gu, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
 
 /** Makes one piece of reply text speakable. Returns "" when nothing in it should be spoken. */
 export function cleanForSpeech(text: string): string {
-  return (
-    text
-      // Fenced code is never read out; inline code keeps its words.
-      .replace(/```[\s\S]*?(```|$)/g, " ")
-      .replace(/`([^`]*)`/g, "$1")
-      .replace(/\[\[[a-z]{3,12}\]\]/gi, " ")
-      .replace(PROSODY_MARKER_RE, " ")
-      .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, "$1")
-      .replace(/https?:\/\/\S+/g, " a link ")
-      .replace(/^\s*(?:[-*•]|\d+[.)])\s+/gm, "")
-      .replace(/^#{1,6}\s+/gm, "")
-      .replace(/[*_~|>#]/g, "")
-      // File paths are noise aloud; keep the last part, which is usually the name that matters.
-      .replace(/(?:~|\/)[\w.-]*(?:\/[\w.-]+)+/g, (path) => path.split("/").pop() ?? "")
-      .replace(/\p{Extended_Pictographic}/gu, "")
-      .replace(/\s+/g, " ")
-      .trim()
-  );
+  return cleanMarkupForSpeech(text, true);
+}
+
+export interface ProsodyScriptOptions {
+  lateNight?: boolean;
+  baseDurationMs?: number;
+  /** Optional `UserVocalTone` from the user's last spoken utterance for empathetic delivery. */
+  userVocalTone?: UserVocalTone;
+  /** Optional `CompanionState` mood/energy snapshot modulating vocal cadence and gain. */
+  companionState?: Pick<CompanionStateData, "mood" | "energy"> | null;
 }
 
 export interface ProsodyPlan {
   speakText: string;
   gainScale: number;
+  speedScale: number;
   pausesMs: number[];
+  leadingPauseMs: number;
+  trailingPauseMs: number;
   gestureHints: Gesture[];
   cues: ExpressiveCueFrame[];
 }
 
 /**
  * Parses expressive vocal directives (`[pause 400ms]`, `[sigh]`, `[whisper]`, `[emphasis]`,
- * `[quiet]`, plus `lateNight` attenuation) into clean spoken text + synchronized avatar cues.
+ * `[quiet]`, plus `lateNight`, `userVocalTone`, and `companionState` modulation) into clean
+ * spoken text + synchronized avatar cues. Guarantees prosody markers never leak into `speakText`.
  */
 export function parseProsodyScript(
   text: string,
-  options: { lateNight?: boolean; baseDurationMs?: number } = {},
+  options: ProsodyScriptOptions = {},
 ): ProsodyPlan {
   const pausesMs: number[] = [];
   const gestureSet = new Set<Gesture>();
   const cues: ExpressiveCueFrame[] = [];
   let gainScale = options.lateNight ? 0.55 : 1.0;
+  let speedScale = 1.0;
+  let leadingPauseMs = 0;
+  let trailingPauseMs = 0;
 
   const speakText = cleanForSpeech(text);
   const totalMs = Math.max(400, options.baseDurationMs ?? speakText.length * 55);
@@ -69,6 +106,15 @@ export function parseProsodyScript(
       const ms = msMatch?.[2]?.toLowerCase() === "s" ? rawVal * 1000 : rawVal;
       const clampedMs = Math.max(100, Math.min(2500, ms));
       pausesMs.push(clampedMs);
+      const beforeWords = /[\p{L}\p{N}]/u.test(cleanForSpeech(text.slice(0, match.index)));
+      const afterWords = /[\p{L}\p{N}]/u.test(
+        cleanForSpeech(text.slice(match.index + match[0].length)),
+      );
+      if (!beforeWords) {
+        leadingPauseMs = Math.min(2500, leadingPauseMs + clampedMs);
+      } else if (!afterWords) {
+        trailingPauseMs = Math.min(2500, trailingPauseMs + clampedMs);
+      }
       cues.push({
         timeMs,
         durationMs: clampedMs,
@@ -85,6 +131,7 @@ export function parseProsodyScript(
       });
     } else if (token === "sigh") {
       gainScale = Math.min(gainScale, 0.72);
+      speedScale *= 0.92;
       gestureSet.add("perk");
       cues.push({
         timeMs,
@@ -102,6 +149,7 @@ export function parseProsodyScript(
       });
     } else if (token === "whisper" || token === "quiet") {
       gainScale = Math.min(gainScale, token === "whisper" ? 0.48 : 0.62);
+      speedScale *= token === "whisper" ? 0.9 : 0.94;
       cues.push({
         timeMs,
         durationMs: 500,
@@ -117,6 +165,10 @@ export function parseProsodyScript(
         postureEnergy: 0.8,
       });
     } else if (token === "emphasis") {
+      if (!options.lateNight) {
+        gainScale = Math.min(1.12, gainScale * 1.08);
+      }
+      speedScale *= 1.04;
       gestureSet.add("nod");
       cues.push({
         timeMs,
@@ -135,10 +187,58 @@ export function parseProsodyScript(
     }
   }
 
+  // Empathetic modulation from the user's last spoken vocal tone (local-only).
+  switch (options.userVocalTone) {
+    case "whisper":
+      gainScale = Math.min(gainScale, 0.56);
+      speedScale *= 0.94;
+      break;
+    case "rushed":
+      speedScale *= 1.08;
+      break;
+    case "tired":
+      speedScale *= 0.92;
+      gainScale = Math.min(gainScale, 0.85);
+      break;
+    case "upbeat":
+      speedScale *= 1.05;
+      if (!options.lateNight) gainScale = Math.min(1.08, gainScale * 1.03);
+      break;
+    case "neutral":
+    default:
+      break;
+  }
+
+  // Gentle modulation from local CompanionState affect (energy + mood).
+  if (options.companionState) {
+    if (options.companionState.energy === "bright") {
+      speedScale *= 1.03;
+    } else if (options.companionState.energy === "low") {
+      speedScale *= 0.95;
+      gainScale *= 0.94;
+    }
+    if (options.companionState.mood === "playful" || options.companionState.mood === "proud") {
+      speedScale *= 1.02;
+    } else if (
+      options.companionState.mood === "concerned" ||
+      options.companionState.mood === "calm"
+    ) {
+      speedScale *= 0.96;
+      gainScale *= 0.95;
+    }
+  }
+
+  const maxGain = options.lateNight ? 0.55 : 1.2;
+  gainScale = Math.max(0.35, Math.min(maxGain, gainScale));
+  speedScale = Math.max(0.75, Math.min(1.3, speedScale));
+
   return {
     speakText,
     gainScale: Number(gainScale.toFixed(2)),
+    speedScale: Number(speedScale.toFixed(3)),
     pausesMs,
+    leadingPauseMs,
+    trailingPauseMs,
     gestureHints: [...gestureSet],
     cues,
   };
@@ -146,16 +246,73 @@ export function parseProsodyScript(
 
 /** Abbreviations whose full stop does not end a sentence. */
 const NOT_SENTENCE_END = /(?:\b(?:Mr|Mrs|Ms|Dr|vs|etc|e\.g|i\.e|approx|No)|\d)\.$/i;
+const ABBREV_BEFORE_COMMA = /\b(?:e\.g|i\.e|etc|vs|Mr|Mrs|Ms|Dr)\.,$/i;
+const CJK_CHAR_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+const WORD_CHAR_RE = /[\p{L}\p{N}'’-]/u;
+const CLAUSE_CONJUNCTIONS = new Set([
+  "and",
+  "but",
+  "so",
+  "because",
+  "while",
+  "although",
+  "though",
+  "however",
+  "which",
+  "then",
+  "or",
+  "yet",
+  "since",
+  "unless",
+]);
+
+export interface SentenceSplitterOptions {
+  /**
+   * Incremental first-clause flush mode: emits Clause 0 cleanly at a natural pause
+   * (`, ; : — –` or clause conjunction after `minFirstClauseWords`..`maxFirstClauseWords`
+   * words, or CJK `、，；：`) while the LLM is still streaming so TTS synthesis overlaps
+   * token generation. Subsequent clauses wait for full sentence boundaries so prosody
+   * remains smooth. Defaults to `false` on standalone `SentenceSplitter` for legacy parity.
+   */
+  firstClauseFlush?: boolean;
+  /** Minimum spoken words before flushing Clause 0 early (default 4). */
+  minFirstClauseWords?: number;
+  /** Preferred upper spoken-word window for conjunction flush (default 6). */
+  maxFirstClauseWords?: number;
+  /** Minimum CJK characters before flushing Clause 0 at `、，；：` (default 4). */
+  minFirstClauseCjkChars?: number;
+  /** Keep `[pause ...]`, `[sigh]`, `[whisper]`, `[emphasis]`, `[quiet]` tags for `Speaker` prosody parsing. */
+  preserveProsodyTags?: boolean;
+}
 
 /**
  * Collects streamed text and hands back whole sentences as they complete. A sentence
  * ends at . ! ? … or a line break, once the following character has arrived.
+ * When `firstClauseFlush: true`, Clause 0 flushes early at a natural comma/pause/conjunction
+ * boundary while the LLM is still streaming so TTS overlaps token generation.
  */
 export class SentenceSplitter {
+  private readonly firstClauseFlush: boolean;
+  private readonly minFirstClauseWords: number;
+  private readonly maxFirstClauseWords: number;
+  private readonly minFirstClauseCjkChars: number;
+  private readonly preserveProsodyTags: boolean;
   private pending = "";
   private insideCode = false;
+  private emittedFirstClause = false;
 
-  /** Adds text and returns the sentences that are now complete. */
+  constructor(options: SentenceSplitterOptions = {}) {
+    this.firstClauseFlush = options.firstClauseFlush === true;
+    this.minFirstClauseWords = Math.max(2, Math.trunc(options.minFirstClauseWords ?? 4));
+    this.maxFirstClauseWords = Math.max(
+      this.minFirstClauseWords,
+      Math.trunc(options.maxFirstClauseWords ?? 6),
+    );
+    this.minFirstClauseCjkChars = Math.max(2, Math.trunc(options.minFirstClauseCjkChars ?? 4));
+    this.preserveProsodyTags = options.preserveProsodyTags === true;
+  }
+
+  /** Adds text and returns the sentences (or Clause 0) that are now complete. */
   push(delta: string): string[] {
     this.pending += delta;
     const sentences: string[] = [];
@@ -175,7 +332,15 @@ export class SentenceSplitter {
     this.collect(this.pending, sentences);
     this.pending = "";
     this.insideCode = false;
+    this.emittedFirstClause = false;
     return sentences;
+  }
+
+  /** Resets splitter state for a fresh turn without reallocating. */
+  reset(): void {
+    this.pending = "";
+    this.insideCode = false;
+    this.emittedFirstClause = false;
   }
 
   private collect(raw: string, into: string[]): void {
@@ -184,11 +349,17 @@ export class SentenceSplitter {
     const wasInside = this.insideCode;
     if (fences % 2 === 1) this.insideCode = !this.insideCode;
     if (wasInside && fences === 0) return;
-    const speakable = cleanForSpeech(wasInside ? raw.slice(raw.indexOf("```") + 3) : raw);
-    if (/[\p{L}\p{N}]/u.test(speakable)) into.push(speakable);
+    const body = wasInside ? raw.slice(raw.indexOf("```") + 3) : raw;
+    const speakable = cleanForSpeech(body);
+    if (!/[\p{L}\p{N}]/u.test(speakable)) return;
+    const emitted = this.preserveProsodyTags ? cleanMarkupForSpeech(body, false) : speakable;
+    if (emitted) {
+      into.push(emitted);
+      this.emittedFirstClause = true;
+    }
   }
 
-  private findBoundary(): number {
+  private findSentenceBoundary(): number {
     for (let i = 0; i < this.pending.length - 1; i++) {
       const char = this.pending[i] ?? "";
       const next = this.pending[i + 1] ?? "";
@@ -204,6 +375,119 @@ export class SentenceSplitter {
       return i + 1;
     }
     return -1;
+  }
+
+  private findFirstClauseBoundary(limit: number): number {
+    const fenceIdx = this.pending.indexOf("```");
+    const maxIdx = Math.min(
+      limit,
+      fenceIdx === -1 ? this.pending.length : fenceIdx,
+    );
+    if (maxIdx <= 0) return -1;
+
+    let wordCount = 0;
+    let cjkCount = 0;
+    let inWord = false;
+    let wordStart = -1;
+    let i = 0;
+
+    while (i < maxIdx) {
+      const char = this.pending[i] ?? "";
+      const hasNext = i + 1 < this.pending.length;
+      const next = hasNext ? (this.pending[i + 1] ?? "") : "";
+
+      // Skip mood tags `[[happy]]` and prosody directives `[pause 300ms]` / `[whisper]`
+      // so directive brackets are never counted as spoken words or split mid-tag.
+      if (char === "[") {
+        const rest = this.pending.slice(i);
+        const moodMatch = /^\[\[[a-z]{3,12}\]\]/i.exec(rest);
+        if (moodMatch) {
+          inWord = false;
+          i += moodMatch[0].length;
+          continue;
+        }
+        const prosodyMatch = /^\[(pause\s+\d+(?:ms|s)|sigh|whisper|emphasis|quiet)\]/i.exec(rest);
+        if (prosodyMatch) {
+          inWord = false;
+          i += prosodyMatch[0].length;
+          continue;
+        }
+      }
+
+      if (CJK_CHAR_RE.test(char)) {
+        cjkCount += 1;
+        inWord = false;
+      } else if (WORD_CHAR_RE.test(char)) {
+        if (!inWord) {
+          inWord = true;
+          wordStart = i;
+          wordCount += 1;
+        }
+      } else {
+        if (inWord) {
+          // A word just finished at `i`: check if it is a clause conjunction after 4-6 words.
+          if (/\s/.test(char)) {
+            const word = this.pending.slice(wordStart, i).toLowerCase();
+            const wordsBefore = wordCount - 1;
+            if (
+              wordStart > 0 &&
+              wordsBefore >= this.minFirstClauseWords &&
+              wordsBefore <= this.maxFirstClauseWords &&
+              CLAUSE_CONJUNCTIONS.has(word)
+            ) {
+              return wordStart;
+            }
+          }
+          inWord = false;
+        }
+
+        // CJK natural clause pause (`、，；：`): flush immediately once enough CJK characters have arrived.
+        if ("、，；：".includes(char)) {
+          if (hasNext && "」』”’）)".includes(next)) {
+            i += 1;
+            continue;
+          }
+          if (cjkCount >= this.minFirstClauseCjkChars) {
+            return i + 1;
+          }
+        }
+        if ("」』”".includes(char) && "、，；：".includes(this.pending[i - 1] ?? "")) {
+          if (cjkCount >= this.minFirstClauseCjkChars) {
+            return i + 1;
+          }
+        }
+
+        // Latin pause punctuation (`, ; :` followed by whitespace, or em/en-dash `— –` outside digit ranges).
+        if (hasNext && (char === "," || char === ";" || char === ":") && /\s/.test(next)) {
+          if (
+            wordCount >= this.minFirstClauseWords &&
+            !(char === "," && ABBREV_BEFORE_COMMA.test(this.pending.slice(0, i + 1)))
+          ) {
+            return i + 1;
+          }
+        }
+        if (hasNext && (char === "—" || char === "–")) {
+          const prev = i > 0 ? (this.pending[i - 1] ?? "") : "";
+          const numericRange = /\d/.test(prev) && /\d/.test(next);
+          if (!numericRange && wordCount >= this.minFirstClauseWords) {
+            return i + 1;
+          }
+        }
+      }
+      i += 1;
+    }
+
+    return -1;
+  }
+
+  private findBoundary(): number {
+    const sentCut = this.findSentenceBoundary();
+    if (this.firstClauseFlush && !this.emittedFirstClause && !this.insideCode) {
+      const clauseLimit = sentCut === -1 ? this.pending.length : sentCut;
+      const clauseCut = this.findFirstClauseBoundary(clauseLimit);
+      if (clauseCut !== -1) return clauseCut;
+    }
+    return sentCut;
   }
 }
 

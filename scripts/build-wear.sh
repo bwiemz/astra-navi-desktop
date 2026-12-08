@@ -112,7 +112,9 @@ mapfile -t classes < <(find "${out}/classes" -name '*.class')
 "${bt}/d8" --release --min-api 29 --lib "${platform}" --output "${out}/dex" "${classes[@]}"
 (cd "${out}/dex" && "${bt}/aapt" add "${out}/unsigned.apk" classes.dex >/dev/null)
 
-"${bt}/zipalign" -f -p 4 "${out}/unsigned.apk" "${out}/aligned.apk"
+# Android 15/16 16 KB ELF page alignment (-P 16; incompatible with legacy 4 KB -p).
+"${bt}/zipalign" -f -P 16 4 "${out}/unsigned.apk" "${out}/aligned.apk"
+"${bt}/zipalign" -c -P 16 -v 4 "${out}/aligned.apk" >/dev/null
 
 if [[ -n "${pass_file}" ]]; then
   "${bt}/apksigner" sign --ks "${key}" --ks-type PKCS12 --ks-key-alias "${alias_name}" \
@@ -121,6 +123,7 @@ else
   "${bt}/apksigner" sign --ks "${key}" --ks-type PKCS12 --ks-key-alias "${alias_name}" \
     --ks-pass "env:ASTRA_NAVI_ANDROID_RELEASE_PASS" --out "${out}/astra-navi-wear.apk" "${out}/aligned.apk"
 fi
+"${bt}/zipalign" -c -P 16 4 "${out}/astra-navi-wear.apk"
 "${bt}/apksigner" verify --print-certs "${out}/astra-navi-wear.apk" | grep -E "Signer #1 certificate DN:|Signer #1 certificate SHA-256 digest:" || "${bt}/apksigner" verify "${out}/astra-navi-wear.apk"
 
 rm -rf "${out}/gen" "${out}/classes" "${out}/dex" "${out}/res.zip" "${out}/unsigned.apk" \

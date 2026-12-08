@@ -39,6 +39,8 @@ export interface AttentionSignals {
 export interface AttentionItem {
   id: string;
   kind: string;
+  /** Optional fine-grained proactive category (e.g. "build_result", "agenda", "routine"); defaults to `kind`. */
+  category?: string;
   urgency: UrgencyTier;
   text: string;
   plain?: string;
@@ -58,7 +60,14 @@ export type RouteAction =
   | "deliver_desktop"
   | "overlay_non_intrusive"
   | "route_mobile"
-  | "queue_digest";
+  | "queue_digest"
+  | "suppress_quieted";
+
+export type RouteSuppressedReason =
+  | "quieted_category"
+  | "category_backoff"
+  | "hourly_budget"
+  | "attention_state";
 
 export interface AttentionRouteDecision {
   state: AttentionState;
@@ -66,14 +75,30 @@ export interface AttentionRouteDecision {
   wakeGpu: boolean;
   notifyMobile: boolean;
   queuedDigestSize: number;
+  suppressedReason?: RouteSuppressedReason;
   item: AttentionItem;
+}
+
+export interface CategorySuppressionState {
+  category: string;
+  dismissalCount: number;
+  backoffUntilMs: number | null;
+  backoffActive: boolean;
+  quieted: boolean;
+  quietUntilMs: number | null;
 }
 
 const MAX_DIGEST_ITEMS = 40;
 const AWAY_IDLE_SECONDS = 300;
-const DEFAULT_MAX_INTERRUPTIONS_PER_HOUR = 12;
+export const DEFAULT_MAX_INTERRUPTIONS_PER_HOUR = 3;
 const DEFAULT_BUDGET_WINDOW_MS = 60 * 60_000;
 export const DEFAULT_FOCUS_FLUSH_DELAY_MS = 15_000;
+/** Number of dismissals on a category before exponential backoff engages (`SA-3`). */
+export const DEFAULT_DISMISSAL_BACKOFF_THRESHOLD = 2;
+/** Base backoff duration (ms) applied once `dismissalCount === threshold` (30 min). */
+export const DEFAULT_DISMISSAL_BACKOFF_BASE_MS = 30 * 60_000;
+/** Maximum exponential backoff duration per category (24 h). */
+export const DEFAULT_DISMISSAL_BACKOFF_MAX_MS = 24 * 60 * 60_000;
 const DEFAULT_FOCUS_APPS =
   /(?:code|vscode|codium|zed|jetbrains|idea|pycharm|clion|rustrover|webstorm|goland|blender|kdenlive|krita|gimp|inkscape|obsidian|emacs|nvim|vim|latex|texstudio|kicad|freecad)/i;
 const FULLSCREEN_EDITOR_APPS =
@@ -332,18 +357,39 @@ export interface AttentionArbiterOptions {
   budgetWindowMs?: number;
   /** Delay (ms) after transitioning `deep_focus -> idle_at_desk` before auto-flushing queued digests (default 15_000). */
   focusFlushDelayMs?: number;
+  /** Number of consecutive dismissals on one category before exponential backoff engages (default 2). */
+  dismissalBackoffThreshold?: number;
+  /** Base exponential backoff window in ms on reaching the dismissal threshold (default 30 min). */
+  dismissalBackoffBaseMs?: number;
+  /** Cap for exponential dismissal backoff in ms (default 24 h). */
+  dismissalBackoffMaxMs?: number;
   /** Callback invoked when focus-transition auto-flush fires. */
   onAutoFlush?: (event: AutoFlushDigestEvent) => void;
+}
+
+interface CategoryRecord {
+  dismissalCount: number;
+  backoffUntilMs: number | null;
+  quieted: boolean;
+  quietUntilMs: number | null;
+}
+
+function normalizeCategoryKey(category: string): string {
+  return category.trim().toLowerCase() || "general";
 }
 
 export class AttentionArbiter {
   private readonly digest: DigestItem[] = [];
   private readonly maxDigest: number;
   private readonly now: () => Date;
-  private readonly interruptionBudget: number;
+  private interruptionBudget: number;
   private readonly budgetWindowMs: number;
   private readonly focusFlushDelayMs: number;
+  private readonly dismissalBackoffThreshold: number;
+  private readonly dismissalBackoffBaseMs: number;
+  private readonly dismissalBackoffMaxMs: number;
   private readonly recentInterruptions: number[] = [];
+  private readonly categoryState = new Map<string, CategoryRecord>();
   private readonly autoFlushListeners = new Set<(event: AutoFlushDigestEvent) => void>();
   private lastState: AttentionState | null = null;
   private focusFlushTimer: NodeJS.Timeout | null = null;
@@ -365,9 +411,161 @@ export class AttentionArbiter {
       0,
       Math.trunc(options.focusFlushDelayMs ?? DEFAULT_FOCUS_FLUSH_DELAY_MS),
     );
+    this.dismissalBackoffThreshold = Math.max(
+      1,
+      Math.trunc(options.dismissalBackoffThreshold ?? DEFAULT_DISMISSAL_BACKOFF_THRESHOLD),
+    );
+    this.dismissalBackoffBaseMs = Math.max(
+      1_000,
+      Math.trunc(options.dismissalBackoffBaseMs ?? DEFAULT_DISMISSAL_BACKOFF_BASE_MS),
+    );
+    this.dismissalBackoffMaxMs = Math.max(
+      this.dismissalBackoffBaseMs,
+      Math.trunc(options.dismissalBackoffMaxMs ?? DEFAULT_DISMISSAL_BACKOFF_MAX_MS),
+    );
     if (options.onAutoFlush) {
       this.autoFlushListeners.add(options.onAutoFlush);
     }
+  }
+
+  /** Current maximum unsolicited interruptions permitted per rolling hour. */
+  getInterruptionBudget(): number {
+    return this.interruptionBudget;
+  }
+
+  /** Dynamically updates the unsolicited hourly interruption budget (e.g. from natural-speech tuning). */
+  setInterruptionBudget(maxPerHour: number): void {
+    if (!Number.isFinite(maxPerHour)) return;
+    this.interruptionBudget = Math.max(0, Math.min(20, Math.trunc(maxPerHour)));
+  }
+
+  private getOrCreateCategoryRecord(category: string): { key: string; record: CategoryRecord } {
+    const key = normalizeCategoryKey(category);
+    let record = this.categoryState.get(key);
+    if (!record) {
+      record = { dismissalCount: 0, backoffUntilMs: null, quieted: false, quietUntilMs: null };
+      this.categoryState.set(key, record);
+    }
+    return { key, record };
+  }
+
+  private formatCategoryState(key: string, record: CategoryRecord | undefined, nowMs: number): CategorySuppressionState {
+    if (!record) {
+      return {
+        category: key,
+        dismissalCount: 0,
+        backoffUntilMs: null,
+        backoffActive: false,
+        quieted: false,
+        quietUntilMs: null,
+      };
+    }
+    const quietExpired = record.quietUntilMs !== null && nowMs >= record.quietUntilMs;
+    const quieted = record.quieted && !quietExpired;
+    const backoffActive = record.backoffUntilMs !== null && nowMs < record.backoffUntilMs;
+    return {
+      category: key,
+      dismissalCount: record.dismissalCount,
+      backoffUntilMs: backoffActive ? record.backoffUntilMs : null,
+      backoffActive,
+      quieted,
+      quietUntilMs: quieted ? record.quietUntilMs : null,
+    };
+  }
+
+  /**
+   * Records a user dismissal on an unsolicited proactive category (`SA-3`).
+   * Starting at the 2nd dismissal (`dismissalBackoffThreshold = 2`), engages exponential backoff:
+   * `base * 2^(dismissalCount - 2)` capped at `dismissalBackoffMaxMs`.
+   */
+  recordCategoryDismissal(category: string, nowMs = this.now().getTime()): CategorySuppressionState {
+    const { key, record } = this.getOrCreateCategoryRecord(category);
+    record.dismissalCount += 1;
+    if (record.dismissalCount >= this.dismissalBackoffThreshold) {
+      const exponent = record.dismissalCount - this.dismissalBackoffThreshold;
+      const delayMs = Math.min(
+        this.dismissalBackoffMaxMs,
+        this.dismissalBackoffBaseMs * 2 ** Math.min(exponent, 20),
+      );
+      record.backoffUntilMs = nowMs + delayMs;
+    }
+    return this.formatCategoryState(key, record, nowMs);
+  }
+
+  /** Resets exponential dismissal backoff on a category when the user engages positively with it. */
+  recordCategoryEngagement(category: string): CategorySuppressionState {
+    const { key, record } = this.getOrCreateCategoryRecord(category);
+    record.dismissalCount = 0;
+    record.backoffUntilMs = null;
+    return this.formatCategoryState(key, record, this.now().getTime());
+  }
+
+  /** 1-tap "Quiet this kind" action silencing unsolicited interruptions for a category (`SA-3`). */
+  quietCategory(
+    category: string,
+    options: { durationMs?: number } = {},
+  ): CategorySuppressionState {
+    const nowMs = this.now().getTime();
+    const { key, record } = this.getOrCreateCategoryRecord(category);
+    record.quieted = true;
+    record.quietUntilMs =
+      options.durationMs !== undefined && Number.isFinite(options.durationMs) && options.durationMs > 0
+        ? nowMs + Math.trunc(options.durationMs)
+        : null;
+    return this.formatCategoryState(key, record, nowMs);
+  }
+
+  /** Re-enables unsolicited interruptions for a previously quieted category and clears backoff. */
+  unquietCategory(category: string): CategorySuppressionState {
+    const nowMs = this.now().getTime();
+    const { key, record } = this.getOrCreateCategoryRecord(category);
+    record.quieted = false;
+    record.quietUntilMs = null;
+    record.dismissalCount = 0;
+    record.backoffUntilMs = null;
+    return this.formatCategoryState(key, record, nowMs);
+  }
+
+  /** True when a category is currently silenced by `quietCategory()`. */
+  isCategoryQuieted(category: string, nowMs = this.now().getTime()): boolean {
+    const key = normalizeCategoryKey(category);
+    const record = this.categoryState.get(key);
+    if (!record || !record.quieted) return false;
+    if (record.quietUntilMs !== null && nowMs >= record.quietUntilMs) {
+      record.quieted = false;
+      record.quietUntilMs = null;
+      return false;
+    }
+    return true;
+  }
+
+  /** True when a category is currently in exponential dismissal backoff. */
+  isCategoryInBackoff(category: string, nowMs = this.now().getTime()): boolean {
+    const key = normalizeCategoryKey(category);
+    const record = this.categoryState.get(key);
+    if (!record || record.backoffUntilMs === null) return false;
+    return nowMs < record.backoffUntilMs;
+  }
+
+  /** Inspects suppression / backoff state for a single proactive category. */
+  getCategorySuppressionState(
+    category: string,
+    nowMs = this.now().getTime(),
+  ): CategorySuppressionState {
+    const key = normalizeCategoryKey(category);
+    return this.formatCategoryState(key, this.categoryState.get(key), nowMs);
+  }
+
+  /** Lists all categories currently quieted or in exponential dismissal backoff. */
+  listSuppressedCategories(nowMs = this.now().getTime()): CategorySuppressionState[] {
+    const out: CategorySuppressionState[] = [];
+    for (const [key, record] of this.categoryState) {
+      const state = this.formatCategoryState(key, record, nowMs);
+      if (state.quieted || state.backoffActive || state.dismissalCount > 0) {
+        out.push(state);
+      }
+    }
+    return out;
   }
 
   get queuedCount(): number {
@@ -533,6 +731,33 @@ export class AttentionArbiter {
       this.cancelPendingAutoFlush();
     }
     const nowMs = this.now().getTime();
+    const category = normalizeCategoryKey(item.category ?? item.kind);
+
+    if (item.urgency !== "critical") {
+      if (this.isCategoryQuieted(category, nowMs)) {
+        return {
+          state,
+          action: "suppress_quieted",
+          wakeGpu: false,
+          notifyMobile: false,
+          queuedDigestSize: this.digest.length,
+          suppressedReason: "quieted_category",
+          item,
+        };
+      }
+      if (this.isCategoryInBackoff(category, nowMs)) {
+        this.pushDigest(item);
+        return {
+          state,
+          action: "queue_digest",
+          wakeGpu: false,
+          notifyMobile: false,
+          queuedDigestSize: this.digest.length,
+          suppressedReason: "category_backoff",
+          item,
+        };
+      }
+    }
 
     if (state === "gaming" || state === "deep_focus") {
       if (item.urgency === "critical") {
@@ -552,6 +777,7 @@ export class AttentionArbiter {
         wakeGpu: false,
         notifyMobile: false,
         queuedDigestSize: this.digest.length,
+        suppressedReason: "attention_state",
         item,
       };
     }
@@ -574,6 +800,7 @@ export class AttentionArbiter {
         wakeGpu: false,
         notifyMobile: false,
         queuedDigestSize: this.digest.length,
+        suppressedReason: "attention_state",
         item,
       };
     }
@@ -587,6 +814,7 @@ export class AttentionArbiter {
           wakeGpu: false,
           notifyMobile: false,
           queuedDigestSize: this.digest.length,
+          suppressedReason: "attention_state",
           item,
         };
       }
@@ -598,6 +826,7 @@ export class AttentionArbiter {
           wakeGpu: false,
           notifyMobile: false,
           queuedDigestSize: this.digest.length,
+          suppressedReason: "hourly_budget",
           item,
         };
       }
@@ -623,6 +852,7 @@ export class AttentionArbiter {
         wakeGpu: false,
         notifyMobile: false,
         queuedDigestSize: this.digest.length,
+        suppressedReason: "hourly_budget",
         item,
       };
     }

@@ -47,6 +47,7 @@ import {
 export interface ConnectorsSyncIpcDeps {
   config: ConfigStore;
   assertSettingsWindow: (event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent) => void;
+  assertDataUnlocked?: (action: string) => void;
   isDataLocked: () => boolean;
   settingsView: () => SettingsView;
   connectorsViewNow: () => ConnectorStatusView[];
@@ -89,6 +90,18 @@ export interface ConnectorsSyncIpcDeps {
   syncPairJoinCancel?: (ticket?: string) => boolean;
   syncRunNow?: () => Promise<SyncRunResultView>;
   syncUnpairPeer?: (peerId: string) => Promise<{ ok: boolean; peerId: string }>;
+  revokeDeviceEverywhere?: (
+    deviceId: string,
+    opts?: { reason?: string },
+  ) => Promise<{
+    ok: boolean;
+    deviceId: string;
+    existed?: boolean;
+    droppedSseStreams?: number;
+    droppedVoiceStreams?: number;
+    elapsedMs?: number;
+    gossipQueued?: boolean;
+  }>;
 }
 
 export function registerConnectorsSyncIpc(deps: ConnectorsSyncIpcDeps): void {
@@ -645,6 +658,51 @@ export function registerConnectorsSyncIpc(deps: ConnectorsSyncIpcDeps): void {
         return { ok: true, peerId: res.peerId, view: settingsView() };
       } catch (error) {
         return { ok: false, error: syncErrorMessage(error) };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    "settings:device-revoke-everywhere",
+    async (
+      event,
+      raw: unknown,
+    ): Promise<{
+      ok: boolean;
+      deviceId: string;
+      existed?: boolean;
+      droppedSseStreams?: number;
+      droppedVoiceStreams?: number;
+      elapsedMs?: number;
+      gossipQueued?: boolean;
+      error?: string;
+    }> => {
+      assertSettingsWindow(event);
+      if (deps.assertDataUnlocked) {
+        deps.assertDataUnlocked("revoking devices");
+      } else {
+        const locked = syncLockedError();
+        if (locked) return { ok: false, deviceId: "", error: locked };
+      }
+      const obj =
+        typeof raw === "object" && raw !== null && !Array.isArray(raw)
+          ? (raw as Record<string, unknown>)
+          : {};
+      const deviceId = typeof obj["deviceId"] === "string" ? obj["deviceId"].trim().slice(0, 120) : "";
+      const reason =
+        typeof obj["reason"] === "string" && obj["reason"].trim().length > 0
+          ? obj["reason"].trim().slice(0, 160)
+          : undefined;
+      if (!deviceId) {
+        return { ok: false, deviceId: "", error: "A valid device id is required to revoke." };
+      }
+      if (!deps.revokeDeviceEverywhere) {
+        return { ok: false, deviceId, error: "AstraDaemon is not running." };
+      }
+      try {
+        return await deps.revokeDeviceEverywhere(deviceId, reason ? { reason } : undefined);
+      } catch (error) {
+        return { ok: false, deviceId, error: syncErrorMessage(error) };
       }
     },
   );

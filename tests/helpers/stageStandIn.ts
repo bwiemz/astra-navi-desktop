@@ -190,6 +190,18 @@ export class StandInStage {
     this.note("setFocusCompanyMode", active);
     return { active, idlePreset: active ? "focused-stand" : "calm-breathe", fpsCap: active ? 15 : 30 };
   }
+  setCompanionStateEnums(input: unknown): void {
+    this.note("setCompanionStateEnums", input);
+  }
+  setWhisperPeek(active: boolean, side?: "left" | "right"): void {
+    this.note("setWhisperPeek", active, side);
+  }
+  setReducedMotion(reduced: boolean): void {
+    this.note("setReducedMotion", reduced);
+  }
+  setMissionPropActive(active: boolean): void {
+    this.note("setMissionPropActive", active);
+  }
   setHologramShader(...args: unknown[]): void {
     this.note("setHologramShader", ...args);
   }

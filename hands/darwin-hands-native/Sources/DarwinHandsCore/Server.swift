@@ -210,7 +210,8 @@ public final class DarwinHandsServer {
                         : NativeFrameConstants.flagNone
                     if !sendRpcOk(writeFrame: writeFrame, id: reqId, result: res, flags: flags) { return 0 }
                 case "media_state":
-                    let res = MacProbes.queryMediaState()
+                    let excludePids = Self.parseExcludePids(from: params)
+                    let res = MacProbes.queryMediaState(excludePids: excludePids)
                     if !sendRpcOk(writeFrame: writeFrame, id: reqId, result: res) { return 0 }
                 case "audio_capture_info", "audio-capture-info":
                     let res = MacProbes.audioCaptureInfo()
@@ -290,6 +291,17 @@ public final class DarwinHandsServer {
                 )
             }
         }
+    }
+
+    private static func parseExcludePids(from params: [String: Any]) -> Set<Int> {
+        var excluded = Set<Int>()
+        guard let rawList = params["excludePids"] as? [Any] else { return excluded }
+        for item in rawList {
+            if let pid = item as? Int, pid > 0, pid <= Int(Int32.max) {
+                excluded.insert(pid)
+            }
+        }
+        return excluded
     }
 
     private func sendError(writeFrame: (NativeFrame) -> Bool, code: String, message: String) -> Bool {

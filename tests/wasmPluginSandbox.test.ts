@@ -322,7 +322,21 @@ describe("Cross-Platform WebAssembly Plugin Sandbox (Wasmtime + WASI 0.3)", () =
     expect(relBlocked.ok).toBe(false);
     if (!relBlocked.ok) expect(relBlocked.reason).toMatch(/absolute/i);
 
-    // Version gating: Wasmtime 45 fails closed; Wasmtime 46+ passes with wasi03Supported: true.
+    // Version gating: Wasmtime < 24 fails closed; Wasmtime 24..45 is available for WASI 0.2 only
+    // (wasi03Supported: false); Wasmtime 46+ passes with wasi02Supported & wasi03Supported: true.
+    const ancientProbe = await probeWasmtime({
+      platform: "win32",
+      explicitBinaryPath: "C:\\Tools\\wasmtime.exe",
+      isRegularFile: () => true,
+      runExecFile: (_file, _args, _opts, cb) => {
+        cb(null, "wasmtime 23.0.1 (ancient)\n", "");
+      },
+      bypassCache: true,
+    });
+    expect(ancientProbe.available).toBe(false);
+    expect(ancientProbe.wasi02Supported).toBe(false);
+    expect(ancientProbe.wasi03Supported).toBe(false);
+
     const oldProbe = await probeWasmtime({
       platform: "win32",
       explicitBinaryPath: "C:\\Tools\\wasmtime.exe",
@@ -332,7 +346,8 @@ describe("Cross-Platform WebAssembly Plugin Sandbox (Wasmtime + WASI 0.3)", () =
       },
       bypassCache: true,
     });
-    expect(oldProbe.available).toBe(false);
+    expect(oldProbe.available).toBe(true);
+    expect(oldProbe.wasi02Supported).toBe(true);
     expect(oldProbe.wasi03Supported).toBe(false);
     expect(oldProbe.version).toBe("45.0.2");
     expect(oldProbe.reason).toMatch(/46\+/);

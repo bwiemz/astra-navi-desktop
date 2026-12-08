@@ -202,6 +202,13 @@ export const FORBIDDEN_BUNDLE_FIELDS = [
   "llamaServerToken",
   "llamaServerUrl",
   "expressiveGpuTts",
+  "expressive_gpu_tts",
+  "expressiveGpuTtsToken",
+  "expressiveTtsToken",
+  "expressiveTtsUrl",
+  "expressiveTtsHost",
+  "expressiveAuthToken",
+  "authTokenEnv",
   "lanTts",
   "lanTtsUrl",
   "lanTtsToken",
@@ -400,6 +407,8 @@ export interface LanTtsRedactionSource {
   bearerToken?: string | null;
   apiKey?: string | null;
   pinnedCertSha256?: string | null;
+  caCertPem?: string | null;
+  authTokenEnv?: string | null;
 }
 
 export interface ConfigRedactionSource {
@@ -606,6 +615,7 @@ export function collectConfigRedactionLists(
       src.bearerToken,
       src.apiKey,
       src.pinnedCertSha256,
+      src.caCertPem,
     ]),
     config.listeners?.localApi?.bearerToken,
     ...(config.listeners?.localApi?.tokens ?? []).map((t) => t?.token),

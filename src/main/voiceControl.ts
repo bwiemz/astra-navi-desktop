@@ -1,8 +1,21 @@
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { app, type BrowserWindow } from "electron";
+import type { DesktopApp } from "../core/apps.ts";
 import type { Brain } from "../core/brain.ts";
+import type { CompanionStateData } from "../core/companionState.ts";
 import type { Config, ConfigStore } from "../core/config.ts";
+import {
+  parseFastVoiceCommand,
+  tryHandleFastVoiceCommand,
+  warmFastVoiceEarcons,
+  type FastVoiceAudioFrame,
+  type FastVoiceCommandContext,
+  type FastVoiceCommandResult,
+  type FastVoiceLatencyTelemetry,
+  type FastVoiceTimerManager,
+} from "../core/fastVoiceCommands.ts";
+import type { GameWatch } from "../core/gameWatch.ts";
 import {
   dispatchVoiceCommand,
   type GuidedCoach,
@@ -15,7 +28,9 @@ import {
   type MayDownloadHelper,
 } from "../core/helperModels.ts";
 import { LANGUAGES, type LanguageCode } from "../core/languages.ts";
+import type { MissionInboxStore } from "../core/missionInbox.ts";
 import { modelsDir, resolveBundledRoot, voiceEnvPython } from "../core/paths.ts";
+import { TOOLS, toolVerdict } from "../core/permissions.ts";
 import type { ResourceGovernor } from "../core/resourceGovernor.ts";
 import {
   isDeicticUtterance,
@@ -37,9 +52,17 @@ import {
   extractExpressiveCues,
   type UserVocalTone,
 } from "../core/voice/expressiveAudio.ts";
-import { ExpressiveGpuTtsBackend } from "../core/voice/expressiveGpuTts.ts";
+import {
+  evaluateExpressiveGpuEligibility,
+  ExpressiveGpuTtsBackend,
+} from "../core/voice/expressiveGpuTts.ts";
 import { FullVoice } from "../core/voice/fullVoice.ts";
-import { Listener, type ListenerUtteranceAudioStats } from "../core/voice/listener.ts";
+import {
+  Listener,
+  type MoonshineV2StreamingGate,
+  SmartTurnV3EndpointDetector,
+  type ListenerUtteranceAudioStats,
+} from "../core/voice/listener.ts";
 import { configuredVoice } from "../core/voice/daemonVoice.ts";
 import { OnnxVoice } from "../core/voice/onnxVoice.ts";
 import { Speaker } from "../core/voice/speaker.ts";
@@ -71,16 +94,26 @@ const MAX_REF_SAMPLES = REF_SAMPLE_RATE * 4;
 const FILLER_SAMPLE_RATE = 24_000;
 /** Hard RAM ceiling for pre-cached `<50ms` character micro-fillers & earcons (`V-4a`). */
 export const MAX_FILLER_CACHE_BYTES = 2 * 1024 * 1024;
-const FILLER_COOLDOWN_MS = 1_600;
+const EARCON_COOLDOWN_MS = 1_600;
+/** Strict Panel UX Rule (Trap #2): tool/cold-KV wait must cross >= 650 ms before a voiced filler fires. */
+export const VOICED_FILLER_GRACE_MS = 650;
+/** Strict Panel UX Rule (Trap #2): >= 15 s cooldown between voiced micro-fillers. */
+export const VOICED_FILLER_COOLDOWN_MS = 15_000;
+/** Strict Panel UX Rule (Trap #2): 25 ms clickless crossfade abort the instant TTS frame 0 arrives. */
+export const FILLER_ABORT_CROSSFADE_MS = 25;
 
 export type MicroFillerKind = "wake" | "activity" | "ack" | "wakeup";
+export type VoicedFillerKind = "wake-voiced" | "activity-voiced";
 
 export interface PreCachedMicroFiller {
-  kind: MicroFillerKind;
+  kind: MicroFillerKind | VoicedFillerKind;
   samples: Float32Array;
   sampleRate: number;
   cues: ExpressiveCueFrame[];
   byteLength: number;
+  voiced?: boolean;
+  variantId?: string;
+  text?: string;
 }
 
 function synthesizeHarmonicEarcon(
@@ -109,42 +142,239 @@ function synthesizeHarmonicEarcon(
   return out;
 }
 
+/** Synthesizes a compact `<25 KB` voiced formant micro-utterance fallback (upgradable via TTS). */
+function synthesizeCompactVoicedFiller(
+  f0StartHz: number,
+  f0EndHz: number,
+  durationSec: number,
+  gain = 0.14,
+  sampleRate = FILLER_SAMPLE_RATE,
+): Float32Array {
+  const totalSamples = Math.max(512, Math.round(sampleRate * durationSec));
+  const out = new Float32Array(totalSamples);
+  let phase = 0;
+  for (let i = 0; i < totalSamples; i += 1) {
+    const p = i / totalSamples;
+    const f0 = f0StartHz + (f0EndHz - f0StartHz) * p;
+    phase += (2 * Math.PI * f0) / sampleRate;
+    const env = Math.sin(Math.PI * Math.pow(p, 0.75)) * Math.exp(-0.9 * p);
+    const voice =
+      0.58 * Math.sin(phase) +
+      0.27 * Math.sin(phase * 2.02) +
+      0.15 * Math.sin(phase * 3.05);
+    out[i] = voice * env * gain;
+  }
+  return out;
+}
+
+export function buildCharacterVoicedFillerPhrases(options: {
+  language?: LanguageCode;
+  userAddress?: string;
+  displayName?: string;
+} = {}): Record<VoicedFillerKind, readonly string[]> {
+  const lang = options.language ?? "en";
+  const addr = (options.userAddress ?? "").trim();
+  if (lang === "ja") {
+    const call = addr ? (addr === "Captain" ? "艦長" : addr) : "";
+    return {
+      "wake-voiced": [
+        call ? `はい、${call}？` : "はい？",
+        "聞いてるよ。",
+        "ここだよ？",
+        "ん、どうしたの？",
+      ],
+      "activity-voiced": [
+        "ちょっと待ってね…",
+        "今確認するね…",
+        "見てみるよ…",
+        "すぐ調べるね…",
+      ],
+    };
+  }
+  if (lang === "zh") {
+    const call = addr ? (addr === "Captain" ? "舰长" : addr) : "";
+    return {
+      "wake-voiced": [
+        call ? `在呢，${call}？` : "在呢？",
+        "我在听呢。",
+        "嗯，怎么啦？",
+        "随时待命。",
+      ],
+      "activity-voiced": [
+        "稍等一下…",
+        "我查一下…",
+        "正在看哦…",
+        "马上就好…",
+      ],
+    };
+  }
+  return {
+    "wake-voiced": [
+      addr ? `Yes, ${addr}?` : "Yes?",
+      addr ? `I'm listening, ${addr}.` : "I'm listening.",
+      "Right here.",
+      "Mm-hm?",
+    ],
+    "activity-voiced": [
+      "One second...",
+      "Let me check...",
+      "Looking into that...",
+      "Checking now...",
+    ],
+  };
+}
+
 /**
- * Pre-cached `<2 MB` RAM character micro-fillers & soft earcons (`V-4a`) played in `<50 ms`
- * on wake-word, tool-activity start, or Day-1 wake-up so Astra feels immediately alive.
+ * Pre-cached `<2 MB` RAM character micro-fillers & soft earcons (`V-4a` / `VO-2`):
+ * - Soft harmonic earcons (`"wake"`, `"activity"`, `"ack"`, `"wakeup"`) for inline wake & fast acks.
+ * - `>= 4` character-matched voiced variants per category (`"wake-voiced"`, `"activity-voiced"`)
+ *   with non-repeating rotation and strict `< 2 MB` RAM ceiling.
  */
 export class VoiceMicroFillerCache {
   private readonly clips = new Map<MicroFillerKind, PreCachedMicroFiller>();
-  readonly totalBytes: number;
+  private readonly voicedClips = new Map<VoicedFillerKind, PreCachedMicroFiller[]>();
+  private readonly lastVariantIdx = new Map<VoicedFillerKind, number>();
+  private cachedBytes = 0;
 
-  constructor() {
+  constructor(options: { language?: LanguageCode; userAddress?: string; displayName?: string } = {}) {
     const defs: Record<MicroFillerKind, { notes: readonly number[]; sec: number; gain: number }> = {
       wake: { notes: [587.33, 783.99], sec: 0.085, gain: 0.14 },
       activity: { notes: [440, 523.25], sec: 0.075, gain: 0.1 },
       ack: { notes: [523.25, 659.25], sec: 0.07, gain: 0.11 },
       wakeup: { notes: [523.25, 659.25, 783.99], sec: 0.1, gain: 0.15 },
     };
-    let bytes = 0;
     for (const [kind, def] of Object.entries(defs) as [
       MicroFillerKind,
       { notes: readonly number[]; sec: number; gain: number },
     ][]) {
       const samples = synthesizeHarmonicEarcon(def.notes, def.sec, def.gain, FILLER_SAMPLE_RATE);
       const cues = extractExpressiveCues(samples, FILLER_SAMPLE_RATE);
-      bytes += samples.byteLength;
       this.clips.set(kind, {
         kind,
         samples,
         sampleRate: FILLER_SAMPLE_RATE,
         cues,
         byteLength: samples.byteLength,
+        voiced: false,
       });
     }
-    this.totalBytes = bytes;
+    this.refreshCharacter(options);
+  }
+
+  get totalBytes(): number {
+    return this.cachedBytes;
+  }
+
+  private recomputeTotalBytes(): void {
+    let bytes = 0;
+    for (const clip of this.clips.values()) bytes += clip.byteLength;
+    for (const list of this.voicedClips.values()) {
+      for (const clip of list) bytes += clip.byteLength;
+    }
+    this.cachedBytes = bytes;
+  }
+
+  /** Rebuilds character-matched voiced filler variants (`>= 4` each) strictly within `MAX_FILLER_CACHE_BYTES`. */
+  refreshCharacter(options: {
+    language?: LanguageCode;
+    userAddress?: string;
+    displayName?: string;
+  } = {}): void {
+    const phrases = buildCharacterVoicedFillerPhrases(options);
+    const contours: Record<VoicedFillerKind, readonly [number, number, number][]> = {
+      "wake-voiced": [
+        [235, 310, 0.19],
+        [220, 275, 0.21],
+        [245, 295, 0.18],
+        [215, 290, 0.17],
+      ],
+      "activity-voiced": [
+        [215, 195, 0.22],
+        [225, 200, 0.23],
+        [210, 190, 0.22],
+        [230, 205, 0.2],
+      ],
+    };
+
+    for (const kind of ["wake-voiced", "activity-voiced"] as const) {
+      const list: PreCachedMicroFiller[] = [];
+      const texts = phrases[kind];
+      const shapes = contours[kind];
+      for (let i = 0; i < texts.length; i += 1) {
+        const shape = shapes[i % shapes.length] ?? [220, 240, 0.2];
+        const samples = synthesizeCompactVoicedFiller(
+          shape[0],
+          shape[1],
+          shape[2],
+          kind === "wake-voiced" ? 0.15 : 0.12,
+          FILLER_SAMPLE_RATE,
+        );
+        const cues = extractExpressiveCues(samples, FILLER_SAMPLE_RATE);
+        list.push({
+          kind,
+          samples,
+          sampleRate: FILLER_SAMPLE_RATE,
+          cues,
+          byteLength: samples.byteLength,
+          voiced: true,
+          variantId: `${kind}-${i}`,
+          text: texts[i] ?? "",
+        });
+      }
+      this.voicedClips.set(kind, list);
+      this.lastVariantIdx.delete(kind);
+    }
+    this.recomputeTotalBytes();
+  }
+
+  /**
+   * Optionally upgrades pre-cached voiced variants using a warmed TTS backend while staying
+   * strictly under `MAX_FILLER_CACHE_BYTES`. Never throws on failure.
+   */
+  async warmVoicedFromBackend(backend: VoiceBackend, language: LanguageCode): Promise<void> {
+    if (!backend.supports(language) || (backend.modelsMissing?.().length ?? 0) > 0) return;
+    for (const kind of ["wake-voiced", "activity-voiced"] as const) {
+      const list = this.voicedClips.get(kind);
+      if (!list) continue;
+      for (let i = 0; i < list.length; i += 1) {
+        const entry = list[i];
+        if (!entry?.text) continue;
+        try {
+          const audio = await backend.synthesize(entry.text, language);
+          if (audio.samples.length === 0) continue;
+          const projected = this.cachedBytes - entry.byteLength + audio.samples.byteLength;
+          if (projected > MAX_FILLER_CACHE_BYTES) continue;
+          list[i] = {
+            ...entry,
+            samples: audio.samples,
+            sampleRate: audio.sampleRate,
+            cues: extractExpressiveCues(audio.samples, audio.sampleRate),
+            byteLength: audio.samples.byteLength,
+          };
+          this.recomputeTotalBytes();
+        } catch {
+          // Keep compact fallback variant on synthesis failure.
+        }
+      }
+    }
   }
 
   get(kind: MicroFillerKind): PreCachedMicroFiller | null {
     return this.clips.get(kind) ?? null;
+  }
+
+  getVoicedVariants(kind: VoicedFillerKind): readonly PreCachedMicroFiller[] {
+    return this.voicedClips.get(kind) ?? [];
+  }
+
+  /** Returns the next character-matched voiced variant without repeating back-to-back. */
+  nextVoiced(kind: VoicedFillerKind): PreCachedMicroFiller | null {
+    const list = this.voicedClips.get(kind);
+    if (!list || list.length === 0) return null;
+    const prev = this.lastVariantIdx.get(kind) ?? -1;
+    const nextIdx = (prev + 1) % list.length;
+    this.lastVariantIdx.set(kind, nextIdx);
+    return list[nextIdx] ?? null;
   }
 }
 
@@ -329,6 +559,25 @@ export interface VoiceControllerDeps {
   guidedCoach?: GuidedCoach | (() => GuidedCoach | null);
   /** Optional custom voice command handlers merged into `dispatchVoiceCommand`. */
   voiceCommandHandlers?: Partial<VoiceCommandHandlers>;
+  /** Optional durable timer manager for zero-LLM fast voice timer commands. */
+  fastVoiceTimers?: FastVoiceTimerManager | (() => FastVoiceTimerManager | null);
+  /** Optional Mission Inbox store for zero-LLM fast voice status/stop/undo commands. */
+  missionInbox?: MissionInboxStore | (() => MissionInboxStore | null);
+  /** Optional GameWatch instance for fast-voice latency telemetry. */
+  gameWatch?: Pick<GameWatch, "current"> | (() => Pick<GameWatch, "current"> | null);
+  /** Optional lock-screen predicate preserving locked-screen security invariants on voice commands. */
+  isScreenLocked?: () => boolean;
+  /** Optional pending-approval predicate preserving approval invariants on voice commands. */
+  hasPendingApproval?: () => boolean;
+  /** Optional overrides and observers for desktop `tryHandleFastVoiceCommand` wiring. */
+  fastVoice?: {
+    listApps?: () => Promise<DesktopApp[]>;
+    openApp?: (id: string) => Promise<DesktopApp>;
+    checkAppPermission?: FastVoiceCommandContext["checkAppPermission"];
+    onAudioFrame?: (frame: FastVoiceAudioFrame) => void;
+    onResult?: (result: FastVoiceCommandResult) => void;
+    onTelemetry?: (telemetry: FastVoiceLatencyTelemetry) => void;
+  };
   /** Optional legacy software NLMS AEC override for tests (unused on default WebRTC-APM hot path). */
   aec?: NlmsEchoCanceller;
   /** Optional BargeInController override for tests. */
@@ -345,8 +594,8 @@ export interface VoiceControllerDeps {
   onCallHushingChange?: (signal: CallHushingSignal, state: CallHushingState | null) => void;
   /** Optional `V-4b` Expressive GPU TTS config getter (default-OFF, R-2 consent-gated). */
   expressiveGpuTtsConfig?: () => Partial<ExpressiveGpuTtsConfig> | undefined;
-  /** Optional `ResourceGovernor` consulted for `>= 16 GB` local GPU TTS eligibility. */
-  resourceGovernor?: ResourceGovernor;
+  /** Optional `ResourceGovernor` (or lazy getter) consulted for `>= 16 GB` GPU TTS & `onnxPool`. */
+  resourceGovernor?: ResourceGovernor | (() => ResourceGovernor | null);
   /** Optional live free GPU VRAM probe (bytes) for local expressive GPU TTS. */
   getFreeVramBytes?: () => Promise<number | null> | number | null;
   /** Optional Game Mode predicate (forces clean fallback to CPU Kokoro-82M). */
@@ -357,6 +606,14 @@ export interface VoiceControllerDeps {
   expressiveAuthToken?: string;
   /** Optional status observer for `V-4b` Expressive GPU TTS transitions. */
   onExpressiveTtsStatusChange?: (status: ExpressiveGpuTtsStatus) => void;
+  /** Optional local `CompanionState` getter modulating `parseProsodyScript()` delivery. */
+  companionState?: () => Pick<CompanionStateData, "mood" | "energy"> | null;
+  /** Optional `SmartTurnV3EndpointDetector` override for semantic end-of-turn detection. */
+  endpointDetector?: SmartTurnV3EndpointDetector;
+  /** Optional `MoonshineV2StreamingGate` override for stateful sliding-window ASR. */
+  streamingAsrGate?: MoonshineV2StreamingGate;
+  /** Optional voiced activity/wait grace timer in ms (clamped `>= 650 ms` per Panel UX Rule). */
+  voicedFillerGraceMs?: number;
 }
 
 export interface VoiceController {
@@ -385,8 +642,10 @@ export interface VoiceController {
   setSpeakerPlaying(speaking: boolean): void;
   /** Locks `BargeInController` and `Speaker` playback timelines to renderer `source.start()` ACKs. */
   ackPlaybackStart(ack: VoicePlaybackAck): void;
-  /** Plays a pre-cached `<50ms` character micro-filler/earcon from RAM (`V-4a`). */
+  /** Plays a pre-cached `<50ms` soft harmonic earcon from RAM (`V-4a`). */
   playMicroFiller(kind: MicroFillerKind): boolean;
+  /** Plays a character-matched voiced micro-filler variant subject to `>= 15 s` cooldown (`VO-2`). */
+  playVoicedFiller(kind: VoicedFillerKind): boolean;
   onBrainEvent(event: BrainEvent): void;
   nameRequired(): boolean;
   listening(): boolean;
@@ -394,6 +653,9 @@ export interface VoiceController {
   speaker(): Speaker | null;
   listener(): Listener | null;
   voiceBackend(): VoiceBackend | null;
+  endpointDetector(): SmartTurnV3EndpointDetector | null;
+  streamingAsrGate(): MoonshineV2StreamingGate | null;
+  fillerCache(): VoiceMicroFillerCache;
   designedVoices(): string[];
   fullVoiceReady(): boolean;
   lastBargeIn(): BargeInSnapshot | null;
@@ -419,6 +681,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   let speaker: Speaker | null = null;
   let listener: Listener | null = null;
   let voiceBackend: VoiceBackend | null = null;
+  let activeEndpointDetector: SmartTurnV3EndpointDetector | null = null;
+  let activeStreamingAsrGate: MoonshineV2StreamingGate | null = null;
   let designedVoices: string[] = [];
   let fullVoiceReady = false;
   let rebuildingVoice = false;
@@ -437,13 +701,25 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   let interruptedForCurrentSpeech = false;
   let pendingSpatialContext: SpatialContext | null = null;
   let pendingSpatialPromise: Promise<SpatialContext | null> | null = null;
+  let spatialCaptureGen = 0;
   let currentMood: Mood = "neutral";
-  let lastFillerAtMs = 0;
+  let lastUserVocalTone: UserVocalTone = "neutral";
+  let lastEarconAtMs = 0;
+  let lastVoicedFillerAtMs = Number.NEGATIVE_INFINITY;
+  let activeFillerEndMs = 0;
+  let hasEmittedAudioForTurn = false;
+  let voicedFillerTimer: ReturnType<typeof setTimeout> | null = null;
   let explicitPushToTalk = false;
   let gameModeActive = false;
+  const voicedGraceMs = Math.max(
+    VOICED_FILLER_GRACE_MS,
+    Math.round(deps.voicedFillerGraceMs ?? VOICED_FILLER_GRACE_MS),
+  );
+  const pendingPermissionIds = new Set<string>();
   const MAX_TONE_PCM_SAMPLES = 16_000 * 5;
   let utterancePcmChunks: Float32Array[] = [];
   let utterancePcmSamples = 0;
+  let pendingVadTrimmedAudio: Float32Array | null = null;
   let activeCallHushingMonitor: CallHushingMonitor | null = deps.callHushingMonitor ?? null;
   let callHushingSignalState: CallHushingSignal = activeCallHushingMonitor
     ? activeCallHushingMonitor.getSignal()
@@ -453,11 +729,22 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   const legacyAec = deps.aec;
   const legacyRefRing = legacyAec ? new PlaybackReferenceRing() : null;
   const bargeIn = deps.bargeInController ?? new BargeInController();
-  const fillerCache = new VoiceMicroFillerCache();
+  const fillerCache = new VoiceMicroFillerCache({
+    language: deps.config.value.language,
+    userAddress: deps.config.value.character?.userAddress,
+    displayName: deps.config.value.character?.displayName,
+  });
+  warmFastVoiceEarcons();
   const nowDate = deps.now ?? (() => new Date());
+  const nowMs = (): number => nowDate().getTime();
+  const resolveResourceGovernor = (): ResourceGovernor | null =>
+    (typeof deps.resourceGovernor === "function"
+      ? deps.resourceGovernor()
+      : deps.resourceGovernor) ?? null;
   const currentProsody = (): ProsodyHints => ({
     ...computeProsodyModulation(currentMood, { lateNight: isLateNightHour(nowDate()) }),
     mood: currentMood,
+    ...(lastUserVocalTone !== "neutral" ? { userVocalTone: lastUserVocalTone } : {}),
   });
   const fallbackSpatialBinder = new SpatialContextBinder({
     getCursorPosition: deps.getCursorPosition ?? readElectronCursorPosition,
@@ -467,6 +754,14 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     fallbackSpatialBinder;
   const resolveGuidedCoach = (): GuidedCoach | undefined =>
     (typeof deps.guidedCoach === "function" ? deps.guidedCoach() : deps.guidedCoach) ?? undefined;
+  const resolveFastVoiceTimers = (): FastVoiceTimerManager | null =>
+    (typeof deps.fastVoiceTimers === "function"
+      ? deps.fastVoiceTimers()
+      : deps.fastVoiceTimers) ?? null;
+  const resolveMissionInbox = (): MissionInboxStore | null =>
+    (typeof deps.missionInbox === "function" ? deps.missionInbox() : deps.missionInbox) ?? null;
+  const resolveGameWatch = (): Pick<GameWatch, "current"> | null =>
+    (typeof deps.gameWatch === "function" ? deps.gameWatch() : deps.gameWatch) ?? null;
   /** Rebuilds of the voice wait their turn here, so two never overlap and leave a server behind. */
   let voiceRebuild: Promise<void> = Promise.resolve();
 
@@ -510,8 +805,33 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     return !nameRequired() || now - lastNamedAt < NAMELESS_FOLLOW_UPS_MS;
   }
 
+  function cancelVoicedActivityFiller(): void {
+    if (voicedFillerTimer !== null) {
+      clearTimeout(voicedFillerTimer);
+      voicedFillerTimer = null;
+    }
+  }
+
+  function scheduleVoicedActivityFiller(): void {
+    if (voicedFillerTimer !== null) return;
+    if (!speakThisReply || voiceMuted || hasEmittedAudioForTurn) return;
+    if (deps.config.value.voice.speak === "never" || deps.config.value.doNotDisturb) return;
+    if (callHushingSignalState.active && !explicitPushToTalk) return;
+    voicedFillerTimer = setTimeout(() => {
+      voicedFillerTimer = null;
+      if (!speakThisReply || voiceMuted || hasEmittedAudioForTurn) return;
+      if (speakerPlaying || (speaker && !speaker.quiet)) return;
+      playVoicedFiller("activity-voiced");
+    }, voicedGraceMs);
+    if (typeof voicedFillerTimer === "object" && "unref" in voicedFillerTimer) {
+      voicedFillerTimer.unref();
+    }
+  }
+
   function stopSpeaking(): void {
     // Also for the rest of this reply: text still arriving after a stop must stay unspoken.
+    cancelVoicedActivityFiller();
+    activeFillerEndMs = 0;
     speakThisReply = false;
     trackTts = false;
     speaker?.stop();
@@ -554,9 +874,18 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   function clearUtterancePcm(): void {
     utterancePcmChunks = [];
     utterancePcmSamples = 0;
+    pendingVadTrimmedAudio = null;
   }
 
-  function takeUtterancePcm(): Float32Array {
+  function takeUtteranceTonePcm(): Float32Array {
+    // Prefer `Listener`'s VAD-trimmed utterance PCM so pre-speech room noise cannot skew vocal
+    // tone classification; fall back to the bounded raw PCM ring only when VAD audio is absent.
+    const vadAudio =
+      pendingVadTrimmedAudio && pendingVadTrimmedAudio.length > 0 ? pendingVadTrimmedAudio : null;
+    if (vadAudio) {
+      clearUtterancePcm();
+      return vadAudio;
+    }
     if (utterancePcmSamples === 0 || utterancePcmChunks.length === 0) {
       clearUtterancePcm();
       return new Float32Array(0);
@@ -576,7 +905,53 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   }
 
   function expressiveTtsStatus(): ExpressiveGpuTtsStatus | null {
-    return voiceBackend instanceof ExpressiveGpuTtsBackend ? voiceBackend.status() : null;
+    if (voiceBackend instanceof ExpressiveGpuTtsBackend) {
+      return voiceBackend.status();
+    }
+    const rawCfg = deps.expressiveGpuTtsConfig?.() ?? deps.config.value.voice.expressiveGpuTts;
+    if (!rawCfg) return null;
+    const merged: ExpressiveGpuTtsConfig = {
+      enabled: false,
+      userConsented: false,
+      mode: "off",
+      engine: "qwen3-tts",
+      endpointUrl: "",
+      model: "qwen3-tts-0.6b",
+      voice: "astra",
+      sampleRate: 24_000,
+      responseFormat: "pcm_s16le",
+      pinnedCertSha256: "",
+      timeoutMs: 12_000,
+      minVramGb: 16,
+      minFreeVramGb: 2.0,
+      allowBelow16GbOverride: false,
+      ...rawCfg,
+    };
+    const elig = evaluateExpressiveGpuEligibility({
+      config: merged,
+      resourceGovernor: resolveResourceGovernor() ?? undefined,
+      gameModeActive: gameModeActive || deps.isGameModeActive?.() === true,
+      offline: deps.isOffline?.() === true,
+    });
+    return {
+      enabled: merged.enabled,
+      userConsented: merged.userConsented,
+      mode: merged.mode,
+      engine: merged.engine,
+      activeBackend: "onnx-fallback",
+      endpointHost: elig.endpoint.host,
+      endpointScope: elig.endpoint.scope,
+      tlsPinned: elig.endpoint.pinnedSha256.length === 64,
+      pinPrefix:
+        elig.endpoint.pinnedSha256.length === 64 ? elig.endpoint.pinnedSha256.slice(0, 12) : null,
+      vramTier: elig.vramTier,
+      gpuEligible: elig.eligible,
+      gameModeYielded: gameModeActive || deps.isGameModeActive?.() === true,
+      lastFallbackReason: elig.reason,
+      lastError: null,
+      lastLatencyMs: null,
+      updatedAtMs: nowMs(),
+    };
   }
 
   function playMicroFiller(kind: MicroFillerKind): boolean {
@@ -591,11 +966,11 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     if (deps.config.value.voice.speak === "never") return false;
     if (deps.config.value.doNotDisturb && kind === "activity") return false;
     if (speakerPlaying && kind !== "wake") return false;
-    const nowMs = Date.now();
-    if (kind !== "wakeup" && nowMs - lastFillerAtMs < FILLER_COOLDOWN_MS) return false;
+    const currentTime = nowMs();
+    if (kind !== "wakeup" && currentTime - lastEarconAtMs < EARCON_COOLDOWN_MS) return false;
     const clip = fillerCache.get(kind);
     if (!clip) return false;
-    lastFillerAtMs = nowMs;
+    lastEarconAtMs = currentTime;
     const { gainScale } = currentProsody();
     sendVoice({
       type: "audio",
@@ -604,6 +979,35 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       cues: clip.cues,
       gainScale,
       isFiller: true,
+      voiced: false,
+    });
+    return true;
+  }
+
+  function playVoicedFiller(kind: VoicedFillerKind): boolean {
+    if (voiceMuted) return false;
+    if (callHushingSignalState.active && !explicitPushToTalk) return false;
+    if (deps.config.value.voice.speak === "never") return false;
+    if (deps.config.value.doNotDisturb && kind === "activity-voiced") return false;
+    if (speakerPlaying && kind !== "wake-voiced") return false;
+    const currentTime = nowMs();
+    if (currentTime - lastVoicedFillerAtMs < VOICED_FILLER_COOLDOWN_MS) return false;
+    const clip = fillerCache.nextVoiced(kind);
+    if (!clip) return false;
+    lastVoicedFillerAtMs = currentTime;
+    const durationMs = (clip.samples.length / Math.max(1, clip.sampleRate)) * 1000;
+    activeFillerEndMs = currentTime + durationMs;
+    const { gainScale } = currentProsody();
+    sendVoice({
+      type: "audio",
+      samples: clip.samples,
+      sampleRate: clip.sampleRate,
+      cues: clip.cues,
+      ...(clip.text ? { text: clip.text } : {}),
+      gainScale,
+      isFiller: true,
+      voiced: true,
+      ...(clip.variantId ? { fillerVariantId: clip.variantId } : {}),
     });
     return true;
   }
@@ -616,10 +1020,13 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   }
 
   function captureSpatialForTurn(): Promise<SpatialContext | null> {
+    const gen = ++spatialCaptureGen;
     const captureTask = resolveSpatialBinder()
       .capture()
       .then((ctx) => {
-        pendingSpatialContext = ctx;
+        if (gen === spatialCaptureGen) {
+          pendingSpatialContext = ctx;
+        }
         return ctx;
       })
       .catch(() => null);
@@ -657,6 +1064,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     // A-3b: During an active OS call (Discord, Zoom, Meet, Teams, etc.), automatically hush
     // always-listening / wake-word interruptions while still allowing explicit push-to-talk / click.
     if (callHushingSignalState.active && nameRequired() && !explicitPushToTalk) {
+      clearUtterancePcm();
       return;
     }
     if (process.env["AI_CHAN_DEBUG"]) console.log(`[debug] heard: ${JSON.stringify(text)}`);
@@ -676,7 +1084,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
             : {}),
           ...(deps.minWakeSnrDb !== undefined ? { minSnrDb: deps.minWakeSnrDb } : {}),
         });
-        if (!gate.accepted) return;
+        if (!gate.accepted) {
+          clearUtterancePcm();
+          return;
+        }
         rest = gate.remainder;
       } else {
         rest = afterWakeName(
@@ -686,7 +1097,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         );
       }
       // Not addressed to her, and not a follow-up to what she just said: not for her.
-      if (rest === null && !conversationOpen()) return;
+      if (rest === null && !conversationOpen()) {
+        clearUtterancePcm();
+        return;
+      }
       if (rest !== null) {
         // Her name was said: come forward, wherever she was.
         const window = deps.mainWindow();
@@ -694,24 +1108,37 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         lastNamedAt = Date.now();
         conversationOpenUntil = Date.now() + CONVERSATION_WINDOW_MS;
         if (rest.length === 0) {
-          // Just her name. Answer at once, without waiting on a whole reply, and listen.
-          playMicroFiller("wake");
+          // Standalone wake (`"Hey Astra"`): play a pre-cached character-matched voiced filler
+          // REPLACING `speaker.say(wakeReplyFor(...))` (NEVER BOTH — zero double-speak!).
+          // If voiced cooldown is active, emit only the soft harmonic earcon.
+          clearUtterancePcm();
           sendVoice({ type: "heard", text, noReply: true });
-          if (!voiceMuted && speaker?.canSpeak) {
-            speaker.say(
-              wakeReplyFor(deps.config.value.language, deps.config.value.character.userAddress),
-            );
+          if (!voiceMuted && deps.config.value.voice.speak !== "never") {
+            const voicedPlayed = playVoicedFiller("wake-voiced");
+            if (!voicedPlayed) {
+              playMicroFiller("wake");
+            }
           }
           return;
         }
+        // Inline wake (`"Hey Astra, what time is it?"`): soft harmonic earcon ONLY (never voiced filler).
         playMicroFiller("wake");
         said = rest;
       }
     }
     conversationOpenUntil = Date.now() + CONVERSATION_WINDOW_MS;
 
+    // Snapshot VAD-trimmed utterance PCM synchronously before any await so a subsequent
+    // utterance cannot overwrite or bleed into this turn's vocal tone classification.
+    const capturedPcm = takeUtteranceTonePcm();
+
     // O-3a: Do NOT intercept "show me how to ..." before Brain — let Brain answer directly.
     // Only route step navigation commands when an explicit GuidedCoach session is already active.
+    const isLocked = deps.isScreenLocked?.() === true;
+    const isHandsOff = deps.config.value.handsOff === true;
+    const pendingApproval =
+      pendingPermissionIds.size > 0 || deps.hasPendingApproval?.() === true;
+    const parsedFast = parseFastVoiceCommand(said);
     const activeCoach = resolveGuidedCoach();
     const coachActive = activeCoach?.getSession()?.active === true;
     const commandHandlers: VoiceCommandHandlers = {
@@ -723,25 +1150,168 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
             coachStop: () => activeCoach.stop(),
           }
         : {}),
-      stopListening: () => setListening(false),
-      setHandsOff: (enabled) => deps.config.update({ handsOff: enabled }),
+      // Route mute/unmute variants to `tryHandleFastVoiceCommand` so `muteState()` and
+      // instant earcons stay consistent; keep "stop listening" / "go to sleep" routed here.
+      ...(parsedFast?.kind === "mute" ? {} : { stopListening: () => setListening(false) }),
+      // Preserve lock-screen security: allow fail-closed "hands off", block "resume hands" while locked.
+      setHandsOff: (enabled) => {
+        if (isLocked && !enabled) return;
+        return deps.config.update({ handsOff: enabled });
+      },
       ...deps.voiceCommandHandlers,
     };
     const cmdResult = await dispatchVoiceCommand(said, commandHandlers);
     if (cmdResult.handled) {
+      spatialCaptureGen += 1;
+      pendingSpatialPromise = null;
+      pendingSpatialContext = null;
       sendVoice({ type: "heard", text: said, noReply: true });
       return;
     }
 
-    if (pendingSpatialPromise) {
-      await Promise.race([
-        pendingSpatialPromise,
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 800)),
-      ]);
-      pendingSpatialPromise = null;
+    // Zero-LLM desktop fast voice command path (< 30 ms): handles safe deterministic local
+    // commands (mute/unmute, quiet/stop, quick status, timers, permitted app launches) without
+    // hitting the LLM while strictly preserving handsOff / screen-locked / approval invariants.
+    if (parsedFast) {
+      const blockedByLock =
+        isLocked &&
+        !(parsedFast.kind === "stop" || (parsedFast.kind === "mute" && parsedFast.muted));
+      const blockedMutation =
+        (parsedFast.kind === "undo" && (isHandsOff || pendingApproval)) ||
+        (parsedFast.kind === "timer" && parsedFast.subcommand !== "status" && pendingApproval);
+      if (blockedByLock || blockedMutation) {
+        spatialCaptureGen += 1;
+        pendingSpatialPromise = null;
+        pendingSpatialContext = null;
+        sendVoice({ type: "heard", text: said, noReply: true });
+        return;
+      }
+
+      const timers = resolveFastVoiceTimers();
+      const missionInbox =
+        isLocked || (pendingApproval && parsedFast.kind !== "task_status")
+          ? null
+          : resolveMissionInbox();
+      const gameWatch = resolveGameWatch();
+      const canEmitFastAudio =
+        !voiceMuted &&
+        !isLocked &&
+        deps.config.value.voice.speak !== "never" &&
+        !(callHushingSignalState.active && !explicitPushToTalk);
+      const canSpeakFastReply =
+        canEmitFastAudio &&
+        speaker?.canSpeak === true &&
+        (voiceBackend?.modelsMissing?.().length ?? 0) === 0;
+
+      const fastResult = await tryHandleFastVoiceCommand(said, {
+        source: "voice",
+        timers,
+        missionInbox,
+        gameWatch,
+        setMuted: (muted, target) => {
+          setMuted({
+            ...(target === "mic" || target === "all" ? { mic: muted } : {}),
+            ...(target === "voice" || target === "all" ? { voice: muted } : {}),
+          });
+          deps.rebuildTrayMenu();
+        },
+        stopSpeaking: () => {
+          stopSpeaking();
+        },
+        interruptTurn: () => {
+          if (!pendingApproval && !isLocked) {
+            deps.interruptBrain();
+          }
+        },
+        policyContext: () =>
+          deps.brain()?.standingPolicy?.() ?? {
+            workspace: process.cwd(),
+            handsOff: isHandsOff,
+          },
+        checkAppPermission: async (targetApp) => {
+          if (isLocked) {
+            return { decision: "refuse", reason: "The screen is locked." };
+          }
+          if (isHandsOff) {
+            return { decision: "refuse", reason: "Hands-off mode is enabled." };
+          }
+          if (pendingApproval) {
+            return {
+              decision: "ask",
+              reason: "An approval request is already waiting for your decision.",
+            };
+          }
+          if (deps.fastVoice?.checkAppPermission) {
+            return deps.fastVoice.checkAppPermission(targetApp);
+          }
+          const policy = deps.brain()?.standingPolicy?.() ?? {
+            workspace: process.cwd(),
+            handsOff: isHandsOff,
+          };
+          const verdict = await toolVerdict(TOOLS.openApp, { id: targetApp.id }, policy);
+          return verdict.decision === "allow"
+            ? { decision: "allow" }
+            : { decision: "ask", reason: verdict.reason };
+        },
+        ...(deps.fastVoice?.listApps ? { listApps: deps.fastVoice.listApps } : {}),
+        ...(deps.fastVoice?.openApp ? { openApp: deps.fastVoice.openApp } : {}),
+        onAudioFrame: (frame) => {
+          deps.fastVoice?.onAudioFrame?.(frame);
+          if (!canEmitFastAudio) return;
+          sendVoice({
+            type: "audio",
+            samples: frame.samples,
+            sampleRate: frame.sampleRate,
+            cues: extractExpressiveCues(frame.samples, frame.sampleRate),
+            gainScale: currentProsody().gainScale,
+            isFiller: true,
+          });
+        },
+        speakShortPhrase: (reply) => {
+          if (!canSpeakFastReply || voiceMuted) return;
+          speaker?.say(reply);
+        },
+        ...(deps.fastVoice?.onTelemetry ? { onTelemetry: deps.fastVoice.onTelemetry } : {}),
+      });
+
+      if (fastResult.matched) {
+        deps.fastVoice?.onResult?.(fastResult);
+        spatialCaptureGen += 1;
+        pendingSpatialPromise = null;
+        pendingSpatialContext = null;
+        sendVoice({ type: "heard", text: said, noReply: true });
+        return;
+      }
     }
-    const spatial = pendingSpatialContext;
-    pendingSpatialContext = null;
+
+    // Check deictic intent BEFORE awaiting slow spatial capture (up to 800 ms) so normal
+    // non-deictic voice turns never block on UIA / window-under-cursor probes.
+    const deictic = isDeicticUtterance(said);
+    let spatial: SpatialContext | null = null;
+    if (deictic) {
+      if (pendingSpatialPromise) {
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        try {
+          const raced = await Promise.race([
+            pendingSpatialPromise,
+            new Promise<null>((resolve) => {
+              timer = setTimeout(() => resolve(null), 800);
+            }),
+          ]);
+          if (raced) pendingSpatialContext = raced;
+        } finally {
+          if (timer !== null) clearTimeout(timer);
+        }
+        pendingSpatialPromise = null;
+      }
+      spatial = pendingSpatialContext;
+      pendingSpatialContext = null;
+      spatialCaptureGen += 1;
+    } else {
+      spatialCaptureGen += 1;
+      pendingSpatialPromise = null;
+      pendingSpatialContext = null;
+    }
 
     const now = Date.now();
     const barge = lastBargeInSnapshot;
@@ -756,10 +1326,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     // provider off this computer it would leave with the words: "what is the weather" must
     // not carry the title of whatever happened to be under the pointer.
     if (
+      deictic &&
       spatial &&
       !spatial.stale &&
-      now - spatial.capturedAtMs <= SPATIAL_CAPTURE_FRESH_MS &&
-      isDeicticUtterance(said)
+      now - spatial.capturedAtMs <= SPATIAL_CAPTURE_FRESH_MS
     ) {
       const formatted = resolveSpatialBinder().formatForPrompt(spatial);
       if (formatted) {
@@ -768,9 +1338,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     }
 
     sendVoice({ type: "heard", text: said });
-    const capturedPcm = takeUtterancePcm();
     const toneRes =
       capturedPcm.length >= 4_000 ? classifyUserVocalTone(capturedPcm, REF_SAMPLE_RATE) : null;
+    lastUserVocalTone =
+      toneRes && toneRes.tone !== "neutral" && toneRes.confidence > 0 ? toneRes.tone : "neutral";
     const localBrain = deps.brain();
     const spokenOpts = {
       spoken: true as const,
@@ -875,14 +1446,19 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         voice: builtInVoiceFor(voice),
         speed: voice.speed,
         mayDownload: mayDownloadHelper,
+        resourceGovernor: resolveResourceGovernor,
       });
+    const configExpressive = voice.expressiveGpuTts;
+    const effectiveExpressiveGetter =
+      deps.expressiveGpuTtsConfig ??
+      (configExpressive?.enabled ? () => deps.config.value.voice.expressiveGpuTts : undefined);
     voiceBackend = deps.createBackendOverride
       ? deps.createBackendOverride()
       : useLegacyPython
         ? new FullVoice({
             ...full,
             mayDownload: mayDownloadHelper,
-            resourceGovernor: deps.resourceGovernor,
+            resourceGovernor: resolveResourceGovernor() ?? undefined,
           })
         : qwenTtsUrl && voice.engine === "full"
           ? new Qwen3StreamingTtsBackend({
@@ -890,11 +1466,11 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
               speaker: voice.design || voice.name,
               yieldFallbackBackend: createOnnxFallback(),
             })
-          : deps.expressiveGpuTtsConfig
+          : effectiveExpressiveGetter
             ? new ExpressiveGpuTtsBackend({
-                config: deps.expressiveGpuTtsConfig,
+                config: effectiveExpressiveGetter,
                 fallbackBackend: createOnnxFallback(),
-                resourceGovernor: deps.resourceGovernor,
+                resourceGovernor: resolveResourceGovernor,
                 getFreeVramBytes: deps.getFreeVramBytes,
                 isGameModeActive: () => gameModeActive || deps.isGameModeActive?.() === true,
                 isOffline: deps.isOffline,
@@ -903,12 +1479,30 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
               })
             : createOnnxFallback();
     toldVoiceModelsMissing = "";
+    fillerCache.refreshCharacter({
+      language,
+      userAddress: deps.config.value.character?.userAddress,
+      displayName: deps.config.value.character?.displayName,
+    });
 
     speaker = new Speaker({
       backend: voiceBackend,
       language,
+      firstClauseFlush: true,
       getProsody: currentProsody,
+      getCompanionState: deps.companionState,
+      getUserVocalTone: () => lastUserVocalTone,
       onAudio: (samples, sampleRate, meta) => {
+        // Cancel any pending activity/cold-KV filler timer & trigger 25 ms crossfade abort if a
+        // voiced filler is currently playing the instant real TTS frame 0 arrives!
+        cancelVoicedActivityFiller();
+        hasEmittedAudioForTurn = true;
+        if (activeFillerEndMs > 0 && nowMs() < activeFillerEndMs) {
+          activeFillerEndMs = 0;
+          sendVoice({ type: "stop", fadeOutMs: FILLER_ABORT_CROSSFADE_MS });
+        } else {
+          activeFillerEndMs = 0;
+        }
         const durationMs = (samples.length / Math.max(1, sampleRate)) * 1000;
         legacyRefRing?.push(samples, sampleRate);
         if (meta?.text) {
@@ -946,10 +1540,23 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         else sendVoice({ type: "error", message: `She could not speak: ${message}` });
       },
     });
+    const recogniseLang = LANGUAGES[language].recognise;
+    activeEndpointDetector =
+      deps.endpointDetector ??
+      new SmartTurnV3EndpointDetector({
+        resourceGovernor: resolveResourceGovernor,
+      });
+    // Streaming ASR gate is opt-in (provided via `deps.streamingAsrGate` when Moonshine v2
+    // streaming is enabled) so default batch Moonshine Base runs once per committed utterance
+    // instead of re-decoding the full window every 160 ms.
+    activeStreamingAsrGate = deps.streamingAsrGate ?? null;
     listener = new Listener({
       cacheDir,
       mayDownload: mayDownloadHelper,
-      language: LANGUAGES[language].recognise,
+      language: recogniseLang,
+      resourceGovernor: resolveResourceGovernor,
+      endpointDetector: activeEndpointDetector,
+      ...(activeStreamingAsrGate ? { streamingAsrGate: activeStreamingAsrGate } : {}),
       ...(legacyAec && legacyRefRing
         ? {
             aec: legacyAec,
@@ -966,11 +1573,18 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         if (listening) sendVoice({ type: "state", state });
       },
       onSpeechStart: () => {
+        pendingVadTrimmedAudio = null;
         void captureSpatialForTurn();
         // Talking over her while she is speaking interrupts her, the way it would with a
         // person. While she is silently working, speech is just the next thing to answer:
         // a noise in the room must not cancel a running task or an approval question.
         triggerSpeechInterruption();
+      },
+      onUtteranceAudio: async (audio) => {
+        // Capture `Listener`'s VAD-trimmed 16 kHz utterance PCM for vocal tone classification
+        // without pre-speech room noise, then return `false` so cascaded STT proceeds normally.
+        pendingVadTrimmedAudio = audio;
+        return false;
       },
       onUtterance: (text, sttMs, _speaker, audioStats) => {
         void handleUtterance(text, sttMs, audioStats);
@@ -986,6 +1600,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     stopSpeaking();
     rebuildingVoice = true;
     try {
+      await listener?.dispose();
       await voiceBackend?.dispose();
       await buildVoice();
       if ((prevWasOnnx && !(voiceBackend instanceof OnnxVoice)) || deps.config.value.voice.speak === "never") {
@@ -1086,6 +1701,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       case "status":
         if (event.state === "thinking") {
           interruptedForCurrentSpeech = false;
+          hasEmittedAudioForTurn = false;
           stopSpeaking(); // a new reply replaces whatever she was still saying
           const policy = deps.config.value.voice.speak;
           const hushedProactive = callHushingSignalState.active && event.initiated;
@@ -1111,11 +1727,24 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
             window.showInactive();
           }
           replyWasInitiated = event.initiated;
+          // Cold-KV wait grace timer (`>= 650 ms`): only fires a voiced filler if the user is
+          // waiting in silence past the grace threshold.
+          if (speakThisReply && !event.initiated) {
+            scheduleVoicedActivityFiller();
+          }
         } else {
+          cancelVoicedActivityFiller();
+          pendingPermissionIds.clear();
           if (speakThisReply) speaker?.end();
           // After she spoke first, speech in the room is not a reply to her until her name is said.
           if (!replyWasInitiated) conversationOpenUntil = Date.now() + CONVERSATION_WINDOW_MS;
         }
+        break;
+      case "permission":
+        pendingPermissionIds.add(event.request.id);
+        break;
+      case "permission-resolved":
+        pendingPermissionIds.delete(event.id);
         break;
       case "mood":
         currentMood = event.mood;
@@ -1124,12 +1753,12 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         if (speakThisReply) speaker?.push(event.delta);
         break;
       case "activity":
-        // A tool is about to run: say what she has written so far and emit a subtle `<50ms`
-        // micro-filler earcon when silent so the user gets immediate acoustic feedback.
+        // A tool is about to run: flush spoken prefix, and arm the `>= 650 ms` grace timer so
+        // fast tools stay silent while long tool waits emit a character-matched voiced filler.
         if (speakThisReply) {
           speaker?.end();
           if (!speakerPlaying && speaker?.quiet) {
-            playMicroFiller("activity");
+            scheduleVoicedActivityFiller();
           }
         }
         break;
@@ -1146,7 +1775,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   async function releaseIdleMemory(): Promise<void> {
     if (speaker && !speaker.quiet) return;
     await speaker?.restIfQuiet().catch(() => undefined);
-    if (voiceBackend instanceof OnnxVoice) {
+    if (voiceBackend instanceof OnnxVoice || voiceBackend instanceof ExpressiveGpuTtsBackend) {
       await OnnxVoice.disposeSharedEngines();
     } else if (voiceBackend instanceof Qwen3StreamingTtsBackend) {
       await voiceBackend.yieldGpu();
@@ -1175,8 +1804,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   }
 
   async function dispose(): Promise<void> {
+    cancelVoicedActivityFiller();
     unsubscribeCallHushing?.();
     await voiceRebuild.catch(() => undefined);
+    await listener?.dispose();
     await voiceBackend?.dispose();
     await OnnxVoice.disposeSharedEngines();
   }
@@ -1200,6 +1831,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     setSpeakerPlaying,
     ackPlaybackStart,
     playMicroFiller,
+    playVoicedFiller,
     onBrainEvent,
     nameRequired,
     listening: () => listening,
@@ -1207,6 +1839,9 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     speaker: () => speaker,
     listener: () => listener,
     voiceBackend: () => voiceBackend,
+    endpointDetector: () => activeEndpointDetector,
+    streamingAsrGate: () => activeStreamingAsrGate,
+    fillerCache: () => fillerCache,
     designedVoices: () => designedVoices,
     fullVoiceReady: () => fullVoiceReady,
     lastBargeIn: () => lastBargeInSnapshot,

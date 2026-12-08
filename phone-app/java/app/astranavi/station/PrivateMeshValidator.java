@@ -1,5 +1,9 @@
 package app.astranavi.station;
 
+import android.content.Context;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import java.net.URI;
 import java.util.Locale;
@@ -13,10 +17,9 @@ import java.util.regex.Pattern;
  *   DER SHA-256 certificate fingerprint.
  * - Accepts ONLY https:// endpoints targeting private mesh addresses:
  *   Tailscale CGNAT (100.64.0.0/10), Tailscale MagicDNS (*.ts.net), WireGuard / LAN RFC1918
- *   (10/8, 172.16/12, 192.168/16), link-local (169.254/16), ULA IPv6 (fc00::/7), or loopback
- *   (127.0.0.1 / ::1).
- * - Rejects cleartext http://, public hosts/IPs, userinfo, paths, queries, fragments, or
- *   malformed ports/fingerprints.
+ *   (10/8, 172.16/12, 192.168/16), ULA IPv6 (fc00::/7), or loopback (127.0.0.1 / ::1).
+ * - Rejects link-local (169.254.0.0/16, fe80::/10), cleartext http://, public hosts/IPs,
+ *   userinfo, paths, queries, fragments, or malformed ports/fingerprints.
  */
 final class PrivateMeshValidator {
     private static final Pattern FINGERPRINT_64 = Pattern.compile("^[0-9A-F]{64}$");
@@ -114,8 +117,8 @@ final class PrivateMeshValidator {
     }
 
     static boolean isPrivateOrLoopbackIpv4(String host) {
+        if (isLinkLocalIpv4(host)) return false;
         return isRfc1918Ipv4(host)
-                || isLinkLocalIpv4(host)
                 || isTailscaleCgnatIpv4(host)
                 || isLoopbackIpv4(host);
     }
@@ -141,6 +144,8 @@ final class PrivateMeshValidator {
             }
         }
         if (isLoopback && groups[7] == 1) return true;
+        // Reject link-local fe80::/10 explicitly
+        if ((groups[0] & 0xFFC0) == 0xFE80) return false;
         // ULA fc00::/7 (fc00..fdff)
         return (groups[0] & 0xFE00) == 0xFC00;
     }
@@ -210,6 +215,57 @@ final class PrivateMeshValidator {
             return host.substring(1, host.length() - 1);
         }
         return host;
+    }
+
+    /**
+     * Passive, zero-packet local OS check for whether a VPN tunnel (such as Tailscale or WireGuard)
+     * is currently active on this phone. Used strictly as a UX hint — never grants subnet trust.
+     */
+    static boolean isActiveVpnTransport(Context context) {
+        if (context == null) return false;
+        try {
+            ConnectivityManager cm = context.getSystemService(ConnectivityManager.class);
+            if (cm == null) return false;
+            Network active = cm.getActiveNetwork();
+            if (active != null) {
+                NetworkCapabilities activeCaps = cm.getNetworkCapabilities(active);
+                if (activeCaps != null
+                        && activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                    return true;
+                }
+            }
+            @SuppressWarnings("deprecation")
+            Network[] all = cm.getAllNetworks();
+            if (all != null) {
+                for (Network net : all) {
+                    if (net == null) continue;
+                    NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                    if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                        return true;
+                    }
+                }
+            }
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+        return false;
+    }
+
+    /**
+     * Parses and validates a raw {@code astranavi://pair-mesh?...} string (e.g. from QR scan)
+     * fail-closed. Rejects empty/oversized inputs, fragments, cleartext {@code http://}, link-local
+     * addresses, missing/invalid 64-hex TLS fingerprints, and long-lived bearer tokens.
+     */
+    static ParseResult parsePairMeshDeepLink(String rawUri) {
+        if (rawUri == null) return ParseResult.fail("Missing deep link.");
+        String trimmed = rawUri.trim();
+        if (trimmed.isEmpty() || trimmed.length() > 2048) {
+            return ParseResult.fail("Malformed pair-mesh deep link.");
+        }
+        if (trimmed.indexOf('#') >= 0) {
+            return ParseResult.fail("Fragments are not permitted in pair-mesh deep links.");
+        }
+        return parsePairMeshUri(Uri.parse(trimmed));
     }
 
     static ParseResult parsePairMeshUri(Uri uri) {

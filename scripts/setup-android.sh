@@ -3,13 +3,16 @@
 # tools. Everything goes into one folder of its own (no administrator rights, nothing
 # system-wide), and deleting that folder removes it all again:
 #
-#   ~/.local/share/ai-chan-android/
+#   ~/.local/share/astra-navi-android/ (reuses ~/.local/share/ai-chan-android/ if present)
 #
 # Running this accepts Google's Android SDK licence on your behalf; read it first at
 # https://developer.android.com/studio/terms if you have not.
 set -euo pipefail
 
-tools="${AI_CHAN_ANDROID_TOOLS:-${XDG_DATA_HOME:-${HOME}/.local/share}/ai-chan-android}"
+xdg_data="${XDG_DATA_HOME:-${HOME}/.local/share}"
+default_tools="${xdg_data}/astra-navi-android"
+[[ ! -d "${default_tools}" && -d "${xdg_data}/ai-chan-android" ]] && default_tools="${xdg_data}/ai-chan-android"
+tools="${ASTRA_NAVI_ANDROID_TOOLS:-${AI_CHAN_ANDROID_TOOLS:-${default_tools}}}"
 platform="android-35"
 build_tools="35.0.0"
 mkdir -p "${tools}"

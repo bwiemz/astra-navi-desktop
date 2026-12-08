@@ -30,6 +30,8 @@ import { CONFIG_SEALED_FILE } from "./sealedConfig.ts";
 import { SealedConfigFile } from "./sealedConfigFile.ts";
 import { isPlainPredecessorName } from "./sealedSince.ts";
 import { hardwareProfileFile, type TransientDirOptions } from "./transientDirs.ts";
+import { UPDATE_FLOOR_SEALED_FILE } from "./signedRuntimeManifest.ts";
+import { locateWasmtime, type LocateWasmtimeOptions } from "./wasmtimeLocator.ts";
 import {
   resolveDaemonAudioSocketPath,
   resolveDaemonSocketPath,
@@ -69,7 +71,8 @@ export type DoctorCheckId =
   | "hardware-profile"
   | "helper-model-pins"
   | "mcp-lockfile-integrity"
-  | "security-policies";
+  | "security-policies"
+  | "wasmtime-runtime";
 
 export type PidLiveness = "alive" | "dead" | "unknown";
 
@@ -110,10 +113,12 @@ export const DOCTOR_FORBIDDEN_FIX_TARGETS = Object.freeze([
   "exclusions.json",
   "config.enc",
   "config.json",
+  UPDATE_FLOOR_SEALED_FILE,
   KEY_SLOTS_FILE,
   RECOVERY_ENVELOPE_FILE,
   KEY_UPGRADE_LOCK_FILE,
   "hubModelPins",
+  "wasmtimePins",
 ] as const);
 
 const DEFAULT_STALE_PART_AGE_MS = 15 * 60 * 1000; // 15 minutes grace window
@@ -174,6 +179,8 @@ export interface DoctorOptions {
   verifyHelperDigests?: boolean;
   /** Optional callback to re-probe hardware when repairing a corrupt `hardware-profile.json`. */
   reprobeHardware?: () => Promise<HardwareProfile>;
+  /** Optional read-only Wasmtime runtime probe options (for deterministic tests / pin checks). */
+  wasmtime?: LocateWasmtimeOptions;
 }
 
 /**
@@ -1698,6 +1705,124 @@ async function checkSecurityPolicies(
   };
 }
 
+// --- Check 10: Wasmtime Runtime Audit (READ-ONLY, NEVER DOWNLOADS/ALTERS PINS) ---
+
+async function checkWasmtimeRuntime(
+  opts: DoctorOptions,
+  platform: NodeJS.Platform,
+  homeDir: string,
+): Promise<DoctorFinding> {
+  const probeOpts: LocateWasmtimeOptions = {
+    platform,
+    homeDir,
+    ...(opts.env ? { env: opts.env } : {}),
+    ...opts.wasmtime,
+  };
+  const res = await locateWasmtime(probeOpts);
+  const pinStatus =
+    res.checksumVerified === true
+      ? `verified (${res.sha256?.slice(0, 16) ?? "ok"}…)`
+      : res.checksumVerified === false
+        ? `FAILED (expected ${res.expectedSha256?.slice(0, 16) ?? "pin"}…, got ${res.sha256?.slice(0, 16) ?? "none"}…)`
+        : res.sha256
+          ? `unpinned (sha256=${res.sha256.slice(0, 16)}…)`
+          : "unpinned";
+
+  if (res.ok) {
+    const details = [
+      `Binary: ${res.binaryPath ?? "unknown"} (source: ${res.source ?? "unknown"})`,
+      `Version: ${res.version ?? "unknown"}`,
+      `WASI tier: ${res.capabilityTier} (WASI 0.2=${res.wasi02Supported}, WASI 0.3=${res.wasi03Supported}, default=${res.wasi03DefaultEnabled})`,
+      `Pin check: ${pinStatus}`,
+    ];
+    if (res.wasi03Supported) {
+      return {
+        id: "wasmtime-runtime",
+        title: "Wasmtime WebAssembly runtime",
+        severity: "ok",
+        summary: `Wasmtime ${res.version} verified (${res.capabilityTier}, source=${res.source}${
+          res.checksumVerified === true ? ", SHA-256 pin verified" : ""
+        }).`,
+        fixable: false,
+        fixed: false,
+        details,
+      };
+    }
+    return {
+      id: "wasmtime-runtime",
+      title: "Wasmtime WebAssembly runtime",
+      severity: "warn",
+      summary: `Wasmtime ${res.version} supports WASI 0.2 only (upgrade to >= 46 for WASI 0.3).`,
+      fixable: false,
+      fixed: false,
+      manualAction:
+        res.guidance?.summary ??
+        "Upgrade Wasmtime explicitly to >= 46 for WASI 0.3 support (`doctor --fix` never downloads runtime binaries).",
+      details,
+    };
+  }
+
+  // Fail-closed on SHA-256 pin mismatch or missing required pin.
+  if (res.checksumVerified === false || probeOpts.requireChecksumPin === true) {
+    return {
+      id: "wasmtime-runtime",
+      title: "Wasmtime WebAssembly runtime",
+      severity: "error",
+      summary: `Wasmtime SHA-256 pin check failed (fail-closed): ${res.reason ?? "digest mismatch"}.`,
+      fixable: false,
+      fixed: false,
+      manualAction:
+        "doctor --fix NEVER downloads Wasmtime or alters security pins. Re-provision explicitly with a verified SignedRuntimeManifest or reinstall Wasmtime manually.",
+      details: [
+        ...(res.binaryPath ? [`Binary: ${res.binaryPath} (source: ${res.source ?? "unknown"})`] : []),
+        ...(res.version ? [`Version: ${res.version}`] : []),
+        `WASI tier: ${res.capabilityTier}`,
+        `Pin check: ${pinStatus}`,
+      ],
+    };
+  }
+
+  // Explicit configured path failed OR found binary could not execute / unsupported version.
+  if (res.source === "explicit" || Boolean(probeOpts.explicitPath) || res.found) {
+    const isUnsupportedVersion = res.found && res.version !== null && !res.wasi02Supported;
+    return {
+      id: "wasmtime-runtime",
+      title: "Wasmtime WebAssembly runtime",
+      severity: isUnsupportedVersion ? "warn" : "error",
+      summary: res.reason ?? "Wasmtime runtime audit detected an invalid or unsupported binary.",
+      fixable: false,
+      fixed: false,
+      manualAction:
+        res.guidance?.summary ??
+        "Fix or reinstall Wasmtime explicitly (`doctor --fix` never downloads runtime binaries or alters security pins).",
+      details: [
+        ...(res.binaryPath ? [`Binary: ${res.binaryPath} (source: ${res.source ?? "unknown"})`] : []),
+        `Version: ${res.version ?? "unknown"}`,
+        `WASI tier: ${res.capabilityTier}`,
+        `Pin check: ${pinStatus}`,
+      ],
+    };
+  }
+
+  // Optional Wasmtime is simply not installed on this machine.
+  return {
+    id: "wasmtime-runtime",
+    title: "Wasmtime WebAssembly runtime",
+    severity: "ok",
+    summary:
+      "Optional Wasmtime runtime is not installed (WASM plugins stay disabled until explicitly provisioned).",
+    fixable: false,
+    fixed: false,
+    details: [
+      "Binary: not installed",
+      "Version: none",
+      "WASI tier: unavailable",
+      "Pin check: not-applicable",
+      "Auto-download: disabled (explicit user consent required)",
+    ],
+  };
+}
+
 // --- Public Entrypoint -----------------------------------------------------
 
 /**
@@ -1724,6 +1849,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     await checkHelperModelPins(options, helperCacheDir),
     await checkMcpLockfileIntegrity(options, rootDataDir),
     await checkSecurityPolicies(options, rootDataDir),
+    await checkWasmtimeRuntime(options, platform, homeDir),
   ];
 
   let okCount = 0;

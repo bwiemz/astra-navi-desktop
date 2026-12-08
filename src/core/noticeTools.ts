@@ -1,4 +1,4 @@
-import { defineChatSessionFunction, type ChatSessionModelFunctions } from "node-llama-cpp";
+import { defineChatSessionFunction, type ChatSessionModelFunctions } from "./toolFunction.ts";
 import { guarded, type ToolHost } from "./agentTools.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import { describeNotice, KEPT_NOTICES, type NoticeWatch } from "./notices.ts";

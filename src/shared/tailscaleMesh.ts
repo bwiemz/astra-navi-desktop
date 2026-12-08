@@ -98,9 +98,27 @@ export type PrivateMeshPairingCreateResult =
       reason: string;
     };
 
+export interface PrivateMeshRevokeEverywhereResult {
+  readonly ok: boolean;
+  readonly deviceId: string;
+  readonly existed?: boolean;
+  readonly droppedSseStreams?: number;
+  readonly droppedVoiceStreams?: number;
+  readonly elapsedMs?: number;
+  readonly gossipQueued?: boolean;
+  readonly reason?: string;
+  readonly error?: string;
+}
+
 /** Renderer-side API passed into `mountTailscaleMeshWizard(container, api)`. */
 export interface TailscaleMeshWizardApi {
   discover(): Promise<PrivateMeshDiscoveryResult>;
   validate(input: PrivateMeshEndpointInput): Promise<PrivateMeshValidationResult>;
   createPairing(input: PrivateMeshPairingCreateRequest): Promise<PrivateMeshPairingCreateResult>;
+  revokeEverywhere?:
+    | ((
+        deviceId: string,
+        opts?: { reason?: string },
+      ) => Promise<PrivateMeshRevokeEverywhereResult | undefined> | PrivateMeshRevokeEverywhereResult | undefined)
+    | ((deviceId: string, opts?: { reason?: string }) => Promise<void> | void);
 }

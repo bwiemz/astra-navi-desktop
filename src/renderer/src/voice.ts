@@ -23,6 +23,9 @@ import type {
 export { sliceBargeInFrames };
 
 const MIC_RATE = 16_000;
+const WORKLET_JITTER_BUFFER_SEC = 0.01; // 10 ms ring-buffer jitter absorption
+const WORKLET_CROSSFADE_SEC = 0.005; // 5 ms clickless overlap-add crossfade
+const FILLER_ABORT_FADE_MS = 25; // 25 ms clickless crossfade abort on TTS frame 0 arrival
 
 export interface VoicePlaybackSchedule {
   startAtSec: number;
@@ -35,8 +38,12 @@ export interface VoicePlayOptions {
   gainScale?: number;
   chunkId?: number;
   text?: string;
-  /** Tighter seam (`15 ms`) for contiguous streaming TTS clauses vs sentence breath (`110 ms`). */
+  /** Tighter seam (`15 ms` fallback / `5 ms` overlap-add worklet) for streaming clauses vs sentence breath (`110 ms`). */
   streaming?: boolean;
+  /** Marks a micro-filler/earcon clip so incoming TTS frame 0 triggers a 25 ms clickless crossfade abort. */
+  isFiller?: boolean;
+  /** Optional explicit crossfade abort duration in ms (default `25 ms` when interrupting a playing filler). */
+  abortFillerFadeMs?: number;
 }
 
 export interface VoiceCallbacks {
@@ -58,12 +65,23 @@ export interface VoiceCallbacks {
   micHotplugDebounceMs?: number;
 }
 
-/** Downsamples mono float PCM from `fromRate` Hz to 16 kHz using linear interpolation. */
-export function downsampleTo16k(input: Float32Array, fromRate: number): Float32Array {
-  if (input.length === 0 || !Number.isFinite(fromRate) || fromRate <= 0 || fromRate === MIC_RATE) {
+/** Resamples mono float PCM from `fromRate` Hz to `toRate` Hz using linear interpolation. */
+export function resampleMono(
+  input: Float32Array,
+  fromRate: number,
+  toRate: number,
+): Float32Array {
+  if (
+    input.length === 0 ||
+    !Number.isFinite(fromRate) ||
+    !Number.isFinite(toRate) ||
+    fromRate <= 0 ||
+    toRate <= 0 ||
+    fromRate === toRate
+  ) {
     return input;
   }
-  const ratio = fromRate / MIC_RATE;
+  const ratio = fromRate / toRate;
   const outLen = Math.max(1, Math.floor(input.length / ratio));
   const out = new Float32Array(outLen);
   for (let i = 0; i < outLen; i += 1) {
@@ -77,6 +95,26 @@ export function downsampleTo16k(input: Float32Array, fromRate: number): Float32A
   return out;
 }
 
+/** Downsamples mono float PCM from `fromRate` Hz to 16 kHz using linear interpolation. */
+export function downsampleTo16k(input: Float32Array, fromRate: number): Float32Array {
+  return resampleMono(input, fromRate, MIC_RATE);
+}
+
+interface PlaybackWorkletMessage {
+  type?: string;
+  rms?: number;
+  chunkId?: number;
+  text?: string;
+  audioTimeSec?: number;
+  durationSec?: number;
+}
+
+interface ActiveFallbackSource {
+  source: AudioBufferSourceNode;
+  gain: GainNode | null;
+  isFiller: boolean;
+}
+
 export class VoiceIO {
   private readonly callbacks: VoiceCallbacks;
   private readonly micHotplug: MicHotplugController;
@@ -84,11 +122,19 @@ export class VoiceIO {
   /** Single shared clock-locked AudioContext used by BOTH mic capture and TTS playback. */
   private audioContext: AudioContext | null = null;
   private workletLoaded = false;
+  private playbackWorkletState: "idle" | "loading" | "ready" | "fallback" = "idle";
+  private playbackWorkletPromise: Promise<boolean> | null = null;
+  private playbackNode: AudioWorkletNode | null = null;
   private micSource: MediaStreamAudioSourceNode | null = null;
   private micCaptureNode: AudioWorkletNode | null = null;
   private micPending16k = new Float32Array(0);
   private analyser: AnalyserNode | null = null;
-  private readonly playing = new Set<AudioBufferSourceNode>();
+  /** Pre-allocated reusable RMS meter buffer (eliminates 60-fps Float32Array GC allocation). */
+  private meterBuffer: Float32Array<ArrayBuffer> | null = null;
+  private meterBufferAllocations = 0;
+  private readonly playing = new Set<ActiveFallbackSource>();
+  private workletPendingChunks = 0;
+  private fillerPlaying = false;
   private nextStartAt = 0;
   private speaking = false;
   private levelFrame = 0;
@@ -117,6 +163,18 @@ export class VoiceIO {
 
   get isSpeaking(): boolean {
     return this.speaking;
+  }
+
+  /** Active playback path: AudioWorklet ring buffer when supported, else AudioBufferSourceNode fallback. */
+  get playbackMode(): "worklet" | "buffer-source" {
+    return this.playbackWorkletState === "ready" && this.playbackNode !== null
+      ? "worklet"
+      : "buffer-source";
+  }
+
+  /** Number of times the reusable RMS meter buffer was allocated (1 across an entire session). */
+  getMeterBufferAllocations(): number {
+    return this.meterBufferAllocations;
   }
 
   /** Lists currently enumerated `audioinput` devices without opening capture. */
@@ -154,6 +212,10 @@ export class VoiceIO {
     if (!this.audioContext || this.audioContext.state === "closed") {
       this.audioContext = new AudioContext();
       this.workletLoaded = false;
+      this.playbackWorkletState = "idle";
+      this.playbackWorkletPromise = null;
+      this.playbackNode = null;
+      this.workletPendingChunks = 0;
       this.analyser = null;
       this.nextStartAt = 0;
     }
@@ -168,8 +230,116 @@ export class VoiceIO {
       this.analyser = context.createAnalyser();
       this.analyser.fftSize = 1024;
       this.analyser.connect(context.destination);
+      this.ensureMeterBuffer(this.analyser.fftSize);
     }
     return this.analyser;
+  }
+
+  private ensureMeterBuffer(size: number): Float32Array<ArrayBuffer> {
+    const safeSize = Math.max(64, size || 1024);
+    if (!this.meterBuffer || this.meterBuffer.length !== safeSize) {
+      this.meterBuffer = new Float32Array(safeSize);
+      this.meterBufferAllocations += 1;
+    }
+    return this.meterBuffer;
+  }
+
+  private supportsPlaybackWorklet(context: AudioContext): boolean {
+    return (
+      typeof AudioWorkletNode === "function" &&
+      typeof AudioWorkletNode.prototype?.connect === "function" &&
+      typeof context.audioWorklet?.addModule === "function"
+    );
+  }
+
+  /**
+   * Loads the `playback-worklet.js` circular ring buffer onto the shared `AudioContext`.
+   * Gracefully falls back to `AudioBufferSourceNode` in headless/jsdom/happy-dom environments
+   * without full `AudioWorklet` support.
+   */
+  async preparePlayback(): Promise<boolean> {
+    if (typeof AudioContext === "undefined") {
+      this.playbackWorkletState = "fallback";
+      return false;
+    }
+    const context = this.ensureAudioContext();
+    if (this.playbackWorkletState === "ready" && this.playbackNode) return true;
+    if (this.playbackWorkletState === "fallback") return false;
+    if (this.playbackWorkletPromise) return this.playbackWorkletPromise;
+
+    if (!this.supportsPlaybackWorklet(context)) {
+      this.playbackWorkletState = "fallback";
+      return false;
+    }
+
+    this.playbackWorkletState = "loading";
+    const loading = (async (): Promise<boolean> => {
+      try {
+        await context.audioWorklet.addModule("./playback-worklet.js");
+        if (this.audioContext !== context) return false;
+        const node = new AudioWorkletNode(context, "voice-playback-ring", {
+          numberOfInputs: 0,
+          numberOfOutputs: 1,
+          outputChannelCount: [1],
+        });
+        if (
+          typeof node.connect !== "function" ||
+          typeof node.port?.postMessage !== "function"
+        ) {
+          this.playbackWorkletState = "fallback";
+          return false;
+        }
+        const analyser = this.ensureAnalyser(context);
+        node.connect(analyser);
+        node.port.onmessage = (event: MessageEvent<PlaybackWorkletMessage>) => {
+          this.handlePlaybackWorkletMessage(event.data);
+        };
+        this.playbackNode = node;
+        this.playbackWorkletState = "ready";
+        return true;
+      } catch {
+        this.playbackWorkletState = "fallback";
+        this.playbackNode = null;
+        return false;
+      } finally {
+        this.playbackWorkletPromise = null;
+      }
+    })();
+    this.playbackWorkletPromise = loading;
+    return loading;
+  }
+
+  private handlePlaybackWorkletMessage(msg: PlaybackWorkletMessage | undefined): void {
+    if (!msg || typeof msg !== "object") return;
+    if (msg.type === "rms" && typeof msg.rms === "number" && Number.isFinite(msg.rms)) {
+      if (this.speaking) {
+        this.callbacks.onLevel(Math.min(1, msg.rms * 6));
+      }
+      return;
+    }
+    if (msg.type === "chunk-started" && typeof msg.audioTimeSec === "number") {
+      const ctx = this.audioContext;
+      const nowCtx = ctx?.currentTime ?? msg.audioTimeSec;
+      const startAtWallMs = Date.now() + (msg.audioTimeSec - nowCtx) * 1000;
+      this.callbacks.onPlaybackScheduled?.({
+        ...(msg.chunkId !== undefined ? { chunkId: msg.chunkId } : {}),
+        ...(msg.text ? { text: msg.text } : {}),
+        startedAtMs: startAtWallMs,
+        durationMs: (msg.durationSec ?? 0) * 1000,
+      });
+      return;
+    }
+    if (msg.type === "chunk-ended") {
+      this.workletPendingChunks = Math.max(0, this.workletPendingChunks - 1);
+      return;
+    }
+    if (msg.type === "drained") {
+      this.workletPendingChunks = 0;
+      this.fillerPlaying = false;
+      if (this.playing.size === 0) {
+        this.setSpeaking(false);
+      }
+    }
   }
 
   private pushMicBlock(raw: Float32Array, contextRate: number): void {
@@ -217,6 +387,10 @@ export class VoiceIO {
     this.micStream = stream;
     this.micSource = source;
     this.micPending16k = new Float32Array(0);
+    // Warm the playback AudioWorklet ring buffer alongside mic capture when supported.
+    if (this.playbackWorkletState === "idle" && this.supportsPlaybackWorklet(context)) {
+      void this.preparePlayback();
+    }
   }
 
   private detachMicSourceOnly(): void {
@@ -254,8 +428,9 @@ export class VoiceIO {
   }
 
   /**
-   * Queues one sentence or streaming clause onto the shared `AudioContext` and returns
-   * its exact `AudioContext.currentTime` scheduling bounds for clock-locked lip-sync.
+   * Queues one sentence or streaming clause onto the shared `AudioContext` (via the
+   * `AudioWorklet` circular ring buffer when ready, or `AudioBufferSourceNode` fallback) and
+   * returns its exact `AudioContext.currentTime` scheduling bounds for clock-locked lip-sync.
    */
   play(
     samples: Float32Array,
@@ -265,32 +440,126 @@ export class VoiceIO {
     if (samples.length === 0) return null;
     const context = this.ensureAudioContext();
     const analyser = this.ensureAnalyser(context);
+    const gainScale =
+      options.gainScale !== undefined && Number.isFinite(options.gainScale)
+        ? Math.max(0.15, Math.min(1.25, options.gainScale))
+        : 1.0;
+
+    const abortingFiller = this.fillerPlaying && options.isFiller !== true;
+    const abortFadeMs = Math.max(5, Math.min(50, options.abortFillerFadeMs ?? FILLER_ABORT_FADE_MS));
+
+    // Path A: Playback AudioWorklet ring buffer (10 ms jitter buffer, 5 ms clickless overlap-add).
+    if (this.playbackWorkletState === "ready" && this.playbackNode) {
+      const targetRate =
+        typeof context.sampleRate === "number" && context.sampleRate > 0
+          ? context.sampleRate
+          : sampleRate;
+      const resampled = resampleMono(samples, sampleRate, targetRate);
+      // Copy into an owned ArrayBuffer before transferring to the audio worklet thread.
+      const transferBuf = new Float32Array(resampled.length);
+      transferBuf.set(resampled);
+
+      const durationSec = transferBuf.length / Math.max(1, targetRate);
+      const nowCtxSec = context.currentTime;
+      const isIdle = !this.speaking || this.nextStartAt <= nowCtxSec;
+      const gapSec = abortingFiller || isIdle ? 0 : options.streaming ? 0 : 0.11;
+      const overlapSec = !abortingFiller && !isIdle && options.streaming ? WORKLET_CROSSFADE_SEC : 0;
+      const startAt = abortingFiller
+        ? nowCtxSec
+        : isIdle
+          ? nowCtxSec + WORKLET_JITTER_BUFFER_SEC
+          : Math.max(nowCtxSec + WORKLET_JITTER_BUFFER_SEC, this.nextStartAt + gapSec - overlapSec);
+      this.nextStartAt = startAt + durationSec;
+
+      const abortActiveFadeSamples = abortingFiller
+        ? Math.round((targetRate * abortFadeMs) / 1000)
+        : 0;
+      const crossfadeSamples =
+        !abortingFiller && options.streaming
+          ? Math.round(targetRate * WORKLET_CROSSFADE_SEC)
+          : 0;
+      const gapSamples = Math.round(targetRate * gapSec);
+
+      this.fillerPlaying = options.isFiller === true;
+      this.workletPendingChunks += 1;
+
+      this.playbackNode.port.postMessage(
+        {
+          type: "enqueue",
+          samples: transferBuf,
+          gainScale,
+          chunkId: options.chunkId,
+          text: options.text,
+          gapSamples,
+          crossfadeSamples,
+          abortActiveFadeSamples,
+          immediate: abortingFiller || options.isFiller === true,
+        },
+        [transferBuf.buffer],
+      );
+
+      const startAtWallMs = Date.now() + Math.max(0, (startAt - nowCtxSec) * 1000);
+      this.callbacks.onPlaybackScheduled?.({
+        ...(options.chunkId !== undefined ? { chunkId: options.chunkId } : {}),
+        ...(options.text ? { text: options.text } : {}),
+        startedAtMs: startAtWallMs,
+        durationMs: durationSec * 1000,
+      });
+      this.setSpeaking(true);
+
+      return {
+        startAtSec: startAt,
+        durationSec,
+        startAtWallMs,
+        audioCurrentTimeSec: nowCtxSec,
+      };
+    }
+
+    // Opportunistically warm the AudioWorklet for subsequent chunks without blocking this call.
+    if (this.playbackWorkletState === "idle" && this.supportsPlaybackWorklet(context)) {
+      void this.preparePlayback();
+    }
+
+    // Path B: Graceful AudioBufferSourceNode fallback (headless/jsdom/happy-dom or pre-worklet).
+    if (abortingFiller) {
+      this.fadeOutFallbackFillers(context, abortFadeMs);
+      this.nextStartAt = context.currentTime;
+    }
 
     const buffer = context.createBuffer(1, samples.length, sampleRate);
     buffer.getChannelData(0).set(samples);
     const source = context.createBufferSource();
     source.buffer = buffer;
 
-    const gainScale =
-      options.gainScale !== undefined && Number.isFinite(options.gainScale)
-        ? Math.max(0.15, Math.min(1.25, options.gainScale))
-        : 1.0;
-    if (Math.abs(gainScale - 1.0) > 0.01 && typeof context.createGain === "function") {
-      const gain = context.createGain();
-      gain.gain.value = gainScale;
-      source.connect(gain);
-      gain.connect(analyser);
+    let gainNode: GainNode | null = null;
+    if (
+      (Math.abs(gainScale - 1.0) > 0.01 || options.isFiller === true) &&
+      typeof context.createGain === "function"
+    ) {
+      gainNode = context.createGain();
+      gainNode.gain.value = gainScale;
+      source.connect(gainNode);
+      gainNode.connect(analyser);
     } else {
       source.connect(analyser);
     }
 
     // Tighter seam between streaming clauses; natural short breath between full sentences.
-    const gapSec = options.streaming ? 0.015 : 0.11;
+    const gapSec = abortingFiller ? 0 : options.streaming ? 0.015 : 0.11;
     const nowCtxSec = context.currentTime;
-    const startAt = Math.max(nowCtxSec + 0.02, this.nextStartAt + gapSec);
+    const startAt = abortingFiller
+      ? nowCtxSec + 0.005
+      : Math.max(nowCtxSec + 0.02, this.nextStartAt + gapSec);
     source.start(startAt);
     this.nextStartAt = startAt + buffer.duration;
-    this.playing.add(source);
+
+    const entry: ActiveFallbackSource = {
+      source,
+      gain: gainNode,
+      isFiller: options.isFiller === true,
+    };
+    this.playing.add(entry);
+    this.fillerPlaying = options.isFiller === true;
 
     const startAtWallMs = Date.now() + Math.max(0, (startAt - nowCtxSec) * 1000);
     this.callbacks.onPlaybackScheduled?.({
@@ -301,8 +570,13 @@ export class VoiceIO {
     });
 
     source.onended = () => {
-      this.playing.delete(source);
-      if (this.playing.size === 0) this.setSpeaking(false);
+      this.playing.delete(entry);
+      if (entry.isFiller && ![...this.playing].some((item) => item.isFiller)) {
+        this.fillerPlaying = false;
+      }
+      if (this.playing.size === 0 && this.workletPendingChunks === 0) {
+        this.setSpeaking(false);
+      }
     };
     this.setSpeaking(true);
 
@@ -312,6 +586,33 @@ export class VoiceIO {
       startAtWallMs,
       audioCurrentTimeSec: nowCtxSec,
     };
+  }
+
+  private fadeOutFallbackFillers(context: AudioContext, fadeMs: number): void {
+    const fadeSec = Math.max(0.005, fadeMs / 1000);
+    const now = context.currentTime;
+    for (const entry of [...this.playing]) {
+      if (!entry.isFiller) continue;
+      this.playing.delete(entry);
+      entry.source.onended = null;
+      try {
+        if (
+          entry.gain &&
+          typeof entry.gain.gain.setValueAtTime === "function" &&
+          typeof entry.gain.gain.linearRampToValueAtTime === "function"
+        ) {
+          entry.gain.gain.setValueAtTime(entry.gain.gain.value, now);
+          entry.gain.gain.linearRampToValueAtTime(0.0001, now + fadeSec);
+          entry.source.stop(now + fadeSec + 0.002);
+        } else {
+          entry.source.stop();
+          entry.source.disconnect();
+        }
+      } catch {
+        // Ignore already-stopped nodes.
+      }
+    }
+    this.fillerPlaying = false;
   }
 
   /** Plays a gentle `<50ms` zero-wait Day-1 Wake-Up harmonic chime on the shared `AudioContext`. */
@@ -345,17 +646,29 @@ export class VoiceIO {
   }
 
   /** Stops her mid-word and drops anything queued. Safe and idempotent when idle. */
-  stopPlayback(): void {
+  stopPlayback(fadeOutMs = 5): void {
+    if (this.playbackNode) {
+      const sr = this.audioContext?.sampleRate || 48_000;
+      const effectiveFadeMs = this.fillerPlaying ? Math.max(fadeOutMs, FILLER_ABORT_FADE_MS) : fadeOutMs;
+      const fadeSamples = Math.max(0, Math.round((sr * Math.min(50, effectiveFadeMs)) / 1000));
+      try {
+        this.playbackNode.port.postMessage({ type: "clear", fadeSamples });
+      } catch {
+        // Ignore closed worklet ports.
+      }
+    }
+    this.workletPendingChunks = 0;
+    this.fillerPlaying = false;
     if (this.playing.size > 0) {
-      for (const source of [...this.playing]) {
-        source.onended = null;
+      for (const entry of [...this.playing]) {
+        entry.source.onended = null;
         try {
-          source.stop();
+          entry.source.stop();
         } catch {
           // not started yet, or already finished
         }
         try {
-          source.disconnect();
+          entry.source.disconnect();
         } catch {
           // ignore disconnect errors on closed nodes
         }
@@ -370,7 +683,18 @@ export class VoiceIO {
   dispose(): void {
     this.stopMic();
     this.micHotplug.dispose();
-    this.stopPlayback();
+    this.stopPlayback(0);
+    if (this.playbackNode) {
+      this.playbackNode.port.onmessage = null;
+      try {
+        this.playbackNode.disconnect?.();
+      } catch {
+        // Ignore disconnect errors on closed worklet nodes.
+      }
+      this.playbackNode = null;
+    }
+    this.playbackWorkletState = "idle";
+    this.playbackWorkletPromise = null;
     void this.audioContext?.close().catch(() => undefined);
     this.audioContext = null;
     this.analyser = null;
@@ -382,17 +706,27 @@ export class VoiceIO {
     this.speaking = speaking;
     this.callbacks.onSpeakingChange(speaking);
     if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(this.levelFrame);
-    if (speaking) this.trackLevel();
-    else this.callbacks.onLevel(null);
+    if (speaking) {
+      // In AudioWorklet mode, RMS levels stream directly from the audio thread with zero rAF overhead.
+      if (this.playbackMode !== "worklet") {
+        this.trackLevel();
+      }
+    } else {
+      this.callbacks.onLevel(null);
+    }
   }
 
   private trackLevel(): void {
     const analyser = this.analyser;
     if (!analyser || !this.speaking) return;
-    const data = new Float32Array(analyser.fftSize);
+    // Reuse pre-allocated meter buffer (zero 60-fps Float32Array GC allocation).
+    const data = this.ensureMeterBuffer(analyser.fftSize);
     analyser.getFloatTimeDomainData(data);
     let sum = 0;
-    for (const sample of data) sum += sample * sample;
+    for (let i = 0; i < data.length; i += 1) {
+      const sample = data[i] ?? 0;
+      sum += sample * sample;
+    }
     // Speech sits around 0.05 to 0.2 RMS; stretch that to a full mouth range.
     this.callbacks.onLevel(Math.min(1, Math.sqrt(sum / data.length) * 6));
     if (typeof requestAnimationFrame === "function") {

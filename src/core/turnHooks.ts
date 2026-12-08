@@ -8,6 +8,7 @@ import {
   type OutcomeSpeechHonestyResult,
 } from "./characterState.ts";
 import type { MoodStateChannel } from "./moodStream.ts";
+import { TOOLS, type PolicyContext, type ToolSequenceGuard } from "./permissions.ts";
 import { evaluatePlanConsensus, type PlanCandidate, type PlanConsensusResult } from "./planConsensus.ts";
 import type { SemanticCacheLookupResult, SemanticCommandCache } from "./semanticCache.ts";
 import type { TracedCall } from "./trace.ts";
@@ -179,9 +180,47 @@ function parseArgsObject(ctx: TurnHookContext): Record<string, unknown> {
   return {};
 }
 
+/** Read-only `sound` actions permitted through `createSemanticCacheHook` (P4-1). */
+export const READ_ONLY_SEMANTIC_CACHE_SOUND_ACTIONS: ReadonlySet<string> = new Set([
+  "get_volume",
+  "now_playing",
+]);
+
 /**
- * Feature-flagged seam for `SemanticCommandCache`: looks up safe recurring commands in
- * `beforeRoute` and populates validated single-tool turns in `beforeCommit`.
+ * Strictly restricts `createSemanticCacheHook` to deterministic read-only tools:
+ * `ship_status` (no args) and read-only `sound` queries (`get_volume`, `now_playing`).
+ * Mutating actions (`mute`, `pause`, `set_volume`, `windows`, `reminders`, `agenda`,
+ * `weather`, `run_command`, `mcp:*`) are always refused.
+ */
+export function isDeterministicReadOnlyCacheDispatch(
+  tool: string,
+  args: Record<string, unknown>,
+): boolean {
+  if (tool === TOOLS.shipStatus) {
+    return Object.keys(args).length === 0;
+  }
+  if (tool === TOOLS.sound) {
+    const action = typeof args["action"] === "string" ? args["action"] : "";
+    return (
+      READ_ONLY_SEMANTIC_CACHE_SOUND_ACTIONS.has(action) &&
+      Object.keys(args).every((k) => k === "action")
+    );
+  }
+  return false;
+}
+
+export interface SemanticCacheHookOptions {
+  antiCheatGuard?: { isVirtualHidLocked(): boolean } | null;
+  sequenceGuard?: ToolSequenceGuard | null;
+  sequenceSession?: string;
+  policyContext?: () => PolicyContext;
+}
+
+/**
+ * Feature-flagged seam for `SemanticCommandCache`: strictly locked to deterministic
+ * read-only tools (`ship_status`, `sound` `get_volume` / `now_playing`) with full
+ * taint, hands-off, away, dry-run, `AntiCheatBoundaryGuard`, and `ToolSequenceGuard`
+ * enforcement. In `Brain`, hits always route through `guarded()` and `ActionLog`.
  */
 export function createSemanticCacheHook(
   cache: SemanticCommandCache,
@@ -190,15 +229,60 @@ export function createSemanticCacheHook(
     hit: SemanticCacheLookupResult,
     ctx: TurnHookContext,
   ) => Promise<string | null> | string | null,
+  options: SemanticCacheHookOptions = {},
 ): TurnHook {
+  const resolveAntiCheatGuard = (
+    ctx: TurnHookContext,
+  ): { isVirtualHidLocked(): boolean } | null => {
+    if (options.antiCheatGuard) return options.antiCheatGuard;
+    const candidate = ctx.flags.antiCheatGuard;
+    if (
+      candidate &&
+      typeof candidate === "object" &&
+      typeof (candidate as { isVirtualHidLocked?: unknown }).isVirtualHidLocked === "function"
+    ) {
+      return candidate as { isVirtualHidLocked(): boolean };
+    }
+    return null;
+  };
+
   return {
     id: "semantic-cache",
     async beforeRoute(ctx) {
       if (!isEnabled() || ctx.isEvent) return;
+      const antiCheatGuard = resolveAntiCheatGuard(ctx);
+      const sequenceGuard =
+        options.sequenceGuard ??
+        (ctx.flags.sequenceGuard instanceof Object
+          ? (ctx.flags.sequenceGuard as ToolSequenceGuard)
+          : null);
+      const sequenceSession =
+        options.sequenceSession ??
+        (typeof ctx.flags.sequenceSession === "string" ? ctx.flags.sequenceSession : undefined);
+      const policyContext =
+        options.policyContext?.() ??
+        (ctx.flags.policyContext && typeof ctx.flags.policyContext === "object"
+          ? (ctx.flags.policyContext as PolicyContext)
+          : undefined);
+
       const lookup = await cache.lookup(ctx.userText, {
         readOutsideText: ctx.readOutsideText,
+        visualTaint: ctx.flags.visualTaint === true,
         handsOff: ctx.handsOff,
+        away: ctx.away,
+        dryRun: ctx.flags.dryRun === true,
+        antiCheatLocked: ctx.flags.antiCheatLocked === true,
+        antiCheatGuard,
+        sequenceGuard,
+        sequenceSession,
+        policyContext,
       });
+
+      if (lookup.hit && (!lookup.tool || !isDeterministicReadOnlyCacheDispatch(lookup.tool, lookup.args ?? {}))) {
+        ctx.cachedHit = { hit: false, reason: "miss" };
+        return;
+      }
+
       ctx.cachedHit = lookup;
       if (!lookup.hit || !resolveCachedReply) return;
       const reply = await resolveCachedReply(lookup, ctx);
@@ -207,13 +291,30 @@ export function createSemanticCacheHook(
       }
     },
     async beforeCommit(ctx) {
-      if (!isEnabled() || ctx.isEvent || ctx.falseClaim || ctx.readOutsideText || ctx.handsOff) {
+      const antiCheatGuard = resolveAntiCheatGuard(ctx);
+      if (
+        !isEnabled() ||
+        ctx.isEvent ||
+        ctx.falseClaim ||
+        ctx.readOutsideText ||
+        ctx.handsOff ||
+        ctx.away ||
+        ctx.flags.visualTaint === true ||
+        ctx.flags.dryRun === true ||
+        ctx.flags.antiCheatLocked === true ||
+        antiCheatGuard?.isVirtualHidLocked() === true
+      ) {
         return;
       }
       if (ctx.usedTools.length !== 1) return;
+      if (ctx.tracedCalls !== undefined) {
+        if (ctx.tracedCalls.length !== 1 || ctx.tracedCalls[0]?.outcome !== "done") return;
+      }
       const tool = ctx.usedTools[0];
       if (!tool) return;
-      await cache.record(ctx.userText, tool, parseArgsObject(ctx));
+      const args = parseArgsObject(ctx);
+      if (!isDeterministicReadOnlyCacheDispatch(tool, args)) return;
+      await cache.record(ctx.userText, tool, args);
     },
   };
 }

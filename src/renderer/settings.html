@@ -16,6 +16,14 @@
           <p id="days" class="days"></p>
         </div>
         <div class="masthead-actions">
+          <button
+            id="cc-quick-jump-open"
+            type="button"
+            class="quiet"
+            title="Quick jump across all Control Center tabs and sections (Ctrl+K)"
+          >
+            Jump (Ctrl+K)
+          </button>
           <button id="open-wizard" type="button" class="quiet">60s Setup Wizard</button>
           <label class="mode-toggle" for="advancedSettings">
             <input id="advancedSettings" type="checkbox" />
@@ -263,24 +271,46 @@
       </div>
     </section>
 
-    <!-- Stays at the top while the page scrolls: where each section is, and which one is in view. -->
-    <nav id="sections" class="sections" aria-label="Sections">
-      <a href="#sec-character">Character</a>
-      <a href="#sec-voice">Voice</a>
-      <a href="#sec-senses">Eyes &amp; hands</a>
-      <a href="#sec-watch">Watch</a>
-      <a href="#sec-agenda">Agenda</a>
-      <a href="#sec-devices">Devices</a>
-      <a href="#sec-mcp">MCP tools</a>
-      <a href="#sec-plugins">Plugins</a>
-      <a href="#sec-listeners" class="advanced-only">Listeners</a>
-      <a href="#sec-machines" class="advanced-only">Machines</a>
-      <a href="#sec-memory">Memory</a>
-      <a href="#sec-search" class="advanced-only">Search</a>
-      <a href="#sec-mind">Mind</a>
-      <a href="#sec-developer" class="advanced-only">Developer</a>
-    </nav>
     <p id="saved" class="saved" role="status" aria-live="polite"></p>
+
+    <section
+      id="cc-quick-jump-overlay"
+      class="cc-quick-jump-overlay"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="cc-quick-jump-title"
+      hidden
+    >
+      <div class="cc-quick-jump-card">
+        <div class="cc-quick-jump-head">
+          <strong id="cc-quick-jump-title">Quick Jump — Control Center</strong>
+          <button
+            id="cc-quick-jump-close"
+            type="button"
+            class="quiet"
+            aria-label="Close quick jump palette"
+          >
+            Esc
+          </button>
+        </div>
+        <input
+          id="cc-quick-jump-input"
+          type="search"
+          placeholder="Search all 6 tabs, sections & settings (voice, VRAM, plugins, Tailscale, X-Ray…)"
+          aria-label="Quick jump across Control Center tabs and sections"
+          autocomplete="off"
+        />
+        <div
+          id="cc-quick-jump-list"
+          class="cc-quick-jump-list"
+          role="listbox"
+          aria-label="Quick jump results"
+        ></div>
+        <p id="cc-quick-jump-empty" class="why" role="status" aria-live="polite" hidden>
+          No matching tabs, sections, or settings.
+        </p>
+      </div>
+    </section>
 
     <div class="control-center-shell">
       <aside id="control-center-sidebar" class="cc-sidebar" aria-label="Control Center categories">

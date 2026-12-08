@@ -1468,3 +1468,261 @@ export async function loadVerifiedByoFaceDetectorOnnx(
     await handle.close().catch(() => undefined);
   }
 }
+
+// --- Phase 4 Track 2 (VO-1/VO-2): Opt-In Voice Endpointing & Streaming ASR Pin Scaffolding ---
+
+export type OptInVoiceModelId =
+  | "smart-turn-v3-int8"
+  | "moonshine-v2-streaming-tiny"
+  | "moonshine-v2-streaming-small"
+  | "moonshine-v2-streaming-medium";
+
+export interface OptInVoiceModelPin {
+  readonly id: OptInVoiceModelId;
+  readonly name: string;
+  readonly role: "semantic-endpointing" | "streaming-asr";
+  readonly license: string;
+  readonly repo: string;
+  readonly revision: string;
+  readonly filePath: string;
+  readonly file: {
+    readonly size: number;
+    readonly sha256: string;
+  };
+  readonly sampleRate: 16_000;
+  readonly maxWindowSeconds: number;
+  readonly defaultEnabled: false;
+  readonly optInOnly: true;
+  readonly cpuOnly: true;
+  /**
+   * True ONLY when `revision` and `file.sha256` have been verified against live upstream
+   * release artifacts. Placeholder pins MUST remain `false` so remote downloads fail closed.
+   */
+  readonly verifiedUpstreamPin: boolean;
+}
+
+/** Upper bound for local BYO ONNX voice endpoint/streaming weights (256 MiB). */
+export const MAX_BYO_VOICE_ONNX_BYTES = 256 * 1024 * 1024;
+
+/**
+ * Explicit opt-in ONNX pin scaffolding for Pipecat `smart-turn-v3` (`int8`) semantic endpointing
+ * and Moonshine v2 incremental streaming checkpoints.
+ *
+ * Kept strictly separate from `HUB_MODEL_PINS` (preserving the 6 core transformers.js pins and
+ * `npm run check:model-sizes`). Entries remain `verifiedUpstreamPin: false` until replaced with
+ * live-verified upstream commit SHAs + SHA-256 digests so remote fetches fail closed by default.
+ */
+export const OPT_IN_VOICE_MODEL_PINS: Readonly<Record<OptInVoiceModelId, OptInVoiceModelPin>> = {
+  "smart-turn-v3-int8": {
+    id: "smart-turn-v3-int8",
+    name: "Pipecat Smart Turn v3 (ONNX int8)",
+    role: "semantic-endpointing",
+    license: "BSD-2-Clause",
+    repo: "pipecat-ai/smart-turn-v3",
+    revision: "0000000000000000000000000000000000000000",
+    filePath: "smart-turn-v3.2-cpu.onnx",
+    file: {
+      size: 8_600_000,
+      sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    },
+    sampleRate: 16_000,
+    maxWindowSeconds: 8,
+    defaultEnabled: false,
+    optInOnly: true,
+    cpuOnly: true,
+    verifiedUpstreamPin: false,
+  },
+  "moonshine-v2-streaming-tiny": {
+    id: "moonshine-v2-streaming-tiny",
+    name: "Moonshine v2 Streaming Tiny (ONNX)",
+    role: "streaming-asr",
+    license: "MIT",
+    repo: "UsefulSensors/moonshine-streaming-tiny",
+    revision: "0000000000000000000000000000000000000000",
+    filePath: "onnx/encoder_model_quantized.onnx",
+    file: {
+      size: 28_000_000,
+      sha256: "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b",
+    },
+    sampleRate: 16_000,
+    maxWindowSeconds: 4,
+    defaultEnabled: false,
+    optInOnly: true,
+    cpuOnly: true,
+    verifiedUpstreamPin: false,
+  },
+  "moonshine-v2-streaming-small": {
+    id: "moonshine-v2-streaming-small",
+    name: "Moonshine v2 Streaming Small (ONNX)",
+    role: "streaming-asr",
+    license: "MIT",
+    repo: "UsefulSensors/moonshine-streaming-small",
+    revision: "0000000000000000000000000000000000000000",
+    filePath: "onnx/encoder_model_quantized.onnx",
+    file: {
+      size: 62_000_000,
+      sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+    },
+    sampleRate: 16_000,
+    maxWindowSeconds: 4,
+    defaultEnabled: false,
+    optInOnly: true,
+    cpuOnly: true,
+    verifiedUpstreamPin: false,
+  },
+  "moonshine-v2-streaming-medium": {
+    id: "moonshine-v2-streaming-medium",
+    name: "Moonshine v2 Streaming Medium (ONNX)",
+    role: "streaming-asr",
+    license: "MIT",
+    repo: "UsefulSensors/moonshine-streaming-medium",
+    revision: "0000000000000000000000000000000000000000",
+    filePath: "onnx/encoder_model_quantized.onnx",
+    file: {
+      size: 118_000_000,
+      sha256: "486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7",
+    },
+    sampleRate: 16_000,
+    maxWindowSeconds: 4,
+    defaultEnabled: false,
+    optInOnly: true,
+    cpuOnly: true,
+    verifiedUpstreamPin: false,
+  },
+};
+
+/** True only when an opt-in voice ONNX catalog pin is upstream-verified with valid SHA-1 + SHA-256 metadata. */
+export function isOptInVoiceModelPinVerified(id: OptInVoiceModelId): boolean {
+  const pin = OPT_IN_VOICE_MODEL_PINS[id];
+  return Boolean(
+    pin &&
+      pin.verifiedUpstreamPin === true &&
+      SHA1_COMMIT_40_RE.test(pin.revision) &&
+      !/^0{40}$/.test(pin.revision) &&
+      SHA256_HEX_64_RE.test(pin.file.sha256) &&
+      Number.isInteger(pin.file.size) &&
+      pin.file.size > 0,
+  );
+}
+
+/** Fail-closed guard refusing remote downloads of unverified opt-in voice ONNX placeholder pins. */
+export function assertOptInVoiceModelPinDownloadAllowed(
+  id: OptInVoiceModelId,
+): OptInVoiceModelPin {
+  const pin = OPT_IN_VOICE_MODEL_PINS[id];
+  if (!pin || !isOptInVoiceModelPinVerified(id)) {
+    throw new Error(
+      `Opt-in voice ONNX model "${id}" uses an unverified placeholder pin (verifiedUpstreamPin=false); refusing remote download. Stay on built-in prosody/lexical fallback or supply a verified local BYO .onnx file.`,
+    );
+  }
+  return pin;
+}
+
+/**
+ * Loads and cryptographically verifies a local BYO ONNX voice model (`smart-turn-v3` or
+ * Moonshine v2 streaming) fail-closed using `openNoFollow` and constant-time SHA-256 verification.
+ */
+export async function loadVerifiedByoVoiceOnnx(
+  options: LoadVerifiedByoFaceDetectorOptions,
+): Promise<LoadVerifiedByoFaceDetectorResult> {
+  const normalizedExpected =
+    typeof options.expectedSha256 === "string" ? options.expectedSha256.trim().toLowerCase() : "";
+  for (const pin of Object.values(OPT_IN_VOICE_MODEL_PINS)) {
+    if (!pin.verifiedUpstreamPin && pin.file.sha256.toLowerCase() === normalizedExpected) {
+      return {
+        ok: false,
+        code: "unverified-placeholder-pin",
+        error: `Refusing unverified placeholder catalog digest for "${pin.id}" (verifiedUpstreamPin=false). Pin the exact SHA-256 of your local .onnx file explicitly.`,
+      };
+    }
+  }
+  const maxBytes =
+    typeof options.maxBytes === "number" && Number.isFinite(options.maxBytes) && options.maxBytes > 0
+      ? Math.min(options.maxBytes, MAX_BYO_VOICE_ONNX_BYTES)
+      : MAX_BYO_VOICE_ONNX_BYTES;
+  // Delegate path validation, symlink refusal, and openNoFollow + timingSafeEqual verification.
+  if (maxBytes <= MAX_BYO_FACE_DETECTOR_ONNX_BYTES) {
+    return loadVerifiedByoFaceDetectorOnnx({ ...options, maxBytes });
+  }
+  if (options.consentGranted !== true) {
+    return {
+      ok: false,
+      code: "consent-required",
+      error: "Explicit user opt-in consent is required before loading a BYO ONNX voice model.",
+    };
+  }
+  if (!SHA256_HEX_64_RE.test(normalizedExpected)) {
+    return {
+      ok: false,
+      code: "invalid-sha256",
+      error: "BYO ONNX voice model requires a valid 64-character lowercase SHA-256 hex digest.",
+    };
+  }
+  const validated = await validateByoFaceDetectorOnnxPath(options.path, {
+    ...(options.allowedRoot !== undefined ? { allowedRoot: options.allowedRoot } : {}),
+    maxBytes: MAX_BYO_FACE_DETECTOR_ONNX_BYTES,
+  });
+  if (!validated.ok && validated.code !== "invalid-size") return validated;
+  let handle;
+  try {
+    handle = await openNoFollow(options.path.trim(), fsConstants.O_RDONLY);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    return {
+      ok: false,
+      code: code === "ELOOP" ? "symlink-disallowed" : "io-error",
+      error: `Failed to open BYO ONNX voice model (${code ?? "open failed"}).`,
+    };
+  }
+  let buf: Buffer | null = null;
+  try {
+    const fdStat = await handle.stat();
+    if (!fdStat.isFile()) {
+      return {
+        ok: false,
+        code: "not-regular-file",
+        error: "Opened BYO ONNX descriptor is not a regular file.",
+      };
+    }
+    if (fdStat.size <= 0 || fdStat.size > maxBytes) {
+      return {
+        ok: false,
+        code: "invalid-size",
+        error: `BYO ONNX file size (${fdStat.size} bytes) exceeds allowed bounds.`,
+      };
+    }
+    const raw = await handle.readFile();
+    buf = raw;
+    const actualDigest = createHash("sha256").update(raw).digest();
+    const expectedDigest = Buffer.from(normalizedExpected, "hex");
+    if (
+      actualDigest.byteLength !== expectedDigest.byteLength ||
+      !timingSafeEqual(actualDigest, expectedDigest)
+    ) {
+      raw.fill(0);
+      return {
+        ok: false,
+        code: "sha256-mismatch",
+        error: "BYO ONNX voice model SHA-256 mismatch; weights rejected and zeroed.",
+      };
+    }
+    const bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+    return {
+      ok: true,
+      resolvedPath: validated.ok ? validated.resolvedPath : resolve(options.path.trim()),
+      sha256: actualDigest.toString("hex"),
+      byteLength: bytes.byteLength,
+      bytes,
+    };
+  } catch (error) {
+    buf?.fill(0);
+    const code = (error as NodeJS.ErrnoException)?.code;
+    return {
+      ok: false,
+      code: "io-error",
+      error: `Failed reading BYO ONNX voice model (${code ?? "read failed"}).`,
+    };
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}

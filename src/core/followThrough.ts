@@ -112,6 +112,8 @@ export interface FinishedReply {
   actionsRun: number;
   /** A step was put to the user and refused. */
   refused: boolean;
+  /** Hands-Off mode is active: she must not be pushed to retry with more tools. */
+  handsOff?: boolean;
   /** Her notes on the subject were handed to her with the message. */
   hadNotes: boolean;
   /** The line about what is on screen that went with the message; "" when none did. */
@@ -300,9 +302,9 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
     }
   }
 
-  // "Let me check the server status for you." and nothing more, with no tool tried: she
-  // stopped before doing it, and the user would wait for an answer that is not coming.
-  // She is sent to do it.
+  // "Let me check the server status for you." / "Let Astra do the math properly." and nothing
+  // more, with no tool tried: she stopped before doing it, and the user would wait for an
+  // answer that is not coming. She is sent to do it.
   if (
     !turn.aborted() &&
     !falseClaim &&
@@ -313,16 +315,24 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
   ) {
     falseClaim = true;
     debug(`said she would look and stopped: ${reply.slice(0, 70)}`);
+    const calcHint =
+      callThis === "" &&
+      turn.has(TOOLS.calculate) &&
+      (asksForASum(message.text) || /\b(?:math|calculat\w*|comput\w*|numbers?)\b/i.test(reply))
+        ? ` The tool for this is ${TOOLS.calculate}: call it before you write anything.`
+        : "";
     if (turn.userWentOn()) note("stopped", STOPPED_NOTICE);
-    else again("stopped", STOPPED_CORRECTION + callThis, true);
+    else again("stopped", STOPPED_CORRECTION + (callThis || calcHint), true);
   }
 
   // She said she had no way, and had been shown only some of her tools: the one for it
-  // may be among the rest. One more go, with all of them.
+  // may be among the rest. One more go, with all of them (never under Hands-Off mode, where
+  // honestly refusing actions is required).
   if (
     !turn.aborted() &&
     !falseClaim &&
     !message.event &&
+    turn.handsOff !== true &&
     turn.offeredFewer &&
     turn.steps === 0 &&
     !turn.refused &&

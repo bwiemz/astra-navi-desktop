@@ -19,11 +19,23 @@ export interface MirroredThreadTurn {
 }
 
 export interface HandoffSessionPrivacyState {
+  /**
+   * Explicit owner-pinned LAN/Tailscale PC<->Phone handoff block flag. When present, this
+   * governs LAN handoff independently of `cloudEgressBlocked`, so clean untainted
+   * `CompanionState` `[rapport]` / vocal `[tone]` sessions can still hand off to the owner's
+   * paired phone while staying strictly blocked from cloud egress.
+   */
+  lanOwnerHandoffBlocked?: boolean;
+  /** Informational off-machine cloud egress lock flag (does not block owner LAN handoff alone). */
+  cloudEgressBlocked?: boolean;
   sessionReadLocalOnly?: boolean;
   localOnly?: boolean;
   tainted?: boolean;
   readOutsideText?: boolean;
   visualTaint?: boolean | Record<string, unknown> | null;
+  audioTaint?: boolean;
+  contextPulseTaint?: boolean;
+  exclusionPolicyHit?: boolean;
   mcpTaint?: boolean | Record<string, unknown> | null;
   provenanceClass?: string;
   taintReasons?: readonly string[];
@@ -193,22 +205,53 @@ export class HandoffContinuityManager {
   }
 
   private normalizePrivacyState(state: HandoffSessionPrivacyState): HandoffSessionPrivacyState {
+    const effectiveLanBlocked =
+      state.lanOwnerHandoffBlocked !== undefined
+        ? state.lanOwnerHandoffBlocked === true
+        : state.sessionReadLocalOnly === true;
+    const baseReasons = Array.isArray(state.taintReasons)
+      ? state.taintReasons
+          .filter((r): r is string => typeof r === "string" && r.trim().length > 0)
+          .map((r) => r.trim().slice(0, 64))
+      : [];
+    const extraReasons: string[] = [];
+    if (state.lanOwnerHandoffBlocked === true) extraReasons.push("lanOwnerHandoffBlocked");
+    if (state.audioTaint === true) extraReasons.push("audioTaint");
+    if (state.contextPulseTaint === true) extraReasons.push("contextPulseTaint");
+    if (state.exclusionPolicyHit === true) extraReasons.push("exclusionPolicyHit");
+    const taintReasons = [...new Set([...baseReasons, ...extraReasons])];
     return {
-      sessionReadLocalOnly: state.sessionReadLocalOnly === true,
+      ...(state.cloudEgressBlocked !== undefined
+        ? { cloudEgressBlocked: state.cloudEgressBlocked === true }
+        : {}),
+      ...(state.lanOwnerHandoffBlocked !== undefined
+        ? { lanOwnerHandoffBlocked: state.lanOwnerHandoffBlocked === true }
+        : {}),
+      sessionReadLocalOnly: effectiveLanBlocked,
       localOnly: state.localOnly === true,
       tainted: state.tainted === true,
       readOutsideText: state.readOutsideText === true,
       visualTaint: state.visualTaint ?? false,
+      ...(state.audioTaint === true ? { audioTaint: true } : {}),
+      ...(state.contextPulseTaint === true ? { contextPulseTaint: true } : {}),
+      ...(state.exclusionPolicyHit === true ? { exclusionPolicyHit: true } : {}),
       mcpTaint: state.mcpTaint ?? false,
       ...(typeof state.provenanceClass === "string" && state.provenanceClass.trim()
         ? { provenanceClass: state.provenanceClass.trim() }
         : {}),
-      taintReasons: Array.isArray(state.taintReasons)
-        ? state.taintReasons
-            .filter((r): r is string => typeof r === "string" && r.trim().length > 0)
-            .map((r) => r.trim().slice(0, 64))
-        : [],
+      taintReasons,
     };
+  }
+
+  private evaluateInputPrivacy(input: HandoffSessionPrivacyState): {
+    blocked: boolean;
+    reasons: string[];
+  } {
+    const normalized = this.normalizePrivacyState(input);
+    return evaluateHandoffPrivacy({
+      ...(input as Record<string, unknown>),
+      ...(normalized as Record<string, unknown>),
+    });
   }
 
   /**
@@ -253,7 +296,7 @@ export class HandoffContinuityManager {
     } & HandoffSessionPrivacyState,
   ): MirroredThreadTurn | null {
     if (this.isSessionBlocked().blocked) return null;
-    if (evaluateHandoffPrivacy(input as unknown as Record<string, unknown>).blocked) return null;
+    if (this.evaluateInputPrivacy(input).blocked) return null;
 
     const cleanText = scrubHandoffText(input.text).trim().slice(0, MAX_TURN_TEXT_CHARS);
     if (!cleanText) return null;
@@ -305,7 +348,7 @@ export class HandoffContinuityManager {
    */
   onPcLocked(input: PcLockHandoffInput): PcLockHandoffResult {
     const sessionCheck = this.isSessionBlocked();
-    const inputCheck = evaluateHandoffPrivacy(input as unknown as Record<string, unknown>);
+    const inputCheck = this.evaluateInputPrivacy(input);
     const mergedReasons = [...new Set([...sessionCheck.reasons, ...inputCheck.reasons])];
     const isBlocked = mergedReasons.length > 0;
 
@@ -362,7 +405,7 @@ export class HandoffContinuityManager {
     if (Array.isArray(input.threadPreview)) {
       for (const entry of input.threadPreview) {
         if (!entry || typeof entry !== "object") continue;
-        if (evaluateHandoffPrivacy(entry as unknown as Record<string, unknown>).blocked) continue;
+        if (this.evaluateInputPrivacy(entry).blocked) continue;
         if (typeof entry.text === "string" && entry.text.trim()) {
           this.recordThreadTurn({
             id: entry.id,
@@ -436,7 +479,7 @@ export class HandoffContinuityManager {
   /** Creates a handoff ticket subject to active session + payload privacy/taint gates. */
   createHandoff(input: Parameters<SessionContinuityManager["createHandoff"]>[0]): HandoffTicket {
     const sessionCheck = this.isSessionBlocked();
-    const inputCheck = evaluateHandoffPrivacy(input as Record<string, unknown>);
+    const inputCheck = this.evaluateInputPrivacy(input as HandoffSessionPrivacyState);
     const mergedReasons = [...new Set([...sessionCheck.reasons, ...inputCheck.reasons])];
     const isBlocked = mergedReasons.length > 0;
 

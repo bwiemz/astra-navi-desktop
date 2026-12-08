@@ -1,12 +1,32 @@
-import { env, pipeline, Tensor } from "@huggingface/transformers";
+import type * as TransformersModule from "@huggingface/transformers";
 import {
+  HELPER_MODELS,
   HelperModelNotDownloadedError,
   helperModelsMissing,
   NEVER_DOWNLOAD,
   type MayDownloadHelper,
 } from "./helperModels.ts";
-import { MULTILINGUAL_STT_MODEL } from "./voice/listener.ts";
+import {
+  DEFAULT_ONNX_IDLE_EVICT_MS,
+  MIB,
+  type ResourceGovernor,
+} from "./resourceGovernor.ts";
 import { loadFromVerifiedHub } from "./verifiedHub.ts";
+
+const MULTILINGUAL_STT_MODEL = HELPER_MODELS.whisper.repo;
+export const ONNX_POOL_TRANSCRIBER_ID = "transcriber:whisper";
+/** Conservative CPU RAM footprint estimate for Whisper Small fp32/q8 ONNX ASR pipeline. */
+export const ESTIMATED_TRANSCRIBER_RAM_BYTES = 360 * MIB;
+
+let transformersPromise: Promise<typeof TransformersModule> | null = null;
+
+function loadTransformers(): Promise<typeof TransformersModule> {
+  transformersPromise ??= import("@huggingface/transformers").catch((error: unknown) => {
+    transformersPromise = null;
+    throw error;
+  });
+  return transformersPromise;
+}
 
 /**
  * Turns a stretch of recorded sound into words, in whatever language it is in. Used for
@@ -67,7 +87,7 @@ const LANGUAGES_BY_EAR = [
 ] as const; // prettier-ignore
 const RATE = 16_000;
 
-const REST_AFTER_MS = 5 * 60_000;
+const REST_AFTER_MS = DEFAULT_ONNX_IDLE_EVICT_MS;
 
 /** Recognisers label silence and noise with bracketed tags; those are not words. */
 export function withoutSoundTags(text: string): string {
@@ -97,6 +117,14 @@ export function loudestStretch(samples: Float32Array, length: number): Float32Ar
   return samples.subarray(bestStart, bestStart + length);
 }
 
+export interface ClipTranscriberOptions {
+  mayDownload?: MayDownloadHelper;
+  /** Optional `ResourceGovernor` whose shared `onnxPool` tracks & caps Whisper Small session RAM. */
+  resourceGovernor?: ResourceGovernor;
+  /** Optional custom recogniser loader (primarily for deterministic offline tests). */
+  loader?: () => Promise<Recogniser>;
+}
+
 export class ClipTranscriber {
   private readonly cacheDir: string;
   private model: Promise<Recogniser> | null = null;
@@ -104,11 +132,15 @@ export class ClipTranscriber {
   private restTimer: NodeJS.Timeout | null = null;
   private busy = 0;
   private readonly mayDownload: MayDownloadHelper;
+  private readonly resourceGovernor?: ResourceGovernor;
+  private readonly customLoader?: () => Promise<Recogniser>;
 
   /** @param options.mayDownload The user's yes to fetching the model; never by default. */
-  constructor(cacheDir: string, options: { mayDownload?: MayDownloadHelper } = {}) {
+  constructor(cacheDir: string, options: ClipTranscriberOptions = {}) {
     this.cacheDir = cacheDir;
     this.mayDownload = options.mayDownload ?? NEVER_DOWNLOAD;
+    this.resourceGovernor = options.resourceGovernor;
+    this.customLoader = options.loader;
   }
 
   /** True while the model is neither on this computer nor allowed to be downloaded. */
@@ -146,8 +178,10 @@ export class ClipTranscriber {
     this.busy += 1;
     if (this.restTimer) clearTimeout(this.restTimer);
     const startedAt = Date.now();
+    let leased = false;
     try {
       const recognise = await this.load();
+      leased = this.resourceGovernor?.onnxPool.acquire(ONNX_POOL_TRANSCRIBER_ID) ?? false;
       const forcedLang =
         typeof options.language === "string" &&
         options.language.trim().length > 0 &&
@@ -205,6 +239,7 @@ export class ClipTranscriber {
         latencyMs: Math.max(0, Date.now() - startedAt),
       };
     } finally {
+      if (leased) this.resourceGovernor?.onnxPool.release(ONNX_POOL_TRANSCRIBER_ID);
       this.busy -= 1;
       if (this.busy === 0) {
         this.restTimer = setTimeout(() => void this.rest(), REST_AFTER_MS);
@@ -224,6 +259,7 @@ export class ClipTranscriber {
       const ids = recognise.tokenizer.model.convert_tokens_to_ids(marks);
       const [start] = recognise.tokenizer.model.convert_tokens_to_ids(["<|startoftranscript|>"]);
       if (start === undefined) return null;
+      const { Tensor } = await loadTransformers();
       const { input_features } = await recognise.processor(loudestStretch(samples, 20 * RATE));
       const { logits } = await recognise.model({
         input_features,
@@ -253,6 +289,7 @@ export class ClipTranscriber {
     const loaded = this.model;
     this.model = null;
     this.modelLoaded = false;
+    this.resourceGovernor?.onnxPool.unregister(ONNX_POOL_TRANSCRIBER_ID);
     await loaded
       .then((recognise) => (recognise as unknown as { dispose?(): Promise<void> }).dispose?.())
       .catch(() => undefined);
@@ -261,30 +298,53 @@ export class ClipTranscriber {
   private load(): Promise<Recogniser> {
     if (!this.model) {
       // Not here and not allowed: refused before the library is asked, so nothing is fetched.
-      if (this.modelMissing()) {
+      if (!this.customLoader && this.modelMissing()) {
         return Promise.reject(
           new HelperModelNotDownloadedError("Turning recorded sound into words", ["whisper"]),
         );
       }
       // Only the pinned files of the model, each checked against its digest (verifiedHub.ts);
       // one that is missing or does not match is fetched only once the user has allowed it.
-      const loading = loadFromVerifiedHub(
-        env,
-        {
-          repos: [MULTILINGUAL_STT_MODEL],
-          cacheDir: this.cacheDir,
-          mayDownload: this.mayDownload("whisper"),
-        },
-        () =>
-          pipeline("automatic-speech-recognition", MULTILINGUAL_STT_MODEL, {
-            device: "cpu",
-            dtype: { encoder_model: "fp32", decoder_model_merged: "q8" },
-          }) as unknown as Promise<Recogniser>,
-      );
+      const loading = (async (): Promise<Recogniser> => {
+        await this.resourceGovernor?.onnxPool.prepareAllocation({
+          id: ONNX_POOL_TRANSCRIBER_ID,
+          label: "ClipTranscriber (Whisper Small)",
+          estimatedRamBytes: ESTIMATED_TRANSCRIBER_RAM_BYTES,
+        });
+        if (this.customLoader) {
+          return this.customLoader();
+        }
+        const { env, pipeline } = await loadTransformers();
+        return loadFromVerifiedHub(
+          env,
+          {
+            repos: [MULTILINGUAL_STT_MODEL],
+            cacheDir: this.cacheDir,
+            mayDownload: this.mayDownload("whisper"),
+          },
+          () =>
+            pipeline("automatic-speech-recognition", MULTILINGUAL_STT_MODEL, {
+              device: "cpu",
+              dtype: { encoder_model: "fp32", decoder_model_merged: "q8" },
+            }) as unknown as Promise<Recogniser>,
+        );
+      })();
       this.model = loading;
       loading.then(
         () => {
-          if (this.model === loading) this.modelLoaded = true;
+          if (this.model !== loading) return;
+          this.modelLoaded = true;
+          this.resourceGovernor?.onnxPool.register({
+            id: ONNX_POOL_TRANSCRIBER_ID,
+            label: "ClipTranscriber (Whisper Small)",
+            owner: "transcriber",
+            executionProvider: "cpu",
+            estimatedRamBytes: ESTIMATED_TRANSCRIBER_RAM_BYTES,
+            estimatedVramBytes: 0,
+            idleEvictMs: REST_AFTER_MS,
+            priority: 15,
+            dispose: () => this.rest(),
+          });
         },
         () => {
           if (this.model === loading) {

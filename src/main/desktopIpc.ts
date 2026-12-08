@@ -80,6 +80,12 @@ export interface DesktopIpcDeps {
   setHandsOff?(off: boolean): Promise<void>;
   onWebcamStatus?(status: WebcamPresenceStatus): void;
   coachAction?(action: "prev" | "next" | "stop"): Promise<void>;
+  undoSnapshot?(snapshotId: string): Promise<{
+    ok: boolean;
+    restoredCount?: number;
+    message?: string;
+  }>;
+  missionAction?(action: "pause" | "resume" | "cancel", missionId: string): Promise<void>;
   openSettings(): void;
   importModel(): Promise<void>;
   importModelFile?(
@@ -692,4 +698,44 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
     }
     return result;
   });
+
+  ipcMain.handle(
+    "stage:undo-snapshot",
+    async (
+      event,
+      raw: unknown,
+    ): Promise<{ ok: boolean; restoredCount?: number; message?: string }> => {
+      if (!fromMainWindow(event)) return { ok: false, message: "Not allowed from here." };
+      const obj =
+        typeof raw === "object" && raw !== null && !Array.isArray(raw)
+          ? (raw as Record<string, unknown>)
+          : {};
+      const snapshotId =
+        typeof obj["snapshotId"] === "string" ? obj["snapshotId"].trim().slice(0, 120) : "";
+      if (!snapshotId) return { ok: false, message: "Missing snapshot id." };
+      if (!deps.undoSnapshot) return { ok: false, message: "Snapshot undo unavailable." };
+      return deps.undoSnapshot(snapshotId);
+    },
+  );
+
+  ipcMain.handle(
+    "stage:mission-action",
+    async (event, raw: unknown): Promise<void> => {
+      if (!fromMainWindow(event)) return;
+      const obj =
+        typeof raw === "object" && raw !== null && !Array.isArray(raw)
+          ? (raw as Record<string, unknown>)
+          : {};
+      const action = obj["action"];
+      const missionId =
+        typeof obj["missionId"] === "string" ? obj["missionId"].trim().slice(0, 120) : "";
+      if (
+        (action !== "pause" && action !== "resume" && action !== "cancel") ||
+        !missionId
+      ) {
+        return;
+      }
+      await deps.missionAction?.(action, missionId);
+    },
+  );
 }

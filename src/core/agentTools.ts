@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import { lstat, mkdir, open, readdir, realpath, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
-import { defineChatSessionFunction, type ChatSessionModelFunctions } from "node-llama-cpp";
+import type { ChatSessionModelFunctions } from "node-llama-cpp";
+import { defineChatSessionFunction } from "./toolFunction.ts";
 import type { AntiCheatBoundaryGuard } from "./antiCheatGuard.ts";
 import { listApps, openApp, openTarget, rankApps } from "./apps.ts";
 import { describeRemembered, type ConversationArchive } from "./archive.ts";
@@ -2340,7 +2341,7 @@ export function createBridgeOfficerTools(
   deps: BridgeOfficerToolDeps = {},
 ): ChatSessionModelFunctions {
   return {
-    arrange_windows: defineChatSessionFunction({
+    [TOOLS.arrangeWindows]: defineChatSessionFunction({
       description:
         "Arrange open desktop windows using presets: split-left, split-right, focus, or tile.",
       params: {
@@ -2364,7 +2365,7 @@ export function createBridgeOfficerTools(
         secondWindow?: string;
       }>(
         host,
-        "arrange_windows",
+        TOOLS.arrangeWindows,
         (input) => `Arranging windows (${input.preset})`,
         async (input) => {
           const res = await arrangeWindows({
@@ -2383,7 +2384,7 @@ export function createBridgeOfficerTools(
       ),
     }),
 
-    batch_organize: defineChatSessionFunction({
+    [TOOLS.batchOrganize]: defineChatSessionFunction({
       description:
         "Organize Downloads or Screenshots into clean category/date subfolders. Always defaults to dryRun: true preview; applying requires SnapshotUndo rollback.",
       params: {
@@ -2406,7 +2407,7 @@ export function createBridgeOfficerTools(
         dryRun?: boolean;
       }>(
         host,
-        "batch_organize",
+        TOOLS.batchOrganize,
         (input) =>
           input.dryRun === false
             ? `Organizing ${input.scope ?? "folder"}`
@@ -2430,9 +2431,9 @@ export function createBridgeOfficerTools(
       ),
     }),
 
-    clipboard_quick_action: defineChatSessionFunction({
+    [TOOLS.clipboardQuickAction]: defineChatSessionFunction({
       description:
-        "Run a safe quick action (summarize, translate, fix) on clipboard text after ExclusionPolicy and secret checks.",
+        "Transform clipboard text with summarize, translate, or fix (grammar/spelling) after ExclusionPolicy and secret checks. For plain reading or writing the clipboard, use clipboard instead.",
       params: {
         type: "object",
         properties: {
@@ -2446,7 +2447,7 @@ export function createBridgeOfficerTools(
       },
       handler: guarded<{ action: ClipboardQuickAction; targetLanguage?: string }>(
         host,
-        "clipboard_quick_action",
+        TOOLS.clipboardQuickAction,
         (input) => `Clipboard quick action: ${input.action}`,
         async (input) => {
           const activeWindow = deps.adapter

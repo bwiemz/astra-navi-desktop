@@ -347,6 +347,17 @@ export const SettingsPatchSchema = z
         .optional(),
       cpuRamCapMb: z.number().int().min(0).max(262_144).optional(),
     }),
+    expressiveGpuTts: z
+      .strictObject({
+        enabled: z.boolean().optional(),
+        userConsented: z.boolean().optional(),
+        mode: z.enum(["off", "local-gpu", "lan-pinned", "local_gpu", "pinned_lan_https"]).optional(),
+        engine: z.enum(["qwen3-tts", "kokoro-gpu", "openai-audio-wav"]).optional(),
+        endpointUrl: z.string().max(400).optional(),
+        pinnedCertSha256: z.string().max(128).optional(),
+        authToken: z.string().max(512).optional(),
+        clearAuthToken: z.boolean().optional(),
+      }),
   })
   .partial()
   .strict();

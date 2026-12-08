@@ -1,7 +1,5 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { env } from "@huggingface/transformers";
-import { KokoroTTS } from "kokoro-js";
 import type { Config } from "../config.ts";
 import {
   getFastVoiceEarcon,
@@ -572,6 +570,10 @@ export class DaemonVoice {
     // Files already here are read and checked without asking anyone; one that is missing or
     // does not match its pin is fetched only once the user has allowed it. The voices ship
     // inside the kokoro-js package and are read from disk.
+    const [{ env }, { KokoroTTS }] = await Promise.all([
+      import("@huggingface/transformers"),
+      import("kokoro-js"),
+    ]);
     const tts = await loadFromVerifiedHub(
       env,
       { repos: [MODEL], cacheDir: this.options.cacheDir, mayDownload },

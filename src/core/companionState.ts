@@ -9,6 +9,7 @@ import {
 } from "./memory.ts";
 import { sanitizeVisualText } from "./riskRules.ts";
 import { SealedDocument } from "./sealedFile.ts";
+import { withoutSecrets } from "./secrets.ts";
 
 /**
  * Hardened Affective Continuity Store (`S-1`).
@@ -57,6 +58,13 @@ export const MAX_RECENT_TOPIC_CHARS = 60;
 export const MAX_RAPPORT_STYLE_CHARS = 60;
 export const MAX_RUNNING_JOKE_CHARS = 64;
 export const MAX_RUNNING_JOKES = 5;
+export const MAX_RECENT_HIGHLIGHTS = 5;
+export const MAX_HIGHLIGHT_CHARS = 64;
+export const DEFAULT_HIGHLIGHT_TTL_DAYS = 7;
+
+export const COMPANION_HIGHLIGHT_KINDS = ["win", "frustration", "milestone"] as const;
+export type CompanionHighlightKind = (typeof COMPANION_HIGHLIGHT_KINDS)[number];
+const HIGHLIGHT_KIND_SET: ReadonlySet<string> = new Set(COMPANION_HIGHLIGHT_KINDS);
 
 /**
  * Blocks imperative, policy-overriding, tool-directing, or credential-bearing phrasing in
@@ -72,6 +80,46 @@ export interface RunningJokeEntry {
   lastUsedDate: string | null;
 }
 
+export interface CompanionHighlightEntry {
+  id: string;
+  kind: CompanionHighlightKind;
+  summary: string;
+  recordedAt: string;
+  expiresAt: string;
+}
+
+/** Strict enum-only stage presence payload for the 3D/2D Stage bridge (NEVER includes free-text). */
+export interface StagePresenceEnums {
+  mood: CompanionMood;
+  energy: CompanionEnergy;
+  trustTier: CompanionTrustTier;
+}
+
+/** Sanitized, encrypted-peer-only sync payload for `C-3` pairwise LAN/Tailscale sync (never cloud). */
+export interface CompanionStateSyncPayload {
+  version: 1;
+  scope: "paired-peer-only";
+  cloudEgressBlocked: true;
+  mood: CompanionMood;
+  energy: CompanionEnergy;
+  trustTier: CompanionTrustTier;
+  recentTopic: string | null;
+  rapportStyle: string | null;
+  recentHighlights: CompanionHighlightEntry[];
+  runningJokes: RunningJokeEntry[];
+  lastJokeUsedDate: string | null;
+  cleanTurnCount: number;
+  updatedAt: string;
+}
+
+export interface CompanionStatePeerMergeResult {
+  merged: boolean;
+  changed: boolean;
+  rejectedReason?: string;
+  rejectedSlots: string[];
+  state: CompanionStateData;
+}
+
 export interface CompanionStateData {
   version: 1;
   /** Always true: affective continuity stays strictly on this computer (`sessionReadLocalOnly`). */
@@ -81,6 +129,7 @@ export interface CompanionStateData {
   trustTier: CompanionTrustTier;
   recentTopic: string | null;
   rapportStyle: string | null;
+  recentHighlights: CompanionHighlightEntry[];
   runningJokes: RunningJokeEntry[];
   /** UTC YYYY-MM-DD of the most recent day ANY running joke was injected into `[rapport]`. */
   lastJokeUsedDate: string | null;
@@ -93,6 +142,8 @@ export interface CompanionStateWriteContext {
   readOutsideText: boolean;
   turnOfferedMcp: boolean;
   visualTaint: boolean;
+  audioTaint?: boolean;
+  contextPulseTaint?: boolean;
   provenanceClass?: ProvenanceClass;
   exclusionPolicy?: ExclusionPolicy | null;
   turnId?: string;
@@ -104,9 +155,36 @@ export interface CompanionStateUpdateInput extends CompanionStateWriteContext {
   trustTier?: CompanionTrustTier;
   recentTopic?: string | null;
   rapportStyle?: string | null;
+  addHighlight?: {
+    id?: string;
+    kind: CompanionHighlightKind;
+    summary: string;
+    ttlDays?: number;
+  };
+  removeHighlightId?: string;
   addRunningJoke?: { id?: string; label: string };
   removeRunningJokeId?: string;
   incrementCleanTurn?: boolean;
+}
+
+export interface CleanTurnSynthesisInput extends CompanionStateWriteContext {
+  /** Owner's own raw message text from a clean untainted turn. */
+  ownerText: string;
+  /** Optional model reply text (screened for poisoning; never trusted when any taint is active). */
+  replyText?: string;
+  /** Optional vocal tone label from pure-CPU prosody analysis. */
+  vocalTone?: string;
+  /** Running joke explicitly confirmed by the human owner (never auto-invented). */
+  confirmedRunningJoke?: { id?: string; label: string } | null;
+  highlightTtlDays?: number;
+  now?: Date;
+}
+
+export interface CleanTurnSynthesisResult {
+  allowed: boolean;
+  blockedReason?: string;
+  blockedFlags?: string[];
+  patch: CompanionStateUpdateInput | null;
 }
 
 export interface FormatRapportResult {
@@ -127,6 +205,7 @@ function defaultState(now: Date): CompanionStateData {
     trustTier: "new",
     recentTopic: null,
     rapportStyle: null,
+    recentHighlights: [],
     runningJokes: [],
     lastJokeUsedDate: null,
     cleanTurnCount: 0,
@@ -137,17 +216,277 @@ function defaultState(now: Date): CompanionStateData {
 function cloneState(state: CompanionStateData): CompanionStateData {
   return {
     ...state,
+    recentHighlights: state.recentHighlights.map((h) => ({ ...h })),
     runningJokes: state.runningJokes.map((j) => ({ ...j })),
   };
 }
 
 function sanitizeNonDirectiveSlot(raw: string, maxChars: number): string {
-  const stripped = sanitizeVisualText(raw, maxChars * 2)
+  const scrubbed = withoutSecrets(raw);
+  const stripped = sanitizeVisualText(scrubbed, maxChars * 2)
     .replace(/[\r\n\t]+/g, " ")
     .replace(/[<>[\]`]/g, "")
     .replace(/\s+/g, " ")
     .trim();
   return stripped.length > maxChars ? stripped.slice(0, maxChars).trim() : stripped;
+}
+
+function activeTaintFlags(ctx: CompanionStateWriteContext): string[] {
+  const reasons: string[] = [];
+  if (ctx.readOutsideText) reasons.push("readOutsideText");
+  if (ctx.turnOfferedMcp) reasons.push("turnOfferedMcp");
+  if (ctx.visualTaint) reasons.push("visualTaint");
+  if (ctx.audioTaint === true) reasons.push("audioTaint");
+  if (ctx.contextPulseTaint === true) reasons.push("contextPulseTaint");
+  return reasons;
+}
+
+function pruneExpiredHighlights(
+  highlights: readonly CompanionHighlightEntry[],
+  now: Date,
+): CompanionHighlightEntry[] {
+  const nowMs = now.getTime();
+  return highlights
+    .filter((entry) => {
+      const expMs = Date.parse(entry.expiresAt);
+      return Number.isFinite(expMs) && expMs > nowMs;
+    })
+    .slice(-MAX_RECENT_HIGHLIGHTS)
+    .map((entry) => ({ ...entry }));
+}
+
+const WIN_CUE_RE =
+  /\b(?:shipped|merged|landed|deployed|released|nailed|fixed(?:\s+it|\s+the)?|solved|passed|got\s+it\s+working|finally\s+works?|wrapped\s+up|finished|milestone|crushed\s+it)\b|(?:完了|直った|解決した|リリースした|出荷した|マージした|合格した|搞定了|修好了|上线了|发布了|通过了|合并了)/i;
+
+const FRUSTRATION_CUE_RE =
+  /\b(?:debugging|stuck\s+on|broken|still\s+failing|failing|crashed?|crash|segfault|flaky|annoying|frustrat(?:ed|ing)|headache|nightmare|pain\s+in|won't\s+compile|error\s+in|blocked\s+on)\b|(?:デバッグ|バグ|詰まった|動かない|壊れた|エラー|报错|卡住了|崩溃|调试|修不好)/i;
+
+const TIRED_CUE_RE =
+  /\b(?:exhausted|burnt\s*out|burned\s*out|drained|so\s+tired|worn\s+out|low\s+energy|sleepy)\b|(?:疲れた|クタクタ|眠い|好累|累死了|精疲力尽)/i;
+
+const FOCUSED_CUE_RE =
+  /\b(?:working\s+on|building|implementing|refactoring|optimizing|writing|testing|designing|profiling|benchmarking|investigating)\b|(?:作業中|実装中|リファクタ|検証中|开发中|重构|测试中)/i;
+
+const PLAYFUL_CUE_RE =
+  /\b(?:haha|hehe|lol|lmao|hilarious|funny|joke|banter|cheeky|plot\s+twist)\b|(?:笑|www|面白い|哈哈|搞笑)/i;
+
+const WARM_CUE_RE =
+  /\b(?:thank\s+you|thanks|appreciate|grateful|glad|nice\s+work|awesome\s+job|you're\s+the\s+best)\b|(?:ありがとう|助かった|感謝|谢谢|感谢|太棒了)/i;
+
+const HIGHLIGHT_PHRASE_RE =
+  /\b((?:shipped|merged|landed|deployed|released|fixed|solved|debugging|stuck\s+on|building|refactoring|implementing|testing|working\s+on)\s+[A-Za-z0-9#._:/ -]{2,48})/i;
+
+const PULSE_SMUGGLE_RE = /\[context-pulse[^\]]*\]|<\/?untrusted_context[^>]*>/i;
+
+const BARE_GREETING_OR_ACK_RE =
+  /^(?:hi|hello|hey|yo|sup|howdy|good\s+(?:morning|afternoon|evening|night)|morning|evening|thanks|thank\s+you|thx|ok|okay|sure|yep|yeah|yes|no|nope|got\s+it|sounds\s+good)(?:\s+(?:there|astra|buddy|friend|again))?[.!?,\s]*$/i;
+
+function trimTrailingPunctuation(raw: string): string {
+  let end = raw.length;
+  while (end > 0) {
+    const ch = raw[end - 1];
+    if (ch === "." || ch === "," || ch === "!" || ch === "?" || ch === ";" || ch === ":") {
+      end -= 1;
+    } else {
+      break;
+    }
+  }
+  return end === raw.length ? raw : raw.slice(0, end);
+}
+
+function extractConciseTopicOrHighlight(rawOwnerText: string, maxChars: number): string | null {
+  if (BARE_GREETING_OR_ACK_RE.test(rawOwnerText.trim())) {
+    return null;
+  }
+  const firstSentence =
+    rawOwnerText
+      .split(/(?<=[.!?。！？])\s*|\n+/)
+      .map((part) => part.trim())
+      .find((part) => part.length > 0) ?? rawOwnerText.trim();
+  const phraseMatch = HIGHLIGHT_PHRASE_RE.exec(firstSentence);
+  const candidate = phraseMatch?.[1]
+    ? trimTrailingPunctuation(phraseMatch[1]).trim()
+    : trimTrailingPunctuation(
+        firstSentence.replace(
+          /^(?:hey\s+astra[,!\s]*|astra[,!\s]*|i(?:'m|\s+am|\s+just|'ve)?\s+|we(?:'re|\s+just|'ve)?\s+|just\s+)/i,
+          "",
+        ),
+      ).trim();
+  const clean = sanitizeNonDirectiveSlot(candidate, maxChars);
+  return clean.length >= 3 ? clean : null;
+}
+
+/**
+ * Pure, typed, non-directive affective synthesis for clean turns (`SA-2`).
+ *
+ * Security invariants:
+ * - Strictly BLOCKED whenever ANY taint flag (`readOutsideText`, `visualTaint`, `audioTaint`,
+ *   `contextPulseTaint`, `turnOfferedMcp`) is active.
+ * - Poison-screened via `detectMemoryPoisoning`, directive regex, pulse-smuggle guard,
+ *   and `ExclusionPolicy` BEFORE emitting any update patch.
+ * - Running jokes are ONLY accepted when explicitly user-confirmed (`confirmedRunningJoke`).
+ */
+export function synthesizeCleanTurnCompanionUpdate(
+  input: CleanTurnSynthesisInput,
+): CleanTurnSynthesisResult {
+  const blockedFlags = activeTaintFlags(input);
+  if (blockedFlags.length > 0) {
+    return {
+      allowed: false,
+      blockedReason: "TAINTED_WRITE_BLOCKED",
+      blockedFlags,
+      patch: null,
+    };
+  }
+
+  const ownerText = input.ownerText.trim();
+  if (!ownerText) {
+    return {
+      allowed: false,
+      blockedReason: "EMPTY_OWNER_TEXT",
+      patch: null,
+    };
+  }
+
+  const textsToScreen = [ownerText];
+  if (input.replyText?.trim()) textsToScreen.push(input.replyText.trim());
+  if (input.confirmedRunningJoke?.label?.trim()) {
+    textsToScreen.push(input.confirmedRunningJoke.label.trim());
+  }
+
+  for (const text of textsToScreen) {
+    if (PULSE_SMUGGLE_RE.test(text)) {
+      return {
+        allowed: false,
+        blockedReason: "TAINTED_WRITE_BLOCKED",
+        blockedFlags: ["contextPulseMarker"],
+        patch: null,
+      };
+    }
+    if (detectMemoryPoisoning(text).poisoned || DIRECTIVE_OR_SENSITIVE_SLOT_RE.test(text)) {
+      return {
+        allowed: false,
+        blockedReason: "POISON_PAYLOAD_BLOCKED",
+        patch: null,
+      };
+    }
+    if (
+      input.exclusionPolicy?.isMemoryExcluded({
+        text,
+        tags: ["companion-state", "synthesis"],
+      })
+    ) {
+      return {
+        allowed: false,
+        blockedReason: "PROVENANCE_VIOLATION",
+        patch: null,
+      };
+    }
+  }
+
+  const tone = (input.vocalTone ?? "").trim().toLowerCase();
+  const isWin = WIN_CUE_RE.test(ownerText);
+  const isFrustrated = FRUSTRATION_CUE_RE.test(ownerText);
+  const isTired = TIRED_CUE_RE.test(ownerText) || tone === "tired" || tone === "exhausted";
+  const isFocused = FOCUSED_CUE_RE.test(ownerText);
+  const isPlayful = PLAYFUL_CUE_RE.test(ownerText);
+  const isWarm = WARM_CUE_RE.test(ownerText);
+
+  let mood: CompanionMood | undefined;
+  let energy: CompanionEnergy | undefined;
+  let addHighlight: CompanionStateUpdateInput["addHighlight"];
+
+  const concise = extractConciseTopicOrHighlight(ownerText, MAX_HIGHLIGHT_CHARS);
+  const topicCandidate = extractConciseTopicOrHighlight(ownerText, MAX_RECENT_TOPIC_CHARS);
+
+  if (isWin) {
+    mood = "proud";
+    energy = isTired ? "steady" : "bright";
+    if (concise) {
+      addHighlight = {
+        kind: "win",
+        summary: concise,
+        ...(input.highlightTtlDays !== undefined ? { ttlDays: input.highlightTtlDays } : {}),
+      };
+    }
+  } else if (isFrustrated) {
+    mood = "concerned";
+    energy = isTired ? "low" : "steady";
+    if (concise) {
+      addHighlight = {
+        kind: "frustration",
+        summary: concise,
+        ...(input.highlightTtlDays !== undefined ? { ttlDays: input.highlightTtlDays } : {}),
+      };
+    }
+  } else if (isTired) {
+    mood = "calm";
+    energy = "low";
+  } else if (isFocused) {
+    mood = "focused";
+    energy = "steady";
+  } else if (isPlayful) {
+    mood = "playful";
+    energy = "bright";
+  } else if (isWarm) {
+    mood = "warm";
+    energy = "steady";
+  } else if (tone === "excited" || tone === "happy" || tone === "bright") {
+    mood = "warm";
+    energy = "bright";
+  } else if (tone === "stressed" || tone === "tense" || tone === "frustrated") {
+    mood = "concerned";
+    energy = "steady";
+  }
+
+  let confirmedJoke: { id?: string; label: string } | undefined;
+  if (input.confirmedRunningJoke?.label) {
+    const safeJoke = sanitizeNonDirectiveSlot(
+      input.confirmedRunningJoke.label,
+      MAX_RUNNING_JOKE_CHARS,
+    );
+    if (
+      safeJoke &&
+      !detectMemoryPoisoning(safeJoke).poisoned &&
+      !DIRECTIVE_OR_SENSITIVE_SLOT_RE.test(safeJoke)
+    ) {
+      confirmedJoke = {
+        ...(input.confirmedRunningJoke.id ? { id: input.confirmedRunningJoke.id } : {}),
+        label: safeJoke,
+      };
+    }
+  }
+
+  const patch: CompanionStateUpdateInput = {
+    readOutsideText: false,
+    turnOfferedMcp: false,
+    visualTaint: false,
+    audioTaint: false,
+    contextPulseTaint: false,
+    ...(input.provenanceClass ? { provenanceClass: input.provenanceClass } : {}),
+    ...(input.exclusionPolicy !== undefined ? { exclusionPolicy: input.exclusionPolicy } : {}),
+    ...(input.turnId ? { turnId: input.turnId } : {}),
+    ...(mood ? { mood } : {}),
+    ...(energy ? { energy } : {}),
+    ...(topicCandidate ? { recentTopic: topicCandidate } : {}),
+    ...(addHighlight ? { addHighlight } : {}),
+    ...(confirmedJoke ? { addRunningJoke: confirmedJoke } : {}),
+    incrementCleanTurn: true,
+  };
+
+  return {
+    allowed: true,
+    patch,
+  };
+}
+
+/** Projects a `CompanionStateData` snapshot onto ONLY non-sensitive Stage presence enums. */
+export function toStagePresenceEnums(state: Pick<CompanionStateData, "mood" | "energy" | "trustTier">): StagePresenceEnums {
+  return {
+    mood: state.mood,
+    energy: state.energy,
+    trustTier: state.trustTier,
+  };
 }
 
 function validateAndSanitizeSlot(
@@ -240,6 +579,35 @@ function parsePersistedState(raw: unknown, now: Date): CompanionStateData {
   const recentTopic = parseSlot(obj["recentTopic"], MAX_RECENT_TOPIC_CHARS);
   const rapportStyle = parseSlot(obj["rapportStyle"], MAX_RAPPORT_STYLE_CHARS);
 
+  const recentHighlights: CompanionHighlightEntry[] = [];
+  if (Array.isArray(obj["recentHighlights"])) {
+    for (const entry of obj["recentHighlights"]) {
+      if (recentHighlights.length >= MAX_RECENT_HIGHLIGHTS) break;
+      if (!entry || typeof entry !== "object") continue;
+      const rec = entry as Record<string, unknown>;
+      const id =
+        typeof rec["id"] === "string" && /^[a-zA-Z0-9_-]{1,36}$/.test(rec["id"])
+          ? rec["id"]
+          : null;
+      const kind =
+        typeof rec["kind"] === "string" && HIGHLIGHT_KIND_SET.has(rec["kind"])
+          ? (rec["kind"] as CompanionHighlightKind)
+          : null;
+      const summary = parseSlot(rec["summary"], MAX_HIGHLIGHT_CHARS);
+      const recordedAt =
+        typeof rec["recordedAt"] === "string" && Number.isFinite(Date.parse(rec["recordedAt"]))
+          ? rec["recordedAt"]
+          : now.toISOString();
+      const expiresAt =
+        typeof rec["expiresAt"] === "string" && Number.isFinite(Date.parse(rec["expiresAt"]))
+          ? rec["expiresAt"]
+          : new Date(Date.parse(recordedAt) + DEFAULT_HIGHLIGHT_TTL_DAYS * 86_400_000).toISOString();
+      if (id && kind && summary && Date.parse(expiresAt) > now.getTime()) {
+        recentHighlights.push({ id, kind, summary, recordedAt, expiresAt });
+      }
+    }
+  }
+
   const runningJokes: RunningJokeEntry[] = [];
   if (Array.isArray(obj["runningJokes"])) {
     for (const entry of obj["runningJokes"]) {
@@ -284,6 +652,7 @@ function parsePersistedState(raw: unknown, now: Date): CompanionStateData {
     trustTier,
     recentTopic,
     rapportStyle,
+    recentHighlights,
     runningJokes,
     lastJokeUsedDate,
     cleanTurnCount,
@@ -348,22 +717,356 @@ export class CompanionStateStore {
     return this.snapshot();
   }
 
-  /** Returns a defensive copy of the current affective continuity state. */
+  /** Returns a defensive copy of the current affective continuity state (with expired highlights pruned). */
   snapshot(): CompanionStateData {
-    return cloneState(this.state);
+    const cloned = cloneState(this.state);
+    cloned.recentHighlights = pruneExpiredHighlights(cloned.recentHighlights, this.now());
+    return cloned;
+  }
+
+  /**
+   * Exposes ONLY non-sensitive Stage presence enums `{ mood, energy, trustTier }` for
+   * the 3D/2D Stage bridge — NEVER `recentTopic`, `rapportStyle`, highlights, or jokes.
+   */
+  toStagePresenceEnums(): StagePresenceEnums {
+    return toStagePresenceEnums(this.state);
+  }
+
+  /**
+   * Produces a re-sanitized, ExclusionPolicy-screened payload strictly for Track 6's `C-3`
+   * encrypted pairwise peer sync (NEVER cloud egress).
+   */
+  toSyncablePayload(
+    options: { exclusionPolicy?: ExclusionPolicy | null; now?: Date } = {},
+  ): CompanionStateSyncPayload {
+    const now = options.now ?? this.now();
+    const policy = options.exclusionPolicy ?? null;
+    const screen = (val: string | null, max: number, field: string): string | null => {
+      if (!val) return null;
+      if (detectMemoryPoisoning(val).poisoned || DIRECTIVE_OR_SENSITIVE_SLOT_RE.test(val)) {
+        return null;
+      }
+      const clean = sanitizeNonDirectiveSlot(val, max);
+      if (!clean) return null;
+      if (policy?.isMemoryExcluded({ text: clean, tags: ["companion-state", field] })) {
+        return null;
+      }
+      return clean;
+    };
+
+    const recentHighlights = pruneExpiredHighlights(this.state.recentHighlights, now)
+      .map((entry) => {
+        const clean = screen(entry.summary, MAX_HIGHLIGHT_CHARS, "recentHighlights");
+        return clean ? { ...entry, summary: clean } : null;
+      })
+      .filter((entry): entry is CompanionHighlightEntry => entry !== null);
+
+    const runningJokes = this.state.runningJokes
+      .map((entry) => {
+        const clean = screen(entry.label, MAX_RUNNING_JOKE_CHARS, "runningJoke");
+        return clean ? { ...entry, label: clean } : null;
+      })
+      .filter((entry): entry is RunningJokeEntry => entry !== null)
+      .slice(-MAX_RUNNING_JOKES);
+
+    return {
+      version: 1,
+      scope: "paired-peer-only",
+      cloudEgressBlocked: true,
+      mood: this.state.mood,
+      energy: this.state.energy,
+      trustTier: this.state.trustTier,
+      recentTopic: screen(this.state.recentTopic, MAX_RECENT_TOPIC_CHARS, "recentTopic"),
+      rapportStyle: screen(this.state.rapportStyle, MAX_RAPPORT_STYLE_CHARS, "rapportStyle"),
+      recentHighlights,
+      runningJokes,
+      lastJokeUsedDate: this.state.lastJokeUsedDate,
+      cleanTurnCount: this.state.cleanTurnCount,
+      updatedAt: this.state.updatedAt,
+    };
+  }
+
+  /**
+   * Deterministically merges a peer-synced `CompanionStateSyncPayload` from an authenticated,
+   * paired device (`C-3`), re-screening every field against taint, poison, directive, and
+   * `ExclusionPolicy` gates.
+   */
+  async mergeFromPeer(
+    rawPayload: unknown,
+    options: { exclusionPolicy?: ExclusionPolicy | null; peerNodeId?: string; now?: Date } = {},
+  ): Promise<CompanionStatePeerMergeResult> {
+    if (!this.loaded) {
+      await this.load().catch(() => undefined);
+    }
+    const now = options.now ?? this.now();
+    if (!rawPayload || typeof rawPayload !== "object" || Array.isArray(rawPayload)) {
+      return {
+        merged: false,
+        changed: false,
+        rejectedReason: "invalid-payload",
+        rejectedSlots: [],
+        state: this.snapshot(),
+      };
+    }
+    const obj = rawPayload as Record<string, unknown>;
+    if (
+      obj["tainted"] === true ||
+      obj["readOutsideText"] === true ||
+      obj["visualTaint"] === true ||
+      obj["audioTaint"] === true ||
+      obj["contextPulseTaint"] === true ||
+      obj["provenanceClass"] === "outside_tainted"
+    ) {
+      return {
+        merged: false,
+        changed: false,
+        rejectedReason: "TAINTED_PEER_PAYLOAD_BLOCKED",
+        rejectedSlots: ["payload"],
+        state: this.snapshot(),
+      };
+    }
+    if (obj["version"] !== 1) {
+      return {
+        merged: false,
+        changed: false,
+        rejectedReason: "unsupported-version",
+        rejectedSlots: [],
+        state: this.snapshot(),
+      };
+    }
+
+    const policy = options.exclusionPolicy ?? null;
+    const rejectedSlots: string[] = [];
+    const screenIncomingSlot = (
+      raw: unknown,
+      max: number,
+      field: string,
+    ): { ok: boolean; value: string | null } => {
+      if (raw === null || raw === undefined) return { ok: true, value: null };
+      if (typeof raw !== "string") {
+        rejectedSlots.push(field);
+        return { ok: false, value: null };
+      }
+      const trimmed = raw.trim();
+      if (!trimmed) return { ok: true, value: null };
+      if (
+        PULSE_SMUGGLE_RE.test(trimmed) ||
+        detectMemoryPoisoning(trimmed).poisoned ||
+        DIRECTIVE_OR_SENSITIVE_SLOT_RE.test(trimmed)
+      ) {
+        rejectedSlots.push(field);
+        return { ok: false, value: null };
+      }
+      const clean = sanitizeNonDirectiveSlot(trimmed, max);
+      if (!clean || DIRECTIVE_OR_SENSITIVE_SLOT_RE.test(clean)) {
+        rejectedSlots.push(field);
+        return { ok: false, value: null };
+      }
+      if (policy?.isMemoryExcluded({ text: clean, tags: ["companion-state", field] })) {
+        rejectedSlots.push(field);
+        return { ok: false, value: null };
+      }
+      return { ok: true, value: clean };
+    };
+
+    const next = cloneState(this.state);
+    next.recentHighlights = pruneExpiredHighlights(next.recentHighlights, now);
+
+    const peerUpdatedAtRaw = typeof obj["updatedAt"] === "string" ? obj["updatedAt"] : "";
+    const peerUpdatedMs = Date.parse(peerUpdatedAtRaw);
+    const localUpdatedMs = Date.parse(next.updatedAt);
+    const peerIsNewer =
+      Number.isFinite(peerUpdatedMs) &&
+      (!Number.isFinite(localUpdatedMs) || peerUpdatedMs > localUpdatedMs);
+
+    let changed = false;
+
+    // Monotonic cleanTurnCount and trustTier (never regress across paired devices).
+    const peerTurns =
+      typeof obj["cleanTurnCount"] === "number" &&
+      Number.isFinite(obj["cleanTurnCount"]) &&
+      obj["cleanTurnCount"] >= 0
+        ? Math.trunc(obj["cleanTurnCount"])
+        : 0;
+    if (peerTurns > next.cleanTurnCount) {
+      next.cleanTurnCount = peerTurns;
+      changed = true;
+    }
+
+    const peerTier =
+      typeof obj["trustTier"] === "string" && TRUST_TIER_SET.has(obj["trustTier"])
+        ? (obj["trustTier"] as CompanionTrustTier)
+        : null;
+    const rank: Record<CompanionTrustTier, number> = {
+      new: 0,
+      familiar: 1,
+      trusted: 2,
+      close: 3,
+    };
+    const earnedTier = trustTierForCleanTurns(next.cleanTurnCount, next.trustTier);
+    let bestTier = earnedTier;
+    if (peerTier && rank[peerTier] > rank[bestTier]) {
+      bestTier = peerTier;
+    }
+    if (bestTier !== next.trustTier) {
+      next.trustTier = bestTier;
+      changed = true;
+    }
+
+    // LWW on scalar affective fields when peer timestamp is strictly newer.
+    if (peerIsNewer) {
+      if (typeof obj["mood"] === "string" && MOOD_SET.has(obj["mood"]) && obj["mood"] !== next.mood) {
+        next.mood = obj["mood"] as CompanionMood;
+        changed = true;
+      }
+      if (
+        typeof obj["energy"] === "string" &&
+        ENERGY_SET.has(obj["energy"]) &&
+        obj["energy"] !== next.energy
+      ) {
+        next.energy = obj["energy"] as CompanionEnergy;
+        changed = true;
+      }
+      const topicRes = screenIncomingSlot(obj["recentTopic"], MAX_RECENT_TOPIC_CHARS, "recentTopic");
+      if (topicRes.ok && topicRes.value !== next.recentTopic) {
+        next.recentTopic = topicRes.value;
+        changed = true;
+      }
+      const styleRes = screenIncomingSlot(
+        obj["rapportStyle"],
+        MAX_RAPPORT_STYLE_CHARS,
+        "rapportStyle",
+      );
+      if (styleRes.ok && styleRes.value !== next.rapportStyle) {
+        next.rapportStyle = styleRes.value;
+        changed = true;
+      }
+    }
+
+    // Set-union merge for non-expired highlights (deduped by id/summary, capped at MAX_RECENT_HIGHLIGHTS).
+    if (Array.isArray(obj["recentHighlights"])) {
+      const mergedHighlights = new Map<string, CompanionHighlightEntry>();
+      for (const h of next.recentHighlights) {
+        mergedHighlights.set(h.summary.toLowerCase(), h);
+      }
+      for (const rawEntry of obj["recentHighlights"]) {
+        if (!rawEntry || typeof rawEntry !== "object") continue;
+        const rec = rawEntry as Record<string, unknown>;
+        const id =
+          typeof rec["id"] === "string" && /^[a-zA-Z0-9_-]{1,36}$/.test(rec["id"])
+            ? rec["id"]
+            : null;
+        const kind =
+          typeof rec["kind"] === "string" && HIGHLIGHT_KIND_SET.has(rec["kind"])
+            ? (rec["kind"] as CompanionHighlightKind)
+            : null;
+        const summaryRes = screenIncomingSlot(
+          rec["summary"],
+          MAX_HIGHLIGHT_CHARS,
+          "recentHighlights",
+        );
+        const recordedAt =
+          typeof rec["recordedAt"] === "string" && Number.isFinite(Date.parse(rec["recordedAt"]))
+            ? rec["recordedAt"]
+            : null;
+        const expiresAt =
+          typeof rec["expiresAt"] === "string" && Number.isFinite(Date.parse(rec["expiresAt"]))
+            ? rec["expiresAt"]
+            : null;
+        if (!id || !kind || !summaryRes.ok || !summaryRes.value || !recordedAt || !expiresAt) {
+          continue;
+        }
+        if (Date.parse(expiresAt) <= now.getTime()) continue;
+        const key = summaryRes.value.toLowerCase();
+        const existing = mergedHighlights.get(key);
+        if (!existing || Date.parse(recordedAt) > Date.parse(existing.recordedAt)) {
+          mergedHighlights.set(key, {
+            id,
+            kind,
+            summary: summaryRes.value,
+            recordedAt,
+            expiresAt,
+          });
+          changed = true;
+        }
+      }
+      next.recentHighlights = [...mergedHighlights.values()]
+        .sort((a, b) => Date.parse(a.recordedAt) - Date.parse(b.recordedAt))
+        .slice(-MAX_RECENT_HIGHLIGHTS);
+    }
+
+    // Set-union merge for running jokes (preserving newest lastUsedDate so <=1/day holds across devices).
+    if (Array.isArray(obj["runningJokes"])) {
+      const mergedJokes = new Map<string, RunningJokeEntry>();
+      for (const j of next.runningJokes) {
+        mergedJokes.set(j.label.toLowerCase(), { ...j });
+      }
+      for (const rawJoke of obj["runningJokes"]) {
+        if (!rawJoke || typeof rawJoke !== "object") continue;
+        const rec = rawJoke as Record<string, unknown>;
+        const id =
+          typeof rec["id"] === "string" && /^[a-zA-Z0-9_-]{1,32}$/.test(rec["id"])
+            ? rec["id"]
+            : null;
+        const labelRes = screenIncomingSlot(rec["label"], MAX_RUNNING_JOKE_CHARS, "runningJoke");
+        const lastUsedDate =
+          typeof rec["lastUsedDate"] === "string" && /^\d{4}-\d{2}-\d{2}$/.test(rec["lastUsedDate"])
+            ? rec["lastUsedDate"]
+            : null;
+        if (!id || !labelRes.ok || !labelRes.value) continue;
+        const key = labelRes.value.toLowerCase();
+        const existing = mergedJokes.get(key);
+        if (!existing) {
+          mergedJokes.set(key, { id, label: labelRes.value, lastUsedDate });
+          changed = true;
+        } else if (lastUsedDate && (!existing.lastUsedDate || lastUsedDate > existing.lastUsedDate)) {
+          existing.lastUsedDate = lastUsedDate;
+          changed = true;
+        }
+      }
+      next.runningJokes = [...mergedJokes.values()].slice(-MAX_RUNNING_JOKES);
+    }
+
+    const peerLastJokeDate =
+      typeof obj["lastJokeUsedDate"] === "string" &&
+      /^\d{4}-\d{2}-\d{2}$/.test(obj["lastJokeUsedDate"])
+        ? obj["lastJokeUsedDate"]
+        : null;
+    if (
+      peerLastJokeDate &&
+      (!next.lastJokeUsedDate || peerLastJokeDate > next.lastJokeUsedDate)
+    ) {
+      next.lastJokeUsedDate = peerLastJokeDate;
+      changed = true;
+    }
+
+    if (changed) {
+      next.updatedAt = peerIsNewer ? peerUpdatedAtRaw : now.toISOString();
+      this.state = next;
+      await this.persist(this.state);
+    }
+
+    return {
+      merged: true,
+      changed,
+      rejectedSlots,
+      state: this.snapshot(),
+    };
   }
 
   private assertWriteUntainted(ctx: CompanionStateWriteContext): void {
-    if (ctx.readOutsideText || ctx.turnOfferedMcp || ctx.visualTaint) {
-      const reasons: string[] = [];
-      if (ctx.readOutsideText) reasons.push("readOutsideText");
-      if (ctx.turnOfferedMcp) reasons.push("turnOfferedMcp");
-      if (ctx.visualTaint) reasons.push("visualTaint");
+    const reasons = activeTaintFlags(ctx);
+    if (reasons.length > 0) {
       throw new MemoryContractError(
         "TAINTED_WRITE_BLOCKED",
         `CompanionState write hard-blocked on tainted turn (${reasons.join(", ")}).`,
       );
     }
+  }
+
+  /** Waits for any queued sealed persistence write to finish cleanly. */
+  async flush(): Promise<void> {
+    await this.writeChain.catch(() => undefined);
   }
 
   private persist(next: CompanionStateData): Promise<void> {
@@ -397,7 +1100,9 @@ export class CompanionStateStore {
       );
     }
 
+    const now = this.now();
     const next = cloneState(this.state);
+    next.recentHighlights = pruneExpiredHighlights(next.recentHighlights, now);
     if (input.mood !== undefined) next.mood = input.mood;
     if (input.energy !== undefined) next.energy = input.energy;
     if (input.trustTier !== undefined) next.trustTier = input.trustTier;
@@ -418,6 +1123,53 @@ export class CompanionStateStore {
               "rapportStyle",
               input,
             );
+    }
+    if (input.removeHighlightId !== undefined) {
+      next.recentHighlights = next.recentHighlights.filter((h) => h.id !== input.removeHighlightId);
+    }
+    if (input.addHighlight !== undefined) {
+      if (!HIGHLIGHT_KIND_SET.has(input.addHighlight.kind)) {
+        throw new MemoryContractError(
+          "PROVENANCE_VIOLATION",
+          `Invalid companion highlight kind "${String(input.addHighlight.kind)}".`,
+        );
+      }
+      const cleanSummary = validateAndSanitizeSlot(
+        input.addHighlight.summary,
+        MAX_HIGHLIGHT_CHARS,
+        "recentHighlights",
+        input,
+      );
+      const ttlDays = Math.max(1, input.addHighlight.ttlDays ?? DEFAULT_HIGHLIGHT_TTL_DAYS);
+      const id =
+        input.addHighlight.id && /^[a-zA-Z0-9_-]{1,36}$/.test(input.addHighlight.id)
+          ? input.addHighlight.id
+          : `hl-${randomBytes(4).toString("hex")}`;
+      const recordedAt = now.toISOString();
+      const expiresAt = new Date(now.getTime() + ttlDays * 86_400_000).toISOString();
+      const existingIdx = next.recentHighlights.findIndex(
+        (h) => h.id === id || h.summary.toLowerCase() === cleanSummary.toLowerCase(),
+      );
+      if (existingIdx >= 0) {
+        next.recentHighlights[existingIdx] = {
+          id: next.recentHighlights[existingIdx]?.id ?? id,
+          kind: input.addHighlight.kind,
+          summary: cleanSummary,
+          recordedAt,
+          expiresAt,
+        };
+      } else {
+        next.recentHighlights.push({
+          id,
+          kind: input.addHighlight.kind,
+          summary: cleanSummary,
+          recordedAt,
+          expiresAt,
+        });
+        while (next.recentHighlights.length > MAX_RECENT_HIGHLIGHTS) {
+          next.recentHighlights.shift();
+        }
+      }
     }
     if (input.removeRunningJokeId !== undefined) {
       next.runningJokes = next.runningJokes.filter((j) => j.id !== input.removeRunningJokeId);
@@ -450,13 +1202,97 @@ export class CompanionStateStore {
       next.cleanTurnCount += 1;
       next.trustTier = trustTierForCleanTurns(next.cleanTurnCount, next.trustTier);
     }
-    next.updatedAt = this.now().toISOString();
+    next.updatedAt = now.toISOString();
 
     const prior = cloneState(this.state);
     this.state = next;
     this.previousSnapshot = { turnId: input.turnId ?? null, state: prior };
     await this.persist(this.state);
     return this.snapshot();
+  }
+
+  /**
+   * Runs `synthesizeCleanTurnCompanionUpdate()` and atomically persists the resulting
+   * affective evolution if and only if the turn is 100% untainted and clean.
+   * Throws `MemoryContractError("TAINTED_WRITE_BLOCKED")` on any active taint flag.
+   */
+  async applyCleanTurnSynthesis(
+    input: CleanTurnSynthesisInput,
+  ): Promise<{ applied: boolean; blockedReason?: string; state: CompanionStateData }> {
+    this.assertWriteUntainted(input);
+    const synthesized = synthesizeCleanTurnCompanionUpdate(input);
+    if (!synthesized.allowed || !synthesized.patch) {
+      return {
+        applied: false,
+        ...(synthesized.blockedReason ? { blockedReason: synthesized.blockedReason } : {}),
+        state: this.snapshot(),
+      };
+    }
+    const state = await this.update(synthesized.patch);
+    return { applied: true, state };
+  }
+
+  /**
+   * Narrow, deterministic-only owner turn counter increment strictly for pre-LLM raw owner text
+   * during `contextPulseTaint`-only turns (`SA-2` + `v2-panel-security-qa`).
+   *
+   * NEVER writes LLM-derived mood, energy, topic, highlights, or jokes — ONLY increments
+   * `cleanTurnCount` & monotonic `trustTier`, and still refuses any non-pulse taint, pulse
+   * marker smuggling, or poisoned owner text.
+   */
+  async incrementDeterministicOwnerCounter(options: {
+    rawOwnerText: string;
+    nonPulseOutsideText?: boolean;
+    visualTaint?: boolean;
+    audioTaint?: boolean;
+    turnOfferedMcp?: boolean;
+    exclusionPolicy?: ExclusionPolicy | null;
+    turnId?: string;
+  }): Promise<{ incremented: boolean; blockedReason?: string; state: CompanionStateData }> {
+    if (
+      options.nonPulseOutsideText ||
+      options.visualTaint ||
+      options.audioTaint ||
+      options.turnOfferedMcp
+    ) {
+      return {
+        incremented: false,
+        blockedReason: "TAINTED_WRITE_BLOCKED",
+        state: this.snapshot(),
+      };
+    }
+    const trimmed = options.rawOwnerText.trim();
+    if (!trimmed) {
+      return { incremented: false, blockedReason: "EMPTY_OWNER_TEXT", state: this.snapshot() };
+    }
+    if (
+      PULSE_SMUGGLE_RE.test(trimmed) ||
+      detectMemoryPoisoning(trimmed).poisoned ||
+      DIRECTIVE_OR_SENSITIVE_SLOT_RE.test(trimmed)
+    ) {
+      return { incremented: false, blockedReason: "POISON_PAYLOAD_BLOCKED", state: this.snapshot() };
+    }
+    if (
+      options.exclusionPolicy?.isMemoryExcluded({
+        text: trimmed,
+        tags: ["companion-state", "counter"],
+      })
+    ) {
+      return { incremented: false, blockedReason: "PROVENANCE_VIOLATION", state: this.snapshot() };
+    }
+    if (!this.loaded) {
+      await this.load().catch(() => undefined);
+    }
+    const prior = cloneState(this.state);
+    const next = cloneState(this.state);
+    next.recentHighlights = pruneExpiredHighlights(next.recentHighlights, this.now());
+    next.cleanTurnCount += 1;
+    next.trustTier = trustTierForCleanTurns(next.cleanTurnCount, next.trustTier);
+    next.updatedAt = this.now().toISOString();
+    this.state = next;
+    this.previousSnapshot = { turnId: options.turnId ?? null, state: prior };
+    await this.persist(this.state);
+    return { incremented: true, state: this.snapshot() };
   }
 
   /**
@@ -497,6 +1333,13 @@ export class CompanionStateStore {
       next.rapportStyle = null;
       changed = true;
     }
+    const keptHighlights = next.recentHighlights.filter(
+      (h) => !h.summary.toLowerCase().includes(needle),
+    );
+    if (keptHighlights.length !== next.recentHighlights.length) {
+      next.recentHighlights = keptHighlights;
+      changed = true;
+    }
     const keptJokes = next.runningJokes.filter((j) => !j.label.toLowerCase().includes(needle));
     if (keptJokes.length !== next.runningJokes.length) {
       next.runningJokes = keptJokes;
@@ -517,6 +1360,11 @@ export class CompanionStateStore {
    * with no continuity slots yet, so cold turns incur zero prompt noise.
    */
   formatRapportAside(options: { now?: Date; consumeJoke?: boolean } = {}): FormatRapportResult {
+    const now = options.now ?? this.now();
+    const activeHighlights = pruneExpiredHighlights(this.state.recentHighlights, now);
+    if (activeHighlights.length !== this.state.recentHighlights.length) {
+      this.state.recentHighlights = activeHighlights;
+    }
     const s = this.state;
     const hasContinuity =
       s.mood !== "calm" ||
@@ -524,12 +1372,12 @@ export class CompanionStateStore {
       s.trustTier !== "new" ||
       s.recentTopic !== null ||
       s.rapportStyle !== null ||
+      activeHighlights.length > 0 ||
       s.runningJokes.length > 0;
     if (!hasContinuity) {
       return { line: null, usedJokeId: null };
     }
 
-    const now = options.now ?? this.now();
     const today = isoDateUtc(now);
     const details: string[] = [
       `mood=${s.mood}`,
@@ -538,6 +1386,13 @@ export class CompanionStateStore {
     ];
     if (s.recentTopic) details.push(`topic=${s.recentTopic}`);
     if (s.rapportStyle) details.push(`style=${s.rapportStyle}`);
+    if (activeHighlights.length > 0) {
+      const compactHighlights = activeHighlights
+        .slice(-3)
+        .map((h) => `${h.kind}:${h.summary}`)
+        .join("; ");
+      details.push(`recent=${compactHighlights}`);
+    }
 
     let usedJokeId: string | null = null;
     let jokeClause = "";
@@ -555,14 +1410,14 @@ export class CompanionStateStore {
           this.state.lastJokeUsedDate = today;
           candidate.lastUsedDate = today;
           this.state.updatedAt = now.toISOString();
-          void this.persist(this.state);
+          void this.persist(this.state).catch(() => undefined);
         }
       }
     }
 
     const line =
       `${RAPPORT_MARK} Local continuity (${details.join(", ")}). ` +
-      `Stay honest, grounded, and direct — never flatter or agree just to please.${jokeClause}`;
+      `Stay honest, grounded, and direct — never flatter or agree just to please. Respect their hours; never lecture about rest unless they say they are tired.${jokeClause}`;
     return { line, usedJokeId };
   }
 }

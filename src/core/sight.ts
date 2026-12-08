@@ -2,15 +2,10 @@ import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import {
-  AutoProcessor,
-  AutoTokenizer,
-  env,
-  Florence2ForConditionalGeneration,
-  RawImage,
-} from "@huggingface/transformers";
+import type * as TransformersModule from "@huggingface/transformers";
+import type { RawImage } from "@huggingface/transformers";
 import { loadFromVerifiedHub } from "./verifiedHub.ts";
-import sharp from "sharp";
+import { loadSharp } from "./lazySharp.ts";
 import type { Control } from "./hands.ts";
 import {
   HELPER_MODELS,
@@ -33,6 +28,21 @@ import {
   type VideoPushResult,
 } from "./multimodal.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
+import {
+  DEFAULT_ONNX_IDLE_EVICT_MS,
+  MIB,
+  type ResourceGovernor,
+} from "./resourceGovernor.ts";
+
+let transformersPromise: Promise<typeof TransformersModule> | null = null;
+
+function loadTransformers(): Promise<typeof TransformersModule> {
+  transformersPromise ??= import("@huggingface/transformers").catch((error: unknown) => {
+    transformersPromise = null;
+    throw error;
+  });
+  return transformersPromise;
+}
 import {
   DEFAULT_SAFE_WINDOW_ALLOWLIST,
   isWindowAllowlisted,
@@ -70,9 +80,12 @@ export {
 
 const MODEL = HELPER_MODELS.florence2.repo;
 const DESCRIBE = "<MORE_DETAILED_CAPTION>";
-/** Kept in memory this long after last use, then let go. */
-const REST_AFTER_MS = 5 * 60_000;
+/** Kept in memory this long after last use, then let go (5 min = 300_000 ms). */
+const REST_AFTER_MS = DEFAULT_ONNX_IDLE_EVICT_MS;
 const MAX_TEXT_CHARS = 5000;
+export const ONNX_POOL_FLORENCE2_ID = "sight:florence2";
+/** Conservative CPU RAM footprint estimate for Florence-2 q4/fp16 ONNX vision pipeline. */
+export const ESTIMATED_FLORENCE2_RAM_BYTES = 420 * MIB;
 
 interface Vision {
   model: {
@@ -276,10 +289,16 @@ const SMALL_PICTURE_WIDTH = 1100;
  */
 async function enlargeIfSmall(file: string): Promise<void> {
   try {
-    const image = await RawImage.read(file);
-    if (image.width >= SMALL_PICTURE_WIDTH || image.width < 8) return;
-    const larger = await image.resize(image.width * 2, image.height * 2);
-    await larger.save(file);
+    const sharp = await loadSharp();
+    const meta = await sharp(file).metadata();
+    const width = meta.width ?? 0;
+    const height = meta.height ?? 0;
+    if (width >= SMALL_PICTURE_WIDTH || width < 8 || height < 8) return;
+    const enlarged = await sharp(file)
+      .resize(width * 2, height * 2)
+      .png()
+      .toBuffer();
+    await writeFile(file, enlarged, { mode: 0o600 });
   } catch (error) {
     console.warn("[sight] a small picture could not be enlarged:", error);
   }
@@ -309,6 +328,10 @@ export interface SightOptions {
   mayDownload?: MayDownloadHelper;
   /** Told each time a picture went undescribed because the model may not be fetched. */
   onModelNeeded?: (keys: readonly HelperModelKey[]) => void;
+  /** Optional `ResourceGovernor` whose shared `onnxPool` tracks & caps Florence-2 and FastOcr RAM. */
+  resourceGovernor?: ResourceGovernor;
+  /** Optional custom Florence-2 vision loader (primarily for deterministic offline tests). */
+  visionLoader?: () => Promise<Vision>;
 }
 
 /** What describing a picture came to. */
@@ -377,6 +400,8 @@ export class Sight {
   private readonly onOutsideText?: (event: VisualTaintEvent) => void;
   private readonly mayDownload: MayDownloadHelper;
   private readonly onModelNeeded?: (keys: readonly HelperModelKey[]) => void;
+  private readonly resourceGovernor?: ResourceGovernor;
+  private readonly customVisionLoader?: () => Promise<Vision>;
   private visualTaint: VisualTaintState = {
     tainted: false,
     trippedAtMs: null,
@@ -404,7 +429,13 @@ export class Sight {
     this.onOutsideText = options?.onOutsideText;
     this.mayDownload = options?.mayDownload ?? NEVER_DOWNLOAD;
     this.onModelNeeded = options?.onModelNeeded;
-    this.ocr = new FastOcr({ cacheDir, gpuBusy: options?.gpuBusy });
+    this.resourceGovernor = options?.resourceGovernor;
+    this.customVisionLoader = options?.visionLoader;
+    this.ocr = new FastOcr({
+      cacheDir,
+      gpuBusy: options?.gpuBusy,
+      resourceGovernor: options?.resourceGovernor,
+    });
     this.videoBuffer = new VideoBufferWatch({
       maxFrames: options?.videoBufferMaxFrames,
       changeThreshold: options?.videoChangeThreshold,
@@ -640,6 +671,7 @@ export class Sight {
         ...(options.window.app ? { app: options.window.app } : {}),
         ...(options.window.title ? { title: options.window.title } : {}),
       });
+      const sharp = await loadSharp();
       const meta = await sharp(screenFile).metadata();
       const screenW = meta.width ?? options.desktop.width;
       const screenH = meta.height ?? options.desktop.height;
@@ -794,6 +826,7 @@ export class Sight {
         ...(options.window.app ? { app: options.window.app } : {}),
         ...(options.window.title ? { title: options.window.title } : {}),
       });
+      const sharp = await loadSharp();
       const meta = await sharp(screenFile).metadata();
       const screenW = meta.width ?? options.desktop.width;
       const screenH = meta.height ?? options.desktop.height;
@@ -926,6 +959,7 @@ export class Sight {
     try {
       await this.captureWholeScreen(file, signal);
       this.noteVisualCapture({ source: "find_on_screen" });
+      const sharp = await loadSharp();
       const meta = await sharp(file).metadata();
       const screen = { width: meta.width ?? 0, height: meta.height ?? 0 };
       if (screen.width <= 0 || screen.height <= 0) return [];
@@ -1018,6 +1052,7 @@ export class Sight {
   ): Promise<Seen & { width?: number; height?: number }> {
     const source: VisualCaptureSource = options?.source ?? "phone_camera";
     const latch = this.noteVisualCapture({ source });
+    const sharp = await loadSharp();
     const meta = await sharp(imageBytes, { limitInputPixels: 25_000_000 }).metadata();
     const width = meta.width && meta.width > 0 ? meta.width : undefined;
     const height = meta.height && meta.height > 0 ? meta.height : undefined;
@@ -1108,6 +1143,17 @@ export class Sight {
     }
   }
 
+  /** Releases only the Florence-2 ONNX vision session (used by `onnxPool` pressure/idle eviction). */
+  async restVisionOnly(): Promise<void> {
+    if (this.busy > 0) return;
+    const loaded = this.vision;
+    this.vision = null;
+    this.resourceGovernor?.onnxPool.unregister(ONNX_POOL_FLORENCE2_ID);
+    if (loaded) {
+      await loaded.then((vision) => vision.model.dispose()).catch(() => undefined);
+    }
+  }
+
   /** Lets go of the vision and OCR models' memory. They load again when next needed. */
   async rest(): Promise<void> {
     this.stopVideoBufferLoop();
@@ -1116,6 +1162,7 @@ export class Sight {
     if (this.busy > 0) return;
     const loaded = this.vision;
     this.vision = null;
+    this.resourceGovernor?.onnxPool.unregister(ONNX_POOL_FLORENCE2_ID);
     await Promise.allSettled([
       loaded ? loaded.then((vision) => vision.model.dispose()) : Promise.resolve(),
       this.visionSidecar ? this.visionSidecar.dispose() : Promise.resolve(),
@@ -1148,27 +1195,33 @@ export class Sight {
 
   private async describe(file: string): Promise<string> {
     const vision = await this.load();
-    const image = await RawImage.read(file);
-    const prompts = vision.processor.construct_prompts(DESCRIBE);
-    const ids = await vision.model.generate({
-      ...vision.tokenizer(prompts),
-      ...(await vision.processor(image)),
-      max_new_tokens: 160,
-    });
-    const written = vision.tokenizer.batch_decode(ids, { skip_special_tokens: false })[0] ?? "";
-    const result = vision.processor.post_process_generation(written, DESCRIBE, [
-      image.width,
-      image.height,
-    ]);
-    const description = result[DESCRIBE];
-    return typeof description === "string" ? description.replace(/\s+/g, " ").trim() : "";
+    const leased = this.resourceGovernor?.onnxPool.acquire(ONNX_POOL_FLORENCE2_ID) ?? false;
+    try {
+      const { RawImage } = await loadTransformers();
+      const image = await RawImage.read(file);
+      const prompts = vision.processor.construct_prompts(DESCRIBE);
+      const ids = await vision.model.generate({
+        ...vision.tokenizer(prompts),
+        ...(await vision.processor(image)),
+        max_new_tokens: 160,
+      });
+      const written = vision.tokenizer.batch_decode(ids, { skip_special_tokens: false })[0] ?? "";
+      const result = vision.processor.post_process_generation(written, DESCRIBE, [
+        image.width,
+        image.height,
+      ]);
+      const description = result[DESCRIBE];
+      return typeof description === "string" ? description.replace(/\s+/g, " ").trim() : "";
+    } finally {
+      if (leased) this.resourceGovernor?.onnxPool.release(ONNX_POOL_FLORENCE2_ID);
+    }
   }
 
   private load(): Promise<Vision> {
     if (!this.vision) {
       const mayDownload = this.mayDownload("florence2");
       // Not here and not allowed: refused before the library is asked, so nothing is fetched.
-      if (this.pictureModelMissing()) {
+      if (!this.customVisionLoader && this.pictureModelMissing()) {
         return Promise.reject(
           new HelperModelNotDownloadedError("Describing a picture", ["florence2"]),
         );
@@ -1177,26 +1230,54 @@ export class Sight {
       // Files already here are read without asking anyone; one that is missing or does not
       // match its pin is fetched only once the user has allowed it.
       const options = { repos: [MODEL], cacheDir: this.cacheDir, mayDownload };
-      const loading = loadFromVerifiedHub(env, options, async (): Promise<Vision> => {
-        const [model, processor, tokenizer] = await Promise.all([
-          Florence2ForConditionalGeneration.from_pretrained(MODEL, {
-            dtype: {
-              embed_tokens: "fp16",
-              vision_encoder: "fp16",
-              encoder_model: "q4",
-              decoder_model_merged: "q4",
-            },
-            device: "cpu",
-          }),
-          AutoProcessor.from_pretrained(MODEL),
-          AutoTokenizer.from_pretrained(MODEL),
-        ]);
-        return { model, processor, tokenizer } as unknown as Vision;
-      });
+      const loading = (async (): Promise<Vision> => {
+        await this.resourceGovernor?.onnxPool.prepareAllocation({
+          id: ONNX_POOL_FLORENCE2_ID,
+          label: "Sight Vision (Florence-2)",
+          estimatedRamBytes: ESTIMATED_FLORENCE2_RAM_BYTES,
+        });
+        if (this.customVisionLoader) {
+          return this.customVisionLoader();
+        }
+        const { AutoProcessor, AutoTokenizer, env, Florence2ForConditionalGeneration } =
+          await loadTransformers();
+        return loadFromVerifiedHub(env, options, async (): Promise<Vision> => {
+          const [model, processor, tokenizer] = await Promise.all([
+            Florence2ForConditionalGeneration.from_pretrained(MODEL, {
+              dtype: {
+                embed_tokens: "fp16",
+                vision_encoder: "fp16",
+                encoder_model: "q4",
+                decoder_model_merged: "q4",
+              },
+              device: "cpu",
+            }),
+            AutoProcessor.from_pretrained(MODEL),
+            AutoTokenizer.from_pretrained(MODEL),
+          ]);
+          return { model, processor, tokenizer } as unknown as Vision;
+        });
+      })();
       this.vision = loading;
-      loading.catch(() => {
-        if (this.vision === loading) this.vision = null;
-      });
+      loading.then(
+        () => {
+          if (this.vision !== loading) return;
+          this.resourceGovernor?.onnxPool.register({
+            id: ONNX_POOL_FLORENCE2_ID,
+            label: "Sight Vision (Florence-2)",
+            owner: "sight",
+            executionProvider: "cpu",
+            estimatedRamBytes: ESTIMATED_FLORENCE2_RAM_BYTES,
+            estimatedVramBytes: 0,
+            idleEvictMs: REST_AFTER_MS,
+            priority: 10,
+            dispose: () => this.restVisionOnly(),
+          });
+        },
+        () => {
+          if (this.vision === loading) this.vision = null;
+        },
+      );
     }
     return this.vision;
   }

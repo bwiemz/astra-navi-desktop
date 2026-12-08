@@ -1,4 +1,4 @@
-import { createHash, generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync, X509Certificate } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -510,8 +510,18 @@ describe("R5 Cross-Device Unified Computer — Tier 2 Boundaries (F5.1–F5.4)",
         },
       });
 
+      const certMod = await probeTargetModule<{
+        generateSelfSignedCertPem: (opts?: { commonName?: string }) => {
+          certPem: string;
+          keyPem: string;
+        };
+      }>("src/core/selfSignedCert.ts", "generateSelfSignedCertPem", ["generateSelfSignedCertPem"]);
       const auth = await pairAndSignInStation(handle, { deviceName: "Member Tablet" });
-      const expectedClientPin = "ab".repeat(32);
+      const memberClientCert = certMod.generateSelfSignedCertPem({ commonName: "Member Tablet" });
+      const wrongClientCert = certMod.generateSelfSignedCertPem({ commonName: "Rogue Tablet" });
+      const expectedClientPin = createHash("sha256")
+        .update(new X509Certificate(memberClientCert.certPem).raw)
+        .digest("hex");
       await handle.station.setDeviceIdentity(auth.deviceId, {
         role: "member",
         userId: "guest-alex",
@@ -526,20 +536,34 @@ describe("R5 Cross-Device Unified Computer — Tier 2 Boundaries (F5.1–F5.4)",
         calendarIds: [],
       });
 
+      // Spoofed x-client-cert-sha256 header without a live TLS client cert MUST fail closed (401).
+      const spoofedHeaderPin = await requestStation(handle.port, "/mission", {
+        method: "GET",
+        bearerToken: auth.token,
+        sessionToken: auth.session,
+        headers: { "x-client-cert-sha256": expectedClientPin },
+        expectedServerCertSha256: handle.certSha256 ?? undefined,
+      });
+      expect(spoofedHeaderPin.status).toBe(401);
+
+      // Mismatched TLS client certificate MUST fail closed (401).
       const wrongClientPin = await requestStation(handle.port, "/mission", {
         method: "GET",
         bearerToken: auth.token,
         sessionToken: auth.session,
-        headers: { "x-client-cert-sha256": "cd".repeat(32) },
+        clientCert: wrongClientCert.certPem,
+        clientKey: wrongClientCert.keyPem,
         expectedServerCertSha256: handle.certSha256 ?? undefined,
       });
       expect(wrongClientPin.status).toBe(401);
 
+      // Matching real TLS client certificate passes mTLS and hits member-role 403.
       const memberSteer = await requestStation(handle.port, "/mission/steer", {
         method: "POST",
         bearerToken: auth.token,
         sessionToken: auth.session,
-        headers: { "x-client-cert-sha256": expectedClientPin },
+        clientCert: memberClientCert.certPem,
+        clientKey: memberClientCert.keyPem,
         body: { missionId: "m-a1b2c3", note: "member attempt" },
         expectedServerCertSha256: handle.certSha256 ?? undefined,
       });
@@ -549,7 +573,8 @@ describe("R5 Cross-Device Unified Computer — Tier 2 Boundaries (F5.1–F5.4)",
         method: "POST",
         bearerToken: auth.token,
         sessionToken: auth.session,
-        headers: { "x-client-cert-sha256": expectedClientPin },
+        clientCert: memberClientCert.certPem,
+        clientKey: memberClientCert.keyPem,
         body: { topic: "render.export", data: {} },
         expectedServerCertSha256: handle.certSha256 ?? undefined,
       });

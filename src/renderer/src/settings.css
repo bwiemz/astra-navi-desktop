@@ -45,55 +45,9 @@ body {
   margin: 0 auto 10px;
 }
 
-/* The way around a long page: a strip that stays at the top, one name per section, and
-   the one in view picked out. It runs the full width so the panels pass cleanly under it. */
-.sections {
-  position: sticky;
-  top: 0;
-  z-index: 5;
-  display: flex;
-  justify-content: safe center;
-  gap: 5px;
-  margin: 0 calc(-1 * var(--gutter)) 18px;
-  padding: 9px var(--gutter) 10px;
-  overflow-x: auto;
-  scrollbar-width: none;
-  background:
-    radial-gradient(circle, rgb(27 31 59 / 9%) 1px, transparent 1.4px) 0 0 / 11px 11px,
-    var(--sky);
-  border-bottom: var(--outline);
-}
-
-.sections a {
-  flex: none;
-  padding: 2px 9px 3px;
-  border: 2px solid var(--ink);
-  border-radius: 999px;
-  background: var(--paper);
-  color: var(--ink);
-  font-size: 13px;
-  font-weight: 800;
-  text-decoration: none;
-  white-space: nowrap;
-}
-
-.sections a:hover {
-  background: var(--lemon);
-}
-
-.sections a[aria-current="true"] {
-  background: var(--ink);
-  color: var(--paper);
-}
-
-.sections a:focus-visible {
-  outline: 3px solid var(--blush);
-  outline-offset: 1px;
-}
-
-/* A section brought to the top stops below the strip, not under it. */
+/* A section scrolled into view rests comfortably below the top edge. */
 .panel {
-  scroll-margin-top: 62px;
+  scroll-margin-top: 18px;
 }
 
 @media (prefers-reduced-motion: no-preference) {
@@ -352,11 +306,6 @@ footer {
 
   body {
     padding: 16px var(--gutter) 58px;
-  }
-
-  .sections {
-    margin: 0 calc(-1 * var(--gutter)) 16px;
-    padding: 8px var(--gutter) 9px;
   }
 
   .row {
@@ -1350,6 +1299,7 @@ textarea:focus-visible {
 
 .cc-tablist {
   display: flex;
+  justify-content: safe center;
   gap: 8px;
   overflow-x: auto;
   padding-bottom: 2px;
@@ -1406,8 +1356,94 @@ body[data-searching="true"][data-advanced="false"] .cc-tab.advanced-only {
   display: flex;
 }
 
-.sections a.cc-section-other-tab {
-  opacity: 0.58;
+/* Ctrl+K Live Quick-Jump Palette across all 6 Control Center tabs & sections */
+.cc-quick-jump-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: grid;
+  place-items: start center;
+  padding: 64px 16px 24px;
+  background: rgb(27 31 59 / 48%);
+}
+
+.cc-quick-jump-overlay[hidden] {
+  display: none;
+}
+
+.cc-quick-jump-card {
+  width: min(560px, 100%);
+  display: grid;
+  gap: 10px;
+  padding: 14px 16px;
+  border: var(--outline);
+  border-radius: 16px;
+  background: var(--paper);
+  box-shadow: 6px 6px 0 var(--ink);
+}
+
+.cc-quick-jump-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cc-quick-jump-head button {
+  width: auto;
+  flex: 0 0 auto;
+}
+
+.cc-quick-jump-card input[type="search"] {
+  width: 100%;
+  padding: 8px 10px;
+  border: 2px solid var(--ink);
+  border-radius: 10px;
+  background: #ffffff;
+  color: var(--ink);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.cc-quick-jump-list {
+  display: grid;
+  gap: 4px;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.cc-quick-jump-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border: 1.5px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+}
+
+.cc-quick-jump-item:hover,
+.cc-quick-jump-item.is-selected {
+  border-color: var(--ink);
+  background: var(--lemon);
+}
+
+.cc-quick-jump-item-title {
+  font-size: 13.5px;
+  font-weight: 800;
+}
+
+.cc-quick-jump-item-meta {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-soft);
+  text-align: right;
 }
 
 .cc-mount-anchor:empty {
@@ -1636,6 +1672,7 @@ body[data-searching="true"][data-advanced="false"] .cc-tab.advanced-only {
 
   .cc-tablist {
     flex-direction: column;
+    justify-content: flex-start;
     overflow-x: visible;
     padding-bottom: 0;
   }

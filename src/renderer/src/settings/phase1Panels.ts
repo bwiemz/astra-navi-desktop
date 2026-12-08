@@ -2,21 +2,24 @@ import type {
   CommunityAnpackInstallView,
   DailyRitualsStatusView,
   SettingsBridge,
+  SettingsView,
 } from "../../../shared/settings.ts";
 import type { DoctorReport } from "../../../core/doctorFix.ts";
 import type {
   CallHushingState,
+  ExpressiveGpuTtsMode,
   ExpressiveGpuTtsStatus,
   MicHotplugState,
 } from "../../../shared/nativeVoiceIpc.ts";
 
 /**
- * Phase 1 Control Center mount panels (`textContent`-only, zero HTML sinks):
+ * Phase 1 + Phase 4 Control Center mount panels (`textContent`-only, zero HTML sinks):
  * - `#daily-rituals-root`: opt-in Daily Rituals toggles + encrypted Shared Scrapbook timeline (`S-4`)
  * - `#memory-forget-quick-root`: 1-click "Forget last hour" / "Forget today" episodic purge (`S-2b`)
  * - `#anpack-importer-root`: hardened MIT data-only `.anpack` community pack importer (`T-6a`)
  * - `#doctor-status-root`: read-only `astra doctor` diagnostic report viewer (`R-4b`)
- * - `#audio-calibration-root`: Track 4 USB mic selector / hotplug, call-hushing, & GPU TTS status
+ * - `#sec-voice`: user-facing Live-Room Voice Calibration, Mic selector, & Expressive GPU Voice controls (`VO-3A`)
+ * - `#audio-calibration-root` (`#sec-developer`): raw ERLE / X-Ray / hot-plug / GPU TTS diagnostics
  */
 
 function makeEl<K extends keyof HTMLElementTagNameMap>(
@@ -313,6 +316,473 @@ function mountDoctorStatusPanel(bridge: SettingsBridge): void {
   root.append(card);
 }
 
+function normalizeHexPinInput(raw: string): string {
+  return raw.replace(/[^0-9a-fA-F]/g, "").toLowerCase();
+}
+
+function validateExpressiveVoiceDraft(draft: {
+  mode: ExpressiveGpuTtsMode;
+  userConsented: boolean;
+  endpointUrl: string;
+  pinnedCertSha256: string;
+}): { ok: boolean; message: string } {
+  if (draft.mode === "off") {
+    return {
+      ok: true,
+      message: "Off (default) — using zero-Python CPU Kokoro-82M ONNX (0 MB VRAM).",
+    };
+  }
+  if (!draft.userConsented) {
+    return {
+      ok: false,
+      message: "Explicit R-2 user consent is required before enabling Expressive GPU Voice.",
+    };
+  }
+  const trimmedUrl = draft.endpointUrl.trim();
+  if (!trimmedUrl) {
+    return {
+      ok: false,
+      message:
+        draft.mode === "local-gpu"
+          ? "Enter a loopback endpoint URL (e.g. http://127.0.0.1:9090)."
+          : "Enter a private-LAN HTTPS endpoint URL (e.g. https://192.168.1.50:8443).",
+    };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmedUrl);
+  } catch {
+    return { ok: false, message: "Endpoint URL is invalid." };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, message: "Endpoint URL must not embed credentials." };
+  }
+  const host = parsed.hostname.toLowerCase();
+  const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+  if (draft.mode === "local-gpu") {
+    if (!isLoopback) {
+      return {
+        ok: false,
+        message: "Local GPU mode permits loopback hosts only (127.0.0.1, localhost, or ::1).",
+      };
+    }
+    return {
+      ok: true,
+      message: "Local >= 16 GB VRAM loopback configuration valid (auto-yields to CPU Kokoro in Game Mode).",
+    };
+  }
+  if (parsed.protocol !== "https:") {
+    return {
+      ok: false,
+      message: "Pinned LAN GPU mode requires HTTPS with a 64-hex SHA-256 certificate pin.",
+    };
+  }
+  const pin = normalizeHexPinInput(draft.pinnedCertSha256);
+  if (pin.length !== 64) {
+    return {
+      ok: false,
+      message: `Pinned LAN HTTPS requires a 64-hex SHA-256 DER pin (${pin.length}/64 hex chars entered).`,
+    };
+  }
+  return {
+    ok: true,
+    message: `Pinned LAN HTTPS configuration valid (SHA-256 ${pin.slice(0, 12)}…).`,
+  };
+}
+
+function populateMicSelect(select: HTMLSelectElement, state: MicHotplugState | null): void {
+  const prevVal = state?.preferred?.preferredDeviceId || "default";
+  select.replaceChildren();
+  const def = makeEl("option", undefined, "System default");
+  def.value = "default";
+  select.append(def);
+  for (const dev of state?.devices ?? []) {
+    if (!dev.deviceId || dev.deviceId === "default") continue;
+    const opt = makeEl("option", undefined, dev.label || dev.deviceId);
+    opt.value = dev.deviceId;
+    select.append(opt);
+  }
+  select.value = prevVal;
+}
+
+export interface Phase1ControlCenterOptions {
+  onViewUpdated?: (view: SettingsView) => void;
+}
+
+export interface Phase1ControlCenterHandle {
+  syncView(view: SettingsView): void;
+}
+
+/**
+ * Mounts user-facing Live-Room Voice Calibration & Expressive GPU Voice controls into `#sec-voice`
+ * (Companion tab), keeping raw ERLE / X-Ray telemetry inside `#audio-calibration-root` (`#sec-developer`).
+ */
+function mountVoiceSectionPanel(
+  bridge: SettingsBridge,
+  options?: Phase1ControlCenterOptions,
+): { syncView(view: SettingsView): void } {
+  const secVoice = document.getElementById("sec-voice");
+  if (!secVoice) return { syncView: () => undefined };
+  for (const existing of [...secVoice.querySelectorAll("[data-p4-voice-panel]")]) {
+    existing.remove();
+  }
+
+  const wrapper = makeEl("div", "cc-phase1-card");
+  wrapper.setAttribute("data-p4-voice-panel", "true");
+
+  // --- Sub-panel A: User-Facing Live-Room Voice Calibration & Mic Selection ---
+  const calTitle = makeEl("h3", "cc-phase1-title", "Live-Room Voice & Mic Calibration");
+  const calNote = makeEl(
+    "p",
+    "cc-phase1-note",
+    "Select your microphone, check automatic call-hushing during Discord/Zoom calls, and run a quick live-room voice check. Detailed ERLE & X-Ray audio diagnostics stay in Developer settings.",
+  );
+
+  const micRow = makeEl("div", "cc-phase1-actions");
+  const micLabel = makeEl("label", undefined, "Microphone input: ");
+  const micSelect = makeEl("select");
+  micSelect.id = "voice-live-mic-select";
+  const defaultOpt = makeEl("option", undefined, "System default");
+  defaultOpt.value = "default";
+  micSelect.append(defaultOpt);
+  micLabel.append(micSelect);
+
+  const calibrateBtn = makeEl("button", "quiet", "Check Live-Room Readiness");
+  calibrateBtn.type = "button";
+  calibrateBtn.id = "voice-room-calibration-btn";
+  micRow.append(micLabel, calibrateBtn);
+
+  const roomStatus = makeEl("p", "cc-phase1-status", "Voice pipeline: Built-in CPU Kokoro-82M + Smart Turn v3 endpointing.");
+  roomStatus.setAttribute("role", "status");
+  roomStatus.setAttribute("aria-live", "polite");
+  const callSummary = makeEl("p", "cc-phase1-status", "Call-hushing: standby");
+
+  // --- Sub-panel B: User-Facing Optional Expressive GPU Voice Controls ---
+  const gpuTitle = makeEl("h3", "cc-phase1-title", "Expressive GPU Voice (Optional)");
+  const gpuNote = makeEl(
+    "p",
+    "cc-phase1-note",
+    "Off by default (zero Python, zero network). Opt into >= 16 GB local GPU TTS or a TLS-pinned private-LAN server; automatically falls back to CPU Kokoro-82M in Game Mode or low VRAM.",
+  );
+
+  const modeRow = makeEl("div", "cc-phase1-actions");
+  const modeLabel = makeEl("label", undefined, "Expressive voice mode: ");
+  const modeSelect = makeEl("select");
+  modeSelect.id = "voice-expressive-mode";
+  const modes: readonly { value: ExpressiveGpuTtsMode; label: string }[] = [
+    { value: "off", label: "Off — CPU Kokoro-82M (default)" },
+    { value: "local-gpu", label: "Local GPU (>= 16 GB VRAM loopback)" },
+    { value: "lan-pinned", label: "Pinned LAN HTTPS Server" },
+  ];
+  for (const m of modes) {
+    const opt = makeEl("option", undefined, m.label);
+    opt.value = m.value;
+    modeSelect.append(opt);
+  }
+  modeLabel.append(modeSelect);
+
+  const consentLabel = makeEl("label", "cc-phase1-toggle");
+  const consentInput = makeEl("input");
+  consentInput.type = "checkbox";
+  consentInput.id = "voice-expressive-consent";
+  const consentSpan = makeEl("span", undefined, "Allow Expressive GPU Voice (explicit R-2 opt-in)");
+  consentLabel.append(consentInput, consentSpan);
+  modeRow.append(modeLabel);
+
+  const fieldsWrap = makeEl("div", "cc-phase1-toggles");
+  const endpointLabel = makeEl("label", "cc-phase1-toggle");
+  const endpointText = makeEl("span", undefined, "Endpoint URL: ");
+  const endpointInput = makeEl("input");
+  endpointInput.type = "text";
+  endpointInput.id = "voice-expressive-endpoint";
+  endpointInput.placeholder = "http://127.0.0.1:9090 or https://192.168.1.50:8443";
+  endpointInput.autocomplete = "off";
+  endpointLabel.append(endpointText, endpointInput);
+
+  const pinLabel = makeEl("label", "cc-phase1-toggle");
+  const pinText = makeEl("span", undefined, "LAN TLS SHA-256 pin: ");
+  const pinInput = makeEl("input");
+  pinInput.type = "text";
+  pinInput.id = "voice-expressive-pin";
+  pinInput.placeholder = "64-hex DER SHA-256 certificate pin (LAN mode)";
+  pinInput.autocomplete = "off";
+  pinLabel.append(pinText, pinInput);
+
+  const tokenLabel = makeEl("label", "cc-phase1-toggle");
+  const tokenText = makeEl("span", undefined, "Auth token (optional, write-only): ");
+  const tokenInput = makeEl("input");
+  tokenInput.type = "password";
+  tokenInput.id = "voice-expressive-token";
+  tokenInput.placeholder = "Optional bearer auth token (write-only)";
+  tokenInput.autocomplete = "off";
+  tokenLabel.append(tokenText, tokenInput);
+
+  const clearTokenLabel = makeEl("label", "cc-phase1-toggle");
+  const clearTokenInput = makeEl("input");
+  clearTokenInput.type = "checkbox";
+  clearTokenInput.id = "voice-expressive-clear-token";
+  const clearTokenSpan = makeEl("span", undefined, "Clear saved auth token on save");
+  clearTokenLabel.append(clearTokenInput, clearTokenSpan);
+
+  fieldsWrap.append(consentLabel, endpointLabel, pinLabel, tokenLabel, clearTokenLabel);
+
+  const gpuActions = makeEl("div", "cc-phase1-actions");
+  const saveGpuBtn = makeEl("button", undefined, "Save Expressive Voice");
+  saveGpuBtn.type = "button";
+  saveGpuBtn.id = "voice-expressive-save";
+  const checkGpuBtn = makeEl("button", "quiet", "Validate & Refresh Voice Status");
+  checkGpuBtn.type = "button";
+  checkGpuBtn.id = "voice-expressive-refresh";
+  gpuActions.append(saveGpuBtn, checkGpuBtn);
+
+  const gpuStatusLine = makeEl(
+    "p",
+    "cc-phase1-status",
+    "Expressive GPU Voice: off (CPU Kokoro-82M active, 0 MB VRAM).",
+  );
+  gpuStatusLine.setAttribute("role", "status");
+  gpuStatusLine.setAttribute("aria-live", "polite");
+
+  let draftDirty = false;
+  let hydratedFromView = false;
+  let hasSavedToken = false;
+
+  const updateFieldVisibility = (): void => {
+    const mode = (modeSelect.value as ExpressiveGpuTtsMode) || "off";
+    pinLabel.hidden = mode !== "lan-pinned";
+    endpointLabel.hidden = mode === "off";
+    tokenLabel.hidden = mode === "off";
+    clearTokenLabel.hidden = mode === "off" || !hasSavedToken;
+    tokenInput.placeholder = hasSavedToken
+      ? "Saved token sealed (leave blank to keep)"
+      : "Optional bearer auth token (write-only)";
+  };
+
+  const syncDraftFeedback = (): { ok: boolean; message: string } => {
+    updateFieldVisibility();
+    const mode = (modeSelect.value as ExpressiveGpuTtsMode) || "off";
+    const check = validateExpressiveVoiceDraft({
+      mode,
+      userConsented: consentInput.checked,
+      endpointUrl: endpointInput.value,
+      pinnedCertSha256: pinInput.value,
+    });
+    gpuStatusLine.textContent = check.ok ? check.message : `Not active: ${check.message}`;
+    return check;
+  };
+
+  const applySavedView = (view: SettingsView, force = false): void => {
+    const saved = view.expressiveGpuTts;
+    if (!saved) return;
+    hasSavedToken = Boolean(saved.hasAuthToken);
+    if (draftDirty && !force) {
+      updateFieldVisibility();
+      return;
+    }
+    modeSelect.value = saved.mode;
+    consentInput.checked = saved.userConsented;
+    endpointInput.value = saved.endpointUrl;
+    pinInput.value = saved.pinnedCertSha256;
+    tokenInput.value = "";
+    clearTokenInput.checked = false;
+    hydratedFromView = true;
+    updateFieldVisibility();
+  };
+
+  const renderMicSummary = (state: MicHotplugState | null): void => {
+    populateMicSelect(micSelect, state);
+    if (!state) {
+      roomStatus.textContent =
+        "Live-room voice ready: single-AudioContext WebRTC echo cancellation + Smart Turn v3 endpointing.";
+      return;
+    }
+    const label = state.activeLabel ?? "System default";
+    const fallbackNote = state.usingFallbackDefault ? " (using fallback default)" : "";
+    roomStatus.textContent = `Live-room mic (${state.status}): ${label}${fallbackNote} · WebRTC AEC & Smart Turn v3 active.`;
+  };
+
+  const renderCallSummary = (state: CallHushingState | null): void => {
+    if (!state) {
+      callSummary.textContent = "Call-hushing: standby (auto-hushes during voice/video calls).";
+      return;
+    }
+    callSummary.textContent = state.active
+      ? `Call-hushing ACTIVE (${state.appName ?? state.source}): proactive speech paused.`
+      : "Call-hushing: clear (ready for hands-free conversation).";
+  };
+
+  const describeBackendStatus = (status: ExpressiveGpuTtsStatus | null): string => {
+    if (!status) {
+      return "Expressive GPU Voice: off (built-in CPU Kokoro-82M active, 0 MB VRAM).";
+    }
+    if (status.activeBackend === "expressive-gpu") {
+      const pinNote = status.tlsPinned ? ` · TLS pinned (${status.pinPrefix ?? "sha256"}…)` : "";
+      return `Expressive GPU Voice ACTIVE (${status.mode}, ${status.engine}${pinNote}).`;
+    }
+    const tierNote = status.vramTier ? ` · GPU tier ${status.vramTier}` : "";
+    return `CPU Kokoro-82M active (${status.lastFallbackReason}${tierNote}).`;
+  };
+
+  const renderExpressiveSummary = (
+    status: ExpressiveGpuTtsStatus | null,
+    allowInitialHydrate = false,
+  ): void => {
+    if (allowInitialHydrate && !draftDirty && !hydratedFromView && status) {
+      modeSelect.value = status.mode;
+      consentInput.checked = status.userConsented;
+      updateFieldVisibility();
+    }
+    const backendText = describeBackendStatus(status);
+    if (draftDirty) {
+      const mode = (modeSelect.value as ExpressiveGpuTtsMode) || "off";
+      const check = validateExpressiveVoiceDraft({
+        mode,
+        userConsented: consentInput.checked,
+        endpointUrl: endpointInput.value,
+        pinnedCertSha256: pinInput.value,
+      });
+      gpuStatusLine.textContent = check.ok
+        ? `${check.message} · Live: ${backendText} (unsaved changes)`
+        : `Not active: ${check.message} · Live: ${backendText}`;
+      return;
+    }
+    gpuStatusLine.textContent = backendText;
+  };
+
+  micSelect.addEventListener("change", () => {
+    if (!bridge.selectMicDevice) return;
+    const selectedOpt = micSelect.selectedOptions[0];
+    void bridge
+      .selectMicDevice({
+        preferredDeviceId: micSelect.value || "default",
+        preferredLabel: selectedOpt?.textContent ?? undefined,
+      })
+      .then(() => {
+        roomStatus.textContent = `Selected microphone: ${selectedOpt?.textContent ?? micSelect.value}.`;
+      })
+      .catch(() => undefined);
+  });
+
+  const onDraftChange = (): void => {
+    draftDirty = true;
+    syncDraftFeedback();
+  };
+
+  modeSelect.addEventListener("change", onDraftChange);
+  consentInput.addEventListener("change", onDraftChange);
+  endpointInput.addEventListener("input", onDraftChange);
+  pinInput.addEventListener("input", onDraftChange);
+  tokenInput.addEventListener("input", () => {
+    draftDirty = true;
+    if (tokenInput.value.trim().length > 0) clearTokenInput.checked = false;
+  });
+  clearTokenInput.addEventListener("change", () => {
+    draftDirty = true;
+    if (clearTokenInput.checked) tokenInput.value = "";
+  });
+
+  const refreshAll = (allowInitialHydrate = false): void => {
+    void Promise.resolve(bridge.getMicHotplugState?.())
+      .then((state) => renderMicSummary(state ?? null))
+      .catch(() => undefined);
+    void Promise.resolve(bridge.getCallHushingState?.())
+      .then((state) => renderCallSummary(state ?? null))
+      .catch(() => undefined);
+    void Promise.resolve(bridge.getExpressiveTtsStatus?.())
+      .then((status) => renderExpressiveSummary(status ?? null, allowInitialHydrate))
+      .catch(() => undefined);
+  };
+
+  calibrateBtn.addEventListener("click", () => {
+    roomStatus.textContent = "Checking live-room microphone & echo-cancellation readiness…";
+    refreshAll(false);
+  });
+
+  saveGpuBtn.addEventListener("click", () => {
+    const check = syncDraftFeedback();
+    if (!check.ok) {
+      gpuStatusLine.textContent = `Not saved: ${check.message}`;
+      return;
+    }
+    const mode = (modeSelect.value as ExpressiveGpuTtsMode) || "off";
+    const tokenVal = tokenInput.value.trim();
+    saveGpuBtn.disabled = true;
+    gpuStatusLine.textContent = "Saving Expressive GPU Voice settings…";
+    void bridge
+      .save({
+        expressiveGpuTts: {
+          enabled: mode !== "off",
+          userConsented: consentInput.checked,
+          mode,
+          endpointUrl: endpointInput.value.trim(),
+          pinnedCertSha256: pinInput.value.trim(),
+          ...(tokenVal.length > 0 ? { authToken: tokenVal } : {}),
+          ...(clearTokenInput.checked ? { clearAuthToken: true } : {}),
+        },
+      })
+      .then((fresh) => {
+        draftDirty = false;
+        applySavedView(fresh, true);
+        options?.onViewUpdated?.(fresh);
+        gpuStatusLine.textContent =
+          mode === "off"
+            ? "Saved: Expressive GPU Voice off (CPU Kokoro-82M active)."
+            : `Saved Expressive GPU Voice (${mode}).`;
+        void Promise.resolve(bridge.getExpressiveTtsStatus?.())
+          .then((status) => {
+            if (status && !draftDirty) renderExpressiveSummary(status, false);
+          })
+          .catch(() => undefined);
+      })
+      .catch((error: unknown) => {
+        const msg =
+          error instanceof Error && error.message.trim()
+            ? error.message.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, "").trim()
+            : "Could not save Expressive GPU Voice settings.";
+        gpuStatusLine.textContent = `Save failed: ${msg}`;
+      })
+      .finally(() => {
+        saveGpuBtn.disabled = false;
+      });
+  });
+
+  checkGpuBtn.addEventListener("click", () => {
+    syncDraftFeedback();
+    void Promise.resolve(bridge.getExpressiveTtsStatus?.())
+      .then((status) => {
+        renderExpressiveSummary(status ?? null, false);
+      })
+      .catch(() => undefined);
+  });
+
+  updateFieldVisibility();
+
+  wrapper.append(
+    calTitle,
+    calNote,
+    micRow,
+    roomStatus,
+    callSummary,
+    gpuTitle,
+    gpuNote,
+    modeRow,
+    fieldsWrap,
+    gpuActions,
+    gpuStatusLine,
+  );
+  secVoice.append(wrapper);
+
+  if (bridge.getMicHotplugState || bridge.getCallHushingState || bridge.getExpressiveTtsStatus) {
+    refreshAll(true);
+  }
+
+  return {
+    syncView: (view: SettingsView): void => {
+      applySavedView(view, false);
+    },
+  };
+}
+
 function mountAudioCalibrationPanel(bridge: SettingsBridge): void {
   const root = document.getElementById("audio-calibration-root");
   if (
@@ -324,7 +794,7 @@ function mountAudioCalibrationPanel(bridge: SettingsBridge): void {
   root.replaceChildren();
 
   const card = makeEl("div", "cc-phase1-card");
-  const title = makeEl("h3", "cc-phase1-title", "Native Voice, Mic Hot-Plug & Call-Hushing");
+  const title = makeEl("h3", "cc-phase1-title", "Developer Audio Calibration, ERLE & X-Ray Telemetry");
   const micRow = makeEl("div", "cc-phase1-actions");
   const micLabel = makeEl("label", undefined, "Microphone input: ");
   const micSelect = makeEl("select");
@@ -333,32 +803,26 @@ function mountAudioCalibrationPanel(bridge: SettingsBridge): void {
   defaultOpt.value = "default";
   micSelect.append(defaultOpt);
   micLabel.append(micSelect);
-  const refreshBtn = makeEl("button", "quiet", "Refresh audio status");
+  const refreshBtn = makeEl("button", "quiet", "Refresh audio telemetry");
   refreshBtn.type = "button";
   micRow.append(micLabel, refreshBtn);
 
   const micLine = makeEl("p", "cc-phase1-status");
   const callLine = makeEl("p", "cc-phase1-status");
+  const aecLine = makeEl(
+    "p",
+    "cc-phase1-status",
+    "AEC / Endpointing Telemetry: single-AudioContext WebRTC APM · AudioWorklet ring (10ms jitter / 5ms OLA) · Smart Turn v3 (180ms fast-commit / 1400ms hesitation hold)",
+  );
   const ttsLine = makeEl("p", "cc-phase1-status");
 
   const renderMic = (state: MicHotplugState | null): void => {
+    populateMicSelect(micSelect, state);
     if (!state) {
       micLine.textContent = "Mic hot-plug: idle";
       return;
     }
-    const prevVal = state.preferred.preferredDeviceId || "default";
-    micSelect.replaceChildren();
-    const def = makeEl("option", undefined, "System default");
-    def.value = "default";
-    micSelect.append(def);
-    for (const dev of state.devices) {
-      if (!dev.deviceId || dev.deviceId === "default") continue;
-      const opt = makeEl("option", undefined, dev.label || dev.deviceId);
-      opt.value = dev.deviceId;
-      micSelect.append(opt);
-    }
-    micSelect.value = prevVal;
-    micLine.textContent = `Mic (${state.status}): ${state.activeLabel ?? "default"}${state.usingFallbackDefault ? " [fallback]" : ""}`;
+    micLine.textContent = `Mic (${state.status}, reason=${state.lastReason}, reconnects=${state.reconnectAttempts}): ${state.activeLabel ?? "default"}${state.usingFallbackDefault ? " [fallback]" : ""}`;
   };
 
   const renderCall = (state: CallHushingState | null): void => {
@@ -367,8 +831,8 @@ function mountAudioCalibrationPanel(bridge: SettingsBridge): void {
       return;
     }
     callLine.textContent = state.active
-      ? `Call-hushing ACTIVE (${state.source}${state.appName ? `: ${state.appName}` : ""})`
-      : `Call-hushing: clear (${state.phase})`;
+      ? `Call-hushing ACTIVE (${state.source}, streams=${state.streamCount}${state.appName ? `: ${state.appName}` : ""})`
+      : `Call-hushing: clear (phase=${state.phase}, streams=${state.streamCount})`;
   };
 
   const renderTts = (status: ExpressiveGpuTtsStatus | null): void => {
@@ -376,7 +840,9 @@ function mountAudioCalibrationPanel(bridge: SettingsBridge): void {
       ttsLine.textContent = "Expressive GPU TTS: off (CPU Kokoro-82M active)";
       return;
     }
-    ttsLine.textContent = `Expressive GPU TTS: ${status.activeBackend} (${status.mode}, tier=${status.vramTier ?? "unknown"}, reason=${status.lastFallbackReason})`;
+    const latency = status.lastLatencyMs !== null ? `, latency=${status.lastLatencyMs}ms` : "";
+    const pin = status.tlsPinned ? `, pin=${status.pinPrefix ?? "sha256"}` : "";
+    ttsLine.textContent = `Expressive GPU TTS: ${status.activeBackend} (mode=${status.mode}, scope=${status.endpointScope}, tier=${status.vramTier ?? "unknown"}, reason=${status.lastFallbackReason}${pin}${latency})`;
   };
 
   micSelect.addEventListener("change", () => {
@@ -403,15 +869,24 @@ function mountAudioCalibrationPanel(bridge: SettingsBridge): void {
   };
 
   refreshBtn.addEventListener("click", refresh);
-  card.append(title, micRow, micLine, callLine, ttsLine);
+  card.append(title, micRow, micLine, callLine, aecLine, ttsLine);
   root.append(card);
   refresh();
 }
 
-export function mountPhase1ControlCenterPanels(bridge: SettingsBridge): void {
+export function mountPhase1ControlCenterPanels(
+  bridge: SettingsBridge,
+  options?: Phase1ControlCenterOptions,
+): Phase1ControlCenterHandle {
   mountDailyRitualsPanel(bridge);
   mountQuickForgetPanel(bridge);
   mountAnpackImporterPanel(bridge);
   mountDoctorStatusPanel(bridge);
+  const voicePanel = mountVoiceSectionPanel(bridge, options);
   mountAudioCalibrationPanel(bridge);
+  return {
+    syncView(view: SettingsView): void {
+      voicePanel.syncView(view);
+    },
+  };
 }

@@ -1,6 +1,12 @@
 import { execFile } from "node:child_process";
-import { isIP } from "node:net";
+import { createHash, timingSafeEqual } from "node:crypto";
+import type { LookupAddress, LookupOptions } from "node:dns";
+import { lookup as dnsLookup } from "node:dns/promises";
+import type { IncomingHttpHeaders, IncomingMessage } from "node:http";
+import { request as httpsRequest } from "node:https";
+import { isIP, type LookupFunction, type Socket } from "node:net";
 import { networkInterfaces, type NetworkInterfaceInfo } from "node:os";
+import type { TLSSocket } from "node:tls";
 import type {
   PrivateMeshDiscoveryResult,
   PrivateMeshEndpointInput,
@@ -11,6 +17,7 @@ import type {
   PrivateMeshValidationResult,
 } from "../shared/tailscaleMesh.ts";
 import { encodeQrMatrix, type QrMatrix } from "./qrCode.ts";
+import { parseIpv6Groups } from "./workerMesh.ts";
 
 /**
  * Tailscale & WireGuard Private Mesh discovery, strict pre-transmit certificate-pinning
@@ -56,6 +63,41 @@ export function isTailscaleCgnatIpv4(ip: string): boolean {
   return a === 100 && b >= 64 && b <= 127;
 }
 
+/** True when `ip` is a valid Tailscale IPv6 ULA address (`fd7a:115c:a1e0::/48`). */
+export function isTailscaleIpv6(ip: string): boolean {
+  const clean = ip.trim().replace(/^\[|\]$/g, "").toLowerCase();
+  if (isIP(clean) !== 6) return false;
+  const groups = parseIpv6Groups(clean);
+  return (
+    groups !== null &&
+    groups[0] === 0xfd7a &&
+    groups[1] === 0x115c &&
+    groups[2] === 0xa1e0
+  );
+}
+
+/**
+ * Returns `true` ONLY for strict Tailscale overlay IP addresses:
+ * - Tailscale CGNAT IPv4 (`100.64.0.0/10`)
+ * - Tailscale IPv6 ULA (`fd7a:115c:a1e0::/48`)
+ *
+ * Strictly rejects RFC1918, loopback (`127.0.0.1`, `::1`), link-local (`169.254.0.0/16`,
+ * `fe80::/10`), non-Tailscale ULA, public IPv4/IPv6, and Tailscale Funnel public IPs.
+ */
+export function isStrictTailscaleIp(ip: string): boolean {
+  const clean = ip.trim().replace(/^\[|\]$/g, "");
+  if (!clean || clean.includes("%")) return false;
+  return isTailscaleCgnatIpv4(clean) || isTailscaleIpv6(clean);
+}
+
+/** True when `ip` is a valid RFC 4193 IPv6 Unique Local Address (`fc00::/7`, excluding link-local `fe80::/10` and multicast `ff00::/8`). */
+export function isPrivateUlaIpv6(ip: string): boolean {
+  const clean = ip.trim().replace(/^\[|\]$/g, "").toLowerCase();
+  if (isIP(clean) !== 6) return false;
+  const groups = parseIpv6Groups(clean);
+  return groups !== null && ((groups[0] ?? 0) & 0xfe00) === 0xfc00;
+}
+
 /** True when `host` is a syntactically valid Tailscale MagicDNS hostname (`*.ts.net`). */
 export function isTailscaleMagicDnsHost(host: string): boolean {
   const clean = host.trim().replace(/\.$/, "");
@@ -65,8 +107,10 @@ export function isTailscaleMagicDnsHost(host: string): boolean {
 
 /**
  * True when `ip` is a private WireGuard / VPN / loopback address reachable by Station
- * (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `127.0.0.0/8`, or `::1`).
- * Non-loopback IPv6 ULA is excluded to stay strictly aligned with `Station.isAllowedClient`.
+ * (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `127.0.0.0/8`,
+ * `::1`, or RFC 4193 ULA `fc00::/7` including Tailscale `fd7a:115c:a1e0::/48`).
+ * Strictly rejects IPv4 link-local (`169.254/16`), IPv6 link-local (`fe80::/10`),
+ * multicast (`ff00::/8`), and public addresses.
  */
 export function isWireGuardPrivateIp(ip: string): boolean {
   const clean = ip.trim().replace(/^\[|\]$/g, "");
@@ -86,7 +130,13 @@ export function isWireGuardPrivateIp(ip: string): boolean {
     );
   }
   if (kind === 6) {
-    return clean.toLowerCase() === "::1";
+    const groups = parseIpv6Groups(clean);
+    if (!groups) return false;
+    const [g0 = 0, g1 = 0, g2 = 0, g3 = 0, g4 = 0, g5 = 0, g6 = 0, g7 = 0] = groups;
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && g7 === 1) {
+      return true;
+    }
+    return (g0 & 0xfe00) === 0xfc00;
   }
   return false;
 }
@@ -178,6 +228,7 @@ export function validatePrivateMeshEndpoint(
 
   const host = parsed.hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "");
   const isCgnat = isTailscaleCgnatIpv4(host);
+  const isTsIpv6 = isTailscaleIpv6(host);
   const isMagicDns = isTailscaleMagicDnsHost(host);
   const isWgPrivate = isWireGuardPrivateIp(host);
   const isLoopback = host === "127.0.0.1" || host === "::1";
@@ -197,12 +248,12 @@ export function validatePrivateMeshEndpoint(
 
   let mesh: PrivateMeshKind;
   if (requestedMesh === "tailscale") {
-    if (!isCgnat && !isMagicDns && !isLoopback) {
+    if (!isCgnat && !isTsIpv6 && !isMagicDns && !isLoopback) {
       return {
         ok: false,
         code: "disallowed-host",
         reason:
-          "Tailscale endpoints must use a 100.64.0.0/10 Tailscale IP or *.ts.net MagicDNS hostname.",
+          "Tailscale endpoints must use a 100.64.0.0/10 Tailscale IPv4, fd7a:115c:a1e0::/48 Tailscale IPv6, or *.ts.net MagicDNS hostname.",
       };
     }
     mesh = "tailscale";
@@ -212,12 +263,12 @@ export function validatePrivateMeshEndpoint(
         ok: false,
         code: "disallowed-host",
         reason:
-          "WireGuard endpoints must use a private tunnel IPv4 (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10) or loopback.",
+          "WireGuard endpoints must use a private tunnel IPv4 (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10), RFC 4193 IPv6 ULA (fc00::/7), or loopback.",
       };
     }
     mesh = "wireguard";
   } else {
-    if (isCgnat || isMagicDns) {
+    if (isCgnat || isTsIpv6 || isMagicDns) {
       mesh = "tailscale";
     } else if (isWgPrivate) {
       mesh = "wireguard";
@@ -226,7 +277,7 @@ export function validatePrivateMeshEndpoint(
         ok: false,
         code: "disallowed-host",
         reason:
-          "Refused public or unrecognized endpoint. Use a Tailscale (100.64.0.0/10 or *.ts.net) or private WireGuard address.",
+          "Refused public or unrecognized endpoint. Use a Tailscale (100.64.0.0/10, fd7a:115c:a1e0::/48, or *.ts.net) or private WireGuard address.",
       };
     }
   }
@@ -455,7 +506,8 @@ export async function probeLocalTailscaleStatus(): Promise<TailscaleStatusProbeR
           const tailscaleIps = Array.isArray(raw.Self?.TailscaleIPs)
             ? raw.Self.TailscaleIPs.filter(
                 (entry): entry is string =>
-                  typeof entry === "string" && isTailscaleCgnatIpv4(entry.trim()),
+                  typeof entry === "string" &&
+                  (isTailscaleCgnatIpv4(entry.trim()) || isTailscaleIpv6(entry.trim())),
               ).map((entry) => entry.trim())
             : [];
           resolve({
@@ -497,7 +549,9 @@ export function inspectPrivateMeshInterfaces(
       let mesh: PrivateMeshKind | null = null;
       if (family === "IPv4" && isTailscaleCgnatIpv4(addr)) {
         mesh = WIREGUARD_IFACE_RE.test(name) ? "wireguard" : "tailscale";
-      } else if (family === "IPv4" && WIREGUARD_IFACE_RE.test(name) && isWireGuardPrivateIp(addr)) {
+      } else if (family === "IPv6" && isTailscaleIpv6(addr)) {
+        mesh = WIREGUARD_IFACE_RE.test(name) ? "wireguard" : "tailscale";
+      } else if (WIREGUARD_IFACE_RE.test(name) && isWireGuardPrivateIp(addr)) {
         mesh = "wireguard";
       }
 
@@ -540,14 +594,14 @@ export async function discoverPrivateMesh(
   );
   const tsProbe = await (options.probeTailscaleStatus ?? probeLocalTailscaleStatus)();
 
-  // Merge any Tailscale CGNAT IPs returned by `tailscale status --json` not yet in interfaces.
+  // Merge any Tailscale IPv4/IPv6 addresses returned by `tailscale status --json` not yet in interfaces.
   for (const ip of tsProbe.tailscaleIps) {
     if (!interfaces.some((entry) => entry.address === ip)) {
       interfaces.push({
         name: "tailscale0",
         mesh: "tailscale",
         address: ip,
-        family: "IPv4",
+        family: isIP(ip) === 6 ? "IPv6" : "IPv4",
       });
     }
   }
@@ -612,4 +666,489 @@ export async function discoverPrivateMesh(
     recommendedEndpoints,
     guidanceSteps,
   };
+}
+
+export type TailscaleLookupAllFn = (
+  hostname: string,
+) => Promise<readonly (LookupAddress | string)[]>;
+
+export interface ResolvePinnedTailscaleOptions {
+  /** Injectable DNS resolver for deterministic unit tests (defaults to `dns.promises.lookup(h, { all: true, verbatim: true })`). */
+  lookupAll?: TailscaleLookupAllFn;
+}
+
+export interface ResolvedPinnedTailscaleTarget {
+  /** Canonical normalized base origin (`https://host:port`). */
+  normalizedOrigin: string;
+  host: string;
+  port: number;
+  pathname: string;
+  search: string;
+  isMagicDns: boolean;
+  /** Uppercase 64-hex DER SHA-256 TLS certificate fingerprint pin. */
+  certFingerprintSha256: string;
+  /** Every DNS-resolved address, each verified against `isStrictTailscaleIp`. */
+  addresses: readonly LookupAddress[];
+  /** Primary verified Tailscale overlay IP (`addresses[0].address`). */
+  primaryAddress: string;
+  /** SNI servername for MagicDNS hosts (`undefined` for literal Tailscale IPs). */
+  servername: string | undefined;
+  /**
+   * Pinned `net.LookupFunction` bound strictly to the verified Tailscale IP address(es).
+   * Eliminates TOCTOU DNS rebinding by never invoking OS DNS again.
+   */
+  lookup: LookupFunction;
+}
+
+export interface PinnedTailscaleConnectOptions {
+  host: string;
+  port: number;
+  servername: string | undefined;
+  lookup: LookupFunction;
+  addresses: readonly LookupAddress[];
+}
+
+export interface PinnedTailscaleHttpsRequestOptions {
+  endpointUrl: string;
+  expectedCertSha256: string;
+  method?: "GET" | "POST" | "PUT" | "DELETE";
+  /** Optional explicit request path (defaults to `pathname + search` of `endpointUrl`). */
+  path?: string;
+  headers?: Record<string, string | number>;
+  body?: string | Buffer;
+  timeoutMs?: number;
+  maxResponseBytes?: number;
+  /** Injectable DNS lookup override forwarded to `resolvePinnedTailscaleTarget`. */
+  lookupAll?: TailscaleLookupAllFn;
+  /** Optional custom TLS socket dialer (receives already-verified Tailscale target metadata). */
+  createConnection?: (options: PinnedTailscaleConnectOptions) => TLSSocket;
+}
+
+export interface PinnedTailscaleHttpsResponse {
+  statusCode: number;
+  headers: IncomingHttpHeaders;
+  body: Buffer;
+  text: string;
+  remoteAddress: string;
+  certSha256: string;
+  resolvedTarget: ResolvedPinnedTailscaleTarget;
+}
+
+const DEFAULT_PINNED_HTTPS_TIMEOUT_MS = 10_000;
+const DEFAULT_PINNED_HTTPS_MAX_RESPONSE_BYTES = 512 * 1024;
+
+function canonicalTailscaleIpKey(ip: string): string | null {
+  const clean = ip.trim().replace(/^\[|\]$/g, "").toLowerCase();
+  const kind = isIP(clean);
+  if (kind === 4) return clean;
+  if (kind === 6) {
+    const groups = parseIpv6Groups(clean);
+    if (!groups) return null;
+    return groups.map((g) => g.toString(16).padStart(4, "0")).join(":");
+  }
+  return null;
+}
+
+function ipInPinnedSet(ip: string, pinnedKeys: ReadonlySet<string>): boolean {
+  const key = canonicalTailscaleIpKey(ip);
+  return key !== null && pinnedKeys.has(key);
+}
+
+function extractEmbeddedPinCandidates(url: URL): { pins: string[]; invalid: boolean } {
+  const rawValues: string[] = [];
+  const collect = (params: URLSearchParams): void => {
+    for (const key of ["pin", "fp", "sha256"]) {
+      for (const value of params.getAll(key)) {
+        rawValues.push(value);
+      }
+    }
+  };
+  if (url.hash.length > 1) collect(new URLSearchParams(url.hash.slice(1)));
+  if (url.search.length > 1) collect(url.searchParams);
+  const pins: string[] = [];
+  for (const raw of rawValues) {
+    const norm = normalizeCertFingerprintSha256(raw);
+    if (!norm) return { pins: [], invalid: true };
+    pins.push(norm);
+  }
+  return { pins, invalid: false };
+}
+
+/**
+ * Dedicated SSRF-proof Tailscale `*.ts.net` / Tailscale-IP resolver with mandatory 64-hex
+ * certificate pinning and TOCTOU-free pinned `lookup`:
+ * 1. Validates `https://` scheme (zero plaintext HTTP), valid `*.ts.net` MagicDNS hostname or
+ *    literal strict Tailscale IP (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`), and strict 64-hex
+ *    `expectedCertSha256` (zero WebPKI-only trust).
+ * 2. Resolves ALL DNS records via `dns.lookup(host, { all: true })` (or injected `lookupAll`)
+ *    and verifies EVERY SINGLE returned address satisfies `isStrictTailscaleIp(addr)`.
+ *    Fails closed if ANY address is public (Tailscale Funnel), `169.254.169.254`, `fe80::`,
+ *    loopback, RFC1918, or mixed.
+ * 3. Returns a pinned `net.LookupFunction` bound strictly to those verified IP address(es).
+ */
+export async function resolvePinnedTailscaleTarget(
+  endpointUrl: string,
+  expectedCertSha256: string,
+  opts: ResolvePinnedTailscaleOptions = {},
+): Promise<ResolvedPinnedTailscaleTarget> {
+  const rawUrl = typeof endpointUrl === "string" ? endpointUrl.trim() : "";
+  if (!rawUrl || rawUrl.length > 2048) {
+    throw new Error("Refused Tailscale target: invalid or empty endpoint URL.");
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error("Refused Tailscale target: malformed endpoint URL.");
+  }
+
+  if (parsed.protocol !== "https:") {
+    throw new Error(
+      `Refused Tailscale target "${rawUrl}": strictly requires https:// (plaintext ${parsed.protocol} is forbidden).`,
+    );
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("Refused Tailscale target: endpoint URL must not include credentials.");
+  }
+
+  const port = parsed.port ? Number(parsed.port) : 443;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`Refused Tailscale target: port (${port}) must be between 1 and 65535.`);
+  }
+
+  const normalizedPin = normalizeCertFingerprintSha256(expectedCertSha256);
+  if (!normalizedPin) {
+    throw new Error(
+      "Refused Tailscale target: a valid 64-hex DER SHA-256 TLS certificate fingerprint pin is strictly required (WebPKI-only *.ts.net is forbidden).",
+    );
+  }
+
+  const embedded = extractEmbeddedPinCandidates(parsed);
+  if (embedded.invalid || embedded.pins.some((p) => p !== normalizedPin)) {
+    throw new Error(
+      "Refused Tailscale target: URL carries a malformed or conflicting TLS certificate fingerprint pin.",
+    );
+  }
+
+  const host = parsed.hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
+  const isMagicDns = isTailscaleMagicDnsHost(host);
+  const isLiteralTsIp = isStrictTailscaleIp(host);
+  if (!isMagicDns && !isLiteralTsIp) {
+    throw new Error(
+      `Refused Tailscale target "${host}": host must be a *.ts.net MagicDNS name or strict Tailscale IP (100.64.0.0/10 or fd7a:115c:a1e0::/48).`,
+    );
+  }
+
+  const verifiedAddresses: LookupAddress[] = [];
+  const seenKeys = new Set<string>();
+
+  if (isLiteralTsIp) {
+    const family = isIP(host);
+    if (family !== 4 && family !== 6) {
+      throw new Error(`Refused Tailscale target "${host}": invalid literal IP address.`);
+    }
+    verifiedAddresses.push({ address: host, family });
+  } else {
+    const lookupImpl: TailscaleLookupAllFn =
+      opts.lookupAll ??
+      (async (hostname: string) => dnsLookup(hostname, { all: true, verbatim: true }));
+    const rawRecords = await lookupImpl(host);
+    if (!Array.isArray(rawRecords) || rawRecords.length === 0) {
+      throw new Error(
+        `Refused Tailscale MagicDNS target "${host}": DNS resolution returned no addresses.`,
+      );
+    }
+    for (const entry of rawRecords) {
+      const addr = (typeof entry === "string" ? entry : entry?.address ?? "")
+        .trim()
+        .replace(/^\[|\]$/g, "");
+      const detectedFamily = isIP(addr);
+      if ((detectedFamily !== 4 && detectedFamily !== 6) || !isStrictTailscaleIp(addr)) {
+        throw new Error(
+          `Refused Tailscale MagicDNS target "${host}": resolved to disallowed non-Tailscale address "${addr || "unknown"}" (Funnel/public/metadata/non-overlay IPs are blocked).`,
+        );
+      }
+      if (
+        typeof entry !== "string" &&
+        entry.family !== undefined &&
+        entry.family !== 0 &&
+        entry.family !== detectedFamily
+      ) {
+        throw new Error(
+          `Refused Tailscale MagicDNS target "${host}": mismatched DNS family (${entry.family}) for address "${addr}".`,
+        );
+      }
+      const key = canonicalTailscaleIpKey(addr);
+      if (!key || seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      verifiedAddresses.push({ address: addr, family: detectedFamily });
+    }
+    if (verifiedAddresses.length === 0) {
+      throw new Error(
+        `Refused Tailscale MagicDNS target "${host}": no valid Tailscale overlay addresses found.`,
+      );
+    }
+  }
+
+  const primaryAddress = verifiedAddresses[0]?.address;
+  if (!primaryAddress) {
+    throw new Error(`Refused Tailscale target "${host}": no verified overlay address.`);
+  }
+
+  const pinnedLookup: LookupFunction = (
+    requestedHost: string,
+    options: LookupOptions,
+    callback: (
+      err: NodeJS.ErrnoException | null,
+      address: string | LookupAddress[],
+      family?: number,
+    ) => void,
+  ): void => {
+    const cleanReq = requestedHost.trim().replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
+    if (cleanReq !== host) {
+      const err = Object.assign(
+        new Error(`Pinned Tailscale lookup refused mismatched hostname "${requestedHost}".`),
+        { code: "ENOTFOUND" },
+      ) as NodeJS.ErrnoException;
+      queueMicrotask(() => callback(err, ""));
+      return;
+    }
+    const reqFamily = options?.family;
+    const candidates =
+      reqFamily === 4 || reqFamily === 6
+        ? verifiedAddresses.filter((entry) => entry.family === reqFamily)
+        : verifiedAddresses;
+    if (candidates.length === 0) {
+      const err = Object.assign(
+        new Error(
+          `Pinned Tailscale lookup found no address of family IPv${String(reqFamily)} for "${host}".`,
+        ),
+        { code: "ENOTFOUND" },
+      ) as NodeJS.ErrnoException;
+      queueMicrotask(() => callback(err, ""));
+      return;
+    }
+    if (options?.all) {
+      const list = candidates.map((entry) => ({ address: entry.address, family: entry.family }));
+      queueMicrotask(() => callback(null, list));
+      return;
+    }
+    const chosen = candidates[0];
+    if (!chosen) {
+      const err = Object.assign(new Error(`No pinned address for "${host}".`), {
+        code: "ENOTFOUND",
+      }) as NodeJS.ErrnoException;
+      queueMicrotask(() => callback(err, ""));
+      return;
+    }
+    queueMicrotask(() => callback(null, chosen.address, chosen.family));
+  };
+
+  const hostForOrigin = isIP(host) === 6 ? `[${host}]` : host;
+  return {
+    normalizedOrigin: `https://${hostForOrigin}:${port}`,
+    host,
+    port,
+    pathname: parsed.pathname || "/",
+    search: parsed.search,
+    isMagicDns,
+    certFingerprintSha256: normalizedPin,
+    addresses: Object.freeze(verifiedAddresses.map((entry) => ({ ...entry }))),
+    primaryAddress,
+    servername: isMagicDns ? host : undefined,
+    lookup: pinnedLookup,
+  };
+}
+
+/**
+ * Executes an HTTPS request strictly to an IP-verified, certificate-pinned Tailscale target:
+ * - Resolves and pins the Tailscale IP via `resolvePinnedTailscaleTarget` (zero DNS rebinding).
+ * - Holds `req.write(body)` and `req.end()` strictly inside `socket.once("secureConnect", ...)`
+ *   AFTER verifying both the peer's Tailscale overlay address AND `TLSSocket.getPeerCertificate(false).raw`
+ *   SHA-256 against `expectedCertSha256` via `timingSafeEqual` (**0 HTTP bytes flushed to a MITM**).
+ */
+export async function requestPinnedTailscaleHttps(
+  opts: PinnedTailscaleHttpsRequestOptions,
+): Promise<PinnedTailscaleHttpsResponse> {
+  const resolved = await resolvePinnedTailscaleTarget(opts.endpointUrl, opts.expectedCertSha256, {
+    ...(opts.lookupAll ? { lookupAll: opts.lookupAll } : {}),
+  });
+  const expectedPinBuf = Buffer.from(resolved.certFingerprintSha256, "hex");
+  const pinnedIpKeys = new Set<string>(
+    resolved.addresses
+      .map((entry) => canonicalTailscaleIpKey(entry.address))
+      .filter((key): key is string => key !== null),
+  );
+
+  const bodyBuf =
+    opts.body === undefined
+      ? null
+      : Buffer.isBuffer(opts.body)
+        ? opts.body
+        : Buffer.from(opts.body, "utf8");
+  const method = opts.method ?? (bodyBuf !== null ? "POST" : "GET");
+  const reqPath = opts.path ?? `${resolved.pathname}${resolved.search}`;
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_PINNED_HTTPS_TIMEOUT_MS;
+  const maxResponseBytes = opts.maxResponseBytes ?? DEFAULT_PINNED_HTTPS_MAX_RESPONSE_BYTES;
+
+  const headers: Record<string, string | number> = { ...opts.headers };
+  const hasContentLength = Object.keys(headers).some((k) => k.toLowerCase() === "content-length");
+  if (bodyBuf !== null && !hasContentLength) {
+    headers["Content-Length"] = bodyBuf.byteLength;
+  }
+
+  return new Promise<PinnedTailscaleHttpsResponse>((resolveReq, rejectReq) => {
+    let settled = false;
+    let verifiedRemoteAddress = resolved.primaryAddress;
+    let verifiedCertSha256 = resolved.certFingerprintSha256;
+
+    const fail = (err: Error): void => {
+      if (settled) return;
+      settled = true;
+      rejectReq(err);
+    };
+    const succeed = (response: PinnedTailscaleHttpsResponse): void => {
+      if (settled) return;
+      settled = true;
+      resolveReq(response);
+    };
+
+    const customCreateConnection = opts.createConnection;
+    const req = httpsRequest(
+      {
+        hostname: resolved.host,
+        port: resolved.port,
+        path: reqPath,
+        method,
+        rejectUnauthorized: false,
+        timeout: timeoutMs,
+        lookup: resolved.lookup,
+        ...(resolved.servername ? { servername: resolved.servername } : {}),
+        ...(customCreateConnection
+          ? {
+              createConnection: () =>
+                customCreateConnection({
+                  host: resolved.primaryAddress,
+                  port: resolved.port,
+                  servername: resolved.servername,
+                  lookup: resolved.lookup,
+                  addresses: resolved.addresses,
+                }),
+            }
+          : { agent: false }),
+        headers,
+      },
+      (res: IncomingMessage) => {
+        const chunks: Buffer[] = [];
+        let total = 0;
+        res.on("data", (chunk: Buffer) => {
+          total += chunk.byteLength;
+          if (total > maxResponseBytes) {
+            const err = new Error(
+              `Pinned Tailscale HTTPS response from "${resolved.host}:${resolved.port}" exceeded ${maxResponseBytes} byte cap.`,
+            );
+            req.destroy(err);
+            fail(err);
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on("error", (err) => fail(err));
+        res.on("end", () => {
+          const buf = Buffer.concat(chunks);
+          succeed({
+            statusCode: res.statusCode ?? 0,
+            headers: res.headers,
+            body: buf,
+            text: buf.toString("utf8"),
+            remoteAddress: verifiedRemoteAddress,
+            certSha256: verifiedCertSha256,
+            resolvedTarget: resolved,
+          });
+        });
+      },
+    );
+
+    const attachSocket = (socket: Socket): void => {
+      socket.once("lookup", (lookupErr: NodeJS.ErrnoException | null, address: string) => {
+        if (lookupErr || opts.createConnection) return;
+        if (!address || !isStrictTailscaleIp(address) || !ipInPinnedSet(address, pinnedIpKeys)) {
+          const err = new Error(
+            `Refused Tailscale target "${resolved.host}": socket resolved to unpinned/non-Tailscale address "${address || "unknown"}".`,
+          );
+          req.destroy(err);
+          fail(err);
+        }
+      });
+
+      socket.once("secureConnect", () => {
+        const tlsSocket = socket as TLSSocket;
+        const remoteAddress = tlsSocket.remoteAddress ?? "";
+        if (!opts.createConnection) {
+          if (
+            !remoteAddress ||
+            !isStrictTailscaleIp(remoteAddress) ||
+            !ipInPinnedSet(remoteAddress, pinnedIpKeys)
+          ) {
+            const err = new Error(
+              `Refused Tailscale target "${resolved.host}": connected to unpinned/non-Tailscale address "${remoteAddress || "unknown"}".`,
+            );
+            req.destroy(err);
+            fail(err);
+            return;
+          }
+          verifiedRemoteAddress = remoteAddress;
+        } else if (remoteAddress) {
+          verifiedRemoteAddress = remoteAddress;
+        }
+
+        const cert = tlsSocket.getPeerCertificate(false);
+        const raw = cert?.raw;
+        if (!raw || !Buffer.isBuffer(raw) || raw.byteLength === 0) {
+          const err = new Error(
+            `Tailscale peer "${resolved.host}:${resolved.port}" presented no TLS certificate.`,
+          );
+          req.destroy(err);
+          fail(err);
+          return;
+        }
+        const actualPin = createHash("sha256").update(raw).digest();
+        if (
+          actualPin.length !== expectedPinBuf.length ||
+          !timingSafeEqual(actualPin, expectedPinBuf)
+        ) {
+          const err = new Error(
+            `TLS fingerprint mismatch for Tailscale peer "${resolved.host}:${resolved.port}".`,
+          );
+          req.destroy(err);
+          fail(err);
+          return;
+        }
+        verifiedCertSha256 = actualPin.toString("hex").toUpperCase();
+
+        // Hold HTTP request line, headers, and body strictly until BOTH IP verification AND
+        // timingSafeEqual SHA-256 leaf cert pin verification succeed (0 bytes flushed to MITM).
+        if (bodyBuf !== null && bodyBuf.byteLength > 0) {
+          req.write(bodyBuf);
+        }
+        req.end();
+      });
+    };
+
+    if (req.socket) {
+      attachSocket(req.socket);
+    } else {
+      req.once("socket", attachSocket);
+    }
+
+    req.on("timeout", () => {
+      const err = new Error(
+        `Pinned Tailscale HTTPS request to "${resolved.host}:${resolved.port}" timed out.`,
+      );
+      req.destroy(err);
+      fail(err);
+    });
+    req.on("error", (err) => fail(err));
+  });
 }

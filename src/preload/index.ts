@@ -18,6 +18,8 @@ import type {
   PickedMotionClip,
   PluginSandboxPlatformSummary,
   Presence,
+  SnapshotCapturedEvent,
+  StagePresenceEnums,
   TacticalOfficerStatus,
   VoiceEvent,
   VoicePlaybackAck,
@@ -195,6 +197,41 @@ const bridge: AichanBridge = {
       listener(state),
     );
   },
+  onCompanionStateEnums: (listener) => {
+    ipcRenderer.on(
+      "stage:companion-state-enums",
+      (_event, state: Partial<StagePresenceEnums>) => listener(state),
+    );
+  },
+  onMissionUpdate: (listener) => {
+    ipcRenderer.on(
+      "stage:mission-update",
+      (
+        _event,
+        update: {
+          missionId: string;
+          status: "idle" | "active" | "running" | "paused" | "completed" | "cancelled";
+          title?: string;
+          activeStepTitle?: string;
+          stepIndex?: number;
+          totalSteps?: number;
+        } | null,
+      ) => listener(update),
+    );
+  },
+  missionAction: (action, missionId) =>
+    ipcRenderer.invoke("stage:mission-action", { action, missionId }) as Promise<void>,
+  onSnapshotCaptured: (listener) => {
+    ipcRenderer.on("stage:snapshot-captured", (_event, event: SnapshotCapturedEvent) =>
+      listener(event),
+    );
+  },
+  undoSnapshot: (snapshotId: string) =>
+    ipcRenderer.invoke("stage:undo-snapshot", { snapshotId }) as Promise<{
+      ok: boolean;
+      restoredCount?: number;
+      message?: string;
+    }>,
 };
 
 contextBridge.exposeInMainWorld("aichan", bridge);

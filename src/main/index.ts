@@ -13,6 +13,7 @@ import {
   safeStorage,
   screen,
   session,
+  shell,
 } from "electron";
 import { safeBrainLabel } from "../core/aiReport.ts";
 import type { Agenda } from "../core/agenda.ts";
@@ -119,11 +120,22 @@ import {
   type PluginSandboxPlatformSummary,
 } from "../shared/wasmPluginSandbox.ts";
 import { ActiveWindowDirectionTracker } from "./activeWindowGaze.ts";
+import {
+  registerAutoUpdater,
+  type RegisteredAutoUpdaterHandle,
+  type UpdateInhibitorKind,
+  type UpdateInhibitorLease,
+} from "./signedUpdater.ts";
 import { GuidedCoachOverlayWindow } from "./guidedCoachOverlay.ts";
+import {
+  createLinuxInputRegionBackend,
+  LinuxInputRegionController,
+} from "./linuxInputRegion.ts";
 import {
   createNonContendingSubtitleTranslator,
   LiveSubtitlesController,
 } from "./liveSubtitles.ts";
+import type { PinnedMissionView } from "../core/missionPlan.ts";
 import { SubtitlesOverlayWindow } from "./subtitlesOverlay.ts";
 import { WindowPerchController } from "./windowPerching.ts";
 import type { CoachOverlayPayload } from "../core/guidedCoach.ts";
@@ -280,6 +292,11 @@ let webcamStatus: WebcamPresenceStatus = {
   pauseReason: null,
 };
 let activeWindowDirectionTracker: ActiveWindowDirectionTracker | null = null;
+let autoUpdaterHandle: RegisteredAutoUpdaterHandle | null = null;
+let autoUpdaterBootHealthyTimer: NodeJS.Timeout | null = null;
+const updaterInhibitors = new Map<UpdateInhibitorKind, UpdateInhibitorLease>();
+const desiredUpdaterInhibitors = new Map<UpdateInhibitorKind, string | undefined>();
+let linuxInputRegion: LinuxInputRegionController | null = null;
 let windowPerchController: WindowPerchController | null = null;
 let perchTempClickThrough = false;
 let latestPerchStatus: PerchStatus = { ...DEFAULT_PERCH_STATUS };
@@ -447,6 +464,76 @@ function perchDisplaysNow(): PerchDisplay[] {
   }));
 }
 
+function syncUpdaterInhibitor(kind: UpdateInhibitorKind, active: boolean, detail?: string): void {
+  const existing = updaterInhibitors.get(kind);
+  if (active) {
+    desiredUpdaterInhibitors.set(kind, detail);
+    if (!existing && autoUpdaterHandle) {
+      updaterInhibitors.set(kind, autoUpdaterHandle.acquireInhibitor(kind, detail));
+    }
+    return;
+  }
+  desiredUpdaterInhibitors.delete(kind);
+  if (existing) {
+    updaterInhibitors.delete(kind);
+    existing.release();
+  }
+}
+
+function replayUpdaterInhibitors(): void {
+  for (const lease of updaterInhibitors.values()) {
+    lease.release();
+  }
+  updaterInhibitors.clear();
+  if (!autoUpdaterHandle) return;
+  for (const [kind, detail] of desiredUpdaterInhibitors.entries()) {
+    updaterInhibitors.set(kind, autoUpdaterHandle.acquireInhibitor(kind, detail));
+  }
+}
+
+function sendCompanionStateEnums(): void {
+  const enums = daemon?.getCompanionState()?.toStagePresenceEnums();
+  if (!enums) return;
+  sendToWindow("stage:companion-state-enums", enums);
+}
+
+function sendStageMissionUpdate(pinned: PinnedMissionView | null): void {
+  if (!pinned) {
+    syncUpdaterInhibitor("mission-active", false);
+    sendToWindow("stage:mission-update", null);
+    return;
+  }
+  const activeIdx = pinned.steps.findIndex((s) => s.state === "running");
+  const nextPendingIdx = pinned.steps.findIndex(
+    (s) => s.state === "waiting" || s.state === "asking",
+  );
+  const stepIndex = activeIdx >= 0 ? activeIdx : nextPendingIdx >= 0 ? nextPendingIdx : 0;
+  const activeStepTitle = pinned.steps[stepIndex]?.title ?? pinned.title;
+  const status =
+    pinned.state === "running"
+      ? "running"
+      : pinned.state === "planned" || pinned.state === "awaiting_approval"
+        ? "active"
+        : pinned.state === "blocked"
+          ? "paused"
+          : pinned.state === "completed"
+            ? "completed"
+            : "cancelled";
+  syncUpdaterInhibitor(
+    "mission-active",
+    status === "running" || status === "active" || status === "paused",
+    pinned.title,
+  );
+  sendToWindow("stage:mission-update", {
+    missionId: pinned.id,
+    status,
+    title: pinned.title,
+    activeStepTitle,
+    stepIndex,
+    totalSteps: pinned.steps.length,
+  });
+}
+
 function syncEffectiveClickThrough(): void {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   const effectiveWindowMode = win32MpoGuard.effectiveWindowMode();
@@ -460,6 +547,10 @@ function syncEffectiveClickThrough(): void {
     perchDodging: perchTempClickThrough,
     silhouettePassThrough,
   });
+  if (process.platform === "linux" && linuxInputRegion) {
+    // Strictly input-only region control (never unpadded `win.setShape()`).
+    linuxInputRegion.setFullPassThrough(decision.ignore);
+  }
   if (decision.ignore) {
     mainWindow.setIgnoreMouseEvents(true, { forward: decision.forward });
   } else {
@@ -730,6 +821,7 @@ function syncLiveSubtitles(): void {
         );
       },
     });
+    const subtitlesGovernor = daemon?.getResourceGovernor() ?? undefined;
     liveSubtitlesController = new LiveSubtitlesController({
       modelsCacheDir: join(modelsDir(), "speech"),
       mayDownload: (key) => config.value.helperModels[key] === true,
@@ -738,6 +830,7 @@ function syncLiveSubtitles(): void {
       overlay,
       translateLine,
       isBrainTurnActive,
+      ...(subtitlesGovernor ? { resourceGovernor: subtitlesGovernor } : {}),
       onStatusChange: (status) => {
         latestSubtitlesStatus = status;
         settings?.sendSubtitlesStatus(status);
@@ -1043,6 +1136,18 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWi
   if (solidDocked || process.platform === "linux") {
     silhouettePassThrough = false;
   }
+  if (process.platform === "linux") {
+    linuxInputRegion?.dispose();
+    const nativeHandle =
+      typeof window.getNativeWindowHandle === "function" ? window.getNativeWindowHandle() : null;
+    linuxInputRegion = new LinuxInputRegionController({
+      backend: createLinuxInputRegionBackend({
+        platform: process.platform,
+        env: process.env,
+        nativeWindowHandle: nativeHandle,
+      }),
+    });
+  }
   syncEffectiveClickThrough();
   const showOnReady = options?.showOnReady ?? "show";
   if (showOnReady === "show") {
@@ -1072,7 +1177,11 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWi
     syncDesktopCursorGazeTimer();
   });
   window.on("closed", () => {
-    if (mainWindow === window) mainWindow = null;
+    if (mainWindow === window) {
+      mainWindow = null;
+      linuxInputRegion?.dispose();
+      linuxInputRegion = null;
+    }
     syncMainWebcamStatus();
     syncDesktopCursorGazeTimer();
   });
@@ -1404,10 +1513,29 @@ const voice = createVoiceController({
   },
   guidedCoach: () => daemon?.getGuidedCoach() ?? null,
   spatialBinder: () => daemon?.getSpatialBinder() ?? null,
-  sendToWindow,
+  fastVoiceTimers: () => daemon?.getFastVoiceTimers() ?? null,
+  missionInbox: () => daemon?.getMissionInbox() ?? null,
+  gameWatch: () => daemon?.getGameWatch() ?? null,
+  expressiveGpuTtsConfig: () => config.value.voice.expressiveGpuTts,
+  resourceGovernor: () => daemon?.getResourceGovernor() ?? null,
+  getFreeVramBytes: () => daemon?.getEngine()?.freeVramBytes() ?? Promise.resolve(null),
+  isGameModeActive: () => daemon?.getGameWatch()?.current() !== null,
+  isOffline: () => daemon?.getOfflineCoordinator()?.getState().online === false,
+  companionState: () => daemon?.getCompanionState()?.snapshot() ?? null,
+  isScreenLocked: () => screenLocked,
+  sendToWindow: (channel, ...args) => {
+    if (channel === "voice:event" && args[0] && typeof args[0] === "object") {
+      const ev = args[0] as { type?: string; state?: string };
+      if (ev.type === "state") {
+        syncUpdaterInhibitor("voice-session", ev.state !== "off", ev.state);
+      }
+    }
+    sendToWindow(channel, ...args);
+  },
   interruptBrain,
   rebuildTrayMenu: () => rebuildTrayMenu(),
   onCallHushingChange: (_sig, state) => {
+    syncUpdaterInhibitor("call-hushing", Boolean(state?.active), state?.appName ?? undefined);
     if (state) sendToWindow(NATIVE_VOICE_IPC_CHANNELS.callHushingState, state);
   },
   onTtsMs: (ms) => {
@@ -1802,6 +1930,16 @@ const settings = createSettingsController({
   syncUnpairPeer: async (peerId) => {
     if (!daemon) throw new Error("AstraDaemon is not running.");
     return daemon.revokeSyncPeer(peerId);
+  },
+  revokeDeviceEverywhere: async (deviceId, opts) => {
+    if (daemon) return daemon.revokeDeviceEverywhere(deviceId, opts);
+    if (attachedClient) {
+      return attachedClient.call("devices.revokeEverywhere", {
+        deviceId,
+        ...(opts?.reason ? { reason: opts.reason } : {}),
+      });
+    }
+    throw new Error("AstraDaemon is not running.");
   },
   listSkills: async () => {
     if (daemon) return daemon.listSkills();
@@ -2241,6 +2379,7 @@ async function setHandsOff(off: boolean): Promise<void> {
     return;
   }
   await config.update({ handsOff: off });
+  daemon?.getReach()?.station?.setHandsOff(off);
   daemon?.getIpcServer()?.getBinaryAudioPlane()?.setHandsOff(off);
   if (off) {
     daemon?.getSpatialBinder()?.clearCursorPosition();
@@ -2326,6 +2465,18 @@ async function shutDown(): Promise<void> {
     clearTimeout(quietOneHourTimer);
     quietOneHourTimer = null;
   }
+  if (autoUpdaterBootHealthyTimer) {
+    clearTimeout(autoUpdaterBootHealthyTimer);
+    autoUpdaterBootHealthyTimer = null;
+  }
+  for (const lease of updaterInhibitors.values()) {
+    lease.release();
+  }
+  updaterInhibitors.clear();
+  autoUpdaterHandle?.dispose();
+  autoUpdaterHandle = null;
+  linuxInputRegion?.dispose();
+  linuxInputRegion = null;
   activeWindowDirectionTracker?.dispose();
   activeWindowDirectionTracker = null;
   if (windowPerchController) {
@@ -2528,6 +2679,9 @@ async function main(): Promise<void> {
             traceForTurn = null;
           }
           sendToWindow("brain:event", event);
+          if (event.type === "snapshot-captured") {
+            sendToWindow("stage:snapshot-captured", event);
+          }
           voice.onBrainEvent(event);
           if (
             event.type === "reply-end" ||
@@ -2535,6 +2689,7 @@ async function main(): Promise<void> {
             event.type === "error"
           ) {
             syncContextTaintFromBrain();
+            sendCompanionStateEnums();
           }
         },
         onEngineStatus,
@@ -2574,10 +2729,14 @@ async function main(): Promise<void> {
           sendToWindow("stage:suspend", suspended);
           syncDesktopCursorGazeTimer();
         },
+        onMissionChanged: (pinned) => {
+          sendStageMissionUpdate(pinned);
+        },
         onAskUserStep: (card, sensitive, signal) => askAboutStep(card, sensitive, signal),
         onError: (source, err) => recordRecentError(source, err),
         onFullscreenGameStarted: (game) => {
           fullscreenGameActive = true;
+          syncUpdaterInhibitor("game-mode", true, game);
           void coachOverlayWindow?.setGameActive(true);
           syncMainWebcamStatus();
           syncDesktopCursorGazeTimer();
@@ -2593,6 +2752,7 @@ async function main(): Promise<void> {
         },
         onFullscreenGameEnded: () => {
           fullscreenGameActive = false;
+          syncUpdaterInhibitor("game-mode", false);
           void coachOverlayWindow?.setGameActive(false);
           syncMainWebcamStatus();
           syncDesktopCursorGazeTimer();
@@ -2760,6 +2920,9 @@ async function main(): Promise<void> {
           traceForTurn = null;
         }
         sendToWindow("brain:event", brainEv);
+        if (brainEv.type === "snapshot-captured") {
+          sendToWindow("stage:snapshot-captured", brainEv);
+        }
         voice.onBrainEvent(brainEv);
       } else if (ev.event === "chat:context-taint" && ev.params && typeof ev.params === "object") {
         const p = ev.params as { tainted?: unknown };
@@ -2976,6 +3139,35 @@ async function main(): Promise<void> {
   registerProtocol();
   restrictPermissions();
 
+  autoUpdaterHandle?.dispose();
+  autoUpdaterHandle = registerAutoUpdater({
+    currentVersion: app.getVersion(),
+    encryptedStore: daemon?.getEncryptedStore() ?? null,
+    dataDir: daemon?.getDataDir() ?? dataDir(),
+    stagingDir: join(userCacheDir(), "updates"),
+    launchInstallerAndQuit: async (staged) => {
+      const openErr = await shell.openPath(staged.stagedPath);
+      if (openErr) {
+        throw new Error(`Could not launch staged update installer: ${openErr}`);
+      }
+      app.quit();
+    },
+    registerIpcHandle: (channel, handler) => {
+      ipcMain.handle(channel, (event, ...args) => {
+        if (!settings.fromSettingsWindow(event) && !fromMainWindow(event)) {
+          throw new Error("Not allowed from here.");
+        }
+        return handler(...args);
+      });
+    },
+  });
+  replayUpdaterInhibitors();
+  autoUpdaterBootHealthyTimer = setTimeout(() => {
+    autoUpdaterHandle?.markBootHealthy();
+    autoUpdaterBootHealthyTimer = null;
+  }, 15_000);
+  autoUpdaterBootHealthyTimer.unref();
+
   registerDesktopIpc({
     config,
     fromMainWindow,
@@ -3073,6 +3265,26 @@ async function main(): Promise<void> {
       if (attachedClient) {
         await attachedClient.coachAction(action);
       }
+    },
+    undoSnapshot: async (snapshotId) => {
+      const undoMgr =
+        daemon?.getBrain()?.getSafetyServices().snapshotUndo ??
+        daemon?.getSafetyHandle()?.snapshotUndo ??
+        null;
+      if (!undoMgr) return { ok: false, message: "Snapshot undo unavailable." };
+      const res = await undoMgr.undo(snapshotId);
+      return {
+        ok: res.ok,
+        restoredCount: res.restoredPaths.length,
+        ...(res.error ? { message: res.error } : {}),
+      };
+    },
+    missionAction: async (action, missionId) => {
+      const board = daemon?.getMissionBoard();
+      if (!board) return;
+      if (action === "pause") await board.pause(missionId);
+      else if (action === "resume") await board.resume(missionId);
+      else if (action === "cancel") await board.cancel(missionId, { from: "pc" });
     },
     openSettings: () => settings.openSettings(),
     importModel,
@@ -3273,6 +3485,7 @@ async function main(): Promise<void> {
   syncLiveSubtitles();
   rebuildTrayMenu();
   sendPresence();
+  sendCompanionStateEnums();
 
   scheduleDebugAids({
     config,

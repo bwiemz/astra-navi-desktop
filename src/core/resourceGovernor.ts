@@ -20,8 +20,39 @@ import type { BrainModel, DedicatedVisionModel } from "./models.ts";
 export const GIB = 1024 ** 3;
 export const MIB = 1024 ** 2;
 
-/** Default idle eviction window for pooled ONNX runtime sessions (5 minutes). */
-export const DEFAULT_ONNX_IDLE_EVICT_MS = 5 * 60_000;
+/** Default idle eviction window for pooled ONNX runtime sessions (5 minutes = 300_000 ms). */
+export const DEFAULT_ONNX_IDLE_EVICT_MS = 300_000;
+
+/** Hard ONNX pool RAM ceiling on `<= 8 GB` host RAM machines (768 MiB). */
+export const ONNX_POOL_RAM_BUDGET_8GB_HOST_BYTES = 768 * MIB;
+/** Hard ONNX pool RAM ceiling on `<= 16 GB` host RAM machines (1,024 MiB). */
+export const ONNX_POOL_RAM_BUDGET_16GB_HOST_BYTES = 1024 * MIB;
+/** Hard ONNX pool RAM ceiling on `<= 32 GB` host RAM machines (2,048 MiB). */
+export const ONNX_POOL_RAM_BUDGET_32GB_HOST_BYTES = 2048 * MIB;
+/** Hard ONNX pool RAM ceiling on `> 32 GB` host RAM machines (4,096 MiB). */
+export const ONNX_POOL_RAM_BUDGET_LARGE_HOST_BYTES = 4096 * MIB;
+
+/**
+ * Computes the hard total CPU RAM ceiling for `ResourceGovernor.onnxPool` scaled cleanly by host RAM:
+ * - `<= 8 GiB` host RAM  -> `768 MiB`
+ * - `<= 16 GiB` host RAM -> `1,024 MiB`
+ * - `<= 32 GiB` host RAM -> `2,048 MiB`
+ * - `> 32 GiB` host RAM  -> `4,096 MiB`
+ */
+export function computeOnnxPoolRamBudgetBytes(
+  systemRamBytes: number = totalmem(),
+  overrideBytes?: number,
+): number {
+  if (typeof overrideBytes === "number" && Number.isFinite(overrideBytes) && overrideBytes > 0) {
+    return Math.max(128 * MIB, Math.round(overrideBytes));
+  }
+  const safeRam =
+    Number.isFinite(systemRamBytes) && systemRamBytes > 0 ? systemRamBytes : 16 * GIB;
+  if (safeRam <= 8 * GIB) return ONNX_POOL_RAM_BUDGET_8GB_HOST_BYTES;
+  if (safeRam <= 16 * GIB) return ONNX_POOL_RAM_BUDGET_16GB_HOST_BYTES;
+  if (safeRam <= 32 * GIB) return ONNX_POOL_RAM_BUDGET_32GB_HOST_BYTES;
+  return ONNX_POOL_RAM_BUDGET_LARGE_HOST_BYTES;
+}
 
 /** Default periodic sweep interval when the idle eviction scheduler is running. */
 export const DEFAULT_IDLE_SWEEP_INTERVAL_MS = 30_000;
@@ -279,8 +310,19 @@ export function computeCpuRamCapBytes(systemRamBytes: number, overrideMb = 0): n
 
 // --- Shared ONNX Runtime Pool & Idle Eviction Scheduler ------------------
 
+/** Logical owner subsystem categories tracked in `ResourceGovernor.onnxPool`. */
+export type OnnxPoolOwnerKind =
+  | "embedder"
+  | "sight"
+  | "ocr"
+  | "transcriber"
+  | "liveSubtitles"
+  | "voice"
+  | "listener"
+  | "other";
+
 export interface OnnxPoolSessionEntry {
-  /** Stable slot identifier (e.g. `"embedder"`, `"vad"`, `"stt:moonshine"`, `"tts:kokoro"`). */
+  /** Stable slot identifier (e.g. `"embedder"`, `"sight:florence2"`, `"ocr:ppocrv4"`, `"transcriber:whisper"`, `"liveSubtitles:vad"`, `"voice:kokoro"`, `"listener:moonshine"`). */
   id: string;
   /** Human-readable label for diagnostics and Settings telemetry. */
   label: string;
@@ -290,17 +332,44 @@ export interface OnnxPoolSessionEntry {
   estimatedRamBytes: number;
   /** Estimated GPU VRAM footprint in bytes (0 for CPU-only sessions). */
   estimatedVramBytes?: number;
-  /** Custom idle eviction timeout in ms (defaults to pool default, 5 min). */
+  /** Custom idle eviction timeout in ms (defaults to pool default, 300_000 ms). */
   idleEvictMs?: number;
-  /** Lower priority sessions are evicted first under RAM/VRAM pressure (default 10). */
+  /** Lower priority sessions are evicted first when tie-breaking LRU pressure eviction (default 10). */
   priority?: number;
+  /** Optional owner subsystem tag for diagnostics and cross-module registration parity. */
+  owner?: OnnxPoolOwnerKind;
   /** Disposes the underlying ONNX Runtime session / transformers.js pipeline. */
   dispose: () => Promise<void> | void;
+}
+
+/**
+ * Canonical registration contract exported for every ONNX-backed subsystem (`embedder`, `sight`,
+ * `ocr`, `transcriber`, `liveSubtitles`, and voice modules `OnnxVoice` & `Listener`):
+ *
+ * 1. Call `await governor.onnxPool.prepareAllocation(reg)` BEFORE allocating a new ONNX session
+ *    so LRU / idle pressure eviction reclaims RAM first and peak RSS never spikes over cap.
+ * 2. Call `governor.onnxPool.register(reg)` once the session is instantiated (or use
+ *    `await governor.onnxPool.registerWithBudget(reg)` when registering an existing session).
+ * 3. Guard inference with `acquire(id)` / `release(id)` (or `withLease(id, fn)`).
+ * 4. Call `governor.onnxPool.unregister(id)` inside `rest()` / `dispose()`.
+ */
+export interface OnnxPoolRegistration extends OnnxPoolSessionEntry {
+  owner: OnnxPoolOwnerKind;
+}
+
+export interface OnnxPoolBudgetDecision {
+  granted: boolean;
+  evictedIds: string[];
+  freedBytes: number;
+  projectedRamBytes: number;
+  maxRamBytes: number;
+  reason: string;
 }
 
 export interface OnnxPoolSessionSnapshot {
   id: string;
   label: string;
+  owner?: OnnxPoolOwnerKind;
   executionProvider: OnnxExecutionProvider;
   estimatedRamBytes: number;
   estimatedVramBytes: number;
@@ -314,6 +383,7 @@ export interface OnnxPoolSessionSnapshot {
 interface InternalOnnxSession {
   id: string;
   label: string;
+  owner: OnnxPoolOwnerKind;
   executionProvider: OnnxExecutionProvider;
   estimatedRamBytes: number;
   estimatedVramBytes: number;
@@ -327,10 +397,16 @@ interface InternalOnnxSession {
 }
 
 export interface OnnxRuntimePoolOptions {
-  /** Default idle timeout before calling `dispose()` on an unused session (default 5 min). */
+  /** Default idle timeout before calling `dispose()` on an unused session (default 300_000 ms). */
   defaultIdleEvictMs?: number;
   /** Sweep interval when the background timer is started (default 30s). */
   sweepIntervalMs?: number;
+  /**
+   * Hard total CPU RAM budget in bytes (static number or live getter).
+   * Defaults to `computeOnnxPoolRamBudgetBytes(totalmem())`: `768 MiB` on `<= 8 GB` hosts,
+   * `1,024 MiB` on `<= 16 GB` hosts, `2,048 MiB` on `<= 32 GB`, `4,096 MiB` above.
+   */
+  maxRamBytes?: number | (() => number);
   /** Injectable clock for deterministic testing (default `Date.now`). */
   now?: () => number;
   /** Optional listener notified whenever a session is evicted or disposed. */
@@ -338,14 +414,16 @@ export interface OnnxRuntimePoolOptions {
 }
 
 /**
- * Shared ONNX runtime session pool tracker + idle eviction scheduler (5-min idle `dispose()`).
- * Prevents duplicate/leaked ONNX models (`LocalEmbedder`, Silero VAD, Moonshine/Whisper STT,
- * Kokoro TTS, Florence-2) from accumulating unbounded RSS on 16 GB consumer hosts.
+ * Shared ONNX runtime session pool tracker + hard RAM cap + LRU idle eviction scheduler
+ * (`idleEvictMs = 300_000`). Prevents `LocalEmbedder`, `Sight` (Florence-2), `FastOcr`,
+ * `ClipTranscriber`, `LiveSubtitles` (Silero VAD), `OnnxVoice`, and `Listener` from accumulating
+ * unbounded RSS on 8–16 GB consumer hosts.
  */
 export class OnnxRuntimePool {
   private readonly sessions = new Map<string, InternalOnnxSession>();
   private readonly defaultIdleEvictMs: number;
   private readonly sweepIntervalMs: number;
+  private maxRamBytesSource?: number | (() => number);
   private readonly now: () => number;
   private readonly onEvict?: OnnxRuntimePoolOptions["onEvict"];
   private sweepTimer: NodeJS.Timeout | null = null;
@@ -353,8 +431,96 @@ export class OnnxRuntimePool {
   constructor(options: OnnxRuntimePoolOptions = {}) {
     this.defaultIdleEvictMs = Math.max(0, options.defaultIdleEvictMs ?? DEFAULT_ONNX_IDLE_EVICT_MS);
     this.sweepIntervalMs = Math.max(100, options.sweepIntervalMs ?? DEFAULT_IDLE_SWEEP_INTERVAL_MS);
+    this.maxRamBytesSource = options.maxRamBytes;
     this.now = options.now ?? (() => Date.now());
     this.onEvict = options.onEvict;
+  }
+
+  /** Returns the active hard CPU RAM budget ceiling for all pooled ONNX sessions combined. */
+  getMaxRamBytes(): number {
+    const raw =
+      typeof this.maxRamBytesSource === "function"
+        ? this.maxRamBytesSource()
+        : this.maxRamBytesSource;
+    if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+      return Math.round(raw);
+    }
+    return computeOnnxPoolRamBudgetBytes(totalmem());
+  }
+
+  /** Updates the hard ONNX pool RAM cap dynamically (e.g. after hardware profile detection). */
+  setMaxRamBytes(limit: number | (() => number) | undefined): void {
+    this.maxRamBytesSource = limit;
+  }
+
+  /** Returns remaining CPU RAM headroom inside the hard ONNX pool ceiling. */
+  remainingRamBytes(): number {
+    return Math.max(0, this.getMaxRamBytes() - this.totalRamBytes());
+  }
+
+  /**
+   * Enforces the hard ONNX pool RAM budget BEFORE allocating a new session:
+   * 1. Evicts expired idle sessions (`now - lastUsedAt >= idleEvictMs`).
+   * 2. If `totalRamBytes() - existing + request.estimatedRamBytes > maxRamBytes`, evicts idle
+   *    (`activeUsers === 0`) sessions in strict LRU order (`lastUsedAt` ascending, tie-breaking by
+   *    lowest priority) until the new session fits cleanly inside the RAM cap.
+   */
+  async prepareAllocation(
+    request: Pick<OnnxPoolSessionEntry, "id" | "estimatedRamBytes"> & { label?: string },
+  ): Promise<OnnxPoolBudgetDecision> {
+    const maxRamBytes = this.getMaxRamBytes();
+    const evictedIds: string[] = [];
+    let freedBytes = 0;
+
+    // 1. Reclaim any sessions past their idle window first.
+    const idleReaped = await this.evictIdle(this.now());
+    evictedIds.push(...idleReaped);
+
+    const requestedBytes = Math.max(0, Math.round(request.estimatedRamBytes));
+    const existingBytes = this.sessions.get(request.id)?.estimatedRamBytes ?? 0;
+    const projectedBefore = Math.max(0, this.totalRamBytes() - existingBytes) + requestedBytes;
+    const overflow = projectedBefore - maxRamBytes;
+
+    // 2. Evict least-recently-used idle sessions until the new allocation fits inside the hard cap.
+    if (overflow > 0) {
+      const pressure = await this.evictForRamPressure(overflow, [request.id], "lru");
+      evictedIds.push(...pressure.evictedIds);
+      freedBytes += pressure.freedBytes;
+    }
+
+    const projectedAfter =
+      Math.max(0, this.totalRamBytes() - (this.sessions.get(request.id)?.estimatedRamBytes ?? 0)) +
+      requestedBytes;
+    const granted = projectedAfter <= maxRamBytes;
+    const label = request.label ?? request.id;
+
+    return {
+      granted,
+      evictedIds,
+      freedBytes,
+      projectedRamBytes: projectedAfter,
+      maxRamBytes,
+      reason: granted
+        ? `ONNX pool budget granted for "${label}" (${Math.round(projectedAfter / MIB)}/${Math.round(maxRamBytes / MIB)} MiB${evictedIds.length > 0 ? `, evicted: ${evictedIds.join(", ")}` : ""}).`
+        : `ONNX pool RAM cap (${Math.round(maxRamBytes / MIB)} MiB) exceeded for "${label}" (projected ${Math.round(projectedAfter / MIB)} MiB; remaining sessions are actively in flight).`,
+    };
+  }
+
+  /** Runs `prepareAllocation()` pressure eviction first, then registers the session entry. */
+  async registerWithBudget(entry: OnnxPoolRegistration): Promise<OnnxPoolBudgetDecision> {
+    const decision = await this.prepareAllocation(entry);
+    this.register(entry);
+    return decision;
+  }
+
+  /** Acquires an in-flight lease on `id` for the duration of `fn()`, always releasing in `finally`. */
+  async withLease<T>(id: string, fn: () => Promise<T>): Promise<T> {
+    const leased = this.acquire(id);
+    try {
+      return await fn();
+    } finally {
+      if (leased) this.release(id);
+    }
   }
 
   /** Registers (or refreshes) an active ONNX session in the shared pool. */
@@ -364,6 +530,7 @@ export class OnnxRuntimePool {
     this.sessions.set(entry.id, {
       id: entry.id,
       label: entry.label,
+      owner: entry.owner ?? existing?.owner ?? "other",
       executionProvider: entry.executionProvider,
       estimatedRamBytes: Math.max(0, Math.round(entry.estimatedRamBytes)),
       estimatedVramBytes: Math.max(0, Math.round(entry.estimatedVramBytes ?? 0)),
@@ -414,6 +581,7 @@ export class OnnxRuntimePool {
     return [...this.sessions.values()].map((s) => ({
       id: s.id,
       label: s.label,
+      owner: s.owner,
       executionProvider: s.executionProvider,
       estimatedRamBytes: s.estimatedRamBytes,
       estimatedVramBytes: s.estimatedVramBytes,
@@ -455,16 +623,18 @@ export class OnnxRuntimePool {
     }
   }
 
-  /** Disposes every idle session whose `now - lastUsedAt >= idleEvictMs` and `activeUsers === 0`. */
+  /** Disposes every idle session whose `now - lastUsedAt >= idleEvictMs` and `activeUsers === 0` (oldest LRU first). */
   async evictIdle(nowMs = this.now()): Promise<string[]> {
     const evicted: string[] = [];
-    const candidates = [...this.sessions.values()].filter(
-      (s) =>
-        !s.evicting &&
-        s.activeUsers === 0 &&
-        s.idleEvictMs > 0 &&
-        nowMs - s.lastUsedAt >= s.idleEvictMs,
-    );
+    const candidates = [...this.sessions.values()]
+      .filter(
+        (s) =>
+          !s.evicting &&
+          s.activeUsers === 0 &&
+          s.idleEvictMs > 0 &&
+          nowMs - s.lastUsedAt >= s.idleEvictMs,
+      )
+      .sort((a, b) => a.lastUsedAt - b.lastUsedAt || a.priority - b.priority);
     for (const entry of candidates) {
       if (await this.evictEntry(entry, "idle")) {
         evicted.push(entry.id);
@@ -473,17 +643,25 @@ export class OnnxRuntimePool {
     return evicted;
   }
 
-  /** Evicts lowest-priority / oldest idle sessions until `bytesToFree` of CPU RAM is reclaimed. */
+  /**
+   * Evicts idle (`activeUsers === 0`) sessions until `bytesToFree` of CPU RAM is reclaimed.
+   * Supports `"priority"` (lowest priority then oldest LRU, default) or `"lru"` (oldest LRU then lowest priority).
+   */
   async evictForRamPressure(
     bytesToFree: number,
     excludeIds: readonly string[] = [],
+    strategy: "priority" | "lru" = "priority",
   ): Promise<{ evictedIds: string[]; freedBytes: number }> {
     const exclude = new Set(excludeIds);
     const candidates = [...this.sessions.values()]
       .filter(
         (s) => !s.evicting && s.activeUsers === 0 && !exclude.has(s.id) && s.estimatedRamBytes > 0,
       )
-      .sort((a, b) => a.priority - b.priority || a.lastUsedAt - b.lastUsedAt);
+      .sort((a, b) =>
+        strategy === "lru"
+          ? a.lastUsedAt - b.lastUsedAt || a.priority - b.priority
+          : a.priority - b.priority || a.lastUsedAt - b.lastUsedAt,
+      );
 
     let freedBytes = 0;
     const evictedIds: string[] = [];
@@ -673,6 +851,10 @@ export interface ResourceGovernorSnapshot {
   stageYieldMode: StageYieldMode;
   slots: ResourceSlotSnapshot[];
   onnxSessions: OnnxPoolSessionSnapshot[];
+  /** Current total estimated CPU RAM of pooled ONNX sessions in bytes. */
+  onnxPoolRamBytes?: number;
+  /** Hard CPU RAM ceiling for pooled ONNX sessions in bytes (`768 MiB` <=8 GB, `1024 MiB` <=16 GB, scaled above). */
+  onnxPoolMaxRamBytes?: number;
 }
 
 export interface ResourceGovernorOptions {
@@ -697,8 +879,10 @@ export interface ResourceGovernorOptions {
   ) => Promise<StageYieldResult | undefined> | StageYieldResult | undefined;
   /** Callback invoked when temporary GPU pressure clears and the 3D stage may resume. */
   onStageRestore?: (info: { reason: string }) => Promise<void> | void;
-  /** Default idle eviction window for pooled ONNX sessions (default 5 minutes). */
+  /** Default idle eviction window for pooled ONNX sessions (default 5 minutes = 300_000 ms). */
   onnxIdleEvictMs?: number;
+  /** Optional explicit hard total RAM cap in bytes for `onnxPool` (defaults to host-RAM-scaled tier). */
+  onnxPoolMaxRamBytes?: number;
   /** Sweep interval for the idle eviction scheduler (default 30s). */
   idleSweepIntervalMs?: number;
   /** Start the `unref()`'d idle eviction scheduler automatically (default false). */
@@ -735,6 +919,7 @@ export class ResourceGovernor {
   private onStageRestoreCb?: ResourceGovernorOptions["onStageRestore"];
   private readonly now: () => number;
   private readonly slots = new Map<string, InternalSlot>();
+  private readonly onnxPoolMaxRamOverride?: number;
   private stageYieldMode: StageYieldMode = "none";
   private stageYieldSavedVramBytes = 0;
   private stageYieldedForSlotId: string | null = null;
@@ -752,9 +937,11 @@ export class ResourceGovernor {
     this.onStageRestoreCb = options.onStageRestore;
     this.now = options.now ?? (() => Date.now());
     this.sweepIntervalMs = Math.max(100, options.idleSweepIntervalMs ?? DEFAULT_IDLE_SWEEP_INTERVAL_MS);
+    this.onnxPoolMaxRamOverride = options.onnxPoolMaxRamBytes;
     this.onnxPool = new OnnxRuntimePool({
       defaultIdleEvictMs: options.onnxIdleEvictMs ?? DEFAULT_ONNX_IDLE_EVICT_MS,
       sweepIntervalMs: this.sweepIntervalMs,
+      maxRamBytes: () => this.getOnnxPoolRamBudgetBytes(),
       now: this.now,
     });
     if (options.autoStartIdleScheduler) {
@@ -812,6 +999,16 @@ export class ResourceGovernor {
     const hw = this.currentHardware();
     const sysRam = hw?.systemRamBytes && hw.systemRamBytes > 0 ? hw.systemRamBytes : totalmem();
     return computeCpuRamCapBytes(sysRam, this.currentCpuRamCapMb());
+  }
+
+  /**
+   * Returns the hard total CPU RAM cap for `onnxPool` (`768 MiB` on `<= 8 GB` hosts,
+   * `1,024 MiB` on `<= 16 GB` hosts, `2,048 MiB` on `<= 32 GB`, `4,096 MiB` above).
+   */
+  getOnnxPoolRamBudgetBytes(): number {
+    const hw = this.currentHardware();
+    const sysRam = hw?.systemRamBytes && hw.systemRamBytes > 0 ? hw.systemRamBytes : totalmem();
+    return computeOnnxPoolRamBudgetBytes(sysRam, this.onnxPoolMaxRamOverride);
   }
 
   /** Updates the optional R-2 per-invocation WebAssembly RAM budget override in bytes. */
@@ -1420,6 +1617,8 @@ export class ResourceGovernor {
         lastUsedAt: s.lastUsedAt,
       })),
       onnxSessions: this.onnxPool.list(),
+      onnxPoolRamBytes: this.onnxPool.totalRamBytes(),
+      onnxPoolMaxRamBytes: this.onnxPool.getMaxRamBytes(),
     };
   }
 

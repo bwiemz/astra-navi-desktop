@@ -4,10 +4,25 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { cpus, tmpdir } from "node:os";
 import { dirname, extname, join } from "node:path";
-import * as ort from "onnxruntime-node";
-import sharp from "sharp";
+import type * as OrtModule from "onnxruntime-node";
+import { loadSharp } from "./lazySharp.ts";
+import {
+  DEFAULT_ONNX_IDLE_EVICT_MS,
+  MIB,
+  type ResourceGovernor,
+} from "./resourceGovernor.ts";
 import { isPrivateLanHost } from "./workerMesh.ts";
 import { sameOriginRedirectsOnly } from "./sameOriginFetch.ts";
+
+let ortPromise: Promise<typeof OrtModule> | null = null;
+
+function loadOrt(): Promise<typeof OrtModule> {
+  ortPromise ??= import("onnxruntime-node").catch((error: unknown) => {
+    ortPromise = null;
+    throw error;
+  });
+  return ortPromise;
+}
 
 /**
  * Fast local OCR for desktop windows and menus.
@@ -46,7 +61,11 @@ export interface TextSpot {
 }
 
 const MAX_TEXT_CHARS = 5000;
-const REST_AFTER_MS = 5 * 60_000;
+const REST_AFTER_MS = DEFAULT_ONNX_IDLE_EVICT_MS;
+export const ONNX_POOL_OCR_ID = "ocr:ppocrv4";
+/** Conservative CPU RAM footprint estimate for PP-OCRv4 det + rec ONNX sessions. */
+export const ESTIMATED_OCR_RAM_BYTES = 180 * MIB;
+const ESTIMATED_OCR_CUDA_VRAM_BYTES = 160 * MIB;
 const DET_MAX_SIDE = 960;
 const REC_HEIGHT = 48;
 const REC_MAX_WIDTH = 640;
@@ -469,8 +488,9 @@ function runCommand(
 }
 
 interface LoadedOnnxOcr {
-  det: ort.InferenceSession;
-  rec: ort.InferenceSession;
+  ort: typeof OrtModule;
+  det: OrtModule.InferenceSession;
+  rec: OrtModule.InferenceSession;
   dict: string[];
   recHeight: number;
   engine: "onnx-cuda" | "onnx-cpu";
@@ -479,6 +499,10 @@ interface LoadedOnnxOcr {
 export interface FastOcrOptions {
   cacheDir: string;
   gpuBusy?(): boolean;
+  /** Optional `ResourceGovernor` whose shared `onnxPool` tracks & caps PP-OCRv4 session RAM. */
+  resourceGovernor?: ResourceGovernor;
+  /** Optional custom ONNX session loader (primarily for deterministic offline tests). */
+  onnxLoader?: (forceCpu: boolean) => Promise<LoadedOnnxOcr | null>;
 }
 
 export interface RecognizeOptions {
@@ -491,6 +515,8 @@ export interface RecognizeOptions {
 export class FastOcr {
   private readonly cacheDir: string;
   private readonly gpuBusy?: () => boolean;
+  private readonly resourceGovernor?: ResourceGovernor;
+  private readonly customOnnxLoader?: (forceCpu: boolean) => Promise<LoadedOnnxOcr | null>;
   private loaded: Promise<LoadedOnnxOcr | null> | null = null;
   private loadedEngine: OcrEngine | null = null;
   private restTimer: NodeJS.Timeout | null = null;
@@ -499,6 +525,8 @@ export class FastOcr {
   constructor(options: FastOcrOptions) {
     this.cacheDir = options.cacheDir;
     this.gpuBusy = options.gpuBusy;
+    this.resourceGovernor = options.resourceGovernor;
+    this.customOnnxLoader = options.onnxLoader;
   }
 
   /** Resolves `<cacheDir>/ocr` or sibling `<dirname(cacheDir)>/ocr` (e.g. `models/ocr` next to `models/speech`). */
@@ -517,7 +545,7 @@ export class FastOcr {
   }
 
   private async ensureOnnx(forceCpu = false): Promise<LoadedOnnxOcr | null> {
-    const ocrDir = this.resolveOcrDir();
+    const ocrDir = this.customOnnxLoader ? "__custom__" : this.resolveOcrDir();
     if (!ocrDir) return null;
     const wantCpuOnly = forceCpu || this.gpuBusy?.() === true;
     if (this.loaded && this.loadedEngine === "onnx-cuda" && wantCpuOnly) {
@@ -525,14 +553,38 @@ export class FastOcr {
     }
     if (!this.loaded) {
       const loading = (async (): Promise<LoadedOnnxOcr | null> => {
+        await this.resourceGovernor?.onnxPool.prepareAllocation({
+          id: ONNX_POOL_OCR_ID,
+          label: "FastOcr (PP-OCRv4)",
+          estimatedRamBytes: ESTIMATED_OCR_RAM_BYTES,
+        });
+        if (this.customOnnxLoader) {
+          const custom = await this.customOnnxLoader(wantCpuOnly);
+          if (custom) {
+            this.loadedEngine = custom.engine;
+            this.resourceGovernor?.onnxPool.register({
+              id: ONNX_POOL_OCR_ID,
+              label: `FastOcr (PP-OCRv4, ${custom.engine})`,
+              owner: "ocr",
+              executionProvider: custom.engine === "onnx-cuda" ? "cuda" : "cpu",
+              estimatedRamBytes: ESTIMATED_OCR_RAM_BYTES,
+              estimatedVramBytes: custom.engine === "onnx-cuda" ? ESTIMATED_OCR_CUDA_VRAM_BYTES : 0,
+              idleEvictMs: REST_AFTER_MS,
+              priority: 15,
+              dispose: () => this.rest(),
+            });
+          }
+          return custom;
+        }
+        const ort = await loadOrt();
         const backends = ort.listSupportedBackends();
         const cudaBundled = backends.some((b) => b.name === "cuda" && b.bundled);
         const useCuda = cudaBundled && !wantCpuOnly;
-        const providers: ort.InferenceSession.SessionOptions["executionProviders"] = useCuda
+        const providers: OrtModule.InferenceSession.SessionOptions["executionProviders"] = useCuda
           ? ["cuda", "cpu"]
           : ["cpu"];
         const threads = Math.min(8, Math.max(1, cpus().length));
-        const sessionOptions: ort.InferenceSession.SessionOptions = {
+        const sessionOptions: OrtModule.InferenceSession.SessionOptions = {
           executionProviders: providers,
           intraOpNumThreads: threads,
           graphOptimizationLevel: "all",
@@ -549,7 +601,18 @@ export class FastOcr {
         if (dict.at(-1) !== " ") dict.push(" ");
         const engine: "onnx-cuda" | "onnx-cpu" = useCuda ? "onnx-cuda" : "onnx-cpu";
         this.loadedEngine = engine;
-        return { det, rec, dict, recHeight: REC_HEIGHT, engine };
+        this.resourceGovernor?.onnxPool.register({
+          id: ONNX_POOL_OCR_ID,
+          label: `FastOcr (PP-OCRv4, ${engine})`,
+          owner: "ocr",
+          executionProvider: useCuda ? "cuda" : "cpu",
+          estimatedRamBytes: ESTIMATED_OCR_RAM_BYTES,
+          estimatedVramBytes: useCuda ? ESTIMATED_OCR_CUDA_VRAM_BYTES : 0,
+          idleEvictMs: REST_AFTER_MS,
+          priority: 15,
+          dispose: () => this.rest(),
+        });
+        return { ort, det, rec, dict, recHeight: REC_HEIGHT, engine };
       })();
       this.loaded = loading;
       loading.catch(() => {
@@ -565,6 +628,7 @@ export class FastOcr {
     this.busy += 1;
     if (this.restTimer) clearTimeout(this.restTimer);
     try {
+      const sharp = await loadSharp();
       const meta = await sharp(input).metadata();
       const origW = options.imageSize?.width ?? meta.width ?? 0;
       const origH = options.imageSize?.height ?? meta.height ?? 0;
@@ -578,13 +642,18 @@ export class FastOcr {
           return null;
         });
         if (onnx) {
-          const boxes = await this.runOnnx(onnx, input, origW, origH, options.signal);
-          return {
-            boxes,
-            text: boxesToText(boxes),
-            engine: onnx.engine,
-            ms: Date.now() - startMs,
-          };
+          const leased = this.resourceGovernor?.onnxPool.acquire(ONNX_POOL_OCR_ID) ?? false;
+          try {
+            const boxes = await this.runOnnx(onnx, input, origW, origH, options.signal);
+            return {
+              boxes,
+              text: boxesToText(boxes),
+              engine: onnx.engine,
+              ms: Date.now() - startMs,
+            };
+          } finally {
+            if (leased) this.resourceGovernor?.onnxPool.release(ONNX_POOL_OCR_ID);
+          }
         }
       }
 
@@ -614,6 +683,7 @@ export class FastOcr {
     const scale = Math.min(1, DET_MAX_SIDE / Math.max(origW, origH));
     const detW = Math.max(32, Math.round((origW * scale) / 32) * 32);
     const detH = Math.max(32, Math.round((origH * scale) / 32) * 32);
+    const sharp = await loadSharp();
     const { data: rgbDet } = await sharp(input)
       .resize(detW, detH, { fit: "fill" })
       .removeAlpha()
@@ -636,7 +706,7 @@ export class FastOcr {
     const detInputName = onnx.det.inputNames[0] ?? "x";
     const detOutputName = onnx.det.outputNames[0] ?? "sigmoid_0.tmp_0";
     const detOut = await onnx.det.run({
-      [detInputName]: new ort.Tensor("float32", detFloat, [1, 3, detH, detW]),
+      [detInputName]: new onnx.ort.Tensor("float32", detFloat, [1, 3, detH, detW]),
     });
     const probTensor = detOut[detOutputName];
     if (!probTensor || !(probTensor.data instanceof Float32Array)) return [];
@@ -675,7 +745,7 @@ export class FastOcr {
       }
 
       return onnx.rec.run({
-        [recInputName]: new ort.Tensor("float32", recFloat, [1, 3, height, recW]),
+        [recInputName]: new onnx.ort.Tensor("float32", recFloat, [1, 3, height, recW]),
       });
     };
 
@@ -763,6 +833,7 @@ export class FastOcr {
 
       const stripFile = join(tmpdir(), `aichan-strip-${randomBytes(6).toString("hex")}.png`);
       tempFiles.push(stripFile);
+      const sharp = await loadSharp();
       const stripBuf = await sharp(input)
         .extract({ left: 0, top: 0, width: origW, height: stripHeight })
         .resize(origW * 2, stripHeight * 2)
@@ -796,6 +867,7 @@ export class FastOcr {
     const pending = this.loaded;
     this.loaded = null;
     this.loadedEngine = null;
+    this.resourceGovernor?.onnxPool.unregister(ONNX_POOL_OCR_ID);
     await pending
       .then(async (onnx) => {
         if (!onnx) return;

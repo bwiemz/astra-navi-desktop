@@ -189,6 +189,8 @@ export interface ExpressiveGpuTtsConfig {
   mode: ExpressiveGpuTtsMode;
   /** Endpoint wire format / engine family. */
   engine: ExpressiveGpuTtsEngine;
+  /** Optional provider label (e.g. `"qwen3-tts"`, `"kokoro-gpu"`, `"openai-compatible"`). */
+  provider?: string;
   /** Loopback (`http://127.0.0.1:<port>`) or private-LAN HTTPS (`https://192.168.x.y:<port>`) base URL. */
   endpointUrl: string;
   /** Optional explicit HTTP path override (defaults to `/v1/tts/stream` or `/v1/audio/speech`). */
@@ -218,6 +220,8 @@ export interface ExpressiveGpuTtsConfig {
   allowBelow16GbOverride: boolean;
   /** Optional environment variable name holding a Bearer token (never surfaced in status views). */
   authTokenEnv?: string;
+  /** Optional sealed Bearer token stored in config (never surfaced in status views or bundles). */
+  authToken?: string;
 }
 
 export const DEFAULT_EXPRESSIVE_GPU_TTS_CONFIG: Readonly<ExpressiveGpuTtsConfig> = {

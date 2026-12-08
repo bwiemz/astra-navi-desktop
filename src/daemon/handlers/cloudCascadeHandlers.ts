@@ -281,9 +281,17 @@ export function createCloudCascadeHandlers(
               enableMtp: cur?.enableMtp === true,
               cpuMoeLayers: cur?.cpuMoeLayers ?? null,
               parallelSlots: cur?.parallelSlots ?? 1,
+              idleUnloadMs:
+                deps.config.value.idleUnloadMinutes > 0
+                  ? deps.config.value.idleUnloadMinutes * 60_000
+                  : 0,
             };
           },
           extraBinDirs: [join(deps.dataPath, "bin")],
+          idleUnloadMs:
+            deps.config.value.idleUnloadMinutes > 0
+              ? deps.config.value.idleUnloadMinutes * 60_000
+              : 0,
           ...(resourceGovernor ? { resourceGovernor } : {}),
           gpuBusy: () => (deps.getGameWatch()?.current()?.game ?? null) !== null,
           fetchImpl: deps.fetchImpl,

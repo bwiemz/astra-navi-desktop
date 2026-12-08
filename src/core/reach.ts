@@ -15,6 +15,7 @@ import type { PinnedMissionView } from "./missionPlan.ts";
 import { listPhones, pingPhone } from "./phone.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
 import type { OsContextEventBus } from "./osEventBus.ts";
+import type { ResourceGovernor } from "./resourceGovernor.ts";
 import type { VisualCaptureTarget } from "./riskRules.ts";
 import type { PriorityTier, SemanticResolver, TierTraceEntry } from "./semanticBridge.ts";
 import { ShipEars } from "./shipEars.ts";
@@ -124,12 +125,24 @@ export interface ReachDeps {
   onPtt?: StationDeps["onPtt"];
   /** Optional zero-LLM fast voice command hook forwarded into Station `/api/companion/ptt`. */
   onFastVoiceCommand?: StationDeps["onFastVoiceCommand"];
+  /** Optional streaming voice turn override forwarded into Station `/api/voice/stream`. */
+  onVoiceStreamTurn?: StationDeps["onVoiceStreamTurn"];
+  /** Optional Opus frame decoder forwarded into Station `/api/voice/stream`. */
+  decodeOpusFrames?: StationDeps["decodeOpusFrames"];
+  /** Optional voice reply synthesizer forwarded into Station `/api/voice/stream`. */
+  synthesizeVoiceReply?: StationDeps["synthesizeVoiceReply"];
   /** Optional local VRM model provider forwarded into Station `/api/avatar/vrm`. */
   vrmModel?: StationDeps["vrmModel"];
   /** Optional strict-priority semantic resolver forwarded to desktop and hands tools. */
   semanticResolver?: SemanticResolver;
   /** Optional shared `OsContextEventBus` for `V-6b` acoustic event OS-context fusion. */
   osEventBus?: OsContextEventBus;
+  /** Optional `ResourceGovernor` registering `ClipTranscriber` in `onnxPool`. */
+  resourceGovernor?: ResourceGovernor;
+  /** Optional GameWatch predicate forwarded into Station `/api/voice/stream`. */
+  isGameActive?: StationDeps["isGameActive"];
+  /** Optional revocation hook forwarded into Station `revokeDeviceEverywhere()` for peer gossip. */
+  onDeviceRevoked?: StationDeps["onDeviceRevoked"];
   /** Optional sidecar-backed `HybridVisualGrounder` forwarded into `HandsServices` (`O-4`). */
   visualGrounder?: HybridVisualGrounder;
   /** Optional telemetry callback recording which priority tier resolved a desktop/hands tool call. */
@@ -190,6 +203,7 @@ export class Reach {
     });
     this.transcriber = new ClipTranscriber(deps.modelsCacheDir, {
       ...(deps.mayDownloadHelper ? { mayDownload: deps.mayDownloadHelper } : {}),
+      ...(deps.resourceGovernor ? { resourceGovernor: deps.resourceGovernor } : {}),
     });
   }
 
@@ -491,7 +505,16 @@ export class Reach {
         : {}),
       ...(this.deps.onPtt ? { onPtt: this.deps.onPtt } : {}),
       ...(this.deps.onFastVoiceCommand ? { onFastVoiceCommand: this.deps.onFastVoiceCommand } : {}),
+      ...(this.deps.onVoiceStreamTurn ? { onVoiceStreamTurn: this.deps.onVoiceStreamTurn } : {}),
+      ...(this.deps.decodeOpusFrames ? { decodeOpusFrames: this.deps.decodeOpusFrames } : {}),
+      ...(this.deps.synthesizeVoiceReply
+        ? { synthesizeVoiceReply: this.deps.synthesizeVoiceReply }
+        : {}),
       ...(this.deps.vrmModel ? { vrmModel: this.deps.vrmModel } : {}),
+      handsOff: this.deps.config.value.handsOff,
+      isHandsOff: () => this.deps.config.value.handsOff,
+      ...(this.deps.isGameActive ? { isGameActive: this.deps.isGameActive } : {}),
+      ...(this.deps.onDeviceRevoked ? { onDeviceRevoked: this.deps.onDeviceRevoked } : {}),
     });
     try {
       await station.start();

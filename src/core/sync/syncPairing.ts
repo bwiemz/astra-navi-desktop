@@ -9,10 +9,22 @@ import {
   verify as cryptoVerify,
 } from "node:crypto";
 import { request as httpRequest, type IncomingMessage, type ServerResponse } from "node:http";
+import { request as httpsRequest } from "node:https";
+import type { Socket } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
+import type { TLSSocket } from "node:tls";
 import { z } from "zod";
 import type { ConfigStore } from "../config.ts";
-import type { PeerStateSyncEngine } from "../peerSync.ts";
+import {
+  isLoopbackSyncHost,
+  parseSyncEndpointTarget,
+  type PeerStateSyncEngine,
+} from "../peerSync.ts";
+import {
+  requestPinnedTailscaleHttps,
+  type PinnedTailscaleConnectOptions,
+  type TailscaleLookupAllFn,
+} from "../tailscaleMesh.ts";
 import { isPrivateLanHost } from "../workerMesh.ts";
 import { nodeIdMatchesKey, SYNC_NODE_ID_RE, type MemorySyncBridge } from "./memorySyncBridge.ts";
 
@@ -149,7 +161,14 @@ interface PendingJoinSession {
   request: PairRequest;
   responder: z.infer<typeof PairResponseSchema>;
   endpoint: string;
+  tlsCertSha256?: string;
+  tailscaleOptions?: SyncTailscaleTransportOptions;
   expiresAtMs: number;
+}
+
+export interface SyncTailscaleTransportOptions {
+  lookupAll?: TailscaleLookupAllFn;
+  createConnection?: (options: PinnedTailscaleConnectOptions) => TLSSocket;
 }
 
 type SendJson = (status: number, body: unknown) => void;
@@ -162,6 +181,8 @@ export interface SyncPairingDeps {
   listenerUrl: () => string | null;
   /** Optional callback fired whenever active code or pending incoming/outgoing pairing state changes. */
   onStateChange?: () => void;
+  /** Optional Tailscale resolver/dialer overrides for deterministic `*.ts.net` tests. */
+  tailscaleOptions?: SyncTailscaleTransportOptions;
   now?: () => number;
   ttlMs?: number;
 }
@@ -317,21 +338,14 @@ function identityProblem(
   return null;
 }
 
-/** `http(s)://host:port` for a private-LAN/loopback/Tailscale URL, else null. */
-export function normalizeSyncEndpoint(raw: string): string | null {
-  let url: URL;
-  try {
-    url = new URL(raw.trim());
-  } catch {
-    return null;
-  }
-  if (url.protocol !== "http:" && url.protocol !== "https:") return null;
-  if (url.username || url.password) return null;
-  const host = url.hostname.replace(/^\[|\]$/g, "");
-  if (!isPrivateLanHost(host)) return null;
-  const port = url.port ? Number(url.port) : url.protocol === "https:" ? 443 : 80;
-  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
-  return `${url.protocol}//${url.hostname}:${port}`;
+/**
+ * Normalizes a sync endpoint URL for a loopback, private-LAN, or Tailscale peer, else null.
+ * Plaintext `http://` is strictly restricted to loopback (`127.0.0.1`, `::1`, `localhost`).
+ * `https://` endpoints strictly require a 64-hex SHA-256 TLS certificate fingerprint pin.
+ */
+export function normalizeSyncEndpoint(raw: string, explicitTlsPin?: string): string | null {
+  const parsed = parseSyncEndpointTarget(raw, explicitTlsPin);
+  return parsed.ok ? parsed.normalizedEndpoint : null;
 }
 
 function requestParts(body: Omit<PairRequest, "mac" | "sig" | "v">): string[] {
@@ -393,53 +407,238 @@ function responseParts(
   ];
 }
 
+/**
+ * Posts a pairing JSON message to a peer `/sync` listener with fail-closed transport security:
+ * - `https://` strictly uses `node:https` (never downgraded to `node:http`) with pre-transmit
+ *   64-hex DER SHA-256 certificate pinning (`timingSafeEqual`) inside `secureConnect` before
+ *   flushing any HTTP headers or body bytes (0 application bytes transmitted to a MITM).
+ * - Plaintext `http://` is strictly limited to loopback (`127.0.0.1` / `::1` / `localhost`).
+ */
+export function postSyncJson(
+  endpoint: string,
+  path: string,
+  body: unknown,
+  timeoutMs: number,
+  tlsCertSha256?: string,
+  tailscaleOptions?: SyncTailscaleTransportOptions,
+): Promise<{ status: number; json: unknown }> {
+  const target = parseSyncEndpointTarget(endpoint, tlsCertSha256);
+  if (!target.ok) {
+    return Promise.reject(new Error(target.reason));
+  }
+  const url = new URL(path, target.normalizedEndpoint);
+  const payload = JSON.stringify(body);
+  if (target.isTailscaleMagicDns) {
+    const pin = target.tlsCertSha256;
+    if (target.protocol !== "https:" || !pin) {
+      return Promise.reject(
+        new Error(
+          `Refused Tailscale MagicDNS pairing target "${target.host}": strictly requires pinned https://.`,
+        ),
+      );
+    }
+    return requestPinnedTailscaleHttps({
+      endpointUrl: `https://${target.host}:${target.port}${url.pathname}`,
+      expectedCertSha256: pin,
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(payload),
+      },
+      body: payload,
+      timeoutMs,
+      maxResponseBytes: MAX_BODY_BYTES,
+      ...(tailscaleOptions?.lookupAll ? { lookupAll: tailscaleOptions.lookupAll } : {}),
+      ...(tailscaleOptions?.createConnection
+        ? { createConnection: tailscaleOptions.createConnection }
+        : {}),
+    }).then((resp) => {
+      let json: unknown = null;
+      try {
+        json = JSON.parse(resp.text);
+      } catch {
+        // Not JSON: leave json null so the caller reports the HTTP status instead.
+      }
+      return { status: resp.statusCode, json };
+    });
+  }
+  const expectedPin = target.tlsCertSha256 ? Buffer.from(target.tlsCertSha256, "hex") : null;
+
+  return new Promise((resolvePost, rejectPost) => {
+    let settled = false;
+    const fail = (err: Error): void => {
+      if (settled) return;
+      settled = true;
+      rejectPost(err);
+    };
+    const succeed = (result: { status: number; json: unknown }): void => {
+      if (settled) return;
+      settled = true;
+      resolvePost(result);
+    };
+
+    const headers = {
+      "Content-Type": "application/json",
+      "Content-Length": Buffer.byteLength(payload),
+    };
+
+    const handleResponse = (res: IncomingMessage): void => {
+      const chunks: Buffer[] = [];
+      let total = 0;
+      res.on("data", (chunk: Buffer) => {
+        total += chunk.length;
+        if (total > MAX_BODY_BYTES) {
+          const err = new Error("Pairing answer was too large.");
+          req.destroy(err);
+          fail(err);
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.on("error", (err) => fail(err));
+      res.on("end", () => {
+        let json: unknown = null;
+        try {
+          json = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        } catch {
+          // Not JSON: leave json null so the caller reports the HTTP status instead.
+        }
+        succeed({ status: res.statusCode ?? 0, json });
+      });
+    };
+
+    const req =
+      target.protocol === "https:"
+        ? httpsRequest(
+            {
+              hostname: target.host,
+              port: target.port,
+              path: url.pathname,
+              method: "POST",
+              rejectUnauthorized: false,
+              agent: false,
+              timeout: timeoutMs,
+              headers,
+            },
+            handleResponse,
+          )
+        : httpRequest(
+            {
+              hostname: target.host,
+              port: target.port,
+              path: url.pathname,
+              method: "POST",
+              agent: false,
+              timeout: timeoutMs,
+              headers,
+            },
+            handleResponse,
+          );
+
+    const attachSocket = (socket: Socket): void => {
+      socket.once("lookup", (lookupErr: NodeJS.ErrnoException | null, address: string) => {
+        if (lookupErr) return;
+        const allowed =
+          target.protocol === "http:"
+            ? Boolean(address) && isLoopbackSyncHost(address)
+            : Boolean(address) && isPrivateLanHost(address);
+        if (!allowed) {
+          const err = new Error(
+            target.protocol === "http:"
+              ? `Refused plaintext http:// pairing target "${target.host}" resolved to non-loopback address "${address || "unknown"}".`
+              : `Refused HTTPS pairing target "${target.host}" resolved to non-LAN address "${address || "unknown"}".`,
+          );
+          req.destroy(err);
+          fail(err);
+        }
+      });
+
+      if (target.protocol === "https:") {
+        socket.once("secureConnect", () => {
+          const tlsSocket = socket as TLSSocket;
+          const remoteAddress = tlsSocket.remoteAddress;
+          if (!remoteAddress || !isPrivateLanHost(remoteAddress)) {
+            const err = new Error(
+              `Refused HTTPS pairing target "${target.host}" connected to non-LAN address "${remoteAddress ?? "unknown"}".`,
+            );
+            req.destroy(err);
+            fail(err);
+            return;
+          }
+          const cert = tlsSocket.getPeerCertificate(false);
+          const raw = cert?.raw;
+          if (!raw || !Buffer.isBuffer(raw) || raw.byteLength === 0) {
+            const err = new Error(
+              `Pairing peer "${target.host}:${target.port}" presented no TLS certificate.`,
+            );
+            req.destroy(err);
+            fail(err);
+            return;
+          }
+          const actualPin = createHash("sha256").update(raw).digest();
+          if (
+            !expectedPin ||
+            actualPin.length !== expectedPin.length ||
+            !timingSafeEqual(actualPin, expectedPin)
+          ) {
+            const err = new Error(
+              `TLS fingerprint mismatch for pairing peer "${target.host}:${target.port}".`,
+            );
+            req.destroy(err);
+            fail(err);
+            return;
+          }
+          // Hold HTTP request headers + body strictly until BOTH private remoteAddress AND DER
+          // SHA-256 TLS pin verification succeed (0 application bytes transmitted to MITM).
+          req.write(payload);
+          req.end();
+        });
+      } else {
+        const writeAfterLoopbackCheck = (): void => {
+          const remoteAddress = socket.remoteAddress;
+          if (!remoteAddress || !isLoopbackSyncHost(remoteAddress)) {
+            const err = new Error(
+              `Refused plaintext http:// pairing target "${target.host}" connected to non-loopback address "${remoteAddress ?? "unknown"}".`,
+            );
+            req.destroy(err);
+            fail(err);
+            return;
+          }
+          req.write(payload);
+          req.end();
+        };
+        if (!socket.connecting) {
+          writeAfterLoopbackCheck();
+        } else {
+          socket.once("connect", writeAfterLoopbackCheck);
+        }
+      }
+    };
+
+    if (req.socket) {
+      attachSocket(req.socket);
+    } else {
+      req.once("socket", attachSocket);
+    }
+
+    req.on("timeout", () => {
+      const err = new Error(`Pairing request to ${url.host} timed out.`);
+      req.destroy(err);
+      fail(err);
+    });
+    req.on("error", (err) => fail(err));
+  });
+}
+
 function postJson(
   endpoint: string,
   path: string,
   body: unknown,
   timeoutMs: number,
+  tlsCertSha256?: string,
+  tailscaleOptions?: SyncTailscaleTransportOptions,
 ): Promise<{ status: number; json: unknown }> {
-  const url = new URL(path, endpoint);
-  const payload = JSON.stringify(body);
-  return new Promise((resolvePost, rejectPost) => {
-    const req = httpRequest(
-      {
-        hostname: url.hostname,
-        port: url.port,
-        path: url.pathname,
-        method: "POST",
-        timeout: timeoutMs,
-        headers: {
-          "Content-Type": "application/json",
-          "Content-Length": Buffer.byteLength(payload),
-        },
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        let total = 0;
-        res.on("data", (chunk: Buffer) => {
-          total += chunk.length;
-          if (total > MAX_BODY_BYTES) {
-            req.destroy(new Error("Pairing answer was too large."));
-            return;
-          }
-          chunks.push(chunk);
-        });
-        res.on("end", () => {
-          let json: unknown = null;
-          try {
-            json = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-          } catch {
-            // Not JSON: leave json null so the caller reports the HTTP status instead.
-          }
-          resolvePost({ status: res.statusCode ?? 0, json });
-        });
-      },
-    );
-    req.on("timeout", () => req.destroy(new Error(`Pairing request to ${url.host} timed out.`)));
-    req.on("error", rejectPost);
-    req.end(payload);
-  });
+  return postSyncJson(endpoint, path, body, timeoutMs, tlsCertSha256, tailscaleOptions);
 }
 
 /**
@@ -912,7 +1111,10 @@ export class SyncPairing {
             publicKeyPem: pending.joiner.ed25519PublicKeyPem,
             pairedAt,
           });
-          engine.trustPeer(pending.joiner.nodeId, pending.joiner.ed25519PublicKeyPem);
+          engine.trustPeer(pending.joiner.nodeId, pending.joiner.ed25519PublicKeyPem, {
+            allowReTrustRevoked: true,
+          });
+          bridge.clearPeerRevocation(pending.joiner.nodeId);
         } catch (error) {
           const undone = await this.undoHalfPairing(bridge, pending.joiner.nodeId, newPin, wasListed);
           this.notifyState();
@@ -1103,13 +1305,19 @@ export class SyncPairing {
     code: string;
     label?: string;
     timeoutMs?: number;
+    tlsCertSha256?: string;
+    tailscaleOptions?: SyncTailscaleTransportOptions;
   }): Promise<PendingOutgoingPairing> {
-    const endpoint = normalizeSyncEndpoint(input.endpoint);
-    if (!endpoint) {
+    const parsedTarget = parseSyncEndpointTarget(input.endpoint, input.tlsCertSha256);
+    if (!parsedTarget.ok) {
+      if (parsedTarget.code === "missing-or-invalid-tls-pin" || parsedTarget.code === "tls-pin-on-http") {
+        throw new Error(parsedTarget.reason);
+      }
       throw new Error(
-        "Pairing address must be an http(s) URL on loopback, a private LAN, or Tailscale.",
+        "Pairing address must be a pinned https:// URL on loopback, a private LAN, or Tailscale (or http:// on loopback only).",
       );
     }
+    const endpoint = parsedTarget.normalizedEndpoint;
     if (!normalizePairingCode(input.code)) {
       throw new Error(`A pairing code is ${CODE_LENGTH} letters and digits (dashes optional).`);
     }
@@ -1126,7 +1334,15 @@ export class SyncPairing {
       sign: (payload) => bridge.signAsThisDevice(payload),
     });
     const timeoutMs = input.timeoutMs ?? 10_000;
-    const answer = await postJson(endpoint, "/sync/pair", body, timeoutMs);
+    const tailscaleOptions = input.tailscaleOptions ?? this.deps.tailscaleOptions;
+    const answer = await postJson(
+      endpoint,
+      "/sync/pair",
+      body,
+      timeoutMs,
+      parsedTarget.tlsCertSha256,
+      tailscaleOptions,
+    );
     if (answer.status !== 200) {
       throw new Error(`Pairing refused: ${reasonOf(answer)}`);
     }
@@ -1157,6 +1373,8 @@ export class SyncPairing {
       request: body,
       responder,
       endpoint,
+      ...(parsedTarget.tlsCertSha256 ? { tlsCertSha256: parsedTarget.tlsCertSha256 } : {}),
+      ...(tailscaleOptions ? { tailscaleOptions } : {}),
       expiresAtMs,
     };
     this.notifyState();
@@ -1181,7 +1399,7 @@ export class SyncPairing {
     this.notifyState();
 
     const { engine, bridge } = this.deps.ensureSync();
-    const { codeKey, request: body, responder, endpoint } = pending;
+    const { codeKey, request: body, responder, endpoint, tlsCertSha256, tailscaleOptions } = pending;
     const conflict = this.conflictWithPaired(bridge, responder);
     if (conflict) throw new Error(conflict);
 
@@ -1222,7 +1440,14 @@ export class SyncPairing {
       let confirmed: { status: number; json: unknown } | null = null;
       while (true) {
         try {
-          confirmed = await postJson(endpoint, "/sync/pair/confirm", confirmation, timeoutMs);
+          confirmed = await postJson(
+            endpoint,
+            "/sync/pair/confirm",
+            confirmation,
+            timeoutMs,
+            tlsCertSha256,
+            tailscaleOptions ?? this.deps.tailscaleOptions,
+          );
         } catch (error) {
           confirmUnanswered = error;
           confirmed = null;
@@ -1251,7 +1476,10 @@ export class SyncPairing {
       if (undone) throw new Error(`${messageOf(error)}${undone}`, { cause: error });
       throw error;
     }
-    engine.trustPeer(responder.nodeId, responder.ed25519PublicKeyPem);
+    engine.trustPeer(responder.nodeId, responder.ed25519PublicKeyPem, {
+      allowReTrustRevoked: true,
+    });
+    bridge.clearPeerRevocation(responder.nodeId);
     this.notifyState();
     if (confirmUnanswered !== null) {
       throw new Error(
@@ -1287,6 +1515,8 @@ export class SyncPairing {
     label?: string;
     timeoutMs?: number;
     confirmWaitMs?: number;
+    tlsCertSha256?: string;
+    tailscaleOptions?: SyncTailscaleTransportOptions;
   }): Promise<PairedDeviceInfo> {
     const pending = await this.startJoin(input);
     return this.confirmJoin(pending.ticket, {

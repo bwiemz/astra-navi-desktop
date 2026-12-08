@@ -37,6 +37,7 @@ export const SEALED_CONFIG_PATHS: Readonly<Record<string, SecretKind>> = {
   "routing.cascadeTarget.apiKey": "optional",
   "routing.gameModeLanFailover.apiKey": "string",
   "routing.gameModeLanFailover.clientKeyPem": "optional",
+  "voice.expressiveGpuTts.authToken": "string",
 };
 
 /**

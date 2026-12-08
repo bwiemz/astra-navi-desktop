@@ -40,6 +40,7 @@ import {
 import type { ResourceGovernor } from "./resourceGovernor.ts";
 import { isInside, isPrivatePath, isSensitivePath, type PluginActionTraits } from "./riskRules.ts";
 import { withoutSecrets } from "./secrets.ts";
+import type { TransientDirs } from "./transientDirs.ts";
 import {
   DEFAULT_WASM_FUEL,
   DEFAULT_WASM_MEMORY_MB,
@@ -48,6 +49,7 @@ import {
   MAX_WASM_MEMORY_MB,
   MAX_WASM_PLUGIN_BYTES,
   MIN_WASM_FUEL,
+  type WasmActiveProcessRegistry,
 } from "./wasmPluginHost.ts";
 import type { WasmPluginTrustTier } from "../shared/wasmCommunityIpc.ts";
 import type { WasmtimeProbeStatus, WasmWasiTarget } from "../shared/wasmPluginSandbox.ts";
@@ -94,8 +96,24 @@ export interface PluginSandboxOptions {
   exclusionPolicy?: ExclusionPolicy | (() => ExclusionPolicy | undefined);
   /** Optional explicit Wasmtime binary path override (checked absolute local path). */
   wasmtimeBin?: string;
-  /** Testable Wasmtime 46+ / WASI 0.3 probe override. */
+  /** Optional bundled app resources directory containing packaged `wasmtime`. */
+  bundledAppDir?: string;
+  /** Optional pinned 64-hex SHA-256 digest enforced on Wasmtime binary before `spawn()`. */
+  expectedWasmtimeSha256?: string;
+  /** Optional checksum manifest mapping `"<version>:<platform>-<arch>"` / `"<platform>-<arch>"` / `"<platform>"` to pinned digests. */
+  wasmtimeChecksumManifest?: Readonly<Record<string, string>>;
+  /** Testable Wasmtime probe override. */
   probeWasmtime?: () => Promise<WasmtimeProbeStatus>;
+  /** Optional `TransientDirs` providing `.scratch` for ephemeral WASM staging (never under `dataDir`). */
+  transientDirs?: Pick<TransientDirs, "scratch"> | null | (() => Pick<TransientDirs, "scratch"> | null | undefined);
+  /** Optional explicit transient scratch root path (must lie outside `dataDir`). */
+  transientScratchDir?: string | (() => string | undefined);
+  /** Optional active WASM process registry for live revocation kill (`<100ms`). */
+  wasmActiveProcessRegistry?: WasmActiveProcessRegistry;
+  /** Optional per-run VFS cumulative write byte cap (defaults to 8 MiB). */
+  vfsMaxWriteBytesPerRun?: number;
+  /** Optional single-file VFS write byte cap (defaults to 4 MiB). */
+  vfsMaxWriteFileBytes?: number;
   /** Default deterministic Wasmtime instruction fuel budget for WebAssembly plugins. */
   wasmFuel?: number;
   /** Default linear memory ceiling (MiB) for WebAssembly plugins. */
@@ -175,6 +193,10 @@ export interface PluginSandboxExecuteRequest {
   allowLocalEmbed?: boolean;
   /** Optional host override that can disable `host_kv_*` even when declared in manifest. */
   allowKv?: boolean;
+  /** Optional per-run VFS cumulative write byte cap (defaults to 8 MiB). */
+  vfsMaxWriteBytesPerRun?: number;
+  /** Optional single-file VFS write byte cap (defaults to 4 MiB). */
+  vfsMaxWriteFileBytes?: number;
 }
 
 export type PluginSettingValue = string | number | boolean | readonly string[];
@@ -190,6 +212,7 @@ export interface PluginSandboxResult {
   publisherFingerprintSha256?: string;
   wasiTarget?: WasmWasiTarget;
   effectiveMemoryBytes?: number;
+  peakInFlightHostcalls?: number;
   result?: unknown;
   output?: unknown;
   stdout?: string;
@@ -337,26 +360,108 @@ export interface PluginNetDestinationView {
   refused?: string;
 }
 
-/** The listener ports Astra itself serves; a plugin must not be handed these on loopback. */
-export function astraListenerPorts(cfg: {
-  listeners: {
-    localApi: { port: number };
-    mcpServer: { port: number };
-    a2a: { port: number };
-    wyoming: { port: number };
-    sync: { port: number };
+export interface AstraDynamicLoopbackPortsInput {
+  /** Additional ephemeral or dynamic loopback ports (e.g. `ManagedLlamaServerBackend`, `ValveGsiServer`). */
+  dynamicPorts?: readonly (number | null | undefined)[];
+  /** Active `ManagedLlamaServerBackend` loopback port, when running. */
+  llamaServerPort?: number | null;
+  /** Active `ValveGsiServer` loopback port, when running. */
+  valveGsiPort?: number | null;
+}
+
+const registeredDynamicLoopbackPorts = new Map<string, number>();
+
+/**
+ * Registers a dynamic loopback listener port (e.g. `ManagedLlamaServerBackend`, `ValveGsiServer`)
+ * so `astraListenerPorts()` automatically protects it from plugin manifests and broker SSRF.
+ * Returns an unregister disposer for deterministic cleanup on server stop.
+ */
+export function registerDynamicLoopbackPort(owner: string, port: number): () => void {
+  const key = owner.trim();
+  if (key && Number.isInteger(port) && port > 0 && port <= 65535) {
+    registeredDynamicLoopbackPorts.set(key, port);
+  }
+  return () => {
+    if (key && registeredDynamicLoopbackPorts.get(key) === port) {
+      registeredDynamicLoopbackPorts.delete(key);
+    }
   };
-  devices: { stationPort: number };
-}): number[] {
+}
+
+/** Removes a previously registered dynamic loopback listener port by owner key. */
+export function unregisterDynamicLoopbackPort(owner: string): void {
+  const key = owner.trim();
+  if (key) registeredDynamicLoopbackPorts.delete(key);
+}
+
+/** Returns all currently registered dynamic loopback listener ports. */
+export function listDynamicLoopbackPorts(): number[] {
+  return [...new Set(registeredDynamicLoopbackPorts.values())].filter(
+    (port) => Number.isInteger(port) && port > 0 && port <= 65535,
+  );
+}
+
+/**
+ * The listener ports Astra itself serves (including optional dynamic loopback services such as
+ * `ManagedLlamaServerBackend` and `ValveGsiServer`); a plugin must not be handed these on loopback.
+ */
+export function astraListenerPorts(
+  cfg: {
+    listeners: {
+      localApi: { port: number };
+      mcpServer: { port: number };
+      a2a: { port: number };
+      wyoming: { port: number };
+      sync: { port: number };
+    };
+    devices: { stationPort: number };
+    tacticalOfficer?: {
+      valveGsi?: { enabled?: boolean; port?: number };
+    };
+  },
+  extra?: readonly (number | null | undefined)[] | AstraDynamicLoopbackPortsInput,
+): number[] {
   const { listeners, devices } = cfg;
-  return [
+  const candidates: Array<number | null | undefined> = [
     listeners.localApi.port,
     listeners.mcpServer.port,
     listeners.a2a.port,
     listeners.wyoming.port,
     listeners.sync.port,
     devices.stationPort,
-  ].filter((port) => Number.isInteger(port) && port > 0);
+  ];
+  if (
+    cfg.tacticalOfficer?.valveGsi?.enabled === true &&
+    typeof cfg.tacticalOfficer.valveGsi.port === "number"
+  ) {
+    candidates.push(cfg.tacticalOfficer.valveGsi.port);
+  }
+  if (Array.isArray(extra)) {
+    candidates.push(...extra);
+  } else if (extra && typeof extra === "object") {
+    const dynamic = extra as AstraDynamicLoopbackPortsInput;
+    if (dynamic.llamaServerPort !== undefined) candidates.push(dynamic.llamaServerPort);
+    if (dynamic.valveGsiPort !== undefined) candidates.push(dynamic.valveGsiPort);
+    if (dynamic.dynamicPorts) candidates.push(...dynamic.dynamicPorts);
+  }
+  for (const dynamicPort of registeredDynamicLoopbackPorts.values()) {
+    candidates.push(dynamicPort);
+  }
+  const seen = new Set<number>();
+  const out: number[] = [];
+  for (const port of candidates) {
+    if (
+      typeof port === "number" &&
+      Number.isInteger(port) &&
+      port > 0 &&
+      port <= 65535 &&
+      !seen.has(port)
+    ) {
+      seen.add(port);
+      out.push(port);
+    }
+  }
+  return out;
 }
 
 function isLoopbackHost(host: string): boolean {
@@ -863,7 +968,18 @@ export class PluginSandbox {
   private readonly reservedLoopbackPorts?: () => readonly number[];
   private readonly exclusionPolicy?: ExclusionPolicy | (() => ExclusionPolicy | undefined);
   private readonly wasmtimeBin?: string;
+  private readonly bundledAppDir?: string;
+  private readonly expectedWasmtimeSha256?: string;
+  private readonly wasmtimeChecksumManifest?: Readonly<Record<string, string>>;
   private readonly probeWasmtime?: () => Promise<WasmtimeProbeStatus>;
+  private readonly transientDirs?:
+    | Pick<TransientDirs, "scratch">
+    | null
+    | (() => Pick<TransientDirs, "scratch"> | null | undefined);
+  private readonly transientScratchDir?: string | (() => string | undefined);
+  private readonly wasmActiveProcessRegistry?: WasmActiveProcessRegistry;
+  private readonly vfsMaxWriteBytesPerRun?: number;
+  private readonly vfsMaxWriteFileBytes?: number;
   private readonly wasmFuel: number;
   private readonly wasmMemoryMb: number;
   private readonly wasmMaxMemoryBytes?: number | (() => number | undefined);
@@ -945,7 +1061,15 @@ export class PluginSandbox {
     this.reservedLoopbackPorts = options.reservedLoopbackPorts;
     this.exclusionPolicy = options.exclusionPolicy;
     this.wasmtimeBin = options.wasmtimeBin;
+    this.bundledAppDir = options.bundledAppDir;
+    this.expectedWasmtimeSha256 = options.expectedWasmtimeSha256;
+    this.wasmtimeChecksumManifest = options.wasmtimeChecksumManifest;
     this.probeWasmtime = options.probeWasmtime;
+    this.transientDirs = options.transientDirs;
+    this.transientScratchDir = options.transientScratchDir;
+    this.wasmActiveProcessRegistry = options.wasmActiveProcessRegistry;
+    this.vfsMaxWriteBytesPerRun = options.vfsMaxWriteBytesPerRun;
+    this.vfsMaxWriteFileBytes = options.vfsMaxWriteFileBytes;
     this.wasmFuel = Math.max(
       MIN_WASM_FUEL,
       Math.min(MAX_WASM_FUEL, Math.trunc(options.wasmFuel ?? DEFAULT_WASM_FUEL)),
@@ -1160,10 +1284,13 @@ export class PluginSandbox {
     const allowMcp = perms.has("connect_mcp");
 
     // Defense-in-depth runtime hard-lock for "dev-unsigned" quarantine:
-    // never allow network, hosts, MCP bridges, HTTP, WS, or secrets/settings.
-    if (trustTier === "dev-unsigned" && (allowWeb || allowMcp || verifiedManifest.mcpServer !== undefined)) {
+    // never allow write_workspace, network, hosts, MCP bridges, HTTP, WS, or secrets/settings.
+    if (
+      trustTier === "dev-unsigned" &&
+      (allowWriteWs || allowWeb || allowMcp || verifiedManifest.mcpServer !== undefined)
+    ) {
       return this.blockedResult(
-        `Dev-unsigned WASM plugin "${verifiedManifest.id}" cannot access network, hosts, HTTP, WebSocket, or MCP bridges.`,
+        `Dev-unsigned WASM plugin "${verifiedManifest.id}" cannot access write_workspace, network, hosts, HTTP, WebSocket, or MCP bridges.`,
       );
     }
 
@@ -1251,6 +1378,16 @@ export class PluginSandbox {
             ? this.wasmMaxMemoryBytes()
             : this.wasmMaxMemoryBytes;
         const wasmMaxMemoryBytes = request.wasmMaxMemoryBytes ?? defaultWasmMaxBytes;
+        const liveTransientDirs =
+          typeof this.transientDirs === "function"
+            ? this.transientDirs()
+            : this.transientDirs;
+        const liveTransientScratchDir =
+          typeof this.transientScratchDir === "function"
+            ? this.transientScratchDir()
+            : this.transientScratchDir;
+        const vfsMaxWriteBytesPerRun = request.vfsMaxWriteBytesPerRun ?? this.vfsMaxWriteBytesPerRun;
+        const vfsMaxWriteFileBytes = request.vfsMaxWriteFileBytes ?? this.vfsMaxWriteFileBytes;
         const outcome = await executeWasmPlugin({
           manifest: verifiedManifest,
           entryBytes: request.entryBytes,
@@ -1258,6 +1395,8 @@ export class PluginSandbox {
           input: request.input ?? {},
           settings: effectiveSettings,
           trustTier,
+          ...(publisherKeyId ? { publisherKeyId } : {}),
+          ...(publisherFingerprintSha256 ? { publisherFingerprintSha256 } : {}),
           policyContext: ctx,
           ...(liveExclusionPolicy ? { exclusionPolicy: liveExclusionPolicy } : {}),
           platform: this.platform,
@@ -1291,7 +1430,21 @@ export class PluginSandbox {
             : {}),
           ...(liveEncryptedStore ? { encryptedStore: liveEncryptedStore } : {}),
           ...(request.allowKv !== undefined ? { allowKv: request.allowKv } : {}),
+          ...(vfsMaxWriteBytesPerRun !== undefined ? { vfsMaxWriteBytesPerRun } : {}),
+          ...(vfsMaxWriteFileBytes !== undefined ? { vfsMaxWriteFileBytes } : {}),
+          ...(liveTransientDirs ? { transientDirs: liveTransientDirs } : {}),
+          ...(liveTransientScratchDir ? { transientScratchDir: liveTransientScratchDir } : {}),
+          ...(this.wasmActiveProcessRegistry
+            ? { activeProcessRegistry: this.wasmActiveProcessRegistry }
+            : {}),
           ...(this.wasmtimeBin ? { wasmtimeBin: this.wasmtimeBin } : {}),
+          ...(this.bundledAppDir ? { bundledAppDir: this.bundledAppDir } : {}),
+          ...(this.expectedWasmtimeSha256
+            ? { expectedWasmtimeSha256: this.expectedWasmtimeSha256 }
+            : {}),
+          ...(this.wasmtimeChecksumManifest
+            ? { wasmtimeChecksumManifest: this.wasmtimeChecksumManifest }
+            : {}),
           ...(this.probeWasmtime ? { probeWasmtime: this.probeWasmtime } : {}),
           signal: ac.signal,
         });

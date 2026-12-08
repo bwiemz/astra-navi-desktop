@@ -1,6 +1,17 @@
 import { existsSync } from "node:fs";
-import * as ort from "onnxruntime-node";
+import type * as OrtModule from "onnxruntime-node";
 import { cosineSimilarity } from "./hygiene.ts";
+
+let ortCache: Promise<typeof OrtModule> | null = null;
+async function loadOrt(): Promise<typeof OrtModule> {
+  if (!ortCache) {
+    ortCache = import("onnxruntime-node").catch((err) => {
+      ortCache = null;
+      throw err;
+    });
+  }
+  return ortCache;
+}
 
 /**
  * Multi-User Household Isolation & CPU-Only CAM++ Speaker Personalization.
@@ -303,7 +314,7 @@ export class CamppSpeakerMatcher {
   readonly ambiguityMargin: number;
   private readonly numThreads: number;
   private readonly customExtractor?: CamppExtractorFn;
-  private sessionPromise: Promise<ort.InferenceSession | null> | null = null;
+  private sessionPromise: Promise<OrtModule.InferenceSession | null> | null = null;
 
   constructor(options: CamppSpeakerMatcherOptions = {}) {
     if (options.provider !== undefined && options.provider !== "cpu") {
@@ -321,16 +332,20 @@ export class CamppSpeakerMatcher {
     this.customExtractor = options.extractor;
   }
 
-  private async ensureCpuSession(): Promise<ort.InferenceSession | null> {
+  private async ensureCpuSession(): Promise<OrtModule.InferenceSession | null> {
     if (!this.modelPath || !existsSync(this.modelPath)) return null;
     if (!this.sessionPromise) {
       const modelPath = this.modelPath;
-      const pending = ort.InferenceSession.create(modelPath, {
-        // Strictly CPU execution provider: zero GPU VRAM allocation.
-        executionProviders: ["cpu"],
-        intraOpNumThreads: this.numThreads,
-        graphOptimizationLevel: "all",
-      }).catch(() => null);
+      const pending = loadOrt()
+        .then((ort) =>
+          ort.InferenceSession.create(modelPath, {
+            // Strictly CPU execution provider: zero GPU VRAM allocation.
+            executionProviders: ["cpu"],
+            intraOpNumThreads: this.numThreads,
+            graphOptimizationLevel: "all",
+          }),
+        )
+        .catch(() => null);
       this.sessionPromise = pending;
     }
     return this.sessionPromise;
@@ -350,6 +365,7 @@ export class CamppSpeakerMatcher {
     }
     const session = await this.ensureCpuSession();
     if (session) {
+      const ort = await loadOrt();
       const fbank = computeCamppFbankFeatures(pcm16k, sampleRate, 80);
       const inputName = session.inputNames[0] ?? "feats";
       const outputName = session.outputNames[0] ?? "embs";

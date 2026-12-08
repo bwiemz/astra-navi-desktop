@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
@@ -319,5 +319,203 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     expect(quickTile).toContain("tile.setSubtitle(glance.tileSubtitle)");
     expect(quickTile).toContain("tile.setIcon(");
     expect(quickTile).toContain("buildLaunchIntent");
+  });
+
+  it("seals Android phone and Wear OS bearer/session tokens in AndroidKeyStore AES-256-GCM with zero plaintext writes", async () => {
+    const phoneVault = await readFile(join(PHONE_JAVA, "TokenVault.java"), "utf8");
+    const wearVault = await readFile(join(WEAR_JAVA, "WatchTokenVault.java"), "utf8");
+
+    for (const [label, src] of [
+      ["TokenVault.java", phoneVault],
+      ["WatchTokenVault.java", wearVault],
+    ] as const) {
+      expect(src, label).toContain('"AndroidKeyStore"');
+      expect(src, label).toContain('"AES/GCM/NoPadding"');
+      expect(src, label).toContain("KeyGenParameterSpec.Builder");
+      expect(src, label).toContain("KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT");
+      expect(src, label).toContain("KeyProperties.BLOCK_MODE_GCM");
+      expect(src, label).toContain("KeyProperties.ENCRYPTION_PADDING_NONE");
+      expect(src, label).toContain("KEY_SIZE_BITS = 256");
+      expect(src, label).toContain("GCM_IV_BYTES = 12");
+      expect(src, label).toContain("GCM_TAG_BITS = 128");
+      expect(src, label).toContain("cipher.updateAAD(");
+      expect(src, label).toContain('SEALED_SUFFIX = "_sealed"');
+      expect(src, label).toContain(".putString(sealedKey(plainKey), encoded)");
+      expect(src, label).toContain(".remove(plainKey)");
+      expect(src, label).toContain(".commit()");
+      expect(src, label).toContain("remove(sealedKey(plainKey)).remove(plainKey)");
+      // Must NEVER fall back to writing plaintext tokens
+      expect(src, label).not.toMatch(/\.putString\(\s*plainKey\b/);
+    }
+
+    const phoneFiles = (await readdir(PHONE_JAVA)).filter((f) => f.endsWith(".java"));
+    for (const file of phoneFiles) {
+      if (file === "TokenVault.java") continue;
+      const src = await readFile(join(PHONE_JAVA, file), "utf8");
+      expect(src, `phone-app/${file} writes plaintext token`).not.toMatch(
+        /\.putString\(\s*(?:MainActivity\.)?(?:KEY_ALERT_TOKEN|KEY_SESSION_TOKEN)\b/,
+      );
+      expect(src, `phone-app/${file} reads raw plaintext token`).not.toMatch(
+        /\.getString\(\s*(?:MainActivity\.)?(?:KEY_ALERT_TOKEN|KEY_SESSION_TOKEN)\b/,
+      );
+    }
+
+    const main = await readFile(join(PHONE_JAVA, "MainActivity.java"), "utf8");
+    expect(main).toContain("TokenVault.putToken(prefs, KEY_ALERT_TOKEN,");
+    expect(main).toContain("TokenVault.putToken(prefs, KEY_SESSION_TOKEN,");
+    expect(main).toContain("TokenVault.getToken(prefs, KEY_ALERT_TOKEN)");
+    expect(main).toContain("TokenVault.getToken(prefs, KEY_SESSION_TOKEN)");
+    expect(main).toContain("TokenVault.clearToken(prefs, KEY_ALERT_TOKEN)");
+    expect(main).toContain("TokenVault.clearToken(prefs, KEY_SESSION_TOKEN)");
+
+    for (const file of [
+      "AlertPollerService.java",
+      "ApprovalActionReceiver.java",
+      "AstraNotificationListenerService.java",
+      "OfflineSyncManager.java",
+      "PresenceMonitorService.java",
+    ]) {
+      const src = await readFile(join(PHONE_JAVA, file), "utf8");
+      expect(src, file).toContain("TokenVault.getToken(");
+    }
+
+    const wearFiles = (await readdir(WEAR_JAVA)).filter((f) => f.endsWith(".java"));
+    for (const file of wearFiles) {
+      if (file === "WatchTokenVault.java") continue;
+      const src = await readFile(join(WEAR_JAVA, file), "utf8");
+      expect(src, `wear-app/${file} writes plaintext token`).not.toMatch(
+        /\.putString\(\s*(?:WatchStationClient\.)?(?:KEY_TOKEN|KEY_SESSION)\b/,
+      );
+      expect(src, `wear-app/${file} reads raw plaintext token`).not.toMatch(
+        /\.getString\(\s*(?:WatchStationClient\.)?(?:KEY_TOKEN|KEY_SESSION)\b/,
+      );
+    }
+
+    const watchClient = await readFile(join(WEAR_JAVA, "WatchStationClient.java"), "utf8");
+    expect(watchClient).toContain("WatchTokenVault.getToken(p, KEY_TOKEN)");
+    expect(watchClient).toContain("WatchTokenVault.getToken(p, KEY_SESSION)");
+    expect(watchClient).toContain("WatchTokenVault.clearToken(p, KEY_SESSION)");
+
+    const watchMain = await readFile(join(WEAR_JAVA, "WatchMainActivity.java"), "utf8");
+    expect(watchMain).toContain("WatchTokenVault.getToken(watchPrefs, WatchStationClient.KEY_TOKEN)");
+    expect(watchMain).toContain("WatchTokenVault.clearToken(p, WatchStationClient.KEY_TOKEN)");
+    expect(watchMain).toContain("WatchTokenVault.clearToken(p, WatchStationClient.KEY_SESSION)");
+  });
+
+  it("blocks 169.254.0.0/16 and fe80::/10 link-local addresses in WatchPinnedTls and PrivateMeshValidator", async () => {
+    const watchTls = await readFile(join(WEAR_JAVA, "WatchPinnedTls.java"), "utf8");
+    expect(watchTls).not.toMatch(/\|\|\s*\(n\[0\]\s*==\s*169\s*&&\s*n\[1\]\s*==\s*254\)/);
+    expect(watchTls).toContain("if (isLinkLocalIpv4(n)) return false;");
+    expect(watchTls).toContain("if ((groups[0] & 0xFFC0) == 0xFE80) return false;");
+    expect(watchTls).toContain("n[0] == 100 && n[1] >= 64 && n[1] <= 127");
+    expect(watchTls).toContain("(groups[0] & 0xFE00) == 0xFC00");
+    expect(watchTls).toContain("ts\\\\.net$");
+    expect(watchTls).toContain("^[0-9A-F]{64}$");
+    expect(watchTls).toContain("setInstanceFollowRedirects(false)");
+    expect(watchTls).toContain('conn.setRequestProperty("Connection", "close")');
+
+    const meshVal = await readFile(join(PHONE_JAVA, "PrivateMeshValidator.java"), "utf8");
+    expect(meshVal).toContain("if (isLinkLocalIpv4(host)) return false;");
+    expect(meshVal).toContain("if ((groups[0] & 0xFFC0) == 0xFE80) return false;");
+  });
+
+  it("enforces Android 15/16 16 KB ELF page alignment and hard-gated mobile CI jobs", async () => {
+    for (const rel of ["scripts/build-android.sh", "scripts/build-wear.sh"]) {
+      const sh = await readFile(join(process.cwd(), rel), "utf8");
+      expect(sh, rel).toContain('zipalign" -f -P 16 4');
+      expect(sh, rel).toContain('zipalign" -c -P 16 -v 4');
+      expect(sh, rel).not.toContain('zipalign" -f -p 4');
+      expect(sh, rel).toContain("javac --release 17 -Xlint:all -Werror");
+      expect(sh, rel).toContain('apksigner" verify');
+    }
+
+    const ci = await readFile(join(process.cwd(), ".github", "workflows", "ci.yml"), "utf8");
+    const iosBuildJob =
+      /\n {2}verify-ios-app-build:\n[\s\S]*?(?=\n {2}[a-z][a-z0-9-]*:\n|$)/.exec(ci)?.[0] ?? "";
+    expect(iosBuildJob).toContain("runs-on: macos-latest");
+    expect(iosBuildJob).toContain("-scheme AstraStation");
+    expect(iosBuildJob).not.toContain("continue-on-error");
+
+    const androidJob =
+      /\n {2}verify-android:\n[\s\S]*?(?=\n {2}[a-z][a-z0-9-]*:\n|$)/.exec(ci)?.[0] ?? "";
+    expect(androidJob).toContain("runs-on: ubuntu-latest");
+    expect(androidJob).toContain("actions/cache@v4");
+    expect(androidJob).toContain("scripts/setup-android.sh");
+    expect(androidJob).toContain("scripts/build-android.sh");
+    expect(androidJob).toContain("scripts/build-wear.sh");
+    expect(androidJob).toContain("tests/androidCompanionSecurity.test.ts");
+    expect(androidJob).toContain("tests/android15Manifest.test.ts");
+    expect(androidJob).toContain("tests/releaseHardening.test.ts");
+  });
+
+  it("enforces Phase 4 C-1 zero-dep 20ms Opus wss:// voice streaming and C-2 PureQrDecoder + Camera2 QR + passive VPN hint", async () => {
+    const manifest = await readFile(join(PHONE_DIR, "AndroidManifest.xml"), "utf8");
+    expect(manifest).toMatch(
+      /<activity[^>]*android:name="\.QrScannerActivity"[^>]*android:exported="false"/s,
+    );
+    expect(manifest).not.toContain("FOREGROUND_SERVICE");
+    expect(manifest).not.toContain("foregroundServiceType");
+
+    const pinnedTls = await readFile(join(PHONE_JAVA, "PinnedTls.java"), "utf8");
+    expect(pinnedTls).toContain("openPinnedSocket(");
+    expect(pinnedTls).toContain("PrivateMeshValidator.isAllowedPrivateAuthority");
+    expect(pinnedTls).toContain("MessageDigest.isEqual");
+
+    const opus = await readFile(join(PHONE_JAVA, "OpusVoiceStreamClient.java"), "utf8");
+    expect(opus).toContain("PinnedTls.openPinnedSocket(");
+    expect(opus).toContain('WS_PATH = "/api/voice/stream"');
+    expect(opus).toContain('CAPABILITY_OPUS_WSS = "opus-wss-v1"');
+    expect(opus).toContain("MAX_FRAME_BYTES = 65_536");
+    expect(opus).toContain("CLOSE_REPLACED = 4009");
+    expect(opus).toContain("CLOSE_MESSAGE_TOO_BIG = 1009");
+    expect(opus).toContain("MediaFormat.MIMETYPE_AUDIO_OPUS");
+    expect(opus).toContain("MediaCodec.createEncoderByType");
+    expect(opus).toContain("MediaCodec.createDecoderByType");
+    expect(opus).toContain("MediaRecorder.AudioSource.VOICE_COMMUNICATION");
+    expect(opus).toContain("AcousticEchoCanceler.isAvailable()");
+    expect(opus).toContain("AcousticEchoCanceler.create(");
+    expect(opus).toContain("Build.VERSION.SDK_INT >= 31");
+    expect(opus).toContain("setCommunicationDevice(");
+    expect(opus).toContain("clearCommunicationDevice()");
+    expect(opus).toContain("triggerBargeIn()");
+    expect(opus).toContain("audioTrack.pause()");
+    expect(opus).toContain("audioTrack.flush()");
+    expect(opus).toContain('\\"type\\":\\"interrupt\\"');
+    expect(opus).toContain("Authorization: Bearer ");
+    expect(opus).toContain("X-Session: ");
+    expect(opus).not.toMatch(/\?.*token=/i);
+    expect(opus).not.toMatch(/Log\.[a-z]\([^;]*\+\s*(?:rawJson|reply|transcript)/);
+
+    const qrDecoder = await readFile(join(PHONE_JAVA, "PureQrDecoder.java"), "utf8");
+    expect(qrDecoder).toContain("decodeLuma(");
+    expect(qrDecoder).toContain("decodeBitmap(");
+    expect(qrDecoder).toContain("reedSolomonCorrect(");
+    expect(qrDecoder).toContain("bchFormat(");
+    expect(qrDecoder).toContain("solveHomography(");
+    expect(qrDecoder).toContain("SPECS_L");
+    expect(qrDecoder).toContain("SPECS_M");
+
+    const qrActivity = await readFile(join(PHONE_JAVA, "QrScannerActivity.java"), "utf8");
+    expect(qrActivity).toContain("CameraManager");
+    expect(qrActivity).toContain("ImageFormat.YUV_420_888");
+    expect(qrActivity).toContain("PureQrDecoder.decodeLuma(");
+    expect(qrActivity).toContain("PureQrDecoder.decodeBitmap(");
+    expect(qrActivity).toContain("FLAG_SECURE");
+    expect(qrActivity).toContain("PrivateMeshValidator.isActiveVpnTransport");
+
+    const meshVal = await readFile(join(PHONE_JAVA, "PrivateMeshValidator.java"), "utf8");
+    expect(meshVal).toContain("parsePairMeshDeepLink(");
+    expect(meshVal).toContain("NetworkCapabilities.TRANSPORT_VPN");
+    expect(meshVal).toContain("isActiveVpnTransport(");
+
+    const main = await readFile(join(PHONE_JAVA, "MainActivity.java"), "utf8");
+    expect(main).toContain("PrivateMeshValidator.parsePairMeshDeepLink(");
+    expect(main).toContain("OpusVoiceStreamClient");
+    expect(main).toContain("triggerBargeIn");
+    expect(main).toContain('PinnedTls.openPinned(');
+    expect(main).toContain('"/pair"');
+    expect(main).toContain("TokenVault.putToken(");
+    expect(main).toContain("R.string.mesh_vpn_hint");
+    expect(main).toContain("R.string.mesh_scan_qr_button");
   });
 });

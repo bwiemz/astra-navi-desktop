@@ -1,11 +1,12 @@
 import {
+  AttentionArbiter,
   deriveAttentionState,
   signalsFromOsContext,
-  type AttentionArbiter,
   type AttentionItem,
   type AttentionSignals,
   type AttentionState,
   type AutoFlushDigestEvent,
+  type CategorySuppressionState,
   type DigestItem,
   type UrgencyTier,
 } from "./attention.ts";
@@ -24,6 +25,8 @@ import type { VisualCaptureTarget } from "./riskRules.ts";
 export interface ProactiveDeliveryRecord {
   episodeId: number | null;
   kind: ShipEvent["kind"];
+  /** Fine-grained proactive category (defaults to `kind`) for dismissal backoff & "Quiet this kind". */
+  category?: string;
   channel: "desktop" | "plain" | "overlay" | "mobile";
   contextBucket: string;
   activeApp: string;
@@ -119,6 +122,8 @@ export interface ShipEvent {
   contextBucket?: string;
   /** Optional urgency tier used by `AttentionArbiter` when attached. */
   urgency?: UrgencyTier;
+  /** Optional fine-grained proactive category key (e.g. `"build_result"`, `"agenda"`, `"routine"`) for quietCategory & dismissal backoff. */
+  proactiveCategory?: string;
   /** Tactical metadata for `kind: "tactical"` game callouts gated by combat/lull state. */
   tactical?: TacticalEventMeta;
 }
@@ -297,6 +302,8 @@ export class Initiative {
   private osEventBus: OsContextEventBus | null = null;
   private osBusUnsub: (() => void) | null = null;
   private arbiterAutoFlushUnsub: (() => void) | null = null;
+  /** Fallback category suppression tracker used when no `AttentionArbiter` is attached. */
+  private readonly fallbackCategoryTracker: AttentionArbiter;
   private readonly recentDeliveries: ProactiveDeliveryRecord[] = [];
   private attentionSeq = 0;
   /**
@@ -328,6 +335,9 @@ export class Initiative {
       1_000,
       Math.trunc(deps.tacticalBudgetWindowMs ?? DEFAULT_TACTICAL_BUDGET_WINDOW_MS),
     );
+    this.fallbackCategoryTracker = new AttentionArbiter({
+      now: () => new Date(this.now()),
+    });
     for (const [key, at] of Object.entries(deps.raisedBefore ?? {})) this.lastRaised.set(key, at);
     if (this.arbiter) {
       this.bindArbiterAutoFlush(this.arbiter);
@@ -822,6 +832,38 @@ export class Initiative {
     return this.arbiter;
   }
 
+  private categoryController(): AttentionArbiter {
+    return this.arbiter ?? this.fallbackCategoryTracker;
+  }
+
+  /** 1-tap "Quiet this kind": silences unsolicited interruptions for `category` (`SA-3`). */
+  quietCategory(
+    category: string,
+    options: { durationMs?: number } = {},
+  ): CategorySuppressionState {
+    return this.categoryController().quietCategory(category, options);
+  }
+
+  /** Re-enables unsolicited interruptions for a previously quieted category. */
+  unquietCategory(category: string): CategorySuppressionState {
+    return this.categoryController().unquietCategory(category);
+  }
+
+  /** True when `category` is currently silenced via `quietCategory()`. */
+  isCategoryQuieted(category: string): boolean {
+    return this.categoryController().isCategoryQuieted(category, this.now());
+  }
+
+  /** Records a dismissal for `category`, engaging exponential backoff starting on dismissal #2. */
+  recordCategoryDismissal(category: string): CategorySuppressionState {
+    return this.categoryController().recordCategoryDismissal(category, this.now());
+  }
+
+  /** Returns current dismissal-backoff and quiet state for `category`. */
+  getCategorySuppressionState(category: string): CategorySuppressionState {
+    return this.categoryController().getCategorySuppressionState(category, this.now());
+  }
+
   /** Flushes queued digest items from the attached `AttentionArbiter` into proactive delivery. */
   flushAttentionDigest(lead?: string): { count: number; summary: string; items: DigestItem[] } {
     if (!this.arbiter) return { count: 0, summary: "", items: [] };
@@ -882,13 +924,37 @@ export class Initiative {
     });
   }
 
-  /** Convenience hook for UI/tray quick-dismiss reaction on a proactive alert. */
-  recordQuickDismiss(options: { episodeId?: number; delayMs?: number; at?: string } = {}): ContextThresholds | null {
+  /**
+   * Convenience hook for UI/tray quick-dismiss reaction on a proactive alert.
+   * Updates both per-category exponential dismissal backoff (`AttentionArbiter`) and
+   * `EpisodicGraph` adaptive thresholds when attached.
+   */
+  recordQuickDismiss(
+    options: { episodeId?: number; category?: string; delayMs?: number; at?: string } = {},
+  ): ContextThresholds | null {
+    const target =
+      options.episodeId !== undefined
+        ? [...this.recentDeliveries].reverse().find((entry) => entry.episodeId === options.episodeId)
+        : this.recentDeliveries[this.recentDeliveries.length - 1];
+    const category = options.category ?? target?.category ?? target?.kind;
+    if (category) {
+      this.categoryController().recordCategoryDismissal(category, this.now());
+    }
     return this.recordProactiveReaction({ kind: "dismissed", ...options });
   }
 
   /** Convenience hook when the user replies to / follows up on a proactive alert. */
-  recordReplyReaction(options: { episodeId?: number; delayMs?: number; at?: string } = {}): ContextThresholds | null {
+  recordReplyReaction(
+    options: { episodeId?: number; category?: string; delayMs?: number; at?: string } = {},
+  ): ContextThresholds | null {
+    const target =
+      options.episodeId !== undefined
+        ? [...this.recentDeliveries].reverse().find((entry) => entry.episodeId === options.episodeId)
+        : this.recentDeliveries[this.recentDeliveries.length - 1];
+    const category = options.category ?? target?.category ?? target?.kind;
+    if (category) {
+      this.categoryController().recordCategoryEngagement(category);
+    }
     return this.recordProactiveReaction({ kind: "followup", ...options });
   }
 
@@ -958,6 +1024,7 @@ export class Initiative {
       const record: ProactiveDeliveryRecord = {
         episodeId,
         kind: event.kind,
+        category: event.proactiveCategory ?? event.kind,
         channel,
         contextBucket: bucket,
         activeApp: ctx.activeApp || "desktop",
@@ -1006,6 +1073,7 @@ export class Initiative {
     return {
       id: event.key ? `${event.key}-${this.attentionSeq}` : `ship-${this.attentionSeq}`,
       kind: event.kind,
+      category: event.proactiveCategory ?? event.kind,
       urgency: defaultUrgencyForEvent(event),
       text: event.text,
       plain: event.plain ?? event.text,
@@ -1013,10 +1081,21 @@ export class Initiative {
     };
   }
 
-  /** Reports something that happened. Returns false when it was dropped as a repeat. */
+  /** Reports something that happened. Returns false when it was dropped as a repeat or quieted. */
   raise(event: ShipEvent): boolean {
     if (event.kind === "tactical") {
       return this.raiseTactical(event);
+    }
+    const category = event.proactiveCategory ?? event.kind;
+    const urgency = defaultUrgencyForEvent(event);
+    if (!event.requested && urgency !== "critical") {
+      if (this.categoryController().isCategoryQuieted(category, this.now())) {
+        return false;
+      }
+      if (!this.arbiter && this.fallbackCategoryTracker.isCategoryInBackoff(category, this.now())) {
+        this.hold(event);
+        return true;
+      }
     }
     if (event.key) {
       const last = this.lastRaised.get(event.key);
@@ -1058,6 +1137,9 @@ export class Initiative {
         } else {
           const item = this.toAttentionItem(event);
           const decision = this.arbiter.route(item, probeResult);
+          if (decision.action === "suppress_quieted") {
+            return false;
+          }
           if (decision.action === "queue_digest") {
             this.digested(event);
             return true;
@@ -1309,6 +1391,9 @@ export class Initiative {
               }
               const item = this.toAttentionItem(event);
               const decision = this.arbiter.route(item, signals);
+              if (decision.action === "suppress_quieted") {
+                continue;
+              }
               if (decision.action === "queue_digest") {
                 this.digested(event);
                 continue;
@@ -1413,3 +1498,13 @@ export class Initiative {
     }
   }
 }
+
+export {
+  attachCalmProactivityFabric,
+  detectAndApplyProactiveSpeechTuning,
+  type CalmProactivityFabricDeps,
+  type CalmProactivityFabricHandle,
+  type ProactiveSpeechTuningOptions,
+  type ProactiveSpeechTuningResult,
+  type ProactiveSpeechTuningTargets,
+} from "./calmProactivityFabric.ts";

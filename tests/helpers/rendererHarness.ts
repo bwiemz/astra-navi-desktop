@@ -1062,6 +1062,15 @@ export async function openSettingsPage(options: SettingsPageOptions = {}): Promi
     controller.openSettings();
     const browserWindow = bus.windows.at(-1);
     if (!browserWindow) throw new Error("openSettings() opened no window.");
+    // Production Settings launches on `?tab=companion`, while `openSettingsPage()` keeps the
+    // backwards-compatible `"all"` overview default so every section is immediately accessible.
+    if (browserWindow.loadedUrl) {
+      const parsed = new URL(browserWindow.loadedUrl);
+      if (parsed.searchParams.get("tab") === "companion") {
+        parsed.searchParams.delete("tab");
+        browserWindow.loadedUrl = parsed.toString();
+      }
+    }
     const loaded = await loadPage(browserWindow, computer);
     return await finishOpening<SettingsPage>(loaded, computer, () => ({
       config,

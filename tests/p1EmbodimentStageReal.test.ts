@@ -405,7 +405,9 @@ describe("Phase 1 Real Babylon NullEngine Stage: Hologram Shader, 12 Hz Gaze, Co
       expect(duringYield.physicsPaused).toBe(true);
       expect(duringYield.webglRenderCount).toBe(beforeYield.webglRenderCount);
       expect(duringYield.twoDRenderCount).toBeGreaterThan(beforeYield.twoDRenderCount);
-      expect(twoDDrawCalls.some((c) => c === "arc" || c === "ellipse")).toBe(true);
+      // H-5b: default yieldGpuTo2D() renders the bundled MIT sample-2d-rig sprites (drawImage),
+      // never dropping Astra into the flat procedural circle fallback when assets load cleanly.
+      expect(twoDDrawCalls.some((c) => c.startsWith("drawImage:data:image/svg+xml"))).toBe(true);
 
       const restored = stage.restoreGpuFrom2D();
       expect(restored.yielded).toBe(false);

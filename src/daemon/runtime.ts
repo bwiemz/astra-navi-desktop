@@ -118,7 +118,7 @@ import {
 } from "../core/memoryDreamer.ts";
 import { ApprovalDesk, type ApprovalCard } from "../core/missionApproval.ts";
 import { getDefaultMissionInbox, MissionInboxStore, setDefaultMissionInbox, type MissionInboxSource } from "../core/missionInbox.ts";
-import { describeFrom, describeMission, failedStep, MissionBoard, pinnedMissionView, printedBy, stepKindOf, type AnsweredFrom, type DurableMission, type MissionRecoveryProposalInput, type MissionStep, type StepResult, type StepVerdict } from "../core/missionPlan.ts";
+import { describeFrom, describeMission, failedStep, MissionBoard, pinnedMissionView, printedBy, stepKindOf, type AnsweredFrom, type DurableMission, type MissionRecoveryProposalInput, type MissionStep, type PinnedMissionView, type StepResult, type StepVerdict } from "../core/missionPlan.ts";
 import { noteStepRan, runStep, stepFingerprint } from "../core/missionRules.ts";
 import { MissionControl } from "../core/missions.ts";
 import { consentRequiredMessage, createModelCallGate, OffMachineRefusedError, type ModelCallGate } from "../core/modelCallGate.ts";
@@ -185,7 +185,16 @@ import { CompanionSenses } from "../core/companionSenses.ts";
 import { MoodStateChannel } from "../core/moodStream.ts";
 import { ProactiveTuningEngine, type ProactiveEmission } from "../core/proactiveTuning.ts";
 import { SharedAttention } from "../core/sharedAttention.ts";
-import { createOutcomeHonestyHook, TurnHookPipeline } from "../core/turnHooks.ts";
+import {
+  attachCalmProactivityFabric,
+  type CalmProactivityFabricHandle,
+} from "../core/calmProactivityFabric.ts";
+import { SemanticCommandCache } from "../core/semanticCache.ts";
+import {
+  createOutcomeHonestyHook,
+  createSemanticCacheHook,
+  TurnHookPipeline,
+} from "../core/turnHooks.ts";
 import { type DiagnoseRedBuildContext, type UnrealBuildWatcher, type UnrealRedBuildDiagnosis } from "../core/unrealBuildWatch.ts";
 import { sealLegacyStationFiles, tidyDeviceName } from "../core/station.ts";
 import { findAlerts, readShipStatus } from "../core/status.ts";
@@ -204,6 +213,7 @@ import {
 import {
   createSidecarVisualGrounder,
   type HybridVisualGrounder,
+  type LocalVisionSidecarGrounderAdapter,
 } from "../core/visualGrounder.ts";
 import type { DaemonVoiceStatus, ShippedVoice, Speech, SpeechRequest } from "../core/voice/daemonVoice.ts";
 import {
@@ -347,6 +357,7 @@ export interface DaemonUiBridge {
   onFocusCompanyMode?: (active: boolean) => void;
   onStageYield2D?: (req: { yield: boolean }) => void;
   onStageSuspend?: (suspended: boolean) => void;
+  onMissionChanged?: (pinned: PinnedMissionView | null) => void;
   onRouteChanged?: () => void;
   supportsPermissionPrompts?: boolean;
   onReady?: () => Promise<void> | void;
@@ -608,6 +619,7 @@ export class AstraDaemon {
   private readonly turnHooks = new TurnHookPipeline();
   private sharedAttention: SharedAttention | null = null;
   private proactiveTuning: ProactiveTuningEngine | null = null;
+  private calmFabric: CalmProactivityFabricHandle | null = null;
   private readonly unrealBuildWatchers = new Map<string, UnrealBuildWatcher>();
   private searchBudget: SearchBudget | null = null;
   private fleet: Fleet | null = null;
@@ -724,6 +736,19 @@ export class AstraDaemon {
       getCommunityKeyStore: () => this.communityKeyStore,
       getMcpHub: () => this.mcpHub,
       getOfflineCoordinator: () => this.offlineCoordinator,
+      getTransientDirs: () => this.transient,
+      getDynamicLoopbackPorts: () => {
+        const ports: number[] = [];
+        const managedLlamaPort = this.cloudCascade.getManagedLlamaServer()?.status().port;
+        if (typeof managedLlamaPort === "number" && managedLlamaPort > 0) {
+          ports.push(managedLlamaPort);
+        }
+        const valveGsiPort = this.tacticalOfficer?.getStatus().sources.valveGsi.port;
+        if (typeof valveGsiPort === "number" && valveGsiPort > 0) {
+          ports.push(valveGsiPort);
+        }
+        return ports;
+      },
       sequenceGuard: this.sequenceGuard,
     });
     this.agencyMission = createAgencyMissionHandlers({
@@ -799,6 +824,7 @@ export class AstraDaemon {
       getMemoryStore: () => this.memoryStore,
       getEncryptedStore: () => this.encryptedStore,
       getEpisodicGraph: () => this.episodicGraph,
+      getCompanionState: () => this.companionState,
       getBrain: () => this.brain,
       getEngine: () => this.engine,
       getRecall: () => this.recall,
@@ -1025,6 +1051,46 @@ export class AstraDaemon {
   }
   getAttentionArbiter(): AttentionArbiter | null {
     return this.attentionArbiter;
+  }
+  getCalmProactivityFabric(): CalmProactivityFabricHandle | null {
+    return this.calmFabric;
+  }
+  getMissionLeaseManager() {
+    return this.syncConnectors.getMissionLeaseManager();
+  }
+  getUniversalClipboard() {
+    return this.syncConnectors.getUniversalClipboard();
+  }
+  async revokeDeviceEverywhere(deviceId: string, opts?: { reason?: string }) {
+    const clean = deviceId.trim().slice(0, 120);
+    const station = this.reach?.station ?? null;
+    const stationResult = station
+      ? await station.revokeDeviceEverywhere(clean, opts)
+      : null;
+    let gossipQueued = stationResult?.hookNotified === true;
+    if (!gossipQueued) {
+      try {
+        if (this.syncConnectors.getSyncEngine() || this.config.value.wave2.lanPeers.length > 0) {
+          const { engine } = this.ensureSyncSubsystem();
+          if (clean && clean !== engine.nodeId) {
+            engine.issueRevocationRecord(clean, opts?.reason ?? "owner-revoke-everywhere");
+            gossipQueued = true;
+          }
+        }
+      } catch {
+        // Sync subsystem may not be unlocked/initialized; Station revocation still succeeded.
+      }
+    }
+    this.uiBridge.onPresenceChanged?.();
+    return {
+      ok: true,
+      deviceId: clean,
+      existed: stationResult?.existed ?? gossipQueued,
+      droppedSseStreams: stationResult?.droppedSseStreams ?? 0,
+      droppedVoiceStreams: stationResult?.droppedVoiceStreams ?? 0,
+      elapsedMs: stationResult?.elapsedMs ?? 0,
+      gossipQueued,
+    };
   }
   getOpenLoops(): OpenLoopTracker | null {
     return this.openLoops;
@@ -1501,6 +1567,7 @@ export class AstraDaemon {
   }
   async setHandsOff(off: boolean): Promise<void> {
     await this.config.update({ handsOff: off });
+    this.reach?.station?.setHandsOff(off);
     if (!off) return;
     this.brain?.interrupt();
     await this.research?.stopAll();
@@ -2628,6 +2695,10 @@ export class AstraDaemon {
     });
     this.embedder = embedder;
     this.recall = new Recall(memory, embedder, store);
+    const semanticCache = new SemanticCommandCache({ embedder });
+    this.turnHooks.register(
+      createSemanticCacheHook(semanticCache, () => !this.config.value.handsOff),
+    );
     this.memoryDreamer = new MemoryDreamer({
       memory,
       db: store,
@@ -2693,7 +2764,7 @@ export class AstraDaemon {
     });
 
     const visionSidecar = this.visionSidecar;
-    const unifiedVisionDescriber: VisionDescriber = {
+    const unifiedVisionDescriber: VisionDescriber & LocalVisionSidecarGrounderAdapter = {
       describeImage: async (imagePng, options) => {
         const managedLlama = this.cloudCascade.getManagedLlamaServer();
         if (managedLlama?.status().unifiedVisionActive) {
@@ -2702,13 +2773,26 @@ export class AstraDaemon {
         }
         return visionSidecar.describeImage(imagePng, options);
       },
+      status: () => {
+        const managedStatus = this.cloudCascade.getManagedLlamaServer()?.status();
+        if (managedStatus?.unifiedVisionActive) {
+          return {
+            available: true,
+            modelPath: managedStatus.modelPath,
+            mmprojPath: managedStatus.mmprojPath,
+            modelSource: "brain",
+          };
+        }
+        return visionSidecar.status();
+      },
+      lastArbitrationDecision: () => visionSidecar.lastArbitrationDecision(),
       dispose: async () => {
         await visionSidecar.dispose();
       },
     };
 
     this.visualGrounder = createSidecarVisualGrounder({
-      visionSidecar: this.visionSidecar,
+      visionSidecar: unifiedVisionDescriber,
       ...(this.resourceGovernor ? { resourceGovernor: this.resourceGovernor } : {}),
       gpuBusy: () => (this.gameWatch?.current()?.game ?? null) !== null,
       localModelLoaded: () => this.engine?.isLocalModelLoaded() ?? false,
@@ -2723,6 +2807,7 @@ export class AstraDaemon {
       adapter: this.platformAdapter ?? undefined,
       gpuBusy: () => (this.gameWatch?.current()?.game ?? null) !== null,
       visionSidecar: unifiedVisionDescriber,
+      resourceGovernor: this.resourceGovernor,
       visualGrounder: this.visualGrounder,
     });
 
@@ -2750,14 +2835,30 @@ export class AstraDaemon {
       continuity: this.continuity,
       getPinnedMission: () => this.board?.pinnedView() ?? null,
       getSessionPrivacy: () => {
+        const privacy = this.brain?.getSessionPrivacyState();
         const taint = this.brain?.getContextTaintState();
-        const sessionReadLocalOnly = this.engine?.isSessionLocalOnly() === true;
-        const tainted = Boolean(taint?.readOutsideText || taint?.visualTaint);
+        const cloudEgressBlocked =
+          privacy?.cloudEgressBlocked ?? this.engine?.isSessionLocalOnly() === true;
+        const lanOwnerHandoffBlocked =
+          privacy?.lanOwnerHandoffBlocked ?? this.engine?.isLanOwnerHandoffBlocked() === true;
+        const readOutsideText = privacy?.readOutsideText ?? taint?.readOutsideText === true;
+        const visualTaint = privacy?.visualTaint ?? taint?.visualTaint === true;
+        const audioTaint = privacy?.audioTaint === true;
+        const contextPulseTaint = privacy?.contextPulseTaint === true;
+        const exclusionPolicyHit = privacy?.exclusionPolicyHit === true;
+        const tainted = Boolean(
+          readOutsideText || visualTaint || audioTaint || contextPulseTaint || exclusionPolicyHit,
+        );
         return {
-          sessionReadLocalOnly,
+          cloudEgressBlocked,
+          lanOwnerHandoffBlocked,
+          sessionReadLocalOnly: lanOwnerHandoffBlocked,
           tainted,
-          readOutsideText: taint?.readOutsideText === true,
-          visualTaint: taint?.visualTaint === true,
+          readOutsideText,
+          visualTaint,
+          audioTaint,
+          contextPulseTaint,
+          exclusionPolicyHit,
         };
       },
     });
@@ -2937,6 +3038,9 @@ export class AstraDaemon {
       exclusionPolicy: () => this.memoryStore?.getExclusionPolicy() ?? null,
     });
     this.proactiveTuning = new ProactiveTuningEngine({
+      rulesFilePath: join(this.dataPath, "proactive-rules.json"),
+      encryptedStore,
+      isLocked: () => !this.encryptedStore || !this.encryptedStore.getKeyStatus().available,
       onEmit: (emission) => this.handleProactiveEmission(emission),
       onPhoneAlert: (emission) => {
         this.reach?.recordAlert({
@@ -2945,6 +3049,21 @@ export class AstraDaemon {
         });
       },
     });
+    if (!this.proactiveTuning.isLocked()) {
+      await this.proactiveTuning.load();
+    }
+    if (this.initiative) {
+      this.calmFabric?.dispose();
+      this.calmFabric = attachCalmProactivityFabric({
+        initiative: this.initiative,
+        attentionArbiter: this.attentionArbiter,
+        osEventBus: this.osEventBus,
+        proactiveTuning: this.proactiveTuning,
+        agendaWatch: this.agendaWatch,
+        routines: this.routines,
+        userAddress: () => this.config.value.character.userAddress,
+      });
+    }
 
     this.fastVoiceTimers = new FastVoiceTimerManager({
       file: voiceTimersFile(this.dataPath),
@@ -2975,6 +3094,20 @@ export class AstraDaemon {
       handsScript: join(this.bundledRoot, "hands", "hands.py"),
       adapter: this.platformAdapter ?? undefined,
       antiCheatGuard: this.antiCheatGuard ?? undefined,
+      resourceGovernor: this.resourceGovernor,
+      isGameActive: () => (this.gameWatch?.current()?.game ?? null) !== null,
+      onDeviceRevoked: (event) => {
+        try {
+          if (this.syncConnectors.getSyncEngine() || this.config.value.wave2.lanPeers.length > 0) {
+            const { engine } = this.ensureSyncSubsystem();
+            if (event.deviceId && event.deviceId !== engine.nodeId) {
+              engine.issueRevocationRecord(event.deviceId, event.reason);
+            }
+          }
+        } catch {
+          // Best-effort peer revocation gossip when sync is initialized.
+        }
+      },
       ownApps: [this.appName, "astra-navi-desktop", "ai-chan-desktop"],
       stationDir: stationDir(this.dataPath),
       encryptedStore,
@@ -3644,6 +3777,9 @@ export class AstraDaemon {
       this.guidedCoach = new GuidedCoach({
         spatialBinder: this.spatialBinder,
         antiCheatGuard: this.antiCheatGuard,
+        exclusionPolicy: () => this.memoryStore?.getExclusionPolicy() ?? null,
+        platformAdapter: this.platformAdapter ?? undefined,
+        semanticResolver: new SemanticResolver(),
         isHandsOff: () => this.config.value.handsOff,
         onHighlight: (payload) => {
           this.uiBridge.onCoachStep?.(payload);
@@ -3779,7 +3915,6 @@ export class AstraDaemon {
     if (!this.options.agendaConfig?.startManually) {
       this.agendaWatch?.startAfter(8000);
     }
-    addTimer(() => void this.recall?.warm().catch(() => undefined), 3000);
     addTimer(() => void this.morningBriefing().catch(() => undefined), 8000);
     addTimer(() => void this.board?.load().catch(() => undefined), 5000);
     this.osEventBus?.start();
@@ -3946,6 +4081,12 @@ export class AstraDaemon {
           ? this.options.agendaConfig.minutes()
           : this.config.value.agenda.headsUpMinutes,
       userAddress: () => this.config.value.character.userAddress,
+      memory: this.memoryStore,
+      openLoops: {
+        listActive: () => this.openLoops?.listActive() ?? [],
+      },
+      exclusionPolicy: this.memoryStore?.getExclusionPolicy() ?? null,
+      leavesMachine: () => this.getEffectiveInferenceLocality().leavesMachine,
       raise: (event) => void this.initiative?.raise(event),
     });
 
@@ -3996,6 +4137,7 @@ export class AstraDaemon {
           : mission.state === "stopped"
             ? "was stopped"
             : "failed";
+      this.calmFabric?.buildWatcher.observeMission(mission);
       this.initiative?.raise({
         kind: "mission",
         requested: true,
@@ -4116,6 +4258,7 @@ export class AstraDaemon {
       gpuBusy: gpuUtilization,
       onChanged: (pinned) => {
         this.reach?.updatePinnedMission(pinned);
+        this.uiBridge.onMissionChanged?.(pinned);
         this.ipcServer?.broadcastEvent("mission:changed", { pinned });
         this.ipcServer?.broadcastEvent("presence:changed", {});
         if (pinned) {
@@ -4741,6 +4884,7 @@ export class AstraDaemon {
       "handsOff.set": async (params) => {
         const off = params["off"] === true;
         await this.config.update({ handsOff: off });
+        this.reach?.station?.setHandsOff(off);
         this.ipcServer?.getBinaryAudioPlane()?.setHandsOff(off);
         await this.tacticalOfficer?.syncGates().catch(() => undefined);
         if (off) {
@@ -4799,6 +4943,17 @@ export class AstraDaemon {
           },
           (event, evParams) => ctx.emitEvent(event, evParams),
         );
+      },
+      "devices.revokeEverywhere": async (params) => {
+        const deviceId = typeof params["deviceId"] === "string" ? params["deviceId"].trim() : "";
+        if (!deviceId) {
+          throw new Error('devices.revokeEverywhere requires a non-empty "deviceId".');
+        }
+        const reason =
+          typeof params["reason"] === "string" && params["reason"].trim().length > 0
+            ? params["reason"].trim().slice(0, 160)
+            : undefined;
+        return this.revokeDeviceEverywhere(deviceId, reason ? { reason } : undefined);
       },
       ...this.companion.buildRpcHandlers(),
       ...this.cloudCascade.buildRpcHandlers(),
@@ -4877,6 +5032,8 @@ export class AstraDaemon {
     this.episodicOsBusUnsub?.();
     this.episodicOsBusUnsub = null;
     this.lastFocusCompanyActive = false;
+    this.calmFabric?.dispose();
+    this.calmFabric = null;
     this.attentionArbiter?.dispose();
     this.attentionArbiter = null;
     this.callHushingMonitor?.dispose();
@@ -4921,6 +5078,7 @@ export class AstraDaemon {
       this.disconnectCharacterState?.();
       this.disconnectCharacterState = null;
       this.sharedAttention = null;
+      await this.proactiveTuning?.flush().catch(() => undefined);
       this.proactiveTuning = null;
       this.handoffContinuity = null;
       await this.reach?.dispose().catch(() => undefined);

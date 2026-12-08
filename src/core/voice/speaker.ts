@@ -1,3 +1,4 @@
+import type { Gesture } from "../../shared/gestures.ts";
 import {
   audioToFormantVisemes,
   estimateSpokenOffset,
@@ -5,12 +6,14 @@ import {
   type ExpressiveCueFrame,
   type VisemeFrame,
 } from "../../shared/visemes.ts";
+import type { CompanionStateData } from "../companionState.ts";
 import { isHelperModelNotDownloaded } from "../helperModels.ts";
 import type { LanguageCode } from "../languages.ts";
 import type { ProsodyHints, VoiceBackend } from "./backend.ts";
-import { extractExpressiveCues } from "./expressiveAudio.ts";
+import { extractExpressiveCues, type UserVocalTone } from "./expressiveAudio.ts";
 import {
   DualLanguageSegmenter,
+  parseProsodyScript,
   SentenceSplitter,
   type DualLanguageConfig,
   type DualLanguageSubtitlePair,
@@ -97,6 +100,9 @@ export interface SpeakerAudioMeta {
   chunkId: number;
   isStreamingChunk?: boolean;
   gainScale?: number;
+  speedScale?: number;
+  gestureHints?: Gesture[];
+  pauseMs?: number;
   spokenLanguage?: LanguageCode;
   subtitleText?: string;
   subtitleLanguage?: LanguageCode;
@@ -105,10 +111,19 @@ export interface SpeakerAudioMeta {
 export interface SpeakerOptions {
   backend: VoiceBackend;
   language: LanguageCode;
+  /**
+   * Enable incremental first-clause flush mode so Clause 0 begins TTS synthesis at the first
+   * natural pause while the LLM is still streaming (default `true`).
+   */
+  firstClauseFlush?: boolean;
   /** Optional Dual-Language Voice Mode: speak in `spokenLanguage` while showing `subtitleLanguage` subtitles. */
   dualLanguage?: DualLanguageSpeakerOptions;
   /** Optional live prosody hints provider (mood / lateNight speed & gain modulation). */
   getProsody?: () => ProsodyHints;
+  /** Optional local `CompanionState` getter modulating delivery cadence & gain. */
+  getCompanionState?: () => Pick<CompanionStateData, "mood" | "energy"> | null;
+  /** Optional local `UserVocalTone` getter modulating delivery empathy. */
+  getUserVocalTone?: () => UserVocalTone | undefined;
   /** Receives finished audio, one clause or sentence at a time, in speaking order, with visemes & cues. */
   onAudio(samples: Float32Array, sampleRate: number, meta?: SpeakerAudioMeta): void;
   /** Called when speech is interrupted via barge-in with the heard text and word offset. */
@@ -140,6 +155,33 @@ interface PlaybackTimelineEntry {
   durationMs: number;
 }
 
+function padSilence(
+  samples: Float32Array,
+  sampleRate: number,
+  leadingPauseMs: number,
+  trailingPauseMs: number,
+): Float32Array {
+  const lead = leadingPauseMs > 0 ? Math.round((sampleRate * leadingPauseMs) / 1000) : 0;
+  const trail = trailingPauseMs > 0 ? Math.round((sampleRate * trailingPauseMs) / 1000) : 0;
+  if (lead <= 0 && trail <= 0) return samples;
+  const out = new Float32Array(lead + samples.length + trail);
+  out.set(samples, lead);
+  return out;
+}
+
+function mergeProsodyCues(
+  audioCues: ExpressiveCueFrame[],
+  scriptCues: readonly ExpressiveCueFrame[],
+  leadOffsetMs: number,
+): ExpressiveCueFrame[] {
+  const shiftedAudio =
+    leadOffsetMs > 0
+      ? audioCues.map((c) => ({ ...c, timeMs: Math.round(c.timeMs + leadOffsetMs) }))
+      : audioCues;
+  if (scriptCues.length === 0) return shiftedAudio;
+  return [...shiftedAudio, ...scriptCues].sort((a, b) => a.timeMs - b.timeMs);
+}
+
 /**
  * The assistant's voice. Reply text is streamed in; `<think>` reasoning is stripped before
  * sentence splitting, and clauses stream out immediately as each chunk finishes synthesis.
@@ -147,7 +189,7 @@ interface PlaybackTimelineEntry {
 export class Speaker {
   private readonly options: SpeakerOptions;
   private readonly thinkStripper = new ThinkBlockStripper();
-  private splitter = new SentenceSplitter();
+  private splitter: SentenceSplitter;
   private dualSegmenter: DualLanguageSegmenter | null;
   private queue: QueuedSpeechItem[] = [];
   private working = false;
@@ -160,9 +202,17 @@ export class Speaker {
 
   constructor(options: SpeakerOptions) {
     this.options = options;
+    this.splitter = this.createSplitter();
     this.dualSegmenter = options.dualLanguage?.enabled
       ? new DualLanguageSegmenter(options.dualLanguage)
       : null;
+  }
+
+  private createSplitter(): SentenceSplitter {
+    return new SentenceSplitter({
+      firstClauseFlush: this.options.firstClauseFlush ?? true,
+      preserveProsodyTags: true,
+    });
   }
 
   private get effectiveSpokenLanguage(): LanguageCode {
@@ -245,7 +295,7 @@ export class Speaker {
     this.generation += 1;
     this.queue = [];
     this.thinkStripper.reset();
-    this.splitter = new SentenceSplitter();
+    this.splitter = this.createSplitter();
     this.dualSegmenter?.reset();
     this.activeUtterance = null;
     this.playbackTimeline = [];
@@ -343,26 +393,45 @@ export class Speaker {
     chunkText: string;
     language: LanguageCode;
     cues?: ExpressiveCueFrame[];
+    prosodyCues?: readonly ExpressiveCueFrame[];
+    gestureHints?: readonly Gesture[];
+    leadingPauseMs?: number;
+    trailingPauseMs?: number;
     partialPcm?: boolean;
     isStreamingChunk: boolean;
     gapMs: number;
     gainScale?: number;
+    speedScale?: number;
     subtitleMeta?: {
       spokenLanguage: LanguageCode;
       subtitleText: string;
       subtitleLanguage: LanguageCode;
     };
   }): void {
-    const { samples, sampleRate, chunkText, language } = params;
-    if (samples.length === 0) return;
-    const durationMs = (samples.length / Math.max(1, sampleRate)) * 1000;
-    const cues =
+    const { sampleRate, chunkText, language } = params;
+    if (params.samples.length === 0) return;
+    const leadingPauseMs = Math.max(0, Math.min(2500, params.leadingPauseMs ?? 0));
+    const trailingPauseMs = Math.max(0, Math.min(2500, params.trailingPauseMs ?? 0));
+    const rawDurationMs = (params.samples.length / Math.max(1, sampleRate)) * 1000;
+    const baseCues =
       params.cues && params.cues.length > 0
         ? params.cues
-        : extractExpressiveCues(samples, sampleRate);
-    const visemes = params.partialPcm
-      ? audioToFormantVisemes(samples, sampleRate)
-      : textToVisemes(chunkText, durationMs, language, { samples, sampleRate, cues });
+        : extractExpressiveCues(params.samples, sampleRate);
+    const rawVisemes = params.partialPcm
+      ? audioToFormantVisemes(params.samples, sampleRate)
+      : textToVisemes(chunkText, rawDurationMs, language, {
+          samples: params.samples,
+          sampleRate,
+          cues: baseCues,
+        });
+    const visemes =
+      leadingPauseMs > 0
+        ? rawVisemes.map((v) => ({ ...v, timeMs: Math.round(v.timeMs + leadingPauseMs) }))
+        : rawVisemes;
+    const cues = mergeProsodyCues(baseCues, params.prosodyCues ?? [], leadingPauseMs);
+    const samples = padSilence(params.samples, sampleRate, leadingPauseMs, trailingPauseMs);
+    const durationMs = (samples.length / Math.max(1, sampleRate)) * 1000;
+    const totalPauseMs = leadingPauseMs + trailingPauseMs;
 
     const now = Date.now();
     while (
@@ -395,6 +464,11 @@ export class Speaker {
       chunkId,
       isStreamingChunk: params.isStreamingChunk,
       ...(params.gainScale !== undefined ? { gainScale: params.gainScale } : {}),
+      ...(params.speedScale !== undefined ? { speedScale: params.speedScale } : {}),
+      ...(params.gestureHints && params.gestureHints.length > 0
+        ? { gestureHints: [...params.gestureHints] }
+        : {}),
+      ...(totalPauseMs > 0 ? { pauseMs: totalPauseMs } : {}),
       ...(params.subtitleMeta ?? {}),
     });
   }
@@ -407,7 +481,16 @@ export class Speaker {
         if (item === undefined) return;
         const generation = this.generation;
         try {
-          let spokenText = item.spokenText;
+          const baseProsody = this.resolveProsody();
+          const companionState = this.options.getCompanionState?.() ?? null;
+          const userVocalTone = this.options.getUserVocalTone?.() ?? baseProsody.userVocalTone;
+          const prosodyPlan = parseProsodyScript(item.spokenText, {
+            userVocalTone,
+            companionState,
+          });
+          let spokenText = prosodyPlan.speakText;
+          if (!spokenText) continue;
+
           if (
             item.needsTranslation &&
             this.options.dualLanguage?.translateToSpoken &&
@@ -431,7 +514,43 @@ export class Speaker {
                 }
               : undefined;
 
-          const prosody = this.resolveProsody();
+          const combinedSpeed =
+            baseProsody.speedScale !== undefined || prosodyPlan.speedScale !== 1.0
+              ? Number(
+                  Math.max(
+                    0.72,
+                    Math.min(1.35, (baseProsody.speedScale ?? 1.0) * prosodyPlan.speedScale),
+                  ).toFixed(3),
+                )
+              : undefined;
+          const combinedGain =
+            baseProsody.gainScale !== undefined || prosodyPlan.gainScale !== 1.0
+              ? Number(
+                  Math.max(
+                    0.25,
+                    Math.min(1.25, (baseProsody.gainScale ?? 1.0) * prosodyPlan.gainScale),
+                  ).toFixed(3),
+                )
+              : undefined;
+          const prosody: ProsodyHints = {
+            ...baseProsody,
+            ...(combinedSpeed !== undefined ? { speedScale: combinedSpeed } : {}),
+            ...(combinedGain !== undefined ? { gainScale: combinedGain } : {}),
+            ...(userVocalTone ? { userVocalTone } : {}),
+            ...(companionState
+              ? { companionMood: companionState.mood, companionEnergy: companionState.energy }
+              : {}),
+          };
+          const inlinePauseMs =
+            prosodyPlan.pausesMs.reduce((sum, ms) => sum + ms, 0) -
+            prosodyPlan.leadingPauseMs -
+            prosodyPlan.trailingPauseMs;
+          const effectiveLeadingPause = prosodyPlan.leadingPauseMs;
+          const effectiveTrailingPause = Math.min(
+            2500,
+            prosodyPlan.trailingPauseMs + Math.max(0, inlinePauseMs),
+          );
+
           let subtitleEmitted = false;
           const emitSubtitleOnce = (): void => {
             if (subtitleEmitted) return;
@@ -468,16 +587,22 @@ export class Speaker {
                 emitSubtitleOnce();
               }
               const chunkText = chunk.text?.trim() || spokenText;
+              const isFirst = chunkCount === 0;
               this.emitAudioChunk({
                 samples: chunk.samples,
                 sampleRate: chunk.sampleRate,
                 chunkText,
                 language: item.spokenLanguage,
                 cues: chunk.cues,
+                prosodyCues: isFirst ? prosodyPlan.cues : undefined,
+                gestureHints: isFirst ? prosodyPlan.gestureHints : undefined,
+                leadingPauseMs: isFirst ? effectiveLeadingPause : 0,
+                trailingPauseMs: isFirst ? effectiveTrailingPause : 0,
                 partialPcm: chunk.partialPcm,
                 isStreamingChunk: chunkCount > 0 || chunk.partialPcm === true,
                 gapMs: chunkCount > 0 ? 15 : 120,
                 gainScale: prosody.gainScale,
+                speedScale: prosody.speedScale,
                 subtitleMeta,
               });
               chunkCount += 1;
@@ -493,9 +618,14 @@ export class Speaker {
               sampleRate: audio.sampleRate,
               chunkText: spokenText,
               language: item.spokenLanguage,
+              prosodyCues: prosodyPlan.cues,
+              gestureHints: prosodyPlan.gestureHints,
+              leadingPauseMs: effectiveLeadingPause,
+              trailingPauseMs: effectiveTrailingPause,
               isStreamingChunk: false,
               gapMs: 120,
               gainScale: prosody.gainScale,
+              speedScale: prosody.speedScale,
               subtitleMeta,
             });
           }

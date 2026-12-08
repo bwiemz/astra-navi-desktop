@@ -1,4 +1,5 @@
-import { AutoModel, env, Tensor } from "@huggingface/transformers";
+import type * as TransformersModule from "@huggingface/transformers";
+import type { Tensor as TransformersTensor } from "@huggingface/transformers";
 import {
   HELPER_MODELS,
   helperModelsMissing,
@@ -6,9 +7,28 @@ import {
   NEVER_DOWNLOAD,
   type MayDownloadHelper,
 } from "../core/helperModels.ts";
+import {
+  DEFAULT_ONNX_IDLE_EVICT_MS,
+  MIB,
+  type ResourceGovernor,
+} from "../core/resourceGovernor.ts";
 import { ShipEars, SILENCE_LEVEL, type EarsSpawn } from "../core/shipEars.ts";
 import type { ClipProcessOptions, ClipProcessResult } from "../core/transcriber.ts";
 import { loadFromVerifiedHub } from "../core/verifiedHub.ts";
+
+export const ONNX_POOL_SUBTITLES_VAD_ID = "liveSubtitles:vad";
+/** Conservative CPU RAM footprint estimate for Silero VAD fp32 ONNX session. */
+export const ESTIMATED_SUBTITLES_VAD_RAM_BYTES = 48 * MIB;
+
+let transformersPromise: Promise<typeof TransformersModule> | null = null;
+
+function loadTransformers(): Promise<typeof TransformersModule> {
+  transformersPromise ??= import("@huggingface/transformers").catch((error: unknown) => {
+    transformersPromise = null;
+    throw error;
+  });
+  return transformersPromise;
+}
 import {
   computeSamplesRms,
   DEFAULT_LIVE_SUBTITLES_CONFIG,
@@ -43,10 +63,15 @@ export interface SubtitleTranscriberLike {
 export interface SubtitleVadScorer {
   scoreFrame(frame: Float32Array, track: "speaker" | "local"): Promise<number>;
   reset(track?: "speaker" | "local"): void;
+  dispose?(): Promise<void>;
 }
 
 interface SileroVadModel {
-  (inputs: Record<string, Tensor>): Promise<{ output: Tensor; stateN: Tensor }>;
+  (inputs: Record<string, TransformersTensor>): Promise<{
+    output: TransformersTensor;
+    stateN: TransformersTensor;
+  }>;
+  dispose?: () => Promise<void> | void;
 }
 
 /**
@@ -62,34 +87,61 @@ export function estimateEnergySpeechProbability(frame: Float32Array): number {
   return 0.15;
 }
 
+interface LoadedSubtitleVad {
+  model: SileroVadModel;
+  TensorCtor: (typeof TransformersModule)["Tensor"];
+}
+
 /**
  * Lazily loads the verified pinned Silero VAD ONNX model when available on disk (or allowed),
  * falling back cleanly to energy-based VAD without ever initiating an unapproved download.
- * Keeps independent recurrent states for the speaker (`remote`/`media`) and `local` mic tracks.
+ * Keeps independent recurrent states for the speaker (`remote`/`media`) and `local` mic tracks
+ * and registers cleanly in `ResourceGovernor.onnxPool` without eager `@huggingface/transformers` import.
  */
-class AdaptiveSubtitleVad implements SubtitleVadScorer {
+export class AdaptiveSubtitleVad implements SubtitleVadScorer {
   private readonly cacheDir: string;
   private readonly mayDownload: MayDownloadHelper;
-  private modelPromise: Promise<SileroVadModel | null> | null = null;
-  private readonly srTensor = new Tensor(
-    "int64",
-    BigInt64Array.from([BigInt(SUBTITLE_SAMPLE_RATE)]),
-    [],
-  );
-  private speakerState = new Tensor("float32", new Float32Array(2 * 128), [2, 1, 128]);
-  private localState = new Tensor("float32", new Float32Array(2 * 128), [2, 1, 128]);
+  private readonly resourceGovernor?: ResourceGovernor;
+  private readonly customLoader?: () => Promise<LoadedSubtitleVad | null>;
+  private modelPromise: Promise<LoadedSubtitleVad | null> | null = null;
+  private srTensor: TransformersTensor | null = null;
+  private speakerState: TransformersTensor | null = null;
+  private localState: TransformersTensor | null = null;
 
-  constructor(cacheDir: string, mayDownload: MayDownloadHelper) {
+  constructor(
+    cacheDir: string,
+    mayDownload: MayDownloadHelper,
+    options?: {
+      resourceGovernor?: ResourceGovernor;
+      loader?: () => Promise<LoadedSubtitleVad | null>;
+    },
+  ) {
     this.cacheDir = cacheDir;
     this.mayDownload = mayDownload;
+    this.resourceGovernor = options?.resourceGovernor;
+    this.customLoader = options?.loader;
   }
 
   reset(track?: "speaker" | "local"): void {
     if (!track || track === "speaker") {
-      this.speakerState = new Tensor("float32", new Float32Array(2 * 128), [2, 1, 128]);
+      this.speakerState = null;
     }
     if (!track || track === "local") {
-      this.localState = new Tensor("float32", new Float32Array(2 * 128), [2, 1, 128]);
+      this.localState = null;
+    }
+  }
+
+  async dispose(): Promise<void> {
+    const pending = this.modelPromise;
+    this.modelPromise = null;
+    this.srTensor = null;
+    this.speakerState = null;
+    this.localState = null;
+    this.resourceGovernor?.onnxPool.unregister(ONNX_POOL_SUBTITLES_VAD_ID);
+    if (pending) {
+      await pending
+        .then((loaded) => loaded?.model.dispose?.())
+        .catch(() => undefined);
     }
   }
 
@@ -101,14 +153,28 @@ class AdaptiveSubtitleVad implements SubtitleVadScorer {
     const rms = computeSamplesRms(frame);
     if (rms < SILENCE_LEVEL * 0.85) return 0;
 
-    const model = await this.loadModel();
-    if (!model) {
+    const loaded = await this.loadModel();
+    if (!loaded) {
       return estimateEnergySpeechProbability(frame);
     }
+    const leased = this.resourceGovernor?.onnxPool.acquire(ONNX_POOL_SUBTITLES_VAD_ID) ?? false;
     try {
-      const prevState = track === "local" ? this.localState : this.speakerState;
+      const { model, TensorCtor } = loaded;
+      this.srTensor ??= new TensorCtor(
+        "int64",
+        BigInt64Array.from([BigInt(SUBTITLE_SAMPLE_RATE)]),
+        [],
+      );
+      const prevState =
+        track === "local"
+          ? (this.localState ??= new TensorCtor("float32", new Float32Array(2 * 128), [2, 1, 128]))
+          : (this.speakerState ??= new TensorCtor("float32", new Float32Array(2 * 128), [
+              2,
+              1,
+              128,
+            ]));
       const result = await model({
-        input: new Tensor("float32", frame, [1, SUBTITLE_VAD_FRAME]),
+        input: new TensorCtor("float32", frame, [1, SUBTITLE_VAD_FRAME]),
         sr: this.srTensor,
         state: prevState,
       });
@@ -118,31 +184,73 @@ class AdaptiveSubtitleVad implements SubtitleVadScorer {
       return Number.isFinite(prob) ? Math.max(0, Math.min(1, prob)) : 0;
     } catch {
       return estimateEnergySpeechProbability(frame);
+    } finally {
+      if (leased) this.resourceGovernor?.onnxPool.release(ONNX_POOL_SUBTITLES_VAD_ID);
     }
   }
 
-  private loadModel(): Promise<SileroVadModel | null> {
+  private loadModel(): Promise<LoadedSubtitleVad | null> {
     if (this.modelPromise) return this.modelPromise;
     const vadRepo = HELPER_MODELS.vad.repo;
-    const missing = helperModelsMissing(["vad"], this.cacheDir, this.mayDownload);
-    if (missing.length > 0) {
-      this.modelPromise = Promise.resolve(null);
-      return this.modelPromise;
+    if (!this.customLoader) {
+      const missing = helperModelsMissing(["vad"], this.cacheDir, this.mayDownload);
+      if (missing.length > 0) {
+        this.modelPromise = Promise.resolve(null);
+        return this.modelPromise;
+      }
     }
-    this.modelPromise = loadFromVerifiedHub(
-      env,
-      {
-        repos: [vadRepo],
-        cacheDir: this.cacheDir,
-        mayDownload: this.mayDownload("vad"),
-      },
-      async () =>
-        (await AutoModel.from_pretrained(vadRepo, {
-          config: { model_type: "custom" } as never,
-          dtype: "fp32",
-        })) as unknown as SileroVadModel,
-    ).catch(() => null);
-    return this.modelPromise;
+    const loading = (async (): Promise<LoadedSubtitleVad | null> => {
+      await this.resourceGovernor?.onnxPool.prepareAllocation({
+        id: ONNX_POOL_SUBTITLES_VAD_ID,
+        label: "LiveSubtitles Silero VAD",
+        estimatedRamBytes: ESTIMATED_SUBTITLES_VAD_RAM_BYTES,
+      });
+      if (this.customLoader) {
+        const custom = await this.customLoader();
+        if (custom) {
+          this.resourceGovernor?.onnxPool.register({
+            id: ONNX_POOL_SUBTITLES_VAD_ID,
+            label: "LiveSubtitles Silero VAD",
+            owner: "liveSubtitles",
+            executionProvider: "cpu",
+            estimatedRamBytes: ESTIMATED_SUBTITLES_VAD_RAM_BYTES,
+            estimatedVramBytes: 0,
+            idleEvictMs: DEFAULT_ONNX_IDLE_EVICT_MS,
+            priority: 25,
+            dispose: () => this.dispose(),
+          });
+        }
+        return custom;
+      }
+      const { AutoModel, env, Tensor } = await loadTransformers();
+      const model = await loadFromVerifiedHub(
+        env,
+        {
+          repos: [vadRepo],
+          cacheDir: this.cacheDir,
+          mayDownload: this.mayDownload("vad"),
+        },
+        async () =>
+          (await AutoModel.from_pretrained(vadRepo, {
+            config: { model_type: "custom" } as never,
+            dtype: "fp32",
+          })) as unknown as SileroVadModel,
+      );
+      this.resourceGovernor?.onnxPool.register({
+        id: ONNX_POOL_SUBTITLES_VAD_ID,
+        label: "LiveSubtitles Silero VAD",
+        owner: "liveSubtitles",
+        executionProvider: "cpu",
+        estimatedRamBytes: ESTIMATED_SUBTITLES_VAD_RAM_BYTES,
+        estimatedVramBytes: 0,
+        idleEvictMs: DEFAULT_ONNX_IDLE_EVICT_MS,
+        priority: 25,
+        dispose: () => this.dispose(),
+      });
+      return { model, TensorCtor: Tensor };
+    })().catch(() => null);
+    this.modelPromise = loading;
+    return loading;
   }
 }
 
@@ -377,6 +485,8 @@ export interface LiveSubtitlesControllerOptions {
   spawnLocalMic?: EarsSpawn;
   /** Optional custom VAD scorer for deterministic tests. */
   vad?: SubtitleVadScorer;
+  /** Optional `ResourceGovernor` whose shared `onnxPool` tracks & caps Silero VAD RAM. */
+  resourceGovernor?: ResourceGovernor;
   /** Optional clock override for deterministic tests. */
   now?: () => number;
   /** Called whenever Settings-facing status changes. */
@@ -495,7 +605,9 @@ export class LiveSubtitlesController {
     this.platform = options.platform ?? process.platform;
     this.vad =
       options.vad ??
-      new AdaptiveSubtitleVad(options.modelsCacheDir, options.mayDownload ?? NEVER_DOWNLOAD);
+      new AdaptiveSubtitleVad(options.modelsCacheDir, options.mayDownload ?? NEVER_DOWNLOAD, {
+        resourceGovernor: options.resourceGovernor,
+      });
   }
 
   get overlayBackend(): LiveSubtitlesOverlayBackend {
@@ -746,7 +858,10 @@ export class LiveSubtitlesController {
     if (this.disposed) return;
     this.disposed = true;
     this.stopAllAndWipe("off", null);
-    await this.options.overlay.dispose().catch(() => undefined);
+    await Promise.allSettled([
+      this.vad.dispose?.() ?? Promise.resolve(),
+      this.options.overlay.dispose(),
+    ]);
   }
 
   private canProcessAudio(): boolean {

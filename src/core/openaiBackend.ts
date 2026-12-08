@@ -75,6 +75,125 @@ interface OpenAiToolSpec {
 
 const MAX_TOOL_STEPS = 8;
 
+const THINK_REJECTION_RE =
+  /chat_template_kwargs|enable_thinking|extra_body|unknown[\s_-]*field|unrecognized|additional[\s_-]*propert|extra_forbidden|unexpected[\s_-]*field/i;
+
+/**
+ * Strips `<think>...</think>` blocks and any unclosed trailing `<think>...` block in linear time
+ * (preserving ordinary text outside thinking tags).
+ */
+export function stripThinkingBlocks(raw: string): string {
+  if (!raw || !raw.toLowerCase().includes("<think>")) return raw;
+  return raw
+    .replace(/<think>[\s\S]*?<\/think>/gi, "")
+    .replace(/<think>[\s\S]*$/gi, "")
+    .replace(/^\s+/, "");
+}
+
+/**
+ * Stateful streaming filter that strips `<think>...</think>` blocks even when opening or
+ * closing tags arrive split across SSE chunk boundaries.
+ */
+export class StreamingThinkStripper {
+  private inThink = false;
+  private pending = "";
+  private sawVisible = false;
+  private trimLeadingAfterThink = false;
+  private _hadThinkBlocks = false;
+
+  get hadThinkBlocks(): boolean {
+    return this._hadThinkBlocks;
+  }
+
+  private emitVisible(text: string): string {
+    if (!text) return "";
+    if (!this.sawVisible && this.trimLeadingAfterThink) {
+      const trimmed = text.replace(/^\s+/, "");
+      if (!trimmed) return "";
+      this.trimLeadingAfterThink = false;
+      this.sawVisible = true;
+      return trimmed;
+    }
+    this.sawVisible = true;
+    return text;
+  }
+
+  push(chunk: string): string {
+    if (!chunk) return "";
+    let buf = this.pending + chunk;
+    this.pending = "";
+    let out = "";
+
+    while (buf.length > 0) {
+      if (this.inThink) {
+        const lower = buf.toLowerCase();
+        const closeIdx = lower.indexOf("</think>");
+        if (closeIdx !== -1) {
+          buf = buf.slice(closeIdx + "</think>".length);
+          this.inThink = false;
+          if (!this.sawVisible) this.trimLeadingAfterThink = true;
+          continue;
+        }
+        // Keep up to 7 trailing chars in case `</think>` spans across chunks.
+        const keep = Math.min(buf.length, "</think>".length - 1);
+        this.pending = buf.slice(buf.length - keep);
+        return out;
+      }
+
+      const lower = buf.toLowerCase();
+      const openIdx = lower.indexOf("<think>");
+      if (openIdx !== -1) {
+        out += this.emitVisible(buf.slice(0, openIdx));
+        buf = buf.slice(openIdx + "<think>".length);
+        this.inThink = true;
+        this._hadThinkBlocks = true;
+        continue;
+      }
+
+      // Check for a partial `<think>` prefix at the end of the buffer.
+      const lastLt = buf.lastIndexOf("<");
+      if (lastLt !== -1 && buf.length - lastLt < "<think>".length) {
+        const tail = buf.slice(lastLt).toLowerCase();
+        if ("<think>".startsWith(tail)) {
+          out += this.emitVisible(buf.slice(0, lastLt));
+          this.pending = buf.slice(lastLt);
+          return out;
+        }
+      }
+
+      out += this.emitVisible(buf);
+      return out;
+    }
+    return out;
+  }
+
+  flush(): string {
+    if (this.inThink) {
+      this.pending = "";
+      return "";
+    }
+    const rest = this.emitVisible(this.pending);
+    this.pending = "";
+    return rest;
+  }
+}
+
+function buildNoThinkRecoveryMessages(messages: readonly WireMessage[]): WireMessage[] {
+  const nudge =
+    "/no_think\nDo not output internal reasoning or <think> tags. Reply directly with the final answer now.";
+  const copy: WireMessage[] = messages.map((msg) => ({ ...msg }));
+  const first = copy[0];
+  if (first && first.role === "system") {
+    const existing = first.content ?? "";
+    first.content = existing.includes("/no_think")
+      ? `${existing}\n\nDo not output internal reasoning or <think> tags. Reply directly now.`
+      : `${nudge}\n\n${existing}`;
+  } else {
+    copy.unshift({ role: "system", content: nudge });
+  }
+  return copy;
+}
+
 function normalizeMappedIpv4(host: string): string {
   if (!host.startsWith("::ffff:")) return host;
   const rest = host.slice("::ffff:".length);
@@ -652,31 +771,102 @@ export async function openAiSideQuestionOutcome(
   const checked = classifyInferenceEndpoint(config.baseUrl);
   const model = config.model.trim();
   if (!checked.ok || !model) return { text: null, failure: "not configured" };
+  const safeFetch = sameOriginRedirectsOnly(fetchImpl);
+  let supportsThinkingToggle = true;
+
+  const sendRequest = async (
+    payload: Record<string, unknown>,
+  ): Promise<{ res: Response; errBody?: string }> => {
+    const post = (withThinkingToggle: boolean): Promise<Response> =>
+      safeFetch(`${checked.apiBaseUrl}/chat/completions`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...authHeaders(config.apiKey),
+        },
+        body: JSON.stringify(
+          withThinkingToggle
+            ? { ...payload, chat_template_kwargs: { enable_thinking: false } }
+            : payload,
+        ),
+        signal,
+      });
+
+    const triedToggle = supportsThinkingToggle;
+    let res = await post(triedToggle);
+    if (triedToggle && (res.status === 400 || res.status === 422)) {
+      const errBody = await res.text().catch(() => "");
+      if (THINK_REJECTION_RE.test(errBody)) {
+        supportsThinkingToggle = false;
+        res = await post(false);
+        return { res };
+      }
+      return { res, errBody };
+    }
+    return { res };
+  };
+
   try {
-    const res = await sameOriginRedirectsOnly(fetchImpl)(`${checked.apiBaseUrl}/chat/completions`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        ...authHeaders(config.apiKey),
-      },
-      body: JSON.stringify({
-        model,
-        messages: [
-          { role: "system", content: instructions },
-          { role: "user", content: text },
-        ],
-        temperature: 0.2,
-        max_tokens: 900,
-        stream: false,
-      }),
-      signal,
-    });
+    const basePayload: Record<string, unknown> = {
+      model,
+      messages: [
+        { role: "system", content: instructions },
+        { role: "user", content: text },
+      ],
+      temperature: 0.2,
+      max_tokens: 900,
+      stream: false,
+    };
+
+    const { res } = await sendRequest(basePayload);
     if (!res.ok) return { text: null, failure: `HTTP ${res.status}` };
     const data = (await res.json()) as {
-      choices?: { message?: { content?: string | null } }[];
+      choices?: {
+        message?: {
+          content?: string | null;
+          reasoning_content?: string | null;
+          reasoning?: string | null;
+        };
+      }[];
     };
-    const content = data.choices?.[0]?.message?.content;
-    return { text: typeof content === "string" ? content : null, failure: null };
+    const msg = data.choices?.[0]?.message;
+    const rawContent = typeof msg?.content === "string" ? msg.content : null;
+    const reasoningContent =
+      typeof msg?.reasoning_content === "string"
+        ? msg.reasoning_content
+        : typeof msg?.reasoning === "string"
+          ? msg.reasoning
+          : "";
+    const cleaned = rawContent !== null ? stripThinkingBlocks(rawContent) : null;
+    const spentInReasoning =
+      (cleaned === null || cleaned.trim().length === 0) &&
+      (reasoningContent.trim().length > 0 ||
+        (rawContent !== null && rawContent.toLowerCase().includes("<think>")));
+
+    if (spentInReasoning && !signal?.aborted) {
+      const recoverySystem = instructions.includes("/no_think")
+        ? `${instructions}\n\nAnswer directly with no reasoning or <think> tags.`
+        : `/no_think\nAnswer directly with no reasoning or <think> tags.\n\n${instructions}`;
+      const recovery = await sendRequest({
+        ...basePayload,
+        messages: [
+          { role: "system", content: recoverySystem },
+          { role: "user", content: text },
+        ],
+        max_tokens: 1_200,
+      });
+      if (recovery.res.ok) {
+        const recData = (await recovery.res.json()) as {
+          choices?: { message?: { content?: string | null } }[];
+        };
+        const recContent = recData.choices?.[0]?.message?.content;
+        if (typeof recContent === "string") {
+          return { text: stripThinkingBlocks(recContent), failure: null };
+        }
+      }
+    }
+
+    return { text: cleaned, failure: null };
   } catch (error) {
     return { text: null, failure: error };
   }
@@ -1022,10 +1212,7 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
     let res = await sendDecide(tryDisableThinking);
     if (tryDisableThinking && (res.status === 400 || res.status === 422)) {
       const errBody = await res.text().catch(() => "");
-      const rejectsThinkingField =
-        /chat_template_kwargs|enable_thinking|extra_body|unknown[\s_-]*field|unrecognized|additional[\s_-]*propert|extra_forbidden|unexpected[\s_-]*field/i.test(
-          errBody,
-        );
+      const rejectsThinkingField = THINK_REJECTION_RE.test(errBody);
       if (rejectsThinkingField) {
         this.supportsChatTemplateKwargs = false;
         res = await sendDecide(false);
@@ -1214,6 +1401,7 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
     tools: readonly OpenAiToolSpec[],
     options: ChatSessionPromptOptions,
     nameMap: OpenAiToolNameMap,
+    allowEmptyContentRetry = true,
   ): Promise<{
     text: string;
     toolCalls: { id: string; name: string; argumentsJson: string }[];
@@ -1234,19 +1422,41 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
       }
     }
 
-    const encodedBody = JSON.stringify(bodyPayload);
-    this.inputTokens += approxTokens(encodedBody);
+    const sendStep = (withThinkingToggle: boolean): Promise<Response> => {
+      const encodedBody = JSON.stringify(
+        withThinkingToggle
+          ? { ...bodyPayload, chat_template_kwargs: { enable_thinking: false } }
+          : bodyPayload,
+      );
+      this.inputTokens += approxTokens(encodedBody);
+      return this.fetchImpl(`${this.locality.apiBaseUrl}/chat/completions`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "text/event-stream",
+          ...authHeaders(this.config.apiKey),
+        },
+        body: encodedBody,
+        signal: options.signal,
+      });
+    };
 
-    const res = await this.fetchImpl(`${this.locality.apiBaseUrl}/chat/completions`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        accept: "text/event-stream",
-        ...authHeaders(this.config.apiKey),
-      },
-      body: encodedBody,
-      signal: options.signal,
-    });
+    // Invariants §3: disable thinking tokens by default on thinking-capable OpenAI-compatible
+    // servers, with graceful HTTP 400/422 retry fallback when strict third-party APIs reject
+    // `chat_template_kwargs`.
+    const tryDisableThinking = this.supportsChatTemplateKwargs;
+    let res = await sendStep(tryDisableThinking);
+    if (tryDisableThinking && (res.status === 400 || res.status === 422)) {
+      const errBody = await res.text().catch(() => "");
+      if (THINK_REJECTION_RE.test(errBody)) {
+        this.supportsChatTemplateKwargs = false;
+        res = await sendStep(false);
+      } else {
+        throw new Error(
+          `OpenAI-compatible server (${this.locality.host}) returned HTTP ${res.status}${errBody ? `: ${errBody.slice(0, 180)}` : ""}`,
+        );
+      }
+    }
 
     if (!res.ok) {
       const detail = await res.text().catch(() => "");
@@ -1261,16 +1471,21 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
         choices?: {
           message?: {
             content?: string | null;
+            reasoning_content?: string | null;
+            reasoning?: string | null;
             tool_calls?: { id?: string; function?: { name?: string; arguments?: string } }[];
           };
         }[];
       };
       const msg = data.choices?.[0]?.message;
-      const text = typeof msg?.content === "string" ? msg.content : "";
-      if (text) {
-        this.outputTokens += approxTokens(text);
-        options.onTextChunk?.(text);
-      }
+      const rawContent = typeof msg?.content === "string" ? msg.content : "";
+      const reasoningContent =
+        typeof msg?.reasoning_content === "string"
+          ? msg.reasoning_content
+          : typeof msg?.reasoning === "string"
+            ? msg.reasoning
+            : "";
+      const text = stripThinkingBlocks(rawContent);
       const calls = Array.isArray(msg?.tool_calls)
         ? msg.tool_calls
             .filter((c) => typeof c.function?.name === "string" && c.function.name.length > 0)
@@ -1280,13 +1495,32 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
               argumentsJson: c.function?.arguments ?? "{}",
             }))
         : [];
+      const spentInReasoning =
+        text.trim().length === 0 &&
+        calls.length === 0 &&
+        (reasoningContent.trim().length > 0 || rawContent.toLowerCase().includes("<think>"));
+      if (spentInReasoning && allowEmptyContentRetry && !options.signal?.aborted) {
+        return this.streamOneStep(
+          buildNoThinkRecoveryMessages(messages),
+          tools,
+          { ...options, maxTokens: Math.max(options.maxTokens ?? 1024, 1536) },
+          nameMap,
+          false,
+        );
+      }
+      if (text) {
+        this.outputTokens += approxTokens(text);
+        options.onTextChunk?.(text);
+      }
       return { text, toolCalls: calls };
     }
 
     const reader = res.body.getReader();
     const decoder = new TextDecoder("utf-8");
+    const thinkStripper = new StreamingThinkStripper();
     let buffer = "";
     let fullText = "";
+    let sawReasoningContent = false;
     const toolAcc = new Map<number, { id: string; name: string; args: string }>();
 
     const handleLine = (line: string): void => {
@@ -1306,10 +1540,24 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
       const delta = first["delta"] as Record<string, unknown> | undefined;
       if (!delta) return;
 
+      const reasoningDelta =
+        typeof delta["reasoning_content"] === "string"
+          ? delta["reasoning_content"]
+          : typeof delta["reasoning"] === "string"
+            ? delta["reasoning"]
+            : "";
+      if (reasoningDelta.length > 0) {
+        sawReasoningContent = true;
+        this.outputTokens += approxTokens(reasoningDelta);
+      }
+
       if (typeof delta["content"] === "string" && delta["content"].length > 0) {
-        fullText += delta["content"];
-        this.outputTokens += approxTokens(delta["content"]);
-        options.onTextChunk?.(delta["content"]);
+        const visible = thinkStripper.push(delta["content"]);
+        if (visible.length > 0) {
+          fullText += visible;
+          this.outputTokens += approxTokens(visible);
+          options.onTextChunk?.(visible);
+        }
       }
 
       const deltaTools = Array.isArray(delta["tool_calls"]) ? delta["tool_calls"] : [];
@@ -1357,6 +1605,13 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
       reader.releaseLock();
     }
 
+    const tail = thinkStripper.flush();
+    if (tail.length > 0) {
+      fullText += tail;
+      this.outputTokens += approxTokens(tail);
+      options.onTextChunk?.(tail);
+    }
+
     const toolCalls = [...toolAcc.entries()]
       .sort(([a], [b]) => a - b)
       .filter(([, entry]) => entry.name.length > 0)
@@ -1365,6 +1620,24 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
         name: entry.name,
         argumentsJson: entry.args || "{}",
       }));
+
+    // Safe 1-shot recovery when a thinking-mode server spends all tokens in `reasoning_content`
+    // or `<think>` blocks leaving `delta.content === ""` and no tool calls (never loops infinitely).
+    if (
+      allowEmptyContentRetry &&
+      !options.signal?.aborted &&
+      fullText.trim().length === 0 &&
+      toolCalls.length === 0 &&
+      (sawReasoningContent || thinkStripper.hadThinkBlocks)
+    ) {
+      return this.streamOneStep(
+        buildNoThinkRecoveryMessages(messages),
+        tools,
+        { ...options, maxTokens: Math.max(options.maxTokens ?? 1024, 1536) },
+        nameMap,
+        false,
+      );
+    }
 
     return { text: fullText, toolCalls };
   }

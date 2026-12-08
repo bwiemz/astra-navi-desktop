@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import sharp from "sharp";
+import { loadSharp } from "./lazySharp.ts";
 import type { AstraDaemon, DaemonSubsystemContext } from "../daemon/runtime.ts";
 import { AttentionArbiter, detectFocusContext, type AttentionSignals } from "./attention.ts";
 import { takeAwayMessage } from "./awayMessage.ts";
@@ -1374,6 +1374,7 @@ export function createStationCameraTransport(
       description = seen.description;
       ocrText = seen.text;
     } else {
+      const sharp = await loadSharp();
       const meta = await sharp(uploaded.data, { limitInputPixels: 25_000_000 }).metadata();
       width = meta.width && meta.width > 0 ? meta.width : undefined;
       height = meta.height && meta.height > 0 ? meta.height : undefined;

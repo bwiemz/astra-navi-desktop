@@ -4,6 +4,7 @@ import { z } from "zod";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
+import type { Initiative, ShipEvent } from "./initiative.ts";
 import { SealedDocument } from "./sealedFile.ts";
 
 /**
@@ -36,6 +37,32 @@ export interface Routine {
   usualTime: string;
   /** On how many different days of the last two weeks it was done near that time. */
   days: number;
+}
+
+/**
+ * 1-shot habit -> human-ratified `WorkflowRunner` skill offer (`SA-3` Calm Tactical Whisper #3).
+ * Never auto-executes; fires at most once per routine via `RoutineWatch.markOffered()`.
+ */
+export interface RoutineWorkflowOffer {
+  routineId: string;
+  title: string;
+  usualTime: string;
+  days: number;
+  suggestedSkillSlug: string;
+  /** Always true: human ratification is strictly required before saving or running. */
+  readonly requiresHumanRatification: true;
+  /** Always false: a noticed habit NEVER auto-executes without explicit approval. */
+  readonly autoExecute: false;
+  event: ShipEvent;
+}
+
+function slugifyRoutineTitle(title: string, fallbackId: string): string {
+  const slug = title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40);
+  return slug || `routine-${fallbackId.replace(/[^a-z0-9_-]/gi, "").slice(0, 24) || "skill"}`;
 }
 
 /** The middle of a set of times of day, where 23:50 and 00:10 are twenty minutes apart. */
@@ -124,6 +151,73 @@ export class RoutineWatch {
     await this.persist();
   }
 
+  /** True when this routine has already been offered once. */
+  wasOffered(id: string): boolean {
+    return this.data.offered.includes(id);
+  }
+
+  /** Formats a 3x recurring manual task as a 1-click human-ratified `WorkflowRunner` skill offer. */
+  static describeRoutine(routine: Routine, userAddress?: string): string {
+    return describeRoutine(routine, userAddress);
+  }
+
+  /** Instance convenience wrapper for `describeRoutine()`. */
+  describeRoutine(routine: Routine, userAddress?: string): string {
+    return describeRoutine(routine, userAddress);
+  }
+
+  /**
+   * Builds a 1-click human-ratified `WorkflowRunner` skill offer payload for a noticed routine.
+   * Strictly sets `requiresHumanRatification: true` and `autoExecute: false`.
+   */
+  buildRatifiedWorkflowOffer(routine: Routine, userAddress?: string): RoutineWorkflowOffer {
+    const safeTitle = routine.title.replace(/[\r\n\t]+/g, " ").replace(/["\u201c\u201d]/g, "'").trim();
+    const suggestedSkillSlug = slugifyRoutineTitle(safeTitle, routine.id);
+    const text = describeRoutine(routine, userAddress);
+    const plain = `You've done "${safeTitle}" around ${routine.usualTime} on ${routine.days} days — save as a 1-click ratified WorkflowRunner skill (${suggestedSkillSlug})? (Requires your approval; never auto-runs.)`;
+    return {
+      routineId: routine.id,
+      title: safeTitle,
+      usualTime: routine.usualTime,
+      days: routine.days,
+      suggestedSkillSlug,
+      requiresHumanRatification: true,
+      autoExecute: false,
+      event: {
+        kind: "routine",
+        proactiveCategory: "routine",
+        urgency: "digestible",
+        requested: false,
+        outsideText: false,
+        key: `routine-offer:${routine.id}`,
+        text,
+        plain,
+      },
+    };
+  }
+
+  /**
+   * Raises 1-shot human-ratified `WorkflowRunner` skill offers for all unoffered routines via
+   * `Initiative`, immediately marking each offered via `markOffered()` so it fires at most once
+   * and NEVER auto-executes.
+   */
+  async offerPendingRoutines(
+    initiative: Pick<Initiative, "raise">,
+    options: { now?: Date; userAddress?: string } = {},
+  ): Promise<RoutineWorkflowOffer[]> {
+    const due = this.found(options.now ?? new Date());
+    const offered: RoutineWorkflowOffer[] = [];
+    for (const routine of due) {
+      const offer = this.buildRatifiedWorkflowOffer(routine, options.userAddress);
+      const accepted = initiative.raise(offer.event);
+      if (accepted) {
+        await this.markOffered(routine.id);
+        offered.push(offer);
+      }
+    }
+    return offered;
+  }
+
   /** Forgets a task that no longer has a note. */
   async drop(id: string): Promise<void> {
     if (!(id in this.data.seen)) return;
@@ -149,11 +243,17 @@ export class RoutineWatch {
   }
 }
 
-/** What she is told when a routine shows up, so she can offer it in her own words. */
+/**
+ * What she is told when a 3x recurring habit shows up, offering a 1-click human-ratified
+ * `WorkflowRunner` skill (or daily reminder). Never auto-executes; fires at most once via
+ * `RoutineWatch.markOffered()`.
+ */
 export function describeRoutine(routine: Routine, userAddress?: string): string {
   const lead = replaceInternalCaptain(
     `You have noticed a habit. On ${routine.days} different days in the last two weeks, around ${routine.usualTime}, Captain asked you to:`,
     userAddress,
   );
-  return `${lead} "${routine.title}". Mention that you noticed, and offer, in one or two sentences, to remind them about it every day at that time. Ask; do not assume. If they say yes, set a daily reminder then.`;
+  const safeTitle = routine.title.replace(/[\r\n\t]+/g, " ").replace(/["\u201c\u201d]/g, "'").trim();
+  const slug = slugifyRoutineTitle(safeTitle, routine.id);
+  return `${lead} "${safeTitle}". Mention that you noticed, and offer in one or two sentences to save it as a 1-click human-ratified WorkflowRunner skill ("${slug}") or a daily reminder at that time. Ask for explicit human ratification first — NEVER auto-execute or activate it without confirmation.`;
 }

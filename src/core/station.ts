@@ -15,6 +15,7 @@ import { createServer, type Server } from "node:https";
 import { createServer as createDoor, isIP, type Server as Door, type Socket } from "node:net";
 import { networkInterfaces } from "node:os";
 import { join } from "node:path";
+import type { Duplex } from "node:stream";
 import type { TLSSocket } from "node:tls";
 import type { Mood } from "../shared/ipc.ts";
 import {
@@ -86,6 +87,7 @@ import {
 } from "./moodStream.ts";
 import type { PostureHint } from "./multimodal.ts";
 import { isPrivateIpv4 } from "./permissions.ts";
+import { parseIpv6Groups } from "./workerMesh.ts";
 import type { CameraBorrowPurpose } from "./phone.ts";
 import { startMdnsAdvertiser, type MdnsAdvertiserHandle } from "./mdns.ts";
 import type { PinnedMissionView } from "./missionPlan.ts";
@@ -98,6 +100,26 @@ import { generateSelfSignedCertPem, writeSelfSignedCertFiles } from "./selfSigne
 import { FRESH_AUTH_MAX_AGE_MS, StationAccount } from "./stationAccount.ts";
 import { stationPage } from "./stationPage.ts";
 import {
+  AUDIO_WORKLET_SCRIPT,
+  COMPANION_CAPABILITIES,
+  COMPANION_PROTOCOL_VERSION,
+  createRemoteVoiceAuthContext,
+  isRemoteVoiceToolAllowed,
+  MAX_VOICE_WS_FRAME_BYTES,
+  MIN_COMPANION_PROTOCOL_VERSION,
+  StationVoiceStreamServer,
+  VOICE_WS_CLOSE_UNAUTHORIZED,
+  VOICE_WS_PROTOCOL,
+  VOICE_WS_TICKET_PREFIX,
+  type CompanionCapability,
+  type RemoteVoiceTurnAuthContext,
+  type VoiceStreamAudioFrame,
+  type VoiceStreamTurnContext,
+  type VoiceStreamTurnHandler,
+  type VoiceStreamTurnResult,
+  type VoiceUpgradeAuthResult,
+} from "./stationVoiceStream.ts";
+import {
   OfflinePhoneTurnInputSchema,
   type MemorySyncBridge,
   type OfflinePhoneTurnInput,
@@ -105,7 +127,26 @@ import {
   type OfflineTurnSyncResult,
 } from "./sync/memorySyncBridge.ts";
 import type { ShownTrace } from "./trace.ts";
-import { decodeAudioTo16kMono, MAX_VOICE_BYTES } from "./voiceWav.ts";
+import {
+  decodeAudioTo16kMono,
+  decodeOpusFramesTo16kMono,
+  MAX_VOICE_BYTES,
+} from "./voiceWav.ts";
+
+export {
+  COMPANION_CAPABILITIES,
+  COMPANION_PROTOCOL_VERSION,
+  createRemoteVoiceAuthContext,
+  isRemoteVoiceToolAllowed,
+  MAX_VOICE_WS_FRAME_BYTES,
+  MIN_COMPANION_PROTOCOL_VERSION,
+  type CompanionCapability,
+  type RemoteVoiceTurnAuthContext,
+  type VoiceStreamAudioFrame,
+  type VoiceStreamTurnContext,
+  type VoiceStreamTurnHandler,
+  type VoiceStreamTurnResult,
+};
 
 /**
  * Her station: a small page she serves on the home network, so Captain's other devices
@@ -313,6 +354,29 @@ export type StationEvent =
       bytes: number;
     };
 
+export interface DeviceRevokedEvent {
+  readonly deviceId: string;
+  readonly revokedAtMs: number;
+  readonly reason: string;
+  readonly deviceName?: string;
+}
+
+export interface RevokeDeviceEverywhereOptions {
+  readonly reason?: string;
+}
+
+export interface RevokeDeviceEverywhereResult {
+  readonly ok: true;
+  readonly deviceId: string;
+  readonly existed: boolean;
+  readonly revokedAtMs: number;
+  readonly reason: string;
+  readonly droppedSseStreams: number;
+  readonly droppedVoiceStreams: number;
+  readonly elapsedMs: number;
+  readonly hookNotified: boolean;
+}
+
 export interface StationDeps {
   /** A private folder for the certificate, its key and the list of paired devices. */
   dir: string;
@@ -449,6 +513,52 @@ export interface StationDeps {
   localAddresses?(): string[];
   /** Advertise `_astranavi._tcp.local` over mDNS while running (default true outside mocked certs). */
   mdns?: boolean;
+  /** Optional initial `handsOff` state (blocks remote voice stream upgrades until cleared). */
+  handsOff?: boolean;
+  /** Optional external `handsOff` predicate evaluated alongside `station.setHandsOff()`. */
+  isHandsOff?(): boolean;
+  /** Optional GameWatch predicate; when true, voice streams switch to the 0-VRAM `cpu_fast` lane. */
+  isGameActive?(): boolean;
+  /**
+   * Optional handler for finalized `/api/voice/stream` turns.
+   * Receives `{ auth: { authSource: "remote_voice", voiceDerivedProfile: true, audioTaint: true } }`,
+   * `preferZeroVramTts`, and a live `AbortSignal` triggered immediately on barge-in `interrupt`.
+   */
+  onVoiceStreamTurn?: VoiceStreamTurnHandler;
+  /** Optional custom decoder turning streamed raw Opus frames into 16 kHz mono float32 PCM. */
+  decodeOpusFrames?(
+    packets: readonly Buffer[],
+    opts: { sampleRate: number; frameMs: number; signal: AbortSignal },
+  ): Promise<Float32Array>;
+  /** Optional voice reply synthesizer returning binary reply frames streamed before `reply-end`. */
+  synthesizeVoiceReply?(
+    replyText: string,
+    opts: {
+      codec: "opus" | "pcm16";
+      sampleRate: 48_000 | 16_000;
+      frameMs: number;
+      preferZeroVramTts: boolean;
+      signal: AbortSignal;
+    },
+  ): Promise<AsyncIterable<Uint8Array> | Iterable<Uint8Array> | null>;
+  /** Optional per-frame streaming callback invoked as 20 ms Opus/PCM16 frames arrive over WSS. */
+  onVoiceStreamFrame?(
+    frame: VoiceStreamAudioFrame,
+    meta: {
+      device: PairedDevice;
+      turnId: string;
+      codec: "opus" | "pcm16";
+      sampleRate: 48_000 | 16_000;
+      frameMs: number;
+    },
+  ): void;
+  /** Optional override for the voice WebSocket ping/pong heartbeat interval (default 20 s). */
+  voiceStreamHeartbeatMs?: number;
+  /**
+   * Injectable hook invoked by `station.revokeDeviceEverywhere()` so callers (e.g. `PeerStateSyncEngine`)
+   * can gossip revocation across peers without tight coupling.
+   */
+  onDeviceRevoked?(event: DeviceRevokedEvent): void | Promise<void>;
 }
 
 export type CompanionMeshTransport = "lan" | "tailscale" | "wireguard" | "loopback";
@@ -810,24 +920,40 @@ function plainAddress(address: string): string {
 
 /**
  * True for a caller on this computer or on the local network: the only ones she answers.
- * The ranges are the ones home networks and private VPN meshes use; anything else,
- * including every address on the public internet, is refused before it can say a word.
+ * Allows loopback (127.0.0.0/8, ::1), RFC 1918 private IPv4 (10/8, 172.16/12, 192.168/16),
+ * RFC 6598 CGNAT / Tailscale IPv4 (100.64/10), and RFC 4193 ULA IPv6 (fc00::/7, including
+ * Tailscale IPv6 fd7a:115c:a1e0::/48). Strictly rejects IPv4 link-local/metadata (169.254/16),
+ * IPv6 link-local (fe80::/10), multicast (ff00::/8), and all public addresses.
  */
 export function isAllowedClient(address: string | undefined): boolean {
   if (!address) return false;
-  if (address === "::1") return true;
-  const plain = plainAddress(address);
-  if (isIP(plain) !== 4 || !isPrivateIpv4(plain)) return false;
-  const [a, b] = plain.split(".").map(Number);
-  if (a === undefined || b === undefined) return false;
-  return (
-    a === 127 ||
-    a === 10 ||
-    (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 168) ||
-    (a === 169 && b === 254) ||
-    (a === 100 && b >= 64 && b <= 127) // private VPN meshes hand out these
-  );
+  const trimmed = address.trim();
+  if (!trimmed) return false;
+  if (trimmed === "::1") return true;
+  const plain = plainAddress(trimmed);
+  const family = isIP(plain);
+  if (family === 4) {
+    if (!isPrivateIpv4(plain)) return false;
+    const [a, b] = plain.split(".").map(Number);
+    if (a === undefined || b === undefined) return false;
+    return (
+      a === 127 ||
+      a === 10 ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127) // private VPN meshes hand out these
+    );
+  }
+  if (family === 6) {
+    const groups = parseIpv6Groups(plain);
+    if (!groups) return false;
+    const [g0 = 0, g1 = 0, g2 = 0, g3 = 0, g4 = 0, g5 = 0, g6 = 0, g7 = 0] = groups;
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && g7 === 1) {
+      return true;
+    }
+    return (g0 & 0xfe00) === 0xfc00;
+  }
+  return false;
 }
 
 const TAILSCALE_MAGICDNS_RE =
@@ -842,10 +968,41 @@ function isTailscaleCgnatIp(ip: string): boolean {
   return a === 100 && b !== undefined && b >= 64 && b <= 127;
 }
 
+function isTailscaleIpv6(ip: string): boolean {
+  const clean = ip.trim().replace(/^\[(.*)\]$/, "$1").toLowerCase();
+  if (isIP(clean) !== 6) return false;
+  const groups = parseIpv6Groups(clean);
+  return (
+    groups !== null &&
+    groups[0] === 0xfd7a &&
+    groups[1] === 0x115c &&
+    groups[2] === 0xa1e0
+  );
+}
+
+function isTailscaleMeshIp(ip: string): boolean {
+  return isTailscaleCgnatIp(ip) || isTailscaleIpv6(ip);
+}
+
 function isLoopbackIp(ip: string): boolean {
   if (ip === "::1") return true;
-  if (isIP(ip) !== 4) return false;
-  return ip.startsWith("127.");
+  const family = isIP(ip);
+  if (family === 4) return ip.startsWith("127.");
+  if (family === 6) {
+    const groups = parseIpv6Groups(ip);
+    return (
+      groups !== null &&
+      groups[0] === 0 &&
+      groups[1] === 0 &&
+      groups[2] === 0 &&
+      groups[3] === 0 &&
+      groups[4] === 0 &&
+      groups[5] === 0 &&
+      groups[6] === 0 &&
+      groups[7] === 1
+    );
+  }
+  return false;
 }
 
 function isWireGuardLocalAddress(ip: string): boolean {
@@ -876,16 +1033,16 @@ export function classifyCompanionTransport(
     return "wireguard";
   }
   if (
-    (hostName && (TAILSCALE_MAGICDNS_RE.test(hostName) || isTailscaleCgnatIp(hostName))) ||
-    (caller && isTailscaleCgnatIp(caller)) ||
-    (local && isTailscaleCgnatIp(local))
+    (hostName && (TAILSCALE_MAGICDNS_RE.test(hostName) || isTailscaleMeshIp(hostName))) ||
+    (caller && isTailscaleMeshIp(caller)) ||
+    (local && isTailscaleMeshIp(local))
   ) {
     return "tailscale";
   }
   if (!caller || isLoopbackIp(caller)) {
     if (
       hostName &&
-      isIP(hostName) === 4 &&
+      isIP(hostName) !== 0 &&
       !isLoopbackIp(hostName) &&
       isAllowedClient(hostName)
     ) {
@@ -1080,6 +1237,8 @@ const HANDOVER_MS = 2 * 60_000;
 const TAKEOVER_MS = 5 * 60_000;
 const DOOR_PLACES_PER_ADDRESS = 12;
 const APP_PASS_MS = 2 * 60_000;
+const VOICE_TICKET_MS = 30_000;
+const MAX_VOICE_TICKETS = 32;
 
 const PLAIN_HEADERS = {
   "Cache-Control": "no-store",
@@ -1329,12 +1488,22 @@ export class Station {
   >();
   /** Bounded replay-protection set for client-supplied `/api/command` nonces. */
   private readonly commandNonces = new Map<string, number>();
+  /** Local hands-off flag enforced synchronously on voice stream upgrades and live sockets. */
+  private handsOffActive = false;
+  /** Short-lived single-use browser WebSocket tickets minted by `POST /api/voice/ticket`. */
+  private readonly voiceTickets = new Map<
+    string,
+    { deviceId: string; session: string; expiresAt: number }
+  >();
+  /** Zero-dep RFC 6455 20 ms Opus/PCM16 voice stream server sharing Station's TLS listener. */
+  private readonly voiceStreamServer: StationVoiceStreamServer;
 
   /** The paired devices: sealed when there is a store, otherwise `devices.json` in `dir`. */
   private readonly devicesDocument: SealedDocument;
 
   constructor(deps: StationDeps) {
     this.deps = deps;
+    this.handsOffActive = deps.handsOff === true;
     this.account = new StationAccount({
       dir: deps.dir,
       now: () => this.now(),
@@ -1386,6 +1555,18 @@ export class Station {
           this.setMood(mood, postureHint);
         },
       });
+    this.voiceStreamServer = new StationVoiceStreamServer({
+      authenticateUpgrade: (request, socket) => this.authenticateVoiceUpgrade(request, socket),
+      onUpgraded: (socket) => this.releaseDoorSlotForUpgradedSocket(socket),
+      isSessionAlive: (deviceId, session) =>
+        this.stored.some((d) => d.id === deviceId) && this.account.alive(deviceId, session),
+      isHandsOff: () => this.isHandsOff(),
+      isGameActive: () => this.isGameActive(),
+      onTurn: (turn) => this.handleVoiceStreamTurn(turn),
+      onFrame: (frame, meta) => this.deps.onVoiceStreamFrame?.(frame, meta),
+      heartbeatMs: deps.voiceStreamHeartbeatMs,
+      now: () => this.now(),
+    });
     this.bindCompanionListeners();
   }
 
@@ -1590,6 +1771,9 @@ export class Station {
     authenticatedSession: boolean;
     welcomeBack: ReturnType<CompanionSenses["presenceSnapshot"]>["lastWelcomeBack"];
     meshStatus: CompanionMeshStatus | null;
+    protocolVersion: number;
+    minCompanionProtocolVersion: number;
+    capabilities: readonly CompanionCapability[];
     timestamp: string;
   } {
     const moodSnap = this.moodStateChannel.snapshot();
@@ -1624,7 +1808,7 @@ export class Station {
       recoveryProposals: includePrivate ? pendingRecoveries : [],
       dndActive: dnd.dndActive,
       dndReasons: dnd.reasons,
-      gameActive: dnd.gameActive,
+      gameActive: dnd.gameActive || this.deps.isGameActive?.() === true,
       gameName: dnd.gameName,
       presence: {
         state: pres.state,
@@ -1639,6 +1823,9 @@ export class Station {
       authenticatedSession: includePrivate,
       welcomeBack: includePrivate ? pres.lastWelcomeBack : null,
       meshStatus: isOwner ? this.buildMeshStatus(context) : null,
+      protocolVersion: COMPANION_PROTOCOL_VERSION,
+      minCompanionProtocolVersion: MIN_COMPANION_PROTOCOL_VERSION,
+      capabilities: [...COMPANION_CAPABILITIES],
       timestamp: new Date(this.now()).toISOString(),
     };
   }
@@ -1647,12 +1834,57 @@ export class Station {
     return this.deps.now?.() ?? Date.now();
   }
 
+  /** True when `handsOff` is active via `setHandsOff(true)` or the external `isHandsOff` hook. */
+  isHandsOff(): boolean {
+    return this.handsOffActive || this.deps.isHandsOff?.() === true;
+  }
+
+  /**
+   * Toggles `handsOff` on the station. Enabling `handsOff` immediately blocks new voice upgrades
+   * (`403 { error: "hands-off" }`) and closes + destroys active voice WS sockets in `< 50 ms`.
+   */
+  setHandsOff(off: boolean): void {
+    this.handsOffActive = off;
+    if (off) {
+      this.voiceTickets.clear();
+      this.dropVoiceStreams("hands-off");
+    }
+  }
+
+  /** Immediately closes + destroys all active `/api/voice/stream` WebSocket connections (`< 50 ms`). */
+  dropVoiceStreams(reason = "hands-off"): number {
+    return this.voiceStreamServer.dropAll(reason);
+  }
+
+  /** Returns the count of currently open authenticated `/api/voice/stream` connections. */
+  activeVoiceStreamCount(): number {
+    return this.voiceStreamServer.activeCount();
+  }
+
+  /** Returns active SSE + voice WebSocket stream counts for a paired device (for Trust Ledger badges). */
+  activeStreamsForDevice(deviceId: string): { sseCount: number; voiceCount: number } {
+    let sseCount = 0;
+    for (const stream of this.streams) {
+      if (stream.deviceId === deviceId) sseCount += 1;
+    }
+    return {
+      sseCount,
+      voiceCount: this.voiceStreamServer.activeCountForDevice(deviceId),
+    };
+  }
+
+  private isGameActive(): boolean {
+    return this.deps.isGameActive?.() === true || this.companionSensesInstance.dndState().gameActive;
+  }
+
   /**
    * Sets the name and password devices sign in with. Done at the PC only. Everyone
    * signed in is signed out, and every open connection closed: they sign in again.
    */
   async setAccount(username: string, password: string): Promise<void> {
     await this.account.set(username, password);
+    this.voiceTickets.clear();
+    this.voiceStreamServer.dropAll("signed-out", VOICE_WS_CLOSE_UNAUTHORIZED);
     for (const stream of [...this.streams]) {
       this.write(stream, { type: "signed-out" });
       this.closeStream(stream);
@@ -1689,7 +1921,14 @@ export class Station {
     if (sealed) await rmdir(dir).catch(() => undefined);
 
     const server = createServer(
-      { cert, key, minVersion: "TLSv1.2", handshakeTimeout: 10_000 },
+      {
+        cert,
+        key,
+        minVersion: "TLSv1.2",
+        handshakeTimeout: 10_000,
+        requestCert: true,
+        rejectUnauthorized: false,
+      },
       (request, response) => {
         this.handle(request, response)
           .catch((error: unknown) => answerFailure(request, response, error))
@@ -1708,6 +1947,9 @@ export class Station {
     });
     server.on("clientError", (_error, socket) => socket.destroy());
     server.on("tlsClientError", () => undefined);
+    server.on("upgrade", (request, socket, head) => {
+      this.voiceStreamServer.handleUpgrade(request, socket, head);
+    });
 
     const door = createDoor((socket) => this.greet(socket, server));
     door.maxConnections = 48;
@@ -1818,10 +2060,12 @@ export class Station {
     this.appPasses.clear();
     this.handovers.clear();
     this.takeovers.clear();
+    this.voiceTickets.clear();
     this.pendingCameraRequests.clear();
     this.commandNonces.clear();
     this.knownPcOnlyApprovalIds.clear();
     this.knownPcOnlyRecoveryIds.clear();
+    this.voiceStreamServer.dropAll("station-stopped");
     for (const waiter of this.cameraWaiters.values()) {
       clearTimeout(waiter.timer);
       waiter.cleanup?.();
@@ -1895,18 +2139,106 @@ export class Station {
     return true;
   }
 
+  private purgeDeviceEphemeralTokens(deviceId: string): void {
+    this.takeovers.delete(deviceId);
+    for (const [code, entry] of this.handovers) {
+      if (entry.deviceId === deviceId) this.handovers.delete(code);
+    }
+    for (const [ticket, entry] of this.voiceTickets) {
+      if (entry.deviceId === deviceId) this.voiceTickets.delete(ticket);
+    }
+    for (const [requestId, entry] of [...this.pendingCameraRequests.entries()]) {
+      if (entry.deviceId === deviceId) {
+        this.cancelCameraRequest(requestId, "Device revoked.");
+      }
+    }
+  }
+
   /** Unpairs a device: its token stops working at once and its open connections are closed. */
   async forget(id: string): Promise<void> {
     const before = this.stored.length;
     this.stored = this.stored.filter((device) => device.id !== id);
-    this.takeovers.delete(id);
+    this.purgeDeviceEphemeralTokens(id);
     for (const stream of [...this.streams]) {
       if (stream.deviceId === id) this.closeStream(stream);
     }
+    this.voiceStreamServer.dropDevice(id, "revoked", VOICE_WS_CLOSE_UNAUTHORIZED);
     await this.account.forgetDevice(id);
     if (this.stored.length === before) return;
     await this.saveDevices();
     this.deps.onDevicesChanged?.();
+  }
+
+  /**
+   * Atomically revokes a paired device everywhere within `< 100 ms`:
+   * (a) drops ALL active SSE streams (`/events`, `/api/mood/stream`) and active `wss://` voice streams,
+   * (b) purges all `StationAccount` sessions + biometric unlock keys for the device,
+   * (c) forgets the device credential from `Station` immediately, and
+   * (d) invokes the optional `onDeviceRevoked` hook (e.g. for `PeerStateSyncEngine` revocation gossip).
+   */
+  async revokeDeviceEverywhere(
+    deviceId: string,
+    opts?: RevokeDeviceEverywhereOptions,
+  ): Promise<RevokeDeviceEverywhereResult> {
+    const startedAt = performance.now();
+    const revokedAtMs = this.now();
+    const reason = opts?.reason?.trim() || "owner-revoke-everywhere";
+    const existing = this.stored.find((device) => device.id === deviceId);
+    const existed = existing !== undefined;
+
+    // 1. Synchronously invalidate credentials, ephemeral tickets/handovers, and all active sockets.
+    this.stored = this.stored.filter((device) => device.id !== deviceId);
+    this.purgeDeviceEphemeralTokens(deviceId);
+
+    let droppedSseStreams = 0;
+    for (const stream of [...this.streams]) {
+      if (stream.deviceId === deviceId) {
+        this.closeStream(stream);
+        droppedSseStreams += 1;
+      }
+    }
+    const droppedVoiceStreams = this.voiceStreamServer.dropDevice(
+      deviceId,
+      "revoked",
+      VOICE_WS_CLOSE_UNAUTHORIZED,
+    );
+
+    // 2. Purge all StationAccount sessions + biometric unlock keys for this device.
+    await this.account.forgetDevice(deviceId);
+
+    // 3. Persist removed credential and notify local listeners.
+    if (existed) {
+      await this.saveDevices();
+      this.deps.onDevicesChanged?.();
+    }
+
+    // 4. Invoke optional revocation gossip hook (never rolls back local revocation on failure).
+    let hookNotified = false;
+    if (this.deps.onDeviceRevoked) {
+      try {
+        await this.deps.onDeviceRevoked({
+          deviceId,
+          revokedAtMs,
+          reason,
+          ...(existing ? { deviceName: existing.name } : {}),
+        });
+        hookNotified = true;
+      } catch (error) {
+        console.warn("[station] onDeviceRevoked hook failed:", error);
+      }
+    }
+
+    return {
+      ok: true,
+      deviceId,
+      existed,
+      revokedAtMs,
+      reason,
+      droppedSseStreams,
+      droppedVoiceStreams,
+      elapsedMs: Math.max(0, performance.now() - startedAt),
+      hookNotified,
+    };
   }
 
   /** Puts a mission's question before every signed-in owner device that is connected. */
@@ -2200,6 +2532,7 @@ export class Station {
     if (route === "GET /manifest.webmanifest") return this.sendManifest(response);
     if (route === "GET /apple-touch-icon.png") return await this.sendTouchIcon(response);
     if (route === "GET /sw.js") return this.sendServiceWorker(response);
+    if (route === "GET /audio-worklet.js") return this.sendAudioWorklet(response);
     if (route === "POST /pair") return this.pair(request, response, address);
     if (route === "POST /api/federation") return this.receiveFederation(request, response);
     const pass = /^\/app\/([A-Za-z0-9_-]{20,64})\/(?:astra-navi|ai-chan)\.apk$/.exec(path)?.[1];
@@ -2222,6 +2555,7 @@ export class Station {
       return this.approve(request, response, device);
     }
     if (route === "GET /api/companion/state") {
+      this.enforceMinCompanionProtocolVersion(request);
       const device = this.authenticate(request, address);
       const isOwner = this.isOwnerDevice(device);
       const hasSession = this.account.alive(device.id, sessionIn(request));
@@ -2237,6 +2571,17 @@ export class Station {
           clientCertPinned: Boolean(device.certSha256),
         }),
       );
+    }
+    if (route === "POST /api/voice/ticket") {
+      this.enforceMinCompanionProtocolVersion(request);
+      const device = this.authenticate(request, address);
+      const session = this.requireSession(request, device);
+      this.requireOwnerRole(device);
+      if (this.isHandsOff()) {
+        throw new Refusal(403, "hands-off");
+      }
+      await readJson(request);
+      return this.issueVoiceTicket(response, device, session);
     }
     if (route === "GET /api/mood/stream") {
       const device = this.authenticate(request, address);
@@ -4221,6 +4566,10 @@ export class Station {
     const body = await readJson(request);
     if (route === "POST /sign-out") {
       account.signOut(sessionIn(request));
+      for (const [ticket, entry] of this.voiceTickets) {
+        if (entry.deviceId === device.id) this.voiceTickets.delete(ticket);
+      }
+      this.voiceStreamServer.dropDevice(device.id, "signed-out", VOICE_WS_CLOSE_UNAUTHORIZED);
       for (const stream of [...this.streams]) {
         if (stream.deviceId === device.id) this.closeStream(stream);
       }
@@ -4283,10 +4632,10 @@ export class Station {
       "Content-Type": "text/html; charset=utf-8",
       "Content-Security-Policy": [
         "default-src 'none'",
-        `script-src 'nonce-${nonce}'`,
+        `script-src 'nonce-${nonce}' 'self'`,
         "script-src-attr 'none'",
         `style-src 'nonce-${nonce}'`,
-        "connect-src 'self'",
+        "connect-src 'self' wss:",
         "manifest-src 'self'",
         "img-src 'self' blob:",
         "media-src 'self' blob:",
@@ -4373,6 +4722,307 @@ export class Station {
     response.end(swScript);
   }
 
+  private sendAudioWorklet(response: ServerResponse): void {
+    response.writeHead(200, {
+      ...PLAIN_HEADERS,
+      "Content-Type": "application/javascript; charset=utf-8",
+      "X-Content-Type-Options": "nosniff",
+      "Cross-Origin-Resource-Policy": "same-origin",
+      "Content-Length": Buffer.byteLength(AUDIO_WORKLET_SCRIPT),
+    });
+    response.end(AUDIO_WORKLET_SCRIPT);
+  }
+
+  private enforceMinCompanionProtocolVersion(request: IncomingMessage): void {
+    const raw = request.headers["x-companion-protocol-version"];
+    if (raw === undefined) return;
+    const text = Array.isArray(raw) ? (raw[0] ?? "") : raw;
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    const parsed = Number(trimmed);
+    if (!Number.isInteger(parsed) || parsed < MIN_COMPANION_PROTOCOL_VERSION) {
+      throw new Refusal(426, "Companion protocol version below minimum supported.", null, {
+        protocolVersion: COMPANION_PROTOCOL_VERSION,
+        minCompanionProtocolVersion: MIN_COMPANION_PROTOCOL_VERSION,
+      });
+    }
+  }
+
+  private verifyDeviceClientCert(
+    socket: unknown,
+    device: StoredDevice,
+    address: string,
+    now: number,
+  ): void {
+    if (!device.certSha256) return;
+    const maybeTls = socket as Partial<TLSSocket>;
+    const peerCert =
+      typeof maybeTls.getPeerCertificate === "function"
+        ? maybeTls.getPeerCertificate(false)
+        : undefined;
+    const rawCert =
+      peerCert && Buffer.isBuffer(peerCert.raw) && peerCert.raw.byteLength > 0
+        ? peerCert.raw
+        : null;
+    const expectedBuf = /^[0-9a-f]{64}$/i.test(device.certSha256)
+      ? Buffer.from(device.certSha256, "hex")
+      : Buffer.alloc(0);
+    const actualBuf = rawCert ? createHash("sha256").update(rawCert).digest() : Buffer.alloc(0);
+    if (
+      expectedBuf.length !== 32 ||
+      actualBuf.length !== expectedBuf.length ||
+      !timingSafeEqual(actualBuf, expectedBuf)
+    ) {
+      this.failedAuth.add(address, now);
+      throw new Refusal(401, "Device certificate pin mismatch.");
+    }
+  }
+
+  private issueVoiceTicket(
+    response: ServerResponse,
+    device: StoredDevice,
+    session: string,
+  ): void {
+    const now = this.now();
+    for (const [key, entry] of this.voiceTickets) {
+      if (entry.expiresAt <= now) this.voiceTickets.delete(key);
+    }
+    while (this.voiceTickets.size >= MAX_VOICE_TICKETS) {
+      const oldest = this.voiceTickets.keys().next().value;
+      if (oldest) this.voiceTickets.delete(oldest);
+      else break;
+    }
+    const ticket = randomBytes(24).toString("base64url");
+    const expiresAt = now + VOICE_TICKET_MS;
+    this.voiceTickets.set(ticket, { deviceId: device.id, session, expiresAt });
+    sendJson(response, 200, {
+      ok: true,
+      ticket,
+      expiresAt,
+      protocol: VOICE_WS_PROTOCOL,
+      protocolVersion: COMPANION_PROTOCOL_VERSION,
+      minCompanionProtocolVersion: MIN_COMPANION_PROTOCOL_VERSION,
+      capabilities: [...COMPANION_CAPABILITIES],
+    });
+  }
+
+  private authenticateVoiceUpgrade(
+    request: IncomingMessage,
+    socket: Duplex,
+  ): VoiceUpgradeAuthResult {
+    const caller = request.socket.remoteAddress;
+    if (!isAllowedClient(caller)) {
+      return { ok: false, status: 403, body: { error: "Only local or private mesh clients are allowed." } };
+    }
+    if (!namesAnAddress(request.headers.host)) {
+      return { ok: false, status: 421, body: { error: "Reach her by the address shown on the PC." } };
+    }
+    const address = plainAddress(caller ?? "");
+    const now = this.now();
+
+    const offeredProtocols = String(request.headers["sec-websocket-protocol"] ?? "")
+      .split(",")
+      .map((part) => part.trim())
+      .filter(Boolean);
+    const negotiatedProtocol = offeredProtocols.includes(VOICE_WS_PROTOCOL)
+      ? VOICE_WS_PROTOCOL
+      : undefined;
+
+    try {
+      this.enforceMinCompanionProtocolVersion(request);
+      let device: StoredDevice;
+      let session: string;
+
+      if (typeof request.headers.authorization === "string" && request.headers.authorization.trim()) {
+        device = this.authenticate(request, address);
+        session = this.requireSession(request, device, false);
+      } else {
+        const ticketProto = offeredProtocols.find((p) => p.startsWith(VOICE_WS_TICKET_PREFIX));
+        const rawTicket = ticketProto ? ticketProto.slice(VOICE_WS_TICKET_PREFIX.length).trim() : "";
+        if (this.failedAuth.over(address, now)) {
+          throw new Refusal(429, TOO_MANY_TRIES);
+        }
+        const entry = rawTicket ? this.voiceTickets.get(rawTicket) : undefined;
+        if (rawTicket) this.voiceTickets.delete(rawTicket);
+        if (!entry || entry.expiresAt <= now) {
+          this.failedAuth.add(address, now);
+          throw new Refusal(401, NOT_PAIRED);
+        }
+        const found = this.stored.find((candidate) => candidate.id === entry.deviceId);
+        if (!found) {
+          this.failedAuth.add(address, now);
+          throw new Refusal(401, NOT_PAIRED);
+        }
+        // Always re-verify real TLS peer certificate pin on the live upgraded TLSSocket.
+        this.verifyDeviceClientCert(socket, found, address, now);
+        if (!this.account.exists) throw new Refusal(403, NO_ACCOUNT, "account");
+        if (!this.account.alive(found.id, entry.session)) {
+          throw new Refusal(401, SIGN_IN_FIRST, "sign-in");
+        }
+        this.markSeen(found, now);
+        device = found;
+        session = entry.session;
+      }
+
+      if (this.isHandsOff()) {
+        return { ok: false, status: 403, body: { error: "hands-off" } };
+      }
+      // Strictly owner-only: reject household members BEFORE sending 101 Switching Protocols.
+      if (!this.isOwnerDevice(device)) {
+        return {
+          ok: false,
+          status: 403,
+          body: { error: "Only the machine owner may open a voice stream." },
+        };
+      }
+      const ownerKey = device.userId ? `user:${device.userId}` : "owner";
+      return {
+        ok: true,
+        device: publicView(device),
+        ownerKey,
+        session,
+        ...(negotiatedProtocol ? { negotiatedProtocol } : {}),
+      };
+    } catch (error) {
+      if (error instanceof Refusal) {
+        return {
+          ok: false,
+          status: error.status,
+          body: {
+            ...(error.extra ?? {}),
+            error: error.message,
+            ...(error.need ? { need: error.need } : {}),
+          },
+        };
+      }
+      return { ok: false, status: 500, body: { error: "Voice stream upgrade failed." } };
+    }
+  }
+
+  /**
+   * Releases the unauthenticated `DOOR_PLACES_PER_ADDRESS` flood slot and clears any door
+   * inactivity timeout once a TLS connection has authenticated and upgraded to `/api/voice/stream`.
+   */
+  private releaseDoorSlotForUpgradedSocket(upgraded: Duplex): void {
+    const netSock = upgraded as Socket;
+    for (const caller of [...this.callers]) {
+      if (
+        caller === netSock ||
+        (caller.remotePort !== undefined &&
+          netSock.remotePort !== undefined &&
+          caller.remotePort === netSock.remotePort &&
+          caller.remoteAddress === netSock.remoteAddress &&
+          caller.localPort === netSock.localPort)
+      ) {
+        caller.setTimeout(0);
+        this.callers.delete(caller);
+      }
+    }
+  }
+
+  private async handleVoiceStreamTurn(
+    turn: VoiceStreamTurnContext,
+  ): Promise<VoiceStreamTurnResult | undefined> {
+    if (this.deps.onVoiceStreamTurn) {
+      const handled = await this.deps.onVoiceStreamTurn(turn);
+      return handled ?? undefined;
+    }
+    let transcript = turn.transcript?.trim() ?? "";
+    if (!transcript && turn.frames.length > 0 && this.deps.onVoice) {
+      let samples: Float32Array | null = null;
+      if (turn.codec === "pcm16") {
+        const pcmBytes = Buffer.concat(turn.frames.map((frame) => frame.payload));
+        const sampleCount = Math.floor(pcmBytes.byteLength / 2);
+        if (sampleCount > 0) {
+          const rawFloat = new Float32Array(sampleCount);
+          for (let i = 0; i < sampleCount; i += 1) {
+            rawFloat[i] = pcmBytes.readInt16LE(i * 2) / 32768;
+          }
+          samples = rawFloat;
+          if (turn.sampleRate !== 16_000) {
+            const outLen = Math.max(1, Math.round((rawFloat.length * 16_000) / turn.sampleRate));
+            const resampled = new Float32Array(outLen);
+            const ratio = turn.sampleRate / 16_000;
+            for (let i = 0; i < outLen; i += 1) {
+              const pos = i * ratio;
+              const i0 = Math.min(rawFloat.length - 1, Math.floor(pos));
+              const i1 = Math.min(rawFloat.length - 1, i0 + 1);
+              const frac = pos - i0;
+              resampled[i] = (rawFloat[i0] ?? 0) + ((rawFloat[i1] ?? 0) - (rawFloat[i0] ?? 0)) * frac;
+            }
+            samples = resampled;
+          }
+        }
+      } else if (turn.codec === "opus") {
+        const decodeOpus = this.deps.decodeOpusFrames ?? decodeOpusFramesTo16kMono;
+        const packets = turn.frames.map((frame) => frame.payload);
+        samples = await decodeOpus(packets, {
+          sampleRate: turn.sampleRate,
+          frameMs: turn.frameMs,
+          signal: turn.signal,
+        });
+      }
+      if (samples && samples.length > 0) {
+        if (turn.signal.aborted) return;
+        transcript = (await this.deps.onVoice(samples, turn.device))
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, MAX_SAY_CHARS);
+      }
+    }
+    if (!transcript || turn.signal.aborted) return;
+
+    const synthesizeReply = async (replyText: string) => {
+      if (!replyText || !this.deps.synthesizeVoiceReply || turn.signal.aborted) return null;
+      return this.deps.synthesizeVoiceReply(replyText, {
+        codec: turn.codec,
+        sampleRate: turn.sampleRate,
+        frameMs: turn.frameMs,
+        preferZeroVramTts: turn.preferZeroVramTts,
+        signal: turn.signal,
+      });
+    };
+
+    if (this.deps.onFastVoiceCommand) {
+      const fast = await this.deps.onFastVoiceCommand({
+        transcript,
+        device: turn.device,
+        eosAtMs: performance.now(),
+      });
+      if (fast.matched) {
+        const reply = withoutSecrets(redactDataImageUris(fast.reply)).slice(0, MAX_REPLY_KEPT_CHARS);
+        this.broadcastToTarget({ type: "said", text: transcript, from: turn.device.name }, undefined, true);
+        this.broadcastToTarget({ type: "reply-start" }, undefined, true);
+        if (reply) this.broadcastToTarget({ type: "text", delta: reply }, undefined, true);
+        this.broadcastToTarget({ type: "reply-end" }, undefined, true);
+        const audioChunks = await synthesizeReply(reply);
+        return {
+          transcript,
+          reply,
+          ...(audioChunks ? { audioChunks, codec: turn.codec } : {}),
+        };
+      }
+    }
+    if (this.deps.onPtt) {
+      this.broadcast({ type: "said", text: transcript, from: turn.device.name });
+      const res = await this.deps.onPtt({ transcript, device: turn.device });
+      const reply = withoutSecrets(redactDataImageUris(res.reply)).slice(0, MAX_REPLY_KEPT_CHARS);
+      this.broadcast({ type: "reply-start" });
+      if (reply) this.broadcast({ type: "text", delta: reply });
+      this.broadcast({ type: "reply-end" });
+      const audioChunks = await synthesizeReply(reply);
+      return {
+        transcript,
+        reply,
+        ...(audioChunks ? { audioChunks, codec: turn.codec } : {}),
+      };
+    }
+    if (this.deps.onSay(transcript, turn.device)) {
+      this.broadcast({ type: "said", text: transcript, from: turn.device.name });
+    }
+    return { transcript };
+  }
+
   /** Finds the paired device a request comes from, or refuses it. */
   private authenticate(request: IncomingMessage, address: string): StoredDevice {
     const now = this.now();
@@ -4401,27 +5051,7 @@ export class Station {
       this.failedAuth.add(address, now);
       throw new Refusal(401, NOT_PAIRED);
     }
-    if (found.certSha256) {
-      let presentedHex = "";
-      const maybeTls = request.socket as Partial<TLSSocket>;
-      const peerCert =
-        typeof maybeTls.getPeerCertificate === "function"
-          ? maybeTls.getPeerCertificate(false)
-          : undefined;
-      if (peerCert?.raw) {
-        presentedHex = createHash("sha256").update(peerCert.raw).digest("hex");
-      } else if (typeof request.headers["x-client-cert-sha256"] === "string") {
-        presentedHex = request.headers["x-client-cert-sha256"].trim().toLowerCase();
-      }
-      const expectedBuf = Buffer.from(found.certSha256, "hex");
-      const actualBuf = /^[0-9a-f]{64}$/.test(presentedHex)
-        ? Buffer.from(presentedHex, "hex")
-        : Buffer.alloc(0);
-      if (actualBuf.length !== expectedBuf.length || !timingSafeEqual(actualBuf, expectedBuf)) {
-        this.failedAuth.add(address, now);
-        throw new Refusal(401, "Device certificate pin mismatch.");
-      }
-    }
+    this.verifyDeviceClientCert(request.socket, found, address, now);
     this.markSeen(found, now);
     return found;
   }
@@ -4577,6 +5207,10 @@ export class Station {
     for (const stream of [...this.streams]) {
       if (stream.deviceId === device.id) this.closeStream(stream);
     }
+    for (const [ticket, entry] of this.voiceTickets) {
+      if (entry.deviceId === device.id) this.voiceTickets.delete(ticket);
+    }
+    this.voiceStreamServer.dropDevice(device.id, "takeover", VOICE_WS_CLOSE_UNAUTHORIZED);
     this.account.endAccess(device.id).catch((error: unknown) => console.warn("[station]", error));
     this.saveDevices().catch((error: unknown) => console.warn("[station]", error));
   }

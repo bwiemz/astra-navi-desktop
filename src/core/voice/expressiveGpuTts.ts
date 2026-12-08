@@ -859,8 +859,8 @@ export interface ExpressiveGpuTtsBackendOptions {
   config?: Partial<ExpressiveGpuTtsConfig> | (() => Partial<ExpressiveGpuTtsConfig> | undefined);
   /** Zero-VRAM-cliff CPU fallback backend (typically `OnnxVoice` Kokoro-82M). */
   fallbackBackend: VoiceBackend;
-  /** Optional `ResourceGovernor` consulted for `>= 16 GB` VRAM tiering and free VRAM headroom. */
-  resourceGovernor?: ResourceGovernor;
+  /** Optional `ResourceGovernor` (or lazy getter) consulted for `>= 16 GB` VRAM tiering and free VRAM headroom. */
+  resourceGovernor?: ResourceGovernor | (() => ResourceGovernor | null);
   /** Optional live free VRAM probe in bytes (overrides `recommendProfile().freeVramBytes`). */
   getFreeVramBytes?: () => Promise<number | null> | number | null;
   /** Optional Game Mode active predicate (when true, immediately yields to CPU `OnnxVoice`). */
@@ -953,7 +953,7 @@ export class ExpressiveGpuTtsBackend implements VoiceBackend {
   readonly isGpuBacked = true;
   private configSource: Partial<ExpressiveGpuTtsConfig> | (() => Partial<ExpressiveGpuTtsConfig> | undefined);
   private readonly fallbackBackend: VoiceBackend;
-  private readonly resourceGovernor?: ResourceGovernor;
+  private readonly resourceGovernorSource?: ResourceGovernor | (() => ResourceGovernor | null);
   private readonly getFreeVramBytes?: ExpressiveGpuTtsBackendOptions["getFreeVramBytes"];
   private readonly isGameModeActive?: () => boolean;
   private readonly isOffline?: () => boolean;
@@ -971,7 +971,7 @@ export class ExpressiveGpuTtsBackend implements VoiceBackend {
   constructor(options: ExpressiveGpuTtsBackendOptions) {
     this.configSource = options.config ?? DEFAULT_EXPRESSIVE_GPU_TTS_CONFIG;
     this.fallbackBackend = options.fallbackBackend;
-    this.resourceGovernor = options.resourceGovernor;
+    this.resourceGovernorSource = options.resourceGovernor;
     this.getFreeVramBytes = options.getFreeVramBytes;
     this.isGameModeActive = options.isGameModeActive;
     this.isOffline = options.isOffline;
@@ -1330,6 +1330,7 @@ export class ExpressiveGpuTtsBackend implements VoiceBackend {
 
   private resolveAuthToken(config: ExpressiveGpuTtsConfig): string | undefined {
     if (this.explicitAuthToken?.trim()) return this.explicitAuthToken.trim();
+    if (config.authToken?.trim()) return config.authToken.trim();
     const envName = config.authTokenEnv?.trim();
     if (envName && SAFE_ENV_NAME_RE.test(envName)) {
       const fromEnv = process.env[envName]?.trim();
@@ -1343,10 +1344,15 @@ export class ExpressiveGpuTtsBackend implements VoiceBackend {
     return token ? { Authorization: `Bearer ${token}` } : {};
   }
 
+  private resolveResourceGovernor(): ResourceGovernor | undefined {
+    const src = this.resourceGovernorSource;
+    return (typeof src === "function" ? src() : src) ?? undefined;
+  }
+
   private evaluateSync(freeVramBytes?: number | null): ExpressiveGpuEligibility {
     return evaluateExpressiveGpuEligibility({
       config: this.currentConfig(),
-      resourceGovernor: this.resourceGovernor,
+      resourceGovernor: this.resolveResourceGovernor(),
       freeVramBytes,
       gameModeActive: this.gameModeYielded || this.isGameModeActive?.() === true,
       offline: this.isOffline?.() === true,

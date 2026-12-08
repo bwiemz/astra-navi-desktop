@@ -1,6 +1,11 @@
 import { readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { HUB_MODEL_PINS, type HubPinnedRepo } from "./hubModelPins.ts";
+import {
+  HUB_MODEL_PINS,
+  isOptInVoiceModelPinVerified,
+  type HubPinnedRepo,
+  type OptInVoiceModelId,
+} from "./hubModelPins.ts";
 
 /**
  * The helper models: small models beside her brain that are fetched from Hugging Face the
@@ -364,6 +369,89 @@ export function describeHelperModel(
     downloadAllowed: allowed,
     onDisk,
     state,
+    detail,
+  };
+}
+
+// --- Phase 4 Track 2: Opt-In Voice Endpointing & Streaming ASR Helper Metadata ---
+
+export const OPT_IN_VOICE_HELPER_KEYS = ["smartTurnV3", "moonshineV2Streaming"] as const;
+export type OptInVoiceHelperKey = (typeof OPT_IN_VOICE_HELPER_KEYS)[number];
+
+export interface OptInVoiceHelperSpec {
+  readonly key: OptInVoiceHelperKey;
+  readonly pinId: OptInVoiceModelId;
+  readonly name: string;
+  readonly repo: string;
+  readonly purpose: string;
+  readonly without: string;
+  readonly approxBytes: number;
+  readonly defaultEnabled: false;
+}
+
+/**
+ * Metadata for optional Phase 4 voice ONNX accelerators (`smart-turn-v3` int8 endpointing and
+ * Moonshine v2 streaming). Kept separate from `HELPER_MODEL_KEYS` so core config keys and
+ * `HUB_MODEL_PINS` stay strictly synchronized with `npm run check:model-sizes`.
+ */
+export const OPT_IN_VOICE_HELPER_SPECS: Readonly<Record<OptInVoiceHelperKey, OptInVoiceHelperSpec>> =
+  {
+    smartTurnV3: {
+      key: "smartTurnV3",
+      pinId: "smart-turn-v3-int8",
+      name: "Pipecat Smart Turn v3 (int8)",
+      repo: "pipecat-ai/smart-turn-v3",
+      purpose: "scores conversational turn completion on 180 ms pauses for sub-500ms voice replies",
+      without: "she uses the built-in zero-dependency prosody and lexical endpointing fallback",
+      approxBytes: 8_400_000,
+      defaultEnabled: false,
+    },
+    moonshineV2Streaming: {
+      key: "moonshineV2Streaming",
+      pinId: "moonshine-v2-streaming-small",
+      name: "Moonshine v2 Streaming Small",
+      repo: "UsefulSensors/moonshine-streaming-small",
+      purpose: "streams incremental English speech partials in bounded sliding windows",
+      without: "she uses Moonshine Base ONNX with bounded sliding-window streaming",
+      approxBytes: 98_000_000,
+      defaultEnabled: false,
+    },
+  };
+
+export interface OptInVoiceHelperStatus {
+  key: OptInVoiceHelperKey;
+  pinId: OptInVoiceModelId;
+  name: string;
+  repo: string;
+  sizeMb: number;
+  upstreamPinVerified: boolean;
+  fallbackActive: boolean;
+  detail: string;
+}
+
+/** Returns honest, fail-closed status for optional Phase 4 voice ONNX accelerators. */
+export function describeOptInVoiceHelper(
+  key: OptInVoiceHelperKey,
+  options: { byoVerifiedOnDisk?: boolean } = {},
+): OptInVoiceHelperStatus {
+  const spec = OPT_IN_VOICE_HELPER_SPECS[key];
+  const verified = isOptInVoiceModelPinVerified(spec.pinId);
+  const sizeMb = Math.max(1, Math.round(spec.approxBytes / 1_000_000));
+  const fallbackActive = options.byoVerifiedOnDisk !== true && !verified;
+  const detail =
+    options.byoVerifiedOnDisk === true
+      ? `${spec.name} is verified locally on disk. It ${spec.purpose}.`
+      : verified
+        ? `${spec.name} (${aboutSize(sizeMb)}) is available for opt-in download.`
+        : `${spec.name} uses an unverified upstream pin, so remote download stays blocked and ${spec.without}.`;
+  return {
+    key,
+    pinId: spec.pinId,
+    name: spec.name,
+    repo: spec.repo,
+    sizeMb,
+    upstreamPinVerified: verified,
+    fallbackActive,
     detail,
   };
 }

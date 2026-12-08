@@ -113,52 +113,140 @@ export function resolveTabForSection(sectionId: string): ControlCenterTabId | nu
     : null;
 }
 
+export const CONTROL_CENTER_LAST_TAB_STORAGE_KEY = "astra.controlCenter.lastTab";
+
+export interface ControlCenterQuickJumpEntry {
+  readonly id: string;
+  readonly kind: "tab" | "section" | "setting";
+  readonly title: string;
+  readonly subtitle: string;
+  readonly tabId: ControlCenterViewMode;
+  readonly sectionId?: string;
+  readonly targetElement?: HTMLElement;
+  readonly advancedOnly: boolean;
+  readonly keywords: string;
+}
+
 export interface ControlCenterController {
   getActiveTab(): ControlCenterViewMode;
-  selectTab(mode: ControlCenterViewMode, options?: { focusPanel?: boolean }): ControlCenterViewMode;
+  selectTab(
+    mode: ControlCenterViewMode,
+    options?: { focusPanel?: boolean; persist?: boolean },
+  ): ControlCenterViewMode;
   syncAdvancedMode(advanced: boolean): void;
   syncSearchState(): void;
   revealSection(sectionId: string): void;
   revealElement(elementId: string): void;
+  openQuickJump(initialQuery?: string): void;
+  closeQuickJump(): void;
+  isQuickJumpOpen(): boolean;
+  searchQuickJump(query: string): ControlCenterQuickJumpEntry[];
 }
 
 let activeController: ControlCenterController | null = null;
+let activeQuickJumpKeydownCleanup: (() => void) | null = null;
 
 /** Returns the active Control Center controller once `wireControlCenterTabs()` has run. */
 export function getControlCenterController(): ControlCenterController | null {
   return activeController;
 }
 
-function parseInitialTabFromLocation(): ControlCenterViewMode | null {
+/** Reads the last persisted Control Center tab from localStorage, if valid. */
+export function readPersistedControlCenterTab(): ControlCenterViewMode | null {
   if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage?.getItem(CONTROL_CENTER_LAST_TAB_STORAGE_KEY)?.trim().toLowerCase();
+    return raw && isControlCenterViewMode(raw) ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Persists the user's selected Control Center tab for production `?tab=companion` launches. */
+export function writePersistedControlCenterTab(tab: ControlCenterViewMode): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage?.setItem(CONTROL_CENTER_LAST_TAB_STORAGE_KEY, tab);
+  } catch {
+    // Ignore restricted/private storage cleanly.
+  }
+}
+
+/** Clears any persisted Control Center tab selection. */
+export function clearPersistedControlCenterTab(): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage?.removeItem(CONTROL_CENTER_LAST_TAB_STORAGE_KEY);
+  } catch {
+    // Ignore restricted/private storage cleanly.
+  }
+}
+
+function parseInitialTabFromLocation(): {
+  tab: ControlCenterViewMode | null;
+  fromQueryCompanionDefault: boolean;
+} {
+  if (typeof window === "undefined") {
+    return { tab: null, fromQueryCompanionDefault: false };
+  }
   try {
     const hash = window.location?.hash ?? "";
     const hashMatch = /^#tab=([a-z-]+)$/i.exec(hash);
     if (hashMatch?.[1] && isControlCenterViewMode(hashMatch[1].toLowerCase())) {
-      return hashMatch[1].toLowerCase() as ControlCenterViewMode;
+      return {
+        tab: hashMatch[1].toLowerCase() as ControlCenterViewMode,
+        fromQueryCompanionDefault: false,
+      };
     }
     const params = new URLSearchParams(window.location?.search ?? "");
     const param = params.get("tab")?.toLowerCase();
     if (param && isControlCenterViewMode(param)) {
-      return param;
+      const fromCompanionDefault = param === "companion" && params.get("exact") !== "1";
+      return {
+        tab: param,
+        fromQueryCompanionDefault: fromCompanionDefault,
+      };
     }
   } catch {
     // Ignore restricted/opaque URLs in tests
   }
-  return null;
+  return { tab: null, fromQueryCompanionDefault: false };
 }
 
 /**
  * Wires the Unified 6-Tab Control Center sidebar, section tab metadata, cross-tab live
- * `#settings-search` filtering, Advanced Developer/X-Ray collapse, and quick-jump buttons.
+ * `#settings-search` filtering, Advanced Developer/X-Ray collapse, `Ctrl+K` quick-jump palette,
+ * and quick-jump buttons.
+ *
+ * Keeps backwards-compatible `"all"` default whenever no URL `?tab=` / `#tab=` is provided,
+ * while supporting `?tab=companion` (and restoring/persisting the user's last-selected tab in
+ * production Electron Settings window launches).
  */
 export function wireControlCenterTabs(options?: {
   initialTab?: ControlCenterViewMode;
+  persistLastTab?: boolean;
   onTabChange?: (tab: ControlCenterViewMode) => void;
 }): ControlCenterController {
-  let currentTab: ControlCenterViewMode =
-    options?.initialTab ?? parseInitialTabFromLocation() ?? "all";
+  if (activeQuickJumpKeydownCleanup) {
+    activeQuickJumpKeydownCleanup();
+    activeQuickJumpKeydownCleanup = null;
+  }
+
   let advancedOn = document.body.dataset["advanced"] === "true";
+  const loc = parseInitialTabFromLocation();
+  const shouldPersist = options?.persistLastTab ?? loc.tab !== null;
+
+  let resolvedInitial: ControlCenterViewMode;
+  if (options?.initialTab) {
+    resolvedInitial = options.initialTab;
+  } else if (loc.fromQueryCompanionDefault) {
+    const persisted = readPersistedControlCenterTab();
+    resolvedInitial = persisted ?? "companion";
+  } else {
+    resolvedInitial = loc.tab ?? "all";
+  }
+
+  let currentTab: ControlCenterViewMode = resolvedInitial;
 
   // Tag every top-level panel with its Control Center tab ID without mutating static HTML tags.
   const panels = [...document.querySelectorAll<HTMLElement>("main > .panel")];
@@ -175,7 +263,12 @@ export function wireControlCenterTabs(options?: {
   const searchInput = document.getElementById("settings-search") as HTMLInputElement | null;
   const searchClear = document.getElementById("settings-search-clear");
   const activeTabLabel = document.getElementById("cc-active-tab-label");
-  const sectionAnchors = [...document.querySelectorAll<HTMLAnchorElement>("#sections a")];
+  const quickJumpOpenBtn = document.getElementById("cc-quick-jump-open") as HTMLButtonElement | null;
+  const quickJumpOverlay = document.getElementById("cc-quick-jump-overlay");
+  const quickJumpCloseBtn = document.getElementById("cc-quick-jump-close") as HTMLButtonElement | null;
+  const quickJumpInput = document.getElementById("cc-quick-jump-input") as HTMLInputElement | null;
+  const quickJumpList = document.getElementById("cc-quick-jump-list");
+  const quickJumpEmpty = document.getElementById("cc-quick-jump-empty");
 
   const isSearching = (): boolean =>
     document.body.dataset["searching"] === "true" ||
@@ -204,14 +297,6 @@ export function wireControlCenterTabs(options?: {
       panel.classList.toggle("cc-tab-hidden", hideForTab);
     }
 
-    for (const anchor of sectionAnchors) {
-      const targetId = anchor.getAttribute("href")?.replace(/^#/, "") ?? "";
-      const targetTab = resolveTabForSection(targetId);
-      const dim =
-        !searching && currentTab !== "all" && targetTab !== null && targetTab !== currentTab;
-      anchor.classList.toggle("cc-section-other-tab", dim);
-    }
-
     for (const btn of allTabButtons) {
       const tabVal = btn.dataset["ccTab"];
       const isSelected = tabVal === currentTab;
@@ -234,13 +319,16 @@ export function wireControlCenterTabs(options?: {
 
   const selectTab = (
     mode: ControlCenterViewMode,
-    selectOpts?: { focusPanel?: boolean },
+    selectOpts?: { focusPanel?: boolean; persist?: boolean },
   ): ControlCenterViewMode => {
     const next: ControlCenterViewMode =
       mode === "developer" && !advancedOn ? "companion" : mode;
     const changed = next !== currentTab;
     currentTab = next;
     applyVisibility();
+    if (shouldPersist && selectOpts?.persist !== false) {
+      writePersistedControlCenterTab(currentTab);
+    }
     if (changed) {
       options?.onTabChange?.(currentTab);
     }
@@ -334,12 +422,281 @@ export function wireControlCenterTabs(options?: {
     searchClear.addEventListener("click", () => applyVisibility());
   }
 
-  // Clicking a top section anchor automatically switches to that section's tab when focused.
-  for (const anchor of sectionAnchors) {
-    anchor.addEventListener("click", () => {
-      const targetId = anchor.getAttribute("href")?.replace(/^#/, "") ?? "";
-      if (targetId) revealSection(targetId);
-    });
+  // Build fast live index across ALL 6 Control Center tabs, sections, and key setting rows.
+  const buildQuickJumpIndex = (): ControlCenterQuickJumpEntry[] => {
+    const entries: ControlCenterQuickJumpEntry[] = [
+      {
+        id: "tab:all",
+        kind: "tab",
+        title: "All Sections",
+        subtitle: "Full overview across all Control Center tabs",
+        tabId: "all",
+        advancedOnly: false,
+        keywords: "all sections overview everything",
+      },
+    ];
+
+    for (const tab of CONTROL_CENTER_TABS) {
+      entries.push({
+        id: `tab:${tab.id}`,
+        kind: "tab",
+        title: tab.label,
+        subtitle: tab.subtitle,
+        tabId: tab.id,
+        sectionId: tab.sections[0],
+        advancedOnly: tab.advancedOnly,
+        keywords: `${tab.id} ${tab.label} ${tab.subtitle} ${tab.sections.join(" ")}`.toLowerCase(),
+      });
+    }
+
+    for (const panel of panels) {
+      if (!panel.id) continue;
+      const tabId = resolveTabForSection(panel.id) ?? "companion";
+      const tabSpec = CONTROL_CENTER_TABS.find((t) => t.id === tabId);
+      const heading = panel.querySelector("h2")?.textContent?.replace(/\s+/g, " ").trim() ?? panel.id;
+      const desc = panel.querySelector(".panel-note, .why")?.textContent?.replace(/\s+/g, " ").trim() ?? "";
+      const panelAdvanced =
+        Boolean(tabSpec?.advancedOnly) || panel.classList.contains("advanced-only");
+      entries.push({
+        id: `section:${panel.id}`,
+        kind: "section",
+        title: heading,
+        subtitle: tabSpec ? `${tabSpec.label}${panelAdvanced ? " (Advanced)" : ""}` : panel.id,
+        tabId,
+        sectionId: panel.id,
+        targetElement: panel,
+        advancedOnly: panelAdvanced,
+        keywords: `${heading} ${desc} ${panel.id} ${tabSpec?.label ?? ""} ${tabId}`.toLowerCase(),
+      });
+
+      const rows = panel.querySelectorAll<HTMLElement>(".row, details > summary, h3");
+      for (let i = 0; i < rows.length; i += 1) {
+        const el = rows[i];
+        if (!el) continue;
+        const labelEl = el.classList.contains("row") ? el.querySelector<HTMLElement>(".what") : el;
+        const labelText = labelEl?.textContent?.replace(/\s+/g, " ").trim() ?? "";
+        if (labelText.length < 2 || labelText.length > 72) continue;
+        const detailText = el.classList.contains("row")
+          ? (el.querySelector<HTMLElement>(".why")?.textContent?.replace(/\s+/g, " ").trim() ?? "")
+          : "";
+        const rowAdvanced =
+          panelAdvanced ||
+          el.classList.contains("advanced-only") ||
+          Boolean(el.closest(".advanced-only"));
+        entries.push({
+          id: `setting:${panel.id}:${i}`,
+          kind: "setting",
+          title: labelText,
+          subtitle: `${tabSpec?.label ?? tabId} · ${heading}${rowAdvanced ? " (Advanced)" : ""}`,
+          tabId,
+          sectionId: panel.id,
+          targetElement: el,
+          advancedOnly: rowAdvanced,
+          keywords: `${labelText} ${detailText} ${heading} ${tabSpec?.label ?? ""} ${panel.id}`.toLowerCase(),
+        });
+      }
+    }
+    return entries;
+  };
+
+  let quickJumpEntriesCache: ControlCenterQuickJumpEntry[] | null = null;
+  let quickJumpMatches: ControlCenterQuickJumpEntry[] = [];
+  let quickJumpSelectedIdx = 0;
+
+  const getQuickJumpEntries = (): ControlCenterQuickJumpEntry[] => {
+    if (!quickJumpEntriesCache) {
+      quickJumpEntriesCache = buildQuickJumpIndex();
+    }
+    return quickJumpEntriesCache;
+  };
+
+  const searchQuickJump = (query: string): ControlCenterQuickJumpEntry[] => {
+    const terms = query
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter((t) => t.length > 0);
+    const all = getQuickJumpEntries();
+    if (terms.length === 0) {
+      return all.filter((e) => e.kind === "tab" || e.kind === "section").slice(0, 18);
+    }
+    const scored: { entry: ControlCenterQuickJumpEntry; score: number }[] = [];
+    for (const entry of all) {
+      if (!terms.every((term) => entry.keywords.includes(term))) continue;
+      const lowerTitle = entry.title.toLowerCase();
+      let score = entry.kind === "tab" ? 30 : entry.kind === "section" ? 20 : 10;
+      for (const term of terms) {
+        if (lowerTitle === term) score += 40;
+        else if (lowerTitle.startsWith(term)) score += 24;
+        else if (lowerTitle.includes(term)) score += 12;
+      }
+      scored.push({ entry, score });
+    }
+    scored.sort((a, b) => b.score - a.score || a.entry.title.localeCompare(b.entry.title));
+    return scored.slice(0, 20).map((item) => item.entry);
+  };
+
+  const closeQuickJump = (): void => {
+    if (!quickJumpOverlay) return;
+    quickJumpOverlay.hidden = true;
+    quickJumpOpenBtn?.setAttribute("aria-expanded", "false");
+  };
+
+  const activateQuickJumpEntry = (entry: ControlCenterQuickJumpEntry): void => {
+    closeQuickJump();
+    if (entry.advancedOnly && !advancedOn) {
+      const advCheckbox = document.getElementById("advancedSettings") as HTMLInputElement | null;
+      if (advCheckbox && !advCheckbox.checked) {
+        advCheckbox.checked = true;
+        advCheckbox.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      advancedOn = true;
+      document.body.dataset["advanced"] = "true";
+    }
+    selectTab(entry.tabId, { focusPanel: entry.kind === "tab" });
+    const target =
+      entry.targetElement ??
+      (entry.sectionId ? document.getElementById(entry.sectionId) : null);
+    if (target) {
+      const enclosingDetails = target.closest("details");
+      if (enclosingDetails) enclosingDetails.open = true;
+      target.scrollIntoView?.({ block: entry.kind === "setting" ? "center" : "start" });
+      const focusable = target.matches("input, select, textarea, button, summary")
+        ? target
+        : target.querySelector<HTMLElement>("input, select, textarea, button, summary");
+      focusable?.focus?.();
+    }
+  };
+
+  const renderQuickJumpList = (): void => {
+    if (!quickJumpList) return;
+    const query = quickJumpInput?.value ?? "";
+    quickJumpMatches = searchQuickJump(query);
+    if (quickJumpSelectedIdx >= quickJumpMatches.length) {
+      quickJumpSelectedIdx = Math.max(0, quickJumpMatches.length - 1);
+    }
+    const buttons: HTMLButtonElement[] = [];
+    for (let i = 0; i < quickJumpMatches.length; i += 1) {
+      const entry = quickJumpMatches[i];
+      if (!entry) continue;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "cc-quick-jump-item";
+      btn.setAttribute("role", "option");
+      btn.setAttribute("aria-selected", String(i === quickJumpSelectedIdx));
+      btn.classList.toggle("is-selected", i === quickJumpSelectedIdx);
+      btn.dataset["qjId"] = entry.id;
+      btn.dataset["qjTab"] = entry.tabId;
+
+      const titleSpan = document.createElement("span");
+      titleSpan.className = "cc-quick-jump-item-title";
+      titleSpan.textContent = entry.title;
+
+      const metaSpan = document.createElement("span");
+      metaSpan.className = "cc-quick-jump-item-meta";
+      metaSpan.textContent = entry.subtitle;
+
+      btn.append(titleSpan, metaSpan);
+      btn.addEventListener("click", () => activateQuickJumpEntry(entry));
+      buttons.push(btn);
+    }
+    quickJumpList.replaceChildren(...buttons);
+    if (quickJumpEmpty) {
+      quickJumpEmpty.hidden = quickJumpMatches.length > 0;
+    }
+  };
+
+  const openQuickJump = (initialQuery?: string): void => {
+    if (!quickJumpOverlay) return;
+    quickJumpEntriesCache = null;
+    quickJumpSelectedIdx = 0;
+    quickJumpOverlay.hidden = false;
+    quickJumpOpenBtn?.setAttribute("aria-expanded", "true");
+    if (quickJumpInput) {
+      if (initialQuery !== undefined) {
+        quickJumpInput.value = initialQuery;
+      }
+      renderQuickJumpList();
+      quickJumpInput.focus();
+      quickJumpInput.select?.();
+    } else {
+      renderQuickJumpList();
+    }
+  };
+
+  const isQuickJumpOpen = (): boolean => Boolean(quickJumpOverlay && !quickJumpOverlay.hidden);
+
+  quickJumpOpenBtn?.addEventListener("click", () => {
+    if (isQuickJumpOpen()) closeQuickJump();
+    else openQuickJump("");
+  });
+  quickJumpCloseBtn?.addEventListener("click", () => closeQuickJump());
+  quickJumpOverlay?.addEventListener("click", (event) => {
+    if (event.target === quickJumpOverlay) closeQuickJump();
+  });
+  quickJumpInput?.addEventListener("input", () => {
+    quickJumpSelectedIdx = 0;
+    renderQuickJumpList();
+  });
+  quickJumpInput?.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeQuickJump();
+      quickJumpOpenBtn?.focus?.();
+      return;
+    }
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      if (quickJumpMatches.length > 0) {
+        quickJumpSelectedIdx = (quickJumpSelectedIdx + 1) % quickJumpMatches.length;
+        renderQuickJumpList();
+      }
+      return;
+    }
+    if (event.key === "ArrowUp") {
+      event.preventDefault();
+      if (quickJumpMatches.length > 0) {
+        quickJumpSelectedIdx =
+          (quickJumpSelectedIdx - 1 + quickJumpMatches.length) % quickJumpMatches.length;
+        renderQuickJumpList();
+      }
+      return;
+    }
+    if (event.key === "Enter") {
+      const selected = quickJumpMatches[quickJumpSelectedIdx];
+      if (selected) {
+        event.preventDefault();
+        activateQuickJumpEntry(selected);
+      }
+    }
+  });
+
+  const onDocumentKeydown = (event: KeyboardEvent): void => {
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "k") {
+      // Suppress Quick Jump while the blocking first-run onboarding wizard is open.
+      const wizard = document.getElementById("onboarding-wizard");
+      if (wizard && !wizard.hidden) {
+        return;
+      }
+      event.preventDefault();
+      if (isQuickJumpOpen()) closeQuickJump();
+      else openQuickJump("");
+      return;
+    }
+    if (event.key === "Escape" && isQuickJumpOpen()) {
+      event.preventDefault();
+      closeQuickJump();
+    }
+  };
+  if (typeof document.addEventListener === "function") {
+    document.addEventListener("keydown", onDocumentKeydown);
+    activeQuickJumpKeydownCleanup = () => {
+      if (typeof document.removeEventListener === "function") {
+        document.removeEventListener("keydown", onDocumentKeydown);
+      }
+    };
+  } else {
+    activeQuickJumpKeydownCleanup = null;
   }
 
   // Wire Control Center quick-jump actions (ensuring every button in settings.html is active).
@@ -366,6 +723,10 @@ export function wireControlCenterTabs(options?: {
     },
     revealSection,
     revealElement,
+    openQuickJump,
+    closeQuickJump,
+    isQuickJumpOpen,
+    searchQuickJump,
   };
 
   applyVisibility();

@@ -332,7 +332,77 @@ export const HINTS: Readonly<Record<string, Hint>> = {
       "load instructions from my skill file",
     ],
   },
+  [TOOLS.arrangeWindows]: {
+    words:
+      /\b(?:arrange_windows|arrange\s+(?:my\s+|the\s+)?windows?|tile\s+(?:my\s+|the\s+|open\s+)?windows?|split[- ]?(?:left|right)|snap\s+(?:the\s+|this\s+)?(?:window|windows?|left|right)|side\s+by\s+side)\b|ウィンドウ.*(?:並べ|分割|タイル)|排列窗口|分屏|平铺窗口/i,
+    sayings: [
+      "arrange my windows side by side",
+      "split Firefox left and VS Code right",
+      "tile my open windows neatly",
+      "ウィンドウを左右に並べて",
+    ],
+    with: [TOOLS.windows],
+  },
+  [TOOLS.batchOrganize]: {
+    words:
+      /\b(?:batch_organize|batch[\s_-]+organi[sz]e|organi[sz]e\s+(?:my\s+|the\s+)?(?:downloads?|screenshots?|folder|files?)|sort\s+(?:my\s+|the\s+)?(?:downloads?|screenshots?)|clean\s+up\s+(?:my\s+|the\s+)?(?:downloads?|screenshots?)|tidy\s+(?:my\s+|the\s+)?(?:downloads?|screenshots?))\b|(?:ダウンロード|スクリーンショット).*(?:整理|片付け)|整理(?:下载|截图)/i,
+    sayings: [
+      "organize my Downloads folder into subfolders",
+      "sort my screenshots into date folders",
+      "clean up messy files in Downloads",
+      "ダウンロードフォルダを整理して",
+    ],
+  },
+  [TOOLS.clipboardQuickAction]: {
+    // Strictly scoped to explicit transform verbs (summarize / translate / fix / proofread)
+    // paired with a clipboard reference so plain read/write ("copy/save my clipboard to a file")
+    // routes cleanly to `clipboard` without ambiguity.
+    words:
+      /\b(?:clipboard_quick_action|(?:summari[sz]e|translate|proofread|rephrase|rewrite|fix(?:\s+(?:the\s+|my\s+)?(?:grammar|spelling|typos?|writing|text|it))?)\b[^\n]{0,50}\b(?:clipboard|copied(?:\s+text)?)|\b(?:clipboard|copied(?:\s+text)?)\b[^\n]{0,50}\b(?:summari[sz]e|translate|proofread|rephrase|rewrite|fix(?:\s+(?:the\s+|my\s+)?(?:grammar|spelling|typos?|writing|text|it))?))\b|(?:クリップボード|コピー)[^\n]{0,30}(?:要約|翻訳|校正|直し)|(?:要約|翻訳|校正|直し)[^\n]{0,30}(?:クリップボード|コピー)|(?:剪贴板|复制)[^\n]{0,30}(?:总结|摘要|翻译|修正|润色)|(?:总结|摘要|翻译|修正|润色)[^\n]{0,30}(?:剪贴板|复制)/i,
+    sayings: [],
+  },
 };
+
+const EXPLICIT_CALENDAR_RE = /\b(?:calendar|agenda)\b|カレンダー|予定表|日历|日程表/i;
+const DECLARATIVE_APPOINTMENT_STATEMENT_RE =
+  /^\s*(?:i|we)\s+(?:just\s+)?(?:scheduled|booked|made|set\s+up|moved|rescheduled|changed|have)\b[^?!\n]*\b(?:appointment|appointments|meeting|meetings)\b/i;
+const CONVERSATIONAL_SCHEDULE_CORRECTION_RE =
+  /\b(?:actually|wait|correction|scratch\s+that|they\s+(?:just\s+)?(?:moved|changed|rescheduled|pushed)|(?:it|the\s+(?:appointment|meeting))\s+(?:got|was)\s+(?:moved|changed|rescheduled|pushed))\b/i;
+const AGENDA_ACTION_VERB_RE =
+  /\b(?:add|put|check|list|show|look\s+(?:up|at)|remove|delete|cancel|update)\b/i;
+
+/**
+ * True when the turn is a conversational appointment statement, cross-turn schedule
+ * correction, or immediate recall of what the user just stated in chat (e.g.
+ * `memory/cross-turn-correction`), rather than a request to inspect or edit the calendar.
+ */
+export function isConversationalAppointmentUpdate(message: string, before?: string): boolean {
+  const trimmed = message.trim();
+  if (!trimmed || EXPLICIT_CALENDAR_RE.test(trimmed)) return false;
+
+  const isQuestion = /[?？]/.test(trimmed);
+  if (
+    !isQuestion &&
+    !AGENDA_ACTION_VERB_RE.test(trimmed) &&
+    (DECLARATIVE_APPOINTMENT_STATEMENT_RE.test(trimmed) ||
+      CONVERSATIONAL_SCHEDULE_CORRECTION_RE.test(trimmed))
+  ) {
+    return true;
+  }
+
+  if (before && before.trim().length > 0 && !EXPLICIT_CALENDAR_RE.test(before)) {
+    const prior = before.trim();
+    const priorWasConversational =
+      !/[?？]/.test(prior) &&
+      !AGENDA_ACTION_VERB_RE.test(prior) &&
+      (DECLARATIVE_APPOINTMENT_STATEMENT_RE.test(prior) ||
+        CONVERSATIONAL_SCHEDULE_CORRECTION_RE.test(prior));
+    if (priorWasConversational && !AGENDA_ACTION_VERB_RE.test(trimmed)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /** A machine's name is as good as the word "server": "how is aw-runner doing?" */
 function namesAMachine(message: string, machines: readonly string[]): boolean {
@@ -582,9 +652,141 @@ export const STANDS_OUT_AMONG_NEAREST = 1.0;
 export const MOST_BY_MEANING = 4;
 
 const MAX_ROUTED_WORKFLOW_TOOLS = 4;
+const MAX_ROUTED_PLUGIN_TOOLS = 12;
+const MAX_ROUTED_PLUGIN_BY_MEANING = 4;
+
+/** Domain keyword cues for bundled & standard `plugin:<namespace>.*` capability packs. */
+const PLUGIN_NAMESPACE_HINTS: Readonly<Record<string, RegExp>> = {
+  obs: /\b(?:obs|stream(?:ing)?|scene|twitch|broadcast|chat\s+highlight)\b/i,
+  ha: /\b(?:home\s*assistant|smart\s*home|mqtt|lights?|lamp|thermostat|sensor|entit(?:y|ies)|dim\s+(?:the\s+)?light)\b/i,
+  "home-assistant":
+    /\b(?:home\s*assistant|smart\s*home|mqtt|lights?|lamp|thermostat|sensor|entit(?:y|ies)|dim\s+(?:the\s+)?light)\b/i,
+  homelab: /\b(?:homelab|proxmox|truenas|zfs|smartctl|systemd|docker|nas|raid|pool|server\s+health)\b/i,
+  code: /\b(?:tests?|pytest|vitest|jest|diagnostics?|linter|compiler|cursor\s+symbol|git\s+diff|ide|codebase|typecheck|unit\s+tests?)\b/i,
+  coding: /\b(?:tests?|pytest|vitest|jest|diagnostics?|linter|compiler|cursor\s+symbol|git\s+diff|ide|codebase|typecheck|unit\s+tests?)\b/i,
+  creative: /\b(?:blender|render(?:ing|s)?|ffmpeg|davinci|kdenlive|export\s+queue|timeline|output\s+path)\b/i,
+  game: /\b(?:telemetry|match\s+timer|overlay\s+note|scoreboard|game\s+overlay|copilot)\b/i,
+  vault: /\b(?:obsidian|vault|markdown\s+notes?|knowledge\s+base|pkm|second\s+brain|backlinks?)\b/i,
+};
 
 function isWorkflowToolName(tool: string): boolean {
   return tool.startsWith("skill:") || tool.startsWith("workflow:");
+}
+
+function isPluginToolName(tool: string): boolean {
+  return tool.startsWith("plugin:");
+}
+
+function parsePluginToolParts(fullName: string): {
+  pluginId: string;
+  inner: string;
+  namespace: string;
+  actionName: string;
+} {
+  const afterPrefix = fullName.slice("plugin:".length);
+  let pluginId = "";
+  let inner = afterPrefix;
+  const nestedIdx = afterPrefix.indexOf(":plugin:");
+  if (nestedIdx >= 0) {
+    pluginId = afterPrefix.slice(0, nestedIdx);
+    inner = afterPrefix.slice(nestedIdx + ":plugin:".length);
+  } else {
+    const colonIdx = afterPrefix.indexOf(":");
+    if (colonIdx >= 0) {
+      pluginId = afterPrefix.slice(0, colonIdx);
+      inner = afterPrefix.slice(colonIdx + 1);
+    }
+  }
+  const dotIdx = inner.indexOf(".");
+  const namespace = dotIdx >= 0 ? inner.slice(0, dotIdx) : "";
+  const actionName = dotIdx >= 0 ? inner.slice(dotIdx + 1) : inner;
+  return { pluginId, inner, namespace, actionName };
+}
+
+function matchDeterministicPluginTool(
+  rawTextLower: string,
+  fullName: string,
+  msgTokens: ReadonlySet<string>,
+  description: string | undefined,
+): { score: number; reason: string } | null {
+  const { pluginId, inner, namespace, actionName } = parsePluginToolParts(fullName);
+  const fullLower = fullName.toLowerCase();
+  const innerLower = inner.toLowerCase();
+  const pluginIdLower = pluginId.toLowerCase();
+  const nsLower = namespace.toLowerCase();
+  const actionLower = actionName.toLowerCase();
+
+  if (
+    rawTextLower.includes(fullLower) ||
+    (innerLower.length >= 3 &&
+      innerLower.includes(".") &&
+      hasExactWordBoundaryMatch(rawTextLower, innerLower))
+  ) {
+    return { score: 120, reason: "plugin exact" };
+  }
+
+  if (actionLower.length >= 3) {
+    const isCompound = /[_-]|[a-z][A-Z]/.test(actionName);
+    if (isCompound) {
+      if (hasExactWordBoundaryMatch(rawTextLower, actionLower)) {
+        return { score: 100, reason: "plugin exact" };
+      }
+    } else {
+      const escaped = escapeRegexLiteral(actionLower);
+      const explicitRe = new RegExp(
+        `\`${escaped}\`|\\b(?:call|run|use|invoke|execute)\\s+(?:the\\s+)?${escaped}\\b|\\bthe\\s+${escaped}\\s+(?:tool|plugin)\\b`,
+        "i",
+      );
+      if (explicitRe.test(rawTextLower)) {
+        return { score: 100, reason: "plugin exact" };
+      }
+    }
+  }
+
+  const nameTokens = extractMatchTokens(`${pluginId} ${namespace} ${actionName}`);
+  const descTokens = extractMatchTokens(description ?? "");
+  let nameOverlap = 0;
+  let descOverlap = 0;
+  for (const tok of msgTokens) {
+    if (nameTokens.has(tok)) nameOverlap += 1;
+    else if (descTokens.has(tok)) descOverlap += 1;
+  }
+  const intraBonus = nameOverlap * 3 + descOverlap;
+
+  if (pluginIdLower.length >= 3 && !GENERIC_SERVER_ID_WORDS.has(pluginIdLower)) {
+    const matchedDirect = hasExactWordBoundaryMatch(rawTextLower, pluginIdLower);
+    const spacedId = pluginIdLower.replace(/[-_]+/g, " ").trim();
+    const matchedSpaced =
+      !matchedDirect &&
+      spacedId !== pluginIdLower &&
+      spacedId.length >= 4 &&
+      hasExactWordBoundaryMatch(rawTextLower, spacedId);
+    if (matchedDirect || matchedSpaced) {
+      return { score: 50 + intraBonus, reason: "plugin keyword" };
+    }
+  }
+
+  const nsHint =
+    PLUGIN_NAMESPACE_HINTS[nsLower] ??
+    PLUGIN_NAMESPACE_HINTS[pluginIdLower] ??
+    PLUGIN_NAMESPACE_HINTS[pluginIdLower.split(/[-_]/)[0] ?? ""];
+  if (nsHint?.test(rawTextLower)) {
+    return { score: 30 + intraBonus, reason: "plugin keyword" };
+  }
+
+  if (
+    nsLower.length >= 3 &&
+    !GENERIC_SERVER_ID_WORDS.has(nsLower) &&
+    hasExactWordBoundaryMatch(rawTextLower, nsLower)
+  ) {
+    return { score: 30 + intraBonus, reason: "plugin keyword" };
+  }
+
+  if (nameOverlap >= 1 && nameOverlap + descOverlap >= 2) {
+    return { score: 15 + intraBonus, reason: "plugin keyword" };
+  }
+
+  return null;
 }
 
 function matchCompiledWorkflowTool(
@@ -664,8 +866,9 @@ export class ToolRouter {
     this.sayings ??= (async () => {
       const made = new Map<string, Float32Array[]>();
       if (!this.embedder) return made;
-      const entries = Object.entries(HINTS);
+      const entries = Object.entries(HINTS).filter(([, hint]) => hint.sayings.length > 0);
       const flat = entries.flatMap(([, hint]) => hint.sayings);
+      if (flat.length === 0) return made;
       const vectors = await this.embedder.embed(flat, "passage");
       let at = 0;
       for (const [tool, hint] of entries) {
@@ -681,6 +884,49 @@ export class ToolRouter {
     return this.sayings;
   }
 
+  private async pluginEmbeddingsFor(
+    pluginTools: readonly string[],
+    descriptions: Readonly<Record<string, string>> | undefined,
+  ): Promise<Map<string, Float32Array>> {
+    const result = new Map<string, Float32Array>();
+    if (!this.embedder || pluginTools.length === 0) return result;
+
+    const missing: { tool: string; cacheKey: string; text: string }[] = [];
+    for (const tool of pluginTools) {
+      const desc = (descriptions?.[tool] ?? "").trim().slice(0, 240);
+      const cacheKey = `${tool}\0${desc}`;
+      const cached = this.mcpVectors.get(cacheKey);
+      if (cached) {
+        result.set(tool, cached);
+      } else {
+        const readable = tool
+          .slice("plugin:".length)
+          .replace(/[:._-]+/g, " ")
+          .trim();
+        missing.push({ tool, cacheKey, text: desc ? `${readable}: ${desc}` : readable });
+      }
+    }
+
+    if (missing.length > 0) {
+      const vectors = await this.embedder.embed(
+        missing.map((m) => m.text),
+        "passage",
+      );
+      for (let i = 0; i < missing.length; i += 1) {
+        const entry = missing[i];
+        const vec = vectors[i];
+        if (!entry || !vec) continue;
+        if (this.mcpVectors.size >= MAX_MCP_VECTOR_CACHE) {
+          const oldest = this.mcpVectors.keys().next().value;
+          if (oldest !== undefined) this.mcpVectors.delete(oldest);
+        }
+        this.mcpVectors.set(entry.cacheKey, vec);
+        result.set(entry.tool, vec);
+      }
+    }
+    return result;
+  }
+
   /** The tools to offer for this message. Never throws: at worst everything is offered. */
   async route(message: string, options: RouteOptions): Promise<Route> {
     const available = new Set(options.available);
@@ -692,24 +938,49 @@ export class ToolRouter {
     };
     const mcpTools: string[] = [];
     const workflowTools: string[] = [];
-    // Built-in tools with no hints are offered unconditionally; external `mcp:*` and compiled
-    // `skill:*`/`workflow:*` tools are routed selectively so large registries never flood context.
+    const pluginTools: string[] = [];
+    // Built-in tools with no hints are offered unconditionally; external `mcp:*`, `plugin:*`,
+    // and compiled `skill:*`/`workflow:*` tools are routed selectively so large registries
+    // never flood context.
     for (const tool of available) {
       if (tool.startsWith("mcp:")) {
         mcpTools.push(tool);
       } else if (isWorkflowToolName(tool)) {
         workflowTools.push(tool);
+      } else if (isPluginToolName(tool)) {
+        pluginTools.push(tool);
       } else if (!CORE_TOOLS.includes(tool) && HINTS[tool] === undefined) {
         add(tool, "no hints");
       }
     }
     const text = `${options.before ? `${options.before}\n` : ""}${message}`;
+    const suppressAgenda = isConversationalAppointmentUpdate(message, options.before);
     for (const [tool, hint] of Object.entries(HINTS)) {
+      if (tool === TOOLS.agenda && suppressAgenda) continue;
       if (hint.words?.test(text)) add(tool, "words");
     }
     if (namesAMachine(text, options.machines ?? [])) add(TOOLS.remote, "names a machine");
     for (const tool of options.recent ?? []) add(tool, "used just now");
     for (const tool of options.alwaysOfferMcpTools ?? []) add(tool, "mcp always offer");
+    if (pluginTools.length > 0 && message.trim().length > 0) {
+      const rawLower = message.toLowerCase();
+      const msgTokens = extractMatchTokens(message);
+      const matchedPlugins: { tool: string; score: number; reason: string }[] = [];
+      for (const tool of pluginTools) {
+        if (why[tool] !== undefined) continue;
+        const hit = matchDeterministicPluginTool(
+          rawLower,
+          tool,
+          msgTokens,
+          options.toolDescriptions?.[tool],
+        );
+        if (hit) matchedPlugins.push({ tool, ...hit });
+      }
+      matchedPlugins
+        .sort((a, b) => b.score - a.score || a.tool.localeCompare(b.tool))
+        .slice(0, MAX_ROUTED_PLUGIN_TOOLS)
+        .forEach((entry) => add(entry.tool, entry.reason));
+    }
     if (workflowTools.length > 0 && options.compiledSkills && message.trim().length > 0) {
       const rawLower = message.toLowerCase();
       const msgTokens = extractMatchTokens(message);
@@ -754,7 +1025,7 @@ export class ToolRouter {
         workflowTools.length > 0 && Boolean(options.compiledSkills?.length);
       if (
         this.embedder &&
-        (known.size > 0 || mcpTools.length > 0 || hasWorkflowEmbeds) &&
+        (known.size > 0 || mcpTools.length > 0 || hasWorkflowEmbeds || pluginTools.length > 0) &&
         message.trim().length > 0
       ) {
         const [asked] = await this.embedder.embed([message.slice(0, 600)], "query");
@@ -773,6 +1044,7 @@ export class ToolRouter {
           // An embedder that tells nothing apart must not open the whole list.
           if (spread > 1e-6) {
             scored.slice(0, MOST_BY_MEANING).forEach(({ tool, score }, place) => {
+              if (tool === TOOLS.agenda && suppressAgenda) return;
               const out = (score - mean) / spread;
               if (out >= STANDS_OUT || (place < NEAREST_FEW && out >= STANDS_OUT_AMONG_NEAREST)) {
                 add(tool, `meaning +${out.toFixed(1)}`);
@@ -845,6 +1117,34 @@ export class ToolRouter {
                 if (score >= MCP_EMBED_MIN_SIM && z >= MCP_EMBED_STANDS_OUT) {
                   add(tool, `mcp meaning +${z.toFixed(1)}`);
                   addedMcp += 1;
+                }
+              }
+            }
+          }
+
+          if (pluginTools.length > 0) {
+            const pluginVecs = await this.pluginEmbeddingsFor(pluginTools, options.toolDescriptions);
+            const pluginScored = [...pluginVecs.entries()]
+              .map(([tool, vec]) => ({ tool, score: nearness(asked, vec) }))
+              .sort((a, b) => b.score - a.score);
+            const combinedScores = [
+              ...allKnownScored.map((s) => s.score),
+              ...pluginScored.map((s) => s.score),
+            ];
+            const pMean =
+              combinedScores.reduce((sum, s) => sum + s, 0) / (combinedScores.length || 1);
+            const pSpread = Math.sqrt(
+              combinedScores.reduce((sum, s) => sum + (s - pMean) ** 2, 0) /
+                (combinedScores.length || 1),
+            );
+            if (pSpread > 1e-6) {
+              let addedPlugin = 0;
+              for (const { tool, score } of pluginScored) {
+                if (addedPlugin >= MAX_ROUTED_PLUGIN_BY_MEANING) break;
+                const z = (score - pMean) / pSpread;
+                if (score >= MCP_EMBED_MIN_SIM && z >= MCP_EMBED_STANDS_OUT) {
+                  add(tool, `plugin meaning +${z.toFixed(1)}`);
+                  addedPlugin += 1;
                 }
               }
             }

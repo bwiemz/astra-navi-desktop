@@ -1,22 +1,22 @@
-import { execFile, spawn, type ExecException } from "node:child_process";
+import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { lookup } from "node:dns/promises";
-import { existsSync, statSync } from "node:fs";
+import { constants as fsConstants, existsSync } from "node:fs";
 import {
-  mkdtemp,
+  lstat,
+  mkdir,
   realpath,
   rm,
   stat,
-  writeFile,
 } from "node:fs/promises";
 import { request as httpRequest, type ClientRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
-import { homedir, tmpdir } from "node:os";
-import { isAbsolute, join, parse, posix, resolve, win32 } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, posix, resolve } from "node:path";
 import type { Embedder } from "./embedder.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
+import { openNoFollow } from "./noFollowOpen.ts";
 import { isNetworkPath } from "./pathIdentity.ts";
 import type { PolicyContext } from "./permissions.ts";
 import {
@@ -40,9 +40,16 @@ import {
   type WasmBinaryInspection,
   type WasmBinaryInspectionFailure,
 } from "./pluginWasmMeta.ts";
+import {
+  ensurePrivateRuntimeDir,
+  privateRuntimeDirSync,
+  tidyPrivateRuntimeDir,
+  type PrivateRuntimeDir,
+} from "./ramDir.ts";
 import type { ResourceGovernor } from "./resourceGovernor.ts";
 import { isInside, isPrivatePath, isSensitivePath } from "./riskRules.ts";
 import { withoutSecrets } from "./secrets.ts";
+import { isInsideDataDir, type TransientDirs } from "./transientDirs.ts";
 import {
   WasmPluginKvStore,
   type HostKvFrameRequest,
@@ -57,6 +64,17 @@ import {
   type HostWsFrameRequest,
   type WasmHostWsPolicy,
 } from "./wasmPluginWs.ts";
+import {
+  buildScrubbedProbeEnv,
+  getRecordedWasmtimeBinaryDigest,
+  locateWasmtime,
+  parseWasmtimeVersionOutput,
+  recordWasmtimeBinaryDigest,
+  resetWasmtimePreSpawnCacheForTest,
+  resolveWasmtimeCandidate,
+  verifyWasmtimeBinaryPreSpawn,
+  type WasmtimeExecFileFn,
+} from "./wasmtimeLocator.ts";
 import type { WasmPluginTrustTier } from "../shared/wasmCommunityIpc.ts";
 import {
   ASTRA_WASM_PROTOCOL_VERSION,
@@ -69,23 +87,25 @@ import {
 } from "../shared/wasmPluginSandbox.ts";
 
 /**
- * Cross-platform WebAssembly plugin host powered by Wasmtime 46+ (dual WASI 0.2 + WASI 0.3 /
- * Component Model).
+ * Cross-platform WebAssembly plugin host powered by Wasmtime (dual WASI 0.2 on Wasmtime 24+
+ * and WASI 0.3 / Component Model on Wasmtime 46+).
  *
  * Security invariants (CLM-82 fail-closed, zero ambient authority):
- * 1. Binary discovery: uses `execFile` / `spawn` (never shell interpolation) against a checked
- *    absolute local path (`ASTRA_NAVI_WASMTIME_BIN`, user-local `~/.wasmtime/bin`, or checked
- *    local `PATH` entries), rejecting relative/UNC paths and refusing Wasmtime < 46.
- * 2. Capability mirroring:
+ * 1. Binary discovery & pre-spawn integrity: delegates discovery/probing to `wasmtimeLocator.ts`
+ *    (explicit -> bundled app resources -> `~/.wasmtime/bin` -> `PATH`, zero shell interpolation,
+ *    rejecting relative/UNC paths) and enforces `openNoFollow` + `timingSafeEqual` SHA-256
+ *    verification immediately before `spawn()` (cached by `(dev, ino, mtimeMs, size)`,
+ *    re-hashing on drift).
+ * 2. Capability mirroring (ZERO raw `--dir` preopens for BOTH `read_workspace` and `write_workspace`):
  *    - Zero permissions => zero `--dir` preopens, `-S inherit-env=n`, `-S inherit-network=n`,
  *      `-S allow-ip-name-lookup=n`, `-S tcp=n`, `-S udp=n`, `-S http=n`, `-S tls=n`,
  *      `-S nn=n`, `-S config=n`, `-S keyvalue=n`.
- *    - `read_workspace` (without `write_workspace`) => zero-copy host-mediated read-only VFS
- *      (`host_vfs_read`, `host_vfs_list`, `host_vfs_stat`) with ZERO WASI `--dir` preopens
- *      (eliminates 32 MiB shadow copies and Windows NTFS `chmod` gaps; read-only by
- *      construction with per-component `lstat`/`openNoFollow`, `.git`, `.env`, `ExclusionPolicy`).
- *    - `write_workspace` => canonicalized, `ExclusionPolicy`- and `privateDirs`-checked preopen
- *      mounted at `/workspace` (never filesystem roots, `$HOME`, `dataDir`, or sensitive paths).
+ *    - `read_workspace` => host-mediated read-only VFS (`host_vfs_read`, `host_vfs_list`,
+ *      `host_vfs_stat`) with ZERO WASI `--dir` preopens.
+ *    - `write_workspace` (strictly non-`dev-unsigned`) => host-mediated durable VFS writes
+ *      (`host_vfs_write`, `host_vfs_mkdir`, `host_vfs_rename`) with ZERO WASI `--dir` preopens,
+ *      per-component `lstat`/`openNoFollow`, `.git`/`.env`/`ExclusionPolicy` blocks, atomic
+ *      temp+rename writes, and per-run byte quota (default 8 MiB).
  *    - `embed` => local-only `LocalEmbedder` hostcall (`host_embed`), never triggering model
  *      downloads, with strict batch and text-length caps.
  *    - `kv` => sealed per-plugin KV store (`host_kv_get|set|delete|list`) persisted strictly
@@ -93,11 +113,13 @@ import {
  *    - `connect_mcp` / `read_web` => raw WASI sockets and WASI HTTP remain strictly disabled;
  *      approved HTTP (`host_http`) and bounded WebSocket (`host_ws_*`) calls are mediated over
  *      NDJSON stdio through Astra's host broker enforcing `judgeResolvedPluginDestination`.
- * 3. Resource & output caps (`R-2` governor integration): deterministic Wasmtime fuel
- *    (`-W fuel=N`), governor-clamped linear memory (`-W max-memory-size=min(manifest, governor)`
- *    with tracked slot acquisition/release + `-W trap-on-grow-failure=y`), stack/table/instance
- *    caps, Wasmtime epoch timeout (`-W timeout=Nms`) + host wall-clock kill timer, and strict
- *    stdout/stderr byte caps.
+ * 3. Resource, protocol & lifecycle bounds: deterministic Wasmtime fuel (`-W fuel=N`),
+ *    governor-clamped linear memory (`-W max-memory-size=min(manifest, governor)` + slot
+ *    accounting + `-W trap-on-grow-failure=y`), bounded hostcall concurrency semaphore
+ *    (`MAX_IN_FLIGHT_HOSTCALLS = 8`), bounded NDJSON line size (`512 KiB`) & nesting depth
+ *    (`MAX_NDJSON_DEPTH = 16`), transient scratch staging (`TransientDirs.scratch` / RAM-backed
+ *    private runtime dir, never under sealed `dataDir`), and `WasmActiveProcessRegistry` for
+ *    live `<100ms` child termination on publisher key revocation or dev-pin removal.
  */
 
 export const MAX_WASM_PLUGIN_BYTES = MAX_WASM_PLUGIN_BYTES_META;
@@ -111,7 +133,12 @@ export const DEFAULT_WASM_TIMEOUT_MS = 5_000;
 export const MAX_WASM_TIMEOUT_MS = 30_000;
 export const DEFAULT_WASM_MAX_STDOUT_BYTES = 4 * 1024 * 1024;
 export const DEFAULT_WASM_MAX_STDERR_BYTES = 512 * 1024;
-const WASMTIME_PROBE_TIMEOUT_MS = 5_000;
+export const MAX_IN_FLIGHT_HOSTCALLS = 8;
+export const MAX_NDJSON_DEPTH = 16;
+export const MAX_NDJSON_LINE_BYTES = 512 * 1024;
+const MAX_QUEUED_HOSTCALLS = 512;
+const REVOCATION_SIGKILL_FALLBACK_MS = 25;
+const REVOCATION_ABORT_FAILSAFE_MS = 75;
 
 /** Host-mediated HTTP caps per plugin invocation. */
 const DEFAULT_HOST_HTTP_MAX_REQUESTS = 16;
@@ -145,32 +172,25 @@ export interface ParsedWasmtimeVersion {
 
 /** Parses `wasmtime 51.0.1 (af889753a 2026-12-04)` or `wasmtime-cli 46.0.0`. */
 export function parseWasmtimeVersion(output: string): ParsedWasmtimeVersion | null {
-  const match = /\bwasmtime(?:-[a-z]+)?\s+v?(\d+)\.(\d+)\.(\d+)/i.exec(output);
-  if (!match?.[1] || !match[2] || !match[3]) return null;
-  const major = Number.parseInt(match[1], 10);
-  const minor = Number.parseInt(match[2], 10);
-  const patch = Number.parseInt(match[3], 10);
-  if (!Number.isFinite(major) || !Number.isFinite(minor) || !Number.isFinite(patch)) return null;
+  const parsed = parseWasmtimeVersionOutput(output);
+  if (!parsed) return null;
   return {
-    version: `${major}.${minor}.${patch}`,
-    major,
-    minor,
-    patch,
+    version: `${parsed.major}.${parsed.minor}.${parsed.patch}`,
+    major: parsed.major,
+    minor: parsed.minor,
+    patch: parsed.patch,
   };
 }
 
-export type WasmtimeProbeExecFn = (
-  file: string,
-  args: readonly string[],
-  options: { env: Record<string, string>; timeout: number; windowsHide: boolean },
-  callback: (error: ExecException | null, stdout: string, stderr: string) => void,
-) => unknown;
+export type WasmtimeProbeExecFn = WasmtimeExecFileFn;
 
 export interface ResolveWasmtimeOptions {
   platform?: NodeJS.Platform;
+  arch?: string;
   env?: Readonly<Record<string, string | undefined>>;
   homeDir?: string;
   explicitBinaryPath?: string;
+  bundledAppDir?: string;
   /** Test hook replacing filesystem regular-file existence check. */
   isRegularFile?: (candidate: string) => boolean;
 }
@@ -179,119 +199,29 @@ function isUncOrNetworkPath(candidate: string): boolean {
   return isNetworkPath(candidate) || /^(?:\\\\|\/\/)[^\\/\s]/.test(candidate);
 }
 
-function isAbsoluteForPlatform(candidate: string, platform: NodeJS.Platform): boolean {
-  if (!candidate || candidate.includes("\0")) return false;
-  if (isUncOrNetworkPath(candidate)) return false;
-  return platform === "win32" ? win32.isAbsolute(candidate) : isAbsolute(candidate);
-}
-
-function defaultIsRegularFile(candidate: string): boolean {
-  try {
-    return statSync(candidate).isFile();
-  } catch {
-    return false;
-  }
-}
-
-function joinForPlatform(platform: NodeJS.Platform, ...parts: string[]): string {
-  return platform === "win32" ? win32.join(...parts) : join(...parts);
-}
-
 /**
- * Resolves a local `wasmtime` / `wasmtime.exe` binary from checked paths only.
- * Rejects UNC/network paths, relative paths, and control characters.
- * When `explicitBinaryPath` or `ASTRA_NAVI_WASMTIME_BIN` is set, fails closed if invalid
- * instead of silently falling back to `PATH`.
+ * Resolves a local `wasmtime` / `wasmtime.exe` binary via `wasmtimeLocator.ts`.
+ * Search order: explicit -> bundled app resources -> `~/.wasmtime/bin` -> `PATH` / standard OS dirs.
+ * Rejects UNC/network paths, relative paths, and control characters; fails closed on invalid explicit paths.
  */
 export function resolveWasmtimeBinary(
   options: ResolveWasmtimeOptions = {},
 ): { ok: true; binaryPath: string } | { ok: false; reason: string } {
-  const platform = options.platform ?? process.platform;
-  const env = options.env ?? process.env;
-  const checkFile = options.isRegularFile ?? defaultIsRegularFile;
-  const exeName = platform === "win32" ? "wasmtime.exe" : "wasmtime";
-
-  const pinnedRaw = (options.explicitBinaryPath ?? env["ASTRA_NAVI_WASMTIME_BIN"] ?? "").trim();
-  if (pinnedRaw) {
-    if (isUncOrNetworkPath(pinnedRaw)) {
-      return {
-        ok: false,
-        reason: `Refused Wasmtime binary on a network/UNC path ("${pinnedRaw}").`,
-      };
-    }
-    if (!isAbsoluteForPlatform(pinnedRaw, platform)) {
-      return {
-        ok: false,
-        reason: `ASTRA_NAVI_WASMTIME_BIN must be an absolute local path (got "${pinnedRaw}").`,
-      };
-    }
-    if (!checkFile(pinnedRaw)) {
-      return {
-        ok: false,
-        reason: `Configured Wasmtime binary was not found at "${pinnedRaw}".`,
-      };
-    }
-    return { ok: true, binaryPath: pinnedRaw };
+  const candidate = resolveWasmtimeCandidate({
+    ...(options.platform !== undefined ? { platform: options.platform } : {}),
+    ...(options.arch !== undefined ? { arch: options.arch } : {}),
+    ...(options.env !== undefined ? { env: options.env } : {}),
+    ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+    ...(options.explicitBinaryPath !== undefined
+      ? { explicitPath: options.explicitBinaryPath }
+      : {}),
+    ...(options.bundledAppDir !== undefined ? { bundledAppDir: options.bundledAppDir } : {}),
+    ...(options.isRegularFile !== undefined ? { isRegularFile: options.isRegularFile } : {}),
+  });
+  if (!candidate.ok) {
+    return { ok: false, reason: candidate.reason };
   }
-
-  const candidates: string[] = [];
-  const pushCandidate = (candidate: string | null | undefined): void => {
-    if (!candidate) return;
-    if (!isAbsoluteForPlatform(candidate, platform)) return;
-    if (!candidates.includes(candidate)) candidates.push(candidate);
-  };
-
-  const home =
-    options.homeDir?.trim() ||
-    (platform === "win32" ? env["USERPROFILE"]?.trim() : env["HOME"]?.trim()) ||
-    env["HOME"]?.trim() ||
-    homedir();
-
-  if (platform === "win32") {
-    if (home) {
-      pushCandidate(joinForPlatform("win32", home, ".wasmtime", "bin", exeName));
-    }
-    const localAppData = env["LOCALAPPDATA"]?.trim();
-    if (localAppData) {
-      pushCandidate(joinForPlatform("win32", localAppData, "Programs", "wasmtime", exeName));
-      pushCandidate(joinForPlatform("win32", localAppData, "wasmtime", "bin", exeName));
-    }
-    const programFiles = env["ProgramFiles"]?.trim();
-    if (programFiles) {
-      pushCandidate(joinForPlatform("win32", programFiles, "Wasmtime", "bin", exeName));
-      pushCandidate(joinForPlatform("win32", programFiles, "Wasmtime", exeName));
-    }
-  } else {
-    if (home) {
-      pushCandidate(joinForPlatform(platform, home, ".wasmtime", "bin", exeName));
-      pushCandidate(joinForPlatform(platform, home, ".local", "bin", exeName));
-    }
-    if (platform === "darwin") {
-      pushCandidate("/opt/homebrew/bin/wasmtime");
-    }
-    pushCandidate("/usr/local/bin/wasmtime");
-    pushCandidate("/usr/bin/wasmtime");
-  }
-
-  const rawPath = env["PATH"] ?? env["Path"] ?? "";
-  const pathSep = platform === "win32" ? ";" : ":";
-  for (const rawEntry of rawPath.split(pathSep)) {
-    const dir = rawEntry.trim().replace(/^"(.*)"$/, "$1");
-    if (!dir || dir === ".") continue;
-    if (!isAbsoluteForPlatform(dir, platform)) continue;
-    pushCandidate(joinForPlatform(platform, dir, exeName));
-  }
-
-  for (const candidate of candidates) {
-    if (checkFile(candidate)) {
-      return { ok: true, binaryPath: candidate };
-    }
-  }
-
-  return {
-    ok: false,
-    reason: `Wasmtime ${MIN_WASMTIME_WASI03_MAJOR}+ (${exeName}) is not installed or not on PATH. Install from https://wasmtime.dev/ or set ASTRA_NAVI_WASMTIME_BIN.`,
-  };
+  return { ok: true, binaryPath: candidate.binaryPath };
 }
 
 /**
@@ -303,40 +233,32 @@ export function buildCleanWasmHostEnv(
   platform: NodeJS.Platform = process.platform,
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): Record<string, string> {
-  const out: Record<string, string> = {};
-  if (platform === "win32") {
-    for (const key of ["SystemRoot", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "PATHEXT"]) {
-      const val = env[key];
-      if (typeof val === "string" && val.length > 0 && !isUncOrNetworkPath(val)) {
-        out[key] = val;
-      }
-    }
-    out["NoDefaultCurrentDirectoryInExePath"] = "1";
-    return out;
-  }
-  out["PATH"] = "/usr/local/bin:/usr/bin:/bin";
-  out["LANG"] = "C.UTF-8";
-  out["LC_ALL"] = "C.UTF-8";
-  const tmpVal = env["TMPDIR"];
-  if (typeof tmpVal === "string" && isAbsolute(tmpVal) && !tmpVal.includes("\0")) {
-    out["TMPDIR"] = tmpVal;
-  }
-  return out;
+  return buildScrubbedProbeEnv(platform, env);
 }
 
 const probeCache = new Map<string, WasmtimeProbeStatus>();
 
 export function resetWasmtimeProbeCacheForTest(): void {
   probeCache.clear();
+  resetWasmtimePreSpawnCacheForTest();
 }
 
 export interface ProbeWasmtimeOptions extends ResolveWasmtimeOptions {
   runExecFile?: WasmtimeProbeExecFn;
+  expectedSha256?: string;
+  checksumManifest?: Readonly<Record<string, string>>;
+  requireChecksumPin?: boolean;
+  computeSha256?: boolean;
+  hashFile?: (filePath: string) => Promise<string>;
   bypassCache?: boolean;
 }
 
 /**
- * Probes for a local Wasmtime 46+ binary and verifies WASI 0.3 readiness.
+ * Probes for a local Wasmtime binary via `locateWasmtime()` (`wasmtimeLocator.ts`) and classifies
+ * WASI 0.2 (`>= 24`) vs WASI 0.3 (`>= 46`) readiness.
+ *
+ * `available` is `true` for Wasmtime `>= 24` so WASI 0.2 plugins execute cleanly on Wasmtime 24..45,
+ * while `wasi03Supported` strictly requires Wasmtime `>= 46`.
  */
 export async function probeWasmtime(
   options: ProbeWasmtimeOptions = {},
@@ -344,93 +266,99 @@ export async function probeWasmtime(
   const platform = options.platform ?? process.platform;
   const env = options.env ?? process.env;
   const pinned = (options.explicitBinaryPath ?? env["ASTRA_NAVI_WASMTIME_BIN"] ?? "").trim();
-  const cacheKey = `${platform}::${pinned}`;
+  const bundled = (options.bundledAppDir ?? env["ASTRA_NAVI_RESOURCES_PATH"] ?? "").trim();
+  const cacheKey = `${platform}::${pinned}::${bundled}`;
   const useCache =
     !options.bypassCache &&
     options.runExecFile === undefined &&
     options.isRegularFile === undefined &&
     options.env === undefined &&
-    options.homeDir === undefined;
+    options.homeDir === undefined &&
+    options.expectedSha256 === undefined &&
+    options.checksumManifest === undefined &&
+    options.requireChecksumPin === undefined &&
+    options.computeSha256 === undefined &&
+    options.hashFile === undefined;
   if (useCache) {
     const cached = probeCache.get(cacheKey);
     if (cached) return cached;
   }
 
-  const resolved = resolveWasmtimeBinary(options);
-  if (!resolved.ok) {
-    const status = createUnavailableWasmtimeProbeStatus(resolved.reason);
-    if (useCache) probeCache.set(cacheKey, status);
-    return status;
-  }
-
-  const runExec: WasmtimeProbeExecFn =
-    options.runExecFile ??
-    ((file, args, opts, cb) => {
-      execFile(file, [...args], opts, cb);
-    });
-
-  const result = await new Promise<{
-    error: ExecException | null;
-    stdout: string;
-    stderr: string;
-  }>((resolveRun) => {
-    try {
-      runExec(
-        resolved.binaryPath,
-        ["--version"],
-        {
-          env: buildCleanWasmHostEnv(platform, env),
-          timeout: WASMTIME_PROBE_TIMEOUT_MS,
-          windowsHide: true,
-        },
-        (error, stdout, stderr) => {
-          resolveRun({ error, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
-        },
-      );
-    } catch (error) {
-      resolveRun({
-        error: error as ExecException,
-        stdout: "",
-        stderr: error instanceof Error ? error.message : String(error),
-      });
-    }
+  const located = await locateWasmtime({
+    platform,
+    ...(options.arch !== undefined ? { arch: options.arch } : {}),
+    ...(options.env !== undefined ? { env: options.env } : {}),
+    ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+    ...(options.explicitBinaryPath !== undefined
+      ? { explicitPath: options.explicitBinaryPath }
+      : {}),
+    ...(options.bundledAppDir !== undefined ? { bundledAppDir: options.bundledAppDir } : {}),
+    ...(options.expectedSha256 !== undefined ? { expectedSha256: options.expectedSha256 } : {}),
+    ...(options.checksumManifest !== undefined
+      ? { checksumManifest: options.checksumManifest }
+      : {}),
+    ...(options.requireChecksumPin !== undefined
+      ? { requireChecksumPin: options.requireChecksumPin }
+      : {}),
+    ...(options.computeSha256 !== undefined ? { computeSha256: options.computeSha256 } : {}),
+    requireTarget: "wasi-0.2",
+    ...(options.isRegularFile !== undefined ? { isRegularFile: options.isRegularFile } : {}),
+    ...(options.runExecFile !== undefined ? { runExecFile: options.runExecFile } : {}),
+    ...(options.hashFile !== undefined ? { hashFile: options.hashFile } : {}),
   });
 
-  if (result.error) {
-    const detail = withoutSecrets(
-      (result.stderr || result.error.message || "failed to run wasmtime --version").trim(),
-    );
+  const checkedAt = new Date().toISOString();
+
+  if (!located.found || !located.binaryPath || !located.parsedVersion) {
     const status = createUnavailableWasmtimeProbeStatus(
-      `Wasmtime binary at "${resolved.binaryPath}" could not be executed: ${detail}`,
-      { binaryPath: resolved.binaryPath },
+      located.reason ??
+        `Wasmtime ${MIN_WASMTIME_WASI02_MAJOR}+ is unavailable on this host.`,
+      {
+        binaryPath: located.binaryPath,
+        version: located.version,
+        majorVersion: located.parsedVersion?.major ?? null,
+        checkedAt,
+      },
     );
     if (useCache) probeCache.set(cacheKey, status);
     return status;
   }
 
-  const parsed = parseWasmtimeVersion(`${result.stdout}\n${result.stderr}`);
-  if (!parsed) {
+  if (located.checksumVerified === false) {
     const status = createUnavailableWasmtimeProbeStatus(
-      `Could not parse Wasmtime version from "${resolved.binaryPath} --version".`,
-      { binaryPath: resolved.binaryPath },
+      located.reason ?? "Wasmtime binary SHA-256 verification failed.",
+      {
+        binaryPath: located.binaryPath,
+        version: located.version,
+        majorVersion: located.parsedVersion.major,
+        checkedAt,
+      },
     );
     if (useCache) probeCache.set(cacheKey, status);
     return status;
   }
 
-  const wasi02Supported = parsed.major >= MIN_WASMTIME_WASI02_MAJOR;
-  const wasi03Supported = parsed.major >= MIN_WASMTIME_WASI03_MAJOR;
+  const major = located.parsedVersion.major;
+  const version = `${located.parsedVersion.major}.${located.parsedVersion.minor}.${located.parsedVersion.patch}`;
+  const wasi02Supported = major >= MIN_WASMTIME_WASI02_MAJOR;
+  const wasi03Supported = major >= MIN_WASMTIME_WASI03_MAJOR;
+  if (located.sha256 && options.hashFile === undefined) {
+    recordWasmtimeBinaryDigest(located.binaryPath, located.sha256);
+  }
+
   const status: WasmtimeProbeStatus = {
-    available: wasi03Supported,
-    binaryPath: resolved.binaryPath,
-    version: parsed.version,
-    majorVersion: parsed.major,
+    available: wasi02Supported,
+    binaryPath: located.binaryPath,
+    version,
+    majorVersion: major,
     wasi02Supported,
     wasi03Supported,
     reason: wasi03Supported
       ? null
-      : `Wasmtime ${parsed.version} is too old for WASI 0.3 plugins (Wasmtime ${MIN_WASMTIME_WASI03_MAJOR}+ is required).`,
-    checkedAt: new Date().toISOString(),
+      : wasi02Supported
+        ? `Wasmtime ${version} supports WASI 0.2 plugins; Wasmtime ${MIN_WASMTIME_WASI03_MAJOR}+ is required for WASI 0.3 plugins.`
+        : `Wasmtime ${version} is too old (Wasmtime ${MIN_WASMTIME_WASI02_MAJOR}+ required for WASI 0.2, ${MIN_WASMTIME_WASI03_MAJOR}+ for WASI 0.3).`,
+    checkedAt,
   };
   if (useCache) probeCache.set(cacheKey, status);
   return status;
@@ -444,12 +372,15 @@ export interface WasmPreopenMount {
 
 export interface BuildWasmtimeRunArgsOptions {
   wasmFilePath: string;
-  preopens: readonly WasmPreopenMount[];
+  /** Raw `--dir` preopens are unconditionally prohibited; pass `[]` (or omit). */
+  preopens?: readonly WasmPreopenMount[];
   fuel: number;
   memoryBytes: number;
   timeoutMs: number;
   /** WASI execution target (`"wasi-0.2"` => `-S p3=n`; `"wasi-0.3"` => `-S p3=y -W component-model-async=y`). */
   wasiTarget?: WasmWasiTarget;
+  /** Optional detected Wasmtime major version (omits p3 flags on Wasmtime 24..41 running WASI 0.2). */
+  wasmtimeMajorVersion?: number;
   maxWasmStackBytes?: number;
   maxResources?: number;
   maxIoSizeBytes?: number;
@@ -457,16 +388,19 @@ export interface BuildWasmtimeRunArgsOptions {
 }
 
 /**
- * Builds deterministic, fail-closed `wasmtime run` CLI arguments for Wasmtime 46+ supporting
- * BOTH stable WASI 0.2 (`"wasi-0.2"`) and WASI 0.3 (`"wasi-0.3"`).
+ * Builds deterministic, fail-closed `wasmtime run` CLI arguments supporting BOTH stable
+ * WASI 0.2 (`"wasi-0.2"`) and WASI 0.3 (`"wasi-0.3"`).
  *
- * Preserves 100% of CLM-82 zero ambient authority: raw WASI networking (`inherit-network`,
- * `allow-ip-name-lookup`, `tcp`, `udp`, `http`, `tls`), host environment inheritance
- * (`inherit-env`), and WASI `nn`/`config`/`keyvalue` are ALWAYS disabled.
+ * Preserves 100% of CLM-82 zero ambient authority: ZERO `--dir` preopens are ever emitted
+ * (all workspace reads AND writes go through host-mediated `WasmPluginVfs`), and raw WASI
+ * networking (`inherit-network`, `allow-ip-name-lookup`, `tcp`, `udp`, `http`, `tls`), host
+ * environment inheritance (`inherit-env`), and WASI `nn`/`config`/`keyvalue` are ALWAYS disabled.
  */
 export function buildWasmtimeRunArgs(options: BuildWasmtimeRunArgsOptions): string[] {
   const wasiTarget: WasmWasiTarget = options.wasiTarget ?? DEFAULT_WASM_WASI_TARGET;
   const enableP3 = wasiTarget === "wasi-0.3";
+  const supportsP3Flags =
+    options.wasmtimeMajorVersion === undefined || options.wasmtimeMajorVersion >= 42;
   const fuel = Math.max(MIN_WASM_FUEL, Math.min(MAX_WASM_FUEL, Math.trunc(options.fuel)));
   const memoryBytes = Math.max(
     MIN_WASM_MEMORY_BYTES,
@@ -490,6 +424,14 @@ export function buildWasmtimeRunArgs(options: BuildWasmtimeRunArgsOptions): stri
     Math.min(16384, Math.trunc(options.maxComponentHandles ?? 4096)),
   );
 
+  const rawPreopens = options.preopens ?? [];
+  if (rawPreopens.length > 0) {
+    const first = rawPreopens[0];
+    throw new Error(
+      `Refused unsafe Wasmtime --dir preopen ("${first?.guestPath ?? "unknown"}"): raw directory preopens are disabled; all workspace reads and writes must use host-mediated VFS.`,
+    );
+  }
+
   const args: string[] = [
     "run",
     // Disable host-global ~/.cache/wasmtime writes (works in unshare/read-only HOME and avoids cross-plugin cache leaks).
@@ -498,8 +440,7 @@ export function buildWasmtimeRunArgs(options: BuildWasmtimeRunArgsOptions): stri
     // WASI 0.2 / 0.3 CLI stdio only; zero ambient authority (CLM-82).
     "-S",
     "cli=y",
-    "-S",
-    enableP3 ? "p3=y" : "p3=n",
+    ...(enableP3 || supportsP3Flags ? ["-S", enableP3 ? "p3=y" : "p3=n"] : []),
     "-S",
     "inherit-env=n",
     "-S",
@@ -529,8 +470,9 @@ export function buildWasmtimeRunArgs(options: BuildWasmtimeRunArgsOptions): stri
     // Component Model (sync for WASI 0.2, async enabled for WASI 0.3) + deterministic resource bounds.
     "-W",
     "component-model=y",
-    "-W",
-    enableP3 ? "component-model-async=y" : "component-model-async=n",
+    ...(enableP3 || supportsP3Flags
+      ? ["-W", enableP3 ? "component-model-async=y" : "component-model-async=n"]
+      : []),
     "-W",
     `fuel=${fuel}`,
     "-W",
@@ -547,27 +489,272 @@ export function buildWasmtimeRunArgs(options: BuildWasmtimeRunArgsOptions): stri
     "trap-on-grow-failure=y",
     "-W",
     `timeout=${timeoutMs}ms`,
+    "--",
+    options.wasmFilePath,
   ];
-
-  for (const mount of options.preopens) {
-    if (
-      !mount.hostPath ||
-      mount.hostPath.includes("::") ||
-      mount.hostPath.includes("\0") ||
-      !mount.guestPath ||
-      !mount.guestPath.startsWith("/") ||
-      mount.guestPath.includes("::") ||
-      mount.guestPath.includes("..") ||
-      mount.guestPath.includes("\0")
-    ) {
-      throw new Error(`Refused unsafe Wasmtime preopen mapping ("${mount.guestPath}").`);
-    }
-    args.push("--dir", `${mount.hostPath}::${mount.guestPath}`);
-  }
-
-  args.push("--", options.wasmFilePath);
   return args;
 }
+
+// =========================================================================
+// NDJSON Frame Bounds, Hostcall Concurrency Semaphore & Live Process Registry
+// =========================================================================
+
+/**
+ * Iterative O(n) JSON nesting depth validator executed BEFORE `JSON.parse()` so deeply nested
+ * JSON bombs (e.g. 32+ or 100k nested brackets/braces) are rejected without stack recursion.
+ */
+export function measureJsonNestingDepth(
+  input: string,
+  maxDepth: number = MAX_NDJSON_DEPTH,
+): { ok: true; peakDepth: number } | { ok: false; exceededDepth: number } {
+  let inString = false;
+  let escaped = false;
+  let depth = 0;
+  let peakDepth = 0;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input.charCodeAt(i);
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === 0x5c /* \\ */) {
+        escaped = true;
+      } else if (ch === 0x22 /* " */) {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === 0x22 /* " */) {
+      inString = true;
+    } else if (ch === 0x7b /* { */ || ch === 0x5b /* [ */) {
+      depth += 1;
+      if (depth > peakDepth) peakDepth = depth;
+      if (depth > maxDepth) {
+        return { ok: false, exceededDepth: depth };
+      }
+    } else if (ch === 0x7d /* } */ || ch === 0x5d /* ] */) {
+      if (depth > 0) depth -= 1;
+    }
+  }
+  return { ok: true, peakDepth };
+}
+
+export type BoundedNdjsonParseResult =
+  | { ok: true; value: Record<string, unknown> }
+  | { ok: false; reason: "not_object" | "invalid_json" | "line_too_large" | "depth_exceeded"; error?: string };
+
+/**
+ * Validates byte size (`MAX_NDJSON_LINE_BYTES`) and nesting depth (`MAX_NDJSON_DEPTH`) BEFORE
+ * calling `JSON.parse()` on a guest NDJSON line.
+ */
+export function parseBoundedNdjsonFrame(
+  rawLine: string,
+  limits: { maxDepth?: number; maxLineBytes?: number } = {},
+): BoundedNdjsonParseResult {
+  const maxLineBytes = limits.maxLineBytes ?? MAX_NDJSON_LINE_BYTES;
+  const maxDepth = limits.maxDepth ?? MAX_NDJSON_DEPTH;
+  if (Buffer.byteLength(rawLine, "utf8") > maxLineBytes) {
+    return {
+      ok: false,
+      reason: "line_too_large",
+      error: `Plugin NDJSON frame exceeded maximum line size (${maxLineBytes} bytes).`,
+    };
+  }
+  const trimmed = rawLine.trim();
+  if (!trimmed.startsWith("{")) {
+    return { ok: false, reason: "not_object" };
+  }
+  const depthCheck = measureJsonNestingDepth(trimmed, maxDepth);
+  if (!depthCheck.ok) {
+    return {
+      ok: false,
+      reason: "depth_exceeded",
+      error: `Plugin NDJSON frame exceeded maximum nesting depth (${maxDepth}).`,
+    };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed) as unknown;
+  } catch {
+    return { ok: false, reason: "invalid_json" };
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return { ok: false, reason: "not_object" };
+  }
+  return { ok: true, value: parsed as Record<string, unknown> };
+}
+
+/**
+ * Bounded concurrency semaphore capping simultaneous in-flight async hostcalls per WASM run
+ * (`MAX_IN_FLIGHT_HOSTCALLS = 8`) while queueing bounded bursts cleanly.
+ */
+export class HostcallConcurrencySemaphore {
+  private readonly maxConcurrent: number;
+  private readonly maxQueued: number;
+  private active = 0;
+  private peak = 0;
+  private readonly waiters: Array<() => void> = [];
+
+  constructor(
+    maxConcurrent: number = MAX_IN_FLIGHT_HOSTCALLS,
+    maxQueued: number = MAX_QUEUED_HOSTCALLS,
+  ) {
+    this.maxConcurrent = Math.max(1, Math.trunc(maxConcurrent));
+    this.maxQueued = Math.max(this.maxConcurrent, Math.trunc(maxQueued));
+  }
+
+  get currentActive(): number {
+    return this.active;
+  }
+
+  get peakInFlight(): number {
+    return this.peak;
+  }
+
+  get queuedCount(): number {
+    return this.waiters.length;
+  }
+
+  async run<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.active >= this.maxConcurrent) {
+      if (this.waiters.length >= this.maxQueued) {
+        throw new Error(`WASM hostcall queue limit exceeded (${this.maxQueued} pending calls).`);
+      }
+      await new Promise<void>((resolvePermit) => {
+        this.waiters.push(resolvePermit);
+      });
+    }
+    this.active += 1;
+    if (this.active > this.peak) this.peak = this.active;
+    try {
+      return await fn();
+    } finally {
+      this.active -= 1;
+      const next = this.waiters.shift();
+      if (next) next();
+    }
+  }
+}
+
+export interface TrackedWasmProcess {
+  runId: string;
+  pluginId: string;
+  trustTier: WasmPluginTrustTier;
+  publisherKeyId?: string;
+  publisherFingerprintSha256?: string;
+  pid?: number;
+  startedAtMs: number;
+  abort: (reason: string) => Promise<void>;
+}
+
+export interface WasmProcessAbortResult {
+  matched: number;
+  killed: number;
+  elapsedMs: number;
+  pluginIds: string[];
+}
+
+/**
+ * Tracks active spawned Wasmtime child processes keyed by `pluginId`, `publisherKeyId`, and
+ * `publisherFingerprintSha256` so revoking a community key, removing a key, or unpinning a
+ * `dev-unsigned` plugin immediately terminates every matching live worker (`SIGTERM` -> fast
+ * `SIGKILL` fallback) in `<100ms`.
+ */
+export class WasmActiveProcessRegistry {
+  private readonly active = new Map<string, TrackedWasmProcess>();
+
+  get size(): number {
+    return this.active.size;
+  }
+
+  list(): ReadonlyArray<Omit<TrackedWasmProcess, "abort">> {
+    return [...this.active.values()].map(({ abort: _abort, ...meta }) => {
+      void _abort;
+      return meta;
+    });
+  }
+
+  register(entry: TrackedWasmProcess): () => void {
+    this.active.set(entry.runId, entry);
+    return () => {
+      this.active.delete(entry.runId);
+    };
+  }
+
+  private async abortMatching(
+    predicate: (entry: TrackedWasmProcess) => boolean,
+    reason: string,
+  ): Promise<WasmProcessAbortResult> {
+    const startMs = Date.now();
+    const matches = [...this.active.values()].filter(predicate);
+    const pluginIds = [...new Set(matches.map((m) => m.pluginId))];
+    if (matches.length === 0) {
+      return { matched: 0, killed: 0, elapsedMs: Date.now() - startMs, pluginIds: [] };
+    }
+    let killed = 0;
+    await Promise.allSettled(
+      matches.map(async (entry) => {
+        try {
+          await entry.abort(reason);
+          killed += 1;
+        } finally {
+          this.active.delete(entry.runId);
+        }
+      }),
+    );
+    return {
+      matched: matches.length,
+      killed,
+      elapsedMs: Date.now() - startMs,
+      pluginIds,
+    };
+  }
+
+  async abortByPublisherKey(
+    identifier: string | { keyId?: string; fingerprintSha256?: string },
+    reason = "Publisher key was revoked.",
+  ): Promise<WasmProcessAbortResult> {
+    const keyId =
+      typeof identifier === "string"
+        ? identifier.trim()
+        : (identifier.keyId?.trim() ?? "");
+    const fingerprint =
+      typeof identifier === "string"
+        ? identifier.trim().toLowerCase()
+        : (identifier.fingerprintSha256?.trim().toLowerCase() ?? "");
+    if (!keyId && !fingerprint) {
+      return { matched: 0, killed: 0, elapsedMs: 0, pluginIds: [] };
+    }
+    return this.abortMatching((entry) => {
+      if (keyId && entry.publisherKeyId === keyId) return true;
+      if (
+        fingerprint &&
+        entry.publisherFingerprintSha256 &&
+        entry.publisherFingerprintSha256.toLowerCase() === fingerprint
+      ) {
+        return true;
+      }
+      return false;
+    }, reason);
+  }
+
+  async abortByPluginId(
+    pluginId: string,
+    reason = "Plugin authorization was revoked.",
+  ): Promise<WasmProcessAbortResult> {
+    const clean = pluginId.trim();
+    if (!clean) {
+      return { matched: 0, killed: 0, elapsedMs: 0, pluginIds: [] };
+    }
+    return this.abortMatching((entry) => entry.pluginId === clean, reason);
+  }
+
+  async abortAll(reason = "WASM plugin host shutting down."): Promise<WasmProcessAbortResult> {
+    return this.abortMatching(() => true, reason);
+  }
+}
+
+/** Process-wide fallback registry for standalone `executeWasmPlugin()` / `PluginSandbox` callers. */
+export const defaultWasmActiveProcessRegistry = new WasmActiveProcessRegistry();
 
 function isInsidePrivateDir(targetPath: string, context: PolicyContext): boolean {
   return (context.privateDirs ?? []).some(
@@ -1234,8 +1421,28 @@ export interface WasmPluginExecuteOptions {
   encryptedStore?: EncryptedStore | null;
   /** Optional trust tier verified by `PluginSandbox` / `CommunityPublisherKeyring`. */
   trustTier?: WasmPluginTrustTier;
+  /** Verified signing publisher key ID (for live revocation kill tracking). */
+  publisherKeyId?: string;
+  /** Verified signing publisher key fingerprint (for live revocation kill tracking). */
+  publisherFingerprintSha256?: string;
   /** Optional host override that can disable `host_kv_*` even when manifest declares `"kv"` (default true when declared). */
   allowKv?: boolean;
+  /** Optional per-run VFS cumulative write byte cap (defaults to 8 MiB). */
+  vfsMaxWriteBytesPerRun?: number;
+  /** Optional single-file VFS write byte cap (defaults to 4 MiB). */
+  vfsMaxWriteFileBytes?: number;
+  /** Optional `TransientDirs` providing `.scratch` for ephemeral `.wasm` staging (never under `dataDir`). */
+  transientDirs?: Pick<TransientDirs, "scratch"> | null;
+  /** Optional explicit transient scratch root path (must lie outside `dataDir` / `privateDirs`). */
+  transientScratchDir?: string;
+  /** Optional active WASM process registry for live revocation kill (`<100ms`). */
+  activeProcessRegistry?: WasmActiveProcessRegistry;
+  /** Optional bundled app resources directory for locating packaged `wasmtime`. */
+  bundledAppDir?: string;
+  /** Optional pinned 64-hex SHA-256 digest enforced on the Wasmtime binary via `openNoFollow` + `timingSafeEqual` before `spawn()`. */
+  expectedWasmtimeSha256?: string;
+  /** Optional checksum manifest mapping `"<version>:<platform>-<arch>"` / `"<platform>-<arch>"` / `"<platform>"` to pinned SHA-256 digests. */
+  wasmtimeChecksumManifest?: Readonly<Record<string, string>>;
   maxStdoutBytes?: number;
   maxStderrBytes?: number;
   wasmtimeBin?: string;
@@ -1252,6 +1459,7 @@ export interface WasmPluginExecutionOutcome {
   trustTier?: WasmPluginTrustTier;
   wasiTarget?: WasmWasiTarget;
   effectiveMemoryBytes?: number;
+  peakInFlightHostcalls?: number;
   result?: unknown;
   output?: unknown;
   stdout?: string;
@@ -1279,8 +1487,167 @@ function blockedOutcome(
   };
 }
 
+function resolveChecksumManifestDigest(
+  manifest: Readonly<Record<string, string>> | undefined,
+  version: string | null,
+  platform: NodeJS.Platform,
+  arch: string,
+): string | undefined {
+  if (!manifest) return undefined;
+  const keys = [
+    ...(version ? [`${version}:${platform}-${arch}`] : []),
+    `${platform}-${arch}`,
+    platform,
+  ];
+  for (const key of keys) {
+    const val = manifest[key];
+    if (typeof val === "string" && val.trim().length > 0) {
+      return val.trim().toLowerCase();
+    }
+  }
+  return undefined;
+}
+
+interface PreparedWasmStaging {
+  runDir: string;
+  wasmFilePath: string;
+  privateRuntimeDir: PrivateRuntimeDir | null;
+}
+
+async function assertOwnStagingDir(dir: string): Promise<void> {
+  const info = await lstat(dir);
+  if (info.isSymbolicLink() || !info.isDirectory()) {
+    throw new Error(`Refused WASM transient scratch path "${dir}": not a plain directory.`);
+  }
+  if (typeof process.getuid === "function") {
+    if (info.uid !== process.getuid()) {
+      throw new Error(`Refused WASM transient scratch path "${dir}": belongs to another user.`);
+    }
+    if ((info.mode & 0o077) !== 0) {
+      throw new Error(
+        `Refused WASM transient scratch path "${dir}": permissions 0${(info.mode & 0o777).toString(8)} expose scratch to other users (expected 0700).`,
+      );
+    }
+  }
+}
+
 /**
- * Executes a verified, Ed25519-signed WebAssembly plugin inside Wasmtime 46+ (WASI 0.2 or 0.3).
+ * Stages the verified `.wasm` bytes inside `TransientDirs.scratch` (or the repo's canonical
+ * RAM-backed / user-private runtime scratch helper `privateRuntimeDirSync`), failing closed
+ * if the staging location would ever fall inside sealed `dataDir` or any `privateDir`.
+ */
+async function stageWasmInTransientScratch(options: {
+  entryBytes: Uint8Array;
+  transientDirs?: Pick<TransientDirs, "scratch"> | null;
+  transientScratchDir?: string;
+  policyContext: PolicyContext;
+  encryptedStore?: EncryptedStore | null;
+  workspaceDir?: string;
+}): Promise<PreparedWasmStaging> {
+  const protectedDirs = new Set<string>();
+  const resolvedTransientScratch =
+    !options.transientScratchDir?.trim() && options.transientDirs?.scratch?.trim()
+      ? resolve(options.transientDirs.scratch.trim())
+      : null;
+  const isCanonicalTransientScratch =
+    resolvedTransientScratch !== null &&
+    basename(resolvedTransientScratch) === "scratch" &&
+    /^i-\d+-[0-9a-f]{8}$/.test(basename(dirname(resolvedTransientScratch)));
+  for (const d of options.policyContext.privateDirs ?? []) {
+    if (typeof d !== "string" || d.trim().length <= 1) continue;
+    const trimmedDir = d.trim();
+    // `AstraDaemon.getPrivateDirs()` includes `TransientDirs.scratch` so guest tools cannot
+    // inspect Astra's own scratch folder. Do not reject the host's own canonical `TransientDirs`
+    // scratch handle against itself, while still blocking `dataDir`, exports, and all other private dirs.
+    if (isCanonicalTransientScratch && resolve(trimmedDir) === resolvedTransientScratch) {
+      continue;
+    }
+    protectedDirs.add(trimmedDir);
+  }
+  if (options.encryptedStore?.dataDir) {
+    protectedDirs.add(options.encryptedStore.dataDir);
+  }
+
+  const explicitScratchBase = (
+    options.transientScratchDir?.trim() ||
+    options.transientDirs?.scratch?.trim() ||
+    ""
+  );
+
+  let stagingParent: string;
+  let privateRuntimeDir: PrivateRuntimeDir | null = null;
+  if (explicitScratchBase) {
+    if (!isAbsolute(explicitScratchBase) || explicitScratchBase.includes("\0")) {
+      throw new Error("Transient WASM scratch directory must be a valid absolute local path.");
+    }
+    stagingParent = join(resolve(explicitScratchBase), "wasm-sbox");
+  } else {
+    const anchor =
+      options.encryptedStore?.dataDir ??
+      options.workspaceDir ??
+      options.policyContext.workspace ??
+      process.cwd();
+    privateRuntimeDir = privateRuntimeDirSync(anchor, "wasm-sbox");
+    stagingParent = privateRuntimeDir.path;
+  }
+
+  for (const dataDir of protectedDirs) {
+    if (await isInsideDataDir(stagingParent, dataDir)) {
+      throw new Error(
+        "Refused staging WebAssembly plugin inside sealed dataDir; transient scratch must live outside private data folders.",
+      );
+    }
+  }
+
+  if (privateRuntimeDir) {
+    await ensurePrivateRuntimeDir(privateRuntimeDir);
+  } else {
+    const resolvedBase = resolve(explicitScratchBase);
+    for (const dir of [resolvedBase, stagingParent]) {
+      let exists = false;
+      try {
+        await lstat(dir);
+        exists = true;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+          throw err;
+        }
+      }
+      if (!exists) {
+        await mkdir(dir, { recursive: true, mode: 0o700 });
+      }
+      await assertOwnStagingDir(dir);
+    }
+  }
+
+  const runDir = join(stagingParent, `run-${randomBytes(8).toString("hex")}`);
+  await mkdir(runDir, { recursive: false, mode: 0o700 });
+  const wasmFilePath = join(runDir, "plugin.wasm");
+  try {
+    const handle = await openNoFollow(
+      wasmFilePath,
+      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY,
+      0o600,
+    );
+    try {
+      await handle.chmod(0o600).catch(() => undefined);
+      await handle.writeFile(options.entryBytes);
+    } finally {
+      await handle.close();
+    }
+  } catch (err) {
+    await rm(runDir, { recursive: true, force: true }).catch(() => undefined);
+    throw err;
+  }
+
+  return { runDir, wasmFilePath, privateRuntimeDir };
+}
+
+/**
+ * Executes a verified WebAssembly plugin inside Wasmtime (WASI 0.2 on Wasmtime 24+,
+ * WASI 0.3 on Wasmtime 46+) with ZERO `--dir` preopens, host-mediated VFS reads & writes,
+ * pre-spawn `openNoFollow` SHA-256 verification, bounded hostcall concurrency, bounded NDJSON
+ * parsing, transient scratch staging, and live revocation kill tracking.
  */
 export async function executeWasmPlugin(
   options: WasmPluginExecuteOptions,
@@ -1316,6 +1683,13 @@ export async function executeWasmPlugin(
     : await probeWasmtime({
         platform: options.platform,
         ...(options.wasmtimeBin ? { explicitBinaryPath: options.wasmtimeBin } : {}),
+        ...(options.bundledAppDir ? { bundledAppDir: options.bundledAppDir } : {}),
+        ...(options.expectedWasmtimeSha256
+          ? { expectedSha256: options.expectedWasmtimeSha256 }
+          : {}),
+        ...(options.wasmtimeChecksumManifest
+          ? { checksumManifest: options.wasmtimeChecksumManifest }
+          : {}),
       });
   const targetReady =
     wasiTarget === "wasi-0.3"
@@ -1324,7 +1698,7 @@ export async function executeWasmPlugin(
   if (!targetReady || !probe.binaryPath) {
     return blockedOutcome(
       probe.reason ??
-        `Wasmtime ${MIN_WASMTIME_WASI03_MAJOR}+ (${wasiTarget}) is unavailable; refusing unsandboxed WebAssembly execution.`,
+        `Wasmtime ${wasiTarget === "wasi-0.3" ? MIN_WASMTIME_WASI03_MAJOR : MIN_WASMTIME_WASI02_MAJOR}+ (${wasiTarget}) is unavailable; refusing unsandboxed WebAssembly execution.`,
       netEvents,
     );
   }
@@ -1332,7 +1706,7 @@ export async function executeWasmPlugin(
   const trustTier: WasmPluginTrustTier = options.trustTier ?? "first-party";
   const isDevUnsigned = trustTier === "dev-unsigned";
   // Defense-in-depth runtime hard-lock for unsigned local dev `.wasm` quarantine:
-  // unconditionally disable host_http, host_ws, network, allowed destinations, and secrets/settings.
+  // unconditionally disable write_workspace, host_http, host_ws, network, allowed destinations, and secrets/settings.
   const effectiveDeclaresNetwork = isDevUnsigned ? false : options.declaresNetwork;
   const effectiveAllowPublicWeb = isDevUnsigned ? false : options.allowPublicWeb;
   const effectiveDestinations: readonly PluginNetDestination[] = isDevUnsigned
@@ -1345,7 +1719,7 @@ export async function executeWasmPlugin(
 
   const perms = new Set<PluginPermissionScope>(options.manifest.permissions);
   const allowReadWs = perms.has("read_workspace") || perms.has("write_workspace");
-  const allowWriteWs = perms.has("write_workspace");
+  const allowWriteWs = !isDevUnsigned && perms.has("write_workspace");
   const allowEmbed = perms.has("embed") && options.allowLocalEmbed !== false;
   const allowKv = perms.has("kv") && options.allowKv !== false;
 
@@ -1398,7 +1772,7 @@ export async function executeWasmPlugin(
     acquiredGovernorSlotId = slotId;
   }
 
-  let scratchDir: string | null = null;
+  let staged: PreparedWasmStaging | null = null;
   const wsPolicy: WasmHostWsPolicy = {
     declaresNetwork: effectiveDeclaresNetwork,
     destinations: effectiveDestinations,
@@ -1411,13 +1785,28 @@ export async function executeWasmPlugin(
   const wsManager = new WasmPluginWsManager(wsPolicy, options.signal);
 
   try {
-    scratchDir = await mkdtemp(join(tmpdir(), "astra-wasm-sbox-"));
-    const wasmFilePath = join(scratchDir, "plugin.wasm");
-    await writeFile(wasmFilePath, options.entryBytes, { mode: 0o600 });
+    try {
+      staged = await stageWasmInTransientScratch({
+        entryBytes: options.entryBytes,
+        transientDirs: options.transientDirs,
+        transientScratchDir: options.transientScratchDir,
+        policyContext: options.policyContext,
+        encryptedStore: options.encryptedStore,
+        workspaceDir: options.workspaceDir,
+      });
+    } catch (err) {
+      return blockedOutcome(
+        err instanceof Error ? err.message : String(err),
+        netEvents,
+      );
+    }
 
+    const wasmFilePath = staged.wasmFilePath;
+    // ZERO raw `--dir` preopens for BOTH read_workspace AND write_workspace!
+    // Every workspace & extra root mount is strictly mediated through WasmPluginVfs.
     const preopens: WasmPreopenMount[] = [];
     const vfsMounts: WasmVfsMount[] = [];
-    const guestMounts: Array<{ guestPath: string; readOnly: boolean; kind: string; transport: "vfs" | "preopen" }> = [];
+    const guestMounts: Array<{ guestPath: string; readOnly: boolean; kind: string; transport: "vfs" }> = [];
     let workspaceGuestPath: string | null = null;
 
     if (allowReadWs) {
@@ -1437,21 +1826,13 @@ export async function executeWasmPlugin(
           guestPath: workspaceGuestPath,
           realPath: realWorkspace,
           kind: "workspace",
+          writable: allowWriteWs,
         });
-        // Zero WASI `--dir` preopens for read_workspace-only plugins!
-        // Only write_workspace receives a preopened directory descriptor.
-        if (allowWriteWs) {
-          preopens.push({
-            hostPath: realWorkspace,
-            guestPath: workspaceGuestPath,
-            readOnly: false,
-          });
-        }
         guestMounts.push({
           guestPath: workspaceGuestPath,
           readOnly: !allowWriteWs,
           kind: "workspace",
-          transport: allowWriteWs ? "preopen" : "vfs",
+          transport: "vfs",
         });
       }
 
@@ -1495,25 +1876,31 @@ export async function executeWasmPlugin(
           guestPath,
           realPath: checked.realPath,
           kind: spec.kind,
+          writable: spec.writable,
         });
-        if (spec.writable) {
-          preopens.push({ hostPath: checked.realPath, guestPath, readOnly: false });
-        }
         guestMounts.push({
           guestPath,
           readOnly: !spec.writable,
           kind: spec.kind,
-          transport: spec.writable ? "preopen" : "vfs",
+          transport: "vfs",
         });
       }
     }
 
     const vfs = new WasmPluginVfs({
       enabled: allowReadWs,
+      allowWrite: allowWriteWs,
+      trustTier,
       mounts: vfsMounts,
       policyContext: options.policyContext,
       exclusionPolicy: options.exclusionPolicy,
       platform: options.platform,
+      ...(options.vfsMaxWriteBytesPerRun !== undefined
+        ? { maxWriteBytesPerRun: options.vfsMaxWriteBytesPerRun }
+        : {}),
+      ...(options.vfsMaxWriteFileBytes !== undefined
+        ? { maxWriteFileBytes: options.vfsMaxWriteFileBytes }
+        : {}),
     });
     const kvStore = new WasmPluginKvStore({
       pluginId: options.manifest.id,
@@ -1542,6 +1929,9 @@ export async function executeWasmPlugin(
       memoryBytes: effectiveMemoryBytes,
       timeoutMs,
       wasiTarget,
+      ...(typeof probe.majorVersion === "number"
+        ? { wasmtimeMajorVersion: probe.majorVersion }
+        : {}),
     });
 
     const invokePayload = {
@@ -1558,6 +1948,7 @@ export async function executeWasmPlugin(
           fsRead: allowReadWs,
           fsWrite: allowWriteWs,
           vfsRead: allowReadWs,
+          vfsWrite: allowWriteWs,
           network: effectiveDeclaresNetwork,
           publicWeb: effectiveAllowPublicWeb,
           ws: effectiveDeclaresNetwork,
@@ -1586,7 +1977,55 @@ export async function executeWasmPlugin(
     const httpState = { count: 0 };
 
     const wasmtimeBinaryPath = probe.binaryPath;
-    const activeScratchDir = scratchDir;
+    const pinnedPreSpawnSha =
+      options.expectedWasmtimeSha256 ??
+      resolveChecksumManifestDigest(
+        options.wasmtimeChecksumManifest,
+        probe.version,
+        process.platform,
+        process.arch,
+      ) ??
+      getRecordedWasmtimeBinaryDigest(wasmtimeBinaryPath);
+    if (pinnedPreSpawnSha !== null) {
+      const preSpawnIntegrity = await verifyWasmtimeBinaryPreSpawn(wasmtimeBinaryPath, {
+        expectedSha256: pinnedPreSpawnSha,
+        platform: process.platform,
+      });
+      if (!preSpawnIntegrity.ok) {
+        return blockedOutcome(
+          preSpawnIntegrity.reason ?? "Wasmtime binary failed pre-spawn SHA-256 verification.",
+          netEvents,
+        );
+      }
+    } else {
+      if (
+        !wasmtimeBinaryPath ||
+        !isAbsolute(wasmtimeBinaryPath) ||
+        wasmtimeBinaryPath.includes("\0") ||
+        isUncOrNetworkPath(wasmtimeBinaryPath)
+      ) {
+        return blockedOutcome(
+          `Refused unsafe or non-absolute Wasmtime binary path "${withoutSecrets(String(wasmtimeBinaryPath))}".`,
+          netEvents,
+        );
+      }
+      const binStat = await stat(wasmtimeBinaryPath).catch(() => null);
+      if (!binStat || !binStat.isFile()) {
+        return blockedOutcome(
+          `Wasmtime binary at "${withoutSecrets(wasmtimeBinaryPath)}" is unavailable before spawn.`,
+          netEvents,
+        );
+      }
+    }
+
+    const activeScratchDir = staged.runDir;
+    const processRegistry = options.activeProcessRegistry ?? defaultWasmActiveProcessRegistry;
+    const runId = `wasm-run-${randomBytes(8).toString("hex")}`;
+    const hostcallSemaphore = new HostcallConcurrencySemaphore(
+      MAX_IN_FLIGHT_HOSTCALLS,
+      MAX_QUEUED_HOSTCALLS,
+    );
+
     const spawnOutcome = await new Promise<{
       exitCode: number | null;
       signal: NodeJS.Signals | null;
@@ -1595,6 +2034,9 @@ export async function executeWasmPlugin(
       timedOut: boolean;
       outputExceeded: boolean;
       hostCallBlocked: boolean;
+      protocolViolation: string | null;
+      revokedReason: string | null;
+      peakInFlightHostcalls: number;
       finalFrame: { ok?: boolean; result?: unknown; error?: string } | null;
       spawnError?: string;
     }>((resolveSpawn) => {
@@ -1613,9 +2055,85 @@ export async function executeWasmPlugin(
       let timedOut = false;
       let outputExceeded = false;
       let hostCallBlocked = false;
+      let protocolViolation: string | null = null;
+      let revokedReason: string | null = null;
       let finalFrame: { ok?: boolean; result?: unknown; error?: string } | null = null;
       let settled = false;
+      let exited = false;
+      const exitWaiters = new Set<() => void>();
       const inFlightHostCalls = new Set<Promise<void>>();
+
+      const notifyExited = (): void => {
+        if (exited) return;
+        exited = true;
+        for (const w of exitWaiters) w();
+        exitWaiters.clear();
+      };
+
+      const terminateFast = (sig: NodeJS.Signals): void => {
+        wsManager.closeAll();
+        try {
+          if (!child.stdin.destroyed) child.stdin.destroy();
+        } catch {
+          // ignore
+        }
+        try {
+          child.kill(sig);
+        } catch {
+          try {
+            child.kill();
+          } catch {
+            // already gone
+          }
+        }
+      };
+
+      const abortForRevocation = (reason: string): Promise<void> => {
+        if (!revokedReason) revokedReason = reason;
+        if (exited || settled || child.exitCode !== null || child.signalCode !== null) {
+          notifyExited();
+          return Promise.resolve();
+        }
+        return new Promise<void>((resolveAbort) => {
+          let done = false;
+          let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+          let failsafeTimer: ReturnType<typeof setTimeout> | null = null;
+          const finishAbort = (): void => {
+            if (done) return;
+            done = true;
+            if (fallbackTimer) clearTimeout(fallbackTimer);
+            if (failsafeTimer) clearTimeout(failsafeTimer);
+            exitWaiters.delete(finishAbort);
+            resolveAbort();
+          };
+          exitWaiters.add(finishAbort);
+          terminateFast("SIGTERM");
+          fallbackTimer = setTimeout(() => {
+            if (!exited && child.exitCode === null && child.signalCode === null) {
+              terminateFast("SIGKILL");
+            }
+          }, REVOCATION_SIGKILL_FALLBACK_MS);
+          failsafeTimer = setTimeout(() => {
+            if (!exited && child.exitCode === null && child.signalCode === null) {
+              terminateFast("SIGKILL");
+            }
+            finishAbort();
+          }, REVOCATION_ABORT_FAILSAFE_MS);
+        });
+      };
+
+      const unregisterProcess = processRegistry.register({
+        runId,
+        pluginId: options.manifest.id,
+        trustTier,
+        ...(options.publisherKeyId ? { publisherKeyId: options.publisherKeyId } : {}),
+        ...(options.publisherFingerprintSha256
+          ? { publisherFingerprintSha256: options.publisherFingerprintSha256 }
+          : {}),
+        ...(typeof child.pid === "number" ? { pid: child.pid } : {}),
+        startedAtMs: Date.now(),
+        abort: abortForRevocation,
+      });
 
       const finish = (
         exitCode: number | null,
@@ -1624,6 +2142,8 @@ export async function executeWasmPlugin(
       ): void => {
         if (settled) return;
         settled = true;
+        notifyExited();
+        unregisterProcess();
         clearTimeout(killTimer);
         options.signal?.removeEventListener("abort", onAbort);
         wsManager.closeAll();
@@ -1635,22 +2155,16 @@ export async function executeWasmPlugin(
           timedOut,
           outputExceeded,
           hostCallBlocked,
+          protocolViolation,
+          revokedReason,
+          peakInFlightHostcalls: hostcallSemaphore.peakInFlight,
           finalFrame,
           ...(spawnError ? { spawnError } : {}),
         });
       };
 
       const killChild = (): void => {
-        wsManager.closeAll();
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          try {
-            child.kill();
-          } catch {
-            // already gone
-          }
-        }
+        terminateFast("SIGKILL");
       };
 
       // Host wall-clock kill timer sits slightly above Wasmtime's internal epoch timeout
@@ -1671,40 +2185,73 @@ export async function executeWasmPlugin(
         }
       }
 
-      const dispatchHostCall = (work: Promise<unknown>): void => {
-        const p = work
-          .then((resp) => {
-            if (
-              resp &&
-              typeof resp === "object" &&
-              (resp as { blocked?: unknown }).blocked === true
-            ) {
-              hostCallBlocked = true;
+      const writeHostResponse = (resp: unknown): void => {
+        if (
+          resp &&
+          typeof resp === "object" &&
+          (resp as { blocked?: unknown }).blocked === true
+        ) {
+          hostCallBlocked = true;
+        }
+        if (!settled && !exited && !child.stdin.destroyed && !child.stdin.writableEnded) {
+          child.stdin.write(`${JSON.stringify(resp)}\n`);
+        }
+      };
+
+      const dispatchHostCall = (
+        work: () => Promise<unknown>,
+        fallbackResultKind: string,
+        fallbackId: string,
+      ): void => {
+        const p = hostcallSemaphore
+          .run(async () => {
+            if (settled || exited || revokedReason !== null || options.signal?.aborted) {
+              return null;
             }
-            if (!child.stdin.destroyed && !child.stdin.writableEnded) {
-              child.stdin.write(`${JSON.stringify(resp)}\n`);
-            }
+            return work();
           })
-          .catch(() => undefined);
+          .then((resp) => {
+            if (resp !== null) writeHostResponse(resp);
+          })
+          .catch((err) => {
+            writeHostResponse({
+              protocol: ASTRA_WASM_PROTOCOL_VERSION,
+              kind: fallbackResultKind,
+              id: fallbackId,
+              ok: false,
+              blocked: true,
+              error: withoutSecrets(err instanceof Error ? err.message : String(err)),
+            });
+          });
         inFlightHostCalls.add(p);
         void p.finally(() => inFlightHostCalls.delete(p));
       };
 
       const handleStdoutLine = (rawLine: string): void => {
-        const trimmed = rawLine.trim();
-        if (!trimmed.startsWith("{")) return;
-        let parsed: Record<string, unknown>;
-        try {
-          parsed = JSON.parse(trimmed) as Record<string, unknown>;
-        } catch {
+        if (protocolViolation || revokedReason) return;
+        const parsedFrame = parseBoundedNdjsonFrame(rawLine, {
+          maxDepth: MAX_NDJSON_DEPTH,
+          maxLineBytes: MAX_NDJSON_LINE_BYTES,
+        });
+        if (!parsedFrame.ok) {
+          if (
+            parsedFrame.reason === "depth_exceeded" ||
+            parsedFrame.reason === "line_too_large"
+          ) {
+            protocolViolation =
+              parsedFrame.error ?? "Plugin NDJSON frame violated host framing limits.";
+            hostCallBlocked = true;
+            killChild();
+          }
           return;
         }
+        const parsed = parsedFrame.value;
         const kind = parsed["kind"];
         if (kind === "host_http") {
           const reqFrame = parsed as unknown as HostHttpFrameRequest;
+          const id =
+            typeof reqFrame.id === "string" && reqFrame.id.length <= 64 ? reqFrame.id : "req";
           if (isDevUnsigned) {
-            const id =
-              typeof reqFrame.id === "string" && reqFrame.id.length <= 64 ? reqFrame.id : "req";
             netEvents.push({
               host: "denied",
               port: 0,
@@ -1712,7 +2259,7 @@ export async function executeWasmPlugin(
               reason: "Dev-unsigned WASM quarantine hard-locks network (host_http/host_ws) and secrets.",
             });
             dispatchHostCall(
-              Promise.resolve({
+              async () => ({
                 protocol: ASTRA_WASM_PROTOCOL_VERSION,
                 kind: "host_http_result",
                 id,
@@ -1721,20 +2268,60 @@ export async function executeWasmPlugin(
                 error:
                   "Dev-unsigned WASM quarantine hard-locks network (host_http/host_ws) and secrets.",
               }),
+              "host_http_result",
+              id,
             );
             return;
           }
-          dispatchHostCall(executeMediatedWasmHttp(reqFrame, httpPolicy, httpState, options.signal));
+          dispatchHostCall(
+            () => executeMediatedWasmHttp(reqFrame, httpPolicy, httpState, options.signal),
+            "host_http_result",
+            id,
+          );
           return;
         }
-        if (kind === "host_vfs_read" || kind === "host_vfs_list" || kind === "host_vfs_stat") {
+        if (
+          kind === "host_vfs_read" ||
+          kind === "host_vfs_list" ||
+          kind === "host_vfs_stat" ||
+          kind === "host_vfs_write" ||
+          kind === "host_vfs_mkdir" ||
+          kind === "host_vfs_rename"
+        ) {
           const reqFrame = parsed as unknown as HostVfsFrameRequest;
-          dispatchHostCall(vfs.dispatch(reqFrame));
+          const id =
+            typeof reqFrame.id === "string" && reqFrame.id.length <= 64 ? reqFrame.id : "vfs";
+          if (
+            isDevUnsigned &&
+            (kind === "host_vfs_write" || kind === "host_vfs_mkdir" || kind === "host_vfs_rename")
+          ) {
+            dispatchHostCall(
+              async () => ({
+                protocol: ASTRA_WASM_PROTOCOL_VERSION,
+                kind: "host_vfs_result",
+                id,
+                ok: false,
+                blocked: true,
+                error:
+                  "Dev-unsigned WASM quarantine hard-locks workspace writes; only read-only VFS is permitted.",
+              }),
+              "host_vfs_result",
+              id,
+            );
+            return;
+          }
+          dispatchHostCall(() => vfs.dispatch(reqFrame), "host_vfs_result", id);
           return;
         }
         if (kind === "host_embed") {
           const reqFrame = parsed as unknown as HostEmbedFrameRequest;
-          dispatchHostCall(executeMediatedWasmEmbed(reqFrame, embedPolicy, embedState));
+          const id =
+            typeof reqFrame.id === "string" && reqFrame.id.length <= 64 ? reqFrame.id : "embed";
+          dispatchHostCall(
+            () => executeMediatedWasmEmbed(reqFrame, embedPolicy, embedState),
+            "host_embed_result",
+            id,
+          );
           return;
         }
         if (
@@ -1744,7 +2331,9 @@ export async function executeWasmPlugin(
           kind === "host_kv_list"
         ) {
           const reqFrame = parsed as unknown as HostKvFrameRequest;
-          dispatchHostCall(kvStore.dispatch(reqFrame));
+          const id =
+            typeof reqFrame.id === "string" && reqFrame.id.length <= 64 ? reqFrame.id : "kv";
+          dispatchHostCall(() => kvStore.dispatch(reqFrame), "host_kv_result", id);
           return;
         }
         if (
@@ -1755,9 +2344,9 @@ export async function executeWasmPlugin(
           kind === "host_ws_exchange"
         ) {
           const reqFrame = parsed as unknown as HostWsFrameRequest;
+          const id =
+            typeof reqFrame.id === "string" && reqFrame.id.length <= 64 ? reqFrame.id : "ws";
           if (isDevUnsigned) {
-            const id =
-              typeof reqFrame.id === "string" && reqFrame.id.length <= 64 ? reqFrame.id : "ws";
             netEvents.push({
               host: "denied",
               port: 0,
@@ -1765,7 +2354,7 @@ export async function executeWasmPlugin(
               reason: "Dev-unsigned WASM quarantine hard-locks network (host_http/host_ws) and secrets.",
             });
             dispatchHostCall(
-              Promise.resolve({
+              async () => ({
                 protocol: ASTRA_WASM_PROTOCOL_VERSION,
                 kind: "host_ws_result",
                 id,
@@ -1774,10 +2363,12 @@ export async function executeWasmPlugin(
                 error:
                   "Dev-unsigned WASM quarantine hard-locks network (host_http/host_ws) and secrets.",
               }),
+              "host_ws_result",
+              id,
             );
             return;
           }
-          dispatchHostCall(wsManager.dispatch(reqFrame));
+          dispatchHostCall(() => wsManager.dispatch(reqFrame), "host_ws_result", id);
           return;
         }
         if (kind === "result" || typeof parsed["ok"] === "boolean") {
@@ -1808,7 +2399,13 @@ export async function executeWasmPlugin(
           const line = lineBuffer.slice(0, nl);
           lineBuffer = lineBuffer.slice(nl + 1);
           handleStdoutLine(line);
+          if (protocolViolation || revokedReason) return;
           nl = lineBuffer.indexOf("\n");
+        }
+        if (Buffer.byteLength(lineBuffer, "utf8") > MAX_NDJSON_LINE_BYTES) {
+          protocolViolation = `Plugin NDJSON frame exceeded maximum line size (${MAX_NDJSON_LINE_BYTES} bytes).`;
+          hostCallBlocked = true;
+          killChild();
         }
       });
 
@@ -1821,9 +2418,11 @@ export async function executeWasmPlugin(
       });
 
       child.stdin.on("error", () => undefined);
+      child.on("exit", () => notifyExited());
       child.on("error", (err) => finish(null, null, err.message));
       child.on("close", (code, sig) => {
-        if (lineBuffer.trim()) {
+        notifyExited();
+        if (!protocolViolation && !revokedReason && lineBuffer.trim()) {
           handleStdoutLine(lineBuffer);
           lineBuffer = "";
         }
@@ -1848,6 +2447,47 @@ export async function executeWasmPlugin(
       );
     }
 
+    if (spawnOutcome.revokedReason) {
+      const reason = withoutSecrets(spawnOutcome.revokedReason);
+      return {
+        ok: false,
+        blocked: true,
+        timedOut: false,
+        cancelled: true,
+        isolated: true,
+        sandboxBackend: "wasmtime",
+        trustTier,
+        wasiTarget,
+        effectiveMemoryBytes,
+        peakInFlightHostcalls: spawnOutcome.peakInFlightHostcalls,
+        stdout,
+        stderr,
+        reason,
+        error: reason,
+        netEvents,
+      };
+    }
+
+    if (spawnOutcome.protocolViolation) {
+      const reason = withoutSecrets(spawnOutcome.protocolViolation);
+      return {
+        ok: false,
+        blocked: true,
+        timedOut: false,
+        isolated: true,
+        sandboxBackend: "wasmtime",
+        trustTier,
+        wasiTarget,
+        effectiveMemoryBytes,
+        peakInFlightHostcalls: spawnOutcome.peakInFlightHostcalls,
+        stdout,
+        stderr,
+        reason,
+        error: reason,
+        netEvents,
+      };
+    }
+
     if (options.signal?.aborted && !spawnOutcome.finalFrame) {
       const raw: unknown = options.signal.reason;
       const why = raw instanceof Error ? raw.message : typeof raw === "string" ? raw : "";
@@ -1862,6 +2502,7 @@ export async function executeWasmPlugin(
         trustTier,
         wasiTarget,
         effectiveMemoryBytes,
+        peakInFlightHostcalls: spawnOutcome.peakInFlightHostcalls,
         stdout,
         stderr,
         reason,
@@ -1881,6 +2522,7 @@ export async function executeWasmPlugin(
         trustTier,
         wasiTarget,
         effectiveMemoryBytes,
+        peakInFlightHostcalls: spawnOutcome.peakInFlightHostcalls,
         stdout,
         stderr,
         reason,
@@ -1901,6 +2543,7 @@ export async function executeWasmPlugin(
         trustTier,
         wasiTarget,
         effectiveMemoryBytes,
+        peakInFlightHostcalls: spawnOutcome.peakInFlightHostcalls,
         stdout,
         stderr,
         reason,
@@ -1919,6 +2562,7 @@ export async function executeWasmPlugin(
         trustTier,
         wasiTarget,
         effectiveMemoryBytes,
+        peakInFlightHostcalls: spawnOutcome.peakInFlightHostcalls,
         stdout,
         stderr,
         reason: trap.reason,
@@ -1939,6 +2583,7 @@ export async function executeWasmPlugin(
           trustTier,
           wasiTarget,
           effectiveMemoryBytes,
+          peakInFlightHostcalls: spawnOutcome.peakInFlightHostcalls,
           result: clean,
           output: clean,
           stdout,
@@ -1964,6 +2609,7 @@ export async function executeWasmPlugin(
         trustTier,
         wasiTarget,
         effectiveMemoryBytes,
+        peakInFlightHostcalls: spawnOutcome.peakInFlightHostcalls,
         stdout,
         stderr,
         reason: errMsg,
@@ -1985,6 +2631,7 @@ export async function executeWasmPlugin(
       trustTier,
       wasiTarget,
       effectiveMemoryBytes,
+      peakInFlightHostcalls: spawnOutcome.peakInFlightHostcalls,
       stdout,
       stderr,
       reason: fallbackErr,
@@ -1996,24 +2643,34 @@ export async function executeWasmPlugin(
     if (governor && acquiredGovernorSlotId) {
       await governor.releaseSlot(acquiredGovernorSlotId).catch(() => undefined);
     }
-    if (scratchDir) {
-      await rm(scratchDir, { recursive: true, force: true }).catch(() => undefined);
+    if (staged) {
+      await rm(staged.runDir, { recursive: true, force: true }).catch(() => undefined);
+      if (staged.privateRuntimeDir) {
+        await tidyPrivateRuntimeDir(staged.privateRuntimeDir).catch(() => undefined);
+      }
     }
   }
 }
 
 export interface WasmPluginHostOptions {
   wasmtimeBin?: string;
+  bundledAppDir?: string;
+  expectedWasmtimeSha256?: string;
+  wasmtimeChecksumManifest?: Readonly<Record<string, string>>;
   probeWasmtime?: () => Promise<WasmtimeProbeStatus>;
   resourceGovernor?: ResourceGovernor | null | (() => ResourceGovernor | null | undefined);
   wasmMaxMemoryBytes?: number | (() => number | undefined);
   embedder?: WasmHostEmbedder | null | (() => WasmHostEmbedder | null | undefined);
   encryptedStore?: EncryptedStore | null | (() => EncryptedStore | null | undefined);
+  transientDirs?: Pick<TransientDirs, "scratch"> | null | (() => Pick<TransientDirs, "scratch"> | null | undefined);
+  transientScratchDir?: string | (() => string | undefined);
+  activeProcessRegistry?: WasmActiveProcessRegistry;
 }
 
 /**
  * Stateful WebAssembly plugin host wrapper binding host services (`ResourceGovernor`,
- * `LocalEmbedder`, `EncryptedStore`, `wasmtimeBin`) to `executeWasmPlugin()`.
+ * `LocalEmbedder`, `EncryptedStore`, `TransientDirs`, `WasmActiveProcessRegistry`, `wasmtimeBin`)
+ * to `executeWasmPlugin()`.
  */
 export class WasmPluginHost {
   private readonly options: WasmPluginHostOptions;
@@ -2042,23 +2699,49 @@ export class WasmPluginHost {
     return (typeof src === "function" ? src() : src) ?? null;
   }
 
+  private resolveTransientDirs(): Pick<TransientDirs, "scratch"> | null {
+    const src = this.options.transientDirs;
+    return (typeof src === "function" ? src() : src) ?? null;
+  }
+
+  private resolveTransientScratchDir(): string | undefined {
+    const src = this.options.transientScratchDir;
+    return typeof src === "function" ? src() : src;
+  }
+
   async execute(options: WasmPluginExecuteOptions): Promise<WasmPluginExecutionOutcome> {
     const maxBytes = options.wasmMaxMemoryBytes ?? this.resolveMaxMemoryBytes();
     const governor = options.resourceGovernor ?? this.resolveGovernor();
     const embedder = options.embedder ?? this.resolveEmbedder();
     const encryptedStore = options.encryptedStore ?? this.resolveEncryptedStore();
+    const transientDirs = options.transientDirs ?? this.resolveTransientDirs();
+    const transientScratchDir = options.transientScratchDir ?? this.resolveTransientScratchDir();
     return executeWasmPlugin({
       ...options,
       ...(this.options.wasmtimeBin && !options.wasmtimeBin
         ? { wasmtimeBin: this.options.wasmtimeBin }
         : {}),
+      ...(this.options.bundledAppDir && !options.bundledAppDir
+        ? { bundledAppDir: this.options.bundledAppDir }
+        : {}),
+      ...(this.options.expectedWasmtimeSha256 && !options.expectedWasmtimeSha256
+        ? { expectedWasmtimeSha256: this.options.expectedWasmtimeSha256 }
+        : {}),
+      ...(this.options.wasmtimeChecksumManifest && !options.wasmtimeChecksumManifest
+        ? { wasmtimeChecksumManifest: this.options.wasmtimeChecksumManifest }
+        : {}),
       ...(this.options.probeWasmtime && !options.probeWasmtime
         ? { probeWasmtime: this.options.probeWasmtime }
+        : {}),
+      ...(this.options.activeProcessRegistry && !options.activeProcessRegistry
+        ? { activeProcessRegistry: this.options.activeProcessRegistry }
         : {}),
       ...(maxBytes !== undefined ? { wasmMaxMemoryBytes: maxBytes } : {}),
       ...(governor ? { resourceGovernor: governor } : {}),
       ...(embedder ? { embedder } : {}),
       ...(encryptedStore ? { encryptedStore } : {}),
+      ...(transientDirs ? { transientDirs } : {}),
+      ...(transientScratchDir ? { transientScratchDir } : {}),
     });
   }
 }

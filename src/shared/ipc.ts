@@ -1,5 +1,7 @@
 import type { AiReportCategory } from "../core/aiReport.ts";
+import type { StagePresenceEnums } from "../core/companionState.ts";
 import type { AvatarEventKind } from "./avatarMotion.ts";
+import type { SnapshotCapturedEvent } from "./snapshotUndoEvents.ts";
 import type { PermissionRiskLevel } from "../core/riskRules.ts";
 import type { DroppedAttachment } from "../core/dropRouter.ts";
 import type {
@@ -183,6 +185,8 @@ export type {
   PerchStatus,
   PerchTelemetry,
   PermissionRiskLevel,
+  SnapshotCapturedEvent,
+  StagePresenceEnums,
   SubtitleCaptionItem,
 };
 
@@ -253,6 +257,8 @@ export type BrainEvent =
   | { type: "permission-resolved"; id: string; allowed: boolean }
   /** Something she said does not match what actually happened; shown beneath her reply. */
   | { type: "caution"; message: string }
+  /** Pre-change snapshot captured for 1-click Quick-Undo chips in `#live-footer`. */
+  | SnapshotCapturedEvent
   | { type: "error"; message: string };
 
 export type VoiceState = "off" | "starting" | "listening" | "hearing" | "transcribing";
@@ -282,9 +288,11 @@ export type VoiceEvent =
       streaming?: boolean;
       gainScale?: number;
       isFiller?: boolean;
+      voiced?: boolean;
+      fillerVariantId?: string;
     }
-  /** Stop talking now and drop anything queued. */
-  | { type: "stop" }
+  /** Stop talking now and drop anything queued (optional smooth crossfade abort in ms). */
+  | { type: "stop"; fadeOutMs?: number }
   | { type: "error"; message: string };
 
 export interface AvatarReactionEvent {
@@ -772,6 +780,31 @@ export interface AichanBridge {
   onMicDevicePreference?(listener: (pref: Partial<MicDevicePreference>) => void): void;
   /** Receives live OS-mic call-hushing state (`A-3b`). */
   onCallHushingState?(listener: (state: CallHushingState) => void): void;
+  /** Receives strictly enum-only `CompanionState` presence cues (`mood`, `energy`, `trustTier` — NEVER `recentTopic`). */
+  onCompanionStateEnums?(listener: (state: Partial<StagePresenceEnums>) => void): void;
+  /** Receives active-only Mission Progress HUD updates (`P4-5` Stage HUD). */
+  onMissionUpdate?(
+    listener: (
+      update: {
+        missionId: string;
+        status: "idle" | "active" | "running" | "paused" | "completed" | "cancelled";
+        title?: string;
+        activeStepTitle?: string;
+        stepIndex?: number;
+        totalSteps?: number;
+      } | null,
+    ) => void,
+  ): void;
+  /** Sends a Pause / Resume / Cancel action from the Stage Mission Progress HUD pill. */
+  missionAction?(action: "pause" | "resume" | "cancel", missionId: string): Promise<void> | void;
+  /** Receives pre-change `SnapshotCapturedEvent` notifications for 1-click `#live-footer` Undo chips. */
+  onSnapshotCaptured?(listener: (event: SnapshotCapturedEvent) => void): void;
+  /** Invokes `SnapshotUndoManager.undo(snapshotId)` from a `#live-footer` Quick-Undo chip. */
+  undoSnapshot?(snapshotId: string): Promise<{
+    ok: boolean;
+    restoredCount?: number;
+    message?: string;
+  }>;
 }
 
 export interface MainWindowClickThroughInput {

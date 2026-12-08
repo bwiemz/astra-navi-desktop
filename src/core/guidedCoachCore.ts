@@ -4,8 +4,20 @@ import {
   findProtectedGameTarget,
   type AntiCheatBoundaryGuard,
 } from "./antiCheatGuard.ts";
+import type { ExclusionPolicy } from "./exclusionPolicy.ts";
+import type { PlatformAdapter } from "./platform/adapter.ts";
+import {
+  isBankingWindowTitle,
+  isPrivateAppName,
+  isPrivateWindowTitle,
+} from "./privacyDefaults.ts";
 import { withoutSecrets } from "./secrets.ts";
-import type { SpatialContextBinder } from "./spatialBinding.ts";
+import { SemanticResolver, type PriorityTier } from "./semanticBridge.ts";
+import type {
+  SpatialContext,
+  SpatialContextBinder,
+  SpatialElementInfo,
+} from "./spatialBinding.ts";
 import { cleanForSpeech } from "./voice/speechText.ts";
 
 export interface CoachBounds {
@@ -19,11 +31,28 @@ export interface CoachWindowTarget {
   id?: string;
   title?: string;
   app?: string;
+  pid?: number;
   x: number;
   y: number;
   width: number;
   height: number;
 }
+
+export interface CoachAccessibilityElement {
+  name: string;
+  role?: string;
+  subrole?: string;
+  password?: boolean;
+  bounds?: CoachBounds | null;
+  selector?: string;
+}
+
+export type CoachGroundingSource =
+  | "accessibility"
+  | "spatial-binder"
+  | "explicit-rect"
+  | "window-region"
+  | "none";
 
 export interface CoachHighlight {
   bounds: CoachBounds | null;
@@ -65,9 +94,12 @@ export interface GuidedCoachStep {
   instruction: string;
   status: "active" | "paused" | "reanchor" | "completed";
   reanchorRequired: boolean;
+  reanchored?: boolean;
   targetRect: CoachBounds | null;
   windowTitle: string | null;
   targetVerified: boolean;
+  groundingSource?: CoachGroundingSource;
+  groundingTier?: PriorityTier | null;
   highlight: CoachHighlight | null;
   bounds: CoachBounds | null;
   selector: string | null;
@@ -106,7 +138,12 @@ export interface GuidedCoachStepInput {
   verifyTarget?: (win: CoachWindowTarget | null) => boolean;
 }
 
-export type GuidedCoachBlockReason = "hands-off" | "anti-cheat" | "fullscreen-game";
+export type GuidedCoachBlockReason =
+  | "hands-off"
+  | "anti-cheat"
+  | "fullscreen-game"
+  | "excluded-window"
+  | "password-field";
 
 export class GuidedCoachBlockedError extends Error {
   readonly code: "GUIDED_COACH_BLOCKED";
@@ -120,6 +157,11 @@ export class GuidedCoachBlockedError extends Error {
   }
 }
 
+export type GuidedCoachReadOnlyPlatformAdapter = Pick<PlatformAdapter, "platform"> & {
+  readonly windowManager?: Pick<PlatformAdapter["windowManager"], "layout">;
+  readonly accessibilityTree?: Pick<PlatformAdapter["accessibilityTree"], "controls">;
+};
+
 export interface GuidedCoachOptions {
   resolveWindow?: (task: string) => Promise<CoachWindowTarget | null>;
   getTargetLabel?: (task: string, stepIndex: number) => Promise<string>;
@@ -132,6 +174,17 @@ export interface GuidedCoachOptions {
   antiCheatGuard?: AntiCheatBoundaryGuard | null;
   /** Returns true when Hands-Off mode is active (refuses/tears down coaching immediately). */
   isHandsOff?: () => boolean;
+  /** Unified ExclusionPolicy blocking private/password/banking windows before a11y grounding. */
+  exclusionPolicy?: ExclusionPolicy | (() => ExclusionPolicy | null | undefined) | null;
+  /** SemanticResolver prioritizing AT-SPI2 / UIA / AXUIElement (`accessibility`) first. */
+  semanticResolver?: SemanticResolver | null;
+  /** Strictly read-only platform adapter (`windowManager.layout` + `accessibilityTree.controls` ONLY). */
+  platformAdapter?: GuidedCoachReadOnlyPlatformAdapter | null;
+  /** Optional read-only accessibility control resolver (AT-SPI2 / Windows UIA / macOS AXUIElement). */
+  resolveAccessibilityControls?: (target: {
+    window: CoachWindowTarget;
+    query: string;
+  }) => Promise<readonly CoachAccessibilityElement[] | null>;
   onStepChange?: (session: GuidedCoachSession) => void;
   onHighlight?: (payload: CoachOverlayPayload | null) => void;
   spatialBinder?: SpatialContextBinder;
@@ -308,6 +361,65 @@ function resolveVerifiedTargetRect(
   return { rect: null, verified: false };
 }
 
+const PASSWORD_ELEMENT_RE =
+  /\b(?:password|passphrase|pin|secret|otp|token|credential)\b|password[-_\s]?text|axsecuretextfield/i;
+
+function isPasswordOrSecureCoachElement(
+  el: Pick<CoachAccessibilityElement, "name" | "role" | "subrole" | "password"> | null | undefined,
+): boolean {
+  if (!el) return false;
+  if (el.password === true) return true;
+  return (
+    PASSWORD_ELEMENT_RE.test(el.role ?? "") ||
+    PASSWORD_ELEMENT_RE.test(el.subrole ?? "") ||
+    PASSWORD_ELEMENT_RE.test(el.name ?? "")
+  );
+}
+
+function tokenizeQuery(raw: string): string[] {
+  return raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .split(/\s+/)
+    .filter((tok) => tok.length >= 2 && !["the", "and", "for", "with", "click", "step", "open"].includes(tok));
+}
+
+function scoreAccessibilityElement(
+  el: CoachAccessibilityElement,
+  queryTokens: readonly string[],
+  selectorHint?: string,
+): number {
+  const name = (el.name ?? "").toLowerCase();
+  const role = (el.role ?? "").toLowerCase();
+  const sel = (el.selector ?? "").toLowerCase();
+  let score = 0;
+  if (selectorHint) {
+    const cleanSel = selectorHint.toLowerCase().replace(/^#/, "");
+    if (sel && (sel === selectorHint.toLowerCase() || sel.includes(cleanSel))) score += 60;
+    if (name && name.includes(cleanSel)) score += 35;
+  }
+  for (const tok of queryTokens) {
+    if (name === tok) score += 45;
+    else if (name.includes(tok)) score += 20;
+    else if (role.includes(tok)) score += 8;
+  }
+  if (el.bounds && validateCoachBounds(el.bounds)) score += 5;
+  return score;
+}
+
+function windowGeometryChanged(
+  prev: CoachWindowTarget | null,
+  next: CoachWindowTarget | null,
+): boolean {
+  if (!prev || !next) return false;
+  return (
+    prev.x !== next.x ||
+    prev.y !== next.y ||
+    prev.width !== next.width ||
+    prev.height !== next.height
+  );
+}
+
 interface InternalSession {
   sessionId: string;
   task: string;
@@ -316,27 +428,32 @@ interface InternalSession {
   stepIndex: number;
   templates: GuidedCoachStepInput[];
   steps: GuidedCoachStep[];
+  lastAnchorWindow: CoachWindowTarget | null;
   resolveWindow?: (task: string) => Promise<CoachWindowTarget | null>;
   getTargetLabel?: (task: string, stepIndex: number) => Promise<string>;
 }
 
 /**
- * Strictly read-only "Show Me How" interactive coach (`O-3b`).
+ * Strictly read-only "Show Me How" interactive coach (`O-3b` / `EM-5a`).
  *
- * - Plans and steps through verified structured targets (`label`, `instruction`, `targetRect?`,
- *   `windowTitle?`, `stepIndex`, `totalSteps`) with ZERO fabricated screen coordinates.
+ * - Grounds real target bounding boxes via `resolveWindow` + `SemanticResolver` (AT-SPI2 /
+ *   Windows UIA / macOS AXUIElement first) + `SpatialContextBinder` with ZERO fabricated
+ *   screen coordinates and automatic re-anchoring on window move/resize.
  * - Never invokes mutating OS input injectors or modifies target state.
- * - Refuses and auto-tears down immediately on `AntiCheatBoundaryGuard` locks, protected/fullscreen
- *   games, or Hands-Off mode.
+ * - Refuses and auto-tears down immediately on `ExclusionPolicy` private/password/banking
+ *   windows or password fields, `AntiCheatBoundaryGuard` locks, protected/fullscreen games,
+ *   or Hands-Off mode.
  */
 export class GuidedCoach {
   private readonly options: GuidedCoachOptions;
+  private readonly semanticResolver: SemanticResolver;
   private readonly sessions = new Map<string, InternalSession>();
   private activeSessionId: string | null = null;
   private guardUnsubscribe: (() => void) | null = null;
 
   constructor(options: GuidedCoachOptions = {}) {
     this.options = options;
+    this.semanticResolver = options.semanticResolver ?? new SemanticResolver();
     if (options.antiCheatGuard) {
       this.guardUnsubscribe = options.antiCheatGuard.onLockChange((locked) => {
         if (locked && this.activeSessionId) {
@@ -357,10 +474,42 @@ export class GuidedCoach {
     }
   }
 
-  /** Enforces `handsOff` and `AntiCheatBoundaryGuard` / protected-game refusal before any step. */
+  private resolveExclusionPolicy(): ExclusionPolicy | null {
+    const raw = this.options.exclusionPolicy;
+    if (!raw) return null;
+    return typeof raw === "function" ? (raw() ?? null) : raw;
+  }
+
+  /** Checks `ExclusionPolicy`, canonical private apps, private titles, and banking titles. */
+  private findPrivacyBlockReason(
+    target: { app?: string | null; title?: string | null },
+  ): string | null {
+    const app = target.app?.trim() ?? "";
+    const title = target.title?.trim() ?? "";
+    if (!app && !title) return null;
+    const policy = this.resolveExclusionPolicy();
+    if (policy) {
+      if (app && policy.isExcluded({ app })) {
+        return `Guided Coach blocked excluded application "${sanitizeCoachText(app, 60)}".`;
+      }
+      if (title && policy.isExcluded({ title })) {
+        return "Guided Coach blocked window excluded by ExclusionPolicy.";
+      }
+    }
+    if (app && isPrivateAppName(app)) {
+      return `Guided Coach refused private/credential application "${sanitizeCoachText(app, 60)}".`;
+    }
+    if (title && (isPrivateWindowTitle(title) || isBankingWindowTitle(title))) {
+      return "Guided Coach refused private, password, or banking window.";
+    }
+    return null;
+  }
+
+  /** Enforces `handsOff`, `ExclusionPolicy` / private-banking guards, and `AntiCheatBoundaryGuard`. */
   private assertCoachingAllowed(
     task: string,
     targets: readonly (string | null | undefined)[] = [],
+    windowMeta?: { app?: string | null; title?: string | null },
   ): void {
     if (this.options.isHandsOff?.()) {
       throw new GuidedCoachBlockedError(
@@ -368,10 +517,305 @@ export class GuidedCoach {
         "Guided Coach is disabled while Hands-Off mode is active.",
       );
     }
+    const privacyReason = this.findPrivacyBlockReason({
+      app: windowMeta?.app,
+      title: windowMeta?.title,
+    });
+    if (privacyReason) {
+      throw new GuidedCoachBlockedError("excluded-window", privacyReason);
+    }
+    for (const candidate of targets) {
+      if (!candidate) continue;
+      const targetReason = this.findPrivacyBlockReason({ title: candidate });
+      if (targetReason) {
+        throw new GuidedCoachBlockedError("excluded-window", targetReason);
+      }
+    }
     assertAntiCheatBoundary("guided_coach", {
       guard: this.options.antiCheatGuard,
       targets: [task, ...targets],
     });
+  }
+
+  /**
+   * Read-only window resolution using explicit `resolveWindow` first, then `spatialBinder`,
+   * then read-only `platformAdapter.windowManager.layout()`.
+   */
+  private async resolveTargetWindow(
+    task: string,
+    resolveWindowFn: ((task: string) => Promise<CoachWindowTarget | null>) | undefined,
+    hint: { windowTitle?: string; windowId?: string } = {},
+  ): Promise<{
+    win: CoachWindowTarget | null;
+    windowMissing: boolean;
+    spatialContext: SpatialContext | null;
+    blocked?: { reason: GuidedCoachBlockReason; message: string };
+  }> {
+    let spatialContext: SpatialContext | null = null;
+
+    if (resolveWindowFn) {
+      try {
+        const win = await resolveWindowFn(task);
+        if (!win) {
+          return { win: null, windowMissing: true, spatialContext: null };
+        }
+        return { win, windowMissing: false, spatialContext: null };
+      } catch {
+        return { win: null, windowMissing: true, spatialContext: null };
+      }
+    }
+
+    if (this.options.spatialBinder) {
+      try {
+        const ctx = await this.options.spatialBinder.capture({ utterance: task });
+        spatialContext = ctx;
+        if (ctx.excluded) {
+          const reason: GuidedCoachBlockReason =
+            ctx.blockedReason === "password_field" ? "password-field" : "excluded-window";
+          return {
+            win: null,
+            windowMissing: false,
+            spatialContext: ctx,
+            blocked: {
+              reason,
+              message:
+                ctx.summary ||
+                (reason === "password-field"
+                  ? "Guided Coach blocked on password or secure input field."
+                  : "Guided Coach blocked on excluded or private window."),
+            },
+          };
+        }
+        if (ctx.window?.bounds && validateCoachBounds(ctx.window.bounds)) {
+          const b = ctx.window.bounds;
+          return {
+            win: {
+              id: ctx.window.id,
+              app: ctx.window.app,
+              title: ctx.window.title,
+              ...(ctx.window.pid !== undefined ? { pid: ctx.window.pid } : {}),
+              x: b.x,
+              y: b.y,
+              width: b.width,
+              height: b.height,
+            },
+            windowMissing: false,
+            spatialContext: ctx,
+          };
+        }
+      } catch {
+        // Degrade cleanly to read-only layout or ungrounded step.
+      }
+    }
+
+    const layoutFn = this.options.platformAdapter?.windowManager?.layout;
+    if (layoutFn) {
+      try {
+        const layout = await layoutFn();
+        const windows = layout.windows ?? [];
+        const queryTokens = tokenizeQuery(`${hint.windowTitle ?? ""} ${task}`);
+        const hintTitleLower = hint.windowTitle?.toLowerCase();
+        let chosen =
+          (hint.windowId ? windows.find((w) => w.id === hint.windowId) : undefined) ??
+          (hintTitleLower
+            ? windows.find((w) => w.title.toLowerCase().includes(hintTitleLower))
+            : undefined);
+        if (!chosen && queryTokens.length > 0) {
+          let bestScore = 0;
+          for (const w of windows) {
+            const hay = `${w.app} ${w.title}`.toLowerCase();
+            let s = w.active ? 2 : 0;
+            for (const tok of queryTokens) {
+              if (hay.includes(tok)) s += 10;
+            }
+            if (s > bestScore) {
+              bestScore = s;
+              chosen = w;
+            }
+          }
+        }
+        chosen ??= windows.find((w) => w.active) ?? windows[0];
+        if (chosen && validateCoachBounds(chosen)) {
+          return {
+            win: {
+              id: chosen.id,
+              app: chosen.app,
+              title: chosen.title,
+              pid: chosen.pid,
+              x: chosen.x,
+              y: chosen.y,
+              width: chosen.width,
+              height: chosen.height,
+            },
+            windowMissing: false,
+            spatialContext,
+          };
+        }
+      } catch {
+        // Degrade cleanly if compositor layout is unavailable.
+      }
+    }
+
+    return { win: null, windowMissing: false, spatialContext };
+  }
+
+  /**
+   * Resolves a real accessibility element bounding box via `SemanticResolver` prioritizing
+   * AT-SPI2 / Windows UIA / macOS AXUIElement (`accessibility` tier) strictly read-only.
+   */
+  private async groundTargetViaAccessibility(input: {
+    win: CoachWindowTarget | null;
+    spatialContext: SpatialContext | null;
+    query: string;
+    selectorHint?: string;
+  }): Promise<{
+    rect: CoachBounds | null;
+    label?: string;
+    selector?: string;
+    source: CoachGroundingSource;
+    tier: PriorityTier | null;
+    blockedPassword?: boolean;
+  }> {
+    const { win, spatialContext, query, selectorHint } = input;
+    const queryTokens = tokenizeQuery(query);
+
+    interface A11yHit {
+      bounds: CoachBounds;
+      label?: string;
+      selector?: string;
+      source: "accessibility" | "spatial-binder";
+      passwordBlocked?: boolean;
+    }
+
+    const res = await this.semanticResolver.resolveTarget<A11yHit>({
+      action: "controls",
+      target: query,
+      ...(win
+        ? {
+            window: {
+              ...(win.id ? { id: win.id } : {}),
+              ...(win.app ? { app: win.app } : {}),
+              ...(win.title ? { title: win.title } : {}),
+              ...(win.pid !== undefined ? { pid: win.pid } : {}),
+            },
+          }
+        : {}),
+      allowedTiers: ["accessibility"],
+      accessibility: async () => {
+        // 1. Custom injected a11y resolver (AT-SPI2 / UIA / AXUIElement)
+        if (win && this.options.resolveAccessibilityControls) {
+          const elements = await this.options.resolveAccessibilityControls({ window: win, query });
+          if (elements && elements.length > 0) {
+            const ranked = [...elements]
+              .map((el) => ({ el, score: scoreAccessibilityElement(el, queryTokens, selectorHint) }))
+              .sort((a, b) => b.score - a.score);
+            const top = ranked[0]?.el;
+            if (top && isPasswordOrSecureCoachElement(top)) {
+              return {
+                bounds: { x: 0, y: 0, width: 0, height: 0 },
+                source: "accessibility",
+                passwordBlocked: true,
+              };
+            }
+            for (const item of ranked) {
+              if (isPasswordOrSecureCoachElement(item.el)) continue;
+              const valid = validateCoachBounds(item.el.bounds);
+              if (valid && verifyCoachTargetRect(valid, win)) {
+                return {
+                  bounds: valid,
+                  ...(item.el.name ? { label: item.el.name } : {}),
+                  ...(item.el.selector ? { selector: item.el.selector } : {}),
+                  source: "accessibility",
+                };
+              }
+            }
+          }
+        }
+
+        // 2. Read-only PlatformAdapter accessibilityTree.controls (AT-SPI2 / Windows UIA / macOS AXUIElement)
+        const controlsFn = this.options.platformAdapter?.accessibilityTree?.controls;
+        if (win && controlsFn) {
+          const list = await controlsFn(
+            {
+              pid: win.pid ?? 0,
+              title: win.title ?? "",
+              ...(win.app ? { app: win.app } : {}),
+            },
+            query,
+          );
+          const mapped: CoachAccessibilityElement[] = (list.controls ?? [])
+            .filter((c) => !c.hidden)
+            .map((c) => ({
+              name: c.name,
+              role: c.kind,
+              bounds: c.rect ?? null,
+              selector: `${c.kind}:${c.n}`,
+            }));
+          if (mapped.length > 0) {
+            const ranked = mapped
+              .map((el) => ({ el, score: scoreAccessibilityElement(el, queryTokens, selectorHint) }))
+              .sort((a, b) => b.score - a.score);
+            const top = ranked[0]?.el;
+            if (top && isPasswordOrSecureCoachElement(top)) {
+              return {
+                bounds: { x: 0, y: 0, width: 0, height: 0 },
+                source: "accessibility",
+                passwordBlocked: true,
+              };
+            }
+            for (const item of ranked) {
+              if (isPasswordOrSecureCoachElement(item.el)) continue;
+              const valid = validateCoachBounds(item.el.bounds);
+              if (valid && verifyCoachTargetRect(valid, win)) {
+                return {
+                  bounds: valid,
+                  ...(item.el.name ? { label: item.el.name } : {}),
+                  ...(item.el.selector ? { selector: item.el.selector } : {}),
+                  source: "accessibility",
+                };
+              }
+            }
+          }
+        }
+
+        // 3. SpatialContextBinder probed a11y element (when available & non-password)
+        const spatialEl: SpatialElementInfo | null = spatialContext?.element ?? null;
+        if (spatialEl) {
+          if (isPasswordOrSecureCoachElement(spatialEl)) {
+            return {
+              bounds: { x: 0, y: 0, width: 0, height: 0 },
+              source: "spatial-binder",
+              passwordBlocked: true,
+            };
+          }
+          const valid = validateCoachBounds(spatialEl.bounds);
+          if (valid && verifyCoachTargetRect(valid, win)) {
+            return {
+              bounds: valid,
+              ...(spatialEl.name ? { label: spatialEl.name } : {}),
+              selector: `${spatialEl.role}:${spatialEl.name || "element"}`,
+              source: "spatial-binder",
+            };
+          }
+        }
+
+        return null;
+      },
+    });
+
+    if (res.ok && res.target) {
+      if (res.target.passwordBlocked) {
+        return { rect: null, source: "none", tier: null, blockedPassword: true };
+      }
+      return {
+        rect: res.target.bounds,
+        label: res.target.label,
+        selector: res.target.selector,
+        source: res.target.source,
+        tier: res.tier,
+      };
+    }
+    return { rect: null, source: "none", tier: null };
   }
 
   private async resolveStep(
@@ -386,16 +830,39 @@ export class GuidedCoach {
       instruction: "Follow the highlighted element.",
     };
 
+    if (this.options.isHandsOff?.()) {
+      await this.stop(session.sessionId);
+      throw new GuidedCoachBlockedError(
+        "hands-off",
+        "Guided Coach stopped because Hands-Off mode is active.",
+      );
+    }
+
     const resolveWindowFn = session.resolveWindow ?? this.options.resolveWindow;
-    let win: CoachWindowTarget | null = null;
-    let windowMissing = false;
-    if (resolveWindowFn) {
-      try {
-        win = await resolveWindowFn(session.task);
-        if (!win) windowMissing = true;
-      } catch {
-        windowMissing = true;
-      }
+    const windowResolution = await this.resolveTargetWindow(session.task, resolveWindowFn, {
+      windowTitle: template.windowTitle,
+      windowId: template.windowId,
+    });
+
+    if (windowResolution.blocked) {
+      await this.stop(session.sessionId);
+      throw new GuidedCoachBlockedError(
+        windowResolution.blocked.reason,
+        windowResolution.blocked.message,
+      );
+    }
+
+    const win = windowResolution.win;
+    const windowMissing = windowResolution.windowMissing;
+
+    // Refuse and immediately tear down on excluded/private/banking windows.
+    const privacyBlock = this.findPrivacyBlockReason({
+      app: win?.app,
+      title: win?.title ?? template.windowTitle,
+    });
+    if (privacyBlock) {
+      await this.stop(session.sessionId);
+      throw new GuidedCoachBlockedError("excluded-window", privacyBlock);
     }
 
     // Refuse immediately if the resolved window or step target belongs to a protected/anti-cheat game.
@@ -413,6 +880,9 @@ export class GuidedCoach {
       });
     }
 
+    const prevAnchor = session.lastAnchorWindow;
+    const movedOrResized = windowGeometryChanged(prevAnchor, win);
+
     const baseTitle = template.label ?? template.title ?? `Step ${clampedIdx + 1}`;
     const labelFn = session.getTargetLabel ?? this.options.getTargetLabel;
     let rawLabel = baseTitle;
@@ -426,6 +896,52 @@ export class GuidedCoach {
       rawLabel = win.title;
     }
 
+    const customVerifyOk = template.verifyTarget ? template.verifyTarget(win) : true;
+    const rawExplicitRect = template.targetRect ?? template.bounds;
+    let adjustedExplicitRect = rawExplicitRect;
+    if (rawExplicitRect && prevAnchor && win && movedOrResized) {
+      const dx = win.x - prevAnchor.x;
+      const dy = win.y - prevAnchor.y;
+      if (prevAnchor.width === win.width && prevAnchor.height === win.height) {
+        adjustedExplicitRect = {
+          x: rawExplicitRect.x + dx,
+          y: rawExplicitRect.y + dy,
+          width: rawExplicitRect.width,
+          height: rawExplicitRect.height,
+        };
+      }
+    }
+
+    // Attempt real AT-SPI2 / Windows UIA / macOS AXUIElement grounding via SemanticResolver first.
+    let a11yGrounded: {
+      rect: CoachBounds | null;
+      label?: string;
+      selector?: string;
+      source: CoachGroundingSource;
+      tier: PriorityTier | null;
+      blockedPassword?: boolean;
+    } = { rect: null, source: "none", tier: null };
+
+    if (!windowMissing && !rawExplicitRect) {
+      a11yGrounded = await this.groundTargetViaAccessibility({
+        win,
+        spatialContext: windowResolution.spatialContext,
+        query: `${baseTitle} ${template.instruction} ${session.task}`,
+        selectorHint: template.selector,
+      });
+      if (a11yGrounded.blockedPassword) {
+        await this.stop(session.sessionId);
+        throw new GuidedCoachBlockedError(
+          "password-field",
+          "Guided Coach refused and stopped over a password or secure input field.",
+        );
+      }
+    }
+
+    if (a11yGrounded.label && !labelFn && !template.label) {
+      rawLabel = a11yGrounded.label;
+    }
+
     const cleanLabel = sanitizeCoachText(rawLabel, 160) || "Target element";
     const cleanTitle = sanitizeCoachText(baseTitle, 160) || `Step ${clampedIdx + 1}`;
     const cleanInstruction = sanitizeCoachText(template.instruction, 280) || cleanTitle;
@@ -433,15 +949,39 @@ export class GuidedCoach {
       sanitizeCoachText(win?.title ?? template.windowTitle ?? "", 160) || null;
     const cleanWindowId = sanitizeCoachText(win?.id ?? template.windowId ?? "", 120) || undefined;
     const selector = sanitizeCoachText(
-      template.selector ?? `#coach-target-step-${clampedIdx + 1}`,
+      template.selector ?? a11yGrounded.selector ?? `#coach-target-step-${clampedIdx + 1}`,
       120,
     );
 
-    const customVerifyOk = template.verifyTarget ? template.verifyTarget(win) : true;
-    const explicitRect = template.targetRect ?? template.bounds;
-    const { rect: resolvedRect, verified: rectVerified } = windowMissing
-      ? { rect: null, verified: false }
-      : resolveVerifiedTargetRect(win, explicitRect);
+    let resolvedRect: CoachBounds | null = null;
+    let rectVerified = false;
+    let groundingSource: CoachGroundingSource = "none";
+    let groundingTier: PriorityTier | null = null;
+
+    if (!windowMissing) {
+      if (a11yGrounded.rect) {
+        resolvedRect = a11yGrounded.rect;
+        rectVerified = true;
+        groundingSource = a11yGrounded.source;
+        groundingTier = a11yGrounded.tier;
+      } else if (adjustedExplicitRect) {
+        const res = resolveVerifiedTargetRect(win, adjustedExplicitRect);
+        resolvedRect = res.rect;
+        rectVerified = res.verified;
+        groundingSource = res.verified ? "explicit-rect" : "none";
+        groundingTier = res.verified ? "os_api" : null;
+      } else if (win) {
+        const res = resolveVerifiedTargetRect(win, null);
+        resolvedRect = res.rect;
+        rectVerified = res.verified;
+        groundingSource = res.verified ? "window-region" : "none";
+        groundingTier = res.verified ? "os_api" : null;
+      }
+    }
+
+    if (win) {
+      session.lastAnchorWindow = { ...win };
+    }
 
     const targetVerified = !windowMissing && customVerifyOk && rectVerified;
     const reanchorRequired =
@@ -487,9 +1027,12 @@ export class GuidedCoach {
       instruction: cleanInstruction,
       status,
       reanchorRequired,
+      ...(movedOrResized && targetVerified ? { reanchored: true } : {}),
       targetRect,
       windowTitle: cleanWindowTitle,
       targetVerified,
+      groundingSource: reanchorRequired || !targetVerified ? "none" : groundingSource,
+      groundingTier: reanchorRequired || !targetVerified ? null : groundingTier,
       highlight,
       bounds: targetRect,
       selector: highlight?.selector ?? null,
@@ -557,16 +1100,20 @@ export class GuidedCoach {
     this.assertCoachingAllowed(cleanTask, stepWindowTitles);
 
     const resolveWindowFn = options.resolveWindow ?? this.options.resolveWindow;
-    let initialWindow: CoachWindowTarget | null = null;
-    if (resolveWindowFn) {
-      try {
-        initialWindow = await resolveWindowFn(cleanTask);
-      } catch {
-        initialWindow = null;
-      }
+    const initialResolution = await this.resolveTargetWindow(cleanTask, resolveWindowFn);
+    if (initialResolution.blocked) {
+      throw new GuidedCoachBlockedError(
+        initialResolution.blocked.reason,
+        initialResolution.blocked.message,
+      );
     }
+    const initialWindow = initialResolution.win;
     if (initialWindow) {
-      this.assertCoachingAllowed(cleanTask, [initialWindow.title, initialWindow.app]);
+      this.assertCoachingAllowed(
+        cleanTask,
+        [initialWindow.title, initialWindow.app],
+        { app: initialWindow.app, title: initialWindow.title },
+      );
     }
 
     let rawSteps: readonly GuidedCoachStepInput[] | null =
@@ -602,6 +1149,7 @@ export class GuidedCoach {
       stepIndex: 0,
       templates,
       steps: [],
+      lastAnchorWindow: initialWindow ? { ...initialWindow } : null,
       resolveWindow: options.resolveWindow,
       getTargetLabel: options.getTargetLabel,
     };
@@ -663,6 +1211,14 @@ export class GuidedCoach {
     const step = await this.resolveStep(session, session.stepIndex, false);
     this.emitUpdate(session);
     return step;
+  }
+
+  /**
+   * Re-grounds the active step's bounding box after a window move or resize, re-querying
+   * live accessibility bounds via `SemanticResolver` and pausing cleanly if the window vanished.
+   */
+  async reanchor(sessionId?: string): Promise<GuidedCoachStep | null> {
+    return this.repeatStep(sessionId);
   }
 
   async stop(sessionId?: string): Promise<GuidedCoachSession | null> {

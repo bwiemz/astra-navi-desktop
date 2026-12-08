@@ -9,6 +9,7 @@ import {
   BRAIN_MODELS,
   buildLlamaCpp10Args,
   estimateHybridKvCacheBreakdown,
+  isMoeCpuOffloadAllowedForHostRam,
   MOE_WORKSTATION_MODELS,
   resolveMtpLaunchConfig,
   selectQuantizationForBudget,
@@ -65,6 +66,10 @@ export interface MoeCpuOffloadPlan {
   cliFlags: string[];
   estimatedVramGb: number;
   estimatedCpuRamGb: number;
+  /** Minimum host RAM (GiB) required before MoE expert CPU offload is permitted (`24` for 26B, `32` for 30B–35B). */
+  minRequiredHostRamGb?: number;
+  /** True when offload was explicitly denied to protect a low-RAM host (e.g. 16 GB RAM) from OS swap thrashing. */
+  blockedByHostRam?: boolean;
   reason: string;
 }
 
@@ -479,8 +484,17 @@ export function recommendMoeCpuOffload(
   const totalWeightGb = model.sizeBytes / GIB;
   const kvGb =
     estimateHybridKvCacheBreakdown(model, contextSize, "q8_0").totalBytes / GIB;
+  const mmprojGb = model.mmproj ? model.mmproj.sizeBytes / GIB : 0;
+  const vitScratchGb = model.mmproj ? Math.max(0.375, mmprojGb * 0.5) : 0;
+  const visionOverheadGb = mmprojGb + vitScratchGb;
+  const modelName = `${model.fileName ?? ""} ${model.label ?? ""}`;
+  const looksLikeLargeMoe =
+    model.architecture === "moe" ||
+    /(?:26b[-_.\s]?a4b|30b[-_.\s]?a3b|35b[-_.\s]?a3b|qwen3[-_.\s]?omni[-_.\s]?30b)/i.test(
+      modelName,
+    );
 
-  if (model.architecture !== "moe" || (model.totalParamsB ?? 0) < 20) {
+  if (!looksLikeLargeMoe || ((model.totalParamsB ?? 0) < 20 && totalWeightGb < 11)) {
     return {
       enabled: false,
       strategy: "none",
@@ -505,7 +519,7 @@ export function recommendMoeCpuOffload(
   const systemRamGb = profile.systemRamBytes / GIB;
   const driverOverheadGb = 0.8;
 
-  if (effectiveVramGb >= totalWeightGb + kvGb + driverOverheadGb) {
+  if (effectiveVramGb >= totalWeightGb + kvGb + visionOverheadGb + driverOverheadGb) {
     return {
       enabled: false,
       strategy: "none",
@@ -513,9 +527,9 @@ export function recommendMoeCpuOffload(
       totalMoeLayers: totalLayers,
       tensorOverridePattern: null,
       cliFlags: [],
-      estimatedVramGb: Number((totalWeightGb + kvGb).toFixed(2)),
+      estimatedVramGb: Number((totalWeightGb + kvGb + visionOverheadGb).toFixed(2)),
       estimatedCpuRamGb: 0,
-      reason: `Full MoE model (${totalWeightGb.toFixed(1)} GB + ${kvGb.toFixed(1)} GB KV) fits entirely in ${effectiveVramGb.toFixed(1)} GB VRAM.`,
+      reason: `Full MoE model (${totalWeightGb.toFixed(1)} GB + ${kvGb.toFixed(1)} GB KV${visionOverheadGb > 0 ? ` + ${visionOverheadGb.toFixed(1)} GB mmproj/ViT` : ""}) fits entirely in ${effectiveVramGb.toFixed(1)} GB VRAM.`,
     };
   }
 
@@ -523,7 +537,10 @@ export function recommendMoeCpuOffload(
   const sharedAndAttnGb = Math.max(2.0, totalWeightGb * 0.16);
   const expertPoolGb = Math.max(0.1, totalWeightGb - sharedAndAttnGb);
   const perLayerExpertGb = expertPoolGb / totalLayers;
-  const vramForExpertsGb = Math.max(0, effectiveVramGb - (sharedAndAttnGb + kvGb + driverOverheadGb));
+  const vramForExpertsGb = Math.max(
+    0,
+    effectiveVramGb - (sharedAndAttnGb + kvGb + visionOverheadGb + driverOverheadGb),
+  );
   const gpuExpertLayers = Math.max(
     0,
     Math.min(totalLayers, Math.floor(vramForExpertsGb / perLayerExpertGb)),
@@ -531,8 +548,27 @@ export function recommendMoeCpuOffload(
   const nCpuMoeLayers = Math.max(0, totalLayers - gpuExpertLayers);
   const offloadedRamGb = Number((nCpuMoeLayers * perLayerExpertGb).toFixed(2));
   const residentVramGb = Number(
-    (sharedAndAttnGb + gpuExpertLayers * perLayerExpertGb + kvGb).toFixed(2),
+    (sharedAndAttnGb + gpuExpertLayers * perLayerExpertGb + kvGb + visionOverheadGb).toFixed(2),
   );
+
+  // Strict host-RAM guard: Gemma 4 26B-A4B requires >= 24 GB host RAM; 35B-A3B / Qwen3-Omni-30B-A3B
+  // strictly require >= 32 GB host RAM so 16 GB RAM PCs never OS swap-thrash!
+  const hostRamGate = isMoeCpuOffloadAllowedForHostRam(model, profile.systemRamBytes);
+  if (!hostRamGate.allowed) {
+    return {
+      enabled: false,
+      strategy: "none",
+      nCpuMoeLayers: 0,
+      totalMoeLayers: totalLayers,
+      tensorOverridePattern: null,
+      cliFlags: [],
+      estimatedVramGb: residentVramGb,
+      estimatedCpuRamGb: offloadedRamGb,
+      minRequiredHostRamGb: hostRamGate.minRequiredHostRamGb,
+      blockedByHostRam: true,
+      reason: hostRamGate.reason,
+    };
+  }
 
   if (effectiveVramGb < 4 || systemRamGb < offloadedRamGb + 4) {
     return {
@@ -544,6 +580,8 @@ export function recommendMoeCpuOffload(
       cliFlags: [],
       estimatedVramGb: residentVramGb,
       estimatedCpuRamGb: offloadedRamGb,
+      minRequiredHostRamGb: hostRamGate.minRequiredHostRamGb,
+      blockedByHostRam: systemRamGb < offloadedRamGb + 4,
       reason: `Insufficient GPU VRAM (${effectiveVramGb.toFixed(1)} GB) or host RAM (${systemRamGb.toFixed(1)} GB < ${(offloadedRamGb + 4).toFixed(1)} GB needed) for safe MoE expert CPU offload.`,
     };
   }
@@ -560,6 +598,8 @@ export function recommendMoeCpuOffload(
       cliFlags: ["-ot", pattern],
       estimatedVramGb: residentVramGb,
       estimatedCpuRamGb: offloadedRamGb,
+      minRequiredHostRamGb: hostRamGate.minRequiredHostRamGb,
+      blockedByHostRam: false,
       reason: `Offload all ${totalLayers} routed MoE expert layers to CPU RAM (-ot "${pattern}") to keep attention + KV cache (${residentVramGb.toFixed(1)} GB) inside ${effectiveVramGb.toFixed(1)} GB VRAM (${offloadedRamGb.toFixed(1)} GB host RAM).`,
     };
   }
@@ -573,6 +613,8 @@ export function recommendMoeCpuOffload(
     cliFlags: ["--n-cpu-moe", String(nCpuMoeLayers)],
     estimatedVramGb: residentVramGb,
     estimatedCpuRamGb: offloadedRamGb,
+    minRequiredHostRamGb: hostRamGate.minRequiredHostRamGb,
+    blockedByHostRam: false,
     reason: `Keep ${gpuExpertLayers}/${totalLayers} MoE expert layers + attention + KV cache on GPU (${residentVramGb.toFixed(1)} GB VRAM) and offload ${nCpuMoeLayers} expert layers to host RAM (--n-cpu-moe ${nCpuMoeLayers}, ${offloadedRamGb.toFixed(1)} GB RAM).`,
   };
 }
