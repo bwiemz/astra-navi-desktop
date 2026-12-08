@@ -6,6 +6,87 @@ import {
 } from "../../shared/spatialStage.ts";
 import type { MtoonLightingUniforms } from "./hologramShader.ts";
 
+/** Quick-select Stage Lighting Moods surfaced in the Controls Island. */
+export type StageLightingMood = "studio" | "warm" | "hologram" | "focus";
+
+export const STAGE_LIGHTING_MOODS: readonly StageLightingMood[] = [
+  "studio",
+  "warm",
+  "hologram",
+  "focus",
+] as const;
+
+export const STAGE_LIGHTING_MOOD_LABELS: Readonly<Record<StageLightingMood, string>> = {
+  studio: "Studio",
+  warm: "Warm",
+  hologram: "Hologram",
+  focus: "Focus",
+};
+
+const STAGE_LIGHTING_MOOD_PRESETS: Readonly<Record<StageLightingMood, StageLightingState>> = {
+  studio: {
+    skyColor: [0.94, 0.96, 1.0],
+    groundColor: [0.36, 0.38, 0.44],
+    sunColor: [1.0, 0.98, 0.96],
+    sunDirection: [0.35, -1.0, 0.95],
+    skyIntensity: 0.42,
+    sunIntensity: 0.92,
+    ambientColor: [0.54, 0.55, 0.58],
+    period: "midday",
+  },
+  warm: {
+    skyColor: [1.0, 0.8, 0.6],
+    groundColor: [0.38, 0.26, 0.22],
+    sunColor: [1.0, 0.72, 0.46],
+    sunDirection: [0.7, -0.55, 0.85],
+    skyIntensity: 0.4,
+    sunIntensity: 0.84,
+    ambientColor: [0.54, 0.44, 0.38],
+    period: "golden-hour",
+  },
+  hologram: {
+    skyColor: [0.38, 0.84, 1.0],
+    groundColor: [0.1, 0.24, 0.4],
+    sunColor: [0.52, 0.94, 1.0],
+    sunDirection: [-0.25, -0.75, 0.95],
+    skyIntensity: 0.48,
+    sunIntensity: 0.78,
+    ambientColor: [0.24, 0.48, 0.62],
+    period: "night",
+  },
+  focus: {
+    skyColor: [0.52, 0.58, 0.82],
+    groundColor: [0.16, 0.18, 0.28],
+    sunColor: [0.72, 0.78, 0.96],
+    sunDirection: [0.2, -0.85, 0.9],
+    skyIntensity: 0.28,
+    sunIntensity: 0.58,
+    ambientColor: [0.34, 0.38, 0.48],
+    period: "evening",
+  },
+};
+
+/** Returns a fresh cloned `StageLightingState` for a named Stage Lighting Mood preset. */
+export function getStageLightingMoodState(mood: StageLightingMood): StageLightingState {
+  const spec = STAGE_LIGHTING_MOOD_PRESETS[mood];
+  return {
+    skyColor: [...spec.skyColor],
+    groundColor: [...spec.groundColor],
+    sunColor: [...spec.sunColor],
+    sunDirection: [...spec.sunDirection],
+    skyIntensity: spec.skyIntensity,
+    sunIntensity: spec.sunIntensity,
+    ambientColor: [...spec.ambientColor],
+    period: spec.period,
+  };
+}
+
+export function isStageLightingMood(value: unknown): value is StageLightingMood {
+  return (
+    value === "studio" || value === "warm" || value === "hologram" || value === "focus"
+  );
+}
+
 /**
  * Converts a `StageLightingState` (circadian or screen-ambient) into single-pass VRM MToon
  * shader uniforms so MToon avatars adapt seamlessly alongside MMD lights.

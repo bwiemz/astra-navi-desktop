@@ -44,7 +44,7 @@ export const CONTROL_CENTER_TABS: readonly ControlCenterTabSpec[] = [
     subtitle: "VRAM budget, BYO HF models & routing",
     advancedOnly: false,
     sections: ["sec-mind", "sec-helper-models"],
-    mountAnchors: [],
+    mountAnchors: ["cloud-cascade-root"],
   },
   {
     id: "memory",
@@ -53,7 +53,7 @@ export const CONTROL_CENTER_TABS: readonly ControlCenterTabSpec[] = [
     subtitle: "Notes, forget controls, connectors & search",
     advancedOnly: false,
     sections: ["sec-memory", "sec-search"],
-    mountAnchors: ["memory-forget-quick-root"],
+    mountAnchors: ["memory-forget-quick-root", "scrapbook-timeline-root"],
   },
   {
     id: "devices",
@@ -73,6 +73,7 @@ export const CONTROL_CENTER_TABS: readonly ControlCenterTabSpec[] = [
     sections: ["sec-safety-overview", "sec-mcp", "sec-plugins"],
     mountAnchors: [
       "safety-grants-undo-root",
+      "agency-controls-root",
       "wasm-community-keys-root",
       "mcp-directory-root",
     ],

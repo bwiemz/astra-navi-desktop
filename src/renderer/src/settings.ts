@@ -1,5 +1,6 @@
 import "./settings.css";
 import "./settings/mcpDirectoryPanel.css";
+import "./settings/phase3Panels.css";
 import type {
   SettingsPage,
   SettingsPatch,
@@ -32,6 +33,10 @@ import {
   type ControlCenterController,
 } from "./settings/controlCenterTabs.ts";
 import { mountPhase1ControlCenterPanels } from "./settings/phase1Panels.ts";
+import {
+  mountPhase3ControlCenterPanels,
+  type Phase3ControlCenterHandle,
+} from "./settings/phase3Panels.ts";
 import { mountTailscaleMeshWizardById } from "./settings/tailscaleMeshWizard.ts";
 import { mountMcpDirectoryPanelById } from "./settings/mcpDirectoryPanel.ts";
 import { mountWasmCommunityKeysPanel } from "./settings/wasmCommunityPanel.ts";
@@ -73,6 +78,7 @@ let hologramModeChecked = false;
 let windowPerchingChecked = false;
 let liveSubtitlesChecked = false;
 let controlCenter: ControlCenterController | null = null;
+let phase3Panels: Phase3ControlCenterHandle | null = null;
 
 function showSubtitlesStatus(status: LiveSubtitlesStatus | undefined): void {
   const el = document.getElementById("liveSubtitles-status");
@@ -154,6 +160,7 @@ function show(view: SettingsView): void {
   showInferenceBackend(view);
   showCustomBrainModels(view, show);
   showSystem(view);
+  phase3Panels?.syncView(view);
 
   fill(
     element<HTMLSelectElement>("brain"),
@@ -525,6 +532,10 @@ onChange<HTMLInputElement>("advancedSettings", (control) => {
 wireSearchAndPresets(save);
 controlCenter = wireControlCenterTabs();
 mountPhase1ControlCenterPanels(bridge);
+phase3Panels = mountPhase3ControlCenterPanels(bridge, {
+  autoLoad: false,
+  onViewUpdated: show,
+});
 mountWasmCommunityKeysPanel(bridge);
 if (bridge.mcpDirectory) {
   mountMcpDirectoryPanelById(bridge.mcpDirectory, undefined, { autoLoad: false });

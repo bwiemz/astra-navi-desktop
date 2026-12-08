@@ -1294,6 +1294,64 @@ body[data-framing-open="true"] .controls-island {
   transform: translateX(-50%) translateY(0);
 }
 
+body[data-click-through="true"] .controls-island,
+body[data-click-through="true"] .stage-wrap:hover .controls-island,
+body[data-click-through="true"] .stage-wrap:focus-within .controls-island {
+  pointer-events: none;
+}
+
+.controls-island-pills {
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px;
+  max-width: 266px;
+}
+
+.ci-pill {
+  padding: 2px 7px;
+  border: 1.5px solid var(--ink);
+  border-radius: 999px;
+  background: var(--paper);
+  color: var(--ink);
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 800;
+  line-height: 1.3;
+  cursor: pointer;
+  box-shadow: 1.5px 1.5px 0 var(--ink);
+}
+
+.ci-pill:hover:not(:disabled) {
+  background: var(--lemon);
+}
+
+.ci-pill[aria-pressed="true"] {
+  background: var(--sky);
+}
+
+.ci-pill[data-lighting-mood="warm"] {
+  background: var(--lemon);
+}
+
+.ci-pill[data-lighting-mood="hologram"] {
+  background: #ccf4ff;
+}
+
+.ci-pill[data-lighting-mood="focus"] {
+  background: #dfe3f7;
+}
+
+.ci-pill[data-blocked="true"] {
+  background: #ffe0ea;
+  opacity: 0.85;
+}
+
+.ci-pill:disabled {
+  cursor: default;
+  opacity: 0.65;
+}
+
 .mini-toolbar {
   display: inline-flex;
   align-items: center;

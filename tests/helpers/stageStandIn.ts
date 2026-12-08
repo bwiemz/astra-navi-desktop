@@ -74,6 +74,7 @@ export class StandInStage {
   };
   private hologramEnabled = false;
   private hologramWebcamDriver: unknown = null;
+  private lightingMood: "studio" | "warm" | "hologram" | "focus" = "studio";
   private activeWindowDir: ActiveWindowDirection | null = null;
   private perchTelemetry: PerchTelemetry = { ...DEFAULT_PERCH_TELEMETRY };
   private subtitlesTelemetry: LiveSubtitlesTelemetry = { ...DEFAULT_LIVE_SUBTITLES_TELEMETRY };
@@ -191,6 +192,13 @@ export class StandInStage {
   }
   setHologramShader(...args: unknown[]): void {
     this.note("setHologramShader", ...args);
+  }
+  setLightingMood(mood: "studio" | "warm" | "hologram" | "focus"): void {
+    this.lightingMood = mood;
+    this.note("setLightingMood", mood);
+  }
+  getLightingMood(): "studio" | "warm" | "hologram" | "focus" {
+    return this.lightingMood;
   }
   setDesktopCursorDirection(...args: unknown[]): boolean {
     this.note("setDesktopCursorDirection", ...args);

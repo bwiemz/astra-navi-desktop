@@ -148,7 +148,11 @@ import type {
   HologramWebcamDriverStatus,
 } from "./hologramWebcam.ts";
 import type { FaceTrackingResult } from "./webcamFaceWorker.ts";
-import { stageLightingToMtoonUniforms } from "./stageLighting.ts";
+import {
+  getStageLightingMoodState,
+  stageLightingToMtoonUniforms,
+  type StageLightingMood,
+} from "./stageLighting.ts";
 import {
   detectAvatarAssetFormat,
   hasVrmExtension,
@@ -195,6 +199,7 @@ export {
   type CortanaHologramShaderState,
   type Gesture,
   type GestureMotionSample,
+  type StageLightingMood,
 };
 
 // --- Semantic Speech & Tool Choreography (`A-4`, 0 extra LLM tokens) --------
@@ -677,7 +682,8 @@ export class Stage {
   private baseLighting = { skyIntensity: 0.35, sunIntensity: 0.85 };
   private roomGroup: TransformNode | null = null;
   private roomPreset: RoomScenePreset = "none";
-  private lightingMode: "default" | "time-of-day" | "screen-ambient" = "default";
+  private lightingMode: "default" | "time-of-day" | "screen-ambient" | "mood" = "default";
+  private lightingMood: StageLightingMood = "studio";
   private currentLighting: StageLightingState = computeTimeOfDayLighting(13);
   private readonly presenceTracker = new PresenceTracker({
     enabled: false,
@@ -1709,7 +1715,25 @@ export class Stage {
       state.ambientColor[2],
     );
     this.rig?.vrmRig?.updateLighting(stageLightingToMtoonUniforms(state, this.framing.rimLight));
-    this.stir();
+    if (!this.suspended && !this.gpuYieldedTo2D) {
+      this.stir();
+    }
+  }
+
+  /**
+   * Applies a Controls Island Stage Lighting Mood preset (`Studio` / `Warm` / `Hologram` / `Focus`)
+   * while strictly preserving 0-FPS suspension and 2D GPU-yield invariants.
+   */
+  setLightingMood(mood: StageLightingMood): StageLightingState {
+    this.lightingMood = mood;
+    this.lightingMode = "mood";
+    const state = getStageLightingMoodState(mood);
+    this.applyLightingState(state);
+    return state;
+  }
+
+  getLightingMood(): StageLightingMood {
+    return this.lightingMood;
   }
 
   setLightingMode(mode: "default" | "time-of-day" | "screen-ambient", now = new Date()): void {
@@ -1721,7 +1745,9 @@ export class Stage {
       this.sunLight.direction = new Vector3(0.4, -1, 1);
       this.scene.ambientColor = new Color3(0.5, 0.5, 0.5);
       this.rig?.vrmRig?.updateLighting(null);
-      this.stir();
+      if (!this.suspended && !this.gpuYieldedTo2D) {
+        this.stir();
+      }
       return;
     }
     this.applyTimeOfDayLighting(now);
@@ -1737,7 +1763,9 @@ export class Stage {
     options?: CortanaHologramOptions,
   ): CortanaHologramShaderState {
     const state = this.cortanaHologram.setEnabled(enabled, options);
-    this.stir();
+    if (!this.suspended && !this.gpuYieldedTo2D) {
+      this.stir();
+    }
     return state;
   }
 
