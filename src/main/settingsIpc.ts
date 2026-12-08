@@ -56,7 +56,7 @@ import type {
 } from "../core/sync/syncPairing.ts";
 import { BRAIN_MODELS, MOE_WORKSTATION_MODELS } from "../core/models.ts";
 import { type MemoryStore } from "../core/memory.ts";
-import type { DreamingReport } from "../core/memoryDreamer.ts";
+import type { DreamingReport, MemoryDreamer } from "../core/memoryDreamer.ts";
 import { type MigrationImportReport, type MigrationSourceKind } from "../core/migrationImport.ts";
 import { type SkillIndexEntry } from "../core/skillMdLoader.ts";
 import { CONNECTOR_KINDS, CONNECTOR_SCOPE_PROMPTS, connectorConfigKey, type MemoryConnectorManager } from "../core/memoryConnectors/index.ts";
@@ -126,6 +126,7 @@ import {
 import { registerCloudCascadeIpc, resolveProbeApiKey } from "./settingsHandlers/cloudCascadeIpc.ts";
 import { registerCompanionSoulIpc } from "./settingsHandlers/companionSoulIpc.ts";
 import { registerConnectorsSyncIpc } from "./settingsHandlers/connectorsSyncIpc.ts";
+import { registerDreamingIpc } from "./settingsHandlers/dreamingIpc.ts";
 import { registerMissionRecoveryIpc } from "./settingsHandlers/missionRecoveryIpc.ts";
 import { registerSecurityGrantsIpc } from "./settingsHandlers/securityGrantsIpc.ts";
 import {
@@ -242,6 +243,7 @@ export interface SettingsIpcDeps {
   connectorManager?(): MemoryConnectorManager | null;
   onConnectorsChanged?(): Promise<void>;
   dreamingStatus?(): DreamingStatusView;
+  memoryDreamer?(): MemoryDreamer | null;
   onDreamingChanged?(): void;
   runDreamingNow?(): Promise<DreamingReport>;
   offlineState?(): OfflineState | null;
@@ -2392,6 +2394,18 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       syncRunNow: deps.syncRunNow,
       syncUnpairPeer: deps.syncUnpairPeer,
       revokeDeviceEverywhere: deps.revokeDeviceEverywhere,
+    });
+
+    registerDreamingIpc({
+      assertSettingsWindow,
+      assertDataUnlocked,
+      settingsView,
+      memoryDreamer: deps.memoryDreamer,
+      memoryStore: deps.memoryStore,
+      openLoops: deps.openLoops,
+      recall: deps.recall,
+      onMemoryChanged: deps.onMemoryChanged,
+      attachedClient: deps.attachedClient,
     });
 
     registerTailscaleMeshIpc({

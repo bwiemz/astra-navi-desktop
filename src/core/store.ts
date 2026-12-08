@@ -1198,6 +1198,27 @@ export class HerStore {
     });
   }
 
+  /**
+   * Idempotently ensures the Dreaming 2.0 Journal & Tombstone tables inside `her.db` (`SA-4`).
+   * Both tables store ONLY random IDs / keyed digests + sealed `meta` envelopes (zero plaintext).
+   */
+  ensureDreamingJournalTables(): void {
+    if (this.closed) return;
+    if (this.hasTable("dreaming_journal") && this.hasTable("dreaming_tombstones")) return;
+    this.together(() => {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS dreaming_journal (
+          id TEXT PRIMARY KEY,
+          meta TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS dreaming_tombstones (
+          fingerprint TEXT PRIMARY KEY,
+          meta TEXT NOT NULL DEFAULT ''
+        );
+      `);
+    });
+  }
+
   /** True when a table or virtual table with `name` exists in the current SQLite layout. */
   hasTable(name: string): boolean {
     if (this.closed) return false;

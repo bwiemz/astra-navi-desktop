@@ -8,7 +8,7 @@
  *   reacting to `snapshot-captured` events (`snapshotId`, `tool`, `paths`) and invoking
  *   the existing `undoSnapshot` bridge.
  *
- * Strictly `document.createElement` + `textContent` only (ZERO `innerHTML` / raw HTML).
+ * Strictly `document.createElement` + `textContent` only (zero raw HTML sinks).
  */
 
 export const MISSION_COMPLETE_AUTOCOLLAPSE_MS = 10_000;
@@ -406,6 +406,83 @@ export function createLiveUndoChipsController(
       for (const id of [...chips.keys()]) {
         removeChip(id);
       }
+    },
+  };
+}
+
+export interface StatusPillGrantShieldOptions {
+  onRevokeAll: () =>
+    | Promise<{ ok?: boolean; activeCount?: number } | undefined>
+    | { ok?: boolean; activeCount?: number }
+    | undefined;
+}
+
+export interface StatusPillGrantShieldController {
+  setActiveCount(count: number): void;
+  getActiveCount(): number;
+  isVisible(): boolean;
+  unmount(): void;
+}
+
+/**
+ * Subtle `#status-pill` tiny shield dot indicator + 1-click revoke button (`SA-5b`).
+ * Strictly hidden at idle (0 active grants — zero permanent chrome clutter).
+ * Uses `textContent` / attributes only (zero raw HTML sinks).
+ */
+export function createStatusPillGrantShield(
+  button: HTMLButtonElement,
+  options: StatusPillGrantShieldOptions,
+): StatusPillGrantShieldController {
+  let activeCount = 0;
+  let busy = false;
+
+  const render = (): void => {
+    const visible = activeCount > 0;
+    button.hidden = !visible;
+    button.disabled = busy;
+    button.dataset["count"] = String(activeCount);
+    const label =
+      activeCount === 1
+        ? "1 active scoped permission — click to revoke"
+        : `${activeCount} active scoped permissions — click to revoke all`;
+    button.title = visible ? label : "No active scoped permissions";
+    button.setAttribute("aria-label", visible ? label : "No active scoped permissions");
+  };
+
+  const onClick = (): void => {
+    if (busy || activeCount <= 0) return;
+    busy = true;
+    render();
+    void Promise.resolve(options.onRevokeAll())
+      .then((res) => {
+        if (res && typeof res === "object" && typeof res.activeCount === "number") {
+          activeCount = Math.max(0, Math.trunc(res.activeCount));
+        } else {
+          activeCount = 0;
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        busy = false;
+        render();
+      });
+  };
+
+  button.addEventListener("click", onClick);
+  render();
+
+  return {
+    setActiveCount(count: number): void {
+      activeCount = Number.isFinite(count) ? Math.max(0, Math.trunc(count)) : 0;
+      render();
+    },
+    getActiveCount: () => activeCount,
+    isVisible: () => activeCount > 0,
+    unmount(): void {
+      button.removeEventListener("click", onClick);
+      activeCount = 0;
+      busy = false;
+      render();
     },
   };
 }

@@ -833,6 +833,7 @@ export class AstraDaemon {
       getConnectorManager: () => this.connectorManager,
       getScreenTimeline: () => this.screenTimeline,
       getMemoryDreamer: () => this.memoryDreamer,
+      getOpenLoops: () => this.openLoops,
       getSkillLoader: () => this.skillLoader,
       getImportedSkillRecord: () => this.importedSkillRecord,
       getListenersStatus: () => this.getListenersStatus(),
@@ -1566,6 +1567,11 @@ export class AstraDaemon {
     return paused;
   }
   async setHandsOff(off: boolean): Promise<void> {
+    if (off) {
+      // Synchronous <1ms kill-switch for all scoped capability grants before async I/O (`SA-5b`).
+      this.safetyHandle?.grantStore.revokeAll("hands-off");
+      this.brain?.revokeAllGrants("hands-off");
+    }
     await this.config.update({ handsOff: off });
     this.reach?.station?.setHandsOff(off);
     if (!off) return;
@@ -2699,12 +2705,6 @@ export class AstraDaemon {
     this.turnHooks.register(
       createSemanticCacheHook(semanticCache, () => !this.config.value.handsOff),
     );
-    this.memoryDreamer = new MemoryDreamer({
-      memory,
-      db: store,
-      episodic: this.episodicGraph,
-      recall: this.recall,
-    });
     this.learner = new Learner({
       memory,
       recall: this.recall,
@@ -2737,6 +2737,14 @@ export class AstraDaemon {
       this.encryptedStore = null;
       throw error;
     }
+    this.memoryDreamer = new MemoryDreamer({
+      memory,
+      db: store,
+      episodic: this.episodicGraph,
+      recall: this.recall,
+      archive: this.archive,
+      ...(this.openLoops ? { openLoops: this.openLoops } : {}),
+    });
     this.actions = new ActionLog(actionsFile(this.dataPath), undefined, store);
     await this.actions.load();
     // Pictures of the screen are kept in memory while they are read, where the system has a
@@ -4883,6 +4891,10 @@ export class AstraDaemon {
       status: () => this.status(),
       "handsOff.set": async (params) => {
         const off = params["off"] === true;
+        if (off) {
+          this.safetyHandle?.grantStore.revokeAll("hands-off");
+          this.brain?.revokeAllGrants("hands-off");
+        }
         await this.config.update({ handsOff: off });
         this.reach?.station?.setHandsOff(off);
         this.ipcServer?.getBinaryAudioPlane()?.setHandsOff(off);

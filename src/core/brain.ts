@@ -23,6 +23,7 @@ import type { ConversationArchive } from "./archive.ts";
 import {
   type CapabilityGrant,
   CapabilityGrantStore,
+  type GrantRevokeAllResult,
   type IssueCapabilityGrantInput,
 } from "./capabilityGrants.ts";
 import { CLAIM_CHECK, checkReply } from "./followThrough.ts";
@@ -1020,6 +1021,15 @@ export class Brain {
 
   revokeTaskGrants(taskId?: string): number {
     return this.capabilityGrants?.revokeTask(taskId ?? this.activeTaskId, this.principal) ?? 0;
+  }
+
+  /** Synchronously clears all session allowances and capability grants (`< 1 ms`, `SA-5b`). */
+  revokeAllGrants(reason = "manual"): GrantRevokeAllResult {
+    this.allowedForChat.clear();
+    if (!this.capabilityGrants) {
+      return { revokedCount: 0, activeCount: 0, elapsedMs: 0, reason };
+    }
+    return this.capabilityGrants.revokeAll(reason);
   }
 
   completeTask(taskId?: string): number {
@@ -3993,11 +4003,21 @@ export class Brain {
     // A reply that read out notifications is not kept word for word either.
     const readOut = this.turnReadUnsaved || this.turnReadLocalOnly;
     if (archive && config.value.keepConversations && !message.event && !falseClaim && !readOut) {
+      const anyTaint =
+        this.readOutsideText ||
+        Boolean(this.visualTaint) ||
+        this.audioTaint ||
+        this.contextPulseTaint;
       void archive.add({
         at: new Date().toISOString(),
         said: withoutSecrets(message.text),
         reply: withoutSecrets(this.replyText),
         outside: this.readOutsideText,
+        ...(anyTaint ? { tainted: true } : {}),
+        ...(this.audioTaint ? { audioTaint: true } : {}),
+        ...(this.contextPulseTaint ? { contextPulseTaint: true } : {}),
+        ...(this.visualTaint ? { visualTaint: true } : {}),
+        sourceKind: "owner_chat",
       });
     }
     if (!learner || (message.event && !message.correction)) return;
@@ -4254,6 +4274,11 @@ export class Brain {
         readOutsideText: this.readOutsideText,
         ...(this.visualTaint
           ? { visualTaint: true, visualTaintSource: this.visualTaint.source }
+          : {}),
+        ...(this.audioTaint ? { audioTaint: true } : {}),
+        ...(this.contextPulseTaint ? { contextPulseTaint: true } : {}),
+        ...(this.turnTools.some((rec) => rec.tool.startsWith("mcp:"))
+          ? { mcpTaint: true }
           : {}),
         mcpSchemasOffered: this.offeredNow.some((name) => name.startsWith("mcp:")),
         userAddress: deps.config.value.character.userAddress,

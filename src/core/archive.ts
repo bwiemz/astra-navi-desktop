@@ -14,7 +14,12 @@ import {
   turnFieldContext,
   UnsealedFileRefusedError,
 } from "./encryptedStore.ts";
-import { tokenize } from "./memory.ts";
+import {
+  tokenize,
+  TURN_SOURCE_KINDS,
+  UNTRUSTED_DREAMING_SOURCE_KINDS,
+  type TurnSourceKind,
+} from "./memory.ts";
 import { metaFlag, metaText, openMeta, sealMeta } from "./sealedColumns.ts";
 import { resolveDefaultEncryptedStoreOptions } from "./secrets.ts";
 import { noteBroughtIn, notePlainCopyLeft, plainCopyIsHers } from "./sealedSince.ts";
@@ -27,6 +32,53 @@ export interface ArchivedTurn {
   reply: string;
   /** Her reply was written with text from outside (a web page, a file) in the conversation. */
   outside: boolean;
+  /** Granular taint latch persisted on the archived turn (`SA-4`). */
+  tainted?: boolean;
+  /** Audio/transcription taint (`listen_to_pc` / remote voice stream / lecture audio). */
+  audioTaint?: boolean;
+  /** Semantic context-pulse taint (active window/app/clipboard/browser summary). */
+  contextPulseTaint?: boolean;
+  /** Visual prompt-injection taint (screen/window capture). */
+  visualTaint?: boolean;
+  /** Provenance source classification of this archived turn (`SA-4`). */
+  sourceKind?: TurnSourceKind;
+}
+
+export { TURN_SOURCE_KINDS, type TurnSourceKind };
+
+function parseTurnSourceKind(raw: unknown): TurnSourceKind | undefined {
+  if (typeof raw === "string" && (TURN_SOURCE_KINDS as readonly string[]).includes(raw)) {
+    return raw as TurnSourceKind;
+  }
+  return undefined;
+}
+
+function turnProvenanceFields(turn: Partial<ArchivedTurn>): Partial<ArchivedTurn> {
+  return {
+    ...(turn.tainted === true ? { tainted: true } : {}),
+    ...(turn.audioTaint === true ? { audioTaint: true } : {}),
+    ...(turn.contextPulseTaint === true ? { contextPulseTaint: true } : {}),
+    ...(turn.visualTaint === true ? { visualTaint: true } : {}),
+    ...(turn.sourceKind !== undefined ? { sourceKind: turn.sourceKind } : {}),
+  };
+}
+
+/** True ONLY when an archived turn carries zero taint flags and is not from a banned sourceKind. */
+export function isArchivedTurnCleanForDreaming(turn: ArchivedTurn): boolean {
+  if (
+    turn.outside === true ||
+    turn.tainted === true ||
+    turn.audioTaint === true ||
+    turn.contextPulseTaint === true ||
+    turn.visualTaint === true
+  ) {
+    return false;
+  }
+  if (turn.sourceKind !== undefined) {
+    if (UNTRUSTED_DREAMING_SOURCE_KINDS.has(turn.sourceKind)) return false;
+    if (turn.sourceKind !== "owner_chat") return false;
+  }
+  return true;
 }
 
 interface Stored extends ArchivedTurn {
@@ -292,11 +344,17 @@ export class ConversationArchive {
         const entry = JSON.parse(line) as Record<string, unknown>;
         if (typeof entry["at"] !== "string" || typeof entry["said"] !== "string") continue;
         const packed = typeof entry["v"] === "string" ? Buffer.from(entry["v"], "base64") : null;
+        const sourceKind = parseTurnSourceKind(entry["sourceKind"]);
         turns.push({
           at: entry["at"],
           said: entry["said"],
           reply: typeof entry["reply"] === "string" ? entry["reply"] : "",
           outside: entry["outside"] === true,
+          ...(entry["tainted"] === true ? { tainted: true } : {}),
+          ...(entry["audioTaint"] === true ? { audioTaint: true } : {}),
+          ...(entry["contextPulseTaint"] === true ? { contextPulseTaint: true } : {}),
+          ...(entry["visualTaint"] === true ? { visualTaint: true } : {}),
+          ...(sourceKind !== undefined ? { sourceKind } : {}),
           vector:
             packed && packed.length % 4 === 0 && packed.length > 0
               ? new Float32Array(
@@ -324,7 +382,15 @@ export class ConversationArchive {
       enc ? enc.sealField(turn.said, turnFieldContext(id, "said")) : turn.said,
       enc ? enc.sealField(turn.reply, turnFieldContext(id, "reply")) : turn.reply,
       vector,
-      sealMeta(enc, "turns", [id], { at: turn.at, outside: turn.outside ? 1 : 0 }),
+      sealMeta(enc, "turns", [id], {
+        at: turn.at,
+        outside: turn.outside ? 1 : 0,
+        ...(turn.tainted === true ? { tainted: 1 } : {}),
+        ...(turn.audioTaint === true ? { audioTaint: 1 } : {}),
+        ...(turn.contextPulseTaint === true ? { contextPulseTaint: 1 } : {}),
+        ...(turn.visualTaint === true ? { visualTaint: 1 } : {}),
+        ...(turn.sourceKind !== undefined ? { sourceKind: turn.sourceKind } : {}),
+      }),
     );
     const ftsWords = enc
       ? tokenize(`${turn.said} ${turn.reply}`)
@@ -529,10 +595,21 @@ export class ConversationArchive {
     return keys;
   }
 
-  /** When a stored turn was said, and whether text from outside was in the conversation. */
-  private turnMeta(row: { id: number; meta: string }): { at: string; outside: boolean } {
+  /** When a stored turn was said, and its granular taint / provenance metadata. */
+  private turnMeta(
+    row: { id: number; meta: string },
+  ): Omit<ArchivedTurn, "said" | "reply"> {
     const meta = openMeta(this.encryptedStore ?? null, "turns", [row.id], row.meta);
-    return { at: metaText(meta, "at") ?? "", outside: metaFlag(meta, "outside") };
+    const sourceKind = parseTurnSourceKind(metaText(meta, "sourceKind"));
+    return {
+      at: metaText(meta, "at") ?? "",
+      outside: metaFlag(meta, "outside"),
+      ...(metaFlag(meta, "tainted") ? { tainted: true } : {}),
+      ...(metaFlag(meta, "audioTaint") ? { audioTaint: true } : {}),
+      ...(metaFlag(meta, "contextPulseTaint") ? { contextPulseTaint: true } : {}),
+      ...(metaFlag(meta, "visualTaint") ? { visualTaint: true } : {}),
+      ...(sourceKind !== undefined ? { sourceKind } : {}),
+    };
   }
 
   /** Keeps one finished exchange. */
@@ -548,11 +625,19 @@ export class ConversationArchive {
 
   private async addNow(turn: ArchivedTurn): Promise<void> {
     this.assertWritable();
+    const sourceKind = parseTurnSourceKind(turn.sourceKind);
     const kept: Stored = {
       at: turn.at,
       said: clipText(turn.said, MAX_SAID_CHARS),
       reply: clipText(turn.reply, MAX_REPLY_CHARS),
       outside: turn.outside,
+      ...turnProvenanceFields({
+        tainted: turn.tainted,
+        audioTaint: turn.audioTaint,
+        contextPulseTaint: turn.contextPulseTaint,
+        visualTaint: turn.visualTaint,
+        sourceKind,
+      }),
       vector: null,
     };
     if (kept.said.length === 0) return;
@@ -627,7 +712,13 @@ export class ConversationArchive {
     }
     return this.turns
       .slice(-Math.floor(count))
-      .map(({ at, said, reply, outside }) => ({ at, said, reply, outside }));
+      .map((t) => ({
+        at: t.at,
+        said: t.said,
+        reply: t.reply,
+        outside: t.outside,
+        ...turnProvenanceFields(t),
+      }));
   }
 
   /** The past exchanges that best match what is being asked about, best first. */
@@ -697,7 +788,13 @@ export class ConversationArchive {
       const score = scoreTurn(turn, turn.vector, vector, words, false);
       if (score >= MIN_SCORE) {
         scored.push({
-          turn: { at: turn.at, said: turn.said, reply: turn.reply, outside: turn.outside },
+          turn: {
+            at: turn.at,
+            said: turn.said,
+            reply: turn.reply,
+            outside: turn.outside,
+            ...turnProvenanceFields(turn),
+          },
           score,
         });
       }
@@ -735,6 +832,7 @@ export class ConversationArchive {
       said: removed.said,
       reply: removed.reply,
       outside: removed.outside,
+      ...turnProvenanceFields(removed),
     };
   }
 
@@ -784,6 +882,7 @@ export class ConversationArchive {
       said: turn.said,
       reply: turn.reply,
       ...(turn.outside ? { outside: true } : {}),
+      ...turnProvenanceFields(turn),
       ...(turn.vector
         ? {
             v: Buffer.from(

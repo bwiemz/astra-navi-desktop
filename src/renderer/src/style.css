@@ -1577,6 +1577,36 @@ body[data-click-through="true"] .controls-island:focus-within {
   background: var(--lemon);
 }
 
+.status-grant-revoke {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  padding: 0;
+  border: 1.5px solid var(--ink);
+  border-radius: 999px;
+  background: #fff3c4;
+  cursor: pointer;
+}
+
+.status-grant-revoke[hidden] {
+  display: none;
+}
+
+.status-grant-revoke:hover {
+  background: #ffb0c2;
+}
+
+.status-grant-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 2px 2px 4px 4px;
+  background: #d97706;
+  border: 1px solid var(--ink);
+}
+
 /* Active-only collapsible Mission Progress HUD pill (ZERO permanent chrome when idle). */
 .mission-hud-pill {
   position: absolute;

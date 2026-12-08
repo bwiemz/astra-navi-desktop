@@ -85,6 +85,9 @@ export interface DesktopIpcDeps {
     restoredCount?: number;
     message?: string;
   }>;
+  revokeAllGrants?():
+    | Promise<{ ok: boolean; revokedCount: number; activeCount: number; elapsedMs: number }>
+    | { ok: boolean; revokedCount: number; activeCount: number; elapsedMs: number };
   missionAction?(action: "pause" | "resume" | "cancel", missionId: string): Promise<void>;
   openSettings(): void;
   importModel(): Promise<void>;
@@ -736,6 +739,21 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
         return;
       }
       await deps.missionAction?.(action, missionId);
+    },
+  );
+
+  ipcMain.handle(
+    "stage:revoke-all-grants",
+    async (
+      event,
+    ): Promise<{ ok: boolean; revokedCount: number; activeCount: number; elapsedMs: number }> => {
+      if (!fromMainWindow(event)) {
+        return { ok: false, revokedCount: 0, activeCount: 0, elapsedMs: 0 };
+      }
+      if (!deps.revokeAllGrants) {
+        return { ok: true, revokedCount: 0, activeCount: 0, elapsedMs: 0 };
+      }
+      return deps.revokeAllGrants();
     },
   );
 }

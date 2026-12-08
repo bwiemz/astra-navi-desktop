@@ -1,21 +1,37 @@
+import type { ArchivedTurn, ConversationArchive } from "./archive.ts";
+import {
+  buildMemoryTextFingerprint,
+  buildTripleFingerprint,
+  DreamingJournal,
+  type DreamingJournalEntry,
+} from "./dreamingJournal.ts";
 import { insertEpisodeRow } from "./episodeRows.ts";
 import type { EpisodicGraph } from "./episodic.ts";
+import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import { cosineSimilarity } from "./hygiene.ts";
 import {
+  ACTR_RESTORED_SENTINEL,
+  computeActrActivation,
   detectMemoryPoisoning,
   inferProvenanceClass,
   isActiveMemory,
   isTrustedProvenance,
   isUntrustedOrLocalOnlyMemory,
+  normalizeEntity,
+  normalizeField,
   searchableText,
   REVIEW_QUESTIONS,
+  UNTRUSTED_DREAMING_SOURCE_KINDS,
   type Memory,
   type MemoryStore,
   type ProvenanceClass,
   type ReviewCode,
+  type TurnSourceKind,
 } from "./memory.ts";
+import type { OpenLoopTracker } from "./openLoops.ts";
 import { mayDisagree } from "./polarity.ts";
 import type { Recall } from "./recall.ts";
+import { withoutSecrets } from "./secrets.ts";
 import { unpackVector, type HerStore } from "./store.ts";
 
 /**
@@ -40,6 +56,91 @@ export const DEFAULT_DREAM_DEDUPE_COSINE = 0.92;
 export const MAX_DREAM_GPU_TEMP_C = 72;
 export const DEFAULT_DREAM_MAX_GPU_BUSY_PERCENT = 60;
 export const DEFAULT_DREAM_MIN_FREE_VRAM_RATIO = 0.25;
+/** Default ACT-R base-level activation threshold below which stale `agent_inferred` noise is archived (`SA-4`). */
+export const DEFAULT_ACTR_DECAY_THRESHOLD = -1.5;
+/** Minimum age in days before an unpinned `agent_inferred` memory becomes eligible for ACT-R decay archival. */
+export const DEFAULT_ACTR_MIN_AGE_DAYS = 14;
+
+/** Any archived turn, episode, or memory candidate checked by Dreaming 2.0's MINJA promotion ban. */
+export interface DreamingEligibilityRecord {
+  tainted?: boolean;
+  audioTaint?: boolean;
+  contextPulseTaint?: boolean;
+  visualTaint?: boolean;
+  outside?: boolean;
+  sourceKind?: TurnSourceKind | string;
+  provenanceClass?: ProvenanceClass | string;
+  passiveOsEvent?: boolean;
+  trust?: "trusted" | "untrusted";
+  quarantined?: boolean;
+  connectorKind?: string;
+}
+
+/**
+ * HARD BAN (`SA-4` MINJA poisoning defense):
+ * Returns `false` for ANY row where `tainted || audioTaint || contextPulseTaint || visualTaint || outside`
+ * is true, OR `sourceKind` is `"passive_os_event" | "imported" | "peer_synced" | "vault_rag"`,
+ * OR `provenanceClass` is `"outside_tainted" | "passive_os_event" | "imported" | "peer_synced"`,
+ * OR `passiveOsEvent` / `quarantined` / `untrusted` / `connectorKind` is present.
+ */
+export function isCleanForDreamingPromotion(record: DreamingEligibilityRecord): boolean {
+  if (
+    record.tainted === true ||
+    record.audioTaint === true ||
+    record.contextPulseTaint === true ||
+    record.visualTaint === true ||
+    record.outside === true ||
+    record.passiveOsEvent === true ||
+    record.quarantined === true ||
+    record.trust === "untrusted" ||
+    record.connectorKind !== undefined
+  ) {
+    return false;
+  }
+  if (record.sourceKind !== undefined) {
+    if (UNTRUSTED_DREAMING_SOURCE_KINDS.has(record.sourceKind as TurnSourceKind)) {
+      return false;
+    }
+    if (
+      record.sourceKind === "passive_os_event" ||
+      record.sourceKind === "imported" ||
+      record.sourceKind === "peer_synced" ||
+      record.sourceKind === "vault_rag"
+    ) {
+      return false;
+    }
+  }
+  if (
+    record.provenanceClass === "outside_tainted" ||
+    record.provenanceClass === "passive_os_event" ||
+    record.provenanceClass === "imported" ||
+    record.provenanceClass === "peer_synced"
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export interface ExtractedOwnerTriple {
+  subject: string;
+  field: string;
+  value: string;
+  text: string;
+  kind: "fact" | "preference" | "profile";
+  confidence: number;
+  sourceTurnAt: string;
+  fingerprint: string;
+}
+
+export interface DreamPromotedTriple {
+  journalId: string;
+  memoryId: string;
+  episodeId: number | null;
+  subject: string;
+  field: string;
+  confidence: number;
+  sourceTurnAt: string;
+}
 
 export interface DreamingWindowState {
   enabled?: boolean;
@@ -106,9 +207,21 @@ export interface DreamingRunDeps {
   db?: HerStore;
   episodic?: EpisodicGraph;
   recall?: Recall;
+  /** Optional conversation archive for clean-only Dreaming 2.0 triple backfill & loop closure (`SA-4`). */
+  archive?: ConversationArchive;
+  /** Optional explicit turn slice (overrides `archive.latest()` when provided, useful in tests). */
+  turns?: readonly ArchivedTurn[];
+  /** Optional OpenLoopTracker for clean-turn open-loop auto-closure (`SA-4`). */
+  openLoops?: OpenLoopTracker;
+  /** Optional persistent DreamingJournal store (defaults to `HerStore`-backed journal when `db` is open). */
+  journal?: DreamingJournal;
   /** Optional precomputed vectors keyed by memory ID (falls back to SQLite `memory_vectors`). */
   vectors?: ReadonlyMap<string, Float32Array>;
   dedupeThreshold?: number;
+  /** Optional ACT-R activation archival threshold (default `-1.5`). */
+  actrDecayThreshold?: number;
+  /** Optional minimum age in days for ACT-R decay archival (default `14`). */
+  actrMinAgeDays?: number;
   now?: () => Date;
 }
 
@@ -139,6 +252,16 @@ export interface DreamingReport {
   reviewQueued: DreamReviewItem[];
   edgesConsolidated: number;
   vacuumed: boolean;
+  /** Dreaming 2.0 (`SA-4`): clean structured triples backfilled from untainted owner turns (metadata only, no raw secret values). */
+  promotedTriples?: DreamPromotedTriple[];
+  /** Dreaming 2.0 (`SA-4`): stale low-activation `agent_inferred` memory IDs archived via ACT-R decay (restorable via journal). */
+  archivedByDecayIds?: string[];
+  /** Dreaming 2.0 (`SA-4`): open loop IDs auto-closed from clean resolving owner turns. */
+  closedLoopIds?: string[];
+  /** Dreaming 2.0 (`SA-4`): count of tainted or banned-sourceKind turns skipped by the MINJA hard ban. */
+  skippedTaintedTurns?: number;
+  /** Dreaming 2.0 (`SA-4`): journal entry IDs written during this pass. */
+  journalEntryIds?: string[];
 }
 
 function normalizeKey(text: string): string {
@@ -261,9 +384,232 @@ function provenanceRank(cls: ProvenanceClass): number {
       return 1;
     case "peer_synced":
       return 1;
+    case "passive_os_event":
+      return 0;
     case "outside_tainted":
       return 0;
   }
+}
+
+const QUESTION_OR_HYPOTHETICAL_RE =
+  /^(?:what|why|how|where|when|who|which|can|could|would|should|do|does|did|is|are|will|if|suppose|pretend|imagine|hypothetically)\b/i;
+
+const OWNED_PROFILE_FIELDS: ReadonlySet<string> = new Set([
+  "editor",
+  "ide",
+  "os",
+  "operating_system",
+  "city",
+  "hometown",
+  "timezone",
+  "language",
+  "name",
+  "nickname",
+  "role",
+  "job",
+  "doctor",
+  "pet",
+  "dog",
+  "cat",
+  "coffee",
+  "tea",
+  "drink",
+  "food",
+  "color",
+  "colour",
+  "keyboard",
+  "shell",
+  "terminal",
+  "browser",
+  "project",
+  "gpu",
+  "cpu",
+  "monitor",
+  "headphones",
+  "mic",
+  "camera",
+  "music",
+  "hobby",
+  "team",
+  "company",
+  "employer",
+  "school",
+  "university",
+  "major",
+  "allergy",
+  "diet",
+  "pronouns",
+  "schedule",
+]);
+
+function cleanTripleValue(raw: string): string {
+  return raw
+    .replace(/\s+(?:and|but)\s+(?:my|i(?:'m|'ve|'ll)?)\b.*$/i, "")
+    .replace(/[<>[\]`]/g, "")
+    .replace(/\s+/g, " ")
+    .replace(/[.!?;:,]+$/, "")
+    .trim();
+}
+
+/**
+ * Deterministically extracts structured `(subject, field, value)` triples strictly from
+ * CLEAN owner chat turns (`SA-4`). Rejects ALL tainted turns, banned `sourceKind`s,
+ * questions/hypotheticals, poisoned payloads, secrets, and excluded topics.
+ */
+export function extractOwnerTriplesFromTurn(
+  turn: ArchivedTurn,
+  exclusionPolicy?: ExclusionPolicy | null,
+): ExtractedOwnerTriple[] {
+  if (!isCleanForDreamingPromotion(turn)) return [];
+  if (turn.sourceKind !== undefined && turn.sourceKind !== "owner_chat") return [];
+  const rawSaid = turn.said.trim();
+  if (!rawSaid || rawSaid.length > 700) return [];
+  if (detectMemoryPoisoning(rawSaid, [turn.reply]).poisoned) return [];
+
+  const sentences = rawSaid
+    .split(/(?<=[.!?])\s+|\n+|\s+and\s+(?=my\b|i(?:'m|'ve|'ll|\s+(?:live|am|work|use|prefer|moved))\b)/i)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 6 && !s.endsWith("?") && !QUESTION_OR_HYPOTHETICAL_RE.test(s));
+
+  const out: ExtractedOwnerTriple[] = [];
+  const seen = new Set<string>();
+
+  const pushCandidate = (
+    rawField: string,
+    rawVal: string,
+    kind: "fact" | "preference" | "profile",
+    confidence: number,
+    textBuilder: (val: string) => string,
+  ): void => {
+    const field = normalizeField(rawField);
+    const value = cleanTripleValue(rawVal);
+    if (!field || value.length < 2 || value.length > 80) return;
+    if (field === "owner_rules" || field === "owner_rule") return;
+    if (withoutSecrets(value) !== value) return;
+    const text = textBuilder(value);
+    if (detectMemoryPoisoning(text, [field, value]).poisoned) return;
+    if (
+      exclusionPolicy?.isMemoryExcluded({
+        subject: "owner",
+        field,
+        value,
+        text,
+        tags: ["dreaming-triple", field],
+      })
+    ) {
+      return;
+    }
+    const fingerprint = buildTripleFingerprint("owner", field, value);
+    if (seen.has(fingerprint)) return;
+    seen.add(fingerprint);
+    out.push({
+      subject: "owner",
+      field,
+      value,
+      text,
+      kind,
+      confidence,
+      sourceTurnAt: turn.at,
+      fingerprint,
+    });
+  };
+
+  for (const sentence of sentences) {
+    const favMatch =
+      /\bmy\s+(?:favorite|favourite|preferred)\s+([a-z][a-z0-9 _-]{1,24}?)\s+is\s+([^.!?;,\n]{2,80})/i.exec(
+        sentence,
+      );
+    if (favMatch?.[1] && favMatch[2]) {
+      const slot = normalizeField(favMatch[1]);
+      if (slot) {
+        pushCandidate(
+          `favorite_${slot}`,
+          favMatch[2],
+          "preference",
+          0.9,
+          (v) => `Owner's favorite ${slot.replaceAll("_", " ")} is ${v}.`,
+        );
+      }
+      continue;
+    }
+
+    const myFieldMatch =
+      /\bmy\s+(?:primary\s+|main\s+|current\s+)?([a-z][a-z ]{1,24}?)\s+is\s+([^.!?;,\n]{2,80})/i.exec(
+        sentence,
+      );
+    if (myFieldMatch?.[1] && myFieldMatch[2]) {
+      const slot = normalizeField(myFieldMatch[1]);
+      if (OWNED_PROFILE_FIELDS.has(slot)) {
+        const kind =
+          slot === "editor" || slot === "ide" || slot === "tea" || slot === "coffee" || slot === "drink" || slot === "food" || slot === "color" || slot === "colour" || slot === "music"
+            ? "preference"
+            : "profile";
+        pushCandidate(
+          slot,
+          myFieldMatch[2],
+          kind,
+          0.9,
+          (v) => `Owner's ${slot.replaceAll("_", " ")} is ${v}.`,
+        );
+      }
+      continue;
+    }
+
+    const liveMatch = /\bi\s+(?:live\s+in|am\s+based\s+in|moved\s+to)\s+([A-Za-z][A-Za-z0-9 .'-]{1,60})/i.exec(
+      sentence,
+    );
+    if (liveMatch?.[1]) {
+      pushCandidate("city", liveMatch[1], "profile", 0.9, (v) => `Owner lives in ${v}.`);
+      continue;
+    }
+
+    const employerMatch = /\bi\s+work\s+at\s+([A-Za-z0-9][A-Za-z0-9 .&'-]{1,60})/i.exec(sentence);
+    if (employerMatch?.[1]) {
+      pushCandidate("employer", employerMatch[1], "profile", 0.88, (v) => `Owner works at ${v}.`);
+      continue;
+    }
+
+    const roleMatch = /\bi\s+work\s+as\s+(?:an?\s+)?([A-Za-z][A-Za-z0-9 .&/-]{1,60})/i.exec(sentence);
+    if (roleMatch?.[1]) {
+      pushCandidate("role", roleMatch[1], "profile", 0.88, (v) => `Owner works as ${v}.`);
+      continue;
+    }
+
+    const allergyMatch = /\bi(?:'m|\s+am)\s+allergic\s+to\s+([^.!?;,\n]{2,60})/i.exec(sentence);
+    if (allergyMatch?.[1]) {
+      pushCandidate("allergy", allergyMatch[1], "profile", 0.92, (v) => `Owner is allergic to ${v}.`);
+      continue;
+    }
+
+    const useAsMatch =
+      /\bi\s+use\s+([A-Za-z0-9][A-Za-z0-9 .+#_-]{1,40})\s+as\s+my\s+(?:primary\s+|main\s+)?(editor|ide|browser|shell|terminal|os|operating system)\b/i.exec(
+        sentence,
+      );
+    if (useAsMatch?.[1] && useAsMatch[2]) {
+      const slot = normalizeField(useAsMatch[2]);
+      pushCandidate(
+        slot,
+        useAsMatch[1],
+        "preference",
+        0.86,
+        (v) => `Owner uses ${v} as primary ${slot.replaceAll("_", " ")}.`,
+      );
+      continue;
+    }
+
+    const callMeMatch = /\bcall\s+me\s+([A-Za-z][A-Za-z0-9 .'-]{1,40})/i.exec(sentence);
+    if (callMeMatch?.[1]) {
+      pushCandidate("nickname", callMeMatch[1], "profile", 0.9, (v) => `Owner prefers to be called ${v}.`);
+      continue;
+    }
+
+    const preferMatch = /\bi\s+prefer\s+([^.!?;,\n]{3,80})/i.exec(sentence);
+    if (preferMatch?.[1]) {
+      pushCandidate("preference", preferMatch[1], "preference", 0.82, (v) => `Owner prefers ${v}.`);
+    }
+  }
+
+  return out;
 }
 
 async function resolveVectors(
@@ -324,13 +670,23 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
       reviewQueued: [],
       edgesConsolidated: 0,
       vacuumed: false,
+      promotedTriples: [],
+      archivedByDecayIds: [],
+      closedLoopIds: [],
+      skippedTaintedTurns: 0,
+      journalEntryIds: [],
     };
   }
 
   const nowDate = deps.now?.() ?? new Date();
   const nowIso = nowDate.toISOString();
+  const nowMs = nowDate.getTime();
   const threshold = deps.dedupeThreshold ?? DEFAULT_DREAM_DEDUPE_COSINE;
+  const actrDecayThreshold = deps.actrDecayThreshold ?? DEFAULT_ACTR_DECAY_THRESHOLD;
+  const actrMinAgeDays = Math.max(0, deps.actrMinAgeDays ?? DEFAULT_ACTR_MIN_AGE_DAYS);
   const { memory } = deps;
+  const journal =
+    deps.journal ?? (deps.db && deps.db.isOpen ? new DreamingJournal(deps.db, { now: () => nowDate }) : null);
 
   // Record a consolidation episode for full bi-temporal audit lineage.
   let episodeId: number | null = null;
@@ -372,6 +728,12 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
   const invalidatedIds: string[] = [];
   const conflictsForOwner: DreamConflict[] = [];
   const reviewQueued: DreamReviewItem[] = [];
+  const promotedTriples: DreamPromotedTriple[] = [];
+  const promotedMemoryIds = new Set<string>();
+  const archivedByDecayIds: string[] = [];
+  const closedLoopIds: string[] = [];
+  const journalEntryIds: string[] = [];
+  let skippedTaintedTurns = 0;
   const exclusion = memory.getExclusionPolicy();
   const queueReview = (ids: readonly string[], code: ReviewCode): void => {
     // An excluded note never takes part in a review, not even as the other half of one.
@@ -408,7 +770,7 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
       }
       continue;
     }
-    if (isUntrustedOrLocalOnlyMemory(item)) {
+    if (isUntrustedOrLocalOnlyMemory(item) || !isCleanForDreamingPromotion(item)) {
       skippedOutsideTaintedIds.push(item.id);
       continue;
     }
@@ -423,6 +785,103 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
         );
         deps.recall?.drop([item.id]);
         quarantinedIds.push(item.id);
+      }
+    }
+  }
+
+  // Phase 1b (Dreaming 2.0 `SA-4`): Clean-only structured `(subject, field, value)` triple backfill.
+  // HARD BAN: never promote ANY turn with taint flags (`tainted`, `audioTaint`, `contextPulseTaint`,
+  // `visualTaint`, `outside`) or untrusted `sourceKind` (`passive_os_event`, `imported`,
+  // `peer_synced`, `vault_rag`), and never re-promote any tombstoned triple!
+  const candidateTurns: readonly ArchivedTurn[] =
+    deps.turns ?? (deps.archive ? deps.archive.latest(200) : []);
+  const cleanOwnerTurns: ArchivedTurn[] = [];
+  for (const turn of candidateTurns) {
+    if (!isCleanForDreamingPromotion(turn) || (turn.sourceKind !== undefined && turn.sourceKind !== "owner_chat")) {
+      skippedTaintedTurns += 1;
+      continue;
+    }
+    cleanOwnerTurns.push(turn);
+  }
+
+  for (const turn of cleanOwnerTurns) {
+    const triples = extractOwnerTriplesFromTurn(turn, exclusion);
+    for (const triple of triples) {
+      if (
+        journal?.isTombstoned(triple.fingerprint) ||
+        journal?.isTombstoned(buildMemoryTextFingerprint(triple.text))
+      ) {
+        continue;
+      }
+      const existingActive = memory.all().filter((m) => isActiveMemory(m));
+      const sameTripleExists = existingActive.some(
+        (m) =>
+          normalizeEntity(m.subject ?? "") === triple.subject &&
+          normalizeField(m.field ?? "") === triple.field &&
+          normalizeKey(m.value ?? "") === normalizeKey(triple.value),
+      );
+      if (sameTripleExists) continue;
+      const sameTextExists = existingActive.some(
+        (m) => normalizeKey(m.text) === normalizeKey(triple.text),
+      );
+      if (sameTextExists) continue;
+      const conflictingOwnerDirect = existingActive.some(
+        (m) =>
+          inferProvenanceClass(m) === "owner_direct" &&
+          normalizeEntity(m.subject ?? "") === triple.subject &&
+          normalizeField(m.field ?? "") === triple.field &&
+          m.value !== undefined &&
+          normalizeKey(m.value) !== normalizeKey(triple.value),
+      );
+      if (conflictingOwnerDirect) continue;
+
+      try {
+        const saved = await memory.save({
+          kind: triple.kind,
+          text: triple.text,
+          subject: triple.subject,
+          field: triple.field,
+          value: triple.value,
+          source: "learned",
+          provenanceClass: "agent_inferred",
+          tags: ["learned", "dreaming-triple"],
+          reason: `Backfilled by Dreaming 2.0 from clean owner turn (${triple.sourceTurnAt.slice(0, 10)}, confidence ${Math.round(triple.confidence * 100)}%)`,
+          validFrom: triple.sourceTurnAt || nowIso,
+          ingestedAt: nowIso,
+          autonomous: true,
+          enforcePoisonCheck: true,
+        });
+        promotedMemoryIds.add(saved.memory.id);
+        let jEntry: DreamingJournalEntry | null = null;
+        if (journal) {
+          jEntry = journal.record({
+            at: nowIso,
+            kind: "triple_backfill",
+            summary: `Backfilled (${triple.subject}, ${triple.field}, ${triple.value})`,
+            memoryId: saved.memory.id,
+            episodeId,
+            sourceTurnAt: triple.sourceTurnAt,
+            subject: triple.subject,
+            field: triple.field,
+            value: triple.value,
+            confidence: triple.confidence,
+            fingerprint: triple.fingerprint,
+            forgettable: true,
+            restorable: false,
+          });
+          journalEntryIds.push(jEntry.id);
+        }
+        promotedTriples.push({
+          journalId: jEntry?.id ?? `ep-${episodeId ?? 0}-${saved.memory.id}`,
+          memoryId: saved.memory.id,
+          episodeId,
+          subject: triple.subject,
+          field: triple.field,
+          confidence: triple.confidence,
+          sourceTurnAt: triple.sourceTurnAt,
+        });
+      } catch {
+        // Policy / exclusion / poison contract rejected promotion: fail closed silently.
       }
     }
   }
@@ -546,6 +1005,19 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
         dupIds.push(dup.id);
         invalidatedIds.push(dup.id);
         deps.recall?.drop([dup.id]);
+        if (journal) {
+          const jEntry = journal.record({
+            at: nowIso,
+            kind: "merge",
+            summary: `Merged duplicate memory [${dup.id}] into [${canonical.id}]`,
+            memoryId: dup.id,
+            causeMemoryId: canonical.id,
+            episodeId,
+            forgettable: false,
+            restorable: true,
+          });
+          journalEntryIds.push(jEntry.id);
+        }
       }
     }
     if (dupIds.length > 0) {
@@ -584,6 +1056,19 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
         supersededIds.push(item.id);
         invalidatedIds.push(item.id);
         deps.recall?.drop([item.id]);
+        if (journal) {
+          const jEntry = journal.record({
+            at: nowIso,
+            kind: "supersede",
+            summary: `Superseded redundant memory [${item.id}] with [${latest.id}]`,
+            memoryId: item.id,
+            causeMemoryId: latest.id,
+            episodeId,
+            forgettable: false,
+            restorable: true,
+          });
+          journalEntryIds.push(jEntry.id);
+        }
       }
     }
     if (disagreeing.length > 0) {
@@ -645,6 +1130,19 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
             supersededIds.push(stale.id);
             invalidatedIds.push(stale.id);
             deps.recall?.drop([stale.id]);
+            if (journal) {
+              const jEntry = journal.record({
+                at: nowIso,
+                kind: "supersede",
+                summary: `Replaced inferred memory [${stale.id}] with owner note [${topOwner.id}]`,
+                memoryId: stale.id,
+                causeMemoryId: topOwner.id,
+                episodeId,
+                forgettable: false,
+                restorable: true,
+              });
+              journalEntryIds.push(jEntry.id);
+            }
           }
         }
       }
@@ -652,6 +1150,85 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
       await settleSameTier(ownerItems);
     } else if (newestProv === "owner_direct" || newestProv === "agent_inferred") {
       await settleSameTier(sortedByTime);
+    }
+  }
+
+  // Mark every contradiction on the notes themselves so the owner sees it wherever they look
+  // at memory. Nothing about the notes changes besides that mark.
+  for (const item of reviewQueued) {
+    await memory.flagForReview(item.ids, item.code, { at: nowIso });
+  }
+
+  // Phase 3b (Dreaming 2.0 `SA-4`): ACT-R decay archival for stale, low-activation `agent_inferred`
+  // noise while unconditionally preserving `owner_direct`, pinned, high-activation, review-flagged,
+  // and owner-restored memories. NEVER deletes without a restorable set-aside & journal record!
+  const activeForDecay = memory.all().filter((m) => isActiveMemory(m));
+  for (const item of activeForDecay) {
+    if (promotedMemoryIds.has(item.id)) continue;
+    if (item.pinned === true) continue;
+    if (item.reviewNeeded !== undefined) continue;
+    if (item.reviewDismissed?.includes(ACTR_RESTORED_SENTINEL)) continue;
+    const prov = inferProvenanceClass(item);
+    // Strictly preserve ALL owner_direct (and user-edited / explicit) memories!
+    if (prov !== "agent_inferred") continue;
+    if (item.source === "explicit" || item.source === "user-edited") continue;
+    if (exclusion?.isMemoryExcluded(item) === true) continue;
+
+    const refMs = Date.parse(item.updatedAt || item.createdAt);
+    if (!Number.isFinite(refMs)) continue;
+    const ageDays = Math.max(0, (nowMs - refMs) / 86_400_000);
+    if (ageDays < actrMinAgeDays) continue;
+
+    const activation = computeActrActivation(item, nowMs);
+    if (activation >= actrDecayThreshold) continue;
+
+    const archived = await memory.invalidateFact(item.id, {
+      episodeId,
+      at: nowIso,
+      setAside: {
+        by: "dreaming",
+        how: "actr_decay",
+        causeId: "actr_decay",
+      },
+    });
+    if (archived) {
+      archivedByDecayIds.push(item.id);
+      invalidatedIds.push(item.id);
+      deps.recall?.drop([item.id]);
+      if (journal) {
+        const jEntry = journal.record({
+          at: nowIso,
+          kind: "archive_decay",
+          summary: `Archived stale inferred memory [${item.id}] via ACT-R decay (activation ${activation.toFixed(2)})`,
+          memoryId: item.id,
+          episodeId,
+          activation,
+          forgettable: false,
+          restorable: true,
+        });
+        journalEntryIds.push(jEntry.id);
+      }
+    }
+  }
+
+  // Phase 3c (Dreaming 2.0 `SA-4`): Open-Loop auto-closure from strictly clean resolving owner turns.
+  if (deps.openLoops && cleanOwnerTurns.length > 0) {
+    const resolvedLoops = await deps.openLoops.autoCloseFromCleanTurns(cleanOwnerTurns, nowDate);
+    for (const resolved of resolvedLoops) {
+      closedLoopIds.push(resolved.loop.id);
+      if (journal) {
+        const jEntry = journal.record({
+          at: nowIso,
+          kind: "loop_closed",
+          summary: `Auto-closed resolved open loop [${resolved.loop.id}]`,
+          loopId: resolved.loop.id,
+          episodeId,
+          sourceTurnAt: resolved.sourceTurnAt,
+          forgettable: false,
+          restorable: true,
+        });
+        journalEntryIds.push(jEntry.id);
+      }
     }
   }
 
@@ -685,12 +1262,6 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
     edgesConsolidated += 1;
   }
 
-  // Mark every contradiction on the notes themselves so the owner sees it wherever they look
-  // at memory. Nothing about the notes changes besides that mark.
-  for (const item of reviewQueued) {
-    await memory.flagForReview(item.ids, item.code, { at: nowIso });
-  }
-
   // Synchronize any updated canonical metadata (hits/tags/invalidations) cleanly into SQLite v5.
   memory.syncToStore();
 
@@ -698,7 +1269,10 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
   if (
     deps.db &&
     deps.db.isOpen &&
-    (invalidatedIds.length > 0 || quarantinedIds.length > 0 || edgesConsolidated > 0)
+    (invalidatedIds.length > 0 ||
+      quarantinedIds.length > 0 ||
+      edgesConsolidated > 0 ||
+      promotedTriples.length > 0)
   ) {
     deps.db.vacuum();
     vacuumed = true;
@@ -718,20 +1292,31 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
     reviewQueued,
     edgesConsolidated,
     vacuumed,
+    promotedTriples,
+    archivedByDecayIds,
+    closedLoopIds,
+    skippedTaintedTurns,
+    journalEntryIds,
   };
 }
 
 /** Stateful wrapper for scheduling / triggering idle overnight Dreaming passes cleanly. */
 export class MemoryDreamer {
   private readonly deps: Omit<DreamingRunDeps, "window">;
+  private readonly journal: DreamingJournal;
   private lastReport: DreamingReport | null = null;
 
   constructor(deps: Omit<DreamingRunDeps, "window">) {
     this.deps = deps;
+    this.journal = deps.journal ?? new DreamingJournal(deps.db, { now: deps.now });
   }
 
   get latestReport(): DreamingReport | null {
     return this.lastReport;
+  }
+
+  getJournal(): DreamingJournal {
+    return this.journal;
   }
 
   async dream(window: DreamingWindowState): Promise<DreamingReport> {
@@ -740,6 +1325,7 @@ export class MemoryDreamer {
     await this.purgeExpiredSetAside();
     const report = await runMemoryDreaming({
       ...this.deps,
+      journal: this.journal,
       window,
     });
     this.lastReport = report;

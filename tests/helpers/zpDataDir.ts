@@ -1833,6 +1833,7 @@ const RANDOM_ID = {
   order: { t: "id", shape: /^w-[0-9a-f]{6}$/ } as ColumnRule,
   connectorItem: { t: "connector-id" } as ColumnRule,
   connectorSetAside: { t: "id", shape: /^sa-[0-9a-f]{16}$/ } as ColumnRule,
+  dreamingJournal: { t: "id", shape: /^dj-[0-9a-f]{16}$/ } as ColumnRule,
 };
 
 /** The markers her program notes in `brought_over`, from the code that writes each. */
@@ -2022,6 +2023,14 @@ export const HER_DB_COLUMNS: Record<string, Record<string, ColumnRule>> = {
     entry_hash: CHAIN,
     meta: meta("cost_audit", "seq"),
   },
+  dreaming_journal: {
+    id: RANDOM_ID.dreamingJournal,
+    meta: meta("dreaming_journal", "id"),
+  },
+  dreaming_tombstones: {
+    fingerprint: DIGEST,
+    meta: meta("dreaming_tombstones", "fingerprint"),
+  },
   sqlite_sequence: { name: { t: "fixed", values: ["screen_timeline"] }, seq: INTEGER },
 };
 
@@ -2154,7 +2163,7 @@ export function dbContextShapes(
     /^cost:\d+:(?:seen_summary|disclosed_targets)$/,
     /^vector$/,
     new RegExp(
-      `^meta:[a-z_]+:(?:\\d+|w-[0-9a-f]{6}|[0-9a-f]{8}|edge-[0-9a-f]{10}|or-[0-9a-f]{8}|${conn}|hm1:[0-9a-f]{64}|memory)(?:\\|(?:hm1:[0-9a-f]{64}|memory))*$`,
+      `^meta:[a-z_]+:(?:\\d+|w-[0-9a-f]{6}|[0-9a-f]{8}|edge-[0-9a-f]{10}|or-[0-9a-f]{8}|dj-[0-9a-f]{16}|${conn}|hm1:[0-9a-f]{64}|memory)(?:\\|(?:hm1:[0-9a-f]{64}|memory))*$`,
     ),
   ];
 }
