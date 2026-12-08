@@ -12,7 +12,7 @@
  */
 
 export type InferenceProvider = "local" | "openai-compatible";
-export type EnterpriseOpenAiServerPreset = "vllm" | "sglang";
+export type EnterpriseOpenAiServerPreset = "vllm" | "sglang" | "vllm-omni";
 export type OpenAiServerPreset =
   | "ollama"
   | "lm-studio"
@@ -20,6 +20,9 @@ export type OpenAiServerPreset =
   | EnterpriseOpenAiServerPreset
   | "custom";
 export type ExtendedOpenAiServerPreset = OpenAiServerPreset;
+
+/** Minimum remote enterprise VRAM (GiB) required before `vllm-omni` Talker audio-out is permitted. */
+export const MIN_VLLM_OMNI_TALKER_VRAM_GB = 48 as const;
 
 export interface OpenAiPresetMetadata {
   readonly label: string;
@@ -33,6 +36,9 @@ export interface OpenAiPresetMetadata {
     readonly supportsMtp?: boolean;
     readonly reasoningParser?: string;
     readonly supportsPrefixCacheHints?: boolean;
+    readonly supportsThinkerAudioIn?: boolean;
+    readonly supportsTalkerAudioOut?: boolean;
+    readonly minTalkerVramGb?: number;
   };
   readonly recommendedServerFlags?: readonly string[];
 }
@@ -47,6 +53,9 @@ export interface EnterpriseOpenAiPresetMetadata extends OpenAiPresetMetadata {
     readonly supportsMtp: boolean;
     readonly reasoningParser?: string;
     readonly supportsPrefixCacheHints: boolean;
+    readonly supportsThinkerAudioIn?: boolean;
+    readonly supportsTalkerAudioOut?: boolean;
+    readonly minTalkerVramGb?: number;
   };
   readonly recommendedServerFlags: readonly string[];
 }
@@ -79,6 +88,11 @@ export const OPENAI_SERVER_PRESETS: Record<
     label: "SGLang (RadixAttention Prefix Cache)",
     defaultUrl: "https://127.0.0.1:30000/v1",
     placeholderModel: "Qwen/Qwen3.5-35B-A3B",
+  },
+  "vllm-omni": {
+    label: "vLLM-Omni (Enterprise Pinned-mTLS Thinker Audio-In / 48 GB+ Talker)",
+    defaultUrl: "https://127.0.0.1:8091/v1",
+    placeholderModel: "Qwen/Qwen3-Omni-30B-A3B-Instruct",
   },
   custom: {
     label: "Custom OpenAI-compatible",
@@ -137,6 +151,30 @@ export const ENTERPRISE_OPENAI_SERVER_PRESETS: Readonly<
       "qwen3",
     ],
   },
+  "vllm-omni": {
+    id: "vllm-omni",
+    label: "vLLM-Omni (Enterprise Pinned-mTLS Thinker Audio-In / 48 GB+ Talker)",
+    defaultUrl: "https://127.0.0.1:8091/v1",
+    placeholderModel: "Qwen/Qwen3-Omni-30B-A3B-Instruct",
+    enterprise: true,
+    requiresPinnedMtlsOnLan: true,
+    features: {
+      pagedAttention: true,
+      radixAttentionPrefixCache: false,
+      supportsMtp: true,
+      reasoningParser: "qwen3",
+      supportsPrefixCacheHints: true,
+      supportsThinkerAudioIn: true,
+      supportsTalkerAudioOut: true,
+      minTalkerVramGb: MIN_VLLM_OMNI_TALKER_VRAM_GB,
+    },
+    recommendedServerFlags: [
+      "--omni",
+      "--enable-prefix-caching",
+      "--reasoning-parser",
+      "qwen3",
+    ],
+  },
 };
 
 export const ALL_OPENAI_SERVER_PRESETS: Readonly<
@@ -152,13 +190,14 @@ export const ALL_OPENAI_SERVER_PRESET_IDS: readonly [
   "llama-server",
   "vllm",
   "sglang",
+  "vllm-omni",
   "custom",
-] = ["ollama", "lm-studio", "llama-server", "vllm", "sglang", "custom"] as const;
+] = ["ollama", "lm-studio", "llama-server", "vllm", "sglang", "vllm-omni", "custom"] as const;
 
 export function isEnterpriseOpenAiServerPreset(
   value: unknown,
 ): value is EnterpriseOpenAiServerPreset {
-  return value === "vllm" || value === "sglang";
+  return value === "vllm" || value === "sglang" || value === "vllm-omni";
 }
 
 export function isExtendedOpenAiServerPreset(value: unknown): value is ExtendedOpenAiServerPreset {
@@ -179,13 +218,20 @@ export interface EnterpriseRequestHintsOptions {
   staticPrefixCacheKey?: string;
   /** Optional explicit reasoning parser override (defaults to preset's `reasoningParser`, e.g. `"qwen3"`). */
   reasoningParser?: string;
+  /** Privacy / Hands-Off gate (when `true`, never advertises audio modalities). */
+  handsOff?: boolean;
+  /** Remote enterprise GPU VRAM in GiB; Talker audio-out is ONLY permitted on `>= 48 GB` remotes. */
+  remoteVramGb?: number;
+  /** Opt-in request for Talker audio output on `>= 48 GB` enterprise `vllm-omni` remotes. */
+  requestTalkerAudioOut?: boolean;
 }
 
 const SAFE_PREFIX_CACHE_KEY_RE = /^[a-zA-Z0-9._-]{4,64}$/;
 
 /**
  * Builds pure, browser-safe OpenAI request body hints tailored to `vllm` (PagedAttention /
- * MTP / `reasoning_parser`) or `sglang` (RadixAttention prefix-cache hints).
+ * MTP / `reasoning_parser`), `sglang` (RadixAttention prefix-cache hints), or `vllm-omni`
+ * (Thinker audio-in + `>= 48 GB`-gated optional Talker audio-out, strictly honoring `handsOff`).
  */
 export function buildEnterprisePresetRequestHints(
   preset: EnterpriseOpenAiServerPreset,
@@ -203,6 +249,24 @@ export function buildEnterprisePresetRequestHints(
       chat_template_kwargs: { enable_thinking: enableThinking },
       ...(parser ? { reasoning_parser: parser } : {}),
       ...(cleanKey ? { cache_salt: cleanKey } : {}),
+    };
+  }
+
+  if (preset === "vllm-omni") {
+    const parser =
+      options.reasoningParser?.trim() ||
+      ENTERPRISE_OPENAI_SERVER_PRESETS["vllm-omni"].features.reasoningParser;
+    const allowTalker =
+      options.handsOff !== true &&
+      options.requestTalkerAudioOut === true &&
+      typeof options.remoteVramGb === "number" &&
+      Number.isFinite(options.remoteVramGb) &&
+      options.remoteVramGb >= MIN_VLLM_OMNI_TALKER_VRAM_GB;
+    return {
+      chat_template_kwargs: { enable_thinking: enableThinking },
+      ...(parser ? { reasoning_parser: parser } : {}),
+      ...(cleanKey ? { cache_salt: cleanKey } : {}),
+      modalities: allowTalker ? ["text", "audio"] : ["text"],
     };
   }
 

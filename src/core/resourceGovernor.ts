@@ -1,6 +1,13 @@
 import { totalmem } from "node:os";
 import type { HardwareProfile } from "./hardwareTuner.ts";
 import type { BrainModel, DedicatedVisionModel } from "./models.ts";
+import {
+  ThermalVramPolicyEvaluator,
+  type ThermalVramPolicyDirective,
+  type ThermalVramPolicyThresholds,
+  type ThermalVramSnapshot,
+  type ThermalVramState,
+} from "./thermalVramArbiter.ts";
 
 /**
  * Unified GPU VRAM + CPU System RAM Resource Governor & Shared ONNX Pool.
@@ -264,6 +271,136 @@ export const VRAM_TIER_PROFILES: Readonly<Record<VramBudgetTierId, VramTierBudge
       "Enterprise 48–192 GB+ VRAM: 122B-A10B MoE or custom BYO HuggingFace GGUF + 2B Vision + GPU TTS with full headroom.",
   },
 };
+
+/**
+ * Tier policy evaluation for opt-in `Qwen3-Omni-30B-A3B-Thinker` (`P6-1` / `VO-8b`).
+ * - `<= 16 GB` VRAM: strictly refused locally (recommend `Gemma 4 E4B` swap-in or BYO pinned-mTLS LAN `vLLM-Omni`).
+ * - `24 GB` VRAM: requires `>= 32 GB` host RAM + `--n-cpu-moe 6..8` + 0-VRAM CPU TTS (`~21.5 GiB` peak VRAM, Talker disabled).
+ * - `32 GB` VRAM: full GPU (`--n-cpu-moe 0`) + optional `Qwen3-TTS-0.6B` decoupled TTS (`~25.7–26.7 GiB` peak VRAM, Talker strictly disabled on `<= 32 GB`).
+ */
+export interface Qwen3OmniThinkerTierPolicy {
+  allowed: boolean;
+  tier: VramBudgetTierId;
+  mode: "refused" | "moe-cpu-spill" | "full-gpu" | "full-gpu-enterprise";
+  code: "ALLOWED" | "INSUFFICIENT_VRAM" | "INSUFFICIENT_HOST_RAM";
+  recommendedNCpuMoe: number;
+  minNCpuMoe: number;
+  maxNCpuMoe: number;
+  minRequiredHostRamGb: number;
+  talkerAllowed: false;
+  ttsPolicy: "refused" | "cpu-only-0-vram" | "optional-qwen3-tts-0.6b-decoupled";
+  estimatedPeakVramGb: number;
+  recommendedAlternatives: readonly ("gemma-4-e4b-omni" | "vllm-omni")[];
+  reason: string;
+}
+
+export function evaluateQwen3OmniThinkerTierPolicy(input: {
+  totalVramBytes: number;
+  systemRamBytes?: number;
+  vramOverride?: VramBudgetProfileSetting;
+  wantGpuTts?: boolean;
+}): Qwen3OmniThinkerTierPolicy {
+  const tier = resolveVramBudgetTierId(input.totalVramBytes, input.vramOverride ?? "auto");
+  const safeRamBytes =
+    typeof input.systemRamBytes === "number" &&
+    Number.isFinite(input.systemRamBytes) &&
+    input.systemRamBytes > 0
+      ? input.systemRamBytes
+      : totalmem();
+  const hostRamGb = Number((safeRamBytes / GIB).toFixed(2));
+
+  if (tier === "8gb" || tier === "12gb" || tier === "16gb") {
+    return {
+      allowed: false,
+      tier,
+      mode: "refused",
+      code: "INSUFFICIENT_VRAM",
+      recommendedNCpuMoe: 0,
+      minNCpuMoe: 0,
+      maxNCpuMoe: 0,
+      minRequiredHostRamGb: 32,
+      talkerAllowed: false,
+      ttsPolicy: "refused",
+      estimatedPeakVramGb: 0,
+      recommendedAlternatives: ["gemma-4-e4b-omni", "vllm-omni"],
+      reason: `Refused local Qwen3-Omni-30B-A3B-Thinker on ${tier} VRAM tier (<= 16 GB VRAM); use Apache-2.0 Gemma 4 E4B single-process swap-in or BYO Enterprise pinned-mTLS LAN vLLM-Omni instead.`,
+    };
+  }
+
+  if (tier === "24gb") {
+    // Allow minor firmware-reserved rounding (31.0 GiB on a 32 GB host) while blocking 16 GB & 24 GB hosts.
+    if (hostRamGb < 31.0) {
+      return {
+        allowed: false,
+        tier,
+        mode: "refused",
+        code: "INSUFFICIENT_HOST_RAM",
+        recommendedNCpuMoe: 7,
+        minNCpuMoe: 6,
+        maxNCpuMoe: 8,
+        minRequiredHostRamGb: 32,
+        talkerAllowed: false,
+        ttsPolicy: "cpu-only-0-vram",
+        estimatedPeakVramGb: 21.5,
+        recommendedAlternatives: ["gemma-4-e4b-omni", "vllm-omni"],
+        reason: `Refused Qwen3-Omni-30B-A3B-Thinker on 24 GB VRAM with ${hostRamGb.toFixed(1)} GiB host RAM: requires >= 32 GB host RAM for safe --n-cpu-moe 6..8 MoE expert spill without swap thrashing.`,
+      };
+    }
+    return {
+      allowed: true,
+      tier,
+      mode: "moe-cpu-spill",
+      code: "ALLOWED",
+      recommendedNCpuMoe: 7,
+      minNCpuMoe: 6,
+      maxNCpuMoe: 8,
+      minRequiredHostRamGb: 32,
+      talkerAllowed: false,
+      ttsPolicy: "cpu-only-0-vram",
+      estimatedPeakVramGb: 21.5,
+      recommendedAlternatives: ["gemma-4-e4b-omni", "vllm-omni"],
+      reason:
+        "24 GB VRAM + >= 32 GB host RAM: Qwen3-Omni-30B-A3B-Thinker approved with --n-cpu-moe 6..8 and 0-VRAM CPU TTS (~21.5 GiB peak VRAM; Talker strictly disabled).",
+    };
+  }
+
+  if (tier === "32gb") {
+    const peakGb = input.wantGpuTts ? 26.7 : 25.7;
+    return {
+      allowed: true,
+      tier,
+      mode: "full-gpu",
+      code: "ALLOWED",
+      recommendedNCpuMoe: 0,
+      minNCpuMoe: 0,
+      maxNCpuMoe: 0,
+      minRequiredHostRamGb: 16,
+      talkerAllowed: false,
+      ttsPolicy: "optional-qwen3-tts-0.6b-decoupled",
+      estimatedPeakVramGb: peakGb,
+      recommendedAlternatives: ["vllm-omni"],
+      reason: `32 GB VRAM: Qwen3-Omni-30B-A3B-Thinker approved full-GPU (--n-cpu-moe 0) with decoupled TTS (${input.wantGpuTts ? "optional Qwen3-TTS-0.6B GPU" : "CPU TTS"}, ~${peakGb.toFixed(1)} GiB peak VRAM; Talker strictly disabled on <= 32 GB).`,
+    };
+  }
+
+  const enterprisePeakGb = input.wantGpuTts ? 26.7 : 25.7;
+  return {
+    allowed: true,
+    tier,
+    mode: "full-gpu-enterprise",
+    code: "ALLOWED",
+    recommendedNCpuMoe: 0,
+    minNCpuMoe: 0,
+    maxNCpuMoe: 0,
+    minRequiredHostRamGb: 16,
+    talkerAllowed: false,
+    ttsPolicy: "optional-qwen3-tts-0.6b-decoupled",
+    estimatedPeakVramGb: enterprisePeakGb,
+    recommendedAlternatives: ["vllm-omni"],
+    reason:
+      "Enterprise (>= 48 GB VRAM): Qwen3-Omni-30B-A3B-Thinker approved full-GPU (--n-cpu-moe 0) with decoupled TTS locally; use BYO pinned-mTLS LAN vLLM-Omni for optional >= 48 GB remote Talker audio-out.",
+  };
+}
 
 /**
  * Resolves the active `VramBudgetTierId` from total GPU VRAM bytes and an optional explicit
@@ -855,6 +992,8 @@ export interface ResourceGovernorSnapshot {
   onnxPoolRamBytes?: number;
   /** Hard CPU RAM ceiling for pooled ONNX sessions in bytes (`768 MiB` <=8 GB, `1024 MiB` <=16 GB, scaled above). */
   onnxPoolMaxRamBytes?: number;
+  /** Latest hysteresis-debounced thermal/VRAM policy state (`nominal` until snapshots are applied). */
+  thermalVramState?: ThermalVramState;
 }
 
 export interface ResourceGovernorOptions {
@@ -887,6 +1026,13 @@ export interface ResourceGovernorOptions {
   idleSweepIntervalMs?: number;
   /** Start the `unref()`'d idle eviction scheduler automatically (default false). */
   autoStartIdleScheduler?: boolean;
+  /** Optional custom thresholds for the lazy thermal/VRAM hysteresis policy adapter. */
+  thermalVramThresholds?: Partial<ThermalVramPolicyThresholds>;
+  /** Optional callback invoked when thermal/VRAM policy enters `emergency_pause`. */
+  onThermalEmergencyPause?: (
+    directive: ThermalVramPolicyDirective,
+    snapshot: ThermalVramSnapshot,
+  ) => Promise<void> | void;
   /** Injectable clock for deterministic unit tests (default `Date.now`). */
   now?: () => number;
 }
@@ -917,9 +1063,12 @@ export class ResourceGovernor {
   private readonly rssBytes: () => number;
   private onStageYieldCb?: ResourceGovernorOptions["onStageYield"];
   private onStageRestoreCb?: ResourceGovernorOptions["onStageRestore"];
+  private onThermalEmergencyPauseCb?: ResourceGovernorOptions["onThermalEmergencyPause"];
   private readonly now: () => number;
   private readonly slots = new Map<string, InternalSlot>();
   private readonly onnxPoolMaxRamOverride?: number;
+  private readonly thermalPolicy: ThermalVramPolicyEvaluator;
+  private lastThermalSnapshot: ThermalVramSnapshot | null = null;
   private stageYieldMode: StageYieldMode = "none";
   private stageYieldSavedVramBytes = 0;
   private stageYieldedForSlotId: string | null = null;
@@ -935,9 +1084,11 @@ export class ResourceGovernor {
     this.rssBytes = options.rssBytes ?? (() => process.memoryUsage().rss);
     this.onStageYieldCb = options.onStageYield;
     this.onStageRestoreCb = options.onStageRestore;
+    this.onThermalEmergencyPauseCb = options.onThermalEmergencyPause;
     this.now = options.now ?? (() => Date.now());
     this.sweepIntervalMs = Math.max(100, options.idleSweepIntervalMs ?? DEFAULT_IDLE_SWEEP_INTERVAL_MS);
     this.onnxPoolMaxRamOverride = options.onnxPoolMaxRamBytes;
+    this.thermalPolicy = new ThermalVramPolicyEvaluator(options.thermalVramThresholds, this.now());
     this.onnxPool = new OnnxRuntimePool({
       defaultIdleEvictMs: options.onnxIdleEvictMs ?? DEFAULT_ONNX_IDLE_EVICT_MS,
       sweepIntervalMs: this.sweepIntervalMs,
@@ -1549,6 +1700,93 @@ export class ResourceGovernor {
     };
   }
 
+  /**
+   * Evaluates opt-in `Qwen3-Omni-30B-A3B-Thinker` tier policy against this governor's detected
+   * (or overridden) GPU VRAM and host RAM budgets (`<= 16 GB` refused, `24 GB` requires `>= 32 GB`
+   * RAM + `--n-cpu-moe 6..8` + 0-VRAM CPU TTS, `32 GB` full GPU + decoupled TTS, Talker disabled).
+   */
+  evaluateQwen3OmniThinkerPolicy(options?: {
+    totalVramBytes?: number;
+    systemRamBytes?: number;
+    override?: VramBudgetProfileSetting;
+    wantGpuTts?: boolean;
+  }): Qwen3OmniThinkerTierPolicy {
+    const hw = this.currentHardware();
+    const totalVramBytes = options?.totalVramBytes ?? hw?.totalVramBytes ?? 0;
+    const systemRamBytes =
+      options?.systemRamBytes ??
+      (hw?.systemRamBytes && hw.systemRamBytes > 0 ? hw.systemRamBytes : totalmem());
+    return evaluateQwen3OmniThinkerTierPolicy({
+      totalVramBytes,
+      systemRamBytes,
+      vramOverride: options?.override ?? this.currentOverride(),
+      wantGpuTts: options?.wantGpuTts,
+    });
+  }
+
+  /** Returns the latest hysteresis-debounced thermal & VRAM policy state/directive (`0` idle timers). */
+  getThermalVramState(): ThermalVramPolicyDirective {
+    return this.thermalPolicy.getDirective();
+  }
+
+  /** Returns the most recently applied GPU thermal/VRAM telemetry snapshot, if any. */
+  getThermalVramSnapshot(): ThermalVramSnapshot | null {
+    return this.lastThermalSnapshot
+      ? {
+          ...this.lastThermalSnapshot,
+          gpus: this.lastThermalSnapshot.gpus.map((g) => ({ ...g })),
+          primary: this.lastThermalSnapshot.primary ? { ...this.lastThermalSnapshot.primary } : null,
+        }
+      : null;
+  }
+
+  /**
+   * Applies a live or synthetic `ThermalVramSnapshot` through the hysteresis-debounced policy
+   * evaluator and executes governor-level mitigations:
+   * - `throttle`: yields auxiliary GPU ONNX sessions and lower-priority evictable vision/auxiliary slots.
+   * - `yield_stage`: drops the 3D Stage to 2D portrait (`mode: "2d-fallback"`).
+   * - `emergency_pause`: notifies `onThermalEmergencyPause` to pause dreaming/missions & yield GPU.
+   * - Recovery below `yield_stage`: restores the 3D stage if it had yielded due to thermal/VRAM pressure.
+   */
+  async applyThermalVramSnapshot(
+    snapshot: ThermalVramSnapshot,
+  ): Promise<ThermalVramPolicyDirective> {
+    this.lastThermalSnapshot = snapshot;
+    const directive = this.thermalPolicy.evaluate(snapshot);
+
+    if (directive.yieldAuxiliaryOnnxAndVision) {
+      await this.onnxPool.evictForVramPressure(Number.MAX_SAFE_INTEGER);
+      // Evict evictable auxiliary/vision slots (priority <= 60) while keeping primary LLM protected.
+      await this.evictSlotsForPressure("vram", Number.MAX_SAFE_INTEGER, 61, ["llm", "stage"]);
+    }
+
+    if (directive.yieldStageTo2d) {
+      if (this.stageYieldMode !== "2d-fallback" && this.onStageYieldCb) {
+        const profile = this.getTierProfile();
+        const targetSaved = Math.round(
+          Math.max(0.5, profile.osAndStageNominalGb - profile.osAndStageYieldedGb) * GIB,
+        );
+        const yieldRes = await this.yieldStage({
+          reason: directive.reason,
+          mode: "2d-fallback",
+          targetVramSavedBytes: targetSaved,
+        });
+        if (yieldRes.yielded) {
+          this.stageYieldedForSlotId = "thermal-vram";
+        }
+      }
+    } else if (this.stageYieldedForSlotId === "thermal-vram") {
+      this.stageYieldedForSlotId = null;
+      await this.restoreStageIfIdle("GPU thermal/VRAM pressure recovered below yield_stage threshold.");
+    }
+
+    if (directive.pauseDreamingAndMissions && directive.changed) {
+      await this.onThermalEmergencyPauseCb?.(directive, snapshot);
+    }
+
+    return directive;
+  }
+
   /** Starts periodic idle eviction for both ONNX pool and evictable governor slots. */
   startIdleScheduler(sweepIntervalMs = this.sweepIntervalMs): void {
     this.stopIdleScheduler();
@@ -1619,6 +1857,7 @@ export class ResourceGovernor {
       onnxSessions: this.onnxPool.list(),
       onnxPoolRamBytes: this.onnxPool.totalRamBytes(),
       onnxPoolMaxRamBytes: this.onnxPool.getMaxRamBytes(),
+      thermalVramState: this.thermalPolicy.getState(),
     };
   }
 
@@ -1630,6 +1869,8 @@ export class ResourceGovernor {
     this.stageYieldMode = "none";
     this.stageYieldSavedVramBytes = 0;
     this.stageYieldedForSlotId = null;
+    this.lastThermalSnapshot = null;
+    this.thermalPolicy.reset(this.now());
   }
 
   private async evictSlotsForPressure(
