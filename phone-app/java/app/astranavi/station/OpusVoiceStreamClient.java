@@ -642,7 +642,8 @@ final class OpusVoiceStreamClient {
                             .put("type", "start")
                             .put("codec", activeCodec)
                             .put("sampleRate", activeSampleRate)
-                            .put("frameMs", FRAME_DURATION_MS);
+                            .put("frameMs", FRAME_DURATION_MS)
+                            .put("raw", true);
             sendTextFrame(start.toString());
         } catch (Exception err) {
             throw new IOException("Failed to build start control frame", err);
@@ -680,17 +681,25 @@ final class OpusVoiceStreamClient {
         }
         byte[] mask = new byte[4];
         SECURE_RANDOM.nextBytes(mask);
-        int headerLen = 2 + (len <= 125 ? 0 : 2) + 4;
+        int extLenBytes = len <= 125 ? 0 : (len <= 65_535 ? 2 : 8);
+        int headerLen = 2 + extLenBytes + 4;
         byte[] frame = new byte[headerLen + len];
         frame[0] = (byte) (0x80 | (opcode & 0x0F));
         int pos = 2;
         if (len <= 125) {
             frame[1] = (byte) (0x80 | len);
-        } else {
+        } else if (len <= 65_535) {
             frame[1] = (byte) (0x80 | 126);
             frame[2] = (byte) ((len >> 8) & 0xFF);
             frame[3] = (byte) (len & 0xFF);
             pos = 4;
+        } else {
+            frame[1] = (byte) (0x80 | 127);
+            long bigLen = len & 0xFFFFFFFFL;
+            for (int i = 0; i < 8; i++) {
+                frame[2 + i] = (byte) ((bigLen >>> (56 - (i * 8))) & 0xFFL);
+            }
+            pos = 10;
         }
         System.arraycopy(mask, 0, frame, pos, 4);
         pos += 4;
@@ -850,7 +859,9 @@ final class OpusVoiceStreamClient {
                 if (listener != null) listener.onLaneChanged(lane, reason);
             } else if ("interrupted".equals(type)) {
                 if (listener != null) listener.onInterrupted();
-            } else if ("done".equals(type) || "turn_complete".equals(type)) {
+            } else if ("reply-end".equals(type)
+                    || "done".equals(type)
+                    || "turn_complete".equals(type)) {
                 String mood = obj.optString("mood", "happy");
                 if (listener != null) listener.onTurnComplete(mood);
             } else if ("error".equals(type)) {

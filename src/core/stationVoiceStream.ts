@@ -111,6 +111,7 @@ export interface VoiceStreamTurnContext {
   readonly codec: VoiceStreamCodec;
   readonly sampleRate: VoiceStreamSampleRate;
   readonly frameMs: number;
+  readonly rawMode: boolean;
   readonly frames: readonly VoiceStreamAudioFrame[];
   readonly transcript?: string;
   readonly signal: AbortSignal;
@@ -536,6 +537,7 @@ interface ActiveVoiceConnection {
   codec: VoiceStreamCodec;
   sampleRate: VoiceStreamSampleRate;
   frameMs: number;
+  readonly defaultRawMode: boolean;
   rawMode: boolean;
   frames: VoiceStreamAudioFrame[];
   turnBytes: number;
@@ -668,6 +670,7 @@ export class StationVoiceStreamServer {
     if (typeof netSock.setKeepAlive === "function") netSock.setKeepAlive(true, 15_000);
     this.opts.onUpgraded?.(socket);
 
+    const defaultRawMode = negotiatedProtocol !== VOICE_WS_PROTOCOL;
     const conn: ActiveVoiceConnection = {
       id: randomUUID(),
       device,
@@ -685,7 +688,8 @@ export class StationVoiceStreamServer {
       codec: "opus",
       sampleRate: 48_000,
       frameMs: 20,
-      rawMode: false,
+      defaultRawMode,
+      rawMode: defaultRawMode,
       frames: [],
       turnBytes: 0,
       nextSeq: 0,
@@ -931,7 +935,15 @@ export class StationVoiceStreamServer {
       conn.codec = codec;
       conn.sampleRate = sampleRate;
       conn.frameMs = frameMs;
-      conn.rawMode = msg["raw"] === true;
+      const rawFlag = msg["raw"];
+      const framing = typeof msg["framing"] === "string" ? msg["framing"].trim().toLowerCase() : "";
+      if (rawFlag === true || framing === "raw") {
+        conn.rawMode = true;
+      } else if (rawFlag === false || framing === "framed") {
+        conn.rawMode = false;
+      } else {
+        conn.rawMode = conn.defaultRawMode;
+      }
       conn.frames = [];
       conn.turnBytes = 0;
       conn.nextSeq = 0;
@@ -953,6 +965,8 @@ export class StationVoiceStreamServer {
         codec: conn.codec,
         sampleRate: conn.sampleRate,
         frameMs: conn.frameMs,
+        raw: conn.rawMode,
+        framing: conn.rawMode ? "raw" : "framed",
         lane,
       });
       return;
@@ -980,6 +994,7 @@ export class StationVoiceStreamServer {
       const codec = conn.codec;
       const sampleRate = conn.sampleRate;
       const frameMs = conn.frameMs;
+      const rawMode = conn.rawMode;
       conn.frames = [];
       conn.turnBytes = 0;
       conn.turnId = randomUUID();
@@ -1009,6 +1024,7 @@ export class StationVoiceStreamServer {
         codec,
         sampleRate,
         frameMs,
+        rawMode,
         frames,
         ...(transcript !== undefined ? { transcript } : {}),
         signal: controller.signal,
@@ -1020,14 +1036,14 @@ export class StationVoiceStreamServer {
           const rawBuf = Buffer.isBuffer(chunk)
             ? chunk
             : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-          const outPayload =
-            chunkOpts?.raw === true
-              ? rawBuf
-              : encodeVoiceAudioFrame(
-                  chunkOpts?.codec ?? codec,
-                  chunkOpts?.seq ?? conn.outSeq++,
-                  rawBuf,
-                );
+          const sendRaw = chunkOpts?.raw ?? rawMode;
+          const outPayload = sendRaw
+            ? rawBuf
+            : encodeVoiceAudioFrame(
+                chunkOpts?.codec ?? codec,
+                chunkOpts?.seq ?? conn.outSeq++,
+                rawBuf,
+              );
           return this.sendBinary(conn, outPayload);
         },
         sendEvent: (event) => {

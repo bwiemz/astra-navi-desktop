@@ -1,5 +1,5 @@
 import { createHash, randomBytes, X509Certificate } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { request as httpsRequest } from "node:https";
 import { connect as netConnect } from "node:net";
 import { tmpdir } from "node:os";
@@ -1073,5 +1073,189 @@ describe("Phase 4 C-1 & C-2: Station WSS 20ms Opus Voice Stream, AudioWorklet, P
     });
     expect(afterWss.upgraded).toBe(false);
     if (!afterWss.upgraded) expect(afterWss.status).toBe(401);
+  });
+
+  it("interoperates end-to-end with raw-Opus mobile clients (Android/iOS start -> raw binary -> end/interrupt -> reply-end & 65_535/65_536 RFC 6455 bounds)", async () => {
+    const capturedTurns: Array<{ rawMode: boolean; payloads: Buffer[]; aborted: boolean }> = [];
+    let slowTurnMode = false;
+
+    const { port, pinHex, pairAndSignIn } = await setupStation({
+      onVoiceStreamTurn: async (turn) => {
+        const entry = {
+          rawMode: turn.rawMode,
+          payloads: turn.frames.map((f) => Buffer.from(f.payload)),
+          aborted: false,
+        };
+        capturedTurns.push(entry);
+        turn.signal.addEventListener("abort", () => {
+          entry.aborted = true;
+        });
+
+        if (slowTurnMode) {
+          for (let i = 0; i < 12; i += 1) {
+            if (turn.signal.aborted) return;
+            turn.sendAudioChunk(Buffer.from([0x78, 0xc0 + i, 0x11, 0x22]), { codec: "opus" });
+            await new Promise<void>((resolve) => {
+              const t = setTimeout(resolve, 40);
+              turn.signal.addEventListener(
+                "abort",
+                () => {
+                  clearTimeout(t);
+                  resolve();
+                },
+                { once: true },
+              );
+            });
+          }
+          return;
+        }
+
+        // Echo every raw packet via sendAudioChunk without passing raw:true explicitly —
+        // Station MUST preserve the client's negotiated raw framing mode.
+        for (const frame of turn.frames) {
+          if (turn.signal.aborted) return;
+          turn.sendAudioChunk(frame.payload, { codec: turn.codec });
+        }
+      },
+    });
+
+    const owner = await pairAndSignIn("Mobile Earpiece", "owner", "owner-1");
+
+    // Exact mobile upgrade: pinned TLS + Authorization: Bearer + X-Session, NO Sec-WebSocket-Protocol.
+    const conn = await openTestWss({
+      port,
+      expectedPinHex: pinHex,
+      token: owner.token,
+      session: owner.session,
+    });
+    expect(conn.upgraded).toBe(true);
+    if (!conn.upgraded) throw new Error("expected upgraded mobile WSS");
+    const ws = conn.client;
+
+    const hello = await ws.nextMessage();
+    expect(hello.json).toMatchObject({
+      type: "hello",
+      protocolVersion: COMPANION_PROTOCOL_VERSION,
+      capabilities: [...COMPANION_CAPABILITIES],
+    });
+
+    // 1. Explicit raw:true mobile start (matching OpusVoiceStreamClient.java & VoiceStreamClient.swift)
+    //    carrying raw Opus payloads whose first bytes collide with 0x01 / 0x02 framed codec IDs!
+    ws.sendJson({ type: "start", codec: "opus", sampleRate: 48_000, frameMs: 20, raw: true });
+    const startedExplicit = await ws.nextMessage();
+    expect(startedExplicit.json).toMatchObject({
+      type: "started",
+      codec: "opus",
+      sampleRate: 48_000,
+      frameMs: 20,
+      raw: true,
+      framing: "raw",
+    });
+
+    const mobilePackets = [
+      Buffer.from([0x01, 0xaa, 0xbb, 0xcc, 0xdd]), // leading 0x01 (SILK NB TOC byte) MUST NOT be stripped!
+      Buffer.from([0x02, 0xee, 0xff, 0x11, 0x22]), // leading 0x02 MUST NOT be stripped!
+      Buffer.from([0x78, 0x33, 0x44, 0x55, 0x66]),
+    ];
+    for (const pkt of mobilePackets) {
+      ws.sendBinary(pkt);
+    }
+    ws.sendJson({ type: "end" });
+
+    const echoedRaw: Buffer[] = [];
+    for (let i = 0; i < mobilePackets.length; i += 1) {
+      const msg = await ws.nextMessage();
+      expect(msg.opcode).toBe(0x2);
+      echoedRaw.push(msg.payload);
+    }
+    const replyEnd1 = await ws.nextMessage();
+    expect(replyEnd1.json).toMatchObject({ type: "reply-end" });
+    expect(echoedRaw).toEqual(mobilePackets);
+    expect(capturedTurns[0]?.rawMode).toBe(true);
+    expect(capturedTurns[0]?.payloads).toEqual(mobilePackets);
+
+    // 2. Implicit mobile default raw mode (mobile start omitting `raw` without astra-voice-v1 subprotocol)
+    ws.sendJson({ type: "start", codec: "opus", sampleRate: 48_000, frameMs: 20 });
+    const startedImplicit = await ws.nextMessage();
+    expect(startedImplicit.json).toMatchObject({
+      type: "started",
+      codec: "opus",
+      sampleRate: 48_000,
+      frameMs: 20,
+      raw: true,
+      framing: "raw",
+    });
+    const implicitPkt = Buffer.from([0x01, 0x99, 0x88, 0x77, 0x66]);
+    ws.sendBinary(implicitPkt);
+    ws.sendJson({ type: "end" });
+
+    const echoedImplicit = await ws.nextMessage();
+    expect(echoedImplicit.opcode).toBe(0x2);
+    expect(echoedImplicit.payload).toEqual(implicitPkt);
+    const replyEnd2 = await ws.nextMessage();
+    expect(replyEnd2.json).toMatchObject({ type: "reply-end" });
+    expect(capturedTurns[1]?.rawMode).toBe(true);
+    expect(capturedTurns[1]?.payloads).toEqual([implicitPkt]);
+
+    // 3. Mobile barge-in interrupt (`{"type":"interrupt"}` with no turnId)
+    slowTurnMode = true;
+    ws.sendJson({ type: "start", codec: "opus", sampleRate: 48_000, frameMs: 20, raw: true });
+    await ws.nextMessage(); // started
+    ws.sendBinary(Buffer.from([0x78, 0x05, 0x06, 0x07]));
+    ws.sendJson({ type: "end" });
+
+    const firstReplyChunk = await ws.nextMessage();
+    expect(firstReplyChunk.opcode).toBe(0x2);
+    expect(firstReplyChunk.payload).toEqual(Buffer.from([0x78, 0xc0, 0x11, 0x22]));
+
+    ws.sendJson({ type: "interrupt" });
+    let sawInterrupted = false;
+    for (let i = 0; i < 4; i += 1) {
+      const m = await ws.nextMessage();
+      if (m.json?.["type"] === "interrupted") {
+        sawInterrupted = true;
+        break;
+      }
+    }
+    expect(sawInterrupted).toBe(true);
+    expect(capturedTurns[2]?.aborted).toBe(true);
+
+    // 4. Exact RFC 6455 16-bit (65_535) and 64-bit (65_536) max-cap frames both succeed cleanly.
+    slowTurnMode = false;
+    ws.sendJson({ type: "start", codec: "opus", sampleRate: 48_000, frameMs: 20, raw: true });
+    await ws.nextMessage(); // started
+    const max16BitPayload = Buffer.alloc(65_535, 0x41);
+    const exact64KiBPayload = Buffer.alloc(MAX_VOICE_WS_FRAME_BYTES, 0x42);
+    ws.sendBinary(max16BitPayload);
+    ws.sendBinary(exact64KiBPayload);
+    ws.sendJson({ type: "end" });
+    const echo16 = await ws.nextMessage();
+    const echo64k = await ws.nextMessage();
+    const replyEnd4 = await ws.nextMessage();
+    expect(echo16.payload).toEqual(max16BitPayload);
+    expect(echo64k.payload).toEqual(exact64KiBPayload);
+    expect(replyEnd4.json).toMatchObject({ type: "reply-end" });
+
+    // 5. Verify Android Java & iOS Swift clients both recognize "reply-end" + "done"/"turn_complete"
+    //    and Android uses 16-bit length strictly for len <= 65_535 (64-bit 127 at 65_536).
+    const androidSrc = await readFile(
+      join(process.cwd(), "phone-app", "java", "app", "astranavi", "station", "OpusVoiceStreamClient.java"),
+      "utf8",
+    );
+    expect(androidSrc).toContain('"reply-end".equals(type)');
+    expect(androidSrc).toContain('"done".equals(type)');
+    expect(androidSrc).toContain('"turn_complete".equals(type)');
+    expect(androidSrc).toContain("len <= 65_535");
+    expect(androidSrc).toContain("0x80 | 127");
+    expect(androidSrc).toContain('.put("raw", true)');
+
+    const iosSrc = await readFile(
+      join(process.cwd(), "ios-app", "Sources", "AstraStationCore", "VoiceStreamClient.swift"),
+      "utf8",
+    );
+    expect(iosSrc).toContain('case "reply-end", "done", "turn_complete":');
+    expect(iosSrc).toContain('\\"raw\\":true');
+
+    ws.close();
   });
 });

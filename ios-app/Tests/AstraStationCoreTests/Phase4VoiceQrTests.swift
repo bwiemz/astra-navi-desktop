@@ -247,6 +247,7 @@ final class Phase4VoiceQrTests: XCTestCase {
                 await mockTask.push(.message(.string("{\"type\":\"lane\",\"lane\":\"cpu_fast\",\"reason\":\"game_mode\"}")))
                 await mockTask.push(.message(.data(replyAudio)))
                 await mockTask.push(.message(.string("{\"type\":\"interrupted\"}")))
+                await mockTask.push(.message(.string("{\"type\":\"reply-end\",\"turnId\":\"turn-1\",\"lane\":\"cpu_fast\"}")))
                 await mockTask.push(.close(code: VoiceStreamClient.closeCodeReplaced, reason: "replaced"))
                 await mockTask.finishIncoming()
             }
@@ -255,7 +256,22 @@ final class Phase4VoiceQrTests: XCTestCase {
         XCTAssertTrue(events.contains(.laneChanged(lane: "cpu_fast", reason: "game_mode")))
         XCTAssertTrue(events.contains(.audioChunk(replyAudio)))
         XCTAssertTrue(events.contains(.interrupted))
+        XCTAssertTrue(events.contains(.turnComplete(mood: "happy")))
         XCTAssertTrue(events.contains(.closed(.replaced)))
+
+        XCTAssertEqual(
+            VoiceStreamClient.parseServerTextFrame("{\"type\":\"reply-end\",\"turnId\":\"t-1\"}"),
+            .turnComplete(mood: "happy")
+        )
+        XCTAssertEqual(
+            VoiceStreamClient.parseServerTextFrame("{\"type\":\"done\",\"mood\":\"excited\"}"),
+            .turnComplete(mood: "excited")
+        )
+        XCTAssertEqual(
+            VoiceStreamClient.parseServerTextFrame("{\"type\":\"turn_complete\",\"mood\":\"sad\"}"),
+            .turnComplete(mood: "sad")
+        )
+        XCTAssertTrue(VoiceStreamClient.makeStartFrameJSON(config: VoiceStreamConfig()).contains("\"raw\":true"))
 
         let sent = mockTask.snapshotSent()
         XCTAssertTrue(sent.contains(.data(Data([0xAA, 0xBB, 0xCC, 0xDD]))))

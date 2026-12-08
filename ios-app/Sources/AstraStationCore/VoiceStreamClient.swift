@@ -421,7 +421,7 @@ public actor VoiceStreamClient {
     // MARK: - Control Frame Serialization & Parsing
 
     public static func makeStartFrameJSON(config: VoiceStreamConfig) -> String {
-        "{\"type\":\"start\",\"codec\":\"\(config.codec.rawValue)\",\"sampleRate\":\(config.sampleRate),\"frameMs\":\(config.frameMs)}"
+        "{\"type\":\"start\",\"codec\":\"\(config.codec.rawValue)\",\"sampleRate\":\(config.sampleRate),\"frameMs\":\(config.frameMs),\"raw\":true}"
     }
 
     public static func makeControlFrameJSON(type: String) -> String {
@@ -458,7 +458,7 @@ public actor VoiceStreamClient {
             return .laneChanged(lane: lane, reason: reason)
         case "interrupted":
             return .interrupted
-        case "done", "turn_complete":
+        case "reply-end", "done", "turn_complete":
             let mood = (obj["mood"] as? String) ?? "happy"
             return .turnComplete(mood: mood)
         case "error":
