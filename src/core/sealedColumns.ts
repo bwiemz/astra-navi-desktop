@@ -85,6 +85,8 @@ export const META_TABLES: readonly { table: string; keys: readonly string[] }[] 
   { table: "sync_applied", keys: ["namespace", "origin_node_id", "record_key"] },
   { table: "sync_peer_copies", keys: ["origin_node_id", "record_key"] },
   { table: "cost_audit", keys: ["seq"] },
+  { table: "dreaming_journal", keys: ["id"] },
+  { table: "dreaming_tombstones", keys: ["fingerprint"] },
 ];
 
 /** The context a row's `meta` is sealed under. */
@@ -110,6 +112,7 @@ export const LOOKUP_COLUMNS: readonly { table: string; column: string; purpose: 
   { table: "sync_applied", column: "record_key", purpose: "sync-key" },
   { table: "sync_peer_copies", column: "origin_node_id", purpose: "sync-node" },
   { table: "sync_peer_copies", column: "record_key", purpose: "sync-key" },
+  { table: "dreaming_tombstones", column: "fingerprint", purpose: "dreaming-tombstone" },
 ];
 
 function single(

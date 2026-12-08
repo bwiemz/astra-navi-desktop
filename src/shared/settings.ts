@@ -6,6 +6,7 @@ import type {
   MemorySetAsideEntry,
 } from "../core/learned.ts";
 import type { MemoryKind } from "../core/memory.ts";
+import type { DreamingJournalEntry } from "../core/dreamingJournal.ts";
 import type { DreamingReport } from "../core/memoryDreamer.ts";
 import type { MigrationImportReport, MigrationSourceKind } from "../core/migrationImport.ts";
 import type { SkillIndexEntry } from "../core/skillMdLoader.ts";
@@ -352,6 +353,11 @@ export type {
   SyncRunResultView,
   SyncSettingsSummaryView,
 };
+
+export interface DreamingJournalEntryView extends DreamingJournalEntry {
+  /** Current text of the referenced memory when still present and not excluded. */
+  liveMemoryText?: string | null;
+}
 
 export interface DreamingStatusView {
   enabled: boolean;
@@ -1035,6 +1041,14 @@ export interface SettingsBridge {
   clearScreenTimeline(): Promise<{ ok: true; view: SettingsView }>;
   runDreamingNow(): Promise<
     { ok: true; report: DreamingReport; view: SettingsView } | { ok: false; error: string }
+  >;
+  listDreamingJournal?(options?: { limit?: number; kind?: string }): Promise<DreamingJournalEntryView[]>;
+  forgetDreamingJournalEntry?(entryId: string): Promise<
+    | { ok: true; entry: DreamingJournalEntryView; tombstoned: boolean; view: SettingsView }
+    | { ok: false; error: string }
+  >;
+  restoreDreamingJournalEntry?(entryId: string): Promise<
+    { ok: true; entry: DreamingJournalEntryView; view: SettingsView } | { ok: false; error: string }
   >;
   listSkills(): Promise<SkillIndexEntry[]>;
   checkConnectivity(): Promise<{ state: OfflineSettingsView; view: SettingsView }>;

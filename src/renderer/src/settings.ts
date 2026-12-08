@@ -62,6 +62,10 @@ import {
   showRecallModelStatus,
   wireMemoryManager,
 } from "./settings/memory.ts";
+import {
+  mountDreamingJournalPanelById,
+  type DreamingJournalPanelHandle,
+} from "./settings/dreamingJournalPanel.ts";
 import { showSyncPairing, wireSyncPairing } from "./settings/syncPairing.ts";
 import { showHelperModels } from "./settings/helperModels.ts";
 import { showInferenceBackend, wireInferenceBackend } from "./settings/inference.ts";
@@ -89,6 +93,7 @@ let liveSubtitlesChecked = false;
 let controlCenter: ControlCenterController | null = null;
 let phase1Panels: Phase1ControlCenterHandle | null = null;
 let phase3Panels: Phase3ControlCenterHandle | null = null;
+let dreamingJournalPanel: DreamingJournalPanelHandle | null = null;
 let meshWizardHandle: TailscaleMeshWizardHandle | null = null;
 
 function inferStationDevicePlatform(name: string): TrustLedgerPlatformKind {
@@ -356,6 +361,7 @@ function show(view: SettingsView): void {
   showListeners(view);
   showConnectors(view, show);
   showDreamingStatus(view);
+  dreamingJournalPanel?.syncView(view);
   showSyncPairing(view, show);
   showRecallModelStatus(view);
   showHelperModels(view, show);
@@ -601,6 +607,10 @@ wireSearchAndPresets(save);
 controlCenter = wireControlCenterTabs();
 phase1Panels = mountPhase1ControlCenterPanels(bridge, { onViewUpdated: show });
 phase3Panels = mountPhase3ControlCenterPanels(bridge, {
+  autoLoad: false,
+  onViewUpdated: show,
+});
+dreamingJournalPanel = mountDreamingJournalPanelById(bridge, {
   autoLoad: false,
   onViewUpdated: show,
 });

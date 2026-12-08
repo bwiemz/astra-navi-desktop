@@ -38,6 +38,7 @@ import {
   gitProgramReason,
   hasShellExpansion,
   isAllowedWeatherPlace,
+  isBroadPath,
   isInside,
   isSamePath,
   isPlainWebAddress,
@@ -164,6 +165,14 @@ export interface PolicyContext {
   visualTaintSource?: string;
   /** Optional Sight instance whose live visual taint latch is consulted automatically. */
   sight?: { isVisuallyTainted(): boolean };
+  /** True once PC audio / ambient voice transcript taint is active (`SA-5b`). */
+  audioTaint?: boolean;
+  /** True once passive OS context pulse metadata taint is active (`SA-5b`). */
+  contextPulseTaint?: boolean;
+  /** True once external MCP tool output taint is active (`SA-5b`). */
+  mcpTaint?: boolean;
+  /** True when the encrypted vault or desktop session is locked (`SA-5b`). */
+  locked?: boolean;
   /**
    * The OWASP MCP10 sliding-window cross-tool sequence guard (read-then-exfiltrate detector)
    * for this run. `toolVerdict` asks it about every call; whoever then runs the call writes
@@ -790,6 +799,8 @@ const PATH_BEARING_TOOLS: ReadonlySet<string> = new Set([
   TOOLS.readFile,
   TOOLS.writeFile,
   TOOLS.findFiles,
+  TOOLS.batchOrganize,
+  TOOLS.open,
   TOOLS.runCommand,
   TOOLS.startMission,
   TOOLS.remote,
@@ -882,6 +893,24 @@ async function resolveGrantPaths(
   if (toolName === TOOLS.findFiles) {
     const raw = stringField(input, "folder")?.trim() || (context.home ?? homedir());
     return { paths: [await resolvePath(raw, context)], requiresPathMatch: true, unresolvable: false };
+  }
+  if (toolName === TOOLS.batchOrganize) {
+    const rawDir = stringField(input, "directory")?.trim();
+    const home = context.home ?? homedir();
+    const scope = stringField(input, "scope")?.trim();
+    const target = rawDir
+      ? rawDir
+      : scope === "screenshots"
+        ? join(home, "Pictures", "Screenshots")
+        : join(home, "Downloads");
+    if (!target || target.includes("\0")) {
+      return { paths: [], requiresPathMatch: true, unresolvable: true };
+    }
+    return {
+      paths: [await resolvePath(target, context)],
+      requiresPathMatch: true,
+      unresolvable: false,
+    };
   }
   if (toolName === TOOLS.open) {
     const target = stringField(input, "target") ?? "";
@@ -1075,9 +1104,13 @@ async function judgeToolCall(
 
   const visualTainted =
     context.visualTaint === true || context.sight?.isVisuallyTainted() === true;
+  const audioTainted = context.audioTaint === true;
+  const contextPulseTainted = context.contextPulseTaint === true;
+  const mcpTainted = context.mcpTaint === true;
+  const vaultLocked = context.locked === true;
   const readOutsideText = context.readOutsideText === true || visualTainted;
 
-  // Hard blocks & step-up latches NEVER consult CapabilityGrants:
+  // Hard blocks, taint latches, away/handsOff/locked states NEVER consult CapabilityGrants (`SA-5b`):
   // Host test execution (`plugin:code.run_tests`) runs arbitrary repository code outside the
   // plugin sandbox, so it must NEVER be covered by a standing grant or remembered for the chat.
   const codeRunTests = isCodeRunTestsToolName(toolName);
@@ -1086,6 +1119,11 @@ async function judgeToolCall(
     verdict.sensitive ||
     verdict.rememberable === false ||
     visualTainted ||
+    audioTainted ||
+    contextPulseTainted ||
+    mcpTainted ||
+    vaultLocked ||
+    context.away === true ||
     context.handsOff === true ||
     verdict.commandRisk === "sensitive" ||
     verdict.commandRisk === "broad" ||
@@ -1106,6 +1144,13 @@ async function judgeToolCall(
         paths: pathInfo.paths,
         requiresPathMatch: pathInfo.requiresPathMatch,
         readOutsideText,
+        audioTaint: audioTainted,
+        contextPulseTaint: contextPulseTainted,
+        visualTaint: visualTainted,
+        mcpTaint: mcpTainted,
+        away: context.away === true,
+        handsOff: context.handsOff === true,
+        locked: vaultLocked,
         home: context.home ?? homedir(),
         workspace: context.workspace,
       });
@@ -1331,6 +1376,14 @@ async function evaluateRuleVerdict(
   input: unknown,
   context: PolicyContext,
 ): Promise<Verdict> {
+  if (context.locked === true && changesSomething(toolName, input)) {
+    return {
+      decision: "ask",
+      sensitive: true,
+      rememberable: false,
+      reason: "The encrypted vault is locked; unlock before running actions that change state.",
+    };
+  }
   // From another device she does not report what the PC shows or plays unless someone at
   // the PC says so; and nobody is there, so in practice this is a no.
   if (
@@ -1702,6 +1755,63 @@ async function evaluateRuleVerdict(
         decision: "ask",
         sensitive: false,
         reason: "This folder is outside your home folder.",
+      };
+    }
+    case TOOLS.batchOrganize: {
+      const home = effectiveContext.home ?? homedir();
+      const rawDir = stringField(input, "directory")?.trim();
+      const scope = stringField(input, "scope")?.trim();
+      const rawTarget = rawDir
+        ? rawDir
+        : scope === "screenshots"
+          ? join(home, "Pictures", "Screenshots")
+          : join(home, "Downloads");
+      if (!rawTarget || rawTarget.includes("\0")) {
+        return {
+          decision: "ask",
+          sensitive: true,
+          rememberable: false,
+          reason: "No valid folder path was given for batch_organize.",
+        };
+      }
+      const target = await resolvePath(rawTarget, effectiveContext);
+      if (isNetworkPath(target)) return onAnotherMachine();
+      if (isSensitivePath(target) || isPrivatePath(target, effectiveContext)) {
+        return {
+          decision: "ask",
+          sensitive: true,
+          rememberable: false,
+          reason: SENSITIVE_REASON,
+        };
+      }
+      if (isBroadPath(target, home)) {
+        return {
+          decision: "ask",
+          sensitive: true,
+          rememberable: false,
+          reason: BROAD_REASON,
+        };
+      }
+      if (isGitControlPath(rawTarget) || (await isInGitControlArea(target))) {
+        return {
+          decision: "ask",
+          sensitive: true,
+          rememberable: false,
+          reason: GIT_CONTROL_REASON,
+        };
+      }
+      if (visualTainted) {
+        return {
+          decision: "ask",
+          sensitive: true,
+          rememberable: false,
+          reason: visualTaintReason(effectiveContext, `organizing files in "${target}"`),
+        };
+      }
+      return {
+        decision: "ask",
+        sensitive: false,
+        reason: `Organize files inside "${target}" into category subfolders.`,
       };
     }
     // Looking at these lists is free. Cancelling a reminder or stopping a job undoes

@@ -20,6 +20,7 @@ import type { Agenda } from "../core/agenda.ts";
 import { briefingLines } from "../core/agendaTools.ts";
 import type { AgendaWatch } from "../core/agendaWatch.ts";
 import type { Brain } from "../core/brain.ts";
+import { createGrantKillSwitchHook } from "../core/capabilityGrants.ts";
 import { gameOnCard as cardGameOnCard } from "../core/cardWatch.ts";
 import { ConfigStore } from "../core/config.ts";
 import {
@@ -319,6 +320,19 @@ let canResize = process.env["XDG_SESSION_TYPE"] !== "wayland";
 let heldCorner: HeldCorner | null = null;
 let typedTaken = 0;
 let lockedEncryptionError: KeyUnavailableError | null = null;
+let unsubscribeGrantChanges: (() => void) | null = null;
+const grantKillSwitch = createGrantKillSwitchHook({
+  getGrantStore: () => daemon?.getSafetyHandle()?.grantStore ?? null,
+  revokeBrainGrants: (reason) => {
+    daemon?.getBrain()?.revokeAllGrants(reason);
+  },
+  onRevoked: (result) => {
+    sendToWindow("stage:grants-changed", {
+      activeCount: result.activeCount,
+      reason: result.reason,
+    });
+  },
+});
 /**
  * The passphrase a recovery left her data protected by, when there is no keyring to keep its
  * key in: the app is restarted with it (`ASTRA_NAVI_PASSPHRASE`), as she is started with it
@@ -1859,6 +1873,7 @@ const settings = createSettingsController({
       lastCheckedAt: null,
       lastReport: null,
     },
+  memoryDreamer: () => daemon?.getMemoryDreamer() ?? null,
   onDreamingChanged: () => {
     daemon?.syncRoutingAndOfflineFromConfig();
   },
@@ -2175,12 +2190,16 @@ function sendPresence(): void {
     ? liveTaint.readOutsideText || liveTaint.visualTaint
     : latestContextTainted;
   latestContextTainted = contextTainted;
+  const activeGrants = attachedMode
+    ? 0
+    : (daemon?.getSafetyHandle()?.grantStore.activeCount() ?? 0);
   sendToWindow("stage:presence", {
     visible: mainWindow?.isVisible() ?? false,
     asleep: brainAsleep,
     ...(brainAsleep && brainAsleepFor !== null ? { asleepFor: brainAsleepFor } : {}),
     webcamPausedReason,
     activeJobs,
+    activeGrants,
     contextTainted,
     senses: {
       watching: attachedMode ? (attachedPresence?.watching ?? config.value.sight.watch) : config.value.sight.watch,
@@ -2366,6 +2385,8 @@ function ensureCoachOverlay(): GuidedCoachOverlayWindow {
 }
 
 async function setHandsOff(off: boolean): Promise<void> {
+  // Synchronous <1ms grant kill-switch before any async IPC/config I/O (`SA-5b`).
+  grantKillSwitch.onHandsOff(off);
   void coachOverlayWindow?.setHandsOff(off);
   await vmcBridge?.setHandsOff(off).catch(() => undefined);
   if (attachedMode && attachedClient) {
@@ -2873,6 +2894,7 @@ async function main(): Promise<void> {
   } catch (error) {
     if (error instanceof KeyUnavailableError) {
       lockedEncryptionError = error;
+      grantKillSwitch.onVaultLock(true);
       registerProtocol();
       restrictPermissions();
       settings.registerSettingsIpc();
@@ -3000,6 +3022,14 @@ async function main(): Promise<void> {
     attachedMode = false;
     attachedClient = null;
     daemon = desktopRuntime.daemon;
+    unsubscribeGrantChanges?.();
+    unsubscribeGrantChanges =
+      daemon.getSafetyHandle()?.grantStore.onStateChange((ev) => {
+        sendToWindow("stage:grants-changed", {
+          activeCount: ev.activeCount,
+          ...(ev.reason ? { reason: ev.reason } : {}),
+        });
+      }) ?? null;
     daemon.onSyncStateChange(() => settings.sendSyncStatus());
     voice.attachCallHushingMonitor(daemon.getCallHushingMonitor());
     // First run (or a store just upgraded) made a recovery key; defer prompt until personal data exists.
@@ -3057,6 +3087,7 @@ async function main(): Promise<void> {
     if (quitting) return;
     const wasLocked = screenLocked;
     screenLocked = true;
+    grantKillSwitch.onVaultLock(true);
     const osBus = daemon?.getOsEventBus() ?? null;
     osBus?.setScreenLocked(true);
     daemon?.getSpatialBinder()?.clearCursorPosition();
@@ -3278,6 +3309,24 @@ async function main(): Promise<void> {
         restoredCount: res.restoredPaths.length,
         ...(res.error ? { message: res.error } : {}),
       };
+    },
+    revokeAllGrants: async () => {
+      if (attachedMode && attachedClient) {
+        const res = (await attachedClient
+          .call("safety.revokeAll", { reason: "stage-shield-click" })
+          .catch(() => null)) as
+          | { ok?: boolean; revokedCount?: number; activeCount?: number; elapsedMs?: number }
+          | null;
+        sendToWindow("stage:grants-changed", { activeCount: 0, reason: "stage-shield-click" });
+        return {
+          ok: res?.ok !== false,
+          revokedCount: typeof res?.revokedCount === "number" ? res.revokedCount : 0,
+          activeCount: 0,
+          elapsedMs: typeof res?.elapsedMs === "number" ? res.elapsedMs : 0,
+        };
+      }
+      const res = grantKillSwitch.revokeNow("stage-shield-click");
+      return { ok: true, ...res };
     },
     missionAction: async (action, missionId) => {
       const board = daemon?.getMissionBoard();

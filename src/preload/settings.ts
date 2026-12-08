@@ -21,6 +21,7 @@ import type {
   DailyRitualsSettingsPatch,
   DailyRitualsStatusView,
   DiskSpaceCheckView,
+  DreamingJournalEntryView,
   EncryptionRecoveryStatusView,
   HardwareRecommendationView,
   ListenerTargetId,
@@ -380,6 +381,19 @@ const bridge: SettingsBridge = {
   runDreamingNow: () =>
     ipcRenderer.invoke("settings:run-dreaming") as Promise<
       { ok: true; report: DreamingReport; view: SettingsView } | { ok: false; error: string }
+    >,
+  listDreamingJournal: (options?: { limit?: number; kind?: string }) =>
+    ipcRenderer.invoke("settings:dreaming-journal-list", options ?? {}) as Promise<
+      DreamingJournalEntryView[]
+    >,
+  forgetDreamingJournalEntry: (entryId: string) =>
+    ipcRenderer.invoke("settings:dreaming-journal-forget", { entryId }) as Promise<
+      | { ok: true; entry: DreamingJournalEntryView; tombstoned: boolean; view: SettingsView }
+      | { ok: false; error: string }
+    >,
+  restoreDreamingJournalEntry: (entryId: string) =>
+    ipcRenderer.invoke("settings:dreaming-journal-restore", { entryId }) as Promise<
+      { ok: true; entry: DreamingJournalEntryView; view: SettingsView } | { ok: false; error: string }
     >,
   listSkills: () => ipcRenderer.invoke("settings:list-skills") as Promise<SkillIndexEntry[]>,
   checkConnectivity: () =>

@@ -1610,11 +1610,39 @@ export function registerSafetySubsystem(
           ...(rec["allowUnderReadOutsideText"] === true
             ? { allowUnderReadOutsideText: true }
             : {}),
+          ...(rec["trustTier"] === "scoped" || rec["trustTier"] === "legacy"
+            ? { trustTier: rec["trustTier"] }
+            : {}),
+          ...(rec["callerOrigin"] === "pc-local" ||
+          rec["callerOrigin"] === "mobile" ||
+          rec["callerOrigin"] === "remote" ||
+          rec["callerOrigin"] === "peer"
+            ? { callerOrigin: rec["callerOrigin"] }
+            : {}),
+          ...(rec["away"] === true ? { away: true } : {}),
+          ...(rec["remote"] === true ? { remote: true } : {}),
           home: daemon.getEnvironment()?.home ?? homedir(),
           ...(workspaceDir ? { workspace: workspaceDir } : {}),
         };
         const grant = grantStore.issue(input);
         return { ok: true, grant };
+      },
+      "safety.revokeAll": (params, ctx) => {
+        const principal = ctx.principal?.trim();
+        if (!principal) {
+          throw new Error("safety.revokeAll requires an authenticated client principal.");
+        }
+        const rec = (typeof params === "object" && params !== null ? params : {}) as Record<
+          string,
+          unknown
+        >;
+        const reason =
+          typeof rec["reason"] === "string" && rec["reason"].trim()
+            ? rec["reason"].trim().slice(0, 120)
+            : "rpc";
+        const result = grantStore.revokeAll(reason);
+        attachedBrain?.revokeAllGrants(reason);
+        return { ok: true, ...result };
       },
       "safety.revoke": (params, ctx) => {
         const principal = ctx.principal?.trim();
