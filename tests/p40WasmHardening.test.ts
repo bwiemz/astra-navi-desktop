@@ -1129,6 +1129,86 @@ describe("Phase 4.0 H-3 — WASM Zero-Raw---dir VFS Write, Locator Pre-Spawn Re-
     expect(symCheck.reason).toMatch(/symlink/i);
   });
 
+  it("rejects a pre-existing symlink or world-readable dir at explicitScratchBase fail-closed before creating wasm-sbox", async () => {
+    const root = await makeTempDir("astra-p40-scratch-symlink-");
+    const dataDir = join(root, "sealed-data");
+    const outsideTarget = join(root, "outside-target");
+    await mkdir(dataDir, { recursive: true, mode: 0o700 });
+    await mkdir(outsideTarget, { recursive: true, mode: 0o700 });
+
+    const scratchSymlink = join(root, "scratch-link");
+    await symlink(outsideTarget, scratchSymlink);
+
+    const { privateKey } = makeEd25519KeyPair();
+    const okWasm = assembleStdoutWasiWasm(
+      `${JSON.stringify({ protocol: "astra-wasm-v1", kind: "result", ok: true, result: { ok: true } })}\n`,
+    );
+    const plugin = makeSignedManifest(okWasm, privateKey, { id: "p40-scratch-guard" });
+    const mockProbe = async () => ({
+      available: true,
+      binaryPath: "/usr/bin/wasmtime",
+      version: "51.0.1",
+      majorVersion: 51,
+      wasi02Supported: true,
+      wasi03Supported: true,
+      reason: null,
+      checkedAt: new Date().toISOString(),
+    });
+
+    // 1. Pre-existing symlink at explicitScratchBase pointing outside private dirs MUST fail closed BEFORE creating wasm-sbox!
+    const symlinkRes = await executeWasmPlugin({
+      manifest: plugin.manifest,
+      entryBytes: plugin.entryBytes,
+      action: "plugin:p40_test.run",
+      input: {},
+      settings: {},
+      policyContext: { workspace: root, privateDirs: [dataDir] },
+      platform: process.platform,
+      destinations: [],
+      allowPublicWeb: false,
+      declaresNetwork: false,
+      reservedLoopbackPorts: [],
+      timeoutMs: 5_000,
+      memoryMb: 64,
+      fuel: 50_000_000,
+      transientScratchDir: scratchSymlink,
+      probeWasmtime: mockProbe,
+    });
+    expect(symlinkRes.ok).toBe(false);
+    expect(symlinkRes.blocked).toBe(true);
+    expect(symlinkRes.reason).toMatch(/not a plain directory/i);
+    expect(existsSync(join(outsideTarget, "wasm-sbox"))).toBe(false);
+
+    // 2. On POSIX, overly permissive explicitScratchBase (e.g. 0755) MUST also fail closed BEFORE creating wasm-sbox!
+    if (process.platform !== "win32") {
+      const openScratch = join(root, "open-scratch");
+      await mkdir(openScratch, { recursive: true, mode: 0o755 });
+      await chmod(openScratch, 0o755);
+      const openRes = await executeWasmPlugin({
+        manifest: plugin.manifest,
+        entryBytes: plugin.entryBytes,
+        action: "plugin:p40_test.run",
+        input: {},
+        settings: {},
+        policyContext: { workspace: root, privateDirs: [dataDir] },
+        platform: process.platform,
+        destinations: [],
+        allowPublicWeb: false,
+        declaresNetwork: false,
+        reservedLoopbackPorts: [],
+        timeoutMs: 5_000,
+        memoryMb: 64,
+        fuel: 50_000_000,
+        transientScratchDir: openScratch,
+        probeWasmtime: mockProbe,
+      });
+      expect(openRes.ok).toBe(false);
+      expect(openRes.blocked).toBe(true);
+      expect(openRes.reason).toMatch(/0700|permissions/i);
+      expect(existsSync(join(openScratch, "wasm-sbox"))).toBe(false);
+    }
+  });
+
   it("protects dynamic loopback ports (ManagedLlamaServerBackend & ValveGsiServer) in astraListenerPorts", async () => {
     const dir = await makeTempDir("astra-p40-ports-");
     const cfgStore = new ConfigStore(join(dir, "config.json"));

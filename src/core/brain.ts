@@ -4278,6 +4278,8 @@ export class Brain {
             : true;
         if (lanBlocked) this.lanOwnerHandoffBlocked = true;
         this.deps.engine.markSessionLocalOnly?.({ cloudOnly: !lanBlocked });
+      } else if (lanOwnerHandoffBlocked === true) {
+        this.lanOwnerHandoffBlocked = true;
       }
     })();
     return this.savedConversationLoad;

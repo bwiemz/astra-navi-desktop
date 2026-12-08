@@ -1519,8 +1519,15 @@ async function assertOwnStagingDir(dir: string): Promise<void> {
   if (info.isSymbolicLink() || !info.isDirectory()) {
     throw new Error(`Refused WASM transient scratch path "${dir}": not a plain directory.`);
   }
-  if (typeof process.getuid === "function" && info.uid !== process.getuid()) {
-    throw new Error(`Refused WASM transient scratch path "${dir}": belongs to another user.`);
+  if (typeof process.getuid === "function") {
+    if (info.uid !== process.getuid()) {
+      throw new Error(`Refused WASM transient scratch path "${dir}": belongs to another user.`);
+    }
+    if ((info.mode & 0o077) !== 0) {
+      throw new Error(
+        `Refused WASM transient scratch path "${dir}": permissions 0${(info.mode & 0o777).toString(8)} expose scratch to other users (expected 0700).`,
+      );
+    }
   }
 }
 
@@ -1595,8 +1602,22 @@ async function stageWasmInTransientScratch(options: {
   if (privateRuntimeDir) {
     await ensurePrivateRuntimeDir(privateRuntimeDir);
   } else {
-    await mkdir(stagingParent, { recursive: true, mode: 0o700 });
-    await assertOwnStagingDir(stagingParent);
+    const resolvedBase = resolve(explicitScratchBase);
+    for (const dir of [resolvedBase, stagingParent]) {
+      let exists = false;
+      try {
+        await lstat(dir);
+        exists = true;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+          throw err;
+        }
+      }
+      if (!exists) {
+        await mkdir(dir, { recursive: true, mode: 0o700 });
+      }
+      await assertOwnStagingDir(dir);
+    }
   }
 
   const runDir = join(stagingParent, `run-${randomBytes(8).toString("hex")}`);

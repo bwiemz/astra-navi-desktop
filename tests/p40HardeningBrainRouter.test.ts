@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChatHistoryItem, ChatSessionModelFunctions } from "node-llama-cpp";
@@ -710,6 +710,116 @@ describe("Phase 4.0 H-5a: Split cloudEgressBlocked vs lanOwnerHandoffBlocked (Pa
     expect(handoff.isSessionBlocked().blocked).toBe(true);
     const blockedLock = handoff.onPcLocked({ summary: "Must fail closed." });
     expect(blockedLock).toMatchObject({ ok: false, blocked: true });
+  });
+
+  it("restores persisted lanOwnerHandoffBlocked=true across restart even when localOnly=false and readOutsideText=false", async () => {
+    const dir = await makeTempDir("astra-p40-handoff-reload-");
+    const config = new ConfigStore(join(dir, "config.json"));
+    await config.load();
+    const memory = new MemoryStore(join(dir, "memory.json"));
+    await memory.load();
+
+    const historyFile = join(dir, "history.json");
+    await writeFile(
+      historyFile,
+      JSON.stringify({
+        version: 2,
+        localOnly: false,
+        lanOwnerHandoffBlocked: true,
+        items: [
+          { type: "user", text: "Check my KeePassXC entry." },
+          { type: "model", response: ["[[calm]] Standing by."] },
+        ],
+        turnTaints: [{ outsideText: false, visualTaint: false }],
+      }),
+      "utf8",
+    );
+
+    const engine = new LocalEngine({
+      modelCallGate: consentGivenGate(),
+      modelsDir: join(dir, "models"),
+      choice: "standard",
+      contextSize: 8192,
+      idleUnloadMs: 0,
+      onStatus: () => undefined,
+    });
+    cleanups.push(() => engine.dispose());
+    let history: ChatHistoryItem[] = [];
+    const engineAny = engine as unknown as {
+      getHistory: () => ChatHistoryItem[];
+      setHistory: (items: ChatHistoryItem[]) => void;
+      session: () => Promise<{
+        prompt: (
+          text: string,
+          opts?: { functions?: ChatSessionModelFunctions; onTextChunk?: (d: string) => void },
+        ) => Promise<string>;
+        decide: () => Promise<{ claimed: { value: number } }>;
+      }>;
+      anchor: () => Promise<void>;
+      unload: () => Promise<void>;
+    };
+    engineAny.getHistory = () => [...history];
+    engineAny.setHistory = (items) => {
+      history = items.filter((i) => i.type !== "system");
+    };
+    engineAny.anchor = async () => undefined;
+    engineAny.unload = async () => undefined;
+    engineAny.session = async () => ({
+      prompt: async (text, opts) => {
+        const reply = "[[calm]] Standing by.";
+        opts?.onTextChunk?.(reply);
+        history.push({ type: "user", text }, { type: "model", response: [reply] });
+        return reply;
+      },
+      decide: async () => ({ claimed: { value: 0 } }),
+    });
+
+    const brain = new Brain({
+      engine,
+      memory,
+      config,
+      environment: makeEnv(dir),
+      historyFile,
+      emit: () => undefined,
+    });
+    cleanups.push(() => brain.dispose());
+
+    const handoff = new HandoffContinuityManager({
+      getSessionPrivacy: () => {
+        const privacy = brain.getSessionPrivacyState();
+        return {
+          cloudEgressBlocked: privacy.cloudEgressBlocked,
+          lanOwnerHandoffBlocked: privacy.lanOwnerHandoffBlocked,
+          sessionReadLocalOnly: privacy.lanOwnerHandoffBlocked,
+          tainted: Boolean(
+            privacy.readOutsideText ||
+              privacy.visualTaint ||
+              privacy.audioTaint ||
+              privacy.contextPulseTaint ||
+              privacy.exclusionPolicyHit,
+          ),
+          readOutsideText: privacy.readOutsideText,
+          visualTaint: privacy.visualTaint,
+          audioTaint: privacy.audioTaint,
+          contextPulseTaint: privacy.contextPulseTaint,
+          exclusionPolicyHit: privacy.exclusionPolicyHit,
+        };
+      },
+    });
+
+    // Reload saved history on a benign post-restart turn
+    brain.send("Hello after restart.");
+    await brain.whenIdle();
+
+    const reloadedPrivacy = brain.getSessionPrivacyState();
+    expect(reloadedPrivacy.readOutsideText).toBe(false);
+    expect(reloadedPrivacy.cloudEgressBlocked).toBe(false);
+    expect(reloadedPrivacy.lanOwnerHandoffBlocked).toBe(true);
+    expect(handoff.isSessionBlocked().blocked).toBe(true);
+    expect(handoff.onPcLocked({ summary: "Must stay blocked after restart" })).toMatchObject({
+      ok: false,
+      blocked: true,
+    });
   });
 });
 
