@@ -48,7 +48,13 @@ import {
 import { scrubTextForCloud } from "./hybridPipeline.ts";
 import { withoutSecrets, type Learner, type ToolRecord } from "./learner.ts";
 import type { EnvironmentFacts } from "./environment.ts";
-import type { MemoryStore, ProvenanceClass } from "./memory.ts";
+import {
+  isOwnerRecallCue,
+  lexicalTrigramRecall,
+  selectRelevantPreferencesForTurn,
+  type MemoryStore,
+  type ProvenanceClass,
+} from "./memory.ts";
 import type { MemoryConnectorManager } from "./memoryConnectors/index.ts";
 import { EscalationRefusedError } from "./cascade.ts";
 import { MoodStream } from "./moodStream.ts";
@@ -101,7 +107,11 @@ import {
   ToolLoopGuard,
 } from "./grammarGuard.ts";
 import { clipForTrace, type TracedCall, type TracedCheck, type TurnTrace } from "./trace.ts";
-import { applyTurnOutcomeHonesty, type TurnHookContext } from "./turnHooks.ts";
+import {
+  applyTurnOutcomeHonesty,
+  isDeterministicReadOnlyCacheDispatch,
+  type TurnHookContext,
+} from "./turnHooks.ts";
 import {
   AWAY_MARK,
   buildSystemPrompt,
@@ -358,6 +368,10 @@ interface QueuedMessage {
   retold?: boolean;
   /** A second attempt at something she said she had looked up, or answered without looking. */
   lookup?: boolean;
+  /** Bounded 1-shot recovery turn after a normal user turn produced no visible text. */
+  emptyRetry?: boolean;
+  /** True when the original empty user turn already succeeded with a tool call. */
+  emptyRetryHadTools?: boolean;
   /** Announcement carrying untrusted external text (e.g. email/notice) requiring quarantine (F6.2). */
   outsideText?: boolean;
   /** Announcement carrying text read off pictures of these windows (her screen watch). */
@@ -2045,7 +2059,8 @@ export class Brain {
         antiCheatLockedNow;
       let assertOffMachineClipboardAllowed: ((sanitizedText: string) => Promise<void>) | null = null;
       const buildBuiltInTools = (host: ToolHost): ChatSessionModelFunctions =>
-        message.event && !message.correction
+        (message.event && !message.correction) ||
+        (message.emptyRetry === true && message.emptyRetryHadTools === true)
           ? {}
           : adaptBuiltInToolsForAddress(
               {
@@ -2196,6 +2211,11 @@ export class Brain {
                 visualTaint: visualTaintedNow,
                 dryRun: turnDryRun,
                 antiCheatLocked: antiCheatLockedNow,
+                antiCheatGuard:
+                  deps.desktop?.antiCheatGuard ?? deps.hands?.antiCheatGuard ?? null,
+                sequenceGuard: this.sequenceGuard,
+                sequenceSession: CONVERSATION_SEQUENCE_SESSION,
+                policyContext: this.toolHost().policy(),
               },
             }
           : null;
@@ -2203,9 +2223,17 @@ export class Brain {
       if (hookCtx && hookPipeline) {
         const routed = await hookPipeline.runBeforeRoute(hookCtx);
         routedOfferedOverride = routed.offeredTools;
-        // R-3 Security Gate: NEVER short-circuit a semantic cache hit before `guarded()`,
-        // `ToolSequenceGuard`, `ActionLog`, and visualTaint/away/dryRun/antiCheat bypasses!
-        if (!cacheBypassActive && hookCtx.cachedHit?.hit && hookCtx.cachedHit.tool) {
+        // R-3 / P4-1 Security Gate: NEVER short-circuit a semantic cache hit before `guarded()`,
+        // `ToolSequenceGuard`, `AntiCheatBoundaryGuard`, `ActionLog`, and read-only enforcement!
+        if (
+          !cacheBypassActive &&
+          hookCtx.cachedHit?.hit &&
+          hookCtx.cachedHit.tool &&
+          isDeterministicReadOnlyCacheDispatch(
+            hookCtx.cachedHit.tool,
+            hookCtx.cachedHit.args ?? {},
+          )
+        ) {
           const guardedResult = await dispatchCachedToolThroughGates(
             hookCtx.cachedHit.tool,
             hookCtx.cachedHit.args ?? {},
@@ -2456,7 +2484,8 @@ export class Brain {
       // cannot be carried out. A correction is the exception: it exists to make her act.
       const builtInUsual = buildBuiltInTools(host);
       const usual: ChatSessionModelFunctions =
-        message.event && !message.correction
+        (message.event && !message.correction) ||
+        (message.emptyRetry === true && message.emptyRetryHadTools === true)
           ? {}
           : {
               ...builtInUsual,
@@ -2608,7 +2637,12 @@ export class Brain {
       await deps.engine.anchor(functions, signal);
       if (signal.aborted) return;
       const notes =
-        message.event || activeLocality?.leavesMachine ? null : await this.notesFor(message.text);
+        message.event || activeLocality?.leavesMachine
+          ? null
+          : await this.notesFor(message.text, {
+              leavesMachine: activeLocality?.leavesMachine === true,
+              tainted: this.readOutsideText || visualTaintedNow,
+            });
       if (signal.aborted) return;
       // Counted as shown only now that the message carrying them is really being sent.
       for (const key of notes?.keys ?? []) this.notesGiven.add(key);
@@ -2841,7 +2875,8 @@ export class Brain {
       if (signal.aborted) promptController.abort();
       else signal.addEventListener("abort", () => promptController.abort(), { once: true });
       const promptBegan = Date.now();
-      await session.prompt(prompt, {
+      let receivedTextChunk = false;
+      const rawPromptReturn: unknown = await session.prompt(prompt, {
         ...(bias
           ? {
               tokenBias: () => (thinking ? bias.off : bias.on),
@@ -2863,10 +2898,13 @@ export class Brain {
         topP: 0.9,
         topK: 40,
         // Spoken replies should start quickly, so she thinks less before them.
+        // Bounded 1-shot empty-reply recovery skips thinking tokens so output goes straight to text.
         budgets: {
-          thoughtTokens: message.spoken
-            ? Math.min(96, deps.config.value.thinkingTokens)
-            : deps.config.value.thinkingTokens,
+          thoughtTokens: message.emptyRetry
+            ? 0
+            : message.spoken
+              ? Math.min(96, deps.config.value.thinkingTokens)
+              : deps.config.value.thinkingTokens,
         },
         ...({ beforeModelStep } as Record<string, unknown>),
         onFunctionCallParamsChunk: (chunk) => {
@@ -2877,6 +2915,7 @@ export class Brain {
           }
         },
         onTextChunk: (chunk) => {
+          receivedTextChunk = true;
           this.openReply();
           this.moodStream.push(chunk);
         },
@@ -2896,6 +2935,7 @@ export class Brain {
         toolsDone: this.toolsDone,
         actionsRun: this.actionsRun,
         refused: this.turnRefused,
+        handsOff: deps.config.value.handsOff,
         hadNotes: notes !== null,
         onScreen,
         turnsSinceTool: this.turnsSinceTool,
@@ -3013,6 +3053,59 @@ export class Brain {
         if (!this.replyHasText) {
           deps.emit({ type: "caution", message: effectiveMessageText.slice(0, 600) });
         }
+      }
+      // P4-1 (3): Bounded 1-shot empty-reply recovery for normal user turns (fixes empty
+      // outputs after thinking budget exhaustion or post-tool empty completions without
+      // infinite retry loops). Non-streaming test stubs returning visible text are ignored.
+      const hasVisibleNonStreamReturn =
+        !receivedTextChunk &&
+        typeof rawPromptReturn === "string" &&
+        stripThinkingBlocks(rawPromptReturn)
+          .replace(/\[\[\s*[a-z]{3,14}\s*\]\]/gi, " ")
+          .trim().length > 0;
+      if (
+        !signal.aborted &&
+        !message.event &&
+        !message.correction &&
+        !message.emptyRetry &&
+        !this.replyHasText &&
+        !hasVisibleNonStreamReturn &&
+        !this.turnRefused &&
+        !followUps.some((followUp) => followUp.correction !== undefined) &&
+        !this.backlog.some((waiting) => !waiting.event)
+      ) {
+        const recoveryBase =
+          this.toolsDone > 0
+            ? message.spoken
+              ? "Your last reply came out empty after running a tool, so Captain heard nothing. Answer Captain's last message now using the tool result you already have, in one or two plain spoken sentences without code blocks or lists."
+              : "Your last reply came out empty after running a tool, so Captain saw nothing. Answer Captain's last message directly now using the tool result you already have."
+            : message.spoken
+              ? "Your last reply came out empty, so Captain heard nothing. Answer Captain's last message directly now in one or two plain spoken sentences without code blocks or lists."
+              : "Your last reply came out empty, so Captain saw nothing. Answer Captain's last message directly now.";
+        const recoveryText = replaceInternalCaptain(
+          recoveryBase,
+          deps.config.value.character.userAddress,
+        );
+        falseClaim = true;
+        this.backlog.unshift({
+          text: recoveryText,
+          spoken: message.spoken,
+          event: true,
+          correction: true,
+          emptyRetry: true,
+          emptyRetryHadTools: this.toolsDone > 0,
+          ...(message.taskId !== undefined ? { taskId: message.taskId } : {}),
+          ...(message.ticket ? { ticket: message.ticket } : {}),
+          ...(message.modelOverride ? { modelOverride: message.modelOverride } : {}),
+          ...(message.cloudConsent !== undefined ? { cloudConsent: message.cloudConsent } : {}),
+          ...(message.cloudConsentTarget !== undefined
+            ? { cloudConsentTarget: message.cloudConsentTarget }
+            : {}),
+          ...(message.allowHistoryTransfer !== undefined
+            ? { allowHistoryTransfer: message.allowHistoryTransfer }
+            : {}),
+          ...(message.dryRun !== undefined ? { dryRun: message.dryRun } : {}),
+        });
       }
       // What this reply used stays on offer for the next few, and so does what was
       // picked out for it: "and the other one?" names nothing.
@@ -3163,7 +3256,16 @@ export class Brain {
         }
       }
       if (hookCtx && hookPipeline && !signal.aborted) {
+        const visualTaintCommit =
+          this.visualTaint !== null || deps.desktop?.sight?.isVisuallyTainted?.() === true;
+        const antiCheatCommit =
+          deps.desktop?.antiCheatGuard?.isVirtualHidLocked?.() === true ||
+          deps.hands?.antiCheatGuard?.isVirtualHidLocked?.() === true;
         hookCtx.usedTools = this.turnTools.map((record) => record.tool);
+        hookCtx.tracedCalls = [...this.tracedCalls];
+        hookCtx.readOutsideText = this.readOutsideText || visualTaintCommit;
+        hookCtx.flags.visualTaint = visualTaintCommit;
+        hookCtx.flags.antiCheatLocked = antiCheatCommit;
         hookCtx.replyText = this.replyText;
         hookCtx.falseClaim = falseClaim;
         await hookPipeline.runBeforeCommit(hookCtx);
@@ -3571,12 +3673,21 @@ export class Brain {
    */
   private async notesFor(
     text: string,
+    options: { leavesMachine?: boolean; tainted?: boolean } = {},
   ): Promise<{ text: string; keys: string[]; usedLocalOpenLoops?: boolean } | null> {
-    const { recall, openLoops } = this.deps;
+    if (options.leavesMachine === true) return null;
+    const { recall, openLoops, memory, episodic } = this.deps;
     const userAddress = this.deps.config.value.character.userAddress;
+    const activeExclusion =
+      this.exclusionPolicy ??
+      memory?.getExclusionPolicy?.() ??
+      this.deps.engine.getExclusionPolicy?.() ??
+      null;
     const trimmed = text.trim();
     const sections: string[] = [];
     const keys: string[] = [];
+    const includedIds = new Set<string>();
+    const quietRecall = Boolean((recall as { quiet?: boolean } | undefined)?.quiet);
 
     if (recall) {
       let recallQuery: string | null = null;
@@ -3596,16 +3707,91 @@ export class Brain {
           patienceMs: NOTES_PATIENCE_MS,
           allowLexicalFallback: this.deps.offlineCoordinator?.shouldUseLexicalFallback() === true,
         });
-        const keyOf = (memory: { id: string; updatedAt: string }): string =>
-          `${memory.id}@${memory.updatedAt}`;
-        const fresh = found.filter(({ memory }) => !this.notesGiven.has(keyOf(memory)));
+        const keyOf = (item: { id: string; updatedAt: string }): string =>
+          `${item.id}@${item.updatedAt}`;
+        const fresh = found.filter(({ memory: item }) => !this.notesGiven.has(keyOf(item)));
         if (fresh.length > 0) {
           const described = describeRecalled(fresh, userAddress);
           if (process.env["AI_CHAN_DEBUG"]) {
             console.log(`\n[brain] notes brought back:\n${described}`);
           }
           sections.push(described);
-          keys.push(...fresh.map(({ memory }) => keyOf(memory)));
+          for (const { memory: item } of fresh) {
+            keys.push(keyOf(item));
+            includedIds.add(item.id);
+          }
+        }
+      }
+    }
+
+    // P4-1 (1): Recency-safe formatting, units, diet & constraint preference reminder.
+    // Keeps `skipKinds: ["profile", "preference"]` above so generic profile dumps never bloat
+    // turns, while surfacing a concise 1-line clean preference reminder relevant to this turn.
+    if (memory && trimmed.length > 0) {
+      const relevantPrefs = selectRelevantPreferencesForTurn(memory.all(), trimmed, {
+        exclusionPolicy: activeExclusion,
+        limit: 2,
+      });
+      if (relevantPrefs.length > 0) {
+        const prefSummary = relevantPrefs
+          .map((item) => replaceInternalCaptain(item.text, userAddress).replace(/\s+/g, " ").trim())
+          .filter(Boolean)
+          .join(" | ")
+          .slice(0, 260);
+        if (prefSummary.length > 0) {
+          sections.push(`- (preference) ${prefSummary}`);
+        }
+      }
+    }
+
+    // P4-1 (2): Fast zero-VRAM lexical/trigram lookup for owner equipment, environment, or past
+    // fixes against clean local Memory & EpisodicGraph (skipped when off-machine, tainted, or quiet).
+    if (!options.tainted && !quietRecall && trimmed.length > 0 && isOwnerRecallCue(trimmed)) {
+      const maxAutoInject = 2;
+      let autoInjected = 0;
+      if (memory) {
+        const lexicalHits = lexicalTrigramRecall(trimmed, memory.all(), {
+          exclusionPolicy: activeExclusion,
+          limit: maxAutoInject,
+          skipKinds: ["profile", "preference"],
+          excludeIds: includedIds,
+        });
+        if (lexicalHits.length > 0) {
+          sections.push(describeRecalled(lexicalHits, userAddress));
+          for (const { memory: item } of lexicalHits) {
+            keys.push(`${item.id}@${item.updatedAt}`);
+            includedIds.add(item.id);
+          }
+          autoInjected += lexicalHits.length;
+        }
+      }
+      if (episodic && autoInjected < maxAutoInject) {
+        const epHits = episodic
+          .queryEpisodes({
+            query: trimmed,
+            limit: maxAutoInject - autoInjected + 2,
+            includeInvalidated: false,
+            includeOutsideTainted: false,
+            includeLocalOnly: false,
+            exclusionPolicy: activeExclusion ?? undefined,
+          })
+          .filter(
+            (ep) =>
+              ep.provenanceClass !== "outside_tainted" &&
+              ep.provenanceClass !== "imported" &&
+              ep.passiveOsEvent !== true &&
+              ep.localOnly !== true,
+          )
+          .slice(0, maxAutoInject - autoInjected);
+        for (const ep of epHits) {
+          const summary = replaceInternalCaptain(ep.summary, userAddress)
+            .replace(/\s+/g, " ")
+            .trim()
+            .slice(0, 220);
+          if (summary.length > 0) {
+            sections.push(`- (episode) ${summary}`);
+            autoInjected += 1;
+          }
         }
       }
     }

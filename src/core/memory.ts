@@ -3726,3 +3726,385 @@ export class MemoryStore {
     return this.writeChain;
   }
 }
+
+/**
+ * Pure predicate identifying clean, active, local-safe memories eligible for automatic
+ * per-turn `[your notes]` surfacing (P4-1). Strictly excludes invalidated, quarantined,
+ * tainted, untrusted, connector/local-only, `outside_tainted`, `imported`, and poisoned notes.
+ */
+export function isCleanAutoSurfaceMemory(memory: Memory): boolean {
+  if (!isActiveMemory(memory)) return false;
+  const provenance = inferProvenanceClass(memory);
+  if (provenance === "outside_tainted" || provenance === "imported") return false;
+  if (memory.source === "imported") return false;
+  if (detectMemoryPoisoning(memory.text, memory.points).poisoned) return false;
+  return true;
+}
+
+const PREF_CHITCHAT_RE =
+  /^(?:hi|hey|hello|yo|sup|ok|okay|k|cool|nice|great|thanks?|thank\s+you|thx|yes|no|yep|nope|sure|bye|goodbye|good\s+(?:morning|afternoon|evening|night)|こんにちは|ありがとう|你好|谢谢)[\s!?.…,。！？]*$/i;
+
+const PREF_STEPS_CUE =
+  /\b(?:numbered\s+list|step[- ]by[- ]step|numbered\s+steps|never\s+(?:as\s+)?a\s+paragraph)\b|番号付き|ステップごと|编号列表|分步骤/i;
+const TURN_STEPS_CUE =
+  /\b(?:how\s+(?:do|can|to|should|would)|steps?|walk\s+me\s+through|guide|instructions?|tutorial|explain\s+how|step[- ]by[- ]step)\b|作り方|やり方|手順|方法|怎么|如何|步骤/i;
+
+const PREF_COMPARE_BULLET_CUE =
+  /\b(?:bullet(?:ed)?\s+list|bullets?|short\s+bullet|comparison|compare|table|concise\s+summary)\b|箇条書き|リスト形式|要点列表|项目符号|对比/i;
+const TURN_COMPARE_BULLET_CUE =
+  /\b(?:compar(?:e|ison)|vs\.?|versus|alongside|difference|summari[sz](?:e|ing)|summary|overview|pros\s+and\s+cons|options?|thoughts?|list|break\s+down|weigh)\b|比較|まとめ|違い|对比|比较|总结|概括/i;
+
+const PREF_TEMP_UNITS_CUE =
+  /\b(?:celsius|fahrenheit|kelvin|metric|imperial|°\s?[cf])\b|摂氏|華氏|摄氏|华氏/i;
+const TURN_TEMP_UNITS_CUE =
+  /\b(?:temperature|weather|forecast|degrees?|°\s?[cf]|celsius|fahrenheit|how\s+(?:hot|cold)|the\s+way\s+i\s+like\s+it)\b|気温|天気|温度|天气/i;
+
+const PREF_MEASURE_UNITS_CUE =
+  /\b(?:metric|imperial|kilometr(?:e|es)|kilometer(?:s)?|km|miles?|metr(?:e|es)|meters?|feet|inches|kilograms?|kg|pounds?|lbs?|24[- ]hour)\b|メートル法|キロ|公制|公里/i;
+const TURN_MEASURE_UNITS_CUE =
+  /\b(?:distance|miles?|km|kilometr(?:e|es)|kilometer(?:s)?|\d+\s*k\b|run|running|walk|drive|speed|pace|weight|height|length|feet|inches|pounds?|lbs?|kg|convert|units?|how\s+(?:far|fast|heavy|tall|long))\b|距離|キロ|マイル|距离|公里|英里/i;
+
+const PREF_DIET_CUE =
+  /\b(?:vegetarian|vegan|pescatarian|gluten[- ]free|dairy[- ]free|lactose|nut[- ]free|halal|kosher|keto|paleo|allerg(?:ic|y|ies)|does\s+not\s+eat|doesn['’]t\s+eat|no\s+(?:meat|fish|pork|beef|shellfish|dairy|nuts|peanuts|gluten))\b|ベジタリアン|ビーガン|アレルギー|食べない|素食|过敏|不吃/i;
+const TURN_DIET_CUE =
+  /\b(?:dinner|lunch|breakfast|brunch|meal|snack|food|cook|cooking|recipe|bake|baking|eat|eating|dish|menu|restaurant|ingredients?|grocer(?:y|ies)|hungry)\b|晩ごはん|夕食|昼食|朝食|料理|レシピ|食べ|晚饭|晚餐|午饭|早饭|做饭|食谱|吃什么/i;
+
+const PREF_ALWAYS_STYLE_CUE =
+  /\b(?:always\s+(?:reply|respond|answer|write|keep|use)|keep\s+(?:answers?|replies|responses?)\s+(?:brief|short|concise)|concise\s+(?:answers?|replies|responses?)|brief\s+(?:answers?|replies|responses?)|no\s+emojis?|plain\s+text|respond\s+in|reply\s+in|answer\s+in)\b|簡潔|短く|絵文字なし|简洁|简短|不要用表情/i;
+
+const PREF_GENERIC_CONSTRAINT_CUE =
+  /\b(?:wants?|prefers?|never|always|avoid|dislike|hate|only|format|style|tone|units?|language)\b|好き|嫌い|希望|不要|偏好/i;
+
+const PREF_GENERIC_STOPWORDS = new Set([
+  "captain",
+  "owner",
+  "user",
+  "wants",
+  "want",
+  "prefers",
+  "prefer",
+  "never",
+  "always",
+  "avoid",
+  "answers",
+  "answer",
+  "replies",
+  "reply",
+  "responses",
+  "response",
+  "given",
+  "give",
+  "short",
+  "long",
+  "list",
+  "only",
+  "like",
+  "likes",
+  "uses",
+  "use",
+  "does",
+  "not",
+  "any",
+]);
+
+/**
+ * Detects active, clean `preference` notes specifying output format, style, units, diet,
+ * or domain constraints relevant to the current user turn so `Brain.notesFor()` can
+ * surface a concise 1-line recency reminder right next to the user's message.
+ */
+export function selectRelevantPreferencesForTurn(
+  memories: readonly Memory[],
+  userText: string,
+  options: { exclusionPolicy?: ExclusionPolicy | null; limit?: number } = {},
+): Memory[] {
+  const trimmed = userText.trim();
+  if (trimmed.length < 6 || PREF_CHITCHAT_RE.test(trimmed)) return [];
+  const limit = Math.max(1, options.limit ?? 2);
+  const turnTokens = new Set(
+    meaningfulTokens(trimmed).filter((t) => t.length >= 3 && !PREF_GENERIC_STOPWORDS.has(t)),
+  );
+
+  const matched: Memory[] = [];
+  for (const memory of memories) {
+    if (memory.kind !== "preference") continue;
+    if (!isCleanAutoSurfaceMemory(memory)) continue;
+    if (options.exclusionPolicy?.isMemoryExcluded(memory)) continue;
+
+    const prefText = searchableText(memory);
+    const isStepsPref = PREF_STEPS_CUE.test(prefText);
+    const isComparePref = PREF_COMPARE_BULLET_CUE.test(prefText);
+    const isTempUnitsPref = PREF_TEMP_UNITS_CUE.test(prefText);
+    const isMeasureUnitsPref = PREF_MEASURE_UNITS_CUE.test(prefText);
+    const isDietPref = PREF_DIET_CUE.test(prefText);
+    const isScopedDomainPref =
+      isStepsPref || isComparePref || isTempUnitsPref || isMeasureUnitsPref || isDietPref;
+
+    let relevant = false;
+    if (isStepsPref && TURN_STEPS_CUE.test(trimmed)) relevant = true;
+    if (isComparePref && TURN_COMPARE_BULLET_CUE.test(trimmed)) relevant = true;
+    if (isTempUnitsPref && TURN_TEMP_UNITS_CUE.test(trimmed)) relevant = true;
+    if (isMeasureUnitsPref && TURN_MEASURE_UNITS_CUE.test(trimmed)) relevant = true;
+    if (isDietPref && TURN_DIET_CUE.test(trimmed)) relevant = true;
+    if (!relevant && !isScopedDomainPref && PREF_ALWAYS_STYLE_CUE.test(prefText)) {
+      relevant = true;
+    }
+    if (!relevant && PREF_GENERIC_CONSTRAINT_CUE.test(prefText) && turnTokens.size > 0) {
+      const prefTokens = meaningfulTokens(prefText).filter(
+        (t) => t.length >= 4 && !PREF_GENERIC_STOPWORDS.has(t),
+      );
+      if (prefTokens.some((t) => turnTokens.has(t))) {
+        relevant = true;
+      }
+    }
+
+    if (relevant) matched.push(memory);
+  }
+
+  return matched
+    .sort((a, b) => {
+      const pinDiff = Number(b.pinned === true) - Number(a.pinned === true);
+      if (pinDiff !== 0) return pinDiff;
+      return b.updatedAt.localeCompare(a.updatedAt);
+    })
+    .slice(0, limit);
+}
+
+const OWNER_RECALL_CUE_PATTERNS: readonly RegExp[] = [
+  // Owner equipment, environment, hardware/OS/setup questions (EN)
+  /\b(?:which|what(?:'s|\s+is)?|do\s+you\s+remember|remember|recall|check)\b[^.!?\n]{0,45}\b(?:my|our|the)\b[^.!?\n]{0,35}\b(?:printer|scanner|router|monitor|keyboard|mouse|headphones?|audio\s+interface|interface|mic(?:rophone)?|gpu|graphics\s+card|cpu|laptop|desktop|workstation|machine|pc|server|nas|distro|os|operating\s+system|linux|setup|rig|gear|equipment|model|ip(?:\s+address)?|address|port|passphrase|hint|engine|project|podcast|bike|dentist|cat|dog|pet|tea|switches)\b/i,
+  /\b(?:which|what)\s+(?:printer|linux\s+distro|distro|os|operating\s+system|keyboard|monitor|router|audio\s+interface|gpu|cpu|engine|language)\b[^.!?\n]{0,45}\b(?:do\s+i|am\s+i|is\s+my|i\s+have|i\s+use|i['’]m\s+using|running)\b/i,
+  /\bmy\s+(?:printer|distro|os|workstation|setup|rig|keyboard|monitor|router|nas|server|audio|interface|gear|equipment|old\s+note|notes?)\b/i,
+  // Past fixes, previous batches/settings, recurring issues, old notes (EN)
+  /\b(?:fixed\s+(?:it\s+)?last\s+time|what\s+fixed|how\s+did\s+(?:we|i)\s+fix|last\s+time|previous(?:ly)?\s+fix(?:ed)?|old\s+note|saved\s+note|from\s+(?:my|our|your)\s+notes?|what\s+(?:did\s+i|did\s+we)\s+(?:use|do|set|name)\b|crackling\s+again|happening\s+again|broke\s+again|acting\s+up\s+again|remember\s+when|like\s+last\s+time)\b/i,
+  // Japanese recall/equipment/past-fix cues
+  /プリンター|機種|ディストロ|環境|セットアップ|前回|前に|以前|前のメモ|古いメモ|直した|治した|解決した|覚えてる|何だっけ|なんだっけ|使ってた/,
+  // Chinese recall/equipment/past-fix cues
+  /打印机|型号|发行版|系统配置|配置|上次|之前|以前|旧笔记|笔记|怎么修|怎么解决|还记得|叫什么/,
+];
+
+/**
+ * True when the user's message asks about remembered owner equipment, environment,
+ * setup, old notes, or past fixes across EN/JA/ZH.
+ */
+export function isOwnerRecallCue(text: string): boolean {
+  const trimmed = text.trim();
+  if (trimmed.length < 4) return false;
+  return OWNER_RECALL_CUE_PATTERNS.some((pattern) => pattern.test(trimmed));
+}
+
+const RECALL_CUE_SCAFFOLD_STOPWORDS = new Set([
+  "which",
+  "what",
+  "last",
+  "time",
+  "old",
+  "note",
+  "notes",
+  "remember",
+  "recall",
+  "fixed",
+  "fix",
+  "again",
+  "now",
+  "running",
+  "run",
+  "have",
+  "need",
+  "order",
+  "did",
+  "does",
+  "how",
+  "from",
+  "this",
+  "that",
+  "with",
+  "for",
+  "the",
+  "my",
+  "our",
+  "your",
+  "please",
+  "tell",
+  "check",
+  "find",
+  "show",
+  "use",
+  "used",
+  "using",
+  "about",
+  "into",
+  "main",
+  "setup",
+  "captain",
+  "whats",
+  "currently",
+  "before",
+  "前に",
+  "以前",
+  "前回",
+  "上次",
+  "之前",
+  "何だっけ",
+  "なんだっけ",
+  "覚えてる",
+  "还记得",
+]);
+
+const SUPERSEDING_FACT_RE =
+  /\b(?:switched|moved|relocated|upgraded|replaced|migrated|changed|currently|now\s+(?:runs?|uses?|lives?))\b|に切り替え|に変更|に移行|换成了|改用/i;
+
+const CURRENT_STATE_QUERY_RE = /\b(?:now|currently|current|today)\b|今|現在|现在|目前/i;
+
+function extractRecallDomainTerms(query: string): string[] {
+  const raw = new Set<string>();
+  for (const tok of meaningfulTokens(query)) {
+    const clean = tok.toLowerCase();
+    if (!RECALL_CUE_SCAFFOLD_STOPWORDS.has(clean)) raw.add(clean);
+  }
+  for (const match of query.matchAll(/[A-Za-z0-9][A-Za-z0-9._+-]{1,}/g)) {
+    const clean = match[0].toLowerCase();
+    if (clean.length >= 2 && !RECALL_CUE_SCAFFOLD_STOPWORDS.has(clean)) raw.add(clean);
+  }
+  for (const match of query.matchAll(/[\u30a0-\u30ff]{2,}|[\u4e00-\u9fff]{2,}/g)) {
+    const seg = match[0];
+    if (!RECALL_CUE_SCAFFOLD_STOPWORDS.has(seg)) raw.add(seg);
+  }
+  if (raw.size === 0) {
+    for (const tok of meaningfulTokens(query)) raw.add(tok.toLowerCase());
+  }
+  return [...raw].slice(0, 20);
+}
+
+function scoreTermAgainstHaystack(
+  term: string,
+  hayLower: string,
+  hayTokens: readonly string[],
+): number {
+  if (term.length < 2) return 0;
+  // Direct CJK/katakana or identifier substring match
+  if (/[\u3040-\u30ff\u4e00-\u9fff]/.test(term)) {
+    if (hayLower.includes(term)) return 1;
+    if (term.length >= 3) {
+      let bigramHits = 0;
+      const total = term.length - 1;
+      for (let i = 0; i < total; i += 1) {
+        if (hayLower.includes(term.slice(i, i + 2))) bigramHits += 1;
+      }
+      if (bigramHits / total >= 0.5) return 0.8 * (bigramHits / total);
+    }
+    return 0;
+  }
+  if (hayTokens.includes(term)) return 1;
+  // Symbols like "2+" or model codes like "hl-l2350"
+  if (/[^a-z]/.test(term) && hayLower.includes(term)) return 1;
+  // Prefix / stem match for inflections like "crackling" <-> "crackled", "printer" <-> "printers"
+  if (term.length >= 4) {
+    const stem = term.slice(0, Math.min(term.length - 1, 6));
+    if (stem.length >= 4 && hayTokens.some((tok) => tok.startsWith(stem) || term.startsWith(tok.slice(0, 5)))) {
+      const matched = hayTokens.some(
+        (tok) =>
+          (tok.length >= 4 && (tok.startsWith(stem) || (tok.length <= term.length && term.startsWith(tok)))) ||
+          (tok.length >= 5 && term.slice(0, 5) === tok.slice(0, 5)),
+      );
+      if (matched) return 0.85;
+    }
+  }
+  // Sliding 3-character trigram overlap for typos & partial model codes
+  if (term.length >= 4) {
+    let subHits = 0;
+    const total = term.length - 2;
+    for (let i = 0; i < total; i += 1) {
+      if (hayLower.includes(term.slice(i, i + 3))) subHits += 1;
+    }
+    const ratio = subHits / total;
+    if (ratio >= 0.5) return 0.75 * ratio;
+  }
+  return 0;
+}
+
+/**
+ * Fast, zero-VRAM lexical + trigram lookup over clean local memories (P4-1).
+ * Strictly excludes `outside_tainted`, `imported`, `quarantined`, invalidated, and
+ * `ExclusionPolicy`-blocked notes, and ranks newer / superseding facts ahead of stale ones.
+ */
+export function lexicalTrigramRecall(
+  query: string,
+  memories: readonly Memory[],
+  options: {
+    exclusionPolicy?: ExclusionPolicy | null;
+    limit?: number;
+    skipKinds?: readonly MemoryKind[];
+    excludeIds?: ReadonlySet<string>;
+  } = {},
+): { memory: Memory; score: number }[] {
+  const terms = extractRecallDomainTerms(query);
+  if (terms.length === 0) return [];
+  const limit = Math.max(1, options.limit ?? 2);
+  const skip = new Set<MemoryKind>(options.skipKinds ?? []);
+  const asksCurrent = CURRENT_STATE_QUERY_RE.test(query);
+
+  const candidates: { memory: Memory; baseScore: number; updatedMs: number }[] = [];
+  for (const memory of memories) {
+    if (skip.has(memory.kind)) continue;
+    if (options.excludeIds?.has(memory.id)) continue;
+    if (!isCleanAutoSurfaceMemory(memory)) continue;
+    if (options.exclusionPolicy?.isMemoryExcluded(memory)) continue;
+
+    const hay = searchableText(memory);
+    const hayLower = hay.toLowerCase();
+    const hayTokens = tokenize(hay);
+
+    let sum = 0;
+    let maxTerm = 0;
+    let hits = 0;
+    for (const term of terms) {
+      const s = scoreTermAgainstHaystack(term, hayLower, hayTokens);
+      if (s > 0) {
+        sum += s;
+        hits += 1;
+        if (s > maxTerm) maxTerm = s;
+      }
+    }
+    if (hits === 0 || maxTerm < 0.5) continue;
+
+    const coverage = sum / Math.max(1, Math.min(terms.length, 4));
+    const baseScore = Math.min(1, 0.55 * coverage + 0.45 * maxTerm);
+    if (baseScore < 0.45) continue;
+
+    const updatedMs = Date.parse(memory.updatedAt);
+    candidates.push({
+      memory,
+      baseScore,
+      updatedMs: Number.isFinite(updatedMs) ? updatedMs : 0,
+    });
+  }
+
+  if (candidates.length === 0) return [];
+
+  // Relative recency rank (handles facts saved milliseconds apart in tests & rapid corrections).
+  const byTime = [...candidates].sort((a, b) => a.updatedMs - b.updatedMs);
+  const rankById = new Map<string, number>();
+  const denom = Math.max(1, byTime.length - 1);
+  byTime.forEach((entry, idx) => {
+    rankById.set(entry.memory.id, byTime.length === 1 ? 0 : idx / denom);
+  });
+
+  const ranked = candidates.map((entry) => {
+    const recencyBoost = (rankById.get(entry.memory.id) ?? 0) * 0.12;
+    const supersedeBoost =
+      (asksCurrent || candidates.length > 1) && SUPERSEDING_FACT_RE.test(entry.memory.text)
+        ? 0.08
+        : 0;
+    const pinBoost = entry.memory.pinned === true ? 0.04 : 0;
+    return {
+      memory: entry.memory,
+      score: Number((entry.baseScore + recencyBoost + supersedeBoost + pinBoost).toFixed(5)),
+      updatedMs: entry.updatedMs,
+    };
+  });
+
+  return ranked
+    .sort((a, b) => b.score - a.score || b.updatedMs - a.updatedMs)
+    .slice(0, limit)
+    .map(({ memory, score }) => ({ memory, score }));
+}

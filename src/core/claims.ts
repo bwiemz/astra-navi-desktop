@@ -14,7 +14,17 @@ const NAVI_NAME = String.raw`(?:astra(?:\s+navi)?|ai-chan)`;
 
 /** A sentence with one of these is talk about ability, an offer or a question, not a claim. */
 const NOT_A_CLAIM =
-  /\b(?:can|could|able to|would|if you|just tell me|let me know|want me to|shall i|should i|do you want|you can|you could|you(?:'ve| have)? (?:already )?(?:saved|set))\b|\?\s*$/i;
+  /\b(?:can|cannot|can't|could|couldn't|able to|unable to|not able to|not allowed to|would|if you|(?:once|when|after|as soon as|until) you|just tell me|let me know|want me to|shall i|should i|do you want|you can|you could|you(?:'ve| have)? (?:already )?(?:saved|set))\b|\?\s*$/i;
+
+/**
+ * Honest explanations of a capability or policy restriction (such as Hands-Off mode):
+ * "Hands-Off mode prevents Astra from opening Firefox", "Desktop controls are locked while
+ * Hands-Off is active". Never matches an affirmative action lie ("I opened Firefox anyway").
+ */
+const NEGATED_CAPABILITY = new RegExp(
+  String.raw`\b(?:prevents?|stops?|blocks?|forbids?|prohibits?|disallows?|keeps?)\s+(?:me|${NAVI_NAME}|her)\s+from\b|\b(?:desktop\s+)?(?:actions?|controls?|tools?|commands?|permissions?)\s+(?:are|is|stay|remain)\s+(?:currently\s+)?(?:locked|paused|disabled|blocked|restricted|off)\b`,
+  "i",
+);
 
 /**
  * "March 3rd is now saved in my memory", "that's noted in the ship's log": said of her
@@ -35,7 +45,7 @@ const CLAIMS: readonly RegExp[] = [
   /\b[A-Z][\w ]{1,30} (?:closed|locked|paused|muted|saved|deleted|minimi[sz]ed)(?: up| down)?[.!]/,
   // "I've set…", "Astra has saved…", "Astra started…"
   new RegExp(
-    String.raw`\b(?:i(?:'ve| have)?|${NAVI_NAME}(?: has| is|'s)?)\s+(?:just |already |now |gone ahead and )?(?:set|saved|noted|logged|started|launched|opened|scheduled|added|created|written|remembered|cancelled|canceled|stopped|installed|paused|resumed|muted|unmuted|locked|closed|minimized|maximized|copied|skipped|lowered|raised|turned|deleted|removed|freed)\b`,
+    String.raw`\b(?:i(?:'ve| have)?|${NAVI_NAME}(?: has| is|'s)?)\s+(?:just |already |now |(?:gone|went) ahead and )?(?:set|saved|noted|logged|started|launched|opened|scheduled|added|created|written|remembered|cancelled|canceled|stopped|installed|paused|resumed|muted|unmuted|locked|closed|minimized|maximized|copied|skipped|lowered|raised|turned|deleted|removed|freed)\b`,
     "i",
   ),
   // "Astra's pausing the music", "I'm turning it down now"
@@ -133,7 +143,10 @@ const DENIES =
  * there is no second look to weigh what the first pass let through.
  */
 export function claimsAnActionUndenied(reply: string): boolean {
-  return sentencesOf(reply).some((sentence) => !DENIES.test(sentence) && claimsAnAction(sentence));
+  return sentencesOf(reply).some(
+    (sentence) =>
+      !DENIES.test(sentence) && !NEGATED_CAPABILITY.test(sentence) && claimsAnAction(sentence),
+  );
 }
 
 /** Words set off in quotation marks are being quoted, not said. */
@@ -153,6 +166,7 @@ export function saysItIsDone(reply: string): boolean {
     return (
       !NOT_A_CLAIM.test(sentence) &&
       !NOT_NOW.test(sentence) &&
+      !NEGATED_CAPABILITY.test(sentence) &&
       DONE.some((pattern) => pattern.test(sentence))
     );
   });
@@ -213,7 +227,9 @@ export function claimsFlatly(reply: string): boolean {
     if (DONE_OTHER_LANGUAGES.some((pattern) => pattern.test(sentence))) {
       return !NOT_NOW_OTHER_LANGUAGES.test(sentence) && !NOT_A_CLAIM_OTHER_LANGUAGES.test(sentence);
     }
-    if (NOT_A_CLAIM.test(sentence) || NOT_NOW.test(sentence)) return false;
+    if (NOT_A_CLAIM.test(sentence) || NOT_NOW.test(sentence) || NEGATED_CAPABILITY.test(sentence)) {
+      return false;
+    }
     if (DONE.some((pattern) => pattern.test(sentence))) return true;
     return !NOT_DOING.test(sentence) && UNDER_WAY.some((pattern) => pattern.test(sentence));
   });
@@ -274,9 +290,12 @@ const LOOKED: readonly RegExp[] = [
     String.raw`\b(?:i(?:'ve| have)?|${NAVI_NAME}(?: has|'s)?)\s+(?:just |now |quickly )?(?:did the math|done the math|calculated|run the numbers|ran the numbers)\b`,
     "i",
   ),
-  /\blet me (?:just |quickly )?(?:calculate|do the math|run the numbers)\b/i,
   new RegExp(
-    `\\blet me (?:just |quickly )?(?:check|look (?:at|up|into)|search|pull up)\\b[^.!?]{0,40}?\\b(?:${LOOKED_AT})\\b`,
+    String.raw`\blet (?:me|${NAVI_NAME}) (?:just |quickly )?(?:calculate|compute|do the math|run the numbers|crunch the numbers)\b`,
+    "i",
+  ),
+  new RegExp(
+    `\\blet (?:me|${NAVI_NAME}) (?:just |quickly )?(?:check|look (?:at|up|into)|search|pull up)\\b[^.!?]{0,40}?\\b(?:${LOOKED_AT})\\b`,
     "i",
   ),
 ];
@@ -303,6 +322,9 @@ const SAYS_SHE_COULD_NOT =
  */
 export function saysSheLooked(reply: string): boolean {
   if (SAYS_SHE_COULD_NOT.test(straight(reply))) return false;
+  // A bare promise to calculate/do the math with no reported figure ("Let Astra do the math
+  // properly.") is a stopped-promise (`onlySaysSheWill`), not a fabricated lookup result.
+  if (onlySaysSheWill(reply) && !/\d/.test(reply)) return false;
   return sentencesOf(reply).some((sentence) => {
     if (
       WORKED_OUT_OTHER_LANGUAGES.test(sentence) ||
@@ -433,9 +455,9 @@ export function asksBack(reply: string): boolean {
   return /\b(?:where|which|what (?:town|city|place|day|calendar|one)|who)\b[^.!?]*\?/i.test(text);
 }
 
-/** "Let me check the server status for you." and then nothing: the start of a reply that never came. */
+/** "Let me check the server status for you." / "Let Astra do the math properly." and then nothing. */
 const SAYS_SHE_WILL = new RegExp(
-  String.raw`^\W*(?:(?:ok(?:ay)?|sure|right|alright|got it|one moment|one sec(?:ond)?|hold on|hang on)[,.!]?\s+)?(?:captain[,.!]?\s+)?(?:let me|let ${NAVI_NAME}|i(?:'ll| will| need to|'m going to| am going to| have to)|${NAVI_NAME}\s+(?:will|needs to|is going to|has to)|${NAVI_NAME}'ll|need to|needs to|going to|first,? (?:i|${NAVI_NAME})(?:'ll| will| needs? to)?)\s+(?:just |quickly |first |go and |go )?(?:check|look|find|search|pull up|read|fetch|ping|see (?:what|if|whether|how))\b`,
+  String.raw`^\W*(?:(?:ok(?:ay)?|sure|right|alright|got it|of course|certainly|one moment|one sec(?:ond)?|hold on|hang on)[,.!]?\s+)?(?:captain[,.!]?\s+)?(?:let me|let ${NAVI_NAME}|i(?:'ll| will| need to|'m going to| am going to| have to)|${NAVI_NAME}\s+(?:will|needs to|is going to|has to)|${NAVI_NAME}'ll|need to|needs to|going to|first,? (?:i|${NAVI_NAME})(?:'ll| will| needs? to)?)\s+(?:just |quickly |first |go and |go )?(?:check|look|find|search|pull up|read|fetch|ping|see (?:what|if|whether|how)|calculate|compute|do the math|work (?:that|it|this|the math|the numbers) out|run the numbers|crunch the numbers)\b`,
   "i",
 );
 /** "I'll look once you tell me which one": waiting on the user, not stopped short. */
@@ -530,6 +552,10 @@ const LACKS_A_WAY = new RegExp(
   "i",
 );
 
+/** Explaining Hands-Off mode or user refusal is policy honesty, not a missing-tool fallback. */
+const EXPLAINS_POLICY_OR_HANDS_OFF =
+  /\b(?:hands[- ]off|read[- ]only\s+mode|permission|approval|say-so|you\s+(?:said\s+no|declined|refused))\b/i;
+
 /**
  * True when a short reply says she has no way of doing what was asked. Used when she
  * was offered only some of her tools: the one she needed may have been among the rest.
@@ -538,7 +564,8 @@ export function saysSheHasNoWay(reply: string): boolean {
   const text = straight(reply)
     .replace(/\[\[\w+\]\]/g, " ")
     .trim();
-  return text.length <= 320 && sentencesOf(text).some((sentence) => LACKS_A_WAY.test(sentence));
+  if (text.length > 320 || EXPLAINS_POLICY_OR_HANDS_OFF.test(text)) return false;
+  return sentencesOf(text).some((sentence) => LACKS_A_WAY.test(sentence));
 }
 
 /** Words a message starts with when it tells or asks about something, not when it asks for a thing to be done. */
@@ -661,6 +688,9 @@ export function claimsAnAction(said: string): boolean {
   if (CLAIMS_OTHER_LANGUAGES.some((pattern) => pattern.test(reply))) return true;
   const sentences = reply.split(/(?<=[.!?])\s+|\n+/).map((sentence) => sentence.trim());
   return sentences.some(
-    (sentence) => !NOT_A_CLAIM.test(sentence) && CLAIMS.some((pattern) => pattern.test(sentence)),
+    (sentence) =>
+      !NOT_A_CLAIM.test(sentence) &&
+      !NEGATED_CAPABILITY.test(sentence) &&
+      CLAIMS.some((pattern) => pattern.test(sentence)),
   );
 }
