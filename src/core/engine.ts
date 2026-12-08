@@ -784,8 +784,14 @@ export class LocalEngine {
   private disposed = false;
   /** Last observed GPU total VRAM in bytes, shared with vision sidecar `"auto"` resolution. */
   private lastTotalVramBytes: number | null = null;
-  /** True once a session has read strictly local-only data (e.g. connectors); blocks cross-turn cloud leaks. */
+  /** True once a session has read strictly local-only data (blocks off-machine cloud egress). */
   private sessionLocalOnly = false;
+  /**
+   * True once a session has read untrusted/sensitive local data that also blocks owner-pinned
+   * mTLS LAN/Tailscale PC<->Phone handoff & thread mirroring (NOT latched by clean untainted
+   * `CompanionState` `[rapport]` or vocal `[tone]`).
+   */
+  private sessionLanHandoffBlocked = false;
   private modelCallGate?: ModelCallGate;
   /**
    * The model one turn was given with `--model`: it routes that task's conversation while
@@ -897,20 +903,48 @@ export class LocalEngine {
       : router.resolveForTask(taskId, this.activeTaskContext);
   }
 
-  markSessionLocalOnly(): void {
+  markSessionLocalOnly(options?: { cloudOnly?: boolean }): void {
     this.sessionLocalOnly = true;
+    if (options?.cloudOnly !== true) {
+      this.sessionLanHandoffBlocked = true;
+    }
     this.refreshActiveTaskContext();
+  }
+
+  /** Latches off-machine cloud egress lock without blocking owner-pinned LAN PC<->Phone handoff. */
+  markSessionCloudEgressBlocked(): void {
+    this.markSessionLocalOnly({ cloudOnly: true });
+  }
+
+  /** Latches both off-machine cloud egress lock and owner-pinned LAN PC<->Phone handoff lock. */
+  markSessionLanHandoffBlocked(): void {
+    this.markSessionLocalOnly({ cloudOnly: false });
   }
 
   clearSessionLocalOnly(): void {
     this.sessionLocalOnly = false;
+    this.sessionLanHandoffBlocked = false;
     this.activeTaskBaseContext = {};
     this.refreshActiveTaskContext();
   }
 
-  /** Whether this conversation has read local-only data and so stays on this machine. */
+  /** Whether this conversation has read local-only data and so blocks off-machine cloud egress. */
   isSessionLocalOnly(): boolean {
     return this.sessionLocalOnly;
+  }
+
+  /** Explicit alias for `isSessionLocalOnly()` (off-machine cloud egress lock). */
+  isCloudEgressBlocked(): boolean {
+    return this.sessionLocalOnly;
+  }
+
+  /**
+   * Whether owner-pinned mTLS LAN/Tailscale PC<->Phone handoff & thread mirroring are blocked.
+   * Clean untainted `CompanionState` `[rapport]` and vocal `[tone]` block cloud egress without
+   * blocking LAN owner handoff.
+   */
+  isLanOwnerHandoffBlocked(): boolean {
+    return this.sessionLanHandoffBlocked;
   }
 
   /**
