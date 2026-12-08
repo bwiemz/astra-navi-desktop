@@ -27,7 +27,16 @@ import {
   type WindowAction,
   type WindowDetail,
 } from "../desktop.ts";
-import { Hands, type ControlList, type HandsAbilities } from "../hands.ts";
+import {
+  Hands,
+  HandsRefusal,
+  NoSuchControl,
+  SeveralControls,
+  type Control,
+  type ControlList,
+  type ControlRect,
+  type HandsAbilities,
+} from "../hands.ts";
 import { startMonitor } from "../notices.ts";
 import { resolveBundledRoot } from "../paths.ts";
 import { SHIP_EARS_RATE } from "../shipEars.ts";
@@ -153,6 +162,85 @@ export interface LinuxPlatformAdapterOptions {
   clipboardWrite?: (text: string) => Promise<void>;
   getDesktopLayout?: () => Promise<DesktopLayout>;
   nativeSubstrate?: NativeSubstrateSupervisor | NativeSubstrateAdapterConfig;
+  /** Optional explicit compiled `linux-hands` binary path for native-first AT-SPI2 controls (`null` disables auto-discovery). */
+  nativeHandsBinaryPath?: string | null;
+}
+
+function parseNativeControlRect(raw: unknown): ControlRect | undefined {
+  if (typeof raw !== "object" || raw === null) return undefined;
+  const r = raw as Record<string, unknown>;
+  const x = r["x"];
+  const y = r["y"];
+  const width = r["width"];
+  const height = r["height"];
+  if (
+    typeof x === "number" &&
+    typeof y === "number" &&
+    typeof width === "number" &&
+    typeof height === "number" &&
+    Number.isFinite(x) &&
+    Number.isFinite(y) &&
+    Number.isFinite(width) &&
+    Number.isFinite(height) &&
+    width > 0 &&
+    height > 0
+  ) {
+    return { x, y, width, height };
+  }
+  return undefined;
+}
+
+function normalizeNativeLinuxControls(raw: unknown): Control[] {
+  if (!Array.isArray(raw)) return [];
+  const out: Control[] = [];
+  for (const item of raw) {
+    if (typeof item !== "object" || item === null) continue;
+    const c = item as Record<string, unknown>;
+    if (typeof c["n"] !== "number" || typeof c["kind"] !== "string" || typeof c["name"] !== "string") {
+      continue;
+    }
+    const rect = parseNativeControlRect(c["rect"]);
+    out.push({
+      n: c["n"],
+      kind: c["kind"],
+      name: c["name"],
+      ...(typeof c["value"] === "string" ? { value: c["value"] } : {}),
+      ...(typeof c["on"] === "boolean" ? { on: c["on"] } : {}),
+      ...(typeof c["selected"] === "boolean" ? { selected: c["selected"] } : {}),
+      ...(typeof c["greyed"] === "boolean" ? { greyed: c["greyed"] } : {}),
+      ...(typeof c["focused"] === "boolean" ? { focused: c["focused"] } : {}),
+      ...(typeof c["hidden"] === "boolean" ? { hidden: c["hidden"] } : {}),
+      ...(rect ? { rect } : {}),
+    });
+  }
+  return out;
+}
+
+const LINUX_NATIVE_SECURITY_REFUSAL_RE =
+  /refused|password|protected|read-only|greyed out|multi-line|list its controls again/i;
+
+function rethrowIfNativeLinuxRefusal(error: unknown): void {
+  const msg = error instanceof Error ? error.message : String(error);
+  if (msg === "NOMATCH") {
+    throw new NoSuchControl("NOMATCH");
+  }
+  for (const [mark, exact] of [
+    ["SEVERAL ", true],
+    ["CLOSEST ", false],
+  ] as const) {
+    if (msg.startsWith(mark)) {
+      try {
+        const parsed: unknown = JSON.parse(msg.slice(mark.length));
+        throw new SeveralControls(normalizeNativeLinuxControls(parsed), exact);
+      } catch (err) {
+        if (err instanceof SeveralControls) throw err;
+        throw new HandsRefusal("Several controls match.");
+      }
+    }
+  }
+  if (LINUX_NATIVE_SECURITY_REFUSAL_RE.test(msg)) {
+    throw new HandsRefusal(msg);
+  }
 }
 
 export class LinuxPlatformAdapter implements PlatformAdapter {
@@ -170,6 +258,8 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
   private readonly clipboardWriteFn: (text: string) => Promise<void>;
   private readonly substrate: NativeSubstrateSupervisor | null;
   private readonly ownsSubstrate: boolean;
+  private readonly a11ySubstrate: NativeSubstrateSupervisor | null;
+  private readonly ownsA11ySubstrate: boolean;
   readonly nativeSubstrate?: NativeSubstrateProbe;
   readonly windowManager: PlatformAdapter["windowManager"];
 
@@ -252,6 +342,41 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
       this.ownsSubstrate = false;
     }
 
+    // Native-first AT-SPI2 bridge: reuse active native substrate when configured, or auto-discover
+    // compiled `linux-hands` unless explicitly forced to Python or disabled.
+    const forcePython = this.env["ASTRA_NAVI_FORCE_PYTHON_HANDS"] === "1";
+    const nativeSubstrateDisabled =
+      options.nativeSubstrate !== undefined &&
+      !(options.nativeSubstrate instanceof NativeSubstrateSupervisor) &&
+      options.nativeSubstrate.enabled === false;
+    if (this.substrate) {
+      this.a11ySubstrate = this.substrate;
+      this.ownsA11ySubstrate = false;
+    } else if (
+      !forcePython &&
+      options.nativeHandsBinaryPath !== null &&
+      !nativeSubstrateDisabled &&
+      (!options.hands || options.nativeHandsBinaryPath !== undefined)
+    ) {
+      const bin =
+        options.nativeHandsBinaryPath ??
+        resolveNativeHelperBinary("linux", resolveBundledRoot(process.cwd()));
+      if (bin) {
+        this.a11ySubstrate = new NativeSubstrateSupervisor({
+          platform: "linux",
+          binaryPath: bin,
+          env: this.env,
+        });
+        this.ownsA11ySubstrate = true;
+      } else {
+        this.a11ySubstrate = null;
+        this.ownsA11ySubstrate = false;
+      }
+    } else {
+      this.a11ySubstrate = null;
+      this.ownsA11ySubstrate = false;
+    }
+
     if (this.substrate) {
       const sup = this.substrate;
       this.nativeSubstrate = {
@@ -303,6 +428,28 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
     return this.substrate;
   }
 
+  /** Reports whether `accessibilityTree` will try compiled native `linux-hands` AT-SPI2 first or Python `hands.py`. */
+  activeA11yBackend(): "native" | "python" {
+    if (
+      this.a11ySubstrate &&
+      this.a11ySubstrate.state() !== "degraded" &&
+      this.a11ySubstrate.state() !== "disposed" &&
+      this.a11ySubstrate.diagnostics().binaryPath !== null
+    ) {
+      return "native";
+    }
+    return "python";
+  }
+
+  private usableNativeA11y(): NativeSubstrateSupervisor | null {
+    const sup = this.a11ySubstrate;
+    if (!sup) return null;
+    const st = sup.state();
+    if (st === "degraded" || st === "disposed") return null;
+    if (!sup.diagnostics().binaryPath) return null;
+    return sup;
+  }
+
   private assertHidAllowed(action: string, ...targets: (string | undefined)[]): void {
     assertAntiCheatBoundary(action, { guard: this.antiCheatGuard, targets });
   }
@@ -338,11 +485,18 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
     if (this.ownsHands) {
       await this.hands.rest();
     }
+    const sup = this.usableNativeA11y();
+    if (sup && sup.state() === "ready") {
+      await sup.call("rest", {}).catch(() => undefined);
+    }
   }
 
   dispose(): void {
     if (this.ownsHands) {
       void this.hands.dispose().catch(() => undefined);
+    }
+    if (this.ownsA11ySubstrate) {
+      this.a11ySubstrate?.dispose();
     }
     if (this.ownsSubstrate) {
       this.substrate?.dispose();
@@ -357,14 +511,80 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
       ) {
         this.assertHidAllowed("controls", target.app, target.title);
       }
+      const sup = this.usableNativeA11y();
+      if (sup) {
+        try {
+          const raw = await sup.call<Record<string, unknown>>("controls", {
+            pid: target.pid,
+            title: target.title,
+            words: words ?? "",
+            name: words ?? "",
+          });
+          if (raw && typeof raw === "object") {
+            return {
+              window: typeof raw["window"] === "string" ? raw["window"] : target.title,
+              controls: normalizeNativeLinuxControls(raw["controls"]),
+              more: typeof raw["more"] === "number" ? raw["more"] : 0,
+              text: Array.isArray(raw["text"])
+                ? raw["text"].filter((line): line is string => typeof line === "string")
+                : [],
+            };
+          }
+        } catch (err) {
+          rethrowIfNativeLinuxRefusal(err);
+          // Native helper unavailable / AT-SPI2 bus unreachable / BARE -> clean fallback to Python AT-SPI2.
+        }
+      }
       return this.requireHands().controls(target, words);
     },
     press: async (target, control) => {
       this.assertHidAllowed("press", target.app, target.title);
+      const sup = this.usableNativeA11y();
+      if (sup) {
+        try {
+          const raw = await sup.call<Record<string, unknown>>("press", {
+            pid: target.pid,
+            title: target.title,
+            ...(control.name !== undefined ? { name: control.name } : {}),
+            ...(control.which !== undefined ? { which: control.which } : {}),
+            rehearse: rehearsing(),
+          });
+          if (raw && typeof raw === "object") {
+            return {
+              kind: typeof raw["kind"] === "string" ? raw["kind"] : "control",
+              name: typeof raw["name"] === "string" ? raw["name"] : (control.name ?? ""),
+              ...(typeof raw["on"] === "boolean" ? { on: raw["on"] } : {}),
+            };
+          }
+        } catch (err) {
+          rethrowIfNativeLinuxRefusal(err);
+        }
+      }
       return this.requireHands().press(target, control);
     },
     fill: async (target, control, text) => {
       this.assertHidAllowed("fill", target.app, target.title);
+      const sup = this.usableNativeA11y();
+      if (sup) {
+        try {
+          const raw = await sup.call<Record<string, unknown>>("fill", {
+            pid: target.pid,
+            title: target.title,
+            ...(control.name !== undefined ? { name: control.name } : {}),
+            ...(control.which !== undefined ? { which: control.which } : {}),
+            text,
+            rehearse: rehearsing(),
+          });
+          if (raw && typeof raw === "object") {
+            return {
+              field: typeof raw["field"] === "string" ? raw["field"] : (control.name ?? ""),
+              now: typeof raw["now"] === "string" ? raw["now"] : text,
+            };
+          }
+        } catch (err) {
+          rethrowIfNativeLinuxRefusal(err);
+        }
+      }
       return this.requireHands().fill(target, control, text);
     },
   };

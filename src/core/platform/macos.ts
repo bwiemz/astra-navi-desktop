@@ -67,14 +67,8 @@ const KNOWN_MAC_GAME_APPS = [
   "unreal",
 ];
 
-/** Validates JXA window enumeration JSON produced on macOS. */
-export function parseMacOsWindowsJson(raw: string): DesktopLayout {
-  let parsed: Record<string, unknown>;
-  try {
-    parsed = JSON.parse(raw) as Record<string, unknown>;
-  } catch {
-    return { windows: [], width: 1728, height: 1117 };
-  }
+/** Validates JXA or native `darwin-hands` window enumeration JSON produced on macOS. */
+export function parseMacOsWindowsObject(parsed: Record<string, unknown>): DesktopLayout {
   const width = typeof parsed["width"] === "number" && parsed["width"] > 0 ? parsed["width"] : 1728;
   const height = typeof parsed["height"] === "number" && parsed["height"] > 0 ? parsed["height"] : 1117;
   const rawList = Array.isArray(parsed["windows"]) ? parsed["windows"] : [];
@@ -91,26 +85,113 @@ export function parseMacOsWindowsJson(raw: string): DesktopLayout {
     ) {
       continue;
     }
-    const winW = typeof w["width"] === "number" ? w["width"] : 0;
-    const winH = typeof w["height"] === "number" ? w["height"] : 0;
+    const bounds =
+      typeof w["bounds"] === "object" && w["bounds"] !== null
+        ? (w["bounds"] as Record<string, unknown>)
+        : null;
+    const winX =
+      typeof w["x"] === "number" ? w["x"] : typeof bounds?.["x"] === "number" ? bounds["x"] : 0;
+    const winY =
+      typeof w["y"] === "number" ? w["y"] : typeof bounds?.["y"] === "number" ? bounds["y"] : 0;
+    const winW =
+      typeof w["width"] === "number"
+        ? w["width"]
+        : typeof bounds?.["width"] === "number"
+          ? bounds["width"]
+          : 0;
+    const winH =
+      typeof w["height"] === "number"
+        ? w["height"]
+        : typeof bounds?.["height"] === "number"
+          ? bounds["height"]
+          : 0;
     if (winW <= 0 || winH <= 0) continue;
     windows.push({
       id: w["id"],
       title: w["title"].slice(0, 160),
       app: w["app"],
       pid: w["pid"],
-      active: w["active"] === true,
+      active: w["active"] === true || w["focused"] === true,
       minimized: w["minimized"] === true,
       fullScreen: w["fullScreen"] === true,
       dialog: w["dialog"] === true,
       ...(typeof w["order"] === "number" ? { order: w["order"] } : {}),
-      x: typeof w["x"] === "number" ? w["x"] : 0,
-      y: typeof w["y"] === "number" ? w["y"] : 0,
+      x: winX,
+      y: winY,
       width: winW,
       height: winH,
     });
   }
   return { windows, width, height };
+}
+
+/** Validates JXA window enumeration JSON produced on macOS. */
+export function parseMacOsWindowsJson(raw: string): DesktopLayout {
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(raw) as Record<string, unknown>;
+  } catch {
+    return { windows: [], width: 1728, height: 1117 };
+  }
+  return parseMacOsWindowsObject(parsed);
+}
+
+const MACOS_NATIVE_SEMANTIC_REFUSAL_RE =
+  /refused|axsecuretextfield|password|sensitive|disabled|read-only|non-editable|not found|ambiguous/i;
+
+function isMacOsNativeRefusalError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error);
+  return MACOS_NATIVE_SEMANTIC_REFUSAL_RE.test(msg);
+}
+
+function normalizeNativeMacControlsList(raw: unknown): Control[] {
+  if (!Array.isArray(raw)) return [];
+  const controls: Control[] = [];
+  for (const item of raw) {
+    if (typeof item !== "object" || item === null) continue;
+    const c = item as Record<string, unknown>;
+    const axRole =
+      typeof c["axRole"] === "string"
+        ? c["axRole"]
+        : typeof c["role"] === "string"
+          ? c["role"]
+          : "";
+    const axSubrole =
+      typeof c["axSubrole"] === "string"
+        ? c["axSubrole"]
+        : typeof c["subrole"] === "string"
+          ? c["subrole"]
+          : "";
+    const kind =
+      typeof c["kind"] === "string"
+        ? c["kind"]
+        : axRole
+          ? axRole.replace(/^AX/, "").toLowerCase()
+          : "button";
+    // Defense-in-depth O-2a security invariant: NEVER expose AXSecureTextField controls or values.
+    if (isMacOsSecureTextField(axRole, axSubrole, kind)) {
+      continue;
+    }
+    const name = typeof c["name"] === "string" ? c["name"].trim() : "";
+    if (!name) continue;
+    const rect = parseRect(c["rect"]);
+    controls.push({
+      n:
+        typeof c["n"] === "number" && Number.isInteger(c["n"]) && c["n"] > 0
+          ? c["n"]
+          : controls.length + 1,
+      kind,
+      name: name.slice(0, 120),
+      ...(typeof c["value"] === "string" ? { value: c["value"] } : {}),
+      ...(typeof c["on"] === "boolean" ? { on: c["on"] } : {}),
+      ...(typeof c["selected"] === "boolean" ? { selected: c["selected"] } : {}),
+      ...(typeof c["greyed"] === "boolean" ? { greyed: c["greyed"] } : {}),
+      ...(typeof c["focused"] === "boolean" ? { focused: c["focused"] } : {}),
+      ...(typeof c["hidden"] === "boolean" ? { hidden: c["hidden"] } : {}),
+      ...(rect ? { rect } : {}),
+    });
+  }
+  return controls;
 }
 
 const SECURE_TEXT_FIELD_RE = /axsecuretextfield|secure[\s_-]*text|password/i;
@@ -1310,8 +1391,13 @@ export class MacOsPlatformAdapter implements PlatformAdapter {
       this.ownsSubstrate = false;
     } else if (options.nativeSubstrate?.enabled) {
       const bin =
-        options.nativeSubstrate.binaryPath ??
-        resolveNativeDarwinHandsBinary(resolveBundledRoot(process.cwd()));
+        options.nativeSubstrate.binaryPath !== undefined
+          ? options.nativeSubstrate.binaryPath
+          : resolveNativeDarwinHandsBinary(
+              this.appRoot ?? resolveBundledRoot(process.cwd()),
+              this.env["ASTRA_NAVI_DARWIN_HANDS_BIN"],
+              this.checkFileExists,
+            );
       this.substrate = new NativeSubstrateSupervisor({
         platform: "darwin",
         binaryPath: bin,
@@ -1319,8 +1405,34 @@ export class MacOsPlatformAdapter implements PlatformAdapter {
         verifySignature: options.nativeSubstrate.verifySignature,
         maxRestarts: options.nativeSubstrate.maxRestarts,
         requestTimeoutMs: options.nativeSubstrate.requestTimeoutMs,
+        env: this.env,
       });
       this.ownsSubstrate = true;
+    } else if (
+      options.nativeSubstrate?.enabled !== false &&
+      this.darwinHandsBinaryPath !== null
+    ) {
+      // Auto-discover compiled `darwin-hands` so macOS routes layout/controls/press/fill/pointer/keys/scroll
+      // through persistent ANHF RPCs without spawning `osascript` per call.
+      const autoBin =
+        typeof this.darwinHandsBinaryPath === "string" && this.darwinHandsBinaryPath.trim()
+          ? this.darwinHandsBinaryPath.trim()
+          : resolveNativeDarwinHandsBinary(
+              this.appRoot ?? resolveBundledRoot(process.cwd()),
+              this.env["ASTRA_NAVI_DARWIN_HANDS_BIN"],
+              this.checkFileExists,
+            );
+      if (autoBin) {
+        this.substrate = new NativeSubstrateSupervisor({
+          platform: "darwin",
+          binaryPath: autoBin,
+          env: this.env,
+        });
+        this.ownsSubstrate = true;
+      } else {
+        this.substrate = null;
+        this.ownsSubstrate = false;
+      }
     } else {
       this.substrate = null;
       this.ownsSubstrate = false;
@@ -1374,6 +1486,20 @@ export class MacOsPlatformAdapter implements PlatformAdapter {
     return this.substrate;
   }
 
+  /** Reports whether persistent native `darwin-hands` ANHF RPCs are active (`"native"`) or JXA fallback (`"jxa"`). */
+  activeAutomationBackend(): "native" | "jxa" {
+    return this.usableNativeSubstrate() ? "native" : "jxa";
+  }
+
+  private usableNativeSubstrate(): NativeSubstrateSupervisor | null {
+    const sup = this.substrate;
+    if (!sup) return null;
+    const st = sup.state();
+    if (st === "degraded" || st === "disposed") return null;
+    if (!sup.diagnostics().binaryPath) return null;
+    return sup;
+  }
+
   dispose(): void {
     if (this.ownsSubstrate) {
       this.substrate?.dispose();
@@ -1422,6 +1548,17 @@ export class MacOsPlatformAdapter implements PlatformAdapter {
 
   readonly windowManager: PlatformAdapter["windowManager"] = {
     layout: async (): Promise<DesktopLayout> => {
+      const sup = this.usableNativeSubstrate();
+      if (sup) {
+        try {
+          const nativeLayout = await sup.call<Record<string, unknown>>("layout", {});
+          if (nativeLayout && typeof nativeLayout === "object") {
+            return parseMacOsWindowsObject(nativeLayout);
+          }
+        } catch {
+          // Clean fallback to JXA when darwin-hands is unavailable or fails transport.
+        }
+      }
       const script = `
         const se = Application("System Events");
         const finder = Application("Finder");
@@ -1501,6 +1638,33 @@ export class MacOsPlatformAdapter implements PlatformAdapter {
       ) {
         this.assertHidAllowed("controls", target.app, target.title);
       }
+      const sup = this.usableNativeSubstrate();
+      if (sup) {
+        try {
+          const raw = await sup.call<Record<string, unknown>>("controls", {
+            pid: target.pid,
+            title: target.title,
+            words: words ?? "",
+          });
+          if (raw && typeof raw === "object") {
+            let controls = normalizeNativeMacControlsList(raw["controls"]);
+            if (words) {
+              const needle = words.toLowerCase();
+              controls = controls.filter((c) => c.name.toLowerCase().includes(needle));
+            }
+            return {
+              window: typeof raw["window"] === "string" ? raw["window"] : target.title,
+              controls,
+              more: typeof raw["more"] === "number" ? raw["more"] : 0,
+              text: Array.isArray(raw["text"])
+                ? raw["text"].filter((line): line is string => typeof line === "string")
+                : [],
+            };
+          }
+        } catch {
+          // Clean fallback to JXA when darwin-hands is unavailable or fails transport.
+        }
+      }
       const records = await this.fetchControlRecords(target);
       let controls: Control[] = records.map((record) => ({
         n: record.n,
@@ -1520,6 +1684,29 @@ export class MacOsPlatformAdapter implements PlatformAdapter {
 
     press: async (target, control) => {
       this.assertHidAllowed("press", target.app, target.title);
+      const sup = this.usableNativeSubstrate();
+      if (sup) {
+        try {
+          const raw = await sup.call<Record<string, unknown>>("press", {
+            pid: target.pid,
+            title: target.title,
+            ...(control.name !== undefined ? { name: control.name } : {}),
+            ...(control.which !== undefined ? { which: control.which } : {}),
+          });
+          if (raw && typeof raw === "object") {
+            return {
+              kind: typeof raw["kind"] === "string" ? raw["kind"] : "button",
+              name: typeof raw["name"] === "string" ? raw["name"] : (control.name ?? ""),
+              ...(typeof raw["on"] === "boolean" ? { on: raw["on"] } : {}),
+            };
+          }
+        } catch (err) {
+          if (isMacOsNativeRefusalError(err)) {
+            throw err instanceof Error ? err : new Error(String(err));
+          }
+          // Transport/availability error -> fall back cleanly to JXA.
+        }
+      }
       const records = await this.fetchControlRecords(target);
       const matched = matchControlExact(records, control);
       if (matched.kind === "none") {
@@ -1567,6 +1754,29 @@ export class MacOsPlatformAdapter implements PlatformAdapter {
 
     fill: async (target, control, text) => {
       this.assertHidAllowed("fill", target.app, target.title);
+      const sup = this.usableNativeSubstrate();
+      if (sup) {
+        try {
+          const raw = await sup.call<Record<string, unknown>>("fill", {
+            pid: target.pid,
+            title: target.title,
+            ...(control.name !== undefined ? { name: control.name } : {}),
+            ...(control.which !== undefined ? { which: control.which } : {}),
+            text,
+          });
+          if (raw && typeof raw === "object") {
+            return {
+              field: typeof raw["field"] === "string" ? raw["field"] : (control.name ?? ""),
+              now: typeof raw["now"] === "string" ? raw["now"] : text,
+            };
+          }
+        } catch (err) {
+          if (isMacOsNativeRefusalError(err)) {
+            throw err instanceof Error ? err : new Error(String(err));
+          }
+          // Transport/availability error -> fall back cleanly to JXA.
+        }
+      }
       const records = await this.fetchControlRecords(target);
       const matched = matchControlExact(records, control);
       if (matched.kind === "none") {
@@ -1620,6 +1830,22 @@ export class MacOsPlatformAdapter implements PlatformAdapter {
       if (!Number.isFinite(x) || !Number.isFinite(y)) {
         throw new Error("Pointer coordinates must be finite numbers.");
       }
+      const sup = this.usableNativeSubstrate();
+      if (sup) {
+        try {
+          const normalized = x >= 0 && x <= 1 && y >= 0 && y <= 1;
+          await sup.call("pointer", {
+            x,
+            y,
+            normalized,
+            button: click?.button ?? null,
+            clicks: click ? Math.max(1, Math.min(3, Math.trunc(click.clicks))) : 0,
+          });
+          return;
+        } catch {
+          // Clean fallback to JXA when darwin-hands is unavailable.
+        }
+      }
       const layout = await this.windowManager
         .layout()
         .catch(() => ({ width: 1728, height: 1117, windows: [] }));
@@ -1644,6 +1870,18 @@ export class MacOsPlatformAdapter implements PlatformAdapter {
     keys: async (combo, times = 1): Promise<void> => {
       this.assertHidAllowed("keys");
       const resolved = resolveMacOsKeyStroke(combo, times);
+      const sup = this.usableNativeSubstrate();
+      if (sup) {
+        try {
+          await sup.call("keys", {
+            keys: [...combo],
+            times: resolved.repeat,
+          });
+          return;
+        } catch {
+          // Clean fallback to JXA when darwin-hands is unavailable.
+        }
+      }
       await this.runCommand("osascript", [
         "-l",
         "JavaScript",
@@ -1668,6 +1906,15 @@ export class MacOsPlatformAdapter implements PlatformAdapter {
 
     scroll: async (notches): Promise<void> => {
       this.assertHidAllowed("scroll");
+      const sup = this.usableNativeSubstrate();
+      if (sup) {
+        try {
+          await sup.call("scroll", { notches: Math.trunc(notches) });
+          return;
+        } catch {
+          // Clean fallback to JXA when darwin-hands is unavailable.
+        }
+      }
       await this.runCommand("osascript", [
         "-l",
         "JavaScript",

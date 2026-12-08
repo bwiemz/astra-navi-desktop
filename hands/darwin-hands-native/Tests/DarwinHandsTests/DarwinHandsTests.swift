@@ -550,4 +550,292 @@ final class DarwinHandsTests: XCTestCase {
         XCTAssertTrue(rpcText.contains("\"ok\":true"))
         XCTAssertTrue(rpcText.contains("\"micActive\""))
     }
+
+    func testMacAccessibilityPasswordRedactionNeverReadsTitleDescriptionOrValue() {
+        final class MockNode {
+            let id: String
+            let role: String?
+            let subrole: String?
+            let title: String?
+            let desc: String?
+            let val: String?
+            let enabled: Bool
+            let focused: Bool
+            let rect: AxControlRect?
+            let children: [MockNode]
+
+            init(
+                id: String,
+                role: String?,
+                subrole: String? = nil,
+                title: String? = nil,
+                desc: String? = nil,
+                val: String? = nil,
+                enabled: Bool = true,
+                focused: Bool = false,
+                rect: AxControlRect? = nil,
+                children: [MockNode] = []
+            ) {
+                self.id = id
+                self.role = role
+                self.subrole = subrole
+                self.title = title
+                self.desc = desc
+                self.val = val
+                self.enabled = enabled
+                self.focused = focused
+                self.rect = rect
+                self.children = children
+            }
+        }
+
+        let root = MockNode(
+            id: "win",
+            role: "AXWindow",
+            title: "Login Dialog",
+            children: [
+                MockNode(
+                    id: "pw-role",
+                    role: "AXSecureTextField",
+                    title: "SECRET-TITLE-1",
+                    desc: "SECRET-DESC-1",
+                    val: "SUPER-SECRET-PW-1"
+                ),
+                MockNode(
+                    id: "pw-subrole",
+                    role: "AXTextField",
+                    subrole: "AXSecureTextField",
+                    title: "SECRET-TITLE-2",
+                    desc: "SECRET-DESC-2",
+                    val: "SUPER-SECRET-PW-2"
+                ),
+                MockNode(
+                    id: "sensitive-label",
+                    role: "AXTextField",
+                    title: "API Key Secret",
+                    val: "sk-live-do-not-read"
+                ),
+                MockNode(
+                    id: "safe-input",
+                    role: "AXTextField",
+                    title: "Username",
+                    val: "captain",
+                    focused: true,
+                    rect: AxControlRect(x: 40, y: 80, width: 220, height: 28)
+                ),
+                MockNode(
+                    id: "safe-btn",
+                    role: "AXButton",
+                    title: "Continue",
+                    enabled: true,
+                    rect: AxControlRect(x: 40, y: 120, width: 100, height: 32)
+                ),
+            ]
+        )
+
+        var forbiddenReads: [String] = []
+        let reader = AxNodeReader<MockNode>(
+            role: { $0.role },
+            subrole: { $0.subrole },
+            title: { node in
+                if node.id == "pw-role" || node.id == "pw-subrole" {
+                    forbiddenReads.append("title:\(node.id)")
+                }
+                return node.title
+            },
+            description: { node in
+                if node.id == "pw-role" || node.id == "pw-subrole" {
+                    forbiddenReads.append("desc:\(node.id)")
+                }
+                return node.desc
+            },
+            value: { node in
+                if node.id == "pw-role" || node.id == "pw-subrole" || node.id == "sensitive-label" {
+                    forbiddenReads.append("value:\(node.id)")
+                }
+                return node.val
+            },
+            enabled: { $0.enabled },
+            focused: { $0.focused },
+            selected: { _ in false },
+            hidden: { _ in false },
+            rect: { $0.rect },
+            children: { $0.children }
+        )
+
+        let list = MacAccessibility.traverseNodes(root: root, windowTitle: "Login Dialog", reader: reader)
+        // Fail-closed: title/description/value MUST NEVER be read on AXSecureTextField or password subrole!
+        XCTAssertEqual(forbiddenReads, [])
+        XCTAssertEqual(list.redactedCount, 3)
+        XCTAssertEqual(list.controls.count, 2)
+        XCTAssertEqual(list.controls[0].name, "Username")
+        XCTAssertEqual(list.controls[0].value, "captain")
+        XCTAssertEqual(list.controls[0].axPath, [3])
+        XCTAssertEqual(list.controls[1].name, "Continue")
+        XCTAssertEqual(list.controls[1].kind, "button")
+        XCTAssertEqual(list.controls[1].axPath, [4])
+    }
+
+    func testMacAccessibilityBoundedDfsLimitsDepthAndElements() {
+        final class ChainNode {
+            let depth: Int
+            let next: [ChainNode]
+            init(depth: Int, next: [ChainNode]) {
+                self.depth = depth
+                self.next = next
+            }
+        }
+
+        // Build a 24-level deep chain (exceeds MacAccessibility.maxDepth = 16)
+        var tail = ChainNode(depth: 24, next: [])
+        for d in stride(from: 23, through: 0, by: -1) {
+            tail = ChainNode(depth: d, next: [tail])
+        }
+
+        let reader = AxNodeReader<ChainNode>(
+            role: { $0.depth == 0 ? "AXWindow" : "AXButton" },
+            subrole: { _ in nil },
+            title: { "Btn-\($0.depth)" },
+            description: { _ in nil },
+            value: { _ in nil },
+            enabled: { _ in true },
+            focused: { _ in false },
+            selected: { _ in false },
+            hidden: { _ in false },
+            rect: { _ in nil },
+            children: { $0.next }
+        )
+
+        let res = MacAccessibility.traverseNodes(root: tail, windowTitle: "Deep", reader: reader)
+        XCTAssertEqual(res.controls.count, MacAccessibility.maxDepth)
+        XCTAssertTrue(res.controls.contains(where: { $0.name == "Btn-16" }))
+        XCTAssertFalse(res.controls.contains(where: { $0.name == "Btn-17" }))
+    }
+
+    func testMacAccessibilityLayoutPrivacyRedactionAndKeyPointerValidation() throws {
+        let layout = MacAccessibility.buildLayoutFromWindowEntries(
+            [
+                AxRawWindowEntry(
+                    layer: 25,
+                    ownerName: "WindowServer",
+                    pid: 1,
+                    windowNumber: 1,
+                    title: "Menubar",
+                    bounds: AxControlRect(x: 0, y: 0, width: 1728, height: 24)
+                ),
+                AxRawWindowEntry(
+                    layer: 0,
+                    ownerName: "1Password",
+                    pid: 500,
+                    windowNumber: 10,
+                    title: "Personal Vault",
+                    bounds: AxControlRect(x: 100, y: 100, width: 800, height: 600)
+                ),
+                AxRawWindowEntry(
+                    layer: 0,
+                    ownerName: "Xcode",
+                    pid: 600,
+                    windowNumber: 20,
+                    title: "MacAccessibility.swift",
+                    bounds: AxControlRect(x: 0, y: 24, width: 1400, height: 900)
+                ),
+            ],
+            desktopWidth: 1728,
+            desktopHeight: 1117
+        )
+        XCTAssertTrue(layout.titleRedacted)
+        XCTAssertEqual(layout.windows.count, 2)
+        XCTAssertEqual(layout.windows[0].app, "1Password")
+        XCTAssertEqual(layout.windows[0].title, "[REDACTED]")
+        XCTAssertTrue(layout.windows[0].focused)
+        XCTAssertEqual(layout.windows[1].app, "Xcode")
+        XCTAssertEqual(layout.windows[1].title, "MacAccessibility.swift")
+        XCTAssertFalse(layout.windows[1].focused)
+
+        // Keystroke validation & Carbon virtual key code resolution
+        let cmdEnter = try MacAccessibility.resolveKeyStrokeSpec(keys: ["cmd", "enter"], times: 2)
+        XCTAssertEqual(cmdEnter.keyCode, 36)
+        XCTAssertTrue(cmdEnter.command)
+        XCTAssertEqual(cmdEnter.repeatCount, 2)
+
+        XCTAssertThrowsError(try MacAccessibility.resolveKeyStrokeSpec(keys: ["a\ndo shell script"]))
+        XCTAssertThrowsError(try MacAccessibility.resolveKeyStrokeSpec(keys: ["bogusmod", "a"]))
+        XCTAssertThrowsError(try MacAccessibility.resolveKeyStrokeSpec(keys: []))
+
+        // Pointer bounds clamping
+        let pt = try MacAccessibility.clampPointerPoint(
+            x: 0.5,
+            y: 0.25,
+            normalized: true,
+            originX: 0,
+            originY: 0,
+            width: 2560,
+            height: 1440
+        )
+        XCTAssertEqual(pt.x, 1280)
+        XCTAssertEqual(pt.y, 360)
+        XCTAssertThrowsError(
+            try MacAccessibility.clampPointerPoint(
+                x: Double.nan,
+                y: 0.5,
+                normalized: true,
+                originX: 0,
+                originY: 0,
+                width: 1728,
+                height: 1117
+            )
+        )
+    }
+
+    func testServerAccessibilityAndInputRpcsDispatchAndUnescapedJson() throws {
+        let token = String(repeating: "7", count: 64)
+        let server = DarwinHandsServer(expectedToken: token)
+        var incoming: [FdReadFrameResult] = [
+            .frame(NativeFrame(type: .hello, payload: Data(#"{"token":"\#(token)","nonce":"a11y-1"}"#.utf8))),
+            .frame(NativeFrame(type: .jsonRpcReq, payload: Data(#"{"id":"l1","method":"layout","params":{}}"#.utf8))),
+            .frame(NativeFrame(type: .jsonRpcReq, payload: Data(#"{"id":"p1","method":"pointer","params":{"x":0.5,"y":0.5,"button":"left","clicks":1,"rehearse":true}}"#.utf8))),
+            .frame(NativeFrame(type: .jsonRpcReq, payload: Data(#"{"id":"p2","method":"pointer","params":{"x":0.5,"y":0.5,"button":"invalid","clicks":1,"rehearse":true}}"#.utf8))),
+            .frame(NativeFrame(type: .jsonRpcReq, payload: Data(#"{"id":"k1","method":"keys","params":{"keys":["cmd","v"],"times":1,"rehearse":true}}"#.utf8))),
+            .frame(NativeFrame(type: .jsonRpcReq, payload: Data(#"{"id":"k2","method":"keys","params":{"keys":["a\nrm"],"times":1,"rehearse":true}}"#.utf8))),
+            .frame(NativeFrame(type: .jsonRpcReq, payload: Data(#"{"id":"s1","method":"scroll","params":{"notches":-3,"rehearse":true}}"#.utf8))),
+            .frame(NativeFrame(type: .jsonRpcReq, payload: Data(#"{"id":"c1","method":"controls","params":{"pid":0,"title":""}}"#.utf8))),
+            .frame(NativeFrame(type: .jsonRpcReq, payload: Data(#"{"id":"x1","method":"shutdown","params":{}}"#.utf8))),
+        ]
+        var outgoing: [NativeFrame] = []
+        let rc = server.run(
+            readFrame: { incoming.isEmpty ? .eof : incoming.removeFirst() },
+            writeFrame: { outgoing.append($0); return true }
+        )
+        XCTAssertEqual(rc, 0)
+        XCTAssertEqual(outgoing.count, 9)
+
+        let helloText = try XCTUnwrap(String(data: outgoing[0].payload, encoding: .utf8))
+        for cap in ["layout", "controls", "press", "fill", "pointer", "keys", "scroll"] {
+            XCTAssertTrue(helloText.contains("\"\(cap)\""), "Missing HELLO capability: \(cap)")
+        }
+
+        let layoutText = try XCTUnwrap(String(data: outgoing[1].payload, encoding: .utf8))
+        XCTAssertTrue(layoutText.contains("\"ok\":true"))
+        XCTAssertTrue(layoutText.contains("\"windows\""))
+        XCTAssertFalse(layoutText.contains(#"\/"#))
+
+        let ptrOk = try XCTUnwrap(String(data: outgoing[2].payload, encoding: .utf8))
+        XCTAssertTrue(ptrOk.contains("\"ok\":true"))
+        XCTAssertTrue(ptrOk.contains("\"rehearsed\":true"))
+
+        let ptrBad = try XCTUnwrap(String(data: outgoing[3].payload, encoding: .utf8))
+        XCTAssertTrue(ptrBad.contains("\"ok\":false"))
+
+        let keyOk = try XCTUnwrap(String(data: outgoing[4].payload, encoding: .utf8))
+        XCTAssertTrue(keyOk.contains("\"ok\":true"))
+
+        let keyBad = try XCTUnwrap(String(data: outgoing[5].payload, encoding: .utf8))
+        XCTAssertTrue(keyBad.contains("\"ok\":false"))
+
+        let scrollOk = try XCTUnwrap(String(data: outgoing[6].payload, encoding: .utf8))
+        XCTAssertTrue(scrollOk.contains("\"ok\":true"))
+
+        let ctrlBadPid = try XCTUnwrap(String(data: outgoing[7].payload, encoding: .utf8))
+        XCTAssertTrue(ctrlBadPid.contains("\"ok\":false"))
+    }
 }
