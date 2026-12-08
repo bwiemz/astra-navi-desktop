@@ -1301,15 +1301,19 @@ body[data-click-through="true"] .stage-wrap:focus-within .controls-island {
 }
 
 .controls-island-pills {
-  display: inline-flex;
-  flex-wrap: wrap;
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
   justify-content: center;
   gap: 4px;
-  max-width: 266px;
+  max-width: calc(100vw - 16px);
 }
 
 .ci-pill {
-  padding: 2px 7px;
+  flex: 0 0 auto;
+  white-space: nowrap;
+  padding: 2px 6px;
   border: 1.5px solid var(--ink);
   border-radius: 999px;
   background: var(--paper);

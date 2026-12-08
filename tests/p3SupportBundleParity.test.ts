@@ -399,4 +399,32 @@ describe("Phase 3 Track 3: Support-Bundle Redaction Parity & Zero-Plaintext Regi
       ).toBe(true);
     }
   });
+
+  it("redacts vtsAuthToken=, vts_auth_token=, vts-auth-token=, and JSON forms in recentErrors with zero leaks (BLOCKER-3)", () => {
+    const secrets = [
+      "supersecret_vts_token_99999",
+      "supersecret_vts_under_77777",
+      "supersecret_vts_dash_88888",
+      "supersecret_vts_json_55555",
+    ];
+    const bundle = buildRedactedSupportBundle({
+      appVersion: "1.0.0-rc.1",
+      edition: "community",
+      platform: "linux",
+      arch: "x64",
+      nodeVersion: process.version,
+      recentErrors: [
+        `VTS handshake failed: vtsAuthToken=${secrets[0]}`,
+        `VTS retry error vts_auth_token=${secrets[1]} while connecting`,
+        `VTS fallback vts-auth-token=${secrets[2]}`,
+        `VTS payload {"vtsAuthToken":"${secrets[3]}"}`,
+      ],
+    });
+    const json = formatSupportBundleJson(bundle);
+    for (const secret of secrets) {
+      expect(json).not.toContain(secret);
+    }
+    expect(bundle.redactionsApplied).toBeGreaterThanOrEqual(4);
+    expect(() => assertSupportBundleSafe(json)).not.toThrow();
+  });
 });

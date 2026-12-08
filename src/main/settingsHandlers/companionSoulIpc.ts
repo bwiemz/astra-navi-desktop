@@ -380,7 +380,10 @@ export function registerCompanionSoulIpc(deps: CompanionSoulIpcDeps): void {
     const remote = deps.attachedClient?.() ?? null;
     if (remote) {
       const res = await remote
-        .call<Partial<DailyRitualsStatusView>>("dailyRituals.status", {})
+        .call<Partial<DailyRitualsStatusView> & { openLoops?: readonly unknown[] }>(
+          "dailyRituals.status",
+          {},
+        )
         .catch(() => null);
       if (res && res.config) {
         return {
@@ -390,7 +393,12 @@ export function registerCompanionSoulIpc(deps: CompanionSoulIpcDeps): void {
             typeof res.daysTogether === "number"
               ? res.daysTogether
               : daysAboard(config.value.firstMetAt ?? new Date().toISOString(), new Date()),
-          openLoopsCount: typeof res.openLoopsCount === "number" ? res.openLoopsCount : 0,
+          openLoopsCount:
+            typeof res.openLoopsCount === "number"
+              ? res.openLoopsCount
+              : Array.isArray(res.openLoops)
+                ? res.openLoops.length
+                : 0,
         };
       }
     }

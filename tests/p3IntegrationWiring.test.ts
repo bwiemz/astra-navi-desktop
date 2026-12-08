@@ -1,3 +1,4 @@
+import { createSocket } from "node:dgram";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -13,7 +14,8 @@ import { ModelRouter } from "../src/core/modelRouter.ts";
 import { ResourceGovernor } from "../src/core/resourceGovernor.ts";
 import { HerStore } from "../src/core/store.ts";
 import { FORBIDDEN_BUNDLE_FIELDS } from "../src/core/supportBundle.ts";
-import { registerVmcBridgeIpc, VmcBridge } from "../src/core/vmcBridge.ts";
+import { decodeOscPacket, registerVmcBridgeIpc, VmcBridge } from "../src/core/vmcBridge.ts";
+import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { PHASE3_SETTINGS_IPC_CHANNELS } from "../src/shared/phase3SettingsIpc.ts";
 import { TAILSCALE_MESH_IPC } from "../src/shared/tailscaleMesh.ts";
 import { VMC_BRIDGE_CHANNELS } from "../src/shared/vmcBridgeIpc.ts";
@@ -631,5 +633,312 @@ describe("Phase 3 Cross-Track Integration Wiring (Tracks 1, 2, 3, 4, 5)", () => 
     expect(paired.ok).toBe(true);
     expect(paired.deepLink).toContain("astranavi://pair-mesh?");
     expect(paired.qrMatrix?.size ?? 0).toBeGreaterThanOrEqual(21);
+  });
+
+  it("[BLOCKER-1] stops VmcBridge immediately and emits a neutral UDP OSC bundle when daemon RPC handsOff.set({ off: true }) runs", async () => {
+    const dir = await makeTempDir("astra-p3-vmc-handsoff-");
+    const udpReceiver = createSocket("udp4");
+    const receivedPackets: Buffer[] = [];
+    const packetWaiters: Array<() => void> = [];
+
+    udpReceiver.on("message", (msg) => {
+      receivedPackets.push(Buffer.from(msg));
+      while (packetWaiters.length > 0) {
+        packetWaiters.shift()?.();
+      }
+    });
+    await new Promise<void>((resolveBind, rejectBind) => {
+      udpReceiver.once("error", rejectBind);
+      udpReceiver.bind(0, "127.0.0.1", () => resolveBind());
+    });
+    cleanups.push(
+      () =>
+        new Promise<void>((resolveClose) => {
+          try {
+            udpReceiver.close(() => resolveClose());
+          } catch {
+            resolveClose();
+          }
+        }),
+    );
+
+    const udpPort = udpReceiver.address().port;
+    const waitForPacketCount = async (targetCount: number, timeoutMs = 2_000): Promise<void> => {
+      const deadline = Date.now() + timeoutMs;
+      while (receivedPackets.length < targetCount) {
+        if (Date.now() >= deadline) {
+          throw new Error(
+            `Timed out waiting for ${targetCount} UDP OSC packets (got ${receivedPackets.length}).`,
+          );
+        }
+        await new Promise<void>((resolveWait) => {
+          const timer = setTimeout(resolveWait, 25);
+          packetWaiters.push(() => {
+            clearTimeout(timer);
+            resolveWait();
+          });
+        });
+      }
+    };
+
+    const bridge = new VmcBridge({
+      initialConfig: {
+        enabled: true,
+        mode: "vmc",
+        vmcHost: "127.0.0.1",
+        vmcPort: udpPort,
+        sendNeutralOnStop: true,
+      },
+      handsOff: false,
+    });
+    cleanups.push(() => bridge.close());
+
+    let presenceFired = 0;
+    const daemon = new AstraDaemon({
+      dataDirOverride: join(dir, "data"),
+      workspaceDirOverride: join(dir, "workspace"),
+      cacheDirOverride: join(dir, "cache"),
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      encryptionPassphrase: "p3-blocker1-passphrase",
+      uiBridge: {
+        onPresenceChanged: () => {
+          presenceFired += 1;
+          const off = daemon.getConfigStore().value.handsOff === true;
+          if (off || bridge.getStatus().handsOff !== off) {
+            void bridge.setHandsOff(off).catch(() => undefined);
+          }
+        },
+      },
+    });
+    await daemon.start();
+    cleanups.push(() => daemon.stop());
+
+    // Stream one active non-neutral avatar pose frame over loopback UDP.
+    const sent = await bridge.sendFrame({
+      head: { yaw: 0.4, pitch: -0.2, roll: 0.1 },
+      blink: 0.75,
+      visemes: { A: 0.8 },
+    });
+    expect(sent.ok).toBe(true);
+    await waitForPacketCount(1);
+    expect(bridge.getStatus().vmcTarget.active).toBe(true);
+
+    // Flip handsOff via daemon RPC with ZERO follow-up vmc-bridge:* IPC calls.
+    const beforeCount = receivedPackets.length;
+    const rpcRes = (await daemon.invokeRpc("handsOff.set", { off: true })) as {
+      ok: boolean;
+      handsOff: boolean;
+    };
+    expect(rpcRes).toEqual({ ok: true, handsOff: true });
+    expect(presenceFired).toBeGreaterThan(0);
+
+    // Neutral UDP OSC bundle must arrive immediately and bridge sockets must close.
+    await waitForPacketCount(beforeCount + 1);
+    const neutralPacket = receivedPackets[receivedPackets.length - 1];
+    if (!neutralPacket) throw new Error("Expected neutral UDP OSC bundle");
+    const decoded = decodeOscPacket(neutralPacket);
+    expect(decoded.kind).toBe("bundle");
+    if (decoded.kind === "bundle") {
+      const messages = decoded.elements.filter((el) => el.kind === "message");
+      const blendVals = messages.filter((m) => m.address === "/VMC/Ext/Blend/Val");
+      expect(blendVals.length).toBeGreaterThan(0);
+      for (const msg of blendVals) {
+        expect(msg.args[1]).toEqual({ type: "f", value: 0 });
+      }
+      expect(messages.some((m) => m.address === "/VMC/Ext/Blend/Apply")).toBe(true);
+    }
+
+    // Confirm bridge is immediately stopped/closed with no follow-up vmc-bridge:* calls.
+    await vi.waitFor(() => {
+      const status = bridge.getStatus();
+      expect(status.enabled).toBe(false);
+      expect(status.handsOff).toBe(true);
+      expect(status.vmcTarget.active).toBe(false);
+    });
+
+    // Verify src/main/index.ts wires syncHandsOffConsumers in both onPresenceChanged and refreshAttachedSnapshots.
+    const mainIndexSrc = await readFile(join(ROOT, "src", "main", "index.ts"), "utf8");
+    expect(mainIndexSrc).toContain("function syncHandsOffConsumers(off: boolean)");
+    expect(mainIndexSrc).toContain("syncHandsOffConsumers(config.value.handsOff === true);");
+    expect(mainIndexSrc).toContain(
+      "syncHandsOffConsumers(config.value.handsOff === true || attachedPresence?.handsOff === true);",
+    );
+  });
+
+  it("[BLOCKER-2 + MINOR-1 + MINOR-2] wires attached-mode coach.action stop, safety.audit cost summary, and dailyRituals.status openLoops fallback accurately", async () => {
+    const dir = await makeTempDir("astra-p3-attached-ipc-");
+    const handlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
+
+    vi.doMock("electron", () => ({
+      ipcMain: {
+        handle: (channel: string, listener: (event: unknown, ...args: unknown[]) => unknown) => {
+          handlers.set(channel, listener);
+        },
+        on: vi.fn(),
+        removeHandler: (channel: string) => {
+          handlers.delete(channel);
+        },
+      },
+      dialog: { showOpenDialog: vi.fn(), showSaveDialog: vi.fn() },
+    }));
+
+    const { registerCloudCascadeIpc } = await import("../src/main/settingsHandlers/cloudCascadeIpc.ts");
+    const { registerCompanionSoulIpc } = await import(
+      "../src/main/settingsHandlers/companionSoulIpc.ts"
+    );
+    const { registerMissionRecoveryIpc } = await import(
+      "../src/main/settingsHandlers/missionRecoveryIpc.ts"
+    );
+
+    const config = new ConfigStore(join(dir, "config.json"));
+    await config.load();
+
+    const rpcCalls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+    let coachStopBehavior: "ok" | "refused" | "throw" = "ok";
+    const fakeAttachedClient = {
+      call: async <T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> => {
+        rpcCalls.push({ method, params });
+        if (method === "coach.action") {
+          if (coachStopBehavior === "throw") throw new Error("Daemon unreachable");
+          return { ok: coachStopBehavior === "ok" } as T;
+        }
+        if (method === "safety.audit") {
+          return {
+            ok: true,
+            entries: [
+              {
+                at: "2026-12-07T20:10:00.000Z",
+                disclosedDataKinds: ["prompt", CLOUD_PROFILE_CARD_DISCLOSED_KIND],
+              },
+              {
+                at: "2026-12-07T20:05:00.000Z",
+                disclosedDataKinds: ["prompt"],
+              },
+            ],
+            summary: {
+              byProvider: { openai: { calls: 2 } },
+              blockedCount: 1,
+              totalCostUsd: 0.0042,
+            },
+          } as T;
+        }
+        if (method === "dailyRituals.status") {
+          return {
+            config: {
+              morningBriefingEnabled: true,
+              eodWrapUpEnabled: false,
+              milestoneCallbacksEnabled: true,
+              gameLullBanterEnabled: false,
+              morningWindow: { startHour: 6, endHour: 12 },
+              eodWindow: { startHour: 17, endHour: 23 },
+            },
+            scrapbook: [],
+            daysTogether: 42,
+            // Daemon returns `openLoops` array (not `openLoopsCount`).
+            openLoops: [{ id: "loop-1" }, { id: "loop-2" }, { id: "loop-3" }],
+          } as T;
+        }
+        throw new Error(`Unexpected RPC method: ${method}`);
+      },
+    };
+
+    const TRUSTED_EVENT = { sender: "settings-win" };
+    const assertSettingsWindow = (event: unknown): void => {
+      if (event !== TRUSTED_EVENT) throw new Error("Not allowed from here.");
+    };
+
+    registerMissionRecoveryIpc({
+      config,
+      assertSettingsWindow: assertSettingsWindow as never,
+      assertDataUnlocked: () => undefined,
+      getSettingsWindow: () => null,
+      settingsView: () => ({}) as never,
+      sendWindowsAgentStatus: vi.fn(),
+      guidedCoach: () => null,
+      attachedClient: () => fakeAttachedClient,
+    });
+
+    registerCloudCascadeIpc({
+      config,
+      assertSettingsWindow: assertSettingsWindow as never,
+      assertDataUnlocked: () => undefined,
+      isDataLocked: () => false,
+      settingsView: () => ({}) as never,
+      engine: () => null,
+      chooseBrain: vi.fn(),
+      costAudit: () => null,
+      attachedClient: () => fakeAttachedClient,
+      sendDownloadProgress: vi.fn(),
+      sendCustomBrainDownloadProgress: vi.fn(),
+      rebuildTrayMenu: vi.fn(),
+    });
+
+    registerCompanionSoulIpc({
+      config,
+      assertSettingsWindow: assertSettingsWindow as never,
+      assertDataUnlocked: () => undefined,
+      getSettingsWindow: () => null,
+      settingsView: () => ({}) as never,
+      memoryStore: () => null,
+      dailyRituals: () => null,
+      attachedClient: () => fakeAttachedClient,
+      dataDir: () => dir,
+      workspaceDir: () => dir,
+    });
+
+    const invoke = async <T = unknown>(channel: string, arg?: unknown): Promise<T> => {
+      const fn = handlers.get(channel);
+      if (!fn) throw new Error(`Missing handler ${channel}`);
+      return (await fn(TRUSTED_EVENT, arg)) as T;
+    };
+
+    // BLOCKER-2: calls "coach.action" with { action: "stop" } and never fakes { stopped: true } on refusal/failure.
+    coachStopBehavior = "ok";
+    expect(await invoke("settings:guided-coach-stop")).toEqual({ stopped: true });
+    expect(rpcCalls.at(-1)).toEqual({ method: "coach.action", params: { action: "stop" } });
+
+    coachStopBehavior = "refused";
+    expect(await invoke("settings:guided-coach-stop")).toEqual({ stopped: false });
+
+    coachStopBehavior = "throw";
+    expect(await invoke("settings:guided-coach-stop")).toEqual({ stopped: false });
+    expect(rpcCalls.some((c) => c.method === "coach.stop")).toBe(false);
+
+    // MINOR-1: calls "safety.audit" with { limit: 500 } and computes Cloud Profile Card disclosures.
+    const audit = await invoke<{
+      offMachineCalls: number;
+      blockedCalls: number;
+      estimatedCostUsd: number;
+      cloudProfileCardDisclosures: number;
+      lastDisclosedAt: string | null;
+    }>("settings:cost-audit-summary");
+    expect(rpcCalls.at(-1)).toEqual({ method: "safety.audit", params: { limit: 500 } });
+    expect(audit).toMatchObject({
+      offMachineCalls: 2,
+      blockedCalls: 1,
+      estimatedCostUsd: 0.0042,
+      cloudProfileCardDisclosures: 1,
+      lastDisclosedAt: "2026-12-07T20:10:00.000Z",
+    });
+
+    // MINOR-2: computes openLoopsCount from `openLoops.length` when attached daemon returns `openLoops`.
+    const rituals = await invoke<{ daysTogether: number; openLoopsCount: number }>(
+      "settings:daily-rituals-status",
+    );
+    expect(rituals.daysTogether).toBe(42);
+    expect(rituals.openLoopsCount).toBe(3);
+  });
+
+  it("[MINOR-3 + MINOR-4] enforces uniform parity card grid layout and single-row horizontal Controls Island quick pills", async () => {
+    const settingsCss = await readFile(join(ROOT, "src", "renderer", "src", "settings.css"), "utf8");
+    const stageCss = await readFile(join(ROOT, "src", "renderer", "src", "style.css"), "utf8");
+
+    expect(settingsCss).toMatch(/\.mesh-parity-matrix\s*\{[\s\S]*display:\s*grid;/);
+    expect(settingsCss).toMatch(/\.mesh-parity-card\s*\{[\s\S]*flex-direction:\s*column;/);
+    expect(stageCss).toMatch(
+      /\.controls-island-pills\s*\{[\s\S]*flex-direction:\s*row;[\s\S]*flex-wrap:\s*nowrap;/,
+    );
+    expect(stageCss).toMatch(/\.ci-pill\s*\{[\s\S]*white-space:\s*nowrap;/);
   });
 });

@@ -2095,6 +2095,13 @@ function refreshPluginSandboxTelemetry(): void {
     .catch(() => undefined);
 }
 
+function syncHandsOffConsumers(off: boolean): void {
+  void coachOverlayWindow?.setHandsOff(off).catch(() => undefined);
+  if (vmcBridge && (off || vmcBridge.getStatus().handsOff !== off)) {
+    void vmcBridge.setHandsOff(off).catch(() => undefined);
+  }
+}
+
 async function refreshAttachedSnapshots(): Promise<void> {
   const remote = attachedClient;
   if (!remote || !remote.isAttached()) return;
@@ -2106,9 +2113,7 @@ async function refreshAttachedSnapshots(): Promise<void> {
   if (cfg) config.applyRemoteSnapshot(cfg);
   if (presence) attachedPresence = presence;
   if (sandbox) latestPluginSandboxTelemetry = sandbox;
-  if (config.value.handsOff || attachedPresence?.handsOff) {
-    void vmcBridge?.setHandsOff(true).catch(() => undefined);
-  }
+  syncHandsOffConsumers(config.value.handsOff === true || attachedPresence?.handsOff === true);
   sendPresence();
   rebuildTrayMenu();
 }
@@ -2549,6 +2554,7 @@ async function main(): Promise<void> {
         },
         onShowNotice: showNotice,
         onPresenceChanged: () => {
+          syncHandsOffConsumers(config.value.handsOff === true);
           queueMicrotask(() => {
             syncMainWebcamStatus();
             sendPresence();

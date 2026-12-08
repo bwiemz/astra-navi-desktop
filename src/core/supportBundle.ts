@@ -763,10 +763,10 @@ export function scrubCredentialTokens(text: string): string {
 
 /** A secret's name as the old name rule had it: one of these words at the start of a word. */
 const OLD_SECRET_NAME_WORD =
-  /\b(?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|auth|ide[_-]?bridge[_-]?token|ide[_-]?token|bridge[_-]?token|wasm[_-]?(?:kv|ws)[_-]?token|ws[_-]?token|kv[_-]?token|publisher[_-]?key|signing[_-]?key|llama[_-]?server[_-]?token|lan[_-]?tts[_-]?token|tts[_-]?(?:auth[_-]?)?token|pairing[_-]?token|approval[_-]?nonce|pinned[_-]?cert(?:[_-]?sha256)?|tls[_-]?cert[_-]?sha256)/i;
+  /\b(?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|auth|ide[_-]?bridge[_-]?token|ide[_-]?token|bridge[_-]?token|wasm[_-]?(?:kv|ws)[_-]?token|ws[_-]?token|kv[_-]?token|publisher[_-]?key|signing[_-]?key|llama[_-]?server[_-]?token|lan[_-]?tts[_-]?token|tts[_-]?(?:auth[_-]?)?token|vts[_-]?auth[_-]?token|pairing[_-]?token|approval[_-]?nonce|pinned[_-]?cert(?:[_-]?sha256)?|tls[_-]?cert[_-]?sha256)/i;
 /** The same words anywhere in a quoted JSON name. */
 const OLD_SECRET_JSON_NAME_WORD =
-  /(?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|auth|ide[_-]?bridge[_-]?token|ide[_-]?token|bridge[_-]?token|wasm[_-]?(?:kv|ws)[_-]?token|ws[_-]?token|kv[_-]?token|publisher[_-]?key|signing[_-]?key|llama[_-]?server[_-]?token|lan[_-]?tts[_-]?token|tts[_-]?(?:auth[_-]?)?token|pairing[_-]?token|approval[_-]?nonce|pinned[_-]?cert(?:[_-]?sha256)?|tls[_-]?cert[_-]?sha256)/i;
+  /(?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|auth|ide[_-]?bridge[_-]?token|ide[_-]?token|bridge[_-]?token|wasm[_-]?(?:kv|ws)[_-]?token|ws[_-]?token|kv[_-]?token|publisher[_-]?key|signing[_-]?key|llama[_-]?server[_-]?token|lan[_-]?tts[_-]?token|tts[_-]?(?:auth[_-]?)?token|vts[_-]?auth[_-]?token|pairing[_-]?token|approval[_-]?nonce|pinned[_-]?cert(?:[_-]?sha256)?|tls[_-]?cert[_-]?sha256)/i;
 
 /**
  * Where the values of `name=value` and `name: value` sit, for every name holding one of

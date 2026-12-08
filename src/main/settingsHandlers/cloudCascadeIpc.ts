@@ -876,14 +876,24 @@ export function registerCloudCascadeIpc(deps: CloudCascadeIpcDeps): void {
       if (remote) {
         const res = await remote
           .call<{
+            entries?: Array<{
+              at?: string;
+              disclosedDataKinds?: readonly string[];
+            }>;
             summary?: {
               byProvider?: Record<string, { calls?: number }>;
               blockedCount?: number;
               totalCostUsd?: number;
             };
-          }>("safety.costAudit.summary", {})
+          }>("safety.audit", { limit: 500 })
           .catch(() => null);
         if (res?.summary) {
+          const entries = Array.isArray(res.entries) ? res.entries : [];
+          const cardEntries = entries.filter(
+            (entry) =>
+              Array.isArray(entry.disclosedDataKinds) &&
+              entry.disclosedDataKinds.includes(CLOUD_PROFILE_CARD_DISCLOSED_KIND),
+          );
           const offMachineCalls = Object.values(res.summary.byProvider ?? {}).reduce(
             (sum, provider) => sum + (provider.calls ?? 0),
             0,
@@ -892,8 +902,9 @@ export function registerCloudCascadeIpc(deps: CloudCascadeIpcDeps): void {
             offMachineCalls,
             blockedCalls: res.summary.blockedCount ?? 0,
             estimatedCostUsd: res.summary.totalCostUsd ?? 0,
-            cloudProfileCardDisclosures: 0,
-            lastDisclosedAt: null,
+            cloudProfileCardDisclosures: cardEntries.length,
+            lastDisclosedAt:
+              typeof cardEntries[0]?.at === "string" ? cardEntries[0].at : null,
             sessionReadLocalOnly,
             sessionLocalOnlyReason,
           };

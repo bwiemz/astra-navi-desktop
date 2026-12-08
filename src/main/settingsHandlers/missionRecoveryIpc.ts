@@ -618,8 +618,12 @@ export function registerMissionRecoveryIpc(deps: MissionRecoveryIpcDeps): void {
       }
       const remote = deps.attachedClient?.() ?? null;
       if (remote) {
-        await remote.call("coach.stop", {}).catch(() => undefined);
-        return { stopped: true };
+        try {
+          const res = await remote.call<{ ok?: boolean }>("coach.action", { action: "stop" });
+          return { stopped: res?.ok === true };
+        } catch {
+          return { stopped: false };
+        }
       }
       return { stopped: false };
     },

@@ -4753,6 +4753,7 @@ export class AstraDaemon {
         }
         this.ipcServer?.broadcastEvent("config:changed", { path: "handsOff" });
         this.ipcServer?.broadcastEvent("presence:changed", {});
+        this.uiBridge.onPresenceChanged?.();
         return { ok: true, handsOff: off };
       },
       shutdown: () => {
