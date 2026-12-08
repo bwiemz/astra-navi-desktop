@@ -9,6 +9,8 @@ import {
   buildLlamaCpp10Args,
   estimateHybridKvCacheBreakdown,
   findCatalogEntry,
+  isMoeCpuOffloadAllowedForHostRam,
+  isThinkingCapableModel,
   resolveMtpLaunchConfig,
   type BrainModel,
   type LlamaCliKvPrecision,
@@ -63,6 +65,15 @@ import {
  */
 
 export const LOOPBACK_LLAMA_HOST = "127.0.0.1" as const;
+export const CHAT_SLOT_ID = 0;
+export const STATELESS_SLOT_ID = 1;
+export const DEFAULT_REASONING_BUDGET = 256;
+/** Default 3–5 s GameWatch yield cooldown preventing rapid Alt-Tab VRAM thrashing. */
+export const DEFAULT_YIELD_COOLDOWN_MS = 4_000;
+/** Default 60 s mid-chat grace window before GameWatch unloads an active conversation's GPU slot. */
+export const DEFAULT_MID_CHAT_YIELD_GRACE_MS = 60_000;
+/** Default maximum time `yieldGpu()` waits for an active in-flight turn to drain before terminating. */
+export const DEFAULT_ACTIVE_TURN_DRAIN_MS = 15_000;
 const DEFAULT_STARTUP_TIMEOUT_MS = 45_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
 const DEFAULT_IDLE_UNLOAD_MS = 0; // Managed main LLM stays warm unless user/governor/game yields it.
@@ -71,6 +82,127 @@ const MAX_STDERR_TAIL_CHARS = 4_096;
 const MAX_TOOL_STEPS = 8;
 /** Typical CUDA/Vulkan driver context saved when unifying LLM + mmproj Vision in one llama-server process. */
 export const ESTIMATED_UNIFIED_CUDA_SAVED_MB = 400;
+
+export interface WordLogitBias {
+  readonly text: string;
+  readonly logit: number;
+}
+
+/**
+ * Canonical first-person English word bias table (matching `brain.ts`) translated once per
+ * loaded model via `POST /tokenize` and attached as `logit_bias` strictly when
+ * `enable_thinking === false`.
+ */
+export const FIRST_PERSON_WORDS: readonly WordLogitBias[] = [
+  { text: " I", logit: -4 },
+  { text: "I", logit: -4 },
+  { text: " My", logit: -3 },
+  { text: "My", logit: -3 },
+  { text: " my", logit: -2.5 },
+  { text: " myself", logit: -3 },
+  { text: " me", logit: -1.5 },
+];
+
+export const WORD_LOGIT_BIAS_CARRIER_BRAND = "__astraWordLogitBias" as const;
+
+export interface WordLogitBiasCarrier {
+  readonly [WORD_LOGIT_BIAS_CARRIER_BRAND]: readonly WordLogitBias[];
+}
+
+/** Wraps word-level logit bias entries so `LocalEngine.wordBias()` can forward them to `ManagedLlamaChatSession`. */
+export function createWordLogitBiasCarrier(
+  words: readonly WordLogitBias[],
+): WordLogitBiasCarrier {
+  return {
+    [WORD_LOGIT_BIAS_CARRIER_BRAND]: words.map((entry) => ({
+      text: entry.text,
+      logit: entry.logit,
+    })),
+  };
+}
+
+function isWordLogitBiasEntry(value: unknown): value is WordLogitBias {
+  if (!value || typeof value !== "object") return false;
+  const rec = value as Record<string, unknown>;
+  return (
+    typeof rec["text"] === "string" &&
+    rec["text"].length > 0 &&
+    typeof rec["logit"] === "number" &&
+    Number.isFinite(rec["logit"])
+  );
+}
+
+/** Extracts word-level bias entries or a pre-resolved numeric `logit_bias` map from `options.tokenBias`. */
+export function resolvePromptBiasInput(raw: unknown): {
+  words: readonly WordLogitBias[] | null;
+  directMap: Record<string, number> | null;
+} {
+  if (!raw) return { words: null, directMap: null };
+  let evaluated: unknown = raw;
+  if (typeof raw === "function") {
+    try {
+      evaluated = (raw as () => unknown)();
+    } catch {
+      return { words: null, directMap: null };
+    }
+  }
+  if (!evaluated) return { words: null, directMap: null };
+  if (Array.isArray(evaluated)) {
+    const words = evaluated.filter(isWordLogitBiasEntry);
+    return { words: words.length > 0 ? words : null, directMap: null };
+  }
+  if (typeof evaluated === "object") {
+    const rec = evaluated as Record<string, unknown>;
+    const branded = rec[WORD_LOGIT_BIAS_CARRIER_BRAND];
+    if (Array.isArray(branded)) {
+      const words = branded.filter(isWordLogitBiasEntry);
+      return { words: words.length > 0 ? words : null, directMap: null };
+    }
+    const direct: Record<string, number> = {};
+    for (const [k, v] of Object.entries(rec)) {
+      if (/^\d+$/.test(k) && typeof v === "number" && Number.isFinite(v)) {
+        direct[k] = v;
+      }
+    }
+    if (Object.keys(direct).length > 0) {
+      return { words: null, directMap: direct };
+    }
+  }
+  return { words: null, directMap: null };
+}
+
+function extractThoughtTokensBudget(budgets: unknown): number | null {
+  if (!budgets || typeof budgets !== "object") return null;
+  const raw = (budgets as { thoughtTokens?: unknown }).thoughtTokens;
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return null;
+  return Math.max(0, Math.trunc(raw));
+}
+
+export interface ManagedLlamaYieldOptions {
+  /** Why GPU is being yielded (e.g. `"game-watch"`, `"manual"`, `"privacy"`). */
+  reason?: string;
+  /**
+   * When true (GameWatch background yield), enforces the 60 s mid-chat grace window and
+   * 3–5 s yield cooldown so rapid Alt-Tab never evicts an active conversation's GPU state.
+   */
+  respectMidChatGrace?: boolean;
+  /** Optional explicit mid-chat grace override in ms (default 60_000). */
+  graceMs?: number;
+  /** Optional explicit GameWatch yield cooldown override in ms (default 4_000). */
+  cooldownMs?: number;
+  /** Max time to wait for active in-flight turns to drain before stopping (default 15_000). */
+  drainTimeoutMs?: number;
+  /** Immediately stops the server, bypassing mid-chat grace and cooldown. */
+  force?: boolean;
+}
+
+export interface ManagedLlamaYieldResult {
+  yielded: boolean;
+  deferred: boolean;
+  drainedActiveTurns: boolean;
+  retryAfterMs?: number;
+  reason: string;
+}
 
 export interface ManagedLlamaServerConfig {
   /** Strictly OFF by default until opted in. */
@@ -81,8 +213,20 @@ export interface ManagedLlamaServerConfig {
   modelId?: string;
   /** Optional matching multimodal projector GGUF (`--mmproj`) to serve LLM + Vision in one CUDA context. */
   mmprojPath?: string | null;
-  /** Optional model metadata used by `resolveMtpLaunchConfig()` to auto-detect native MTP support. */
-  modelMeta?: Pick<BrainModel, "supportsMtp" | "fileName" | "label"> | null;
+  /** Optional model metadata used by `resolveMtpLaunchConfig()`, thinking parity & host-RAM MoE guard. */
+  modelMeta?: Partial<
+    Pick<
+      BrainModel,
+      | "supportsMtp"
+      | "fileName"
+      | "label"
+      | "architecture"
+      | "totalParamsB"
+      | "sizeBytes"
+      | "minCpuMoeHostRamGb"
+      | "reasoningHistoryPolicy"
+    >
+  > | null;
   /** Context window size in tokens (`-c`, default 16_384). */
   contextSize?: number;
   /** GPU offload layer count (`-ngl`, `"99"` = full GPU, `"0"` = CPU-only, or integer). */
@@ -111,8 +255,25 @@ export interface ManagedLlamaServerConfig {
    * silently defaults to `8192 MiB`.
    */
   cacheRamMb?: number;
-  /** Parallel request slots (`-np`, forced to `1` when MTP is active). */
+  /** Parallel request slots (`-np`, defaults to `2` for slot-0 chat + slot-1 vision/decide isolation; forced to `1` when MTP is active). */
   parallelSlots?: number;
+  /** Enable Jinja chat templates (`--jinja`) when probed supported (default `true`). */
+  enableJinja?: boolean;
+  /**
+   * Thinking token budget passed as `--reasoning-budget <N>` when probed supported.
+   * Defaults to `256` for thinking-capable models; set `null` to omit or `0` to disable thinking at launch.
+   */
+  reasoningBudget?: number | null;
+  /** Optional explicit override indicating whether the loaded model supports `<think>` reasoning. */
+  supportsThinking?: boolean;
+  /**
+   * Optional default first-person word bias translated once per loaded model via `POST /tokenize`
+   * and attached as `logit_bias` strictly when `enable_thinking === false`.
+   * Set `true` for `FIRST_PERSON_WORDS`, pass a custom array, or omit/false to rely on per-turn `options.tokenBias`.
+   */
+  firstPersonBias?: boolean | readonly WordLogitBias[];
+  /** Optional idle unload timeout in ms (overrides option default when set). `0` keeps the model warm. */
+  idleUnloadMs?: number;
   /** Optional explicit `llama-server` executable path. */
   binaryPath?: string;
   /** Optional explicit loopback port (0 = ephemeral free port on `127.0.0.1`). */
@@ -128,7 +289,8 @@ export const DEFAULT_MANAGED_LLAMA_SERVER_CONFIG: Readonly<ManagedLlamaServerCon
   kvCachePrecision: "q8_0",
   enableMtp: false,
   cpuMoeLayers: null,
-  parallelSlots: 1,
+  parallelSlots: 2,
+  enableJinja: true,
 };
 
 export interface ManagedLlamaServerStatus {
@@ -147,6 +309,11 @@ export interface ManagedLlamaServerStatus {
   gpuLayers: string;
   mtpEnabled: boolean;
   cpuMoeLayers: number | null;
+  parallelSlots?: number;
+  kvUnified?: boolean;
+  jinjaEnabled?: boolean;
+  reasoningBudget?: number | null;
+  activeTurns?: number;
   lastError: string | null;
 }
 
@@ -167,12 +334,22 @@ export interface ManagedLlamaServerBackendOptions {
   resourceGovernor?: ResourceGovernor;
   /** Returns true while a fullscreen game holds the local GPU (forces CPU `-ngl 0` or yield). */
   gpuBusy?: () => boolean;
+  /** Returns true while Hands-Off or screen-lock privacy boundary is active (blocks starts & wipes RAM cache). */
+  isPrivacyLocked?: () => boolean;
   startupTimeoutMs?: number;
   requestTimeoutMs?: number;
   idleUnloadMs?: number;
+  /** GameWatch yield cooldown window in ms (default 4_000 ms, within 3–5 s). */
+  yieldCooldownMs?: number;
+  /** Mid-chat yield grace window in ms before GameWatch unloads GPU (default 60_000 ms). */
+  midChatYieldGraceMs?: number;
+  /** Max time `yieldGpu()` waits for in-flight turns to drain (default 15_000 ms). */
+  activeTurnDrainTimeoutMs?: number;
   killTimeoutMs?: number;
-  /** Optional host system RAM override (bytes) for deterministic `--cache-ram` sizing in tests. */
+  /** Optional host system RAM override (bytes) for deterministic `--cache-ram` & MoE RAM guard sizing in tests. */
   hostRamBytes?: number;
+  /** Optional injectable clock (ms) for deterministic cooldown / mid-chat grace tests. */
+  now?: () => number;
   /** Optional `llama-server --help` capability probe override for deterministic tests. */
   probeCapabilities?: (binaryPath: string) => Promise<LlamaServerCapabilities>;
   fetchImpl?: typeof fetch;
@@ -180,7 +357,7 @@ export interface ManagedLlamaServerBackendOptions {
   allocatePort?: () => Promise<number>;
 }
 
-const HELP_PROBE_DEFAULT_TIMEOUT_MS = 3_000;
+const HELP_PROBE_DEFAULT_TIMEOUT_MS = 8_000;
 const HELP_PROBE_MAX_BUFFER_BYTES = 1024 * 1024;
 const HELP_PROBE_CACHE_MAX_ENTRIES = 32;
 
@@ -197,6 +374,11 @@ export interface LlamaServerCapabilities {
   supportsSpecType: boolean;
   supportsMmproj: boolean;
   supportsNoMmprojOffload: boolean;
+  supportsKvUnified: boolean;
+  supportsNoCacheIdleSlots: boolean;
+  supportsJinja: boolean;
+  supportsReasoningBudget: boolean;
+  supportsParallelSlots: boolean;
 }
 
 const capabilityCache = new Map<string, LlamaServerCapabilities>();
@@ -231,6 +413,11 @@ export function parseLlamaServerHelpOutput(
     supportsSpecType: hasHelpFlag(helpText, "--spec-type"),
     supportsMmproj: hasHelpFlag(helpText, "--mmproj"),
     supportsNoMmprojOffload: hasHelpFlag(helpText, "--no-mmproj-offload"),
+    supportsKvUnified: hasHelpFlag(helpText, "--kv-unified"),
+    supportsNoCacheIdleSlots: hasHelpFlag(helpText, "--no-cache-idle-slots"),
+    supportsJinja: hasHelpFlag(helpText, "--jinja"),
+    supportsReasoningBudget: hasHelpFlag(helpText, "--reasoning-budget"),
+    supportsParallelSlots: hasHelpFlag(helpText, "-np") || hasHelpFlag(helpText, "--parallel"),
   };
 }
 
@@ -240,7 +427,7 @@ function unprobedFallbackCapabilities(binaryPath: string, mtimeMs: number): Llam
     binaryPath,
     mtimeMs,
     // Keep explicit --cache-ram active on fallback so 16 GB PCs never hit llama-server's 8192 MiB default,
-    // while strictly omitting unverified MoE cache flags.
+    // while strictly omitting unverified MoE cache / jinja / kv-unified / reasoning-budget flags.
     supportsCacheRam: true,
     moeCacheSizeFlag: null,
     supportsMoeCacheCpuShare: false,
@@ -249,6 +436,11 @@ function unprobedFallbackCapabilities(binaryPath: string, mtimeMs: number): Llam
     supportsSpecType: true,
     supportsMmproj: true,
     supportsNoMmprojOffload: true,
+    supportsKvUnified: false,
+    supportsNoCacheIdleSlots: false,
+    supportsJinja: false,
+    supportsReasoningBudget: false,
+    supportsParallelSlots: true,
   };
 }
 
@@ -368,6 +560,8 @@ export interface ManagedLlamaResourceFootprintInput {
   kvKeyPrecision: LlamaCliKvPrecision;
   kvValuePrecision: LlamaCliKvPrecision;
   parallelSlots: number;
+  /** True when `--kv-unified` shares one KV buffer across slots instead of duplicating KV per slot. */
+  kvUnified?: boolean;
   mtpEnabled: boolean;
   cpuMoeLayers: number | null;
   moeTensorOverride?: string | null;
@@ -485,12 +679,13 @@ export function estimateManagedLlamaResourceFootprint(
   const effectiveSlots = input.mtpEnabled
     ? 1
     : Math.max(1, Math.min(8, Math.floor(input.parallelSlots || 1)));
+  const kvSlotMultiplier = input.kvUnified ? 1 : effectiveSlots;
   const effectiveCtx = Math.max(512, Math.trunc(input.contextSize || 16_384));
   let baseKvBytes: number;
   if (catalogModel) {
     const kBytes = estimateHybridKvCacheBreakdown(catalogModel, effectiveCtx, input.kvKeyPrecision).totalBytes;
     const vBytes = estimateHybridKvCacheBreakdown(catalogModel, effectiveCtx, input.kvValuePrecision).totalBytes;
-    baseKvBytes = Math.round((kBytes + vBytes) / 2) * effectiveSlots;
+    baseKvBytes = Math.round((kBytes + vBytes) / 2) * kvSlotMultiplier;
   } else {
     const f16BytesPerToken = Math.max(
       16_384,
@@ -500,7 +695,8 @@ export function estimateManagedLlamaResourceFootprint(
       (KV_PRECISION_BYTE_FACTOR[input.kvKeyPrecision] +
         KV_PRECISION_BYTE_FACTOR[input.kvValuePrecision]) /
       2;
-    baseKvBytes = Math.round(effectiveCtx * f16BytesPerToken * avgPrecisionFactor) * effectiveSlots;
+    baseKvBytes =
+      Math.round(effectiveCtx * f16BytesPerToken * avgPrecisionFactor) * kvSlotMultiplier;
   }
   const mtpDraftKvBytes = input.mtpEnabled ? 64 * MIB : 0;
   const kvCacheBytes = baseKvBytes + mtpDraftKvBytes;
@@ -660,22 +856,49 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
   gpuLayers: string;
   mtpEnabled: boolean;
   cpuMoeLayers: number | null;
+  moeOffloadBlockedByHostRam: boolean;
   unifiedVision: boolean;
   cacheRamMb: number;
   kvKeyPrecision: LlamaCliKvPrecision;
   kvValuePrecision: LlamaCliKvPrecision;
   parallelSlots: number;
+  kvUnified: boolean;
+  jinjaEnabled: boolean;
+  reasoningBudget: number | null;
+  modelSupportsThinking: boolean;
 } {
   const cfg = input.config;
   const gpuLayers = normalizeGpuLayers(cfg.gpuLayers, input.gpuBusy === true);
   const flashAttention = cfg.flashAttention !== false;
-  const mtpResolved = resolveMtpLaunchConfig(cfg.modelMeta ?? { fileName: cfg.modelPath, label: cfg.modelId ?? "" }, {
+  const catalogMeta =
+    (cfg.modelId ? findCatalogEntry(cfg.modelId)?.model : null) ??
+    findCatalogEntry(basename(cfg.modelPath))?.model ??
+    null;
+  const resolvedModelMeta = {
+    ...(catalogMeta ?? {}),
+    ...(cfg.modelMeta ?? {}),
+    fileName: cfg.modelMeta?.fileName ?? catalogMeta?.fileName ?? cfg.modelPath,
+    label: cfg.modelMeta?.label ?? catalogMeta?.label ?? cfg.modelId ?? "",
+  };
+  const mtpResolved = resolveMtpLaunchConfig(resolvedModelMeta, {
     enabled: cfg.enableMtp,
     draftTokens: cfg.mtpDraftTokens,
     flashAttentionSafe: flashAttention,
     preferQuantizedMainKv: (cfg.kvCachePrecision ?? "q8_0") !== "f16",
   });
-  const cpuMoeLayers = normalizeCpuMoeLayers(cfg.cpuMoeLayers, gpuLayers);
+  const rawCpuMoeLayers = normalizeCpuMoeLayers(cfg.cpuMoeLayers, gpuLayers);
+  const hasExplicitMoeRequest =
+    rawCpuMoeLayers !== null || Boolean(cfg.moeTensorOverride?.trim());
+  const hostRamMoeCheck =
+    input.hostRamBytes !== undefined && hasExplicitMoeRequest
+      ? isMoeCpuOffloadAllowedForHostRam(resolvedModelMeta, input.hostRamBytes)
+      : null;
+  const moeOffloadBlockedByHostRam = hostRamMoeCheck !== null && !hostRamMoeCheck.allowed;
+  const cpuMoeLayers = moeOffloadBlockedByHostRam ? null : rawCpuMoeLayers;
+  const effectiveMoeTensorOverride = moeOffloadBlockedByHostRam
+    ? null
+    : (cfg.moeTensorOverride ?? null);
+
   const requestedCacheRamMb =
     typeof cfg.cacheRamMb === "number" && Number.isFinite(cfg.cacheRamMb) && cfg.cacheRamMb >= 0
       ? Math.round(cfg.cacheRamMb)
@@ -707,10 +930,12 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     ...(cfg.kvCacheKeyPrecision ? { kvCacheKeyPrecision: cfg.kvCacheKeyPrecision } : {}),
     ...(cfg.kvCacheValuePrecision ? { kvCacheValuePrecision: cfg.kvCacheValuePrecision } : {}),
     ...(cpuMoeLayers !== null ? { moeCpuOffloadLayers: cpuMoeLayers } : {}),
-    ...(cfg.moeTensorOverride ? { moeTensorOverride: cfg.moeTensorOverride } : {}),
+    ...(effectiveMoeTensorOverride ? { moeTensorOverride: effectiveMoeTensorOverride } : {}),
     ...(cfg.moeCacheSizeMb ? { moeCacheSizeMb: cfg.moeCacheSizeMb } : {}),
     ...(cfg.moeCacheCpuShare ? { moeCacheCpuShare: cfg.moeCacheCpuShare } : {}),
     ...(emitCacheRam ? { cacheRamMb: requestedCacheRamMb } : {}),
+    ...(input.hostRamBytes !== undefined ? { hostRamBytes: input.hostRamBytes } : {}),
+    modelMeta: resolvedModelMeta,
     supportedFlags,
     flashAttention,
   });
@@ -736,25 +961,71 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     }
   }
 
+  // Dual-slot isolation (`-np 2` + `--kv-unified` when probed supported and MTP does not force `-np 1`):
+  // Slot 0 holds the persistent conversation KV/DeltaNet prefix; Slot 1 handles stateless vision & decide().
   const effectiveParallelSlots = mtpResolved.enabled
     ? 1
     : typeof cfg.parallelSlots === "number" && cfg.parallelSlots >= 1
       ? Math.min(8, Math.floor(cfg.parallelSlots))
-      : 1;
-  if (!mtpResolved.enabled && typeof cfg.parallelSlots === "number" && cfg.parallelSlots >= 1) {
+      : 2;
+  if (!mtpResolved.enabled) {
     args.push("-np", String(effectiveParallelSlots));
   }
+  const kvUnified =
+    !mtpResolved.enabled &&
+    effectiveParallelSlots >= 2 &&
+    caps?.supportsKvUnified === true;
+  if (kvUnified) {
+    args.push("--kv-unified");
+    // Critical: with `--kv-unified` + `--cache-ram`, llama-server defaults `--cache-idle-slots` to ON,
+    // which clears idle slot 0's KV/DeltaNet buffer on every slot 1 task! Passing `--no-cache-idle-slots`
+    // (when probed supported) keeps slot 0's cached conversation prefix hot in VRAM across slot 1 calls.
+    if (caps?.supportsNoCacheIdleSlots === true) {
+      args.push("--no-cache-idle-slots");
+    }
+  }
+
+  // Thinking & template parity: emit `--jinja` and `--reasoning-budget 256` when probed supported.
+  const modelSupportsThinking =
+    cfg.supportsThinking ?? isThinkingCapableModel(resolvedModelMeta);
+  const jinjaEnabled = cfg.enableJinja !== false && caps?.supportsJinja === true;
+  if (jinjaEnabled) {
+    args.push("--jinja");
+  }
+
+  let reasoningBudget: number | null = null;
+  if (caps?.supportsReasoningBudget === true) {
+    if (
+      typeof cfg.reasoningBudget === "number" &&
+      Number.isFinite(cfg.reasoningBudget) &&
+      cfg.reasoningBudget >= -1
+    ) {
+      reasoningBudget = Math.trunc(cfg.reasoningBudget);
+    } else if (cfg.reasoningBudget !== null && modelSupportsThinking) {
+      reasoningBudget = DEFAULT_REASONING_BUDGET;
+    }
+  }
+  if (reasoningBudget !== null) {
+    args.push("--reasoning-budget", String(reasoningBudget));
+  }
+
+  // Strict Phase 4 RAM-only invariant: NEVER emit `--slot-save-path` (zero disk `.slot` files).
 
   return {
     args,
     gpuLayers,
     mtpEnabled: mtpResolved.enabled,
     cpuMoeLayers,
+    moeOffloadBlockedByHostRam,
     unifiedVision,
     cacheRamMb: emitCacheRam ? requestedCacheRamMb : 0,
     kvKeyPrecision,
     kvValuePrecision,
     parallelSlots: effectiveParallelSlots,
+    kvUnified,
+    jinjaEnabled,
+    reasoningBudget,
+    modelSupportsThinking,
   };
 }
 
@@ -855,11 +1126,19 @@ interface RunningConnection {
   baseUrl: string;
   port: number;
   apiKey: string;
+  modelPath: string;
   modelId: string;
   unifiedVision: boolean;
+  parallelSlots: number;
+  kvUnified: boolean;
+  jinjaEnabled: boolean;
+  reasoningBudget: number | null;
+  modelSupportsThinking: boolean;
+  supportsReasoningBudget: boolean;
 }
 
 class ManagedLlamaChatSession implements ChatSessionLike {
+  readonly supportsWordLogitBias = true;
   private readonly backend: ManagedLlamaServerBackend;
   private readonly modelId: string;
   private systemPrompt: string;
@@ -902,6 +1181,7 @@ class ManagedLlamaChatSession implements ChatSessionLike {
     let finalAssistantText = "";
     let completedNormally = false;
 
+    this.backend.beginActiveTurn("chat");
     try {
       for (let step = 0; step < MAX_TOOL_STEPS; step += 1) {
         if (options.signal?.aborted) break;
@@ -1019,6 +1299,7 @@ class ManagedLlamaChatSession implements ChatSessionLike {
       if (completedNormally || modelResponseParts.length > 0) {
         this.history.push(userItem, { type: "model", response: modelResponseParts });
       }
+      this.backend.endActiveTurn("chat");
     }
 
     return finalAssistantText;
@@ -1093,24 +1374,37 @@ class ManagedLlamaChatSession implements ChatSessionLike {
       }
     }
 
-    const res = await this.backend.postChatCompletion(
-      conn,
-      {
-        model: this.modelId || conn.modelId,
-        messages,
-        temperature: 0,
-        max_tokens: 1024,
-        stream: false,
-      },
-      extra?.signal,
-    );
-    const data = (await res.json()) as { choices?: { message?: { content?: string | null } }[] };
-    const raw = (data.choices?.[0]?.message?.content ?? "").trim();
-    const score = parseClaimDecisionScore(raw);
-    if (score === null) {
-      throw new Error(`Could not parse claim-check decision from managed llama-server: "${raw.slice(0, 80)}"`);
+    // Pin stateless claim verification to slot 1 (`cache_prompt: false`) so it never evicts slot 0 chat KV/DeltaNet state.
+    const statelessSlot = conn.parallelSlots >= 2 ? STATELESS_SLOT_ID : CHAT_SLOT_ID;
+    this.backend.beginActiveTurn("stateless");
+    try {
+      const res = await this.backend.postChatCompletion(
+        conn,
+        {
+          model: this.modelId || conn.modelId,
+          messages,
+          temperature: 0,
+          max_tokens: 1024,
+          stream: false,
+        },
+        extra?.signal,
+        "application/json",
+        {
+          enableThinking: false,
+          slotId: statelessSlot,
+          cachePrompt: false,
+        },
+      );
+      const data = (await res.json()) as { choices?: { message?: { content?: string | null } }[] };
+      const raw = (data.choices?.[0]?.message?.content ?? "").trim();
+      const score = parseClaimDecisionScore(raw);
+      if (score === null) {
+        throw new Error(`Could not parse claim-check decision from managed llama-server: "${raw.slice(0, 80)}"`);
+      }
+      return { claimed: { value: score } };
+    } finally {
+      this.backend.endActiveTurn("stateless");
     }
-    return { claimed: { value: score } };
   }
 
   dispose(): void {
@@ -1126,6 +1420,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
   private readonly fetchImpl: typeof fetch;
   private readonly spawnImpl: ManagedLlamaSpawnFn;
   private readonly portAllocator: () => Promise<number>;
+  private readonly now: () => number;
 
   private child: ChildProcess | null = null;
   private conn: RunningConnection | null = null;
@@ -1133,10 +1428,21 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
   private runningGpuLayers = "99";
   private runningMtpEnabled = false;
   private runningCpuMoeLayers: number | null = null;
+  private runningParallelSlots = 2;
+  private runningKvUnified = false;
+  private runningJinjaEnabled = false;
+  private runningReasoningBudget: number | null = null;
   private lastCapabilities: LlamaServerCapabilities | null = null;
   private supportsChatTemplateKwargs = true;
   private starting: Promise<RunningConnection> | null = null;
   private idleTimer: NodeJS.Timeout | null = null;
+  private deferredYieldTimer: NodeJS.Timeout | null = null;
+  private idleUnloadOverrideMs: number | null = null;
+  private activeTurns = 0;
+  private activeTurnWaiters: (() => void)[] = [];
+  private lastChatTurnEndedAtMs = 0;
+  private lastYieldAtMs = 0;
+  private readonly tokenBiasCache = new Map<string, Record<string, number>>();
   private lastError: string | null = null;
   private disposeGeneration = 0;
 
@@ -1147,6 +1453,55 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       options.spawnImpl ??
       ((command, args, spawnOpts) => spawn(command, [...args], spawnOpts));
     this.portAllocator = options.allocatePort ?? allocateLoopbackPort;
+    this.now = options.now ?? (() => Date.now());
+  }
+
+  /** Dynamically updates the idle unload timeout in ms (`0` keeps the server warm). */
+  setIdleUnloadMs(ms: number): void {
+    this.idleUnloadOverrideMs = Number.isFinite(ms) && ms >= 0 ? Math.trunc(ms) : 0;
+    if (this.child && this.activeTurns === 0) {
+      this.scheduleIdleUnload();
+    } else if (this.idleUnloadOverrideMs === 0) {
+      this.clearIdleTimer();
+    }
+  }
+
+  /** Marks an active request in-flight so idle unload & `yieldGpu()` drain cleanly without cutting off a turn. */
+  beginActiveTurn(kind: "chat" | "stateless" = "chat"): void {
+    this.activeTurns += 1;
+    this.clearIdleTimer();
+    if (kind === "chat") {
+      this.clearDeferredYieldTimer();
+    }
+  }
+
+  /** Completes an in-flight turn, wakes any draining `yieldGpu()` waiters, and rearms idle unload. */
+  endActiveTurn(kind: "chat" | "stateless" = "chat"): void {
+    this.activeTurns = Math.max(0, this.activeTurns - 1);
+    if (kind === "chat") {
+      this.lastChatTurnEndedAtMs = this.now();
+    }
+    if (this.activeTurns === 0) {
+      const waiters = this.activeTurnWaiters.splice(0, this.activeTurnWaiters.length);
+      for (const resolve of waiters) resolve();
+      if (this.child) {
+        this.scheduleIdleUnload();
+      }
+    }
+  }
+
+  activeTurnCount(): number {
+    return this.activeTurns;
+  }
+
+  isInYieldCooldown(cooldownMs = this.opts.yieldCooldownMs ?? DEFAULT_YIELD_COOLDOWN_MS): boolean {
+    const safeCooldown = Math.max(0, Math.trunc(cooldownMs));
+    if (safeCooldown === 0 || this.lastYieldAtMs <= 0) return false;
+    return this.now() - this.lastYieldAtMs < safeCooldown;
+  }
+
+  cancelPendingYield(): void {
+    this.clearDeferredYieldTimer();
   }
 
   private currentConfig(): ManagedLlamaServerConfig {
@@ -1181,6 +1536,11 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       gpuLayers: this.runningGpuLayers,
       mtpEnabled: this.runningMtpEnabled,
       cpuMoeLayers: this.runningCpuMoeLayers,
+      parallelSlots: this.conn?.parallelSlots ?? this.runningParallelSlots,
+      kvUnified: this.conn?.kvUnified ?? this.runningKvUnified,
+      jinjaEnabled: this.conn?.jinjaEnabled ?? this.runningJinjaEnabled,
+      reasoningBudget: this.conn?.reasoningBudget ?? this.runningReasoningBudget,
+      activeTurns: this.activeTurns,
       lastError: this.lastError,
     };
   }
@@ -1227,17 +1587,58 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     }
   }
 
+  private clearDeferredYieldTimer(): void {
+    if (this.deferredYieldTimer) {
+      clearTimeout(this.deferredYieldTimer);
+      this.deferredYieldTimer = null;
+    }
+  }
+
+  private effectiveIdleUnloadMs(): number {
+    if (this.idleUnloadOverrideMs !== null) return this.idleUnloadOverrideMs;
+    const cfgIdle = this.currentConfig().idleUnloadMs;
+    if (typeof cfgIdle === "number" && Number.isFinite(cfgIdle) && cfgIdle >= 0) {
+      return Math.trunc(cfgIdle);
+    }
+    const optIdle = this.opts.idleUnloadMs ?? DEFAULT_IDLE_UNLOAD_MS;
+    return Number.isFinite(optIdle) && optIdle >= 0 ? Math.trunc(optIdle) : 0;
+  }
+
   private scheduleIdleUnload(): void {
     this.clearIdleTimer();
-    const delay = this.opts.idleUnloadMs ?? DEFAULT_IDLE_UNLOAD_MS;
+    const delay = this.effectiveIdleUnloadMs();
     const targetChild = this.child;
-    if (delay <= 0 || !targetChild) return;
+    if (delay <= 0 || !targetChild || this.activeTurns > 0) return;
     this.idleTimer = setTimeout(() => {
-      if (this.child === targetChild) {
+      if (this.child === targetChild && this.activeTurns === 0) {
         void this.stop();
       }
     }, delay);
     this.idleTimer.unref();
+  }
+
+  private waitForActiveTurnsDrain(timeoutMs: number): Promise<boolean> {
+    if (this.activeTurns === 0) return Promise.resolve(true);
+    const boundedMs = Math.max(0, Math.trunc(timeoutMs));
+    if (boundedMs === 0) return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const onDrained = (): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(true);
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        const idx = this.activeTurnWaiters.indexOf(onDrained);
+        if (idx >= 0) this.activeTurnWaiters.splice(idx, 1);
+        resolve(this.activeTurns === 0);
+      }, boundedMs);
+      timer.unref?.();
+      this.activeTurnWaiters.push(onDrained);
+    });
   }
 
   private terminateChild(child: ChildProcess): Promise<void> {
@@ -1281,6 +1682,11 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
 
   /** Starts (or reuses) the managed loopback `llama-server` process with random bearer auth. */
   async ensureStarted(signal?: AbortSignal): Promise<RunningConnection> {
+    if (this.opts.isPrivacyLocked?.() === true) {
+      throw new Error(
+        "Managed loopback llama-server is paused while Hands-Off or screen lock is active.",
+      );
+    }
     const cfg = this.currentConfig();
     if (!cfg.enabled) {
       throw new Error("Managed loopback llama-server backend is disabled (opt-in only).");
@@ -1298,7 +1704,10 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       throw new Error(`Configured mmproj file does not exist: ${mmprojPath}`);
     }
 
-    const gpuBusy = this.opts.gpuBusy?.() === true;
+    const rawGpuBusy = this.opts.gpuBusy?.() === true;
+    // During the 3–5 s GameWatch yield cooldown, keep GPU yielded (`-ngl 0`) so rapid Alt-Tab
+    // bounces never thrash multi-GB GPU weight loads.
+    const gpuBusy = rawGpuBusy || (this.opts.gpuBusy !== undefined && this.isInYieldCooldown());
     const desiredGpuLayers = normalizeGpuLayers(cfg.gpuLayers, gpuBusy);
     const desiredCpuMoe = normalizeCpuMoeLayers(cfg.cpuMoeLayers, desiredGpuLayers);
     const hostRamBytes =
@@ -1316,6 +1725,9 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       cpuMoeLayers: desiredCpuMoe,
       moeTensorOverride: cfg.moeTensorOverride ?? null,
       cacheRamMb: cfg.cacheRamMb ?? resolveDefaultCacheRamMb(hostRamBytes),
+      parallelSlots: cfg.parallelSlots ?? 2,
+      enableJinja: cfg.enableJinja !== false,
+      reasoningBudget: cfg.reasoningBudget ?? "auto",
     });
 
     if (this.child && this.conn && this.runningKey === desiredKey) {
@@ -1379,6 +1791,10 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       this.runningGpuLayers = built.gpuLayers;
       this.runningMtpEnabled = built.mtpEnabled;
       this.runningCpuMoeLayers = built.cpuMoeLayers;
+      this.runningParallelSlots = built.parallelSlots;
+      this.runningKvUnified = built.kvUnified;
+      this.runningJinjaEnabled = built.jinjaEnabled;
+      this.runningReasoningBudget = built.reasoningBudget;
 
       child.stderr?.setEncoding("utf8");
       child.stderr?.on("data", (chunk: string) => {
@@ -1417,8 +1833,15 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
           baseUrl,
           port,
           apiKey,
+          modelPath,
           modelId,
           unifiedVision: built.unifiedVision,
+          parallelSlots: built.parallelSlots,
+          kvUnified: built.kvUnified,
+          jinjaEnabled: built.jinjaEnabled,
+          reasoningBudget: built.reasoningBudget,
+          modelSupportsThinking: built.modelSupportsThinking,
+          supportsReasoningBudget: capabilities.supportsReasoningBudget,
         };
         this.conn = conn;
         this.runningKey = desiredKey;
@@ -1433,9 +1856,10 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
           kvKeyPrecision: built.kvKeyPrecision,
           kvValuePrecision: built.kvValuePrecision,
           parallelSlots: built.parallelSlots,
+          kvUnified: built.kvUnified,
           mtpEnabled: built.mtpEnabled,
           cpuMoeLayers: built.cpuMoeLayers,
-          moeTensorOverride: cfg.moeTensorOverride ?? null,
+          moeTensorOverride: built.moeOffloadBlockedByHostRam ? null : (cfg.moeTensorOverride ?? null),
           cacheRamMb: built.cacheRamMb,
         });
         this.scheduleIdleUnload();
@@ -1464,6 +1888,8 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
 
   private clearActiveChildState(): void {
     this.clearIdleTimer();
+    this.clearDeferredYieldTimer();
+    this.tokenBiasCache.clear();
     this.child = null;
     this.conn = null;
     this.runningKey = null;
@@ -1480,6 +1906,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     kvKeyPrecision: LlamaCliKvPrecision;
     kvValuePrecision: LlamaCliKvPrecision;
     parallelSlots: number;
+    kvUnified?: boolean;
     mtpEnabled: boolean;
     cpuMoeLayers: number | null;
     moeTensorOverride: string | null;
@@ -1538,14 +1965,93 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
   }
 
   /**
+   * Translates a list of `{ text, logit }` word biases (e.g. `FIRST_PERSON_WORDS`) into
+   * model-specific single-token IDs once per loaded model via `POST /tokenize` (cached per model).
+   * Multi-token words are skipped (matching `LocalEngine.wordBias()`) so subword pieces are never distorted.
+   */
+  async resolveWordLogitBias(
+    conn: RunningConnection,
+    words: readonly WordLogitBias[],
+    signal?: AbortSignal,
+  ): Promise<Record<string, number>> {
+    if (words.length === 0) return {};
+    const wordsKey = words.map((w) => `${w.text}:${w.logit}`).join("\u0001");
+    const cacheKey = `${conn.modelPath}\0${wordsKey}`;
+    const cached = this.tokenBiasCache.get(cacheKey);
+    if (cached) return cached;
+
+    const timeoutSignal = AbortSignal.timeout(
+      Math.min(10_000, Math.max(1_000, this.opts.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS)),
+    );
+    const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+      accept: "application/json",
+      Authorization: `Bearer ${conn.apiKey}`,
+    };
+
+    const resolved: Record<string, number> = {};
+    let endpointUnavailable = false;
+    for (const entry of words) {
+      if (combinedSignal.aborted) break;
+      try {
+        const res = await this.fetchImpl(`${conn.baseUrl}/tokenize`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            content: entry.text,
+            add_special: false,
+          }),
+          signal: combinedSignal,
+        });
+        if (res.status === 404 || res.status === 405 || res.status === 501) {
+          endpointUnavailable = true;
+          break;
+        }
+        if (!res.ok) continue;
+        const data = (await res.json()) as { tokens?: unknown };
+        if (
+          Array.isArray(data.tokens) &&
+          data.tokens.length === 1 &&
+          typeof data.tokens[0] === "number" &&
+          Number.isInteger(data.tokens[0]) &&
+          data.tokens[0] >= 0
+        ) {
+          const tokenKey = String(data.tokens[0]);
+          const prev = resolved[tokenKey];
+          if (prev === undefined || Math.abs(entry.logit) > Math.abs(prev)) {
+            resolved[tokenKey] = entry.logit;
+          }
+        }
+      } catch {
+        endpointUnavailable = true;
+        break;
+      }
+    }
+
+    if (!combinedSignal.aborted || endpointUnavailable) {
+      this.tokenBiasCache.set(cacheKey, resolved);
+    }
+    return resolved;
+  }
+
+  /**
    * Sends a `/v1/chat/completions` request authenticated with the random bearer token,
-   * applying `chat_template_kwargs: { enable_thinking: false }` with automatic 400/422 retry fallback.
+   * pinning `id_slot` / `cache_prompt` for dual-slot isolation, honoring `enableThinking`
+   * (with automatic HTTP 400/422 retry fallback), and attaching `logit_bias` strictly when
+   * `enableThinking === false`.
    */
   async postChatCompletion(
     conn: RunningConnection,
     baseBody: Record<string, unknown>,
     signal?: AbortSignal,
     acceptHeader = "application/json",
+    requestOpts?: {
+      enableThinking?: boolean;
+      slotId?: number;
+      cachePrompt?: boolean;
+      logitBias?: Record<string, number> | null;
+    },
   ): Promise<Response> {
     const timeoutSignal = AbortSignal.timeout(
       Math.max(1_000, this.opts.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS),
@@ -1556,14 +2062,31 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       accept: acceptHeader,
       Authorization: `Bearer ${conn.apiKey}`,
     };
+
+    const enableThinking = requestOpts?.enableThinking === true;
+    const payloadBase: Record<string, unknown> = { ...baseBody };
+    if (typeof requestOpts?.slotId === "number" && Number.isInteger(requestOpts.slotId)) {
+      payloadBase["id_slot"] = requestOpts.slotId;
+    }
+    if (typeof requestOpts?.cachePrompt === "boolean") {
+      payloadBase["cache_prompt"] = requestOpts.cachePrompt;
+    }
+    // Hard invariant: NEVER attach first-person `logit_bias` when `enable_thinking === true`
+    // because HTTP `logit_bias` applies across the whole completion including internal thought tokens.
+    if (enableThinking) {
+      delete payloadBase["logit_bias"];
+    } else if (requestOpts?.logitBias && Object.keys(requestOpts.logitBias).length > 0) {
+      payloadBase["logit_bias"] = requestOpts.logitBias;
+    }
+
     const send = (withThinkingToggle: boolean): Promise<Response> =>
       this.fetchImpl(`${conn.baseUrl}/v1/chat/completions`, {
         method: "POST",
         headers,
         body: JSON.stringify(
           withThinkingToggle
-            ? { ...baseBody, chat_template_kwargs: { enable_thinking: false } }
-            : baseBody,
+            ? { ...payloadBase, chat_template_kwargs: { enable_thinking: enableThinking } }
+            : payloadBase,
         ),
         signal: combinedSignal,
       });
@@ -1587,11 +2110,18 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         `Managed llama-server returned HTTP ${res.status}${errBody ? `: ${redactToken(errBody, conn.apiKey).slice(0, 180)}` : ""}`,
       );
     }
-    this.scheduleIdleUnload();
+    if (this.activeTurns === 0) {
+      this.scheduleIdleUnload();
+    }
     return res;
   }
 
-  /** Executes a single streaming or JSON chat step for `ManagedLlamaChatSession` with `<think>` stripping. */
+  /**
+   * Executes a single streaming or JSON chat step on slot 0 (`id_slot: 0`, `cache_prompt: true`),
+   * honoring `budgets.thoughtTokens` when the model supports thinking, translating `tokenBias` /
+   * `FIRST_PERSON_WORDS` via `POST /tokenize` strictly when `enable_thinking === false`, and
+   * stripping `<think>...</think>` + reasoning deltas from user-visible text.
+   */
   async runChatStep(
     conn: RunningConnection,
     input: {
@@ -1605,6 +2135,33 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     text: string;
     toolCalls: { id: string; name: string; argumentsJson: string }[];
   }> {
+    const requestedThoughtTokens = extractThoughtTokensBudget(input.options.budgets);
+    const enableThinking =
+      requestedThoughtTokens !== null &&
+      requestedThoughtTokens > 0 &&
+      conn.modelSupportsThinking;
+
+    let logitBias: Record<string, number> | null = null;
+    if (!enableThinking) {
+      const parsedBias = resolvePromptBiasInput(input.options.tokenBias);
+      if (parsedBias.directMap) {
+        logitBias = parsedBias.directMap;
+      } else if (parsedBias.words && parsedBias.words.length > 0) {
+        logitBias = await this.resolveWordLogitBias(conn, parsedBias.words, input.options.signal);
+      } else {
+        const cfgBias = this.currentConfig().firstPersonBias;
+        if (cfgBias === true) {
+          logitBias = await this.resolveWordLogitBias(
+            conn,
+            FIRST_PERSON_WORDS,
+            input.options.signal,
+          );
+        } else if (Array.isArray(cfgBias) && cfgBias.length > 0) {
+          logitBias = await this.resolveWordLogitBias(conn, cfgBias, input.options.signal);
+        }
+      }
+    }
+
     const bodyPayload: Record<string, unknown> = {
       model: input.model,
       messages: input.messages,
@@ -1626,6 +2183,12 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       bodyPayload,
       input.options.signal,
       "text/event-stream",
+      {
+        enableThinking,
+        slotId: CHAT_SLOT_ID,
+        cachePrompt: true,
+        logitBias,
+      },
     );
     const contentType = res.headers.get("content-type") ?? "";
     if (!res.body || contentType.includes("application/json")) {
@@ -1657,6 +2220,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     const thinkStripper = new StreamingThinkStripper();
     let buffer = "";
     let fullText = "";
+    let inReasoningSegment = false;
     const toolAcc = new Map<number, { id: string; name: string; args: string }>();
 
     const handleLine = (line: string): void => {
@@ -1675,7 +2239,26 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       const delta = first?.["delta"] as Record<string, unknown> | undefined;
       if (!delta) return;
 
+      const reasoningDelta =
+        typeof delta["reasoning_content"] === "string"
+          ? delta["reasoning_content"]
+          : typeof delta["reasoning"] === "string"
+            ? delta["reasoning"]
+            : "";
+      if (reasoningDelta.length > 0) {
+        inReasoningSegment = true;
+        input.options.onResponseChunk?.({ type: "segment", segmentType: "thought" });
+      }
+
       if (typeof delta["content"] === "string" && delta["content"].length > 0) {
+        if (inReasoningSegment) {
+          inReasoningSegment = false;
+          input.options.onResponseChunk?.({
+            type: "segment",
+            segmentType: "thought",
+            segmentEndTime: Date.now(),
+          });
+        }
         const cleanDelta = thinkStripper.push(delta["content"]);
         if (cleanDelta) {
           fullText += cleanDelta;
@@ -1724,6 +2307,14 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         }
       }
       if (buffer.trim()) handleLine(buffer);
+      if (inReasoningSegment) {
+        inReasoningSegment = false;
+        input.options.onResponseChunk?.({
+          type: "segment",
+          segmentType: "thought",
+          segmentEndTime: Date.now(),
+        });
+      }
       const trailing = thinkStripper.flush();
       if (trailing) {
         fullText += trailing;
@@ -1744,7 +2335,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     return { text: fullText.trimStart(), toolCalls };
   }
 
-  /** `ProviderAdapter.complete()` over the managed loopback `llama-server`. */
+  /** `ProviderAdapter.complete()` over the managed loopback `llama-server` (pinned to slot 0). */
   async complete(req: ProviderCompletionRequest): Promise<ProviderResponse> {
     assertProviderClassificationAllowed(req.dataClassification, this.locality, this.id);
     const conn = await this.ensureStarted(req.signal);
@@ -1782,57 +2373,66 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         : {}),
     };
 
-    const res = await this.postChatCompletion(conn, baseBody, req.signal);
-    const data = (await res.json()) as {
-      choices?: {
-        message?: {
-          content?: string | null;
-          tool_calls?: { id?: string; function?: { name?: string; arguments?: string } }[];
-        };
-      }[];
-      usage?: { prompt_tokens?: number; completion_tokens?: number };
-    };
-    const msg = data.choices?.[0]?.message;
-    const text = stripThinkingBlocks(typeof msg?.content === "string" ? msg.content : "");
-    if (text && req.onTextChunk) req.onTextChunk(text);
-
-    const toolCalls = Array.isArray(msg?.tool_calls)
-      ? msg.tool_calls.map((c, idx) => {
-          const wireName = c.function?.name ?? "";
-          const realName = nameMap?.wireToReal.get(wireName) ?? wireName;
-          let params: Record<string, unknown> = {};
-          try {
-            const parsed = JSON.parse(c.function?.arguments ?? "{}") as unknown;
-            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-              params = parsed as Record<string, unknown>;
-            }
-          } catch {
-            params = {};
-          }
-          return {
-            id: c.id || `call_${idx}`,
-            name: realName,
-            params,
+    this.beginActiveTurn("chat");
+    try {
+      const res = await this.postChatCompletion(conn, baseBody, req.signal, "application/json", {
+        enableThinking: false,
+        slotId: CHAT_SLOT_ID,
+        cachePrompt: true,
+      });
+      const data = (await res.json()) as {
+        choices?: {
+          message?: {
+            content?: string | null;
+            tool_calls?: { id?: string; function?: { name?: string; arguments?: string } }[];
           };
-        })
-      : undefined;
+        }[];
+        usage?: { prompt_tokens?: number; completion_tokens?: number };
+      };
+      const msg = data.choices?.[0]?.message;
+      const text = stripThinkingBlocks(typeof msg?.content === "string" ? msg.content : "");
+      if (text && req.onTextChunk) req.onTextChunk(text);
 
-    return {
-      text,
-      provider: "local-llama",
-      modelId,
-      locality: "local-loopback",
-      ...(data.usage
-        ? {
-            usage: {
-              inputTokens: data.usage.prompt_tokens ?? 0,
-              outputTokens: data.usage.completion_tokens ?? 0,
-              estimatedCostUsd: 0,
-            },
-          }
-        : {}),
-      ...(toolCalls && toolCalls.length > 0 ? { toolCalls } : {}),
-    };
+      const toolCalls = Array.isArray(msg?.tool_calls)
+        ? msg.tool_calls.map((c, idx) => {
+            const wireName = c.function?.name ?? "";
+            const realName = nameMap?.wireToReal.get(wireName) ?? wireName;
+            let params: Record<string, unknown> = {};
+            try {
+              const parsed = JSON.parse(c.function?.arguments ?? "{}") as unknown;
+              if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                params = parsed as Record<string, unknown>;
+              }
+            } catch {
+              params = {};
+            }
+            return {
+              id: c.id || `call_${idx}`,
+              name: realName,
+              params,
+            };
+          })
+        : undefined;
+
+      return {
+        text,
+        provider: "local-llama",
+        modelId,
+        locality: "local-loopback",
+        ...(data.usage
+          ? {
+              usage: {
+                inputTokens: data.usage.prompt_tokens ?? 0,
+                outputTokens: data.usage.completion_tokens ?? 0,
+                estimatedCostUsd: 0,
+              },
+            }
+          : {}),
+        ...(toolCalls && toolCalls.length > 0 ? { toolCalls } : {}),
+      };
+    } finally {
+      this.endActiveTurn("chat");
+    }
   }
 
   /** `ProviderAdapter.createSession()` backed by the unified loopback `llama-server`. */
@@ -1852,7 +2452,9 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
 
   /**
    * `VisionDescriber.describeImage()` served by the SAME running `llama-server` process when
-   * `mmprojPath` is configured, sharing the LLM's CUDA/Vulkan context (`+300–500 MiB` saved).
+   * `mmprojPath` is configured, sharing the LLM's CUDA/Vulkan context (`+300–500 MiB` saved)
+   * and pinned to slot 1 (`id_slot: 1`, `cache_prompt: false`) so mid-turn `look_at_screen`
+   * never evicts slot 0's cached conversation KV/DeltaNet state.
    */
   async describeImage(imagePng: Buffer, options: VisionDescribeOptions): Promise<string | null> {
     const cfg = this.currentConfig();
@@ -1863,46 +2465,180 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     if (!conn.unifiedVision) return null;
 
     const messages = buildVisionMessages(imagePng.toString("base64"), options);
-    const res = await this.postChatCompletion(
-      conn,
-      {
-        model: conn.modelId,
-        messages,
-        max_tokens: 512,
-        temperature: 0.2,
-        stream: false,
-      },
-      options.signal,
-    );
-    const data = (await res.json()) as {
-      choices?: { message?: { content?: unknown } }[];
-    };
-    const rawContent = data.choices?.[0]?.message?.content;
-    const rawText =
-      typeof rawContent === "string"
-        ? rawContent
-        : Array.isArray(rawContent)
+    const statelessSlot = conn.parallelSlots >= 2 ? STATELESS_SLOT_ID : CHAT_SLOT_ID;
+    this.beginActiveTurn("stateless");
+    try {
+      const res = await this.postChatCompletion(
+        conn,
+        {
+          model: conn.modelId,
+          messages,
+          max_tokens: 512,
+          temperature: 0.2,
+          stream: false,
+        },
+        options.signal,
+        "application/json",
+        {
+          enableThinking: false,
+          slotId: statelessSlot,
+          cachePrompt: false,
+        },
+      );
+      const data = (await res.json()) as {
+        choices?: { message?: { content?: unknown } }[];
+      };
+      const rawContent = data.choices?.[0]?.message?.content;
+      const rawText =
+        typeof rawContent === "string"
           ? rawContent
-              .map((part) =>
-                typeof part === "object" &&
-                part !== null &&
-                typeof (part as { text?: unknown }).text === "string"
-                  ? (part as { text: string }).text
-                  : "",
-              )
-              .join(" ")
-          : "";
-    const cleaned = sanitizeVisionOutput(stripThinkingBlocks(rawText));
-    return cleaned.length > 0 ? cleaned : null;
+          : Array.isArray(rawContent)
+            ? rawContent
+                .map((part) =>
+                  typeof part === "object" &&
+                  part !== null &&
+                  typeof (part as { text?: unknown }).text === "string"
+                    ? (part as { text: string }).text
+                    : "",
+                )
+                .join(" ")
+            : "";
+      const cleaned = sanitizeVisionOutput(stripThinkingBlocks(rawText));
+      return cleaned.length > 0 ? cleaned : null;
+    } finally {
+      this.endActiveTurn("stateless");
+    }
   }
 
-  /** Yields GPU VRAM (e.g. when `GameWatch` enters fullscreen gaming) by stopping the server. */
-  async yieldGpu(): Promise<void> {
+  /**
+   * Privacy-boundary handler (`handsOff` / screen lock): immediately stops `llama-server`,
+   * releasing all RAM-only `--cache-ram` prompt-cache pages and clearing cached token-bias
+   * tables with zero disk `.slot` files written.
+   */
+  async onPrivacyBoundary(reason: "hands-off" | "screen-lock" = "hands-off"): Promise<void> {
+    void reason;
     await this.stop();
+  }
+
+  /**
+   * Yields GPU VRAM (e.g. when `GameWatch` enters fullscreen gaming):
+   * - Always drains active in-flight turns (`activeTurns === 0`) unless `force: true`.
+   * - In GameWatch mode (`respectMidChatGrace: true`, `reason: "game-watch"`, or `gpuBusy() === true`),
+   *   honors the 3–5 s yield cooldown (`yieldCooldownMs = 4_000`) and 60 s mid-chat grace window
+   *   (`midChatYieldGraceMs = 60_000`), deferring teardown cleanly so rapid Alt-Tab or active
+   *   conversations never lose VRAM state mid-exchange.
+   */
+  async yieldGpu(options?: ManagedLlamaYieldOptions): Promise<ManagedLlamaYieldResult> {
+    if (options?.force === true) {
+      this.clearDeferredYieldTimer();
+      const wasRunning = this.child !== null;
+      await this.stop();
+      if (wasRunning) {
+        this.lastYieldAtMs = this.now();
+      }
+      return {
+        yielded: wasRunning,
+        deferred: false,
+        drainedActiveTurns: false,
+        reason: options.reason ?? "forced",
+      };
+    }
+
+    let drainedActiveTurns = false;
+    if (this.activeTurns > 0) {
+      const drainTimeout =
+        options?.drainTimeoutMs ??
+        this.opts.activeTurnDrainTimeoutMs ??
+        DEFAULT_ACTIVE_TURN_DRAIN_MS;
+      await this.waitForActiveTurnsDrain(drainTimeout);
+      drainedActiveTurns = true;
+    }
+
+    const isGameWatchMode =
+      options?.respectMidChatGrace === true ||
+      options?.reason === "game-watch" ||
+      (options?.respectMidChatGrace !== false && this.opts.gpuBusy?.() === true);
+
+    if (isGameWatchMode) {
+      const nowMs = this.now();
+      const cooldownMs = Math.max(
+        0,
+        Math.trunc(options?.cooldownMs ?? this.opts.yieldCooldownMs ?? DEFAULT_YIELD_COOLDOWN_MS),
+      );
+      if (cooldownMs > 0 && this.lastYieldAtMs > 0) {
+        const elapsed = nowMs - this.lastYieldAtMs;
+        if (elapsed < cooldownMs) {
+          const retryAfterMs = Math.max(1, cooldownMs - elapsed);
+          this.scheduleDeferredYield(retryAfterMs, options);
+          return {
+            yielded: false,
+            deferred: true,
+            drainedActiveTurns,
+            retryAfterMs,
+            reason: "cooldown",
+          };
+        }
+      }
+
+      const graceMs = Math.max(
+        0,
+        Math.trunc(
+          options?.graceMs ?? this.opts.midChatYieldGraceMs ?? DEFAULT_MID_CHAT_YIELD_GRACE_MS,
+        ),
+      );
+      if (graceMs > 0 && this.lastChatTurnEndedAtMs > 0) {
+        const elapsedSinceChat = nowMs - this.lastChatTurnEndedAtMs;
+        if (elapsedSinceChat < graceMs) {
+          const retryAfterMs = Math.max(1, graceMs - elapsedSinceChat);
+          this.scheduleDeferredYield(retryAfterMs, options);
+          return {
+            yielded: false,
+            deferred: true,
+            drainedActiveTurns,
+            retryAfterMs,
+            reason: "mid-chat-grace",
+          };
+        }
+      }
+    }
+
+    if (!this.child) {
+      return {
+        yielded: false,
+        deferred: false,
+        drainedActiveTurns,
+        reason: "not-running",
+      };
+    }
+
+    this.clearDeferredYieldTimer();
+    await this.stop();
+    this.lastYieldAtMs = this.now();
+    return {
+      yielded: true,
+      deferred: false,
+      drainedActiveTurns,
+      reason: options?.reason ?? "yielded",
+    };
+  }
+
+  private scheduleDeferredYield(delayMs: number, options?: ManagedLlamaYieldOptions): void {
+    this.clearDeferredYieldTimer();
+    const targetChild = this.child;
+    if (!targetChild) return;
+    this.deferredYieldTimer = setTimeout(() => {
+      this.deferredYieldTimer = null;
+      if (this.child !== targetChild) return;
+      if (this.opts.gpuBusy && this.opts.gpuBusy() !== true) return;
+      void this.yieldGpu(options).catch(() => undefined);
+    }, Math.max(1, delayMs));
+    this.deferredYieldTimer.unref();
   }
 
   private async stopInternal(): Promise<void> {
     this.clearIdleTimer();
+    this.clearDeferredYieldTimer();
+    this.tokenBiasCache.clear();
     const child = this.child;
     this.child = null;
     this.conn = null;

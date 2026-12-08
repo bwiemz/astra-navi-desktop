@@ -139,6 +139,8 @@ export interface BrainModel {
   reasoningHistoryPolicy?: ReasoningHistoryPolicyId;
   totalParamsB?: number;
   activeParamsB?: number;
+  /** Minimum host CPU RAM (GiB) required before MoE expert CPU offload (`--n-cpu-moe` / `-ot`) is permitted. */
+  minCpuMoeHostRamGb?: number;
   /**
    * SHA-256 the publisher lists for the file at the commit pinned in `url` (its Hugging Face
    * LFS object id). A download, or a file found at the model's path, is used only if it matches.
@@ -263,6 +265,7 @@ export const BRAIN_MODELS: Record<BrainModel["id"], BrainModel> = {
     reasoningHistoryPolicy: "preserve-across-tools",
     totalParamsB: 122,
     activeParamsB: 10,
+    minCpuMoeHostRamGb: 64,
     mmproj: {
       fileName: "Qwen3.5-122B-A10B-mmproj-F16.gguf",
       url: "https://huggingface.co/unsloth/Qwen3.5-122B-A10B-GGUF/resolve/51eab4d59d53f573fb9206cb3ce613f1d0aa392b/mmproj-F16.gguf",
@@ -297,6 +300,7 @@ export const MOE_WORKSTATION_MODELS: Record<"largeMoe" | "xlMoe", BrainModel> = 
     reasoningHistoryPolicy: "preserve-across-tools",
     totalParamsB: 35,
     activeParamsB: 3,
+    minCpuMoeHostRamGb: 32,
     mmproj: {
       fileName: "Qwen3.5-35B-A3B-mmproj-F16.gguf",
       url: "https://huggingface.co/unsloth/Qwen3.5-35B-A3B-GGUF/resolve/bc014a17be43adabd7066b7a86075ff935c6a4e2/mmproj-F16.gguf",
@@ -327,6 +331,7 @@ export const MOE_WORKSTATION_MODELS: Record<"largeMoe" | "xlMoe", BrainModel> = 
     reasoningHistoryPolicy: "preserve-across-tools",
     totalParamsB: 122,
     activeParamsB: 10,
+    minCpuMoeHostRamGb: 64,
     mmproj: {
       fileName: "Qwen3.5-122B-A10B-mmproj-F16.gguf",
       url: "https://huggingface.co/unsloth/Qwen3.5-122B-A10B-GGUF/resolve/51eab4d59d53f573fb9206cb3ce613f1d0aa392b/mmproj-F16.gguf",
@@ -526,7 +531,154 @@ export interface LlamaCpp10LaunchConfig {
   moeCpuOffloadLayers?: number;
   /** Regex tensor override (`-ot ".ffn_.*_exps.=CPU"`) when offloading all routed MoE experts to CPU RAM. */
   moeTensorOverride?: string | null;
+  /** Optional host system RAM in bytes used to enforce MoE `--n-cpu-moe` host-RAM swap-thrash guard. */
+  hostRamBytes?: number;
+  /** Optional model metadata/hint used alongside `hostRamBytes` for the MoE host-RAM guard. */
+  modelMeta?: Partial<
+    Pick<
+      BrainModel,
+      "architecture" | "totalParamsB" | "fileName" | "label" | "sizeBytes" | "minCpuMoeHostRamGb"
+    >
+  > | null;
   flashAttention?: boolean;
+}
+
+const MODELS_GIB = 1024 ** 3;
+
+/**
+ * Returns true when a model checkpoint family natively emits `<think>` / reasoning traces
+ * (Qwen3/3.5/3.6/3.8, Gemma 4, GLM-4.7-Flash, DeepSeek-R1, QwQ).
+ */
+export function isThinkingCapableModel(
+  modelOrId:
+    | string
+    | Partial<Pick<BrainModel, "fileName" | "label" | "reasoningHistoryPolicy">>
+    | null
+    | undefined,
+): boolean {
+  if (!modelOrId) return false;
+  if (typeof modelOrId !== "string") {
+    if (
+      modelOrId.reasoningHistoryPolicy === "preserve-across-tools" ||
+      modelOrId.reasoningHistoryPolicy === "strip-before-user-turn"
+    ) {
+      return true;
+    }
+    return isThinkingCapableModel(`${modelOrId.fileName ?? ""} ${modelOrId.label ?? ""}`);
+  }
+  const catalogHit = findCatalogEntry(modelOrId);
+  if (
+    catalogHit?.model.reasoningHistoryPolicy === "preserve-across-tools" ||
+    catalogHit?.model.reasoningHistoryPolicy === "strip-before-user-turn"
+  ) {
+    return true;
+  }
+  const norm = modelOrId.toLowerCase();
+  return /qwen3(?:\.[568])?|gemma[-_.\s]?4|glm[-_.\s]?4\.7|deepseek[-_.\s]?r1|qwq|thinking/.test(
+    norm,
+  );
+}
+
+/**
+ * Computes the minimum host system RAM (GiB) required before MoE expert CPU offloading
+ * (`--n-cpu-moe` / `-ot ...=CPU`) is allowed, preventing 16 GB RAM consumer PCs from OS swap-thrashing:
+ * - `>= 60B` MoE (e.g. `122B-A10B`): `>= 64 GiB` host RAM
+ * - `>= 30B` MoE (e.g. `35B-A3B`, `Qwen3-Omni-30B-A3B`, `30B-A3B`, `GLM-4.7-Flash 30B-A3B`): `>= 32 GiB` host RAM
+ * - `20B..29B` MoE (e.g. `Gemma 4 26B-A4B`): `>= 24 GiB` host RAM
+ */
+export function resolveMinHostRamGbForMoeCpuOffload(
+  model:
+    | Partial<
+        Pick<
+          BrainModel,
+          "architecture" | "totalParamsB" | "fileName" | "label" | "sizeBytes" | "minCpuMoeHostRamGb"
+        >
+      >
+    | null
+    | undefined,
+): number {
+  if (!model) return 24;
+  if (
+    typeof model.minCpuMoeHostRamGb === "number" &&
+    Number.isFinite(model.minCpuMoeHostRamGb) &&
+    model.minCpuMoeHostRamGb > 0
+  ) {
+    return Math.round(model.minCpuMoeHostRamGb);
+  }
+  const fileName = model.fileName;
+  const catalogHit =
+    (fileName
+      ? ROLLING_MODEL_CATALOG.find(
+          (entry) => entry.model.fileName.toLowerCase() === basename(fileName).toLowerCase(),
+        )
+      : undefined) ?? null;
+  if (catalogHit?.model.minCpuMoeHostRamGb) {
+    return catalogHit.model.minCpuMoeHostRamGb;
+  }
+  const text = `${model.fileName ?? ""} ${model.label ?? ""}`.toLowerCase();
+  const paramsB = model.totalParamsB ?? catalogHit?.model.totalParamsB ?? 0;
+  const sizeBytes = model.sizeBytes ?? catalogHit?.model.sizeBytes ?? 0;
+
+  if (paramsB >= 60 || /(?:^|[^0-9])(?:70|72|120|122|235)b(?=$|[^a-z0-9])/i.test(text)) {
+    return 64;
+  }
+  if (
+    paramsB >= 30 ||
+    /(?:35b[-_.\s]?a3b|30b[-_.\s]?a3b|qwen3[-_.\s]?omni[-_.\s]?30b|glm[-_.\s]?4\.7[-_.\s]?flash)/i.test(
+      text,
+    ) ||
+    sizeBytes >= 16 * MODELS_GIB
+  ) {
+    return 32;
+  }
+  if (
+    paramsB >= 20 ||
+    /(?:gemma[-_.\s]?4[-_.\s]?26b|26b[-_.\s]?a4b)/i.test(text) ||
+    sizeBytes >= 11 * MODELS_GIB
+  ) {
+    return 24;
+  }
+  return 24;
+}
+
+/**
+ * Evaluates whether host system RAM is sufficient for safe MoE `--n-cpu-moe` / `-ot` expert CPU
+ * offloading without triggering OS swap thrashing on 16 GB consumer PCs.
+ */
+export function isMoeCpuOffloadAllowedForHostRam(
+  model:
+    | Partial<
+        Pick<
+          BrainModel,
+          "architecture" | "totalParamsB" | "fileName" | "label" | "sizeBytes" | "minCpuMoeHostRamGb"
+        >
+      >
+    | null
+    | undefined,
+  hostRamBytes: number,
+): {
+  allowed: boolean;
+  hostRamGb: number;
+  minRequiredHostRamGb: number;
+  reason: string;
+} {
+  const safeHostBytes = Number.isFinite(hostRamBytes) && hostRamBytes > 0 ? hostRamBytes : 0;
+  const hostRamGb = Number((safeHostBytes / MODELS_GIB).toFixed(2));
+  const minRequiredHostRamGb = resolveMinHostRamGbForMoeCpuOffload(model);
+  // Allow tiny firmware-reserved rounding tolerance (e.g. 23.5 GiB reported on a 24 GB host,
+  // 31.2 GiB reported on a 32 GB host) while strictly blocking 16 GB hosts (< 23 GiB) and
+  // blocking 24 GB hosts (< 30.5 GiB) for 30B/35B MoE models.
+  const thresholdGb = minRequiredHostRamGb - 1.0;
+  const allowed = hostRamGb >= thresholdGb;
+  const modelName = model?.label || model?.fileName || "MoE model";
+  return {
+    allowed,
+    hostRamGb,
+    minRequiredHostRamGb,
+    reason: allowed
+      ? `Host RAM (${hostRamGb.toFixed(1)} GiB) satisfies >= ${minRequiredHostRamGb} GB requirement for ${modelName} MoE CPU offload.`
+      : `Blocked MoE expert CPU offload for ${modelName}: host RAM (${hostRamGb.toFixed(1)} GiB) is below the strict >= ${minRequiredHostRamGb} GB floor required to prevent swap thrashing.`,
+  };
 }
 
 /**
@@ -629,10 +781,20 @@ export function buildLlamaCpp10Args(cfg: LlamaCpp10LaunchConfig): string[] {
     args.push("--cache-type-k-draft", draftKv, "--cache-type-v-draft", draftKv);
   }
 
-  if (typeof cfg.moeTensorOverride === "string" && cfg.moeTensorOverride.trim() !== "") {
-    args.push("-ot", cfg.moeTensorOverride.trim());
-  } else if (typeof cfg.moeCpuOffloadLayers === "number" && cfg.moeCpuOffloadLayers >= 1) {
-    args.push("--n-cpu-moe", String(Math.trunc(cfg.moeCpuOffloadLayers)));
+  const allowMoeOffload =
+    cfg.hostRamBytes === undefined
+      ? true
+      : isMoeCpuOffloadAllowedForHostRam(
+          cfg.modelMeta ?? { fileName: cfg.modelPath, label: basename(cfg.modelPath) },
+          cfg.hostRamBytes,
+        ).allowed;
+
+  if (allowMoeOffload) {
+    if (typeof cfg.moeTensorOverride === "string" && cfg.moeTensorOverride.trim() !== "") {
+      args.push("-ot", cfg.moeTensorOverride.trim());
+    } else if (typeof cfg.moeCpuOffloadLayers === "number" && cfg.moeCpuOffloadLayers >= 1) {
+      args.push("--n-cpu-moe", String(Math.trunc(cfg.moeCpuOffloadLayers)));
+    }
   }
 
   if (
@@ -1380,6 +1542,7 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
       kvBytesPerToken: 98_304,
       totalParamsB: 30,
       activeParamsB: 3,
+      minCpuMoeHostRamGb: 32,
     },
     benchmarks: {
       suite: "163-case core",
@@ -1500,6 +1663,7 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
       reasoningHistoryPolicy: "strip-before-user-turn",
       totalParamsB: 26,
       activeParamsB: 4,
+      minCpuMoeHostRamGb: 24,
       mmproj: {
         fileName: "gemma-4-26B-A4B-it-mmproj-F16.gguf",
         url: "https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF/resolve/c099eb48e663fd284577b04978a94ffccb261841/mmproj-F16.gguf",
@@ -1579,6 +1743,7 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
       reasoningHistoryPolicy: "preserve-across-tools",
       totalParamsB: 35,
       activeParamsB: 3,
+      minCpuMoeHostRamGb: 32,
       mmproj: {
         fileName: "Qwen3.6-35B-A3B-MTP-mmproj-F16.gguf",
         url: "https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF/resolve/5bc3e238d916f48a861bac2f8a1990a0e9b7e98d/mmproj-F16.gguf",
@@ -1618,6 +1783,7 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
       reasoningHistoryPolicy: "preserve-across-tools",
       totalParamsB: 30,
       activeParamsB: 3,
+      minCpuMoeHostRamGb: 32,
     },
     notes: "MIT-licensed 24–32 GB VRAM (or 12 GB + MoE CPU offload) 30B-A3B MLA MoE preset with native MTP head weights; preserves thinking across tool turns.",
   },

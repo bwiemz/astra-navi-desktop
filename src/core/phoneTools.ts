@@ -1,6 +1,6 @@
 import { stat } from "node:fs/promises";
 import { basename } from "node:path";
-import { defineChatSessionFunction, type ChatSessionModelFunctions } from "node-llama-cpp";
+import { defineChatSessionFunction, type ChatSessionModelFunctions } from "./toolFunction.ts";
 import { guarded, noteScreenSeen, type ToolHost } from "./agentTools.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import { resolveToolPath, TOOLS } from "./permissions.ts";
