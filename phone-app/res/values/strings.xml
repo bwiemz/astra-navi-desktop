@@ -128,4 +128,14 @@
     <string name="ptt_barge_in_button">Interrupt (Barge-In)</string>
     <string name="ptt_state_streaming">Streaming 20ms Opus…</string>
     <string name="ptt_state_interrupted">Interrupted (barge-in)</string>
+    <string name="edge_section_title">Edge AI Tier &amp; Live Updates</string>
+    <string name="edge_flagship_toggle_label">Allow 12 GB flagship edge model opt-in (Gemma 4 E4B)</string>
+    <string name="live_bubble_toggle_label">Show opt-in Pocket Astra Mission Bubble</string>
+    <string name="live_mission_channel_name">Live mission progress</string>
+    <string name="live_mission_channel_desc">Ongoing mission progress updates and Android 16 Live Updates.</string>
+    <string name="live_mission_fallback_title">Astra Mission</string>
+    <string name="live_mission_progress_body">Step %1$d of %2$d · %3$s</string>
+    <string name="live_bubble_channel_name">Pocket Astra Bubbles</string>
+    <string name="live_bubble_channel_desc">Opt-in floating conversation bubbles for active Astra missions.</string>
+    <string name="live_bubble_shortcut_label">Astra Live Mission</string>
 </resources>

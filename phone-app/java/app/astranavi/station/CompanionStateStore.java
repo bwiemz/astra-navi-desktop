@@ -19,6 +19,8 @@ final class CompanionStateStore {
     static final String KEY_STATUS = "state_status";
     static final String KEY_MISSION_TITLE = "state_mission_title";
     static final String KEY_MISSION_PROGRESS = "state_mission_progress";
+    static final String KEY_MISSION_DONE_STEPS = "state_mission_done_steps";
+    static final String KEY_MISSION_TOTAL_STEPS = "state_mission_total_steps";
     static final String KEY_APPROVALS_COUNT = "state_approvals_count";
     static final String KEY_APPROVAL_ID = "state_approval_id";
     static final String KEY_APPROVAL_TITLE = "state_approval_title";
@@ -63,6 +65,10 @@ final class CompanionStateStore {
 
     // Opt-in spoken PTT replies (OFF by default; also honors DND & mute)
     static final String KEY_PTT_SPOKEN_REPLY_ENABLED = "ptt_spoken_reply_enabled";
+
+    // Opt-in Phase 5 Edge AI 12 GB flagship tier & Android BubbleMetadata (OFF by default)
+    static final String KEY_EDGE_FLAGSHIP_OPT_IN = "edge_flagship_opt_in";
+    static final String KEY_LIVE_BUBBLE_ENABLED = "live_bubble_enabled";
 
     // Opt-in senses config keys (OFF by default)
     static final String KEY_NOTIF_FORWARD_ENABLED = "notif_forward_enabled";
@@ -243,9 +249,14 @@ final class CompanionStateStore {
                 int total = mission.optInt("totalSteps", -1);
                 ed.putString(
                         KEY_MISSION_PROGRESS,
-                        done >= 0 && total > 0 ? (done + "/" + total) : "");
+                        done >= 0 && total > 0 ? (done + "/" + total) : "")
+                        .putInt(KEY_MISSION_DONE_STEPS, Math.max(0, done))
+                        .putInt(KEY_MISSION_TOTAL_STEPS, Math.max(0, total));
             } else {
-                ed.putString(KEY_MISSION_TITLE, "").putString(KEY_MISSION_PROGRESS, "");
+                ed.putString(KEY_MISSION_TITLE, "")
+                        .putString(KEY_MISSION_PROGRESS, "")
+                        .putInt(KEY_MISSION_DONE_STEPS, 0)
+                        .putInt(KEY_MISSION_TOTAL_STEPS, 0);
             }
         } else if (state.has("activeMissionTitle")) {
             String mTitle = clip(state.optString("activeMissionTitle", ""), 80);
@@ -495,6 +506,24 @@ final class CompanionStateStore {
 
     static void setPttSpokenReplyEnabled(Context context, boolean enabled) {
         prefs(context).edit().putBoolean(KEY_PTT_SPOKEN_REPLY_ENABLED, enabled).apply();
+    }
+
+    static boolean isEdgeFlagshipOptIn(Context context) {
+        return context != null && prefs(context).getBoolean(KEY_EDGE_FLAGSHIP_OPT_IN, false);
+    }
+
+    static void setEdgeFlagshipOptIn(Context context, boolean enabled) {
+        if (context == null) return;
+        prefs(context).edit().putBoolean(KEY_EDGE_FLAGSHIP_OPT_IN, enabled).apply();
+    }
+
+    static boolean isLiveBubbleEnabled(Context context) {
+        return context != null && prefs(context).getBoolean(KEY_LIVE_BUBBLE_ENABLED, false);
+    }
+
+    static void setLiveBubbleEnabled(Context context, boolean enabled) {
+        if (context == null) return;
+        prefs(context).edit().putBoolean(KEY_LIVE_BUBBLE_ENABLED, enabled).apply();
     }
 
     static void updateQueuedTurnCount(Context context, int queuedCount) {

@@ -21,10 +21,20 @@ describe("Android 15 (API 35) companion app manifest and AlertPollerService sche
     expect(manifest).toMatch(
       /<uses-permission\s+android:name="android\.permission\.POST_NOTIFICATIONS"\s*\/>/,
     );
+    expect(manifest).toMatch(
+      /<uses-permission\s+android:name="android\.permission\.POST_PROMOTED_NOTIFICATIONS"\s*\/>/,
+    );
 
-    // Security baseline: no cloud backup, no cleartext traffic, non-exported background services/receivers.
+    // Security baseline: no cloud backup, no cleartext traffic, uncompressed 16 KB native libs, non-exported background services/receivers.
     expect(manifest).toContain('android:allowBackup="false"');
+    expect(manifest).toContain('android:extractNativeLibs="false"');
     expect(manifest).toContain('android:usesCleartextTraffic="false"');
+    expect(manifest).toMatch(
+      /<activity[^>]*android:name="\.AstraBubbleActivity"[^>]*android:allowEmbedded="true"[^>]*android:exported="false"[^>]*android:resizeableActivity="true"/s,
+    );
+    expect(manifest).toMatch(
+      /<service[^>]*android:name="\.PhoneWearRelayService"[^>]*android:exported="false"/s,
+    );
     expect(manifest).toMatch(
       /<service[^>]*android:name="\.AlertPollerService"[^>]*android:exported="false"[^>]*android:permission="android\.permission\.BIND_JOB_SERVICE"/s,
     );
