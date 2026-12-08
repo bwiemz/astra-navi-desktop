@@ -84,8 +84,13 @@ import type {
 import type {
   CallHushingState,
   ExpressiveGpuTtsStatus,
+  LiveRoomCalibrationView,
   MicDevicePreference,
   MicHotplugState,
+  PipeWireAecStatusView,
+  PipeWireAecToggleRequest,
+  VoiceStudioPackBuildRequest,
+  VoiceStudioPackResultView,
 } from "../shared/nativeVoiceIpc.ts";
 import type {
   PrivateMeshDiscoveryResult,
@@ -623,6 +628,18 @@ const bridge: SettingsBridge = {
     ipcRenderer.invoke("voice:call-hushing-state") as Promise<CallHushingState | null>,
   getExpressiveTtsStatus: () =>
     ipcRenderer.invoke("voice:expressive-tts-status") as Promise<ExpressiveGpuTtsStatus | null>,
+  getPipeWireAecStatus: () =>
+    ipcRenderer.invoke("voice:pipewire-aec-status") as Promise<PipeWireAecStatusView>,
+  togglePipeWireAec: (req: PipeWireAecToggleRequest) =>
+    ipcRenderer.invoke("voice:pipewire-aec-toggle", req) as Promise<PipeWireAecStatusView>,
+  runLiveRoomCalibration: () =>
+    ipcRenderer.invoke("voice:live-room-calibration-run") as Promise<LiveRoomCalibrationView>,
+  buildVoiceStudioPack: (req: VoiceStudioPackBuildRequest) =>
+    ipcRenderer.invoke("voice:studio-pack-build", req) as Promise<VoiceStudioPackResultView>,
+  validateVoiceStudioPack: (packDir: string) =>
+    ipcRenderer.invoke("voice:studio-pack-validate", {
+      packDir,
+    }) as Promise<VoiceStudioPackResultView>,
   tailscaleMesh: {
     discover: () =>
       ipcRenderer.invoke("tailscale-mesh:discover") as Promise<PrivateMeshDiscoveryResult>,

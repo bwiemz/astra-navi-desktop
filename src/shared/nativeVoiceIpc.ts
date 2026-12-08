@@ -15,6 +15,11 @@ export const NATIVE_VOICE_IPC_CHANNELS = {
   callHushingSignal: "voice:call-hushing-signal",
   callHushingState: "voice:call-hushing-state",
   expressiveTtsStatus: "voice:expressive-tts-status",
+  pipewireAecStatus: "voice:pipewire-aec-status",
+  pipewireAecToggle: "voice:pipewire-aec-toggle",
+  liveRoomCalibrationRun: "voice:live-room-calibration-run",
+  voiceStudioPackBuild: "voice:studio-pack-build",
+  voiceStudioPackValidate: "voice:studio-pack-validate",
 } as const;
 
 export type NativeVoiceIpcChannel =
@@ -259,4 +264,89 @@ export interface ExpressiveGpuTtsStatus {
   lastError: string | null;
   lastLatencyMs: number | null;
   updatedAtMs: number;
+}
+
+// --- VO-5: Live-Room AEC3 Calibration & PipeWire Canonical AEC Toggle -----
+
+export interface PipeWireAecToggleRequest {
+  enabled: boolean;
+  nodeName?: string;
+  captureTarget?: string;
+  playbackTarget?: string;
+}
+
+export interface PipeWireAecStatusView {
+  ok: boolean;
+  supported: boolean;
+  enabled: boolean;
+  canonicalTrack: true;
+  moduleId: number | null;
+  alreadyLoaded: boolean;
+  deduplicated: boolean;
+  duplicateNativeAecDetected: boolean;
+  activeCount: number;
+  message: string;
+}
+
+export interface LiveRoomCalibrationView {
+  sampleRate: number;
+  decimatedFromRate: number | null;
+  aec3ErleDb: number;
+  nlmsErleDb: number;
+  rawMicRms: number;
+  aec3ResidualRms: number;
+  couplingStatus: "coupled" | "isolated";
+  bargeInStatus: "ready_aec" | "ready_isolated" | "needs_aec";
+  bargeInReady: boolean;
+  estimatedLagMs: number;
+  recommendedMinSnrDb: number;
+  recommendedMinResidualRms: number;
+  wakePassRate: number;
+  notes: string[];
+}
+
+// --- VO-7: Consent-Gated `.anpack` Voice Studio IPC Contracts -------------
+
+export type VoiceStudioSpeakerRole = "self" | "authorized-voice-actor" | "synthetic-design";
+export type VoiceStudioTargetEngine =
+  | "pocket-tts"
+  | "kokoro-82m"
+  | "qwen3-tts-0.6b"
+  | "qwen3-tts-1.7b";
+
+export interface VoiceStudioConsentInput {
+  schemaVersion: 1;
+  consentConfirmed: boolean;
+  noImpersonationConfirmed: boolean;
+  speakerRole: VoiceStudioSpeakerRole;
+  speakerName: string;
+  attestedBy: string;
+  attestedAtIso: string;
+  statement: string;
+}
+
+export interface VoiceStudioPackBuildRequest {
+  packDir: string;
+  id: string;
+  name: string;
+  version?: string;
+  author: string;
+  license?: string;
+  description?: string;
+  targetEngine: VoiceStudioTargetEngine;
+  languages?: ("en" | "ja" | "zh")[];
+  defaultSpeed?: number;
+  xVectorOnly?: boolean;
+  voiceDesignPrompt?: string;
+  consent: VoiceStudioConsentInput;
+}
+
+export interface VoiceStudioPackResultView {
+  ok: boolean;
+  packDir: string;
+  packId: string | null;
+  signed: boolean;
+  filesWritten: string[];
+  violations: string[];
+  message: string;
 }

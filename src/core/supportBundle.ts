@@ -220,7 +220,104 @@ export const FORBIDDEN_BUNDLE_FIELDS = [
   // A-8 Loopback VMC / VTube Studio bridge credentials (in-memory only, never exported).
   "vtsAuthToken",
   "vts_auth_token",
+  // VO-8a Multimodal raw audio payloads (WAV/PCM/Opus base64 or binary blobs — NEVER exported).
+  "input_audio",
+  "inputAudio",
+  "rawAudio",
+  "raw_audio",
+  "audioBase64",
+  "audio_base64",
+  "audioBytes",
+  "audio_bytes",
+  "audioBlob",
+  "audio_blob",
+  "pcmBytes",
+  "pcm_bytes",
+  "pcmBase64",
+  "pcm_base64",
+  "wavBase64",
+  "wav_base64",
+  "opusBase64",
+  "opus_base64",
+  "audioData",
+  "audio_data",
+  "audioBuffer",
+  "audio_buffer",
+  "reference_pcm_s16le_base64",
+  "audioPcm16Base64",
+  "voiceReferenceWav",
+  "voice_reference_wav",
 ] as const;
+
+const RAW_AUDIO_FIELD_SET: ReadonlySet<string> = new Set([
+  "input_audio",
+  "inputAudio",
+  "rawAudio",
+  "raw_audio",
+  "audioBase64",
+  "audio_base64",
+  "audioBytes",
+  "audio_bytes",
+  "audioBlob",
+  "audio_blob",
+  "pcmBytes",
+  "pcm_bytes",
+  "pcmBase64",
+  "pcm_base64",
+  "wavBase64",
+  "wav_base64",
+  "opusBase64",
+  "opus_base64",
+  "audioData",
+  "audio_data",
+  "audioBuffer",
+  "audio_buffer",
+  "reference_pcm_s16le_base64",
+  "audioPcm16Base64",
+  "voiceReferenceWav",
+  "voice_reference_wav",
+]);
+
+const RAW_AUDIO_FIELD_KEY_RE =
+  /^(?:input[_-]?audio|raw[_-]?audio|audio[_-]?(?:base64|bytes|blob|data|buffer|pcm16base64)|(?:pcm|wav|opus)[_-]?(?:bytes|base64)|reference_pcm_s16le_base64|voice[_-]?reference[_-]?wav)$/i;
+
+const DATA_AUDIO_URI_RE = /data:audio\/[a-z0-9.+-]+(?:;[^,\s"'<>]+)*,[A-Za-z0-9+/=_%-]{4,}/gi;
+const BASE64_AUDIO_HEADER_RE = /(?<![A-Za-z0-9+/])(?:UklGR|T2dnUw|ZkxhQw)[A-Za-z0-9+/=_-]{16,}/g;
+const BINARY_WAV_BLOB_RE = /RIFF[\s\S]{4}WAVE(?:fmt |data)[^\n"'}\]]*/g;
+const BINARY_OPUS_BLOB_RE = /OggS[\s\S]{2,64}OpusHead[^\n"'}\]]*/g;
+
+/**
+ * Recursively strips raw binary/base64 audio fields (`input_audio`, `audioBase64`, `pcmBytes`,
+ * `Buffer`/`TypedArray` blobs, and `data:audio/...` strings) from any diagnostic object before
+ * serialization into a support bundle (`VO-8a`).
+ */
+export function stripRawAudioFromDiagnosticValue(value: unknown, depth = 0): unknown {
+  if (depth > 16 || value === null || value === undefined) return value;
+  if (typeof value === "string") {
+    return value
+      .replace(DATA_AUDIO_URI_RE, "[redacted-audio]")
+      .replace(BASE64_AUDIO_HEADER_RE, "[redacted-audio]")
+      .replace(BINARY_WAV_BLOB_RE, "[redacted-audio]")
+      .replace(BINARY_OPUS_BLOB_RE, "[redacted-audio]");
+  }
+  if (Buffer.isBuffer(value) || ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
+    return "[redacted-audio]";
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => stripRawAudioFromDiagnosticValue(item, depth + 1));
+  }
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+      if (RAW_AUDIO_FIELD_SET.has(key) || RAW_AUDIO_FIELD_KEY_RE.test(key)) {
+        continue;
+      }
+      out[key] = stripRawAudioFromDiagnosticValue(val, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
 
 const COMMON_NON_SECRET_LITERALS = new Set([
   "true",
@@ -821,6 +918,64 @@ function oldJsonSecretValueSpans(text: string): { start: number; end: number }[]
 }
 
 /**
+ * Linear-time scanner finding JSON values (quoted strings, `{...}` objects, or `[...]` byte arrays)
+ * assigned to raw-audio keys (`input_audio`, `audio_base64`, `pcm_base64`, `wav_base64`, etc.).
+ */
+function rawAudioJsonValueSpans(text: string): { start: number; end: number }[] {
+  const nameAndColon = /"([\w-]+)"(\s*:\s*)/g;
+  const stringVal = /"(?:[^"\\]|\\.)*"/y;
+  const spans: { start: number; end: number }[] = [];
+  for (let found = nameAndColon.exec(text); found; found = nameAndColon.exec(text)) {
+    if (!RAW_AUDIO_FIELD_KEY_RE.test(found[1] ?? "")) continue;
+    const start = found.index + found[0].length;
+    if (start >= text.length) break;
+    const ch = text.charAt(start);
+    if (ch === '"') {
+      stringVal.lastIndex = start;
+      const read = stringVal.exec(text);
+      if (!read) continue;
+      spans.push({ start: read.index, end: read.index + read[0].length });
+      nameAndColon.lastIndex = read.index + read[0].length;
+    } else if (ch === "{" || ch === "[") {
+      const closeCh = ch === "{" ? "}" : "]";
+      let depth = 0;
+      let inStr = false;
+      let escaped = false;
+      let end = -1;
+      for (let i = start; i < text.length; i += 1) {
+        const c = text.charAt(i);
+        if (inStr) {
+          if (escaped) {
+            escaped = false;
+          } else if (c === "\\") {
+            escaped = true;
+          } else if (c === '"') {
+            inStr = false;
+          }
+          continue;
+        }
+        if (c === '"') {
+          inStr = true;
+        } else if (c === ch) {
+          depth += 1;
+        } else if (c === closeCh) {
+          depth -= 1;
+          if (depth === 0) {
+            end = i + 1;
+            break;
+          }
+        }
+      }
+      if (end > start) {
+        spans.push({ start, end });
+        nameAndColon.lastIndex = end;
+      }
+    }
+  }
+  return spans;
+}
+
+/**
  * Where the query of each `http(s)://…?query` sits: the spans
  * `(https?:\/\/[^\s"'?#]+)(\?[^\s"'#]+)` gives, found in one pass. That pattern, tried at every
  * `http` inside one long address (`http://http://http://…`), read it to its end from each.
@@ -999,6 +1154,20 @@ export function redactSupportText(
   for (const span of oldJsonSecretValueSpans(out)) {
     spans.push({ ...span, replacement: '"[hidden]"', priority: 3 });
   }
+  // VO-8a raw audio payload scrubbers (priority 3) — strip data:audio URIs, input_audio JSON/kv,
+  // base64 WAV/OggOpus/FLAC headers, and raw binary RIFF/WAVE or OggS/OpusHead payloads.
+  for (const span of rawAudioJsonValueSpans(out)) {
+    spans.push({ ...span, replacement: '"[redacted-audio]"', priority: 3 });
+  }
+  collectFullSpans(DATA_AUDIO_URI_RE, "[redacted-audio]", 3);
+  collectGroup2Spans(
+    /\b((?:input[_-]?audio|raw[_-]?audio|audio[_-]?(?:base64|bytes|blob|data|buffer|pcm16base64)|(?:pcm|wav|opus)[_-]?(?:bytes|base64)|reference_pcm_s16le_base64|voice[_-]?reference[_-]?wav)\s*[=:]\s*)("[^"]*"|'[^']*'|\S+)/gi,
+    "[redacted-audio]",
+    3,
+  );
+  collectFullSpans(BASE64_AUDIO_HEADER_RE, "[redacted-audio]", 3);
+  collectFullSpans(BINARY_WAV_BLOB_RE, "[redacted-audio]", 3);
+  collectFullSpans(BINARY_OPUS_BLOB_RE, "[redacted-audio]", 3);
   collectGroup2Spans(/(--?(?:password|passwd|token|secret|api-key|key)[= ])(\S+)/gi, "[hidden]", 3);
   collectGroup2Spans(/(:\/\/[^\s/:@]+:)([^\s/@]+)@/g, "[hidden]", 3);
   collectFullSpans(/\b(?:sk|pk|ghp|gho|github_pat|xox[abp]|hf)[-_][A-Za-z0-9_-]{16,}\b/g, "[hidden]", 3);
@@ -1347,6 +1516,15 @@ export function assertSupportBundleSafe(jsonText: string): void {
   }
   if (/astranavi:\/\/pair-mesh\?(?!\[redacted-query\])/i.test(jsonText)) {
     throw new Error("Unsafe support bundle: unredacted mesh pairing deep link detected.");
+  }
+  if (/data:audio\/[a-z0-9.+-]+/i.test(jsonText)) {
+    throw new Error("Unsafe support bundle: raw data:audio payload detected.");
+  }
+  if (/(?<![A-Za-z0-9+/])(?:UklGR|T2dnUw|ZkxhQw)[A-Za-z0-9+/=_-]{16,}/.test(jsonText)) {
+    throw new Error("Unsafe support bundle: raw base64 WAV/Opus/FLAC audio payload detected.");
+  }
+  if (/RIFF[\s\S]{4}WAVE(?:fmt |data)|OggS[\s\S]{2,64}OpusHead/.test(jsonText)) {
+    throw new Error("Unsafe support bundle: raw binary WAV/Opus audio blob detected.");
   }
 }
 
