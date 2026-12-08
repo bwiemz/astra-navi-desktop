@@ -49,6 +49,33 @@ const ConnectorConfigEntrySchema = z
   })
   .prefault({});
 
+/**
+ * Schema for optional `>= 16 GB` local / pinned-LAN Expressive GPU TTS (`V-4b` / `VO-3A`).
+ * Strictly default-OFF (`enabled: false`) and `R-2` consent-gated (`userConsented: false`)
+ * so default installs run zero-Python `kokoro-js` ONNX with zero network requests.
+ */
+export const ExpressiveGpuTtsConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  userConsented: z.boolean().default(false),
+  mode: z.enum(["off", "local-gpu", "lan-pinned"]).default("off"),
+  engine: z.enum(["qwen3-tts", "kokoro-gpu", "openai-audio-wav"]).default("qwen3-tts"),
+  provider: z.string().max(80).default("qwen3-tts"),
+  endpointUrl: z.string().max(300).default(""),
+  endpointPath: z.string().max(160).optional(),
+  model: z.string().max(120).default("qwen3-tts-0.6b"),
+  voice: z.string().max(80).default("astra"),
+  sampleRate: z.number().int().min(8_000).max(48_000).default(24_000),
+  responseFormat: z.enum(["pcm_s16le", "wav"]).default("pcm_s16le"),
+  pinnedCertSha256: z.string().max(96).default(""),
+  caCertPem: z.string().max(16_384).optional(),
+  timeoutMs: z.number().int().min(500).max(60_000).default(12_000),
+  minVramGb: z.number().int().min(8).max(192).default(16),
+  minFreeVramGb: z.number().min(0).max(192).default(2.0),
+  allowBelow16GbOverride: z.boolean().default(false),
+  authTokenEnv: z.string().max(128).optional(),
+  authToken: z.string().max(512).default(""),
+});
+
 export const ConfigSchema = z.object({
   /**
    * Which language model she thinks with: "auto" (picked for this computer), "small",
@@ -152,6 +179,8 @@ export const ConfigSchema = z.object({
       needsName: z.boolean().default(false),
       /** When she speaks her replies: only when you spoke to her, always, or never. */
       speak: z.enum(["when-spoken-to", "always", "never"]).default("when-spoken-to"),
+      /** Optional `>= 16 GB` local / pinned-LAN Expressive GPU TTS (default-OFF, R-2 consent-gated). */
+      expressiveGpuTts: ExpressiveGpuTtsConfigSchema.optional(),
     })
     .prefault({}),
   /** Her hands are off the controls: she can look things up and talk, and change nothing. */

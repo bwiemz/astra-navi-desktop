@@ -282,9 +282,11 @@ export type VoiceEvent =
       streaming?: boolean;
       gainScale?: number;
       isFiller?: boolean;
+      voiced?: boolean;
+      fillerVariantId?: string;
     }
-  /** Stop talking now and drop anything queued. */
-  | { type: "stop" }
+  /** Stop talking now and drop anything queued (optional smooth crossfade abort in ms). */
+  | { type: "stop"; fadeOutMs?: number }
   | { type: "error"; message: string };
 
 export interface AvatarReactionEvent {

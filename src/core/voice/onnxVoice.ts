@@ -12,6 +12,7 @@ import {
 import { loadFromVerifiedHub } from "../verifiedHub.ts";
 import type { ExpressiveCueFrame } from "../../shared/visemes.ts";
 import type { LanguageCode } from "../languages.ts";
+import { MIB, type ResourceGovernor } from "../resourceGovernor.ts";
 import {
   DEFAULT_REFERENCE_TRAILING_SILENCE_SEC,
   padTrailingSilence,
@@ -186,6 +187,8 @@ export class OnnxVoice implements VoiceBackend {
   private readonly loadEngine: (cacheDir: string) => Promise<KokoroLikeEngine>;
   private readonly mayDownload: MayDownloadHelper;
   private readonly customEngine: boolean;
+  private readonly resourceGovernorSource?: ResourceGovernor | (() => ResourceGovernor | null);
+  private readonly onnxPoolSessionId: string;
   private engine: Promise<KokoroLikeEngine> | null = null;
   private synthesizing = false;
 
@@ -213,6 +216,10 @@ export class OnnxVoice implements VoiceBackend {
     quantization?: KokoroQuantization;
     loadEngine?: (cacheDir: string) => Promise<KokoroLikeEngine>;
     shareSession?: boolean;
+    /** Optional `ResourceGovernor` (or lazy getter) registering Kokoro in `onnxPool` for 5-min idle eviction. */
+    resourceGovernor?: ResourceGovernor | (() => ResourceGovernor | null);
+    /** Optional custom `onnxPool` session identifier (default `"voice:tts:kokoro"`). */
+    onnxPoolSessionId?: string;
     /**
      * Whether Kokoro may be fetched from Hugging Face when it is not on disk: the user's own
      * yes. Without it (the default) only files already here are read.
@@ -228,6 +235,8 @@ export class OnnxVoice implements VoiceBackend {
     this.label = `embedded ONNX voice (${this.quantization})`;
     this.mayDownload = options.mayDownload ?? NEVER_DOWNLOAD;
     this.customEngine = options.loadEngine !== undefined;
+    this.resourceGovernorSource = options.resourceGovernor;
+    this.onnxPoolSessionId = options.onnxPoolSessionId ?? "voice:tts:kokoro";
     const mayDownload = this.mayDownload;
     const quant = this.quantization;
     this.loadEngine =
@@ -309,8 +318,11 @@ export class OnnxVoice implements VoiceBackend {
     const clauses = splitStreamingClauses(sentence);
     if (clauses.length === 0) return;
     this.synthesizing = true;
+    const pool = this.resolveOnnxPool();
+    let leased = false;
     try {
       const tts = await this.getEngine();
+      leased = pool?.acquire(this.onnxPoolSessionId) === true;
       const resolved = resolveOnnxVoicePreset(this.voice, language);
       const speedScale =
         prosody?.speedScale !== undefined && Number.isFinite(prosody.speedScale)
@@ -327,6 +339,7 @@ export class OnnxVoice implements VoiceBackend {
             voice: resolved.kokoroVoice,
             speed,
           });
+          pool?.touch(this.onnxPoolSessionId);
           emitted += 1;
           yield {
             chunkIndex: i,
@@ -346,6 +359,7 @@ export class OnnxVoice implements VoiceBackend {
         throw lastError;
       }
     } finally {
+      if (leased) pool?.release(this.onnxPoolSessionId);
       this.synthesizing = false;
     }
   }
@@ -353,6 +367,7 @@ export class OnnxVoice implements VoiceBackend {
   async rest(): Promise<void> {
     const pending = this.engine;
     this.engine = null;
+    this.resolveOnnxPool()?.unregister(this.onnxPoolSessionId);
     if (!this.usesSharedEngine && pending) {
       try {
         const instance = await pending;
@@ -372,11 +387,63 @@ export class OnnxVoice implements VoiceBackend {
     return this.rest();
   }
 
+  private resolveOnnxPool() {
+    const gov =
+      typeof this.resourceGovernorSource === "function"
+        ? this.resourceGovernorSource()
+        : this.resourceGovernorSource;
+    return gov?.onnxPool ?? null;
+  }
+
+  private async evictFromPool(): Promise<void> {
+    const pending = this.engine;
+    this.engine = null;
+    if (this.usesSharedEngine) {
+      const shared = SHARED_KOKORO_ENGINES.get(this.cacheKey);
+      if (shared) {
+        SHARED_KOKORO_ENGINES.delete(this.cacheKey);
+        try {
+          const instance = await shared;
+          await disposeEngineInstance(instance);
+        } catch {
+          // Ignore teardown errors from failed loads.
+        }
+      }
+      return;
+    }
+    if (pending) {
+      try {
+        const instance = await pending;
+        await disposeEngineInstance(instance);
+      } catch {
+        // Ignore teardown errors from failed loads.
+      }
+    }
+  }
+
+  private registerPoolSession(): void {
+    const pool = this.resolveOnnxPool();
+    if (!pool) return;
+    const ramMb = this.quantization === "fp32" ? 420 : this.quantization === "q4" ? 180 : 255;
+    pool.register({
+      id: this.onnxPoolSessionId,
+      label: `Kokoro-82M TTS (${this.quantization}, ONNX)`,
+      executionProvider: "cpu",
+      estimatedRamBytes: ramMb * MIB,
+      estimatedVramBytes: 0,
+      priority: 15,
+      dispose: () => this.evictFromPool(),
+    });
+  }
+
   private getEngine(): Promise<KokoroLikeEngine> {
     if (this.usesSharedEngine) {
       let shared = SHARED_KOKORO_ENGINES.get(this.cacheKey);
       if (!shared) {
-        shared = this.loadEngine(this.cacheDir);
+        shared = this.loadEngine(this.cacheDir).then((instance) => {
+          this.registerPoolSession();
+          return instance;
+        });
         SHARED_KOKORO_ENGINES.set(this.cacheKey, shared);
         const created = shared;
         created.catch(() => {
@@ -384,17 +451,24 @@ export class OnnxVoice implements VoiceBackend {
             SHARED_KOKORO_ENGINES.delete(this.cacheKey);
           }
         });
+      } else {
+        this.registerPoolSession();
       }
       this.engine = shared;
       return shared;
     }
 
     if (!this.engine) {
-      const pending = this.loadEngine(this.cacheDir);
+      const pending = this.loadEngine(this.cacheDir).then((instance) => {
+        this.registerPoolSession();
+        return instance;
+      });
       this.engine = pending;
       pending.catch(() => {
         if (this.engine === pending) this.engine = null;
       });
+    } else {
+      this.resolveOnnxPool()?.touch(this.onnxPoolSessionId);
     }
     return this.engine;
   }
