@@ -213,6 +213,8 @@ function openPage(options: {
   account?: Reply["data"];
   injected?: Injected;
   enableMoodStream?: boolean;
+  navigatorExtras?: Record<string, unknown>;
+  windowExtras?: Record<string, unknown>;
 }): Page {
   const html = stationPage("abc");
   const script = /<script nonce="[^"]*">([\s\S]*?)<\/script>/.exec(html)?.[1] ?? "";
@@ -275,6 +277,9 @@ function openPage(options: {
     },
   };
   if (options.app) (page.window as Record<string, unknown>)["AiChanApp"] = options.app;
+  if (options.windowExtras) {
+    Object.assign(page.window as Record<string, unknown>, options.windowExtras);
+  }
   const fakeDocument = {
     body,
     hidden: false,
@@ -401,8 +406,8 @@ function openPage(options: {
   run(
     fakeDocument,
     page.window,
-    { userAgent: "Mozilla/5.0 (Linux; Android 16) Mobile" },
-    { hash: "", host: "192.168.1.20:8765", href: "" },
+    { userAgent: "Mozilla/5.0 (Linux; Android 16) Mobile", ...(options.navigatorExtras ?? {}) },
+    { hash: "", host: "192.168.1.20:8765", href: "", protocol: "https:" },
     fakeStorage,
     { replaceState: () => undefined },
     fakeFetch,
@@ -3122,5 +3127,169 @@ describe("Phase 3 PWA Companion Parity: SSE reconnect badge, catch-up refresh, m
     await settle();
     expect(recoveryCalls).toBe(2);
     expect(page.byId("stepup-banner").hidden).toBe(true);
+  });
+
+  it("streams 20ms AudioWorkletNode PCM16 frames over wss://.../api/voice/stream and supports barge-in interrupt without ScriptProcessor", async () => {
+    const html = stationPage("abc");
+    expect(html).not.toContain("createScriptProcessor");
+    expect(html).toContain("/audio-worklet.js");
+
+    const loadedModules: string[] = [];
+    const wsSent: unknown[] = [];
+    const wsInstances: Array<{
+      url: string;
+      protocols: string[];
+      readyState: number;
+      emit(type: string, ev?: Record<string, unknown>): void;
+    }> = [];
+    const workletPosted: unknown[] = [];
+    const workletPort: {
+      onmessage: ((ev: { data: Record<string, unknown> }) => void) | null;
+      postMessage(msg: unknown): void;
+    } = {
+      onmessage: null,
+      postMessage: (msg: unknown) => {
+        workletPosted.push(msg);
+      },
+    };
+    let stoppedTracks = 0;
+
+    class FakeAudioContext {
+      sampleRate = 48_000;
+      currentTime = 0;
+      destination = {};
+      audioWorklet = {
+        addModule: (url: string) => {
+          loadedModules.push(url);
+          return Promise.resolve();
+        },
+      };
+      createMediaStreamSource() {
+        return { connect: () => undefined, disconnect: () => undefined };
+      }
+      createBuffer(_channels: number, length: number) {
+        const ch = new Float32Array(length);
+        return { duration: 0.02, getChannelData: () => ch };
+      }
+      createBufferSource() {
+        return {
+          buffer: null,
+          onended: null as (() => void) | null,
+          connect: () => undefined,
+          disconnect: () => undefined,
+          start: () => undefined,
+          stop: () => undefined,
+        };
+      }
+      close() {
+        return Promise.resolve();
+      }
+    }
+
+    class FakeAudioWorkletNode {
+      port = workletPort;
+      connect() {}
+      disconnect() {}
+    }
+
+    class FakeWebSocket {
+      url: string;
+      protocols: string[];
+      readyState = 0;
+      binaryType = "blob";
+      private readonly listeners = new Map<string, Array<(ev: Record<string, unknown>) => void>>();
+      constructor(url: string, protocols: string[]) {
+        this.url = url;
+        this.protocols = protocols;
+        wsInstances.push(this);
+      }
+      addEventListener(type: string, fn: (ev: Record<string, unknown>) => void) {
+        this.listeners.set(type, [...(this.listeners.get(type) ?? []), fn]);
+      }
+      emit(type: string, ev: Record<string, unknown> = {}) {
+        for (const fn of this.listeners.get(type) ?? []) fn(ev);
+      }
+      send(data: unknown) {
+        wsSent.push(data);
+      }
+      close() {
+        this.readyState = 3;
+      }
+    }
+
+    const page = openPage({
+      paired: true,
+      navigatorExtras: {
+        mediaDevices: {
+          getUserMedia: () =>
+            Promise.resolve({
+              getTracks: () => [{ stop: () => void (stoppedTracks += 1) }],
+            }),
+        },
+      },
+      windowExtras: {
+        AudioContext: FakeAudioContext,
+        AudioWorkletNode: FakeAudioWorkletNode,
+        WebSocket: FakeWebSocket,
+      },
+    });
+    page.answers["POST /api/voice/ticket"] = () => ({
+      status: 200,
+      data: { ok: true, ticket: "ws_ticket_one_time_1234567890" },
+    });
+    await settle();
+    await page.signIn();
+
+    expect(page.byId("voice-hold").hidden).toBe(false);
+    expect(page.byId("voice-interrupt").hidden).toBe(true);
+
+    // Hold to talk -> loads /audio-worklet.js, fetches /api/voice/ticket, opens same-origin wss://
+    page.byId("voice-hold").fire("pointerdown");
+    await settle();
+
+    expect(loadedModules).toEqual(["/audio-worklet.js"]);
+    expect(wsInstances).toHaveLength(1);
+    const sock = wsInstances[0];
+    if (!sock) throw new Error("expected WebSocket instance");
+    expect(sock.url).toBe("wss://192.168.1.20:8765/api/voice/stream");
+    expect(sock.protocols).toEqual(["astra-voice-v1", "astra-ticket.ws_ticket_one_time_1234567890"]);
+
+    // Open socket and emit a 20 ms PCM16 frame from the worklet
+    sock.readyState = 1;
+    sock.emit("open");
+    const sampleBuf = new Int16Array(320).buffer;
+    workletPort.onmessage?.({
+      data: { type: "pcm16-frame", seq: 7, sampleRate: 16000, frameMs: 20, buffer: sampleBuf },
+    });
+    // Release -> stops worklet & mic tracks, sends JSON `end`
+    page.byId("voice-hold").fire("pointerup");
+    await settle();
+
+    expect(stoppedTracks).toBe(1);
+    expect(workletPosted).toContainEqual({ type: "stop" });
+    expect(typeof wsSent[0]).toBe("string");
+    expect(JSON.parse(String(wsSent[0]))).toMatchObject({
+      type: "start",
+      codec: "pcm16",
+      sampleRate: 16000,
+      frameMs: 20,
+    });
+    expect(wsSent[1]).toBeInstanceOf(ArrayBuffer);
+    const binaryFrame = new Uint8Array(wsSent[1] as ArrayBuffer);
+    expect(binaryFrame[0]).toBe(0x02);
+    expect(binaryFrame[1]).toBe(7);
+    expect(binaryFrame.byteLength).toBe(2 + 640);
+    expect(JSON.parse(String(wsSent[2]))).toMatchObject({ type: "end" });
+
+    // Server streams back binary audio reply -> Interrupt button appears; clicking sends barge-in `interrupt`!
+    const replyPcm = new Uint8Array(2 + 640);
+    replyPcm[0] = 0x02;
+    replyPcm[1] = 0;
+    sock.emit("message", { data: replyPcm.buffer });
+    expect(page.byId("voice-interrupt").hidden).toBe(false);
+
+    page.byId("voice-interrupt").click();
+    expect(page.byId("voice-interrupt").hidden).toBe(true);
+    expect(JSON.parse(String(wsSent[wsSent.length - 1]))).toMatchObject({ type: "interrupt" });
   });
 });
