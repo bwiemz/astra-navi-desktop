@@ -24,6 +24,14 @@ import {
   type WindowPerchEngineOptions,
 } from "../shared/windowPerching.ts";
 import { KwinPerchBridge, type KwinPerchActiveWindow, type KwinPerchEvent } from "./kwin.ts";
+import type { LinuxInputRegionController } from "./linuxInputRegion.ts";
+import {
+  defaultWaylandCompositorBridgeRegistry,
+  detectWaylandCompositor,
+  type WaylandCompositorBackendKind,
+  type WaylandCompositorBridgeRegistry,
+  type WaylandDegradationMode,
+} from "./waylandCompositorBridge.ts";
 
 const DEFAULT_OWN_APPS = [
   "astra-navi",
@@ -48,18 +56,92 @@ export interface PerchGateState {
   screenLocked: boolean;
 }
 
+/**
+ * Supported window-perching backends across KDE KWin, Hyprland IPC, Sway/wlroots binary IPC,
+ * optional GNOME 47–50 Shell extension, and X11 / Windows / macOS Electron bounds.
+ */
+export type MultiCompositorPerchBackend =
+  | PerchBackend
+  | "hyprland-ipc"
+  | "sway-wlroots"
+  | "gnome-extension";
+
+export function isWaylandCompositorBackend(
+  backend: MultiCompositorPerchBackend,
+): backend is "kwin-wayland" | "hyprland-ipc" | "sway-wlroots" | "gnome-extension" {
+  return (
+    backend === "kwin-wayland" ||
+    backend === "hyprland-ipc" ||
+    backend === "sway-wlroots" ||
+    backend === "gnome-extension"
+  );
+}
+
+/**
+ * Maps a multi-compositor backend identifier into the shared renderer-facing `PerchBackend` enum
+ * without breaking renderer/IPC schema compatibility.
+ */
+export function toSharedPerchBackend(backend: MultiCompositorPerchBackend): PerchBackend {
+  if (backend === "electron-bounds" || backend === "unsupported") return backend;
+  return "kwin-wayland";
+}
+
+/**
+ * Resolves the active window-perching backend for the current OS / Wayland compositor.
+ *
+ * Exact 3-line `src/main/index.ts` wiring hook for `p5-integrator`:
+ * 1. `import { WindowPerchController, resolvePerchBackend as resolveMultiCompositorPerchBackend, toSharedPerchBackend } from "./windowPerching.ts";`
+ * 2. `const compositorBackend = resolveMultiCompositorPerchBackend({ env: process.env, platform: process.platform });` (use `toSharedPerchBackend(compositorBackend)` for `DEFAULT_PERCH_STATUS`).
+ * 3. Pass `backend: compositorBackend, wayland: { appId: app.getName(), title: WINDOW_TITLE, env: process.env }, inputRegion: linuxInputRegion` into `new WindowPerchController({ ... })`.
+ */
+export function resolvePerchBackend(options?: {
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+}): MultiCompositorPerchBackend {
+  const platform = options?.platform ?? process.platform;
+  if (platform !== "linux") return "electron-bounds";
+  const detected = detectWaylandCompositor(options?.env ?? process.env, platform);
+  if (detected.kind === "x11-ewmh") return "electron-bounds";
+  if (
+    detected.kind === "kwin-wayland" ||
+    detected.kind === "hyprland-ipc" ||
+    detected.kind === "sway-wlroots" ||
+    detected.kind === "gnome-extension"
+  ) {
+    return detected.kind;
+  }
+  return "unsupported";
+}
+
+function compositorDisplayLabel(backend: MultiCompositorPerchBackend): string | null {
+  switch (backend) {
+    case "hyprland-ipc":
+      return "Hyprland IPC";
+    case "sway-wlroots":
+      return "Sway/wlroots IPC";
+    case "gnome-extension":
+      return "GNOME Shell Extension";
+    default:
+      return null;
+  }
+}
+
 export interface PerchBridgeLike {
   readonly running: boolean;
+  readonly compositorKind?: WaylandCompositorBackendKind;
+  readonly degradationMode?: WaylandDegradationMode;
+  readonly usesVisualSetShape?: false;
   start(): Promise<boolean>;
   sendMove(x: number, y: number): void;
   sendRestore(x: number, y: number): void;
   sendPoll?(): void;
+  setCompanionLayer?(keepAbove: boolean, skipTaskbar: boolean): Promise<boolean>;
   stop(restoreTo?: { x: number; y: number } | null): Promise<void>;
 }
 
 export interface WindowPerchControllerOptions {
   /** Selects the native positioning backend for the current OS / compositor. */
-  backend: PerchBackend;
+  backend: MultiCompositorPerchBackend;
   /** True when `getLayout()` returns physical pixels rather than logical DIPs (e.g. Win32/X11). */
   sourceIsPhysicalPixels?: boolean;
   /** Optional platform override for deterministic unit tests (defaults to `process.platform`). */
@@ -81,6 +163,28 @@ export interface WindowPerchControllerOptions {
       corner: { right: number; bottom: number } | null,
     ) => Promise<void> | void;
   };
+  /** Multi-compositor Wayland options used for `hyprland-ipc`, `sway-wlroots`, and `gnome-extension`. */
+  wayland?: {
+    appId: string;
+    title: string;
+    env?: NodeJS.ProcessEnv;
+    scriptDir?: string;
+    registry?: WaylandCompositorBridgeRegistry;
+    hyprlandSocketPath?: string;
+    hyprlandEventSocketPath?: string;
+    swaySocketPath?: string;
+    gnomePollIntervalMs?: number;
+    /** Optional factory override for deterministic multi-compositor tests. */
+    createBridge?: (
+      kind: WaylandCompositorBackendKind,
+      onEvent: (event: KwinPerchEvent) => void,
+    ) => PerchBridgeLike;
+  };
+  /**
+   * Optional input-only Linux click-through controller (`usesVisualSetShape: false`).
+   * Never calls `BrowserWindow.setShape()`.
+   */
+  inputRegion?: LinuxInputRegionController | null;
   /** Reads current desktop window layout (non-KWin backends). */
   getLayout(): Promise<DesktopLayout | null>;
   /** Reads connected monitor work areas (Electron `screen.getAllDisplays()`). */
@@ -267,7 +371,9 @@ export class WindowPerchController {
     gameActive: false,
     screenLocked: false,
   };
+  private compositorBackend: MultiCompositorPerchBackend;
   private backend: PerchBackend;
+  private degradationMode: WaylandDegradationMode | null = null;
   private disposed = false;
 
   private kwinBridge: PerchBridgeLike | null = null;
@@ -312,7 +418,8 @@ export class WindowPerchController {
 
   constructor(options: WindowPerchControllerOptions) {
     this.options = options;
-    this.backend = options.backend;
+    this.compositorBackend = options.backend;
+    this.backend = toSharedPerchBackend(options.backend);
     this.ownPid = options.ownPid ?? process.pid;
     this.ownApps = (options.ownApps ?? DEFAULT_OWN_APPS).map((a) => a.toLowerCase());
     this.engine = new WindowPerchEngine(options.engineOptions);
@@ -335,6 +442,20 @@ export class WindowPerchController {
     return { ...this.status };
   }
 
+  /** Returns the active multi-compositor backend kind (`kwin-wayland`, `hyprland-ipc`, `sway-wlroots`, `gnome-extension`, `electron-bounds`, or `unsupported`). */
+  getCompositorBackend(): MultiCompositorPerchBackend {
+    return this.compositorBackend;
+  }
+
+  /** Returns runtime Wayland degradation mode (e.g. `"portal-only"` when the optional GNOME extension is absent). */
+  getDegradationMode(): WaylandDegradationMode | null {
+    return this.degradationMode;
+  }
+
+  private isWaylandBridgeBackend(): boolean {
+    return isWaylandCompositorBackend(this.compositorBackend);
+  }
+
   getTelemetry(): PerchTelemetry {
     return {
       ...this.telemetry,
@@ -351,7 +472,7 @@ export class WindowPerchController {
    * Wayland where Electron's `BrowserWindow.getBounds()` reports `{ x: 0, y: 0 }`).
    */
   getLiveStageBounds(): PerchRect | null {
-    if (this.backend === "kwin-wayland") {
+    if (this.isWaylandBridgeBackend()) {
       if (this.lastAppliedRect) return { ...this.lastAppliedRect };
       if (this.kwinCompanionRect) return { ...this.kwinCompanionRect };
     }
@@ -436,13 +557,18 @@ export class WindowPerchController {
     }
 
     // Active & unpaused: start native backend if not already running.
-    if (this.backend === "kwin-wayland") {
+    if (this.isWaylandBridgeBackend()) {
       void this.ensureKwinBridgeStarted();
     } else {
       this.startPollingTimers();
       void this.pollLayoutOnce();
     }
     this.stepNow(this.now());
+  }
+
+  /** Handles an incoming Wayland compositor event (KWin, Hyprland, Sway, or GNOME extension). */
+  handleCompositorEvent(event: KwinPerchEvent): void {
+    this.handleKwinEvent(event);
   }
 
   /** Handles an incoming KWin Wayland compositor event (exposed for deterministic tests). */
@@ -635,9 +761,9 @@ export class WindowPerchController {
       this.stopAnimTimer();
     }
 
-    // While dodging on KWin Wayland, schedule one trailing cursor check so a rapid mouse flick
-    // whose final frame landed inside KWin's 24ms cursor throttle never leaves Astra stuck dodging.
-    if (this.backend === "kwin-wayland" && !shouldPark && result.dodging) {
+    // While dodging on a Wayland compositor bridge that supports cursor polling, schedule one trailing
+    // cursor check so a rapid mouse flick never leaves Astra stuck dodging.
+    if (this.isWaylandBridgeBackend() && !shouldPark && result.dodging) {
       this.ensureKwinCursorRefreshTimer();
     } else {
       this.stopKwinCursorRefreshTimer();
@@ -695,14 +821,14 @@ export class WindowPerchController {
     if (this.savedStageRect) return;
     const current = this.currentStageBounds();
     if (current && current.width > 0 && current.height > 0) {
-      // On Wayland, BrowserWindow.getBounds() often reports (0, 0) before KWin reports frameGeometry.
-      if (this.backend === "kwin-wayland" && !this.kwinCompanionRect) return;
+      // On Wayland, BrowserWindow.getBounds() often reports (0, 0) before the compositor reports geometry.
+      if (this.isWaylandBridgeBackend() && !this.kwinCompanionRect) return;
       this.savedStageRect = { ...current };
     }
   }
 
   private currentDisplays(): readonly PerchDisplay[] {
-    if (this.backend === "kwin-wayland" && this.kwinDisplays.length > 0) {
+    if (this.isWaylandBridgeBackend() && this.kwinDisplays.length > 0) {
       return this.kwinDisplays;
     }
     const electronDisplays = this.options.getDisplays();
@@ -718,7 +844,7 @@ export class WindowPerchController {
   }
 
   private currentStageBounds(): PerchRect | null {
-    if (this.backend === "kwin-wayland") {
+    if (this.isWaylandBridgeBackend()) {
       if (this.kwinCompanionRect) return { ...this.kwinCompanionRect };
       if (this.lastAppliedRect) return { ...this.lastAppliedRect };
     }
@@ -727,8 +853,11 @@ export class WindowPerchController {
   }
 
   private currentCursorPoint(): PerchPoint | null {
-    if (this.backend === "kwin-wayland") {
+    if (this.compositorBackend === "kwin-wayland") {
       return this.kwinCursor ? { ...this.kwinCursor } : null;
+    }
+    if (this.isWaylandBridgeBackend()) {
+      return this.kwinCursor ? { ...this.kwinCursor } : this.options.getCursorPoint();
     }
     return this.options.getCursorPoint();
   }
@@ -749,8 +878,8 @@ export class WindowPerchController {
     if (this.kwinCompanionRect) {
       windows.push({
         id: "astra-companion",
-        title: this.options.kwin?.title ?? "Astra Navi Desktop",
-        app: this.options.kwin?.appId ?? "astra-navi-desktop",
+        title: this.options.wayland?.title ?? this.options.kwin?.title ?? "Astra Navi Desktop",
+        app: this.options.wayland?.appId ?? this.options.kwin?.appId ?? "astra-navi-desktop",
         active: false,
         minimized: false,
         pid: this.ownPid,
@@ -892,7 +1021,7 @@ export class WindowPerchController {
 
   private applyStageRect(rect: PerchRect, isRestore: boolean): void {
     if (sameRect(this.lastAppliedRect, rect)) return;
-    if (this.backend === "kwin-wayland") {
+    if (this.isWaylandBridgeBackend()) {
       if (!this.kwinBridge?.running) return;
       this.lastAppliedRect = { ...rect };
       if (this.kwinCompanionRect) {
@@ -963,8 +1092,52 @@ export class WindowPerchController {
     );
   }
 
+  private createCompositorBridge(): PerchBridgeLike | null {
+    if (this.compositorBackend === "kwin-wayland") {
+      const kwinOpts = this.options.kwin;
+      if (!kwinOpts) return null;
+      return kwinOpts.createBridge
+        ? kwinOpts.createBridge((ev) => this.handleKwinEvent(ev))
+        : new KwinPerchBridge({
+            appId: kwinOpts.appId,
+            title: kwinOpts.title,
+            ownPid: this.ownPid,
+            scriptDir: kwinOpts.scriptDir,
+            env: kwinOpts.env,
+            onEvent: (ev) => this.handleKwinEvent(ev),
+          });
+    }
+
+    if (
+      this.compositorBackend === "hyprland-ipc" ||
+      this.compositorBackend === "sway-wlroots" ||
+      this.compositorBackend === "gnome-extension"
+    ) {
+      const wl = this.options.wayland;
+      if (wl?.createBridge) {
+        return wl.createBridge(this.compositorBackend, (ev) => this.handleKwinEvent(ev));
+      }
+      const registry = wl?.registry ?? defaultWaylandCompositorBridgeRegistry;
+      return registry.createForKind(this.compositorBackend, {
+        appId: wl?.appId ?? this.options.kwin?.appId ?? "astra-navi-desktop",
+        title: wl?.title ?? this.options.kwin?.title ?? "Astra Navi",
+        ownPid: this.ownPid,
+        ownApps: this.ownApps,
+        scriptDir: wl?.scriptDir ?? this.options.kwin?.scriptDir,
+        env: wl?.env ?? this.options.kwin?.env,
+        hyprlandSocketPath: wl?.hyprlandSocketPath,
+        hyprlandEventSocketPath: wl?.hyprlandEventSocketPath,
+        swaySocketPath: wl?.swaySocketPath,
+        gnomePollIntervalMs: wl?.gnomePollIntervalMs,
+        onEvent: (ev) => this.handleKwinEvent(ev),
+      });
+    }
+
+    return null;
+  }
+
   private async ensureKwinBridgeStarted(): Promise<void> {
-    if (this.disposed || !this.gate.enabled || this.backend !== "kwin-wayland") return;
+    if (this.disposed || !this.gate.enabled || !this.isWaylandBridgeBackend()) return;
     if (this.kwinBridge?.running) return;
     if (this.kwinStopping) await this.kwinStopping.catch(() => undefined);
     if (this.disposed || !this.gate.enabled) return;
@@ -973,23 +1146,14 @@ export class WindowPerchController {
       return;
     }
 
-    const kwinOpts = this.options.kwin;
-    if (!kwinOpts) {
+    const bridge = this.createCompositorBridge();
+    if (!bridge) {
+      this.degradationMode = "unsupported";
+      this.compositorBackend = "unsupported";
       this.backend = "unsupported";
       this.emitState("unsupported", null, "parked", null, null, null, 1, false, 0, 0, null, -14);
       return;
     }
-
-    const bridge: PerchBridgeLike = kwinOpts.createBridge
-      ? kwinOpts.createBridge((ev) => this.handleKwinEvent(ev))
-      : new KwinPerchBridge({
-          appId: kwinOpts.appId,
-          title: kwinOpts.title,
-          ownPid: this.ownPid,
-          scriptDir: kwinOpts.scriptDir,
-          env: kwinOpts.env,
-          onEvent: (ev) => this.handleKwinEvent(ev),
-        });
 
     this.kwinBridge = bridge;
     this.kwinStarting = bridge
@@ -999,6 +1163,8 @@ export class WindowPerchController {
           if (this.kwinBridge === bridge) this.kwinBridge = null;
           if (ok) void bridge.stop(null).catch(() => undefined);
           if (!ok && this.gate.enabled && !this.disposed) {
+            this.degradationMode = bridge.degradationMode ?? "unsupported";
+            this.compositorBackend = "unsupported";
             this.backend = "unsupported";
             this.emitState(
               "unsupported",
@@ -1017,6 +1183,7 @@ export class WindowPerchController {
           }
           return false;
         }
+        this.degradationMode = bridge.degradationMode ?? "native-compositor";
         this.kwinBridge = bridge;
         this.stepNow(this.now());
         return true;
@@ -1041,19 +1208,22 @@ export class WindowPerchController {
       ? { right: restore.x + restore.width, bottom: restore.y + restore.height }
       : null;
 
-    if (this.backend === "kwin-wayland") {
+    if (this.isWaylandBridgeBackend()) {
       if (this.kwinStarting) await this.kwinStarting.catch(() => undefined);
       const bridge = this.kwinBridge;
       this.kwinBridge = null;
+      const isKwin = this.compositorBackend === "kwin-wayland";
       const stopping = (async () => {
         if (bridge) {
           await bridge
             .stop(restore ? { x: restore.x, y: restore.y } : null)
             .catch(() => undefined);
         }
-        await Promise.resolve(this.options.kwin?.onRestoreCornerHelper?.(savedCorner)).catch(
-          () => undefined,
-        );
+        if (isKwin) {
+          await Promise.resolve(this.options.kwin?.onRestoreCornerHelper?.(savedCorner)).catch(
+            () => undefined,
+          );
+        }
       })();
       this.kwinStopping = stopping;
       await stopping.finally(() => {
@@ -1073,6 +1243,7 @@ export class WindowPerchController {
   private setDodgePassThrough(on: boolean): void {
     if (on === this.dodgePassThrough) return;
     this.dodgePassThrough = on;
+    this.options.inputRegion?.setFullPassThrough(on);
     this.options.onDodgeClickThroughChange?.(on);
   }
 
@@ -1133,7 +1304,7 @@ export class WindowPerchController {
     if (this.kwinCursorRefreshTimer !== null || this.disposed) return;
     this.kwinCursorRefreshTimer = setTimeout(() => {
       this.kwinCursorRefreshTimer = null;
-      if (this.disposed || !this.gate.enabled || this.backend !== "kwin-wayland") return;
+      if (this.disposed || !this.gate.enabled || !this.isWaylandBridgeBackend()) return;
       if (this.now() - this.kwinCursorAtMs >= 180) {
         this.kwinBridge?.sendPoll?.();
       }
@@ -1171,13 +1342,20 @@ export class WindowPerchController {
     displayId: string | null = null,
   ): void {
     const enabled = this.gate.enabled;
-    const detail = formatPerchStatusDetail({
+    const baseDetail = formatPerchStatusDetail({
       enabled,
       state,
       backend: this.backend,
       pauseReason,
       anchor,
     });
+    const label = compositorDisplayLabel(this.compositorBackend);
+    const detail =
+      state === "unsupported" && this.degradationMode === "portal-only"
+        ? "Unavailable on this Wayland compositor (portal-only mode; install optional astra-navi-window-bridge@astranavi.app GNOME Shell extension or use KDE KWin, Hyprland, or Sway)."
+        : label
+          ? baseDetail.replace("KWin Wayland", label)
+          : baseDetail;
     const nextStatus: PerchStatus = {
       enabled,
       state,
