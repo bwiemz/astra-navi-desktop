@@ -204,6 +204,7 @@ import {
 import {
   createSidecarVisualGrounder,
   type HybridVisualGrounder,
+  type LocalVisionSidecarGrounderAdapter,
 } from "../core/visualGrounder.ts";
 import type { DaemonVoiceStatus, ShippedVoice, Speech, SpeechRequest } from "../core/voice/daemonVoice.ts";
 import {
@@ -2693,7 +2694,7 @@ export class AstraDaemon {
     });
 
     const visionSidecar = this.visionSidecar;
-    const unifiedVisionDescriber: VisionDescriber = {
+    const unifiedVisionDescriber: VisionDescriber & LocalVisionSidecarGrounderAdapter = {
       describeImage: async (imagePng, options) => {
         const managedLlama = this.cloudCascade.getManagedLlamaServer();
         if (managedLlama?.status().unifiedVisionActive) {
@@ -2702,13 +2703,26 @@ export class AstraDaemon {
         }
         return visionSidecar.describeImage(imagePng, options);
       },
+      status: () => {
+        const managedStatus = this.cloudCascade.getManagedLlamaServer()?.status();
+        if (managedStatus?.unifiedVisionActive) {
+          return {
+            available: true,
+            modelPath: managedStatus.modelPath,
+            mmprojPath: managedStatus.mmprojPath,
+            modelSource: "brain",
+          };
+        }
+        return visionSidecar.status();
+      },
+      lastArbitrationDecision: () => visionSidecar.lastArbitrationDecision(),
       dispose: async () => {
         await visionSidecar.dispose();
       },
     };
 
     this.visualGrounder = createSidecarVisualGrounder({
-      visionSidecar: this.visionSidecar,
+      visionSidecar: unifiedVisionDescriber,
       ...(this.resourceGovernor ? { resourceGovernor: this.resourceGovernor } : {}),
       gpuBusy: () => (this.gameWatch?.current()?.game ?? null) !== null,
       localModelLoaded: () => this.engine?.isLocalModelLoaded() ?? false,
@@ -2750,14 +2764,30 @@ export class AstraDaemon {
       continuity: this.continuity,
       getPinnedMission: () => this.board?.pinnedView() ?? null,
       getSessionPrivacy: () => {
+        const privacy = this.brain?.getSessionPrivacyState();
         const taint = this.brain?.getContextTaintState();
-        const sessionReadLocalOnly = this.engine?.isSessionLocalOnly() === true;
-        const tainted = Boolean(taint?.readOutsideText || taint?.visualTaint);
+        const cloudEgressBlocked =
+          privacy?.cloudEgressBlocked ?? this.engine?.isSessionLocalOnly() === true;
+        const lanOwnerHandoffBlocked =
+          privacy?.lanOwnerHandoffBlocked ?? this.engine?.isLanOwnerHandoffBlocked() === true;
+        const readOutsideText = privacy?.readOutsideText ?? taint?.readOutsideText === true;
+        const visualTaint = privacy?.visualTaint ?? taint?.visualTaint === true;
+        const audioTaint = privacy?.audioTaint === true;
+        const contextPulseTaint = privacy?.contextPulseTaint === true;
+        const exclusionPolicyHit = privacy?.exclusionPolicyHit === true;
+        const tainted = Boolean(
+          readOutsideText || visualTaint || audioTaint || contextPulseTaint || exclusionPolicyHit,
+        );
         return {
-          sessionReadLocalOnly,
+          cloudEgressBlocked,
+          lanOwnerHandoffBlocked,
+          sessionReadLocalOnly: lanOwnerHandoffBlocked,
           tainted,
-          readOutsideText: taint?.readOutsideText === true,
-          visualTaint: taint?.visualTaint === true,
+          readOutsideText,
+          visualTaint,
+          audioTaint,
+          contextPulseTaint,
+          exclusionPolicyHit,
         };
       },
     });

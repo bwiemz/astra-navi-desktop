@@ -333,6 +333,9 @@ export const TOOLS = {
   agenda: "agenda",
   searchConnectors: "search_connectors",
   activateSkill: "activate_skill",
+  arrangeWindows: "arrange_windows",
+  batchOrganize: "batch_organize",
+  clipboardQuickAction: "clipboard_quick_action",
 } as const;
 
 /**

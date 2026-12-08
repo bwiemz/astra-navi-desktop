@@ -64,6 +64,14 @@ const EVERY_TOOL: Record<ToolName, Row> = {
     role: "private_read",
     also: [[{ action: "write", text: "x" }, "neutral"]],
   },
+  [TOOLS.clipboardQuickAction]: {
+    call: { action: "summarize" },
+    role: "private_read",
+    also: [
+      [{ action: "translate", targetLanguage: "Japanese" }, "private_read"],
+      [{ action: "fix" }, "private_read"],
+    ],
+  },
   [TOOLS.notifications]: { call: {}, role: "private_read" },
   [TOOLS.agenda]: {
     call: { action: "list" },
@@ -149,6 +157,8 @@ const EVERY_TOOL: Record<ToolName, Row> = {
   [TOOLS.operate]: { call: { action: "controls", window: "Editor" }, role: "neutral" },
   [TOOLS.borrowPhoneCamera]: { call: { purpose: "read a label" }, role: "neutral" },
   [TOOLS.activateSkill]: { call: { action: "list" }, role: "neutral" },
+  [TOOLS.arrangeWindows]: { call: { preset: "tile" }, role: "neutral" },
+  [TOOLS.batchOrganize]: { call: { scope: "downloads", dryRun: true }, role: "neutral" },
 };
 
 /** Each kind of plugin action: a scope its tool needs, what the plugin holds, where it reaches. */

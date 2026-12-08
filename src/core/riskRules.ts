@@ -2544,6 +2544,10 @@ export function classifyToolSequenceRole(
     return { role: "neutral", sensitive: false };
   }
 
+  if (toolName === "clipboard_quick_action") {
+    return { role: "private_read", sensitive: true, target: "clipboard" };
+  }
+
   if (toolName === "run_command" || toolName === "start_mission") {
     const command = readInputString(input, "command");
     const unwrappedVariants = normalizeShellForPreview(command);
