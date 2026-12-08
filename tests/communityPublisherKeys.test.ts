@@ -692,6 +692,7 @@ describe("PC-Only Sealed WASM-Only Community Publisher Keys & Dev-Unsigned Quara
     }> = [
       { label: "read_web permission", permissions: ["register_tool", "read_web"] },
       { label: "connect_mcp permission", permissions: ["register_tool", "connect_mcp"] },
+      { label: "write_workspace permission", permissions: ["register_tool", "write_workspace"] },
       {
         label: "mcpServer http bridge",
         permissions: ["register_tool", "connect_mcp"],

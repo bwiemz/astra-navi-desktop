@@ -72,13 +72,14 @@ const KEY_ID_RE = /^cpk-[0-9a-f]{16}$/;
 
 /**
  * Strict permission allowlist for unsigned local dev `.wasm` plugins.
- * Explicitly excludes `read_web`, `connect_mcp`, and any network/host/secret/env/HTTP/WS scope.
+ * Explicitly excludes `write_workspace`, `read_web`, `connect_mcp`, and any
+ * network/host/secret/env/HTTP/WS scope — unsigned dev `.wasm` plugins strictly
+ * get read-only VFS + sealed KV (+ pure tools/themes/local embed) only.
  */
 const DEV_UNSIGNED_ALLOWED_PERMISSIONS: ReadonlySet<string> = new Set([
   "register_tool",
   "register_theme",
   "read_workspace",
-  "write_workspace",
   "emit_notification",
   "read_active_window",
   "kv",
@@ -154,6 +155,14 @@ const DEV_UNSIGNED_FORBIDDEN_FIELD_KEYS_LOWER: ReadonlySet<string> = new Set([
   "tls",
   "outbound",
   "egress",
+  "write_workspace",
+  "writeworkspace",
+  "vfs_write",
+  "vfswrite",
+  "rw_vfs",
+  "rwvfs",
+  "fs_write",
+  "fswrite",
 ]);
 
 function isForbiddenCapabilityKey(key: string): boolean {
@@ -491,7 +500,7 @@ export function enforceDevUnsignedCapabilityLock(
     if (typeof scope !== "string" || !DEV_UNSIGNED_ALLOWED_PERMISSIONS.has(scope)) {
       throw new CommunityPublisherKeyringError(
         "DEV_UNSIGNED_CAPABILITY_LOCKED",
-        `Dev-unsigned WASM plugin refused locked capability permission "${String(scope)}": network, hosts, HTTP, WebSocket, MCP, env, and secrets are hard-locked for unsigned dev plugins.`,
+        `Dev-unsigned WASM plugin refused locked capability permission "${String(scope)}": write_workspace, network, hosts, HTTP, WebSocket, MCP, env, and secrets are hard-locked for unsigned dev plugins.`,
       );
     }
   }

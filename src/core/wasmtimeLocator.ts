@@ -1,8 +1,10 @@
 import { execFile, type ExecException } from "node:child_process";
 import { createHash, timingSafeEqual } from "node:crypto";
-import { createReadStream, statSync } from "node:fs";
+import { constants as fsConstants, statSync } from "node:fs";
+import type { FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, win32 } from "node:path";
+import { openNoFollow } from "./noFollowOpen.ts";
 import { isNetworkPath } from "./pathIdentity.ts";
 import { withoutSecrets } from "./secrets.ts";
 import type { WasmWasiTarget } from "../shared/wasmPluginSandbox.ts";
@@ -171,10 +173,10 @@ function defaultIsRegularFile(candidate: string): boolean {
   }
 }
 
-/** Builds a minimal scrubbed host env for executing `wasmtime --version` safely. */
-function buildScrubbedProbeEnv(
-  platform: NodeJS.Platform,
-  env: Readonly<Record<string, string | undefined>>,
+/** Builds a minimal scrubbed host env for executing `wasmtime` safely. */
+export function buildScrubbedProbeEnv(
+  platform: NodeJS.Platform = process.platform,
+  env: Readonly<Record<string, string | undefined>> = process.env,
 ): Record<string, string> {
   const out: Record<string, string> = {};
   if (platform === "win32") {
@@ -254,17 +256,244 @@ export function classifyWasmtimeCapabilities(
   };
 }
 
-/** Computes a streaming lowercase 64-hex SHA-256 digest of a local binary file. */
-export async function computeBinarySha256(filePath: string): Promise<string> {
-  return new Promise<string>((resolveHash, rejectHash) => {
-    const hash = createHash("sha256");
-    const stream = createReadStream(filePath);
-    stream.on("data", (chunk: string | Buffer) => {
-      hash.update(chunk);
+const HASH_CHUNK_BYTES = 256 * 1024;
+
+async function hashOpenHandleSha256(handle: FileHandle): Promise<string> {
+  const hash = createHash("sha256");
+  const chunk = Buffer.allocUnsafe(HASH_CHUNK_BYTES);
+  let offset = 0;
+  for (;;) {
+    const { bytesRead } = await handle.read(chunk, 0, chunk.byteLength, offset);
+    if (bytesRead === 0) break;
+    hash.update(chunk.subarray(0, bytesRead));
+    offset += bytesRead;
+  }
+  return hash.digest("hex").toLowerCase();
+}
+
+/**
+ * Computes a streaming lowercase 64-hex SHA-256 digest of a local binary file opened via
+ * `openNoFollow` (refuses symlinks/reparse points and non-regular files).
+ */
+export async function computeBinarySha256(
+  filePath: string,
+  options: { platform?: NodeJS.Platform } = {},
+): Promise<string> {
+  const handle = await openNoFollow(
+    filePath,
+    fsConstants.O_RDONLY,
+    undefined,
+    options.platform ?? process.platform,
+  );
+  try {
+    const st = await handle.stat({ bigint: true });
+    if (!st.isFile()) {
+      throw new Error(`Refused non-regular binary file "${filePath}".`);
+    }
+    return await hashOpenHandleSha256(handle);
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+interface PreSpawnHashCacheEntry {
+  dev: bigint;
+  ino: bigint;
+  mtimeMs: bigint;
+  mtimeNs: bigint;
+  size: bigint;
+  sha256: string;
+}
+
+const preSpawnHashCache = new Map<string, PreSpawnHashCacheEntry>();
+const recordedWasmtimeDigests = new Map<string, string>();
+
+export function resetWasmtimePreSpawnCacheForTest(): void {
+  preSpawnHashCache.clear();
+  recordedWasmtimeDigests.clear();
+}
+
+/** Records a verified baseline SHA-256 digest for a discovered Wasmtime binary path. */
+export function recordWasmtimeBinaryDigest(binaryPath: string, sha256: string): void {
+  const clean = sha256.trim().toLowerCase();
+  if (binaryPath && SHA256_HEX_RE.test(clean)) {
+    recordedWasmtimeDigests.set(binaryPath, clean);
+  }
+}
+
+/** Returns the recorded baseline SHA-256 digest for `binaryPath`, if one was pinned/recorded. */
+export function getRecordedWasmtimeBinaryDigest(binaryPath: string): string | null {
+  return recordedWasmtimeDigests.get(binaryPath) ?? null;
+}
+
+export interface WasmtimePreSpawnCheckOptions {
+  /** Optional caller-supplied pinned 64-hex SHA-256 digest enforced via `timingSafeEqual`. */
+  expectedSha256?: string | null;
+  /** Platform for `openNoFollow` semantics (defaults to `process.platform`). */
+  platform?: NodeJS.Platform;
+  /** Bypass the `(dev, ino, mtimeMs, size)` cache and force a fresh hash read. */
+  bypassCache?: boolean;
+  /** Record the observed digest as baseline when no pin exists yet (default `true`). */
+  recordIfUnpinned?: boolean;
+}
+
+export interface WasmtimePreSpawnCheckResult {
+  ok: boolean;
+  sha256: string | null;
+  cacheHit: boolean;
+  rehashed: boolean;
+  statIdentity?: {
+    dev: bigint;
+    ino: bigint;
+    mtimeMs: bigint;
+    size: bigint;
+  };
+  reason: string | null;
+}
+
+/**
+ * Enforces `openNoFollow` + `timingSafeEqual` SHA-256 verification right before `spawn()`.
+ *
+ * - Rejects symlinks/reparse points (`ELOOP`), non-regular files, UNC/network paths, and
+ *   relative paths.
+ * - Caches verified digests by `(dev, ino, mtimeMs, mtimeNs, size)` from `fstat` on the open
+ *   file handle so warm runs avoid re-hashing ~65 MiB binaries while any file replacement or
+ *   in-place modification immediately invalidates the cache and triggers a fresh re-hash.
+ * - When a pinned digest is supplied (or previously recorded for `binaryPath`), compares in
+ *   constant time (`timingSafeEqual`) and fails closed on drift/tampering.
+ */
+export async function verifyWasmtimeBinaryPreSpawn(
+  binaryPath: string,
+  options: WasmtimePreSpawnCheckOptions = {},
+): Promise<WasmtimePreSpawnCheckResult> {
+  const platform = options.platform ?? process.platform;
+  if (!binaryPath || !isAbsoluteForPlatform(binaryPath, platform)) {
+    return {
+      ok: false,
+      sha256: null,
+      cacheHit: false,
+      rehashed: false,
+      reason: `Refused unsafe or non-absolute Wasmtime binary path "${withoutSecrets(String(binaryPath))}".`,
+    };
+  }
+
+  let normalizedExpected: string | null = null;
+  if (options.expectedSha256 !== undefined && options.expectedSha256 !== null) {
+    const trimmed = options.expectedSha256.trim().toLowerCase();
+    if (!SHA256_HEX_RE.test(trimmed)) {
+      return {
+        ok: false,
+        sha256: null,
+        cacheHit: false,
+        rehashed: false,
+        reason: "Expected Wasmtime SHA-256 digest must be a valid 64-character hex string.",
+      };
+    }
+    normalizedExpected = trimmed;
+  }
+
+  let handle: FileHandle;
+  try {
+    handle = await openNoFollow(binaryPath, fsConstants.O_RDONLY, undefined, platform);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ELOOP") {
+      return {
+        ok: false,
+        sha256: null,
+        cacheHit: false,
+        rehashed: false,
+        reason: `Refused symlink at Wasmtime binary path "${withoutSecrets(binaryPath)}" before spawn.`,
+      };
+    }
+    return {
+      ok: false,
+      sha256: null,
+      cacheHit: false,
+      rehashed: false,
+      reason: `Could not open Wasmtime binary "${withoutSecrets(binaryPath)}" safely before spawn: ${withoutSecrets(
+        err instanceof Error ? err.message : String(err),
+      )}`,
+    };
+  }
+
+  try {
+    const st = await handle.stat({ bigint: true });
+    if (!st.isFile()) {
+      return {
+        ok: false,
+        sha256: null,
+        cacheHit: false,
+        rehashed: false,
+        reason: `Refused non-regular Wasmtime binary "${withoutSecrets(binaryPath)}" before spawn.`,
+      };
+    }
+
+    const statIdentity = {
+      dev: st.dev,
+      ino: st.ino,
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+    };
+
+    const cached = options.bypassCache ? undefined : preSpawnHashCache.get(binaryPath);
+    const sameStat =
+      cached !== undefined &&
+      cached.dev === st.dev &&
+      cached.ino === st.ino &&
+      cached.mtimeMs === st.mtimeMs &&
+      cached.mtimeNs === st.mtimeNs &&
+      cached.size === st.size;
+
+    let actualSha256: string;
+    let cacheHit: boolean;
+    let rehashed: boolean;
+    if (sameStat) {
+      actualSha256 = cached.sha256;
+      cacheHit = true;
+      rehashed = false;
+    } else {
+      actualSha256 = await hashOpenHandleSha256(handle);
+      cacheHit = false;
+      rehashed = true;
+    }
+
+    const pinnedDigest = normalizedExpected ?? recordedWasmtimeDigests.get(binaryPath) ?? null;
+    if (pinnedDigest !== null) {
+      if (!constantTimeHexEqual(actualSha256, pinnedDigest)) {
+        return {
+          ok: false,
+          sha256: actualSha256,
+          cacheHit,
+          rehashed,
+          statIdentity,
+          reason: `Wasmtime binary SHA-256 tamper/drift detected before spawn for "${withoutSecrets(binaryPath)}": expected ${pinnedDigest.slice(0, 12)}…, got ${actualSha256.slice(0, 12)}….`,
+        };
+      }
+    } else if (options.recordIfUnpinned !== false) {
+      recordedWasmtimeDigests.set(binaryPath, actualSha256);
+    }
+
+    preSpawnHashCache.set(binaryPath, {
+      dev: st.dev,
+      ino: st.ino,
+      mtimeMs: st.mtimeMs,
+      mtimeNs: st.mtimeNs,
+      size: st.size,
+      sha256: actualSha256,
     });
-    stream.on("error", (err) => rejectHash(err));
-    stream.on("end", () => resolveHash(hash.digest("hex").toLowerCase()));
-  });
+
+    return {
+      ok: true,
+      sha256: actualSha256,
+      cacheHit,
+      rehashed,
+      statIdentity,
+      reason: null,
+    };
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
 }
 
 function constantTimeHexEqual(aHex: string, bHex: string): boolean {
@@ -411,6 +640,7 @@ function buildSearchCandidates(options: {
   env: Readonly<Record<string, string | undefined>>;
   homeDir: string;
   bundledAppDir?: string;
+  allowProcessResourcesPath?: boolean;
 }): CandidateEntry[] {
   const { platform, arch, env, homeDir } = options;
   const exeName = platform === "win32" ? "wasmtime.exe" : "wasmtime";
@@ -424,17 +654,29 @@ function buildSearchCandidates(options: {
     list.push({ path: candidate, source });
   };
 
-  // Priority 2: Bundled app binary
-  const bundledDir = (options.bundledAppDir ?? env["ASTRA_NAVI_RESOURCES_PATH"] ?? "").trim();
+  // Priority 2: Bundled app binary (explicit bundledAppDir, ASTRA_NAVI_RESOURCES_PATH, or Electron resourcesPath)
+  const procResources =
+    options.allowProcessResourcesPath &&
+    typeof (process as { resourcesPath?: unknown }).resourcesPath === "string"
+      ? ((process as { resourcesPath?: string }).resourcesPath ?? "").trim()
+      : "";
+  const bundledDir = (
+    options.bundledAppDir ??
+    env["ASTRA_NAVI_RESOURCES_PATH"] ??
+    procResources
+  ).trim();
   if (bundledDir && isAbsoluteForPlatform(bundledDir, platform)) {
     push(joinForPlatform(platform, bundledDir, "bin", exeName), "bundled");
     push(joinForPlatform(platform, bundledDir, "wasmtime", `${platform}-${arch}`, exeName), "bundled");
     push(joinForPlatform(platform, bundledDir, "wasmtime", exeName), "bundled");
   }
 
-  // Priority 3: ~/.wasmtime/bin/wasmtime(.exe)
+  // Priority 3: ~/.wasmtime/bin/wasmtime(.exe) (and user-local bin on Unix)
   if (homeDir && isAbsoluteForPlatform(homeDir, platform)) {
     push(joinForPlatform(platform, homeDir, ".wasmtime", "bin", exeName), "user-home");
+    if (platform !== "win32") {
+      push(joinForPlatform(platform, homeDir, ".local", "bin", exeName), "user-home");
+    }
   }
 
   // Priority 4: PATH (strictly absolute, non-UNC entries, zero shell resolution)
@@ -447,7 +689,143 @@ function buildSearchCandidates(options: {
     push(joinForPlatform(platform, dir, exeName), "path");
   }
 
+  // Standard OS install locations as fallback when PATH is scrubbed or minimal
+  if (platform === "win32") {
+    const localAppData = env["LOCALAPPDATA"]?.trim();
+    if (localAppData) {
+      push(joinForPlatform("win32", localAppData, "Programs", "wasmtime", exeName), "path");
+      push(joinForPlatform("win32", localAppData, "wasmtime", "bin", exeName), "path");
+    }
+    const programFiles = env["ProgramFiles"]?.trim();
+    if (programFiles) {
+      push(joinForPlatform("win32", programFiles, "Wasmtime", "bin", exeName), "path");
+      push(joinForPlatform("win32", programFiles, "Wasmtime", exeName), "path");
+    }
+  } else {
+    if (platform === "darwin") {
+      push("/opt/homebrew/bin/wasmtime", "path");
+    }
+    push("/usr/local/bin/wasmtime", "path");
+    push("/usr/bin/wasmtime", "path");
+  }
+
   return list;
+}
+
+export interface ResolveWasmtimeCandidateOptions {
+  platform?: NodeJS.Platform;
+  arch?: string;
+  env?: Readonly<Record<string, string | undefined>>;
+  homeDir?: string;
+  explicitPath?: string;
+  bundledAppDir?: string;
+  isRegularFile?: (candidate: string) => boolean;
+}
+
+export type ResolveWasmtimeCandidateResult =
+  | {
+      ok: true;
+      binaryPath: string;
+      source: WasmtimeBinarySource;
+      checkedCandidates: string[];
+    }
+  | {
+      ok: false;
+      source: WasmtimeBinarySource | null;
+      reason: string;
+      checkedCandidates: string[];
+    };
+
+/**
+ * Pure deterministic candidate resolver shared by `locateWasmtime()` and `wasmPluginHost.ts`.
+ * Search order: explicit -> bundled app resources -> `~/.wasmtime/bin` -> `PATH` / standard OS dirs.
+ */
+export function resolveWasmtimeCandidate(
+  options: ResolveWasmtimeCandidateOptions = {},
+): ResolveWasmtimeCandidateResult {
+  const platform = options.platform ?? process.platform;
+  const arch = options.arch ?? process.arch;
+  const env = options.env ?? process.env;
+  const checkFile = options.isRegularFile ?? defaultIsRegularFile;
+  const checkedCandidates: string[] = [];
+
+  const homeDir =
+    options.homeDir?.trim() ||
+    (platform === "win32" ? env["USERPROFILE"]?.trim() : env["HOME"]?.trim()) ||
+    env["HOME"]?.trim() ||
+    homedir();
+
+  const explicitRaw = (options.explicitPath ?? env["ASTRA_NAVI_WASMTIME_BIN"] ?? "").trim();
+  if (explicitRaw) {
+    checkedCandidates.push(explicitRaw);
+    if (hasControlChars(explicitRaw)) {
+      return {
+        ok: false,
+        source: "explicit",
+        reason: "Refused explicit Wasmtime path containing control characters.",
+        checkedCandidates,
+      };
+    }
+    if (isUncOrNetworkPath(explicitRaw)) {
+      return {
+        ok: false,
+        source: "explicit",
+        reason: `Refused Wasmtime binary on a network/UNC path ("${explicitRaw}").`,
+        checkedCandidates,
+      };
+    }
+    if (!isAbsoluteForPlatform(explicitRaw, platform)) {
+      return {
+        ok: false,
+        source: "explicit",
+        reason: `Configured Wasmtime path must be an absolute local path (got "${explicitRaw}").`,
+        checkedCandidates,
+      };
+    }
+    if (!checkFile(explicitRaw)) {
+      return {
+        ok: false,
+        source: "explicit",
+        reason: `Configured Wasmtime binary was not found at "${explicitRaw}".`,
+        checkedCandidates,
+      };
+    }
+    return {
+      ok: true,
+      binaryPath: explicitRaw,
+      source: "explicit",
+      checkedCandidates,
+    };
+  }
+
+  const candidates = buildSearchCandidates({
+    platform,
+    arch,
+    env,
+    homeDir,
+    ...(options.bundledAppDir ? { bundledAppDir: options.bundledAppDir } : {}),
+    allowProcessResourcesPath:
+      options.env === undefined && options.platform === undefined && options.isRegularFile === undefined,
+  });
+  for (const candidate of candidates) {
+    checkedCandidates.push(candidate.path);
+    if (checkFile(candidate.path)) {
+      return {
+        ok: true,
+        binaryPath: candidate.path,
+        source: candidate.source,
+        checkedCandidates,
+      };
+    }
+  }
+
+  const exeName = platform === "win32" ? "wasmtime.exe" : "wasmtime";
+  return {
+    ok: false,
+    source: null,
+    reason: `Wasmtime (${exeName}) was not found in bundled app directory, ~/.wasmtime/bin, or PATH.`,
+    checkedCandidates,
+  };
 }
 
 function resolveExpectedDigest(
@@ -485,7 +863,6 @@ export async function locateWasmtime(
   const platform = options.platform ?? process.platform;
   const arch = options.arch ?? process.arch;
   const env = options.env ?? process.env;
-  const checkFile = options.isRegularFile ?? defaultIsRegularFile;
   const requireTarget: WasmWasiTarget = options.requireTarget ?? "wasi-0.2";
   const checkedCandidates: string[] = [];
 
@@ -526,57 +903,26 @@ export async function locateWasmtime(
     };
   };
 
-  // Priority 1: Explicit configured path (fail-closed if invalid or missing)
-  const explicitRaw = (options.explicitPath ?? env["ASTRA_NAVI_WASMTIME_BIN"] ?? "").trim();
-  let chosen: CandidateEntry | null = null;
-
-  if (explicitRaw) {
-    checkedCandidates.push(explicitRaw);
-    if (hasControlChars(explicitRaw)) {
-      return makeFailure("Refused explicit Wasmtime path containing control characters.", {
-        source: "explicit",
-      });
-    }
-    if (isUncOrNetworkPath(explicitRaw)) {
-      return makeFailure(`Refused Wasmtime binary on a network/UNC path ("${explicitRaw}").`, {
-        source: "explicit",
-      });
-    }
-    if (!isAbsoluteForPlatform(explicitRaw, platform)) {
-      return makeFailure(
-        `Configured Wasmtime path must be an absolute local path (got "${explicitRaw}").`,
-        { source: "explicit" },
-      );
-    }
-    if (!checkFile(explicitRaw)) {
-      return makeFailure(`Configured Wasmtime binary was not found at "${explicitRaw}".`, {
-        source: "explicit",
-      });
-    }
-    chosen = { path: explicitRaw, source: "explicit" };
-  } else {
-    const candidates = buildSearchCandidates({
-      platform,
-      arch,
-      env,
-      homeDir,
-      ...(options.bundledAppDir ? { bundledAppDir: options.bundledAppDir } : {}),
+  // Priority 1..4: Delegate candidate selection to resolveWasmtimeCandidate (fail-closed on explicit)
+  const resolvedCandidate = resolveWasmtimeCandidate({
+    platform,
+    arch,
+    env,
+    homeDir,
+    ...(options.explicitPath !== undefined ? { explicitPath: options.explicitPath } : {}),
+    ...(options.bundledAppDir !== undefined ? { bundledAppDir: options.bundledAppDir } : {}),
+    ...(options.isRegularFile !== undefined ? { isRegularFile: options.isRegularFile } : {}),
+  });
+  checkedCandidates.push(...resolvedCandidate.checkedCandidates);
+  if (!resolvedCandidate.ok) {
+    return makeFailure(resolvedCandidate.reason, {
+      ...(resolvedCandidate.source ? { source: resolvedCandidate.source } : {}),
     });
-    for (const candidate of candidates) {
-      checkedCandidates.push(candidate.path);
-      if (checkFile(candidate.path)) {
-        chosen = candidate;
-        break;
-      }
-    }
   }
-
-  if (!chosen) {
-    const exeName = platform === "win32" ? "wasmtime.exe" : "wasmtime";
-    return makeFailure(
-      `Wasmtime (${exeName}) was not found in bundled app directory, ~/.wasmtime/bin, or PATH.`,
-    );
-  }
+  const chosen: CandidateEntry = {
+    path: resolvedCandidate.binaryPath,
+    source: resolvedCandidate.source,
+  };
 
   // Probe version strictly via execFile (zero shell interpolation)
   const runExec: WasmtimeExecFileFn =
@@ -731,6 +1077,10 @@ export async function locateWasmtime(
         expectedSha256: expectedDigest,
       },
     );
+  }
+
+  if (actualSha256 && options.hashFile === undefined) {
+    recordWasmtimeBinaryDigest(chosen.path, actualSha256);
   }
 
   return {
