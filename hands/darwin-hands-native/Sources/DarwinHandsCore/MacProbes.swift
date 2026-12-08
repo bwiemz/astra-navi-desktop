@@ -144,6 +144,9 @@ public struct CapabilitiesPayload: Codable, Sendable, Equatable {
     public let microphonePermission: AudioPermissionState
     public let systemAudioPermission: AudioPermissionState
     public let defaultInputDeviceName: String?
+    public let nativeLayout: Bool
+    public let nativeControls: Bool
+    public let nativeInput: Bool
 
     public init(
         platform: String,
@@ -160,7 +163,10 @@ public struct CapabilitiesPayload: Codable, Sendable, Equatable {
         audioQueueInputAvailable: Bool = false,
         microphonePermission: AudioPermissionState = .unsupported,
         systemAudioPermission: AudioPermissionState = .unsupported,
-        defaultInputDeviceName: String? = nil
+        defaultInputDeviceName: String? = nil,
+        nativeLayout: Bool = false,
+        nativeControls: Bool = false,
+        nativeInput: Bool = false
     ) {
         self.platform = platform
         self.backend = backend
@@ -177,6 +183,9 @@ public struct CapabilitiesPayload: Codable, Sendable, Equatable {
         self.microphonePermission = microphonePermission
         self.systemAudioPermission = systemAudioPermission
         self.defaultInputDeviceName = defaultInputDeviceName
+        self.nativeLayout = nativeLayout
+        self.nativeControls = nativeControls
+        self.nativeInput = nativeInput
     }
 }
 
@@ -200,7 +209,10 @@ public enum MacProbes {
             audioQueueInputAvailable: audioInfo.audioQueueInputAvailable,
             microphonePermission: audioInfo.microphonePermission,
             systemAudioPermission: audioInfo.systemAudioPermission,
-            defaultInputDeviceName: audioInfo.defaultInputDevice?.name
+            defaultInputDeviceName: audioInfo.defaultInputDevice?.name,
+            nativeLayout: true,
+            nativeControls: trusted,
+            nativeInput: true
         )
         #else
         return CapabilitiesPayload(
@@ -218,7 +230,10 @@ public enum MacProbes {
             audioQueueInputAvailable: audioInfo.audioQueueInputAvailable,
             microphonePermission: audioInfo.microphonePermission,
             systemAudioPermission: audioInfo.systemAudioPermission,
-            defaultInputDeviceName: audioInfo.defaultInputDevice?.name
+            defaultInputDeviceName: audioInfo.defaultInputDevice?.name,
+            nativeLayout: true,
+            nativeControls: trusted,
+            nativeInput: true
         )
         #endif
     }

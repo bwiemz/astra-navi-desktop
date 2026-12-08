@@ -1,0 +1,8 @@
+{
+  "uuid": "astra-navi-window-bridge@astranavi.app",
+  "name": "Astra Navi Window Bridge (Optional)",
+  "description": "Minimal auditable session-bus bridge for Astra Navi Desktop window perching on GNOME Wayland 47-50. Performs in-extension privacy redaction before D-Bus emission with zero network, file, or subprocess access.",
+  "shell-version": ["47", "48", "49", "50"],
+  "version": 1,
+  "url": "https://github.com/bwiemz/astra-navi-desktop"
+}

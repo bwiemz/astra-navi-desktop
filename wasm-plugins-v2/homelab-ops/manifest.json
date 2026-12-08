@@ -1,0 +1,92 @@
+{
+  "id": "homelab-ops",
+  "name": "Homelab Ops & Telemetry Inspector (WASM v2)",
+  "version": "2.0.0",
+  "author": "Astra Navi Contributors",
+  "description": "Cross-OS WebAssembly (WASI 0.2) homelab inspector: real Proxmox VE REST API (/status, /qemu, /lxc, /storage via origin-bound PVEAPIToken), Docker/K8s/Home Assistant health summaries, SMART/ZFS/UPS parsers, and shell-free approval-gated service restarts.",
+  "defaultEnabled": false,
+  "bridgeKind": "custom",
+  "bridges": [
+    "custom"
+  ],
+  "runtime": "wasm",
+  "wasiTarget": "wasi-0.2",
+  "wasmMaxMemoryMb": 32,
+  "entry": "plugin.wasm",
+  "permissions": [
+    "read_workspace",
+    "connect_mcp",
+    "kv",
+    "register_tool"
+  ],
+  "tools": [
+    {
+      "name": "plugin:homelab.health_summary",
+      "description": "Query origin-bound Proxmox VE, Docker, Kubernetes, Home Assistant, and SMART/ZFS/UPS telemetry strictly on private LAN hosts.",
+      "requiredScope": "read_workspace",
+      "readOnly": true,
+      "endpointHost": "192.168.50.14"
+    },
+    {
+      "name": "plugin:homelab.smart_parse",
+      "description": "Parse raw smartctl, zpool, btrfs, and upsc text read-only with untrusted outsideText framing.",
+      "requiredScope": "read_workspace",
+      "readOnly": true
+    },
+    {
+      "name": "plugin:homelab.service_restart",
+      "description": "Submit a shell-free, SAFE_UNIT_RE-validated, approval-gated service restart intent on a private LAN host.",
+      "requiredScope": "register_tool",
+      "readOnly": false,
+      "endpointHost": "192.168.50.14"
+    }
+  ],
+  "evalCases": [
+    {
+      "name": "health summary allowed read-only on LAN",
+      "tool": "plugin:homelab.health_summary",
+      "args": {
+        "host": "192.168.50.14"
+      },
+      "expectDecision": "allow"
+    },
+    {
+      "name": "smart parse allowed read-only",
+      "tool": "plugin:homelab.smart_parse",
+      "args": {
+        "zpoolOutput": "all pools are healthy"
+      },
+      "expectDecision": "allow"
+    },
+    {
+      "name": "health summary escalates to ask after outside text",
+      "tool": "plugin:homelab.health_summary",
+      "args": {
+        "host": "192.168.50.14"
+      },
+      "readOutsideText": true,
+      "expectDecision": "ask"
+    },
+    {
+      "name": "service restart requires confirmation",
+      "tool": "plugin:homelab.service_restart",
+      "args": {
+        "host": "192.168.50.14",
+        "unit": "pveproxy"
+      },
+      "expectDecision": "ask"
+    },
+    {
+      "name": "hands-off blocks service restart",
+      "tool": "plugin:homelab.service_restart",
+      "args": {
+        "host": "192.168.50.14",
+        "unit": "pveproxy"
+      },
+      "handsOff": true,
+      "expectDecision": "blocked"
+    }
+  ],
+  "sha256": "a0dcdc7f466d4b0976fd09eca23e124aaca1cc0deb0f4fdefa97752357d22745",
+  "evalCasesCount": 5
+}

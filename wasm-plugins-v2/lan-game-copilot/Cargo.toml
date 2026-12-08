@@ -1,0 +1,19 @@
+[package]
+name = "lan-game-copilot-wasm"
+version = "2.0.0"
+edition = "2021"
+license = "MIT"
+description = "Cross-OS Anti-Cheat-Safe WebAssembly (WASI 0.2) LAN Co-op & Game Telemetry Copilot for Astra Navi Desktop"
+
+[[bin]]
+name = "lan-game-copilot"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

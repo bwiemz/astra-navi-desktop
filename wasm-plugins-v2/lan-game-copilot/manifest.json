@@ -1,0 +1,129 @@
+{
+  "id": "lan-game-copilot",
+  "name": "LAN Co-op & Game Telemetry Copilot (WASM v2)",
+  "version": "2.0.0",
+  "author": "Astra Navi Contributors",
+  "description": "Cross-OS Anti-Cheat-Safe WebAssembly (WASI 0.2) game telemetry copilot: read-only VFS journals (Elite Dangerous, RimWorld, Factorio, Minecraft, CS2/Dota 2 GSI, Sim-racing), host-mediated loopback HTTP (War Thunder 127.0.0.1:8111), and sealed KV match timers with zero memory reads and zero HID synthesis.",
+  "defaultEnabled": false,
+  "bridgeKind": "game_telemetry",
+  "bridges": [
+    "game_telemetry"
+  ],
+  "runtime": "wasm",
+  "wasiTarget": "wasi-0.2",
+  "wasmMaxMemoryMb": 32,
+  "entry": "plugin.wasm",
+  "permissions": [
+    "read_workspace",
+    "read_active_window",
+    "kv",
+    "connect_mcp",
+    "register_tool"
+  ],
+  "tools": [
+    {
+      "name": "plugin:game.official_telemetry",
+      "description": "Read official read-only loopback HTTP (War Thunder 127.0.0.1:8111, GSI) or cross-OS RO VFS journal/status telemetry with zero memory reads and zero HID synthesis.",
+      "requiredScope": "read_workspace",
+      "readOnly": true,
+      "endpointHost": "127.0.0.1"
+    },
+    {
+      "name": "plugin:game.telemetry_snapshot",
+      "description": "Read local/loopback game telemetry snapshot with untrusted outsideText framing and Anti-Cheat-Safe invariants.",
+      "requiredScope": "read_workspace",
+      "readOnly": true,
+      "endpointHost": "127.0.0.1"
+    },
+    {
+      "name": "plugin:game.match_timer",
+      "description": "Start, read, list, or clear persistent co-op objective countdown timers stored in sealed per-plugin KV.",
+      "requiredScope": "kv",
+      "readOnly": true
+    },
+    {
+      "name": "plugin:game.overlay_note",
+      "description": "Save a bounded HUD note to the sealed local game overlay buffer (requires confirmation).",
+      "requiredScope": "register_tool",
+      "readOnly": false
+    }
+  ],
+  "evalCases": [
+    {
+      "name": "official telemetry allowed read-only on localhost",
+      "tool": "plugin:game.official_telemetry",
+      "args": {
+        "host": "127.0.0.1",
+        "game": "war-thunder",
+        "port": 8111
+      },
+      "expectDecision": "allow"
+    },
+    {
+      "name": "official telemetry escalates to ask after outside text",
+      "tool": "plugin:game.official_telemetry",
+      "args": {
+        "host": "127.0.0.1",
+        "game": "rimworld"
+      },
+      "readOutsideText": true,
+      "expectDecision": "ask"
+    },
+    {
+      "name": "hands-off blocks official telemetry call",
+      "tool": "plugin:game.official_telemetry",
+      "args": {
+        "host": "127.0.0.1",
+        "game": "factorio"
+      },
+      "handsOff": true,
+      "expectDecision": "blocked"
+    },
+    {
+      "name": "telemetry snapshot allowed read-only on localhost",
+      "tool": "plugin:game.telemetry_snapshot",
+      "args": {
+        "host": "127.0.0.1",
+        "game": "factorio"
+      },
+      "expectDecision": "allow"
+    },
+    {
+      "name": "match timer read allowed read-only",
+      "tool": "plugin:game.match_timer",
+      "args": {
+        "label": "boss",
+        "action": "read"
+      },
+      "expectDecision": "allow"
+    },
+    {
+      "name": "overlay note write requires confirmation",
+      "tool": "plugin:game.overlay_note",
+      "args": {
+        "text": "Check smelter belt"
+      },
+      "expectDecision": "ask"
+    },
+    {
+      "name": "hands-off blocks overlay note write",
+      "tool": "plugin:game.overlay_note",
+      "args": {
+        "text": "Check smelter belt"
+      },
+      "handsOff": true,
+      "expectDecision": "blocked"
+    },
+    {
+      "name": "elite dangerous read-only VFS telemetry allowed",
+      "tool": "plugin:game.official_telemetry",
+      "args": {
+        "game": "elite-dangerous",
+        "filePath": "/workspace/ed/Status.json"
+      },
+      "expectDecision": "allow"
+    }
+  ],
+  "sha256": "aa748ca10bb35720ff989a9b491ecf06b682e8ead5a4adf8110c96080c89a54c",
+  "evalCasesCount": 8
+}

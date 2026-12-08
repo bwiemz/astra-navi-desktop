@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { constants as fsConstants, existsSync } from "node:fs";
 import {
@@ -13,6 +13,7 @@ import { request as httpRequest, type ClientRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
 import { basename, dirname, isAbsolute, join, parse, posix, resolve } from "node:path";
+import type { Writable } from "node:stream";
 import type { Embedder } from "./embedder.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
@@ -66,13 +67,17 @@ import {
 } from "./wasmPluginWs.ts";
 import {
   buildScrubbedProbeEnv,
+  getRecordedAstraWasmHostBinaryDigest,
   getRecordedWasmtimeBinaryDigest,
+  locateAstraWasmHost,
   locateWasmtime,
   parseWasmtimeVersionOutput,
   recordWasmtimeBinaryDigest,
   resetWasmtimePreSpawnCacheForTest,
   resolveWasmtimeCandidate,
+  verifyAstraWasmHostBinaryPreSpawn,
   verifyWasmtimeBinaryPreSpawn,
+  type AstraWasmHostLocatorResult,
   type WasmtimeExecFileFn,
 } from "./wasmtimeLocator.ts";
 import type { WasmPluginTrustTier } from "../shared/wasmCommunityIpc.ts";
@@ -136,9 +141,46 @@ export const DEFAULT_WASM_MAX_STDERR_BYTES = 512 * 1024;
 export const MAX_IN_FLIGHT_HOSTCALLS = 8;
 export const MAX_NDJSON_DEPTH = 16;
 export const MAX_NDJSON_LINE_BYTES = 512 * 1024;
+/** Bounded WASI 0.3 async stream backpressure queue cap matching `astra-wasm-host` (`P5-5`). */
+export const ASTRA_WASM_STREAM_MAX_QUEUE = 64;
+/** Bounded WASI 0.3 concurrent async stream cap matching `astra-wasm-host` (`P5-5`). */
+export const ASTRA_WASM_STREAM_MAX_CONCURRENT = 4;
+/** Domain separator for host-keyed local `.cwasm` AOT cache keys. */
+export const ASTRA_WASM_AOT_CACHE_DOMAIN = "astra-cwasm-v1" as const;
 const MAX_QUEUED_HOSTCALLS = 512;
 const REVOCATION_SIGKILL_FALLBACK_MS = 25;
 const REVOCATION_ABORT_FAILSAFE_MS = 75;
+const SIDECAR_HANDSHAKE_TIMEOUT_MS = 2_500;
+
+/**
+ * Computes the deterministic host-keyed `.cwasm` AOT cache key matching `hands/astra-wasm-host`:
+ * `sha256("astra-cwasm-v1\0<wasmtimeVersion>\0<cpuFeatures>\0<entrySha256>")`.
+ *
+ * Precompiled `.cwasm` artifacts are ONLY generated locally by `astra-wasm-host` inside an
+ * owner-only `0o700` transient cache directory — external/user-supplied `.cwasm` files are
+ * unconditionally refused.
+ */
+export function computeHostAotCacheKey(params: {
+  wasmtimeVersion: string;
+  cpuFeatures: string;
+  entrySha256: string;
+}): string {
+  const ver = params.wasmtimeVersion.trim();
+  const cpu = params.cpuFeatures.trim();
+  const sha = params.entrySha256.trim().toLowerCase();
+  if (!ver || ver.includes("\0")) {
+    throw new Error("Invalid wasmtimeVersion for AOT cache key.");
+  }
+  if (!cpu || cpu.includes("\0")) {
+    throw new Error("Invalid cpuFeatures for AOT cache key.");
+  }
+  if (!/^[0-9a-f]{64}$/.test(sha)) {
+    throw new Error("Invalid entrySha256 (expected 64-character hex) for AOT cache key.");
+  }
+  return createHash("sha256")
+    .update(`${ASTRA_WASM_AOT_CACHE_DOMAIN}\0${ver}\0${cpu}\0${sha}`, "utf8")
+    .digest("hex");
+}
 
 /** Host-mediated HTTP caps per plugin invocation. */
 const DEFAULT_HOST_HTTP_MAX_REQUESTS = 16;
@@ -1447,7 +1489,28 @@ export interface WasmPluginExecuteOptions {
   maxStderrBytes?: number;
   wasmtimeBin?: string;
   probeWasmtime?: () => Promise<WasmtimeProbeStatus>;
+  /** Optional explicit path to the lean Rust `astra-wasm-host` sidecar binary. */
+  astraWasmHostBin?: string;
+  /** Optional pinned 64-hex SHA-256 digest enforced on `astra-wasm-host` via `openNoFollow` + `timingSafeEqual`. */
+  expectedAstraWasmHostSha256?: string;
+  /** Optional checksum manifest for `astra-wasm-host` sidecar binaries. */
+  astraWasmHostChecksumManifest?: Readonly<Record<string, string>>;
+  /** Optional testable override for `locateAstraWasmHost()`. */
+  probeAstraWasmHost?: () => Promise<AstraWasmHostLocatorResult>;
+  /** Prefer `astra-wasm-host` sidecar when available (default `true`), falling back seamlessly to `wasmtime` CLI. */
+  preferSidecar?: boolean;
+  /** Optional `0o700` transient cache directory for host-keyed `.cwasm` AOT caching (must lie outside `dataDir`). */
+  aotCacheDir?: string;
   signal?: AbortSignal;
+}
+
+export interface WasmHostSidecarInfo {
+  used: boolean;
+  binaryPath: string | null;
+  version: string | null;
+  aotCacheHit?: boolean;
+  aotCacheKey?: string | null;
+  protocol?: string;
 }
 
 export interface WasmPluginExecutionOutcome {
@@ -1456,6 +1519,7 @@ export interface WasmPluginExecutionOutcome {
   timedOut: boolean;
   isolated: boolean;
   sandboxBackend: "wasmtime" | "none";
+  hostSidecar?: WasmHostSidecarInfo;
   trustTier?: WasmPluginTrustTier;
   wasiTarget?: WasmWasiTarget;
   effectiveMemoryBytes?: number;
@@ -1468,6 +1532,490 @@ export interface WasmPluginExecutionOutcome {
   error?: string;
   cancelled?: boolean;
   netEvents: PluginNetBrokerEvent[];
+}
+
+interface WasmSpawnOutcome {
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  outputExceeded: boolean;
+  hostCallBlocked: boolean;
+  protocolViolation: string | null;
+  revokedReason: string | null;
+  peakInFlightHostcalls: number;
+  finalFrame: { ok?: boolean; result?: unknown; error?: string } | null;
+  spawnError?: string;
+  aotCacheHit?: boolean;
+  aotCacheKey?: string | null;
+}
+
+async function validateTransientAotCacheDir(options: {
+  rawDir: string;
+  policyContext: PolicyContext;
+  encryptedStore?: EncryptedStore | null;
+}): Promise<{ ok: true; dir: string } | { ok: false; reason: string }> {
+  const clean = options.rawDir.trim();
+  if (!clean || !isAbsolute(clean) || clean.includes("\0") || isUncOrNetworkPath(clean)) {
+    return { ok: false, reason: "AOT cache directory must be an absolute local path." };
+  }
+  const resolved = resolve(clean);
+  const protectedDirs = new Set<string>(
+    (options.policyContext.privateDirs ?? []).filter(
+      (d): d is string => typeof d === "string" && d.trim().length > 1,
+    ),
+  );
+  if (options.encryptedStore?.dataDir) {
+    protectedDirs.add(options.encryptedStore.dataDir);
+  }
+  for (const priv of protectedDirs) {
+    if (await isInsideDataDir(resolved, priv)) {
+      return {
+        ok: false,
+        reason:
+          "Refused AOT .cwasm cache directory inside sealed dataDir/privateDirs; cache must live in owner-only 0700 transient storage.",
+      };
+    }
+  }
+  try {
+    let exists = false;
+    try {
+      await lstat(resolved);
+      exists = true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
+    if (!exists) {
+      await mkdir(resolved, { recursive: true, mode: 0o700 });
+    }
+    await assertOwnStagingDir(resolved);
+  } catch (err) {
+    return {
+      ok: false,
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  }
+  return { ok: true, dir: resolved };
+}
+
+async function executeViaAstraWasmHostSidecar(params: {
+  sidecarBinaryPath: string;
+  wasmtimeBinaryPath: string;
+  wasmFilePath: string;
+  activeScratchDir: string;
+  aotCacheDir?: string;
+  platform: NodeJS.Platform;
+  runId: string;
+  pluginId: string;
+  trustTier: WasmPluginTrustTier;
+  publisherKeyId?: string;
+  publisherFingerprintSha256?: string;
+  wasiTarget: WasmWasiTarget;
+  fuel: number;
+  memoryBytes: number;
+  timeoutMs: number;
+  maxStdoutBytes: number;
+  maxStderrBytes: number;
+  invokePayload: Record<string, unknown>;
+  processRegistry: WasmActiveProcessRegistry;
+  hostcallSemaphore: HostcallConcurrencySemaphore;
+  wsManager: WasmPluginWsManager;
+  signal?: AbortSignal;
+  dispatchHostFrame: (
+    parsed: Record<string, unknown>,
+    reply: (resp: unknown) => void,
+    trackPromise: (p: Promise<void>) => void,
+  ) => boolean;
+}): Promise<WasmSpawnOutcome> {
+  const token = randomBytes(32).toString("hex");
+  const nonce = randomBytes(16).toString("hex");
+  const useFd3 = process.platform !== "win32";
+  const sidecarArgs: string[] = [
+    "serve",
+    ...(useFd3 ? ["--auth-fd", "3"] : []),
+    "--wasmtime-bin",
+    params.wasmtimeBinaryPath,
+    ...(params.aotCacheDir ? ["--cache-dir", params.aotCacheDir] : []),
+    "--protocol",
+    "ndjson",
+  ];
+  const childEnv = buildCleanWasmHostEnv(params.platform);
+  if (!useFd3) {
+    childEnv["ASTRA_WASM_HOST_AUTH_TOKEN"] = token;
+  }
+
+  return new Promise<WasmSpawnOutcome>((resolveSpawn) => {
+    const child = spawn(params.sidecarBinaryPath, sidecarArgs, {
+      cwd: params.activeScratchDir,
+      env: childEnv,
+      stdio: useFd3 ? ["pipe", "pipe", "pipe", "pipe"] : ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    });
+
+    const childStdin = child.stdin;
+    const childStdout = child.stdout;
+    const childStderr = child.stderr;
+    if (!childStdin || !childStdout || !childStderr) {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      resolveSpawn({
+        exitCode: null,
+        signal: null,
+        stdout: "",
+        stderr: "",
+        timedOut: false,
+        outputExceeded: false,
+        hostCallBlocked: false,
+        protocolViolation: null,
+        revokedReason: null,
+        peakInFlightHostcalls: 0,
+        finalFrame: null,
+        spawnError: "Failed attaching stdio pipes to astra-wasm-host sidecar.",
+      });
+      return;
+    }
+
+    if (useFd3) {
+      const authPipe = child.stdio[3] as Writable | null | undefined;
+      if (authPipe) {
+        authPipe.on("error", () => undefined);
+        authPipe.end(`${token}\n`);
+      }
+    }
+
+    let lineBuffer = "";
+    let stderrText = "";
+    let stderrBytes = 0;
+    let guestStdout = "";
+    let guestStderr = "";
+    let guestExitCode: number | null = null;
+    let timedOut = false;
+    let outputExceeded = false;
+    let hostCallBlocked = false;
+    let protocolViolation: string | null = null;
+    let revokedReason: string | null = null;
+    let finalFrame: { ok?: boolean; result?: unknown; error?: string } | null = null;
+    let aotCacheHit = false;
+    let aotCacheKey: string | null = null;
+    let authenticated = false;
+    let execResolved = false;
+    let settled = false;
+    let exited = false;
+    const exitWaiters = new Set<() => void>();
+    const inFlightHostCalls = new Set<Promise<void>>();
+
+    const notifyExited = (): void => {
+      if (exited) return;
+      exited = true;
+      for (const w of exitWaiters) w();
+      exitWaiters.clear();
+    };
+
+    const writeControl = (obj: Record<string, unknown>): void => {
+      if (!settled && !exited && !childStdin.destroyed && !childStdin.writableEnded) {
+        childStdin.write(`${JSON.stringify(obj)}\n`);
+      }
+    };
+
+    const terminateFast = (sig: NodeJS.Signals): void => {
+      params.wsManager.closeAll();
+      try {
+        if (!childStdin.destroyed) childStdin.destroy();
+      } catch {
+        // ignore
+      }
+      try {
+        child.kill(sig);
+      } catch {
+        try {
+          child.kill();
+        } catch {
+          // already gone
+        }
+      }
+    };
+
+    const abortForRevocation = (reason: string): Promise<void> => {
+      if (!revokedReason) revokedReason = reason;
+      if (exited || settled || child.exitCode !== null || child.signalCode !== null) {
+        notifyExited();
+        return Promise.resolve();
+      }
+      return new Promise<void>((resolveAbort) => {
+        let done = false;
+        let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+        let failsafeTimer: ReturnType<typeof setTimeout> | null = null;
+        const finishAbort = (): void => {
+          if (done) return;
+          done = true;
+          if (fallbackTimer) clearTimeout(fallbackTimer);
+          if (failsafeTimer) clearTimeout(failsafeTimer);
+          exitWaiters.delete(finishAbort);
+          resolveAbort();
+        };
+        exitWaiters.add(finishAbort);
+        // Send authenticated sidecar abort command first for clean <100ms worker kill + stream cleanup.
+        writeControl({
+          kind: "abort",
+          id: `abort-${params.runId}`,
+          runId: params.runId,
+          reason,
+        });
+        fallbackTimer = setTimeout(() => {
+          if (!exited && child.exitCode === null && child.signalCode === null) {
+            terminateFast("SIGKILL");
+          }
+        }, REVOCATION_SIGKILL_FALLBACK_MS);
+        failsafeTimer = setTimeout(() => {
+          if (!exited && child.exitCode === null && child.signalCode === null) {
+            terminateFast("SIGKILL");
+          }
+          finishAbort();
+        }, REVOCATION_ABORT_FAILSAFE_MS);
+      });
+    };
+
+    const unregisterProcess = params.processRegistry.register({
+      runId: params.runId,
+      pluginId: params.pluginId,
+      trustTier: params.trustTier,
+      ...(params.publisherKeyId ? { publisherKeyId: params.publisherKeyId } : {}),
+      ...(params.publisherFingerprintSha256
+        ? { publisherFingerprintSha256: params.publisherFingerprintSha256 }
+        : {}),
+      ...(typeof child.pid === "number" ? { pid: child.pid } : {}),
+      startedAtMs: Date.now(),
+      abort: abortForRevocation,
+    });
+
+    const finish = (
+      exitCode: number | null,
+      sig: NodeJS.Signals | null,
+      spawnError?: string,
+    ): void => {
+      if (settled) return;
+      settled = true;
+      notifyExited();
+      unregisterProcess();
+      clearTimeout(handshakeTimer);
+      clearTimeout(killTimer);
+      params.signal?.removeEventListener("abort", onAbort);
+      params.wsManager.closeAll();
+      resolveSpawn({
+        exitCode: guestExitCode ?? exitCode,
+        signal: sig,
+        stdout: guestStdout,
+        stderr: guestStderr || stderrText,
+        timedOut,
+        outputExceeded,
+        hostCallBlocked,
+        protocolViolation,
+        revokedReason,
+        peakInFlightHostcalls: params.hostcallSemaphore.peakInFlight,
+        finalFrame,
+        aotCacheHit,
+        aotCacheKey,
+        ...(spawnError ? { spawnError } : {}),
+      });
+    };
+
+    const handshakeTimer = setTimeout(() => {
+      if (!authenticated) {
+        terminateFast("SIGKILL");
+        finish(null, null, "astra-wasm-host sidecar handshake timed out.");
+      }
+    }, SIDECAR_HANDSHAKE_TIMEOUT_MS);
+
+    const killTimer = setTimeout(() => {
+      timedOut = true;
+      writeControl({
+        kind: "abort",
+        id: `timeout-${params.runId}`,
+        runId: params.runId,
+        reason: `Plugin execution timed out after ${params.timeoutMs}ms.`,
+      });
+      setTimeout(() => {
+        if (!exited) terminateFast("SIGKILL");
+      }, 30);
+    }, params.timeoutMs + 750);
+
+    const onAbort = (): void => {
+      writeControl({
+        kind: "abort",
+        id: `sig-${params.runId}`,
+        runId: params.runId,
+        reason: "Run aborted by caller AbortSignal.",
+      });
+      setTimeout(() => {
+        if (!exited) terminateFast("SIGKILL");
+      }, 25);
+    };
+    if (params.signal) {
+      if (params.signal.aborted) {
+        onAbort();
+      } else {
+        params.signal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
+
+    const handleControlLine = (rawLine: string): void => {
+      const trimmed = rawLine.trim();
+      if (!trimmed) return;
+      let msg: Record<string, unknown>;
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return;
+        msg = parsed as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      const kind = msg["kind"];
+      if (!authenticated) {
+        if (kind === "hello_ok" && msg["ok"] === true && msg["nonce"] === nonce) {
+          authenticated = true;
+          clearTimeout(handshakeTimer);
+          writeControl({
+            kind: "exec",
+            runId: params.runId,
+            pluginId: params.pluginId,
+            ...(params.publisherKeyId ? { publisherKeyId: params.publisherKeyId } : {}),
+            wasmFilePath: params.wasmFilePath,
+            wasmtimeBin: params.wasmtimeBinaryPath,
+            wasiTarget: params.wasiTarget,
+            fuel: params.fuel,
+            memoryBytes: params.memoryBytes,
+            timeoutMs: params.timeoutMs,
+            maxStdoutBytes: params.maxStdoutBytes,
+            maxStderrBytes: params.maxStderrBytes,
+            useAotCache: Boolean(params.aotCacheDir),
+            ...(params.aotCacheDir ? { cacheDir: params.aotCacheDir } : {}),
+            preopens: [],
+            invokePayload: params.invokePayload,
+          });
+          return;
+        }
+        const err = typeof msg["error"] === "string" ? msg["error"] : "Sidecar authentication failed.";
+        terminateFast("SIGKILL");
+        finish(null, null, err);
+        return;
+      }
+
+      if (kind === "guest_hostcall") {
+        const frame = msg["frame"];
+        if (typeof frame === "object" && frame !== null && !Array.isArray(frame)) {
+          params.dispatchHostFrame(
+            frame as Record<string, unknown>,
+            (resp) => {
+              if (
+                resp &&
+                typeof resp === "object" &&
+                (resp as { blocked?: unknown }).blocked === true
+              ) {
+                hostCallBlocked = true;
+              }
+              writeControl({ kind: "host_reply", runId: params.runId, frame: resp });
+            },
+            (p) => {
+              inFlightHostCalls.add(p);
+              void p.finally(() => inFlightHostCalls.delete(p));
+            },
+          );
+        }
+        return;
+      }
+
+      if (kind === "abort_ok") {
+        writeControl({ kind: "shutdown" });
+        if (!childStdin.destroyed && !childStdin.writableEnded) {
+          childStdin.end();
+        }
+        return;
+      }
+
+      if (kind === "exec_result") {
+        execResolved = true;
+        if (msg["ok"] === false) {
+          const errMsg =
+            typeof msg["error"] === "string" ? msg["error"] : "astra-wasm-host rejected execution.";
+          if (msg["blocked"] === true) {
+            protocolViolation = errMsg;
+            hostCallBlocked = true;
+          } else {
+            guestStderr = errMsg;
+          }
+        } else {
+          guestExitCode = typeof msg["exitCode"] === "number" ? msg["exitCode"] : null;
+          guestStdout = typeof msg["stdout"] === "string" ? msg["stdout"] : "";
+          guestStderr = typeof msg["stderr"] === "string" ? msg["stderr"] : "";
+          if (msg["timedOut"] === true) timedOut = true;
+          if (msg["outputExceeded"] === true) outputExceeded = true;
+          if (typeof msg["protocolViolation"] === "string" && msg["protocolViolation"]) {
+            protocolViolation = msg["protocolViolation"];
+            hostCallBlocked = true;
+          }
+          if (msg["aotCacheHit"] === true) aotCacheHit = true;
+          if (typeof msg["aotCacheKey"] === "string") aotCacheKey = msg["aotCacheKey"];
+          const ff = msg["finalFrame"];
+          if (typeof ff === "object" && ff !== null && !Array.isArray(ff)) {
+            const ffObj = ff as Record<string, unknown>;
+            finalFrame = {
+              ok: ffObj["ok"] === true,
+              ...(ffObj["result"] !== undefined ? { result: ffObj["result"] } : {}),
+              ...(typeof ffObj["error"] === "string" ? { error: ffObj["error"] } : {}),
+            };
+          }
+        }
+        writeControl({ kind: "shutdown" });
+        if (!childStdin.destroyed && !childStdin.writableEnded) {
+          childStdin.end();
+        }
+      }
+    };
+
+    childStdout.on("data", (chunk: Buffer) => {
+      lineBuffer += chunk.toString("utf8");
+      let nl = lineBuffer.indexOf("\n");
+      while (nl !== -1) {
+        const line = lineBuffer.slice(0, nl);
+        lineBuffer = lineBuffer.slice(nl + 1);
+        handleControlLine(line);
+        nl = lineBuffer.indexOf("\n");
+      }
+    });
+
+    childStderr.on("data", (chunk: Buffer) => {
+      if (stderrBytes >= params.maxStderrBytes) return;
+      const remaining = params.maxStderrBytes - stderrBytes;
+      const slice = chunk.byteLength > remaining ? chunk.subarray(0, remaining) : chunk;
+      stderrBytes += slice.byteLength;
+      stderrText += slice.toString("utf8");
+    });
+
+    childStdin.on("error", () => undefined);
+    child.on("exit", () => notifyExited());
+    child.on("error", (err) => finish(null, null, err.message));
+    child.on("close", (code, sig) => {
+      notifyExited();
+      if (lineBuffer.trim()) {
+        handleControlLine(lineBuffer);
+        lineBuffer = "";
+      }
+      void Promise.allSettled([...inFlightHostCalls]).finally(() => {
+        if (!execResolved && !revokedReason && !timedOut && !protocolViolation && !authenticated) {
+          finish(code, sig, stderrText.trim() || "astra-wasm-host exited before hello handshake.");
+        } else {
+          finish(code, sig);
+        }
+      });
+    });
+
+    // Send authenticated hello frame as the very first message (token never on argv!).
+    writeControl({ kind: "hello", token, nonce });
+  });
 }
 
 function blockedOutcome(
@@ -2026,20 +2574,270 @@ export async function executeWasmPlugin(
       MAX_QUEUED_HOSTCALLS,
     );
 
-    const spawnOutcome = await new Promise<{
-      exitCode: number | null;
-      signal: NodeJS.Signals | null;
-      stdout: string;
-      stderr: string;
-      timedOut: boolean;
-      outputExceeded: boolean;
-      hostCallBlocked: boolean;
-      protocolViolation: string | null;
-      revokedReason: string | null;
-      peakInFlightHostcalls: number;
-      finalFrame: { ok?: boolean; result?: unknown; error?: string } | null;
-      spawnError?: string;
-    }>((resolveSpawn) => {
+    // Optional Phase 5 `P5-5` lean Rust `astra-wasm-host` sidecar discovery + verification.
+    // Explicit `astraWasmHostBin` / `ASTRA_NAVI_WASM_HOST_BIN` fails closed if missing/tampered;
+    // otherwise prefers the sidecar when available and falls back seamlessly to direct `wasmtime` CLI.
+    let validatedAotCacheDir: string | undefined;
+    if (options.aotCacheDir?.trim()) {
+      const checkedCache = await validateTransientAotCacheDir({
+        rawDir: options.aotCacheDir,
+        policyContext: options.policyContext,
+        encryptedStore: options.encryptedStore,
+      });
+      if (!checkedCache.ok) {
+        return blockedOutcome(checkedCache.reason, netEvents);
+      }
+      validatedAotCacheDir = checkedCache.dir;
+    }
+
+    const explicitSidecarConfigured = Boolean(
+      options.astraWasmHostBin?.trim() || process.env["ASTRA_NAVI_WASM_HOST_BIN"]?.trim(),
+    );
+    let activeSidecar: { binaryPath: string; version: string | null } | null = null;
+    if (options.preferSidecar !== false) {
+      const sidecarProbe = options.probeAstraWasmHost
+        ? await options.probeAstraWasmHost()
+        : await locateAstraWasmHost({
+            platform: options.platform,
+            ...(options.astraWasmHostBin ? { explicitPath: options.astraWasmHostBin } : {}),
+            ...(options.bundledAppDir ? { bundledAppDir: options.bundledAppDir } : {}),
+            ...(options.expectedAstraWasmHostSha256
+              ? { expectedSha256: options.expectedAstraWasmHostSha256 }
+              : {}),
+            ...(options.astraWasmHostChecksumManifest
+              ? { checksumManifest: options.astraWasmHostChecksumManifest }
+              : {}),
+            requireTarget: wasiTarget,
+          });
+
+      if (sidecarProbe.ok && sidecarProbe.binaryPath) {
+        const pinnedSidecarSha =
+          options.expectedAstraWasmHostSha256 ??
+          resolveChecksumManifestDigest(
+            options.astraWasmHostChecksumManifest,
+            sidecarProbe.version,
+            process.platform,
+            process.arch,
+          ) ??
+          getRecordedAstraWasmHostBinaryDigest(sidecarProbe.binaryPath);
+        const sidecarIntegrity = await verifyAstraWasmHostBinaryPreSpawn(sidecarProbe.binaryPath, {
+          ...(pinnedSidecarSha ? { expectedSha256: pinnedSidecarSha } : {}),
+          platform: process.platform,
+        });
+        if (!sidecarIntegrity.ok) {
+          if (explicitSidecarConfigured || pinnedSidecarSha !== null) {
+            return blockedOutcome(
+              sidecarIntegrity.reason ??
+                "astra-wasm-host sidecar failed pre-spawn SHA-256 verification.",
+              netEvents,
+            );
+          }
+        } else {
+          activeSidecar = {
+            binaryPath: sidecarProbe.binaryPath,
+            version: sidecarProbe.version,
+          };
+        }
+      } else if (explicitSidecarConfigured) {
+        return blockedOutcome(
+          sidecarProbe.reason ?? "Configured astra-wasm-host sidecar binary is unavailable.",
+          netEvents,
+        );
+      }
+    }
+
+    const dispatchGuestHostFrame = (
+      parsed: Record<string, unknown>,
+      writeHostResponse: (resp: unknown) => void,
+      trackPromise: (p: Promise<void>) => void,
+      isCancelled: () => boolean,
+    ): boolean => {
+      const dispatchWork = (
+        work: () => Promise<unknown>,
+        fallbackResultKind: string,
+        fallbackId: string,
+      ): void => {
+        const p = hostcallSemaphore
+          .run(async () => {
+            if (isCancelled() || options.signal?.aborted) {
+              return null;
+            }
+            return work();
+          })
+          .then((resp) => {
+            if (resp !== null) writeHostResponse(resp);
+          })
+          .catch((err) => {
+            writeHostResponse({
+              protocol: ASTRA_WASM_PROTOCOL_VERSION,
+              kind: fallbackResultKind,
+              id: fallbackId,
+              ok: false,
+              blocked: true,
+              error: withoutSecrets(err instanceof Error ? err.message : String(err)),
+            });
+          });
+        trackPromise(p);
+      };
+
+      const kind = parsed["kind"];
+      if (kind === "host_http") {
+        const reqFrame = parsed as unknown as HostHttpFrameRequest;
+        const id =
+          typeof reqFrame.id === "string" && reqFrame.id.length <= 64 ? reqFrame.id : "req";
+        if (isDevUnsigned) {
+          netEvents.push({
+            host: "denied",
+            port: 0,
+            allowed: false,
+            reason: "Dev-unsigned WASM quarantine hard-locks network (host_http/host_ws) and secrets.",
+          });
+          dispatchWork(
+            async () => ({
+              protocol: ASTRA_WASM_PROTOCOL_VERSION,
+              kind: "host_http_result",
+              id,
+              ok: false,
+              blocked: true,
+              error:
+                "Dev-unsigned WASM quarantine hard-locks network (host_http/host_ws) and secrets.",
+            }),
+            "host_http_result",
+            id,
+          );
+          return true;
+        }
+        dispatchWork(
+          () => executeMediatedWasmHttp(reqFrame, httpPolicy, httpState, options.signal),
+          "host_http_result",
+          id,
+        );
+        return true;
+      }
+      if (
+        kind === "host_vfs_read" ||
+        kind === "host_vfs_list" ||
+        kind === "host_vfs_stat" ||
+        kind === "host_vfs_write" ||
+        kind === "host_vfs_mkdir" ||
+        kind === "host_vfs_rename"
+      ) {
+        const reqFrame = parsed as unknown as HostVfsFrameRequest;
+        const id =
+          typeof reqFrame.id === "string" && reqFrame.id.length <= 64 ? reqFrame.id : "vfs";
+        if (
+          isDevUnsigned &&
+          (kind === "host_vfs_write" || kind === "host_vfs_mkdir" || kind === "host_vfs_rename")
+        ) {
+          dispatchWork(
+            async () => ({
+              protocol: ASTRA_WASM_PROTOCOL_VERSION,
+              kind: "host_vfs_result",
+              id,
+              ok: false,
+              blocked: true,
+              error:
+                "Dev-unsigned WASM quarantine hard-locks workspace writes; only read-only VFS is permitted.",
+            }),
+            "host_vfs_result",
+            id,
+          );
+          return true;
+        }
+        dispatchWork(() => vfs.dispatch(reqFrame), "host_vfs_result", id);
+        return true;
+      }
+      if (kind === "host_embed") {
+        const reqFrame = parsed as unknown as HostEmbedFrameRequest;
+        const id =
+          typeof reqFrame.id === "string" && reqFrame.id.length <= 64 ? reqFrame.id : "embed";
+        dispatchWork(
+          () => executeMediatedWasmEmbed(reqFrame, embedPolicy, embedState),
+          "host_embed_result",
+          id,
+        );
+        return true;
+      }
+      if (
+        kind === "host_kv_get" ||
+        kind === "host_kv_set" ||
+        kind === "host_kv_delete" ||
+        kind === "host_kv_list"
+      ) {
+        const reqFrame = parsed as unknown as HostKvFrameRequest;
+        const id =
+          typeof reqFrame.id === "string" && reqFrame.id.length <= 64 ? reqFrame.id : "kv";
+        dispatchWork(() => kvStore.dispatch(reqFrame), "host_kv_result", id);
+        return true;
+      }
+      if (
+        kind === "host_ws_open" ||
+        kind === "host_ws_send" ||
+        kind === "host_ws_recv" ||
+        kind === "host_ws_close" ||
+        kind === "host_ws_exchange"
+      ) {
+        const reqFrame = parsed as unknown as HostWsFrameRequest;
+        const id =
+          typeof reqFrame.id === "string" && reqFrame.id.length <= 64 ? reqFrame.id : "ws";
+        if (isDevUnsigned) {
+          netEvents.push({
+            host: "denied",
+            port: 0,
+            allowed: false,
+            reason: "Dev-unsigned WASM quarantine hard-locks network (host_http/host_ws) and secrets.",
+          });
+          dispatchWork(
+            async () => ({
+              protocol: ASTRA_WASM_PROTOCOL_VERSION,
+              kind: "host_ws_result",
+              id,
+              ok: false,
+              blocked: true,
+              error:
+                "Dev-unsigned WASM quarantine hard-locks network (host_http/host_ws) and secrets.",
+            }),
+            "host_ws_result",
+            id,
+          );
+          return true;
+        }
+        dispatchWork(() => wsManager.dispatch(reqFrame), "host_ws_result", id);
+        return true;
+      }
+      return false;
+    };
+
+    const spawnOutcome: WasmSpawnOutcome = activeSidecar
+      ? await executeViaAstraWasmHostSidecar({
+          sidecarBinaryPath: activeSidecar.binaryPath,
+          wasmtimeBinaryPath,
+          wasmFilePath,
+          activeScratchDir,
+          ...(validatedAotCacheDir ? { aotCacheDir: validatedAotCacheDir } : {}),
+          platform: options.platform,
+          runId,
+          pluginId: options.manifest.id,
+          trustTier,
+          ...(options.publisherKeyId ? { publisherKeyId: options.publisherKeyId } : {}),
+          ...(options.publisherFingerprintSha256
+            ? { publisherFingerprintSha256: options.publisherFingerprintSha256 }
+            : {}),
+          wasiTarget,
+          fuel,
+          memoryBytes: effectiveMemoryBytes,
+          timeoutMs,
+          maxStdoutBytes,
+          maxStderrBytes,
+          invokePayload,
+          processRegistry,
+          hostcallSemaphore,
+          wsManager,
+          ...(options.signal ? { signal: options.signal } : {}),
+          dispatchHostFrame: (frame, reply, track) =>
+            dispatchGuestHostFrame(frame, reply, track, () => false),
+        })
+      : await new Promise<WasmSpawnOutcome>((resolveSpawn) => {
       const child = spawn(wasmtimeBinaryPath, wasmtimeArgs, {
         cwd: activeScratchDir,
         env: buildCleanWasmHostEnv(options.platform),
@@ -2437,6 +3235,21 @@ export async function executeWasmPlugin(
       child.stdin.write(`${JSON.stringify(invokePayload)}\n`);
     });
 
+    const hostSidecar: WasmHostSidecarInfo = activeSidecar
+      ? {
+          used: true,
+          binaryPath: activeSidecar.binaryPath,
+          version: activeSidecar.version,
+          ...(spawnOutcome.aotCacheHit !== undefined
+            ? { aotCacheHit: spawnOutcome.aotCacheHit }
+            : {}),
+          ...(spawnOutcome.aotCacheKey !== undefined
+            ? { aotCacheKey: spawnOutcome.aotCacheKey }
+            : {}),
+          protocol: "AWHF/1+ndjson",
+        }
+      : { used: false, binaryPath: null, version: null };
+
     const stdout = withoutSecrets(spawnOutcome.stdout);
     const stderr = withoutSecrets(spawnOutcome.stderr);
 
@@ -2456,6 +3269,7 @@ export async function executeWasmPlugin(
         cancelled: true,
         isolated: true,
         sandboxBackend: "wasmtime",
+        hostSidecar,
         trustTier,
         wasiTarget,
         effectiveMemoryBytes,
@@ -2476,6 +3290,7 @@ export async function executeWasmPlugin(
         timedOut: false,
         isolated: true,
         sandboxBackend: "wasmtime",
+        hostSidecar,
         trustTier,
         wasiTarget,
         effectiveMemoryBytes,
@@ -2499,6 +3314,7 @@ export async function executeWasmPlugin(
         cancelled: true,
         isolated: true,
         sandboxBackend: "wasmtime",
+        hostSidecar,
         trustTier,
         wasiTarget,
         effectiveMemoryBytes,
@@ -2519,6 +3335,7 @@ export async function executeWasmPlugin(
         timedOut: false,
         isolated: true,
         sandboxBackend: "wasmtime",
+        hostSidecar,
         trustTier,
         wasiTarget,
         effectiveMemoryBytes,
@@ -2540,6 +3357,7 @@ export async function executeWasmPlugin(
         timedOut: true,
         isolated: true,
         sandboxBackend: "wasmtime",
+        hostSidecar,
         trustTier,
         wasiTarget,
         effectiveMemoryBytes,
@@ -2559,6 +3377,7 @@ export async function executeWasmPlugin(
         timedOut: false,
         isolated: true,
         sandboxBackend: "wasmtime",
+        hostSidecar,
         trustTier,
         wasiTarget,
         effectiveMemoryBytes,
@@ -2580,6 +3399,7 @@ export async function executeWasmPlugin(
           timedOut: false,
           isolated: true,
           sandboxBackend: "wasmtime",
+          hostSidecar,
           trustTier,
           wasiTarget,
           effectiveMemoryBytes,
@@ -2606,6 +3426,7 @@ export async function executeWasmPlugin(
         timedOut: false,
         isolated: true,
         sandboxBackend: "wasmtime",
+        hostSidecar,
         trustTier,
         wasiTarget,
         effectiveMemoryBytes,
@@ -2628,6 +3449,7 @@ export async function executeWasmPlugin(
       timedOut: false,
       isolated: true,
       sandboxBackend: "wasmtime",
+      hostSidecar,
       trustTier,
       wasiTarget,
       effectiveMemoryBytes,
@@ -2654,6 +3476,12 @@ export async function executeWasmPlugin(
 
 export interface WasmPluginHostOptions {
   wasmtimeBin?: string;
+  astraWasmHostBin?: string;
+  expectedAstraWasmHostSha256?: string;
+  astraWasmHostChecksumManifest?: Readonly<Record<string, string>>;
+  probeAstraWasmHost?: () => Promise<AstraWasmHostLocatorResult>;
+  preferSidecar?: boolean;
+  aotCacheDir?: string;
   bundledAppDir?: string;
   expectedWasmtimeSha256?: string;
   wasmtimeChecksumManifest?: Readonly<Record<string, string>>;
@@ -2720,6 +3548,24 @@ export class WasmPluginHost {
       ...options,
       ...(this.options.wasmtimeBin && !options.wasmtimeBin
         ? { wasmtimeBin: this.options.wasmtimeBin }
+        : {}),
+      ...(this.options.astraWasmHostBin && !options.astraWasmHostBin
+        ? { astraWasmHostBin: this.options.astraWasmHostBin }
+        : {}),
+      ...(this.options.expectedAstraWasmHostSha256 && !options.expectedAstraWasmHostSha256
+        ? { expectedAstraWasmHostSha256: this.options.expectedAstraWasmHostSha256 }
+        : {}),
+      ...(this.options.astraWasmHostChecksumManifest && !options.astraWasmHostChecksumManifest
+        ? { astraWasmHostChecksumManifest: this.options.astraWasmHostChecksumManifest }
+        : {}),
+      ...(this.options.probeAstraWasmHost && !options.probeAstraWasmHost
+        ? { probeAstraWasmHost: this.options.probeAstraWasmHost }
+        : {}),
+      ...(this.options.preferSidecar !== undefined && options.preferSidecar === undefined
+        ? { preferSidecar: this.options.preferSidecar }
+        : {}),
+      ...(this.options.aotCacheDir && !options.aotCacheDir
+        ? { aotCacheDir: this.options.aotCacheDir }
         : {}),
       ...(this.options.bundledAppDir && !options.bundledAppDir
         ? { bundledAppDir: this.options.bundledAppDir }
