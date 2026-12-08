@@ -14,10 +14,13 @@ public final class WatchActionReceiver extends BroadcastReceiver {
     static final String ACTION_APPROVE = "app.astranavi.watch.ACTION_APPROVE";
     static final String ACTION_DECIDE_RECOVERY = "app.astranavi.watch.ACTION_DECIDE_RECOVERY";
     static final String ACTION_PTT = "app.astranavi.watch.ACTION_PTT";
+    static final String ACTION_RELAY_FALLBACK = "app.astranavi.watch.ACTION_RELAY_FALLBACK";
     static final String EXTRA_APPROVAL_ID = "approval_id";
     static final String EXTRA_PROPOSAL_ID = "proposal_id";
     static final String EXTRA_ALLOW = "allow";
+    static final String EXTRA_PC_ONLY = "pc_only";
     static final String EXTRA_TEXT = "text";
+    static final String EXTRA_OP = "op";
 
     @Override
     public void onReceive(final Context context, final Intent intent) {
@@ -78,6 +81,26 @@ public final class WatchActionReceiver extends BroadcastReceiver {
                                                     + res.httpStatus
                                                     + " replyLen="
                                                     + (res.reply == null ? 0 : res.reply.length()));
+                                } else if (ACTION_RELAY_FALLBACK.equals(action)) {
+                                    String op = intent.getStringExtra(EXTRA_OP);
+                                    boolean allow = intent.getBooleanExtra(EXTRA_ALLOW, false);
+                                    boolean pcOnly = intent.getBooleanExtra(EXTRA_PC_ONLY, false);
+                                    if ("decide_recovery".equals(op)) {
+                                        WearPhoneRelayClient.relayRecoveryDecision(
+                                                context,
+                                                intent.getStringExtra(EXTRA_PROPOSAL_ID),
+                                                allow,
+                                                pcOnly);
+                                    } else if ("approve".equals(op) || "deny".equals(op)) {
+                                        WearPhoneRelayClient.relayApproval(
+                                                context,
+                                                intent.getStringExtra(EXTRA_APPROVAL_ID),
+                                                "approve".equals(op),
+                                                pcOnly);
+                                    } else if ("ptt".equals(op)) {
+                                        WearPhoneRelayClient.relayPttText(
+                                                context, intent.getStringExtra(EXTRA_TEXT));
+                                    }
                                 }
                             } finally {
                                 pending.finish();

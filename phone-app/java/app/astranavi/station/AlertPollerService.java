@@ -451,6 +451,7 @@ public final class AlertPollerService extends JobService {
             JSONObject stateJson = new JSONObject(body.toString());
             stateJson.put("online", true);
             CompanionStateStore.updateFromStationJson(this, stateJson);
+            LiveMissionNotificationHelper.syncFromCompanionState(this, stateJson);
             maybeNotifyHybridRecovery(prefs, stateJson);
         } catch (Exception err) {
             // Older Station builds without /api/companion/state keep existing cached state cleanly.

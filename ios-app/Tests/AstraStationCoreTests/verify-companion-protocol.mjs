@@ -230,9 +230,17 @@ async function runStaticChecks(outboxFixture, watchFixture) {
       "Sources/AstraStationCore/BiometricStepUpPolicy.swift",
       "Sources/AstraStationCore/PrivateMeshValidator.swift",
       "Sources/AstraStationCore/VoiceStreamClient.swift",
+      "Sources/AstraStationCore/OfflineEdgeRouter.swift",
+      "Sources/AstraStationCore/AstraLiveActivityPolicy.swift",
+      "Sources/AstraStationCore/WatchRelayProtocol.swift",
       "Sources/AstraStation/CameraBorrowBridge.swift",
       "Sources/AstraStation/OpusAudioEngine.swift",
       "Sources/AstraStation/QrMeshScannerView.swift",
+      "Sources/AstraStation/AppleFoundationModelEngine.swift",
+      "Sources/AstraStation/EdgeMlxModelManager.swift",
+      "Sources/AstraStation/AstraLiveActivityManager.swift",
+      "Sources/AstraStation/AstraAppIntents.swift",
+      "Sources/AstraStation/AstraStatusWidget.swift",
       "Sources/AstraStation/StationWebView.swift",
       "Sources/AstraStation/AstraStationApp.swift",
       "Sources/AstraStation/BiometricStepUpManager.swift",
@@ -297,6 +305,70 @@ async function runStaticChecks(outboxFixture, watchFixture) {
     assert.ok(watchViewSwift.includes(".handoffReady"));
   });
 
+  await check("Phase 5 C-4/C-5 offline edge router, honest Live Activities, ControlWidget, WatchConnectivity relay, and XcodeGen spec match contract", async () => {
+    const edgeRouterSwift = await readFile(join(IOS_APP_DIR, "Sources/AstraStationCore/OfflineEdgeRouter.swift"), "utf8");
+    const appleEngineSwift = await readFile(join(IOS_APP_DIR, "Sources/AstraStation/AppleFoundationModelEngine.swift"), "utf8");
+    const mlxMgrSwift = await readFile(join(IOS_APP_DIR, "Sources/AstraStation/EdgeMlxModelManager.swift"), "utf8");
+    const livePolicySwift = await readFile(join(IOS_APP_DIR, "Sources/AstraStationCore/AstraLiveActivityPolicy.swift"), "utf8");
+    const liveMgrSwift = await readFile(join(IOS_APP_DIR, "Sources/AstraStation/AstraLiveActivityManager.swift"), "utf8");
+    const widgetSwift = await readFile(join(IOS_APP_DIR, "Sources/AstraStation/AstraStatusWidget.swift"), "utf8");
+    const intentsSwift = await readFile(join(IOS_APP_DIR, "Sources/AstraStation/AstraAppIntents.swift"), "utf8");
+    const relayProtoSwift = await readFile(join(IOS_APP_DIR, "Sources/AstraStationCore/WatchRelayProtocol.swift"), "utf8");
+    const appSwift = await readFile(join(IOS_APP_DIR, "Sources/AstraStation/AstraStationApp.swift"), "utf8");
+    const watchViewSwift = await readFile(join(IOS_APP_DIR, "Sources/AstraWatchStation/WatchStationView.swift"), "utf8");
+    const watchCompSwift = await readFile(join(IOS_APP_DIR, "Sources/AstraWatchStation/WatchComplicationWidget.swift"), "utf8");
+    const projectYml = await readFile(join(IOS_APP_DIR, "project.yml"), "utf8");
+    const appEntitlements = await readFile(join(IOS_APP_DIR, "Entitlements/AstraStationApp.entitlements"), "utf8");
+
+    // C-4: 3-tier hardware router, Apache-2.0 catalog, 4,096-token rollover, Jetsam warning unload
+    assert.ok(edgeRouterSwift.includes("7_500_000_000"));
+    assert.ok(edgeRouterSwift.includes("4_096"));
+    assert.ok(edgeRouterSwift.includes(`"qwen3.5-0.8b"`));
+    assert.ok(edgeRouterSwift.includes(`"qwen3.5-2b"`));
+    assert.ok(edgeRouterSwift.includes(`"gemma-4-e2b"`));
+    assert.ok(edgeRouterSwift.includes(`"qwen2.5-omni-3b"`));
+    assert.ok(edgeRouterSwift.includes(`"gemma-3n"`));
+    assert.ok(edgeRouterSwift.includes("ContextWindowRollover"));
+    assert.ok(appleEngineSwift.startsWith("#if os(iOS)"));
+    assert.ok(appleEngineSwift.includes("#if canImport(FoundationModels)"));
+    assert.ok(appleEngineSwift.includes("@available(iOS 26.0, *)"));
+    assert.ok(appleEngineSwift.includes("exceededContextWindowSize"));
+    assert.ok(mlxMgrSwift.startsWith("#if os(iOS)"));
+    assert.ok(mlxMgrSwift.includes("didReceiveMemoryWarningNotification"));
+    assert.ok(mlxMgrSwift.includes("unloadModel"));
+    assert.ok(mlxMgrSwift.includes("cacheLimit = 0"));
+
+    // C-5: Honest Live Activities, interactive WidgetKit, iOS 18 ControlWidget, WatchConnectivity relay, watchOS 11 Double Tap & Smart Stack
+    assert.ok(livePolicySwift.includes("snapshotSuspended"));
+    assert.ok(liveMgrSwift.startsWith("#if os(iOS)"));
+    assert.ok(liveMgrSwift.includes("#if canImport(ActivityKit)"));
+    assert.ok(liveMgrSwift.includes("@available(iOS 16.2, *)"));
+    assert.ok(liveMgrSwift.includes(".supplementalActivityFamilies([.small])"));
+    assert.ok(widgetSwift.includes("Button(intent: StartVoicePttIntent())"));
+    assert.ok(widgetSwift.includes("AstraQuickVoiceControl: ControlWidget"));
+    assert.ok(widgetSwift.includes("@available(iOS 18.0, *)"));
+    assert.ok(intentsSwift.includes("StartVoicePttIntent"));
+    assert.ok(intentsSwift.includes("QuickMissionStatusIntent"));
+    assert.ok(intentsSwift.includes("ToggleHandsOffPauseIntent"));
+    assert.ok(relayProtoSwift.includes("maxPayloadBytes = 64 * 1024"));
+    assert.ok(relayProtoSwift.includes("pcOnlyRefused"));
+    assert.ok(appSwift.includes("didReceiveMessage message: [String: Any]"));
+    assert.ok(appSwift.includes("replyHandler:"));
+    assert.ok(watchViewSwift.includes("func sendRelayRequest("));
+    assert.ok(watchViewSwift.includes(".handGestureShortcut(.primaryAction)"));
+    assert.ok(watchViewSwift.includes("#available(watchOS 11.0, *)"));
+    assert.ok(watchCompSwift.includes(".supplementalActivityFamilies([.small])"));
+    assert.ok(!watchCompSwift.includes("@main"));
+    assert.ok(!watchViewSwift.includes("@main"));
+
+    // XcodeGen & Entitlements
+    assert.ok(projectYml.includes("AstraStationApp:"));
+    assert.ok(projectYml.includes("AstraStatusWidgetExtension:"));
+    assert.ok(projectYml.includes("AstraWatchApp:"));
+    assert.ok(appEntitlements.includes("group.app.astranavi.station"));
+    assert.ok(appEntitlements.includes("com.apple.developer.kernel.increased-memory-limit"));
+  });
+
   await check("Info.plist declares required Camera, Microphone, Bluetooth, Local Network, Face ID, Location, and astranavi URL scheme", async () => {
     const plist = await readFile(join(IOS_APP_DIR, "Info.plist"), "utf8");
     const requiredKeys = [
@@ -306,6 +378,7 @@ async function runStaticChecks(outboxFixture, watchFixture) {
       "NSLocalNetworkUsageDescription",
       "NSFaceIDUsageDescription",
       "NSLocationWhenInUseUsageDescription",
+      "NSSupportsLiveActivities",
       "CFBundleURLSchemes",
       "astrastation",
       "astranavi",

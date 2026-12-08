@@ -89,11 +89,101 @@ public final class AstraWatchTileService extends Service {
                             hasRecovery ? state.pendingRecovery.maxAttempts : 2)
                     .put("recoveryPcOnly", recoveryPcOnly)
                     .put("pendingHandoffId", handoff == null ? "" : handoff.id)
-                    .put("actions", actions);
+                    .put("actions", actions)
+                    .put(
+                            "protoLayout",
+                            buildProtoLayoutDescriptor(
+                                    glance, state, handoff, recoveryPcOnly, approvalPcOnly));
+            if (context != null) {
+                WatchStationClient.prefs(context)
+                        .edit()
+                        .putString(WatchStateStore.KEY_LAST_PROTOLAYOUT_JSON, obj.toString())
+                        .apply();
+            }
         } catch (Exception ignored) {
             // ignore JSON errors
         }
         return obj;
+    }
+
+    /**
+     * Emits a ProtoLayout v1.2+ compatible Material 3 tile schema (PrimaryLayout /
+     * EdgeContentLayout) with structured action slots for Recovery, Handoff, and PTT while
+     * strictly omitting remote Approve slots whenever pcOnly is true.
+     */
+    static JSONObject buildProtoLayoutDescriptor(
+            WatchStateStore.TileGlance glance,
+            WatchStationClient.CompanionState state,
+            WatchStationClient.HandoffCard handoff,
+            boolean recoveryPcOnly,
+            boolean approvalPcOnly) {
+        JSONObject layout = new JSONObject();
+        try {
+            int totalSteps = state == null ? 0 : Math.max(0, state.missionTotalSteps);
+            int doneSteps = state == null ? 0 : Math.max(0, state.missionDoneSteps);
+            boolean hasProgressArc = totalSteps > 0;
+            String layoutType = hasProgressArc ? "EdgeContentLayout" : "PrimaryLayout";
+            float fraction =
+                    hasProgressArc
+                            ? Math.max(0f, Math.min(1f, (float) doneSteps / (float) totalSteps))
+                            : 0f;
+
+            JSONArray actionSlots = new JSONArray();
+            if (state != null
+                    && state.online
+                    && state.pendingRecoveryCount > 0
+                    && state.pendingRecovery != null) {
+                if (!recoveryPcOnly) {
+                    actionSlots.put(
+                            new JSONObject()
+                                    .put("slot", "recovery")
+                                    .put("action", "approve_recovery")
+                                    .put("label", "Approve")
+                                    .put("enabled", true));
+                }
+                actionSlots.put(
+                        new JSONObject()
+                                .put("slot", "recovery")
+                                .put("action", "deny_recovery")
+                                .put("label", "Deny")
+                                .put("enabled", true));
+            }
+            if (handoff != null && handoff.id != null && !handoff.id.isEmpty()) {
+                actionSlots.put(
+                        new JSONObject()
+                                .put("slot", "handoff")
+                                .put("action", "continue_handoff")
+                                .put("label", "Continue")
+                                .put("enabled", true));
+            }
+            if (state != null && state.pendingApprovalsCount > 0 && !approvalPcOnly) {
+                actionSlots.put(
+                        new JSONObject()
+                                .put("slot", "approval")
+                                .put("action", "approve")
+                                .put("label", "Approve")
+                                .put("enabled", true));
+            }
+            actionSlots.put(
+                    new JSONObject()
+                            .put("slot", "ptt")
+                            .put("action", "ptt")
+                            .put("label", "Talk")
+                            .put("enabled", true));
+
+            layout.put("schemaVersion", "1.2")
+                    .put("materialVersion", "m3")
+                    .put("layoutType", layoutType)
+                    .put("titleSlot", glance.tileLabel)
+                    .put("subtitleSlot", glance.tileSubtitle)
+                    .put("primaryChip", glance.quickGlanceStatus)
+                    .put("edgeProgressFraction", fraction)
+                    .put("pcOnly", recoveryPcOnly || approvalPcOnly)
+                    .put("actionSlots", actionSlots);
+        } catch (Exception ignored) {
+            // ignore JSON errors
+        }
+        return layout;
     }
 
     private final IBinder binder = new TileBinder();

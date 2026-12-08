@@ -20,6 +20,9 @@ final class WatchStateStore {
     static final String KEY_CACHED_ONLINE = "cached_online";
     static final String KEY_CACHED_RECOVERY_PC_ONLY = "cached_recovery_pc_only";
     static final String KEY_CACHED_APPROVAL_PC_ONLY = "cached_approval_pc_only";
+    static final String KEY_LAST_PROTOLAYOUT_JSON = "last_protolayout_json";
+    static final String KEY_LAST_COMPLICATION_JSON = "last_complication_json";
+    static final String KEY_AMBIENT_STATE_JSON = "ambient_state_json";
 
     static final String ACTION_RECOVERY = "recovery";
     static final String ACTION_HANDOFF = "handoff";

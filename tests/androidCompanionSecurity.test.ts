@@ -1,6 +1,10 @@
+import { execFile } from "node:child_process";
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
+
+const execFileAsync = promisify(execFile);
 
 const PHONE_DIR = join(process.cwd(), "phone-app");
 const PHONE_JAVA = join(PHONE_DIR, "java", "app", "astranavi", "station");
@@ -517,5 +521,167 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     expect(main).toContain("TokenVault.putToken(");
     expect(main).toContain("R.string.mesh_vpn_hint");
     expect(main).toContain("R.string.mesh_scan_qr_button");
+  });
+
+  it("enforces Phase 5 C-4 Apache-2.0/MIT 3-tier edge catalog, SELinux W^X boundary, onTrimMemory unload, and 16 KB ELF native builder", async () => {
+    const catalog = await readFile(join(PHONE_JAVA, "EdgeModelCatalog.java"), "utf8");
+    expect(catalog).toContain("smollm2-135m");
+    expect(catalog).toContain("qwen3.5-0.8b");
+    expect(catalog).toContain("qwen3.5-2b");
+    expect(catalog).toContain("gemma-4-e2b");
+    expect(catalog).toContain("gemma-4-e4b");
+    expect(catalog).toContain("ActivityManager.MemoryInfo");
+    expect(catalog).toContain("getCurrentThermalStatus()");
+    expect(catalog).toContain("MIN_BATTERY_PERCENT = 20");
+    expect(catalog).toContain("isAllowedLicense(");
+    expect(catalog).toContain("isSafeReadOnlyWeightFile(");
+    expect(catalog).toContain("verifyWeightSha256(");
+    expect(catalog).toContain("MessageDigest.isEqual");
+    expect(catalog).not.toMatch(/Qwen2\.5-Omni-3B/i);
+    expect(catalog).not.toMatch(/Gemma\s*3n/i);
+
+    const bridge = await readFile(join(PHONE_JAVA, "EdgeRuntimeBridge.java"), "utf8");
+    expect(bridge).toContain("System.loadLibrary(NATIVE_LIB_NAME)");
+    expect(bridge).toContain('NATIVE_LIB_NAME = "astra_edge_jni"');
+    expect(bridge).toContain("nativeSupports16KbPages()");
+    expect(bridge).toContain("unloadForMemoryPressure(");
+    expect(bridge).toContain("TRIM_MEMORY_RUNNING_LOW");
+    expect(bridge).toContain("TRIM_MEMORY_RUNNING_CRITICAL");
+    expect(bridge).toContain("TRIM_MEMORY_UI_HIDDEN");
+    expect(bridge).toContain("OnDeviceLlmEngine.release()");
+    // Hard SELinux W^X rule: NEVER System.load() or dlopen() from app-writable paths!
+    expect(bridge).not.toContain("System.load(");
+    expect(bridge).not.toContain("dlopen(");
+
+    const stt = await readFile(join(PHONE_JAVA, "OfflineSttBridge.java"), "utf8");
+    expect(stt).toContain("MAX_AUDIO_IN_SECONDS");
+    expect(stt).toContain("handleOfflinePttWav(");
+    expect(stt).toContain("replyLen=");
+    expect(stt).toContain("transcriptLen=");
+    expect(stt).not.toMatch(/Log\.[a-z]\([^;]*\+\s*(?:replyText|cleanTranscript|transcript)(?!\.length\(\))/);
+
+    const main = await readFile(join(PHONE_JAVA, "MainActivity.java"), "utf8");
+    expect(main).toContain("public void onTrimMemory(int level)");
+    expect(main).toContain("EdgeRuntimeBridge.unloadForMemoryPressure(level)");
+    expect(main).toContain("OfflineSttBridge.handleOfflinePttWav(");
+    // MainActivity.java modularized down meaningfully from ~5,133 LOC
+    expect(main.split("\n").length).toBeLessThan(4300);
+
+    const cpp = await readFile(join(PHONE_DIR, "native", "astra_edge_jni.cpp"), "utf8");
+    expect(cpp).toContain("Java_app_astranavi_station_EdgeRuntimeBridge_nativeAbiInfo");
+    expect(cpp).toContain("Java_app_astranavi_station_EdgeRuntimeBridge_nativeSupports16KbPages");
+    expect(cpp).toContain("Java_app_astranavi_station_EdgeRuntimeBridge_nativeLoadModel");
+    expect(cpp).toContain("Java_app_astranavi_station_EdgeRuntimeBridge_nativeGenerate");
+    expect(cpp).toContain("Java_app_astranavi_station_EdgeRuntimeBridge_nativeTranscribePcm16");
+    expect(cpp).toContain("Java_app_astranavi_station_EdgeRuntimeBridge_nativeUnload");
+    expect(cpp).not.toContain("dlopen(");
+
+    const cmake = await readFile(join(PHONE_DIR, "native", "CMakeLists.txt"), "utf8");
+    expect(cmake).toContain("-Wl,-z,max-page-size=16384");
+    expect(cmake).toContain("ASTRA_LLAMA_CPP_DIR");
+    expect(cmake).toContain("ASTRA_LITERT_DIR");
+
+    const nativeSh = await readFile(join(process.cwd(), "scripts", "build-android-native.sh"), "utf8");
+    expect(nativeSh).toContain("-Wl,-z,max-page-size=16384");
+    expect(nativeSh).toContain('android:extractNativeLibs="false"');
+    expect(nativeSh).toContain('zipalign" -f -P 16 4');
+    expect(nativeSh).toContain('zipalign" -c -P 16 -v 4');
+    expect(nativeSh).toContain("readelf -lW");
+    expect(nativeSh).toContain("astra-navi-edge-arm64.apk");
+    await execFileAsync("bash", ["-n", join(process.cwd(), "scripts", "build-android-native.sh")]);
+    const { stdout } = await execFileAsync("bash", [
+      join(process.cwd(), "scripts", "build-android-native.sh"),
+      "--check-layout",
+    ]);
+    expect(stdout).toContain("Native Android 16 KB ELF layout check OK");
+  });
+
+  it("enforces Phase 5 C-5 Android 16 Live Updates, opt-in BubbleMetadata, Wear ProtoLayout/Complication/Ambient, and Phone Relay pcOnly refusal", async () => {
+    const manifest = await readFile(join(PHONE_DIR, "AndroidManifest.xml"), "utf8");
+    expect(manifest).toContain("android.permission.POST_PROMOTED_NOTIFICATIONS");
+    expect(manifest).toContain('android:name=".AstraBubbleActivity"');
+    expect(manifest).toContain('android:allowEmbedded="true"');
+    expect(manifest).toContain('android:resizeableActivity="true"');
+    expect(manifest).toMatch(/<service[^>]*android:name="\.PhoneWearRelayService"[^>]*android:exported="false"/s);
+    expect(manifest).not.toContain("FOREGROUND_SERVICE");
+    expect(manifest).not.toContain("foregroundServiceType");
+
+    const liveNotif = await readFile(join(PHONE_JAVA, "LiveMissionNotificationHelper.java"), "utf8");
+    expect(liveNotif).toContain("Build.VERSION.SDK_INT >= 36");
+    expect(liveNotif).toContain("android.app.Notification$ProgressStyle");
+    expect(liveNotif).toContain("android.app.Notification$ProgressStyle$Segment");
+    expect(liveNotif).toContain("android.app.Notification$ProgressStyle$Point");
+    expect(liveNotif).toContain("setRequestPromotedOngoing");
+    expect(liveNotif).toContain("canPostPromotedNotifications");
+    expect(liveNotif).toContain("hasPromotableCharacteristics");
+    expect(liveNotif).toContain("Notification.BubbleMetadata.Builder");
+    expect(liveNotif).toContain("Notification.MessagingStyle");
+    expect(liveNotif).toContain("ShortcutInfo.Builder");
+    expect(liveNotif).toContain(".setLongLived(true)");
+    expect(liveNotif).not.toContain("RemoteViews");
+    expect(liveNotif).not.toContain("setColorized(");
+    expect(liveNotif).not.toContain("setGroupSummary(");
+
+    const bubbleAct = await readFile(join(PHONE_JAVA, "AstraBubbleActivity.java"), "utf8");
+    expect(bubbleAct).toContain("FLAG_SECURE");
+
+    const phoneRelay = await readFile(join(PHONE_JAVA, "PhoneWearRelayService.java"), "utf8");
+    expect(phoneRelay).toContain("MAX_RELAY_PAYLOAD_BYTES = 65_536");
+    expect(phoneRelay).toContain('"pc-only-approval"');
+    expect(phoneRelay).toContain("TokenVault.getToken(");
+    expect(phoneRelay).toContain("PinnedTls.openPinned(");
+    expect(phoneRelay).toContain('"/api/mission/inbox/act"');
+    expect(phoneRelay).not.toContain("startForeground(");
+
+    const wearManifest = await readFile(join(WEAR_DIR, "AndroidManifest.xml"), "utf8");
+    expect(wearManifest).toContain('android:name=".WatchComplicationProvider"');
+    expect(wearManifest).toContain("SHORT_TEXT,RANGED_VALUE");
+    expect(wearManifest).not.toContain("FOREGROUND_SERVICE");
+
+    const wearRelay = await readFile(join(WEAR_JAVA, "WearPhoneRelayClient.java"), "utf8");
+    expect(wearRelay).toContain("openHandoffOnPhone(");
+    expect(wearRelay).toContain("relayRecoveryDecision(");
+    expect(wearRelay).toContain('"pc-only-approval"');
+    expect(wearRelay).toContain("resolveActivity(");
+    expect(wearRelay).toContain("MAX_RELAY_PAYLOAD_BYTES = 65_536");
+    // Never persist plaintext PTT prompt prose to watch_station.xml SharedPreferences
+    expect(wearRelay).toContain("sanitizeEnvelopeForPrefs(");
+    expect(wearRelay).toContain('if ("ptt".equals(op)) return null;');
+    expect(wearRelay).toContain('obj.remove("text");');
+
+    const watchMain = await readFile(join(WEAR_JAVA, "WatchMainActivity.java"), "utf8");
+    expect(watchMain).toContain("WearPhoneRelayClient.openHandoffOnPhone(");
+    expect(watchMain).toContain("WatchAmbientController");
+    expect(watchMain).toContain("WatchComplicationProvider.buildComplicationSnapshot(");
+    // Exported WatchMainActivity MUST NEVER auto-relay approvals/recoveries from incoming intents
+    expect(watchMain).not.toContain("ACTION_RELAY_RECOVERY");
+    const handleIntentStart = watchMain.indexOf("private void handleIntent(");
+    expect(handleIntentStart).toBeGreaterThan(-1);
+    const handleIntentEnd = watchMain.indexOf("public void setAmbientMode(", handleIntentStart);
+    expect(handleIntentEnd).toBeGreaterThan(handleIntentStart);
+    const handleIntentBody = watchMain.slice(handleIntentStart, handleIntentEnd);
+    expect(handleIntentBody).not.toContain("WearPhoneRelayClient.relayRecoveryDecision(");
+    expect(handleIntentBody).not.toContain("WearPhoneRelayClient.relayApproval(");
+    expect(handleIntentBody).not.toContain("WearPhoneRelayClient.relayPttText(");
+
+    const watchTile = await readFile(join(WEAR_JAVA, "AstraWatchTileService.java"), "utf8");
+    expect(watchTile).toContain('"protoLayout"');
+    expect(watchTile).toContain('"PrimaryLayout"');
+    expect(watchTile).toContain('"EdgeContentLayout"');
+    expect(watchTile).toContain('"actionSlots"');
+
+    const watchComp = await readFile(join(WEAR_JAVA, "WatchComplicationProvider.java"), "utf8");
+    expect(watchComp).toContain('TYPE_SHORT_TEXT = "SHORT_TEXT"');
+    expect(watchComp).toContain('TYPE_RANGED_VALUE = "RANGED_VALUE"');
+
+    const watchAmb = await readFile(join(WEAR_JAVA, "WatchAmbientController.java"), "utf8");
+    expect(watchAmb).toContain("Color.BLACK");
+    expect(watchAmb).toContain("SHIFT_X_CYCLE");
+    expect(watchAmb).toContain("buildOngoingActivityMetadata");
+
+    const protoReadme = await readFile(join(WEAR_DIR, "protolayout", "README.md"), "utf8");
+    const protoGradle = await readFile(join(WEAR_DIR, "protolayout", "build.gradle.kts"), "utf8");
+    expect(protoReadme).toContain("ProtoLayout");
+    expect(protoGradle).toContain("protolayout-material3");
   });
 });

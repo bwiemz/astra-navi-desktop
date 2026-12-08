@@ -43,6 +43,7 @@ public final class WatchMainActivity extends Activity {
     static final String EXTRA_PTT_TEXT = "app.astranavi.watch.PTT_TEXT";
     static final String EXTRA_TILE_ACTION = "app.astranavi.watch.TILE_ACTION";
     static final String EXTRA_AMBIENT_MODE = "app.astranavi.watch.AMBIENT_MODE";
+    static final String EXTRA_AMBIENT_TICK = "app.astranavi.watch.AMBIENT_TICK";
     static final String ACTION_SET_AMBIENT = "app.astranavi.watch.SET_AMBIENT";
     private static final int REQ_RECORD_AUDIO = 201;
     private static final int VOICE_RATE = 16000;
@@ -78,6 +79,7 @@ public final class WatchMainActivity extends Activity {
             WatchStationClient.CompanionState.offline();
     private volatile WatchStationClient.HandoffCard currentHandoff;
     private boolean ambientMode;
+    private final WatchAmbientController ambientController = new WatchAmbientController();
     private AudioRecord audioRecord;
     private Thread recordThread;
     private ByteArrayOutputStream pcmBuffer;
@@ -449,11 +451,22 @@ public final class WatchMainActivity extends Activity {
                 Log.w(TAG, "Rejected disallowed watch deep-link station address or pin");
             }
         }
-        // Explicit ambient/quick-glance display toggle via intent
+        // Explicit ambient/quick-glance display toggle & hardware burn-in shift tick via intent
         if (ACTION_SET_AMBIENT.equals(intent.getAction()) || intent.hasExtra(EXTRA_AMBIENT_MODE)) {
             boolean nextAmbient = intent.getBooleanExtra(EXTRA_AMBIENT_MODE, false);
+            boolean tick = intent.getBooleanExtra(EXTRA_AMBIENT_TICK, false);
             intent.removeExtra(EXTRA_AMBIENT_MODE);
-            setAmbientMode(nextAmbient);
+            intent.removeExtra(EXTRA_AMBIENT_TICK);
+            if (tick && nextAmbient) {
+                ambientMode = true;
+                WatchStateStore.setAmbientMode(this, true);
+                WatchStateStore.TileGlance glance =
+                        WatchStateStore.computeGlance(currentState, currentHandoff);
+                ambientController.onUpdateAmbient(this, rootScroll, glance);
+                applyAmbientVisuals(glance);
+            } else {
+                setAmbientMode(nextAmbient);
+            }
         }
         String tileAction = intent.getStringExtra(EXTRA_TILE_ACTION);
         if (tileAction != null && !tileAction.trim().isEmpty()) {
@@ -461,7 +474,8 @@ public final class WatchMainActivity extends Activity {
             setAmbientMode(false);
             Log.i(TAG, "Watch tile launch action=" + tileAction.trim());
         }
-        // Security: prefill only — never auto-send PTT commands from an exported Activity intent.
+        // Security: exported Activity MUST NEVER auto-relay approvals/recoveries or auto-send
+        // PTT commands from incoming intents — prefill text only.
         String pttText = intent.getStringExtra(EXTRA_PTT_TEXT);
         if (pttText != null && !pttText.trim().isEmpty()) {
             intent.removeExtra(EXTRA_PTT_TEXT);
@@ -519,8 +533,8 @@ public final class WatchMainActivity extends Activity {
         GradientDrawable pillBg = new GradientDrawable();
         pillBg.setCornerRadius(dp(16));
         if (ambientMode) {
-            rootScroll.setBackgroundColor(Color.BLACK);
-            titleView.setTextColor(0xFFE6EBF5);
+            rootScroll.setBackgroundColor(WatchAmbientController.AMBIENT_BG_COLOR);
+            titleView.setTextColor(WatchAmbientController.AMBIENT_FG_COLOR);
             statusView.setVisibility(View.GONE);
             interactiveContainer.setVisibility(View.GONE);
             pillBg.setColor(Color.BLACK);
@@ -558,6 +572,7 @@ public final class WatchMainActivity extends Activity {
             ambientToggleBtn.setBackground(ambBtnBg);
             ambientToggleBtn.setTextColor(getColor(R.color.watch_soft));
         }
+        ambientController.syncAmbientState(this, ambientMode, rootScroll, safeGlance);
     }
 
     private void refreshStateAsync() {
@@ -584,6 +599,8 @@ public final class WatchMainActivity extends Activity {
     private void renderState(
             WatchStationClient.CompanionState state, WatchStationClient.HandoffCard handoff) {
         WatchStateStore.TileGlance glance = WatchStateStore.saveGlance(this, state, handoff);
+        AstraWatchTileService.buildTilePayload(this, state, handoff);
+        WatchComplicationProvider.buildComplicationSnapshot(this, state, handoff);
         applyAmbientVisuals(glance);
         statusView.setText(WatchStationClient.describeState(state));
 
@@ -713,20 +730,12 @@ public final class WatchMainActivity extends Activity {
         WatchStationClient.HandoffCard card = currentHandoff;
         if (card == null || card.id == null || card.id.isEmpty()) return;
         WatchHaptics.vibrateTapConfirm(this);
-        try {
-            Intent phoneIntent =
-                    new Intent("app.astranavi.station.CLAIM_HANDOFF")
-                            .setClassName(
-                                    "app.astranavi.station",
-                                    "app.astranavi.station.MainActivity")
-                            .putExtra("app.astranavi.station.HANDOFF_TICKET_ID", card.id)
-                            .addFlags(
-                                    Intent.FLAG_ACTIVITY_NEW_TASK
-                                            | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-            startActivity(phoneIntent);
-            statusView.setText("Opened on Phone");
-        } catch (Exception err) {
-            replyView.setText("Open Astra Navi on your phone to continue.");
+        WearPhoneRelayClient.RelayAttempt attempt =
+                WearPhoneRelayClient.openHandoffOnPhone(this, card.id);
+        if (attempt.ok) {
+            statusView.setText(attempt.detail);
+        } else {
+            replyView.setText(attempt.detail);
         }
     }
 
@@ -746,8 +755,23 @@ public final class WatchMainActivity extends Activity {
         Thread t =
                 new Thread(
                         () -> {
-                            WatchStationClient.ApprovalResult res =
+                            WatchStationClient.ApprovalResult direct =
                                     WatchStationClient.respondRecovery(this, rec.proposalId, allow);
+                            if (!direct.ok && direct.httpStatus == 0) {
+                                WearPhoneRelayClient.RelayAttempt relay =
+                                        WearPhoneRelayClient.relayRecoveryDecision(
+                                                this, rec.proposalId, allow, rec.pcOnly);
+                                if (relay.ok) {
+                                    direct =
+                                            new WatchStationClient.ApprovalResult(
+                                                    true, 200, relay.detail, "");
+                                } else if ("pc-only-approval".equals(relay.errorCode)) {
+                                    direct =
+                                            new WatchStationClient.ApprovalResult(
+                                                    false, 403, relay.detail, relay.errorCode);
+                                }
+                            }
+                            final WatchStationClient.ApprovalResult res = direct;
                             Log.i(
                                     TAG,
                                     "Watch recovery id="
@@ -795,8 +819,23 @@ public final class WatchMainActivity extends Activity {
         Thread t =
                 new Thread(
                         () -> {
-                            WatchStationClient.ApprovalResult res =
+                            WatchStationClient.ApprovalResult direct =
                                     WatchStationClient.respondApproval(this, approvalId, allow);
+                            if (!direct.ok && direct.httpStatus == 0) {
+                                WearPhoneRelayClient.RelayAttempt relay =
+                                        WearPhoneRelayClient.relayApproval(
+                                                this, approvalId, allow, snap.approvalPcOnly);
+                                if (relay.ok) {
+                                    direct =
+                                            new WatchStationClient.ApprovalResult(
+                                                    true, 200, relay.detail, "");
+                                } else if ("pc-only-approval".equals(relay.errorCode)) {
+                                    direct =
+                                            new WatchStationClient.ApprovalResult(
+                                                    false, 403, relay.detail, relay.errorCode);
+                                }
+                            }
+                            final WatchStationClient.ApprovalResult res = direct;
                             Log.i(
                                     TAG,
                                     "Watch approval id="
@@ -836,8 +875,18 @@ public final class WatchMainActivity extends Activity {
         Thread t =
                 new Thread(
                         () -> {
-                            WatchStationClient.PttResult res =
+                            WatchStationClient.PttResult direct =
                                     WatchStationClient.sendPushToTalkText(this, prompt);
+                            if (!direct.ok && direct.httpStatus == 0) {
+                                WearPhoneRelayClient.RelayAttempt relay =
+                                        WearPhoneRelayClient.relayPttText(this, prompt);
+                                if (relay.ok) {
+                                    direct =
+                                            new WatchStationClient.PttResult(
+                                                    true, 200, prompt, relay.detail, "happy", null);
+                                }
+                            }
+                            final WatchStationClient.PttResult res = direct;
                             Log.i(
                                     TAG,
                                     "Watch PTT text ok="

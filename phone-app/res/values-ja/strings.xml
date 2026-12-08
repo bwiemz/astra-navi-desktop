@@ -128,4 +128,14 @@
     <string name="ptt_barge_in_button">割り込み停止（バージイン）</string>
     <string name="ptt_state_streaming">20ms Opus ストリーミング中…</string>
     <string name="ptt_state_interrupted">割り込み停止しました</string>
+    <string name="edge_section_title">エッジ AI 階層とライブアップデート</string>
+    <string name="edge_flagship_toggle_label">12 GB フラッグシップ向けエッジモデルを有効化 (Gemma 4 E4B)</string>
+    <string name="live_bubble_toggle_label">Pocket Astra ミッションバブルを表示（オプトイン）</string>
+    <string name="live_mission_channel_name">ライブミッション進捗</string>
+    <string name="live_mission_channel_desc">進行中ミッションの進捗通知および Android 16 ライブアップデート。</string>
+    <string name="live_mission_fallback_title">Astra ミッション</string>
+    <string name="live_mission_progress_body">ステップ %1$d / %2$d · %3$s</string>
+    <string name="live_bubble_channel_name">Pocket Astra バブル</string>
+    <string name="live_bubble_channel_desc">進行中の Astra ミッション向けオプトインフローティングバブル。</string>
+    <string name="live_bubble_shortcut_label">Astra ライブミッション</string>
 </resources>
