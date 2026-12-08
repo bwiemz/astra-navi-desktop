@@ -2455,8 +2455,10 @@ export class Brain {
           : null;
       if (rapportAside) {
         turnDataKinds.add("local-only");
-        // Latch engine's unified `sessionReadLocalOnly` lock so affective continuity never
-        // leaves this machine on cloud escalation or history transfer.
+        // Latch both Brain and engine unified `sessionReadLocalOnly` lock so affective
+        // continuity never leaves this machine on cloud escalation or history transfer.
+        this.sessionReadLocalOnly = true;
+        this.sessionLocalOnlySources.add("companion-state");
         deps.engine.markSessionLocalOnly?.();
       }
       // V-5a: Inject pure-CPU `[tone]` user aside hint on local spoken turns only (KV-safe, local-only).
@@ -4074,7 +4076,11 @@ export class Brain {
       // memory, a notification), it still stays on this machine until a new one starts. The
       // lock is saved with it, as the exchange that read the data may have fallen out of what
       // is kept or been folded into a summary; an older save shows it only by that exchange.
-      if (localOnly || saved.some(readLocalOnlyData)) this.deps.engine.markSessionLocalOnly?.();
+      if (localOnly || saved.some(readLocalOnlyData)) {
+        this.sessionReadLocalOnly = true;
+        this.sessionLocalOnlySources.add("saved-session");
+        this.deps.engine.markSessionLocalOnly?.();
+      }
     })();
     return this.savedConversationLoad;
   }
@@ -4131,7 +4137,7 @@ export class Brain {
       keptExchangeCount === 0
         ? []
         : alignedTaints.slice(Math.max(0, alignedTaints.length - keptExchangeCount));
-    const locked = this.deps.engine.isSessionLocalOnly?.() === true;
+    const locked = this.sessionReadLocalOnly || this.deps.engine.isSessionLocalOnly?.() === true;
     const envelope: PersistedConversationEnvelope = {
       version: 2,
       localOnly: locked,
