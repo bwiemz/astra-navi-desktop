@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
 import { describeSource } from "../core/agenda.ts";
@@ -11,37 +11,11 @@ import {
 } from "../core/bootstrap.ts";
 import { gameOnCard as cardGameOnCard } from "../core/cardWatch.ts";
 import { daysAboard } from "../core/clock.ts";
-import {
-  characterFromImportedCard,
-  defaultCharacterConfig,
-} from "../core/characterLayer.ts";
 import { characterFreeTextDefaults, type ConfigStore } from "../core/config.ts";
-import { writeFileDurably } from "../core/durableFile.ts";
-import { isInside } from "../core/riskRules.ts";
-import { TacticalOfficerController } from "../core/tacticalOfficer.ts";
-import { generateValveGsiConfig } from "../core/tacticalOfficer/valveGsi.ts";
 import { registerTailscaleMeshIpc } from "./tailscaleMeshIpc.ts";
-import {
-  buildAstraOdrManifest,
-  writeOdrManifestDurably,
-  type WindowsAgentPlatformController,
-} from "../core/windowsAgentPlatform/index.ts";
-import {
-  createOffTacticalOfficerStatus,
-  MIN_TACTICAL_GSI_TOKEN_LENGTH,
-  toTacticalOfficerSettingsView,
-  type TacticalGsiConfigResult,
-  type TacticalOfficerStatus,
-} from "../shared/tacticalOfficer.ts";
-import {
-  createOffWindowsAgentPlatformStatus,
-  DEFAULT_ODR_OUTBOUND_SERVER_ID,
-  MAX_APPROVED_ODR_CONNECTORS,
-  toWindowsAgentPlatformSettingsView,
-  type OdrManifestPreviewResult,
-  type OdrRegistrationActionResult,
-  type WindowsAgentPlatformStatus,
-} from "../shared/windowsAgentPlatform.ts";
+import { type WindowsAgentPlatformController } from "../core/windowsAgentPlatform/index.ts";
+import { createOffTacticalOfficerStatus, MIN_TACTICAL_GSI_TOKEN_LENGTH, toTacticalOfficerSettingsView, type TacticalOfficerStatus } from "../shared/tacticalOfficer.ts";
+import { createOffWindowsAgentPlatformStatus, DEFAULT_ODR_OUTBOUND_SERVER_ID, MAX_APPROVED_ODR_CONNECTORS, toWindowsAgentPlatformSettingsView, type WindowsAgentPlatformStatus } from "../shared/windowsAgentPlatform.ts";
 import {
   detectExistingCiphertextSync,
   KeyUnavailableError,
@@ -51,106 +25,39 @@ import {
 import type { LocalEngine } from "../core/engine.ts";
 import type { EpisodicGraph } from "../core/episodic.ts";
 import type { DailyRitualsManager } from "../core/dailyRituals.ts";
-import type {
-  CloudProfileCardFields,
-  CloudProfileCardPreview,
-  CloudProfileCardState,
-  CloudProfileCardStore,
-} from "../core/cloudProfileCard.ts";
+import type { CloudProfileCardStore } from "../core/cloudProfileCard.ts";
 import type { CommunityPublisherKeyring } from "../core/communityPublisherKeys.ts";
-import {
-  COMMUNITY_PUBLISHER_IPC_CHANNELS,
-  COMMUNITY_PUBLISHER_RPC_METHODS,
-  type CommunityKeyringSummaryView,
-  type CommunityPublisherKeyView,
-  type DevUnsignedWasmPinView,
-} from "../shared/wasmCommunityIpc.ts";
-import { runDoctor, type DoctorReport } from "../core/doctorFix.ts";
 import type { OpenLoopTracker } from "../core/openLoops.ts";
-import { installCommunityAnpack } from "../core/workshopPack.ts";
-import {
-  NATIVE_VOICE_IPC_CHANNELS,
-  type CallHushingState,
-  type ExpressiveGpuTtsStatus,
-  type MicDevicePreference,
-  type MicHotplugState,
-} from "../shared/nativeVoiceIpc.ts";
+import { type CallHushingState, type ExpressiveGpuTtsStatus, type MicDevicePreference, type MicHotplugState } from "../shared/nativeVoiceIpc.ts";
 import { benchmarkFirstLaunchHardware } from "../core/hardwareTuner.ts";
-import {
-  describeHelperModel,
-  HELPER_MODEL_KEYS,
-  isHelperModelKey,
-  type HelperModelKey,
-  type HelperModelStatus,
-} from "../core/helperModels.ts";
+import { describeHelperModel, HELPER_MODEL_KEYS, type HelperModelKey, type HelperModelStatus } from "../core/helperModels.ts";
 import type { Initiative } from "../core/initiative.ts";
-import {
-  hasRecoveryEnvelope,
-  quarantineLockedDataDir,
-  recoverEncryptedStoreAccess,
-} from "../core/keyRecovery.ts";
+import { hasRecoveryEnvelope } from "../core/keyRecovery.ts";
 import { ProfileQuiesceError } from "../core/dataDirFreeze.ts";
 import { LANGUAGE_CODES, LANGUAGES, type LanguageCode } from "../core/languages.ts";
 import type { ListenersRuntimeStatus } from "../core/localApiServer.ts";
-import {
-  generateListenerToken,
-  listenerTokenWeakness,
-  MCP_STDIO_IN_DAEMON_ERROR,
-  validateListenerBindHost,
-} from "../core/listenerSecurity.ts";
-import { withoutSecrets, type LocalSecretBackendProbe } from "../core/secrets.ts";
+import { listenerTokenWeakness, MCP_STDIO_IN_DAEMON_ERROR, validateListenerBindHost } from "../core/listenerSecurity.ts";
+import { type LocalSecretBackendProbe } from "../core/secrets.ts";
 import type {
   ConfirmIncomingResult,
   PairedDeviceInfo,
   PairingCodeInfo,
   PendingOutgoingPairing,
 } from "../core/sync/syncPairing.ts";
-import { buildMemoryManagerSnapshot, type MemoryManagerSnapshot } from "../core/learned.ts";
-import { BRAIN_MODELS, findCatalogEntry, MOE_WORKSTATION_MODELS } from "../core/models.ts";
-import {
-  MEMORY_KINDS,
-  parseReviewDecision,
-  type MemoryKind,
-  type MemoryStore,
-} from "../core/memory.ts";
+import { BRAIN_MODELS, MOE_WORKSTATION_MODELS } from "../core/models.ts";
+import { type MemoryStore } from "../core/memory.ts";
 import type { DreamingReport } from "../core/memoryDreamer.ts";
-import { ImportedSkillRecord } from "../core/importedSkillRecord.ts";
-import {
-  holdImportedPersona,
-  runAgentMigration,
-  type MigrationImportReport,
-  type MigrationSourceKind,
-} from "../core/migrationImport.ts";
-import { SkillMdLoader, type SkillIndexEntry } from "../core/skillMdLoader.ts";
-import {
-  CONNECTOR_KINDS,
-  CONNECTOR_SCOPE_PROMPTS,
-  connectorConfigKey,
-  requireSingleConnectorKind,
-  type MemoryConnectorManager,
-} from "../core/memoryConnectors/index.ts";
+import { type MigrationImportReport, type MigrationSourceKind } from "../core/migrationImport.ts";
+import { type SkillIndexEntry } from "../core/skillMdLoader.ts";
+import { CONNECTOR_KINDS, CONNECTOR_SCOPE_PROMPTS, connectorConfigKey, type MemoryConnectorManager } from "../core/memoryConnectors/index.ts";
 import type { McpHub } from "../core/mcpClient.ts";
 import type { MissionBoard } from "../core/missionPlan.ts";
 import type { NoticeWatch } from "../core/notices.ts";
 import type { OfflineState } from "../core/offlineCoordinator.ts";
 import { writeExportFile } from "../core/exportFiles.ts";
-import {
-  dataDir,
-  memoryFile,
-  modelsDir,
-  ordersFile,
-  resolveBundledRoot,
-  stationDir,
-  supportBundlesDir,
-  workspaceDir,
-} from "../core/paths.ts";
-import {
-  classifyInferenceEndpoint,
-  describeInferenceLocality,
-  probeOpenAiModels,
-  type OpenAiProbeResult,
-} from "../core/openaiBackend.ts";
-import { importPersonaCardFile, sanitizePersonaText } from "../core/personaCard.ts";
+import { dataDir, modelsDir, ordersFile, resolveBundledRoot, stationDir, supportBundlesDir } from "../core/paths.ts";
+import { classifyInferenceEndpoint, describeInferenceLocality } from "../core/openaiBackend.ts";
+import { sanitizePersonaText } from "../core/personaCard.ts";
 import {
   validateLoopbackVisionUrl,
   type LlamaVisionSidecar,
@@ -161,14 +68,13 @@ import {
   inspectProfileBackup,
   ProfileRestoreRollbackError,
 } from "../core/profileBackup.ts";
-import { buildPairingUri, encodeQrMatrix, type QrMatrix } from "../core/qrCode.ts";
 import type { Reach } from "../core/reach.ts";
 import type { Recall } from "../core/recall.ts";
 import { auditSecurityRules } from "../core/ruleAudit.ts";
 import type { SearchBudget } from "../core/searchBudget.ts";
 import type { SelfCheckResult } from "../core/selfCheck.ts";
 import { excerpt, type StandingOrder } from "../core/standingOrders.ts";
-import { StationAccount, whyNotThese } from "../core/stationAccount.ts";
+import { StationAccount } from "../core/stationAccount.ts";
 import type { CustomBrainModelManager } from "../core/customBrainModel.ts";
 import type { ResourceGovernor } from "../core/resourceGovernor.ts";
 import {
@@ -177,32 +83,7 @@ import {
   formatSupportBundleJson,
   type ConfigRedactionSource,
 } from "../core/supportBundle.ts";
-import {
-  classifyEndpointLocality,
-  CUSTOM_BRAIN_IPC_CHANNELS,
-  CUSTOM_BRAIN_RPC_METHODS,
-  isSafeEnvVarName,
-  isVramBudgetProfileSetting,
-  type CustomBrainBindEndpointRequest,
-  type CustomBrainBindEndpointResponse,
-  type CustomBrainBindLocalRequest,
-  type CustomBrainBindLocalResponse,
-  type CustomBrainDownloadProgressView,
-  type CustomBrainImportHfRequest,
-  type CustomBrainImportHfResponse,
-  type CustomBrainInspectHfRequest,
-  type CustomBrainInspectHfResponse,
-  type CustomBrainIpcEnvelope,
-  type CustomBrainListResponse,
-  type CustomBrainRemoveRequest,
-  type CustomBrainRemoveResponse,
-  type CustomBrainRpcMap,
-  type CustomBrainRpcMethod,
-  type CustomBrainSetActiveRequest,
-  type CustomBrainSetActiveResponse,
-  type HardwareRecommendProfileRequest,
-  type HardwareRecommendProfileResponse,
-} from "../shared/customBrainIpc.ts";
+import { CUSTOM_BRAIN_IPC_CHANNELS, CUSTOM_BRAIN_RPC_METHODS, type CustomBrainDownloadProgressView, type CustomBrainRpcMap, type CustomBrainRpcMethod, type HardwareRecommendProfileResponse } from "../shared/customBrainIpc.ts";
 import { forShow, type ShownTrace, type TraceKeeper } from "../core/trace.ts";
 import { hardwareProfileFile } from "../core/transientDirs.ts";
 import { checkGithubReleaseUpdate, type UpdateCheckResult } from "../core/updateCheck.ts";
@@ -215,30 +96,7 @@ import {
   resolveEdition,
   shouldCheckGithubUpdates,
 } from "../shared/edition.ts";
-import type {
-  BootstrapStatusView,
-  CommunityAnpackInstallView,
-  ConnectorIngestResult,
-  ConnectorScopePrompt,
-  ConnectorStatusView,
-  DailyRitualsSettingsPatch,
-  DailyRitualsStatusView,
-  DiskSpaceCheckView,
-  DreamingStatusView,
-  EncryptionRecoveryStatusView,
-  HardwareRecommendationView,
-  ListenerTargetId,
-  ModelDownloadStatusView,
-  OfflineSettingsView,
-  PolicyAuditSummaryView,
-  ProfileBackupActionResult,
-  ProfileRestoreActionResult,
-  SettingsPatch,
-  SettingsView,
-  SupportBundleResultView,
-  SyncRunResultView,
-  SyncSettingsSummaryView,
-} from "../shared/settings.ts";
+import type { BootstrapStatusView, ConnectorStatusView, DreamingStatusView, EncryptionRecoveryStatusView, HardwareRecommendationView, ModelDownloadStatusView, PolicyAuditSummaryView, ProfileBackupActionResult, ProfileRestoreActionResult, SettingsPatch, SettingsView, SupportBundleResultView, SyncRunResultView, SyncSettingsSummaryView } from "../shared/settings.ts";
 import type {
   LiveSubtitlesStatus,
   PerchStatus,
@@ -252,23 +110,17 @@ import { DEFAULT_PERCH_OFF_DETAIL } from "../shared/windowPerching.ts";
 import { setStartAtLogin } from "./loginStart.ts";
 import { buildMcpServerViews } from "./mcpIpc.ts";
 import {
-  AcknowledgeRecoveryKeySchema,
-  EnableConnectorIpcSchema,
-  ListenerTargetSchema,
-  MigrationIpcSchema,
   ProfileBackupPassphraseSchema,
-  QuarantineLockedDataSchema,
-  RecoverEncryptionSchema,
-  RecoveryPassphraseSchema,
   SettingsPatchSchema,
-  StationAccountSchema,
-  SyncPairIncomingConfirmSchema,
-  SyncPairIncomingRejectSchema,
-  SyncPairJoinCancelSchema,
-  SyncPairJoinConfirmSchema,
-  SyncPairJoinStartSchema,
-  SyncUnpairPeerSchema,
 } from "./settingsSchema.ts";
+import { registerCloudCascadeIpc, resolveProbeApiKey } from "./settingsHandlers/cloudCascadeIpc.ts";
+import { registerCompanionSoulIpc } from "./settingsHandlers/companionSoulIpc.ts";
+import { registerConnectorsSyncIpc } from "./settingsHandlers/connectorsSyncIpc.ts";
+import { registerMissionRecoveryIpc } from "./settingsHandlers/missionRecoveryIpc.ts";
+import { registerSecurityGrantsIpc } from "./settingsHandlers/securityGrantsIpc.ts";
+import { registerVoiceHardwareIpc } from "./settingsHandlers/voiceHardwareIpc.ts";
+
+export { resolveProbeApiKey };
 
 /**
  * The settings window, its view of how things stand, applying patches from it, and all
@@ -457,29 +309,6 @@ export interface SettingsIpcDeps {
   workspaceDir?(): string;
   sendToWindow(channel: string, payload?: unknown): void;
   rebuildTrayMenu(): void;
-}
-
-/**
- * Resolves the API key to send for `settings:test-inference`: uses the typed key if given,
- * and ONLY reuses the saved key when the probed URL shares the exact same `origin`
- * (`scheme + host + port`) as the saved inference server URL.
- */
-export function resolveProbeApiKey(
-  targetBaseUrl: string,
-  typedKey: string,
-  savedBaseUrl: string,
-  savedApiKey: string,
-): string {
-  const cleanTyped = typedKey.trim();
-  if (cleanTyped) return cleanTyped;
-  if (!savedApiKey.trim()) return "";
-  try {
-    const targetOrigin = new URL(targetBaseUrl.trim()).origin;
-    const savedOrigin = new URL(savedBaseUrl.trim()).origin;
-    return targetOrigin === savedOrigin ? savedApiKey : "";
-  } catch {
-    return "";
-  }
 }
 
 /**
@@ -1903,6 +1732,10 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     );
   }
 
+  function assertSettingsWindow(event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent): void {
+    if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+  }
+
   function sendDownloadProgress(status: ModelDownloadStatusView): void {
     if (settingsWindow && !settingsWindow.isDestroyed()) {
       settingsWindow.webContents.send("settings:download-progress", status);
@@ -2034,7 +1867,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
 
   function registerSettingsIpc(): void {
     ipcMain.handle("settings:load", async (event): Promise<SettingsView> => {
-      if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+      assertSettingsWindow(event);
       lastBootstrapStatus = await checkBootstrapStatus().catch(() => lastBootstrapStatus);
       // Auto-hydrate live VRAM profile in embedded or attached mode so the Brain/Mind card
       // displays detected VRAM on initial Control Center load without waiting for Refresh.
@@ -2057,7 +1890,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       return settingsView();
     });
     ipcMain.handle("settings:save", async (event, patch: unknown): Promise<SettingsView> => {
-      if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+      assertSettingsWindow(event);
       const parsed = SettingsPatchSchema.safeParse(patch);
       if (!parsed.success) {
         const issue = parsed.error.issues[0];
@@ -2068,104 +1901,13 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       return settingsView();
     });
     ipcMain.handle("settings:forget-conversations", async (event): Promise<SettingsView> => {
-      if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+      assertSettingsWindow(event);
       await deps.forgetConversations();
       return settingsView();
     });
     ipcMain.handle("settings:traces", (event): ShownTrace[] => {
-      if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+      assertSettingsWindow(event);
       return forShow(deps.traces.list());
-    });
-    ipcMain.handle(
-      "settings:pair-device",
-      (
-        event,
-      ): { code: string; expiresAt: number; pairingUri: string; qrMatrix: QrMatrix } => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const station = deps.reach()?.station;
-        if (!station?.running) throw new Error("Switch the station on first.");
-        const pairing = station.beginPairing();
-        const address =
-          station.addresses()[0] ?? `https://127.0.0.1:${config.value.devices.stationPort}`;
-        const fingerprint = station.fingerprint() ?? "";
-        const pairingUri = buildPairingUri({
-          address,
-          fingerprint,
-          code: pairing.code,
-        });
-        return {
-          ...pairing,
-          pairingUri,
-          qrMatrix: encodeQrMatrix(pairingUri),
-        };
-      },
-    );
-    ipcMain.handle(
-      "settings:pin-mission",
-      async (event, id: unknown): Promise<SettingsView> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const board = deps.board?.();
-        if (!board) return settingsView();
-        if (id === null) {
-          await board.unpinFromDevices();
-        } else if (typeof id === "string" && /^m-[a-f0-9]{6}$/.test(id.trim())) {
-          await board.pinToDevices(id.trim());
-        } else {
-          throw new Error("Give a valid mission id to pin.");
-        }
-        return settingsView();
-      },
-    );
-    ipcMain.handle("settings:forget-device", async (event, id: unknown): Promise<SettingsView> => {
-      if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-      if (typeof id === "string") await deps.reach()?.station?.forget(id.slice(0, 80));
-      return settingsView();
-    });
-    ipcMain.handle(
-      "settings:set-station-account",
-      async (
-        event,
-        given: unknown,
-      ): Promise<{ ok: true; view: SettingsView } | { ok: false; why: string }> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const parsed = StationAccountSchema.safeParse(given);
-        if (!parsed.success) return { ok: false, why: "That name or password is too long." };
-        const username = parsed.data.username.trim();
-        const { password } = parsed.data;
-        const problem = whyNotThese(username, password);
-        if (problem) return { ok: false, why: problem };
-        try {
-          // Through the open station when there is one, so that everyone is signed out
-          // there and then; otherwise straight into its folder, which it reads on opening.
-          const station = deps.reach()?.station;
-          if (station) await station.setAccount(username, password);
-          else {
-            await rereadStationAccount();
-            if (!stationAccountAtRest) {
-              return {
-                ok: false,
-                why: "Her data is locked, so the name and password cannot be saved yet.",
-              };
-            }
-            await stationAccountAtRest.set(username, password);
-          }
-          await rereadStationAccount();
-        } catch (error) {
-          // Never the password: only what the account itself said was wrong, or that it failed.
-          const why = error instanceof Error ? error.message : "";
-          return {
-            ok: false,
-            why: why && !why.includes(password) ? why : "The name and password could not be saved.",
-          };
-        }
-        resetAsked = null;
-        return { ok: true, view: settingsView() };
-      },
-    );
-    ipcMain.handle("settings:dismiss-reset", (event): SettingsView => {
-      if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-      resetAsked = null;
-      return settingsView();
     });
     ipcMain.on("settings:open", (event, page: unknown) => {
       if (!fromSettingsWindow(event)) return;
@@ -2182,14 +1924,14 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     ipcMain.handle(
       "settings:hardware-profile",
       async (event, force?: unknown): Promise<HardwareRecommendationView> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        assertSettingsWindow(event);
         return probeHardwareView(force === true);
       },
     );
     ipcMain.handle(
       "settings:preview-voice",
       async (event, name: unknown): Promise<string | null> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        assertSettingsWindow(event);
         if (typeof name !== "string" || !/^[a-z0-9_-]{1,40}$/.test(name)) return null;
         try {
           const wav = await readFile(
@@ -2201,121 +1943,6 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         }
       },
     );
-    ipcMain.handle(
-      "settings:download-brain",
-      async (event, tier: unknown): Promise<SettingsView> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        if (
-          typeof tier !== "string" ||
-          (tier !== "auto" && !Object.hasOwn(BRAIN_MODELS, tier) && findCatalogEntry(tier) === null)
-        ) {
-          throw new Error("Choose a valid brain tier.");
-        }
-        deps.chooseBrain(tier);
-        await config.update({ brain: tier });
-        void deps
-          .engine()
-          ?.startBackgroundDownload(tier)
-          .then(sendDownloadProgress)
-          .catch(() => undefined);
-        return settingsView();
-      },
-    );
-    ipcMain.handle(
-      "settings:allow-helper-model",
-      async (event, key: unknown): Promise<SettingsView> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        if (!isHelperModelKey(key)) throw new Error("That is not one of the helper models.");
-        if (deps.allowHelperModel) {
-          await deps.allowHelperModel(key);
-        } else {
-          // Nothing here can fetch it: the yes is kept, and it is fetched when next needed.
-          await config.update({
-            helperModels: { ...config.value.helperModels, [key]: true },
-          });
-        }
-        return settingsView();
-      },
-    );
-    ipcMain.handle("settings:allow-recall-model", async (event): Promise<SettingsView> => {
-      if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-      if (!deps.allowRecallModel) throw new Error("The recall model cannot be fetched from here.");
-      await deps.allowRecallModel();
-      return settingsView();
-    });
-    ipcMain.handle(
-      "settings:disk-space",
-      async (event, tier: unknown): Promise<DiskSpaceCheckView> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const chosenTier = typeof tier === "string" ? tier : config.value.brain;
-        const engine = deps.engine();
-        if (!engine) {
-          return {
-            availableBytes: 0,
-            requiredBytes: 0,
-            enough: true,
-            label: chosenTier,
-            alreadyDownloaded: false,
-          };
-        }
-        return engine.checkDiskSpaceFor(chosenTier);
-      },
-    );
-    ipcMain.handle("settings:download-status", (event): ModelDownloadStatusView => {
-      if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-      return (
-        deps.engine()?.downloadState() ?? {
-          state: "idle",
-          tier: config.value.brain,
-          label: config.value.brain,
-          received: 0,
-          total: 0,
-          bytesPerSec: 0,
-          etaSeconds: null,
-          freeDiskBytes: null,
-          requiredBytes: 0,
-          error: null,
-        }
-      );
-    });
-    ipcMain.handle("settings:download-pause", (event): ModelDownloadStatusView => {
-      if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-      const st = deps.engine()?.pauseDownload() ?? {
-        state: "idle",
-        tier: config.value.brain,
-        label: config.value.brain,
-        received: 0,
-        total: 0,
-        bytesPerSec: 0,
-        etaSeconds: null,
-        freeDiskBytes: null,
-        requiredBytes: 0,
-        error: null,
-      };
-      sendDownloadProgress(st);
-      return st;
-    });
-    ipcMain.handle("settings:download-resume", async (event): Promise<ModelDownloadStatusView> => {
-      if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-      const engine = deps.engine();
-      if (!engine) {
-        return {
-          state: "idle",
-          tier: config.value.brain,
-          label: config.value.brain,
-          received: 0,
-          total: 0,
-          bytesPerSec: 0,
-          etaSeconds: null,
-          freeDiskBytes: null,
-          requiredBytes: 0,
-          error: null,
-        };
-      }
-      const st = await engine.resumeDownload();
-      sendDownloadProgress(st);
-      return st;
-    });
     ipcMain.on("settings:preview-avatar", (event) => {
       if (!fromSettingsWindow(event)) return;
       deps.showAvatarWindow?.();
@@ -2330,7 +1957,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         event,
         task: unknown,
       ): Promise<{ ok: boolean; summary: string[]; status: BootstrapStatusView }> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        assertSettingsWindow(event);
         const allowed: readonly BootstrapTask[] = ["voice", "ocr", "launcher", "browser-bridge", "all"];
         if (typeof task !== "string" || !allowed.includes(task as BootstrapTask)) {
           throw new Error("Unsupported setup task.");
@@ -2341,7 +1968,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       },
     );
     ipcMain.handle("settings:run-policy-audit", async (event): Promise<PolicyAuditSummaryView> => {
-      if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+      assertSettingsWindow(event);
       let standingOrders: StandingOrder[] = [];
       try {
         const raw = JSON.parse(await readFile(ordersFile(), "utf8")) as {
@@ -2367,347 +1994,23 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     ipcMain.handle(
       "settings:export-support-bundle",
       async (event): Promise<SupportBundleResultView> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        assertSettingsWindow(event);
         return exportSupportBundleNow();
       },
     );
     ipcMain.handle("settings:check-updates", async (event): Promise<UpdateCheckResult> => {
-      if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+      assertSettingsWindow(event);
       return checkGithubReleaseUpdate({ currentVersion: app.getVersion() });
     });
     ipcMain.handle("settings:clear-safe-mode", async (event): Promise<SettingsView> => {
-      if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+      assertSettingsWindow(event);
       await deps.clearSafeMode?.();
       return settingsView();
     });
     ipcMain.handle(
-      "settings:import-persona-card",
-      async (
-        event,
-      ): Promise<
-        { ok: true; canceled: false; view: SettingsView; name: string } | { ok: false; canceled: boolean; error?: string }
-      > => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const owner = settingsWindow && !settingsWindow.isDestroyed() ? settingsWindow : undefined;
-        const openOptions: Electron.OpenDialogOptions = {
-          title: "Import Persona Card (.json or .png)",
-          properties: ["openFile"],
-          filters: [
-            { name: "Persona Card (.json, .png)", extensions: ["json", "png"] },
-          ],
-        };
-        const picked = owner
-          ? await dialog.showOpenDialog(owner, openOptions)
-          : await dialog.showOpenDialog(openOptions);
-        const filePath = picked.filePaths[0];
-        if (picked.canceled || !filePath) return { ok: false, canceled: true };
-        try {
-          const card = await importPersonaCardFile(filePath);
-          const next = characterFromImportedCard(card, config.value.character.userAddress);
-          await config.update({ character: next });
-          deps.onCharacterChanged?.();
-          return { ok: true, canceled: false, view: settingsView(), name: card.displayName };
-        } catch (error) {
-          return {
-            ok: false,
-            canceled: false,
-            error: error instanceof Error ? error.message : String(error),
-          };
-        }
-      },
-    );
-    ipcMain.handle(
-      "settings:load-character-bundle",
-      async (
-        event,
-      ): Promise<
-        { ok: true; canceled: false; view: SettingsView; name: string } | { ok: false; canceled: boolean; error?: string }
-      > => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        if (!deps.loadCharacterBundle) {
-          return { ok: false, canceled: false, error: "Character bundle loader is not available." };
-        }
-        const owner = settingsWindow && !settingsWindow.isDestroyed() ? settingsWindow : undefined;
-        const openOptions: Electron.OpenDialogOptions = {
-          title: "Load Character Bundle (.bundle)",
-          properties: ["openFile"],
-          filters: [{ name: "Astra Character Bundle (.bundle)", extensions: ["bundle"] }],
-        };
-        const picked = owner
-          ? await dialog.showOpenDialog(owner, openOptions)
-          : await dialog.showOpenDialog(openOptions);
-        const filePath = picked.filePaths[0];
-        if (picked.canceled || !filePath) return { ok: false, canceled: true };
-        try {
-          const loaded = await deps.loadCharacterBundle(filePath);
-          return { ok: true, canceled: false, view: settingsView(), name: loaded.name };
-        } catch (error) {
-          return {
-            ok: false,
-            canceled: false,
-            error: error instanceof Error ? error.message : String(error),
-          };
-        }
-      },
-    );
-    ipcMain.handle("settings:reset-character", async (event): Promise<SettingsView> => {
-      if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-      const hadBundle = Boolean(config.value.characterBundle);
-      await config.update({
-        character: defaultCharacterConfig(),
-        characterBundle: null,
-      });
-      if (hadBundle) await deps.onCharacterReset?.();
-      deps.onCharacterChanged?.();
-      return settingsView();
-    });
-    ipcMain.handle(
-      "settings:download-mmproj",
-      async (
-        event,
-      ): Promise<
-        { ok: true; view: SettingsView; path: string } | { ok: false; view: SettingsView; error: string }
-      > => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const sidecar = deps.visionSidecar?.();
-        if (!sidecar) {
-          return { ok: false, view: settingsView(), error: "Vision sidecar is not initialized." };
-        }
-        try {
-          const res = await sidecar.ensureMmprojDownloaded();
-          if (!res.ok) {
-            return { ok: false, view: settingsView(), error: res.reason };
-          }
-          return { ok: true, view: settingsView(), path: res.path };
-        } catch (error) {
-          return {
-            ok: false,
-            view: settingsView(),
-            error: error instanceof Error ? error.message : String(error),
-          };
-        }
-      },
-    );
-    const memorySnapshotNow = (): MemoryManagerSnapshot => {
-      const store = deps.memoryStore();
-      // Set-aside notes are listed with when they go (excluded ones are left out by the store).
-      const setAside = (store?.setAsideNotes() ?? []).flatMap((memory) => {
-        const keptUntil = store?.setAsideUntil(memory) ?? null;
-        return keptUntil ? [{ memory, keptUntil }] : [];
-      });
-      return buildMemoryManagerSnapshot(store?.all() ?? [], memoryFile(), setAside);
-    };
-    /** Forgets set-aside notes whose keeping time is over before they could be shown. */
-    const purgeSetAside = async (): Promise<void> => {
-      const purged = (await deps.memoryStore()?.purgeExpiredSetAside()) ?? [];
-      if (purged.length > 0) {
-        deps.recall?.()?.drop(purged);
-        deps.onMemoryChanged?.();
-      }
-    };
-    const validKind = (value: unknown): value is MemoryKind =>
-      typeof value === "string" && (MEMORY_KINDS as readonly string[]).includes(value);
-
-    ipcMain.handle("settings:memory-list", async (event): Promise<MemoryManagerSnapshot> => {
-      if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-      // A purge that cannot write now (the notes file unwritable) is tried again on the next
-      // list, dreaming tick or hourly check; the notes are still shown, and an expired note is
-      // left out of the list either way.
-      await purgeSetAside().catch(() => undefined);
-      return memorySnapshotNow();
-    });
-    ipcMain.handle(
-      "settings:memory-add",
-      async (
-        event,
-        raw: unknown,
-      ): Promise<
-        { ok: true; snapshot: MemoryManagerSnapshot; view: SettingsView } | { ok: false; error: string }
-      > => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const store = deps.memoryStore();
-        if (!store) return { ok: false, error: "Memory store is not initialized." };
-        const rec = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
-        const kind = validKind(rec["kind"]) ? rec["kind"] : "fact";
-        const text = typeof rec["text"] === "string" ? rec["text"].trim() : "";
-        const pinned = rec["pinned"] === true;
-        if (!text) return { ok: false, error: "Type a note before adding it." };
-        try {
-          await store.save({
-            kind,
-            text,
-            pinned,
-            source: "user-edited",
-            reason: "Added directly by you in Settings → Memory.",
-          });
-          deps.onMemoryChanged?.();
-          return { ok: true, snapshot: memorySnapshotNow(), view: settingsView() };
-        } catch (error) {
-          return { ok: false, error: error instanceof Error ? error.message : String(error) };
-        }
-      },
-    );
-    ipcMain.handle(
-      "settings:memory-update",
-      async (
-        event,
-        raw: unknown,
-      ): Promise<
-        { ok: true; snapshot: MemoryManagerSnapshot; view: SettingsView } | { ok: false; error: string }
-      > => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const store = deps.memoryStore();
-        if (!store) return { ok: false, error: "Memory store is not initialized." };
-        const rec = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
-        const id = typeof rec["id"] === "string" ? rec["id"].trim() : "";
-        const text = typeof rec["text"] === "string" ? rec["text"].trim() : "";
-        const kind = validKind(rec["kind"]) ? rec["kind"] : undefined;
-        const points = Array.isArray(rec["points"])
-          ? rec["points"].filter((item): item is string => typeof item === "string")
-          : undefined;
-        if (!id || !text) return { ok: false, error: "Memory ID and corrected text are required." };
-        try {
-          const updated = await store.update(id, text, { kind, points });
-          if (!updated) return { ok: false, error: `No memory found with ID "${id}".` };
-          deps.onMemoryChanged?.();
-          return { ok: true, snapshot: memorySnapshotNow(), view: settingsView() };
-        } catch (error) {
-          return { ok: false, error: error instanceof Error ? error.message : String(error) };
-        }
-      },
-    );
-    ipcMain.handle(
-      "settings:memory-pin",
-      async (
-        event,
-        raw: unknown,
-      ): Promise<
-        { ok: true; snapshot: MemoryManagerSnapshot; view: SettingsView } | { ok: false; error: string }
-      > => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const store = deps.memoryStore();
-        if (!store) return { ok: false, error: "Memory store is not initialized." };
-        const rec = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
-        const id = typeof rec["id"] === "string" ? rec["id"].trim() : "";
-        const pinned = rec["pinned"] === true;
-        if (!id) return { ok: false, error: "Memory ID is required." };
-        const updated = await store.pin(id, pinned);
-        if (!updated) return { ok: false, error: `No memory found with ID "${id}".` };
-        deps.onMemoryChanged?.();
-        return { ok: true, snapshot: memorySnapshotNow(), view: settingsView() };
-      },
-    );
-    ipcMain.handle(
-      "settings:memory-forget",
-      async (
-        event,
-        id: unknown,
-      ): Promise<
-        { ok: true; snapshot: MemoryManagerSnapshot; view: SettingsView } | { ok: false; error: string }
-      > => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const store = deps.memoryStore();
-        if (!store) return { ok: false, error: "Memory store is not initialized." };
-        if (typeof id !== "string" || !id.trim()) return { ok: false, error: "Memory ID is required." };
-        const removed = await store.forget(id.trim());
-        if (!removed) return { ok: false, error: `No memory found with ID "${id}".` };
-        deps.onMemoryChanged?.();
-        return { ok: true, snapshot: memorySnapshotNow(), view: settingsView() };
-      },
-    );
-    // Settles a note marked "needs your review": keep it (the others are set aside), keep
-    // both (not asked again unless one is edited), or edit it.
-    ipcMain.handle(
-      "settings:memory-resolve-review",
-      async (
-        event,
-        raw: unknown,
-      ): Promise<
-        | { ok: true; snapshot: MemoryManagerSnapshot; view: SettingsView }
-        | { ok: false; error: string }
-      > => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const store = deps.memoryStore();
-        if (!store) return { ok: false, error: "Memory store is not initialized." };
-        const rec = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
-        const id = typeof rec["id"] === "string" ? rec["id"].trim() : "";
-        if (!id) return { ok: false, error: "Memory ID is required." };
-        const decision = parseReviewDecision(rec);
-        if (typeof decision === "string") return { ok: false, error: decision };
-        const existing = store.get(id);
-        if (!existing || store.getExclusionPolicy()?.isMemoryExcluded(existing)) {
-          return { ok: false, error: `"${id}" is not waiting for review.` };
-        }
-        try {
-          const { resolved, setAside } = await store.resolveReview(id, decision);
-          if (!resolved) return { ok: false, error: `"${id}" is not waiting for review.` };
-          if (setAside.length > 0) deps.recall?.()?.drop(setAside);
-          deps.onMemoryChanged?.();
-          return { ok: true, snapshot: memorySnapshotNow(), view: settingsView() };
-        } catch (error) {
-          return { ok: false, error: error instanceof Error ? error.message : String(error) };
-        }
-      },
-    );
-    // Brings a note dreaming (or a "keep") set aside back as it was; the next dreaming pass
-    // leaves it and the note that replaced it both standing.
-    ipcMain.handle(
-      "settings:memory-restore-set-aside",
-      async (
-        event,
-        id: unknown,
-      ): Promise<
-        | { ok: true; snapshot: MemoryManagerSnapshot; view: SettingsView }
-        | { ok: false; error: string }
-      > => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const store = deps.memoryStore();
-        if (!store) return { ok: false, error: "Memory store is not initialized." };
-        if (typeof id !== "string" || !id.trim()) {
-          return { ok: false, error: "Memory ID is required." };
-        }
-        const clean = id.trim();
-        try {
-          await purgeSetAside();
-          // Only a note the list can show is restored: an excluded one stays out of sight.
-          const listed = store.setAsideNotes().some((memory) => memory.id === clean);
-          const { restored } = listed ? await store.restoreSetAside(clean) : { restored: false };
-          if (!restored) {
-            return { ok: false, error: `"${clean}" is not set aside any more.` };
-          }
-          deps.onMemoryChanged?.();
-          return { ok: true, snapshot: memorySnapshotNow(), view: settingsView() };
-        } catch (error) {
-          return { ok: false, error: error instanceof Error ? error.message : String(error) };
-        }
-      },
-    );
-    ipcMain.handle(
-      "settings:test-inference",
-      async (event, raw: unknown): Promise<OpenAiProbeResult> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const rec = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
-        const baseUrl =
-          typeof rec["baseUrl"] === "string"
-            ? rec["baseUrl"].trim()
-            : config.value.inference.baseUrl;
-        const typedKey = typeof rec["apiKey"] === "string" ? rec["apiKey"].trim() : "";
-        const apiKey = resolveProbeApiKey(
-          baseUrl,
-          typedKey,
-          config.value.inference.baseUrl,
-          config.value.inference.apiKey,
-        );
-        return probeOpenAiModels(
-          { baseUrl, apiKey },
-          deps.probeFetch ? { fetchImpl: deps.probeFetch } : {},
-        );
-      },
-    );
-    ipcMain.handle(
       "settings:export-profile",
       async (event, raw: unknown): Promise<ProfileBackupActionResult> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        assertSettingsWindow(event);
         const parsed = ProfileBackupPassphraseSchema.safeParse(raw);
         if (!parsed.success) {
           return {
@@ -2771,7 +2074,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     ipcMain.handle(
       "settings:import-profile",
       async (event, raw: unknown): Promise<ProfileRestoreActionResult> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        assertSettingsWindow(event);
         const parsed = ProfileBackupPassphraseSchema.safeParse(raw);
         if (!parsed.success) {
           return {
@@ -2889,1624 +2192,6 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         }
       },
     );
-    ipcMain.handle(
-      "settings:encryption-status",
-      (event): EncryptionRecoveryStatusView => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        return encryptionStatusNow();
-      },
-    );
-    ipcMain.handle(
-      "settings:retry-keyring-unlock",
-      async (
-        event,
-      ): Promise<
-        | { ok: true; status: EncryptionRecoveryStatusView }
-        | { ok: false; error: string; status: EncryptionRecoveryStatusView }
-      > => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        if (!deps.retryUnlockEncryption) {
-          const st = encryptionStatusNow();
-          return st.available
-            ? { ok: true, status: st }
-            : { ok: false, error: st.message ?? "Encryption store is locked.", status: st };
-        }
-        const res = await deps.retryUnlockEncryption();
-        const st = encryptionStatusNow();
-        if (res.ok) {
-          setTimeout(() => deps.relaunchAfterRestore?.(), 250);
-          return { ok: true, status: st };
-        }
-        return { ok: false, error: res.error, status: st };
-      },
-    );
-    ipcMain.handle(
-      "settings:recover-encryption",
-      async (
-        event,
-        raw: unknown,
-      ): Promise<
-        | {
-            ok: true;
-            method: "recovery-key" | "recovery-envelope" | "passphrase";
-            reboundToKeyring: boolean;
-            passphraseSet?: boolean;
-            status: EncryptionRecoveryStatusView;
-            setAside?: { name: string; why: string }[];
-          }
-        | { ok: false; error: string }
-      > => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const parsed = RecoverEncryptionSchema.safeParse(raw);
-        if (!parsed.success) {
-          return {
-            ok: false,
-            error: parsed.error.issues[0]?.message ?? "Provide a recovery key or recovery passphrase.",
-          };
-        }
-        const wasLocked = Boolean(deps.encryptionLockState?.()?.locked);
-        // Only while her data is locked, when nothing of hers is running. Unlocked, a recovery
-        // could move the files to another key under a daemon still sealing with the old one.
-        if (!wasLocked) {
-          return {
-            ok: false,
-            error: "Encrypted storage is already unlocked; there is nothing to recover.",
-          };
-        }
-        try {
-          if (deps.recoverEncryptionAccess) {
-            const res = await deps.recoverEncryptionAccess(parsed.data);
-            if (!res.ok) return res;
-            if (wasLocked) {
-              setTimeout(() => deps.relaunchAfterRestore?.(), 250);
-            }
-            return {
-              ok: true,
-              method: res.method,
-              reboundToKeyring: res.reboundToKeyring,
-              passphraseSet: res.passphraseSet === true,
-              status: encryptionStatusNow(),
-              ...(res.setAside ? { setAside: res.setAside } : {}),
-            };
-          }
-          const targetDir = deps.encryptionLockState?.()?.dataDir || dataDir();
-          const keyringCtx = deps.recoveryTargetKeyring?.();
-          const recovered = await recoverEncryptedStoreAccess({
-            dataDir: targetDir,
-            recoveryKey: parsed.data.recoveryKey,
-            recoveryPassphrase: parsed.data.recoveryPassphrase,
-            ...(parsed.data.newPassphrase ? { newPassphrase: parsed.data.newPassphrase } : {}),
-            keyring: keyringCtx?.keyring,
-            secretBackend: keyringCtx?.secretBackend,
-          });
-          if (wasLocked) {
-            setTimeout(() => deps.relaunchAfterRestore?.(), 250);
-          }
-          return {
-            ok: true,
-            method: recovered.method,
-            reboundToKeyring: recovered.reboundToKeyring,
-            passphraseSet: recovered.passphraseSet,
-            status: encryptionStatusNow(),
-            ...(recovered.setAside ? { setAside: recovered.setAside } : {}),
-          };
-        } catch (error) {
-          return {
-            ok: false,
-            error: error instanceof Error ? error.message : String(error),
-          };
-        }
-      },
-    );
-    ipcMain.handle(
-      "settings:quarantine-locked-data",
-      async (
-        event,
-        raw: unknown,
-      ): Promise<
-        | { ok: true; quarantineDir: string | null; movedFiles: string[] }
-        | { ok: false; error: string }
-      > => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const parsed = QuarantineLockedDataSchema.safeParse(raw);
-        if (!parsed.success || parsed.data.confirmText.trim() !== "RESET") {
-          return {
-            ok: false,
-            error: 'Type "RESET" exactly to confirm moving locked encrypted files into quarantined-locked/.',
-          };
-        }
-        // Only while her data is locked, when nothing of hers is running. Unlocked, this would
-        // move her files away under a running daemon, which would then write new ones.
-        if (!deps.encryptionLockState?.()?.locked) {
-          return {
-            ok: false,
-            error: "Encrypted storage is unlocked; there are no locked files to move.",
-          };
-        }
-        try {
-          if (deps.quarantineLockedData) {
-            const res = await deps.quarantineLockedData(parsed.data.confirmText.trim());
-            if (!res.ok) return res;
-            setTimeout(() => deps.relaunchAfterRestore?.(), 250);
-            return res;
-          }
-          const targetDir = deps.encryptionLockState?.()?.dataDir || dataDir();
-          const res = await quarantineLockedDataDir(targetDir, { confirmQuarantine: true });
-          setTimeout(() => deps.relaunchAfterRestore?.(), 250);
-          return { ok: true, quarantineDir: res.quarantineDir, movedFiles: res.movedFiles };
-        } catch (error) {
-          return {
-            ok: false,
-            error: error instanceof Error ? error.message : String(error),
-          };
-        }
-      },
-    );
-    ipcMain.handle(
-      "settings:reveal-recovery-key",
-      (event): { ok: true; recoveryKey: string } | { ok: false; error: string } => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        if (deps.encryptionLockState?.()?.locked) {
-          return { ok: false, error: "Encrypted storage is currently locked." };
-        }
-        const enc = deps.encryptedStore?.() ?? null;
-        if (!enc) {
-          return { ok: false, error: "Encrypted store is not initialized." };
-        }
-        try {
-          // "Make a New Recovery Key": replaces the recovery slot's key (the old one stops
-          // working) and stays pending until confirmed. Never the raw data key, so there is
-          // one kind of recovery key in every mode.
-          return { ok: true, recoveryKey: enc.createNewRecoveryKey() };
-        } catch (error) {
-          return {
-            ok: false,
-            error: error instanceof Error ? error.message : String(error),
-          };
-        }
-      },
-    );
-    ipcMain.handle(
-      "settings:take-pending-recovery-key",
-      (event): { ok: true; recoveryKey: string } | { ok: false; error: string } => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        if (deps.encryptionLockState?.()?.locked) {
-          return { ok: false, error: "Encrypted storage is currently locked." };
-        }
-        const enc = deps.encryptedStore?.() ?? null;
-        if (!enc) {
-          return { ok: false, error: "Encrypted store is not initialized." };
-        }
-        try {
-          const recoveryKey = enc.takePendingRecoveryKey();
-          return recoveryKey === null
-            ? { ok: false, error: "The recovery key was already saved." }
-            : { ok: true, recoveryKey };
-        } catch (error) {
-          return {
-            ok: false,
-            error: error instanceof Error ? error.message : String(error),
-          };
-        }
-      },
-    );
-    ipcMain.handle(
-      "settings:acknowledge-recovery-key",
-      (
-        event,
-        raw: unknown,
-      ): { ok: true; status: EncryptionRecoveryStatusView } | { ok: false; error: string } => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const parsed = AcknowledgeRecoveryKeySchema.safeParse(raw);
-        if (!parsed.success) {
-          return { ok: false, error: "Missing recovery key." };
-        }
-        const enc = deps.encryptedStore?.() ?? null;
-        if (!enc) {
-          return { ok: false, error: "Encrypted store is not initialized." };
-        }
-        try {
-          return enc.acknowledgeRecoveryKey(parsed.data.recoveryKey)
-            ? { ok: true, status: encryptionStatusNow() }
-            : { ok: false, error: "That recovery key does not match this data." };
-        } catch (error) {
-          return {
-            ok: false,
-            error: error instanceof Error ? error.message : String(error),
-          };
-        }
-      },
-    );
-    ipcMain.handle(
-      "settings:set-recovery-passphrase",
-      async (
-        event,
-        raw: unknown,
-      ): Promise<
-        { ok: true; status: EncryptionRecoveryStatusView } | { ok: false; error: string }
-      > => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        if (deps.encryptionLockState?.()?.locked) {
-          return { ok: false, error: "Encrypted storage is currently locked." };
-        }
-        const parsed = RecoveryPassphraseSchema.safeParse(raw);
-        if (!parsed.success) {
-          return {
-            ok: false,
-            error:
-              parsed.error.issues[0]?.message ??
-              "Recovery passphrase cannot be empty or whitespace-only.",
-          };
-        }
-        const enc = deps.encryptedStore?.() ?? null;
-        if (!enc) {
-          return { ok: false, error: "Encrypted store is not initialized." };
-        }
-        try {
-          await enc.createRecoveryEnvelope(parsed.data.passphrase);
-          return { ok: true, status: encryptionStatusNow() };
-        } catch (error) {
-          return {
-            ok: false,
-            error: error instanceof Error ? error.message : String(error),
-          };
-        }
-      },
-    );
-    ipcMain.handle(
-      "settings:generate-listener-token",
-      async (
-        event,
-        rawTarget: unknown,
-      ): Promise<{ ok: true; token: string; view: SettingsView } | { ok: false; error: string }> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const parsed = ListenerTargetSchema.safeParse(rawTarget);
-        if (!parsed.success) {
-          return { ok: false, error: "Invalid listener target." };
-        }
-        const target: ListenerTargetId = parsed.data;
-        const token = generateListenerToken();
-        const cur = config.value.listeners;
-        const updatedListeners =
-          target === "localApi"
-            ? { ...cur, localApi: { ...cur.localApi, bearerToken: token } }
-            : target === "mcpServer"
-              ? { ...cur, mcpServer: { ...cur.mcpServer, bearerToken: token } }
-              : target === "a2a"
-                ? { ...cur, a2a: { ...cur.a2a, bearerToken: token } }
-                : { ...cur, wyoming: { ...cur.wyoming, authToken: token } };
-        await config.update({ listeners: updatedListeners });
-        try {
-          await deps.onListenersChanged?.();
-        } catch (error) {
-          return {
-            ok: false,
-            error: error instanceof Error ? error.message : String(error),
-          };
-        }
-        return { ok: true, token, view: settingsView() };
-      },
-    );
-    ipcMain.handle(
-      "settings:clear-listener-token",
-      async (event, rawTarget: unknown): Promise<SettingsView> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const parsed = ListenerTargetSchema.safeParse(rawTarget);
-        if (!parsed.success) {
-          throw new Error("Invalid listener target.");
-        }
-        const target: ListenerTargetId = parsed.data;
-        const cur = config.value.listeners;
-        const updatedListeners =
-          target === "localApi"
-            ? { ...cur, localApi: { ...cur.localApi, enabled: false, bearerToken: "" } }
-            : target === "mcpServer"
-              ? { ...cur, mcpServer: { ...cur.mcpServer, enabled: false, bearerToken: "" } }
-              : target === "a2a"
-                ? { ...cur, a2a: { ...cur.a2a, enabled: false, bearerToken: "" } }
-                : { ...cur, wyoming: { ...cur.wyoming, enabled: false, authToken: "" } };
-        await config.update({ listeners: updatedListeners });
-        await deps.onListenersChanged?.().catch(() => undefined);
-        return settingsView();
-      },
-    );
-    ipcMain.handle("settings:list-connectors", async (event): Promise<ConnectorStatusView[]> => {
-      if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-      return connectorsViewNow();
-    });
-    ipcMain.handle(
-      "settings:get-connector-scope",
-      async (event, rawKind: unknown): Promise<ConnectorScopePrompt> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const kind = requireSingleConnectorKind(rawKind);
-        const mgr = deps.connectorManager?.() ?? null;
-        return mgr ? mgr.getScopePrompt(kind) : CONNECTOR_SCOPE_PROMPTS[kind];
-      },
-    );
-    ipcMain.handle(
-      "settings:enable-connector",
-      async (
-        event,
-        raw: unknown,
-      ): Promise<
-        { ok: true; connector: ConnectorStatusView; view: SettingsView } | { ok: false; error: string }
-      > => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const parsed = EnableConnectorIpcSchema.safeParse(raw);
-        if (!parsed.success) {
-          return {
-            ok: false,
-            error:
-              parsed.error.issues[0]?.message ??
-              "Explicit single-connector kind and scopePromptConfirmed: true are required.",
-          };
-        }
-        try {
-          const kind = requireSingleConnectorKind(parsed.data.kind);
-          const mgr = deps.connectorManager?.() ?? null;
-          if (mgr) {
-            const connector = await mgr.enableConnector(kind, {
-              scopePromptConfirmed: parsed.data.scopePromptConfirmed,
-              sources: parsed.data.sources,
-              approvedRoots: parsed.data.approvedRoots,
-            });
-            return { ok: true, connector, view: settingsView() };
-          }
-          const key = connectorConfigKey(kind);
-          const cur = config.value.connectors;
-          const nowIso = new Date().toISOString();
-          const prevEntry = cur[key];
-          const updatedEntry = {
-            ...prevEntry,
-            enabled: true,
-            scopeConfirmed: true,
-            scopeConfirmedAt: nowIso,
-            sources:
-              parsed.data.sources !== undefined ? [...parsed.data.sources] : [...prevEntry.sources],
-            ...(key === "files"
-              ? {
-                  approvedRoots:
-                    parsed.data.approvedRoots !== undefined
-                      ? [...parsed.data.approvedRoots]
-                      : [...cur.files.approvedRoots],
-                }
-              : {}),
-          };
-          await config.update({
-            connectors: {
-              ...cur,
-              [key]: updatedEntry,
-            },
-          });
-          await deps.onConnectorsChanged?.();
-          const connector = connectorsViewNow().find((c) => c.kind === kind);
-          if (!connector) {
-            return { ok: false, error: `Unknown connector "${kind}".` };
-          }
-          return { ok: true, connector, view: settingsView() };
-        } catch (error) {
-          return {
-            ok: false,
-            error: error instanceof Error ? error.message : String(error),
-          };
-        }
-      },
-    );
-    ipcMain.handle(
-      "settings:disable-connector",
-      async (
-        event,
-        rawKind: unknown,
-      ): Promise<
-        { ok: true; connector: ConnectorStatusView; view: SettingsView } | { ok: false; error: string }
-      > => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        try {
-          const kind = requireSingleConnectorKind(rawKind);
-          const mgr = deps.connectorManager?.() ?? null;
-          if (mgr) {
-            const connector = await mgr.disableConnector(kind);
-            return { ok: true, connector, view: settingsView() };
-          }
-          const key = connectorConfigKey(kind);
-          const cur = config.value.connectors;
-          await config.update({
-            connectors: {
-              ...cur,
-              [key]: {
-                ...cur[key],
-                enabled: false,
-                scopeConfirmed: false,
-                scopeConfirmedAt: null,
-              },
-            },
-          });
-          await deps.onConnectorsChanged?.();
-          const connector = connectorsViewNow().find((c) => c.kind === kind);
-          if (!connector) {
-            return { ok: false, error: `Unknown connector "${kind}".` };
-          }
-          return { ok: true, connector, view: settingsView() };
-        } catch (error) {
-          return {
-            ok: false,
-            error: error instanceof Error ? error.message : String(error),
-          };
-        }
-      },
-    );
-    ipcMain.handle(
-      "settings:ingest-connector",
-      async (
-        event,
-        rawKind: unknown,
-      ): Promise<{ ok: true; result: ConnectorIngestResult } | { ok: false; error: string }> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        try {
-          const kind = requireSingleConnectorKind(rawKind);
-          const mgr = deps.connectorManager?.() ?? null;
-          if (!mgr) {
-            return { ok: false, error: "MemoryConnectorManager is not initialized." };
-          }
-          const result = await mgr.ingestConnector(kind);
-          return { ok: true, result };
-        } catch (error) {
-          return {
-            ok: false,
-            error: error instanceof Error ? error.message : String(error),
-          };
-        }
-      },
-    );
-    ipcMain.handle(
-      "settings:clear-screen-timeline",
-      async (event): Promise<{ ok: true; view: SettingsView }> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        deps.connectorManager?.()?.getScreenTimeline()?.clear();
-        return { ok: true, view: settingsView() };
-      },
-    );
-    ipcMain.handle(
-      "settings:run-dreaming",
-      async (
-        event,
-      ): Promise<
-        { ok: true; report: DreamingReport; view: SettingsView } | { ok: false; error: string }
-      > => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        if (!deps.runDreamingNow) {
-          return { ok: false, error: "Idle dreaming runtime is not initialized." };
-        }
-        try {
-          const report = await deps.runDreamingNow();
-          return { ok: true, report, view: settingsView() };
-        } catch (error) {
-          return {
-            ok: false,
-            error: error instanceof Error ? error.message : String(error),
-          };
-        }
-      },
-    );
-    ipcMain.handle(
-      "settings:check-connectivity",
-      async (event): Promise<{ state: OfflineSettingsView; view: SettingsView }> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        if (deps.checkConnectivity) {
-          await deps.checkConnectivity();
-        }
-        const view = settingsView();
-        return {
-          state: view.offline ?? {
-            online: !config.value.offline.forced,
-            mode: config.value.offline.forced ? "offline_reduced" : "normal",
-            forced: config.value.offline.forced,
-            autoDetect: config.value.offline.autoDetect,
-            queuedJobs: 0,
-            lastCheckedAt: null,
-            reachable: null,
-            reason: null,
-          },
-          view,
-        };
-      },
-    );
-    ipcMain.handle(
-      "settings:replay-offline-outbox",
-      async (
-        event,
-      ): Promise<{
-        replayed: number;
-        failed: number;
-        remaining: number;
-        skippedOffline: boolean;
-        view: SettingsView;
-      }> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const res = deps.replayOfflineOutbox
-          ? await deps.replayOfflineOutbox()
-          : { replayed: 0, failed: 0, remaining: 0, skippedOffline: false };
-        return { ...res, view: settingsView() };
-      },
-    );
-    ipcMain.handle("settings:list-skills", async (event): Promise<SkillIndexEntry[]> => {
-      if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-      if (deps.listSkills) return deps.listSkills();
-      return new SkillMdLoader({ workspaceDir: workspaceDir() }).discoverIndex();
-    });
-    ipcMain.handle(
-      "settings:preview-migration",
-      async (
-        event,
-        raw: unknown,
-      ): Promise<{ ok: true; report: MigrationImportReport } | { ok: false; error: string }> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const parsed = MigrationIpcSchema.safeParse(raw);
-        if (!parsed.success) {
-          return {
-            ok: false,
-            error: parsed.error.issues[0]?.message ?? "Invalid migration preview request.",
-          };
-        }
-        try {
-          const report = deps.previewMigration
-            ? await deps.previewMigration(parsed.data)
-            : await runAgentMigration({
-                from: parsed.data.from,
-                ...(parsed.data.sourceDir ? { sourceDir: parsed.data.sourceDir } : {}),
-                targetDir: workspaceDir(),
-                dryRun: true,
-              });
-          return { ok: true, report };
-        } catch (error) {
-          return {
-            ok: false,
-            error: error instanceof Error ? error.message : String(error),
-          };
-        }
-      },
-    );
-    ipcMain.handle(
-      "settings:apply-migration",
-      async (
-        event,
-        raw: unknown,
-      ): Promise<
-        | {
-            ok: true;
-            report: MigrationImportReport & {
-              appliedSoul: false;
-              soulHeldForReview: boolean;
-              appliedMemories: number;
-              appliedMcpServers: number;
-            };
-            view: SettingsView;
-          }
-        | { ok: false; error: string }
-      > => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const parsed = MigrationIpcSchema.safeParse(raw);
-        if (!parsed.success) {
-          return {
-            ok: false,
-            error: parsed.error.issues[0]?.message ?? "Invalid migration apply request.",
-          };
-        }
-        try {
-          if (deps.applyMigration) {
-            const report = await deps.applyMigration(parsed.data);
-            if (report.appliedMemories > 0) deps.onMemoryChanged?.();
-            return { ok: true, report, view: settingsView() };
-          }
-          const baseReport = await runAgentMigration({
-            from: parsed.data.from,
-            ...(parsed.data.sourceDir ? { sourceDir: parsed.data.sourceDir } : {}),
-            targetDir: workspaceDir(),
-            dryRun: false,
-            // Recorded, sealed, before any file of them is written, as her daemon does. With
-            // her data locked they cannot be, and nothing is imported.
-            beforeWrite: async (skills) => {
-              const enc = deps.encryptedStore?.() ?? null;
-              if (!enc) {
-                throw new Error(
-                  "Her data is not unlocked, so the skills could not be recorded and nothing was imported.",
-                );
-              }
-              const record = await ImportedSkillRecord.open(enc);
-              // Made at her first start, so missing means lost, or never started: only her
-              // start can tell those apart (and record every skill there if it was lost).
-              if (record.missing) {
-                throw new Error(
-                  "Her record of imported skills is not there yet, so the skills could not be recorded and nothing was imported. Start her once, then import again.",
-                );
-              }
-              await record.add(skills);
-            },
-          });
-          // An imported SOUL.md is held for the owner to read; it never becomes her character.
-          let soulHeldForReview = false;
-          if (parsed.data.applySoul && baseReport.soul) {
-            await config.update({
-              importedPersona: holdImportedPersona(baseReport.soul, parsed.data.from),
-            });
-            soulHeldForReview = true;
-          }
-          let appliedMemories = 0;
-          const memStore = deps.memoryStore();
-          if (parsed.data.applyMemories && baseReport.importedMemories.length > 0 && memStore) {
-            for (const item of baseReport.importedMemories) {
-              await memStore.save({
-                kind: item.kind,
-                text: item.text,
-                tags: [...item.tags],
-                source: "imported",
-                provenanceClass: "imported",
-                trust: "untrusted",
-                tainted: true,
-                classification: "local-only",
-                reason: `Imported via user-initiated ${parsed.data.from} migration (untrusted local-only).`,
-              });
-              appliedMemories += 1;
-            }
-            deps.onMemoryChanged?.();
-          }
-          return {
-            ok: true,
-            report: {
-              ...baseReport,
-              appliedSoul: false,
-              soulHeldForReview,
-              appliedMemories,
-              appliedMcpServers: 0,
-            },
-            view: settingsView(),
-          };
-        } catch (error) {
-          return {
-            ok: false,
-            error: error instanceof Error ? error.message : String(error),
-          };
-        }
-      },
-    );
-    const syncErrorMessage = (error: unknown): string =>
-      withoutSecrets(error instanceof Error ? error.message : String(error));
-    const syncLockedError = (): string | null =>
-      deps.encryptionLockState?.()?.locked
-        ? "Her data is locked, so E2E sync pairing cannot run until it is unlocked."
-        : null;
-
-    ipcMain.handle("settings:sync-status", (event): SyncSettingsSummaryView => {
-      if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-      return syncStatusViewNow();
-    });
-    ipcMain.handle(
-      "settings:sync-pair-begin",
-      async (
-        event,
-      ): Promise<{ ok: true; info: PairingCodeInfo; view: SettingsView } | { ok: false; error: string }> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const locked = syncLockedError();
-        if (locked) return { ok: false, error: locked };
-        if (!deps.syncPairBegin) {
-          return { ok: false, error: "AstraDaemon is not running." };
-        }
-        try {
-          const info = await deps.syncPairBegin();
-          return { ok: true, info, view: settingsView() };
-        } catch (error) {
-          return { ok: false, error: syncErrorMessage(error) };
-        }
-      },
-    );
-    ipcMain.handle(
-      "settings:sync-pair-cancel",
-      (event): { ok: true; cancelled: boolean; view: SettingsView } | { ok: false; error: string } => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        try {
-          const cancelled = deps.syncPairCancel?.() ?? false;
-          return { ok: true, cancelled, view: settingsView() };
-        } catch (error) {
-          return { ok: false, error: syncErrorMessage(error) };
-        }
-      },
-    );
-    ipcMain.handle(
-      "settings:sync-pair-confirm-incoming",
-      async (
-        event,
-        raw: unknown,
-      ): Promise<
-        | { ok: true; status: "paired" | "awaiting_peer"; peer?: PairedDeviceInfo; view: SettingsView }
-        | { ok: false; error: string }
-      > => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const locked = syncLockedError();
-        if (locked) return { ok: false, error: locked };
-        const parsed = SyncPairIncomingConfirmSchema.safeParse(raw);
-        if (!parsed.success) {
-          return { ok: false, error: "A valid peer device id is required to confirm pairing." };
-        }
-        if (!deps.syncPairConfirmIncoming) {
-          return { ok: false, error: "AstraDaemon is not running." };
-        }
-        try {
-          const res = await deps.syncPairConfirmIncoming(parsed.data.nodeId);
-          return {
-            ok: true,
-            status: res.status,
-            ...(res.status === "paired" ? { peer: res.peer } : {}),
-            view: settingsView(),
-          };
-        } catch (error) {
-          return { ok: false, error: syncErrorMessage(error) };
-        }
-      },
-    );
-    ipcMain.handle(
-      "settings:sync-pair-reject-incoming",
-      (
-        event,
-        raw: unknown,
-      ): { ok: true; rejected: boolean; view: SettingsView } | { ok: false; error: string } => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const parsed = SyncPairIncomingRejectSchema.safeParse(raw ?? {});
-        if (!parsed.success) {
-          return { ok: false, error: "Invalid pairing rejection request." };
-        }
-        try {
-          const rejected = deps.syncPairRejectIncoming?.(parsed.data.nodeId) ?? false;
-          return { ok: true, rejected, view: settingsView() };
-        } catch (error) {
-          return { ok: false, error: syncErrorMessage(error) };
-        }
-      },
-    );
-    ipcMain.handle(
-      "settings:sync-pair-join-start",
-      async (
-        event,
-        raw: unknown,
-      ): Promise<
-        { ok: true; pending: PendingOutgoingPairing; view: SettingsView } | { ok: false; error: string }
-      > => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const locked = syncLockedError();
-        if (locked) return { ok: false, error: locked };
-        const parsed = SyncPairJoinStartSchema.safeParse(raw);
-        if (!parsed.success) {
-          return {
-            ok: false,
-            error: "Enter the other device's /sync URL and 12-character pairing code.",
-          };
-        }
-        if (!deps.syncPairJoinStart) {
-          return { ok: false, error: "AstraDaemon is not running." };
-        }
-        try {
-          const pending = await deps.syncPairJoinStart({
-            endpoint: parsed.data.endpoint,
-            code: parsed.data.code,
-            ...(parsed.data.label ? { label: parsed.data.label } : {}),
-          });
-          return { ok: true, pending, view: settingsView() };
-        } catch (error) {
-          return { ok: false, error: syncErrorMessage(error) };
-        }
-      },
-    );
-    ipcMain.handle(
-      "settings:sync-pair-join-confirm",
-      async (
-        event,
-        raw: unknown,
-      ): Promise<
-        { ok: true; peer: PairedDeviceInfo; view: SettingsView } | { ok: false; error: string }
-      > => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const locked = syncLockedError();
-        if (locked) return { ok: false, error: locked };
-        const parsed = SyncPairJoinConfirmSchema.safeParse(raw);
-        if (!parsed.success) {
-          return { ok: false, error: "Missing pairing confirmation ticket." };
-        }
-        if (!deps.syncPairJoinConfirm) {
-          return { ok: false, error: "AstraDaemon is not running." };
-        }
-        try {
-          const peer = await deps.syncPairJoinConfirm(parsed.data.ticket);
-          return { ok: true, peer, view: settingsView() };
-        } catch (error) {
-          return { ok: false, error: syncErrorMessage(error) };
-        }
-      },
-    );
-    ipcMain.handle(
-      "settings:sync-pair-join-cancel",
-      (
-        event,
-        raw: unknown,
-      ): { ok: true; cancelled: boolean; view: SettingsView } | { ok: false; error: string } => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const parsed = SyncPairJoinCancelSchema.safeParse(raw ?? {});
-        if (!parsed.success) {
-          return { ok: false, error: "Invalid cancel pairing request." };
-        }
-        try {
-          const cancelled = deps.syncPairJoinCancel?.(parsed.data.ticket) ?? false;
-          return { ok: true, cancelled, view: settingsView() };
-        } catch (error) {
-          return { ok: false, error: syncErrorMessage(error) };
-        }
-      },
-    );
-    ipcMain.handle(
-      "settings:sync-run",
-      async (
-        event,
-      ): Promise<
-        { ok: true; result: SyncRunResultView; view: SettingsView } | { ok: false; error: string }
-      > => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const locked = syncLockedError();
-        if (locked) return { ok: false, error: locked };
-        if (!deps.syncRunNow) {
-          return { ok: false, error: "AstraDaemon is not running." };
-        }
-        try {
-          const result = await deps.syncRunNow();
-          if (result.memoryApplied > 0) deps.onMemoryChanged?.();
-          return { ok: true, result, view: settingsView() };
-        } catch (error) {
-          return { ok: false, error: syncErrorMessage(error) };
-        }
-      },
-    );
-    ipcMain.handle(
-      "settings:sync-unpair",
-      async (
-        event,
-        raw: unknown,
-      ): Promise<{ ok: true; peerId: string; view: SettingsView } | { ok: false; error: string }> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const locked = syncLockedError();
-        if (locked) return { ok: false, error: locked };
-        const parsed = SyncUnpairPeerSchema.safeParse(raw);
-        if (!parsed.success) {
-          return { ok: false, error: "A valid peer device id is required to unpair." };
-        }
-        if (!deps.syncUnpairPeer) {
-          return { ok: false, error: "AstraDaemon is not running." };
-        }
-        try {
-          const res = await deps.syncUnpairPeer(parsed.data.peerId);
-          if (!res.ok) {
-            return { ok: false, error: `No paired device found with id "${parsed.data.peerId}".` };
-          }
-          return { ok: true, peerId: res.peerId, view: settingsView() };
-        } catch (error) {
-          return { ok: false, error: syncErrorMessage(error) };
-        }
-      },
-    );
-
-    ipcMain.handle(
-      "tactical:generate-gsi-token",
-      async (
-        event,
-      ): Promise<{ ok: true; token: string; view: SettingsView } | { ok: false; error: string }> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        try {
-          const token = TacticalOfficerController.generateGsiAuthToken();
-          const cur = config.value.tacticalOfficer;
-          await config.update({
-            tacticalOfficer: {
-              ...cur,
-              valveGsi: { ...cur.valveGsi, authToken: token },
-            },
-          });
-          await deps.onTacticalOfficerChanged?.();
-          return { ok: true, token, view: settingsView() };
-        } catch (error) {
-          return {
-            ok: false,
-            error: error instanceof Error ? error.message : String(error),
-          };
-        }
-      },
-    );
-
-    ipcMain.handle("tactical:clear-gsi-token", async (event): Promise<SettingsView> => {
-      if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-      const cur = config.value.tacticalOfficer;
-      await config.update({
-        tacticalOfficer: {
-          ...cur,
-          valveGsi: { ...cur.valveGsi, enabled: false, authToken: "" },
-        },
-      });
-      await deps.onTacticalOfficerChanged?.();
-      return settingsView();
-    });
-
-    ipcMain.handle(
-      "tactical:preview-gsi-config",
-      (
-        event,
-        raw: unknown,
-      ): { ok: true; config: TacticalGsiConfigResult } | { ok: false; error: string } => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const gameRaw =
-          typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>)["game"] : null;
-        const game = gameRaw === "dota2" ? "dota2" : "cs2";
-        try {
-          // Preview never sends a saved secret back to the renderer DOM.
-          const cfg = generateValveGsiConfig({
-            game,
-            port: config.value.tacticalOfficer.valveGsi.port,
-            token: "",
-          });
-          return { ok: true, config: cfg };
-        } catch (error) {
-          return {
-            ok: false,
-            error: error instanceof Error ? error.message : String(error),
-          };
-        }
-      },
-    );
-
-    ipcMain.handle(
-      "tactical:save-gsi-config",
-      async (
-        event,
-        raw: unknown,
-      ): Promise<
-        { ok: true; path: string; canceled: false } | { ok: false; canceled: boolean; error?: string }
-      > => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const gameRaw =
-          typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>)["game"] : null;
-        const game = gameRaw === "dota2" ? "dota2" : "cs2";
-        const cur = config.value.tacticalOfficer.valveGsi;
-        const cfg = generateValveGsiConfig({
-          game,
-          port: cur.port,
-          token: cur.authToken,
-        });
-        const owner = settingsWindow && !settingsWindow.isDestroyed() ? settingsWindow : undefined;
-        const saveOptions: Electron.SaveDialogOptions = {
-          title:
-            game === "cs2"
-              ? "Save CS2 Game State Integration Config"
-              : "Save Dota 2 Game State Integration Config",
-          defaultPath: cfg.filename,
-          filters: [{ name: "Valve Config (*.cfg)", extensions: ["cfg"] }],
-        };
-        const chosen = owner
-          ? await dialog.showSaveDialog(owner, saveOptions)
-          : await dialog.showSaveDialog(saveOptions);
-        if (chosen.canceled || !chosen.filePath) {
-          return { ok: false, canceled: true };
-        }
-        if (isInside(resolve(chosen.filePath), resolve(dataDir()))) {
-          return {
-            ok: false,
-            canceled: false,
-            error: "Refused to write a plain .cfg file inside Astra's sealed data folder. Choose your game's cfg folder instead.",
-          };
-        }
-        try {
-          await writeFileDurably(chosen.filePath, Buffer.from(cfg.content, "utf8"));
-          return { ok: true, path: chosen.filePath, canceled: false };
-        } catch (error) {
-          return {
-            ok: false,
-            canceled: false,
-            error: error instanceof Error ? error.message : String(error),
-          };
-        }
-      },
-    );
-
-    ipcMain.handle(
-      "windowsAgent:probe",
-      async (
-        event,
-      ): Promise<
-        { ok: true; status: WindowsAgentPlatformStatus; view: SettingsView } | { ok: false; error: string }
-      > => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const ctrl = deps.windowsAgentPlatform?.() ?? null;
-        if (!ctrl) {
-          const fallback =
-            deps.windowsAgentPlatformStatus?.() ??
-            createOffWindowsAgentPlatformStatus(config.value.windowsAgentPlatform);
-          return { ok: true, status: fallback, view: settingsView() };
-        }
-        try {
-          const status = await ctrl.probe();
-          sendWindowsAgentStatus(status);
-          return { ok: true, status, view: settingsView() };
-        } catch (error) {
-          return { ok: false, error: error instanceof Error ? error.message : String(error) };
-        }
-      },
-    );
-
-    ipcMain.handle(
-      "windowsAgent:discover-connectors",
-      async (
-        event,
-      ): Promise<
-        { ok: true; status: WindowsAgentPlatformStatus; view: SettingsView } | { ok: false; error: string }
-      > => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const ctrl = deps.windowsAgentPlatform?.() ?? null;
-        if (!ctrl) {
-          return { ok: false, error: "Windows Agent Platform controller is not initialized." };
-        }
-        try {
-          const status = await ctrl.discoverConnectors();
-          sendWindowsAgentStatus(status);
-          return { ok: true, status, view: settingsView() };
-        } catch (error) {
-          return { ok: false, error: error instanceof Error ? error.message : String(error) };
-        }
-      },
-    );
-
-    ipcMain.handle(
-      "windowsAgent:set-connector-approval",
-      async (
-        event,
-        raw: unknown,
-      ): Promise<
-        { ok: true; status: WindowsAgentPlatformStatus; view: SettingsView } | { ok: false; error: string }
-      > => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const rec = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
-        const connectorId =
-          typeof rec["connectorId"] === "string" ? rec["connectorId"].trim().toLowerCase() : "";
-        if (!connectorId || connectorId.length > 120) {
-          return { ok: false, error: "Invalid Windows ODR connector ID." };
-        }
-        const approved = rec["approved"] === true;
-        try {
-          const cur = config.value.windowsAgentPlatform;
-          const nextSet = new Set(cur.approvedConnectorIds.map((id) => id.trim().toLowerCase()));
-          if (approved) {
-            if (nextSet.size >= MAX_APPROVED_ODR_CONNECTORS && !nextSet.has(connectorId)) {
-              return {
-                ok: false,
-                error: `At most ${MAX_APPROVED_ODR_CONNECTORS} Windows ODR connectors may be approved.`,
-              };
-            }
-            nextSet.add(connectorId);
-          } else {
-            nextSet.delete(connectorId);
-          }
-          await config.update({
-            windowsAgentPlatform: {
-              ...cur,
-              approvedConnectorIds: [...nextSet],
-            },
-          });
-          await deps.onWindowsAgentPlatformChanged?.();
-          const status =
-            deps.windowsAgentPlatformStatus?.() ??
-            createOffWindowsAgentPlatformStatus(config.value.windowsAgentPlatform);
-          sendWindowsAgentStatus(status);
-          return { ok: true, status, view: settingsView() };
-        } catch (error) {
-          return { ok: false, error: error instanceof Error ? error.message : String(error) };
-        }
-      },
-    );
-
-    ipcMain.handle(
-      "windowsAgent:preview-manifest",
-      (
-        event,
-      ): { ok: true; preview: OdrManifestPreviewResult } | { ok: false; error: string } => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        try {
-          const ctrl = deps.windowsAgentPlatform?.() ?? null;
-          if (ctrl) {
-            return { ok: true, preview: ctrl.previewManifest() };
-          }
-          const mc = config.value.listeners.mcpServer;
-          const built = buildAstraOdrManifest({
-            serverId: config.value.windowsAgentPlatform.outboundServerId,
-            mcpHost: mc.host,
-            mcpPort: mc.port,
-            outboundMcpEnabled: mc.enabled,
-            outboundMcpHasToken: mc.bearerToken.trim().length >= 32,
-          });
-          return {
-            ok: true,
-            preview: {
-              ok: true,
-              serverId: built.serverId,
-              filename: built.filename,
-              manifestJson: built.manifestJson,
-              msixExtensionXml: built.msixExtensionXml,
-              cliRegisterCommand: built.cliRegisterCommand,
-              cliUnregisterCommand: built.cliUnregisterCommand,
-              requiresLoopbackMcpServer: built.requiresLoopbackMcpServer,
-              outboundMcpReady: built.outboundMcpReady,
-              note: built.note,
-            },
-          };
-        } catch (error) {
-          return { ok: false, error: error instanceof Error ? error.message : String(error) };
-        }
-      },
-    );
-
-    ipcMain.handle(
-      "windowsAgent:export-manifest",
-      async (
-        event,
-      ): Promise<
-        { ok: true; path: string; bytes: number; canceled: false } | { ok: false; canceled: boolean; error?: string }
-      > => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const mc = config.value.listeners.mcpServer;
-        const built = buildAstraOdrManifest({
-          serverId: config.value.windowsAgentPlatform.outboundServerId,
-          mcpHost: mc.host,
-          mcpPort: mc.port,
-          outboundMcpEnabled: mc.enabled,
-          outboundMcpHasToken: mc.bearerToken.trim().length >= 32,
-        });
-        const owner = settingsWindow && !settingsWindow.isDestroyed() ? settingsWindow : undefined;
-        const saveOptions: Electron.SaveDialogOptions = {
-          title: "Export Windows ODR MCP Manifest",
-          defaultPath: built.filename,
-          filters: [{ name: "ODR Manifest JSON (*.json)", extensions: ["json"] }],
-        };
-        const chosen = owner
-          ? await dialog.showSaveDialog(owner, saveOptions)
-          : await dialog.showSaveDialog(saveOptions);
-        if (chosen.canceled || !chosen.filePath) {
-          return { ok: false, canceled: true };
-        }
-        if (isInside(resolve(chosen.filePath), resolve(dataDir()))) {
-          return {
-            ok: false,
-            canceled: false,
-            error:
-              "Refused to write a plain ODR manifest inside Astra's sealed data folder. Choose a folder outside dataDir.",
-          };
-        }
-        try {
-          const written = await writeOdrManifestDurably(chosen.filePath, built.manifest, {
-            dataDir: dataDir(),
-          });
-          return { ok: true, path: written.path, bytes: written.bytes, canceled: false };
-        } catch (error) {
-          return {
-            ok: false,
-            canceled: false,
-            error: error instanceof Error ? error.message : String(error),
-          };
-        }
-      },
-    );
-
-    ipcMain.handle(
-      "windowsAgent:register-outbound",
-      async (
-        event,
-      ): Promise<
-        { ok: true; result: OdrRegistrationActionResult; view: SettingsView } | { ok: false; error: string }
-      > => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const ctrl = deps.windowsAgentPlatform?.() ?? null;
-        if (!ctrl) {
-          return { ok: false, error: "Windows Agent Platform controller is not initialized." };
-        }
-        try {
-          const result = await ctrl.registerOutbound();
-          return { ok: true, result, view: settingsView() };
-        } catch (error) {
-          return { ok: false, error: error instanceof Error ? error.message : String(error) };
-        }
-      },
-    );
-
-    ipcMain.handle(
-      "windowsAgent:unregister-outbound",
-      async (
-        event,
-      ): Promise<
-        { ok: true; result: OdrRegistrationActionResult; view: SettingsView } | { ok: false; error: string }
-      > => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const ctrl = deps.windowsAgentPlatform?.() ?? null;
-        if (!ctrl) {
-          return { ok: false, error: "Windows Agent Platform controller is not initialized." };
-        }
-        try {
-          const result = await ctrl.unregisterOutbound();
-          return { ok: true, result, view: settingsView() };
-        } catch (error) {
-          return { ok: false, error: error instanceof Error ? error.message : String(error) };
-        }
-      },
-    );
-
-    ipcMain.handle(
-      "windowsAgent:verify-outbound",
-      async (
-        event,
-      ): Promise<
-        { ok: true; result: OdrRegistrationActionResult; view: SettingsView } | { ok: false; error: string }
-      > => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const ctrl = deps.windowsAgentPlatform?.() ?? null;
-        if (!ctrl) {
-          return { ok: false, error: "Windows Agent Platform controller is not initialized." };
-        }
-        try {
-          const result = await ctrl.verifyOutbound();
-          return { ok: true, result, view: settingsView() };
-        } catch (error) {
-          return { ok: false, error: error instanceof Error ? error.message : String(error) };
-        }
-      },
-    );
-
-    const runCustomBrain = async <M extends CustomBrainRpcMethod>(
-      method: M,
-      params: CustomBrainRpcMap[M]["request"],
-      onProgress?: (progress: CustomBrainDownloadProgressView) => void,
-    ): Promise<CustomBrainRpcMap[M]["response"]> => {
-      if (deps.customBrainCall) {
-        return deps.customBrainCall(method, params, onProgress);
-      }
-      const mgr = deps.customBrainManager?.() ?? null;
-      const gov = deps.resourceGovernor?.() ?? null;
-      switch (method) {
-        case CUSTOM_BRAIN_RPC_METHODS.list: {
-          if (mgr) return mgr.list() as CustomBrainRpcMap[M]["response"];
-          return {
-            activeCustomBrainId: config.value.customBrain.activeCustomBrainId,
-            models: config.value.customBrain.models.map((entry) => ({
-              entry,
-              active: config.value.customBrain.activeCustomBrainId === entry.id,
-              onDisk: true,
-              missingShards: [],
-            })),
-          } as CustomBrainRpcMap[M]["response"];
-        }
-        case CUSTOM_BRAIN_RPC_METHODS.inspectHf: {
-          if (!mgr) throw new Error("CustomBrainModelManager is not initialized.");
-          const req = params as CustomBrainInspectHfRequest;
-          return (await mgr.inspectHf({
-            source: req.source,
-            ...(req.expectedSha256 ? { expectedSha256: req.expectedSha256 } : {}),
-          })) as CustomBrainRpcMap[M]["response"];
-        }
-        case CUSTOM_BRAIN_RPC_METHODS.importHf: {
-          if (!mgr) throw new Error("CustomBrainModelManager is not initialized.");
-          const req = params as CustomBrainImportHfRequest;
-          if (req.userConsented !== true) {
-            throw new Error(
-              "Explicit user consent is required before downloading a custom Hugging Face model.",
-            );
-          }
-          const entry = await mgr.importHf({
-            source: req.source,
-            userConsented: true,
-            ...(req.id ? { id: req.id } : {}),
-            ...(req.label ? { label: req.label } : {}),
-            ...(req.expectedSha256 ? { expectedSha256: req.expectedSha256 } : {}),
-            ...(req.expectedShardSha256s ? { expectedShardSha256s: req.expectedShardSha256s } : {}),
-            ...(req.verifyLfsEtag !== undefined ? { verifyLfsEtag: req.verifyLfsEtag } : {}),
-            ...(req.activate !== undefined ? { activate: req.activate } : {}),
-            ...(req.cleanupPartialOnAbort !== undefined
-              ? { cleanupPartialOnAbort: req.cleanupPartialOnAbort }
-              : {}),
-            ...(req.notes ? { notes: req.notes } : {}),
-            ...(onProgress ? { onProgress } : {}),
-          });
-          return { entry } as CustomBrainRpcMap[M]["response"];
-        }
-        case CUSTOM_BRAIN_RPC_METHODS.remove: {
-          if (!mgr) throw new Error("CustomBrainModelManager is not initialized.");
-          const req = params as CustomBrainRemoveRequest;
-          return (await mgr.remove(req.id, {
-            deleteFiles: req.deleteFiles === true,
-          })) as CustomBrainRpcMap[M]["response"];
-        }
-        case CUSTOM_BRAIN_RPC_METHODS.bindLocal: {
-          if (!mgr) throw new Error("CustomBrainModelManager is not initialized.");
-          const req = params as CustomBrainBindLocalRequest;
-          const entry = await mgr.bindLocalGguf({
-            filePath: req.filePath,
-            ...(req.id ? { id: req.id } : {}),
-            ...(req.label ? { label: req.label } : {}),
-            ...(req.expectedSha256 ? { expectedSha256: req.expectedSha256 } : {}),
-            ...(req.activate !== undefined ? { activate: req.activate } : {}),
-            ...(req.notes ? { notes: req.notes } : {}),
-          });
-          return { entry } as CustomBrainRpcMap[M]["response"];
-        }
-        case CUSTOM_BRAIN_RPC_METHODS.bindEndpoint: {
-          if (!mgr) throw new Error("CustomBrainModelManager is not initialized.");
-          const req = params as CustomBrainBindEndpointRequest;
-          let notes = req.notes?.trim() || "";
-          if (req.apiKeyEnv !== undefined && req.apiKeyEnv.trim() !== "") {
-            const envVar = req.apiKeyEnv.trim();
-            if (!isSafeEnvVarName(envVar)) {
-              throw new Error(
-                `Invalid apiKeyEnv "${envVar}": must be an environment variable name (A-Z, 0-9, _), never a raw secret key.`,
-              );
-            }
-            const tag = `API key env: ${envVar}`;
-            notes = notes ? `${notes} | ${tag}` : tag;
-          }
-          const entry = await mgr.bindEnterpriseEndpoint({
-            baseUrl: req.baseUrl,
-            modelId: req.modelId,
-            ...(req.id ? { id: req.id } : {}),
-            ...(req.label ? { label: req.label } : {}),
-            ...(req.recommendedMinVramGb !== undefined
-              ? { recommendedMinVramGb: req.recommendedMinVramGb }
-              : {}),
-            ...(req.activate !== undefined ? { activate: req.activate } : {}),
-            ...(notes ? { notes } : {}),
-          });
-          const locality = classifyEndpointLocality(entry.baseUrl ?? req.baseUrl);
-          return { entry, locality } as CustomBrainRpcMap[M]["response"];
-        }
-        case CUSTOM_BRAIN_RPC_METHODS.setActive: {
-          if (!mgr) throw new Error("CustomBrainModelManager is not initialized.");
-          const req = params as CustomBrainSetActiveRequest;
-          const entry = await mgr.setActive(req.id);
-          return {
-            activeCustomBrainId: entry?.id ?? null,
-            entry,
-          } as CustomBrainRpcMap[M]["response"];
-        }
-        case CUSTOM_BRAIN_RPC_METHODS.recommendProfile: {
-          if (!gov) throw new Error("ResourceGovernor is not initialized.");
-          const req = (params ?? {}) as HardwareRecommendProfileRequest;
-          const requestedProfile = isVramBudgetProfileSetting(req.vramBudgetProfile)
-            ? req.vramBudgetProfile
-            : undefined;
-          if (req.apply === true) {
-            const nextProfile = requestedProfile ?? config.value.hardware.vramBudgetProfile;
-            const nextCpuCap =
-              typeof req.cpuRamCapMb === "number" &&
-              Number.isFinite(req.cpuRamCapMb) &&
-              req.cpuRamCapMb >= 0
-                ? Math.trunc(req.cpuRamCapMb)
-                : config.value.hardware.cpuRamCapMb;
-            await config.update({
-              hardware: {
-                vramBudgetProfile: nextProfile,
-                cpuRamCapMb: nextCpuCap,
-              },
-            });
-            gov.setVramBudgetProfile(() => config.value.hardware.vramBudgetProfile);
-          }
-          return {
-            configuredProfile: config.value.hardware.vramBudgetProfile,
-            configuredCpuRamCapMb: config.value.hardware.cpuRamCapMb,
-            recommendation: gov.recommendProfile(requestedProfile),
-            snapshot: gov.getSnapshot(),
-          } as CustomBrainRpcMap[M]["response"];
-        }
-      }
-    };
-
-    ipcMain.handle(
-      CUSTOM_BRAIN_IPC_CHANNELS.list,
-      async (event): Promise<CustomBrainIpcEnvelope<CustomBrainListResponse, SettingsView>> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        try {
-          const data = await runCustomBrain(CUSTOM_BRAIN_RPC_METHODS.list, {});
-          return { ok: true, data, view: settingsView() };
-        } catch (error) {
-          return { ok: false, error: error instanceof Error ? error.message : String(error) };
-        }
-      },
-    );
-
-    ipcMain.handle(
-      CUSTOM_BRAIN_IPC_CHANNELS.inspectHf,
-      async (
-        event,
-        raw: unknown,
-      ): Promise<CustomBrainIpcEnvelope<CustomBrainInspectHfResponse, SettingsView>> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        if (!raw || typeof raw !== "object") {
-          return { ok: false, error: "Invalid inspectHf request." };
-        }
-        try {
-          const data = await runCustomBrain(
-            CUSTOM_BRAIN_RPC_METHODS.inspectHf,
-            raw as CustomBrainInspectHfRequest,
-          );
-          return { ok: true, data, view: settingsView() };
-        } catch (error) {
-          return { ok: false, error: error instanceof Error ? error.message : String(error) };
-        }
-      },
-    );
-
-    ipcMain.handle(
-      CUSTOM_BRAIN_IPC_CHANNELS.importHf,
-      async (
-        event,
-        raw: unknown,
-      ): Promise<CustomBrainIpcEnvelope<CustomBrainImportHfResponse, SettingsView>> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        if (deps.encryptionLockState?.()?.locked) {
-          return { ok: false, error: "Encrypted storage is currently locked." };
-        }
-        if (!raw || typeof raw !== "object") {
-          return { ok: false, error: "Invalid importHf request." };
-        }
-        const req = raw as CustomBrainImportHfRequest;
-        if (req.userConsented !== true) {
-          return {
-            ok: false,
-            error:
-              "Explicit user consent is required before downloading a custom Hugging Face model.",
-          };
-        }
-        try {
-          const data = await runCustomBrain(
-            CUSTOM_BRAIN_RPC_METHODS.importHf,
-            req,
-            (progress) => sendCustomBrainDownloadProgress(progress),
-          );
-          deps.onCustomBrainChanged?.();
-          deps.rebuildTrayMenu();
-          return { ok: true, data, view: settingsView() };
-        } catch (error) {
-          return { ok: false, error: error instanceof Error ? error.message : String(error) };
-        }
-      },
-    );
-
-    ipcMain.handle(
-      CUSTOM_BRAIN_IPC_CHANNELS.remove,
-      async (
-        event,
-        raw: unknown,
-      ): Promise<CustomBrainIpcEnvelope<CustomBrainRemoveResponse, SettingsView>> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        if (deps.encryptionLockState?.()?.locked) {
-          return { ok: false, error: "Encrypted storage is currently locked." };
-        }
-        if (!raw || typeof raw !== "object") {
-          return { ok: false, error: "Invalid remove request." };
-        }
-        try {
-          const data = await runCustomBrain(
-            CUSTOM_BRAIN_RPC_METHODS.remove,
-            raw as CustomBrainRemoveRequest,
-          );
-          deps.onCustomBrainChanged?.();
-          deps.rebuildTrayMenu();
-          return { ok: true, data, view: settingsView() };
-        } catch (error) {
-          return { ok: false, error: error instanceof Error ? error.message : String(error) };
-        }
-      },
-    );
-
-    ipcMain.handle(
-      CUSTOM_BRAIN_IPC_CHANNELS.bindLocal,
-      async (
-        event,
-        raw: unknown,
-      ): Promise<CustomBrainIpcEnvelope<CustomBrainBindLocalResponse, SettingsView>> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        if (deps.encryptionLockState?.()?.locked) {
-          return { ok: false, error: "Encrypted storage is currently locked." };
-        }
-        if (!raw || typeof raw !== "object") {
-          return { ok: false, error: "Invalid bindLocal request." };
-        }
-        try {
-          const data = await runCustomBrain(
-            CUSTOM_BRAIN_RPC_METHODS.bindLocal,
-            raw as CustomBrainBindLocalRequest,
-          );
-          deps.onCustomBrainChanged?.();
-          deps.rebuildTrayMenu();
-          return { ok: true, data, view: settingsView() };
-        } catch (error) {
-          return { ok: false, error: error instanceof Error ? error.message : String(error) };
-        }
-      },
-    );
-
-    ipcMain.handle(
-      CUSTOM_BRAIN_IPC_CHANNELS.bindEndpoint,
-      async (
-        event,
-        raw: unknown,
-      ): Promise<CustomBrainIpcEnvelope<CustomBrainBindEndpointResponse, SettingsView>> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        if (deps.encryptionLockState?.()?.locked) {
-          return { ok: false, error: "Encrypted storage is currently locked." };
-        }
-        if (!raw || typeof raw !== "object") {
-          return { ok: false, error: "Invalid bindEndpoint request." };
-        }
-        try {
-          const data = await runCustomBrain(
-            CUSTOM_BRAIN_RPC_METHODS.bindEndpoint,
-            raw as CustomBrainBindEndpointRequest,
-          );
-          deps.onCustomBrainChanged?.();
-          deps.rebuildTrayMenu();
-          return { ok: true, data, view: settingsView() };
-        } catch (error) {
-          return { ok: false, error: error instanceof Error ? error.message : String(error) };
-        }
-      },
-    );
-
-    ipcMain.handle(
-      CUSTOM_BRAIN_IPC_CHANNELS.setActive,
-      async (
-        event,
-        raw: unknown,
-      ): Promise<CustomBrainIpcEnvelope<CustomBrainSetActiveResponse, SettingsView>> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        if (deps.encryptionLockState?.()?.locked) {
-          return { ok: false, error: "Encrypted storage is currently locked." };
-        }
-        if (!raw || typeof raw !== "object") {
-          return { ok: false, error: "Invalid setActive request." };
-        }
-        try {
-          const data = await runCustomBrain(
-            CUSTOM_BRAIN_RPC_METHODS.setActive,
-            raw as CustomBrainSetActiveRequest,
-          );
-          deps.onCustomBrainChanged?.();
-          deps.rebuildTrayMenu();
-          return { ok: true, data, view: settingsView() };
-        } catch (error) {
-          return { ok: false, error: error instanceof Error ? error.message : String(error) };
-        }
-      },
-    );
-
-    ipcMain.handle(
-      CUSTOM_BRAIN_IPC_CHANNELS.vramProfile,
-      async (
-        event,
-        raw?: unknown,
-      ): Promise<CustomBrainIpcEnvelope<HardwareRecommendProfileResponse, SettingsView>> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const req =
-          raw && typeof raw === "object" ? (raw as HardwareRecommendProfileRequest) : {};
-        if (req.apply === true && deps.encryptionLockState?.()?.locked) {
-          return { ok: false, error: "Encrypted storage is currently locked." };
-        }
-        try {
-          const data = await runCustomBrain(CUSTOM_BRAIN_RPC_METHODS.recommendProfile, req);
-          if (req.apply === true) {
-            deps.onCustomBrainChanged?.();
-            deps.rebuildTrayMenu();
-          }
-          return { ok: true, data, view: settingsView() };
-        } catch (error) {
-          return { ok: false, error: error instanceof Error ? error.message : String(error) };
-        }
-      },
-    );
-
     const assertDataUnlocked = (actionLabel: string): void => {
       const lock = deps.encryptionLockState?.();
       if (lock?.locked) {
@@ -4516,738 +2201,132 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         );
       }
     };
+    const isDataLocked = (): boolean => Boolean(deps.encryptionLockState?.()?.locked);
 
-    const buildDailyRitualsView = (): DailyRitualsStatusView => {
-      const dr = deps.dailyRituals?.() ?? null;
-      const cfg = config.value.dailyRituals;
-      return {
-        config: dr?.getConfig() ?? {
-          morningHelloEnabled: cfg.morningHelloEnabled,
-          eodWrapUpEnabled: cfg.eodWrapUpEnabled,
-          milestoneCallbacksEnabled: cfg.milestoneCallbacksEnabled,
-          gameLullBanterEnabled: cfg.gameLullBanterEnabled,
-          morningWindow: { startHour: cfg.morningStartHour, endHour: cfg.morningEndHour },
-          eodWindow: { startHour: cfg.eodStartHour, endHour: cfg.eodEndHour },
-          gameBanterCooldownMs: 15 * 60_000,
-          maxBanterPerSession: 3,
-        },
-        scrapbook: dr?.listScrapbook() ?? [],
-        daysTogether:
-          dr?.daysTogether() ??
-          daysAboard(config.value.firstMetAt ?? new Date().toISOString(), new Date()),
-        openLoopsCount: deps.openLoops?.()?.listActive().length ?? 0,
-      };
-    };
-
-    const resolveDailyRitualsView = async (): Promise<DailyRitualsStatusView> => {
-      const dr = deps.dailyRituals?.() ?? null;
-      if (dr) return buildDailyRitualsView();
-      const remote = deps.attachedClient?.() ?? null;
-      if (remote) {
-        const res = await remote
-          .call<Partial<DailyRitualsStatusView>>("dailyRituals.status", {})
-          .catch(() => null);
-        if (res && res.config) {
-          return {
-            config: res.config,
-            scrapbook: Array.isArray(res.scrapbook) ? res.scrapbook : [],
-            daysTogether:
-              typeof res.daysTogether === "number"
-                ? res.daysTogether
-                : daysAboard(config.value.firstMetAt ?? new Date().toISOString(), new Date()),
-            openLoopsCount: typeof res.openLoopsCount === "number" ? res.openLoopsCount : 0,
-          };
-        }
-      }
-      return buildDailyRitualsView();
-    };
-
-    ipcMain.handle(
-      "settings:daily-rituals-status",
-      async (event): Promise<DailyRitualsStatusView> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        return resolveDailyRitualsView();
+    registerVoiceHardwareIpc({
+      config,
+      assertSettingsWindow,
+      settingsView,
+      reach: deps.reach,
+      board: deps.board,
+      getStationAccountAtRest: () => stationAccountAtRest,
+      rereadStationAccount,
+      clearResetAsked: () => {
+        resetAsked = null;
       },
-    );
+      micHotplugState: deps.micHotplugState,
+      selectMicDevice: deps.selectMicDevice,
+      callHushingState: deps.callHushingState,
+      expressiveTtsStatus: deps.expressiveTtsStatus,
+    });
 
-    ipcMain.handle(
-      "settings:daily-rituals-configure",
-      async (event, rawPatch?: unknown): Promise<DailyRitualsStatusView> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        assertDataUnlocked("updating daily rituals");
-        const patchRec =
-          rawPatch && typeof rawPatch === "object" && !Array.isArray(rawPatch)
-            ? (rawPatch as Record<string, unknown>)
-            : {};
-        const patch = patchRec as DailyRitualsSettingsPatch;
-        const rawMorningWindow =
-          patchRec["morningWindow"] &&
-          typeof patchRec["morningWindow"] === "object" &&
-          !Array.isArray(patchRec["morningWindow"])
-            ? (patchRec["morningWindow"] as Record<string, unknown>)
-            : null;
-        const rawEodWindow =
-          patchRec["eodWindow"] &&
-          typeof patchRec["eodWindow"] === "object" &&
-          !Array.isArray(patchRec["eodWindow"])
-            ? (patchRec["eodWindow"] as Record<string, unknown>)
-            : null;
-        const cur = config.value.dailyRituals;
-        const clampHour = (val: unknown, fallback: number): number =>
-          typeof val === "number" && Number.isInteger(val) && val >= 0 && val <= 23 ? val : fallback;
-        const next = {
-          morningHelloEnabled:
-            typeof patch.morningHelloEnabled === "boolean"
-              ? patch.morningHelloEnabled
-              : cur.morningHelloEnabled,
-          eodWrapUpEnabled:
-            typeof patch.eodWrapUpEnabled === "boolean"
-              ? patch.eodWrapUpEnabled
-              : cur.eodWrapUpEnabled,
-          milestoneCallbacksEnabled:
-            typeof patch.milestoneCallbacksEnabled === "boolean"
-              ? patch.milestoneCallbacksEnabled
-              : cur.milestoneCallbacksEnabled,
-          gameLullBanterEnabled:
-            typeof patch.gameLullBanterEnabled === "boolean"
-              ? patch.gameLullBanterEnabled
-              : cur.gameLullBanterEnabled,
-          morningStartHour: clampHour(
-            patch.morningStartHour ?? rawMorningWindow?.["startHour"],
-            cur.morningStartHour,
-          ),
-          morningEndHour: clampHour(
-            patch.morningEndHour ?? rawMorningWindow?.["endHour"],
-            cur.morningEndHour,
-          ),
-          eodStartHour: clampHour(
-            patch.eodStartHour ?? rawEodWindow?.["startHour"],
-            cur.eodStartHour,
-          ),
-          eodEndHour: clampHour(
-            patch.eodEndHour ?? rawEodWindow?.["endHour"],
-            cur.eodEndHour,
-          ),
-        };
-        await config.update({ dailyRituals: next });
-        const dr = deps.dailyRituals?.() ?? null;
-        if (dr) {
-          dr.configure({
-            morningHelloEnabled: next.morningHelloEnabled,
-            eodWrapUpEnabled: next.eodWrapUpEnabled,
-            milestoneCallbacksEnabled: next.milestoneCallbacksEnabled,
-            gameLullBanterEnabled: next.gameLullBanterEnabled,
-            morningWindow: { startHour: next.morningStartHour, endHour: next.morningEndHour },
-            eodWindow: { startHour: next.eodStartHour, endHour: next.eodEndHour },
-          });
-          return buildDailyRitualsView();
-        }
-        const remote = deps.attachedClient?.() ?? null;
-        if (remote) {
-          await remote.call("dailyRituals.configure", {
-            morningHelloEnabled: next.morningHelloEnabled,
-            eodWrapUpEnabled: next.eodWrapUpEnabled,
-            milestoneCallbacksEnabled: next.milestoneCallbacksEnabled,
-            gameLullBanterEnabled: next.gameLullBanterEnabled,
-            morningStartHour: next.morningStartHour,
-            morningEndHour: next.morningEndHour,
-            eodStartHour: next.eodStartHour,
-            eodEndHour: next.eodEndHour,
-            morningWindow: { startHour: next.morningStartHour, endHour: next.morningEndHour },
-            eodWindow: { startHour: next.eodStartHour, endHour: next.eodEndHour },
-          });
-          return resolveDailyRitualsView();
-        }
-        return buildDailyRitualsView();
-      },
-    );
+    registerCompanionSoulIpc({
+      config,
+      assertSettingsWindow,
+      assertDataUnlocked,
+      getSettingsWindow: () => settingsWindow,
+      settingsView,
+      memoryStore: deps.memoryStore,
+      recall: deps.recall,
+      loadCharacterBundle: deps.loadCharacterBundle,
+      onCharacterChanged: deps.onCharacterChanged,
+      onCharacterReset: deps.onCharacterReset,
+      onMemoryChanged: deps.onMemoryChanged,
+      episodicGraph: deps.episodicGraph,
+      dailyRituals: deps.dailyRituals,
+      openLoops: deps.openLoops,
+      attachedClient: deps.attachedClient,
+      encryptedStore: deps.encryptedStore,
+      dataDir: deps.dataDir,
+      workspaceDir: deps.workspaceDir,
+    });
 
-    ipcMain.handle(
-      "settings:scrapbook-delete",
-      async (event, raw?: unknown): Promise<{ deleted: boolean; view: DailyRitualsStatusView }> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        assertDataUnlocked("deleting scrapbook entries");
-        const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
-        const id = typeof rec["id"] === "string" ? rec["id"].trim() : "";
-        const dr = deps.dailyRituals?.() ?? null;
-        if (dr) {
-          const deleted = id ? await dr.deleteScrapbookEntry(id) : false;
-          return { deleted, view: buildDailyRitualsView() };
-        }
-        const remote = deps.attachedClient?.() ?? null;
-        if (remote) {
-          const res = await remote.call<{ deleted?: boolean }>("dailyRituals.deleteScrapbookEntry", {
-            id,
-          });
-          return { deleted: res?.deleted === true, view: await resolveDailyRitualsView() };
-        }
-        throw new Error("Daily rituals scrapbook is unavailable while Astra is still starting.");
-      },
-    );
+    registerCloudCascadeIpc({
+      config,
+      assertSettingsWindow,
+      assertDataUnlocked,
+      isDataLocked,
+      settingsView,
+      engine: deps.engine,
+      chooseBrain: deps.chooseBrain,
+      allowHelperModel: deps.allowHelperModel,
+      allowRecallModel: deps.allowRecallModel,
+      visionSidecar: deps.visionSidecar,
+      probeFetch: deps.probeFetch,
+      checkConnectivity: deps.checkConnectivity,
+      replayOfflineOutbox: deps.replayOfflineOutbox,
+      resourceGovernor: deps.resourceGovernor,
+      customBrainManager: deps.customBrainManager,
+      customBrainCall: deps.customBrainCall,
+      onCustomBrainChanged: deps.onCustomBrainChanged,
+      cloudProfileCard: deps.cloudProfileCard,
+      attachedClient: deps.attachedClient,
+      sendDownloadProgress,
+      sendCustomBrainDownloadProgress,
+      rebuildTrayMenu: deps.rebuildTrayMenu,
+    });
 
-    ipcMain.handle(
-      "settings:scrapbook-clear",
-      async (event): Promise<DailyRitualsStatusView> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        assertDataUnlocked("clearing the scrapbook");
-        const dr = deps.dailyRituals?.() ?? null;
-        if (dr) {
-          await dr.clearScrapbook();
-          return buildDailyRitualsView();
-        }
-        const remote = deps.attachedClient?.() ?? null;
-        if (remote) {
-          await remote.call("dailyRituals.clearScrapbook", {});
-          return resolveDailyRitualsView();
-        }
-        throw new Error("Daily rituals scrapbook is unavailable while Astra is still starting.");
-      },
-    );
+    registerMissionRecoveryIpc({
+      config,
+      assertSettingsWindow,
+      assertDataUnlocked,
+      getSettingsWindow: () => settingsWindow,
+      settingsView,
+      board: deps.board,
+      approveMissionRecovery: deps.approveMissionRecovery,
+      rejectMissionRecovery: deps.rejectMissionRecovery,
+      attachedClient: deps.attachedClient,
+      onTacticalOfficerChanged: deps.onTacticalOfficerChanged,
+      windowsAgentPlatform: deps.windowsAgentPlatform,
+      windowsAgentPlatformStatus: deps.windowsAgentPlatformStatus,
+      onWindowsAgentPlatformChanged: deps.onWindowsAgentPlatformChanged,
+      sendWindowsAgentStatus,
+    });
 
-    ipcMain.handle(
-      "settings:episodic-forget-today",
-      async (event, raw?: unknown): Promise<{ deleted: number; sinceIso: string }> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        assertDataUnlocked("forgetting today's episodes");
-        const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
-        const includeRituals = rec["includeRituals"] === true;
-        const graph = deps.episodicGraph?.() ?? null;
-        if (graph) {
-          const res = graph.forgetToday();
-          if (includeRituals && res.sinceIso) {
-            const sinceMs = Date.parse(res.sinceIso);
-            if (Number.isFinite(sinceMs)) {
-              await deps.openLoops?.()?.forgetSince(sinceMs).catch(() => undefined);
-              await deps.dailyRituals?.()?.forgetScrapbookSince(sinceMs).catch(() => undefined);
-            }
-          }
-          return { deleted: res.deletedCount, sinceIso: res.sinceIso };
-        }
-        const remote = deps.attachedClient?.() ?? null;
-        if (remote) {
-          const res = await remote.call<{ deletedCount?: number; sinceIso?: string }>(
-            "episodic.forgetToday",
-            { includeRituals },
-          );
-          return {
-            deleted: typeof res?.deletedCount === "number" ? res.deletedCount : 0,
-            sinceIso: typeof res?.sinceIso === "string" ? res.sinceIso : new Date().toISOString(),
-          };
-        }
-        throw new Error("Episodic memory is unavailable while Astra is still starting.");
-      },
-    );
+    registerSecurityGrantsIpc({
+      config,
+      assertSettingsWindow,
+      assertDataUnlocked,
+      settingsView,
+      encryptionStatusNow,
+      encryptedStore: deps.encryptedStore,
+      encryptionLockState: deps.encryptionLockState,
+      retryUnlockEncryption: deps.retryUnlockEncryption,
+      recoverEncryptionAccess: deps.recoverEncryptionAccess,
+      quarantineLockedData: deps.quarantineLockedData,
+      recoveryTargetKeyring: deps.recoveryTargetKeyring,
+      relaunchAfterRestore: deps.relaunchAfterRestore,
+      onListenersChanged: deps.onListenersChanged,
+      communityKeyStore: deps.communityKeyStore,
+      attachedClient: deps.attachedClient,
+    });
 
-    ipcMain.handle(
-      "settings:episodic-forget-last-hour",
-      async (event, raw?: unknown): Promise<{ deleted: number; sinceIso: string }> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        assertDataUnlocked("forgetting recent episodes");
-        const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
-        const includeRituals = rec["includeRituals"] === true;
-        const graph = deps.episodicGraph?.() ?? null;
-        if (graph) {
-          const res = graph.forgetLastHour();
-          if (includeRituals && res.sinceIso) {
-            const sinceMs = Date.parse(res.sinceIso);
-            if (Number.isFinite(sinceMs)) {
-              await deps.openLoops?.()?.forgetSince(sinceMs).catch(() => undefined);
-              await deps.dailyRituals?.()?.forgetScrapbookSince(sinceMs).catch(() => undefined);
-            }
-          }
-          return { deleted: res.deletedCount, sinceIso: res.sinceIso };
-        }
-        const remote = deps.attachedClient?.() ?? null;
-        if (remote) {
-          const res = await remote.call<{ deletedCount?: number; sinceIso?: string }>(
-            "episodic.forgetLastHour",
-            { includeRituals },
-          );
-          return {
-            deleted: typeof res?.deletedCount === "number" ? res.deletedCount : 0,
-            sinceIso: typeof res?.sinceIso === "string" ? res.sinceIso : new Date().toISOString(),
-          };
-        }
-        throw new Error("Episodic memory is unavailable while Astra is still starting.");
-      },
-    );
-
-    ipcMain.handle(
-      "settings:install-anpack",
-      async (event, raw?: unknown): Promise<CommunityAnpackInstallView> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        assertDataUnlocked("importing community packs");
-        const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
-        let sourceDir = typeof rec["sourceDir"] === "string" ? rec["sourceDir"].trim() : "";
-        const sourceKind: "catalog" | "community" =
-          rec["sourceKind"] === "catalog" ? "catalog" : "community";
-        if (!sourceDir) {
-          const openOpts: Electron.OpenDialogOptions = {
-            title: "Select unpacked .anpack community folder",
-            properties: ["openDirectory"],
-          };
-          const picked = settingsWindow
-            ? await dialog.showOpenDialog(settingsWindow, openOpts)
-            : await dialog.showOpenDialog(openOpts);
-          if (picked.canceled || !picked.filePaths[0]) {
-            return {
-              ok: false,
-              canceled: true,
-              packName: null,
-              kind: null,
-              installedDir: null,
-              untrusted: true,
-              autoApplyAllowed: false,
-              enabledByDefault: false,
-              violations: [],
-            };
-          }
-          sourceDir = picked.filePaths[0];
-        }
-        const installRootDir = join(deps.workspaceDir?.() ?? workspaceDir(), ".agents", "workshop-packs");
-        const installed = await installCommunityAnpack({
-          sourceDir,
-          installRootDir,
-          sourceKind,
-        });
-        // Persona packs are ALWAYS quarantined (`untrusted: true`, `autoApplyAllowed: false`) and NEVER auto-applied.
-        return {
-          ok: installed.ok,
-          packName: installed.manifest?.name ?? null,
-          kind: installed.manifest?.kind ?? null,
-          installedDir: installed.installedDir,
-          untrusted: installed.untrusted,
-          autoApplyAllowed: installed.autoApplyAllowed,
-          enabledByDefault: installed.enabledByDefault,
-          violations: [...installed.violations],
-        };
-      },
-    );
-
-    ipcMain.handle(
-      "settings:doctor-status",
-      async (event): Promise<DoctorReport> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        return runDoctor({
-          fix: false,
-          dataDir: deps.dataDir?.() ?? dataDir(),
-          encryptedStore: deps.encryptedStore?.() ?? null,
-        });
-      },
-    );
-
-    ipcMain.handle(
-      NATIVE_VOICE_IPC_CHANNELS.micHotplugState,
-      (event): MicHotplugState | null => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        return deps.micHotplugState?.() ?? null;
-      },
-    );
-
-    ipcMain.handle(
-      NATIVE_VOICE_IPC_CHANNELS.micDevicePreference,
-      async (event, raw?: unknown): Promise<{ ok: boolean }> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
-        const pref: Partial<MicDevicePreference> = {};
-        if (typeof rec["preferredDeviceId"] === "string") {
-          pref.preferredDeviceId = rec["preferredDeviceId"].trim().slice(0, 200);
-        }
-        if (typeof rec["preferredLabel"] === "string") {
-          pref.preferredLabel = rec["preferredLabel"].trim().slice(0, 200);
-        }
-        if (typeof rec["preferredGroupId"] === "string") {
-          pref.preferredGroupId = rec["preferredGroupId"].trim().slice(0, 200);
-        }
-        if (typeof rec["autoRebind"] === "boolean") {
-          pref.autoRebind = rec["autoRebind"];
-        }
-        await deps.selectMicDevice?.(pref);
-        return { ok: true };
-      },
-    );
-
-    ipcMain.handle(
-      NATIVE_VOICE_IPC_CHANNELS.callHushingState,
-      (event): CallHushingState | null => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        return deps.callHushingState?.() ?? null;
-      },
-    );
-
-    ipcMain.handle(
-      NATIVE_VOICE_IPC_CHANNELS.expressiveTtsStatus,
-      (event): ExpressiveGpuTtsStatus | null => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        return deps.expressiveTtsStatus?.() ?? null;
-      },
-    );
-
-    ipcMain.handle(
-      "settings:cloud-profile-card-get",
-      async (
-        event,
-      ): Promise<{
-        state: CloudProfileCardState | null;
-        preview: CloudProfileCardPreview | null;
-      }> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        const card = deps.cloudProfileCard?.() ?? null;
-        if (card) {
-          return { state: card.getState(), preview: card.previewForCloud() };
-        }
-        const remote = deps.attachedClient?.() ?? null;
-        if (remote) {
-          const [state, preview] = await Promise.all([
-            remote.call<CloudProfileCardState | null>("cloudProfileCard.get", {}).catch(() => null),
-            remote
-              .call<CloudProfileCardPreview | null>("cloudProfileCard.preview", {})
-              .catch(() => null),
-          ]);
-          return { state, preview };
-        }
-        return { state: null, preview: null };
-      },
-    );
-
-    ipcMain.handle(
-      "settings:cloud-profile-card-set",
-      async (
-        event,
-        raw?: unknown,
-      ): Promise<{
-        state: CloudProfileCardState | null;
-        preview: CloudProfileCardPreview | null;
-      }> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        assertDataUnlocked("updating Cloud Profile Card");
-        const rec =
-          raw && typeof raw === "object" && !Array.isArray(raw)
-            ? (raw as Record<string, unknown>)
-            : {};
-        const rawFields =
-          rec["fields"] && typeof rec["fields"] === "object" && !Array.isArray(rec["fields"])
-            ? (rec["fields"] as Record<string, unknown>)
-            : rec;
-        const input: Partial<CloudProfileCardFields> & { enabled?: boolean } = {};
-        if (typeof rec["enabled"] === "boolean") input.enabled = rec["enabled"];
-        if (typeof rawFields["displayName"] === "string") input.displayName = rawFields["displayName"];
-        if (typeof rawFields["tonePreferences"] === "string") {
-          input.tonePreferences = rawFields["tonePreferences"];
-        }
-        if (typeof rawFields["displayPreferences"] === "string") {
-          input.displayPreferences = rawFields["displayPreferences"];
-        }
-        if (typeof rawFields["staticBio"] === "string") input.staticBio = rawFields["staticBio"];
-        const card = deps.cloudProfileCard?.() ?? null;
-        if (card) {
-          const state = await card.setCard(input, { source: "manual_owner_input" });
-          return { state, preview: card.previewForCloud() };
-        }
-        const remote = deps.attachedClient?.() ?? null;
-        if (remote) {
-          return remote.call<{
-            state: CloudProfileCardState | null;
-            preview: CloudProfileCardPreview | null;
-          }>("cloudProfileCard.set", {
-            ...input,
-            source: "manual_owner_input",
-          });
-        }
-        throw new Error("CloudProfileCardStore is not initialized.");
-      },
-    );
-
-    ipcMain.handle(
-      "settings:cloud-profile-card-clear",
-      async (
-        event,
-      ): Promise<{
-        state: CloudProfileCardState | null;
-        preview: CloudProfileCardPreview | null;
-      }> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        assertDataUnlocked("clearing Cloud Profile Card");
-        const card = deps.cloudProfileCard?.() ?? null;
-        if (card) {
-          const state = await card.clear({ source: "manual_owner_input" });
-          return { state, preview: card.previewForCloud() };
-        }
-        const remote = deps.attachedClient?.() ?? null;
-        if (remote) {
-          return remote.call<{
-            state: CloudProfileCardState | null;
-            preview: CloudProfileCardPreview | null;
-          }>("cloudProfileCard.clear", {});
-        }
-        return { state: null, preview: null };
-      },
-    );
-
-    ipcMain.handle(
-      "settings:mission-approve-recovery",
-      async (event, raw?: unknown): Promise<{ ok: boolean; reason?: string }> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        assertDataUnlocked("approving a mission recovery proposal");
-        const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
-        const missionId = typeof rec["missionId"] === "string" ? rec["missionId"].trim() : "";
-        const proposalId = typeof rec["proposalId"] === "string" ? rec["proposalId"].trim() : "";
-        if (!missionId || !proposalId) {
-          return { ok: false, reason: 'Requires "missionId" and "proposalId".' };
-        }
-        if (deps.approveMissionRecovery) {
-          const res = await deps.approveMissionRecovery(missionId, proposalId);
-          return { ok: res.ok, ...(res.reason ? { reason: res.reason } : {}) };
-        }
-        const remote = deps.attachedClient?.() ?? null;
-        if (remote) {
-          return remote.call<{ ok: boolean; reason?: string }>("mission.approveRecoveryProposal", {
-            missionId,
-            proposalId,
-          });
-        }
-        const board = deps.board?.() ?? null;
-        if (board) {
-          const res = await board.approveRecoveryProposal(missionId, proposalId, { from: "pc" });
-          return { ok: res.ok, ...(res.reason ? { reason: res.reason } : {}) };
-        }
-        return { ok: false, reason: "Mission board is not initialized." };
-      },
-    );
-
-    ipcMain.handle(
-      "settings:mission-reject-recovery",
-      async (event, raw?: unknown): Promise<{ ok: boolean }> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        assertDataUnlocked("rejecting a mission recovery proposal");
-        const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
-        const missionId = typeof rec["missionId"] === "string" ? rec["missionId"].trim() : "";
-        const proposalId = typeof rec["proposalId"] === "string" ? rec["proposalId"].trim() : "";
-        if (!missionId || !proposalId) return { ok: false };
-        if (deps.rejectMissionRecovery) {
-          const ok = await deps.rejectMissionRecovery(missionId, proposalId);
-          return { ok };
-        }
-        const remote = deps.attachedClient?.() ?? null;
-        if (remote) {
-          return remote.call<{ ok: boolean }>("mission.rejectRecoveryProposal", {
-            missionId,
-            proposalId,
-          });
-        }
-        const board = deps.board?.() ?? null;
-        if (board) {
-          const ok = await board.rejectRecoveryProposal(missionId, proposalId, { from: "pc" });
-          return { ok };
-        }
-        return { ok: false };
-      },
-    );
-
-    ipcMain.handle(
-      COMMUNITY_PUBLISHER_IPC_CHANNELS.listKeys,
-      async (event, raw?: unknown): Promise<CommunityPublisherKeyView[]> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        assertDataUnlocked("listing community publisher keys");
-        const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
-        const activeOnly = rec["activeOnly"] === true;
-        const store = deps.communityKeyStore?.() ?? null;
-        if (store) return store.listPublisherKeys({ activeOnly });
-        const remote = deps.attachedClient?.() ?? null;
-        if (remote) {
-          return remote.call<CommunityPublisherKeyView[]>(
-            COMMUNITY_PUBLISHER_RPC_METHODS.listKeys,
-            { activeOnly },
-          );
-        }
-        return [];
-      },
-    );
-
-    ipcMain.handle(
-      COMMUNITY_PUBLISHER_IPC_CHANNELS.summary,
-      async (event): Promise<CommunityKeyringSummaryView> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        assertDataUnlocked("reading community publisher keyring summary");
-        const store = deps.communityKeyStore?.() ?? null;
-        if (store) return store.getSummary();
-        const remote = deps.attachedClient?.() ?? null;
-        if (remote) {
-          return remote.call<CommunityKeyringSummaryView>(
-            COMMUNITY_PUBLISHER_RPC_METHODS.summary,
-            {},
-          );
-        }
-        return {
-          sealed: false,
-          scope: "wasm-only",
-          activeKeyCount: 0,
-          revokedKeyCount: 0,
-          expiredKeyCount: 0,
-          devPinCount: 0,
-          keys: [],
-          devPins: [],
-        };
-      },
-    );
-
-    ipcMain.handle(
-      COMMUNITY_PUBLISHER_IPC_CHANNELS.addKey,
-      async (event, raw?: unknown): Promise<CommunityPublisherKeyView> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        assertDataUnlocked("adding community publisher key");
-        const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
-        const label = typeof rec["label"] === "string" ? rec["label"] : "";
-        const publicKeyPem = typeof rec["publicKeyPem"] === "string" ? rec["publicKeyPem"] : "";
-        const expiresAt =
-          typeof rec["expiresAt"] === "string" && rec["expiresAt"].trim()
-            ? rec["expiresAt"].trim()
-            : undefined;
-        const allowedPluginIds = Array.isArray(rec["allowedPluginIds"])
-          ? rec["allowedPluginIds"].filter((v): v is string => typeof v === "string")
-          : undefined;
-        const store = deps.communityKeyStore?.() ?? null;
-        if (store) {
-          return store.addPublisherKey({
-            callerOrigin: "pc-local",
-            label,
-            publicKeyPem,
-            ...(expiresAt ? { expiresAt } : {}),
-            ...(allowedPluginIds && allowedPluginIds.length > 0 ? { allowedPluginIds } : {}),
-          });
-        }
-        const remote = deps.attachedClient?.() ?? null;
-        if (remote) {
-          return remote.call<CommunityPublisherKeyView>(COMMUNITY_PUBLISHER_RPC_METHODS.addKey, {
-            callerOrigin: "pc-local",
-            label,
-            publicKeyPem,
-            ...(expiresAt ? { expiresAt } : {}),
-            ...(allowedPluginIds && allowedPluginIds.length > 0 ? { allowedPluginIds } : {}),
-          });
-        }
-        throw new Error("Community publisher keyring is not initialized.");
-      },
-    );
-
-    ipcMain.handle(
-      COMMUNITY_PUBLISHER_IPC_CHANNELS.revokeKey,
-      async (event, raw?: unknown): Promise<CommunityPublisherKeyView> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        assertDataUnlocked("revoking community publisher key");
-        const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
-        const keyId = typeof rec["keyId"] === "string" ? rec["keyId"] : "";
-        const store = deps.communityKeyStore?.() ?? null;
-        if (store) {
-          return store.revokePublisherKey({ callerOrigin: "pc-local", keyId });
-        }
-        const remote = deps.attachedClient?.() ?? null;
-        if (remote) {
-          return remote.call<CommunityPublisherKeyView>(
-            COMMUNITY_PUBLISHER_RPC_METHODS.revokeKey,
-            { callerOrigin: "pc-local", keyId },
-          );
-        }
-        throw new Error("Community publisher keyring is not initialized.");
-      },
-    );
-
-    ipcMain.handle(
-      COMMUNITY_PUBLISHER_IPC_CHANNELS.removeKey,
-      async (event, raw?: unknown): Promise<{ removed: boolean }> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        assertDataUnlocked("removing community publisher key");
-        const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
-        const keyId = typeof rec["keyId"] === "string" ? rec["keyId"] : "";
-        const store = deps.communityKeyStore?.() ?? null;
-        if (store) {
-          const removed = await store.removePublisherKey({ callerOrigin: "pc-local", keyId });
-          return { removed };
-        }
-        const remote = deps.attachedClient?.() ?? null;
-        if (remote) {
-          return remote.call<{ removed: boolean }>(COMMUNITY_PUBLISHER_RPC_METHODS.removeKey, {
-            callerOrigin: "pc-local",
-            keyId,
-          });
-        }
-        throw new Error("Community publisher keyring is not initialized.");
-      },
-    );
-
-    ipcMain.handle(
-      COMMUNITY_PUBLISHER_IPC_CHANNELS.listDevPins,
-      async (event): Promise<DevUnsignedWasmPinView[]> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        assertDataUnlocked("listing dev-unsigned WASM pins");
-        const store = deps.communityKeyStore?.() ?? null;
-        if (store) return store.listDevUnsignedPins();
-        const remote = deps.attachedClient?.() ?? null;
-        if (remote) {
-          return remote.call<DevUnsignedWasmPinView[]>(
-            COMMUNITY_PUBLISHER_RPC_METHODS.listDevPins,
-            {},
-          );
-        }
-        return [];
-      },
-    );
-
-    ipcMain.handle(
-      COMMUNITY_PUBLISHER_IPC_CHANNELS.pinDevWasm,
-      async (event, raw?: unknown): Promise<DevUnsignedWasmPinView> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        assertDataUnlocked("pinning dev-unsigned WASM plugin");
-        const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
-        const pluginId = typeof rec["pluginId"] === "string" ? rec["pluginId"] : "";
-        const entrySha256 = typeof rec["entrySha256"] === "string" ? rec["entrySha256"] : "";
-        const manifestSha256 =
-          typeof rec["manifestSha256"] === "string" ? rec["manifestSha256"] : "";
-        const store = deps.communityKeyStore?.() ?? null;
-        if (store) {
-          return store.pinDevUnsignedWasm({
-            callerOrigin: "pc-local",
-            pluginId,
-            entrySha256,
-            manifestSha256,
-          });
-        }
-        const remote = deps.attachedClient?.() ?? null;
-        if (remote) {
-          return remote.call<DevUnsignedWasmPinView>(
-            COMMUNITY_PUBLISHER_RPC_METHODS.pinDevWasm,
-            { callerOrigin: "pc-local", pluginId, entrySha256, manifestSha256 },
-          );
-        }
-        throw new Error("Community publisher keyring is not initialized.");
-      },
-    );
-
-    ipcMain.handle(
-      COMMUNITY_PUBLISHER_IPC_CHANNELS.unpinDevWasm,
-      async (event, raw?: unknown): Promise<{ unpinned: boolean }> => {
-        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        assertDataUnlocked("unpinning dev-unsigned WASM plugin");
-        const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
-        const pluginId = typeof rec["pluginId"] === "string" ? rec["pluginId"] : "";
-        const store = deps.communityKeyStore?.() ?? null;
-        if (store) {
-          const unpinned = await store.unpinDevUnsignedWasm({
-            callerOrigin: "pc-local",
-            pluginId,
-          });
-          return { unpinned };
-        }
-        const remote = deps.attachedClient?.() ?? null;
-        if (remote) {
-          return remote.call<{ unpinned: boolean }>(COMMUNITY_PUBLISHER_RPC_METHODS.unpinDevWasm, {
-            callerOrigin: "pc-local",
-            pluginId,
-          });
-        }
-        throw new Error("Community publisher keyring is not initialized.");
-      },
-    );
+    registerConnectorsSyncIpc({
+      config,
+      assertSettingsWindow,
+      isDataLocked,
+      settingsView,
+      connectorsViewNow,
+      syncStatusViewNow,
+      memoryStore: deps.memoryStore,
+      encryptedStore: deps.encryptedStore,
+      connectorManager: deps.connectorManager,
+      onConnectorsChanged: deps.onConnectorsChanged,
+      onMemoryChanged: deps.onMemoryChanged,
+      runDreamingNow: deps.runDreamingNow,
+      listSkills: deps.listSkills,
+      previewMigration: deps.previewMigration,
+      applyMigration: deps.applyMigration,
+      syncPairBegin: deps.syncPairBegin,
+      syncPairCancel: deps.syncPairCancel,
+      syncPairConfirmIncoming: deps.syncPairConfirmIncoming,
+      syncPairRejectIncoming: deps.syncPairRejectIncoming,
+      syncPairJoinStart: deps.syncPairJoinStart,
+      syncPairJoinConfirm: deps.syncPairJoinConfirm,
+      syncPairJoinCancel: deps.syncPairJoinCancel,
+      syncRunNow: deps.syncRunNow,
+      syncUnpairPeer: deps.syncUnpairPeer,
+    });
 
     registerTailscaleMeshIpc({
       station: () => deps.reach()?.station ?? null,

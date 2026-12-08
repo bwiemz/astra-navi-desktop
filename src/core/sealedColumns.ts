@@ -2,7 +2,8 @@ import { createHmac, randomBytes } from "node:crypto";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { SealedFieldRejectedError, type EncryptedStore } from "./encryptedStore.ts";
+import type { EncryptedStore } from "./encryptedStore.ts";
+import { SealedFieldRejectedError } from "./sealedFieldError.ts";
 import type { HerStore } from "./store.ts";
 
 /**

@@ -52,9 +52,11 @@ import {
   writeFlushedFile,
   writeFlushedFileSync,
 } from "./durableFile.ts";
-import { searchableText, tokenize, type Memory } from "./memory.ts";
+import type { Memory } from "./memory.ts";
+import { searchableText, tokenize } from "./memoryText.ts";
 import { meansNoHardLinks, openNoFollow, openNoFollowSync } from "./noFollowOpen.ts";
-import { isInside } from "./riskRules.ts";
+import { isInside } from "./pathHelpers.ts";
+import { SealedFieldRejectedError } from "./sealedFieldError.ts";
 import {
   applyExtraColumns,
   listUnsealedExtraTables,
@@ -769,21 +771,7 @@ export function keySlotsStateFor(dataDir: string, key: Uint8Array): "absent" | "
   return keyMatchesCheck(Buffer.from(key), slots) ? "match" : "stale";
 }
 
-/** Thrown when a sealed column holds plaintext or a ciphertext that belongs to another row. */
-export class SealedFieldRejectedError extends Error {
-  readonly code = "SEALED_FIELD_REJECTED" as const;
-  readonly context: string;
-  constructor(context: string, why: "plaintext" | "foreign", cause?: unknown) {
-    super(
-      why === "plaintext"
-        ? `Rejected an unencrypted value in encrypted column "${context}": it was not written by this store (an older version or tampering).`
-        : `Rejected an encrypted value in "${context}" that does not belong to that row or column.`,
-      cause !== undefined ? { cause } : undefined,
-    );
-    this.name = "SealedFieldRejectedError";
-    this.context = context;
-  }
-}
+export { SealedFieldRejectedError };
 
 /** The AAD context of a turn column, bound to its row so ciphertexts cannot be swapped. */
 export function turnFieldContext(id: number, column: "said" | "reply"): string {

@@ -17,7 +17,7 @@ import type { ActionOutcome } from "./actionLog.ts";
 import {
   AgentQueueManager,
   setDefaultWorkspaceWorkflowRuntime,
-} from "./agentQueue.ts";
+} from "./agentQueueCore.ts";
 import { createTools, pluginExecutorKey, type ToolHost } from "./agentTools.ts";
 import {
   arePathsAllowedByGlobs,
