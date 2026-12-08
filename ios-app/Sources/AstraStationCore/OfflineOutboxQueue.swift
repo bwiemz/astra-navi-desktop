@@ -350,6 +350,9 @@ public actor OfflineOutboxQueue {
         if host == "localhost" || host == "127.0.0.1" || host.hasSuffix(".local") {
             return true
         }
+        if PrivateMeshValidator.isTailscaleMagicDns(host) || PrivateMeshValidator.isLoopbackIpv6(host) {
+            return true
+        }
         let octets = host.split(separator: ".").compactMap { Int($0) }
         guard octets.count == 4, octets.allSatisfy({ (0 ... 255).contains($0) }) else {
             return false

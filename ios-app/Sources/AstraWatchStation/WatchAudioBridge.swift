@@ -1,6 +1,7 @@
 #if os(watchOS)
 import AstraStationCore
 import AVFoundation
+import Combine
 import Foundation
 
 /// watchOS Push-to-Talk audio capture (16 kHz mono 16-bit PCM WAV) and reply speech output.

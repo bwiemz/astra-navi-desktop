@@ -1,0 +1,183 @@
+#if os(iOS)
+import AstraStationCore
+import SwiftUI
+
+/// Guided Tailscale / WireGuard Private Mesh setup view with strict pre-transmit 64-hex
+/// DER SHA-256 certificate pinning validation and explicit confirmation before saving
+/// (never silently overwriting an existing Station pairing).
+public struct PrivateMeshSetupView: View {
+    public let existingAddress: String
+    public let existingPinHex: String
+    public let onConfirmTarget: (PrivateMeshTarget) -> Void
+    public let onClose: () -> Void
+
+    @State private var selectedMesh: PrivateMeshKind = .tailscale
+    @State private var endpointInput = ""
+    @State private var fingerprintInput = ""
+    @State private var deepLinkInput = ""
+    @State private var validationError: String?
+    @State private var pendingConfirmation: PrivateMeshTarget?
+
+    public init(
+        existingAddress: String = "",
+        existingPinHex: String = "",
+        initialTarget: PrivateMeshTarget? = nil,
+        onConfirmTarget: @escaping (PrivateMeshTarget) -> Void,
+        onClose: @escaping () -> Void
+    ) {
+        self.existingAddress = existingAddress
+        self.existingPinHex = existingPinHex
+        self.onConfirmTarget = onConfirmTarget
+        self.onClose = onClose
+        _pendingConfirmation = State(initialValue: initialTarget)
+        if let initialTarget {
+            _selectedMesh = State(initialValue: initialTarget.mesh)
+            _endpointInput = State(initialValue: initialTarget.normalizedAddr)
+            _fingerprintInput = State(initialValue: initialTarget.certFingerprintSha256)
+        }
+    }
+
+    private var hasExistingPairing: Bool {
+        !existingAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !existingPinHex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    public var body: some View {
+        NavigationView {
+            Form {
+                Section("Zero Raw-Subnet Trust") {
+                    Label(
+                        "Tailscale (100.64.0.0/10, *.ts.net) and WireGuard endpoints strictly require a full 64-hex SHA-256 TLS certificate fingerprint before any token is sent.",
+                        systemImage: "lock.shield"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+
+                Section("Paste astranavi://pair-mesh Link") {
+                    TextField("astranavi://pair-mesh?addr=...&fp=...&token=...&mesh=tailscale", text: $deepLinkInput)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
+
+                    Button("Validate & Review Mesh Link") {
+                        validateDeepLink()
+                    }
+                    .disabled(deepLinkInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+
+                Section("Manual Private Mesh Setup") {
+                    Picker("Mesh Network", selection: $selectedMesh) {
+                        ForEach(PrivateMeshKind.allCases, id: \.self) { kind in
+                            Text(kind.displayName).tag(kind)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    TextField(
+                        selectedMesh == .tailscale
+                            ? "https://100.64.0.10:47821 or https://pc.tailnet.ts.net:47821"
+                            : "https://10.8.0.2:47821",
+                        text: $endpointInput
+                    )
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled(true)
+
+                    TextField("64-hex SHA-256 TLS certificate fingerprint", text: $fingerprintInput)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
+                        .font(.system(.footnote, design: .monospaced))
+
+                    Button("Verify & Pin Endpoint") {
+                        validateManualConfig()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(
+                        endpointInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            || fingerprintInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    )
+                }
+
+                if let validationError {
+                    Section("Validation Rejected") {
+                        Label(validationError, systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                }
+
+                Section("Checklist") {
+                    Text("1. Connect both your PC and iPhone to the same Tailscale tailnet or WireGuard peer mesh.")
+                        .font(.caption)
+                    Text("2. Allow your Station port only on the private mesh interface — never public WAN.")
+                        .font(.caption)
+                    Text("3. Compare the 64-hex SHA-256 certificate fingerprint shown on your PC before confirming.")
+                        .font(.caption)
+                }
+            }
+            .navigationTitle("Private Mesh Setup")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close", action: onClose)
+                }
+            }
+            .alert(
+                hasExistingPairing ? "Replace Paired Station?" : "Confirm Private Mesh Pairing",
+                isPresented: Binding(
+                    get: { pendingConfirmation != nil },
+                    set: { shown in if !shown { pendingConfirmation = nil } }
+                ),
+                presenting: pendingConfirmation
+            ) { target in
+                Button("Cancel", role: .cancel) {
+                    pendingConfirmation = nil
+                }
+                Button(hasExistingPairing ? "Replace & Pin" : "Confirm & Pin") {
+                    let confirmed = target
+                    pendingConfirmation = nil
+                    onConfirmTarget(confirmed)
+                }
+            } message: { target in
+                let replaceWarning = hasExistingPairing
+                    ? "\n\nThis will replace your current pairing (\(existingAddress)) and require signing in again."
+                    : ""
+                Text(
+                    "Endpoint: \(target.normalizedAddr)\nMesh: \(target.mesh.displayName)\nTLS Pin: \(target.truncatedFingerprint)\(replaceWarning)"
+                )
+            }
+        }
+    }
+
+    private func validateDeepLink() {
+        switch PrivateMeshValidator.parsePairMeshDeepLink(deepLinkInput) {
+        case let .success(target):
+            validationError = nil
+            selectedMesh = target.mesh
+            endpointInput = target.normalizedAddr
+            fingerprintInput = target.certFingerprintSha256
+            pendingConfirmation = target
+        case let .failure(err):
+            pendingConfirmation = nil
+            validationError = err.reason
+        }
+    }
+
+    private func validateManualConfig() {
+        switch PrivateMeshValidator.validateEndpoint(
+            addr: endpointInput,
+            certFingerprintSha256: fingerprintInput,
+            mesh: selectedMesh.rawValue,
+            token: nil,
+            requireToken: false
+        ) {
+        case let .success(target):
+            validationError = nil
+            pendingConfirmation = target
+        case let .failure(err):
+            pendingConfirmation = nil
+            validationError = err.reason
+        }
+    }
+}
+#endif
