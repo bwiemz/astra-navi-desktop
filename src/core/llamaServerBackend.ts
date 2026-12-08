@@ -2162,6 +2162,11 @@ export function stripThinkingBlocks(raw: string): string {
 export class StreamingThinkStripper {
   private inThink = false;
   private pending = "";
+  private sawThink = false;
+
+  get hadThinkBlocks(): boolean {
+    return this.sawThink;
+  }
 
   push(chunk: string): string {
     if (!chunk) return "";
@@ -2190,6 +2195,7 @@ export class StreamingThinkStripper {
         out += buf.slice(0, openIdx);
         buf = buf.slice(openIdx + "<think>".length);
         this.inThink = true;
+        this.sawThink = true;
         continue;
       }
 
@@ -2619,12 +2625,26 @@ function redactToken(text: string, token: string | null): string {
 interface WireMessage {
   role: "system" | "user" | "assistant" | "tool";
   content: string | OpenAiMultimodalContentPart[] | null;
+  reasoning_content?: string;
   tool_calls?: {
     id: string;
     type: "function";
     function: { name: string; arguments: string };
   }[];
   tool_call_id?: string;
+}
+
+function prependNoThinkRecoveryInstruction(messages: readonly WireMessage[]): WireMessage[] {
+  const hint =
+    "/no_think\nAnswer directly with visible text (no <think> or reasoning-only output).";
+  if (messages[0]?.role === "system" && typeof messages[0].content === "string") {
+    const existing = messages[0].content;
+    const nextSystem = existing.includes("/no_think")
+      ? `${existing}\n\nAnswer directly with visible text (no <think> or reasoning-only output).`
+      : `${hint}\n\n${existing}`;
+    return [{ ...messages[0], content: nextSystem }, ...messages.slice(1)];
+  }
+  return [{ role: "system", content: hint }, ...messages];
 }
 
 function historyToWireMessages(
@@ -2832,6 +2852,9 @@ class ManagedLlamaChatSession implements ChatSessionLike {
                   }
                 }
               }
+              if (typeof msg.reasoning_content === "string") {
+                msg.reasoning_content = hookRes.scrubText(msg.reasoning_content);
+              }
               if (Array.isArray(msg.tool_calls)) {
                 for (const tc of msg.tool_calls) {
                   if (typeof tc.function?.arguments === "string") {
@@ -2872,6 +2895,7 @@ class ManagedLlamaChatSession implements ChatSessionLike {
         wire.push({
           role: "assistant",
           content: stepRes.text || null,
+          ...(stepRes.reasoning ? { reasoning_content: stepRes.reasoning } : {}),
           tool_calls: stepRes.toolCalls.map((call) => ({
             id: call.id,
             type: "function",
@@ -3897,13 +3921,18 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       tools: readonly unknown[];
       options: ChatSessionPromptOptions;
       nameMap: OpenAiToolNameMap;
+      allowEmptyContentRetry?: boolean;
+      forceDisableThinking?: boolean;
     },
   ): Promise<{
     text: string;
+    reasoning: string;
     toolCalls: { id: string; name: string; argumentsJson: string }[];
   }> {
+    const allowEmptyContentRetry = input.allowEmptyContentRetry !== false;
     const requestedThoughtTokens = extractThoughtTokensBudget(input.options.budgets);
     const enableThinking =
+      input.forceDisableThinking !== true &&
       requestedThoughtTokens !== null &&
       requestedThoughtTokens > 0 &&
       conn.modelSupportsThinking;
@@ -3937,6 +3966,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       stream: true,
     };
     if (input.options.topP !== undefined) bodyPayload["top_p"] = input.options.topP;
+    if (input.options.topK !== undefined) bodyPayload["top_k"] = input.options.topK;
     if (input.options.seed !== undefined) bodyPayload["seed"] = input.options.seed;
     if (input.tools.length > 0) {
       bodyPayload["tools"] = input.tools;
@@ -3945,6 +3975,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       }
     }
 
+    const isPostToolStep = input.messages.at(-1)?.role === "tool";
     const res = await this.postChatCompletion(
       conn,
       bodyPayload,
@@ -3963,13 +3994,21 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         choices?: {
           message?: {
             content?: string | null;
+            reasoning_content?: string | null;
+            reasoning?: string | null;
             tool_calls?: { id?: string; function?: { name?: string; arguments?: string } }[];
           };
         }[];
       };
       const msg = data.choices?.[0]?.message;
-      const text = stripThinkingBlocks(typeof msg?.content === "string" ? msg.content : "");
-      if (text) input.options.onTextChunk?.(text);
+      const rawContent = typeof msg?.content === "string" ? msg.content : "";
+      const reasoning =
+        typeof msg?.reasoning_content === "string"
+          ? msg.reasoning_content
+          : typeof msg?.reasoning === "string"
+            ? msg.reasoning
+            : "";
+      const text = stripThinkingBlocks(rawContent);
       const calls = Array.isArray(msg?.tool_calls)
         ? msg.tool_calls
             .filter((c) => typeof c.function?.name === "string" && c.function.name.length > 0)
@@ -3979,7 +4018,30 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
               argumentsJson: c.function?.arguments ?? "{}",
             }))
         : [];
-      return { text, toolCalls: calls };
+      const needsEmptyRecovery =
+        allowEmptyContentRetry &&
+        !input.options.signal?.aborted &&
+        text.trim().length === 0 &&
+        calls.length === 0 &&
+        (reasoning.trim().length > 0 ||
+          rawContent.toLowerCase().includes("<think>") ||
+          isPostToolStep);
+      if (needsEmptyRecovery) {
+        return this.runChatStep(conn, {
+          ...input,
+          messages: this.supportsChatTemplateKwargs
+            ? input.messages
+            : prependNoThinkRecoveryInstruction(input.messages),
+          options: {
+            ...input.options,
+            maxTokens: Math.max(input.options.maxTokens ?? 1024, 1536),
+          },
+          allowEmptyContentRetry: false,
+          forceDisableThinking: true,
+        });
+      }
+      if (text) input.options.onTextChunk?.(text);
+      return { text, reasoning, toolCalls: calls };
     }
 
     const reader = res.body.getReader();
@@ -3987,6 +4049,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     const thinkStripper = new StreamingThinkStripper();
     let buffer = "";
     let fullText = "";
+    let reasoningText = "";
     let inReasoningSegment = false;
     const toolAcc = new Map<number, { id: string; name: string; args: string }>();
 
@@ -4013,6 +4076,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
             ? delta["reasoning"]
             : "";
       if (reasoningDelta.length > 0) {
+        reasoningText += reasoningDelta;
         inReasoningSegment = true;
         input.options.onResponseChunk?.({ type: "segment", segmentType: "thought" });
       }
@@ -4099,7 +4163,32 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         name: entry.name,
         argumentsJson: entry.args || "{}",
       }));
-    return { text: fullText.trimStart(), toolCalls };
+
+    // Bounded 1-shot recovery when thinking-mode or post-tool synthesis emits zero visible text
+    // and zero tool calls (e.g. reply trapped inside `reasoning_content` or empty post-tool stop).
+    const trimmedText = fullText.trimStart();
+    if (
+      allowEmptyContentRetry &&
+      !input.options.signal?.aborted &&
+      trimmedText.trim().length === 0 &&
+      toolCalls.length === 0 &&
+      (reasoningText.trim().length > 0 || thinkStripper.hadThinkBlocks || isPostToolStep)
+    ) {
+      return this.runChatStep(conn, {
+        ...input,
+        messages: this.supportsChatTemplateKwargs
+          ? input.messages
+          : prependNoThinkRecoveryInstruction(input.messages),
+        options: {
+          ...input.options,
+          maxTokens: Math.max(input.options.maxTokens ?? 1024, 1536),
+        },
+        allowEmptyContentRetry: false,
+        forceDisableThinking: true,
+      });
+    }
+
+    return { text: trimmedText, reasoning: reasoningText, toolCalls };
   }
 
   /** `ProviderAdapter.complete()` over the managed loopback `llama-server` (pinned to slot 0). */

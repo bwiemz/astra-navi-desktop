@@ -14,7 +14,8 @@
  *
  * See evals/README.md for what is measured and what the numbers mean.
  */
-import { execFile, spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { existsSync, rmSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -195,7 +196,13 @@ import { ConfigStore } from "../src/core/config.ts";
 import { LocalEmbedder } from "../src/core/embedder.ts";
 import { Agenda } from "../src/core/agenda.ts";
 import { LocalEngine } from "../src/core/engine.ts";
+import {
+  ManagedLlamaServerBackend,
+  parseLlamaServerHelpOutput,
+  type ManagedLlamaSpawnFn,
+} from "../src/core/llamaServerBackend.ts";
 import { McpHub } from "../src/core/mcpClient.ts";
+import { ModelRouter } from "../src/core/modelRouter.ts";
 import { MissionBoard } from "../src/core/missionPlan.ts";
 import { detectEnvironment } from "../src/core/environment.ts";
 import { Fleet } from "../src/core/fleet.ts";
@@ -204,7 +211,11 @@ import { MemoryStore } from "../src/core/memory.ts";
 import { MissionControl } from "../src/core/missions.ts";
 import { isDownloaded, resolveBrain } from "../src/core/models.ts";
 import type { PlatformAdapter } from "../src/core/platform/adapter.ts";
-import { LlamaVisionSidecar, type VisionDescriber } from "../src/core/visionSidecar.ts";
+import {
+  LlamaVisionSidecar,
+  validateLoopbackVisionUrl,
+  type VisionDescriber,
+} from "../src/core/visionSidecar.ts";
 import {
   agendaFile,
   configFile,
@@ -283,12 +294,14 @@ interface Options {
   characterBaseline: string | null;
   /** Run only the original 7 core categories (179 cases), for apples-to-apples comparisons. */
   coreOnly: boolean;
-  /** Inference backend for the run (`local` node-llama-cpp by default; `openai` forces HTTP OpenAI-compatible). */
-  backend: "local" | "openai";
+  /** Inference backend for the run (`local` node-llama-cpp by default; `openai` or native `managed-llama`). */
+  backend: "local" | "openai" | "managed-llama";
   /** True when `--backend` was passed explicitly on the CLI, overriding per-case `test.backend`. */
   explicitBackend: boolean;
-  /** Optional explicit OpenAI-compatible endpoint URL (auto-spawns loopback `llama-server` when omitted). */
+  /** Optional explicit OpenAI-compatible or loopback managed llama-server URL (auto-spawns when omitted). */
   remoteUrl: string | null;
+  /** Optional explicit already-running local `llama-server` URL for `--backend managed-llama`. */
+  managedLlamaUrl: string | null;
   remoteModel: string | null;
   remoteApiKey: string;
   minCharacterPassRate: number;
@@ -332,6 +345,7 @@ function readOptions(args: readonly string[]): Options {
     backend: "local",
     explicitBackend: false,
     remoteUrl: null,
+    managedLlamaUrl: null,
     remoteModel: null,
     remoteApiKey: "",
     minCharacterPassRate: DEFAULT_CHARACTER_GATE_MIN_PASS_RATE,
@@ -393,13 +407,18 @@ function readOptions(args: readonly string[]): Options {
       }
     } else if (flag === "--backend") {
       const chosen = value(flag).trim().toLowerCase();
-      if (chosen !== "local" && chosen !== "openai") {
-        fail("--backend takes 'local' or 'openai'.");
+      if (chosen !== "local" && chosen !== "openai" && chosen !== "managed-llama") {
+        fail("--backend takes 'local', 'openai', or 'managed-llama'.");
       }
       options.backend = chosen;
       options.explicitBackend = true;
     } else if (flag === "--remote-url") options.remoteUrl = value(flag).trim();
-    else if (flag === "--remote-model") options.remoteModel = value(flag).trim();
+    else if (flag === "--managed-llama-url") options.managedLlamaUrl = value(flag).trim();
+    else if (flag === "--url") {
+      const given = value(flag).trim();
+      options.managedLlamaUrl = given;
+      options.remoteUrl = given;
+    } else if (flag === "--remote-model") options.remoteModel = value(flag).trim();
     else if (flag === "--remote-api-key") options.remoteApiKey = value(flag);
     else if (flag === "--gate-character") {
       options.gateCharacter = true;
@@ -449,9 +468,10 @@ async function card(
   }
 }
 
-/** Graphics memory held by this process alone, in MiB. Null where the card does not say. */
-async function ownCard(): Promise<number | null> {
+/** Graphics memory held by this process (and any spawned managed `llama-server` child), in MiB. */
+async function ownCard(extraPids: readonly number[] = []): Promise<number | null> {
   try {
+    const pids = new Set<number>([process.pid, ...extraPids.filter((pid) => Number.isInteger(pid) && pid > 0)]);
     const { stdout } = await run(
       "nvidia-smi",
       ["--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
@@ -460,7 +480,7 @@ async function ownCard(): Promise<number | null> {
     const mine = stdout
       .split("\n")
       .map((line) => line.split(",").map((part) => Number(part.trim())))
-      .filter(([pid, used]) => pid === process.pid && Number.isFinite(used))
+      .filter(([pid, used]) => pid !== undefined && pids.has(pid) && Number.isFinite(used))
       .map(([, used]) => used ?? 0);
     return mine.length === 0 ? null : mine.reduce((sum, used) => sum + used, 0);
   } catch {
@@ -890,7 +910,7 @@ const realVisionSidecar = new LlamaVisionSidecar({
   brainChoice: () => choice,
   totalVramBytes: () => (cardMiB === null ? null : cardMiB * 1024 * 1024),
   extraBinDirs: ["/usr/local/lib/ollama", "/usr/lib/ollama"],
-  localModelLoaded: () => activeBackend === "local",
+  localModelLoaded: () => activeBackend === "local" || activeBackend === "managed-llama",
   freeVramBytes: async () => {
     const freeMiB = await card("memory.free");
     return freeMiB === null ? null : freeMiB * 1024 * 1024;
@@ -898,8 +918,19 @@ const realVisionSidecar = new LlamaVisionSidecar({
 });
 const observedVisionSidecar: VisionDescriber = {
   async describeImage(imagePng, describeOpts) {
+    if (activeBackend === "managed-llama" && managedLlamaBackend?.status().unifiedVisionActive) {
+      const unified = await managedLlamaBackend.describeImage(imagePng, describeOpts);
+      if (unified && unified.trim().length > 0) {
+        managedLlamaTelemetry.unifiedVisionCalls += 1;
+        seen.visionSidecarCalls = (seen.visionSidecarCalls ?? 0) + 1;
+        return unified;
+      }
+    }
     const description = await realVisionSidecar.describeImage(imagePng, describeOpts);
     if (description && description.trim().length > 0) {
+      if (activeBackend === "managed-llama") {
+        managedLlamaTelemetry.fallbackVisionSidecarCalls += 1;
+      }
       seen.visionSidecarCalls = (seen.visionSidecarCalls ?? 0) + 1;
     }
     return description;
@@ -973,14 +1004,449 @@ const mcpHub = new McpHub({
   lockfilePath: join(scratch, "mcp-tools.lock.json"),
   lockfileMode: "tofu",
 });
+type ActiveEvalBackend = "local" | "openai" | "managed-llama";
 let activeMcpKey = "";
-let activeBackend: "local" | "openai" = "local";
+let activeBackend: ActiveEvalBackend = "local";
 let managedRemoteServer: RunningLoopbackLlamaServer | null = null;
+let managedLlamaBackend: ManagedLlamaServerBackend | null = null;
+let managedLlamaRouter: ModelRouter | null = null;
+let managedLlamaPid: number | null = null;
+let managedLlamaApiKey: string | null = null;
+let managedLlamaModelId = "";
+let managedLlamaAttachedExternal = false;
 let capturedLocalTokensPerSecond: number | null = null;
 let capturedLocalVramPeaks: { card: number | null; own: number | null } | null = null;
 
-async function ensureBackend(target: "local" | "openai"): Promise<void> {
+const managedLlamaTelemetry = {
+  chatRequests: 0,
+  slot0Requests: 0,
+  slot1Requests: 0,
+  cachePromptTrueRequests: 0,
+  cachePromptFalseRequests: 0,
+  thinkingEnabledRequests: 0,
+  thinkingDisabledRequests: 0,
+  tokenizeCalls: 0,
+  logitBiasAttachedRequests: 0,
+  logitBiasTokenCount: 0,
+  unifiedVisionCalls: 0,
+  fallbackVisionSidecarCalls: 0,
+  cachedPromptTokens: 0,
+  evaluatedPromptTokens: 0,
+  totalPromptTokens: 0,
+  totalCompletionTokens: 0,
+  firstPromptTokens: null as number | null,
+  lastHeldTokens: null as number | null,
+  lastPredictedTokens: 0,
+  predictedPerSecondSamples: [] as number[],
+  spawnedArgs: [] as string[],
+};
+
+process.on("exit", () => {
+  if (managedLlamaPid !== null && !managedLlamaAttachedExternal) {
+    try {
+      process.kill(managedLlamaPid, "SIGTERM");
+    } catch {
+      // already exited
+    }
+  }
+});
+
+function trackedGpuPids(): number[] {
+  return managedLlamaPid !== null ? [managedLlamaPid] : [];
+}
+
+function getActiveBackend(): ActiveEvalBackend {
+  return activeBackend;
+}
+
+function getManagedLlamaBackend(): ManagedLlamaServerBackend | null {
+  return managedLlamaBackend;
+}
+
+function recordManagedLlamaResponseStats(payload: Record<string, unknown>): void {
+  const timings =
+    typeof payload["timings"] === "object" && payload["timings"] !== null
+      ? (payload["timings"] as Record<string, unknown>)
+      : null;
+  const usage =
+    typeof payload["usage"] === "object" && payload["usage"] !== null
+      ? (payload["usage"] as Record<string, unknown>)
+      : null;
+
+  let cachedN: number | null = null;
+  let evaluatedN: number | null = null;
+  let totalPromptN: number | null = null;
+  let completionN: number | null = null;
+
+  if (timings) {
+    if (typeof timings["cache_n"] === "number" && Number.isFinite(timings["cache_n"])) {
+      cachedN = Math.max(0, Math.trunc(timings["cache_n"]));
+    }
+    if (typeof timings["prompt_n"] === "number" && Number.isFinite(timings["prompt_n"])) {
+      evaluatedN = Math.max(0, Math.trunc(timings["prompt_n"]));
+    }
+    if (typeof timings["predicted_n"] === "number" && Number.isFinite(timings["predicted_n"])) {
+      completionN = Math.max(0, Math.trunc(timings["predicted_n"]));
+    }
+    if (
+      typeof timings["predicted_per_second"] === "number" &&
+      Number.isFinite(timings["predicted_per_second"]) &&
+      timings["predicted_per_second"] > 0
+    ) {
+      managedLlamaTelemetry.predictedPerSecondSamples.push(timings["predicted_per_second"]);
+    }
+  }
+  if (usage) {
+    if (typeof usage["prompt_tokens"] === "number" && Number.isFinite(usage["prompt_tokens"])) {
+      totalPromptN = Math.max(0, Math.trunc(usage["prompt_tokens"]));
+    }
+    if (
+      completionN === null &&
+      typeof usage["completion_tokens"] === "number" &&
+      Number.isFinite(usage["completion_tokens"])
+    ) {
+      completionN = Math.max(0, Math.trunc(usage["completion_tokens"]));
+    }
+    const details =
+      typeof usage["prompt_tokens_details"] === "object" && usage["prompt_tokens_details"] !== null
+        ? (usage["prompt_tokens_details"] as Record<string, unknown>)
+        : null;
+    if (
+      cachedN === null &&
+      details &&
+      typeof details["cached_tokens"] === "number" &&
+      Number.isFinite(details["cached_tokens"])
+    ) {
+      cachedN = Math.max(0, Math.trunc(details["cached_tokens"]));
+    }
+  }
+  if (cachedN !== null && evaluatedN !== null) {
+    const sum = cachedN + evaluatedN;
+    if (totalPromptN === null || totalPromptN < sum) totalPromptN = sum;
+  } else if (totalPromptN !== null && cachedN !== null && evaluatedN === null) {
+    evaluatedN = Math.max(0, totalPromptN - cachedN);
+  } else if (totalPromptN !== null && evaluatedN === null) {
+    evaluatedN = totalPromptN;
+  }
+
+  if (cachedN !== null) managedLlamaTelemetry.cachedPromptTokens += cachedN;
+  if (evaluatedN !== null) managedLlamaTelemetry.evaluatedPromptTokens += evaluatedN;
+  if (totalPromptN !== null) {
+    managedLlamaTelemetry.totalPromptTokens += totalPromptN;
+    managedLlamaTelemetry.firstPromptTokens ??= totalPromptN;
+    managedLlamaTelemetry.lastHeldTokens = totalPromptN + (completionN ?? 0);
+  }
+  if (completionN !== null) {
+    managedLlamaTelemetry.totalCompletionTokens += completionN;
+    managedLlamaTelemetry.lastPredictedTokens = completionN;
+  }
+}
+
+function createObservingManagedLlamaFetch(external?: {
+  origin: string;
+  apiKey: string;
+}): typeof fetch {
+  return async (input, init): Promise<Response> => {
+    const rawUrl =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+    let targetUrl = rawUrl;
+    let reqInit: RequestInit | undefined = init;
+    if (external) {
+      const parsed = new URL(rawUrl);
+      const extOrigin = new URL(external.origin);
+      parsed.protocol = extOrigin.protocol;
+      parsed.hostname = extOrigin.hostname;
+      parsed.port = extOrigin.port;
+      targetUrl = parsed.toString();
+      const headers = new Headers(init?.headers);
+      if (external.apiKey) headers.set("Authorization", `Bearer ${external.apiKey}`);
+      else headers.delete("Authorization");
+      reqInit = { ...init, headers };
+    }
+
+    const urlObj = new URL(targetUrl);
+    if (urlObj.pathname === "/tokenize") {
+      managedLlamaTelemetry.tokenizeCalls += 1;
+    } else if (urlObj.pathname === "/v1/chat/completions" && typeof reqInit?.body === "string") {
+      try {
+        const parsedBody = JSON.parse(reqInit.body) as Record<string, unknown>;
+        managedLlamaTelemetry.chatRequests += 1;
+        if (parsedBody["id_slot"] === 0) managedLlamaTelemetry.slot0Requests += 1;
+        else if (parsedBody["id_slot"] === 1) managedLlamaTelemetry.slot1Requests += 1;
+        if (parsedBody["cache_prompt"] === true) managedLlamaTelemetry.cachePromptTrueRequests += 1;
+        else if (parsedBody["cache_prompt"] === false) {
+          managedLlamaTelemetry.cachePromptFalseRequests += 1;
+        }
+        const kwargs = parsedBody["chat_template_kwargs"] as
+          | { enable_thinking?: unknown }
+          | undefined;
+        if (kwargs?.enable_thinking === true) managedLlamaTelemetry.thinkingEnabledRequests += 1;
+        else if (kwargs?.enable_thinking === false) {
+          managedLlamaTelemetry.thinkingDisabledRequests += 1;
+        }
+        const bias = parsedBody["logit_bias"] as Record<string, unknown> | undefined;
+        if (bias && typeof bias === "object" && Object.keys(bias).length > 0) {
+          managedLlamaTelemetry.logitBiasAttachedRequests += 1;
+          managedLlamaTelemetry.logitBiasTokenCount = Object.keys(bias).length;
+        }
+      } catch {
+        // Ignore malformed body
+      }
+    }
+
+    const res = await fetch(targetUrl, reqInit);
+    if (urlObj.pathname !== "/v1/chat/completions" || !res.ok) {
+      return res;
+    }
+
+    const contentType = res.headers.get("content-type") ?? "";
+    if (contentType.includes("text/event-stream") && res.body) {
+      const decoder = new TextDecoder("utf-8");
+      let lineBuf = "";
+      let recordedForResponse = false;
+      const inspectLine = (line: string): void => {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith("data:")) return;
+        const data = trimmed.slice(5).trim();
+        if (!data || data === "[DONE]") return;
+        if (!data.includes('"timings"') && !data.includes('"usage"')) return;
+        try {
+          const chunk = JSON.parse(data) as Record<string, unknown>;
+          if (chunk["timings"] || chunk["usage"]) {
+            recordedForResponse = true;
+            recordManagedLlamaResponseStats(chunk);
+          }
+        } catch {
+          // Ignore partial or non-JSON SSE lines
+        }
+      };
+      const tap = new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, controller) {
+          controller.enqueue(chunk);
+          lineBuf += decoder.decode(chunk, { stream: true });
+          let nl = lineBuf.indexOf("\n");
+          while (nl !== -1) {
+            inspectLine(lineBuf.slice(0, nl));
+            lineBuf = lineBuf.slice(nl + 1);
+            nl = lineBuf.indexOf("\n");
+          }
+        },
+        flush() {
+          const rest = lineBuf + decoder.decode();
+          if (rest.trim() && !recordedForResponse) inspectLine(rest);
+        },
+      });
+      return new Response(res.body.pipeThrough(tap), {
+        status: res.status,
+        statusText: res.statusText,
+        headers: res.headers,
+      });
+    }
+    if (contentType.includes("application/json")) {
+      const clone = res.clone();
+      void clone
+        .json()
+        .then((data) => {
+          if (data && typeof data === "object") {
+            recordManagedLlamaResponseStats(data as Record<string, unknown>);
+          }
+        })
+        .catch(() => undefined);
+    }
+    return res;
+  };
+}
+
+function createDetachedFakeChild(): ChildProcess {
+  const emitter = new EventEmitter() as EventEmitter & {
+    stderr: EventEmitter & { setEncoding(enc: string): void };
+    exitCode: number | null;
+    signalCode: NodeJS.Signals | null;
+    kill: (signal?: NodeJS.Signals) => boolean;
+  };
+  const stderr = new EventEmitter() as EventEmitter & { setEncoding(enc: string): void };
+  stderr.setEncoding = () => undefined;
+  emitter.stderr = stderr;
+  emitter.exitCode = null;
+  emitter.signalCode = null;
+  emitter.kill = (sig: NodeJS.Signals = "SIGTERM") => {
+    if (emitter.exitCode === null && emitter.signalCode === null) {
+      emitter.signalCode = sig;
+      emitter.emit("exit", null, sig);
+      emitter.emit("close", null, sig);
+    }
+    return true;
+  };
+  return emitter as unknown as ChildProcess;
+}
+
+function resolveCachedBrainMmprojPath(): string | null {
+  const fileName = wanted.download?.mmproj?.fileName;
+  if (!fileName) return null;
+  const candidate = join(models, fileName);
+  return existsSync(candidate) ? candidate : null;
+}
+
+async function ensureBackend(target: ActiveEvalBackend): Promise<void> {
   if (activeBackend === target) return;
+  if (target === "managed-llama") {
+    await realVisionSidecar.dispose().catch(() => undefined);
+    await engine.unload().catch(() => undefined);
+    await engine.setInferenceBackend({
+      provider: "local",
+      preset: "llama-server",
+      baseUrl: "",
+      model: "",
+      apiKey: "",
+    });
+    if (!managedLlamaBackend) {
+      const mmprojPath = resolveCachedBrainMmprojPath();
+      const modelId = options.remoteModel || basename(wanted.path, ".gguf");
+      managedLlamaModelId = modelId;
+      const explicitUrl = options.managedLlamaUrl?.trim() || "";
+      if (explicitUrl) {
+        const check = validateLoopbackVisionUrl(explicitUrl);
+        if (!check.ok) {
+          fail(`--managed-llama-url must be a loopback http:// URL: ${check.reason}`);
+        }
+        const extPort = check.url.port ? Number.parseInt(check.url.port, 10) : 80;
+        const extOrigin = check.url.origin;
+        const extHeaders: Record<string, string> = options.remoteApiKey
+          ? { Authorization: `Bearer ${options.remoteApiKey}` }
+          : {};
+        const healthRes = await fetch(`${extOrigin}/health`, {
+          headers: extHeaders,
+          signal: AbortSignal.timeout(5_000),
+        }).catch((err: unknown) => {
+          fail(
+            `Could not reach already-running llama-server at ${extOrigin}/health: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        });
+        if (!healthRes.ok) {
+          fail(`External llama-server at ${extOrigin}/health returned HTTP ${healthRes.status}.`);
+        }
+        managedLlamaAttachedExternal = true;
+        managedLlamaApiKey = options.remoteApiKey || null;
+        const assumedModernHelp = [
+          "  -c, --ctx-size N",
+          "  -np, --parallel N",
+          "  -kvu, --kv-unified",
+          "  --cache-idle-slots, --no-cache-idle-slots",
+          "  -cram, --cache-ram N",
+          "  --jinja, --no-jinja",
+          "  --reasoning-budget N",
+          "  --mmproj FILE",
+        ].join("\n");
+        managedLlamaBackend = new ManagedLlamaServerBackend({
+          config: {
+            enabled: true,
+            binaryPath: process.execPath,
+            modelPath: wanted.path,
+            modelId,
+            mmprojPath,
+            modelMeta: wanted.download ?? {
+              fileName: basename(wanted.path),
+              label: wanted.label,
+            },
+            contextSize: config.value.contextSize,
+            gpuLayers: options.cpu === null ? "99" : "0",
+            flashAttention: true,
+            kvCachePrecision: "q8_0",
+            parallelSlots: 2,
+            enableJinja: true,
+            reasoningBudget: config.value.thinkingTokens,
+            idleUnloadMs: 0,
+            port: extPort,
+          },
+          startupTimeoutMs: 15_000,
+          requestTimeoutMs: TURN_LIMIT_MS,
+          idleUnloadMs: 0,
+          probeCapabilities: async (bin) => parseLlamaServerHelpOutput(assumedModernHelp, bin, 1),
+          allocatePort: async () => extPort,
+          spawnImpl: () => createDetachedFakeChild(),
+          fetchImpl: createObservingManagedLlamaFetch({
+            origin: extOrigin,
+            apiKey: options.remoteApiKey,
+          }),
+        });
+        console.log(
+          `\nAttaching ManagedLlamaServerBackend (native ManagedLlamaChatSession) to ${extOrigin} (${modelId})…`,
+        );
+      } else {
+        managedLlamaAttachedExternal = false;
+        const trackedSpawn: ManagedLlamaSpawnFn = (command, args, spawnOpts) => {
+          const keyIdx = args.indexOf("--api-key");
+          managedLlamaApiKey = keyIdx >= 0 ? (args[keyIdx + 1] ?? null) : null;
+          managedLlamaTelemetry.spawnedArgs = args.map((arg, idx) =>
+            keyIdx >= 0 && idx === keyIdx + 1 ? "[redacted]" : arg,
+          );
+          const child = spawn(command, [...args], spawnOpts);
+          managedLlamaPid = child.pid ?? null;
+          child.once("exit", () => {
+            if (managedLlamaPid === child.pid) managedLlamaPid = null;
+          });
+          return child;
+        };
+        managedLlamaBackend = new ManagedLlamaServerBackend({
+          config: {
+            enabled: true,
+            modelPath: wanted.path,
+            modelId,
+            mmprojPath,
+            modelMeta: wanted.download ?? {
+              fileName: basename(wanted.path),
+              label: wanted.label,
+            },
+            contextSize: config.value.contextSize,
+            gpuLayers: options.cpu === null ? "99" : "0",
+            flashAttention: true,
+            kvCachePrecision: "q8_0",
+            parallelSlots: 2,
+            enableJinja: true,
+            reasoningBudget: config.value.thinkingTokens,
+            idleUnloadMs: 0,
+          },
+          extraBinDirs: ["/usr/local/lib/ollama", "/usr/lib/ollama"],
+          startupTimeoutMs: 90_000,
+          requestTimeoutMs: TURN_LIMIT_MS,
+          idleUnloadMs: 0,
+          spawnImpl: trackedSpawn,
+          fetchImpl: createObservingManagedLlamaFetch(),
+        });
+        console.log(
+          `\nStarting native ManagedLlamaServerBackend on ${basename(wanted.path)}${mmprojPath ? ` + ${basename(mmprojPath)}` : ""}…`,
+        );
+      }
+
+      loading.started = Date.now();
+      await managedLlamaBackend.ensureStarted();
+      loading.readyAt = Date.now();
+      loading.seconds ??= (loading.readyAt - loading.started) / 1000;
+      loading.label = `${wanted.label} (managed-llama)`;
+
+      managedLlamaRouter = new ModelRouter({
+        home: environment.home,
+      });
+      managedLlamaRouter.registerProvider(managedLlamaBackend);
+      managedLlamaRouter.bindTask({
+        taskId: "default",
+        provider: "local-llama",
+        modelId,
+      });
+    }
+    if (managedLlamaRouter) {
+      engine.setModelRouter(managedLlamaRouter);
+    }
+    activeBackend = "managed-llama";
+    return;
+  }
+  if (activeBackend === "managed-llama") {
+    engine.setModelRouter(undefined);
+  }
   if (target === "openai") {
     await realVisionSidecar.dispose().catch(() => undefined);
     await engine.unload().catch(() => undefined);
@@ -1188,11 +1654,11 @@ async function say(text: string): Promise<void> {
 /** Puts everything back to the start for a case: an empty conversation, its notes, its files. */
 async function prepare(test: EvalCase): Promise<void> {
   current = null;
-  const targetBackend: "local" | "openai" = options.explicitBackend
+  const targetBackend: ActiveEvalBackend = options.explicitBackend
     ? options.backend
     : (test.backend ?? options.backend);
   if (targetBackend !== activeBackend) {
-    if (activeBackend === "local" && targetBackend === "openai") {
+    if (activeBackend === "local" && targetBackend !== "local") {
       await sample();
       capturedLocalVramPeaks ??= { card: vramPeak, own: ownVramPeak };
       if (!stopping && capturedLocalTokensPerSecond === null) {
@@ -1266,20 +1732,29 @@ async function prepare(test: EvalCase): Promise<void> {
 async function runCase(test: EvalCase): Promise<Score & Seen> {
   await prepare(test);
   seen = blank();
-  seen.backendUsed = activeBackend;
+  seen.backendUsed = activeBackend as unknown as Seen["backendUsed"];
   current = test;
   const started = Date.now();
-  const readBefore = engine.meter()?.input ?? null;
+  const readBefore =
+    activeBackend === "managed-llama"
+      ? managedLlamaTelemetry.evaluatedPromptTokens
+      : (engine.meter()?.input ?? null);
   for (turn = 0; turn < test.turns.length && !stopping; turn += 1) {
     await say(test.turns[turn] ?? "");
     if (turn === 0 && firstWordAt !== null) seen.firstWordMs = firstWordAt - turnStarted;
   }
   turn = Math.max(0, test.turns.length - 1);
   seen.ms = Date.now() - started;
-  seen.heldTokens = engine.meter()?.held ?? null;
-  const readAfter = engine.meter()?.input ?? null;
-  // The first case of a run has no "before": the model is loaded by its first message.
-  seen.readTokens = readAfter === null ? null : readAfter - (readBefore ?? 0);
+  if (activeBackend === "managed-llama") {
+    seen.heldTokens = managedLlamaTelemetry.lastHeldTokens;
+    const deltaEval = managedLlamaTelemetry.evaluatedPromptTokens - (readBefore ?? 0);
+    seen.readTokens = managedLlamaTelemetry.totalPromptTokens > 0 ? deltaEval : null;
+  } else {
+    seen.heldTokens = engine.meter()?.held ?? null;
+    const readAfter = engine.meter()?.input ?? null;
+    // The first case of a run has no "before": the model is loaded by its first message.
+    seen.readTokens = readAfter === null ? null : readAfter - (readBefore ?? 0);
+  }
   const result = { ...scoreCase(test, seen), ...seen };
   current = null;
   return result;
@@ -1287,6 +1762,37 @@ async function runCase(test: EvalCase): Promise<Score & Seen> {
 
 /** How fast she writes: a plain piece of writing with nothing else going on, in tokens a second. */
 async function writingSpeed(): Promise<number | null> {
+  if (activeBackend === "managed-llama" && managedLlamaBackend) {
+    const session = managedLlamaBackend.createSession({
+      taskId: "eval-writing-speed",
+      modelId: managedLlamaModelId || basename(wanted.path, ".gguf"),
+      systemPrompt: "You are a helpful writer.",
+    });
+    try {
+      let first: number | null = null;
+      const compBefore = managedLlamaTelemetry.totalCompletionTokens;
+      const samplesBefore = managedLlamaTelemetry.predictedPerSecondSamples.length;
+      const reply = await session.prompt("Write about 200 words on why lighthouses were built.", {
+        maxTokens: 320,
+        temperature: 0,
+        budgets: { thoughtTokens: 0 },
+        onTextChunk: () => {
+          first ??= Date.now();
+        },
+      });
+      const seconds = first === null ? 0 : (Date.now() - first) / 1000;
+      const exactWritten = managedLlamaTelemetry.totalCompletionTokens - compBefore;
+      const approxWritten = Math.max(0, Math.ceil(reply.length / 4));
+      const written = exactWritten > 1 ? exactWritten : approxWritten;
+      if (seconds > 0 && written > 1) return (written - 1) / seconds;
+      const serverTps = managedLlamaTelemetry.predictedPerSecondSamples[samplesBefore];
+      return serverTps ?? null;
+    } catch {
+      return null;
+    } finally {
+      session.dispose();
+    }
+  }
   const worker = await engine.openWorker("You are a helpful writer.");
   if (!worker) return null;
   try {
@@ -1338,6 +1844,7 @@ function finish(code: number): Promise<never> {
       await realVisionSidecar.dispose().catch(() => undefined);
       await sight.rest().catch(() => undefined);
       await brain.dispose().catch(() => undefined);
+      await managedLlamaBackend?.dispose().catch(() => undefined);
       await managedRemoteServer?.stop().catch(() => undefined);
       await rm(scratch, { recursive: true, force: true }).catch(() => undefined);
     } finally {
@@ -1381,7 +1888,7 @@ let residentPeak = process.memoryUsage().rss;
 /** Reads the memory in use now and keeps the highest seen. */
 async function sample(): Promise<void> {
   residentPeak = Math.max(residentPeak, process.memoryUsage().rss);
-  const [used, own] = await Promise.all([card("memory.used"), ownCard()]);
+  const [used, own] = await Promise.all([card("memory.used"), ownCard(trackedGpuPids())]);
   if (used !== null) vramPeak = Math.max(vramPeak ?? 0, used);
   if (own !== null) ownVramPeak = Math.max(ownVramPeak ?? 0, own);
 }
@@ -1415,13 +1922,13 @@ async function yieldToGame(): Promise<void> {
 }
 
 try {
-  const initialBackend: "local" | "openai" = options.explicitBackend
+  const initialBackend: ActiveEvalBackend = options.explicitBackend
     ? options.backend
     : cases.length > 0 && cases.every((test) => test.backend === "openai")
       ? "openai"
       : "local";
-  if (initialBackend === "openai") {
-    await ensureBackend("openai");
+  if (initialBackend !== "local") {
+    await ensureBackend(initialBackend);
   }
   console.log(
     `Her test suite: ${cases.length} cases against "${choice}" (${initialBackend} backend). Loading…`,
@@ -1430,7 +1937,7 @@ try {
   await prepare({
     id: "warm-up",
     category: "character",
-    backend: initialBackend,
+    ...(initialBackend === "managed-llama" ? {} : { backend: initialBackend }),
     turns: ["Hello!"],
     expect: {},
   });
@@ -1447,20 +1954,48 @@ try {
     firstWordAt !== null && loading.readyAt > 0 ? (firstWordAt - loading.readyAt) / 1000 : null;
   const meter = engine.meter();
   // Everything read for that first message: her instructions, her tools and the message.
-  const firstTurnTokens = meter ? meter.held - meter.output : null;
-  const instructionTokens = engine.countTokens(
-    buildSystemPrompt(
-      environment,
-      memory.snapshot(),
-      "en",
-      daysAboard(config.value.firstMetAt, new Date()),
-    ),
+  const firstTurnTokens =
+    getActiveBackend() === "managed-llama"
+      ? managedLlamaTelemetry.firstPromptTokens
+      : meter
+        ? meter.held - meter.output
+        : null;
+  const rawSystemInstructions = buildSystemPrompt(
+    environment,
+    memory.snapshot(),
+    "en",
+    daysAboard(config.value.firstMetAt, new Date()),
   );
+  let instructionTokens = engine.countTokens(rawSystemInstructions);
+  const activeManagedBackend = getManagedLlamaBackend();
+  if (instructionTokens === null && getActiveBackend() === "managed-llama") {
+    const endpoint = activeManagedBackend?.status().endpoint;
+    if (endpoint) {
+      try {
+        const tokRes = await fetch(`${endpoint}/tokenize`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...(managedLlamaApiKey ? { Authorization: `Bearer ${managedLlamaApiKey}` } : {}),
+          },
+          body: JSON.stringify({ content: rawSystemInstructions, add_special: false }),
+          signal: AbortSignal.timeout(5_000),
+        });
+        if (tokRes.ok) {
+          const tokData = (await tokRes.json()) as { tokens?: unknown };
+          if (Array.isArray(tokData.tokens)) instructionTokens = tokData.tokens.length;
+        }
+      } catch {
+        // Leave null if server omits /tokenize.
+      }
+    }
+  }
   const vramLoaded = await card("memory.used");
-  const ownVramLoaded = await ownCard();
+  const ownVramLoaded = await ownCard(trackedGpuPids());
   // The working memory she really got. The engine picks the most that fits on the card,
   // so with something else holding memory there it can be less than was allowed.
-  const contextUsed = engine.meter()?.size ?? null;
+  const contextUsed =
+    getActiveBackend() === "managed-llama" ? config.value.contextSize : (engine.meter()?.size ?? null);
   console.log(
     `${loading.label} loaded in ${loading.seconds?.toFixed(1) ?? "?"} s; ${firstTurnTokens ?? "?"} tokens read for a first message.\n`,
   );
@@ -1549,7 +2084,9 @@ try {
       ...(options.itsToolsOnly ? { itsToolsOnly: true } : {}),
       ...(options.fittingTools ? { fittingTools: true } : {}),
       ...(options.plainWords ? { plainWords: true } : {}),
-      ...(options.backend === "openai" ? { backend: "openai" } : {}),
+      ...(options.backend !== "local"
+        ? { backend: options.backend as unknown as Report["settings"]["backend"] }
+        : {}),
     },
     ...summarise(results),
     speed: {
@@ -1590,6 +2127,45 @@ try {
     );
   }
   console.log(`\n${describeReport(written.report)}\n\nWritten to ${written.file}`);
+  const finalManagedBackend = getManagedLlamaBackend();
+  if (options.backend === "managed-llama" && finalManagedBackend) {
+    const kvReusePct =
+      managedLlamaTelemetry.totalPromptTokens > 0
+        ? Number(
+            (
+              (managedLlamaTelemetry.cachedPromptTokens / managedLlamaTelemetry.totalPromptTokens) *
+              100
+            ).toFixed(2),
+          )
+        : null;
+    const medianServerTps = median(managedLlamaTelemetry.predictedPerSecondSamples);
+    console.log(
+      `\n[managed-llama] ${JSON.stringify({
+        status: finalManagedBackend.status(),
+        capabilities: finalManagedBackend.getLastCapabilities(),
+        spawnedArgs: managedLlamaTelemetry.spawnedArgs,
+        chatRequests: managedLlamaTelemetry.chatRequests,
+        slot0Requests: managedLlamaTelemetry.slot0Requests,
+        slot1Requests: managedLlamaTelemetry.slot1Requests,
+        cachePromptTrueRequests: managedLlamaTelemetry.cachePromptTrueRequests,
+        cachePromptFalseRequests: managedLlamaTelemetry.cachePromptFalseRequests,
+        thinkingEnabledRequests: managedLlamaTelemetry.thinkingEnabledRequests,
+        thinkingDisabledRequests: managedLlamaTelemetry.thinkingDisabledRequests,
+        tokenizeCalls: managedLlamaTelemetry.tokenizeCalls,
+        logitBiasAttachedRequests: managedLlamaTelemetry.logitBiasAttachedRequests,
+        logitBiasTokenCount: managedLlamaTelemetry.logitBiasTokenCount,
+        unifiedVisionCalls: managedLlamaTelemetry.unifiedVisionCalls,
+        fallbackVisionSidecarCalls: managedLlamaTelemetry.fallbackVisionSidecarCalls,
+        cachedPromptTokens: managedLlamaTelemetry.cachedPromptTokens,
+        evaluatedPromptTokens: managedLlamaTelemetry.evaluatedPromptTokens,
+        totalPromptTokens: managedLlamaTelemetry.totalPromptTokens,
+        kvCacheReusePct: kvReusePct,
+        totalCompletionTokens: managedLlamaTelemetry.totalCompletionTokens,
+        medianServerPredictedTokPerSec:
+          medianServerTps === null ? null : Number(medianServerTps.toFixed(1)),
+      })}`,
+    );
+  }
   if (!options.noExportPairs) {
     try {
       const { pairs, sft } = extractReportTrainingData(written.report, {
