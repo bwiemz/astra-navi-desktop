@@ -1,10 +1,6 @@
 package app.astranavi.station;
 
 import android.Manifest;
-import android.animation.Animator;
-import android.animation.AnimatorSet;
-import android.animation.ObjectAnimator;
-import android.animation.StateListAnimator;
 import android.app.Activity;
 import android.app.Dialog;
 import android.app.NotificationManager;
@@ -16,17 +12,9 @@ import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
-import android.media.AudioFormat;
-import android.media.AudioRecord;
-import android.media.MediaRecorder;
 import android.graphics.Bitmap;
-import android.graphics.Color;
 import android.graphics.Insets;
-import android.graphics.Typeface;
-import android.graphics.drawable.ColorDrawable;
-import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
-import android.graphics.drawable.LayerDrawable;
 import android.graphics.drawable.StateListDrawable;
 import android.hardware.biometrics.BiometricManager;
 import android.hardware.biometrics.BiometricPrompt;
@@ -35,11 +23,11 @@ import android.net.Network;
 import android.net.Uri;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
-import android.net.http.SslCertificate;
 import android.net.http.SslError;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.CancellationSignal;
+import android.os.PowerManager;
 import android.provider.MediaStore;
 import android.provider.Settings;
 import android.security.keystore.KeyGenParameterSpec;
@@ -77,17 +65,14 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import app.astranavi.station.llm.OnDeviceLlmEngine;
-import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
-import java.io.InputStream;
-import java.io.InputStreamReader;
+import java.io.File;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.InvalidKeyException;
 import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.security.UnrecoverableKeyException;
-import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -97,7 +82,6 @@ import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.net.ssl.HttpsURLConnection;
-import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
@@ -135,6 +119,8 @@ public final class MainActivity extends Activity {
     static final String ACTION_CLAIM_HANDOFF = "app.astranavi.station.CLAIM_HANDOFF";
     static final String ACTION_BIOMETRIC_STEP_UP = "app.astranavi.station.BIOMETRIC_STEP_UP";
     static final String ACTION_QR_PAIR_RESULT = "app.astranavi.station.QR_PAIR_RESULT";
+    static final String ACTION_EDGE_HARDWARE_AUDIT = "app.astranavi.station.EDGE_HARDWARE_AUDIT";
+    static final String KEY_EDGE_HARDWARE_AUDIT = "edge_hardware_audit_json";
     static final String EXTRA_OFFLINE_PROMPT = "app.astranavi.station.OFFLINE_PROMPT";
     static final String EXTRA_PTT_PROMPT = "app.astranavi.station.PTT_PROMPT";
     static final String EXTRA_HANDOFF_TICKET_ID = "app.astranavi.station.HANDOFF_TICKET_ID";
@@ -143,9 +129,6 @@ public final class MainActivity extends Activity {
     private static final String KEY_OUTBOX = "native_outbox";
     private static final String KEY_ALLOW_CAPTURE_DEBUG = "allow_capture_for_debug";
     private static final Pattern DEVICE_TOKEN = Pattern.compile("^[A-Za-z0-9_-]{20,100}$");
-    private static final int MAX_OUTBOX = 20;
-    private static final int VOICE_RATE = 16000;
-    private static final int MAX_VOICE_PCM_BYTES = 1_920_000;
     private static final int REQ_RECORD_AUDIO = 101;
     private static final int REQ_POST_NOTIFICATIONS = 102;
     private static final int REQ_CAMERA = 103;
@@ -169,8 +152,8 @@ public final class MainActivity extends Activity {
     /** The key her PC hands out for signing in by the phone's own check. */
     private static final Pattern UNLOCK_KEY = Pattern.compile("^[A-Za-z0-9_-]{40,50}$");
 
-    private SharedPreferences prefs;
-    private FrameLayout root;
+    SharedPreferences prefs;
+    FrameLayout root;
     private WebView web;
     /** A pairing code handed over by a link, used on the next load and then forgotten. */
     private String pendingCode;
@@ -189,10 +172,7 @@ public final class MainActivity extends Activity {
     /** The app has been off the screen since her page was last told it was in front. */
     private boolean wasAway;
     private final Object outboxLock = new Object();
-    private AudioRecord voiceRecorder;
-    private Thread voiceThread;
-    private volatile boolean voiceActive;
-    private ByteArrayOutputStream voicePcm;
+    private final VoiceCaptureController voiceCapture = new VoiceCaptureController();
     private WebView voiceTargetPage;
     private boolean pendingVoiceStart;
     private String pendingCameraRequestId;
@@ -207,19 +187,9 @@ public final class MainActivity extends Activity {
     private ConnectivityManager.NetworkCallback presenceNetCallback;
     private PresenceReceiver dynamicBtReceiver;
     private volatile boolean offlineGenerating;
-    private final PttSpeechHelper pttSpeechHelper = new PttSpeechHelper();
+    final PttSpeechHelper pttSpeechHelper = new PttSpeechHelper();
     private volatile boolean pttInFlight;
-    private boolean pttBannerVisible;
-    private String pttBannerStateText = "";
-    private String pttBannerReplyText = "";
-    private AstraFaceRenderer.Expression pttBannerExpr = AstraFaceRenderer.Expression.HAPPY_CALM;
-    private LinearLayout pttOverlayBanner;
-    private TextView pttOverlayStateView;
-    private TextView pttOverlayReplyView;
-    private Button pttOverlaySpeakBtn;
-    private ImageView pttOverlayFaceView;
-    private boolean nativePttRecording;
-    private OpusVoiceStreamClient opusStreamClient;
+    OpusVoiceStreamClient opusStreamClient;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -368,7 +338,56 @@ public final class MainActivity extends Activity {
             handleScannedQrPayload(payload);
             return true;
         }
+        if (ACTION_EDGE_HARDWARE_AUDIT.equals(action)) {
+            runReadOnlyEdgeHardwareAudit();
+            showCompanionSettings();
+            return true;
+        }
         return false;
+    }
+
+    /**
+     * Read-only diagnostic matrix evaluating EdgeModelCatalog tiering across 6 GB / 8 GB / 12 GB
+     * profiles and verifying the SELinux W^X guard rejects shared objects inside filesDir.
+     */
+    private void runReadOnlyEdgeHardwareAudit() {
+        try {
+            EdgeModelCatalog.HardwareSelection tier6 =
+                    EdgeModelCatalog.evaluateHardware(
+                            6_000_000_000L, PowerManager.THERMAL_STATUS_NONE, 85, true, false);
+            EdgeModelCatalog.HardwareSelection tier8 =
+                    EdgeModelCatalog.evaluateHardware(
+                            8_000_000_000L, PowerManager.THERMAL_STATUS_NONE, 85, true, false);
+            EdgeModelCatalog.HardwareSelection tier12Off =
+                    EdgeModelCatalog.evaluateHardware(
+                            12_000_000_000L, PowerManager.THERMAL_STATUS_NONE, 85, true, false);
+            EdgeModelCatalog.HardwareSelection tier12On =
+                    EdgeModelCatalog.evaluateHardware(
+                            12_000_000_000L, PowerManager.THERMAL_STATUS_NONE, 85, true, true);
+            EdgeModelCatalog.HardwareSelection pureJava =
+                    EdgeModelCatalog.evaluateHardware(
+                            12_000_000_000L, PowerManager.THERMAL_STATUS_NONE, 85, false, true);
+            EdgeModelCatalog.HardwareSelection lowBattery =
+                    EdgeModelCatalog.evaluateHardware(
+                            12_000_000_000L, PowerManager.THERMAL_STATUS_NONE, 15, true, true);
+            File bogusSo = new File(new File(getFilesDir(), "models"), "evil.so");
+            boolean filesDirSoBlocked = !EdgeModelCatalog.isSafeReadOnlyWeightFile(this, bogusSo);
+            JSONObject report =
+                    new JSONObject()
+                            .put("tier6Model", tier6.recommendedModel.id)
+                            .put("tier8Model", tier8.recommendedModel.id)
+                            .put("tier12OptOutModel", tier12Off.recommendedModel.id)
+                            .put("tier12OptInModel", tier12On.recommendedModel.id)
+                            .put("pureJavaModel", pureJava.recommendedModel.id)
+                            .put("lowBatteryModel", lowBattery.recommendedModel.id)
+                            .put("filesDirSoBlocked", filesDirSoBlocked)
+                            .put("nativeEdgeAvailable", EdgeRuntimeBridge.isNativeEdgeAvailable())
+                            .put("trimUnloadCount", EdgeRuntimeBridge.getTrimUnloadCount());
+            prefs.edit().putString(KEY_EDGE_HARDWARE_AUDIT, report.toString()).apply();
+            Log.i("AstraEdgeAudit", "Edge audit recorded: " + report.toString());
+        } catch (Exception ignored) {
+            // read-only diagnostic
+        }
     }
 
     private boolean consumeValidQrScanNonce(String nonce) {
@@ -403,7 +422,7 @@ public final class MainActivity extends Activity {
     }
 
     @SuppressWarnings("deprecation")
-    private void launchQrScanner() {
+    void launchQrScanner() {
         cameraCaptureInFlight = true;
         try {
             startActivityForResult(new Intent(this, QrScannerActivity.class), REQ_QR_SCAN);
@@ -497,7 +516,7 @@ public final class MainActivity extends Activity {
         Log.i("AstraHandoff", "Dispatched handoff claim to WebView ticketId=" + ticketId);
     }
 
-    private void requestPinStatusWidget() {
+    void requestPinStatusWidget() {
         AppWidgetManager mgr = getSystemService(AppWidgetManager.class);
         if (mgr != null && mgr.isRequestPinAppWidgetSupported()) {
             mgr.requestPinAppWidget(
@@ -657,6 +676,12 @@ public final class MainActivity extends Activity {
     }
 
     @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        EdgeRuntimeBridge.unloadForMemoryPressure(level);
+    }
+
+    @Override
     protected void onDestroy() {
         unregisterPresenceMonitors();
         stopNsdDiscovery();
@@ -672,7 +697,7 @@ public final class MainActivity extends Activity {
     }
 
     /** True while the app is still there to be drawn on. */
-    private boolean alive() {
+    boolean alive() {
         return !isFinishing() && !isDestroyed();
     }
 
@@ -691,7 +716,7 @@ public final class MainActivity extends Activity {
         return freshAt > 0L && (System.currentTimeMillis() - freshAt) <= FRESH_AUTH_MAX_AGE_MS;
     }
 
-    private String address() {
+    String address() {
         return prefs.getString(KEY_ADDRESS, null);
     }
 
@@ -758,33 +783,14 @@ public final class MainActivity extends Activity {
     private void showMeshRejectedDialog(final String reason) {
         if (!alive()) return;
         if (asking != null) asking.dismiss();
-        final Dialog notice = new Dialog(this);
-        notice.requestWindowFeature(Window.FEATURE_NO_TITLE);
-        notice.setCancelable(true);
-
         LinearLayout panel = panel();
         panel.addView(words(getString(R.string.mesh_rejected_title), 22f, true));
         panel.addView(words(reason == null ? "Invalid private mesh link." : reason, 15f, false));
         Button dismiss = button(R.string.trust_no, true);
-        dismiss.setOnClickListener((View v) -> notice.dismiss());
         panel.addView(dismiss);
-
-        FrameLayout.LayoutParams place = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        place.setMargins(dp(18), dp(18), dp(18), dp(18));
-        ScrollView scroll = new ScrollView(this);
-        scroll.addView(panel, place);
-        notice.setContentView(scroll);
-        Window window = notice.getWindow();
-        if (window != null) {
-            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-            window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        }
+        final Dialog notice = StationUiKit.showPanelDialog(this, panel, true);
+        dismiss.setOnClickListener((View v) -> notice.dismiss());
         asking = notice;
-        notice.show();
-        if (window != null) {
-            window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        }
     }
 
     /**
@@ -792,14 +798,10 @@ public final class MainActivity extends Activity {
      * Displays endpoint, mesh type, truncated cert fingerprint, and replacement warning when an
      * existing Station is already paired; runs a live pinned-TLS reachability check before saving.
      */
-    private void confirmMeshPairing(
+    void confirmMeshPairing(
             final PrivateMeshValidator.MeshTarget target, final TextView inlineStatus) {
         if (!alive() || target == null) return;
         if (asking != null) asking.dismiss();
-        final Dialog question = new Dialog(this);
-        question.requestWindowFeature(Window.FEATURE_NO_TITLE);
-        question.setCancelable(false);
-        question.setCanceledOnTouchOutside(false);
 
         final String meshLabel =
                 "tailscale".equals(target.meshType) ? "Tailscale" : "WireGuard";
@@ -810,7 +812,7 @@ public final class MainActivity extends Activity {
                         getString(R.string.mesh_confirm_before, meshLabel, target.httpsUrl),
                         15f,
                         false));
-        panel.addView(ending(target.fingerprint));
+        panel.addView(StationUiKit.ending(this, target.fingerprint));
         String existingAddr = address();
         if (existingAddr != null && !existingAddr.isEmpty()) {
             TextView replaceWarn =
@@ -847,6 +849,10 @@ public final class MainActivity extends Activity {
         final boolean[] busy = {false};
         final Button trustBtn = button(R.string.mesh_confirm_yes, true);
         final Button cancelBtn = button(R.string.trust_no, false);
+        panel.addView(trustBtn);
+        panel.addView(cancelBtn);
+        final Dialog question = StationUiKit.showPanelDialog(this, panel, false);
+        asking = question;
         trustBtn.setOnClickListener(
                 (View v) -> {
                     if (busy[0]) return;
@@ -905,7 +911,7 @@ public final class MainActivity extends Activity {
                                                 if (status >= 200 && status < 300) {
                                                     JSONObject resp =
                                                             new JSONObject(
-                                                                    readStreamFully(
+                                                                    StationUiKit.readStreamFully(
                                                                             pairConn
                                                                                     .getInputStream()));
                                                     String candidate =
@@ -1030,108 +1036,37 @@ public final class MainActivity extends Activity {
                     question.dismiss();
                     if (inlineStatus == null) render();
                 });
-        panel.addView(trustBtn);
-        panel.addView(cancelBtn);
-
-        FrameLayout.LayoutParams place = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        place.setMargins(dp(18), dp(18), dp(18), dp(18));
-        ScrollView scroll = new ScrollView(this);
-        scroll.addView(panel, place);
-        question.setContentView(scroll);
-        Window window = question.getWindow();
-        if (window != null) {
-            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-            window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        }
-        asking = question;
-        question.show();
-        if (window != null) {
-            window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        }
     }
 
-    /**
-     * Puts up the one question this app asks: is the PC at this address, with this
-     * certificate, hers? Nothing but its two buttons answers it: not a tap beside it and
-     * not the back button. Each button answers once.
-     */
     private void ask(int before, int after, String at, String print, Runnable yes, Runnable no) {
         if (!alive()) return;
         if (asking != null) asking.dismiss();
-        final Dialog question = new Dialog(this);
-        question.requestWindowFeature(Window.FEATURE_NO_TITLE);
-        question.setCancelable(false);
-        question.setCanceledOnTouchOutside(false);
-
         LinearLayout panel = panel();
         panel.addView(words(getString(R.string.trust_title), 24f, true));
         panel.addView(words(getString(before, at), 16f, false));
-        panel.addView(ending(print));
+        panel.addView(StationUiKit.ending(this, print));
         panel.addView(words(getString(after), 16f, false));
         final boolean[] answered = {false};
         Button match = button(R.string.trust_yes, true);
-        match.setOnClickListener((View view) -> {
-            if (answered[0]) return;
-            answered[0] = true;
-            question.dismiss();
-            yes.run();
-        });
-        panel.addView(match);
         Button cancel = button(R.string.trust_no, false);
-        cancel.setOnClickListener((View view) -> {
-            if (answered[0]) return;
-            answered[0] = true;
-            question.dismiss();
-            no.run();
-        });
+        panel.addView(match);
         panel.addView(cancel);
-
-        FrameLayout.LayoutParams place = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        place.setMargins(dp(18), dp(18), dp(18), dp(18));
-        ScrollView scroll = new ScrollView(this);
-        scroll.addView(panel, place);
-        question.setContentView(scroll);
-        Window window = question.getWindow();
-        if (window != null) {
-            // The panel is the whole of the question; the phone's own dialog box is not drawn.
-            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-            window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        }
+        final Dialog question = StationUiKit.showPanelDialog(this, panel, false);
         asking = question;
-        question.show();
-        // Some phones size a dialog afresh as it is shown; said again so that it stays wide.
-        if (window != null) {
-            window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        }
-    }
-
-    /** The end of a fingerprint, set apart in letters of one width so two can be compared. */
-    private TextView ending(String print) {
-        final TextView view = words(tail(print), 18f, true);
-        view.setTypeface(Typeface.create(Typeface.MONOSPACE, Typeface.BOLD));
-        view.setTextColor(getColor(R.color.ink));
-        view.setGravity(Gravity.CENTER_HORIZONTAL);
-        view.setBackground(box(getColor(R.color.sun), 2.5f));
-        view.setPadding(dp(8), dp(12), dp(8), dp(12));
-        LinearLayout.LayoutParams place = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        place.setMargins(0, 0, 0, dp(14));
-        view.setLayoutParams(place);
-        // Its two rows have to stay two rows, on a narrow phone or with large letters:
-        // once the width is known, the letters are made smaller until a row fits.
-        view.addOnLayoutChangeListener((seen, l, t, r, b, ol, ot, or, ob) -> {
-            float room = (r - l) - view.getPaddingLeft() - view.getPaddingRight();
-            float widest = 0f;
-            for (String row : view.getText().toString().split("\n")) {
-                widest = Math.max(widest, view.getPaint().measureText(row));
-            }
-            if (room > 0f && widest > room) {
-                view.setTextSize(TypedValue.COMPLEX_UNIT_PX, view.getTextSize() * room / widest * 0.98f);
-            }
-        });
-        return view;
+        match.setOnClickListener(
+                (View view) -> {
+                    if (answered[0]) return;
+                    answered[0] = true;
+                    question.dismiss();
+                    yes.run();
+                });
+        cancel.setOnClickListener(
+                (View view) -> {
+                    if (answered[0]) return;
+                    answered[0] = true;
+                    question.dismiss();
+                    no.run();
+                });
     }
 
     private void adopt(String at, String print, String code) {
@@ -1158,7 +1093,7 @@ public final class MainActivity extends Activity {
 
     // ---------------------------------------------------------------- her page
 
-    private void showStation() {
+    void showStation() {
         final String at = address();
         if (at == null) {
             showSetup();
@@ -1548,6 +1483,9 @@ public final class MainActivity extends Activity {
             try {
                 CompanionStateStore.OfflineContextSummary summary =
                         CompanionStateStore.refreshOfflineCache(MainActivity.this);
+                EdgeModelCatalog.HardwareSelection hw =
+                        EdgeModelCatalog.probeDevice(
+                                MainActivity.this, EdgeRuntimeBridge.isNativeEdgeAvailable());
                 return new JSONObject()
                         .put("modelReady", summary.modelReady)
                         .put("modelLabel", summary.modelLabel)
@@ -1557,6 +1495,10 @@ public final class MainActivity extends Activity {
                         .put("activeObjectiveTitle", summary.activeObjectiveTitle)
                         .put("pendingRecoveryStep", summary.pendingRecoveryStep)
                         .put("pendingHandoffTitle", summary.pendingHandoffTitle)
+                        .put("edgeTier", hw.tier.name())
+                        .put("recommendedEdgeModel", hw.recommendedModel.id)
+                        .put("nativeEdgeAvailable", EdgeRuntimeBridge.isNativeEdgeAvailable())
+                        .put("trimUnloadCount", EdgeRuntimeBridge.getTrimUnloadCount())
                         .toString();
             } catch (Exception err) {
                 return "{}";
@@ -1747,99 +1689,26 @@ public final class MainActivity extends Activity {
                             + ")");
             return;
         }
-        int minBuf =
-                AudioRecord.getMinBufferSize(
-                        VOICE_RATE,
-                        AudioFormat.CHANNEL_IN_MONO,
-                        AudioFormat.ENCODING_PCM_16BIT);
-        int bufSize = Math.max(minBuf > 0 ? minBuf * 2 : 6400, 6400);
-        try {
-            AudioFormat format =
-                    new AudioFormat.Builder()
-                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                            .setSampleRate(VOICE_RATE)
-                            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
-                            .build();
-            AudioRecord recorder =
-                    new AudioRecord.Builder()
-                            .setAudioSource(MediaRecorder.AudioSource.MIC)
-                            .setAudioFormat(format)
-                            .setBufferSizeInBytes(bufSize)
-                            .build();
-            if (recorder.getState() != AudioRecord.STATE_INITIALIZED) {
-                recorder.release();
-                tell(
-                        page,
-                        "window.astraNaviVoiceError && window.astraNaviVoiceError("
-                                + JSONObject.quote("Microphone is not ready.")
-                                + ")");
-                return;
-            }
-            ByteArrayOutputStream pcm = new ByteArrayOutputStream(32_000);
-            voiceRecorder = recorder;
-            voicePcm = pcm;
-            voiceTargetPage = page;
-            voiceActive = true;
-            recorder.startRecording();
-            showPttBanner(
-                    AstraFaceRenderer.Expression.FOCUSED_MISSION,
-                    getString(R.string.ptt_state_listening),
-                    "");
-            Log.i("AstraPtt", "PTT state=listening source=webview");
-            Thread t =
-                    new Thread(
-                            () -> {
-                                byte[] chunk = new byte[2048];
-                                while (voiceActive) {
-                                    int n = recorder.read(chunk, 0, chunk.length);
-                                    if (n > 0) {
-                                        if (pcm.size() + n > MAX_VOICE_PCM_BYTES) break;
-                                        pcm.write(chunk, 0, n);
-                                    } else if (n < 0) {
-                                        break;
-                                    }
-                                }
-                            },
-                            "astranavi-voice-rec");
-            voiceThread = t;
-            t.start();
-        } catch (SecurityException | IllegalStateException | IllegalArgumentException e) {
-            cancelVoiceNow();
+        if (!voiceCapture.startCapture(this, false, "astranavi-voice-rec")) {
             tell(
                     page,
                     "window.astraNaviVoiceError && window.astraNaviVoiceError("
-                            + JSONObject.quote("Could not start microphone recording.")
+                            + JSONObject.quote("Microphone is not ready.")
                             + ")");
+            return;
         }
+        voiceTargetPage = page;
+        showPttBanner(
+                AstraFaceRenderer.Expression.FOCUSED_MISSION,
+                getString(R.string.ptt_state_listening),
+                "");
+        Log.i("AstraPtt", "PTT state=listening source=webview");
     }
 
     private void stopVoiceNow(WebView page) {
-        AudioRecord recorder = voiceRecorder;
-        Thread t = voiceThread;
-        ByteArrayOutputStream pcm = voicePcm;
-        voiceActive = false;
-        voiceRecorder = null;
-        voiceThread = null;
-        voicePcm = null;
         voiceTargetPage = null;
-        if (recorder != null) {
-            try {
-                if (recorder.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
-                    recorder.stop();
-                }
-            } catch (IllegalStateException ignored) {
-                // already stopped
-            }
-            recorder.release();
-        }
-        if (t != null) {
-            try {
-                t.join(500L);
-            } catch (InterruptedException ignored) {
-                Thread.currentThread().interrupt();
-            }
-        }
-        if (pcm == null || pcm.size() < 1600) {
+        byte[] wav = voiceCapture.stopCaptureToWav();
+        if (wav == null) {
             tell(
                     page,
                     "window.astraNaviVoiceError && window.astraNaviVoiceError("
@@ -1847,7 +1716,6 @@ public final class MainActivity extends Activity {
                             + ")");
             return;
         }
-        byte[] wav = wrapPcm16MonoWav(pcm.toByteArray());
         String b64 = Base64.encodeToString(wav, Base64.NO_WRAP);
         showPttBanner(
                 AstraFaceRenderer.Expression.FOCUSED_MISSION,
@@ -1858,71 +1726,8 @@ public final class MainActivity extends Activity {
     }
 
     private void cancelVoiceNow() {
-        voiceActive = false;
-        AudioRecord recorder = voiceRecorder;
-        Thread t = voiceThread;
-        voiceRecorder = null;
-        voiceThread = null;
-        voicePcm = null;
         voiceTargetPage = null;
-        if (recorder != null) {
-            try {
-                if (recorder.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
-                    recorder.stop();
-                }
-            } catch (IllegalStateException ignored) {
-                // ignore
-            }
-            recorder.release();
-        }
-        if (t != null) {
-            t.interrupt();
-        }
-    }
-
-    private static byte[] wrapPcm16MonoWav(byte[] pcm) {
-        int dataLen = pcm.length;
-        int totalLen = 36 + dataLen;
-        byte[] out = new byte[44 + dataLen];
-        out[0] = 'R';
-        out[1] = 'I';
-        out[2] = 'F';
-        out[3] = 'F';
-        writeLeInt(out, 4, totalLen);
-        out[8] = 'W';
-        out[9] = 'A';
-        out[10] = 'V';
-        out[11] = 'E';
-        out[12] = 'f';
-        out[13] = 'm';
-        out[14] = 't';
-        out[15] = ' ';
-        writeLeInt(out, 16, 16);
-        writeLeShort(out, 20, 1);
-        writeLeShort(out, 22, 1);
-        writeLeInt(out, 24, VOICE_RATE);
-        writeLeInt(out, 28, VOICE_RATE * 2);
-        writeLeShort(out, 32, 2);
-        writeLeShort(out, 34, 16);
-        out[36] = 'd';
-        out[37] = 'a';
-        out[38] = 't';
-        out[39] = 'a';
-        writeLeInt(out, 40, dataLen);
-        System.arraycopy(pcm, 0, out, 44, dataLen);
-        return out;
-    }
-
-    private static void writeLeInt(byte[] buf, int offset, int val) {
-        buf[offset] = (byte) (val & 0xff);
-        buf[offset + 1] = (byte) ((val >> 8) & 0xff);
-        buf[offset + 2] = (byte) ((val >> 16) & 0xff);
-        buf[offset + 3] = (byte) ((val >> 24) & 0xff);
-    }
-
-    private static void writeLeShort(byte[] buf, int offset, int val) {
-        buf[offset] = (byte) (val & 0xff);
-        buf[offset + 1] = (byte) ((val >> 8) & 0xff);
+        voiceCapture.cancelCapture();
     }
 
     private void handleWebPermissionRequest(
@@ -1983,7 +1788,7 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void launchNotificationAccessSettings() {
+    void launchNotificationAccessSettings() {
         try {
             startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
         } catch (Exception ignored) {
@@ -1991,7 +1796,7 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void applyPresenceConfigNow(
+    void applyPresenceConfigNow(
             boolean enabled, String homeSsid, String homeBssidHash, String homeBtName) {
         CompanionStateStore.setPresenceConfig(
                 this, enabled, homeSsid, homeBssidHash, homeBtName, -1L);
@@ -2143,65 +1948,35 @@ public final class MainActivity extends Activity {
                             + ")");
             return;
         }
-        new Thread(
-                        () -> {
-                            HttpsURLConnection conn = null;
-                            try {
-                                conn = PinnedTls.openPinned(address, fingerprint, "/api/camera/upload");
-                                conn.setRequestMethod("POST");
-                                conn.setDoOutput(true);
-                                conn.setRequestProperty("Authorization", "Bearer " + authToken);
-                                if (sessionToken != null
-                                        && sessionToken.matches("^[A-Za-z0-9_-]{40,50}$")) {
-                                    conn.setRequestProperty("X-Session", sessionToken);
-                                }
-                                conn.setRequestProperty("Content-Type", "application/json");
-                                byte[] payload =
-                                        new JSONObject()
-                                                .put("requestId", reqId)
-                                                .put("mimeType", "image/jpeg")
-                                                .put("dataBase64", b64)
-                                                .toString()
-                                                .getBytes(StandardCharsets.UTF_8);
-                                conn.setFixedLengthStreamingMode(payload.length);
-                                try (OutputStream out = conn.getOutputStream()) {
-                                    out.write(payload);
-                                }
-                                int status = conn.getResponseCode();
-                                root.post(
-                                        () -> {
-                                            if (!herPage(targetPage, targetOrigin)) return;
-                                            if (status >= 200 && status < 300) {
-                                                tell(
-                                                        targetPage,
-                                                        "window.astraNaviCameraReady && window.astraNaviCameraReady("
-                                                                + JSONObject.quote(reqId)
-                                                                + ", \"image/jpeg\", null)");
-                                            } else {
-                                                tell(
-                                                        targetPage,
-                                                        "window.astraNaviCameraError && window.astraNaviCameraError("
-                                                                + JSONObject.quote("Camera upload rejected (" + status + ").")
-                                                                + ")");
-                                            }
-                                        });
-                            } catch (Exception err) {
-                                root.post(
-                                        () -> {
-                                            if (herPage(targetPage, targetOrigin)) {
-                                                tell(
-                                                        targetPage,
-                                                        "window.astraNaviCameraError && window.astraNaviCameraError("
-                                                                + JSONObject.quote("Camera upload failed.")
-                                                                + ")");
-                                            }
-                                        });
-                            } finally {
-                                if (conn != null) conn.disconnect();
-                            }
-                        },
-                        "astranavi-camera-upload")
-                .start();
+        VoiceCaptureController.uploadCameraFrameAsync(
+                address,
+                fingerprint,
+                authToken,
+                sessionToken,
+                reqId,
+                b64,
+                (ok, status) ->
+                        root.post(
+                                () -> {
+                                    if (!herPage(targetPage, targetOrigin)) return;
+                                    if (ok) {
+                                        tell(
+                                                targetPage,
+                                                "window.astraNaviCameraReady && window.astraNaviCameraReady("
+                                                        + JSONObject.quote(reqId)
+                                                        + ", \"image/jpeg\", null)");
+                                    } else {
+                                        String msg =
+                                                status > 0
+                                                        ? ("Camera upload rejected (" + status + ").")
+                                                        : "Camera upload failed.";
+                                        tell(
+                                                targetPage,
+                                                "window.astraNaviCameraError && window.astraNaviCameraError("
+                                                        + JSONObject.quote(msg)
+                                                        + ")");
+                                    }
+                                }));
     }
 
     private void clearPendingCamera() {
@@ -2325,27 +2100,17 @@ public final class MainActivity extends Activity {
         if (!alive() || page != web) return false;
         String at = page.getUrl();
         String pinned = prefs.getString(KEY_FINGERPRINT, null);
-        return isSameHttpsOrigin(origin, at)
+        return StationUiKit.isSameHttpsOrigin(origin, at)
                 && pinned != null
-                && pinned.equals(fingerprintOf(page.getCertificate()));
+                && pinned.equals(StationUiKit.fingerprintOf(page.getCertificate()));
     }
 
     private static boolean isSameHttpsOrigin(String expectedOrigin, String candidateUrl) {
-        if (expectedOrigin == null || candidateUrl == null) return false;
-        Uri expected = Uri.parse(expectedOrigin);
-        Uri candidate = Uri.parse(candidateUrl);
-        return "https".equals(expected.getScheme())
-                && "https".equals(candidate.getScheme())
-                && sameHttpsAuthority(expected.getAuthority(), candidate.getAuthority());
+        return StationUiKit.isSameHttpsOrigin(expectedOrigin, candidateUrl);
     }
 
     private static boolean sameHttpsAuthority(String a, String b) {
-        if (a == null || b == null) return false;
-        String na = a.toLowerCase(Locale.ROOT);
-        String nb = b.toLowerCase(Locale.ROOT);
-        if (na.endsWith(":443")) na = na.substring(0, na.length() - 4);
-        if (nb.endsWith(":443")) nb = nb.substring(0, nb.length() - 4);
-        return na.equals(nb);
+        return StationUiKit.sameHttpsAuthority(a, b);
     }
 
     /** Says something to her page, if it is still the page on screen. */
@@ -2804,10 +2569,6 @@ public final class MainActivity extends Activity {
     private void showPcOnlyApprovalDialog(String reason) {
         if (!alive()) return;
         if (asking != null) asking.dismiss();
-        final Dialog dialog = new Dialog(this);
-        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
-        dialog.setCancelable(true);
-
         LinearLayout panel = panel();
         panel.addView(words(getString(R.string.approval_pc_only_title), 22f, true));
         panel.addView(
@@ -2819,38 +2580,14 @@ public final class MainActivity extends Activity {
                         false));
         Button ok = button(R.string.trust_no, true);
         ok.setText(android.R.string.ok);
-        ok.setOnClickListener((View v) -> dialog.dismiss());
         panel.addView(ok);
-
-        FrameLayout.LayoutParams place = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        place.setMargins(dp(18), dp(18), dp(18), dp(18));
-        ScrollView scroll = new ScrollView(this);
-        scroll.addView(panel, place);
-        dialog.setContentView(scroll);
-        Window window = dialog.getWindow();
-        if (window != null) {
-            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-            window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        }
+        final Dialog dialog = StationUiKit.showPanelDialog(this, panel, true);
+        ok.setOnClickListener((View v) -> dialog.dismiss());
         asking = dialog;
-        dialog.show();
     }
 
-    private static String readStreamFully(InputStream in) {
-        if (in == null) return "";
-        StringBuilder sb = new StringBuilder();
-        try (BufferedReader br =
-                new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
-            char[] buf = new char[1024];
-            int n;
-            while ((n = br.read(buf)) != -1 && sb.length() < 16_384) {
-                sb.append(buf, 0, n);
-            }
-        } catch (Exception ignored) {
-            return sb.toString();
-        }
-        return sb.toString();
+    private static String readStreamFully(java.io.InputStream in) {
+        return StationUiKit.readStreamFully(in);
     }
 
     /** Something other than her certificate answered: the page goes, and the user is told. */
@@ -2881,7 +2618,7 @@ public final class MainActivity extends Activity {
         }, this::startOver);
     }
 
-    private void startOver() {
+    void startOver() {
         cancelVoiceNow();
         dropWeb();
         forgetUnlock();
@@ -2904,179 +2641,58 @@ public final class MainActivity extends Activity {
     // at the top. All of it is made here; there is no layout file.
 
     private int dp(float value) {
-        return Math.round(TypedValue.applyDimension(
-                TypedValue.COMPLEX_UNIT_DIP, value, getResources().getDisplayMetrics()));
+        return StationUiKit.dp(this, value);
     }
 
-    /** A flat box: a fill and, when a width is given, an outline in the colour of the text. */
     private GradientDrawable box(int fill, float outline) {
-        GradientDrawable shape = new GradientDrawable();
-        shape.setColor(fill);
-        if (outline > 0f) shape.setStroke(dp(outline), getColor(R.color.text));
-        return shape;
-    }
-
-    /** A box standing off the page: the same box with a hard shadow of the given colour. */
-    private LayerDrawable raised(Drawable face, int shadow, int drop) {
-        LayerDrawable layers = new LayerDrawable(new Drawable[] {box(shadow, 0f), face});
-        layers.setLayerInset(0, drop, drop, 0, 0);
-        layers.setLayerInset(1, 0, 0, drop, drop);
-        return layers;
+        return StationUiKit.box(this, fill, outline);
     }
 
     private TextView words(CharSequence text, float size, boolean bold) {
-        TextView view = new TextView(this);
-        view.setText(text);
-        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, size);
-        view.setTextColor(getColor(R.color.text));
-        view.setLineSpacing(0f, bold ? 1.15f : 1.3f);
-        if (bold) view.setTypeface(Typeface.DEFAULT_BOLD);
-        view.setPadding(0, 0, 0, dp(12));
-        return view;
+        return StationUiKit.words(this, text, size, bold);
     }
 
-    /** One numbered step: the number in its own column, so a second line of words lines up. */
     private LinearLayout step(int number, int text) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        TextView count = words(number + ".", 16f, true);
-        count.setLineSpacing(0f, 1.3f);
-        row.addView(count, new LinearLayout.LayoutParams(dp(26), ViewGroup.LayoutParams.WRAP_CONTENT));
-        row.addView(words(getString(text), 16f, false), new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        return row;
+        return StationUiKit.step(this, number, text);
     }
 
-    /**
-     * A button like the ones on her page: an outlined face with a hard shadow, which it
-     * moves into while it is held down.
-     */
     private Button button(int label, boolean main) {
-        Button view = new Button(this);
-        view.setText(label);
-        view.setAllCaps(false);
-        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f);
-        view.setTypeface(Typeface.DEFAULT_BOLD);
-        // The pink is the same in the light and in the dark, so the words on it always are.
-        view.setTextColor(getColor(main ? R.color.ink : R.color.text));
-        int fill = getColor(main ? R.color.blush : R.color.card);
-        int drop = dp(4);
-        LayerDrawable held = new LayerDrawable(new Drawable[] {box(fill, 2.5f)});
-        held.setLayerInset(0, 0, 0, drop, drop);
-        StateListDrawable face = new StateListDrawable();
-        face.addState(new int[] {android.R.attr.state_pressed}, held);
-        face.addState(new int[] {}, raised(box(fill, 2.5f), getColor(R.color.text), drop));
-        view.setBackground(face);
-        view.setPadding(dp(18), dp(12), dp(18) + drop, dp(12) + drop);
-        view.setMinHeight(dp(58));
-        view.setMinimumHeight(dp(58));
-        StateListAnimator press = new StateListAnimator();
-        press.addState(new int[] {android.R.attr.state_pressed}, slide(view, drop - dp(1)));
-        press.addState(new int[] {}, slide(view, 0f));
-        view.setStateListAnimator(press);
-        LinearLayout.LayoutParams place = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        place.setMargins(0, dp(6), 0, dp(6));
-        view.setLayoutParams(place);
-        return view;
+        return StationUiKit.button(this, label, main);
     }
 
-    private static Animator slide(View view, float to) {
-        AnimatorSet both = new AnimatorSet();
-        both.playTogether(
-                ObjectAnimator.ofFloat(view, View.TRANSLATION_X, to),
-                ObjectAnimator.ofFloat(view, View.TRANSLATION_Y, to));
-        both.setDuration(70L);
-        return both;
-    }
-
-    /** A panel of "paper" with its outline and shadow, holding one screen's worth of words. */
     private LinearLayout panel() {
-        int drop = dp(5);
-        LinearLayout panel = new LinearLayout(this);
-        panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setBackground(raised(box(getColor(R.color.card), 2.5f), getColor(R.color.text), drop));
-        panel.setPadding(dp(20), dp(20), dp(20) + drop, dp(14) + drop);
-        return panel;
+        return StationUiKit.panel(this);
     }
 
-    /** The bar at the top of her page: her name on its plate, and what this project is. */
-    private LinearLayout nameBar() {
-        int drop = dp(3);
-        LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.VERTICAL);
-        bar.setBackgroundColor(getColor(R.color.top));
-        bar.setPadding(dp(16), dp(12), dp(16), dp(10));
-        TextView plate = new TextView(this);
-        plate.setText(R.string.app_name);
-        plate.setTextSize(TypedValue.COMPLEX_UNIT_SP, 21f);
-        plate.setTypeface(Typeface.DEFAULT_BOLD);
-        plate.setTextColor(getColor(R.color.ink));
-        GradientDrawable face = new GradientDrawable();
-        face.setColor(getColor(R.color.sun));
-        face.setStroke(dp(2.5f), getColor(R.color.top_text));
-        plate.setBackground(raised(face, getColor(R.color.paper), drop));
-        plate.setPadding(dp(12), dp(2), dp(12) + drop, dp(4) + drop);
-        plate.setRotation(-1.5f);
-        bar.addView(plate, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        TextView fan = new TextView(this);
-        fan.setText(R.string.fan_line);
-        fan.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        fan.setTypeface(Typeface.DEFAULT_BOLD);
-        fan.setTextColor(getColor(R.color.top_text));
-        fan.setAlpha(0.8f);
-        fan.setPadding(0, dp(4), 0, 0);
-        bar.addView(fan);
-        return bar;
-    }
-
-    /**
-     * The fan notice, along the bottom where her page has its composer: on every screen
-     * of this app, in the colour the bar below it has, with a line along its top.
-     */
-    private TextView notice() {
-        TextView view = new TextView(this);
-        view.setText(R.string.notice);
-        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        view.setTextColor(getColor(R.color.soft));
-        view.setLineSpacing(0f, 1.25f);
-        LayerDrawable ground = new LayerDrawable(new Drawable[] {
-            box(getColor(R.color.text), 0f), box(getColor(R.color.card), 0f)
-        });
-        ground.setLayerInset(1, 0, dp(2.5f), 0, 0);
-        view.setBackground(ground);
-        view.setPadding(dp(16), dp(12), dp(16), dp(10));
-        return view;
-    }
-
-    /**
-     * Clears the app for one screen of its own and returns the panel to fill: the bar
-     * with her name above it, the fan notice below.
-     */
-    private LinearLayout sheet() {
+    LinearLayout sheet() {
         dropWeb();
         LinearLayout whole = new LinearLayout(this);
         whole.setOrientation(LinearLayout.VERTICAL);
-        whole.addView(nameBar(), new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        // The band under her page's header, in the colour it has when she is calm.
+        whole.addView(
+                StationUiKit.nameBar(this),
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         View band = new View(this);
         band.setBackgroundColor(getColor(R.color.paper));
         whole.addView(band, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(4)));
         LinearLayout panel = panel();
-        FrameLayout.LayoutParams place = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        FrameLayout.LayoutParams place =
+                new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         place.setMargins(dp(16), dp(20), dp(16), dp(20));
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(false);
         scroll.addView(panel, place);
         whole.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-        whole.addView(notice(), new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        whole.addView(
+                StationUiKit.notice(this),
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         root.removeAllViews();
-        root.addView(whole, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        root.addView(
+                whole,
+                new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         attachPttOverlayIfVisible();
         return panel;
     }
@@ -3186,15 +2802,7 @@ public final class MainActivity extends Activity {
     }
 
     private static String sanitizeNsdLabel(String raw) {
-        if (raw == null) return "Astra Navi";
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < raw.length(); i++) {
-            char ch = raw.charAt(i);
-            if (ch >= 0x20 && ch != 0x7f) sb.append(ch);
-            if (sb.length() >= 40) break;
-        }
-        String clean = sb.toString().trim();
-        return clean.isEmpty() ? "Astra Navi" : clean;
+        return StationUiKit.sanitizeNsdLabel(raw);
     }
 
     @SuppressWarnings("deprecation")
@@ -3297,68 +2905,7 @@ public final class MainActivity extends Activity {
 
     private void showProblem(int title, int explanation, String at, boolean mayRetry) {
         screen = () -> showProblem(title, explanation, at, mayRetry);
-        LinearLayout sheet = sheet();
-        sheet.addView(words(getString(title), 24f, true));
-        TextView told = words(getString(explanation, at), 16f, false);
-        told.setPadding(0, 0, 0, dp(14));
-        sheet.addView(told);
-        if (mayRetry && prefs.getString(KEY_FINGERPRINT, null) != null) {
-            CompanionStateStore.OfflineContextSummary summary =
-                    CompanionStateStore.refreshOfflineCache(this);
-            TextView offlineBanner = words(formatOfflineBanner(summary), 13f, true);
-            offlineBanner.setTextColor(getColor(R.color.ink));
-            offlineBanner.setBackground(box(getColor(R.color.sun), 2f));
-            offlineBanner.setPadding(dp(10), dp(8), dp(10), dp(8));
-            LinearLayout.LayoutParams bannerLp =
-                    new LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            bannerLp.setMargins(0, 0, 0, dp(10));
-            sheet.addView(offlineBanner, bannerLp);
-
-            Button offlineChat = button(R.string.offline_open_button, true);
-            offlineChat.setOnClickListener((View v) -> showOfflineChat(null));
-            sheet.addView(offlineChat);
-
-            Button pttBtn = button(R.string.ptt_open_button, false);
-            pttBtn.setOnClickListener((View v) -> showNativePtt(null));
-            sheet.addView(pttBtn);
-
-            EditText draft = new EditText(this);
-            draft.setHint(R.string.outbox_hint);
-            draft.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
-            draft.setMinLines(2);
-            draft.setTextColor(getColor(R.color.text));
-            draft.setHintTextColor(getColor(R.color.soft));
-            draft.setBackground(box(getColor(R.color.page), 2f));
-            draft.setPadding(dp(12), dp(10), dp(12), dp(10));
-            sheet.addView(draft, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-            final TextView countLabel = words("", 13f, false);
-            countLabel.setTextColor(getColor(R.color.soft));
-            updateNativeOutboxLabel(countLabel);
-            Button queue = button(R.string.outbox_queue, false);
-            queue.setOnClickListener((View v) -> {
-                String text = draft.getText() == null ? "" : draft.getText().toString().trim();
-                if (text.isEmpty()) return;
-                enqueueNativeOutbox(text);
-                draft.setText("");
-                updateNativeOutboxLabel(countLabel);
-            });
-            sheet.addView(queue);
-            sheet.addView(countLabel);
-        }
-        if (mayRetry) {
-            Button again = button(R.string.try_again, false);
-            again.setOnClickListener((View view) -> showStation());
-            sheet.addView(again);
-
-            Button settingsBtn = button(R.string.companion_settings_button, false);
-            settingsBtn.setOnClickListener((View view) -> showCompanionSettings());
-            sheet.addView(settingsBtn);
-        }
-        Button over = button(R.string.start_over, !mayRetry);
-        over.setOnClickListener((View view) -> startOver());
-        sheet.addView(over);
+        CompanionSettingsScreen.renderProblem(this, title, explanation, at, mayRetry);
     }
 
     /**
@@ -3366,7 +2913,7 @@ public final class MainActivity extends Activity {
      * (OnDeviceLlmEngine), cached non-secret Mission Inbox continuity summary, and durable
      * OfflineTurnQueue -> POST /api/sync/offline-turns.
      */
-    private void showOfflineChat(final String autoPrompt) {
+    void showOfflineChat(final String autoPrompt) {
         screen = () -> showOfflineChat(null);
         LinearLayout panel = sheet();
 
@@ -3609,7 +3156,7 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private String formatOfflineBanner(CompanionStateStore.OfflineContextSummary summary) {
+    String formatOfflineBanner(CompanionStateStore.OfflineContextSummary summary) {
         if (summary == null) {
             return getString(R.string.offline_mode_no_model_banner, 0);
         }
@@ -3657,7 +3204,7 @@ public final class MainActivity extends Activity {
      * honors DND/mute), explicit state transitions (Listening… -> Sending… -> Replied / Station
      * unreachable — switched to Offline Astra), and automatic SmolLM2-135M fallback + OfflineTurnQueue.
      */
-    private void showNativePtt(final String prefillPrompt) {
+    void showNativePtt(final String prefillPrompt) {
         screen = () -> showNativePtt(null);
         LinearLayout panel = sheet();
 
@@ -3708,9 +3255,9 @@ public final class MainActivity extends Activity {
 
         final TextView replyBannerBody =
                 words(
-                        pttBannerReplyText.isEmpty()
+                        voiceCapture.getBannerReplyText().isEmpty()
                                 ? formatOfflineBanner(initialSummary)
-                                : ("Astra: " + pttBannerReplyText),
+                                : ("Astra: " + voiceCapture.getBannerReplyText()),
                         15f,
                         false);
         replyBannerBody.setPadding(0, 0, 0, dp(4));
@@ -3757,7 +3304,7 @@ public final class MainActivity extends Activity {
 
         voiceBtn.setOnClickListener(
                 (View v) -> {
-                    if (nativePttRecording) {
+                    if (voiceCapture.isNativeRecording()) {
                         byte[] wav = stopNativePttVoiceCapture();
                         voiceBtn.setText(R.string.ptt_hold_voice_button);
                         if (wav == null) {
@@ -3899,88 +3446,11 @@ public final class MainActivity extends Activity {
             requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
             return false;
         }
-        int minBuf =
-                AudioRecord.getMinBufferSize(
-                        VOICE_RATE,
-                        AudioFormat.CHANNEL_IN_MONO,
-                        AudioFormat.ENCODING_PCM_16BIT);
-        int bufSize = Math.max(minBuf > 0 ? minBuf * 2 : 6400, 6400);
-        try {
-            AudioFormat format =
-                    new AudioFormat.Builder()
-                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                            .setSampleRate(VOICE_RATE)
-                            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
-                            .build();
-            AudioRecord recorder =
-                    new AudioRecord.Builder()
-                            .setAudioSource(MediaRecorder.AudioSource.MIC)
-                            .setAudioFormat(format)
-                            .setBufferSizeInBytes(bufSize)
-                            .build();
-            if (recorder.getState() != AudioRecord.STATE_INITIALIZED) {
-                recorder.release();
-                return false;
-            }
-            ByteArrayOutputStream pcm = new ByteArrayOutputStream(32_000);
-            voiceRecorder = recorder;
-            voicePcm = pcm;
-            voiceActive = true;
-            nativePttRecording = true;
-            recorder.startRecording();
-            Thread t =
-                    new Thread(
-                            () -> {
-                                byte[] chunk = new byte[2048];
-                                while (voiceActive) {
-                                    int n = recorder.read(chunk, 0, chunk.length);
-                                    if (n > 0) {
-                                        if (pcm.size() + n > MAX_VOICE_PCM_BYTES) break;
-                                        pcm.write(chunk, 0, n);
-                                    } else if (n < 0) {
-                                        break;
-                                    }
-                                }
-                            },
-                            "astranavi-native-ptt-rec");
-            voiceThread = t;
-            t.start();
-            return true;
-        } catch (SecurityException | IllegalStateException | IllegalArgumentException err) {
-            cancelVoiceNow();
-            nativePttRecording = false;
-            return false;
-        }
+        return voiceCapture.startCapture(this, true, "astranavi-native-ptt-rec");
     }
 
     private byte[] stopNativePttVoiceCapture() {
-        nativePttRecording = false;
-        AudioRecord recorder = voiceRecorder;
-        Thread t = voiceThread;
-        ByteArrayOutputStream pcm = voicePcm;
-        voiceActive = false;
-        voiceRecorder = null;
-        voiceThread = null;
-        voicePcm = null;
-        if (recorder != null) {
-            try {
-                if (recorder.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
-                    recorder.stop();
-                }
-            } catch (IllegalStateException ignored) {
-                // already stopped
-            }
-            recorder.release();
-        }
-        if (t != null) {
-            try {
-                t.join(500L);
-            } catch (InterruptedException ignored) {
-                Thread.currentThread().interrupt();
-            }
-        }
-        if (pcm == null || pcm.size() < 1600) return null;
-        return wrapPcm16MonoWav(pcm.toByteArray());
+        return voiceCapture.stopCaptureToWav();
     }
 
     private void startOpusVoiceStreamFromPttUi(
@@ -3998,231 +3468,15 @@ public final class MainActivity extends Activity {
             return;
         }
         stopOpusVoiceStream();
-        opusStreamBtn.setEnabled(false);
-        statePill.setText(R.string.ptt_state_sending);
-        replyTitle.setText(R.string.ptt_state_sending);
-        replyBody.setText("Checking pinned Station voice stream capabilities…");
-
-        Thread t =
-                new Thread(
-                        () -> {
-                            final String at = prefs.getString(KEY_ADDRESS, null);
-                            final String fp = prefs.getString(KEY_FINGERPRINT, null);
-                            final String bearer = TokenVault.getToken(prefs, KEY_ALERT_TOKEN);
-                            final String session = TokenVault.getToken(prefs, KEY_SESSION_TOKEN);
-                            if (at == null || fp == null || bearer == null || bearer.isEmpty()) {
-                                root.post(
-                                        () -> {
-                                            if (!alive()) return;
-                                            opusStreamBtn.setEnabled(true);
-                                            statePill.setText(R.string.ptt_state_ready);
-                                            replyBody.setText("Pair with your PC Station first.");
-                                        });
-                                return;
-                            }
-
-                            OpusVoiceStreamClient.Capabilities caps =
-                                    OpusVoiceStreamClient.probeCapabilities(
-                                            at, fp, bearer, session);
-                            if (!caps.reachable) {
-                                root.post(
-                                        () -> {
-                                            if (!alive()) return;
-                                            opusStreamBtn.setEnabled(true);
-                                            statePill.setText(R.string.ptt_state_offline_fallback);
-                                            replyTitle.setText(R.string.ptt_state_offline_fallback);
-                                            replyBody.setText(
-                                                    "Pinned TLS check failed or Station unreachable.");
-                                        });
-                                return;
-                            }
-                            if (!caps.supportsOpusWss) {
-                                Log.i(
-                                        "AstraOpusVoice",
-                                        "Station lacks opus-wss-v1 (proto="
-                                                + caps.protocolVersion
-                                                + "), falling back to HTTP /api/companion/ptt");
-                                root.post(
-                                        () -> {
-                                            if (!alive()) return;
-                                            opusStreamBtn.setEnabled(true);
-                                            replyBody.setText(
-                                                    "Older Station detected — falling back to WAV PTT.");
-                                            fallbackVoiceBtn.performClick();
-                                        });
-                                return;
-                            }
-
-                            OpusVoiceStreamClient client =
-                                    new OpusVoiceStreamClient(
-                                            MainActivity.this,
-                                            new OpusVoiceStreamClient.Listener() {
-                                                @Override
-                                                public void onConnected(
-                                                        String codec, int sampleRate) {
-                                                    root.post(
-                                                            () -> {
-                                                                if (!alive()) return;
-                                                                opusStreamBtn.setEnabled(true);
-                                                                opusStreamBtn.setText(
-                                                                        R.string
-                                                                                .ptt_stream_stop_button);
-                                                                bargeInBtn.setEnabled(true);
-                                                                statePill.setText(
-                                                                        R.string
-                                                                                .ptt_state_streaming);
-                                                                replyTitle.setText(
-                                                                        R.string
-                                                                                .ptt_state_streaming);
-                                                                replyBody.setText(
-                                                                        "Live pinned wss:// ("
-                                                                                + codec
-                                                                                + " "
-                                                                                + sampleRate
-                                                                                + " Hz, 20ms)");
-                                                                face.setImageBitmap(
-                                                                        AstraFaceRenderer.render(
-                                                                                AstraFaceRenderer
-                                                                                        .Expression
-                                                                                        .FOCUSED_MISSION,
-                                                                                180));
-                                                            });
-                                                }
-
-                                                @Override
-                                                public void onLaneChanged(
-                                                        String lane, String reason) {
-                                                    root.post(
-                                                            () -> {
-                                                                if (!alive()) return;
-                                                                replyTitle.setText(
-                                                                        getString(
-                                                                                        R.string
-                                                                                                .ptt_state_streaming)
-                                                                                + " ["
-                                                                                + lane
-                                                                                + "]");
-                                                            });
-                                                }
-
-                                                @Override
-                                                public void onAudioReplyChunk(
-                                                        int decodedBytes, int frameCount) {
-                                                    if (frameCount == 1 || frameCount % 25 == 0) {
-                                                        root.post(
-                                                                () -> {
-                                                                    if (!alive()) return;
-                                                                    replyBody.setText(
-                                                                            "Streaming audio reply (frames="
-                                                                                    + frameCount
-                                                                                    + ")");
-                                                                });
-                                                    }
-                                                }
-
-                                                @Override
-                                                public void onInterrupted() {
-                                                    root.post(
-                                                            () -> {
-                                                                if (!alive()) return;
-                                                                statePill.setText(
-                                                                        R.string
-                                                                                .ptt_state_interrupted);
-                                                                replyTitle.setText(
-                                                                        R.string
-                                                                                .ptt_state_interrupted);
-                                                                replyBody.setText(
-                                                                        "Barge-in confirmed by Station.");
-                                                            });
-                                                }
-
-                                                @Override
-                                                public void onTurnComplete(String mood) {
-                                                    root.post(
-                                                            () -> {
-                                                                if (!alive()) return;
-                                                                statePill.setText(
-                                                                        R.string.ptt_state_replied);
-                                                                replyTitle.setText(
-                                                                        R.string.ptt_state_replied);
-                                                                replyBody.setText(
-                                                                        "Turn complete — tap Disconnect Opus Stream to close.");
-                                                                face.setImageBitmap(
-                                                                        AstraFaceRenderer.render(
-                                                                                AstraFaceRenderer
-                                                                                        .Expression
-                                                                                        .HAPPY_CALM,
-                                                                                180));
-                                                            });
-                                                }
-
-                                                @Override
-                                                public void onFallbackToHttpPtt(String reason) {
-                                                    root.post(
-                                                            () -> {
-                                                                if (!alive()) return;
-                                                                opusStreamClient = null;
-                                                                opusStreamBtn.setEnabled(true);
-                                                                opusStreamBtn.setText(
-                                                                        R.string
-                                                                                .ptt_stream_opus_button);
-                                                                bargeInBtn.setEnabled(false);
-                                                                replyBody.setText(
-                                                                        "Switching to HTTP WAV PTT ("
-                                                                                + reason
-                                                                                + ")");
-                                                                fallbackVoiceBtn.performClick();
-                                                            });
-                                                }
-
-                                                @Override
-                                                public void onClosed(int code, String closeKind) {
-                                                    root.post(
-                                                            () -> {
-                                                                if (!alive()) return;
-                                                                opusStreamClient = null;
-                                                                opusStreamBtn.setEnabled(true);
-                                                                opusStreamBtn.setText(
-                                                                        R.string
-                                                                                .ptt_stream_opus_button);
-                                                                bargeInBtn.setEnabled(false);
-                                                                statePill.setText(
-                                                                        R.string.ptt_state_ready);
-                                                                replyBody.setText(
-                                                                        "Voice stream closed ("
-                                                                                + closeKind
-                                                                                + ")");
-                                                            });
-                                                }
-
-                                                @Override
-                                                public void onError(String reason) {
-                                                    root.post(
-                                                            () -> {
-                                                                if (!alive()) return;
-                                                                opusStreamClient = null;
-                                                                opusStreamBtn.setEnabled(true);
-                                                                opusStreamBtn.setText(
-                                                                        R.string
-                                                                                .ptt_stream_opus_button);
-                                                                bargeInBtn.setEnabled(false);
-                                                                statePill.setText(
-                                                                        R.string.ptt_state_ready);
-                                                                replyBody.setText(
-                                                                        "Voice stream error: "
-                                                                                + reason);
-                                                            });
-                                                }
-                                            });
-                            opusStreamClient = client;
-                            boolean ok = client.connect(at, fp, bearer, session, true);
-                            if (!ok && opusStreamClient == client) {
-                                opusStreamClient = null;
-                            }
-                        },
-                        "astra-opus-connect");
-        t.setDaemon(true);
-        t.start();
+        OpusStreamCoordinator.startStream(
+                this,
+                face,
+                statePill,
+                replyTitle,
+                replyBody,
+                opusStreamBtn,
+                bargeInBtn,
+                fallbackVoiceBtn);
     }
 
     private void stopOpusVoiceStream() {
@@ -4233,6 +3487,52 @@ public final class MainActivity extends Activity {
             Thread t = new Thread(client::close, "astra-opus-teardown");
             t.setDaemon(true);
             t.start();
+        }
+    }
+
+    private String[] postPttToStation(JSONObject bodyJson, int readTimeoutMs) {
+        String at = prefs.getString(KEY_ADDRESS, null);
+        String fp = prefs.getString(KEY_FINGERPRINT, null);
+        String bearer = TokenVault.getToken(prefs, KEY_ALERT_TOKEN);
+        String session = TokenVault.getToken(prefs, KEY_SESSION_TOKEN);
+        if (at == null
+                || fp == null
+                || bearer == null
+                || bearer.isEmpty()
+                || session == null
+                || !UNLOCK_KEY.matcher(session).matches()) {
+            return new String[] {null, null, "unpaired-or-no-session"};
+        }
+        HttpsURLConnection conn = null;
+        try {
+            conn = PinnedTls.openPinned(at, fp, "/api/companion/ptt");
+            conn.setConnectTimeout(4_000);
+            conn.setReadTimeout(readTimeoutMs);
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Authorization", "Bearer " + bearer);
+            conn.setRequestProperty("X-Session", session);
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setRequestProperty("Accept", "application/json");
+            byte[] payload = bodyJson.toString().getBytes(StandardCharsets.UTF_8);
+            conn.setFixedLengthStreamingMode(payload.length);
+            try (OutputStream out = conn.getOutputStream()) {
+                out.write(payload);
+            }
+            int status = conn.getResponseCode();
+            if (status >= 200 && status < 300) {
+                JSONObject json = new JSONObject(readStreamFully(conn.getInputStream()));
+                return new String[] {
+                    json.optString("reply", "").trim(),
+                    json.optString("mood", "happy").trim(),
+                    "ok"
+                };
+            }
+            return new String[] {null, null, "http-" + status};
+        } catch (Exception err) {
+            return new String[] {null, null, err.getClass().getSimpleName()};
+        } finally {
+            if (conn != null) conn.disconnect();
         }
     }
 
@@ -4258,61 +3558,21 @@ public final class MainActivity extends Activity {
         Thread t =
                 new Thread(
                         () -> {
-                            String at = prefs.getString(KEY_ADDRESS, null);
-                            String fp = prefs.getString(KEY_FINGERPRINT, null);
-                            String bearer = TokenVault.getToken(prefs, KEY_ALERT_TOKEN);
-                            String session = TokenVault.getToken(prefs, KEY_SESSION_TOKEN);
-
-                            boolean stationOk = false;
-                            String stationReply = "";
-                            String stationMood = "happy";
-                            String fallbackReason = "unreachable";
-
-                            if (at != null
-                                    && fp != null
-                                    && bearer != null
-                                    && !bearer.isEmpty()
-                                    && session != null
-                                    && UNLOCK_KEY.matcher(session).matches()) {
-                                HttpsURLConnection conn = null;
-                                try {
-                                    conn = PinnedTls.openPinned(at, fp, "/api/companion/ptt");
-                                    conn.setConnectTimeout(4_000);
-                                    conn.setReadTimeout(8_000);
-                                    conn.setRequestMethod("POST");
-                                    conn.setDoOutput(true);
-                                    conn.setRequestProperty("Authorization", "Bearer " + bearer);
-                                    conn.setRequestProperty("X-Session", session);
-                                    conn.setRequestProperty("Content-Type", "application/json");
-                                    conn.setRequestProperty("Accept", "application/json");
-                                    byte[] payload =
-                                            new JSONObject()
-                                                    .put("text", prompt)
-                                                    .put("waitForReplyMs", 8_000)
-                                                    .toString()
-                                                    .getBytes(StandardCharsets.UTF_8);
-                                    conn.setFixedLengthStreamingMode(payload.length);
-                                    try (OutputStream out = conn.getOutputStream()) {
-                                        out.write(payload);
-                                    }
-                                    int status = conn.getResponseCode();
-                                    if (status >= 200 && status < 300) {
-                                        JSONObject json =
-                                                new JSONObject(readStreamFully(conn.getInputStream()));
-                                        stationReply = json.optString("reply", "").trim();
-                                        stationMood = json.optString("mood", "happy").trim();
-                                        stationOk = true;
-                                    } else {
-                                        fallbackReason = "http-" + status;
-                                    }
-                                } catch (Exception err) {
-                                    fallbackReason = err.getClass().getSimpleName();
-                                } finally {
-                                    if (conn != null) conn.disconnect();
-                                }
-                            } else {
-                                fallbackReason = "unpaired-or-no-session";
+                            String[] resArr;
+                            try {
+                                resArr =
+                                        postPttToStation(
+                                                new JSONObject()
+                                                        .put("text", prompt)
+                                                        .put("waitForReplyMs", 8_000),
+                                                8_000);
+                            } catch (Exception err) {
+                                resArr = new String[] {null, null, err.getClass().getSimpleName()};
                             }
+                            boolean stationOk = "ok".equals(resArr[2]);
+                            String stationReply = resArr[0] == null ? "" : resArr[0];
+                            String stationMood = resArr[1] == null ? "happy" : resArr[1];
+                            String fallbackReason = resArr[2];
 
                             if (stationOk) {
                                 final String reply =
@@ -4467,58 +3727,24 @@ public final class MainActivity extends Activity {
         Thread t =
                 new Thread(
                         () -> {
-                            String at = prefs.getString(KEY_ADDRESS, null);
-                            String fp = prefs.getString(KEY_FINGERPRINT, null);
-                            String bearer = TokenVault.getToken(prefs, KEY_ALERT_TOKEN);
-                            String session = TokenVault.getToken(prefs, KEY_SESSION_TOKEN);
-                            boolean stationOk = false;
-                            String stationReply = "";
-                            String stationMood = "happy";
-                            if (at != null
-                                    && fp != null
-                                    && bearer != null
-                                    && !bearer.isEmpty()
-                                    && session != null
-                                    && UNLOCK_KEY.matcher(session).matches()) {
-                                HttpsURLConnection conn = null;
-                                try {
-                                    conn = PinnedTls.openPinned(at, fp, "/api/companion/ptt");
-                                    conn.setConnectTimeout(4_000);
-                                    conn.setReadTimeout(10_000);
-                                    conn.setRequestMethod("POST");
-                                    conn.setDoOutput(true);
-                                    conn.setRequestProperty("Authorization", "Bearer " + bearer);
-                                    conn.setRequestProperty("X-Session", session);
-                                    conn.setRequestProperty("Content-Type", "application/json");
-                                    conn.setRequestProperty("Accept", "application/json");
-                                    byte[] payload =
-                                            new JSONObject()
-                                                    .put(
-                                                            "audioBase64",
-                                                            Base64.encodeToString(
-                                                                    wavBytes, Base64.NO_WRAP))
-                                                    .put("mimeType", "audio/wav")
-                                                    .put("waitForReplyMs", 8_000)
-                                                    .toString()
-                                                    .getBytes(StandardCharsets.UTF_8);
-                                    conn.setFixedLengthStreamingMode(payload.length);
-                                    try (OutputStream out = conn.getOutputStream()) {
-                                        out.write(payload);
-                                    }
-                                    int status = conn.getResponseCode();
-                                    if (status >= 200 && status < 300) {
-                                        JSONObject json =
-                                                new JSONObject(readStreamFully(conn.getInputStream()));
-                                        stationReply = json.optString("reply", "").trim();
-                                        stationMood = json.optString("mood", "happy").trim();
-                                        stationOk = true;
-                                    }
-                                } catch (Exception ignored) {
-                                    stationOk = false;
-                                } finally {
-                                    if (conn != null) conn.disconnect();
-                                }
+                            String[] resArr;
+                            try {
+                                resArr =
+                                        postPttToStation(
+                                                new JSONObject()
+                                                        .put(
+                                                                "audioBase64",
+                                                                Base64.encodeToString(
+                                                                        wavBytes, Base64.NO_WRAP))
+                                                        .put("mimeType", "audio/wav")
+                                                        .put("waitForReplyMs", 8_000),
+                                                10_000);
+                            } catch (Exception ignored) {
+                                resArr = new String[] {null, null, "encode-error"};
                             }
+                            boolean stationOk = "ok".equals(resArr[2]);
+                            String stationReply = resArr[0] == null ? "" : resArr[0];
+                            String stationMood = resArr[1] == null ? "happy" : resArr[1];
 
                             if (stationOk) {
                                 final String reply =
@@ -4550,11 +3776,19 @@ public final class MainActivity extends Activity {
                                         });
                             } else {
                                 CompanionStateStore.markOffline(MainActivity.this);
+                                OfflineSttBridge.OfflineAudioResult sttRes =
+                                        OfflineSttBridge.handleOfflinePttWav(
+                                                MainActivity.this, wavBytes);
                                 CompanionStateStore.OfflineContextSummary summary =
                                         CompanionStateStore.refreshOfflineCache(MainActivity.this);
                                 AstraStatusWidgetProvider.refreshAll(MainActivity.this);
                                 VoiceWidgetProvider.refreshAll(MainActivity.this);
-                                Log.i("AstraPtt", "PTT state=offline_fallback source=native-audio");
+                                Log.i(
+                                        "AstraPtt",
+                                        "PTT state=offline_fallback source=native-audio nativeHandled="
+                                                + sttRes.handledByNative
+                                                + " replyLen="
+                                                + sttRes.reply.length());
                                 root.post(
                                         () -> {
                                             pttInFlight = false;
@@ -4568,13 +3802,27 @@ public final class MainActivity extends Activity {
                                                             180));
                                             statePill.setText(fallback);
                                             replyTitle.setText(fallback);
-                                            replyBody.setText(formatOfflineBanner(summary));
                                             offlineNote.setText(formatOfflineBanner(summary));
-                                            showPttBanner(
-                                                    AstraFaceRenderer.Expression.OFFLINE,
-                                                    fallback,
-                                                    formatOfflineBanner(summary));
-                                            showOfflineChat(null);
+                                            if (sttRes.handledByNative && !sttRes.reply.isEmpty()) {
+                                                replyBody.setText(
+                                                        "Astra ("
+                                                                + sttRes.modelName
+                                                                + "): "
+                                                                + sttRes.reply);
+                                                showPttBanner(
+                                                        AstraFaceRenderer.Expression.OFFLINE,
+                                                        fallback,
+                                                        sttRes.reply);
+                                                pttSpeechHelper.speakIfAllowed(
+                                                        MainActivity.this, sttRes.reply);
+                                            } else {
+                                                replyBody.setText(formatOfflineBanner(summary));
+                                                showPttBanner(
+                                                        AstraFaceRenderer.Expression.OFFLINE,
+                                                        fallback,
+                                                        formatOfflineBanner(summary));
+                                                showOfflineChat(null);
+                                            }
                                         });
                             }
                         },
@@ -4600,12 +3848,12 @@ public final class MainActivity extends Activity {
             showPttBanner(
                     AstraFaceRenderer.Expression.HAPPY_CALM,
                     getString(R.string.ptt_state_replied),
-                    pttBannerReplyText);
+                    voiceCapture.getBannerReplyText());
         } else if ("offline".equals(lower) || "unreachable".equals(lower)) {
             showPttBanner(
                     AstraFaceRenderer.Expression.OFFLINE,
                     getString(R.string.ptt_state_offline_fallback),
-                    pttBannerReplyText);
+                    voiceCapture.getBannerReplyText());
         } else if ("idle".equals(lower) || "dismiss".equals(lower)) {
             dismissPttBanner();
         }
@@ -4648,121 +3896,19 @@ public final class MainActivity extends Activity {
     private void showPttBanner(
             AstraFaceRenderer.Expression expr, String stateText, String replyText) {
         if (!alive() || root == null) return;
-        pttBannerExpr = expr == null ? AstraFaceRenderer.Expression.HAPPY_CALM : expr;
-        pttBannerStateText = stateText == null ? "" : stateText;
-        pttBannerReplyText = replyText == null ? "" : replyText;
-        pttBannerVisible = true;
-        ensurePttOverlayView();
-        pttOverlayFaceView.setImageBitmap(AstraFaceRenderer.render(pttBannerExpr, 96));
-        pttOverlayStateView.setText(pttBannerStateText);
-        if (pttBannerReplyText.isEmpty()) {
-            pttOverlayReplyView.setVisibility(View.GONE);
-        } else {
-            pttOverlayReplyView.setVisibility(View.VISIBLE);
-            pttOverlayReplyView.setText(pttBannerReplyText);
-        }
-        refreshPttOverlaySpeakChip();
-        attachPttOverlayIfVisible();
+        voiceCapture.showBanner(this, root, pttSpeechHelper, expr, stateText, replyText);
     }
 
     private void dismissPttBanner() {
-        pttBannerVisible = false;
-        pttSpeechHelper.stop();
-        if (pttOverlayBanner != null && pttOverlayBanner.getParent() instanceof ViewGroup) {
-            ((ViewGroup) pttOverlayBanner.getParent()).removeView(pttOverlayBanner);
-        }
+        voiceCapture.dismissBanner(pttSpeechHelper);
     }
 
-    private void ensurePttOverlayView() {
-        if (pttOverlayBanner != null) return;
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setFilterTouchesWhenObscured(true);
-        card.setBackground(raised(box(getColor(R.color.card), 2.5f), getColor(R.color.text), dp(4)));
-        card.setPadding(dp(12), dp(10), dp(14), dp(12));
-        card.setElevation(dp(8));
-
-        LinearLayout topRow = new LinearLayout(this);
-        topRow.setOrientation(LinearLayout.HORIZONTAL);
-        topRow.setGravity(Gravity.CENTER_VERTICAL);
-
-        pttOverlayFaceView = new ImageView(this);
-        LinearLayout.LayoutParams fLp = new LinearLayout.LayoutParams(dp(36), dp(36));
-        fLp.setMargins(0, 0, dp(8), 0);
-        topRow.addView(pttOverlayFaceView, fLp);
-
-        pttOverlayStateView = words("", 13f, true);
-        pttOverlayStateView.setPadding(0, 0, dp(8), 0);
-        topRow.addView(
-                pttOverlayStateView,
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        pttOverlaySpeakBtn = new Button(this);
-        pttOverlaySpeakBtn.setAllCaps(false);
-        pttOverlaySpeakBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-        pttOverlaySpeakBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        pttOverlaySpeakBtn.setTextColor(getColor(R.color.ink));
-        pttOverlaySpeakBtn.setBackground(box(getColor(R.color.sun), 1.5f));
-        pttOverlaySpeakBtn.setPadding(dp(8), dp(4), dp(8), dp(4));
-        pttOverlaySpeakBtn.setMinHeight(dp(32));
-        pttOverlaySpeakBtn.setMinimumHeight(dp(32));
-        pttOverlaySpeakBtn.setOnClickListener(
-                (View v) -> {
-                    boolean next = !CompanionStateStore.isPttSpokenReplyEnabled(MainActivity.this);
-                    CompanionStateStore.setPttSpokenReplyEnabled(MainActivity.this, next);
-                    if (!next) pttSpeechHelper.stop();
-                    refreshPttOverlaySpeakChip();
-                });
-        LinearLayout.LayoutParams chipLp =
-                new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        chipLp.setMargins(0, 0, dp(6), 0);
-        topRow.addView(pttOverlaySpeakBtn, chipLp);
-
-        Button closeBtn = new Button(this);
-        closeBtn.setText(R.string.ptt_dismiss_button);
-        closeBtn.setAllCaps(false);
-        closeBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-        closeBtn.setTextColor(getColor(R.color.text));
-        closeBtn.setBackground(box(getColor(R.color.page), 1.5f));
-        closeBtn.setPadding(dp(8), dp(4), dp(8), dp(4));
-        closeBtn.setMinHeight(dp(32));
-        closeBtn.setMinimumHeight(dp(32));
-        closeBtn.setOnClickListener((View v) -> dismissPttBanner());
-        topRow.addView(
-                closeBtn,
-                new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        card.addView(topRow);
-
-        pttOverlayReplyView = words("", 14f, false);
-        pttOverlayReplyView.setPadding(0, dp(6), 0, 0);
-        pttOverlayReplyView.setMaxLines(4);
-        card.addView(pttOverlayReplyView);
-
-        pttOverlayBanner = card;
-    }
-
-    private void refreshPttOverlaySpeakChip() {
-        if (pttOverlaySpeakBtn == null) return;
-        boolean on = CompanionStateStore.isPttSpokenReplyEnabled(this);
-        pttOverlaySpeakBtn.setText(on ? R.string.ptt_spoken_chip_on : R.string.ptt_spoken_chip_off);
+    void refreshPttOverlaySpeakChip() {
+        voiceCapture.refreshSpeakChip(this);
     }
 
     private void attachPttOverlayIfVisible() {
-        if (!pttBannerVisible || root == null) return;
-        ensurePttOverlayView();
-        if (pttOverlayBanner.getParent() instanceof ViewGroup) {
-            ((ViewGroup) pttOverlayBanner.getParent()).removeView(pttOverlayBanner);
-        }
-        FrameLayout.LayoutParams lp =
-                new FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                        Gravity.TOP);
-        lp.setMargins(dp(12), dp(10), dp(12), 0);
-        root.addView(pttOverlayBanner, lp);
-        pttOverlayBanner.bringToFront();
+        voiceCapture.attachOverlayIfVisible(this, root, pttSpeechHelper);
     }
 
     private void renderOfflineTranscript(LinearLayout container) {
@@ -4780,354 +3926,25 @@ public final class MainActivity extends Activity {
         }
     }
 
-    /** Native Phone Senses (opt-in Notification Forwarding & Home/Away Presence) + Offline AI panel. */
-    private void showCompanionSettings() {
+    /** Native Phone Senses, Edge AI Tier, Live Updates/Bubbles & Private Mesh Settings panel. */
+    void showCompanionSettings() {
         screen = this::showCompanionSettings;
-        LinearLayout panel = sheet();
-        panel.addView(words(getString(R.string.companion_settings_title), 22f, true));
-
-        // 1. Notification Forwarding (strictly opt-in, OFF by default)
-        panel.addView(words(getString(R.string.notif_section_title), 17f, true));
-        final CheckBox notifToggle = new CheckBox(this);
-        notifToggle.setText(R.string.notif_toggle_label);
-        notifToggle.setTextColor(getColor(R.color.text));
-        notifToggle.setChecked(CompanionStateStore.isNotifForwardEnabled(this));
-        panel.addView(notifToggle);
-
-        TextView listenerStatus =
-                words(
-                        "Notification Listener: "
-                                + (AstraNotificationListenerService.isListenerConnected()
-                                        ? "Connected"
-                                        : "Not granted yet"),
-                        13f,
-                        false);
-        listenerStatus.setTextColor(getColor(R.color.soft));
-        panel.addView(listenerStatus);
-
-        final EditText allowlistInput = new EditText(this);
-        allowlistInput.setHint(R.string.notif_allowlist_hint);
-        allowlistInput.setText(prefs.getString(CompanionStateStore.KEY_NOTIF_ALLOWLIST, ""));
-        allowlistInput.setTextColor(getColor(R.color.text));
-        allowlistInput.setHintTextColor(getColor(R.color.soft));
-        allowlistInput.setBackground(box(getColor(R.color.page), 2f));
-        allowlistInput.setPadding(dp(10), dp(8), dp(10), dp(8));
-        panel.addView(allowlistInput);
-
-        Button openNotifAccess = button(R.string.notif_access_button, false);
-        openNotifAccess.setOnClickListener((View v) -> launchNotificationAccessSettings());
-        panel.addView(openNotifAccess);
-
-        // 2. Home / Away Presence (strictly opt-in, OFF by default)
-        panel.addView(words(getString(R.string.presence_section_title), 17f, true));
-        final CheckBox presenceToggle = new CheckBox(this);
-        presenceToggle.setText(R.string.presence_toggle_label);
-        presenceToggle.setTextColor(getColor(R.color.text));
-        presenceToggle.setChecked(CompanionStateStore.isPresenceEnabled(this));
-        panel.addView(presenceToggle);
-
-        final EditText ssidInput = new EditText(this);
-        ssidInput.setHint(R.string.presence_ssid_hint);
-        ssidInput.setText(prefs.getString(CompanionStateStore.KEY_PRESENCE_HOME_SSID, ""));
-        ssidInput.setTextColor(getColor(R.color.text));
-        ssidInput.setHintTextColor(getColor(R.color.soft));
-        ssidInput.setBackground(box(getColor(R.color.page), 2f));
-        ssidInput.setPadding(dp(10), dp(8), dp(10), dp(8));
-        panel.addView(ssidInput);
-
-        final EditText btInput = new EditText(this);
-        btInput.setHint(R.string.presence_bt_hint);
-        btInput.setText(prefs.getString(CompanionStateStore.KEY_PRESENCE_HOME_BT, ""));
-        btInput.setTextColor(getColor(R.color.text));
-        btInput.setHintTextColor(getColor(R.color.soft));
-        btInput.setBackground(box(getColor(R.color.page), 2f));
-        btInput.setPadding(dp(10), dp(8), dp(10), dp(8));
-        LinearLayout.LayoutParams btLp =
-                new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        btLp.setMargins(0, dp(8), 0, dp(8));
-        panel.addView(btInput, btLp);
-
-        // 2b. Push-to-Talk & Spoken Replies (strictly opt-in, OFF by default; honors DND & mute)
-        panel.addView(words(getString(R.string.ptt_section_title), 17f, true));
-        final CheckBox pttSpokenToggle = new CheckBox(this);
-        pttSpokenToggle.setText(R.string.ptt_spoken_toggle_label);
-        pttSpokenToggle.setTextColor(getColor(R.color.text));
-        pttSpokenToggle.setChecked(CompanionStateStore.isPttSpokenReplyEnabled(this));
-        panel.addView(pttSpokenToggle);
-
-        final TextView savedStatus =
-                words(
-                        "Presence state: "
-                                + prefs.getString(CompanionStateStore.KEY_PRESENCE_STATE, "unknown")
-                                + " · "
-                                + formatOfflineBanner(CompanionStateStore.refreshOfflineCache(this)),
-                        13f,
-                        false);
-        savedStatus.setTextColor(getColor(R.color.soft));
-        panel.addView(savedStatus);
-
-        Button saveBtn = button(R.string.save_settings, true);
-        saveBtn.setOnClickListener(
-                (View v) -> {
-                    CompanionStateStore.setNotifForwardConfig(
-                            this,
-                            notifToggle.isChecked(),
-                            allowlistInput.getText() == null
-                                    ? ""
-                                    : allowlistInput.getText().toString(),
-                            null);
-                    applyPresenceConfigNow(
-                            presenceToggle.isChecked(),
-                            ssidInput.getText() == null ? "" : ssidInput.getText().toString(),
-                            null,
-                            btInput.getText() == null ? "" : btInput.getText().toString());
-                    CompanionStateStore.setPttSpokenReplyEnabled(
-                            this, pttSpokenToggle.isChecked());
-                    if (!pttSpokenToggle.isChecked()) pttSpeechHelper.stop();
-                    refreshPttOverlaySpeakChip();
-                    savedStatus.setText("Saved opt-in senses & PTT configuration.");
-                });
-        panel.addView(saveBtn);
-
-        Button checkPresenceBtn = button(R.string.presence_check_now, false);
-        checkPresenceBtn.setOnClickListener(
-                (View v) -> {
-                    PresenceMonitorService.evaluateAsync(this, true);
-                    savedStatus.setText("Triggered presence evaluation.");
-                });
-        panel.addView(checkPresenceBtn);
-
-        // 3. Guided Tailscale / WireGuard Private Mesh Pairing (strict 64-hex TLS pin required)
-        panel.addView(words(getString(R.string.mesh_section_title), 17f, true));
-        String currentAddr = address();
-        String currentFp = prefs.getString(KEY_FINGERPRINT, null);
-        String currentMesh = prefs.getString(CompanionStateStore.KEY_MESH_TYPE, "lan");
-        final TextView meshStatus =
-                words(
-                        "Current: "
-                                + (currentAddr == null ? "Not paired" : ("https://" + currentAddr))
-                                + " · Mode: "
-                                + currentMesh
-                                + (currentFp != null && currentFp.length() >= 12
-                                        ? (" · Pin: " + currentFp.substring(0, 8) + "…" + currentFp.substring(currentFp.length() - 8))
-                                        : " · Unpinned"),
-                        13f,
-                        false);
-        meshStatus.setTextColor(getColor(R.color.soft));
-        panel.addView(meshStatus);
-
-        final CheckBox meshTailscaleToggle = new CheckBox(this);
-        meshTailscaleToggle.setText(R.string.mesh_type_tailscale);
-        meshTailscaleToggle.setTextColor(getColor(R.color.text));
-        meshTailscaleToggle.setChecked(!"wireguard".equalsIgnoreCase(currentMesh));
-        panel.addView(meshTailscaleToggle);
-
-        final TextView meshVpnHint = words(getString(R.string.mesh_vpn_hint), 13f, true);
-        meshVpnHint.setTextColor(getColor(R.color.ink));
-        meshVpnHint.setBackground(box(getColor(R.color.sun), 2f));
-        meshVpnHint.setPadding(dp(10), dp(8), dp(10), dp(8));
-        LinearLayout.LayoutParams vpnHintLp =
-                new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        vpnHintLp.setMargins(0, dp(4), 0, dp(8));
-        final boolean vpnActiveNow = PrivateMeshValidator.isActiveVpnTransport(this);
-        meshVpnHint.setVisibility(
-                meshTailscaleToggle.isChecked() && !vpnActiveNow ? View.VISIBLE : View.GONE);
-        meshTailscaleToggle.setOnCheckedChangeListener(
-                (btn, isChecked) ->
-                        meshVpnHint.setVisibility(
-                                isChecked && !PrivateMeshValidator.isActiveVpnTransport(this)
-                                        ? View.VISIBLE
-                                        : View.GONE));
-        panel.addView(meshVpnHint, vpnHintLp);
-
-        Button scanMeshQrBtn = button(R.string.mesh_scan_qr_button, false);
-        scanMeshQrBtn.setOnClickListener((View v) -> launchQrScanner());
-        panel.addView(scanMeshQrBtn);
-
-        final EditText meshAddrInput = new EditText(this);
-        meshAddrInput.setHint(R.string.mesh_addr_hint);
-        meshAddrInput.setSingleLine(true);
-        meshAddrInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        if (currentAddr != null && !currentAddr.isEmpty()) {
-            meshAddrInput.setText("https://" + currentAddr);
-        }
-        meshAddrInput.setTextColor(getColor(R.color.text));
-        meshAddrInput.setHintTextColor(getColor(R.color.soft));
-        meshAddrInput.setBackground(box(getColor(R.color.page), 2f));
-        meshAddrInput.setPadding(dp(10), dp(8), dp(10), dp(8));
-        panel.addView(meshAddrInput);
-
-        final EditText meshFpInput = new EditText(this);
-        meshFpInput.setHint(R.string.mesh_fp_hint);
-        meshFpInput.setSingleLine(true);
-        if (currentFp != null && !currentFp.isEmpty()) {
-            meshFpInput.setText(currentFp);
-        }
-        meshFpInput.setTextColor(getColor(R.color.text));
-        meshFpInput.setHintTextColor(getColor(R.color.soft));
-        meshFpInput.setBackground(box(getColor(R.color.page), 2f));
-        meshFpInput.setPadding(dp(10), dp(8), dp(10), dp(8));
-        LinearLayout.LayoutParams meshFieldLp =
-                new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        meshFieldLp.setMargins(0, dp(8), 0, 0);
-        panel.addView(meshFpInput, meshFieldLp);
-
-        final EditText meshTokenInput = new EditText(this);
-        meshTokenInput.setHint(R.string.mesh_token_hint);
-        meshTokenInput.setSingleLine(true);
-        meshTokenInput.setTextColor(getColor(R.color.text));
-        meshTokenInput.setHintTextColor(getColor(R.color.soft));
-        meshTokenInput.setBackground(box(getColor(R.color.page), 2f));
-        meshTokenInput.setPadding(dp(10), dp(8), dp(10), dp(8));
-        panel.addView(meshTokenInput, new LinearLayout.LayoutParams(meshFieldLp));
-
-        Button saveMeshBtn = button(R.string.mesh_save_verify, true);
-        saveMeshBtn.setOnClickListener(
-                (View v) -> {
-                    String rawAddr =
-                            meshAddrInput.getText() == null
-                                    ? ""
-                                    : meshAddrInput.getText().toString();
-                    String rawFp =
-                            meshFpInput.getText() == null ? "" : meshFpInput.getText().toString();
-                    String rawToken =
-                            meshTokenInput.getText() == null
-                                    ? ""
-                                    : meshTokenInput.getText().toString();
-                    String meshType = meshTailscaleToggle.isChecked() ? "tailscale" : "wireguard";
-                    PrivateMeshValidator.ParseResult parsed =
-                            PrivateMeshValidator.validateMeshConfig(
-                                    rawAddr, rawFp, meshType, rawToken);
-                    if (!parsed.ok) {
-                        Log.w("AstraMesh", "Rejected manual mesh config: " + parsed.error);
-                        meshStatus.setText("Rejected: " + parsed.error);
-                        return;
-                    }
-                    confirmMeshPairing(parsed.target, meshStatus);
-                });
-        panel.addView(saveMeshBtn);
-
-        Button testMeshBtn = button(R.string.mesh_test_button, false);
-        testMeshBtn.setOnClickListener(
-                (View v) -> {
-                    final String savedAt = address();
-                    final String savedFp = prefs.getString(KEY_FINGERPRINT, null);
-                    final String savedBearer = TokenVault.getToken(prefs, KEY_ALERT_TOKEN);
-                    if (savedAt == null || savedFp == null) {
-                        meshStatus.setText("No pinned Station configured yet.");
-                        return;
-                    }
-                    meshStatus.setText("Testing pinned TLS reachability to https://" + savedAt + "…");
-                    Thread probeThread =
-                            new Thread(
-                                    () -> {
-                                        PinnedTls.ProbeResult probe =
-                                                PinnedTls.probeReachability(
-                                                        savedAt, savedFp, savedBearer);
-                                        root.post(
-                                                () -> {
-                                                    if (!alive()) return;
-                                                    meshStatus.setText(
-                                                            probe.reachable
-                                                                    ? ("Mesh OK: " + probe.detail)
-                                                                    : ("Mesh unreachable: "
-                                                                            + probe.detail));
-                                                });
-                                    },
-                                    "astra-mesh-test");
-                    probeThread.setDaemon(true);
-                    probeThread.start();
-                });
-        panel.addView(testMeshBtn);
-
-        Button offlineBtn = button(R.string.offline_open_button, false);
-        offlineBtn.setOnClickListener((View v) -> showOfflineChat(null));
-        panel.addView(offlineBtn);
-
-        Button pinWidgetBtn = button(R.string.pin_status_widget, false);
-        pinWidgetBtn.setOnClickListener((View v) -> requestPinStatusWidget());
-        panel.addView(pinWidgetBtn);
-
-        Button backBtn = button(R.string.offline_back_station, false);
-        backBtn.setOnClickListener((View v) -> showStation());
-        panel.addView(backBtn);
+        CompanionSettingsScreen.renderSettings(this);
     }
 
-    private void enqueueNativeOutbox(String text) {
-        String clipped = text.length() > 2000 ? text.substring(0, 2000) : text;
-        synchronized (outboxLock) {
-            JSONArray list = new JSONArray();
-            try {
-                String raw = prefs.getString(KEY_OUTBOX, null);
-                if (raw != null && raw.startsWith("[")) list = new JSONArray(raw);
-            } catch (Exception ignored) {
-                list = new JSONArray();
-            }
-            JSONArray trimmed = new JSONArray();
-            int start = Math.max(0, list.length() - (MAX_OUTBOX - 1));
-            for (int i = start; i < list.length(); i++) {
-                String entry = list.optString(i, "").trim();
-                if (!entry.isEmpty()) trimmed.put(entry);
-            }
-            trimmed.put(clipped);
-            prefs.edit().putString(KEY_OUTBOX, trimmed.toString()).apply();
-        }
+    void enqueueNativeOutbox(String text) {
+        StationUiKit.enqueueNativeOutbox(prefs, KEY_OUTBOX, outboxLock, text);
     }
 
-    private void updateNativeOutboxLabel(TextView label) {
-        int count = 0;
-        synchronized (outboxLock) {
-            try {
-                String raw = prefs.getString(KEY_OUTBOX, null);
-                if (raw != null && raw.startsWith("[")) count = new JSONArray(raw).length();
-            } catch (Exception ignored) {
-                count = 0;
-            }
-        }
-        if (count <= 0) {
-            label.setText("");
-        } else if (count == 1) {
-            label.setText(R.string.outbox_count_one);
-        } else {
-            label.setText(getString(R.string.outbox_count_many, count));
-        }
+    void updateNativeOutboxLabel(TextView label) {
+        StationUiKit.updateNativeOutboxLabel(this, prefs, KEY_OUTBOX, outboxLock, label);
     }
-
-    // ---------------------------------------------------------------- fingerprints
 
     private static String upper(String text) {
-        return text == null ? null : text.replace(":", "").toUpperCase(Locale.ROOT);
+        return StationUiKit.upper(text);
     }
 
-    /** The SHA-256 fingerprint of a certificate as 64 hex digits, or null when it cannot be read. */
-    private static String fingerprintOf(SslCertificate certificate) {
-        try {
-            X509Certificate real = certificate == null ? null : certificate.getX509Certificate();
-            if (real == null) return null;
-            byte[] digest = MessageDigest.getInstance("SHA-256").digest(real.getEncoded());
-            StringBuilder hex = new StringBuilder(64);
-            for (byte part : digest) hex.append(String.format(Locale.ROOT, "%02X", part));
-            return hex.toString();
-        } catch (Exception problem) {
-            return null;
-        }
-    }
-
-    /**
-     * The last sixteen pairs of a fingerprint, written the way her Settings show them, in
-     * two rows so they can be compared by eye.
-     */
-    private static String tail(String print) {
-        String end = print.substring(Math.max(0, print.length() - 32));
-        StringBuilder shown = new StringBuilder();
-        for (int index = 0; index < end.length(); index += 2) {
-            if (index == 16) shown.append(":\n");
-            else if (shown.length() > 0) shown.append(':');
-            shown.append(end, index, Math.min(end.length(), index + 2));
-        }
-        return shown.toString();
+    private static String fingerprintOf(android.net.http.SslCertificate certificate) {
+        return StationUiKit.fingerprintOf(certificate);
     }
 }

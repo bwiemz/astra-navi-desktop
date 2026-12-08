@@ -340,6 +340,7 @@ class LiveCompanionStation {
     status: string;
   } | null = null;
   approvalsAnswered: { id: string; allow: boolean }[] = [];
+  recoveryDecisions: { proposalId: string; allow: boolean }[] = [];
   freshAuthAt = Date.now();
   staleBiometricRejections = 0;
   pcOnlyRejections = 0;
@@ -836,6 +837,36 @@ class LiveCompanionStation {
       this.approvalsAnswered.push({ id, allow });
       this.pendingApprovals = this.pendingApprovals.filter((a) => a.id !== id);
       this.sendJson(res, 200, { ok: true, id, allow });
+      return;
+    }
+
+    if (method === "POST" && path === "/api/mission/inbox/act") {
+      if (!this.checkSession(req)) {
+        this.sendJson(res, 401, { ok: false, need: "sign-in" });
+        return;
+      }
+      const body = await this.readJson(req);
+      if (body.action === "decide_recovery") {
+        const proposalId = String(body.proposalId ?? "");
+        const allow = Boolean(body.allow);
+        const card = this.pendingRecovery;
+        if (card && card.proposalId === proposalId && (card.pcOnly || card.sensitive) && allow) {
+          this.pcOnlyRejections += 1;
+          this.sendJson(res, 403, {
+            ok: false,
+            error: "pc-only-approval",
+            reason: "Approve sensitive recovery steps directly on your PC.",
+          });
+          return;
+        }
+        this.recoveryDecisions.push({ proposalId, allow });
+        if (card && card.proposalId === proposalId) {
+          this.pendingRecovery = null;
+        }
+        this.sendJson(res, 200, { ok: true, proposalId, allow });
+        return;
+      }
+      this.sendJson(res, 400, { ok: false, error: "unsupported-action" });
       return;
     }
 
@@ -3074,6 +3105,298 @@ async function main(): Promise<void> {
       "Expected passive local VPN hint when Tailscale is selected without active VPN",
     );
 
+    // ------------------------------------------------------------------
+    // 13. Phase 5 C-4 (3-Tier Offline Edge Catalog + onTrimMemory Unload) &
+    //     C-5 (Live Mission Progress + BubbleMetadata + Wear Phone Relay / Complication / Ambient)
+    // ------------------------------------------------------------------
+    const decodeXmlEntities = (raw: string): string =>
+      raw
+        .replaceAll("&quot;", '"')
+        .replaceAll("&amp;", "&")
+        .replaceAll("&lt;", "<")
+        .replaceAll("&gt;", ">")
+        .replaceAll("&apos;", "'");
+
+    const readPrefString = async (pkg: string, file: string, key: string): Promise<string> => {
+      const xml = await adbShell(`cat /data/data/${pkg}/shared_prefs/${file}`);
+      const m = new RegExp(`<string name="${key}">([\\s\\S]*?)<\\/string>`).exec(xml);
+      return m ? decodeXmlEntities(m[1] ?? "") : "";
+    };
+
+    // 13a. EdgeModelCatalog hardware tiering (6 GB vs 8 GB vs 12 GB, zero filesDir .so) + live onTrimMemory!
+    station.activeMission = {
+      id: "mission-p5-live",
+      title: "Phase 5 Edge OS Verification",
+      state: "running",
+      doneSteps: 2,
+      totalSteps: 4,
+      wake: "active",
+    };
+    station.pendingRecovery = null;
+    station.pendingApprovals = [];
+    station.pendingHandoff = null;
+    station.freshAuthAt = Date.now();
+    await writeSharedPrefs(PHONE_PKG, "station.xml", {
+      address: emuAddr,
+      fingerprint: station.fingerprintHex,
+      alert_enabled: true,
+      alert_token: station.token,
+      session_token: station.session,
+      fresh_auth_at: Date.now(),
+      live_bubble_enabled: true,
+      allow_capture_for_debug: true,
+    });
+    await adb(["logcat", "-c"]);
+    await adbShell(`am start -n ${PHONE_PKG}/.MainActivity -a ${PHONE_PKG}.EDGE_HARDWARE_AUDIT`);
+    const edgeAuditRaw = await waitFor(async () => {
+      const val = await readPrefString(PHONE_PKG, "station.xml", "edge_hardware_audit_json");
+      return val.startsWith("{") ? val : null;
+    }, 10_000);
+    const edgeAudit = JSON.parse(edgeAuditRaw) as Record<string, unknown>;
+    assert.equal(edgeAudit["tier6Model"], "qwen3.5-0.8b");
+    assert.equal(edgeAudit["tier8Model"], "gemma-4-e2b");
+    assert.equal(edgeAudit["tier12OptOutModel"], "gemma-4-e2b");
+    assert.equal(edgeAudit["tier12OptInModel"], "gemma-4-e4b");
+    assert.equal(edgeAudit["pureJavaModel"], "smollm2-135m");
+    assert.equal(edgeAudit["lowBatteryModel"], "smollm2-135m");
+    assert.equal(edgeAudit["filesDirSoBlocked"], true);
+    assert.equal(edgeAudit["nativeEdgeAvailable"], false);
+    assert.equal(edgeAuditRaw.includes("Qwen2.5-Omni-3B"), false);
+    assert.equal(edgeAuditRaw.includes("Gemma 3n"), false);
+
+    // Physically send Android OS onTrimMemory(TRIM_MEMORY_RUNNING_LOW = 10) -> instant unload!
+    await adbShell(`am send-trim-memory ${PHONE_PKG} RUNNING_LOW`);
+    const trimUnloadLog = await waitFor(async () => {
+      const logs = await adb(["logcat", "-d", "-s", "AstraEdgeRuntime:I"]);
+      return logs.includes("Edge weights unloaded onTrimMemory level=10") ? logs : null;
+    }, 10_000);
+    assert.ok(trimUnloadLog.includes("unloadCount="));
+
+    const p5EdgeShot = join(screenshotsDir, "18-android-p5-edge-settings.png");
+    await captureScreen(p5EdgeShot);
+    screenshots.androidP5EdgeSettings = p5EdgeShot;
+
+    // 13b. LiveMissionNotificationHelper real live mission progress + BubbleMetadata shortcut (ZERO FOREGROUND_SERVICE!)
+    await waitFor(async () => {
+      const state = await adbShell(`cmd jobscheduler get-job-state ${PHONE_PKG} 47821 2>&1 || true`);
+      return !state.includes("unknown") ? state : null;
+    }, 10_000);
+    await adbShell(`cmd jobscheduler run -f ${PHONE_PKG} 47821`);
+    const liveNotifDump = await waitFor(async () => {
+      const dump = await adbShell("dumpsys notification --noredact");
+      return dump.includes("Phase 5 Edge OS Verification") &&
+        dump.includes("Step 2 of 4") &&
+        dump.includes("astra_mission_bubble")
+        ? dump
+        : null;
+    }, 12_000);
+    assert.ok(liveNotifDump.includes("live_mission_updates"));
+    assert.ok(liveNotifDump.includes("astra_mission_bubbles"));
+    const phoneServicesDump = await adbShell(`dumpsys activity services ${PHONE_PKG}`);
+    assert.equal(
+      phoneServicesDump.includes("isForeground=true"),
+      false,
+      "app.astranavi.station MUST NEVER start any FOREGROUND_SERVICE",
+    );
+
+    // 13c. Wear OS Complication (SHORT_TEXT + RANGED_VALUE), ProtoLayout v1.2, Hardware Ambient Burn-In Shift, & Phone Relay!
+    station.pendingRecovery = {
+      proposalId: "rec_p5_relay_benign",
+      missionId: "mission-p5-live",
+      stepNumber: 3,
+      totalSteps: 4,
+      failedStepTitle: "Sync build cache",
+      proposedStepTitle: "Retry artifact sync",
+      recoveryAttempt: 1,
+      maxAttempts: 2,
+      pcOnly: false,
+      status: "pending",
+    };
+    station.pendingHandoff = {
+      id: "hoff_p5_relay_open",
+      title: "PC locked — relay handoff",
+      summary: "Continue on paired phone",
+      missionId: "mission-p5-live",
+      missionTitle: "Phase 5 Edge OS Verification",
+      from: "desktop",
+      to: "mobile",
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 5 * 60_000,
+    };
+    await writeSharedPrefs(WATCH_PKG, "watch_station.xml", {
+      address: emuAddr,
+      fingerprint: station.fingerprintHex,
+      token: station.token,
+      session_token: station.session,
+    });
+    await adbShell(`am start -n ${WATCH_PKG}/.WatchMainActivity`);
+    const watchCompRaw = await waitFor(async () => {
+      const val = await readPrefString(WATCH_PKG, "watch_station.xml", "last_complication_json");
+      if (!val.startsWith("{")) return null;
+      try {
+        const parsed = JSON.parse(val) as {
+          shortText?: { type?: string };
+          rangedValue?: { type?: string; shortText?: string };
+        };
+        return parsed.shortText?.type === "SHORT_TEXT" &&
+          parsed.rangedValue?.type === "RANGED_VALUE" &&
+          parsed.rangedValue?.shortText === "2/4"
+          ? val
+          : null;
+      } catch {
+        return null;
+      }
+    }, 12_000);
+    const watchComp = JSON.parse(watchCompRaw) as {
+      shortText: { type: string; shortText: string };
+      rangedValue: { type: string; value: number; max: number; fraction: number };
+    };
+    assert.equal(watchComp.shortText.type, "SHORT_TEXT");
+    assert.equal(watchComp.rangedValue.type, "RANGED_VALUE");
+    assert.equal(watchComp.rangedValue.value, 2);
+    assert.equal(watchComp.rangedValue.max, 4);
+    assert.equal(watchComp.rangedValue.fraction, 0.5);
+
+    const watchProtoRaw = await readPrefString(WATCH_PKG, "watch_station.xml", "last_protolayout_json");
+    const watchProto = JSON.parse(watchProtoRaw) as {
+      protoLayout: { schemaVersion: string; layoutType: string; actionSlots: Array<{ action: string }> };
+    };
+    assert.equal(watchProto.protoLayout.schemaVersion, "1.2");
+    assert.equal(watchProto.protoLayout.layoutType, "EdgeContentLayout");
+
+    // Ambient burn-in protection shift cycle + reset on wake
+    await adbShell(
+      `am start -n ${WATCH_PKG}/.WatchMainActivity -a ${WATCH_PKG}.SET_AMBIENT --ez ${WATCH_PKG}.AMBIENT_MODE true`,
+    );
+    const ambEnterRaw = await waitFor(async () => {
+      const val = await readPrefString(WATCH_PKG, "watch_station.xml", "ambient_state_json");
+      return val.includes('"isAmbient":true') ? val : null;
+    }, 10_000);
+    const ambEnter = JSON.parse(ambEnterRaw) as {
+      isAmbient: boolean;
+      backgroundHex: string;
+      burnInProtection: boolean;
+      burnInShiftX: number;
+      burnInShiftY: number;
+      tickCount: number;
+    };
+    assert.equal(ambEnter.isAmbient, true);
+    assert.equal(ambEnter.backgroundHex, "#000000");
+    assert.equal(ambEnter.burnInProtection, true);
+    assert.ok(ambEnter.burnInShiftX !== 0 || ambEnter.burnInShiftY !== 0);
+
+    await adbShell(
+      `am start -n ${WATCH_PKG}/.WatchMainActivity -a ${WATCH_PKG}.SET_AMBIENT --ez ${WATCH_PKG}.AMBIENT_MODE true --ez ${WATCH_PKG}.AMBIENT_TICK true`,
+    );
+    const ambTickRaw = await waitFor(async () => {
+      const val = await readPrefString(WATCH_PKG, "watch_station.xml", "ambient_state_json");
+      if (!val.startsWith("{")) return null;
+      const parsed = JSON.parse(val) as { tickCount: number };
+      return parsed.tickCount > ambEnter.tickCount ? val : null;
+    }, 10_000);
+    const ambTick = JSON.parse(ambTickRaw) as {
+      burnInShiftX: number;
+      burnInShiftY: number;
+      tickCount: number;
+    };
+    assert.ok(
+      ambTick.burnInShiftX !== ambEnter.burnInShiftX || ambTick.burnInShiftY !== ambEnter.burnInShiftY,
+      "Ambient tick must advance OLED burn-in shift coordinates",
+    );
+
+    // Wake watch -> burn-in shift resets to (0, 0)
+    await adbShell(
+      `am start -n ${WATCH_PKG}/.WatchMainActivity -a ${WATCH_PKG}.SET_AMBIENT --ez ${WATCH_PKG}.AMBIENT_MODE false`,
+    );
+    const ambWakeRaw = await waitFor(async () => {
+      const val = await readPrefString(WATCH_PKG, "watch_station.xml", "ambient_state_json");
+      return val.includes('"isAmbient":false') ? val : null;
+    }, 10_000);
+    const ambWake = JSON.parse(ambWakeRaw) as { burnInShiftX: number; burnInShiftY: number };
+    assert.equal(ambWake.burnInShiftX, 0);
+    assert.equal(ambWake.burnInShiftY, 0);
+
+    // Handoff open routed cleanly through WearPhoneRelayClient -> MainActivity (zero crash!)
+    await sleep(600);
+    const tappedContinuePhone = await tapUiText(/^Continue on Phone$/i);
+    assert.ok(tappedContinuePhone, "Expected to tap 'Continue on Phone' on Watch");
+    const handoffRelayStatus = await waitFor(async () => {
+      const val = await readPrefString(WATCH_PKG, "watch_station.xml", "wear_last_relay_status");
+      return val === "local-phone-intent" ? val : null;
+    }, 10_000);
+    assert.equal(handoffRelayStatus, "local-phone-intent");
+
+    // Benign recovery relay: WearPhoneRelayClient produces envelope -> PhoneWearRelayService posts pinned TLS to Station!
+    await adbShell(
+      `am broadcast -n ${WATCH_PKG}/.WatchActionReceiver -a ${WATCH_PKG}.ACTION_RELAY_FALLBACK ` +
+        `--es op decide_recovery --es proposal_id rec_p5_relay_benign --ez allow true --ez pc_only false`,
+    );
+    const benignEnvelope = await waitFor(async () => {
+      const val = await readPrefString(WATCH_PKG, "watch_station.xml", "wear_last_relay_envelope");
+      return val.includes("rec_p5_relay_benign") ? val : null;
+    }, 10_000);
+    const b64Env = Buffer.from(benignEnvelope, "utf8").toString("base64");
+    await adbShell(
+      `ENV_JSON=$(echo '${b64Env}' | base64 -d) && am startservice -n ${PHONE_PKG}/.PhoneWearRelayService ` +
+        `-a ${PHONE_PKG}.WEAR_RELAY_REQUEST --es relay_payload "$ENV_JSON"`,
+    );
+    const relayedDecision = await waitFor(
+      () =>
+        station.recoveryDecisions.find(
+          (d) => d.proposalId === "rec_p5_relay_benign" && d.allow === true,
+        ) ?? null,
+      12_000,
+    );
+    assert.equal(relayedDecision.allow, true);
+    const phoneRelayOkRaw = await waitFor(async () => {
+      const val = await readPrefString(PHONE_PKG, "station.xml", "wear_last_relay_result");
+      return val.includes('"op":"decide_recovery"') && val.includes('"ok":true') ? val : null;
+    }, 10_000);
+    assert.ok(phoneRelayOkRaw.includes('"status":200'));
+
+    // pcOnly refusal on BOTH Watch WearPhoneRelayClient AND Phone PhoneWearRelayService!
+    await adbShell(
+      `am broadcast -n ${WATCH_PKG}/.WatchActionReceiver -a ${WATCH_PKG}.ACTION_RELAY_FALLBACK ` +
+        `--es op decide_recovery --es proposal_id rec_p5_relay_pconly --ez allow true --ez pc_only true`,
+    );
+    const watchPcOnlyErr = await waitFor(async () => {
+      const val = await readPrefString(WATCH_PKG, "watch_station.xml", "wear_last_relay_error");
+      return val === "pc-only-approval" ? val : null;
+    }, 10_000);
+    assert.equal(watchPcOnlyErr, "pc-only-approval");
+
+    const forgedPcOnlyEnv = JSON.stringify({
+      v: 1,
+      op: "decide_recovery",
+      requestId: "wrel_forged_pconly",
+      id: "rec_p5_relay_pconly",
+      allow: true,
+      pcOnly: true,
+    });
+    const b64Forged = Buffer.from(forgedPcOnlyEnv, "utf8").toString("base64");
+    const decisionsBeforePcOnly = station.recoveryDecisions.length;
+    await adbShell(
+      `ENV_JSON=$(echo '${b64Forged}' | base64 -d) && am startservice -n ${PHONE_PKG}/.PhoneWearRelayService ` +
+        `-a ${PHONE_PKG}.WEAR_RELAY_REQUEST --es relay_payload "$ENV_JSON"`,
+    );
+    const phonePcOnlyRaw = await waitFor(async () => {
+      const val = await readPrefString(PHONE_PKG, "station.xml", "wear_last_relay_result");
+      return val.includes('"requestId":"wrel_forged_pconly"') ? val : null;
+    }, 10_000);
+    const phonePcOnlyRes = JSON.parse(phonePcOnlyRaw) as {
+      ok: boolean;
+      status: number;
+      errorCode: string;
+    };
+    assert.equal(phonePcOnlyRes.ok, false);
+    assert.equal(phonePcOnlyRes.status, 403);
+    assert.equal(phonePcOnlyRes.errorCode, "pc-only-approval");
+    assert.equal(
+      station.recoveryDecisions.length,
+      decisionsBeforePcOnly,
+      "pcOnly recovery relay MUST NEVER reach Station",
+    );
+
     console.log(
       JSON.stringify(
         {
@@ -3150,6 +3473,31 @@ async function main(): Promise<void> {
               pureQrUnpinnedRejectedFailClosed: true,
               pureQrPinnedPairAndTokenVaultSealed: true,
               passiveTailscaleVpnHintShown: true,
+            },
+            p5EdgeAndOsPresenceLiveVerified: {
+              edgeTier6Model: edgeAudit["tier6Model"],
+              edgeTier8Model: edgeAudit["tier8Model"],
+              edgeTier12OptOutModel: edgeAudit["tier12OptOutModel"],
+              edgeTier12OptInModel: edgeAudit["tier12OptInModel"],
+              edgePureJavaFallbackModel: edgeAudit["pureJavaModel"],
+              edgeFilesDirSoBlocked: edgeAudit["filesDirSoBlocked"],
+              edgeOnTrimMemoryUnloaded: true,
+              liveMissionProgressPosted: true,
+              liveBubbleMetadataShortcutPosted: true,
+              zeroForegroundServices: true,
+              wearComplicationShortAndRanged: {
+                shortText: watchComp.shortText.shortText,
+                rangedValue: `${watchComp.rangedValue.value}/${watchComp.rangedValue.max}`,
+              },
+              wearProtoLayoutSchema: `${watchProto.protoLayout.schemaVersion}:${watchProto.protoLayout.layoutType}`,
+              wearAmbientBurnInShiftedAndReset: {
+                enterShift: [ambEnter.burnInShiftX, ambEnter.burnInShiftY],
+                tickShift: [ambTick.burnInShiftX, ambTick.burnInShiftY],
+                wakeShift: [ambWake.burnInShiftX, ambWake.burnInShiftY],
+              },
+              wearPhoneRelayHandoffOpened: handoffRelayStatus,
+              wearPhoneRelayBenignRecoveryRelayed: relayedDecision.proposalId,
+              wearPhoneRelayPcOnlyRefusedBothSides: true,
             },
           },
           screenshots,

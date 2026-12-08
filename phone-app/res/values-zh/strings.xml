@@ -128,4 +128,14 @@
     <string name="ptt_barge_in_button">打断播报（Barge-In）</string>
     <string name="ptt_state_streaming">正在传输 20ms Opus 语音流…</string>
     <string name="ptt_state_interrupted">已打断播报</string>
+    <string name="edge_section_title">端侧 AI 层级与实时进度通知</string>
+    <string name="edge_flagship_toggle_label">允许 12 GB 旗舰端侧模型开关 (Gemma 4 E4B)</string>
+    <string name="live_bubble_toggle_label">显示可选的 Pocket Astra 任务气泡</string>
+    <string name="live_mission_channel_name">实时任务进度</string>
+    <string name="live_mission_channel_desc">持续任务进度通知与 Android 16 实时更新。</string>
+    <string name="live_mission_fallback_title">Astra 任务</string>
+    <string name="live_mission_progress_body">第 %1$d/%2$d 步 · %3$s</string>
+    <string name="live_bubble_channel_name">Pocket Astra 悬浮气泡</string>
+    <string name="live_bubble_channel_desc">用于进行中 Astra 任务的可选悬浮对话气泡。</string>
+    <string name="live_bubble_shortcut_label">Astra 实时任务</string>
 </resources>
