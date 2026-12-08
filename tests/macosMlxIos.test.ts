@@ -277,8 +277,13 @@ describe("Pillar 5 & 6: macOS adapter, Apple Silicon MLX backend, and iOS compan
       const swRes = await fetchPath("/sw.js");
       expect(swRes.status).toBe(200);
       const swText = swRes.body.toString("utf8");
-      expect(swText).not.toContain("caches.open");
+      // Versioned Cache API offline shell caches ONLY static shell + allowlisted rig assets
+      // and strictly bypasses all authenticated/API/session endpoints.
+      expect(swText).toContain("astra-station-shell-v5");
+      expect(swText).toContain("/api/");
       expect(swText).toContain("authorization");
+      expect(swText).toContain("X-Session");
+      expect(swText).toContain("pushEnabled: false");
     } finally {
       await station.stop();
     }

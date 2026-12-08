@@ -798,6 +798,21 @@ export function classifyTrustLedgerPlatform(entry: CompanionPairedDeviceSummary)
   return { kind: "unknown", label: "Paired Device" };
 }
 
+const TAILSCALE_MAGIC_DNS_HOST_RE =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.ts\.net$/i;
+
+/**
+ * Formats a safe, copy-friendly `tailscale cert <host>.ts.net` command for optional
+ * browser-trusted HTTPS certificates enabling the Station PWA Service Worker offline shell.
+ */
+export function formatTailscaleCertCommand(magicDnsHost?: string | null): string {
+  const clean = typeof magicDnsHost === "string" ? magicDnsHost.trim().replace(/\.+$/, "") : "";
+  if (clean && clean.length <= 253 && TAILSCALE_MAGIC_DNS_HOST_RE.test(clean)) {
+    return `tailscale cert ${clean}`;
+  }
+  return "tailscale cert <host>.ts.net";
+}
+
 /** Formats a transport label for a Trust Ledger entry. */
 export function formatTrustLedgerTransport(
   transport?: TrustLedgerTransport,
@@ -879,6 +894,7 @@ export function mountTailscaleMeshWizard(
   let activeExpiresAt = 0;
   let tokenRevealed = false;
   let expireTimer: ReturnType<typeof setTimeout> | null = null;
+  let activeTailscaleCertCmd = formatTailscaleCertCommand(null);
 
   const root = el(doc, "section", "mesh-wizard");
   root.setAttribute("aria-label", "Private Mesh Setup Wizard (Tailscale / WireGuard)");
@@ -1046,7 +1062,44 @@ export function mountTailscaleMeshWizard(
   appendAll(pairingBox, [qrHolder, fpBadge, codeLine, linkPre, pairActionRow]);
 
   appendAll(controls, [meshLabel, addrLabel, btnRow, feedback, pairingBox]);
-  appendAll(root, [paritySection, ledgerSection, heading, lead, summaryBox, controls]);
+
+  // ---- Collapsible Optional Trusted-CA PWA Guide (`tailscale cert <host>.ts.net`) ----
+  const pwaTlsGuide = el(doc, "details", "cc-subpanel mesh-wizard-pwa-tls-guide");
+  pwaTlsGuide.dataset["role"] = "pwa-trusted-ca-guide";
+  const pwaTlsSummary = el(
+    doc,
+    "summary",
+    "mesh-wizard-pwa-tls-summary",
+    "Trusted HTTPS for PWA Offline Shell (Optional)",
+  );
+  const pwaTlsBody = el(doc, "div", "mesh-wizard-pwa-tls-body");
+  const pwaTlsWhy = el(
+    doc,
+    "p",
+    "mesh-wizard-lead mesh-wizard-pwa-tls-why",
+    "Mobile browsers disable PWA Service Worker offline caching and optional W3C Web Push on self-signed LAN certificates. To enable the Station PWA offline shell over browser-trusted HTTPS on your private tailnet, turn on HTTPS Certificates in Tailscale Admin Console and provision a certificate for your MagicDNS host:",
+  );
+  const pwaTlsCmdPre = el(doc, "pre", "mesh-wizard-link mesh-wizard-cert-cmd", activeTailscaleCertCmd);
+  pwaTlsCmdPre.dataset["role"] = "tailscale-cert-command";
+  const pwaTlsActions = el(doc, "div", "mesh-wizard-actions");
+  const copyCertCmdBtn = el(doc, "button", "quiet", "Copy tailscale cert command");
+  copyCertCmdBtn.type = "button";
+  copyCertCmdBtn.dataset["action"] = "copy-tailscale-cert";
+  pwaTlsActions.appendChild(copyCertCmdBtn);
+  const pwaTlsFeedback = el(doc, "p", "mesh-wizard-feedback", "");
+  pwaTlsFeedback.setAttribute("role", "status");
+  pwaTlsFeedback.dataset["role"] = "tailscale-cert-feedback";
+  const pwaTlsSecurity = el(
+    doc,
+    "p",
+    "mesh-wizard-note mesh-wizard-pwa-tls-security",
+    "Security invariant: 64-hex SHA-256 certificate pin verification remains mandatory for every paired companion and zero raw-subnet trust (100.64.0.0/10 is never auto-trusted) still applies. W3C Web Push stays default-OFF.",
+  );
+  pwaTlsSecurity.dataset["role"] = "tailscale-cert-security-note";
+  appendAll(pwaTlsBody, [pwaTlsWhy, pwaTlsCmdPre, pwaTlsActions, pwaTlsFeedback, pwaTlsSecurity]);
+  appendAll(pwaTlsGuide, [pwaTlsSummary, pwaTlsBody]);
+
+  appendAll(root, [paritySection, ledgerSection, heading, lead, summaryBox, controls, pwaTlsGuide]);
 
   container.textContent = "";
   container.appendChild(root);
@@ -1270,6 +1323,8 @@ export function mountTailscaleMeshWizard(
         "No Tailscale (100.64.0.0/10) or WireGuard (wg*) interface detected yet.";
     }
     fpLine.textContent = `Certificate pin: ${formatMeshFingerprintBadge(info.certFingerprintSha256)}`;
+    activeTailscaleCertCmd = formatTailscaleCertCommand(info.magicDnsHost);
+    pwaTlsCmdPre.textContent = activeTailscaleCertCmd;
     if (
       !options?.pairedDevices &&
       !options?.trustLedgerDevices &&
@@ -1458,6 +1513,30 @@ export function mountTailscaleMeshWizard(
     renderPairingDisplay();
   };
 
+  const onCopyCertCmdClick = (): void => {
+    const nav = (
+      globalThis as { navigator?: { clipboard?: { writeText?(value: string): Promise<void> } } }
+    ).navigator;
+    if (nav?.clipboard && typeof nav.clipboard.writeText === "function") {
+      void nav.clipboard
+        .writeText(activeTailscaleCertCmd)
+        .then(() => {
+          if (!disposed) {
+            pwaTlsFeedback.textContent = `Copied "${activeTailscaleCertCmd}".`;
+          }
+        })
+        .catch(() => {
+          if (!disposed) {
+            pwaTlsFeedback.textContent =
+              "Clipboard access unavailable — copy the command directly from the box above.";
+          }
+        });
+    } else {
+      pwaTlsFeedback.textContent =
+        "Clipboard unavailable — copy the command directly from the box above.";
+    }
+  };
+
   const onFieldEdit = (): void => {
     clearPairingOutput();
     feedback.textContent = "";
@@ -1470,6 +1549,7 @@ export function mountTailscaleMeshWizard(
   pairBtn.addEventListener("click", onPairClick);
   copyLinkBtn.addEventListener("click", onCopyLinkClick);
   toggleTokenBtn.addEventListener("click", onToggleTokenClick);
+  copyCertCmdBtn.addEventListener("click", onCopyCertCmdClick);
 
   if (autoDiscover) {
     void refresh();
@@ -1495,6 +1575,7 @@ export function mountTailscaleMeshWizard(
       pairBtn.removeEventListener("click", onPairClick);
       copyLinkBtn.removeEventListener("click", onCopyLinkClick);
       toggleTokenBtn.removeEventListener("click", onToggleTokenClick);
+      copyCertCmdBtn.removeEventListener("click", onCopyCertCmdClick);
       container.textContent = "";
     },
   };
