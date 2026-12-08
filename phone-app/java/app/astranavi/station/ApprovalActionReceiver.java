@@ -85,8 +85,8 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
                 context.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE);
         final String address = prefs.getString(MainActivity.KEY_ADDRESS, null);
         final String fingerprint = prefs.getString(MainActivity.KEY_FINGERPRINT, null);
-        final String token = prefs.getString(MainActivity.KEY_ALERT_TOKEN, null);
-        final String sessionToken = prefs.getString(MainActivity.KEY_SESSION_TOKEN, null);
+        final String token = TokenVault.getToken(prefs, MainActivity.KEY_ALERT_TOKEN);
+        final String sessionToken = TokenVault.getToken(prefs, MainActivity.KEY_SESSION_TOKEN);
         if (address == null || fingerprint == null || token == null || token.isEmpty()) {
             return;
         }
@@ -150,6 +150,7 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
                                     AlertPollerService.pollNow(context);
                                 } else if (status == 401) {
                                     String need = parseJsonString(respBody, "need");
+                                    TokenVault.clearToken(prefs, MainActivity.KEY_SESSION_TOKEN);
                                     prefs.edit()
                                             .remove(MainActivity.KEY_SESSION_TOKEN)
                                             .remove(MainActivity.KEY_FRESH_AUTH_AT)

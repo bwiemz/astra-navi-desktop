@@ -79,8 +79,8 @@ final class OfflineSyncManager {
                     context.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE);
             String address = prefs.getString(MainActivity.KEY_ADDRESS, null);
             String fingerprint = prefs.getString(MainActivity.KEY_FINGERPRINT, null);
-            String token = prefs.getString(MainActivity.KEY_ALERT_TOKEN, null);
-            String sessionToken = prefs.getString(MainActivity.KEY_SESSION_TOKEN, null);
+            String token = TokenVault.getToken(prefs, MainActivity.KEY_ALERT_TOKEN);
+            String sessionToken = TokenVault.getToken(prefs, MainActivity.KEY_SESSION_TOKEN);
             if (address == null
                     || fingerprint == null
                     || token == null
@@ -123,7 +123,7 @@ final class OfflineSyncManager {
 
                 int status = conn.getResponseCode();
                 if (status == 401) {
-                    prefs.edit().remove(MainActivity.KEY_SESSION_TOKEN).apply();
+                    TokenVault.clearToken(prefs, MainActivity.KEY_SESSION_TOKEN);
                     return new SyncOutcome(
                             false,
                             totalMarked,

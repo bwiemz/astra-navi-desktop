@@ -100,7 +100,7 @@ public final class AlertPollerService extends JobService {
         }
         final String address = prefs.getString(MainActivity.KEY_ADDRESS, null);
         final String fingerprint = prefs.getString(MainActivity.KEY_FINGERPRINT, null);
-        final String token = prefs.getString(MainActivity.KEY_ALERT_TOKEN, null);
+        final String token = TokenVault.getToken(prefs, MainActivity.KEY_ALERT_TOKEN);
         if (address == null || fingerprint == null || token == null || token.isEmpty()) {
             return false;
         }
@@ -219,9 +219,9 @@ public final class AlertPollerService extends JobService {
             int status = conn.getResponseCode();
             if (status == 401) {
                 // Unpaired on the PC: stop polling and drop token cleanly.
+                TokenVault.clearToken(prefs, MainActivity.KEY_ALERT_TOKEN);
                 prefs.edit()
                         .remove(MainActivity.KEY_ALERT_ENABLED)
-                        .remove(MainActivity.KEY_ALERT_TOKEN)
                         .remove(MainActivity.KEY_LAST_ALERT_ID)
                         .apply();
                 cancel(this);
@@ -424,7 +424,7 @@ public final class AlertPollerService extends JobService {
             conn.setReadTimeout(READ_TIMEOUT_MS);
             conn.setRequestMethod("GET");
             conn.setRequestProperty("Authorization", "Bearer " + token);
-            String sessionToken = prefs.getString(MainActivity.KEY_SESSION_TOKEN, null);
+            String sessionToken = TokenVault.getToken(prefs, MainActivity.KEY_SESSION_TOKEN);
             if (sessionToken != null && sessionToken.matches("^[A-Za-z0-9_-]{40,50}$")) {
                 conn.setRequestProperty("X-Session", sessionToken);
             }
