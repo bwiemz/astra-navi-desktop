@@ -447,4 +447,75 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     expect(androidJob).toContain("tests/android15Manifest.test.ts");
     expect(androidJob).toContain("tests/releaseHardening.test.ts");
   });
+
+  it("enforces Phase 4 C-1 zero-dep 20ms Opus wss:// voice streaming and C-2 PureQrDecoder + Camera2 QR + passive VPN hint", async () => {
+    const manifest = await readFile(join(PHONE_DIR, "AndroidManifest.xml"), "utf8");
+    expect(manifest).toMatch(
+      /<activity[^>]*android:name="\.QrScannerActivity"[^>]*android:exported="false"/s,
+    );
+    expect(manifest).not.toContain("FOREGROUND_SERVICE");
+    expect(manifest).not.toContain("foregroundServiceType");
+
+    const pinnedTls = await readFile(join(PHONE_JAVA, "PinnedTls.java"), "utf8");
+    expect(pinnedTls).toContain("openPinnedSocket(");
+    expect(pinnedTls).toContain("PrivateMeshValidator.isAllowedPrivateAuthority");
+    expect(pinnedTls).toContain("MessageDigest.isEqual");
+
+    const opus = await readFile(join(PHONE_JAVA, "OpusVoiceStreamClient.java"), "utf8");
+    expect(opus).toContain("PinnedTls.openPinnedSocket(");
+    expect(opus).toContain('WS_PATH = "/api/voice/stream"');
+    expect(opus).toContain('CAPABILITY_OPUS_WSS = "opus-wss-v1"');
+    expect(opus).toContain("MAX_FRAME_BYTES = 65_536");
+    expect(opus).toContain("CLOSE_REPLACED = 4009");
+    expect(opus).toContain("CLOSE_MESSAGE_TOO_BIG = 1009");
+    expect(opus).toContain("MediaFormat.MIMETYPE_AUDIO_OPUS");
+    expect(opus).toContain("MediaCodec.createEncoderByType");
+    expect(opus).toContain("MediaCodec.createDecoderByType");
+    expect(opus).toContain("MediaRecorder.AudioSource.VOICE_COMMUNICATION");
+    expect(opus).toContain("AcousticEchoCanceler.isAvailable()");
+    expect(opus).toContain("AcousticEchoCanceler.create(");
+    expect(opus).toContain("Build.VERSION.SDK_INT >= 31");
+    expect(opus).toContain("setCommunicationDevice(");
+    expect(opus).toContain("clearCommunicationDevice()");
+    expect(opus).toContain("triggerBargeIn()");
+    expect(opus).toContain("audioTrack.pause()");
+    expect(opus).toContain("audioTrack.flush()");
+    expect(opus).toContain('\\"type\\":\\"interrupt\\"');
+    expect(opus).toContain("Authorization: Bearer ");
+    expect(opus).toContain("X-Session: ");
+    expect(opus).not.toMatch(/\?.*token=/i);
+    expect(opus).not.toMatch(/Log\.[a-z]\([^;]*\+\s*(?:rawJson|reply|transcript)/);
+
+    const qrDecoder = await readFile(join(PHONE_JAVA, "PureQrDecoder.java"), "utf8");
+    expect(qrDecoder).toContain("decodeLuma(");
+    expect(qrDecoder).toContain("decodeBitmap(");
+    expect(qrDecoder).toContain("reedSolomonCorrect(");
+    expect(qrDecoder).toContain("bchFormat(");
+    expect(qrDecoder).toContain("solveHomography(");
+    expect(qrDecoder).toContain("SPECS_L");
+    expect(qrDecoder).toContain("SPECS_M");
+
+    const qrActivity = await readFile(join(PHONE_JAVA, "QrScannerActivity.java"), "utf8");
+    expect(qrActivity).toContain("CameraManager");
+    expect(qrActivity).toContain("ImageFormat.YUV_420_888");
+    expect(qrActivity).toContain("PureQrDecoder.decodeLuma(");
+    expect(qrActivity).toContain("PureQrDecoder.decodeBitmap(");
+    expect(qrActivity).toContain("FLAG_SECURE");
+    expect(qrActivity).toContain("PrivateMeshValidator.isActiveVpnTransport");
+
+    const meshVal = await readFile(join(PHONE_JAVA, "PrivateMeshValidator.java"), "utf8");
+    expect(meshVal).toContain("parsePairMeshDeepLink(");
+    expect(meshVal).toContain("NetworkCapabilities.TRANSPORT_VPN");
+    expect(meshVal).toContain("isActiveVpnTransport(");
+
+    const main = await readFile(join(PHONE_JAVA, "MainActivity.java"), "utf8");
+    expect(main).toContain("PrivateMeshValidator.parsePairMeshDeepLink(");
+    expect(main).toContain("OpusVoiceStreamClient");
+    expect(main).toContain("triggerBargeIn");
+    expect(main).toContain('PinnedTls.openPinned(');
+    expect(main).toContain('"/pair"');
+    expect(main).toContain("TokenVault.putToken(");
+    expect(main).toContain("R.string.mesh_vpn_hint");
+    expect(main).toContain("R.string.mesh_scan_qr_button");
+  });
 });

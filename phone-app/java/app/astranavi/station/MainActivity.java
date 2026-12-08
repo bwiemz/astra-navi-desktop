@@ -134,6 +134,7 @@ public final class MainActivity extends Activity {
     static final String ACTION_PIN_STATUS_WIDGET = "app.astranavi.station.PIN_STATUS_WIDGET";
     static final String ACTION_CLAIM_HANDOFF = "app.astranavi.station.CLAIM_HANDOFF";
     static final String ACTION_BIOMETRIC_STEP_UP = "app.astranavi.station.BIOMETRIC_STEP_UP";
+    static final String ACTION_QR_PAIR_RESULT = "app.astranavi.station.QR_PAIR_RESULT";
     static final String EXTRA_OFFLINE_PROMPT = "app.astranavi.station.OFFLINE_PROMPT";
     static final String EXTRA_PTT_PROMPT = "app.astranavi.station.PTT_PROMPT";
     static final String EXTRA_HANDOFF_TICKET_ID = "app.astranavi.station.HANDOFF_TICKET_ID";
@@ -151,6 +152,7 @@ public final class MainActivity extends Activity {
     private static final int REQ_CAMERA_CAPTURE = 104;
     private static final int REQ_WEB_MEDIA_PERMS = 105;
     private static final int REQ_PRESENCE_PERMS = 106;
+    private static final int REQ_QR_SCAN = 107;
     private static final int MAX_CAMERA_UPLOAD_BYTES = 2 * 1024 * 1024;
 
     /** A SHA-256 fingerprint as 64 hex digits. */
@@ -217,6 +219,7 @@ public final class MainActivity extends Activity {
     private Button pttOverlaySpeakBtn;
     private ImageView pttOverlayFaceView;
     private boolean nativePttRecording;
+    private OpusVoiceStreamClient opusStreamClient;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -353,7 +356,61 @@ public final class MainActivity extends Activity {
             runNativeBiometricStepUpForApproval(targetId, isRecovery, allow, notifyId);
             return true;
         }
+        if (ACTION_QR_PAIR_RESULT.equals(action)) {
+            String payload = intent.getStringExtra(QrScannerActivity.EXTRA_QR_PAYLOAD);
+            String nonce = intent.getStringExtra(QrScannerActivity.EXTRA_QR_NONCE);
+            intent.removeExtra(QrScannerActivity.EXTRA_QR_PAYLOAD);
+            intent.removeExtra(QrScannerActivity.EXTRA_QR_NONCE);
+            if (!consumeValidQrScanNonce(nonce)) {
+                Log.w("AstraQrScanner", "Rejected unauthenticated ACTION_QR_PAIR_RESULT intent");
+                return false;
+            }
+            handleScannedQrPayload(payload);
+            return true;
+        }
         return false;
+    }
+
+    private boolean consumeValidQrScanNonce(String nonce) {
+        String storedNonce = prefs.getString(QrScannerActivity.KEY_PENDING_QR_NONCE, null);
+        long expiresAt = prefs.getLong(QrScannerActivity.KEY_PENDING_QR_EXPIRES_AT, 0L);
+        prefs.edit()
+                .remove(QrScannerActivity.KEY_PENDING_QR_NONCE)
+                .remove(QrScannerActivity.KEY_PENDING_QR_EXPIRES_AT)
+                .commit();
+        if (nonce == null
+                || nonce.isEmpty()
+                || storedNonce == null
+                || storedNonce.isEmpty()
+                || expiresAt <= System.currentTimeMillis()) {
+            return false;
+        }
+        return MessageDigest.isEqual(
+                nonce.getBytes(StandardCharsets.UTF_8),
+                storedNonce.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private void handleScannedQrPayload(String payload) {
+        PrivateMeshValidator.ParseResult parsed =
+                PrivateMeshValidator.parsePairMeshDeepLink(payload);
+        if (!parsed.ok) {
+            Log.w("AstraMesh", "Rejected scanned QR pair-mesh payload: " + parsed.error);
+            render();
+            showMeshRejectedDialog(parsed.error);
+            return;
+        }
+        confirmMeshPairing(parsed.target, null);
+    }
+
+    @SuppressWarnings("deprecation")
+    private void launchQrScanner() {
+        cameraCaptureInFlight = true;
+        try {
+            startActivityForResult(new Intent(this, QrScannerActivity.class), REQ_QR_SCAN);
+        } catch (RuntimeException err) {
+            cameraCaptureInFlight = false;
+            Log.w("AstraQrScanner", "Unable to launch QrScannerActivity");
+        }
     }
 
     /**
@@ -576,6 +633,7 @@ public final class MainActivity extends Activity {
         stopNsdDiscovery();
         denyPendingWebPermission();
         cancelVoiceNow();
+        stopOpusVoiceStream();
         pttSpeechHelper.stop();
         endCheck();
         // Returning from the system camera intent for a single scoped borrow must keep the
@@ -604,6 +662,7 @@ public final class MainActivity extends Activity {
         stopNsdDiscovery();
         denyPendingWebPermission();
         cancelVoiceNow();
+        stopOpusVoiceStream();
         pttSpeechHelper.shutdown();
         endCheck();
         if (asking != null) asking.dismiss();
@@ -767,6 +826,19 @@ public final class MainActivity extends Activity {
             panel.addView(replaceWarn, warnLp);
         }
         panel.addView(words(getString(R.string.mesh_confirm_after), 15f, false));
+        if ("tailscale".equals(target.meshType)
+                && !PrivateMeshValidator.isActiveVpnTransport(this)) {
+            TextView vpnHint = words(getString(R.string.mesh_vpn_hint), 14f, true);
+            vpnHint.setTextColor(getColor(R.color.ink));
+            vpnHint.setBackground(box(getColor(R.color.sun), 2f));
+            vpnHint.setPadding(dp(10), dp(8), dp(10), dp(8));
+            LinearLayout.LayoutParams hintLp =
+                    new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT);
+            hintLp.setMargins(0, 0, 0, dp(10));
+            panel.addView(vpnHint, hintLp);
+        }
 
         final TextView probeStatus = words("", 14f, true);
         probeStatus.setVisibility(View.GONE);
@@ -794,11 +866,80 @@ public final class MainActivity extends Activity {
                                                         ? TokenVault.getToken(
                                                                 prefs, KEY_ALERT_TOKEN)
                                                         : null;
-                                        PinnedTls.ProbeResult probe =
-                                                PinnedTls.probeReachability(
-                                                        target.authority,
-                                                        target.fingerprint,
-                                                        existingBearer);
+                                        String pairedToken = null;
+                                        PinnedTls.ProbeResult probe = null;
+                                        if (target.token != null && !target.token.isEmpty()) {
+                                            HttpsURLConnection pairConn = null;
+                                            try {
+                                                pairConn =
+                                                        PinnedTls.openPinned(
+                                                                target.authority,
+                                                                target.fingerprint,
+                                                                "/pair");
+                                                pairConn.setConnectTimeout(5_000);
+                                                pairConn.setReadTimeout(7_000);
+                                                pairConn.setRequestMethod("POST");
+                                                pairConn.setDoOutput(true);
+                                                pairConn.setRequestProperty(
+                                                        "Content-Type", "application/json");
+                                                pairConn.setRequestProperty(
+                                                        "Accept", "application/json");
+                                                String devName =
+                                                        Build.MODEL != null
+                                                                        && !Build.MODEL.trim()
+                                                                                .isEmpty()
+                                                                ? Build.MODEL.trim()
+                                                                : "Android Phone";
+                                                byte[] body =
+                                                        new JSONObject()
+                                                                .put("code", target.token)
+                                                                .put("name", devName)
+                                                                .toString()
+                                                                .getBytes(StandardCharsets.UTF_8);
+                                                pairConn.setFixedLengthStreamingMode(body.length);
+                                                try (OutputStream out =
+                                                        pairConn.getOutputStream()) {
+                                                    out.write(body);
+                                                }
+                                                int status = pairConn.getResponseCode();
+                                                if (status >= 200 && status < 300) {
+                                                    JSONObject resp =
+                                                            new JSONObject(
+                                                                    readStreamFully(
+                                                                            pairConn
+                                                                                    .getInputStream()));
+                                                    String candidate =
+                                                            resp.optString("token", "").trim();
+                                                    if (DEVICE_TOKEN.matcher(candidate).matches()) {
+                                                        pairedToken = candidate;
+                                                        probe =
+                                                                new PinnedTls.ProbeResult(
+                                                                        true,
+                                                                        true,
+                                                                        status,
+                                                                        "Pinned TLS paired (HTTP "
+                                                                                + status
+                                                                                + ")");
+                                                    }
+                                                }
+                                            } catch (Exception err) {
+                                                Log.w(
+                                                        "AstraMesh",
+                                                        "Pinned /pair attempt fell back to probe err="
+                                                                + err.getClass().getSimpleName());
+                                            } finally {
+                                                if (pairConn != null) pairConn.disconnect();
+                                            }
+                                        }
+                                        if (probe == null) {
+                                            probe =
+                                                    PinnedTls.probeReachability(
+                                                            target.authority,
+                                                            target.fingerprint,
+                                                            existingBearer);
+                                        }
+                                        final PinnedTls.ProbeResult finalProbe = probe;
+                                        final String sealedPairedToken = pairedToken;
                                         Log.i(
                                                 "AstraMesh",
                                                 "Mesh probe endpoint="
@@ -806,16 +947,19 @@ public final class MainActivity extends Activity {
                                                         + " mesh="
                                                         + target.meshType
                                                         + " reachable="
-                                                        + probe.reachable
+                                                        + finalProbe.reachable
                                                         + " tlsPinned="
-                                                        + probe.tlsPinned
+                                                        + finalProbe.tlsPinned
+                                                        + " paired="
+                                                        + (sealedPairedToken != null)
                                                         + " status="
-                                                        + probe.httpStatus);
+                                                        + finalProbe.httpStatus);
                                         root.post(
                                                 () -> {
                                                     busy[0] = false;
                                                     if (!alive()) return;
-                                                    if (probe.reachable && probe.tlsPinned) {
+                                                    if (finalProbe.reachable
+                                                            && finalProbe.tlsPinned) {
                                                         question.dismiss();
                                                         boolean switching =
                                                                 !target.authority.equals(address())
@@ -840,22 +984,39 @@ public final class MainActivity extends Activity {
                                                                     "Verified "
                                                                             + meshLabel
                                                                             + " mesh ("
-                                                                            + probe.detail
+                                                                            + finalProbe.detail
                                                                             + ")");
                                                         }
                                                         adopt(
                                                                 target.authority,
                                                                 target.fingerprint,
-                                                                target.token);
+                                                                sealedPairedToken != null
+                                                                        ? null
+                                                                        : target.token);
+                                                        if (sealedPairedToken != null
+                                                                && TokenVault.putToken(
+                                                                        prefs,
+                                                                        KEY_ALERT_TOKEN,
+                                                                        sealedPairedToken)) {
+                                                            prefs.edit()
+                                                                    .putBoolean(
+                                                                            KEY_ALERT_ENABLED, true)
+                                                                    .apply();
+                                                            AlertPollerService.schedule(
+                                                                    MainActivity.this);
+                                                            Log.i(
+                                                                    "AstraMesh",
+                                                                    "Sealed paired mesh bearer token into TokenVault");
+                                                        }
                                                     } else {
                                                         trustBtn.setEnabled(true);
                                                         probeStatus.setText(
                                                                 "Pinned TLS check failed: "
-                                                                        + probe.detail);
+                                                                        + finalProbe.detail);
                                                         if (inlineStatus != null) {
                                                             inlineStatus.setText(
                                                                     "Mesh verification failed: "
-                                                                            + probe.detail);
+                                                                            + finalProbe.detail);
                                                         }
                                                     }
                                                 });
@@ -1509,6 +1670,16 @@ public final class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public void triggerOpusBargeIn() {
+            root.post(
+                    () -> {
+                        if (herPage(page, origin) && opusStreamClient != null) {
+                            opusStreamClient.triggerBargeIn();
+                        }
+                    });
+        }
+
+        @JavascriptInterface
         public boolean canBorrowCamera() {
             return getPackageManager().hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY);
         }
@@ -1908,6 +2079,16 @@ public final class MainActivity extends Activity {
     @SuppressWarnings("deprecation")
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_QR_SCAN) {
+            cameraCaptureInFlight = false;
+            if (resultCode == RESULT_OK && data != null) {
+                String payload = data.getStringExtra(QrScannerActivity.EXTRA_QR_PAYLOAD);
+                if (payload != null && !payload.isEmpty()) {
+                    handleScannedQrPayload(payload);
+                }
+            }
+            return;
+        }
         if (requestCode != REQ_CAMERA_CAPTURE) return;
         final WebView targetPage = pendingCameraPage;
         final String targetOrigin = pendingCameraOrigin;
@@ -2969,9 +3150,20 @@ public final class MainActivity extends Activity {
         go.setOnClickListener((View view) -> connect.run());
         sheet.addView(go);
 
+        Button scanQrSetup = button(R.string.mesh_scan_qr_button, false);
+        scanQrSetup.setOnClickListener((View view) -> launchQrScanner());
+        sheet.addView(scanQrSetup);
+
         Button openMeshSetup = button(R.string.setup_open_mesh, false);
         openMeshSetup.setOnClickListener((View view) -> showCompanionSettings());
         sheet.addView(openMeshSetup);
+
+        if (!PrivateMeshValidator.isActiveVpnTransport(this)) {
+            TextView vpnHint = words(getString(R.string.mesh_vpn_hint), 13f, false);
+            vpnHint.setTextColor(getColor(R.color.soft));
+            vpnHint.setPadding(0, dp(4), 0, dp(4));
+            sheet.addView(vpnHint);
+        }
 
         final TextView discoveredHeader = words(getString(R.string.setup_discovered), 15f, true);
         discoveredHeader.setPadding(0, dp(10), 0, dp(4));
@@ -3558,7 +3750,10 @@ public final class MainActivity extends Activity {
         panel.addView(pttInput, pttInLp);
 
         final Button voiceBtn = button(R.string.ptt_hold_voice_button, false);
+        final Button opusStreamBtn = button(R.string.ptt_stream_opus_button, false);
+        final Button bargeInBtn = button(R.string.ptt_barge_in_button, false);
         final Button sendPttBtn = button(R.string.ptt_send_button, true);
+        bargeInBtn.setEnabled(false);
 
         voiceBtn.setOnClickListener(
                 (View v) -> {
@@ -3599,6 +3794,52 @@ public final class MainActivity extends Activity {
                     }
                 });
         panel.addView(voiceBtn);
+
+        opusStreamBtn.setOnClickListener(
+                (View v) -> {
+                    OpusVoiceStreamClient existing = opusStreamClient;
+                    if (existing != null && existing.isActive()) {
+                        opusStreamBtn.setText(R.string.ptt_stream_opus_button);
+                        bargeInBtn.setEnabled(false);
+                        Thread stopThread =
+                                new Thread(
+                                        () -> {
+                                            existing.stopMicrophoneCapture();
+                                            existing.sendEndOfSpeech();
+                                            existing.close();
+                                        },
+                                        "astra-opus-stop");
+                        stopThread.setDaemon(true);
+                        stopThread.start();
+                        opusStreamClient = null;
+                        statePill.setText(R.string.ptt_state_ready);
+                        replyBannerTitle.setText(R.string.ptt_state_ready);
+                        return;
+                    }
+                    startOpusVoiceStreamFromPttUi(
+                            face,
+                            statePill,
+                            replyBannerTitle,
+                            replyBannerBody,
+                            opusStreamBtn,
+                            bargeInBtn,
+                            voiceBtn);
+                });
+        panel.addView(opusStreamBtn);
+
+        bargeInBtn.setOnClickListener(
+                (View v) -> {
+                    final OpusVoiceStreamClient activeStream = opusStreamClient;
+                    if (activeStream == null || !activeStream.isActive()) return;
+                    String interruptedLabel = getString(R.string.ptt_state_interrupted);
+                    statePill.setText(interruptedLabel);
+                    replyBannerTitle.setText(interruptedLabel);
+                    Thread bargeThread =
+                            new Thread(activeStream::triggerBargeIn, "astra-opus-barge-in");
+                    bargeThread.setDaemon(true);
+                    bargeThread.start();
+                });
+        panel.addView(bargeInBtn);
 
         sendPttBtn.setOnClickListener(
                 (View v) -> {
@@ -3721,6 +3962,255 @@ public final class MainActivity extends Activity {
         }
         if (pcm == null || pcm.size() < 1600) return null;
         return wrapPcm16MonoWav(pcm.toByteArray());
+    }
+
+    private void startOpusVoiceStreamFromPttUi(
+            final ImageView face,
+            final TextView statePill,
+            final TextView replyTitle,
+            final TextView replyBody,
+            final Button opusStreamBtn,
+            final Button bargeInBtn,
+            final Button fallbackVoiceBtn) {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
+            replyBody.setText("Allow microphone permission for 20ms Opus voice streaming.");
+            return;
+        }
+        stopOpusVoiceStream();
+        opusStreamBtn.setEnabled(false);
+        statePill.setText(R.string.ptt_state_sending);
+        replyTitle.setText(R.string.ptt_state_sending);
+        replyBody.setText("Checking pinned Station voice stream capabilities…");
+
+        Thread t =
+                new Thread(
+                        () -> {
+                            final String at = prefs.getString(KEY_ADDRESS, null);
+                            final String fp = prefs.getString(KEY_FINGERPRINT, null);
+                            final String bearer = TokenVault.getToken(prefs, KEY_ALERT_TOKEN);
+                            final String session = TokenVault.getToken(prefs, KEY_SESSION_TOKEN);
+                            if (at == null || fp == null || bearer == null || bearer.isEmpty()) {
+                                root.post(
+                                        () -> {
+                                            if (!alive()) return;
+                                            opusStreamBtn.setEnabled(true);
+                                            statePill.setText(R.string.ptt_state_ready);
+                                            replyBody.setText("Pair with your PC Station first.");
+                                        });
+                                return;
+                            }
+
+                            OpusVoiceStreamClient.Capabilities caps =
+                                    OpusVoiceStreamClient.probeCapabilities(
+                                            at, fp, bearer, session);
+                            if (!caps.reachable) {
+                                root.post(
+                                        () -> {
+                                            if (!alive()) return;
+                                            opusStreamBtn.setEnabled(true);
+                                            statePill.setText(R.string.ptt_state_offline_fallback);
+                                            replyTitle.setText(R.string.ptt_state_offline_fallback);
+                                            replyBody.setText(
+                                                    "Pinned TLS check failed or Station unreachable.");
+                                        });
+                                return;
+                            }
+                            if (!caps.supportsOpusWss) {
+                                Log.i(
+                                        "AstraOpusVoice",
+                                        "Station lacks opus-wss-v1 (proto="
+                                                + caps.protocolVersion
+                                                + "), falling back to HTTP /api/companion/ptt");
+                                root.post(
+                                        () -> {
+                                            if (!alive()) return;
+                                            opusStreamBtn.setEnabled(true);
+                                            replyBody.setText(
+                                                    "Older Station detected — falling back to WAV PTT.");
+                                            fallbackVoiceBtn.performClick();
+                                        });
+                                return;
+                            }
+
+                            OpusVoiceStreamClient client =
+                                    new OpusVoiceStreamClient(
+                                            MainActivity.this,
+                                            new OpusVoiceStreamClient.Listener() {
+                                                @Override
+                                                public void onConnected(
+                                                        String codec, int sampleRate) {
+                                                    root.post(
+                                                            () -> {
+                                                                if (!alive()) return;
+                                                                opusStreamBtn.setEnabled(true);
+                                                                opusStreamBtn.setText(
+                                                                        R.string
+                                                                                .ptt_stream_stop_button);
+                                                                bargeInBtn.setEnabled(true);
+                                                                statePill.setText(
+                                                                        R.string
+                                                                                .ptt_state_streaming);
+                                                                replyTitle.setText(
+                                                                        R.string
+                                                                                .ptt_state_streaming);
+                                                                replyBody.setText(
+                                                                        "Live pinned wss:// ("
+                                                                                + codec
+                                                                                + " "
+                                                                                + sampleRate
+                                                                                + " Hz, 20ms)");
+                                                                face.setImageBitmap(
+                                                                        AstraFaceRenderer.render(
+                                                                                AstraFaceRenderer
+                                                                                        .Expression
+                                                                                        .FOCUSED_MISSION,
+                                                                                180));
+                                                            });
+                                                }
+
+                                                @Override
+                                                public void onLaneChanged(
+                                                        String lane, String reason) {
+                                                    root.post(
+                                                            () -> {
+                                                                if (!alive()) return;
+                                                                replyTitle.setText(
+                                                                        getString(
+                                                                                        R.string
+                                                                                                .ptt_state_streaming)
+                                                                                + " ["
+                                                                                + lane
+                                                                                + "]");
+                                                            });
+                                                }
+
+                                                @Override
+                                                public void onAudioReplyChunk(
+                                                        int decodedBytes, int frameCount) {
+                                                    if (frameCount == 1 || frameCount % 25 == 0) {
+                                                        root.post(
+                                                                () -> {
+                                                                    if (!alive()) return;
+                                                                    replyBody.setText(
+                                                                            "Streaming audio reply (frames="
+                                                                                    + frameCount
+                                                                                    + ")");
+                                                                });
+                                                    }
+                                                }
+
+                                                @Override
+                                                public void onInterrupted() {
+                                                    root.post(
+                                                            () -> {
+                                                                if (!alive()) return;
+                                                                statePill.setText(
+                                                                        R.string
+                                                                                .ptt_state_interrupted);
+                                                                replyTitle.setText(
+                                                                        R.string
+                                                                                .ptt_state_interrupted);
+                                                                replyBody.setText(
+                                                                        "Barge-in confirmed by Station.");
+                                                            });
+                                                }
+
+                                                @Override
+                                                public void onTurnComplete(String mood) {
+                                                    root.post(
+                                                            () -> {
+                                                                if (!alive()) return;
+                                                                statePill.setText(
+                                                                        R.string.ptt_state_replied);
+                                                                face.setImageBitmap(
+                                                                        AstraFaceRenderer.render(
+                                                                                AstraFaceRenderer
+                                                                                        .Expression
+                                                                                        .HAPPY_CALM,
+                                                                                180));
+                                                            });
+                                                }
+
+                                                @Override
+                                                public void onFallbackToHttpPtt(String reason) {
+                                                    root.post(
+                                                            () -> {
+                                                                if (!alive()) return;
+                                                                opusStreamClient = null;
+                                                                opusStreamBtn.setEnabled(true);
+                                                                opusStreamBtn.setText(
+                                                                        R.string
+                                                                                .ptt_stream_opus_button);
+                                                                bargeInBtn.setEnabled(false);
+                                                                replyBody.setText(
+                                                                        "Switching to HTTP WAV PTT ("
+                                                                                + reason
+                                                                                + ")");
+                                                                fallbackVoiceBtn.performClick();
+                                                            });
+                                                }
+
+                                                @Override
+                                                public void onClosed(int code, String closeKind) {
+                                                    root.post(
+                                                            () -> {
+                                                                if (!alive()) return;
+                                                                opusStreamClient = null;
+                                                                opusStreamBtn.setEnabled(true);
+                                                                opusStreamBtn.setText(
+                                                                        R.string
+                                                                                .ptt_stream_opus_button);
+                                                                bargeInBtn.setEnabled(false);
+                                                                statePill.setText(
+                                                                        R.string.ptt_state_ready);
+                                                                replyBody.setText(
+                                                                        "Voice stream closed ("
+                                                                                + closeKind
+                                                                                + ")");
+                                                            });
+                                                }
+
+                                                @Override
+                                                public void onError(String reason) {
+                                                    root.post(
+                                                            () -> {
+                                                                if (!alive()) return;
+                                                                opusStreamClient = null;
+                                                                opusStreamBtn.setEnabled(true);
+                                                                opusStreamBtn.setText(
+                                                                        R.string
+                                                                                .ptt_stream_opus_button);
+                                                                bargeInBtn.setEnabled(false);
+                                                                statePill.setText(
+                                                                        R.string.ptt_state_ready);
+                                                                replyBody.setText(
+                                                                        "Voice stream error: "
+                                                                                + reason);
+                                                            });
+                                                }
+                                            });
+                            opusStreamClient = client;
+                            boolean ok = client.connect(at, fp, bearer, session, true);
+                            if (!ok && opusStreamClient == client) {
+                                opusStreamClient = null;
+                            }
+                        },
+                        "astra-opus-connect");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void stopOpusVoiceStream() {
+        final OpusVoiceStreamClient client = opusStreamClient;
+        opusStreamClient = null;
+        if (client != null) {
+            client.stopMicrophoneCapture();
+            Thread t = new Thread(client::close, "astra-opus-teardown");
+            t.setDaemon(true);
+            t.start();
+        }
     }
 
     private void executeNativePttTextAsync(
@@ -4409,6 +4899,29 @@ public final class MainActivity extends Activity {
         meshTailscaleToggle.setTextColor(getColor(R.color.text));
         meshTailscaleToggle.setChecked(!"wireguard".equalsIgnoreCase(currentMesh));
         panel.addView(meshTailscaleToggle);
+
+        final TextView meshVpnHint = words(getString(R.string.mesh_vpn_hint), 13f, true);
+        meshVpnHint.setTextColor(getColor(R.color.ink));
+        meshVpnHint.setBackground(box(getColor(R.color.sun), 2f));
+        meshVpnHint.setPadding(dp(10), dp(8), dp(10), dp(8));
+        LinearLayout.LayoutParams vpnHintLp =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        vpnHintLp.setMargins(0, dp(4), 0, dp(8));
+        final boolean vpnActiveNow = PrivateMeshValidator.isActiveVpnTransport(this);
+        meshVpnHint.setVisibility(
+                meshTailscaleToggle.isChecked() && !vpnActiveNow ? View.VISIBLE : View.GONE);
+        meshTailscaleToggle.setOnCheckedChangeListener(
+                (btn, isChecked) ->
+                        meshVpnHint.setVisibility(
+                                isChecked && !PrivateMeshValidator.isActiveVpnTransport(this)
+                                        ? View.VISIBLE
+                                        : View.GONE));
+        panel.addView(meshVpnHint, vpnHintLp);
+
+        Button scanMeshQrBtn = button(R.string.mesh_scan_qr_button, false);
+        scanMeshQrBtn.setOnClickListener((View v) -> launchQrScanner());
+        panel.addView(scanMeshQrBtn);
 
         final EditText meshAddrInput = new EditText(this);
         meshAddrInput.setHint(R.string.mesh_addr_hint);

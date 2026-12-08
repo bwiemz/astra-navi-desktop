@@ -346,6 +346,9 @@ public struct CompanionState: Codable, Equatable, Sendable {
     public let vrmUrl: String?
     public let authenticatedSession: Bool
     public let welcomeBack: WelcomeBackSummary?
+    public let protocolVersion: Int?
+    public let minCompanionProtocolVersion: Int?
+    public let capabilities: [String]?
     public let timestamp: String
 
     enum CodingKeys: String, CodingKey {
@@ -370,6 +373,9 @@ public struct CompanionState: Codable, Equatable, Sendable {
         case vrmUrl
         case authenticatedSession
         case welcomeBack
+        case protocolVersion
+        case minCompanionProtocolVersion
+        case capabilities
         case timestamp
     }
 
@@ -395,6 +401,9 @@ public struct CompanionState: Codable, Equatable, Sendable {
         vrmUrl: String? = nil,
         authenticatedSession: Bool = false,
         welcomeBack: WelcomeBackSummary? = nil,
+        protocolVersion: Int? = nil,
+        minCompanionProtocolVersion: Int? = nil,
+        capabilities: [String]? = nil,
         timestamp: String = ""
     ) {
         self.mood = mood
@@ -418,6 +427,9 @@ public struct CompanionState: Codable, Equatable, Sendable {
         self.vrmUrl = vrmUrl
         self.authenticatedSession = authenticatedSession
         self.welcomeBack = welcomeBack
+        self.protocolVersion = protocolVersion
+        self.minCompanionProtocolVersion = minCompanionProtocolVersion
+        self.capabilities = capabilities
         self.timestamp = timestamp
     }
 
@@ -450,6 +462,9 @@ public struct CompanionState: Codable, Equatable, Sendable {
         vrmUrl = try c.decodeIfPresent(String.self, forKey: .vrmUrl)
         authenticatedSession = try c.decodeIfPresent(Bool.self, forKey: .authenticatedSession) ?? false
         welcomeBack = try c.decodeIfPresent(WelcomeBackSummary.self, forKey: .welcomeBack)
+        protocolVersion = try c.decodeIfPresent(Int.self, forKey: .protocolVersion)
+        minCompanionProtocolVersion = try c.decodeIfPresent(Int.self, forKey: .minCompanionProtocolVersion)
+        capabilities = try c.decodeIfPresent([String].self, forKey: .capabilities)
         timestamp = try c.decodeIfPresent(String.self, forKey: .timestamp) ?? ""
     }
 

@@ -1,16 +1,23 @@
 package app.astranavi.station;
 
 import java.io.IOException;
+import java.net.InetSocketAddress;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.security.cert.Certificate;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
+import java.util.Collections;
 import java.util.Locale;
 import java.util.regex.Pattern;
 import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SNIHostName;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLSocket;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
 
@@ -107,6 +114,82 @@ final class PinnedTls {
         }
     }
 
+    /**
+     * Opens a raw TLS {@link SSLSocket} strictly pinned to the paired Station's 64-hex DER SHA-256
+     * certificate fingerprint and validated private/mesh authority. Performs the TLS handshake and
+     * re-verifies the peer certificate pin before returning so zero application bytes are ever sent
+     * to an unpinned host.
+     */
+    static SSLSocket openPinnedSocket(
+            String address, String expectedHex, int connectTimeoutMs, int readTimeoutMs)
+            throws IOException, GeneralSecurityException {
+        if (!PrivateMeshValidator.isAllowedPrivateAuthority(address)) {
+            throw new IOException("Station address is not on the local network or private mesh.");
+        }
+        String normalized = PrivateMeshValidator.normalizeFingerprint(expectedHex);
+        if (normalized == null || !FINGERPRINT.matcher(normalized).matches()) {
+            throw new IOException("Pinned certificate fingerprint is missing.");
+        }
+        String rawHost = PrivateMeshValidator.extractHostFromAuthority(address);
+        String expectedHost =
+                PrivateMeshValidator.stripBrackets(rawHost).toLowerCase(Locale.ROOT);
+        int port = extractPortFromAuthority(address);
+        if (expectedHost.isEmpty() || port < 1 || port > 65535) {
+            throw new IOException("Station authority host or port is invalid.");
+        }
+
+        SSLContext ssl = SSLContext.getInstance("TLS");
+        ssl.init(null, new TrustManager[] {pinnedTrustManager(normalized)}, new SecureRandom());
+
+        SSLSocket socket = (SSLSocket) ssl.getSocketFactory().createSocket();
+        try {
+            socket.setTcpNoDelay(true);
+            if (PrivateMeshValidator.isTailscaleMagicDns(expectedHost)) {
+                SSLParameters params = socket.getSSLParameters();
+                params.setServerNames(Collections.singletonList(new SNIHostName(expectedHost)));
+                socket.setSSLParameters(params);
+            }
+            socket.connect(new InetSocketAddress(expectedHost, port), connectTimeoutMs);
+            socket.setSoTimeout(readTimeoutMs);
+            socket.startHandshake();
+            Certificate[] peerCerts = socket.getSession().getPeerCertificates();
+            if (peerCerts == null
+                    || peerCerts.length == 0
+                    || !(peerCerts[0] instanceof X509Certificate)) {
+                throw new CertificateException("Missing peer X.509 certificate after handshake.");
+            }
+            String actual = sha256Hex(((X509Certificate) peerCerts[0]).getEncoded());
+            if (!MessageDigest.isEqual(
+                    normalized.getBytes(StandardCharsets.US_ASCII),
+                    actual.getBytes(StandardCharsets.US_ASCII))) {
+                throw new CertificateException("Station certificate fingerprint mismatch.");
+            }
+            return socket;
+        } catch (IOException | GeneralSecurityException | RuntimeException err) {
+            try {
+                socket.close();
+            } catch (IOException ignored) {
+                // best-effort teardown
+            }
+            throw err;
+        }
+    }
+
+    private static int extractPortFromAuthority(String authority) {
+        if (authority == null || authority.isEmpty()) return -1;
+        int colon = authority.startsWith("[") ? authority.indexOf("]:") : authority.lastIndexOf(':');
+        if (colon < 0) return -1;
+        String portStr =
+                authority.startsWith("[")
+                        ? authority.substring(colon + 2)
+                        : authority.substring(colon + 1);
+        try {
+            return Integer.parseInt(portStr);
+        } catch (NumberFormatException err) {
+            return -1;
+        }
+    }
+
     static String sha256Hex(byte[] encoded) throws GeneralSecurityException {
         byte[] digest = MessageDigest.getInstance("SHA-256").digest(encoded);
         StringBuilder hex = new StringBuilder(64);
@@ -130,7 +213,9 @@ final class PinnedTls {
                 }
                 try {
                     String actual = sha256Hex(chain[0].getEncoded());
-                    if (!expectedHex.equals(actual)) {
+                    if (!MessageDigest.isEqual(
+                            expectedHex.getBytes(StandardCharsets.US_ASCII),
+                            actual.getBytes(StandardCharsets.US_ASCII))) {
                         throw new CertificateException("Station certificate fingerprint mismatch.");
                     }
                 } catch (CertificateException ce) {
