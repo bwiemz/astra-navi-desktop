@@ -585,6 +585,10 @@ interface ActiveDispatchTracker {
 const DEFAULT_HA_REQUEST_TIMEOUT_MS = 8_000;
 const MAX_HA_RESPONSE_BYTES = 128 * 1024;
 
+function createAbortError(message = "Home Assistant scene dispatch aborted."): Error {
+  return Object.assign(new Error(message), { name: "AbortError", code: "ABORT_ERR" });
+}
+
 function isAbortError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   return (
@@ -592,6 +596,30 @@ function isAbortError(error: unknown): boolean {
     (error as NodeJS.ErrnoException).code === "ABORT_ERR" ||
     error.message.includes("aborted")
   );
+}
+
+async function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    promise.catch(() => undefined);
+    throw createAbortError();
+  }
+  let onAbort: (() => void) | null = null;
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    onAbort = () => {
+      promise.catch(() => undefined);
+      reject(createAbortError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  abortPromise.catch(() => undefined);
+  try {
+    return await Promise.race([promise, abortPromise]);
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener("abort", onAbort);
+      onAbort = null;
+    }
+  }
 }
 
 async function dispatchHomeAssistantSceneTurnOn(params: {
@@ -637,21 +665,22 @@ async function dispatchHomeAssistantSceneTurnOn(params: {
     if (!pin) {
       throw new Error("Tailscale Home Assistant target strictly requires a 64-hex SHA-256 pin.");
     }
-    // Pre-validate DNS & Tailscale IP range via resolvePinnedTailscaleTarget (single DNS lookup,
+    // Pre-validate DNS & Tailscale IP range via resolvePinnedTailscaleTarget (raced against
+    // AbortSignal so slow DNS never delays < 50 ms handsOff/locked kill; single DNS lookup
     // memoized for requestPinnedTailscaleHttps to guarantee zero TOCTOU DNS rebinding).
-    const resolvedTs = await resolvePinnedTailscaleTarget(
-      `${endpointCheck.normalizedOrigin}${AMBIENT_HA_SCENE_TURN_ON_PATH}`,
-      pin,
-      {
-        ...(params.lookupAll ? { lookupAll: params.lookupAll } : {}),
-      },
+    const resolvedTs = await raceWithAbort(
+      resolvePinnedTailscaleTarget(
+        `${endpointCheck.normalizedOrigin}${AMBIENT_HA_SCENE_TURN_ON_PATH}`,
+        pin,
+        {
+          ...(params.lookupAll ? { lookupAll: params.lookupAll } : {}),
+        },
+      ),
+      params.signal,
     );
     const memoizedTsLookup: TailscaleLookupAllFn = async () => resolvedTs.addresses;
     if (params.signal.aborted) {
-      throw Object.assign(new Error("Home Assistant scene dispatch aborted."), {
-        name: "AbortError",
-        code: "ABORT_ERR",
-      });
+      throw createAbortError();
     }
 
     const pinnedTsKeys = new Set<string>(
@@ -750,13 +779,14 @@ async function dispatchHomeAssistantSceneTurnOn(params: {
     }
   }
 
-  // Route 2: Local Private LAN / Loopback with TOCTOU-free pinned DNS + 0-byte MITM TLS pin check.
-  const resolvedLan = await resolvePrivateLanTarget(endpointCheck, params.lookupAll);
+  // Route 2: Local Private LAN / Loopback with TOCTOU-free pinned DNS (raced against AbortSignal
+  // so slow .local/LAN DNS never delays < 50 ms handsOff/locked kill) + 0-byte MITM TLS pin check.
+  const resolvedLan = await raceWithAbort(
+    resolvePrivateLanTarget(endpointCheck, params.lookupAll),
+    params.signal,
+  );
   if (params.signal.aborted) {
-    throw Object.assign(new Error("Home Assistant scene dispatch aborted."), {
-      name: "AbortError",
-      code: "ABORT_ERR",
-    });
+    throw createAbortError();
   }
 
   const expectedPinBuf = resolvedLan.certSha256
@@ -1009,6 +1039,7 @@ export type AmbientEvaluationReason =
   | "unchanged"
   | "hysteresis-pending"
   | "debounced"
+  | "dispatch-in-flight"
   | "scene-not-mapped"
   | "invalid-scene"
   | "invalid-endpoint"
@@ -1117,6 +1148,7 @@ export class AmbientPresenceEngine {
   private readonly inFlightControllers = new Set<AbortController>();
   private readonly inFlightRequests = new Set<ClientRequest>();
   private readonly inFlightSockets = new Set<Socket>();
+  private dispatchInProgress = false;
 
   constructor(options: AmbientPresenceEngineOptions = {}) {
     this.getToken = options.getToken ?? (async () => null);
@@ -1400,58 +1432,22 @@ export class AmbientPresenceEngine {
       };
     }
 
-    // Fetch Bearer token strictly on-demand from OS keyring — never persisted in RAM config or disk.
-    let token: string | null;
-    try {
-      token = await this.getToken();
-    } catch (error) {
-      const rawMsg = error instanceof Error ? error.message : String(error);
+    // Fail closed on overlapping concurrent evaluateSignal() calls so parallel callers can NEVER
+    // bypass the mandatory >= 10 min debounce floor while a scene dispatch is already in flight.
+    if (this.dispatchInProgress) {
       return {
         triggered: false,
-        reason: "dispatch-failed",
+        reason: "dispatch-in-flight",
         targetState,
         currentState: this.currentState,
         sceneId: sceneCheck.sceneId,
-        error: redactAmbientHaSecrets(rawMsg),
-        at: this.now(),
+        remainingDebounceMs: this.debounceMs,
+        at: t,
       };
     }
 
-    // Re-check fail-closed gates immediately after async keyring lookup.
-    if (this.handsOff) {
-      return {
-        triggered: false,
-        reason: "hands-off",
-        targetState,
-        currentState: this.currentState,
-        aborted: true,
-        at: this.now(),
-      };
-    }
-    if (this.locked) {
-      return {
-        triggered: false,
-        reason: "locked",
-        targetState,
-        currentState: this.currentState,
-        aborted: true,
-        at: this.now(),
-      };
-    }
-
-    const cleanToken = typeof token === "string" ? token.trim() : "";
-    if (!cleanToken) {
-      return {
-        triggered: false,
-        reason: "missing-token",
-        targetState,
-        currentState: this.currentState,
-        sceneId: sceneCheck.sceneId,
-        error: `Home Assistant token missing from OS keyring (${AMBIENT_HA_SECRET_KEY}).`,
-        at: this.now(),
-      };
-    }
-
+    // Lock synchronously BEFORE any async work (keyring fetch, DNS lookup, TLS dial).
+    this.dispatchInProgress = true;
     const controller = new AbortController();
     this.inFlightControllers.add(controller);
     const tracker: ActiveDispatchTracker = {
@@ -1465,7 +1461,47 @@ export class AmbientPresenceEngine {
       },
     };
 
+    let cleanToken = "";
     try {
+      // Fetch Bearer token strictly on-demand from OS keyring (raced against AbortSignal so a
+      // slow keyring never delays < 50 ms handsOff/locked kill).
+      const token = await raceWithAbort(this.getToken(), controller.signal);
+
+      // Re-check fail-closed gates immediately after async keyring lookup.
+      if (this.handsOff) {
+        return {
+          triggered: false,
+          reason: "hands-off",
+          targetState,
+          currentState: this.currentState,
+          aborted: true,
+          at: this.now(),
+        };
+      }
+      if (this.locked) {
+        return {
+          triggered: false,
+          reason: "locked",
+          targetState,
+          currentState: this.currentState,
+          aborted: true,
+          at: this.now(),
+        };
+      }
+
+      cleanToken = typeof token === "string" ? token.trim() : "";
+      if (!cleanToken) {
+        return {
+          triggered: false,
+          reason: "missing-token",
+          targetState,
+          currentState: this.currentState,
+          sceneId: sceneCheck.sceneId,
+          error: `Home Assistant token missing from OS keyring (${AMBIENT_HA_SECRET_KEY}).`,
+          at: this.now(),
+        };
+      }
+
       const dispatch = await dispatchHomeAssistantSceneTurnOn({
         endpointUrl: this.homeAssistantUrl,
         certSha256: this.certSha256,
@@ -1539,10 +1575,11 @@ export class AmbientPresenceEngine {
         currentState: this.currentState,
         sceneId: sceneCheck.sceneId,
         aborted: isAbortError(error),
-        error: redactAmbientHaSecrets(rawMsg, [cleanToken]),
+        error: redactAmbientHaSecrets(rawMsg, cleanToken ? [cleanToken] : []),
         at: this.now(),
       };
     } finally {
+      this.dispatchInProgress = false;
       this.inFlightControllers.delete(controller);
     }
   }

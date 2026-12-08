@@ -1450,6 +1450,125 @@ describe("Phase 6 C-7: Opt-In Macro-Transition Ambient Home Assistant Engine", (
     });
   });
 
+  it("blocks concurrent overlapping evaluateSignal() calls so parallel callers can NEVER bypass >= 10 min debounce", async () => {
+    const ha = await startMockHomeAssistantHttpsServer();
+    const nowMs = 2_000_000;
+    const engine = new AmbientPresenceEngine({
+      enabled: true,
+      homeAssistantUrl: ha.url,
+      certSha256: ha.certPin,
+      hysteresisMs: 0,
+      scenes: {
+        gaming: "scene.battle_station",
+        focus: "scene.deep_focus",
+      },
+      getToken: async () => {
+        // Yield briefly to widen concurrency window across Promise.all
+        await new Promise((r) => setTimeout(r, 20));
+        return SAMPLE_HA_JWT;
+      },
+      now: () => nowMs,
+    });
+
+    const [first, second] = await Promise.all([
+      engine.evaluateSignal({
+        kind: "macro",
+        actorRole: "owner",
+        phonePresence: "home",
+        gameActive: true,
+        attentionState: "active",
+      }),
+      engine.evaluateSignal({
+        kind: "macro",
+        actorRole: "owner",
+        phonePresence: "home",
+        gameActive: false,
+        attentionState: "focus",
+      }),
+    ]);
+
+    expect(ha.requests).toHaveLength(1);
+    expect(first).toMatchObject({
+      triggered: true,
+      reason: "triggered",
+      currentState: "gaming",
+      sceneId: "scene.battle_station",
+    });
+    expect(second).toMatchObject({
+      triggered: false,
+      reason: "dispatch-in-flight",
+      targetState: "focus",
+    });
+
+    // Follow-up immediately after completion must still be debounced (< 10 min)
+    const after = await engine.evaluateSignal({
+      kind: "macro",
+      actorRole: "owner",
+      phonePresence: "home",
+      gameActive: false,
+      attentionState: "focus",
+    });
+    expect(after).toMatchObject({
+      triggered: false,
+      reason: "debounced",
+      remainingDebounceMs: AMBIENT_MIN_DEBOUNCE_MS,
+    });
+    expect(ha.requests).toHaveLength(1);
+  });
+
+  it("aborts hanging .local LAN and *.ts.net Tailscale DNS lookups in < 50 ms on setHandsOff(true) and setLocked(true)", async () => {
+    const samplePin = "B".repeat(64);
+    const hangingLookup = () => new Promise<never>(() => undefined);
+
+    // 1. Hanging .local LAN DNS aborted by setHandsOff(true) in < 50 ms
+    const lanDnsEngine = new AmbientPresenceEngine({
+      enabled: true,
+      homeAssistantUrl: "https://homeassistant.local:8123",
+      certSha256: samplePin,
+      hysteresisMs: 0,
+      scenes: { focus: "scene.focus" },
+      getToken: async () => SAMPLE_HA_JWT,
+      lookupAll: hangingLookup,
+    });
+    const lanPending = lanDnsEngine.evaluateSignal({
+      kind: "macro",
+      actorRole: "owner",
+      phonePresence: "home",
+      gameActive: false,
+      attentionState: "focus",
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    const tLan = performance.now();
+    lanDnsEngine.setHandsOff(true);
+    const lanRes = await lanPending;
+    expect(performance.now() - tLan).toBeLessThan(50);
+    expect(lanRes).toMatchObject({ triggered: false, reason: "hands-off", aborted: true });
+
+    // 2. Hanging Tailscale *.ts.net DNS aborted by setLocked(true) in < 50 ms
+    const tsDnsEngine = new AmbientPresenceEngine({
+      enabled: true,
+      homeAssistantUrl: "https://ha.tail42ab.ts.net:8123",
+      certSha256: samplePin,
+      hysteresisMs: 0,
+      scenes: { gaming: "scene.gaming" },
+      getToken: async () => SAMPLE_HA_JWT,
+      lookupAll: hangingLookup,
+    });
+    const tsPending = tsDnsEngine.evaluateSignal({
+      kind: "macro",
+      actorRole: "owner",
+      phonePresence: "home",
+      gameActive: true,
+      attentionState: "active",
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    const tTs = performance.now();
+    tsDnsEngine.setLocked(true);
+    const tsRes = await tsPending;
+    expect(performance.now() - tTs).toBeLessThan(50);
+    expect(tsRes).toMatchObject({ triggered: false, reason: "locked", aborted: true });
+  });
+
   it("exports keyring secret constant, redaction helpers, and unified createP6AmbientAndAncsSubsystems factory", async () => {
     expect(AMBIENT_HA_SECRET_KEY).toBe("ambientPresence.homeAssistantToken");
     expect(AMBIENT_HA_REDACTION_PATTERNS.length).toBeGreaterThanOrEqual(4);

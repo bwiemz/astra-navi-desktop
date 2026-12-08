@@ -1594,10 +1594,19 @@ export class PersistentDbusGattClient {
 
     await new Promise<void>((resolveStop) => {
       let done = false;
+      let killTimer: NodeJS.Timeout | null = null;
+      let finalTimer: NodeJS.Timeout | null = null;
       const finish = (): void => {
         if (done) return;
         done = true;
-        clearTimeout(killTimer);
+        if (killTimer !== null) {
+          clearTimeout(killTimer);
+          killTimer = null;
+        }
+        if (finalTimer !== null) {
+          clearTimeout(finalTimer);
+          finalTimer = null;
+        }
         resolveStop();
       };
 
@@ -1617,7 +1626,7 @@ export class PersistentDbusGattClient {
         return;
       }
 
-      const killTimer = setTimeout(() => {
+      killTimer = setTimeout(() => {
         if (child.exitCode === null) {
           try {
             child.kill("SIGKILL");
@@ -1626,7 +1635,7 @@ export class PersistentDbusGattClient {
           }
         }
         // Final bounded fallback in case kernel exit notification lags.
-        const finalTimer = setTimeout(finish, 250);
+        finalTimer = setTimeout(finish, 250);
         finalTimer.unref?.();
       }, this.stopTimeoutMs);
       killTimer.unref?.();
@@ -2218,10 +2227,26 @@ export class BluezAncsManager {
     for (const [devicePath, entry] of discoveredByDevice) {
       if (this.bluezDevices.has(devicePath) || this.attachingDevices.has(devicePath)) continue;
       this.attachingDevices.add(devicePath);
+      let startedNotif = false;
+      let startedData = false;
       try {
         await client.startNotify(entry.notificationSourcePath);
+        startedNotif = true;
+        if (!this.running || this.persistentClient !== client || this.isPaused) {
+          await client.stopNotify(entry.notificationSourcePath).catch(() => undefined);
+          continue;
+        }
         await client.startNotify(entry.dataSourcePath);
-        if (!this.running || this.persistentClient !== client) {
+        startedData = true;
+        // Re-verify running, unpaused, and that device + all ANCS chars are still present in managedObjects.
+        const currentSnapshot: ManagedObjectsTree = {};
+        for (const [p, ifaces] of this.managedObjects) {
+          currentSnapshot[p] = ifaces;
+        }
+        const stillPresent =
+          this.managedObjects.has(devicePath) &&
+          findBluezAncsCharacteristics(currentSnapshot).some((d) => d.devicePath === devicePath);
+        if (!this.running || this.persistentClient !== client || this.isPaused || !stillPresent) {
           await client.stopNotify(entry.notificationSourcePath).catch(() => undefined);
           await client.stopNotify(entry.dataSourcePath).catch(() => undefined);
           continue;
@@ -2262,6 +2287,12 @@ export class BluezAncsManager {
         this.attachTransport(transport);
         this.options.onDeviceAttached?.(entry);
       } catch (error) {
+        if (startedNotif) {
+          await client.stopNotify(entry.notificationSourcePath).catch(() => undefined);
+        }
+        if (startedData) {
+          await client.stopNotify(entry.dataSourcePath).catch(() => undefined);
+        }
         this.options.onError?.(error instanceof Error ? error : new Error(String(error)));
       } finally {
         this.attachingDevices.delete(devicePath);
