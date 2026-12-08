@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Astra Navi Desktop
+GenericName=Local-First AI Desktop Companion
+Comment=Local-first AI desktop companion with 3D VRM/MMD avatar and explicit permission gating.
+Exec=/usr/bin/astra-navi-desktop %U
+Icon=app.astranavi.Desktop
+Terminal=false
+Categories=Utility;
+StartupWMClass=astra-navi-desktop
+StartupNotify=true
+Keywords=AI;Assistant;Avatar;Companion;Local;Privacy;MCP;

@@ -1,0 +1,82 @@
+# Maintainer: Astra Navi Contributors <maintainers@astranavi.app>
+# Canonical App ID: app.astranavi.Desktop
+# Local-first AI desktop companion (MIT). Zero telemetry by default; no bundled multi-GB models.
+
+pkgname=astra-navi-desktop
+_upstream_ver='1.0.0-rc.1'
+pkgver=1.0.0.rc.1
+pkgrel=1
+pkgdesc='Local-first AI desktop companion with 3D VRM/MMD avatar, encrypted local memory, and explicit permission gating'
+arch=('x86_64' 'aarch64')
+url='https://github.com/bwiemz/astra-navi-desktop'
+license=('MIT')
+depends=(
+  'alsa-lib'
+  'gtk3'
+  'libnotify'
+  'libsecret'
+  'libxss'
+  'libxtst'
+  'nss'
+  'xdg-utils'
+)
+optdepends=(
+  'bubblewrap: rootless sandbox for opt-in local code plugins'
+  'fd: fast workspace file discovery'
+  'poppler: local PDF text extraction'
+  'ripgrep: fast workspace text search'
+)
+options=('!strip' '!debug')
+
+source=(
+  "app.astranavi.Desktop.desktop::https://raw.githubusercontent.com/bwiemz/astra-navi-desktop/v${_upstream_ver}/packaging/linux/app.astranavi.Desktop.desktop"
+  "app.astranavi.Desktop.metainfo.xml::https://raw.githubusercontent.com/bwiemz/astra-navi-desktop/v${_upstream_ver}/packaging/linux/app.astranavi.Desktop.metainfo.xml"
+  "LICENSE-${_upstream_ver}::https://raw.githubusercontent.com/bwiemz/astra-navi-desktop/v${_upstream_ver}/LICENSE"
+)
+source_x86_64=(
+  "astra-navi-desktop-${_upstream_ver}-x86_64.AppImage::https://github.com/bwiemz/astra-navi-desktop/releases/download/v${_upstream_ver}/Astra.Navi.Desktop-${_upstream_ver}.AppImage"
+)
+source_aarch64=(
+  "astra-navi-desktop-${_upstream_ver}-aarch64.AppImage::https://github.com/bwiemz/astra-navi-desktop/releases/download/v${_upstream_ver}/Astra.Navi.Desktop-${_upstream_ver}-arm64.AppImage"
+)
+
+sha256sums=(
+  'REPLACE_WITH_RELEASE_SHA256_LINUX_DESKTOP_ENTRY'
+  'REPLACE_WITH_RELEASE_SHA256_LINUX_METAINFO_XML'
+  'REPLACE_WITH_RELEASE_SHA256_LICENSE'
+)
+sha256sums_x86_64=('REPLACE_WITH_RELEASE_SHA256_LINUX_X86_64_APPIMAGE')
+sha256sums_aarch64=('REPLACE_WITH_RELEASE_SHA256_LINUX_AARCH64_APPIMAGE')
+
+prepare() {
+  cd "${srcdir}"
+  chmod +x "astra-navi-desktop-${_upstream_ver}-${CARCH}.AppImage"
+  rm -rf squashfs-root
+  "./astra-navi-desktop-${_upstream_ver}-${CARCH}.AppImage" --appimage-extract >/dev/null
+}
+
+package() {
+  install -dm755 "${pkgdir}/opt/${pkgname}"
+  cp -a "${srcdir}/squashfs-root/." "${pkgdir}/opt/${pkgname}/"
+  chmod -R go-w "${pkgdir}/opt/${pkgname}"
+
+  install -dm755 "${pkgdir}/usr/bin"
+  cat > "${pkgdir}/usr/bin/${pkgname}" <<'EOF'
+#!/usr/bin/env sh
+exec /opt/astra-navi-desktop/astra-navi-desktop "$@"
+EOF
+  chmod 755 "${pkgdir}/usr/bin/${pkgname}"
+
+  # Marker recognized by detectManagedDistributionChannel() so in-app updates auto-disable.
+  install -dm755 "${pkgdir}/usr/share/${pkgname}"
+  printf 'aur\n' > "${pkgdir}/usr/share/${pkgname}/.aur-managed"
+
+  install -Dm644 "${srcdir}/app.astranavi.Desktop.desktop" \
+    "${pkgdir}/usr/share/applications/app.astranavi.Desktop.desktop"
+  install -Dm644 "${srcdir}/app.astranavi.Desktop.metainfo.xml" \
+    "${pkgdir}/usr/share/metainfo/app.astranavi.Desktop.metainfo.xml"
+  install -Dm644 "${srcdir}/squashfs-root/resources/assets/icon.png" \
+    "${pkgdir}/usr/share/icons/hicolor/256x256/apps/app.astranavi.Desktop.png"
+  install -Dm644 "${srcdir}/LICENSE-${_upstream_ver}" \
+    "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}
