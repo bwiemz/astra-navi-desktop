@@ -24,6 +24,35 @@ export const ASTRA_PAIR_ALIAS_SERVICE = "_astranavi-pair._tcp.local";
 const MAX_MDNS_PACKET_BYTES = 1500;
 const MAX_DNS_LABELS = 128;
 
+export type PairPeerBackendKind = "llama-server" | "vllm" | "sglang" | "mlx";
+
+export const PAIR_PEER_BACKEND_KINDS: readonly PairPeerBackendKind[] = [
+  "llama-server",
+  "vllm",
+  "sglang",
+  "mlx",
+] as const;
+
+/**
+ * Capability descriptor strictly attested by the peer over pre-transmit 64-hex DER SHA-256
+ * pinned mTLS (`/v1/capabilities` or `/v1/models`), NEVER populated from unauthenticated mDNS TXT.
+ */
+export interface PairPeerCapabilities {
+  backend: PairPeerBackendKind;
+  supportsVision: boolean;
+  supportsAudioInput: boolean;
+  supportsMtp: boolean;
+  supportsPrefixCache: boolean;
+  /** 64-hex DER SHA-256 of the peer server certificate verified during the mTLS handshake. */
+  verifiedCertSha256: string;
+  verifiedAtMs: number;
+}
+
+export type PairPeerCapabilitiesDeclaration = Omit<
+  PairPeerCapabilities,
+  "verifiedCertSha256" | "verifiedAtMs"
+>;
+
 export interface PairPeerRecord {
   id: string;
   instanceName: string;
@@ -42,6 +71,10 @@ export interface PairPeerRecord {
   advertisedFingerprintSha256?: string;
   /** Shortened 16-hex fingerprint tail advertised in mDNS TXT (`fp=...`). */
   fingerprintTail?: string;
+  /**
+   * Peer inference capabilities verified exclusively over pinned mTLS (NEVER populated from mDNS TXT!).
+   */
+  verifiedCapabilities?: PairPeerCapabilities;
   /** True only when user explicitly marked this peer trusted for sensitive/private payloads. */
   fullMirrorTrusted: boolean;
   healthy: boolean;
@@ -96,6 +129,48 @@ export function fingerprintsEqual(actualHex: string, expectedHex: string): boole
   const b = normalizeSha256Hex(expectedHex);
   if (a.length !== 64 || b.length !== 64) return false;
   return timingSafeEqual(Buffer.from(a, "hex"), Buffer.from(b, "hex"));
+}
+
+function isPairPeerBackendKind(value: unknown): value is PairPeerBackendKind {
+  return (
+    value === "llama-server" ||
+    value === "vllm" ||
+    value === "sglang" ||
+    value === "mlx"
+  );
+}
+
+/**
+ * Strictly validates an mTLS-received peer capability payload and binds it to the
+ * pre-transmit verified 64-hex DER SHA-256 certificate digest of the peer.
+ */
+export function parseVerifiedPairCapabilities(
+  raw: unknown,
+  verifiedCertSha256: string,
+  verifiedAtMs = Date.now(),
+): PairPeerCapabilities | null {
+  const cleanCertSha = normalizeSha256Hex(verifiedCertSha256);
+  if (cleanCertSha.length !== 64) return null;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  if (!isPairPeerBackendKind(rec["backend"])) return null;
+  if (
+    typeof rec["supportsVision"] !== "boolean" ||
+    typeof rec["supportsAudioInput"] !== "boolean" ||
+    typeof rec["supportsMtp"] !== "boolean" ||
+    typeof rec["supportsPrefixCache"] !== "boolean"
+  ) {
+    return null;
+  }
+  return {
+    backend: rec["backend"],
+    supportsVision: rec["supportsVision"],
+    supportsAudioInput: rec["supportsAudioInput"],
+    supportsMtp: rec["supportsMtp"],
+    supportsPrefixCache: rec["supportsPrefixCache"],
+    verifiedCertSha256: cleanCertSha,
+    verifiedAtMs,
+  };
 }
 
 // --- DNS-SD mDNS Packet Encoding & Parsing for `_nvidia-pair._tcp.local` ---
@@ -399,13 +474,21 @@ export class PairMdnsDiscovery {
     const parsed = parsePairMdnsPacket(packet, this.now());
     if (!parsed) return null;
     const existing = this.peers.get(parsed.id);
+    const preservedCaps =
+      existing?.verifiedCapabilities &&
+      (!existing.certFingerprintSha256 ||
+        fingerprintsEqual(existing.verifiedCapabilities.verifiedCertSha256, existing.certFingerprintSha256))
+        ? existing.verifiedCapabilities
+        : undefined;
     this.peers.set(parsed.id, {
       ...parsed,
-      // Preserve ONLY explicit user trust & explicitly paired SHA-256 pin; never trust mDNS `fp=`.
+      // Preserve ONLY explicit user trust, explicitly paired SHA-256 pin, and prior mTLS-verified capabilities;
+      // NEVER trust mDNS TXT `fp=` or any unauthenticated capability claims!
       fullMirrorTrusted: existing?.fullMirrorTrusted ?? false,
       ...(existing?.certFingerprintSha256
         ? { certFingerprintSha256: existing.certFingerprintSha256 }
         : {}),
+      ...(preservedCaps ? { verifiedCapabilities: preservedCaps } : {}),
     });
     return this.peers.get(parsed.id) ?? null;
   }
@@ -414,18 +497,61 @@ export class PairMdnsDiscovery {
     if (!isPrivateLanHost(peer.address)) {
       throw new Error(`Refused non-LAN PAIR peer address "${peer.address}".`);
     }
-    this.peers.set(peer.id, { ...peer, models: [...peer.models] });
+    this.peers.set(peer.id, {
+      ...peer,
+      models: [...peer.models],
+      ...(peer.verifiedCapabilities
+        ? { verifiedCapabilities: { ...peer.verifiedCapabilities } }
+        : {}),
+    });
   }
 
   setPeerTrust(peerId: string, trust: { fullMirrorTrusted?: boolean; certFingerprintSha256?: string }): boolean {
     const existing = this.peers.get(peerId);
     if (!existing) return false;
+    const nextPin =
+      trust.certFingerprintSha256 !== undefined
+        ? normalizeSha256Hex(trust.certFingerprintSha256)
+        : existing.certFingerprintSha256;
+    const capsStillMatchPin =
+      existing.verifiedCapabilities &&
+      (!nextPin || fingerprintsEqual(existing.verifiedCapabilities.verifiedCertSha256, nextPin));
+    const { verifiedCapabilities: _oldCaps, ...restExisting } = existing;
+    void _oldCaps;
+    this.peers.set(peerId, {
+      ...restExisting,
+      ...(trust.fullMirrorTrusted !== undefined ? { fullMirrorTrusted: trust.fullMirrorTrusted } : {}),
+      ...(nextPin !== undefined ? { certFingerprintSha256: nextPin } : {}),
+      ...(capsStillMatchPin && existing.verifiedCapabilities
+        ? { verifiedCapabilities: existing.verifiedCapabilities }
+        : {}),
+    });
+    return true;
+  }
+
+  /**
+   * Records capabilities attested over pre-transmit pinned mTLS for an existing peer.
+   * Fails closed (returns `false`) if `verifiedCertSha256` is malformed or conflicts with
+   * the peer's pinned `certFingerprintSha256`.
+   */
+  recordVerifiedCapabilities(peerId: string, capabilities: PairPeerCapabilities): boolean {
+    const existing = this.peers.get(peerId);
+    if (!existing) return false;
+    const validated = parseVerifiedPairCapabilities(
+      capabilities,
+      capabilities.verifiedCertSha256,
+      capabilities.verifiedAtMs,
+    );
+    if (!validated) return false;
+    if (
+      existing.certFingerprintSha256 &&
+      !fingerprintsEqual(validated.verifiedCertSha256, existing.certFingerprintSha256)
+    ) {
+      return false;
+    }
     this.peers.set(peerId, {
       ...existing,
-      ...(trust.fullMirrorTrusted !== undefined ? { fullMirrorTrusted: trust.fullMirrorTrusted } : {}),
-      ...(trust.certFingerprintSha256 !== undefined
-        ? { certFingerprintSha256: normalizeSha256Hex(trust.certFingerprintSha256) }
-        : {}),
+      verifiedCapabilities: validated,
     });
     return true;
   }
@@ -447,11 +573,16 @@ export class PairMdnsDiscovery {
     return [...this.peers.values()];
   }
 
-  /** Selects the highest-scoring eligible LAN PAIR peer, respecting privacy scope and VRAM needs. */
+  /** Selects the highest-scoring eligible LAN PAIR peer, respecting privacy scope, VRAM, and mTLS-verified capabilities. */
   selectBestPeer(request: {
     model?: string;
     minVramMb?: number;
     privacy?: PrivacyScope;
+    requireVision?: boolean;
+    requireAudioInput?: boolean;
+    requireMtp?: boolean;
+    requirePrefixCache?: boolean;
+    preferredBackend?: PairPeerBackendKind;
   }): PairPeerRecord | null {
     this.pruneExpired();
     const sensitive =
@@ -467,9 +598,20 @@ export class PairMdnsDiscovery {
       if (sensitive && !peer.fullMirrorTrusted) continue;
       if ((request.minVramMb ?? 0) > 0 && peer.vramFreeMb < (request.minVramMb ?? 0)) continue;
 
+      const caps = peer.verifiedCapabilities;
+      if (request.requireVision && caps?.supportsVision !== true) continue;
+      if (request.requireAudioInput && caps?.supportsAudioInput !== true) continue;
+      if (request.requireMtp && caps?.supportsMtp !== true) continue;
+      if (request.requirePrefixCache && caps?.supportsPrefixCache !== true) continue;
+
       let score = peer.vramFreeMb / 512;
       if (request.model && peer.models.includes(request.model)) score += 100;
       if (peer.certFingerprintSha256) score += 10;
+      if (caps) {
+        if (request.preferredBackend && caps.backend === request.preferredBackend) score += 25;
+        if (caps.supportsPrefixCache) score += 5;
+        if (caps.supportsMtp) score += 5;
+      }
       if (score > bestScore) {
         bestScore = score;
         best = peer;
@@ -654,17 +796,75 @@ export class PairMtlsClient {
     });
   }
 
-  /** Probes a PAIR LAN peer's `/v1/models` endpoint over pinned mTLS. */
+  /** Probes a PAIR LAN peer's `/v1/models` endpoint over pre-transmit pinned mTLS. */
   async probePeer(
     peer: Pick<PairPeerRecord, "address" | "port" | "certFingerprintSha256">,
-  ): Promise<{ ok: boolean; models: string[]; serverCertSha256: string }> {
+  ): Promise<{
+    ok: boolean;
+    models: string[];
+    serverCertSha256: string;
+    capabilities?: PairPeerCapabilities;
+  }> {
     const res = await this.requestJson(peer, "GET", "/v1/models");
     const data = Array.isArray(res.json["data"]) ? (res.json["data"] as { id?: string }[]) : [];
     const models = data.map((m) => (typeof m.id === "string" ? m.id : "")).filter(Boolean);
+    const ok = res.status >= 200 && res.status < 300;
+    const capabilities = ok
+      ? parseVerifiedPairCapabilities(res.json["capabilities"], res.serverCertSha256)
+      : null;
     return {
-      ok: res.status >= 200 && res.status < 300,
+      ok,
       models,
       serverCertSha256: res.serverCertSha256,
+      ...(capabilities ? { capabilities } : {}),
+    };
+  }
+
+  /**
+   * Performs a pre-transmit 64-hex DER SHA-256 pinned mTLS capability handshake against the
+   * peer's `/v1/capabilities` endpoint (with fallback to `/v1/models`), returning validated
+   * `{ backend, supportsVision, supportsAudioInput, supportsMtp, supportsPrefixCache }`
+   * cryptographically bound to the verified server certificate digest.
+   */
+  async probePeerCapabilities(
+    peer: Pick<PairPeerRecord, "address" | "port" | "certFingerprintSha256">,
+  ): Promise<{
+    ok: boolean;
+    capabilities: PairPeerCapabilities | null;
+    models: string[];
+    serverCertSha256: string;
+  }> {
+    const capRes = await this.requestJson(peer, "GET", "/v1/capabilities");
+    if (capRes.status >= 200 && capRes.status < 300) {
+      const capObj =
+        capRes.json["capabilities"] !== undefined ? capRes.json["capabilities"] : capRes.json;
+      const capabilities = parseVerifiedPairCapabilities(capObj, capRes.serverCertSha256);
+      const rawModels = Array.isArray(capRes.json["models"])
+        ? (capRes.json["models"] as unknown[]).filter((m): m is string => typeof m === "string")
+        : [];
+      return {
+        ok: capabilities !== null,
+        capabilities,
+        models: rawModels,
+        serverCertSha256: capRes.serverCertSha256,
+      };
+    }
+
+    if (capRes.status === 404 || capRes.status === 405) {
+      const modelsProbe = await this.probePeer(peer);
+      return {
+        ok: modelsProbe.ok && Boolean(modelsProbe.capabilities),
+        capabilities: modelsProbe.capabilities ?? null,
+        models: modelsProbe.models,
+        serverCertSha256: modelsProbe.serverCertSha256,
+      };
+    }
+
+    return {
+      ok: false,
+      capabilities: null,
+      models: [],
+      serverCertSha256: capRes.serverCertSha256,
     };
   }
 
@@ -724,6 +924,8 @@ export async function startPairMtlsServer(options: {
   caCertPem?: string;
   allowedClientCertSha256: readonly string[];
   models: readonly string[];
+  /** Optional peer backend capabilities advertised exclusively over authenticated mTLS. */
+  capabilities?: PairPeerCapabilitiesDeclaration;
   maxBodyBytes?: number;
   onChatCompletion: (body: {
     model: string;
@@ -768,12 +970,29 @@ export async function startPairMtlsServer(options: {
         return;
       }
 
+      if (req.method === "GET" && req.url === "/v1/capabilities") {
+        if (!options.capabilities) {
+          res.writeHead(404, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "Capabilities endpoint not configured." }));
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ...options.capabilities,
+            models: [...options.models],
+          }),
+        );
+        return;
+      }
+
       if (req.method === "GET" && req.url === "/v1/models") {
         res.writeHead(200, { "content-type": "application/json" });
         res.end(
           JSON.stringify({
             object: "list",
             data: options.models.map((id) => ({ id, object: "model" })),
+            ...(options.capabilities ? { capabilities: options.capabilities } : {}),
           }),
         );
         return;
