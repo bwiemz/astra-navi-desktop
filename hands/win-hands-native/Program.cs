@@ -140,6 +140,33 @@ internal sealed record VolumeStateResult(int percent, bool muted);
 
 internal sealed record AudioStreamResult(string id, string app, string mediaName);
 
+internal sealed record UiaControlRect(int x, int y, int width, int height);
+
+internal sealed record UiaControlItem(
+    int n,
+    string kind,
+    string name,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? value,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? on,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? selected,
+    bool greyed,
+    bool focused,
+    bool hidden,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] UiaControlRect? rect,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? isPassword = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? redacted = null);
+
+internal sealed record UiaPressResult(
+    string kind,
+    string name,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? on = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? method = null);
+
+internal sealed record UiaFillResult(
+    string field,
+    string now,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? method = null);
+
 [JsonSourceGenerationOptions(WriteIndented = false)]
 [JsonSerializable(typeof(RpcRequest))]
 [JsonSerializable(typeof(RpcResponse))]
@@ -161,6 +188,11 @@ internal sealed record AudioStreamResult(string id, string app, string mediaName
 [JsonSerializable(typeof(GameStateResult))]
 [JsonSerializable(typeof(VolumeStateResult))]
 [JsonSerializable(typeof(AudioStreamResult[]))]
+[JsonSerializable(typeof(UiaControlRect))]
+[JsonSerializable(typeof(UiaControlItem))]
+[JsonSerializable(typeof(UiaControlItem[]))]
+[JsonSerializable(typeof(UiaPressResult))]
+[JsonSerializable(typeof(UiaFillResult))]
 [JsonSerializable(typeof(string))]
 internal partial class WinHandsJsonContext : JsonSerializerContext;
 
@@ -358,6 +390,9 @@ internal static class Program
                         "cursor_and_window",
                         "media_state",
                         "audio_pcm_probe",
+                        "controls",
+                        "press",
+                        "fill",
                         "shutdown",
                     ]);
                 byte[] replyBytes = JsonSerializer.SerializeToUtf8Bytes(reply, WinHandsJsonContext.Default.SubstrateHelloReply);
@@ -832,10 +867,6 @@ internal static class Program
                     OperatingSystem.IsWindows() ? "win32" : Environment.OSVersion.Platform.ToString().ToLowerInvariant());
                 return JsonSerializer.Serialize(ver, WinHandsJsonContext.Default.VersionResult);
             }
-            case "controls":
-            case "press":
-            case "fill":
-                throw new InvalidOperationException("UIA_FALLBACK");
         }
 
         if (!OperatingSystem.IsWindows())
@@ -848,7 +879,7 @@ internal static class Program
 }
 
 [SupportedOSPlatform("windows")]
-internal static class Win32Bridge
+internal static partial class Win32Bridge
 {
     private const uint MouseEventMove = 0x0001;
     private const uint MouseEventLeftDown = 0x0002;
@@ -1315,6 +1346,9 @@ internal static class Win32Bridge
         "layout" => HandleLayout(),
         "window-at" => HandleWindowAt(payload),
         "act" => HandleAct(payload),
+        "controls" => HandleControls(payload),
+        "press" => HandlePress(payload),
+        "fill" => HandleFill(payload),
         "pointer" => HandlePointer(payload),
         "keys" => HandleKeys(payload),
         "type" => HandleType(payload),
@@ -2208,22 +2242,46 @@ internal static class Win32Bridge
     private static string MapUiaControlType(int controlTypeId) => controlTypeId switch
     {
         50000 => "button",
+        50001 => "calendar",
         50002 => "checkbox",
         50003 => "combobox",
         50004 => "edit",
         50005 => "hyperlink",
+        50006 => "image",
         50007 => "listitem",
         50008 => "list",
+        50009 => "menu",
+        50010 => "menubar",
         50011 => "menuitem",
+        50012 => "progressbar",
         50013 => "radiobutton",
+        50014 => "scrollbar",
+        50015 => "slider",
+        50016 => "spinner",
+        50017 => "statusbar",
         50018 => "tab",
         50019 => "tabitem",
         50020 => "text",
+        50021 => "toolbar",
+        50022 => "tooltip",
+        50023 => "tree",
+        50024 => "treeitem",
         50025 => "custom",
         50026 => "group",
+        50027 => "thumb",
+        50028 => "datagrid",
+        50029 => "dataitem",
         50030 => "document",
+        50031 => "splitbutton",
         50032 => "window",
         50033 => "pane",
+        50034 => "header",
+        50035 => "headeritem",
+        50036 => "table",
+        50037 => "titlebar",
+        50038 => "separator",
+        50039 => "semanticzoom",
+        50040 => "appbar",
         _ => $"uia_{controlTypeId}",
     };
 
