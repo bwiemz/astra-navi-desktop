@@ -38,6 +38,11 @@ export const SEALED_CONFIG_PATHS: Readonly<Record<string, SecretKind>> = {
   "routing.gameModeLanFailover.apiKey": "string",
   "routing.gameModeLanFailover.clientKeyPem": "optional",
   "voice.expressiveGpuTts.authToken": "string",
+  "liveConnectors.email.password": "string",
+  "liveConnectors.email.bearerToken": "string",
+  "liveConnectors.caldav.password": "string",
+  "liveConnectors.caldav.bearerToken": "string",
+  "liveConnectors.github.token": "string",
 };
 
 /**

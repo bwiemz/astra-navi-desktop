@@ -247,6 +247,21 @@ export const FORBIDDEN_BUNDLE_FIELDS = [
   "audioPcm16Base64",
   "voiceReferenceWav",
   "voice_reference_wav",
+  // SA-8 Read-Only-First Live Personal Connectors credentials, private endpoints & local-only content.
+  "liveConnectors",
+  "live_connectors",
+  "imapPassword",
+  "jmapToken",
+  "caldavPassword",
+  "caldavToken",
+  "githubToken",
+  "githubPat",
+  "github_pat",
+  "vaultPath",
+  "vaultSnippets",
+  "emailBodies",
+  "emailDrafts",
+  "calendarDescriptions",
 ] as const;
 
 const RAW_AUDIO_FIELD_SET: ReadonlySet<string> = new Set([
@@ -645,6 +660,32 @@ export interface ConfigRedactionSource {
   customBrain?: {
     models?: readonly { baseUrl?: string | null }[];
   };
+  /** SA-8 Live Personal Connectors (Email, CalDAV, GitHub Triage, VaultRagIndex). */
+  liveConnectors?: {
+    email?: {
+      sessionUrl?: string | null;
+      imapHost?: string | null;
+      username?: string | null;
+      password?: string | null;
+      bearerToken?: string | null;
+      pinnedCertSha256?: string | null;
+    } | null;
+    caldav?: {
+      calendarUrl?: string | null;
+      username?: string | null;
+      password?: string | null;
+      bearerToken?: string | null;
+      pinnedCertSha256?: string | null;
+    } | null;
+    github?: {
+      apiBaseUrl?: string | null;
+      token?: string | null;
+      pinnedCertSha256?: string | null;
+    } | null;
+    vaultRag?: {
+      vaultPath?: string | null;
+    } | null;
+  } | null;
 }
 
 /**
@@ -735,6 +776,14 @@ export function collectConfigRedactionLists(
     ...(config.wasmPlugins?.kvSecrets ?? []),
     ...(config.wasmPlugins?.publisherKeys ?? []),
     ...(config.publisherKeys ?? []),
+    config.liveConnectors?.email?.password,
+    config.liveConnectors?.email?.bearerToken,
+    config.liveConnectors?.email?.pinnedCertSha256,
+    config.liveConnectors?.caldav?.password,
+    config.liveConnectors?.caldav?.bearerToken,
+    config.liveConnectors?.caldav?.pinnedCertSha256,
+    config.liveConnectors?.github?.token,
+    config.liveConnectors?.github?.pinnedCertSha256,
   ]);
 
   const isLoopbackHostname = (host: string): boolean => {
@@ -787,6 +836,16 @@ export function collectConfigRedactionLists(
     config.cloudProfileCard?.staticBio,
     options.stationUsername,
     ...(config.fleet?.machines ?? []).flatMap((m) => [m?.name, m?.host, m?.user]),
+    config.liveConnectors?.email?.sessionUrl,
+    nonLoopbackHost(config.liveConnectors?.email?.imapHost),
+    config.liveConnectors?.email?.username,
+    config.liveConnectors?.caldav?.calendarUrl,
+    config.liveConnectors?.caldav?.username,
+    config.liveConnectors?.github?.apiBaseUrl &&
+    config.liveConnectors.github.apiBaseUrl.trim().toLowerCase() !== "https://api.github.com"
+      ? config.liveConnectors.github.apiBaseUrl
+      : null,
+    config.liveConnectors?.vaultRag?.vaultPath,
     ...mcpRedaction.identifiers,
   ]);
 
@@ -1170,7 +1229,7 @@ export function redactSupportText(
   collectFullSpans(BINARY_OPUS_BLOB_RE, "[redacted-audio]", 3);
   collectGroup2Spans(/(--?(?:password|passwd|token|secret|api-key|key)[= ])(\S+)/gi, "[hidden]", 3);
   collectGroup2Spans(/(:\/\/[^\s/:@]+:)([^\s/@]+)@/g, "[hidden]", 3);
-  collectFullSpans(/\b(?:sk|pk|ghp|gho|github_pat|xox[abp]|hf)[-_][A-Za-z0-9_-]{16,}\b/g, "[hidden]", 3);
+  collectFullSpans(/\b(?:sk|pk|gh[pousr]|github_pat|xox[abp]|hf)[-_][A-Za-z0-9_-]{16,}\b/g, "[hidden]", 3);
   collectFullSpans(/\bastra_tok_[A-Za-z0-9_-]{16,}\b/g, "[hidden]", 3);
   collectFullSpans(
     /\bastra_(?:wasm|kv|ws|ide|bridge|pub|llama|tts|mcp)(?:_tok)?_[A-Za-z0-9_-]{12,}\b/g,
@@ -1493,7 +1552,7 @@ export function assertSupportBundleSafe(jsonText: string): void {
     throw new Error("Unsafe support bundle: private key material detected.");
   }
   if (
-    /\b(?:sk|pk|ghp|gho|github_pat|xox[abp]|hf)[-_][A-Za-z0-9_-]{16,}\b/.test(jsonText) ||
+    /\b(?:sk|pk|gh[pousr]|github_pat|xox[abp]|hf)[-_][A-Za-z0-9_-]{16,}\b/.test(jsonText) ||
     /\bastra_tok_[A-Za-z0-9_-]{16,}\b/.test(jsonText) ||
     /\bastra_(?:wasm|kv|ws|ide|bridge|pub|llama|tts|mcp)(?:_tok)?_[A-Za-z0-9_-]{12,}\b/.test(
       jsonText,

@@ -126,7 +126,10 @@ import {
 } from "./settingsSchema.ts";
 import { registerCloudCascadeIpc, resolveProbeApiKey } from "./settingsHandlers/cloudCascadeIpc.ts";
 import { registerCompanionSoulIpc } from "./settingsHandlers/companionSoulIpc.ts";
-import { registerConnectorsSyncIpc } from "./settingsHandlers/connectorsSyncIpc.ts";
+import {
+  registerConnectorsSyncIpc,
+  type ConnectorsSyncIpcHandle,
+} from "./settingsHandlers/connectorsSyncIpc.ts";
 import { registerDreamingIpc } from "./settingsHandlers/dreamingIpc.ts";
 import { registerMissionRecoveryIpc } from "./settingsHandlers/missionRecoveryIpc.ts";
 import { registerSecurityGrantsIpc } from "./settingsHandlers/securityGrantsIpc.ts";
@@ -413,6 +416,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
   const { config } = deps;
   const gameOnCard = (): Promise<string | null> =>
     deps.detectGameOnCard ? deps.detectGameOnCard() : cardGameOnCard();
+  let connectorsSyncHandle: ConnectorsSyncIpcHandle | null = null;
   let settingsWindow: BrowserWindow | null = null;
   let startAtLogin = false;
   let handsAbilities: SettingsView["hands"] = null;
@@ -1626,7 +1630,10 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     }
     if (patch.alwaysListening !== undefined) deps.sendToWindow("ui:listen", patch.alwaysListening);
     if (patch.speed !== undefined) await deps.createVoice();
-    if (patch.handsOff !== undefined) await deps.setHandsOff(patch.handsOff);
+    if (patch.handsOff !== undefined) {
+      connectorsSyncHandle?.notifyHandsOff(patch.handsOff === true);
+      await deps.setHandsOff(patch.handsOff);
+    }
     // Each of these can fail by itself (no helper, a port in use). One failing must not
     // keep the others, or the settings further down, from being applied; the first
     // failure is reported once everything else is done.
@@ -2373,11 +2380,13 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       attachedClient: deps.attachedClient,
     });
 
-    registerConnectorsSyncIpc({
+    connectorsSyncHandle = registerConnectorsSyncIpc({
       config,
       assertSettingsWindow,
       assertDataUnlocked,
       isDataLocked,
+      isHandsOff: () => config.value.handsOff === true,
+      sealedDataDir: () => deps.dataDir?.() || dataDir(),
       settingsView,
       connectorsViewNow,
       syncStatusViewNow,
