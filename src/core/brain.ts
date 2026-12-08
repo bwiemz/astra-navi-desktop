@@ -23,6 +23,7 @@ import type { ConversationArchive } from "./archive.ts";
 import {
   type CapabilityGrant,
   CapabilityGrantStore,
+  type GrantRevokeAllResult,
   type IssueCapabilityGrantInput,
 } from "./capabilityGrants.ts";
 import { CLAIM_CHECK, checkReply } from "./followThrough.ts";
@@ -56,6 +57,12 @@ import {
 } from "./exclusionPolicy.ts";
 import { scrubTextForCloud } from "./hybridPipeline.ts";
 import { withoutSecrets, type Learner, type ToolRecord } from "./learner.ts";
+import type { OmniAudioTransportEnvelope } from "./llamaServerBackend.ts";
+import {
+  buildAudioTaintContext,
+  scrubAudioBuffer,
+  type AudioTaintContext,
+} from "./omniAudioInput.ts";
 import type { EnvironmentFacts } from "./environment.ts";
 import {
   isOwnerRecallCue,
@@ -146,6 +153,11 @@ import { describeRecalled, type Recall } from "./recall.ts";
 import { desktopLayout } from "./desktop.ts";
 import { SCREEN_MARK } from "./watch.ts";
 import { createDesktopTools, type DesktopServices } from "./desktopTools.ts";
+import {
+  createDirectHandTools,
+  DIRECT_HAND_TOOLS,
+  type DirectHandsServices,
+} from "./directHands.ts";
 import { MORE_OF_THE_FILE, type Fleet, type Machine } from "./fleet.ts";
 import { FILE_TOO_LONG } from "./fleetRules.ts";
 import { createFleetTools } from "./fleetTools.ts";
@@ -207,6 +219,8 @@ export interface BrainDeps {
   ship?: ShipServices;
   /** Her hands inside other programs. */
   hands?: HandsServices;
+  /** Optional SA-6 direct safe read-only chat hands (`ide_context`, `browser_tab`, `summarize_lecture`). */
+  directHands?: DirectHandsServices;
   /** True when the phone link (KDE Connect) is installed. */
   phone?: boolean;
   /** Optional phone camera-borrow transport (Station TLS + optional KDE Connect handoff). */
@@ -359,6 +373,10 @@ export interface SendOptions {
   allowHistoryTransfer?: boolean;
   /** Use this model for this message's turn only; the task's own binding is back afterwards. */
   modelOverride?: TurnModelOverride;
+  /** Optional RAM-only `libmtmd` omni audio input (`VO-8a`). Always latches `audioTaint` and stays local-only. */
+  omniAudio?: OmniAudioTransportEnvelope | null;
+  /** Explicitly latches WhisperInject `audioTaint` on this turn (e.g. ambient/voice audio input). */
+  audioTaint?: boolean;
 }
 
 interface QueuedMessage {
@@ -392,6 +410,10 @@ interface QueuedMessage {
   allowHistoryTransfer?: boolean;
   /** A one-off model for this message's turn only (`--model`). */
   modelOverride?: TurnModelOverride;
+  /** Optional RAM-only `libmtmd` omni audio clip (`VO-8a`), scrubbed in `finally`. */
+  omniAudio?: OmniAudioTransportEnvelope | null;
+  /** Explicit WhisperInject `audioTaint` latch on this turn. */
+  audioTaint?: boolean;
   ticket?: TurnTicket;
 }
 
@@ -822,6 +844,7 @@ export class Brain {
   private nonPulseLanHandoffBlocked = false;
   private audioTaint = false;
   private contextPulseTaint = false;
+  private mcpTaint = false;
   private exclusionPolicyHit = false;
   /** Where the local-only data read this session came from (`connector:email`, ...). */
   private readonly sessionLocalOnlySources = new Set<string>();
@@ -987,19 +1010,52 @@ export class Brain {
     return this.quarantinedReader;
   }
 
+  /** Live server-side grant-issuance context (`SA-5b`): callers can NEVER bypass live handsOff/away/taint latches. */
+  getGrantIssuanceContext(): {
+    away: boolean;
+    handsOff: boolean;
+    readOutsideText: boolean;
+    audioTaint: boolean;
+    contextPulseTaint: boolean;
+    visualTaint: boolean;
+    mcpTaint: boolean;
+  } {
+    return {
+      away: this.turnAway,
+      handsOff: this.deps.config.value.handsOff === true,
+      readOutsideText: this.readOutsideText,
+      audioTaint: this.audioTaint,
+      contextPulseTaint: this.contextPulseTaint,
+      visualTaint:
+        this.visualTaint !== null || this.deps.desktop?.sight?.isVisuallyTainted?.() === true,
+      mcpTaint: this.mcpTaint || this.turnTools.some((rec) => rec.tool.startsWith("mcp:")),
+    };
+  }
+
   grantCapability(
     input: Omit<IssueCapabilityGrantInput, "taskId"> & { taskId?: string },
   ): CapabilityGrant {
     this.capabilityGrants ??= new CapabilityGrantStore({ home: this.deps.environment.home });
     const taskId = input.taskId ?? this.activeTaskId;
-    this.sessionTaskIds.add(taskId);
-    return this.capabilityGrants.issue({
+    const live = this.getGrantIssuanceContext();
+    const grant = this.capabilityGrants.issue({
       home: this.deps.environment.home,
       workspace: this.deps.environment.workspace,
       principal: this.principal,
       ...input,
       taskId,
+      ...(live.away || input.away === true ? { away: true } : {}),
+      ...(live.handsOff || input.handsOff === true ? { handsOff: true } : {}),
+      ...(live.readOutsideText || input.readOutsideText === true ? { readOutsideText: true } : {}),
+      ...(live.audioTaint || input.audioTaint === true ? { audioTaint: true } : {}),
+      ...(live.contextPulseTaint || input.contextPulseTaint === true
+        ? { contextPulseTaint: true }
+        : {}),
+      ...(live.visualTaint || input.visualTaint === true ? { visualTaint: true } : {}),
+      ...(live.mcpTaint || input.mcpTaint === true ? { mcpTaint: true } : {}),
     });
+    this.sessionTaskIds.add(taskId);
+    return grant;
   }
 
   private revokeAllSessionGrants(): void {
@@ -1020,6 +1076,15 @@ export class Brain {
 
   revokeTaskGrants(taskId?: string): number {
     return this.capabilityGrants?.revokeTask(taskId ?? this.activeTaskId, this.principal) ?? 0;
+  }
+
+  /** Synchronously clears all session allowances and capability grants (`< 1 ms`, `SA-5b`). */
+  revokeAllGrants(reason = "manual"): GrantRevokeAllResult {
+    this.allowedForChat.clear();
+    if (!this.capabilityGrants) {
+      return { revokedCount: 0, activeCount: 0, elapsedMs: 0, reason };
+    }
+    return this.capabilityGrants.revokeAll(reason);
   }
 
   completeTask(taskId?: string): number {
@@ -1156,6 +1221,8 @@ export class Brain {
         ? { allowHistoryTransfer: options.allowHistoryTransfer }
         : {}),
       ...(options.modelOverride !== undefined ? { modelOverride: options.modelOverride } : {}),
+      ...(options.omniAudio ? { omniAudio: options.omniAudio } : {}),
+      ...(options.audioTaint === true ? { audioTaint: true } : {}),
       ...(options.ticket ? { ticket: options.ticket } : {}),
     });
     return true;
@@ -1506,6 +1573,7 @@ export class Brain {
     this.readOutsideText = false;
     this.nonPulseOutsideText = false;
     this.contextPulseTaint = false;
+    this.mcpTaint = false;
     this.visualTaint = null;
 
     return {
@@ -1560,6 +1628,7 @@ export class Brain {
     this.nonPulseLanHandoffBlocked = false;
     this.audioTaint = false;
     this.contextPulseTaint = false;
+    this.mcpTaint = false;
     this.exclusionPolicyHit = false;
     this.sessionLocalOnlySources.clear();
     this.deps.engine.clearSessionLocalOnly?.();
@@ -2017,6 +2086,38 @@ export class Brain {
       // Latched again here: a new conversation may have begun since it was announced, and
       // this turn puts the text into whichever conversation is current.
       if (message.seenOnScreen) this.latchScreenSeen(message.seenOnScreen);
+      const latchOmniAudioTaint = (taint?: AudioTaintContext): void => {
+        const resolved =
+          taint ??
+          message.omniAudio?.taint ??
+          message.omniAudio?.payload?.taint ??
+          buildAudioTaintContext(
+            message.omniAudio?.source === "ambient" ? "ambient-audio" : "omni-audio-input",
+          );
+        this.audioTaint = true;
+        this.readOutsideText = true;
+        this.nonPulseOutsideText = true;
+        this.sessionReadLocalOnly = true;
+        this.sessionReadUntrustedLocalOnly = true;
+        this.lanOwnerHandoffBlocked = true;
+        this.nonPulseLanHandoffBlocked = true;
+        this.sessionLocalOnlySources.add(`audio:${resolved.source}`);
+        deps.engine.markSessionLocalOnly?.();
+      };
+      if (message.omniAudio || message.audioTaint === true) {
+        latchOmniAudioTaint();
+        if (message.omniAudio && deps.config.value.handsOff) {
+          message.omniAudio.payload?.scrub();
+          if (message.omniAudio.wavBytes) {
+            scrubAudioBuffer(message.omniAudio.wavBytes);
+          }
+          message.omniAudio = undefined;
+          this.openReply();
+          this.moodStream.push("Hands-off mode is active, so audio input is disabled.");
+          this.moodStream.flush();
+          return;
+        }
+      }
       if (message.outsideText && this.quarantinedReader) {
         this.readOutsideText = true;
         this.nonPulseOutsideText = true;
@@ -2051,6 +2152,10 @@ export class Brain {
       );
       const turnDataKinds = new Set<string>(["prompt"]);
       if (this.sessionReadLocalOnly) turnDataKinds.add("local-only");
+      if (this.audioTaint || message.omniAudio || message.audioTaint === true) {
+        turnDataKinds.add("local-only");
+        turnProvenance.add("outside_tainted");
+      }
       // An announcement carrying outside text (a notification, a job's output, a calendar
       // entry someone else wrote) is told by the local model: that text is local-only.
       if (message.outsideText) turnDataKinds.add("local-only");
@@ -2255,6 +2360,20 @@ export class Brain {
                   ? createFleetTools(host, deps.fleet)
                   : {}),
                 ...(deps.ship ? createShipTools(host, deps.ship) : {}),
+                ...(deps.directHands
+                  ? createDirectHandTools(host, {
+                      ...deps.directHands,
+                      onAudioTaint: (taint) => {
+                        this.audioTaint = true;
+                        this.readOutsideText = true;
+                        this.nonPulseOutsideText = true;
+                        this.lanOwnerHandoffBlocked = true;
+                        this.nonPulseLanHandoffBlocked = true;
+                        deps.engine.markSessionLocalOnly?.();
+                        deps.directHands?.onAudioTaint?.(taint);
+                      },
+                    })
+                  : {}),
               },
               deps.config.value.character.userAddress,
             );
@@ -3002,7 +3121,18 @@ export class Brain {
               ? Math.min(96, deps.config.value.thinkingTokens)
               : deps.config.value.thinkingTokens,
         },
-        ...({ beforeModelStep } as Record<string, unknown>),
+        ...({
+          beforeModelStep,
+          ...(message.omniAudio && !activeLocality?.leavesMachine
+            ? {
+                omniAudio: message.omniAudio,
+                handsOff: deps.config.value.handsOff,
+                onAudioTaint: (taint: AudioTaintContext) => {
+                  latchOmniAudioTaint(taint);
+                },
+              }
+            : {}),
+        } as Record<string, unknown>),
         onFunctionCallParamsChunk: (chunk) => {
           const check = paramGuard.pushChunk(chunk);
           if (!check.ok && !promptController.signal.aborted) {
@@ -3642,6 +3772,13 @@ export class Brain {
           console.warn("[brain] could not put the task's own model back:", error);
         }
       }
+      if (message.omniAudio) {
+        message.omniAudio.payload?.scrub();
+        if (message.omniAudio.wavBytes) {
+          scrubAudioBuffer(message.omniAudio.wavBytes);
+        }
+        message.omniAudio = undefined;
+      }
       this.turnDryRun = false;
       this.finishReply(turnDryRun);
     }
@@ -3993,11 +4130,21 @@ export class Brain {
     // A reply that read out notifications is not kept word for word either.
     const readOut = this.turnReadUnsaved || this.turnReadLocalOnly;
     if (archive && config.value.keepConversations && !message.event && !falseClaim && !readOut) {
+      const anyTaint =
+        this.readOutsideText ||
+        Boolean(this.visualTaint) ||
+        this.audioTaint ||
+        this.contextPulseTaint;
       void archive.add({
         at: new Date().toISOString(),
         said: withoutSecrets(message.text),
         reply: withoutSecrets(this.replyText),
         outside: this.readOutsideText,
+        ...(anyTaint ? { tainted: true } : {}),
+        ...(this.audioTaint ? { audioTaint: true } : {}),
+        ...(this.contextPulseTaint ? { contextPulseTaint: true } : {}),
+        ...(this.visualTaint ? { visualTaint: true } : {}),
+        sourceKind: "owner_chat",
       });
     }
     if (!learner || (message.event && !message.correction)) return;
@@ -4006,14 +4153,17 @@ export class Brain {
     // Never journal turns where an MCP tool actually ran (untrusted MCP tool outputs).
     if (turnCalledMcp) return;
     const turnOfferedMcp = this.offeredNow.some((name) => name.startsWith("mcp:"));
+    const learnerTainted = this.readOutsideText || this.audioTaint;
     learner.record({
       at: new Date().toISOString(),
       said: message.correction ? "(the same request, now carried out)" : message.text,
-      // Withhold the assistant reply whenever MCP schemas were offered (or outside text / false
-      // claim) so background learning still remembers what the USER typed even with `alwaysOffer`
-      // enabled, while untrusted MCP tool descriptions can never seed long-term memory.
-      reply: this.readOutsideText || turnOfferedMcp || falseClaim ? null : this.replyText,
+      // Withhold the assistant reply whenever MCP schemas were offered (or outside/audio taint /
+      // false claim) so background learning never seeds long-term memory from untrusted content.
+      reply: learnerTainted || turnOfferedMcp || falseClaim ? null : this.replyText,
       did: this.turnTools,
+      ...(learnerTainted
+        ? { readOutsideText: true, provenanceClass: "outside_tainted" as const }
+        : {}),
     });
   }
 
@@ -4255,6 +4405,11 @@ export class Brain {
         ...(this.visualTaint
           ? { visualTaint: true, visualTaintSource: this.visualTaint.source }
           : {}),
+        ...(this.audioTaint ? { audioTaint: true } : {}),
+        ...(this.contextPulseTaint ? { contextPulseTaint: true } : {}),
+        ...(this.mcpTaint || this.turnTools.some((rec) => rec.tool.startsWith("mcp:"))
+          ? { mcpTaint: true }
+          : {}),
         mcpSchemasOffered: this.offeredNow.some((name) => name.startsWith("mcp:")),
         userAddress: deps.config.value.character.userAddress,
         protectedFiles: deps.ship ? [deps.ship.deckLogFile] : [],
@@ -4406,13 +4561,20 @@ export class Brain {
         // What it returns stays on this computer (a memory, a notification, an agenda entry):
         // from now on every turn of this conversation stays on this machine, whatever model
         // the task is bound to, a one-turn override or consent, until a new conversation.
-        if (LOCAL_ONLY_RESULT_TOOLS.has(toolName)) {
+        if (
+          LOCAL_ONLY_RESULT_TOOLS.has(toolName) ||
+          toolName === DIRECT_HAND_TOOLS.ideContext ||
+          toolName === DIRECT_HAND_TOOLS.browserTab ||
+          toolName === DIRECT_HAND_TOOLS.summarizeLecture
+        ) {
           this.turnReadLocalOnly = true;
           this.sessionReadLocalOnly = true;
           this.sessionReadUntrustedLocalOnly = true;
           this.lanOwnerHandoffBlocked = true;
           this.nonPulseLanHandoffBlocked = true;
-          if (toolName === TOOLS.listenToPc) this.audioTaint = true;
+          if (toolName === TOOLS.listenToPc || toolName === DIRECT_HAND_TOOLS.summarizeLecture) {
+            this.audioTaint = true;
+          }
           deps.engine.markSessionLocalOnly?.();
         }
         if (
@@ -4443,6 +4605,7 @@ export class Brain {
             : {}),
         }),
       finished: (record) => {
+        if (record.tool.startsWith("mcp:")) this.mcpTaint = true;
         if (NEVER_SAVED.has(record.tool)) this.turnReadUnsaved = true;
         // An action that did not work is no action: a reminder whose time could not be
         // understood set nothing, and "timer set!" after it is as empty as with no call.

@@ -31,6 +31,7 @@ import type {
   DreamingWindowState,
   MemoryDreamer,
 } from "../../core/memoryDreamer.ts";
+import type { OpenLoopTracker } from "../../core/openLoops.ts";
 import {
   holdImportedPersona,
   runAgentMigration,
@@ -132,6 +133,7 @@ export interface SyncConnectorsHandlerDeps {
   getConnectorManager: () => MemoryConnectorManager | null;
   getScreenTimeline: () => ScreenTimelineConnector | null;
   getMemoryDreamer: () => MemoryDreamer | null;
+  getOpenLoops?: () => OpenLoopTracker | null;
   getSkillLoader: () => SkillMdLoader | null;
   getImportedSkillRecord: () => ImportedSkillRecord | null;
   getListenersStatus: () => ListenersRuntimeStatus;
@@ -1127,6 +1129,83 @@ export function createSyncConnectorsHandlers(
         return setDreamingEnabled(params["enabled"]);
       },
       "dreaming.run": () => runDreamingNow(),
+      "dreaming.journal.list": (params) => {
+        const dreamer = deps.getMemoryDreamer();
+        if (!dreamer) return [];
+        const memory = deps.getMemoryStore();
+        const exclusion = memory?.getExclusionPolicy();
+        const limit =
+          typeof params["limit"] === "number" && Number.isFinite(params["limit"])
+            ? Math.max(1, Math.min(200, Math.round(params["limit"])))
+            : 100;
+        const kind = typeof params["kind"] === "string" ? params["kind"] : undefined;
+        return dreamer
+          .getJournal()
+          .list({ limit, ...(kind ? { kind: kind as never } : {}) })
+          .map((entry) => {
+            const mem = entry.memoryId ? memory?.get(entry.memoryId) : undefined;
+            const excluded = mem !== undefined && exclusion?.isMemoryExcluded(mem) === true;
+            return {
+              ...entry,
+              ...(excluded
+                ? { summary: "Excluded memory", value: null, liveMemoryText: null }
+                : { liveMemoryText: mem?.text ?? null }),
+            };
+          });
+      },
+      "dreaming.journal.forget": async (params) => {
+        const entryId = typeof params["entryId"] === "string" ? params["entryId"].trim() : "";
+        if (!entryId) return { ok: false, tombstoned: false, error: 'Requires non-empty "entryId".' };
+        const dreamer = deps.getMemoryDreamer();
+        const memory = deps.getMemoryStore();
+        if (!dreamer || !memory) {
+          return { ok: false, tombstoned: false, error: "Dreaming journal is not initialized." };
+        }
+        const res = await dreamer.getJournal().forgetEntry(entryId, {
+          memory,
+          recall: deps.getRecall() ?? undefined,
+        });
+        if (!res.ok || !res.entry) return res;
+        const exclusion = memory.getExclusionPolicy();
+        const mem = res.entry.memoryId ? memory.get(res.entry.memoryId) : undefined;
+        const excluded = mem !== undefined && exclusion?.isMemoryExcluded(mem) === true;
+        return {
+          ...res,
+          entry: {
+            ...res.entry,
+            ...(excluded
+              ? { summary: "Excluded memory", value: null, liveMemoryText: null }
+              : { liveMemoryText: mem?.text ?? null }),
+          },
+        };
+      },
+      "dreaming.journal.restore": async (params) => {
+        const entryId = typeof params["entryId"] === "string" ? params["entryId"].trim() : "";
+        if (!entryId) return { ok: false, error: 'Requires non-empty "entryId".' };
+        const dreamer = deps.getMemoryDreamer();
+        const memory = deps.getMemoryStore();
+        if (!dreamer || !memory) {
+          return { ok: false, error: "Dreaming journal is not initialized." };
+        }
+        const res = await dreamer.getJournal().restoreEntry(entryId, {
+          memory,
+          openLoops: deps.getOpenLoops?.() ?? null,
+          recall: deps.getRecall() ?? undefined,
+        });
+        if (!res.ok || !res.entry) return res;
+        const exclusion = memory.getExclusionPolicy();
+        const mem = res.entry.memoryId ? memory.get(res.entry.memoryId) : undefined;
+        const excluded = mem !== undefined && exclusion?.isMemoryExcluded(mem) === true;
+        return {
+          ...res,
+          entry: {
+            ...res.entry,
+            ...(excluded
+              ? { summary: "Excluded memory", value: null, liveMemoryText: null }
+              : { liveMemoryText: mem?.text ?? null }),
+          },
+        };
+      },
       "skills.list": () => listSkills(),
       "skills.recordImported": async (params) => {
         await recordImportedSkills(parseImportedSkillEntries(params["skills"]));

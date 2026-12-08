@@ -97,8 +97,18 @@ import { SealedDocument } from "./sealedFile.ts";
 import { noteBroughtIn, notePlainCopyLeft, plainCopyIsHers } from "./sealedSince.ts";
 import { withoutSecrets } from "./secrets.ts";
 import { generateSelfSignedCertPem, writeSelfSignedCertFiles } from "./selfSignedCert.ts";
+import {
+  isAllowlistedSample2dRigAsset,
+  normalizeSample2dRigManifest,
+  SAMPLE_2D_RIG_ASSET_PREFIX,
+  SAMPLE_2D_RIG_ASSET_URLS,
+  SAMPLE_2D_RIG_MANIFEST,
+  type Sample2dRigAssetPath,
+} from "../shared/sample2dRig.ts";
 import { FRESH_AUTH_MAX_AGE_MS, StationAccount } from "./stationAccount.ts";
 import { stationPage } from "./stationPage.ts";
+import { STATION_SCRIPT } from "./stationPageScript.ts";
+import { STATION_STYLE } from "./stationPageStyle.ts";
 import {
   AUDIO_WORKLET_SCRIPT,
   COMPANION_CAPABILITIES,
@@ -377,13 +387,18 @@ export interface RevokeDeviceEverywhereResult {
   readonly hookNotified: boolean;
 }
 
+export interface StationSayOptions {
+  /** True when the remote turn originated from a Station voice/PTT route (`WhisperInject` audio taint). */
+  readonly audioTaint?: boolean;
+}
+
 export interface StationDeps {
   /** A private folder for the certificate, its key and the list of paired devices. */
   dir: string;
   port: number;
-  /** A message typed on another device. */
+  /** A message typed or spoken on another device. */
   /** Returning false means the message was not taken (she is too busy); the device is told so. */
-  onSay(text: string, device: PairedDevice): boolean;
+  onSay(text: string, device: PairedDevice, options?: StationSayOptions): boolean;
   onStop(device: PairedDevice): void;
   /** The last few exchanges, shown when a device connects. */
   recent?(): { said: string; reply: string; at: string }[];
@@ -475,6 +490,7 @@ export interface StationDeps {
   onPtt?(input: {
     transcript: string;
     device: PairedDevice;
+    audioTaint?: boolean;
   }): Promise<{ reply: string; mood?: Mood }> | { reply: string; mood?: Mood };
   /**
    * Optional zero-LLM fast voice command hook invoked on owner PTT requests BEFORE LLM dispatch.
@@ -1239,6 +1255,188 @@ const DOOR_PLACES_PER_ADDRESS = 12;
 const APP_PASS_MS = 2 * 60_000;
 const VOICE_TICKET_MS = 30_000;
 const MAX_VOICE_TICKETS = 32;
+
+export const STATION_SW_CACHE_NAME = "astra-station-shell-v5";
+export const STATION_SW_CACHE_PREFIX = "astra-station-shell-";
+export const STATION_SVG_SANDBOX_CSP = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
+
+export const STATION_SW_SHELL_ASSETS: readonly string[] = [
+  "/",
+  "/station-app.js",
+  "/station-app.css",
+  "/audio-worklet.js",
+  "/manifest.webmanifest",
+  "/apple-touch-icon.png",
+  ...SAMPLE_2D_RIG_ASSET_URLS,
+];
+
+export const STATION_SW_BYPASS_PREFIXES: readonly string[] = [
+  "/api/",
+  "/events",
+  "/say",
+  "/voice",
+  "/unlock",
+  "/approve",
+  "/deny",
+  "/pair",
+  "/mission",
+  "/alerts",
+  "/state",
+  "/handoff",
+  "/sign-in",
+  "/sign-out",
+  "/account",
+  "/reset",
+  "/stop",
+  "/traces",
+  "/app/",
+  "/app-pass",
+  "/handover",
+];
+
+/** Builds the versioned Cache API Service Worker script served at `GET /sw.js`. */
+export function buildStationServiceWorkerScript(): string {
+  const shellAssetsJson = JSON.stringify(STATION_SW_SHELL_ASSETS);
+  const bypassPrefixesJson = JSON.stringify(STATION_SW_BYPASS_PREFIXES);
+  return [
+    "(function () {",
+    '  "use strict";',
+    `  var CACHE_NAME = ${JSON.stringify(STATION_SW_CACHE_NAME)};`,
+    `  var CACHE_PREFIX = ${JSON.stringify(STATION_SW_CACHE_PREFIX)};`,
+    "  var PUSH_CONFIG = { pushEnabled: false };",
+    `  var SHELL_ASSETS = ${shellAssetsJson};`,
+    "  var SHELL_ASSET_SET = Object.create(null);",
+    "  for (var i = 0; i < SHELL_ASSETS.length; i += 1) {",
+    "    SHELL_ASSET_SET[SHELL_ASSETS[i]] = true;",
+    "  }",
+    `  var BYPASS_PREFIXES = ${bypassPrefixesJson};`,
+    "",
+    "  function hasSensitiveHeader(headers) {",
+    '    if (!headers || typeof headers.get !== "function") return false;',
+    "    return Boolean(",
+    '      headers.get("Authorization") ||',
+    '      headers.get("authorization") ||',
+    '      headers.get("X-Session") ||',
+    '      headers.get("x-session") ||',
+    '      headers.get("Cookie") ||',
+    '      headers.get("cookie")',
+    "    );",
+    "  }",
+    "",
+    "  function isBypassPath(pathname) {",
+    '    if (pathname === "/api") return true;',
+    "    for (var j = 0; j < BYPASS_PREFIXES.length; j += 1) {",
+    "      var prefix = BYPASS_PREFIXES[j];",
+    "      if (pathname === prefix || pathname.indexOf(prefix) === 0) return true;",
+    "    }",
+    "    return false;",
+    "  }",
+    "",
+    "  function notifyClientsOfflineShell(pathname) {",
+    '    if (!self.clients || typeof self.clients.matchAll !== "function") return;',
+    '    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then(function (list) {',
+    "      for (var k = 0; k < list.length; k += 1) {",
+    "        try {",
+    '          list[k].postMessage({ type: "astra-offline-shell", cached: true, path: pathname });',
+    "        } catch (e) { /* ignore detached window */ }",
+    "      }",
+    "    }).catch(function () {});",
+    "  }",
+    "",
+    '  self.addEventListener("install", function (event) {',
+    "    event.waitUntil(",
+    "      caches.open(CACHE_NAME).then(function (cache) {",
+    "        return Promise.all(",
+    "          SHELL_ASSETS.map(function (assetUrl) {",
+    '            return fetch(new Request(assetUrl, { cache: "no-cache", credentials: "omit" }))',
+    "              .then(function (res) {",
+    "                if (res && res.ok) return cache.put(assetUrl, res.clone());",
+    "              })",
+    "              .catch(function () {});",
+    "          })",
+    "        );",
+    "      }).then(function () {",
+    "        return self.skipWaiting();",
+    "      })",
+    "    );",
+    "  });",
+    "",
+    '  self.addEventListener("activate", function (event) {',
+    "    event.waitUntil(",
+    "      caches.keys().then(function (keys) {",
+    "        return Promise.all(",
+    "          keys.map(function (key) {",
+    "            if (key !== CACHE_NAME && (key.indexOf(CACHE_PREFIX) === 0 || key.length > 0)) {",
+    "              return caches.delete(key);",
+    "            }",
+    "            return Promise.resolve(false);",
+    "          })",
+    "        );",
+    "      }).then(function () {",
+    "        return self.clients.claim();",
+    "      })",
+    "    );",
+    "  });",
+    "",
+    '  self.addEventListener("fetch", function (event) {',
+    "    var req = event.request;",
+    "    // HARD SECURITY BYPASS: strictly bypass Cache API for any non-GET, cross-origin,",
+    "    // credential-bearing (Authorization / X-Session / Cookie), or API/dynamic route.",
+    '    if (!req || req.method !== "GET") return;',
+    "    var url = new URL(req.url);",
+    "    if (url.origin !== self.location.origin) return;",
+    "    if (hasSensitiveHeader(req.headers)) return;",
+    "    if (isBypassPath(url.pathname)) return;",
+    "    if (!SHELL_ASSET_SET[url.pathname]) return;",
+    "",
+    "    event.respondWith(",
+    "      fetch(req).then(function (networkRes) {",
+    '        if (networkRes && networkRes.ok && networkRes.type === "basic") {',
+    "          var copy = networkRes.clone();",
+    "          caches.open(CACHE_NAME).then(function (cache) {",
+    "            return cache.put(url.pathname, copy);",
+    "          }).catch(function () {});",
+    "        }",
+    "        return networkRes;",
+    "      }).catch(function () {",
+    "        return caches.open(CACHE_NAME).then(function (cache) {",
+    "          return cache.match(url.pathname).then(function (cached) {",
+    "            if (cached) {",
+    '              if (url.pathname === "/") notifyClientsOfflineShell(url.pathname);',
+    "              return cached;",
+    "            }",
+    '            return new Response("Offline shell asset unavailable.", {',
+    "              status: 503,",
+    '              headers: { "Content-Type": "text/plain; charset=utf-8" }',
+    "            });",
+    "          });",
+    "        });",
+    "      })",
+    "    );",
+    "  });",
+    "",
+    "  // W3C Web Push is strictly default-OFF (pushEnabled: false).",
+    '  // Even when enabled, only zero-prose { kind: "wake" } pings are permitted.',
+    '  self.addEventListener("push", function (event) {',
+    "    if (!PUSH_CONFIG.pushEnabled) return;",
+    "    var payload = null;",
+    "    try {",
+    "      payload = event.data ? event.data.json() : null;",
+    "    } catch (e) {",
+    "      payload = null;",
+    "    }",
+    '    if (!payload || payload.kind !== "wake") return;',
+    "    event.waitUntil(",
+    '      self.registration.showNotification("Astra Station", {',
+    '        body: "Open Astra Station to check for updates.",',
+    '        tag: "astra-wake"',
+    "      })",
+    "    );",
+    "  });",
+    "})();",
+    "",
+  ].join("\n");
+}
 
 const PLAIN_HEADERS = {
   "Cache-Control": "no-store",
@@ -2529,10 +2727,18 @@ export class Station {
     const route = `${request.method} ${path}`;
 
     if (route === "GET /") return this.sendPage(response);
+    if (route === "GET /station-app.js") return this.sendStationScript(response);
+    if (route === "GET /station-app.css") return this.sendStationStyle(response);
     if (route === "GET /manifest.webmanifest") return this.sendManifest(response);
     if (route === "GET /apple-touch-icon.png") return await this.sendTouchIcon(response);
     if (route === "GET /sw.js") return this.sendServiceWorker(response);
     if (route === "GET /audio-worklet.js") return this.sendAudioWorklet(response);
+    if (request.method === "GET" && path.startsWith(SAMPLE_2D_RIG_ASSET_PREFIX)) {
+      return await this.sendSample2dRigAsset(
+        response,
+        path.slice(SAMPLE_2D_RIG_ASSET_PREFIX.length),
+      );
+    }
     if (route === "POST /pair") return this.pair(request, response, address);
     if (route === "POST /api/federation") return this.receiveFederation(request, response);
     const pass = /^\/app\/([A-Za-z0-9_-]{20,64})\/(?:astra-navi|ai-chan)\.apk$/.exec(path)?.[1];
@@ -3383,7 +3589,7 @@ export class Station {
     }
     if (this.deps.onPtt) {
       this.broadcast({ type: "said", text: transcript, from: device.name });
-      const res = await this.deps.onPtt({ transcript, device: view });
+      const res = await this.deps.onPtt({ transcript, device: view, audioTaint: true });
       const reply = withoutSecrets(redactDataImageUris(res.reply)).slice(0, MAX_REPLY_KEPT_CHARS);
       const moodSnap = res.mood ? this.setMood(res.mood) : this.moodStateChannel.snapshot();
       this.broadcast({ type: "reply-start" });
@@ -3421,7 +3627,7 @@ export class Station {
           })
         : null;
 
-    if (!this.deps.onSay(transcript, view)) {
+    if (!this.deps.onSay(transcript, view, { audioTaint: true })) {
       if (waiterPromise) {
         const last = this.pttWaiters.pop();
         if (last) clearTimeout(last.timer);
@@ -4634,7 +4840,7 @@ export class Station {
         "default-src 'none'",
         `script-src 'nonce-${nonce}' 'self'`,
         "script-src-attr 'none'",
-        `style-src 'nonce-${nonce}'`,
+        `style-src 'nonce-${nonce}' 'self'`,
         "connect-src 'self' wss:",
         "manifest-src 'self'",
         "img-src 'self' blob:",
@@ -4648,7 +4854,7 @@ export class Station {
       "X-Frame-Options": "DENY",
       "Cross-Origin-Opener-Policy": "same-origin",
       "Cross-Origin-Resource-Policy": "same-origin",
-      Link: '</manifest.webmanifest>; rel="manifest", </apple-touch-icon.png>; rel="apple-touch-icon"',
+      Link: '</manifest.webmanifest>; rel="manifest", </apple-touch-icon.png>; rel="apple-touch-icon", </station-app.css>; rel="stylesheet", </station-app.js>; rel="preload"; as="script"',
     });
     response.end(stationPage(nonce));
   }
@@ -4699,23 +4905,111 @@ export class Station {
     response.end(iconBytes);
   }
 
-  private sendServiceWorker(response: ServerResponse): void {
-    // Strictly never caches credentials, tokens, sessions, or API calls; network pass-through only.
-    const swScript = [
-      'self.addEventListener("install", function () { self.skipWaiting(); });',
-      'self.addEventListener("activate", function (event) { event.waitUntil(self.clients.claim()); });',
-      'self.addEventListener("fetch", function (event) {',
-      '  if (event.request.method !== "GET") return;',
-      '  var url = new URL(event.request.url);',
-      '  if (url.origin !== self.location.origin) return;',
-      '  if (event.request.headers.get("authorization")) return;',
-      '  event.respondWith(fetch(event.request));',
-      "});",
-      "",
-    ].join("\n");
+  private sendStationScript(response: ServerResponse): void {
     response.writeHead(200, {
       ...PLAIN_HEADERS,
+      "Cache-Control": "no-cache",
       "Content-Type": "application/javascript; charset=utf-8",
+      "X-Content-Type-Options": "nosniff",
+      "Cross-Origin-Resource-Policy": "same-origin",
+      "Content-Length": Buffer.byteLength(STATION_SCRIPT),
+    });
+    response.end(STATION_SCRIPT);
+  }
+
+  private sendStationStyle(response: ServerResponse): void {
+    response.writeHead(200, {
+      ...PLAIN_HEADERS,
+      "Cache-Control": "no-cache",
+      "Content-Type": "text/css; charset=utf-8",
+      "X-Content-Type-Options": "nosniff",
+      "Cross-Origin-Resource-Policy": "same-origin",
+      "Content-Length": Buffer.byteLength(STATION_STYLE),
+    });
+    response.end(STATION_STYLE);
+  }
+
+  private async readSample2dRigAssetBytes(relPath: Sample2dRigAssetPath): Promise<Buffer | null> {
+    const segments = relPath.split("/");
+    const candidates = [
+      join(import.meta.dirname, "..", "..", "assets", "models", "sample-2d-rig", ...segments),
+      join(process.cwd(), "assets", "models", "sample-2d-rig", ...segments),
+    ];
+    for (const candidate of candidates) {
+      try {
+        return await readFileNoFollow(candidate);
+      } catch {
+        // try next lookup root
+      }
+    }
+    return null;
+  }
+
+  private async sendSample2dRigAsset(response: ServerResponse, rawRelPath: string): Promise<void> {
+    if (!isAllowlistedSample2dRigAsset(rawRelPath)) {
+      response.writeHead(404, {
+        ...PLAIN_HEADERS,
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cross-Origin-Resource-Policy": "same-origin",
+      });
+      response.end("Not found");
+      return;
+    }
+
+    const bytes = await this.readSample2dRigAssetBytes(rawRelPath);
+    if (rawRelPath === "rig.json") {
+      let parsed: unknown = undefined;
+      if (bytes) {
+        try {
+          parsed = JSON.parse(bytes.toString("utf8")) as unknown;
+        } catch {
+          parsed = undefined;
+        }
+      }
+      const manifest = normalizeSample2dRigManifest(parsed ?? SAMPLE_2D_RIG_MANIFEST);
+      const body = JSON.stringify(manifest);
+      response.writeHead(200, {
+        ...PLAIN_HEADERS,
+        "Cache-Control": "no-cache",
+        "Content-Type": "application/json; charset=utf-8",
+        "X-Content-Type-Options": "nosniff",
+        "Cross-Origin-Resource-Policy": "same-origin",
+        "Content-Length": Buffer.byteLength(body),
+      });
+      response.end(body);
+      return;
+    }
+
+    if (!bytes) {
+      response.writeHead(404, {
+        ...PLAIN_HEADERS,
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cross-Origin-Resource-Policy": "same-origin",
+      });
+      response.end("Not found");
+      return;
+    }
+
+    response.writeHead(200, {
+      ...PLAIN_HEADERS,
+      "Cache-Control": "no-cache",
+      "Content-Type": "image/svg+xml; charset=utf-8",
+      "Content-Security-Policy": STATION_SVG_SANDBOX_CSP,
+      "X-Content-Type-Options": "nosniff",
+      "Cross-Origin-Resource-Policy": "same-origin",
+      "Content-Length": bytes.byteLength,
+    });
+    response.end(bytes);
+  }
+
+  private sendServiceWorker(response: ServerResponse): void {
+    const swScript = buildStationServiceWorkerScript();
+    response.writeHead(200, {
+      ...PLAIN_HEADERS,
+      "Cache-Control": "no-cache",
+      "Content-Type": "application/javascript; charset=utf-8",
+      "X-Content-Type-Options": "nosniff",
+      "Cross-Origin-Resource-Policy": "same-origin",
       "Service-Worker-Allowed": "/",
       "Content-Length": Buffer.byteLength(swScript),
     });
@@ -5005,7 +5299,11 @@ export class Station {
     }
     if (this.deps.onPtt) {
       this.broadcast({ type: "said", text: transcript, from: turn.device.name });
-      const res = await this.deps.onPtt({ transcript, device: turn.device });
+      const res = await this.deps.onPtt({
+        transcript,
+        device: turn.device,
+        audioTaint: turn.auth.audioTaint,
+      });
       const reply = withoutSecrets(redactDataImageUris(res.reply)).slice(0, MAX_REPLY_KEPT_CHARS);
       this.broadcast({ type: "reply-start" });
       if (reply) this.broadcast({ type: "text", delta: reply });
@@ -5017,7 +5315,7 @@ export class Station {
         ...(audioChunks ? { audioChunks, codec: turn.codec } : {}),
       };
     }
-    if (this.deps.onSay(transcript, turn.device)) {
+    if (this.deps.onSay(transcript, turn.device, { audioTaint: turn.auth.audioTaint })) {
       this.broadcast({ type: "said", text: transcript, from: turn.device.name });
     }
     return { transcript };
@@ -5294,7 +5592,7 @@ export class Station {
       throw new Refusal(422, "I could not make out any words in that voice note.");
     }
     const text = transcribed.slice(0, MAX_SAY_CHARS);
-    if (!this.deps.onSay(text, publicView(device))) {
+    if (!this.deps.onSay(text, publicView(device), { audioTaint: true })) {
       throw new Refusal(429, "She already has a few messages waiting. Give her a moment.");
     }
     this.broadcast({ type: "said", text, from: device.name });

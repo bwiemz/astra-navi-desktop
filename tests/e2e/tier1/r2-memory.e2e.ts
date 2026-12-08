@@ -1515,6 +1515,7 @@ describe("R2 Owned Memory — Tier 1 Feature Coverage", () => {
         "outside_tainted",
         "peer_synced",
         "imported",
+        "passive_os_event",
       ]);
 
       const memFile = join(sb.dataDir, "memory.json");

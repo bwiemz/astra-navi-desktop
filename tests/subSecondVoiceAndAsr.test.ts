@@ -21,7 +21,6 @@ import {
 } from "../src/core/voice/listener.ts";
 import {
   LIGHTWEIGHT_CPU_TTS_CATALOG,
-  PhononStreamingTtsBackend,
   PocketTtsStreamingBackend,
 } from "../src/core/voice/onnxVoice.ts";
 import { Speaker } from "../src/core/voice/speaker.ts";
@@ -221,20 +220,16 @@ describe("Phase 3.2: faster-qwen3-tts / qwentts.cpp streaming, checkpoint roles,
   });
 });
 
-describe("Phase 3.2: Lightweight CPU TTS (Pocket TTS / Phonon) & Multilingual ASR (Qwen3-ASR / Moonshine v2)", () => {
-  it("streams CPU-only audio via PocketTtsStreamingBackend and PhononStreamingTtsBackend alongside Kokoro-82M", async () => {
+describe("Phase 3.2: Lightweight CPU TTS (Kyutai Pocket TTS / Kokoro-82M) & Multilingual ASR (Qwen3-ASR / Moonshine v2)", () => {
+  it("streams CPU-only audio via PocketTtsStreamingBackend alongside Kokoro-82M with dead Phonon removed", async () => {
     expect(LIGHTWEIGHT_CPU_TTS_CATALOG.map((c) => c.id)).toEqual([
-      "kokoro-82m",
       "pocket-tts",
-      "phonon",
+      "kokoro-82m",
     ]);
     expect(LIGHTWEIGHT_CPU_TTS_CATALOG.every((c) => c.vramMb === 0)).toBe(true);
 
     expect(
       () => new PocketTtsStreamingBackend({ endpointUrl: "https://evil.example.com/tts" }),
-    ).toThrow(/non-LAN/i);
-    expect(
-      () => new PhononStreamingTtsBackend({ endpointUrl: "http://1.1.1.1:8080" }),
     ).toThrow(/non-LAN/i);
 
     const tone = makeTone(24_000, 0.12, 240);
@@ -257,17 +252,6 @@ describe("Phase 3.2: Lightweight CPU TTS (Pocket TTS / Phonon) & Multilingual AS
     expect(pocketChunks.length).toBe(4);
     expect(capturedRefLen).toBe(36_000); // 1.0 s + default 0.5 s silence pad
     expect(pocket.vramBytes).toBe(0);
-
-    const phononPcm = Buffer.alloc(12);
-    phononPcm.writeInt16LE(7000, 0);
-    phononPcm.writeInt16LE(-7000, 2);
-    const phonon = new PhononStreamingTtsBackend({
-      endpointUrl: "http://127.0.0.1:9200",
-      fetchImpl: async () => new Response(phononPcm, { status: 200 }),
-    });
-    expect(phonon.supports("ja")).toBe(true);
-    const phononAudio = await phonon.synthesize("おはよう！", "ja");
-    expect(phononAudio.samples.length).toBe(6);
   });
 
   it("streams multilingual Qwen3-ASR-0.6B/1.7B (native SSE & vLLM OpenAI) and gates Moonshine v2 streaming partials", async () => {

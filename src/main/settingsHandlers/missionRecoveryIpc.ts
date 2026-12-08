@@ -53,6 +53,8 @@ export interface MissionRecoveryIpcDeps {
   contextPulse?: () => SemanticContextPulse | null;
   guidedCoach?: () => GuidedCoach | null;
   isFullscreenGameActive?: () => boolean;
+  acousticClassifierStatus?: () => Promise<AcousticClassifierStatusView> | AcousticClassifierStatusView;
+  setAcousticClassifierEnabled?: (enabled: boolean) => Promise<AcousticClassifierStatusView>;
 }
 
 export function registerMissionRecoveryIpc(deps: MissionRecoveryIpcDeps): void {
@@ -298,6 +300,7 @@ export function registerMissionRecoveryIpc(deps: MissionRecoveryIpcDeps): void {
       { ok: true; status: WindowsAgentPlatformStatus; view: SettingsView } | { ok: false; error: string }
     > => {
       assertSettingsWindow(event);
+      assertDataUnlocked("updating Windows ODR connector approval");
       const rec = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
       const connectorId =
         typeof rec["connectorId"] === "string" ? rec["connectorId"].trim().toLowerCase() : "";
@@ -633,6 +636,13 @@ export function registerMissionRecoveryIpc(deps: MissionRecoveryIpcDeps): void {
     "settings:acoustic-classifier-status",
     async (event): Promise<AcousticClassifierStatusView> => {
       assertSettingsWindow(event);
+      if (deps.acousticClassifierStatus) {
+        return deps.acousticClassifierStatus();
+      }
+      const remote = deps.attachedClient?.() ?? null;
+      if (remote) {
+        return remote.call<AcousticClassifierStatusView>("acoustic.status", {});
+      }
       return {
         enabled: config.value.hearing.acousticEvents === true,
         narrowedOnly: true,
@@ -653,6 +663,13 @@ export function registerMissionRecoveryIpc(deps: MissionRecoveryIpcDeps): void {
       const enabled = typeof raw === "boolean" ? raw : rec["enabled"] === true;
       if (enabled && config.value.handsOff) {
         throw new Error("Refused enabling AcousticEventClassifier while Hands-Off is active.");
+      }
+      if (deps.setAcousticClassifierEnabled) {
+        return deps.setAcousticClassifierEnabled(enabled);
+      }
+      const remote = deps.attachedClient?.() ?? null;
+      if (remote) {
+        return remote.call<AcousticClassifierStatusView>("acoustic.setEnabled", { enabled });
       }
       await config.update({
         hearing: {

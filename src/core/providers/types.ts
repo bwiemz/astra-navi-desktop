@@ -1,4 +1,5 @@
 import type { ChatHistoryItem, ChatSessionModelFunctions } from "node-llama-cpp";
+import type { AudioTaintContext } from "../omniAudioInput.ts";
 import { classifyInferenceEndpoint, type ChatSessionLike } from "../openaiBackend.ts";
 
 export type ProviderKind = "local-llama" | "mlx" | "openai" | "anthropic" | "gemini";
@@ -46,6 +47,8 @@ export interface ProviderResponse {
   locality: ProviderLocality;
   usage?: { inputTokens: number; outputTokens: number; estimatedCostUsd?: number };
   toolCalls?: { id: string; name: string; params: Record<string, unknown> }[];
+  /** Present when audio input was processed (WhisperInject `audioTaint` propagation). */
+  audioTaint?: AudioTaintContext;
 }
 
 export interface ProviderAdapter {

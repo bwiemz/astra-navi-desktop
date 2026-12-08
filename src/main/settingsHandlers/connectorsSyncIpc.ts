@@ -264,6 +264,13 @@ export function registerConnectorsSyncIpc(deps: ConnectorsSyncIpcDeps): void {
     "settings:clear-screen-timeline",
     async (event): Promise<{ ok: true; view: SettingsView }> => {
       assertSettingsWindow(event);
+      if (deps.assertDataUnlocked) {
+        deps.assertDataUnlocked("clearing the screen timeline");
+      } else if (deps.isDataLocked()) {
+        throw new Error(
+          "Her encrypted data is locked; unlock it before clearing the screen timeline.",
+        );
+      }
       deps.connectorManager?.()?.getScreenTimeline()?.clear();
       return { ok: true, view: settingsView() };
     },
@@ -277,6 +284,11 @@ export function registerConnectorsSyncIpc(deps: ConnectorsSyncIpcDeps): void {
       { ok: true; report: DreamingReport; view: SettingsView } | { ok: false; error: string }
     > => {
       assertSettingsWindow(event);
+      if (deps.assertDataUnlocked) {
+        deps.assertDataUnlocked("running memory dreaming");
+      } else if (deps.isDataLocked()) {
+        throw new Error("Her encrypted data is locked; unlock it before running memory dreaming.");
+      }
       if (!deps.runDreamingNow) {
         return { ok: false, error: "Idle dreaming runtime is not initialized." };
       }

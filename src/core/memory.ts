@@ -70,8 +70,32 @@ export const PROVENANCE_CLASSES = [
   "outside_tainted",
   "peer_synced",
   "imported",
+  "passive_os_event",
 ] as const;
 export type ProvenanceClass = (typeof PROVENANCE_CLASSES)[number];
+
+/**
+ * Granular source classification for archived turns and episodic records (`SA-4`).
+ * Only clean `"owner_chat"` (or legacy untainted turns with omitted `sourceKind`) may promote
+ * into verified long-term memories or structured triples during Dreaming 2.0.
+ */
+export const TURN_SOURCE_KINDS = [
+  "owner_chat",
+  "passive_os_event",
+  "imported",
+  "peer_synced",
+  "vault_rag",
+  "agent_inferred",
+] as const;
+export type TurnSourceKind = (typeof TURN_SOURCE_KINDS)[number];
+
+/** Source kinds strictly banned from Dreaming 2.0 promotion (MINJA defense). */
+export const UNTRUSTED_DREAMING_SOURCE_KINDS: ReadonlySet<TurnSourceKind> = new Set([
+  "passive_os_event",
+  "imported",
+  "peer_synced",
+  "vault_rag",
+]);
 
 export type MemoryContractErrorCode =
   | "TAINTED_WRITE_BLOCKED"
@@ -134,8 +158,12 @@ export const SET_ASIDE_REASONS = [
   "superseded",
   "replaced_by_owner",
   "owner_kept_other",
+  "actr_decay",
 ] as const;
 export type SetAsideReason = (typeof SET_ASIDE_REASONS)[number];
+
+/** Sentinel marker stored in `reviewDismissed` when the owner restores an ACT-R decayed memory. */
+export const ACTR_RESTORED_SENTINEL = "__actr_restored__";
 
 /**
  * How long a set-aside note is kept, restorable, before it is forgotten for real (the way
@@ -532,13 +560,15 @@ export function isUntrustedOrLocalOnlyMemory(
     "trust" | "tainted" | "classification" | "connectorKind" | "provenanceClass" | "quarantined" | "tags" | "source"
   > & { kind?: Memory["kind"] },
 ): boolean {
+  const inferred = inferProvenanceClass({ ...memory, kind: memory.kind ?? "fact" });
   return (
     memory.quarantined === true ||
     memory.tainted === true ||
     memory.trust === "untrusted" ||
     memory.classification === "local-only" ||
     memory.connectorKind !== undefined ||
-    inferProvenanceClass({ ...memory, kind: memory.kind ?? "fact" }) === "outside_tainted" ||
+    inferred === "outside_tainted" ||
+    inferred === "passive_os_event" ||
     hasConnectorOrLocalOnlyTag(memory.tags)
   );
 }
@@ -594,10 +624,13 @@ export function assertMemoryWriteAllowed(policy: MemoryWritePolicyInput): Proven
     );
   }
   const provenanceClass = resolveIncomingProvenance(policy);
-  if (provenanceClass === "outside_tainted" && policy.ownerConfirmed !== true) {
+  if (
+    (provenanceClass === "outside_tainted" || provenanceClass === "passive_os_event") &&
+    policy.ownerConfirmed !== true
+  ) {
     throw new MemoryContractError(
       "TAINTED_WRITE_BLOCKED",
-      "Blocked persisting outside_tainted memory without explicit owner confirmation.",
+      `Blocked persisting ${provenanceClass} memory without explicit owner confirmation.`,
     );
   }
   const normSubj = policy.subject ? normalizeEntity(policy.subject) : "";
@@ -2811,6 +2844,11 @@ export class MemoryStore {
       };
       dismiss(memory, cause.id);
       dismiss(cause, memory.id);
+    } else if (record.how === "actr_decay") {
+      // Restored from ACT-R decay archival: protect from immediate re-archival on future passes.
+      memory.reviewDismissed = [
+        ...new Set([...(memory.reviewDismissed ?? []), ACTR_RESTORED_SENTINEL]),
+      ].slice(-64);
     }
 
     const db = this.graphDb();

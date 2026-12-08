@@ -21,6 +21,7 @@ import type {
   DailyRitualsSettingsPatch,
   DailyRitualsStatusView,
   DiskSpaceCheckView,
+  DreamingJournalEntryView,
   EncryptionRecoveryStatusView,
   HardwareRecommendationView,
   ListenerTargetId,
@@ -83,8 +84,13 @@ import type {
 import type {
   CallHushingState,
   ExpressiveGpuTtsStatus,
+  LiveRoomCalibrationView,
   MicDevicePreference,
   MicHotplugState,
+  PipeWireAecStatusView,
+  PipeWireAecToggleRequest,
+  VoiceStudioPackBuildRequest,
+  VoiceStudioPackResultView,
 } from "../shared/nativeVoiceIpc.ts";
 import type {
   PrivateMeshDiscoveryResult,
@@ -381,6 +387,19 @@ const bridge: SettingsBridge = {
     ipcRenderer.invoke("settings:run-dreaming") as Promise<
       { ok: true; report: DreamingReport; view: SettingsView } | { ok: false; error: string }
     >,
+  listDreamingJournal: (options?: { limit?: number; kind?: string }) =>
+    ipcRenderer.invoke("settings:dreaming-journal-list", options ?? {}) as Promise<
+      DreamingJournalEntryView[]
+    >,
+  forgetDreamingJournalEntry: (entryId: string) =>
+    ipcRenderer.invoke("settings:dreaming-journal-forget", { entryId }) as Promise<
+      | { ok: true; entry: DreamingJournalEntryView; tombstoned: boolean; view: SettingsView }
+      | { ok: false; error: string }
+    >,
+  restoreDreamingJournalEntry: (entryId: string) =>
+    ipcRenderer.invoke("settings:dreaming-journal-restore", { entryId }) as Promise<
+      { ok: true; entry: DreamingJournalEntryView; view: SettingsView } | { ok: false; error: string }
+    >,
   listSkills: () => ipcRenderer.invoke("settings:list-skills") as Promise<SkillIndexEntry[]>,
   checkConnectivity: () =>
     ipcRenderer.invoke("settings:check-connectivity") as Promise<{
@@ -609,6 +628,18 @@ const bridge: SettingsBridge = {
     ipcRenderer.invoke("voice:call-hushing-state") as Promise<CallHushingState | null>,
   getExpressiveTtsStatus: () =>
     ipcRenderer.invoke("voice:expressive-tts-status") as Promise<ExpressiveGpuTtsStatus | null>,
+  getPipeWireAecStatus: () =>
+    ipcRenderer.invoke("voice:pipewire-aec-status") as Promise<PipeWireAecStatusView>,
+  togglePipeWireAec: (req: PipeWireAecToggleRequest) =>
+    ipcRenderer.invoke("voice:pipewire-aec-toggle", req) as Promise<PipeWireAecStatusView>,
+  runLiveRoomCalibration: () =>
+    ipcRenderer.invoke("voice:live-room-calibration-run") as Promise<LiveRoomCalibrationView>,
+  buildVoiceStudioPack: (req: VoiceStudioPackBuildRequest) =>
+    ipcRenderer.invoke("voice:studio-pack-build", req) as Promise<VoiceStudioPackResultView>,
+  validateVoiceStudioPack: (packDir: string) =>
+    ipcRenderer.invoke("voice:studio-pack-validate", {
+      packDir,
+    }) as Promise<VoiceStudioPackResultView>,
   tailscaleMesh: {
     discover: () =>
       ipcRenderer.invoke("tailscale-mesh:discover") as Promise<PrivateMeshDiscoveryResult>,

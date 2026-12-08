@@ -53,6 +53,10 @@ export interface LoadedVrmRig {
   stepSpringBones(dt: number, externalForce?: readonly [number, number, number]): void;
   /** Syncs directional/ambient stage lighting uniforms into all single-pass MToon materials. */
   updateLighting(lighting: MtoonLightingUniforms | null): void;
+  /** Advances MToon 1.0 UV animation time across all materials. */
+  setMaterialTime(timeSec: number): void;
+  /** Updates eye-highlight catchlight UV parallax on eye/iris/cornea MToon materials (`EM-1B`). */
+  setEyeHighlightParallax(offsetX: number, offsetY: number, intensity?: number): void;
   /** Applies custom outline / specular / rim toon overrides cleanly. */
   applyShaderPreset(preset: {
     specularScale?: number;
@@ -413,6 +417,9 @@ export async function loadVrmIntoScene(
           if (typeof prim.material === "number" && materials[prim.material]) {
             mesh.material = materials[prim.material] ?? null;
             const mtoonHandle = mtoonMaterials[prim.material];
+            if (mtoonHandle && mtoonHandle.config.renderQueueOffsetNumber !== 0) {
+              mesh.alphaIndex = mtoonHandle.config.renderQueueOffsetNumber;
+            }
             if (mtoonHandle && mtoonHandle.config.outlineWidth > 0) {
               mesh.renderOutline = true;
               mesh.outlineWidth = mtoonHandle.config.outlineWidth;
@@ -700,6 +707,18 @@ export async function loadVrmIntoScene(
       }
     };
 
+    const setMaterialTime = (timeSec: number): void => {
+      for (const handle of mtoonMaterials) {
+        handle.setTime(timeSec);
+      }
+    };
+
+    const setEyeHighlightParallax = (offsetX: number, offsetY: number, intensity = 0.75): void => {
+      for (const handle of mtoonMaterials) {
+        handle.setEyeHighlightParallax(offsetX, offsetY, intensity);
+      }
+    };
+
     const applyShaderPreset = (preset: {
       specularScale?: number;
       rimLight?: number;
@@ -749,6 +768,8 @@ export async function loadVrmIntoScene(
       resetAllHumanoidBones,
       stepSpringBones,
       updateLighting,
+      setMaterialTime,
+      setEyeHighlightParallax,
       applyShaderPreset,
       dispose,
     };

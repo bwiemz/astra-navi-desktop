@@ -13,6 +13,15 @@ import {
   safePercentDecode,
 } from "./riskRules.ts";
 
+/** Three-choice Trust Ladder decision (`SA-5b`). */
+export type TrustLadderChoice = "allow_once" | "allow_scoped" | "deny";
+
+/** Locality scope for scoped grants: strictly `pc-local` (never peer-transferable or remote). */
+export type GrantLocality = "pc-local";
+
+/** Origin of the caller requesting or exercising a grant. */
+export type GrantCallerOrigin = "pc-local" | "mobile" | "remote" | "peer";
+
 export interface CapabilityGrant {
   grantId: string;
   taskId: string;
@@ -26,10 +35,18 @@ export interface CapabilityGrant {
   revoked: boolean;
   createdAt: number;
   reason?: string;
+  /** Strictly `pc-local`: grants are never transferable across peers or usable remotely (`SA-5b`). */
+  locality: GrantLocality;
+  /** Always `false`: grants can never be exported or synced to another device (`SA-5b`). */
+  transferable: false;
+  /** `"scoped"` for Trust Ladder `Allow Scoped` grants (`<= 30m`, `<= 20 calls`, zero taint bypass). */
+  trustTier?: "scoped" | "legacy";
   /**
-   * Default false. Even when true, grants NEVER bypass hard blocks (`handsOff`, `away`,
-   * `sequenceGuard`, `visualTaint`, `isPrivatePath`, `protectedFiles`, `"sensitive"`/`"broad"`
-   * commands, `clipboard > 600` under `readOutsideText`, or outbound network/exfil tools).
+   * Default false. Even when true (legacy read-only grants only — forbidden on `"scoped"` grants),
+   * grants NEVER bypass hard blocks (`handsOff`, `away`, `locked`, `sequenceGuard`, `visualTaint`,
+   * `audioTaint`, `contextPulseTaint`, `mcpTaint`, `isPrivatePath`, `protectedFiles`,
+   * `"sensitive"`/`"broad"` commands, `clipboard > 600` under `readOutsideText`, or outbound
+   * network/exfil tools).
    */
   allowUnderReadOutsideText?: boolean;
 }
@@ -41,14 +58,29 @@ export interface IssueCapabilityGrantInput {
   tools: readonly string[];
   pathGlobs?: readonly string[];
   mcpTools?: readonly string[];
-  /** Relative TTL in ms (used when `expiresAt` is omitted). Defaults to 1 hour if neither is set. */
+  /** Relative TTL in ms (used when `expiresAt` is omitted). Defaults to 1 hour (15m for scoped). */
   ttlMs?: number;
   /** Absolute epoch ms expiration timestamp. */
   expiresAt?: number;
-  /** Maximum number of executions allowed before exhaustion (default 50). */
+  /** Maximum number of executions allowed before exhaustion (default 50; clamped to 20 for scoped). */
   maxInvocations?: number;
   reason?: string;
   allowUnderReadOutsideText?: boolean;
+  /** Optional Trust Ladder tier. `"scoped"` enforces `<= 30m` TTL, `<= 20` calls, `pc-local`, no taint bypass. */
+  trustTier?: "scoped" | "legacy";
+  /** Caller locality origin. Anything other than `"pc-local"` is unconditionally refused (`SA-5b`). */
+  callerOrigin?: GrantCallerOrigin;
+  /** Refuse issuance while away / remote / hands-off / vault-locked (`SA-5b`). */
+  away?: boolean;
+  remote?: boolean;
+  handsOff?: boolean;
+  vaultLocked?: boolean;
+  /** Refuse scoped grant issuance while any taint latch is active (`SA-5b`). */
+  readOutsideText?: boolean;
+  audioTaint?: boolean;
+  contextPulseTaint?: boolean;
+  visualTaint?: boolean;
+  mcpTaint?: boolean;
   /** Optional home/workspace context used to canonicalize relative or `~/` globs at issue time. */
   home?: string;
   workspace?: string;
@@ -64,14 +96,49 @@ export interface CapabilityGrantQuery {
   /** True when the tool accepts filesystem paths and every path must be bound by `pathGlobs`. */
   requiresPathMatch?: boolean;
   readOutsideText?: boolean;
+  audioTaint?: boolean;
+  contextPulseTaint?: boolean;
+  visualTaint?: boolean;
+  mcpTaint?: boolean;
+  away?: boolean;
+  handsOff?: boolean;
+  locked?: boolean;
+  fromPeer?: boolean;
   home?: string;
   workspace?: string;
   now?: number;
 }
 
+export interface GrantStateChangeEvent {
+  action: "issued" | "consumed" | "revoked" | "revoked_task" | "revoked_all" | "pruned";
+  activeCount: number;
+  revokedCount?: number;
+  reason?: string;
+  grantId?: string;
+  at: number;
+}
+
+export type GrantStateChangeListener = (event: GrantStateChangeEvent) => void;
+
+export interface GrantRevokeAllResult {
+  revokedCount: number;
+  activeCount: number;
+  elapsedMs: number;
+  reason: string;
+}
+
+export interface TrustLadderDecisionResult {
+  choice: TrustLadderChoice;
+  allowCurrentCall: boolean;
+  /** Present ONLY when `choice === "allow_scoped"`. `Allow Once` NEVER persists a grant. */
+  grant: CapabilityGrant | null;
+  reason?: string;
+}
+
 export interface CapabilityGrantStoreOptions {
   now?: () => number;
   home?: string;
+  onStateChange?: GrantStateChangeListener;
 }
 
 const DEFAULT_TTL_MS = 60 * 60 * 1000;
@@ -79,14 +146,57 @@ export const MAX_GRANT_TTL_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_MAX_INVOCATIONS = 50;
 export const MAX_GRANT_INVOCATIONS = 500;
 
+/** Trust Ladder `Allow Scoped` hard caps (`SA-5b`): `<= 30 min`, `<= 20` calls, `pc-local`. */
+export const SCOPED_GRANT_MAX_TTL_MS = 30 * 60 * 1000;
+export const SCOPED_GRANT_DEFAULT_TTL_MS = 15 * 60 * 1000;
+export const SCOPED_GRANT_MAX_INVOCATIONS = 20;
+export const SCOPED_GRANT_DEFAULT_INVOCATIONS = 10;
+
 export const PATH_BEARING_GRANT_TOOLS: ReadonlySet<string> = new Set([
   "read_file",
   "write_file",
+  "edit_file",
+  "delete_file",
+  "move_file",
+  "copy_file",
   "find_files",
+  "batch_organize",
+  "open",
   "run_command",
   "start_mission",
   "remote",
 ]);
+
+/**
+ * Trust Ladder invariant (`SA-5b`): capability grants are strictly `pc-local` and NEVER
+ * transferable across peers or devices.
+ */
+export function canTransferGrantToPeer(grant: CapabilityGrant): false {
+  // Explicitly fail-closed regardless of runtime field tampering.
+  return grant.transferable === false && grant.locality === "pc-local" ? false : false;
+}
+
+/**
+ * True when any active taint latch or away/hands-off/locked/peer state must unconditionally
+ * override and ignore scoped capability grants (`SA-5b`).
+ */
+export function hasGrantOverrideTaintOrState(
+  query: Pick<
+    CapabilityGrantQuery,
+    "audioTaint" | "contextPulseTaint" | "visualTaint" | "mcpTaint" | "away" | "handsOff" | "locked" | "fromPeer"
+  >,
+): boolean {
+  return (
+    query.audioTaint === true ||
+    query.contextPulseTaint === true ||
+    query.visualTaint === true ||
+    query.mcpTaint === true ||
+    query.away === true ||
+    query.handsOff === true ||
+    query.locked === true ||
+    query.fromPeer === true
+  );
+}
 
 const READ_ONLY_GRANT_TOOLS: ReadonlySet<string> = new Set([
   "read_file",
@@ -829,15 +939,138 @@ function cloneGrant(grant: CapabilityGrant): CapabilityGrant {
  */
 export class CapabilityGrantStore {
   private readonly grants = new Map<string, CapabilityGrant>();
+  private readonly listeners = new Set<GrantStateChangeListener>();
   private readonly nowFn: () => number;
   private readonly defaultHome: string | undefined;
 
   constructor(options: CapabilityGrantStoreOptions = {}) {
     this.nowFn = options.now ?? (() => Date.now());
     this.defaultHome = options.home;
+    if (options.onStateChange) {
+      this.listeners.add(options.onStateChange);
+    }
+  }
+
+  onStateChange(listener: GrantStateChangeListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  activeCount(now = this.nowFn()): number {
+    let count = 0;
+    for (const grant of this.grants.values()) {
+      if (this.isGrantActive(grant, now)) count += 1;
+    }
+    return count;
+  }
+
+  private emitStateChange(
+    action: GrantStateChangeEvent["action"],
+    extra: { revokedCount?: number; reason?: string; grantId?: string } = {},
+    now = this.nowFn(),
+  ): void {
+    if (this.listeners.size === 0) return;
+    const event: GrantStateChangeEvent = {
+      action,
+      activeCount: this.activeCount(now),
+      ...(extra.revokedCount !== undefined ? { revokedCount: extra.revokedCount } : {}),
+      ...(extra.reason !== undefined ? { reason: extra.reason } : {}),
+      ...(extra.grantId !== undefined ? { grantId: extra.grantId } : {}),
+      at: now,
+    };
+    for (const listener of this.listeners) {
+      try {
+        listener(event);
+      } catch {
+        // State-change observers must never block grant revocation or policy checks.
+      }
+    }
+  }
+
+  /**
+   * Issues a Trust Ladder `Allow Scoped` grant (`SA-5b`):
+   * - Strictly `pc-local`, non-transferable (`transferable: false`)
+   * - Clamps TTL to `<= 30 min` (`SCOPED_GRANT_MAX_TTL_MS`) and invocations to `<= 20` (`SCOPED_GRANT_MAX_INVOCATIONS`)
+   * - Refuses issuance under away/remote/handsOff/vaultLocked or any active taint latch
+   * - Forbids `allowUnderReadOutsideText`
+   */
+  issueScopedGrant(input: IssueCapabilityGrantInput): CapabilityGrant {
+    return this.issue({
+      ...input,
+      trustTier: "scoped",
+    });
+  }
+
+  /**
+   * Evaluates the 3-choice Trust Ladder decision (`SA-5b`):
+   * - `"deny"`: refuses current call, persists nothing
+   * - `"allow_once"`: allows current call once, persists NO grant
+   * - `"allow_scoped"`: issues a `pc-local`, `<= 30 min`, `<= 20 calls` scoped grant and allows current call
+   */
+  applyTrustLadderDecision(
+    choice: TrustLadderChoice,
+    input?: IssueCapabilityGrantInput,
+  ): TrustLadderDecisionResult {
+    if (choice === "deny") {
+      return {
+        choice: "deny",
+        allowCurrentCall: false,
+        grant: null,
+        reason: "Denied by owner.",
+      };
+    }
+    if (choice === "allow_once") {
+      return {
+        choice: "allow_once",
+        allowCurrentCall: true,
+        grant: null,
+      };
+    }
+    if (choice === "allow_scoped") {
+      if (!input) {
+        throw new Error("Trust Ladder allow_scoped requires grant scope input.");
+      }
+      const grant = this.issueScopedGrant(input);
+      return {
+        choice: "allow_scoped",
+        allowCurrentCall: true,
+        grant,
+      };
+    }
+    throw new Error(`Unsupported Trust Ladder choice "${String(choice)}".`);
   }
 
   issue(input: IssueCapabilityGrantInput): CapabilityGrant {
+    const isScoped = input.trustTier === "scoped";
+    if (input.callerOrigin !== undefined && input.callerOrigin !== "pc-local") {
+      throw new Error(
+        `CapabilityGrant is strictly pc-local and cannot be issued from "${input.callerOrigin}".`,
+      );
+    }
+    if (input.away === true || input.remote === true) {
+      throw new Error("CapabilityGrant cannot be issued while away or from a remote/mobile device.");
+    }
+    if (input.handsOff === true) {
+      throw new Error("CapabilityGrant cannot be issued while hands-off mode is active.");
+    }
+    if (input.vaultLocked === true) {
+      throw new Error("CapabilityGrant cannot be issued while the vault is locked.");
+    }
+    if (
+      input.audioTaint === true ||
+      input.contextPulseTaint === true ||
+      input.visualTaint === true ||
+      input.mcpTaint === true ||
+      (input.readOutsideText === true && (isScoped || input.allowUnderReadOutsideText !== true))
+    ) {
+      throw new Error("CapabilityGrant cannot be issued while an active taint latch is set.");
+    }
+    if (isScoped && input.allowUnderReadOutsideText === true) {
+      throw new Error("Scoped capability grants cannot bypass readOutsideText or any taint latch.");
+    }
+
     const taskId = input.taskId.trim();
     if (!taskId) {
       throw new Error("CapabilityGrant requires a non-empty taskId.");
@@ -882,24 +1115,42 @@ export class CapabilityGrantStore {
         throw new Error("CapabilityGrant expiresAt must be a finite number.");
       }
       const delta = input.expiresAt - createdAt;
-      if (delta <= 0 || delta > MAX_GRANT_TTL_MS) {
+      if (delta <= 0) {
         throw new Error(
-          `CapabilityGrant expiresAt must be between 1ms and ${MAX_GRANT_TTL_MS}ms from creation.`,
+          `CapabilityGrant expiresAt must be between 1ms and ${isScoped ? SCOPED_GRANT_MAX_TTL_MS : MAX_GRANT_TTL_MS}ms from creation.`,
         );
       }
-      expiresAt = input.expiresAt;
+      if (isScoped) {
+        expiresAt = createdAt + Math.min(delta, SCOPED_GRANT_MAX_TTL_MS);
+      } else {
+        if (delta > MAX_GRANT_TTL_MS) {
+          throw new Error(
+            `CapabilityGrant expiresAt must be between 1ms and ${MAX_GRANT_TTL_MS}ms from creation.`,
+          );
+        }
+        expiresAt = input.expiresAt;
+      }
     } else if (input.ttlMs !== undefined) {
       if (typeof input.ttlMs !== "number" || !Number.isFinite(input.ttlMs)) {
         throw new Error("CapabilityGrant ttlMs must be a finite number.");
       }
-      if (input.ttlMs <= 0 || input.ttlMs > MAX_GRANT_TTL_MS) {
+      if (input.ttlMs <= 0) {
         throw new Error(
-          `CapabilityGrant ttlMs must be > 0 and <= ${MAX_GRANT_TTL_MS}ms.`,
+          `CapabilityGrant ttlMs must be > 0 and <= ${isScoped ? SCOPED_GRANT_MAX_TTL_MS : MAX_GRANT_TTL_MS}ms.`,
         );
       }
-      expiresAt = createdAt + input.ttlMs;
+      if (isScoped) {
+        expiresAt = createdAt + Math.min(input.ttlMs, SCOPED_GRANT_MAX_TTL_MS);
+      } else {
+        if (input.ttlMs > MAX_GRANT_TTL_MS) {
+          throw new Error(
+            `CapabilityGrant ttlMs must be > 0 and <= ${MAX_GRANT_TTL_MS}ms.`,
+          );
+        }
+        expiresAt = createdAt + input.ttlMs;
+      }
     } else {
-      expiresAt = createdAt + DEFAULT_TTL_MS;
+      expiresAt = createdAt + (isScoped ? SCOPED_GRANT_DEFAULT_TTL_MS : DEFAULT_TTL_MS);
     }
 
     let maxInvocations: number;
@@ -908,14 +1159,23 @@ export class CapabilityGrantStore {
         throw new Error("CapabilityGrant maxInvocations must be a finite number.");
       }
       const floored = Math.floor(input.maxInvocations);
-      if (floored < 1 || floored > MAX_GRANT_INVOCATIONS) {
+      if (floored < 1) {
         throw new Error(
-          `CapabilityGrant maxInvocations must be between 1 and ${MAX_GRANT_INVOCATIONS}.`,
+          `CapabilityGrant maxInvocations must be between 1 and ${isScoped ? SCOPED_GRANT_MAX_INVOCATIONS : MAX_GRANT_INVOCATIONS}.`,
         );
       }
-      maxInvocations = floored;
+      if (isScoped) {
+        maxInvocations = Math.min(floored, SCOPED_GRANT_MAX_INVOCATIONS);
+      } else {
+        if (floored > MAX_GRANT_INVOCATIONS) {
+          throw new Error(
+            `CapabilityGrant maxInvocations must be between 1 and ${MAX_GRANT_INVOCATIONS}.`,
+          );
+        }
+        maxInvocations = floored;
+      }
     } else {
-      maxInvocations = DEFAULT_MAX_INVOCATIONS;
+      maxInvocations = isScoped ? SCOPED_GRANT_DEFAULT_INVOCATIONS : DEFAULT_MAX_INVOCATIONS;
     }
 
     const home = input.home ?? this.defaultHome;
@@ -984,10 +1244,16 @@ export class CapabilityGrantStore {
       remainingInvocations: maxInvocations,
       revoked: false,
       createdAt,
+      locality: "pc-local",
+      transferable: false,
+      ...(input.trustTier ? { trustTier: input.trustTier } : {}),
       ...(input.reason?.trim() ? { reason: input.reason.trim() } : {}),
-      ...(input.allowUnderReadOutsideText === true ? { allowUnderReadOutsideText: true } : {}),
+      ...(!isScoped && input.allowUnderReadOutsideText === true
+        ? { allowUnderReadOutsideText: true }
+        : {}),
     };
     this.grants.set(grant.grantId, grant);
+    this.emitStateChange("issued", { grantId: grant.grantId }, createdAt);
     return cloneGrant(grant);
   }
 
@@ -997,16 +1263,27 @@ export class CapabilityGrantStore {
   }
 
   private isGrantActive(grant: CapabilityGrant, now: number): boolean {
-    return !grant.revoked && now < grant.expiresAt && grant.remainingInvocations > 0;
+    return (
+      !grant.revoked &&
+      grant.locality === "pc-local" &&
+      grant.transferable === false &&
+      now < grant.expiresAt &&
+      grant.remainingInvocations > 0
+    );
   }
 
   /**
    * Read-only lookup: returns the first active grant matching `query`, or `null`.
    * Does NOT decrement `remainingInvocations`.
+   *
+   * Unconditionally returns `null` when ANY taint latch (`audioTaint`, `contextPulseTaint`,
+   * `visualTaint`, `mcpTaint`, or `readOutsideText` for scoped grants) or `away`/`handsOff`/
+   * `locked`/`fromPeer` state is active (`SA-5b`).
    */
   match(query: CapabilityGrantQuery, now = query.now ?? this.nowFn()): CapabilityGrant | null {
     const taskId = query.taskId.trim();
     if (!taskId) return null;
+    if (hasGrantOverrideTaintOrState(query)) return null;
     if (isCodeRunTestsToolName(query.toolName)) return null;
     const home = query.home ?? this.defaultHome;
     if (isWriteCapableGrantTool(query.toolName) && query.paths && query.paths.length > 0) {
@@ -1027,6 +1304,7 @@ export class CapabilityGrantStore {
     }
 
     const queryPrincipal = query.principal?.trim() || undefined;
+    const isPathBearingTool = PATH_BEARING_GRANT_TOOLS.has(query.toolName);
     for (const grant of this.grants.values()) {
       if (grant.taskId !== taskId) continue;
       if (grant.principal) {
@@ -1035,7 +1313,9 @@ export class CapabilityGrantStore {
         continue;
       }
       if (!this.isGrantActive(grant, now)) continue;
-      if (query.readOutsideText === true && grant.allowUnderReadOutsideText !== true) continue;
+      if (query.readOutsideText === true) {
+        if (grant.trustTier === "scoped" || grant.allowUnderReadOutsideText !== true) continue;
+      }
       if (!matchToolScope(grant.tools, query.toolName)) continue;
 
       if (query.toolName.startsWith("mcp:") && grant.mcpTools && grant.mcpTools.length > 0) {
@@ -1043,12 +1323,12 @@ export class CapabilityGrantStore {
       }
 
       const pathGlobs = grant.pathGlobs;
-      if (PATH_BEARING_GRANT_TOOLS.has(query.toolName) && (!pathGlobs || pathGlobs.length === 0)) {
+      if (isPathBearingTool && (!pathGlobs || pathGlobs.length === 0)) {
         continue;
       }
       if (pathGlobs && pathGlobs.length > 0) {
         const rawPaths = query.paths ?? [];
-        if (query.requiresPathMatch && rawPaths.length === 0) continue;
+        if ((isPathBearingTool || query.requiresPathMatch) && rawPaths.length === 0) continue;
         if (rawPaths.length > 0) {
           const matchesTarget = (target: string): boolean => {
             const canonicalTarget = canonicalizeGrantPathSync(target, {
@@ -1089,6 +1369,7 @@ export class CapabilityGrantStore {
       grant.remainingInvocations = 0;
       return false;
     }
+    this.emitStateChange("consumed", { grantId }, now);
     return true;
   }
 
@@ -1099,6 +1380,7 @@ export class CapabilityGrantStore {
       return false;
     }
     grant.revoked = true;
+    this.emitStateChange("revoked", { grantId, revokedCount: 1 });
     return true;
   }
 
@@ -1115,7 +1397,39 @@ export class CapabilityGrantStore {
         count += 1;
       }
     }
+    if (count > 0) {
+      this.emitStateChange("revoked_task", { revokedCount: count, reason: `task:${target}` });
+    }
     return count;
+  }
+
+  /**
+   * Synchronously revokes and clears EVERY capability grant (`< 1 ms`, well under the `100 ms`
+   * kill-switch SLA for `handsOff` and vault lock) and notifies stage HUD observers (`SA-5b`).
+   */
+  revokeAll(reason = "manual"): GrantRevokeAllResult {
+    const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const now = this.nowFn();
+    let revokedCount = 0;
+    for (const grant of this.grants.values()) {
+      if (!grant.revoked) {
+        grant.revoked = true;
+        if (now < grant.expiresAt && grant.remainingInvocations > 0) {
+          revokedCount += 1;
+        }
+      }
+    }
+    this.grants.clear();
+    const endedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const elapsedMs = Math.max(0, endedAt - startedAt);
+    const cleanReason = reason.trim() || "manual";
+    this.emitStateChange("revoked_all", { revokedCount, reason: cleanReason }, now);
+    return {
+      revokedCount,
+      activeCount: 0,
+      elapsedMs,
+      reason: cleanReason,
+    };
   }
 
   pruneExpired(now = this.nowFn()): number {
@@ -1125,6 +1439,9 @@ export class CapabilityGrantStore {
         this.grants.delete(id);
         removed += 1;
       }
+    }
+    if (removed > 0) {
+      this.emitStateChange("pruned", { revokedCount: removed }, now);
     }
     return removed;
   }
@@ -1140,4 +1457,43 @@ export class CapabilityGrantStore {
     }
     return active;
   }
+}
+
+export interface GrantKillSwitchTargets {
+  getGrantStore(): CapabilityGrantStore | null | undefined;
+  revokeBrainGrants?(reason: string): void;
+  onRevoked?(result: GrantRevokeAllResult): void;
+}
+
+export interface GrantKillSwitchHook {
+  onHandsOff(off: boolean): GrantRevokeAllResult | null;
+  onVaultLock(locked: boolean): GrantRevokeAllResult | null;
+  revokeNow(reason: string): GrantRevokeAllResult;
+}
+
+/**
+ * Synchronous kill-switch hook ready for `main/index.ts` `setHandsOff` and vault lock (`SA-5b`).
+ * Clears every scoped grant in `< 1 ms` (budget `< 100 ms`) without waiting on async I/O.
+ */
+export function createGrantKillSwitchHook(targets: GrantKillSwitchTargets): GrantKillSwitchHook {
+  const revokeNow = (reason: string): GrantRevokeAllResult => {
+    const store = targets.getGrantStore();
+    const result: GrantRevokeAllResult = store
+      ? store.revokeAll(reason)
+      : { revokedCount: 0, activeCount: 0, elapsedMs: 0, reason };
+    targets.revokeBrainGrants?.(reason);
+    targets.onRevoked?.(result);
+    return result;
+  };
+  return {
+    onHandsOff(off: boolean): GrantRevokeAllResult | null {
+      if (!off) return null;
+      return revokeNow("hands-off");
+    },
+    onVaultLock(locked: boolean): GrantRevokeAllResult | null {
+      if (!locked) return null;
+      return revokeNow("vault-locked");
+    },
+    revokeNow,
+  };
 }

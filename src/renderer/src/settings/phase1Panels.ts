@@ -9,8 +9,11 @@ import type {
   CallHushingState,
   ExpressiveGpuTtsMode,
   ExpressiveGpuTtsStatus,
+  LiveRoomCalibrationView,
   MicHotplugState,
+  PipeWireAecStatusView,
 } from "../../../shared/nativeVoiceIpc.ts";
+import { mountVoiceStudioPanel } from "./voiceStudioPanel.ts";
 
 /**
  * Phase 1 + Phase 4 Control Center mount panels (`textContent`-only, zero HTML sinks):
@@ -450,11 +453,31 @@ function mountVoiceSectionPanel(
   const calibrateBtn = makeEl("button", "quiet", "Check Live-Room Readiness");
   calibrateBtn.type = "button";
   calibrateBtn.id = "voice-room-calibration-btn";
-  micRow.append(micLabel, calibrateBtn);
 
-  const roomStatus = makeEl("p", "cc-phase1-status", "Voice pipeline: Built-in CPU Kokoro-82M + Smart Turn v3 endpointing.");
+  const aec3CalibrateBtn = makeEl("button", "quiet", "Run AEC3 Live-Room Calibration");
+  aec3CalibrateBtn.type = "button";
+  aec3CalibrateBtn.id = "voice-aec3-calibrate-btn";
+
+  const pipewireAecBtn = makeEl("button", "quiet", "Toggle PipeWire WebRTC AEC");
+  pipewireAecBtn.type = "button";
+  pipewireAecBtn.id = "voice-pipewire-aec-toggle-btn";
+  micRow.append(micLabel, calibrateBtn, aec3CalibrateBtn, pipewireAecBtn);
+
+  const roomStatus = makeEl(
+    "p",
+    "cc-phase1-status",
+    "Voice pipeline: Kyutai Pocket TTS 100M (EN CPU default) / Kokoro-82M fallback + Smart Turn v3 endpointing.",
+  );
   roomStatus.setAttribute("role", "status");
   roomStatus.setAttribute("aria-live", "polite");
+  const aecCalibrationLine = makeEl(
+    "p",
+    "cc-phase1-status",
+    "AEC3 / PipeWire canonical echo cancellation: standby.",
+  );
+  aecCalibrationLine.id = "voice-aec3-calibration-status";
+  aecCalibrationLine.setAttribute("role", "status");
+  aecCalibrationLine.setAttribute("aria-live", "polite");
   const callSummary = makeEl("p", "cc-phase1-status", "Call-hushing: standby");
 
   // --- Sub-panel B: User-Facing Optional Expressive GPU Voice Controls ---
@@ -681,6 +704,22 @@ function mountVoiceSectionPanel(
     if (clearTokenInput.checked) tokenInput.value = "";
   });
 
+  let pipewireAecEnabled = false;
+
+  const renderPipeWireAecStatus = (status: PipeWireAecStatusView | null): void => {
+    if (!status) return;
+    pipewireAecEnabled = status.enabled;
+    pipewireAecBtn.textContent = status.enabled
+      ? "Disable PipeWire WebRTC AEC"
+      : "Enable PipeWire WebRTC AEC";
+    aecCalibrationLine.textContent = status.message;
+  };
+
+  const renderCalibrationSummary = (report: LiveRoomCalibrationView): void => {
+    const readyText = report.bargeInReady ? "Barge-in READY" : "Needs AEC";
+    aecCalibrationLine.textContent = `AEC3 Calibration (${readyText}, ${report.couplingStatus}): AEC3 ERLE ${report.aec3ErleDb.toFixed(1)} dB · lag ${report.estimatedLagMs.toFixed(1)} ms · wake pass ${(report.wakePassRate * 100).toFixed(0)}%.`;
+  };
+
   const refreshAll = (allowInitialHydrate = false): void => {
     void Promise.resolve(bridge.getMicHotplugState?.())
       .then((state) => renderMicSummary(state ?? null))
@@ -691,11 +730,54 @@ function mountVoiceSectionPanel(
     void Promise.resolve(bridge.getExpressiveTtsStatus?.())
       .then((status) => renderExpressiveSummary(status ?? null, allowInitialHydrate))
       .catch(() => undefined);
+    void Promise.resolve(bridge.getPipeWireAecStatus?.())
+      .then((status) => renderPipeWireAecStatus(status ?? null))
+      .catch(() => undefined);
   };
 
   calibrateBtn.addEventListener("click", () => {
     roomStatus.textContent = "Checking live-room microphone & echo-cancellation readiness…";
     refreshAll(false);
+  });
+
+  aec3CalibrateBtn.addEventListener("click", () => {
+    if (!bridge.runLiveRoomCalibration) {
+      aecCalibrationLine.textContent =
+        "Live-room AEC3 calibration runs when connected to the desktop voice controller.";
+      return;
+    }
+    aec3CalibrateBtn.disabled = true;
+    aecCalibrationLine.textContent = "Running Polyphase FIR + AEC3 live-room calibration…";
+    void bridge
+      .runLiveRoomCalibration()
+      .then((report) => renderCalibrationSummary(report))
+      .catch((err: unknown) => {
+        aecCalibrationLine.textContent = `Calibration failed: ${err instanceof Error ? err.message : String(err)}`;
+      })
+      .finally(() => {
+        aec3CalibrateBtn.disabled = false;
+      });
+  });
+
+  pipewireAecBtn.addEventListener("click", () => {
+    if (!bridge.togglePipeWireAec) {
+      aecCalibrationLine.textContent = "PipeWire AEC toggle IPC is unavailable in this session.";
+      return;
+    }
+    pipewireAecBtn.disabled = true;
+    const nextEnabled = !pipewireAecEnabled;
+    aecCalibrationLine.textContent = nextEnabled
+      ? "Enabling canonical PipeWire WebRTC AEC…"
+      : "Disabling canonical PipeWire WebRTC AEC…";
+    void bridge
+      .togglePipeWireAec({ enabled: nextEnabled })
+      .then((status) => renderPipeWireAecStatus(status))
+      .catch((err: unknown) => {
+        aecCalibrationLine.textContent = `PipeWire AEC toggle failed: ${err instanceof Error ? err.message : String(err)}`;
+      })
+      .finally(() => {
+        pipewireAecBtn.disabled = false;
+      });
   });
 
   saveGpuBtn.addEventListener("click", () => {
@@ -762,6 +844,7 @@ function mountVoiceSectionPanel(
     calNote,
     micRow,
     roomStatus,
+    aecCalibrationLine,
     callSummary,
     gpuTitle,
     gpuNote,
@@ -770,6 +853,7 @@ function mountVoiceSectionPanel(
     gpuActions,
     gpuStatusLine,
   );
+  mountVoiceStudioPanel(wrapper, bridge);
   secVoice.append(wrapper);
 
   if (bridge.getMicHotplugState || bridge.getCallHushingState || bridge.getExpressiveTtsStatus) {

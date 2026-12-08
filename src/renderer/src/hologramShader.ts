@@ -1,6 +1,8 @@
 import type { AbstractEngine } from "@babylonjs/core/Engines/abstractEngine";
+import { ShaderStore } from "@babylonjs/core/Engines/shaderStore";
 import type { DirectionalLight } from "@babylonjs/core/Lights/directionalLight";
 import type { HemisphericLight } from "@babylonjs/core/Lights/hemisphericLight";
+import { VertexBuffer } from "@babylonjs/core/Buffers/buffer";
 import { Effect } from "@babylonjs/core/Materials/effect";
 import type { Material } from "@babylonjs/core/Materials/material";
 import type { MaterialDefines } from "@babylonjs/core/Materials/materialDefines";
@@ -13,7 +15,8 @@ import type { UniformBuffer } from "@babylonjs/core/Materials/uniformBuffer";
 import { Color3 } from "@babylonjs/core/Maths/math.color";
 import { Vector3 } from "@babylonjs/core/Maths/math.vector";
 import { CreateDisc } from "@babylonjs/core/Meshes/Builders/discBuilder";
-import type { Mesh } from "@babylonjs/core/Meshes/mesh";
+import { Mesh } from "@babylonjs/core/Meshes/mesh";
+import { VertexData } from "@babylonjs/core/Meshes/mesh.vertexData";
 import type { SubMesh } from "@babylonjs/core/Meshes/subMesh";
 import type { Scene } from "@babylonjs/core/scene";
 import type { GltfMaterial } from "../../shared/vrm.ts";
@@ -58,6 +61,61 @@ export interface ResolvedMtoonParams {
   alphaCutoff: number;
   doubleSided: boolean;
   transparentWithZWrite: boolean;
+  /** MToon 1.0 render queue offset (`-9..9`, mapped to Babylon `alphaIndex`). */
+  renderQueueOffsetNumber: number;
+  /** MToon 1.0 UV animation speeds (cycles/sec for scroll X/Y and rad/sec for rotation). */
+  uvAnimationScrollX: number;
+  uvAnimationScrollY: number;
+  uvAnimationRotation: number;
+  /** Enables cornea/iris catchlight parallax offset driven by live gaze + view direction (`EM-1B`). */
+  eyeHighlightParallax: boolean;
+  /** Maximum UV parallax offset magnitude for anime eye catchlights (`[0..0.12]`). */
+  eyeHighlightStrength: number;
+}
+
+export interface EyeHighlightParallaxResult {
+  offsetX: number;
+  offsetY: number;
+  intensity: number;
+}
+
+const EYE_HIGHLIGHT_MAT_RE = /(?:eye|iris|cornea|pupil|hitomi|目|瞳)/i;
+const EYE_EXCLUDE_MAT_RE = /(?:lash|brow|lid|white|sclera|shadow|まつ|眉|白目)/i;
+
+/** Detects eye/iris/cornea materials eligible for automatic MToon eye-highlight parallax (`EM-1B`). */
+export function isEyeHighlightMaterialName(name: string | undefined): boolean {
+  if (!name) return false;
+  return EYE_HIGHLIGHT_MAT_RE.test(name) && !EYE_EXCLUDE_MAT_RE.test(name);
+}
+
+/**
+ * Pure zero-allocation-friendly computation of cornea catchlight UV parallax offset from
+ * normalized gaze `(gazeX, gazeY)` and camera/head view angle `(viewYawRad, viewPitchRad)`.
+ */
+export function computeEyeHighlightParallax(
+  gazeX: number,
+  gazeY: number,
+  viewYawRad = 0,
+  viewPitchRad = 0,
+  strength = 0.045,
+  out?: EyeHighlightParallaxResult,
+): EyeHighlightParallaxResult {
+  const s = clamp(finiteOr(strength, 0.045), 0, 0.12);
+  const gx = clamp(finiteOr(gazeX, 0), -1, 1);
+  const gy = clamp(finiteOr(gazeY, 0), -1, 1);
+  const vy = clamp(finiteOr(viewYawRad, 0), -1.2, 1.2);
+  const vp = clamp(finiteOr(viewPitchRad, 0), -1.0, 1.0);
+  const ox = clamp((gx * 0.65 - vy * 0.45) * s, -0.12, 0.12);
+  const oy = clamp((gy * 0.65 + vp * 0.45) * s, -0.12, 0.12);
+  const mag = Math.min(1, Math.hypot(gx, gy) * 0.45 + Math.hypot(vy, vp) * 0.35);
+  const intensity = clamp(0.65 + mag * 0.35, 0.4, 1.0);
+  if (out) {
+    out.offsetX = ox;
+    out.offsetY = oy;
+    out.intensity = intensity;
+    return out;
+  }
+  return { offsetX: ox, offsetY: oy, intensity };
 }
 
 export interface MtoonLightingUniforms {
@@ -81,8 +139,12 @@ export interface CortanaHologramOptions {
   scanlineSpeed?: number;
   /** Base translucent interior opacity `[0.15..0.92]` (default `0.48`). */
   baseOpacity?: number;
-  /** Whether to project the floating holographic foot-ring beneath the avatar (default `true`). */
+  /** Whether to project the dual holographic pedestal rings beneath the avatar (default `true`). */
   showFootRing?: boolean;
+  /** Whether to spawn the bounded 48 rising holographic data motes (default `true`). */
+  showDataMotes?: boolean;
+  /** Duration in seconds for the beam-in materialization sweep (default `0.75`). */
+  beamInDurationSec?: number;
 }
 
 export interface ResolvedCortanaHologramOptions {
@@ -93,7 +155,12 @@ export interface ResolvedCortanaHologramOptions {
   scanlineSpeed: number;
   baseOpacity: number;
   showFootRing: boolean;
+  showDataMotes: boolean;
+  beamInDurationSec: number;
 }
+
+/** Fixed bounded rising holographic mote count (`EM-1B`: 48 motes, 1 draw call, zero particle bloat). */
+export const CORTANA_MOTE_COUNT = 48 as const;
 
 export const DEFAULT_CORTANA_HOLOGRAM_OPTIONS: Readonly<ResolvedCortanaHologramOptions> = {
   tintColor: [0.22, 0.88, 1.0],
@@ -103,6 +170,8 @@ export const DEFAULT_CORTANA_HOLOGRAM_OPTIONS: Readonly<ResolvedCortanaHologramO
   scanlineSpeed: 3.2,
   baseOpacity: 0.48,
   showFootRing: true,
+  showDataMotes: true,
+  beamInDurationSec: 0.75,
 };
 
 function finiteOr(val: unknown, fallback: number): number {
@@ -178,6 +247,12 @@ export function resolveCortanaHologramOptions(
       0.92,
     ),
     showFootRing: options.showFootRing ?? DEFAULT_CORTANA_HOLOGRAM_OPTIONS.showFootRing,
+    showDataMotes: options.showDataMotes ?? DEFAULT_CORTANA_HOLOGRAM_OPTIONS.showDataMotes,
+    beamInDurationSec: clamp(
+      finiteOr(options.beamInDurationSec, DEFAULT_CORTANA_HOLOGRAM_OPTIONS.beamInDurationSec),
+      0.1,
+      4.0,
+    ),
   };
 }
 
@@ -235,6 +310,12 @@ export function resolveMtoonMaterialConfig(gm?: GltfMaterial): ResolvedMtoonPara
     alphaCutoff: clamp(finiteOr(gm?.alphaCutoff, 0.5), 0, 1),
     doubleSided: gm?.doubleSided === true,
     transparentWithZWrite: mtoon?.transparentWithZWrite === true,
+    renderQueueOffsetNumber: Math.trunc(clamp(finiteOr(mtoon?.renderQueueOffsetNumber, 0), -9, 9)),
+    uvAnimationScrollX: clamp(finiteOr(mtoon?.uvAnimationScrollXSpeedFactor, 0), -10, 10),
+    uvAnimationScrollY: clamp(finiteOr(mtoon?.uvAnimationScrollYSpeedFactor, 0), -10, 10),
+    uvAnimationRotation: clamp(finiteOr(mtoon?.uvAnimationRotationSpeedFactor, 0), -12, 12),
+    eyeHighlightParallax: isEyeHighlightMaterialName(gm?.name),
+    eyeHighlightStrength: isEyeHighlightMaterialName(gm?.name) ? 0.045 : 0,
   };
 }
 
@@ -356,7 +437,144 @@ void main(void) {
 }
 `;
 
+// --- Opt-In WebGPU WGSL Shaders (`EM-1B` WebGPU + WGSL path) ---------------
+
+export const VRM_MTOON_VERTEX_WGSL = `
+struct Uniforms {
+  world: mat4x4<f32>,
+  view: mat4x4<f32>,
+  worldViewProjection: mat4x4<f32>,
+};
+@group(0) @binding(0) var<uniform> uniforms: Uniforms;
+
+struct VertexInput {
+  @location(0) position: vec3<f32>,
+  @location(1) normal: vec3<f32>,
+  @location(2) uv: vec2<f32>,
+};
+
+struct VertexOutput {
+  @builtin(position) clipPos: vec4<f32>,
+  @location(0) worldPos: vec3<f32>,
+  @location(1) worldNormal: vec3<f32>,
+  @location(2) uv: vec2<f32>,
+};
+
+@vertex
+fn main(input: VertexInput) -> VertexOutput {
+  var out: VertexOutput;
+  let wp = uniforms.world * vec4<f32>(input.position, 1.0);
+  out.worldPos = wp.xyz;
+  out.worldNormal = normalize((uniforms.world * vec4<f32>(input.normal, 0.0)).xyz);
+  out.uv = input.uv;
+  out.clipPos = uniforms.worldViewProjection * vec4<f32>(input.position, 1.0);
+  return out;
+}
+`;
+
+export const VRM_MTOON_FRAGMENT_WGSL = `
+struct MtoonUniforms {
+  cameraPosition: vec4<f32>,
+  baseColor: vec4<f32>,
+  shadeColor: vec4<f32>,
+  shadingParams: vec4<f32>,
+  rimColor: vec4<f32>,
+  rimParams: vec4<f32>,
+  emissiveColor: vec4<f32>,
+  lightDir: vec4<f32>,
+  lightColor: vec4<f32>,
+  ambientColor: vec4<f32>,
+  eyeParallax: vec4<f32>,
+};
+@group(0) @binding(1) var<uniform> mtoon: MtoonUniforms;
+
+struct FragmentInput {
+  @location(0) worldPos: vec3<f32>,
+  @location(1) worldNormal: vec3<f32>,
+  @location(2) uv: vec2<f32>,
+};
+
+@fragment
+fn main(input: FragmentInput) -> @location(0) vec4<f32> {
+  let N = normalize(input.worldNormal);
+  let V = normalize(mtoon.cameraPosition.xyz - input.worldPos);
+  let L = normalize(-mtoon.lightDir.xyz);
+  let ndotl = dot(N, L);
+  let feather = max(0.001, 1.0 - clamp(mtoon.shadingParams.y, 0.0, 1.0));
+  let stepVal = clamp((ndotl - (mtoon.shadingParams.x - feather)) / (2.0 * feather), 0.0, 1.0);
+  let litCol = mtoon.baseColor.rgb;
+  let shadeCol = litCol * mtoon.shadeColor.rgb;
+  let lightCol = max(mtoon.lightColor.rgb, vec3<f32>(0.08));
+  let giLuma = dot(mtoon.ambientColor.rgb, vec3<f32>(0.3333));
+  let gi = mix(mtoon.ambientColor.rgb, vec3<f32>(giLuma), mtoon.shadingParams.z);
+  var col = mix(shadeCol, litCol, stepVal) * (lightCol + gi * 0.55);
+  let rimDot = clamp(1.0 - abs(dot(V, N)) + mtoon.rimParams.y, 0.0, 1.0);
+  let rim = mtoon.rimColor.rgb * pow(rimDot, max(0.01, mtoon.rimParams.x)) * mtoon.rimParams.z;
+  col = col + rim * mix(vec3<f32>(1.0), lightCol + gi, mtoon.shadingParams.w);
+  if (mtoon.eyeParallax.z > 0.0005) {
+    let glintUv = input.uv + mtoon.eyeParallax.xy;
+    let d = length(glintUv - vec2<f32>(0.36, 0.34));
+    let glint = exp(-pow(d / 0.09, 2.0)) * mtoon.eyeParallax.w * 0.45;
+    col = col + vec3<f32>(glint);
+  }
+  col = col + mtoon.emissiveColor.rgb;
+  return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.5)), mtoon.baseColor.a);
+}
+`;
+
+export const CORTANA_FOOT_RING_VERTEX_WGSL = `
+struct RingUniforms {
+  worldViewProjection: mat4x4<f32>,
+};
+@group(0) @binding(0) var<uniform> ring: RingUniforms;
+
+struct VertexInput {
+  @location(0) position: vec3<f32>,
+  @location(1) uv: vec2<f32>,
+};
+
+struct VertexOutput {
+  @builtin(position) clipPos: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn main(input: VertexInput) -> VertexOutput {
+  var out: VertexOutput;
+  out.uv = input.uv;
+  out.clipPos = ring.worldViewProjection * vec4<f32>(input.position, 1.0);
+  return out;
+}
+`;
+
+export const CORTANA_FOOT_RING_FRAGMENT_WGSL = `
+struct RingFragUniforms {
+  tintAndIntensity: vec4<f32>,
+  timeAndPhase: vec4<f32>,
+};
+@group(0) @binding(1) var<uniform> rf: RingFragUniforms;
+
+@fragment
+fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+  let p = uv * 2.0 - vec2<f32>(1.0);
+  let r = length(p);
+  if (r > 1.0) { discard; }
+  let angle = atan2(p.y, p.x);
+  let t = rf.timeAndPhase.x;
+  let outerRing = exp(-pow((r - 0.84) / 0.045, 2.0));
+  let midRing = exp(-pow((r - 0.62) / 0.025, 2.0)) * (0.65 + 0.35 * sin(angle * 12.0 + t * 1.8));
+  let innerCore = smoothstep(0.55, 0.0, r) * 0.32;
+  let sweep = 0.72 + 0.28 * sin(angle * 4.0 - t * 2.4);
+  let pulse = 0.88 + 0.12 * sin(t * 3.1);
+  let radialFade = smoothstep(1.0, 0.72, r);
+  let energy = (outerRing * 1.15 * sweep + midRing * 0.78 + innerCore) * pulse * radialFade * rf.tintAndIntensity.w;
+  let col = rf.tintAndIntensity.rgb * (1.1 + outerRing * 0.55);
+  return vec4<f32>(col, clamp(energy, 0.0, 0.92));
+}
+`;
+
 let shadersRegistered = false;
+let wgslShadersRegistered = false;
 
 /** Registers standalone MToon and Cortana Foot-Ring GLSL programs on `Effect.ShadersStore`. */
 export function registerHologramShaders(): void {
@@ -366,6 +584,17 @@ export function registerHologramShaders(): void {
   Effect.ShadersStore["vrmMtoonFragmentShader"] = VRM_MTOON_FRAGMENT_GLSL;
   Effect.ShadersStore["cortanaFootRingVertexShader"] = CORTANA_FOOT_RING_VERTEX_GLSL;
   Effect.ShadersStore["cortanaFootRingFragmentShader"] = CORTANA_FOOT_RING_FRAGMENT_GLSL;
+}
+
+/** Registers opt-in WebGPU WGSL shaders on Babylon `ShaderStore.ShadersStoreWGSL` (`EM-1B`). */
+export function registerHologramWgslShaders(): boolean {
+  if (wgslShadersRegistered) return true;
+  wgslShadersRegistered = true;
+  ShaderStore.ShadersStoreWGSL["vrmMtoonVertexShader"] = VRM_MTOON_VERTEX_WGSL;
+  ShaderStore.ShadersStoreWGSL["vrmMtoonFragmentShader"] = VRM_MTOON_FRAGMENT_WGSL;
+  ShaderStore.ShadersStoreWGSL["cortanaFootRingVertexShader"] = CORTANA_FOOT_RING_VERTEX_WGSL;
+  ShaderStore.ShadersStoreWGSL["cortanaFootRingFragmentShader"] = CORTANA_FOOT_RING_FRAGMENT_WGSL;
+  return true;
 }
 
 // --- Single-Pass VRM MToon Material Plugin (preserves skinning + morphs) ---
@@ -407,9 +636,16 @@ export class VrmMtoonMaterialPlugin extends MaterialPluginBase {
   shadingShiftTexture: Texture | null = null;
   matcapTexture: Texture | null = null;
   rimMultiplyTexture: Texture | null = null;
+  uvAnimationMaskTexture: Texture | null = null;
   rimLightScale = 1.0;
   private lightingOverride: MtoonLightingUniforms | null = null;
   private enabledFlag = true;
+  private timeSec = 0;
+  private eyeParallaxEnabled: boolean;
+  private eyeParallaxOffsetX = 0;
+  private eyeParallaxOffsetY = 0;
+  private eyeParallaxStrength: number;
+  private eyeParallaxIntensity = 0.72;
 
   constructor(material: StandardMaterial, config: ResolvedMtoonParams) {
     super(
@@ -422,11 +658,16 @@ export class VrmMtoonMaterialPlugin extends MaterialPluginBase {
         MTOON_SHIFT_TEX: false,
         MTOON_MATCAP_TEX: false,
         MTOON_RIM_TEX: false,
+        MTOON_UV_ANIM: false,
+        MTOON_UV_ANIM_MASK: false,
+        MTOON_EYE_PARALLAX: false,
       },
       true,
       true,
     );
     this.config = config;
+    this.eyeParallaxEnabled = config.eyeHighlightParallax;
+    this.eyeParallaxStrength = config.eyeHighlightStrength;
     this.doNotSerialize = true;
   }
 
@@ -439,6 +680,44 @@ export class VrmMtoonMaterialPlugin extends MaterialPluginBase {
     this.enabledFlag = enabled;
     this._enable(enabled);
     this.markAllDefinesAsDirty();
+  }
+
+  setTime(timeSec: number): void {
+    this.timeSec = Number.isFinite(timeSec) ? timeSec : 0;
+  }
+
+  setEyeHighlightParallax(
+    enabled: boolean,
+    offsetX = 0,
+    offsetY = 0,
+    strength = this.eyeParallaxStrength || 0.045,
+    intensity = 0.75,
+  ): void {
+    const changed = this.eyeParallaxEnabled !== enabled;
+    this.eyeParallaxEnabled = enabled;
+    this.eyeParallaxOffsetX = clamp(finiteOr(offsetX, 0), -0.12, 0.12);
+    this.eyeParallaxOffsetY = clamp(finiteOr(offsetY, 0), -0.12, 0.12);
+    this.eyeParallaxStrength = clamp(finiteOr(strength, 0.045), 0, 0.12);
+    this.eyeParallaxIntensity = clamp(finiteOr(intensity, 0.75), 0, 1);
+    if (changed) {
+      this.markAllDefinesAsDirty();
+    }
+  }
+
+  getEyeHighlightParallaxState(): {
+    enabled: boolean;
+    offsetX: number;
+    offsetY: number;
+    strength: number;
+    intensity: number;
+  } {
+    return {
+      enabled: this.eyeParallaxEnabled,
+      offsetX: this.eyeParallaxOffsetX,
+      offsetY: this.eyeParallaxOffsetY,
+      strength: this.eyeParallaxStrength,
+      intensity: this.eyeParallaxIntensity,
+    };
   }
 
   setLightingOverride(lighting: MtoonLightingUniforms | null): void {
@@ -456,15 +735,30 @@ export class VrmMtoonMaterialPlugin extends MaterialPluginBase {
   override prepareDefines(defines: MaterialDefines, scene: Scene): void {
     const d = defines as unknown as Record<string, boolean>;
     const texOn = scene.texturesEnabled;
+    const hasUvAnim =
+      Math.abs(this.config.uvAnimationScrollX) > 1e-5 ||
+      Math.abs(this.config.uvAnimationScrollY) > 1e-5 ||
+      Math.abs(this.config.uvAnimationRotation) > 1e-5;
     d["VRM_MTOON"] = this.enabledFlag;
     d["MTOON_SHADE_TEX"] = this.enabledFlag && texOn && this.shadeMultiplyTexture !== null;
     d["MTOON_SHIFT_TEX"] = this.enabledFlag && texOn && this.shadingShiftTexture !== null;
     d["MTOON_MATCAP_TEX"] = this.enabledFlag && texOn && this.matcapTexture !== null;
     d["MTOON_RIM_TEX"] = this.enabledFlag && texOn && this.rimMultiplyTexture !== null;
+    d["MTOON_UV_ANIM"] = this.enabledFlag && hasUvAnim;
+    d["MTOON_UV_ANIM_MASK"] =
+      this.enabledFlag && hasUvAnim && texOn && this.uvAnimationMaskTexture !== null;
+    d["MTOON_EYE_PARALLAX"] =
+      this.enabledFlag && this.eyeParallaxEnabled && this.eyeParallaxStrength > 0.0005;
   }
 
   override getSamplers(samplers: string[]): void {
-    samplers.push("mtoonShadeSampler", "mtoonShiftSampler", "mtoonMatcapSampler", "mtoonRimSampler");
+    samplers.push(
+      "mtoonShadeSampler",
+      "mtoonShiftSampler",
+      "mtoonMatcapSampler",
+      "mtoonRimSampler",
+      "mtoonUvAnimMaskSampler",
+    );
   }
 
   override getActiveTextures(activeTextures: BaseTexture[]): void {
@@ -472,6 +766,7 @@ export class VrmMtoonMaterialPlugin extends MaterialPluginBase {
     if (this.shadingShiftTexture) activeTextures.push(this.shadingShiftTexture);
     if (this.matcapTexture) activeTextures.push(this.matcapTexture);
     if (this.rimMultiplyTexture) activeTextures.push(this.rimMultiplyTexture);
+    if (this.uvAnimationMaskTexture) activeTextures.push(this.uvAnimationMaskTexture);
   }
 
   override hasTexture(texture: BaseTexture): boolean {
@@ -479,7 +774,8 @@ export class VrmMtoonMaterialPlugin extends MaterialPluginBase {
       texture === this.shadeMultiplyTexture ||
       texture === this.shadingShiftTexture ||
       texture === this.matcapTexture ||
-      texture === this.rimMultiplyTexture
+      texture === this.rimMultiplyTexture ||
+      texture === this.uvAnimationMaskTexture
     );
   }
 
@@ -497,6 +793,8 @@ export class VrmMtoonMaterialPlugin extends MaterialPluginBase {
         { name: "uMtoonLightDir", size: 4, type: "vec4" },
         { name: "uMtoonLightColor", size: 4, type: "vec4" },
         { name: "uMtoonAmbientColor", size: 4, type: "vec4" },
+        { name: "uMtoonUvAnim", size: 4, type: "vec4" },
+        { name: "uMtoonEyeParallax", size: 4, type: "vec4" },
       ],
       fragment: `
         #ifdef VRM_MTOON
@@ -508,6 +806,8 @@ export class VrmMtoonMaterialPlugin extends MaterialPluginBase {
           uniform vec4 uMtoonLightDir;
           uniform vec4 uMtoonLightColor;
           uniform vec4 uMtoonAmbientColor;
+          uniform vec4 uMtoonUvAnim;
+          uniform vec4 uMtoonEyeParallax;
         #endif
       `,
     };
@@ -579,6 +879,20 @@ export class VrmMtoonMaterialPlugin extends MaterialPluginBase {
       light.ambientColor[2],
       1,
     );
+    uniformBuffer.updateFloat4(
+      "uMtoonUvAnim",
+      cfg.uvAnimationScrollX * this.timeSec,
+      cfg.uvAnimationScrollY * this.timeSec,
+      cfg.uvAnimationRotation * this.timeSec,
+      this.timeSec,
+    );
+    uniformBuffer.updateFloat4(
+      "uMtoonEyeParallax",
+      this.eyeParallaxOffsetX,
+      this.eyeParallaxOffsetY,
+      this.eyeParallaxEnabled ? this.eyeParallaxStrength : 0,
+      this.eyeParallaxIntensity,
+    );
 
     if (this.matcapTexture && subMesh.effect !== null) {
       this._material.bindView(subMesh.effect);
@@ -595,6 +909,9 @@ export class VrmMtoonMaterialPlugin extends MaterialPluginBase {
       }
       if (this.rimMultiplyTexture) {
         uniformBuffer.setTexture("mtoonRimSampler", this.rimMultiplyTexture);
+      }
+      if (this.uvAnimationMaskTexture) {
+        uniformBuffer.setTexture("mtoonUvAnimMaskSampler", this.uvAnimationMaskTexture);
       }
     }
   }
@@ -631,17 +948,36 @@ export class VrmMtoonMaterialPlugin extends MaterialPluginBase {
             #ifdef MTOON_RIM_TEX
               uniform sampler2D mtoonRimSampler;
             #endif
+            #ifdef MTOON_UV_ANIM_MASK
+              uniform sampler2D mtoonUvAnimMaskSampler;
+            #endif
           #endif
         `,
         CUSTOM_FRAGMENT_BEFORE_FOG: `
           #ifdef VRM_MTOON
+            vec2 mtoonUV = vMtoonUV;
+            #ifdef MTOON_UV_ANIM
+              float mtoonUvMask = 1.0;
+              #ifdef MTOON_UV_ANIM_MASK
+                mtoonUvMask = texture2D(mtoonUvAnimMaskSampler, vMtoonUV).b;
+              #endif
+              float mtoonAng = uMtoonUvAnim.z * mtoonUvMask;
+              float mtoonCos = cos(mtoonAng);
+              float mtoonSin = sin(mtoonAng);
+              vec2 mtoonCentered = mtoonUV - vec2(0.5);
+              mtoonUV = vec2(
+                mtoonCentered.x * mtoonCos - mtoonCentered.y * mtoonSin,
+                mtoonCentered.x * mtoonSin + mtoonCentered.y * mtoonCos
+              ) + vec2(0.5) + uMtoonUvAnim.xy * mtoonUvMask;
+            #endif
+
             vec3 mtoonN = normalize(normalW);
             vec3 mtoonV = normalize(viewDirectionW);
             vec3 mtoonL = normalize(-uMtoonLightDir.xyz);
             float mtoonNdotL = dot(mtoonN, mtoonL);
             float mtoonShift = uMtoonShadingParams.x;
             #ifdef MTOON_SHIFT_TEX
-              mtoonShift += texture2D(mtoonShiftSampler, vMtoonUV).r * uMtoonRimParams.w;
+              mtoonShift += texture2D(mtoonShiftSampler, mtoonUV).r * uMtoonRimParams.w;
             #endif
             float mtoonToony = clamp(uMtoonShadingParams.y, 0.0, 1.0);
             float mtoonFeather = max(0.001, 1.0 - mtoonToony);
@@ -650,7 +986,7 @@ export class VrmMtoonMaterialPlugin extends MaterialPluginBase {
             vec3 mtoonLit = baseColor.rgb * diffuseColor;
             vec3 mtoonShade = mtoonLit * uMtoonShadeColor.rgb;
             #ifdef MTOON_SHADE_TEX
-              mtoonShade = texture2D(mtoonShadeSampler, vMtoonUV).rgb * uMtoonShadeColor.rgb;
+              mtoonShade = texture2D(mtoonShadeSampler, mtoonUV).rgb * uMtoonShadeColor.rgb;
             #endif
 
             vec3 mtoonLightCol = max(uMtoonLightColor.rgb, vec3(0.08));
@@ -658,18 +994,30 @@ export class VrmMtoonMaterialPlugin extends MaterialPluginBase {
             vec3 mtoonCol = mix(mtoonShade, mtoonLit, mtoonStep) * (mtoonLightCol + mtoonGi * 0.55);
 
             #ifdef MTOON_MATCAP_TEX
-              vec3 mtoonViewN = normalize((view * vec4(mtoonN, 0.0)).xyz);
-              vec2 mtoonMatcapUV = clamp(mtoonViewN.xy * 0.5 + 0.5, 0.001, 0.999);
+              // VRM 1.0 MToon upright view-aligned tangent frame matcap projection
+              vec3 mtoonViewUp = normalize(vec3(view[0][1], view[1][1], view[2][1]));
+              vec3 mtoonViewRight = normalize(cross(mtoonViewUp, mtoonV));
+              vec3 mtoonOrthoUp = cross(mtoonV, mtoonViewRight);
+              vec2 mtoonMatcapUV = clamp(vec2(dot(mtoonViewRight, mtoonN), dot(mtoonOrthoUp, mtoonN)) * 0.5 + 0.5, 0.001, 0.999);
               mtoonCol += texture2D(mtoonMatcapSampler, mtoonMatcapUV).rgb * uMtoonMatcapColor.rgb;
             #endif
 
             float mtoonRimDot = clamp(1.0 - abs(dot(mtoonV, mtoonN)) + uMtoonRimParams.y, 0.0, 1.0);
             vec3 mtoonRimCol = uMtoonRimColor.rgb * pow(mtoonRimDot, max(0.01, uMtoonRimParams.x)) * uMtoonRimParams.z;
             #ifdef MTOON_RIM_TEX
-              mtoonRimCol *= texture2D(mtoonRimSampler, vMtoonUV).rgb;
+              mtoonRimCol *= texture2D(mtoonRimSampler, mtoonUV).rgb;
             #endif
             vec3 mtoonRimLightMix = mix(vec3(1.0), mtoonLightCol + mtoonGi, uMtoonShadingParams.w);
             mtoonCol += mtoonRimCol * mtoonRimLightMix;
+
+            #ifdef MTOON_EYE_PARALLAX
+              // Anime cornea catchlight parallax shifted by live gaze + view angle
+              vec2 mtoonEyeUv = mtoonUV + uMtoonEyeParallax.xy;
+              float mtoonGlintPrimary = exp(-pow(length(mtoonEyeUv - vec2(0.36, 0.34)) / 0.085, 2.0));
+              float mtoonGlintSub = exp(-pow(length(mtoonEyeUv - vec2(0.64, 0.62)) / 0.055, 2.0)) * 0.55;
+              float mtoonEyeFresnel = 0.65 + 0.35 * clamp(dot(mtoonV, mtoonN), 0.0, 1.0);
+              mtoonCol += vec3(0.95, 0.98, 1.0) * (mtoonGlintPrimary + mtoonGlintSub) * uMtoonEyeParallax.w * mtoonEyeFresnel * 0.42;
+            #endif
 
             mtoonCol += emissiveColor;
             color.rgb = clamp(mtoonCol, 0.0, 1.5);
@@ -689,6 +1037,8 @@ export interface VrmMtoonMaterialHandle {
   readonly baseEmissive: Color3;
   setRimLightScale(scale: number): void;
   setSpecularScale(scale: number): void;
+  setTime(timeSec: number): void;
+  setEyeHighlightParallax(offsetX: number, offsetY: number, intensity?: number): void;
   updateLighting(lighting: MtoonLightingUniforms | null): void;
   dispose(): void;
 }
@@ -729,6 +1079,9 @@ export function createVrmMtoonMaterial(
   if (config.transparentWithZWrite) {
     mat.needDepthPrePass = true;
   }
+  if (config.renderQueueOffsetNumber !== 0) {
+    mat.zOffset = -config.renderQueueOffsetNumber * 0.05;
+  }
 
   const baseTex = resolveTexture(gm?.pbrMetallicRoughness?.baseColorTexture?.index);
   if (baseTex) {
@@ -756,6 +1109,7 @@ export function createVrmMtoonMaterial(
     plugin.shadingShiftTexture = resolveTexture(mtoon?.shadingShiftTexture?.index);
     plugin.matcapTexture = resolveTexture(mtoon?.matcapTexture?.index);
     plugin.rimMultiplyTexture = resolveTexture(mtoon?.rimMultiplyTexture?.index);
+    plugin.uvAnimationMaskTexture = resolveTexture(mtoon?.uvAnimationMaskTexture?.index);
   } catch {
     // Graceful fallback to configured StandardMaterial in minimal mock environments.
     plugin = null;
@@ -788,6 +1142,19 @@ export function createVrmMtoonMaterial(
     setSpecularScale(scale: number): void {
       const s = Math.max(0.05, finiteOr(scale, 1));
       mat.specularPower = Math.max(1, 24 * s);
+    },
+    setTime(timeSec: number): void {
+      plugin?.setTime(timeSec);
+    },
+    setEyeHighlightParallax(offsetX: number, offsetY: number, intensity = 0.75): void {
+      if (!plugin || !config.eyeHighlightParallax) return;
+      plugin.setEyeHighlightParallax(
+        true,
+        offsetX,
+        offsetY,
+        config.eyeHighlightStrength,
+        intensity,
+      );
     },
     updateLighting(lighting: MtoonLightingUniforms | null): void {
       plugin?.setLightingOverride(lighting);
@@ -909,6 +1276,10 @@ export class CortanaHologramPlugin extends MaterialPluginBase {
   private enabledFlag = false;
   private options: ResolvedCortanaHologramOptions;
   private timeSec = 0;
+  private beamProgress = 1;
+  private glitchIntensity = 0;
+  private beamMinY = 0;
+  private beamHeight = 20;
   private savedState: SavedMaterialVisualState | null = null;
 
   constructor(material: Material, options: ResolvedCortanaHologramOptions) {
@@ -969,6 +1340,13 @@ export class CortanaHologramPlugin extends MaterialPluginBase {
     this.timeSec = Number.isFinite(timeSec) ? timeSec : 0;
   }
 
+  setFxState(beamProgress: number, glitchIntensity: number, beamMinY: number, beamHeight: number): void {
+    this.beamProgress = clamp(finiteOr(beamProgress, 1), 0, 1);
+    this.glitchIntensity = clamp(finiteOr(glitchIntensity, 0), 0, 1);
+    this.beamMinY = finiteOr(beamMinY, 0);
+    this.beamHeight = Math.max(0.5, finiteOr(beamHeight, 20));
+  }
+
   override isCompatible(): boolean {
     return true;
   }
@@ -991,12 +1369,14 @@ export class CortanaHologramPlugin extends MaterialPluginBase {
         { name: "uHoloTint", size: 4, type: "vec4" },
         { name: "uHoloParams", size: 4, type: "vec4" },
         { name: "uHoloTime", size: 4, type: "vec4" },
+        { name: "uHoloFx", size: 4, type: "vec4" },
       ],
       fragment: `
         #ifdef CORTANA_HOLOGRAM
           uniform vec4 uHoloTint;
           uniform vec4 uHoloParams;
           uniform vec4 uHoloTime;
+          uniform vec4 uHoloFx;
         #endif
       `,
     };
@@ -1020,6 +1400,13 @@ export class CortanaHologramPlugin extends MaterialPluginBase {
       opt.rimIntensity,
     );
     uniformBuffer.updateFloat4("uHoloTime", this.timeSec, 0, 0, 0);
+    uniformBuffer.updateFloat4(
+      "uHoloFx",
+      this.beamProgress,
+      this.glitchIntensity,
+      this.beamMinY,
+      this.beamHeight,
+    );
   }
 
   override getCustomCode(shaderType: string): { [pointName: string]: string } | null {
@@ -1027,6 +1414,10 @@ export class CortanaHologramPlugin extends MaterialPluginBase {
     return {
       CUSTOM_FRAGMENT_BEFORE_FOG: `
         #ifdef CORTANA_HOLOGRAM
+          float holoNormY = clamp((vPositionW.y - uHoloFx.z) / max(0.5, uHoloFx.w), 0.0, 1.0);
+          if (uHoloFx.x < 0.999) {
+            if (holoNormY > uHoloFx.x + 0.06) discard;
+          }
           vec3 holoN = normalize(normalW);
           vec3 holoV = normalize(viewDirectionW);
           float holoFresnel = pow(clamp(1.0 - abs(dot(holoV, holoN)), 0.0, 1.0), uHoloParams.x);
@@ -1036,8 +1427,28 @@ export class CortanaHologramPlugin extends MaterialPluginBase {
           float holoLuma = dot(color.rgb, vec3(0.299, 0.587, 0.114));
           vec3 holoBase = mix(color.rgb, vec3(holoLuma) * uHoloTint.rgb * 1.35, 0.62);
           vec3 holoRim = uHoloTint.rgb * (holoFresnel * uHoloParams.w * 1.55);
-          color.rgb = (holoBase * holoBand + holoRim) * holoPulse;
+          vec3 holoColor = (holoBase * holoBand + holoRim) * holoPulse;
+
+          // Beam-in materialization leading edge glow sweep
+          if (uHoloFx.x < 0.999) {
+            float beamEdge = exp(-pow((holoNormY - uHoloFx.x) / 0.045, 2.0));
+            holoColor += uHoloTint.rgb * (beamEdge * 1.85);
+          }
+
+          // Bounded brief glitch pulse (horizontal micro-band shift & cyan/magenta chroma flicker)
+          if (uHoloFx.y > 0.001) {
+            float glitchBand = step(0.72, fract(sin(floor(vPositionW.y * 18.0) * 12.9898 + floor(uHoloTime.x * 24.0) * 78.233) * 43758.5453));
+            float glitchBoost = glitchBand * uHoloFx.y;
+            holoColor.r += glitchBoost * 0.24;
+            holoColor.b += glitchBoost * 0.36;
+            holoColor *= (1.0 - glitchBoost * 0.22);
+          }
+
+          color.rgb = clamp(holoColor, 0.0, 2.0);
           float holoAlpha = clamp(mix(uHoloTint.a, 0.96, holoFresnel * 0.85), 0.15, 0.98);
+          if (uHoloFx.x < 0.999) {
+            holoAlpha *= smoothstep(uHoloFx.x + 0.06, uHoloFx.x - 0.02, holoNormY);
+          }
           color.a = color.a * holoAlpha;
         #endif
       `,
@@ -1047,14 +1458,19 @@ export class CortanaHologramPlugin extends MaterialPluginBase {
 
 export interface CortanaFootRingHandle {
   readonly mesh: Mesh;
+  readonly secondaryMesh: Mesh;
   readonly material: ShaderMaterial | StandardMaterial;
   readonly usesShaderMaterial: boolean;
+  readonly ringCount: 2;
   update(timeSec: number, bounds: { centerX: number; centerY: number; height: number }, options: ResolvedCortanaHologramOptions): void;
   setVisible(visible: boolean): void;
   dispose(): void;
 }
 
-/** Builds the floating holographic foot-ring projection mesh beneath the avatar. */
+/**
+ * Builds the dual counter-rotating holographic pedestal rings beneath the avatar (`EM-1B`).
+ * Bounded lightweight disc geometry, zero heavy post-processing.
+ */
 export function createHologramFootRing(
   scene: Scene,
   name: string,
@@ -1066,6 +1482,10 @@ export function createHologramFootRing(
   const mesh = CreateDisc(name, { radius, tessellation: 48 }, scene);
   mesh.rotation.x = Math.PI / 2;
   mesh.isPickable = false;
+
+  const secondaryMesh = CreateDisc(`${name}:inner`, { radius: radius * 0.72, tessellation: 40 }, scene);
+  secondaryMesh.rotation.x = Math.PI / 2;
+  secondaryMesh.isPickable = false;
 
   let mat: ShaderMaterial | StandardMaterial;
   let usesShaderMaterial = false;
@@ -1096,6 +1516,7 @@ export function createHologramFootRing(
     usesShaderMaterial = false;
   }
   mesh.material = mat;
+  secondaryMesh.material = mat;
 
   const update = (
     timeSec: number,
@@ -1105,11 +1526,21 @@ export function createHologramFootRing(
     const h = Math.max(1, finiteOr(nextBounds.height, 20));
     const bottom = finiteOr(nextBounds.centerY, h * 0.5) - h * 0.5;
     const floatOffset = Math.sin(timeSec * 2.2) * h * 0.005;
-    mesh.position.x = finiteOr(nextBounds.centerX, 0);
+    const cx = finiteOr(nextBounds.centerX, 0);
+    mesh.position.x = cx;
     mesh.position.y = bottom + h * 0.014 + floatOffset;
     mesh.position.z = 0;
+    mesh.rotation.y = timeSec * 0.45;
     const targetScale = (h * 0.25) / radius;
     mesh.scaling.set(targetScale, targetScale, targetScale);
+
+    // Secondary elevated counter-rotating holographic pedestal ring
+    secondaryMesh.position.x = cx;
+    secondaryMesh.position.y = bottom + h * 0.036 - floatOffset * 0.7;
+    secondaryMesh.position.z = 0;
+    secondaryMesh.rotation.y = -timeSec * 0.85;
+    secondaryMesh.scaling.set(targetScale, targetScale, targetScale);
+
     if (usesShaderMaterial) {
       const sm = mat as ShaderMaterial;
       sm.setFloat("uTime", timeSec);
@@ -1125,8 +1556,173 @@ export function createHologramFootRing(
 
   return {
     mesh,
+    secondaryMesh,
     material: mat,
     usesShaderMaterial,
+    ringCount: 2,
+    update,
+    setVisible(visible: boolean): void {
+      mesh.isVisible = visible;
+      mesh.setEnabled(visible);
+      secondaryMesh.isVisible = visible;
+      secondaryMesh.setEnabled(visible);
+    },
+    dispose(): void {
+      mesh.dispose();
+      secondaryMesh.dispose();
+      mat.dispose();
+    },
+  };
+}
+
+export interface CortanaDataMotesHandle {
+  readonly mesh: Mesh;
+  readonly material: StandardMaterial;
+  readonly moteCount: typeof CORTANA_MOTE_COUNT;
+  readonly drawCalls: 1;
+  readonly triangles: number;
+  readonly positionsBuffer: Float32Array;
+  update(
+    timeSec: number,
+    bounds: { centerX: number; centerY: number; height: number },
+    options: ResolvedCortanaHologramOptions,
+    reducedMotion?: boolean,
+  ): void;
+  setVisible(visible: boolean): void;
+  dispose(): void;
+}
+
+/**
+ * Bounded single-draw-call rising holographic data motes (`EM-1B`: strictly 48 motes,
+ * 96 triangles total, pre-allocated `Float32Array` updated in-place with zero per-frame GC).
+ */
+export function createCortanaDataMotes(
+  scene: Scene,
+  name: string,
+  bounds: { centerX: number; centerY: number; height: number },
+  options: ResolvedCortanaHologramOptions,
+): CortanaDataMotesHandle {
+  const count = CORTANA_MOTE_COUNT;
+  const positions = new Float32Array(count * 4 * 3);
+  const normals = new Float32Array(count * 4 * 3);
+  const uvs = new Float32Array(count * 4 * 2);
+  const indices = new Uint16Array(count * 6);
+
+  // Deterministic per-mote orbital/rise parameters (zero Math.random nondeterminism).
+  const phaseAngle = new Float32Array(count);
+  const radiusFrac = new Float32Array(count);
+  const risePhase = new Float32Array(count);
+  const riseSpeed = new Float32Array(count);
+  const swirlSpeed = new Float32Array(count);
+
+  for (let i = 0; i < count; i += 1) {
+    phaseAngle[i] = (i * 2.3999632297) % (Math.PI * 2); // golden angle spiral
+    radiusFrac[i] = 0.55 + ((i * 37) % 45) / 100;
+    risePhase[i] = (i / count) % 1;
+    riseSpeed[i] = 0.14 + ((i * 19) % 17) * 0.008;
+    swirlSpeed[i] = (i % 2 === 0 ? 1 : -1) * (0.35 + ((i * 11) % 13) * 0.03);
+
+    const vBase = i * 4;
+    for (let v = 0; v < 4; v += 1) {
+      const nIdx = (vBase + v) * 3;
+      normals[nIdx] = 0;
+      normals[nIdx + 1] = 0;
+      normals[nIdx + 2] = -1;
+    }
+    const uvBase = i * 8;
+    uvs[uvBase] = 0;
+    uvs[uvBase + 1] = 0;
+    uvs[uvBase + 2] = 1;
+    uvs[uvBase + 3] = 0;
+    uvs[uvBase + 4] = 1;
+    uvs[uvBase + 5] = 1;
+    uvs[uvBase + 6] = 0;
+    uvs[uvBase + 7] = 1;
+
+    const iBase = i * 6;
+    indices[iBase] = vBase;
+    indices[iBase + 1] = vBase + 1;
+    indices[iBase + 2] = vBase + 2;
+    indices[iBase + 3] = vBase;
+    indices[iBase + 4] = vBase + 2;
+    indices[iBase + 5] = vBase + 3;
+  }
+
+  const mesh = new Mesh(name, scene);
+  const data = new VertexData();
+  data.positions = positions;
+  data.normals = normals;
+  data.uvs = uvs;
+  data.indices = indices;
+  data.applyToMesh(mesh, true);
+  mesh.isPickable = false;
+
+  const mat = new StandardMaterial(`${name}:mat`, scene);
+  mat.emissiveColor = new Color3(...options.tintColor);
+  mat.diffuseColor = Color3.Black();
+  mat.specularColor = Color3.Black();
+  mat.disableLighting = true;
+  mat.backFaceCulling = false;
+  mat.alpha = 0.72;
+  mesh.material = mat;
+
+  const update = (
+    timeSec: number,
+    nextBounds: { centerX: number; centerY: number; height: number },
+    nextOpts: ResolvedCortanaHologramOptions,
+    reducedMotion = false,
+  ): void => {
+    const h = Math.max(1, finiteOr(nextBounds.height, 20));
+    const bottom = finiteOr(nextBounds.centerY, h * 0.5) - h * 0.5;
+    const cx = finiteOr(nextBounds.centerX, 0);
+    const maxRadius = h * 0.27;
+    const halfW = Math.max(0.015, h * 0.0045);
+    const halfH = Math.max(0.03, h * 0.011);
+    const effTime = reducedMotion ? 0 : finiteOr(timeSec, 0);
+
+    for (let i = 0; i < count; i += 1) {
+      const yFrac = ((risePhase[i] ?? 0) + effTime * (riseSpeed[i] ?? 0.14)) % 1;
+      const angle = (phaseAngle[i] ?? 0) + effTime * (swirlSpeed[i] ?? 0.35);
+      const r = maxRadius * (radiusFrac[i] ?? 0.7) * (0.9 + 0.1 * Math.sin(yFrac * Math.PI));
+      const mx = cx + Math.cos(angle) * r;
+      const my = bottom + h * 0.04 + yFrac * h * 0.92;
+      const mz = Math.sin(angle) * r;
+      // Smooth fade scale at bottom spawn and top dissolve
+      const edgeFade = Math.sin(yFrac * Math.PI);
+      const qw = halfW * (0.45 + 0.55 * edgeFade);
+      const qh = halfH * (0.45 + 0.55 * edgeFade);
+
+      const pBase = i * 12;
+      positions[pBase] = mx - qw;
+      positions[pBase + 1] = my - qh;
+      positions[pBase + 2] = mz;
+
+      positions[pBase + 3] = mx + qw;
+      positions[pBase + 4] = my - qh;
+      positions[pBase + 5] = mz;
+
+      positions[pBase + 6] = mx + qw;
+      positions[pBase + 7] = my + qh;
+      positions[pBase + 8] = mz;
+
+      positions[pBase + 9] = mx - qw;
+      positions[pBase + 10] = my + qh;
+      positions[pBase + 11] = mz;
+    }
+
+    mesh.updateVerticesData(VertexBuffer.PositionKind, positions, false, false);
+    mat.emissiveColor.set(nextOpts.tintColor[0], nextOpts.tintColor[1], nextOpts.tintColor[2]);
+  };
+
+  update(0, bounds, options, false);
+
+  return {
+    mesh,
+    material: mat,
+    moteCount: CORTANA_MOTE_COUNT,
+    drawCalls: 1,
+    triangles: count * 2,
+    positionsBuffer: positions,
     update,
     setVisible(visible: boolean): void {
       mesh.isVisible = visible;
@@ -1143,18 +1739,32 @@ export interface CortanaHologramShaderState {
   enabled: boolean;
   attachedMaterialCount: number;
   footRingActive: boolean;
+  dualRingsActive: boolean;
+  pedestalRingCount: number;
+  dataMotesActive: boolean;
+  dataMoteCount: number;
+  beamProgress: number;
+  glitchIntensity: number;
+  reducedMotion: boolean;
   options: ResolvedCortanaHologramOptions;
 }
 
 /**
  * Coordinates the optional Cortana Hologram Shader across ANY active PMX (`MmdStandardMaterial`),
- * VRM (`StandardMaterial` + `VrmMtoonMaterialPlugin`), or GLB rig plus the floating foot-ring.
+ * VRM (`StandardMaterial` + `VrmMtoonMaterialPlugin`), or GLB rig plus the dual holographic
+ * pedestal rings, 48 rising data motes, beam-in materialization sweep, and brief glitch pulse.
  */
 export class CortanaHologramController {
   private readonly scene: Scene;
   private enabled = false;
   private options: ResolvedCortanaHologramOptions = { ...DEFAULT_CORTANA_HOLOGRAM_OPTIONS };
   private timeSec = 0;
+  private beamProgress = 1;
+  private beamDurationSec = DEFAULT_CORTANA_HOLOGRAM_OPTIONS.beamInDurationSec;
+  private glitchIntensity = 0;
+  private glitchRemainingSec = 0;
+  private glitchDurationSec = 0.24;
+  private reducedMotion = false;
   private bounds: { centerX: number; centerY: number; height: number } = {
     centerX: 0,
     centerY: 10,
@@ -1163,10 +1773,12 @@ export class CortanaHologramController {
   private readonly plugins = new WeakMap<Material, CortanaHologramPlugin>();
   private readonly trackedMaterials = new Set<Material>();
   private footRing: CortanaFootRingHandle | null = null;
+  private dataMotes: CortanaDataMotesHandle | null = null;
 
   constructor(scene: Scene, initialOptions: CortanaHologramOptions = {}) {
     this.scene = scene;
     this.options = resolveCortanaHologramOptions(initialOptions);
+    this.beamDurationSec = this.options.beamInDurationSec;
   }
 
   isEnabled(): boolean {
@@ -1177,12 +1789,57 @@ export class CortanaHologramController {
     return { ...this.options, tintColor: [...this.options.tintColor] };
   }
 
+  setReducedMotion(reduced: boolean): void {
+    this.reducedMotion = reduced === true;
+    if (this.reducedMotion) {
+      this.beamProgress = 1;
+      this.glitchIntensity = 0;
+      this.glitchRemainingSec = 0;
+    }
+    this.pushFxUniforms();
+  }
+
+  /** Starts a bottom-to-top holographic materialization beam-in sweep (`0 -> 1`). */
+  triggerBeamIn(durationSec = this.options.beamInDurationSec): void {
+    if (this.reducedMotion) {
+      this.beamProgress = 1;
+      this.pushFxUniforms();
+      return;
+    }
+    this.beamDurationSec = clamp(finiteOr(durationSec, this.options.beamInDurationSec), 0.1, 4.0);
+    this.beamProgress = 0;
+    this.pushFxUniforms();
+  }
+
+  /** Fires a bounded brief holographic glitch pulse (suppressed under `prefers-reduced-motion`). */
+  triggerGlitchPulse(intensity = 0.85, durationSec = 0.24): void {
+    if (this.reducedMotion) {
+      this.glitchIntensity = 0;
+      this.glitchRemainingSec = 0;
+      this.pushFxUniforms();
+      return;
+    }
+    this.glitchIntensity = clamp(finiteOr(intensity, 0.85), 0.05, 1.0);
+    this.glitchDurationSec = clamp(finiteOr(durationSec, 0.24), 0.04, 1.2);
+    this.glitchRemainingSec = this.glitchDurationSec;
+    this.pushFxUniforms();
+  }
+
   getState(): CortanaHologramShaderState {
     this.pruneDisposedMaterials();
+    const ringsActive = this.enabled && this.options.showFootRing && this.footRing !== null;
+    const motesActive = this.enabled && this.options.showDataMotes && this.dataMotes !== null;
     return {
       enabled: this.enabled,
       attachedMaterialCount: this.trackedMaterials.size,
-      footRingActive: this.enabled && this.options.showFootRing && this.footRing !== null,
+      footRingActive: ringsActive,
+      dualRingsActive: ringsActive,
+      pedestalRingCount: ringsActive ? 2 : 0,
+      dataMotesActive: motesActive,
+      dataMoteCount: motesActive ? CORTANA_MOTE_COUNT : 0,
+      beamProgress: Number(this.beamProgress.toFixed(4)),
+      glitchIntensity: Number(this.glitchIntensity.toFixed(4)),
+      reducedMotion: this.reducedMotion,
       options: this.getOptions(),
     };
   }
@@ -1191,7 +1848,14 @@ export class CortanaHologramController {
   attachToMaterials(materials: readonly Material[]): void {
     this.pruneDisposedMaterials();
     for (const mat of materials) {
-      if (!mat || mat.name.startsWith("room-") || mat.name.includes("cortana-foot-ring")) continue;
+      if (
+        !mat ||
+        mat.name.startsWith("room-") ||
+        mat.name.includes("cortana-foot-ring") ||
+        mat.name.includes("cortana-data-motes")
+      ) {
+        continue;
+      }
       let plugin = this.plugins.get(mat);
       if (!plugin) {
         try {
@@ -1205,7 +1869,8 @@ export class CortanaHologramController {
       plugin.setEnabled(this.enabled, this.options);
       plugin.setTime(this.timeSec);
     }
-    this.syncFootRing();
+    this.pushFxUniforms();
+    this.syncPedestalAndMotes();
   }
 
   /** Clears references to previously attached rig materials when switching/removing models. */
@@ -1214,29 +1879,38 @@ export class CortanaHologramController {
       this.plugins.get(mat)?.setEnabled(false);
     }
     this.trackedMaterials.clear();
-    this.syncFootRing();
+    this.syncPedestalAndMotes();
   }
 
-  /** Updates avatar world bounds for accurate foot-ring scale & placement. */
+  /** Updates avatar world bounds for accurate dual-ring & 48-mote column placement. */
   syncBounds(bounds: { centerX: number; centerY: number; height: number }): void {
     this.bounds = {
       centerX: finiteOr(bounds.centerX, 0),
       centerY: finiteOr(bounds.centerY, 10),
       height: Math.max(1, finiteOr(bounds.height, 20)),
     };
+    this.pushFxUniforms();
     this.footRing?.update(this.timeSec, this.bounds, this.options);
+    this.dataMotes?.update(this.timeSec, this.bounds, this.options, this.reducedMotion);
   }
 
-  /** Enables or disables the Cortana Hologram Shader across all active rig materials + foot-ring. */
+  /** Enables or disables the Cortana Hologram Shader across all active rig materials + pedestal FX. */
   setEnabled(enabled: boolean, options?: CortanaHologramOptions): CortanaHologramShaderState {
+    const wasEnabled = this.enabled;
     if (options) {
       this.options = resolveCortanaHologramOptions({ ...this.options, ...options });
+      this.beamDurationSec = this.options.beamInDurationSec;
     }
     this.enabled = enabled;
     this.pruneDisposedMaterials();
     // Auto-discover any scene rig materials if not yet tracked (covers PMX/VRM/GLB uniformly).
     if (enabled && this.trackedMaterials.size === 0) {
       this.attachToMaterials(this.scene.materials);
+    }
+    if (enabled && !wasEnabled) {
+      this.beamProgress = this.reducedMotion ? 1 : 0;
+      this.glitchIntensity = 0;
+      this.glitchRemainingSec = 0;
     }
     for (const mat of this.trackedMaterials) {
       const plugin = this.plugins.get(mat);
@@ -1245,27 +1919,60 @@ export class CortanaHologramController {
       plugin.setEnabled(enabled, this.options);
       plugin.setTime(this.timeSec);
     }
-    this.syncFootRing();
+    this.pushFxUniforms();
+    this.syncPedestalAndMotes();
     return this.getState();
   }
 
-  /** Advances scanline and foot-ring animation by `dtSec` seconds. */
+  /** Advances scanline, beam-in sweep, glitch pulse, dual rings, and 48 motes by `dtSec`. */
   step(dtSec: number): void {
     if (!this.enabled) return;
     const dt = clamp(finiteOr(dtSec, 0.016), 0, 0.25);
     this.timeSec += dt;
+
+    if (this.beamProgress < 1) {
+      this.beamProgress = this.reducedMotion
+        ? 1
+        : Math.min(1, this.beamProgress + dt / Math.max(0.1, this.beamDurationSec));
+    }
+    if (this.glitchRemainingSec > 0) {
+      this.glitchRemainingSec = Math.max(0, this.glitchRemainingSec - dt);
+      const frac = this.glitchDurationSec > 0 ? this.glitchRemainingSec / this.glitchDurationSec : 0;
+      this.glitchIntensity = frac > 0 ? this.glitchIntensity * (0.4 + 0.6 * frac) : 0;
+      if (this.glitchRemainingSec <= 0) {
+        this.glitchIntensity = 0;
+      }
+    }
+
     this.pruneDisposedMaterials();
     for (const mat of this.trackedMaterials) {
       this.plugins.get(mat)?.setTime(this.timeSec);
     }
+    this.pushFxUniforms();
     if (this.footRing && this.options.showFootRing) {
       this.footRing.update(this.timeSec, this.bounds, this.options);
     }
+    if (this.dataMotes && this.options.showDataMotes) {
+      this.dataMotes.update(this.timeSec, this.bounds, this.options, this.reducedMotion);
+    }
   }
 
-  private syncFootRing(): void {
-    const shouldShow = this.enabled && this.options.showFootRing && this.trackedMaterials.size > 0;
-    if (shouldShow) {
+  private pushFxUniforms(): void {
+    const minY = this.bounds.centerY - this.bounds.height * 0.5;
+    for (const mat of this.trackedMaterials) {
+      this.plugins.get(mat)?.setFxState(
+        this.beamProgress,
+        this.glitchIntensity,
+        minY,
+        this.bounds.height,
+      );
+    }
+  }
+
+  private syncPedestalAndMotes(): void {
+    const hasRig = this.enabled && this.trackedMaterials.size > 0;
+    const shouldShowRing = hasRig && this.options.showFootRing;
+    if (shouldShowRing) {
       if (!this.footRing) {
         this.footRing = createHologramFootRing(
           this.scene,
@@ -1278,6 +1985,22 @@ export class CortanaHologramController {
       this.footRing.update(this.timeSec, this.bounds, this.options);
     } else if (this.footRing) {
       this.footRing.setVisible(false);
+    }
+
+    const shouldShowMotes = hasRig && this.options.showDataMotes;
+    if (shouldShowMotes) {
+      if (!this.dataMotes) {
+        this.dataMotes = createCortanaDataMotes(
+          this.scene,
+          "cortana-data-motes",
+          this.bounds,
+          this.options,
+        );
+      }
+      this.dataMotes.setVisible(true);
+      this.dataMotes.update(this.timeSec, this.bounds, this.options, this.reducedMotion);
+    } else if (this.dataMotes) {
+      this.dataMotes.setVisible(false);
     }
   }
 
@@ -1294,5 +2017,7 @@ export class CortanaHologramController {
     this.trackedMaterials.clear();
     this.footRing?.dispose();
     this.footRing = null;
+    this.dataMotes?.dispose();
+    this.dataMotes = null;
   }
 }

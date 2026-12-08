@@ -11,8 +11,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::{
-    find_in_path, handle_request, has_binary, id_json, json_escape, InputSessionGuard, JsonParser,
-    JsonVal, VERSION,
+    atspi, find_in_path, handle_request, has_binary, id_json, json_escape, InputSessionGuard,
+    JsonParser, JsonVal, VERSION,
 };
 
 pub const FRAME_MAGIC: [u8; 4] = *b"ANHF";
@@ -574,9 +574,139 @@ fn run_argv_capture(
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveWindowProbe {
+    pub id: String,
+    pub app: String,
+    pub title: String,
+    pub pid: Option<i64>,
+}
+
+/// Parses `hyprctl activewindow -j` JSON into a safe active-window probe.
+pub fn parse_hyprctl_activewindow_json(raw: &str) -> Option<ActiveWindowProbe> {
+    let parsed = JsonParser::new(raw.trim()).parse_root().ok()?;
+    let obj = parsed.as_obj()?;
+    let addr = obj
+        .get("address")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let app = obj
+        .get("class")
+        .or_else(|| obj.get("initialClass"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let title = obj
+        .get("title")
+        .or_else(|| obj.get("initialTitle"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let pid = obj
+        .get("pid")
+        .and_then(|v| v.as_i64())
+        .filter(|&p| p > 0);
+    if addr.is_empty() && app.is_empty() && title.is_empty() {
+        return None;
+    }
+    Some(ActiveWindowProbe {
+        id: addr,
+        app,
+        title,
+        pid,
+    })
+}
+
+/// Parses `hyprctl cursorpos` (`"123, 456"`) or `hyprctl cursorpos -j` (`{"x":123,"y":456}`).
+pub fn parse_hyprctl_cursorpos(raw: &str) -> Option<(i64, i64)> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        let parsed = JsonParser::new(trimmed).parse_root().ok()?;
+        let obj = parsed.as_obj()?;
+        let x = obj.get("x").and_then(|v| v.as_i64())?;
+        let y = obj.get("y").and_then(|v| v.as_i64())?;
+        return Some((x, y));
+    }
+    let mut parts = trimmed.split(',');
+    let x = parts.next()?.trim().parse::<i64>().ok()?;
+    let y = parts.next()?.trim().parse::<i64>().ok()?;
+    Some((x, y))
+}
+
+fn find_sway_focused_node(val: &JsonVal, depth: usize) -> Option<ActiveWindowProbe> {
+    if depth > 32 {
+        return None;
+    }
+    let obj = val.as_obj()?;
+    if matches!(obj.get("focused"), Some(JsonVal::Bool(true))) {
+        let node_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if node_type == "con" || node_type == "floating_con" {
+            let id = obj
+                .get("id")
+                .and_then(|v| v.as_i64())
+                .map(|n| n.to_string())
+                .unwrap_or_default();
+            let title = obj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let mut app = obj
+                .get("app_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if app.is_empty() {
+                if let Some(wp) = obj.get("window_properties").and_then(|v| v.as_obj()) {
+                    app = wp
+                        .get("class")
+                        .or_else(|| wp.get("instance"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                }
+            }
+            let pid = obj.get("pid").and_then(|v| v.as_i64()).filter(|&p| p > 0);
+            if !id.is_empty() || !app.is_empty() || !title.is_empty() {
+                return Some(ActiveWindowProbe {
+                    id,
+                    app,
+                    title,
+                    pid,
+                });
+            }
+        }
+    }
+    for key in ["nodes", "floating_nodes"] {
+        if let Some(arr) = obj.get(key).and_then(|v| v.as_arr()) {
+            for child in arr {
+                if let Some(hit) = find_sway_focused_node(child, depth + 1) {
+                    return Some(hit);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parses `swaymsg -t get_tree` JSON and returns the currently focused window node.
+pub fn parse_sway_focused_window_json(raw: &str) -> Option<ActiveWindowProbe> {
+    let parsed = JsonParser::new(raw.trim()).parse_root().ok()?;
+    find_sway_focused_node(&parsed, 0)
+}
+
 fn probe_cursor_and_window_json() -> (String, bool) {
     let has_display = env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
     let has_wayland = env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    let has_hyprland = env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|v| !v.is_empty());
+    let has_sway = env::var_os("SWAYSOCK").is_some_and(|v| !v.is_empty());
 
     let mut cursor_x: i64 = 0;
     let mut cursor_y: i64 = 0;
@@ -587,7 +717,73 @@ fn probe_cursor_and_window_json() -> (String, bool) {
     let mut win_pid: Option<i64> = None;
     let mut source = "unavailable";
 
-    if has_display && has_binary("xdotool") {
+    if has_hyprland && has_binary("hyprctl") {
+        source = "hyprland";
+        if let Ok(out) = run_argv_capture("hyprctl", &["cursorpos"], PROBE_TIMEOUT, 256) {
+            if let Some((cx, cy)) = parse_hyprctl_cursorpos(&out) {
+                cursor_x = cx;
+                cursor_y = cy;
+                cursor_ok = true;
+            }
+        }
+        if let Ok(out) = run_argv_capture("hyprctl", &["activewindow", "-j"], PROBE_TIMEOUT, 8192) {
+            if let Some(win) = parse_hyprctl_activewindow_json(&out) {
+                win_id = win.id;
+                win_app = win.app;
+                win_title = win.title;
+                win_pid = win.pid;
+            }
+        }
+    } else if has_sway && has_binary("swaymsg") {
+        source = "sway";
+        if let Ok(out) =
+            run_argv_capture("swaymsg", &["-t", "get_tree"], PROBE_TIMEOUT, MAX_PROBE_STDOUT)
+        {
+            if let Some(win) = parse_sway_focused_window_json(&out) {
+                win_id = win.id;
+                win_app = win.app;
+                win_title = win.title;
+                win_pid = win.pid;
+            }
+        }
+    } else if has_wayland && has_binary("kdotool") {
+        source = "kwin";
+        if let Ok(active_id) = run_argv_capture("kdotool", &["getactivewindow"], PROBE_TIMEOUT, 256)
+        {
+            let trimmed_id = active_id.trim().to_string();
+            if !trimmed_id.is_empty()
+                && trimmed_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'{' || b == b'}')
+            {
+                win_id = trimmed_id.clone();
+                if let Ok(cls) = run_argv_capture(
+                    "kdotool",
+                    &["getwindowclassname", &trimmed_id],
+                    PROBE_TIMEOUT,
+                    1024,
+                ) {
+                    win_app = cls.trim().to_string();
+                }
+                if let Ok(pid_str) = run_argv_capture(
+                    "kdotool",
+                    &["getwindowpid", &trimmed_id],
+                    PROBE_TIMEOUT,
+                    128,
+                ) {
+                    win_pid = pid_str.trim().parse::<i64>().ok();
+                }
+                if let Ok(name) = run_argv_capture(
+                    "kdotool",
+                    &["getwindowname", &trimmed_id],
+                    PROBE_TIMEOUT,
+                    2048,
+                ) {
+                    win_title = name.trim().to_string();
+                }
+            }
+        }
+    } else if has_display && has_binary("xdotool") {
         source = "x11";
         if let Ok(out) = run_argv_capture(
             "xdotool",
@@ -631,43 +827,6 @@ fn probe_cursor_and_window_json() -> (String, bool) {
                 }
                 if let Ok(name) = run_argv_capture(
                     "xdotool",
-                    &["getwindowname", &trimmed_id],
-                    PROBE_TIMEOUT,
-                    2048,
-                ) {
-                    win_title = name.trim().to_string();
-                }
-            }
-        }
-    } else if has_wayland && has_binary("kdotool") {
-        source = "kwin";
-        if let Ok(active_id) = run_argv_capture("kdotool", &["getactivewindow"], PROBE_TIMEOUT, 256)
-        {
-            let trimmed_id = active_id.trim().to_string();
-            if !trimmed_id.is_empty()
-                && trimmed_id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'{' || b == b'}')
-            {
-                win_id = trimmed_id.clone();
-                if let Ok(cls) = run_argv_capture(
-                    "kdotool",
-                    &["getwindowclassname", &trimmed_id],
-                    PROBE_TIMEOUT,
-                    1024,
-                ) {
-                    win_app = cls.trim().to_string();
-                }
-                if let Ok(pid_str) = run_argv_capture(
-                    "kdotool",
-                    &["getwindowpid", &trimmed_id],
-                    PROBE_TIMEOUT,
-                    128,
-                ) {
-                    win_pid = pid_str.trim().parse::<i64>().ok();
-                }
-                if let Ok(name) = run_argv_capture(
-                    "kdotool",
                     &["getwindowname", &trimmed_id],
                     PROBE_TIMEOUT,
                     2048,
@@ -807,6 +966,7 @@ fn capabilities_json() -> String {
     let has_ydotool = has_binary("ydotool");
     let has_wtype = has_binary("wtype");
     let has_busctl = has_binary("busctl");
+    let has_atspi = atspi::is_atspi_available();
     let has_pactl = has_binary("pactl");
     let has_pw_dump = has_binary("pw-dump");
     let has_uinput = Path::new("/dev/uinput").exists();
@@ -814,7 +974,7 @@ fn capabilities_json() -> String {
     let pipewire_or_pulse = has_pactl || has_pw_dump;
 
     format!(
-        "{{\"platform\":\"linux\",\"backend\":\"linux-hands-native\",\"version\":{},\"protocolVersion\":{PROTOCOL_VERSION},\"framing\":\"ANHF/1\",\"binaryAudioPcm\":true,\"cursorAndWindow\":true,\"mediaState\":true,\"input\":{can_input},\"atspiDbus\":{has_busctl},\"pipewire\":{pipewire_or_pulse},\"mpris\":{has_busctl}}}",
+        "{{\"platform\":\"linux\",\"backend\":\"linux-hands-native\",\"version\":{},\"protocolVersion\":{PROTOCOL_VERSION},\"framing\":\"ANHF/1\",\"binaryAudioPcm\":true,\"cursorAndWindow\":true,\"mediaState\":true,\"controlsImplemented\":true,\"controls\":{has_atspi},\"input\":{can_input},\"atspiDbus\":{has_atspi},\"pipewire\":{pipewire_or_pulse},\"mpris\":{has_busctl}}}",
         json_escape(VERSION)
     )
 }
@@ -940,7 +1100,7 @@ pub fn serve_session<R: Read, W: Write>(
                 format!(",\"nonceEcho\":{}", json_escape(nonce))
             };
             let reply = format!(
-                "{{\"ok\":true,\"authenticated\":true,\"backend\":\"linux-hands-native\",\"platform\":\"linux\",\"version\":{},\"protocolVersion\":{PROTOCOL_VERSION}{nonce_part},\"capabilities\":[\"hello\",\"ping\",\"capabilities\",\"cursor_and_window\",\"media_state\",\"audio_pcm_probe\",\"shutdown\"]}}",
+                "{{\"ok\":true,\"authenticated\":true,\"backend\":\"linux-hands-native\",\"platform\":\"linux\",\"version\":{},\"protocolVersion\":{PROTOCOL_VERSION}{nonce_part},\"capabilities\":[\"hello\",\"ping\",\"capabilities\",\"cursor_and_window\",\"media_state\",\"audio_pcm_probe\",\"controls\",\"press\",\"fill\",\"pointer\",\"key\",\"scroll\",\"rest\",\"shutdown\"]}}",
                 json_escape(VERSION)
             );
             if write_frame(writer, FRAME_HELLO, FLAG_NONE, reply.as_bytes()).is_err() {
@@ -1073,7 +1233,144 @@ pub fn serve_session<R: Read, W: Write>(
                             return 0;
                         }
                     }
-                    "pointer" | "scroll" | "key" | "controls" | "watch" | "unwatch" => {
+                    "controls" => {
+                        let pid = params
+                            .and_then(|p| p.get("pid"))
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                        let title = params
+                            .and_then(|p| p.get("title"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let words = params
+                            .and_then(|p| p.get("words").or_else(|| p.get("name")))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        match guard.atspi.list_controls(pid, title, words) {
+                            Ok(res) => {
+                                let flags = if res.redacted_any {
+                                    FLAG_PRIVACY_REDACTED
+                                } else {
+                                    FLAG_NONE
+                                };
+                                let body = format!(
+                                    "{{{}}}",
+                                    res.to_json_fields()
+                                );
+                                if write_rpc_ok(writer, &id_str, &body, flags).is_err() {
+                                    guard.release_all();
+                                    return 0;
+                                }
+                            }
+                            Err(err) => {
+                                if write_rpc_err(writer, &id_str, &err).is_err() {
+                                    guard.release_all();
+                                    return 0;
+                                }
+                            }
+                        }
+                    }
+                    "press" => {
+                        let pid = params
+                            .and_then(|p| p.get("pid"))
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                        let title = params
+                            .and_then(|p| p.get("title"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let name = params
+                            .and_then(|p| p.get("name"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let which = params
+                            .and_then(|p| p.get("which"))
+                            .and_then(|v| v.as_i64())
+                            .and_then(|n| if n > 0 { Some(n as usize) } else { None });
+                        let rehearse = matches!(
+                            params.and_then(|p| p.get("rehearse")),
+                            Some(JsonVal::Bool(true))
+                        );
+                        match guard.atspi.press_control(
+                            pid,
+                            title,
+                            name,
+                            which,
+                            rehearse,
+                            has_binary("xdotool"),
+                        ) {
+                            Ok(res) => {
+                                let on_part = match res.on {
+                                    Some(b) => format!(",\"on\":{b}"),
+                                    None => String::new(),
+                                };
+                                let body = format!(
+                                    "{{\"kind\":{},\"name\":{}{on_part}}}",
+                                    json_escape(&res.kind),
+                                    json_escape(&res.name)
+                                );
+                                if write_rpc_ok(writer, &id_str, &body, FLAG_NONE).is_err() {
+                                    guard.release_all();
+                                    return 0;
+                                }
+                            }
+                            Err(err) => {
+                                if write_rpc_err(writer, &id_str, &err).is_err() {
+                                    guard.release_all();
+                                    return 0;
+                                }
+                            }
+                        }
+                    }
+                    "fill" => {
+                        let pid = params
+                            .and_then(|p| p.get("pid"))
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                        let title = params
+                            .and_then(|p| p.get("title"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let name = params
+                            .and_then(|p| p.get("name"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let which = params
+                            .and_then(|p| p.get("which"))
+                            .and_then(|v| v.as_i64())
+                            .and_then(|n| if n > 0 { Some(n as usize) } else { None });
+                        let text = params
+                            .and_then(|p| p.get("text"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let rehearse = matches!(
+                            params.and_then(|p| p.get("rehearse")),
+                            Some(JsonVal::Bool(true))
+                        );
+                        match guard
+                            .atspi
+                            .fill_control(pid, title, name, which, text, rehearse)
+                        {
+                            Ok(res) => {
+                                let body = format!(
+                                    "{{\"field\":{},\"now\":{}}}",
+                                    json_escape(&res.field),
+                                    json_escape(&res.now)
+                                );
+                                if write_rpc_ok(writer, &id_str, &body, FLAG_NONE).is_err() {
+                                    guard.release_all();
+                                    return 0;
+                                }
+                            }
+                            Err(err) => {
+                                if write_rpc_err(writer, &id_str, &err).is_err() {
+                                    guard.release_all();
+                                    return 0;
+                                }
+                            }
+                        }
+                    }
+                    "pointer" | "scroll" | "key" | "watch" | "unwatch" => {
                         let mut legacy_obj = params.cloned().unwrap_or_default();
                         legacy_obj.insert("op".to_string(), JsonVal::Str(method.to_string()));
                         if let Some(id_val) = obj.get("id") {
@@ -1393,5 +1690,55 @@ Source Output #47
         let f_shut = read_frame(&mut resp_cur, MAX_FRAME_BYTES).unwrap().unwrap();
         assert_eq!(f_shut.msg_type, FRAME_JSON_RPC_RES);
         assert!(String::from_utf8(f_shut.payload).unwrap().contains("\"shuttingDown\":true"));
+    }
+
+    #[test]
+    fn parses_hyprland_and_sway_active_window_fallbacks() {
+        let hypr = parse_hyprctl_activewindow_json(
+            r#"{"address":"0x55aabbcc","class":"firefox","title":"Docs - Firefox","pid":9123}"#,
+        )
+        .expect("parse hyprland activewindow");
+        assert_eq!(hypr.id, "0x55aabbcc");
+        assert_eq!(hypr.app, "firefox");
+        assert_eq!(hypr.title, "Docs - Firefox");
+        assert_eq!(hypr.pid, Some(9123));
+
+        assert_eq!(parse_hyprctl_cursorpos("640, 480\n"), Some((640, 480)));
+        assert_eq!(
+            parse_hyprctl_cursorpos(r#"{"x":1280,"y":720}"#),
+            Some((1280, 720))
+        );
+
+        let sway = parse_sway_focused_window_json(
+            r#"{
+                "id": 1,
+                "type": "root",
+                "focused": false,
+                "nodes": [
+                    {
+                        "id": 2,
+                        "type": "output",
+                        "focused": false,
+                        "floating_nodes": [
+                            {
+                                "id": 77,
+                                "type": "floating_con",
+                                "focused": true,
+                                "name": "Vault.kdbx - KeePassXC",
+                                "app_id": "org.keepassxc.KeePassXC",
+                                "pid": 4444
+                            }
+                        ]
+                    }
+                ]
+            }"#,
+        )
+        .expect("parse sway focused window");
+        assert_eq!(sway.id, "77");
+        assert_eq!(sway.app, "org.keepassxc.KeePassXC");
+        assert_eq!(sway.pid, Some(4444));
+        let (safe_title, redacted) = redact_private_window_title(&sway.app, &sway.title);
+        assert!(redacted);
+        assert_eq!(safe_title, "[REDACTED]");
     }
 }

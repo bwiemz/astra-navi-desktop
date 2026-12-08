@@ -20,6 +20,7 @@ import type { Agenda } from "../core/agenda.ts";
 import { briefingLines } from "../core/agendaTools.ts";
 import type { AgendaWatch } from "../core/agendaWatch.ts";
 import type { Brain } from "../core/brain.ts";
+import { createGrantKillSwitchHook } from "../core/capabilityGrants.ts";
 import { gameOnCard as cardGameOnCard } from "../core/cardWatch.ts";
 import { ConfigStore } from "../core/config.ts";
 import {
@@ -137,7 +138,12 @@ import {
 } from "./liveSubtitles.ts";
 import type { PinnedMissionView } from "../core/missionPlan.ts";
 import { SubtitlesOverlayWindow } from "./subtitlesOverlay.ts";
-import { WindowPerchController } from "./windowPerching.ts";
+import {
+  WindowPerchController,
+  resolvePerchBackend as resolveMultiCompositorPerchBackend,
+  toSharedPerchBackend,
+  type MultiCompositorPerchBackend,
+} from "./windowPerching.ts";
 import type { CoachOverlayPayload } from "../core/guidedCoach.ts";
 import { registerAgendaIpc } from "./agendaIpc.ts";
 import { BrowserDeck } from "./browser.ts";
@@ -319,6 +325,19 @@ let canResize = process.env["XDG_SESSION_TYPE"] !== "wayland";
 let heldCorner: HeldCorner | null = null;
 let typedTaken = 0;
 let lockedEncryptionError: KeyUnavailableError | null = null;
+let unsubscribeGrantChanges: (() => void) | null = null;
+const grantKillSwitch = createGrantKillSwitchHook({
+  getGrantStore: () => daemon?.getSafetyHandle()?.grantStore ?? null,
+  revokeBrainGrants: (reason) => {
+    daemon?.getBrain()?.revokeAllGrants(reason);
+  },
+  onRevoked: (result) => {
+    sendToWindow("stage:grants-changed", {
+      activeCount: result.activeCount,
+      reason: result.reason,
+    });
+  },
+});
 /**
  * The passphrase a recovery left her data protected by, when there is no keyring to keep its
  * key in: the app is restarted with it (`ASTRA_NAVI_PASSPHRASE`), as she is started with it
@@ -430,12 +449,12 @@ function syncDesktopCursorGazeTimer(): void {
   desktopCursorGazeTimer.unref();
 }
 
+function resolveCompositorPerchBackend(): MultiCompositorPerchBackend {
+  return resolveMultiCompositorPerchBackend({ env: process.env, platform: process.platform });
+}
+
 function resolvePerchBackend(): PerchBackend {
-  if (linuxDesktopEnv?.isKdeWayland) return "kwin-wayland";
-  if (process.platform === "linux" && linuxDesktopEnv?.sessionType === "wayland") {
-    return "unsupported";
-  }
-  return "electron-bounds";
+  return toSharedPerchBackend(resolveCompositorPerchBackend());
 }
 
 function getEffectivePerchStatus(): PerchStatus {
@@ -681,9 +700,9 @@ function syncWindowPerching(): void {
     return;
   }
   if (!windowPerchController) {
-    const backend = resolvePerchBackend();
+    const compositorBackend = resolveCompositorPerchBackend();
     windowPerchController = new WindowPerchController({
-      backend,
+      backend: compositorBackend,
       sourceIsPhysicalPixels:
         process.platform === "win32" ||
         (process.platform === "linux" && linuxDesktopEnv?.sessionType === "x11"),
@@ -706,6 +725,12 @@ function syncWindowPerching(): void {
             },
           }
         : undefined,
+      wayland: {
+        appId: app.getName(),
+        title: WINDOW_TITLE,
+        env: process.env,
+      },
+      inputRegion: linuxInputRegion,
       getLayout: async () => (await daemon?.getPlatformAdapter()?.windowManager.layout()) ?? null,
       getDisplays: perchDisplaysNow,
       getCursorPoint: () => {
@@ -1523,6 +1548,12 @@ const voice = createVoiceController({
   isOffline: () => daemon?.getOfflineCoordinator()?.getState().online === false,
   companionState: () => daemon?.getCompanionState()?.snapshot() ?? null,
   isScreenLocked: () => screenLocked,
+  voiceCommandHandlers: {
+    setHandsOff: (enabled) => {
+      if (screenLocked && !enabled) return;
+      return setHandsOff(enabled);
+    },
+  },
   sendToWindow: (channel, ...args) => {
     if (channel === "voice:event" && args[0] && typeof args[0] === "object") {
       const ev = args[0] as { type?: string; state?: string };
@@ -1859,6 +1890,7 @@ const settings = createSettingsController({
       lastCheckedAt: null,
       lastReport: null,
     },
+  memoryDreamer: () => daemon?.getMemoryDreamer() ?? null,
   onDreamingChanged: () => {
     daemon?.syncRoutingAndOfflineFromConfig();
   },
@@ -2051,6 +2083,34 @@ const settings = createSettingsController({
   guidedCoach: () => daemon?.getGuidedCoach() ?? null,
   attentionArbiter: () => daemon?.getAttentionArbiter() ?? null,
   isFullscreenGameActive: () => fullscreenGameActive,
+  acousticClassifierStatus: () => {
+    if (daemon) return daemon.getAcousticClassifierStatus();
+    if (attachedMode && attachedClient) {
+      return attachedClient.call("acoustic.status", {});
+    }
+    return {
+      enabled: config.value.hearing.acousticEvents === true,
+      narrowedOnly: true,
+      lastEvent: null,
+    };
+  },
+  setAcousticClassifierEnabled: async (enabled) => {
+    if (daemon) return daemon.setAcousticClassifierEnabled(enabled);
+    if (attachedMode && attachedClient) {
+      return attachedClient.call("acoustic.setEnabled", { enabled });
+    }
+    await config.update({
+      hearing: {
+        ...config.value.hearing,
+        acousticEvents: enabled,
+      },
+    });
+    return {
+      enabled: config.value.hearing.acousticEvents === true,
+      narrowedOnly: true,
+      lastEvent: null,
+    };
+  },
   latestTtfaMs: () => {
     const samples = daemon?.getFastVoiceTelemetry() ?? [];
     const last = samples.at(-1);
@@ -2175,12 +2235,16 @@ function sendPresence(): void {
     ? liveTaint.readOutsideText || liveTaint.visualTaint
     : latestContextTainted;
   latestContextTainted = contextTainted;
+  const activeGrants = attachedMode
+    ? 0
+    : (daemon?.getSafetyHandle()?.grantStore.activeCount() ?? 0);
   sendToWindow("stage:presence", {
     visible: mainWindow?.isVisible() ?? false,
     asleep: brainAsleep,
     ...(brainAsleep && brainAsleepFor !== null ? { asleepFor: brainAsleepFor } : {}),
     webcamPausedReason,
     activeJobs,
+    activeGrants,
     contextTainted,
     senses: {
       watching: attachedMode ? (attachedPresence?.watching ?? config.value.sight.watch) : config.value.sight.watch,
@@ -2366,7 +2430,15 @@ function ensureCoachOverlay(): GuidedCoachOverlayWindow {
 }
 
 async function setHandsOff(off: boolean): Promise<void> {
+  // Synchronous <1ms grant + live Station/BinaryAudioPlane kill-switch BEFORE any async IPC/fsync (`SA-5b`).
+  grantKillSwitch.onHandsOff(off);
+  daemon?.getReach()?.station?.setHandsOff(off);
+  daemon?.getIpcServer()?.getBinaryAudioPlane()?.setHandsOff(off);
+  daemon?.getAcousticEventLoop()?.setHandsOff(off);
   void coachOverlayWindow?.setHandsOff(off);
+  if (off) {
+    await daemon?.getManagedLlamaServer()?.onPrivacyBoundary("hands-off").catch(() => undefined);
+  }
   await vmcBridge?.setHandsOff(off).catch(() => undefined);
   if (attachedMode && attachedClient) {
     await attachedClient.setHandsOff(off);
@@ -2379,8 +2451,6 @@ async function setHandsOff(off: boolean): Promise<void> {
     return;
   }
   await config.update({ handsOff: off });
-  daemon?.getReach()?.station?.setHandsOff(off);
-  daemon?.getIpcServer()?.getBinaryAudioPlane()?.setHandsOff(off);
   if (off) {
     daemon?.getSpatialBinder()?.clearCursorPosition();
   }
@@ -2393,6 +2463,7 @@ async function setHandsOff(off: boolean): Promise<void> {
   await daemon?.getGuidedCoach()?.stop().catch(() => undefined);
   await daemon?.getResearch()?.stopAll();
   await daemon?.getMissions()?.stopAll();
+  await daemon?.getWorkspaceManager()?.cleanupAllWorktrees("handsOff").catch(() => undefined);
   await daemon?.pauseActiveQueueJobs("hands-off enabled");
 }
 
@@ -2873,6 +2944,7 @@ async function main(): Promise<void> {
   } catch (error) {
     if (error instanceof KeyUnavailableError) {
       lockedEncryptionError = error;
+      grantKillSwitch.onVaultLock(true);
       registerProtocol();
       restrictPermissions();
       settings.registerSettingsIpc();
@@ -3000,6 +3072,14 @@ async function main(): Promise<void> {
     attachedMode = false;
     attachedClient = null;
     daemon = desktopRuntime.daemon;
+    unsubscribeGrantChanges?.();
+    unsubscribeGrantChanges =
+      daemon.getSafetyHandle()?.grantStore.onStateChange((ev) => {
+        sendToWindow("stage:grants-changed", {
+          activeCount: ev.activeCount,
+          ...(ev.reason ? { reason: ev.reason } : {}),
+        });
+      }) ?? null;
     daemon.onSyncStateChange(() => settings.sendSyncStatus());
     voice.attachCallHushingMonitor(daemon.getCallHushingMonitor());
     // First run (or a store just upgraded) made a recovery key; defer prompt until personal data exists.
@@ -3057,6 +3137,9 @@ async function main(): Promise<void> {
     if (quitting) return;
     const wasLocked = screenLocked;
     screenLocked = true;
+    grantKillSwitch.onVaultLock(true);
+    daemon?.getAcousticEventLoop()?.setScreenLocked?.(true);
+    void daemon?.getManagedLlamaServer()?.onPrivacyBoundary("screen-lock").catch(() => undefined);
     const osBus = daemon?.getOsEventBus() ?? null;
     osBus?.setScreenLocked(true);
     daemon?.getSpatialBinder()?.clearCursorPosition();
@@ -3279,6 +3362,24 @@ async function main(): Promise<void> {
         ...(res.error ? { message: res.error } : {}),
       };
     },
+    revokeAllGrants: async () => {
+      if (attachedMode && attachedClient) {
+        const res = (await attachedClient
+          .call("safety.revokeAll", { reason: "stage-shield-click" })
+          .catch(() => null)) as
+          | { ok?: boolean; revokedCount?: number; activeCount?: number; elapsedMs?: number }
+          | null;
+        sendToWindow("stage:grants-changed", { activeCount: 0, reason: "stage-shield-click" });
+        return {
+          ok: res?.ok !== false,
+          revokedCount: typeof res?.revokedCount === "number" ? res.revokedCount : 0,
+          activeCount: 0,
+          elapsedMs: typeof res?.elapsedMs === "number" ? res.elapsedMs : 0,
+        };
+      }
+      const res = grantKillSwitch.revokeNow("stage-shield-click");
+      return { ok: true, ...res };
+    },
     missionAction: async (action, missionId) => {
       const board = daemon?.getMissionBoard();
       if (!board) return;
@@ -3372,6 +3473,7 @@ async function main(): Promise<void> {
     fromSettingsWindow: settings.fromSettingsWindow,
   });
   vmcBridge = new VmcBridge({ handsOff: config.value.handsOff === true });
+  daemon?.setVmcBridge(vmcBridge);
   vmcBridgeIpc = registerVmcBridgeIpc<Electron.IpcMainInvokeEvent>(ipcMain, {
     bridge: vmcBridge,
     fromTrustedWindow: (event) => settings.fromSettingsWindow(event),

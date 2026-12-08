@@ -6,7 +6,9 @@ import {
   MemoryContractError,
   PROVENANCE_CLASSES,
   tokenize,
+  TURN_SOURCE_KINDS,
   type ProvenanceClass,
+  type TurnSourceKind,
 } from "./memory.ts";
 import { episodeTurnKey, insertEpisodeRow } from "./episodeRows.ts";
 import type { OsContextEventBus, OsContextSnapshot } from "./osEventBus.ts";
@@ -104,7 +106,15 @@ export interface EpisodeRecord {
   localOnly?: boolean;
   /** True when recorded automatically from the opt-in `OsContextEventBus` subscription. */
   passiveOsEvent?: boolean;
+  /** Granular taint & provenance flags (`SA-4` MINJA hardening). */
+  tainted?: boolean;
+  audioTaint?: boolean;
+  contextPulseTaint?: boolean;
+  visualTaint?: boolean;
+  sourceKind?: TurnSourceKind;
 }
+
+export { TURN_SOURCE_KINDS, type TurnSourceKind };
 
 export interface PassiveEpisodeSubscriptionOptions {
   /** Opt-in gate for passive OS-context episode recording. Strictly default-OFF (`false`). */
@@ -243,11 +253,32 @@ function parseProvenance(raw: string | null | undefined): ProvenanceClass {
   return "owner_direct";
 }
 
+function parseSourceKind(raw: string | null | undefined): TurnSourceKind | undefined {
+  if (raw && (TURN_SOURCE_KINDS as readonly string[]).includes(raw)) {
+    return raw as TurnSourceKind;
+  }
+  return undefined;
+}
+
 function rowToEpisode(row: EpisodeRow, meta: RowMeta): EpisodeRecord {
   const syncOriginNodeId = metaText(meta, "syncOriginNodeId");
   const syncKey = metaText(meta, "syncKey");
   const localOnly = metaFlag(meta, "localOnly");
   const passiveOsEvent = metaFlag(meta, "passiveOsEvent");
+  const tainted = metaFlag(meta, "tainted") || passiveOsEvent;
+  const audioTaint = metaFlag(meta, "audioTaint");
+  const contextPulseTaint = metaFlag(meta, "contextPulseTaint") || passiveOsEvent;
+  const visualTaint = metaFlag(meta, "visualTaint");
+  const sourceKind =
+    parseSourceKind(metaText(meta, "sourceKind")) ??
+    (passiveOsEvent ? "passive_os_event" : undefined);
+  const rawProvenance = parseProvenance(metaText(meta, "provenanceClass"));
+  // Backward-compatible MINJA hardening: any legacy passive OS episode previously stamped
+  // "agent_inferred" is strictly downgraded to "passive_os_event" on read!
+  const provenanceClass: ProvenanceClass =
+    passiveOsEvent && rawProvenance !== "outside_tainted"
+      ? "passive_os_event"
+      : rawProvenance;
   return {
     id: row.id,
     at: metaText(meta, "at") ?? "",
@@ -258,7 +289,7 @@ function rowToEpisode(row: EpisodeRow, meta: RowMeta): EpisodeRecord {
     summary: row.summary,
     actionKey: row.action_key,
     sourceTurnId: metaText(meta, "sourceTurnId"),
-    provenanceClass: parseProvenance(metaText(meta, "provenanceClass")),
+    provenanceClass,
     validFrom: metaText(meta, "validFrom"),
     validUntil: metaText(meta, "validUntil"),
     ingestedAt: metaText(meta, "ingestedAt"),
@@ -266,6 +297,11 @@ function rowToEpisode(row: EpisodeRow, meta: RowMeta): EpisodeRecord {
     ...(syncOriginNodeId !== null && syncKey !== null ? { syncOriginNodeId, syncKey } : {}),
     ...(localOnly ? { localOnly: true } : {}),
     ...(passiveOsEvent ? { passiveOsEvent: true } : {}),
+    ...(tainted ? { tainted: true } : {}),
+    ...(audioTaint ? { audioTaint: true } : {}),
+    ...(contextPulseTaint ? { contextPulseTaint: true } : {}),
+    ...(visualTaint ? { visualTaint: true } : {}),
+    ...(sourceKind !== undefined ? { sourceKind } : {}),
   };
 }
 
@@ -582,26 +618,49 @@ export class EpisodicGraph {
     ownerConfirmed?: boolean;
     localOnly?: boolean;
     passiveOsEvent?: boolean;
+    tainted?: boolean;
+    audioTaint?: boolean;
+    contextPulseTaint?: boolean;
+    visualTaint?: boolean;
+    sourceKind?: TurnSourceKind;
     context?: EpisodeContext;
   }): number {
     if (
       (entry.kind === "memory_mutation" || entry.kind === "dream_consolidation") &&
-      entry.readOutsideText === true &&
+      (entry.readOutsideText === true ||
+        entry.tainted === true ||
+        entry.audioTaint === true ||
+        entry.contextPulseTaint === true ||
+        entry.visualTaint === true) &&
       entry.ownerConfirmed !== true
     ) {
+      const taintLabel = entry.readOutsideText === true ? "readOutsideText-tainted" : "tainted";
       throw new MemoryContractError(
         "TAINTED_WRITE_BLOCKED",
-        `Blocked recording ${entry.kind} episode on a readOutsideText-tainted turn without explicit owner confirmation.`,
+        `Blocked recording ${entry.kind} episode on a ${taintLabel} turn without explicit owner confirmation.`,
       );
     }
     this.store.ensureM2Tables();
     const at = entry.at ?? this.now().toISOString();
     const ingestedAt = entry.ingestedAt ?? this.now().toISOString();
     const validFrom = entry.validFrom ?? at;
+    const isPassive = entry.passiveOsEvent === true || entry.sourceKind === "passive_os_event";
+    const anyTaint =
+      entry.readOutsideText === true ||
+      entry.tainted === true ||
+      entry.audioTaint === true ||
+      entry.contextPulseTaint === true ||
+      entry.visualTaint === true;
+    // MINJA defense: passive OS events MUST ALWAYS be stamped "passive_os_event" (never "agent_inferred"!).
     const provenanceClass: ProvenanceClass =
-      entry.readOutsideText && !entry.ownerConfirmed
+      (entry.readOutsideText || entry.visualTaint || entry.audioTaint) && !entry.ownerConfirmed
         ? "outside_tainted"
-        : (entry.provenanceClass ?? "owner_direct");
+        : isPassive
+          ? "passive_os_event"
+          : (entry.provenanceClass ?? "owner_direct");
+    const effectiveSourceKind: TurnSourceKind | undefined = isPassive
+      ? "passive_os_event"
+      : parseSourceKind(entry.sourceKind);
 
     const plainSummary = entry.summary.slice(0, 300);
     return this.store.together(() => {
@@ -618,7 +677,16 @@ export class EpisodicGraph {
         validFrom,
         ingestedAt,
       });
-      if (entry.localOnly === true || entry.passiveOsEvent === true) {
+      const extraMeta: Record<string, unknown> = {
+        ...(entry.localOnly === true || isPassive ? { localOnly: true } : {}),
+        ...(isPassive ? { passiveOsEvent: true } : {}),
+        ...(anyTaint || isPassive ? { tainted: true } : {}),
+        ...(entry.audioTaint === true ? { audioTaint: true } : {}),
+        ...(entry.contextPulseTaint === true || isPassive ? { contextPulseTaint: true } : {}),
+        ...(entry.visualTaint === true ? { visualTaint: true } : {}),
+        ...(effectiveSourceKind !== undefined ? { sourceKind: effectiveSourceKind } : {}),
+      };
+      if (Object.keys(extraMeta).length > 0) {
         const row = this.store.one<{ id: number; meta: string }>(
           "SELECT id, meta FROM episodes WHERE id = ?",
           id,
@@ -628,8 +696,7 @@ export class EpisodicGraph {
             "UPDATE episodes SET meta = ? WHERE id = ?",
             sealMeta(this.store.getEncryptedStore(), "episodes", [id], {
               ...this.openEpisodeMeta(row),
-              localOnly: true,
-              ...(entry.passiveOsEvent === true ? { passiveOsEvent: true } : {}),
+              ...extraMeta,
             }),
             id,
           );
@@ -1132,6 +1199,20 @@ export class EpisodicGraph {
         ingestedAt,
         syncOrigin: origin,
       });
+      const peerRow = this.store.one<{ id: number; meta: string }>(
+        "SELECT id, meta FROM episodes WHERE id = ?",
+        id,
+      );
+      if (peerRow) {
+        this.store.run(
+          "UPDATE episodes SET meta = ? WHERE id = ?",
+          sealMeta(this.store.getEncryptedStore(), "episodes", [id], {
+            ...this.openEpisodeMeta(peerRow),
+            sourceKind: "peer_synced",
+          }),
+          id,
+        );
+      }
       if (entry.context) this.saveContextRow(id, entry.context);
       this.indexEpisodeWords(id, entry.at, entry.activeApp, summary, entry.context);
       return id;
@@ -1286,7 +1367,10 @@ export class EpisodicGraph {
       activeApp: cleanApp,
       mode,
       summary,
-      provenanceClass: "agent_inferred",
+      provenanceClass: "passive_os_event",
+      sourceKind: "passive_os_event",
+      contextPulseTaint: true,
+      tainted: true,
       localOnly: true,
       passiveOsEvent: true,
       ...(cleanTitle ? { context: { windowTitle: cleanTitle } } : {}),

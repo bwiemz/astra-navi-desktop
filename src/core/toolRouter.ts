@@ -11,7 +11,10 @@ import {
   ToolLoopGuard,
   validateToolArguments,
 } from "./grammarGuard.ts";
+import { DIRECT_HAND_HINTS, DIRECT_HAND_TOOLS } from "./directHands.ts";
 import { TOOLS } from "./permissions.ts";
+
+export { DIRECT_HAND_HINTS, DIRECT_HAND_TOOLS };
 
 export {
   canonicalizeArgs,
@@ -361,6 +364,7 @@ export const HINTS: Readonly<Record<string, Hint>> = {
       /\b(?:clipboard_quick_action|(?:summari[sz]e|translate|proofread|rephrase|rewrite|fix(?:\s+(?:the\s+|my\s+)?(?:grammar|spelling|typos?|writing|text|it))?)\b[^\n]{0,50}\b(?:clipboard|copied(?:\s+text)?)|\b(?:clipboard|copied(?:\s+text)?)\b[^\n]{0,50}\b(?:summari[sz]e|translate|proofread|rephrase|rewrite|fix(?:\s+(?:the\s+|my\s+)?(?:grammar|spelling|typos?|writing|text|it))?))\b|(?:クリップボード|コピー)[^\n]{0,30}(?:要約|翻訳|校正|直し)|(?:要約|翻訳|校正|直し)[^\n]{0,30}(?:クリップボード|コピー)|(?:剪贴板|复制)[^\n]{0,30}(?:总结|摘要|翻译|修正|润色)|(?:总结|摘要|翻译|修正|润色)[^\n]{0,30}(?:剪贴板|复制)/i,
     sayings: [],
   },
+  ...DIRECT_HAND_HINTS,
 };
 
 const EXPLICIT_CALENDAR_RE = /\b(?:calendar|agenda)\b|カレンダー|予定表|日历|日程表/i;

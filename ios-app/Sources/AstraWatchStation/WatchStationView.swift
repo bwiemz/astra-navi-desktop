@@ -23,6 +23,7 @@ public final class WatchStationViewModel: ObservableObject {
     @Published public private(set) var claimedHandoffSummary: String?
     @Published public private(set) var handoffBusy = false
     @Published public private(set) var isReachable = false
+    @Published public private(set) var viaPhoneRelay = false
     @Published public private(set) var isRefreshing = false
     @Published public private(set) var busyApprovalIds: Set<String> = []
     @Published public private(set) var busyRecoveryIds: Set<String> = []
@@ -121,6 +122,7 @@ public final class WatchStationViewModel: ObservableObject {
 
         switch outcome {
         case let .ok(newState):
+            viaPhoneRelay = false
             isReachable = true
             await triggerTransitionHaptics(newState, pendingHandoff: nextHandoff)
             state = newState
@@ -131,19 +133,59 @@ public final class WatchStationViewModel: ObservableObject {
             WidgetCenter.shared.reloadAllTimelines()
             #endif
         case .unpaired:
+            if await tryRelayStatusRefresh() {
+                return
+            }
+            viaPhoneRelay = false
             isReachable = false
             pendingHandoff = nil
             bannerMessage = "Pair in Astra Station on iPhone first."
         case let .signInRequired(reason):
+            viaPhoneRelay = false
             isReachable = false
             bannerMessage = reason
         case let .refused(_, reason):
+            viaPhoneRelay = false
             isReachable = false
             bannerMessage = reason
         case .unreachable:
+            if await tryRelayStatusRefresh() {
+                return
+            }
+            viaPhoneRelay = false
             isReachable = false
             bannerMessage = "PC Station offline."
         }
+    }
+
+    private func tryRelayStatusRefresh() async -> Bool {
+        #if canImport(WatchConnectivity)
+        let relayResult = await WatchConnectivityBridge.shared.sendRelayRequest(
+            WatchRelayRequest(action: .status)
+        )
+        guard case let .success(resp) = relayResult,
+              resp.ok,
+              let relayedState = resp.companionState
+        else {
+            return false
+        }
+        viaPhoneRelay = true
+        isReachable = true
+        await triggerTransitionHaptics(relayedState, pendingHandoff: resp.pendingHandoff)
+        state = relayedState
+        pendingHandoff = resp.pendingHandoff
+        bannerMessage = nil
+        CompanionWidgetSnapshot(from: relayedState, pendingHandoff: resp.pendingHandoff).save()
+        if let mirroredActivity = resp.liveActivityState {
+            mirroredActivity.save()
+        }
+        #if canImport(WidgetKit)
+        WidgetCenter.shared.reloadAllTimelines()
+        #endif
+        return true
+        #else
+        return false
+        #endif
     }
 
     /// 1-tap *"Continue with Astra"* handoff claim (`POST /api/handoff { action: "claim" }`).
@@ -190,6 +232,29 @@ public final class WatchStationViewModel: ObservableObject {
         case let .refused(_, reason):
             bannerMessage = reason
         case let .unreachable(reason):
+            #if canImport(WatchConnectivity)
+            let relayResult = await WatchConnectivityBridge.shared.sendRelayRequest(
+                WatchRelayRequest(action: .handoffClaim, ticketId: card.id)
+            )
+            if case let .success(resp) = relayResult {
+                if resp.ok, let claimed = resp.handoffClaim {
+                    viaPhoneRelay = true
+                    pendingHandoff = nil
+                    let summaryText = claimed.ticket.summary.isEmpty
+                        ? (claimed.ticket.missionTitle ?? claimed.ticket.title ?? "Continued on Watch.")
+                        : claimed.ticket.summary
+                    claimedHandoffSummary = summaryText
+                    if let lastTurn = claimed.thread.last {
+                        lastReply = "\(lastTurn.from): \(lastTurn.text)"
+                    }
+                    bannerMessage = "Continued via iPhone."
+                    await refresh()
+                    return
+                }
+                bannerMessage = resp.message ?? reason
+                return
+            }
+            #endif
             bannerMessage = reason
         }
     }
@@ -216,12 +281,12 @@ public final class WatchStationViewModel: ObservableObject {
             allow: allow,
             title: card.title,
             using: credentialStore,
-            fallbackOutbox: outbox
+            fallbackOutbox: nil
         )
-        queuedOutboxCount = await outbox.list().count
 
         switch outcome {
         case .settled:
+            viaPhoneRelay = false
             bannerMessage = allow ? "Approved: \(card.title)" : "Denied: \(card.title)"
             await refresh()
         case let .alreadySettled(reason):
@@ -244,8 +309,44 @@ public final class WatchStationViewModel: ObservableObject {
         case let .refused(_, reason):
             bannerMessage = reason
         case let .unreachable(reason):
-            bannerMessage = reason
+            #if canImport(WatchConnectivity)
+            // Automatic bidirectional WatchConnectivity relay fallback (never relays pcOnly!).
+            let relayReq = WatchRelayRequest(
+                action: allow ? .approve : .deny,
+                approvalId: card.id,
+                allow: allow,
+                pcOnly: card.effectivePcOnly,
+                sensitive: card.sensitive ?? false,
+                metadataText: "\(card.title) \(card.command) \(card.reason)"
+            )
+            let relayResult = await WatchConnectivityBridge.shared.sendRelayRequest(relayReq)
+            if case let .success(resp) = relayResult {
+                if resp.ok {
+                    viaPhoneRelay = true
+                    bannerMessage = allow ? "Approved via iPhone: \(card.title)" : "Denied via iPhone: \(card.title)"
+                    await refresh()
+                    queuedOutboxCount = await outbox.list().count
+                    return
+                }
+                if resp.errorCode == HybridRecoveryClient.pcOnlyErrorCode {
+                    bannerMessage = "Approve on PC only."
+                    queuedOutboxCount = await outbox.list().count
+                    return
+                }
+                if resp.statusCode != 503 {
+                    bannerMessage = resp.message ?? reason
+                    queuedOutboxCount = await outbox.list().count
+                    return
+                }
+            }
+            #endif
+            if await outbox.enqueueApproval(id: card.id, allow: allow, title: card.title) != nil {
+                bannerMessage = "Station unreachable \u{2014} decision queued."
+            } else {
+                bannerMessage = reason
+            }
         }
+        queuedOutboxCount = await outbox.list().count
     }
 
     /// Phase 2 Hybrid Recovery Approve / Deny (`POST /api/mission/inbox/act { action: "decide_recovery" }`).
@@ -302,6 +403,32 @@ public final class WatchStationViewModel: ObservableObject {
         case let .failure(.refused(_, reason)):
             bannerMessage = reason
         case let .failure(.unreachable(reason)):
+            #if canImport(WatchConnectivity)
+            let relayReq = WatchRelayRequest(
+                action: .decideRecovery,
+                proposalId: proposal.proposalId,
+                taskId: proposal.taskId.isEmpty ? nil : proposal.taskId,
+                allow: allow,
+                pcOnly: proposal.effectivePcOnly,
+                sensitive: proposal.sensitive,
+                metadataText: "\(proposal.proposedStepTitle) \(proposal.proposedCommandPreview)"
+            )
+            let relayResult = await WatchConnectivityBridge.shared.sendRelayRequest(relayReq)
+            if case let .success(resp) = relayResult {
+                if resp.ok {
+                    viaPhoneRelay = true
+                    bannerMessage = resp.message ?? (allow ? "Approved via iPhone." : "Denied via iPhone.")
+                    await refresh()
+                    return
+                }
+                if resp.errorCode == HybridRecoveryClient.pcOnlyErrorCode {
+                    bannerMessage = "Approve on PC only."
+                    return
+                }
+                bannerMessage = resp.message ?? reason
+                return
+            }
+            #endif
             bannerMessage = reason
         }
     }
@@ -328,7 +455,8 @@ public final class WatchStationViewModel: ObservableObject {
         }
     }
 
-    /// Sends dictated/typed Push-to-Talk text to `POST /api/companion/ptt`.
+    /// Sends dictated/typed Push-to-Talk text to `POST /api/companion/ptt` with automatic
+    /// WatchConnectivity iPhone relay fallback before queueing offline.
     public func sendTextPushToTalk() async {
         let prompt = quickPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty, !pttBusy else { return }
@@ -339,8 +467,28 @@ public final class WatchStationViewModel: ObservableObject {
         let outcome = await pttController.sendText(
             prompt,
             using: credentialStore,
-            fallbackOutbox: outbox
+            fallbackOutbox: nil
         )
+        if case .unreachable = outcome {
+            #if canImport(WatchConnectivity)
+            let relayResult = await WatchConnectivityBridge.shared.sendRelayRequest(
+                WatchRelayRequest(
+                    action: .ptt,
+                    text: prompt,
+                    waitForReplyMs: WatchPTTController.defaultWaitForReplyMs
+                )
+            )
+            if case let .success(resp) = relayResult, resp.ok, let ptt = resp.pttResponse {
+                viaPhoneRelay = true
+                await handlePTTOutcome(ptt.status == "accepted" ? .accepted(ptt) : .replied(ptt))
+                return
+            }
+            #endif
+            if let queued = await outbox.enqueue(prompt, kind: .say) {
+                await handlePTTOutcome(.queuedOffline(queued))
+                return
+            }
+        }
         await handlePTTOutcome(outcome)
     }
 
@@ -354,6 +502,26 @@ public final class WatchStationViewModel: ObservableObject {
             mode: .binaryWav,
             using: credentialStore
         )
+        if case .unreachable = outcome {
+            #if canImport(WatchConnectivity)
+            // Keep base64 voice clips strictly within the 64 KiB WatchConnectivity relay ceiling.
+            if wav.count <= 44 * 1024 {
+                let relayResult = await WatchConnectivityBridge.shared.sendRelayRequest(
+                    WatchRelayRequest(
+                        action: .ptt,
+                        audioBase64: wav.base64EncodedString(),
+                        mimeType: "audio/wav",
+                        waitForReplyMs: WatchPTTController.defaultWaitForReplyMs
+                    )
+                )
+                if case let .success(resp) = relayResult, resp.ok, let ptt = resp.pttResponse {
+                    viaPhoneRelay = true
+                    await handlePTTOutcome(ptt.status == "accepted" ? .accepted(ptt) : .replied(ptt))
+                    return
+                }
+            }
+            #endif
+        }
         await handlePTTOutcome(outcome)
     }
 
@@ -453,12 +621,44 @@ private struct NoopWatchHapticDriver: HapticDriver {
     func play(_ cue: WatchHapticCue) async {}
 }
 
+private extension View {
+    /// Binds watchOS 11 Apple Watch Double Tap (`.handGestureShortcut(.primaryAction)`) ONLY
+    /// when `enabled == true` (strictly disabled on all `pcOnly` cards and proposals).
+    @ViewBuilder
+    func astraDoubleTapPrimary(enabled: Bool) -> some View {
+        if #available(watchOS 11.0, *) {
+            if enabled {
+                self.handGestureShortcut(.primaryAction)
+            } else {
+                self
+            }
+        } else {
+            self
+        }
+    }
+}
+
 /// Primary Apple Watch SwiftUI Watch Station view.
 public struct WatchStationView: View {
     @StateObject private var model: WatchStationViewModel
 
     public init(model: WatchStationViewModel = WatchStationViewModel()) {
         _model = StateObject(wrappedValue: model)
+    }
+
+    /// Selects a single non-`pcOnly` primary action target for watchOS 11 Double Tap.
+    /// Strictly skips every `pcOnly` approval card or sensitive recovery proposal.
+    private var primaryDoubleTapTarget: String {
+        if model.pendingHandoff != nil {
+            return "handoff"
+        }
+        if let firstSafeApproval = (model.state?.pendingApprovals ?? []).first(where: { !$0.effectivePcOnly }) {
+            return "approval:\(firstSafeApproval.id)"
+        }
+        if let firstSafeRecovery = model.pendingRecoveryProposals.first(where: { !$0.effectivePcOnly && $0.isWithinAttemptCap }) {
+            return "recovery:\(firstSafeRecovery.proposalId)"
+        }
+        return "ptt"
     }
 
     public var body: some View {
@@ -520,6 +720,11 @@ public struct WatchStationView: View {
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.yellow)
                 }
+                if model.viaPhoneRelay {
+                    Label("via iPhone", systemImage: "iphone")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.cyan)
+                }
             }
             Spacer(minLength: 0)
         }
@@ -550,6 +755,7 @@ public struct WatchStationView: View {
                 .tint(.cyan)
                 .buttonStyle(.borderedProminent)
                 .disabled(model.handoffBusy)
+                .astraDoubleTapPrimary(enabled: primaryDoubleTapTarget == "handoff")
             }
             .padding(8)
             .background(Color.cyan.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
@@ -607,6 +813,10 @@ public struct WatchStationView: View {
                                 .tint(.green)
                                 .buttonStyle(.borderedProminent)
                                 .disabled(model.busyRecoveryIds.contains(proposal.proposalId))
+                                .astraDoubleTapPrimary(
+                                    enabled: !proposal.effectivePcOnly
+                                        && primaryDoubleTapTarget == "recovery:\(proposal.proposalId)"
+                                )
 
                                 Button(role: .destructive) {
                                     Task { await model.decideRecovery(proposal: proposal, allow: false) }
@@ -681,6 +891,10 @@ public struct WatchStationView: View {
                                 .tint(.green)
                                 .buttonStyle(.borderedProminent)
                                 .disabled(model.busyApprovalIds.contains(card.id))
+                                .astraDoubleTapPrimary(
+                                    enabled: !card.effectivePcOnly
+                                        && primaryDoubleTapTarget == "approval:\(card.id)"
+                                )
 
                                 Button(role: .destructive) {
                                     Task { await model.decide(card: card, allow: false) }
@@ -720,6 +934,7 @@ public struct WatchStationView: View {
             .tint(model.audio.isRecording ? Color.red : Color.pink)
             .buttonStyle(.borderedProminent)
             .disabled(model.pttBusy)
+            .astraDoubleTapPrimary(enabled: primaryDoubleTapTarget == "ptt")
 
             TextField("Dictate to Astra\u{2026}", text: $model.quickPrompt)
                 .onSubmit {
@@ -746,9 +961,25 @@ public struct WatchStationView: View {
 }
 
 #if canImport(WatchConnectivity)
+/// Thread-safe one-shot gate ensuring `WCSession.sendMessage` callbacks resume a continuation at most once.
+private final class WatchRelayContinuationGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var resumed = false
+
+    func tryClaim() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !resumed else { return false }
+        resumed = true
+        return true
+    }
+}
+
 /// Receives paired Station metadata (address + certificate SHA-256 pin) and live sign-in
-/// hand-overs from the paired iPhone via WatchConnectivity. Device tokens are persisted ONLY
-/// in the Watch Keychain (`StationCredentialStore.shared`), never in `UserDefaults`.
+/// hand-overs from the paired iPhone via WatchConnectivity, and sends bidirectional
+/// `WatchRelayRequest` HTTP/PTT proxy calls when the Watch lacks direct Wi-Fi/Tailscale.
+/// Device tokens are persisted ONLY in the Watch Keychain (`StationCredentialStore.shared`),
+/// never in `UserDefaults`.
 public final class WatchConnectivityBridge: NSObject, WCSessionDelegate, @unchecked Sendable {
     public static let shared = WatchConnectivityBridge()
 
@@ -757,6 +988,45 @@ public final class WatchConnectivityBridge: NSObject, WCSessionDelegate, @unchec
         let session = WCSession.default
         session.delegate = self
         session.activate()
+    }
+
+    /// Sends a typed `WatchRelayRequest` to the paired iPhone (`PhoneWatchRelay`) over
+    /// `WCSession.sendMessage` when direct Watch -> PC Station networking is unavailable.
+    /// Strictly enforces `pcOnly` refusal and the 64 KiB cap before transmitting.
+    public func sendRelayRequest(
+        _ request: WatchRelayRequest
+    ) async -> Result<WatchRelayResponse, WatchRelayError> {
+        let payload: [String: Any]
+        switch WatchRelayCodec.toWatchMessage(request) {
+        case let .success(encoded):
+            payload = encoded
+        case let .failure(err):
+            return .failure(err)
+        }
+
+        guard WCSession.isSupported(),
+              WCSession.default.activationState == .activated,
+              WCSession.default.isReachable
+        else {
+            return .failure(.invalidRequest("Paired iPhone is not reachable via WatchConnectivity."))
+        }
+
+        return await withCheckedContinuation { continuation in
+            let gate = WatchRelayContinuationGate()
+            WCSession.default.sendMessage(
+                payload,
+                replyHandler: { reply in
+                    guard gate.tryClaim() else { return }
+                    continuation.resume(returning: WatchRelayCodec.response(fromWatchReply: reply))
+                },
+                errorHandler: { error in
+                    guard gate.tryClaim() else { return }
+                    continuation.resume(
+                        returning: .failure(.invalidRequest(error.localizedDescription))
+                    )
+                }
+            )
+        }
     }
 
     public func session(

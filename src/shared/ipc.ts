@@ -537,6 +537,8 @@ export interface Presence {
   webcamPausedReason?: WebcamPauseReason;
   /** Count of background missions/research/board jobs currently active. */
   activeJobs?: number;
+  /** Count of active pc-local scoped CapabilityGrants (`SA-5b`). */
+  activeGrants?: number;
   /** True when the active conversation context carries untrusted screen/outside text (`T-1`). */
   contextTainted?: boolean;
   senses: Senses;
@@ -805,6 +807,15 @@ export interface AichanBridge {
     restoredCount?: number;
     message?: string;
   }>;
+  /** Synchronously revokes all active scoped capability grants (`SA-5b`). */
+  revokeAllGrants?(): Promise<{
+    ok: boolean;
+    revokedCount: number;
+    activeCount: number;
+    elapsedMs: number;
+  }>;
+  /** Receives live active scoped grant count updates for the `#status-pill` shield dot (`SA-5b`). */
+  onGrantsChanged?(listener: (payload: { activeCount: number; reason?: string }) => void): void;
 }
 
 export interface MainWindowClickThroughInput {

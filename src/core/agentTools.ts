@@ -648,10 +648,13 @@ function gate<Input>(
     }
     try {
       // Before anything else: with her hands off the controls nothing that changes
-      // anything runs, and the user is not even asked.
+      // anything runs (nor do direct desktop/IDE/browser/lecture hands), and the user is not even asked.
       if (
         policySnapshot.handsOff &&
         (changesSomething(toolName, input) ||
+          toolName === TOOLS.ideContext ||
+          toolName === TOOLS.browserTab ||
+          toolName === TOOLS.summarizeLecture ||
           (toolName === TOOLS.activateSkill &&
             (typeof input !== "object" ||
               input === null ||

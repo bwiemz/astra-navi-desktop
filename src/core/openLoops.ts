@@ -823,6 +823,147 @@ export class OpenLoopTracker {
     return true;
   }
 
+  /**
+   * Reopens a closed open loop (used by Dreaming Journal 1-click Restore).
+   * Returns the restored entry or null if the loop does not exist or is already active.
+   */
+  async reopenLoop(id: string, extendDays = this.defaultTtlDays): Promise<OpenLoopEntry | null> {
+    const loop = this.state.loops.find((l) => l.id === id);
+    if (!loop || loop.status === "active") return null;
+    const now = this.now();
+    loop.status = "active";
+    loop.closedAt = null;
+    loop.closedReason = null;
+    const expMs = Date.parse(loop.expiresAt);
+    if (!Number.isFinite(expMs) || expMs <= now.getTime()) {
+      loop.expiresAt = new Date(
+        now.getTime() + Math.max(1, extendDays) * 86_400_000,
+      ).toISOString();
+    }
+    this.state.updatedAt = now.toISOString();
+    await this.persist(this.state);
+    return { ...loop, keywords: [...loop.keywords] };
+  }
+
+  /**
+   * Dreaming 2.0 (`SA-4`) auto-closure: closes active open loops when a strictly CLEAN
+   * subsequent owner turn clearly resolves the topic. Never accepts tainted turns or
+   * untrusted `sourceKind`s (`passive_os_event`, `imported`, `peer_synced`, `vault_rag`).
+   */
+  async autoCloseFromCleanTurns(
+    turns: readonly {
+      at: string;
+      said: string;
+      outside?: boolean;
+      tainted?: boolean;
+      audioTaint?: boolean;
+      contextPulseTaint?: boolean;
+      visualTaint?: boolean;
+      sourceKind?: string;
+    }[],
+    now: Date = this.now(),
+  ): Promise<Array<{ loop: OpenLoopEntry; sourceTurnAt: string }>> {
+    if (!this.loaded) {
+      await this.load().catch(() => undefined);
+    }
+    this.expireStaleLoops();
+    const active = this.state.loops.filter((l) => l.status === "active");
+    if (active.length === 0 || turns.length === 0) return [];
+
+    const TEMPORAL_NOISE = new Set([
+      "today",
+      "tomorrow",
+      "tonight",
+      "week",
+      "weekend",
+      "monday",
+      "tuesday",
+      "wednesday",
+      "thursday",
+      "friday",
+      "saturday",
+      "sunday",
+      "soon",
+      "next",
+      "this",
+      "morning",
+      "afternoon",
+      "evening",
+      "need",
+      "have",
+      "got",
+      "trying",
+      "waiting",
+    ]);
+
+    const cleanTurns = turns.filter((t) => {
+      if (
+        t.outside === true ||
+        t.tainted === true ||
+        t.audioTaint === true ||
+        t.contextPulseTaint === true ||
+        t.visualTaint === true
+      ) {
+        return false;
+      }
+      if (t.sourceKind !== undefined && t.sourceKind !== "owner_chat") {
+        return false;
+      }
+      const text = t.said.trim();
+      if (!text || PULSE_SMUGGLE_RE.test(text) || detectMemoryPoisoning(text).poisoned) {
+        return false;
+      }
+      return RESOLUTION_CUE_RE.test(text);
+    });
+
+    if (cleanTurns.length === 0) return [];
+
+    const closed: Array<{ loop: OpenLoopEntry; sourceTurnAt: string }> = [];
+    const nowIso = now.toISOString();
+
+    for (const loop of active) {
+      const loopCreatedMs = Date.parse(loop.createdAt);
+      const loopTokens = loop.keywords.filter(
+        (tok) => tok.length >= 3 || (tok.length >= 2 && CJK_CHAR_RE.test(tok)),
+      );
+      if (loopTokens.length === 0) continue;
+      const substantiveLoopTokens = loopTokens.filter((tok) => !TEMPORAL_NOISE.has(tok));
+      const matchBase = substantiveLoopTokens.length > 0 ? substantiveLoopTokens : loopTokens;
+
+      for (const turn of cleanTurns) {
+        const turnMs = Date.parse(turn.at);
+        if (Number.isFinite(loopCreatedMs) && Number.isFinite(turnMs) && turnMs <= loopCreatedMs) {
+          continue;
+        }
+        const turnTokens = loopKeywordTokens(turn.said);
+        if (turnTokens.length === 0) continue;
+        const turnSet = new Set(turnTokens);
+        const sharedSubstantive = matchBase.filter((tok) => turnSet.has(tok)).length;
+        const overlap = keywordOverlapRatio(matchBase, turnTokens);
+        const resolved =
+          sharedSubstantive >= 2 ||
+          overlap >= 0.5 ||
+          (sharedSubstantive >= 1 && matchBase.length <= 2);
+        if (resolved) {
+          loop.status = "closed";
+          loop.closedAt = nowIso;
+          loop.closedReason = "dreaming-resolved";
+          closed.push({
+            loop: { ...loop, keywords: [...loop.keywords] },
+            sourceTurnAt: turn.at,
+          });
+          break;
+        }
+      }
+    }
+
+    if (closed.length > 0) {
+      this.state.updatedAt = nowIso;
+      await this.persist(this.state);
+    }
+    return closed;
+  }
+
   /** Permanently deletes an open loop by ID. */
   async deleteLoop(id: string): Promise<boolean> {
     const before = this.state.loops.length;

@@ -260,6 +260,36 @@ export function classifyToolSequenceRole(
     return { role: "private_read", sensitive: true, target: "clipboard" };
   }
 
+  if (toolName === "ide_context") {
+    const file = readInputString(input, "file");
+    return {
+      role: "private_read",
+      sensitive: true,
+      target: file || "ide_context",
+      what: file ? `the IDE context for ${file}` : "the active IDE context",
+    };
+  }
+
+  if (toolName === "browser_tab") {
+    const browser = readInputString(input, "browser");
+    return {
+      role: "private_read",
+      sensitive: true,
+      target: browser || "browser_tab",
+      what: "the active browser tab",
+    };
+  }
+
+  if (toolName === "summarize_lecture") {
+    const rawPath = readInputString(input, "path");
+    return {
+      role: "private_read",
+      sensitive: true,
+      target: rawPath || "lecture",
+      what: rawPath ? `the local lecture file ${rawPath}` : "a local lecture file",
+    };
+  }
+
   if (toolName === "run_command" || toolName === "start_mission") {
     const command = readInputString(input, "command");
     const unwrappedVariants = normalizeShellForPreview(command);

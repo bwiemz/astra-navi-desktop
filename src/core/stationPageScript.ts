@@ -12,6 +12,8 @@
 export const STATION_SCRIPT = String.raw`
 (function () {
   "use strict";
+  if (typeof window !== "undefined" && window && window.__astraStationBooted) return;
+  if (typeof window !== "undefined" && window) window.__astraStationBooted = true;
   var TOKEN_KEY = "aichan.station.token";
   var NAME_KEY = "aichan.station.name";
   var APP_KEY = "aichan.station.app";
@@ -38,6 +40,9 @@ export const STATION_SCRIPT = String.raw`
   var outboxList = byId("outbox-list"), outboxClear = byId("outbox-clear");
   var alertsSetting = byId("alerts-setting"), alertsSwitch = byId("alerts-switch"), alertsNote = byId("alerts-note");
   var offline = byId("offline"), offlineWords = byId("offline-words"), offlineCount = byId("offline-count");
+  var offlineShellBanner = byId("offline-shell-banner");
+  var offlineShellText = byId("offline-shell-text");
+  var offlineShellRetry = byId("offline-shell-retry");
   var problem = byId("pair-problem"), pairButton = byId("pair-button"), codeBox = byId("code");
   var sheet = byId("sheet"), menuOpen = byId("menu-open"), forget = byId("forget");
   var getApp = byId("get-app"), appNote = byId("app-note"), appHint = byId("app-hint");
@@ -170,6 +175,22 @@ export const STATION_SCRIPT = String.raw`
 
   function isBrowserOffline() {
     return typeof navigator !== "undefined" && navigator.onLine === false;
+  }
+
+  function showOfflineShellBanner(message) {
+    if (!offlineShellBanner) return;
+    offlineShellBanner.hidden = false;
+    offlineShellBanner.dataset.state = "offline";
+    if (offlineShellText) {
+      offlineShellText.textContent = message ||
+        "Loaded from offline cache — Station PC is unreachable. Auto catch-up will resume once reconnected.";
+    }
+  }
+
+  function hideOfflineShellBanner() {
+    if (!offlineShellBanner) return;
+    offlineShellBanner.hidden = true;
+    offlineShellBanner.dataset.state = "";
   }
 
   function nextBackoffDelayMs(currentMs) {
@@ -343,6 +364,9 @@ export const STATION_SCRIPT = String.raw`
       setLink("off", "Signed out");
       if (reconnectBtn) reconnectBtn.hidden = true;
       if (sheet.open) sheet.close();
+    }
+    if (view === "talk") {
+      renderAvatarOnce();
     }
   }
 
@@ -584,6 +608,220 @@ export const STATION_SCRIPT = String.raw`
   };
   var avatarRaf = 0;
   var avatarLoopRunning = false;
+
+  // Shared MIT sample-2d-rig schema & allowlisted layer compositor (mirrors src/shared/sample2dRig.ts & rig2dSchema.ts).
+  var SAMPLE_2D_RIG_PREFIX = "/assets/sample-2d-rig/";
+  var SAMPLE_2D_RIG_IDLE_BOB = { amplitudePx: 3.5, periodSec: 3.6, swayDeg: 1.8 };
+  var SAMPLE_2D_RIG_MOOD_OVERLAYS = {
+    neutral: "layers/expr_neutral.svg",
+    happy: "layers/expr_happy.svg",
+    thinking: "layers/expr_thinking.svg",
+    worried: "layers/expr_worried.svg",
+    excited: "layers/expr_excited.svg",
+    smug: "layers/expr_smug.svg",
+    surprised: "layers/expr_surprised.svg",
+    sad: "layers/expr_sad.svg"
+  };
+  var SAMPLE_2D_RIG_EXPRESSIONS = {
+    neutral: "layers/expr_neutral.svg",
+    happy: "layers/expr_happy.svg",
+    warm: "layers/expr_excited.svg",
+    focused: "layers/expr_smug.svg",
+    thinking: "layers/expr_thinking.svg",
+    surprised: "layers/expr_surprised.svg",
+    sleepy: "layers/expr_sad.svg",
+    alert: "layers/expr_worried.svg"
+  };
+  var SAMPLE_2D_RIG_BLUSH_OPACITY = {
+    neutral: 0.65,
+    happy: 0.85,
+    warm: 0.9,
+    focused: 0.45,
+    thinking: 0.45,
+    surprised: 0.75,
+    sleepy: 0.4,
+    alert: 0.5
+  };
+  var SAMPLE_2D_RIG_MOUTH_VISEMES = {
+    closed: "layers/mouth_closed.svg",
+    aa: "layers/mouth_a.svg",
+    ih: "layers/mouth_i.svg",
+    ou: "layers/mouth_u.svg",
+    ee: "layers/mouth_e.svg",
+    oh: "layers/mouth_o.svg"
+  };
+  var SAMPLE_2D_RIG_SVG_ASSETS = [
+    "layers/base.svg",
+    "layers/blush.svg",
+    "layers/body.svg",
+    "layers/brows.svg",
+    "layers/expr_excited.svg",
+    "layers/expr_happy.svg",
+    "layers/expr_neutral.svg",
+    "layers/expr_sad.svg",
+    "layers/expr_smug.svg",
+    "layers/expr_surprised.svg",
+    "layers/expr_thinking.svg",
+    "layers/expr_worried.svg",
+    "layers/eyes_blink.svg",
+    "layers/eyes_open.svg",
+    "layers/mouth_a.svg",
+    "layers/mouth_closed.svg",
+    "layers/mouth_e.svg",
+    "layers/mouth_i.svg",
+    "layers/mouth_o.svg",
+    "layers/mouth_u.svg"
+  ];
+  var sampleRigImages = Object.create(null);
+  var sampleRigPreloadStarted = false;
+
+  function normalizeSample2dMood(raw) {
+    var k = String(raw || "").trim().toLowerCase();
+    if (k === "warm") return "excited";
+    if (k === "focused") return "smug";
+    if (k === "sleepy") return "sad";
+    if (k === "alert") return "worried";
+    if (SAMPLE_2D_RIG_MOOD_OVERLAYS[k]) return k;
+    return "neutral";
+  }
+
+  function normalizeSample2dExpression(raw) {
+    var k = String(raw || "").trim().toLowerCase();
+    if (k === "excited") return "warm";
+    if (k === "smug") return "focused";
+    if (k === "sad") return "sleepy";
+    if (k === "worried") return "alert";
+    if (SAMPLE_2D_RIG_EXPRESSIONS[k]) return k;
+    return "neutral";
+  }
+
+  function normalizeSample2dVisemeKey(raw) {
+    var k = String(raw || "").trim().toLowerCase();
+    if (k === "a" || k === "aa") return "aa";
+    if (k === "i" || k === "ih") return "ih";
+    if (k === "u" || k === "ou") return "ou";
+    if (k === "e" || k === "ee") return "ee";
+    if (k === "o" || k === "oh") return "oh";
+    return "closed";
+  }
+
+  function resolveSample2dRigFrame(opts) {
+    var input = opts || {};
+    var mood = normalizeSample2dMood(input.mood);
+    var expr = normalizeSample2dExpression(input.mood);
+    var blink = typeof input.blink === "number" ? input.blink >= 0.55 : Boolean(input.blink);
+    var mouthKey = "closed";
+    if (input.speaking !== false) {
+      if (input.viseme !== undefined && input.viseme !== null && String(input.viseme).trim() !== "") {
+        mouthKey = normalizeSample2dVisemeKey(input.viseme);
+      } else if (input.speaking === true) {
+        mouthKey = "aa";
+      }
+    }
+    var overlayAsset = SAMPLE_2D_RIG_EXPRESSIONS[expr] || SAMPLE_2D_RIG_MOOD_OVERLAYS[mood] || SAMPLE_2D_RIG_EXPRESSIONS.neutral;
+    var blushOpacity = typeof SAMPLE_2D_RIG_BLUSH_OPACITY[expr] === "number" ? SAMPLE_2D_RIG_BLUSH_OPACITY[expr] : 0.65;
+    var eyesAsset = blink ? "layers/eyes_blink.svg" : "layers/eyes_open.svg";
+    var mouthAsset = SAMPLE_2D_RIG_MOUTH_VISEMES[mouthKey] || "layers/mouth_closed.svg";
+    return {
+      rigId: "sample-2d-rig",
+      schemaVersion: 1,
+      mood: mood,
+      expression: expr,
+      blink: blink,
+      mouthViseme: mouthKey,
+      layers: [
+        { id: "halo-base", role: "base", asset: "layers/base.svg", url: SAMPLE_2D_RIG_PREFIX + "layers/base.svg", zIndex: 0, opacity: 1 },
+        { id: "body", role: "body", asset: "layers/body.svg", url: SAMPLE_2D_RIG_PREFIX + "layers/body.svg", zIndex: 10, opacity: 1 },
+        { id: "blush", role: "overlay", asset: "layers/blush.svg", url: SAMPLE_2D_RIG_PREFIX + "layers/blush.svg", zIndex: 20, opacity: blushOpacity },
+        { id: "eyes", role: "eyes", asset: eyesAsset, url: SAMPLE_2D_RIG_PREFIX + eyesAsset, zIndex: 30, opacity: 1 },
+        { id: "brows", role: "brows", asset: "layers/brows.svg", url: SAMPLE_2D_RIG_PREFIX + "layers/brows.svg", zIndex: 40, opacity: 1 },
+        { id: "mouth", role: "mouth", asset: mouthAsset, url: SAMPLE_2D_RIG_PREFIX + mouthAsset, zIndex: 50, opacity: 1 },
+        { id: "mood-overlay", role: "overlay", asset: overlayAsset, url: SAMPLE_2D_RIG_PREFIX + overlayAsset, zIndex: 60, opacity: 0.95 }
+      ]
+    };
+  }
+
+  function isRigImageReady(img) {
+    if (!img) return false;
+    if (img.__astraFailed) return false;
+    if (img.complete === true && ((img.naturalWidth || 0) > 0 || (img.width || 0) > 0)) return true;
+    return img.__astraLoaded === true;
+  }
+
+  function ensureSample2dRigPreloaded() {
+    if (sampleRigPreloadStarted) return;
+    if (typeof window === "undefined" || !window || typeof window.Image !== "function") return;
+    sampleRigPreloadStarted = true;
+    var ImageCtor = window.Image;
+    for (var i = 0; i < SAMPLE_2D_RIG_SVG_ASSETS.length; i += 1) {
+      (function (relPath) {
+        try {
+          var img = new ImageCtor();
+          img.decoding = "async";
+          img.onload = function () {
+            img.__astraLoaded = true;
+            renderAvatarOnce();
+          };
+          img.onerror = function () {
+            img.__astraFailed = true;
+          };
+          sampleRigImages[relPath] = img;
+          img.src = SAMPLE_2D_RIG_PREFIX + relPath;
+        } catch (e) {
+          /* graceful fallback to procedural 2D sprite */
+        }
+      })(SAMPLE_2D_RIG_SVG_ASSETS[i]);
+    }
+  }
+
+  function drawSample2dRig(ctx, cx, cy, size, state, tSec) {
+    ensureSample2dRigPreloaded();
+    if (!sampleRigPreloadStarted || typeof ctx.drawImage !== "function") return false;
+    var blinkPhase = tSec % 3.4;
+    var blinkActive = state.blink === true || blinkPhase > 3.24;
+    var activeViseme = (Date.now() < state.visemeUntil)
+      ? state.viseme
+      : (state.speaking ? "A" : "closed");
+    var frame = resolveSample2dRigFrame({
+      mood: state.mood,
+      speaking: Boolean(state.speaking || activeViseme !== "closed"),
+      viseme: activeViseme,
+      blink: blinkActive
+    });
+
+    // Require core silhouette, eyes, and mouth SVG layers before switching from procedural fallback.
+    var bodyImg = sampleRigImages["layers/body.svg"];
+    var eyesLayer = frame.layers[3];
+    var mouthLayer = frame.layers[5];
+    if (
+      !isRigImageReady(bodyImg) ||
+      !isRigImageReady(eyesLayer && sampleRigImages[eyesLayer.asset]) ||
+      !isRigImageReady(mouthLayer && sampleRigImages[mouthLayer.asset])
+    ) {
+      return false;
+    }
+
+    var scale = size / 220;
+    var bobPhase = (tSec / SAMPLE_2D_RIG_IDLE_BOB.periodSec) * Math.PI * 2;
+    var bobY = Math.sin(bobPhase) * SAMPLE_2D_RIG_IDLE_BOB.amplitudePx * scale * (state.energyScale || 1);
+    var excitedHop = state.mood === "excited" ? Math.abs(Math.sin(tSec * 5.2)) * -5 * scale : 0;
+    var tiltRad = (((state.headTiltDeg || 0) * 0.35 + Math.sin(tSec * 1.3) * 1.1) * Math.PI) / 180;
+    var half = size * 0.5;
+
+    ctx.save();
+    ctx.translate(cx, cy + bobY + excitedHop);
+    ctx.rotate(tiltRad);
+    for (var i = 0; i < frame.layers.length; i += 1) {
+      var layer = frame.layers[i];
+      var layerImg = sampleRigImages[layer.asset];
+      if (!isRigImageReady(layerImg)) continue;
+      ctx.globalAlpha = layer.opacity;
+      ctx.drawImage(layerImg, -half, -half, size, size);
+    }
+    ctx.globalAlpha = 1;
+    ctx.restore();
+    return true;
+  }
   var arState = {
     active: false,
     cameraMode: "idle",
@@ -1093,7 +1331,13 @@ export const STATION_SCRIPT = String.raw`
         var w = pocketAvatar.width || 220;
         var h = pocketAvatar.height || 220;
         ctx.clearRect(0, 0, w, h);
-        drawAstraSprite(ctx, w * 0.5, h * 0.54, Math.min(w, h) * 0.92, avatarState, tSec);
+        var usedRig = drawSample2dRig(ctx, w * 0.5, h * 0.5, Math.min(w, h) * 0.96, avatarState, tSec);
+        if (!usedRig) {
+          drawAstraSprite(ctx, w * 0.5, h * 0.54, Math.min(w, h) * 0.92, avatarState, tSec);
+        }
+        if (pocketStage) {
+          pocketStage.dataset.rig = usedRig ? "sample-2d-rig" : "procedural";
+        }
       }
     }
     if (arState.active && arCanvas && typeof arCanvas.getContext === "function") {
@@ -1198,7 +1442,9 @@ export const STATION_SCRIPT = String.raw`
       ctx.stroke();
     }
 
-    drawAstraSprite(ctx, ax, ay, baseSize, avatarState, tSec);
+    if (!drawSample2dRig(ctx, ax, ay, baseSize, avatarState, tSec)) {
+      drawAstraSprite(ctx, ax, ay, baseSize, avatarState, tSec);
+    }
   }
 
   function enterArMode() {
@@ -3087,6 +3333,7 @@ export const STATION_SCRIPT = String.raw`
       offline.hidden = false;
       offlineWords.textContent = "She is not answering. The PC may be off or asleep.";
     }
+    showOfflineShellBanner("Station PC is unreachable — offline shell active. Auto catch-up will resume once reconnected.");
     tellOffline();
     countdown = setInterval(tellOffline, 1000);
   }
@@ -3131,6 +3378,7 @@ export const STATION_SCRIPT = String.raw`
       eventsState = "live";
       offline.hidden = true;
       offlineWords.textContent = "";
+      hideOfflineShellBanner();
       syncConnectionBadge();
       runCatchUpRefresh(mine);
       connectMoodStream();
@@ -3163,16 +3411,31 @@ export const STATION_SCRIPT = String.raw`
   }
 
   function manualReconnect() {
-    if (!token || !session) return;
-    retryMs = RETRY_BASE_MS;
-    moodRetryMs = RETRY_BASE_MS;
-    retryFailures = 0;
-    connect();
+    if (token && session) {
+      retryMs = RETRY_BASE_MS;
+      moodRetryMs = RETRY_BASE_MS;
+      retryFailures = 0;
+      connect();
+      return;
+    }
+    if (token) {
+      enter("");
+      return;
+    }
+    fetch("/manifest.webmanifest", { cache: "no-store" })
+      .then(function (res) {
+        if (res && res.ok) hideOfflineShellBanner();
+      })
+      .catch(function () {
+        showOfflineShellBanner("Station PC is still unreachable — offline shell active.");
+      });
   }
   byId("retry").addEventListener("click", manualReconnect);
   if (reconnectBtn) reconnectBtn.addEventListener("click", manualReconnect);
+  if (offlineShellRetry) offlineShellRetry.addEventListener("click", manualReconnect);
   if (window && typeof window.addEventListener === "function") {
     window.addEventListener("offline", function () {
+      showOfflineShellBanner("Offline shell active — waiting for your network or Station PC to return.");
       if (!token || !session) return;
       eventsState = "lost";
       retryFailures = Math.max(retryFailures, 2);
@@ -3183,8 +3446,11 @@ export const STATION_SCRIPT = String.raw`
       }
     });
     window.addEventListener("online", function () {
-      if (!token || !session) return;
-      if (eventsState !== "live" || (hadMoodConnect && moodStreamState !== "live")) {
+      if (token && session) {
+        if (eventsState !== "live" || (hadMoodConnect && moodStreamState !== "live")) {
+          manualReconnect();
+        }
+      } else if (offlineShellBanner && !offlineShellBanner.hidden) {
         manualReconnect();
       }
     });
@@ -3266,6 +3532,7 @@ export const STATION_SCRIPT = String.raw`
     signProblem.textContent = words || "";
     ask("GET", "/account", null, true)
       .then(function (result) {
+        hideOfflineShellBanner();
         // Someone signed in, or the app locked, while the answer was on its way.
         if (session || !token) return;
         if (result.status === 401) { unpaired(NOT_PAIRED); return; }
@@ -3273,7 +3540,12 @@ export const STATION_SCRIPT = String.raw`
         if (!result.data.set) { showNoAccount(""); return; }
         showSignIn(result.data, words);
       })
-      .catch(function () { if (!session && token) showSignIn(null, NO_ANSWER); });
+      .catch(function () {
+        if (!session && token) {
+          showOfflineShellBanner("Loaded from offline cache — Station PC is unreachable. Tap Reconnect once your PC is online.");
+          showSignIn(null, NO_ANSWER);
+        }
+      });
   }
 
   // ----- still here -----
@@ -4610,15 +4882,34 @@ export const STATION_SCRIPT = String.raw`
   } else if (token) { enter(""); } else { show("pair"); }
 
   if (document.head) {
-    [["manifest", "/manifest.webmanifest"], ["apple-touch-icon", "/apple-touch-icon.png"]].forEach(function (pair) {
+    [
+      ["manifest", "/manifest.webmanifest"],
+      ["apple-touch-icon", "/apple-touch-icon.png"],
+      ["stylesheet", "/station-app.css"],
+      ["preload", "/station-app.js", "script"]
+    ].forEach(function (pair) {
       var el = document.createElement("link");
       el.setAttribute("rel", pair[0]);
       el.setAttribute("href", pair[1]);
+      if (pair[2]) el.setAttribute("as", pair[2]);
       document.head.appendChild(el);
     });
   }
   if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost" || location.hostname === "127.0.0.1")) {
-    navigator.serviceWorker.register("/sw.js").catch(function () {});
+    if (navigator.serviceWorker && typeof navigator.serviceWorker.addEventListener === "function") {
+      navigator.serviceWorker.addEventListener("message", function (ev) {
+        var data = ev && ev.data;
+        if (data && data.type === "astra-offline-shell") {
+          showOfflineShellBanner("Loaded from offline Service Worker cache — Station PC is unreachable. Tap Reconnect when back on LAN/mesh.");
+        }
+      });
+    }
+    if (navigator.serviceWorker && typeof navigator.serviceWorker.register === "function") {
+      navigator.serviceWorker.register("/sw.js").catch(function () {});
+    }
+  }
+  if (isBrowserOffline()) {
+    showOfflineShellBanner("Offline shell active — waiting for your network or Station PC to return.");
   }
 })();
 `;
