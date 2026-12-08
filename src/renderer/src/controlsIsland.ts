@@ -26,6 +26,46 @@ export const CONTROLS_ISLAND_PILLS_ID = "controls-island-quick-pills";
 export const CI_PILL_HOLOGRAM_ID = "ci-pill-hologram";
 export const CI_PILL_LIGHTING_ID = "ci-pill-lighting";
 export const CI_PILL_SUBTITLES_ID = "ci-pill-subtitles";
+export const CONTROLS_ISLAND_IDLE_HIDE_MS = 1500;
+
+export interface ControlsIslandRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Computes the stage-local bounding rect of the bottom-edge slim hover Controls Island rail.
+ * Guaranteed clear of `DEFAULT_TOUCH_HITBOXES.head` (`y = 21..120 px` on a 280x430 stage)
+ * with `0px` horizontal overflow (`x >= 0` and `x + width <= stageWidth`).
+ */
+export function computeControlsIslandDockRect(
+  stageWidth = 280,
+  stageHeight = 430,
+  askClearPx = 0,
+): ControlsIslandRect {
+  const safeW = Math.max(120, Number.isFinite(stageWidth) ? stageWidth : 280);
+  const safeH = Math.max(260, Number.isFinite(stageHeight) ? stageHeight : 430);
+  const safeAsk = Math.max(0, Number.isFinite(askClearPx) ? askClearPx : 0);
+  const width = Math.min(safeW - 8, 272);
+  const height = 62;
+  const maxBottom = Math.max(58, safeH - 210);
+  const bottom = Math.min(maxBottom, Math.max(58, safeAsk + 44));
+  const y = Math.max(140, safeH - bottom - height);
+  const x = Math.max(0, Math.round((safeW - width) / 2));
+  return { x, y, width, height };
+}
+
+/** Axis-aligned rectangle intersection test (strict overlap, touching edges do not overlap). */
+export function rectsOverlap(a: ControlsIslandRect, b: ControlsIslandRect): boolean {
+  return (
+    a.x < b.x + b.width &&
+    a.x + a.width > b.x &&
+    a.y < b.y + b.height &&
+    a.y + a.height > b.y
+  );
+}
 
 export interface ControlsIslandState {
   hologramShader: boolean;
@@ -40,6 +80,8 @@ export interface ControlsIslandState {
 
 export interface ControlsIslandOptions {
   initialState?: Partial<ControlsIslandState>;
+  hoverTarget?: HTMLElement | null;
+  idleHideMs?: number;
   onToggleHologramShader?: (enabled: boolean, state: ControlsIslandState) => void;
   onChangeLightingMood?: (mood: StageLightingMood, state: ControlsIslandState) => void;
   onToggleLiveSubtitles?: (enabled: boolean, state: ControlsIslandState) => void;
@@ -52,6 +94,11 @@ export interface ControlsIslandController {
   cycleLightingMood(step?: 1 | -1): StageLightingMood;
   setLightingMood(mood: StageLightingMood): StageLightingMood;
   toggleLiveSubtitles(): boolean;
+  reveal(): void;
+  hide(): void;
+  isVisible(): boolean;
+  resetIdleTimer(): void;
+  setPopoverPinned(open: boolean): void;
   unmount(): void;
 }
 
@@ -108,10 +155,104 @@ export function mountControlsIslandQuickPills(
   row.append(hologramBtn, lightingBtn, subtitlesBtn);
   container.append(row);
 
+  const idleHideMs = Math.max(
+    100,
+    Number.isFinite(options.idleHideMs) ? Number(options.idleHideMs) : CONTROLS_ISLAND_IDLE_HIDE_MS,
+  );
+  const hoverTarget = options.hoverTarget ?? container.parentElement ?? container;
+  let dockVisible = false;
+  let popoverPinned = false;
+  let focusInside = false;
+  let idleTimer: ReturnType<typeof setTimeout> | null = null;
+
+  container.dataset["dockEdge"] = "bottom-edge";
+  container.dataset["dockVisible"] = "false";
+
+  const clearIdleTimer = (): void => {
+    if (idleTimer !== null) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+  };
+
+  const setDockVisible = (visible: boolean): void => {
+    dockVisible = visible && !state.clickThrough;
+    container.dataset["dockVisible"] = String(dockVisible);
+  };
+
+  const scheduleIdleHide = (): void => {
+    clearIdleTimer();
+    if (popoverPinned || focusInside || !dockVisible) return;
+    idleTimer = setTimeout(() => {
+      idleTimer = null;
+      if (popoverPinned || focusInside) return;
+      setDockVisible(false);
+    }, idleHideMs);
+  };
+
+  const reveal = (): void => {
+    if (state.clickThrough) {
+      setDockVisible(false);
+      clearIdleTimer();
+      return;
+    }
+    setDockVisible(true);
+    scheduleIdleHide();
+  };
+
+  const hide = (): void => {
+    clearIdleTimer();
+    setDockVisible(false);
+  };
+
+  const setPopoverPinned = (open: boolean): void => {
+    popoverPinned = Boolean(open);
+    if (popoverPinned) {
+      clearIdleTimer();
+      setDockVisible(true);
+    } else if (dockVisible) {
+      scheduleIdleHide();
+    }
+  };
+
+  const onHoverActivity = (): void => {
+    reveal();
+  };
+  const onHoverLeave = (): void => {
+    if (dockVisible && !popoverPinned && !focusInside) {
+      scheduleIdleHide();
+    }
+  };
+  const onFocusIn = (): void => {
+    focusInside = true;
+    clearIdleTimer();
+    setDockVisible(true);
+  };
+  const onFocusOut = (event: FocusEvent): void => {
+    const nextTarget = event.relatedTarget as Node | null;
+    if (nextTarget && container.contains(nextTarget)) return;
+    focusInside = false;
+    scheduleIdleHide();
+  };
+
+  hoverTarget.addEventListener("pointerenter", onHoverActivity);
+  hoverTarget.addEventListener("pointermove", onHoverActivity);
+  hoverTarget.addEventListener("mouseenter", onHoverActivity);
+  hoverTarget.addEventListener("mousemove", onHoverActivity);
+  hoverTarget.addEventListener("pointerleave", onHoverLeave);
+  hoverTarget.addEventListener("mouseleave", onHoverLeave);
+  container.addEventListener("focusin", onFocusIn);
+  container.addEventListener("focusout", onFocusOut);
+
   const isGpuPaused = (): boolean => state.yieldedTo2D || state.suspended;
 
   const render = (): void => {
     const gpuPaused = isGpuPaused();
+    if (state.clickThrough && dockVisible) {
+      clearIdleTimer();
+      dockVisible = false;
+      container.dataset["dockVisible"] = "false";
+    }
     row.dataset["clickThrough"] = String(state.clickThrough);
     row.dataset["antiCheat"] = String(state.antiCheatActive);
     row.dataset["yielded"] = String(gpuPaused);
@@ -197,24 +338,29 @@ export function mountControlsIslandQuickPills(
   };
 
   hologramBtn.addEventListener("click", () => {
+    reveal();
     toggleHologramShader();
   });
 
   lightingBtn.addEventListener("click", () => {
+    reveal();
     cycleLightingMood(1);
   });
 
   lightingBtn.addEventListener("keydown", (event) => {
     if (event.key === "ArrowRight") {
       event.preventDefault();
+      reveal();
       cycleLightingMood(1);
     } else if (event.key === "ArrowLeft") {
       event.preventDefault();
+      reveal();
       cycleLightingMood(-1);
     }
   });
 
   subtitlesBtn.addEventListener("click", () => {
+    reveal();
     toggleLiveSubtitles();
   });
 
@@ -231,7 +377,23 @@ export function mountControlsIslandQuickPills(
     cycleLightingMood,
     setLightingMood,
     toggleLiveSubtitles,
+    reveal,
+    hide,
+    isVisible: () => dockVisible,
+    resetIdleTimer: () => {
+      if (dockVisible) scheduleIdleHide();
+    },
+    setPopoverPinned,
     unmount: () => {
+      clearIdleTimer();
+      hoverTarget.removeEventListener("pointerenter", onHoverActivity);
+      hoverTarget.removeEventListener("pointermove", onHoverActivity);
+      hoverTarget.removeEventListener("mouseenter", onHoverActivity);
+      hoverTarget.removeEventListener("mousemove", onHoverActivity);
+      hoverTarget.removeEventListener("pointerleave", onHoverLeave);
+      hoverTarget.removeEventListener("mouseleave", onHoverLeave);
+      container.removeEventListener("focusin", onFocusIn);
+      container.removeEventListener("focusout", onFocusOut);
       row.remove();
     },
   };

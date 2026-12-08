@@ -26,6 +26,291 @@ import {
  * cues cleanly in unit tests and inside `stage.ts`.
  */
 
+export const STAGE_COMPANION_MOODS = [
+  "warm",
+  "playful",
+  "focused",
+  "calm",
+  "concerned",
+  "proud",
+] as const;
+export type StageCompanionMood = (typeof STAGE_COMPANION_MOODS)[number];
+
+export const STAGE_COMPANION_ENERGIES = ["low", "steady", "bright"] as const;
+export type StageCompanionEnergy = (typeof STAGE_COMPANION_ENERGIES)[number];
+
+export const STAGE_COMPANION_TRUST_TIERS = ["new", "familiar", "trusted", "close"] as const;
+export type StageCompanionTrustTier = (typeof STAGE_COMPANION_TRUST_TIERS)[number];
+
+export interface StageCompanionStateEnums {
+  mood: StageCompanionMood;
+  energy: StageCompanionEnergy;
+  trustTier: StageCompanionTrustTier;
+}
+
+export interface CompanionMicroBlendshapes {
+  eyeSquint: number;
+  browInnerUp: number;
+  mouthSmileLeft: number;
+  mouthSmileRight: number;
+  cheekPuff: number;
+}
+
+export interface CompanionStateModulation {
+  breathCadenceScale: number;
+  breathAmplitudeScale: number;
+  postureEnergyScale: number;
+  warmTiltDeg: number;
+  microBlendshapes: CompanionMicroBlendshapes;
+}
+
+export const DEFAULT_STAGE_COMPANION_STATE: Readonly<StageCompanionStateEnums> = Object.freeze({
+  mood: "calm",
+  energy: "steady",
+  trustTier: "new",
+});
+
+const COMPANION_MOOD_SET: ReadonlySet<string> = new Set(STAGE_COMPANION_MOODS);
+const COMPANION_ENERGY_SET: ReadonlySet<string> = new Set(STAGE_COMPANION_ENERGIES);
+const COMPANION_TRUST_SET: ReadonlySet<string> = new Set(STAGE_COMPANION_TRUST_TIERS);
+
+/**
+ * Strictly whitelists ONLY non-sensitive companion state enums (`mood`, `energy`, `trustTier`).
+ * Any free-text or unknown fields (such as `recentTopic` or `rapportStyle`) are dropped.
+ */
+export function sanitizeCompanionStateEnums(
+  input: unknown,
+  fallback: StageCompanionStateEnums = DEFAULT_STAGE_COMPANION_STATE,
+): StageCompanionStateEnums {
+  const rec =
+    typeof input === "object" && input !== null ? (input as Record<string, unknown>) : null;
+  const rawMood = rec?.["mood"];
+  const rawEnergy = rec?.["energy"];
+  const rawTrust = rec?.["trustTier"];
+  return {
+    mood:
+      typeof rawMood === "string" && COMPANION_MOOD_SET.has(rawMood)
+        ? (rawMood as StageCompanionMood)
+        : fallback.mood,
+    energy:
+      typeof rawEnergy === "string" && COMPANION_ENERGY_SET.has(rawEnergy)
+        ? (rawEnergy as StageCompanionEnergy)
+        : fallback.energy,
+    trustTier:
+      typeof rawTrust === "string" && COMPANION_TRUST_SET.has(rawTrust)
+        ? (rawTrust as StageCompanionTrustTier)
+        : fallback.trustTier,
+  };
+}
+
+/**
+ * Maps non-sensitive companion state enums into breathing cadence, posture energy,
+ * and ARKit-52 / VRM 1.0 custom micro-blendshapes.
+ */
+export function computeCompanionStateModulation(
+  state: StageCompanionStateEnums,
+): CompanionStateModulation {
+  let breathCadenceScale = 1;
+  let breathAmplitudeScale = 1;
+  let postureEnergyScale = 1;
+  let warmTiltDeg = 0;
+
+  switch (state.energy) {
+    case "low":
+      breathCadenceScale *= 0.82;
+      breathAmplitudeScale *= 0.88;
+      postureEnergyScale *= 0.84;
+      break;
+    case "bright":
+      breathCadenceScale *= 1.18;
+      breathAmplitudeScale *= 1.12;
+      postureEnergyScale *= 1.15;
+      break;
+    case "steady":
+    default:
+      break;
+  }
+
+  let eyeSquint = 0;
+  let browInnerUp = 0;
+  let mouthSmileLeft = 0;
+  let mouthSmileRight = 0;
+  let cheekPuff = 0;
+
+  switch (state.mood) {
+    case "warm":
+      eyeSquint = 0.22;
+      mouthSmileLeft = 0.28;
+      mouthSmileRight = 0.28;
+      warmTiltDeg = 2.4;
+      break;
+    case "playful":
+      eyeSquint = 0.28;
+      mouthSmileLeft = 0.34;
+      mouthSmileRight = 0.42;
+      cheekPuff = 0.24;
+      warmTiltDeg = 3.2;
+      breathCadenceScale *= 1.06;
+      break;
+    case "focused":
+      eyeSquint = 0.12;
+      breathCadenceScale *= 0.9;
+      postureEnergyScale *= 0.92;
+      break;
+    case "concerned":
+      browInnerUp = 0.42;
+      breathCadenceScale *= 0.94;
+      warmTiltDeg = -2.2;
+      break;
+    case "proud":
+      eyeSquint = 0.24;
+      mouthSmileLeft = 0.36;
+      mouthSmileRight = 0.36;
+      postureEnergyScale *= 1.08;
+      break;
+    case "calm":
+    default:
+      mouthSmileLeft = 0.08;
+      mouthSmileRight = 0.08;
+      break;
+  }
+
+  switch (state.trustTier) {
+    case "new":
+      postureEnergyScale *= 0.94;
+      break;
+    case "familiar":
+      mouthSmileLeft = clamp(mouthSmileLeft + 0.05, 0, 1);
+      mouthSmileRight = clamp(mouthSmileRight + 0.05, 0, 1);
+      break;
+    case "trusted":
+      postureEnergyScale *= 1.04;
+      eyeSquint = clamp(eyeSquint + 0.06, 0, 1);
+      mouthSmileLeft = clamp(mouthSmileLeft + 0.1, 0, 1);
+      mouthSmileRight = clamp(mouthSmileRight + 0.1, 0, 1);
+      warmTiltDeg += 0.9;
+      break;
+    case "close":
+      postureEnergyScale *= 1.08;
+      eyeSquint = clamp(eyeSquint + 0.1, 0, 1);
+      mouthSmileLeft = clamp(mouthSmileLeft + 0.14, 0, 1);
+      mouthSmileRight = clamp(mouthSmileRight + 0.14, 0, 1);
+      cheekPuff = clamp(cheekPuff + (state.mood === "playful" ? 0.1 : 0.04), 0, 1);
+      warmTiltDeg += 1.5;
+      break;
+  }
+
+  return {
+    breathCadenceScale: Number(clamp(breathCadenceScale, 0.7, 1.35).toFixed(3)),
+    breathAmplitudeScale: Number(clamp(breathAmplitudeScale, 0.7, 1.3).toFixed(3)),
+    postureEnergyScale: Number(clamp(postureEnergyScale, 0.7, 1.35).toFixed(3)),
+    warmTiltDeg: Number(clamp(warmTiltDeg, -8, 8).toFixed(2)),
+    microBlendshapes: {
+      eyeSquint: Number(clamp(eyeSquint, 0, 1).toFixed(3)),
+      browInnerUp: Number(clamp(browInnerUp, 0, 1).toFixed(3)),
+      mouthSmileLeft: Number(clamp(mouthSmileLeft, 0, 1).toFixed(3)),
+      mouthSmileRight: Number(clamp(mouthSmileRight, 0, 1).toFixed(3)),
+      cheekPuff: Number(clamp(cheekPuff, 0, 1).toFixed(3)),
+    },
+  };
+}
+
+export interface SeatedAndPeekBonePose {
+  leftUpperLeg: QuatTuple;
+  rightUpperLeg: QuatTuple;
+  leftLowerLeg: QuatTuple;
+  rightLowerLeg: QuatTuple;
+  leftFoot: QuatTuple;
+  rightFoot: QuatTuple;
+  leftHand: QuatTuple;
+  rightHand: QuatTuple;
+  hipsPitchDeg: number;
+  upperRollDeg: number;
+  upperYawDeg: number;
+  upperPitchDeg: number;
+  headRollDeg: number;
+  headYawDeg: number;
+  eyeBiasYawDeg: number;
+  leftLegSwingDeg: number;
+  rightLegSwingDeg: number;
+}
+
+/**
+ * Pure seated-perch (titlebar-top with gently swinging legs) and screen-edge peek
+ * (soft/whisper turns) procedural bone math shared by `ProceduralAvatarController` and `Stage`.
+ */
+export function computeSeatedAndPeekBones(input: {
+  seatedBlend: number;
+  edgePeekBlend: number;
+  edgePeekSide: "left" | "right";
+  elapsedSec: number;
+  awake: number;
+  energy: number;
+  reducedMotion?: boolean;
+}): SeatedAndPeekBonePose {
+  const seat = clamp(input.seatedBlend, 0, 1);
+  const peek = clamp(input.edgePeekBlend, 0, 1);
+  const awake = clamp(input.awake, 0, 1);
+  const energy = clamp(input.energy, 0.6, 1.5);
+  const sideSign = input.edgePeekSide === "left" ? 1 : -1;
+  const motionScale = input.reducedMotion ? 0 : 1;
+
+  // Seated titlebar posture: thighs pitched forward (~80 deg), knees bent down (~84 deg),
+  // with gentle alternating leg swings when awake & motion is allowed.
+  const swingPhase = input.elapsedSec * 1.9 * (0.85 + 0.15 * energy);
+  const leftLegSwingDeg = Math.sin(swingPhase) * 8.5 * seat * awake * motionScale;
+  const rightLegSwingDeg = Math.sin(swingPhase + Math.PI) * 8.5 * seat * awake * motionScale;
+
+  const leftUpperLeg = eulerDegToQuat(-80 * seat, 4.5 * seat, 2 * seat);
+  const rightUpperLeg = eulerDegToQuat(-80 * seat, -4.5 * seat, -2 * seat);
+  const leftLowerLeg = eulerDegToQuat(84 * seat + leftLegSwingDeg, 0, 0);
+  const rightLowerLeg = eulerDegToQuat(84 * seat + rightLegSwingDeg, 0, 0);
+  const leftFoot = eulerDegToQuat(12 * seat + leftLegSwingDeg * 0.35, 0, 0);
+  const rightFoot = eulerDegToQuat(12 * seat + rightLegSwingDeg * 0.35, 0, 0);
+
+  // Relaxed hands resting forward when seated; subtle inquisitive curl when edge-peeking.
+  const leftHand = eulerDegToQuat(
+    14 * seat - 10 * peek * (sideSign > 0 ? 1 : 0.25),
+    0,
+    -6 * seat + 8 * peek * sideSign,
+  );
+  const rightHand = eulerDegToQuat(
+    14 * seat - 10 * peek * (sideSign < 0 ? 1 : 0.25),
+    0,
+    6 * seat + 8 * peek * sideSign,
+  );
+
+  // Screen-edge peek leans torso/head subtly inward around the monitor edge on soft/whisper turns.
+  const peekMicroSway = Math.sin(input.elapsedSec * 1.1) * 1.4 * peek * awake * motionScale;
+  const hipsPitchDeg = 5 * seat;
+  const upperRollDeg = sideSign * 11.5 * peek + peekMicroSway;
+  const upperYawDeg = sideSign * 9.5 * peek;
+  const upperPitchDeg = -4.5 * peek - 2.5 * seat;
+  const headRollDeg = sideSign * 8.5 * peek + peekMicroSway * 0.7;
+  const headYawDeg = sideSign * 7.5 * peek;
+  const eyeBiasYawDeg = sideSign * 6.5 * peek;
+
+  return {
+    leftUpperLeg,
+    rightUpperLeg,
+    leftLowerLeg,
+    rightLowerLeg,
+    leftFoot,
+    rightFoot,
+    leftHand,
+    rightHand,
+    hipsPitchDeg,
+    upperRollDeg,
+    upperYawDeg,
+    upperPitchDeg,
+    headRollDeg,
+    headYawDeg,
+    eyeBiasYawDeg,
+    leftLegSwingDeg,
+    rightLegSwingDeg,
+  };
+}
+
 export interface AvatarFramePose {
   clipActive: boolean;
   clipBlendWeight: number;
@@ -43,6 +328,11 @@ export interface AvatarFramePose {
   musicSwayDeg: number;
   touchSquishDeg: number;
   breathPhase: number;
+  seatedBlend: number;
+  edgePeekBlend: number;
+  saccadeYawDeg: number;
+  saccadePitchDeg: number;
+  microBlendshapes: CompanionMicroBlendshapes;
 }
 
 export interface SpringChannel {
@@ -132,6 +422,20 @@ export class ProceduralAvatarController {
   private touchSquish: SpringChannel = { value: 0, velocity: 0 };
   private touchExpr: { name: string; weight: number; remainingSec: number } | null = null;
   private musicFrame: MusicReactiveFrame | null = null;
+
+  private seatedTarget = 0;
+  private seatedSpring: SpringChannel = { value: 0, velocity: 0 };
+  private edgePeekTarget = 0;
+  private edgePeekSide: "left" | "right" = "right";
+  private edgePeekSpring: SpringChannel = { value: 0, velocity: 0 };
+  private saccadeTargetYawDeg = 0;
+  private saccadeTargetPitchDeg = 0;
+  private saccadeYaw: SpringChannel = { value: 0, velocity: 0 };
+  private saccadePitch: SpringChannel = { value: 0, velocity: 0 };
+  private companionState: StageCompanionStateEnums = { ...DEFAULT_STAGE_COMPANION_STATE };
+  private reducedMotion = false;
+  private nextWinkSide: "left" | "right" = "left";
+  private lastWinkSide: "left" | "right" | null = null;
 
   private gestureKind: Gesture | null = null;
   private gestureElapsedSec = 0;
@@ -225,6 +529,78 @@ export class ProceduralAvatarController {
     this.cue = { ...cue };
   }
 
+  /** Sets strictly non-sensitive companion state enums (`mood`, `energy`, `trustTier`). */
+  setCompanionStateEnums(
+    input: Partial<StageCompanionStateEnums>,
+  ): StageCompanionStateEnums {
+    this.companionState = sanitizeCompanionStateEnums(input, this.companionState);
+    return { ...this.companionState };
+  }
+
+  getCompanionStateEnums(): StageCompanionStateEnums {
+    return { ...this.companionState };
+  }
+
+  /** Blends into or out of seated titlebar-top posture with gently swinging legs. */
+  setSeated(seated: boolean): void {
+    this.seatedTarget = seated ? 1 : 0;
+  }
+
+  getSeatedBlend(): number {
+    return clamp(this.seatedSpring.value, 0, 1);
+  }
+
+  /** Blends into or out of a subtle screen-edge peek posture for soft/whisper turns. */
+  setEdgePeek(active: boolean, side?: "left" | "right"): void {
+    this.edgePeekTarget = active ? 1 : 0;
+    if (side === "left" || side === "right") {
+      this.edgePeekSide = side;
+    }
+  }
+
+  getEdgePeekBlend(): number {
+    return clamp(this.edgePeekSpring.value, 0, 1);
+  }
+
+  getEdgePeekSide(): "left" | "right" {
+    return this.edgePeekSide;
+  }
+
+  /** Honors `prefers-reduced-motion` by suppressing dynamic oscillation while preserving gentle static poses. */
+  setReducedMotion(reduced: boolean): void {
+    this.reducedMotion = reduced;
+  }
+
+  /** Triggers a blink-coupled micro-saccade jump cleanly masked under eye closure. */
+  triggerBlinkCoupledSaccade(
+    yawDeg?: number,
+    pitchDeg?: number,
+  ): { yawDeg: number; pitchDeg: number } {
+    const nextYaw =
+      yawDeg !== undefined && Number.isFinite(yawDeg)
+        ? clamp(yawDeg, -5.5, 5.5)
+        : clamp((Math.random() - 0.5) * 6.4, -4.5, 4.5);
+    const nextPitch =
+      pitchDeg !== undefined && Number.isFinite(pitchDeg)
+        ? clamp(pitchDeg, -3.5, 3.5)
+        : clamp((Math.random() - 0.5) * 3.8, -2.6, 2.6);
+    this.saccadeTargetYawDeg = this.reducedMotion ? 0 : nextYaw;
+    this.saccadeTargetPitchDeg = this.reducedMotion ? 0 : nextPitch;
+    return { yawDeg: this.saccadeTargetYawDeg, pitchDeg: this.saccadeTargetPitchDeg };
+  }
+
+  /** Alternates crisp single-eye winks cleanly between `left` (`WinkL`) and `right` (`WinkR`). */
+  consumeAlternatingWinkSide(preferred?: "left" | "right"): "left" | "right" {
+    const chosen = preferred ?? this.nextWinkSide;
+    this.lastWinkSide = chosen;
+    this.nextWinkSide = chosen === "left" ? "right" : "left";
+    return chosen;
+  }
+
+  getLastWinkSide(): "left" | "right" | null {
+    return this.lastWinkSide;
+  }
+
   step(rawDtSec: number): AvatarFramePose {
     const dt = clamp(Number.isFinite(rawDtSec) ? rawDtSec : 0, 0, 0.25);
     this.elapsedSec += dt;
@@ -288,6 +664,20 @@ export class ProceduralAvatarController {
     this.spineYaw = stepDampedSpring(this.spineYaw, spineGoalYaw, 4.2, dt);
     this.spinePitch = stepDampedSpring(this.spinePitch, spineGoalPitch, 4.2, dt);
     this.touchSquish = stepDampedSpring(this.touchSquish, 0, 10, dt);
+    this.seatedSpring = stepDampedSpring(this.seatedSpring, this.seatedTarget, 6.5, dt);
+    this.edgePeekSpring = stepDampedSpring(this.edgePeekSpring, this.edgePeekTarget, 7.5, dt);
+    this.saccadeYaw = stepDampedSpring(
+      this.saccadeYaw,
+      this.reducedMotion ? 0 : this.saccadeTargetYawDeg,
+      24,
+      dt,
+    );
+    this.saccadePitch = stepDampedSpring(
+      this.saccadePitch,
+      this.reducedMotion ? 0 : this.saccadeTargetPitchDeg,
+      24,
+      dt,
+    );
 
     let gestureSample = evaluateGestureMotion("nod", 0);
     if (this.gestureKind) {
@@ -300,6 +690,7 @@ export class ProceduralAvatarController {
       }
     }
     const blendedCue = blendExpressiveGesture(gestureSample, this.cue);
+    const companionMod = computeCompanionStateModulation(this.companionState);
 
     const music = this.musicFrame;
     const musicYaw = music ? music.swayYawDeg : 0;
@@ -307,38 +698,81 @@ export class ProceduralAvatarController {
     const musicBounceY = music ? music.bounceOffsetY : 0;
     const musicNod = music ? music.headNodDeg : 0;
 
-    const energy = blendedCue.postureEnergy;
-    const breathPhase = this.elapsedSec * 1.45 * (0.85 + 0.15 * energy);
-    const breathSin = Math.sin(breathPhase);
+    const energy = blendedCue.postureEnergy * companionMod.postureEnergyScale;
+    const breathPhase =
+      this.elapsedSec * 1.45 * (0.85 + 0.15 * energy) * companionMod.breathCadenceScale;
+    const breathSin = Math.sin(breathPhase) * companionMod.breathAmplitudeScale;
     const weightShiftX = Math.sin(this.elapsedSec * 0.42) * 0.014 * energy;
     const weightShiftY = Math.abs(Math.sin(breathPhase * 0.5)) * 0.006 * energy + musicBounceY;
-    const eyeQuat = eulerDegToQuat(this.eyePitch.value, this.eyeYaw.value, 0);
+    const seatedBlend = clamp(this.seatedSpring.value, 0, 1);
+    const edgePeekBlend = clamp(this.edgePeekSpring.value, 0, 1);
+    const postureBones = computeSeatedAndPeekBones({
+      seatedBlend,
+      edgePeekBlend,
+      edgePeekSide: this.edgePeekSide,
+      elapsedSec: this.elapsedSec,
+      awake: 1,
+      energy,
+      reducedMotion: this.reducedMotion,
+    });
+    const totalEyeYaw = clamp(
+      this.eyeYaw.value + this.saccadeYaw.value + postureBones.eyeBiasYawDeg,
+      -this.maxEyeYawDeg,
+      this.maxEyeYawDeg,
+    );
+    const totalEyePitch = clamp(
+      this.eyePitch.value + this.saccadePitch.value,
+      -this.maxEyePitchDeg,
+      this.maxEyePitchDeg,
+    );
+    const eyeQuat = eulerDegToQuat(totalEyePitch, totalEyeYaw, 0);
 
     const boneRotations: Record<string, QuatTuple> = {
-      hips: eulerDegToQuat(0, Math.sin(this.elapsedSec * 0.42) * 1.8 + musicYaw * 0.35, musicRoll * 0.35),
+      hips: eulerDegToQuat(
+        postureBones.hipsPitchDeg,
+        Math.sin(this.elapsedSec * 0.42) * 1.8 + musicYaw * 0.35,
+        musicRoll * 0.35,
+      ),
       spine: eulerDegToQuat(
-        breathSin * 1.6 + this.spinePitch.value * 0.5,
-        this.spineYaw.value * 0.55 + musicYaw * 0.5,
-        musicRoll * 0.45,
+        breathSin * 1.6 + this.spinePitch.value * 0.5 + postureBones.upperPitchDeg * 0.5,
+        this.spineYaw.value * 0.55 + musicYaw * 0.5 + postureBones.upperYawDeg * 0.5,
+        musicRoll * 0.45 + postureBones.upperRollDeg * 0.5,
       ),
       chest: eulerDegToQuat(
-        breathSin * 2.1 + this.spinePitch.value * 0.5,
-        this.spineYaw.value * 0.45 + musicYaw * 0.45,
-        musicRoll * 0.4,
+        breathSin * 2.1 + this.spinePitch.value * 0.5 + postureBones.upperPitchDeg * 0.5,
+        this.spineYaw.value * 0.45 + musicYaw * 0.45 + postureBones.upperYawDeg * 0.5,
+        musicRoll * 0.4 + postureBones.upperRollDeg * 0.5,
       ),
       neck: eulerDegToQuat(
         this.headPitch.value * 0.35 + blendedCue.nod * 6 + this.touchSquish.value * 0.35 + musicNod * 0.35,
-        this.headYaw.value * 0.35,
-        blendedCue.headTiltDeg * 0.35 + this.touchSquish.value * 0.25,
+        this.headYaw.value * 0.35 + postureBones.headYawDeg * 0.35,
+        blendedCue.headTiltDeg * 0.35 +
+          this.touchSquish.value * 0.25 +
+          companionMod.warmTiltDeg * 0.35 +
+          postureBones.headRollDeg * 0.35,
       ),
       head: eulerDegToQuat(
         this.headPitch.value * 0.65 + blendedCue.nod * 10 + this.touchSquish.value * 0.65 + musicNod * 0.65,
-        this.headYaw.value * 0.65 + blendedCue.shake * 14,
-        blendedCue.headTiltDeg * 0.65 + this.touchSquish.value * 0.4 + musicRoll * 0.3,
+        this.headYaw.value * 0.65 + blendedCue.shake * 14 + postureBones.headYawDeg * 0.65,
+        blendedCue.headTiltDeg * 0.65 +
+          this.touchSquish.value * 0.4 +
+          musicRoll * 0.3 +
+          companionMod.warmTiltDeg * 0.65 +
+          postureBones.headRollDeg * 0.65,
       ),
       leftEye: eyeQuat,
       rightEye: eyeQuat,
     };
+    if (seatedBlend > 0.005 || edgePeekBlend > 0.005) {
+      boneRotations["leftUpperLeg"] = postureBones.leftUpperLeg;
+      boneRotations["rightUpperLeg"] = postureBones.rightUpperLeg;
+      boneRotations["leftLowerLeg"] = postureBones.leftLowerLeg;
+      boneRotations["rightLowerLeg"] = postureBones.rightLowerLeg;
+      boneRotations["leftFoot"] = postureBones.leftFoot;
+      boneRotations["rightFoot"] = postureBones.rightFoot;
+      boneRotations["leftHand"] = postureBones.leftHand;
+      boneRotations["rightHand"] = postureBones.rightHand;
+    }
     const hipsOffset: Vec3Tuple = [weightShiftX, weightShiftY, 0];
     const expressions: Record<string, number> = {};
 
@@ -371,7 +805,7 @@ export class ProceduralAvatarController {
         const clipQ = qp ? slerpQuat(qp, qa, fadeProgress) : qa;
         const proc = boneRotations[bone];
         boneRotations[bone] =
-          bone === "head" || bone === "neck"
+          bone === "head" || bone === "neck" || bone === "leftEye" || bone === "rightEye"
             ? mulQuat(clipQ, proc ?? [0, 0, 0, 1])
             : clipQ;
       }
@@ -439,6 +873,11 @@ export class ProceduralAvatarController {
       musicSwayDeg: Number(musicYaw.toFixed(2)),
       touchSquishDeg: Number(this.touchSquish.value.toFixed(2)),
       breathPhase,
+      seatedBlend: Number(seatedBlend.toFixed(4)),
+      edgePeekBlend: Number(edgePeekBlend.toFixed(4)),
+      saccadeYawDeg: Number(this.saccadeYaw.value.toFixed(2)),
+      saccadePitchDeg: Number(this.saccadePitch.value.toFixed(2)),
+      microBlendshapes: companionMod.microBlendshapes,
     };
   }
 }

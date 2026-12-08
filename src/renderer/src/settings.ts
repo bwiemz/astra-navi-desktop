@@ -565,59 +565,6 @@ bridge.onSubtitlesStatus?.(showSubtitlesStatus);
 bridge.onTacticalStatus?.(showTacticalOfficerStatus);
 bridge.onWindowsAgentStatus?.(showWindowsAgentPlatformStatus);
 
-// ---------- the strip of section names: go to one, and see which one is in view ----------
-
-const sectionLinks = [...document.querySelectorAll<HTMLAnchorElement>("#sections a")].map(
-  (link) => ({ link, panel: element(link.hash.slice(1)) }),
-);
-const sectionStrip = element("sections");
-let sectionShown: HTMLAnchorElement | null = null;
-let sectionCheckQueued = false;
-
-/** The section in view is the last one whose top has reached the strip; at the very end, the last. */
-function markSection(): void {
-  sectionCheckQueued = false;
-  const line = sectionStrip.getBoundingClientRect().bottom + 40;
-  const page = document.documentElement;
-  const atEnd = window.innerHeight + window.scrollY >= page.scrollHeight - 2;
-  const visibleEntries = sectionLinks.filter(
-    ({ panel }) =>
-      !panel.classList.contains("cc-tab-hidden") && !panel.classList.contains("search-miss"),
-  );
-  const candidates = visibleEntries.length > 0 ? visibleEntries : sectionLinks;
-  let current = candidates[0];
-  for (const entry of candidates) {
-    if (entry.panel.getBoundingClientRect().top <= line) current = entry;
-  }
-  if (atEnd) current = candidates[candidates.length - 1];
-  if (!current || current.link === sectionShown) return;
-  sectionShown?.removeAttribute("aria-current");
-  sectionShown = current.link;
-  sectionShown.setAttribute("aria-current", "true");
-  // In a narrow window the strip itself scrolls sideways; keep the marked name on it.
-  const strip = sectionStrip.getBoundingClientRect();
-  const name = sectionShown.getBoundingClientRect();
-  if (name.left < strip.left + 20 || name.right > strip.right - 20) {
-    sectionStrip.scrollLeft += name.left - strip.left - 26;
-  }
-}
-
-function queueSectionCheck(): void {
-  if (sectionCheckQueued) return;
-  sectionCheckQueued = true;
-  requestAnimationFrame(markSection);
-}
-
-for (const { link, panel } of sectionLinks) {
-  link.addEventListener("click", (event) => {
-    event.preventDefault(); // the page's address stays as it is; only the view moves
-    panel.scrollIntoView({ block: "start" });
-  });
-}
-window.addEventListener("scroll", queueSectionCheck, { passive: true });
-window.addEventListener("resize", queueSectionCheck);
-markSection();
-
 // The tray menu changes the same settings; pick those changes up when the window comes back.
 window.addEventListener("focus", () => void reload());
 void reload();

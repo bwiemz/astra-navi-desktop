@@ -65,6 +65,13 @@
           <p id="caution" class="caution" role="alert" hidden></p>
           <ol id="trail" class="trail" hidden aria-label="What she did"></ol>
           <div id="live-footer" class="live-footer" hidden>
+            <div
+              id="live-undo-chips"
+              class="live-undo-chips"
+              role="group"
+              aria-label="Quick undo snapshots"
+              hidden
+            ></div>
             <div class="reply-overflow-wrap">
               <button
                 id="live-overflow-toggle"
@@ -283,6 +290,31 @@
           <span>Loop motion clip</span>
         </label>
         <p id="emote-status" class="emote-status" role="status" aria-live="polite"></p>
+      </div>
+
+      <div
+        id="mission-hud-pill"
+        class="mission-hud-pill"
+        data-status="idle"
+        data-collapsed="false"
+        role="status"
+        aria-live="polite"
+        hidden
+      >
+        <button
+          id="mission-hud-toggle"
+          type="button"
+          class="mission-hud-toggle"
+          aria-expanded="true"
+          title="Collapse mission controls"
+        >
+          ▾
+        </button>
+        <span id="mission-hud-step" class="mission-hud-step"></span>
+        <div id="mission-hud-controls" class="mission-hud-controls">
+          <button id="mission-hud-pause" type="button" class="mission-hud-btn">Pause</button>
+          <button id="mission-hud-cancel" type="button" class="mission-hud-btn">Cancel</button>
+        </div>
       </div>
 
       <div id="status-pill" class="status-pill" data-kind="ready" role="status" aria-live="polite">
