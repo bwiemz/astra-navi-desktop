@@ -634,9 +634,10 @@ export class EpisodicGraph {
         entry.visualTaint === true) &&
       entry.ownerConfirmed !== true
     ) {
+      const taintLabel = entry.readOutsideText === true ? "readOutsideText-tainted" : "tainted";
       throw new MemoryContractError(
         "TAINTED_WRITE_BLOCKED",
-        `Blocked recording ${entry.kind} episode on a tainted turn without explicit owner confirmation.`,
+        `Blocked recording ${entry.kind} episode on a ${taintLabel} turn without explicit owner confirmation.`,
       );
     }
     this.store.ensureM2Tables();
