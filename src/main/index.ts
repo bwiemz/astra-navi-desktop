@@ -2447,6 +2447,7 @@ async function setHandsOff(off: boolean): Promise<void> {
   // Synchronous <1ms grant, Station/AudioPlane & WASM workflow kill-switch before async I/O.
   grantKillSwitch.onHandsOff(off);
   const killWf = off ? killActiveWorkflows("hands-off").catch(() => undefined) : null;
+  daemon?.getAmbientContinuity().setHandsOff(off);
   daemon?.getReach()?.station?.setHandsOff(off);
   daemon?.getIpcServer()?.getBinaryAudioPlane()?.setHandsOff(off);
   daemon?.getAcousticEventLoop()?.setHandsOff(off);
@@ -2964,6 +2965,7 @@ async function main(): Promise<void> {
     if (error instanceof KeyUnavailableError) {
       lockedEncryptionError = error;
       grantKillSwitch.onVaultLock(true);
+      daemon?.setP6Locked(true);
       registerProtocol();
       restrictPermissions();
       settings.registerSettingsIpc();
@@ -3159,6 +3161,7 @@ async function main(): Promise<void> {
     const wasLocked = screenLocked;
     screenLocked = true;
     grantKillSwitch.onVaultLock(true);
+    daemon?.setP6Locked(true);
     daemon?.getAcousticEventLoop()?.setScreenLocked?.(true);
     void daemon?.getManagedLlamaServer()?.onPrivacyBoundary("screen-lock").catch(() => undefined);
     const osBus = daemon?.getOsEventBus() ?? null;
@@ -3199,6 +3202,7 @@ async function main(): Promise<void> {
   const onPowerWakeOrUnlock = (): void => {
     if (quitting) return;
     screenLocked = false;
+    daemon?.setP6Locked(daemon.isLocked());
     daemon?.getOsEventBus()?.setScreenLocked(false);
     sendToWindow("stage:suspend", false);
     syncDesktopCursorGazeTimer();
@@ -3520,6 +3524,7 @@ async function main(): Promise<void> {
         if (daemonWs && !roots.includes(daemonWs)) roots.push(daemonWs);
         return roots;
       },
+      remoteWorkspaceMap: () => config.value.ideBridge?.remoteWorkspaceMap ?? [],
       allowConnectedIdeWorkspaces: false,
     });
     if (ideAuto.ok) {

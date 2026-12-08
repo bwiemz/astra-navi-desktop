@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { AMBIENT_HA_SECRET_KEY } from "./ambientPresence.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 
 /**
@@ -43,6 +44,7 @@ export const SEALED_CONFIG_PATHS: Readonly<Record<string, SecretKind>> = {
   "liveConnectors.caldav.password": "string",
   "liveConnectors.caldav.bearerToken": "string",
   "liveConnectors.github.token": "string",
+  [AMBIENT_HA_SECRET_KEY]: "string",
 };
 
 /**

@@ -2,6 +2,11 @@ import { isIPv6 } from "node:net";
 import { homedir } from "node:os";
 import type { BootstrapStatusView, HardwareRecommendationView } from "../shared/settings.ts";
 import type { RedactedCommunityKeysSupportView } from "../shared/wasmCommunityIpc.ts";
+import {
+  AMBIENT_HA_FORBIDDEN_BUNDLE_FIELDS,
+  AMBIENT_HA_REDACTION_PATTERNS,
+  redactAmbientHaSecrets,
+} from "./ambientPresence.ts";
 import { redactCommunityKeysForSupportBundle } from "./communityPublisherKeys.ts";
 import type { SelfCheckResult } from "./selfCheck.ts";
 import {
@@ -262,6 +267,10 @@ export const FORBIDDEN_BUNDLE_FIELDS = [
   "emailBodies",
   "emailDrafts",
   "calendarDescriptions",
+  // C-7 Macro-transition Ambient Home Assistant credentials & private endpoint URLs.
+  "ambientPresence",
+  "ambient_presence",
+  ...AMBIENT_HA_FORBIDDEN_BUNDLE_FIELDS,
 ] as const;
 
 const RAW_AUDIO_FIELD_SET: ReadonlySet<string> = new Set([
@@ -626,12 +635,17 @@ export interface ConfigRedactionSource {
     valveGsi?: { authToken?: string | null };
     eliteDangerous?: { journalDir?: string | null };
   };
-  /** O-1 IDE bridge auth token & endpoint. */
+  /** O-1 / C-8 IDE bridge auth token, endpoint & remote workspace mappings. */
   ideBridge?: {
     token?: string | null;
     authToken?: string | null;
     bearerToken?: string | null;
     endpoint?: string | null;
+    remoteWorkspaceMap?: readonly {
+      remoteAuthority?: string | null;
+      remoteRoot?: string | null;
+      localRoot?: string | null;
+    }[];
   };
   /** T-3 WASM plugin mediated WS tokens, KV secrets, and T-6 publisher keys. */
   wasmPlugins?: {
@@ -685,6 +699,12 @@ export interface ConfigRedactionSource {
     vaultRag?: {
       vaultPath?: string | null;
     } | null;
+  } | null;
+  /** C-7 Opt-in Macro-Transition Ambient Home Assistant presence. */
+  ambientPresence?: {
+    homeAssistantUrl?: string | null;
+    homeAssistantToken?: string | null;
+    certSha256?: string | null;
   } | null;
 }
 
@@ -784,6 +804,8 @@ export function collectConfigRedactionLists(
     config.liveConnectors?.caldav?.pinnedCertSha256,
     config.liveConnectors?.github?.token,
     config.liveConnectors?.github?.pinnedCertSha256,
+    config.ambientPresence?.homeAssistantToken,
+    config.ambientPresence?.certSha256,
   ]);
 
   const isLoopbackHostname = (host: string): boolean => {
@@ -826,6 +848,11 @@ export function collectConfigRedactionLists(
     nonLoopbackHost(config.listeners?.sync?.host),
     config.tacticalOfficer?.eliteDangerous?.journalDir,
     config.ideBridge?.endpoint,
+    ...(config.ideBridge?.remoteWorkspaceMap ?? []).flatMap((m) => [
+      m?.remoteAuthority,
+      m?.remoteRoot,
+      m?.localRoot,
+    ]),
     config.station?.tailscaleHostname,
     config.station?.magicDnsHost,
     config.station?.tailscaleIp,
@@ -846,6 +873,7 @@ export function collectConfigRedactionLists(
       ? config.liveConnectors.github.apiBaseUrl
       : null,
     config.liveConnectors?.vaultRag?.vaultPath,
+    config.ambientPresence?.homeAssistantUrl,
     ...mcpRedaction.identifiers,
   ]);
 
@@ -921,10 +949,12 @@ function shouldRedactIdentifierLiteral(secret: string): boolean {
 
 /** Scrubs credentials, API keys (`AIza`, `AKIA`/`ASIA`, `sk-`, etc.), and PEM private keys without altering benign paths or recipient addresses. */
 export function scrubCredentialTokens(text: string): string {
-  return hidePrivateKeyBlocks(withoutSecrets(text))
-    .replace(PRIVATE_KEY_TRUNCATED_RE, "[redacted-private-key]")
-    .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[redacted-api-key]")
-    .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[redacted-aws-key]");
+  return redactAmbientHaSecrets(
+    hidePrivateKeyBlocks(withoutSecrets(text))
+      .replace(PRIVATE_KEY_TRUNCATED_RE, "[redacted-private-key]")
+      .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[redacted-api-key]")
+      .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[redacted-aws-key]"),
+  );
 }
 
 /** A secret's name as the old name rule had it: one of these words at the start of a word. */
@@ -1239,6 +1269,22 @@ export function redactSupportText(
   collectFullSpans(/\bed25519_pub_[A-Za-z0-9+/=_-]{16,}\b/g, "[hidden]", 3);
   collectFullSpans(/\bAIza[0-9A-Za-z_-]{16,}\b/g, "[hidden]", 3);
   collectFullSpans(/\bAKIA[0-9A-Z]{16}\b/g, "[hidden]", 3);
+  // C-7 Ambient Home Assistant tokens, Bearer headers, JWTs, and homeAssistantToken fields (priority 3)
+  for (const haPattern of AMBIENT_HA_REDACTION_PATTERNS) {
+    const freshRe = new RegExp(haPattern.source, haPattern.flags);
+    collectRegexSpans(freshRe, 3, (m) => {
+      const prefix = m[1] ?? "";
+      const start = m.index + prefix.length;
+      const end = m.index + m[0].length;
+      if (end <= start) return null;
+      const matchedTail = out.slice(start, end);
+      const replacement =
+        matchedTail.startsWith('"') && matchedTail.endsWith('"')
+          ? '"[redacted-ha-secret]"'
+          : "[redacted-ha-secret]";
+      return { start, end, replacement };
+    });
+  }
   // Private key blocks, found in one pass (`findPrivateKeyBlocks`), each as a span here (3)
   // and as a structural one below (2). One with no end line runs to the end of the text.
   const keyBlocks = findPrivateKeyBlocks(out);

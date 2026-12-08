@@ -963,6 +963,44 @@ export const ConfigSchema = z.object({
       allowlist: z.array(z.string().max(300)).max(64).default([]),
     })
     .prefault({}),
+  /**
+   * Opt-in macro-transition Ambient Home Assistant presence (`C-7`).
+   * Strictly OFF by default (`enabled: false`), owner-only, macro transitions ONLY
+   * (`welcome_home` | `focus` | `gaming` | `away`), and token sealed write-only via `configSecrets.ts`.
+   */
+  ambientPresence: z
+    .object({
+      enabled: z.boolean().default(false),
+      homeAssistantUrl: z.string().max(400).default(""),
+      homeAssistantToken: z.string().max(1024).default(""),
+      certSha256: z.string().max(96).default(""),
+      scenes: z
+        .object({
+          welcome_home: z.string().max(80).optional(),
+          focus: z.string().max(80).optional(),
+          gaming: z.string().max(80).optional(),
+          away: z.string().max(80).optional(),
+        })
+        .prefault({}),
+      debounceMs: z.number().int().min(600_000).max(86_400_000).default(600_000),
+      hysteresisMs: z.number().int().min(0).max(600_000).default(30_000),
+    })
+    .prefault({}),
+  /** Opt-in Multi-IDE Bridge remote workspace mappings (`C-8`, Remote-SSH / WSL). Default `[]` (fail-closed). */
+  ideBridge: z
+    .object({
+      remoteWorkspaceMap: z
+        .array(
+          z.object({
+            remoteAuthority: z.string().min(1).max(200),
+            remoteRoot: z.string().min(1).max(400),
+            localRoot: z.string().min(1).max(500),
+          }),
+        )
+        .max(32)
+        .default([]),
+    })
+    .prefault({}),
   /** Persisted AIRI-style magnetic chat drawer snap/detach state (`R-4b`). */
   magneticChat: z
     .object({

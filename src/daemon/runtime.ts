@@ -253,6 +253,12 @@ import {
   type AgencyMissionController,
 } from "./handlers/agencyMissionHandlers.ts";
 import {
+  createAmbientContinuityController,
+  type AmbientContinuityController,
+} from "./handlers/ambientContinuityHandlers.ts";
+import type { P6AmbientAndAncsSubsystems } from "../core/ambientPresence.ts";
+import type { AsyncLongBuildTracker } from "../core/unrealBuildWatch.ts";
+import {
   createCloudCascadeHandlers,
   isValidProviderKind,
   VALID_PROVIDER_KINDS,
@@ -718,6 +724,7 @@ export class AstraDaemon {
   private readonly companion: CompanionController;
   private readonly voiceAudio: VoiceAudioController;
   private readonly configRecovery: ConfigRecoveryController;
+  private readonly ambientContinuity: AmbientContinuityController;
 
   constructor(options: AstraDaemonOptions = {}) {
     this.options = options;
@@ -931,6 +938,15 @@ export class AstraDaemon {
         this.legacyLeftBehind = left;
       },
     });
+    this.ambientContinuity = createAmbientContinuityController({
+      getConfig: () => this.config.value,
+      getCompanionSenses: () => this.companionSenses,
+      getMissionInbox: () => this.missionInbox,
+      getReach: () => this.reach,
+      getIdeBridgeServer: () => this.ideBridgeServer,
+      isHandsOff: () => this.config.value.handsOff === true,
+      isLocked: () => this.isLocked(),
+    });
   }
 
   getDataDir(): string {
@@ -1065,6 +1081,18 @@ export class AstraDaemon {
   }
   getAttentionArbiter(): AttentionArbiter | null {
     return this.attentionArbiter;
+  }
+  getAmbientContinuity(): AmbientContinuityController {
+    return this.ambientContinuity;
+  }
+  getP6AmbientAndAncs(): P6AmbientAndAncsSubsystems | null {
+    return this.ambientContinuity.getP6Subsystems();
+  }
+  getLongBuildTracker(): AsyncLongBuildTracker {
+    return this.ambientContinuity.getLongBuildTracker();
+  }
+  setP6Locked(locked: boolean): void {
+    this.ambientContinuity.setLocked(locked);
   }
   getCalmProactivityFabric(): CalmProactivityFabricHandle | null {
     return this.calmFabric;
@@ -1664,6 +1692,7 @@ export class AstraDaemon {
       this.brain?.revokeAllGrants("hands-off");
       workflowKillPromise = killActiveWorkflows("hands-off").catch(() => undefined);
     }
+    this.ambientContinuity.setHandsOff(off);
     this.acousticEventLoop?.setHandsOff(off);
     this.reach?.station?.setHandsOff(off);
     this.ipcServer?.getBinaryAudioPlane()?.setHandsOff(off);
@@ -2565,6 +2594,10 @@ export class AstraDaemon {
         this.uiBridge.onFocusCompanyMode?.(deepFocus);
         this.ipcServer?.broadcastEvent("stage:focus-company", { active: deepFocus });
       }
+      if (change.snapshot.screenLocked !== change.previous?.screenLocked) {
+        this.ambientContinuity.setLocked(change.snapshot.screenLocked || this.isLocked());
+      }
+      void this.ambientContinuity.onAttentionTransition(state).catch(() => undefined);
       if (change.snapshot.screenLocked && !change.previous?.screenLocked && this.handoffContinuity) {
         const pinned = this.board?.pinnedView() ?? null;
         this.handoffContinuity.onPcLocked({
@@ -3594,6 +3627,7 @@ export class AstraDaemon {
       const ideAuto = await autoStartIdeBridge({
         stateFilePath: ideStatePath,
         allowedWorkspaces: () => [this.environment?.workspace ?? this.workspacePath],
+        remoteWorkspaceMap: () => this.config.value.ideBridge?.remoteWorkspaceMap ?? [],
         allowConnectedIdeWorkspaces: false,
         registerRedaction: (redaction) => {
           this.ideBridgeRedaction = redaction;
@@ -4190,6 +4224,7 @@ export class AstraDaemon {
         this.osEventBus?.setGameState(game);
         this.companionSenses?.onGameStarted(game);
         this.proactiveTuning?.beginGameMatch(game);
+        void this.ambientContinuity.onGameTransition(true).catch(() => undefined);
         this.uiBridge.onStageReaction?.("game-started", game);
         this.uiBridge.onFullscreenGameStarted?.(game);
         if (this.config.value.yieldToGames) {
@@ -4201,6 +4236,7 @@ export class AstraDaemon {
         this.osEventBus?.setGameState(null);
         this.companionSenses?.onGameEnded(game, minutes);
         this.proactiveTuning?.endGameMatch();
+        void this.ambientContinuity.onGameTransition(false).catch(() => undefined);
         this.uiBridge.onStageReaction?.("game-ended", game);
         this.uiBridge.onFullscreenGameEnded?.(game);
         if (this.uiBridge.onGameEnded) {
@@ -5216,6 +5252,7 @@ export class AstraDaemon {
         watcher.dispose();
       }
       this.unrealBuildWatchers.clear();
+      await this.ambientContinuity.stop().catch(() => undefined);
       this.disconnectCharacterState?.();
       this.disconnectCharacterState = null;
       this.sharedAttention = null;
