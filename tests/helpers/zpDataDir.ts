@@ -743,6 +743,7 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
     "her PC-only sealed WASM-only community publisher keyring and dev-unsigned WASM pins",
   ],
   ["proactive-rules", "her conversationally tuned proactive notification rules"],
+  ["update-floor", "her monotonic TUF anti-rollback update floor"],
   ["conversation", "the conversation so far"],
   ["conversations", "the archive of turns where no database is used"],
   ["journal", "turns not yet written up"],
