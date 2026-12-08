@@ -808,6 +808,59 @@ export const ConfigSchema = z.object({
     })
     .prefault({}),
   /**
+   * Opt-in SA-8 Read-Only-First Live Personal Connectors (Draft-Only IMAP/JMAP Email,
+   * Read-Only CalDAV Calendar, Pinned Read-Only GitHub Triage, Local Obsidian/Markdown VaultRagIndex).
+   * Strictly OFF by default (`enabled: false`), local-only, and credentials sealed write-only.
+   */
+  liveConnectors: z
+    .object({
+      email: z
+        .object({
+          enabled: z.boolean().default(false),
+          protocol: z.enum(["jmap", "imap"]).default("jmap"),
+          sessionUrl: z.string().max(400).default(""),
+          imapHost: z.string().max(255).default(""),
+          imapPort: z.number().int().min(1).max(65535).default(993),
+          username: z.string().max(255).default(""),
+          password: z.string().max(512).default(""),
+          bearerToken: z.string().max(1024).default(""),
+          allowPrivateLanPinned: z.boolean().default(false),
+          pinnedCertSha256: z.string().max(96).default(""),
+        })
+        .prefault({}),
+      caldav: z
+        .object({
+          enabled: z.boolean().default(false),
+          calendarUrl: z.string().max(400).default(""),
+          calendarName: z.string().max(80).default("CalDAV"),
+          username: z.string().max(255).default(""),
+          password: z.string().max(512).default(""),
+          bearerToken: z.string().max(1024).default(""),
+          allowPrivateLanPinned: z.boolean().default(false),
+          pinnedCertSha256: z.string().max(96).default(""),
+        })
+        .prefault({}),
+      github: z
+        .object({
+          enabled: z.boolean().default(false),
+          apiBaseUrl: z.string().max(400).default("https://api.github.com"),
+          defaultOwner: z.string().max(100).default(""),
+          defaultRepo: z.string().max(100).default(""),
+          token: z.string().max(512).default(""),
+          allowPrivateLanPinned: z.boolean().default(false),
+          pinnedCertSha256: z.string().max(96).default(""),
+        })
+        .prefault({}),
+      vaultRag: z
+        .object({
+          enabled: z.boolean().default(false),
+          vaultPath: z.string().max(500).default(""),
+          maxFiles: z.number().int().min(1).max(10_000).default(2000),
+        })
+        .prefault({}),
+    })
+    .prefault({}),
+  /**
    * Opt-in anti-cheat-safe Tactical Officer game telemetry bridges (Elite Dangerous journal +
    * Status.json, loopback-only Valve GSI for CS2/Dota 2, loopback-only Sim-racing UDP, and
    * combat-lull callout gating through `Initiative`). Strictly Off by default.
