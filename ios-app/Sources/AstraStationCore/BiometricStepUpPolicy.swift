@@ -15,6 +15,14 @@ public struct StationUnlockResponse: Codable, Equatable, Sendable {
     public let freshAuthAt: Int64
     public let freshAuthMaxAgeMs: Int
 
+    enum CodingKeys: String, CodingKey {
+        case session
+        case unlock
+        case authMethod
+        case freshAuthAt
+        case freshAuthMaxAgeMs
+    }
+
     public init(
         session: String,
         unlock: Bool = true,

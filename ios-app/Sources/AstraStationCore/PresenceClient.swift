@@ -53,6 +53,18 @@ public struct PresenceReportResponse: Codable, Equatable, Sendable {
     public let welcomeBack: WelcomeBackSummary?
     public let at: String?
 
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case state
+        case previousState
+        case changed
+        case pendingTransition
+        case action
+        case locked
+        case welcomeBack
+        case at
+    }
+
     public init(
         ok: Bool,
         state: String,

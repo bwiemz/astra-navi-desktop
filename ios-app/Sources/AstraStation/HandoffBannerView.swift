@@ -160,7 +160,7 @@ public struct HandoffThreadSheetView: View {
                         }
                         .padding(12)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color(UIColor.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+                        .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
                     }
 
                     if let pinnedMission {
@@ -208,7 +208,7 @@ public struct HandoffThreadSheetView: View {
                                 .background(
                                     turn.role == "assistant"
                                         ? Color.cyan.opacity(0.12)
-                                        : Color(UIColor.secondarySystemBackground),
+                                        : Color(uiColor: .secondarySystemBackground),
                                     in: RoundedRectangle(cornerRadius: 10)
                                 )
                             }

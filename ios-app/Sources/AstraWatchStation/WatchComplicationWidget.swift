@@ -164,7 +164,7 @@ public struct WatchComplicationEntryView: View {
                     } else if entry.snapshot.pendingRecoveryCount > 0 {
                         Text(recoverySubtitle)
                             .font(.caption2)
-                            .foregroundStyle(entry.snapshot.pendingRecoveryPcOnly ? .orange : .pink)
+                            .foregroundStyle(entry.snapshot.pendingRecoveryPcOnly ? Color.orange : Color.pink)
                             .lineLimit(1)
                     } else if let handoffTitle = entry.snapshot.pendingHandoffTitle, !handoffTitle.isEmpty {
                         Text("Continue: \(handoffTitle)")

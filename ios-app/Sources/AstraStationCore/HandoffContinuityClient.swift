@@ -19,6 +19,17 @@ public struct PendingHandoffCard: Codable, Identifiable, Equatable, Sendable {
     public let createdAt: Int64
     public let expiresAt: Int64
 
+    enum CodingKeys: String, CodingKey {
+        case id
+        case title
+        case missionTitle
+        case missionId
+        case from
+        case to
+        case createdAt
+        case expiresAt
+    }
+
     public init(
         id: String,
         title: String,
@@ -82,6 +93,19 @@ public struct HandoffTicket: Codable, Identifiable, Equatable, Sendable {
     public let minimalPinnedOnly: Bool?
     public let createdAt: Int64
     public let expiresAt: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case from
+        case to
+        case title
+        case summary
+        case missionId
+        case missionTitle
+        case minimalPinnedOnly
+        case createdAt
+        case expiresAt
+    }
 
     public init(
         id: String,
@@ -199,6 +223,15 @@ public struct HandoffPinnedMission: Codable, Identifiable, Equatable, Sendable {
     public let wake: String?
     public let steps: [HandoffPinnedMissionStep]
 
+    enum CodingKeys: String, CodingKey {
+        case id
+        case title
+        case goal
+        case state
+        case wake
+        case steps
+    }
+
     public init(
         id: String,
         title: String,
@@ -232,6 +265,12 @@ public struct HandoffPendingResponse: Codable, Equatable, Sendable {
     public let pending: PendingHandoffCard?
     public let tickets: [PendingHandoffCard]
 
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case pending
+        case tickets
+    }
+
     public init(
         ok: Bool = true,
         pending: PendingHandoffCard? = nil,
@@ -256,6 +295,12 @@ public struct HandoffCreateResponse: Codable, Equatable, Sendable {
     public let ticket: HandoffTicket
     public let ticketId: String
 
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case ticket
+        case ticketId
+    }
+
     public init(ok: Bool = true, ticket: HandoffTicket, ticketId: String? = nil) {
         self.ok = ok
         self.ticket = ticket
@@ -276,6 +321,13 @@ public struct HandoffClaimResponse: Codable, Equatable, Sendable {
     public let ticket: HandoffTicket
     public let pinnedMission: HandoffPinnedMission?
     public let thread: [MirroredThreadTurn]
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case ticket
+        case pinnedMission
+        case thread
+    }
 
     public init(
         ok: Bool = true,
@@ -304,6 +356,13 @@ public struct HandoffThreadResponse: Codable, Equatable, Sendable {
     public let turns: [MirroredThreadTurn]
     public let pinnedMission: HandoffPinnedMission?
     public let pendingHandoff: PendingHandoffCard?
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case turns
+        case pinnedMission
+        case pendingHandoff
+    }
 
     public init(
         ok: Bool = true,

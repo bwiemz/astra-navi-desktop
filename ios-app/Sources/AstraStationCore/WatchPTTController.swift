@@ -18,6 +18,16 @@ public struct PushToTalkResponse: Codable, Equatable, Sendable {
     public let expression: String?
     public let at: String?
 
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case status
+        case transcript
+        case reply
+        case mood
+        case expression
+        case at
+    }
+
     public init(
         ok: Bool,
         status: String,

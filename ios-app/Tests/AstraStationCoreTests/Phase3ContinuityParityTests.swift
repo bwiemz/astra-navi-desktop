@@ -34,33 +34,23 @@ final class Phase3ContinuityParityTests: XCTestCase {
         let client = HandoffContinuityClient()
 
         // 1. GET /api/handoff/pending works Bearer-only (no X-Session header) over pinned TLS
+        let pendingCardJSON: [String: Any] = [
+            "id": "hoff_ticket_0000001234",
+            "title": "Continue with Astra",
+            "missionTitle": "Render nightly build",
+            "missionId": "m-a1b2c3",
+            "from": "desktop",
+            "to": "mobile",
+            "createdAt": 1_765_044_000_000,
+            "expiresAt": 1_765_044_300_000,
+        ]
         StationStub.play([
             .http(
                 status: 200,
                 body: try json([
                     "ok": true,
-                    "pending": [
-                        "id": "hoff_ticket_0000001234",
-                        "title": "Continue with Astra",
-                        "missionTitle": "Render nightly build",
-                        "missionId": "m-a1b2c3",
-                        "from": "desktop",
-                        "to": "mobile",
-                        "createdAt": 1_765_044_000_000,
-                        "expiresAt": 1_765_044_300_000,
-                    ],
-                    "tickets": [
-                        [
-                            "id": "hoff_ticket_0000001234",
-                            "title": "Continue with Astra",
-                            "missionTitle": "Render nightly build",
-                            "missionId": "m-a1b2c3",
-                            "from": "desktop",
-                            "to": "mobile",
-                            "createdAt": 1_765_044_000_000,
-                            "expiresAt": 1_765_044_300_000,
-                        ],
-                    ],
+                    "pending": pendingCardJSON,
+                    "tickets": [pendingCardJSON],
                 ])
             ),
         ])
@@ -83,23 +73,24 @@ final class Phase3ContinuityParityTests: XCTestCase {
         XCTAssertNil(pendingReq.value(forHTTPHeaderField: "X-Session"))
 
         // 2. POST /api/handoff create -> 201
+        let fullTicketJSON: [String: Any] = [
+            "id": "hoff_ticket_0000001234",
+            "from": "desktop",
+            "to": "mobile",
+            "title": "Continue with Astra",
+            "summary": "Continue nightly build check",
+            "missionId": "m-a1b2c3",
+            "missionTitle": "Render nightly build",
+            "createdAt": 1_765_044_000_000,
+            "expiresAt": 1_765_044_300_000,
+        ]
         StationStub.play([
             .http(
                 status: 201,
                 body: try json([
                     "ok": true,
                     "ticketId": "hoff_ticket_0000001234",
-                    "ticket": [
-                        "id": "hoff_ticket_0000001234",
-                        "from": "desktop",
-                        "to": "mobile",
-                        "title": "Continue with Astra",
-                        "summary": "Continue nightly build check",
-                        "missionId": "m-a1b2c3",
-                        "missionTitle": "Render nightly build",
-                        "createdAt": 1_765_044_000_000,
-                        "expiresAt": 1_765_044_300_000,
-                    ],
+                    "ticket": fullTicketJSON,
                 ])
             ),
         ])
@@ -117,31 +108,22 @@ final class Phase3ContinuityParityTests: XCTestCase {
         XCTAssertEqual(createResp.ticketId, "hoff_ticket_0000001234")
 
         // 3. POST /api/handoff claim -> 200 (single-use ticket + thread + pinnedMission), then 409 replay
+        let pinnedMissionJSON: [String: Any] = [
+            "id": "m-a1b2c3",
+            "title": "Render nightly build",
+            "state": "running",
+            "steps": [
+                ["title": "Compile assets", "where": "here", "state": "done"],
+                ["title": "Run tests", "where": "here", "state": "running"],
+            ],
+        ]
         StationStub.play([
             .http(
                 status: 200,
                 body: try json([
                     "ok": true,
-                    "ticket": [
-                        "id": "hoff_ticket_0000001234",
-                        "from": "desktop",
-                        "to": "mobile",
-                        "title": "Continue with Astra",
-                        "summary": "Continue nightly build check",
-                        "missionId": "m-a1b2c3",
-                        "missionTitle": "Render nightly build",
-                        "createdAt": 1_765_044_000_000,
-                        "expiresAt": 1_765_044_300_000,
-                    ],
-                    "pinnedMission": [
-                        "id": "m-a1b2c3",
-                        "title": "Render nightly build",
-                        "state": "running",
-                        "steps": [
-                            ["title": "Compile assets", "where": "here", "state": "done"],
-                            ["title": "Run tests", "where": "here", "state": "running"],
-                        ],
-                    ],
+                    "ticket": fullTicketJSON,
+                    "pinnedMission": pinnedMissionJSON,
                     "thread": [
                         [
                             "id": "turn-0001",
@@ -384,6 +366,12 @@ final class Phase3ContinuityParityTests: XCTestCase {
         await store.setStation(address: base.address, pinHex: base.certificateSha256)
         await store.take(StationPageBridge.HandOver(session: base.session, deviceToken: base.deviceToken))
 
+        let emptySnapshotJSON: [String: Any] = [
+            "version": 1,
+            "verifiedOutcomes": [] as [Any],
+            "recoveryProposals": [] as [Any],
+            "updatedAt": "2026-12-06T18:05:00.000Z",
+        ]
         StationStub.play([
             .http(
                 status: 401,
@@ -411,12 +399,7 @@ final class Phase3ContinuityParityTests: XCTestCase {
                     "action": "decide_recovery",
                     "taskId": "mission:m-a1b2c3",
                     "message": "Approved revised step 2.",
-                    "snapshot": [
-                        "version": 1,
-                        "verifiedOutcomes": [],
-                        "recoveryProposals": [],
-                        "updatedAt": "2026-12-06T18:05:00.000Z",
-                    ],
+                    "snapshot": emptySnapshotJSON,
                 ])
             ),
         ])

@@ -348,6 +348,31 @@ public struct CompanionState: Codable, Equatable, Sendable {
     public let welcomeBack: WelcomeBackSummary?
     public let timestamp: String
 
+    enum CodingKeys: String, CodingKey {
+        case mood
+        case expression
+        case posture
+        case status
+        case activeMission
+        case pendingApprovalsCount
+        case pendingApprovals
+        case pendingRecoveryCount
+        case pendingRecoverySummary
+        case recoveryProposals
+        case dndActive
+        case dndReasons
+        case gameActive
+        case gameName
+        case presence
+        case unreadNotifications
+        case queuedNotifications
+        case vrmAvailable
+        case vrmUrl
+        case authenticatedSession
+        case welcomeBack
+        case timestamp
+    }
+
     public init(
         mood: String = "neutral",
         expression: String = "neutral",
@@ -545,6 +570,17 @@ public struct OfflineTurnsSyncResponse: Codable, Equatable, Sendable {
     public let issues: [OfflineSyncIssue]
     public let syncedTurnIds: [String]
 
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case accepted
+        case duplicates
+        case rejected
+        case memoriesSynced
+        case episodesSynced
+        case issues
+        case syncedTurnIds
+    }
+
     public init(
         ok: Bool,
         accepted: Int,
@@ -604,6 +640,28 @@ public struct CompanionWidgetSnapshot: Codable, Equatable, Sendable {
     public let queuedNotifications: Int
     public let presenceState: PresenceState
     public let updatedAt: Date
+
+    enum CodingKeys: String, CodingKey {
+        case mood
+        case displayStatus
+        case activeMissionTitle
+        case activeMissionDoneSteps
+        case activeMissionTotalSteps
+        case pendingApprovalsCount
+        case pendingRecoveryCount
+        case pendingRecoveryPcOnly
+        case pendingRecoveryStepNumber
+        case pendingRecoveryAttempt
+        case pendingRecoveryMaxAttempts
+        case pendingHandoffTitle
+        case pendingHandoffTicketId
+        case dndActive
+        case gameName
+        case unreadNotifications
+        case queuedNotifications
+        case presenceState
+        case updatedAt
+    }
 
     public init(
         mood: AstraMood = .neutral,

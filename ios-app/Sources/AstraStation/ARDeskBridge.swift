@@ -3,7 +3,7 @@ import AstraStationCore
 import Foundation
 import SwiftUI
 import WebKit
-#if canImport(ARKit) && canImport(RealityKit)
+#if canImport(ARKit) && canImport(RealityKit) && !targetEnvironment(simulator)
 import ARKit
 import RealityKit
 #endif
@@ -18,7 +18,7 @@ public enum ARDeskBridge {
     public static let handlerName = "astraARBridge"
 
     public static var isNativeARKitSupported: Bool {
-        #if canImport(ARKit) && canImport(RealityKit)
+        #if canImport(ARKit) && canImport(RealityKit) && !targetEnvironment(simulator)
         return ARWorldTrackingConfiguration.isSupported
         #else
         return false
@@ -120,7 +120,7 @@ public struct ARDeskView: View {
 
     public var body: some View {
         ZStack {
-            #if canImport(ARKit) && canImport(RealityKit)
+            #if canImport(ARKit) && canImport(RealityKit) && !targetEnvironment(simulator)
             if ARWorldTrackingConfiguration.isSupported {
                 ARDeskRealityView(mood: mood, scale: scale, placed: $placed)
                     .ignoresSafeArea()
@@ -187,12 +187,13 @@ public struct ARDeskView: View {
     }
 }
 
-#if canImport(ARKit) && canImport(RealityKit)
+#if canImport(ARKit) && canImport(RealityKit) && !targetEnvironment(simulator)
 private struct ARDeskRealityView: UIViewRepresentable {
     let mood: AstraMood
     let scale: Float
     @Binding var placed: Bool
 
+    @MainActor
     final class Coordinator: NSObject {
         weak var arView: ARView?
         var anchorEntity: AnchorEntity?

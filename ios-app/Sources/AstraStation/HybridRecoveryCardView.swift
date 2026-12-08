@@ -31,7 +31,7 @@ public struct HybridRecoveryCardView: View {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: proposal.effectivePcOnly ? "lock.shield.fill" : "arrow.triangle.2.circlepath.circle.fill")
                     .font(.title3)
-                    .foregroundStyle(proposal.effectivePcOnly ? .orange : .pink)
+                    .foregroundStyle(proposal.effectivePcOnly ? Color.orange : Color.pink)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(proposal.promptHeadline)
                         .font(.subheadline.bold())
@@ -114,7 +114,7 @@ public struct HybridRecoveryCardView: View {
             }
         }
         .padding(14)
-        .background(Color(UIColor.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
+        .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
         .overlay(
             RoundedRectangle(cornerRadius: 14)
                 .stroke(

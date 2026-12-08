@@ -254,12 +254,12 @@ final class BiometricStepUpMessageHandler: NSObject, WKScriptMessageHandler {
                 return
             }
             Task { @MainActor in
-                let saved = await manager.storeUnlockKey(rawKey)
+                let saved = await self.manager.storeUnlockKey(rawKey)
                 self.deliverKeyKept(saved, expectedAddress: address)
             }
         case "forgetKey":
             Task { @MainActor in
-                await manager.purgeUnlockKey()
+                await self.manager.purgeUnlockKey()
                 self.syncHasKeyFlag(false, expectedAddress: address)
             }
         default:
@@ -287,7 +287,7 @@ final class BiometricStepUpMessageHandler: NSObject, WKScriptMessageHandler {
             : "Unlock Astra Station with Face ID or Touch ID."
 
         Task { @MainActor in
-            let result = await manager.retrieveUnlockKeyWithBiometrics(reason: promptReason)
+            let result = await self.manager.retrieveUnlockKeyWithBiometrics(reason: promptReason)
             guard self.isWebViewOnExpectedOrigin(expectedAddress), let webView = self.webView else {
                 return
             }

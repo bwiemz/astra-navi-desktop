@@ -1,5 +1,6 @@
 #if os(watchOS)
 import AstraStationCore
+import Combine
 import Foundation
 import SwiftUI
 #if canImport(WatchConnectivity)
@@ -716,7 +717,7 @@ public struct WatchStationView: View {
                 .font(.caption.bold())
                 .frame(maxWidth: .infinity)
             }
-            .tint(model.audio.isRecording ? .red : .pink)
+            .tint(model.audio.isRecording ? Color.red : Color.pink)
             .buttonStyle(.borderedProminent)
             .disabled(model.pttBusy)
 

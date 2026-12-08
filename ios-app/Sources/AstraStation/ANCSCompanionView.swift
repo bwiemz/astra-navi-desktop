@@ -116,7 +116,7 @@ public struct ANCSCompanionView: View {
                 Section("Bluetooth ANCS Status") {
                     HStack(spacing: 10) {
                         Image(systemName: monitor.isPoweredOn ? "dot.radiowaves.left.and.right" : "bolt.horizontal.circle")
-                            .foregroundStyle(monitor.isPoweredOn ? .blue : .orange)
+                            .foregroundStyle(monitor.isPoweredOn ? Color.blue : Color.orange)
                         Text(monitor.radioStatus)
                             .font(.subheadline)
                     }

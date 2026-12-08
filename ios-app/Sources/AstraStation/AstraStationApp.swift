@@ -233,6 +233,7 @@ public struct AstraStationApp: App {
         }
     }
 
+    @MainActor
     private var companionToolsMenu: some View {
         Menu {
             Button {
@@ -674,6 +675,7 @@ public struct AstraStationApp: App {
         }
     }
 
+    @MainActor
     private func handleDeepLink(_ url: URL) {
         let scheme = url.scheme?.lowercased() ?? ""
         if scheme == "astranavi" {

@@ -37,6 +37,28 @@ public struct HybridRecoveryProposal: Codable, Identifiable, Equatable, Sendable
     public let resolvedAt: String?
     public let resolvedVia: String?
 
+    enum CodingKeys: String, CodingKey {
+        case proposalId
+        case missionId
+        case taskId
+        case stepNumber
+        case totalSteps
+        case failedStepTitle
+        case failureReason
+        case proposedStepTitle
+        case proposedToolName
+        case proposedCommandPreview
+        case recoveryAttempt
+        case maxAttempts
+        case sensitive
+        case pcOnly
+        case approvalId
+        case status
+        case createdAt
+        case resolvedAt
+        case resolvedVia
+    }
+
     public var id: String { proposalId }
 
     public init(
@@ -207,6 +229,17 @@ public struct HybridRecoverySummary: Codable, Identifiable, Equatable, Sendable 
     public let maxAttempts: Int
     public let pcOnly: Bool
 
+    enum CodingKeys: String, CodingKey {
+        case proposalId
+        case stepNumber
+        case totalSteps
+        case failedStepTitle
+        case proposedStepTitle
+        case recoveryAttempt
+        case maxAttempts
+        case pcOnly
+    }
+
     public var id: String { proposalId }
 
     public init(
@@ -360,6 +393,16 @@ public struct MissionInboxSnapshot: Codable, Equatable, Sendable {
     public let lastActionableTaskId: String?
     public let updatedAt: String
 
+    enum CodingKeys: String, CodingKey {
+        case version
+        case activeObjective
+        case verifiedOutcomes
+        case nextDecision
+        case recoveryProposals
+        case lastActionableTaskId
+        case updatedAt
+    }
+
     public init(
         version: Int = 1,
         activeObjective: MissionInboxObjective? = nil,
@@ -403,6 +446,14 @@ public struct WhereWereWeReport: Codable, Equatable, Sendable {
     public let nextDecision: MissionInboxDecision?
     public let spokenSummary: String
 
+    enum CodingKeys: String, CodingKey {
+        case taskId
+        case objective
+        case verified
+        case nextDecision
+        case spokenSummary
+    }
+
     public init(
         taskId: String? = nil,
         objective: MissionInboxObjective? = nil,
@@ -432,6 +483,12 @@ public struct MissionInboxResponse: Codable, Equatable, Sendable {
     public let ok: Bool
     public let inbox: MissionInboxSnapshot
     public let whereWereWe: WhereWereWeReport?
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case inbox
+        case whereWereWe
+    }
 
     public init(ok: Bool = true, inbox: MissionInboxSnapshot, whereWereWe: WhereWereWeReport? = nil) {
         self.ok = ok
@@ -479,6 +536,16 @@ public struct MissionInboxActResponse: Codable, Equatable, Sendable {
     public let error: String?
     public let snapshot: MissionInboxSnapshot
     public let recoveryResolved: HybridRecoveryResolution?
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case action
+        case taskId
+        case message
+        case error
+        case snapshot
+        case recoveryResolved
+    }
 
     public init(
         ok: Bool,
