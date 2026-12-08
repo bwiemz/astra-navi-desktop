@@ -43,6 +43,7 @@ public enum AudioCaptureValidationError: Error, Sendable, Equatable, CustomStrin
     case invalidChannels(Int)
     case invalidSource(String)
     case invalidFormat(String)
+    case invalidPid(String)
     case missingFlagValue(String)
     case unknownArgument(String)
 
@@ -56,6 +57,8 @@ public enum AudioCaptureValidationError: Error, Sendable, Equatable, CustomStrin
             return "Invalid audio capture source \"\(src)\": expected \"mic\" or \"system\"."
         case .invalidFormat(let fmt):
             return "Invalid PCM format \"\(fmt)\": expected \"s16le\" or \"f32le\"."
+        case .invalidPid(let raw):
+            return "Invalid PID \"\(raw)\": expected a positive integer process ID."
         case .missingFlagValue(let flag):
             return "Missing value for argument \"\(flag)\"."
         case .unknownArgument(let arg):
@@ -77,13 +80,15 @@ public struct AudioCaptureConfig: Codable, Sendable, Equatable {
     public let source: AudioCaptureSource
     public let format: AudioCaptureFormat
     public let excludeSelfPid: Bool
+    public let excludePids: [Int]
 
     public init(
         sampleRateHz: Int = AudioCaptureConfig.defaultSampleRateHz,
         channels: Int = AudioCaptureConfig.defaultChannels,
         source: AudioCaptureSource = .mic,
         format: AudioCaptureFormat = .s16le,
-        excludeSelfPid: Bool = true
+        excludeSelfPid: Bool = true,
+        excludePids: [Int] = []
     ) throws {
         guard sampleRateHz >= Self.minSampleRateHz && sampleRateHz <= Self.maxSampleRateHz else {
             throw AudioCaptureValidationError.invalidSampleRate(sampleRateHz)
@@ -91,11 +96,46 @@ public struct AudioCaptureConfig: Codable, Sendable, Equatable {
         guard channels >= Self.minChannels && channels <= Self.maxChannels else {
             throw AudioCaptureValidationError.invalidChannels(channels)
         }
+        let normalizedPids = try Self.normalizeExcludePids(excludePids)
         self.sampleRateHz = sampleRateHz
         self.channels = channels
         self.source = source
         self.format = format
         self.excludeSelfPid = excludeSelfPid
+        self.excludePids = normalizedPids
+    }
+
+    /// Validates and deduplicates excluded PIDs while preserving first-seen order.
+    public static func normalizeExcludePids(_ pids: [Int]) throws -> [Int] {
+        var seen = Set<Int>()
+        var normalized: [Int] = []
+        normalized.reserveCapacity(pids.count)
+        for pid in pids {
+            guard pid > 0 && pid <= Int(Int32.max) else {
+                throw AudioCaptureValidationError.invalidPid("\(pid)")
+            }
+            if seen.insert(pid).inserted {
+                normalized.append(pid)
+            }
+        }
+        return normalized
+    }
+
+    /// Returns the deduplicated list of process IDs to exclude from the CoreAudio Process Tap,
+    /// combining `selfPid` (when `excludeSelfPid` is true) with any explicit `--exclude-pid` values.
+    public func effectiveExcludedPids(selfPid: Int) -> [Int] {
+        var seen = Set<Int>()
+        var combined: [Int] = []
+        if excludeSelfPid && selfPid > 0 && selfPid <= Int(Int32.max) {
+            seen.insert(selfPid)
+            combined.append(selfPid)
+        }
+        for pid in excludePids where pid > 0 && pid <= Int(Int32.max) {
+            if seen.insert(pid).inserted {
+                combined.append(pid)
+            }
+        }
+        return combined
     }
 
     public var bytesPerSample: Int {
@@ -110,12 +150,14 @@ public struct AudioCaptureConfig: Codable, Sendable, Equatable {
     }
 
     /// Parses and strictly validates CLI arguments for `darwin-hands capture-audio`.
-    /// Accepted flags: `--rate <8000..48000>`, `--channels <1..2>`, `--source <mic|system>`, `--format <s16le|f32le>`.
+    /// Accepted flags: `--rate <8000..48000>`, `--channels <1..2>`, `--source <mic|system>`,
+    /// `--format <s16le|f32le>`, repeatable `--exclude-pid <pid>`.
     public static func parseCLIArgs(_ args: [String]) throws -> AudioCaptureConfig {
         var sampleRateHz = defaultSampleRateHz
         var channels = defaultChannels
         var source: AudioCaptureSource = .mic
         var format: AudioCaptureFormat = .s16le
+        var excludePids: [Int] = []
 
         var idx = 0
         while idx < args.count {
@@ -177,6 +219,12 @@ public struct AudioCaptureConfig: Codable, Sendable, Equatable {
                     throw AudioCaptureValidationError.invalidFormat(val)
                 }
                 format = parsed
+            case "--exclude-pid":
+                let val = try nextValue().trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let parsed = Int(val), parsed > 0, parsed <= Int(Int32.max) else {
+                    throw AudioCaptureValidationError.invalidPid(val)
+                }
+                excludePids.append(parsed)
             default:
                 throw AudioCaptureValidationError.unknownArgument(raw)
             }
@@ -187,7 +235,89 @@ public struct AudioCaptureConfig: Codable, Sendable, Equatable {
             channels: channels,
             source: source,
             format: format,
-            excludeSelfPid: source == .system
+            excludeSelfPid: source == .system,
+            excludePids: excludePids
+        )
+    }
+}
+
+// MARK: - Sequoia CoreAudio Tap Format Publication Race Retry/Backoff (Pure Swift, Cross-Platform Testable)
+
+public struct TapFormatRetryResult<T: Sendable>: Sendable {
+    public let value: T?
+    public let attempts: Int
+    public let lastStatus: Int32
+    public let sleptMs: [UInt32]
+
+    public init(value: T?, attempts: Int, lastStatus: Int32, sleptMs: [UInt32]) {
+        self.value = value
+        self.attempts = attempts
+        self.lastStatus = lastStatus
+        self.sleptMs = sleptMs
+    }
+}
+
+public enum TapFormatRetryHelper {
+    public static let defaultMaxAttempts: Int = 5
+    public static let minBackoffMs: UInt32 = 20
+    public static let maxBackoffMs: UInt32 = 200
+    /// FourCharCode `'!obj'` (`kAudioHardwareBadObjectError` = 560947818).
+    public static let badObjectErrorStatus: Int32 = 0x216F_626A
+
+    /// Exponential backoff schedule clamped into `[20..200]` ms:
+    /// retry 0 -> 20 ms, retry 1 -> 40 ms, retry 2 -> 80 ms, retry 3 -> 160 ms, retry 4+ -> 200 ms.
+    public static func backoffDelayMs(forRetryIndex retryIndex: Int) -> UInt32 {
+        guard retryIndex >= 0 else { return minBackoffMs }
+        let shift = min(retryIndex, 4)
+        let raw = minBackoffMs << shift
+        return min(maxBackoffMs, max(minBackoffMs, raw))
+    }
+
+    /// Executes `operation` with up to `maxAttempts` (default 5) exponential-backoff retries
+    /// (`20..200 ms`) when it fails with a retryable status such as macOS Sequoia's transient
+    /// `kAudioHardwareBadObjectError` during `coreaudiod` tap publication.
+    public static func retryWithBackoff<T: Sendable>(
+        maxAttempts: Int = defaultMaxAttempts,
+        retryableStatuses: Set<Int32> = [badObjectErrorStatus],
+        sleepMs: (UInt32) -> Void = { ms in
+            Thread.sleep(forTimeInterval: Double(ms) / 1000.0)
+        },
+        operation: () -> (value: T?, status: Int32)
+    ) -> TapFormatRetryResult<T> {
+        let boundedAttempts = max(1, maxAttempts)
+        var slept: [UInt32] = []
+        var lastStatus: Int32 = 0
+
+        for attempt in 0..<boundedAttempts {
+            let outcome = operation()
+            lastStatus = outcome.status
+            if outcome.status == 0, let val = outcome.value {
+                return TapFormatRetryResult(
+                    value: val,
+                    attempts: attempt + 1,
+                    lastStatus: 0,
+                    sleptMs: slept
+                )
+            }
+            let isLast = (attempt + 1) >= boundedAttempts
+            if isLast || !retryableStatuses.contains(outcome.status) {
+                return TapFormatRetryResult(
+                    value: nil,
+                    attempts: attempt + 1,
+                    lastStatus: outcome.status,
+                    sleptMs: slept
+                )
+            }
+            let delay = backoffDelayMs(forRetryIndex: attempt)
+            slept.append(delay)
+            sleepMs(delay)
+        }
+
+        return TapFormatRetryResult(
+            value: nil,
+            attempts: boundedAttempts,
+            lastStatus: lastStatus,
+            sleptMs: slept
         )
     }
 }
@@ -797,8 +927,9 @@ private final class ProcessTapSystemCaptureSession: @unchecked Sendable {
         stop()
     }
 
-    private static func translateSelfPidToProcessObject() -> AudioObjectID? {
-        var pid = pid_t(ProcessInfo.processInfo.processIdentifier)
+    private static func translatePidToProcessObject(_ targetPid: pid_t) -> AudioObjectID? {
+        guard targetPid > 0 else { return nil }
+        var pid = targetPid
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyTranslatePIDToProcessObject,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -824,25 +955,36 @@ private final class ProcessTapSystemCaptureSession: @unchecked Sendable {
     }
 
     private static func queryTapInputFormat(_ tapID: AudioObjectID, fallbackConfig: AudioCaptureConfig) -> TapInputFormat {
-        var asbd = AudioStreamBasicDescription()
-        var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioTapPropertyFormat,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        let status = AudioObjectGetPropertyData(tapID, &addr, 0, nil, &size, &asbd)
-        if status == noErr, asbd.mSampleRate > 0, asbd.mChannelsPerFrame > 0 {
-            let isFloat = (asbd.mFormatFlags & kLinearPCMFormatFlagIsFloat) != 0
-            let isSignedInt16 = ((asbd.mFormatFlags & kLinearPCMFormatFlagIsSignedInteger) != 0) && asbd.mBitsPerChannel == 16
-            let isNonInterleaved = (asbd.mFormatFlags & kLinearPCMFormatFlagIsNonInterleaved) != 0
-            return TapInputFormat(
-                sampleRate: asbd.mSampleRate,
-                channels: Int(asbd.mChannelsPerFrame),
-                isFloat: isFloat,
-                isSignedInt16: isSignedInt16,
-                isNonInterleaved: isNonInterleaved
+        let badObjectStatus = OSStatus(truncatingIfNeeded: kAudioHardwareBadObjectError)
+        let retryResult: TapFormatRetryResult<TapInputFormat> = TapFormatRetryHelper.retryWithBackoff(
+            maxAttempts: TapFormatRetryHelper.defaultMaxAttempts,
+            retryableStatuses: [badObjectStatus]
+        ) {
+            var asbd = AudioStreamBasicDescription()
+            var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioTapPropertyFormat,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
             )
+            let status = AudioObjectGetPropertyData(tapID, &addr, 0, nil, &size, &asbd)
+            if status == noErr, asbd.mSampleRate > 0, asbd.mChannelsPerFrame > 0 {
+                let isFloat = (asbd.mFormatFlags & kLinearPCMFormatFlagIsFloat) != 0
+                let isSignedInt16 = ((asbd.mFormatFlags & kLinearPCMFormatFlagIsSignedInteger) != 0) && asbd.mBitsPerChannel == 16
+                let isNonInterleaved = (asbd.mFormatFlags & kLinearPCMFormatFlagIsNonInterleaved) != 0
+                let fmt = TapInputFormat(
+                    sampleRate: asbd.mSampleRate,
+                    channels: Int(asbd.mChannelsPerFrame),
+                    isFloat: isFloat,
+                    isSignedInt16: isSignedInt16,
+                    isNonInterleaved: isNonInterleaved
+                )
+                return (value: fmt, status: noErr)
+            }
+            return (value: nil, status: status == noErr ? badObjectStatus : status)
+        }
+        if let resolved = retryResult.value {
+            return resolved
         }
         return TapInputFormat(
             sampleRate: Double(fallbackConfig.sampleRateHz),
@@ -854,9 +996,15 @@ private final class ProcessTapSystemCaptureSession: @unchecked Sendable {
     }
 
     func start() -> OSStatus {
+        let selfPid = Int(ProcessInfo.processInfo.processIdentifier)
+        let pidsToExclude = config.effectiveExcludedPids(selfPid: selfPid)
         var excludedProcesses: [AudioObjectID] = []
-        if config.excludeSelfPid, let selfObj = Self.translateSelfPidToProcessObject() {
-            excludedProcesses.append(selfObj)
+        var seenObjects = Set<AudioObjectID>()
+        for pid in pidsToExclude {
+            if let procObj = Self.translatePidToProcessObject(pid_t(pid)),
+               seenObjects.insert(procObj).inserted {
+                excludedProcesses.append(procObj)
+            }
         }
 
         let tapUUID = UUID()

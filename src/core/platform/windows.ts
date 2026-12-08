@@ -516,10 +516,153 @@ export function resolveNativeWinHandsBinary(
   return candidates.find((candidate) => checkExists(candidate)) ?? null;
 }
 
+export const WINDOWS_CAPTURE_MIN_RATE = 8_000;
+export const WINDOWS_CAPTURE_MAX_RATE = 48_000;
+export const WINDOWS_CAPTURE_DEFAULT_RATE = 16_000;
+export const WINDOWS_CAPTURE_MIN_CHANNELS = 1;
+export const WINDOWS_CAPTURE_MAX_CHANNELS = 2;
+export const WINDOWS_CAPTURE_DEFAULT_CHANNELS = 1;
+
+export type WindowsAudioCaptureFormat = "f32le" | "s16le";
+
+export interface WindowsAudioCaptureOptions {
+  rate?: number;
+  channels?: number;
+  format?: WindowsAudioCaptureFormat;
+  /** Process tree PID to exclude via `PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE` (defaults to `process.pid`). */
+  excludePid?: number;
+  /** Specific process tree PID to capture via `PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE`. */
+  targetPid?: number;
+}
+
+export interface WindowsAudioCapturePlan {
+  backend: "win-hands-native" | "powershell";
+  command: string;
+  args: string[];
+  env?: NodeJS.ProcessEnv;
+  rate: number;
+  channels: number;
+  format: WindowsAudioCaptureFormat;
+  excludePid?: number;
+  targetPid?: number;
+}
+
+export function resolveWindowsAudioCapturePlan(
+  source = "default",
+  options: WindowsAudioCaptureOptions = {},
+  deps: {
+    scriptPath: string;
+    nativeBinaryPath?: string | null;
+    powershell: string | null;
+    powershellProblem?: string;
+    env?: NodeJS.ProcessEnv;
+    checkExists?: (path: string) => boolean;
+    selfPid?: number;
+  },
+): WindowsAudioCapturePlan {
+  const checkExists = deps.checkExists ?? existsSync;
+  const rate =
+    typeof options.rate === "number" && Number.isFinite(options.rate)
+      ? Math.max(WINDOWS_CAPTURE_MIN_RATE, Math.min(WINDOWS_CAPTURE_MAX_RATE, Math.round(options.rate)))
+      : WINDOWS_CAPTURE_DEFAULT_RATE;
+  const channels =
+    typeof options.channels === "number" && Number.isFinite(options.channels)
+      ? Math.max(
+          WINDOWS_CAPTURE_MIN_CHANNELS,
+          Math.min(WINDOWS_CAPTURE_MAX_CHANNELS, Math.round(options.channels)),
+        )
+      : WINDOWS_CAPTURE_DEFAULT_CHANNELS;
+  const format: WindowsAudioCaptureFormat = options.format === "s16le" ? "s16le" : "f32le";
+
+  const nativeBin =
+    deps.nativeBinaryPath !== undefined
+      ? deps.nativeBinaryPath
+      : resolveNativeWinHandsBinary(deps.scriptPath, undefined, checkExists);
+
+  if (nativeBin && checkExists(nativeBin)) {
+    let targetPid: number | undefined;
+    if (
+      typeof options.targetPid === "number" &&
+      Number.isInteger(options.targetPid) &&
+      options.targetPid > 0
+    ) {
+      targetPid = options.targetPid;
+    } else {
+      const pidMatch = /^(?:pid:)?(\d+)$/i.exec(source.trim());
+      if (pidMatch?.[1]) {
+        const parsed = Number(pidMatch[1]);
+        if (Number.isInteger(parsed) && parsed > 0) {
+          targetPid = parsed;
+        }
+      }
+    }
+
+    const args = ["wasapi-capture"];
+    let excludePid: number | undefined;
+    if (targetPid !== undefined) {
+      args.push("--target-pid", String(targetPid));
+    } else {
+      excludePid =
+        typeof options.excludePid === "number" &&
+        Number.isInteger(options.excludePid) &&
+        options.excludePid > 0
+          ? options.excludePid
+          : (deps.selfPid ?? process.pid);
+      args.push("--exclude-pid", String(excludePid));
+    }
+    args.push("--rate", String(rate), "--channels", String(channels), "--format", format);
+
+    return {
+      backend: "win-hands-native",
+      command: nativeBin,
+      args,
+      rate,
+      channels,
+      format,
+      ...(targetPid !== undefined ? { targetPid } : { excludePid }),
+    };
+  }
+
+  if (!checkExists(deps.scriptPath)) {
+    throw new Error(
+      "Remembering what the PC played is not yet available in packaged Windows builds without win-hands.exe.",
+    );
+  }
+  if (deps.powershell === null) {
+    throw new Error(
+      `Remembering what the PC played is unavailable. ${deps.powershellProblem ?? ""}`.trim(),
+    );
+  }
+  return {
+    backend: "powershell",
+    command: deps.powershell,
+    args: [
+      "-NoProfile",
+      "-NonInteractive",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-File",
+      deps.scriptPath,
+      "wasapi-capture",
+    ],
+    env: { ...(deps.env ?? process.env), AI_CHAN_WASAPI_SOURCE: source },
+    rate,
+    channels,
+    format,
+  };
+}
+
 export class WindowsPlatformAdapter implements PlatformAdapter {
   readonly platform = "win32" as const;
   private readonly scriptPath: string;
+  private readonly nativeBinaryPath: string | null;
+  private readonly env: NodeJS.ProcessEnv;
   private readonly runScript: (verb: string, payload: unknown) => Promise<string>;
+  private readonly spawnCaptureProcess?: (
+    command: string,
+    args: readonly string[],
+    options: { stdio: ["ignore", "pipe", "ignore"]; windowsHide: true; env?: NodeJS.ProcessEnv },
+  ) => ChildProcess;
   private readonly primaryWorker: PersistentWinWorker | null;
   private readonly fallbackWorker: PersistentWinWorker | null;
   private readonly workerKind: "native" | "powershell" | "custom";
@@ -541,6 +684,11 @@ export class WindowsPlatformAdapter implements PlatformAdapter {
     nativeBinaryPath?: string;
     requestTimeoutMs?: number;
     spawnProcess?: PersistentWinWorkerOptions["spawnProcess"];
+    spawnCaptureProcess?: (
+      command: string,
+      args: readonly string[],
+      options: { stdio: ["ignore", "pipe", "ignore"]; windowsHide: true; env?: NodeJS.ProcessEnv },
+    ) => ChildProcess;
     runScript?: (verb: string, payload: unknown) => Promise<string>;
     antiCheatGuard?: AntiCheatBoundaryGuard;
     /** Where `SystemRoot` is read from, for Windows' own PowerShell; by default this process's. */
@@ -548,8 +696,12 @@ export class WindowsPlatformAdapter implements PlatformAdapter {
     nativeSubstrate?: NativeSubstrateSupervisor | NativeSubstrateAdapterConfig;
   }) {
     this.scriptPath = options.scriptPath;
+    this.env = options.env ?? process.env;
+    this.spawnCaptureProcess = options.spawnCaptureProcess;
     this.antiCheatGuard = options.antiCheatGuard ?? null;
     this.hasFallbackScript = Boolean(options.spawnProcess) || existsSync(this.scriptPath);
+    const nativeBin = resolveNativeWinHandsBinary(options.scriptPath, options.nativeBinaryPath);
+    this.nativeBinaryPath = nativeBin;
     let powershell: string | null = null;
     let powershellProblem = "";
     try {
@@ -588,7 +740,7 @@ export class WindowsPlatformAdapter implements PlatformAdapter {
         diagnostics: () => sup.diagnostics(),
         queryMediaState: async () => {
           const res = await sup.withFallback<NativeMediaStateResult>(
-            (s) => s.queryMediaState(),
+            (s) => s.queryMediaState({ excludePids: [process.pid] }),
             async () => {
               const streams = await this.audioLoopback.listStreams().catch(() => []);
               return {
@@ -632,7 +784,6 @@ export class WindowsPlatformAdapter implements PlatformAdapter {
       return;
     }
 
-    const nativeBin = resolveNativeWinHandsBinary(options.scriptPath, options.nativeBinaryPath);
     const hasFallbackScript = this.hasFallbackScript;
     if (nativeBin) {
       this.workerKind = "native";
@@ -867,24 +1018,21 @@ export class WindowsPlatformAdapter implements PlatformAdapter {
           mediaName: String(item["mediaName"] ?? ""),
         }));
     },
-    spawnCapture: (source = "default") => {
-      if (!existsSync(this.scriptPath)) {
-        throw new Error(
-          "Remembering what the PC played is not yet available in packaged Windows builds.",
-        );
-      }
-      if (this.powershell === null) {
-        throw new Error(`Remembering what the PC played is unavailable. ${this.powershellProblem}`);
-      }
-      return spawn(
-        this.powershell,
-        ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", this.scriptPath, "wasapi-capture"],
-        {
-          stdio: ["ignore", "pipe", "ignore"],
-          windowsHide: true,
-          env: { ...process.env, AI_CHAN_WASAPI_SOURCE: source },
-        },
-      );
+    spawnCapture: (source = "default", options?: WindowsAudioCaptureOptions) => {
+      const plan = resolveWindowsAudioCapturePlan(source, options, {
+        scriptPath: this.scriptPath,
+        nativeBinaryPath: this.nativeBinaryPath,
+        powershell: this.powershell,
+        powershellProblem: this.powershellProblem,
+        env: this.env,
+      });
+      const spawnFn =
+        this.spawnCaptureProcess ?? ((cmd, args, opts) => spawn(cmd, [...args], opts));
+      return spawnFn(plan.command, plan.args, {
+        stdio: ["ignore", "pipe", "ignore"],
+        windowsHide: true,
+        ...(plan.env ? { env: plan.env } : {}),
+      });
     },
   };
 
