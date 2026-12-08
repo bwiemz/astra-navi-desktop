@@ -23,6 +23,10 @@ const execFileAsync = promisify(execFile);
 const REPO_ROOT = resolve(import.meta.dirname, "..");
 const CLI_PATH = join(REPO_ROOT, "scripts", "create-wasm-plugin.mjs");
 
+const HOST_WASMTIME_PROBE = await locateWasmtime({ computeSha256: false });
+const HAS_HOST_WASMTIME =
+  HOST_WASMTIME_PROBE.ok && Boolean(HOST_WASMTIME_PROBE.binaryPath);
+
 function must<T>(value: T | null | undefined, label = "value"): T {
   if (value === null || value === undefined) {
     throw new Error(`Expected ${label} to be defined.`);
@@ -54,7 +58,7 @@ function flipFirstHexChar(hex: string): string {
 
 describe("T-3b WASI 0.2/0.3 Developer SDK & wasmtimeLocator", () => {
   describe("wasmtimeLocator — live host wasmtime verification", () => {
-    it("discovers real host wasmtime (51.0.1), classifies WASI 0.2+0.3, and verifies SHA-256 end-to-end", async () => {
+    it.skipIf(!HAS_HOST_WASMTIME)("discovers real host wasmtime (51.0.1), classifies WASI 0.2+0.3, and verifies SHA-256 end-to-end", async () => {
       const located = await locateWasmtime();
 
       expect(located.ok, located.reason ?? "expected host wasmtime").toBe(true);
@@ -410,57 +414,58 @@ describe("T-3b WASI 0.2/0.3 Developer SDK & wasmtimeLocator", () => {
         expect(existsSync(join(outDir, "wit", "astra-plugin.wit"))).toBe(true);
         expect(existsSync(join(outDir, "README.md"))).toBe(true);
 
-        // Execute BOTH plugin.wat AND plugin.wasm LIVE against host wasmtime 51.0.1!
+        // Execute BOTH plugin.wat AND plugin.wasm LIVE against host wasmtime when installed
+        // (GitHub ubuntu-latest runners do not preinstall wasmtime; scaffold & integrity checks above still run unconditionally).
         const hostLocator = await locateWasmtime({ computeSha256: false });
-        expect(hostLocator.ok, hostLocator.reason ?? "expected host wasmtime").toBe(true);
-        const hostWasmtimeBin = must(hostLocator.binaryPath, "hostLocator.binaryPath");
+        if (hostLocator.ok && hostLocator.binaryPath) {
+          const hostWasmtimeBin = hostLocator.binaryPath;
+          const sandboxArgs = [
+            "run",
+            "-C",
+            "cache=n",
+            "-S",
+            "cli=y",
+            "-S",
+            wasiVer === "0.3" ? "p3=y" : "p3=n",
+            "-S",
+            "inherit-env=n",
+            "-S",
+            "inherit-network=n",
+            "-S",
+            "allow-ip-name-lookup=n",
+            "-S",
+            "tcp=n",
+            "-S",
+            "udp=n",
+            "-W",
+            "component-model=y",
+            "-W",
+            wasiVer === "0.3" ? "component-model-async=y" : "component-model-async=n",
+          ];
 
-        const sandboxArgs = [
-          "run",
-          "-C",
-          "cache=n",
-          "-S",
-          "cli=y",
-          "-S",
-          wasiVer === "0.3" ? "p3=y" : "p3=n",
-          "-S",
-          "inherit-env=n",
-          "-S",
-          "inherit-network=n",
-          "-S",
-          "allow-ip-name-lookup=n",
-          "-S",
-          "tcp=n",
-          "-S",
-          "udp=n",
-          "-W",
-          "component-model=y",
-          "-W",
-          wasiVer === "0.3" ? "component-model-async=y" : "component-model-async=n",
-        ];
-
-        for (const entryFile of ["plugin.wat", "plugin.wasm"] as const) {
-          const runRes = await execFileAsync(hostWasmtimeBin, [
-            ...sandboxArgs,
-            "--",
-            join(outDir, entryFile),
-          ]);
-          const parsed = JSON.parse(runRes.stdout.trim()) as {
-            protocol: string;
-            kind: string;
-            ok: boolean;
-            result: { plugin: string; wasiTarget: string; message: string };
-          };
-          expect(parsed).toEqual({
-            protocol: "astra-wasm-v1",
-            kind: "result",
-            ok: true,
-            result: {
-              plugin: slug,
-              wasiTarget: expectedTarget,
-              message: `hello from ${slug}`,
-            },
-          });
+          for (const entryFile of ["plugin.wat", "plugin.wasm"] as const) {
+            const runRes = await execFileAsync(hostWasmtimeBin, [
+              ...sandboxArgs,
+              "--",
+              join(outDir, entryFile),
+            ]);
+            const parsed = JSON.parse(runRes.stdout.trim()) as {
+              protocol: string;
+              kind: string;
+              ok: boolean;
+              result: { plugin: string; wasiTarget: string; message: string };
+            };
+            expect(parsed).toEqual({
+              protocol: "astra-wasm-v1",
+              kind: "result",
+              ok: true,
+              result: {
+                plugin: slug,
+                wasiTarget: expectedTarget,
+                message: `hello from ${slug}`,
+              },
+            });
+          }
         }
       }
     });
