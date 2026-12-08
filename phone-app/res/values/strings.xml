@@ -95,4 +95,26 @@
     <string name="mesh_rejected_title">Private Mesh link rejected</string>
     <string name="mesh_pin_required_setup">Tailscale endpoints require an explicit 64-hex certificate fingerprint. Use Private Mesh settings or a pinned pairing link.</string>
     <string name="setup_open_mesh">Configure Private Mesh (Tailscale / WireGuard)</string>
+    <string name="ptt_section_title">Push-to-Talk &amp; Spoken Replies</string>
+    <string name="ptt_spoken_toggle_label">Speak Astra PTT replies aloud (off during DND/mute)</string>
+    <string name="ptt_spoken_chip_on">Voice: ON</string>
+    <string name="ptt_spoken_chip_off">Voice: OFF</string>
+    <string name="ptt_title">Pocket Astra · Push to Talk</string>
+    <string name="ptt_open_button">Push to Talk</string>
+    <string name="ptt_hold_voice_button">Start Voice PTT</string>
+    <string name="ptt_stop_voice_button">Stop &amp; Send Voice</string>
+    <string name="ptt_input_hint">Or type a quick PTT message…</string>
+    <string name="ptt_send_button">Send PTT</string>
+    <string name="ptt_state_ready">Ready</string>
+    <string name="ptt_state_listening">Listening…</string>
+    <string name="ptt_state_sending">Sending…</string>
+    <string name="ptt_state_replied">Replied</string>
+    <string name="ptt_state_offline_fallback">Station unreachable — switched to Offline Astra</string>
+    <string name="ptt_dismiss_button">Dismiss</string>
+    <string name="offline_mode_ready_banner">Offline Mode Ready (%1$s) — %2$d turns queued for sync</string>
+    <string name="offline_mode_ready_banner_one">Offline Mode Ready (%1$s) — 1 turn queued for sync</string>
+    <string name="offline_mode_no_model_banner">Offline Mode (model missing) — %1$d turns queued for sync</string>
+    <string name="offline_mission_context_title">Last known mission context</string>
+    <string name="offline_mission_context_empty">No active mission cached from PC yet.</string>
+    <string name="offline_where_were_we_button">Where were we?</string>
 </resources>

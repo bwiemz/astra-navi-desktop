@@ -14,8 +14,19 @@ public final class PushToTalkTileService extends TileService {
     public void onStartListening() {
         Tile tile = getQsTile();
         if (tile != null) {
+            CompanionStateStore.Snapshot snap = CompanionStateStore.read(this);
+            CompanionStateStore.OfflineContextSummary offline =
+                    CompanionStateStore.readOfflineContextSummary(this);
             tile.setLabel(getString(R.string.tile_ptt_label));
-            tile.setState(Tile.STATE_INACTIVE);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                if (!snap.online) {
+                    tile.setSubtitle(
+                            offline.modelReady ? "Offline Astra Ready" : "Offline");
+                } else {
+                    tile.setSubtitle(getString(R.string.ptt_state_ready));
+                }
+            }
+            tile.setState(snap.online ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
             tile.updateTile();
         }
     }

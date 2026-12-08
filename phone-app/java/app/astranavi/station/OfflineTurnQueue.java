@@ -106,6 +106,7 @@ final class OfflineTurnQueue {
                         mood == null || mood.trim().isEmpty() ? "neutral" : mood.trim(),
                         model == null || model.trim().isEmpty() ? "on-device-gguf" : model.trim(),
                         false);
+        int pendingAfter;
         synchronized (LOCK) {
             List<Turn> all = readLocked(context);
             all.add(turn);
@@ -113,7 +114,9 @@ final class OfflineTurnQueue {
                 all.remove(0);
             }
             writeLocked(context, all);
+            pendingAfter = countUnsynced(all);
         }
+        CompanionStateStore.updateQueuedTurnCount(context, pendingAfter);
         return turn;
     }
 
@@ -142,9 +145,10 @@ final class OfflineTurnQueue {
 
     static int markSynced(Context context, Set<String> syncedIds) {
         if (syncedIds == null || syncedIds.isEmpty()) return 0;
+        int updated = 0;
+        int pendingAfter;
         synchronized (LOCK) {
             List<Turn> all = readLocked(context);
-            int updated = 0;
             List<Turn> next = new ArrayList<>(all.size());
             for (Turn t : all) {
                 if (!t.synced && syncedIds.contains(t.id)) {
@@ -155,8 +159,12 @@ final class OfflineTurnQueue {
                 }
             }
             if (updated > 0) writeLocked(context, next);
-            return updated;
+            pendingAfter = countUnsynced(next);
         }
+        if (updated > 0) {
+            CompanionStateStore.updateQueuedTurnCount(context, pendingAfter);
+        }
+        return updated;
     }
 
     static void clearAll(Context context) {
@@ -167,6 +175,15 @@ final class OfflineTurnQueue {
                 file.delete();
             }
         }
+        CompanionStateStore.updateQueuedTurnCount(context, 0);
+    }
+
+    private static int countUnsynced(List<Turn> turns) {
+        int count = 0;
+        for (Turn t : turns) {
+            if (!t.synced) count++;
+        }
+        return count;
     }
 
     private static File storeFile(Context context) {
