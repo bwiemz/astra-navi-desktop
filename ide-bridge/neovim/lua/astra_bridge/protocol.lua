@@ -26,7 +26,9 @@ end
 local function is_macos()
   local ok, ffi = pcall(require, "ffi")
   if ok and ffi.os == "OSX" then return true end
-  if vim and vim.fn and vim.fn.has("mac") == 1 then return true end
+  if vim and vim.fn and type(vim.fn.has) == "function" and vim.fn.has("mac") == 1 then
+    return true
+  end
   return false
 end
 
@@ -527,8 +529,16 @@ function M.new(opts)
     end
   end
 
+  local function close_conn_quietly()
+    if conn then
+      local prev = conn
+      conn = nil
+      pcall(function() prev:close() end)
+    end
+  end
+
   function self:connect()
-    self:disconnect()
+    close_conn_quietly()
     last_error = nil
 
     local discovered = M.read_discovery_state(opts.state_file)

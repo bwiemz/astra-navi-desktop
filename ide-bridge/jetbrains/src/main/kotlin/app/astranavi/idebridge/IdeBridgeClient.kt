@@ -61,6 +61,7 @@ class IdeBridgeClient(
     private val currentDiscoveryRef = AtomicReference<BridgeDiscoveryState?>(null)
     private val backoffMs = AtomicLong(INITIAL_BACKOFF_MS)
     private val sendLock = Any()
+    private var sendChain: CompletableFuture<Unit> = CompletableFuture.completedFuture(Unit)
 
     @Volatile
     private var reconnectTask: ScheduledFuture<*>? = null
@@ -123,17 +124,29 @@ class IdeBridgeClient(
         return sendRawJson(payload)
     }
 
+    private fun enqueueSend(
+        targetWs: WebSocket? = activeSocketRef.get(),
+        action: (WebSocket) -> CompletableFuture<WebSocket>
+    ): Boolean {
+        val ws = targetWs ?: return false
+        synchronized(sendLock) {
+            sendChain = sendChain
+                .handle { _, _ -> Unit }
+                .thenCompose {
+                    try {
+                        action(ws).handle { _, _ -> Unit }
+                    } catch (_: Exception) {
+                        CompletableFuture.completedFuture(Unit)
+                    }
+                }
+        }
+        return true
+    }
+
     private fun sendRawJson(payload: JsonObject): Boolean {
         val ws = activeSocketRef.get() ?: return false
         val serialized = payload.toString()
-        return synchronized(sendLock) {
-            try {
-                ws.sendText(serialized, true)
-                true
-            } catch (_: Exception) {
-                false
-            }
-        }
+        return enqueueSend(ws) { socket -> socket.sendText(serialized, true) }
     }
 
     private fun connectNow() {
@@ -186,12 +199,13 @@ class IdeBridgeClient(
                     return@whenComplete
                 }
                 if (disposed.get() || manualDisconnect.get()) {
-                    try {
-                        ws.sendClose(WebSocket.NORMAL_CLOSURE, "closing")
-                    } catch (_: Exception) {
-                        // ignore
+                    enqueueSend(ws) { socket ->
+                        socket.sendClose(WebSocket.NORMAL_CLOSURE, "closing")
                     }
                     return@whenComplete
+                }
+                synchronized(sendLock) {
+                    sendChain = CompletableFuture.completedFuture(Unit)
                 }
                 activeSocketRef.set(ws)
                 backoffMs.set(INITIAL_BACKOFF_MS)
@@ -264,7 +278,7 @@ class IdeBridgeClient(
         ): CompletionStage<*>? {
             if (buffer.length + data.length > MAX_MESSAGE_CHARS) {
                 buffer.setLength(0)
-                webSocket.sendClose(1009, "Message too big")
+                enqueueSend(webSocket) { socket -> socket.sendClose(1009, "Message too big") }
                 return null
             }
             buffer.append(data)
@@ -278,13 +292,7 @@ class IdeBridgeClient(
         }
 
         override fun onPing(webSocket: WebSocket, message: ByteBuffer): CompletionStage<*>? {
-            synchronized(sendLock) {
-                try {
-                    webSocket.sendPong(message)
-                } catch (_: Exception) {
-                    // ignore
-                }
-            }
+            enqueueSend(webSocket) { socket -> socket.sendPong(message) }
             webSocket.request(1)
             return null
         }
@@ -306,7 +314,7 @@ class IdeBridgeClient(
                     if (!manualDisconnect.get()) scheduleReconnect()
                 }
             }
-            return CompletableFuture.completedFuture(null)
+            return null
         }
 
         override fun onError(webSocket: WebSocket, error: Throwable) {
@@ -361,14 +369,32 @@ class IdeBridgeClient(
     private fun closeSocketOnly() {
         stopPingLoop()
         val ws = activeSocketRef.getAndSet(null) ?: return
-        try {
-            ws.sendClose(WebSocket.NORMAL_CLOSURE, "disconnect")
-        } catch (_: Exception) {
-            try {
-                ws.abort()
-            } catch (_: Exception) {
-                // ignore
-            }
+        synchronized(sendLock) {
+            sendChain = sendChain
+                .handle { _, _ -> Unit }
+                .thenCompose {
+                    try {
+                        ws.sendClose(WebSocket.NORMAL_CLOSURE, "disconnect")
+                            .orTimeout(500L, TimeUnit.MILLISECONDS)
+                            .handle { _, err ->
+                                if (err != null) {
+                                    try {
+                                        ws.abort()
+                                    } catch (_: Exception) {
+                                        // ignore
+                                    }
+                                }
+                                Unit
+                            }
+                    } catch (_: Exception) {
+                        try {
+                            ws.abort()
+                        } catch (_: Exception) {
+                            // ignore
+                        }
+                        CompletableFuture.completedFuture(Unit)
+                    }
+                }
         }
     }
 

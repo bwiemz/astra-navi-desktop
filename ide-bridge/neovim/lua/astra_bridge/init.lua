@@ -36,6 +36,7 @@ local LSP_SYMBOL_KINDS = {
 
 local state = {
   configured = false,
+  manual_disconnect = false,
   opts = {
     auto_connect = true,
     state_file = nil,
@@ -252,6 +253,7 @@ local function build_neovim_adapter()
 end
 
 local function schedule_reconnect()
+  if state.manual_disconnect then return end
   local uv = get_uv()
   if not uv or not state.client then return end
   close_timer(state.reconnect_timer)
@@ -261,7 +263,7 @@ local function schedule_reconnect()
   timer:start(delay, 0, vim.schedule_wrap(function()
     close_timer(timer)
     if state.reconnect_timer == timer then state.reconnect_timer = nil end
-    if state.client and not state.client:is_connected() then
+    if not state.manual_disconnect and state.client and not state.client:is_connected() then
       state.client:connect()
     end
   end))
@@ -302,15 +304,17 @@ function M.setup(opts)
   end
 
   if state.client then
+    state.manual_disconnect = true
     state.client:disconnect()
   end
+  state.manual_disconnect = false
 
   state.client = protocol.new({
     state_file = state.opts.state_file,
     ide_version = neovim_version_string(),
     adapter = build_neovim_adapter(),
     on_state_change = function(conn_state)
-      if conn_state == "disconnected" and state.opts.auto_connect then
+      if conn_state == "disconnected" and state.opts.auto_connect and not state.manual_disconnect then
         schedule_reconnect()
       end
     end,
@@ -401,6 +405,7 @@ function M.status()
 end
 
 function M.connect()
+  state.manual_disconnect = false
   if not state.configured then
     M.setup({ auto_connect = false })
   end
@@ -411,6 +416,7 @@ function M.connect()
 end
 
 function M.reconnect()
+  state.manual_disconnect = false
   close_timer(state.reconnect_timer)
   state.reconnect_timer = nil
   if not state.configured then
@@ -424,6 +430,7 @@ function M.reconnect()
 end
 
 function M.disconnect()
+  state.manual_disconnect = true
   close_timer(state.reconnect_timer)
   close_timer(state.cursor_timer)
   close_timer(state.diag_timer)

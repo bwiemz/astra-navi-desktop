@@ -3,6 +3,7 @@ package app.astranavi.idebridge
 import com.google.gson.JsonNull
 import com.google.gson.JsonObject
 import com.intellij.ide.structureView.StructureViewTreeElement
+import com.intellij.ide.structureView.TreeBasedStructureViewBuilder
 import com.intellij.lang.LanguageStructureViewBuilder
 import com.intellij.navigation.NavigationItem
 import com.intellij.openapi.application.ApplicationManager
@@ -14,6 +15,7 @@ import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.fileEditor.TextEditor
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.psi.PsiDocumentManager
@@ -307,6 +309,7 @@ object CursorAndNavigation {
     ): JsonObject? {
         return try {
             val builder = LanguageStructureViewBuilder.INSTANCE.getStructureViewBuilder(psiFile)
+                as? TreeBasedStructureViewBuilder
                 ?: return null
             val model = builder.createStructureViewModel(null)
             try {
@@ -342,7 +345,7 @@ object CursorAndNavigation {
                 visit(model.root)
                 best
             } finally {
-                model.dispose()
+                Disposer.dispose(model)
             }
         } catch (_: Exception) {
             null

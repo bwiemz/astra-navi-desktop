@@ -24,6 +24,7 @@ import { MissionInboxStore } from "../src/core/missionInbox.ts";
 import {
   AsyncLongBuildTracker,
   MAX_DIAGNOSTICS_PER_LONG_BUILD,
+  MAX_LONG_BUILD_RAW_LINE_CHARS,
   MAX_TRACKED_LONG_BUILDS,
   type LongBuildCompanionUpdate,
 } from "../src/core/unrealBuildWatch.ts";
@@ -441,6 +442,51 @@ describe("Phase 6 C-8: Multi-IDE Continuity (Neovim LuaJIT, JetBrains, Remote-SS
       { encoding: "utf8" },
     );
     expect(defenseCheck).toContain("LUAJIT_DEFENSE_IN_DEPTH_OK");
+
+    // 7. Regression: Neovim init.lua M.disconnect() MUST NOT re-arm auto-reconnect timer
+    const disconnectCheck = execFileSync(
+      "/usr/bin/luajit",
+      [
+        "-e",
+        [
+          `package.path = ${JSON.stringify(`${nvimLuaDir}/?.lua;${nvimLuaDir}/?/init.lua;`)} .. package.path`,
+          `local timers_started = 0`,
+          `local scheduled = {}`,
+          `_G.vim = {`,
+          `  uv = {`,
+          `    new_timer = function()`,
+          `      return {`,
+          `        start = function() timers_started = timers_started + 1 end,`,
+          `        stop = function() end,`,
+          `        is_closing = function() return false end,`,
+          `        close = function() end,`,
+          `      }`,
+          `    end,`,
+          `  },`,
+          `  schedule = function(fn) scheduled[#scheduled + 1] = fn end,`,
+          `  schedule_wrap = function(fn) return fn end,`,
+          `  version = function() return { major = 0, minor = 10, patch = 4 } end,`,
+          `  fn = { getcwd = function() return ${JSON.stringify(wsDir)} end, has = function() return 0 end },`,
+          `  api = {`,
+          `    nvim_create_augroup = function() return 1 end,`,
+          `    nvim_del_augroup_by_id = function() end,`,
+          `    nvim_create_autocmd = function() return 1 end,`,
+          `  },`,
+          `}`,
+          `local init = require("astra_bridge.init")`,
+          `init.setup({ auto_connect = true, state_file = ${JSON.stringify(join(root, "nonexistent-bridge.json"))} })`,
+          `timers_started = 0`,
+          `init.disconnect()`,
+          `assert(timers_started == 0, "M.disconnect() MUST NOT arm reconnect timer, got " .. tostring(timers_started))`,
+          `-- Reconnect clears manual_disconnect and re-enables reconnect scheduling when bridge is absent`,
+          `init.reconnect()`,
+          `assert(timers_started == 1, "M.reconnect() should re-arm reconnect timer, got " .. tostring(timers_started))`,
+          `io.stdout:write("LUAJIT_DISCONNECT_NO_REARM_OK")`,
+        ].join("\n"),
+      ],
+      { encoding: "utf8" },
+    );
+    expect(disconnectCheck).toContain("LUAJIT_DISCONNECT_NO_REARM_OK");
   });
 
   it("validates JetBrains plugin.xml, audits Kotlin sources (0 ReSharper DLLs, DocumentMarkupModel, 127.0.0.1, toRealPath), and verifies live Rider protocol conformance", async () => {
@@ -512,12 +558,17 @@ describe("Phase 6 C-8: Multi-IDE Continuity (Neovim LuaJIT, JetBrains, Remote-SS
     expect(navKt).toContain("hasDotDotSegment");
     expect(navKt).toContain("FileEditorManager.getInstance(project)");
     expect(navKt).toContain("LanguageStructureViewBuilder");
+    expect(navKt).toContain("TreeBasedStructureViewBuilder");
+    expect(navKt).toContain("as? TreeBasedStructureViewBuilder");
+    expect(navKt).toContain("Disposer.dispose(model)");
 
     const clientKt = readFileSync(join(ktDir, "IdeBridgeClient.kt"), "utf8");
     expect(clientKt).toContain("java.net.http.HttpClient");
     expect(clientKt).toContain("java.net.http.WebSocket");
     expect(clientKt).toContain('"Authorization", "Bearer ${discovered.token}"');
     expect(clientKt).toContain("INITIAL_BACKOFF_MS");
+    expect(clientKt).toContain("sendChain");
+    expect(clientKt).toContain("enqueueSend");
 
     const serviceKt = readFileSync(join(ktDir, "AstraIdeBridgeService.kt"), "utf8");
     expect(serviceKt).toContain('"jetbrains-rider"');
@@ -1041,5 +1092,18 @@ describe("Phase 6 C-8: Multi-IDE Continuity (Neovim LuaJIT, JetBrains, Remote-SS
     expect(keptSnap?.errorCount).toBe(150);
     expect(keptSnap?.diagnostics.length).toBe(MAX_DIAGNOSTICS_PER_LONG_BUILD);
     expect(updates.length).toBeGreaterThan(5);
+
+    // 5. Regression: oversized single compiler/linker line (> 200 KB) is bounded <= 8192 chars before regexes
+    const hugeTracker = new AsyncLongBuildTracker();
+    hugeTracker.startBuild({ buildId: "huge-line", tool: "unreal", projectName: "HugeProj", workspace: wsDir });
+    const t0 = Date.now();
+    const hugeUpdate = hugeTracker.ingestOutputLine(
+      "huge-line",
+      `${playerCpp}:99:1: error: ` + "A".repeat(250_000),
+    );
+    expect(Date.now() - t0).toBeLessThan(250);
+    expect(hugeUpdate?.firstError?.line).toBe(99);
+    expect(hugeUpdate?.firstError?.message.length).toBeLessThanOrEqual(300);
+    expect(MAX_LONG_BUILD_RAW_LINE_CHARS).toBe(8_192);
   });
 });

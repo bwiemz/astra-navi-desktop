@@ -1027,6 +1027,7 @@ export async function diagnoseRedBuild(
 
 export const MAX_TRACKED_LONG_BUILDS = 8;
 export const MAX_DIAGNOSTICS_PER_LONG_BUILD = 100;
+export const MAX_LONG_BUILD_RAW_LINE_CHARS = 8_192;
 const MAX_LONG_BUILD_MESSAGE_CHARS = 300;
 const MAX_LONG_BUILD_FILE_CHARS = 512;
 const MAX_LONG_BUILD_CODE_CHARS = 64;
@@ -1599,7 +1600,11 @@ export class AsyncLongBuildTracker {
     if (!b) return null;
     if (b.status === "cancelled") return null;
 
-    const clean = stripUeLogPrefix(stripAnsi(rawLine));
+    const boundedRaw =
+      rawLine.length > MAX_LONG_BUILD_RAW_LINE_CHARS
+        ? rawLine.slice(0, MAX_LONG_BUILD_RAW_LINE_CHARS)
+        : rawLine;
+    const clean = stripUeLogPrefix(stripAnsi(boundedRaw));
     if (!clean) return null;
 
     const now = this.nowFn();
