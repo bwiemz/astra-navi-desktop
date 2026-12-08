@@ -7,6 +7,14 @@ import { homedir, hostname, totalmem } from "node:os";
 import { basename, join, resolve } from "node:path";
 import type { ChatHistoryItem } from "node-llama-cpp";
 import {
+  buildSafeLlamaRpcArgs,
+  parseStrictLoopbackRpcEndpoint,
+  probeLlamaServerBuildNumber,
+  type LlamaRpcPrivacyBoundary,
+  type LlamaRpcTunnelManager,
+  type LlamaRpcTunnelSpec,
+} from "./llamaRpcTunnel.ts";
+import {
   buildDynamicBackendEnv,
   verifyGpuPluginBeforeLoad,
 } from "./llamaRuntimeProvisioner.ts";
@@ -50,7 +58,13 @@ import {
   type ProviderCompletionRequest,
   type ProviderResponse,
 } from "./providers/types.ts";
-import { GIB, MIB, type ResourceGovernor } from "./resourceGovernor.ts";
+import {
+  evaluateQwen3OmniThinkerTierPolicy,
+  GIB,
+  MIB,
+  type Qwen3OmniThinkerTierPolicy,
+  type ResourceGovernor,
+} from "./resourceGovernor.ts";
 import { sameOriginRedirectsOnly } from "./sameOriginFetch.ts";
 import { isInsideDataDir, userCacheDir } from "./transientDirs.ts";
 import {
@@ -270,6 +284,318 @@ export function isOmniAudioCapableModel(
   return /\bgemma[-_.\s]?4[-_.\s]?e[24]b\b|\bqwen[23](?:\.\d+)?[-_.\s]?omni\b|\bminicpm[-_.\s]?o\b|\bultravox\b/i.test(
     haystack,
   );
+}
+
+// ---------- P6-1: Opt-In Qwen3-Omni-30B-A3B-Thinker Profile & License Guardrail ----------
+
+/** Default estimated VRAM/RAM constants for `Qwen3-Omni-30B-A3B-Thinker` (`VO-8b`). */
+export const QWEN3_OMNI_THINKER_DEFAULT_WEIGHTS_BYTES = Math.round(18.5 * GIB);
+/** Default estimated multimodal vision + 12.5 Hz AuT projector GGUF weights. */
+export const QWEN3_OMNI_THINKER_MMPROJ_BYTES = Math.round(1.8 * GIB);
+/** Working activation/feature buffer for the 12.5 Hz AuT audio encoder (`640 MiB`). */
+export const QWEN3_OMNI_AUT_ENCODER_SCRATCH_BYTES = 640 * MIB;
+/** Default GPU VRAM overhead when optional decoupled `Qwen3-TTS-0.6B` is enabled on 32 GB+ GPUs. */
+export const QWEN3_TTS_06B_GPU_VRAM_BYTES = 1024 * MIB;
+
+export interface OmniModelLicenseCheck {
+  allowed: boolean;
+  blockedModelId: string | null;
+  category: "approved" | "non-commercial" | "non-apache-2.0" | "pure-s2s-monolith";
+  reason: string;
+}
+
+const BLOCKED_OMNI_INFERENCE_MODELS: readonly {
+  readonly id: string;
+  readonly category: Exclude<OmniModelLicenseCheck["category"], "approved">;
+  readonly pattern: RegExp;
+  readonly reason: string;
+}[] = [
+  {
+    id: "qwen2.5-omni-3b",
+    category: "non-commercial",
+    pattern: /\bqwen\s*2\.?5[-_.\s]*omni\b/i,
+    reason:
+      "Hard-blocked Qwen2.5-Omni-3B (non-commercial research license). Use Apache-2.0 Gemma 4 E4B or Qwen3-Omni-30B-A3B-Thinker instead.",
+  },
+  {
+    id: "gemma-3n",
+    category: "non-apache-2.0",
+    pattern: /\bgemma[-_.\s]*3n\b/i,
+    reason:
+      "Hard-blocked Gemma 3n (non-Apache-2.0 Gemma Terms of Use). Use Apache-2.0 Gemma 4 E4B or Qwen3-Omni-30B-A3B-Thinker instead.",
+  },
+  {
+    id: "minicpm-o",
+    category: "non-commercial",
+    pattern: /\bminicpm[-_.\s]*o\b/i,
+    reason:
+      "Hard-blocked MiniCPM-o (restricted commercial license). Use Apache-2.0 Gemma 4 E4B or Qwen3-Omni-30B-A3B-Thinker instead.",
+  },
+  {
+    id: "moshi",
+    category: "pure-s2s-monolith",
+    pattern: /\bmoshi\b/i,
+    reason:
+      "Hard-blocked Moshi (pure speech-to-speech monolith without a text-verifiable WhisperInject/tool audit boundary).",
+  },
+  {
+    id: "personaplex",
+    category: "pure-s2s-monolith",
+    pattern: /\bpersona[-_.\s]*plex\b/i,
+    reason:
+      "Hard-blocked PersonaPlex (pure speech-to-speech monolith without a text-verifiable WhisperInject/tool audit boundary).",
+  },
+];
+
+/**
+ * License & architecture guardrail for local/LAN omni inference models (`VO-8b`).
+ * Hard-blocks `Qwen2.5-Omni-3B` (non-commercial), `Gemma 3n` (non-Apache-2.0), `MiniCPM-o`,
+ * `Moshi`, and `PersonaPlex`. Permits Apache-2.0 `Qwen3-Omni-30B-A3B-Thinker` & `Gemma 4 E4B`.
+ */
+export function checkOmniInferenceModelLicense(
+  modelIdOrPath: string,
+  modelMeta?: Partial<Pick<BrainModel, "fileName" | "label">> | null,
+): OmniModelLicenseCheck {
+  const haystack = `${modelIdOrPath} ${modelMeta?.fileName ?? ""} ${modelMeta?.label ?? ""}`.trim();
+  for (const blocked of BLOCKED_OMNI_INFERENCE_MODELS) {
+    if (blocked.pattern.test(haystack)) {
+      return {
+        allowed: false,
+        blockedModelId: blocked.id,
+        category: blocked.category,
+        reason: blocked.reason,
+      };
+    }
+  }
+  return {
+    allowed: true,
+    blockedModelId: null,
+    category: "approved",
+    reason: "Model passed omni license guardrail (Apache-2.0 / commercial-safe).",
+  };
+}
+
+/** Detects whether a model identifier/filename/meta represents `Qwen3-Omni-30B-A3B-Thinker`. */
+export function isQwen3OmniThinkerModel(
+  modelMeta?: Partial<Pick<BrainModel, "fileName" | "label">> | null,
+  modelId?: string,
+  modelPath?: string,
+): boolean {
+  const haystack = `${modelId ?? ""} ${modelPath ?? ""} ${modelMeta?.fileName ?? ""} ${modelMeta?.label ?? ""}`;
+  return /\bqwen[-_.\s]?3[-_.\s]?omni(?:[-_.\s]?30b(?:[-_.\s]?a3b)?)?(?:[-_.\s]?thinker)?\b/i.test(
+    haystack,
+  );
+}
+
+export interface Qwen3OmniThinkerLaunchPlanInput {
+  modelPath?: string;
+  modelId?: string;
+  mmprojPath?: string | null;
+  totalVramBytes: number;
+  hostRamBytes: number;
+  /** Strictly opt-in (`true` required; off by default). */
+  userOptIn?: boolean;
+  /** Context window size in tokens (default `32_768`; `>= 65_536` enables asymmetric KV). */
+  contextSize?: number;
+  /** Optional explicit asymmetric KV toggle (`-ctk q8_0 -ctv q4_0 -fa on`). */
+  asymmetricKv?: boolean;
+  /** Optional decoupled GPU TTS (`Qwen3-TTS-0.6B`) on 32 GB+ tiers (strictly CPU-only on 24 GB). */
+  wantGpuTts?: boolean;
+  /** Talker audio-out request — STRICTLY refused on local `<= 32 GB` Thinker profiles! */
+  enableTalker?: boolean;
+  /** Optional `--n-cpu-moe` override within `6..8` on 24 GB tier. */
+  cpuMoeLayersOverride?: number;
+  /** Optional `--cache-ram` MiB override (defaults to host-RAM-scaled budget). */
+  cacheRamMb?: number;
+  /** Optional weight override for deterministic tests. */
+  modelBytesOverride?: number;
+  mmprojBytesOverride?: number;
+}
+
+export type Qwen3OmniThinkerLaunchPlanResult =
+  | {
+      allowed: true;
+      code: "APPROVED";
+      tier: Qwen3OmniThinkerTierPolicy["tier"];
+      mode: "moe-cpu-spill" | "full-gpu" | "full-gpu-enterprise";
+      nCpuMoe: number;
+      talkerEnabled: false;
+      ttsMode: "cpu-0-vram" | "qwen3-tts-0.6b-gpu";
+      asymmetricKv: boolean;
+      estimatedPeakVramGb: number;
+      footprint: ManagedLlamaResourceFootprint;
+      policy: Qwen3OmniThinkerTierPolicy;
+      launchConfig: Partial<ManagedLlamaServerConfig>;
+      reason: string;
+    }
+  | {
+      allowed: false;
+      code:
+        | "LICENSE_BLOCKED"
+        | "OPT_IN_REQUIRED"
+        | "TALKER_DISABLED_LOCALLY"
+        | "INSUFFICIENT_VRAM"
+        | "INSUFFICIENT_HOST_RAM";
+      tier: Qwen3OmniThinkerTierPolicy["tier"];
+      talkerEnabled: false;
+      recommendedAlternatives: readonly ("gemma-4-e4b-omni" | "vllm-omni")[];
+      policy: Qwen3OmniThinkerTierPolicy | null;
+      reason: string;
+    };
+
+/**
+ * Resolves the opt-in `Qwen3-Omni-30B-A3B-Thinker` launch plan (`VO-8b`):
+ * - Hard-blocks `Qwen2.5-Omni-3B` (non-commercial) & `Gemma 3n` (non-Apache-2.0).
+ * - Strictly opt-in (`userOptIn: true` required) and NEVER enables Talker locally (`<= 32 GB`).
+ * - `<= 16 GB` VRAM: refused locally (recommends `Gemma 4 E4B` swap-in or BYO pinned-mTLS LAN `vLLM-Omni`).
+ * - `24 GB` VRAM: requires `>= 32 GB` host RAM + `--n-cpu-moe 6..8` + 0-VRAM CPU TTS (`~21.5 GiB` peak VRAM).
+ * - `32 GB` VRAM: full GPU (`--n-cpu-moe 0`) + optional `Qwen3-TTS-0.6B` decoupled TTS (`~25.7–26.7 GiB` peak VRAM).
+ */
+export function resolveQwen3OmniThinkerLaunchPlan(
+  input: Qwen3OmniThinkerLaunchPlanInput,
+): Qwen3OmniThinkerLaunchPlanResult {
+  const modelId = input.modelId?.trim() || "Qwen3-Omni-30B-A3B-Thinker";
+  const modelPath = input.modelPath?.trim() || "Qwen3-Omni-30B-A3B-Thinker-Q4_K_M.gguf";
+  const mmprojPath =
+    input.mmprojPath === undefined
+      ? "Qwen3-Omni-30B-A3B-Thinker-mmproj-F16.gguf"
+      : input.mmprojPath;
+
+  const licenseCheck = checkOmniInferenceModelLicense(`${modelId} ${modelPath}`);
+  if (!licenseCheck.allowed) {
+    return {
+      allowed: false,
+      code: "LICENSE_BLOCKED",
+      tier: evaluateQwen3OmniThinkerTierPolicy({
+        totalVramBytes: input.totalVramBytes,
+        systemRamBytes: input.hostRamBytes,
+      }).tier,
+      talkerEnabled: false,
+      recommendedAlternatives: ["gemma-4-e4b-omni", "vllm-omni"],
+      policy: null,
+      reason: licenseCheck.reason,
+    };
+  }
+
+  const policy = evaluateQwen3OmniThinkerTierPolicy({
+    totalVramBytes: input.totalVramBytes,
+    systemRamBytes: input.hostRamBytes,
+    wantGpuTts: input.wantGpuTts,
+  });
+
+  if (input.userOptIn !== true) {
+    return {
+      allowed: false,
+      code: "OPT_IN_REQUIRED",
+      tier: policy.tier,
+      talkerEnabled: false,
+      recommendedAlternatives: policy.recommendedAlternatives,
+      policy,
+      reason:
+        "Qwen3-Omni-30B-A3B-Thinker is strictly opt-in (`userOptIn: true` required) and disabled by default.",
+    };
+  }
+
+  if (input.enableTalker === true) {
+    return {
+      allowed: false,
+      code: "TALKER_DISABLED_LOCALLY",
+      tier: policy.tier,
+      talkerEnabled: false,
+      recommendedAlternatives: ["vllm-omni"],
+      policy,
+      reason:
+        "Refused local Qwen3-Omni Talker: Talker is strictly disabled on <= 32 GB local profiles (use decoupled CPU TTS / optional Qwen3-TTS-0.6B on 32 GB, or BYO Enterprise pinned-mTLS LAN vLLM-Omni on >= 48 GB).",
+    };
+  }
+
+  if (!policy.allowed) {
+    return {
+      allowed: false,
+      code: policy.code === "INSUFFICIENT_HOST_RAM" ? "INSUFFICIENT_HOST_RAM" : "INSUFFICIENT_VRAM",
+      tier: policy.tier,
+      talkerEnabled: false,
+      recommendedAlternatives: policy.recommendedAlternatives,
+      policy,
+      reason: policy.reason,
+    };
+  }
+
+  const is24Gb = policy.tier === "24gb";
+  const nCpuMoe = is24Gb
+    ? Math.max(
+        policy.minNCpuMoe,
+        Math.min(
+          policy.maxNCpuMoe,
+          typeof input.cpuMoeLayersOverride === "number" && Number.isFinite(input.cpuMoeLayersOverride)
+            ? Math.trunc(input.cpuMoeLayersOverride)
+            : policy.recommendedNCpuMoe,
+        ),
+      )
+    : 0;
+
+  const contextSize = Math.max(8_192, Math.trunc(input.contextSize ?? 32_768));
+  const asymmetricKv =
+    input.asymmetricKv !== undefined ? input.asymmetricKv : contextSize >= 65_536;
+  const kvKeyPrecision: LlamaCliKvPrecision = "q8_0";
+  const kvValuePrecision: LlamaCliKvPrecision = asymmetricKv ? "q4_0" : "q8_0";
+  const cacheRamMb =
+    typeof input.cacheRamMb === "number" && Number.isFinite(input.cacheRamMb) && input.cacheRamMb >= 0
+      ? Math.round(input.cacheRamMb)
+      : resolveDefaultCacheRamMb(input.hostRamBytes);
+  const ttsMode: "cpu-0-vram" | "qwen3-tts-0.6b-gpu" =
+    !is24Gb && input.wantGpuTts === true ? "qwen3-tts-0.6b-gpu" : "cpu-0-vram";
+
+  const footprint = estimateManagedLlamaResourceFootprint({
+    modelPath,
+    mmprojPath,
+    modelId,
+    gpuLayers: "99",
+    contextSize,
+    kvKeyPrecision,
+    kvValuePrecision,
+    parallelSlots: 2,
+    kvUnified: true,
+    mtpEnabled: false,
+    cpuMoeLayers: nCpuMoe > 0 ? nCpuMoe : null,
+    cacheRamMb,
+    audioInputActive: true,
+    modelBytesOverride: input.modelBytesOverride ?? QWEN3_OMNI_THINKER_DEFAULT_WEIGHTS_BYTES,
+    mmprojBytesOverride: input.mmprojBytesOverride ?? (mmprojPath ? QWEN3_OMNI_THINKER_MMPROJ_BYTES : 0),
+  });
+
+  const extraTtsVramBytes = ttsMode === "qwen3-tts-0.6b-gpu" ? QWEN3_TTS_06B_GPU_VRAM_BYTES : 0;
+  const estimatedPeakVramGb = Number(((footprint.vramBytes + extraTtsVramBytes) / GIB).toFixed(2));
+
+  return {
+    allowed: true,
+    code: "APPROVED",
+    tier: policy.tier,
+    mode: policy.mode === "refused" ? "full-gpu" : policy.mode,
+    nCpuMoe,
+    talkerEnabled: false,
+    ttsMode,
+    asymmetricKv,
+    estimatedPeakVramGb,
+    footprint,
+    policy,
+    launchConfig: {
+      enabled: true,
+      modelPath,
+      modelId,
+      mmprojPath,
+      contextSize,
+      gpuLayers: "99",
+      flashAttention: true,
+      asymmetricKv,
+      kvCacheKeyPrecision: kvKeyPrecision,
+      kvCacheValuePrecision: kvValuePrecision,
+      cpuMoeLayers: nCpuMoe > 0 ? nCpuMoe : null,
+      cacheRamMb,
+      supportsAudioInput: true,
+    },
+    reason: policy.reason,
+  };
 }
 
 /**
@@ -1149,6 +1475,25 @@ export interface ManagedLlamaServerConfig {
   slotCacheDir?: string | null;
   /** Sealed `dataDir` path enforced disjoint from `slotCacheDir` via `isInsideDataDir()`. */
   dataDir?: string | null;
+  /**
+   * Asymmetric KV quantization (`-ctk q8_0 -ctv q4_0 -fa on`) for `64k–128k` missions.
+   * Defaults to auto-enabled when `contextSize >= 65_536` and probed binary supports `-ctk`/`-ctv`/`-fa`;
+   * set `false` to disable explicitly.
+   */
+  asymmetricKv?: boolean;
+  /**
+   * Optional authenticated loopback-only `llama-rpc` tunnel specifications validated strictly
+   * through `llamaRpcTunnel.ts` (`>= b12658`, `127.0.0.1`/`[::1]`, `fullMirrorTrusted: true`,
+   * pre-transmit mTLS cert pin or strict-host-key SSH forward).
+   */
+  rpcTunnels?: readonly LlamaRpcTunnelSpec[];
+  /**
+   * Optional explicit loopback RPC endpoint list. NEVER permitted without matching validated
+   * `rpcTunnels` (unauthenticated/non-loopback endpoints are hard-rejected fail-closed).
+   */
+  rpcEndpoints?: readonly string[];
+  /** Optional `llama-server --version` string or numeric build number (`>= 12658` required for `--rpc`). */
+  llamaCppBuild?: string | number | null;
 }
 
 export const DEFAULT_MANAGED_LLAMA_SERVER_CONFIG: Readonly<ManagedLlamaServerConfig> = {
@@ -1188,6 +1533,8 @@ export interface ManagedLlamaServerStatus {
   supportsAudioInput?: boolean;
   staticBasePrefixCacheActive?: boolean;
   staticBasePrefixFileName?: string | null;
+  asymmetricKvActive?: boolean;
+  rpcEndpoints?: readonly string[];
   activeTurns?: number;
   lastError: string | null;
 }
@@ -1233,6 +1580,10 @@ export interface ManagedLlamaServerBackendOptions {
   now?: () => number;
   /** Optional `llama-server --help` capability probe override for deterministic tests. */
   probeCapabilities?: (binaryPath: string) => Promise<LlamaServerCapabilities>;
+  /** Optional `llama-server --version` build-number probe override for deterministic `--rpc` tests. */
+  probeBuildNumber?: (binaryPath: string) => Promise<number | null>;
+  /** Optional `LlamaRpcTunnelManager` bound to this backend for `--rpc` validation & instant kill-switch on `stop()` / `onPrivacyBoundary()`. */
+  rpcTunnelManager?: LlamaRpcTunnelManager;
   fetchImpl?: typeof fetch;
   spawnImpl?: ManagedLlamaSpawnFn;
   allocatePort?: () => Promise<number>;
@@ -1266,6 +1617,16 @@ export interface LlamaServerCapabilities {
   supportsCtxCheckpoints: boolean;
   /** Probed `libmtmd` audio input support (`--audio-min-tokens` / `--mtmd-audio` / `libmtmd`). */
   supportsAudioInput: boolean;
+  /** Probed `-ctk` / `--cache-type-k` support for Key KV quantization. */
+  supportsCacheTypeK?: boolean;
+  /** Probed `-ctv` / `--cache-type-v` support for Value KV quantization. */
+  supportsCacheTypeV?: boolean;
+  /** Probed `-fa` / `--flash-attn` support required for quantized Value cache (`-ctv q4_0`). */
+  supportsFlashAttn?: boolean;
+  /** True when `-ctk`, `-ctv`, AND `-fa` are all advertised by `llama-server --help`. */
+  supportsAsymmetricKv?: boolean;
+  /** Probed `--rpc` multi-GPU RPC flag support. */
+  supportsRpc?: boolean;
 }
 
 const capabilityCache = new Map<string, LlamaServerCapabilities>();
@@ -1288,6 +1649,12 @@ export function parseLlamaServerHelpOutput(
       : hasHelpFlag(helpText, "--moe-cache-size")
         ? "--moe-cache-size"
         : null;
+  const supportsCacheTypeK =
+    hasHelpFlag(helpText, "-ctk") || hasHelpFlag(helpText, "--cache-type-k");
+  const supportsCacheTypeV =
+    hasHelpFlag(helpText, "-ctv") || hasHelpFlag(helpText, "--cache-type-v");
+  const supportsFlashAttn =
+    hasHelpFlag(helpText, "-fa") || hasHelpFlag(helpText, "--flash-attn");
   return {
     probed: true,
     binaryPath,
@@ -1316,6 +1683,11 @@ export function parseLlamaServerHelpOutput(
       hasHelpFlag(helpText, "--mmproj-audio") ||
       /\blibmtmd\b/i.test(helpText) ||
       /\binput_audio\b/i.test(helpText),
+    supportsCacheTypeK,
+    supportsCacheTypeV,
+    supportsFlashAttn,
+    supportsAsymmetricKv: supportsCacheTypeK && supportsCacheTypeV && supportsFlashAttn,
+    supportsRpc: hasHelpFlag(helpText, "--rpc"),
   };
 }
 
@@ -1325,7 +1697,7 @@ function unprobedFallbackCapabilities(binaryPath: string, mtimeMs: number): Llam
     binaryPath,
     mtimeMs,
     // Keep explicit --cache-ram active on fallback so 16 GB PCs never hit llama-server's 8192 MiB default,
-    // while strictly omitting unverified MoE cache / jinja / kv-unified / reasoning-budget / slot / audio flags.
+    // while strictly omitting unverified MoE cache / jinja / kv-unified / reasoning-budget / slot / audio / asymmetric-kv / rpc flags.
     supportsCacheRam: true,
     moeCacheSizeFlag: null,
     supportsMoeCacheCpuShare: false,
@@ -1342,6 +1714,11 @@ function unprobedFallbackCapabilities(binaryPath: string, mtimeMs: number): Llam
     supportsSlotSavePath: false,
     supportsCtxCheckpoints: false,
     supportsAudioInput: false,
+    supportsCacheTypeK: false,
+    supportsCacheTypeV: false,
+    supportsFlashAttn: false,
+    supportsAsymmetricKv: false,
+    supportsRpc: false,
   };
 }
 
@@ -1470,6 +1847,8 @@ export interface ManagedLlamaResourceFootprintInput {
   /** Optional weight overrides for deterministic unit tests (defaults to `statSync`). */
   modelBytesOverride?: number;
   mmprojBytesOverride?: number;
+  /** True when native audio input (e.g. Qwen3-Omni 12.5 Hz AuT encoder) is active. */
+  audioInputActive?: boolean;
 }
 
 export interface ManagedLlamaResourceFootprint {
@@ -1482,10 +1861,23 @@ export interface ManagedLlamaResourceFootprint {
     kvCacheBytes: number;
     mmprojWeightsBytes: number;
     vitScratchBytes: number;
+    /** Working VRAM scratch for audio encoders (e.g. `640 MiB` 12.5 Hz AuT encoder on Qwen3-Omni Thinker). */
+    audioEncoderScratchBytes: number;
     cacheRamBytes: number;
     runtimeOverheadVramBytes: number;
     runtimeOverheadRamBytes: number;
   };
+}
+
+export interface AsymmetricKvEstimate {
+  contextSize: number;
+  effectiveSlots: number;
+  uniformQ8MiB: number;
+  asymmetricQ8K_Q4VMiB: number;
+  savedMiB: number;
+  savingsPct: number;
+  keyPrecision: "q8_0";
+  valuePrecision: "q4_0";
 }
 
 const KV_PRECISION_BYTE_FACTOR: Readonly<Record<LlamaCliKvPrecision, number>> = {
@@ -1495,11 +1887,109 @@ const KV_PRECISION_BYTE_FACTOR: Readonly<Record<LlamaCliKvPrecision, number>> = 
   q4_0: 0.3,
 };
 
+function estimateKvBytesForPrecisions(input: {
+  catalogModel: BrainModel | null;
+  modelBytes: number;
+  contextSize: number;
+  keyPrecision: LlamaCliKvPrecision;
+  valuePrecision: LlamaCliKvPrecision;
+  slotMultiplier: number;
+  isQwen3Omni?: boolean;
+}): number {
+  const effectiveCtx = Math.max(512, Math.trunc(input.contextSize || 16_384));
+  if (input.catalogModel) {
+    const kBytes = estimateHybridKvCacheBreakdown(
+      input.catalogModel,
+      effectiveCtx,
+      input.keyPrecision,
+    ).totalBytes;
+    const vBytes = estimateHybridKvCacheBreakdown(
+      input.catalogModel,
+      effectiveCtx,
+      input.valuePrecision,
+    ).totalBytes;
+    return Math.round((kBytes + vBytes) / 2) * input.slotMultiplier;
+  }
+  // Qwen3-Omni-30B-A3B-Thinker uses 48-layer GQA (4 KV heads * 128 dim = 98,304 FP16 B/token).
+  const f16BytesPerToken = input.isQwen3Omni
+    ? 98_304
+    : Math.max(
+        16_384,
+        Math.min(262_144, Math.round((Math.max(input.modelBytes, GIB) / (4 * GIB)) * 49_152)),
+      );
+  const avgPrecisionFactor =
+    (KV_PRECISION_BYTE_FACTOR[input.keyPrecision] + KV_PRECISION_BYTE_FACTOR[input.valuePrecision]) /
+    2;
+  return Math.round(effectiveCtx * f16BytesPerToken * avgPrecisionFactor) * input.slotMultiplier;
+}
+
+/**
+ * Estimates KV cache VRAM in MiB comparing uniform `-ctk q8_0 -ctv q8_0` against
+ * asymmetric `-ctk q8_0 -ctv q4_0` (with `-fa on`) for `64k–128k` missions.
+ */
+export function estimateAsymmetricKvMiB(input: {
+  contextSize: number;
+  modelId?: string;
+  modelPath?: string;
+  modelBytesOverride?: number;
+  parallelSlots?: number;
+  kvUnified?: boolean;
+}): AsymmetricKvEstimate {
+  const catalogModel =
+    (input.modelId ? findCatalogEntry(input.modelId)?.model : null) ??
+    (input.modelPath ? findCatalogEntry(basename(input.modelPath))?.model : null) ??
+    null;
+  const isQwen3Omni = isQwen3OmniThinkerModel(null, input.modelId, input.modelPath);
+  const modelBytes =
+    input.modelBytesOverride ??
+    catalogModel?.sizeBytes ??
+    (isQwen3Omni ? QWEN3_OMNI_THINKER_DEFAULT_WEIGHTS_BYTES : 6 * GIB);
+  const slots = Math.max(1, Math.min(8, Math.floor(input.parallelSlots ?? 1)));
+  const slotMultiplier = input.kvUnified ? 1 : slots;
+  const effectiveCtx = Math.max(512, Math.trunc(input.contextSize));
+
+  const uniformQ8Bytes = estimateKvBytesForPrecisions({
+    catalogModel,
+    modelBytes,
+    contextSize: effectiveCtx,
+    keyPrecision: "q8_0",
+    valuePrecision: "q8_0",
+    slotMultiplier,
+    isQwen3Omni,
+  });
+  const asymBytes = estimateKvBytesForPrecisions({
+    catalogModel,
+    modelBytes,
+    contextSize: effectiveCtx,
+    keyPrecision: "q8_0",
+    valuePrecision: "q4_0",
+    slotMultiplier,
+    isQwen3Omni,
+  });
+
+  const uniformQ8MiB = Number((uniformQ8Bytes / MIB).toFixed(2));
+  const asymmetricQ8K_Q4VMiB = Number((asymBytes / MIB).toFixed(2));
+  const savedMiB = Number(Math.max(0, uniformQ8MiB - asymmetricQ8K_Q4VMiB).toFixed(2));
+  const savingsPct =
+    uniformQ8MiB > 0 ? Number(((savedMiB / uniformQ8MiB) * 100).toFixed(2)) : 0;
+
+  return {
+    contextSize: effectiveCtx,
+    effectiveSlots: slotMultiplier,
+    uniformQ8MiB,
+    asymmetricQ8K_Q4VMiB,
+    savedMiB,
+    savingsPct,
+    keyPrecision: "q8_0",
+    valuePrecision: "q4_0",
+  };
+}
+
 /**
  * Accurately accounts for managed `llama-server` GPU VRAM and host CPU RAM usage across:
  * model weights, KV cache (hybrid-aware for catalog models, scaled by parallel slots & MTP),
- * multimodal projector (`mmproj`) weights + ViT tile scratch, host `--cache-ram`, and
- * MoE expert CPU spill (`--n-cpu-moe` / `-ot ...=CPU`).
+ * multimodal projector (`mmproj`) weights + ViT tile scratch + 12.5 Hz AuT audio encoder scratch,
+ * host `--cache-ram`, and MoE expert CPU spill (`--n-cpu-moe` / `-ot ...=CPU`).
  */
 export function estimateManagedLlamaResourceFootprint(
   input: ManagedLlamaResourceFootprintInput,
@@ -1508,13 +1998,16 @@ export function estimateManagedLlamaResourceFootprint(
     (input.modelId ? findCatalogEntry(input.modelId)?.model : null) ??
     findCatalogEntry(basename(input.modelPath))?.model ??
     null;
+  const isQwen3Omni = isQwen3OmniThinkerModel(catalogModel, input.modelId, input.modelPath);
 
   let modelBytes = input.modelBytesOverride;
   if (modelBytes === undefined) {
     try {
       modelBytes = statSync(input.modelPath).size;
     } catch {
-      modelBytes = catalogModel?.sizeBytes ?? 4 * GIB;
+      modelBytes =
+        catalogModel?.sizeBytes ??
+        (isQwen3Omni ? QWEN3_OMNI_THINKER_DEFAULT_WEIGHTS_BYTES : 4 * GIB);
     }
   }
   modelBytes = Math.max(0, Math.round(modelBytes));
@@ -1527,7 +2020,9 @@ export function estimateManagedLlamaResourceFootprint(
       try {
         mmprojWeightsBytes = statSync(input.mmprojPath).size;
       } catch {
-        mmprojWeightsBytes = catalogModel?.mmproj?.sizeBytes ?? 512 * MIB;
+        mmprojWeightsBytes =
+          catalogModel?.mmproj?.sizeBytes ??
+          (isQwen3Omni ? QWEN3_OMNI_THINKER_MMPROJ_BYTES : 512 * MIB);
       }
     }
   }
@@ -1537,10 +2032,17 @@ export function estimateManagedLlamaResourceFootprint(
     ? Math.max(384 * MIB, Math.round(mmprojWeightsBytes * 0.5))
     : 0;
 
+  // 12.5 Hz AuT audio encoder scratch for Qwen3-Omni Thinker or active libmtmd audio pipelines.
+  const audioEncoderScratchBytes = isQwen3Omni
+    ? QWEN3_OMNI_AUT_ENCODER_SCRATCH_BYTES
+    : input.audioInputActive === true && input.mmprojPath
+      ? 256 * MIB
+      : 0;
+
   const isCpu = input.gpuLayers === "0";
   const totalLayers =
     catalogModel?.attentionLayout?.totalLayers ??
-    (modelBytes >= 14 * GIB ? 48 : modelBytes >= 6 * GIB ? 36 : 32);
+    (isQwen3Omni ? 48 : modelBytes >= 14 * GIB ? 48 : modelBytes >= 6 * GIB ? 36 : 32);
 
   // Estimate MoE routed-expert fraction spilled to host CPU RAM when offloading experts.
   const expertFraction =
@@ -1548,7 +2050,9 @@ export function estimateManagedLlamaResourceFootprint(
     catalogModel?.activeParamsB &&
     catalogModel.totalParamsB > catalogModel.activeParamsB
       ? Math.max(0.55, Math.min(0.85, 1 - catalogModel.activeParamsB / catalogModel.totalParamsB))
-      : 0.78;
+      : isQwen3Omni
+        ? 0.85
+        : 0.78;
 
   let moeCpuSpillBytes = 0;
   if (!isCpu) {
@@ -1582,23 +2086,15 @@ export function estimateManagedLlamaResourceFootprint(
     : Math.max(1, Math.min(8, Math.floor(input.parallelSlots || 1)));
   const kvSlotMultiplier = input.kvUnified ? 1 : effectiveSlots;
   const effectiveCtx = Math.max(512, Math.trunc(input.contextSize || 16_384));
-  let baseKvBytes: number;
-  if (catalogModel) {
-    const kBytes = estimateHybridKvCacheBreakdown(catalogModel, effectiveCtx, input.kvKeyPrecision).totalBytes;
-    const vBytes = estimateHybridKvCacheBreakdown(catalogModel, effectiveCtx, input.kvValuePrecision).totalBytes;
-    baseKvBytes = Math.round((kBytes + vBytes) / 2) * kvSlotMultiplier;
-  } else {
-    const f16BytesPerToken = Math.max(
-      16_384,
-      Math.min(262_144, Math.round((Math.max(modelBytes, GIB) / (4 * GIB)) * 49_152)),
-    );
-    const avgPrecisionFactor =
-      (KV_PRECISION_BYTE_FACTOR[input.kvKeyPrecision] +
-        KV_PRECISION_BYTE_FACTOR[input.kvValuePrecision]) /
-      2;
-    baseKvBytes =
-      Math.round(effectiveCtx * f16BytesPerToken * avgPrecisionFactor) * kvSlotMultiplier;
-  }
+  const baseKvBytes = estimateKvBytesForPrecisions({
+    catalogModel,
+    modelBytes,
+    contextSize: effectiveCtx,
+    keyPrecision: input.kvKeyPrecision,
+    valuePrecision: input.kvValuePrecision,
+    slotMultiplier: kvSlotMultiplier,
+    isQwen3Omni,
+  });
   const mtpDraftKvBytes = input.mtpEnabled ? 64 * MIB : 0;
   const kvCacheBytes = baseKvBytes + mtpDraftKvBytes;
 
@@ -1613,10 +2109,15 @@ export function estimateManagedLlamaResourceFootprint(
       kvCacheBytes +
       mmprojWeightsBytes +
       vitScratchBytes +
+      audioEncoderScratchBytes +
       runtimeOverheadVramBytes;
   const ramBytes =
     (isCpu
-      ? modelWeightsRamBytes + kvCacheBytes + mmprojWeightsBytes + vitScratchBytes
+      ? modelWeightsRamBytes +
+        kvCacheBytes +
+        mmprojWeightsBytes +
+        vitScratchBytes +
+        audioEncoderScratchBytes
       : modelWeightsRamBytes) +
     cacheRamBytes +
     runtimeOverheadRamBytes;
@@ -1631,6 +2132,7 @@ export function estimateManagedLlamaResourceFootprint(
       kvCacheBytes,
       mmprojWeightsBytes,
       vitScratchBytes,
+      audioEncoderScratchBytes,
       cacheRamBytes,
       runtimeOverheadVramBytes,
       runtimeOverheadRamBytes,
@@ -1751,14 +2253,33 @@ export interface ManagedLlamaServerArgsInput {
   staticSlotCacheDir?: string | null;
   /** Optional hostname override for deterministic zero-PII prompt validation in tests. */
   hostName?: string;
+  /** Optional `llama-server --version` or parsed build number (`>= b12658`) for `--rpc` gate. */
+  llamaCppBuild?: string | number | null;
+  /** Optional active `LlamaRpcTunnelManager` checked for lock/revocation when building `--rpc`. */
+  rpcTunnelManager?: LlamaRpcTunnelManager | null;
+  /** Effective Hands-Off privacy flag (blocks `--rpc` allocation fail-closed). */
+  handsOff?: boolean;
+}
+
+function stripCliFlagPair(args: string[], flag: string): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === flag) {
+      i += 1;
+      continue;
+    }
+    const item = args[i];
+    if (item !== undefined) out.push(item);
+  }
+  return out;
 }
 
 /**
  * Builds deterministic loopback-only `llama-server` arguments combining `buildLlamaCpp10Args`
- * (MTP, MoE `--n-cpu-moe` / `-ot`, Vulkan-safe KV quantization, host-RAM-scaled `--cache-ram`,
- * and probed MoE cache flags) with `--host 127.0.0.1`, `--port`, `--api-key`, `-ngl`,
- * optional unified `--mmproj` vision projector, and strictly opt-in zero-PII static base-prefix
- * `--slot-save-path` (DeltaNet gated on verified `--ctx-checkpoints`).
+ * (MTP, MoE `--n-cpu-moe` / `-ot`, Vulkan-safe & asymmetric `64k–128k` KV quantization,
+ * host-RAM-scaled `--cache-ram`, and probed MoE cache flags) with `--host 127.0.0.1`, `--port`,
+ * `--api-key`, `-ngl`, optional unified `--mmproj` vision projector, strictly opt-in zero-PII
+ * static base-prefix `--slot-save-path`, and strictly tunneled `--rpc` (`>= b12658`, loopback-only).
  */
 export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput): {
   args: string[];
@@ -1771,6 +2292,8 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
   cacheRamMb: number;
   kvKeyPrecision: LlamaCliKvPrecision;
   kvValuePrecision: LlamaCliKvPrecision;
+  asymmetricKvActive: boolean;
+  rpcEndpoints: string[];
   parallelSlots: number;
   kvUnified: boolean;
   jinjaEnabled: boolean;
@@ -1780,8 +2303,17 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
   staticBasePrefixFileName: string | null;
 } {
   const cfg = input.config;
+  const licenseCheck = checkOmniInferenceModelLicense(
+    `${cfg.modelId ?? ""} ${cfg.modelPath}`,
+    cfg.modelMeta,
+  );
+  if (!licenseCheck.allowed) {
+    throw new Error(licenseCheck.reason);
+  }
+
   const gpuLayers = normalizeGpuLayers(cfg.gpuLayers, input.gpuBusy === true);
   const flashAttention = cfg.flashAttention !== false;
+  const effectiveContextSize = cfg.contextSize ?? 16_384;
   const catalogMeta =
     (cfg.modelId ? findCatalogEntry(cfg.modelId)?.model : null) ??
     findCatalogEntry(basename(cfg.modelPath))?.model ??
@@ -1822,15 +2354,43 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     moeCacheSizeFlag: caps?.moeCacheSizeFlag ?? null,
     moeCacheCpuShare: caps?.supportsMoeCacheCpuShare ?? false,
   };
-  const kvKeyPrecision: LlamaCliKvPrecision =
-    cfg.kvCacheKeyPrecision ?? cfg.kvCachePrecision ?? mtpResolved.mainKvKeyPrecision;
-  const requestedKvVal: LlamaCliKvPrecision =
-    cfg.kvCacheValuePrecision ?? cfg.kvCachePrecision ?? mtpResolved.mainKvValuePrecision;
-  const kvValuePrecision: LlamaCliKvPrecision = flashAttention ? requestedKvVal : "f16";
 
-  const baseArgs = buildLlamaCpp10Args({
+  // Asymmetric KV (`-ctk q8_0 -ctv q4_0 -fa on`) for `64k–128k` missions or explicit opt-in,
+  // gated on probed `-ctk`/`-ctv`/`-fa` capability flags when capabilities are supplied.
+  const wantsAsymmetricKv =
+    cfg.asymmetricKv !== false &&
+    flashAttention &&
+    (cfg.asymmetricKv === true || effectiveContextSize >= 65_536);
+  const binarySupportsAsymmetricKv =
+    caps === null
+      ? true
+      : (caps.supportsAsymmetricKv ??
+        (caps.supportsCacheTypeK === true &&
+          caps.supportsCacheTypeV === true &&
+          caps.supportsFlashAttn === true));
+  const asymmetricKvActive = wantsAsymmetricKv && binarySupportsAsymmetricKv;
+  const fallbackUnsupportedAsymmetric = wantsAsymmetricKv && !binarySupportsAsymmetricKv;
+
+  let kvKeyPrecision: LlamaCliKvPrecision = asymmetricKvActive
+    ? (cfg.kvCacheKeyPrecision ?? "q8_0")
+    : (cfg.kvCacheKeyPrecision ?? cfg.kvCachePrecision ?? mtpResolved.mainKvKeyPrecision);
+  const requestedKvVal: LlamaCliKvPrecision = asymmetricKvActive
+    ? (cfg.kvCacheValuePrecision ?? "q4_0")
+    : (cfg.kvCacheValuePrecision ?? cfg.kvCachePrecision ?? mtpResolved.mainKvValuePrecision);
+  let kvValuePrecision: LlamaCliKvPrecision = flashAttention ? requestedKvVal : "f16";
+
+  if (fallbackUnsupportedAsymmetric && caps) {
+    if (caps.supportsCacheTypeK !== true || caps.supportsCacheTypeV !== true) {
+      kvKeyPrecision = "f16";
+      kvValuePrecision = "f16";
+    } else if (caps.supportsFlashAttn !== true) {
+      kvValuePrecision = "f16";
+    }
+  }
+
+  let baseArgs = buildLlamaCpp10Args({
     modelPath: cfg.modelPath,
-    contextSize: cfg.contextSize ?? 16_384,
+    contextSize: effectiveContextSize,
     draftModelPath: mtpResolved.enabled ? null : (cfg.draftModelPath ?? null),
     ...(mtpResolved.enabled
       ? {
@@ -1838,9 +2398,9 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
           mtpDraftKvPrecision: mtpResolved.mtpDraftKvPrecision,
         }
       : {}),
-    kvCachePrecision: cfg.kvCachePrecision ?? mtpResolved.mainKvKeyPrecision,
-    ...(cfg.kvCacheKeyPrecision ? { kvCacheKeyPrecision: cfg.kvCacheKeyPrecision } : {}),
-    ...(cfg.kvCacheValuePrecision ? { kvCacheValuePrecision: cfg.kvCacheValuePrecision } : {}),
+    kvCachePrecision: kvKeyPrecision,
+    kvCacheKeyPrecision: kvKeyPrecision,
+    kvCacheValuePrecision: kvValuePrecision,
     ...(cpuMoeLayers !== null ? { moeCpuOffloadLayers: cpuMoeLayers } : {}),
     ...(effectiveMoeTensorOverride ? { moeTensorOverride: effectiveMoeTensorOverride } : {}),
     ...(cfg.moeCacheSizeMb ? { moeCacheSizeMb: cfg.moeCacheSizeMb } : {}),
@@ -1849,8 +2409,20 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     ...(input.hostRamBytes !== undefined ? { hostRamBytes: input.hostRamBytes } : {}),
     modelMeta: resolvedModelMeta,
     supportedFlags,
-    flashAttention,
+    flashAttention: fallbackUnsupportedAsymmetric && caps?.supportsFlashAttn !== true ? false : flashAttention,
   });
+
+  if (fallbackUnsupportedAsymmetric && caps) {
+    if (caps.supportsFlashAttn !== true) {
+      baseArgs = stripCliFlagPair(baseArgs, "-fa");
+    }
+    if (caps.supportsCacheTypeK !== true) {
+      baseArgs = stripCliFlagPair(baseArgs, "-ctk");
+    }
+    if (caps.supportsCacheTypeV !== true) {
+      baseArgs = stripCliFlagPair(baseArgs, "-ctv");
+    }
+  }
 
   const args: string[] = [
     ...baseArgs,
@@ -1950,6 +2522,55 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     }
   }
 
+  // Strictly tunneled loopback-only `--rpc` wiring (`llamaRpcTunnel.ts`, CVE-2026-137567).
+  const rpcEndpoints: string[] = [];
+  const hasRpcTunnels = Array.isArray(cfg.rpcTunnels) && cfg.rpcTunnels.length > 0;
+  const hasRawRpcEndpoints = Array.isArray(cfg.rpcEndpoints) && cfg.rpcEndpoints.length > 0;
+  if (hasRawRpcEndpoints && !hasRpcTunnels) {
+    // Reject raw unauthenticated/non-loopback rpcEndpoints fail-closed!
+    for (const rawEp of cfg.rpcEndpoints ?? []) {
+      const epCheck = parseStrictLoopbackRpcEndpoint(rawEp);
+      if (!epCheck.ok) {
+        throw new Error(epCheck.reason);
+      }
+    }
+    throw new Error(
+      "Refused llama-rpc (--rpc): raw rpcEndpoints without authenticated rpcTunnels (mTLS cert pin or SSH loopback forward) are forbidden.",
+    );
+  }
+  if (hasRpcTunnels) {
+    if (caps?.probed === true && caps.supportsRpc === false) {
+      throw new Error(
+        "Refused llama-rpc (--rpc): probed llama-server binary does not advertise --rpc support.",
+      );
+    }
+    const rpcResult = buildSafeLlamaRpcArgs({
+      llamaCppBuild: input.llamaCppBuild ?? cfg.llamaCppBuild,
+      tunnels: cfg.rpcTunnels ?? [],
+      handsOff: input.handsOff === true || cfg.handsOff === true,
+      manager: input.rpcTunnelManager ?? null,
+    });
+    if (!rpcResult.ok) {
+      throw new Error(rpcResult.reason);
+    }
+    if (hasRawRpcEndpoints) {
+      const allowedSet = new Set(rpcResult.endpoints);
+      for (const rawEp of cfg.rpcEndpoints ?? []) {
+        const epCheck = parseStrictLoopbackRpcEndpoint(rawEp);
+        if (!epCheck.ok) {
+          throw new Error(epCheck.reason);
+        }
+        if (!allowedSet.has(epCheck.endpoint.canonical)) {
+          throw new Error(
+            `Refused llama-rpc endpoint "${rawEp}": endpoint is not bound to an authenticated rpcTunnel.`,
+          );
+        }
+      }
+    }
+    args.push(...rpcResult.args);
+    rpcEndpoints.push(...rpcResult.endpoints);
+  }
+
   return {
     args,
     gpuLayers,
@@ -1961,6 +2582,8 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     cacheRamMb: emitCacheRam ? requestedCacheRamMb : 0,
     kvKeyPrecision,
     kvValuePrecision,
+    asymmetricKvActive,
+    rpcEndpoints,
     parallelSlots: effectiveParallelSlots,
     kvUnified,
     jinjaEnabled,
@@ -2463,6 +3086,8 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
   private runningSupportsAudioInput = false;
   private runningStaticBasePrefixCacheActive = false;
   private runningStaticBasePrefixFileName: string | null = null;
+  private runningAsymmetricKvActive = false;
+  private runningRpcEndpoints: string[] = [];
   private lastStaticSlotCacheDir: string | null = null;
   private lastStaticSlotModelPath: string | null = null;
   private lastCapabilities: LlamaServerCapabilities | null = null;
@@ -2589,6 +3214,8 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         this.conn?.staticBasePrefixCacheActive ?? this.runningStaticBasePrefixCacheActive,
       staticBasePrefixFileName:
         this.conn?.staticBasePrefixFileName ?? this.runningStaticBasePrefixFileName,
+      asymmetricKvActive: this.runningAsymmetricKvActive,
+      rpcEndpoints: [...this.runningRpcEndpoints],
       activeTurns: this.activeTurns,
       lastError: this.lastError,
     };
@@ -2744,6 +3371,13 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     if (!modelPath || !existsSync(modelPath)) {
       throw new Error("Managed loopback llama-server requires an existing local GGUF modelPath.");
     }
+    const licenseCheck = checkOmniInferenceModelLicense(
+      `${cfg.modelId ?? ""} ${modelPath}`,
+      cfg.modelMeta,
+    );
+    if (!licenseCheck.allowed) {
+      throw new Error(licenseCheck.reason);
+    }
     const binaryPath = findLlamaServerBinary(cfg.binaryPath, this.opts.extraBinDirs);
     if (!binaryPath) {
       throw new Error("llama-server executable not found.");
@@ -2768,7 +3402,10 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       contextSize: cfg.contextSize ?? 16_384,
       gpuLayers: desiredGpuLayers,
       flashAttention: cfg.flashAttention !== false,
+      asymmetricKv: cfg.asymmetricKv ?? null,
       kvCachePrecision: cfg.kvCachePrecision ?? "q8_0",
+      kvCacheKeyPrecision: cfg.kvCacheKeyPrecision ?? null,
+      kvCacheValuePrecision: cfg.kvCacheValuePrecision ?? null,
       enableMtp: cfg.enableMtp ?? false,
       mtpDraftTokens: cfg.mtpDraftTokens ?? 0,
       cpuMoeLayers: desiredCpuMoe,
@@ -2780,6 +3417,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       gpuPluginPath: cfg.gpuPlugin?.path ?? null,
       gpuPluginSha: cfg.gpuPlugin?.expectedSha256 ?? null,
       supportsAudioInput: cfg.supportsAudioInput ?? null,
+      rpcEndpoints: cfg.rpcTunnels?.map((t) => t.localEndpoint ?? "") ?? cfg.rpcEndpoints ?? null,
       enableStaticBasePrefixCache: cfg.enableStaticBasePrefixCache === true,
       staticBasePrefixPromptSha:
         cfg.enableStaticBasePrefixCache === true && cfg.staticBasePrefixPrompt
@@ -2863,6 +3501,17 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       // Per-launch 256-bit random bearer token — never logged or exposed.
       const apiKey = randomBytes(32).toString("hex");
       const baseUrl = `http://${LOOPBACK_LLAMA_HOST}:${port}`;
+
+      const wantsRpc =
+        (Array.isArray(cfg.rpcTunnels) && cfg.rpcTunnels.length > 0) ||
+        (Array.isArray(cfg.rpcEndpoints) && cfg.rpcEndpoints.length > 0);
+      let resolvedLlamaCppBuild: string | number | null | undefined = cfg.llamaCppBuild;
+      if (wantsRpc && (resolvedLlamaCppBuild === undefined || resolvedLlamaCppBuild === null)) {
+        resolvedLlamaCppBuild = this.opts.probeBuildNumber
+          ? await this.opts.probeBuildNumber(binaryPath)
+          : await probeLlamaServerBuildNumber(binaryPath);
+      }
+
       const built = buildManagedLlamaServerArgs({
         config: { ...cfg, modelPath, mmprojPath },
         port,
@@ -2871,6 +3520,9 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         hostRamBytes,
         capabilities,
         staticSlotCacheDir,
+        llamaCppBuild: resolvedLlamaCppBuild,
+        rpcTunnelManager: this.opts.rpcTunnelManager ?? null,
+        handsOff: this.isEffectiveHandsOff(),
       });
 
       let stderrTail = "";
@@ -2894,6 +3546,8 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       this.runningSupportsAudioInput = built.supportsAudioInput;
       this.runningStaticBasePrefixCacheActive = built.staticBasePrefixCacheActive;
       this.runningStaticBasePrefixFileName = built.staticBasePrefixFileName;
+      this.runningAsymmetricKvActive = built.asymmetricKvActive;
+      this.runningRpcEndpoints = [...built.rpcEndpoints];
       if (built.staticBasePrefixCacheActive) {
         this.lastStaticSlotModelPath = modelPath;
       }
@@ -2960,6 +3614,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
           modelId: cfg.modelId,
           gpuLayers: built.gpuLayers,
           unifiedVision: built.unifiedVision,
+          audioInputActive: built.supportsAudioInput || isQwen3OmniThinkerModel(cfg.modelMeta, cfg.modelId, modelPath),
           contextSize: cfg.contextSize ?? 16_384,
           kvKeyPrecision: built.kvKeyPrecision,
           kvValuePrecision: built.kvValuePrecision,
@@ -3010,6 +3665,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     modelId?: string;
     gpuLayers: string;
     unifiedVision: boolean;
+    audioInputActive?: boolean;
     contextSize: number;
     kvKeyPrecision: LlamaCliKvPrecision;
     kvValuePrecision: LlamaCliKvPrecision;
@@ -3022,12 +3678,15 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
   }): void {
     if (!this.opts.resourceGovernor) return;
     const footprint = estimateManagedLlamaResourceFootprint(input);
+    const isQwen3Omni = isQwen3OmniThinkerModel(null, input.modelId, input.modelPath);
     this.opts.resourceGovernor.registerSlot({
       id: "llm",
       kind: "llm",
-      label: input.unifiedVision
-        ? "Managed llama-server (Unified LLM + Vision)"
-        : "Managed llama-server (LLM)",
+      label: isQwen3Omni
+        ? "Managed llama-server (Qwen3-Omni-30B-A3B-Thinker)"
+        : input.unifiedVision
+          ? "Managed llama-server (Unified LLM + Vision)"
+          : "Managed llama-server (LLM)",
       vramBytes: footprint.vramBytes,
       ramBytes: footprint.ramBytes,
       priority: 100,
@@ -3897,13 +4556,15 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
   }
 
   /**
-   * Privacy-boundary handler (`handsOff` / screen lock): immediately stops `llama-server`,
+   * Privacy-boundary handler (`hands-off` / `screen-lock` / `revoked`): immediately kills
+   * all active `llama-rpc` tunnels (locking/revoking in `< 100 ms`), stops `llama-server`,
    * releases all RAM-only `--cache-ram` prompt-cache pages, clears cached token-bias tables,
    * and wipes any opt-in `userCacheDir/llama-slots` static base-prefix `.bin` files.
    */
-  async onPrivacyBoundary(reason: "hands-off" | "screen-lock" = "hands-off"): Promise<void> {
+  async onPrivacyBoundary(reason: LlamaRpcPrivacyBoundary = "hands-off"): Promise<void> {
+    await this.opts.rpcTunnelManager?.onPrivacyBoundary(reason);
     await this.stop();
-    await this.wipeStaticBasePrefixCache(reason);
+    await this.wipeStaticBasePrefixCache(reason === "revoked" ? "hands-off" : reason);
   }
 
   /**
@@ -4029,9 +4690,12 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     this.child = null;
     this.conn = null;
     this.runningKey = null;
+    this.runningRpcEndpoints = [];
+    this.runningAsymmetricKvActive = false;
     if (child) {
       await this.terminateChild(child);
     }
+    await this.opts.rpcTunnelManager?.killAll("llama-server-stop", { lock: false });
     await this.opts.resourceGovernor?.releaseSlot("llm");
   }
 

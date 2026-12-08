@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>app.astranavi.Desktop</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+
+  <name>Astra Navi Desktop</name>
+  <summary>Local-first AI desktop companion with 3D VRM/MMD avatar</summary>
+
+  <developer id="app.astranavi">
+    <name>Astra Navi Contributors</name>
+  </developer>
+
+  <description>
+    <p>
+      Astra Navi Desktop is an open-source, local-first AI desktop navigator featuring an
+      original 3D VRM/MMD companion avatar, encrypted on-device memory, explicit per-action
+      permission gating, and live MCP tool integration.
+    </p>
+    <p>
+      All inference and memory remain on your computer by default with zero background
+      telemetry. Optional cloud or LAN providers and on-demand local language models are
+      configured explicitly by the user inside Settings.
+    </p>
+  </description>
+
+  <launchable type="desktop-id">app.astranavi.Desktop.desktop</launchable>
+  <icon type="stock">app.astranavi.Desktop</icon>
+
+  <categories>
+    <category>Utility</category>
+  </categories>
+
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+    <control>voice</control>
+  </supports>
+
+  <url type="homepage">https://github.com/bwiemz/astra-navi-desktop</url>
+  <url type="bugtracker">https://github.com/bwiemz/astra-navi-desktop/issues</url>
+  <url type="vcs-browser">https://github.com/bwiemz/astra-navi-desktop</url>
+
+  <provides>
+    <binary>astra-navi-desktop</binary>
+  </provides>
+
+  <content_rating type="oars-1.1" />
+
+  <releases>
+    <release version="1.0.0-rc.1" date="2026-04-01" type="development">
+      <description>
+        <p>Release candidate featuring cross-OS native backdrop surfaces, x86_64 and arm64/aarch64 Linux packaging, signed plugin verification, and encrypted local-first memory.</p>
+      </description>
+    </release>
+  </releases>
+</component>

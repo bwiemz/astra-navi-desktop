@@ -52,6 +52,10 @@ import { MISSION_LEASE_FILENAME } from "./missionLease.ts";
 import { PROACTIVE_RULES_SEALED_FILE } from "./proactiveTuning.ts";
 import { UPDATE_FLOOR_SEALED_FILE } from "./signedRuntimeManifest.ts";
 import { WASM_PLUGIN_KV_FILE_PATTERN } from "./wasmPluginKv.ts";
+import {
+  WASM_CAPABILITY_LOCKFILE_SEALED_FILE,
+  WASM_REGISTRY_FLOOR_SEALED_FILE,
+} from "./wasmRegistry.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import {
   IMPORTED_SKILL_RECORD_FILE,
@@ -151,6 +155,8 @@ export const PROFILE_STATE_NAME_PATTERNS: readonly RegExp[] = [
   WASM_PLUGIN_KV_FILE_PATTERN,
   new RegExp(`^${PROACTIVE_RULES_SEALED_FILE.replaceAll(".", "\\.")}$`),
   new RegExp(`^${UPDATE_FLOOR_SEALED_FILE.replaceAll(".", "\\.")}$`),
+  new RegExp(`^${WASM_REGISTRY_FLOOR_SEALED_FILE.replaceAll(".", "\\.")}$`),
+  new RegExp(`^${WASM_CAPABILITY_LOCKFILE_SEALED_FILE.replaceAll(".", "\\.")}$`),
 ];
 /** True for a name `PROFILE_STATE_NAME_PATTERNS` takes. */
 export function isPatternStateFile(name: string): boolean {

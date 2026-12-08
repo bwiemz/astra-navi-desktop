@@ -765,6 +765,11 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
   ],
   ["proactive-rules", "her conversationally tuned proactive notification rules"],
   ["update-floor", "her monotonic TUF anti-rollback update floor"],
+  ["wasm-registry-floor", "her monotonic TUF anti-rollback WASM registry version floor"],
+  [
+    "wasm-capability-lockfile",
+    "her MCP03 per-plugin WASM capability-diff lockfile blocking silent privilege escalation",
+  ],
   ["conversation", "the conversation so far"],
   ["conversations", "the archive of turns where no database is used"],
   ["journal", "turns not yet written up"],

@@ -274,6 +274,7 @@ describe("P5 Seam 2: OpenAI Server Presets widening (vllm & sglang)", () => {
       "llama-server",
       "vllm",
       "sglang",
+      "vllm-omni",
       "custom",
     ]);
     expect(OPENAI_SERVER_PRESETS.vllm.defaultUrl).toContain("8000");
