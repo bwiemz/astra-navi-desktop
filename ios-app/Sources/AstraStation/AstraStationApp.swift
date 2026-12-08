@@ -13,6 +13,7 @@ import WidgetKit
 
 @main
 public struct AstraStationApp: App {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var discovery = StationDiscovery()
     @StateObject private var presence = PresenceReporter()
     // The address and the certificate fingerprint are not secrets. The device token is one:
@@ -27,6 +28,9 @@ public struct AstraStationApp: App {
     @State private var outboxRefusals: String?
     @State private var activeSheet: CompanionSheet?
     @State private var liveMood: AstraMood = .neutral
+    @State private var activeMissionSnapshot: CompanionActiveMission?
+    @State private var voiceSessionActive = false
+    @State private var dockedMonitoringActive = false
 
     // Phase 1-2 continuity, hybrid recovery, and Private Mesh deep-link confirmation state
     @State private var pendingMeshConfirmation: PrivateMeshTarget?
@@ -139,6 +143,40 @@ public struct AstraStationApp: App {
             .onDisappear { discovery.stop() }
             .onOpenURL { incoming in
                 handleDeepLink(incoming)
+            }
+            .onAstraStartVoicePttRequested {
+                voiceSessionActive = true
+                #if canImport(ActivityKit)
+                if #available(iOS 16.2, *) {
+                    let mood = liveMood
+                    Task { @MainActor in
+                        await AstraLiveActivityManager.shared.startVoiceCallActivity(
+                            mood: mood,
+                            headline: "Voice push-to-talk",
+                            audioSessionActive: true
+                        )
+                    }
+                }
+                #endif
+            }
+            .onChange(of: scenePhase) { newPhase in
+                #if canImport(ActivityKit)
+                if #available(iOS 16.2, *) {
+                    let voiceActive = voiceSessionActive
+                    let dockedActive = dockedMonitoringActive
+                    let mission = activeMissionSnapshot
+                    let mood = liveMood
+                    Task { @MainActor in
+                        await AstraLiveActivityManager.shared.handleScenePhaseChange(
+                            newPhase,
+                            isVoiceSessionActive: voiceActive,
+                            isDockedMonitoring: dockedActive,
+                            activeMission: mission,
+                            mood: mood
+                        )
+                    }
+                }
+                #endif
             }
             .sheet(item: $activeSheet) { sheet in
                 switch sheet {
@@ -427,10 +465,22 @@ public struct AstraStationApp: App {
             if case let .ok(state) = await client.fetchCompanionState(requireSession: false, using: store) {
                 CompanionWidgetSnapshot(from: state, pendingHandoff: pendingCard).save()
                 liveMood = state.astraMood
+                activeMissionSnapshot = state.activeMission
                 pendingHandoff = pendingCard
                 if !state.recoveryProposals.isEmpty {
                     recoveryProposals = state.recoveryProposals.filter { $0.status == .pending }
                 }
+                #if canImport(ActivityKit)
+                if #available(iOS 16.2, *) {
+                    await AstraLiveActivityManager.shared.handleScenePhaseChange(
+                        scenePhase,
+                        isVoiceSessionActive: voiceSessionActive,
+                        isDockedMonitoring: dockedMonitoringActive,
+                        activeMission: state.activeMission,
+                        mood: state.astraMood
+                    )
+                }
+                #endif
                 #if canImport(WidgetKit)
                 WidgetCenter.shared.reloadAllTimelines()
                 #endif
@@ -707,6 +757,20 @@ public struct AstraStationApp: App {
         case "recovery":
             activeSheet = .hybridRecovery
             refreshRecoveryProposals()
+        case "voice":
+            voiceSessionActive = true
+            #if canImport(ActivityKit)
+            if #available(iOS 16.2, *) {
+                let mood = liveMood
+                Task { @MainActor in
+                    await AstraLiveActivityManager.shared.startVoiceCallActivity(
+                        mood: mood,
+                        headline: "Voice push-to-talk",
+                        audioSessionActive: true
+                    )
+                }
+            }
+            #endif
         default:
             break
         }
@@ -736,10 +800,31 @@ public struct AstraStationApp: App {
     }
 }
 
+private extension View {
+    @ViewBuilder
+    func onAstraStartVoicePttRequested(_ action: @escaping () -> Void) -> some View {
+        #if canImport(AppIntents)
+        self.onReceive(NotificationCenter.default.publisher(for: .astraStartVoicePttRequested)) { _ in
+            action()
+        }
+        #else
+        self
+        #endif
+    }
+}
+
 #if canImport(WatchConnectivity)
-/// Relays Station pairing context and active sign-in hand-overs from iPhone to Apple Watch.
+/// Wrapper allowing Obj-C `WCSession` reply handlers to cross Swift structured concurrency boundaries cleanly.
+private struct WatchReplyBox: @unchecked Sendable {
+    let send: ([String: Any]) -> Void
+}
+
+/// Relays Station pairing context, active sign-in hand-overs, and bidirectional pinned-TLS HTTP/PTT
+/// proxy requests between Apple Watch and the paired desktop Station when the Watch lacks direct
+/// Wi-Fi or Tailscale reachability.
 final class PhoneWatchRelay: NSObject, WCSessionDelegate, @unchecked Sendable {
     static let shared = PhoneWatchRelay()
+    private let relayExecutor = WatchRelayExecutor()
 
     func activate() {
         guard WCSession.isSupported() else { return }
@@ -777,6 +862,48 @@ final class PhoneWatchRelay: NSObject, WCSessionDelegate, @unchecked Sendable {
 
     func sessionDidDeactivate(_ session: WCSession) {
         session.activate()
+    }
+
+    /// Executes watch-originated `WatchRelayRequest` envelopes over pinned TLS (`StationTransport.pinned`)
+    /// on the Watch's behalf, strictly enforcing `pcOnly` refusal and the 64 KiB payload ceiling.
+    func session(
+        _ session: WCSession,
+        didReceiveMessage message: [String: Any],
+        replyHandler: @escaping ([String: Any]) -> Void
+    ) {
+        guard let parsed = WatchRelayCodec.request(fromWatchMessage: message) else {
+            replyHandler(
+                WatchRelayCodec.toWatchReply(
+                    WatchRelayResponse.failure(
+                        requestId: "",
+                        statusCode: 400,
+                        errorCode: "unknown-message",
+                        message: "Unsupported WatchConnectivity message."
+                    )
+                )
+            )
+            return
+        }
+
+        switch parsed {
+        case let .failure(err):
+            replyHandler(
+                WatchRelayCodec.toWatchReply(
+                    WatchRelayResponse.failure(requestId: "", error: err)
+                )
+            )
+        case let .success(request):
+            let replyBox = WatchReplyBox(send: replyHandler)
+            let executor = relayExecutor
+            Task {
+                let response = await executor.execute(
+                    request,
+                    using: StationCredentialStore.shared,
+                    transport: .pinned
+                )
+                replyBox.send(WatchRelayCodec.toWatchReply(response))
+            }
+        }
     }
 }
 #endif
