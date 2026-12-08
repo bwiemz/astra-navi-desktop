@@ -49,6 +49,7 @@ import {
 } from "./settings/tailscaleMeshWizard.ts";
 import { mountMcpDirectoryPanelById } from "./settings/mcpDirectoryPanel.ts";
 import { mountWasmCommunityKeysPanel } from "./settings/wasmCommunityPanel.ts";
+import { mountAvatarStudioPanel } from "./settings/avatarStudioPanel.ts";
 import { showStation, wireDevices } from "./settings/devices.ts";
 import { showMachines, wireFleet } from "./settings/fleet.ts";
 import { showMcpServers, wireMcpSettings } from "./settings/mcp.ts";
@@ -615,6 +616,10 @@ dreamingJournalPanel = mountDreamingJournalPanelById(bridge, {
   onViewUpdated: show,
 });
 mountWasmCommunityKeysPanel(bridge);
+const avatarStudioRoot = document.getElementById("avatar-studio-root");
+if (avatarStudioRoot) {
+  mountAvatarStudioPanel(avatarStudioRoot, bridge);
+}
 if (bridge.mcpDirectory) {
   mountMcpDirectoryPanelById(bridge.mcpDirectory, undefined, { autoLoad: false });
 }
