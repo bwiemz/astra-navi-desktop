@@ -8,12 +8,14 @@ import {
   discoverPrivateMesh,
   inspectPrivateMeshInterfaces,
   isPrivateUlaIpv6,
+  isStrictTailscaleIp,
   isTailscaleCgnatIpv4,
   isTailscaleIpv6,
   isTailscaleMagicDnsHost,
   isWireGuardPrivateIp,
   normalizeCertFingerprintSha256,
   parseMeshPairingDeepLink,
+  resolvePinnedTailscaleTarget,
   validatePrivateMeshEndpoint,
 } from "../src/core/tailscaleMesh.ts";
 import { isAllowedClient, namesAnAddress } from "../src/core/station.ts";
@@ -1045,5 +1047,30 @@ describe("Tailscale / WireGuard Private Mesh validator & zero raw-subnet trust",
       await win.happyDOM.close();
       vi.useRealTimers();
     }
+  });
+
+  it("enforces strict Tailscale overlay IP verification & TOCTOU-free pinned lookup in resolvePinnedTailscaleTarget", async () => {
+    expect(isStrictTailscaleIp("100.64.10.20")).toBe(true);
+    expect(isStrictTailscaleIp("fd7a:115c:a1e0::5")).toBe(true);
+    expect(isStrictTailscaleIp("192.168.1.5")).toBe(false);
+    expect(isStrictTailscaleIp("127.0.0.1")).toBe(false);
+    expect(isStrictTailscaleIp("169.254.169.254")).toBe(false);
+    expect(isStrictTailscaleIp("fe80::1")).toBe(false);
+    expect(isStrictTailscaleIp("199.38.181.239")).toBe(false);
+
+    await expect(
+      resolvePinnedTailscaleTarget("https://pc.tail9f3k.ts.net:47821", VALID_FP, {
+        lookupAll: async () => [
+          { address: "100.64.10.20", family: 4 },
+          { address: "169.254.169.254", family: 4 },
+        ],
+      }),
+    ).rejects.toThrow(/Refused Tailscale/i);
+
+    const pinned = await resolvePinnedTailscaleTarget("https://pc.tail9f3k.ts.net:47821", VALID_FP, {
+      lookupAll: async () => [{ address: "100.64.10.20", family: 4 }],
+    });
+    expect(pinned.primaryAddress).toBe("100.64.10.20");
+    expect(pinned.certFingerprintSha256).toBe(VALID_FP);
   });
 });

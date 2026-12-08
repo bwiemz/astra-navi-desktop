@@ -11,6 +11,15 @@ import {
 import { existsSync, lstatSync, mkdirSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { z } from "zod";
+import {
+  COMPANION_ENERGIES,
+  COMPANION_MOODS,
+  COMPANION_TRUST_TIERS,
+  MAX_RECENT_TOPIC_CHARS,
+  type CompanionEnergy,
+  type CompanionMood,
+  type CompanionTrustTier,
+} from "../companionState.ts";
 import { writeFileDurablySync } from "../durableFile.ts";
 import { readFileNoFollowSync, type EncryptedStore } from "../encryptedStore.ts";
 import type {
@@ -33,9 +42,11 @@ import {
 } from "../memory.ts";
 import {
   generatePeerKeypair,
+  isValidRevocationRecord,
   scrubSecretsForSync,
   type PairedPeerKeys,
   type PeerStateSyncEngine,
+  type SignedRevocationRecord,
   type SyncRecord,
 } from "../peerSync.ts";
 import { lookupKey, metaNumber, metaText, openMeta, sealMeta } from "../sealedColumns.ts";
@@ -47,9 +58,42 @@ import { scrubCredentialTokens } from "../supportBundle.ts";
 const PUSHED_MEMORY_IDS_META_KEY = "pushed_memory_ids";
 const PUSHED_EPISODE_KEYS_META_KEY = "pushed_episode_keys";
 const OFFLINE_TURNS_META_KEY = "offline_phone_turns";
+const REVOCATION_RECORDS_META_KEY = "revocation_records";
+const REPLICATED_COMPANION_STATE_META_KEY = "replicated_companion_states";
+const REPLICATED_OPEN_LOOPS_META_KEY = "replicated_open_loops";
+const REPLICATED_MISSION_INBOX_META_KEY = "replicated_mission_inbox";
 const MAX_STORED_OFFLINE_TURNS = 200;
 const MAX_OFFLINE_TURNS_PER_BATCH = 50;
 const MAX_OFFLINE_MEMORIES_PER_TURN = 16;
+const MAX_REPLICATED_CONTINUITY_ENTRIES = 100;
+const CONTINUITY_ID_RE = /^[A-Za-z0-9._:-]{1,120}$/;
+const COMPANION_MOOD_SET: ReadonlySet<string> = new Set(COMPANION_MOODS);
+const COMPANION_ENERGY_SET: ReadonlySet<string> = new Set(COMPANION_ENERGIES);
+const COMPANION_TRUST_SET: ReadonlySet<string> = new Set(COMPANION_TRUST_TIERS);
+const OPEN_LOOP_STATUS_SET: ReadonlySet<string> = new Set(["active", "closed", "expired"]);
+const MISSION_INBOX_STATUS_SET: ReadonlySet<string> = new Set([
+  "running",
+  "waiting_decision",
+  "paused",
+  "completed",
+  "stopped",
+  "undone",
+  "failed",
+]);
+const FORBIDDEN_COMPANION_PROSE_KEYS: ReadonlySet<string> = new Set([
+  "rawProse",
+  "prose",
+  "privateProse",
+  "privateNotes",
+  "transcript",
+  "transcriptExcerpt",
+  "conversation",
+  "messages",
+  "screenCapture",
+  "journal",
+  "rapportStyle",
+  "runningJokes",
+]);
 /** How many of the newest episodes each push offers; older ones already sent stay sent. */
 const EPISODE_PUSH_WINDOW = 100;
 /**
@@ -228,6 +272,101 @@ export interface OfflineTurnSyncResult {
   syncedTurnIds: string[];
 }
 
+export type SyncContinuityTaintMeta = {
+  localOnly?: boolean;
+  classification?: string;
+  readOutsideText?: boolean;
+  audioTaint?: boolean;
+  visualTaint?: boolean;
+  contextPulseTaint?: boolean;
+  tainted?: boolean;
+  trust?: string;
+  provenanceClass?: string;
+  connectorKind?: unknown;
+  turnOfferedMcp?: boolean;
+  taintFlags?: readonly string[];
+};
+
+/** Clean untainted companion continuity snapshot (zero raw private prose). */
+export interface SyncedCompanionState {
+  mood: CompanionMood;
+  energy: CompanionEnergy;
+  recentTopic: string | null;
+  trustTier: CompanionTrustTier;
+  updatedAt: string;
+}
+
+export interface PublishCompanionStateInput extends SyncContinuityTaintMeta {
+  key?: string;
+  mood: CompanionMood;
+  energy: CompanionEnergy;
+  recentTopic?: string | null;
+  trustTier: CompanionTrustTier;
+  updatedAt?: string;
+}
+
+/** Clean non-localOnly open loop reminder/follow-up replicated across paired PCs. */
+export interface SyncedOpenLoop {
+  id: string;
+  topic: string;
+  status: "active" | "closed" | "expired";
+  dueAt?: string | null;
+  expiresAt: string;
+  updatedAt: string;
+}
+
+export interface PublishOpenLoopInput extends SyncContinuityTaintMeta {
+  id: string;
+  topic: string;
+  status?: "active" | "closed" | "expired";
+  dueAt?: string | null;
+  expiresAt: string;
+  updatedAt?: string;
+}
+
+export type SyncedMissionInboxStatus =
+  | "running"
+  | "waiting_decision"
+  | "paused"
+  | "completed"
+  | "stopped"
+  | "undone"
+  | "failed";
+
+/** Read-only mirrored mission inbox summary replicated across paired PCs. */
+export interface SyncedMissionInboxSummary {
+  taskId: string;
+  missionId?: string;
+  title: string;
+  summary: string;
+  status: SyncedMissionInboxStatus;
+  progress: string;
+  readOnlyMirror: true;
+  updatedAt: string;
+}
+
+export interface PublishMissionInboxInput extends SyncContinuityTaintMeta {
+  taskId: string;
+  missionId?: string;
+  title: string;
+  summary?: string;
+  status: SyncedMissionInboxStatus;
+  progress?: string;
+  updatedAt?: string;
+}
+
+export type PublishContinuityResult =
+  | { ok: true; record: SyncRecord }
+  | { ok: false; reason: string };
+
+export type SyncAppliedNamespace =
+  | "memory"
+  | "episode"
+  | "offline_turn"
+  | "companion_state"
+  | "open_loop"
+  | "mission_inbox";
+
 /** The last version of an own memory put into the CRDT. */
 interface PushedVersion {
   ts: number;
@@ -280,6 +419,244 @@ function scrubField(raw: string): string {
   return scrubCredentialTokens(scrubSecretsForSync(withoutSecrets(raw)));
 }
 
+/**
+ * Returns a rejection reason if `value` carries ANY forbidden sync taint or local-only marker
+ * (`localOnly`, `readOutsideText`, `audioTaint`, `visualTaint`, `contextPulseTaint`, etc.).
+ */
+export function detectForbiddenSyncTaint(value: Record<string, unknown>): string | null {
+  if (value["localOnly"] === true || value["classification"] === "local-only") {
+    return "Record is marked localOnly and cannot leave this device.";
+  }
+  if (value["readOutsideText"] === true) {
+    return "Record carries readOutsideText taint and cannot be synced.";
+  }
+  if (value["audioTaint"] === true) {
+    return "Record carries audioTaint and cannot be synced.";
+  }
+  if (value["visualTaint"] === true) {
+    return "Record carries visualTaint and cannot be synced.";
+  }
+  if (value["contextPulseTaint"] === true) {
+    return "Record carries contextPulseTaint and cannot be synced.";
+  }
+  if (
+    value["tainted"] === true ||
+    value["trust"] === "untrusted" ||
+    value["provenanceClass"] === "outside_tainted" ||
+    value["connectorKind"] !== undefined ||
+    value["turnOfferedMcp"] === true
+  ) {
+    return "Record is marked untrusted, tainted, local-only, or connector-sourced.";
+  }
+  const flags = value["taintFlags"];
+  if (Array.isArray(flags) && flags.length > 0) {
+    return "Record carries active taintFlags and cannot be synced.";
+  }
+  return null;
+}
+
+function containsSecretMaterial(raw: string): boolean {
+  if (!raw) return false;
+  return (
+    withoutSecrets(raw) !== raw ||
+    scrubSecretsForSync(raw) !== raw ||
+    scrubCredentialTokens(raw) !== raw
+  );
+}
+
+function parseSyncedCompanionState(
+  value: unknown,
+  exclusionPolicy?: ExclusionPolicy,
+): SyncedCompanionState | string {
+  if (!isRecord(value)) return "Companion state body is not an object.";
+  const taint = detectForbiddenSyncTaint(value);
+  if (taint) return taint;
+  for (const key of Object.keys(value)) {
+    if (FORBIDDEN_COMPANION_PROSE_KEYS.has(key)) {
+      return `Companion state carries forbidden raw prose field "${key}".`;
+    }
+  }
+  const mood = value["mood"];
+  const energy = value["energy"];
+  const trustTier = value["trustTier"];
+  if (typeof mood !== "string" || !COMPANION_MOOD_SET.has(mood)) {
+    return "Companion state mood is invalid.";
+  }
+  if (typeof energy !== "string" || !COMPANION_ENERGY_SET.has(energy)) {
+    return "Companion state energy is invalid.";
+  }
+  if (typeof trustTier !== "string" || !COMPANION_TRUST_SET.has(trustTier)) {
+    return "Companion state trustTier is invalid.";
+  }
+  const rawTopic = value["recentTopic"];
+  let recentTopic: string | null = null;
+  if (rawTopic !== undefined && rawTopic !== null) {
+    if (typeof rawTopic !== "string") return "Companion state recentTopic must be text or null.";
+    const trimmed = rawTopic.replace(/\s+/g, " ").trim();
+    if (trimmed.length > MAX_RECENT_TOPIC_CHARS) {
+      return `Companion state recentTopic exceeds ${MAX_RECENT_TOPIC_CHARS} characters.`;
+    }
+    if (containsSecretMaterial(trimmed)) {
+      return "Companion state recentTopic contains secret material and is blocked from sync.";
+    }
+    if (trimmed) {
+      const poison = detectMemoryPoisoning(trimmed, []);
+      if (poison.poisoned) return `Suspected memory poisoning (${poison.category}).`;
+      if (exclusionPolicy?.isMemoryExcluded({ text: trimmed, tags: ["companion_state"] })) {
+        return "Companion state matches this device's exclusion rules.";
+      }
+      recentTopic = trimmed;
+    }
+  }
+  const updatedAtRaw = value["updatedAt"];
+  const updatedAt =
+    typeof updatedAtRaw === "string" && Number.isFinite(Date.parse(updatedAtRaw))
+      ? updatedAtRaw
+      : new Date().toISOString();
+  return {
+    mood: mood as CompanionMood,
+    energy: energy as CompanionEnergy,
+    recentTopic,
+    trustTier: trustTier as CompanionTrustTier,
+    updatedAt,
+  };
+}
+
+function parseSyncedOpenLoop(
+  value: unknown,
+  expectedKey: string,
+  exclusionPolicy?: ExclusionPolicy,
+): SyncedOpenLoop | string {
+  if (!isRecord(value)) return "Open loop body is not an object.";
+  const taint = detectForbiddenSyncTaint(value);
+  if (taint) return taint;
+  const id = typeof value["id"] === "string" ? value["id"].trim() : "";
+  if (!id || !CONTINUITY_ID_RE.test(id)) return "Open loop id is missing or invalid.";
+  if (id !== expectedKey) {
+    return `Open loop id mismatch: body names "${id}" but signed key is "${expectedKey}".`;
+  }
+  const rawTopic = typeof value["topic"] === "string" ? value["topic"].replace(/\s+/g, " ").trim() : "";
+  if (!rawTopic || rawTopic.length > 120) {
+    return "Open loop topic is missing or exceeds 120 characters.";
+  }
+  if (containsSecretMaterial(rawTopic)) {
+    return "Open loop topic contains secret material and is blocked from sync.";
+  }
+  const poison = detectMemoryPoisoning(rawTopic, []);
+  if (poison.poisoned) return `Suspected memory poisoning (${poison.category}).`;
+  if (exclusionPolicy?.isMemoryExcluded({ text: rawTopic, tags: ["open_loop"] })) {
+    return "Open loop matches this device's exclusion rules.";
+  }
+  const status = value["status"];
+  if (typeof status !== "string" || !OPEN_LOOP_STATUS_SET.has(status)) {
+    return "Open loop status is invalid.";
+  }
+  const expiresAt = value["expiresAt"];
+  if (typeof expiresAt !== "string" || !Number.isFinite(Date.parse(expiresAt))) {
+    return "Open loop expiresAt must be a valid ISO timestamp.";
+  }
+  const dueAtRaw = value["dueAt"];
+  let dueAt: string | null | undefined;
+  if (dueAtRaw !== undefined) {
+    if (dueAtRaw === null) {
+      dueAt = null;
+    } else if (typeof dueAtRaw === "string" && Number.isFinite(Date.parse(dueAtRaw))) {
+      dueAt = dueAtRaw;
+    } else {
+      return "Open loop dueAt must be a valid ISO timestamp or null.";
+    }
+  }
+  const updatedAtRaw = value["updatedAt"];
+  const updatedAt =
+    typeof updatedAtRaw === "string" && Number.isFinite(Date.parse(updatedAtRaw))
+      ? updatedAtRaw
+      : new Date().toISOString();
+  return {
+    id,
+    topic: rawTopic,
+    status: status as SyncedOpenLoop["status"],
+    ...(dueAt !== undefined ? { dueAt } : {}),
+    expiresAt,
+    updatedAt,
+  };
+}
+
+function parseSyncedMissionInboxSummary(
+  value: unknown,
+  expectedKey: string,
+  exclusionPolicy?: ExclusionPolicy,
+): SyncedMissionInboxSummary | string {
+  if (!isRecord(value)) return "Mission inbox summary body is not an object.";
+  const taint = detectForbiddenSyncTaint(value);
+  if (taint) return taint;
+  const taskId = typeof value["taskId"] === "string" ? value["taskId"].trim() : "";
+  if (!taskId || !CONTINUITY_ID_RE.test(taskId)) {
+    return "Mission inbox taskId is missing or invalid.";
+  }
+  if (taskId !== expectedKey) {
+    return `Mission inbox taskId mismatch: body names "${taskId}" but signed key is "${expectedKey}".`;
+  }
+  const missionIdRaw = value["missionId"];
+  let missionId: string | undefined;
+  if (missionIdRaw !== undefined) {
+    if (typeof missionIdRaw !== "string" || !CONTINUITY_ID_RE.test(missionIdRaw.trim())) {
+      return "Mission inbox missionId is invalid.";
+    }
+    missionId = missionIdRaw.trim();
+  }
+  const title = typeof value["title"] === "string" ? value["title"].replace(/\s+/g, " ").trim() : "";
+  if (!title || title.length > 140) {
+    return "Mission inbox title is missing or exceeds 140 characters.";
+  }
+  const summary =
+    typeof value["summary"] === "string" ? value["summary"].replace(/\s+/g, " ").trim() : "";
+  if (summary.length > 300) {
+    return "Mission inbox summary exceeds 300 characters.";
+  }
+  const progress =
+    typeof value["progress"] === "string" ? value["progress"].replace(/\s+/g, " ").trim() : "";
+  if (progress.length > 120) {
+    return "Mission inbox progress exceeds 120 characters.";
+  }
+  if (
+    containsSecretMaterial(title) ||
+    containsSecretMaterial(summary) ||
+    containsSecretMaterial(progress)
+  ) {
+    return "Mission inbox summary contains secret material and is blocked from sync.";
+  }
+  const poison = detectMemoryPoisoning(title, [summary, progress]);
+  if (poison.poisoned) return `Suspected memory poisoning (${poison.category}).`;
+  if (
+    exclusionPolicy?.isMemoryExcluded({
+      text: title,
+      sourceExcerpt: summary,
+      tags: ["mission_inbox"],
+    })
+  ) {
+    return "Mission inbox summary matches this device's exclusion rules.";
+  }
+  const status = value["status"];
+  if (typeof status !== "string" || !MISSION_INBOX_STATUS_SET.has(status)) {
+    return "Mission inbox status is invalid.";
+  }
+  const updatedAtRaw = value["updatedAt"];
+  const updatedAt =
+    typeof updatedAtRaw === "string" && Number.isFinite(Date.parse(updatedAtRaw))
+      ? updatedAtRaw
+      : new Date().toISOString();
+  return {
+    taskId,
+    ...(missionId ? { missionId } : {}),
+    title,
+    summary,
+    status: status as SyncedMissionInboxStatus,
+    progress,
+    readOnlyMirror: true,
+    updatedAt,
+  };
+}
+
 /** An episode's words as they are sent: scrubbed of secrets and cut to the caps a peer takes. */
 function sharedEpisodePayload(ep: EpisodeRecord): Record<string, unknown> {
   const cap = (raw: string, field: EpisodeTextField): string =>
@@ -314,16 +691,8 @@ function sharedEpisodePayload(ep: EpisodeRecord): Record<string, unknown> {
  */
 function parsePeerEpisode(value: unknown): PeerEpisodeFields | string {
   if (!isRecord(value)) return "Record body is not an object.";
-  if (
-    value["tainted"] === true ||
-    value["trust"] === "untrusted" ||
-    value["classification"] === "local-only" ||
-    value["connectorKind"] !== undefined ||
-    value["provenanceClass"] === "outside_tainted" ||
-    value["readOutsideText"] === true
-  ) {
-    return "Record is marked untrusted, tainted, local-only, or connector-sourced.";
-  }
+  const taint = detectForbiddenSyncTaint(value);
+  if (taint) return taint;
   const kind = value["kind"];
   if (typeof kind !== "string" || !SHARED_EPISODE_KINDS.has(kind)) {
     return `Episode kind "${String(kind).slice(0, 40)}" is not one that devices share.`;
@@ -657,6 +1026,21 @@ export class MemorySyncBridge {
   private readonly recentRejectionsLog: SyncRecordIssue[] = [];
   /** Fallback store for synced offline phone turns when `HerStore` is closed. */
   private offlineTurnsInMemory: OfflinePhoneTurnRecord[] = [];
+  /** Verified remote companion continuity snapshots keyed by `${originNodeId}\0${key}`. */
+  private readonly replicatedCompanionStates = new Map<
+    string,
+    SyncedCompanionState & { originNodeId: string; key: string }
+  >();
+  /** Verified remote open loops keyed by `${originNodeId}\0${id}`. */
+  private readonly replicatedOpenLoops = new Map<
+    string,
+    SyncedOpenLoop & { originNodeId: string }
+  >();
+  /** Verified remote read-only mission inbox summaries keyed by `${originNodeId}\0${taskId}`. */
+  private readonly replicatedMissionInbox = new Map<
+    string,
+    SyncedMissionInboxSummary & { originNodeId: string }
+  >();
   /** Tail of the running `applyRemoteChanges` calls, which run one at a time. */
   private applyQueue: Promise<void> = Promise.resolve();
   private aliasedCopiesCarried: Promise<void> | null = null;
@@ -682,6 +1066,8 @@ export class MemorySyncBridge {
       this.store.ensureM2Tables();
       this.carryOverAliasedRows();
       this.loadPersistedPushedIds();
+      this.loadPersistedRevocations();
+      this.loadPersistedContinuityReplicas();
     }
     this.seedPushedIdsFromEngine();
   }
@@ -1080,14 +1466,245 @@ export class MemorySyncBridge {
     return { ed25519PublicKeyPem: pin.ed25519PublicKeyPem, sharedKey: key };
   }
 
-  revokeDevice(peerNodeId: string): boolean {
-    const revoked = this.syncEngine.revokePeer(peerNodeId);
+  revokeDevice(peerNodeId: string, reason = "Revoked by owner"): boolean {
+    const revoked = this.syncEngine.revokePeer(peerNodeId, reason);
     this.unpinPeer(peerNodeId);
     if (this.store.isOpen) {
       this.store.ensureM2Tables();
       this.writeSyncMeta(`revoked:${peerNodeId}`, "true");
+      this.persistRevocations();
     }
     return revoked;
+  }
+
+  /** Unpins and persists a peer revocation received via verified revocation epoch gossip. */
+  handleRemoteRevocation(record: SignedRevocationRecord): void {
+    this.unpinPeer(record.revokedNodeId);
+    if (this.store.isOpen) {
+      this.store.ensureM2Tables();
+      this.writeSyncMeta(`revoked:${record.revokedNodeId}`, "true");
+      this.persistRevocations();
+    }
+  }
+
+  /** Persists all current signed revocation records into sealed `sync_meta`. */
+  persistRevocations(): void {
+    if (!this.store.isOpen || !this.store.hasTable("sync_meta")) return;
+    const records = this.syncEngine.gossipRevocations();
+    this.writeSyncMeta(REVOCATION_RECORDS_META_KEY, JSON.stringify(records));
+  }
+
+  private loadPersistedRevocations(): void {
+    if (!this.store.isOpen || !this.store.hasTable("sync_meta")) return;
+    try {
+      const raw = this.readSyncMeta(REVOCATION_RECORDS_META_KEY);
+      if (!raw) return;
+      const parsed: unknown = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return;
+      const valid = parsed.filter((entry): entry is SignedRevocationRecord =>
+        isValidRevocationRecord(entry),
+      );
+      if (valid.length > 0) {
+        this.syncEngine.hydrateRevocationRecords(valid);
+      }
+    } catch {
+      // Ignore malformed persisted revocations; fail closed on any active engine revocation.
+    }
+  }
+
+  private loadPersistedContinuityReplicas(): void {
+    if (!this.store.isOpen || !this.store.hasTable("sync_meta")) return;
+    const loadMap = <T extends { originNodeId: string }>(
+      metaKey: string,
+      keyOf: (item: T) => string,
+      into: Map<string, T>,
+      validate: (item: unknown) => T | null,
+    ): void => {
+      try {
+        const raw = this.readSyncMeta(metaKey);
+        if (!raw) return;
+        const parsed: unknown = JSON.parse(raw);
+        if (!Array.isArray(parsed)) return;
+        for (const entry of parsed) {
+          const valid = validate(entry);
+          if (valid) into.set(keyOf(valid), valid);
+        }
+      } catch {
+        // Ignore malformed sealed continuity replica cache.
+      }
+    };
+
+    loadMap(
+      REPLICATED_COMPANION_STATE_META_KEY,
+      (item) => `${item.originNodeId}\u0000${item.key}`,
+      this.replicatedCompanionStates,
+      (entry) => {
+        if (!isRecord(entry) || typeof entry["originNodeId"] !== "string" || typeof entry["key"] !== "string") {
+          return null;
+        }
+        const parsed = parseSyncedCompanionState(entry, this.exclusionPolicy);
+        if (typeof parsed === "string") return null;
+        return { ...parsed, originNodeId: entry["originNodeId"], key: entry["key"] };
+      },
+    );
+
+    loadMap(
+      REPLICATED_OPEN_LOOPS_META_KEY,
+      (item) => `${item.originNodeId}\u0000${item.id}`,
+      this.replicatedOpenLoops,
+      (entry) => {
+        if (!isRecord(entry) || typeof entry["originNodeId"] !== "string" || typeof entry["id"] !== "string") {
+          return null;
+        }
+        const parsed = parseSyncedOpenLoop(entry, entry["id"], this.exclusionPolicy);
+        if (typeof parsed === "string") return null;
+        return { ...parsed, originNodeId: entry["originNodeId"] };
+      },
+    );
+
+    loadMap(
+      REPLICATED_MISSION_INBOX_META_KEY,
+      (item) => `${item.originNodeId}\u0000${item.taskId}`,
+      this.replicatedMissionInbox,
+      (entry) => {
+        if (!isRecord(entry) || typeof entry["originNodeId"] !== "string" || typeof entry["taskId"] !== "string") {
+          return null;
+        }
+        const parsed = parseSyncedMissionInboxSummary(entry, entry["taskId"], this.exclusionPolicy);
+        if (typeof parsed === "string") return null;
+        return { ...parsed, originNodeId: entry["originNodeId"] };
+      },
+    );
+  }
+
+  private persistContinuityReplicas(): void {
+    if (!this.store.isOpen || !this.store.hasTable("sync_meta")) return;
+    this.writeSyncMeta(
+      REPLICATED_COMPANION_STATE_META_KEY,
+      JSON.stringify([...this.replicatedCompanionStates.values()].slice(-MAX_REPLICATED_CONTINUITY_ENTRIES)),
+    );
+    this.writeSyncMeta(
+      REPLICATED_OPEN_LOOPS_META_KEY,
+      JSON.stringify([...this.replicatedOpenLoops.values()].slice(-MAX_REPLICATED_CONTINUITY_ENTRIES)),
+    );
+    this.writeSyncMeta(
+      REPLICATED_MISSION_INBOX_META_KEY,
+      JSON.stringify([...this.replicatedMissionInbox.values()].slice(-MAX_REPLICATED_CONTINUITY_ENTRIES)),
+    );
+  }
+
+  /**
+   * Publishes a clean, untainted `companion_state` continuity snapshot (`mood`, `energy`,
+   * `recentTopic`, `trustTier` — zero raw private prose) into the sync CRDT. Strictly blocks
+   * any `localOnly`, tainted, poisoned, excluded, or secret-bearing payload.
+   */
+  publishCompanionState(input: PublishCompanionStateInput): PublishContinuityResult {
+    const key = (input.key?.trim() || "current").slice(0, 120);
+    if (!CONTINUITY_ID_RE.test(key)) {
+      return { ok: false, reason: "Invalid companion_state key." };
+    }
+    const validated = parseSyncedCompanionState(input, this.exclusionPolicy);
+    if (typeof validated === "string") {
+      return { ok: false, reason: validated };
+    }
+    const updatedMs = Date.parse(validated.updatedAt);
+    const tsMs = Math.max(
+      Number.isFinite(updatedMs) ? Math.min(updatedMs, Date.now()) : Date.now(),
+      (this.syncEngine.get("companion_state", key)?.updatedAtMs ?? -1) + 1,
+    );
+    const record = this.syncEngine.put(key, "companion_state", validated, tsMs);
+    return { ok: true, record };
+  }
+
+  /**
+   * Publishes a clean, non-`localOnly` `open_loop` reminder/follow-up into the sync CRDT.
+   * Strictly blocks any `localOnly`, tainted, poisoned, excluded, or secret-bearing payload.
+   */
+  publishOpenLoop(input: PublishOpenLoopInput): PublishContinuityResult {
+    const key = input.id.trim();
+    if (!CONTINUITY_ID_RE.test(key)) {
+      return { ok: false, reason: "Invalid open_loop id." };
+    }
+    const candidate = {
+      ...input,
+      id: key,
+      status: input.status ?? "active",
+    };
+    const validated = parseSyncedOpenLoop(candidate, key, this.exclusionPolicy);
+    if (typeof validated === "string") {
+      return { ok: false, reason: validated };
+    }
+    const updatedMs = Date.parse(validated.updatedAt);
+    const tsMs = Math.max(
+      Number.isFinite(updatedMs) ? Math.min(updatedMs, Date.now()) : Date.now(),
+      (this.syncEngine.get("open_loop", key)?.updatedAtMs ?? -1) + 1,
+    );
+    const record = this.syncEngine.put(key, "open_loop", validated, tsMs);
+    return { ok: true, record };
+  }
+
+  /** Emits a CRDT tombstone removing an open loop this device previously published. */
+  deleteOpenLoop(id: string): SyncRecord {
+    const key = id.trim();
+    const tsMs = Math.max(
+      Date.now(),
+      (this.syncEngine.get("open_loop", key)?.updatedAtMs ?? 0) + 1,
+    );
+    return this.syncEngine.delete(key, "open_loop", tsMs);
+  }
+
+  /**
+   * Publishes a clean, untainted read-only mirrored `mission_inbox` summary into the sync CRDT.
+   * Strictly blocks any `localOnly`, tainted, poisoned, excluded, or secret-bearing payload.
+   */
+  publishMissionInboxSummary(input: PublishMissionInboxInput): PublishContinuityResult {
+    const key = input.taskId.trim();
+    if (!CONTINUITY_ID_RE.test(key)) {
+      return { ok: false, reason: "Invalid mission_inbox taskId." };
+    }
+    const candidate = {
+      ...input,
+      taskId: key,
+      summary: input.summary ?? "",
+      progress: input.progress ?? "",
+      readOnlyMirror: true as const,
+    };
+    const validated = parseSyncedMissionInboxSummary(candidate, key, this.exclusionPolicy);
+    if (typeof validated === "string") {
+      return { ok: false, reason: validated };
+    }
+    const updatedMs = Date.parse(validated.updatedAt);
+    const tsMs = Math.max(
+      Number.isFinite(updatedMs) ? Math.min(updatedMs, Date.now()) : Date.now(),
+      (this.syncEngine.get("mission_inbox", key)?.updatedAtMs ?? -1) + 1,
+    );
+    const record = this.syncEngine.put(key, "mission_inbox", validated, tsMs);
+    return { ok: true, record };
+  }
+
+  /** Emits a CRDT tombstone removing a mission inbox summary this device previously published. */
+  deleteMissionInboxSummary(taskId: string): SyncRecord {
+    const key = taskId.trim();
+    const tsMs = Math.max(
+      Date.now(),
+      (this.syncEngine.get("mission_inbox", key)?.updatedAtMs ?? 0) + 1,
+    );
+    return this.syncEngine.delete(key, "mission_inbox", tsMs);
+  }
+
+  /** Verified remote companion continuity snapshots received from paired PCs. */
+  getReplicatedCompanionStates(): Array<SyncedCompanionState & { originNodeId: string; key: string }> {
+    return [...this.replicatedCompanionStates.values()].map((item) => ({ ...item }));
+  }
+
+  /** Verified remote clean open loops received from paired PCs. */
+  getReplicatedOpenLoops(): Array<SyncedOpenLoop & { originNodeId: string }> {
+    return [...this.replicatedOpenLoops.values()].map((item) => ({ ...item }));
+  }
+
+  /** Verified remote read-only mirrored mission inbox summaries received from paired PCs. */
+  getReplicatedMissionInboxSummaries(): Array<SyncedMissionInboxSummary & { originNodeId: string }> {
+    return [...this.replicatedMissionInbox.values()].map((item) => ({ ...item }));
   }
 
   /** Pushes eligible local memory deltas and deletion tombstones into `PeerStateSyncEngine`. */
@@ -1425,10 +2042,19 @@ export class MemorySyncBridge {
     let rejected = 0;
     const rejections: SyncRecordIssue[] = [];
 
+    let continuityDirty = false;
     for (const rec of this.syncEngine.allRecords(true)) {
       if (rec.originNodeId === this.syncEngine.nodeId) continue;
       const namespace = rec.namespace;
-      if (namespace !== "memory" && namespace !== "episode") continue;
+      if (
+        namespace !== "memory" &&
+        namespace !== "episode" &&
+        namespace !== "companion_state" &&
+        namespace !== "open_loop" &&
+        namespace !== "mission_inbox"
+      ) {
+        continue;
+      }
       let outcome: ApplyOutcome;
       try {
         // Each version of a peer record is handled once. A copy this device forgot therefore
@@ -1439,7 +2065,13 @@ export class MemorySyncBridge {
           this.checkRecordTime(rec) ??
           (namespace === "memory"
             ? await this.applyOneRemoteMemory(rec)
-            : this.applyOneRemoteEpisode(rec));
+            : namespace === "episode"
+              ? this.applyOneRemoteEpisode(rec)
+              : namespace === "companion_state"
+                ? this.applyOneRemoteCompanionState(rec)
+                : namespace === "open_loop"
+                  ? this.applyOneRemoteOpenLoop(rec)
+                  : this.applyOneRemoteMissionInbox(rec));
         if (outcome.kind !== "rejected" || outcome.final) {
           this.markAppliedVersion(rec.originNodeId, rec.key, rec.updatedAtMs, namespace);
         }
@@ -1459,10 +2091,73 @@ export class MemorySyncBridge {
         this.logRejection(issue);
       } else if (outcome.kind === "applied") {
         applied += 1;
+        if (
+          namespace === "companion_state" ||
+          namespace === "open_loop" ||
+          namespace === "mission_inbox"
+        ) {
+          continuityDirty = true;
+        }
       }
     }
 
+    if (continuityDirty) {
+      this.persistContinuityReplicas();
+    }
+
     return { applied, rejected, rejections };
+  }
+
+  private applyOneRemoteCompanionState(rec: SyncRecord): ApplyOutcome {
+    const mapKey = `${rec.originNodeId}\u0000${rec.key}`;
+    if (rec.deleted) {
+      return this.replicatedCompanionStates.delete(mapKey) ? { kind: "applied" } : { kind: "noop" };
+    }
+    if (!CONTINUITY_ID_RE.test(rec.key)) {
+      return { kind: "rejected", reason: "Invalid companion_state key.", final: true };
+    }
+    const parsed = parseSyncedCompanionState(rec.value, this.exclusionPolicy);
+    if (typeof parsed === "string") {
+      return { kind: "rejected", reason: parsed, final: true };
+    }
+    this.replicatedCompanionStates.set(mapKey, {
+      ...parsed,
+      originNodeId: rec.originNodeId,
+      key: rec.key,
+    });
+    return { kind: "applied" };
+  }
+
+  private applyOneRemoteOpenLoop(rec: SyncRecord): ApplyOutcome {
+    const mapKey = `${rec.originNodeId}\u0000${rec.key}`;
+    if (rec.deleted) {
+      return this.replicatedOpenLoops.delete(mapKey) ? { kind: "applied" } : { kind: "noop" };
+    }
+    const parsed = parseSyncedOpenLoop(rec.value, rec.key, this.exclusionPolicy);
+    if (typeof parsed === "string") {
+      return { kind: "rejected", reason: parsed, final: true };
+    }
+    this.replicatedOpenLoops.set(mapKey, {
+      ...parsed,
+      originNodeId: rec.originNodeId,
+    });
+    return { kind: "applied" };
+  }
+
+  private applyOneRemoteMissionInbox(rec: SyncRecord): ApplyOutcome {
+    const mapKey = `${rec.originNodeId}\u0000${rec.key}`;
+    if (rec.deleted) {
+      return this.replicatedMissionInbox.delete(mapKey) ? { kind: "applied" } : { kind: "noop" };
+    }
+    const parsed = parseSyncedMissionInboxSummary(rec.value, rec.key, this.exclusionPolicy);
+    if (typeof parsed === "string") {
+      return { kind: "rejected", reason: parsed, final: true };
+    }
+    this.replicatedMissionInbox.set(mapKey, {
+      ...parsed,
+      originNodeId: rec.originNodeId,
+    });
+    return { kind: "applied" };
   }
 
   /**
@@ -1561,7 +2256,7 @@ export class MemorySyncBridge {
   private lastAppliedVersion(
     originNodeId: string,
     key: string,
-    namespace: "memory" | "episode" | "offline_turn" = "memory",
+    namespace: SyncAppliedNamespace = "memory",
   ): number | null {
     if (this.store.isOpen && this.store.hasTable("sync_applied")) {
       return this.readAppliedVersion(namespace, this.nodeKey(originNodeId), this.recordKeyOf(key));
@@ -1574,7 +2269,7 @@ export class MemorySyncBridge {
     originNodeId: string,
     key: string,
     updatedAtMs: number,
-    namespace: "memory" | "episode" | "offline_turn" = "memory",
+    namespace: SyncAppliedNamespace = "memory",
   ): void {
     if (this.store.isOpen && this.store.hasTable("sync_applied")) {
       this.writeAppliedVersion(namespace, originNodeId, this.recordKeyOf(key), key, updatedAtMs);
@@ -1792,15 +2487,11 @@ export class MemorySyncBridge {
       ? val["tags"].filter((t): t is string => typeof t === "string")
       : [];
 
-    if (
-      val["tainted"] === true ||
-      val["trust"] === "untrusted" ||
-      val["classification"] === "local-only" ||
-      val["connectorKind"] !== undefined ||
-      val["provenanceClass"] === "outside_tainted" ||
-      tags.includes("connector")
-    ) {
-      return reject("Record is marked untrusted, tainted, local-only, or connector-sourced.");
+    const taintReason = detectForbiddenSyncTaint(val);
+    if (taintReason || tags.includes("connector")) {
+      return reject(
+        taintReason ?? "Record is marked untrusted, tainted, local-only, or connector-sourced.",
+      );
     }
 
     const reason = typeof val["reason"] === "string" ? val["reason"] : undefined;

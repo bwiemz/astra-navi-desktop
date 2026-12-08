@@ -20,6 +20,11 @@ import {
   parseSyncEndpointTarget,
   type PeerStateSyncEngine,
 } from "../peerSync.ts";
+import {
+  requestPinnedTailscaleHttps,
+  type PinnedTailscaleConnectOptions,
+  type TailscaleLookupAllFn,
+} from "../tailscaleMesh.ts";
 import { isPrivateLanHost } from "../workerMesh.ts";
 import { nodeIdMatchesKey, SYNC_NODE_ID_RE, type MemorySyncBridge } from "./memorySyncBridge.ts";
 
@@ -157,7 +162,13 @@ interface PendingJoinSession {
   responder: z.infer<typeof PairResponseSchema>;
   endpoint: string;
   tlsCertSha256?: string;
+  tailscaleOptions?: SyncTailscaleTransportOptions;
   expiresAtMs: number;
+}
+
+export interface SyncTailscaleTransportOptions {
+  lookupAll?: TailscaleLookupAllFn;
+  createConnection?: (options: PinnedTailscaleConnectOptions) => TLSSocket;
 }
 
 type SendJson = (status: number, body: unknown) => void;
@@ -170,6 +181,8 @@ export interface SyncPairingDeps {
   listenerUrl: () => string | null;
   /** Optional callback fired whenever active code or pending incoming/outgoing pairing state changes. */
   onStateChange?: () => void;
+  /** Optional Tailscale resolver/dialer overrides for deterministic `*.ts.net` tests. */
+  tailscaleOptions?: SyncTailscaleTransportOptions;
   now?: () => number;
   ttlMs?: number;
 }
@@ -407,6 +420,7 @@ export function postSyncJson(
   body: unknown,
   timeoutMs: number,
   tlsCertSha256?: string,
+  tailscaleOptions?: SyncTailscaleTransportOptions,
 ): Promise<{ status: number; json: unknown }> {
   const target = parseSyncEndpointTarget(endpoint, tlsCertSha256);
   if (!target.ok) {
@@ -414,6 +428,40 @@ export function postSyncJson(
   }
   const url = new URL(path, target.normalizedEndpoint);
   const payload = JSON.stringify(body);
+  if (target.isTailscaleMagicDns) {
+    const pin = target.tlsCertSha256;
+    if (target.protocol !== "https:" || !pin) {
+      return Promise.reject(
+        new Error(
+          `Refused Tailscale MagicDNS pairing target "${target.host}": strictly requires pinned https://.`,
+        ),
+      );
+    }
+    return requestPinnedTailscaleHttps({
+      endpointUrl: `https://${target.host}:${target.port}${url.pathname}`,
+      expectedCertSha256: pin,
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(payload),
+      },
+      body: payload,
+      timeoutMs,
+      maxResponseBytes: MAX_BODY_BYTES,
+      ...(tailscaleOptions?.lookupAll ? { lookupAll: tailscaleOptions.lookupAll } : {}),
+      ...(tailscaleOptions?.createConnection
+        ? { createConnection: tailscaleOptions.createConnection }
+        : {}),
+    }).then((resp) => {
+      let json: unknown = null;
+      try {
+        json = JSON.parse(resp.text);
+      } catch {
+        // Not JSON: leave json null so the caller reports the HTTP status instead.
+      }
+      return { status: resp.statusCode, json };
+    });
+  }
   const expectedPin = target.tlsCertSha256 ? Buffer.from(target.tlsCertSha256, "hex") : null;
 
   return new Promise((resolvePost, rejectPost) => {
@@ -588,8 +636,9 @@ function postJson(
   body: unknown,
   timeoutMs: number,
   tlsCertSha256?: string,
+  tailscaleOptions?: SyncTailscaleTransportOptions,
 ): Promise<{ status: number; json: unknown }> {
-  return postSyncJson(endpoint, path, body, timeoutMs, tlsCertSha256);
+  return postSyncJson(endpoint, path, body, timeoutMs, tlsCertSha256, tailscaleOptions);
 }
 
 /**
@@ -1254,6 +1303,7 @@ export class SyncPairing {
     label?: string;
     timeoutMs?: number;
     tlsCertSha256?: string;
+    tailscaleOptions?: SyncTailscaleTransportOptions;
   }): Promise<PendingOutgoingPairing> {
     const parsedTarget = parseSyncEndpointTarget(input.endpoint, input.tlsCertSha256);
     if (!parsedTarget.ok) {
@@ -1281,12 +1331,14 @@ export class SyncPairing {
       sign: (payload) => bridge.signAsThisDevice(payload),
     });
     const timeoutMs = input.timeoutMs ?? 10_000;
+    const tailscaleOptions = input.tailscaleOptions ?? this.deps.tailscaleOptions;
     const answer = await postJson(
       endpoint,
       "/sync/pair",
       body,
       timeoutMs,
       parsedTarget.tlsCertSha256,
+      tailscaleOptions,
     );
     if (answer.status !== 200) {
       throw new Error(`Pairing refused: ${reasonOf(answer)}`);
@@ -1319,6 +1371,7 @@ export class SyncPairing {
       responder,
       endpoint,
       ...(parsedTarget.tlsCertSha256 ? { tlsCertSha256: parsedTarget.tlsCertSha256 } : {}),
+      ...(tailscaleOptions ? { tailscaleOptions } : {}),
       expiresAtMs,
     };
     this.notifyState();
@@ -1343,7 +1396,7 @@ export class SyncPairing {
     this.notifyState();
 
     const { engine, bridge } = this.deps.ensureSync();
-    const { codeKey, request: body, responder, endpoint, tlsCertSha256 } = pending;
+    const { codeKey, request: body, responder, endpoint, tlsCertSha256, tailscaleOptions } = pending;
     const conflict = this.conflictWithPaired(bridge, responder);
     if (conflict) throw new Error(conflict);
 
@@ -1390,6 +1443,7 @@ export class SyncPairing {
             confirmation,
             timeoutMs,
             tlsCertSha256,
+            tailscaleOptions ?? this.deps.tailscaleOptions,
           );
         } catch (error) {
           confirmUnanswered = error;
@@ -1456,6 +1510,7 @@ export class SyncPairing {
     timeoutMs?: number;
     confirmWaitMs?: number;
     tlsCertSha256?: string;
+    tailscaleOptions?: SyncTailscaleTransportOptions;
   }): Promise<PairedDeviceInfo> {
     const pending = await this.startJoin(input);
     return this.confirmJoin(pending.ticket, {
