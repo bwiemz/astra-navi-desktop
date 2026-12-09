@@ -5142,7 +5142,7 @@ export function registerWorkspaceWorkflowSubsystem(
         statePath: join(dataDir, "durable-execution.json"),
         encryptedStore,
         sealedName: SEALED_DURABLE_EXECUTION_FILE,
-        leaseGuard: () => daemon.getMissionLeaseManager(),
+        leaseGuard: () => daemon.getActiveMissionLeaseManager(),
         multiPcRequireLease: () => daemon.getConfigStore().value.wave2.lanPeers.length > 0,
       });
     }

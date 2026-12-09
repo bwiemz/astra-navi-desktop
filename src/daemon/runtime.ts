@@ -1136,6 +1136,9 @@ export class AstraDaemon {
   getMissionLeaseManager() {
     return this.syncConnectors.getMissionLeaseManager();
   }
+  getActiveMissionLeaseManager() {
+    return this.syncConnectors.getActiveMissionLeaseManager();
+  }
   getUniversalClipboard() {
     return this.syncConnectors.getUniversalClipboard();
   }
@@ -4388,7 +4391,7 @@ export class AstraDaemon {
           locked: this.isLocked() || this.screenLocked,
         }),
         workspaceDir: workspace,
-        leaseGuard: () => this.syncConnectors.getMissionLeaseManager(),
+        leaseGuard: () => this.syncConnectors.getActiveMissionLeaseManager(),
         multiPcRequireLease: () => this.config.value.wave2.lanPeers.length > 0,
         ...(this.resourceGovernor ? { resourceGovernor: this.resourceGovernor } : {}),
         onSubWorkerTaint: (event) => {

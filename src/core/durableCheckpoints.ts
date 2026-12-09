@@ -2244,8 +2244,9 @@ export class DurableExecutionStore {
     epoch?: number;
     requireActiveLease?: boolean;
   }): Promise<void> {
+    if (!input.missionId) return;
     const leaseGuard = this.resolveLeaseGuard();
-    if (!leaseGuard || !input.missionId) return;
+    if (!leaseGuard) return;
     await leaseGuard.ensureLoaded();
     leaseGuard.assertCanExecuteAction({
       missionId: input.missionId,
@@ -2257,13 +2258,19 @@ export class DurableExecutionStore {
   }
 
   private async checkLeaseForReplay(
-    leaseGuard: DurableLeaseExecutionGuard | null,
+    leaseGuardOrResolver:
+      | DurableLeaseExecutionGuard
+      | null
+      | (() => DurableLeaseExecutionGuard | null),
     requireActiveLease: boolean,
     missionId: string | undefined,
     stepId: string,
     actionDigest: string,
   ): Promise<{ allowed: true } | { allowed: false; reason: string }> {
-    if (!leaseGuard || !missionId) return { allowed: true };
+    if (!missionId) return { allowed: true };
+    const leaseGuard =
+      typeof leaseGuardOrResolver === "function" ? leaseGuardOrResolver() : leaseGuardOrResolver;
+    if (!leaseGuard) return { allowed: true };
     try {
       await leaseGuard.ensureLoaded();
       leaseGuard.assertCanExecuteAction({
@@ -2303,7 +2310,13 @@ export class DurableExecutionStore {
     const nowIso = this.now().toISOString();
     const runFilter = options.runIds ? new Set(options.runIds) : null;
     const jobFilter = options.jobIds ? new Set(options.jobIds) : null;
-    const leaseGuard = this.resolveLeaseGuard(options.leaseGuard);
+    let cachedLeaseGuard: DurableLeaseExecutionGuard | null | undefined;
+    const leaseGuard = (): DurableLeaseExecutionGuard | null => {
+      if (cachedLeaseGuard === undefined) {
+        cachedLeaseGuard = this.resolveLeaseGuard(options.leaseGuard);
+      }
+      return cachedLeaseGuard;
+    };
     const requireActiveLease = this.resolveRequireActiveLease(options.requireActiveLease);
 
     const items: ReconciledItem[] = [];
