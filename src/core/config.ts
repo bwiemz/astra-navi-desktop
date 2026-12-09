@@ -149,6 +149,38 @@ export const ConfigSchema = z.object({
           enableMtp: z.boolean().default(false),
           cpuMoeLayers: z.number().int().min(1).max(256).nullable().default(null),
           parallelSlots: z.number().int().min(1).max(8).default(1),
+          rpcTunnels: z
+            .array(
+              z.discriminatedUnion("mode", [
+                z.object({
+                  id: z.string().max(80).optional(),
+                  mode: z.literal("mtls"),
+                  fullMirrorTrusted: z.boolean(),
+                  remoteHost: z.string().min(1).max(255),
+                  remotePort: z.number().int().min(1).max(65535),
+                  localEndpoint: z.string().max(120).optional(),
+                  expectedServerCertSha256: z.string().min(1).max(128),
+                  clientCertPem: z.string().min(1).max(16_384),
+                  clientKeyPem: z.string().min(1).max(16_384),
+                  caCertPem: z.string().max(16_384).optional(),
+                  connectTimeoutMs: z.number().int().min(100).max(60_000).optional(),
+                }),
+                z.object({
+                  id: z.string().max(80).optional(),
+                  mode: z.literal("ssh"),
+                  fullMirrorTrusted: z.boolean(),
+                  remoteHost: z.string().min(1).max(255),
+                  sshPort: z.number().int().min(1).max(65535).optional(),
+                  localEndpoint: z.string().min(1).max(120),
+                  remoteLoopbackTarget: z.string().min(1).max(120),
+                  strictHostKeyChecking: z.boolean(),
+                  expectedHostKeyFingerprint: z.string().max(160).optional(),
+                  sshUser: z.string().max(120).optional(),
+                }),
+              ]),
+            )
+            .max(8)
+            .optional(),
         })
         .optional(),
     })

@@ -393,7 +393,7 @@ export class AvatarStudioViewport {
       const targetRig = this.loadedRig2d ?? bundled.canonicalManifest;
       const legacy = toLayeredSpriteRigManifest(targetRig);
       const loadAsset =
-        this.loadedRig2d === null
+        this.loadedRig2d === null || this.loadedRig2d.rigId === bundled.canonicalManifest.rigId
           ? createInlineSvg2DAssetLoader(bundled.svgByRelPath)
           : undefined;
       this.renderer2d = new Canvas2DAvatarRenderer({
@@ -421,7 +421,13 @@ export class AvatarStudioViewport {
       this.injectedCtx2d !== undefined
         ? this.injectedCtx2d
         : acquireDedicated2DContext(this.canvas2d);
-    const renderer = new Canvas2DAvatarRenderer({ ctx, loadAsset });
+    const bundled = getBundledSample2DRig();
+    const effectiveLoadAsset =
+      loadAsset ??
+      (rig.rigId === bundled.canonicalManifest.rigId
+        ? createInlineSvg2DAssetLoader(bundled.svgByRelPath)
+        : undefined);
+    const renderer = new Canvas2DAvatarRenderer({ ctx, loadAsset: effectiveLoadAsset });
     await renderer.load(toLayeredSpriteRigManifest(rig)).catch(() => undefined);
     this.renderer2d = renderer;
     this.loadedAssetName = rig.name;

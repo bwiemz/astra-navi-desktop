@@ -25,7 +25,10 @@ import {
   type AvatarStudioViewportSnapshot,
   type StageContextYieldHook,
 } from "../avatarStudio/studioViewport.ts";
-import { getBundledCanonical2DRig } from "../bundled2dRig.ts";
+import {
+  createInlineSvg2DAssetLoader,
+  getBundledSample2DRig,
+} from "../bundled2dRig.ts";
 
 /**
  * Phase 6 (`EM-9`): Creator-Grade 3D/2D Avatar Studio & 1-Click Data-Only MIT `.anpack`
@@ -683,7 +686,8 @@ export function mountAvatarStudioPanel(
   });
 
   loadSample2dBtn.addEventListener("click", () => {
-    const bundledRig = getBundledCanonical2DRig();
+    const bundledSample = getBundledSample2DRig();
+    const bundledRig = bundledSample.canonicalManifest;
     useBundledSample2dRig = true;
     currentMode = "2d";
     modeSelect.value = "2d";
@@ -695,7 +699,7 @@ export function mountAvatarStudioPanel(
     });
     renderDiagnosticsAndMappings();
     void viewport
-      .load2dRig(bundledRig)
+      .load2dRig(bundledRig, createInlineSvg2DAssetLoader(bundledSample.svgByRelPath))
       .then(() => {
         syncYieldBadge();
         statusLine.textContent =

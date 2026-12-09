@@ -544,6 +544,15 @@ export interface ConfigRedactionSource {
       modelPath?: string | null;
       mmprojPath?: string | null;
       binaryPath?: string | null;
+      rpcTunnels?: readonly {
+        remoteHost?: string | null;
+        expectedServerCertSha256?: string | null;
+        clientCertPem?: string | null;
+        clientKeyPem?: string | null;
+        caCertPem?: string | null;
+        expectedHostKeyFingerprint?: string | null;
+        sshUser?: string | null;
+      }[];
     } | null;
   };
   sight?: {
@@ -758,6 +767,13 @@ export function collectConfigRedactionLists(
     config.inference?.apiKey,
     config.inference?.managedLlamaServer?.bearerToken,
     config.inference?.managedLlamaServer?.authToken,
+    ...(config.inference?.managedLlamaServer?.rpcTunnels ?? []).flatMap((t) => [
+      t?.clientKeyPem,
+      t?.clientCertPem,
+      t?.caCertPem,
+      t?.expectedServerCertSha256,
+      t?.expectedHostKeyFingerprint,
+    ]),
     config.providers?.openai?.apiKey,
     config.providers?.anthropic?.apiKey,
     config.providers?.gemini?.apiKey,
@@ -827,6 +843,10 @@ export function collectConfigRedactionLists(
     config.inference?.managedLlamaServer?.modelPath,
     config.inference?.managedLlamaServer?.mmprojPath,
     config.inference?.managedLlamaServer?.binaryPath,
+    ...(config.inference?.managedLlamaServer?.rpcTunnels ?? []).flatMap((t) => [
+      nonLoopbackHost(t?.remoteHost),
+      t?.sshUser,
+    ]),
     config.sight?.visionEndpoint,
     config.sight?.llamaServerPath,
     ...lanTtsSources.flatMap((src) => [src.endpointUrl, src.baseUrl, nonLoopbackHost(src.host)]),

@@ -576,6 +576,7 @@ export class AstraDaemon {
   private osEventBusFocusUnsub: (() => void) | null = null;
   private episodicOsBusUnsub: (() => void) | null = null;
   private lastFocusCompanyActive = false;
+  private screenLocked = false;
   private attentionArbiter: AttentionArbiter | null = null;
   private openLoops: OpenLoopTracker | null = null;
   private dailyRituals: DailyRitualsManager | null = null;
@@ -1092,7 +1093,23 @@ export class AstraDaemon {
     return this.ambientContinuity.getLongBuildTracker();
   }
   setP6Locked(locked: boolean): void {
-    this.ambientContinuity.setLocked(locked);
+    const next = Boolean(locked);
+    this.screenLocked = next;
+    this.ambientContinuity.setLocked(next);
+    if (next) {
+      this.missions?.handleVaultLock();
+      void killActiveWorkflows("screen-lock").catch(() => undefined);
+      this.vaultRagIndex = null;
+      this.vaultRagRootsKey = "";
+    }
+  }
+  killSyncHandsOff(off: boolean): void {
+    this.ambientContinuity.setHandsOff(off);
+    if (off) {
+      this.missions?.abortAllSubWorkers("hands-off");
+      this.vaultRagIndex = null;
+      this.vaultRagRootsKey = "";
+    }
   }
   getCalmProactivityFabric(): CalmProactivityFabricHandle | null {
     return this.calmFabric;
@@ -1687,12 +1704,12 @@ export class AstraDaemon {
   async setHandsOff(off: boolean): Promise<void> {
     let workflowKillPromise: Promise<unknown> | null = null;
     if (off) {
-      // Synchronous <1ms kill-switch for scoped capability grants & active WASM workflows before async I/O (`SA-5b` / `P6-4`).
+      // Synchronous <1ms kill-switch for scoped capability grants, sub-workers, vault index & active WASM workflows before async I/O (`SA-5b` / `P6`).
       this.safetyHandle?.grantStore.revokeAll("hands-off");
       this.brain?.revokeAllGrants("hands-off");
       workflowKillPromise = killActiveWorkflows("hands-off").catch(() => undefined);
     }
-    this.ambientContinuity.setHandsOff(off);
+    this.killSyncHandsOff(off);
     this.acousticEventLoop?.setHandsOff(off);
     this.reach?.station?.setHandsOff(off);
     this.ipcServer?.getBinaryAudioPlane()?.setHandsOff(off);
@@ -2595,7 +2612,7 @@ export class AstraDaemon {
         this.ipcServer?.broadcastEvent("stage:focus-company", { active: deepFocus });
       }
       if (change.snapshot.screenLocked !== change.previous?.screenLocked) {
-        this.ambientContinuity.setLocked(change.snapshot.screenLocked || this.isLocked());
+        this.setP6Locked(change.snapshot.screenLocked || this.isLocked());
       }
       void this.ambientContinuity.onAttentionTransition(state).catch(() => undefined);
       if (change.snapshot.screenLocked && !change.previous?.screenLocked && this.handoffContinuity) {
@@ -4313,26 +4330,40 @@ export class AstraDaemon {
       },
     });
 
-    this.missions = new MissionControl(workspace, (mission) => {
-      const outcome =
-        mission.state === "succeeded"
-          ? "finished successfully"
-          : mission.state === "stopped"
-            ? "was stopped"
-            : "failed";
-      this.calmFabric?.buildWatcher.observeMission(mission);
-      this.initiative?.raise({
-        kind: "mission",
-        requested: true,
-        outsideText: true,
-        text: `The background job "${mission.title}" ${outcome}. The end of its output: ${mission.output.slice(-600) || "(nothing)"}`,
-        plain: `The background job "${mission.title}" ${outcome}.`,
-      });
-      this.uiBridge.onStageReaction?.(
-        mission.state === "succeeded" ? "mission-finished" : "mission-failed",
-        mission.title,
-      );
-    });
+    this.missions = new MissionControl(
+      workspace,
+      (mission) => {
+        const outcome =
+          mission.state === "succeeded"
+            ? "finished successfully"
+            : mission.state === "stopped"
+              ? "was stopped"
+              : "failed";
+        this.calmFabric?.buildWatcher.observeMission(mission);
+        this.initiative?.raise({
+          kind: "mission",
+          requested: true,
+          outsideText: true,
+          text: `The background job "${mission.title}" ${outcome}. The end of its output: ${mission.output.slice(-600) || "(nothing)"}`,
+          plain: `The background job "${mission.title}" ${outcome}.`,
+        });
+        this.uiBridge.onStageReaction?.(
+          mission.state === "succeeded" ? "mission-finished" : "mission-failed",
+          mission.title,
+        );
+      },
+      {
+        getSafetyState: () => ({
+          handsOff: this.config.value.handsOff === true,
+          locked: this.isLocked() || this.screenLocked,
+        }),
+        workspaceDir: workspace,
+        ...(this.resourceGovernor ? { resourceGovernor: this.resourceGovernor } : {}),
+        onSubWorkerTaint: (event) => {
+          this.brain?.noteSubWorkerTaint(event.taint, event.source);
+        },
+      },
+    );
 
     this.approvalDesk = new ApprovalDesk({
       showAtPc: (card, sensitive, signal) => {

@@ -1,9 +1,7 @@
 import { constants as fsConstants } from "node:fs";
-import { lstat } from "node:fs/promises";
-import { basename, dirname, extname, resolve } from "node:path";
+import { basename, extname } from "node:path";
 import { ipcMain } from "electron";
 import { openNoFollow } from "../../core/noFollowOpen.ts";
-import { isNetworkPath } from "../../core/pathIdentity.ts";
 import { dataDir as defaultDataDir } from "../../core/paths.ts";
 import {
   AVATAR_STUDIO_EMOTES,
@@ -39,7 +37,6 @@ import type { Rig2dManifest } from "../../shared/rig2dSchema.ts";
 
 const ALLOWED_INSPECT_EXTENSIONS: ReadonlySet<string> = new Set([".vrm", ".pmx", ".glb", ".json"]);
 const MAX_INSPECT_FILE_BYTES = 128 * 1024 * 1024;
-const DARWIN_SYSTEM_ROOT_SYMLINKS: ReadonlySet<string> = new Set(["/var", "/tmp", "/etc"]);
 
 export interface StageContextYieldCallbacks {
   onYield?(req: { yield: true; reason: string; sessionId: string }): void;
@@ -121,34 +118,21 @@ export interface AvatarStudioIpcDeps {
   validateAnpack?(packDir: string): Promise<AvatarStudioExportResultView>;
 }
 
-async function readSafeLocalAvatarFile(rawPath: string): Promise<{ bytes: Buffer; filename: string }> {
-  const trimmed = rawPath.trim();
-  if (!trimmed || trimmed.includes("\0")) {
-    throw new Error("Avatar file path is required.");
-  }
-  if (isNetworkPath(trimmed, "win32") || isNetworkPath(trimmed)) {
-    throw new Error("Refused network or UNC avatar file path.");
-  }
-  const resolved = resolve(trimmed);
+async function readSafeLocalAvatarFile(
+  rawPath: string,
+  sealedDataDir?: string,
+): Promise<{ bytes: Buffer; filename: string }> {
+  const { assertPathOutsideSealedDataDir } = await import("../../core/avatarStudioExport.ts");
+  const resolved = await assertPathOutsideSealedDataDir(
+    rawPath,
+    sealedDataDir,
+    "Avatar Studio inspect source",
+  );
   const ext = extname(resolved).toLowerCase();
   if (!ALLOWED_INSPECT_EXTENSIONS.has(ext)) {
     throw new Error(
       `Unsupported avatar source extension "${ext || "(none)"}" — expected .vrm, .pmx, .glb, or .json.`,
     );
-  }
-  let cur = resolved;
-  for (;;) {
-    const info = await lstat(cur).catch(() => null);
-    if (info?.isSymbolicLink()) {
-      const isDarwinSystemRoot =
-        process.platform === "darwin" && DARWIN_SYSTEM_ROOT_SYMLINKS.has(cur);
-      if (!isDarwinSystemRoot) {
-        throw new Error(`Refused symlink avatar source path "${cur}".`);
-      }
-    }
-    const parent = dirname(cur);
-    if (parent === cur) break;
-    cur = parent;
   }
   const fh = await openNoFollow(resolved, fsConstants.O_RDONLY);
   try {
@@ -297,7 +281,8 @@ export function registerAvatarStudioIpc(
       );
 
       if (filePath) {
-        const { bytes, filename } = await readSafeLocalAvatarFile(filePath);
+        const sealedDataDir = deps.dataDir?.() ?? defaultDataDir();
+        const { bytes, filename } = await readSafeLocalAvatarFile(filePath, sealedDataDir);
         return autoMapAvatarFromBytes(bytes, {
           filename,
           rig2dSource: "third-party-anpack",
@@ -532,7 +517,8 @@ export function registerAvatarStudioIpc(
       }
       if (deps.validateAnpack) return deps.validateAnpack(packDir);
       const { validateAvatarStudioAnpack } = await import("../../core/avatarStudioExport.ts");
-      const res = await validateAvatarStudioAnpack(packDir);
+      const sealedDataDir = deps.dataDir?.() ?? defaultDataDir();
+      const res = await validateAvatarStudioAnpack(packDir, { sealedDataDir });
       return {
         ok: res.ok,
         outDir: res.packDir,

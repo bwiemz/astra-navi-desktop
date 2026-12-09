@@ -836,6 +836,24 @@ const bridge: SettingsBridge = {
         "settings:avatar-studio-stage-yield-status",
       ) as Promise<AvatarStudioStageYieldState>,
   },
+  liveConnectors: {
+    status: () => ipcRenderer.invoke("settings:live-connectors-status"),
+    configure: (req: Record<string, unknown>) =>
+      ipcRenderer.invoke("settings:live-connectors-configure", req),
+    emailQuery: (req: Record<string, unknown>) =>
+      ipcRenderer.invoke("settings:live-email-query", req),
+    emailCreateDraft: (req: Record<string, unknown>) =>
+      ipcRenderer.invoke("settings:live-email-create-draft", req),
+    caldavUpcoming: (req?: Record<string, unknown>) =>
+      ipcRenderer.invoke("settings:live-caldav-upcoming", req ?? {}),
+    githubTriage: (req: Record<string, unknown>) =>
+      ipcRenderer.invoke("settings:live-github-triage", req),
+    vaultIndex: (req?: Record<string, unknown>) =>
+      ipcRenderer.invoke("settings:live-vault-index", req ?? {}),
+    vaultSearch: (req: Record<string, unknown>) =>
+      ipcRenderer.invoke("settings:live-vault-search", req),
+    vaultClear: () => ipcRenderer.invoke("settings:live-vault-clear"),
+  },
 };
 
 contextBridge.exposeInMainWorld("aichanSettings", bridge);

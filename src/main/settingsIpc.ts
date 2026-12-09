@@ -421,6 +421,8 @@ export interface SettingsController {
   setPhoneLink(on: boolean): void;
   setCanAskPassword(can: boolean): void;
   setGameModeYield(active: boolean): void;
+  notifyHandsOff(active: boolean): void;
+  notifyVaultLocked(locked: boolean): void;
 }
 
 export function createSettingsController(deps: SettingsIpcDeps): SettingsController {
@@ -1594,6 +1596,32 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             },
           }
         : {}),
+      ...(patch.ambientPresence !== undefined
+        ? {
+            ambientPresence: (() => {
+              const cur = config.value.ambientPresence;
+              const p = patch.ambientPresence;
+              const nextToken =
+                p.clearHomeAssistantToken === true
+                  ? ""
+                  : typeof p.homeAssistantToken === "string" && p.homeAssistantToken.trim().length > 0
+                    ? p.homeAssistantToken.trim()
+                    : cur.homeAssistantToken;
+              return {
+                ...cur,
+                ...(p.enabled !== undefined ? { enabled: p.enabled } : {}),
+                ...(p.homeAssistantUrl !== undefined
+                  ? { homeAssistantUrl: p.homeAssistantUrl.trim() }
+                  : {}),
+                homeAssistantToken: nextToken,
+                ...(p.certSha256 !== undefined ? { certSha256: p.certSha256.trim() } : {}),
+                ...(p.scenes !== undefined ? { scenes: { ...cur.scenes, ...p.scenes } } : {}),
+                ...(p.debounceMs !== undefined ? { debounceMs: p.debounceMs } : {}),
+                ...(p.hysteresisMs !== undefined ? { hysteresisMs: p.hysteresisMs } : {}),
+              };
+            })(),
+          }
+        : {}),
       ...(patch.hardware !== undefined
         ? {
             hardware: {
@@ -2505,6 +2533,12 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     setGameModeYield: (active) => {
       settingsGameModeYield = Boolean(active);
       settingsSurfaceController?.setGameModeYield(settingsGameModeYield);
+    },
+    notifyHandsOff: (active) => {
+      connectorsSyncHandle?.notifyHandsOff(Boolean(active));
+    },
+    notifyVaultLocked: (locked) => {
+      connectorsSyncHandle?.notifyVaultLocked(Boolean(locked));
     },
   };
 }

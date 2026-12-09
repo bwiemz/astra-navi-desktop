@@ -585,29 +585,74 @@ export async function assertSafeAvatarStudioExportDir(
   return resolvedOutDir;
 }
 
-async function readRegularSourceFileNoFollow(filePath: string, maxBytes = 64 * 1024 * 1024): Promise<Buffer> {
-  const trimmed = filePath.trim();
+/**
+ * Strictly verifies that `rawPath` is a safe local path strictly OUTSIDE Astra's sealed
+ * `dataDir` and traverses ZERO symlinks (blocking both direct `dataDir` reads/scans and
+ * symlink-into-`dataDir` escapes BEFORE opening, statting, or listing any path inside `dataDir`).
+ */
+export async function assertPathOutsideSealedDataDir(
+  rawPath: string,
+  sealedDataDir?: string,
+  label = "Avatar Studio path",
+): Promise<string> {
+  const trimmed = rawPath.trim();
   if (!trimmed || trimmed.includes("\0")) {
-    throw new Error("Source file path must be non-empty.");
+    throw new Error(`${label} is required.`);
   }
   if (isNetworkPath(trimmed, "win32") || isNetworkPath(trimmed)) {
-    throw new Error("Network or UNC source paths are not allowed.");
+    throw new Error(`Refused network or UNC ${label}.`);
   }
+  const normalizedRaw = trimmed.replace(/\\/g, "/");
+  if (normalizedRaw.split("/").some((seg) => seg === "..")) {
+    throw new Error(`Refused path traversal ("..") in ${label}.`);
+  }
+
   const resolved = resolve(trimmed);
+  const effectiveDataDir = resolve(sealedDataDir?.trim() || defaultDataDir());
+
+  if (await isInsideDataDir(resolved, effectiveDataDir)) {
+    throw new Error(`Refused ${label} inside Astra's sealed data folder (dataDir).`);
+  }
+
   let cur = resolved;
+  let deepestExisting: string | null = null;
   for (;;) {
     const info = await lstat(cur).catch(() => null);
-    if (info?.isSymbolicLink()) {
-      const isDarwinSystemRoot =
-        process.platform === "darwin" && DARWIN_SYSTEM_ROOT_SYMLINKS.has(cur);
-      if (!isDarwinSystemRoot) {
-        throw new Error(`Refused symlink source path "${cur}".`);
+    if (info) {
+      if (deepestExisting === null) deepestExisting = cur;
+      if (info.isSymbolicLink()) {
+        const isDarwinSystemRoot =
+          process.platform === "darwin" && DARWIN_SYSTEM_ROOT_SYMLINKS.has(cur);
+        if (!isDarwinSystemRoot) {
+          throw new Error(`Refused symlink in ${label}.`);
+        }
       }
     }
     const parent = dirname(cur);
     if (parent === cur) break;
     cur = parent;
   }
+
+  if (deepestExisting) {
+    const realAncestor = await realpath(deepestExisting).catch(() => deepestExisting);
+    if (await isInsideDataDir(realAncestor, effectiveDataDir)) {
+      throw new Error(`Refused ${label}: ancestor resolves inside Astra's sealed data folder (dataDir).`);
+    }
+  }
+
+  return resolved;
+}
+
+async function readRegularSourceFileNoFollow(
+  filePath: string,
+  maxBytes = 64 * 1024 * 1024,
+  sealedDataDir?: string,
+): Promise<Buffer> {
+  const resolved = await assertPathOutsideSealedDataDir(
+    filePath,
+    sealedDataDir,
+    "Avatar Studio source file",
+  );
 
   const fh = await openNoFollow(resolved, fsConstants.O_RDONLY);
   try {
@@ -888,6 +933,11 @@ export async function exportAvatarStudioAnpack(
       rawModelName = options.modelFilename?.trim() || `${id}.vrm`;
     } else if (options.sourceModelPath?.trim()) {
       const srcPath = options.sourceModelPath.trim();
+      await assertPathOutsideSealedDataDir(
+        srcPath,
+        options.dataDir,
+        "Avatar Studio 3D source model",
+      );
       const srcExt = extname(srcPath).toLowerCase();
       if (FORBIDDEN_CODE_EXTENSIONS.has(srcExt) || srcExt === ".svg") {
         throw new Error(
@@ -899,7 +949,7 @@ export async function exportAvatarStudioAnpack(
           `Unsupported 3D model extension "${srcExt}" — expected .vrm, .pmx, or .glb.`,
         );
       }
-      rawModelBytes = await readRegularSourceFileNoFollow(srcPath);
+      rawModelBytes = await readRegularSourceFileNoFollow(srcPath, 64 * 1024 * 1024, options.dataDir);
       rawModelName = basename(srcPath);
     } else {
       throw new Error("3D .anpack export requires either sourceModelPath or modelBytes.");
@@ -1234,10 +1284,46 @@ async function scanDirFiles(
  */
 export async function validateAvatarStudioAnpack(
   packDir: string,
-  auditOptions: AuditWorkshopPackOptions = {},
+  auditOptions: AuditWorkshopPackOptions & { sealedDataDir?: string } = {},
 ): Promise<ValidateAvatarStudioAnpackResult> {
-  const resolvedDir = resolve(packDir);
-  const audit = await auditWorkshopPackDirectory(resolvedDir, auditOptions);
+  const { sealedDataDir, ...workshopAuditOptions } = auditOptions;
+  let resolvedDir: string;
+  try {
+    resolvedDir = await assertPathOutsideSealedDataDir(
+      packDir,
+      sealedDataDir,
+      "Avatar Studio .anpack directory",
+    );
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      packDir: "",
+      mode: null,
+      manifest: null,
+      studioMetadata: null,
+      rig2dManifest: null,
+      violations: [reason],
+      audit: {
+        ok: false,
+        manifest: null,
+        fileCount: 0,
+        totalBytes: 0,
+        violations: [reason],
+        untrusted: true,
+        quarantine: {
+          untrusted: true,
+          autoApplyAllowed: false,
+          localOnly: true,
+          requiresManualReview: true,
+          reason,
+        },
+        signatureStatus: "unsigned",
+        packDigestSha256: null,
+      },
+    };
+  }
+  const audit = await auditWorkshopPackDirectory(resolvedDir, workshopAuditOptions);
   const violations: string[] = [...audit.violations];
 
   if (audit.manifest && audit.manifest.kind !== "avatar") {
@@ -1274,7 +1360,7 @@ export async function validateAvatarStudioAnpack(
       continue;
     }
     try {
-      const bytes = await readRegularSourceFileNoFollow(item.full);
+      const bytes = await readRegularSourceFileNoFollow(item.full, 64 * 1024 * 1024, sealedDataDir);
       fileBytesByRel.set(item.rel, bytes);
       const magicHit = hasForbiddenBinaryMagic(bytes);
       if (magicHit) {

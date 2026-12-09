@@ -48,6 +48,7 @@ import {
   type HybridPipelineRequest,
   type HybridPipelineResult,
 } from "../../core/hybridPipeline.ts";
+import { LlamaRpcTunnelManager } from "../../core/llamaRpcTunnel.ts";
 import { ManagedLlamaServerBackend } from "../../core/llamaServerBackend.ts";
 import type { McpHub, McpServerConfig } from "../../core/mcpClient.ts";
 import { validateLocalMlxUrl } from "../../core/mlxEngine.ts";
@@ -170,6 +171,7 @@ export interface CloudCascadeHandlerDeps {
 
 export interface CloudCascadeController {
   getManagedLlamaServer(): ManagedLlamaServerBackend | null;
+  getRpcTunnelManager(): LlamaRpcTunnelManager | null;
   disposeManagedLlamaServer(): Promise<void>;
   registerProvidersFromConfig(cfg: Config): void;
   getEffectiveInferenceLocality(taskId?: string): EffectiveInferenceLocality;
@@ -225,6 +227,7 @@ export function createCloudCascadeHandlers(
   deps: CloudCascadeHandlerDeps,
 ): CloudCascadeController {
   let managedLlamaServer: ManagedLlamaServerBackend | null = null;
+  let rpcTunnelManager: LlamaRpcTunnelManager | null = null;
   const warnedUnusedBindingUrls = new Set<string>();
   let lastEffectiveConsentTarget = "";
   const hybridCallsOut: EffectiveInferenceLocality[] = [];
@@ -261,6 +264,20 @@ export function createCloudCascadeHandlers(
     if (!modelRouter || !engine) return;
     const managedCfg = cfg.inference.managedLlamaServer;
     if (managedCfg?.enabled && managedCfg.modelPath.trim().length > 0) {
+      const configuredRpcTunnels = managedCfg.rpcTunnels ?? [];
+      const hadRpcManager = rpcTunnelManager !== null;
+      if (configuredRpcTunnels.length > 0 && !rpcTunnelManager) {
+        rpcTunnelManager = new LlamaRpcTunnelManager();
+      } else if (configuredRpcTunnels.length === 0 && rpcTunnelManager) {
+        const prevRpc = rpcTunnelManager;
+        rpcTunnelManager = null;
+        void prevRpc.killAll("rpc-tunnels-cleared").catch(() => undefined);
+      }
+      if (managedLlamaServer && hadRpcManager !== (rpcTunnelManager !== null)) {
+        const prev = managedLlamaServer;
+        managedLlamaServer = null;
+        void prev.dispose().catch(() => undefined);
+      }
       if (!managedLlamaServer) {
         const resourceGovernor = deps.getResourceGovernor();
         managedLlamaServer = new ManagedLlamaServerBackend({
@@ -277,6 +294,9 @@ export function createCloudCascadeHandlers(
               enableMtp: cur?.enableMtp === true,
               cpuMoeLayers: cur?.cpuMoeLayers ?? null,
               parallelSlots: cur?.parallelSlots ?? 1,
+              ...(cur?.rpcTunnels && cur.rpcTunnels.length > 0
+                ? { rpcTunnels: cur.rpcTunnels }
+                : {}),
               idleUnloadMs:
                 deps.config.value.idleUnloadMinutes > 0
                   ? deps.config.value.idleUnloadMinutes * 60_000
@@ -292,6 +312,7 @@ export function createCloudCascadeHandlers(
               : 0,
           isHandsOff: () => deps.config.value.handsOff === true,
           dataDir: deps.dataPath,
+          ...(rpcTunnelManager ? { rpcTunnelManager } : {}),
           ...(resourceGovernor ? { resourceGovernor } : {}),
           gpuBusy: () => (deps.getGameWatch()?.current()?.game ?? null) !== null,
           fetchImpl: deps.fetchImpl,
@@ -303,6 +324,11 @@ export function createCloudCascadeHandlers(
         const prev = managedLlamaServer;
         managedLlamaServer = null;
         void prev.dispose().catch(() => undefined);
+      }
+      if (rpcTunnelManager) {
+        const prevRpc = rpcTunnelManager;
+        rpcTunnelManager = null;
+        void prevRpc.killAll("managed-llama-disabled").catch(() => undefined);
       }
       modelRouter.registerProvider(new LocalLlamaAdapter(engine.createLocalLlamaBridge(), cfg.brain));
     }
@@ -1490,10 +1516,16 @@ export function createCloudCascadeHandlers(
   async function disposeManagedLlamaServer(): Promise<void> {
     await managedLlamaServer?.dispose().catch(() => undefined);
     managedLlamaServer = null;
+    if (rpcTunnelManager) {
+      const prevRpc = rpcTunnelManager;
+      rpcTunnelManager = null;
+      await prevRpc.killAll("dispose").catch(() => undefined);
+    }
   }
 
   return {
     getManagedLlamaServer: () => managedLlamaServer,
+    getRpcTunnelManager: () => rpcTunnelManager,
     disposeManagedLlamaServer,
     registerProvidersFromConfig,
     getEffectiveInferenceLocality,

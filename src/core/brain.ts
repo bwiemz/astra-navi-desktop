@@ -1295,6 +1295,36 @@ export class Brain {
     this.visualTaint = { source: target.app ?? target.source };
   }
 
+  /** Latches upward-propagated untrusted taint from a Phase 6 `SA-7b` bounded sub-worker. */
+  noteSubWorkerTaint(
+    taint: {
+      tainted?: boolean;
+      readOutsideText?: boolean;
+      visualTaint?: boolean;
+      audioTaint?: boolean;
+      vaultRagTaint?: boolean;
+    },
+    source?: string,
+  ): void {
+    if (
+      taint.tainted ||
+      taint.readOutsideText ||
+      taint.visualTaint ||
+      taint.audioTaint ||
+      taint.vaultRagTaint
+    ) {
+      this.readOutsideText = true;
+      this.nonPulseOutsideText = true;
+      this.nonPulseLanHandoffBlocked = true;
+    }
+    if (taint.visualTaint && !this.visualTaint) {
+      this.visualTaint = { source: source || "sub-worker" };
+    }
+    if (taint.audioTaint) {
+      this.audioTaint = true;
+    }
+  }
+
   private enqueue(message: QueuedMessage): void {
     if (this.turnActive || this.held) this.backlog.push(message);
     else void this.runTurn(message);
