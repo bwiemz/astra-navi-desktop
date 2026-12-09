@@ -140,10 +140,10 @@ function renderWorkspaceBackends(status: WindowsAgentPlatformStatus): void {
       badge.textContent = b.available
         ? b.hasRealDisplay
           ? "Available · real virtual display"
-          : b.previewOnly
-            ? "Preview detected"
-            : "Available (non-display)"
-        : "Unavailable";
+          : "Available (non-display)"
+        : b.previewOnly
+          ? "Detection-only (execution disabled)"
+          : "Unavailable";
       head.append(name, badge);
 
       const desc = document.createElement("span");

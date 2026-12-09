@@ -1266,21 +1266,24 @@
 
           <label class="row switch">
             <input id="winAgent-agent-workspace-optin" type="checkbox" />
-            <span class="what">Allow Windows 11 Agent Workspace preview backend</span>
+            <span class="what">Detect Windows 11 Agent Workspace preview (detection-only)</span>
             <span class="why"
-              >Off by default. Uses Microsoft&rsquo;s separate Windows agent session when Windows
-              11 Build 26220+ Experimental agentic features are enabled (private preview; fails
-              closed when unavailable).</span
+              >Off by default. Detection-only probe for Windows 11 Build 26220+ Experimental
+              agentic features: execution fails closed and refuses launching ordinary PowerShell +
+              Win32 Job Object (which provides process-group lifecycle management only, not a
+              restricted identity or filesystem boundary). Use a verified isolation backend such as
+              Windows Sandbox until verified restricted Windows identity and filesystem scope
+              ships.</span
             >
           </label>
           <label class="row switch">
             <input id="winAgent-fallback-constrained" type="checkbox" />
             <span class="what">Allow constrained directory + Job-Object fallback on Windows</span>
             <span class="why"
-              >Off by default. Honest fallback when Agent Workspace preview is unavailable:
-              confines working directory, scrubs env, and binds Win32
-              <code>JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE</code> process cleanup, but shares your
-              Windows logon session and has no separate virtual display.</span
+              >Off by default. Honest process-management fallback: confines working directory,
+              scrubs env, and binds Win32 <code>JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE</code> process
+              cleanup, but shares your Windows logon session and user permissions (no restricted
+              identity, AppContainer, filesystem boundary, or separate virtual display).</span
             >
           </label>
           <ul

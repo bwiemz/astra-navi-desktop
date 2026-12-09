@@ -411,17 +411,17 @@ export function describeWorkspaceBackendCapability(
       return {
         backend,
         platform: "win32",
-        isolationLevel: "windows-agent-workspace-session",
-        available,
+        isolationLevel: "windows-agent-workspace-detection-only",
+        available: false,
         hasRealDisplay: false,
-        hasSessionIsolation: true,
-        hasProcessIsolation: true,
-        hasFilesystemIsolation: true,
+        hasSessionIsolation: false,
+        hasProcessIsolation: false,
+        hasFilesystemIsolation: false,
         hasNetworkIsolation: false,
         previewOnly: true,
-        summary: "Windows 11 Agent Workspace preview (separate Windows agent session & restricted AgentAccount).",
+        summary: "Windows 11 Agent Workspace preview probe (strictly detection-only; execution disabled).",
         honestLimitation:
-          "Microsoft private preview (Windows 11 Build 26220+ with Experimental agentic features). No direct X11 framebuffer capture; opt-in only.",
+          "Detection-only: refuses ordinary PowerShell + Win32 Job Object launch because Job Objects provide process-group lifecycle/resource management only (not a restricted Windows user identity, AppContainer, or filesystem boundary). Use a verified isolation backend such as Windows Sandbox (win-sandbox) until verified restricted identity + filesystem scope ships.",
       };
     case "windows-constrained":
       return {
@@ -437,7 +437,7 @@ export function describeWorkspaceBackendCapability(
         previewOnly: false,
         summary: "Windows constrained working directory + Win32 Job Object (KILL_ON_JOB_CLOSE) + scrubbed env.",
         honestLimitation:
-          "Shares your Windows logon session, filesystem permissions, network, and desktop (NOT a separate Windows session or container). Opt-in fallback only.",
+          "Shares your Windows logon session, user identity, filesystem permissions, network, and desktop (Win32 Job Objects provide process-group lifecycle/resource management only; NOT a restricted identity, AppContainer, filesystem boundary, or separate Windows session). Opt-in fallback only.",
       };
     case "win-desktop":
       return {
@@ -518,7 +518,8 @@ export async function describeCrossOsWorkspaceSummary(
   for (const b of platformBackends) {
     let usable: boolean;
     if (b === "windows-agent-workspace") {
-      usable = agentWorkspaceProbe?.available === true;
+      // Strictly detection-only until verified restricted Windows identity + filesystem scope ships.
+      usable = false;
     } else if (b === "windows-constrained") {
       usable =
         agentWorkspaceProbe !== undefined && agentWorkspaceProbe !== null
@@ -533,8 +534,8 @@ export async function describeCrossOsWorkspaceSummary(
   let isolationLevel: WorkspaceIsolationLevel = "unavailable";
   if (availability.available && availability.backend) {
     isolationLevel = describeWorkspaceBackendCapability(availability.backend, true).isolationLevel;
-  } else if (probe.platform === "win32" && agentWorkspaceProbe?.available) {
-    isolationLevel = "windows-agent-workspace-session";
+  } else if (probe.platform === "win32" && agentWorkspaceProbe?.detected) {
+    isolationLevel = "windows-agent-workspace-detection-only";
   } else if (probe.platform === "win32" && agentWorkspaceProbe?.fallbackConstrainedAvailable) {
     isolationLevel = "windows-job-object-directory";
   } else if (probe.platform === "darwin" && backends.some((b) => b.backend === "macos-sandbox" && b.available)) {

@@ -75,6 +75,7 @@ export type SignedRuntimeArtifactFormat =
   | "tar"
   | "AppImage"
   | "deb"
+  | "rpm"
   | "apk"
   | "binary";
 export type OsSignaturePolicy =
@@ -358,6 +359,7 @@ export const SignedRuntimeArtifactSchema = z.object({
       "tar",
       "AppImage",
       "deb",
+      "rpm",
       "apk",
       "binary",
     ])
@@ -406,6 +408,11 @@ export const UnsignedSignedRuntimeManifestSchema = z.object({
   tag: z.string().min(1).max(128),
   releaseUrl: PinnedReleaseUrlSchema,
   minCompanionProtocolVersion: z.number().int().min(1),
+  minimumSafeVersion: z
+    .string()
+    .refine((v) => parseRuntimeSemver(v) !== null, "minimumSafeVersion must be valid SemVer")
+    .optional(),
+  rollbackFloor: z.number().int().min(1).optional(),
   companionCapabilities: z.array(CompanionCapabilitySpecSchema).optional(),
   keyId: z.string().regex(SAFE_ID_RE).optional(),
   artifacts: z.array(SignedRuntimeArtifactSchema).min(1),
@@ -663,6 +670,25 @@ export function verifySignedRuntimeManifest(
       ok: false,
       code: "SIGNATURE_FAILED",
       reason: "SignedRuntimeManifest Ed25519 signature verification failed.",
+    };
+  }
+
+  // Enforce manifest's own minimumSafeVersion & rollbackFloor self-consistency invariants.
+  if (
+    manifest.minimumSafeVersion !== undefined &&
+    compareRuntimeSemver(manifest.appVersion, manifest.minimumSafeVersion) < 0
+  ) {
+    return {
+      ok: false,
+      code: "VERSION_ROLLBACK",
+      reason: `Refused manifest with appVersion v${manifest.appVersion} below declared minimumSafeVersion v${manifest.minimumSafeVersion}.`,
+    };
+  }
+  if (manifest.rollbackFloor !== undefined && manifest.sequenceNumber < manifest.rollbackFloor) {
+    return {
+      ok: false,
+      code: "SEQUENCE_ROLLBACK",
+      reason: `Refused manifest with sequenceNumber ${manifest.sequenceNumber} below declared rollbackFloor ${manifest.rollbackFloor}.`,
     };
   }
 

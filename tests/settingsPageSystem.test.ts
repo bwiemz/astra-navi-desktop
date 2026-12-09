@@ -678,7 +678,11 @@ describe("Settings: shortcuts, the window, updates and Safe Mode", () => {
     await settings.settle();
     // The harness keeps tests on this computer, so the one request made was refused.
     expect(settings.refusedRequests).toHaveLength(1);
-    expect(new URL(settings.refusedRequests[0] ?? "").hostname).toBe("api.github.com");
+    const reqUrl = new URL(settings.refusedRequests[0] ?? "");
+    expect(reqUrl.hostname).toBe("github.com");
+    expect(reqUrl.pathname).toBe(
+      "/bwiemz/astra-navi-desktop/releases/latest/download/runtime-manifest.json",
+    );
     expect(settings.text("update-status")).not.toBe("Checking GitHub Releases…");
     expect(settings.text("update-status")).toMatch(/fetch failed|Could not/i);
     expect(settings.buttonById("check-updates").disabled).toBe(false);
