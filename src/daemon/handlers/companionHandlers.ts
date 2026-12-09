@@ -66,6 +66,7 @@ async function pendingUpdates(): Promise<number | null> {
 export interface PresenceSnapshot {
   activeJobs: number;
   handsOff: boolean;
+  dryRun?: boolean;
   doNotDisturb: boolean;
   watching: boolean;
   hearingPc: boolean;
@@ -417,6 +418,7 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
     return {
       activeJobs,
       handsOff: deps.config.value.handsOff,
+      dryRun: deps.getBrain()?.isDryRunMode() === true,
       doNotDisturb: deps.config.value.doNotDisturb,
       watching: deps.config.value.sight.watch,
       hearingPc: deps.config.value.hearing.pcAudio,

@@ -861,6 +861,8 @@ export class AstraDaemon {
       getStopSignal: () => this.untilStopped.signal,
       getLastTurnEndedAtMs: () => this.lastTurnEndedAtMs,
       syncDreamingTimer: () => this.syncDreamingTimer(),
+      isHandsOff: () => this.config.value.handsOff === true,
+      isVaultLocked: () => this.isLocked(),
       dreamingProbe: this.options.dreamingProbe,
       onError: (source, error) => this.uiBridge.onError?.(source, error),
     });
@@ -911,6 +913,8 @@ export class AstraDaemon {
       getMissionInbox: () => this.missionInbox,
       getGameWatch: () => this.gameWatch,
       getIpcServer: () => this.ipcServer,
+      setHandsOff: (off) => this.setHandsOff(off),
+      isScreenLocked: () => this.isLocked() || this.screenLocked,
       onVoiceStopSpeaking: () => this.uiBridge.onVoiceStopSpeaking?.(),
       onVoiceMuteChanged: (state) => this.uiBridge.onVoiceMuteChanged?.(state),
     });
@@ -4384,6 +4388,8 @@ export class AstraDaemon {
           locked: this.isLocked() || this.screenLocked,
         }),
         workspaceDir: workspace,
+        leaseGuard: () => this.syncConnectors.getMissionLeaseManager(),
+        multiPcRequireLease: () => this.config.value.wave2.lanPeers.length > 0,
         ...(this.resourceGovernor ? { resourceGovernor: this.resourceGovernor } : {}),
         onSubWorkerTaint: (event) => {
           this.brain?.noteSubWorkerTaint(event.taint, event.source);
@@ -4784,6 +4790,7 @@ export class AstraDaemon {
       eosAtMs?: number;
       source?: MissionInboxSource;
       deviceName?: string;
+      dryRun?: boolean;
       onAudioFrame?: (frame: FastVoiceAudioFrame) => void;
       listApps?: () => Promise<DesktopApp[]>;
       openApp?: (id: string) => Promise<DesktopApp>;
@@ -4840,9 +4847,12 @@ export class AstraDaemon {
     if (!text.trim()) throw new Error("chat.send requires non-empty text.");
     const taskId =
       typeof params.taskId === "string" && params.taskId.trim() ? params.taskId.trim() : "default";
+    // Resolve preview / dry-run mode BEFORE fast voice dispatch or any action runs.
+    const dryRun = params.dryRun === true || this.brain.isDryRunMode();
     if (params.spoken === true) {
       const fast = await this.handleFastVoiceUtterance(text, {
         source: params.away === true ? "phone" : "voice",
+        dryRun,
         onAudioFrame: (frame) => {
           onEvent?.("voice.audio", {
             earcon: frame.earcon,
@@ -4854,10 +4864,14 @@ export class AstraDaemon {
       });
       if (fast.matched) {
         onEvent?.("text", { delta: fast.reply });
-        return { ok: true, taskId, reply: fast.reply };
+        return {
+          ok: true,
+          taskId,
+          reply: fast.reply,
+          ...(dryRun || fast.dryRun ? { dryRun: true } : {}),
+        };
       }
     }
-    const dryRun = params.dryRun === true || this.brain.isDryRunMode();
     let parsedOverride: TurnModelOverride | undefined;
     if (params.modelOverride !== undefined) {
       const colon = params.modelOverride.indexOf(":");

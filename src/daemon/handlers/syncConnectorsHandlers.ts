@@ -144,6 +144,10 @@ export interface SyncConnectorsHandlerDeps {
   getMissionLeaseManager?: () => MissionExecutorLeaseManager | null;
   /** Optional lazy getter for the opt-in RAM-only Universal Clipboard bridge (wired by integrator). */
   getUniversalClipboard?: () => UniversalClipboardBridge | null;
+  /** Optional live hands-off predicate wired into `MissionExecutorLeaseManager` execution guards. */
+  isHandsOff?: () => boolean;
+  /** Optional live vault-locked predicate wired into `MissionExecutorLeaseManager` execution guards. */
+  isVaultLocked?: () => boolean;
   dreamingProbe?: () => Promise<Partial<DreamingWindowState>>;
   onError?: (source: string, error: unknown) => void;
 }
@@ -361,6 +365,8 @@ export function createSyncConnectorsHandlers(
           privateKeyPem: syncIdentityKeys.ed25519PrivateKeyPem,
           publicKeyPem: syncIdentityKeys.ed25519PublicKeyPem,
           encryptedStore: enc,
+          isHandsOff: () => deps.isHandsOff?.() === true || deps.config.value.handsOff === true,
+          isVaultLocked: () => deps.isVaultLocked?.() === true,
           peerPublicKeys: (peerId) =>
             deps.config.value.wave2.lanPeers.find((p) => p.id === peerId)?.publicKeyPem ?? null,
         },

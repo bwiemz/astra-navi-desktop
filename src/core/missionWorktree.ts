@@ -153,6 +153,8 @@ export interface WorktreeMergeRequest {
   cleanupAfterMerge?: boolean;
   /** Custom commit message used when committing pending worktree changes. */
   commitMessage?: string;
+  /** Optional Multi-PC fencing epoch asserted against `MissionExecutorLeaseManager`. */
+  leaseEpoch?: number;
 }
 
 export type WorktreeMergeBlockReason =
@@ -167,6 +169,7 @@ export type WorktreeMergeBlockReason =
   | "diff_changed"
   | "dirty_base_repo"
   | "merge_conflict"
+  | "lease_denied"
   | "git_error";
 
 export interface WorktreeMergeResult {

@@ -77,12 +77,24 @@ export interface ShouldReplayOutboxInput {
   stepId: string;
   epoch: number;
   actionDigest: string;
+  /** Optional active-lease requirement: fails closed with `no-active-lease` when no lease exists. */
+  requireActiveLease?: boolean;
+  /** Optional wall-clock override for deterministic expiry checks. */
+  nowMs?: number;
+  /** Optional explicit hands-off override (merged with manager's live `isHandsOff` hook). */
+  handsOff?: boolean;
+  /** Optional explicit vault-locked override (merged with manager's live `isVaultLocked` hook). */
+  vaultLocked?: boolean;
 }
 
 export type ShouldReplayOutboxReason =
   | "no-prior-execution"
+  | "hands-off"
+  | "vault-locked"
   | "stale-epoch"
   | "not-lease-owner"
+  | "lease-expired"
+  | "no-active-lease"
   | "already-completed-or-stopped"
   | "duplicate-action-digest";
 
@@ -91,6 +103,41 @@ export interface ShouldReplayOutboxResult {
   reason: ShouldReplayOutboxReason;
   existing?: StepExecutionRecord;
 }
+
+export interface AssertCanExecuteActionInput {
+  missionId: string;
+  stepId: string;
+  /** Optional fencing epoch; when supplied, fails closed if `< highestEpoch` (or `< 1`). */
+  epoch?: number;
+  actionDigest: string;
+  /** When true, requires this node to hold a non-expired lease for `missionId`. */
+  requireActiveLease?: boolean;
+  /** Optional wall-clock override for deterministic lease expiry enforcement. */
+  nowMs?: number;
+  /** Optional explicit hands-off override (merged with manager's live `isHandsOff` hook). */
+  handsOff?: boolean;
+  /** Optional explicit vault-locked override (merged with manager's live `isVaultLocked` hook). */
+  vaultLocked?: boolean;
+}
+
+export interface AssertCanExecuteActionResult {
+  allowed: true;
+  missionId: string;
+  stepId: string;
+  ownerNodeId: string;
+  epoch: number;
+  lease: SignedMissionLease | null;
+}
+
+export type CheckCanExecuteActionResult =
+  | AssertCanExecuteActionResult
+  | {
+      allowed: false;
+      code: Exclude<ShouldReplayOutboxReason, "no-prior-execution">;
+      status: 403 | 409;
+      reason: string;
+      existing?: StepExecutionRecord;
+    };
 
 export type VerifyApplyLeaseResult =
   | {
@@ -290,6 +337,10 @@ export interface MissionExecutorLeaseManagerOptions {
   defaultLeaseTtlMs?: number;
   /** Optional peer Ed25519 public key map or resolver for remote lease verification. */
   peerPublicKeys?: Record<string, string> | ((nodeId: string) => string | null);
+  /** Optional live hands-off predicate; fails closed when active. */
+  isHandsOff?: () => boolean;
+  /** Optional live vault-locked predicate; fails closed when active. */
+  isVaultLocked?: () => boolean;
   /** Injectable monotonic wall-clock override for deterministic tests. */
   now?: () => number;
 }
@@ -322,6 +373,10 @@ export class MissionExecutorLeaseManager {
   private readonly sealed: SealedDocument | null;
   private readonly defaultLeaseTtlMs: number;
   private readonly peerPublicKeys?: Record<string, string> | ((nodeId: string) => string | null);
+  private readonly isHandsOffFn?: () => boolean;
+  private readonly isVaultLockedFn?: () => boolean;
+  private handsOffActive = false;
+  private vaultLockedActive = false;
   private readonly now: () => number;
   private readonly leases = new Map<string, SignedMissionLease>();
   private readonly maxSeenEpochs = new Map<string, number>();
@@ -343,6 +398,8 @@ export class MissionExecutorLeaseManager {
       DEFAULT_MISSION_LEASE_TTL_MS,
     );
     this.peerPublicKeys = options.peerPublicKeys;
+    this.isHandsOffFn = options.isHandsOff;
+    this.isVaultLockedFn = options.isVaultLocked;
     this.now = options.now ?? (() => Date.now());
 
     const resolvedPlainPath =
@@ -784,27 +841,88 @@ export class MissionExecutorLeaseManager {
     return added;
   }
 
+  /** Updates local hands-off kill-switch state observed by execution-time lease checks. */
+  setHandsOff(active: boolean): void {
+    this.handsOffActive = active === true;
+  }
+
+  /** Updates local vault-lock state observed by execution-time lease checks. */
+  setVaultLocked(locked: boolean): void {
+    this.vaultLockedActive = locked === true;
+  }
+
   /**
-   * Idempotent outbox guard: decides whether a queued external action may execute/replay.
-   * Blocks replay whenever:
-   * 1. The action's fencing `epoch` is stale (`< currentLease.epoch` or `< maxSeenEpoch`).
-   * 2. Another PC currently owns the active lease for `missionId`.
-   * 3. The `(missionId, stepId)` was already `completed`, `stopped`, or `cancelled`.
-   * 4. The exact `(missionId, stepId, actionDigest)` already ran.
+   * Non-throwing execution-time Multi-PC lease & idempotent outbox evaluation.
+   * Fails closed whenever:
+   * 1. `handsOff` or `vaultLocked` is active (`403`),
+   * 2. `epoch` is stale (`< highestEpoch`) (`409`),
+   * 3. `currentLease` is owned by another node (`not-lease-owner`, `409`),
+   * 4. `currentLease` is expired (`leaseExpiresAtMs <= nowMs`, `lease-expired`, `409`),
+   * 5. `requireActiveLease === true` and this node has no active lease (`no-active-lease`, `409`), OR
+   * 6. `(missionId, stepId)` already reached a terminal completion/stop (`already-completed-or-stopped`)
+   *    or exact `(missionId, stepId, actionDigest)` already ran (`duplicate-action-digest`) (`409`).
    */
-  shouldReplayOutboxAction(input: ShouldReplayOutboxInput): ShouldReplayOutboxResult {
+  checkCanExecuteAction(input: AssertCanExecuteActionInput): CheckCanExecuteActionResult {
     const missionId = input.missionId.trim();
     const stepId = input.stepId.trim();
     const actionDigest = input.actionDigest.trim();
-    const epoch = Math.trunc(input.epoch);
+    const nowMs = input.nowMs ?? this.now();
+
+    if (input.handsOff === true || this.handsOffActive || this.isHandsOffFn?.() === true) {
+      return {
+        allowed: false,
+        code: "hands-off",
+        status: 403,
+        reason: `Refused executing "${missionId}/${stepId}": hands-off mode is active.`,
+      };
+    }
+    if (input.vaultLocked === true || this.vaultLockedActive || this.isVaultLockedFn?.() === true) {
+      return {
+        allowed: false,
+        code: "vault-locked",
+        status: 403,
+        reason: `Refused executing "${missionId}/${stepId}": encrypted vault is locked.`,
+      };
+    }
 
     const currentLease = this.leases.get(missionId);
     const highestEpoch = Math.max(currentLease?.epoch ?? 0, this.maxSeenEpochs.get(missionId) ?? 0);
-    if (highestEpoch > 0 && epoch < highestEpoch) {
-      return { shouldReplay: false, reason: "stale-epoch" };
+    if (input.epoch !== undefined) {
+      const epoch = Math.trunc(input.epoch);
+      if (!Number.isSafeInteger(epoch) || epoch < 1 || (highestEpoch > 0 && epoch < highestEpoch)) {
+        return {
+          allowed: false,
+          code: "stale-epoch",
+          status: 409,
+          reason: `Refused executing "${missionId}/${stepId}": fencing epoch ${input.epoch} is stale (highest seen ${highestEpoch}).`,
+        };
+      }
     }
-    if (currentLease && currentLease.ownerNodeId !== this.nodeId) {
-      return { shouldReplay: false, reason: "not-lease-owner" };
+
+    if (currentLease) {
+      if (currentLease.ownerNodeId !== this.nodeId) {
+        return {
+          allowed: false,
+          code: "not-lease-owner",
+          status: 409,
+          reason: `Refused executing "${missionId}/${stepId}": active lease is owned by "${currentLease.ownerNodeId}", not local node "${this.nodeId}".`,
+        };
+      }
+      if (currentLease.leaseExpiresAtMs <= nowMs) {
+        return {
+          allowed: false,
+          code: "lease-expired",
+          status: 409,
+          reason: `Refused executing "${missionId}/${stepId}": lease expired at ${currentLease.leaseExpiresAtMs} (now=${nowMs}).`,
+        };
+      }
+    } else if (input.requireActiveLease === true) {
+      return {
+        allowed: false,
+        code: "no-active-lease",
+        status: 409,
+        reason: `Refused executing "${missionId}/${stepId}": no active Multi-PC lease held by "${this.nodeId}".`,
+      };
     }
 
     for (let i = this.outboxLedger.length - 1; i >= 0; i -= 1) {
@@ -812,20 +930,80 @@ export class MissionExecutorLeaseManager {
       if (!entry || entry.missionId !== missionId || entry.stepId !== stepId) continue;
       if (TERMINAL_STEP_OUTCOMES.has(entry.outcome)) {
         return {
-          shouldReplay: false,
-          reason: "already-completed-or-stopped",
+          allowed: false,
+          code: "already-completed-or-stopped",
+          status: 409,
+          reason: `Refused executing "${missionId}/${stepId}": step already reached terminal outcome "${entry.outcome}" on "${entry.recordedByNodeId}".`,
           existing: cloneExecution(entry),
         };
       }
       if (entry.actionDigest === actionDigest) {
         return {
-          shouldReplay: false,
-          reason: "duplicate-action-digest",
+          allowed: false,
+          code: "duplicate-action-digest",
+          status: 409,
+          reason: `Refused executing "${missionId}/${stepId}": actionDigest "${actionDigest}" was already executed.`,
           existing: cloneExecution(entry),
         };
       }
     }
 
+    const resolvedEpoch =
+      input.epoch !== undefined ? Math.trunc(input.epoch) : Math.max(1, highestEpoch);
+    return {
+      allowed: true,
+      missionId,
+      stepId,
+      ownerNodeId: this.nodeId,
+      epoch: resolvedEpoch,
+      lease: currentLease ? cloneLease(currentLease) : null,
+    };
+  }
+
+  /**
+   * Execution-time Multi-PC lease guard: throws `MissionLeaseError` (`403` / `409`) whenever
+   * execution MUST fail closed (`hands-off`, `vault-locked`, `stale-epoch`, `not-lease-owner`,
+   * `lease-expired`, `no-active-lease`, `already-completed-or-stopped`, `duplicate-action-digest`).
+   */
+  assertCanExecuteAction(input: AssertCanExecuteActionInput): AssertCanExecuteActionResult {
+    const decision = this.checkCanExecuteAction(input);
+    if (!decision.allowed) {
+      throw new MissionLeaseError(decision.code, decision.status, decision.reason);
+    }
+    return decision;
+  }
+
+  /**
+   * Idempotent outbox guard: decides whether a queued external action may execute/replay.
+   * Blocks replay whenever:
+   * 1. `handsOff` or `vaultLocked` is active.
+   * 2. The action's fencing `epoch` is stale (`< currentLease.epoch` or `< maxSeenEpoch`).
+   * 3. Another PC currently owns the active lease for `missionId`.
+   * 4. The current lease for `missionId` has expired (`leaseExpiresAtMs <= nowMs`).
+   * 5. `requireActiveLease` is true and no active lease is held locally.
+   * 6. The `(missionId, stepId)` was already `completed`, `stopped`, or `cancelled`.
+   * 7. The exact `(missionId, stepId, actionDigest)` already ran.
+   */
+  shouldReplayOutboxAction(input: ShouldReplayOutboxInput): ShouldReplayOutboxResult {
+    const decision = this.checkCanExecuteAction({
+      missionId: input.missionId,
+      stepId: input.stepId,
+      epoch: input.epoch,
+      actionDigest: input.actionDigest,
+      ...(input.requireActiveLease !== undefined
+        ? { requireActiveLease: input.requireActiveLease }
+        : {}),
+      ...(input.nowMs !== undefined ? { nowMs: input.nowMs } : {}),
+      ...(input.handsOff !== undefined ? { handsOff: input.handsOff } : {}),
+      ...(input.vaultLocked !== undefined ? { vaultLocked: input.vaultLocked } : {}),
+    });
+    if (!decision.allowed) {
+      return {
+        shouldReplay: false,
+        reason: decision.code,
+        ...(decision.existing ? { existing: decision.existing } : {}),
+      };
+    }
     return { shouldReplay: true, reason: "no-prior-execution" };
   }
 
@@ -916,6 +1094,22 @@ export function buildMissionLeaseRpcHandlers(
       await mgr.ensureLoaded();
       const missionId = typeof params["missionId"] === "string" ? params["missionId"] : undefined;
       return { executions: mgr.listStepExecutions(missionId) };
+    },
+    "missionLease.assertCanExecute": async (params) => {
+      const mgr = requireManager();
+      await mgr.ensureLoaded();
+      const missionId = typeof params["missionId"] === "string" ? params["missionId"] : "";
+      const stepId = typeof params["stepId"] === "string" ? params["stepId"] : "";
+      const actionDigest = typeof params["actionDigest"] === "string" ? params["actionDigest"] : "";
+      const epoch = typeof params["epoch"] === "number" ? params["epoch"] : undefined;
+      const requireActiveLease = params["requireActiveLease"] === true;
+      return mgr.assertCanExecuteAction({
+        missionId,
+        stepId,
+        actionDigest,
+        ...(epoch !== undefined ? { epoch } : {}),
+        requireActiveLease,
+      });
     },
   };
 }

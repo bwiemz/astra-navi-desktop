@@ -1289,8 +1289,14 @@ export interface VoiceCommandHandlers {
 export interface VoiceCommandDispatchResult {
   matched: boolean;
   handled: boolean;
+  dryRun?: boolean;
   command?: string;
   detail?: string;
+}
+
+export interface VoiceCommandDispatchOptions {
+  /** Preview / dry-run mode: returns a preview result without invoking mutating handlers. */
+  dryRun?: boolean;
 }
 
 /**
@@ -1300,7 +1306,9 @@ export interface VoiceCommandDispatchResult {
 export async function dispatchVoiceCommand(
   utterance: string,
   handlers: VoiceCommandHandlers,
+  options: VoiceCommandDispatchOptions = {},
 ): Promise<VoiceCommandDispatchResult> {
+  const dryRun = options.dryRun === true;
   const clean = utterance.trim();
   if (!clean) return { matched: false, handled: false };
   const lower = clean.toLowerCase().replace(/(?<![.!?])[.!?]+$/g, "").trim();
@@ -1309,6 +1317,15 @@ export async function dispatchVoiceCommand(
   if (showMeMatch?.[1]) {
     const task = clean.slice(clean.toLowerCase().indexOf(showMeMatch[1])).trim();
     if (handlers.coachStart) {
+      if (dryRun) {
+        return {
+          matched: true,
+          handled: true,
+          dryRun: true,
+          command: "coach.start",
+          detail: `[Dry-run preview] Would start coaching: ${task}`,
+        };
+      }
       await handlers.coachStart(task);
       return {
         matched: true,
@@ -1322,6 +1339,15 @@ export async function dispatchVoiceCommand(
 
   if (/^(?:next step|coach next)$/.test(lower)) {
     if (handlers.coachNext) {
+      if (dryRun) {
+        return {
+          matched: true,
+          handled: true,
+          dryRun: true,
+          command: "coach.nextStep",
+          detail: "[Dry-run preview] Would advance Guided Coach to the next step.",
+        };
+      }
       await handlers.coachNext();
       return { matched: true, handled: true, command: "coach.nextStep" };
     }
@@ -1330,6 +1356,15 @@ export async function dispatchVoiceCommand(
 
   if (/^(?:previous step|prev step|coach back)$/.test(lower)) {
     if (handlers.coachPrev) {
+      if (dryRun) {
+        return {
+          matched: true,
+          handled: true,
+          dryRun: true,
+          command: "coach.prevStep",
+          detail: "[Dry-run preview] Would return Guided Coach to the previous step.",
+        };
+      }
       await handlers.coachPrev();
       return { matched: true, handled: true, command: "coach.prevStep" };
     }
@@ -1338,6 +1373,15 @@ export async function dispatchVoiceCommand(
 
   if (/^(?:repeat step|repeat coaching)$/.test(lower)) {
     if (handlers.coachRepeat) {
+      if (dryRun) {
+        return {
+          matched: true,
+          handled: true,
+          dryRun: true,
+          command: "coach.repeatStep",
+          detail: "[Dry-run preview] Would repeat the current Guided Coach step.",
+        };
+      }
       await handlers.coachRepeat();
       return { matched: true, handled: true, command: "coach.repeatStep" };
     }
@@ -1346,6 +1390,15 @@ export async function dispatchVoiceCommand(
 
   if (/^(?:stop coaching|exit coaching|end coaching)$/.test(lower)) {
     if (handlers.coachStop) {
+      if (dryRun) {
+        return {
+          matched: true,
+          handled: true,
+          dryRun: true,
+          command: "coach.stop",
+          detail: "[Dry-run preview] Would stop the active Guided Coach session.",
+        };
+      }
       await handlers.coachStop();
       return { matched: true, handled: true, command: "coach.stop" };
     }
@@ -1354,6 +1407,15 @@ export async function dispatchVoiceCommand(
 
   if (/^(?:hands off|enable hands off)$/.test(lower)) {
     if (handlers.setHandsOff) {
+      if (dryRun) {
+        return {
+          matched: true,
+          handled: true,
+          dryRun: true,
+          command: "handsOff.on",
+          detail: "[Dry-run preview] Would enable hands-off mode.",
+        };
+      }
       await handlers.setHandsOff(true);
       return { matched: true, handled: true, command: "handsOff.on" };
     }
@@ -1362,6 +1424,15 @@ export async function dispatchVoiceCommand(
 
   if (/^(?:resume hands|hands on|disable hands off)$/.test(lower)) {
     if (handlers.setHandsOff) {
+      if (dryRun) {
+        return {
+          matched: true,
+          handled: true,
+          dryRun: true,
+          command: "handsOff.off",
+          detail: "[Dry-run preview] Would disable hands-off mode.",
+        };
+      }
       await handlers.setHandsOff(false);
       return { matched: true, handled: true, command: "handsOff.off" };
     }
@@ -1370,6 +1441,15 @@ export async function dispatchVoiceCommand(
 
   if (/^(?:mute|stop listening|go to sleep)$/.test(lower)) {
     if (handlers.stopListening) {
+      if (dryRun) {
+        return {
+          matched: true,
+          handled: true,
+          dryRun: true,
+          command: "voice.mute",
+          detail: "[Dry-run preview] Would stop listening.",
+        };
+      }
       await handlers.stopListening();
       return { matched: true, handled: true, command: "voice.mute" };
     }
@@ -1378,6 +1458,15 @@ export async function dispatchVoiceCommand(
 
   if (/^(?:open workbench|show workbench)$/.test(lower)) {
     if (handlers.openWorkbench) {
+      if (dryRun) {
+        return {
+          matched: true,
+          handled: true,
+          dryRun: true,
+          command: "ui.workbench",
+          detail: "[Dry-run preview] Would open the workbench.",
+        };
+      }
       await handlers.openWorkbench();
       return { matched: true, handled: true, command: "ui.workbench" };
     }
@@ -1386,6 +1475,15 @@ export async function dispatchVoiceCommand(
 
   if (/^(?:open settings|show settings)$/.test(lower)) {
     if (handlers.openSettings) {
+      if (dryRun) {
+        return {
+          matched: true,
+          handled: true,
+          dryRun: true,
+          command: "ui.settings",
+          detail: "[Dry-run preview] Would open Settings.",
+        };
+      }
       await handlers.openSettings();
       return { matched: true, handled: true, command: "ui.settings" };
     }
@@ -1394,6 +1492,15 @@ export async function dispatchVoiceCommand(
 
   if (/^(?:forget last turn|forget that)$/.test(lower)) {
     if (handlers.forgetLastTurn) {
+      if (dryRun) {
+        return {
+          matched: true,
+          handled: true,
+          dryRun: true,
+          command: "chat.forgetLast",
+          detail: "[Dry-run preview] Would forget the last conversation turn.",
+        };
+      }
       await handlers.forgetLastTurn();
       return { matched: true, handled: true, command: "chat.forgetLast" };
     }

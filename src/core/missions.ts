@@ -1,10 +1,11 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { isAbsolute, resolve } from "node:path";
 import {
   buildSnapshotCapturedEvent,
   type SnapshotCapturedEvent,
 } from "../shared/snapshotUndoEvents.ts";
 import type { IsolatedWorkspaceManager } from "./isolatedWorkspace.ts";
+import type { MissionExecutorLeaseManager } from "./missionLease.ts";
 import {
   createCleanSubWorkerTaint,
   mergeSubWorkerTaint,
@@ -58,6 +59,10 @@ export interface Mission {
   snapshotId?: string;
   /** Upward-propagated taint latched by read-only sub-workers attached to this mission (`SA-7b`). */
   subWorkerTaint?: SubWorkerTaintState;
+  /** True when execution was skipped because the Multi-PC outbox ledger already recorded terminal completion. */
+  deduplicated?: boolean;
+  /** Optional refusal code when blocked by the execution-time Multi-PC lease guard. */
+  leaseBlockCode?: string;
 }
 
 export interface MissionSafetyState {
@@ -101,9 +106,19 @@ export interface MissionControlOptions {
   subWorkerTools?: Readonly<Record<string, SubWorkerToolHandler>>;
   /** Callback notified immediately whenever a sub-worker propagates untrusted taint upward. */
   onSubWorkerTaint?: (event: SubWorkerTaintPropagationEvent) => void;
+  /** Optional Multi-PC Ed25519 executor lease guard enforced right before mission steps & worktree merges. */
+  leaseGuard?: MissionExecutorLeaseManager | (() => MissionExecutorLeaseManager | null) | null;
+  /** When true, every guarded mission step & merge requires an active local lease (`no-active-lease` fails closed). */
+  multiPcRequireLease?: boolean | (() => boolean);
 }
 
 export interface MissionStartOptions {
+  /** Optional explicit mission ID (allows pre-acquiring a Multi-PC lease before starting). */
+  missionId?: string;
+  /** Optional explicit step ID recorded in the Multi-PC idempotent outbox ledger (default `"execute"`). */
+  stepId?: string;
+  /** Optional Multi-PC fencing epoch asserted right before execution. */
+  leaseEpoch?: number;
   /** Working directory override for this mission (defaults to `MissionControl` `cwd`). */
   cwd?: string;
   /**
@@ -333,6 +348,29 @@ export class MissionControl {
     };
   }
 
+  private resolveLeaseGuard(): MissionExecutorLeaseManager | null {
+    const raw = this.options.leaseGuard;
+    if (typeof raw === "function") return raw() ?? null;
+    return raw ?? null;
+  }
+
+  private resolveMultiPcRequireLease(): boolean {
+    const raw = this.options.multiPcRequireLease;
+    if (typeof raw === "function") return raw() === true;
+    return raw === true;
+  }
+
+  private buildMissionActionDigest(
+    missionId: string,
+    stepId: string,
+    command: string,
+    cwd: string,
+  ): string {
+    return createHash("sha256")
+      .update(`${missionId}\0${stepId}\0${cwd}\0${command}`, "utf8")
+      .digest("hex");
+  }
+
   /** Starts a job and returns at once. */
   start(title: string, command: string, startOptions: MissionStartOptions = {}): Mission {
     if (this.running >= MAX_RUNNING) {
@@ -340,8 +378,12 @@ export class MissionControl {
         `${MAX_RUNNING} missions are already running. Wait for one to finish or stop one.`,
       );
     }
+    const missionId =
+      typeof startOptions.missionId === "string" && startOptions.missionId.trim()
+        ? startOptions.missionId.trim()
+        : randomBytes(3).toString("hex");
     const mission: Mission = {
-      id: randomBytes(3).toString("hex"),
+      id: missionId,
       title: title.replace(/\s+/g, " ").trim().slice(0, 120) || "Untitled mission",
       command,
       startedAt: new Date().toISOString(),
@@ -371,14 +413,20 @@ export class MissionControl {
     stopper: AbortController,
     startOptions: MissionStartOptions,
   ): Promise<Mission> {
-    const finish = (state: Mission["state"], output: string): Mission => {
+    const finish = (
+      state: Mission["state"],
+      output: string,
+      opts?: { suppressOnFinished?: boolean },
+    ): Mission => {
       mission.state = stopper.signal.aborted ? "stopped" : state;
       mission.finishedAt = new Date().toISOString();
       mission.output = output.slice(-1500);
       this.stoppers.delete(mission.id);
       this.trim();
       const snapshot = this.cloneMission(mission);
-      this.onFinished(snapshot);
+      if (!opts?.suppressOnFinished) {
+        this.onFinished(snapshot);
+      }
       return snapshot;
     };
 
@@ -391,6 +439,48 @@ export class MissionControl {
     }
 
     const baseCwd = startOptions.cwd ?? this.cwd;
+    const stepId =
+      typeof startOptions.stepId === "string" && startOptions.stepId.trim()
+        ? startOptions.stepId.trim()
+        : "execute";
+    const actionDigest = this.buildMissionActionDigest(mission.id, stepId, command, baseCwd);
+    const leaseGuard = this.resolveLeaseGuard();
+    const requireActiveLease = this.resolveMultiPcRequireLease();
+    let activeLeaseEpoch: number | null = null;
+    if (leaseGuard) {
+      try {
+        await leaseGuard.ensureLoaded();
+        const checked = leaseGuard.assertCanExecuteAction({
+          missionId: mission.id,
+          stepId,
+          ...(startOptions.leaseEpoch !== undefined ? { epoch: startOptions.leaseEpoch } : {}),
+          actionDigest,
+          requireActiveLease,
+          handsOff: Boolean(safety?.handsOff),
+          vaultLocked: safety?.locked === true,
+        });
+        activeLeaseEpoch = checked.epoch;
+      } catch (err) {
+        const code =
+          typeof (err as { code?: unknown } | null)?.code === "string"
+            ? (err as { code: string }).code
+            : "lease-denied";
+        const message = err instanceof Error ? err.message : String(err);
+        mission.leaseBlockCode = code;
+        const isDuplicate =
+          code === "already-completed-or-stopped" || code === "duplicate-action-digest";
+        if (isDuplicate) {
+          mission.deduplicated = true;
+          return finish(
+            "stopped",
+            `Skipped duplicate mission execution (${code}): ${message}`,
+            { suppressOnFinished: true },
+          );
+        }
+        return finish("failed", `Refused starting mission (${code}): ${message}`);
+      }
+    }
+
     const isMutating =
       typeof startOptions.mutating === "boolean"
         ? startOptions.mutating
@@ -513,9 +603,31 @@ export class MissionControl {
     }
 
     if (execError !== null) {
+      if (leaseGuard && activeLeaseEpoch !== null) {
+        await leaseGuard
+          .recordStepExecution({
+            missionId: mission.id,
+            stepId,
+            epoch: activeLeaseEpoch,
+            actionDigest,
+            outcome: stopper.signal.aborted ? "stopped" : "failed",
+          })
+          .catch(() => undefined);
+      }
       return finish("failed", execError instanceof Error ? execError.message : String(execError));
     }
     const ok = result !== null && result.exitCode === 0 && !result.timedOut;
+    if (leaseGuard && activeLeaseEpoch !== null) {
+      await leaseGuard
+        .recordStepExecution({
+          missionId: mission.id,
+          stepId,
+          epoch: activeLeaseEpoch,
+          actionDigest,
+          outcome: stopper.signal.aborted ? "stopped" : ok ? "completed" : "failed",
+        })
+        .catch(() => undefined);
+    }
     return finish(ok ? "succeeded" : "failed", result?.output ?? "");
   }
 
@@ -567,6 +679,40 @@ export class MissionControl {
       };
     }
     const live = this.getEffectiveSafetyState(missionId);
+    const leaseGuard = this.resolveLeaseGuard();
+    const requireActiveLease = this.resolveMultiPcRequireLease();
+    const mergeStepId = "worktree_merge";
+    const mergeDigest = this.buildMissionActionDigest(
+      missionId,
+      mergeStepId,
+      request.commitMessage ?? "merge",
+      this.cwd,
+    );
+    let mergeLeaseEpoch: number | null = null;
+    if (leaseGuard) {
+      try {
+        await leaseGuard.ensureLoaded();
+        const checked = leaseGuard.assertCanExecuteAction({
+          missionId,
+          stepId: mergeStepId,
+          ...(request.leaseEpoch !== undefined ? { epoch: request.leaseEpoch } : {}),
+          actionDigest: mergeDigest,
+          requireActiveLease,
+          handsOff: request.handsOff === true || live.handsOff === true,
+          vaultLocked: live.locked === true,
+        });
+        mergeLeaseEpoch = checked.epoch;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return {
+          ok: false,
+          merged: false,
+          missionId,
+          blockedBy: "lease_denied",
+          reason: message,
+        };
+      }
+    }
     const result = await this.options.isolatedWorkspace.mergeWorktreeIntoBase(missionId, {
       ...request,
       handsOff: request.handsOff === true || live.handsOff === true,
@@ -579,10 +725,23 @@ export class MissionControl {
       contextPulseTaint: request.contextPulseTaint === true || live.contextPulseTaint === true,
     });
     const mission = this.missions.get(missionId);
-    if (result.merged && mission?.worktree) {
-      mission.worktree.merged = true;
-      if (result.cleanedUp) {
-        mission.worktree.cleaned = true;
+    if (result.merged) {
+      if (leaseGuard && mergeLeaseEpoch !== null) {
+        await leaseGuard
+          .recordStepExecution({
+            missionId,
+            stepId: mergeStepId,
+            epoch: mergeLeaseEpoch,
+            actionDigest: mergeDigest,
+            outcome: "completed",
+          })
+          .catch(() => undefined);
+      }
+      if (mission?.worktree) {
+        mission.worktree.merged = true;
+        if (result.cleanedUp) {
+          mission.worktree.cleaned = true;
+        }
       }
     }
     return result;
