@@ -85,8 +85,10 @@ export function getBundledCanonical2DRig(): Rig2dManifest {
 }
 
 /**
- * Builds an asset loader that decodes bundled inline SVG layers as CSP-safe `data:image/svg+xml`
- * `HTMLImageElement`s (falling back cleanly to metadata stubs in headless Node tests lacking `Image`).
+ * Builds an asset loader that decodes bundled inline SVG layers via same-origin `blob:` object
+ * URLs (`img-src 'self' blob:`, revoking each URL in `onload`/`onerror` so zero blob URLs leak),
+ * falling back cleanly to `data:image/svg+xml` only when `URL.createObjectURL` is unavailable or
+ * to metadata stubs in headless Node tests lacking `Image`.
  */
 export function createInlineSvg2DAssetLoader(
   svgByRelPath: ReadonlyMap<string, string>,
@@ -94,6 +96,10 @@ export function createInlineSvg2DAssetLoader(
     baseUrl?: string;
     timeoutMs?: number;
     ImageCtor?: new () => BrowserImageLike;
+    urlApi?: {
+      createObjectURL?: (obj: Blob) => string;
+      revokeObjectURL?: (url: string) => void;
+    };
   } = {},
 ): (assetPath: string) => Promise<unknown> {
   const timeoutMs = Math.max(500, Math.min(30_000, options.timeoutMs ?? 8000));
@@ -108,19 +114,46 @@ export function createInlineSvg2DAssetLoader(
     if (!inlineSvg) {
       return fallbackLoader(assetPath);
     }
-    const dataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(inlineSvg)}`;
+    const urlApi =
+      options.urlApi ??
+      (globalThis.URL as
+        | { createObjectURL?: (obj: Blob) => string; revokeObjectURL?: (url: string) => void }
+        | undefined);
+    const canBlobUrl =
+      typeof Blob === "function" &&
+      typeof urlApi?.createObjectURL === "function" &&
+      typeof urlApi?.revokeObjectURL === "function";
     if (!ImageCtor) {
+      const dataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(inlineSvg)}`;
       return { src: dataUrl, assetPath: normalized };
     }
     return new Promise<BrowserImageLike | null>((resolve) => {
       const img = new ImageCtor();
       let settled = false;
+      let objectUrl: string | null = null;
+      const srcUrl =
+        canBlobUrl && urlApi?.createObjectURL
+          ? (objectUrl = urlApi.createObjectURL(
+              new Blob([inlineSvg], { type: "image/svg+xml" }),
+            ))
+          : `data:image/svg+xml;charset=utf-8,${encodeURIComponent(inlineSvg)}`;
+      const revokeIfNeeded = (): void => {
+        if (objectUrl === null) return;
+        const urlToRevoke = objectUrl;
+        objectUrl = null;
+        try {
+          urlApi?.revokeObjectURL?.(urlToRevoke);
+        } catch {
+          // ignore revocation errors in mocked environments
+        }
+      };
       const finish = (value: BrowserImageLike | null): void => {
         if (settled) return;
         settled = true;
         if (timer !== null) clearTimeout(timer);
         img.onload = null;
         img.onerror = null;
+        revokeIfNeeded();
         resolve(value);
       };
       const timer =
@@ -128,7 +161,7 @@ export function createInlineSvg2DAssetLoader(
       img.decoding = "async";
       img.onload = () => finish(img);
       img.onerror = () => finish(null);
-      img.src = dataUrl;
+      img.src = srcUrl;
       if (img.complete && (img.naturalWidth ?? 0) > 0) {
         finish(img);
       }

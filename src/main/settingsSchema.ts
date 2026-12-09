@@ -359,6 +359,24 @@ export const SettingsPatchSchema = z
         authToken: z.string().max(512).optional(),
         clearAuthToken: z.boolean().optional(),
       }),
+    ambientPresence: z
+      .strictObject({
+        enabled: z.boolean().optional(),
+        homeAssistantUrl: z.string().max(400).optional(),
+        homeAssistantToken: z.string().max(1024).optional(),
+        clearHomeAssistantToken: z.boolean().optional(),
+        certSha256: z.string().max(96).optional(),
+        scenes: z
+          .strictObject({
+            welcome_home: z.string().max(80).optional(),
+            focus: z.string().max(80).optional(),
+            gaming: z.string().max(80).optional(),
+            away: z.string().max(80).optional(),
+          })
+          .optional(),
+        debounceMs: z.number().int().min(600_000).max(86_400_000).optional(),
+        hysteresisMs: z.number().int().min(0).max(600_000).optional(),
+      }),
   })
   .partial()
   .strict();

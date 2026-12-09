@@ -16,6 +16,7 @@ import {
   SETTINGS_LOCKED_NOTHING_SAVED,
   type ConfigStore,
 } from "../core/config.ts";
+import { MASKED_SECRET } from "../core/configSecrets.ts";
 import { registerTailscaleMeshIpc } from "./tailscaleMeshIpc.ts";
 import { type WindowsAgentPlatformController } from "../core/windowsAgentPlatform/index.ts";
 import { createOffTacticalOfficerStatus, MIN_TACTICAL_GSI_TOKEN_LENGTH, toTacticalOfficerSettingsView, type TacticalOfficerStatus } from "../shared/tacticalOfficer.ts";
@@ -126,7 +127,10 @@ import {
 } from "./settingsSchema.ts";
 import { registerCloudCascadeIpc, resolveProbeApiKey } from "./settingsHandlers/cloudCascadeIpc.ts";
 import { registerCompanionSoulIpc } from "./settingsHandlers/companionSoulIpc.ts";
-import { registerConnectorsSyncIpc } from "./settingsHandlers/connectorsSyncIpc.ts";
+import {
+  registerConnectorsSyncIpc,
+  type ConnectorsSyncIpcHandle,
+} from "./settingsHandlers/connectorsSyncIpc.ts";
 import { registerDreamingIpc } from "./settingsHandlers/dreamingIpc.ts";
 import { registerMissionRecoveryIpc } from "./settingsHandlers/missionRecoveryIpc.ts";
 import { registerSecurityGrantsIpc } from "./settingsHandlers/securityGrantsIpc.ts";
@@ -135,6 +139,14 @@ import {
   buildExpressiveGpuTtsSettingsView,
   registerVoiceHardwareIpc,
 } from "./settingsHandlers/voiceHardwareIpc.ts";
+import {
+  registerAvatarStudioIpc,
+  StageContextYieldController,
+} from "./settingsHandlers/avatarStudioIpc.ts";
+import {
+  attachNativeSurfaceController,
+  type NativeSurfaceController,
+} from "./nativeSurfaces.ts";
 
 export { resolveProbeApiKey };
 
@@ -249,6 +261,7 @@ export interface SettingsIpcDeps {
   runDreamingNow?(): Promise<DreamingReport>;
   offlineState?(): OfflineState | null;
   onOfflineChanged?(): void;
+  onAmbientPresenceChanged?(): Promise<void> | void;
   checkConnectivity?(): Promise<OfflineState | null>;
   replayOfflineOutbox?(): Promise<{
     replayed: number;
@@ -333,6 +346,8 @@ export interface SettingsIpcDeps {
   isFullscreenGameActive?(): boolean;
   acousticClassifierStatus?(): Promise<AcousticClassifierStatusView> | AcousticClassifierStatusView;
   setAcousticClassifierEnabled?(enabled: boolean): Promise<AcousticClassifierStatusView>;
+  /** Phase 6 (`EM-9`): yields/restores main Stage 3D WebGL/WebGPU context for Avatar Studio. */
+  onAvatarStudioStageYield?(req: { yield: boolean; reason: string }): void;
   latestTtfaMs?(): number | null;
   latestAecErleDb?(): number | null;
   approveMissionRecovery?(
@@ -407,13 +422,23 @@ export interface SettingsController {
   setHandsAbilities(abilities: SettingsView["hands"]): void;
   setPhoneLink(on: boolean): void;
   setCanAskPassword(can: boolean): void;
+  setGameModeYield(active: boolean): void;
+  notifyHandsOff(active: boolean): void;
+  notifyVaultLocked(locked: boolean): void;
 }
 
 export function createSettingsController(deps: SettingsIpcDeps): SettingsController {
   const { config } = deps;
   const gameOnCard = (): Promise<string | null> =>
     deps.detectGameOnCard ? deps.detectGameOnCard() : cardGameOnCard();
+  let connectorsSyncHandle: ConnectorsSyncIpcHandle | null = null;
   let settingsWindow: BrowserWindow | null = null;
+  let settingsSurfaceController: NativeSurfaceController | null = null;
+  let settingsGameModeYield = false;
+  const avatarStudioStageYield = new StageContextYieldController({
+    onYield: ({ reason }) => deps.onAvatarStudioStageYield?.({ yield: true, reason }),
+    onRestore: ({ reason }) => deps.onAvatarStudioStageYield?.({ yield: false, reason }),
+  });
   let startAtLogin = false;
   let handsAbilities: SettingsView["hands"] = null;
   let phoneLink = false;
@@ -1573,6 +1598,34 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             },
           }
         : {}),
+      ...(patch.ambientPresence !== undefined
+        ? {
+            ambientPresence: (() => {
+              const cur = config.value.ambientPresence;
+              const p = patch.ambientPresence;
+              const trimmedToken =
+                typeof p.homeAssistantToken === "string" ? p.homeAssistantToken.trim() : "";
+              const nextToken =
+                p.clearHomeAssistantToken === true
+                  ? ""
+                  : trimmedToken.length > 0 && trimmedToken !== MASKED_SECRET
+                    ? trimmedToken
+                    : cur.homeAssistantToken;
+              return {
+                ...cur,
+                ...(p.enabled !== undefined ? { enabled: p.enabled } : {}),
+                ...(p.homeAssistantUrl !== undefined
+                  ? { homeAssistantUrl: p.homeAssistantUrl.trim() }
+                  : {}),
+                homeAssistantToken: nextToken,
+                ...(p.certSha256 !== undefined ? { certSha256: p.certSha256.trim() } : {}),
+                ...(p.scenes !== undefined ? { scenes: { ...cur.scenes, ...p.scenes } } : {}),
+                ...(p.debounceMs !== undefined ? { debounceMs: p.debounceMs } : {}),
+                ...(p.hysteresisMs !== undefined ? { hysteresisMs: p.hysteresisMs } : {}),
+              };
+            })(),
+          }
+        : {}),
       ...(patch.hardware !== undefined
         ? {
             hardware: {
@@ -1626,7 +1679,10 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     }
     if (patch.alwaysListening !== undefined) deps.sendToWindow("ui:listen", patch.alwaysListening);
     if (patch.speed !== undefined) await deps.createVoice();
-    if (patch.handsOff !== undefined) await deps.setHandsOff(patch.handsOff);
+    if (patch.handsOff !== undefined) {
+      connectorsSyncHandle?.notifyHandsOff(patch.handsOff === true);
+      await deps.setHandsOff(patch.handsOff);
+    }
     // Each of these can fail by itself (no helper, a port in use). One failing must not
     // keep the others, or the settings further down, from being applied; the first
     // failure is reported once everything else is done.
@@ -1659,6 +1715,11 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     }
     if (patch.offline !== undefined) {
       deps.onOfflineChanged?.();
+    }
+    if (patch.ambientPresence !== undefined) {
+      await attempt(async () => {
+        await deps.onAmbientPresenceChanged?.();
+      });
     }
     if (patch.hardware !== undefined) {
       deps.resourceGovernor?.()?.setVramBudgetProfile(() => config.value.hardware.vramBudgetProfile);
@@ -1759,10 +1820,22 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       }),
     });
     settingsWindow = window;
+    settingsSurfaceController?.dispose();
+    settingsSurfaceController = attachNativeSurfaceController(window, {
+      windowRole: "settings",
+      isTransparentOverlay: false,
+      gameModeYield: settingsGameModeYield || Boolean(deps.isFullscreenGameActive?.()),
+    });
     window.removeMenu();
     window.once("ready-to-show", () => window.show());
     window.on("closed", () => {
+      settingsSurfaceController?.dispose();
+      settingsSurfaceController = null;
+      avatarStudioStageYield.releaseAll("settings-window-closed");
       if (settingsWindow === window) settingsWindow = null;
+    });
+    window.webContents.on("render-process-gone", () => {
+      avatarStudioStageYield.releaseAll("settings-renderer-crashed");
     });
     // The page is the app's own and goes nowhere else.
     attachNavigationGuards(window.webContents, { kind: "deny-all" });
@@ -2373,11 +2446,13 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       attachedClient: deps.attachedClient,
     });
 
-    registerConnectorsSyncIpc({
+    connectorsSyncHandle = registerConnectorsSyncIpc({
       config,
       assertSettingsWindow,
       assertDataUnlocked,
       isDataLocked,
+      isHandsOff: () => config.value.handsOff === true,
+      sealedDataDir: () => deps.dataDir?.() || dataDir(),
       settingsView,
       connectorsViewNow,
       syncStatusViewNow,
@@ -2418,6 +2493,14 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       station: () => deps.reach()?.station ?? null,
       fromTrustedWindow: (event) => fromSettingsWindow(event),
     });
+
+    registerAvatarStudioIpc({
+      assertSettingsWindow,
+      assertDataUnlocked,
+      dataDir: deps.dataDir,
+      bundledRootDir: () => resolveBundledRoot(app.getAppPath()),
+      stageContextYield: avatarStudioStageYield,
+    });
   }
 
   return {
@@ -2455,6 +2538,16 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     },
     setCanAskPassword: (can) => {
       canAskPassword = can;
+    },
+    setGameModeYield: (active) => {
+      settingsGameModeYield = Boolean(active);
+      settingsSurfaceController?.setGameModeYield(settingsGameModeYield);
+    },
+    notifyHandsOff: (active) => {
+      connectorsSyncHandle?.notifyHandsOff(Boolean(active));
+    },
+    notifyVaultLocked: (locked) => {
+      connectorsSyncHandle?.notifyVaultLocked(Boolean(locked));
     },
   };
 }

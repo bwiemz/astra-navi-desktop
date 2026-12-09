@@ -2,6 +2,11 @@ import { isIPv6 } from "node:net";
 import { homedir } from "node:os";
 import type { BootstrapStatusView, HardwareRecommendationView } from "../shared/settings.ts";
 import type { RedactedCommunityKeysSupportView } from "../shared/wasmCommunityIpc.ts";
+import {
+  AMBIENT_HA_FORBIDDEN_BUNDLE_FIELDS,
+  AMBIENT_HA_REDACTION_PATTERNS,
+  redactAmbientHaSecrets,
+} from "./ambientPresence.ts";
 import { redactCommunityKeysForSupportBundle } from "./communityPublisherKeys.ts";
 import type { SelfCheckResult } from "./selfCheck.ts";
 import {
@@ -247,6 +252,25 @@ export const FORBIDDEN_BUNDLE_FIELDS = [
   "audioPcm16Base64",
   "voiceReferenceWav",
   "voice_reference_wav",
+  // SA-8 Read-Only-First Live Personal Connectors credentials, private endpoints & local-only content.
+  "liveConnectors",
+  "live_connectors",
+  "imapPassword",
+  "jmapToken",
+  "caldavPassword",
+  "caldavToken",
+  "githubToken",
+  "githubPat",
+  "github_pat",
+  "vaultPath",
+  "vaultSnippets",
+  "emailBodies",
+  "emailDrafts",
+  "calendarDescriptions",
+  // C-7 Macro-transition Ambient Home Assistant credentials & private endpoint URLs.
+  "ambientPresence",
+  "ambient_presence",
+  ...AMBIENT_HA_FORBIDDEN_BUNDLE_FIELDS,
 ] as const;
 
 const RAW_AUDIO_FIELD_SET: ReadonlySet<string> = new Set([
@@ -520,6 +544,15 @@ export interface ConfigRedactionSource {
       modelPath?: string | null;
       mmprojPath?: string | null;
       binaryPath?: string | null;
+      rpcTunnels?: readonly {
+        remoteHost?: string | null;
+        expectedServerCertSha256?: string | null;
+        clientCertPem?: string | null;
+        clientKeyPem?: string | null;
+        caCertPem?: string | null;
+        expectedHostKeyFingerprint?: string | null;
+        sshUser?: string | null;
+      }[];
     } | null;
   };
   sight?: {
@@ -611,12 +644,17 @@ export interface ConfigRedactionSource {
     valveGsi?: { authToken?: string | null };
     eliteDangerous?: { journalDir?: string | null };
   };
-  /** O-1 IDE bridge auth token & endpoint. */
+  /** O-1 / C-8 IDE bridge auth token, endpoint & remote workspace mappings. */
   ideBridge?: {
     token?: string | null;
     authToken?: string | null;
     bearerToken?: string | null;
     endpoint?: string | null;
+    remoteWorkspaceMap?: readonly {
+      remoteAuthority?: string | null;
+      remoteRoot?: string | null;
+      localRoot?: string | null;
+    }[];
   };
   /** T-3 WASM plugin mediated WS tokens, KV secrets, and T-6 publisher keys. */
   wasmPlugins?: {
@@ -645,6 +683,38 @@ export interface ConfigRedactionSource {
   customBrain?: {
     models?: readonly { baseUrl?: string | null }[];
   };
+  /** SA-8 Live Personal Connectors (Email, CalDAV, GitHub Triage, VaultRagIndex). */
+  liveConnectors?: {
+    email?: {
+      sessionUrl?: string | null;
+      imapHost?: string | null;
+      username?: string | null;
+      password?: string | null;
+      bearerToken?: string | null;
+      pinnedCertSha256?: string | null;
+    } | null;
+    caldav?: {
+      calendarUrl?: string | null;
+      username?: string | null;
+      password?: string | null;
+      bearerToken?: string | null;
+      pinnedCertSha256?: string | null;
+    } | null;
+    github?: {
+      apiBaseUrl?: string | null;
+      token?: string | null;
+      pinnedCertSha256?: string | null;
+    } | null;
+    vaultRag?: {
+      vaultPath?: string | null;
+    } | null;
+  } | null;
+  /** C-7 Opt-in Macro-Transition Ambient Home Assistant presence. */
+  ambientPresence?: {
+    homeAssistantUrl?: string | null;
+    homeAssistantToken?: string | null;
+    certSha256?: string | null;
+  } | null;
 }
 
 /**
@@ -697,6 +767,13 @@ export function collectConfigRedactionLists(
     config.inference?.apiKey,
     config.inference?.managedLlamaServer?.bearerToken,
     config.inference?.managedLlamaServer?.authToken,
+    ...(config.inference?.managedLlamaServer?.rpcTunnels ?? []).flatMap((t) => [
+      t?.clientKeyPem,
+      t?.clientCertPem,
+      t?.caCertPem,
+      t?.expectedServerCertSha256,
+      t?.expectedHostKeyFingerprint,
+    ]),
     config.providers?.openai?.apiKey,
     config.providers?.anthropic?.apiKey,
     config.providers?.gemini?.apiKey,
@@ -735,6 +812,16 @@ export function collectConfigRedactionLists(
     ...(config.wasmPlugins?.kvSecrets ?? []),
     ...(config.wasmPlugins?.publisherKeys ?? []),
     ...(config.publisherKeys ?? []),
+    config.liveConnectors?.email?.password,
+    config.liveConnectors?.email?.bearerToken,
+    config.liveConnectors?.email?.pinnedCertSha256,
+    config.liveConnectors?.caldav?.password,
+    config.liveConnectors?.caldav?.bearerToken,
+    config.liveConnectors?.caldav?.pinnedCertSha256,
+    config.liveConnectors?.github?.token,
+    config.liveConnectors?.github?.pinnedCertSha256,
+    config.ambientPresence?.homeAssistantToken,
+    config.ambientPresence?.certSha256,
   ]);
 
   const isLoopbackHostname = (host: string): boolean => {
@@ -756,6 +843,10 @@ export function collectConfigRedactionLists(
     config.inference?.managedLlamaServer?.modelPath,
     config.inference?.managedLlamaServer?.mmprojPath,
     config.inference?.managedLlamaServer?.binaryPath,
+    ...(config.inference?.managedLlamaServer?.rpcTunnels ?? []).flatMap((t) => [
+      nonLoopbackHost(t?.remoteHost),
+      t?.sshUser,
+    ]),
     config.sight?.visionEndpoint,
     config.sight?.llamaServerPath,
     ...lanTtsSources.flatMap((src) => [src.endpointUrl, src.baseUrl, nonLoopbackHost(src.host)]),
@@ -777,6 +868,11 @@ export function collectConfigRedactionLists(
     nonLoopbackHost(config.listeners?.sync?.host),
     config.tacticalOfficer?.eliteDangerous?.journalDir,
     config.ideBridge?.endpoint,
+    ...(config.ideBridge?.remoteWorkspaceMap ?? []).flatMap((m) => [
+      m?.remoteAuthority,
+      m?.remoteRoot,
+      m?.localRoot,
+    ]),
     config.station?.tailscaleHostname,
     config.station?.magicDnsHost,
     config.station?.tailscaleIp,
@@ -787,6 +883,17 @@ export function collectConfigRedactionLists(
     config.cloudProfileCard?.staticBio,
     options.stationUsername,
     ...(config.fleet?.machines ?? []).flatMap((m) => [m?.name, m?.host, m?.user]),
+    config.liveConnectors?.email?.sessionUrl,
+    nonLoopbackHost(config.liveConnectors?.email?.imapHost),
+    config.liveConnectors?.email?.username,
+    config.liveConnectors?.caldav?.calendarUrl,
+    config.liveConnectors?.caldav?.username,
+    config.liveConnectors?.github?.apiBaseUrl &&
+    config.liveConnectors.github.apiBaseUrl.trim().toLowerCase() !== "https://api.github.com"
+      ? config.liveConnectors.github.apiBaseUrl
+      : null,
+    config.liveConnectors?.vaultRag?.vaultPath,
+    config.ambientPresence?.homeAssistantUrl,
     ...mcpRedaction.identifiers,
   ]);
 
@@ -862,10 +969,12 @@ function shouldRedactIdentifierLiteral(secret: string): boolean {
 
 /** Scrubs credentials, API keys (`AIza`, `AKIA`/`ASIA`, `sk-`, etc.), and PEM private keys without altering benign paths or recipient addresses. */
 export function scrubCredentialTokens(text: string): string {
-  return hidePrivateKeyBlocks(withoutSecrets(text))
-    .replace(PRIVATE_KEY_TRUNCATED_RE, "[redacted-private-key]")
-    .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[redacted-api-key]")
-    .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[redacted-aws-key]");
+  return redactAmbientHaSecrets(
+    hidePrivateKeyBlocks(withoutSecrets(text))
+      .replace(PRIVATE_KEY_TRUNCATED_RE, "[redacted-private-key]")
+      .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[redacted-api-key]")
+      .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[redacted-aws-key]"),
+  );
 }
 
 /** A secret's name as the old name rule had it: one of these words at the start of a word. */
@@ -1170,7 +1279,7 @@ export function redactSupportText(
   collectFullSpans(BINARY_OPUS_BLOB_RE, "[redacted-audio]", 3);
   collectGroup2Spans(/(--?(?:password|passwd|token|secret|api-key|key)[= ])(\S+)/gi, "[hidden]", 3);
   collectGroup2Spans(/(:\/\/[^\s/:@]+:)([^\s/@]+)@/g, "[hidden]", 3);
-  collectFullSpans(/\b(?:sk|pk|ghp|gho|github_pat|xox[abp]|hf)[-_][A-Za-z0-9_-]{16,}\b/g, "[hidden]", 3);
+  collectFullSpans(/\b(?:sk|pk|gh[pousr]|github_pat|xox[abp]|hf)[-_][A-Za-z0-9_-]{16,}\b/g, "[hidden]", 3);
   collectFullSpans(/\bastra_tok_[A-Za-z0-9_-]{16,}\b/g, "[hidden]", 3);
   collectFullSpans(
     /\bastra_(?:wasm|kv|ws|ide|bridge|pub|llama|tts|mcp)(?:_tok)?_[A-Za-z0-9_-]{12,}\b/g,
@@ -1180,6 +1289,22 @@ export function redactSupportText(
   collectFullSpans(/\bed25519_pub_[A-Za-z0-9+/=_-]{16,}\b/g, "[hidden]", 3);
   collectFullSpans(/\bAIza[0-9A-Za-z_-]{16,}\b/g, "[hidden]", 3);
   collectFullSpans(/\bAKIA[0-9A-Z]{16}\b/g, "[hidden]", 3);
+  // C-7 Ambient Home Assistant tokens, Bearer headers, JWTs, and homeAssistantToken fields (priority 3)
+  for (const haPattern of AMBIENT_HA_REDACTION_PATTERNS) {
+    const freshRe = new RegExp(haPattern.source, haPattern.flags);
+    collectRegexSpans(freshRe, 3, (m) => {
+      const prefix = m[1] ?? "";
+      const start = m.index + prefix.length;
+      const end = m.index + m[0].length;
+      if (end <= start) return null;
+      const matchedTail = out.slice(start, end);
+      const replacement =
+        matchedTail.startsWith('"') && matchedTail.endsWith('"')
+          ? '"[redacted-ha-secret]"'
+          : "[redacted-ha-secret]";
+      return { start, end, replacement };
+    });
+  }
   // Private key blocks, found in one pass (`findPrivateKeyBlocks`), each as a span here (3)
   // and as a structural one below (2). One with no end line runs to the end of the text.
   const keyBlocks = findPrivateKeyBlocks(out);
@@ -1493,7 +1618,7 @@ export function assertSupportBundleSafe(jsonText: string): void {
     throw new Error("Unsafe support bundle: private key material detected.");
   }
   if (
-    /\b(?:sk|pk|ghp|gho|github_pat|xox[abp]|hf)[-_][A-Za-z0-9_-]{16,}\b/.test(jsonText) ||
+    /\b(?:sk|pk|gh[pousr]|github_pat|xox[abp]|hf)[-_][A-Za-z0-9_-]{16,}\b/.test(jsonText) ||
     /\bastra_tok_[A-Za-z0-9_-]{16,}\b/.test(jsonText) ||
     /\bastra_(?:wasm|kv|ws|ide|bridge|pub|llama|tts|mcp)(?:_tok)?_[A-Za-z0-9_-]{12,}\b/.test(
       jsonText,

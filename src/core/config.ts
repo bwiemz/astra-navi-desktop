@@ -149,6 +149,38 @@ export const ConfigSchema = z.object({
           enableMtp: z.boolean().default(false),
           cpuMoeLayers: z.number().int().min(1).max(256).nullable().default(null),
           parallelSlots: z.number().int().min(1).max(8).default(1),
+          rpcTunnels: z
+            .array(
+              z.discriminatedUnion("mode", [
+                z.object({
+                  id: z.string().max(80).optional(),
+                  mode: z.literal("mtls"),
+                  fullMirrorTrusted: z.boolean(),
+                  remoteHost: z.string().min(1).max(255),
+                  remotePort: z.number().int().min(1).max(65535),
+                  localEndpoint: z.string().max(120).optional(),
+                  expectedServerCertSha256: z.string().min(1).max(128),
+                  clientCertPem: z.string().min(1).max(16_384),
+                  clientKeyPem: z.string().min(1).max(16_384),
+                  caCertPem: z.string().max(16_384).optional(),
+                  connectTimeoutMs: z.number().int().min(100).max(60_000).optional(),
+                }),
+                z.object({
+                  id: z.string().max(80).optional(),
+                  mode: z.literal("ssh"),
+                  fullMirrorTrusted: z.boolean(),
+                  remoteHost: z.string().min(1).max(255),
+                  sshPort: z.number().int().min(1).max(65535).optional(),
+                  localEndpoint: z.string().min(1).max(120),
+                  remoteLoopbackTarget: z.string().min(1).max(120),
+                  strictHostKeyChecking: z.boolean(),
+                  expectedHostKeyFingerprint: z.string().max(160).optional(),
+                  sshUser: z.string().max(120).optional(),
+                }),
+              ]),
+            )
+            .max(8)
+            .optional(),
         })
         .optional(),
     })
@@ -808,6 +840,59 @@ export const ConfigSchema = z.object({
     })
     .prefault({}),
   /**
+   * Opt-in SA-8 Read-Only-First Live Personal Connectors (Draft-Only IMAP/JMAP Email,
+   * Read-Only CalDAV Calendar, Pinned Read-Only GitHub Triage, Local Obsidian/Markdown VaultRagIndex).
+   * Strictly OFF by default (`enabled: false`), local-only, and credentials sealed write-only.
+   */
+  liveConnectors: z
+    .object({
+      email: z
+        .object({
+          enabled: z.boolean().default(false),
+          protocol: z.enum(["jmap", "imap"]).default("jmap"),
+          sessionUrl: z.string().max(400).default(""),
+          imapHost: z.string().max(255).default(""),
+          imapPort: z.number().int().min(1).max(65535).default(993),
+          username: z.string().max(255).default(""),
+          password: z.string().max(512).default(""),
+          bearerToken: z.string().max(1024).default(""),
+          allowPrivateLanPinned: z.boolean().default(false),
+          pinnedCertSha256: z.string().max(96).default(""),
+        })
+        .prefault({}),
+      caldav: z
+        .object({
+          enabled: z.boolean().default(false),
+          calendarUrl: z.string().max(400).default(""),
+          calendarName: z.string().max(80).default("CalDAV"),
+          username: z.string().max(255).default(""),
+          password: z.string().max(512).default(""),
+          bearerToken: z.string().max(1024).default(""),
+          allowPrivateLanPinned: z.boolean().default(false),
+          pinnedCertSha256: z.string().max(96).default(""),
+        })
+        .prefault({}),
+      github: z
+        .object({
+          enabled: z.boolean().default(false),
+          apiBaseUrl: z.string().max(400).default("https://api.github.com"),
+          defaultOwner: z.string().max(100).default(""),
+          defaultRepo: z.string().max(100).default(""),
+          token: z.string().max(512).default(""),
+          allowPrivateLanPinned: z.boolean().default(false),
+          pinnedCertSha256: z.string().max(96).default(""),
+        })
+        .prefault({}),
+      vaultRag: z
+        .object({
+          enabled: z.boolean().default(false),
+          vaultPath: z.string().max(500).default(""),
+          maxFiles: z.number().int().min(1).max(10_000).default(2000),
+        })
+        .prefault({}),
+    })
+    .prefault({}),
+  /**
    * Opt-in anti-cheat-safe Tactical Officer game telemetry bridges (Elite Dangerous journal +
    * Status.json, loopback-only Valve GSI for CS2/Dota 2, loopback-only Sim-racing UDP, and
    * combat-lull callout gating through `Initiative`). Strictly Off by default.
@@ -908,6 +993,44 @@ export const ConfigSchema = z.object({
       userCdpUrl: z.string().max(240).default(""),
       interactiveBrowserActionsEnabled: z.boolean().default(false),
       allowlist: z.array(z.string().max(300)).max(64).default([]),
+    })
+    .prefault({}),
+  /**
+   * Opt-in macro-transition Ambient Home Assistant presence (`C-7`).
+   * Strictly OFF by default (`enabled: false`), owner-only, macro transitions ONLY
+   * (`welcome_home` | `focus` | `gaming` | `away`), and token sealed write-only via `configSecrets.ts`.
+   */
+  ambientPresence: z
+    .object({
+      enabled: z.boolean().default(false),
+      homeAssistantUrl: z.string().max(400).default(""),
+      homeAssistantToken: z.string().max(1024).default(""),
+      certSha256: z.string().max(96).default(""),
+      scenes: z
+        .object({
+          welcome_home: z.string().max(80).optional(),
+          focus: z.string().max(80).optional(),
+          gaming: z.string().max(80).optional(),
+          away: z.string().max(80).optional(),
+        })
+        .prefault({}),
+      debounceMs: z.number().int().min(600_000).max(86_400_000).default(600_000),
+      hysteresisMs: z.number().int().min(0).max(600_000).default(30_000),
+    })
+    .prefault({}),
+  /** Opt-in Multi-IDE Bridge remote workspace mappings (`C-8`, Remote-SSH / WSL). Default `[]` (fail-closed). */
+  ideBridge: z
+    .object({
+      remoteWorkspaceMap: z
+        .array(
+          z.object({
+            remoteAuthority: z.string().min(1).max(200),
+            remoteRoot: z.string().min(1).max(400),
+            localRoot: z.string().min(1).max(500),
+          }),
+        )
+        .max(32)
+        .default([]),
     })
     .prefault({}),
   /** Persisted AIRI-style magnetic chat drawer snap/detach state (`R-4b`). */

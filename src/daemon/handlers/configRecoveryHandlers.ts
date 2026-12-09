@@ -69,7 +69,12 @@ export function restoreMaskedConfigPatch(
           existingById.set(item["id"], item);
         }
       }
-      return incoming.map((entry) => {
+      const isRpcTunnels =
+        path.length === 3 &&
+        path[0] === "inference" &&
+        path[1] === "managedLlamaServer" &&
+        path[2] === "rpcTunnels";
+      return incoming.map((entry, idx) => {
         if (
           isPlainRecord(entry) &&
           Object.hasOwn(entry, "id") &&
@@ -90,6 +95,24 @@ export function restoreMaskedConfigPatch(
               item["name"] === entry["name"],
           );
           return restoreMaskedConfigPatch(entry, matchedByName, path);
+        }
+        if (isRpcTunnels && isPlainRecord(entry)) {
+          const remoteHost = typeof entry["remoteHost"] === "string" ? entry["remoteHost"] : null;
+          const remotePort = typeof entry["remotePort"] === "number" ? entry["remotePort"] : null;
+          const matchedByHostPort =
+            remoteHost !== null && remotePort !== null
+              ? existing.find(
+                  (item) =>
+                    isPlainRecord(item) &&
+                    item["remoteHost"] === remoteHost &&
+                    item["remotePort"] === remotePort,
+                )
+              : undefined;
+          const fallbackByIndex =
+            matchedByHostPort === undefined && idx < existing.length && isPlainRecord(existing[idx])
+              ? existing[idx]
+              : undefined;
+          return restoreMaskedConfigPatch(entry, matchedByHostPort ?? fallbackByIndex, path);
         }
         return restoreMaskedConfigPatch(entry, undefined, path);
       });
@@ -150,6 +173,8 @@ export interface ConfigRecoveryHandlerDeps {
   syncRoutingAndOfflineFromConfig: () => void;
   syncListenersFromConfig: () => Promise<void>;
   syncConnectorsFromConfig: () => Promise<void>;
+  syncAmbientFromConfig?: () => void;
+  setHandsOff?: (off: boolean) => Promise<void>;
   getBrain: () => Brain | null;
   getIpcServer: () => DaemonIpcServer | null;
   setLegacyLeftBehind: (left: readonly LeftBehind[]) => void;
@@ -316,10 +341,27 @@ export function createConfigRecoveryHandlers(
         for (const key of Object.keys(restored) as (keyof Config)[]) {
           (sanitizedPatch as Record<string, unknown>)[key] = checked.data[key];
         }
-        await deps.config.update(sanitizedPatch);
+        const hasHandsOff = Object.hasOwn(sanitizedPatch, "handsOff");
+        const handsOffTarget = hasHandsOff ? sanitizedPatch.handsOff === true : null;
+        if (hasHandsOff && deps.setHandsOff) {
+          const restPatch: Partial<Config> = {};
+          for (const [k, v] of Object.entries(sanitizedPatch)) {
+            if (k !== "handsOff") (restPatch as Record<string, unknown>)[k] = v;
+          }
+          if (handsOffTarget === true) {
+            await deps.setHandsOff(true);
+            if (Object.keys(restPatch).length > 0) await deps.config.update(restPatch);
+          } else {
+            if (Object.keys(restPatch).length > 0) await deps.config.update(restPatch);
+            await deps.setHandsOff(false);
+          }
+        } else {
+          await deps.config.update(sanitizedPatch);
+        }
         deps.syncRoutingAndOfflineFromConfig();
         await deps.syncListenersFromConfig();
         await deps.syncConnectorsFromConfig();
+        deps.syncAmbientFromConfig?.();
         deps.getBrain()?.markInstructionsDirty();
         const ipcServer = deps.getIpcServer();
         ipcServer?.broadcastEvent("config:changed", { keys: Object.keys(restored) });

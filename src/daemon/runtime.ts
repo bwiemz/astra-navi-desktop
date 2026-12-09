@@ -138,6 +138,7 @@ import { OsContextEventBus } from "../core/osEventBus.ts";
 import type { PluginSandbox } from "../core/pluginSandbox.ts";
 import type { PluginRegistry } from "../core/pluginSdk.ts";
 import type { PluginSandboxPlatformSummary, WasmtimeProbeStatus } from "../shared/wasmPluginSandbox.ts";
+import { killActiveWorkflows } from "../core/wasmWorkflowRunner.ts";
 import { ToolSequenceGuard, type PluginActionTraits } from "../core/riskRules.ts";
 import { actionsFile, agendaFile, archiveFile, configFile, dataDir, deckLogFile, distilledSftFile, exportsDir, fleetDir, herPrivateDirs, historyFile, journalFile, memoryFile, missionInboxFile, missionsFile, modelsDir, ordersFile, playLogFile, remindersFile, resolveBundledRoot, routinesFile, searchCountFile, stationDir, storeFile, tracesFile, trainingPairsFile, voiceTimersFile, workspaceDir } from "../core/paths.ts";
 import {
@@ -251,6 +252,12 @@ import {
   createAgencyMissionHandlers,
   type AgencyMissionController,
 } from "./handlers/agencyMissionHandlers.ts";
+import {
+  createAmbientContinuityController,
+  type AmbientContinuityController,
+} from "./handlers/ambientContinuityHandlers.ts";
+import type { P6AmbientAndAncsSubsystems } from "../core/ambientPresence.ts";
+import type { AsyncLongBuildTracker } from "../core/unrealBuildWatch.ts";
 import {
   createCloudCascadeHandlers,
   isValidProviderKind,
@@ -569,6 +576,7 @@ export class AstraDaemon {
   private osEventBusFocusUnsub: (() => void) | null = null;
   private episodicOsBusUnsub: (() => void) | null = null;
   private lastFocusCompanyActive = false;
+  private screenLocked = false;
   private attentionArbiter: AttentionArbiter | null = null;
   private openLoops: OpenLoopTracker | null = null;
   private dailyRituals: DailyRitualsManager | null = null;
@@ -717,6 +725,7 @@ export class AstraDaemon {
   private readonly companion: CompanionController;
   private readonly voiceAudio: VoiceAudioController;
   private readonly configRecovery: ConfigRecoveryController;
+  private readonly ambientContinuity: AmbientContinuityController;
 
   constructor(options: AstraDaemonOptions = {}) {
     this.options = options;
@@ -924,11 +933,24 @@ export class AstraDaemon {
       syncRoutingAndOfflineFromConfig: () => this.syncRoutingAndOfflineFromConfig(),
       syncListenersFromConfig: () => this.syncListenersFromConfig(),
       syncConnectorsFromConfig: () => this.syncConnectorsFromConfig(),
+      syncAmbientFromConfig: () => {
+        this.ambientContinuity.syncFromConfig();
+      },
+      setHandsOff: (off) => this.setHandsOff(off),
       getBrain: () => this.brain,
       getIpcServer: () => this.ipcServer,
       setLegacyLeftBehind: (left) => {
         this.legacyLeftBehind = left;
       },
+    });
+    this.ambientContinuity = createAmbientContinuityController({
+      getConfig: () => this.config.value,
+      getCompanionSenses: () => this.companionSenses,
+      getMissionInbox: () => this.missionInbox,
+      getReach: () => this.reach,
+      getIdeBridgeServer: () => this.ideBridgeServer,
+      isHandsOff: () => this.config.value.handsOff === true,
+      isLocked: () => this.isLocked(),
     });
   }
 
@@ -1011,11 +1033,22 @@ export class AstraDaemon {
     value: unknown,
     options: { applyLive?: boolean } = {},
   ): Promise<{ path: string; value: unknown }> {
+    const trimmedPath = path.trim();
+    if (options.applyLive === true && trimmedPath === "handsOff") {
+      if (typeof value !== "boolean") {
+        throw new Error(`That is not a valid value for "${path}": expected boolean.`);
+      }
+      await this.setHandsOff(value);
+      this.ipcServer?.broadcastEvent("config:changed", { path });
+      this.ipcServer?.broadcastEvent("presence:changed", {});
+      return { path, value: this.configGet(path) };
+    }
     await this.config.setAtPath(path, value);
     if (options.applyLive === true) {
       this.syncRoutingAndOfflineFromConfig();
       await this.syncListenersFromConfig();
       await this.syncConnectorsFromConfig();
+      this.ambientContinuity.syncFromConfig();
       this.brain?.markInstructionsDirty();
     }
     this.ipcServer?.broadcastEvent("config:changed", { path });
@@ -1064,6 +1097,34 @@ export class AstraDaemon {
   }
   getAttentionArbiter(): AttentionArbiter | null {
     return this.attentionArbiter;
+  }
+  getAmbientContinuity(): AmbientContinuityController {
+    return this.ambientContinuity;
+  }
+  getP6AmbientAndAncs(): P6AmbientAndAncsSubsystems | null {
+    return this.ambientContinuity.getP6Subsystems();
+  }
+  getLongBuildTracker(): AsyncLongBuildTracker {
+    return this.ambientContinuity.getLongBuildTracker();
+  }
+  setP6Locked(locked: boolean): void {
+    const next = Boolean(locked);
+    this.screenLocked = next;
+    this.ambientContinuity.setLocked(next);
+    if (next) {
+      this.missions?.handleVaultLock();
+      void killActiveWorkflows("screen-lock").catch(() => undefined);
+      this.vaultRagIndex = null;
+      this.vaultRagRootsKey = "";
+    }
+  }
+  killSyncHandsOff(off: boolean): void {
+    this.ambientContinuity.setHandsOff(off);
+    if (off) {
+      this.missions?.abortAllSubWorkers("hands-off");
+      this.vaultRagIndex = null;
+      this.vaultRagRootsKey = "";
+    }
   }
   getCalmProactivityFabric(): CalmProactivityFabricHandle | null {
     return this.calmFabric;
@@ -1415,6 +1476,9 @@ export class AstraDaemon {
   getCompanionState(): CompanionStateStore | null {
     return this.companionState;
   }
+  getCompanionSenses(): CompanionSenses | null {
+    return this.companionSenses;
+  }
   setWeatherAllowedPlaces(places: readonly string[]): void {
     this.configuredWeatherPlaces = [
       ...new Set(
@@ -1656,11 +1720,14 @@ export class AstraDaemon {
     return paused;
   }
   async setHandsOff(off: boolean): Promise<void> {
+    let workflowKillPromise: Promise<unknown> | null = null;
     if (off) {
-      // Synchronous <1ms kill-switch for all scoped capability grants before async I/O (`SA-5b`).
+      // Synchronous <1ms kill-switch for scoped capability grants, sub-workers, vault index & active WASM workflows before async I/O (`SA-5b` / `P6`).
       this.safetyHandle?.grantStore.revokeAll("hands-off");
       this.brain?.revokeAllGrants("hands-off");
+      workflowKillPromise = killActiveWorkflows("hands-off").catch(() => undefined);
     }
+    this.killSyncHandsOff(off);
     this.acousticEventLoop?.setHandsOff(off);
     this.reach?.station?.setHandsOff(off);
     this.ipcServer?.getBinaryAudioPlane()?.setHandsOff(off);
@@ -1679,6 +1746,7 @@ export class AstraDaemon {
     await this.guidedCoach?.stop().catch(() => undefined);
     await this.research?.stopAll();
     await this.missions?.stopAll();
+    if (workflowKillPromise) await workflowKillPromise;
     await this.workspaceManager?.cleanupAllWorktrees("handsOff").catch(() => undefined);
     await this.pauseActiveQueueJobs("hands-off enabled");
   }
@@ -2561,6 +2629,10 @@ export class AstraDaemon {
         this.uiBridge.onFocusCompanyMode?.(deepFocus);
         this.ipcServer?.broadcastEvent("stage:focus-company", { active: deepFocus });
       }
+      if (change.snapshot.screenLocked !== change.previous?.screenLocked) {
+        this.setP6Locked(change.snapshot.screenLocked || this.isLocked());
+      }
+      void this.ambientContinuity.onAttentionTransition(state).catch(() => undefined);
       if (change.snapshot.screenLocked && !change.previous?.screenLocked && this.handoffContinuity) {
         const pinned = this.board?.pinnedView() ?? null;
         this.handoffContinuity.onPcLocked({
@@ -3053,6 +3125,14 @@ export class AstraDaemon {
       },
       onMood: (mood, postureHint) => {
         this.moodChannel.update(mood, postureHint);
+      },
+      onEvent: (event) => {
+        if (event.type === "presence") {
+          const state = event.payload["state"];
+          if (state === "home" || state === "away") {
+            void this.ambientContinuity.onPhonePresenceTransition(state).catch(() => undefined);
+          }
+        }
       },
     });
 
@@ -3590,6 +3670,7 @@ export class AstraDaemon {
       const ideAuto = await autoStartIdeBridge({
         stateFilePath: ideStatePath,
         allowedWorkspaces: () => [this.environment?.workspace ?? this.workspacePath],
+        remoteWorkspaceMap: () => this.config.value.ideBridge?.remoteWorkspaceMap ?? [],
         allowConnectedIdeWorkspaces: false,
         registerRedaction: (redaction) => {
           this.ideBridgeRedaction = redaction;
@@ -4186,6 +4267,7 @@ export class AstraDaemon {
         this.osEventBus?.setGameState(game);
         this.companionSenses?.onGameStarted(game);
         this.proactiveTuning?.beginGameMatch(game);
+        void this.ambientContinuity.onGameTransition(true).catch(() => undefined);
         this.uiBridge.onStageReaction?.("game-started", game);
         this.uiBridge.onFullscreenGameStarted?.(game);
         if (this.config.value.yieldToGames) {
@@ -4197,6 +4279,7 @@ export class AstraDaemon {
         this.osEventBus?.setGameState(null);
         this.companionSenses?.onGameEnded(game, minutes);
         this.proactiveTuning?.endGameMatch();
+        void this.ambientContinuity.onGameTransition(false).catch(() => undefined);
         this.uiBridge.onStageReaction?.("game-ended", game);
         this.uiBridge.onFullscreenGameEnded?.(game);
         if (this.uiBridge.onGameEnded) {
@@ -4273,26 +4356,40 @@ export class AstraDaemon {
       },
     });
 
-    this.missions = new MissionControl(workspace, (mission) => {
-      const outcome =
-        mission.state === "succeeded"
-          ? "finished successfully"
-          : mission.state === "stopped"
-            ? "was stopped"
-            : "failed";
-      this.calmFabric?.buildWatcher.observeMission(mission);
-      this.initiative?.raise({
-        kind: "mission",
-        requested: true,
-        outsideText: true,
-        text: `The background job "${mission.title}" ${outcome}. The end of its output: ${mission.output.slice(-600) || "(nothing)"}`,
-        plain: `The background job "${mission.title}" ${outcome}.`,
-      });
-      this.uiBridge.onStageReaction?.(
-        mission.state === "succeeded" ? "mission-finished" : "mission-failed",
-        mission.title,
-      );
-    });
+    this.missions = new MissionControl(
+      workspace,
+      (mission) => {
+        const outcome =
+          mission.state === "succeeded"
+            ? "finished successfully"
+            : mission.state === "stopped"
+              ? "was stopped"
+              : "failed";
+        this.calmFabric?.buildWatcher.observeMission(mission);
+        this.initiative?.raise({
+          kind: "mission",
+          requested: true,
+          outsideText: true,
+          text: `The background job "${mission.title}" ${outcome}. The end of its output: ${mission.output.slice(-600) || "(nothing)"}`,
+          plain: `The background job "${mission.title}" ${outcome}.`,
+        });
+        this.uiBridge.onStageReaction?.(
+          mission.state === "succeeded" ? "mission-finished" : "mission-failed",
+          mission.title,
+        );
+      },
+      {
+        getSafetyState: () => ({
+          handsOff: this.config.value.handsOff === true,
+          locked: this.isLocked() || this.screenLocked,
+        }),
+        workspaceDir: workspace,
+        ...(this.resourceGovernor ? { resourceGovernor: this.resourceGovernor } : {}),
+        onSubWorkerTaint: (event) => {
+          this.brain?.noteSubWorkerTaint(event.taint, event.source);
+        },
+      },
+    );
 
     this.approvalDesk = new ApprovalDesk({
       showAtPc: (card, sensitive, signal) => {
@@ -5032,6 +5129,19 @@ export class AstraDaemon {
         this.uiBridge.onPresenceChanged?.();
         return { ok: true, handsOff: off };
       },
+      "screenLock.set": (params) => {
+        const locked = params["locked"] === true;
+        this.setP6Locked(locked);
+        this.osEventBus?.setScreenLocked(locked);
+        this.acousticEventLoop?.setScreenLocked?.(locked);
+        if (locked) {
+          void this.cloudCascade
+            .getManagedLlamaServer()
+            ?.onPrivacyBoundary("screen-lock")
+            .catch(() => undefined);
+        }
+        return { ok: true, locked };
+      },
       "acoustic.status": () => this.getAcousticClassifierStatus(),
       "acoustic.setEnabled": async (params) => {
         const enabled = params["enabled"] === true;
@@ -5212,6 +5322,7 @@ export class AstraDaemon {
         watcher.dispose();
       }
       this.unrealBuildWatchers.clear();
+      await this.ambientContinuity.stop().catch(() => undefined);
       this.disconnectCharacterState?.();
       this.disconnectCharacterState = null;
       this.sharedAttention = null;

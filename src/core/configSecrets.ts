@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { AMBIENT_HA_SECRET_KEY } from "./ambientPresence.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 
 /**
@@ -38,6 +39,12 @@ export const SEALED_CONFIG_PATHS: Readonly<Record<string, SecretKind>> = {
   "routing.gameModeLanFailover.apiKey": "string",
   "routing.gameModeLanFailover.clientKeyPem": "optional",
   "voice.expressiveGpuTts.authToken": "string",
+  "liveConnectors.email.password": "string",
+  "liveConnectors.email.bearerToken": "string",
+  "liveConnectors.caldav.password": "string",
+  "liveConnectors.caldav.bearerToken": "string",
+  "liveConnectors.github.token": "string",
+  [AMBIENT_HA_SECRET_KEY]: "string",
 };
 
 /**
@@ -78,11 +85,20 @@ function pluginSecretPath(pluginId: string, key: string): string {
   return ["wave2", "pluginConnections", pluginId, "settings", key].map(escapeSegment).join(".");
 }
 
+function rpcTunnelSecretPath(selector: string): string {
+  return `inference.managedLlamaServer.rpcTunnels.${selector}.clientKeyPem`;
+}
+
 function splitPath(path: string): string[] {
   return path
     .split(".")
     .map((segment, index, all) =>
-      index === 2 && all[0] === "mcp" && segment.startsWith("@")
+      (index === 2 && all[0] === "mcp" && segment.startsWith("@")) ||
+      (index === 3 &&
+        all[0] === "inference" &&
+        all[1] === "managedLlamaServer" &&
+        all[2] === "rpcTunnels" &&
+        segment.startsWith("@"))
         ? `@${unescapeSegment(segment.slice(1))}`
         : unescapeSegment(segment),
     );
@@ -95,6 +111,12 @@ function isSealedConfigPath(path: string): boolean {
   if (key === undefined || rest.length > 0) return false;
   if (top === "mcp" && list === "servers") {
     return owner?.startsWith("@") === true && (map === "env" || map === "headers");
+  }
+  if (top === "inference" && list === "managedLlamaServer" && owner === "rpcTunnels") {
+    return (
+      (map?.startsWith("@") === true || /^#\d+$/.test(map ?? "")) &&
+      key === "clientKeyPem"
+    );
   }
   return top === "wave2" && list === "pluginConnections" && map === "settings";
 }
@@ -132,6 +154,23 @@ function secretPaths(config: Record<string, unknown>): [string, SecretKind][] {
       }
     }
   }
+  const inference = config["inference"];
+  const managedLlama = isRecord(inference) ? inference["managedLlamaServer"] : undefined;
+  const rpcTunnels = isRecord(managedLlama) ? managedLlama["rpcTunnels"] : undefined;
+  if (Array.isArray(rpcTunnels)) {
+    const seenIds = new Set<string>();
+    for (let index = 0; index < rpcTunnels.length; index += 1) {
+      const tunnel = rpcTunnels[index];
+      if (!isRecord(tunnel)) continue;
+      const rawId = tunnel["id"];
+      const hasUniqueId = typeof rawId === "string" && rawId.length > 0 && !seenIds.has(rawId);
+      if (hasUniqueId) seenIds.add(rawId);
+      const selector = hasUniqueId ? `@${escapeSegment(rawId)}` : `#${index}`;
+      if (typeof tunnel["clientKeyPem"] === "string" || tunnel["mode"] === "mtls") {
+        out.push([rpcTunnelSecretPath(selector), "optional"]);
+      }
+    }
+  }
   return out;
 }
 
@@ -163,6 +202,11 @@ function parentOf(root: Record<string, unknown>, path: string): Record<string, u
     if (Array.isArray(node) && part.startsWith("@")) {
       const id = part.slice(1);
       node = node.find((entry) => isRecord(entry) && entry["id"] === id);
+      continue;
+    }
+    if (Array.isArray(node) && /^#\d+$/.test(part)) {
+      const idx = Number.parseInt(part.slice(1), 10);
+      node = idx >= 0 && idx < node.length ? node[idx] : undefined;
       continue;
     }
     if (!isRecord(node)) return null;

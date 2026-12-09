@@ -13,6 +13,14 @@ import {
   buildAppPageCspHeader,
   buildHardenedWebPreferences,
 } from "./windowSecurity.ts";
+import {
+  attachNativeSurfaceController,
+  type MacVibrancyMaterial,
+  type NativeSurfaceController,
+  type NativeSurfaceControllerOptions,
+  type NativeSurfaceDecision,
+  type WindowsBackdropMaterial,
+} from "./nativeSurfaces.ts";
 
 export {
   computeMagneticSnapBounds,
@@ -64,6 +72,10 @@ export interface MagneticChatBrowserWindowLike {
   destroy(): void;
   once(event: string, listener: () => void): unknown;
   on(event: string, listener: () => void): unknown;
+  off?(event: string, listener: () => void): unknown;
+  removeListener?(event: string, listener: () => void): unknown;
+  setBackgroundMaterial?(material: WindowsBackdropMaterial): void;
+  setVibrancy?(type: MacVibrancyMaterial): void;
   loadURL(url: string): Promise<void> | void;
 }
 
@@ -81,6 +93,15 @@ export interface MagneticChatWindowOptions {
   getDisplays?: () => readonly MagneticDisplayWorkArea[];
   /** Observer fired whenever snap/dock bounds change. */
   onBoundsChanged?: (snap: ComputedMagneticSnapBounds) => void;
+  /** Optional initial GameMode yield flag for OS-native backdrop downgrading. */
+  gameModeYield?: boolean;
+  /** Optional live GameMode query consulted when creating the detached chrome window. */
+  isGameModeActive?: () => boolean;
+  /** Optional native backdrop controller overrides (role is always locked to `"magnetic-chat"`). */
+  nativeSurfaceOptions?: Omit<
+    NativeSurfaceControllerOptions,
+    "windowRole" | "isTransparentOverlay" | "gameModeYield"
+  >;
 }
 
 export interface MagneticChatWindowState {
@@ -115,6 +136,8 @@ function readElectronDisplays(): MagneticDisplayWorkArea[] {
 export class MagneticChatWindow {
   private readonly options: MagneticChatWindowOptions;
   private win: MagneticChatBrowserWindowLike | null = null;
+  private surfaceController: NativeSurfaceController | null = null;
+  private gameModeYield: boolean;
   private disposed = false;
   private visible = false;
   private lastSnap: ComputedMagneticSnapBounds;
@@ -123,6 +146,7 @@ export class MagneticChatWindow {
 
   constructor(options: MagneticChatWindowOptions) {
     this.options = options;
+    this.gameModeYield = Boolean(options.gameModeYield);
     const defaultW = Math.max(240, Math.round(options.defaultSize?.width ?? 360));
     const defaultH = Math.max(180, Math.round(options.defaultSize?.height ?? 460));
     this.lastSnap = {
@@ -253,6 +277,23 @@ export class MagneticChatWindow {
     this.destroyWindow();
   }
 
+  getNativeSurfaceState(): NativeSurfaceDecision | null {
+    return this.surfaceController ? this.surfaceController.getState() : null;
+  }
+
+  setGameModeYield(active: boolean): NativeSurfaceDecision | null {
+    this.gameModeYield = Boolean(active);
+    return this.surfaceController
+      ? this.surfaceController.setGameModeYield(this.gameModeYield)
+      : null;
+  }
+
+  setUserReducedTransparency(enabled: boolean): NativeSurfaceDecision | null {
+    return this.surfaceController
+      ? this.surfaceController.setUserReducedTransparency(Boolean(enabled))
+      : null;
+  }
+
   private getDisplays(): readonly MagneticDisplayWorkArea[] {
     return this.options.getDisplays ? this.options.getDisplays() : readElectronDisplays();
   }
@@ -296,6 +337,13 @@ export class MagneticChatWindow {
       : (new BrowserWindow(ctorOptions) as unknown as MagneticChatBrowserWindowLike);
 
     this.win = win;
+    this.surfaceController?.dispose();
+    this.surfaceController = attachNativeSurfaceController(win, {
+      ...this.options.nativeSurfaceOptions,
+      windowRole: "magnetic-chat",
+      isTransparentOverlay: false,
+      gameModeYield: this.gameModeYield || Boolean(this.options.isGameModeActive?.()),
+    });
 
     attachNavigationGuards(win.webContents as Parameters<typeof attachNavigationGuards>[0], {
       kind: "app-origin",
@@ -305,6 +353,8 @@ export class MagneticChatWindow {
 
     win.on("closed", () => {
       if (this.win === win) {
+        this.surfaceController?.dispose();
+        this.surfaceController = null;
         this.win = null;
         this.visible = false;
       }
@@ -317,6 +367,8 @@ export class MagneticChatWindow {
   }
 
   private destroyWindow(): void {
+    this.surfaceController?.dispose();
+    this.surfaceController = null;
     const win = this.win;
     this.win = null;
     this.visible = false;

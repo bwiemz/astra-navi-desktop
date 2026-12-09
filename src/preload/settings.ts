@@ -135,6 +135,14 @@ import type {
   VmcBridgeSendResult,
   VmcBridgeStatusView,
 } from "../shared/vmcBridgeIpc.ts";
+import type {
+  AvatarStudioAutoMapResult,
+  AvatarStudioExportRequest,
+  AvatarStudioExportResultView,
+  AvatarStudioInspectRequest,
+  AvatarStudioStageYieldRequest,
+  AvatarStudioStageYieldState,
+} from "../shared/avatarStudioIpc.ts";
 
 const bridge: SettingsBridge = {
   load: () => ipcRenderer.invoke("settings:load") as Promise<SettingsView>,
@@ -808,6 +816,43 @@ const bridge: SettingsBridge = {
       ipcRenderer.invoke("vmc-bridge:set-hands-off", { active }) as Promise<VmcBridgeStatusView>,
     connectVts: () => ipcRenderer.invoke("vmc-bridge:connect-vts") as Promise<VmcBridgeStatusView>,
     disconnect: () => ipcRenderer.invoke("vmc-bridge:disconnect") as Promise<VmcBridgeStatusView>,
+  },
+  avatarStudio: {
+    inspectSource: (req: AvatarStudioInspectRequest) =>
+      ipcRenderer.invoke("settings:avatar-studio-inspect", req) as Promise<AvatarStudioAutoMapResult>,
+    exportAnpack: (req: AvatarStudioExportRequest) =>
+      ipcRenderer.invoke("settings:avatar-studio-export", req) as Promise<AvatarStudioExportResultView>,
+    validateAnpack: (packDir: string) =>
+      ipcRenderer.invoke("settings:avatar-studio-validate", {
+        packDir,
+      }) as Promise<AvatarStudioExportResultView>,
+    setStageContextYield: (req: AvatarStudioStageYieldRequest) =>
+      ipcRenderer.invoke(
+        "settings:avatar-studio-stage-yield",
+        req,
+      ) as Promise<AvatarStudioStageYieldState>,
+    getStageContextYieldStatus: () =>
+      ipcRenderer.invoke(
+        "settings:avatar-studio-stage-yield-status",
+      ) as Promise<AvatarStudioStageYieldState>,
+  },
+  liveConnectors: {
+    status: () => ipcRenderer.invoke("settings:live-connectors-status"),
+    configure: (req: Record<string, unknown>) =>
+      ipcRenderer.invoke("settings:live-connectors-configure", req),
+    emailQuery: (req: Record<string, unknown>) =>
+      ipcRenderer.invoke("settings:live-email-query", req),
+    emailCreateDraft: (req: Record<string, unknown>) =>
+      ipcRenderer.invoke("settings:live-email-create-draft", req),
+    caldavUpcoming: (req?: Record<string, unknown>) =>
+      ipcRenderer.invoke("settings:live-caldav-upcoming", req ?? {}),
+    githubTriage: (req: Record<string, unknown>) =>
+      ipcRenderer.invoke("settings:live-github-triage", req),
+    vaultIndex: (req?: Record<string, unknown>) =>
+      ipcRenderer.invoke("settings:live-vault-index", req ?? {}),
+    vaultSearch: (req: Record<string, unknown>) =>
+      ipcRenderer.invoke("settings:live-vault-search", req),
+    vaultClear: () => ipcRenderer.invoke("settings:live-vault-clear"),
   },
 };
 

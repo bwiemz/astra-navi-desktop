@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { type Agenda, type Occurrence } from "./agenda.ts";
+import type { AttentionArbiter, AttentionSignals } from "./attention.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import type { ShipEvent } from "./initiative.ts";
@@ -47,12 +48,34 @@ export interface HeadsUpOptions {
   nonceGenerator?: () => string;
 }
 
+/** Read-only external calendar feed (e.g. `CalDavConnector.asAgendaFeed()`) wired into `AgendaWatch`. */
+export interface AgendaReadOnlyFeed {
+  readonly name?: string;
+  between(from: Date, to: Date): Promise<{ items: Occurrence[]; unread?: string[] }>;
+}
+
+const DEFAULT_IDLE_ATTENTION_SIGNALS: AttentionSignals = {
+  gameActive: false,
+  voiceActive: false,
+  screenLocked: false,
+  idleSeconds: 0,
+  phoneOnLan: false,
+};
+
 export interface AgendaWatchDeps {
   agenda: Pick<Agenda, "between">;
   /** How long before the start she says so, in minutes. 0 switches the heads-up off. */
   minutes(): number;
   raise(event: ShipEvent): void;
   userAddress?(): string;
+  /** Optional read-only CalDAV calendar feeds (every item forced `own: false` / nonce-framed). */
+  caldavFeeds?: readonly AgendaReadOnlyFeed[] | (() => readonly AgendaReadOnlyFeed[]);
+  /** Optional `AttentionArbiter` budgeting proactive meeting prep heads-ups (`SA-8` / `SA-3`). */
+  attentionArbiter?: Pick<AttentionArbiter, "route"> | null;
+  /** Live attention signals provider used with `attentionArbiter` (defaults to idle-at-desk). */
+  attentionSignals?: () => AttentionSignals;
+  /** When true, suppresses external CalDAV polling and heads-ups immediately (`handsOff`). */
+  isHandsOff?: () => boolean;
   /** Optional local MemoryStore queried for <=2 clean meeting prep notes (strictly local-only). */
   memory?: Pick<MemoryStore, "search"> | null;
   /** Optional local OpenLoopTracker queried for <=2 matching open loops (strictly local-only). */
@@ -228,6 +251,8 @@ export class AgendaWatch {
   private readonly deps: AgendaWatchDeps;
   /** What has been announced, with when it starts. Kept in memory only. */
   private readonly told = new Map<string, number>();
+  /** Dynamically attached read-only CalDAV feeds (`SA-8`). */
+  private readonly attachedCalDavFeeds = new Set<AgendaReadOnlyFeed>();
   private timer: NodeJS.Timeout | null = null;
   private waiting: NodeJS.Timeout | null = null;
   private looking = false;
@@ -236,6 +261,28 @@ export class AgendaWatch {
 
   constructor(deps: AgendaWatchDeps) {
     this.deps = deps;
+  }
+
+  /** Attaches a read-only CalDAV feed for upcoming meeting prep heads-ups; returns detach handle. */
+  attachCalDavFeed(feed: AgendaReadOnlyFeed): () => void {
+    this.attachedCalDavFeeds.add(feed);
+    return () => {
+      this.attachedCalDavFeeds.delete(feed);
+    };
+  }
+
+  /** Removes all dynamically attached CalDAV feeds. */
+  clearCalDavFeeds(): void {
+    this.attachedCalDavFeeds.clear();
+  }
+
+  private resolveCalDavFeeds(): readonly AgendaReadOnlyFeed[] {
+    const configured =
+      typeof this.deps.caldavFeeds === "function"
+        ? this.deps.caldavFeeds()
+        : (this.deps.caldavFeeds ?? []);
+    if (this.attachedCalDavFeeds.size === 0) return configured;
+    return [...configured, ...this.attachedCalDavFeeds];
   }
 
   start(): void {
@@ -276,11 +323,24 @@ export class AgendaWatch {
       for (const [key, startsAt] of this.told) {
         if (startsAt < now.getTime() - FORGET_AFTER_MS) this.told.delete(key);
       }
+      const horizon = new Date(now.getTime() + ahead * 60_000);
       // A calendar that cannot be read is said when she is asked, not here every minute.
-      const { items } = await this.deps.agenda.between(
-        now,
-        new Date(now.getTime() + ahead * 60_000),
-      );
+      const { items: baseItems } = await this.deps.agenda.between(now, horizon);
+      const items: Occurrence[] = [...baseItems];
+
+      // Read-only CalDAV feeds (`SA-8`): strictly skipped in Hands-Off mode; every item forced `own: false`.
+      const caldavFeeds = this.deps.isHandsOff?.() === true ? [] : this.resolveCalDavFeeds();
+      if (caldavFeeds.length > 0) {
+        const feedResults = await Promise.allSettled(
+          caldavFeeds.map((feed) => feed.between(now, horizon)),
+        );
+        for (const res of feedResults) {
+          if (res.status !== "fulfilled") continue;
+          for (const occ of res.value.items) {
+            items.push({ ...occ, own: false });
+          }
+        }
+      }
       // Stopped while the calendars were being read: what was found is for nobody.
       if (stops !== this.stops) return;
       for (const item of items) {
@@ -302,12 +362,28 @@ export class AgendaWatch {
                 leavesMachine: this.deps.leavesMachine?.() === true,
               })
             : [];
-        this.deps.raise(
-          headsUp(item, now, this.deps.userAddress?.(), {
-            prepBriefs,
-            ...(this.deps.nonceGenerator ? { nonceGenerator: this.deps.nonceGenerator } : {}),
-          }),
-        );
+        const event = headsUp(item, now, this.deps.userAddress?.(), {
+          prepBriefs,
+          ...(this.deps.nonceGenerator ? { nonceGenerator: this.deps.nonceGenerator } : {}),
+        });
+        if (this.deps.attentionArbiter) {
+          const decision = this.deps.attentionArbiter.route(
+            {
+              id: key,
+              kind: "agenda",
+              category: "agenda",
+              urgency: "timely",
+              text: event.text,
+              plain: event.plain,
+              at: now.toISOString(),
+            },
+            this.deps.attentionSignals?.() ?? DEFAULT_IDLE_ATTENTION_SIGNALS,
+          );
+          if (decision.action === "queue_digest" || decision.action === "suppress_quieted") {
+            continue;
+          }
+        }
+        this.deps.raise(event);
       }
     } catch (error) {
       console.warn("[agenda] could not look ahead:", error instanceof Error ? error.name : error);

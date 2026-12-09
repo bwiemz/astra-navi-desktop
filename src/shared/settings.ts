@@ -28,6 +28,7 @@ import type { ShownTrace } from "../core/trace.ts";
 import type { DailyRitualsConfig, ScrapbookEntry } from "../core/dailyRituals.ts";
 import type { DoctorReport } from "../core/doctorFix.ts";
 import type { UpdateCheckResult } from "./edition.ts";
+import type { AvatarStudioBridge } from "./avatarStudioIpc.ts";
 import type {
   CallHushingState,
   ExpressiveGpuTtsEngine,
@@ -669,12 +670,42 @@ export interface ExpressiveGpuTtsSettingsPatch {
   clearAuthToken?: boolean;
 }
 
+export interface AmbientPresenceSettingsPatch {
+  enabled?: boolean;
+  homeAssistantUrl?: string;
+  /** Write-only HA long-lived token: non-empty updates sealed secret; blank preserves unless clearHomeAssistantToken is true. */
+  homeAssistantToken?: string;
+  clearHomeAssistantToken?: boolean;
+  certSha256?: string;
+  scenes?: {
+    welcome_home?: string;
+    focus?: string;
+    gaming?: string;
+    away?: string;
+  };
+  debounceMs?: number;
+  hysteresisMs?: number;
+}
+
+export interface LiveConnectorsBridge {
+  status(): Promise<unknown>;
+  configure(req: Record<string, unknown>): Promise<unknown>;
+  emailQuery(req: Record<string, unknown>): Promise<unknown>;
+  emailCreateDraft(req: Record<string, unknown>): Promise<unknown>;
+  caldavUpcoming(req?: Record<string, unknown>): Promise<unknown>;
+  githubTriage(req: Record<string, unknown>): Promise<unknown>;
+  vaultIndex(req?: Record<string, unknown>): Promise<unknown>;
+  vaultSearch(req: Record<string, unknown>): Promise<unknown>;
+  vaultClear(): Promise<unknown>;
+}
+
 /** A change from the panel: any subset of what can be changed. */
 export interface SettingsPatch {
   brain?: string;
   language?: LanguageCode;
   voice?: { engine: "full" | "light"; design: string };
   expressiveGpuTts?: ExpressiveGpuTtsSettingsPatch;
+  ambientPresence?: AmbientPresenceSettingsPatch;
   speed?: number;
   speak?: "when-spoken-to" | "always" | "never";
   alwaysListening?: boolean;
@@ -1332,6 +1363,10 @@ export interface SettingsBridge {
     connectVts(): Promise<VmcBridgeStatusView>;
     disconnect(): Promise<VmcBridgeStatusView>;
   };
+  /** Phase 6 (`EM-9`): Creator-Grade 3D/2D Avatar Studio & 1-Click MIT Data-Only `.anpack` Workbench. */
+  avatarStudio?: AvatarStudioBridge;
+  /** Phase 6 (`SA-8`): Read-Only-First Live Personal Connectors (Email drafts, CalDAV, GitHub triage, Vault RAG). */
+  liveConnectors?: LiveConnectorsBridge;
 }
 
 export type PosturePresetId = "companion" | "desktop-helper" | "full-ship-ai";

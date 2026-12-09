@@ -274,6 +274,7 @@ describe("P5 Seam 2: OpenAI Server Presets widening (vllm & sglang)", () => {
       "llama-server",
       "vllm",
       "sglang",
+      "vllm-omni",
       "custom",
     ]);
     expect(OPENAI_SERVER_PRESETS.vllm.defaultUrl).toContain("8000");
@@ -599,8 +600,15 @@ describe("P5 Seam 3: omniAudioInput <-> llamaServerBackend <-> Brain / ArchivedT
     });
     expect(await ticket.settled).toBe("finished");
     await brain.whenIdle();
-    // Wait a tick for fire-and-forget `void archive.add(...)` persistence to settle.
-    await new Promise((r) => setTimeout(r, 30));
+    // Wait deterministically for fire-and-forget `void archive.add(...)` persistence to settle.
+    await vi.waitFor(
+      () => {
+        const latest = archive.latest(5);
+        expect(latest.length).toBeGreaterThanOrEqual(1);
+        expect(latest[latest.length - 1]?.audioTaint).toBe(true);
+      },
+      { timeout: 5_000, interval: 10 },
+    );
 
     // Audio buffer was scrubbed to all zeros in RAM in finally!
     expect(brainAudioEnv.payload?.isScrubbed()).toBe(true);

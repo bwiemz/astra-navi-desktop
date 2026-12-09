@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readdirSync, statSync, watch, type FSWatcher } from "node:fs";
 import { open } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -1021,4 +1021,808 @@ export async function diagnoseRedBuild(
     summary,
     ...(watcher ? { watcher } : {}),
   };
+}
+
+// ---------- Async Long-Build Streaming Tracker (Unreal / CMake / CTest / Gradle / Maven) ----------
+
+export const MAX_TRACKED_LONG_BUILDS = 8;
+export const MAX_DIAGNOSTICS_PER_LONG_BUILD = 100;
+export const MAX_LONG_BUILD_RAW_LINE_CHARS = 8_192;
+const MAX_LONG_BUILD_MESSAGE_CHARS = 300;
+const MAX_LONG_BUILD_FILE_CHARS = 512;
+const MAX_LONG_BUILD_CODE_CHARS = 64;
+const MAX_LONG_BUILD_STEP_CHARS = 120;
+const MAX_LONG_BUILD_PROJECT_CHARS = 100;
+
+export type LongBuildTool = "unreal" | "cmake" | "ctest" | "gradle" | "maven";
+export type LongBuildStatus = "queued" | "building" | "failed" | "succeeded" | "cancelled";
+
+export interface LongBuildErrorDiagnostic {
+  file: string;
+  relativeFile?: string;
+  line: number;
+  column?: number;
+  code?: string;
+  message: string;
+}
+
+export interface LongBuildJumpTarget {
+  workspace?: string;
+  file: string;
+  line: number;
+  column: number;
+}
+
+export interface LongBuildSnapshot {
+  buildId: string;
+  tool: LongBuildTool;
+  projectName: string;
+  workspace?: string;
+  status: LongBuildStatus;
+  progressPct: number;
+  elapsedMs: number;
+  errorCount: number;
+  warningCount: number;
+  firstError: LongBuildErrorDiagnostic | null;
+  diagnostics: readonly LongBuildErrorDiagnostic[];
+  currentStep?: string;
+  cancelReason?: string;
+  startedAtMs: number;
+  updatedAtMs: number;
+  completedAtMs?: number;
+}
+
+export interface LongBuildCompanionUpdate {
+  buildId: string;
+  tool: LongBuildTool;
+  projectName: string;
+  status: LongBuildStatus;
+  progressPct: number;
+  elapsedMs: number;
+  errorCount: number;
+  warningCount: number;
+  firstError: LongBuildErrorDiagnostic | null;
+  /** Concise Phone/Watch card headline, e.g. `"Unreal Build: 42% (2 errors — Player.cpp:118)"`. */
+  cardTitle: string;
+  cardSummary: string;
+  watchLine: string;
+  /** Populated automatically on red build when `firstError` identifies a source file and line. */
+  jumpToError?: LongBuildJumpTarget;
+  /** Ready-to-upsert Mission Inbox payload for Phone/Watch continuity. */
+  inboxTask: {
+    taskId: string;
+    title: string;
+    summary: string;
+    status: "running" | "failed" | "completed" | "stopped";
+    progress: string;
+  };
+}
+
+export interface StartLongBuildInput {
+  buildId?: string;
+  tool: LongBuildTool;
+  projectName: string;
+  workspace?: string;
+  /** Optional expected task/step count for Gradle/Maven/CTest percentage estimation. */
+  expectedSteps?: number;
+  /** Initial status (defaults to `"building"`). */
+  initialStatus?: "queued" | "building";
+  /** Optional cancellation callback invoked when `cancelBuild` or `cancelAll` (`handsOff`) fires. */
+  onCancel?: (reason: string) => void;
+}
+
+export interface AsyncLongBuildTrackerOptions {
+  /** Maximum tracked builds in memory (hard-clamped to `<= 8`, default `8`). */
+  maxTrackedBuilds?: number;
+  /** Maximum diagnostics stored per build (hard-clamped to `<= 100`, default `100`). */
+  maxDiagnosticsPerBuild?: number;
+  /** Clock override in epoch milliseconds (for deterministic long-build tests > 25 s). */
+  now?: () => number;
+  /** Streamed update callback for Phone/Watch Mission Inbox continuity. */
+  onCompanionProgress?: (snapshot: LongBuildCompanionUpdate) => void;
+  /** Optional IDE Bridge for automatic workspace-contained jump-to-first-error on red build. */
+  ideBridge?: Pick<IdeBridgeServer, "openLocation">;
+  /** Whether to auto-invoke `ideBridge.openLocation` on red build (default: true when `ideBridge` given). */
+  autoJumpOnRedBuild?: boolean;
+}
+
+interface InternalTrackedBuild {
+  buildId: string;
+  tool: LongBuildTool;
+  projectName: string;
+  workspace?: string;
+  status: LongBuildStatus;
+  progressPct: number;
+  errorCount: number;
+  warningCount: number;
+  firstError: LongBuildErrorDiagnostic | null;
+  firstErrorInProject: boolean;
+  diagnostics: LongBuildErrorDiagnostic[];
+  currentStep?: string;
+  cancelReason?: string;
+  startedAtMs: number;
+  updatedAtMs: number;
+  completedAtMs?: number;
+  completedSteps: number;
+  expectedSteps?: number;
+  onCancel?: (reason: string) => void;
+  jumpedToError: boolean;
+}
+
+const LONG_BUILD_TOOL_LABELS: Readonly<Record<LongBuildTool, string>> = {
+  unreal: "Unreal Build",
+  cmake: "CMake Build",
+  ctest: "CTest",
+  gradle: "Gradle Build",
+  maven: "Maven Build",
+};
+
+const FRACTION_PROGRESS_RE = /^\s*\[\s*(\d+)\s*\/\s*(\d+)\s*\]\s*(.*)$/;
+const PERCENT_PROGRESS_RE = /^\s*\[\s*(\d{1,3})%\s*\]\s*(.*)$/;
+const CTEST_PROGRESS_RE = /^\s*(\d+)\s*\/\s*(\d+)\s+Test\s+#\d+:\s*(.+)$/;
+const GRADLE_TASK_RE = /^>\s*Task\s+(:[^\s]+)(?:\s+([A-Z-]+))?$/;
+const MAVEN_MODULE_PROGRESS_RE = /^\[INFO\]\s+Building\s+(.+?)\s+\[(\d+)\/(\d+)\]\s*$/;
+const MAVEN_GOAL_RE = /^\[INFO\]\s+---\s+([^\s]+)\s+/;
+
+// Kotlin / Gradle errors:
+// `e: file:///proj/App.kt:42:12 Unresolved reference: foo`
+// `e: /proj/App.kt: (42, 12): Unresolved reference: foo`
+const KOTLIN_FILE_URI_ERROR_RE =
+  /^e:\s*file:\/\/((?:\/?[A-Za-z]:)?[^:]+):(\d+):(\d+)\s+(.+)$/;
+const KOTLIN_PATH_ERROR_RE =
+  /^e:\s*(.+?\.(?:kt|kts|java)):(?:\s*\((\d+),\s*(\d+)\)|(\d+):(\d+))[:\s]+(.+)$/;
+
+// Maven / javac errors:
+// `[ERROR] /proj/src/Main.java:[42,12] cannot find symbol`
+// `/proj/src/Main.java:42: error: cannot find symbol`
+const MAVEN_JAVAC_ERROR_RE =
+  /^(?:\[ERROR\]\s+)?(.+?\.(?:java|kt|scala|groovy)):(?:\[(\d+),(\d+)\]|(\d+)(?::(\d+))?)(?::\s*(?:error:\s*)?|\s+)(.+)$/;
+
+// CMake error: `CMake Error at CMakeLists.txt:42 (target_link_libraries): ...`
+const CMAKE_ERROR_RE = /^CMake Error at\s+(.+?):(\d+)\s*\(([^)]+)\)\s*:\s*(.*)$/;
+
+// CTest failure: `3/12 Test #3: PhysicsBounds ....***Failed 0.14 sec`
+const CTEST_FAIL_RE = /^\s*\d+\/\d+\s+Test\s+#\d+:\s*([^\s.]+).*?\*{3}Failed\b(.*)$/i;
+
+const LONG_BUILD_WARNING_RE =
+  /(?:\bwarning(?:\s+[A-Z]+\d+)?\s*:|^w:\s|^\[WARNING\]|^CMake Warning\b)/i;
+
+const LONG_BUILD_RED_TERMINAL_RE =
+  /(?:\bBUILD\s+FAILED\b|\bResult:\s*Failed\b|\bUnrealBuildTool\s+failed\b|\bOtherCompilationError\b|\bLive\s+coding\s+failed\b|\bCompilation\s+failed\b|\[INFO\]\s+BUILD\s+FAILURE\b|^FAILURE:\s+Build\s+failed\b|\bErrors\s+while\s+running\s+CTest\b|--\s*Configuring\s+incomplete,\s+errors\s+occurred)/i;
+
+const LONG_BUILD_GREEN_TERMINAL_RE =
+  /(?:\bBUILD\s+SUCCESSFUL\b|\bResult:\s*Succeeded\b|\bLive\s+coding\s+succeeded\b|\[INFO\]\s+BUILD\s+SUCCESS\b|\b100%\s+tests\s+passed,\s+0\s+tests\s+failed\b)/i;
+
+function scrubBounded(raw: string, maxChars: number): string {
+  return withoutSecrets(raw).replace(/\s+/g, " ").trim().slice(0, maxChars);
+}
+
+function formatDurationShort(elapsedMs: number): string {
+  const totalSec = Math.max(0, Math.round(elapsedMs / 1_000));
+  if (totalSec < 60) return `${totalSec}s`;
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${mins}m${secs.toString().padStart(2, "0")}s`;
+}
+
+function parseSingleLineDiagnostic(
+  trimmed: string,
+  workspace?: string,
+): { diagnostic: LongBuildErrorDiagnostic; inProject: boolean } | null {
+  if (SUMMARY_NOISE_RE.test(trimmed)) return null;
+
+  const makeDiag = (
+    rawFile: string,
+    line: number,
+    column: number | undefined,
+    message: string,
+    code?: string,
+  ): { diagnostic: LongBuildErrorDiagnostic; inProject: boolean } => {
+    const cleanFile = rawFile.trim();
+    const pathInfo = cleanFile
+      ? classifyErrorPath(cleanFile, workspace)
+      : { file: "", inProject: false };
+    const safeFile = scrubBounded(pathInfo.file, MAX_LONG_BUILD_FILE_CHARS);
+    const safeRel = pathInfo.relativeFile
+      ? scrubBounded(pathInfo.relativeFile, MAX_LONG_BUILD_FILE_CHARS)
+      : undefined;
+    const safeMsg = scrubBounded(message, MAX_LONG_BUILD_MESSAGE_CHARS) || "Build error";
+    const safeCode = code ? scrubBounded(code, MAX_LONG_BUILD_CODE_CHARS) : undefined;
+    return {
+      diagnostic: {
+        file: safeFile,
+        ...(safeRel ? { relativeFile: safeRel } : {}),
+        line: Math.max(1, Math.trunc(line)),
+        ...(column !== undefined ? { column: Math.max(1, Math.trunc(column)) } : {}),
+        ...(safeCode ? { code: safeCode } : {}),
+        message: safeMsg,
+      },
+      inProject: pathInfo.inProject,
+    };
+  };
+
+  // 1. UHT prefix style
+  const uht = UHT_PREFIX_ERROR_RE.exec(trimmed);
+  if (uht?.[1] && uht[2] && uht[4]) {
+    return makeDiag(
+      uht[1],
+      Number.parseInt(uht[2], 10),
+      uht[3] ? Number.parseInt(uht[3], 10) : 1,
+      uht[4],
+      "UHT",
+    );
+  }
+
+  // 2. MSVC / UHT suffix style
+  const msvc = MSVC_ERROR_RE.exec(trimmed);
+  if (msvc?.[1] && msvc[2] && msvc[5]) {
+    return makeDiag(
+      msvc[1],
+      Number.parseInt(msvc[2], 10),
+      msvc[3] ? Number.parseInt(msvc[3], 10) : 1,
+      msvc[5],
+      msvc[4]?.trim(),
+    );
+  }
+
+  // 3. Clang / GCC style
+  const clang = CLANG_ERROR_RE.exec(trimmed);
+  if (clang?.[1] && clang[2] && clang[4]) {
+    const flagCode = /\[(-[A-Za-z0-9_=-]+)\]\s*$/.exec(clang[4])?.[1];
+    return makeDiag(
+      clang[1],
+      Number.parseInt(clang[2], 10),
+      clang[3] ? Number.parseInt(clang[3], 10) : 1,
+      clang[4],
+      flagCode,
+    );
+  }
+
+  // 4. Kotlin / Gradle `e: file:///path.kt:line:col msg`
+  const ktUri = KOTLIN_FILE_URI_ERROR_RE.exec(trimmed);
+  if (ktUri?.[1] && ktUri[2] && ktUri[3] && ktUri[4]) {
+    return makeDiag(
+      ktUri[1],
+      Number.parseInt(ktUri[2], 10),
+      Number.parseInt(ktUri[3], 10),
+      ktUri[4],
+      "KOTLIN",
+    );
+  }
+
+  const ktPath = KOTLIN_PATH_ERROR_RE.exec(trimmed);
+  if (ktPath?.[1] && ktPath[6]) {
+    const ln = ktPath[2] ?? ktPath[4] ?? "1";
+    const col = ktPath[3] ?? ktPath[5] ?? "1";
+    return makeDiag(
+      ktPath[1],
+      Number.parseInt(ln, 10),
+      Number.parseInt(col, 10),
+      ktPath[6],
+      "KOTLIN",
+    );
+  }
+
+  // 5. Maven / javac `[ERROR] /path/File.java:[42,12] msg`
+  const mvn = MAVEN_JAVAC_ERROR_RE.exec(trimmed);
+  if (mvn?.[1] && mvn[6]) {
+    const ln = mvn[2] ?? mvn[4] ?? "1";
+    const col = mvn[3] ?? mvn[5];
+    if (trimmed.startsWith("[ERROR]") || /\berror:/i.test(trimmed)) {
+      return makeDiag(
+        mvn[1],
+        Number.parseInt(ln, 10),
+        col ? Number.parseInt(col, 10) : 1,
+        mvn[6],
+        "JAVAC",
+      );
+    }
+  }
+
+  // 6. CMake `CMake Error at CMakeLists.txt:42 (target_link_libraries): ...`
+  const cmake = CMAKE_ERROR_RE.exec(trimmed);
+  if (cmake?.[1] && cmake[2] && cmake[3]) {
+    const msg = cmake[4]?.trim() || `CMake error in ${cmake[3]}`;
+    return makeDiag(cmake[1], Number.parseInt(cmake[2], 10), 1, msg, "CMAKE");
+  }
+
+  // 7. CTest failure
+  const ctest = CTEST_FAIL_RE.exec(trimmed);
+  if (ctest?.[1]) {
+    const detail = ctest[2]?.trim() ? ` (${ctest[2].trim()})` : "";
+    return {
+      diagnostic: {
+        file: "",
+        line: 1,
+        code: "CTEST",
+        message: scrubBounded(`Test ${ctest[1]} failed${detail}`, MAX_LONG_BUILD_MESSAGE_CHARS),
+      },
+      inProject: true,
+    };
+  }
+
+  // 8. Linker errors
+  const msvcLink = MSVC_LINK_ERROR_RE.exec(trimmed);
+  if (msvcLink?.[1] && msvcLink[2] && msvcLink[3]) {
+    return makeDiag(msvcLink[1], 1, 1, msvcLink[3], msvcLink[2]);
+  }
+  const lldLink = LLD_LINK_ERROR_RE.exec(trimmed);
+  if (lldLink?.[1]) {
+    return makeDiag("", 1, 1, lldLink[1], "LINK");
+  }
+
+  return null;
+}
+
+/**
+ * In-memory streaming tracker for long-running (`> 25 s`) Unreal (`UnrealBuildTool`),
+ * `cmake`, `ctest`, `gradle`, and `maven` builds that outlive `PluginSandbox`'s 30 s sync cap.
+ *
+ * Security & resource invariants:
+ * - Strictly in-memory (`0` disk plaintext writes).
+ * - Hard-bounded to `<= 8` tracked builds and `<= 100` diagnostics per build.
+ * - All error messages, codes, steps, and cancel reasons scrubbed via `withoutSecrets`.
+ * - Enforces immediate `handsOff` cancellation via `cancelAll(reason)`.
+ */
+export class AsyncLongBuildTracker {
+  private readonly maxTrackedBuilds: number;
+  private readonly maxDiagnosticsPerBuild: number;
+  private readonly nowFn: () => number;
+  private readonly onCompanionProgress:
+    | ((snapshot: LongBuildCompanionUpdate) => void)
+    | undefined;
+  private readonly ideBridge: Pick<IdeBridgeServer, "openLocation"> | undefined;
+  private readonly autoJumpOnRedBuild: boolean;
+  private readonly builds = new Map<string, InternalTrackedBuild>();
+
+  constructor(options: AsyncLongBuildTrackerOptions = {}) {
+    this.maxTrackedBuilds = Math.max(
+      1,
+      Math.min(MAX_TRACKED_LONG_BUILDS, Math.trunc(options.maxTrackedBuilds ?? MAX_TRACKED_LONG_BUILDS)),
+    );
+    this.maxDiagnosticsPerBuild = Math.max(
+      1,
+      Math.min(
+        MAX_DIAGNOSTICS_PER_LONG_BUILD,
+        Math.trunc(options.maxDiagnosticsPerBuild ?? MAX_DIAGNOSTICS_PER_LONG_BUILD),
+      ),
+    );
+    this.nowFn = options.now ?? (() => Date.now());
+    this.onCompanionProgress = options.onCompanionProgress;
+    this.ideBridge = options.ideBridge;
+    this.autoJumpOnRedBuild = options.autoJumpOnRedBuild ?? Boolean(options.ideBridge);
+  }
+
+  private evictIfNeeded(): void {
+    while (this.builds.size >= this.maxTrackedBuilds) {
+      // Prefer evicting the oldest completed/cancelled build before an active build.
+      let evictKey: string | undefined;
+      for (const [id, b] of this.builds) {
+        if (b.status === "succeeded" || b.status === "failed" || b.status === "cancelled") {
+          evictKey = id;
+          break;
+        }
+      }
+      if (!evictKey) {
+        evictKey = this.builds.keys().next().value;
+      }
+      if (!evictKey) break;
+      this.builds.delete(evictKey);
+    }
+  }
+
+  private toSnapshot(b: InternalTrackedBuild): LongBuildSnapshot {
+    const endMs = b.completedAtMs ?? this.nowFn();
+    return {
+      buildId: b.buildId,
+      tool: b.tool,
+      projectName: b.projectName,
+      ...(b.workspace ? { workspace: b.workspace } : {}),
+      status: b.status,
+      progressPct: b.progressPct,
+      elapsedMs: Math.max(0, endMs - b.startedAtMs),
+      errorCount: b.errorCount,
+      warningCount: b.warningCount,
+      firstError: b.firstError ? { ...b.firstError } : null,
+      diagnostics: b.diagnostics.map((d) => ({ ...d })),
+      ...(b.currentStep ? { currentStep: b.currentStep } : {}),
+      ...(b.cancelReason ? { cancelReason: b.cancelReason } : {}),
+      startedAtMs: b.startedAtMs,
+      updatedAtMs: b.updatedAtMs,
+      ...(b.completedAtMs !== undefined ? { completedAtMs: b.completedAtMs } : {}),
+    };
+  }
+
+  private formatCompanionUpdate(b: InternalTrackedBuild): LongBuildCompanionUpdate {
+    const snap = this.toSnapshot(b);
+    const label = LONG_BUILD_TOOL_LABELS[b.tool];
+    const errLoc = b.firstError?.file
+      ? `${basename(b.firstError.file)}:${b.firstError.line}`
+      : b.firstError?.code ?? "";
+    const errCountWord = b.errorCount === 1 ? "1 error" : `${b.errorCount} errors`;
+    const durationStr = formatDurationShort(snap.elapsedMs);
+
+    let cardTitle: string;
+    let cardSummary: string;
+    let watchLine: string;
+    let inboxStatus: "running" | "failed" | "completed" | "stopped";
+    let inboxProgress: string;
+
+    if (b.status === "cancelled") {
+      const reasonPart = b.cancelReason ? ` (${b.cancelReason})` : "";
+      cardTitle = `${label} cancelled${reasonPart}`;
+      cardSummary = `${b.projectName}: build cancelled after ${durationStr}${reasonPart}.`;
+      watchLine = `${label}: Cancelled`;
+      inboxStatus = "stopped";
+      inboxProgress = `Cancelled at ${b.progressPct}%`;
+    } else if (b.status === "failed") {
+      cardTitle =
+        b.errorCount > 0 && errLoc
+          ? `${label} failed: ${errCountWord} — ${errLoc}`
+          : b.errorCount > 0
+            ? `${label} failed: ${errCountWord}`
+            : `${label} failed (${b.projectName})`;
+      cardSummary = b.firstError
+        ? `${b.projectName} (${durationStr}): ${errLoc ? `${errLoc} — ` : ""}${b.firstError.message}`
+        : `${b.projectName} failed after ${durationStr}.`;
+      watchLine = errLoc ? `${label} RED: ${errLoc}` : `${label} RED (${b.errorCount} err)`;
+      inboxStatus = "failed";
+      inboxProgress = `${b.progressPct}% (${errCountWord})`;
+    } else if (b.status === "succeeded") {
+      cardTitle = `${label} succeeded: 100% (${b.projectName})`;
+      cardSummary = `${b.projectName} built cleanly in ${durationStr} (${b.warningCount} warning${b.warningCount === 1 ? "" : "s"}).`;
+      watchLine = `${label}: Green (${durationStr})`;
+      inboxStatus = "completed";
+      inboxProgress = "100%";
+    } else {
+      if (b.errorCount > 0) {
+        cardTitle = errLoc
+          ? `${label}: ${b.progressPct}% (${errCountWord} — ${errLoc})`
+          : `${label}: ${b.progressPct}% (${errCountWord})`;
+        cardSummary = b.firstError
+          ? `${b.projectName} (${durationStr}): ${b.firstError.message}`
+          : `${b.projectName}: ${errCountWord} so far (${durationStr}).`;
+        watchLine = errLoc
+          ? `${label} ${b.progressPct}% (${b.errorCount} err: ${errLoc})`
+          : `${label} ${b.progressPct}% (${b.errorCount} err)`;
+      } else {
+        cardTitle = `${label}: ${b.progressPct}% (${b.projectName})`;
+        cardSummary = b.currentStep
+          ? `${b.projectName} (${durationStr}): ${b.currentStep}`
+          : `${b.projectName}: ${b.status === "queued" ? "queued" : "building"} (${durationStr}).`;
+        watchLine = `${label}: ${b.progressPct}%`;
+      }
+      inboxStatus = "running";
+      inboxProgress = `${b.progressPct}%`;
+    }
+
+    const jumpToError: LongBuildJumpTarget | undefined =
+      (b.status === "failed" || b.errorCount > 0) && b.firstError && b.firstError.file
+        ? {
+            ...(b.workspace ? { workspace: b.workspace } : {}),
+            file: b.firstError.file,
+            line: b.firstError.line,
+            column: b.firstError.column ?? 1,
+          }
+        : undefined;
+
+    return {
+      buildId: b.buildId,
+      tool: b.tool,
+      projectName: b.projectName,
+      status: b.status,
+      progressPct: b.progressPct,
+      elapsedMs: snap.elapsedMs,
+      errorCount: b.errorCount,
+      warningCount: b.warningCount,
+      firstError: snap.firstError,
+      cardTitle: scrubBounded(cardTitle, 140),
+      cardSummary: scrubBounded(cardSummary, 400),
+      watchLine: scrubBounded(watchLine, 80),
+      ...(jumpToError ? { jumpToError } : {}),
+      inboxTask: {
+        taskId: `build:${b.buildId}`,
+        title: scrubBounded(cardTitle, 140),
+        summary: scrubBounded(cardSummary, 400),
+        status: inboxStatus,
+        progress: inboxProgress,
+      },
+    };
+  }
+
+  private emitUpdate(b: InternalTrackedBuild): LongBuildCompanionUpdate {
+    const update = this.formatCompanionUpdate(b);
+    if (
+      b.status === "failed" &&
+      !b.jumpedToError &&
+      this.autoJumpOnRedBuild &&
+      this.ideBridge &&
+      update.jumpToError?.file &&
+      (!b.workspace || isPathInsideWorkspace(update.jumpToError.file, b.workspace))
+    ) {
+      b.jumpedToError = true;
+      void this.ideBridge
+        .openLocation({
+          ...(b.workspace ? { workspace: b.workspace } : {}),
+          file: update.jumpToError.file,
+          line: update.jumpToError.line,
+          column: update.jumpToError.column,
+        })
+        .catch(() => undefined);
+    }
+    try {
+      this.onCompanionProgress?.(update);
+    } catch {
+      // Isolate companion callback failures so build tracking is never disrupted.
+    }
+    return update;
+  }
+
+  startBuild(input: StartLongBuildInput): LongBuildSnapshot {
+    const buildId =
+      input.buildId?.trim() || `build-${randomUUID().slice(0, 12)}`;
+    if (!this.builds.has(buildId)) {
+      this.evictIfNeeded();
+    }
+    const now = this.nowFn();
+    const workspace = input.workspace?.trim()
+      ? resolveCanonicalPathSync(resolve(input.workspace.trim())).path
+      : undefined;
+
+    const record: InternalTrackedBuild = {
+      buildId,
+      tool: input.tool,
+      projectName: scrubBounded(input.projectName || input.tool, MAX_LONG_BUILD_PROJECT_CHARS),
+      ...(workspace ? { workspace } : {}),
+      status: input.initialStatus ?? "building",
+      progressPct: 0,
+      errorCount: 0,
+      warningCount: 0,
+      firstError: null,
+      firstErrorInProject: false,
+      diagnostics: [],
+      startedAtMs: now,
+      updatedAtMs: now,
+      completedSteps: 0,
+      ...(input.expectedSteps && input.expectedSteps > 0
+        ? { expectedSteps: Math.trunc(input.expectedSteps) }
+        : {}),
+      ...(input.onCancel ? { onCancel: input.onCancel } : {}),
+      jumpedToError: false,
+    };
+    this.builds.set(buildId, record);
+    this.emitUpdate(record);
+    return this.toSnapshot(record);
+  }
+
+  ingestOutputLine(buildId: string, rawLine: string): LongBuildCompanionUpdate | null {
+    const b = this.builds.get(buildId);
+    if (!b) return null;
+    if (b.status === "cancelled") return null;
+
+    const boundedRaw =
+      rawLine.length > MAX_LONG_BUILD_RAW_LINE_CHARS
+        ? rawLine.slice(0, MAX_LONG_BUILD_RAW_LINE_CHARS)
+        : rawLine;
+    const clean = stripUeLogPrefix(stripAnsi(boundedRaw));
+    if (!clean) return null;
+
+    const now = this.nowFn();
+    b.updatedAtMs = now;
+    if (b.status === "queued") {
+      b.status = "building";
+    }
+
+    let changed = false;
+
+    // 1. Progress extraction across UBT/Ninja, CMake, CTest, Gradle, Maven
+    const frac = FRACTION_PROGRESS_RE.exec(clean);
+    if (frac?.[1] && frac[2]) {
+      const done = Number.parseInt(frac[1], 10);
+      const total = Number.parseInt(frac[2], 10);
+      if (total > 0) {
+        const pct = Math.max(0, Math.min(99, Math.round((done / total) * 100)));
+        if (pct >= b.progressPct) {
+          b.progressPct = pct;
+          changed = true;
+        }
+        const step = frac[3]?.trim();
+        if (step) {
+          b.currentStep = scrubBounded(step, MAX_LONG_BUILD_STEP_CHARS);
+          changed = true;
+        }
+      }
+    } else {
+      const pctMatch = PERCENT_PROGRESS_RE.exec(clean);
+      if (pctMatch?.[1]) {
+        const pct = Math.max(0, Math.min(99, Number.parseInt(pctMatch[1], 10)));
+        if (pct >= b.progressPct) {
+          b.progressPct = pct;
+          changed = true;
+        }
+        const step = pctMatch[2]?.trim();
+        if (step) {
+          b.currentStep = scrubBounded(step, MAX_LONG_BUILD_STEP_CHARS);
+          changed = true;
+        }
+      } else {
+        const ctestProg = CTEST_PROGRESS_RE.exec(clean);
+        if (ctestProg?.[1] && ctestProg[2]) {
+          const done = Number.parseInt(ctestProg[1], 10);
+          const total = Number.parseInt(ctestProg[2], 10);
+          if (total > 0) {
+            b.progressPct = Math.max(
+              b.progressPct,
+              Math.min(99, Math.round((done / total) * 100)),
+            );
+            b.currentStep = scrubBounded(ctestProg[3] ?? "", MAX_LONG_BUILD_STEP_CHARS);
+            changed = true;
+          }
+        } else {
+          const gradleTask = GRADLE_TASK_RE.exec(clean);
+          if (gradleTask?.[1]) {
+            b.completedSteps += 1;
+            const pct = b.expectedSteps
+              ? Math.min(99, Math.round((b.completedSteps / b.expectedSteps) * 100))
+              : Math.min(95, Math.round((1 - Math.exp(-b.completedSteps / 6)) * 100));
+            b.progressPct = Math.max(b.progressPct, pct);
+            b.currentStep = scrubBounded(`Task ${gradleTask[1]}`, MAX_LONG_BUILD_STEP_CHARS);
+            if (gradleTask[2] === "FAILED") {
+              b.status = "failed";
+              b.completedAtMs = now;
+            }
+            changed = true;
+          } else {
+            const mvnMod = MAVEN_MODULE_PROGRESS_RE.exec(clean);
+            if (mvnMod?.[2] && mvnMod[3]) {
+              const done = Number.parseInt(mvnMod[2], 10);
+              const total = Number.parseInt(mvnMod[3], 10);
+              if (total > 0) {
+                b.progressPct = Math.max(
+                  b.progressPct,
+                  Math.min(99, Math.round((done / total) * 100)),
+                );
+                b.currentStep = scrubBounded(mvnMod[1] ?? "", MAX_LONG_BUILD_STEP_CHARS);
+                changed = true;
+              }
+            } else {
+              const mvnGoal = MAVEN_GOAL_RE.exec(clean);
+              if (mvnGoal?.[1]) {
+                b.completedSteps += 1;
+                const pct = b.expectedSteps
+                  ? Math.min(99, Math.round((b.completedSteps / b.expectedSteps) * 100))
+                  : Math.min(95, Math.round((1 - Math.exp(-b.completedSteps / 5)) * 100));
+                b.progressPct = Math.max(b.progressPct, pct);
+                b.currentStep = scrubBounded(mvnGoal[1], MAX_LONG_BUILD_STEP_CHARS);
+                changed = true;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 2. Warning detection
+    if (LONG_BUILD_WARNING_RE.test(clean)) {
+      b.warningCount += 1;
+      changed = true;
+    }
+
+    // 3. Error diagnostic extraction (bounded to <= maxDiagnosticsPerBuild)
+    const parsedDiag = parseSingleLineDiagnostic(clean, b.workspace);
+    if (parsedDiag) {
+      b.errorCount += 1;
+      if (b.diagnostics.length < this.maxDiagnosticsPerBuild) {
+        b.diagnostics.push(parsedDiag.diagnostic);
+      }
+      if (
+        !b.firstError ||
+        (!b.firstErrorInProject && parsedDiag.inProject && parsedDiag.diagnostic.file.length > 0)
+      ) {
+        b.firstError = parsedDiag.diagnostic;
+        b.firstErrorInProject = parsedDiag.inProject;
+      }
+      changed = true;
+    }
+
+    // 4. Terminal build status markers (never flip failed -> succeeded)
+    if (LONG_BUILD_RED_TERMINAL_RE.test(clean)) {
+      b.status = "failed";
+      b.completedAtMs = b.completedAtMs ?? now;
+      changed = true;
+    } else if (
+      b.status !== "failed" &&
+      b.errorCount === 0 &&
+      LONG_BUILD_GREEN_TERMINAL_RE.test(clean)
+    ) {
+      b.status = "succeeded";
+      b.progressPct = 100;
+      b.completedAtMs = b.completedAtMs ?? now;
+      changed = true;
+    }
+
+    if (!changed) return null;
+    return this.emitUpdate(b);
+  }
+
+  ingestOutputChunk(buildId: string, chunk: string): LongBuildCompanionUpdate | null {
+    let latest: LongBuildCompanionUpdate | null = null;
+    for (const line of chunk.split(/\r?\n/)) {
+      const update = this.ingestOutputLine(buildId, line);
+      if (update) latest = update;
+    }
+    return latest;
+  }
+
+  finishBuild(
+    buildId: string,
+    outcome: { ok: boolean; exitCode?: number; summary?: string },
+  ): LongBuildCompanionUpdate | null {
+    const b = this.builds.get(buildId);
+    if (!b || b.status === "cancelled") return null;
+    const now = this.nowFn();
+    b.updatedAtMs = now;
+    b.completedAtMs = b.completedAtMs ?? now;
+    const succeeded = outcome.ok && b.errorCount === 0 && b.status !== "failed";
+    b.status = succeeded ? "succeeded" : "failed";
+    if (succeeded) {
+      b.progressPct = 100;
+    }
+    if (!succeeded && !b.firstError && outcome.summary) {
+      const fallback: LongBuildErrorDiagnostic = {
+        file: "",
+        line: 1,
+        code: b.tool.toUpperCase(),
+        message: scrubBounded(outcome.summary, MAX_LONG_BUILD_MESSAGE_CHARS),
+      };
+      b.firstError = fallback;
+      if (b.diagnostics.length < this.maxDiagnosticsPerBuild) {
+        b.diagnostics.push(fallback);
+      }
+      if (b.errorCount === 0) b.errorCount = 1;
+    }
+    return this.emitUpdate(b);
+  }
+
+  cancelBuild(buildId: string, reason = "handsOff"): LongBuildCompanionUpdate | null {
+    const b = this.builds.get(buildId);
+    if (!b) return null;
+    if (b.status !== "queued" && b.status !== "building") return null;
+    const now = this.nowFn();
+    const safeReason = scrubBounded(reason || "handsOff", 80);
+    b.status = "cancelled";
+    b.cancelReason = safeReason;
+    b.updatedAtMs = now;
+    b.completedAtMs = now;
+    try {
+      b.onCancel?.(safeReason);
+    } catch {
+      // Isolate cancel hook errors
+    }
+    return this.emitUpdate(b);
+  }
+
+  /**
+   * Immediately cancels all active (`queued` / `building`) builds — e.g., when Astra enters
+   * `handsOff` mode — invoking each build's `onCancel` callback and streaming updates.
+   */
+  cancelAll(reason = "handsOff"): LongBuildCompanionUpdate[] {
+    const updates: LongBuildCompanionUpdate[] = [];
+    for (const [buildId, b] of this.builds) {
+      if (b.status === "queued" || b.status === "building") {
+        const u = this.cancelBuild(buildId, reason);
+        if (u) updates.push(u);
+      }
+    }
+    return updates;
+  }
+
+  getBuild(buildId: string): LongBuildSnapshot | null {
+    const b = this.builds.get(buildId);
+    return b ? this.toSnapshot(b) : null;
+  }
+
+  listBuilds(): LongBuildSnapshot[] {
+    return [...this.builds.values()].map((b) => this.toSnapshot(b));
+  }
 }

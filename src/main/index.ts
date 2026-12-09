@@ -120,6 +120,7 @@ import {
   createDefaultPluginSandboxPlatformSummary,
   type PluginSandboxPlatformSummary,
 } from "../shared/wasmPluginSandbox.ts";
+import { killActiveWorkflows } from "../core/wasmWorkflowRunner.ts";
 import { ActiveWindowDirectionTracker } from "./activeWindowGaze.ts";
 import {
   registerAutoUpdater,
@@ -318,6 +319,7 @@ let latestPluginSandboxTelemetry: PluginSandboxPlatformSummary =
 let clickThrough = false;
 let silhouettePassThrough = false;
 let stageYieldLowPower = false;
+let avatarStudioStageYielded = false;
 let quietOneHourTimer: NodeJS.Timeout | null = null;
 let latestContextTainted = false;
 let brainDownloading: { label: string; progress: number | null } | null = null;
@@ -1903,6 +1905,17 @@ const settings = createSettingsController({
   onOfflineChanged: () => {
     daemon?.syncRoutingAndOfflineFromConfig();
   },
+  onAmbientPresenceChanged: async () => {
+    if (daemon) {
+      daemon.getAmbientContinuity().syncFromConfig();
+      return;
+    }
+    if (attachedMode && attachedClient) {
+      await attachedClient.call("config.patch", {
+        patch: { ambientPresence: config.value.ambientPresence },
+      });
+    }
+  },
   checkConnectivity: async () => {
     const coord = daemon?.getOfflineCoordinator();
     if (coord) return coord.checkConnectivity({ forceProbe: true });
@@ -2083,6 +2096,18 @@ const settings = createSettingsController({
   guidedCoach: () => daemon?.getGuidedCoach() ?? null,
   attentionArbiter: () => daemon?.getAttentionArbiter() ?? null,
   isFullscreenGameActive: () => fullscreenGameActive,
+  onAvatarStudioStageYield: (req) => {
+    avatarStudioStageYielded = req.yield === true;
+    if (avatarStudioStageYielded) {
+      sendToWindow("stage:yield-2d", { yield: true });
+      syncDesktopCursorGazeTimer();
+      return;
+    }
+    if (!stageYieldLowPower && !(fullscreenGameActive && config.value.yieldToGames)) {
+      sendToWindow("stage:yield-2d", { yield: false });
+      syncDesktopCursorGazeTimer();
+    }
+  },
   acousticClassifierStatus: () => {
     if (daemon) return daemon.getAcousticClassifierStatus();
     if (attachedMode && attachedClient) {
@@ -2298,6 +2323,7 @@ function refreshPluginSandboxTelemetry(): void {
 }
 
 function syncHandsOffConsumers(off: boolean): void {
+  settings.notifyHandsOff(off);
   void coachOverlayWindow?.setHandsOff(off).catch(() => undefined);
   if (vmcBridge && (off || vmcBridge.getStatus().handsOff !== off)) {
     void vmcBridge.setHandsOff(off).catch(() => undefined);
@@ -2430,8 +2456,11 @@ function ensureCoachOverlay(): GuidedCoachOverlayWindow {
 }
 
 async function setHandsOff(off: boolean): Promise<void> {
-  // Synchronous <1ms grant + live Station/BinaryAudioPlane kill-switch BEFORE any async IPC/fsync (`SA-5b`).
+  // Synchronous <1ms grant, Station/AudioPlane & WASM workflow kill-switch before async I/O.
   grantKillSwitch.onHandsOff(off);
+  const killWf = off ? killActiveWorkflows("hands-off").catch(() => undefined) : null;
+  settings.notifyHandsOff(off);
+  daemon?.killSyncHandsOff(off);
   daemon?.getReach()?.station?.setHandsOff(off);
   daemon?.getIpcServer()?.getBinaryAudioPlane()?.setHandsOff(off);
   daemon?.getAcousticEventLoop()?.setHandsOff(off);
@@ -2442,9 +2471,8 @@ async function setHandsOff(off: boolean): Promise<void> {
   await vmcBridge?.setHandsOff(off).catch(() => undefined);
   if (attachedMode && attachedClient) {
     await attachedClient.setHandsOff(off);
-    if (off) {
-      void attachedClient.call("spatial.clearCursor").catch(() => undefined);
-    }
+    if (off) void attachedClient.call("spatial.clearCursor").catch(() => undefined);
+    if (killWf) await killWf;
     await refreshAttachedSnapshots();
     syncMainWebcamStatus();
     if (off) toldStopped();
@@ -2463,6 +2491,7 @@ async function setHandsOff(off: boolean): Promise<void> {
   await daemon?.getGuidedCoach()?.stop().catch(() => undefined);
   await daemon?.getResearch()?.stopAll();
   await daemon?.getMissions()?.stopAll();
+  if (killWf) await killWf;
   await daemon?.getWorkspaceManager()?.cleanupAllWorktrees("handsOff").catch(() => undefined);
   await daemon?.pauseActiveQueueJobs("hands-off enabled");
 }
@@ -2808,6 +2837,7 @@ async function main(): Promise<void> {
         onFullscreenGameStarted: (game) => {
           fullscreenGameActive = true;
           syncUpdaterInhibitor("game-mode", true, game);
+          settings.setGameModeYield(true);
           void coachOverlayWindow?.setGameActive(true);
           syncMainWebcamStatus();
           syncDesktopCursorGazeTimer();
@@ -2824,6 +2854,7 @@ async function main(): Promise<void> {
         onFullscreenGameEnded: () => {
           fullscreenGameActive = false;
           syncUpdaterInhibitor("game-mode", false);
+          settings.setGameModeYield(false);
           void coachOverlayWindow?.setGameActive(false);
           syncMainWebcamStatus();
           syncDesktopCursorGazeTimer();
@@ -2832,7 +2863,9 @@ async function main(): Promise<void> {
           if (mpoTransition.changed) {
             applyStageOptions({ preserveFocus: mpoTransition.preserveFocus });
           }
-          sendToWindow("stage:yield-2d", { yield: false });
+          if (!avatarStudioStageYielded && !stageYieldLowPower) {
+            sendToWindow("stage:yield-2d", { yield: false });
+          }
           void voice.resumeAfterGame().catch(() => undefined);
         },
         onVoiceSpeak: (text, from) => voice.sendVoice({ type: "heard", text, from }),
@@ -2945,6 +2978,9 @@ async function main(): Promise<void> {
     if (error instanceof KeyUnavailableError) {
       lockedEncryptionError = error;
       grantKillSwitch.onVaultLock(true);
+      void killActiveWorkflows("vault-locked").catch(() => undefined);
+      settings.notifyVaultLocked(true);
+      daemon?.setP6Locked(true);
       registerProtocol();
       restrictPermissions();
       settings.registerSettingsIpc();
@@ -3099,7 +3135,9 @@ async function main(): Promise<void> {
       },
       onStageRestore: () => {
         stageYieldLowPower = false;
-        sendToWindow("stage:yield-2d", { yield: false });
+        if (!avatarStudioStageYielded && !(fullscreenGameActive && config.value.yieldToGames)) {
+          sendToWindow("stage:yield-2d", { yield: false });
+        }
         sendToWindow("app:state", appState(false));
         syncDesktopCursorGazeTimer();
       },
@@ -3138,12 +3176,19 @@ async function main(): Promise<void> {
     const wasLocked = screenLocked;
     screenLocked = true;
     grantKillSwitch.onVaultLock(true);
+    void killActiveWorkflows("screen-lock").catch(() => undefined);
+    settings.notifyVaultLocked(true);
+    daemon?.getMissions()?.handleVaultLock();
+    daemon?.setP6Locked(true);
     daemon?.getAcousticEventLoop()?.setScreenLocked?.(true);
     void daemon?.getManagedLlamaServer()?.onPrivacyBoundary("screen-lock").catch(() => undefined);
     const osBus = daemon?.getOsEventBus() ?? null;
     osBus?.setScreenLocked(true);
     daemon?.getSpatialBinder()?.clearCursorPosition();
     if (attachedClient) {
+      if (attachedMode) {
+        void attachedClient.call("screenLock.set", { locked: true }).catch(() => undefined);
+      }
       void attachedClient.call("spatial.clearCursor").catch(() => undefined);
     }
     sendToWindow("stage:suspend", true);
@@ -3178,7 +3223,13 @@ async function main(): Promise<void> {
   const onPowerWakeOrUnlock = (): void => {
     if (quitting) return;
     screenLocked = false;
+    const stillLocked = lockedEncryptionError !== null || (daemon?.isLocked() ?? false);
+    settings.notifyVaultLocked(stillLocked);
+    daemon?.setP6Locked(stillLocked);
     daemon?.getOsEventBus()?.setScreenLocked(false);
+    if (attachedMode && attachedClient) {
+      void attachedClient.call("screenLock.set", { locked: false }).catch(() => undefined);
+    }
     sendToWindow("stage:suspend", false);
     syncDesktopCursorGazeTimer();
     syncMainWebcamStatus();
@@ -3499,6 +3550,7 @@ async function main(): Promise<void> {
         if (daemonWs && !roots.includes(daemonWs)) roots.push(daemonWs);
         return roots;
       },
+      remoteWorkspaceMap: () => config.value.ideBridge?.remoteWorkspaceMap ?? [],
       allowConnectedIdeWorkspaces: false,
     });
     if (ideAuto.ok) {

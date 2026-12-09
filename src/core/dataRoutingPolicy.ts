@@ -45,6 +45,7 @@ export interface DataRoutingEvaluationInput {
   titles?: readonly string[];
   provenance?: readonly ProvenanceClass[];
   dataKinds?: readonly string[];
+  readOutsideText?: boolean;
   targetProvider?: ProviderKind;
   targetLocality: ProviderLocality;
 }
@@ -54,6 +55,27 @@ export interface DataRoutingDecision {
   mode: RoutingMode;
   reason: string;
   matchedRuleId?: string;
+  /** Set to `true` when any SA-8 live connector (`email_draft_only`, `caldav_calendar`, `github_triage`, `vault_rag`) matches. */
+  readOutsideText?: true;
+}
+
+/** SA-8 Read-Only-First live personal connector kinds hard-locked to `readOutsideText` + `local-only`. */
+export const LIVE_CONNECTOR_ROUTING_KINDS = [
+  "email_draft_only",
+  "caldav_calendar",
+  "github_triage",
+  "vault_rag",
+] as const;
+
+export type LiveConnectorRoutingKind = (typeof LIVE_CONNECTOR_ROUTING_KINDS)[number];
+
+const LIVE_CONNECTOR_ROUTING_KIND_SET: ReadonlySet<string> = new Set([
+  ...LIVE_CONNECTOR_ROUTING_KINDS,
+  ...LIVE_CONNECTOR_ROUTING_KINDS.map((k) => `connector:${k}`),
+]);
+
+export function isLiveConnectorRoutingKind(kind: string): boolean {
+  return LIVE_CONNECTOR_ROUTING_KIND_SET.has(kind.trim().toLowerCase());
 }
 
 export class DataRoutingPolicyViolationError extends Error {
@@ -150,9 +172,18 @@ export const DEFAULT_LOCKED_ROUTING_RULES: readonly DataRoutingRule[] = [
       "connector:transcript",
       "connector:screen_timeline",
       "screen_timeline",
+      "email_draft_only",
+      "connector:email_draft_only",
+      "caldav_calendar",
+      "connector:caldav_calendar",
+      "github_triage",
+      "connector:github_triage",
+      "vault_rag",
+      "connector:vault_rag",
     ],
     mode: "local-only",
-    reason: "Memory connector content and screen timeline metadata are hard-locked to local-only execution.",
+    reason:
+      "Memory connector content, live personal connectors (email_draft_only, caldav_calendar, github_triage, vault_rag), and screen timeline metadata are hard-locked to readOutsideText + local-only execution.",
   },
   {
     id: "default-tainted-local-or-redacted",
@@ -759,6 +790,7 @@ export class DataRoutingPolicy {
       ),
     ];
     const dataKindsLower = (input.dataKinds ?? []).map((k) => k.trim().toLowerCase()).filter(Boolean);
+    const matchesLiveConnector = dataKindsLower.some((dk) => LIVE_CONNECTOR_ROUTING_KIND_SET.has(dk));
     const provLower = (input.provenance ?? []).map((p) => String(p).trim().toLowerCase()).filter(Boolean);
     const provSet = new Set(input.provenance ?? []);
 
@@ -863,6 +895,7 @@ export class DataRoutingPolicy {
       mode: strictestMode,
       reason,
       ...(matchedRule ? { matchedRuleId: matchedRule.id } : {}),
+      ...(matchesLiveConnector ? { readOutsideText: true as const } : {}),
     };
   }
 
