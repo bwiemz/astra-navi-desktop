@@ -57,6 +57,8 @@ export interface AmbientContinuityController {
   ): Promise<AmbientEvaluationResult | null>;
   /** Evaluates an explicit signal through `AmbientPresenceEngine` (strictly rejects `mood_turn`). */
   forwardSignal(signal: AmbientSignalInput): Promise<AmbientEvaluationResult | null>;
+  /** Synchronizes live `ambientPresence` config changes into `AmbientPresenceEngine` (owner-only). */
+  syncFromConfig(): { ok: boolean; reason?: string } | null;
   /** Cleanly stops ANCS, Ambient HA, and cancels tracked long builds. */
   stop(): Promise<void>;
 }
@@ -217,6 +219,26 @@ export function createAmbientContinuityController(
       const sub = ensureP6Subsystems();
       if (!sub) return null;
       return await sub.ambient.evaluateSignal(signal);
+    },
+
+    syncFromConfig(): { ok: boolean; reason?: string } | null {
+      const cfg = deps.getConfig().ambientPresence;
+      if (!cfg) return null;
+      if (!p6Subsystems && cfg.enabled !== true) return null;
+      const sub = ensureP6Subsystems();
+      if (!sub) return null;
+      const res = sub.ambient.configure(
+        {
+          enabled: cfg.enabled === true,
+          homeAssistantUrl: cfg.homeAssistantUrl ?? "",
+          certSha256: cfg.certSha256?.trim() || null,
+          scenes: cfg.scenes ?? {},
+          debounceMs: cfg.debounceMs,
+          hysteresisMs: cfg.hysteresisMs,
+        },
+        "owner",
+      );
+      return res.ok ? { ok: true } : { ok: false, reason: res.reason };
     },
 
     async stop(): Promise<void> {

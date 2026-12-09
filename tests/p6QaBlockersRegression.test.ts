@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -46,7 +47,7 @@ async function makeTempDir(prefix: string): Promise<string> {
   return dir;
 }
 
-describe("Phase 6 Unified QA Regression Suite (Blockers 1-5 & Minors 1-2)", () => {
+describe("Phase 6 Unified QA Regression Suite (Blockers 1-5 & Minors 1-6)", () => {
   it("BLOCKER-1 + BLOCKER-2: synchronously kills WasmWorkflowRunner, aborts SubWorkerRunner, and notifies VaultRagIndex wipe on screen-lock, locked-boot & handsOff before async disk fsync", async () => {
     const dir = await makeTempDir("astra-p6-qa-b12-");
     const daemon = new AstraDaemon({
@@ -604,5 +605,253 @@ describe("Phase 6 Unified QA Regression Suite (Blockers 1-5 & Minors 1-2)", () =
     // 4. Disposing managedLlamaServer tears down and clears rpcTunnelManager back to null
     await handlers.disposeManagedLlamaServer();
     expect(handlers.getRpcTunnelManager()).toBeNull();
+  });
+
+  it("MINOR-3: AmbientContinuityController.syncFromConfig() applies live configSet/config.patch updates and CompanionSenses presence forwards to onPhonePresenceTransition", async () => {
+    const dir = await makeTempDir("astra-p6-qa-m3-");
+    const daemon = new AstraDaemon({
+      dataDirOverride: dir,
+      workspaceDirOverride: dir,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+    });
+    await daemon.start();
+    cleanups.push(() => daemon.stop());
+
+    const p6 = daemon.getP6AmbientAndAncs();
+    if (!p6) throw new Error("Expected P6 ambient/ANCS subsystem");
+    expect(p6.ambient.status().enabled).toBe(false);
+
+    // 1. configSet(..., { applyLive: true }) syncs AmbientPresenceEngine live
+    await daemon.configSet(
+      "ambientPresence",
+      {
+        enabled: true,
+        homeAssistantUrl: "http://192.168.1.50:8123",
+        homeAssistantToken: "live-ha-token-canary",
+        certSha256: "",
+        scenes: { away: "scene.away_mode", gaming: "scene.gaming_mode" },
+        debounceMs: 600_000,
+        hysteresisMs: 30_000,
+      },
+      { applyLive: true },
+    );
+    expect(p6.ambient.status().enabled).toBe(true);
+    expect(p6.ambient.status().endpointConfigured).toBe(true);
+    expect(p6.ambient.status().mappedStates).toEqual(expect.arrayContaining(["away", "gaming"]));
+
+    // 2. config.patch RPC also triggers syncFromConfig()
+    const patchHandler = daemon.getRegisteredRpcHandler("config.patch");
+    if (!patchHandler) throw new Error("Expected config.patch RPC handler");
+    await patchHandler(
+      {
+        patch: {
+          ambientPresence: {
+            enabled: true,
+            homeAssistantUrl: "http://192.168.1.50:8123",
+            homeAssistantToken: "live-ha-token-canary",
+            certSha256: "",
+            scenes: { away: "scene.away_mode", focus: "scene.deep_focus" },
+            debounceMs: 600_000,
+            hysteresisMs: 30_000,
+          },
+        },
+      },
+      { emitEvent: () => undefined },
+    );
+    expect(p6.ambient.status().mappedStates).toContain("focus");
+
+    // 3. CompanionSenses presence transitions forward cleanly to AmbientPresenceEngine macro state
+    const senses = daemon.getCompanionSenses();
+    if (!senses) throw new Error("Expected CompanionSenses on daemon");
+    senses.configure({ presenceEnabled: true, lockOnAway: false });
+    const evalSpy = vi.spyOn(p6.ambient, "evaluateSignal");
+    await senses.updatePresence({ state: "away", source: "combined", deviceName: "Owner iPhone" });
+    await vi.waitFor(() => {
+      expect(evalSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          kind: "macro",
+          actorRole: "owner",
+          phonePresence: "away",
+        }),
+      );
+    });
+    await senses.updatePresence({ state: "home", source: "combined", deviceName: "Owner iPhone" });
+    await vi.waitFor(() => {
+      expect(evalSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          kind: "macro",
+          actorRole: "owner",
+          phonePresence: "home",
+        }),
+      );
+    });
+    evalSpy.mockRestore();
+  });
+
+  it("MINOR-4: configSet('handsOff', true, { applyLive: true }) and RPC config.patch handsOff delegate directly to setHandsOff kill-switches", async () => {
+    const dir = await makeTempDir("astra-p6-qa-m4-");
+    const daemon = new AstraDaemon({
+      dataDirOverride: dir,
+      workspaceDirOverride: dir,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+    });
+    await daemon.start();
+    cleanups.push(() => daemon.stop());
+
+    const missions = daemon.getMissions();
+    const p6 = daemon.getP6AmbientAndAncs();
+    const tracker = daemon.getLongBuildTracker();
+    if (!missions || !p6) throw new Error("Expected missions and P6 subsystems");
+
+    // 1. configSet("handsOff", true, { applyLive: true }) aborts active sub-worker, build, ANCS & Ambient
+    let sw1Started!: () => void;
+    const sw1Ready = new Promise<void>((r) => {
+      sw1Started = r;
+    });
+    const sw1Promise = missions.runSubWorker({
+      title: "m4-configset-sw",
+      execute: async (ctx) => {
+        sw1Started();
+        await new Promise<void>((done) => {
+          ctx.signal.addEventListener("abort", () => done(), { once: true });
+        });
+        return "done";
+      },
+    });
+    const b1 = tracker.startBuild({
+      buildId: "m4-build-1",
+      tool: "cmake",
+      projectName: "Core",
+      workspace: dir,
+    });
+    await sw1Ready;
+
+    await daemon.configSet("handsOff", true, { applyLive: true });
+    const sw1Res = await sw1Promise;
+    expect(sw1Res.status).toBe("aborted");
+    expect(tracker.getBuild(b1.buildId)?.status).toBe("cancelled");
+    expect(p6.ancs.status().handsOff).toBe(true);
+    expect(p6.ambient.isHandsOff).toBe(true);
+
+    // 2. RPC config.patch { handsOff: false } then { handsOff: true } delegates cleanly without bypass
+    const patchHandler = daemon.getRegisteredRpcHandler("config.patch");
+    if (!patchHandler) throw new Error("Expected config.patch RPC handler");
+    await patchHandler({ patch: { handsOff: false } }, { emitEvent: () => undefined });
+    expect(p6.ambient.isHandsOff).toBe(false);
+
+    let wf2Started!: () => void;
+    const wf2Ready = new Promise<void>((r) => {
+      wf2Started = r;
+    });
+    const wf2Runner = new WasmWorkflowRunner({
+      executor: async (req) => {
+        wf2Started();
+        return await new Promise((resolveStep) => {
+          req.signal.addEventListener(
+            "abort",
+            () => resolveStep({ ok: false, aborted: true, error: "hands-off" }),
+            { once: true },
+          );
+        });
+      },
+    });
+    const wf2Promise = wf2Runner.run({
+      id: "m4-patch-wf",
+      steps: [{ id: "s1", pluginId: "p1", action: "noop", capabilities: ["pure_compute"] }],
+    });
+    await wf2Ready;
+
+    await patchHandler({ patch: { handsOff: true } }, { emitEvent: () => undefined });
+    const wf2Res = await wf2Promise;
+    expect(wf2Res.status).toBe("aborted");
+    expect(p6.ancs.status().handsOff).toBe(true);
+    expect(p6.ambient.isHandsOff).toBe(true);
+  });
+
+  it("MINOR-5: Neovim protocol.candidate_state_paths returns strictly { override_path } when override is given (ignoring XDG & env vars)", () => {
+    const luaRoot = join(REPO_ROOT, "ide-bridge", "neovim", "lua");
+    const overridePath = "/tmp/isolated-test-override/ide-bridge.json";
+    const snippet = [
+      `package.path = ${JSON.stringify(`${luaRoot}/?.lua;${luaRoot}/?/init.lua;`)} .. package.path`,
+      `local protocol = require("astra_bridge.protocol")`,
+      `local paths = protocol.candidate_state_paths(${JSON.stringify(overridePath)})`,
+      `assert(#paths == 1, "expected exactly 1 path, got " .. tostring(#paths))`,
+      `assert(paths[1] == ${JSON.stringify(overridePath)}, "unexpected path: " .. tostring(paths[1]))`,
+      `io.stdout:write("LUA_OVERRIDE_ONLY_OK\\n")`,
+    ].join("\n");
+
+    const out = execFileSync("/usr/bin/luajit", ["-e", snippet], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        ASTRA_IDE_BRIDGE_STATE: "/host/should-be-ignored/ide-bridge.json",
+        XDG_RUNTIME_DIR: "/host/should-be-ignored-rt",
+        XDG_CACHE_HOME: "/host/should-be-ignored-cache",
+      },
+    });
+    expect(out.trim()).toBe("LUA_OVERRIDE_ONLY_OK");
+  });
+
+  it("MINOR-6 + Blocker-1 completeness: screenLock.set RPC locks/unlocks daemon synchronously and main/index.ts wires attached-mode screenLock.set & syncHandsOffConsumers", async () => {
+    const dir = await makeTempDir("astra-p6-qa-m6-");
+    const daemon = new AstraDaemon({
+      dataDirOverride: dir,
+      workspaceDirOverride: dir,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+    });
+    await daemon.start();
+    cleanups.push(() => daemon.stop());
+
+    const p6 = daemon.getP6AmbientAndAncs();
+    const missions = daemon.getMissions();
+    const lockHandler = daemon.getRegisteredRpcHandler("screenLock.set");
+    if (!p6 || !missions || !lockHandler) {
+      throw new Error("Expected screenLock.set RPC handler, missions, and P6 subsystems");
+    }
+
+    let swStarted!: () => void;
+    const swReady = new Promise<void>((r) => {
+      swStarted = r;
+    });
+    const swPromise = missions.runSubWorker({
+      title: "m6-screenlock-sw",
+      execute: async (ctx) => {
+        swStarted();
+        await new Promise<void>((done) => {
+          ctx.signal.addEventListener("abort", () => done(), { once: true });
+        });
+        return "done";
+      },
+    });
+    await swReady;
+
+    const lockRes = await lockHandler({ locked: true }, { emitEvent: () => undefined });
+    expect(lockRes).toEqual({ ok: true, locked: true });
+    expect((await swPromise).status).toBe("aborted");
+    expect(p6.ancs.status().locked).toBe(true);
+    expect(p6.ambient.isLocked).toBe(true);
+
+    const unlockRes = await lockHandler({ locked: false }, { emitEvent: () => undefined });
+    expect(unlockRes).toEqual({ ok: true, locked: false });
+    expect(p6.ancs.status().locked).toBe(false);
+    expect(p6.ambient.isLocked).toBe(false);
+
+    // Verify main/index.ts wires syncHandsOffConsumers -> settings.notifyHandsOff and attached-mode screenLock.set
+    const mainSrc = await readFile(join(REPO_ROOT, "src/main/index.ts"), "utf8");
+    const syncFnIdx = mainSrc.indexOf("function syncHandsOffConsumers(off: boolean)");
+    expect(mainSrc.slice(syncFnIdx, syncFnIdx + 260)).toContain("settings.notifyHandsOff(off)");
+
+    const sleepIdx = mainSrc.indexOf("const onPowerSleepOrLock =");
+    expect(mainSrc.slice(sleepIdx, sleepIdx + 950)).toContain(
+      'attachedClient.call("screenLock.set", { locked: true })',
+    );
+
+    const wakeIdx = mainSrc.indexOf("const onPowerWakeOrUnlock =");
+    const wakeSlice = mainSrc.slice(wakeIdx, wakeIdx + 600);
+    expect(wakeSlice).toContain("settings.notifyVaultLocked(stillLocked)");
+    expect(wakeSlice).toContain('attachedClient.call("screenLock.set", { locked: false })');
   });
 });

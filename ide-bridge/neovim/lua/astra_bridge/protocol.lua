@@ -33,6 +33,13 @@ local function is_macos()
 end
 
 function M.candidate_state_paths(override_path)
+  if type(override_path) == "string" then
+    local trimmed = override_path:match("^%s*(.-)%s*$")
+    if trimmed and #trimmed > 0 then
+      return { trimmed }
+    end
+  end
+
   local paths = {}
   local seen = {}
   local function add(p)
@@ -46,7 +53,6 @@ function M.candidate_state_paths(override_path)
   end
 
   add(os.getenv("ASTRA_IDE_BRIDGE_STATE"))
-  add(override_path)
 
   local home = os.getenv("HOME") or os.getenv("USERPROFILE") or ""
   if is_windows() then

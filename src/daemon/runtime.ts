@@ -933,6 +933,10 @@ export class AstraDaemon {
       syncRoutingAndOfflineFromConfig: () => this.syncRoutingAndOfflineFromConfig(),
       syncListenersFromConfig: () => this.syncListenersFromConfig(),
       syncConnectorsFromConfig: () => this.syncConnectorsFromConfig(),
+      syncAmbientFromConfig: () => {
+        this.ambientContinuity.syncFromConfig();
+      },
+      setHandsOff: (off) => this.setHandsOff(off),
       getBrain: () => this.brain,
       getIpcServer: () => this.ipcServer,
       setLegacyLeftBehind: (left) => {
@@ -1029,11 +1033,22 @@ export class AstraDaemon {
     value: unknown,
     options: { applyLive?: boolean } = {},
   ): Promise<{ path: string; value: unknown }> {
+    const trimmedPath = path.trim();
+    if (options.applyLive === true && trimmedPath === "handsOff") {
+      if (typeof value !== "boolean") {
+        throw new Error(`That is not a valid value for "${path}": expected boolean.`);
+      }
+      await this.setHandsOff(value);
+      this.ipcServer?.broadcastEvent("config:changed", { path });
+      this.ipcServer?.broadcastEvent("presence:changed", {});
+      return { path, value: this.configGet(path) };
+    }
     await this.config.setAtPath(path, value);
     if (options.applyLive === true) {
       this.syncRoutingAndOfflineFromConfig();
       await this.syncListenersFromConfig();
       await this.syncConnectorsFromConfig();
+      this.ambientContinuity.syncFromConfig();
       this.brain?.markInstructionsDirty();
     }
     this.ipcServer?.broadcastEvent("config:changed", { path });
@@ -1460,6 +1475,9 @@ export class AstraDaemon {
   }
   getCompanionState(): CompanionStateStore | null {
     return this.companionState;
+  }
+  getCompanionSenses(): CompanionSenses | null {
+    return this.companionSenses;
   }
   setWeatherAllowedPlaces(places: readonly string[]): void {
     this.configuredWeatherPlaces = [
@@ -3107,6 +3125,14 @@ export class AstraDaemon {
       },
       onMood: (mood, postureHint) => {
         this.moodChannel.update(mood, postureHint);
+      },
+      onEvent: (event) => {
+        if (event.type === "presence") {
+          const state = event.payload["state"];
+          if (state === "home" || state === "away") {
+            void this.ambientContinuity.onPhonePresenceTransition(state).catch(() => undefined);
+          }
+        }
       },
     });
 
@@ -5102,6 +5128,19 @@ export class AstraDaemon {
         this.ipcServer?.broadcastEvent("presence:changed", {});
         this.uiBridge.onPresenceChanged?.();
         return { ok: true, handsOff: off };
+      },
+      "screenLock.set": (params) => {
+        const locked = params["locked"] === true;
+        this.setP6Locked(locked);
+        this.osEventBus?.setScreenLocked(locked);
+        this.acousticEventLoop?.setScreenLocked?.(locked);
+        if (locked) {
+          void this.cloudCascade
+            .getManagedLlamaServer()
+            ?.onPrivacyBoundary("screen-lock")
+            .catch(() => undefined);
+        }
+        return { ok: true, locked };
       },
       "acoustic.status": () => this.getAcousticClassifierStatus(),
       "acoustic.setEnabled": async (params) => {

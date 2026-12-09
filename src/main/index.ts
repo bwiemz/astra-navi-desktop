@@ -2312,6 +2312,7 @@ function refreshPluginSandboxTelemetry(): void {
 }
 
 function syncHandsOffConsumers(off: boolean): void {
+  settings.notifyHandsOff(off);
   void coachOverlayWindow?.setHandsOff(off).catch(() => undefined);
   if (vmcBridge && (off || vmcBridge.getStatus().handsOff !== off)) {
     void vmcBridge.setHandsOff(off).catch(() => undefined);
@@ -3174,6 +3175,9 @@ async function main(): Promise<void> {
     osBus?.setScreenLocked(true);
     daemon?.getSpatialBinder()?.clearCursorPosition();
     if (attachedClient) {
+      if (attachedMode) {
+        void attachedClient.call("screenLock.set", { locked: true }).catch(() => undefined);
+      }
       void attachedClient.call("spatial.clearCursor").catch(() => undefined);
     }
     sendToWindow("stage:suspend", true);
@@ -3212,6 +3216,9 @@ async function main(): Promise<void> {
     settings.notifyVaultLocked(stillLocked);
     daemon?.setP6Locked(stillLocked);
     daemon?.getOsEventBus()?.setScreenLocked(false);
+    if (attachedMode && attachedClient) {
+      void attachedClient.call("screenLock.set", { locked: false }).catch(() => undefined);
+    }
     sendToWindow("stage:suspend", false);
     syncDesktopCursorGazeTimer();
     syncMainWebcamStatus();

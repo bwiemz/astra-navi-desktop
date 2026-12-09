@@ -297,8 +297,13 @@ describe("Phase 6 C-8: Multi-IDE Continuity (Neovim LuaJIT, JetBrains, Remote-SS
 
     await writeFile(luaDriverScript, scriptContent, "utf8");
 
+    const luaEnv: NodeJS.ProcessEnv = { ...process.env };
+    delete luaEnv["XDG_RUNTIME_DIR"];
+    delete luaEnv["XDG_CACHE_HOME"];
+    delete luaEnv["ASTRA_IDE_BRIDGE_STATE"];
     const proc = spawn("/usr/bin/luajit", [luaDriverScript], {
       stdio: ["ignore", "pipe", "pipe"],
+      env: luaEnv,
     });
     const exitPromise = new Promise<number | null>((resolveExit) => {
       proc.once("close", resolveExit);
