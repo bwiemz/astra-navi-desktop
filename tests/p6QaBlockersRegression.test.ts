@@ -11,18 +11,29 @@ import {
   validateAvatarStudioAnpack,
 } from "../src/core/avatarStudioExport.ts";
 import { ConfigSchema, ConfigStore } from "../src/core/config.ts";
+import {
+  collectConfigSecrets,
+  MASKED_SECRET,
+  maskConfigSecrets,
+  mergeConfigSecrets,
+} from "../src/core/configSecrets.ts";
 import { ModelRouter } from "../src/core/modelRouter.ts";
+import { TraceKeeper } from "../src/core/trace.ts";
 import {
   WasmWorkflowRunner,
   type WasmStepExecutor,
 } from "../src/core/wasmWorkflowRunner.ts";
 import { createCloudCascadeHandlers } from "../src/daemon/handlers/cloudCascadeHandlers.ts";
+import { restoreMaskedConfigPatch } from "../src/daemon/handlers/configRecoveryHandlers.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { createSettingsController } from "../src/main/settingsIpc.ts";
 import { registerAvatarStudioIpc } from "../src/main/settingsHandlers/avatarStudioIpc.ts";
 import { LIVE_CONNECTORS_IPC_CHANNELS } from "../src/main/settingsHandlers/connectorsSyncIpc.ts";
 import { SettingsPatchSchema } from "../src/main/settingsSchema.ts";
+import { buildAppPageCspHeader } from "../src/main/windowSecurity.ts";
 import { AVATAR_STUDIO_IPC_CHANNELS } from "../src/shared/avatarStudioIpc.ts";
 import type { Rig2dManifest } from "../src/shared/rig2dSchema.ts";
+import { electronBus, resetElectronBus } from "./helpers/electronStandIn.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
 
@@ -853,5 +864,377 @@ describe("Phase 6 Unified QA Regression Suite (Blockers 1-5 & Minors 1-6)", () =
     const wakeSlice = mainSrc.slice(wakeIdx, wakeIdx + 600);
     expect(wakeSlice).toContain("settings.notifyVaultLocked(stillLocked)");
     expect(wakeSlice).toContain('attachedClient.call("screenLock.set", { locked: false })');
+  });
+
+  it("ROUND-2 BLOCKER-1: masks, seals, rehydrates, and restores masked inference.managedLlamaServer.rpcTunnels[*].clientKeyPem (with and without id)", async () => {
+    const pemWithId =
+      "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC1CANARYID1\n-----END PRIVATE KEY-----";
+    const pemNoId =
+      "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC2CANARYNOID2\n-----END PRIVATE KEY-----";
+
+    const cfg = ConfigSchema.parse({
+      inference: {
+        managedLlamaServer: {
+          enabled: false,
+          rpcTunnels: [
+            {
+              id: "gpu-rig-a",
+              mode: "mtls",
+              fullMirrorTrusted: true,
+              remoteHost: "192.168.10.21",
+              remotePort: 50052,
+              expectedServerCertSha256: "a".repeat(64),
+              clientCertPem: "-----BEGIN CERTIFICATE-----\nCERTA\n-----END CERTIFICATE-----",
+              clientKeyPem: pemWithId,
+            },
+            {
+              mode: "mtls",
+              fullMirrorTrusted: true,
+              remoteHost: "192.168.10.22",
+              remotePort: 50053,
+              expectedServerCertSha256: "b".repeat(64),
+              clientCertPem: "-----BEGIN CERTIFICATE-----\nCERTB\n-----END CERTIFICATE-----",
+              clientKeyPem: pemNoId,
+            },
+          ],
+        },
+      },
+    });
+
+    // 1. maskConfigSecrets masks EVERY rpcTunnels[*].clientKeyPem
+    const masked = maskConfigSecrets(cfg as unknown as Record<string, unknown>) as typeof cfg;
+    const maskedTunnels = masked.inference.managedLlamaServer?.rpcTunnels ?? [];
+    expect(maskedTunnels).toHaveLength(2);
+    expect(maskedTunnels[0]?.mode === "mtls" && maskedTunnels[0].clientKeyPem).toBe(MASKED_SECRET);
+    expect(maskedTunnels[1]?.mode === "mtls" && maskedTunnels[1].clientKeyPem).toBe(MASKED_SECRET);
+    expect(JSON.stringify(masked)).not.toContain("BEGIN PRIVATE KEY");
+
+    // 2. collectConfigSecrets + mergeConfigSecrets round-trip both sealed PEMs
+    const secrets = collectConfigSecrets(cfg as unknown as Record<string, unknown>);
+    expect(Object.values(secrets)).toEqual(expect.arrayContaining([pemWithId, pemNoId]));
+    const blanked = structuredClone(cfg);
+    for (const tunnel of blanked.inference.managedLlamaServer?.rpcTunnels ?? []) {
+      if (tunnel.mode === "mtls") tunnel.clientKeyPem = "";
+    }
+    const merged = mergeConfigSecrets(blanked as unknown as Record<string, unknown>, secrets);
+    expect(merged.plaintextFound).toBe(false);
+    const mergedTunnels = (merged.config as typeof cfg).inference.managedLlamaServer?.rpcTunnels ?? [];
+    expect(mergedTunnels[0]?.mode === "mtls" && mergedTunnels[0].clientKeyPem).toBe(pemWithId);
+    expect(mergedTunnels[1]?.mode === "mtls" && mergedTunnels[1].clientKeyPem).toBe(pemNoId);
+
+    // 3. restoreMaskedConfigPatch preserves clientKeyPem matched by id, remoteHost:remotePort, and index
+    const restored = restoreMaskedConfigPatch(
+      {
+        inference: {
+          managedLlamaServer: {
+            rpcTunnels: [
+              // Swapped order & id-less remoteHost:remotePort match
+              {
+                mode: "mtls",
+                fullMirrorTrusted: true,
+                remoteHost: "192.168.10.22",
+                remotePort: 50053,
+                expectedServerCertSha256: "b".repeat(64),
+                clientCertPem: "-----BEGIN CERTIFICATE-----\nCERTB\n-----END CERTIFICATE-----",
+                clientKeyPem: MASKED_SECRET,
+              },
+              {
+                id: "gpu-rig-a",
+                mode: "mtls",
+                fullMirrorTrusted: true,
+                remoteHost: "192.168.10.21",
+                remotePort: 50052,
+                expectedServerCertSha256: "a".repeat(64),
+                clientCertPem: "-----BEGIN CERTIFICATE-----\nCERTA\n-----END CERTIFICATE-----",
+                clientKeyPem: MASKED_SECRET,
+              },
+            ],
+          },
+        },
+      },
+      cfg,
+    ) as typeof cfg;
+    const restoredTunnels = restored.inference.managedLlamaServer?.rpcTunnels ?? [];
+    expect(restoredTunnels[0]?.mode === "mtls" && restoredTunnels[0].clientKeyPem).toBe(pemNoId);
+    expect(restoredTunnels[1]?.mode === "mtls" && restoredTunnels[1].clientKeyPem).toBe(pemWithId);
+
+    // 4. Live AstraDaemon configView/configGet (showSecrets: false) never leaks private key PEM
+    const dir = await makeTempDir("astra-p6-qa-r2b1-");
+    const daemon = new AstraDaemon({
+      dataDirOverride: dir,
+      workspaceDirOverride: dir,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+    });
+    await daemon.start();
+    cleanups.push(() => daemon.stop());
+    await daemon.configSet(
+      "inference.managedLlamaServer",
+      cfg.inference.managedLlamaServer,
+      { applyLive: false },
+    );
+    const publicView = daemon.configView({ showSecrets: false });
+    expect(JSON.stringify(publicView)).not.toContain("BEGIN PRIVATE KEY");
+    const pubTunnels = publicView.inference.managedLlamaServer?.rpcTunnels ?? [];
+    expect(pubTunnels[0]?.mode === "mtls" && pubTunnels[0].clientKeyPem).toBe(MASKED_SECRET);
+    expect(pubTunnels[1]?.mode === "mtls" && pubTunnels[1].clientKeyPem).toBe(MASKED_SECRET);
+  });
+
+  it("ROUND-2 MINOR-1: SettingsController ambientPresence guards MASKED_SECRET token overwrite and invokes onAmbientPresenceChanged live", async () => {
+    resetElectronBus();
+    const dir = await makeTempDir("astra-p6-qa-r2m1-");
+    const daemon = new AstraDaemon({
+      dataDirOverride: dir,
+      workspaceDirOverride: dir,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+    });
+    await daemon.start();
+    cleanups.push(() => daemon.stop());
+
+    let ambientCallbackCount = 0;
+    const controller = createSettingsController({
+      appOrigin: "astranavi://app",
+      config: daemon.getConfigStore(),
+      engine: () => daemon.getEngine(),
+      memoryStore: () => daemon.getMemoryStore(),
+      archive: () => null,
+      traces: new TraceKeeper(10),
+      noticeWatch: () => null,
+      initiative: () => null,
+      reach: () => null,
+      searchBudget: () => null,
+      designedVoices: () => [],
+      fullVoiceReady: () => false,
+      createVoice: async () => undefined,
+      chooseBrain: () => undefined,
+      chooseLean: () => undefined,
+      chooseLanguage: () => undefined,
+      chooseVoice: () => undefined,
+      setHandsOff: async () => undefined,
+      forgetConversations: async () => undefined,
+      showLearned: async () => undefined,
+      showActions: async () => undefined,
+      showSelfCheck: async () => undefined,
+      recentErrors: () => [],
+      sendToWindow: () => undefined,
+      rebuildTrayMenu: () => undefined,
+      onAmbientPresenceChanged: () => {
+        ambientCallbackCount += 1;
+        daemon.getAmbientContinuity().syncFromConfig();
+      },
+    });
+    controller.openSettings();
+    controller.registerSettingsIpc();
+
+    const saveHandler = electronBus().invokeHandlers.get("settings:save");
+    const win = electronBus().windows.at(-1);
+    if (!saveHandler || !win) throw new Error("Expected settings:save handler and settings window");
+    const validEvent = { sender: win.webContents };
+
+    // 1. Save real HA token & enable ambientPresence -> live sync updates AmbientPresenceEngine
+    await saveHandler(validEvent, {
+      ambientPresence: {
+        enabled: true,
+        homeAssistantUrl: "http://192.168.1.55:8123",
+        homeAssistantToken: "eyJ.real.ha.token.canary",
+        scenes: { away: "scene.away_mode" },
+      },
+    });
+    expect(ambientCallbackCount).toBe(1);
+    expect(daemon.getConfigStore().value.ambientPresence.homeAssistantToken).toBe(
+      "eyJ.real.ha.token.canary",
+    );
+    expect(daemon.getP6AmbientAndAncs()?.ambient.status().enabled).toBe(true);
+    expect(daemon.getP6AmbientAndAncs()?.ambient.status().endpointConfigured).toBe(true);
+
+    // 2. Saving other ambientPresence fields with MASKED_SECRET must NEVER clobber the real token
+    await saveHandler(validEvent, {
+      ambientPresence: {
+        homeAssistantToken: MASKED_SECRET,
+        scenes: { gaming: "scene.gaming_mode" },
+      },
+    });
+    expect(ambientCallbackCount).toBe(2);
+    expect(daemon.getConfigStore().value.ambientPresence.homeAssistantToken).toBe(
+      "eyJ.real.ha.token.canary",
+    );
+    expect(daemon.getP6AmbientAndAncs()?.ambient.status().mappedStates).toEqual(
+      expect.arrayContaining(["away", "gaming"]),
+    );
+
+    // 3. main/index.ts wires onAmbientPresenceChanged for both in-process daemon and attachedClient
+    const mainSrc = await readFile(join(REPO_ROOT, "src/main/index.ts"), "utf8");
+    const idx = mainSrc.indexOf("onAmbientPresenceChanged:");
+    expect(idx).toBeGreaterThan(-1);
+    const slice = mainSrc.slice(idx, idx + 360);
+    expect(slice).toContain("daemon.getAmbientContinuity().syncFromConfig()");
+    expect(slice).toContain('attachedClient.call("config.patch"');
+  });
+
+  it("ROUND-2 BLOCKER-5: settings.html & HTTP CSP allow img-src 'self' blob:, inline SVG loader uses/revokes blob: URLs, and load2dRig loads layers strictly once", async () => {
+    // 1. Both settings.html meta CSP and buildAppPageCspHeader('settings') allow blob: in img-src (and not data:)
+    const settingsHtml = await readFile(join(REPO_ROOT, "src/renderer/settings.html"), "utf8");
+    const metaMatch = settingsHtml.match(
+      /<meta[^>]+http-equiv=["']Content-Security-Policy["'][^>]+content="([^"]+)"/i,
+    );
+    const metaCsp = metaMatch?.[1] ?? "";
+    expect(metaCsp).toContain("img-src 'self' blob:");
+    expect(metaCsp).not.toMatch(/img-src[^;]*data:/);
+
+    const headerCsp = buildAppPageCspHeader("settings");
+    expect(headerCsp).toContain("img-src 'self' blob:");
+    expect(headerCsp).not.toMatch(/img-src[^;]*data:/);
+
+    // 2. createInlineSvg2DAssetLoader uses same-origin blob: URLs (zero data: URIs) and revokes on onload & onerror
+    const { getBundledSample2DRig, createInlineSvg2DAssetLoader } = await importRendererMod<{
+      getBundledSample2DRig(): {
+        svgByRelPath: ReadonlyMap<string, string>;
+        canonicalManifest: Rig2dManifest;
+      };
+      createInlineSvg2DAssetLoader(
+        svgByRelPath: ReadonlyMap<string, string>,
+        options?: {
+          ImageCtor?: new () => {
+            src: string;
+            decoding?: string;
+            complete?: boolean;
+            naturalWidth?: number;
+            onload: (() => void) | null;
+            onerror: (() => void) | null;
+          };
+          urlApi?: {
+            createObjectURL?: (obj: Blob) => string;
+            revokeObjectURL?: (url: string) => void;
+          };
+        },
+      ): (assetPath: string) => Promise<unknown>;
+    }>("src/renderer/src/bundled2dRig.ts");
+
+    const bundled = getBundledSample2DRig();
+    const firstPath = bundled.svgByRelPath.keys().next().value;
+    if (!firstPath) throw new Error("Expected at least one SVG asset in bundled 2D rig");
+
+    const createdUrls: string[] = [];
+    const revokedUrls: string[] = [];
+    const seenImgSrcs: string[] = [];
+    let failNext = false;
+
+    class MockBrowserImage {
+      decoding = "auto";
+      complete = false;
+      naturalWidth = 0;
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      private _src = "";
+      get src(): string {
+        return this._src;
+      }
+      set src(value: string) {
+        this._src = value;
+        seenImgSrcs.push(value);
+        queueMicrotask(() => {
+          if (failNext) {
+            this.onerror?.();
+          } else {
+            this.complete = true;
+            this.naturalWidth = 128;
+            this.onload?.();
+          }
+        });
+      }
+    }
+
+    const loader = createInlineSvg2DAssetLoader(bundled.svgByRelPath, {
+      ImageCtor: MockBrowserImage,
+      urlApi: {
+        createObjectURL: (blob: Blob) => {
+          expect(blob.type).toBe("image/svg+xml");
+          const url = `blob:astranavi://app/${createdUrls.length + 1}`;
+          createdUrls.push(url);
+          return url;
+        },
+        revokeObjectURL: (url: string) => {
+          revokedUrls.push(url);
+        },
+      },
+    });
+
+    const loadedImg = await loader(firstPath);
+    expect(loadedImg).toBeInstanceOf(MockBrowserImage);
+    failNext = true;
+    const failedImg = await loader(firstPath);
+    expect(failedImg).toBeNull();
+
+    expect(createdUrls).toHaveLength(2);
+    expect(revokedUrls).toEqual(createdUrls);
+    for (const src of seenImgSrcs) {
+      expect(src.startsWith("blob:")).toBe(true);
+      expect(src.startsWith("data:")).toBe(false);
+    }
+
+    // 3. AvatarStudioViewport.load2dRig loads every layer strictly ONCE (no 2x double-load via open('2d'))
+    const win = new Window();
+    cleanups.push(() => {
+      void win.happyDOM.close();
+    });
+    const fakeCtx2d = {
+      clearRect: vi.fn(),
+      save: vi.fn(),
+      restore: vi.fn(),
+      translate: vi.fn(),
+      rotate: vi.fn(),
+      scale: vi.fn(),
+      drawImage: vi.fn(),
+      beginPath: vi.fn(),
+      arc: vi.fn(),
+      ellipse: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      quadraticCurveTo: vi.fn(),
+      closePath: vi.fn(),
+      fill: vi.fn(),
+      stroke: vi.fn(),
+      fillRect: vi.fn(),
+      createRadialGradient: () => ({ addColorStop: vi.fn() }),
+      createLinearGradient: () => ({ addColorStop: vi.fn() }),
+      globalAlpha: 1,
+      fillStyle: "",
+      strokeStyle: "",
+      lineWidth: 1,
+      lineCap: "round",
+      lineJoin: "round",
+      canvas: { width: 360, height: 360 },
+    };
+
+    const { AvatarStudioViewport } = await importRendererMod<{
+      AvatarStudioViewport: new (opts: Record<string, unknown>) => {
+        load2dRig(
+          rig: Rig2dManifest,
+          loadAsset?: (assetPath: string) => Promise<unknown>,
+        ): Promise<{ mode: string; loadedAssetName: string }>;
+        dispose(): Promise<void>;
+      };
+    }>("src/renderer/src/avatarStudio/studioViewport.ts");
+
+    const viewport = new AvatarStudioViewport({
+      canvas3d: win.document.createElement("canvas"),
+      canvas2d: win.document.createElement("canvas"),
+      ctx2d: fakeCtx2d,
+    });
+    cleanups.push(() => viewport.dispose());
+
+    const loadedAssetPaths: string[] = [];
+    const countingLoader = async (assetPath: string): Promise<unknown> => {
+      loadedAssetPaths.push(assetPath);
+      return { width: 128, height: 128, assetPath };
+    };
+
+    const snap = await viewport.load2dRig(bundled.canonicalManifest, countingLoader);
+    expect(snap.mode).toBe("2d");
+    expect(snap.loadedAssetName).toBe(bundled.canonicalManifest.name);
+    // Each unique rig asset is loaded strictly once (no 2x double-load from open('2d') + reload)
+    expect(loadedAssetPaths.length).toBeGreaterThanOrEqual(bundled.canonicalManifest.layers.length);
+    expect(loadedAssetPaths.length).toBe(new Set(loadedAssetPaths).size);
   });
 });

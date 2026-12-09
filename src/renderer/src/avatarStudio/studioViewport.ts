@@ -142,6 +142,7 @@ export class AvatarStudioViewport {
   // 2D layered canvas preview state
   private renderer2d: Canvas2DAvatarRenderer | null = null;
   private loadedRig2d: Rig2dManifest | null = null;
+  private pendingLoadAsset2d: ((assetPath: string) => Promise<unknown>) | undefined = undefined;
 
   // Shared live interactive preview parameters
   private loadedAssetName = "Preview Mannequin";
@@ -383,7 +384,9 @@ export class AvatarStudioViewport {
     }
   }
 
-  private async init2DViewport(): Promise<void> {
+  private async init2DViewport(
+    overrideLoadAsset?: (assetPath: string) => Promise<unknown>,
+  ): Promise<void> {
     if (!this.renderer2d) {
       const ctx =
         this.injectedCtx2d !== undefined
@@ -393,9 +396,11 @@ export class AvatarStudioViewport {
       const targetRig = this.loadedRig2d ?? bundled.canonicalManifest;
       const legacy = toLayeredSpriteRigManifest(targetRig);
       const loadAsset =
-        this.loadedRig2d === null || this.loadedRig2d.rigId === bundled.canonicalManifest.rigId
+        overrideLoadAsset ??
+        this.pendingLoadAsset2d ??
+        (targetRig.rigId === bundled.canonicalManifest.rigId
           ? createInlineSvg2DAssetLoader(bundled.svgByRelPath)
-          : undefined;
+          : undefined);
       this.renderer2d = new Canvas2DAvatarRenderer({
         ctx,
         loadAsset,
@@ -413,26 +418,20 @@ export class AvatarStudioViewport {
     loadAsset?: (assetPath: string) => Promise<unknown>,
   ): Promise<AvatarStudioViewportSnapshot> {
     this.loadedRig2d = rig;
-    if (!this.isOpen || this.mode !== "2d") {
-      await this.open("2d");
+    const needsOpen = !this.isOpen || this.mode !== "2d";
+    if (needsOpen) {
+      this.pendingLoadAsset2d = loadAsset;
+      try {
+        await this.open("2d");
+      } finally {
+        this.pendingLoadAsset2d = undefined;
+      }
+      if (this.renderer2d) {
+        return this.getSnapshot();
+      }
     }
     await this.teardown2DResources();
-    const ctx =
-      this.injectedCtx2d !== undefined
-        ? this.injectedCtx2d
-        : acquireDedicated2DContext(this.canvas2d);
-    const bundled = getBundledSample2DRig();
-    const effectiveLoadAsset =
-      loadAsset ??
-      (rig.rigId === bundled.canonicalManifest.rigId
-        ? createInlineSvg2DAssetLoader(bundled.svgByRelPath)
-        : undefined);
-    const renderer = new Canvas2DAvatarRenderer({ ctx, loadAsset: effectiveLoadAsset });
-    await renderer.load(toLayeredSpriteRigManifest(rig)).catch(() => undefined);
-    this.renderer2d = renderer;
-    this.loadedAssetName = rig.name;
-    this.syncOutfitTogglesFromTargets(rig.layers.map((l) => l.id));
-    this.render2DFrame(0.016);
+    await this.init2DViewport(loadAsset);
     return this.getSnapshot();
   }
 

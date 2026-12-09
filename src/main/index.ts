@@ -1905,6 +1905,17 @@ const settings = createSettingsController({
   onOfflineChanged: () => {
     daemon?.syncRoutingAndOfflineFromConfig();
   },
+  onAmbientPresenceChanged: async () => {
+    if (daemon) {
+      daemon.getAmbientContinuity().syncFromConfig();
+      return;
+    }
+    if (attachedMode && attachedClient) {
+      await attachedClient.call("config.patch", {
+        patch: { ambientPresence: config.value.ambientPresence },
+      });
+    }
+  },
   checkConnectivity: async () => {
     const coord = daemon?.getOfflineCoordinator();
     if (coord) return coord.checkConnectivity({ forceProbe: true });

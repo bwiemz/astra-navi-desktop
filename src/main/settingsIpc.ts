@@ -16,6 +16,7 @@ import {
   SETTINGS_LOCKED_NOTHING_SAVED,
   type ConfigStore,
 } from "../core/config.ts";
+import { MASKED_SECRET } from "../core/configSecrets.ts";
 import { registerTailscaleMeshIpc } from "./tailscaleMeshIpc.ts";
 import { type WindowsAgentPlatformController } from "../core/windowsAgentPlatform/index.ts";
 import { createOffTacticalOfficerStatus, MIN_TACTICAL_GSI_TOKEN_LENGTH, toTacticalOfficerSettingsView, type TacticalOfficerStatus } from "../shared/tacticalOfficer.ts";
@@ -260,6 +261,7 @@ export interface SettingsIpcDeps {
   runDreamingNow?(): Promise<DreamingReport>;
   offlineState?(): OfflineState | null;
   onOfflineChanged?(): void;
+  onAmbientPresenceChanged?(): Promise<void> | void;
   checkConnectivity?(): Promise<OfflineState | null>;
   replayOfflineOutbox?(): Promise<{
     replayed: number;
@@ -1601,11 +1603,13 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             ambientPresence: (() => {
               const cur = config.value.ambientPresence;
               const p = patch.ambientPresence;
+              const trimmedToken =
+                typeof p.homeAssistantToken === "string" ? p.homeAssistantToken.trim() : "";
               const nextToken =
                 p.clearHomeAssistantToken === true
                   ? ""
-                  : typeof p.homeAssistantToken === "string" && p.homeAssistantToken.trim().length > 0
-                    ? p.homeAssistantToken.trim()
+                  : trimmedToken.length > 0 && trimmedToken !== MASKED_SECRET
+                    ? trimmedToken
                     : cur.homeAssistantToken;
               return {
                 ...cur,
@@ -1711,6 +1715,11 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     }
     if (patch.offline !== undefined) {
       deps.onOfflineChanged?.();
+    }
+    if (patch.ambientPresence !== undefined) {
+      await attempt(async () => {
+        await deps.onAmbientPresenceChanged?.();
+      });
     }
     if (patch.hardware !== undefined) {
       deps.resourceGovernor?.()?.setVramBudgetProfile(() => config.value.hardware.vramBudgetProfile);

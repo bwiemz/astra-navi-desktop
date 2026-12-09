@@ -69,7 +69,12 @@ export function restoreMaskedConfigPatch(
           existingById.set(item["id"], item);
         }
       }
-      return incoming.map((entry) => {
+      const isRpcTunnels =
+        path.length === 3 &&
+        path[0] === "inference" &&
+        path[1] === "managedLlamaServer" &&
+        path[2] === "rpcTunnels";
+      return incoming.map((entry, idx) => {
         if (
           isPlainRecord(entry) &&
           Object.hasOwn(entry, "id") &&
@@ -90,6 +95,24 @@ export function restoreMaskedConfigPatch(
               item["name"] === entry["name"],
           );
           return restoreMaskedConfigPatch(entry, matchedByName, path);
+        }
+        if (isRpcTunnels && isPlainRecord(entry)) {
+          const remoteHost = typeof entry["remoteHost"] === "string" ? entry["remoteHost"] : null;
+          const remotePort = typeof entry["remotePort"] === "number" ? entry["remotePort"] : null;
+          const matchedByHostPort =
+            remoteHost !== null && remotePort !== null
+              ? existing.find(
+                  (item) =>
+                    isPlainRecord(item) &&
+                    item["remoteHost"] === remoteHost &&
+                    item["remotePort"] === remotePort,
+                )
+              : undefined;
+          const fallbackByIndex =
+            matchedByHostPort === undefined && idx < existing.length && isPlainRecord(existing[idx])
+              ? existing[idx]
+              : undefined;
+          return restoreMaskedConfigPatch(entry, matchedByHostPort ?? fallbackByIndex, path);
         }
         return restoreMaskedConfigPatch(entry, undefined, path);
       });
