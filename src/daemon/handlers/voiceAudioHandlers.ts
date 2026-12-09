@@ -67,6 +67,8 @@ export interface VoiceAudioHandlerDeps {
   getMissionInbox: () => MissionInboxStore | null;
   getGameWatch: () => GameWatch | null;
   getIpcServer: () => DaemonIpcServer | null;
+  setHandsOff?: (off: boolean) => Promise<void> | void;
+  isScreenLocked?: () => boolean;
   onVoiceStopSpeaking?: () => void;
   onVoiceMuteChanged?: (state: { mic: boolean; voice: boolean }) => void;
 }
@@ -87,6 +89,7 @@ export interface VoiceAudioController {
       eosAtMs?: number;
       source?: MissionInboxSource;
       deviceName?: string;
+      dryRun?: boolean;
       onAudioFrame?: (frame: FastVoiceAudioFrame) => void;
       listApps?: () => Promise<DesktopApp[]>;
       openApp?: (id: string) => Promise<DesktopApp>;
@@ -196,14 +199,20 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
       eosAtMs?: number;
       source?: MissionInboxSource;
       deviceName?: string;
+      dryRun?: boolean;
       onAudioFrame?: (frame: FastVoiceAudioFrame) => void;
       listApps?: () => Promise<DesktopApp[]>;
       openApp?: (id: string) => Promise<DesktopApp>;
     } = {},
   ): Promise<FastVoiceCommandResult> {
+    const effectiveDryRun =
+      options.dryRun === true || deps.getBrain()?.isDryRunMode() === true;
     return tryHandleFastVoiceCommand(utterance, {
       eosAtMs: options.eosAtMs,
       source: options.source ?? "voice",
+      dryRun: effectiveDryRun,
+      isScreenLocked: () => deps.isScreenLocked?.() === true,
+      ...(deps.setHandsOff ? { setHandsOff: (enabled) => deps.setHandsOff?.(enabled) } : {}),
       ...(options.deviceName ? { deviceName: options.deviceName } : {}),
       timers: deps.getFastVoiceTimers(),
       missionInbox: deps.getMissionInbox(),
@@ -338,8 +347,10 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
         const utterance = typeof params["utterance"] === "string" ? params["utterance"] : "";
         if (!utterance.trim()) throw new Error('voice.fastCommand requires "utterance".');
         const eosAtMs = typeof params["eosAtMs"] === "number" ? params["eosAtMs"] : undefined;
+        const dryRun = params["dryRun"] === true;
         const result = await handleFastVoiceUtterance(utterance, {
           eosAtMs,
+          dryRun,
           source: "voice",
           onAudioFrame: (frame) => {
             ctx.emitEvent("voice.audio", {
@@ -358,6 +369,7 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
           reply: result.reply,
           earcon: result.earcon,
           telemetry: result.telemetry,
+          ...(result.dryRun ? { dryRun: true } : {}),
         };
       },
     };

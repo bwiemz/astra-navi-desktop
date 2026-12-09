@@ -6,6 +6,7 @@ import type { Brain } from "../core/brain.ts";
 import type { CompanionStateData } from "../core/companionState.ts";
 import type { Config, ConfigStore } from "../core/config.ts";
 import {
+  classifyVoiceCommandOwnership,
   parseFastVoiceCommand,
   tryHandleFastVoiceCommand,
   warmFastVoiceEarcons,
@@ -541,11 +542,16 @@ export interface VoiceControllerDeps {
     text: string,
     options: {
       spoken: true;
+      dryRun?: boolean;
       sttMs?: number;
       vocalTone?: UserVocalTone;
       vocalToneConfidence?: number;
     },
   ): void;
+  /** Explicit predicate indicating desktop is attached to an external AstraDaemon over IPC. */
+  isAttachedToDaemon?: () => boolean;
+  /** Optional preview / dry-run mode predicate resolved BEFORE any voice command acts. */
+  isDryRunMode?: () => boolean;
   sendToWindow(channel: string, payload?: unknown): void;
   interruptBrain(): void;
   rebuildTrayMenu(): void;
@@ -1136,32 +1142,18 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     // Only route step navigation commands when an explicit GuidedCoach session is already active.
     const isLocked = deps.isScreenLocked?.() === true;
     const isHandsOff = deps.config.value.handsOff === true;
+    // Resolve dry-run / preview mode BEFORE any command dispatches or mutates state.
+    const isDryRun = deps.isDryRunMode?.() === true || deps.brain()?.isDryRunMode?.() === true;
+    const isAttached =
+      deps.isAttachedToDaemon?.() === true ||
+      (deps.brain() === null && typeof deps.onSpokenSend === "function");
     const pendingApproval =
       pendingPermissionIds.size > 0 || deps.hasPendingApproval?.() === true;
     const parsedFast = parseFastVoiceCommand(said);
-    const activeCoach = resolveGuidedCoach();
-    const coachActive = activeCoach?.getSession()?.active === true;
-    const commandHandlers: VoiceCommandHandlers = {
-      ...(activeCoach && coachActive
-        ? {
-            coachNext: () => activeCoach.nextStep(),
-            coachPrev: () => activeCoach.prevStep(),
-            coachRepeat: () => activeCoach.repeatStep(),
-            coachStop: () => activeCoach.stop(),
-          }
-        : {}),
-      // Route mute/unmute variants to `tryHandleFastVoiceCommand` so `muteState()` and
-      // instant earcons stay consistent; keep "stop listening" / "go to sleep" routed here.
-      ...(parsedFast?.kind === "mute" ? {} : { stopListening: () => setListening(false) }),
-      // Preserve lock-screen security: allow fail-closed "hands off", block "resume hands" while locked.
-      setHandsOff: (enabled) => {
-        if (isLocked && !enabled) return;
-        return deps.config.update({ handsOff: enabled });
-      },
-      ...deps.voiceCommandHandlers,
-    };
-    const cmdResult = await dispatchVoiceCommand(said, commandHandlers);
-    if (cmdResult.handled) {
+    const fastOwnership = parsedFast ? classifyVoiceCommandOwnership(parsedFast) : null;
+
+    // Fail-closed lock-screen gate BEFORE either local execution or forwarding to an attached daemon.
+    if (parsedFast && fastOwnership && isLocked && !fastOwnership.allowedWhenScreenLocked) {
       spatialCaptureGen += 1;
       pendingSpatialPromise = null;
       pendingSpatialContext = null;
@@ -1169,17 +1161,61 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       return;
     }
 
-    // Zero-LLM desktop fast voice command path (< 30 ms): handles safe deterministic local
-    // commands (mute/unmute, quiet/stop, quick status, timers, permitted app launches) without
-    // hitting the LLM while strictly preserving handsOff / screen-locked / approval invariants.
-    if (parsedFast) {
-      const blockedByLock =
-        isLocked &&
-        !(parsedFast.kind === "stop" || (parsedFast.kind === "mute" && parsedFast.muted));
+    // Unified Voice Command Contract across standalone & attached modes:
+    // When desktop is attached to a running daemon, daemon-owned service commands (timers, undo,
+    // task_status, app_launch — plus handsOff if no local unified bridge is wired) MUST NOT be
+    // consumed locally; route them cleanly through `onSpokenSend` to the service owning state.
+    const routeFastToAttachedDaemon =
+      parsedFast !== null &&
+      fastOwnership !== null &&
+      isAttached &&
+      fastOwnership.owner === "daemon_service" &&
+      (!fastOwnership.requiresDesktopLocalHook ||
+        (parsedFast.kind === "hands_off" && !deps.voiceCommandHandlers?.setHandsOff));
+
+    const activeCoach = resolveGuidedCoach();
+    const coachActive = activeCoach?.getSession()?.active === true;
+    const skipDispatchForFast =
+      routeFastToAttachedDaemon || (isDryRun && parsedFast !== null);
+    if (!skipDispatchForFast) {
+      const commandHandlers: VoiceCommandHandlers = {
+        ...(activeCoach && coachActive
+          ? {
+              coachNext: () => activeCoach.nextStep(),
+              coachPrev: () => activeCoach.prevStep(),
+              coachRepeat: () => activeCoach.repeatStep(),
+              coachStop: () => activeCoach.stop(),
+            }
+          : {}),
+        // Route mute/unmute variants to `tryHandleFastVoiceCommand` so `muteState()` and
+        // instant earcons stay consistent; keep "stop listening" / "go to sleep" routed here.
+        ...(parsedFast?.kind === "mute" ? {} : { stopListening: () => setListening(false) }),
+        // Preserve lock-screen security: allow fail-closed "hands off", block "resume hands" while locked.
+        setHandsOff: (enabled) => {
+          if (isLocked && !enabled) return;
+          return deps.config.update({ handsOff: enabled });
+        },
+        ...deps.voiceCommandHandlers,
+      };
+      const cmdResult = await dispatchVoiceCommand(said, commandHandlers, { dryRun: isDryRun });
+      if (cmdResult.handled) {
+        spatialCaptureGen += 1;
+        pendingSpatialPromise = null;
+        pendingSpatialContext = null;
+        sendVoice({ type: "heard", text: said, noReply: true });
+        return;
+      }
+    }
+
+    // Zero-LLM desktop fast voice command path (< 30 ms): handles desktop-local hardware/UI commands
+    // (always) and daemon-owned commands (only in standalone mode; attached mode routes them to daemon),
+    // with preview / dry-run resolved BEFORE any mutation.
+    if (parsedFast && !routeFastToAttachedDaemon) {
       const blockedMutation =
-        (parsedFast.kind === "undo" && (isHandsOff || pendingApproval)) ||
-        (parsedFast.kind === "timer" && parsedFast.subcommand !== "status" && pendingApproval);
-      if (blockedByLock || blockedMutation) {
+        !isDryRun &&
+        ((parsedFast.kind === "undo" && (isHandsOff || pendingApproval)) ||
+          (parsedFast.kind === "timer" && parsedFast.subcommand !== "status" && pendingApproval));
+      if (blockedMutation) {
         spatialCaptureGen += 1;
         pendingSpatialPromise = null;
         pendingSpatialContext = null;
@@ -1205,6 +1241,15 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
 
       const fastResult = await tryHandleFastVoiceCommand(said, {
         source: "voice",
+        dryRun: isDryRun,
+        isScreenLocked: () => isLocked,
+        setHandsOff: (enabled) => {
+          if (isLocked && !enabled) return;
+          if (deps.voiceCommandHandlers?.setHandsOff) {
+            return deps.voiceCommandHandlers.setHandsOff(enabled);
+          }
+          return deps.config.update({ handsOff: enabled });
+        },
         timers,
         missionInbox,
         gameWatch,
@@ -1286,7 +1331,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
 
     // Check deictic intent BEFORE awaiting slow spatial capture (up to 800 ms) so normal
     // non-deictic voice turns never block on UIA / window-under-cursor probes.
-    const deictic = isDeicticUtterance(said);
+    // Never augment daemon-owned fast commands with multi-line pointer context or barge-in preambles.
+    const deictic = !routeFastToAttachedDaemon && isDeicticUtterance(said);
     let spatial: SpatialContext | null = null;
     if (deictic) {
       if (pendingSpatialPromise) {
@@ -1318,7 +1364,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     lastBargeInSnapshot = null;
 
     let promptText = said;
-    if (barge && now - barge.atMs <= BARGE_IN_FRESH_MS) {
+    if (!routeFastToAttachedDaemon && barge && now - barge.atMs <= BARGE_IN_FRESH_MS) {
       promptText = `[Interrupted mid-sentence at word ${barge.spokenWordOffset}; user heard: "${barge.heardText}"]\n${promptText}`;
     }
     // What the pointer was on goes with the words only when the words point at something
@@ -1345,6 +1391,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     const localBrain = deps.brain();
     const spokenOpts = {
       spoken: true as const,
+      ...(isDryRun ? { dryRun: true } : {}),
       ...(sttMs === undefined ? {} : { sttMs }),
       ...(toneRes && toneRes.tone !== "neutral" && toneRes.confidence > 0
         ? { vocalTone: toneRes.tone, vocalToneConfidence: toneRes.confidence }

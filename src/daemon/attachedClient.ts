@@ -45,6 +45,7 @@ export interface AttachedDaemonHealth {
 export interface AttachedPresenceSnapshot {
   activeJobs: number;
   handsOff: boolean;
+  dryRun?: boolean;
   doNotDisturb: boolean;
   watching: boolean;
   hearingPc: boolean;

@@ -1514,6 +1514,8 @@ const voice = createVoiceController({
   config,
   mainWindow: () => mainWindow,
   brain: () => daemon?.getBrain() ?? null,
+  isAttachedToDaemon: () => attachedClient !== null,
+  isDryRunMode: () => daemon?.getBrain()?.isDryRunMode() === true || attachedPresence?.dryRun === true,
   onSpokenSend: (text, opts) => {
     const remote = attachedClient;
     if (!remote) return;
@@ -1526,14 +1528,36 @@ const voice = createVoiceController({
       }
     }
     void remote
-      .sendChat({
-        text,
-        spoken: opts.spoken,
-        ...(opts.vocalTone ? { vocalTone: opts.vocalTone } : {}),
-        ...(opts.vocalToneConfidence !== undefined
-          ? { vocalToneConfidence: opts.vocalToneConfidence }
-          : {}),
-      })
+      .sendChat(
+        {
+          text,
+          spoken: opts.spoken,
+          ...(opts.dryRun ? { dryRun: true } : {}),
+          ...(opts.vocalTone ? { vocalTone: opts.vocalTone } : {}),
+          ...(opts.vocalToneConfidence !== undefined
+            ? { vocalToneConfidence: opts.vocalToneConfidence }
+            : {}),
+        },
+        (ev) => {
+          if (ev.event === "voice.audio" && ev.params && typeof ev.params === "object") {
+            const p = ev.params as { pcm16le?: unknown; sampleRate?: unknown };
+            if (typeof p.pcm16le === "string" && typeof p.sampleRate === "number") {
+              const buf = Buffer.from(p.pcm16le, "base64");
+              const samples = new Float32Array(Math.floor(buf.byteLength / 2));
+              for (let i = 0; i < samples.length; i += 1) {
+                samples[i] = buf.readInt16LE(i * 2) / 32768;
+              }
+              voice.sendVoice({
+                type: "audio",
+                samples,
+                sampleRate: p.sampleRate,
+                cues: [],
+                isFiller: true,
+              });
+            }
+          }
+        },
+      )
       .catch((error: unknown) => {
         console.warn("[attached-daemon] spoken chat.send failed:", error);
       });
