@@ -36,7 +36,222 @@ export type FastVoiceCommandKind =
   | "stop"
   | "undo"
   | "app_launch"
-  | "task_status";
+  | "task_status"
+  | "hands_off";
+
+/**
+ * Canonical ownership boundary between desktop-local hardware/UI controls and daemon-owned
+ * service state across BOTH standalone and attached desktop modes.
+ */
+export type VoiceCommandOwner = "desktop_local" | "daemon_service";
+
+export interface VoiceCommandOwnershipClassification {
+  owner: VoiceCommandOwner;
+  /** True when the command mutates service or host state (must preview with 0 side effects in dry-run). */
+  mutating: boolean;
+  /** True when desktop MUST run local kill-switches/audio/UI hooks even when attached to a daemon. */
+  requiresDesktopLocalHook: boolean;
+  /** True when safe to honor on a locked screen (fail-closed except mute-on, stop, handsOff-on). */
+  allowedWhenScreenLocked: boolean;
+  /** Canonical command identifier shared across desktop and daemon. */
+  canonicalCommand: string;
+}
+
+export type VoiceCommandClassifiableInput =
+  | ParsedFastVoiceCommand
+  | FastVoiceCommandKind
+  | "handsOff"
+  | "handsOff.on"
+  | "handsOff.off"
+  | "coach.start"
+  | "coach.nextStep"
+  | "coach.prevStep"
+  | "coach.repeatStep"
+  | "coach.stop"
+  | "coach.step"
+  | "voice.mute"
+  | "unmute"
+  | "ui.workbench"
+  | "ui.settings"
+  | "chat.forgetLast"
+  | "timer.set"
+  | "timer.cancel"
+  | "timer.list"
+  | "timer.status"
+  | (string & {});
+
+/**
+ * Single canonical voice command ownership classification shared across desktop (`voiceControl.ts`)
+ * and daemon (`voiceAudioHandlers.ts` / `runtime.ts`):
+ * - Desktop-local hardware/UI commands (`desktop_local`): local audio mute/unmute, stop speaking,
+ *   active local GuidedCoach step controls, desktop UI panels.
+ * - Daemon-owned service commands (`daemon_service`): timer set/cancel/list/status, undo,
+ *   task_status, handsOff, app_launch, chat.forgetLast, coach.start.
+ *   When desktop is attached to a running daemon, pure daemon-owned commands MUST route to the
+ *   daemon rather than being consumed locally.
+ */
+export function classifyVoiceCommandOwnership(
+  cmd: VoiceCommandClassifiableInput,
+): VoiceCommandOwnershipClassification {
+  if (typeof cmd === "object" && cmd !== null) {
+    switch (cmd.kind) {
+      case "mute":
+        return {
+          owner: "desktop_local",
+          mutating: true,
+          requiresDesktopLocalHook: true,
+          allowedWhenScreenLocked: cmd.muted === true,
+          canonicalCommand: cmd.muted ? "mute.on" : "mute.off",
+        };
+      case "stop":
+        return {
+          owner: "desktop_local",
+          mutating: true,
+          requiresDesktopLocalHook: true,
+          allowedWhenScreenLocked: true,
+          canonicalCommand: "stop",
+        };
+      case "timer":
+        return {
+          owner: "daemon_service",
+          mutating: cmd.subcommand !== "status",
+          requiresDesktopLocalHook: false,
+          allowedWhenScreenLocked: false,
+          canonicalCommand: `timer.${cmd.subcommand}`,
+        };
+      case "undo":
+        return {
+          owner: "daemon_service",
+          mutating: true,
+          requiresDesktopLocalHook: false,
+          allowedWhenScreenLocked: false,
+          canonicalCommand: "undo",
+        };
+      case "task_status":
+        return {
+          owner: "daemon_service",
+          mutating: false,
+          requiresDesktopLocalHook: false,
+          allowedWhenScreenLocked: false,
+          canonicalCommand: "task_status",
+        };
+      case "app_launch":
+        return {
+          owner: "daemon_service",
+          mutating: true,
+          requiresDesktopLocalHook: false,
+          allowedWhenScreenLocked: false,
+          canonicalCommand: "app_launch",
+        };
+      case "hands_off":
+        return {
+          owner: "daemon_service",
+          mutating: true,
+          requiresDesktopLocalHook: true,
+          allowedWhenScreenLocked: cmd.enabled === true,
+          canonicalCommand: cmd.enabled ? "handsOff.on" : "handsOff.off",
+        };
+    }
+  }
+
+  const key = String(cmd).trim();
+  const lower = key.toLowerCase();
+  if (lower === "mute" || lower === "mute.on" || lower === "voice.mute") {
+    return {
+      owner: "desktop_local",
+      mutating: true,
+      requiresDesktopLocalHook: true,
+      allowedWhenScreenLocked: true,
+      canonicalCommand: key || "mute",
+    };
+  }
+  if (lower === "unmute" || lower === "mute.off") {
+    return {
+      owner: "desktop_local",
+      mutating: true,
+      requiresDesktopLocalHook: true,
+      allowedWhenScreenLocked: false,
+      canonicalCommand: "mute.off",
+    };
+  }
+  if (lower === "stop") {
+    return {
+      owner: "desktop_local",
+      mutating: true,
+      requiresDesktopLocalHook: true,
+      allowedWhenScreenLocked: true,
+      canonicalCommand: "stop",
+    };
+  }
+  if (
+    lower === "coach.nextstep" ||
+    lower === "coach.prevstep" ||
+    lower === "coach.repeatstep" ||
+    lower === "coach.stop" ||
+    lower === "coach.step"
+  ) {
+    return {
+      owner: "desktop_local",
+      mutating: false,
+      requiresDesktopLocalHook: true,
+      allowedWhenScreenLocked: false,
+      canonicalCommand: key,
+    };
+  }
+  if (lower === "ui.workbench" || lower === "ui.settings") {
+    return {
+      owner: "desktop_local",
+      mutating: false,
+      requiresDesktopLocalHook: true,
+      allowedWhenScreenLocked: false,
+      canonicalCommand: key,
+    };
+  }
+  if (lower === "handsoff" || lower === "handsoff.on" || lower === "hands_off") {
+    return {
+      owner: "daemon_service",
+      mutating: true,
+      requiresDesktopLocalHook: true,
+      allowedWhenScreenLocked: true,
+      canonicalCommand: "handsOff.on",
+    };
+  }
+  if (lower === "handsoff.off") {
+    return {
+      owner: "daemon_service",
+      mutating: true,
+      requiresDesktopLocalHook: true,
+      allowedWhenScreenLocked: false,
+      canonicalCommand: "handsOff.off",
+    };
+  }
+  if (lower === "timer.status" || lower === "timer.list" || lower === "task_status") {
+    return {
+      owner: "daemon_service",
+      mutating: false,
+      requiresDesktopLocalHook: false,
+      allowedWhenScreenLocked: false,
+      canonicalCommand: key,
+    };
+  }
+  if (lower === "timer" || lower === "timer.set" || lower === "timer.cancel") {
+    return {
+      owner: "daemon_service",
+      mutating: true,
+      requiresDesktopLocalHook: false,
+      allowedWhenScreenLocked: false,
+      canonicalCommand: key,
+    };
+  }
+  // Fail-closed default: service-owned mutating command executed by the daemon that owns state.
+  return {
+    owner: "daemon_service",
+    mutating: true,
+    requiresDesktopLocalHook: false,
+    allowedWhenScreenLocked: false,
+    canonicalCommand: key || "unknown",
+  };
+}
 
 export type EarconKind =
   | "confirm"
@@ -93,7 +308,8 @@ export type ParsedFastVoiceCommand =
   | { kind: "stop" }
   | { kind: "undo" }
   | { kind: "app_launch"; query: string }
-  | { kind: "task_status"; variant: "where_were_we" | "status" };
+  | { kind: "task_status"; variant: "where_were_we" | "status" }
+  | { kind: "hands_off"; enabled: boolean };
 
 export interface FastVoiceCommandContext {
   /** High-resolution timestamp (ms, e.g. `performance.now()`) when end-of-sentence fired. */
@@ -112,6 +328,12 @@ export interface FastVoiceCommandContext {
   gameWatch?: Pick<GameWatch, "current"> | null;
   /** Alternative game state getter when GameWatch is not directly passed. */
   getGameState?: () => { active: boolean; name: string | null };
+  /** Preview / dry-run mode: resolved BEFORE any command mutates timers, handsOff, undo, or apps. */
+  dryRun?: boolean;
+  /** Optional screen-lock predicate preserving fail-closed lock-screen security invariants. */
+  isScreenLocked?: () => boolean;
+  /** Toggles hands-off mode on the owning service (and local kill-switches when present). */
+  setHandsOff?: (enabled: boolean) => Promise<unknown> | unknown;
   /** Toggles mic/voice/all mute state. */
   setMuted?: (muted: boolean, target: "mic" | "voice" | "all") => Promise<void> | void;
   /** Immediately interrupts any active TTS playback. */
@@ -146,6 +368,8 @@ export type FastVoiceCommandResult =
       earcon: EarconKind;
       audioFrame: FastVoiceAudioFrame;
       telemetry: FastVoiceLatencyTelemetry;
+      dryRun?: boolean;
+      handsOff?: boolean;
       timer?: ActiveVoiceTimer;
       cancelledTimers?: ActiveVoiceTimer[];
       activeTimers?: ActiveVoiceTimer[];
@@ -736,7 +960,15 @@ export function parseFastVoiceCommand(utterance: string): ParsedFastVoiceCommand
     }
   }
 
-  // 2. Mute / Unmute
+  // 2. Hands-Off kill-switch (unified across standalone desktop, attached daemon, and phone)
+  if (/^(?:please\s+)?(?:hands\s+off|enable\s+hands\s+off)$/i.test(text)) {
+    return { kind: "hands_off", enabled: true };
+  }
+  if (/^(?:please\s+)?(?:resume\s+hands|hands\s+on|disable\s+hands\s+off)$/i.test(text)) {
+    return { kind: "hands_off", enabled: false };
+  }
+
+  // 3. Mute / Unmute
   const unmuteMatch =
     /^(?:please\s+)?unmute(?:\s+(?:the\s+|my\s+)?(mic|microphone|astra|voice|audio|sound|all))?$/i.exec(
       text,
@@ -967,8 +1199,115 @@ export async function tryHandleFastVoiceCommand(
     return entry;
   };
 
+  const dryRun = ctx.dryRun === true;
+
+  // --- 0. HANDS-OFF ---
+  if (parsed.kind === "hands_off") {
+    const locked = ctx.isScreenLocked?.() === true;
+    if (locked && !parsed.enabled) {
+      const audioFrame = emitCue("stopped");
+      const executedAtMs = clock();
+      const reply = dryRun
+        ? "[Dry-run preview] Would refuse disabling hands-off mode while the screen is locked."
+        : "Cannot disable hands-off mode while the screen is locked.";
+      dispatchShortPhrase(reply, "stopped");
+      return {
+        matched: true,
+        ok: false,
+        commandKind: "hands_off",
+        reply,
+        earcon: "stopped",
+        audioFrame,
+        telemetry: buildTelemetry(executedAtMs),
+        ...(dryRun ? { dryRun: true } : {}),
+      };
+    }
+    if (dryRun) {
+      const audioFrame = emitCue("status");
+      const executedAtMs = clock();
+      const reply = parsed.enabled
+        ? "[Dry-run preview] Would enable hands-off mode."
+        : "[Dry-run preview] Would disable hands-off mode.";
+      dispatchShortPhrase(reply, "status");
+      return {
+        matched: true,
+        ok: true,
+        commandKind: "hands_off",
+        reply,
+        earcon: "status",
+        audioFrame,
+        telemetry: buildTelemetry(executedAtMs),
+        dryRun: true,
+        handsOff: parsed.enabled,
+      };
+    }
+    if (!ctx.setHandsOff) {
+      const audioFrame = emitCue("stopped");
+      const executedAtMs = clock();
+      const reply = "Hands-off control is not available right now.";
+      dispatchShortPhrase(reply, "stopped");
+      return {
+        matched: true,
+        ok: false,
+        commandKind: "hands_off",
+        reply,
+        earcon: "stopped",
+        audioFrame,
+        telemetry: buildTelemetry(executedAtMs),
+      };
+    }
+    const earconKind: EarconKind = parsed.enabled ? "stopped" : "confirm";
+    const audioFrame = emitCue(earconKind);
+    await ctx.setHandsOff(parsed.enabled);
+    const executedAtMs = clock();
+    const reply = parsed.enabled ? "Hands-off mode enabled." : "Hands-off mode disabled.";
+    dispatchShortPhrase(reply, earconKind);
+    return {
+      matched: true,
+      ok: true,
+      commandKind: "hands_off",
+      reply,
+      earcon: earconKind,
+      audioFrame,
+      telemetry: buildTelemetry(executedAtMs),
+      handsOff: parsed.enabled,
+    };
+  }
+
   // --- 1. TIMERS ---
   if (parsed.kind === "timer") {
+    if (dryRun) {
+      const audioFrame = emitCue("status");
+      const executedAtMs = clock();
+      let reply: string;
+      if (parsed.subcommand === "set") {
+        const namePart = parsed.label === "timer" ? "" : ` for ${parsed.label}`;
+        reply = `[Dry-run preview] Would set a timer for ${formatDurationWords(parsed.durationMs)}${namePart}.`;
+      } else if (parsed.subcommand === "cancel") {
+        reply = parsed.all
+          ? "[Dry-run preview] Would cancel all active timers."
+          : parsed.labelQuery
+            ? `[Dry-run preview] Would cancel the ${parsed.labelQuery} timer.`
+            : "[Dry-run preview] Would cancel the active timer.";
+      } else {
+        const summary = ctx.timers
+          ? ctx.timers.remainingSummary(parsed.labelQuery)
+          : "No timers are running.";
+        reply = `[Dry-run preview] Would check timer status (${summary})`;
+      }
+      dispatchShortPhrase(reply, "status");
+      return {
+        matched: true,
+        ok: true,
+        commandKind: "timer",
+        reply,
+        earcon: "status",
+        audioFrame,
+        telemetry: buildTelemetry(executedAtMs),
+        dryRun: true,
+      };
+    }
+
     const timers = ctx.timers;
     if (!timers) {
       const audioFrame = emitCue("stopped");
@@ -1057,16 +1396,33 @@ export async function tryHandleFastVoiceCommand(
 
   // --- 2. MUTE / UNMUTE ---
   if (parsed.kind === "mute") {
-    const earconKind: EarconKind = parsed.muted ? "muted" : "confirm";
-    const audioFrame = emitCue(earconKind);
-    await ctx.setMuted?.(parsed.muted, parsed.target);
-    const executedAtMs = clock();
     const label =
       parsed.target === "mic"
         ? "Microphone"
         : parsed.target === "voice"
           ? "Astra voice"
           : "Audio";
+    if (dryRun) {
+      const audioFrame = emitCue("status");
+      const executedAtMs = clock();
+      const reply = `[Dry-run preview] Would ${parsed.muted ? "mute" : "unmute"} ${label.toLowerCase()}.`;
+      dispatchShortPhrase(reply, "status");
+      return {
+        matched: true,
+        ok: true,
+        commandKind: "mute",
+        reply,
+        earcon: "status",
+        audioFrame,
+        telemetry: buildTelemetry(executedAtMs),
+        dryRun: true,
+        muted: { muted: parsed.muted, target: parsed.target },
+      };
+    }
+    const earconKind: EarconKind = parsed.muted ? "muted" : "confirm";
+    const audioFrame = emitCue(earconKind);
+    await ctx.setMuted?.(parsed.muted, parsed.target);
+    const executedAtMs = clock();
     const reply = `${label} ${parsed.muted ? "muted" : "unmuted"}.`;
     if (!parsed.muted || parsed.target === "mic") {
       dispatchShortPhrase(reply, earconKind);
@@ -1085,6 +1441,22 @@ export async function tryHandleFastVoiceCommand(
 
   // --- 3. STOP / CANCEL ---
   if (parsed.kind === "stop") {
+    if (dryRun) {
+      const audioFrame = emitCue("status");
+      const executedAtMs = clock();
+      const reply = "[Dry-run preview] Would stop speaking and halt the active task.";
+      dispatchShortPhrase(reply, "status");
+      return {
+        matched: true,
+        ok: true,
+        commandKind: "stop",
+        reply,
+        earcon: "status",
+        audioFrame,
+        telemetry: buildTelemetry(executedAtMs),
+        dryRun: true,
+      };
+    }
     // Interrupt active TTS playback and brain turn FIRST, then emit crisp stopped cue!
     ctx.stopSpeaking?.();
     ctx.interruptTurn?.();
@@ -1112,6 +1484,22 @@ export async function tryHandleFastVoiceCommand(
 
   // --- 4. UNDO ---
   if (parsed.kind === "undo") {
+    if (dryRun) {
+      const audioFrame = emitCue("status");
+      const executedAtMs = clock();
+      const reply = "[Dry-run preview] Would undo the last active Mission Inbox action.";
+      dispatchShortPhrase(reply, "status");
+      return {
+        matched: true,
+        ok: true,
+        commandKind: "undo",
+        reply,
+        earcon: "status",
+        audioFrame,
+        telemetry: buildTelemetry(executedAtMs),
+        dryRun: true,
+      };
+    }
     if (!ctx.missionInbox) {
       const audioFrame = emitCue("stopped");
       const executedAtMs = clock();
@@ -1161,15 +1549,19 @@ export async function tryHandleFastVoiceCommand(
         };
     const audioFrame = emitCue("status");
     const executedAtMs = clock();
-    dispatchShortPhrase(report.spokenSummary, "status");
+    const reply = dryRun
+      ? `[Dry-run preview] Would report task status (${report.spokenSummary})`
+      : report.spokenSummary;
+    dispatchShortPhrase(reply, "status");
     return {
       matched: true,
       ok: true,
       commandKind: "task_status",
-      reply: report.spokenSummary,
+      reply,
       earcon: "status",
       audioFrame,
       telemetry: buildTelemetry(executedAtMs),
+      ...(dryRun ? { dryRun: true } : {}),
       whereWereWe: report,
     };
   }
@@ -1180,6 +1572,23 @@ export async function tryHandleFastVoiceCommand(
   if (!app) {
     // Unknown app name: do not hijack general conversation or invent commands.
     return { matched: false };
+  }
+
+  if (dryRun) {
+    const audioFrame = emitCue("status");
+    const executedAtMs = clock();
+    const reply = `[Dry-run preview] Would open ${app.name}.`;
+    dispatchShortPhrase(reply, "status");
+    return {
+      matched: true,
+      ok: true,
+      commandKind: "app_launch",
+      reply,
+      earcon: "status",
+      audioFrame,
+      telemetry: buildTelemetry(executedAtMs),
+      dryRun: true,
+    };
   }
 
   const policy =

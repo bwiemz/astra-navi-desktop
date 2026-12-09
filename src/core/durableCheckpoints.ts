@@ -87,6 +87,9 @@ export interface VerifiedOutcome {
   jobId?: string;
   runId?: string;
   workflowId?: string;
+  workflowRevision?: string;
+  inputsHash?: string;
+  receiptBinding?: ReceiptBinding;
   stepIndex?: number;
   stepId?: string;
   idempotencyKey?: string;
@@ -107,10 +110,59 @@ export interface ExternalProbeSpec {
   params?: Record<string, unknown>;
 }
 
+export interface ReceiptBinding {
+  workflowRevision: string;
+  inputsHash: string;
+  stepId?: string;
+  idempotencyKey: string;
+}
+
+export type ReceiptValidationReason =
+  | "verified"
+  | "run-not-found"
+  | "step-not-found"
+  | "step-not-verified"
+  | "missing-receipt-binding"
+  | "workflow-revision-mismatch"
+  | "inputs-hash-mismatch";
+
+export interface VerifiedReceiptCheckOptions {
+  expectedRevision?: string;
+  expectedInputs?: unknown;
+  expectedInputsHash?: string;
+}
+
+export interface VerifiedReceiptResult {
+  verified: boolean;
+  reusable: boolean;
+  reason: ReceiptValidationReason;
+  receipt?: unknown;
+  output?: string;
+  receiptBinding?: ReceiptBinding;
+  step?: DurableWorkflowStepState;
+}
+
+/** Structural Multi-PC lease guard satisfied by `MissionExecutorLeaseManager` (zero import cycle). */
+export interface DurableLeaseExecutionGuard {
+  ensureLoaded(): Promise<void>;
+  assertCanExecuteAction(input: {
+    missionId: string;
+    stepId: string;
+    epoch?: number;
+    actionDigest: string;
+    requireActiveLease?: boolean;
+    nowMs?: number;
+    handsOff?: boolean;
+    vaultLocked?: boolean;
+  }): { allowed: true; epoch: number };
+}
+
 export interface ExternalProbeContext {
   entityType: "workflow_step" | "job";
   runId?: string;
   workflowId?: string;
+  workflowRevision?: string;
+  inputsHash?: string;
   stepIndex?: number;
   stepId?: string;
   jobId?: string;
@@ -174,6 +226,9 @@ export interface DurableWorkflowStepState {
   status: DurableStepStatus;
   attempt: number;
   idempotencyKey: string;
+  workflowRevision?: string;
+  inputsHash?: string;
+  receiptBinding?: ReceiptBinding;
   startedAt?: string;
   completedAt?: string;
   externalEffectKind?: string;
@@ -189,6 +244,8 @@ export interface DurableWorkflowStepState {
 export interface DurableWorkflowRunCheckpoint {
   runId: string;
   workflowId: string;
+  workflowRevision?: string;
+  inputsHash?: string;
   missionId?: string;
   taskId?: string;
   jobId?: string;
@@ -218,6 +275,9 @@ export interface MarkExternalInFlightInput {
   target?: string;
   probeSpec?: ExternalProbeSpec;
   stepId?: string;
+  workflowRevision?: string;
+  inputsHash?: string;
+  inputs?: unknown;
 }
 
 export interface MarkExternalVerifiedInput {
@@ -229,6 +289,16 @@ export interface MarkExternalVerifiedInput {
   output?: string;
   outsideText?: boolean;
   visualTaint?: VisualCaptureTarget | null;
+  workflowRevision?: string;
+  inputsHash?: string;
+  inputs?: unknown;
+  receiptBinding?: ReceiptBinding;
+}
+
+export interface ExpectedRunBindingSpec {
+  workflowRevision?: string;
+  inputs?: unknown;
+  inputsHash?: string;
 }
 
 export interface ReconcileAfterRestartOptions {
@@ -242,6 +312,18 @@ export interface ReconcileAfterRestartOptions {
   jobIds?: readonly string[];
   /** Whether to reload the latest durable snapshot from disk before reconciling (default: true). */
   reloadFromDisk?: boolean;
+  /** Optional expected workflow revision (single value or per-runId map) to validate persisted receipts against. */
+  expectedRevision?: string | Readonly<Record<string, string>>;
+  /** Optional expected workflow inputs (canonicalized via `computeCanonicalInputsHash`) to validate persisted receipts against. */
+  expectedInputs?: unknown;
+  /** Optional precomputed expected inputs SHA-256 hash (single value or per-runId map). */
+  expectedInputsHash?: string | Readonly<Record<string, string>>;
+  /** Optional per-runId expected `(workflowRevision, inputs/inputsHash)` bindings. */
+  expectedRunBindings?: Readonly<Record<string, ExpectedRunBindingSpec>>;
+  /** Optional Multi-PC lease guard enforced before scheduling recovery replays. */
+  leaseGuard?: DurableLeaseExecutionGuard | null;
+  /** Require an active local lease before scheduling recovery replay. */
+  requireActiveLease?: boolean;
 }
 
 export interface ReconciledItem {
@@ -256,7 +338,9 @@ export interface ReconciledItem {
     | "resumed_from_checkpoint"
     | "recovered_already_applied"
     | "scheduled_safe_retry"
-    | "escalated_waiting_approval";
+    | "escalated_waiting_approval"
+    | "invalidated_stale_receipt"
+    | "blocked_by_lease";
   reason: string;
   receipt?: unknown;
   warning?: string;
@@ -297,6 +381,10 @@ export interface DurableExecutionStoreOptions {
   now?: () => Date;
   /** Custom external state probes registered at construction time. */
   probes?: Readonly<Record<string, ExternalStateProbe>>;
+  /** Optional Multi-PC Ed25519 lease guard enforced before scheduling recovery replays. */
+  leaseGuard?: DurableLeaseExecutionGuard | (() => DurableLeaseExecutionGuard | null) | null;
+  /** When true, recovery replays for mission-linked runs/jobs require an active local lease. */
+  multiPcRequireLease?: boolean | (() => boolean);
 }
 
 export interface CrashRecoveryDecision {
@@ -324,6 +412,39 @@ function isMissingError(error: unknown): boolean {
 
 function sha256Buffer(bytes: Buffer): string {
   return createHash("sha256").update(bytes).digest("hex");
+}
+
+function canonicalizeForInputsHash(value: unknown, depth = 0): unknown {
+  if (depth > 32) return "[max-depth]";
+  if (value === null || value === undefined) return null;
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "bigint") return value.toString();
+  if (typeof value === "boolean" || typeof value === "string") return value;
+  if (value instanceof Date) return value.toISOString();
+  if (Buffer.isBuffer(value)) return { __bufferBase64: value.toString("base64") };
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalizeForInputsHash(item, depth + 1));
+  }
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    const keys = Object.keys(value as Record<string, unknown>).sort();
+    for (const key of keys) {
+      const v = (value as Record<string, unknown>)[key];
+      if (v === undefined) continue;
+      out[key] = canonicalizeForInputsHash(v, depth + 1);
+    }
+    return out;
+  }
+  return String(value);
+}
+
+/**
+ * Computes a deterministic SHA-256 digest over recursively key-sorted JSON inputs so persisted
+ * recovery receipts can be strictly bound to exact workflow inputs.
+ */
+export function computeCanonicalInputsHash(inputs: unknown): string {
+  const canonical = JSON.stringify(canonicalizeForInputsHash(inputs));
+  return createHash("sha256").update(canonical, "utf8").digest("hex");
 }
 
 export function buildDeterministicIdempotencyKey(parts: readonly (string | number | undefined)[]): string {
@@ -855,6 +976,8 @@ const DURABLE_INTEGRITY_HASH_KEYS = new Set([
   "idempotencyKey",
   "receiptId",
   "outcomeId",
+  "inputsHash",
+  "workflowRevision",
 ]);
 
 const DURABLE_SECRET_KEY_RE =
@@ -1000,6 +1123,11 @@ export class DurableExecutionStore {
   private readonly sealedDoc: SealedDocument | null;
   private readonly now: () => Date;
   private readonly probes = new Map<string, ExternalStateProbe>();
+  private readonly leaseGuardOption?:
+    | DurableLeaseExecutionGuard
+    | (() => DurableLeaseExecutionGuard | null)
+    | null;
+  private readonly multiPcRequireLeaseOption?: boolean | (() => boolean);
   private snapshot: DurableExecutionSnapshot;
   private loaded = false;
   private saveChain: Promise<void> = Promise.resolve();
@@ -1007,6 +1135,8 @@ export class DurableExecutionStore {
   constructor(options: DurableExecutionStoreOptions = {}) {
     this.statePath = options.statePath;
     this.now = options.now ?? (() => new Date());
+    this.leaseGuardOption = options.leaseGuard;
+    this.multiPcRequireLeaseOption = options.multiPcRequireLease;
     this.snapshot = createEmptySnapshot(this.now().toISOString());
 
     if (options.encryptedStore) {
@@ -1306,9 +1436,28 @@ export class DurableExecutionStore {
     return Object.values(this.snapshot.runs).map((r) => structuredClone(r));
   }
 
+  private resolveLeaseGuard(
+    override?: DurableLeaseExecutionGuard | null,
+  ): DurableLeaseExecutionGuard | null {
+    if (override !== undefined) return override;
+    if (typeof this.leaseGuardOption === "function") return this.leaseGuardOption() ?? null;
+    return this.leaseGuardOption ?? null;
+  }
+
+  private resolveRequireActiveLease(override?: boolean): boolean {
+    if (override !== undefined) return override;
+    if (typeof this.multiPcRequireLeaseOption === "function") {
+      return this.multiPcRequireLeaseOption() === true;
+    }
+    return this.multiPcRequireLeaseOption === true;
+  }
+
   async initWorkflowRun(input: {
     runId: string;
     workflowId: string;
+    workflowRevision?: string;
+    inputsHash?: string;
+    inputs?: unknown;
     totalSteps: number;
     currentStepIndex?: number;
     outsideText?: boolean;
@@ -1319,10 +1468,19 @@ export class DurableExecutionStore {
   }): Promise<DurableWorkflowRunCheckpoint> {
     this.loaded = true;
     const nowIso = this.now().toISOString();
+    const resolvedInputsHash =
+      input.inputsHash ??
+      (input.inputs !== undefined ? computeCanonicalInputsHash(input.inputs) : undefined);
     const existing = this.snapshot.runs[input.runId];
     if (existing) {
       existing.totalSteps = input.totalSteps;
       existing.updatedAt = nowIso;
+      if (input.workflowRevision !== undefined && existing.workflowRevision === undefined) {
+        existing.workflowRevision = input.workflowRevision;
+      }
+      if (resolvedInputsHash !== undefined && existing.inputsHash === undefined) {
+        existing.inputsHash = resolvedInputsHash;
+      }
       if (input.missionId && !existing.missionId) existing.missionId = input.missionId;
       if (input.taskId && !existing.taskId) existing.taskId = input.taskId;
       if (input.jobId && !existing.jobId) existing.jobId = input.jobId;
@@ -1332,6 +1490,8 @@ export class DurableExecutionStore {
     const checkpoint: DurableWorkflowRunCheckpoint = {
       runId: input.runId,
       workflowId: input.workflowId,
+      ...(input.workflowRevision !== undefined ? { workflowRevision: input.workflowRevision } : {}),
+      ...(resolvedInputsHash !== undefined ? { inputsHash: resolvedInputsHash } : {}),
       ...(input.missionId ? { missionId: input.missionId } : {}),
       ...(input.taskId ? { taskId: input.taskId } : {}),
       ...(input.jobId ? { jobId: input.jobId } : {}),
@@ -1347,6 +1507,16 @@ export class DurableExecutionStore {
     this.snapshot.runs[input.runId] = checkpoint;
     await this.persist();
     return structuredClone(checkpoint);
+  }
+
+  /** Alias for `initWorkflowRun` that binds `(workflowRevision, inputsHash)` at run start. */
+  beginWorkflowRun(input: Parameters<DurableExecutionStore["initWorkflowRun"]>[0]): Promise<DurableWorkflowRunCheckpoint> {
+    return this.initWorkflowRun(input);
+  }
+
+  /** Alias for `initWorkflowRun` that records a durable workflow run checkpoint. */
+  recordWorkflowRun(input: Parameters<DurableExecutionStore["initWorkflowRun"]>[0]): Promise<DurableWorkflowRunCheckpoint> {
+    return this.initWorkflowRun(input);
   }
 
   async updateRunTaint(
@@ -1368,7 +1538,13 @@ export class DurableExecutionStore {
   async markStepRunning(
     runId: string,
     stepIndex: number,
-    spec: { idempotencyKey: string; stepId?: string },
+    spec: {
+      idempotencyKey: string;
+      stepId?: string;
+      workflowRevision?: string;
+      inputsHash?: string;
+      inputs?: unknown;
+    },
   ): Promise<DurableWorkflowStepState> {
     const run = this.snapshot.runs[runId];
     if (!run) {
@@ -1376,12 +1552,25 @@ export class DurableExecutionStore {
     }
     const nowIso = this.now().toISOString();
     const prev = run.stepStates[stepIndex];
+    const workflowRevision = spec.workflowRevision ?? run.workflowRevision;
+    const inputsHash =
+      spec.inputsHash ??
+      (spec.inputs !== undefined ? computeCanonicalInputsHash(spec.inputs) : undefined) ??
+      run.inputsHash;
+    if (workflowRevision !== undefined && run.workflowRevision === undefined) {
+      run.workflowRevision = workflowRevision;
+    }
+    if (inputsHash !== undefined && run.inputsHash === undefined) {
+      run.inputsHash = inputsHash;
+    }
     const next: DurableWorkflowStepState = {
       stepIndex,
       ...(spec.stepId ?? prev?.stepId ? { stepId: spec.stepId ?? prev?.stepId } : {}),
       status: "running",
       attempt: (prev?.attempt ?? 0) + 1,
       idempotencyKey: spec.idempotencyKey,
+      ...(workflowRevision !== undefined ? { workflowRevision } : {}),
+      ...(inputsHash !== undefined ? { inputsHash } : {}),
       startedAt: nowIso,
     };
     run.stepStates[stepIndex] = next;
@@ -1408,12 +1597,25 @@ export class DurableExecutionStore {
     }
     const nowIso = this.now().toISOString();
     const prev = run.stepStates[stepIndex];
+    const workflowRevision = spec.workflowRevision ?? run.workflowRevision;
+    const inputsHash =
+      spec.inputsHash ??
+      (spec.inputs !== undefined ? computeCanonicalInputsHash(spec.inputs) : undefined) ??
+      run.inputsHash;
+    if (workflowRevision !== undefined && run.workflowRevision === undefined) {
+      run.workflowRevision = workflowRevision;
+    }
+    if (inputsHash !== undefined && run.inputsHash === undefined) {
+      run.inputsHash = inputsHash;
+    }
     const next: DurableWorkflowStepState = {
       stepIndex,
       ...(spec.stepId ?? prev?.stepId ? { stepId: spec.stepId ?? prev?.stepId } : {}),
       status: "in_flight_external",
       attempt: (prev?.attempt ?? 0) + 1,
       idempotencyKey: spec.idempotencyKey,
+      ...(workflowRevision !== undefined ? { workflowRevision } : {}),
+      ...(inputsHash !== undefined ? { inputsHash } : {}),
       startedAt: nowIso,
       externalEffectKind: spec.effectKind,
       ...(spec.target !== undefined ? { externalEffectTarget: spec.target } : {}),
@@ -1450,6 +1652,33 @@ export class DurableExecutionStore {
     const effectKind =
       input.outcome?.externalEffectKind ?? prev?.externalEffectKind ?? "external_action";
     const effectTarget = input.outcome?.externalEffectTarget ?? prev?.externalEffectTarget;
+    const workflowRevision =
+      input.receiptBinding?.workflowRevision ??
+      input.workflowRevision ??
+      prev?.workflowRevision ??
+      run.workflowRevision;
+    const inputsHash =
+      input.receiptBinding?.inputsHash ??
+      input.inputsHash ??
+      (input.inputs !== undefined ? computeCanonicalInputsHash(input.inputs) : undefined) ??
+      prev?.inputsHash ??
+      run.inputsHash;
+    if (workflowRevision !== undefined && run.workflowRevision === undefined) {
+      run.workflowRevision = workflowRevision;
+    }
+    if (inputsHash !== undefined && run.inputsHash === undefined) {
+      run.inputsHash = inputsHash;
+    }
+    const receiptBinding: ReceiptBinding | undefined =
+      input.receiptBinding ??
+      (workflowRevision !== undefined && inputsHash !== undefined
+        ? {
+            workflowRevision,
+            inputsHash,
+            ...(prev?.stepId ? { stepId: prev.stepId } : {}),
+            idempotencyKey,
+          }
+        : undefined);
 
     const outcome: VerifiedOutcome = {
       outcomeId: input.outcome?.outcomeId ?? `out-${randomUUID().slice(0, 12)}`,
@@ -1463,6 +1692,9 @@ export class DurableExecutionStore {
       ...(run.jobId ? { jobId: run.jobId } : {}),
       runId: run.runId,
       workflowId: run.workflowId,
+      ...(workflowRevision !== undefined ? { workflowRevision } : {}),
+      ...(inputsHash !== undefined ? { inputsHash } : {}),
+      ...(receiptBinding ? { receiptBinding: structuredClone(receiptBinding) } : {}),
       stepIndex,
       ...(prev?.stepId ? { stepId: prev.stepId } : {}),
       idempotencyKey,
@@ -1480,6 +1712,9 @@ export class DurableExecutionStore {
       status: "verified_done",
       attempt: Math.max(1, prev?.attempt ?? 1),
       idempotencyKey,
+      ...(workflowRevision !== undefined ? { workflowRevision } : {}),
+      ...(inputsHash !== undefined ? { inputsHash } : {}),
+      ...(receiptBinding ? { receiptBinding: structuredClone(receiptBinding) } : {}),
       ...(prev?.startedAt ? { startedAt: prev.startedAt } : {}),
       completedAt: nowIso,
       externalEffectKind: effectKind,
@@ -1523,6 +1758,10 @@ export class DurableExecutionStore {
       };
       outsideText?: boolean;
       visualTaint?: VisualCaptureTarget | null;
+      workflowRevision?: string;
+      inputsHash?: string;
+      inputs?: unknown;
+      receiptBinding?: ReceiptBinding;
     } = {},
   ): Promise<DurableWorkflowStepState> {
     const run = this.snapshot.runs[runId];
@@ -1533,6 +1772,33 @@ export class DurableExecutionStore {
     const nowIso = this.now().toISOString();
     const idempotencyKey =
       prev?.idempotencyKey ?? buildDeterministicIdempotencyKey([runId, run.workflowId, stepIndex]);
+    const workflowRevision =
+      input.receiptBinding?.workflowRevision ??
+      input.workflowRevision ??
+      prev?.workflowRevision ??
+      run.workflowRevision;
+    const inputsHash =
+      input.receiptBinding?.inputsHash ??
+      input.inputsHash ??
+      (input.inputs !== undefined ? computeCanonicalInputsHash(input.inputs) : undefined) ??
+      prev?.inputsHash ??
+      run.inputsHash;
+    if (workflowRevision !== undefined && run.workflowRevision === undefined) {
+      run.workflowRevision = workflowRevision;
+    }
+    if (inputsHash !== undefined && run.inputsHash === undefined) {
+      run.inputsHash = inputsHash;
+    }
+    const receiptBinding: ReceiptBinding | undefined =
+      input.receiptBinding ??
+      (workflowRevision !== undefined && inputsHash !== undefined
+        ? {
+            workflowRevision,
+            inputsHash,
+            ...(prev?.stepId ? { stepId: prev.stepId } : {}),
+            idempotencyKey,
+          }
+        : undefined);
     const outcome: VerifiedOutcome = {
       outcomeId: input.outcome?.outcomeId ?? `out-${randomUUID().slice(0, 12)}`,
       kind: input.outcome?.kind ?? "workflow_step",
@@ -1545,6 +1811,9 @@ export class DurableExecutionStore {
       ...(run.jobId ? { jobId: run.jobId } : {}),
       runId: run.runId,
       workflowId: run.workflowId,
+      ...(workflowRevision !== undefined ? { workflowRevision } : {}),
+      ...(inputsHash !== undefined ? { inputsHash } : {}),
+      ...(receiptBinding ? { receiptBinding: structuredClone(receiptBinding) } : {}),
       stepIndex,
       ...(prev?.stepId ? { stepId: prev.stepId } : {}),
       idempotencyKey,
@@ -1559,6 +1828,9 @@ export class DurableExecutionStore {
       status: "verified_done",
       attempt: Math.max(1, prev?.attempt ?? 1),
       idempotencyKey,
+      ...(workflowRevision !== undefined ? { workflowRevision } : {}),
+      ...(inputsHash !== undefined ? { inputsHash } : {}),
+      ...(receiptBinding ? { receiptBinding: structuredClone(receiptBinding) } : {}),
       ...(prev?.startedAt ? { startedAt: prev.startedAt } : {}),
       completedAt: nowIso,
       ...(input.receipt !== undefined ? { receipt: structuredClone(input.receipt) } : {}),
@@ -1822,6 +2094,202 @@ export class DurableExecutionStore {
     }
   }
 
+  private findStepState(
+    run: DurableWorkflowRunCheckpoint,
+    stepIndexOrId: number | string,
+  ): DurableWorkflowStepState | undefined {
+    if (typeof stepIndexOrId === "number") {
+      return run.stepStates[stepIndexOrId];
+    }
+    for (const step of Object.values(run.stepStates)) {
+      if (step.stepId === stepIndexOrId) return step;
+    }
+    const numeric = Number(stepIndexOrId);
+    if (Number.isInteger(numeric) && numeric >= 0) {
+      return run.stepStates[numeric];
+    }
+    return undefined;
+  }
+
+  private resolveExpectedBindingForRun(
+    run: DurableWorkflowRunCheckpoint,
+    options: ReconcileAfterRestartOptions,
+  ): { expectedRevision?: string; expectedInputsHash?: string; constrained: boolean } {
+    const perRun = options.expectedRunBindings?.[run.runId];
+    const optRev =
+      perRun?.workflowRevision !== undefined
+        ? perRun.workflowRevision
+        : typeof options.expectedRevision === "string"
+          ? options.expectedRevision
+          : options.expectedRevision && Object.hasOwn(options.expectedRevision, run.runId)
+            ? options.expectedRevision[run.runId]
+            : undefined;
+    const optHash =
+      perRun?.inputsHash !== undefined
+        ? perRun.inputsHash
+        : perRun?.inputs !== undefined
+          ? computeCanonicalInputsHash(perRun.inputs)
+          : typeof options.expectedInputsHash === "string"
+            ? options.expectedInputsHash
+            : options.expectedInputsHash && Object.hasOwn(options.expectedInputsHash, run.runId)
+              ? options.expectedInputsHash[run.runId]
+              : options.expectedInputs !== undefined
+                ? computeCanonicalInputsHash(options.expectedInputs)
+                : undefined;
+    const constrained = optRev !== undefined || optHash !== undefined;
+    return {
+      expectedRevision: optRev ?? run.workflowRevision,
+      expectedInputsHash: optHash ?? run.inputsHash,
+      constrained,
+    };
+  }
+
+  private checkStepBindingMatch(
+    step: DurableWorkflowStepState,
+    expectedRevision: string | undefined,
+    expectedInputsHash: string | undefined,
+    requireBinding: boolean,
+  ): { ok: true; binding?: ReceiptBinding } | { ok: false; reason: ReceiptValidationReason } {
+    const binding = step.receiptBinding;
+    const storedRevision = binding?.workflowRevision ?? step.workflowRevision;
+    const storedInputsHash = binding?.inputsHash ?? step.inputsHash;
+    if (requireBinding) {
+      if (
+        !binding ||
+        !binding.workflowRevision ||
+        !binding.inputsHash ||
+        !binding.idempotencyKey
+      ) {
+        return { ok: false, reason: "missing-receipt-binding" };
+      }
+    }
+    if (expectedRevision !== undefined) {
+      if (!storedRevision) return { ok: false, reason: "missing-receipt-binding" };
+      if (storedRevision !== expectedRevision) {
+        return { ok: false, reason: "workflow-revision-mismatch" };
+      }
+    }
+    if (expectedInputsHash !== undefined) {
+      if (!storedInputsHash) return { ok: false, reason: "missing-receipt-binding" };
+      if (storedInputsHash !== expectedInputsHash) {
+        return { ok: false, reason: "inputs-hash-mismatch" };
+      }
+    }
+    return { ok: true, ...(binding ? { binding } : {}) };
+  }
+
+  /**
+   * Returns a verified step receipt ONLY when the persisted receipt carries a valid
+   * `ReceiptBinding` matching the exact expected `(workflowRevision, inputsHash)`.
+   * Never returns a receipt for a different workflow revision or different inputs.
+   */
+  getVerifiedReceipt(
+    runId: string,
+    stepIndexOrId: number | string,
+    options: VerifiedReceiptCheckOptions = {},
+  ): VerifiedReceiptResult {
+    const run = this.snapshot.runs[runId];
+    if (!run) {
+      return { verified: false, reusable: false, reason: "run-not-found" };
+    }
+    const step = this.findStepState(run, stepIndexOrId);
+    if (!step) {
+      return { verified: false, reusable: false, reason: "step-not-found" };
+    }
+    if (step.status !== "verified_done") {
+      return { verified: false, reusable: false, reason: "step-not-verified" };
+    }
+    const expectedRevision = options.expectedRevision ?? run.workflowRevision;
+    const expectedInputsHash =
+      options.expectedInputsHash ??
+      (options.expectedInputs !== undefined
+        ? computeCanonicalInputsHash(options.expectedInputs)
+        : run.inputsHash);
+
+    const check = this.checkStepBindingMatch(step, expectedRevision, expectedInputsHash, true);
+    if (!check.ok) {
+      return { verified: false, reusable: false, reason: check.reason };
+    }
+    return {
+      verified: true,
+      reusable: true,
+      reason: "verified",
+      ...(step.receipt !== undefined ? { receipt: structuredClone(step.receipt) } : {}),
+      ...(step.output !== undefined ? { output: step.output } : {}),
+      ...(check.binding ? { receiptBinding: structuredClone(check.binding) } : {}),
+      step: structuredClone(step),
+    };
+  }
+
+  /**
+   * Checks whether a persisted step's receipt can be safely reused during recovery without
+   * re-executing the step. Rejects missing bindings, revision mismatches, and input hash mismatches.
+   */
+  canReuseStepReceipt(
+    runId: string,
+    stepIndexOrId: number | string,
+    options: VerifiedReceiptCheckOptions = {},
+  ): VerifiedReceiptResult {
+    return this.getVerifiedReceipt(runId, stepIndexOrId, options);
+  }
+
+  /**
+   * Execution-time Multi-PC lease guard hook for callers (e.g. `WorkflowRunner`, recovery replay)
+   * sharing this `DurableExecutionStore`. Throws `MissionLeaseError` when blocked.
+   */
+  async assertExecutionAllowedByLease(input: {
+    missionId?: string;
+    stepId: string;
+    actionDigest: string;
+    epoch?: number;
+    requireActiveLease?: boolean;
+  }): Promise<void> {
+    if (!input.missionId) return;
+    const leaseGuard = this.resolveLeaseGuard();
+    if (!leaseGuard) return;
+    await leaseGuard.ensureLoaded();
+    leaseGuard.assertCanExecuteAction({
+      missionId: input.missionId,
+      stepId: input.stepId,
+      actionDigest: input.actionDigest,
+      ...(input.epoch !== undefined ? { epoch: input.epoch } : {}),
+      requireActiveLease: this.resolveRequireActiveLease(input.requireActiveLease),
+    });
+  }
+
+  private async checkLeaseForReplay(
+    leaseGuardOrResolver:
+      | DurableLeaseExecutionGuard
+      | null
+      | (() => DurableLeaseExecutionGuard | null),
+    requireActiveLease: boolean,
+    missionId: string | undefined,
+    stepId: string,
+    actionDigest: string,
+  ): Promise<{ allowed: true } | { allowed: false; reason: string }> {
+    if (!missionId) return { allowed: true };
+    const leaseGuard =
+      typeof leaseGuardOrResolver === "function" ? leaseGuardOrResolver() : leaseGuardOrResolver;
+    if (!leaseGuard) return { allowed: true };
+    try {
+      await leaseGuard.ensureLoaded();
+      leaseGuard.assertCanExecuteAction({
+        missionId,
+        stepId,
+        actionDigest,
+        requireActiveLease,
+      });
+      return { allowed: true };
+    } catch (error) {
+      const code =
+        typeof (error as { code?: unknown } | null)?.code === "string"
+          ? (error as { code: string }).code
+          : "lease-denied";
+      const message = error instanceof Error ? error.message : String(error);
+      return { allowed: false, reason: `${code}: ${message}` };
+    }
+  }
+
   /**
    * Reconciles durable workflow runs and queued jobs after a process restart or crash:
    * - `running` (pure/idempotent) -> resumes cleanly from last durable checkpoint.
@@ -1829,6 +2297,9 @@ export class DurableExecutionStore {
    *   to `unknown_after_crash`, executes matching `ExternalStateProbe`, and promotes
    *   `"already_applied"` to `verified_done`, `"not_applied"` to safe retry, or
    *   `"indeterminate"` (or missing probe) to `waiting_approval` with an explicit warning.
+   * - Persisted receipts whose `(workflowRevision, inputsHash)` do not match expected values are
+   *   invalidated and NEVER reused.
+   * - Optional Multi-PC `leaseGuard` blocks recovery replays when this node is not the active owner.
    */
   async reconcileAfterRestart(
     options: ReconcileAfterRestartOptions = {},
@@ -1839,6 +2310,14 @@ export class DurableExecutionStore {
     const nowIso = this.now().toISOString();
     const runFilter = options.runIds ? new Set(options.runIds) : null;
     const jobFilter = options.jobIds ? new Set(options.jobIds) : null;
+    let cachedLeaseGuard: DurableLeaseExecutionGuard | null | undefined;
+    const leaseGuard = (): DurableLeaseExecutionGuard | null => {
+      if (cachedLeaseGuard === undefined) {
+        cachedLeaseGuard = this.resolveLeaseGuard(options.leaseGuard);
+      }
+      return cachedLeaseGuard;
+    };
+    const requireActiveLease = this.resolveRequireActiveLease(options.requireActiveLease);
 
     const items: ReconciledItem[] = [];
     const resumableRunIds = new Set<string>();
@@ -1849,6 +2328,61 @@ export class DurableExecutionStore {
     // Phase 1: Reconcile workflow runs first so workflow-backed jobs can inherit their exact state.
     for (const run of Object.values(this.snapshot.runs)) {
       if (runFilter && !runFilter.has(run.runId)) continue;
+      const expectedBinding = this.resolveExpectedBindingForRun(run, options);
+
+      // Even if a run previously finished (`verified_done`), invalidate stale receipts whenever
+      // the caller supplies an expected `(workflowRevision, inputs/inputsHash)` that no longer matches!
+      if (TERMINAL_RUN_STATUSES.has(run.status) && !expectedBinding.constrained) continue;
+      if (run.status === "failed" || run.status === "cancelled") continue;
+
+      const stepIndices = Object.keys(run.stepStates)
+        .map((k) => Number(k))
+        .filter((n) => Number.isInteger(n) && n >= 0)
+        .sort((a, b) => a - b);
+
+      let invalidatedAnyStep = false;
+      for (const stepIndex of stepIndices) {
+        const step = run.stepStates[stepIndex];
+        if (!step || step.status !== "verified_done") continue;
+        const shouldCheckBinding =
+          expectedBinding.constrained ||
+          step.receiptBinding !== undefined ||
+          run.workflowRevision !== undefined ||
+          run.inputsHash !== undefined;
+        if (!shouldCheckBinding) continue;
+        const bindingCheck = this.checkStepBindingMatch(
+          step,
+          expectedBinding.expectedRevision,
+          expectedBinding.expectedInputsHash,
+          expectedBinding.constrained,
+        );
+        if (!bindingCheck.ok) {
+          invalidatedAnyStep = true;
+          step.status = "pending";
+          delete step.receipt;
+          delete step.receiptBinding;
+          delete step.verifiedOutcome;
+          delete step.output;
+          delete step.completedAt;
+          run.currentStepIndex = Math.min(run.currentStepIndex, stepIndex);
+          if (run.status === "verified_done") {
+            run.status = "queued";
+            delete run.completedAt;
+          }
+          run.updatedAt = this.now().toISOString();
+          await this.persist();
+          items.push({
+            entityType: "workflow_step",
+            id: run.runId,
+            stepIndex,
+            previousStatus: "verified_done",
+            finalStatus: "pending",
+            action: "invalidated_stale_receipt",
+            reason: bindingCheck.reason,
+          });
+        }
+      }
+
       if (TERMINAL_RUN_STATUSES.has(run.status)) continue;
 
       if (run.status === "waiting_approval") {
@@ -1856,13 +2390,39 @@ export class DurableExecutionStore {
         continue;
       }
 
-      const stepIndices = Object.keys(run.stepStates)
-        .map((k) => Number(k))
-        .filter((n) => Number.isInteger(n) && n >= 0)
-        .sort((a, b) => a - b);
-
-      let handledAnyStep = false;
+      let handledAnyStep = invalidatedAnyStep;
       let escalated = false;
+      let blockedByLease = false;
+
+      if (invalidatedAnyStep) {
+        const leaseVerdict = await this.checkLeaseForReplay(
+          leaseGuard,
+          requireActiveLease,
+          run.missionId,
+          `run:${run.runId}:step:${run.currentStepIndex}`,
+          buildDeterministicIdempotencyKey([
+            run.runId,
+            expectedBinding.expectedRevision ?? run.workflowRevision,
+            expectedBinding.expectedInputsHash ?? run.inputsHash,
+            run.currentStepIndex,
+          ]),
+        );
+        if (leaseVerdict.allowed) {
+          run.status = "queued";
+          resumableRunIds.add(run.runId);
+        } else {
+          blockedByLease = true;
+          items.push({
+            entityType: "workflow_step",
+            id: run.runId,
+            stepIndex: run.currentStepIndex,
+            previousStatus: run.status,
+            finalStatus: run.status,
+            action: "blocked_by_lease",
+            reason: leaseVerdict.reason,
+          });
+        }
+      }
 
       for (const stepIndex of stepIndices) {
         const step = run.stepStates[stepIndex];
@@ -1883,6 +2443,12 @@ export class DurableExecutionStore {
             entityType: "workflow_step",
             runId: run.runId,
             workflowId: run.workflowId,
+            ...(step.workflowRevision ?? run.workflowRevision
+              ? { workflowRevision: step.workflowRevision ?? run.workflowRevision }
+              : {}),
+            ...(step.inputsHash ?? run.inputsHash
+              ? { inputsHash: step.inputsHash ?? run.inputsHash }
+              : {}),
             stepIndex,
             ...(step.stepId ? { stepId: step.stepId } : {}),
             ...(run.jobId ? { jobId: run.jobId } : {}),
@@ -1902,7 +2468,77 @@ export class DurableExecutionStore {
           );
 
           if (probeRes.verdict === "already_applied") {
+            const bindingCheck = expectedBinding.constrained
+              ? this.checkStepBindingMatch(
+                  step,
+                  expectedBinding.expectedRevision,
+                  expectedBinding.expectedInputsHash,
+                  false,
+                )
+              : ({ ok: true } as const);
+
+            if (!bindingCheck.ok) {
+              // Never promote an already-applied external probe from a different revision/inputs!
+              const invalidatedAt = this.now().toISOString();
+              step.status = "pending";
+              delete step.receipt;
+              delete step.receiptBinding;
+              delete step.verifiedOutcome;
+              delete step.crashRecoveryWarning;
+              run.currentStepIndex = Math.min(run.currentStepIndex, stepIndex);
+              run.status = "queued";
+              run.updatedAt = invalidatedAt;
+              delete run.crashRecoveryWarning;
+              await this.persist();
+
+              const leaseVerdict = await this.checkLeaseForReplay(
+                leaseGuard,
+                requireActiveLease,
+                run.missionId,
+                step.stepId ?? `step-${stepIndex}`,
+                step.idempotencyKey,
+              );
+              if (leaseVerdict.allowed) {
+                resumableRunIds.add(run.runId);
+              } else {
+                blockedByLease = true;
+                items.push({
+                  entityType: "workflow_step",
+                  id: run.runId,
+                  stepIndex,
+                  previousStatus: prevStatus,
+                  finalStatus: "pending",
+                  action: "blocked_by_lease",
+                  reason: leaseVerdict.reason,
+                });
+              }
+
+              items.push({
+                entityType: "workflow_step",
+                id: run.runId,
+                stepIndex,
+                previousStatus: prevStatus,
+                intermediateStatus: "unknown_after_crash",
+                finalStatus: "pending",
+                probeVerdict: "already_applied",
+                action: "invalidated_stale_receipt",
+                reason: bindingCheck.reason,
+              });
+              continue;
+            }
+
             const recoveredAt = this.now().toISOString();
+            const boundRevision = step.workflowRevision ?? run.workflowRevision;
+            const boundInputsHash = step.inputsHash ?? run.inputsHash;
+            const recoveredBinding: ReceiptBinding | undefined =
+              boundRevision !== undefined && boundInputsHash !== undefined
+                ? {
+                    workflowRevision: boundRevision,
+                    inputsHash: boundInputsHash,
+                    ...(step.stepId ? { stepId: step.stepId } : {}),
+                    idempotencyKey: step.idempotencyKey,
+                  }
+                : undefined;
             const outcome: VerifiedOutcome = {
               outcomeId: `out-${randomUUID().slice(0, 12)}`,
               kind: effectKind,
@@ -1915,6 +2551,9 @@ export class DurableExecutionStore {
               ...(run.jobId ? { jobId: run.jobId } : {}),
               runId: run.runId,
               workflowId: run.workflowId,
+              ...(boundRevision !== undefined ? { workflowRevision: boundRevision } : {}),
+              ...(boundInputsHash !== undefined ? { inputsHash: boundInputsHash } : {}),
+              ...(recoveredBinding ? { receiptBinding: structuredClone(recoveredBinding) } : {}),
               stepIndex,
               ...(step.stepId ? { stepId: step.stepId } : {}),
               idempotencyKey: step.idempotencyKey,
@@ -1931,6 +2570,7 @@ export class DurableExecutionStore {
             };
             step.status = "verified_done";
             step.completedAt = recoveredAt;
+            if (recoveredBinding) step.receiptBinding = structuredClone(recoveredBinding);
             if (probeRes.receipt !== undefined) step.receipt = structuredClone(probeRes.receipt);
             if (probeRes.output !== undefined) step.output = probeRes.output;
             step.verifiedOutcome = outcome;
@@ -1943,7 +2583,7 @@ export class DurableExecutionStore {
               recoveredVerifiedIds.add(run.runId);
             } else {
               run.status = "queued";
-              resumableRunIds.add(run.runId);
+              if (!blockedByLease) resumableRunIds.add(run.runId);
             }
             run.updatedAt = recoveredAt;
             delete run.crashRecoveryWarning;
@@ -1968,6 +2608,13 @@ export class DurableExecutionStore {
               ...(probeRes.receipt !== undefined ? { receipt: structuredClone(probeRes.receipt) } : {}),
             });
           } else if (probeRes.verdict === "not_applied") {
+            const leaseVerdict = await this.checkLeaseForReplay(
+              leaseGuard,
+              requireActiveLease,
+              run.missionId,
+              step.stepId ?? `step-${stepIndex}`,
+              step.idempotencyKey,
+            );
             const checkedAt = this.now().toISOString();
             step.status = "pending";
             delete step.crashRecoveryWarning;
@@ -1975,20 +2622,36 @@ export class DurableExecutionStore {
             run.status = "queued";
             run.updatedAt = checkedAt;
             delete run.crashRecoveryWarning;
-            resumableRunIds.add(run.runId);
             await this.persist();
 
-            items.push({
-              entityType: "workflow_step",
-              id: run.runId,
-              stepIndex,
-              previousStatus: prevStatus,
-              intermediateStatus: "unknown_after_crash",
-              finalStatus: "pending",
-              probeVerdict: "not_applied",
-              action: "scheduled_safe_retry",
-              reason: probeRes.reason,
-            });
+            if (!leaseVerdict.allowed) {
+              blockedByLease = true;
+              resumableRunIds.delete(run.runId);
+              items.push({
+                entityType: "workflow_step",
+                id: run.runId,
+                stepIndex,
+                previousStatus: prevStatus,
+                intermediateStatus: "unknown_after_crash",
+                finalStatus: "pending",
+                probeVerdict: "not_applied",
+                action: "blocked_by_lease",
+                reason: leaseVerdict.reason,
+              });
+            } else {
+              resumableRunIds.add(run.runId);
+              items.push({
+                entityType: "workflow_step",
+                id: run.runId,
+                stepIndex,
+                previousStatus: prevStatus,
+                intermediateStatus: "unknown_after_crash",
+                finalStatus: "pending",
+                probeVerdict: "not_applied",
+                action: "scheduled_safe_retry",
+                reason: probeRes.reason,
+              });
+            }
           } else {
             const escalatedAt = this.now().toISOString();
             const warning = buildCrashWarning({
@@ -2026,12 +2689,24 @@ export class DurableExecutionStore {
 
         if (step.status === "running") {
           handledAnyStep = true;
+          const leaseVerdict = await this.checkLeaseForReplay(
+            leaseGuard,
+            requireActiveLease,
+            run.missionId,
+            step.stepId ?? `step-${stepIndex}`,
+            step.idempotencyKey,
+          );
           const resumedAt = this.now().toISOString();
           step.status = "pending";
           run.currentStepIndex = Math.min(run.currentStepIndex, stepIndex);
           if (!escalated) {
             run.status = "queued";
-            resumableRunIds.add(run.runId);
+            if (leaseVerdict.allowed && !blockedByLease) {
+              resumableRunIds.add(run.runId);
+            } else if (!leaseVerdict.allowed) {
+              blockedByLease = true;
+              resumableRunIds.delete(run.runId);
+            }
           }
           run.updatedAt = resumedAt;
           await this.persist();
@@ -2042,8 +2717,10 @@ export class DurableExecutionStore {
             stepIndex,
             previousStatus: "running",
             finalStatus: "pending",
-            action: "resumed_from_checkpoint",
-            reason: `Pure/idempotent step ${step.stepId ?? `#${stepIndex}`} reset to resume cleanly from durable checkpoint.`,
+            action: leaseVerdict.allowed ? "resumed_from_checkpoint" : "blocked_by_lease",
+            reason: leaseVerdict.allowed
+              ? `Pure/idempotent step ${step.stepId ?? `#${stepIndex}`} reset to resume cleanly from durable checkpoint.`
+              : leaseVerdict.reason,
           });
         }
       }
@@ -2058,11 +2735,30 @@ export class DurableExecutionStore {
           recoveredVerifiedIds.add(run.runId);
           await this.persist();
         } else {
+          const leaseVerdict = await this.checkLeaseForReplay(
+            leaseGuard,
+            requireActiveLease,
+            run.missionId,
+            `step-${run.currentStepIndex}`,
+            buildDeterministicIdempotencyKey([run.runId, run.workflowId, run.currentStepIndex]),
+          );
           run.status = "queued";
           run.updatedAt = this.now().toISOString();
-          resumableRunIds.add(run.runId);
+          if (leaseVerdict.allowed) {
+            resumableRunIds.add(run.runId);
+          }
           await this.persist();
-          if (prevRunStatus === "running") {
+          if (!leaseVerdict.allowed) {
+            items.push({
+              entityType: "workflow_step",
+              id: run.runId,
+              stepIndex: run.currentStepIndex,
+              previousStatus: prevRunStatus,
+              finalStatus: "queued",
+              action: "blocked_by_lease",
+              reason: leaseVerdict.reason,
+            });
+          } else if (prevRunStatus === "running") {
             items.push({
               entityType: "workflow_step",
               id: run.runId,
@@ -2209,11 +2905,20 @@ export class DurableExecutionStore {
             ...(probeRes.receipt !== undefined ? { receipt: structuredClone(probeRes.receipt) } : {}),
           });
         } else if (probeRes.verdict === "not_applied") {
+          const leaseVerdict = await this.checkLeaseForReplay(
+            leaseGuard,
+            requireActiveLease,
+            job.missionId,
+            `job:${job.jobId}`,
+            job.idempotencyKey,
+          );
           job.status = "queued";
           job.updatedAt = this.now().toISOString();
           delete job.crashRecoveryWarning;
           delete job.note;
-          resumableJobIds.add(job.jobId);
+          if (leaseVerdict.allowed) {
+            resumableJobIds.add(job.jobId);
+          }
           await this.persist();
 
           items.push({
@@ -2223,8 +2928,8 @@ export class DurableExecutionStore {
             intermediateStatus: "unknown_after_crash",
             finalStatus: "queued",
             probeVerdict: "not_applied",
-            action: "scheduled_safe_retry",
-            reason: probeRes.reason,
+            action: leaseVerdict.allowed ? "scheduled_safe_retry" : "blocked_by_lease",
+            reason: leaseVerdict.allowed ? probeRes.reason : leaseVerdict.reason,
           });
         } else {
           const warning = buildCrashWarning({
@@ -2285,9 +2990,18 @@ export class DurableExecutionStore {
           });
           continue;
         }
+        const leaseVerdict = await this.checkLeaseForReplay(
+          leaseGuard,
+          requireActiveLease,
+          job.missionId,
+          `job:${job.jobId}`,
+          job.idempotencyKey,
+        );
         job.status = "queued";
         job.updatedAt = this.now().toISOString();
-        resumableJobIds.add(job.jobId);
+        if (leaseVerdict.allowed) {
+          resumableJobIds.add(job.jobId);
+        }
         await this.persist();
 
         items.push({
@@ -2295,14 +3009,34 @@ export class DurableExecutionStore {
           id: job.jobId,
           previousStatus: "running",
           finalStatus: "queued",
-          action: "resumed_from_checkpoint",
-          reason: `Resumed idempotent job "${job.jobId}" cleanly from durable queue checkpoint.`,
+          action: leaseVerdict.allowed ? "resumed_from_checkpoint" : "blocked_by_lease",
+          reason: leaseVerdict.allowed
+            ? `Resumed idempotent job "${job.jobId}" cleanly from durable queue checkpoint.`
+            : leaseVerdict.reason,
         });
         continue;
       }
 
       if (job.status === "queued") {
-        resumableJobIds.add(job.jobId);
+        const leaseVerdict = await this.checkLeaseForReplay(
+          leaseGuard,
+          requireActiveLease,
+          job.missionId,
+          `job:${job.jobId}`,
+          job.idempotencyKey,
+        );
+        if (leaseVerdict.allowed) {
+          resumableJobIds.add(job.jobId);
+        } else {
+          items.push({
+            entityType: "job",
+            id: job.jobId,
+            previousStatus: "queued",
+            finalStatus: "queued",
+            action: "blocked_by_lease",
+            reason: leaseVerdict.reason,
+          });
+        }
       }
     }
 
@@ -2421,6 +3155,9 @@ export function getResumableCheckpoints(
   if (!active) return [];
   return active.getResumableCheckpoints();
 }
+
+/** Canonical alias for `DurableExecutionStore`. */
+export { DurableExecutionStore as DurableCheckpointStore };
 
 /**
  * Convenience top-level reconciler delegating to `store.reconcileAfterRestart(...)`.

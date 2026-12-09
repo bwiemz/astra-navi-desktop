@@ -1,12 +1,15 @@
 /**
- * Windows 11 Agent Workspace preview probe and cross-OS Windows Isolated Workspace drivers:
- * - `windows-agent-workspace`: probes Windows 11 Build 26220+ Experimental Agentic Features /
- *   Agent Workspace preview state and dispatches isolated workspace sessions when available &
- *   opted in (failing closed with honest preview guidance when unavailable).
+ * Windows 11 Agent Workspace detection-only preview probe and cross-OS Windows Isolated Workspace drivers:
+ * - `windows-agent-workspace`: strictly **detection-only** probe for Windows 11 Build 26220+
+ *   Experimental Agentic Features / Agent Workspace preview state. `WindowsAgentWorkspaceDriver.start()`
+ *   ALWAYS fails closed (refusing to launch ordinary `powershell.exe` + Win32 Job Object and never
+ *   claiming a restricted session or filesystem boundary) until a verified restricted Windows user
+ *   identity + filesystem scope is implemented and verified on Windows.
  * - `windows-constrained`: honest Windows fallback providing working-directory confinement,
- *   scrubbed environment, validated host mount checks, and Win32 Job Object process-tree
- *   termination (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) — explicitly documented as sharing the
- *   user's Windows logon session (NOT a separate Windows session or virtual display).
+ *   scrubbed environment, validated host mount checks, and Win32 Job Object process-group
+ *   lifecycle/resource cleanup (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) — explicitly documented as
+ *   process-management only in the user's Windows logon session (NOT a restricted Windows identity,
+ *   AppContainer, filesystem boundary, separate Windows session, or virtual display).
  *
  * Security invariants:
  * - PowerShell is ONLY started by full path via `windowsSystemProgram("powershell.exe", env)`
@@ -14,7 +17,6 @@
  * - ZERO dynamic string interpolation into PowerShell syntax: all dynamic paths, commands, and
  *   arguments are UTF-8 Base64-encoded inside the script, and the entire script is passed via
  *   UTF-16LE Base64 `-EncodedCommand` with BOM-free UTF-8 stdout (`astra-navi-invariants.md`).
- * - Durable metadata writes use `writeFileDurably` (`tests/plainSavesDurable.test.ts`).
  */
 
 import { execFile, spawn, type ChildProcess } from "node:child_process";
@@ -25,7 +27,6 @@ import {
   ODR_SETTINGS_URI,
   type AgentWorkspaceProbeStatus,
 } from "../../shared/windowsAgentPlatform.ts";
-import { writeFileDurably } from "../durableFile.ts";
 import type { WorkspaceDriver, WorkspaceDriverHandle } from "../isolatedWorkspace.ts";
 import { windowsSystemProgram } from "../windowsPrograms.ts";
 import {
@@ -114,7 +115,9 @@ export interface ProbeWindowsAgentWorkspaceOptions extends OdrDiscoveryOptions {
 }
 
 /**
- * Probes Windows 11 Agent Workspace preview readiness and Win32 Job-Object fallback capability.
+ * Probes Windows 11 Agent Workspace preview readiness strictly in **detection-only** mode
+ * (`executionSupported: false`, `previewMode: "detection-only"`) plus Win32 Job-Object fallback
+ * process-management capability.
  * On Linux and macOS, returns an honest non-Windows status immediately with zero subprocess calls.
  */
 export async function probeWindowsAgentWorkspace(
@@ -124,21 +127,29 @@ export async function probeWindowsAgentWorkspace(
   if (platform !== "win32") {
     return {
       platform,
+      detected: false,
       available: false,
       previewSupported: false,
+      executionSupported: false,
+      previewMode: "detection-only",
       experimentalAgenticEnabled: false,
       agentAccountDetected: false,
       policyBlocked: false,
       windowsBuild: null,
-      sessionIsolationLevel: platform === "linux" ? "linux-display-bwrap" : platform === "darwin" ? "macos-seatbelt-profile" : "unavailable",
+      sessionIsolationLevel:
+        platform === "linux"
+          ? "linux-display-bwrap"
+          : platform === "darwin"
+            ? "macos-seatbelt-profile"
+            : "unavailable",
       recommendedBackend: platform === "linux" ? "xvfb" : null,
       fallbackConstrainedAvailable: false,
       reason:
         platform === "linux"
-          ? "Windows 11 Agent Workspace is Windows-only; Linux uses native virtual display (Xvfb / KWin-Xwayland) + rootless bwrap isolation."
+          ? "Windows 11 Agent Workspace is Windows-only (detection-only preview); Linux uses native virtual display (Xvfb / KWin-Xwayland) + rootless bwrap isolation."
           : platform === "darwin"
-            ? "Windows 11 Agent Workspace is Windows-only; macOS supports only Seatbelt profile verification without a separate display."
-            : `Windows 11 Agent Workspace is Windows-only (current platform: ${platform}).`,
+            ? "Windows 11 Agent Workspace is Windows-only (detection-only preview); macOS supports only Seatbelt profile verification without a separate display."
+            : `Windows 11 Agent Workspace is Windows-only (detection-only preview; current platform: ${platform}).`,
     };
   }
 
@@ -152,8 +163,11 @@ export async function probeWindowsAgentWorkspace(
   } catch {
     return {
       platform,
+      detected: false,
       available: false,
       previewSupported: false,
+      executionSupported: false,
+      previewMode: "detection-only",
       experimentalAgenticEnabled: odr.featureEnabled,
       agentAccountDetected: false,
       policyBlocked: false,
@@ -162,7 +176,7 @@ export async function probeWindowsAgentWorkspace(
       recommendedBackend: null,
       fallbackConstrainedAvailable: false,
       reason:
-        "Windows PowerShell cannot be resolved from a trusted local SystemRoot; refusing to probe or start Windows Agent Workspace or Job-Object fallback.",
+        "Windows PowerShell cannot be resolved from a trusted local SystemRoot; refusing to probe Windows Agent Workspace (detection-only) or start Job-Object fallback.",
     };
   }
 
@@ -187,7 +201,7 @@ export async function probeWindowsAgentWorkspace(
     (windowsBuild !== null && windowsBuild >= ODR_MIN_WINDOWS_BUILD) ||
     (odr.available && odr.featureEnabled);
   const experimentalAgenticEnabled = odr.featureEnabled && !policyBlocked;
-  const available =
+  const previewDetected =
     !policyBlocked &&
     previewSupported &&
     experimentalAgenticEnabled &&
@@ -196,8 +210,11 @@ export async function probeWindowsAgentWorkspace(
   if (policyBlocked) {
     return {
       platform,
+      detected: false,
       available: false,
       previewSupported,
+      executionSupported: false,
+      previewMode: "detection-only",
       experimentalAgenticEnabled: false,
       agentAccountDetected,
       policyBlocked: true,
@@ -206,25 +223,28 @@ export async function probeWindowsAgentWorkspace(
       recommendedBackend: null,
       fallbackConstrainedAvailable: true,
       reason:
-        "Windows Agent Workspace is disabled by local WindowsAI policy (HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsAI). Opt-in constrained directory + Win32 Job Object fallback remains available (same user session, no separate desktop).",
+        "Windows Agent Workspace is disabled by local WindowsAI policy (HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsAI) and remains strictly detection-only. Opt-in constrained directory + Win32 Job Object fallback provides process-group lifecycle/resource management only (same user session; NOT a restricted Windows user identity, AppContainer, or filesystem boundary).",
     };
   }
 
-  if (available) {
+  if (previewDetected) {
     return {
       platform,
-      available: true,
+      detected: true,
+      available: false,
       previewSupported: true,
+      executionSupported: false,
+      previewMode: "detection-only",
       experimentalAgenticEnabled: true,
       agentAccountDetected,
       policyBlocked: false,
       windowsBuild,
-      sessionIsolationLevel: "windows-agent-workspace-session",
-      recommendedBackend: "windows-agent-workspace",
+      sessionIsolationLevel: "windows-agent-workspace-detection-only",
+      recommendedBackend: null,
       fallbackConstrainedAvailable: true,
       reason: agentAccountDetected
-        ? `Windows 11 Agent Workspace preview detected (Build ${windowsBuild ?? "preview"}, AgentAccount present, ODR active). Separate Windows agent session isolation is opt-in and still Microsoft private preview.`
-        : `Windows 11 Agentic Features & ODR active (Build ${windowsBuild ?? "preview"}). Agent Workspace preview backend can be selected explicitly; separate AgentAccount session provisioning remains Microsoft private preview.`,
+        ? `Windows 11 Agent Workspace preview detected (Build ${windowsBuild ?? "preview"}, AgentAccount present, ODR active) in detection-only mode (executionSupported: false). Astra refuses to launch ordinary powershell.exe + Win32 Job Object as an Agent Workspace session because Win32 Job Objects provide process-group lifecycle/resource management only and do not provide a restricted Windows user identity, AppContainer, or filesystem boundary. Use a verified isolation backend such as Windows Sandbox until verified restricted identity + filesystem scope ships on Windows.`
+        : `Windows 11 Agentic Features & ODR detected (Build ${windowsBuild ?? "preview"}) in detection-only mode (executionSupported: false). Astra refuses to launch ordinary powershell.exe + Win32 Job Object as an Agent Workspace session because Win32 Job Objects provide process-group lifecycle/resource management only and do not provide a restricted Windows user identity, AppContainer, or filesystem boundary. Use a verified isolation backend such as Windows Sandbox until verified restricted identity + filesystem scope ships on Windows.`,
     };
   }
 
@@ -232,8 +252,11 @@ export async function probeWindowsAgentWorkspace(
     windowsBuild !== null ? `Detected Windows build ${windowsBuild}` : "Windows build could not be confirmed";
   return {
     platform,
+    detected: false,
     available: false,
     previewSupported,
+    executionSupported: false,
+    previewMode: "detection-only",
     experimentalAgenticEnabled,
     agentAccountDetected,
     policyBlocked: false,
@@ -241,7 +264,7 @@ export async function probeWindowsAgentWorkspace(
     sessionIsolationLevel: "windows-job-object-directory",
     recommendedBackend: null,
     fallbackConstrainedAvailable: true,
-    reason: `${buildNote}: Windows 11 Agent Workspace preview is not enabled (requires Windows 11 Build ${ODR_MIN_WINDOWS_BUILD}+ with Experimental agentic features enabled in Settings -> System -> AI components / ${ODR_SETTINGS_URI}). Opt-in constrained directory + Win32 Job Object fallback is available (process-tree cleanup & scrubbed env only; shares your Windows session and has no separate display).`,
+    reason: `${buildNote}: Windows 11 Agent Workspace preview is not enabled (requires Windows 11 Build ${ODR_MIN_WINDOWS_BUILD}+ with Experimental agentic features enabled in Settings -> System -> AI components / ${ODR_SETTINGS_URI}) and remains strictly detection-only. Opt-in constrained directory + Win32 Job Object fallback is available for process-group lifecycle/resource management & scrubbed env only (shares your Windows session; does NOT provide a restricted Windows user identity, AppContainer, or filesystem boundary).`,
   };
 }
 
@@ -412,19 +435,15 @@ function buildScrubbedWindowsWorkspaceEnv(
 
 /**
  * Windows 11 Agent Workspace preview driver (`backend: "windows-agent-workspace"`).
- * Probes Windows 11 Agent Workspace availability first and fails closed if Experimental Agentic
- * Features / Agent Workspace preview is not enabled on the host.
+ *
+ * Strictly **detection-only** fail-closed driver: `start()` unconditionally refuses to launch
+ * ordinary `powershell.exe` + Win32 Job Object (which provides process-group lifecycle/resource
+ * management only — NOT a restricted Windows user identity, AppContainer, or filesystem boundary)
+ * and never writes a false session descriptor or restricted isolation claim.
  */
 export class WindowsAgentWorkspaceDriver implements WorkspaceDriver {
   readonly backend = "windows-agent-workspace" as const;
-  private readonly execRunner: (
-    program: string,
-    args: readonly string[],
-    options?: { env?: Record<string, string>; timeoutMs?: number },
-  ) => Promise<{ stdout: string; stderr: string }>;
-  private readonly hostEnv: NodeJS.ProcessEnv;
   private readonly platform: NodeJS.Platform;
-  private readonly probeFn?: () => Promise<AgentWorkspaceProbeStatus>;
 
   constructor(
     options: {
@@ -438,10 +457,7 @@ export class WindowsAgentWorkspaceDriver implements WorkspaceDriver {
       probeAgentWorkspace?: () => Promise<AgentWorkspaceProbeStatus>;
     } = {},
   ) {
-    this.execRunner = options.execRunner ?? defaultExecRunner;
-    this.hostEnv = options.env ?? process.env;
     this.platform = options.platform ?? process.platform;
-    this.probeFn = options.probeAgentWorkspace;
   }
 
   async start(config: {
@@ -454,110 +470,16 @@ export class WindowsAgentWorkspaceDriver implements WorkspaceDriver {
     appCommand?: string;
     appArgs?: readonly string[];
   }): Promise<WorkspaceDriverHandle> {
-    if (this.platform !== "win32" && this.execRunner === defaultExecRunner && !this.probeFn) {
-      throw new Error('Windows backend "windows-agent-workspace" requires Windows 11.');
-    }
-    const probe = this.probeFn
-      ? await this.probeFn()
-      : await probeWindowsAgentWorkspace({
-          platform: this.platform,
-          env: this.hostEnv,
-          exec: (program, args, opts) =>
-            this.execRunner(program, args, {
-              timeoutMs: opts?.timeoutMs,
-            }),
-        });
-
-    if (!probe.available) {
-      throw new Error(
-        `Windows 11 Agent Workspace preview is unavailable: ${probe.reason}`,
-      );
-    }
-
-    let powershell: string;
-    try {
-      powershell = windowsSystemProgram("powershell.exe", this.hostEnv);
-    } catch (error) {
-      throw new Error(
-        `The "windows-agent-workspace" backend is unavailable. ${error instanceof Error ? error.message : String(error)}`,
-        { cause: error },
-      );
-    }
-
-    const profileDir = join(config.runtimeDir, config.id);
-    const workDir = join(profileDir, "work");
-    await mkdir(workDir, { recursive: true, mode: 0o700 });
-
-    const sessionDescriptor = {
-      id: config.id,
-      name: config.name,
-      backend: "windows-agent-workspace",
-      isolationLevel: "windows-agent-workspace-session",
-      windowsBuild: probe.windowsBuild,
-      agentAccountDetected: probe.agentAccountDetected,
-      mounts: config.mounts,
-    };
-    await writeFileDurably(
-      join(profileDir, "agent-workspace-session.json"),
-      `${JSON.stringify(sessionDescriptor, null, 2)}\n`,
-      0o600,
+    void config;
+    const platformNote =
+      this.platform === "win32"
+        ? "Windows 11 Agent Workspace preview is currently strictly detection-only (executionSupported: false)."
+        : `Windows backend "windows-agent-workspace" requires Windows 11 and is currently strictly detection-only (executionSupported: false; host platform: ${this.platform}).`;
+    throw new Error(
+      `${platformNote} Refusing fail-closed to launch ordinary powershell.exe with a Win32 Job Object: ` +
+        "Win32 Job Objects only provide process-group lifecycle and resource management (not a restricted Windows user identity, AppContainer, or filesystem boundary). " +
+        'Use a verified isolation backend such as Windows Sandbox ("win-sandbox") until a verified restricted Windows identity and filesystem scope ships on Windows.',
     );
-
-    const jobScript = buildWin32JobObjectScript({
-      workDir,
-      jobName: `AstraAgentWs_${config.id}`,
-      ...(config.appCommand ? { appCommand: config.appCommand } : {}),
-      ...(config.appArgs ? { appArgs: config.appArgs } : {}),
-    });
-    const encoded = Buffer.from(jobScript, "utf16le").toString("base64");
-    const env = buildScrubbedWindowsWorkspaceEnv(this.hostEnv, workDir, {
-      AI_CHAN_WIN_BACKEND: "windows-agent-workspace",
-      AI_CHAN_WIN_ISOLATION_LEVEL: "windows-agent-workspace-session",
-      AI_CHAN_WIN_AGENT_ACCOUNT: probe.agentAccountDetected ? "1" : "0",
-    });
-
-    let child: ChildProcess | null = null;
-    if (config.appCommand && this.execRunner === defaultExecRunner) {
-      child = spawn(powershell, ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], {
-        env,
-        cwd: workDir,
-        stdio: "ignore",
-        windowsHide: true,
-      });
-      child.unref();
-    } else {
-      await this.execRunner(
-        powershell,
-        ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-        { env, timeoutMs: 10_000 },
-      );
-    }
-
-    return {
-      backend: "windows-agent-workspace",
-      profileDir,
-      env,
-      captureFrame: async () => {
-        throw new Error(
-          '"windows-agent-workspace" runs inside Microsoft\'s preview Windows Agent Workspace session without a direct X11 framebuffer capture API.',
-        );
-      },
-      sendInput: async () => {
-        throw new Error(
-          '"windows-agent-workspace" delegates desktop interaction to Microsoft\'s Agent Workspace session; direct XTEST input injection is not used.',
-        );
-      },
-      stop: async () => {
-        if (child && child.exitCode === null) {
-          try {
-            child.kill();
-          } catch {
-            // already exited
-          }
-        }
-        await rm(profileDir, { recursive: true, force: true }).catch(() => undefined);
-      },
-    };
   }
 }
 

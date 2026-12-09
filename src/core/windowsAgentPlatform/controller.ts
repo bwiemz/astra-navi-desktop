@@ -240,9 +240,9 @@ export class WindowsAgentPlatformController {
         cfg.useBuiltinConnectors
           ? `${connectedCount}/${approvedCount} approved connectors connected (${connectorItems.length} discovered)`
           : "built-in connectors off",
-        agentWorkspace.available
-          ? "Agent Workspace preview detected"
-          : "Agent Workspace preview unavailable (fallback opt-in only)",
+        agentWorkspace.detected
+          ? "Agent Workspace preview detected (detection-only; execution disabled)"
+          : "Agent Workspace preview unavailable (detection-only)",
       ];
       detail = `${parts.join(" · ")}.`;
     } else {

@@ -31,6 +31,7 @@ import {
 } from "./dataRoutingPolicy.ts";
 import {
   buildDeterministicIdempotencyKey,
+  computeCanonicalInputsHash,
   DurableExecutionStore,
   getResumableCheckpoints,
   listVerifiedOutcomes,
@@ -3312,6 +3313,12 @@ export class WorkflowRunner {
     );
 
     if (this.durableStore && durableRunId) {
+      const workflowRevision = `v${workflow.version}:${computeCanonicalInputsHash({
+        id: workflow.id,
+        version: workflow.version,
+        steps: workflow.steps,
+      }).slice(0, 16)}`;
+      const inputsHash = computeCanonicalInputsHash(params);
       const idempotencyKey =
         externalEffect?.idempotencyKey ??
         buildDeterministicIdempotencyKey([
@@ -3327,6 +3334,8 @@ export class WorkflowRunner {
         await this.durableStore.markExternalInFlight(durableRunId, stepIndex, {
           stepId: step.id,
           idempotencyKey,
+          workflowRevision,
+          inputsHash,
           effectKind: externalEffect.effectKind,
           ...(externalEffect.target !== undefined ? { target: externalEffect.target } : {}),
           ...(externalEffect.probeSpec ? { probeSpec: externalEffect.probeSpec } : {}),
@@ -3335,7 +3344,32 @@ export class WorkflowRunner {
         await this.durableStore.markStepRunning(durableRunId, stepIndex, {
           stepId: step.id,
           idempotencyKey,
+          workflowRevision,
+          inputsHash,
         });
+      }
+    }
+
+    if (this.durableStore && options.missionId) {
+      try {
+        await this.durableStore.assertExecutionAllowedByLease({
+          missionId: options.missionId,
+          stepId: step.id,
+          actionDigest: buildDeterministicIdempotencyKey([
+            durableRunId ?? workflow.id,
+            workflow.id,
+            stepIndex,
+            step.id,
+            invocation ? invocationFingerprint(invocation) : renderedCommand ?? renderedAction ?? "",
+          ]),
+        });
+      } catch (err) {
+        return {
+          ok: false,
+          externalEffect,
+          nonRepairable: true,
+          reason: `Multi-PC lease guard blocked step "${step.id}": ${err instanceof Error ? err.message : String(err)}`,
+        };
       }
     }
 
@@ -3537,6 +3571,14 @@ export class WorkflowRunner {
     validateWorkflowParams(loaded, params);
 
     let activeWorkflow = structuredClone(loaded);
+    const computeCurrentRevision = (): string =>
+      `v${activeWorkflow.version}:${computeCanonicalInputsHash({
+        id: activeWorkflow.id,
+        version: activeWorkflow.version,
+        steps: activeWorkflow.steps,
+      }).slice(0, 16)}`;
+    let workflowRevision = computeCurrentRevision();
+    const inputsHash = computeCanonicalInputsHash(params);
     let llmCalls = 0;
     let repairedAny = false;
     const runId = this.durableStore ? (options.runId ?? `wfrun-${randomUUID().slice(0, 12)}`) : options.runId;
@@ -3582,10 +3624,22 @@ export class WorkflowRunner {
           }
         }
 
+        const hasPersistedBinding =
+          durableRun.workflowRevision !== undefined ||
+          durableRun.inputsHash !== undefined ||
+          Object.values(durableRun.stepStates).some(
+            (s) =>
+              s.receiptBinding !== undefined ||
+              s.workflowRevision !== undefined ||
+              s.inputsHash !== undefined,
+          );
         const needsReconcile =
           durableRun.status === "running" ||
           durableRun.status === "in_flight_external" ||
           durableRun.status === "unknown_after_crash" ||
+          (hasPersistedBinding &&
+            (durableRun.workflowRevision !== workflowRevision ||
+              durableRun.inputsHash !== inputsHash)) ||
           Object.values(durableRun.stepStates).some(
             (s) =>
               s.status === "running" ||
@@ -3598,6 +3652,9 @@ export class WorkflowRunner {
             probes: options.externalProbes,
             fallbackProbe: options.fallbackExternalProbe,
             reloadFromDisk: false,
+            ...(hasPersistedBinding
+              ? { expectedRevision: workflowRevision, expectedInputsHash: inputsHash }
+              : {}),
           });
           durableRun = this.durableStore.getWorkflowRun(runId);
         }
@@ -3606,6 +3663,13 @@ export class WorkflowRunner {
           for (let idx = 0; idx < activeWorkflow.steps.length; idx += 1) {
             const st = durableRun.stepStates[idx];
             if (!st || st.status !== "verified_done") continue;
+            if (hasPersistedBinding) {
+              const reuse = this.durableStore.canReuseStepReceipt(runId, idx, {
+                expectedRevision: workflowRevision,
+                expectedInputsHash: inputsHash,
+              });
+              if (!reuse.reusable) continue;
+            }
             const wfStep = activeWorkflow.steps[idx];
             stepResults.push({
               stepId: st.stepId ?? wfStep?.id ?? `step-${idx + 1}`,
@@ -3675,6 +3739,8 @@ export class WorkflowRunner {
         await this.durableStore.initWorkflowRun({
           runId,
           workflowId: activeWorkflow.id,
+          workflowRevision,
+          inputsHash,
           totalSteps: activeWorkflow.steps.length,
           currentStepIndex: startAt,
           outsideText: turnOutsideText,
@@ -3779,12 +3845,27 @@ export class WorkflowRunner {
     for (let idx = startAt; idx < activeWorkflow.steps.length; idx += 1) {
       const step = activeWorkflow.steps[idx];
       if (!step) continue;
-      // Never re-execute a step already recorded as `verified_done` in durable state.
-      const existingStepState =
-        this.durableStore && runId
-          ? this.durableStore.getWorkflowRun(runId)?.stepStates[idx]
-          : undefined;
-      if (existingStepState?.status === "verified_done") {
+      // Never re-execute a step already recorded as `verified_done` with a valid receipt binding
+      // matching the exact current `(workflowRevision, inputsHash)`.
+      const currentDurableRun =
+        this.durableStore && runId ? this.durableStore.getWorkflowRun(runId) : undefined;
+      const existingStepState = currentDurableRun?.stepStates[idx];
+      const stepHasBinding =
+        currentDurableRun?.workflowRevision !== undefined ||
+        currentDurableRun?.inputsHash !== undefined ||
+        existingStepState?.receiptBinding !== undefined ||
+        existingStepState?.workflowRevision !== undefined ||
+        existingStepState?.inputsHash !== undefined;
+      const canReuseExisting =
+        existingStepState?.status === "verified_done" &&
+        this.durableStore &&
+        runId &&
+        (!stepHasBinding ||
+          this.durableStore.canReuseStepReceipt(runId, idx, {
+            expectedRevision: workflowRevision,
+            expectedInputsHash: inputsHash,
+          }).reusable);
+      if (canReuseExisting && existingStepState) {
         if (!stepResults.some((r) => r.index === idx)) {
           stepResults.push({
             stepId: step.id,
@@ -3828,6 +3909,8 @@ export class WorkflowRunner {
             await this.durableStore.markExternalVerified(runId, idx, {
               ...(safeOutput !== undefined ? { output: safeOutput } : {}),
               ...(safeReceipt !== undefined ? { receipt: safeReceipt } : {}),
+              workflowRevision,
+              inputsHash,
               outsideText: turnOutsideText,
               visualTaint: turnVisualTaint,
             });
@@ -3835,6 +3918,8 @@ export class WorkflowRunner {
             await this.durableStore.markStepVerified(runId, idx, {
               ...(safeOutput !== undefined ? { output: safeOutput } : {}),
               ...(safeReceipt !== undefined ? { receipt: safeReceipt } : {}),
+              workflowRevision,
+              inputsHash,
               outsideText: turnOutsideText,
               visualTaint: turnVisualTaint,
             });
@@ -3956,6 +4041,7 @@ export class WorkflowRunner {
             if (this.dataDir) {
               await this.recorder.save(activeWorkflow);
             }
+            workflowRevision = computeCurrentRevision();
             const safeRecheckOutput =
               recheck.output !== undefined ? scrubDurableText(recheck.output) : undefined;
             const safeRecheckReceipt =
@@ -3965,6 +4051,8 @@ export class WorkflowRunner {
                 await this.durableStore.markExternalVerified(runId, idx, {
                   ...(safeRecheckOutput !== undefined ? { output: safeRecheckOutput } : {}),
                   ...(safeRecheckReceipt !== undefined ? { receipt: safeRecheckReceipt } : {}),
+                  workflowRevision,
+                  inputsHash,
                   outsideText: turnOutsideText,
                   visualTaint: turnVisualTaint,
                 });
@@ -3972,6 +4060,8 @@ export class WorkflowRunner {
                 await this.durableStore.markStepVerified(runId, idx, {
                   ...(safeRecheckOutput !== undefined ? { output: safeRecheckOutput } : {}),
                   ...(safeRecheckReceipt !== undefined ? { receipt: safeRecheckReceipt } : {}),
+                  workflowRevision,
+                  inputsHash,
                   outsideText: turnOutsideText,
                   visualTaint: turnVisualTaint,
                 });
@@ -5052,6 +5142,8 @@ export function registerWorkspaceWorkflowSubsystem(
         statePath: join(dataDir, "durable-execution.json"),
         encryptedStore,
         sealedName: SEALED_DURABLE_EXECUTION_FILE,
+        leaseGuard: () => daemon.getActiveMissionLeaseManager(),
+        multiPcRequireLease: () => daemon.getConfigStore().value.wave2.lanPeers.length > 0,
       });
     }
     // Recorded workflows and the key their exports are signed with are sealed with the rest

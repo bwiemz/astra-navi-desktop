@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import type { Brain } from "../../core/brain.ts";
@@ -144,6 +145,10 @@ export interface SyncConnectorsHandlerDeps {
   getMissionLeaseManager?: () => MissionExecutorLeaseManager | null;
   /** Optional lazy getter for the opt-in RAM-only Universal Clipboard bridge (wired by integrator). */
   getUniversalClipboard?: () => UniversalClipboardBridge | null;
+  /** Optional live hands-off predicate wired into `MissionExecutorLeaseManager` execution guards. */
+  isHandsOff?: () => boolean;
+  /** Optional live vault-locked predicate wired into `MissionExecutorLeaseManager` execution guards. */
+  isVaultLocked?: () => boolean;
   dreamingProbe?: () => Promise<Partial<DreamingWindowState>>;
   onError?: (source: string, error: unknown) => void;
 }
@@ -152,6 +157,7 @@ export interface SyncConnectorsController {
   getSyncEngine(): PeerStateSyncEngine | null;
   getSyncBridge(): MemorySyncBridge | null;
   getMissionLeaseManager(): MissionExecutorLeaseManager | null;
+  getActiveMissionLeaseManager(): MissionExecutorLeaseManager | null;
   getUniversalClipboard(): UniversalClipboardBridge | null;
   ensureSyncSubsystem(): { engine: PeerStateSyncEngine; bridge: MemorySyncBridge };
   onSyncStateChange(listener: () => void): () => void;
@@ -361,6 +367,8 @@ export function createSyncConnectorsHandlers(
           privateKeyPem: syncIdentityKeys.ed25519PrivateKeyPem,
           publicKeyPem: syncIdentityKeys.ed25519PublicKeyPem,
           encryptedStore: enc,
+          isHandsOff: () => deps.isHandsOff?.() === true || deps.config.value.handsOff === true,
+          isVaultLocked: () => deps.isVaultLocked?.() === true,
           peerPublicKeys: (peerId) =>
             deps.config.value.wave2.lanPeers.find((p) => p.id === peerId)?.publicKeyPem ?? null,
         },
@@ -374,6 +382,19 @@ export function createSyncConnectorsHandlers(
 
   function resolveMissionLeaseManager(): MissionExecutorLeaseManager | null {
     return deps.getMissionLeaseManager?.() ?? ensureMultiPcMesh()?.missionLease ?? null;
+  }
+
+  function resolveActiveMissionLeaseManager(): MissionExecutorLeaseManager | null {
+    if (deps.getMissionLeaseManager) return deps.getMissionLeaseManager();
+    if (
+      multiPcMesh !== null ||
+      syncEngine !== null ||
+      existsSync(join(deps.dataPath, MISSION_LEASE_FILENAME)) ||
+      existsSync(join(deps.dataPath, "sync-identity.enc"))
+    ) {
+      return ensureMultiPcMesh()?.missionLease ?? null;
+    }
+    return null;
   }
 
   function resolveUniversalClipboard(): UniversalClipboardBridge | null {
@@ -1373,6 +1394,7 @@ export function createSyncConnectorsHandlers(
     getSyncEngine: () => syncEngine,
     getSyncBridge: () => syncBridge,
     getMissionLeaseManager: () => resolveMissionLeaseManager(),
+    getActiveMissionLeaseManager: () => resolveActiveMissionLeaseManager(),
     getUniversalClipboard: () => resolveUniversalClipboard(),
     ensureSyncSubsystem,
     onSyncStateChange,
