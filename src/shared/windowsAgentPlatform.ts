@@ -28,7 +28,7 @@ export type OdrConnectorKind =
 export type WorkspaceIsolationLevel =
   | "linux-display-bwrap"
   | "linux-bwrap-headless"
-  | "windows-agent-workspace-session"
+  | "windows-agent-workspace-detection-only"
   | "windows-job-object-directory"
   | "windows-secondary-desktop-probe"
   | "macos-seatbelt-profile"
@@ -55,7 +55,7 @@ export interface WindowsAgentPlatformConfig {
   approvedConnectorIds: string[];
   /** Prefer approved structured ODR MCP connectors over brittle GUI scraping in SemanticResolver. */
   preferStructuredRoute: boolean;
-  /** Explicit opt-in for Windows 11 Agent Workspace preview backend when detected on the host. */
+  /** Explicit opt-in for Windows 11 Agent Workspace detection-only preview probing on the host. */
   agentWorkspaceOptIn: boolean;
   /**
    * Explicit opt-in for Windows constrained-directory + Win32 Job Object fallback backend when
@@ -131,8 +131,15 @@ export interface WorkspaceBackendCapabilityView {
 
 export interface AgentWorkspaceProbeStatus {
   platform: NodeJS.Platform;
+  /** True when Windows 11 Build 26220+ Experimental Agentic Features preview is detected on the host (detection-only). */
+  detected: boolean;
+  /** Strictly false while Windows Agent Workspace remains detection-only (cannot launch isolated sessions). */
   available: boolean;
   previewSupported: boolean;
+  /** Explicitly false until verified restricted Windows identity + filesystem scope is implemented and verified on Windows. */
+  executionSupported: boolean;
+  /** Honest operating mode for Windows Agent Workspace preview (strictly detection-only). */
+  previewMode: "detection-only";
   experimentalAgenticEnabled: boolean;
   agentAccountDetected: boolean;
   policyBlocked: boolean;
@@ -295,8 +302,11 @@ export function createOffWindowsAgentPlatformStatus(
     },
     agentWorkspace: {
       platform,
+      detected: false,
       available: false,
       previewSupported: false,
+      executionSupported: false,
+      previewMode: "detection-only",
       experimentalAgenticEnabled: false,
       agentAccountDetected: false,
       policyBlocked: false,
@@ -305,7 +315,7 @@ export function createOffWindowsAgentPlatformStatus(
       recommendedBackend: null,
       fallbackConstrainedAvailable: false,
       reason: isWin
-        ? "Not probed yet (Windows Agent Platform is off)."
+        ? "Not probed yet (Windows Agent Platform is off; Windows Agent Workspace preview is strictly detection-only)."
         : nonWinReason,
     },
     isolatedWorkspace: {
@@ -314,7 +324,7 @@ export function createOffWindowsAgentPlatformStatus(
       available: false,
       isolationLevel: "unavailable",
       summary: isWin
-        ? "Not probed yet. Windows has no default virtual display backend; Agent Workspace preview and Job-Object constrained fallback are opt-in."
+        ? "Not probed yet. Windows has no default virtual display backend; Agent Workspace preview is strictly detection-only (execution disabled), and Job-Object constrained fallback is process-lifecycle only."
         : platform === "linux"
           ? "Linux supports real virtual displays (Xvfb / KWin-Xwayland) with rootless bubblewrap sandboxing."
           : nonWinReason,

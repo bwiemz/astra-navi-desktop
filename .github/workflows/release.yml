@@ -922,6 +922,19 @@ jobs:
         env:
           RELEASE_KEY_FILE: ${{ runner.temp }}/plugin-release-key.pem
         run: node scripts/sign-release.ts sign-checksums --key-file "${RELEASE_KEY_FILE}" --file upload/SHA256SUMS.txt
+      - name: Sign runtime-manifest.json with the release key
+        env:
+          RELEASE_KEY_FILE: ${{ runner.temp }}/plugin-release-key.pem
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          node scripts/sign-release.ts sign-runtime-manifest \
+            --key-file "${RELEASE_KEY_FILE}" \
+            --checksums upload/SHA256SUMS.txt \
+            --version "${VERSION}" \
+            --tag "${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --out upload/runtime-manifest.json
       - name: Delete the release key file
         if: always()
         env:
@@ -934,6 +947,10 @@ jobs:
         run: |
           test -s upload/SHA256SUMS.txt.sig
           node scripts/sign-release.ts verify-checksums --file upload/SHA256SUMS.txt
+      - name: Check the signed runtime manifest against the pinned public key
+        run: |
+          test -s upload/runtime-manifest.json
+          node scripts/sign-release.ts verify-runtime-manifest --file upload/runtime-manifest.json
       - name: Create Draft GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

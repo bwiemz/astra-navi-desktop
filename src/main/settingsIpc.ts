@@ -97,7 +97,12 @@ import {
 import { CUSTOM_BRAIN_IPC_CHANNELS, CUSTOM_BRAIN_RPC_METHODS, type CustomBrainDownloadProgressView, type CustomBrainRpcMap, type CustomBrainRpcMethod, type HardwareRecommendProfileResponse } from "../shared/customBrainIpc.ts";
 import { forShow, type ShownTrace, type TraceKeeper } from "../core/trace.ts";
 import { hardwareProfileFile } from "../core/transientDirs.ts";
-import { checkGithubReleaseUpdate, type UpdateCheckResult } from "../core/updateCheck.ts";
+import {
+  DEFAULT_SIGNED_MANIFEST_URL,
+  DEFAULT_TRUSTED_MANIFEST_PUBLIC_KEYS_PEM,
+  UpdateFloorStore,
+} from "../core/signedRuntimeManifest.ts";
+import { checkSignedRuntimeUpdate, type UpdateCheckResult } from "../core/updateCheck.ts";
 import { attachNavigationGuards, buildHardenedWebPreferences } from "./windowSecurity.ts";
 import { wakeAliasWarnings } from "../core/wakeName.ts";
 import { windowsSystemProgram } from "../core/windowsPrograms.ts";
@@ -199,6 +204,8 @@ export interface SettingsIpcDeps {
   recentErrors?(): readonly string[];
   safeModeStatus?(): { active: boolean; consecutiveCrashes: number; reason: string | null };
   clearSafeMode?(): Promise<void>;
+  /** Optional override for Settings "Check for Updates" (defaults to Ed25519 SignedRuntimeManifest verification). */
+  checkSignedUpdates?(): Promise<UpdateCheckResult>;
   applyHotkeys?(): { failed: string[] };
   applyStageOptions?(): void;
   beforeProfileRestore?(): Promise<void>;
@@ -2125,7 +2132,25 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     );
     ipcMain.handle("settings:check-updates", async (event): Promise<UpdateCheckResult> => {
       assertSettingsWindow(event);
-      return checkGithubReleaseUpdate({ currentVersion: app.getVersion() });
+      if (deps.checkSignedUpdates) {
+        return deps.checkSignedUpdates();
+      }
+      const enc = deps.encryptedStore?.() ?? null;
+      const floorStore = enc ? new UpdateFloorStore({ encryptedStore: enc }) : undefined;
+      const res = await checkSignedRuntimeUpdate({
+        currentVersion: app.getVersion(),
+        manifestUrl: DEFAULT_SIGNED_MANIFEST_URL,
+        trustedPublicKeysPem: DEFAULT_TRUSTED_MANIFEST_PUBLIC_KEYS_PEM,
+        ...(floorStore ? { floorStore } : {}),
+      });
+      return {
+        status: res.status,
+        channel: res.channel,
+        currentVersion: res.currentVersion,
+        ...(res.latestVersion !== undefined ? { latestVersion: res.latestVersion } : {}),
+        ...(res.releaseUrl !== undefined ? { releaseUrl: res.releaseUrl } : {}),
+        ...(res.reason !== undefined ? { reason: res.reason } : {}),
+      };
     });
     ipcMain.handle("settings:clear-safe-mode", async (event): Promise<SettingsView> => {
       assertSettingsWindow(event);

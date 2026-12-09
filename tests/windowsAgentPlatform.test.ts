@@ -683,11 +683,16 @@ describe("Windows 11 Agent Workspace preview, Win32 Job-Object fallback & PowerS
       exec: previewExec,
       skipMsixProbe: true,
     });
-    expect(preview.available).toBe(true);
+    expect(preview.detected).toBe(true);
+    expect(preview.available).toBe(false);
+    expect(preview.executionSupported).toBe(false);
+    expect(preview.previewMode).toBe("detection-only");
     expect(preview.previewSupported).toBe(true);
     expect(preview.agentAccountDetected).toBe(true);
-    expect(preview.sessionIsolationLevel).toBe("windows-agent-workspace-session");
-    expect(preview.recommendedBackend).toBe("windows-agent-workspace");
+    expect(preview.sessionIsolationLevel).toBe("windows-agent-workspace-detection-only");
+    expect(preview.recommendedBackend).toBeNull();
+    expect(preview.reason).toContain("detection-only");
+    expect(preview.reason).toContain("process-group lifecycle/resource management only");
 
     // Standard Windows 11 24H2 (26100) without preview -> honest fallback status
     const olderExec: OdrExecFn = async () => ({
@@ -707,7 +712,10 @@ describe("Windows 11 Agent Workspace preview, Win32 Job-Object fallback & PowerS
       exec: olderExec,
       skipMsixProbe: true,
     });
+    expect(older.detected).toBe(false);
     expect(older.available).toBe(false);
+    expect(older.executionSupported).toBe(false);
+    expect(older.previewMode).toBe("detection-only");
     expect(older.windowsBuild).toBe(26100);
     expect(older.fallbackConstrainedAvailable).toBe(true);
     expect(older.sessionIsolationLevel).toBe("windows-job-object-directory");
@@ -749,15 +757,19 @@ describe("Windows 11 Agent Workspace preview, Win32 Job-Object fallback & PowerS
       return { stdout: '{"ok":true,"jobObject":true,"launched":false}', stderr: "" };
     };
 
-    // WindowsAgentWorkspaceDriver fails closed when preview is unavailable
+    // WindowsAgentWorkspaceDriver ALWAYS fails closed in detection-only mode (even when preview is detected)
+    // and NEVER launches ordinary powershell.exe or writes agent-workspace-session.json
     const unavailableDriver = new WindowsAgentWorkspaceDriver({
       platform: "win32",
       env: WIN_ENV,
       execRunner: mockExec,
       probeAgentWorkspace: async () => ({
         platform: "win32",
+        detected: false,
         available: false,
         previewSupported: false,
+        executionSupported: false,
+        previewMode: "detection-only",
         experimentalAgenticEnabled: false,
         agentAccountDetected: false,
         policyBlocked: false,
@@ -777,43 +789,41 @@ describe("Windows 11 Agent Workspace preview, Win32 Job-Object fallback & PowerS
         runtimeDir: dir,
         mounts: [],
       }),
-    ).rejects.toThrow(/Windows 11 Agent Workspace preview is unavailable/i);
+    ).rejects.toThrow(/detection-only.*Windows Sandbox/i);
 
-    // WindowsAgentWorkspaceDriver succeeds when preview is detected & uses full PowerShell path + EncodedCommand
-    const readyDriver = new WindowsAgentWorkspaceDriver({
+    const detectedDriver = new WindowsAgentWorkspaceDriver({
       platform: "win32",
       env: WIN_ENV,
       execRunner: mockExec,
       probeAgentWorkspace: async () => ({
         platform: "win32",
-        available: true,
+        detected: true,
+        available: false,
         previewSupported: true,
+        executionSupported: false,
+        previewMode: "detection-only",
         experimentalAgenticEnabled: true,
         agentAccountDetected: true,
         policyBlocked: false,
         windowsBuild: 26220,
-        sessionIsolationLevel: "windows-agent-workspace-session",
-        recommendedBackend: "windows-agent-workspace",
+        sessionIsolationLevel: "windows-agent-workspace-detection-only",
+        recommendedBackend: null,
         fallbackConstrainedAvailable: true,
-        reason: "Preview ready.",
+        reason: "Preview detected (detection-only).",
       }),
     });
-    const agentHandle = await readyDriver.start({
-      id: "ws-agent-1",
-      name: "Agent WS",
-      width: 1280,
-      height: 720,
-      runtimeDir: dir,
-      mounts: [],
-    });
-    expect(agentHandle.backend).toBe("windows-agent-workspace");
-    expect(agentHandle.env["AI_CHAN_WIN_ISOLATION_LEVEL"]).toBe("windows-agent-workspace-session");
-    expect(existsSync(join(agentHandle.profileDir, "agent-workspace-session.json"))).toBe(true);
-    await expect(agentHandle.captureFrame()).rejects.toThrow(/Agent Workspace session/i);
-    await expect(agentHandle.sendInput({ kind: "key", key: "a" })).rejects.toThrow(
-      /Agent Workspace session/i,
-    );
-    await agentHandle.stop();
+    await expect(
+      detectedDriver.start({
+        id: "ws-agent-1",
+        name: "Agent WS",
+        width: 1280,
+        height: 720,
+        runtimeDir: dir,
+        mounts: [],
+      }),
+    ).rejects.toThrow(/detection-only.*process-group lifecycle.*Windows Sandbox/i);
+    expect(startedCalls).toHaveLength(0);
+    expect(existsSync(join(dir, "ws-agent-1", "agent-workspace-session.json"))).toBe(false);
 
     // WindowsConstrainedWorkspaceDriver runs Win32 Job-Object script via full PowerShell path and states non-display honestly
     const constrainedMgr = new IsolatedWorkspaceManager({
@@ -861,8 +871,11 @@ describe("Windows 11 Agent Workspace preview, Win32 Job-Object fallback & PowerS
       },
       {
         platform: "win32",
+        detected: false,
         available: false,
         previewSupported: false,
+        executionSupported: false,
+        previewMode: "detection-only",
         experimentalAgenticEnabled: false,
         agentAccountDetected: false,
         policyBlocked: false,
@@ -977,7 +990,10 @@ describe("AstraDaemon & WindowsAgentPlatformController integration", () => {
       AstraDaemon["getWindowsAgentPlatformStatus"]
     >;
     expect(probed.odr.featureEnabled).toBe(true);
-    expect(probed.agentWorkspace.available).toBe(true);
+    expect(probed.agentWorkspace.detected).toBe(true);
+    expect(probed.agentWorkspace.available).toBe(false);
+    expect(probed.agentWorkspace.executionSupported).toBe(false);
+    expect(probed.agentWorkspace.previewMode).toBe("detection-only");
     expect(probed.connectors.discoveredCount).toBe(2);
     expect(probed.connectors.approvedCount).toBe(0);
 

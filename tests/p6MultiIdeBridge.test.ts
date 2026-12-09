@@ -31,6 +31,11 @@ import {
 
 const ROOT = resolve(import.meta.dirname, "..");
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const LUAJIT_BIN = "/usr/bin/luajit";
+const HAS_LUAJIT = existsSync(LUAJIT_BIN);
+const CI_ENV = (process.env["CI"] ?? "").trim().toLowerCase();
+const LUAJIT_REQUIRED =
+  process.platform === "linux" && CI_ENV !== "" && CI_ENV !== "0" && CI_ENV !== "false";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -165,7 +170,14 @@ async function connectTestWsClient(
 }
 
 describe("Phase 6 C-8: Multi-IDE Continuity (Neovim LuaJIT, JetBrains, Remote-SSH/WSL, Async Long-Build)", () => {
-  it("runs real /usr/bin/luajit Neovim plugin live against IdeBridgeServer (handshake, diagnostics, cursor, openLocation + symlink/traversal rejection)", async () => {
+  it.skipIf(!HAS_LUAJIT && !LUAJIT_REQUIRED)(
+    "runs real /usr/bin/luajit Neovim plugin live against IdeBridgeServer (handshake, diagnostics, cursor, openLocation + symlink/traversal rejection)",
+    async () => {
+      if (!HAS_LUAJIT) {
+        throw new Error(
+          `Expected ${LUAJIT_BIN} to be installed on Linux CI (install luajit in .github/workflows/ci.yml).`,
+        );
+      }
     const root = await makeTempDir("astra-p6-luajit-");
     const wsDir = join(root, "workspace");
     const outsideDir = join(root, "outside");

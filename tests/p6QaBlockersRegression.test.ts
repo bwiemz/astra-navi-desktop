@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -38,6 +39,11 @@ import { electronBus, resetElectronBus } from "./helpers/electronStandIn.ts";
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
+const LUAJIT_BIN = "/usr/bin/luajit";
+const HAS_LUAJIT = existsSync(LUAJIT_BIN);
+const CI_ENV = (process.env["CI"] ?? "").trim().toLowerCase();
+const LUAJIT_REQUIRED =
+  process.platform === "linux" && CI_ENV !== "" && CI_ENV !== "0" && CI_ENV !== "false";
 
 async function importRendererMod<T>(relPath: string): Promise<T> {
   const abs = resolve(REPO_ROOT, relPath);
@@ -781,7 +787,14 @@ describe("Phase 6 Unified QA Regression Suite (Blockers 1-5 & Minors 1-6)", () =
     expect(p6.ambient.isHandsOff).toBe(true);
   });
 
-  it("MINOR-5: Neovim protocol.candidate_state_paths returns strictly { override_path } when override is given (ignoring XDG & env vars)", () => {
+  it.skipIf(!HAS_LUAJIT && !LUAJIT_REQUIRED)(
+    "MINOR-5: Neovim protocol.candidate_state_paths returns strictly { override_path } when override is given (ignoring XDG & env vars)",
+    () => {
+      if (!HAS_LUAJIT) {
+        throw new Error(
+          `Expected ${LUAJIT_BIN} to be installed on Linux CI (install luajit in .github/workflows/ci.yml).`,
+        );
+      }
     const luaRoot = join(REPO_ROOT, "ide-bridge", "neovim", "lua");
     const overridePath = "/tmp/isolated-test-override/ide-bridge.json";
     const snippet = [
