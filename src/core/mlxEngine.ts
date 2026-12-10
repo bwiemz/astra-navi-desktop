@@ -2,11 +2,18 @@ import type { BrainModel } from "./models.ts";
 import { StreamingThinkStripper, stripThinkingBlocks } from "./openaiBackend.ts";
 import { sameOriginRedirectsOnly } from "./sameOriginFetch.ts";
 import {
+  CLOSING_WRAP_UP_PROMPT,
+  DEFAULT_MAX_TOOL_STEPS,
+  TOOL_STEP_LIMIT_REFUSAL,
+} from "./sharedToolLoop.ts";
+import {
   buildVisionMessages,
   sanitizeVisionOutput,
   type VisionDescribeOptions,
   type VisionDescriber,
 } from "./visionSidecar.ts";
+
+export { CLOSING_WRAP_UP_PROMPT, DEFAULT_MAX_TOOL_STEPS, TOOL_STEP_LIMIT_REFUSAL };
 
 /**
  * Modernized Apple Silicon MLX Inference Backend (`darwin` / `arm64`, `P5-1`).
@@ -319,7 +326,13 @@ export { stripThinkingBlocks as stripMlxThinkingBlocks };
 
 export interface MlxChatMessage {
   role: "system" | "user" | "assistant" | "tool";
-  content: string;
+  content: string | null;
+  reasoning_content?: string;
+  tool_calls?: {
+    id: string;
+    type: "function";
+    function: { name: string; arguments: string };
+  }[];
   tool_call_id?: string;
 }
 
@@ -340,6 +353,8 @@ export interface MlxToolCall {
 
 export interface MlxStreamResult {
   text: string;
+  reasoning?: string;
+  hadThinkBlocks?: boolean;
   toolCalls: MlxToolCall[];
   finishReason: string | null;
 }
@@ -517,12 +532,20 @@ export class MlxBackend {
             finish_reason?: string | null;
             message?: {
               content?: string | null;
+              reasoning_content?: string | null;
+              reasoning?: string | null;
               tool_calls?: { id?: string; function?: { name?: string; arguments?: string } }[];
             };
           }[];
         };
         const first = data.choices?.[0];
         const raw = typeof first?.message?.content === "string" ? first.message.content : "";
+        const reasoning =
+          typeof first?.message?.reasoning_content === "string"
+            ? first.message.reasoning_content
+            : typeof first?.message?.reasoning === "string"
+              ? first.message.reasoning
+              : "";
         const cleaned = stripThinkingBlocks(raw);
         if (cleaned) options.onDelta?.(cleaned);
         const toolCalls: MlxToolCall[] = Array.isArray(first?.message?.tool_calls)
@@ -536,6 +559,8 @@ export class MlxBackend {
           : [];
         return {
           text: cleaned,
+          reasoning,
+          hadThinkBlocks: reasoning.trim().length > 0 || raw.toLowerCase().includes("<think>"),
           toolCalls,
           finishReason: typeof first?.finish_reason === "string" ? first.finish_reason : null,
         };
@@ -549,6 +574,7 @@ export class MlxBackend {
     const thinkStripper = new StreamingThinkStripper();
     let buffer = "";
     let fullText = "";
+    let reasoningText = "";
     let finishReason: string | null = null;
     const toolAcc = new Map<number, { id: string; name: string; args: string }>();
 
@@ -571,6 +597,15 @@ export class MlxBackend {
       }
       const delta = first["delta"] as Record<string, unknown> | undefined;
       if (!delta) return;
+      const reasoningDelta =
+        typeof delta["reasoning_content"] === "string"
+          ? delta["reasoning_content"]
+          : typeof delta["reasoning"] === "string"
+            ? delta["reasoning"]
+            : "";
+      if (reasoningDelta.length > 0) {
+        reasoningText += reasoningDelta;
+      }
       if (typeof delta["content"] === "string" && delta["content"].length > 0) {
         const cleanDelta = thinkStripper.push(delta["content"]);
         if (cleanDelta.length > 0) {
@@ -622,9 +657,16 @@ export class MlxBackend {
 
     const toolCalls: MlxToolCall[] = [...toolAcc.entries()]
       .sort(([a], [b]) => a - b)
-      .map(([, v]) => ({ id: v.id, name: v.name, argumentsJson: v.args }));
+      .filter(([, v]) => v.name.length > 0)
+      .map(([, v]) => ({ id: v.id, name: v.name, argumentsJson: v.args || "{}" }));
 
-    return { text: fullText, toolCalls, finishReason };
+    return {
+      text: fullText,
+      reasoning: reasoningText,
+      hadThinkBlocks: reasoningText.trim().length > 0 || thinkStripper.hadThinkBlocks,
+      toolCalls,
+      finishReason,
+    };
   }
 
   rest(): void {

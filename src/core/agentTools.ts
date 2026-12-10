@@ -81,6 +81,7 @@ import {
   type SkillMdLoader,
 } from "./skillMdLoader.ts";
 import { clip, mayPrintOutsideText, runCommand } from "./shell.ts";
+import { DEFAULT_MAX_TOOL_STEPS, TOOL_STEP_LIMIT_REFUSAL } from "./sharedToolLoop.ts";
 import type { CommandSnapshotTargetPlan } from "./shellSnapshotTargets.ts";
 import type { CallGate, CallOutcome, TracedCall } from "./trace.ts";
 import { readWebPage, webSearch, type PageLink, type SearchResult } from "./web.ts";
@@ -107,7 +108,7 @@ const COMMAND_TIMEOUT_MS = 10 * 60 * 1000;
 const CONNECTOR_ITEM_SOURCE = "connector-item:";
 const MAX_FILE_CHARS = 20_000;
 /** A reply that needs more steps than this has lost its way; make it stop and report. */
-const MAX_STEPS_PER_REPLY = 14;
+const MAX_STEPS_PER_REPLY = DEFAULT_MAX_TOOL_STEPS;
 const HANDS_OFF =
   'Not done. Captain has switched on "Hands off the controls" in your tray menu, which stops you from changing anything on the PC. You can still look things up and answer questions. Tell Captain it was not done because that switch is on, and that they can switch it off there whenever they want you to act again.';
 const DECLINED =
@@ -638,7 +639,7 @@ function gate<Input>(
     let noteAnswer: (answer: string) => void = () => undefined;
     if (host.step() > MAX_STEPS_PER_REPLY) {
       audit("refused", "refused", "reply step limit reached");
-      return "Too many steps for one reply. Stop using tools now and tell the user what you found so far.";
+      return TOOL_STEP_LIMIT_REFUSAL;
     }
     // Withheld exactly as `<memories>` and her notes are: what these return is read only
     // by the local model.

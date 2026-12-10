@@ -8,12 +8,22 @@ import type { OmniAudioTransportEnvelope } from "./llamaServerBackend.ts";
 import type { AudioTaintContext } from "./omniAudioInput.ts";
 import { sameOriginRedirectsOnly } from "./sameOriginFetch.ts";
 import {
+  DEFAULT_MAX_TOOL_STEPS,
+  runSharedToolLoop,
+  type SharedModelStepResult,
+} from "./sharedToolLoop.ts";
+import {
   OPENAI_SERVER_PRESETS,
   type InferenceProvider,
   type OpenAiServerPreset,
 } from "../shared/openaiPresets.ts";
 
-export { OPENAI_SERVER_PRESETS, type InferenceProvider, type OpenAiServerPreset };
+export {
+  DEFAULT_MAX_TOOL_STEPS,
+  OPENAI_SERVER_PRESETS,
+  type InferenceProvider,
+  type OpenAiServerPreset,
+};
 
 /**
  * Generalized OpenAI-Compatible Inference Backend (Ollama, LM Studio, llama-server,
@@ -58,6 +68,7 @@ export interface OpenAiProbeResult {
 interface WireMessage {
   role: "system" | "user" | "assistant" | "tool";
   content: string | null;
+  reasoning_content?: string;
   tool_calls?: {
     id: string;
     type: "function";
@@ -74,8 +85,6 @@ interface OpenAiToolSpec {
     parameters: Record<string, unknown>;
   };
 }
-
-const MAX_TOOL_STEPS = 8;
 
 const THINK_REJECTION_RE =
   /chat_template_kwargs|enable_thinking|extra_body|unknown[\s_-]*field|unrecognized|additional[\s_-]*propert|extra_forbidden|unexpected[\s_-]*field/i;
@@ -929,6 +938,8 @@ export type BeforeModelStepHook = (
 export interface ChatSessionPromptOptions {
   functions?: ChatSessionModelFunctions;
   maxParallelFunctionCalls?: number;
+  /** Optional override for the shared tool-step ceiling (defaults to `DEFAULT_MAX_TOOL_STEPS = 14`). */
+  maxToolSteps?: number;
   signal?: AbortSignal;
   stopOnAbortSignal?: boolean;
   maxTokens?: number;
@@ -1268,145 +1279,104 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
     const wire = historyToWireMessages(this.systemPrompt, [...this.history, userItem], nameMap);
     const tools = convertFunctionsToOpenAiTools(options.functions, nameMap);
     const modelResponseParts: ChatModelResponse["response"] = [];
-    let finalAssistantText = "";
     let completedNormally = false;
 
     try {
-      for (let step = 0; step < MAX_TOOL_STEPS; step += 1) {
-        if (options.signal?.aborted) break;
-
-        if (options.beforeModelStep) {
-          const currentSystem = wire[0]?.role === "system" ? (wire[0].content ?? "") : this.systemPrompt;
-          const hookRes = await options.beforeModelStep({
-            step,
-            kind: "prompt",
-            provider: "openai",
-            locality: this.locality.scope,
-            host: this.locality.host,
-            systemPrompt: currentSystem,
-            messages: wire,
-          });
-          if (hookRes?.systemPrompt !== undefined) {
-            if (wire[0]?.role === "system") {
-              wire[0].content = hookRes.systemPrompt;
-            } else if (hookRes.systemPrompt.trim()) {
-              wire.unshift({ role: "system", content: hookRes.systemPrompt });
-            }
-          }
-          if (hookRes?.scrubText) {
-            for (const msg of wire) {
-              if (typeof msg.content === "string") {
-                msg.content = hookRes.scrubText(msg.content);
+      const loopResult = await runSharedToolLoop({
+        functions: options.functions,
+        maxToolSteps: options.maxToolSteps,
+        maxParallelFunctionCalls: options.maxParallelFunctionCalls,
+        maxTokens: options.maxTokens,
+        signal: options.signal,
+        onTextChunk: options.onTextChunk,
+        modelResponseParts,
+        resolveToolName: (wireName) => nameMap.wireToReal.get(wireName) ?? wireName,
+        executeStep: async (req) => {
+          const stepMessages = req.disableThinkingForRecovery
+            ? buildNoThinkRecoveryMessages(wire)
+            : wire;
+          if (options.beforeModelStep) {
+            const currentSystem =
+              stepMessages[0]?.role === "system"
+                ? (stepMessages[0].content ?? "")
+                : this.systemPrompt;
+            const hookRes = await options.beforeModelStep({
+              step: req.step,
+              kind: "prompt",
+              provider: "openai",
+              locality: this.locality.scope,
+              host: this.locality.host,
+              systemPrompt: currentSystem,
+              messages: stepMessages,
+            });
+            if (hookRes?.systemPrompt !== undefined) {
+              if (stepMessages[0]?.role === "system") {
+                stepMessages[0].content = hookRes.systemPrompt;
+              } else if (hookRes.systemPrompt.trim()) {
+                stepMessages.unshift({ role: "system", content: hookRes.systemPrompt });
               }
-              if (Array.isArray(msg.tool_calls)) {
-                for (const tc of msg.tool_calls) {
-                  if (typeof tc.function?.arguments === "string") {
-                    tc.function.arguments = scrubSerializedJsonArguments(
-                      tc.function.arguments,
-                      hookRes.scrubText,
-                    );
+            }
+            if (hookRes?.scrubText) {
+              for (const msg of stepMessages) {
+                if (typeof msg.content === "string") {
+                  msg.content = hookRes.scrubText(msg.content);
+                }
+                if (typeof msg.reasoning_content === "string") {
+                  msg.reasoning_content = hookRes.scrubText(msg.reasoning_content);
+                }
+                if (Array.isArray(msg.tool_calls)) {
+                  for (const tc of msg.tool_calls) {
+                    if (typeof tc.function?.arguments === "string") {
+                      tc.function.arguments = scrubSerializedJsonArguments(
+                        tc.function.arguments,
+                        hookRes.scrubText,
+                      );
+                    }
                   }
                 }
               }
             }
           }
-        }
-
-        const stepResult = await this.streamOneStep(wire, tools, options, nameMap);
-        if (stepResult.text) {
-          finalAssistantText += stepResult.text;
-          modelResponseParts.push(stepResult.text);
-        }
-
-        if (stepResult.toolCalls.length === 0 || !options.functions) {
-          break;
-        }
-
-        wire.push({
-          role: "assistant",
-          content: stepResult.text || null,
-          tool_calls: stepResult.toolCalls.map((call) => ({
-            id: call.id,
-            type: "function",
-            function: { name: call.name, arguments: call.argumentsJson },
-          })),
-        });
-
-        const limit = Math.max(
-          1,
-          options.maxParallelFunctionCalls ?? stepResult.toolCalls.length,
-        );
-
-        // Emit a matching `role: "tool"` reply for EVERY `tool_call_id` so strict OpenAI servers never HTTP 400.
-        for (let idx = 0; idx < stepResult.toolCalls.length; idx += 1) {
-          const call = stepResult.toolCalls[idx];
-          if (!call) continue;
-          const realName = nameMap.wireToReal.get(call.name) ?? call.name;
-
-          if (options.signal?.aborted) {
-            wire.push({
-              role: "tool",
-              tool_call_id: call.id,
-              content: "Cancelled before running.",
-            });
-            continue;
-          }
-
-          if (idx >= limit) {
-            wire.push({
-              role: "tool",
-              tool_call_id: call.id,
-              content: "Skipped: execute one tool call at a time and wait for its result before calling another.",
-            });
-            continue;
-          }
-
-          const fn = options.functions[realName];
-          let parsedParams: Record<string, unknown> = {};
-          try {
-            const parsed = JSON.parse(call.argumentsJson || "{}") as unknown;
-            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-              parsedParams = parsed as Record<string, unknown>;
-            }
-          } catch {
-            parsedParams = {};
-          }
-
-          let resultText: string;
-          if (!fn) {
-            resultText = `That failed: unknown tool "${realName}".`;
-          } else {
-            try {
-              const rawResult = await fn.handler(parsedParams as never);
-              resultText =
-                typeof rawResult === "string" ? rawResult : JSON.stringify(rawResult ?? "");
-            } catch (error) {
-              resultText = `That failed: ${error instanceof Error ? error.message : String(error)}`;
-            }
-          }
-
-          modelResponseParts.push({
-            type: "functionCall",
-            name: realName,
-            params: parsedParams,
-            result: resultText,
-          });
+          const stepOptions: ChatSessionPromptOptions =
+            req.maxTokens !== undefined ? { ...options, maxTokens: req.maxTokens } : options;
+          return this.streamOneStep(
+            stepMessages,
+            req.allowTools ? tools : [],
+            stepOptions,
+            nameMap,
+          );
+        },
+        appendToolTurn: (stepResult, executions) => {
           wire.push({
-            role: "tool",
-            tool_call_id: call.id,
-            content: resultText,
+            role: "assistant",
+            content: stepResult.text || null,
+            ...(stepResult.reasoning ? { reasoning_content: stepResult.reasoning } : {}),
+            tool_calls: stepResult.toolCalls.map((call) => ({
+              id: call.id,
+              type: "function",
+              function: { name: call.wireName, arguments: call.argumentsJson ?? "{}" },
+            })),
           });
-        }
-      }
+          for (const exec of executions) {
+            wire.push({
+              role: "tool",
+              tool_call_id: exec.call.id,
+              content: exec.resultText,
+            });
+          }
+        },
+        appendWrapUpPrompt: (wrapUpPrompt) => {
+          wire.push({ role: "user", content: wrapUpPrompt });
+        },
+      });
       completedNormally = true;
+      return loopResult.text;
     } finally {
       // Preserve executed tool calls (e.g. write_file) and streamed text even on abort or mid-turn error.
       if (completedNormally || modelResponseParts.length > 0) {
         this.history.push(userItem, { type: "model", response: modelResponseParts });
       }
     }
-
-    return finalAssistantText;
   }
 
   private async streamOneStep(
@@ -1414,11 +1384,7 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
     tools: readonly OpenAiToolSpec[],
     options: ChatSessionPromptOptions,
     nameMap: OpenAiToolNameMap,
-    allowEmptyContentRetry = true,
-  ): Promise<{
-    text: string;
-    toolCalls: { id: string; name: string; argumentsJson: string }[];
-  }> {
+  ): Promise<SharedModelStepResult> {
     const bodyPayload: Record<string, unknown> = {
       model: this.config.model.trim(),
       messages,
@@ -1504,28 +1470,22 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
             .filter((c) => typeof c.function?.name === "string" && c.function.name.length > 0)
             .map((c, idx) => ({
               id: c.id || `call_${idx}`,
-              name: c.function?.name ?? "",
+              wireName: c.function?.name ?? "",
               argumentsJson: c.function?.arguments ?? "{}",
             }))
         : [];
-      const spentInReasoning =
-        text.trim().length === 0 &&
-        calls.length === 0 &&
-        (reasoningContent.trim().length > 0 || rawContent.toLowerCase().includes("<think>"));
-      if (spentInReasoning && allowEmptyContentRetry && !options.signal?.aborted) {
-        return this.streamOneStep(
-          buildNoThinkRecoveryMessages(messages),
-          tools,
-          { ...options, maxTokens: Math.max(options.maxTokens ?? 1024, 1536) },
-          nameMap,
-          false,
-        );
-      }
       if (text) {
         this.outputTokens += approxTokens(text);
         options.onTextChunk?.(text);
       }
-      return { text, toolCalls: calls };
+      return {
+        text,
+        reasoning: reasoningContent,
+        hadThinking:
+          reasoningContent.trim().length > 0 || rawContent.toLowerCase().includes("<think>"),
+        toolCalls: calls,
+        textAlreadyStreamed: true,
+      };
     }
 
     const reader = res.body.getReader();
@@ -1533,7 +1493,8 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
     const thinkStripper = new StreamingThinkStripper();
     let buffer = "";
     let fullText = "";
-    let sawReasoningContent = false;
+    let reasoningText = "";
+    let inReasoningSegment = false;
     const toolAcc = new Map<number, { id: string; name: string; args: string }>();
 
     const handleLine = (line: string): void => {
@@ -1560,11 +1521,21 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
             ? delta["reasoning"]
             : "";
       if (reasoningDelta.length > 0) {
-        sawReasoningContent = true;
+        reasoningText += reasoningDelta;
+        inReasoningSegment = true;
         this.outputTokens += approxTokens(reasoningDelta);
+        options.onResponseChunk?.({ type: "segment", segmentType: "thought" });
       }
 
       if (typeof delta["content"] === "string" && delta["content"].length > 0) {
+        if (inReasoningSegment) {
+          inReasoningSegment = false;
+          options.onResponseChunk?.({
+            type: "segment",
+            segmentType: "thought",
+            segmentEndTime: Date.now(),
+          });
+        }
         const visible = thinkStripper.push(delta["content"]);
         if (visible.length > 0) {
           fullText += visible;
@@ -1614,6 +1585,14 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
         }
       }
       if (buffer.trim()) handleLine(buffer);
+      if (inReasoningSegment) {
+        inReasoningSegment = false;
+        options.onResponseChunk?.({
+          type: "segment",
+          segmentType: "thought",
+          segmentEndTime: Date.now(),
+        });
+      }
     } finally {
       reader.releaseLock();
     }
@@ -1630,29 +1609,17 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
       .filter(([, entry]) => entry.name.length > 0)
       .map(([, entry]) => ({
         id: entry.id,
-        name: entry.name,
+        wireName: entry.name,
         argumentsJson: entry.args || "{}",
       }));
 
-    // Safe 1-shot recovery when a thinking-mode server spends all tokens in `reasoning_content`
-    // or `<think>` blocks leaving `delta.content === ""` and no tool calls (never loops infinitely).
-    if (
-      allowEmptyContentRetry &&
-      !options.signal?.aborted &&
-      fullText.trim().length === 0 &&
-      toolCalls.length === 0 &&
-      (sawReasoningContent || thinkStripper.hadThinkBlocks)
-    ) {
-      return this.streamOneStep(
-        buildNoThinkRecoveryMessages(messages),
-        tools,
-        { ...options, maxTokens: Math.max(options.maxTokens ?? 1024, 1536) },
-        nameMap,
-        false,
-      );
-    }
-
-    return { text: fullText, toolCalls };
+    return {
+      text: fullText,
+      reasoning: reasoningText,
+      hadThinking: reasoningText.trim().length > 0 || thinkStripper.hadThinkBlocks,
+      toolCalls,
+      textAlreadyStreamed: true,
+    };
   }
 }
 

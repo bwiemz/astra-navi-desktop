@@ -1,4 +1,5 @@
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
+import { DEFAULT_MAX_TOOL_STEPS } from "./sharedToolLoop.ts";
 
 /**
  * Grammar-Constrained Tool Decoding & Deterministic Loop Guards.
@@ -491,7 +492,7 @@ export class ToolLoopGuard {
     this.maxExactRepeats = Math.max(2, options.maxExactRepeats ?? 3);
     this.maxConsecutiveFailures = Math.max(2, options.maxConsecutiveFailures ?? 3);
     this.maxSchemaFailures = Math.max(1, options.maxSchemaFailures ?? 2);
-    this.maxCallsPerTurn = Math.max(4, options.maxCallsPerTurn ?? 14);
+    this.maxCallsPerTurn = Math.max(4, options.maxCallsPerTurn ?? DEFAULT_MAX_TOOL_STEPS);
   }
 
   private trip(reason: string): LoopCheckDecision {
