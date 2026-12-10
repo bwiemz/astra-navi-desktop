@@ -7,6 +7,7 @@ import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { deflateRawSync, gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { buildEffectiveElectronBuilderConfig } from "../scripts/package-release.ts";
 import {
   DOCTOR_FORBIDDEN_FIX_TARGETS,
   runDoctor,
@@ -1234,6 +1235,97 @@ describe("P4-6b: Packaging, macOS Notarization, TCC Info.plist, Azure Artifact S
       expect(plan.outputs.some((o) => o.endsWith(`-${arch}.dmg`))).toBe(true);
       expect(plan.outputs.some((o) => o.endsWith(`-${arch}-mac.zip`))).toBe(true);
     }
+  });
+
+  it("sanitizes electron-builder.yml via buildEffectiveElectronBuilderConfig, supports --rpm in --dry-run, and configures release.yml Linux deps + NODE_OPTIONS", async () => {
+    const rawBuilder = await readFile(join(ROOT, "electron-builder.yml"), "utf8");
+
+    // (a) Stripping win.azureSignOptions removes the block cleanly while keeping win.target, win.icon, mac.extendInfo intact
+    const stripped = buildEffectiveElectronBuilderConfig(rawBuilder, {
+      stripAzureSignOptions: true,
+      disableMacNotarize: false,
+    });
+    expect(stripped).not.toContain("azureSignOptions");
+    expect(stripped).not.toContain("AZURE_CODE_SIGNING_ENDPOINT");
+    expect(stripped).toContain("icon: assets/icon.ico");
+    expect(stripped).toContain("verifyUpdateCodeSignature: true");
+    expect(stripped).toContain("notarize: true");
+    expect(stripped).toContain("NSAudioCaptureUsageDescription:");
+    expect(stripped).toContain("nsis:");
+
+    // (b) Disabling mac.notarize flips only mac.notarize to false
+    const unsignedMac = buildEffectiveElectronBuilderConfig(rawBuilder, {
+      stripAzureSignOptions: true,
+      disableMacNotarize: true,
+    });
+    expect(unsignedMac).not.toContain("azureSignOptions");
+    expect(unsignedMac).toContain("notarize: false");
+    expect(unsignedMac).not.toContain("notarize: true");
+    expect(unsignedMac).toContain("NSAudioCaptureUsageDescription:");
+
+    if (PY_YAML.run) {
+      PY_YAML.require();
+      const tmp = await makeTempDir("astra-eb-effective-");
+      const strippedFile = join(tmp, "stripped.yml");
+      const unsignedMacFile = join(tmp, "unsigned-mac.yml");
+      await writeFile(strippedFile, stripped, "utf8");
+      await writeFile(unsignedMacFile, unsignedMac, "utf8");
+      const pyRes = await execFileAsync("python3", [
+        "-c",
+        [
+          "import yaml, sys",
+          "s = yaml.safe_load(open(sys.argv[1]))",
+          "m = yaml.safe_load(open(sys.argv[2]))",
+          "assert 'azureSignOptions' not in s['win']",
+          "assert s['win']['target'] == ['nsis', 'portable']",
+          "assert s['win']['icon'] == 'assets/icon.ico'",
+          "assert s['mac']['notarize'] is True",
+          "assert 'NSAudioCaptureUsageDescription' in s['mac']['extendInfo']",
+          "assert 'azureSignOptions' not in m['win']",
+          "assert m['mac']['notarize'] is False",
+          "assert 'NSAudioCaptureUsageDescription' in m['mac']['extendInfo']",
+          "print('EFFECTIVE_YAML_OK')",
+        ].join("\n"),
+        strippedFile,
+        unsignedMacFile,
+      ]);
+      expect(pyRes.stdout.trim()).toBe("EFFECTIVE_YAML_OK");
+    }
+
+    // (c) --platform linux --arch arm64 --rpm --dry-run includes .rpm
+    const { stdout: rpmDryOut } = await execFileAsync(process.execPath, [
+      join(ROOT, "scripts", "package-release.ts"),
+      "--platform",
+      "linux",
+      "--arch",
+      "arm64",
+      "--rpm",
+      "--dry-run",
+    ]);
+    const rpmPlan = JSON.parse(rpmDryOut) as {
+      platform: string;
+      arch: string;
+      outputs: string[];
+    };
+    expect(rpmPlan.platform).toBe("linux");
+    expect(rpmPlan.arch).toBe("arm64");
+    expect(rpmPlan.outputs.some((o) => o.endsWith(".rpm"))).toBe(true);
+    expect(rpmPlan.outputs.some((o) => o.endsWith(".AppImage"))).toBe(true);
+    expect(rpmPlan.outputs.some((o) => o.endsWith(".deb"))).toBe(true);
+
+    // (d) .github/workflows/release.yml sets NODE_OPTIONS=4096, installs Linux test CLI tools, and uses --rpm
+    const releaseRaw = await readFile(join(ROOT, ".github", "workflows", "release.yml"), "utf8");
+    expect(releaseRaw).toContain('NODE_OPTIONS: "--max-old-space-size=4096"');
+    expect(releaseRaw).toContain("bubblewrap");
+    expect(releaseRaw).toContain("luajit");
+    expect(releaseRaw).toContain("python3-dbus");
+    expect(releaseRaw).toContain("python3-gi");
+    expect(releaseRaw).toContain("python3-yaml");
+    expect(releaseRaw).toContain("kernel.apparmor_restrict_unprivileged_userns=0");
+    expect(releaseRaw).toContain("--rpm --checksums");
+    expect(releaseRaw).not.toContain(
+      'npx --yes electron-builder --config electron-builder.yml --publish never --linux rpm',
+    );
   });
 
   it("documents 2026 Azure Artifact Signing ($9.99/mo), macOS notarization + separate arm64/x64 DMGs, and SignedRuntimeManifest in DISTRIBUTION_PLAYBOOK.md", async () => {

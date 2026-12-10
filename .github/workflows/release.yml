@@ -39,6 +39,9 @@ permissions:
   contents: write
   id-token: write
 
+env:
+  NODE_OPTIONS: "--max-old-space-size=4096"
+
 jobs:
   win-hands-native:
     strategy:
@@ -324,8 +327,10 @@ jobs:
       - name: Install Linux dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y poppler-utils fd-find ripgrep rpm
+          sudo apt-get install -y bubblewrap poppler-utils fd-find ripgrep rpm openssh-server xvfb libxtst6 dbus luajit python3-dbus python3-gi python3-yaml
           sudo ln -sf /usr/bin/fdfind /usr/local/bin/fd
+      - name: Allow unprivileged user namespaces for bubblewrap
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - name: Build native Rust Linux Hands helper (${{ matrix.arch }})
         run: |
           cargo build --release --offline --manifest-path hands/linux-hands-native/Cargo.toml
@@ -369,8 +374,7 @@ jobs:
           TARGET_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          node scripts/package-release.ts --edition "${ASTRA_NAVI_EDITION}" --platform linux --arch "${TARGET_ARCH}" --checksums
-          npx --yes electron-builder --config electron-builder.yml --publish never --linux rpm "--${TARGET_ARCH}"
+          node scripts/package-release.ts --edition "${ASTRA_NAVI_EDITION}" --platform linux --arch "${TARGET_ARCH}" --rpm --checksums
           (cd dist && sha256sum *.AppImage *.deb *.rpm edition-manifest.json > "SHA256SUMS-linux-${TARGET_ARCH}.txt")
       - uses: actions/upload-artifact@v4
         with:

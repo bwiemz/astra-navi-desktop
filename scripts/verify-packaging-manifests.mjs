@@ -812,7 +812,7 @@ async function checkLinuxArm64Pipeline(root) {
       if (!linuxJob.includes("ubuntu-24.04-arm")) {
         failures.push("release.yml package-linux arm64 leg should run on ubuntu-24.04-arm");
       }
-      if (!linuxJob.includes("--linux rpm")) {
+      if (!linuxJob.includes("--rpm") && !linuxJob.includes("--linux rpm")) {
         failures.push("release.yml package-linux should build .rpm packages alongside AppImage and .deb");
       }
       if (!linuxJob.includes("dist/*.rpm")) {
