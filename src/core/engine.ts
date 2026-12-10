@@ -84,7 +84,14 @@ import {
   type ProviderLocality,
 } from "./providers/types.ts";
 import type { LocalLlamaBridge } from "./providers/localLlama.ts";
+import {
+  CLOSING_WRAP_UP_PROMPT,
+  DEFAULT_MAX_TOOL_STEPS,
+  TOOL_STEP_LIMIT_REFUSAL,
+} from "./sharedToolLoop.ts";
 import type { TurnHookPipeline } from "./turnHooks.ts";
+
+export { CLOSING_WRAP_UP_PROMPT, DEFAULT_MAX_TOOL_STEPS, TOOL_STEP_LIMIT_REFUSAL };
 import {
   BRAIN_MODELS,
   buildLlamaCpp10Args,

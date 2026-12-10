@@ -10,6 +10,11 @@ import {
   type OpenAiToolNameMap,
 } from "../openaiBackend.ts";
 import { sameOriginRedirectsOnly } from "../sameOriginFetch.ts";
+import {
+  DEFAULT_MAX_TOOL_STEPS,
+  runSharedToolLoop,
+  type SharedModelStepResult,
+} from "../sharedToolLoop.ts";
 import { findCloudModelSpec } from "./catalog.ts";
 import {
   assertProviderClassificationAllowed,
@@ -23,11 +28,13 @@ import {
   type ProviderResponse,
 } from "./types.ts";
 
-const MAX_TOOL_STEPS = 8;
+export { DEFAULT_MAX_TOOL_STEPS };
 
 interface AnthropicBlock {
-  type: "text" | "tool_use" | "tool_result";
+  type: "text" | "thinking" | "tool_use" | "tool_result";
   text?: string;
+  thinking?: string;
+  signature?: string;
   id?: string;
   name?: string;
   input?: Record<string, unknown>;
@@ -167,104 +174,133 @@ class AnthropicChatSession implements ChatSessionLike {
     const wire = historyToAnthropicWire([...this.history, userItem], nameMap);
     const tools = convertTools(options.functions, nameMap);
     const modelResponseParts: ChatModelResponse["response"] = [];
-    let finalAssistantText = "";
+    let completedNormally = false;
 
-    for (let step = 0; step < MAX_TOOL_STEPS; step += 1) {
-      if (options.signal?.aborted) break;
-      let effectiveSystem = this.systemPrompt;
-      if (options.beforeModelStep) {
-        const hookRes = await options.beforeModelStep({
-          step,
-          kind: "prompt",
-          provider: "anthropic",
-          locality: this.adapter.locality,
-          host: this.adapter.host,
-          systemPrompt: effectiveSystem,
-          messages: wire,
-        });
-        if (hookRes?.systemPrompt !== undefined) {
-          effectiveSystem = hookRes.systemPrompt;
-        }
-        if (hookRes?.scrubText) {
-          const scrub = hookRes.scrubText;
-          effectiveSystem = scrub(effectiveSystem);
-          for (const msg of wire) {
-            if (typeof msg.content === "string") {
-              msg.content = scrub(msg.content);
-            } else if (Array.isArray(msg.content)) {
-              for (const block of msg.content) {
-                if (typeof block.text === "string") block.text = scrub(block.text);
-                if (typeof block.content === "string") block.content = scrub(block.content);
-                if (block.input && typeof block.input === "object") {
-                  block.input = scrubJsonValueStrings(block.input, scrub) as Record<string, unknown>;
+    try {
+      const loopResult = await runSharedToolLoop({
+        functions: options.functions,
+        maxToolSteps: options.maxToolSteps,
+        maxParallelFunctionCalls: options.maxParallelFunctionCalls,
+        maxTokens: options.maxTokens,
+        signal: options.signal,
+        onTextChunk: options.onTextChunk,
+        modelResponseParts,
+        resolveToolName: (wireName) => nameMap.wireToReal.get(wireName) ?? wireName,
+        executeStep: async (req): Promise<SharedModelStepResult> => {
+          let effectiveSystem = this.systemPrompt;
+          if (req.disableThinkingForRecovery) {
+            const nudge =
+              "Do not output empty content or reasoning-only output. Reply directly with visible text now.";
+            effectiveSystem = effectiveSystem ? `${effectiveSystem}\n\n${nudge}` : nudge;
+          }
+          if (options.beforeModelStep) {
+            const hookRes = await options.beforeModelStep({
+              step: req.step,
+              kind: "prompt",
+              provider: "anthropic",
+              locality: this.adapter.locality,
+              host: this.adapter.host,
+              systemPrompt: effectiveSystem,
+              messages: wire,
+            });
+            if (hookRes?.systemPrompt !== undefined) {
+              effectiveSystem = hookRes.systemPrompt;
+            }
+            if (hookRes?.scrubText) {
+              const scrub = hookRes.scrubText;
+              effectiveSystem = scrub(effectiveSystem);
+              for (const msg of wire) {
+                if (typeof msg.content === "string") {
+                  msg.content = scrub(msg.content);
+                } else if (Array.isArray(msg.content)) {
+                  for (const block of msg.content) {
+                    if (typeof block.text === "string") block.text = scrub(block.text);
+                    if (typeof block.thinking === "string") block.thinking = scrub(block.thinking);
+                    if (typeof block.content === "string") block.content = scrub(block.content);
+                    if (block.input && typeof block.input === "object") {
+                      block.input = scrubJsonValueStrings(block.input, scrub) as Record<
+                        string,
+                        unknown
+                      >;
+                    }
+                  }
                 }
               }
             }
           }
-        }
-      }
-      const stepRes = await this.adapter.sendMessagesRequest({
-        modelId: this.modelId,
-        system: effectiveSystem,
-        messages: wire,
-        tools,
-        dataClassification: this.dataClassification,
-        maxTokens: options.maxTokens ?? 1024,
-        temperature: options.temperature ?? 0.4,
-        signal: options.signal,
-        onTextChunk: options.onTextChunk,
-      });
-
-      if (stepRes.text) {
-        finalAssistantText += stepRes.text;
-        modelResponseParts.push(stepRes.text);
-      }
-      if (stepRes.toolCalls.length === 0 || !options.functions) break;
-
-      const assistantBlocks: AnthropicBlock[] = [];
-      if (stepRes.text) assistantBlocks.push({ type: "text", text: stepRes.text });
-      for (const tc of stepRes.toolCalls) {
-        assistantBlocks.push({
-          type: "tool_use",
-          id: tc.id,
-          name: tc.wireName,
-          input: tc.params,
-        });
-      }
-      wire.push({ role: "assistant", content: assistantBlocks });
-
-      const resultBlocks: AnthropicBlock[] = [];
-      for (const tc of stepRes.toolCalls) {
-        const realName = nameMap.wireToReal.get(tc.wireName) ?? tc.wireName;
-        const fn = options.functions[realName];
-        let resultText: string;
-        if (!fn) {
-          resultText = `That failed: unknown tool "${realName}".`;
-        } else {
-          try {
-            const raw = await fn.handler(tc.params as never);
-            resultText = typeof raw === "string" ? raw : JSON.stringify(raw ?? "");
-          } catch (err) {
-            resultText = `That failed: ${err instanceof Error ? err.message : String(err)}`;
+          const stepRes = await this.adapter.sendMessagesRequest({
+            modelId: this.modelId,
+            system: effectiveSystem,
+            messages: wire,
+            tools: req.allowTools ? tools : [],
+            dataClassification: this.dataClassification,
+            maxTokens: req.maxTokens ?? options.maxTokens ?? 1024,
+            temperature: options.temperature ?? 0.4,
+            signal: options.signal,
+            onTextChunk: options.onTextChunk,
+            onResponseChunk: options.onResponseChunk,
+          });
+          return {
+            text: stepRes.text,
+            reasoning: stepRes.reasoning,
+            thinkingBlocks: stepRes.thinkingBlocks,
+            hadThinking: stepRes.hadThinking,
+            toolCalls: stepRes.toolCalls.map((tc) => ({
+              id: tc.id,
+              wireName: tc.wireName,
+              params: tc.params,
+            })),
+            textAlreadyStreamed: true,
+          };
+        },
+        appendToolTurn: (stepRes, executions) => {
+          const assistantBlocks: AnthropicBlock[] = [];
+          const thinkingBlocks = Array.isArray(stepRes.thinkingBlocks)
+            ? (stepRes.thinkingBlocks as AnthropicBlock[])
+            : [];
+          if (thinkingBlocks.length > 0) {
+            assistantBlocks.push(...thinkingBlocks);
+          } else if (stepRes.reasoning) {
+            assistantBlocks.push({ type: "thinking", thinking: stepRes.reasoning });
           }
-        }
-        modelResponseParts.push({
-          type: "functionCall",
-          name: realName,
-          params: tc.params,
-          result: resultText,
-        });
-        resultBlocks.push({
-          type: "tool_result",
-          tool_use_id: tc.id,
-          content: resultText,
-        });
-      }
-      wire.push({ role: "user", content: resultBlocks });
-    }
+          if (stepRes.text) assistantBlocks.push({ type: "text", text: stepRes.text });
+          for (const exec of executions) {
+            assistantBlocks.push({
+              type: "tool_use",
+              id: exec.call.id,
+              name: exec.call.wireName,
+              input: exec.call.params ?? exec.params,
+            });
+          }
+          wire.push({ role: "assistant", content: assistantBlocks });
 
-    this.history.push(userItem, { type: "model", response: modelResponseParts });
-    return finalAssistantText;
+          const resultBlocks: AnthropicBlock[] = executions.map((exec) => ({
+            type: "tool_result",
+            tool_use_id: exec.call.id,
+            content: exec.resultText,
+          }));
+          wire.push({ role: "user", content: resultBlocks });
+        },
+        appendWrapUpPrompt: (wrapUpPrompt) => {
+          const last = wire[wire.length - 1];
+          if (last && last.role === "user") {
+            if (Array.isArray(last.content)) {
+              last.content.push({ type: "text", text: wrapUpPrompt });
+            } else {
+              last.content = `${last.content}\n\n${wrapUpPrompt}`;
+            }
+          } else {
+            wire.push({ role: "user", content: wrapUpPrompt });
+          }
+        },
+      });
+      completedNormally = true;
+      return loopResult.text;
+    } finally {
+      if (completedNormally || modelResponseParts.length > 0) {
+        this.history.push(userItem, { type: "model", response: modelResponseParts });
+      }
+    }
   }
 
   async decide(
@@ -398,9 +434,13 @@ export class AnthropicAdapter implements ProviderAdapter {
     temperature: number;
     signal?: AbortSignal;
     onTextChunk?: (delta: string) => void;
+    onResponseChunk?: ChatSessionPromptOptions["onResponseChunk"];
     stream?: boolean;
   }): Promise<{
     text: string;
+    reasoning: string;
+    thinkingBlocks: AnthropicBlock[];
+    hadThinking: boolean;
     toolCalls: { id: string; wireName: string; params: Record<string, unknown> }[];
     inputTokens: number;
     outputTokens: number;
@@ -447,9 +487,20 @@ export class AnthropicAdapter implements ProviderAdapter {
         usage?: { input_tokens?: number; output_tokens?: number };
       };
       let text = "";
+      let reasoning = "";
+      const thinkingBlocks: AnthropicBlock[] = [];
       const toolCalls: { id: string; wireName: string; params: Record<string, unknown> }[] = [];
       for (const blk of json.content ?? []) {
-        if (blk.type === "text" && typeof blk.text === "string") {
+        if (blk.type === "thinking" && typeof blk.thinking === "string") {
+          reasoning += blk.thinking;
+          thinkingBlocks.push({
+            type: "thinking",
+            thinking: blk.thinking,
+            ...(typeof blk.signature === "string" && blk.signature.length > 0
+              ? { signature: blk.signature }
+              : {}),
+          });
+        } else if (blk.type === "text" && typeof blk.text === "string") {
           text += blk.text;
         } else if (blk.type === "tool_use" && typeof blk.name === "string") {
           toolCalls.push({
@@ -462,6 +513,9 @@ export class AnthropicAdapter implements ProviderAdapter {
       if (text && params.onTextChunk) params.onTextChunk(text);
       return {
         text,
+        reasoning,
+        thinkingBlocks,
+        hadThinking: thinkingBlocks.length > 0 || reasoning.trim().length > 0,
         toolCalls,
         inputTokens: json.usage?.input_tokens ?? 0,
         outputTokens: json.usage?.output_tokens ?? 0,
@@ -472,9 +526,21 @@ export class AnthropicAdapter implements ProviderAdapter {
     const decoder = new TextDecoder("utf-8");
     let buffer = "";
     let fullText = "";
+    let reasoningText = "";
+    let inThinkingSegment = false;
     let inputTokens = 0;
     let outputTokens = 0;
-    const blockAcc = new Map<number, { type: string; id: string; name: string; jsonBuf: string }>();
+    const blockAcc = new Map<
+      number,
+      {
+        type: "tool_use" | "thinking";
+        id: string;
+        name: string;
+        jsonBuf: string;
+        thinkingBuf: string;
+        signature: string;
+      }
+    >();
 
     const handleLine = (line: string): void => {
       const trimmed = line.trim();
@@ -504,15 +570,58 @@ export class AnthropicAdapter implements ProviderAdapter {
             id: typeof cb["id"] === "string" ? cb["id"] : `toolu_${idx}`,
             name: typeof cb["name"] === "string" ? cb["name"] : "",
             jsonBuf: "",
+            thinkingBuf: "",
+            signature: "",
           });
+        } else if (cb && cb["type"] === "thinking") {
+          const initialThinking = typeof cb["thinking"] === "string" ? cb["thinking"] : "";
+          const initialSig = typeof cb["signature"] === "string" ? cb["signature"] : "";
+          blockAcc.set(idx, {
+            type: "thinking",
+            id: "",
+            name: "",
+            jsonBuf: "",
+            thinkingBuf: initialThinking,
+            signature: initialSig,
+          });
+          if (initialThinking) reasoningText += initialThinking;
+          inThinkingSegment = true;
+          params.onResponseChunk?.({ type: "segment", segmentType: "thought" });
         }
       } else if (evType === "content_block_delta") {
         const idx = typeof ev["index"] === "number" ? ev["index"] : 0;
         const delta = ev["delta"] as Record<string, unknown> | undefined;
         if (!delta) return;
         if (delta["type"] === "text_delta" && typeof delta["text"] === "string") {
+          if (inThinkingSegment) {
+            inThinkingSegment = false;
+            params.onResponseChunk?.({
+              type: "segment",
+              segmentType: "thought",
+              segmentEndTime: Date.now(),
+            });
+          }
           fullText += delta["text"];
           params.onTextChunk?.(delta["text"]);
+        } else if (delta["type"] === "thinking_delta" && typeof delta["thinking"] === "string") {
+          const existing = blockAcc.get(idx) ?? {
+            type: "thinking" as const,
+            id: "",
+            name: "",
+            jsonBuf: "",
+            thinkingBuf: "",
+            signature: "",
+          };
+          existing.thinkingBuf += delta["thinking"];
+          blockAcc.set(idx, existing);
+          reasoningText += delta["thinking"];
+          inThinkingSegment = true;
+          params.onResponseChunk?.({ type: "segment", segmentType: "thought" });
+        } else if (delta["type"] === "signature_delta" && typeof delta["signature"] === "string") {
+          const existing = blockAcc.get(idx);
+          if (existing && existing.type === "thinking") {
+            existing.signature += delta["signature"];
+          }
         } else if (delta["type"] === "input_json_delta" && typeof delta["partial_json"] === "string") {
           const acc = blockAcc.get(idx);
           if (acc) acc.jsonBuf += delta["partial_json"];
@@ -533,12 +642,28 @@ export class AnthropicAdapter implements ProviderAdapter {
         }
       }
       if (buffer.trim()) handleLine(buffer);
+      if (inThinkingSegment) {
+        inThinkingSegment = false;
+        params.onResponseChunk?.({
+          type: "segment",
+          segmentType: "thought",
+          segmentEndTime: Date.now(),
+        });
+      }
     } finally {
       reader.releaseLock();
     }
 
-    const toolCalls = [...blockAcc.entries()]
-      .sort(([a], [b]) => a - b)
+    const sortedBlocks = [...blockAcc.entries()].sort(([a], [b]) => a - b);
+    const thinkingBlocks: AnthropicBlock[] = sortedBlocks
+      .filter(([, b]) => b.type === "thinking" && b.thinkingBuf.length > 0)
+      .map(([, b]) => ({
+        type: "thinking",
+        thinking: b.thinkingBuf,
+        ...(b.signature.length > 0 ? { signature: b.signature } : {}),
+      }));
+
+    const toolCalls = sortedBlocks
       .filter(([, b]) => b.type === "tool_use" && b.name.length > 0)
       .map(([, b]) => {
         let parsedParams: Record<string, unknown> = {};
@@ -553,7 +678,15 @@ export class AnthropicAdapter implements ProviderAdapter {
         return { id: b.id, wireName: b.name, params: parsedParams };
       });
 
-    return { text: fullText, toolCalls, inputTokens, outputTokens };
+    return {
+      text: fullText,
+      reasoning: reasoningText,
+      thinkingBlocks,
+      hadThinking: thinkingBlocks.length > 0 || reasoningText.trim().length > 0,
+      toolCalls,
+      inputTokens,
+      outputTokens,
+    };
   }
 
   async complete(req: ProviderCompletionRequest): Promise<ProviderResponse> {

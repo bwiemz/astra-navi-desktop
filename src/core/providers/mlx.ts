@@ -3,10 +3,17 @@ import { MlxBackend, MLX_MODELS, type MlxChatMessage, type MlxToolDefinition } f
 import {
   buildOpenAiToolNameMap,
   parseClaimDecisionScore,
+  scrubSerializedJsonArguments,
   type ChatSessionLike,
   type ChatSessionPromptOptions,
   type OpenAiToolNameMap,
 } from "../openaiBackend.ts";
+import {
+  DEFAULT_MAX_TOOL_STEPS,
+  EMPTY_REPLY_RECOVERY_NUDGE,
+  runSharedToolLoop,
+  type SharedModelStepResult,
+} from "../sharedToolLoop.ts";
 import {
   normalizeMessagesToSimple,
   type ModelSpec,
@@ -15,7 +22,21 @@ import {
   type ProviderResponse,
 } from "./types.ts";
 
-const MAX_TOOL_STEPS = 8;
+export { DEFAULT_MAX_TOOL_STEPS };
+
+function buildMlxNoThinkRecoveryMessages(messages: readonly MlxChatMessage[]): MlxChatMessage[] {
+  const copy: MlxChatMessage[] = messages.map((msg) => ({ ...msg }));
+  const first = copy[0];
+  if (first && first.role === "system") {
+    const existing = first.content ?? "";
+    first.content = existing.includes("/no_think")
+      ? `${existing}\n\nDo not output internal reasoning or <think> tags. Reply directly now.`
+      : `${EMPTY_REPLY_RECOVERY_NUDGE}\n\n${existing}`;
+  } else {
+    copy.unshift({ role: "system", content: EMPTY_REPLY_RECOVERY_NUDGE });
+  }
+  return copy;
+}
 
 function historyToMlxMessages(
   systemPrompt: string,
@@ -89,59 +110,113 @@ class MlxChatSession implements ChatSessionLike {
 
     const wire = historyToMlxMessages(this.systemPrompt, [...this.history, userItem]);
     const modelResponseParts: ChatModelResponse["response"] = [];
-    let finalAssistantText = "";
+    let completedNormally = false;
 
-    for (let step = 0; step < MAX_TOOL_STEPS; step += 1) {
-      if (options.signal?.aborted) break;
-      const result = await this.backend.chatStream({
-        messages: wire,
-        ...(tools.length > 0 ? { tools } : {}),
-        ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
-        ...(options.maxTokens !== undefined ? { maxTokens: options.maxTokens } : {}),
-        ...(options.signal ? { signal: options.signal } : {}),
-        ...(options.onTextChunk ? { onDelta: options.onTextChunk } : {}),
+    try {
+      const loopResult = await runSharedToolLoop({
+        functions: options.functions,
+        maxToolSteps: options.maxToolSteps,
+        maxParallelFunctionCalls: options.maxParallelFunctionCalls,
+        maxTokens: options.maxTokens,
+        signal: options.signal,
+        onTextChunk: options.onTextChunk,
+        modelResponseParts,
+        resolveToolName: (wireName) => nameMap.wireToReal.get(wireName) ?? wireName,
+        executeStep: async (req): Promise<SharedModelStepResult> => {
+          const stepMessages = req.disableThinkingForRecovery
+            ? buildMlxNoThinkRecoveryMessages(wire)
+            : wire;
+          if (options.beforeModelStep) {
+            const currentSystem =
+              stepMessages[0]?.role === "system"
+                ? (stepMessages[0].content ?? "")
+                : this.systemPrompt;
+            const hookRes = await options.beforeModelStep({
+              step: req.step,
+              kind: "prompt",
+              provider: "mlx",
+              locality: "local-loopback",
+              host: this.backend.baseUrl.host,
+              systemPrompt: currentSystem,
+              messages: stepMessages,
+            });
+            if (hookRes?.systemPrompt !== undefined) {
+              if (stepMessages[0]?.role === "system") {
+                stepMessages[0].content = hookRes.systemPrompt;
+              } else if (hookRes.systemPrompt.trim()) {
+                stepMessages.unshift({ role: "system", content: hookRes.systemPrompt });
+              }
+            }
+            if (hookRes?.scrubText) {
+              for (const msg of stepMessages) {
+                if (typeof msg.content === "string") {
+                  msg.content = hookRes.scrubText(msg.content);
+                }
+                if (typeof msg.reasoning_content === "string") {
+                  msg.reasoning_content = hookRes.scrubText(msg.reasoning_content);
+                }
+                if (Array.isArray(msg.tool_calls)) {
+                  for (const tc of msg.tool_calls) {
+                    if (typeof tc.function?.arguments === "string") {
+                      tc.function.arguments = scrubSerializedJsonArguments(
+                        tc.function.arguments,
+                        hookRes.scrubText,
+                      );
+                    }
+                  }
+                }
+              }
+            }
+          }
+          const result = await this.backend.chatStream({
+            messages: stepMessages,
+            ...(req.allowTools && tools.length > 0 ? { tools } : {}),
+            ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
+            ...((req.maxTokens ?? options.maxTokens) !== undefined
+              ? { maxTokens: req.maxTokens ?? options.maxTokens }
+              : {}),
+            enableThinking: false,
+            ...(options.signal ? { signal: options.signal } : {}),
+            ...(options.onTextChunk ? { onDelta: options.onTextChunk } : {}),
+          });
+          return {
+            text: result.text,
+            reasoning: result.reasoning ?? "",
+            hadThinking: result.hadThinkBlocks === true,
+            toolCalls: result.toolCalls.map((tc) => ({
+              id: tc.id,
+              wireName: tc.name,
+              argumentsJson: tc.argumentsJson,
+            })),
+            textAlreadyStreamed: true,
+          };
+        },
+        appendToolTurn: (stepRes, executions) => {
+          wire.push({
+            role: "assistant",
+            content: stepRes.text || null,
+            ...(stepRes.reasoning ? { reasoning_content: stepRes.reasoning } : {}),
+            tool_calls: stepRes.toolCalls.map((call) => ({
+              id: call.id,
+              type: "function",
+              function: { name: call.wireName, arguments: call.argumentsJson ?? "{}" },
+            })),
+          });
+          for (const exec of executions) {
+            wire.push({ role: "tool", content: exec.resultText, tool_call_id: exec.call.id });
+          }
+        },
+        appendWrapUpPrompt: (wrapUpPrompt) => {
+          wire.push({ role: "user", content: wrapUpPrompt });
+        },
       });
-      if (result.text) {
-        finalAssistantText += result.text;
-        modelResponseParts.push(result.text);
-      }
-      if (result.toolCalls.length === 0 || !options.functions) break;
-      wire.push({ role: "assistant", content: result.text });
-      for (const call of result.toolCalls) {
-        const realName = nameMap.wireToReal.get(call.name) ?? call.name;
-        const fn = options.functions[realName];
-        let params: Record<string, unknown> = {};
-        try {
-          const parsed = JSON.parse(call.argumentsJson || "{}") as unknown;
-          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-            params = parsed as Record<string, unknown>;
-          }
-        } catch {
-          params = {};
-        }
-        let resultText: string;
-        if (!fn) {
-          resultText = `That failed: unknown tool "${realName}".`;
-        } else {
-          try {
-            const raw = await fn.handler(params as never);
-            resultText = typeof raw === "string" ? raw : JSON.stringify(raw ?? "");
-          } catch (err) {
-            resultText = `That failed: ${err instanceof Error ? err.message : String(err)}`;
-          }
-        }
-        modelResponseParts.push({
-          type: "functionCall",
-          name: realName,
-          params,
-          result: resultText,
-        });
-        wire.push({ role: "tool", content: resultText, tool_call_id: call.id });
+      completedNormally = true;
+      return loopResult.text;
+    } finally {
+      if (completedNormally || modelResponseParts.length > 0) {
+        this.history.push(userItem, { type: "model", response: modelResponseParts });
       }
     }
-
-    this.history.push(userItem, { type: "model", response: modelResponseParts });
-    return finalAssistantText;
   }
 
   async decide(

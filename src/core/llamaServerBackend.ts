@@ -66,6 +66,11 @@ import {
   type ResourceGovernor,
 } from "./resourceGovernor.ts";
 import { sameOriginRedirectsOnly } from "./sameOriginFetch.ts";
+import {
+  DEFAULT_MAX_TOOL_STEPS,
+  runSharedToolLoop,
+  type SharedModelStepResult,
+} from "./sharedToolLoop.ts";
 import { isInsideDataDir, userCacheDir } from "./transientDirs.ts";
 import {
   buildLlamaServerEnv,
@@ -110,9 +115,9 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
 const DEFAULT_IDLE_UNLOAD_MS = 0; // Managed main LLM stays warm unless user/governor/game yields it.
 const DEFAULT_KILL_TIMEOUT_MS = 2_000;
 const MAX_STDERR_TAIL_CHARS = 4_096;
-const MAX_TOOL_STEPS = 8;
 /** Typical CUDA/Vulkan driver context saved when unifying LLM + mmproj Vision in one llama-server process. */
 export const ESTIMATED_UNIFIED_CUDA_SAVED_MB = 400;
+export { DEFAULT_MAX_TOOL_STEPS };
 
 // ---------- P5-1: `libmtmd` RAM-Only Omni Audio+Vision Transport ----------
 
@@ -2820,140 +2825,106 @@ class ManagedLlamaChatSession implements ChatSessionLike {
     let completedNormally = false;
 
     const runLoop = async (): Promise<void> => {
-      for (let step = 0; step < MAX_TOOL_STEPS; step += 1) {
-        if (options.signal?.aborted) break;
-
-        if (options.beforeModelStep) {
-          const firstContent = wire[0]?.role === "system" ? wire[0].content : this.systemPrompt;
-          const currentSystem = typeof firstContent === "string" ? firstContent : this.systemPrompt;
-          const hookRes = await options.beforeModelStep({
-            step,
-            kind: "prompt",
-            provider: "local-llama",
-            locality: "local-loopback",
-            host: `${LOOPBACK_LLAMA_HOST}:${conn.port}`,
-            systemPrompt: currentSystem,
-            messages: wire,
-          });
-          if (hookRes?.systemPrompt !== undefined) {
-            if (wire[0]?.role === "system") wire[0].content = hookRes.systemPrompt;
-            else if (hookRes.systemPrompt.trim()) {
-              wire.unshift({ role: "system", content: hookRes.systemPrompt });
-            }
-          }
-          if (hookRes?.scrubText) {
-            for (const msg of wire) {
-              if (typeof msg.content === "string") {
-                msg.content = hookRes.scrubText(msg.content);
-              } else if (Array.isArray(msg.content)) {
-                for (const part of msg.content) {
-                  if (part.type === "text") {
-                    part.text = hookRes.scrubText(part.text);
-                  }
-                }
-              }
-              if (typeof msg.reasoning_content === "string") {
-                msg.reasoning_content = hookRes.scrubText(msg.reasoning_content);
-              }
-              if (Array.isArray(msg.tool_calls)) {
-                for (const tc of msg.tool_calls) {
-                  if (typeof tc.function?.arguments === "string") {
-                    tc.function.arguments = scrubSerializedJsonArguments(
-                      tc.function.arguments,
-                      hookRes.scrubText,
-                    );
-                  }
-                }
-              }
-            }
-          }
-        }
-
-        const stepRes = await this.backend.runChatStep(conn, {
-          model: this.modelId || conn.modelId,
-          messages: wire,
-          tools,
-          options,
-          nameMap,
-        });
-        // Drop RAM-only audio payload after the initial turn step so follow-up tool steps never re-send it.
-        if (ephemeralMultimodalParts) {
-          scrubMultimodalAudioParts(ephemeralMultimodalParts);
-          ephemeralMultimodalParts = null;
-          for (const msg of wire) {
-            if (Array.isArray(msg.content)) {
-              msg.content = text;
-            }
-          }
-        }
-        if (stepRes.text) {
-          finalAssistantText += stepRes.text;
-          modelResponseParts.push(stepRes.text);
-        }
-        if (stepRes.toolCalls.length === 0 || !options.functions) break;
-
-        wire.push({
-          role: "assistant",
-          content: stepRes.text || null,
-          ...(stepRes.reasoning ? { reasoning_content: stepRes.reasoning } : {}),
-          tool_calls: stepRes.toolCalls.map((call) => ({
-            id: call.id,
-            type: "function",
-            function: { name: call.name, arguments: call.argumentsJson },
-          })),
-        });
-
-        const limit = Math.max(
-          1,
-          options.maxParallelFunctionCalls ?? stepRes.toolCalls.length,
-        );
-        for (let idx = 0; idx < stepRes.toolCalls.length; idx += 1) {
-          const call = stepRes.toolCalls[idx];
-          if (!call) continue;
-          const realName = nameMap.wireToReal.get(call.name) ?? call.name;
-          if (options.signal?.aborted) {
-            wire.push({ role: "tool", tool_call_id: call.id, content: "Cancelled before running." });
-            continue;
-          }
-          if (idx >= limit) {
-            wire.push({
-              role: "tool",
-              tool_call_id: call.id,
-              content: "Skipped: execute one tool call at a time and wait for its result before calling another.",
+      const loopResult = await runSharedToolLoop({
+        functions: options.functions,
+        maxToolSteps: options.maxToolSteps,
+        maxParallelFunctionCalls: options.maxParallelFunctionCalls,
+        maxTokens: options.maxTokens,
+        signal: options.signal,
+        onTextChunk: options.onTextChunk,
+        modelResponseParts,
+        resolveToolName: (wireName) => nameMap.wireToReal.get(wireName) ?? wireName,
+        executeStep: async (req) => {
+          if (options.beforeModelStep) {
+            const firstContent = wire[0]?.role === "system" ? wire[0].content : this.systemPrompt;
+            const currentSystem =
+              typeof firstContent === "string" ? firstContent : this.systemPrompt;
+            const hookRes = await options.beforeModelStep({
+              step: req.step,
+              kind: "prompt",
+              provider: "local-llama",
+              locality: "local-loopback",
+              host: `${LOOPBACK_LLAMA_HOST}:${conn.port}`,
+              systemPrompt: currentSystem,
+              messages: wire,
             });
-            continue;
-          }
-          const fn = options.functions[realName];
-          let parsedParams: Record<string, unknown> = {};
-          try {
-            const parsed = JSON.parse(call.argumentsJson || "{}") as unknown;
-            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-              parsedParams = parsed as Record<string, unknown>;
+            if (hookRes?.systemPrompt !== undefined) {
+              if (wire[0]?.role === "system") wire[0].content = hookRes.systemPrompt;
+              else if (hookRes.systemPrompt.trim()) {
+                wire.unshift({ role: "system", content: hookRes.systemPrompt });
+              }
             }
-          } catch {
-            parsedParams = {};
-          }
-          let resultText: string;
-          if (!fn) {
-            resultText = `That failed: unknown tool "${realName}".`;
-          } else {
-            try {
-              const rawResult = await fn.handler(parsedParams as never);
-              resultText =
-                typeof rawResult === "string" ? rawResult : JSON.stringify(rawResult ?? "");
-            } catch (error) {
-              resultText = `That failed: ${error instanceof Error ? error.message : String(error)}`;
+            if (hookRes?.scrubText) {
+              for (const msg of wire) {
+                if (typeof msg.content === "string") {
+                  msg.content = hookRes.scrubText(msg.content);
+                } else if (Array.isArray(msg.content)) {
+                  for (const part of msg.content) {
+                    if (part.type === "text") {
+                      part.text = hookRes.scrubText(part.text);
+                    }
+                  }
+                }
+                if (typeof msg.reasoning_content === "string") {
+                  msg.reasoning_content = hookRes.scrubText(msg.reasoning_content);
+                }
+                if (Array.isArray(msg.tool_calls)) {
+                  for (const tc of msg.tool_calls) {
+                    if (typeof tc.function?.arguments === "string") {
+                      tc.function.arguments = scrubSerializedJsonArguments(
+                        tc.function.arguments,
+                        hookRes.scrubText,
+                      );
+                    }
+                  }
+                }
+              }
             }
           }
-          modelResponseParts.push({
-            type: "functionCall",
-            name: realName,
-            params: parsedParams,
-            result: resultText,
+
+          const stepOptions: ChatSessionPromptOptions =
+            req.maxTokens !== undefined ? { ...options, maxTokens: req.maxTokens } : options;
+          const stepRes = await this.backend.runChatStep(conn, {
+            model: this.modelId || conn.modelId,
+            messages: wire,
+            tools: req.allowTools ? tools : [],
+            options: stepOptions,
+            nameMap,
+            forceDisableThinking: req.disableThinkingForRecovery,
+            isRecoveryRetry: req.disableThinkingForRecovery,
           });
-          wire.push({ role: "tool", tool_call_id: call.id, content: resultText });
-        }
-      }
+          // Drop RAM-only audio payload after the initial turn step so follow-up tool steps never re-send it.
+          if (ephemeralMultimodalParts) {
+            scrubMultimodalAudioParts(ephemeralMultimodalParts);
+            ephemeralMultimodalParts = null;
+            for (const msg of wire) {
+              if (Array.isArray(msg.content)) {
+                msg.content = text;
+              }
+            }
+          }
+          return stepRes;
+        },
+        appendToolTurn: (stepRes, executions) => {
+          wire.push({
+            role: "assistant",
+            content: stepRes.text || null,
+            ...(stepRes.reasoning ? { reasoning_content: stepRes.reasoning } : {}),
+            tool_calls: stepRes.toolCalls.map((call) => ({
+              id: call.id,
+              type: "function",
+              function: { name: call.wireName, arguments: call.argumentsJson ?? "{}" },
+            })),
+          });
+          for (const exec of executions) {
+            wire.push({ role: "tool", tool_call_id: exec.call.id, content: exec.resultText });
+          }
+        },
+        appendWrapUpPrompt: (wrapUpPrompt) => {
+          wire.push({ role: "user", content: wrapUpPrompt });
+        },
+      });
+      finalAssistantText = loopResult.text;
       completedNormally = true;
     };
 
@@ -3921,15 +3892,10 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       tools: readonly unknown[];
       options: ChatSessionPromptOptions;
       nameMap: OpenAiToolNameMap;
-      allowEmptyContentRetry?: boolean;
       forceDisableThinking?: boolean;
+      isRecoveryRetry?: boolean;
     },
-  ): Promise<{
-    text: string;
-    reasoning: string;
-    toolCalls: { id: string; name: string; argumentsJson: string }[];
-  }> {
-    const allowEmptyContentRetry = input.allowEmptyContentRetry !== false;
+  ): Promise<SharedModelStepResult> {
     const requestedThoughtTokens = extractThoughtTokensBudget(input.options.budgets);
     const enableThinking =
       input.forceDisableThinking !== true &&
@@ -3958,9 +3924,16 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       }
     }
 
+    // Preserve slot-0 KV cache prefix when server honors `chat_template_kwargs: { enable_thinking: false }`;
+    // fall back to in-prompt `/no_think` instruction only when the server rejected `chat_template_kwargs`.
+    const effectiveMessages =
+      input.isRecoveryRetry === true && !this.supportsChatTemplateKwargs
+        ? prependNoThinkRecoveryInstruction(input.messages)
+        : input.messages;
+
     const bodyPayload: Record<string, unknown> = {
       model: input.model,
-      messages: input.messages,
+      messages: effectiveMessages,
       temperature: input.options.temperature ?? 0.7,
       max_tokens: input.options.maxTokens ?? 1024,
       stream: true,
@@ -3975,7 +3948,6 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       }
     }
 
-    const isPostToolStep = input.messages.at(-1)?.role === "tool";
     const res = await this.postChatCompletion(
       conn,
       bodyPayload,
@@ -4014,34 +3986,18 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
             .filter((c) => typeof c.function?.name === "string" && c.function.name.length > 0)
             .map((c, idx) => ({
               id: c.id || `call_${idx}`,
-              name: c.function?.name ?? "",
+              wireName: c.function?.name ?? "",
               argumentsJson: c.function?.arguments ?? "{}",
             }))
         : [];
-      const needsEmptyRecovery =
-        allowEmptyContentRetry &&
-        !input.options.signal?.aborted &&
-        text.trim().length === 0 &&
-        calls.length === 0 &&
-        (reasoning.trim().length > 0 ||
-          rawContent.toLowerCase().includes("<think>") ||
-          isPostToolStep);
-      if (needsEmptyRecovery) {
-        return this.runChatStep(conn, {
-          ...input,
-          messages: this.supportsChatTemplateKwargs
-            ? input.messages
-            : prependNoThinkRecoveryInstruction(input.messages),
-          options: {
-            ...input.options,
-            maxTokens: Math.max(input.options.maxTokens ?? 1024, 1536),
-          },
-          allowEmptyContentRetry: false,
-          forceDisableThinking: true,
-        });
-      }
       if (text) input.options.onTextChunk?.(text);
-      return { text, reasoning, toolCalls: calls };
+      return {
+        text,
+        reasoning,
+        hadThinking: reasoning.trim().length > 0 || rawContent.toLowerCase().includes("<think>"),
+        toolCalls: calls,
+        textAlreadyStreamed: true,
+      };
     }
 
     const reader = res.body.getReader();
@@ -4160,35 +4116,17 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       .filter(([, entry]) => entry.name.length > 0)
       .map(([, entry]) => ({
         id: entry.id,
-        name: entry.name,
+        wireName: entry.name,
         argumentsJson: entry.args || "{}",
       }));
 
-    // Bounded 1-shot recovery when thinking-mode or post-tool synthesis emits zero visible text
-    // and zero tool calls (e.g. reply trapped inside `reasoning_content` or empty post-tool stop).
-    const trimmedText = fullText.trimStart();
-    if (
-      allowEmptyContentRetry &&
-      !input.options.signal?.aborted &&
-      trimmedText.trim().length === 0 &&
-      toolCalls.length === 0 &&
-      (reasoningText.trim().length > 0 || thinkStripper.hadThinkBlocks || isPostToolStep)
-    ) {
-      return this.runChatStep(conn, {
-        ...input,
-        messages: this.supportsChatTemplateKwargs
-          ? input.messages
-          : prependNoThinkRecoveryInstruction(input.messages),
-        options: {
-          ...input.options,
-          maxTokens: Math.max(input.options.maxTokens ?? 1024, 1536),
-        },
-        allowEmptyContentRetry: false,
-        forceDisableThinking: true,
-      });
-    }
-
-    return { text: trimmedText, reasoning: reasoningText, toolCalls };
+    return {
+      text: fullText.trimStart(),
+      reasoning: reasoningText,
+      hadThinking: reasoningText.trim().length > 0 || thinkStripper.hadThinkBlocks,
+      toolCalls,
+      textAlreadyStreamed: true,
+    };
   }
 
   /** `ProviderAdapter.complete()` over the managed loopback `llama-server` (pinned to slot 0). */
