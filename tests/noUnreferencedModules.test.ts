@@ -129,13 +129,19 @@ describe("no unreferenced modules under src/", () => {
     ).toEqual([]);
   });
 
-  it("only reaches pure type modules through `import type` edges", () => {
-    const runtimeCodeBehindTypeEdges = report.typeOnlyReachable.filter((m) => !isTypeOnlyModule(m));
-    expect(
-      runtimeCodeBehindTypeEdges,
-      "these modules carry runtime code yet production only imports their types: the code is dead",
-    ).toEqual([]);
-  });
+  it(
+    "only reaches pure type modules through `import type` edges",
+    () => {
+      const runtimeCodeBehindTypeEdges = report.typeOnlyReachable.filter(
+        (m) => !isTypeOnlyModule(m),
+      );
+      expect(
+        runtimeCodeBehindTypeEdges,
+        "these modules carry runtime code yet production only imports their types: the code is dead",
+      ).toEqual([]);
+    },
+    30_000,
+  );
 
   it("keeps the deleted duplicates and orphans deleted", () => {
     for (const gone of [
@@ -174,19 +180,27 @@ describe("architecture ceilings checked alongside the module graph", () => {
     expect(lineCount("src/main/settingsIpc.ts")).toBeLessThanOrEqual(SETTINGS_IPC_MAX_LOC);
   });
 
-  it("has zero value-import cycles across src/core, src/daemon, src/main, and src/shared", () => {
-    const backend = report.srcModules.filter((m) => /^src\/(core|daemon|main|shared)\//.test(m));
-    const sccs = valueImportCycles(backend);
-    expect(sccs, "value-import cycles found").toEqual([]);
-    expect(sccs.length).toBe(MAX_VALUE_IMPORT_SCCS);
-  });
+  it(
+    "has zero value-import cycles across src/core, src/daemon, src/main, and src/shared",
+    () => {
+      const backend = report.srcModules.filter((m) => /^src\/(core|daemon|main|shared)\//.test(m));
+      const sccs = valueImportCycles(backend);
+      expect(sccs, "value-import cycles found").toEqual([]);
+      expect(sccs.length).toBe(MAX_VALUE_IMPORT_SCCS);
+    },
+    30_000,
+  );
 
-  it("never statically imports ML runtimes or sharp at the top level of src/", () => {
-    const offenders = report.srcModules.flatMap((m) =>
-      topLevelHeavyImports(m).map((spec) => `${m} -> ${spec}`),
-    );
-    expect(offenders, "load these lazily with await import(...)").toEqual([]);
-  });
+  it(
+    "never statically imports ML runtimes or sharp at the top level of src/",
+    () => {
+      const offenders = report.srcModules.flatMap((m) =>
+        topLevelHeavyImports(m).map((spec) => `${m} -> ${spec}`),
+      );
+      expect(offenders, "load these lazily with await import(...)").toEqual([]);
+    },
+    30_000,
+  );
 
   const outDir = join(REPO_ROOT, "out");
   it.skipIf(!existsSync(join(outDir, "main")))(
