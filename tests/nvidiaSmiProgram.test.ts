@@ -39,7 +39,6 @@ vi.mock("node:fs", async (importOriginal) => {
 const { nvidiaSmiProgram } = await import("../src/core/windowsPrograms.ts");
 const { cardHolders, gpuUtilization } = await import("../src/core/cardWatch.ts");
 const { readShipStatus } = await import("../src/core/status.ts");
-const { TelemetryCollector } = await import("../src/core/telemetry.ts");
 const { probeLocalHardware } = await import("../src/core/hardwareTuner.ts");
 const { checkWorkspaceBackend, createWorkspaceHostProbe } =
   await import("../src/core/workspaceBackendSelect.ts");
@@ -111,7 +110,6 @@ describe("every reading of the card, on Windows", () => {
     await cardHolders();
     await gpuUtilization(undefined, { drmRoot: "/astra-no-drm" });
     await readShipStatus();
-    await new TelemetryCollector().collect();
     await probeLocalHardware({ platform: "win32" });
   };
 

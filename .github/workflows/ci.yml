@@ -41,10 +41,13 @@ jobs:
       # their own and fail rather than skip in CI without it (tests/helpers/privateBus.ts).
       # luajit runs the real live Neovim LuaJIT bridge tests (tests/p6MultiIdeBridge.test.ts
       # and tests/p6QaBlockersRegression.test.ts), which fail rather than skip in Linux CI.
+      # python3-dbus + python3-gi run the live BlueZ/ANCS D-Bus tests (tests/p6AncsAmbient.test.ts,
+      # probed by tests/helpers/pythonDbus.ts) and python3-yaml the release.yml structure checks;
+      # in Linux CI they fail rather than skip without them, while local machines skip cleanly.
       - name: Install Linux test CLI tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y bubblewrap poppler-utils fd-find ripgrep openssh-server xvfb libxtst6 dbus luajit
+          sudo apt-get install -y bubblewrap poppler-utils fd-find ripgrep openssh-server xvfb libxtst6 dbus luajit python3-dbus python3-gi python3-yaml
           sudo ln -sf /usr/bin/fdfind /usr/local/bin/fd
 
       # The real-SSH fleet tests (tests/fleet.test.ts) start sshd as the runner user, with their
@@ -129,6 +132,9 @@ jobs:
           '
 
       - run: npm ci
+      # README test/plugin counts must match the repo, and every path docs/CLAIMS.md cites must exist.
+      - name: Check doc counts and CLAIMS paths
+        run: node scripts/check-doc-counts.mjs
       - run: npm run check
       - run: npm run build
       - run: npm run test:e2e

@@ -7,13 +7,14 @@ import { createServer as createNetServer, type Server as NetServer } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { buildBwrapArgs, probeBwrapAvailable, runBwrapCommand } from "../src/core/microSandbox.ts";
+import { buildBwrapArgs, runBwrapCommand } from "../src/core/microSandbox.ts";
+import { bwrapReadyForSuite } from "./helpers/bwrap.ts";
 import { PluginNetBroker } from "../src/core/pluginNetBroker.ts";
 import { CA_CERTIFICATE_PATHS, PluginSandbox } from "../src/core/pluginSandbox.ts";
 import { signPluginManifest, type PluginPermissionScope } from "../src/core/pluginSdk.ts";
 import { generateSelfSignedCertPem } from "../src/core/selfSignedCert.ts";
 
-const bwrapReady = await probeBwrapAvailable();
+const bwrapReady = await bwrapReadyForSuite();
 const cleanups: Array<() => Promise<void>> = [];
 
 afterEach(async () => {

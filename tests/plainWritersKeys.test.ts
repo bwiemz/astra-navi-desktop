@@ -64,7 +64,6 @@ const { Station } = await import("../src/core/station.ts");
 const { EncryptedStore } = await import("../src/core/encryptedStore.ts");
 const { keyedDigest } = await import("../src/core/sealedColumns.ts");
 const { SnapshotUndoManager } = await import("../src/core/snapshotUndo.ts");
-const { WorkshopSubscriptionStore } = await import("../src/core/workshop.ts");
 
 /** The platform these tests really run on: modes are only read where there are POSIX ones. */
 const POSIX_MODES = process.platform !== "win32";
@@ -497,19 +496,3 @@ describe("a sealed undo copy's record, saved by the vault's writePrivateAtomic",
   });
 });
 
-// ---------- workshop subscriptions (workshop.ts) ----------
-
-describe("the workshop's subscriptions, saved by writeAtomicExclusive", () => {
-  it("are saved though Windows refuses the rename for a moment", async () => {
-    const file = join(dir, "workshop", "subscriptions.json");
-    const store = new WorkshopSubscriptionStore(file);
-    onWindows();
-    refuseRenamesOnto(/[\\/]subscriptions\.json$/, 1);
-
-    await store.save();
-
-    expect(renameRefusals().refused).toBe(1);
-    expect(JSON.parse(await readFile(file, "utf8"))).toEqual([]);
-    if (POSIX_MODES) expect(await modeOf(file)).toBe(0o600);
-  });
-});

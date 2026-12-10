@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
 PackageIdentifier: AstraNavi.Desktop
-PackageVersion: 1.0.0-rc.1
+PackageVersion: 1.0.0-beta.1
 InstallerLocale: en-US
 Platform:
   - Windows.Desktop
@@ -17,27 +17,27 @@ UpgradeBehavior: install
 AppsAndFeaturesEntries:
   - DisplayName: Astra Navi Desktop
     Publisher: Astra Navi Contributors
-    DisplayVersion: 1.0.0-rc.1
+    DisplayVersion: 1.0.0-beta.1
     ProductCode: app.astranavi.Desktop
 Installers:
   - Architecture: x64
     InstallerType: nullsoft
-    InstallerUrl: https://github.com/bwiemz/astra-navi-desktop/releases/download/v1.0.0-rc.1/Astra.Navi.Desktop.Setup.1.0.0-rc.1.exe
+    InstallerUrl: https://github.com/bwiemz/astra-navi-desktop/releases/download/v1.0.0-beta.1/Astra.Navi.Desktop.Setup.1.0.0-beta.1.exe
     InstallerSha256: REPLACE_WITH_RELEASE_SHA256_WIN_X64_NSIS
   - Architecture: arm64
     InstallerType: nullsoft
-    InstallerUrl: https://github.com/bwiemz/astra-navi-desktop/releases/download/v1.0.0-rc.1/Astra.Navi.Desktop.Setup.1.0.0-rc.1-arm64.exe
+    InstallerUrl: https://github.com/bwiemz/astra-navi-desktop/releases/download/v1.0.0-beta.1/Astra.Navi.Desktop.Setup.1.0.0-beta.1-arm64.exe
     InstallerSha256: REPLACE_WITH_RELEASE_SHA256_WIN_ARM64_NSIS
   - Architecture: x64
     InstallerType: msix
     PackageFamilyName: app.astranavi.Desktop_REPLACE_PUBLISHER_ID
-    InstallerUrl: https://github.com/bwiemz/astra-navi-desktop/releases/download/v1.0.0-rc.1/AstraNaviDesktop_1.0.0.0_x64.msix
+    InstallerUrl: https://github.com/bwiemz/astra-navi-desktop/releases/download/v1.0.0-beta.1/AstraNaviDesktop_1.0.0.0_x64.msix
     InstallerSha256: REPLACE_WITH_RELEASE_SHA256_WIN_X64_MSIX
     SignatureSha256: REPLACE_WITH_RELEASE_SIGNATURE_SHA256_WIN_X64_MSIX
   - Architecture: arm64
     InstallerType: msix
     PackageFamilyName: app.astranavi.Desktop_REPLACE_PUBLISHER_ID
-    InstallerUrl: https://github.com/bwiemz/astra-navi-desktop/releases/download/v1.0.0-rc.1/AstraNaviDesktop_1.0.0.0_arm64.msix
+    InstallerUrl: https://github.com/bwiemz/astra-navi-desktop/releases/download/v1.0.0-beta.1/AstraNaviDesktop_1.0.0.0_arm64.msix
     InstallerSha256: REPLACE_WITH_RELEASE_SHA256_WIN_ARM64_MSIX
     SignatureSha256: REPLACE_WITH_RELEASE_SIGNATURE_SHA256_WIN_ARM64_MSIX
 ManifestType: installer

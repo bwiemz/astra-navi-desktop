@@ -13,6 +13,7 @@
  */
 import { existsSync } from "node:fs";
 import { posix, win32 } from "node:path";
+import { announceHostSkip, hiddenForTest, hiddenReason, hostToolRequired } from "./hostTools.ts";
 
 export interface SshTools {
   readonly usable: boolean;
@@ -63,6 +64,10 @@ function firstIn(
 
 /** Finds `sshd` on PATH or in the system folders, and the client tools on PATH. */
 export function findSshTools(deps: FindSshToolsDeps = {}): SshTools {
+  // Only the real probe (no injected `exists`) honours ASTRA_TEST_HIDE_TOOLS.
+  if (deps.exists === undefined && hiddenForTest("sshd")) {
+    return { usable: false, reason: hiddenReason("sshd"), sshd: null };
+  }
   const exists = deps.exists ?? existsSync;
   const path = (deps.platform ?? process.platform) === "win32" ? win32 : posix;
   const onPath = pathDirs(deps.pathEnv ?? process.env["PATH"] ?? "", path);
@@ -90,8 +95,7 @@ export function sshdRequired(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
 ): boolean {
-  const ci = (env["CI"] ?? "").trim().toLowerCase();
-  return platform === "linux" && ci !== "" && ci !== "0" && ci !== "false";
+  return hostToolRequired(env, platform);
 }
 
 /**
@@ -100,9 +104,7 @@ export function sshdRequired(
  */
 export function shouldRunRealSsh(tools: SshTools): boolean {
   if (tools.usable || sshdRequired()) return true;
-  // Straight to stderr: Vitest's default reporter does not show console output of skipped
-  // tests, and a skip nobody sees is how these tests dropped out of CI before.
-  process.stderr.write(`[sshd] skipping tests that need a real SSH server: ${tools.reason}\n`);
+  announceHostSkip("sshd", `no real SSH server for the fleet tests (${tools.reason})`);
   return false;
 }
 

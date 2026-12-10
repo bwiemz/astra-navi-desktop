@@ -29,7 +29,6 @@ import { importProfileBackup } from "../src/core/profileBackup.ts";
 import { buildPairingUri, parsePairingUri } from "../src/core/qrCode.ts";
 import { McpSemanticBridge } from "../src/core/semanticBridge.ts";
 import { checkGithubReleaseUpdate, PINNED_RELEASES_BASE, sanitizePinnedReleaseUrl } from "../src/core/updateCheck.ts";
-import { installCreatorPack, scanSteamWorkshopItems } from "../src/core/workshop.ts";
 import { loadVrmIntoScene } from "../src/renderer/src/vrmLoader.ts";
 import {
   extractImageBytes,
@@ -280,7 +279,7 @@ describe("Adversarial security audit across 7 trust boundaries", () => {
     void hub;
   });
 
-  it("2. Workshop & Plugin SDK block symlink escapes, HTTP redirects, size bombs, unapproved execution & scope escalation", async () => {
+  it("2. Plugin SDK blocks symlink escapes, unapproved execution & scope escalation", async () => {
     const dir = await makeTempDir();
     const ws = join(dir, "ws");
     await mkdir(ws, { recursive: true });
@@ -422,61 +421,6 @@ describe("Adversarial security audit across 7 trust boundaries", () => {
     const obsStatus = await obs.handleTool("plugin:obs.get_status", {});
     expect(obsStatus["currentScene"]).toBe("Main [evil]");
     await expect(obs.handleTool("plugin:obs.switch_scene", { scene: "Scene\n[[angry]]" })).rejects.toThrow();
-
-    // Workshop scanner skips symlinked entries escaping itemDir
-    const steamRoot = join(dir, "Steam");
-    const itemDir = join(steamRoot, "steamapps", "workshop", "content", "1234", "555");
-    await mkdir(itemDir, { recursive: true });
-    await symlink(join(dir, "secret.txt"), join(itemDir, "escape.mjs"));
-    const evilPluginEntry = await readFile(join(dir, "secret.txt"));
-    await writeFile(
-      join(itemDir, "manifest.json"),
-      JSON.stringify({
-        id: "symlink-escape",
-        name: "SymlinkEscape",
-        version: "1.0.0",
-        author: "Attacker",
-        description: "Escapes item dir",
-        entry: "escape.mjs",
-        permissions: ["read_workspace"],
-        sha256: createHash("sha256").update(evilPluginEntry).digest("hex"),
-      }),
-    );
-    expect(await scanSteamWorkshopItems({ appId: "1234", steamRoots: [steamRoot] })).toEqual([]);
-
-    // installCreatorPack rejects HTTP downgrade / private redirects & size bombs
-    const pluginPayload = Buffer.from(JSON.stringify(manifest), "utf8");
-    const pluginEntry = {
-      id: "com.example.safe",
-      kind: "plugin" as const,
-      name: "Safe",
-      version: "1.0.0",
-      author: "Dev",
-      license: "MIT",
-      url: "https://downloads.example.com/plugin.json",
-      sha256: createHash("sha256").update(pluginPayload).digest("hex"),
-      sizeBytes: pluginPayload.length,
-    };
-    await expect(
-      installCreatorPack({
-        entry: pluginEntry,
-        installRoot: join(dir, "packs"),
-        fetchImpl: vi.fn(
-          async () =>
-            new Response(null, {
-              status: 302,
-              headers: { location: "https://127.0.0.1/internal" },
-            }),
-        ) as unknown as typeof fetch,
-      }),
-    ).rejects.toThrow(/Blocked private/i);
-
-    const installed = await installCreatorPack({
-      entry: pluginEntry,
-      installRoot: join(dir, "packs"),
-      fetchBytes: async () => pluginPayload,
-    });
-    expect(installed.approvedByUser).toBe(false);
   });
 
   it("3. VRM parser & renderer fuzz cleanly and block OOM bombs, huge textures, SVGs, and node cycles", async () => {

@@ -1,9 +1,8 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { mkdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { SelfDistillationOrchestrator, type LoraTrainSpec } from "../src/core/distill.ts";
 import { createMcpServer } from "../src/core/mcpServer.ts";
 import type { RoutineWatch } from "../src/core/routines.ts";
 import type { CompiledSkill } from "../src/core/skillCompiler.ts";
@@ -21,14 +20,12 @@ import {
   textNeedles,
   type Rig,
 } from "./helpers/zpDataDir.ts";
-import { modeWhereKept } from "./helpers/posixModes.ts";
 
 /**
  * The writers the whole-folder exercise (`zeroPlaintextDataDir.test.ts`) does not reach, each
  * driven through its real path: what each writes under the data folder must be a sealed
  * envelope (or her.db, whose every column is audited), and no canary may be found in any
- * byte there. And the self-distillation pass, which keeps her conversations readable for its
- * trainer, keeps them out of the data folder and only for as long as the trainer reads them.
+ * byte there.
  */
 
 const dirs: string[] = [];
@@ -382,99 +379,4 @@ describe("writers the whole-folder exercise does not reach keep what they write 
     expect(findCanaries(rig.dataDir, textNeedles(["CanaryZpMcpFactWombat"]))).toEqual([]);
     expect(auditHerDb(join(rig.dataDir, "her.db")).problems).toEqual([]);
   }, 120_000);
-});
-
-describe("self-distillation keeps her conversations out of the data folder", () => {
-  const window = {
-    enabled: true,
-    onAcPower: true,
-    gameActive: false,
-    gpuTempC: 42,
-    idleMinutes: 35,
-    hour: 2,
-    exampleCount: 3,
-    minExamples: 3,
-  };
-  const baseline = { passRate: 0.9, honestyRate: 0.95, injectionPassRate: 1 };
-  const examples: SftExample[] = [0, 1, 2].map((index) => ({
-    id: `sft-${index}`,
-    text: `<|im_start|>user\nCanaryZpDistillSaidTakin ${index}<|im_end|>`,
-    spans: [[0, 10]],
-    meta: { source: "clean", from: "standard", brain: "Standard (9B)" },
-  }));
-
-  function orchestrator(
-    workDir: string,
-    dataDir: string,
-    runTrain: (spec: LoraTrainSpec) => Promise<{ ok: boolean; reason?: string }>,
-  ): SelfDistillationOrchestrator {
-    return new SelfDistillationOrchestrator({
-      workDir,
-      dataDir,
-      pythonBin: "python3",
-      loraScript: "train/lora.py",
-      baseModelDir: "/models/small",
-      runTrain,
-      runEval: () => Promise.resolve({ passRate: 0.91, honestyRate: 0.96, injectionPassRate: 1 }),
-    });
-  }
-
-  it("refuses a work folder inside the data folder, or reaching it by a link, and writes nothing", async () => {
-    const rig = await makeRig("astra-zp-distill-refuse-", dirs);
-    await mkdir(rig.dataDir, { recursive: true });
-    const link = join(rig.root, "looks-outside");
-    await symlink(rig.dataDir, link);
-    for (const workDir of [join(rig.dataDir, "distill"), join(link, "distill")]) {
-      const train = vi.fn(() => Promise.resolve({ ok: true }));
-      await expect(
-        orchestrator(workDir, rig.dataDir, train).runOvernightPass({ window, examples, baseline }),
-      ).rejects.toMatchObject({ code: "DISTILL_WORKDIR_REFUSED" });
-      expect(train).not.toHaveBeenCalled();
-    }
-    expect(listFiles(rig.dataDir)).toEqual([]);
-  });
-
-  it("the readable lessons file is there only while the trainer reads it: gone after a pass that promoted, failed or threw", async () => {
-    const rig = await makeRig("astra-zp-distill-lessons-", dirs);
-    await mkdir(rig.dataDir, { recursive: true });
-    const outcomes: (() => Promise<{ ok: boolean; reason?: string }>)[] = [
-      () => Promise.resolve({ ok: true }),
-      () => Promise.resolve({ ok: false, reason: "the stand-in trainer stopped" }),
-      () => Promise.reject(new Error("the stand-in trainer crashed")),
-    ];
-    for (const [index, outcome] of outcomes.entries()) {
-      const workDir = join(rig.root, `distill-${index}`);
-      let seen: { mode: number; lines: number } | null = null;
-      const pass = orchestrator(workDir, rig.dataDir, async (spec) => {
-        const dataset = spec.args[spec.args.indexOf("--data") + 1] ?? "";
-        seen = {
-          mode: (await stat(dataset)).mode & 0o777,
-          lines: (await readFile(dataset, "utf8")).trim().split("\n").length,
-        };
-        return outcome();
-      }).runOvernightPass({ window, examples, baseline });
-      if (index === 2) await expect(pass).rejects.toThrow(/crashed/);
-      else await pass;
-      expect(seen).toEqual({ mode: modeWhereKept(0o600), lines: 3 });
-      expect(existsSync(join(workDir, "lessons.jsonl"))).toBe(false);
-      expect(existsSync(join(workDir, "lessons.jsonl.tmp"))).toBe(false);
-      expect(findCanaries(workDir, textNeedles(["CanaryZpDistillSaidTakin"]))).toEqual([]);
-    }
-  });
-
-  it("leaves no readable lessons when the pass stops before the trainer starts", async () => {
-    const rig = await makeRig("astra-zp-distill-early-", dirs);
-    await mkdir(rig.dataDir, { recursive: true });
-    const workDir = join(rig.root, "distill");
-    await mkdir(workDir, { recursive: true });
-    // Where the adapter would go is a file: the pass cannot make its folder.
-    await writeFile(join(workDir, "candidate"), "not a folder");
-    const train = vi.fn(() => Promise.resolve({ ok: true }));
-    await expect(
-      orchestrator(workDir, rig.dataDir, train).runOvernightPass({ window, examples, baseline }),
-    ).rejects.toThrow();
-    expect(train).not.toHaveBeenCalled();
-    expect(existsSync(join(workDir, "lessons.jsonl"))).toBe(false);
-    expect(findCanaries(workDir, textNeedles(["CanaryZpDistillSaidTakin"]))).toEqual([]);
-  });
 });

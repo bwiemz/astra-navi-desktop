@@ -517,11 +517,21 @@ describe("PR22 P1: Signed runtime-manifest.json CLI, release workflow, and CI Lu
 
     const ciYml = readFileSync(join(REPO_ROOT, ".github", "workflows", "ci.yml"), "utf8");
     expect(ciYml).toMatch(/sudo apt-get install -y[^\n]*\bluajit\b/);
+    // Live BlueZ/ANCS D-Bus tests (tests/helpers/pythonDbus.ts) run for real in Linux CI.
+    expect(ciYml).toMatch(/sudo apt-get install -y[^\n]*\bpython3-dbus\b[^\n]*\bpython3-gi\b/);
+    expect(ciYml).toContain("node scripts/check-doc-counts.mjs");
 
+    // The LuaJIT gate lives in one helper: present -> run; missing locally -> one skip line;
+    // missing on Linux CI -> fail loudly. Both live-bridge suites go through it.
+    const luajitHelper = readFileSync(join(REPO_ROOT, "tests", "helpers", "luajit.ts"), "utf8");
+    expect(luajitHelper).toContain("export const HAS_LUAJIT");
+    expect(luajitHelper).toContain("hostToolRequired()");
+    const hostTools = readFileSync(join(REPO_ROOT, "tests", "helpers", "hostTools.ts"), "utf8");
+    expect(hostTools).toMatch(/env\[?["'.]?CI/);
     for (const testRel of ["tests/p6MultiIdeBridge.test.ts", "tests/p6QaBlockersRegression.test.ts"]) {
       const src = readFileSync(join(REPO_ROOT, testRel), "utf8");
-      expect(src, `${testRel} should define HAS_LUAJIT`).toContain("HAS_LUAJIT");
-      expect(src, `${testRel} should check CI env`).toContain('process.env["CI"]');
+      expect(src, `${testRel} should gate on helpers/luajit.ts`).toContain('from "./helpers/luajit.ts"');
+      expect(src, `${testRel} should fail loudly in CI when LuaJIT is missing`).toContain("requireLuajit()");
     }
   });
 });

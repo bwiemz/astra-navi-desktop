@@ -13,7 +13,7 @@ import {
   summarizeXdgPortalCapabilities,
   XdgDesktopPortalAdapter,
   type DbusCommandRunner,
-} from "../src/main/xdgPortal.ts";
+} from "../src/core/platform/xdgPortal.ts";
 
 describe("Phase 4.4: Linux xdg-desktop-portal capability prober & adapter", () => {
   it("detects GNOME, Hyprland, Sway, KDE, wlroots, X11, and Flatpak environments accurately", () => {

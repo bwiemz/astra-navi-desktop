@@ -40,6 +40,7 @@ import {
 import { CompanionSenses } from "../src/core/companionSenses.ts";
 import { generateSelfSignedCertPem } from "../src/core/selfSignedCert.ts";
 import { shouldRunPrivateBus, startPrivateBus } from "./helpers/privateBus.ts";
+import { requirePythonDbus, shouldRunPythonDbus } from "./helpers/pythonDbus.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -506,11 +507,15 @@ async function startRawTlsMitmServer(options?: { maxVersion?: "TLSv1.2" | "TLSv1
 // ============================================================================
 
 describe("Phase 6 C-7: Live Persistent D-Bus GATT ANCS (Hot-Attach, Zero busctl, Fail-Closed Gate)", () => {
-  const runLiveBus = shouldRunPrivateBus();
+  // The live tests need a private dbus-daemon AND Python's D-Bus bindings (the ANCS worker and
+  // the mock BlueZ service are both dbus-python + GLib). Missing either skips them locally with
+  // one line saying which; in CI on Linux both are installed and a missing one fails loudly.
+  const runLiveBus = shouldRunPrivateBus() && shouldRunPythonDbus();
 
   it.skipIf(!runLiveBus)(
     "hot-attaches iPhones connecting AFTER startup via InterfacesAdded, writes Control Point over persistent D-Bus with 0 busctl spawns, enforces <50ms handsOff/locked kill, and tears down cleanly",
     async () => {
+      requirePythonDbus();
       const bus = await startPrivateBus();
       cleanups.push(() => bus.stop());
       const mockBluez = await startMockBluezService(bus.address);
@@ -837,6 +842,7 @@ describe("Phase 6 C-7: Live Persistent D-Bus GATT ANCS (Hot-Attach, Zero busctl,
 
     // Case B: Real private dbus-daemon with NO org.bluez service registered
     if (runLiveBus) {
+      requirePythonDbus();
       const bus = await startPrivateBus();
       cleanups.push(() => bus.stop());
       const client = new PersistentDbusGattClient({

@@ -2,7 +2,7 @@
 <!--
   Microsoft Store / MSIX Package Manifest for Astra Navi Desktop
   Canonical App ID: app.astranavi.Desktop
-  Synced with package.json semver: 1.0.0-rc.1 (MSIX 4-part quad: 1.0.0.0)
+  Synced with package.json semver: 1.0.0-beta.1 (MSIX 4-part quad: 1.0.0.0)
   License: MIT
   Privacy: Local-first on-device inference & encrypted local memory; zero telemetry by default.
   Architecture template: build separate x64 and arm64 MSIX packages and bundle into .msixbundle.

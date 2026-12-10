@@ -60,7 +60,7 @@ import {
   validatePluginConnectionAddress,
 } from "../src/core/pluginConnections.ts";
 import { describeRequest } from "../src/core/requestWords.ts";
-import { probeBwrapAvailable } from "../src/core/microSandbox.ts";
+import { bwrapReadyForSuite } from "./helpers/bwrap.ts";
 import { PLUGIN_SANDBOX_MAX_TIMEOUT_MS, PluginSandbox } from "../src/core/pluginSandbox.ts";
 import {
   PluginManifestSchema,
@@ -70,7 +70,7 @@ import {
   type PluginManifest,
 } from "../src/core/pluginSdk.ts";
 
-const bwrapReady = await probeBwrapAvailable();
+const bwrapReady = await bwrapReadyForSuite();
 const cleanups: Array<() => Promise<void>> = [];
 
 afterEach(async () => {
@@ -1858,8 +1858,7 @@ test("sleeps 1.2s then passes", async () => {
     );
   }, 45_000);
 
-  it("Fix 2c (bwrap): passes a >5s real test under 30s sandbox timeout and returns structured timedOut JSON before sandbox kills plugin", async () => {
-    if (!bwrapReady) return;
+  it.skipIf(!bwrapReady)("Fix 2c (bwrap): passes a >5s real test under 30s sandbox timeout and returns structured timedOut JSON before sandbox kills plugin", async () => {
     const dir = await makeTempDir("astra-ide-bwrap-timeout-");
     const wsDir = join(dir, "ws");
     await mkdir(wsDir, { recursive: true });

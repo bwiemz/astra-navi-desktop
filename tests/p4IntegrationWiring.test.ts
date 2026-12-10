@@ -29,7 +29,7 @@ import { SnapshotUndoManager } from "../src/core/snapshotUndo.ts";
 import { defineChatSessionFunction } from "../src/core/toolFunction.ts";
 import { MoonshineV2StreamingGate } from "../src/core/voice/listener.ts";
 import { OnnxVoice } from "../src/core/voice/onnxVoice.ts";
-import { registerAutoUpdater } from "../src/main/autoUpdater.ts";
+import { registerAutoUpdater } from "../src/main/signedUpdater.ts";
 import {
   createLinuxInputRegionBackend,
   LinuxInputRegionController,

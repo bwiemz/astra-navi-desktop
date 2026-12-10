@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { probeBwrapAvailable } from "../src/core/microSandbox.ts";
+import { bwrapReadyForSuite } from "./helpers/bwrap.ts";
 import { PluginSandbox } from "../src/core/pluginSandbox.ts";
 import { signPluginManifest, type PluginPermissionScope } from "../src/core/pluginSdk.ts";
 
@@ -18,7 +18,7 @@ afterEach(async () => {
   }
 });
 
-const bwrapReady = await probeBwrapAvailable();
+const bwrapReady = await bwrapReadyForSuite();
 
 /**
  * Why an entry in a private place is refused. Plugins run only on Linux: on any other system

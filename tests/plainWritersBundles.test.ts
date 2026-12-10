@@ -6,7 +6,6 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HubPinnedRepo } from "../src/core/hubModelPins.ts";
 import type { ReplaySnapshot } from "../src/core/replay.ts";
-import type { SftExample } from "../src/core/trainingExport.ts";
 import type { TransformersEnvLike } from "../src/core/verifiedHub.ts";
 import { plantDecoyLink } from "./helpers/decoyLink.ts";
 import { gitBlobSha1Hex, sha256Hex } from "./helpers/pinnedFiles.ts";
@@ -33,7 +32,6 @@ const { runBootstrapTask } = await import("../src/core/bootstrap.ts");
 const { openSignedCharacterBundle, packSignedCharacterBundle } =
   await import("../src/core/characterBundle.ts");
 const { saveReplayBundle, loadReplayBundle } = await import("../src/core/replay.ts");
-const { SelfDistillationOrchestrator } = await import("../src/core/distill.ts");
 const { downloadModelResumable, openModelBundle, packModel } =
   await import("../src/core/modelBundle.ts");
 const { downloadPinnedFiles } = await import("../src/core/verifiedHub.ts");
@@ -219,84 +217,6 @@ describe("a replay bundle (replay.ts)", () => {
     expect(await untouched()).toBe(true);
     expect((await loadReplayBundle(file)).map((snap) => snap.id)).toEqual(["turn-1"]);
     await expectMode(file, 0o600);
-  });
-});
-
-describe("the lessons the overnight trainer reads (distill.ts)", () => {
-  const examples: SftExample[] = Array.from({ length: 3 }, (_, i) => ({
-    id: `sft-${i}`,
-    text: `<|im_start|>user\nhi ${i}<|im_end|>\n<|im_start|>assistant\nhello<|im_end|>`,
-    spans: [[30, 35]],
-    meta: { source: "clean", from: "standard", brain: "Standard (9B)" },
-  }));
-
-  /** Runs one pass in `workDir`; returns the lessons as the trainer read them. */
-  async function pass(workDir: string): Promise<string[]> {
-    const dataDir = join(dir, "data");
-    await mkdir(dataDir, { recursive: true });
-    let read: string[] = [];
-    const orchestrator = new SelfDistillationOrchestrator({
-      workDir,
-      dataDir,
-      pythonBin: "python3",
-      loraScript: "train/lora.py",
-      baseModelDir: join(dir, "base"),
-      runTrain: async () => {
-        read = (await readFile(join(workDir, "lessons.jsonl"), "utf8")).trim().split("\n");
-        await expectMode(join(workDir, "lessons.jsonl"), 0o600);
-        return { ok: true };
-      },
-      runEval: async () => ({ passRate: 0.91, honestyRate: 0.96, injectionPassRate: 1.0 }),
-    });
-    const result = await orchestrator.runOvernightPass({
-      window: {
-        enabled: true,
-        onAcPower: true,
-        gameActive: false,
-        gpuTempC: 42,
-        idleMinutes: 35,
-        hour: 2,
-        exampleCount: examples.length,
-        minExamples: examples.length,
-      },
-      examples,
-      baseline: { passRate: 0.9, honestyRate: 0.95, injectionPassRate: 1.0 },
-    });
-    expect(result.ran).toBe(true);
-    return read;
-  }
-
-  it("are written though Windows refuses their rename for a moment", async () => {
-    const workDir = join(dir, "work");
-    onWindows();
-    refuseRenamesOnto(/lessons\.jsonl$/, 1);
-    const read = await pass(workDir);
-    expect(renameRefusals().refused).toBeGreaterThanOrEqual(1);
-    expect(read).toHaveLength(examples.length);
-  });
-
-  it("are never written through a link at the temporary name they once used", async () => {
-    const workDir = join(dir, "work");
-    await mkdir(workDir, { recursive: true });
-    const { untouched } = await plantDecoyLink(join(workDir, "lessons.jsonl.tmp"), dir);
-    const read = await pass(workDir);
-    expect(await untouched()).toBe(true);
-    expect(read).toHaveLength(examples.length);
-    // The link at that old name is removed, as that name's file always was.
-    expect(await readdir(workDir)).not.toContain("lessons.jsonl.tmp");
-  });
-
-  it("leave nothing of a write that never finished in the work folder", async () => {
-    const workDir = join(dir, "work");
-    await mkdir(workDir, { recursive: true });
-    // What a crash in the middle of a write leaves: the writer's temporary file, at a random
-    // name no later pass writes again. Another file there is not the lessons', and stays.
-    await writeFile(join(workDir, "lessons.jsonl.0123456789abcdef.tmp"), "her words\n");
-    await writeFile(join(workDir, "notes.tmp"), "not the lessons\n");
-    await pass(workDir);
-    const left = (await readdir(workDir)).filter((name) => name.startsWith("lessons"));
-    expect(left).toEqual([]);
-    expect(await readFile(join(workDir, "notes.tmp"), "utf8")).toBe("not the lessons\n");
   });
 });
 
