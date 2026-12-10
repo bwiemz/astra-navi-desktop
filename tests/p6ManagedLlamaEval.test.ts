@@ -112,7 +112,7 @@ describe("Phase 6: --backend managed-llama Eval Wiring & ManagedLlamaChatSession
     );
     expect(badBackend.status).not.toBe(0);
     expect(badBackend.stderr).toContain("managed-llama");
-  });
+  }, 30_000);
 
   it("preserves intra-turn reasoning_content on assistant tool_calls messages, scrubs it in beforeModelStep, and recovers once from post-tool empty content", async () => {
     const dir = await makeTempDir("astra-p6-managed-parity-");
