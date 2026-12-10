@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -30,14 +29,9 @@ import {
   type OscPacket,
 } from "../src/core/vmcBridge.ts";
 import {
-  buildMagneticChatCspHeader,
   computeMagneticSnapBounds,
-  MAGNETIC_CHAT_CSP,
-  MagneticChatWindow,
-  type MagneticChatBrowserWindowLike,
   type MagneticDisplayWorkArea,
-} from "../src/main/magneticChatWindow.ts";
-import { isWebContentsGuarded } from "../src/main/windowSecurity.ts";
+} from "../src/shared/magneticChatSnap.ts";
 import {
   BUNDLED_SAMPLE_2D_RIG_ID,
   RIG_2D_EXPRESSIONS,
@@ -88,10 +82,6 @@ async function makeTempDir(prefix = "astra-p5-stage-"): Promise<string> {
 
 async function importRendererMod<T>(relPath: string): Promise<T> {
   return (await import(/* @vite-ignore */ join(ROOT, relPath))) as T;
-}
-
-function sha256Hex(bytes: Uint8Array): string {
-  return createHash("sha256").update(bytes).digest("hex");
 }
 
 function makeMockCanvas(id = "stage") {
@@ -210,7 +200,7 @@ function collectFloatsAndAddresses(
   }
 }
 
-describe("Phase 5 Track p5-stage-fx-vmc (EM-1B / EM-3 / EM-4B / EM-5b / EM-6 / EM-7B / EM-8)", () => {
+describe("Phase 5 Track p5-stage-fx-vmc (EM-1B / EM-4B / EM-5b / EM-6 / EM-7B / EM-8)", () => {
   // =========================================================================
   // 1. EM-1B + EM-6: MToon 1.0 Parity, Eye-Highlight Parallax, Cortana FX, Opt-In WebGPU, Zero-GC Verlet, 120 Hz
   // =========================================================================
@@ -609,192 +599,9 @@ describe("Phase 5 Track p5-stage-fx-vmc (EM-1B / EM-3 / EM-4B / EM-5b / EM-6 / E
   });
 
   // =========================================================================
-  // 2. EM-3: 0-VRAM WASM SIMD Local Face Tracker
+  // 3. EM-4B: In-Stage Multi-Monitor MagneticChat (EM-3 face tracking: tests/p2WebcamFaceTracking.test.ts)
   // =========================================================================
-  describe("EM-3: 0-VRAM WASM SIMD Face Tracker (SHA-256 Pinning, Privacy Boundary & <50ms Teardown)", () => {
-    it("verifies pinned UltraFace/BlazeFace SHA-256 assets, blocks unverified auto-downloads, emits scalar-only quantized rig frames, and tears down tracks in <50ms on handsOff & vault lock", async () => {
-      const ftMod = await importRendererMod<{
-        FACE_TRACKER_MODEL_SPECS: Record<
-          string,
-          { license: string; vramBytes: number; executionProvider: string; defaultPinnedSha256: string }
-        >;
-        assertScalarOnlyRigPayload: (payload: unknown) => boolean;
-        verifyFaceTrackerAssetPin: (input: Record<string, unknown>) => Promise<{
-          ok: boolean;
-          code: string;
-        }>;
-        WasmFaceTracker: new (opts?: Record<string, unknown>) => {
-          start(override?: Record<string, unknown>): Promise<{ ok: boolean; pinCheck: { ok: boolean; code: string } | null }>;
-          attachMediaStream(stream: unknown): boolean;
-          processRgbaFrame(rgba: Uint8Array, w: number, h: number, ts?: number): Promise<{
-            backend: string;
-            vramBytes: number;
-            faceDetected: boolean;
-            gazeX: number;
-            gazeY: number;
-            blendshapes: Record<string, number>;
-          } | null>;
-          setHandsOff(active: boolean): { ok: true; reason: string; stoppedTracks: number; zeroedBytes: number; teardownMs: number } | null;
-          setVaultLocked(locked: boolean): { ok: true; reason: string; stoppedTracks: number; zeroedBytes: number; teardownMs: number } | null;
-          getStatus(): { running: boolean; vramBytes: number; weightsVerified: boolean; activeCameraTracks: number };
-          dispose(): void;
-        };
-      }>("src/renderer/src/faceTracker.ts");
-
-      // Check model licenses & 0-VRAM WASM contract
-      expect(ftMod.FACE_TRACKER_MODEL_SPECS["ultraface-rfb-320"]?.license).toBe("MIT");
-      expect(ftMod.FACE_TRACKER_MODEL_SPECS["blazeface-short-range"]?.license).toBe("Apache-2.0");
-      expect(ftMod.FACE_TRACKER_MODEL_SPECS["ultraface-rfb-320"]?.vramBytes).toBe(0);
-      expect(ftMod.FACE_TRACKER_MODEL_SPECS["blazeface-short-range"]?.executionProvider).toBe("wasm");
-
-      const modelBytes = new Uint8Array([0x08, 0x07, 0x12, 0x20, 0x42, 0x6c, 0x61, 0x7a, 0x65]);
-      const wasmBytes = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
-      const validModelSha = sha256Hex(modelBytes);
-      const validWasmSha = sha256Hex(wasmBytes);
-
-      // Rejects remote auto-download URLs fail-closed
-      expect(
-        (
-          await ftMod.verifyFaceTrackerAssetPin({
-            modelId: "ultraface-rfb-320",
-            sourceUri: "https://huggingface.co/onnxmodelzoo/version-RFB-320/resolve/main/model.onnx",
-            weightsBytes: modelBytes,
-            expectedSha256: validModelSha,
-          })
-        ).code,
-      ).toBe("auto-download-blocked");
-
-      // Rejects unverified placeholder digest & mismatched SHA-256
-      expect(
-        (
-          await ftMod.verifyFaceTrackerAssetPin({
-            modelId: "ultraface-rfb-320",
-            weightsBytes: modelBytes,
-            expectedSha256: ftMod.FACE_TRACKER_MODEL_SPECS["ultraface-rfb-320"]?.defaultPinnedSha256,
-          })
-        ).code,
-      ).toBe("unverified-placeholder-pin");
-      expect(
-        (
-          await ftMod.verifyFaceTrackerAssetPin({
-            modelId: "blazeface-short-range",
-            weightsBytes: modelBytes,
-            expectedSha256: "f".repeat(64),
-          })
-        ).code,
-      ).toBe("sha256-mismatch");
-
-      // Rejects tampered WASM SIMD runtime binary
-      expect(
-        (
-          await ftMod.verifyFaceTrackerAssetPin({
-            modelId: "blazeface-short-range",
-            weightsBytes: modelBytes,
-            expectedSha256: validModelSha,
-            wasmRuntimeBytes: wasmBytes,
-            expectedWasmSha256: "0".repeat(64),
-          })
-        ).code,
-      ).toBe("wasm-sha256-mismatch");
-
-      // Accepts verified local BlazeFace ONNX + WASM SIMD runtime pin with strictly 0 VRAM
-      let observedExecProvider: readonly string[] = [];
-      let observedVram = -1;
-      const emitted: unknown[] = [];
-
-      const tracker = new ftMod.WasmFaceTracker({
-        modelId: "blazeface-short-range",
-        onRigFrame: (frame: unknown) => emitted.push(frame),
-        createWasmSimdSession: async (
-          _weights: Uint8Array,
-          _id: string,
-          execCfg: { executionProviders: readonly string[]; vramBytes: number; simd: boolean },
-        ) => {
-          observedExecProvider = execCfg.executionProviders;
-          observedVram = execCfg.vramBytes;
-          expect(execCfg.simd).toBe(true);
-          return {
-            run: async () => ({
-              scores: { data: new Float32Array([0.05, 0.94]), dims: [1, 1, 2] },
-              boxes: { data: new Float32Array([0.32, 0.24, 0.62, 0.64]), dims: [1, 1, 4] },
-              keypoints: {
-                data: new Float32Array([0.41, 0.39, 0.53, 0.4, 0, 0, 0, 0, 0, 0, 0, 0]),
-                dims: [1, 1, 12],
-              },
-            }),
-          };
-        },
-      });
-      cleanups.push(() => tracker.dispose());
-
-      const startRes = await tracker.start({
-        consentGranted: true,
-        weightsBytes: modelBytes,
-        expectedSha256: validModelSha,
-        wasmRuntimeBytes: wasmBytes,
-        expectedWasmSha256: validWasmSha,
-      });
-      expect(startRes.ok).toBe(true);
-      expect(startRes.pinCheck?.code).toBe("verified");
-      expect(observedExecProvider).toEqual(["wasm"]);
-      expect(observedVram).toBe(0);
-      expect(tracker.getStatus().weightsVerified).toBe(true);
-
-      // Raw RGBA frame stays strictly in renderer memory, gets zeroed immediately, and emits ONLY quantized scalars
-      const rgba = new Uint8Array(64 * 48 * 4).fill(180);
-      const rigFrame = await tracker.processRgbaFrame(rgba, 64, 48, 1000);
-      expect(rgba.every((b) => b === 0)).toBe(true); // caller buffer zeroed immediately!
-      expect(rigFrame).not.toBeNull();
-      expect(rigFrame?.backend).toBe("wasm-simd-onnx");
-      expect(rigFrame?.vramBytes).toBe(0);
-      expect(rigFrame?.faceDetected).toBe(true);
-      expect(ftMod.assertScalarOnlyRigPayload(rigFrame)).toBe(true);
-      expect(ftMod.assertScalarOnlyRigPayload({ ...rigFrame, leakedFrame: new Uint8Array(4) })).toBe(false);
-      expect(emitted).toHaveLength(1);
-
-      // Attach live MediaStream tracks -> instant <50ms teardown on handsOff
-      const makeTrack = () => {
-        const t = {
-          readyState: "live" as "live" | "ended",
-          stopped: 0,
-          stop() {
-            t.stopped += 1;
-            t.readyState = "ended";
-          },
-        };
-        return t;
-      };
-      const t1 = makeTrack();
-      expect(tracker.attachMediaStream({ getTracks: () => [t1] })).toBe(true);
-      const handsOffReceipt = tracker.setHandsOff(true);
-      expect(handsOffReceipt?.reason).toBe("hands-off");
-      expect(handsOffReceipt?.stoppedTracks).toBe(1);
-      expect(t1.stopped).toBe(1);
-      expect(handsOffReceipt?.teardownMs).toBeLessThan(50);
-      expect(tracker.getStatus().running).toBe(false);
-      expect(tracker.getStatus().activeCameraTracks).toBe(0);
-
-      // Re-start after clearing handsOff -> instant <50ms teardown on vault lock
-      tracker.setHandsOff(false);
-      await tracker.start({
-        consentGranted: true,
-        weightsBytes: modelBytes,
-        expectedSha256: validModelSha,
-      });
-      const t2 = makeTrack();
-      expect(tracker.attachMediaStream({ getTracks: () => [t2] })).toBe(true);
-      const vaultReceipt = tracker.setVaultLocked(true);
-      expect(vaultReceipt?.reason).toBe("vault-locked");
-      expect(vaultReceipt?.stoppedTracks).toBe(1);
-      expect(t2.stopped).toBe(1);
-      expect(vaultReceipt?.teardownMs).toBeLessThan(50);
-    });
-  });
-
-  // =========================================================================
-  // 3. EM-4B: Detachable Multi-Monitor MagneticChat
-  // =========================================================================
-  describe("EM-4B: Detachable Multi-Monitor MagneticChat Window & Mixed-DPI Snap Math", () => {
+  describe("EM-4B: In-Stage Multi-Monitor MagneticChat & Mixed-DPI Snap Math", () => {
     const MIXED_DPI_DISPLAYS: readonly MagneticDisplayWorkArea[] = [
       // Left 1080p @ 100% with 40px taskbar at bottom
       { id: "left-1080p", x: -1920, y: 0, width: 1920, height: 1040, scaleFactor: 1.0, primary: false },
@@ -856,98 +663,6 @@ describe("Phase 5 Track p5-stage-fx-vmc (EM-1B / EM-3 / EM-4B / EM-5b / EM-6 / E
       expect(recovered.displayId).toBe("primary-150");
       expect(recovered.bounds.x + recovered.bounds.width).toBeLessThanOrEqual(1706);
       expect(recovered.bounds.y + recovered.bounds.height).toBeLessThanOrEqual(920);
-    });
-
-    it("enforces buildHardenedWebPreferences, strict CSP, and navigation guards on MagneticChatWindow", () => {
-      let capturedOpts: Record<string, unknown> | null = null;
-      let loadedUrl = "";
-      let destroyed = false;
-      let currentBounds = { x: 0, y: 0, width: 360, height: 460 };
-      const wcEvents = new Map<string, (...args: unknown[]) => void>();
-      const openHandlers: Array<() => { action: "deny" }> = [];
-
-      const fakeWebContents = {
-        send: vi.fn(),
-        setWindowOpenHandler(fn: () => { action: "deny" }) {
-          openHandlers.push(fn);
-        },
-        on(event: string, fn: (...args: unknown[]) => void) {
-          wcEvents.set(event, fn);
-        },
-      };
-
-      const fakeWin: MagneticChatBrowserWindowLike = {
-        webContents: fakeWebContents,
-        isDestroyed: () => destroyed,
-        setBounds: (b) => {
-          currentBounds = { ...b };
-        },
-        getBounds: () => ({ ...currentBounds }),
-        setAlwaysOnTop: vi.fn(),
-        show: vi.fn(),
-        showInactive: vi.fn(),
-        hide: vi.fn(),
-        close: vi.fn(),
-        destroy: () => {
-          destroyed = true;
-        },
-        once: vi.fn(),
-        on: vi.fn(),
-        loadURL: (url) => {
-          loadedUrl = url;
-        },
-      };
-
-      const chatWin = new MagneticChatWindow({
-        appOrigin: "astranavi://app",
-        isPackaged: true,
-        getDisplays: () => MIXED_DPI_DISPLAYS,
-        createWindow: (opts) => {
-          capturedOpts = opts;
-          return fakeWin;
-        },
-      });
-      cleanups.push(() => chatWin.dispose());
-
-      const snap = chatWin.openDetached({
-        chatBounds: { x: 500, y: 200, width: 360, height: 460 },
-        stageBounds: { x: 900, y: 200, width: 320, height: 480 },
-        preferredStageEdge: "left",
-      });
-
-      expect(snap.snapped).toBe(true);
-      expect(chatWin.hasWindow).toBe(true);
-      expect(loadedUrl).toBe("astranavi://app/index.html?view=magnetic-chat");
-
-      // Hardened webPreferences verification
-      const wp = (capturedOpts as Record<string, unknown> | null)?.["webPreferences"] as Record<
-        string,
-        unknown
-      >;
-      expect(wp["contextIsolation"]).toBe(true);
-      expect(wp["nodeIntegration"]).toBe(false);
-      expect(wp["sandbox"]).toBe(true);
-      expect(wp["webSecurity"]).toBe(true);
-      expect(wp["webviewTag"]).toBe(false);
-      expect(wp["allowRunningInsecureContent"]).toBe(false);
-      expect(wp["navigateOnDragDrop"]).toBe(false);
-      expect(wp["devTools"]).toBe(false);
-
-      // Strict CSP + navigation guards verified
-      expect(buildMagneticChatCspHeader()).toBe(MAGNETIC_CHAT_CSP);
-      expect(MAGNETIC_CHAT_CSP).toContain("default-src 'none'");
-      expect(MAGNETIC_CHAT_CSP).toContain("script-src 'self'");
-      expect(MAGNETIC_CHAT_CSP).toContain("object-src 'none'");
-      expect(isWebContentsGuarded(fakeWebContents)).toBe(true);
-      expect(openHandlers[0]?.()).toEqual({ action: "deny" });
-
-      const navPrevented = vi.fn();
-      wcEvents.get("will-navigate")?.({ preventDefault: navPrevented }, "https://evil.example/phish");
-      expect(navPrevented).toHaveBeenCalledTimes(1);
-
-      chatWin.reattach();
-      expect(chatWin.hasWindow).toBe(false);
-      expect(destroyed).toBe(true);
     });
   });
 

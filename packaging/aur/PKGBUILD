@@ -3,8 +3,8 @@
 # Local-first AI desktop companion (MIT). Zero telemetry by default; no bundled multi-GB models.
 
 pkgname=astra-navi-desktop
-_upstream_ver='1.0.0-rc.1'
-pkgver=1.0.0.rc.1
+_upstream_ver='1.0.0-beta.1'
+pkgver=1.0.0.beta.1
 pkgrel=1
 pkgdesc='Local-first AI desktop companion with 3D VRM/MMD avatar, encrypted local memory, and explicit permission gating'
 arch=('x86_64' 'aarch64')

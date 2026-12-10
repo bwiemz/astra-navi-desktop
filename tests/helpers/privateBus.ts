@@ -12,6 +12,7 @@ import { existsSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
+import { announceHostSkip, hiddenForTest, hostToolRequired } from "./hostTools.ts";
 
 export interface PrivateBus {
   /** The bus's address, for `DBUS_SESSION_BUS_ADDRESS`. */
@@ -23,6 +24,7 @@ const SYSTEM_DIRS = ["/usr/bin", "/bin", "/usr/local/bin"];
 
 /** The `dbus-daemon` program, on PATH or in the usual folders, or null. */
 export function findDbusDaemon(pathEnv: string = process.env["PATH"] ?? ""): string | null {
+  if (hiddenForTest("dbus-daemon")) return null;
   const dirs = [...pathEnv.split(delimiter).filter((dir) => isAbsolute(dir)), ...SYSTEM_DIRS];
   for (const dir of new Set(dirs)) {
     const candidate = join(dir, "dbus-daemon");
@@ -33,18 +35,18 @@ export function findDbusDaemon(pathEnv: string = process.env["PATH"] ?? ""): str
 
 /** True where a test that needs a private bus must fail rather than skip: CI on Linux. */
 export function privateBusRequired(env: NodeJS.ProcessEnv = process.env): boolean {
-  const ci = (env["CI"] ?? "").trim().toLowerCase();
-  return process.platform === "linux" && ci !== "" && ci !== "0" && ci !== "false";
+  return hostToolRequired(env);
 }
 
 /** Whether the private-bus tests run at all here. Prints why when not. */
 export function shouldRunPrivateBus(): boolean {
   if (process.platform === "linux" && findDbusDaemon() !== null) return true;
   if (privateBusRequired()) return true;
-  process.stderr.write(
-    `[dbus] skipping tests that need a private session bus: ${
-      process.platform === "linux" ? "dbus-daemon is not installed" : "not Linux"
-    }\n`,
+  announceHostSkip(
+    "dbus",
+    process.platform === "linux"
+      ? "dbus-daemon not installed (needed for a private session bus)"
+      : `no private session bus on ${process.platform} (Linux-only)`,
   );
   return false;
 }

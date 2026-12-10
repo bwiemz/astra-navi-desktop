@@ -3,11 +3,12 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { buildBwrapArgs, probeBwrapAvailable, runBwrapCommand } from "../src/core/microSandbox.ts";
+import { buildBwrapArgs, runBwrapCommand } from "../src/core/microSandbox.ts";
+import { bwrapReadyForSuite } from "./helpers/bwrap.ts";
 import { isSetuidBwrap, PluginSandbox } from "../src/core/pluginSandbox.ts";
 import { signPluginManifest, type PluginPermissionScope } from "../src/core/pluginSdk.ts";
 
-const bwrapReady = await probeBwrapAvailable();
+const bwrapReady = await bwrapReadyForSuite();
 const cleanups: Array<() => Promise<void>> = [];
 
 afterEach(async () => {

@@ -232,9 +232,11 @@ export interface MobileServiceState {
 }
 
 /**
- * Cross-platform mobile runtime parity contract implemented by `BridgeMobileRuntimeAdapter`
- * for Android (`phone-app`) and iOS (`ios-app`), keeping biometric key sealing, pinned LAN
- * station discovery, camera borrow, 16 kHz PTT, offline outbox, and alert polling typed.
+ * Cross-platform mobile runtime parity contract for the Android (`phone-app`) and iOS
+ * (`ios-app`) companions, keeping biometric key sealing, pinned LAN station discovery, camera
+ * borrow, 16 kHz PTT, offline outbox, and alert polling typed. The E2E suites drive her Station
+ * with a TypeScript implementation of it (`tests/helpers/mobileStandIn.ts`); the desktop itself
+ * ships none.
  */
 export interface MobileRuntimeAdapter {
   readonly platform: MobilePlatformName;

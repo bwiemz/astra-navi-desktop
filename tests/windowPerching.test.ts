@@ -614,7 +614,7 @@ describe("WindowPerchController — safety gates, privacy exclusions, click-thro
   });
 });
 
-describe.skipIf(!shouldRunPrivateBus)(
+describe.skipIf(!shouldRunPrivateBus())(
   "KwinPerchBridge + perchHelperScript on a private session D-Bus (real KDE Plasma 6 Wayland protocol)",
   () => {
     let privateBus: PrivateBus | null = null;

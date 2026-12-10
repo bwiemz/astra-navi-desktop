@@ -1,3 +1,11 @@
+/**
+ * Phone-client stand-in for the E2E suites: a TypeScript model of what the Android
+ * (`phone-app/`) and iOS (`ios-app/`) companions do against her Station (private-LAN/pinned
+ * target checks, the offline outbox, camera borrow, approval IDs). It is test code only: the
+ * desktop never loads it, so it lives here rather than under `src/` (see
+ * `tests/noUnreferencedModules.test.ts`). It implements `MobileRuntimeAdapter` from
+ * `src/core/platform/adapter.ts` so the contract stays type-checked.
+ */
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { isIP } from "node:net";
 import type {
@@ -12,7 +20,7 @@ import type {
   MobileRuntimeAdapter,
   MobileServiceState,
   MobileVoiceCapture,
-} from "./adapter.ts";
+} from "../../src/core/platform/adapter.ts";
 
 const MAX_OUTBOX_ITEMS = 25;
 const SHA256_HEX_RE = /^[0-9A-Fa-f]{64}$/;

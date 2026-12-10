@@ -127,7 +127,8 @@ export const CONTRACT_TARGETS = {
     key: "mobilePlatform",
     milestone: "M1",
     contractName: "MobileRuntimeAdapter",
-    relPath: "src/core/platform/mobile.ts",
+    // A phone-client stand-in for the Android/iOS companions (not shipped desktop code).
+    relPath: "tests/helpers/mobileStandIn.ts",
     kind: "module",
     requiredExports: ["BridgeMobileRuntimeAdapter", "createMobileRuntimeAdapter"],
   },

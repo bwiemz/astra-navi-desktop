@@ -31,12 +31,15 @@ import {
 } from "../src/core/wasmWorkflowRunner.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import {
-  MagneticChatWindow,
-  type MagneticChatBrowserWindowLike,
-} from "../src/main/magneticChatWindow.ts";
-import type { NativeThemeLike, WindowsBackdropMaterial } from "../src/main/nativeSurfaces.ts";
+  attachNativeSurfaceController,
+  type NativeThemeLike,
+  type WindowsBackdropMaterial,
+} from "../src/main/nativeSurfaces.ts";
 import { SettingsPatchSchema } from "../src/main/settingsSchema.ts";
-import { ALL_OPENAI_SERVER_PRESET_IDS, OPENAI_SERVER_PRESETS } from "../src/shared/openaiPresets.ts";
+import {
+  ALL_OPENAI_SERVER_PRESET_IDS,
+  OPENAI_SERVER_PRESETS,
+} from "../src/shared/openaiPresets.ts";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -81,89 +84,75 @@ describe("Phase 6 Stage 2 Integration Wiring", () => {
     expect(patch.inference?.preset).toBe("vllm-omni");
   });
 
-  it("wires attachNativeSurfaceController strictly to Settings & MagneticChat chrome windows and never transparent overlays", async () => {
+  it("wires attachNativeSurfaceController strictly to the Settings chrome window and never transparent overlays", async () => {
     const fakeTheme = new FakeNativeTheme();
     const materialCalls: WindowsBackdropMaterial[] = [];
-    let destroyed = false;
     const winEmitter = new EventEmitter();
-    let currentBounds = { x: 0, y: 0, width: 360, height: 460 };
-
-    const fakeWin: MagneticChatBrowserWindowLike = {
-      webContents: {
-        send: vi.fn(),
-        setWindowOpenHandler: vi.fn(),
-        on: vi.fn(),
-      },
-      isDestroyed: () => destroyed,
-      setBounds: (b) => {
-        currentBounds = { ...b };
-      },
-      getBounds: () => ({ ...currentBounds }),
-      setAlwaysOnTop: vi.fn(),
-      show: vi.fn(),
-      showInactive: vi.fn(),
-      hide: vi.fn(),
-      close: vi.fn(),
-      destroy: () => {
-        destroyed = true;
-        winEmitter.emit("closed");
-      },
-      once: (event, listener) => winEmitter.once(event, listener),
-      on: (event, listener) => winEmitter.on(event, listener),
-      off: (event, listener) => winEmitter.off(event, listener),
-      setBackgroundMaterial: (mat) => {
+    const fakeWin = {
+      isDestroyed: () => false,
+      setBackgroundMaterial: (mat: WindowsBackdropMaterial) => {
         materialCalls.push(mat);
       },
-      loadURL: vi.fn(),
+      once: (event: "closed", listener: () => void) => winEmitter.once(event, listener),
+      off: (event: "closed", listener: () => void) => winEmitter.off(event, listener),
     };
 
-    const chatWin = new MagneticChatWindow({
-      appOrigin: "astranavi://app",
-      isPackaged: true,
-      getDisplays: () => [
-        { id: "primary", x: 0, y: 0, width: 1920, height: 1040, scaleFactor: 1, primary: true },
-      ],
-      createWindow: () => fakeWin,
-      nativeSurfaceOptions: {
-        platform: "win32",
-        release: "10.0.22621",
-        nativeTheme: fakeTheme,
-      },
+    const surface = attachNativeSurfaceController(fakeWin, {
+      windowRole: "settings",
+      isTransparentOverlay: false,
+      platform: "win32",
+      release: "10.0.22621",
+      nativeTheme: fakeTheme,
+      preferredWindowsMaterial: "acrylic",
     });
-    cleanups.push(() => chatWin.dispose());
+    cleanups.push(() => surface.dispose());
 
-    chatWin.openDetached({
-      chatBounds: { x: 400, y: 120, width: 360, height: 460 },
-      stageBounds: { x: 800, y: 120, width: 320, height: 480 },
-      preferredStageEdge: "left",
-    });
-
-    expect(chatWin.getNativeSurfaceState()?.applied).toBe("win32-material");
-    expect(chatWin.getNativeSurfaceState()?.material).toBe("acrylic");
+    expect(surface.getState().applied).toBe("win32-material");
+    expect(surface.getState().material).toBe("acrylic");
     expect(fakeTheme.listenerCount("updated")).toBe(1);
 
     // Honors prefersReducedTransparency reactively
     fakeTheme.prefersReducedTransparency = true;
     fakeTheme.emit("updated");
-    expect(chatWin.getNativeSurfaceState()?.applied).toBe("downgraded");
-    expect(chatWin.getNativeSurfaceState()?.reason).toBe("prefers-reduced-transparency");
+    expect(surface.getState().applied).toBe("downgraded");
+    expect(surface.getState().reason).toBe("prefers-reduced-transparency");
 
     fakeTheme.prefersReducedTransparency = false;
     fakeTheme.emit("updated");
-    expect(chatWin.getNativeSurfaceState()?.applied).toBe("win32-material");
+    expect(surface.getState().applied).toBe("win32-material");
 
     // Honors GameMode yield
-    chatWin.setGameModeYield(true);
-    expect(chatWin.getNativeSurfaceState()?.reason).toBe("game-mode-yield");
+    surface.setGameModeYield(true);
+    expect(surface.getState().reason).toBe("game-mode-yield");
     expect(materialCalls.at(-1)).toBe("none");
 
-    chatWin.setGameModeYield(false);
-    expect(chatWin.getNativeSurfaceState()?.material).toBe("acrylic");
+    surface.setGameModeYield(false);
+    expect(surface.getState().material).toBe("acrylic");
 
     // Disposes cleanly with zero leaked nativeTheme listeners
-    chatWin.dispose();
+    surface.dispose();
     expect(fakeTheme.listenerCount("updated")).toBe(0);
-    expect(chatWin.getNativeSurfaceState()).toBeNull();
+    expect(surface.isDisposed()).toBe(true);
+
+    // A transparent overlay is refused up front: no material, no theme listener.
+    const overlayCalls: WindowsBackdropMaterial[] = [];
+    const overlay = attachNativeSurfaceController(
+      {
+        isDestroyed: () => false,
+        setBackgroundMaterial: (mat: WindowsBackdropMaterial) => overlayCalls.push(mat),
+      },
+      {
+        windowRole: "stage",
+        isTransparentOverlay: true,
+        platform: "win32",
+        release: "10.0.22621",
+        nativeTheme: fakeTheme,
+      },
+    );
+    expect(overlay.getState().applied).not.toBe("win32-material");
+    expect(overlayCalls.filter((m) => m !== "none")).toEqual([]);
+    expect(fakeTheme.listenerCount("updated")).toBe(0);
+    overlay.dispose();
 
     // Settings chrome attaches native surface; transparent overlays strictly refuse / omit it
     const settingsIpcSrc = await readFile(join(REPO_ROOT, "src/main/settingsIpc.ts"), "utf8");
@@ -214,14 +203,21 @@ describe("Phase 6 Stage 2 Integration Wiring", () => {
     const runPromise = runner.run({
       id: "wf-handsoff-wire",
       steps: [
-        { id: "wait-step", pluginId: "test-plugin", action: "noop", capabilities: ["pure_compute"] },
+        {
+          id: "wait-step",
+          pluginId: "test-plugin",
+          action: "noop",
+          capabilities: ["pure_compute"],
+        },
       ],
     });
     await stepStarted;
 
     // Wrap config.update to prove workflow abort fires synchronously before disk fsync settles.
     const cfg = (
-      daemon as unknown as { config: { update: (patch: Record<string, unknown>) => Promise<unknown> } }
+      daemon as unknown as {
+        config: { update: (patch: Record<string, unknown>) => Promise<unknown> };
+      }
     ).config;
     const origUpdate = cfg.update.bind(cfg);
     cfg.update = async (patch) => {
@@ -342,7 +338,9 @@ describe("Phase 6 Stage 3 Integration Wiring", () => {
     });
 
     const cfg = (
-      daemon as unknown as { config: { update: (patch: Record<string, unknown>) => Promise<unknown> } }
+      daemon as unknown as {
+        config: { update: (patch: Record<string, unknown>) => Promise<unknown> };
+      }
     ).config;
     const origUpdate = cfg.update.bind(cfg);
     cfg.update = async (patch) => {

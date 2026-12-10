@@ -52,8 +52,11 @@ import {
   registerAutoUpdater,
   verifyOsNativeSignature,
   type UpdateInhibitorKind,
-} from "../src/main/autoUpdater.ts";
+} from "../src/main/signedUpdater.ts";
+import { pythonImportsGate } from "./helpers/pythonDbus.ts";
 import { SEALED_FILES, SEALED_NAME } from "./helpers/zpDataDir.ts";
+
+const PY_YAML = pythonImportsGate("python-yaml", "PyYAML (python3-yaml)", "import yaml");
 
 const execFileAsync = promisify(execFile);
 const ROOT = resolve(import.meta.dirname, "..");
@@ -353,7 +356,7 @@ describe("P4-6b: Unified SignedRuntimeManifest, Sealed TUF Anti-Rollback Floor &
     for (const rel of [
       "src/core/signedRuntimeManifest.ts",
       "src/core/updateCheck.ts",
-      "src/main/autoUpdater.ts",
+      "src/main/signedUpdater.ts",
       "src/core/wasmtimeProvisioner.ts",
     ]) {
       const src = readFileSync(join(ROOT, rel), "utf8");
@@ -1183,28 +1186,32 @@ describe("P4-6b: Packaging, macOS Notarization, TCC Info.plist, Azure Artifact S
     expect(raw).toContain("package-macos]");
     expect(raw).toContain("-name '*.dmg'");
 
-    // Confirm real YAML structural validity via Python PyYAML when available on Linux
-    const check = await execFileAsync("python3", [
-      "-c",
-      [
-        "import yaml, sys",
-        "b = yaml.safe_load(open(sys.argv[1]))",
-        "r = yaml.safe_load(open(sys.argv[2]))",
-        "assert b['appId'] == 'app.astranavi.Desktop'",
-        "assert 'NSAudioCaptureUsageDescription' in b['mac']['extendInfo']",
-        "assert b['win']['verifyUpdateCodeSignature'] is True",
-        "assert 'azureSignOptions' in b['win']",
-        "assert 'package-macos' in r['jobs']",
-        "assert r['jobs']['package-macos']['runs-on'] == 'macos-15'",
-        "assert r['jobs']['package-macos']['strategy']['matrix']['arch'] == ['arm64', 'x64']",
-        "rids = [m['rid'] for m in r['jobs']['win-hands-native']['strategy']['matrix']['include']]",
-        "assert 'win-x64' in rids and 'win-arm64' in rids",
-        "print('YAML_OK')",
-      ].join("\n"),
-      join(ROOT, "electron-builder.yml"),
-      join(ROOT, ".github", "workflows", "release.yml"),
-    ]);
-    expect(check.stdout.trim()).toBe("YAML_OK");
+    // Confirm real YAML structural validity via Python PyYAML (skipped locally without it;
+    // CI=true on Linux must provide python3-yaml).
+    if (PY_YAML.run) {
+      PY_YAML.require();
+      const check = await execFileAsync("python3", [
+        "-c",
+        [
+          "import yaml, sys",
+          "b = yaml.safe_load(open(sys.argv[1]))",
+          "r = yaml.safe_load(open(sys.argv[2]))",
+          "assert b['appId'] == 'app.astranavi.Desktop'",
+          "assert 'NSAudioCaptureUsageDescription' in b['mac']['extendInfo']",
+          "assert b['win']['verifyUpdateCodeSignature'] is True",
+          "assert 'azureSignOptions' in b['win']",
+          "assert 'package-macos' in r['jobs']",
+          "assert r['jobs']['package-macos']['runs-on'] == 'macos-15'",
+          "assert r['jobs']['package-macos']['strategy']['matrix']['arch'] == ['arm64', 'x64']",
+          "rids = [m['rid'] for m in r['jobs']['win-hands-native']['strategy']['matrix']['include']]",
+          "assert 'win-x64' in rids and 'win-arm64' in rids",
+          "print('YAML_OK')",
+        ].join("\n"),
+        join(ROOT, "electron-builder.yml"),
+        join(ROOT, ".github", "workflows", "release.yml"),
+      ]);
+      expect(check.stdout.trim()).toBe("YAML_OK");
+    }
   });
 
   it("supports --platform mac (--arch arm64 and --arch x64) in scripts/package-release.ts --dry-run", async () => {

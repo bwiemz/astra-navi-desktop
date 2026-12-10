@@ -13,6 +13,7 @@
  */
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
+import { announceHostSkip, hiddenForTest, hiddenReason, hostToolRequired } from "./hostTools.ts";
 
 export interface BwrapAvailability {
   readonly usable: boolean;
@@ -36,11 +37,13 @@ export function bwrapRequired(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
 ): boolean {
-  const ci = (env["CI"] ?? "").trim().toLowerCase();
-  return platform === "linux" && ci !== "" && ci !== "0" && ci !== "false";
+  return hostToolRequired(env, platform);
 }
 
 function runBwrapProbe(): Promise<BwrapAvailability> {
+  if (hiddenForTest("bwrap")) {
+    return Promise.resolve({ usable: false, reason: hiddenReason("bwrap") });
+  }
   if (process.platform !== "linux") {
     return Promise.resolve({
       usable: false,
@@ -101,14 +104,8 @@ function ciFailure(reason: string): Error {
   );
 }
 
-const warned = new Set<string>();
-
-function announceSkip(reason: string): void {
-  if (warned.has(reason)) return;
-  warned.add(reason);
-  // Straight to stderr: Vitest's default reporter does not show console output of skipped or
-  // passing tests, and a skip nobody sees is how a sandbox test drops out unnoticed.
-  process.stderr.write(`[bwrap] skipping tests that need a bubblewrap sandbox: ${reason}\n`);
+function announceSkip(reason: string): string {
+  return announceHostSkip("bwrap", `no working bubblewrap sandbox (${reason})`);
 }
 
 /**
@@ -119,8 +116,7 @@ export async function requireBwrap(ctx: SkippableContext): Promise<void> {
   const status = await probeTestBwrap();
   if (status.usable) return;
   if (bwrapRequired()) throw ciFailure(status.reason);
-  announceSkip(status.reason);
-  ctx.skip(status.reason);
+  ctx.skip(announceSkip(status.reason));
 }
 
 /**
@@ -134,4 +130,13 @@ export async function bwrapForOptionalPart(): Promise<BwrapAvailability> {
   if (bwrapRequired()) throw ciFailure(status.reason);
   announceSkip(status.reason);
   return status;
+}
+
+/**
+ * For a file whose suites need bwrap, gated with `describe.skipIf(!bwrapReady)`: true when bwrap
+ * works; false (with the skip line printed once) when it does not; and in CI on Linux, where it
+ * must work, it throws, so the whole file fails loudly instead of its sandbox suites vanishing.
+ */
+export async function bwrapReadyForSuite(): Promise<boolean> {
+  return (await bwrapForOptionalPart()).usable;
 }
