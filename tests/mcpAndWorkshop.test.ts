@@ -1,6 +1,6 @@
-import { createHash, generateKeyPairSync } from "node:crypto";
+import { generateKeyPairSync } from "node:crypto";
 import { createServer } from "node:http";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -20,14 +20,6 @@ import {
   verifyPluginBundle,
 } from "../src/core/pluginSdk.ts";
 import { McpSemanticBridge, SemanticResolver } from "../src/core/semanticBridge.ts";
-import {
-  installCreatorPack,
-  parseValveKeyValuesLibraries,
-  scanSteamWorkshopItems,
-  signCreatorCatalog,
-  verifyCreatorCatalog,
-  WorkshopSubscriptionStore,
-} from "../src/core/workshop.ts";
 import { createObsCohostPlugin } from "../plugins/obs-cohost/index.ts";
 import { createCodingCompanionPlugin } from "../plugins/coding-companion/index.ts";
 
@@ -46,7 +38,7 @@ afterEach(async () => {
   }
 });
 
-describe("Pillar 2, 3 & 4b: Native MCP bridge, Steam Workshop / Creator Packs, and Creator Plugins", () => {
+describe("Pillar 2, 3 & 4b: Native MCP bridge, and Creator Plugins", () => {
   it("communicates over real stdio JSON-RPC MCP transport and enforces permission gates", async () => {
     const mockServerScript = `
       const rl = require("node:readline").createInterface({ input: process.stdin });
@@ -193,118 +185,6 @@ describe("Pillar 2, 3 & 4b: Native MCP bridge, Steam Workshop / Creator Packs, a
     } finally {
       await new Promise<void>((resolve) => srv.close(() => resolve()));
     }
-  });
-
-  it("scans Steam libraryfolders.vdf Workshop items and installs signed HTTPS creator packs", async () => {
-    const dir = await makeTempDir();
-    const steamRoot = join(dir, "Steam");
-    const extraLib = join(dir, "FastNVMeLibrary");
-    const appId = "3141590";
-
-    await mkdir(join(steamRoot, "steamapps"), { recursive: true });
-    await writeFile(
-      join(steamRoot, "steamapps", "libraryfolders.vdf"),
-      `"libraryfolders"\n{\n  "0" { "path" "${steamRoot}" }\n  "1" { "path" "${extraLib}" }\n}\n`,
-    );
-
-    const parsedLibs = parseValveKeyValuesLibraries(
-      await readFile(join(steamRoot, "steamapps", "libraryfolders.vdf"), "utf8"),
-    );
-    expect(parsedLibs).toHaveLength(2);
-
-    // Populate one character item & one plugin item in Steam Workshop dir
-    const charItem = join(extraLib, "steamapps", "workshop", "content", appId, "9001");
-    await mkdir(charItem, { recursive: true });
-    const pmxBuf = Buffer.concat([
-      Buffer.from("PMX ", "ascii"),
-      Buffer.from([0, 0, 0, 0x40, 8, 1, 0, 1, 1, 1, 1, 1, 4]),
-      Buffer.from([4, 0, 0, 0]),
-      Buffer.from("Test", "utf8"),
-      Buffer.from([4, 0, 0, 0]),
-      Buffer.from("Test", "utf8"),
-      Buffer.from([2, 0, 0, 0]),
-      Buffer.from("OK", "utf8"),
-      Buffer.from([2, 0, 0, 0]),
-      Buffer.from("OK", "utf8"),
-    ]);
-    await writeFile(join(charItem, "model.pmx"), pmxBuf);
-    await writeFile(
-      join(charItem, "manifest.json"),
-      JSON.stringify({
-        id: "workshop-chibi",
-        name: "Workshop Chibi",
-        version: "1.0.0",
-        author: "Community",
-        license: "MIT",
-        modelEntry: "model.pmx",
-        modelFormat: "pmx",
-      }),
-    );
-
-    const discovered = await scanSteamWorkshopItems({ appId, steamRoots: [steamRoot] });
-    expect(discovered).toHaveLength(1);
-    expect(discovered[0]?.kind).toBe("character");
-    expect(discovered[0]?.id).toBe("workshop-chibi");
-
-    // Signed creator catalog & pack installation
-    const { publicKey, privateKey } = generateKeyPairSync("ed25519", {
-      publicKeyEncoding: { type: "spki", format: "pem" },
-      privateKeyEncoding: { type: "pkcs8", format: "pem" },
-    });
-    const packBytes = Buffer.from(JSON.stringify({ outfit: "bridge-coat" }), "utf8");
-    const packSha = createHash("sha256").update(packBytes).digest("hex");
-
-    const unsignedCatalog = {
-      catalogVersion: 1 as const,
-      publisher: "Astra Community Registry",
-      issuedAt: "2026-11-23T00:00:00Z",
-      packs: [
-        {
-          id: "bridge-coat-outfit",
-          kind: "outfit" as const,
-          name: "Captain Coat Outfit",
-          version: "1.0.0",
-          author: "ArtistB",
-          license: "CC-BY-4.0",
-          url: "https://example.invalid/packs/bridge-coat.json",
-          sha256: packSha,
-          sizeBytes: packBytes.length,
-        },
-      ],
-    };
-    const signature = signCreatorCatalog(unsignedCatalog, privateKey);
-    const verified = verifyCreatorCatalog({ ...unsignedCatalog, signature }, [publicKey]);
-    expect(verified.ok).toBe(true);
-
-    const tampered = verifyCreatorCatalog(
-      { ...unsignedCatalog, publisher: "Attacker", signature },
-      [publicKey],
-    );
-    expect(tampered.ok).toBe(false);
-
-    const store = new WorkshopSubscriptionStore(join(dir, "workshop-subscriptions.json"));
-    await store.load();
-    await store.syncFromSteam({ appId, steamRoots: [steamRoot] });
-
-    const packEntry = unsignedCatalog.packs[0];
-    if (!packEntry) throw new Error("missing pack entry");
-
-    const installed = await installCreatorPack({
-      entry: packEntry,
-      installRoot: join(dir, "packs"),
-      fetchBytes: async () => packBytes,
-    });
-    await store.subscribe(installed);
-    expect(store.list().map((s) => s.id)).toEqual(["bridge-coat-outfit", "workshop-chibi"]);
-
-    // Tampered download hash fails integrity check
-    await expect(
-      installCreatorPack({
-        entry: packEntry,
-        installRoot: join(dir, "packs"),
-        fetchBytes: async () => Buffer.from("corrupted"),
-      }),
-    ).rejects.toThrow(/SHA-256/);
   });
 
   it("validates bundled obs-cohost and coding-companion creator plugin packs and runs their evals", async () => {

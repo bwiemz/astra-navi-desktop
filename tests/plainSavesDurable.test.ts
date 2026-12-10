@@ -20,7 +20,6 @@ const ROOT = join(import.meta.dirname, "..");
 
 /** Plain renames that move what is there aside or back, per file: how many, and why. */
 const MOVES_NOT_SAVES: Readonly<Record<string, { count: number; why: string }>> = {
-  "src/core/distill.ts": { count: 1, why: "a staging folder is put in place of the active one" },
   "src/core/encryptedStore.ts": {
     count: 7,
     why: "a stale creating-lock set aside and back; damaged files set aside and put back; files kept aside and quarantined at start",

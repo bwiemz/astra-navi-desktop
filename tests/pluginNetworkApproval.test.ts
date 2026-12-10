@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConfigStore } from "../src/core/config.ts";
-import { probeBwrapAvailable } from "../src/core/microSandbox.ts";
+import { bwrapReadyForSuite } from "./helpers/bwrap.ts";
 import {
   astraListenerPorts,
   describePluginNetDestinations,
@@ -26,7 +26,7 @@ vi.mock("electron", () => ({
   ipcMain: { handle: () => undefined },
 }));
 
-const bwrapReady = await probeBwrapAvailable();
+const bwrapReady = await bwrapReadyForSuite();
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
   while (cleanups.length > 0)

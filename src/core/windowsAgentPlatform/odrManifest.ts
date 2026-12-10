@@ -361,7 +361,7 @@ export function buildAstraOdrManifest(
   const version =
     options.appVersion && /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(options.appVersion.trim())
       ? options.appVersion.trim()
-      : "1.0.0-rc.1";
+      : "1.0.0-beta.1";
 
   const useLocal = Boolean(options.localBridgeCommand?.trim());
   const endpoint = useLocal

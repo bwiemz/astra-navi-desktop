@@ -1,8 +1,8 @@
 /**
  * Pure Multi-Monitor Mixed-DPI Magnetic Chat Edge-Snapping & Docking Math (`EM-4B`).
  *
- * Shared cleanly between Electron main (`src/main/magneticChatWindow.ts`) and Chromium
- * renderer (`src/renderer/src/magneticChat.ts`) with ZERO DOM or `node:*` imports.
+ * Used by the in-stage chat panel (`src/renderer/src/magneticChat.ts`), with ZERO DOM or
+ * `node:*` imports so it stays testable in plain Node.
  */
 
 export interface MagneticSnapRect {

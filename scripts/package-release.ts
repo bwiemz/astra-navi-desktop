@@ -185,10 +185,15 @@ const plan = {
   },
   outputs: [
     ...(platform === "linux" || platform === "all"
-      ? [
-          `dist/Astra Navi Desktop-${pkgVersion}.AppImage`,
-          `dist/astra-navi-desktop_${pkgVersion}_amd64.deb`,
-        ]
+      ? arch === "arm64"
+        ? [
+            `dist/Astra Navi Desktop-${pkgVersion}-arm64.AppImage`,
+            `dist/astra-navi-desktop_${pkgVersion}_arm64.deb`,
+          ]
+        : [
+            `dist/Astra Navi Desktop-${pkgVersion}.AppImage`,
+            `dist/astra-navi-desktop_${pkgVersion}_amd64.deb`,
+          ]
       : []),
     ...(platform === "win" || platform === "all"
       ? [

@@ -2,7 +2,6 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Window, type HTMLButtonElement, type HTMLElement } from "happy-dom";
 import { afterEach, describe, expect, it } from "vitest";
 import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
 import {
@@ -10,11 +9,6 @@ import {
   parseUnrealEditorWindowTitle,
   SharedAttention,
 } from "../src/core/sharedAttention.ts";
-import {
-  createSharedAttentionStrip,
-  type StripDocumentLike,
-  type StripElementLike,
-} from "../src/renderer/src/sharedAttentionStrip.ts";
 
 const cleanups: Array<() => Promise<void>> = [];
 
@@ -212,67 +206,5 @@ describe("SharedAttention (no-broad-screen-capture structured focus + pin/correc
     attn.observeActiveWindow({ app: "Terminal", title: "bash" });
     expect(attn.getState().current?.app).toBe("Terminal");
     await attn.save();
-  });
-
-  it("renders SharedAttentionStrip with live Pin/Unpin and Switch/Correct buttons (zero innerHTML)", () => {
-    const win = new Window();
-    const doc = win.document as unknown as StripDocumentLike;
-    const rawContainer = win.document.createElement("div");
-    win.document.body.appendChild(rawContainer);
-    const container = rawContainer as unknown as StripElementLike;
-
-    const attn = new SharedAttention();
-    attn.observeActiveWindow({ app: "UnrealEditor", title: "ResonantTest - Unreal Editor" });
-    attn.observeBrowserTab({
-      title: "UE5 Docs",
-      url: "https://dev.epicgames.com",
-      app: "Firefox",
-    });
-
-    const strip = createSharedAttentionStrip(
-      container,
-      {
-        onPin: (id) => {
-          attn.pinTarget(id);
-          strip.update(attn.getState());
-        },
-        onUnpin: () => {
-          attn.unpinTarget();
-          strip.update(attn.getState());
-        },
-        onSelectCandidate: (id) => {
-          attn.correctTarget(id, { pin: true });
-          strip.update(attn.getState());
-        },
-      },
-      doc,
-    );
-
-    strip.update(attn.getState());
-    const root = win.document.querySelector(".shared-attention-strip") as HTMLElement;
-    expect(root.dataset["kind"]).toBe("browser_tab");
-    expect(root.dataset["pinned"]).toBe("false");
-
-    // Click Pin
-    const pinBtn = win.document.querySelector(".shared-attention-pin-btn") as HTMLButtonElement;
-    pinBtn.click();
-    expect(attn.getState().pinnedTarget?.kind).toBe("browser_tab");
-    expect(root.dataset["pinned"]).toBe("true");
-    expect(pinBtn.textContent).toBe("Unpin");
-
-    // Open Switch picker and click Unreal project candidate
-    const switchBtn = win.document.querySelector(".shared-attention-switch-btn") as HTMLButtonElement;
-    switchBtn.click();
-    const candidates = [...win.document.querySelectorAll(".shared-attention-candidate")] as HTMLButtonElement[];
-    const ueBtn = candidates.find((b) => b.dataset["kind"] === "unreal_project");
-    expect(ueBtn).toBeDefined();
-    ueBtn?.click();
-
-    expect(attn.getState().current?.kind).toBe("unreal_project");
-    expect(root.dataset["kind"]).toBe("unreal_project");
-    expect(root.dataset["pinned"]).toBe("true");
-
-    strip.dispose();
-    void win.close();
   });
 });

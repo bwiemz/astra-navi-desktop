@@ -13,11 +13,11 @@ import { createServer as createHttpServer, type IncomingMessage } from "node:htt
 import { createServer as createNetServer, type Server as NetServer, type Socket } from "node:net";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { probeBwrapAvailable } from "../src/core/microSandbox.ts";
+import { bwrapReadyForSuite } from "./helpers/bwrap.ts";
 import { PluginSandbox, type PluginSettingValue } from "../src/core/pluginSandbox.ts";
 import { signPluginManifest, type PluginManifest } from "../src/core/pluginSdk.ts";
 
-const bwrapReady = await probeBwrapAvailable();
+const bwrapReady = await bwrapReadyForSuite();
 const cleanups: Array<() => Promise<void>> = [];
 
 afterEach(async () => {

@@ -61,7 +61,7 @@ This playbook translates roadmap items **8, 9, and 10**, **Phase 4 (`P4-6b`) Sig
   - **Graceful Companion Degradation:** `negotiateCompanionProtocol()` degrades older paired phones (`protocolVersion < minCompanionProtocolVersion`) cleanly into compatibility mode instead of hard-locking users out while away from home.
   - **Pinned HTTPS Origins & Pre-Spawn Re-Hash:** Rejects cross-origin redirects off pinned HTTPS origins, verifies downloaded bytes with constant-time `timingSafeEqual` SHA-256, stages atomically via `openNoFollow` + `writeFileDurably`, and re-hashes via `verifyPinnedBinaryBeforeSpawn()` before execution.
   - **Managed Channel Auto-Disable:** `detectManagedDistributionChannel()` automatically disables in-app updates on `flatpak`, `msix`, `steam`, `itch`, `homebrew`, `deb`, `rpm`, and `aur`.
-- **Dual-Verified Auto-Updater (`src/main/autoUpdater.ts`):**
+- **Dual-Verified Auto-Updater (`src/main/signedUpdater.ts`, `registerAutoUpdater`; the old `autoUpdater.ts` re-export stub was removed in `1.0.0-beta.1`):**
   - Requires BOTH Ed25519 `SignedRuntimeManifest` verification AND OS native signature verification (Authenticode + RFC 3161 timestamp + pinned `publisherName` on Windows; `codesign --verify --deep --strict` on macOS; Ed25519 + SHA-256 on Linux).
   - **`UpdateInhibitor` Deferral:** `acquireInhibitor("voice-session" | "call-hushing" | "game-mode" | "mission-active")` strictly defers restarts while active — never interrupting live calls, voice turns, games, or missions.
   - **Crash-Rollback Guard:** `BootCrashTracker` offers rollback automatically after 2 unclean boots within 15 seconds.

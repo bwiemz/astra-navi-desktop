@@ -437,6 +437,19 @@ describe("Phase 2 Track 2 (A-6): Renderer WebWorker RAM-only ONNX webcam head tr
     const res = await driver.feedRgbaFrame(callerRgba, 64, 48, 1000);
     expect(res?.mode).toBe("onnx");
     expect(res?.present).toBe(true);
+    // Scalar-only: every leaf of what leaves the worker is a plain number/boolean/string/null,
+    // never pixels (no ArrayBuffer or typed array anywhere in the frame result).
+    const leaves: unknown[] = [];
+    const collectLeaves = (value: unknown): void => {
+      if (value !== null && typeof value === "object") {
+        expect(ArrayBuffer.isView(value) || value instanceof ArrayBuffer).toBe(false);
+        for (const inner of Object.values(value)) collectLeaves(inner);
+      } else leaves.push(value);
+    };
+    collectLeaves(res);
+    for (const leaf of leaves) {
+      expect(leaf === null || ["number", "boolean", "string"].includes(typeof leaf)).toBe(true);
+    }
     // Caller RGBA buffer is immediately zeroed upon transfer!
     expect(callerRgba.every((b) => b === 0)).toBe(true);
 
@@ -463,7 +476,10 @@ describe("Phase 2 Track 2 (A-6): Renderer WebWorker RAM-only ONNX webcam head tr
     ];
 
     for (const [flag, expectedReason] of guardsToVerify) {
+      // Every hard stop (handsOff first) tears the tracker down well inside 50 ms.
+      const stopStartedAt = performance.now();
       await driver.setGuardState({ [flag]: true });
+      expect(performance.now() - stopStartedAt).toBeLessThan(50);
       expect(driver.getStatus()).toMatchObject({
         running: false,
         pausedReason: expectedReason,

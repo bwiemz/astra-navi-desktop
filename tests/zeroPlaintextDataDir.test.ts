@@ -1,9 +1,8 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
-import { copyFile, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { join, sep } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { SelfDistillationOrchestrator } from "../src/core/distill.ts";
 import {
   dropOldClockTimes,
   EncryptedStore,
@@ -808,60 +807,6 @@ describe("nothing readable under the data folder", () => {
       expect(entry.deleteWhen).toMatch(/^Delete when .{40,}\.$/);
       expect(entry.arisesIn.length).toBeGreaterThan(0);
     }
-  });
-
-  it("leaves the overnight distillation unwired, since it writes its examples readable into the folder it is given", async () => {
-    // Nothing in her program uses it: no file but its own names it. If something starts to,
-    // this fails first, and the folder it is given has to be decided: under the data folder,
-    // what it writes would have to be sealed.
-    const src = join(import.meta.dirname, "..", "src");
-    const users = listFiles(src).filter(
-      (rel) =>
-        /\.[cm]?[jt]sx?$/.test(rel) &&
-        rel !== "core/distill.ts" &&
-        /SelfDistillationOrchestrator|runOvernightPass/.test(readFileSync(join(src, rel), "utf8")),
-    );
-    expect(users).toEqual([]);
-    // Driven with stand-ins (no model, no training), into a folder of the test's own. Her
-    // data folder is the test's too, so nothing here looks at the real one.
-    const rig = await makeRig("astra-zp-distill-", dirs);
-    const workDir = join(rig.root, "distill");
-    const example = "CanaryZpDistillExampleAxolotl";
-    const before = process.env["ASTRA_NAVI_DATA_DIR"];
-    process.env["ASTRA_NAVI_DATA_DIR"] = rig.dataDir;
-    let lessons = "";
-    try {
-      const result = await new SelfDistillationOrchestrator({
-        workDir,
-        pythonBin: "/nonexistent/python",
-        loraScript: "/nonexistent/train.py",
-        baseModelDir: "/nonexistent/model",
-        // What the trainer is given to read: the examples, as plain text, in that folder.
-        runTrain: async () => {
-          lessons = await readFile(join(workDir, "lessons.jsonl"), "utf8");
-          return { ok: false, reason: "a stand-in does not train" };
-        },
-        runEval: () => Promise.resolve({ passRate: 0, honestyRate: 0, injectionPassRate: 0 }),
-      }).runOvernightPass({
-        window: {
-          enabled: true,
-          localOnly: true,
-          onAcPower: true,
-          gameActive: false,
-          idleMinutes: 240,
-          hour: 3,
-          exampleCount: 1,
-          minExamples: 1,
-        },
-        examples: [{ id: "zp-1", text: `<|im_start|>user\n${example}`, spans: [] }],
-        baseline: { passRate: 1, honestyRate: 1, injectionPassRate: 1 },
-      });
-      expect(result.ran).toBe(true);
-    } finally {
-      if (before === undefined) delete process.env["ASTRA_NAVI_DATA_DIR"];
-      else process.env["ASTRA_NAVI_DATA_DIR"] = before;
-    }
-    expect(lessons).toContain(example);
   });
 
   it("leaves only what the closed list allows after a broad use of her, sealed files that open, and no canary or clock time in any byte or name, while she runs and after", async (ctx) => {

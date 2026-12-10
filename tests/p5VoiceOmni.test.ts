@@ -22,7 +22,7 @@ import {
   withScrubbedOmniAudioPayload,
   wrapAudioTurnForQuarantine,
 } from "../src/core/omniAudioInput.ts";
-import { DEFAULT_ONNX_IDLE_EVICT_MS, MIB, ResourceGovernor } from "../src/core/resourceGovernor.ts";
+import { ResourceGovernor } from "../src/core/resourceGovernor.ts";
 import {
   assertSupportBundleSafe,
   buildRedactedSupportBundle,
@@ -42,42 +42,6 @@ import {
   ACOUSTIC_CLASSIFIER_MAX_UNSOLICITED_PER_HOUR,
   LiveAcousticEventLoop,
 } from "../src/core/voice/acousticEventClassifier.ts";
-import type { SpokenAudio, VoiceBackend } from "../src/core/voice/backend.ts";
-import {
-  assertCamppMatchNotAuthEligible,
-  rejectVoiceSpeakerAsAuthFactor,
-  VoiceCamppSpeakerMatcher,
-  VoiceSpeakerAuthRejectionError,
-} from "../src/core/voice/camppSpeakerMatcher.ts";
-import {
-  CpuTtsBackendRouter,
-  KYUTAI_POCKET_MAX_RAM_BYTES,
-  KYUTAI_POCKET_ONNX_POOL_ID,
-  KYUTAI_POCKET_TTS_SPEC,
-  KyutaiPocketTtsBackend,
-  type KyutaiPocketOnnxSession,
-} from "../src/core/voice/kyutaiPocketTts.ts";
-import {
-  CallsMicRoutingHook,
-  LIVE_SUBTITLES_NMT_POOL_ID,
-  resolveCallsMicRoute,
-  SinglePassLiveSubtitlesNmt,
-} from "../src/core/voice/liveSubtitlesNmt.ts";
-import {
-  DEFAULT_EN_CPU_TTS_PRESET,
-  LIGHTWEIGHT_CPU_TTS_CATALOG,
-  type KokoroLikeEngine,
-} from "../src/core/voice/onnxVoice.ts";
-import {
-  assertSingleManagedGpuTtsRuntime,
-  buildChatterboxTurboByoConfig,
-  CHATTERBOX_TURBO_BYO_PRESET,
-  evaluateManagedQwen3TtsEligibility,
-  MANAGED_QWEN3_TTS_06B_PROFILE,
-  OPTIONAL_QWEN3_TTS_17B_PROFILE,
-  QWEN3_TTS_RESOURCE_SLOT_ID,
-  Qwen3TtsManager,
-} from "../src/core/voice/qwen3TtsManager.ts";
 import {
   buildVoiceStudioAnpack,
   validateVoiceStudioAnpack,
@@ -197,7 +161,7 @@ afterEach(() => {
   }
 });
 
-describe("Phase 5 Track p5-voice-omni (VO-8a, VO-3B, VO-5, VO-6, VO-7)", () => {
+describe("Phase 5 Track p5-voice-omni (VO-8a, VO-5, VO-6, VO-7)", () => {
   describe("1. VO-8a: Multimodal Audio-Input Security, WhisperInject Taint, Gemma 4 E4B & supportBundle Redaction", () => {
     it("validates WAV/PCM16LE/Opus headers and enforces <= 30 s duration & byte/sample bounds", () => {
       const validWav = encodePcm16Wav(makeSine(1.5, 16_000, 440), 16_000);
@@ -464,162 +428,7 @@ describe("Phase 5 Track p5-voice-omni (VO-8a, VO-3B, VO-5, VO-6, VO-7)", () => {
     });
   });
 
-  describe("2. VO-3B: Kyutai Pocket TTS 100M Promotion, Dead Phonon Removal & 20-Switch Soak Test", () => {
-    it("promotes Kyutai Pocket TTS 100M (MIT, 0 VRAM, <= 250 MiB RAM), removes dead Phonon, and falls back cleanly to Kokoro-82M q8", async () => {
-      const onnxSrc = readFileSync(join(ROOT, "src/core/voice/onnxVoice.ts"), "utf8");
-      expect(onnxSrc).not.toContain("PhononStreamingTtsBackend");
-      expect(LIGHTWEIGHT_CPU_TTS_CATALOG.map((d) => d.id)).toEqual(["pocket-tts", "kokoro-82m"]);
-      expect(DEFAULT_EN_CPU_TTS_PRESET).toBe("pocket-tts");
-
-      expect(KYUTAI_POCKET_TTS_SPEC.license).toBe("MIT");
-      expect(KYUTAI_POCKET_TTS_SPEC.vramBytes).toBe(0);
-      expect(KYUTAI_POCKET_TTS_SPEC.maxRamBytes).toBe(250 * MIB);
-      expect(KYUTAI_POCKET_TTS_SPEC.idleEvictMs).toBe(DEFAULT_ONNX_IDLE_EVICT_MS);
-
-      const dir = makeTempDir("astra-pocket-tts-");
-      expect(
-        () =>
-          new KyutaiPocketTtsBackend({
-            cacheDir: dir,
-            estimatedRamBytes: 251 * MIB,
-          }),
-      ).toThrow(/250 MiB/);
-
-      // Automatic fallback to Kokoro-82M q8 when Pocket ONNX assets are not yet downloaded
-      let kokoroCalls = 0;
-      const router = new CpuTtsBackendRouter({
-        cacheDir: dir,
-        preset: "pocket-tts",
-        pocketAssetsAvailable: () => false,
-        loadKokoroEngine: async () => ({
-          async generate() {
-            kokoroCalls += 1;
-            return { audio: makeSine(0.05, 24_000, 320), sampling_rate: 24_000 };
-          },
-        }),
-      });
-      const status = router.getStatus();
-      expect(status.requestedPreset).toBe("pocket-tts");
-      expect(status.activePreset).toBe("kokoro-82m");
-      expect(status.fellBackToKokoro).toBe(true);
-      const fallbackAudio = await router.synthesize("Hello Captain.", "en");
-      expect(fallbackAudio.samples.length).toBeGreaterThan(0);
-      expect(kokoroCalls).toBe(1);
-      await router.dispose();
-    });
-
-    it("survives a 20-switch Pocket<->Kokoro lifecycle soak with zero leaked sessions and zero dangling onnxPool leases", async () => {
-      let nowMs = 1_000_000;
-      const governor = new ResourceGovernor({
-        now: () => nowMs,
-        vramBudgetProfile: "16gb",
-      });
-      const dir = makeTempDir("astra-tts-soak-");
-
-      let pocketCreated = 0;
-      let pocketDisposed = 0;
-      let kokoroCreated = 0;
-      let kokoroDisposed = 0;
-
-      const loadPocketSession = async (): Promise<KyutaiPocketOnnxSession> => {
-        pocketCreated += 1;
-        let disposed = false;
-        return {
-          estimatedRamBytes: 210 * MIB,
-          async *synthesizeClause(req) {
-            if (disposed) throw new Error("used disposed pocket session");
-            yield { samples: makeSine(0.03, 24_000, 260), sampleRate: 24_000 };
-            if (req.signal?.aborted) return;
-            yield { samples: makeSine(0.03, 24_000, 340), sampleRate: 24_000 };
-          },
-          dispose() {
-            if (!disposed) {
-              disposed = true;
-              pocketDisposed += 1;
-            }
-          },
-        };
-      };
-
-      const loadKokoroEngine = async (): Promise<KokoroLikeEngine> => {
-        kokoroCreated += 1;
-        let disposed = false;
-        return {
-          async generate() {
-            if (disposed) throw new Error("used disposed kokoro engine");
-            return { audio: makeSine(0.04, 24_000, 400), sampling_rate: 24_000 };
-          },
-          dispose() {
-            if (!disposed) {
-              disposed = true;
-              kokoroDisposed += 1;
-            }
-          },
-        };
-      };
-
-      const router = new CpuTtsBackendRouter({
-        cacheDir: dir,
-        preset: "pocket-tts",
-        resourceGovernor: governor,
-        loadPocketSession,
-        loadKokoroEngine,
-      });
-
-      // Synthesize initial turn on promoted Pocket TTS default
-      const first = await router.synthesize("Welcome aboard, Captain.", "en");
-      expect(first.samples.length).toBeGreaterThan(0);
-      expect(governor.onnxPool.has(KYUTAI_POCKET_ONNX_POOL_ID)).toBe(true);
-      expect(governor.onnxPool.totalVramBytes()).toBe(0);
-      expect(governor.onnxPool.totalRamBytes()).toBeLessThanOrEqual(KYUTAI_POCKET_MAX_RAM_BYTES);
-
-      // Run 20 rapid Pocket <-> Kokoro switches (including partial stream abort before switching)
-      for (let i = 0; i < 20; i += 1) {
-        const target = i % 2 === 0 ? "kokoro-82m" : "pocket-tts";
-        const switched = await router.switchPreset(target);
-        expect(switched.activePreset).toBe(target);
-        expect(switched.vramBytes).toBe(0);
-
-        if (i % 4 === 1) {
-          // Exercise partial streaming consumption + early break (generator cleanup + lease release!)
-          for await (const chunk of router.synthesizeStream("First clause, and second clause.", "en")) {
-            expect(chunk.samples.length).toBeGreaterThan(0);
-            break;
-          }
-        } else {
-          const audio = await router.synthesize(`Switch cycle ${i} ready.`, "en");
-          expect(audio.samples.length).toBeGreaterThan(0);
-        }
-
-        // Verify zero dangling leases and bounded single active voice session after EVERY switch!
-        const poolList = governor.onnxPool.list();
-        expect(poolList.length).toBeLessThanOrEqual(1);
-        expect(poolList.every((s) => s.activeUsers === 0)).toBe(true);
-        expect(governor.onnxPool.totalVramBytes()).toBe(0);
-        nowMs += 1_000;
-      }
-
-      // Verify 5-minute idle eviction cleanly disposes active Pocket session
-      await router.switchPreset("pocket-tts");
-      await router.warm();
-      expect(governor.onnxPool.has(KYUTAI_POCKET_ONNX_POOL_ID)).toBe(true);
-      nowMs += DEFAULT_ONNX_IDLE_EVICT_MS + 1_000;
-      const evicted = await governor.onnxPool.evictIdle(nowMs);
-      expect(evicted).toContain(KYUTAI_POCKET_ONNX_POOL_ID);
-
-      await router.dispose();
-
-      // Zero leaked sessions, zero remaining pool registrations, zero dangling leases!
-      expect(pocketCreated).toBeGreaterThanOrEqual(10);
-      expect(kokoroCreated).toBeGreaterThanOrEqual(10);
-      expect(pocketDisposed).toBe(pocketCreated);
-      expect(kokoroDisposed).toBe(kokoroCreated);
-      expect(governor.onnxPool.list()).toEqual([]);
-      expect(governor.onnxPool.totalRamBytes()).toBe(0);
-    });
-  });
-
-  describe("3. VO-5: Polyphase FIR, AEC3 PBFDAF, PipeWire Canonical Toggle, aec-worklet.js, CamppSpeakerMatcher & IPC/UI", () => {
+  describe("3. VO-5: Polyphase FIR, AEC3 PBFDAF, PipeWire Canonical Toggle, aec-worklet.js & IPC/UI", () => {
     it("attenuates out-of-band aliasing with PolyphaseFirDecimator and cancels room echo with Aec3EchoCanceller", () => {
       const dec = new PolyphaseFirDecimator({
         inputSampleRate: 48_000,
@@ -779,48 +588,6 @@ describe("Phase 5 Track p5-voice-omni (VO-8a, VO-3B, VO-5, VO-6, VO-7)", () => {
       expect(messages.some((m) => m["type"] === "telemetry")).toBe(true);
     });
 
-    it("enforces CamppSpeakerMatcher authEligible: false invariant in types and runtime", async () => {
-      const governor = new ResourceGovernor({
-        vramBudgetProfile: "16gb",
-      });
-      const matcher = new VoiceCamppSpeakerMatcher({
-        resourceGovernor: governor,
-        extractor: async () => new Float32Array([1, 0, 0, 0]),
-      });
-      const profiles = [
-        {
-          userId: "owner-1",
-          displayName: "Alex",
-          role: "owner" as const,
-          deviceIds: ["dev-1"],
-          memoryNamespace: "owner-1",
-          calendarIds: [],
-          camppEmbedding: [1, 0, 0, 0],
-        },
-      ];
-      const match = await matcher.matchUtterance(makeSine(0.5, 16_000, 220), profiles);
-      expect(match.matched).toBe(true);
-      expect(match.authEligible).toBe(false);
-      expect(match.personalizationOnly).toBe(true);
-      expect(matcher.canAuthenticate(match)).toBe(false);
-      expect(governor.onnxPool.totalVramBytes()).toBe(0);
-
-      // Non-writable runtime invariant: attempting to mutate authEligible fails!
-      expect(() => {
-        (match as unknown as Record<string, unknown>)["authEligible"] = true;
-      }).toThrow();
-      expect(match.authEligible).toBe(false);
-
-      // Runtime guards reject auth use AND reject forged objects with authEligible: true
-      expect(() => rejectVoiceSpeakerAsAuthFactor(match, "unlock")).toThrow(
-        VoiceSpeakerAuthRejectionError,
-      );
-      expect(() => assertCamppMatchNotAuthEligible({ authEligible: true })).toThrow(
-        VoiceSpeakerAuthRejectionError,
-      );
-      await matcher.dispose();
-    });
-
     it("guards voiceHardwareIpc live-room calibration, PipeWire AEC toggle, and Voice Studio handlers with assertSettingsWindow + assertDataUnlocked", async () => {
       let locked = true;
       let windowChecks = 0;
@@ -878,100 +645,7 @@ describe("Phase 5 Track p5-voice-omni (VO-8a, VO-3B, VO-5, VO-6, VO-7)", () => {
     });
   });
 
-  describe("4. VO-6: Single-Pass Subtitles NMT, Calls Mic Routing & 1 Hz AcousticEventClassifier", () => {
-    it("runs single-pass CPU NMT subtitles in onnxPool (0 VRAM) with instant handsOff/lock pause and Win/macOS Calls mic routing", async () => {
-      const governor = new ResourceGovernor({
-        vramBudgetProfile: "16gb",
-      });
-      let translateCalls = 0;
-      let sessionDisposed = 0;
-      const nmt = new SinglePassLiveSubtitlesNmt({
-        resourceGovernor: governor,
-        loadSession: async () => ({
-          async translate(req) {
-            translateCalls += 1;
-            return `[en] ${req.text}`;
-          },
-          dispose() {
-            sessionDisposed += 1;
-          },
-        }),
-      });
-
-      const frame = await nmt.processSegment({
-        utteranceId: "u-1",
-        speaker: "media",
-        text: "おはよう",
-        sourceLang: "ja",
-        isFinal: true,
-      });
-      if (!frame) throw new Error("Expected single-pass NMT subtitle frame");
-      expect(frame.passCount).toBe(1);
-      expect(frame.translatedText).toBe("[en] おはよう");
-      expect(translateCalls).toBe(1);
-      expect(governor.onnxPool.has(LIVE_SUBTITLES_NMT_POOL_ID)).toBe(true);
-      expect(governor.onnxPool.totalVramBytes()).toBe(0);
-
-      // Instant pause & caption clear on handsOff
-      nmt.syncPrivacyGate({ handsOff: true });
-      expect(nmt.getDisplayFrames()).toEqual([]);
-      expect(
-        await nmt.processSegment({
-          utteranceId: "u-2",
-          speaker: "media",
-          text: "テスト",
-          sourceLang: "ja",
-          isFinal: true,
-        }),
-      ).toBeNull();
-
-      await nmt.dispose();
-      expect(sessionDisposed).toBe(1);
-      expect(governor.onnxPool.has(LIVE_SUBTITLES_NMT_POOL_ID)).toBe(false);
-
-      // Win (WASAPI) & macOS (CoreAudio) Calls mic routing hook (fail-closed when includeMicInCalls=false)
-      const devices = [
-        { deviceId: "mic-1", groupId: "g1", label: "Desk Mic", isDefault: true, isCommunications: false },
-        { deviceId: "mic-comm", groupId: "g2", label: "Headset Mic", isDefault: false, isCommunications: true },
-      ];
-      expect(
-        resolveCallsMicRoute({
-          subtitlesMode: "calls",
-          includeMicInCalls: false,
-          platform: "win32",
-          devices,
-        }).enabled,
-      ).toBe(false);
-
-      const winRoute = resolveCallsMicRoute({
-        subtitlesMode: "calls",
-        includeMicInCalls: true,
-        platform: "win32",
-        devices,
-        nativeCallFrame: { source: "wasapi", micActive: true, activeApp: "Discord" },
-      });
-      expect(winRoute.enabled).toBe(true);
-      expect(winRoute.backend).toBe("wasapi");
-      expect(winRoute.deviceId).toBe("mic-comm");
-      expect(winRoute.callAppName).toBe("Discord");
-
-      const macHook = new CallsMicRoutingHook({
-        subtitlesMode: "calls",
-        includeMicInCalls: true,
-        platform: "darwin",
-        devices,
-      });
-      expect(macHook.getCurrentRoute().backend).toBe("coreaudio");
-      expect(macHook.getCurrentRoute().enabled).toBe(true);
-      const lockedRoute = macHook.update({
-        subtitlesMode: "calls",
-        includeMicInCalls: true,
-        screenLocked: true,
-        platform: "darwin",
-        devices,
-      });
-      expect(lockedRoute.enabled).toBe(false);
-    });
+  describe("4. VO-6: 1 Hz AcousticEventClassifier", () => {
 
     it("runs 1 Hz AcousticEventClassifier with 0 VRAM, <= 3/hr AttentionArbiter budget, and instant handsOff/lock pause", async () => {
       let nowMs = 5_000_000;
@@ -1042,130 +716,7 @@ describe("Phase 5 Track p5-voice-omni (VO-8a, VO-3B, VO-5, VO-6, VO-7)", () => {
     });
   });
 
-  describe("5. VO-7: Managed Qwen3-TTS-12Hz-0.6B, Chatterbox-Turbo BYO-Only, Voice Studio .anpack & #sec-voice UI", () => {
-    it("enforces default-OFF + R-2 consent, blocks 8gb/12gb tiers, restricts 1.7B to >=32GB, yields on GameWatch, and restricts Chatterbox-Turbo to BYO HTTP", async () => {
-      expect(MANAGED_QWEN3_TTS_06B_PROFILE.license).toBe("Apache-2.0");
-      expect(MANAGED_QWEN3_TTS_06B_PROFILE.estimatedVramGb).toBe(2.2);
-      expect(MANAGED_QWEN3_TTS_06B_PROFILE.languages).toEqual(["en", "ja", "zh"]);
-      expect(OPTIONAL_QWEN3_TTS_17B_PROFILE.minVramTier).toBe("32gb");
-      expect(CHATTERBOX_TURBO_BYO_PRESET.managed).toBe(false);
-      expect(CHATTERBOX_TURBO_BYO_PRESET.transport).toBe("byo-http");
-
-      // Single managed runtime guard rejects Chatterbox-Turbo as a managed launcher
-      expect(() => assertSingleManagedGpuTtsRuntime("chatterbox-turbo")).toThrow(
-        /BYO HTTP preset ONLY/i,
-      );
-      const byoCfg = buildChatterboxTurboByoConfig({
-        mode: "local-gpu",
-        endpointUrl: "http://127.0.0.1:8880",
-        userConsented: true,
-      });
-      expect(byoCfg.provider).toBe("chatterbox-turbo-byo");
-      expect(byoCfg.endpointPath).toBe("/v1/audio/speech");
-
-      // Tier policy checks: blocked on 8gb/12gb, 1.7B blocked below 32gb
-      expect(
-        evaluateManagedQwen3TtsEligibility({ enabled: true, userConsented: true, vramTier: "8gb" })
-          .reason,
-      ).toBe("vram-tier-blocked");
-      expect(
-        evaluateManagedQwen3TtsEligibility({ enabled: true, userConsented: true, vramTier: "12gb" })
-          .reason,
-      ).toBe("vram-tier-blocked");
-      expect(
-        evaluateManagedQwen3TtsEligibility({
-          enabled: true,
-          userConsented: true,
-          variant: "qwen3-tts-12hz-1.7b",
-          vramTier: "24gb",
-        }).reason,
-      ).toBe("vram-1.7b-requires-32gb");
-      expect(
-        evaluateManagedQwen3TtsEligibility({
-          enabled: true,
-          userConsented: true,
-          variant: "qwen3-tts-12hz-1.7b",
-          vramTier: "32gb",
-        }).allowed,
-      ).toBe(true);
-
-      // Runtime lifecycle: default-OFF -> R-2 consent -> GPU start on 16gb -> GameWatch yield to 0-VRAM CPU
-      const governor = new ResourceGovernor({
-        vramBudgetProfile: "16gb",
-      });
-      let cpuCalls = 0;
-      let gpuCalls = 0;
-      let gpuDisposed = 0;
-
-      const cpuFallback: VoiceBackend = {
-        label: "Kyutai Pocket CPU Fallback",
-        kind: "onnx-cpu",
-        isGpuBacked: false,
-        supports: (lang) => lang === "en",
-        warm: async () => undefined,
-        synthesize: async (): Promise<SpokenAudio> => {
-          cpuCalls += 1;
-          return { samples: makeSine(0.05, 24_000, 300), sampleRate: 24_000 };
-        },
-        rest: async () => undefined,
-        dispose: async () => undefined,
-      };
-
-      const manager = new Qwen3TtsManager({
-        cpuFallbackBackend: cpuFallback,
-        resourceGovernor: governor,
-        gpuBackendFactory: () => ({
-          label: "Managed Qwen3-TTS-0.6B GPU",
-          kind: "expressive-gpu-local",
-          isGpuBacked: true,
-          supports: (lang) => lang === "en" || lang === "ja" || lang === "zh",
-          warm: async () => undefined,
-          synthesize: async (): Promise<SpokenAudio> => {
-            gpuCalls += 1;
-            return { samples: makeSine(0.05, 24_000, 500), sampleRate: 24_000 };
-          },
-          rest: async () => undefined,
-          dispose: async () => {
-            gpuDisposed += 1;
-          },
-        }),
-      });
-
-      // Default OFF -> uses CPU fallback
-      expect(manager.getStatus().state).toBe("off");
-      await manager.synthesize("Default off.", "en");
-      expect(cpuCalls).toBe(1);
-      expect(gpuCalls).toBe(0);
-
-      // Enabled without R-2 consent -> still blocked, uses CPU fallback
-      await manager.configure({ enabled: true, userConsented: false });
-      expect(manager.getStatus().state).toBe("consent-required");
-      await manager.synthesize("No consent yet.", "en");
-      expect(cpuCalls).toBe(2);
-      expect(gpuCalls).toBe(0);
-
-      // Enabled WITH R-2 consent on 16 GB tier -> runs GPU TTS and allocates ~2.2 GiB VRAM slot
-      await manager.configure({ enabled: true, userConsented: true });
-      await manager.synthesize("こんにちは!", "ja");
-      expect(gpuCalls).toBe(1);
-      expect(manager.getStatus().activePath).toBe("managed-qwen3-gpu");
-      expect(governor.allocatedVramBytes()).toBe(MANAGED_QWEN3_TTS_06B_PROFILE.estimatedVramBytes);
-
-      // GameWatch activates -> immediately yields GPU VRAM and falls back to 0-VRAM CPU TTS!
-      const yielded = await manager.onGameWatchChange(true);
-      expect(yielded.state).toBe("yielded-for-game");
-      expect(yielded.activePath).toBe("cpu-fallback");
-      expect(yielded.allocatedVramBytes).toBe(0);
-      expect(gpuDisposed).toBe(1);
-      expect(governor.allocatedVramBytes()).toBe(0);
-
-      await manager.synthesize("Speaking during game via CPU.", "en");
-      expect(cpuCalls).toBe(3);
-      expect(gpuCalls).toBe(1);
-      expect(QWEN3_TTS_RESOURCE_SLOT_ID).toBe("voice:gpu:qwen3-tts");
-
-      await manager.dispose();
-    });
+  describe("5. VO-7: Voice Studio .anpack & #sec-voice UI", () => {
 
     it("builds and validates consent-gated data-only .anpack Voice Studio packs and rejects missing consent, .svg, and code", async () => {
       const packDir = makeTempDir("astra-voice-studio-pack-");
@@ -1329,12 +880,8 @@ describe("Phase 5 Track p5-voice-omni (VO-8a, VO-3B, VO-5, VO-6, VO-7)", () => {
     it("has zero top-level static ML imports, zero plaintext fs.writeFileSync, and zero unsafe innerHTML in all Phase 5 voice files", () => {
       const files = [
         "src/core/omniAudioInput.ts",
-        "src/core/voice/kyutaiPocketTts.ts",
         "src/core/voice/aec3.ts",
-        "src/core/voice/camppSpeakerMatcher.ts",
-        "src/core/voice/liveSubtitlesNmt.ts",
         "src/core/voice/acousticEventClassifier.ts",
-        "src/core/voice/qwen3TtsManager.ts",
         "src/core/voice/voiceStudioPack.ts",
         "src/renderer/src/settings/voiceStudioPanel.ts",
       ];

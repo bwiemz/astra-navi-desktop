@@ -160,11 +160,11 @@ afterEach(async () => {
 });
 
 describe("Phase 3 Track 3 (T-3a): Zero-Network Release-Readiness Guardrails", () => {
-  it("passes all 6/6 offline release-readiness gates on the live repository via API and CLI", async () => {
+  it("passes all 7/7 offline release-readiness gates (incl. doc-counts) on the live repository via API and CLI", async () => {
     const report = await verifyReleaseReadiness({ rootDir: REPO_ROOT });
     expect(report.ok, JSON.stringify(report.checks, null, 2)).toBe(true);
-    expect(report.passed).toBe(6);
-    expect(report.total).toBe(6);
+    expect(report.passed).toBe(7);
+    expect(report.total).toBe(7);
 
     const { stdout } = await execFileAsync(
       process.execPath,
@@ -173,8 +173,8 @@ describe("Phase 3 Track 3 (T-3a): Zero-Network Release-Readiness Guardrails", ()
     );
     const cliReport = JSON.parse(stdout) as { ok: boolean; passed: number; total: number };
     expect(cliReport.ok).toBe(true);
-    expect(cliReport.passed).toBe(6);
-    expect(cliReport.total).toBe(6);
+    expect(cliReport.passed).toBe(7);
+    expect(cliReport.total).toBe(7);
   });
 
   it("detects Windows Authenticode & macOS notarization signing env hooks cleanly", () => {
@@ -201,7 +201,7 @@ describe("Phase 3 Track 3 (T-3a): Zero-Network Release-Readiness Guardrails", ()
   it("fails closed on every single release-readiness regression (signing, Playwright, preload chunks, plugin tamper, registry drift, supporter paywall)", async () => {
     const { root } = await makeTempRepo();
 
-    // Baseline synthetic repo passes 6/6
+    // Baseline synthetic repo passes 7/7 (doc-counts skip-passes without README/CLAIMS)
     const baseline = await verifyReleaseReadiness({ rootDir: root, requireBuildOutput: true });
     expect(baseline.ok, JSON.stringify(baseline.checks, null, 2)).toBe(true);
 

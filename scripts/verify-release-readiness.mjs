@@ -15,6 +15,10 @@
  *    `src/core/` is tracked in BOTH `tests/helpers/zpDataDir.ts` and `src/core/profileBackup.ts`.
  * 6. Open-core §4 boundary invariants: MIT license, all 7 open-core features unconditionally true
  *    in `src/shared/edition.ts`, and zero supporter-paywall checks in `src/core/`.
+ * 7. Documentation drift (`scripts/check-doc-counts.mjs`): README.md count markers match the live
+ *    unit/E2E file and signed-plugin counts, no hand-typed test count in README.md/SECURITY.md
+ *    contradicts them, and every repo path cited in `docs/CLAIMS.md` exists. Skipped (passing)
+ *    only when `rootDir` has neither README.md nor docs/CLAIMS.md (synthetic fixture repos).
  *
  * Usage:
  *   node scripts/verify-release-readiness.mjs
@@ -31,6 +35,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
+import { checkDocCounts } from "./check-doc-counts.mjs";
 
 const DEFAULT_REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -680,6 +685,33 @@ async function checkOpenCoreBoundary(root) {
 }
 
 /**
+ * Check 7: Documentation drift (live test/plugin counts and `docs/CLAIMS.md` paths).
+ * @param {string} root
+ */
+async function checkDocumentationDrift(root) {
+  if (!existsSync(join(root, "README.md")) && !existsSync(join(root, "docs", "CLAIMS.md"))) {
+    return {
+      id: "doc-counts",
+      ok: true,
+      detail: "Skipped: rootDir has neither README.md nor docs/CLAIMS.md",
+      failures: [],
+      meta: { skipped: true },
+    };
+  }
+  const report = await checkDocCounts({ rootDir: root });
+  const { unit, e2e, plugins } = report.counts;
+  return {
+    id: "doc-counts",
+    ok: report.ok,
+    detail: report.ok
+      ? `README counts match live disk (${unit} unit files, ${e2e} E2E files, ${plugins} signed plugins), 0 contradicting test counts, ${report.claimsPathsChecked} docs/CLAIMS.md paths exist`
+      : report.failures.join("; "),
+    failures: report.failures,
+    meta: { counts: report.counts, claimsPathsChecked: report.claimsPathsChecked },
+  };
+}
+
+/**
  * Runs all zero-network release-readiness checks against `rootDir`.
  * @param {{ rootDir?: string; env?: Record<string, string | undefined>; requireBuildOutput?: boolean; requireSigningEnv?: boolean }} [options]
  */
@@ -696,6 +728,7 @@ export async function verifyReleaseReadiness(options = {}) {
     checkBundledPluginSignatures(rootDir),
     checkZeroPlaintextRegistryParity(rootDir),
     checkOpenCoreBoundary(rootDir),
+    checkDocumentationDrift(rootDir),
   ]);
 
   const passed = checks.filter((c) => c.ok).length;

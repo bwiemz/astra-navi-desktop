@@ -19,10 +19,17 @@ import {
   type NativeThemeLike,
   type WindowsBackdropMaterial,
 } from "../src/main/nativeSurfaces.ts";
+import { pythonImportsGate } from "./helpers/pythonDbus.ts";
 
 const execFileAsync = promisify(execFile);
 const REPO_ROOT = resolve(import.meta.dirname, "..");
 const VERIFY_SCRIPT = join(REPO_ROOT, "scripts", "verify-packaging-manifests.mjs");
+// The manifest cross-check parses with Python's stdlib ElementTree and PyYAML.
+const PY_YAML = pythonImportsGate(
+  "python-yaml",
+  "PyYAML (python3-yaml)",
+  "import yaml, xml.etree.ElementTree",
+);
 
 class FakeNativeTheme extends EventEmitter implements NativeThemeLike {
   prefersReducedTransparency = false;
@@ -565,7 +572,8 @@ describe("P6-4 Storefront & Multi-Arch Packaging Manifests Verification", () => 
     }
   });
 
-  it("validates XML and YAML manifests with stdlib ElementTree & PyYAML plus Linux arm64 matrix structure", async () => {
+  it.skipIf(!PY_YAML.run)("validates XML and YAML manifests with stdlib ElementTree & PyYAML plus Linux arm64 matrix structure", async () => {
+    PY_YAML.require();
     const { stdout } = await execFileAsync("python3", [
       "-c",
       [
@@ -637,7 +645,7 @@ describe("P6-4 Storefront & Multi-Arch Packaging Manifests Verification", () => 
 
     // 2. Drift package.json version
     const origPkg = await readFile(join(tmp, "package.json"), "utf8");
-    await writeFile(join(tmp, "package.json"), origPkg.replace('"1.0.0-rc.1"', '"9.9.9"'), "utf8");
+    await writeFile(join(tmp, "package.json"), origPkg.replace(/"version": "[^"]+"/, '"version": "9.9.9"'), "utf8");
 
     const tampered = await runPackagingVerifier(tmp);
     expect(tampered.exitCode).toBe(1);

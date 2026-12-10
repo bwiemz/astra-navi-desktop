@@ -70,7 +70,6 @@ Operating-system integration lives behind [`PlatformAdapter`](src/core/platform/
 | `src/core/platform/windows.ts` | `WindowsPlatformAdapter` (Win32 / UIA `win-hands.exe` / WGC / WASAPI / DXGI LUID / VSS) |
 | `src/core/platform/winSandbox.ts` | Windows secondary desktop, Windows Sandbox `.wsb`, ReFS CoW & VSS Base64-encoded PowerShell contracts |
 | `src/core/platform/macos.ts` | `MacOsPlatformAdapter` (JXA, `AXUIElement`, `ScreenCaptureKit`/`screencapture`, CoreAudio, APFS `cp -c`, Seatbelt) |
-| `src/core/platform/mobile.ts` | `BridgeMobileRuntimeAdapter` (Android `phone-app/` & iOS `ios-app/` parity contract) |
 | `src/core/platform/safety.ts` | Cross-platform desktop safety guards |
 
 ### High-Value Cross-Platform Contributor Areas

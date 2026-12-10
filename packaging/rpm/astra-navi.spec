@@ -2,7 +2,7 @@
 # Canonical App ID: app.astranavi.Desktop
 # Privacy posture: Local-first on-device inference & encrypted local memory; zero telemetry by default.
 
-%global upstream_version 1.0.0-rc.1
+%global upstream_version 1.0.0-beta.1
 %global app_id app.astranavi.Desktop
 %global debug_package %{nil}
 %global __brp_strip %{nil}
@@ -14,7 +14,7 @@
 %endif
 
 Name:           astra-navi-desktop
-Version:        1.0.0~rc.1
+Version:        1.0.0~beta.1
 Release:        1%{?dist}
 Summary:        Local-first AI desktop companion with 3D VRM/MMD avatar
 
@@ -95,5 +95,5 @@ appstream-util validate-relax --nonet %{buildroot}%{_metainfodir}/%{app_id}.meta
 %{_datadir}/icons/hicolor/256x256/apps/%{app_id}.png
 
 %changelog
-* Mon Apr 01 2026 Astra Navi Contributors <maintainers@astranavi.app> - 1.0.0~rc.1-1
-- Initial Fedora/RHEL RPM specification for Astra Navi Desktop 1.0.0-rc.1 (x86_64 and aarch64)
+* Thu Dec 10 2026 Astra Navi Contributors <maintainers@astranavi.app> - 1.0.0~beta.1-1
+- Initial Fedora/RHEL RPM specification for Astra Navi Desktop 1.0.0-beta.1 (x86_64 and aarch64)

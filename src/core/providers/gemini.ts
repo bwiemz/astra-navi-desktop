@@ -10,6 +10,11 @@ import {
   type OpenAiToolNameMap,
 } from "../openaiBackend.ts";
 import { sameOriginRedirectsOnly } from "../sameOriginFetch.ts";
+import {
+  DEFAULT_MAX_TOOL_STEPS,
+  runSharedToolLoop,
+  type SharedModelStepResult,
+} from "../sharedToolLoop.ts";
 import { findCloudModelSpec } from "./catalog.ts";
 import {
   assertProviderClassificationAllowed,
@@ -23,10 +28,12 @@ import {
   type ProviderResponse,
 } from "./types.ts";
 
-const MAX_TOOL_STEPS = 8;
+export { DEFAULT_MAX_TOOL_STEPS };
 
 interface GeminiPart {
   text?: string;
+  thought?: boolean;
+  thoughtSignature?: string;
   functionCall?: { name: string; args?: Record<string, unknown> };
   functionResponse?: { name: string; response: Record<string, unknown> };
 }
@@ -158,106 +165,138 @@ class GeminiChatSession implements ChatSessionLike {
     const contents = historyToGeminiContents([...this.history, userItem], nameMap);
     const tools = convertTools(options.functions, nameMap);
     const modelResponseParts: ChatModelResponse["response"] = [];
-    let finalAssistantText = "";
+    let completedNormally = false;
 
-    for (let step = 0; step < MAX_TOOL_STEPS; step += 1) {
-      if (options.signal?.aborted) break;
-      let effectiveSystem = this.systemPrompt;
-      if (options.beforeModelStep) {
-        const hookRes = await options.beforeModelStep({
-          step,
-          kind: "prompt",
-          provider: "gemini",
-          locality: this.adapter.locality,
-          host: this.adapter.host,
-          systemPrompt: effectiveSystem,
-          messages: contents,
-        });
-        if (hookRes?.systemPrompt !== undefined) {
-          effectiveSystem = hookRes.systemPrompt;
-        }
-        if (hookRes?.scrubText) {
-          const scrub = hookRes.scrubText;
-          effectiveSystem = scrub(effectiveSystem);
-          for (const entry of contents) {
-            for (const part of entry.parts) {
-              if (typeof part.text === "string") {
-                part.text = scrub(part.text);
-              }
-              if (part.functionCall?.args && typeof part.functionCall.args === "object") {
-                part.functionCall.args = scrubJsonValueStrings(
-                  part.functionCall.args,
-                  scrub,
-                ) as Record<string, unknown>;
-              }
-              if (part.functionResponse?.response) {
-                part.functionResponse.response = scrubJsonValueStrings(
-                  part.functionResponse.response,
-                  scrub,
-                ) as Record<string, unknown>;
+    try {
+      const loopResult = await runSharedToolLoop({
+        functions: options.functions,
+        maxToolSteps: options.maxToolSteps,
+        maxParallelFunctionCalls: options.maxParallelFunctionCalls,
+        maxTokens: options.maxTokens,
+        signal: options.signal,
+        onTextChunk: options.onTextChunk,
+        modelResponseParts,
+        resolveToolName: (wireName) => nameMap.wireToReal.get(wireName) ?? wireName,
+        executeStep: async (req): Promise<SharedModelStepResult> => {
+          let effectiveSystem = this.systemPrompt;
+          if (req.disableThinkingForRecovery) {
+            const nudge =
+              "Do not output empty content or reasoning-only output. Reply directly with visible text now.";
+            effectiveSystem = effectiveSystem ? `${effectiveSystem}\n\n${nudge}` : nudge;
+          }
+          if (options.beforeModelStep) {
+            const hookRes = await options.beforeModelStep({
+              step: req.step,
+              kind: "prompt",
+              provider: "gemini",
+              locality: this.adapter.locality,
+              host: this.adapter.host,
+              systemPrompt: effectiveSystem,
+              messages: contents,
+            });
+            if (hookRes?.systemPrompt !== undefined) {
+              effectiveSystem = hookRes.systemPrompt;
+            }
+            if (hookRes?.scrubText) {
+              const scrub = hookRes.scrubText;
+              effectiveSystem = scrub(effectiveSystem);
+              for (const entry of contents) {
+                for (const part of entry.parts) {
+                  if (typeof part.text === "string") {
+                    part.text = scrub(part.text);
+                  }
+                  if (part.functionCall?.args && typeof part.functionCall.args === "object") {
+                    part.functionCall.args = scrubJsonValueStrings(
+                      part.functionCall.args,
+                      scrub,
+                    ) as Record<string, unknown>;
+                  }
+                  if (part.functionResponse?.response) {
+                    part.functionResponse.response = scrubJsonValueStrings(
+                      part.functionResponse.response,
+                      scrub,
+                    ) as Record<string, unknown>;
+                  }
+                }
               }
             }
           }
-        }
-      }
-      const stepRes = await this.adapter.sendGenerateRequest({
-        modelId: this.modelId,
-        system: effectiveSystem,
-        contents,
-        tools,
-        dataClassification: this.dataClassification,
-        maxTokens: options.maxTokens ?? 1024,
-        temperature: options.temperature ?? 0.4,
-        signal: options.signal,
-        onTextChunk: options.onTextChunk,
-      });
-
-      if (stepRes.text) {
-        finalAssistantText += stepRes.text;
-        modelResponseParts.push(stepRes.text);
-      }
-      if (stepRes.toolCalls.length === 0 || !options.functions) break;
-
-      const modelParts: GeminiPart[] = [];
-      if (stepRes.text) modelParts.push({ text: stepRes.text });
-      for (const tc of stepRes.toolCalls) {
-        modelParts.push({ functionCall: { name: tc.wireName, args: tc.params } });
-      }
-      contents.push({ role: "model", parts: modelParts });
-
-      const responseParts: GeminiPart[] = [];
-      for (const tc of stepRes.toolCalls) {
-        const realName = nameMap.wireToReal.get(tc.wireName) ?? tc.wireName;
-        const fn = options.functions[realName];
-        let resultText: string;
-        if (!fn) {
-          resultText = `That failed: unknown tool "${realName}".`;
-        } else {
-          try {
-            const raw = await fn.handler(tc.params as never);
-            resultText = typeof raw === "string" ? raw : JSON.stringify(raw ?? "");
-          } catch (err) {
-            resultText = `That failed: ${err instanceof Error ? err.message : String(err)}`;
+          const stepRes = await this.adapter.sendGenerateRequest({
+            modelId: this.modelId,
+            system: effectiveSystem,
+            contents,
+            tools: req.allowTools ? tools : [],
+            dataClassification: this.dataClassification,
+            maxTokens: req.maxTokens ?? options.maxTokens ?? 1024,
+            temperature: options.temperature ?? 0.4,
+            signal: options.signal,
+            onTextChunk: options.onTextChunk,
+            onResponseChunk: options.onResponseChunk,
+          });
+          return {
+            text: stepRes.text,
+            reasoning: stepRes.reasoning,
+            thinkingBlocks: stepRes.thinkingBlocks,
+            hadThinking: stepRes.hadThinking,
+            toolCalls: stepRes.toolCalls.map((tc) => ({
+              id: tc.id,
+              wireName: tc.wireName,
+              params: tc.params,
+              ...(tc.thoughtSignature ? { meta: { thoughtSignature: tc.thoughtSignature } } : {}),
+            })),
+            textAlreadyStreamed: true,
+          };
+        },
+        appendToolTurn: (stepRes, executions) => {
+          const modelParts: GeminiPart[] = [];
+          const thoughtParts = Array.isArray(stepRes.thinkingBlocks)
+            ? (stepRes.thinkingBlocks as GeminiPart[])
+            : [];
+          if (thoughtParts.length > 0) {
+            modelParts.push(...thoughtParts);
+          } else if (stepRes.reasoning) {
+            modelParts.push({ text: stepRes.reasoning, thought: true });
           }
-        }
-        modelResponseParts.push({
-          type: "functionCall",
-          name: realName,
-          params: tc.params,
-          result: resultText,
-        });
-        responseParts.push({
-          functionResponse: {
-            name: tc.wireName,
-            response: { result: resultText },
-          },
-        });
-      }
-      contents.push({ role: "user", parts: responseParts });
-    }
+          if (stepRes.text) modelParts.push({ text: stepRes.text });
+          for (const exec of executions) {
+            const thoughtSignature =
+              typeof exec.call.meta?.["thoughtSignature"] === "string"
+                ? exec.call.meta["thoughtSignature"]
+                : undefined;
+            modelParts.push({
+              functionCall: {
+                name: exec.call.wireName,
+                args: exec.call.params ?? exec.params,
+              },
+              ...(thoughtSignature ? { thoughtSignature } : {}),
+            });
+          }
+          contents.push({ role: "model", parts: modelParts });
 
-    this.history.push(userItem, { type: "model", response: modelResponseParts });
-    return finalAssistantText;
+          const responseParts: GeminiPart[] = executions.map((exec) => ({
+            functionResponse: {
+              name: exec.call.wireName,
+              response: { result: exec.resultText },
+            },
+          }));
+          contents.push({ role: "user", parts: responseParts });
+        },
+        appendWrapUpPrompt: (wrapUpPrompt) => {
+          const last = contents[contents.length - 1];
+          if (last && last.role === "user") {
+            last.parts.push({ text: wrapUpPrompt });
+          } else {
+            contents.push({ role: "user", parts: [{ text: wrapUpPrompt }] });
+          }
+        },
+      });
+      completedNormally = true;
+      return loopResult.text;
+    } finally {
+      if (completedNormally || modelResponseParts.length > 0) {
+        this.history.push(userItem, { type: "model", response: modelResponseParts });
+      }
+    }
   }
 
   async decide(
@@ -394,10 +433,19 @@ export class GeminiAdapter implements ProviderAdapter {
     temperature: number;
     signal?: AbortSignal;
     onTextChunk?: (delta: string) => void;
+    onResponseChunk?: ChatSessionPromptOptions["onResponseChunk"];
     stream?: boolean;
   }): Promise<{
     text: string;
-    toolCalls: { id: string; wireName: string; params: Record<string, unknown> }[];
+    reasoning: string;
+    thinkingBlocks: GeminiPart[];
+    hadThinking: boolean;
+    toolCalls: {
+      id: string;
+      wireName: string;
+      params: Record<string, unknown>;
+      thoughtSignature?: string;
+    }[];
     inputTokens: number;
     outputTokens: number;
   }> {
@@ -447,39 +495,82 @@ export class GeminiAdapter implements ProviderAdapter {
       );
     }
 
+    let inThoughtSegment = false;
+    let callCounter = 0;
+
     const extractFromPayload = (
       payload: Record<string, unknown>,
       emitDelta: boolean,
     ): {
       text: string;
-      toolCalls: { id: string; wireName: string; params: Record<string, unknown> }[];
+      reasoning: string;
+      thinkingBlocks: GeminiPart[];
+      toolCalls: {
+        id: string;
+        wireName: string;
+        params: Record<string, unknown>;
+        thoughtSignature?: string;
+      }[];
       inputTokens: number;
       outputTokens: number;
     } => {
       let text = "";
-      const toolCalls: { id: string; wireName: string; params: Record<string, unknown> }[] = [];
+      let reasoning = "";
+      const thinkingBlocks: GeminiPart[] = [];
+      const toolCalls: {
+        id: string;
+        wireName: string;
+        params: Record<string, unknown>;
+        thoughtSignature?: string;
+      }[] = [];
       const candidates = Array.isArray(payload["candidates"]) ? payload["candidates"] : [];
       const first = candidates[0] as Record<string, unknown> | undefined;
       const content = first?.["content"] as Record<string, unknown> | undefined;
       const parts = Array.isArray(content?.["parts"]) ? (content["parts"] as GeminiPart[]) : [];
       for (const part of parts) {
-        if (typeof part.text === "string" && part.text.length > 0) {
+        if (part.thought === true && typeof part.text === "string" && part.text.length > 0) {
+          reasoning += part.text;
+          thinkingBlocks.push({
+            text: part.text,
+            thought: true,
+            ...(typeof part.thoughtSignature === "string" && part.thoughtSignature.length > 0
+              ? { thoughtSignature: part.thoughtSignature }
+              : {}),
+          });
+          if (emitDelta) {
+            inThoughtSegment = true;
+            params.onResponseChunk?.({ type: "segment", segmentType: "thought" });
+          }
+        } else if (typeof part.text === "string" && part.text.length > 0) {
+          if (emitDelta && inThoughtSegment) {
+            inThoughtSegment = false;
+            params.onResponseChunk?.({
+              type: "segment",
+              segmentType: "thought",
+              segmentEndTime: Date.now(),
+            });
+          }
           text += part.text;
           if (emitDelta) params.onTextChunk?.(part.text);
         } else if (part.functionCall && typeof part.functionCall.name === "string") {
           toolCalls.push({
-            id: `gem_call_${toolCalls.length}`,
+            id: `gem_call_${callCounter++}`,
             wireName: part.functionCall.name,
             params:
               part.functionCall.args && typeof part.functionCall.args === "object"
                 ? part.functionCall.args
                 : {},
+            ...(typeof part.thoughtSignature === "string" && part.thoughtSignature.length > 0
+              ? { thoughtSignature: part.thoughtSignature }
+              : {}),
           });
         }
       }
       const usage = payload["usageMetadata"] as Record<string, unknown> | undefined;
       return {
         text,
+        reasoning,
+        thinkingBlocks,
         toolCalls,
         inputTokens: typeof usage?.["promptTokenCount"] === "number" ? usage["promptTokenCount"] : 0,
         outputTokens:
@@ -490,16 +581,35 @@ export class GeminiAdapter implements ProviderAdapter {
     const contentType = res.headers.get("content-type") ?? "";
     if (!useStream || !res.body || contentType.includes("application/json")) {
       const json = (await res.json()) as Record<string, unknown>;
-      return extractFromPayload(json, true);
+      const extracted = extractFromPayload(json, true);
+      if (inThoughtSegment) {
+        inThoughtSegment = false;
+        params.onResponseChunk?.({
+          type: "segment",
+          segmentType: "thought",
+          segmentEndTime: Date.now(),
+        });
+      }
+      return {
+        ...extracted,
+        hadThinking: extracted.thinkingBlocks.length > 0 || extracted.reasoning.trim().length > 0,
+      };
     }
 
     const reader = res.body.getReader();
     const decoder = new TextDecoder("utf-8");
     let buffer = "";
     let fullText = "";
+    let fullReasoning = "";
+    let lastThoughtSignature = "";
     let inputTokens = 0;
     let outputTokens = 0;
-    const toolCalls: { id: string; wireName: string; params: Record<string, unknown> }[] = [];
+    const toolCalls: {
+      id: string;
+      wireName: string;
+      params: Record<string, unknown>;
+      thoughtSignature?: string;
+    }[] = [];
 
     const handleLine = (line: string): void => {
       const trimmed = line.trim();
@@ -514,6 +624,10 @@ export class GeminiAdapter implements ProviderAdapter {
       }
       const extracted = extractFromPayload(chunk, true);
       fullText += extracted.text;
+      fullReasoning += extracted.reasoning;
+      for (const blk of extracted.thinkingBlocks) {
+        if (blk.thoughtSignature) lastThoughtSignature = blk.thoughtSignature;
+      }
       toolCalls.push(...extracted.toolCalls);
       if (extracted.inputTokens > 0) inputTokens = extracted.inputTokens;
       if (extracted.outputTokens > 0) outputTokens = extracted.outputTokens;
@@ -532,11 +646,37 @@ export class GeminiAdapter implements ProviderAdapter {
         }
       }
       if (buffer.trim()) handleLine(buffer);
+      if (inThoughtSegment) {
+        inThoughtSegment = false;
+        params.onResponseChunk?.({
+          type: "segment",
+          segmentType: "thought",
+          segmentEndTime: Date.now(),
+        });
+      }
     } finally {
       reader.releaseLock();
     }
 
-    return { text: fullText, toolCalls, inputTokens, outputTokens };
+    const thinkingBlocks: GeminiPart[] = fullReasoning
+      ? [
+          {
+            text: fullReasoning,
+            thought: true,
+            ...(lastThoughtSignature ? { thoughtSignature: lastThoughtSignature } : {}),
+          },
+        ]
+      : [];
+
+    return {
+      text: fullText,
+      reasoning: fullReasoning,
+      thinkingBlocks,
+      hadThinking: thinkingBlocks.length > 0 || fullReasoning.trim().length > 0,
+      toolCalls,
+      inputTokens,
+      outputTokens,
+    };
   }
 
   async complete(req: ProviderCompletionRequest): Promise<ProviderResponse> {

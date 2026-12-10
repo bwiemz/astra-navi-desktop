@@ -309,7 +309,7 @@ describe("Phase 2 Live Hardware QA Audit Regressions (Blockers 1-5, Medium 1, Mi
         getPath: () => dir,
         getAppPath: () => dir,
         getName: () => "astra-navi-desktop",
-        getVersion: () => "1.0.0-rc.1",
+        getVersion: () => "1.0.0-beta.1",
         isPackaged: false,
       },
       BrowserWindow: vi.fn(),

@@ -1,7 +1,7 @@
 # Astra Navi Desktop — Microsoft Store & MSIX Packaging Guide
 
 - **Canonical Identity:** `app.astranavi.Desktop`
-- **Package Version Sync:** `package.json` `1.0.0-rc.1` maps to MSIX 4-part quad `1.0.0.0` (Microsoft Store requires `Major.Minor.Build.0` with a zero 4th component).
+- **Package Version Sync:** `package.json` `1.0.0-beta.1` maps to MSIX 4-part quad `1.0.0.0` (Microsoft Store requires `Major.Minor.Build.0` with a zero 4th component).
 - **License:** MIT (open-core; zero paywalled security, memory, or local inference features).
 - **Supported Architectures:** `x64` and `arm64` (packaged individually and combined into a `.msixbundle`).
 
