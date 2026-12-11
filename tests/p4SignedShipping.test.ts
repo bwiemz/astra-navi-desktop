@@ -1165,6 +1165,11 @@ describe("P4-6b: Packaging, macOS Notarization, TCC Info.plist, Azure Artifact S
     expect(raw).toContain("AZURE_CODE_SIGNING_ACCOUNT");
     expect(raw).toContain("AZURE_CODE_SIGNING_PUBLISHER");
     expect(raw).toContain("http://timestamp.acs.microsoft.com");
+
+    // macOS electron-builder requires icon PNG dimensions >= 512x512 (IHDR width/height at bytes 16..24)
+    const iconPng = await readFile(join(ROOT, "assets", "icon.png"));
+    expect(iconPng.readUInt32BE(16)).toBeGreaterThanOrEqual(512);
+    expect(iconPng.readUInt32BE(20)).toBeGreaterThanOrEqual(512);
   });
 
   it("validates .github/workflows/release.yml package-macos, win-arm64 NativeAOT leg, and dry-run fallback", async () => {
