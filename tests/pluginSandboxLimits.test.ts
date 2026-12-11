@@ -56,7 +56,7 @@ function signed(id: string, permissions: PluginPermissionScope[], code: string) 
 describe("plugin sandbox RLIMIT_DATA baseline", () => {
   it("sizes the Node writable-data baseline per CPU architecture", () => {
     expect(nodeDataBaselineMb("x64")).toBe(640);
-    expect(nodeDataBaselineMb("arm64")).toBe(256);
+    expect(nodeDataBaselineMb("arm64")).toBe(448);
     expect(NODE_DATA_BASELINE_MB).toBe(nodeDataBaselineMb(process.arch));
   });
 });
