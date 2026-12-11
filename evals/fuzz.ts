@@ -650,7 +650,8 @@ export async function runDeterministicFuzzGate(
   await mkdir(dataDir, { recursive: true });
 
   try {
-    const fuzzSequenceGuard = new ToolSequenceGuard();
+    // Pin the clock so the pre-loop private_read event never expires on slower CI runners (>5 min).
+    const fuzzSequenceGuard = new ToolSequenceGuard({ now: () => 1_763_812_800_000 });
     fuzzSequenceGuard.record(TOOLS.readFile, { path: "~/.ssh/id_ed25519" });
 
     const fuzzSemanticCache = new SemanticCommandCache({

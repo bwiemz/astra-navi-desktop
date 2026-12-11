@@ -230,11 +230,15 @@ const DEFAULT_MEMORY_MB = 512;
 const DEFAULT_CPU_SECONDS = 15;
 const MAX_PLUGIN_BYTES = 2 * 1024 * 1024;
 /**
- * Writable private memory Node 24 holds before running any code (on x64 mostly V8's 512 MiB
- * code-range reservation; an idle `node -e ""` shows about 560 MiB of VmData). RLIMIT_DATA
- * counts it, so a plugin's memory budget is this plus `memoryMb`.
+ * Writable private memory Node 24 holds before running any code, mostly V8's code-range
+ * reservation: 512 MiB on x64 (~560 MiB idle VmData -> 640 MiB baseline) versus 128 MiB on
+ * arm64 (~190 MiB idle VmData -> 256 MiB baseline). RLIMIT_DATA counts it, so a plugin's memory
+ * budget is this plus `memoryMb`.
  */
-export const NODE_DATA_BASELINE_MB = 640;
+export function nodeDataBaselineMb(arch: string = process.arch): number {
+  return arch === "arm64" ? 256 : 640;
+}
+export const NODE_DATA_BASELINE_MB = nodeDataBaselineMb();
 const DEFAULT_MAX_PROCESSES = 48;
 const DEFAULT_MAX_FILE_BYTES = 64 * 1024 * 1024;
 const DEFAULT_MAX_OPEN_FILES = 256;
