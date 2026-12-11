@@ -391,7 +391,7 @@ export class StreamingJsonParamGuard {
   trippedReason: string | null = null;
 
   constructor(options: StreamingParamGuardOptions = {}) {
-    this.maxBytes = Math.max(512, options.maxParamBytes ?? 16_384);
+    this.maxBytes = Math.max(512, options.maxParamBytes ?? 65_536);
     this.maxDepth = Math.max(4, options.maxBraceDepth ?? 12);
     this.maxCharRun = Math.max(16, options.maxRepeatedCharRun ?? 48);
   }
@@ -437,15 +437,24 @@ export class StreamingJsonParamGuard {
     }
 
     // Detect single-char degeneration (`aaaaaaaa...`) or short repeating tail (`",",","...`).
+    // Ignore normal code indentation whitespace and comment/markdown divider runs (`----`, `====`)
+    // so legitimate deeply indented source files (e.g. Flutter/Dart widget trees) are not aborted.
     const tail = this.buffer.slice(-this.maxCharRun);
-    if (tail.length >= this.maxCharRun && /^(.)\1+$/.test(tail)) {
+    if (
+      tail.length >= this.maxCharRun &&
+      /^(.)\1+$/.test(tail) &&
+      !/^[\s\-_=*#]+$/.test(tail)
+    ) {
       this.trippedReason = `Detected degenerate character repetition in "${chunk.functionName}" parameters.`;
       return { ok: false, reason: this.trippedReason };
     }
     const patternTail = this.buffer.slice(-64);
-    if (patternTail.length === 64 && /^(.{2,6})\1{7,}/.test(patternTail)) {
-      this.trippedReason = `Detected repetitive token loop in "${chunk.functionName}" parameters.`;
-      return { ok: false, reason: this.trippedReason };
+    if (patternTail.length === 64) {
+      const repeatMatch = /^(.{2,6})\1{7,}/.exec(patternTail);
+      if (repeatMatch?.[1] && !/^[\s\-_=*#\\nrt]+$/.test(repeatMatch[1])) {
+        this.trippedReason = `Detected repetitive token loop in "${chunk.functionName}" parameters.`;
+        return { ok: false, reason: this.trippedReason };
+      }
     }
 
     return { ok: true };
