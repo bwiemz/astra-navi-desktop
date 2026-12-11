@@ -5,7 +5,12 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildBwrapArgs, runBwrapCommand } from "../src/core/microSandbox.ts";
 import { bwrapReadyForSuite } from "./helpers/bwrap.ts";
-import { isSetuidBwrap, PluginSandbox } from "../src/core/pluginSandbox.ts";
+import {
+  isSetuidBwrap,
+  NODE_DATA_BASELINE_MB,
+  nodeDataBaselineMb,
+  PluginSandbox,
+} from "../src/core/pluginSandbox.ts";
 import { signPluginManifest, type PluginPermissionScope } from "../src/core/pluginSdk.ts";
 
 const bwrapReady = await bwrapReadyForSuite();
@@ -47,6 +52,14 @@ function signed(id: string, permissions: PluginPermissionScope[], code: string) 
   };
   return { manifest, signature: signPluginManifest(manifest, privateKey), entryBytes };
 }
+
+describe("plugin sandbox RLIMIT_DATA baseline", () => {
+  it("sizes the Node writable-data baseline per CPU architecture", () => {
+    expect(nodeDataBaselineMb("x64")).toBe(640);
+    expect(nodeDataBaselineMb("arm64")).toBe(256);
+    expect(NODE_DATA_BASELINE_MB).toBe(nodeDataBaselineMb(process.arch));
+  });
+});
 
 describe.skipIf(!bwrapReady)("plugin sandbox resource limits are enforced", () => {
   it("memory: a plugin cannot allocate past memoryMb (Buffers included, not just the JS heap)", async () => {

@@ -84,7 +84,7 @@ afterEach(async () => {
   }
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
-    if (dir) await rm(dir, { recursive: true, force: true });
+    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 });
   }
   vi.restoreAllMocks();
 });
@@ -588,6 +588,10 @@ describe("P5 Seam 3: omniAudioInput <-> llamaServerBackend <-> Brain / ArchivedT
       engine: fakeEngine,
       historyFile: join(dataDir, "conversation.json"),
       emit: () => undefined,
+    });
+    cleanups.push(async () => {
+      await brain.hold();
+      await archive.flush();
     });
 
     const brainAudioEnv = createOmniAudioEnvelope(makeValidPcmWavBuffer(1), { source: "mic-wake" });
