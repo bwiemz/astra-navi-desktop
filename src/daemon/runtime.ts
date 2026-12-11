@@ -3148,13 +3148,13 @@ export class AstraDaemon {
       encryptedStore,
       snapshotUndo: () =>
         this.safetyHandle?.snapshotUndo ?? this.brain?.getSafetyServices().snapshotUndo,
-      onStopTask: async (task) => {
+      // Cuts speech and the brain turn only. Cancelling a mission is `stopMission`'s alone:
+      // it knows who asked and its outcome is what the inbox reports, so a stop reaches the
+      // board once and is credited to the right surface.
+      onStopTask: () => {
         this.uiBridge.onVoiceStopSpeaking?.();
         this.voiceAudio.interruptSpeaking();
         this.brain?.interrupt();
-        if (task.missionId) {
-          await this.board?.cancel(task.missionId, { from: "pc" }).catch(() => undefined);
-        }
       },
       stopMission: async (missionId, ctx) =>
         (await this.board?.cancel(
@@ -3162,7 +3162,7 @@ export class AstraDaemon {
           ctx.source === "phone"
             ? { from: "device", name: ctx.deviceName ?? "Phone" }
             : { from: "pc" },
-        )) === "cancelled",
+        )) ?? "failed",
       rollbackMission: async (missionId) => (await this.board?.rollback(missionId)) ?? false,
       answerApproval: (approvalId, allowed, ctx) =>
         (ctx.source === "phone"
