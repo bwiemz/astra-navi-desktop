@@ -33,10 +33,38 @@ export interface AttentionTarget {
   pinned: boolean;
 }
 
+/** One project a request could mean, with the short label that tells it apart (e.g. `main`). */
+export interface ProjectChoice {
+  projectPath: string;
+  projectName: string;
+  label: string;
+}
+
+/**
+ * Several projects fit and nothing tells them apart (two worktrees both named `Orbit`).
+ * Nothing is acted on until the user picks one; `question` is the short spoken form.
+ */
+export interface ProjectAmbiguity {
+  /** The shared project name, or `"project"` when the candidates' names differ. */
+  projectName: string;
+  question: string;
+  choices: ProjectChoice[];
+}
+
+/** How a single project was settled on: identity is the `.uproject` path, never the name. */
+export type ProjectResolutionVia = "only_match" | "pin" | "focus" | "ide" | "workspace";
+
+export type ProjectResolution =
+  | { status: "none" }
+  | { status: "resolved"; projectPath: string; via: ProjectResolutionVia }
+  | { status: "ambiguous"; ambiguity: ProjectAmbiguity };
+
 export interface SharedAttentionState {
   current: AttentionTarget | null;
   candidates: AttentionTarget[];
   pinnedTarget: AttentionTarget | null;
+  /** A pending "which one?" question; cleared once a pin, the IDE, or a new focus decides. */
+  ambiguity: ProjectAmbiguity | null;
   updatedAt: string;
 }
 
@@ -51,6 +79,8 @@ export interface DeicticResolution {
   pinned: boolean;
   candidates: AttentionTarget[];
   reason: string;
+  /** Set (with `resolved: false`) when the reference fits several projects; ask, don't act. */
+  ambiguity?: ProjectAmbiguity;
 }
 
 export const SHARED_ATTENTION_IPC = {

@@ -7,6 +7,10 @@ import {
   type AttentionTarget,
   type AttentionTargetKind,
   type DeicticResolution,
+  type ProjectAmbiguity,
+  type ProjectChoice,
+  type ProjectResolution,
+  type ProjectResolutionVia,
   type SharedAttentionState,
 } from "../shared/sharedAttention.ts";
 import { assertDataDirWritable } from "./dataDirFreeze.ts";
@@ -42,10 +46,16 @@ import { isPrivate } from "./watch.ts";
  *   optional `ExclusionPolicy`.
  * - Optional durable preference persistence (pinned target & recent non-sensitive project
  *   associations) uses `writeFileDurably` exclusively (mode `0600`, no plain renames).
+ * - A project's identity is its canonical `.uproject` path, never its name: two worktrees that
+ *   both hold `Orbit.uproject` stay two projects. A name that fits several is settled only by a
+ *   user pin, a verified IDE association, or a unique workspace match; otherwise the result is a
+ *   `ProjectAmbiguity` to ask about, never the first match.
  */
 
 const DEFAULT_OWN_APPS = ["astra-navi", "astra-navi-desktop", "ai-chan", "ai-chan-desktop"];
 const MAX_CANDIDATES = 12;
+/** Beyond this many, the spoken question gives a count and leaves the list to the screen. */
+const MAX_SPOKEN_CHOICES = 3;
 const MAX_LABEL_CHARS = 180;
 const MAX_PREVIEW_CHARS = 160;
 const MAX_SCAN_DEPTH = 3;
@@ -144,6 +154,33 @@ export interface UnrealBuildFocusInput {
   app?: string;
 }
 
+/** Extra signals a caller has about the request when a project name fits several projects. */
+export interface ProjectLookupHints {
+  /** Only projects inside one of these folders may be chosen (e.g. the approved workspaces). */
+  withinRoots?: readonly string[];
+  /** Folders the connected IDE has open (from `IdeBridgeServer.listWorkspaces()`). */
+  ideWorkspaces?: readonly string[];
+  /** The workspace(s) this request is bound to; one project inside them decides. */
+  workspaces?: readonly string[];
+}
+
+export interface ActiveProjectHints extends ProjectLookupHints {
+  /** More `.uproject` paths that are plausible (e.g. a fresh scan of the IDE's folders). */
+  extraProjects?: readonly string[];
+}
+
+/** The signals `resolveAmongProjects` may choose by, strongest first. */
+export interface ProjectResolutionSignals {
+  /** The project of the user's pinned target. */
+  pinnedProjectPath?: string | null;
+  /** The project enclosing the live IDE cursor (found on disk from the cursor's file). */
+  ideProjectPath?: string | null;
+  /** Folders the connected IDE has open. */
+  ideWorkspaces?: readonly string[];
+  /** The workspace(s) the request is bound to. */
+  workspaces?: readonly string[];
+}
+
 export interface SharedAttentionOptions {
   /** Optional approved workspace roots used for `.uproject` discovery and relative paths. */
   allowedWorkspaces?: readonly string[] | (() => readonly string[]);
@@ -172,6 +209,178 @@ function normalizeForId(value: string): string {
 function cloneTarget(target: AttentionTarget): AttentionTarget {
   return { ...target };
 }
+
+function cloneAmbiguity(ambiguity: ProjectAmbiguity): ProjectAmbiguity {
+  return { ...ambiguity, choices: ambiguity.choices.map((c) => ({ ...c })) };
+}
+
+function projectNameOf(uprojectPath: string): string {
+  return basename(uprojectPath).replace(/\.uproject$/i, "");
+}
+
+function insideAnyRoot(path: string, roots: readonly string[] | undefined): boolean {
+  return !roots || roots.length === 0 || roots.some((root) => isPathInsideWorkspace(path, root));
+}
+
+/** The project lies inside the folder, or the folder lies inside the project's own folder. */
+function projectOverlapsFolder(uprojectPath: string, folder: string): boolean {
+  return (
+    isPathInsideWorkspace(uprojectPath, folder) ||
+    isPathInsideWorkspace(folder, dirname(uprojectPath))
+  );
+}
+
+function sameAmbiguity(a: ProjectAmbiguity | null, b: ProjectAmbiguity | null): boolean {
+  if (!a || !b) return a === b;
+  return (
+    a.question === b.question &&
+    a.choices.length === b.choices.length &&
+    a.choices.every((c, i) => c.projectPath === b.choices[i]?.projectPath)
+  );
+}
+
+function folderSegments(uprojectPath: string): string[] {
+  return dirname(uprojectPath).replace(/\\/g, "/").split("/").filter(Boolean);
+}
+
+/**
+ * Short labels that tell projects apart. A project whose name is unique is labelled by its name;
+ * projects sharing a name are labelled by the nearest parent folder that differs (`main` vs
+ * `experimental`), prefixed with the name when other names are in the list too.
+ */
+function distinguishingLabels(paths: readonly string[]): string[] {
+  const names = paths.map(projectNameOf);
+  const segments = paths.map(folderSegments);
+  const labels = paths.map((path, i) => {
+    const name = names[i] ?? projectNameOf(path);
+    const group = names
+      .map((n, j) => ({ n, j }))
+      .filter(({ n }) => n.toLowerCase() === name.toLowerCase())
+      .map(({ j }) => j);
+    if (group.length === 1) return cleanText(name, 120);
+    const mine = segments[i] ?? [];
+    let folder: string | null = null;
+    for (let depth = 1; depth <= mine.length && folder === null; depth += 1) {
+      const seg = mine[mine.length - depth];
+      if (!seg) break;
+      const clash = group.some(
+        (j) => j !== i && segments[j]?.at(-depth)?.toLowerCase() === seg.toLowerCase(),
+      );
+      if (!clash) folder = seg;
+    }
+    const where = folder ?? dirname(path);
+    return cleanText(group.length === paths.length ? where : `${name} (${where})`, 120);
+  });
+  const distinct = new Set(labels.map((l) => l.toLowerCase())).size === labels.length;
+  return distinct ? labels : paths.map((p) => cleanText(dirname(p), 240));
+}
+
+function joinChoices(labels: readonly string[]): string {
+  if (labels.length <= 1) return labels[0] ?? "";
+  return `${labels.slice(0, -1).join(", ")} or ${labels.at(-1) ?? ""}`;
+}
+
+/**
+ * Builds the "which one?" question for several plausible projects: every candidate with its
+ * canonical path and a short distinguishing label, sorted by path so the order is stable.
+ */
+export function buildProjectAmbiguity(
+  paths: readonly string[],
+  displayName?: string,
+): ProjectAmbiguity {
+  const sorted = [...new Set(paths)].sort((a, b) => a.localeCompare(b));
+  const names = sorted.map(projectNameOf);
+  const first = (names[0] ?? "").toLowerCase();
+  const shared = names.every((n) => n.toLowerCase() === first);
+  const wanted = displayName?.replace(/\.uproject$/i, "").trim() ?? "";
+  const projectName = shared
+    ? cleanText(wanted.toLowerCase() === first ? wanted : (names[0] ?? "project"), 120)
+    : "project";
+  const labels = distinguishingLabels(sorted);
+  const choices: ProjectChoice[] = sorted.map((projectPath, i) => ({
+    projectPath,
+    projectName: names[i] ?? projectNameOf(projectPath),
+    label: labels[i] ?? projectPath,
+  }));
+  const question =
+    choices.length <= MAX_SPOKEN_CHOICES
+      ? `Which ${projectName}: ${joinChoices(labels)}?`
+      : `Which ${projectName}? I found ${choices.length}; the list is on screen.`;
+  return { projectName, question, choices };
+}
+
+/**
+ * Chooses one project among several plausible ones, or reports the ambiguity. Order: the user's
+ * pin; a verified IDE association (the IDE cursor's project, or the only candidate in a folder
+ * the IDE has open); the only candidate in the request's workspace. Never the first match.
+ */
+export function resolveAmongProjects(
+  paths: readonly string[],
+  signals: ProjectResolutionSignals = {},
+  displayName?: string,
+): ProjectResolution {
+  const unique = [...new Set(paths.filter((p) => typeof p === "string" && p.length > 0))];
+  if (unique.length === 0) return { status: "none" };
+  const only = unique[0];
+  if (unique.length === 1 && only) {
+    return { status: "resolved", projectPath: only, via: "only_match" };
+  }
+
+  const pinned = signals.pinnedProjectPath;
+  if (pinned && unique.includes(pinned)) {
+    return { status: "resolved", projectPath: pinned, via: "pin" };
+  }
+  const ideProject = signals.ideProjectPath;
+  if (ideProject && unique.includes(ideProject)) {
+    return { status: "resolved", projectPath: ideProject, via: "ide" };
+  }
+  const inFolders = (folders: readonly string[] | undefined): string[] =>
+    folders && folders.length > 0
+      ? unique.filter((p) => folders.some((folder) => projectOverlapsFolder(p, folder)))
+      : [];
+  const [inIde, ...moreInIde] = inFolders(signals.ideWorkspaces);
+  if (inIde && moreInIde.length === 0) {
+    return { status: "resolved", projectPath: inIde, via: "ide" };
+  }
+  const [inWorkspace, ...moreInWorkspace] = inFolders(signals.workspaces);
+  if (inWorkspace && moreInWorkspace.length === 0) {
+    return { status: "resolved", projectPath: inWorkspace, via: "workspace" };
+  }
+  return { status: "ambiguous", ambiguity: buildProjectAmbiguity(unique, displayName) };
+}
+
+/** Matches a reply such as `main`, `the experimental one`, or a full path to one pending choice. */
+function matchProjectChoice(ambiguity: ProjectAmbiguity, reply: string): ProjectChoice | null {
+  const text = reply
+    .trim()
+    .replace(/^["'`]+|["'`]+$/g, "")
+    .replace(/[\s.!?]+$/, "")
+    .trim();
+  if (!text) return null;
+  const lower = text.toLowerCase();
+  const core = lower
+    .replace(/^the\s+/, "")
+    .replace(/\s+(?:one|project|folder|worktree|copy|version)$/, "")
+    .trim();
+  const hits = ambiguity.choices.filter((choice) => {
+    if (choice.projectPath === text || choice.projectPath.toLowerCase() === lower) return true;
+    const label = choice.label.toLowerCase();
+    const name = choice.projectName.toLowerCase();
+    const forms = [label, `${label} ${name}`, `${name} ${label}`, `${name} in ${label}`];
+    return forms.includes(core);
+  });
+  return hits.length === 1 ? (hits[0] ?? null) : null;
+}
+
+function ambiguityReason(ambiguity: ProjectAmbiguity): string {
+  const what =
+    ambiguity.projectName === "project"
+      ? `${ambiguity.choices.length} projects match`
+      : `${ambiguity.choices.length} projects are named ${ambiguity.projectName}`;
+  return `${what}; no pin, open IDE folder, or workspace tells them apart.`;
+}
+
+type CandidateMatch = { target: AttentionTarget } | { ambiguity: ProjectAmbiguity } | null;
 
 /**
  * Extracts the Unreal project name from an Unreal Editor window title, or `null` if the
@@ -312,7 +521,14 @@ export class SharedAttention {
   private readonly ownPid: number;
   private readonly ownApps: readonly string[];
   private readonly listeners = new Set<(state: SharedAttentionState) => void>();
-  private readonly discoveredProjects = new Map<string, string>(); // lower projectName -> canon .uproject path
+  /** lower projectName -> every canon `.uproject` path with that name (never collapsed to one). */
+  private readonly projectsByName = new Map<string, string[]>();
+  /** Candidate IDs found only by scanning disk, never focused, so they carry no "active" signal. */
+  private readonly discoveryOnlyIds = new Set<string>();
+  /** Folders the connected IDE reported open at the last `syncFromIdeBridge`. */
+  private ideWorkspaces: string[] = [];
+  /** The pending "which one?" question, if a name fitted several projects. */
+  private ambiguity: ProjectAmbiguity | null = null;
 
   private liveTarget: AttentionTarget | null = null;
   private pinnedTarget: AttentionTarget | null = null;
@@ -394,6 +610,7 @@ export class SharedAttention {
   }
 
   private emitChange(): void {
+    this.settleAmbiguity();
     this.updatedAt = this.now().toISOString();
     const snap = this.getState();
     this.options.onChange?.(snap);
@@ -424,11 +641,13 @@ export class SharedAttention {
       current,
       candidates,
       pinnedTarget: pinned,
+      ambiguity: this.ambiguity ? cloneAmbiguity(this.ambiguity) : null,
       updatedAt: this.updatedAt,
     };
   }
 
   private upsertCandidate(target: AttentionTarget): void {
+    this.discoveryOnlyIds.delete(target.id);
     const idx = this.candidates.findIndex((c) => c.id === target.id);
     if (idx >= 0) {
       this.candidates.splice(idx, 1);
@@ -479,7 +698,7 @@ export class SharedAttention {
 
     const fileName = basename(canon.path);
     const projectName = fileName.replace(/\.uproject$/i, "");
-    this.discoveredProjects.set(projectName.toLowerCase(), canon.path);
+    this.rememberProject(canon.path);
 
     const target: AttentionTarget = {
       id: `unreal:${normalizeForId(canon.path)}`,
@@ -496,6 +715,7 @@ export class SharedAttention {
     const existing = this.candidates.find((c) => c.id === target.id);
     if (!existing) {
       this.candidates.push(target);
+      this.discoveryOnlyIds.add(target.id);
       if (this.candidates.length > MAX_CANDIDATES) {
         this.candidates.length = MAX_CANDIDATES;
       }
@@ -506,30 +726,189 @@ export class SharedAttention {
     return existing ? cloneTarget(existing) : target;
   }
 
-  /** Resolves a discovered `.uproject` path by project name (case-insensitive). */
-  findProjectByName(projectName: string): string | null {
-    const key = projectName
-      .replace(/\.uproject$/i, "")
-      .trim()
-      .toLowerCase();
-    if (!key) return null;
-    const direct = this.discoveredProjects.get(key);
-    if (direct && existsSync(direct)) return direct;
-    this.refreshDiscoveredProjects();
-    const afterRefresh = this.discoveredProjects.get(key);
-    if (afterRefresh && existsSync(afterRefresh)) return afterRefresh;
-    for (const [name, path] of this.discoveredProjects) {
-      if (name.includes(key) || key.includes(name)) {
-        if (existsSync(path)) return path;
-      }
+  private rememberProject(canonPath: string): void {
+    const key = projectNameOf(canonPath).toLowerCase();
+    const paths = this.projectsByName.get(key);
+    if (!paths) {
+      this.projectsByName.set(key, [canonPath]);
+    } else if (!paths.includes(canonPath)) {
+      paths.push(canonPath);
     }
-    return null;
+  }
+
+  private knownProjects(): string[] {
+    return [...new Set([...this.projectsByName.values()].flat())];
+  }
+
+  /**
+   * Resolves a project name (case-insensitive) to one `.uproject` path, or reports that several
+   * fit. A loose match ("Orbit" for "OrbitGame") is only tried when no exact name exists, and
+   * counts every loosely matching project.
+   */
+  resolveProjectByName(projectName: string, hints: ProjectLookupHints = {}): ProjectResolution {
+    const wanted = projectName.replace(/\.uproject$/i, "").trim();
+    const key = wanted.toLowerCase();
+    if (!key) return { status: "none" };
+    // Rescan first so a same-name worktree created since the last scan is not missed.
+    this.refreshDiscoveredProjects();
+    const usable = (p: string): boolean => existsSync(p) && insideAnyRoot(p, hints.withinRoots);
+    let paths = (this.projectsByName.get(key) ?? []).filter(usable);
+    if (paths.length === 0) {
+      paths = [...this.projectsByName]
+        .filter(([name]) => name.includes(key) || key.includes(name))
+        .flatMap(([, list]) => list)
+        .filter(usable);
+    }
+    return this.resolveProjectAmong(paths, hints, wanted);
+  }
+
+  /** Chooses among `.uproject` paths by this instance's pin and IDE signals plus `hints`. */
+  resolveProjectAmong(
+    paths: readonly string[],
+    hints: ProjectLookupHints = {},
+    displayName?: string,
+  ): ProjectResolution {
+    return resolveAmongProjects(
+      paths.filter((p) => insideAnyRoot(p, hints.withinRoots)),
+      {
+        pinnedProjectPath: this.pinnedTarget?.projectPath ?? null,
+        ideProjectPath: this.latestIdeTarget?.projectPath ?? null,
+        ideWorkspaces: [...this.ideWorkspaces, ...(hints.ideWorkspaces ?? [])],
+        workspaces: hints.workspaces ?? [],
+      },
+      displayName,
+    );
+  }
+
+  /**
+   * Resolves a discovered `.uproject` path by project name (case-insensitive). Returns `null`
+   * when no project fits or when several do and nothing decides between them.
+   */
+  findProjectByName(projectName: string): string | null {
+    const res = this.resolveProjectByName(projectName);
+    return res.status === "resolved" ? res.projectPath : null;
   }
 
   /** Lists all known `.uproject` paths (from allowed roots and registered targets). */
   listKnownUnrealProjects(): string[] {
     this.refreshDiscoveredProjects();
-    return [...new Set(this.discoveredProjects.values())];
+    return this.knownProjects();
+  }
+
+  /**
+   * Resolves which Unreal project a request is about, strongest signal first: the pinned target,
+   * the current target, then the most recently focused target that carries a project. With none
+   * of those, every known project (plus `hints.extraProjects`) is a candidate, and only a pin, a
+   * verified IDE association, or a unique workspace match may choose; otherwise it is ambiguous.
+   */
+  resolveActiveProject(hints: ActiveProjectHints = {}): ProjectResolution {
+    const inRoots = (p: string): boolean => insideAnyRoot(p, hints.withinRoots);
+    const enclosingRoots = [...(hints.withinRoots ?? []), ...(hints.ideWorkspaces ?? [])];
+    const focused: Array<{ target: AttentionTarget | null; via: ProjectResolutionVia }> = [
+      { target: this.pinnedTarget, via: "pin" },
+      { target: this.liveTarget, via: "focus" },
+      ...this.candidates
+        .filter((c) => !this.discoveryOnlyIds.has(c.id))
+        .map((c) => ({ target: c, via: "focus" as const })),
+    ];
+    for (const { target, via } of focused) {
+      if (!target) continue;
+      if (target.projectPath) {
+        if (inRoots(target.projectPath) && existsSync(target.projectPath)) {
+          return { status: "resolved", projectPath: target.projectPath, via };
+        }
+        continue;
+      }
+      if (target.projectName) {
+        const byName = this.resolveProjectByName(target.projectName, hints);
+        if (byName.status !== "none") return byName;
+      }
+      if (target.file) {
+        const enclosing = findEnclosingUnrealProject(target.file, enclosingRoots);
+        if (enclosing && inRoots(enclosing)) {
+          return { status: "resolved", projectPath: enclosing, via };
+        }
+      }
+    }
+    const pool = [...new Set([...this.knownProjects(), ...(hints.extraProjects ?? [])])].filter(
+      (p) => existsSync(p) && inRoots(p),
+    );
+    return this.resolveProjectAmong(pool, hints);
+  }
+
+  /** Records a "which one?" question asked by a resolver outside this class (the build watcher). */
+  recordProjectAmbiguity(ambiguity: ProjectAmbiguity): void {
+    this.ambiguity = cloneAmbiguity(ambiguity);
+    this.emitChange();
+  }
+
+  /**
+   * Drops the pending question once something now decides it (a pin, the IDE, or all but one
+   * candidate gone). Returns whether it changed.
+   */
+  private settleAmbiguity(): boolean {
+    const pending = this.ambiguity;
+    if (!pending) return false;
+    const paths = pending.choices.map((c) => c.projectPath).filter((p) => existsSync(p));
+    const res = this.resolveProjectAmong(paths, {}, pending.projectName);
+    const next = res.status === "ambiguous" ? res.ambiguity : null;
+    if (sameAmbiguity(pending, next)) return false;
+    this.ambiguity = next;
+    return true;
+  }
+
+  /** Binds a name-only Unreal target (from a window title) to its project, if exactly one fits. */
+  private bindNameOnlyTarget(
+    target: AttentionTarget,
+  ): { target: AttentionTarget } | { ambiguity: ProjectAmbiguity } {
+    if (target.kind !== "unreal_project" || target.projectPath || !target.projectName) {
+      return { target };
+    }
+    const res = this.resolveProjectByName(target.projectName);
+    if (res.status === "ambiguous") return { ambiguity: res.ambiguity };
+    if (res.status === "none") return { target };
+    return {
+      target: {
+        ...target,
+        id: `unreal:${normalizeForId(res.projectPath)}`,
+        label: basename(res.projectPath),
+        projectPath: res.projectPath,
+      },
+    };
+  }
+
+  /**
+   * The Unreal candidate "this project" means when focus is elsewhere: the most recently focused
+   * one; failing that, the only known project, or the one a pin or the IDE picks out.
+   */
+  private pickUnrealCandidate(): CandidateMatch {
+    const focused = this.candidates.find(
+      (c) => c.kind === "unreal_project" && !this.discoveryOnlyIds.has(c.id),
+    );
+    if (focused) return { target: focused };
+    const res = this.resolveProjectAmong(this.knownProjects().filter((p) => existsSync(p)));
+    if (res.status === "ambiguous") return { ambiguity: res.ambiguity };
+    if (res.status === "none") return null;
+    const target = this.registerUnrealProject(res.projectPath, false);
+    return target ? { target } : null;
+  }
+
+  private ambiguousResolution(ambiguity: ProjectAmbiguity, deictic: boolean): DeicticResolution {
+    if (!sameAmbiguity(this.ambiguity, ambiguity)) {
+      this.ambiguity = cloneAmbiguity(ambiguity);
+      this.emitChange();
+    }
+    return {
+      resolved: false,
+      deictic,
+      intent: "resolve",
+      target: null,
+      summary: ambiguity.question,
+      pinned: false,
+      candidates: this.getState().candidates,
+      reason: ambiguityReason(ambiguity),
+      ambiguity: cloneAmbiguity(ambiguity),
+    };
   }
 
   /**
@@ -548,7 +927,10 @@ export class SharedAttention {
     // 1. Unreal Editor window recognition
     const unrealProjName = parseUnrealEditorWindowTitle(signal.app, signal.title);
     if (unrealProjName) {
-      const projectPath = this.findProjectByName(unrealProjName) ?? undefined;
+      // The title carries only a name; several same-name projects leave the target unbound.
+      const byName = this.resolveProjectByName(unrealProjName);
+      const projectPath = byName.status === "resolved" ? byName.projectPath : undefined;
+      if (byName.status === "ambiguous") this.ambiguity = byName.ambiguity;
       const targetId = projectPath
         ? `unreal:${normalizeForId(projectPath)}`
         : `unreal:name:${unrealProjName.toLowerCase()}`;
@@ -738,9 +1120,18 @@ export class SharedAttention {
     workspace?: string,
   ): Promise<AttentionTarget | null> {
     const workspaces = bridge.listWorkspaces();
+    this.ideWorkspaces = [
+      ...new Set(
+        workspaces
+          .map((ws) => resolveCanonicalPathSync(resolve(ws)))
+          .filter((c) => !c.loop)
+          .map((c) => c.path),
+      ),
+    ];
     if (workspaces.length > 0) {
       this.refreshDiscoveredProjects(workspaces);
     }
+    if (this.settleAmbiguity()) this.emitChange();
     const res = await bridge
       .getCursorContext({
         ...(workspace ? { workspace } : {}),
@@ -766,7 +1157,11 @@ export class SharedAttention {
     const projectDir = dirname(canonProj.path);
     const fileName = basename(canonProj.path);
     const projectName = fileName.replace(/\.uproject$/i, "");
-    this.discoveredProjects.set(projectName.toLowerCase(), canonProj.path);
+    this.rememberProject(canonProj.path);
+    // A build bound to one of the pending choices answers the question.
+    if (this.ambiguity?.choices.some((c) => c.projectPath === canonProj.path)) {
+      this.ambiguity = null;
+    }
 
     let fileCanon: string | undefined;
     let relFile: string | undefined;
@@ -847,10 +1242,17 @@ export class SharedAttention {
   pinTarget(idOrTarget?: string | AttentionTarget): AttentionTarget | null {
     let target: AttentionTarget | null;
     if (typeof idOrTarget === "string") {
-      target =
-        this.candidates.find((c) => c.id === idOrTarget) ??
-        this.matchCandidateByQuery(idOrTarget) ??
-        null;
+      const byId = this.candidates.find((c) => c.id === idOrTarget);
+      const matched: CandidateMatch = byId
+        ? { target: byId }
+        : this.matchCandidateByQuery(idOrTarget);
+      if (matched && "ambiguity" in matched) {
+        // Several projects fit the query: pin nothing and leave the question pending.
+        this.ambiguity = cloneAmbiguity(matched.ambiguity);
+        this.emitChange();
+        return null;
+      }
+      target = matched?.target ?? null;
     } else if (idOrTarget && typeof idOrTarget === "object") {
       target = cloneTarget(idOrTarget);
     } else {
@@ -858,8 +1260,17 @@ export class SharedAttention {
     }
 
     if (!target) return null;
-    const pinned: AttentionTarget = cloneTarget({ ...target, pinned: true });
+    // A window title's name-only target that several projects share cannot be pinned as is.
+    const bound = this.bindNameOnlyTarget(target);
+    if ("ambiguity" in bound) {
+      this.ambiguity = cloneAmbiguity(bound.ambiguity);
+      this.emitChange();
+      return null;
+    }
+    const pinned: AttentionTarget = cloneTarget({ ...bound.target, pinned: true });
     this.pinnedTarget = pinned;
+    // An explicit pin is the user's decision: a pending "which one?" question is over.
+    this.ambiguity = null;
     this.upsertCandidate(pinned);
     this.emitChange();
     void this.save();
@@ -880,14 +1291,31 @@ export class SharedAttention {
     return this.getState();
   }
 
-  private matchCandidateByQuery(query: string): AttentionTarget | null {
+  /** Resolves a project path to its candidate, registering it when it is not listed yet. */
+  private projectMatch(res: ProjectResolution): CandidateMatch {
+    if (res.status === "ambiguous") return { ambiguity: res.ambiguity };
+    if (res.status === "none") return null;
+    const target = this.registerUnrealProject(res.projectPath, false);
+    return target ? { target } : null;
+  }
+
+  private matchCandidateByQuery(query: string): CandidateMatch {
     const clean = query.trim().replace(/^["'`]+|["'`]+$/g, "");
     if (!clean) return null;
     const lower = clean.toLowerCase();
 
+    // 0. An answer to the pending "which one?" question ("main", "the experimental one")
+    if (this.ambiguity) {
+      const choice = matchProjectChoice(this.ambiguity, clean);
+      if (choice) {
+        const target = this.registerUnrealProject(choice.projectPath, false);
+        if (target) return { target };
+      }
+    }
+
     // 1. Exact ID match
     const byId = this.candidates.find((c) => c.id.toLowerCase() === lower);
-    if (byId) return byId;
+    if (byId) return { target: byId };
 
     // 2. Exact label / basename / projectName match (respecting kind when query names a .uproject or source file)
     const wantsUnrealProject = lower.endsWith(".uproject");
@@ -909,10 +1337,17 @@ export class SharedAttention {
       }
       return label === lower || fileBase === lower;
     });
-    if (exactMatch) return exactMatch;
+    if (exactMatch?.kind === "unreal_project") {
+      // A project name may be shared by several projects: resolve the name, not the first hit.
+      const byName = this.projectMatch(
+        this.resolveProjectByName(exactMatch.projectName ?? projectNameOf(exactMatch.label)),
+      );
+      return byName ?? { target: exactMatch };
+    }
+    if (exactMatch) return { target: exactMatch };
 
     // 3. Substring / path suffix / symbol / URL match (prefer most specific match)
-    let best: AttentionTarget | null = null;
+    let best: AttentionTarget[] = [];
     let bestScore = 0;
     for (const c of this.candidates) {
       let score = 0;
@@ -941,17 +1376,29 @@ export class SharedAttention {
 
       if (score > bestScore) {
         bestScore = score;
-        best = c;
+        best = [c];
+      } else if (score > 0 && score === bestScore) {
+        best.push(c);
       }
     }
-    if (best) return best;
+    const [top] = best;
+    if (top) {
+      // Equally good matches on different projects (two `Orbit`s) are a choice to ask about.
+      const tiedProjects = [
+        ...new Set(
+          best.flatMap((c) =>
+            c.kind === "unreal_project" && c.projectPath ? [c.projectPath] : [],
+          ),
+        ),
+      ];
+      if (tiedProjects.length > 1) {
+        return this.projectMatch(this.resolveProjectAmong(tiedProjects));
+      }
+      return { target: top };
+    }
 
     // 4. Fallback: check discovered Unreal projects on disk
-    const projPath = this.findProjectByName(clean);
-    if (projPath) {
-      return this.registerUnrealProject(projPath, false);
-    }
-    return null;
+    return this.projectMatch(this.resolveProjectByName(clean));
   }
 
   /**
@@ -962,8 +1409,29 @@ export class SharedAttention {
   correctTarget(
     queryOrId: string,
     options: { pin?: boolean } = {},
-  ): { ok: boolean; target: AttentionTarget | null; summary: string; reason: string } {
-    const matched = this.matchCandidateByQuery(queryOrId);
+  ): {
+    ok: boolean;
+    target: AttentionTarget | null;
+    summary: string;
+    reason: string;
+    ambiguity?: ProjectAmbiguity;
+  } {
+    const match = this.matchCandidateByQuery(queryOrId);
+    if (match && "ambiguity" in match) {
+      // Several projects fit: switch nothing and ask which one.
+      if (!sameAmbiguity(this.ambiguity, match.ambiguity)) {
+        this.ambiguity = cloneAmbiguity(match.ambiguity);
+        this.emitChange();
+      }
+      return {
+        ok: false,
+        target: null,
+        summary: match.ambiguity.question,
+        reason: ambiguityReason(match.ambiguity),
+        ambiguity: cloneAmbiguity(match.ambiguity),
+      };
+    }
+    const matched = match?.target ?? null;
     if (!matched) {
       return {
         ok: false,
@@ -988,6 +1456,8 @@ export class SharedAttention {
     } else if (this.pinnedTarget) {
       this.pinnedTarget = null;
     }
+    // The user named what they meant: a pending "which one?" question is over.
+    this.ambiguity = null;
     this.emitChange();
     void this.save();
 
@@ -1002,6 +1472,22 @@ export class SharedAttention {
     };
   }
 
+  private correctionResolution(query: string): DeicticResolution {
+    const res = this.correctTarget(query, { pin: true });
+    const state = this.getState();
+    return {
+      resolved: res.ok,
+      deictic: true,
+      intent: "correct",
+      target: res.target,
+      summary: res.summary,
+      pinned: Boolean(state.pinnedTarget),
+      candidates: state.candidates,
+      reason: res.reason,
+      ...(res.ambiguity ? { ambiguity: res.ambiguity } : {}),
+    };
+  }
+
   /**
    * Resolves `"this"`, `"here"`, `"that error"`, `"this file"`, `"this project"`, and explicit
    * pin/unpin/correction commands before Astra acts.
@@ -1013,6 +1499,9 @@ export class SharedAttention {
     if (PIN_CMD_RE.test(trimmed)) {
       const pinned = this.pinTarget();
       const state = this.getState();
+      if (!pinned && state.ambiguity) {
+        return { ...this.ambiguousResolution(state.ambiguity, true), intent: "pin" };
+      }
       if (!pinned) {
         return {
           resolved: false,
@@ -1054,42 +1543,42 @@ export class SharedAttention {
       };
     }
 
-    // 3. Conversational correction command ("no, look at MyGame.uproject" / "switch to PlayerHealth.cpp")
+    // 3. A bare answer to a pending "Which Orbit: main or experimental?" question; it pins
+    // the chosen project so the next turn keeps that choice.
+    if (this.ambiguity && matchProjectChoice(this.ambiguity, trimmed)) {
+      return this.correctionResolution(trimmed);
+    }
+
+    // 4. Conversational correction command ("no, look at MyGame.uproject" / "switch to PlayerHealth.cpp")
     for (const pattern of CORRECTION_PATTERNS) {
       const match = pattern.exec(trimmed);
       if (match?.[1]) {
-        const query = match[1].trim();
-        const res = this.correctTarget(query, { pin: true });
-        const state = this.getState();
-        return {
-          resolved: res.ok,
-          deictic: true,
-          intent: "correct",
-          target: res.target,
-          summary: res.summary,
-          pinned: Boolean(state.pinnedTarget),
-          candidates: state.candidates,
-          reason: res.reason,
-        };
+        return this.correctionResolution(match[1].trim());
       }
     }
 
-    // 4. Deictic reference grounding
+    // 5. Deictic reference grounding
     const isDeictic = DEICTIC_PHRASE_RE.test(trimmed);
     const state = this.getState();
 
-    // If pinned, always honor the user's pinned target!
-    if (state.pinnedTarget) {
-      const paired = state.pinnedTarget.kind === "unreal_project" ? this.latestIdeTarget : null;
+    // If pinned, always honor the user's pinned target! (A pin restored from a name-only
+    // target that several projects now share still has to be settled first.)
+    const boundPin = state.pinnedTarget ? this.bindNameOnlyTarget(state.pinnedTarget) : null;
+    if (boundPin && "ambiguity" in boundPin) {
+      return this.ambiguousResolution(boundPin.ambiguity, isDeictic);
+    }
+    if (boundPin) {
+      const pinnedTarget = cloneTarget({ ...boundPin.target, pinned: true });
+      const paired = pinnedTarget.kind === "unreal_project" ? this.latestIdeTarget : null;
       return {
         resolved: true,
         deictic: isDeictic,
         intent: "resolve",
-        target: state.pinnedTarget,
-        summary: formatAttentionSummary(state.pinnedTarget, paired),
+        target: pinnedTarget,
+        summary: formatAttentionSummary(pinnedTarget, paired),
         pinned: true,
         candidates: state.candidates,
-        reason: `Using pinned focus target (${state.pinnedTarget.label}).`,
+        reason: `Using pinned focus target (${pinnedTarget.label}).`,
       };
     }
 
@@ -1097,8 +1586,9 @@ export class SharedAttention {
     // Kind-aware disambiguation when unpinned
     if (/\b(?:this|the)\s+project\b|\bwhat\s+failed\b|\bunreal\b/i.test(trimmed)) {
       if (chosen?.kind !== "unreal_project") {
-        const ue = state.candidates.find((c) => c.kind === "unreal_project");
-        if (ue) chosen = ue;
+        const ue = this.pickUnrealCandidate();
+        if (ue && "ambiguity" in ue) return this.ambiguousResolution(ue.ambiguity, isDeictic);
+        if (ue) chosen = ue.target;
       }
     } else if (
       /\b(?:this|that)\s+(?:file|line|function|symbol|selection|code|error|bug)\b/i.test(trimmed)
@@ -1130,6 +1620,11 @@ export class SharedAttention {
           "No active window, IDE cursor, browser tab, or Unreal project is currently tracked.",
       };
     }
+
+    // A window title names a project only by name; if several share it, ask before acting.
+    const bound = this.bindNameOnlyTarget(chosen);
+    if ("ambiguity" in bound) return this.ambiguousResolution(bound.ambiguity, isDeictic);
+    chosen = bound.target;
 
     const paired =
       chosen.kind === "unreal_project" &&
@@ -1206,7 +1701,7 @@ export class SharedAttention {
       {
         version: 1,
         pinnedTarget: pinnedSafe,
-        preferredProjects: [...this.discoveredProjects.values()].slice(0, 24),
+        preferredProjects: this.knownProjects().slice(0, 24),
         updatedAt: this.updatedAt,
       },
       null,

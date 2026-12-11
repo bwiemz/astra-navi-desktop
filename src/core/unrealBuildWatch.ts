@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readdirSync, statSync, watch, type FSWatcher } from "node:fs";
 import { open } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import type { ProjectAmbiguity } from "../shared/sharedAttention.ts";
 import {
   isPathInsideWorkspace,
   resolveCanonicalPathSync,
@@ -12,7 +13,7 @@ import type { ProactiveEvaluationResult, ProactiveTuningEngine } from "./proacti
 import { withoutSecrets } from "./secrets.ts";
 import {
   discoverUnrealProjectsInRoots,
-  findEnclosingUnrealProject,
+  resolveAmongProjects,
   type SharedAttention,
 } from "./sharedAttention.ts";
 
@@ -103,6 +104,12 @@ export interface DetectUnrealProjectContext {
   allowedWorkspaces?: readonly string[];
 }
 
+/** One project, none, or several that nothing tells apart (ask the user; act on none). */
+export type UnrealProjectResolution =
+  | { status: "resolved"; project: UnrealProjectInfo }
+  | { status: "ambiguous"; ambiguity: ProjectAmbiguity }
+  | { status: "none" };
+
 export interface UnrealWatchedBuildEvent {
   project: UnrealProjectInfo;
   logFile: string;
@@ -146,6 +153,8 @@ export interface UnrealRedBuildDiagnosis {
   summary: string;
   watcher?: UnrealBuildWatcher;
   reason?: string;
+  /** With `reason: "ambiguous_project"`: the projects to choose between; nothing was acted on. */
+  ambiguity?: ProjectAmbiguity;
 }
 
 // ---------- Log Cleaning & Build Segment Extraction ----------
@@ -494,12 +503,16 @@ function makeProjectInfo(
 }
 
 /**
- * Identifies the active Unreal `.uproject` from Shared Attention (active Unreal Editor
- * window title or pinned target), open `IdeBridgeServer` workspaces, or allowed workspace roots.
+ * Identifies the active Unreal `.uproject` from Shared Attention (pinned target, active Unreal
+ * Editor window title, or a recently focused target), open `IdeBridgeServer` workspaces, or
+ * allowed workspace roots. When several projects fit and no pin, verified IDE association, or
+ * unique workspace match decides, the result is `ambiguous` with every candidate; it never falls
+ * back to the first match.
  */
-export function detectActiveUnrealProject(
+export function resolveActiveUnrealProject(
   ctx: DetectUnrealProjectContext,
-): UnrealProjectInfo | null {
+): UnrealProjectResolution {
+  const none: UnrealProjectResolution = { status: "none" };
   const allowed = (ctx.allowedWorkspaces ?? []).map(
     (w) => resolveCanonicalPathSync(resolve(w)).path,
   );
@@ -508,67 +521,58 @@ export function detectActiveUnrealProject(
 
   if (ctx.explicitProjectPath) {
     const info = makeProjectInfo(ctx.explicitProjectPath, "explicit");
-    if (info && isAllowed(info.projectPath)) return info;
-    return null;
+    return info && isAllowed(info.projectPath) ? { status: "resolved", project: info } : none;
   }
 
   const ideWorkspaces = ctx.ideBridge?.listWorkspaces() ?? [];
   const scanRoots = [...new Set([...allowed, ...ideWorkspaces])];
+  const fromIde =
+    ideWorkspaces.length > 0 ? discoverUnrealProjectsInRoots(ideWorkspaces).filter(isAllowed) : [];
+  const fromRoots = allowed.length > 0 ? discoverUnrealProjectsInRoots(allowed) : [];
 
-  // 1. Shared Attention (pinned target or current active Unreal Editor / paired IDE target)
+  // 1. Shared Attention: pin, current focus, recent focus; then every known project, chosen
+  //    only by a pin, a verified IDE association, or a unique workspace match.
   if (ctx.sharedAttention) {
     if (scanRoots.length > 0) {
       ctx.sharedAttention.refreshDiscoveredProjects(scanRoots);
     }
-    const state = ctx.sharedAttention.getState();
-    const ordered = [
-      ...(state.pinnedTarget ? [state.pinnedTarget] : []),
-      ...(state.current ? [state.current] : []),
-      ...state.candidates,
-    ];
-    for (const target of ordered) {
-      if (target.projectPath && isAllowed(target.projectPath)) {
-        const info = makeProjectInfo(target.projectPath, "shared_attention");
-        if (info) return info;
-      }
-      if (target.projectName) {
-        const resolved = ctx.sharedAttention.findProjectByName(target.projectName);
-        if (resolved && isAllowed(resolved)) {
-          const info = makeProjectInfo(resolved, "shared_attention");
-          if (info) return info;
-        }
-      }
-      if (target.file) {
-        const enclosing = findEnclosingUnrealProject(target.file, scanRoots);
-        if (enclosing && isAllowed(enclosing)) {
-          const info = makeProjectInfo(enclosing, "shared_attention");
-          if (info) return info;
-        }
-      }
+    const res = ctx.sharedAttention.resolveActiveProject({
+      withinRoots: allowed,
+      ideWorkspaces,
+      extraProjects: [...fromIde, ...fromRoots],
+    });
+    if (res.status === "ambiguous") {
+      // Keep the question pending so the user's answer next turn can be matched and pinned.
+      ctx.sharedAttention.recordProjectAmbiguity(res.ambiguity);
+      return { status: "ambiguous", ambiguity: res.ambiguity };
     }
+    if (res.status === "resolved") {
+      const info = makeProjectInfo(res.projectPath, "shared_attention");
+      if (info) return { status: "resolved", project: info };
+    }
+    return none;
   }
 
-  // 2. Connected IDE open workspaces
-  if (ideWorkspaces.length > 0) {
-    const fromIde = discoverUnrealProjectsInRoots(ideWorkspaces);
-    for (const p of fromIde) {
-      if (isAllowed(p)) {
-        const info = makeProjectInfo(p, "ide_bridge");
-        if (info) return info;
-      }
-    }
-  }
+  // 2. Connected IDE open workspaces and 3. allowed workspace roots, as one candidate set.
+  const res = resolveAmongProjects([...new Set([...fromIde, ...fromRoots])], { ideWorkspaces });
+  if (res.status === "ambiguous") return { status: "ambiguous", ambiguity: res.ambiguity };
+  if (res.status === "none") return none;
+  const info = makeProjectInfo(
+    res.projectPath,
+    fromIde.includes(res.projectPath) ? "ide_bridge" : "workspace_scan",
+  );
+  return info ? { status: "resolved", project: info } : none;
+}
 
-  // 3. Allowed workspace roots scan
-  if (allowed.length > 0) {
-    const fromRoots = discoverUnrealProjectsInRoots(allowed);
-    for (const p of fromRoots) {
-      const info = makeProjectInfo(p, "workspace_scan");
-      if (info) return info;
-    }
-  }
-
-  return null;
+/**
+ * Like `resolveActiveUnrealProject`, but returns only a settled project: `null` when none is
+ * found and when several fit (callers that can ask the user should use the resolver directly).
+ */
+export function detectActiveUnrealProject(
+  ctx: DetectUnrealProjectContext,
+): UnrealProjectInfo | null {
+  const res = resolveActiveUnrealProject(ctx);
+  return res.status === "resolved" ? res.project : null;
 }
 
 /** Finds the latest `.log` file inside `<projectDir>/Saved/Logs/` (strictly contained). */
@@ -915,15 +919,32 @@ export async function watchNextBuild(options: WatchNextBuildOptions): Promise<Un
 export async function diagnoseRedBuild(
   ctx: DiagnoseRedBuildContext,
 ): Promise<UnrealRedBuildDiagnosis> {
-  // Resolve deictic utterance ("what failed?") against Shared Attention first
+  // Resolve deictic utterance ("what failed?") against Shared Attention first; a reply that
+  // answers a pending "which one?" question pins the chosen project here.
   const deictic = ctx.sharedAttention?.resolveDeicticThis(ctx.utterance ?? "what failed?");
-  const project = detectActiveUnrealProject({
+  const resolution = resolveActiveUnrealProject({
     ...(ctx.projectPath ? { explicitProjectPath: ctx.projectPath } : {}),
     ...(ctx.sharedAttention ? { sharedAttention: ctx.sharedAttention } : {}),
     ...(ctx.ideBridge ? { ideBridge: ctx.ideBridge } : {}),
     ...(ctx.allowedWorkspaces ? { allowedWorkspaces: ctx.allowedWorkspaces } : {}),
   });
 
+  if (resolution.status === "ambiguous") {
+    // Several projects fit: read no log, open no file, watch no build until the user picks one.
+    const { ambiguity } = resolution;
+    return {
+      ok: false,
+      status: "unknown",
+      project: null,
+      firstError: null,
+      attentionSummary: ambiguity.question,
+      summary: ambiguity.question,
+      reason: "ambiguous_project",
+      ambiguity,
+    };
+  }
+
+  const project = resolution.status === "resolved" ? resolution.project : null;
   if (!project) {
     return {
       ok: false,
