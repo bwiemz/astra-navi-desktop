@@ -456,6 +456,40 @@ describe("carrying a mission out", () => {
     ]);
   });
 
+  it("announces a cancel that could not be written down once any later save writes it, and never before", async () => {
+    const announced: (string | undefined)[] = [];
+    const missions = board({ onChanged: (pinned) => announced.push(pinned?.state) });
+    let release: () => void = () => undefined;
+    held.gate = new Promise<void>((resolve) => (release = resolve));
+    try {
+      const { id } = await missions.add({ ...plan([{ command: "slow" }]), pinnedToDevices: true });
+      // Cancelled while the step is being written down as running, and the cancel fails.
+      await until(() => missions.get(id)?.steps[0]?.state === "running", "the step marked running");
+      held.failing = '"state": "cancelled"';
+      const cancelled = missions.cancel(id);
+      release();
+      expect(await cancelled).toBe("failed");
+      held.gate = null;
+      await missions.whenSaved();
+      // The run's own notice, sent after its save, must not tell devices it was cancelled.
+      expect(announced).not.toContain("cancelled");
+      expect(ran).toEqual([]);
+
+      // An unrelated save that writes the whole board down writes the cancel down too.
+      held.failing = null;
+      verdicts["wait"] = { decision: "ask", sensitive: false, reason: "It changes things." };
+      await missions.add(plan([{ command: "wait" }]));
+      await missions.whenSaved();
+      expect(await readFile(file, "utf8")).toContain('"state": "cancelled"');
+      expect(announced.filter((state) => state === "cancelled")).toHaveLength(1);
+      expect(await missions.cancel(id)).toBe("already_cancelled");
+      expect(announced.filter((state) => state === "cancelled")).toHaveLength(1);
+    } finally {
+      held.gate = null;
+      release();
+    }
+  });
+
   it("halts a mission whose cancel could not be written down, says it failed, and writes it down when asked again", async () => {
     verdicts["ask me"] = { decision: "ask", sensitive: false, reason: "It changes things." };
     const announced: (string | undefined)[] = [];

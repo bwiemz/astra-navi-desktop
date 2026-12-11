@@ -1062,7 +1062,8 @@ export class MissionBoard {
   private saveChain: Promise<void> = Promise.resolve();
   /**
    * Missions cancelled in memory whose cancel has not yet been written down, with whether
-   * that cancel cleared a pending recovery (said once it is written down).
+   * that cancel cleared a pending recovery. Nothing about such a cancel is announced until a
+   * save writes it down.
    */
   private readonly unsavedCancels = new Map<string, boolean>();
   private disposed = false;
@@ -1084,7 +1085,11 @@ export class MissionBoard {
 
   private notifyPinned(): void {
     try {
-      this.deps.onChanged?.(this.pinnedView());
+      const pinned = this.pinnedView();
+      // A cancel not yet written down is not announced: devices and the inbox would show it
+      // as done. The save that writes it down announces it (see `announceSavedCancels`).
+      if (pinned && this.unsavedCancels.has(pinned.id)) return;
+      this.deps.onChanged?.(pinned);
     } catch {
       // notifying remote viewers must never disrupt the mission board
     }
@@ -1391,7 +1396,7 @@ export class MissionBoard {
           await mkdir(dirname(file), { recursive: true });
           await writeFileDurably(file, snapshot);
         }
-        for (const id of cancelsCovered) this.unsavedCancels.delete(id);
+        this.announceSavedCancels(cancelsCovered);
       });
     return this.saveChain;
   }
@@ -1612,12 +1617,9 @@ export class MissionBoard {
     if (!mission) return "missing";
     if (mission.state === "completed") return "already_finished";
     if (mission.state === "cancelled") {
-      const clearedEarlier = this.unsavedCancels.get(id);
-      if (clearedEarlier === undefined) return "already_cancelled";
+      if (!this.unsavedCancels.has(id)) return "already_cancelled";
       // An earlier cancel halted it but was not written down: this request writes it down.
-      if (!(await this.saveCancel(id))) return "failed";
-      this.announceCancel(mission, clearedEarlier);
-      return "cancelled";
+      return (await this.saveCancel(id)) ? "cancelled" : "failed";
     }
     mission.state = "cancelled";
     mission.finishedAt = this.now().toISOString();
@@ -1632,22 +1634,28 @@ export class MissionBoard {
     }
     this.pushThread(mission, by, "state", `Mission cancelled (${describeFrom(by)}).`);
     this.unsavedCancels.set(id, clearedRecovery);
-    // What could not be written down is not announced to devices or the inbox.
-    if (!(await this.saveCancel(id))) return "failed";
-    this.announceCancel(mission, clearedRecovery);
-    return "cancelled";
+    // Announced by the save that writes it down, and not before.
+    return (await this.saveCancel(id)) ? "cancelled" : "failed";
   }
 
-  /** Tells the recovery listener and paired devices about a cancel that was written down. */
-  private announceCancel(mission: DurableMission, clearedRecovery: boolean): void {
-    if (clearedRecovery) {
-      try {
-        this.deps.onRecoveryCleared?.(mission.id, "cancelled");
-      } catch {
-        // ignore listener failure
+  /**
+   * Tells the recovery listener and paired devices about the cancels a save has just written
+   * down: this request's, or one an earlier save failed to write. Each is told once.
+   */
+  private announceSavedCancels(ids: readonly string[]): void {
+    for (const id of ids) {
+      const clearedRecovery = this.unsavedCancels.get(id);
+      if (clearedRecovery === undefined) continue; // an earlier save already announced it
+      this.unsavedCancels.delete(id);
+      if (clearedRecovery) {
+        try {
+          this.deps.onRecoveryCleared?.(id, "cancelled");
+        } catch {
+          // ignore listener failure
+        }
       }
+      if (this.missions.find((entry) => entry.id === id)?.pinnedToDevices) this.notifyPinned();
     }
-    if (mission.pinnedToDevices) this.notifyPinned();
   }
 
   /** Writes a cancel down; false (and a warning) when that could not be done. */
