@@ -36,6 +36,31 @@ export interface AttentionSignals {
   activeWindowFullScreen?: boolean;
 }
 
+/**
+ * Which build a result belongs to, so that later results of the same build can settle earlier
+ * ones in the digest. Results are of one lineage only when workspace, branch, target and run all
+ * match; a result with any of them missing or blank is never merged with anything.
+ */
+export interface BuildLineage {
+  /** Workspace root the build ran in. */
+  workspace: string;
+  /** Branch it ran on. */
+  branch: string;
+  /** The build target or watched job inside that workspace. */
+  target: string;
+  /** The run this result belongs to: a retry carries the run it retries. */
+  run: string;
+  outcome: "failed" | "passed";
+  /**
+   * Where this result falls in its lineage, from the producer: an attempt or sequence number,
+   * or the epoch-ms time the result happened. Higher is newer. Never the time it was queued,
+   * or a stale result delivered late would count as news.
+   */
+  sequence: number;
+  /** Words for the build in the summary (e.g. a project name). Left out, `target` is used. */
+  label?: string;
+}
+
 export interface AttentionItem {
   id: string;
   kind: string;
@@ -45,8 +70,11 @@ export interface AttentionItem {
   text: string;
   plain?: string;
   at?: string;
+  /** Set on build results whose producer knows the build's full lineage. */
+  buildLineage?: BuildLineage;
 }
 
+/** One queued event. An ID is queued once: a re-sent copy keeps the entry already queued. */
 export interface DigestItem {
   id: string;
   kind: string;
@@ -54,6 +82,12 @@ export interface DigestItem {
   text: string;
   plain: string;
   queuedAt: string;
+  buildLineage?: BuildLineage;
+  /**
+   * The build already had this result or a newer one when it came. Kept for the history,
+   * left out of the summary.
+   */
+  stale?: true;
 }
 
 export type RouteAction =
@@ -67,7 +101,9 @@ export type RouteSuppressedReason =
   | "quieted_category"
   | "category_backoff"
   | "hourly_budget"
-  | "attention_state";
+  | "attention_state"
+  /** A build result older than one already known: kept for the history, never told. */
+  | "stale_result";
 
 export interface AttentionRouteDecision {
   state: AttentionState;
@@ -89,6 +125,9 @@ export interface CategorySuppressionState {
 }
 
 const MAX_DIGEST_ITEMS = 40;
+/** Build lineages whose newest result is remembered across flushes (oldest forgotten first). */
+const MAX_TRACKED_LINEAGES = 256;
+const MAX_LINEAGE_NAME_CHARS = 80;
 const AWAY_IDLE_SECONDS = 300;
 export const DEFAULT_MAX_INTERRUPTIONS_PER_HOUR = 3;
 const DEFAULT_BUDGET_WINDOW_MS = 60 * 60_000;
@@ -378,6 +417,33 @@ function normalizeCategoryKey(category: string): string {
   return category.trim().toLowerCase() || "general";
 }
 
+/** Identity of a build lineage, or null when any part of it is missing and it must not merge. */
+function lineageKey(lineage: BuildLineage | undefined): string | null {
+  if (!lineage) return null;
+  const parts = [lineage.workspace, lineage.branch, lineage.target, lineage.run].map((part) =>
+    typeof part === "string" ? part.trim() : "",
+  );
+  if (parts.some((part) => part.length === 0)) return null;
+  if (lineage.outcome !== "failed" && lineage.outcome !== "passed") return null;
+  if (!Number.isFinite(lineage.sequence)) return null;
+  return JSON.stringify(parts);
+}
+
+/** Producer words for a summary line, kept to one short line. A path keeps its end. */
+function oneLine(text: string | undefined, keep: "start" | "end" = "start"): string {
+  const flat = (text ?? "").replace(/\s+/g, " ").trim();
+  if (flat.length <= MAX_LINEAGE_NAME_CHARS) return flat;
+  return keep === "end"
+    ? `…${flat.slice(-(MAX_LINEAGE_NAME_CHARS - 1))}`
+    : flat.slice(0, MAX_LINEAGE_NAME_CHARS);
+}
+
+interface DigestLineageGroup {
+  key: string;
+  /** Not stale, in the order they came: each is at least as new as the one before. */
+  entries: DigestItem[];
+}
+
 export class AttentionArbiter {
   private readonly digest: DigestItem[] = [];
   private readonly maxDigest: number;
@@ -390,6 +456,11 @@ export class AttentionArbiter {
   private readonly dismissalBackoffMaxMs: number;
   private readonly recentInterruptions: number[] = [];
   private readonly categoryState = new Map<string, CategoryRecord>();
+  /** Newest known result of each build lineage, from every routed item, kept across flushes. */
+  private readonly lineageLatest = new Map<
+    string,
+    { sequence: number; outcome: BuildLineage["outcome"]; id: string }
+  >();
   private readonly autoFlushListeners = new Set<(event: AutoFlushDigestEvent) => void>();
   private lastState: AttentionState | null = null;
   private focusFlushTimer: NodeJS.Timeout | null = null;
@@ -709,7 +780,37 @@ export class AttentionArbiter {
     this.recentInterruptions.push(nowMs);
   }
 
-  private pushDigest(item: AttentionItem): void {
+  /**
+   * Notes a routed build result as the newest known state of its lineage. Returns true when
+   * it is stale: older than a result already known, or that same result again (same sequence
+   * and outcome, whatever its ID: Initiative gives every event a fresh one). A re-send of an
+   * event still queued changes nothing.
+   */
+  private noteLineage(item: AttentionItem): boolean {
+    const key = lineageKey(item.buildLineage);
+    if (key === null || !item.buildLineage) return false;
+    const { sequence, outcome } = item.buildLineage;
+    const latest = this.lineageLatest.get(key);
+    if (
+      latest &&
+      (sequence < latest.sequence ||
+        (sequence === latest.sequence && (latest.id === item.id || latest.outcome === outcome)))
+    ) {
+      return true;
+    }
+    if (this.digest.some((entry) => entry.id === item.id)) return false;
+    this.lineageLatest.delete(key);
+    this.lineageLatest.set(key, { sequence, outcome, id: item.id });
+    if (this.lineageLatest.size > MAX_TRACKED_LINEAGES) {
+      const oldest = this.lineageLatest.keys().next().value;
+      if (oldest !== undefined) this.lineageLatest.delete(oldest);
+    }
+    return false;
+  }
+
+  private pushDigest(item: AttentionItem, stale = false): void {
+    // The same event sent twice is queued once; the first copy stays where it was.
+    if (this.digest.some((entry) => entry.id === item.id)) return;
     this.digest.push({
       id: item.id,
       kind: item.kind,
@@ -717,6 +818,8 @@ export class AttentionArbiter {
       text: item.text,
       plain: item.plain ?? item.text,
       queuedAt: item.at ?? this.now().toISOString(),
+      ...(item.buildLineage ? { buildLineage: { ...item.buildLineage } } : {}),
+      ...(stale ? { stale: true as const } : {}),
     });
     if (this.digest.length > this.maxDigest) {
       this.digest.shift();
@@ -732,6 +835,20 @@ export class AttentionArbiter {
     }
     const nowMs = this.now().getTime();
     const category = normalizeCategoryKey(item.category ?? item.kind);
+    // Every routed result is known, whether it is queued, told at once, or quieted. One older
+    // than what is known is never told, in any state or urgency: it would reopen a settled build.
+    if (this.noteLineage(item)) {
+      this.pushDigest(item, true);
+      return {
+        state,
+        action: "queue_digest",
+        wakeGpu: false,
+        notifyMobile: false,
+        queuedDigestSize: this.digest.length,
+        suppressedReason: "stale_result",
+        item,
+      };
+    }
 
     if (item.urgency !== "critical") {
       if (this.isCategoryQuieted(category, nowMs)) {
@@ -869,18 +986,92 @@ export class AttentionArbiter {
     };
   }
 
-  /** Flushes all queued digest items into a concise post-session summary. */
+  /**
+   * Flushes all queued digest items into a concise post-session summary of what is still true.
+   *
+   * The results of one build lineage become one line for its final state; stale results, and a
+   * build whose newer result already reached the user outside the digest, are left out. Every
+   * other item is one line, as queued. `count` and `items` cover every queued event, so the
+   * history is kept whole; `summary` is empty when nothing in it is still news.
+   */
   flushDigest(lead?: string): { count: number; summary: string; items: DigestItem[] } {
     const items = this.digest.splice(0);
     if (items.length === 0) {
       return { count: 0, summary: "", items: [] };
     }
+    const lines = this.digestLines(items).map((line) => `- ${line}`);
+    if (lines.length === 0) {
+      return { count: items.length, summary: "", items };
+    }
     const header = lead ? `${lead} ` : "";
-    const lines = items.map((entry) => `- ${entry.plain}`);
     return {
       count: items.length,
-      summary: `${header}${items.length} queued update${items.length === 1 ? "" : "s"}:\n${lines.join("\n")}`,
+      summary: `${header}${lines.length} queued update${lines.length === 1 ? "" : "s"}:\n${lines.join("\n")}`,
       items,
     };
+  }
+
+  /** One line per item, except that each build lineage gets one line for its final state. */
+  private digestLines(items: readonly DigestItem[]): string[] {
+    const slots: (string | DigestLineageGroup)[] = [];
+    const groups = new Map<string, DigestLineageGroup>();
+    for (const entry of items) {
+      const key = lineageKey(entry.buildLineage);
+      if (key === null) {
+        slots.push(entry.plain);
+        continue;
+      }
+      if (entry.stale) continue;
+      let group = groups.get(key);
+      if (!group) {
+        group = { key, entries: [] };
+        groups.set(key, group);
+        slots.push(group);
+      }
+      group.entries.push(entry);
+    }
+    // Two lineages that would read the same (one project in two workspaces) say which is which.
+    const sameName = new Map<string, number>();
+    const nameOf = (group: DigestLineageGroup): string => {
+      const lineage = group.entries[group.entries.length - 1]?.buildLineage;
+      return JSON.stringify([
+        oneLine(lineage?.label) || oneLine(lineage?.target),
+        oneLine(lineage?.branch),
+      ]);
+    };
+    for (const group of groups.values()) {
+      sameName.set(nameOf(group), (sameName.get(nameOf(group)) ?? 0) + 1);
+    }
+    const lines: string[] = [];
+    for (const slot of slots) {
+      if (typeof slot === "string") {
+        lines.push(slot);
+        continue;
+      }
+      const line = this.lineageLine(slot, (sameName.get(nameOf(slot)) ?? 0) > 1);
+      if (line !== null) lines.push(line);
+    }
+    return lines;
+  }
+
+  /** The final state of one build lineage in plain words, or null when it is no longer news. */
+  private lineageLine(group: DigestLineageGroup, ambiguous: boolean): string | null {
+    const final = group.entries[group.entries.length - 1];
+    const lineage = final?.buildLineage;
+    if (!final || !lineage) return null;
+    // A newer result of this build was told (or quieted) outside the digest after this one.
+    const latest = this.lineageLatest.get(group.key);
+    if (latest && latest.id !== final.id) return null;
+    if (group.entries.length === 1) return final.plain;
+    const where = ambiguous ? ` (${oneLine(lineage.workspace, "end")})` : "";
+    const name = `${oneLine(lineage.label) || oneLine(lineage.target)}${where} on ${oneLine(lineage.branch)}`;
+    const earlier = group.entries.slice(0, -1);
+    const failures = earlier.filter((entry) => entry.buildLineage?.outcome === "failed").length;
+    if (lineage.outcome === "passed") {
+      if (failures === 0) return `${name} passed.`;
+      return `${name} passed after ${failures === 1 ? "a retry" : `${failures} retries`}.`;
+    }
+    if (failures < earlier.length) return `${name} failed after passing. Latest: ${final.plain}`;
+    return `${name} failed ${group.entries.length} times. Latest: ${final.plain}`;
   }
 }
