@@ -31,13 +31,7 @@ import { floatToPcm16le } from "./voice/pcm16.ts";
  */
 
 export type FastVoiceCommandKind =
-  | "timer"
-  | "mute"
-  | "stop"
-  | "undo"
-  | "app_launch"
-  | "task_status"
-  | "hands_off";
+  "timer" | "mute" | "stop" | "undo" | "app_launch" | "task_status" | "hands_off";
 
 /**
  * Canonical ownership boundary between desktop-local hardware/UI controls and daemon-owned
@@ -75,9 +69,13 @@ export type VoiceCommandClassifiableInput =
   | "ui.settings"
   | "chat.forgetLast"
   | "timer.set"
+  | "timer.set_many"
+  | "timer.extend"
+  | "timer.replace"
   | "timer.cancel"
   | "timer.list"
   | "timer.status"
+  | "timer.clarify"
   | (string & {});
 
 /**
@@ -114,7 +112,7 @@ export function classifyVoiceCommandOwnership(
       case "timer":
         return {
           owner: "daemon_service",
-          mutating: cmd.subcommand !== "status",
+          mutating: cmd.subcommand !== "status" && cmd.subcommand !== "clarify",
           requiresDesktopLocalHook: false,
           allowedWhenScreenLocked: false,
           canonicalCommand: `timer.${cmd.subcommand}`,
@@ -225,7 +223,12 @@ export function classifyVoiceCommandOwnership(
       canonicalCommand: "handsOff.off",
     };
   }
-  if (lower === "timer.status" || lower === "timer.list" || lower === "task_status") {
+  if (
+    lower === "timer.status" ||
+    lower === "timer.list" ||
+    lower === "timer.clarify" ||
+    lower === "task_status"
+  ) {
     return {
       owner: "daemon_service",
       mutating: false,
@@ -234,7 +237,14 @@ export function classifyVoiceCommandOwnership(
       canonicalCommand: key,
     };
   }
-  if (lower === "timer" || lower === "timer.set" || lower === "timer.cancel") {
+  if (
+    lower === "timer" ||
+    lower === "timer.set" ||
+    lower === "timer.set_many" ||
+    lower === "timer.extend" ||
+    lower === "timer.replace" ||
+    lower === "timer.cancel"
+  ) {
     return {
       owner: "daemon_service",
       mutating: true,
@@ -253,13 +263,7 @@ export function classifyVoiceCommandOwnership(
   };
 }
 
-export type EarconKind =
-  | "confirm"
-  | "timer_set"
-  | "stopped"
-  | "muted"
-  | "status"
-  | "timer_expired";
+export type EarconKind = "confirm" | "timer_set" | "stopped" | "muted" | "status" | "timer_expired";
 
 export const FAST_VOICE_EARCON_SAMPLE_RATE = 24_000;
 
@@ -300,10 +304,32 @@ export interface ActiveVoiceTimer {
   expiresAt: string;
 }
 
+/** One timer a spoken request asks for. */
+export interface FastVoiceTimerSpec {
+  durationMs: number;
+  label: string;
+}
+
+/** Why a timer request was answered with a question or a refusal instead of being carried out. */
+export type FastVoiceTimerClarifyReason =
+  "unclear_split" | "unclear_correction" | "missing_time" | "count_mismatch" | "out_of_range";
+
 export type ParsedFastVoiceCommand =
   | { kind: "timer"; subcommand: "set"; durationMs: number; label: string }
+  | { kind: "timer"; subcommand: "set_many"; timers: FastVoiceTimerSpec[] }
+  /** `implicit`: the timer was only implied ("give it 5 more minutes"), never named. */
+  | {
+      kind: "timer";
+      subcommand: "extend";
+      addMs: number;
+      labelQuery: string | null;
+      implicit: boolean;
+    }
+  | { kind: "timer"; subcommand: "replace"; durationMs: number; labelQuery: string | null }
   | { kind: "timer"; subcommand: "cancel"; labelQuery: string | null; all: boolean }
   | { kind: "timer"; subcommand: "status"; labelQuery: string | null }
+  /** The request was heard but is unclear or out of range: say `reply` and change nothing. */
+  | { kind: "timer"; subcommand: "clarify"; reason: FastVoiceTimerClarifyReason; reply: string }
   | { kind: "mute"; muted: boolean; target: "mic" | "voice" | "all" }
   | { kind: "stop" }
   | { kind: "undo" }
@@ -349,7 +375,9 @@ export interface FastVoiceCommandContext {
   /** Optional custom app permission checker overriding `toolVerdict`. */
   checkAppPermission?: (
     app: DesktopApp,
-  ) => Promise<{ decision: "allow" | "ask" | "refuse"; reason?: string }> | { decision: "allow" | "ask" | "refuse"; reason?: string };
+  ) =>
+    | Promise<{ decision: "allow" | "ask" | "refuse"; reason?: string }>
+    | { decision: "allow" | "ask" | "refuse"; reason?: string };
   /** Synchronous sink receiving the immediate pre-rendered PCM16 earcon audio frame. */
   onAudioFrame?: (frame: FastVoiceAudioFrame) => void;
   /** Non-blocking short-phrase TTS dispatch triggered right after the instant earcon. */
@@ -357,6 +385,23 @@ export interface FastVoiceCommandContext {
   /** Telemetry recorder hook called on every handled fast command. */
   onTelemetry?: (telemetry: FastVoiceLatencyTelemetry) => void;
 }
+
+/**
+ * What a timer command resolves to against the timers running right now. The dry-run preview
+ * and the live path both act on this one value, so a preview always names what would happen.
+ * `ask` and `decline` change nothing; `fall_through` hands the utterance to the conversation.
+ */
+export type FastVoiceTimerPlan =
+  | { action: "set"; timers: FastVoiceTimerSpec[] }
+  /** `remainingMs`: time left on the timer once `addMs` is added. */
+  | { action: "extend"; timerId: string; label: string; addMs: number; remainingMs: number }
+  | { action: "replace"; timerId: string; label: string; durationMs: number }
+  | { action: "cancel"; timerIds: string[]; labels: string[]; all: boolean }
+  | { action: "status"; labelQuery: string | null }
+  | { action: "ask"; reply: string; candidateIds: string[] }
+  | { action: "decline"; reply: string }
+  | { action: "unavailable" }
+  | { action: "fall_through" };
 
 export type FastVoiceCommandResult =
   | { matched: false }
@@ -370,9 +415,15 @@ export type FastVoiceCommandResult =
       telemetry: FastVoiceLatencyTelemetry;
       dryRun?: boolean;
       handsOff?: boolean;
+      /** The timer set (the first, when several were), extended or changed. */
       timer?: ActiveVoiceTimer;
+      /** Every timer a set request created, in the order they were asked for. */
+      createdTimers?: ActiveVoiceTimer[];
       cancelledTimers?: ActiveVoiceTimer[];
       activeTimers?: ActiveVoiceTimer[];
+      timerPlan?: FastVoiceTimerPlan;
+      /** True when the reply is a question and nothing was changed. */
+      needsClarification?: boolean;
       muted?: { muted: boolean; target: "mic" | "voice" | "all" };
       launchedApp?: DesktopApp;
       inboxResult?: MissionInboxActResult;
@@ -606,11 +657,7 @@ export class FastVoiceTimerManager {
       MIN_TIMER_DURATION_MS,
       Math.min(MAX_TIMER_DURATION_MS, Math.round(durationMs)),
     );
-    const label =
-      (rawLabel ?? "")
-        .replace(/\s+/g, " ")
-        .trim()
-        .slice(0, 80) || "timer";
+    const label = (rawLabel ?? "").replace(/\s+/g, " ").trim().slice(0, 80) || "timer";
     const now = this.nowMs();
     const timer: ActiveVoiceTimer = {
       id: `tmr-${randomBytes(4).toString("hex")}`,
@@ -649,6 +696,69 @@ export class FastVoiceTimerManager {
     this.schedule();
     void this.persist();
     return toRemove;
+  }
+
+  /** Cancels exactly the active timers with these ids and persists durably. */
+  cancelTimersById(ids: readonly string[]): ActiveVoiceTimer[] {
+    const wanted = new Set(ids);
+    const toRemove = this.listActive().filter((t) => wanted.has(t.id));
+    if (toRemove.length === 0) return [];
+    const dropIds = new Set(toRemove.map((t) => t.id));
+    this.timers = this.timers.filter((t) => !dropIds.has(t.id));
+    this.schedule();
+    void this.persist();
+    return toRemove;
+  }
+
+  /** Time left on an active timer by this manager's clock (0 once it is due). */
+  remainingMsOf(timer: ActiveVoiceTimer): number {
+    return Math.max(0, Date.parse(timer.expiresAt) - this.nowMs());
+  }
+
+  /**
+   * Adds time to one active timer, keeping its id and label, and persists durably. Returns null,
+   * changing nothing, when the timer is gone or the time left would fall outside the limits.
+   */
+  extendTimer(id: string, addMs: number): ActiveVoiceTimer | null {
+    const now = this.nowMs();
+    const index = this.timers.findIndex((t) => t.id === id && Date.parse(t.expiresAt) > now);
+    const current = this.timers[index];
+    if (!current) return null;
+    const add = Math.round(addMs);
+    const expiresAtMs = Date.parse(current.expiresAt) + add;
+    if (add < MIN_TIMER_DURATION_MS || expiresAtMs - now > MAX_TIMER_DURATION_MS) return null;
+    const updated: ActiveVoiceTimer = {
+      ...current,
+      durationMs: current.durationMs + add,
+      expiresAt: new Date(expiresAtMs).toISOString(),
+    };
+    this.timers[index] = updated;
+    this.schedule();
+    void this.persist();
+    return { ...updated };
+  }
+
+  /**
+   * Restarts one active timer at a new duration from now, keeping its id and label, and persists
+   * durably. Returns null, changing nothing, when the timer is gone or the duration is out of range.
+   */
+  replaceTimer(id: string, durationMs: number): ActiveVoiceTimer | null {
+    const now = this.nowMs();
+    const index = this.timers.findIndex((t) => t.id === id && Date.parse(t.expiresAt) > now);
+    const current = this.timers[index];
+    if (!current) return null;
+    const ms = Math.round(durationMs);
+    if (ms < MIN_TIMER_DURATION_MS || ms > MAX_TIMER_DURATION_MS) return null;
+    const updated: ActiveVoiceTimer = {
+      ...current,
+      durationMs: ms,
+      createdAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + ms).toISOString(),
+    };
+    this.timers[index] = updated;
+    this.schedule();
+    void this.persist();
+    return { ...updated };
   }
 
   /** Formats remaining time for matching active timer(s) in crisp spoken English. */
@@ -742,14 +852,44 @@ export class FastVoiceTimerManager {
   }
 }
 
-// ---------- Duration formatting & parsing ----------
+// ---------- Duration formatting ----------
+
+export function formatDurationWords(ms: number): string {
+  const totalSeconds = Math.max(1, Math.round(ms / 1000));
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  const parts: string[] = [];
+  if (hours > 0) parts.push(`${hours} ${hours === 1 ? "hour" : "hours"}`);
+  if (minutes > 0) parts.push(`${minutes} ${minutes === 1 ? "minute" : "minutes"}`);
+  if (seconds > 0 && hours === 0) {
+    parts.push(`${seconds} ${seconds === 1 ? "second" : "seconds"}`);
+  }
+  return parts.join(" ") || "0 seconds";
+}
+
+/** "a", "a and b", "a, b and c". */
+function joinSpoken(items: readonly string[]): string {
+  if (items.length <= 1) return items[0] ?? "";
+  return `${items.slice(0, -1).join(", ")} and ${items.at(-1) ?? ""}`;
+}
+
+// ---------- Timer request understanding ----------
+//
+// A spoken timer request is read as a sequence of times, corrections and request boundaries,
+// never by adding up every time it contains: "ten minutes, actually make that fifteen" is one
+// 15-minute timer, "a minute and a half" is 90 seconds, "five minutes and another for ten" is
+// two timers. What does not read cleanly is asked about (with no effects) or left to the
+// conversation path, rather than turned into a wrong timer.
+
+type TimerUnit = "h" | "m" | "s";
+
+const TIMER_UNIT_MS: Readonly<Record<TimerUnit, number>> = { h: 3_600_000, m: 60_000, s: 1_000 };
+const TIMER_UNIT_RANK: Readonly<Record<TimerUnit, number>> = { h: 3, m: 2, s: 1 };
 
 const WORD_NUMBERS: Readonly<Record<string, number>> = {
-  a: 1,
-  an: 1,
   one: 1,
   two: 2,
-  couple: 2,
   three: 3,
   four: 4,
   five: 5,
@@ -770,69 +910,1188 @@ const WORD_NUMBERS: Readonly<Record<string, number>> = {
   twenty: 20,
   thirty: 30,
   forty: 40,
-  fortyfive: 45,
   fifty: 50,
   sixty: 60,
+  seventy: 70,
+  eighty: 80,
   ninety: 90,
 };
 
-function parseSpokenNumber(raw: string): number | null {
-  const clean = raw.trim().toLowerCase().replace(/-/g, " ");
-  if (/^\d+(?:\.\d+)?$/.test(clean)) {
-    const n = Number(clean);
-    return Number.isFinite(n) && n > 0 ? n : null;
+const TENS_WORDS: ReadonlySet<string> = new Set([
+  "twenty",
+  "thirty",
+  "forty",
+  "fifty",
+  "sixty",
+  "seventy",
+  "eighty",
+  "ninety",
+]);
+
+interface TimerToken {
+  raw: string;
+  low: string;
+  punct: boolean;
+}
+
+const TIMER_TOKEN_RE = /\d+\.\d+|[a-z0-9]+(?:['-][a-z0-9]+)*|[,;:.!?]/gi;
+
+function tokenizeTimerText(text: string): TimerToken[] {
+  const tokens: TimerToken[] = [];
+  for (const match of text.replace(/[‘’]/g, "'").matchAll(TIMER_TOKEN_RE)) {
+    const raw = match[0];
+    tokens.push({ raw, low: raw.toLowerCase(), punct: /^[,;:.!?]$/.test(raw) });
   }
-  if (clean === "half a" || clean === "half an" || clean === "a half") return 0.5;
-  const direct = WORD_NUMBERS[clean];
-  if (direct !== undefined) return direct;
-  const parts = clean.split(/\s+/);
-  if (parts.length === 2) {
-    const first = WORD_NUMBERS[parts[0] ?? ""];
-    const second = WORD_NUMBERS[parts[1] ?? ""];
-    if (first !== undefined && second !== undefined && first >= 20 && second < 10) {
-      return first + second;
+  return tokens;
+}
+
+function lowAt(tokens: readonly TimerToken[], index: number): string {
+  return tokens[index]?.low ?? "";
+}
+
+interface TimerNumber {
+  value: number;
+  end: number;
+  /** "a" / "an": a number only when a unit follows ("a minute"). */
+  article: boolean;
+  /** Written in digits, so a one-letter unit ("5 m") is allowed after it. */
+  digits: boolean;
+}
+
+function onesValue(word: string): number | null {
+  const value = WORD_NUMBERS[word];
+  return value !== undefined && value >= 1 && value <= 9 ? value : null;
+}
+
+function readTimerNumber(tokens: readonly TimerToken[], i: number): TimerNumber | null {
+  const tok = tokens[i];
+  if (!tok || tok.punct) return null;
+  const word = tok.low;
+  if (/^\d+(?:\.\d+)?$/.test(word)) {
+    return { value: Number(word), end: i + 1, article: false, digits: true };
+  }
+  if (word === "a" || word === "an") {
+    if (lowAt(tokens, i + 1) === "couple") {
+      const end = lowAt(tokens, i + 2) === "of" ? i + 3 : i + 2;
+      return { value: 2, end, article: false, digits: false };
     }
+    return { value: 1, end: i + 1, article: true, digits: false };
+  }
+  const hyphenated = /^([a-z]+)-([a-z]+)$/.exec(word);
+  if (hyphenated) {
+    const tensWord = hyphenated[1] ?? "";
+    const tens = WORD_NUMBERS[tensWord];
+    const ones = onesValue(hyphenated[2] ?? "");
+    return TENS_WORDS.has(tensWord) && tens !== undefined && ones !== null
+      ? { value: tens + ones, end: i + 1, article: false, digits: false }
+      : null;
+  }
+  const value = WORD_NUMBERS[word];
+  if (value === undefined) return null;
+  if (TENS_WORDS.has(word)) {
+    const ones = onesValue(lowAt(tokens, i + 1));
+    if (ones !== null) return { value: value + ones, end: i + 2, article: false, digits: false };
+  }
+  return { value, end: i + 1, article: false, digits: false };
+}
+
+function timerUnitOf(word: string, afterDigits: boolean): TimerUnit | null {
+  if (/^(?:hours?|hrs?)$/.test(word)) return "h";
+  if (/^(?:minutes?|mins?)$/.test(word)) return "m";
+  if (/^(?:seconds?|secs?)$/.test(word)) return "s";
+  if (afterDigits && (word === "h" || word === "m" || word === "s")) return word;
+  return null;
+}
+
+function readTimerUnit(
+  tokens: readonly TimerToken[],
+  i: number,
+  afterDigits: boolean,
+): TimerUnit | null {
+  const tok = tokens[i];
+  return tok && !tok.punct ? timerUnitOf(tok.low, afterDigits) : null;
+}
+
+function isAndAHalf(tokens: readonly TimerToken[], i: number): boolean {
+  return (
+    lowAt(tokens, i) === "and" && lowAt(tokens, i + 1) === "a" && lowAt(tokens, i + 2) === "half"
+  );
+}
+
+interface TimerAtom {
+  amount: number;
+  unit: TimerUnit;
+  end: number;
+  /** Said as "N more UNIT" / "N extra UNIT". */
+  more: boolean;
+}
+
+const GLUED_DURATION_RE = /^(\d+(?:\.\d+)?)(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)$/;
+const HYPHENATED_DURATION_RE =
+  /^([a-z0-9]+(?:-[a-z]+)?)-(hours?|hrs?|minutes?|mins?|seconds?|secs?)$/;
+
+/** "5-minute", "ten-minute", "twenty-five-minute", as speech-to-text often writes them. */
+function readHyphenatedDuration(word: string): { amount: number; unit: TimerUnit } | null {
+  const match = HYPHENATED_DURATION_RE.exec(word);
+  if (!match) return null;
+  const amountWord = match[1] ?? "";
+  const num = readTimerNumber([{ raw: amountWord, low: amountWord, punct: false }], 0);
+  const unit = timerUnitOf(match[2] ?? "", false);
+  return num && num.end === 1 && !num.article && unit ? { amount: num.value, unit } : null;
+}
+
+/** One amount in one unit: "ten minutes", "a minute and a half", "two and a half hours", "half an hour", "10min". */
+function readTimerAtom(tokens: readonly TimerToken[], i: number): TimerAtom | null {
+  const tok = tokens[i];
+  if (!tok || tok.punct) return null;
+  const halfAt =
+    (tok.low === "a" || tok.low === "an") && lowAt(tokens, i + 1) === "half" ? i + 1 : i;
+  if (lowAt(tokens, halfAt) === "half") {
+    const article = lowAt(tokens, halfAt + 1);
+    const unitAt = article === "a" || article === "an" ? halfAt + 2 : halfAt + 1;
+    const unit = readTimerUnit(tokens, unitAt, false);
+    return unit ? { amount: 0.5, unit, end: unitAt + 1, more: false } : null;
+  }
+  let amount: number;
+  let unit: TimerUnit | null;
+  let end: number;
+  let more = false;
+  const glued = GLUED_DURATION_RE.exec(tok.low);
+  const hyphenated = glued ? null : readHyphenatedDuration(tok.low);
+  if (glued) {
+    amount = Number(glued[1]);
+    unit = timerUnitOf(glued[2] ?? "", true);
+    end = i + 1;
+  } else if (hyphenated) {
+    ({ amount, unit } = hyphenated);
+    end = i + 1;
+  } else {
+    const num = readTimerNumber(tokens, i);
+    if (!num) return null;
+    let at = num.end;
+    if (!num.article && isAndAHalf(tokens, at)) {
+      const halfUnit = readTimerUnit(tokens, at + 3, false);
+      return halfUnit
+        ? { amount: num.value + 0.5, unit: halfUnit, end: at + 4, more: false }
+        : null;
+    }
+    const filler = lowAt(tokens, at);
+    if ((filler === "more" || filler === "extra") && readTimerUnit(tokens, at + 1, num.digits)) {
+      more = true;
+      at += 1;
+    }
+    amount = num.value;
+    unit = readTimerUnit(tokens, at, num.digits);
+    end = at + 1;
+    // "a second one" / "a second timer" asks for another timer, not for one second.
+    if (num.article && unit === "s" && ["one", "timer"].includes(lowAt(tokens, end))) return null;
+  }
+  if (!unit) return null;
+  if (isAndAHalf(tokens, end)) {
+    amount += 0.5;
+    end += 3;
+  }
+  return { amount, unit, end, more };
+}
+
+interface TimerDuration {
+  ms: number;
+  /** The single unit it was said in, or null for a compound ("an hour and twenty minutes"). */
+  unit: TimerUnit | null;
+  end: number;
+  more: boolean;
+}
+
+/** A time, joining parts in falling units into one: "one hour and twenty minutes" is 80 minutes. */
+function readTimerDuration(tokens: readonly TimerToken[], i: number): TimerDuration | null {
+  const first = readTimerAtom(tokens, i);
+  if (!first) return null;
+  let ms = first.amount * TIMER_UNIT_MS[first.unit];
+  let { end, more } = first;
+  let last = first;
+  let parts = 1;
+  for (;;) {
+    let at = end;
+    if (lowAt(tokens, at) === ",") at += 1;
+    if (lowAt(tokens, at) === "and") at += 1;
+    const next = startsAnotherTimer(tokens, at) ? null : readTimerAtom(tokens, at);
+    if (
+      !next ||
+      !Number.isInteger(last.amount) ||
+      TIMER_UNIT_RANK[next.unit] >= TIMER_UNIT_RANK[last.unit]
+    ) {
+      break;
+    }
+    ms += next.amount * TIMER_UNIT_MS[next.unit];
+    end = next.end;
+    more = more || next.more;
+    last = next;
+    parts += 1;
+  }
+  return { ms, unit: parts === 1 ? first.unit : null, end, more };
+}
+
+/** A number with no unit, accepted only right after a correction or "another (one) for". */
+function readBareAmount(
+  tokens: readonly TimerToken[],
+  i: number,
+): { amount: number; end: number } | null {
+  const num = readTimerNumber(tokens, i);
+  if (!num || num.article) return null;
+  if (isAndAHalf(tokens, num.end)) return { amount: num.value + 0.5, end: num.end + 3 };
+  return { amount: num.value, end: num.end };
+}
+
+const PAUSE_WORDS: readonly (readonly string[])[] = [["wait"], ["hold", "on"], ["hang", "on"]];
+const PAUSE_SPANS: readonly (readonly string[])[] = [
+  ["a", "second"],
+  ["a", "sec"],
+  ["a", "minute"],
+  ["a", "moment"],
+  ["one", "second"],
+  ["one", "sec"],
+  ["one", "minute"],
+];
+
+/**
+ * Words that take back the time said before them: "actually make that", "no", "I mean". A pause
+ * that names a unit ("wait a second", "hold on a minute") is hesitation, never a time.
+ */
+const CORRECTION_LEADS: readonly (readonly string[])[] = [
+  ["actually"],
+  ["no"],
+  ["nope"],
+  ...PAUSE_WORDS,
+  ...PAUSE_WORDS.flatMap((pause) => PAUSE_SPANS.map((span) => [...pause, ...span])),
+  ...PAUSE_SPANS.map((span) => ["just", ...span]),
+  ["sorry"],
+  ["oops"],
+  ["or", "rather"],
+  ["rather"],
+  ["scratch", "that"],
+  ["correction"],
+  ["i", "mean"],
+  ["i", "meant"],
+  ["make", "that"],
+  ["make", "it"],
+  ["change", "that", "to"],
+  ["change", "it", "to"],
+  ["let's", "do"],
+  ["let's", "say"],
+  ["let's", "make", "it"],
+  ["lets", "do"],
+  ["lets", "say"],
+];
+
+/** Words that may follow a correction before the new time: "actually, set it to ...". */
+const CORRECTION_TAILS: readonly (readonly string[])[] = [
+  ["set", "it", "to"],
+  ["set", "it", "for"],
+  ["do"],
+  ["it's"],
+  ["its"],
+  ["that's"],
+  ["to"],
+  ["for"],
+  ["um"],
+  ["uh"],
+];
+
+function phraseLengthAt(
+  tokens: readonly TimerToken[],
+  i: number,
+  phrases: readonly (readonly string[])[],
+): number {
+  let best = 0;
+  for (const phrase of phrases) {
+    if (phrase.length > best && phrase.every((word, k) => lowAt(tokens, i + k) === word)) {
+      best = phrase.length;
+    }
+  }
+  return best;
+}
+
+/**
+ * Length of a correction lead at `i`, or 0. "make that" / "make it" followed by a timer's name
+ * ("make that pasta timer 12 minutes") is an edit of that timer, not a correction.
+ */
+function correctionLeadAt(tokens: readonly TimerToken[], i: number): number {
+  const length = phraseLengthAt(tokens, i, CORRECTION_LEADS);
+  if (length < 2 || lowAt(tokens, i + length - 2) !== "make") return length;
+  for (let k = i + length; k < i + length + 4; k += 1) {
+    const tok = tokens[k];
+    if (!tok || tok.punct) break;
+    if (tok.low === "timer") return 0;
+    if (readTimerNumber(tokens, k)?.article === false) break;
+  }
+  return length;
+}
+
+/** Reads a run of correction words starting at `i`; returns where it ends, or null. */
+function readCorrection(tokens: readonly TimerToken[], i: number): number | null {
+  const lead = correctionLeadAt(tokens, i);
+  if (lead === 0) return null;
+  let end = i + lead;
+  for (;;) {
+    let at = end;
+    while (tokens[at]?.punct) at += 1;
+    const length = correctionLeadAt(tokens, at) || phraseLengthAt(tokens, at, CORRECTION_TAILS);
+    if (length === 0) break;
+    end = at + length;
+  }
+  return end;
+}
+
+const SPLIT_JOINERS: ReadonlySet<string> = new Set([",", "and", "plus", "then", "also"]);
+const SPLIT_VERBS: ReadonlySet<string> = new Set(["set", "start", "add", "make", "create", "put"]);
+
+/** True when a second timer starts at `at`: "another", "a second", "one for", "a pasta timer". */
+function startsAnotherTimer(tokens: readonly TimerToken[], at: number): boolean {
+  const first = lowAt(tokens, at);
+  const second = lowAt(tokens, at + 1);
+  if (first === "another") return true;
+  if (first === "a" && (second === "second" || second === "2nd")) {
+    return ["one", "timer", "for", "called", "named"].includes(lowAt(tokens, at + 2));
+  }
+  if (first === "one" && ["for", "of", "called", "named"].includes(second)) return true;
+  if (first === "one" && second === "more") {
+    return ["timer", "for", "called", "named", "one"].includes(lowAt(tokens, at + 2));
+  }
+  if (first === "a" || first === "an" || first === "one") {
+    for (let k = at + 1; k <= at + 4; k += 1) {
+      const tok = tokens[k];
+      if (!tok || tok.punct || tok.low === "and") return false;
+      if (tok.low === "timer") return true;
+    }
+  }
+  return false;
+}
+
+/** Reads a boundary between two timer requests ("and another for ..."); returns where the next starts. */
+function readTimerSplit(tokens: readonly TimerToken[], i: number): number | null {
+  const first = lowAt(tokens, i);
+  if (first !== "," && first !== "and" && first !== "plus" && first !== "then") return null;
+  let at = i;
+  while (SPLIT_JOINERS.has(lowAt(tokens, at))) at += 1;
+  if (SPLIT_VERBS.has(lowAt(tokens, at))) at += 1;
+  return startsAnotherTimer(tokens, at) ? at : null;
+}
+
+type TimerItem =
+  /** `numeric`: a number that was not read as part of a time ("5" in "5 and 10 minutes"). */
+  | { kind: "word"; raw: string; low: string; numeric: boolean }
+  | { kind: "punct" }
+  | { kind: "time"; ms: number; unit: TimerUnit | null; more: boolean }
+  | { kind: "bare"; amount: number }
+  | { kind: "correction" }
+  | { kind: "split" };
+
+type TimerWordItem = Extract<TimerItem, { kind: "word" }>;
+
+function scanTimerItems(tokens: readonly TimerToken[], allowSplits: boolean): TimerItem[] {
+  const items: TimerItem[] = [];
+  let i = 0;
+  let splits = 0;
+  let bareAllowed = false;
+  while (i < tokens.length) {
+    const split = allowSplits ? readTimerSplit(tokens, i) : null;
+    if (split !== null) {
+      items.push({ kind: "split" });
+      splits += 1;
+      bareAllowed = false;
+      i = split;
+      continue;
+    }
+    const correction = readCorrection(tokens, i);
+    if (correction !== null) {
+      items.push({ kind: "correction" });
+      bareAllowed = true;
+      i = correction;
+      continue;
+    }
+    const time = readTimerDuration(tokens, i);
+    if (time) {
+      items.push({ kind: "time", ms: time.ms, unit: time.unit, more: time.more });
+      bareAllowed = false;
+      i = time.end;
+      continue;
+    }
+    const bare = bareAllowed ? readBareAmount(tokens, i) : null;
+    if (bare) {
+      items.push({ kind: "bare", amount: bare.amount });
+      bareAllowed = false;
+      i = bare.end;
+      continue;
+    }
+    const tok = tokens[i];
+    if (!tok) break;
+    if (tok.punct) {
+      items.push({ kind: "punct" });
+    } else {
+      const numeric = readTimerNumber(tokens, i)?.article === false;
+      items.push({ kind: "word", raw: tok.raw, low: tok.low, numeric });
+      bareAllowed = splits > 0 && (tok.low === "for" || tok.low === "of");
+    }
+    i += 1;
+  }
+  return items;
+}
+
+/** Words that never belong to a timer's name. */
+const LABEL_STOP_WORDS: ReadonlySet<string> = new Set([
+  "a",
+  "an",
+  "the",
+  "my",
+  "our",
+  "your",
+  "me",
+  "us",
+  "it",
+  "its",
+  "this",
+  "that",
+  "these",
+  "those",
+  "for",
+  "of",
+  "to",
+  "on",
+  "in",
+  "at",
+  "by",
+  "with",
+  "from",
+  "and",
+  "or",
+  "but",
+  "so",
+  "then",
+  "also",
+  "because",
+  "as",
+  "if",
+  "until",
+  "till",
+  "when",
+  "while",
+  "please",
+  "thanks",
+  "thank",
+  "you",
+  "now",
+  "timer",
+  "timers",
+  "set",
+  "start",
+  "put",
+  "add",
+  "create",
+  "make",
+  "run",
+  "begin",
+  "give",
+  "another",
+  "second",
+  "new",
+  "quick",
+  "short",
+  "long",
+  "countdown",
+  "more",
+  "extra",
+  "one",
+  "um",
+  "uh",
+  "er",
+  "hmm",
+  "okay",
+  "ok",
+  "well",
+  "just",
+  "called",
+  "named",
+  "labeled",
+  "labelled",
+  "is",
+  "are",
+  "was",
+  "be",
+  "i",
+  "i'm",
+  "im",
+  "up",
+  "again",
+  "instead",
+  "actually",
+  "no",
+  "wait",
+  "right",
+  "away",
+]);
+const LABEL_LEAD_WORDS: ReadonlySet<string> = new Set(["the", "my", "our", "your"]);
+const LABEL_NAMING_WORDS: ReadonlySet<string> = new Set(["called", "named", "labeled", "labelled"]);
+const LABEL_INTRO_WORDS: ReadonlySet<string> = new Set(["for", ...LABEL_NAMING_WORDS]);
+const REQUEST_OPENERS: ReadonlySet<string> = new Set([
+  "another",
+  "one",
+  "a",
+  "an",
+  "second",
+  "2nd",
+  "more",
+  "timer",
+]);
+const TIMER_TRAILING_FILLERS: ReadonlySet<string> = new Set([
+  "please",
+  "thanks",
+  "thank",
+  "you",
+  "now",
+  "right",
+  "away",
+  "ok",
+  "okay",
+  "instead",
+]);
+const GENERIC_TIMER_NAMES: ReadonlySet<string> = new Set([
+  "active",
+  "current",
+  "running",
+  "next",
+  "last",
+  "only",
+  "that",
+  "this",
+]);
+
+function isLabelWord(item: TimerItem | undefined): item is TimerWordItem {
+  return item?.kind === "word" && !LABEL_STOP_WORDS.has(item.low);
+}
+
+/** Up to three name words from `start`, after an optional "the" / "my". */
+function readLabelAt(
+  items: readonly TimerItem[],
+  start: number,
+): { label: string; end: number } | null {
+  const isLeadWord = (item: TimerItem | undefined): boolean =>
+    item?.kind === "word" && LABEL_LEAD_WORDS.has(item.low);
+  let at = start;
+  while (isLeadWord(items[at])) at += 1;
+  const words: string[] = [];
+  while (words.length < 3) {
+    const item = items[at];
+    if (!isLabelWord(item)) break;
+    words.push(item.raw);
+    at += 1;
+  }
+  return words.length > 0 ? { label: words.join(" "), end: at } : null;
+}
+
+/** The timer's name in one request: "called tea", "for the pasta", "a pasta timer". */
+function extractTimerLabel(items: readonly TimerItem[]): string | null {
+  for (let k = 0; k < items.length; k += 1) {
+    const item = items[k];
+    if (item?.kind === "word" && LABEL_NAMING_WORDS.has(item.low)) {
+      const named = readLabelAt(items, k + 1);
+      if (named) return named.label;
+    }
+  }
+  let opensRequest = true;
+  let previous: TimerItem | undefined;
+  for (let k = 0; k < items.length; k += 1) {
+    const item = items[k];
+    if (!item || item.kind === "punct") continue;
+    if (item.kind === "word" && item.low === "for") {
+      const afterTime =
+        previous?.kind === "time" ||
+        previous?.kind === "bare" ||
+        (previous?.kind === "word" && previous.low === "timer");
+      if (afterTime || opensRequest) {
+        const forLabel = readLabelAt(items, k + 1);
+        if (forLabel) return forLabel.label;
+      }
+    }
+    opensRequest = opensRequest && item.kind === "word" && REQUEST_OPENERS.has(item.low);
+    previous = item;
+  }
+  for (let k = 0; k < items.length; k += 1) {
+    const item = items[k];
+    if (item?.kind !== "word" || item.low !== "timer") continue;
+    const words: string[] = [];
+    for (let back = k - 1; back >= 0 && words.length < 3; back -= 1) {
+      const before = items[back];
+      if (!isLabelWord(before)) break;
+      words.unshift(before.raw);
+    }
+    if (words.length > 0) return words.join(" ");
   }
   return null;
 }
 
-const DURATION_TOKEN_RE =
-  /\b(half\s+an?|a\s+couple(?:\s+of)?|\d+(?:\.\d+)?|(?:twenty|thirty|forty|fifty)[\s-](?:one|two|three|four|five|six|seven|eight|nine)|a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|ninety)\s*(hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)\b/gi;
-
-function parseDurationExpression(text: string): { durationMs: number; stripped: string } | null {
-  let totalMs = 0;
-  let matchedAny = false;
-  const stripped = text.replace(DURATION_TOKEN_RE, (_full, rawAmt: string, rawUnit: string) => {
-    const normalizedAmt = rawAmt.toLowerCase().replace(/\s+/g, " ").trim();
-    const amount =
-      normalizedAmt.startsWith("a couple") ? 2 : parseSpokenNumber(normalizedAmt);
-    if (amount === null) return _full;
-    const unit = rawUnit.toLowerCase();
-    let mult = 1000;
-    if (unit.startsWith("h")) mult = 3_600_000;
-    else if (unit.startsWith("m")) mult = 60_000;
-    totalMs += amount * mult;
-    matchedAny = true;
-    return " ";
-  });
-  if (!matchedAny || totalMs < MIN_TIMER_DURATION_MS || totalMs > MAX_TIMER_DURATION_MS) {
-    return null;
+/** After the final time, only a name ("for the pasta", "pasta timer") and politeness may follow. */
+function trailingReadsAsLabel(items: readonly TimerItem[], start: number): boolean {
+  let at = start;
+  const skipPunct = (): void => {
+    while (items[at]?.kind === "punct") at += 1;
+  };
+  skipPunct();
+  let probe = at;
+  while (probe - at < 3 && isLabelWord(items[probe])) probe += 1;
+  const timerWord = items[probe];
+  if (timerWord?.kind === "word" && (timerWord.low === "timer" || timerWord.low === "timers")) {
+    at = probe + 1;
   }
-  return { durationMs: Math.round(totalMs), stripped };
+  skipPunct();
+  const intro = items[at];
+  const forWhom = items[at + 1];
+  if (
+    intro?.kind === "word" &&
+    intro.low === "for" &&
+    forWhom?.kind === "word" &&
+    (forWhom.low === "me" || forWhom.low === "us")
+  ) {
+    at += 2;
+  } else if (intro?.kind === "word" && LABEL_INTRO_WORDS.has(intro.low)) {
+    const label = readLabelAt(items, at + 1);
+    if (!label) return false;
+    at = label.end;
+  }
+  for (; at < items.length; at += 1) {
+    const item = items[at];
+    if (item?.kind === "punct") continue;
+    if (item?.kind === "word" && TIMER_TRAILING_FILLERS.has(item.low)) continue;
+    return false;
+  }
+  return true;
 }
 
-export function formatDurationWords(ms: number): string {
-  const totalSeconds = Math.max(1, Math.round(ms / 1000));
-  const hours = Math.floor(totalSeconds / 3600);
-  const minutes = Math.floor((totalSeconds % 3600) / 60);
-  const seconds = totalSeconds % 60;
-  const parts: string[] = [];
-  if (hours > 0) parts.push(`${hours} ${hours === 1 ? "hour" : "hours"}`);
-  if (minutes > 0) parts.push(`${minutes} ${minutes === 1 ? "minute" : "minutes"}`);
-  if (seconds > 0 && hours === 0) {
-    parts.push(`${seconds} ${seconds === 1 ? "second" : "seconds"}`);
+function clarifyTimer(reason: FastVoiceTimerClarifyReason, reply: string): ParsedFastVoiceCommand {
+  return { kind: "timer", subcommand: "clarify", reason, reply };
+}
+
+const UNCLEAR_CORRECTION_REPLY =
+  "I couldn't tell which time you meant, so I didn't change anything. Please say it again.";
+
+function unclearSplitReply(heard: readonly number[]): string {
+  if (heard.length < 2) return UNCLEAR_CORRECTION_REPLY;
+  return `I heard ${joinSpoken(heard.map(formatDurationWords))}. Is that one timer or ${heard.length}? Please say it again.`;
+}
+
+/** "5 and 10 minutes", "10 or 15 minutes", "5 to 10 minutes": a number left hanging before a time. */
+function hasDanglingNumberBeforeTime(items: readonly TimerItem[]): boolean {
+  return items.some((item, k) => {
+    if (item.kind !== "word" || !item.numeric) return false;
+    const joiner = items[k + 1];
+    const joined =
+      joiner?.kind === "punct" ||
+      (joiner?.kind === "word" &&
+        (joiner.low === "and" || joiner.low === "or" || joiner.low === "to"));
+    return joined && items[k + 2]?.kind === "time";
+  });
+}
+
+interface TimerReference {
+  ms: number;
+  unit: TimerUnit | null;
+}
+
+/**
+ * What a unit-less number means, in the unit of `reference` (the time it corrects, or the request
+ * before it). Null when that is unclear: the reference mixed units, or the result would be over ten
+ * times larger or smaller than the reference ("an hour, no make it 20" is not 20 hours).
+ */
+function bareTimeFrom(amount: number, reference: TimerReference): number | null {
+  if (!reference.unit) return null;
+  const ms = amount * TIMER_UNIT_MS[reference.unit];
+  const ratio = ms / reference.ms;
+  return ratio >= 0.1 && ratio <= 10 ? ms : null;
+}
+
+type TimerSegmentReading =
+  | { kind: "time"; ms: number; unit: TimerUnit | null; label: string | null }
+  | { kind: "none" }
+  | { kind: "ask"; command: ParsedFastVoiceCommand }
+  | { kind: "unreadable" };
+
+/**
+ * Reads one timer request. Each later time must be introduced by a correction, which replaces
+ * the time before it; two times with nothing between them is unclear and asks. A bare number
+ * takes its unit from the time it corrects, or from `previous`, the request before (undefined
+ * when there is none); see `bareTimeFrom`.
+ */
+function readTimerSegment(
+  items: readonly TimerItem[],
+  previous: TimerReference | undefined,
+): TimerSegmentReading {
+  const heard = items.flatMap((item) => (item.kind === "time" ? [item.ms] : []));
+  if (hasDanglingNumberBeforeTime(items)) {
+    return { kind: "ask", command: clarifyTimer("unclear_split", UNCLEAR_CORRECTION_REPLY) };
   }
-  return parts.join(" ") || "0 seconds";
+  let current: { ms: number; unit: TimerUnit | null; at: number } | null = null;
+  let correctionAt = -1;
+  for (let k = 0; k < items.length; k += 1) {
+    const item = items[k];
+    if (!item) continue;
+    if (item.kind === "correction") {
+      if (current) correctionAt = k;
+      continue;
+    }
+    if (item.kind !== "time" && item.kind !== "bare") continue;
+    if (current && correctionAt < 0) {
+      return { kind: "ask", command: clarifyTimer("unclear_split", unclearSplitReply(heard)) };
+    }
+    let ms: number;
+    let unit: TimerUnit | null;
+    if (item.kind === "time") {
+      ms = item.ms;
+      unit = item.unit;
+    } else {
+      const reference: TimerReference | undefined = current ?? previous;
+      if (!reference) return { kind: "unreadable" };
+      const resolved = bareTimeFrom(item.amount, reference);
+      if (resolved === null) {
+        return {
+          kind: "ask",
+          command: clarifyTimer("unclear_correction", UNCLEAR_CORRECTION_REPLY),
+        };
+      }
+      ms = resolved;
+      unit = reference.unit;
+    }
+    current = { ms, unit, at: k };
+    correctionAt = -1;
+  }
+  if (!current) return { kind: "none" };
+  if (correctionAt >= 0) {
+    // A correction with no new time after it: a cut-off sentence asks; anything else is not ours.
+    const onlyFillers = items
+      .slice(correctionAt + 1)
+      .every(
+        (item) =>
+          item.kind === "punct" || (item.kind === "word" && TIMER_TRAILING_FILLERS.has(item.low)),
+      );
+    return onlyFillers
+      ? { kind: "ask", command: clarifyTimer("unclear_correction", UNCLEAR_CORRECTION_REPLY) }
+      : { kind: "unreadable" };
+  }
+  if (!trailingReadsAsLabel(items, current.at + 1)) return { kind: "unreadable" };
+  return {
+    kind: "time",
+    ms: Math.round(current.ms),
+    unit: current.unit,
+    label: extractTimerLabel(items),
+  };
+}
+
+/** Polite or hesitant openings that do not change what is asked: "okay so um can you ...". */
+const TIMER_LEAD_FILLER_RE =
+  /^(?:(?:ok(?:ay)?|so|um+|uh+|er+|hmm+|well|alright|right|hey|oh|actually)\b[\s,]*)*(?:(?:please\s+)?(?:can|could|would|will)\s+you\s+(?:please\s+)?|i\s+(?:want|need|would\s+like)\s+(?:you\s+)?to\s+|i'd\s+like\s+(?:you\s+)?to\s+|i\s+(?:want|need)\s+(?=(?:a|an|another)\s)|let'?s\s+|go\s+ahead\s+and\s+)?/i;
+
+const TIMER_SET_START_RE =
+  /^(?:please\s+)?(?:(?:set|start|put|add|create|make|run|begin|give\s+me|timer|another)\b|\d|a\s+|an\s+|(?:one|two|three|four|five|six|seven|eight|nine|ten|fifteen|twenty|thirty|forty|fifty|sixty|half)\b)/i;
+
+const TIMER_NOT_A_REQUEST_RE = /\b(?:explain|what\s+is\s+a|how\s+does\s+a|write|code)\b/i;
+
+const TIMER_COUNT_WORDS: Readonly<Record<string, number>> = {
+  two: 2,
+  three: 3,
+  four: 4,
+  five: 5,
+  both: 2,
+  "2": 2,
+  "3": 3,
+  "4": 4,
+  "5": 5,
+};
+
+/** "set two timers ..." states how many timers are wanted. */
+function statedTimerCount(tokens: readonly TimerToken[]): number | null {
+  for (let i = 0; i + 1 < tokens.length; i += 1) {
+    const count = TIMER_COUNT_WORDS[lowAt(tokens, i)];
+    if (count !== undefined && lowAt(tokens, i + 1) === "timers") return count;
+  }
+  return null;
+}
+
+const TIMER_RANGE_WORDS = "Timers can run from 1 second to 24 hours";
+
+function timerInRange(ms: number): boolean {
+  return ms >= MIN_TIMER_DURATION_MS && ms <= MAX_TIMER_DURATION_MS;
+}
+
+/** Reads a request for one or more new timers; null when it is not one this parser can read. */
+function parseTimerSet(text: string): ParsedFastVoiceCommand | null {
+  const body = text.replace(TIMER_LEAD_FILLER_RE, "");
+  if (!TIMER_SET_START_RE.test(body)) return null;
+  const tokens = tokenizeTimerText(body);
+  const segments: TimerItem[][] = [[]];
+  for (const item of scanTimerItems(tokens, true)) {
+    if (item.kind === "split") segments.push([]);
+    else segments.at(-1)?.push(item);
+  }
+  const specs: FastVoiceTimerSpec[] = [];
+  let previous: TimerReference | undefined;
+  for (let s = 0; s < segments.length; s += 1) {
+    const reading = readTimerSegment(segments[s] ?? [], previous);
+    if (reading.kind === "unreadable") return null;
+    if (reading.kind === "ask") return reading.command;
+    if (reading.kind === "none") {
+      // "set two timers, one for 5 minutes and one for 10": the first part only announces them.
+      if (s === 0 && segments.length > 1 && /\btimers\b/i.test(body)) continue;
+      if (s === 0) return null;
+      return clarifyTimer(
+        "missing_time",
+        "I didn't catch how long the next timer should be, so I didn't set any. Please say it again.",
+      );
+    }
+    specs.push({ durationMs: reading.ms, label: reading.label ?? "timer" });
+    previous = { ms: reading.ms, unit: reading.unit };
+  }
+  const [first] = specs;
+  if (!first) return null;
+  const stated = statedTimerCount(tokens);
+  if (stated !== null && stated !== specs.length) {
+    return clarifyTimer(
+      "count_mismatch",
+      `You asked for ${stated} timers but I caught ${specs.length}, so I didn't set any. Please say it again.`,
+    );
+  }
+  if (stated === null && specs.length === 1 && /\btimers\b/i.test(body)) {
+    return clarifyTimer(
+      "count_mismatch",
+      "You asked for timers but I caught only one time, so I didn't set any. Please say it again.",
+    );
+  }
+  if (!specs.every((spec) => timerInRange(spec.durationMs))) {
+    return clarifyTimer("out_of_range", `${TIMER_RANGE_WORDS}, so I didn't set one.`);
+  }
+  if (specs.length === 1) {
+    return { kind: "timer", subcommand: "set", durationMs: first.durationMs, label: first.label };
+  }
+  return { kind: "timer", subcommand: "set_many", timers: specs };
+}
+
+/**
+ * Collapses corrections for an edit: the corrected time takes the first time's place, giving a
+ * skeleton like "add # to my timer". Null when the times do not read as one corrected time.
+ */
+function collapseTimerCorrections(
+  items: readonly TimerItem[],
+): { skeleton: string; ms: number } | null {
+  const words: string[] = [];
+  let current: TimerReference | null = null;
+  let corrected = false;
+  for (const item of items) {
+    if (item.kind === "word") {
+      words.push(item.low);
+    } else if (item.kind === "correction") {
+      if (current) corrected = true;
+    } else if (item.kind === "time" || item.kind === "bare") {
+      let next: TimerReference;
+      if (item.kind === "time") {
+        next = { ms: item.ms, unit: item.unit };
+      } else {
+        const resolved = current ? bareTimeFrom(item.amount, current) : null;
+        if (!current || resolved === null) return null;
+        next = { ms: resolved, unit: current.unit };
+      }
+      if (!current) words.push(item.kind === "time" && item.more ? "# more" : "#");
+      else if (!corrected) return null;
+      current = next;
+      corrected = false;
+    } else if (item.kind === "split") {
+      return null;
+    }
+  }
+  if (!current || corrected) return null;
+  return { skeleton: words.join(" "), ms: Math.round(current.ms) };
+}
+
+const SKELETON_LABEL = "([a-z0-9][a-z0-9'_-]*(?: [a-z0-9][a-z0-9'_-]*){0,2})";
+const SKELETON_TARGET = `(?:the |my |that |this )?(?:${SKELETON_LABEL} )?timer`;
+
+/** "add 5 minutes to my timer", "give the pasta timer 2 more minutes", "5 more minutes on the timer". */
+const TIMER_EXTEND_RES: readonly RegExp[] = [
+  new RegExp(
+    `^(?:add|put)(?: on)?(?: another| an extra| extra)? #(?: more| extra)? (?:to|on|onto) ${SKELETON_TARGET}$`,
+  ),
+  new RegExp(`^give ${SKELETON_TARGET}(?: another| an extra)? #(?: more| extra)?$`),
+  new RegExp(`^(?:another #|# more|# extra) (?:on|to|for) ${SKELETON_TARGET}$`),
+  new RegExp(`^(?:extend|lengthen) ${SKELETON_TARGET} by #$`),
+];
+
+/**
+ * "give it 5 more minutes": the timer is only implied, so "more" (or "another") must be said, and
+ * it is only taken as a timer edit while a timer is running (see `planTimerCommand`).
+ */
+const TIMER_IMPLICIT_EXTEND_RE = /^give it (?:another #|an extra #|# more|# extra)$/;
+
+/** "change my timer to 15 minutes", "make the pasta timer 12 minutes". */
+const TIMER_REPLACE_RES: readonly RegExp[] = [
+  new RegExp(`^(?:change|reset|switch|update|adjust) ${SKELETON_TARGET} (?:to|for|into) #$`),
+  new RegExp(`^make (?:the |my |that |this )(?:${SKELETON_LABEL} )?timer(?: into| for)? #$`),
+];
+
+function timerLabelQuery(raw: string | undefined): string | null {
+  const words = (raw ?? "").split(" ").filter((word) => word && !LABEL_LEAD_WORDS.has(word));
+  const label = words.join(" ");
+  return label && !GENERIC_TIMER_NAMES.has(label) ? label : null;
+}
+
+/** Reads an edit of a running timer (extend or replace); null when it is not one. */
+function parseTimerEdit(text: string): ParsedFastVoiceCommand | null {
+  const body = text.replace(TIMER_LEAD_FILLER_RE, "");
+  const collapsed = collapseTimerCorrections(scanTimerItems(tokenizeTimerText(body), false));
+  if (!collapsed) return null;
+  const skeleton = collapsed.skeleton
+    .replace(/^please /, "")
+    .replace(/(?: (?:please|thanks|thank you|now|instead))+$/, "");
+  const outOfRange = (): ParsedFastVoiceCommand =>
+    clarifyTimer("out_of_range", `${TIMER_RANGE_WORDS}, so I left your timers as they were.`);
+  for (const re of TIMER_EXTEND_RES) {
+    const match = re.exec(skeleton);
+    if (!match) continue;
+    if (!timerInRange(collapsed.ms)) return outOfRange();
+    const labelQuery = timerLabelQuery(match[1]);
+    return {
+      kind: "timer",
+      subcommand: "extend",
+      addMs: collapsed.ms,
+      labelQuery,
+      implicit: false,
+    };
+  }
+  if (TIMER_IMPLICIT_EXTEND_RE.test(skeleton)) {
+    if (!timerInRange(collapsed.ms)) return outOfRange();
+    return {
+      kind: "timer",
+      subcommand: "extend",
+      addMs: collapsed.ms,
+      labelQuery: null,
+      implicit: true,
+    };
+  }
+  for (const re of TIMER_REPLACE_RES) {
+    const match = re.exec(skeleton);
+    if (!match) continue;
+    if (!timerInRange(collapsed.ms)) return outOfRange();
+    const labelQuery = timerLabelQuery(match[1]);
+    return { kind: "timer", subcommand: "replace", durationMs: collapsed.ms, labelQuery };
+  }
+  return null;
+}
+
+// ---------- Timer plans: one resolution shared by preview and execution ----------
+
+type TimerCommand = Extract<ParsedFastVoiceCommand, { kind: "timer" }>;
+
+const NO_TIMER_RUNNING = "No timer is running.";
+const TIMERS_UNAVAILABLE = "Timers are not active right now.";
+
+function timerName(label: string): string {
+  return label === "timer" ? "the timer" : `the ${label} timer`;
+}
+
+function describeTimerSpecs(specs: readonly FastVoiceTimerSpec[]): string {
+  return joinSpoken(
+    specs.map(
+      (spec) =>
+        `${formatDurationWords(spec.durationMs)}${spec.label === "timer" ? "" : ` for ${spec.label}`}`,
+    ),
+  );
+}
+
+function whichTimerQuestion(
+  candidates: readonly ActiveVoiceTimer[],
+  timers: FastVoiceTimerManager,
+): string {
+  const labelCounts = new Map<string, number>();
+  for (const t of candidates) {
+    const key = t.label.toLowerCase();
+    labelCounts.set(key, (labelCounts.get(key) ?? 0) + 1);
+  }
+  const shown = candidates.slice(0, 4).map((t) => {
+    const left = formatDurationWords(timers.remainingMsOf(t));
+    if (t.label === "timer") return `one with ${left} left`;
+    return (labelCounts.get(t.label.toLowerCase()) ?? 0) > 1
+      ? `${t.label} with ${left} left`
+      : t.label;
+  });
+  if (candidates.length > 4) shown.push(`${candidates.length - 4} more`);
+  return `${candidates.length} timers are running: ${joinSpoken(shown)}. Which one do you mean?`;
+}
+
+function labelWords(label: string): string[] {
+  return label
+    .toLowerCase()
+    .split(/[\s_-]+/)
+    .filter(Boolean);
+}
+
+/** True when the name's words appear together, as whole words, in the label ("pasta" in "pasta sauce", never "tea" in "steak"). */
+function labelContainsWords(label: string, name: string): boolean {
+  const haystack = labelWords(label);
+  const needle = labelWords(name);
+  if (needle.length === 0) return false;
+  for (let start = 0; start + needle.length <= haystack.length; start += 1) {
+    if (needle.every((word, k) => haystack[start + k] === word)) return true;
+  }
+  return false;
+}
+
+/**
+ * Finds the one timer a command means: the only one running, or the one it names (an exact name
+ * first, else whole words of a longer name). None, or several, change nothing.
+ */
+function resolveTimerTarget(
+  timers: FastVoiceTimerManager,
+  labelQuery: string | null,
+): { timer: ActiveVoiceTimer } | { plan: FastVoiceTimerPlan } {
+  const active = timers.listActive();
+  const wanted = labelQuery?.trim() ?? "";
+  const needle = wanted.toLowerCase();
+  let candidates = active;
+  if (needle) {
+    const exact = active.filter((t) => t.label.toLowerCase() === needle);
+    candidates =
+      exact.length > 0 ? exact : active.filter((t) => labelContainsWords(t.label, needle));
+  }
+  const [only] = candidates;
+  if (candidates.length === 1 && only) return { timer: only };
+  if (!only) {
+    const reply =
+      active.length === 0 || !needle ? NO_TIMER_RUNNING : `No ${wanted} timer is running.`;
+    return { plan: { action: "decline", reply } };
+  }
+  return {
+    plan: {
+      action: "ask",
+      reply: whichTimerQuestion(candidates, timers),
+      candidateIds: candidates.map((t) => t.id),
+    },
+  };
+}
+
+/** Resolves a timer command against the running timers, without changing anything. */
+function planTimerCommand(
+  cmd: TimerCommand,
+  timers: FastVoiceTimerManager | null,
+): FastVoiceTimerPlan {
+  if (cmd.subcommand === "clarify") {
+    return cmd.reason === "out_of_range"
+      ? { action: "decline", reply: cmd.reply }
+      : { action: "ask", reply: cmd.reply, candidateIds: [] };
+  }
+  if (!timers) {
+    // Nothing can be running, so "give it 5 more minutes" is not about a timer.
+    return cmd.subcommand === "extend" && cmd.implicit
+      ? { action: "fall_through" }
+      : { action: "unavailable" };
+  }
+  switch (cmd.subcommand) {
+    case "set":
+      return { action: "set", timers: [{ durationMs: cmd.durationMs, label: cmd.label }] };
+    case "set_many":
+      return { action: "set", timers: cmd.timers.map((spec) => ({ ...spec })) };
+    case "status":
+      return { action: "status", labelQuery: cmd.labelQuery };
+    case "cancel": {
+      if (cmd.all) {
+        const active = timers.listActive();
+        if (active.length === 0) return { action: "decline", reply: NO_TIMER_RUNNING };
+        return {
+          action: "cancel",
+          timerIds: active.map((t) => t.id),
+          labels: active.map((t) => t.label),
+          all: true,
+        };
+      }
+      const target = resolveTimerTarget(timers, cmd.labelQuery);
+      if ("plan" in target) return target.plan;
+      return {
+        action: "cancel",
+        timerIds: [target.timer.id],
+        labels: [target.timer.label],
+        all: false,
+      };
+    }
+    case "extend": {
+      if (cmd.implicit && timers.listActive().length === 0) return { action: "fall_through" };
+      const target = resolveTimerTarget(timers, cmd.labelQuery);
+      if ("plan" in target) return target.plan;
+      const remainingMs = timers.remainingMsOf(target.timer) + cmd.addMs;
+      if (remainingMs > MAX_TIMER_DURATION_MS) {
+        return {
+          action: "decline",
+          reply: `Timers can't run longer than 24 hours, so I left ${timerName(target.timer.label)} as it was.`,
+        };
+      }
+      return {
+        action: "extend",
+        timerId: target.timer.id,
+        label: target.timer.label,
+        addMs: cmd.addMs,
+        remainingMs,
+      };
+    }
+    case "replace": {
+      const target = resolveTimerTarget(timers, cmd.labelQuery);
+      if ("plan" in target) return target.plan;
+      return {
+        action: "replace",
+        timerId: target.timer.id,
+        label: target.timer.label,
+        durationMs: cmd.durationMs,
+      };
+    }
+  }
+}
+
+/** True when carrying out the plan does what was asked (a question or refusal is not success). */
+function timerPlanSucceeds(plan: FastVoiceTimerPlan): boolean {
+  return (
+    plan.action === "set" ||
+    plan.action === "extend" ||
+    plan.action === "replace" ||
+    plan.action === "cancel" ||
+    plan.action === "status"
+  );
+}
+
+/** The dry-run wording of a plan, completing "[Dry-run preview] Would ...". */
+function previewTimerPlan(plan: FastVoiceTimerPlan, timers: FastVoiceTimerManager | null): string {
+  switch (plan.action) {
+    case "set": {
+      const [only] = plan.timers;
+      if (plan.timers.length === 1 && only) {
+        const namePart = only.label === "timer" ? "" : ` for ${only.label}`;
+        return `set a timer for ${formatDurationWords(only.durationMs)}${namePart}.`;
+      }
+      return `set ${plan.timers.length} timers: ${describeTimerSpecs(plan.timers)}.`;
+    }
+    case "extend":
+      return `add ${formatDurationWords(plan.addMs)} to ${timerName(plan.label)} (${formatDurationWords(plan.remainingMs)} left).`;
+    case "replace":
+      return `change ${timerName(plan.label)} to ${formatDurationWords(plan.durationMs)}.`;
+    case "cancel": {
+      const [only] = plan.labels;
+      if (plan.all) return "cancel all active timers.";
+      return plan.labels.length === 1 && only !== undefined
+        ? `cancel ${timerName(only)}.`
+        : `cancel ${plan.labels.length} timers.`;
+    }
+    case "status":
+      return `check timer status (${timers ? timers.remainingSummary(plan.labelQuery) : "No timers are running."})`;
+    case "ask":
+      return `ask: ${plan.reply}`;
+    case "decline":
+      return `reply: ${plan.reply}`;
+    case "unavailable":
+      return `reply: ${TIMERS_UNAVAILABLE}`;
+    case "fall_through":
+      return "leave this to the conversation.";
+  }
 }
 
 // ---------- Deterministic local utterance parser ----------
@@ -926,38 +2185,14 @@ export function parseFastVoiceCommand(utterance: string): ParsedFastVoiceCommand
     return { kind: "timer", subcommand: "status", labelQuery };
   }
 
-  if (/\btimer\b/i.test(text) && !/\b(?:explain|what\s+is\s+a|how\s+does\s+a|write|code)\b/i.test(text)) {
-    const isSetIntent =
-      /^(?:please\s+)?(?:set|start|put|add|create|make|run|timer\b|\d|a\s+|an\s+|one\b|two\b|three\b|four\b|five\b|six\b|seven\b|eight\b|nine\b|ten\b|fifteen\b|twenty\b|thirty\b|forty\b|fifty\b|sixty\b|half\b)/i.test(
-        text,
-      );
-    if (isSetIntent) {
-      const parsedDur = parseDurationExpression(text);
-      if (parsedDur) {
-        let label = "timer";
-        const forAfter = /\b(?:for|called|named)\s+([a-z0-9][a-z0-9 _-]{0,40})$/i.exec(
-          parsedDur.stripped.replace(/\s+/g, " ").trim(),
-        );
-        if (forAfter?.[1]) {
-          label = forAfter[1].trim();
-        } else {
-          const beforeTimer =
-            /(?:set|start|put|add|create|make)\s+(?:a|an|the)?\s*([a-z0-9][a-z0-9 _-]{0,30})\s+timer\b/i.exec(
-              parsedDur.stripped.replace(/\s+/g, " ").trim(),
-            );
-          const candidate = beforeTimer?.[1]?.trim() ?? "";
-          if (candidate && !/^(?:a|an|the|my|new|quick|short|long)$/i.test(candidate)) {
-            label = candidate;
-          }
-        }
-        return {
-          kind: "timer",
-          subcommand: "set",
-          durationMs: parsedDur.durationMs,
-          label,
-        };
-      }
-    }
+  // Edits of a running timer ("add 5 minutes to my timer", "change my timer to 15 minutes").
+  const timerEdit = parseTimerEdit(text);
+  if (timerEdit) return timerEdit;
+
+  // New timers, with corrections, fractions and several requests in one utterance.
+  if (/\btimers?\b/i.test(text) && !TIMER_NOT_A_REQUEST_RE.test(text)) {
+    const timerSet = parseTimerSet(text);
+    if (timerSet) return timerSet;
   }
 
   // 2. Hands-Off kill-switch (unified across standalone desktop, attached daemon, and phone)
@@ -1065,7 +2300,9 @@ export function parseFastVoiceCommand(utterance: string): ParsedFastVoiceCommand
 const APP_CACHE_TTL_MS = 60_000;
 let cachedApps: { apps: DesktopApp[]; atMs: number } | null = null;
 
-async function getInstalledApps(customListApps?: () => Promise<DesktopApp[]>): Promise<DesktopApp[]> {
+async function getInstalledApps(
+  customListApps?: () => Promise<DesktopApp[]>,
+): Promise<DesktopApp[]> {
   if (customListApps) return customListApps();
   const now = Date.now();
   if (cachedApps && now - cachedApps.atMs < APP_CACHE_TTL_MS) {
@@ -1276,43 +2513,63 @@ export async function tryHandleFastVoiceCommand(
 
   // --- 1. TIMERS ---
   if (parsed.kind === "timer") {
+    // Resolved once, against the timers running now: the preview and the live path act on it alike.
+    const plan = planTimerCommand(parsed, ctx.timers ?? null);
+    if (plan.action === "fall_through") {
+      return { matched: false };
+    }
+    const clarifying = plan.action === "ask" ? { needsClarification: true } : {};
+    const candidates =
+      plan.action === "ask" && ctx.timers
+        ? {
+            activeTimers: ctx.timers.listActive().filter((t) => plan.candidateIds.includes(t.id)),
+          }
+        : {};
+
     if (dryRun) {
       const audioFrame = emitCue("status");
       const executedAtMs = clock();
-      let reply: string;
-      if (parsed.subcommand === "set") {
-        const namePart = parsed.label === "timer" ? "" : ` for ${parsed.label}`;
-        reply = `[Dry-run preview] Would set a timer for ${formatDurationWords(parsed.durationMs)}${namePart}.`;
-      } else if (parsed.subcommand === "cancel") {
-        reply = parsed.all
-          ? "[Dry-run preview] Would cancel all active timers."
-          : parsed.labelQuery
-            ? `[Dry-run preview] Would cancel the ${parsed.labelQuery} timer.`
-            : "[Dry-run preview] Would cancel the active timer.";
-      } else {
-        const summary = ctx.timers
-          ? ctx.timers.remainingSummary(parsed.labelQuery)
-          : "No timers are running.";
-        reply = `[Dry-run preview] Would check timer status (${summary})`;
-      }
+      const reply = `[Dry-run preview] Would ${previewTimerPlan(plan, ctx.timers ?? null)}`;
       dispatchShortPhrase(reply, "status");
       return {
         matched: true,
-        ok: true,
+        ok: timerPlanSucceeds(plan),
         commandKind: "timer",
         reply,
         earcon: "status",
         audioFrame,
         telemetry: buildTelemetry(executedAtMs),
         dryRun: true,
+        timerPlan: plan,
+        ...clarifying,
+        ...candidates,
+      };
+    }
+
+    // A question or a refusal: say it, change nothing (it needs no timer service).
+    if (plan.action === "ask" || plan.action === "decline") {
+      const audioFrame = emitCue("status");
+      const executedAtMs = clock();
+      dispatchShortPhrase(plan.reply, "status");
+      return {
+        matched: true,
+        ok: false,
+        commandKind: "timer",
+        reply: plan.reply,
+        earcon: "status",
+        audioFrame,
+        telemetry: buildTelemetry(executedAtMs),
+        timerPlan: plan,
+        ...clarifying,
+        ...candidates,
       };
     }
 
     const timers = ctx.timers;
-    if (!timers) {
+    if (!timers || plan.action === "unavailable") {
       const audioFrame = emitCue("stopped");
       const executedAtMs = clock();
-      const reply = "Timers are not active right now.";
+      const reply = TIMERS_UNAVAILABLE;
       dispatchShortPhrase(reply, "stopped");
       return {
         matched: true,
@@ -1322,16 +2579,20 @@ export async function tryHandleFastVoiceCommand(
         earcon: "stopped",
         audioFrame,
         telemetry: buildTelemetry(executedAtMs),
+        timerPlan: plan,
       };
     }
 
-    if (parsed.subcommand === "set") {
+    if (plan.action === "set") {
       // Schedule immediately in memory and emit instant earcon BEFORE waiting on disk fsync.
-      const timer = timers.setTimer(parsed.durationMs, parsed.label);
+      const created = plan.timers.map((spec) => timers.setTimer(spec.durationMs, spec.label));
       const audioFrame = emitCue("timer_set");
       const executedAtMs = clock();
-      const namePart = timer.label === "timer" ? "" : ` for ${timer.label}`;
-      const reply = `Timer set for ${formatDurationWords(timer.durationMs)}${namePart}.`;
+      const [timer] = created;
+      const reply =
+        created.length === 1 && timer
+          ? `Timer set for ${formatDurationWords(timer.durationMs)}${timer.label === "timer" ? "" : ` for ${timer.label}`}.`
+          : `${created.length} timers set: ${describeTimerSpecs(created)}.`;
       dispatchShortPhrase(reply, "timer_set");
       const telemetry = buildTelemetry(executedAtMs);
       // Ensure durable write completes before the caller's promise settles.
@@ -1344,22 +2605,53 @@ export async function tryHandleFastVoiceCommand(
         earcon: "timer_set",
         audioFrame,
         telemetry,
-        timer,
+        ...(timer ? { timer } : {}),
+        createdTimers: created,
+        timerPlan: plan,
       };
     }
 
-    if (parsed.subcommand === "cancel") {
-      const cancelled = timers.cancelTimer(parsed.labelQuery, parsed.all);
+    if (plan.action === "extend" || plan.action === "replace") {
+      const updated =
+        plan.action === "extend"
+          ? timers.extendTimer(plan.timerId, plan.addMs)
+          : timers.replaceTimer(plan.timerId, plan.durationMs);
+      const earconKind: EarconKind = updated ? "timer_set" : "status";
+      const audioFrame = emitCue(earconKind);
+      const executedAtMs = clock();
+      const name = timerName(plan.label);
+      const reply = !updated
+        ? `${name.charAt(0).toUpperCase()}${name.slice(1)} has already finished.`
+        : plan.action === "extend"
+          ? `Added ${formatDurationWords(plan.addMs)} to ${name}. ${formatDurationWords(timers.remainingMsOf(updated))} left.`
+          : `Changed ${name} to ${formatDurationWords(updated.durationMs)}.`;
+      dispatchShortPhrase(reply, earconKind);
+      const telemetry = buildTelemetry(executedAtMs);
+      await timers.flush();
+      return {
+        matched: true,
+        ok: updated !== null,
+        commandKind: "timer",
+        reply,
+        earcon: earconKind,
+        audioFrame,
+        telemetry,
+        ...(updated ? { timer: updated } : {}),
+        timerPlan: plan,
+      };
+    }
+
+    if (plan.action === "cancel") {
+      const cancelled = timers.cancelTimersById(plan.timerIds);
       const earconKind: EarconKind = cancelled.length > 0 ? "stopped" : "status";
       const audioFrame = emitCue(earconKind);
       const executedAtMs = clock();
+      const [only] = cancelled;
       const reply =
         cancelled.length === 0
-          ? parsed.labelQuery
-            ? `No active timer found for ${parsed.labelQuery}.`
-            : "No active timers to cancel."
-          : cancelled.length === 1
-            ? `Cancelled ${cancelled[0]?.label === "timer" ? "the timer" : `the ${cancelled[0]?.label} timer`}.`
+          ? NO_TIMER_RUNNING
+          : cancelled.length === 1 && only
+            ? `Cancelled ${timerName(only.label)}.`
             : `Cancelled ${cancelled.length} timers.`;
       dispatchShortPhrase(reply, earconKind);
       const telemetry = buildTelemetry(executedAtMs);
@@ -1373,12 +2665,13 @@ export async function tryHandleFastVoiceCommand(
         audioFrame,
         telemetry,
         cancelledTimers: cancelled,
+        timerPlan: plan,
       };
     }
 
     // status
     const activeTimers = timers.listActive();
-    const reply = timers.remainingSummary(parsed.labelQuery);
+    const reply = timers.remainingSummary(plan.labelQuery);
     const audioFrame = emitCue("status");
     const executedAtMs = clock();
     dispatchShortPhrase(reply, "status");
@@ -1391,17 +2684,14 @@ export async function tryHandleFastVoiceCommand(
       audioFrame,
       telemetry: buildTelemetry(executedAtMs),
       activeTimers,
+      timerPlan: plan,
     };
   }
 
   // --- 2. MUTE / UNMUTE ---
   if (parsed.kind === "mute") {
     const label =
-      parsed.target === "mic"
-        ? "Microphone"
-        : parsed.target === "voice"
-          ? "Astra voice"
-          : "Audio";
+      parsed.target === "mic" ? "Microphone" : parsed.target === "voice" ? "Astra voice" : "Audio";
     if (dryRun) {
       const audioFrame = emitCue("status");
       const executedAtMs = clock();
@@ -1594,7 +2884,7 @@ export async function tryHandleFastVoiceCommand(
   const policy =
     typeof ctx.policyContext === "function"
       ? ctx.policyContext()
-      : ctx.policyContext ?? { workspace: process.cwd() };
+      : (ctx.policyContext ?? { workspace: process.cwd() });
   const verdict = ctx.checkAppPermission
     ? await ctx.checkAppPermission(app)
     : await toolVerdict(TOOLS.openApp, { id: app.id }, policy);
