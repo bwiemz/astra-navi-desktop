@@ -3162,7 +3162,7 @@ export class AstraDaemon {
           ctx.source === "phone"
             ? { from: "device", name: ctx.deviceName ?? "Phone" }
             : { from: "pc" },
-        )) ?? false,
+        )) === "cancelled",
       rollbackMission: async (missionId) => (await this.board?.rollback(missionId)) ?? false,
       answerApproval: (approvalId, allowed, ctx) =>
         (ctx.source === "phone"

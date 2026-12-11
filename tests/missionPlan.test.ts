@@ -29,12 +29,17 @@ import {
 const held = vi.hoisted(() => ({
   gate: null as Promise<void> | null,
   holding: '"state": "running"',
+  /** While set, writing down a mission whose text holds this fails, as a full disk would. */
+  failing: null as string | null,
 }));
 vi.mock("../src/core/durableFile.ts", async (original) => {
   const real = await original<typeof DurableFile>();
   const writeFileDurably: typeof real.writeFileDurably = async (file, contents, mode) => {
     if (held.gate && typeof contents === "string" && contents.includes(held.holding)) {
       await held.gate;
+    }
+    if (held.failing && typeof contents === "string" && contents.includes(held.failing)) {
+      throw new Error("ENOSPC: no space left on device");
     }
     return real.writeFileDurably(file, contents, mode);
   };
@@ -173,6 +178,7 @@ describe("carrying a mission out", () => {
   afterEach(async () => {
     held.gate = null;
     held.holding = '"state": "running"';
+    held.failing = null;
     for (const made of boards) await made.dispose();
     await rm(dir, { recursive: true, force: true });
   });
@@ -304,7 +310,7 @@ describe("carrying a mission out", () => {
       await until(() => missions.get(id)?.steps[0]?.state === "running", "the step marked running");
       const cancelled = missions.cancel(id);
       release();
-      expect(await cancelled).toBe(true);
+      expect(await cancelled).toBe("cancelled");
     } finally {
       held.gate = null;
       release();
@@ -418,13 +424,66 @@ describe("carrying a mission out", () => {
     const missions = board();
     const { id } = await missions.add(plan([{ command: "ask me" }, { command: "never" }]));
     await until(() => questions.length === 1);
-    expect(await missions.cancel(id)).toBe(true);
+    expect(await missions.cancel(id)).toBe("cancelled");
     questions[0]?.answer(true);
     await new Promise((resolve) => setTimeout(resolve, 40));
     expect(ran).toEqual([]);
     expect(missions.get(id)?.state).toBe("cancelled");
-    expect(await missions.cancel(id)).toBe(false);
+    expect(await missions.cancel(id)).toBe("already_cancelled");
     expect(await missions.resume(id)).toBe(false);
+  });
+
+  it("says which of its outcomes a cancel had, so a caller never takes 'not now' for 'done'", async () => {
+    expect(await board().cancel("m-ffffff")).toBe("missing");
+
+    const missions = board();
+    const finished = await missions.add(plan([{ command: "ls" }]));
+    await until(() => missions.get(finished.id)?.state === "completed", "the mission finishing");
+    expect(await missions.cancel(finished.id)).toBe("already_finished");
+    expect(missions.get(finished.id)?.state).toBe("completed");
+
+    verdicts["ask me"] = { decision: "ask", sensitive: false, reason: "It changes things." };
+    const asked = await missions.add(plan([{ command: "ask me" }]));
+    await until(() => questions.length === 1);
+    expect(await missions.cancel(asked.id, { from: "device", name: "Pixel" })).toBe("cancelled");
+    // Asking again changes nothing: one cancel in the thread, not two.
+    expect(await missions.cancel(asked.id)).toBe("already_cancelled");
+    const cancels = (missions.get(asked.id)?.thread ?? []).filter((entry) =>
+      entry.text.startsWith("Mission cancelled"),
+    );
+    expect(cancels.map((entry) => entry.text)).toEqual([
+      'Mission cancelled (on the device "Pixel").',
+    ]);
+  });
+
+  it("halts a mission whose cancel could not be written down, says it failed, and writes it down when asked again", async () => {
+    verdicts["ask me"] = { decision: "ask", sensitive: false, reason: "It changes things." };
+    const announced: (string | undefined)[] = [];
+    const missions = board({ onChanged: (pinned) => announced.push(pinned?.state) });
+    const { id } = await missions.add(plan([{ command: "ask me" }, { command: "never" }]));
+    await until(() => questions.length === 1);
+    expect(await missions.pinToDevices(id)).not.toBeNull();
+    announced.length = 0;
+
+    held.failing = '"state": "cancelled"';
+    expect(await missions.cancel(id)).toBe("failed");
+    // Not written down, so not announced: devices are not told it was cancelled.
+    expect(announced).toEqual([]);
+    // A stop that could not be saved still stops what is running now.
+    questions[0]?.answer(true);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(ran).toEqual([]);
+    expect(await readFile(file, "utf8")).not.toContain('"state": "cancelled"');
+
+    // Still failing: still not confirmed, and not passed off as "already cancelled".
+    expect(await missions.cancel(id)).toBe("failed");
+
+    held.failing = null;
+    expect(await missions.cancel(id)).toBe("cancelled");
+    expect(await readFile(file, "utf8")).toContain('"state": "cancelled"');
+    expect(announced).toEqual(["cancelled"]);
+    expect(await missions.cancel(id)).toBe("already_cancelled");
+    expect(announced).toEqual(["cancelled"]);
   });
 
   it("does not take the same plan on twice while the first is still open", async () => {
