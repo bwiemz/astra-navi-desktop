@@ -527,6 +527,11 @@ export class SharedAttention {
   private readonly discoveryOnlyIds = new Set<string>();
   /** Folders the connected IDE reported open at the last `syncFromIdeBridge`. */
   private ideWorkspaces: string[] = [];
+  /**
+   * The project enclosing the IDE's live cursor, set only from a real cursor (never from
+   * Astra's own build context) and cleared when the bridge reports no cursor.
+   */
+  private ideCursorProject: string | null = null;
   /** The pending "which one?" question, if a name fitted several projects. */
   private ambiguity: ProjectAmbiguity | null = null;
 
@@ -772,7 +777,7 @@ export class SharedAttention {
       paths.filter((p) => insideAnyRoot(p, hints.withinRoots)),
       {
         pinnedProjectPath: this.pinnedTarget?.projectPath ?? null,
-        ideProjectPath: this.latestIdeTarget?.projectPath ?? null,
+        ideProjectPath: this.ideCursorProject,
         ideWorkspaces: [...this.ideWorkspaces, ...(hints.ideWorkspaces ?? [])],
         workspaces: hints.workspaces ?? [],
       },
@@ -1111,6 +1116,7 @@ export class SharedAttention {
     };
 
     this.latestIdeTarget = cloneTarget(target);
+    this.ideCursorProject = projectPath ?? null;
     return this.applyLiveObservation(target);
   }
 
@@ -1139,17 +1145,26 @@ export class SharedAttention {
         includeDefinitions: false,
       })
       .catch(() => null);
-    if (!res?.ok || !res.cursor) return this.getState().current;
+    if (!res?.ok || !res.cursor) {
+      // No live cursor: an earlier cursor no longer verifies which project is open.
+      if (this.ideCursorProject) {
+        this.ideCursorProject = null;
+        this.emitChange();
+      }
+      return this.getState().current;
+    }
     return this.observeIdeCursor(res.cursor, { ...(workspace ? { workspace } : {}) });
   }
 
   /**
    * Updates the Unreal project + failing source file:line context (for example when diagnosing
    * a red Unreal build). Honors any unrelated pinned target unless `forceUpdatePin` is true.
+   * A `background` update (the build watcher) never answers a pending "which one?" question:
+   * while one is pending it refreshes the candidates but leaves the question and focus alone.
    */
   setUnrealBuildContext(
     input: UnrealBuildFocusInput,
-    options?: { forceUpdatePin?: boolean },
+    options?: { forceUpdatePin?: boolean; background?: boolean },
   ): AttentionTarget | null {
     const canonProj = resolveCanonicalPathSync(resolve(input.projectPath));
     if (canonProj.loop) return null;
@@ -1158,8 +1173,9 @@ export class SharedAttention {
     const fileName = basename(canonProj.path);
     const projectName = fileName.replace(/\.uproject$/i, "");
     this.rememberProject(canonProj.path);
-    // A build bound to one of the pending choices answers the question.
-    if (this.ambiguity?.choices.some((c) => c.projectPath === canonProj.path)) {
+    const holdFocus = options?.background === true && this.ambiguity !== null;
+    // A diagnosis bound to one of the pending choices (it was resolved first) answers the question.
+    if (!holdFocus && this.ambiguity?.choices.some((c) => c.projectPath === canonProj.path)) {
       this.ambiguity = null;
     }
 
@@ -1220,7 +1236,7 @@ export class SharedAttention {
         pinned: false,
       };
       this.upsertCandidate(ideCandidate);
-      this.latestIdeTarget = cloneTarget(ideCandidate);
+      if (!holdFocus) this.latestIdeTarget = cloneTarget(ideCandidate);
     }
 
     if (
@@ -1230,7 +1246,7 @@ export class SharedAttention {
       this.pinnedTarget = cloneTarget({ ...projectTarget, pinned: true });
       void this.save();
     }
-    this.liveTarget = cloneTarget(projectTarget);
+    if (!holdFocus) this.liveTarget = cloneTarget(projectTarget);
     this.emitChange();
     return this.getState().current;
   }
@@ -1240,25 +1256,35 @@ export class SharedAttention {
    * Once pinned, `"this"` stays locked even across alt-tabs until `unpinTarget()` is called.
    */
   pinTarget(idOrTarget?: string | AttentionTarget): AttentionTarget | null {
-    let target: AttentionTarget | null;
+    let matched: CandidateMatch;
     if (typeof idOrTarget === "string") {
       const byId = this.candidates.find((c) => c.id === idOrTarget);
-      const matched: CandidateMatch = byId
-        ? { target: byId }
-        : this.matchCandidateByQuery(idOrTarget);
-      if (matched && "ambiguity" in matched) {
-        // Several projects fit the query: pin nothing and leave the question pending.
-        this.ambiguity = cloneAmbiguity(matched.ambiguity);
-        this.emitChange();
-        return null;
-      }
-      target = matched?.target ?? null;
+      matched = byId ? { target: byId } : this.matchCandidateByQuery(idOrTarget);
     } else if (idOrTarget && typeof idOrTarget === "object") {
-      target = cloneTarget(idOrTarget);
+      matched = { target: cloneTarget(idOrTarget) };
     } else {
-      target = this.pinnedTarget ?? this.liveTarget ?? this.candidates[0] ?? null;
+      const focused =
+        this.pinnedTarget ??
+        this.liveTarget ??
+        this.candidates.find((c) => !this.discoveryOnlyIds.has(c.id));
+      // Nothing focused: a project merely found on disk is pinned only if nothing else fits.
+      matched = focused
+        ? { target: focused }
+        : this.projectMatch(
+            this.resolveProjectAmong(
+              this.candidates.flatMap((c) =>
+                this.discoveryOnlyIds.has(c.id) && c.projectPath ? [c.projectPath] : [],
+              ),
+            ),
+          );
     }
-
+    if (matched && "ambiguity" in matched) {
+      // Several projects fit: pin nothing and leave the question pending.
+      this.ambiguity = cloneAmbiguity(matched.ambiguity);
+      this.emitChange();
+      return null;
+    }
+    const target = matched?.target ?? null;
     if (!target) return null;
     // A window title's name-only target that several projects share cannot be pinned as is.
     const bound = this.bindNameOnlyTarget(target);

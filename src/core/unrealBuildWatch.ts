@@ -806,12 +806,15 @@ export class UnrealBuildWatcher {
           this.baselines.set(file, nextBaseline);
 
           if (parsed.status === "red" && parsed.firstError?.file && this.options.sharedAttention) {
-            this.options.sharedAttention.setUnrealBuildContext({
-              projectPath: this.project.projectPath,
-              file: parsed.firstError.file,
-              line: parsed.firstError.line,
-              column: parsed.firstError.column,
-            });
+            this.options.sharedAttention.setUnrealBuildContext(
+              {
+                projectPath: this.project.projectPath,
+                file: parsed.firstError.file,
+                line: parsed.firstError.line,
+                column: parsed.firstError.column,
+              },
+              { background: true },
+            );
           }
 
           let evaluation: ProactiveEvaluationResult | undefined;

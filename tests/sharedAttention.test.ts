@@ -518,6 +518,76 @@ describe("SharedAttention with two projects of the same name", () => {
     expect(many.question).toBe("Which orbit? I found 4; the list is on screen.");
   });
 
+  it("her own earlier diagnosis is not an IDE association: after unpin the title asks again", async () => {
+    const { ws, mainProj } = await makeSameNameProjects("astra-same-name-own-context-");
+    const attn = new SharedAttention({ allowedWorkspaces: [ws] });
+    attn.observeActiveWindow(ORBIT_TITLE);
+    attn.resolveDeicticThis("main");
+    // What a diagnosis of the chosen project records (project + failing file).
+    attn.setUnrealBuildContext({
+      projectPath: mainProj,
+      file: "Source/Orbit/Thruster.cpp",
+      line: 3,
+    });
+    attn.resolveDeicticThis("unpin");
+    expect(attn.observeActiveWindow(ORBIT_TITLE)?.projectPath).toBeUndefined();
+    expect(attn.getState().ambiguity?.choices).toHaveLength(2);
+  });
+
+  it("an IDE cursor stops deciding once the IDE bridge reports no cursor", async () => {
+    const { ws, expDir, expProj } = await makeSameNameProjects("astra-same-name-ide-gone-");
+    const cppFile = join(expDir, "Source", "Orbit", "Thruster.cpp");
+    await writeFile(cppFile, "int Thrust = 1;\n", "utf8");
+    const attn = new SharedAttention({ allowedWorkspaces: [ws] });
+    attn.observeIdeCursor({
+      file: cppFile,
+      languageId: "cpp",
+      line: 1,
+      column: 5,
+      lineText: "int Thrust = 1;",
+      selection: "",
+      symbol: null,
+    });
+    expect(attn.observeActiveWindow(ORBIT_TITLE)?.projectPath).toBe(expProj);
+
+    await attn.syncFromIdeBridge({
+      listWorkspaces: () => [],
+      getCursorContext: async () => ({ ok: false, cursor: null, source: "none" }),
+    });
+    expect(attn.observeActiveWindow(ORBIT_TITLE)?.projectPath).toBeUndefined();
+    expect(attn.getState().ambiguity?.choices).toHaveLength(2);
+  });
+
+  it("a background build update leaves a pending question and the focus alone", async () => {
+    const { ws, mainProj } = await makeSameNameProjects("astra-same-name-background-");
+    const attn = new SharedAttention({ allowedWorkspaces: [ws] });
+    attn.observeActiveWindow(ORBIT_TITLE);
+    attn.setUnrealBuildContext(
+      { projectPath: mainProj, file: "Source/Orbit/Thruster.cpp", line: 3 },
+      { background: true },
+    );
+    expect(attn.getState().ambiguity?.choices).toHaveLength(2);
+    expect(attn.getState().current?.projectPath).toBeUndefined();
+    expect(attn.resolveDeicticThis("what failed?").resolved).toBe(false);
+  });
+
+  it("'pin this' with nothing focused does not pin the first discovered project", async () => {
+    const { ws } = await makeSameNameProjects("astra-same-name-pin-nothing-");
+    const attn = new SharedAttention({ allowedWorkspaces: [ws] });
+    const res = attn.resolveDeicticThis("pin this");
+    expect(res.pinned).toBe(false);
+    expect(res.ambiguity?.choices).toHaveLength(2);
+    expect(attn.getState().pinnedTarget).toBeNull();
+
+    // With a single project, the same command pins it as before.
+    const single = await makeTempDir("astra-single-project-pin-");
+    await writeFile(join(single, "Comet.uproject"), "{}", "utf8");
+    const one = new SharedAttention({ allowedWorkspaces: [single] });
+    expect(one.resolveDeicticThis("pin this").target?.projectPath).toBe(
+      canon(join(single, "Comet.uproject")),
+    );
+  });
+
   it("leaves a single-project setup exactly as before: no question, bound by title", async () => {
     const ws = await makeTempDir("astra-single-project-");
     const proj = join(ws, "main", "Orbit.uproject");

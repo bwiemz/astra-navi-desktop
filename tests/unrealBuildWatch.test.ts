@@ -469,6 +469,39 @@ describe("Unreal project detection with two projects of the same name", () => {
     expect(sharedAttention.getState().ambiguity).toBeNull();
   });
 
+  it("a build finishing on one of them does not answer a pending question", async () => {
+    const { ws, mainProj, mainDir } = await makeTwoOrbits("astra-ue-two-orbits-watch-");
+    const sharedAttention = new SharedAttention({ allowedWorkspaces: [ws] });
+    const events: UnrealWatchedBuildEvent[] = [];
+    const watcher = await watchNextBuild({
+      projectPath: mainProj,
+      sharedAttention,
+      pollIntervalMs: 60_000,
+      onBuildDetected: (ev) => events.push(ev),
+    });
+    cleanups.push(async () => watcher.stop());
+
+    sharedAttention.observeActiveWindow({ app: "UnrealEditor", title: "Orbit - Unreal Editor" });
+    expect(sharedAttention.getState().ambiguity?.choices).toHaveLength(2);
+
+    await appendFile(
+      join(mainDir, "Saved", "Logs", "Orbit.log"),
+      [
+        "Building OrbitEditor...",
+        `${mainDir}/Source/Orbit/Thruster.cpp:9:1: error: expected ';'`,
+        "Result: Failed (OtherCompilationError)",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    await watcher.checkNow();
+    await vi.waitFor(() => expect(events).toHaveLength(1), { timeout: 2_000 });
+    expect(events[0]?.parseResult.status).toBe("red");
+    expect(sharedAttention.getState().ambiguity?.choices).toHaveLength(2);
+    expect(sharedAttention.getState().current?.projectPath).toBeUndefined();
+    expect(detectActiveUnrealProject({ sharedAttention, allowedWorkspaces: [ws] })).toBeNull();
+  });
+
   it("differently named projects with no focus signal are not chosen by scan order either", async () => {
     const ws = await makeTempDir("astra-ue-two-names-");
     for (const name of ["Alpha", "Beta"]) {
