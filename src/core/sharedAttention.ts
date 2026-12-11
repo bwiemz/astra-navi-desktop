@@ -205,7 +205,10 @@ export function parseUnrealEditorWindowTitle(app: string, title: string): string
     }
   }
   if (isUnrealApp && cleanTitle) {
-    const firstSeg = cleanTitle.split(/\s+[-—]\s+/)[0]?.replace(/\.uproject$/i, "").trim();
+    const firstSeg = cleanTitle
+      .split(/\s+[-—]\s+/)[0]
+      ?.replace(/\.uproject$/i, "")
+      .trim();
     if (firstSeg && !/^unreal/i.test(firstSeg)) {
       return cleanText(firstSeg, 120);
     }
@@ -283,17 +286,12 @@ export function findEnclosingUnrealProject(
   if (canonFile.loop) return null;
   let dir = dirname(canonFile.path);
   for (let step = 0; step < 8; step += 1) {
-    if (
-      allowedRoots.length > 0 &&
-      !allowedRoots.some((root) => isPathInsideWorkspace(dir, root))
-    ) {
+    if (allowedRoots.length > 0 && !allowedRoots.some((root) => isPathInsideWorkspace(dir, root))) {
       break;
     }
     try {
       const entries = readdirSync(dir, { withFileTypes: true });
-      const uproj = entries.find(
-        (e) => e.isFile() && e.name.toLowerCase().endsWith(".uproject"),
-      );
+      const uproj = entries.find((e) => e.isFile() && e.name.toLowerCase().endsWith(".uproject"));
       if (uproj) {
         const full = join(dir, uproj.name);
         const canonProj = resolveCanonicalPathSync(full);
@@ -355,14 +353,21 @@ export class SharedAttention {
     return this.ownApps.some((own) => lower === own || lower.endsWith(`.${own}`));
   }
 
-  private isExcluded(input: { app?: string; title?: string; url?: string; path?: string }): boolean {
+  private isExcluded(input: {
+    app?: string;
+    title?: string;
+    url?: string;
+    path?: string;
+  }): boolean {
     const skip = this.options.skipApps?.() ?? [];
     const policy = this.options.exclusionPolicy?.() ?? null;
     if (policy?.isExcluded(input) === true) return true;
     if (input.app && isPrivateAppName(input.app)) return true;
     if (
       input.app &&
-      skip.some((s) => s.trim().length > 0 && input.app?.toLowerCase().includes(s.trim().toLowerCase()))
+      skip.some(
+        (s) => s.trim().length > 0 && input.app?.toLowerCase().includes(s.trim().toLowerCase()),
+      )
     ) {
       return true;
     }
@@ -503,7 +508,10 @@ export class SharedAttention {
 
   /** Resolves a discovered `.uproject` path by project name (case-insensitive). */
   findProjectByName(projectName: string): string | null {
-    const key = projectName.replace(/\.uproject$/i, "").trim().toLowerCase();
+    const key = projectName
+      .replace(/\.uproject$/i, "")
+      .trim()
+      .toLowerCase();
     if (!key) return null;
     const direct = this.discoveredProjects.get(key);
     if (direct && existsSync(direct)) return direct;
@@ -805,7 +813,9 @@ export class SharedAttention {
         projectName,
         file: fileCanon,
         ...(relFile ? { relativeFile: relFile } : {}),
-        ...(typeof input.line === "number" && input.line > 0 ? { line: Math.round(input.line) } : {}),
+        ...(typeof input.line === "number" && input.line > 0
+          ? { line: Math.round(input.line) }
+          : {}),
         ...(typeof input.column === "number" && input.column > 0
           ? { column: Math.round(input.column) }
           : {}),
@@ -861,9 +871,7 @@ export class SharedAttention {
     if (!this.pinnedTarget) return this.getState();
     const prevId = this.pinnedTarget.id;
     this.pinnedTarget = null;
-    this.candidates = this.candidates.map((c) =>
-      c.id === prevId ? { ...c, pinned: false } : c,
-    );
+    this.candidates = this.candidates.map((c) => (c.id === prevId ? { ...c, pinned: false } : c));
     if (this.liveTarget && this.liveTarget.id === prevId) {
       this.liveTarget = { ...this.liveTarget, pinned: false };
     }
@@ -924,7 +932,10 @@ export class SharedAttention {
 
       // Boost if user explicitly asked for `.uproject` or `.cpp`/`.h`/`.ts`
       if (lower.endsWith(".uproject") && c.kind === "unreal_project") score += 4;
-      if (/\.(?:cpp|cc|cxx|h|hpp|ts|tsx|js|mjs|py|rs|cs)$/i.test(lower) && (c.kind === "ide_file" || c.kind === "ide_selection")) {
+      if (
+        /\.(?:cpp|cc|cxx|h|hpp|ts|tsx|js|mjs|py|rs|cs)$/i.test(lower) &&
+        (c.kind === "ide_file" || c.kind === "ide_selection")
+      ) {
         score += 4;
       }
 
@@ -1069,8 +1080,7 @@ export class SharedAttention {
 
     // If pinned, always honor the user's pinned target!
     if (state.pinnedTarget) {
-      const paired =
-        state.pinnedTarget.kind === "unreal_project" ? this.latestIdeTarget : null;
+      const paired = state.pinnedTarget.kind === "unreal_project" ? this.latestIdeTarget : null;
       return {
         resolved: true,
         deictic: isDeictic,
@@ -1116,7 +1126,8 @@ export class SharedAttention {
         summary: formatAttentionSummary(null),
         pinned: false,
         candidates: state.candidates,
-        reason: "No active window, IDE cursor, browser tab, or Unreal project is currently tracked.",
+        reason:
+          "No active window, IDE cursor, browser tab, or Unreal project is currently tracked.",
       };
     }
 
@@ -1156,7 +1167,14 @@ export class SharedAttention {
       }
       if (parsed.data.pinnedTarget) {
         const p = parsed.data.pinnedTarget;
-        if (!this.isExcluded({ app: p.app, title: p.label, url: p.url, path: p.file ?? p.projectPath })) {
+        if (
+          !this.isExcluded({
+            app: p.app,
+            title: p.label,
+            url: p.url,
+            path: p.file ?? p.projectPath,
+          })
+        ) {
           const restored: AttentionTarget = { ...p, pinned: true };
           this.pinnedTarget = restored;
           this.upsertCandidate(restored);

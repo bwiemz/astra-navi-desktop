@@ -8,10 +8,7 @@ import {
   type IdeBridgeServer,
   type IdeOpenLocationResponse,
 } from "./ideBridge.ts";
-import type {
-  ProactiveEvaluationResult,
-  ProactiveTuningEngine,
-} from "./proactiveTuning.ts";
+import type { ProactiveEvaluationResult, ProactiveTuningEngine } from "./proactiveTuning.ts";
 import { withoutSecrets } from "./secrets.ts";
 import {
   discoverUnrealProjectsInRoots,
@@ -35,7 +32,10 @@ export const MAX_UNREAL_LOG_TAIL_BYTES = 2 * 1024 * 1024;
  * Reads at most the trailing `maxBytes` (default 2 MiB) of a UE5 build log so multi-hundred-MB
  * `Saved/Logs/*.log` files never spike memory. When seeking mid-file, skips any partial first line.
  */
-async function readLogTail(filePath: string, maxBytes = MAX_UNREAL_LOG_TAIL_BYTES): Promise<string> {
+async function readLogTail(
+  filePath: string,
+  maxBytes = MAX_UNREAL_LOG_TAIL_BYTES,
+): Promise<string> {
   const fh = await open(filePath, "r");
   try {
     const info = await fh.stat();
@@ -188,8 +188,7 @@ const MSVC_ERROR_RE =
   /^(.+?\.(?:cpp|cc|cxx|c|h|hpp|inl|ixx|cs))\((\d+)(?:,(\d+))?\)\s*:\s*(?:fatal\s+)?error(?:\s+([A-Z]+\d+))?\s*:\s*(.+)$/i;
 
 // UHT: `Source/MyGame/PlayerHealth.h(18): Error: Unrecognized type ...` or `Error: path.h(18) : ...`
-const UHT_PREFIX_ERROR_RE =
-  /^Error:\s+(.+?\.(?:h|hpp|inl))\((\d+)(?:,(\d+))?\)\s*:\s*(.+)$/i;
+const UHT_PREFIX_ERROR_RE = /^Error:\s+(.+?\.(?:h|hpp|inl))\((\d+)(?:,(\d+))?\)\s*:\s*(.+)$/i;
 
 // Clang / GCC: `/abs/or/rel/PlayerHealth.cpp:14:9: error: use of undeclared identifier 'MaxShield'`
 const CLANG_ERROR_RE =
@@ -321,7 +320,10 @@ export function parseUnrealBuildLog(
     }
 
     if (SUMMARY_NOISE_RE.test(trimmed)) {
-      if (!summaryLine || /Failed\s+to\s+produce\s+item|BUILD\s+FAILED|Result:\s*Failed/i.test(trimmed)) {
+      if (
+        !summaryLine ||
+        /Failed\s+to\s+produce\s+item|BUILD\s+FAILED|Result:\s*Failed/i.test(trimmed)
+      ) {
         summaryLine = withoutSecrets(trimmed).slice(0, 300);
       }
       if (RED_STATUS_RE.test(trimmed)) sawRedStatus = true;
@@ -498,7 +500,9 @@ function makeProjectInfo(
 export function detectActiveUnrealProject(
   ctx: DetectUnrealProjectContext,
 ): UnrealProjectInfo | null {
-  const allowed = (ctx.allowedWorkspaces ?? []).map((w) => resolveCanonicalPathSync(resolve(w)).path);
+  const allowed = (ctx.allowedWorkspaces ?? []).map(
+    (w) => resolveCanonicalPathSync(resolve(w)).path,
+  );
   const isAllowed = (p: string): boolean =>
     allowed.length === 0 || allowed.some((root) => isPathInsideWorkspace(p, root));
 
@@ -771,7 +775,8 @@ export class UnrealBuildWatcher {
           const sameSegment =
             prev !== undefined &&
             prev.buildSegmentHash === parsed.buildSegmentHash &&
-            (prev.segmentStartLine === parsed.segmentStartLine || st.size > MAX_UNREAL_LOG_TAIL_BYTES);
+            (prev.segmentStartLine === parsed.segmentStartLine ||
+              st.size > MAX_UNREAL_LOG_TAIL_BYTES);
           if (sameSegment) {
             this.baselines.set(file, nextBaseline);
             continue;
@@ -926,7 +931,8 @@ export async function diagnoseRedBuild(
       project: null,
       firstError: null,
       attentionSummary: deictic?.summary ?? "No Unreal project focused.",
-      summary: "Could not identify an active Unreal `.uproject` in Shared Attention or open workspaces.",
+      summary:
+        "Could not identify an active Unreal `.uproject` in Shared Attention or open workspaces.",
       reason: "no_unreal_project",
     };
   }
@@ -1167,8 +1173,7 @@ const MAVEN_GOAL_RE = /^\[INFO\]\s+---\s+([^\s]+)\s+/;
 // Kotlin / Gradle errors:
 // `e: file:///proj/App.kt:42:12 Unresolved reference: foo`
 // `e: /proj/App.kt: (42, 12): Unresolved reference: foo`
-const KOTLIN_FILE_URI_ERROR_RE =
-  /^e:\s*file:\/\/((?:\/?[A-Za-z]:)?[^:]+):(\d+):(\d+)\s+(.+)$/;
+const KOTLIN_FILE_URI_ERROR_RE = /^e:\s*file:\/\/((?:\/?[A-Za-z]:)?[^:]+):(\d+):(\d+)\s+(.+)$/;
 const KOTLIN_PATH_ERROR_RE =
   /^e:\s*(.+?\.(?:kt|kts|java)):(?:\s*\((\d+),\s*(\d+)\)|(\d+):(\d+))[:\s]+(.+)$/;
 
@@ -1368,9 +1373,7 @@ export class AsyncLongBuildTracker {
   private readonly maxTrackedBuilds: number;
   private readonly maxDiagnosticsPerBuild: number;
   private readonly nowFn: () => number;
-  private readonly onCompanionProgress:
-    | ((snapshot: LongBuildCompanionUpdate) => void)
-    | undefined;
+  private readonly onCompanionProgress: ((snapshot: LongBuildCompanionUpdate) => void) | undefined;
   private readonly ideBridge: Pick<IdeBridgeServer, "openLocation"> | undefined;
   private readonly autoJumpOnRedBuild: boolean;
   private readonly builds = new Map<string, InternalTrackedBuild>();
@@ -1378,7 +1381,10 @@ export class AsyncLongBuildTracker {
   constructor(options: AsyncLongBuildTrackerOptions = {}) {
     this.maxTrackedBuilds = Math.max(
       1,
-      Math.min(MAX_TRACKED_LONG_BUILDS, Math.trunc(options.maxTrackedBuilds ?? MAX_TRACKED_LONG_BUILDS)),
+      Math.min(
+        MAX_TRACKED_LONG_BUILDS,
+        Math.trunc(options.maxTrackedBuilds ?? MAX_TRACKED_LONG_BUILDS),
+      ),
     );
     this.maxDiagnosticsPerBuild = Math.max(
       1,
@@ -1438,7 +1444,7 @@ export class AsyncLongBuildTracker {
     const label = LONG_BUILD_TOOL_LABELS[b.tool];
     const errLoc = b.firstError?.file
       ? `${basename(b.firstError.file)}:${b.firstError.line}`
-      : b.firstError?.code ?? "";
+      : (b.firstError?.code ?? "");
     const errCountWord = b.errorCount === 1 ? "1 error" : `${b.errorCount} errors`;
     const durationStr = formatDurationShort(snap.elapsedMs);
 
@@ -1559,8 +1565,7 @@ export class AsyncLongBuildTracker {
   }
 
   startBuild(input: StartLongBuildInput): LongBuildSnapshot {
-    const buildId =
-      input.buildId?.trim() || `build-${randomUUID().slice(0, 12)}`;
+    const buildId = input.buildId?.trim() || `build-${randomUUID().slice(0, 12)}`;
     if (!this.builds.has(buildId)) {
       this.evictIfNeeded();
     }
@@ -1651,10 +1656,7 @@ export class AsyncLongBuildTracker {
           const done = Number.parseInt(ctestProg[1], 10);
           const total = Number.parseInt(ctestProg[2], 10);
           if (total > 0) {
-            b.progressPct = Math.max(
-              b.progressPct,
-              Math.min(99, Math.round((done / total) * 100)),
-            );
+            b.progressPct = Math.max(b.progressPct, Math.min(99, Math.round((done / total) * 100)));
             b.currentStep = scrubBounded(ctestProg[3] ?? "", MAX_LONG_BUILD_STEP_CHARS);
             changed = true;
           }

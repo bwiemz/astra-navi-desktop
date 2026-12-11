@@ -36,7 +36,9 @@ describe("SharedAttention (no-broad-screen-capture structured focus + pin/correc
     await writeFile(cppFile, "void UPlayerHealth::TakeDamage() {}\n", "utf8");
 
     expect(parseUnrealEditorWindowTitle("UnrealEditor", "MyGame - Unreal Editor")).toBe("MyGame");
-    expect(parseUnrealEditorWindowTitle("UnrealEditor", "Map01 - MyGame (64-bit/SM6) - Unreal Editor")).toBe("MyGame");
+    expect(
+      parseUnrealEditorWindowTitle("UnrealEditor", "Map01 - MyGame (64-bit/SM6) - Unreal Editor"),
+    ).toBe("MyGame");
     expect(parseUnrealEditorWindowTitle("UnrealEditor", "Unreal Editor - MyGame")).toBe("MyGame");
     expect(discoverUnrealProjectsInRoots([ws])).toEqual([uproject]);
 

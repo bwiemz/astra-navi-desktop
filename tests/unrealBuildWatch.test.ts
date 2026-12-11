@@ -277,9 +277,9 @@ describe("Unreal Build Log Parser & Red-Build Diagnosis", () => {
   });
 
   it("watchNextBuild rejects nonexistent .uproject paths", async () => {
-    await expect(
-      watchNextBuild({ projectPath: "/nonexistent/Fake.uproject" }),
-    ).rejects.toThrow(/Unreal project not found/i);
+    await expect(watchNextBuild({ projectPath: "/nonexistent/Fake.uproject" })).rejects.toThrow(
+      /Unreal project not found/i,
+    );
   });
 
   it("tail-caps Saved/Logs/*.log reads (> 2 MiB) and still diagnoses the latest trailing build error", async () => {

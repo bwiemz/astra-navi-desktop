@@ -7,18 +7,10 @@
  */
 
 export type AttentionTargetKind =
-  | "unreal_project"
-  | "ide_selection"
-  | "ide_file"
-  | "browser_tab"
-  | "window";
+  "unreal_project" | "ide_selection" | "ide_file" | "browser_tab" | "window";
 
 export type AttentionSource =
-  | "active_window"
-  | "ide_bridge"
-  | "browser_bridge"
-  | "unreal_discovery"
-  | "user_correction";
+  "active_window" | "ide_bridge" | "browser_bridge" | "unreal_discovery" | "user_correction";
 
 export interface AttentionTarget {
   id: string;
@@ -86,7 +78,9 @@ function basenameLoose(filePath: string): string {
   return idx >= 0 ? norm.slice(idx + 1) : norm;
 }
 
-function formatFileRef(target: Pick<AttentionTarget, "file" | "relativeFile" | "line" | "column">): string {
+function formatFileRef(
+  target: Pick<AttentionTarget, "file" | "relativeFile" | "line" | "column">,
+): string {
   const display = target.relativeFile || (target.file ? basenameLoose(target.file) : "");
   if (!display) return "";
   if (typeof target.line === "number" && target.line > 0) {
@@ -118,11 +112,11 @@ export function formatAttentionSummary(
         : target.label;
     const fileRef =
       formatFileRef(target) ||
-      (pairedCodeTarget && pairedCodeTarget.id !== target.id ? formatFileRef(pairedCodeTarget) : "");
+      (pairedCodeTarget && pairedCodeTarget.id !== target.id
+        ? formatFileRef(pairedCodeTarget)
+        : "");
     const symbolText = target.symbol || pairedCodeTarget?.symbol;
-    const suffix = fileRef
-      ? ` — ${fileRef}${symbolText ? ` (${symbolText})` : ""}`
-      : "";
+    const suffix = fileRef ? ` — ${fileRef}${symbolText ? ` (${symbolText})` : ""}` : "";
     return `Looking at ${projectLabel} (${target.app || "Unreal Editor"})${suffix}${pinTag}`;
   }
 
