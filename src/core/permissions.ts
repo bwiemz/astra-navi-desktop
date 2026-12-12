@@ -1996,6 +1996,8 @@ async function evaluateRuleVerdict(
     // A folder outside it, or UnrealBuildTool's shared log the first time, is put to the user
     // once, at the PC, and the tool watches the project the user was shown.
     case TOOLS.watchBuild: {
+      // Only the question being asked now may stand for this call.
+      if (typeof input === "object" && input !== null) settledWatches.delete(input);
       const preview = await context.buildWatchPreview?.(input);
       if (preview?.kind !== "ready" || (!preview.needsApproval && !preview.needsUbtApproval)) {
         return { decision: "allow" };

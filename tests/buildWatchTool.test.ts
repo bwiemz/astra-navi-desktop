@@ -16,6 +16,7 @@ import {
   TOOLS,
   toolSequenceClass,
   toolVerdict,
+  watchFor,
   type PolicyContext,
 } from "../src/core/permissions.ts";
 import { createShipTools } from "../src/core/shipTools.ts";
@@ -230,6 +231,23 @@ describe("asking her to watch a build", () => {
     });
     await r.tool(TOOLS.watchBuild)({ project: "Orbit" });
     expect(r.asked).toHaveLength(1);
+  });
+
+  it("arguments judged again without a question carry no answer from before", async () => {
+    const r = await rig({ ubtApproved: true });
+    const elsewhere = join(r.root, "elsewhere");
+    const orbit = await makeProject(elsewhere, "Orbit");
+    r.ideFolders.push(elsewhere);
+    const input = { project: "Orbit" };
+    expect(await toolVerdict(TOOLS.watchBuild, input, r.policy)).toMatchObject({
+      decision: "ask",
+    });
+    expect(watchFor(input)).toMatchObject({ projectDir: orbit.projectDir });
+
+    // Approved meanwhile: the same arguments need no question now, and keep no old one.
+    await r.handlers.services().approve(orbit.projectDir);
+    expect(await toolVerdict(TOOLS.watchBuild, input, r.policy)).toEqual({ decision: "allow" });
+    expect(watchFor(input)).toBeUndefined();
   });
 
   it("an empty approved list approves nothing", async () => {

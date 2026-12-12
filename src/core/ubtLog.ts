@@ -64,7 +64,9 @@ function projectPathOf(text: string): string | null {
   return RESOLVED_PROJECT_RE.exec(text)?.[1]?.trim() ?? null;
 }
 
-export function readUbtRun(text: string): UbtRun {
+export function readUbtRun(raw: string): UbtRun {
+  // A byte-order mark in front of the first line would hide "Log started at" from `^`.
+  const text = raw.startsWith("\uFEFF") ? raw.slice(1) : raw;
   const startLine = LOG_STARTED_LINE_RE.exec(text)?.[0].trimEnd();
   return {
     startedAt: LOG_STARTED_RE.exec(text)?.[1] ?? null,

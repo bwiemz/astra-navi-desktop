@@ -55,6 +55,20 @@ describe("ubtLog", () => {
     expect(run.parse.firstError?.line).toBe(12);
   });
 
+  // M9: a log saved with a byte-order mark still names its run.
+  it("reads a log that starts with a UTF-8 byte-order mark", async () => {
+    const text = await fixture("success-linux.txt");
+    const plain = readUbtRun(text);
+    const marked = readUbtRun(`\uFEFF${text}`);
+    expect(marked.runKey).toBe(plain.runKey);
+    expect(marked.startedAt).toBe("2026-11-21T03:33:25Z");
+
+    const dir = await tempDir();
+    const file = join(dir, "Log.txt");
+    await writeFile(file, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(text)]));
+    expect((await readUbtLogFile(file))?.runKey).toBe(plain.runKey);
+  });
+
   it("has no run key without a Log started line", () => {
     const run = readUbtRun("Result: Succeeded");
     expect(run.runKey).toBeNull();
