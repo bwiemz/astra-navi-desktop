@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ToolHost } from "../src/core/agentTools.ts";
 import {
   findWatchCandidates,
+  isFullyQualifiedPath,
   previewBuildWatch,
   resolveWatchTarget,
 } from "../src/core/buildWatchTargets.ts";
@@ -663,6 +664,24 @@ describe("asking her to watch a build", () => {
     expect(
       toolSequenceClass(TOOLS.watchBuild, { project: "Orbit" }, { workspace: "/tmp/ws" }).role,
     ).toBe("neutral");
+  });
+});
+
+describe("which paths count as full paths for a build watch", () => {
+  // Root-relative and drive-relative Windows paths depend on the current drive or folder, so
+  // they would be found in one place and judged for approval in another.
+  it.each([
+    ["win32", "C:\\Games\\Orbit\\Orbit.uproject", true],
+    ["win32", "C:/Games/Orbit/Orbit.uproject", true],
+    ["win32", "\\\\nas\\share\\Orbit\\Orbit.uproject", true],
+    ["win32", "//nas/share/Orbit/Orbit.uproject", true],
+    ["win32", "\\Games\\Orbit\\Orbit.uproject", false],
+    ["win32", "C:Games\\Orbit\\Orbit.uproject", false],
+    ["win32", "rel\\Orbit\\Orbit.uproject", false],
+    ["linux", "/a/Orbit.uproject", true],
+    ["linux", "rel/Orbit.uproject", false],
+  ] as const)("on %s, %s is full: %s", (platform, path, full) => {
+    expect(isFullyQualifiedPath(path, platform)).toBe(full);
   });
 });
 

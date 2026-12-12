@@ -1,11 +1,15 @@
 import { homedir } from "node:os";
-import { dirname, isAbsolute } from "node:path";
+import { dirname } from "node:path";
 import {
   BuildWatchSupervisor,
   type BuildWatchSupervisorDeps,
   type WatchSummary,
 } from "../../core/buildWatchSupervisor.ts";
-import { previewBuildWatch, type BuildWatchPreview } from "../../core/buildWatchTargets.ts";
+import {
+  isFullyQualifiedPath,
+  previewBuildWatch,
+  type BuildWatchPreview,
+} from "../../core/buildWatchTargets.ts";
 import { CommitmentLedger } from "../../core/commitments.ts";
 import type { EncryptedStore } from "../../core/encryptedStore.ts";
 import type { IdeBridgeServer } from "../../core/ideBridge.ts";
@@ -145,8 +149,8 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlerDeps): BuildWatc
     preview: (input) => preview(input),
     approve: async (projectDir) => {
       const { ledger: record } = running();
-      // A relative folder would be approved wherever it happened to resolve later.
-      if (!isAbsolute(projectDir)) {
+      // A folder without its own root or drive would be approved wherever it resolved later.
+      if (!isFullyQualifiedPath(projectDir)) {
         throw new Error("Only a full folder path can be approved for watching.");
       }
       await record.approveRoot(projectDir);

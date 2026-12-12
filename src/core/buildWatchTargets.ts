@@ -91,6 +91,19 @@ async function uprojectsUnder(root: string): Promise<string[]> {
   return found;
 }
 
+/**
+ * A path that names one place whatever the current folder or drive: on Windows a drive and a
+ * separator (`C:\`, `C:/`) or a share (`\\server\share\`, `//server/share/`), never a
+ * root-relative `\Games` or a drive-relative `C:Games`; elsewhere any absolute path.
+ */
+export function isFullyQualifiedPath(
+  path: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (platform !== "win32") return posix.isAbsolute(path);
+  return /^(?:[a-zA-Z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/.test(path);
+}
+
 async function isFile(path: string): Promise<boolean> {
   try {
     return (await stat(path)).isFile();
@@ -102,8 +115,8 @@ async function isFile(path: string): Promise<boolean> {
 /**
  * Every `.uproject` she could mean: at most two folders down in her workspace, the approved
  * folders and the IDE's folders, plus each project UnrealBuildTool's logs name. Only files that
- * are there, each once. A relative path in a log is dropped: it would be found against the
- * daemon's folder but judged for approval against her workspace.
+ * are there, each once. A path in a log that is not fully qualified is dropped: it would be found
+ * against the daemon's folder or drive but judged for approval against her workspace.
  */
 export async function findWatchCandidates(input: {
   workspace: string;
@@ -115,7 +128,10 @@ export async function findWatchCandidates(input: {
   const scanned = await Promise.all(roots.map((root) => uprojectsUnder(root)));
   const named = await Promise.all(input.ubtLogDirs.map((dir) => projectPathsInUbtLogs(dir)));
   const out = new Map<string, string>();
-  for (const path of [...scanned.flat(), ...named.flat().filter((path) => isAbsolute(path))]) {
+  for (const path of [
+    ...scanned.flat(),
+    ...named.flat().filter((path) => isFullyQualifiedPath(path)),
+  ]) {
     const key = pathKey(path);
     if (!out.has(key) && UPROJECT.test(path) && (await isFile(path))) out.set(key, path);
   }
@@ -195,7 +211,7 @@ export async function previewBuildWatch(input: {
     case "resolved": {
       const { projectPath } = resolution;
       // Approval is judged on a full path only; a relative one would be judged in the wrong place.
-      if (!isAbsolute(projectPath)) return { kind: "none", name };
+      if (!isFullyQualifiedPath(projectPath)) return { kind: "none", name };
       const projectDir = dirname(projectPath);
       const approved = [input.workspace, ...input.approvedRoots].some(
         (root) => root !== "" && isPathInsideWorkspace(projectDir, root),
