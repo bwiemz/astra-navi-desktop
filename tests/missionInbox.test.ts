@@ -4,15 +4,19 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Window, type HTMLButtonElement, type HTMLElement } from "happy-dom";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { FastVoiceTimerManager } from "../src/core/fastVoiceCommands.ts";
 import {
   getDefaultMissionInbox,
   MissionInboxStore,
   setDefaultMissionInbox,
+  type MissionInboxDeps,
   type MissionInboxSnapshot,
+  type MissionInboxStatus,
 } from "../src/core/missionInbox.ts";
+import type { ApprovalCard } from "../src/core/missionApproval.ts";
+import type { MissionCancelOutcome } from "../src/core/missionPlan.ts";
 import { SnapshotUndoManager } from "../src/core/snapshotUndo.ts";
 import { auditDataDir, textNeedles } from "./helpers/zpDataDir.ts";
 
@@ -155,7 +159,7 @@ describe("MissionInboxStore", () => {
       file: join(dir, "inbox.json"),
       answerApproval: (approvalId, allowed) => {
         answered.push({ id: approvalId, allow: allowed });
-        return true;
+        return "settled";
       },
     });
 
@@ -393,5 +397,502 @@ describe("MissionInboxStore", () => {
     });
     const taskAfter = inbox.snapshot().items.find((t) => t.taskId === "task-multi-1");
     expect(taskAfter?.nextDecision).toBeNull();
+  });
+});
+
+describe("MissionInboxStore stop: says a task stopped only when that is confirmed", () => {
+  const UNCONFIRMED = `I couldn't confirm "Render" stopped.`;
+
+  /** A temporary inbox holding one running task, "Render", bound to a board mission. */
+  async function renderInbox(
+    deps: Omit<MissionInboxDeps, "file"> = {},
+    status: MissionInboxStatus = "running",
+  ): Promise<{ inbox: MissionInboxStore; file: string; seen: MissionInboxSnapshot[] }> {
+    const dir = await tempDir("astra-inbox-stop-");
+    const file = join(dir, "mission-inbox.json");
+    const inbox = new MissionInboxStore({ file, ...deps });
+    await inbox.upsertTask({
+      taskId: "mission:m-abc123",
+      missionId: "m-abc123",
+      title: "Render",
+      status,
+      progress: "Step 1/3",
+      source: "mission",
+    });
+    const seen: MissionInboxSnapshot[] = [];
+    const unsub = inbox.subscribe((snap) => seen.push(snap));
+    cleanups.push(async () => unsub());
+    return { inbox, file, seen };
+  }
+
+  function quietWarnings(): void {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    cleanups.push(async () => warn.mockRestore());
+  }
+
+  function statusOf(snap: MissionInboxSnapshot): MissionInboxStatus | undefined {
+    return snap.items.find((item) => item.taskId === "mission:m-abc123")?.status;
+  }
+
+  it("answers the reviewer's three cancellation callbacks truthfully (success, false, throw)", async () => {
+    quietWarnings();
+    const confirmed = await renderInbox({ stopMission: () => "cancelled" });
+    const stopped = await confirmed.inbox.stopActiveTask();
+    expect(stopped).toMatchObject({
+      ok: true,
+      taskId: "mission:m-abc123",
+      message: 'Stopped "Render".',
+      stopOutcome: "stopped",
+    });
+    expect(statusOf(confirmed.inbox.snapshot())).toBe("stopped");
+
+    const unconfirmedCallbacks: NonNullable<MissionInboxDeps["stopMission"]>[] = [
+      // A caller still on the old boolean contract: false says nothing about why.
+      () => false as never,
+      () => {
+        throw new Error("mission board unreachable");
+      },
+    ];
+    for (const stopMission of unconfirmedCallbacks) {
+      const { inbox, file, seen } = await renderInbox({ stopMission });
+      const res = await inbox.stopActiveTask();
+      expect(res).toMatchObject({
+        ok: false,
+        taskId: "mission:m-abc123",
+        message: UNCONFIRMED,
+        stopOutcome: "unconfirmed",
+      });
+      // Desktop, phone and the file on disk all keep the task's real status.
+      expect(statusOf(res.snapshot)).toBe("running");
+      expect(statusOf(inbox.snapshot())).toBe("running");
+      expect(seen.map(statusOf)).not.toContain("stopped");
+      expect(inbox.snapshot().items[0]?.stoppedAt).toBeUndefined();
+      await inbox.flush();
+      const reloaded = new MissionInboxStore({ file });
+      await reloaded.load();
+      expect(statusOf(reloaded.snapshot())).toBe("running");
+    }
+  });
+
+  it("maps every board outcome to the truth, marking stopped only for a confirmed cancel", async () => {
+    const cases: {
+      outcome: MissionCancelOutcome;
+      ok: boolean;
+      message: string;
+      stopOutcome: string;
+      status: MissionInboxStatus;
+    }[] = [
+      {
+        outcome: "cancelled",
+        ok: true,
+        message: 'Stopped "Render".',
+        stopOutcome: "stopped",
+        status: "stopped",
+      },
+      {
+        outcome: "already_cancelled",
+        ok: true,
+        message: '"Render" was already stopped.',
+        stopOutcome: "already_stopped",
+        status: "stopped",
+      },
+      {
+        outcome: "already_finished",
+        ok: true,
+        message: '"Render" had already finished.',
+        stopOutcome: "already_finished",
+        status: "completed",
+      },
+      {
+        // The board holds nothing to cancel: settled, not left "unconfirmed" forever.
+        outcome: "missing",
+        ok: true,
+        message: `"Render" wasn't running any more, so I've marked it stopped.`,
+        stopOutcome: "nothing_running",
+        status: "stopped",
+      },
+      {
+        outcome: "failed",
+        ok: false,
+        message: UNCONFIRMED,
+        stopOutcome: "unconfirmed",
+        status: "running",
+      },
+    ];
+    for (const expected of cases) {
+      const { inbox, seen } = await renderInbox({ stopMission: () => expected.outcome });
+      const res = await inbox.stopActiveTask();
+      expect(res, expected.outcome).toMatchObject({
+        ok: expected.ok,
+        message: expected.message,
+        stopOutcome: expected.stopOutcome,
+      });
+      expect(statusOf(inbox.snapshot()), expected.outcome).toBe(expected.status);
+      const item = inbox.snapshot().items[0];
+      expect(item?.stoppedAt !== undefined, expected.outcome).toBe(expected.status === "stopped");
+      if (expected.status !== "stopped") {
+        expect(seen.map(statusOf), expected.outcome).not.toContain("stopped");
+      }
+    }
+  });
+
+  it("reaches the mission's cancel once per stop, and a repeated stop after a lost reply is idempotent", async () => {
+    const cancels: { missionId: string; source?: string; deviceName?: string }[] = [];
+    let localHalts = 0;
+    const { inbox } = await renderInbox({
+      onStopTask: () => {
+        localHalts += 1;
+      },
+      stopMission: (missionId, ctx) => {
+        cancels.push({ missionId, ...ctx });
+        return "cancelled";
+      },
+    });
+
+    const first = await inbox.act({ action: "stop" }, { source: "phone", deviceName: "Pixel 9" });
+    expect(first).toMatchObject({ ok: true, message: 'Stopped "Render".', stopOutcome: "stopped" });
+    expect(cancels).toEqual([{ missionId: "m-abc123", source: "phone", deviceName: "Pixel 9" }]);
+
+    // The phone never got the answer, so the user asks again.
+    const again = await inbox.act({ action: "stop" }, { source: "phone", deviceName: "Pixel 9" });
+    expect(again).toMatchObject({
+      ok: true,
+      taskId: "mission:m-abc123",
+      message: '"Render" was already stopped.',
+      stopOutcome: "already_stopped",
+    });
+    expect(cancels).toHaveLength(1);
+    // Speech and the brain turn are cut on every stop, whatever the task's state.
+    expect(localHalts).toBe(2);
+    expect(inbox.snapshot().lastActionableTaskId).toBe("mission:m-abc123");
+    expect(statusOf(inbox.snapshot())).toBe("stopped");
+  });
+
+  it("does not cancel or relabel a task that had already finished", async () => {
+    let cancels = 0;
+    const { inbox } = await renderInbox(
+      {
+        stopMission: () => {
+          cancels += 1;
+          return "cancelled";
+        },
+      },
+      "completed",
+    );
+    const res = await inbox.stopActiveTask();
+    expect(res).toMatchObject({
+      ok: true,
+      message: '"Render" had already finished.',
+      stopOutcome: "already_finished",
+    });
+    expect(cancels).toBe(0);
+    expect(statusOf(inbox.snapshot())).toBe("completed");
+  });
+
+  it("keeps a mission task's status when there is no way to confirm its cancel", async () => {
+    const { inbox } = await renderInbox({ onStopTask: () => undefined });
+    const res = await inbox.stopActiveTask();
+    expect(res).toMatchObject({ ok: false, message: UNCONFIRMED, stopOutcome: "unconfirmed" });
+    expect(statusOf(inbox.snapshot())).toBe("running");
+  });
+
+  it("lets the board's confirmation decide for a mission task even if the local halt hook throws", async () => {
+    quietWarnings();
+    const { inbox } = await renderInbox({
+      onStopTask: () => {
+        throw new Error("speech engine gone");
+      },
+      stopMission: () => "cancelled",
+    });
+    const res = await inbox.stopActiveTask();
+    expect(res).toMatchObject({ ok: true, message: 'Stopped "Render".', stopOutcome: "stopped" });
+    expect(statusOf(inbox.snapshot())).toBe("stopped");
+  });
+
+  it("marks a task with no outside work stopped as before, unless its halt hook throws", async () => {
+    quietWarnings();
+    const dir = await tempDir("astra-inbox-stop-local-");
+    const plain = new MissionInboxStore({ file: join(dir, "plain.json") });
+    await plain.upsertTask({ taskId: "task-notes", title: "Tidy notes", status: "running" });
+    expect(await plain.stopActiveTask()).toMatchObject({
+      ok: true,
+      message: 'Stopped "Tidy notes".',
+      stopOutcome: "stopped",
+    });
+
+    const broken = new MissionInboxStore({
+      file: join(dir, "broken.json"),
+      onStopTask: () => {
+        throw new Error("brain turn would not stop");
+      },
+    });
+    await broken.upsertTask({ taskId: "task-notes", title: "Tidy notes", status: "running" });
+    const res = await broken.stopActiveTask();
+    expect(res).toMatchObject({
+      ok: false,
+      message: `I couldn't confirm "Tidy notes" stopped.`,
+      stopOutcome: "unconfirmed",
+    });
+    expect(broken.snapshot().items[0]?.status).toBe("running");
+  });
+});
+
+describe("MissionInboxStore stop: a task whose mission is not on the board", () => {
+  /** A step-up card as the browser bridge makes one: its mission id is no board mission. */
+  function stepUpCard(id = "browser-stepup-0a1b2c3d4e5f"): ApprovalCard {
+    return {
+      id,
+      mission: "Browser Action Step-Up",
+      missionId: "browser-step-up",
+      step: 1,
+      steps: 1,
+      title: "Confirm browser submit",
+      where: "this PC",
+      command: "[browser] submit https://example.test/form",
+      reason: "Step-up confirmation required for browser write.",
+      askedAt: "2026-12-11T10:00:00.000Z",
+    };
+  }
+
+  async function stepUpInbox(
+    answerApproval: MissionInboxDeps["answerApproval"],
+  ): Promise<{ inbox: MissionInboxStore; cancels: string[]; answers: unknown[][] }> {
+    const dir = await tempDir("astra-inbox-stop-missing-");
+    const cancels: string[] = [];
+    const answers: unknown[][] = [];
+    const inbox = new MissionInboxStore({
+      file: join(dir, "mission-inbox.json"),
+      stopMission: (missionId) => {
+        cancels.push(missionId);
+        return "missing";
+      },
+      ...(answerApproval
+        ? {
+            answerApproval: (approvalId: string, allowed: boolean, ctx: object) => {
+              answers.push([approvalId, allowed, ctx]);
+              return answerApproval(approvalId, allowed, ctx);
+            },
+          }
+        : {}),
+    });
+    await inbox.syncFromApprovalCard(stepUpCard());
+    return { inbox, cancels, answers };
+  }
+
+  it("declines the step-up approval through the approval path, marks the task stopped, and repeats truthfully", async () => {
+    const { inbox, cancels, answers } = await stepUpInbox(() => "settled");
+    expect(inbox.snapshot().nextDecision?.approvalId).toBe("browser-stepup-0a1b2c3d4e5f");
+
+    const res = await inbox.stopActiveTask({ source: "voice" });
+    expect(res).toMatchObject({
+      ok: true,
+      taskId: "mission:browser-step-up",
+      message: 'Stopped "Browser Action Step-Up".',
+      stopOutcome: "stopped",
+    });
+    expect(answers).toEqual([["browser-stepup-0a1b2c3d4e5f", false, { source: "voice" }]]);
+    // No live approval is left behind a stopped task.
+    expect(inbox.snapshot().items[0]?.status).toBe("stopped");
+    expect(inbox.snapshot().items[0]?.nextDecision).toBeNull();
+    expect(inbox.snapshot().nextDecision).toBeNull();
+
+    const again = await inbox.stopActiveTask({ source: "voice" });
+    expect(again).toMatchObject({
+      ok: true,
+      message: '"Browser Action Step-Up" was already stopped.',
+      stopOutcome: "already_stopped",
+    });
+    expect(cancels).toEqual(["browser-step-up"]);
+    expect(answers).toHaveLength(1);
+  });
+
+  it("clears an approval that was no longer open and says nothing was running", async () => {
+    const { inbox, answers } = await stepUpInbox(() => "absent");
+    const res = await inbox.stopActiveTask({ source: "desktop" });
+    expect(res).toMatchObject({
+      ok: true,
+      message: `"Browser Action Step-Up" wasn't running any more, so I've marked it stopped.`,
+      stopOutcome: "nothing_running",
+    });
+    expect(answers).toHaveLength(1);
+    expect(inbox.snapshot().items[0]?.status).toBe("stopped");
+    expect(inbox.snapshot().items[0]?.nextDecision).toBeNull();
+  });
+
+  it("keeps the task and its approval when the approval cannot be declined", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    cleanups.push(async () => warn.mockRestore());
+    const cases: { name: string; answerApproval: MissionInboxDeps["answerApproval"] }[] = [
+      {
+        name: "throws",
+        answerApproval: () => {
+          throw new Error("approval desk unreachable");
+        },
+      },
+      { name: "no approval path", answerApproval: undefined },
+      // Not this surface's to answer: the approval is still open elsewhere.
+      { name: "refused", answerApproval: () => "refused" },
+      // An answer that says nothing about which case it was.
+      { name: "unclassified", answerApproval: () => false as never },
+    ];
+    for (const { name, answerApproval } of cases) {
+      const { inbox } = await stepUpInbox(answerApproval);
+      const res = await inbox.stopActiveTask();
+      expect(res, name).toMatchObject({
+        ok: false,
+        message: `I couldn't confirm "Browser Action Step-Up" stopped.`,
+        stopOutcome: "unconfirmed",
+      });
+      expect(inbox.snapshot().items[0]?.status, name).toBe("waiting_decision");
+      expect(inbox.snapshot().nextDecision?.approvalId, name).toBe("browser-stepup-0a1b2c3d4e5f");
+    }
+  });
+
+  it("keeps a PC-only decision loaded from disk when a phone's decline is refused", async () => {
+    const dir = await tempDir("astra-inbox-stop-pconly-");
+    const file = join(dir, "mission-inbox.json");
+    const at = "2026-12-11T10:00:00.000Z";
+    await writeFile(
+      file,
+      JSON.stringify({
+        version: 1,
+        lastActionableTaskId: "mission:m-0f0f0f",
+        updatedAt: at,
+        items: [
+          {
+            taskId: "mission:m-0f0f0f",
+            missionId: "m-0f0f0f",
+            title: "Rotate keys",
+            summary: "",
+            status: "waiting_decision",
+            progress: "Step 1/1",
+            snapshotIds: [],
+            verifiedOutcomes: [],
+            draftOutcomes: [],
+            nextDecision: {
+              id: "approval:pc-only-1",
+              taskId: "mission:m-0f0f0f",
+              kind: "approval",
+              prompt: "Allow step 1/1?",
+              options: ["Allow", "Deny"],
+              approvalId: "pc-only-1",
+              pcOnly: true,
+              createdAt: at,
+            },
+            source: "mission",
+            createdAt: at,
+            updatedAt: at,
+          },
+        ],
+        recoveryProposals: [],
+      }),
+    );
+    const inbox = new MissionInboxStore({
+      file,
+      stopMission: () => "missing",
+      // As the approval desk answers a device about a PC-only card.
+      answerApproval: () => "refused",
+    });
+    await inbox.load();
+    const res = await inbox.stopActiveTask({ source: "phone", deviceName: "Pixel 9" });
+    expect(res).toMatchObject({ ok: false, stopOutcome: "unconfirmed" });
+    expect(inbox.snapshot().items[0]?.status).toBe("waiting_decision");
+    expect(inbox.snapshot().items[0]?.nextDecision?.approvalId).toBe("pc-only-1");
+  });
+
+  it("leaves recovery proposals alone when the approval decline fails", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    cleanups.push(async () => warn.mockRestore());
+    const dir = await tempDir("astra-inbox-stop-order-");
+    const inbox = new MissionInboxStore({
+      file: join(dir, "mission-inbox.json"),
+      stopMission: () => "missing",
+      answerApproval: () => {
+        throw new Error("approval desk unreachable");
+      },
+    });
+    await inbox.upsertTask({
+      taskId: "mission:m-abc123",
+      missionId: "m-abc123",
+      title: "Render",
+      status: "waiting_decision",
+      source: "mission",
+    });
+    await inbox.proposeHybridRecovery({
+      proposalId: "rec-order-01",
+      missionId: "m-abc123",
+      taskId: "mission:m-abc123",
+      stepNumber: 1,
+      totalSteps: 2,
+      failedStepTitle: "Encode frames",
+      failureReason: "disk full",
+      proposedStepTitle: "Encode frames to the spare disk",
+      proposedToolName: "run_command",
+      proposedCommandPreview: "encode --out /tmp/spare",
+      recoveryAttempt: 1,
+      maxAttempts: 2,
+    });
+    await inbox.syncFromApprovalCard({
+      id: "card-order-0001",
+      mission: "Render",
+      missionId: "m-abc123",
+      step: 2,
+      steps: 2,
+      title: "Publish frames",
+      where: "this PC",
+      command: "publish /tmp/frames",
+      reason: "It changes things.",
+      askedAt: "2026-12-11T10:00:00.000Z",
+    });
+    const res = await inbox.stopActiveTask();
+    expect(res).toMatchObject({ ok: false, stopOutcome: "unconfirmed" });
+    // Nothing was settled, so nothing was expired.
+    expect(inbox.getPendingRecoveryProposals().map((entry) => entry.proposalId)).toEqual([
+      "rec-order-01",
+    ]);
+  });
+
+  it("stamps a sensitive card's flags on the decision it syncs", async () => {
+    const dir = await tempDir("astra-inbox-sensitive-card-");
+    const inbox = new MissionInboxStore({ file: join(dir, "mission-inbox.json") });
+    await inbox.syncFromApprovalCard({ ...stepUpCard(), sensitive: true });
+    expect(inbox.snapshot().nextDecision).toMatchObject({ sensitive: true, pcOnly: true });
+    await inbox.syncFromApprovalCard(stepUpCard("browser-stepup-ffffffffffff"));
+    expect(inbox.snapshot().nextDecision?.sensitive).toBeUndefined();
+    expect(inbox.snapshot().nextDecision?.pcOnly).toBeUndefined();
+  });
+
+  it("expires recovery proposals for a mission the board no longer holds", async () => {
+    const dir = await tempDir("astra-inbox-stop-recovery-");
+    const inbox = new MissionInboxStore({
+      file: join(dir, "mission-inbox.json"),
+      stopMission: () => "missing",
+    });
+    await inbox.upsertTask({
+      taskId: "mission:m-abc123",
+      missionId: "m-abc123",
+      title: "Render",
+      status: "waiting_decision",
+      source: "mission",
+    });
+    await inbox.proposeHybridRecovery({
+      proposalId: "rec-missing-01",
+      missionId: "m-abc123",
+      taskId: "mission:m-abc123",
+      stepNumber: 1,
+      totalSteps: 2,
+      failedStepTitle: "Encode frames",
+      failureReason: "disk full",
+      proposedStepTitle: "Encode frames to the spare disk",
+      proposedToolName: "run_command",
+      proposedCommandPreview: "encode --out /tmp/spare",
+      recoveryAttempt: 1,
+      maxAttempts: 2,
+    });
+    const res = await inbox.stopActiveTask();
+    expect(res).toMatchObject({ ok: true, stopOutcome: "nothing_running" });
+    expect(inbox.getPendingRecoveryProposals()).toHaveLength(0);
+    expect(inbox.snapshot().items[0]?.nextDecision).toBeNull();
+    expect(inbox.snapshot().items[0]?.status).toBe("stopped");
   });
 });

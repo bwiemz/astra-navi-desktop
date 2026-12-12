@@ -383,7 +383,7 @@ describe("Phase 2 Hybrid Mission Recovery Proposals (MissionInboxStore + Station
       now: () => new Date(clock.now),
       answerApproval: (id, allowed) => {
         answeredApprovals.push({ id, allow: allowed });
-        return true;
+        return "settled";
       },
       onRecoveryDecided: (prop, dec) => {
         decidedProposals.push({ proposalId: prop.proposalId, allow: dec.allow, via: dec.via });

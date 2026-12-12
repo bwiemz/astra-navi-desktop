@@ -17,14 +17,15 @@ import {
   type MissionInboxSnapshot,
   type MissionInboxSource,
   type MissionInboxStatus,
+  type MissionInboxStopOutcome,
   type MissionInboxUndoReport,
   type MissionInboxVerifiedOutcome,
   type WhereWereWeReport,
 } from "../shared/missionInbox.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
-import type { ApprovalCard } from "./missionApproval.ts";
-import type { DurableMission, PinnedMissionView } from "./missionPlan.ts";
+import type { ApprovalAnswerOutcome, ApprovalCard } from "./missionApproval.ts";
+import type { DurableMission, MissionCancelOutcome, PinnedMissionView } from "./missionPlan.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
 import type { SnapshotUndoManager, UndoResult } from "./snapshotUndo.ts";
@@ -45,6 +46,7 @@ export {
   type MissionInboxSnapshot,
   type MissionInboxSource,
   type MissionInboxStatus,
+  type MissionInboxStopOutcome,
   type MissionInboxUndoReport,
   type MissionInboxVerifiedOutcome,
   type WhereWereWeReport,
@@ -270,6 +272,22 @@ function toObjective(item: MissionInboxItem): MissionInboxObjective {
   };
 }
 
+/** The short, spoken reply for what a stop came to. */
+function stopMessage(title: string, outcome: MissionInboxStopOutcome): string {
+  switch (outcome) {
+    case "stopped":
+      return `Stopped "${title}".`;
+    case "already_stopped":
+      return `"${title}" was already stopped.`;
+    case "already_finished":
+      return `"${title}" had already finished.`;
+    case "nothing_running":
+      return `"${title}" wasn't running any more, so I've marked it stopped.`;
+    case "unconfirmed":
+      return `I couldn't confirm "${title}" stopped.`;
+  }
+}
+
 export interface MissionInboxActionContext {
   source?: MissionInboxSource;
   deviceName?: string;
@@ -286,24 +304,36 @@ export interface MissionInboxDeps {
     | (() => Pick<SnapshotUndoManager, "undo"> | null | undefined);
   /** Optional custom undo handler (overrides `snapshotUndo.undo` when provided). */
   undoSnapshot?: (snapshotId: string, task: MissionInboxItem) => Promise<UndoResult>;
-  /** Called when stopping a task so active runs / brain turns / background jobs halt cleanly. */
+  /**
+   * Called first on every stop, to cut speech and the brain turn at once, whatever the
+   * task's state. It must not cancel a mission: `stopMission` owns that, so one stop reaches
+   * the board once. For a task with no mission, its returning is what confirms the stop and
+   * its throwing leaves the stop unconfirmed.
+   */
   onStopTask?: (
     task: MissionInboxItem,
     ctx: MissionInboxActionContext,
   ) => Promise<void> | void;
-  /** Called when stopping a durable mission bound by `missionId`. */
+  /**
+   * The one way a stop cancels the durable mission bound by `missionId`. Its outcome decides
+   * whether the task is marked stopped; a throw, or an answer outside `MissionCancelOutcome`,
+   * counts as unconfirmed.
+   */
   stopMission?: (
     missionId: string,
     ctx: MissionInboxActionContext,
-  ) => Promise<boolean> | boolean;
+  ) => Promise<MissionCancelOutcome> | MissionCancelOutcome;
   /** Called when rolling back a durable mission without file snapshots. */
   rollbackMission?: (missionId: string) => Promise<boolean> | boolean;
-  /** Settles an open `ApprovalDesk` approval card by ID when resolving a decision. */
+  /**
+   * Answers an open `ApprovalDesk` approval card by ID, saying which case it was: settled,
+   * absent (no such open card) or refused (not this surface's to answer; still open).
+   */
   answerApproval?: (
     approvalId: string,
     allowed: boolean,
     ctx: MissionInboxActionContext,
-  ) => Promise<boolean> | boolean;
+  ) => Promise<ApprovalAnswerOutcome> | ApprovalAnswerOutcome;
   /** Called after any non-approval decision (clarification/review) is resolved. */
   onDecisionResolved?: (
     decision: MissionInboxDecision,
@@ -386,6 +416,9 @@ export interface SetNextDecisionInput {
   prompt: string;
   options?: readonly string[];
   approvalId?: string;
+  /** Only the PC may answer it (a sensitive approval card). */
+  pcOnly?: boolean;
+  sensitive?: boolean;
   createdAt?: string;
 }
 
@@ -1114,6 +1147,8 @@ export class MissionInboxStore {
       prompt: cleanText(input.prompt, MAX_TEXT_CHARS) || "Decision needed.",
       options,
       ...(input.approvalId?.trim() ? { approvalId: input.approvalId.trim() } : {}),
+      ...(input.pcOnly === true ? { pcOnly: true } : {}),
+      ...(input.sensitive === true ? { sensitive: true } : {}),
       createdAt: now,
     };
     item.nextDecision = decision;
@@ -1204,9 +1239,14 @@ export class MissionInboxStore {
   }
 
   /**
-   * Stops the exact bound task (`lastActionableTaskId` or explicit `taskId`),
-   * halting active missions/runs and broadcasting the transition across desktop & phone.
-   * Keeps `lastActionableTaskId` pointed at this task so an immediate "undo that" rolls it back!
+   * Stops the exact bound task (`lastActionableTaskId` or explicit `taskId`) and says only
+   * what is confirmed. `onStopTask` cuts speech and the brain turn first, whatever follows.
+   * A task bound to a mission is marked stopped only when the board confirms the cancel
+   * (`cancelled` or `already_cancelled`) or holds no such mission (`missing`: see
+   * `settleWithoutMission`); one that had finished is said to have finished. A task with no
+   * outside work is marked stopped once `onStopTask` returns. Anything else keeps the
+   * task's real status on every surface and answers `ok: false`.
+   * Keeps `lastActionableTaskId` pointed at this task so an immediate "undo that" rolls it back.
    */
   async stopActiveTask(
     options: { taskId?: string } & MissionInboxActionContext = {},
@@ -1228,36 +1268,113 @@ export class MissionInboxStore {
       ...(options.deviceName ? { deviceName: options.deviceName } : {}),
     };
 
+    let localHaltFailed = false;
     try {
       await this.deps.onStopTask?.(cloneItem(item), ctx);
     } catch (error) {
+      localHaltFailed = true;
       console.warn("[mission-inbox] onStopTask hook failed:", error);
     }
-    if (item.missionId && this.deps.stopMission) {
-      try {
-        await this.deps.stopMission(item.missionId, ctx);
-      } catch (error) {
-        console.warn("[mission-inbox] stopMission hook failed:", error);
-      }
-    }
+
+    // Read the status after the hook: a stop that landed meanwhile is not cancelled twice.
+    let outcome: MissionInboxStopOutcome;
+    if (item.status === "stopped") outcome = "already_stopped";
+    else if (item.status === "completed") outcome = "already_finished";
+    else if (item.missionId) outcome = await this.cancelBoundMission(item, item.missionId, ctx);
+    else outcome = localHaltFailed ? "unconfirmed" : "stopped";
 
     const now = this.nowIso();
-    item.status = "stopped";
-    item.stoppedAt = now;
-    item.updatedAt = now;
+    let changed = this.lastActionableTaskId !== item.taskId;
     // Preserve binding to this exact task so "undo that" right after "stop that" acts on it!
     this.lastActionableTaskId = item.taskId;
-    this.updatedAt = now;
-    this.emit();
-    await this.persist();
+    if (
+      outcome === "stopped" ||
+      outcome === "nothing_running" ||
+      (outcome === "already_stopped" && item.status !== "stopped")
+    ) {
+      item.status = "stopped";
+      item.stoppedAt = now;
+      item.updatedAt = now;
+      changed = true;
+    } else if (outcome === "already_finished" && item.status !== "completed") {
+      item.status = "completed";
+      item.updatedAt = now;
+      changed = true;
+    }
+    if (changed) {
+      this.updatedAt = now;
+      this.emit();
+      await this.persist();
+    }
 
     return {
-      ok: true,
+      ok: outcome !== "unconfirmed",
       action: "stop",
       taskId: item.taskId,
-      message: `Stopped "${item.title}".`,
+      message: stopMessage(item.title, outcome),
+      stopOutcome: outcome,
       snapshot: this.snapshot(),
     };
+  }
+
+  /** Asks the board, through `stopMission` alone, to cancel a task's mission. */
+  private async cancelBoundMission(
+    item: MissionInboxItem,
+    missionId: string,
+    ctx: MissionInboxActionContext,
+  ): Promise<MissionInboxStopOutcome> {
+    const stopMission = this.deps.stopMission;
+    // Nothing here can cancel the mission, so nothing can confirm that it stopped.
+    if (!stopMission) return "unconfirmed";
+    let outcome: unknown;
+    try {
+      outcome = await stopMission(missionId, ctx);
+    } catch (error) {
+      console.warn("[mission-inbox] stopMission hook failed:", error);
+      return "unconfirmed";
+    }
+    if (outcome === "cancelled") return "stopped";
+    if (outcome === "already_cancelled") return "already_stopped";
+    if (outcome === "already_finished") return "already_finished";
+    if (outcome === "missing") return this.settleWithoutMission(item, missionId, ctx);
+    // `failed`, or an answer outside the contract (an old boolean): unconfirmed.
+    return "unconfirmed";
+  }
+
+  /**
+   * The board holds no mission by this id: a finished one it has since let go, or an id
+   * that was never a board mission. There is nothing there to cancel, so the task is not
+   * left unstoppable. A pending approval is first declined through the approval path, so
+   * no open approval is left behind a stopped task; only `settled` (declined now) and
+   * `absent` (no longer open) let the stop settle. `refused`, a throw, no approval path, or
+   * an answer that says nothing keeps the stop unconfirmed and changes nothing. Once it will
+   * settle, recovery proposals for the mission, which can no longer apply, are expired.
+   */
+  private async settleWithoutMission(
+    item: MissionInboxItem,
+    missionId: string,
+    ctx: MissionInboxActionContext,
+  ): Promise<MissionInboxStopOutcome> {
+    const decision = item.nextDecision;
+    let declined = false;
+    // A recovery decision (`proposalId`) is settled by expiring its proposal, below.
+    if (decision?.approvalId && !decision.proposalId && !decision.resolvedAt) {
+      // An approval may still be waiting and nothing here can answer it.
+      if (!this.deps.answerApproval) return "unconfirmed";
+      let answer: unknown;
+      try {
+        answer = await this.deps.answerApproval(decision.approvalId, false, ctx);
+      } catch (error) {
+        console.warn("[mission-inbox] answerApproval hook failed:", error);
+        return "unconfirmed";
+      }
+      if (answer !== "settled" && answer !== "absent") return "unconfirmed";
+      declined = answer === "settled";
+      if (item.nextDecision?.id === decision.id) item.nextDecision = null;
+    }
+    await this.expireRecoveryProposalsForMission(missionId, "mission:missing");
+    // Declined now: the step it held is stopped. Otherwise nothing was left running.
+    return declined ? "stopped" : "nothing_running";
   }
 
   /**
@@ -1476,13 +1593,17 @@ export class MissionInboxStore {
     };
 
     if (decision.approvalId && this.deps.answerApproval) {
-      const settled = await this.deps.answerApproval(decision.approvalId, allowed, ctx);
-      if (!settled) {
+      const answer = await this.deps.answerApproval(decision.approvalId, allowed, ctx);
+      if (answer !== "settled") {
         return {
           ok: false,
           action: "decide",
           taskId: item.taskId,
-          message: "That approval was already answered or is no longer open.",
+          message:
+            answer === "refused"
+              ? "That approval can only be answered at the PC."
+              : "That approval was already answered or is no longer open.",
+          ...(answer === "refused" ? { statusCode: 403 } : {}),
           snapshot: this.snapshot(),
         };
       }
@@ -1591,6 +1712,8 @@ export class MissionInboxStore {
       prompt: `Allow step ${card.step}/${card.steps} ("${card.title}") on ${card.where}? ${card.reason}`,
       options: ["Allow", "Deny"],
       approvalId: card.id,
+      // A sensitive card is the PC's alone to answer; the decision says so on every surface.
+      ...(card.sensitive === true ? { sensitive: true, pcOnly: true } : {}),
       createdAt: card.askedAt,
     });
   }

@@ -19,6 +19,7 @@ import type { McpHub, McpPendingDriftReview, McpServerConfig } from "../../core/
 import type { ApprovalCard, ApprovalDesk } from "../../core/missionApproval.ts";
 import type { MissionInboxActRequest, MissionInboxStore } from "../../core/missionInbox.ts";
 import {
+  describeCancelOutcome,
   stepKindOf,
   unseenInCommand,
   type AnsweredFrom,
@@ -837,10 +838,10 @@ export function createAgencyMissionHandlers(
             return { ok, message: ok ? "Mission resumed." : "Mission is not blocked/paused." };
           }
           case "cancel": {
-            const ok = await board.cancel(id, { from: "pc" });
+            const outcome = await board.cancel(id, { from: "pc" });
             ipcServer?.broadcastEvent("mission:changed", { id, action });
             ipcServer?.broadcastEvent("presence:changed", {});
-            return { ok, message: ok ? "Mission cancelled." : "Mission already finished." };
+            return { ok: outcome === "cancelled", message: describeCancelOutcome(outcome) };
           }
           case "rollback": {
             const ok = await board.rollback(id);

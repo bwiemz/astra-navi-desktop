@@ -57,6 +57,13 @@ export interface ApprovalDeps {
   now?(): Date;
 }
 
+/**
+ * What answering an open question came to: it was settled; there is no such open question
+ * (answered already, taken down, or never asked); or it is not this surface's to answer (a
+ * device, and a question only the PC may answer), so it is still open.
+ */
+export type ApprovalAnswerOutcome = "settled" | "absent" | "refused";
+
 interface Waiting {
   card: ApprovalCard;
   sensitive: boolean;
@@ -86,12 +93,25 @@ export class ApprovalDesk {
     }));
   }
 
+  /**
+   * Answers an open question from the PC or a device, and says which case it was. A device
+   * is refused a question only the PC may answer; that question stays open.
+   */
+  answer(id: string, allowed: boolean, by: AnsweredFrom): ApprovalAnswerOutcome {
+    const entry = this.waiting.get(id);
+    if (!entry) return "absent";
+    if (by.from === "pc") {
+      entry.settle({ allowed, by: { from: "pc" } });
+      return "settled";
+    }
+    if (entry.sensitive) return "refused";
+    entry.settle({ allowed, by: { from: "device", name: by.name.slice(0, 60) || "a device" } });
+    return "settled";
+  }
+
   /** Settles an open approval card directly from the local PC (e.g. Mission Control). */
   answerFromPc(id: string, allowed: boolean): boolean {
-    const entry = this.waiting.get(id);
-    if (!entry) return false;
-    entry.settle({ allowed, by: { from: "pc" } });
-    return true;
+    return this.answer(id, allowed, { from: "pc" }) === "settled";
   }
 
   /**
@@ -103,10 +123,7 @@ export class ApprovalDesk {
    * Whether the device may answer at all is the station's to check before calling this.
    */
   answerFromDevice(id: string, allowed: boolean, device: string): boolean {
-    const entry = this.waiting.get(id);
-    if (!entry || entry.sensitive) return false;
-    entry.settle({ allowed, by: { from: "device", name: device.slice(0, 60) || "a device" } });
-    return true;
+    return this.answer(id, allowed, { from: "device", name: device }) === "settled";
   }
 
   /** Puts one step to the user. Resolves when somebody answers; rejects when `signal` is aborted first. */

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DesktopApp } from "../src/core/apps.ts";
 import {
+  classifyVoiceCommandOwnership,
   clearFastVoiceTelemetry,
   FastVoiceTimerManager,
   getFastVoiceEarcon,
@@ -14,10 +15,16 @@ import {
   warmFastVoiceEarcons,
   type ActiveVoiceTimer,
   type FastVoiceAudioFrame,
+  type FastVoiceCommandResult,
   type FastVoiceLatencyTelemetry,
 } from "../src/core/fastVoiceCommands.ts";
 import { GameWatch } from "../src/core/gameWatch.ts";
-import { MissionInboxStore } from "../src/core/missionInbox.ts";
+import { MissionInboxStore, type MissionInboxDeps } from "../src/core/missionInbox.ts";
+import {
+  planMission,
+  type AnsweredFrom,
+  type MissionCancelOutcome,
+} from "../src/core/missionPlan.ts";
 import { SnapshotUndoManager } from "../src/core/snapshotUndo.ts";
 import { DaemonVoice } from "../src/core/voice/daemonVoice.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
@@ -397,6 +404,271 @@ describe("fastVoiceCommands", () => {
     expect(getFastVoiceTelemetry().length).toBeGreaterThanOrEqual(2);
   });
 
+  it("says a task stopped only when its cancel is confirmed, cutting speech first either way", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    cleanups.push(async () => warn.mockRestore());
+    const dir = await tempDir("astra-voice-stop-confirmed-");
+    const unconfirmed = `I've stopped talking. I couldn't confirm "Render" stopped.`;
+    // The reviewer's three cancellation callbacks: success, returning false, throwing.
+    const cases: {
+      stopMission: NonNullable<MissionInboxDeps["stopMission"]>;
+      ok: boolean;
+      reply: string;
+      status: string;
+    }[] = [
+      { stopMission: () => "cancelled", ok: true, reply: 'Stopped "Render".', status: "stopped" },
+      { stopMission: () => false as never, ok: false, reply: unconfirmed, status: "running" },
+      {
+        stopMission: () => {
+          throw new Error("mission board unreachable");
+        },
+        ok: false,
+        reply: unconfirmed,
+        status: "running",
+      },
+    ];
+    for (const [index, expected] of cases.entries()) {
+      const events: string[] = [];
+      const inbox = new MissionInboxStore({
+        file: join(dir, `inbox-${index}.json`),
+        stopMission: (missionId, ctx) => {
+          events.push("cancel");
+          return expected.stopMission(missionId, ctx);
+        },
+      });
+      await inbox.upsertTask({
+        taskId: "mission:m-abc123",
+        missionId: "m-abc123",
+        title: "Render",
+        status: "running",
+        source: "mission",
+      });
+      const spoken: string[] = [];
+      const res = await tryHandleFastVoiceCommand("stop", {
+        missionInbox: inbox,
+        stopSpeaking: () => events.push("speech-cut"),
+        interruptTurn: () => events.push("turn-cut"),
+        onAudioFrame: () => events.push("earcon"),
+        speakShortPhrase: (text) => {
+          spoken.push(text);
+        },
+      });
+      if (!res.matched) throw new Error("expected stop match");
+      expect(res.reply, `case ${index}`).toBe(expected.reply);
+      expect(res.ok, `case ${index}`).toBe(expected.ok);
+      expect(res.earcon).toBe("stopped");
+      expect(spoken).toEqual([expected.reply]);
+      // Speech is cut and the cue played before the cancel is even asked, whatever it answers.
+      expect(events).toEqual(["speech-cut", "turn-cut", "earcon", "cancel"]);
+      expect(inbox.snapshot().items[0]?.status, `case ${index}`).toBe(expected.status);
+    }
+  });
+
+  it("does not claim to have stopped talking on a path that cuts no speech", async () => {
+    const dir = await tempDir("astra-voice-stop-nospeech-");
+    const inbox = new MissionInboxStore({
+      file: join(dir, "inbox.json"),
+      stopMission: () => "failed",
+    });
+    await inbox.upsertTask({
+      taskId: "mission:m-abc123",
+      missionId: "m-abc123",
+      title: "Render",
+      status: "running",
+      source: "mission",
+    });
+    const res = await tryHandleFastVoiceCommand("stop", { missionInbox: inbox });
+    if (!res.matched) throw new Error("expected stop match");
+    expect(res.reply).toBe(`I couldn't confirm "Render" stopped.`);
+    expect(res.ok).toBe(false);
+  });
+
+  it("cuts speech without waiting for a slow cancel, and answers a repeated stop truthfully", async () => {
+    const dir = await tempDir("astra-voice-stop-slow-");
+    const events: string[] = [];
+    let release: (outcome: MissionCancelOutcome) => void = () => undefined;
+    let cancelAsked: () => void = () => undefined;
+    const asked = new Promise<void>((resolve) => (cancelAsked = resolve));
+    let cancels = 0;
+    const inbox = new MissionInboxStore({
+      file: join(dir, "inbox.json"),
+      stopMission: () => {
+        cancels += 1;
+        events.push("cancel");
+        cancelAsked();
+        return new Promise<MissionCancelOutcome>((resolve) => (release = resolve));
+      },
+    });
+    await inbox.upsertTask({
+      taskId: "mission:m-abc123",
+      missionId: "m-abc123",
+      title: "Render",
+      status: "running",
+      source: "mission",
+    });
+    const pending = tryHandleFastVoiceCommand("stop", {
+      missionInbox: inbox,
+      stopSpeaking: () => events.push("speech-cut"),
+    });
+    await asked;
+    // The cancel has not answered yet; speech was already cut.
+    expect(events).toEqual(["speech-cut", "cancel"]);
+    expect(inbox.snapshot().items[0]?.status).toBe("running");
+    release("cancelled");
+    const res = await pending;
+    if (!res.matched) throw new Error("expected stop match");
+    expect(res.reply).toBe('Stopped "Render".');
+
+    // The reply was lost; the user says it again.
+    const again = await tryHandleFastVoiceCommand("stop", {
+      missionInbox: inbox,
+      stopSpeaking: () => events.push("speech-cut"),
+    });
+    if (!again.matched) throw new Error("expected stop match");
+    expect(again.reply).toBe('"Render" was already stopped.');
+    expect(again.ok).toBe(true);
+    expect(cancels).toBe(1);
+  });
+
+  it("routes the daemon's inbox stop to the mission board exactly once, credited to the phone", async () => {
+    const root = await tempDir("astra-daemon-stop-once-");
+    const events: string[] = [];
+    const daemon = new AstraDaemon({
+      dataDirOverride: join(root, "data"),
+      workspaceDirOverride: join(root, "workspace"),
+      cacheDirOverride: join(root, "cache"),
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      encryptionPassphrase: "stop-once-test-passphrase",
+      uiBridge: { onVoiceStopSpeaking: () => events.push("speech-cut") },
+    });
+    cleanups.push(() => daemon.stop());
+    await daemon.start();
+    const board = daemon.getMissionBoard();
+    const inbox = daemon.getMissionInbox();
+    if (!board || !inbox) throw new Error("expected the daemon's mission board and inbox");
+
+    const outcomes: Record<string, MissionCancelOutcome> = {
+      "m-abc123": "cancelled",
+      "m-def456": "failed",
+    };
+    const cancels: { id: string; by: AnsweredFrom | undefined }[] = [];
+    vi.spyOn(board, "cancel").mockImplementation(async (id, by) => {
+      events.push("cancel");
+      cancels.push({ id, by });
+      return outcomes[id] ?? "missing";
+    });
+    await inbox.upsertTask({
+      taskId: "mission:m-abc123",
+      missionId: "m-abc123",
+      title: "Render",
+      status: "running",
+      source: "mission",
+    });
+
+    const res = await daemon.handleFastVoiceUtterance("stop", {
+      source: "phone",
+      deviceName: "Pixel 9",
+    });
+    if (!res.matched) throw new Error("expected stop match");
+    expect(res.reply).toBe('Stopped "Render".');
+    expect(cancels).toEqual([{ id: "m-abc123", by: { from: "device", name: "Pixel 9" } }]);
+    expect(events.indexOf("speech-cut")).toBeGreaterThanOrEqual(0);
+    expect(events.indexOf("speech-cut")).toBeLessThan(events.indexOf("cancel"));
+
+    const again = await daemon.handleFastVoiceUtterance("stop", {
+      source: "phone",
+      deviceName: "Pixel 9",
+    });
+    if (!again.matched) throw new Error("expected stop match");
+    expect(again.reply).toBe('"Render" was already stopped.');
+    expect(cancels).toHaveLength(1);
+
+    // A cancel the board could not confirm is not reported, or shown, as a stop.
+    await inbox.upsertTask({
+      taskId: "mission:m-def456",
+      missionId: "m-def456",
+      title: "Encode",
+      status: "running",
+      source: "mission",
+    });
+    const failed = await daemon.handleFastVoiceUtterance("stop", { source: "voice" });
+    if (!failed.matched) throw new Error("expected stop match");
+    expect(failed.reply).toBe(`I've stopped talking. I couldn't confirm "Encode" stopped.`);
+    expect(failed.ok).toBe(false);
+    expect(cancels.at(-1)).toEqual({ id: "m-def456", by: { from: "pc" } });
+    expect(cancels).toHaveLength(2);
+    expect(inbox.snapshot().items.find((item) => item.taskId === "mission:m-def456")?.status).toBe(
+      "running",
+    );
+  });
+
+  it("keeps a sensitive approval open when a phone's stop may not decline it, through the daemon's own hook", async () => {
+    const root = await tempDir("astra-daemon-stop-sensitive-");
+    const daemon = new AstraDaemon({
+      dataDirOverride: join(root, "data"),
+      workspaceDirOverride: join(root, "workspace"),
+      cacheDirOverride: join(root, "cache"),
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      encryptionPassphrase: "stop-sensitive-test-passphrase",
+    });
+    cleanups.push(() => daemon.stop());
+    await daemon.start();
+    const desk = daemon.getApprovalDesk();
+    const inbox = daemon.getMissionInbox();
+    if (!desk || !inbox) throw new Error("expected the daemon's approval desk and inbox");
+
+    // A mission the board does not hold, asking a PC-only question.
+    const made = planMission(
+      { title: "Rotate keys", steps: [{ title: "Read the keyring", command: "ls /tmp/keys" }] },
+      [],
+      new Date("2026-12-11T10:00:00Z"),
+    );
+    if ("problem" in made) throw new Error(made.problem);
+    const { mission } = made;
+    const step = mission.steps[0];
+    if (!step) throw new Error("expected a step");
+    const takeDown = new AbortController();
+    cleanups.push(async () => takeDown.abort());
+    let answered: { allowed: boolean; by: AnsweredFrom } | null = null;
+    void desk
+      .ask(
+        { mission, index: 0, step, sensitive: true, reason: "It reads a private place." },
+        takeDown.signal,
+      )
+      .then(
+        (answer) => (answered = answer),
+        () => undefined,
+      );
+    const card = desk.allCards()[0];
+    if (!card) throw new Error("expected the open card");
+    await inbox.syncFromApprovalCard(card);
+    expect(inbox.snapshot().nextDecision).toMatchObject({ approvalId: card.id, sensitive: true });
+
+    const fromPhone = await daemon.handleFastVoiceUtterance("stop", {
+      source: "phone",
+      deviceName: "Pixel 9",
+    });
+    if (!fromPhone.matched) throw new Error("expected stop match");
+    expect(fromPhone.reply).toBe(`I've stopped talking. I couldn't confirm "Rotate keys" stopped.`);
+    expect(fromPhone.ok).toBe(false);
+    // Still open at the PC, and still shown as waiting on every surface.
+    expect(desk.allCards().map((open) => open.id)).toEqual([card.id]);
+    expect(answered).toBeNull();
+    expect(inbox.snapshot().items[0]?.status).toBe("waiting_decision");
+    expect(inbox.snapshot().nextDecision?.approvalId).toBe(card.id);
+
+    // At the PC the same stop may decline it: that settles it.
+    const atPc = await daemon.handleFastVoiceUtterance("stop", { source: "voice" });
+    if (!atPc.matched) throw new Error("expected stop match");
+    expect(atPc.reply).toBe('Stopped "Rotate keys".');
+    expect(desk.allCards()).toEqual([]);
+    expect(answered).toEqual({ allowed: false, by: { from: "pc" } });
+    expect(inbox.snapshot().items[0]?.status).toBe("stopped");
+    expect(inbox.snapshot().nextDecision).toBeNull();
+  });
+
   it("handles spoken fast voice commands inside AstraDaemon before any LLM call", async () => {
     const dataDir = await tempDir("astra-daemon-fast-voice-");
     const daemon = new AstraDaemon({
@@ -509,8 +781,743 @@ describe("fastVoiceCommands", () => {
     await daemon.handleFastVoiceUtterance("unmute mic");
     expect(daemon.getVoiceMuteState().mic).toBe(false);
     expect(muteCallbacks.at(-1)).toEqual({ mic: false, voice: false });
-    const unmutedHeard = await daemon.hearSpeech(pcmSample, { rate: 16_000, channels: 1, width: 2 });
+    const unmutedHeard = await daemon.hearSpeech(pcmSample, {
+      rate: 16_000,
+      channels: 1,
+      width: 2,
+    });
     expect(unmutedHeard.text).toBe("hello from mic");
     expect(transcribeCalls).toHaveLength(1);
+  });
+});
+
+type MatchedFastResult = Extract<FastVoiceCommandResult, { matched: true }>;
+
+function expectMatched(res: FastVoiceCommandResult): MatchedFastResult {
+  if (!res.matched) throw new Error("expected the fast path to handle this");
+  return res;
+}
+
+const MINUTE = 60_000;
+
+describe("fast voice timers: corrections, fractions, several timers and edits", () => {
+  const START = 1_700_000_000_000;
+
+  async function timerRig(): Promise<{
+    mgr: FastVoiceTimerManager;
+    file: string;
+    clock: { now: number };
+  }> {
+    const dir = await tempDir("astra-timer-edits-");
+    const file = join(dir, "voice-timers.json");
+    const clock = { now: START };
+    const mgr = new FastVoiceTimerManager({ file, now: () => clock.now });
+    await mgr.start();
+    cleanups.push(async () => mgr.stop());
+    return { mgr, file, clock };
+  }
+
+  async function fileText(file: string): Promise<string | null> {
+    return existsSync(file) ? readFile(file, "utf8") : null;
+  }
+
+  it("lets a spoken correction replace the earlier time instead of adding to it", () => {
+    const fifteen = { kind: "timer", subcommand: "set", durationMs: 15 * MINUTE, label: "timer" };
+    expect(
+      parseFastVoiceCommand("set a timer for ten minutes, actually make that fifteen minutes"),
+    ).toEqual(fifteen);
+    expect(parseFastVoiceCommand("set a timer for ten minutes, no, fifteen minutes")).toEqual(
+      fifteen,
+    );
+    expect(parseFastVoiceCommand("set a timer for ten minutes I mean fifteen minutes")).toEqual(
+      fifteen,
+    );
+    expect(parseFastVoiceCommand("set a timer for ten minutes, make that fifteen")).toEqual(
+      fifteen,
+    );
+    expect(parseFastVoiceCommand("set a timer for ten minutes, wait, fifteen")).toEqual(fifteen);
+    expect(parseFastVoiceCommand("set a timer for 10 minutes no 15 minutes")).toEqual(fifteen);
+    expect(parseFastVoiceCommand("set a timer for ten minutes, actually fifteen")).toEqual(fifteen);
+    // A correction may change the unit as well as the number.
+    expect(parseFastVoiceCommand("set a timer for ten seconds, I mean ten minutes")).toEqual({
+      kind: "timer",
+      subcommand: "set",
+      durationMs: 10 * MINUTE,
+      label: "timer",
+    });
+    // A bare corrected number takes the unit of the time it corrects.
+    expect(parseFastVoiceCommand("set a timer for an hour and a half, no, two")).toEqual({
+      kind: "timer",
+      subcommand: "set",
+      durationMs: 120 * MINUTE,
+      label: "timer",
+    });
+  });
+
+  it("takes a correction said late in a long, rambling transcript", () => {
+    expect(
+      parseFastVoiceCommand(
+        "okay so um set a timer for ten minutes for the pasta, the box says ten but uh, no wait, actually make that twelve minutes",
+      ),
+    ).toEqual({ kind: "timer", subcommand: "set", durationMs: 12 * MINUTE, label: "pasta" });
+  });
+
+  it("reads fractions and compound durations as one time", () => {
+    const cases: readonly (readonly [string, number])[] = [
+      ["set a timer for a minute and a half", 90_000],
+      ["set a timer for one hour and twenty minutes", 80 * MINUTE],
+      ["set a timer for an hour and a half", 90 * MINUTE],
+      ["set a timer for two and a half minutes", 150_000],
+      ["set a timer for half an hour", 30 * MINUTE],
+      ["set a timer for a half hour", 30 * MINUTE],
+      ["set a timer for 1 hour 20 minutes", 80 * MINUTE],
+      ["set a timer for two minutes and thirty seconds", 150_000],
+      ["set a timer for 1.5 hours", 90 * MINUTE],
+      ["set a timer for twenty-five minutes", 25 * MINUTE],
+      ["set a timer for a couple of minutes", 2 * MINUTE],
+      ["set a 10min timer", 10 * MINUTE],
+    ];
+    for (const [said, durationMs] of cases) {
+      expect(parseFastVoiceCommand(said), said).toEqual({
+        kind: "timer",
+        subcommand: "set",
+        durationMs,
+        label: "timer",
+      });
+    }
+  });
+
+  it("splits separate requests into separate timers, with their own labels", () => {
+    expect(
+      parseFastVoiceCommand("set a timer for five minutes and another for ten minutes"),
+    ).toEqual({
+      kind: "timer",
+      subcommand: "set_many",
+      timers: [
+        { durationMs: 5 * MINUTE, label: "timer" },
+        { durationMs: 10 * MINUTE, label: "timer" },
+      ],
+    });
+    expect(
+      parseFastVoiceCommand("set a timer for 5 minutes and a second one for 10 minutes"),
+    ).toEqual({
+      kind: "timer",
+      subcommand: "set_many",
+      timers: [
+        { durationMs: 5 * MINUTE, label: "timer" },
+        { durationMs: 10 * MINUTE, label: "timer" },
+      ],
+    });
+    expect(
+      parseFastVoiceCommand("set a pasta timer for ten minutes and a sauce timer for five minutes"),
+    ).toEqual({
+      kind: "timer",
+      subcommand: "set_many",
+      timers: [
+        { durationMs: 10 * MINUTE, label: "pasta" },
+        { durationMs: 5 * MINUTE, label: "sauce" },
+      ],
+    });
+    // The second request may leave the unit out; it takes the first request's unit.
+    expect(
+      parseFastVoiceCommand(
+        "set a timer for ten minutes for pasta and another for five for the sauce",
+      ),
+    ).toEqual({
+      kind: "timer",
+      subcommand: "set_many",
+      timers: [
+        { durationMs: 10 * MINUTE, label: "pasta" },
+        { durationMs: 5 * MINUTE, label: "sauce" },
+      ],
+    });
+    // A correction inside one request changes only that request.
+    expect(
+      parseFastVoiceCommand(
+        "set a timer for five minutes and another for ten minutes, actually make that fifteen",
+      ),
+    ).toEqual({
+      kind: "timer",
+      subcommand: "set_many",
+      timers: [
+        { durationMs: 5 * MINUTE, label: "timer" },
+        { durationMs: 15 * MINUTE, label: "timer" },
+      ],
+    });
+    expect(
+      parseFastVoiceCommand("set two timers, one for 5 minutes and one for 10 minutes"),
+    ).toEqual({
+      kind: "timer",
+      subcommand: "set_many",
+      timers: [
+        { durationMs: 5 * MINUTE, label: "timer" },
+        { durationMs: 10 * MINUTE, label: "timer" },
+      ],
+    });
+  });
+
+  it("reads labels said before or after the time", () => {
+    expect(parseFastVoiceCommand("a pasta timer for ten minutes")).toEqual({
+      kind: "timer",
+      subcommand: "set",
+      durationMs: 10 * MINUTE,
+      label: "pasta",
+    });
+    expect(parseFastVoiceCommand("set a timer for ten minutes for the pasta")).toEqual({
+      kind: "timer",
+      subcommand: "set",
+      durationMs: 10 * MINUTE,
+      label: "pasta",
+    });
+    expect(parseFastVoiceCommand("set a timer called tea for 4 minutes")).toEqual({
+      kind: "timer",
+      subcommand: "set",
+      durationMs: 4 * MINUTE,
+      label: "tea",
+    });
+    // Politeness is not a name.
+    expect(parseFastVoiceCommand("can you set a timer for 5 minutes for me please")).toEqual({
+      kind: "timer",
+      subcommand: "set",
+      durationMs: 5 * MINUTE,
+      label: "timer",
+    });
+  });
+
+  it("classifies edits as mutating and clarifications as not, for the approval and lock gates", () => {
+    const mustParse = (said: string) => {
+      const parsed = parseFastVoiceCommand(said);
+      if (!parsed) throw new Error(`expected a parse for ${said}`);
+      return parsed;
+    };
+    for (const said of [
+      "set a timer for five minutes and another for ten minutes",
+      "add 5 minutes to my timer",
+      "change my timer to 15 minutes",
+    ]) {
+      expect(classifyVoiceCommandOwnership(mustParse(said)), said).toMatchObject({
+        owner: "daemon_service",
+        mutating: true,
+        allowedWhenScreenLocked: false,
+      });
+    }
+    expect(
+      classifyVoiceCommandOwnership(mustParse("set a timer for five minutes and ten minutes")),
+    ).toMatchObject({ mutating: false, canonicalCommand: "timer.clarify" });
+    expect(classifyVoiceCommandOwnership("timer.extend").mutating).toBe(true);
+    expect(classifyVoiceCommandOwnership("timer.clarify").mutating).toBe(false);
+  });
+
+  it("asks instead of guessing when the requests or the correction are unclear", () => {
+    for (const said of [
+      "set a timer for five minutes and ten minutes",
+      "set a timer for ten minutes, actually",
+      "set two timers for five minutes",
+      "set a timer for 5 minutes and another",
+      "set a timer for one hour and twenty minutes, no, thirty",
+      // A number left hanging before a time is never silently dropped.
+      "set a timer for 5 and 10 minutes",
+      "set a timer for 10 or 15 minutes",
+      "set timers for 5 and 10 minutes",
+      "set timers for 5 minutes",
+    ]) {
+      const parsed = parseFastVoiceCommand(said);
+      expect(parsed, said).toMatchObject({ kind: "timer", subcommand: "clarify" });
+    }
+    const unclear = parseFastVoiceCommand("set a timer for five minutes and ten minutes");
+    if (unclear?.kind !== "timer" || unclear.subcommand !== "clarify") {
+      throw new Error("expected a clarification");
+    }
+    expect(unclear.reply).toContain("5 minutes");
+    expect(unclear.reply).toContain("10 minutes");
+  });
+
+  it("leaves what it cannot read confidently to the normal conversation path", () => {
+    for (const said of [
+      "set a timer for 5 minutes and remind me to stretch",
+      "set a timer for a few minutes",
+      "set a timer for ten",
+      "add 5 minutes",
+      "give it five more",
+      "how do I add 5 minutes to my timer",
+    ]) {
+      expect(parseFastVoiceCommand(said), said).toBeNull();
+    }
+  });
+
+  it("recognises extend, replace and cancel as edits of an existing timer", () => {
+    expect(parseFastVoiceCommand("add 5 minutes to my timer")).toEqual({
+      kind: "timer",
+      subcommand: "extend",
+      addMs: 5 * MINUTE,
+      labelQuery: null,
+      implicit: false,
+    });
+    expect(parseFastVoiceCommand("give it 5 more minutes")).toEqual({
+      kind: "timer",
+      subcommand: "extend",
+      addMs: 5 * MINUTE,
+      labelQuery: null,
+      implicit: true,
+    });
+    expect(parseFastVoiceCommand("5 more minutes on the timer")).toMatchObject({
+      subcommand: "extend",
+      addMs: 5 * MINUTE,
+      labelQuery: null,
+    });
+    expect(parseFastVoiceCommand("add another 2 minutes to the pasta timer")).toMatchObject({
+      subcommand: "extend",
+      addMs: 2 * MINUTE,
+      labelQuery: "pasta",
+    });
+    expect(parseFastVoiceCommand("give the pasta timer two more minutes")).toMatchObject({
+      subcommand: "extend",
+      addMs: 2 * MINUTE,
+      labelQuery: "pasta",
+    });
+    expect(parseFastVoiceCommand("change my timer to 15 minutes")).toEqual({
+      kind: "timer",
+      subcommand: "replace",
+      durationMs: 15 * MINUTE,
+      labelQuery: null,
+    });
+    expect(parseFastVoiceCommand("change the pasta timer to twelve minutes")).toEqual({
+      kind: "timer",
+      subcommand: "replace",
+      durationMs: 12 * MINUTE,
+      labelQuery: "pasta",
+    });
+    expect(parseFastVoiceCommand("add 5 minutes to my timer, no, 10")).toMatchObject({
+      subcommand: "extend",
+      addMs: 10 * MINUTE,
+    });
+    // "add a 5 minute timer" is still a new timer, not an edit.
+    expect(parseFastVoiceCommand("add a 5 minute timer")).toMatchObject({
+      subcommand: "set",
+      durationMs: 5 * MINUTE,
+    });
+  });
+
+  it("refuses out-of-range times plainly instead of handing them on or clamping them", () => {
+    for (const said of [
+      "set a timer for 25 hours",
+      "set a timer for half a second",
+      "change my timer to 30 hours",
+    ]) {
+      expect(parseFastVoiceCommand(said), said).toMatchObject({
+        kind: "timer",
+        subcommand: "clarify",
+        reason: "out_of_range",
+      });
+    }
+    expect(parseFastVoiceCommand("set a timer for 24 hours")).toMatchObject({
+      subcommand: "set",
+      durationMs: 24 * 60 * MINUTE,
+    });
+  });
+
+  it("executes the reviewer's examples as one 15-minute timer, a 90-second timer and two timers", async () => {
+    const { mgr, file } = await timerRig();
+
+    const corrected = expectMatched(
+      await tryHandleFastVoiceCommand(
+        "set a timer for ten minutes, actually make that fifteen minutes",
+        { timers: mgr },
+      ),
+    );
+    expect(corrected.ok).toBe(true);
+    expect(mgr.listActive().map((t) => t.durationMs)).toEqual([15 * MINUTE]);
+
+    const fraction = expectMatched(
+      await tryHandleFastVoiceCommand("set a timer for a minute and a half", { timers: mgr }),
+    );
+    expect(fraction.timer?.durationMs).toBe(90_000);
+    expect(fraction.timer?.label).toBe("timer");
+
+    const two = expectMatched(
+      await tryHandleFastVoiceCommand("set a timer for five minutes and another for ten minutes", {
+        timers: mgr,
+      }),
+    );
+    expect(two.ok).toBe(true);
+    expect(two.createdTimers?.map((t) => t.durationMs)).toEqual([5 * MINUTE, 10 * MINUTE]);
+    expect(two.reply).toMatch(/2 timers/);
+    expect(mgr.listActive().map((t) => t.durationMs)).toEqual([
+      90_000,
+      5 * MINUTE,
+      10 * MINUTE,
+      15 * MINUTE,
+    ]);
+
+    // All four survive a restart.
+    mgr.stop();
+    const reloaded = new FastVoiceTimerManager({ file, now: () => START });
+    await reloaded.start();
+    cleanups.push(async () => reloaded.stop());
+    expect(reloaded.listActive()).toHaveLength(4);
+  });
+
+  it("extends only a uniquely identified timer: none says so, several asks, both with no effects", async () => {
+    const { mgr, file } = await timerRig();
+
+    // 0 timers: plain reply, nothing created, nothing written.
+    const none = expectMatched(
+      await tryHandleFastVoiceCommand("add 5 minutes to my timer", { timers: mgr }),
+    );
+    expect(none.ok).toBe(false);
+    expect(none.reply).toBe("No timer is running.");
+    expect(none.timer).toBeUndefined();
+    expect(mgr.listActive()).toEqual([]);
+    expect(existsSync(file)).toBe(false);
+
+    // 1 timer: extended in place and persisted.
+    await tryHandleFastVoiceCommand("set a 10 minute timer for pasta", { timers: mgr });
+    const [pasta] = mgr.listActive();
+    if (!pasta) throw new Error("expected the pasta timer");
+    const extended = expectMatched(
+      await tryHandleFastVoiceCommand("add 5 minutes to my timer", { timers: mgr }),
+    );
+    expect(extended.ok).toBe(true);
+    expect(extended.reply).toMatch(/Added 5 minutes to the pasta timer/);
+    expect(extended.reply).toMatch(/15 minutes left/);
+    const afterExtend = mgr.listActive();
+    expect(afterExtend).toHaveLength(1);
+    expect(afterExtend[0]?.id).toBe(pasta.id);
+    expect(Date.parse(afterExtend[0]?.expiresAt ?? "")).toBe(START + 15 * MINUTE);
+    expect(JSON.parse((await fileText(file)) ?? "{}").timers[0].expiresAt).toBe(
+      new Date(START + 15 * MINUTE).toISOString(),
+    );
+
+    // 2 timers, unnamed: asks which, changes nothing (memory or disk).
+    await tryHandleFastVoiceCommand("set a 3 minute timer for tea", { timers: mgr });
+    const beforeAsk = mgr.listActive();
+    const diskBeforeAsk = await fileText(file);
+    const ask = expectMatched(
+      await tryHandleFastVoiceCommand("add 5 minutes to my timer", { timers: mgr }),
+    );
+    expect(ask.ok).toBe(false);
+    expect(ask.needsClarification).toBe(true);
+    expect(ask.reply).toMatch(/pasta/);
+    expect(ask.reply).toMatch(/tea/);
+    expect(ask.reply).toMatch(/which/i);
+    expect(ask.earcon).toBe("status");
+    expect(mgr.listActive()).toEqual(beforeAsk);
+    expect(await fileText(file)).toBe(diskBeforeAsk);
+
+    // 2 timers, named: only that one changes.
+    const named = expectMatched(
+      await tryHandleFastVoiceCommand("add 2 minutes to the tea timer", { timers: mgr }),
+    );
+    expect(named.ok).toBe(true);
+    const byLabel = new Map(mgr.listActive().map((t) => [t.label, Date.parse(t.expiresAt)]));
+    expect(byLabel.get("tea")).toBe(START + 5 * MINUTE);
+    expect(byLabel.get("pasta")).toBe(START + 15 * MINUTE);
+
+    // A label that matches nothing says so and changes nothing.
+    const missing = expectMatched(
+      await tryHandleFastVoiceCommand("add 2 minutes to the rice timer", { timers: mgr }),
+    );
+    expect(missing.ok).toBe(false);
+    expect(missing.reply).toBe("No rice timer is running.");
+    expect(mgr.listActive()).toHaveLength(2);
+  });
+
+  it("extends from 'give it N more' only when a timer is running, and refuses results past the limit", async () => {
+    const { mgr, clock } = await timerRig();
+
+    // Nothing running (or no timer service at all): not hers to answer, the conversation gets it.
+    expect(
+      (await tryHandleFastVoiceCommand("give it 5 more minutes", { timers: mgr })).matched,
+    ).toBe(false);
+    expect(
+      (await tryHandleFastVoiceCommand("give it 5 more minutes", { dryRun: true })).matched,
+    ).toBe(false);
+
+    await tryHandleFastVoiceCommand("set a timer for 20 hours", { timers: mgr });
+    clock.now += MINUTE;
+    const more = expectMatched(
+      await tryHandleFastVoiceCommand("give it 5 more minutes", { timers: mgr }),
+    );
+    expect(more.ok).toBe(true);
+    expect(Date.parse(mgr.listActive()[0]?.expiresAt ?? "")).toBe(
+      START + 20 * 60 * MINUTE + 5 * MINUTE,
+    );
+
+    // 20h + 5m running, +5h would pass 24h left: refused, unchanged.
+    const before = mgr.listActive();
+    const tooLong = expectMatched(
+      await tryHandleFastVoiceCommand("add 5 hours to the timer", { timers: mgr }),
+    );
+    expect(tooLong.ok).toBe(false);
+    expect(tooLong.reply).toMatch(/24 hours/);
+    expect(mgr.listActive()).toEqual(before);
+  });
+
+  it("replaces and cancels only a uniquely identified timer", async () => {
+    const { mgr, clock } = await timerRig();
+
+    const noneReplace = expectMatched(
+      await tryHandleFastVoiceCommand("change my timer to 15 minutes", { timers: mgr }),
+    );
+    expect(noneReplace.ok).toBe(false);
+    expect(noneReplace.reply).toBe("No timer is running.");
+    const noneCancel = expectMatched(
+      await tryHandleFastVoiceCommand("cancel my timer", { timers: mgr }),
+    );
+    expect(noneCancel.ok).toBe(false);
+    expect(noneCancel.reply).toBe("No timer is running.");
+
+    await tryHandleFastVoiceCommand("set a 10 minute timer for pasta", { timers: mgr });
+    const [pasta] = mgr.listActive();
+    clock.now += 3 * MINUTE;
+    const replaced = expectMatched(
+      await tryHandleFastVoiceCommand("change my timer to 15 minutes", { timers: mgr }),
+    );
+    expect(replaced.ok).toBe(true);
+    expect(replaced.reply).toMatch(/pasta timer/);
+    expect(mgr.listActive()[0]?.id).toBe(pasta?.id);
+    expect(Date.parse(mgr.listActive()[0]?.expiresAt ?? "")).toBe(clock.now + 15 * MINUTE);
+
+    await tryHandleFastVoiceCommand("set a 4 minute timer for tea", { timers: mgr });
+    const beforeAsk = mgr.listActive();
+    const askReplace = expectMatched(
+      await tryHandleFastVoiceCommand("change my timer to 1 minute", { timers: mgr }),
+    );
+    expect(askReplace.needsClarification).toBe(true);
+    const askCancel = expectMatched(
+      await tryHandleFastVoiceCommand("cancel the timer", { timers: mgr }),
+    );
+    expect(askCancel.needsClarification).toBe(true);
+    expect(askCancel.cancelledTimers ?? []).toEqual([]);
+    expect(mgr.listActive()).toEqual(beforeAsk);
+
+    const cancelTea = expectMatched(
+      await tryHandleFastVoiceCommand("cancel the tea timer", { timers: mgr }),
+    );
+    expect(cancelTea.ok).toBe(true);
+    expect(cancelTea.cancelledTimers?.map((t) => t.label)).toEqual(["tea"]);
+    expect(mgr.listActive().map((t) => t.label)).toEqual(["pasta"]);
+
+    const cancelOnly = expectMatched(
+      await tryHandleFastVoiceCommand("cancel my timer", { timers: mgr }),
+    );
+    expect(cancelOnly.cancelledTimers?.map((t) => t.label)).toEqual(["pasta"]);
+    expect(mgr.listActive()).toEqual([]);
+  });
+
+  it("previews in dry-run exactly what the live path then executes", async () => {
+    const utterances = [
+      "set a timer for ten minutes, actually make that fifteen minutes",
+      "set a timer for a minute and a half",
+      "set a timer for five minutes and another for ten minutes",
+      "add 5 minutes to my timer",
+      "add 2 minutes to the tea timer",
+      "change the pasta timer to 12 minutes",
+      "cancel the timer",
+      "cancel the tea timer",
+      "set a timer for five minutes and ten minutes",
+      "set a timer for 25 hours",
+    ];
+    for (const said of utterances) {
+      const { mgr, file } = await timerRig();
+      await tryHandleFastVoiceCommand("set a 10 minute timer for pasta", { timers: mgr });
+      await tryHandleFastVoiceCommand("set a 3 minute timer for tea", { timers: mgr });
+      const before = mgr.listActive();
+      const diskBefore = await fileText(file);
+
+      const dry = expectMatched(
+        await tryHandleFastVoiceCommand(said, { timers: mgr, dryRun: true }),
+      );
+      expect(dry.dryRun, said).toBe(true);
+      expect(dry.reply, said).toMatch(/^\[Dry-run preview\] Would /);
+      expect(dry.timerPlan, said).toBeDefined();
+      expect(mgr.listActive(), said).toEqual(before);
+      expect(await fileText(file), said).toBe(diskBefore);
+
+      const live = expectMatched(await tryHandleFastVoiceCommand(said, { timers: mgr }));
+      expect(live.timerPlan, said).toEqual(dry.timerPlan);
+      expect(live.ok, said).toBe(dry.ok);
+      if (live.timerPlan?.action === "ask" || live.timerPlan?.action === "decline") {
+        expect(mgr.listActive(), said).toEqual(before);
+        expect(await fileText(file), said).toBe(diskBefore);
+      }
+    }
+
+    // With no timer service at all, the preview still names what the live path says.
+    for (const said of [
+      "set a timer for five minutes and ten minutes",
+      "set a timer for 25 hours",
+      "set a timer for 5 minutes",
+      "add 5 minutes to my timer",
+    ]) {
+      const dry = expectMatched(await tryHandleFastVoiceCommand(said, { dryRun: true }));
+      const live = expectMatched(await tryHandleFastVoiceCommand(said, {}));
+      expect(live.timerPlan, said).toEqual(dry.timerPlan);
+      expect(live.ok, said).toBe(dry.ok);
+      expect(dry.reply.replace(/^\[Dry-run preview\] Would (?:ask|reply): /, ""), said).toBe(
+        live.ok ? dry.reply : live.reply,
+      );
+    }
+  });
+
+  it("does not mistake idioms or partial names for times or targets", async () => {
+    // "make that timer ..." edits the timer; it is not a correction of an earlier time.
+    expect(parseFastVoiceCommand("make that timer 12 minutes")).toEqual({
+      kind: "timer",
+      subcommand: "replace",
+      durationMs: 12 * MINUTE,
+      labelQuery: null,
+    });
+    expect(parseFastVoiceCommand("make that pasta timer 12 minutes")).toMatchObject({
+      subcommand: "replace",
+      labelQuery: "pasta",
+    });
+    // "wait a second" / "hold on a second" is hesitation, never a 1-second timer.
+    expect(parseFastVoiceCommand("set a timer for five minutes, hold on a second")).toMatchObject({
+      subcommand: "clarify",
+    });
+    expect(parseFastVoiceCommand("set a timer for ten minutes, wait a second, make it 12")).toEqual(
+      { kind: "timer", subcommand: "set", durationMs: 12 * MINUTE, label: "timer" },
+    );
+    expect(parseFastVoiceCommand("set a timer for ten minutes, wait one sec, 12 minutes")).toEqual({
+      kind: "timer",
+      subcommand: "set",
+      durationMs: 12 * MINUTE,
+      label: "timer",
+    });
+    // A unit-less number far from the time it corrects (or follows) is not given that unit.
+    for (const said of [
+      "set a timer for an hour, no make it 20",
+      "set a timer for an hour, actually 45",
+      "set a timer for an hour and another for twenty",
+    ]) {
+      expect(parseFastVoiceCommand(said), said).toMatchObject({
+        subcommand: "clarify",
+        reason: "unclear_correction",
+      });
+    }
+    // Hyphenated times, as speech-to-text often writes them.
+    expect(parseFastVoiceCommand("set a 5-minute timer for tea")).toEqual({
+      kind: "timer",
+      subcommand: "set",
+      durationMs: 5 * MINUTE,
+      label: "tea",
+    });
+    expect(parseFastVoiceCommand("set a ten-minute timer")).toMatchObject({
+      durationMs: 10 * MINUTE,
+    });
+
+    // A name matches whole words only: "tea" is not "steak", "egg" is not "eggplant".
+    const { mgr } = await timerRig();
+    await tryHandleFastVoiceCommand("set a 10 minute timer for steak", { timers: mgr });
+    await tryHandleFastVoiceCommand("set a 20 minute timer for eggplant", { timers: mgr });
+    const before = mgr.listActive();
+    const tea = expectMatched(
+      await tryHandleFastVoiceCommand("add 5 minutes to the tea timer", { timers: mgr }),
+    );
+    expect(tea.ok).toBe(false);
+    expect(tea.reply).toBe("No tea timer is running.");
+    const egg = expectMatched(
+      await tryHandleFastVoiceCommand("cancel the egg timer", { timers: mgr }),
+    );
+    expect(egg.ok).toBe(false);
+    expect(mgr.listActive()).toEqual(before);
+    // A whole-word part of a longer name still finds it when it is the only match.
+    await tryHandleFastVoiceCommand("set a 3 minute timer for pasta sauce", { timers: mgr });
+    const sauce = expectMatched(
+      await tryHandleFastVoiceCommand("cancel the pasta timer", { timers: mgr }),
+    );
+    expect(sauce.cancelledTimers?.map((t) => t.label)).toEqual(["pasta sauce"]);
+  });
+
+  it("matches a name for status exactly as it does for cancel and edits", async () => {
+    const { mgr } = await timerRig();
+    await tryHandleFastVoiceCommand("set a 10 minute timer for steak", { timers: mgr });
+    await tryHandleFastVoiceCommand("set a 3 minute timer for tea", { timers: mgr });
+    await tryHandleFastVoiceCommand("set a 7 minute timer for pasta sauce", { timers: mgr });
+
+    const tea = expectMatched(
+      await tryHandleFastVoiceCommand("how much time is left on the tea timer", { timers: mgr }),
+    );
+    expect(tea.reply).toBe("3 minutes left on the tea timer.");
+    const teaPreview = expectMatched(
+      await tryHandleFastVoiceCommand("check the tea timer", { timers: mgr, dryRun: true }),
+    );
+    expect(teaPreview.reply).toContain("3 minutes left on the tea timer.");
+    expect(teaPreview.reply).not.toContain("steak");
+
+    // Whole words of a longer name still match; part of a word never does.
+    const pasta = expectMatched(
+      await tryHandleFastVoiceCommand("check the pasta timer", { timers: mgr }),
+    );
+    expect(pasta.reply).toBe("7 minutes left on the pasta sauce timer.");
+    const ste = expectMatched(
+      await tryHandleFastVoiceCommand("check the ste timer", { timers: mgr }),
+    );
+    expect(ste.reply).toMatch(/^No active timer matching/);
+  });
+
+  it("refuses, with no side effects, timers past the running limit instead of evicting any", async () => {
+    const { mgr, file } = await timerRig();
+    for (let n = 0; n < 31; n += 1) mgr.setTimer(60 * MINUTE, `batch ${n}`);
+    await mgr.flush();
+    const before = mgr.listActive();
+    const diskBefore = await fileText(file);
+
+    // 31 running + 2 asked for > 32: refused whole, nothing set or evicted, preview agrees.
+    const pair = "set a timer for five minutes and another for ten minutes";
+    const dry = expectMatched(await tryHandleFastVoiceCommand(pair, { timers: mgr, dryRun: true }));
+    const live = expectMatched(await tryHandleFastVoiceCommand(pair, { timers: mgr }));
+    expect(live.ok).toBe(false);
+    expect(live.reply).toMatch(/32 timers/);
+    expect(live.reply).toMatch(/31/);
+    expect(live.createdTimers).toBeUndefined();
+    expect(live.timerPlan).toEqual(dry.timerPlan);
+    expect(dry.reply).toBe(`[Dry-run preview] Would reply: ${live.reply}`);
+    expect(mgr.listActive()).toEqual(before);
+    expect(await fileText(file)).toBe(diskBefore);
+
+    // One more fits exactly; the 33rd single timer is refused the same way.
+    const fits = expectMatched(
+      await tryHandleFastVoiceCommand("set a timer for 5 minutes", { timers: mgr }),
+    );
+    expect(fits.ok).toBe(true);
+    expect(mgr.listActive()).toHaveLength(32);
+    const full = mgr.listActive();
+    const refused = expectMatched(
+      await tryHandleFastVoiceCommand("set a timer for 6 minutes", { timers: mgr }),
+    );
+    expect(refused.ok).toBe(false);
+    expect(refused.reply).toMatch(/32 timers/);
+    expect(mgr.listActive()).toEqual(full);
+  });
+
+  it("never evicts a running timer because an overdue one has not been ticked yet", async () => {
+    const dir = await tempDir("astra-timer-cap-");
+    const clock = { now: START };
+    const expired: ActiveVoiceTimer[] = [];
+    const mgr = new FastVoiceTimerManager({
+      file: join(dir, "voice-timers.json"),
+      now: () => clock.now,
+      onExpired: (t) => expired.push(t),
+    });
+    await mgr.start();
+    cleanups.push(async () => mgr.stop());
+    for (let n = 0; n < 31; n += 1) mgr.setTimer(60 * MINUTE, `long ${n}`);
+    mgr.setTimer(10 * MINUTE, "short");
+    // The short one is due by the fake clock; the real scheduler waits up to 30 s, so no tick ran.
+    clock.now += 11 * MINUTE;
+    const longOnes = mgr.listActive().map((t) => t.id);
+    expect(longOnes).toHaveLength(31);
+
+    const res = expectMatched(
+      await tryHandleFastVoiceCommand("set a timer for 5 minutes", { timers: mgr }),
+    );
+    expect(res.ok).toBe(true);
+    const nowActive = new Set(mgr.listActive().map((t) => t.id));
+    expect(longOnes.every((id) => nowActive.has(id))).toBe(true);
+    expect(nowActive.size).toBe(32);
+    // The overdue timer was announced, not dropped in silence.
+    expect(expired.map((t) => t.label)).toEqual(["short"]);
   });
 });

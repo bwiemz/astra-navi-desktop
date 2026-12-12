@@ -10,6 +10,7 @@ import { HouseholdIsolationManager } from "../src/core/household.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import type { ApprovalCard } from "../src/core/missionApproval.ts";
 import { MissionInboxStore } from "../src/core/missionInbox.ts";
+import type { MissionCancelOutcome } from "../src/core/missionPlan.ts";
 import { MoodStateChannel } from "../src/core/moodStream.ts";
 import { generatePeerKeypair, PeerStateSyncEngine } from "../src/core/peerSync.ts";
 import { SnapshotUndoManager } from "../src/core/snapshotUndo.ts";
@@ -1043,6 +1044,113 @@ describe("Station Companion API end-to-end over live HTTPS", () => {
     expect(decideById.json["ok"]).toBe(true);
     expect(inbox.getPendingRecoveryProposals()).toHaveLength(0);
     expect(memberEventsSse.messages.some((m) => m["type"] === "mission-inbox")).toBe(false);
+  });
+
+  it("tells the phone a stop it could not confirm, keeps the real status on every surface, and repeats truthfully", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "astra-companion-stop-truth-"));
+    let boardAnswer: MissionCancelOutcome = "failed";
+    const cancels: { missionId: string; source?: string; deviceName?: string }[] = [];
+    const inbox = new MissionInboxStore({
+      file: join(dir, "mission-inbox.json"),
+      stopMission: (missionId, ctx) => {
+        cancels.push({ missionId, ...ctx });
+        return boardAnswer;
+      },
+    });
+    await inbox.upsertTask({
+      taskId: "mission:m-abc123",
+      missionId: "m-abc123",
+      title: "Render",
+      status: "running",
+      progress: "Step 1/3",
+      source: "mission",
+    });
+
+    const station = new Station({
+      dir: join(dir, "station"),
+      port: 0,
+      mdns: false,
+      passwordCost: 1 << 14,
+      localAddresses: () => ["127.0.0.1"],
+      missionInbox: {
+        snapshot: () => inbox.snapshot(),
+        whereWereWe: (taskId) => inbox.whereWereWe(taskId),
+        act: (req, device) => inbox.act(req, { source: "phone", deviceName: device.name }),
+        subscribe: (listener) => inbox.subscribe(listener),
+      },
+      onSay: () => true,
+      onStop: () => undefined,
+    });
+    await station.start();
+    await station.setAccount("captain", "correct horse battery");
+    const addr = station.addresses()[0];
+    if (!addr) throw new Error("Station address missing");
+    const port = Number(new URL(addr).port);
+    cleanups.push(async () => {
+      await station.stop();
+      await rm(dir, { recursive: true, force: true });
+    });
+    const pair = await call(port, "POST", "/pair", {
+      body: { code: station.beginPairing().code, name: "Owner Phone" },
+    });
+    const token = String(pair.json["token"]);
+    const session = String(
+      (
+        await call(port, "POST", "/sign-in", {
+          token,
+          body: { username: "captain", password: "correct horse battery" },
+        })
+      ).json["session"],
+    );
+    const events = openSse(port, "/events", token, session);
+    cleanups.push(async () => events.close());
+    await events.waitFor((m) => m["type"] === "mission-inbox");
+    const shownStatus = (m: Record<string, unknown>): unknown =>
+      ((m["inbox"] as Record<string, unknown>)["activeObjective"] as Record<string, unknown>)?.[
+        "status"
+      ];
+
+    // The board could not confirm the cancel: the phone is told so, and nothing shows stopped.
+    const unconfirmed = await call(port, "POST", "/api/mission/inbox/act", {
+      token,
+      session,
+      body: { action: "stop" },
+    });
+    expect(unconfirmed.status).toBe(409);
+    expect(unconfirmed.json["ok"]).toBe(false);
+    expect(unconfirmed.json["message"]).toBe(`I couldn't confirm "Render" stopped.`);
+    expect(unconfirmed.json["stopOutcome"]).toBe("unconfirmed");
+    expect(shownStatus({ inbox: unconfirmed.json["inbox"] })).toBe("running");
+    expect(inbox.snapshot().activeObjective?.status).toBe("running");
+    station.setMood("happy");
+    await events.waitFor((m) => m["type"] === "mood" && m["mood"] === "happy");
+    expect(
+      events.messages.some((m) => m["type"] === "mission-inbox" && shownStatus(m) === "stopped"),
+    ).toBe(false);
+
+    // Asked again once the board can confirm it.
+    boardAnswer = "cancelled";
+    const confirmed = await call(port, "POST", "/api/mission/inbox/act", {
+      token,
+      session,
+      body: { action: "stop" },
+    });
+    expect(confirmed.status).toBe(200);
+    expect(confirmed.json["message"]).toBe('Stopped "Render".');
+    await events.waitFor((m) => m["type"] === "mission-inbox" && shownStatus(m) === "stopped");
+
+    // The reply was lost; the phone asks a third time: no further cancel, and the truth.
+    const repeated = await call(port, "POST", "/api/mission/inbox/act", {
+      token,
+      session,
+      body: { action: "stop" },
+    });
+    expect(repeated.status).toBe(200);
+    expect(repeated.json["message"]).toBe('"Render" was already stopped.');
+    expect(cancels).toEqual([
+      { missionId: "m-abc123", source: "phone", deviceName: "Owner Phone" },
+      { missionId: "m-abc123", source: "phone", deviceName: "Owner Phone" },
+    ]);
   });
 
   it("serves CSP-hardened PWA, owner-safe meshStatus (lan/tailscale/wireguard/loopback), live SSE reconnect catch-up, and preserves member redaction", async () => {

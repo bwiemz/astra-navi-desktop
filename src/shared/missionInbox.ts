@@ -172,11 +172,21 @@ export interface MissionInboxUndoReport {
   error?: string;
 }
 
+/**
+ * What a "stop" came to for the bound task. `stopped`, `already_stopped` and
+ * `nothing_running` (the board held nothing left to cancel) leave it marked stopped;
+ * `unconfirmed` keeps its real status and says so.
+ */
+export type MissionInboxStopOutcome =
+  "stopped" | "already_stopped" | "already_finished" | "nothing_running" | "unconfirmed";
+
 export interface MissionInboxActResult {
   ok: boolean;
   action: MissionInboxActionKind;
   taskId: string | null;
   message: string;
+  /** Set on a "stop" that found a task: what the stop came to. */
+  stopOutcome?: MissionInboxStopOutcome;
   /** Optional machine-readable error message when `ok === false`. */
   error?: string;
   /** Optional HTTP status hint (e.g. `403`, `409`, `503`) when `ok === false`. */
