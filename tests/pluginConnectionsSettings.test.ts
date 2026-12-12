@@ -42,6 +42,7 @@ import type {
   PluginConnectionsReply,
   PluginConnectionsView,
 } from "../src/shared/pluginConnections.ts";
+import { createUnavailableWasmtimeProbeStatus } from "../src/shared/wasmPluginSandbox.ts";
 
 const ROOT = join(import.meta.dirname, "..");
 const SETTINGS_HTML = readFileSync(join(ROOT, "src/renderer/settings.html"), "utf8");
@@ -297,6 +298,8 @@ async function openSettings(options: { daemonReady?: boolean } = {}): Promise<Ri
       // Approving is tested here, not running: say the sandbox is there on any machine.
       platform: "linux",
       probeBwrap: async () => true,
+      // Nor is the host asked for a Wasmtime: a machine without one answers the same.
+      probeWasmtime: async () => createUnavailableWasmtimeProbeStatus("not installed"),
       // No name is ever looked up for real.
       resolveHost: async () => [],
     },

@@ -25,6 +25,7 @@ import type {
   PluginConnectionActionResult,
   PluginConnectionsView,
 } from "../src/shared/pluginConnections.ts";
+import { createUnavailableWasmtimeProbeStatus } from "../src/shared/wasmPluginSandbox.ts";
 
 // Made up for these tests; they open nothing anywhere.
 const FAKE_TOKEN = "fake-test-token-not-real-0001";
@@ -76,6 +77,8 @@ async function startRig(
         // Approving is tested here, not running: say the sandbox is there on any machine.
         platform: "linux",
         probeBwrap: async () => true,
+        // Nor is the host asked for a Wasmtime: a machine without one answers the same.
+        probeWasmtime: async () => createUnavailableWasmtimeProbeStatus("not installed"),
         // Names are never looked up for real: each test says what a name points to.
         resolveHost: async (host: string) => {
           resolved.push(host);
