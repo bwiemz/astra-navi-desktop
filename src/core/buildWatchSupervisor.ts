@@ -6,6 +6,7 @@ import {
   cancelled,
   GRACE_MS,
   initialPolicyState,
+  onBranch,
   onResult,
   onTick,
   parsePolicyState,
@@ -276,7 +277,7 @@ export class BuildWatchSupervisor {
     return active
       .map(
         (c) =>
-          `I'm watching the ${c.subject.projectName} build on ${this.branchOf(c)} until ${clockTime(Date.parse(c.endsAt))}.`,
+          `I'm watching the ${c.subject.projectName} build${onBranch(this.branchOf(c))} until ${clockTime(Date.parse(c.endsAt))}.`,
       )
       .join(" ");
   }
@@ -414,7 +415,7 @@ export class BuildWatchSupervisor {
     const branch = await this.readBranch(subject.projectDir);
     const endsAt = input.endsAt ?? new Date(now + DEFAULT_WATCH_LIFETIME_MS);
     const words = editor && ubt ? SOURCE_WORDS.both : ubt ? SOURCE_WORDS.ubt : SOURCE_WORDS.editor;
-    const promise = `Watching the ${subject.projectName} build on ${branch}: ${words}. It ends by itself at ${clockTime(endsAt.getTime())}.`;
+    const promise = `Watching the ${subject.projectName} build${onBranch(branch)}: ${words}. It ends by itself at ${clockTime(endsAt.getTime())}.`;
     const started = await this.ledger.startWatch({
       subject,
       promise,
@@ -484,7 +485,9 @@ export class BuildWatchSupervisor {
       at: input.at,
       outcome: input.outcome,
       branch,
-      target: input.target ?? c.subject.projectName,
+      // An editor compile builds the editor target, as a Rider build of `<Name>Editor` does, so
+      // the two share a chain.
+      target: input.target ?? `${c.subject.projectName}Editor`,
       runKey: input.runKey,
       source: input.source,
       ...(input.firstError ? { firstError: input.firstError } : {}),
@@ -617,6 +620,8 @@ export class BuildWatchSupervisor {
         key: tell.key,
         text: tell.text,
         plain: tell.text,
+        // A failure line quotes the compiler, which quotes the project's source.
+        ...(tell.reason === "failure" ? { outsideText: true } : {}),
         ...(lineage ? { buildLineage: lineage } : {}),
       });
       if (!told) console.warn(`[build-watch] a ${tell.reason} line was not told`);
@@ -1136,12 +1141,13 @@ function ubtRecord(found: UbtRunOnDisk, branch: string): TimedRecord | null {
 
 function resultSummary(r: WatchResultRecord): string {
   const when = clockTime(Date.parse(r.at));
-  if (r.outcome === "passed") return `The last build passed on ${r.branch} at ${when}.`;
+  const on = onBranch(r.branch);
+  if (r.outcome === "passed") return `The last build passed${on} at ${when}.`;
   const e = r.firstError;
   const where = e?.file ? (e.line !== undefined ? `${e.file}:${e.line}` : e.file) : "";
   const message = e?.message.replace(/\s+/g, " ").trim().replace(TRAILING_STOPS, "") ?? "";
   const detail = [where, message].filter((part) => part !== "").join(": ");
-  return `The last build failed on ${r.branch} at ${when}${detail ? `: ${detail}` : ""}.`;
+  return `The last build failed${on} at ${when}${detail ? `: ${detail}` : ""}.`;
 }
 
 function clockTime(at: number): string {

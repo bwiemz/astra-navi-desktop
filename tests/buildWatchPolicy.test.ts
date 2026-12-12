@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import type { BuildLineage } from "../src/core/attention.ts";
 import {
@@ -40,6 +41,11 @@ const WATCH: PolicyWatch = {
   startedAt: T0 - 60 * MIN,
   endsAt: T0 + 12 * 60 * MIN,
 };
+
+/** How a tell key names an error: a short hash, never the compiler's words. */
+function keyHash(key: string): string {
+  return createHash("sha256").update(key, "utf8").digest("hex").slice(0, 12);
+}
 
 function hhmm(at: number): string {
   return new Date(at).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
@@ -232,7 +238,7 @@ describe("build watch policy rules", () => {
     expect(out.state.pendingTell).toEqual({
       reason: "failure",
       text: FAIL_TEXT,
-      key: `watch:w1:run-${T0}:${errorKey(ERR)}:${T0}`,
+      key: `watch:w1:run-${T0}:${keyHash(errorKey(ERR))}:${T0}`,
       lineage: lineage(failure(T0), `run-${T0}`),
       errorKey: errorKey(ERR),
       chain: `run-${T0}`,
@@ -413,7 +419,7 @@ describe("build watch policy rules", () => {
     expect(standing.effects).toEqual([{ kind: "end", reason: "lifetime" }]);
     expect(standing.state.pendingTell).toEqual({
       reason: "end",
-      text: `I've stopped watching the Orbit build. The last build failed at ${hhmm(T0)}.`,
+      text: `I've stopped watching the Orbit build. It was still failing at ${hhmm(T0)}.`,
       key: "watch:w1:end",
     });
     expect(standing.state.ended).toBe(true);
@@ -432,7 +438,7 @@ describe("build watch policy rules", () => {
     expect(tellsIn(replaced.effects)).toEqual([
       {
         reason: "end",
-        text: `I've stopped watching the Orbit build. The last build failed at ${hhmm(T0)}.`,
+        text: `I've stopped watching the Orbit build. It was still failing at ${hhmm(T0)}.`,
         key: "watch:w1:end",
       },
     ]);
@@ -442,7 +448,7 @@ describe("build watch policy rules", () => {
     const heldEnd = tick(held, end, false);
     expect(heldEnd.effects).toEqual([{ kind: "end", reason: "lifetime" }]);
     expect(heldEnd.state.pendingTell?.text).toBe(
-      `I've stopped watching the Orbit build. The last build failed at ${hhmm(end - MIN)}.`,
+      `I've stopped watching the Orbit build. It was still failing at ${hhmm(end - MIN)}.`,
     );
     expect(heldEnd.state.hold).toBeUndefined();
   });
@@ -716,7 +722,9 @@ describe("build watch policy scenarios", () => {
       undefined,
     ]);
     expect(new Set(tells.map((t) => t.key)).size).toBe(4);
-    expect(tells[2]?.key).toBe(`watch:w1:run-${T0}:${errorKey(ERR)}:${T0 + 40 * MIN}`);
+    expect(tells[2]?.key).toBe(`watch:w1:run-${T0}:${keyHash(errorKey(ERR))}:${T0 + 40 * MIN}`);
+    // Initiative keeps told keys for good: they carry no compiler text.
+    for (const t of tells) expect(t.key).not.toContain("undeclared");
     expect(tells[3]?.key).toBe(`watch:w1:run-${T0}:green:${T0 + 70 * MIN}`);
   });
 
@@ -787,12 +795,83 @@ describe("build watch policy scenarios", () => {
     );
   });
 
-  it("errorKey is file, line and message, lowercased", () => {
+  it("errorKey is the file's name, line and message, lowercased", () => {
     expect(errorKey({ file: "Source/Foo.CPP", line: 12, message: "Bad Thing" })).toBe(
-      "source/foo.cpp:12:bad thing",
+      "foo.cpp:12:bad thing",
+    );
+    // The editor names the file within the project, UnrealBuildTool often by its full path:
+    // the same error keys alike from both.
+    expect(errorKey({ file: "C:\\Orbit\\Source\\Orbit\\Foo.cpp", line: 12, message: "bad" })).toBe(
+      errorKey({ file: "Source/Orbit/Foo.cpp", line: 12, message: "bad" }),
     );
     expect(errorKey({ message: "Bad" })).toBe("::bad");
     expect(errorKey(undefined)).toBe("::");
+  });
+
+  it("the end line says a failure still stands while any chain is open", () => {
+    const end = WATCH.endsAt;
+    // Told on main; then a pass on another branch is the newest result.
+    const out = play(
+      [
+        { result: success(T0 + 10 * MIN, { branch: "feature/rings", runKey: "feat-1" }) },
+        { tick: end, interruptible: false },
+      ],
+      { state: toldFailure() },
+    );
+    expect(out.state.pendingTell?.text).toBe(
+      `I've stopped watching the Orbit build. It was still failing at ${hhmm(T0)}.`,
+    );
+
+    // With two chains open, the newest failure among them; a chain closed since doesn't count.
+    const two = play([
+      { result: failure(T0) },
+      { result: failure(T0 + 5 * MIN, { target: "OrbitServer", runKey: "server-1" }) },
+      { result: failure(T0 + 9 * MIN, { branch: "feature/rings", runKey: "feat-2" }) },
+      { result: success(T0 + 12 * MIN, { branch: "feature/rings", runKey: "feat-3" }) },
+      { tick: T0 + 20 * MIN, interruptible: true },
+      { tick: end, interruptible: false },
+    ]);
+    // (The one hold went to the newest failure, which a pass fixed: the end line is quiet.)
+    expect(quietsIn(two.effects).at(-1)?.text).toBe(
+      `I've stopped watching the Orbit build. It was still failing at ${hhmm(T0 + 5 * MIN)}.`,
+    );
+
+    // Every chain closed: the last build passed.
+    const green = play([
+      { result: failure(T0) },
+      { result: success(T0 + MIN) },
+      { tick: end, interruptible: false },
+    ]);
+    expect(quietsIn(green.effects).at(-1)?.text).toBe(
+      `I've stopped watching the Orbit build. The last build passed at ${hhmm(T0 + MIN)}.`,
+    );
+
+    // A state saved before failure times were kept still ends with an honest line.
+    const saved = parsePolicyState({
+      status: "needs_you",
+      openChains: { [MAIN]: `run-${T0}` },
+      told: { chain: `run-${T0}`, errorKey: errorKey(ERR), at: T0 + GRACE_MS },
+      last: { outcome: "failed", at: T0 },
+    });
+    expect(tick(saved, end, false).state.pendingTell?.text).toBe(
+      `I've stopped watching the Orbit build. It was still failing at ${hhmm(T0)}.`,
+    );
+  });
+
+  it("drops the branch from her lines when the project isn't a git repository", () => {
+    const noRepo = { branch: "-" };
+    expect(failureLine(undefined)).toBe("The Orbit build failed on main.");
+    const { state } = play([
+      { result: failure(T0, { ...noRepo, firstError: { message: "bad" } }) },
+      { tick: T0 + GRACE_MS },
+    ]);
+    expect(state.pendingTell?.text).toBe("The Orbit build failed: bad.");
+    const fixed = play([{ result: failure(T0, noRepo) }, { result: success(T0 + MIN, noRepo) }]);
+    expect(quietsIn(fixed.effects).map((q) => q.text)).toEqual([
+      "Orbit: a failed build was fixed by a later run.",
+    ]);
+    // The lineage keeps "-": it says the build has no branch.
+    expect(recordsIn(fixed.effects).map((r) => r.lineage.branch)).toEqual(["-", "-"]);
   });
 
   it("never changes the state it is given", () => {

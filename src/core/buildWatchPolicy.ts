@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { BuildLineage } from "./attention.ts";
 import type { EndReason, WatchResultRecord } from "./commitments.ts";
@@ -46,6 +47,8 @@ export interface WatchPolicyState {
   status: "watching" | "needs_you";
   /** The open chain id of each branch + target that failed and has not passed since. */
   openChains: Record<string, string>;
+  /** When each open chain last failed, for the end line. Missing from states saved earlier. */
+  failedAt?: Record<string, number>;
   hold?: { chainKey: string; chain: string; result: BuildResult; until: number };
   pendingTell?: PendingTell;
   /** The failure she interrupted for, until its chain passes. */
@@ -112,6 +115,7 @@ const LineageSchema = z.object({
 const PolicyStateSchema: z.ZodType<WatchPolicyState> = z.object({
   status: z.enum(["watching", "needs_you"]),
   openChains: z.record(z.string(), z.string()),
+  failedAt: z.record(z.string(), z.number()).optional(),
   hold: z
     .object({
       chainKey: z.string(),
@@ -146,9 +150,19 @@ export function parsePolicyState(raw: unknown): WatchPolicyState {
   return parsed.success ? parsed.data : initialPolicyState();
 }
 
-/** Two failures with the same key are the same error: file, line and message, lowercased. */
+/**
+ * Two failures with the same key are the same error: the file's name, line and message,
+ * lowercased. Only the name, because the editor names the file within the project and
+ * UnrealBuildTool often by its full path.
+ */
 export function errorKey(e: BuildResult["firstError"]): string {
-  return `${e?.file ?? ""}:${e?.line ?? ""}:${e?.message ?? ""}`.toLowerCase();
+  const name = e?.file?.split(/[\\/]/).pop() ?? "";
+  return `${name}:${e?.line ?? ""}:${e?.message ?? ""}`.toLowerCase();
+}
+
+/** " on <branch>", or nothing when the project is not in a git repository (branch "-"). */
+export function onBranch(branch: string): string {
+  return branch === "-" ? "" : ` on ${branch}`;
 }
 
 /** A result for a watch: it is recorded, and a failure is held for its grace period. */
@@ -167,6 +181,7 @@ export function onResult(
 
   if (result.outcome === "failed") {
     s.openChains = { ...s.openChains, [chainKey]: chain };
+    s.failedAt = { ...s.failedAt, [chainKey]: result.at };
     s.hold = {
       chainKey,
       chain,
@@ -179,6 +194,9 @@ export function onResult(
   s.openChains = Object.fromEntries(
     Object.entries(s.openChains).filter(([key]) => key !== chainKey),
   );
+  if (s.failedAt) {
+    s.failedAt = Object.fromEntries(Object.entries(s.failedAt).filter(([key]) => key !== chainKey));
+  }
   const wasHeld = s.hold?.chainKey === chainKey;
   if (wasHeld) delete s.hold;
 
@@ -278,7 +296,7 @@ function endByTime(s: WatchPolicyState, watch: PolicyWatch, effects: PolicyEffec
   const hasDeadline = watch.deadline !== undefined;
   // A failure in its grace stands too: no later run will be seen to fix it.
   const failureStanding = s.status === "needs_you" || s.hold !== undefined;
-  const text = endText(watch, s.last);
+  const text = endText(watch, s);
   s.ended = true;
   delete s.hold;
   effects.push({ kind: "end", reason: hasDeadline ? "deadline" : "lifetime" });
@@ -324,8 +342,9 @@ function expireHold(s: WatchPolicyState, watch: PolicyWatch, effects: PolicyEffe
     reason: "failure",
     text: failureText(watch, result),
     // The result's time keeps an error that comes back from reusing an earlier tell's key,
-    // which would be suppressed as a repeat.
-    key: `watch:${watch.id}:${chain}:${key}:${result.at}`,
+    // which would be suppressed as a repeat. Initiative keeps told keys for good, so the
+    // error is in it as a short hash, never as the compiler's words.
+    key: `watch:${watch.id}:${chain}:${shortHash(key)}:${result.at}`,
     lineage,
     errorKey: key,
     chain,
@@ -394,12 +413,12 @@ function errorDetail(e: BuildResult["firstError"]): string {
 }
 
 function fixedText(watch: PolicyWatch, result: BuildResult): string {
-  return `${watch.projectName}: a failed build on ${result.branch} was fixed by a later run.`;
+  return `${watch.projectName}: a failed build${onBranch(result.branch)} was fixed by a later run.`;
 }
 
 function failureText(watch: PolicyWatch, result: BuildResult): string {
   const detail = errorDetail(result.firstError);
-  const sentence = `The ${watch.projectName} build failed on ${result.branch}${detail ? `: ${detail}` : ""}.`;
+  const sentence = `The ${watch.projectName} build failed${onBranch(result.branch)}${detail ? `: ${detail}` : ""}.`;
   return sentence.length > MAX_FAILURE_TEXT
     ? `${sentence.slice(0, MAX_FAILURE_TEXT - 1)}…`
     : sentence;
@@ -409,9 +428,29 @@ function clockTime(at: number): string {
   return new Date(at).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
 }
 
-function endText(watch: PolicyWatch, last: WatchPolicyState["last"]): string {
+/**
+ * While any chain is open a failure still stands, whatever the newest result was: the end
+ * line says so, with the newest failure among the open chains.
+ */
+function endText(watch: PolicyWatch, s: WatchPolicyState): string {
   const stopped = `I've stopped watching the ${watch.projectName} build.`;
-  return last
-    ? `${stopped} The last build ${last.outcome} at ${clockTime(last.at)}.`
+  const open = Object.keys(s.openChains);
+  if (open.length > 0) {
+    const times = open.flatMap((key) => {
+      const at = s.failedAt && Object.hasOwn(s.failedAt, key) ? s.failedAt[key] : undefined;
+      return at === undefined ? [] : [at];
+    });
+    // A state saved before failure times were kept: its newest result, if that failed.
+    if (times.length === 0 && s.last?.outcome === "failed") times.push(s.last.at);
+    return times.length > 0
+      ? `${stopped} It was still failing at ${clockTime(Math.max(...times))}.`
+      : `${stopped} It was still failing.`;
+  }
+  return s.last
+    ? `${stopped} The last build ${s.last.outcome} at ${clockTime(s.last.at)}.`
     : `${stopped} No build ran while I watched.`;
+}
+
+function shortHash(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex").slice(0, 12);
 }

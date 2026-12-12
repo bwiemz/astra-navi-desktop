@@ -66,7 +66,7 @@ afterEach(async () => {
 async function makeProject(
   root: string,
   name: string,
-  options: { logs?: boolean; branch?: string } = {},
+  options: { logs?: boolean; branch?: string; git?: boolean } = {},
 ): Promise<CommitmentSubject> {
   const projectDir = join(root, "Unreal Projects", name);
   await mkdir(projectDir, { recursive: true });
@@ -74,6 +74,7 @@ async function makeProject(
   await writeFile(projectPath, "{}\n");
   const logsDir = join(projectDir, "Saved", "Logs");
   if (options.logs !== false) await mkdir(logsDir, { recursive: true });
+  if (options.git === false) return { projectName: name, projectPath, projectDir, logsDir };
   await mkdir(join(projectDir, ".git"), { recursive: true });
   await writeFile(
     join(projectDir, ".git", "HEAD"),
@@ -193,16 +194,25 @@ async function harness(
   };
 }
 
-/** An editor build log: the header line carries the editor's timestamp, as real ones do. */
-function editorLog(stamp: string, outcome: "failed" | "passed", projectDir: string): string {
+/**
+ * An editor build log: the header line carries the editor's timestamp, as real ones do. The
+ * error is worded as clang words it, or (`msvc`) as Visual Studio's compiler does.
+ */
+function editorLog(
+  stamp: string,
+  outcome: "failed" | "passed",
+  projectDir: string,
+  compiler: "clang" | "msvc" = "clang",
+): string {
   const prefix = (s: string): string => `[2026.12.11-${s}:000][  0]LogLiveCoding: Display: `;
+  const error =
+    compiler === "msvc"
+      ? `${projectDir}/Source/Orbit/Foo.cpp(12): error C2065: 'Bar': undeclared identifier`
+      : `${projectDir}/Source/Orbit/Foo.cpp:12:5: error: use of undeclared identifier 'Bar'`;
   return [
     `${prefix(stamp)}Starting Live Coding compile.`,
     ...(outcome === "failed"
-      ? [
-          `${prefix(stamp)}${projectDir}/Source/Orbit/Foo.cpp:12:5: error: use of undeclared identifier 'Bar'`,
-          `${prefix(stamp)}Live coding failed`,
-        ]
+      ? [`${prefix(stamp)}${error}`, `${prefix(stamp)}Live coding failed`]
       : [`${prefix(stamp)}Live coding succeeded`]),
   ].join("\n");
 }
@@ -300,7 +310,7 @@ describe("BuildWatchSupervisor", () => {
       urgency: "digestible",
       text: "Orbit: a failed build on main was fixed by a later run.",
       plain: "Orbit: a failed build on main was fixed by a later run.",
-      buildLineage: { branch: "main", target: "Orbit", outcome: "passed", label: "Orbit" },
+      buildLineage: { branch: "main", target: "OrbitEditor", outcome: "passed", label: "Orbit" },
     });
     // The quiet line carries the id its result was noted under, so the digest can settle it.
     expect(line?.id).toBe(h.noteBuildResult.mock.calls[1]?.[1]);
@@ -345,12 +355,14 @@ describe("BuildWatchSupervisor", () => {
       kind: "mission",
       urgency: "timely",
       requested: true,
+      // The compiler's words quote the project's source: text from outside.
+      outsideText: true,
       text,
       plain: text,
       buildLineage: {
         workspace: orbit.projectDir,
         branch: "main",
-        target: "Orbit",
+        target: "OrbitEditor",
         outcome: "failed",
         sequence: T0 + 10,
         label: "Orbit",
@@ -755,7 +767,7 @@ describe("BuildWatchSupervisor", () => {
     expect(after.holdInDigest.mock.calls.map(([item]) => [item.id, item.text])).toEqual([
       [
         `watch:${id}:end`,
-        `I've stopped watching the Comet build. The last build failed at ${clock(T0 + 10)}.`,
+        `I've stopped watching the Comet build. It was still failing at ${clock(T0 + 10)}.`,
       ],
     ]);
     expect(after.ledger.get(id)).toMatchObject({ status: "ended", endReason: "lifetime" });
@@ -819,6 +831,97 @@ describe("BuildWatchSupervisor", () => {
     );
     await h.sup.tick();
     expect(h.noteBuildResult).toHaveBeenCalledTimes(1);
+  });
+
+  // I5: an editor compile builds the editor target, as a Rider build of <Name>Editor does.
+  it("editor and UnrealBuildTool builds of the editor target share one chain", async () => {
+    const h = await harness({ ubtApproved: true });
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+    const id = await startWatching(h, orbit);
+    h.deliver(
+      orbit,
+      await editorEvent(
+        orbit,
+        "Orbit.log",
+        editorLog("09.00.10", "failed", orbit.projectDir, "msvc"),
+        T0 + 10,
+      ),
+    );
+    h.time.now = T0 + 1_000;
+    await h.sup.tick();
+    await h.sup.tick();
+    expect(h.raise).toHaveBeenCalledTimes(1);
+
+    // The same failure seen again in UnrealBuildTool's log: the same chain, not told again.
+    await writeUbtLog(
+      h.ubtLog,
+      ubtLines(orbit.projectPath, { started: "2026-12-11T09:01:00Z", outcome: "failed" }),
+      T0 + 2_000,
+    );
+    h.time.now = T0 + 3_000;
+    await h.sup.tick();
+    await h.sup.tick();
+    expect(h.raise).toHaveBeenCalledTimes(1);
+    const noted = h.noteBuildResult.mock.calls.map(([lineage]) => lineage);
+    expect(noted.map((l) => l.target)).toEqual(["OrbitEditor", "OrbitEditor"]);
+    expect(new Set(noted.map((l) => l.run)).size).toBe(1);
+    expect(h.holdInDigest.mock.calls.map(([item]) => item.text)).toEqual([
+      "The Orbit build failed again with the same error.",
+    ]);
+
+    // A Rider build of OrbitEditor that passes closes the loop she opened from the editor.
+    await writeUbtLog(
+      h.ubtLog,
+      ubtLines(orbit.projectPath, { started: "2026-12-11T09:02:00Z", outcome: "passed" }),
+      T0 + 4_000,
+    );
+    h.time.now = T0 + 5_000;
+    await h.sup.tick();
+    await h.sup.tick();
+    expect(h.raise).toHaveBeenCalledTimes(2);
+    expect(h.raise.mock.calls[1]?.[0]).toMatchObject({ text: "The Orbit build is green again." });
+    expect(h.raise.mock.calls[1]?.[0]).not.toHaveProperty("outsideText");
+    expect(h.ledger.get(id)?.status).toBe("watching");
+  });
+
+  // I8: "-" is the lineage's word for no branch, never one she says.
+  it("leaves the branch out of her lines when the project isn't a git repository", async () => {
+    const h = await harness();
+    const orbit = await makeProject(h.root, "Orbit", { git: false });
+    await h.sup.start();
+    const endsAt = T0 + 2 * HOUR;
+    const outcome = await h.sup.watch({ subject: orbit, endsAt: new Date(endsAt) });
+    expect(outcome).toMatchObject({
+      ok: true,
+      branch: "-",
+      promise: `Watching the Orbit build: builds from the editor while it's open. It ends by itself at ${clock(endsAt)}.`,
+    });
+    expect(h.sup.describe()).toBe(`I'm watching the Orbit build until ${clock(endsAt)}.`);
+
+    h.deliver(
+      orbit,
+      await editorEvent(
+        orbit,
+        "Orbit.log",
+        editorLog("09.00.10", "failed", orbit.projectDir),
+        T0 + 10,
+      ),
+    );
+    h.time.now = T0 + 1_000;
+    await h.sup.tick();
+    await h.sup.tick();
+    expect(h.raise.mock.calls[0]?.[0]).toMatchObject({
+      text: "The Orbit build failed: Source/Orbit/Foo.cpp:12: use of undeclared identifier 'Bar'.",
+      buildLineage: { branch: "-" },
+    });
+    const summaries = h.upsertTask.mock.calls.flatMap(([input]) =>
+      input.summary === undefined ? [] : [input.summary],
+    );
+    expect(summaries).toContain(
+      `The last build failed at ${clock(T0 + 10)}: Source/Orbit/Foo.cpp:12: use of undeclared identifier 'Bar'.`,
+    );
+    for (const line of [...summaries, h.sup.describe()]) expect(line).not.toContain(" on -");
   });
 
   it("cancel() still marks the inbox item stopped", async () => {
@@ -1086,11 +1189,7 @@ describe("BuildWatchSupervisor", () => {
     // The computer sleeps through the grace period; meanwhile a Rider build fixes it.
     await writeUbtLog(
       h.ubtLog,
-      ubtLines(orbit.projectPath, {
-        started: "2026-12-11T09:01:00Z",
-        outcome: "passed",
-        target: "Orbit",
-      }),
+      ubtLines(orbit.projectPath, { started: "2026-12-11T09:01:00Z", outcome: "passed" }),
       T0 + MINUTE,
     );
     h.time.now = T0 + 20 * MINUTE;
@@ -1134,6 +1233,8 @@ describe("BuildWatchSupervisor", () => {
       key: `watch:${id}:lost`,
       text: "I've stopped watching the Orbit build: I can't read its logs any more.",
     });
+    // Her own words, not a program's.
+    expect(h.raise.mock.calls[0]?.[0]).not.toHaveProperty("outsideText");
     expect(h.upsertTask).toHaveBeenLastCalledWith(
       expect.objectContaining({ taskId: `watch:${id}`, status: "completed" }),
     );
