@@ -13,6 +13,7 @@ import { MemoryStore } from "../src/core/memory.ts";
 import { OfflineCoordinator } from "../src/core/offlineCoordinator.ts";
 import { HerStore } from "../src/core/store.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { chunkedPieces, filler, plainSocket, postInPieces } from "./helpers/rawHttpPost.ts";
 
 const tempDirs: string[] = [];
 const closers: (() => Promise<void>)[] = [];
@@ -523,6 +524,60 @@ describe("LocalApiServer, OpenAPI Spec & Ecosystem Subsystem (F8.3)", () => {
       `GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: http://127.0.0.1:${port}\r\nOrigin: https://evil.com\r\nAuthorization: Bearer ${token}\r\nConnection: close\r\n\r\n`,
     );
     expect(dupOrigin).toMatch(/^HTTP\/1\.1 403\b/);
+  });
+
+  it("reads a refused body to its end before the 413, so the client gets the 413 rather than a reset", async () => {
+    // Answering while the client is still sending, then closing, resets the connection, and a
+    // reset makes the client's system throw away the 413 it has not read yet (at once on Windows).
+    const dir = await makeTempDir();
+    const store = new HerStore(join(dir, "her.db"));
+    const memory = new MemoryStore(join(dir, "memory.json"), store);
+    await memory.load();
+    const token = "local-api-heard-out-token-0123456789";
+    const api = new LocalApiServer({
+      bearerToken: token,
+      memory,
+      offlineCoordinator: new OfflineCoordinator({ forcedOffline: true }),
+      maxBodyBytes: 2048,
+    });
+    closers.push(async () => {
+      await api.stop();
+      store.close();
+    });
+    await api.start();
+    const port = Number(new URL(api.baseUrl).port);
+    const head =
+      `POST /v1/memory/search HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n` +
+      `Authorization: Bearer ${token}\r\nContent-Type: application/json\r\n`;
+
+    // 5 KiB: over the 2 KiB cap, well within what is read so that the refusal can be read.
+    const { pieces, length } = filler(5, 1024);
+    const declared = await postInPieces(
+      plainSocket(port),
+      `${head}Content-Length: ${length}\r\n\r\n`,
+      pieces,
+    );
+    expect(declared.statusLine).toMatch(/^HTTP\/1\.1 413 /);
+    expect(declared.received).toMatch(/\r\nconnection: close\r\n/i);
+    expect(declared).toMatchObject({ error: null, sentAll: true });
+
+    const chunked = await postInPieces(
+      plainSocket(port),
+      `${head}Transfer-Encoding: chunked\r\n\r\n`,
+      chunkedPieces(pieces),
+    );
+    expect(chunked.statusLine).toMatch(/^HTTP\/1\.1 413 /);
+    expect(chunked).toMatchObject({ error: null, sentAll: true });
+
+    // What is read for a refusal is bounded: a body declared past the bound is cut off.
+    const huge = filler(40, 64 * 1024);
+    const cut = await postInPieces(
+      plainSocket(port),
+      `${head}Content-Length: ${huge.length}\r\n\r\n`,
+      huge.pieces,
+    );
+    // Its 413 may be lost to the reset (on Windows it is), so only the cut itself is checked.
+    expect(cut.sentAll).toBe(false);
   });
 
   it("withholds global episodes from namespace- or visibility-scoped tokens in direct LocalApiServer and AstraDaemon", async () => {

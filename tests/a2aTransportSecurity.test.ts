@@ -18,6 +18,7 @@ import { collectConfigRedactionLists, buildRedactedSupportBundle } from "../src/
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { topLevelFilesHolding } from "./helpers/sealedConfig.ts";
 import { expectMode } from "./helpers/posixModes.ts";
+import { chunkedPieces, filler, postInPieces } from "./helpers/rawHttpPost.ts";
 
 const tempDirs: string[] = [];
 const closers: (() => Promise<void>)[] = [];
@@ -560,6 +561,69 @@ describe("A2aTransport & A2aPolicyEngine Security Hardening (F14d)", () => {
     });
     expect(stallRes.ok).toBe(false);
     expect(stallRes.error).toMatch(/timed out/i);
+  });
+
+  it("reads a refused body to its end before the 413, so the peer gets the 413 rather than a reset", async () => {
+    // Answering while the peer is still sending, then closing, resets the connection, and a
+    // reset makes the peer's system throw away the 413 it has not read yet (at once on Windows).
+    const kpA = genEd25519();
+    const kpB = genEd25519();
+    const certA = genCert("a2a-heard-out-a");
+    const certB = genCert("a2a-heard-out-b");
+    const tokB = generateListenerToken();
+    const srvB = new A2aTransport({
+      nodeId: "bob",
+      bearerToken: tokB,
+      tls: { keyPem: certB.keyPem, certPem: certB.certPem },
+      trustedPeers: { alice: kpA.publicKey },
+      trustedPeerCerts: { alice: certA.sha256 },
+      privateKeyPem: kpB.privateKey,
+      publicKeyPem: kpB.publicKey,
+      maxPayloadBytes: 2048,
+      onMessage: async () => ({ echo: "ok" }),
+    });
+    closers.push(() => srvB.close());
+    const bPort = Number(new URL((await srvB.start()).url).port);
+    const asAlice = () =>
+      tlsConnect({
+        host: "127.0.0.1",
+        port: bPort,
+        ca: certB.certPem,
+        cert: certA.certPem,
+        key: certA.keyPem,
+      });
+    const head =
+      `POST /a2a HTTP/1.1\r\nHost: 127.0.0.1:${bPort}\r\n` +
+      `Authorization: Bearer ${tokB}\r\nContent-Type: application/json\r\n`;
+
+    // 5 KiB: over the 2 KiB cap, well within what is read so that the refusal can be read.
+    const { pieces, length } = filler(5, 1024);
+    const declared = await postInPieces(
+      asAlice,
+      `${head}Content-Length: ${length}\r\n\r\n`,
+      pieces,
+    );
+    expect(declared.statusLine).toMatch(/^HTTP\/1\.1 413 /);
+    expect(declared.received).toMatch(/\r\nconnection: close\r\n/i);
+    expect(declared).toMatchObject({ error: null, sentAll: true });
+
+    const chunked = await postInPieces(
+      asAlice,
+      `${head}Transfer-Encoding: chunked\r\n\r\n`,
+      chunkedPieces(pieces),
+    );
+    expect(chunked.statusLine).toMatch(/^HTTP\/1\.1 413 /);
+    expect(chunked).toMatchObject({ error: null, sentAll: true });
+
+    // What is read for a refusal is bounded: a body declared past the bound is cut off.
+    const huge = filler(40, 64 * 1024);
+    const cut = await postInPieces(
+      asAlice,
+      `${head}Content-Length: ${huge.length}\r\n\r\n`,
+      huge.pieces,
+    );
+    // Its 413 may be lost to the reset (on Windows it is), so only the cut itself is checked.
+    expect(cut.sentAll).toBe(false);
   });
 
   it("withholds an answer holding a credential even with no policy engine in front (A2aTransport alone)", async () => {
