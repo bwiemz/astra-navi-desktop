@@ -79,6 +79,7 @@ import {
   ENTERPRISE_OPENAI_SERVER_PRESETS,
   getOpenAiPresetMetadata,
 } from "../src/shared/openaiPresets.ts";
+import { expectMode } from "./helpers/posixModes.ts";
 
 const execFileAsync = promisify(execFile);
 const ROOT = resolve(import.meta.dirname, "..");
@@ -1003,7 +1004,7 @@ describe("P5-1.2: ManagedLlamaServerBackend libmtmd Audio+Vision, Zero-PII Stati
     ).rejects.toThrow(/inside sealed dataDir/i);
 
     const resolvedSlotDir = await resolveStaticBasePrefixCacheDir({ slotCacheDir: slotDir, dataDir });
-    expect((await stat(resolvedSlotDir)).mode & 0o777).toBe(0o700);
+    await expectMode(resolvedSlotDir, 0o700);
 
     // buildManagedLlamaServerArgs omits --slot-save-path by default, emits only when opt-in + verified
     const defaultArgs = buildManagedLlamaServerArgs({
@@ -1557,8 +1558,8 @@ describe("P5-1.5: BootCrashTracker.persist() Fresh-Profile Parent Directory Hygi
 
     expect(existsSync(freshParent)).toBe(true);
     expect(existsSync(freshStateFile)).toBe(true);
-    expect((await stat(freshParent)).mode & 0o777).toBe(0o700);
-    expect((await stat(freshStateFile)).mode & 0o777).toBe(0o600);
+    await expectMode(freshParent, 0o700);
+    await expectMode(freshStateFile, 0o600);
 
     // Reload cleanly from disk on next boot
     const reloaded = new BootCrashTracker({ stateFilePath: freshStateFile, dataDir });
