@@ -9,6 +9,7 @@ import {
   buildProjectAmbiguity,
   discoverUnrealProjectsInRoots,
   parseUnrealEditorWindowTitle,
+  PROJECT_QUESTION_LIFETIME_MS,
   SharedAttention,
 } from "../src/core/sharedAttention.ts";
 
@@ -586,6 +587,75 @@ describe("SharedAttention with two projects of the same name", () => {
     expect(one.resolveDeicticThis("pin this").target?.projectPath).toBe(
       canon(join(single, "Comet.uproject")),
     );
+  });
+
+  it("a bare answer after the question has expired is not taken as an answer", async () => {
+    const { ws } = await makeSameNameProjects("astra-same-name-expired-");
+    const stateFile = join(ws, "prefs", "shared-attention.json");
+    let nowMs = Date.parse("2026-12-11T10:00:00.000Z");
+    const attn = new SharedAttention({
+      allowedWorkspaces: [ws],
+      stateFilePath: stateFile,
+      now: () => new Date(nowMs),
+    });
+    attn.observeActiveWindow(ORBIT_TITLE);
+    expect(attn.getState().ambiguity).not.toBeNull();
+
+    nowMs += PROJECT_QUESTION_LIFETIME_MS + 1_000;
+    expect(attn.getState().ambiguity).toBeNull();
+    const late = attn.resolveDeicticThis("main");
+    expect(late.intent).not.toBe("correct");
+    expect(late.pinned).toBe(false);
+    expect(attn.getState().pinnedTarget).toBeNull();
+    await attn.save();
+    expect(existsSync(stateFile)).toBe(true);
+    const reloaded = new SharedAttention({ allowedWorkspaces: [ws], stateFilePath: stateFile });
+    await reloaded.load();
+    expect(reloaded.getState().pinnedTarget).toBeNull();
+  });
+
+  it("a question recorded by the build watcher expires the same way", async () => {
+    const { ws, mainProj, expProj } = await makeSameNameProjects("astra-same-name-expired-rec-");
+    let nowMs = Date.parse("2026-12-11T10:00:00.000Z");
+    const attn = new SharedAttention({ allowedWorkspaces: [ws], now: () => new Date(nowMs) });
+    attn.recordProjectAmbiguity(buildProjectAmbiguity([mainProj, expProj], "Orbit"));
+    expect(attn.getState().ambiguity?.choices).toHaveLength(2);
+
+    nowMs += PROJECT_QUESTION_LIFETIME_MS + 1_000;
+    attn.observeActiveWindow({ app: "Terminal", title: "bash" });
+    attn.resolveDeicticThis("main");
+    expect(attn.getState().pinnedTarget).toBeNull();
+    expect(attn.getState().ambiguity).toBeNull();
+  });
+
+  it("a bare answer within the question's lifetime still pins", async () => {
+    const { ws, mainProj } = await makeSameNameProjects("astra-same-name-in-time-");
+    let nowMs = Date.parse("2026-12-11T10:00:00.000Z");
+    const attn = new SharedAttention({ allowedWorkspaces: [ws], now: () => new Date(nowMs) });
+    attn.observeActiveWindow(ORBIT_TITLE);
+    // The user looks elsewhere for a while, then answers.
+    attn.observeActiveWindow({ app: "Terminal", title: "bash" });
+    nowMs += PROJECT_QUESTION_LIFETIME_MS - 1_000;
+    const answer = attn.resolveDeicticThis("main");
+    expect(answer.intent).toBe("correct");
+    expect(answer.pinned).toBe(true);
+    expect(answer.target?.projectPath).toBe(mainProj);
+  });
+
+  it("focus moving to a project that resolves unambiguously ends the question", async () => {
+    const { ws } = await makeSameNameProjects("astra-same-name-moved-on-");
+    const comet = join(ws, "Comet", "Comet.uproject");
+    await mkdir(join(ws, "Comet"), { recursive: true });
+    await writeFile(comet, "{}", "utf8");
+    const attn = new SharedAttention({ allowedWorkspaces: [ws] });
+    attn.observeActiveWindow(ORBIT_TITLE);
+    expect(attn.getState().ambiguity).not.toBeNull();
+
+    const seen = attn.observeActiveWindow({ app: "UnrealEditor", title: "Comet - Unreal Editor" });
+    expect(seen?.projectPath).toBe(canon(comet));
+    expect(attn.getState().ambiguity).toBeNull();
+    attn.resolveDeicticThis("main");
+    expect(attn.getState().pinnedTarget).toBeNull();
   });
 
   it("leaves a single-project setup exactly as before: no question, bound by title", async () => {

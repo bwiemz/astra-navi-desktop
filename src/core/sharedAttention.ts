@@ -56,6 +56,11 @@ const DEFAULT_OWN_APPS = ["astra-navi", "astra-navi-desktop", "ai-chan", "ai-cha
 const MAX_CANDIDATES = 12;
 /** Beyond this many, the spoken question gives a count and leaves the list to the screen. */
 const MAX_SPOKEN_CHOICES = 3;
+/**
+ * How long a "which one?" question stays open. After this a bare reply such as "main" is no
+ * longer taken as its answer (it could be about anything by then); asking again renews it.
+ */
+export const PROJECT_QUESTION_LIFETIME_MS = 5 * 60_000;
 const MAX_LABEL_CHARS = 180;
 const MAX_PREVIEW_CHARS = 160;
 const MAX_SCAN_DEPTH = 3;
@@ -534,6 +539,8 @@ export class SharedAttention {
   private ideCursorProject: string | null = null;
   /** The pending "which one?" question, if a name fitted several projects. */
   private ambiguity: ProjectAmbiguity | null = null;
+  /** When the pending question was last asked (ms, from the injectable clock). */
+  private ambiguityAskedAtMs = 0;
 
   private liveTarget: AttentionTarget | null = null;
   private pinnedTarget: AttentionTarget | null = null;
@@ -636,6 +643,7 @@ export class SharedAttention {
         ? cloneTarget({ ...this.liveTarget, pinned: false })
         : null;
     const pinned = this.pinnedTarget ? cloneTarget({ ...this.pinnedTarget, pinned: true }) : null;
+    const question = this.pendingAmbiguity();
     const candidates = this.candidates.map((c) =>
       cloneTarget({
         ...c,
@@ -646,7 +654,7 @@ export class SharedAttention {
       current,
       candidates,
       pinnedTarget: pinned,
-      ambiguity: this.ambiguity ? cloneAmbiguity(this.ambiguity) : null,
+      ambiguity: question ? cloneAmbiguity(question) : null,
       updatedAt: this.updatedAt,
     };
   }
@@ -843,8 +851,21 @@ export class SharedAttention {
 
   /** Records a "which one?" question asked by a resolver outside this class (the build watcher). */
   recordProjectAmbiguity(ambiguity: ProjectAmbiguity): void {
-    this.ambiguity = cloneAmbiguity(ambiguity);
+    this.askAmbiguity(ambiguity);
     this.emitChange();
+  }
+
+  /** Opens (or re-asks, renewing its lifetime) a "which one?" question. */
+  private askAmbiguity(ambiguity: ProjectAmbiguity): void {
+    this.ambiguity = cloneAmbiguity(ambiguity);
+    this.ambiguityAskedAtMs = this.now().getTime();
+  }
+
+  /** The pending question, or `null` once it has outlived `PROJECT_QUESTION_LIFETIME_MS`. */
+  private pendingAmbiguity(): ProjectAmbiguity | null {
+    if (!this.ambiguity) return null;
+    const age = this.now().getTime() - this.ambiguityAskedAtMs;
+    return age > PROJECT_QUESTION_LIFETIME_MS ? null : this.ambiguity;
   }
 
   /**
@@ -852,8 +873,13 @@ export class SharedAttention {
    * candidate gone). Returns whether it changed.
    */
   private settleAmbiguity(): boolean {
-    const pending = this.ambiguity;
-    if (!pending) return false;
+    const pending = this.pendingAmbiguity();
+    if (!pending) {
+      // Nothing pending, or the question expired: drop it.
+      const had = this.ambiguity !== null;
+      this.ambiguity = null;
+      return had;
+    }
     const paths = pending.choices.map((c) => c.projectPath).filter((p) => existsSync(p));
     const res = this.resolveProjectAmong(paths, {}, pending.projectName);
     const next = res.status === "ambiguous" ? res.ambiguity : null;
@@ -899,10 +925,9 @@ export class SharedAttention {
   }
 
   private ambiguousResolution(ambiguity: ProjectAmbiguity, deictic: boolean): DeicticResolution {
-    if (!sameAmbiguity(this.ambiguity, ambiguity)) {
-      this.ambiguity = cloneAmbiguity(ambiguity);
-      this.emitChange();
-    }
+    const changed = !sameAmbiguity(this.pendingAmbiguity(), ambiguity);
+    this.askAmbiguity(ambiguity);
+    if (changed) this.emitChange();
     return {
       resolved: false,
       deictic,
@@ -935,7 +960,9 @@ export class SharedAttention {
       // The title carries only a name; several same-name projects leave the target unbound.
       const byName = this.resolveProjectByName(unrealProjName);
       const projectPath = byName.status === "resolved" ? byName.projectPath : undefined;
-      if (byName.status === "ambiguous") this.ambiguity = byName.ambiguity;
+      // Focus on an ambiguous project asks; focus on one that resolves ends any pending question.
+      if (byName.status === "ambiguous") this.askAmbiguity(byName.ambiguity);
+      else if (projectPath) this.ambiguity = null;
       const targetId = projectPath
         ? `unreal:${normalizeForId(projectPath)}`
         : `unreal:name:${unrealProjName.toLowerCase()}`;
@@ -1117,6 +1144,8 @@ export class SharedAttention {
 
     this.latestIdeTarget = cloneTarget(target);
     this.ideCursorProject = projectPath ?? null;
+    // The cursor is in one known project: focus has moved there, so any pending question ends.
+    if (projectPath) this.ambiguity = null;
     return this.applyLiveObservation(target);
   }
 
@@ -1173,11 +1202,9 @@ export class SharedAttention {
     const fileName = basename(canonProj.path);
     const projectName = fileName.replace(/\.uproject$/i, "");
     this.rememberProject(canonProj.path);
-    const holdFocus = options?.background === true && this.ambiguity !== null;
-    // A diagnosis bound to one of the pending choices (it was resolved first) answers the question.
-    if (!holdFocus && this.ambiguity?.choices.some((c) => c.projectPath === canonProj.path)) {
-      this.ambiguity = null;
-    }
+    const holdFocus = options?.background === true && this.pendingAmbiguity() !== null;
+    // Otherwise focus moves to this (already resolved) project, which ends any pending question.
+    if (!holdFocus) this.ambiguity = null;
 
     let fileCanon: string | undefined;
     let relFile: string | undefined;
@@ -1280,7 +1307,7 @@ export class SharedAttention {
     }
     if (matched && "ambiguity" in matched) {
       // Several projects fit: pin nothing and leave the question pending.
-      this.ambiguity = cloneAmbiguity(matched.ambiguity);
+      this.askAmbiguity(matched.ambiguity);
       this.emitChange();
       return null;
     }
@@ -1289,7 +1316,7 @@ export class SharedAttention {
     // A window title's name-only target that several projects share cannot be pinned as is.
     const bound = this.bindNameOnlyTarget(target);
     if ("ambiguity" in bound) {
-      this.ambiguity = cloneAmbiguity(bound.ambiguity);
+      this.askAmbiguity(bound.ambiguity);
       this.emitChange();
       return null;
     }
@@ -1331,8 +1358,9 @@ export class SharedAttention {
     const lower = clean.toLowerCase();
 
     // 0. An answer to the pending "which one?" question ("main", "the experimental one")
-    if (this.ambiguity) {
-      const choice = matchProjectChoice(this.ambiguity, clean);
+    const pending = this.pendingAmbiguity();
+    if (pending) {
+      const choice = matchProjectChoice(pending, clean);
       if (choice) {
         const target = this.registerUnrealProject(choice.projectPath, false);
         if (target) return { target };
@@ -1445,10 +1473,9 @@ export class SharedAttention {
     const match = this.matchCandidateByQuery(queryOrId);
     if (match && "ambiguity" in match) {
       // Several projects fit: switch nothing and ask which one.
-      if (!sameAmbiguity(this.ambiguity, match.ambiguity)) {
-        this.ambiguity = cloneAmbiguity(match.ambiguity);
-        this.emitChange();
-      }
+      const changed = !sameAmbiguity(this.pendingAmbiguity(), match.ambiguity);
+      this.askAmbiguity(match.ambiguity);
+      if (changed) this.emitChange();
       return {
         ok: false,
         target: null,
@@ -1569,9 +1596,10 @@ export class SharedAttention {
       };
     }
 
-    // 3. A bare answer to a pending "Which Orbit: main or experimental?" question; it pins
-    // the chosen project so the next turn keeps that choice.
-    if (this.ambiguity && matchProjectChoice(this.ambiguity, trimmed)) {
+    // 3. A bare answer to a pending "Which Orbit: main or experimental?" question (only while
+    // it is still open); it pins the chosen project so the next turn keeps that choice.
+    const pendingQuestion = this.pendingAmbiguity();
+    if (pendingQuestion && matchProjectChoice(pendingQuestion, trimmed)) {
       return this.correctionResolution(trimmed);
     }
 
