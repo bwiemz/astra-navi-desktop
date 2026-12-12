@@ -1,5 +1,6 @@
 import { createSocket } from "node:dgram";
 import { appendFile, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -190,6 +191,53 @@ async function waitForCondition(check: () => boolean, timeoutMs = 2000): Promise
     await new Promise((r) => setTimeout(r, 15));
   }
   throw new Error("Timed out waiting for condition.");
+}
+
+interface RawPostEnd {
+  /** The response's status line, or "" if none was read. */
+  statusLine: string;
+  /** What the connection ended with, if it was an error (a reset shows as ECONNRESET or EPIPE). */
+  error: string | null;
+  /** Whether every piece of the body was written before the connection went. */
+  sentAll: boolean;
+}
+
+/**
+ * Sends one request over a plain TCP connection: `head`, then the body's `pieces` with a pause
+ * before each, so that the server decides while the body is still arriving.
+ */
+async function postInPieces(
+  port: number,
+  head: string,
+  pieces: readonly string[],
+): Promise<RawPostEnd> {
+  return await new Promise((resolveEnd) => {
+    const socket = connect(port, "127.0.0.1");
+    let received = "";
+    let error: string | null = null;
+    let sentAll = false;
+    socket.setEncoding("utf8");
+    socket.on("data", (text: string) => {
+      received += text;
+    });
+    socket.on("error", (err: NodeJS.ErrnoException) => {
+      error = err.code ?? err.message;
+    });
+    socket.on("close", () => {
+      resolveEnd({ statusLine: received.split("\r\n")[0] ?? "", error, sentAll });
+    });
+    socket.on("connect", () => {
+      void (async () => {
+        socket.write(head);
+        for (const piece of pieces) {
+          await new Promise((r) => setTimeout(r, 10));
+          if (!socket.writable) return;
+          socket.write(piece);
+        }
+        sentAll = true;
+      })();
+    });
+  });
 }
 
 async function invokeDaemonRpc(
@@ -934,6 +982,44 @@ describe("Tactical Officer — Multi-Game Telemetry & Between-Fights Initiative"
 
     await controller.stop();
     initiative.dispose();
+  });
+
+  it("reads an oversized Valve GSI body to its end before refusing it, so the client gets the 413 rather than a reset", async () => {
+    // Cutting the connection while the client still sends resets it, and on Windows a reset
+    // throws away the 413 the client has not read yet ("fetch failed" on the PC).
+    const server = new ValveGsiServer({
+      port: 0,
+      authToken: "astra-gsi-strong-secret-token-0123456789",
+      onUpdate: () => undefined,
+    });
+    expect((await server.start()).ok).toBe(true);
+    const { port } = server;
+    if (port === null) throw new Error("The GSI server did not report its port.");
+    try {
+      // 320 KiB: over the 256 KiB cap, within what is read so that the refusal can be read.
+      const pieces = Array.from({ length: 5 }, () => "x".repeat(64 * 1024));
+      const bodyLength = pieces.reduce((sum, piece) => sum + piece.length, 0);
+      const head = "POST /gsi HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n";
+
+      const declared = await postInPieces(port, `${head}Content-Length: ${bodyLength}\r\n\r\n`, pieces);
+      expect(declared.statusLine).toMatch(/^HTTP\/1\.1 413 /);
+      expect(declared).toMatchObject({ error: null, sentAll: true });
+
+      const chunked = await postInPieces(port, `${head}Transfer-Encoding: chunked\r\n\r\n`, [
+        ...pieces.map((piece) => `${piece.length.toString(16)}\r\n${piece}\r\n`),
+        "0\r\n\r\n",
+      ]);
+      expect(chunked.statusLine).toMatch(/^HTTP\/1\.1 413 /);
+      expect(chunked).toMatchObject({ error: null, sentAll: true });
+
+      // What is read for a refusal is bounded: a body declared past the bound is cut off at once.
+      const huge = Array.from({ length: 40 }, () => "x".repeat(64 * 1024));
+      const cut = await postInPieces(port, `${head}Content-Length: ${40 * 64 * 1024}\r\n\r\n`, huge);
+      expect(cut.sentAll).toBe(false);
+      expect(server.getStatus().packetsRejected).toBe(3);
+    } finally {
+      await server.stop();
+    }
   });
 
   it("receives live 127.0.0.1 Sim-racing UDP packets (Forza Data Out, F1 UDP, SimHub JSON), rejects malformed frames, and holds callouts mid-corner until clean straights", async () => {

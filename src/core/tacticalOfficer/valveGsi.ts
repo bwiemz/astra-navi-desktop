@@ -32,6 +32,11 @@ import {
  */
 
 const MAX_GSI_BODY_BYTES = 256 * 1024;
+/**
+ * The most of a refused body that is read (and dropped) so that the client can read the refusal.
+ * A larger one has its connection cut at once.
+ */
+const MAX_GSI_REFUSED_BODY_BYTES = 1024 * 1024;
 const MAX_GSI_JSON_DEPTH = 12;
 const DOTA_COMBAT_WINDOW_MS = 10_000;
 
@@ -774,12 +779,18 @@ export class ValveGsiServer {
       return;
     }
 
+    // A body over the cap is refused only once it has all been read (and dropped), up to a
+    // bound. Closing the connection while the client is still sending resets it, and a reset
+    // makes the client's system throw away a refusal it has not read yet: Windows, where the
+    // games posting here mostly run, does so at once (RFC 9112 section 9.6). Past the bound the
+    // connection is cut regardless.
     const declaredLen = Number(req.headers["content-length"] ?? "0");
-    if (Number.isFinite(declaredLen) && declaredLen > MAX_GSI_BODY_BYTES) {
+    if (Number.isFinite(declaredLen) && declaredLen > MAX_GSI_REFUSED_BODY_BYTES) {
       this.reject(res, 413, "Payload too large.");
       req.destroy();
       return;
     }
+    const declaredTooLarge = Number.isFinite(declaredLen) && declaredLen > MAX_GSI_BODY_BYTES;
 
     let rawText: string;
     try {
@@ -788,12 +799,20 @@ export class ValveGsiServer {
       for await (const chunk of req) {
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         total += buf.byteLength;
-        if (total > MAX_GSI_BODY_BYTES) {
+        if (total > MAX_GSI_REFUSED_BODY_BYTES) {
           this.reject(res, 413, "Payload exceeded 256 KiB cap.");
           req.destroy();
           return;
         }
-        chunks.push(buf);
+        if (total <= MAX_GSI_BODY_BYTES) chunks.push(buf);
+      }
+      if (declaredTooLarge) {
+        this.reject(res, 413, "Payload too large.");
+        return;
+      }
+      if (total > MAX_GSI_BODY_BYTES) {
+        this.reject(res, 413, "Payload exceeded 256 KiB cap.");
+        return;
       }
       rawText = Buffer.concat(chunks).toString("utf8");
     } catch {
