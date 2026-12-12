@@ -1110,9 +1110,183 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
       input: this.inputTokens,
       output: this.outputTokens,
       held: approxTokens("x".repeat(heldChars)),
-      size: 32_768,
+      size: this.remoteContextTokens ?? 32_768,
       kept: 0,
     };
+  }
+
+  /**
+   * Conservative token estimate for wire messages + tool schemas (code/JSON averages ~3 chars/token).
+   */
+  private static estimateWireTokens(
+    messages: readonly WireMessage[],
+    tools: readonly OpenAiToolSpec[],
+  ): number {
+    let chars = 0;
+    for (const msg of messages) {
+      chars += 16;
+      if (typeof msg.content === "string") chars += msg.content.length;
+      if (typeof msg.reasoning_content === "string") chars += msg.reasoning_content.length;
+      if (Array.isArray(msg.tool_calls)) {
+        for (const tc of msg.tool_calls) {
+          chars += (tc.function?.name?.length ?? 0) + (tc.function?.arguments?.length ?? 0) + 24;
+        }
+      }
+    }
+    if (tools.length > 0) {
+      chars += JSON.stringify(tools).length;
+    }
+    return Math.ceil(chars / 3);
+  }
+
+  /**
+   * Trims `wire` in place to fit within `maxInputTokens` while keeping the system prompt,
+   * valid assistant/tool call pairings, and the active turn intact.
+   * Priority:
+   *   1. Shrink bulky older `role: "tool"` outputs.
+   *   2. Shrink bulky older `assistant` tool-call argument payloads (e.g. past `write_file` contents).
+   *   3. Drop oldest complete non-system turn groups (leaving a brief omission notice).
+   *   4. As a last resort on a giant single turn, shrink older in-turn tool outputs except the last 2.
+   */
+  private static trimWireToTokenBudget(
+    wire: WireMessage[],
+    tools: readonly OpenAiToolSpec[],
+    maxInputTokens: number,
+  ): boolean {
+    const budget = Math.max(1_024, Math.floor(maxInputTokens));
+    if (OpenAiCompatibleSession.estimateWireTokens(wire, tools) <= budget) return false;
+
+    let changed = false;
+    const lastUserIdx = (() => {
+      for (let i = wire.length - 1; i >= 0; i -= 1) {
+        if (wire[i]?.role === "user") return i;
+      }
+      return Math.max(0, wire.length - 1);
+    })();
+    const protectedFrom = Math.max(1, Math.min(lastUserIdx, wire.length - 4));
+
+    // Pass 1: Trim verbose older tool results before the protected recent tail.
+    for (let i = 1; i < protectedFrom; i += 1) {
+      const m = wire[i];
+      if (m && m.role === "tool" && typeof m.content === "string" && m.content.length > 500) {
+        m.content = `${m.content.slice(0, 260)}\n...[earlier tool output trimmed to fit context window]...`;
+        changed = true;
+      }
+    }
+    if (OpenAiCompatibleSession.estimateWireTokens(wire, tools) <= budget) return changed;
+
+    // Pass 2: Trim huge older assistant tool-call arguments & reasoning before the protected tail.
+    for (let i = 1; i < protectedFrom; i += 1) {
+      const m = wire[i];
+      if (!m || m.role !== "assistant") continue;
+      if (typeof m.reasoning_content === "string" && m.reasoning_content.length > 200) {
+        m.reasoning_content = "";
+        changed = true;
+      }
+      if (Array.isArray(m.tool_calls)) {
+        for (const tc of m.tool_calls) {
+          if (tc.function && typeof tc.function.arguments === "string" && tc.function.arguments.length > 600) {
+            tc.function.arguments = '{"_trimmed":"earlier tool arguments omitted to fit context window"}';
+            changed = true;
+          }
+        }
+      }
+    }
+    if (OpenAiCompatibleSession.estimateWireTokens(wire, tools) <= budget) return changed;
+
+    // Pass 3: Drop oldest complete turn groups (from one `user` message up to the next `user` message).
+    const startIdx = wire[0]?.role === "system" ? 1 : 0;
+    let droppedTurns = 0;
+    while (OpenAiCompatibleSession.estimateWireTokens(wire, tools) > budget) {
+      // Find the last user message so we never drop the current active turn.
+      let curLastUser = -1;
+      for (let i = wire.length - 1; i >= startIdx; i -= 1) {
+        if (wire[i]?.role === "user") {
+          curLastUser = i;
+          break;
+        }
+      }
+      if (curLastUser <= startIdx) break;
+      // Find end of oldest turn group starting at startIdx.
+      let groupEnd = startIdx + 1;
+      while (groupEnd < curLastUser && wire[groupEnd]?.role !== "user") {
+        groupEnd += 1;
+      }
+      wire.splice(startIdx, groupEnd - startIdx);
+      droppedTurns += 1;
+      changed = true;
+    }
+    if (droppedTurns > 0) {
+      wire.splice(startIdx, 0, {
+        role: "user",
+        content: `[Note: ${droppedTurns} earlier turn(s) were compacted to stay within the model context window.]`,
+      });
+    }
+    if (OpenAiCompatibleSession.estimateWireTokens(wire, tools) <= budget) return changed;
+
+    // Pass 4: Single giant turn still over budget — trim all but the latest 2 tool results in-place.
+    const toolIndices: number[] = [];
+    for (let i = startIdx; i < wire.length; i += 1) {
+      if (wire[i]?.role === "tool") toolIndices.push(i);
+    }
+    for (let k = 0; k < Math.max(0, toolIndices.length - 2); k += 1) {
+      const idx = toolIndices[k];
+      const m = idx !== undefined ? wire[idx] : undefined;
+      if (m && typeof m.content === "string" && m.content.length > 350) {
+        m.content = `${m.content.slice(0, 220)}\n...[trimmed to fit context window]...`;
+        changed = true;
+      }
+    }
+    // Also trim huge in-turn assistant tool_calls arguments except the last assistant message.
+    for (let i = startIdx; i < wire.length - 2; i += 1) {
+      const m = wire[i];
+      if (m && m.role === "assistant" && Array.isArray(m.tool_calls)) {
+        for (const tc of m.tool_calls) {
+          if (tc.function && typeof tc.function.arguments === "string" && tc.function.arguments.length > 600) {
+            tc.function.arguments = '{"_trimmed":"earlier in-turn tool arguments omitted"}';
+            changed = true;
+          }
+        }
+      }
+    }
+    return changed;
+  }
+
+  /**
+   * Prunes persisted `this.history` so future turns also stay well below the server's context window.
+   */
+  private pruneHistoryToTokenBudget(maxInputTokens: number): void {
+    const budgetChars = Math.max(3_072, Math.floor(maxInputTokens * 3) - this.systemPrompt.length);
+    const totalChars = (): number =>
+      this.history.reduce((sum, item) => sum + JSON.stringify(item).length, 0);
+    if (totalChars() <= budgetChars) return;
+
+    // Pass 1: Trim large tool results & params across all prior history entries.
+    for (let i = 0; i < this.history.length; i += 1) {
+      const item = this.history[i];
+      if (!item || item.type !== "model") continue;
+      for (const part of item.response) {
+        if (typeof part !== "object" || part.type !== "functionCall") continue;
+        const resStr = typeof part.result === "string" ? part.result : JSON.stringify(part.result ?? "");
+        if (resStr.length > 500) {
+          part.result = `${resStr.slice(0, 260)}\n...[earlier tool output trimmed to fit context window]...`;
+        }
+        const paramStr = JSON.stringify(part.params ?? {});
+        if (paramStr.length > 600) {
+          part.params = { _trimmed: "earlier tool arguments omitted to fit context window" };
+        }
+      }
+    }
+    if (totalChars() <= budgetChars) return;
+
+    // Pass 2: Drop oldest user+model turn pairs until within budget (keeping at least the latest turn).
+    while (this.history.length > 2 && totalChars() > budgetChars) {
+      if (this.history[0]?.type === "user" && this.history[1]?.type === "model") {
+        this.history.splice(0, 2);
+      } else {
+        this.history.shift();
+      }
+    }
   }
 
   async decide(
@@ -1339,41 +1513,107 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
           }
           const stepOptions: ChatSessionPromptOptions =
             req.maxTokens !== undefined ? { ...options, maxTokens: req.maxTokens } : options;
+          const activeTools = req.allowTools ? tools : [];
+          const requestedMaxTokens = stepOptions.maxTokens ?? 4096;
+
+          // Proactive pre-send context guard when server context limit is known: trim stale tool
+          // outputs / oldest turns before sending so long sessions never brick on HTTP 400.
+          if (this.remoteContextTokens !== null) {
+            const reserveOut = Math.min(requestedMaxTokens, Math.floor(this.remoteContextTokens * 0.35));
+            const targetInput = Math.max(1_024, Math.floor(this.remoteContextTokens * 0.9) - reserveOut);
+            if (OpenAiCompatibleSession.trimWireToTokenBudget(stepMessages, activeTools, targetInput)) {
+              if (stepMessages === wire) {
+                this.pruneHistoryToTokenBudget(targetInput);
+              }
+            }
+          }
+
           let attemptMessages = stepMessages;
-          for (let parseRetry = 0; parseRetry <= 2; parseRetry += 1) {
+          let contextRetries = 0;
+          let parseRetries = 0;
+          for (;;) {
+            const effectiveMaxTokens =
+              this.remoteContextTokens !== null
+                ? Math.max(
+                    512,
+                    Math.min(
+                      parseRetries > 0 ? Math.max(requestedMaxTokens, 4096) : requestedMaxTokens,
+                      Math.floor(
+                        Math.max(
+                          512,
+                          this.remoteContextTokens -
+                            OpenAiCompatibleSession.estimateWireTokens(attemptMessages, activeTools) -
+                            256,
+                        ),
+                      ),
+                    ),
+                  )
+                : parseRetries > 0
+                  ? Math.max(requestedMaxTokens, 4096)
+                  : requestedMaxTokens;
             try {
               return await this.streamOneStep(
                 attemptMessages,
-                req.allowTools ? tools : [],
-                parseRetry > 0
-                  ? { ...stepOptions, maxTokens: Math.max(stepOptions.maxTokens ?? 4096, 4096) }
-                  : stepOptions,
+                activeTools,
+                { ...stepOptions, maxTokens: effectiveMaxTokens },
                 nameMap,
               );
             } catch (err) {
               const msg = err instanceof Error ? err.message : String(err);
+              if (options.signal?.aborted) throw err;
+
+              // Recover from HTTP 400 context-window overflow (`exceed_context_size_error`, etc.):
+              // learn the exact server context limit, aggressively trim wire + history, and retry.
+              const isContextOverflow =
+                /returned HTTP 400/i.test(msg) &&
+                /exceed_context_size_error|exceeds the available context size|context_length_exceeded|maximum context length|too many tokens/i.test(
+                  msg,
+                );
+              if (isContextOverflow && contextRetries < 3) {
+                contextRetries += 1;
+                const reportedMatch =
+                  /available context size\s*\(\s*(\d+)\s*tokens?\s*\)|maximum context length is\s*(\d+)\s*tokens/i.exec(
+                    msg,
+                  );
+                const parsedLimit = Number(reportedMatch?.[1] ?? reportedMatch?.[2] ?? 0);
+                if (Number.isFinite(parsedLimit) && parsedLimit >= 1_024) {
+                  this.remoteContextTokens = parsedLimit;
+                  this.probedRemoteContext = true;
+                }
+                const knownCtx = this.remoteContextTokens ?? 16_384;
+                const shrinkRatio = Math.max(0.32, 0.7 - contextRetries * 0.14);
+                const targetInput = Math.max(
+                  1_024,
+                  Math.floor(knownCtx * shrinkRatio) - Math.min(requestedMaxTokens, Math.floor(knownCtx * 0.25)),
+                );
+                OpenAiCompatibleSession.trimWireToTokenBudget(wire, activeTools, targetInput);
+                if (attemptMessages !== wire) {
+                  OpenAiCompatibleSession.trimWireToTokenBudget(attemptMessages, activeTools, targetInput);
+                }
+                this.pruneHistoryToTokenBudget(targetInput);
+                continue;
+              }
+
+              // Recover from llama-server HTTP 500 malformed/truncated tool-call JSON parse errors.
               const isToolParseHttp500 =
                 /returned HTTP 500/i.test(msg) &&
                 /failed to parse tool call|json\.exception\.parse_error/i.test(msg);
-              if (!isToolParseHttp500 || parseRetry >= 2 || options.signal?.aborted) {
-                throw err;
+              if (isToolParseHttp500 && parseRetries < 2) {
+                parseRetries += 1;
+                attemptMessages = [
+                  ...stepMessages,
+                  {
+                    role: "user",
+                    content:
+                      "Your previous tool call failed JSON parsing (likely truncated or invalid escaping). Split large files into smaller sequential writes or emit a compact valid tool call, or reply in plain text.",
+                  },
+                ];
+                continue;
               }
-              attemptMessages = [
-                ...stepMessages,
-                {
-                  role: "user",
-                  content:
-                    "Your previous tool call failed JSON parsing (likely truncated or invalid escaping). Retry with a valid, compact tool call (split large writes into smaller pieces if needed) or answer in plain text.",
-                },
-              ];
+
+              throw err;
             }
           }
-          return this.streamOneStep(
-            attemptMessages,
-            req.allowTools ? tools : [],
-            stepOptions,
-            nameMap,
-          );
         },
         appendToolTurn: (stepResult, executions) => {
           wire.push({
