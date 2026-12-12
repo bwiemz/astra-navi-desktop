@@ -113,6 +113,11 @@ const DECISION_OPTIONS = ["Got it", "Stop watching"];
 const STOP_OPTION = "stop watching";
 const TASK_PREFIX = "watch:";
 const TRAILING_STOPS = /(?<![\s.!?])[\s.!?]+$/;
+/**
+ * A date and a time in a log line: the editor's `[2026.12.11-09.00.10:000]` prefix, or an ISO-like
+ * `2026-12-11 09:00:10`. Only a header that has one tells one run from the next.
+ */
+const HEADER_TIMESTAMP = /\d{4}[.-]\d{2}[.-]\d{2}[T\s_-]{0,3}\d{2}[.:]\d{2}[.:]\d{2}/;
 
 const SOURCE_WORDS = {
   both: "builds from Rider or Visual Studio, and from the editor while it's open",
@@ -124,7 +129,7 @@ const SOURCE_WORDS = {
 interface WatchRuntime {
   /** Run keys already taken, from either source. */
   seen: Set<string>;
-  /** Editor segments with no header line, told apart by their content. */
+  /** Editor segments whose header has no timestamp, told apart by content and position. */
   seenSegments: Set<string>;
   /** Numbers the runs that have no key of their own. */
   counter: number;
@@ -631,7 +636,11 @@ export class BuildWatchSupervisor {
     if (editor) this.safely("stop an editor log watcher", () => editor.stop());
   }
 
-  /** The run key is the segment's header line, never the log's name: a renamed log is one run. */
+  /**
+   * The run key is the segment's timestamped header line, never the log's name: a renamed log is
+   * one run. A header with no timestamp is the same text on every compile, so such a segment is
+   * told apart by its content and where it starts, and keyed by the log's mtime and a counter.
+   */
   private onEditorBuild(id: string, event: UnrealWatchedBuildEvent): void {
     const rt = this.runtimes.get(id);
     if (!rt || rt.ended || this.phase !== "running") return;
@@ -639,13 +648,14 @@ export class BuildWatchSupervisor {
     const outcome = outcomeOf(parse.status);
     if (!outcome) return;
     let runKey: string | null = null;
-    if (parse.segmentHeaderLine !== "") {
+    if (HEADER_TIMESTAMP.test(parse.segmentHeaderLine)) {
       runKey = shortHash(parse.segmentHeaderLine);
       if (rt.seen.has(runKey)) return;
       rt.seen.add(runKey);
     } else {
-      if (rt.seenSegments.has(parse.buildSegmentHash)) return;
-      rt.seenSegments.add(parse.buildSegmentHash);
+      const segment = `${parse.buildSegmentHash}:${parse.segmentStartLine}`;
+      if (rt.seenSegments.has(segment)) return;
+      rt.seenSegments.add(segment);
     }
     const firstError = firstErrorOf(parse.firstError);
     this.enqueueInBackground(async () => {
@@ -930,7 +940,7 @@ export class BuildWatchSupervisor {
             at: new Date(at).toISOString(),
             outcome,
             branch,
-            run: header !== "" ? shortHash(header) : `editor:${at}`,
+            run: HEADER_TIMESTAMP.test(header) ? shortHash(header) : `editor:${at}`,
             source: "editor",
             ...(firstError ? { firstError } : {}),
           },

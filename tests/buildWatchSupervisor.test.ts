@@ -500,6 +500,46 @@ describe("BuildWatchSupervisor", () => {
     expect(h.noteBuildResult).toHaveBeenCalledTimes(1);
   });
 
+  it("a header line with no timestamp does not make a later build look already seen", async () => {
+    const h = await harness();
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+    const id = await startWatching(h, orbit);
+    // Without the editor's timestamp prefix, the header is the same text on every compile.
+    const header = "LogLiveCoding: Display: Starting Live Coding compile.";
+    const failed = [
+      header,
+      `LogLiveCoding: Display: ${orbit.projectDir}/Source/Orbit/Foo.cpp:12:5: error: use of undeclared identifier 'Bar'`,
+      "LogLiveCoding: Display: Live coding failed",
+    ].join("\n");
+    const passed = `${failed}\n${header}\nLogLiveCoding: Display: Live coding succeeded`;
+
+    const first = await editorEvent(orbit, "Orbit.log", failed, T0 + 10);
+    expect(first.parseResult.segmentHeaderLine).toBe(header);
+    h.deliver(orbit, first);
+    await h.sup.tick();
+    // The next compile is appended to the same log.
+    const second = await editorEvent(orbit, "Orbit.log", passed, T0 + 20);
+    expect(second.parseResult.segmentHeaderLine).toBe(header);
+    h.deliver(orbit, second);
+    await h.sup.tick();
+
+    const history = h.ledger.get(id)?.history ?? [];
+    expect(history.map((r) => r.outcome)).toEqual(["failed", "passed"]);
+    // The pass carries the chain the failure opened, keyed by the log's mtime and a counter.
+    expect(history.map((r) => r.run)).toEqual([`editor:${T0 + 10}:1`, `editor:${T0 + 10}:1`]);
+
+    // The same log seen again is the same build; another compile with word-for-word the same
+    // lines, appended below it, is a new one.
+    h.deliver(orbit, second);
+    const passedAgain = `${passed}\n${header}\nLogLiveCoding: Display: Live coding succeeded`;
+    const third = await editorEvent(orbit, "Orbit.log", passedAgain, T0 + 30);
+    expect(third.parseResult.buildSegmentHash).toBe(second.parseResult.buildSegmentHash);
+    h.deliver(orbit, third);
+    await h.sup.tick();
+    expect(h.ledger.get(id)?.history.map((r) => r.outcome)).toEqual(["failed", "passed", "passed"]);
+  });
+
   it("tells editor builds with no header line apart by their content", async () => {
     const h = await harness();
     const orbit = await makeProject(h.root, "Orbit");
