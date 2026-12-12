@@ -186,6 +186,34 @@ describe("P5-3a Deliverable 1: WaylandCompositorBridge detection & registry", ()
 
     expect(resolvePerchBackend({ env: {}, platform: "win32" })).toBe("electron-bounds");
     expect(resolvePerchBackend({ env: {}, platform: "darwin" })).toBe("electron-bounds");
+    // Hyprland's and Sway's IPC are Unix sockets, which exist only on Linux. Elsewhere nothing
+    // selects one, even with a Hyprland or Sway session's variables set, so no bridge that
+    // connects to such a socket is ever made there (the live socket tests below run on Linux).
+    const linuxCompositorEnv: NodeJS.ProcessEnv = {
+      HYPRLAND_INSTANCE_SIGNATURE: "abc123_1712345678",
+      XDG_RUNTIME_DIR: "/run/user/1000",
+      SWAYSOCK: "/run/user/1000/sway-ipc.1000.42.sock",
+      WAYLAND_DISPLAY: "wayland-1",
+      XDG_SESSION_TYPE: "wayland",
+    };
+    for (const platform of ["win32", "darwin"] as const) {
+      expect(resolvePerchBackend({ env: linuxCompositorEnv, platform })).toBe("electron-bounds");
+      expect(detectWaylandCompositor(linuxCompositorEnv, platform)).toMatchObject({
+        kind: null,
+        socketPath: null,
+        eventSocketPath: null,
+      });
+      const made = defaultWaylandCompositorBridgeRegistry.createForEnvironment(
+        {
+          appId: "astra-navi-desktop",
+          title: "Astra Navi",
+          env: linuxCompositorEnv,
+          onEvent: () => undefined,
+        },
+        platform,
+      );
+      expect(made.bridge).toBeNull();
+    }
     expect(isWaylandCompositorBackend("hyprland-ipc")).toBe(true);
     expect(isWaylandCompositorBackend("sway-wlroots")).toBe(true);
     expect(isWaylandCompositorBackend("gnome-extension")).toBe(true);
@@ -283,6 +311,14 @@ describe("P5-3a Privacy Redaction Parity with KWIN_PRIVACY_FILTER", () => {
 // 3. Live Unix-Domain Socket Mock Tests — Hyprland IPC
 // ============================================================================
 
+/**
+ * Hyprland and Sway speak over Unix sockets, and run only on Linux. Windows' `net` takes no
+ * socket file for a server (a path there names a named pipe, so `listen` fails with EACCES), and
+ * the product never makes these bridges off Linux (the detection test above shows it), so the
+ * tests that stand up a live compositor socket run where one can be.
+ */
+const withUnixSocket = it.skipIf(process.platform === "win32");
+
 describe("P5-3a Hyprland IPC (.socket2.sock + .socket.sock) live Unix-socket tests", () => {
   it("strictly validates addresses and coordinates, rejecting shell and command injection", () => {
     expect(normalizeHyprlandAddress("55a1B2c3")).toBe("0x55a1b2c3");
@@ -333,7 +369,7 @@ describe("P5-3a Hyprland IPC (.socket2.sock + .socket.sock) live Unix-socket tes
     expect(parsedMonitors[1]?.bounds).toEqual({ x: 2560, y: 0, width: 1920, height: 1080 });
   });
 
-  it("streams .socket2.sock events with 0% idle polling, queries .socket.sock, moves companion, redacts private windows, handles fullscreen/monitors, and reconnects with bounded backoff", async () => {
+  withUnixSocket("streams .socket2.sock events with 0% idle polling, queries .socket.sock, moves companion, redacts private windows, handles fullscreen/monitors, and reconnects with bounded backoff", async () => {
     const dir = await makeTempDir("astra-hypr-");
     const cmdSock = join(dir, ".socket.sock");
     const evtSock = join(dir, ".socket2.sock");
@@ -613,7 +649,7 @@ describe("P5-3a Hyprland IPC (.socket2.sock + .socket.sock) live Unix-socket tes
     }
   });
 
-  it("bounds Hyprland .socket2.sock reconnect attempts cleanly when the compositor stays down", async () => {
+  withUnixSocket("bounds Hyprland .socket2.sock reconnect attempts cleanly when the compositor stays down", async () => {
     const dir = await makeTempDir("astra-hypr-backoff-");
     const cmdSock = join(dir, ".socket.sock");
     const evtSock = join(dir, ".socket2.sock");
@@ -753,7 +789,7 @@ describe("P5-3a Sway/wlroots binary i3-ipc & wlr-layer-shell live Unix-socket te
     expect(companion.usesVisualSetShape).toBe(false);
   });
 
-  it("speaks binary i3-ipc over $SWAYSOCK for GET_TREE, GET_OUTPUTS, SUBSCRIBE window events, RUN_COMMAND moves, layer sticky toggle, and privacy redaction", async () => {
+  withUnixSocket("speaks binary i3-ipc over $SWAYSOCK for GET_TREE, GET_OUTPUTS, SUBSCRIBE window events, RUN_COMMAND moves, layer sticky toggle, and privacy redaction", async () => {
     const dir = await makeTempDir("astra-sway-");
     const swaySock = join(dir, "sway-ipc.sock");
 

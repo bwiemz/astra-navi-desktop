@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -60,9 +60,30 @@ afterEach(async () => {
     if (dir) await rm(dir, { recursive: true, force: true });
   }
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
 });
 
+/**
+ * Keeps the machine's and the user's git settings out of the test's repositories, for the
+ * product's git runs as well as the test's own: they inherit this process's environment, as they
+ * do for her missions. Git for Windows' installer turns `core.autocrlf` on in its system-wide
+ * settings by default, and files merged back then came out with CRLF. The machine-wide
+ * attributes file is left out too: a `text` attribute there would convert line endings as well.
+ * The user's settings are an empty file of the test's own, not `os.devNull`: Git for Windows
+ * refuses `\\.\nul`.
+ */
+function keepMachineGitSettingsOut(): void {
+  const dir = mkdtempSync(join(tmpdir(), "astra-no-git-settings-"));
+  tempDirs.push(dir);
+  const noGitSettings = join(dir, "gitconfig");
+  writeFileSync(noGitSettings, "");
+  vi.stubEnv("GIT_CONFIG_GLOBAL", noGitSettings);
+  vi.stubEnv("GIT_CONFIG_NOSYSTEM", "1");
+  vi.stubEnv("GIT_ATTR_NOSYSTEM", "1");
+}
+
 function initTempGitRepo(repoDir: string): { baseBranch: string; initialCommit: string } {
+  keepMachineGitSettingsOut();
   const git = (args: string[]): string =>
     execFileSync("git", args, {
       cwd: repoDir,
@@ -735,6 +756,12 @@ describe("SA-7a Missions 2.0 — IsolatedWorkspaceManager git worktrees & Missio
     await mkdir(runtimeDir, { recursive: true });
     await mkdir(bareRepoDir, { recursive: true });
     await mkdir(plainDir, { recursive: true });
+
+    // Stands in Git for Windows' machine-wide settings (`core.autocrlf` on): they must not reach
+    // the test's repositories, or the files merged back below come out with CRLF.
+    const machineGitSettings = join(root, "machine-gitconfig");
+    await writeFile(machineGitSettings, "[core]\n\tautocrlf = true\n");
+    vi.stubEnv("GIT_CONFIG_SYSTEM", machineGitSettings);
 
     const { baseBranch } = initTempGitRepo(repoDir);
     execFileSync("git", ["init", "--bare"], { cwd: bareRepoDir });

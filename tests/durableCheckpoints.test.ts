@@ -30,6 +30,7 @@ import {
   type WorkflowRunCheckpoint,
 } from "../src/core/workflowRunner.ts";
 import type { CrashWorkerConfig } from "./helpers/durableCrashWorker.ts";
+import { howItEnded, type ChildEnd } from "./helpers/killedChild.ts";
 
 const execFileAsync = promisify(execFile);
 const WORKER_SCRIPT = join(import.meta.dirname, "helpers", "durableCrashWorker.ts");
@@ -67,12 +68,14 @@ interface WorkerSummary {
 
 /**
  * Spawns a real child Node subprocess executing the crash worker, waits until stdout emits
- * `waitForMarker`, and then immediately kills the child with a real OS `SIGKILL`.
+ * `waitForMarker`, and then immediately kills the child with a real OS `SIGKILL`. `howItEnded`
+ * on the result says "killed" only for that kill: on Windows a kill shows exit code 1 and no
+ * signal, and the worker marks every end of its own.
  */
 async function spawnAndSigkillAtMarker(
   config: CrashWorkerConfig,
   waitForMarker: string,
-): Promise<{ pid: number; signal: NodeJS.Signals | null; exitCode: number | null; stdout: string; stderr: string }> {
+): Promise<ChildEnd & { pid: number; stderr: string }> {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [WORKER_SCRIPT], {
       env: {
@@ -127,7 +130,7 @@ async function spawnAndSigkillAtMarker(
 
     child.on("exit", (code, signal) => {
       clearTimeout(timeout);
-      resolve({ pid, signal, exitCode: code, stdout, stderr });
+      resolve({ pid, signal, code, stdout, stderr });
     });
   });
 }
@@ -227,7 +230,7 @@ describe("Live SIGKILL crash-recovery physical tests (real Node subprocesses)", 
       "READY_FOR_SIGKILL:BEFORE_EXTERNAL_EFFECT",
     );
 
-    expect(crash.signal).toBe("SIGKILL");
+    expect(howItEnded(crash)).toBe("killed");
 
     // Inspect raw durable state file immediately after SIGKILL:
     // Step 0 must be `verified_done`, Step 1 must ALREADY be fenced as `in_flight_external`,
@@ -317,7 +320,7 @@ describe("Live SIGKILL crash-recovery physical tests (real Node subprocesses)", 
       "READY_FOR_SIGKILL:AFTER_EXTERNAL_EFFECT",
     );
 
-    expect(crash.signal).toBe("SIGKILL");
+    expect(howItEnded(crash)).toBe("killed");
 
     // Immediately after SIGKILL: external ledger ALREADY has 1 receipt from Child 1,
     // while durable checkpoint STILL shows Step 2 as `in_flight_external` (unverified!).
@@ -426,7 +429,7 @@ describe("Live SIGKILL crash-recovery physical tests (real Node subprocesses)", 
       "READY_FOR_SIGKILL:INDETERMINATE",
     );
 
-    expect(crash.signal).toBe("SIGKILL");
+    expect(howItEnded(crash)).toBe("killed");
 
     // Restart with no probe registered for `unregistered_opaque_provider`:
     // MUST escalate to `waiting_approval` and NEVER blindly retry!
@@ -526,7 +529,7 @@ describe("Live SIGKILL crash-recovery physical tests (real Node subprocesses)", 
       },
       "READY_FOR_SIGKILL:INDETERMINATE",
     );
-    expect(crash.signal).toBe("SIGKILL");
+    expect(howItEnded(crash)).toBe("killed");
 
     const waiting = await spawnResumeWorker({
       mode: "resume",
