@@ -3935,7 +3935,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       model: input.model,
       messages: effectiveMessages,
       temperature: input.options.temperature ?? 0.7,
-      max_tokens: input.options.maxTokens ?? 1024,
+      max_tokens: input.options.maxTokens ?? 4096,
       stream: true,
     };
     if (input.options.topP !== undefined) bodyPayload["top_p"] = input.options.topP;

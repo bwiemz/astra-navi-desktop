@@ -1339,8 +1339,37 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
           }
           const stepOptions: ChatSessionPromptOptions =
             req.maxTokens !== undefined ? { ...options, maxTokens: req.maxTokens } : options;
+          let attemptMessages = stepMessages;
+          for (let parseRetry = 0; parseRetry <= 2; parseRetry += 1) {
+            try {
+              return await this.streamOneStep(
+                attemptMessages,
+                req.allowTools ? tools : [],
+                parseRetry > 0
+                  ? { ...stepOptions, maxTokens: Math.max(stepOptions.maxTokens ?? 4096, 4096) }
+                  : stepOptions,
+                nameMap,
+              );
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              const isToolParseHttp500 =
+                /returned HTTP 500/i.test(msg) &&
+                /failed to parse tool call|json\.exception\.parse_error/i.test(msg);
+              if (!isToolParseHttp500 || parseRetry >= 2 || options.signal?.aborted) {
+                throw err;
+              }
+              attemptMessages = [
+                ...stepMessages,
+                {
+                  role: "user",
+                  content:
+                    "Your previous tool call failed JSON parsing (likely truncated or invalid escaping). Retry with a valid, compact tool call (split large writes into smaller pieces if needed) or answer in plain text.",
+                },
+              ];
+            }
+          }
           return this.streamOneStep(
-            stepMessages,
+            attemptMessages,
             req.allowTools ? tools : [],
             stepOptions,
             nameMap,
@@ -1389,7 +1418,7 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
       model: this.config.model.trim(),
       messages,
       temperature: options.temperature ?? 0.7,
-      max_tokens: options.maxTokens ?? 1024,
+      max_tokens: options.maxTokens ?? 4096,
       stream: true,
     };
     if (options.topP !== undefined) bodyPayload["top_p"] = options.topP;
