@@ -161,9 +161,11 @@ describe("Settings: Encrypted LAN Sync Pairing UI (real page + real AstraDaemons
     expect(settings.isShown("sync-local-identity-row")).toBe(true);
     expect(settings.text("sync-local-node-id")).toMatch(/^desktop-[0-9a-f]{32}$/);
     expect(settings.text("sync-local-fingerprint")).toMatch(/^[0-9a-f]{16}$/);
-    // Zero private keys or PEM headers exposed anywhere in the rendered page.
-    expect(settings.section("sec-memory").text()).not.toContain("PRIVATE KEY");
-    expect(settings.section("sec-memory").text()).not.toContain("BEGIN PUBLIC KEY");
+    // Zero private keys or PEM headers exposed anywhere in the rendered page. Read once: working
+    // out what a whole section shows is the slowest reading the page has.
+    const memorySectionText = settings.section("sec-memory").text();
+    expect(memorySectionText).not.toContain("PRIVATE KEY");
+    expect(memorySectionText).not.toContain("BEGIN PUBLIC KEY");
   }, 60_000);
 
   it("generates a pairing code in Settings UI, confirms incoming peer after fingerprint check, syncs memories, and unpairs cleanly", async () => {

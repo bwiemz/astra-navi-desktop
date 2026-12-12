@@ -960,4 +960,95 @@ describe("OpenAI-compatible live HTTP server streaming, tool calling & LocalEngi
     expect(calls[1]?.max_tokens).toBe(4096);
     expect(calls[1]?.messages?.at(-1)?.content).toContain("failed JSON parsing");
   });
+
+  it("recovers from HTTP 400 exceed_context_size_error by pruning bulky tool outputs, updating meter().size, and keeping subsequent turns unbricked", async () => {
+    const sentPayloads: {
+      max_tokens?: number;
+      messages?: { role: string; content: string | null }[];
+    }[] = [];
+    let overflowOnce = true;
+
+    const session = new OpenAiCompatibleSession(
+      {
+        provider: "openai-compatible",
+        preset: "custom",
+        baseUrl: "http://127.0.0.1:8088/v1",
+        model: "Qwen3.8-27B-UD-Q4_K_M",
+        apiKey: "",
+      },
+      "You are Astra.",
+      (async (_u: string | URL | Request, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as (typeof sentPayloads)[number];
+        sentPayloads.push(body);
+        if (overflowOnce) {
+          overflowOnce = false;
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: 400,
+                message:
+                  "request (49256 tokens) exceeds the available context size (49152 tokens), try increasing it",
+                type: "exceed_context_size_error",
+              },
+            }),
+            { status: 400, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: "Compacted and continued cleanly." } }] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as typeof fetch,
+    );
+
+    // Seed bloated multi-turn history with huge earlier tool outputs (~180K chars > 49,152 tokens)
+    const hugeToolResult = "LOG_LINE_".repeat(12_000); // ~108 KB
+    session.setChatHistory([
+      { type: "system", text: "You are Astra." },
+      { type: "user", text: "Inspect websockets source" },
+      {
+        type: "model",
+        response: [
+          {
+            type: "functionCall",
+            name: "remote",
+            params: { machine: "lab-build", command: "cat websockets.py", huge: "X".repeat(20_000) },
+            result: hugeToolResult,
+          },
+          "Inspected websockets.",
+        ],
+      },
+      { type: "user", text: "Build server.py" },
+      {
+        type: "model",
+        response: [
+          {
+            type: "functionCall",
+            name: "write_file",
+            params: { path: "server.py", content: "A".repeat(40_000) },
+            result: hugeToolResult,
+          },
+          "Server deployed.",
+        ],
+      },
+    ]);
+
+    const reply1 = await session.prompt("Now build the Flutter client");
+    expect(reply1).toContain("Compacted and continued cleanly.");
+    expect(sentPayloads).toHaveLength(2);
+    // Learned exact server context limit from the 400 payload
+    expect(session.meter().size).toBe(49_152);
+    // Retried payload MUST be drastically smaller than the initial bloated payload
+    const initialSize = JSON.stringify(sentPayloads[0]?.messages).length;
+    const retriedSize = JSON.stringify(sentPayloads[1]?.messages).length;
+    expect(retriedSize).toBeLessThan(initialSize * 0.25);
+    expect(sentPayloads[1]?.messages?.[0]?.role).toBe("system");
+    expect(sentPayloads[1]?.messages?.at(-1)?.content).toContain("Now build the Flutter client");
+
+    // Subsequent turn stays proactively slim without triggering another overflow!
+    const reply2 = await session.prompt("Run integration tests");
+    expect(reply2).toContain("Compacted and continued cleanly.");
+    expect(sentPayloads).toHaveLength(3);
+    expect(JSON.stringify(sentPayloads[2]?.messages).length).toBeLessThan(20_000);
+  });
 });

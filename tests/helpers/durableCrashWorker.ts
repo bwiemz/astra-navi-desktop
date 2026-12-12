@@ -5,6 +5,9 @@
  * against a temporary state file and external receipt ledger so the parent test can issue a real
  * OS `process.kill(child.pid, "SIGKILL")` at exact pre-side-effect and post-side-effect fence
  * points, then launch a completely fresh child Node process to prove crash recovery.
+ *
+ * Whenever it ends by itself it writes one more line (`markOwnExit`), so the parent can tell its
+ * kill from an own exit on Windows too, where a killed child shows exit code 1 and no signal.
  */
 import { appendFileSync, closeSync, fsyncSync, openSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
@@ -16,6 +19,9 @@ import {
 } from "../../src/core/durableCheckpoints.ts";
 import { WorkflowRecorder } from "../../src/core/workflowRecorder.ts";
 import { WorkflowRunner } from "../../src/core/workflowRunner.ts";
+import { markOwnExit } from "./killedChild.ts";
+
+markOwnExit();
 
 export interface CrashWorkerConfig {
   mode:
@@ -41,6 +47,18 @@ export interface CrashWorkerConfig {
     output?: string;
     note?: string;
   };
+}
+
+/**
+ * Waits at a crash point for the parent's kill. A promise that never settles does not keep Node
+ * running: with nothing else pending the worker would end by itself the moment it reported the
+ * point, racing the kill, and an end of its own is not the crash these tests mean. The timer
+ * keeps it alive for the kill; it is bounded so that a worker whose parent has gone still ends
+ * (as an own exit, which the parent would report as not killed).
+ */
+function waitToBeKilled(): Promise<never> {
+  setTimeout(() => undefined, 60_000);
+  return new Promise<never>(() => undefined);
 }
 
 function appendFlushedLine(filePath: string, payload: Record<string, unknown>): void {
@@ -124,12 +142,12 @@ async function main(): Promise<void> {
           // Durable `in_flight_external` fence is already flushed on disk before stepExecutor runs.
           // Signal the parent test to SIGKILL us BEFORE any external side effect happens.
           process.stdout.write("READY_FOR_SIGKILL:BEFORE_EXTERNAL_EFFECT\n");
-          await new Promise<never>(() => undefined);
+          await waitToBeKilled();
         }
 
         if (config.mode === "crash_indeterminate_before_verify") {
           process.stdout.write("READY_FOR_SIGKILL:INDETERMINATE\n");
-          await new Promise<never>(() => undefined);
+          await waitToBeKilled();
         }
 
         // Execute the REAL external side effect: append 1 unique receipt line to the external ledger.
@@ -153,7 +171,7 @@ async function main(): Promise<void> {
           // External side effect is now permanently committed in `ledgerPath`, BEFORE
           // `markExternalVerified` writes the durable completion checkpoint!
           process.stdout.write("READY_FOR_SIGKILL:AFTER_EXTERNAL_EFFECT\n");
-          await new Promise<never>(() => undefined);
+          await waitToBeKilled();
         }
 
         return {

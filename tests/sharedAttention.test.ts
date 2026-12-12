@@ -11,6 +11,7 @@ import {
   parseUnrealEditorWindowTitle,
   PROJECT_QUESTION_LIFETIME_MS,
   SharedAttention,
+  type SharedAttentionOptions,
 } from "../src/core/sharedAttention.ts";
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -26,6 +27,18 @@ async function makeTempDir(prefix: string): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), prefix));
   cleanups.push(() => rm(dir, { recursive: true, force: true }));
   return dir;
+}
+
+/**
+ * Shared Attention keeping its state in a file under the test's folder. A pin, a correction and an
+ * unpin each start a save nobody waits for, so a test can end with one under way; its folder is
+ * removed only once that save is done. Removed under it, the save failed on a Windows PC (its
+ * beside file went before the rename), and here the removal fails instead.
+ */
+function savingAttention(options: SharedAttentionOptions): SharedAttention {
+  const attn = new SharedAttention(options);
+  cleanups.push(() => attn.whenSaved());
+  return attn;
 }
 
 describe("SharedAttention (no-broad-screen-capture structured focus + pin/correct)", () => {
@@ -158,7 +171,7 @@ describe("SharedAttention (no-broad-screen-capture structured focus + pin/correc
     await writeFile(cppFile, "int Health = 100;\n", "utf8");
 
     const stateFile = join(ws, "prefs", "shared-attention.json");
-    const attn = new SharedAttention({ allowedWorkspaces: [ws], stateFilePath: stateFile });
+    const attn = savingAttention({ allowedWorkspaces: [ws], stateFilePath: stateFile });
 
     attn.observeActiveWindow({ app: "UnrealEditor", title: "ResonantTest - Unreal Editor" });
     attn.observeIdeCursor({
@@ -200,7 +213,7 @@ describe("SharedAttention (no-broad-screen-capture structured focus + pin/correc
     // Verify durable persistence via writeFileDurably
     await attn.save();
     expect(existsSync(stateFile)).toBe(true);
-    const reloaded = new SharedAttention({ allowedWorkspaces: [ws], stateFilePath: stateFile });
+    const reloaded = savingAttention({ allowedWorkspaces: [ws], stateFilePath: stateFile });
     await reloaded.load();
     expect(reloaded.getState().pinnedTarget?.projectPath).toBe(projB);
 
@@ -211,6 +224,23 @@ describe("SharedAttention (no-broad-screen-capture structured focus + pin/correc
     attn.observeActiveWindow({ app: "Terminal", title: "bash" });
     expect(attn.getState().current?.app).toBe("Terminal");
     await attn.save();
+  });
+
+  it("whenSaved settles once the save a pin started is written, without saving again", async () => {
+    const ws = await makeTempDir("astra-shared-attn-saved-");
+    const proj = join(ws, "Comet.uproject");
+    await writeFile(proj, "{}", "utf8");
+    const stateFile = join(ws, "prefs", "shared-attention.json");
+    const attn = savingAttention({ allowedWorkspaces: [ws], stateFilePath: stateFile });
+    await attn.whenSaved();
+    expect(existsSync(stateFile)).toBe(false);
+
+    expect(attn.resolveDeicticThis("pin this").pinned).toBe(true);
+    await attn.whenSaved();
+    expect(existsSync(stateFile)).toBe(true);
+    const reloaded = savingAttention({ allowedWorkspaces: [ws], stateFilePath: stateFile });
+    await reloaded.load();
+    expect(reloaded.getState().pinnedTarget?.projectPath).toBe(canon(proj));
   });
 });
 
@@ -300,7 +330,7 @@ describe("SharedAttention with two projects of the same name", () => {
   it("turns the user's answer into a pin that the next turn, a fresh window event, and a restart keep", async () => {
     const { ws, mainProj } = await makeSameNameProjects("astra-same-name-pin-");
     const stateFile = join(ws, "prefs", "shared-attention.json");
-    const attn = new SharedAttention({ allowedWorkspaces: [ws], stateFilePath: stateFile });
+    const attn = savingAttention({ allowedWorkspaces: [ws], stateFilePath: stateFile });
     attn.observeActiveWindow(ORBIT_TITLE);
     expect(attn.resolveDeicticThis("what failed?").resolved).toBe(false);
 
@@ -327,7 +357,7 @@ describe("SharedAttention with two projects of the same name", () => {
     });
 
     await attn.save();
-    const reloaded = new SharedAttention({ allowedWorkspaces: [ws], stateFilePath: stateFile });
+    const reloaded = savingAttention({ allowedWorkspaces: [ws], stateFilePath: stateFile });
     await reloaded.load();
     expect(reloaded.observeActiveWindow(ORBIT_TITLE)?.projectPath).toBe(mainProj);
     expect(reloaded.getState().ambiguity).toBeNull();
@@ -480,7 +510,7 @@ describe("SharedAttention with two projects of the same name", () => {
       }),
       "utf8",
     );
-    const attn = new SharedAttention({ allowedWorkspaces: [ws], stateFilePath: stateFile });
+    const attn = savingAttention({ allowedWorkspaces: [ws], stateFilePath: stateFile });
     await attn.load();
     const res = attn.resolveDeicticThis("what failed?");
     expect(res.resolved).toBe(false);
@@ -602,7 +632,7 @@ describe("SharedAttention with two projects of the same name", () => {
     const { ws } = await makeSameNameProjects("astra-same-name-expired-");
     const stateFile = join(ws, "prefs", "shared-attention.json");
     let nowMs = Date.parse("2026-12-11T10:00:00.000Z");
-    const attn = new SharedAttention({
+    const attn = savingAttention({
       allowedWorkspaces: [ws],
       stateFilePath: stateFile,
       now: () => new Date(nowMs),
@@ -618,7 +648,7 @@ describe("SharedAttention with two projects of the same name", () => {
     expect(attn.getState().pinnedTarget).toBeNull();
     await attn.save();
     expect(existsSync(stateFile)).toBe(true);
-    const reloaded = new SharedAttention({ allowedWorkspaces: [ws], stateFilePath: stateFile });
+    const reloaded = savingAttention({ allowedWorkspaces: [ws], stateFilePath: stateFile });
     await reloaded.load();
     expect(reloaded.getState().pinnedTarget).toBeNull();
   });

@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, lstatSync, readFileSync, readlinkSync } from "node:fs";
-import { isAbsolute, join, parse, relative, resolve, win32 } from "node:path";
+import { isAbsolute, join, parse, relative, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const MAX_OUTPUT_CHARS = 32 * 1024;
@@ -246,6 +246,14 @@ function hasLeadingDashSegment(rel: string): boolean {
   return rel.split("/").some((seg) => !seg || seg === "." || seg === ".." || seg.startsWith("-"));
 }
 
+/**
+ * A canonical path names a real file the way the system does: `C:\Users\…` on Windows, as
+ * `join`, `dirname` and `Uri.fsPath` give it, not `C:/Users/…`. The walk itself works on `/`.
+ */
+function withSystemSeparators(path: string): string {
+  return sep === "\\" ? path.replace(/\//g, "\\") : path;
+}
+
 export function resolveCanonicalSync(inputPath: string): { path: string; loop: boolean } {
   const clean = decodeFileUriInput(inputPath).replace(/\\/g, "/");
   if (!isAbsolute(clean)) return { path: clean, loop: false };
@@ -303,12 +311,12 @@ export function resolveCanonicalSync(inputPath: string): { path: string; loop: b
     }
     if (st.isSymbolicLink()) {
       hops += 1;
-      if (hops > 64) return { path: candidate, loop: true };
+      if (hops > 64) return { path: withSystemSeparators(candidate), loop: true };
       let rawTarget: string;
       try {
         rawTarget = readlinkSync(candidate);
       } catch {
-        return { path: candidate, loop: true };
+        return { path: withSystemSeparators(candidate), loop: true };
       }
       const targetNorm = rawTarget.replace(/\\/g, "/");
       const targetRoot = parse(targetNorm).root;
@@ -345,7 +353,7 @@ export function resolveCanonicalSync(inputPath: string): { path: string; loop: b
     }
   }
 
-  return { path: buildPath(resolvedSegs), loop: false };
+  return { path: withSystemSeparators(buildPath(resolvedSegs)), loop: false };
 }
 
 function normCompare(p: string): string {

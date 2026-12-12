@@ -73,6 +73,7 @@ import {
   WORKSHOP_PACK_INSTALL_RECORD_FILE,
   WORKSHOP_PACK_SIGNATURE_FILE,
 } from "../src/core/workshopPack.ts";
+import { listenLocal, localIpcPath } from "./helpers/localIpc.ts";
 
 const cleanups: Array<() => Promise<void>> = [];
 
@@ -291,7 +292,9 @@ describe("Phase 1 O-1a: Live Read-Only SemanticBridge Stack & Auto-Wired IdeBrid
     await mkdir(manifestDir, { recursive: true });
     await writeFile(join(manifestDir, `${NATIVE_HOST_NAME}.json`), "{}", "utf8");
 
-    const domSock = join(homeDir, "dom.sock");
+    // A named pipe on Windows, where listening on a socket file's path fails (EACCES) and the
+    // test waited for `listening` until it timed out; the product's own default there is a pipe.
+    const domSock = localIpcPath(homeDir, "dom");
     const domServer = createServer((conn) => {
       conn.on("data", (chunk: Buffer) => {
         const { messages } = decodeNativeMessages(chunk);
@@ -306,7 +309,7 @@ describe("Phase 1 O-1a: Live Read-Only SemanticBridge Stack & Auto-Wired IdeBrid
         }
       });
     });
-    await new Promise<void>((res) => domServer.listen(domSock, res));
+    await listenLocal(domServer, domSock);
     cleanups.push(() => new Promise<void>((res) => domServer.close(() => res())));
 
     const stateFile = join(homeDir, "ide-bridge.json");

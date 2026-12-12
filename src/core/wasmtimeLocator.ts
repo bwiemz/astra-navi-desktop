@@ -3,7 +3,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { constants as fsConstants, statSync } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, join, win32 } from "node:path";
+import { isAbsolute as isAbsoluteOnThisMachine, posix, win32 } from "node:path";
 import { openNoFollow } from "./noFollowOpen.ts";
 import { isNetworkPath } from "./pathIdentity.ts";
 import { withoutSecrets } from "./secrets.ts";
@@ -158,11 +158,24 @@ function hasControlChars(candidate: string): boolean {
 function isAbsoluteForPlatform(candidate: string, platform: NodeJS.Platform): boolean {
   if (!candidate || hasControlChars(candidate)) return false;
   if (isUncOrNetworkPath(candidate)) return false;
-  return platform === "win32" ? win32.isAbsolute(candidate) : isAbsolute(candidate);
+  return platform === "win32" ? win32.isAbsolute(candidate) : posix.isAbsolute(candidate);
+}
+
+/**
+ * Whether `candidate` can name a file on this machine's disk: an explicit path, or a binary about
+ * to be started. It may follow the requested platform's rules or this machine's own (the bare
+ * `isAbsolute` is the host's): provisioning another platform's binary here hands over its real
+ * path on this disk, such as `C:\...\linux-x64\wasmtime` on Windows. Paths this module builds
+ * from PATH, a home or an app folder keep to the requested platform's rules alone.
+ */
+function isAbsoluteLocalFile(candidate: string, platform: NodeJS.Platform): boolean {
+  if (isAbsoluteForPlatform(candidate, platform)) return true;
+  if (!candidate || hasControlChars(candidate) || isUncOrNetworkPath(candidate)) return false;
+  return isAbsoluteOnThisMachine(candidate);
 }
 
 function joinForPlatform(platform: NodeJS.Platform, ...parts: string[]): string {
-  return platform === "win32" ? win32.join(...parts) : join(...parts);
+  return platform === "win32" ? win32.join(...parts) : posix.join(...parts);
 }
 
 function defaultIsRegularFile(candidate: string): boolean {
@@ -193,7 +206,7 @@ export function buildScrubbedProbeEnv(
   out["LANG"] = "C.UTF-8";
   out["LC_ALL"] = "C.UTF-8";
   const tmpVal = env["TMPDIR"];
-  if (typeof tmpVal === "string" && isAbsolute(tmpVal) && !hasControlChars(tmpVal)) {
+  if (typeof tmpVal === "string" && posix.isAbsolute(tmpVal) && !hasControlChars(tmpVal)) {
     out["TMPDIR"] = tmpVal;
   }
   return out;
@@ -386,7 +399,7 @@ export async function verifyWasmtimeBinaryPreSpawn(
   options: WasmtimePreSpawnCheckOptions = {},
 ): Promise<WasmtimePreSpawnCheckResult> {
   const platform = options.platform ?? process.platform;
-  if (!binaryPath || !isAbsoluteForPlatform(binaryPath, platform)) {
+  if (!binaryPath || !isAbsoluteLocalFile(binaryPath, platform)) {
     return {
       ok: false,
       sha256: null,
@@ -793,7 +806,7 @@ export function resolveWasmtimeCandidate(
         checkedCandidates,
       };
     }
-    if (!isAbsoluteForPlatform(explicitRaw, platform)) {
+    if (!isAbsoluteLocalFile(explicitRaw, platform)) {
       return {
         ok: false,
         source: "explicit",
@@ -1332,7 +1345,7 @@ export function resolveAstraWasmHostCandidate(
         checkedCandidates,
       };
     }
-    if (!isAbsoluteForPlatform(explicitRaw, platform)) {
+    if (!isAbsoluteLocalFile(explicitRaw, platform)) {
       return {
         ok: false,
         source: "explicit",

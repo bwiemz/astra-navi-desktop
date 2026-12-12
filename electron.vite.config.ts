@@ -1,8 +1,19 @@
 import { resolve } from "node:path";
 import { defineConfig } from "electron-vite";
 
+/**
+ * PostCSS settings given here, so that Vite looks for no PostCSS config file. The project has
+ * none, and on Windows Vite's search for one never reaches the folder it should stop at (it
+ * compares `C:/…` with `C:\…`), so every build walked from its root up to the drive's, through
+ * the user's profile, and would have loaded a `postcss.config.*`, a `.postcssrc` or a
+ * `package.json` "postcss" field it found above the checkout. Empty settings are what an
+ * unsuccessful search gives, so the output is the same.
+ */
+const css = { postcss: {} };
+
 export default defineConfig({
   main: {
+    css,
     build: {
       outDir: "out",
       emptyOutDir: false,
@@ -16,6 +27,7 @@ export default defineConfig({
     },
   },
   preload: {
+    css,
     plugins: [
       {
         name: "assert-self-contained-sandboxed-preloads",
@@ -55,6 +67,7 @@ export default defineConfig({
   },
   renderer: {
     root: resolve(import.meta.dirname, "src/renderer"),
+    css,
     build: {
       target: "esnext",
       rollupOptions: {

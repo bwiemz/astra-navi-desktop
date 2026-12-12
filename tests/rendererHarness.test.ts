@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
+import type { Element } from "happy-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { openSettingsPage, type SettingsPage } from "./helpers/rendererHarness.ts";
 
@@ -80,5 +81,25 @@ describe("the renderer harness keeps a page to itself", () => {
     const settings = await openSettingsPage();
     page = settings;
     expect(settings.isShown("sec-senses")).toBe(true);
+  });
+
+  it("reads what a section shows judging each element once, not its whole chain again for each", async () => {
+    const settings = await openSettingsPage();
+    page = settings;
+    const section = settings.byId("sec-memory");
+    const inside = section.querySelectorAll("*").length;
+    let chain = 0;
+    for (let node: Element | null = section; node !== null; node = node.parentElement) chain += 1;
+    // Each style reading starts afresh (the harness resets happy-dom's cache first), so how
+    // many there are is what the reading costs: judging every element's chain again took 2 s
+    // for this section on Linux, and pushed a page test past 60 s on a busy Windows PC.
+    const styles = vi.spyOn(settings.window, "getComputedStyle");
+    try {
+      expect(settings.section("sec-memory").text()).toContain("Sync");
+      expect(styles.mock.calls.length).toBeGreaterThan(0);
+      expect(styles.mock.calls.length).toBeLessThanOrEqual(chain + inside);
+    } finally {
+      styles.mockRestore();
+    }
   });
 });
