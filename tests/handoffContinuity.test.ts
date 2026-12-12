@@ -949,7 +949,7 @@ describe("Live HTTPS Station R-5 E2E: Handoff Continuity, Biometric Step-Up (<= 
       file: join(inboxDir, "mission-inbox.json"),
       answerApproval: (approvalId, allowed) => {
         settledApprovals.push(`${approvalId}:${String(allowed)}`);
-        return true;
+        return "settled";
       },
     });
     await inboxStore.upsertTask({

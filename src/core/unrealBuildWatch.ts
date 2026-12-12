@@ -2,20 +2,18 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readdirSync, statSync, watch, type FSWatcher } from "node:fs";
 import { open } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import type { ProjectAmbiguity } from "../shared/sharedAttention.ts";
 import {
   isPathInsideWorkspace,
   resolveCanonicalPathSync,
   type IdeBridgeServer,
   type IdeOpenLocationResponse,
 } from "./ideBridge.ts";
-import type {
-  ProactiveEvaluationResult,
-  ProactiveTuningEngine,
-} from "./proactiveTuning.ts";
+import type { ProactiveEvaluationResult, ProactiveTuningEngine } from "./proactiveTuning.ts";
 import { withoutSecrets } from "./secrets.ts";
 import {
   discoverUnrealProjectsInRoots,
-  findEnclosingUnrealProject,
+  resolveAmongProjects,
   type SharedAttention,
 } from "./sharedAttention.ts";
 
@@ -35,7 +33,10 @@ export const MAX_UNREAL_LOG_TAIL_BYTES = 2 * 1024 * 1024;
  * Reads at most the trailing `maxBytes` (default 2 MiB) of a UE5 build log so multi-hundred-MB
  * `Saved/Logs/*.log` files never spike memory. When seeking mid-file, skips any partial first line.
  */
-async function readLogTail(filePath: string, maxBytes = MAX_UNREAL_LOG_TAIL_BYTES): Promise<string> {
+async function readLogTail(
+  filePath: string,
+  maxBytes = MAX_UNREAL_LOG_TAIL_BYTES,
+): Promise<string> {
   const fh = await open(filePath, "r");
   try {
     const info = await fh.stat();
@@ -103,6 +104,12 @@ export interface DetectUnrealProjectContext {
   allowedWorkspaces?: readonly string[];
 }
 
+/** One project, none, or several that nothing tells apart (ask the user; act on none). */
+export type UnrealProjectResolution =
+  | { status: "resolved"; project: UnrealProjectInfo }
+  | { status: "ambiguous"; ambiguity: ProjectAmbiguity }
+  | { status: "none" };
+
 export interface UnrealWatchedBuildEvent {
   project: UnrealProjectInfo;
   logFile: string;
@@ -146,6 +153,8 @@ export interface UnrealRedBuildDiagnosis {
   summary: string;
   watcher?: UnrealBuildWatcher;
   reason?: string;
+  /** With `reason: "ambiguous_project"`: the projects to choose between; nothing was acted on. */
+  ambiguity?: ProjectAmbiguity;
 }
 
 // ---------- Log Cleaning & Build Segment Extraction ----------
@@ -188,8 +197,7 @@ const MSVC_ERROR_RE =
   /^(.+?\.(?:cpp|cc|cxx|c|h|hpp|inl|ixx|cs))\((\d+)(?:,(\d+))?\)\s*:\s*(?:fatal\s+)?error(?:\s+([A-Z]+\d+))?\s*:\s*(.+)$/i;
 
 // UHT: `Source/MyGame/PlayerHealth.h(18): Error: Unrecognized type ...` or `Error: path.h(18) : ...`
-const UHT_PREFIX_ERROR_RE =
-  /^Error:\s+(.+?\.(?:h|hpp|inl))\((\d+)(?:,(\d+))?\)\s*:\s*(.+)$/i;
+const UHT_PREFIX_ERROR_RE = /^Error:\s+(.+?\.(?:h|hpp|inl))\((\d+)(?:,(\d+))?\)\s*:\s*(.+)$/i;
 
 // Clang / GCC: `/abs/or/rel/PlayerHealth.cpp:14:9: error: use of undeclared identifier 'MaxShield'`
 const CLANG_ERROR_RE =
@@ -321,7 +329,10 @@ export function parseUnrealBuildLog(
     }
 
     if (SUMMARY_NOISE_RE.test(trimmed)) {
-      if (!summaryLine || /Failed\s+to\s+produce\s+item|BUILD\s+FAILED|Result:\s*Failed/i.test(trimmed)) {
+      if (
+        !summaryLine ||
+        /Failed\s+to\s+produce\s+item|BUILD\s+FAILED|Result:\s*Failed/i.test(trimmed)
+      ) {
         summaryLine = withoutSecrets(trimmed).slice(0, 300);
       }
       if (RED_STATUS_RE.test(trimmed)) sawRedStatus = true;
@@ -492,79 +503,76 @@ function makeProjectInfo(
 }
 
 /**
- * Identifies the active Unreal `.uproject` from Shared Attention (active Unreal Editor
- * window title or pinned target), open `IdeBridgeServer` workspaces, or allowed workspace roots.
+ * Identifies the active Unreal `.uproject` from Shared Attention (pinned target, active Unreal
+ * Editor window title, or a recently focused target), open `IdeBridgeServer` workspaces, or
+ * allowed workspace roots. When several projects fit and no pin, verified IDE association, or
+ * unique workspace match decides, the result is `ambiguous` with every candidate; it never falls
+ * back to the first match.
  */
-export function detectActiveUnrealProject(
+export function resolveActiveUnrealProject(
   ctx: DetectUnrealProjectContext,
-): UnrealProjectInfo | null {
-  const allowed = (ctx.allowedWorkspaces ?? []).map((w) => resolveCanonicalPathSync(resolve(w)).path);
+): UnrealProjectResolution {
+  const none: UnrealProjectResolution = { status: "none" };
+  const allowed = (ctx.allowedWorkspaces ?? []).map(
+    (w) => resolveCanonicalPathSync(resolve(w)).path,
+  );
   const isAllowed = (p: string): boolean =>
     allowed.length === 0 || allowed.some((root) => isPathInsideWorkspace(p, root));
 
   if (ctx.explicitProjectPath) {
     const info = makeProjectInfo(ctx.explicitProjectPath, "explicit");
-    if (info && isAllowed(info.projectPath)) return info;
-    return null;
+    return info && isAllowed(info.projectPath) ? { status: "resolved", project: info } : none;
   }
 
   const ideWorkspaces = ctx.ideBridge?.listWorkspaces() ?? [];
   const scanRoots = [...new Set([...allowed, ...ideWorkspaces])];
+  const fromIde =
+    ideWorkspaces.length > 0 ? discoverUnrealProjectsInRoots(ideWorkspaces).filter(isAllowed) : [];
+  const fromRoots = allowed.length > 0 ? discoverUnrealProjectsInRoots(allowed) : [];
 
-  // 1. Shared Attention (pinned target or current active Unreal Editor / paired IDE target)
+  // 1. Shared Attention: pin, current focus, recent focus; then every known project, chosen
+  //    only by a pin, a verified IDE association, or a unique workspace match.
   if (ctx.sharedAttention) {
     if (scanRoots.length > 0) {
       ctx.sharedAttention.refreshDiscoveredProjects(scanRoots);
     }
-    const state = ctx.sharedAttention.getState();
-    const ordered = [
-      ...(state.pinnedTarget ? [state.pinnedTarget] : []),
-      ...(state.current ? [state.current] : []),
-      ...state.candidates,
-    ];
-    for (const target of ordered) {
-      if (target.projectPath && isAllowed(target.projectPath)) {
-        const info = makeProjectInfo(target.projectPath, "shared_attention");
-        if (info) return info;
-      }
-      if (target.projectName) {
-        const resolved = ctx.sharedAttention.findProjectByName(target.projectName);
-        if (resolved && isAllowed(resolved)) {
-          const info = makeProjectInfo(resolved, "shared_attention");
-          if (info) return info;
-        }
-      }
-      if (target.file) {
-        const enclosing = findEnclosingUnrealProject(target.file, scanRoots);
-        if (enclosing && isAllowed(enclosing)) {
-          const info = makeProjectInfo(enclosing, "shared_attention");
-          if (info) return info;
-        }
-      }
+    const res = ctx.sharedAttention.resolveActiveProject({
+      withinRoots: allowed,
+      ideWorkspaces,
+      extraProjects: [...fromIde, ...fromRoots],
+    });
+    if (res.status === "ambiguous") {
+      // Keep the question pending so the user's answer next turn can be matched and pinned.
+      ctx.sharedAttention.recordProjectAmbiguity(res.ambiguity);
+      return { status: "ambiguous", ambiguity: res.ambiguity };
     }
+    if (res.status === "resolved") {
+      const info = makeProjectInfo(res.projectPath, "shared_attention");
+      if (info) return { status: "resolved", project: info };
+    }
+    return none;
   }
 
-  // 2. Connected IDE open workspaces
-  if (ideWorkspaces.length > 0) {
-    const fromIde = discoverUnrealProjectsInRoots(ideWorkspaces);
-    for (const p of fromIde) {
-      if (isAllowed(p)) {
-        const info = makeProjectInfo(p, "ide_bridge");
-        if (info) return info;
-      }
-    }
-  }
+  // 2. Connected IDE open workspaces and 3. allowed workspace roots, as one candidate set.
+  const res = resolveAmongProjects([...new Set([...fromIde, ...fromRoots])], { ideWorkspaces });
+  if (res.status === "ambiguous") return { status: "ambiguous", ambiguity: res.ambiguity };
+  if (res.status === "none") return none;
+  const info = makeProjectInfo(
+    res.projectPath,
+    fromIde.includes(res.projectPath) ? "ide_bridge" : "workspace_scan",
+  );
+  return info ? { status: "resolved", project: info } : none;
+}
 
-  // 3. Allowed workspace roots scan
-  if (allowed.length > 0) {
-    const fromRoots = discoverUnrealProjectsInRoots(allowed);
-    for (const p of fromRoots) {
-      const info = makeProjectInfo(p, "workspace_scan");
-      if (info) return info;
-    }
-  }
-
-  return null;
+/**
+ * Like `resolveActiveUnrealProject`, but returns only a settled project: `null` when none is
+ * found and when several fit (callers that can ask the user should use the resolver directly).
+ */
+export function detectActiveUnrealProject(
+  ctx: DetectUnrealProjectContext,
+): UnrealProjectInfo | null {
+  const res = resolveActiveUnrealProject(ctx);
+  return res.status === "resolved" ? res.project : null;
 }
 
 /** Finds the latest `.log` file inside `<projectDir>/Saved/Logs/` (strictly contained). */
@@ -771,7 +779,8 @@ export class UnrealBuildWatcher {
           const sameSegment =
             prev !== undefined &&
             prev.buildSegmentHash === parsed.buildSegmentHash &&
-            (prev.segmentStartLine === parsed.segmentStartLine || st.size > MAX_UNREAL_LOG_TAIL_BYTES);
+            (prev.segmentStartLine === parsed.segmentStartLine ||
+              st.size > MAX_UNREAL_LOG_TAIL_BYTES);
           if (sameSegment) {
             this.baselines.set(file, nextBaseline);
             continue;
@@ -797,12 +806,15 @@ export class UnrealBuildWatcher {
           this.baselines.set(file, nextBaseline);
 
           if (parsed.status === "red" && parsed.firstError?.file && this.options.sharedAttention) {
-            this.options.sharedAttention.setUnrealBuildContext({
-              projectPath: this.project.projectPath,
-              file: parsed.firstError.file,
-              line: parsed.firstError.line,
-              column: parsed.firstError.column,
-            });
+            this.options.sharedAttention.setUnrealBuildContext(
+              {
+                projectPath: this.project.projectPath,
+                file: parsed.firstError.file,
+                line: parsed.firstError.line,
+                column: parsed.firstError.column,
+              },
+              { background: true },
+            );
           }
 
           let evaluation: ProactiveEvaluationResult | undefined;
@@ -910,15 +922,32 @@ export async function watchNextBuild(options: WatchNextBuildOptions): Promise<Un
 export async function diagnoseRedBuild(
   ctx: DiagnoseRedBuildContext,
 ): Promise<UnrealRedBuildDiagnosis> {
-  // Resolve deictic utterance ("what failed?") against Shared Attention first
+  // Resolve deictic utterance ("what failed?") against Shared Attention first; a reply that
+  // answers a pending "which one?" question pins the chosen project here.
   const deictic = ctx.sharedAttention?.resolveDeicticThis(ctx.utterance ?? "what failed?");
-  const project = detectActiveUnrealProject({
+  const resolution = resolveActiveUnrealProject({
     ...(ctx.projectPath ? { explicitProjectPath: ctx.projectPath } : {}),
     ...(ctx.sharedAttention ? { sharedAttention: ctx.sharedAttention } : {}),
     ...(ctx.ideBridge ? { ideBridge: ctx.ideBridge } : {}),
     ...(ctx.allowedWorkspaces ? { allowedWorkspaces: ctx.allowedWorkspaces } : {}),
   });
 
+  if (resolution.status === "ambiguous") {
+    // Several projects fit: read no log, open no file, watch no build until the user picks one.
+    const { ambiguity } = resolution;
+    return {
+      ok: false,
+      status: "unknown",
+      project: null,
+      firstError: null,
+      attentionSummary: ambiguity.question,
+      summary: ambiguity.question,
+      reason: "ambiguous_project",
+      ambiguity,
+    };
+  }
+
+  const project = resolution.status === "resolved" ? resolution.project : null;
   if (!project) {
     return {
       ok: false,
@@ -926,7 +955,8 @@ export async function diagnoseRedBuild(
       project: null,
       firstError: null,
       attentionSummary: deictic?.summary ?? "No Unreal project focused.",
-      summary: "Could not identify an active Unreal `.uproject` in Shared Attention or open workspaces.",
+      summary:
+        "Could not identify an active Unreal `.uproject` in Shared Attention or open workspaces.",
       reason: "no_unreal_project",
     };
   }
@@ -1167,8 +1197,7 @@ const MAVEN_GOAL_RE = /^\[INFO\]\s+---\s+([^\s]+)\s+/;
 // Kotlin / Gradle errors:
 // `e: file:///proj/App.kt:42:12 Unresolved reference: foo`
 // `e: /proj/App.kt: (42, 12): Unresolved reference: foo`
-const KOTLIN_FILE_URI_ERROR_RE =
-  /^e:\s*file:\/\/((?:\/?[A-Za-z]:)?[^:]+):(\d+):(\d+)\s+(.+)$/;
+const KOTLIN_FILE_URI_ERROR_RE = /^e:\s*file:\/\/((?:\/?[A-Za-z]:)?[^:]+):(\d+):(\d+)\s+(.+)$/;
 const KOTLIN_PATH_ERROR_RE =
   /^e:\s*(.+?\.(?:kt|kts|java)):(?:\s*\((\d+),\s*(\d+)\)|(\d+):(\d+))[:\s]+(.+)$/;
 
@@ -1368,9 +1397,7 @@ export class AsyncLongBuildTracker {
   private readonly maxTrackedBuilds: number;
   private readonly maxDiagnosticsPerBuild: number;
   private readonly nowFn: () => number;
-  private readonly onCompanionProgress:
-    | ((snapshot: LongBuildCompanionUpdate) => void)
-    | undefined;
+  private readonly onCompanionProgress: ((snapshot: LongBuildCompanionUpdate) => void) | undefined;
   private readonly ideBridge: Pick<IdeBridgeServer, "openLocation"> | undefined;
   private readonly autoJumpOnRedBuild: boolean;
   private readonly builds = new Map<string, InternalTrackedBuild>();
@@ -1378,7 +1405,10 @@ export class AsyncLongBuildTracker {
   constructor(options: AsyncLongBuildTrackerOptions = {}) {
     this.maxTrackedBuilds = Math.max(
       1,
-      Math.min(MAX_TRACKED_LONG_BUILDS, Math.trunc(options.maxTrackedBuilds ?? MAX_TRACKED_LONG_BUILDS)),
+      Math.min(
+        MAX_TRACKED_LONG_BUILDS,
+        Math.trunc(options.maxTrackedBuilds ?? MAX_TRACKED_LONG_BUILDS),
+      ),
     );
     this.maxDiagnosticsPerBuild = Math.max(
       1,
@@ -1438,7 +1468,7 @@ export class AsyncLongBuildTracker {
     const label = LONG_BUILD_TOOL_LABELS[b.tool];
     const errLoc = b.firstError?.file
       ? `${basename(b.firstError.file)}:${b.firstError.line}`
-      : b.firstError?.code ?? "";
+      : (b.firstError?.code ?? "");
     const errCountWord = b.errorCount === 1 ? "1 error" : `${b.errorCount} errors`;
     const durationStr = formatDurationShort(snap.elapsedMs);
 
@@ -1559,8 +1589,7 @@ export class AsyncLongBuildTracker {
   }
 
   startBuild(input: StartLongBuildInput): LongBuildSnapshot {
-    const buildId =
-      input.buildId?.trim() || `build-${randomUUID().slice(0, 12)}`;
+    const buildId = input.buildId?.trim() || `build-${randomUUID().slice(0, 12)}`;
     if (!this.builds.has(buildId)) {
       this.evictIfNeeded();
     }
@@ -1651,10 +1680,7 @@ export class AsyncLongBuildTracker {
           const done = Number.parseInt(ctestProg[1], 10);
           const total = Number.parseInt(ctestProg[2], 10);
           if (total > 0) {
-            b.progressPct = Math.max(
-              b.progressPct,
-              Math.min(99, Math.round((done / total) * 100)),
-            );
+            b.progressPct = Math.max(b.progressPct, Math.min(99, Math.round((done / total) * 100)));
             b.currentStep = scrubBounded(ctestProg[3] ?? "", MAX_LONG_BUILD_STEP_CHARS);
             changed = true;
           }

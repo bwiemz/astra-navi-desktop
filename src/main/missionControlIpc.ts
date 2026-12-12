@@ -26,7 +26,12 @@ import { explainWhyRemembered, inferMemorySource } from "../core/learned.ts";
 import type { MemoryKind, MemoryStore } from "../core/memory.ts";
 import type { ApprovalCard, ApprovalDesk } from "../core/missionApproval.ts";
 import { getDefaultMissionInbox, type MissionInboxStore } from "../core/missionInbox.ts";
-import { describeWake, type DurableMission, type MissionBoard } from "../core/missionPlan.ts";
+import {
+  describeCancelOutcome,
+  describeWake,
+  type DurableMission,
+  type MissionBoard,
+} from "../core/missionPlan.ts";
 import type { AttachedDaemonClient } from "../daemon/attachedClient.ts";
 import { exportsDir, herPrivateDirs, replaysDir } from "../core/paths.ts";
 import type { PolicyContext } from "../core/permissions.ts";
@@ -870,8 +875,8 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
             return { ok, message: ok ? "Mission resumed." : "Mission is not blocked/paused." };
           }
           case "cancel": {
-            const ok = await board.cancel(id, { from: "pc" });
-            return { ok, message: ok ? "Mission cancelled." : "Mission already finished." };
+            const outcome = await board.cancel(id, { from: "pc" });
+            return { ok: outcome === "cancelled", message: describeCancelOutcome(outcome) };
           }
           case "rollback": {
             const ok = await board.rollback(id);

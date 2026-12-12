@@ -3148,13 +3148,13 @@ export class AstraDaemon {
       encryptedStore,
       snapshotUndo: () =>
         this.safetyHandle?.snapshotUndo ?? this.brain?.getSafetyServices().snapshotUndo,
-      onStopTask: async (task) => {
+      // Cuts speech and the brain turn only. Cancelling a mission is `stopMission`'s alone:
+      // it knows who asked and its outcome is what the inbox reports, so a stop reaches the
+      // board once and is credited to the right surface.
+      onStopTask: () => {
         this.uiBridge.onVoiceStopSpeaking?.();
         this.voiceAudio.interruptSpeaking();
         this.brain?.interrupt();
-        if (task.missionId) {
-          await this.board?.cancel(task.missionId, { from: "pc" }).catch(() => undefined);
-        }
       },
       stopMission: async (missionId, ctx) =>
         (await this.board?.cancel(
@@ -3162,12 +3162,18 @@ export class AstraDaemon {
           ctx.source === "phone"
             ? { from: "device", name: ctx.deviceName ?? "Phone" }
             : { from: "pc" },
-        )) ?? false,
+        )) ?? "failed",
       rollbackMission: async (missionId) => (await this.board?.rollback(missionId)) ?? false,
+      // Says which case it was, so "refused" (a phone and a PC-only card) is never read as
+      // "no longer open". With no desk, no card can be open on it.
       answerApproval: (approvalId, allowed, ctx) =>
-        (ctx.source === "phone"
-          ? this.approvalDesk?.answerFromDevice(approvalId, allowed, ctx.deviceName ?? "Phone")
-          : this.approvalDesk?.answerFromPc(approvalId, allowed)) ?? false,
+        this.approvalDesk?.answer(
+          approvalId,
+          allowed,
+          ctx.source === "phone"
+            ? { from: "device", name: ctx.deviceName ?? "Phone" }
+            : { from: "pc" },
+        ) ?? "absent",
       onRecoveryDecided: async (proposal, decision, ctx) => {
         if (this.syncingRecoveryIds.has(proposal.proposalId)) return { ok: true };
         const board = this.board;

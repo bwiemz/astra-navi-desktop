@@ -1214,7 +1214,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       const blockedMutation =
         !isDryRun &&
         ((parsedFast.kind === "undo" && (isHandsOff || pendingApproval)) ||
-          (parsedFast.kind === "timer" && parsedFast.subcommand !== "status" && pendingApproval));
+          (parsedFast.kind === "timer" && fastOwnership?.mutating === true && pendingApproval));
       if (blockedMutation) {
         spatialCaptureGen += 1;
         pendingSpatialPromise = null;

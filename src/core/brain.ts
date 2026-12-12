@@ -173,7 +173,7 @@ import { createMcpTools, MAX_EXPOSED_MCP_TOOLS } from "./mcpTools.ts";
 
 /** How many past messages are kept on disk for the next launch. */
 const SAVED_HISTORY_ITEMS = 60;
-const MAX_REPLY_TOKENS = 1024;
+const MAX_REPLY_TOKENS = 4096;
 
 export interface BrainDeps {
   config: ConfigStore;

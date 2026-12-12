@@ -2,13 +2,18 @@ import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { IdeOpenLocationQuery, IdeOpenLocationResponse } from "../src/core/ideBridge.ts";
+import {
+  resolveCanonicalPathSync,
+  type IdeOpenLocationQuery,
+  type IdeOpenLocationResponse,
+} from "../src/core/ideBridge.ts";
 import { ProactiveTuningEngine, type ProactiveEmission } from "../src/core/proactiveTuning.ts";
 import { SharedAttention } from "../src/core/sharedAttention.ts";
 import {
   detectActiveUnrealProject,
   diagnoseRedBuild,
   parseUnrealBuildLog,
+  resolveActiveUnrealProject,
   watchNextBuild,
   type UnrealBuildWatcher,
   type UnrealWatchedBuildEvent,
@@ -277,9 +282,9 @@ describe("Unreal Build Log Parser & Red-Build Diagnosis", () => {
   });
 
   it("watchNextBuild rejects nonexistent .uproject paths", async () => {
-    await expect(
-      watchNextBuild({ projectPath: "/nonexistent/Fake.uproject" }),
-    ).rejects.toThrow(/Unreal project not found/i);
+    await expect(watchNextBuild({ projectPath: "/nonexistent/Fake.uproject" })).rejects.toThrow(
+      /Unreal project not found/i,
+    );
   });
 
   it("tail-caps Saved/Logs/*.log reads (> 2 MiB) and still diagnoses the latest trailing build error", async () => {
@@ -313,5 +318,207 @@ describe("Unreal Build Log Parser & Red-Build Diagnosis", () => {
     expect(diag.status).toBe("red");
     expect(diag.firstError?.line).toBe(14);
     expect(diag.firstError?.message).toContain("MaxShield");
+  });
+});
+
+function canon(p: string): string {
+  return resolveCanonicalPathSync(p).path;
+}
+
+/** Two `Orbit` projects (as two worktrees), each with a red build log naming its own file. */
+async function makeTwoOrbits(prefix: string): Promise<{
+  ws: string;
+  mainDir: string;
+  expDir: string;
+  mainProj: string;
+  expProj: string;
+  mainCpp: string;
+}> {
+  const ws = await makeTempDir(prefix);
+  const made: string[] = [];
+  for (const branch of ["main", "experimental"]) {
+    const dir = join(ws, branch);
+    const src = join(dir, "Source", "Orbit");
+    await mkdir(src, { recursive: true });
+    await mkdir(join(dir, "Saved", "Logs"), { recursive: true });
+    await writeFile(join(dir, "Orbit.uproject"), "{}", "utf8");
+    const cpp = join(src, "Thruster.cpp");
+    await writeFile(cpp, Array.from({ length: 12 }, () => "// line").join("\n") + "\n", "utf8");
+    await writeFile(
+      join(dir, "Saved", "Logs", "Orbit.log"),
+      [
+        "Building OrbitEditor...",
+        `${cpp}:7:3: error: use of undeclared identifier 'Fuel'`,
+        "Result: Failed (OtherCompilationError)",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    made.push(dir);
+  }
+  const [mainDir = "", expDir = ""] = made.map(canon);
+  return {
+    ws: canon(ws),
+    mainDir,
+    expDir,
+    mainProj: `${mainDir}/Orbit.uproject`,
+    expProj: `${expDir}/Orbit.uproject`,
+    mainCpp: `${mainDir}/Source/Orbit/Thruster.cpp`,
+  };
+}
+
+function recordingBridge(workspaces: readonly string[]): {
+  bridge: {
+    listWorkspaces: () => string[];
+    openLocation: (q: IdeOpenLocationQuery) => Promise<IdeOpenLocationResponse>;
+  };
+  opened: IdeOpenLocationQuery[];
+} {
+  const opened: IdeOpenLocationQuery[] = [];
+  return {
+    opened,
+    bridge: {
+      listWorkspaces: () => [...workspaces],
+      openLocation: async (q) => {
+        opened.push(q);
+        return { ok: true, file: q.file, line: q.line, column: q.column ?? 1, source: "ide" };
+      },
+    },
+  };
+}
+
+describe("Unreal project detection with two projects of the same name", () => {
+  it("the fallback scan reports both instead of picking the first match", async () => {
+    const { ws, mainProj, expProj } = await makeTwoOrbits("astra-ue-two-orbits-scan-");
+    expect(detectActiveUnrealProject({ allowedWorkspaces: [ws] })).toBeNull();
+    const res = resolveActiveUnrealProject({ allowedWorkspaces: [ws] });
+    expect(res.status).toBe("ambiguous");
+    if (res.status !== "ambiguous") return;
+    expect(res.ambiguity.choices.map((c) => c.projectPath)).toEqual([expProj, mainProj]);
+    expect(res.ambiguity.question).toBe("Which Orbit: experimental or main?");
+
+    // With Shared Attention but no focus signal: still both, never the first discovered.
+    const sharedAttention = new SharedAttention({ allowedWorkspaces: [ws] });
+    const viaAttention = resolveActiveUnrealProject({ sharedAttention, allowedWorkspaces: [ws] });
+    expect(viaAttention.status).toBe("ambiguous");
+    expect(sharedAttention.getState().ambiguity?.choices).toHaveLength(2);
+  });
+
+  it("an IDE workspace holding only one of them decides", async () => {
+    const { ws, expDir, expProj } = await makeTwoOrbits("astra-ue-two-orbits-ide-");
+    const { bridge } = recordingBridge([expDir]);
+    expect(
+      detectActiveUnrealProject({ ideBridge: bridge, allowedWorkspaces: [ws] })?.projectPath,
+    ).toBe(expProj);
+    const sharedAttention = new SharedAttention({ allowedWorkspaces: [ws] });
+    sharedAttention.observeActiveWindow({ app: "UnrealEditor", title: "Orbit - Unreal Editor" });
+    expect(
+      detectActiveUnrealProject({ sharedAttention, ideBridge: bridge, allowedWorkspaces: [ws] })
+        ?.projectPath,
+    ).toBe(expProj);
+  });
+
+  it("a request bound to one workspace decides", async () => {
+    const { ws, expDir, expProj } = await makeTwoOrbits("astra-ue-two-orbits-ws-");
+    const sharedAttention = new SharedAttention({ allowedWorkspaces: [ws] });
+    sharedAttention.observeActiveWindow({ app: "UnrealEditor", title: "Orbit - Unreal Editor" });
+    expect(
+      detectActiveUnrealProject({ sharedAttention, allowedWorkspaces: [expDir] })?.projectPath,
+    ).toBe(expProj);
+  });
+
+  it("'what failed?' asks which one and acts on nothing; the answer is kept for the next turn", async () => {
+    const { ws, mainProj, mainCpp } = await makeTwoOrbits("astra-ue-two-orbits-diag-");
+    const sharedAttention = new SharedAttention({ allowedWorkspaces: [ws] });
+    sharedAttention.observeActiveWindow({ app: "UnrealEditor", title: "Orbit - Unreal Editor" });
+    const { bridge, opened } = recordingBridge([ws]);
+    const watched: UnrealWatchedBuildEvent[] = [];
+    const base = {
+      sharedAttention,
+      ideBridge: bridge,
+      allowedWorkspaces: [ws],
+      watchNext: true,
+      pollIntervalMs: 60_000,
+      onNextBuild: (ev: UnrealWatchedBuildEvent) => watched.push(ev),
+    };
+
+    const first = await diagnoseRedBuild({ ...base, utterance: "what failed?" });
+    cleanups.push(async () => first.watcher?.stop());
+    expect(first.ok).toBe(false);
+    expect(first.reason).toBe("ambiguous_project");
+    expect(first.project).toBeNull();
+    expect(first.watcher).toBeUndefined();
+    expect(first.summary).toBe("Which Orbit: experimental or main?");
+    expect(first.ambiguity?.choices.map((c) => c.label)).toEqual(["experimental", "main"]);
+    expect(opened).toHaveLength(0);
+    expect(sharedAttention.getState().current?.projectPath).toBeUndefined();
+
+    // The answer resolves and acts on the chosen project only.
+    const second = await diagnoseRedBuild({ ...base, utterance: "main" });
+    cleanups.push(async () => second.watcher?.stop());
+    expect(second.project?.projectPath).toBe(mainProj);
+    expect(second.status).toBe("red");
+    expect(opened).toEqual([expect.objectContaining({ file: mainCpp, line: 7, column: 3 })]);
+    expect(second.watcher?.active).toBe(true);
+
+    // The next turn keeps that choice without asking again.
+    sharedAttention.observeActiveWindow({ app: "UnrealEditor", title: "Orbit - Unreal Editor" });
+    const third = await diagnoseRedBuild({ ...base, utterance: "what failed?", watchNext: false });
+    expect(third.reason).toBeUndefined();
+    expect(third.project?.projectPath).toBe(mainProj);
+    expect(sharedAttention.getState().ambiguity).toBeNull();
+  });
+
+  it("a build finishing on one of them does not answer a pending question", async () => {
+    const { ws, mainProj, mainDir } = await makeTwoOrbits("astra-ue-two-orbits-watch-");
+    const sharedAttention = new SharedAttention({ allowedWorkspaces: [ws] });
+    const events: UnrealWatchedBuildEvent[] = [];
+    const watcher = await watchNextBuild({
+      projectPath: mainProj,
+      sharedAttention,
+      pollIntervalMs: 60_000,
+      onBuildDetected: (ev) => events.push(ev),
+    });
+    cleanups.push(async () => watcher.stop());
+
+    sharedAttention.observeActiveWindow({ app: "UnrealEditor", title: "Orbit - Unreal Editor" });
+    expect(sharedAttention.getState().ambiguity?.choices).toHaveLength(2);
+
+    await appendFile(
+      join(mainDir, "Saved", "Logs", "Orbit.log"),
+      [
+        "Building OrbitEditor...",
+        `${mainDir}/Source/Orbit/Thruster.cpp:9:1: error: expected ';'`,
+        "Result: Failed (OtherCompilationError)",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    await watcher.checkNow();
+    await vi.waitFor(() => expect(events).toHaveLength(1), { timeout: 2_000 });
+    expect(events[0]?.parseResult.status).toBe("red");
+    expect(sharedAttention.getState().ambiguity?.choices).toHaveLength(2);
+    expect(sharedAttention.getState().current?.projectPath).toBeUndefined();
+    expect(detectActiveUnrealProject({ sharedAttention, allowedWorkspaces: [ws] })).toBeNull();
+  });
+
+  it("differently named projects with no focus signal are not chosen by scan order either", async () => {
+    const ws = await makeTempDir("astra-ue-two-names-");
+    for (const name of ["Alpha", "Beta"]) {
+      await mkdir(join(ws, name), { recursive: true });
+      await writeFile(join(ws, name, `${name}.uproject`), "{}", "utf8");
+    }
+    const res = resolveActiveUnrealProject({ allowedWorkspaces: [ws] });
+    expect(res.status).toBe("ambiguous");
+    if (res.status !== "ambiguous") return;
+    expect(res.ambiguity.question).toBe("Which project: Alpha or Beta?");
+
+    // The project the user last focused still wins, as before.
+    const sharedAttention = new SharedAttention({ allowedWorkspaces: [ws] });
+    sharedAttention.observeActiveWindow({ app: "UnrealEditor", title: "Beta - Unreal Editor" });
+    sharedAttention.observeActiveWindow({ app: "Terminal", title: "bash" });
+    expect(
+      detectActiveUnrealProject({ sharedAttention, allowedWorkspaces: [ws] })?.projectPath,
+    ).toBe(canon(join(ws, "Beta", "Beta.uproject")));
   });
 });

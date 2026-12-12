@@ -917,4 +917,47 @@ describe("OpenAI-compatible live HTTP server streaming, tool calling & LocalEngi
     expect(winScript).toContain("import numpy, torch, qwen_tts");
     expect(winScript).not.toContain("import fastapi, uvicorn");
   });
+
+  it("recovers from llama-server HTTP 500 tool-call JSON parse errors with bounded retry and 4096 default max_tokens", async () => {
+    const calls: { max_tokens?: number; messages?: { role: string; content: string | null }[] }[] = [];
+    let attempt = 0;
+    const session = new OpenAiCompatibleSession(
+      {
+        provider: "openai-compatible",
+        preset: "custom",
+        baseUrl: "http://127.0.0.1:8088/v1",
+        model: "Qwen3.5-9B-Q4_K_M",
+        apiKey: "",
+      },
+      "You are Astra.",
+      (async (_u: string | URL | Request, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as (typeof calls)[number];
+        calls.push(body);
+        attempt += 1;
+        if (attempt === 1) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: 500,
+                message:
+                  "Failed to parse tool call arguments as JSON: [json.exception.parse_error.101] parse error at line 1, column 3242",
+              },
+            }),
+            { status: 500, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: "Recovered cleanly with smaller write." } }] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as typeof fetch,
+    );
+
+    const reply = await session.prompt("Write server.dart");
+    expect(reply).toContain("Recovered cleanly");
+    expect(calls).toHaveLength(2);
+    expect(calls[0]?.max_tokens).toBe(4096);
+    expect(calls[1]?.max_tokens).toBe(4096);
+    expect(calls[1]?.messages?.at(-1)?.content).toContain("failed JSON parsing");
+  });
 });

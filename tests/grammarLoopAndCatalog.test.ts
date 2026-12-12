@@ -87,6 +87,21 @@ describe("Pillar 3 & 4: Strict Grammar-Constrained Tool Decoding, Loop Guards, a
     expect(streamGuard.pushChunk({ callIndex: 1, functionName: "t", paramsChunk: "{{{{{", done: false }).ok).toBe(false);
     expect(streamGuard.pushChunk({ callIndex: 2, functionName: "t", paramsChunk: "x".repeat(52), done: false }).ok).toBe(false);
 
+    // Deeply indented Flutter/Dart code inside write_file must NOT false-positive as a repetitive loop
+    const codeGuard = new StreamingJsonParamGuard();
+    const indentedFlutter =
+      '{"path":"lib/main.dart","content":"void main() {\\n' +
+      "                child: const Text('Crew Board'),\\n" +
+      "                  padding: EdgeInsets.all(16),\\n" +
+      '                // --------------------------------------------------------\\n}"}';
+    expect(
+      codeGuard.pushChunk({ callIndex: 0, functionName: "write_file", paramsChunk: indentedFlutter, done: true }).ok,
+    ).toBe(true);
+    // Genuine degenerate token loop (",",",",...) must still be caught
+    expect(
+      codeGuard.pushChunk({ callIndex: 1, functionName: "write_file", paramsChunk: '",",'.repeat(16), done: false }).ok,
+    ).toBe(false);
+
     const loop = new ToolLoopGuard({ maxExactRepeats: 3, maxConsecutiveFailures: 2 });
     // A -> B -> A -> B oscillation detected on second return to B
     loop.recordOutcome("read_file", { path: "a" }, { ok: true });
