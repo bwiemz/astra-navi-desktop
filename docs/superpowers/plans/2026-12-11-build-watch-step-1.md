@@ -301,7 +301,7 @@ lineage = { workspace: watch.projectDir, branch, target, run: chain, outcome, se
   - from Task 1: `readGitBranch` and `branchLabel`;
   - from Task 2: `readUbtLogFile`, `sameProjectPath` and `UbtRun`;
   - from Task 3: `CommitmentLedger` and its types;
-  - from Task 4: `onResult`, `onTick`, `cancelled`, `initialPolicyState`, `PolicyEffect` and `BuildResult`;
+  - from Task 4: `onResult`, `onTick`, `cancelled`, `initialPolicyState`, `parsePolicyState`, `PolicyEffect` and `BuildResult`;
   - from `src/core/unrealBuildWatch.ts`: `watchNextBuild`, `findLatestUnrealBuildLog` and `parseUnrealBuildLog`;
   - `ShipEvent` (`initiative.ts`), plus `AttentionItem` and `BuildLineage` (`attention.ts`);
   - `UpsertInboxTaskInput` and `SetNextDecisionInput` (`missionInbox.ts`).
@@ -312,7 +312,7 @@ export interface BuildWatchSupervisorDeps {
   ledger: CommitmentLedger;
   raise(event: ShipEvent): boolean;
   holdInDigest(item: AttentionItem): void;
-  noteBuildResult(lineage: BuildLineage): void;
+  noteBuildResult(lineage: BuildLineage, id: string): void;
   /** Idle at the desk or talking to her, and not on do-not-disturb, in a game or in deep focus. */
   interruptible(): boolean;
   inbox?: {
@@ -527,7 +527,7 @@ Behaviour the signatures leave open:
   - cancel: `stop watching`, `stop watching the orbit build`, `stop watching orbit`, `you can stop watching the build`.
   - Must stay unmatched by `watch`: `stop`, `stop the timer`, `watch out`.
 - **Replies, exactly:**
-  - list: `buildWatch.describe()`. If standing orders exist, add ` I'm also keeping watch on: <title>[, <title>…].` With no build watch and no order: `I'm not watching anything.`
+  - list: `buildWatch.describe()`. If standing orders exist, add ` I'm also keeping watch on: <title>[, <title>…].` (drop "also" when there's no build watch). With no build watch and no order: `I'm not watching anything.`
   - cancel, named or unique → `Stopped watching the <Project> build.` A target matching a standing order's title instead → `Stopped keeping watch on <title>.`
   - Several and no name → `Which one: <A> or <B>?`, with zero side effects.
   - No match → `I'm not watching anything called <target>.`
