@@ -4,7 +4,6 @@ import { chmodSync, linkSync, mkdtempSync, readdirSync, rmSync, writeFileSync } 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
@@ -12,8 +11,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
  * that is certain, and a check that could not be made is never taken for that.
  *
  * On Windows the daemon listens on a named pipe, and a client checks (with Windows' own
- * PowerShell, which compiles a little C# each time) that the pipe's server runs as this account
- * before it sends the daemon's token. That check used to run before every connection, even when
+ * PowerShell, which compiles a little C# once per process) that the pipe's server runs as this
+ * account before it sends the daemon's token. That check used to run before every connection, even when
  * no pipe was there; and a check that failed or timed out was read as "not running", so
  * `astra recovery-key use` and every command that falls back to a copy of her own went ahead
  * beside a daemon that was running.
@@ -38,6 +37,8 @@ const fake = vi.hoisted(() => ({
   powershell: "ours" as "ours" | "theirs" | "timeout",
   /** Bytes the stood-in server has received so far. */
   bytesSeen: 0,
+  /** How many PowerShells were started. */
+  started: 0,
 }));
 
 const PIPE_PREFIX = "\\\\.\\pipe\\";
@@ -59,52 +60,36 @@ vi.mock("node:net", async (importOriginal) => {
 
 vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof NodeChildProcess>();
+  const { FakePipeOwnerPowerShell } = await import("./helpers/fakePipeOwnerPowerShell.ts");
   const isPowerShell = (file: unknown): boolean =>
     typeof file === "string" && file.toLowerCase().endsWith("\\powershell.exe");
   const isWhoami = (file: unknown): boolean =>
     typeof file === "string" && file.toLowerCase().endsWith("\\whoami.exe");
-  const realAsync = promisify(actual.execFile);
-  const execFile = Object.assign(
-    (...args: Parameters<typeof actual.execFile>) => {
-      if (isPowerShell(args[0])) throw new Error("PowerShell is asked through the promise form");
-      return actual.execFile(...args);
-    },
-    {
-      [promisify.custom]: async (
-        file: string,
-        args: string[],
-        options?: object,
-      ): Promise<{ stdout: string; stderr: string }> => {
-        if (!isPowerShell(file)) return realAsync(file, args, options ?? {});
-        const script = args.at(-1) ?? "";
-        const b64 = /FromBase64String\('([A-Za-z0-9+/=]+)'\)/.exec(script)?.[1] ?? "";
-        fake.asked.push({
-          pipe: Buffer.from(b64, "base64").toString("utf8"),
-          bytesSeen: fake.bytesSeen,
-        });
-        if (fake.powershell === "timeout") {
-          // What execFile gives when its timeout kills the program.
-          throw Object.assign(new Error(`Command failed: ${file}`), {
-            killed: true,
-            signal: "SIGTERM",
-            code: null,
-          });
-        }
-        return { stdout: `${fake.powershell === "ours" ? SID : OTHER_SID}\r\n`, stderr: "" };
-      },
-    },
-  );
+  const spawn = (...args: Parameters<typeof actual.spawn>): unknown => {
+    if (!isPowerShell(args[0])) return actual.spawn(...args);
+    fake.started += 1;
+    return new FakePipeOwnerPowerShell((pipe) => {
+      fake.asked.push({ pipe, bytesSeen: fake.bytesSeen });
+      if (fake.powershell === "timeout") {
+        // What a check that runs out of time ends in: the helper kills PowerShell. (The helper's
+        // own timer is tested in tests/windowsPipeOwner.test.ts.)
+        return { exit: { code: null, signal: "SIGTERM" } };
+      }
+      return { sid: fake.powershell === "ours" ? SID : OTHER_SID };
+    });
+  };
   const execFileSync = (...args: Parameters<typeof actual.execFileSync>): unknown => {
     if (isWhoami(args[0])) return `"desktop-0\\zorbly","${SID}"\r\n`;
     return actual.execFileSync(...args);
   };
-  return { ...actual, execFile, execFileSync };
+  return { ...actual, spawn, execFileSync };
 });
 
 import { createServer, type Server } from "node:net";
 import { runCli, type CliOutputStream } from "../src/cli/index.ts";
 import type { OsKeyringProbeResult } from "../src/core/secrets.ts";
 import { DaemonIpcClient, DaemonNotRunningError } from "../src/daemon/ipcServer.ts";
+import { resetWindowsPipeOwnerHelperForTest } from "../src/daemon/windowsPipeOwner.ts";
 
 const realPlatform = Object.getOwnPropertyDescriptor(process, "platform");
 const ENV_KEYS = ["SystemRoot", "SYSTEMROOT"] as const;
@@ -123,10 +108,12 @@ beforeEach(() => {
   fake.asked = [];
   fake.powershell = "ours";
   fake.bytesSeen = 0;
+  fake.started = 0;
   for (const key of ENV_KEYS) savedEnv.set(key, process.env[key]);
 });
 
 afterEach(async () => {
+  resetWindowsPipeOwnerHelperForTest();
   if (realPlatform) Object.defineProperty(process, "platform", realPlatform);
   for (const [key, value] of savedEnv) {
     if (value === undefined) Reflect.deleteProperty(process.env, key);
@@ -292,6 +279,42 @@ describe("on Windows, a client of her daemon", () => {
     }
     expect(fake.asked).toHaveLength(1);
     expect(server.lines).toHaveLength(2);
+  });
+
+  it("starts PowerShell once for every connection it makes, and checks each one afresh", async () => {
+    onWindows();
+    const pipe = pipeName();
+    const server = await serve(pipe);
+    const token = tokenFile();
+    for (let i = 0; i < 3; i += 1) {
+      const client = new DaemonIpcClient({ socketPath: pipe, tokenFile: token });
+      try {
+        await expect(client.call("ping")).resolves.toBe("pong");
+      } finally {
+        await client.close();
+      }
+    }
+    expect(fake.started).toBe(1);
+    expect(fake.asked.map((a) => a.pipe)).toEqual([pipe, pipe, pipe]);
+    expect(server.lines).toHaveLength(3);
+  });
+
+  it("starts a new PowerShell after one that failed, rather than reusing it", async () => {
+    onWindows();
+    const pipe = pipeName();
+    await serve(pipe);
+    const token = tokenFile();
+    fake.powershell = "timeout";
+    const first = new DaemonIpcClient({ socketPath: pipe, tokenFile: token });
+    await expect(first.connect()).rejects.toThrow(/SIGTERM/);
+    fake.powershell = "ours";
+    const second = new DaemonIpcClient({ socketPath: pipe, tokenFile: token });
+    try {
+      await expect(second.call("ping")).resolves.toBe("pong");
+    } finally {
+      await second.close();
+    }
+    expect(fake.started).toBe(2);
   });
 });
 
