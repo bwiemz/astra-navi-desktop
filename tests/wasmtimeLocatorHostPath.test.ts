@@ -9,7 +9,7 @@ vi.mock("node:path", async () => {
   return { ...actual.win32, posix: actual.posix, win32: actual.win32, default: actual.win32 };
 });
 
-const { buildScrubbedProbeEnv, locateAstraWasmHost, locateWasmtime } =
+const { buildScrubbedProbeEnv, locateAstraWasmHost, locateWasmtime, resolveWasmtimeCandidate } =
   await import("../src/core/wasmtimeLocator.ts");
 
 const exec = (banner: string) =>
@@ -92,6 +92,32 @@ describe("wasmtime locator follows the requested platform, not the host's path r
     });
     expect(r.source).toBe("bundled");
     expect(r.binaryPath).toBe(bundled);
+  });
+
+  it("takes an explicit path on this machine's disk for another platform's binary", () => {
+    // The provisioner installs a Linux build on a Windows PC, then names it by its real path.
+    const installed =
+      "C:\\Users\\user\\AppData\\Local\\Temp\\astra\\runtimes\\wasmtime\\linux-x64\\46.0.0\\wasmtime";
+    const ok = resolveWasmtimeCandidate({
+      platform: "linux",
+      arch: "x64",
+      explicitPath: installed,
+      env: {},
+      isRegularFile: (p: string) => p === installed,
+    });
+    expect(ok).toMatchObject({ ok: true, source: "explicit", binaryPath: installed });
+
+    // Still refused: a path absolute by neither system's rules, and a network path.
+    for (const refused of ["runtimes\\wasmtime", "\\\\host\\share\\wasmtime"]) {
+      const r = resolveWasmtimeCandidate({
+        platform: "linux",
+        arch: "x64",
+        explicitPath: refused,
+        env: {},
+        isRegularFile: () => true,
+      });
+      expect(r.ok, refused).toBe(false);
+    }
   });
 
   it("keeps a POSIX TMPDIR in the scrubbed env for linux", () => {

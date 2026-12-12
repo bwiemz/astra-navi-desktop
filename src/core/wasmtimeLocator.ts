@@ -3,7 +3,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { constants as fsConstants, statSync } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
-import { posix, win32 } from "node:path";
+import { isAbsolute as isAbsoluteOnThisMachine, posix, win32 } from "node:path";
 import { openNoFollow } from "./noFollowOpen.ts";
 import { isNetworkPath } from "./pathIdentity.ts";
 import { withoutSecrets } from "./secrets.ts";
@@ -159,6 +159,19 @@ function isAbsoluteForPlatform(candidate: string, platform: NodeJS.Platform): bo
   if (!candidate || hasControlChars(candidate)) return false;
   if (isUncOrNetworkPath(candidate)) return false;
   return platform === "win32" ? win32.isAbsolute(candidate) : posix.isAbsolute(candidate);
+}
+
+/**
+ * Whether `candidate` can name a file on this machine's disk: an explicit path, or a binary about
+ * to be started. It may follow the requested platform's rules or this machine's own (the bare
+ * `isAbsolute` is the host's): provisioning another platform's binary here hands over its real
+ * path on this disk, such as `C:\...\linux-x64\wasmtime` on Windows. Paths this module builds
+ * from PATH, a home or an app folder keep to the requested platform's rules alone.
+ */
+function isAbsoluteLocalFile(candidate: string, platform: NodeJS.Platform): boolean {
+  if (isAbsoluteForPlatform(candidate, platform)) return true;
+  if (!candidate || hasControlChars(candidate) || isUncOrNetworkPath(candidate)) return false;
+  return isAbsoluteOnThisMachine(candidate);
 }
 
 function joinForPlatform(platform: NodeJS.Platform, ...parts: string[]): string {
@@ -386,7 +399,7 @@ export async function verifyWasmtimeBinaryPreSpawn(
   options: WasmtimePreSpawnCheckOptions = {},
 ): Promise<WasmtimePreSpawnCheckResult> {
   const platform = options.platform ?? process.platform;
-  if (!binaryPath || !isAbsoluteForPlatform(binaryPath, platform)) {
+  if (!binaryPath || !isAbsoluteLocalFile(binaryPath, platform)) {
     return {
       ok: false,
       sha256: null,
@@ -793,7 +806,7 @@ export function resolveWasmtimeCandidate(
         checkedCandidates,
       };
     }
-    if (!isAbsoluteForPlatform(explicitRaw, platform)) {
+    if (!isAbsoluteLocalFile(explicitRaw, platform)) {
       return {
         ok: false,
         source: "explicit",
@@ -1332,7 +1345,7 @@ export function resolveAstraWasmHostCandidate(
         checkedCandidates,
       };
     }
-    if (!isAbsoluteForPlatform(explicitRaw, platform)) {
+    if (!isAbsoluteLocalFile(explicitRaw, platform)) {
       return {
         ok: false,
         source: "explicit",
