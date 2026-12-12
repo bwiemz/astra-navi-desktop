@@ -1,6 +1,6 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { existsSync, lstatSync } from "node:fs";
-import { join } from "node:path";
+import { posix } from "node:path";
 import { promisify } from "node:util";
 import {
   assertAntiCheatBoundary,
@@ -642,7 +642,9 @@ export function findExecutableOnMacOsPath(
     if (!dir || !dir.startsWith("/") || dir.split("/").includes("..")) {
       continue;
     }
-    const candidate = join(dir, name);
+    // A macOS path, joined the POSIX way whatever system makes the plan: the bare `join` is
+    // this machine's, and on Windows named `\opt\homebrew\bin\rec`.
+    const candidate = posix.join(dir, name);
     if (checkExists) {
       if (checkExists(candidate)) return candidate;
       continue;
