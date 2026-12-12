@@ -91,6 +91,13 @@ export async function buildWasmPluginsV2(options = {}) {
         "lto=yes",
         "-C",
         "panic=abort",
+        // Paths compiled into the binary (panic locations) would name the home folder and the
+        // checkout; these make them `~/...` and `./...`. rustc applies the last mapping that
+        // matches, so the checkout, usually inside the home folder, comes second.
+        "--remap-path-prefix",
+        `${homedir()}=~`,
+        "--remap-path-prefix",
+        `${REPO_ROOT}=.`,
         srcPath,
         "-o",
         wasmPath,
