@@ -31,7 +31,7 @@
     "export-pairs": "node scripts/export-pairs.ts",
     "idle-eval": "node scripts/idle-eval.ts",
     "import-model": "node scripts/start-desktop.ts --import-model",
-    "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
+    "typecheck": "node --max-old-space-size=4096 node_modules/typescript/bin/tsc --noEmit -p tsconfig.node.json && node --max-old-space-size=4096 node_modules/typescript/bin/tsc --noEmit -p tsconfig.web.json",
     "lint": "eslint .",
     "format": "prettier --write .",
     "test": "vitest run",
