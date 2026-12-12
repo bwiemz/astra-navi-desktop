@@ -117,7 +117,7 @@ describe("WorkerMesh & LAN sovereignty", () => {
       name: "lab",
       host: "10.0.0.12",
       port: 22,
-      user: "brandon",
+      user: "sam",
       lookWithoutAsking: true,
     });
     expect(node?.accelerators[0]?.vramTotalMb).toBe(24_576);

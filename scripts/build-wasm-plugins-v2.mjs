@@ -3,7 +3,7 @@
  * Astra Navi Desktop — Staged Cross-OS WebAssembly v2 Flagship Plugin Builder & Smoke Runner (`P5-5`).
  *
  * Strictly operates ONLY on `wasm-plugins-v2/` (0 bytes touched under `plugins/` so bundled
- * Ed25519 signatures and `npm run verify:plugins` stay 7/7 PASS until Brandon's coordinated
+ * Ed25519 signatures and `npm run verify:plugins` stay 7/7 PASS until the release owner's coordinated
  * offline signing pass).
  *
  * Usage:
@@ -361,7 +361,7 @@ export function dryRunPromoteGuide() {
   const lines = [
     "Dry-Run Promotion Plan (0 bytes modified in plugins/):",
     "1. Verify staged WASM v2 bundles: node scripts/build-wasm-plugins-v2.mjs --check --smoke",
-    "2. Copy verified bundles during Brandon's coordinated offline release signing window:",
+    "2. Copy verified bundles during the release owner's coordinated offline release signing window:",
     ...V2_PLUGINS.map(
       (id) =>
         `   cp wasm-plugins-v2/${id}/{manifest.json,plugin.wasm} plugins/${id}/`,

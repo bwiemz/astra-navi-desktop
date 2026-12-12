@@ -298,9 +298,9 @@ describe("Strict Drafted-vs-Sent Speech Honesty Guard", () => {
   it("wires OutcomeLedger + honesty guard into TurnHookPipeline, MoodStateChannel, and real Brain turns while keeping default system prompt byte-identical", async () => {
     // 1. Default system prompt byte-identity invariant
     const env: EnvironmentFacts = {
-      userName: "brandon",
-      home: "/home/brandon",
-      workspace: "/home/brandon/Documents/Astra-Navi",
+      userName: "sam",
+      home: "/home/dev",
+      workspace: "/home/dev/Documents/Astra-Navi",
       osName: "Arch Linux",
       desktop: "KDE (wayland)",
       commands: new Set(["pacman"]),
