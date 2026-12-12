@@ -892,8 +892,13 @@ describe("P5 Seam 5: Voice Studio mount, gpu-backend-state.json audit, handsOff 
     });
     cleanups.push(() => station.stop());
     expect(station.isHandsOff()).toBe(false);
-    // Attach station to daemon.reach slot so setHandsOff propagates identically to live reach
-    (daemon as unknown as { reach: { station: Station } }).reach = { station };
+    // The Station stands in the daemon's live Reach's station slot, so setHandsOff reaches it as
+    // it reaches a live one. The Reach stays the daemon's: replacing it with { station } made
+    // stop() throw at reach.dispose() and skip the rest, her database's close among it, and on
+    // Windows the open her.db then held up the folder's removal past the 60 s hook timeout.
+    const reach = daemon.getReach();
+    if (!reach) throw new Error("Expected the daemon's Reach.");
+    vi.spyOn(reach, "station", "get").mockReturnValue(station);
 
     // Trigger unified handsOff kill switch via daemon RPC!
     const rpcRes = (await rpc(daemon, "handsOff.set", { off: true })) as {
@@ -909,6 +914,10 @@ describe("P5 Seam 5: Voice Studio mount, gpu-backend-state.json audit, handsOff 
     expect(workspaces.listWorktrees()).toHaveLength(0);
     expect(existsSync(wt.worktreePath)).toBe(false);
     expect(station.isHandsOff()).toBe(true);
+
+    // And she still stops all the way, closing her database last.
+    await daemon.stop();
+    expect(daemon.getStore()).toBeNull();
 
     // Verify src/main/index.ts setHandsOff also hooks all 5 subsystems
     const mainSrc = readFileSync(join(ROOT, "src/main/index.ts"), "utf8");
