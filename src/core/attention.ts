@@ -472,6 +472,11 @@ export class AttentionArbiter {
   private lastState: AttentionState | null = null;
   /** The state a return to the desk is judged from (see `noteReturnBaseline`). */
   private observedState: AttentionState | null = null;
+  /**
+   * Where the user came back from, while what waited has not been told yet. Talking to her
+   * before the short wait is up cancels the flush; this keeps the return for the next idle.
+   */
+  private pendingReturnFrom: AttentionState | null = null;
   private focusFlushTimer: NodeJS.Timeout | null = null;
   private busUnsubscribe: (() => void) | null = null;
 
@@ -708,16 +713,23 @@ export class AttentionArbiter {
     }
 
     // Coming back to the desk from focus, from being away or from a game tells what waited.
-    const lead = previousState === null ? undefined : RETURN_FLUSH_LEADS[previousState];
+    const returnFrom =
+      previousState !== null && RETURN_FLUSH_LEADS[previousState] !== undefined
+        ? previousState
+        : this.pendingReturnFrom;
+    if (this.digest.length === 0) this.pendingReturnFrom = null;
+    const lead = returnFrom === null ? undefined : RETURN_FLUSH_LEADS[returnFrom];
     if (
-      previousState !== null &&
+      returnFrom !== null &&
       lead !== undefined &&
       this.digest.length > 0 &&
       !this.focusFlushTimer
     ) {
-      const fromState: AttentionState = previousState;
+      const fromState: AttentionState = returnFrom;
+      this.pendingReturnFrom = fromState;
       this.focusFlushTimer = setTimeout(() => {
         this.focusFlushTimer = null;
+        this.pendingReturnFrom = null;
         if (this.lastState !== "idle_at_desk" || this.digest.length === 0) return;
         const flushed = this.flushDigest(lead);
         if (flushed.count === 0) return;
@@ -845,6 +857,8 @@ export class AttentionArbiter {
       return;
     }
     if (!fromObservation && state === "idle_at_desk") return;
+    // Leaving again starts a new time away: the next return is counted from there.
+    if (RETURN_FLUSH_LEADS[state] !== undefined) this.pendingReturnFrom = null;
     this.observedState = state;
   }
 
@@ -1037,6 +1051,8 @@ export class AttentionArbiter {
    */
   flushDigest(lead?: string): { count: number; summary: string; items: DigestItem[] } {
     const items = this.digest.splice(0);
+    // What waited has been told, so a later idle is not a return to announce.
+    this.pendingReturnFrom = null;
     if (items.length === 0) {
       return { count: 0, summary: "", items: [] };
     }

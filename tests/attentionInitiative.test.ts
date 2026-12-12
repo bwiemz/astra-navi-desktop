@@ -653,6 +653,53 @@ describe("an alert routed to a channel nobody can take waits instead of being lo
     expect(delivered.join("\n")).toContain("While you were away:");
   });
 
+  it("still tells what waited when the user starts talking right after coming back", async () => {
+    const { arbiter, initiative, delivered, set, current } = setup(false);
+    set({ screenLocked: true });
+    arbiter.observeSignals(current());
+    initiative.raise({
+      kind: "mission",
+      urgency: "timely",
+      requested: false,
+      text: "The Orbit build failed.",
+      key: "build-orbit-red-4",
+    });
+    set({});
+    expect(arbiter.observeSignals(current()).autoFlushScheduled).toBe(true);
+    // Talking before the short wait is up holds the news back, but must not drop it.
+    set({ voiceActive: true });
+    expect(arbiter.observeSignals(current()).autoFlushScheduled).toBe(false);
+    set({});
+    expect(arbiter.observeSignals(current()).autoFlushScheduled).toBe(true);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(delivered.join("\n")).toContain("While you were away:");
+    expect(delivered.join("\n")).toContain("The Orbit build failed.");
+  });
+
+  it("does not reopen a return once what waited has been told another way", () => {
+    const { arbiter, initiative, set, current } = setup(false);
+    set({ screenLocked: true });
+    arbiter.observeSignals(current());
+    initiative.raise({
+      kind: "mission",
+      urgency: "timely",
+      requested: false,
+      text: "The Orbit build failed.",
+      key: "build-orbit-red-5",
+    });
+    set({});
+    arbiter.observeSignals(current());
+    set({ voiceActive: true });
+    arbiter.observeSignals(current());
+    // The user asks what they missed while talking, so the digest is read out there.
+    expect(arbiter.flushDigest().count).toBe(1);
+    set({});
+    expect(arbiter.observeSignals(current()).autoFlushScheduled).toBe(false);
+    // Something held later, at the desk, is not announced as news from the time away.
+    arbiter.holdInDigest({ id: "later", kind: "alert", urgency: "digestible", text: "Later." });
+    expect(arbiter.observeSignals(current()).autoFlushScheduled).toBe(false);
+  });
+
   it("still sends to the phone when a phone route exists, and keeps nothing back", () => {
     const mobile: string[] = [];
     const arbiter = new AttentionArbiter({ interruptionBudget: 5 });
