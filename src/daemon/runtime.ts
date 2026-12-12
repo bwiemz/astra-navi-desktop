@@ -15,6 +15,7 @@ import {
   deriveAttentionState,
   signalsFromOsContext,
 } from "../core/attention.ts";
+import type { BuildWatchSupervisor } from "../core/buildWatchSupervisor.ts";
 import { ConversationArchive } from "../core/archive.ts";
 import { takeAwayMessage } from "../core/awayMessage.ts";
 import { BackgroundBrowserHands } from "../core/backgroundBrowserHands.ts";
@@ -266,6 +267,11 @@ import {
   type RecallModelStatus,
 } from "./handlers/cloudCascadeHandlers.ts";
 import {
+  createBuildWatchHandlers,
+  type BuildWatchHandlers,
+  type BuildWatchOverrides,
+} from "./handlers/buildWatchHandlers.ts";
+import {
   createCompanionHandlers,
   type CompanionController,
   type PresenceSnapshot,
@@ -475,6 +481,8 @@ export interface AstraDaemonOptions {
     /** How long without a request before the voice model is freed. */
     idleRestMs?: number;
   };
+  /** Replaces parts of the build watch (tests): its timings and where UnrealBuildTool logs. */
+  buildWatchOverrides?: BuildWatchOverrides;
   /** Replaces parts of her hearing (tests). */
   hearingOverrides?: {
     /** Stands in for the Whisper model: no model file is read, nothing is fetched. */
@@ -723,6 +731,7 @@ export class AstraDaemon {
   private readonly cloudCascade: CloudCascadeController;
   private readonly syncConnectors: SyncConnectorsController;
   private readonly companion: CompanionController;
+  private readonly buildWatch: BuildWatchHandlers;
   private readonly voiceAudio: VoiceAudioController;
   private readonly configRecovery: ConfigRecoveryController;
   private readonly ambientContinuity: AmbientContinuityController;
@@ -900,6 +909,16 @@ export class AstraDaemon {
       briefingDayEnd: this.options.briefingDayEnd,
       formatAgendaBriefing: this.options.formatAgendaBriefing,
     });
+    this.buildWatch = createBuildWatchHandlers({
+      dataPath: this.dataPath,
+      getEncryptedStore: () => this.encryptedStore,
+      getInitiative: () => this.initiative,
+      getMissionInbox: () => this.missionInbox,
+      getReach: () => this.reach,
+      getWorkspace: () => this.getWorkspaceDir(),
+      getIdeBridgeServer: () => this.ideBridgeServer,
+      overrides: this.options.buildWatchOverrides,
+    });
     this.voiceAudio = createVoiceAudioHandlers({
       config: this.config,
       dataPath: this.dataPath,
@@ -912,6 +931,8 @@ export class AstraDaemon {
       getFastVoiceTimers: () => this.fastVoiceTimers,
       getMissionInbox: () => this.missionInbox,
       getGameWatch: () => this.gameWatch,
+      getBuildWatch: () => this.buildWatch.supervisor(),
+      getStandingOrders: () => this.orders,
       getIpcServer: () => this.ipcServer,
       setHandsOff: (off) => this.setHandsOff(off),
       isScreenLocked: () => this.isLocked() || this.screenLocked,
@@ -1370,6 +1391,9 @@ export class AstraDaemon {
   }
   getProactiveTuning(): ProactiveTuningEngine | null {
     return this.proactiveTuning;
+  }
+  getBuildWatch(): BuildWatchSupervisor | null {
+    return this.buildWatch.supervisor();
   }
   getFastVoiceTimers(): FastVoiceTimerManager | null {
     return this.fastVoiceTimers;
@@ -3151,11 +3175,14 @@ export class AstraDaemon {
       // Cuts speech and the brain turn only. Cancelling a mission is `stopMission`'s alone:
       // it knows who asked and its outcome is what the inbox reports, so a stop reaches the
       // board once and is credited to the right surface.
-      onStopTask: () => {
+      onStopTask: (task) => {
         this.uiBridge.onVoiceStopSpeaking?.();
         this.voiceAudio.interruptSpeaking();
         this.brain?.interrupt();
+        return this.buildWatch.onInboxStop(task);
       },
+      onDecisionResolved: (decision, resolution) =>
+        this.buildWatch.onDecisionResolved(decision, resolution),
       stopMission: async (missionId, ctx) =>
         (await this.board?.cancel(
           missionId,
@@ -3284,6 +3311,7 @@ export class AstraDaemon {
       },
     });
     await this.fastVoiceTimers.start();
+    await this.buildWatch.start();
     warmFastVoiceEarcons();
 
     this.reach = new Reach({
@@ -3930,6 +3958,7 @@ export class AstraDaemon {
                   : Promise.resolve({ lines: [], storage: [], freeBytes: null }),
               orders: this.orders ?? undefined,
               games: this.gameWatch ?? undefined,
+              buildWatch: this.buildWatch.services(),
               agenda: this.options.brainOverrides?.shipAgenda
                 ? this.options.brainOverrides.shipAgenda().agenda
                 : (this.agenda ?? undefined),
@@ -5226,6 +5255,7 @@ export class AstraDaemon {
         return this.revokeDeviceEverywhere(deviceId, reason ? { reason } : undefined);
       },
       ...this.companion.buildRpcHandlers(),
+      ...this.buildWatch.buildRpcHandlers(),
       ...this.cloudCascade.buildRpcHandlers(),
       ...this.agencyMission.buildRpcHandlers(),
       ...this.pluginLifecycle.buildRpcHandlers(),
@@ -5346,6 +5376,7 @@ export class AstraDaemon {
       }
       this.unrealBuildWatchers.clear();
       await this.ambientContinuity.stop().catch(() => undefined);
+      await this.buildWatch.stop().catch(() => undefined);
       this.disconnectCharacterState?.();
       this.disconnectCharacterState = null;
       this.sharedAttention = null;

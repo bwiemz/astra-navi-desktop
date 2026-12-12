@@ -469,6 +469,7 @@ export class AttentionArbiter {
     { sequence: number; outcome: BuildLineage["outcome"]; id: string }
   >();
   private readonly autoFlushListeners = new Set<(event: AutoFlushDigestEvent) => void>();
+  private readonly observedListeners = new Set<(state: AttentionState) => void>();
   private lastState: AttentionState | null = null;
   /** The state a return to the desk is judged from (see `noteReturnBaseline`). */
   private observedState: AttentionState | null = null;
@@ -698,6 +699,39 @@ export class AttentionArbiter {
    * (~15 s) so post-focus updates surface cleanly once the user actually steps out of focus.
    */
   observeSignals(signals: AttentionSignals): {
+    state: AttentionState;
+    previousState: AttentionState | null;
+    autoFlushScheduled: boolean;
+  } {
+    const result = this.processSignals(signals);
+    for (const listener of this.observedListeners) {
+      try {
+        listener(result.state);
+      } catch {
+        // Isolate listener errors.
+      }
+    }
+    return result;
+  }
+
+  /** Registers a listener told each state `observeSignals` derives; returns its unsubscribe. */
+  onObserved(listener: (state: AttentionState) => void): () => void {
+    this.observedListeners.add(listener);
+    return () => {
+      this.observedListeners.delete(listener);
+    };
+  }
+
+  /**
+   * Records a build result told to the user directly, outside the digest, as the newest known
+   * result of its lineage, so an older queued line about that build is no longer news. A queued
+   * line about this same result must carry this same `id`.
+   */
+  noteBuildResult(lineage: BuildLineage, id: string): void {
+    this.noteLineage({ id, kind: "build_result", urgency: "digestible", text: "", buildLineage: lineage });
+  }
+
+  private processSignals(signals: AttentionSignals): {
     state: AttentionState;
     previousState: AttentionState | null;
     autoFlushScheduled: boolean;

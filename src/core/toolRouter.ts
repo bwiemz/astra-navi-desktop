@@ -296,6 +296,17 @@ export const HINTS: Readonly<Record<string, Hint>> = {
     ],
     with: [TOOLS.reminders],
   },
+  [TOOLS.watchBuild]: {
+    words:
+      /\bwatch_build\b|\.uproject\b|\b(?:unreal|ue[45]?)\s+(?:build|project|engine|editor)s?\b|\b(?:watch|keep (?:an eye|watch) on|monitor|tell me (?:when|if)|let me know (?:when|if))\b[^\n]{0,40}?\bbuilds?\b|ビルド|构建/i,
+    sayings: [
+      "keep an eye on the Orbit build",
+      "watch the Unreal build",
+      "tell me if my build breaks",
+      "ビルドを見張って",
+    ],
+    with: [TOOLS.reminders],
+  },
   [TOOLS.notifications]: {
     words:
       /\b(?:notifications?|notified|who messaged|did i miss|pinged me|that ping|that popup)\b|通知|お知らせ/i,

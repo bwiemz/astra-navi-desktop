@@ -530,7 +530,7 @@ type Found = string | null;
 
 const UNREADABLE = "settings that could not be read";
 
-async function readSmallFile(path: string, limit = 1 << 20): Promise<Buffer> {
+export async function readSmallFile(path: string, limit = 1 << 20): Promise<Buffer> {
   // Opened without waiting (a pipe would never answer) and checked once open, so that what
   // is read is the regular file that was checked.
   const handle = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
@@ -895,7 +895,7 @@ function configFilesOf(gitdir: string, common: string): string[] {
 }
 
 /** The git folder a work tree's `.git` names (a folder, or a `.git` file), "none", or null when unreadable. */
-async function gitDirOfWorkTree(worktree: string): Promise<string | "none" | null> {
+export async function gitDirOfWorkTree(worktree: string): Promise<string | "none" | null> {
   const dotGit = join(worktree, ".git");
   let info;
   try {

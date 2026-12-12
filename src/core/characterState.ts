@@ -257,6 +257,7 @@ const VERIFIED_COMPLETE_TOOLS = new Set([
   "run_command",
   "start_mission",
   "keep_watch",
+  "watch_build",
   "operate",
 ]);
 

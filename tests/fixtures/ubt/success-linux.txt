@@ -1,0 +1,10 @@
+Log started at 11/20/2026 22:33:25 (2026-11-21T03:33:25Z)
+Resolved project argument /home/user/Documents/Unreal Projects/Orbit/Orbit.uproject to /home/user/Documents/Unreal Projects/Orbit/Orbit.uproject
+Command line: /opt/UnrealEngine/Engine/Binaries/DotNET/UnrealBuildTool/UnrealBuildTool.dll OrbitEditor Linux Development "-Project=/home/user/Documents/Unreal Projects/Orbit/Orbit.uproject" -WaitMutex -FromMsBuild
+Using bundled DotNet SDK version: 8.0.300
+Building UnrealEditor - OrbitEditor - Linux - Development
+[1/3] Compile [x64] Orbit.cpp
+[2/3] Compile [x64] OrbitGameMode.cpp
+[3/3] Link [x64] libUnrealEditor-Orbit.so
+Result: Succeeded
+Total execution time: 68.74 seconds

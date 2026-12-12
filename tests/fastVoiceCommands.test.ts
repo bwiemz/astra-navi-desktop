@@ -1521,3 +1521,280 @@ describe("fast voice timers: corrections, fractions, several timers and edits", 
     expect(expired.map((t) => t.label)).toEqual(["short"]);
   });
 });
+
+describe("fast voice: what she is watching, and stopping a watch", () => {
+  type WatchCtx = NonNullable<Parameters<typeof tryHandleFastVoiceCommand>[1]>;
+  type WatchStub = NonNullable<WatchCtx["buildWatch"]>;
+  type OrdersStub = NonNullable<WatchCtx["standingOrders"]>;
+
+  function summary(id: string, projectName: string, status: "watching" | "ended" = "watching") {
+    return {
+      id,
+      projectName,
+      branch: "main",
+      status,
+      endsAt: "2026-12-12T18:00:00.000Z",
+      promise: "p",
+    };
+  }
+
+  function stubWatch(names: string[]) {
+    const cancel = vi.fn(async (idOrName: string) => {
+      const wanted = idOrName.trim().toLowerCase();
+      const matches = names.filter((n) => wanted === "" || n.toLowerCase() === wanted);
+      const [only] = matches;
+      if (matches.length === 1 && only) {
+        return { ok: true as const, commitment: { subject: { projectName: only } } };
+      }
+      return {
+        ok: false as const,
+        reason: matches.length > 1 ? ("ambiguous" as const) : ("none" as const),
+        names: matches.length > 1 ? matches : names,
+      };
+    });
+    const watch = {
+      list: () => names.map((n, i) => summary(`w${i}`, n)),
+      describe: () =>
+        names.length === 0
+          ? "I'm not watching any builds."
+          : names.map((n) => `I'm watching the ${n} build on main until 18:00.`).join(" "),
+      cancel,
+    };
+    return { watch: watch as unknown as WatchStub, cancel };
+  }
+
+  function stubOrders(titles: string[]) {
+    const cancel = vi.fn((id: string) => Promise.resolve(id !== ""));
+    const orders = {
+      list: () => titles.map((title, i) => ({ id: `o${i}`, title })),
+      cancel,
+    };
+    return { orders: orders as unknown as OrdersStub, cancel };
+  }
+
+  async function say(
+    utterance: string,
+    ctx: Parameters<typeof tryHandleFastVoiceCommand>[1],
+  ): Promise<{ reply: string; ok: boolean }> {
+    const res = await tryHandleFastVoiceCommand(utterance, ctx);
+    if (!res.matched) throw new Error(`expected "${utterance}" to match`);
+    expect(res.commandKind).toBe("watch");
+    return { reply: res.reply, ok: res.ok };
+  }
+
+  /** Left to the brain: she may mean the screen she's keeping an eye on, or nothing of hers. */
+  async function leftToTheBrain(
+    utterance: string,
+    ctx: Parameters<typeof tryHandleFastVoiceCommand>[1],
+  ): Promise<void> {
+    const frames: unknown[] = [];
+    const spoken: string[] = [];
+    const res = await tryHandleFastVoiceCommand(utterance, {
+      ...ctx,
+      onAudioFrame: (frame) => frames.push(frame),
+      speakShortPhrase: (reply) => {
+        spoken.push(reply);
+      },
+    });
+    expect(res, utterance).toEqual({ matched: false });
+    expect(frames).toEqual([]);
+    expect(spoken).toEqual([]);
+  }
+
+  it("parses every phrase, and leaves nearby phrases alone", () => {
+    for (const phrase of [
+      "what are you watching",
+      "what are you watching?",
+      "what are you keeping an eye on",
+      "are you watching anything",
+    ]) {
+      expect(parseFastVoiceCommand(phrase), phrase).toEqual({ kind: "watch", subcommand: "list" });
+    }
+    const cancels: [string, string | null][] = [
+      ["stop watching", null],
+      ["stop watching the orbit build", "orbit"],
+      ["stop watching orbit", "orbit"],
+      ["you can stop watching the build", null],
+      ["Stop watching the Orbit project.", "Orbit"],
+    ];
+    for (const [phrase, target] of cancels) {
+      expect(parseFastVoiceCommand(phrase), phrase).toEqual({
+        kind: "watch",
+        subcommand: "cancel",
+        target,
+      });
+    }
+    expect(parseFastVoiceCommand("stop")).toEqual({ kind: "stop" });
+    expect(parseFastVoiceCommand("stop the timer")?.kind).toBe("timer");
+    expect(parseFastVoiceCommand("watch out")).toBeNull();
+    expect(parseFastVoiceCommand("open watch")?.kind).toBe("app_launch");
+  });
+
+  it("classifies both as daemon-owned and refused on a locked screen", () => {
+    expect(classifyVoiceCommandOwnership({ kind: "watch", subcommand: "list" })).toEqual({
+      owner: "daemon_service",
+      mutating: false,
+      requiresDesktopLocalHook: false,
+      allowedWhenScreenLocked: false,
+      canonicalCommand: "watch.list",
+    });
+    expect(
+      classifyVoiceCommandOwnership({ kind: "watch", subcommand: "cancel", target: null }),
+    ).toEqual({
+      owner: "daemon_service",
+      mutating: true,
+      requiresDesktopLocalHook: false,
+      allowedWhenScreenLocked: false,
+      canonicalCommand: "watch.cancel",
+    });
+  });
+
+  it("lists build watches and standing orders", async () => {
+    const { watch } = stubWatch(["Orbit"]);
+    const { orders } = stubOrders(["the nightly backup", "disk space"]);
+    expect((await say("what are you watching", { buildWatch: watch })).reply).toBe(
+      "I'm watching the Orbit build on main until 18:00.",
+    );
+    expect(
+      (await say("what are you watching?", { buildWatch: watch, standingOrders: orders })).reply,
+    ).toBe(
+      "I'm watching the Orbit build on main until 18:00. I'm also keeping watch on: the nightly backup, disk space.",
+    );
+    const none = stubWatch([]).watch;
+    expect(
+      (await say("what are you watching", { buildWatch: none, standingOrders: orders })).reply,
+    ).toBe("I'm keeping watch on: the nightly backup, disk space.");
+    // She may still be keeping an eye on the screen: only builds and orders are named.
+    expect((await say("are you watching anything", { buildWatch: none })).reply).toBe(
+      "I'm not watching any builds or standing orders.",
+    );
+  });
+
+  it("cannot check without a supervisor", async () => {
+    for (const phrase of ["what are you watching", "stop watching"]) {
+      expect(await say(phrase, { buildWatch: null })).toEqual({
+        reply: "I can't check that right now.",
+        ok: false,
+      });
+    }
+  });
+
+  it("stops a named or the only build watch", async () => {
+    const { watch, cancel } = stubWatch(["Orbit", "Nova"]);
+    expect((await say("stop watching the orbit build", { buildWatch: watch })).reply).toBe(
+      "Stopped watching the Orbit build.",
+    );
+    expect(cancel).toHaveBeenCalledWith("orbit");
+    const solo = stubWatch(["Orbit"]);
+    expect((await say("stop watching", { buildWatch: solo.watch })).reply).toBe(
+      "Stopped watching the Orbit build.",
+    );
+    expect(solo.cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back to a standing order by title, then by a whole word in the title", async () => {
+    const { watch } = stubWatch(["Orbit"]);
+    const { orders, cancel } = stubOrders(["Disk Space", "the nightly backup"]);
+    const ctx = { buildWatch: watch, standingOrders: orders };
+    expect((await say("stop watching disk space", ctx)).reply).toBe(
+      "Stopped keeping watch on Disk Space.",
+    );
+    expect(cancel).toHaveBeenLastCalledWith("o0");
+    expect((await say("stop watching the backup", ctx)).reply).toBe(
+      "Stopped keeping watch on the nightly backup.",
+    );
+    expect(cancel).toHaveBeenLastCalledWith("o1");
+    // A fragment of a word is not a match.
+    const before = cancel.mock.calls.length;
+    await leftToTheBrain("stop watching back", ctx);
+    expect(cancel).toHaveBeenCalledTimes(before);
+  });
+
+  it("leaves a name that fits no watch to the brain", async () => {
+    const { watch, cancel } = stubWatch(["Orbit"]);
+    const { orders, cancel: cancelOrder } = stubOrders(["disk space"]);
+    const ctx = { buildWatch: watch, standingOrders: orders };
+    for (const phrase of ["stop watching Zephyr", "stop watching me", "stop watching the screen"]) {
+      await leftToTheBrain(phrase, ctx);
+    }
+    expect(cancelOrder).not.toHaveBeenCalled();
+    // The supervisor was asked about the name and found none: nothing was stopped.
+    expect(cancel.mock.calls.map(([name]) => name)).toEqual(["Zephyr", "me", "screen"]);
+  });
+
+  it("with no name, counts builds and orders together", async () => {
+    // Nothing of hers to stop: it may be the screen, so the brain has it.
+    const empty = stubWatch([]);
+    await leftToTheBrain("stop watching", { buildWatch: empty.watch });
+
+    const onlyOrder = stubOrders(["disk space"]);
+    expect(
+      (await say("stop watching", { buildWatch: empty.watch, standingOrders: onlyOrder.orders }))
+        .reply,
+    ).toBe("Stopped keeping watch on disk space.");
+    expect(onlyOrder.cancel).toHaveBeenCalledWith("o0");
+
+    const two = stubWatch(["Orbit", "Nova"]);
+    const orders = stubOrders(["disk space"]);
+    expect(
+      (await say("stop watching", { buildWatch: two.watch, standingOrders: orders.orders })).reply,
+    ).toBe("Which one: Orbit, Nova or disk space?");
+    const pair = stubWatch(["Orbit", "Nova"]);
+    expect((await say("stop watching", { buildWatch: pair.watch })).reply).toBe(
+      "Which one: Orbit or Nova?",
+    );
+    for (const spy of [two.cancel, orders.cancel, pair.cancel]) expect(spy).not.toHaveBeenCalled();
+
+    const oneAndOne = stubWatch(["Orbit"]);
+    expect(
+      (await say("stop watching", { buildWatch: oneAndOne.watch, standingOrders: orders.orders }))
+        .reply,
+    ).toBe("Which one: Orbit or disk space?");
+  });
+
+  it("refuses both on a locked screen, changing nothing", async () => {
+    const { watch, cancel } = stubWatch(["Orbit"]);
+    const { orders, cancel: cancelOrder } = stubOrders(["disk space"]);
+    const ctx = { buildWatch: watch, standingOrders: orders, isScreenLocked: () => true };
+    for (const phrase of ["what are you watching", "stop watching orbit"]) {
+      const res = await say(phrase, ctx);
+      expect(res.ok).toBe(false);
+      expect(res.reply).not.toContain("Orbit");
+    }
+    expect(cancel).not.toHaveBeenCalled();
+    expect(cancelOrder).not.toHaveBeenCalled();
+  });
+
+  it("a dry run gives the same replies and cancels nothing", async () => {
+    const { watch, cancel } = stubWatch(["Orbit", "Nova"]);
+    const { orders, cancel: cancelOrder } = stubOrders(["disk space"]);
+    const ctx = { buildWatch: watch, standingOrders: orders, dryRun: true };
+    expect((await say("stop watching orbit", ctx)).reply).toBe("Stopped watching the Orbit build.");
+    expect((await say("stop watching disk space", ctx)).reply).toBe(
+      "Stopped keeping watch on disk space.",
+    );
+    expect((await say("stop watching", ctx)).reply).toBe("Which one: Orbit, Nova or disk space?");
+    await leftToTheBrain("stop watching nothing", ctx);
+    expect(cancel).not.toHaveBeenCalled();
+    expect(cancelOrder).not.toHaveBeenCalled();
+  });
+
+  it("the daemon answers 'what are you watching' without the brain", async () => {
+    const root = await tempDir("astra-daemon-watch-voice-");
+    const daemon = new AstraDaemon({
+      dataDirOverride: join(root, "data"),
+      workspaceDirOverride: join(root, "workspace"),
+      cacheDirOverride: join(root, "cache"),
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      encryptionPassphrase: "watch-voice-test-passphrase",
+    });
+    cleanups.push(() => daemon.stop());
+    await daemon.start();
+    const res = await daemon.handleFastVoiceUtterance("what are you watching", {
+      source: "desktop",
+    });
+    if (!res.matched) throw new Error("expected a watch match");
+    expect(res.reply).toBe("I'm not watching any builds or standing orders.");
+  });
+});

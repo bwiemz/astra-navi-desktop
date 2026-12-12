@@ -420,6 +420,8 @@ export interface SetNextDecisionInput {
   pcOnly?: boolean;
   sensitive?: boolean;
   createdAt?: string;
+  /** `false` leaves the bound task ("stop", "undo that", "where were we?") as it is. */
+  makeActionable?: boolean;
 }
 
 /**
@@ -1129,6 +1131,7 @@ export class MissionInboxStore {
         taskId: input.taskId,
         title: cleanText(input.prompt, MAX_TITLE_CHARS) || "Pending decision",
         status: "waiting_decision",
+        ...(input.makeActionable === false ? { makeActionable: false } : {}),
       });
       item = this.items[0];
     }
@@ -1156,7 +1159,7 @@ export class MissionInboxStore {
       item.status = "waiting_decision";
     }
     item.updatedAt = now;
-    this.lastActionableTaskId = item.taskId;
+    if (input.makeActionable !== false) this.lastActionableTaskId = item.taskId;
     this.updatedAt = now;
     this.emit();
     await this.persist();

@@ -112,6 +112,7 @@ export const SUBWORKER_KNOWN_MUTATING_TOOLS: ReadonlySet<string> = new Set([
   "borrow_phone_camera",
   "remote",
   "keep_watch",
+  "watch_build",
   "activate_skill",
   "agenda",
   "windows",

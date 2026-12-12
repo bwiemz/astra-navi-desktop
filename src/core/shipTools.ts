@@ -2,7 +2,14 @@ import { defineChatSessionFunction, type ChatSessionModelFunctions } from "./too
 import type { Agenda } from "./agenda.ts";
 import { createAgendaTools } from "./agendaTools.ts";
 import { guarded, type ToolHost } from "./agentTools.ts";
+import type {
+  WatchCancelOutcome,
+  WatchStartOutcome,
+  WatchSummary,
+} from "./buildWatchSupervisor.ts";
+import { watchSubject, type BuildWatchPreview } from "./buildWatchTargets.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
+import type { CommitmentSubject, WatchResultRecord } from "./commitments.ts";
 import { appendOwnerOnlyFile } from "./exportFiles.ts";
 import {
   describeMission,
@@ -19,7 +26,14 @@ import {
   spareStorage,
   type SelfCheckResult,
 } from "./selfCheck.ts";
-import { missionFor, missionRequest, orderFor, orderRequest, TOOLS } from "./permissions.ts";
+import {
+  missionFor,
+  missionRequest,
+  orderFor,
+  orderRequest,
+  TOOLS,
+  watchFor,
+} from "./permissions.ts";
 import { isAmbiguousClock, settleWhen, type ReminderStore } from "./reminders.ts";
 import { withoutSecrets } from "./secrets.ts";
 import {
@@ -34,6 +48,17 @@ import {
   type StandingOrders,
 } from "./standingOrders.ts";
 import { describeShipStatus, findAlerts, readShipStatus } from "./status.ts";
+
+/** Her promises to keep an eye on Unreal builds. */
+export interface BuildWatchService {
+  /** The project a `watch_build` call names, and what still needs the user's yes at the PC. */
+  preview(input: unknown): Promise<BuildWatchPreview>;
+  /** The user said yes at the PC: the project's folder and UnrealBuildTool's log may be read. */
+  approve(projectDir: string): Promise<void>;
+  watch(subject: CommitmentSubject): Promise<WatchStartOutcome>;
+  list(): WatchSummary[];
+  cancel(idOrName: string): Promise<WatchCancelOutcome>;
+}
 
 /** What the ship tools work with. */
 export interface ShipServices {
@@ -53,12 +78,28 @@ export interface ShipServices {
   agenda?: Agenda;
   /** Which game is on and how long has been played today, in a line; empty when there is nothing to say. */
   games?: { describe(): string };
+  /** Watches of Unreal builds that she promised to keep. */
+  buildWatch?: BuildWatchService;
 }
 
 function clock(date: Date): string {
   const sameDay = date.toDateString() === new Date().toDateString();
   const time = date.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
   return sameDay ? `${time} today` : `${time} on ${date.toLocaleDateString("en-CA")}`;
+}
+
+/** " The last build failed: Foo.cpp:12: message.", with only the parts the error has. */
+function lastBuildSentence(last: WatchResultRecord): string {
+  if (last.outcome === "passed") return " The last build passed.";
+  const e = last.firstError;
+  const where = e?.file ? (e.line !== undefined ? `${e.file}:${e.line}` : e.file) : "";
+  const message =
+    e?.message
+      .replace(/\s+/g, " ")
+      .trim()
+      .replace(/(?<![\s.!?])[\s.!?]+$/, "") ?? "";
+  const detail = [where, message].filter((part) => part !== "").join(": ");
+  return ` The last build failed${detail ? `: ${detail}` : ""}.`;
 }
 
 /**
@@ -143,10 +184,15 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
 
     [TOOLS.reminders]: defineChatSessionFunction({
       description:
-        "List the reminders, timers and standing orders (keep_watch) that are set, or cancel one by giving its id.",
+        "List the reminders, timers, standing orders (keep_watch) and build watches (watch_build) that are set, or cancel one by giving its id.",
       params: {
         type: "object",
-        properties: { cancel: { type: "string", description: "Id of a reminder to cancel." } },
+        properties: {
+          cancel: {
+            type: "string",
+            description: "Id of a reminder, standing order or build watch to cancel.",
+          },
+        },
       },
       handler: guarded<{ cancel?: string }>(
         host,
@@ -156,6 +202,11 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
           const cancel = (input.cancel ?? "").trim();
           if (cancel) {
             if (await services.orders?.cancel(cancel)) return `Cancelled standing order ${cancel}.`;
+            // A name that fits no build watch, or several, is no build watch's id.
+            const stopped = await services.buildWatch?.cancel(cancel);
+            if (stopped?.ok) {
+              return `Stopped watching the ${stopped.commitment.subject.projectName} build.`;
+            }
             return (await services.reminders.cancel(cancel))
               ? `Cancelled reminder ${cancel}.`
               : `No reminder has the id ${cancel}.`;
@@ -170,6 +221,9 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
             ...(services.orders?.list() ?? []).map(
               (order) => `Standing order ${describeOrder(order)}`,
             ),
+            ...(services.buildWatch?.list() ?? [])
+              .filter((watch) => watch.status !== "ended")
+              .map((watch) => `Build watch [${watch.id}] ${watch.promise}`),
           ];
           return lines.length === 0 ? "No reminders or standing orders are set." : lines.join("\n");
         },
@@ -247,6 +301,65 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
                   return `No standing order was needed: it is already so (${describeCondition(order)}). ${now}\n${replaceInternalCaptain("Tell Captain that; nothing is being watched.", host.userAddress?.())}`;
                 }
                 return `Standing order [${order.id}] is in force: ${everyMinutes(order.everyMinutes)} you ${describeCheck(order.check)}, and you will be told when ${describeCondition(order)}. It ends by itself on ${order.expiresAt.slice(0, 10)}. ${now}\n${replaceInternalCaptain("Tell Captain it is set and what the check says now. Do not check it yourself again.", host.userAddress?.())}`;
+              },
+            ),
+          }),
+        }
+      : {}),
+
+    ...(services.buildWatch
+      ? {
+          [TOOLS.watchBuild]: defineChatSessionFunction({
+            description:
+              'Keep an eye on an Unreal project\'s builds ("watch the Orbit build", "keep an eye on the Unreal build"): from Rider or Visual Studio, and from the editor while it is open. Captain is told when a build fails and when it is fixed. It ends by itself after 12 hours; reminders lists and cancels it. For a command or a web address use keep_watch. Say exactly what it answers.',
+            params: {
+              type: "object",
+              properties: {
+                project: {
+                  type: "string",
+                  description:
+                    'The project\'s name as Captain said it ("Orbit"). Empty for "the build" or "the Unreal build".',
+                },
+                until: {
+                  type: "string",
+                  description: 'When to stop, if Captain said ("18:00"). Else empty.',
+                },
+              },
+            },
+            handler: guarded<{ project?: string; until?: string }>(
+              host,
+              TOOLS.watchBuild,
+              (input) => `Setting up a build watch${input.project ? `: ${input.project}` : ""}`,
+              async (input) => {
+                const buildWatch = services.buildWatch;
+                if (!buildWatch) return "Nothing is watched: build watches are not available.";
+                // The project the user was shown and said yes to, not one found a second time.
+                const settled = watchFor(input);
+                const target = settled ?? (await buildWatch.preview(input));
+                if (target.kind === "ambiguous") return target.question;
+                if (target.kind === "none") {
+                  return target.name
+                    ? `I couldn't find an Unreal project called ${target.name}.`
+                    : "I couldn't find an Unreal project.";
+                }
+                if (target.needsApproval || target.needsUbtApproval) {
+                  // Nobody at the PC said yes to this folder: nothing is read or remembered.
+                  if (!settled) {
+                    return `I need your OK at the PC before I watch the ${target.projectName} build.`;
+                  }
+                  await buildWatch.approve(target.projectDir);
+                }
+                const outcome = await buildWatch.watch(watchSubject(target));
+                if (!outcome.ok) return outcome.message;
+                const { lastBuild } = outcome;
+                // A compiler's words quote the project's source: text from outside.
+                if (lastBuild?.outcome === "failed") host.noteOutsideText();
+                const last = lastBuild ? lastBuildSentence(lastBuild) : "";
+                const deadline =
+                  typeof input.until === "string" && input.until.trim() !== ""
+                    ? " I can't take a deadline yet, so I'll watch for 12 hours."
+                    : "";
+                return `${outcome.promise}${last}${deadline}`;
               },
             ),
           }),
