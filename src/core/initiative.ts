@@ -6,6 +6,7 @@ import {
   type AttentionSignals,
   type AttentionState,
   type AutoFlushDigestEvent,
+  type BuildLineage,
   type CategorySuppressionState,
   type DigestItem,
   type UrgencyTier,
@@ -126,6 +127,8 @@ export interface ShipEvent {
   proactiveCategory?: string;
   /** Tactical metadata for `kind: "tactical"` game callouts gated by combat/lull state. */
   tactical?: TacticalEventMeta;
+  /** For a build result whose producer knows the build's full lineage: lets the digest settle it. */
+  buildLineage?: BuildLineage;
 }
 
 export interface InitiativeDeps {
@@ -1078,6 +1081,7 @@ export class Initiative {
       text: event.text,
       plain: event.plain ?? event.text,
       at: new Date(this.now()).toISOString(),
+      ...(event.buildLineage ? { buildLineage: event.buildLineage } : {}),
     };
   }
 

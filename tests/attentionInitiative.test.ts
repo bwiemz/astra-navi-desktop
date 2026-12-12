@@ -239,6 +239,72 @@ describe("Focus-Aware Proactivity & Digest Batching (F7.3)", () => {
     expect(deliveries[0]?.text).toContain("Calendar reminder");
   });
 
+  it("carries a build's lineage from Initiative into the digest, so a fixed build is told once", async () => {
+    const deliveries: { text: string; outsideText: boolean; plain: string }[] = [];
+    let inMeeting = true;
+    const arbiter = new AttentionArbiter();
+    const initiative = new Initiative({
+      deliver: (text, opts) => deliveries.push({ text, ...opts }),
+      whenFree: async () => undefined,
+      doNotDisturb: () => false,
+    });
+    initiative.attachAttentionArbiter(arbiter, () => ({
+      gameActive: false,
+      voiceActive: false,
+      screenLocked: false,
+      idleSeconds: 0,
+      phoneOnLan: false,
+      inMeeting,
+    }));
+    const lineage = {
+      workspace: "/tmp/astra-digest-test/orbit",
+      branch: "experimental",
+      target: "orbit:test",
+      run: "run-41",
+      label: "Orbit",
+    };
+    initiative.raise({
+      kind: "mission",
+      requested: false,
+      key: "build:orbit:red",
+      text: "Watched build failed.",
+      plain: "Orbit (npm) failed: app.ts:3 broken import",
+      buildLineage: { ...lineage, outcome: "failed", sequence: 1 },
+    });
+    // Resent without a key, so Initiative's own repeat check cannot catch it; it gets a new ID.
+    initiative.raise({
+      kind: "mission",
+      requested: false,
+      text: "Watched build failed.",
+      plain: "Orbit (npm) failed: app.ts:3 broken import",
+      buildLineage: { ...lineage, outcome: "failed", sequence: 1 },
+    });
+    initiative.raise({
+      kind: "mission",
+      requested: false,
+      key: "build:orbit:green",
+      text: "Watched build recovered.",
+      plain: "Orbit (npm) recovered to green.",
+      buildLineage: { ...lineage, outcome: "passed", sequence: 2 },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(deliveries).toHaveLength(0);
+    expect(arbiter.queuedDigest().map((item) => item.buildLineage?.outcome)).toEqual([
+      "failed",
+      "failed",
+      "passed",
+    ]);
+    expect(arbiter.queuedDigest().map((item) => item.stale === true)).toEqual([false, true, false]);
+
+    inMeeting = false;
+    const flushed = initiative.flushAttentionDigest("After your meeting:");
+    expect(flushed.count).toBe(3);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(deliveries).toHaveLength(1);
+    expect(deliveries[0]?.text).toContain("Orbit on experimental passed after a retry.");
+    expect(deliveries[0]?.text).not.toContain("broken import");
+  });
+
   it("does not double-count synchronous AttentionArbiter budget across raise() and drain()", async () => {
     const deliveries: { text: string; outsideText: boolean; plain: string }[] = [];
     const raisedKeys: string[] = [];
