@@ -20,7 +20,11 @@ import {
 } from "../src/core/fastVoiceCommands.ts";
 import { GameWatch } from "../src/core/gameWatch.ts";
 import { MissionInboxStore, type MissionInboxDeps } from "../src/core/missionInbox.ts";
-import type { AnsweredFrom, MissionCancelOutcome } from "../src/core/missionPlan.ts";
+import {
+  planMission,
+  type AnsweredFrom,
+  type MissionCancelOutcome,
+} from "../src/core/missionPlan.ts";
 import { SnapshotUndoManager } from "../src/core/snapshotUndo.ts";
 import { DaemonVoice } from "../src/core/voice/daemonVoice.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
@@ -597,6 +601,72 @@ describe("fastVoiceCommands", () => {
     expect(inbox.snapshot().items.find((item) => item.taskId === "mission:m-def456")?.status).toBe(
       "running",
     );
+  });
+
+  it("keeps a sensitive approval open when a phone's stop may not decline it, through the daemon's own hook", async () => {
+    const root = await tempDir("astra-daemon-stop-sensitive-");
+    const daemon = new AstraDaemon({
+      dataDirOverride: join(root, "data"),
+      workspaceDirOverride: join(root, "workspace"),
+      cacheDirOverride: join(root, "cache"),
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      encryptionPassphrase: "stop-sensitive-test-passphrase",
+    });
+    cleanups.push(() => daemon.stop());
+    await daemon.start();
+    const desk = daemon.getApprovalDesk();
+    const inbox = daemon.getMissionInbox();
+    if (!desk || !inbox) throw new Error("expected the daemon's approval desk and inbox");
+
+    // A mission the board does not hold, asking a PC-only question.
+    const made = planMission(
+      { title: "Rotate keys", steps: [{ title: "Read the keyring", command: "ls /tmp/keys" }] },
+      [],
+      new Date("2026-12-11T10:00:00Z"),
+    );
+    if ("problem" in made) throw new Error(made.problem);
+    const { mission } = made;
+    const step = mission.steps[0];
+    if (!step) throw new Error("expected a step");
+    const takeDown = new AbortController();
+    cleanups.push(async () => takeDown.abort());
+    let answered: { allowed: boolean; by: AnsweredFrom } | null = null;
+    void desk
+      .ask(
+        { mission, index: 0, step, sensitive: true, reason: "It reads a private place." },
+        takeDown.signal,
+      )
+      .then(
+        (answer) => (answered = answer),
+        () => undefined,
+      );
+    const card = desk.allCards()[0];
+    if (!card) throw new Error("expected the open card");
+    await inbox.syncFromApprovalCard(card);
+    expect(inbox.snapshot().nextDecision).toMatchObject({ approvalId: card.id, sensitive: true });
+
+    const fromPhone = await daemon.handleFastVoiceUtterance("stop", {
+      source: "phone",
+      deviceName: "Pixel 9",
+    });
+    if (!fromPhone.matched) throw new Error("expected stop match");
+    expect(fromPhone.reply).toBe(`I've stopped talking. I couldn't confirm "Rotate keys" stopped.`);
+    expect(fromPhone.ok).toBe(false);
+    // Still open at the PC, and still shown as waiting on every surface.
+    expect(desk.allCards().map((open) => open.id)).toEqual([card.id]);
+    expect(answered).toBeNull();
+    expect(inbox.snapshot().items[0]?.status).toBe("waiting_decision");
+    expect(inbox.snapshot().nextDecision?.approvalId).toBe(card.id);
+
+    // At the PC the same stop may decline it: that settles it.
+    const atPc = await daemon.handleFastVoiceUtterance("stop", { source: "voice" });
+    if (!atPc.matched) throw new Error("expected stop match");
+    expect(atPc.reply).toBe('Stopped "Rotate keys".');
+    expect(desk.allCards()).toEqual([]);
+    expect(answered).toEqual({ allowed: false, by: { from: "pc" } });
+    expect(inbox.snapshot().items[0]?.status).toBe("stopped");
+    expect(inbox.snapshot().nextDecision).toBeNull();
   });
 
   it("handles spoken fast voice commands inside AstraDaemon before any LLM call", async () => {
