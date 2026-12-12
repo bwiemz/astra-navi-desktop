@@ -103,6 +103,7 @@ interface Harness {
   noteBuildResult: Mock<(lineage: BuildLineage, id: string) => void>;
   upsertTask: Mock<(input: UpsertInboxTaskInput) => Promise<unknown>>;
   setNextDecision: Mock<(input: SetNextDecisionInput) => Promise<unknown>>;
+  clearTaskDecision: Mock<(taskId: string) => Promise<unknown>>;
   publishInbox: Mock<() => void>;
   editors: FakeEditor[];
   deliver(subject: CommitmentSubject, event: UnrealWatchedBuildEvent): void;
@@ -136,6 +137,7 @@ async function harness(
   const setNextDecision = vi.fn<(input: SetNextDecisionInput) => Promise<unknown>>(
     async () => ({}),
   );
+  const clearTaskDecision = vi.fn<(taskId: string) => Promise<unknown>>(async () => true);
   const publishInbox = vi.fn<() => void>();
   const sup = new BuildWatchSupervisor({
     ledger,
@@ -143,7 +145,7 @@ async function harness(
     holdInDigest,
     noteBuildResult,
     interruptible: () => attention.interruptible,
-    inbox: { upsertTask, setNextDecision },
+    inbox: { upsertTask, setNextDecision, clearTaskDecision },
     publishInbox,
     ubtLogPaths: () => [ubtLog],
     watchEditorLogs: async (projectPath, onBuild) => {
@@ -180,6 +182,7 @@ async function harness(
     noteBuildResult,
     upsertTask,
     setNextDecision,
+    clearTaskDecision,
     publishInbox,
     editors,
     deliver(subject, event) {
@@ -359,8 +362,11 @@ describe("BuildWatchSupervisor", () => {
       taskId: `watch:${id}`,
       kind: "review",
       prompt: text,
-      options: ["Got it", "Stop watching"],
+      options: ["Got it", "Stop"],
+      makeActionable: false,
     });
+    // None of the watch's own updates makes it the task "stop" or "undo that" means.
+    for (const [input] of h.upsertTask.mock.calls) expect(input.makeActionable).toBe(false);
     expect(h.ledger.get(id)?.told).toMatchObject({ run: told?.buildLineage?.run });
   });
 
@@ -858,25 +864,81 @@ describe("BuildWatchSupervisor", () => {
     expect(h.holdInDigest).not.toHaveBeenCalled();
 
     await expect(h.sup.handleInboxStop("task-1234")).resolves.toBe(false);
-    await expect(h.sup.handleInboxStop("watch:cmt-000000000000")).rejects.toThrow();
+    // Gone from the record (dropped a day after it ended): already stopped, so Stop confirms.
+    await expect(h.sup.handleInboxStop("watch:cmt-000000000000")).resolves.toBe(true);
   });
 
-  it("the decision card's Stop watching cancels, and Got it changes nothing", async () => {
+  it("the decision card's Stop cancels, and Got it changes nothing", async () => {
     const h = await harness();
     const orbit = await makeProject(h.root, "Orbit");
     await h.sup.start();
     const id = await startWatching(h, orbit);
 
-    await h.sup.handleInboxDecision(`watch:${id}`, "Got it");
+    await h.sup.handleInboxDecision(`watch:${id}`, { allowed: true, option: "Got it" });
     expect(h.ledger.get(id)?.status).toBe("watching");
     expect(h.editors[0]?.stopped).toBe(false);
 
-    await h.sup.handleInboxDecision("task-1234", "Stop watching");
+    await h.sup.handleInboxDecision("task-1234", { allowed: false, option: "Stop" });
     expect(h.ledger.get(id)?.status).toBe("watching");
 
-    await h.sup.handleInboxDecision(`watch:${id}`, "Stop watching");
+    // The store's reading of the answer decides: what it marks running keeps running.
+    await h.sup.handleInboxDecision(`watch:${id}`, { allowed: true, option: "Stop" });
+    expect(h.ledger.get(id)?.status).toBe("watching");
+
+    const upserts = h.upsertTask.mock.calls.length;
+    await h.sup.handleInboxDecision(`watch:${id}`, { allowed: false, option: "Stop" });
     expect(h.ledger.get(id)).toMatchObject({ status: "ended", endReason: "cancelled" });
+    // The store marks the item stopped itself once the hook returns.
+    expect(h.upsertTask).toHaveBeenCalledTimes(upserts);
+    expect(h.clearTaskDecision).toHaveBeenCalledWith(`watch:${id}`);
     expect(h.raise).not.toHaveBeenCalled();
+
+    // Answered with no reading of its own, "Stop" is a stop.
+    const comet = await makeProject(h.root, "Comet");
+    const cometId = await startWatching(h, comet);
+    await h.sup.handleInboxDecision(`watch:${cometId}`, { option: "Stop" });
+    expect(h.ledger.get(cometId)?.status).toBe("ended");
+  });
+
+  it("takes the decision card down once the build is green again, and when the watch ends", async () => {
+    const h = await harness();
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+    const id = await startWatching(h, orbit);
+    h.deliver(
+      orbit,
+      await editorEvent(
+        orbit,
+        "Orbit.log",
+        editorLog("09.00.10", "failed", orbit.projectDir),
+        T0 + 10,
+      ),
+    );
+    h.time.now = T0 + 1_000;
+    await h.sup.tick();
+    await h.sup.tick();
+    expect(h.setNextDecision).toHaveBeenCalledTimes(1);
+    expect(h.clearTaskDecision).not.toHaveBeenCalled();
+
+    h.deliver(
+      orbit,
+      await editorEvent(
+        orbit,
+        "Orbit_2.log",
+        editorLog("09.00.40", "passed", orbit.projectDir),
+        T0 + 2_000,
+      ),
+    );
+    await h.sup.tick();
+    expect(h.clearTaskDecision).toHaveBeenCalledTimes(1);
+    expect(h.clearTaskDecision).toHaveBeenCalledWith(`watch:${id}`);
+    // Taken down before the item is updated to running again.
+    const cleared = h.clearTaskDecision.mock.invocationCallOrder[0] ?? 0;
+    const running = h.upsertTask.mock.calls.findLastIndex(([i]) => i.status === "running");
+    expect(h.upsertTask.mock.invocationCallOrder[running]).toBeGreaterThan(cleared);
+
+    await h.sup.cancel(id);
+    expect(h.clearTaskDecision).toHaveBeenCalledTimes(2);
   });
 
   it("what are you watching", async () => {

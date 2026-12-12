@@ -56,6 +56,8 @@ export interface BuildWatchSupervisorDeps {
   inbox?: {
     upsertTask(input: UpsertInboxTaskInput): Promise<unknown>;
     setNextDecision(input: SetNextDecisionInput): Promise<unknown>;
+    /** Takes down the decision card on this task's item, if it has one. By task id. */
+    clearTaskDecision?(taskId: string): Promise<unknown>;
   } | null;
   publishInbox?(): void;
   ubtLogPaths(): readonly string[];
@@ -119,8 +121,9 @@ const DEFAULT_TICK_MS = 20_000;
 const DEFAULT_POLL_INTERVAL_MS = 1_000;
 /** An editor log written to this recently means the editor is open. */
 const EDITOR_OPEN_MS = 10 * 60_000;
-const DECISION_OPTIONS = ["Got it", "Stop watching"];
-const STOP_OPTION = "stop watching";
+/** "Stop" is what the inbox reads as a no, so the store marks the item stopped with the watch. */
+const DECISION_OPTIONS = ["Got it", "Stop"];
+const STOP_OPTION = "stop";
 const TASK_PREFIX = "watch:";
 const TRAILING_STOPS = /(?<![\s.!?])[\s.!?]+$/;
 /**
@@ -173,6 +176,8 @@ interface InboxChange {
   changed: boolean;
   summary?: string;
   decision?: string;
+  /** The card she put up is out of date: the build is green again, or the watch ended. */
+  clearDecision?: boolean;
 }
 
 export class BuildWatchSupervisor {
@@ -278,28 +283,40 @@ export class BuildWatchSupervisor {
 
   /**
    * Stop on a `watch:` item in the Mission Inbox. Throws when it can't, so the stop stays
-   * unconfirmed.
+   * unconfirmed. A watch no longer in the record (dropped a day after it ended, or a record
+   * that loaded empty) is already stopped.
    */
   async handleInboxStop(taskId: string): Promise<boolean> {
     const id = watchIdOf(taskId);
     if (id === null) return false;
-    const outcome = await this.enqueue(async () => {
+    await this.enqueue(async () => {
       const c = this.ledger.get(id);
       // The inbox store marks its own item stopped once its hook returns; marking it here first
       // would make it report the stop as already done.
-      return c ? this.cancelWatch(c, { leaveInboxItem: true }) : null;
+      if (c) await this.cancelWatch(c, { leaveInboxItem: true });
     });
-    if (outcome === null) throw new Error(`There is no build watch ${id} to stop.`);
     return true;
   }
 
-  /** "Stop watching" on the decision card cancels; "Got it" leaves everything as it is. */
-  async handleInboxDecision(taskId: string, option: string | undefined): Promise<void> {
+  /**
+   * A no on the decision card ("Stop") cancels; "Got it" leaves everything as it is. The store's
+   * own reading of the answer decides when it gives one, so the item and the watch never
+   * disagree: it marks the item stopped itself once this returns.
+   */
+  async handleInboxDecision(
+    taskId: string,
+    resolution: { allowed?: boolean; option?: string },
+  ): Promise<void> {
     const id = watchIdOf(taskId);
-    if (id === null || option?.trim().toLowerCase() !== STOP_OPTION) return;
+    if (id === null) return;
+    const stop =
+      resolution.allowed === undefined
+        ? resolution.option?.trim().toLowerCase() === STOP_OPTION
+        : !resolution.allowed;
+    if (!stop) return;
     await this.enqueue(async () => {
       const c = this.ledger.get(id);
-      if (c) await this.cancelWatch(c);
+      if (c) await this.cancelWatch(c, { leaveInboxItem: true });
     });
   }
 
@@ -574,13 +591,18 @@ export class BuildWatchSupervisor {
           break;
         case "status":
           inbox.changed = true;
+          if (effect.status === "watching") inbox.clearDecision = true;
           break;
         case "end":
           await this.end(id, effect.reason);
           inbox.changed = true;
+          inbox.clearDecision = true;
           break;
       }
     }
+    // Before any new card, and even when the store settles the item itself: an old card on a
+    // stopped item could otherwise be answered back to "running".
+    if (inbox.clearDecision) await this.clearInboxDecision(id);
     if (options.leaveInboxItem) return;
     if (inbox.changed || inbox.decision !== undefined) await this.syncInbox(id, inbox);
   }
@@ -617,12 +639,15 @@ export class BuildWatchSupervisor {
     if (!inbox || !c) return;
     const taskId = `${TASK_PREFIX}${id}`;
     try {
+      // A watch's own news never makes it the task "stop", "undo that" or "where were we?"
+      // mean: that stays whatever the user was last working on.
       await inbox.upsertTask({
         taskId,
         title: `Watching the ${c.subject.projectName} build`,
         source: "mission",
         status: inboxStatus(c),
         ...(change.summary !== undefined ? { summary: change.summary } : {}),
+        makeActionable: false,
       });
       if (change.decision !== undefined) {
         await inbox.setNextDecision({
@@ -630,6 +655,7 @@ export class BuildWatchSupervisor {
           kind: "review",
           prompt: change.decision,
           options: [...DECISION_OPTIONS],
+          makeActionable: false,
         });
       }
       this.warned.delete(`inbox:${id}`);
@@ -639,6 +665,16 @@ export class BuildWatchSupervisor {
     this.safely("publish the Mission Inbox", () => {
       this.deps.publishInbox?.();
     });
+  }
+
+  private async clearInboxDecision(id: string): Promise<void> {
+    const inbox = this.deps.inbox;
+    if (!inbox?.clearTaskDecision) return;
+    try {
+      await inbox.clearTaskDecision(`${TASK_PREFIX}${id}`);
+    } catch (error) {
+      this.warnOnce(`inbox-card:${id}`, "could not take down a Mission Inbox card", error);
+    }
   }
 
   // ---------- The editor source ----------

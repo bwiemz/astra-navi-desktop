@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CommitmentSubject } from "../src/core/commitments.ts";
 import type { WatchSummary } from "../src/core/buildWatchSupervisor.ts";
+import type { MissionInboxStore } from "../src/core/missionInbox.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -62,9 +63,57 @@ function failedBuild(projectDir: string): string {
   ].join("\n");
 }
 
+function passedBuild(): string {
+  const prefix = "[2026.12.11-09.05.10:000][  0]LogLiveCoding: Display: ";
+  return [`${prefix}Starting Live Coding compile.`, `${prefix}Live coding succeeded`, ""].join(
+    "\n",
+  );
+}
+
 async function listWatches(daemon: AstraDaemon): Promise<WatchSummary[]> {
   const res = (await daemon.invokeRpc("watches.list")) as { ok: boolean; watches: WatchSummary[] };
   return res.watches;
+}
+
+function inboxOf(daemon: AstraDaemon): MissionInboxStore {
+  const inbox = daemon.getMissionInbox();
+  if (!inbox) throw new Error("expected the mission inbox");
+  return inbox;
+}
+
+/** Starts watching `subject`, with Initiative's raise answering that the line was told. */
+async function watchWithTells(daemon: AstraDaemon, subject: CommitmentSubject): Promise<string> {
+  const initiative = daemon.getInitiative();
+  if (!initiative) throw new Error("expected the initiative");
+  vi.spyOn(initiative, "raise").mockReturnValue(true);
+  const started = await daemon.getBuildWatch()?.watch({ subject });
+  if (!started?.ok) throw new Error("expected the watch to start");
+  return started.commitment.id;
+}
+
+/** Logs a failed editor build and waits until it was told and its decision card is up. */
+async function failAndTell(daemon: AstraDaemon, subject: CommitmentSubject, id: string) {
+  const log = join(subject.logsDir, "Orbit.log");
+  await writeFile(log, failedBuild(subject.projectDir));
+  const now = new Date();
+  await utimes(log, now, now);
+  await vi.waitFor(
+    async () => {
+      await new Promise((r) => setTimeout(r, 120));
+      await daemon.getBuildWatch()?.tick();
+      const item = inboxOf(daemon)
+        .snapshot()
+        .items.find((t) => t.taskId === `watch:${id}`);
+      expect(item?.nextDecision).toBeTruthy();
+    },
+    { timeout: 5_000, interval: 50 },
+  );
+}
+
+function watchItem(daemon: AstraDaemon, id: string) {
+  return inboxOf(daemon)
+    .snapshot()
+    .items.find((t) => t.taskId === `watch:${id}`);
 }
 
 describe("build watches in the daemon", () => {
@@ -171,5 +220,130 @@ describe("build watches in the daemon", () => {
     expect(watches).toHaveLength(1);
     expect(watches[0]).toMatchObject({ id: started.commitment.id, projectName: "Orbit" });
     expect(watches[0]?.status).toBe("watching");
+  });
+
+  // C1: a watch's own updates never make it the task "stop", "undo that" and "where were we?" mean.
+  it("a watch's result and decision card never take over what 'stop' means", async () => {
+    const root = await tempDir();
+    const daemon = makeDaemon(root);
+    await daemon.start();
+    const inbox = inboxOf(daemon);
+    const mission = await inbox.upsertTask({
+      title: "Refactor the save system",
+      source: "mission",
+      status: "running",
+    });
+    const subject = await makeProject(root, "Orbit");
+    const id = await watchWithTells(daemon, subject);
+    await failAndTell(daemon, subject, id);
+
+    expect(inbox.snapshot().lastActionableTaskId).toBe(mission.taskId);
+    expect(inbox.whereWereWe().taskId).toBe(mission.taskId);
+    const res = await daemon.handleFastVoiceUtterance("stop", { source: "desktop" });
+    if (!res.matched) throw new Error("expected 'stop' to match");
+    expect(res.reply).not.toContain("Orbit");
+    expect(inbox.snapshot().items.find((t) => t.taskId === mission.taskId)?.status).toBe("stopped");
+    const [watch] = await listWatches(daemon);
+    expect(watch?.status).toBe("needs_you");
+    expect(watchItem(daemon, id)?.status).toBe("waiting_decision");
+
+    // The inbox's own "stop" with no task id means the same task.
+    const again = await inbox.act({ action: "stop" });
+    expect(again.taskId).toBe(mission.taskId);
+    expect((await listWatches(daemon))[0]?.status).toBe("needs_you");
+  });
+
+  // I1: the card's options are ones the store reads as they are meant.
+  it("Stop on the decision card stops the watch and its item", async () => {
+    const root = await tempDir();
+    const daemon = makeDaemon(root);
+    await daemon.start();
+    const subject = await makeProject(root, "Orbit");
+    const id = await watchWithTells(daemon, subject);
+    await failAndTell(daemon, subject, id);
+    expect(watchItem(daemon, id)?.nextDecision?.options).toEqual(["Got it", "Stop"]);
+
+    const res = await inboxOf(daemon).act({
+      action: "decide",
+      taskId: `watch:${id}`,
+      option: "Stop",
+    });
+    expect(res.ok).toBe(true);
+    expect(watchItem(daemon, id)).toMatchObject({ status: "stopped", nextDecision: null });
+    expect((await listWatches(daemon))[0]).toMatchObject({ id, status: "ended" });
+  });
+
+  it("Got it on the decision card keeps the watch going", async () => {
+    const root = await tempDir();
+    const daemon = makeDaemon(root);
+    await daemon.start();
+    const subject = await makeProject(root, "Orbit");
+    const id = await watchWithTells(daemon, subject);
+    await failAndTell(daemon, subject, id);
+
+    const res = await inboxOf(daemon).act({
+      action: "decide",
+      taskId: `watch:${id}`,
+      option: "Got it",
+    });
+    expect(res.ok).toBe(true);
+    expect((await listWatches(daemon))[0]).toMatchObject({ id, status: "needs_you" });
+    expect(watchItem(daemon, id)?.status).not.toBe("stopped");
+  });
+
+  it("the decision card comes down when the build is green again", async () => {
+    const root = await tempDir();
+    const daemon = makeDaemon(root);
+    await daemon.start();
+    const subject = await makeProject(root, "Orbit");
+    const id = await watchWithTells(daemon, subject);
+    await failAndTell(daemon, subject, id);
+
+    const log = join(subject.logsDir, "Orbit.log");
+    await writeFile(log, `${failedBuild(subject.projectDir)}${passedBuild()}`);
+    const now = new Date(Date.now() + 1_000);
+    await utimes(log, now, now);
+    await vi.waitFor(
+      async () => {
+        await daemon.getBuildWatch()?.tick();
+        expect(watchItem(daemon, id)).toMatchObject({ status: "running", nextDecision: null });
+      },
+      { timeout: 3_000, interval: 50 },
+    );
+    expect((await listWatches(daemon))[0]?.status).toBe("watching");
+  });
+
+  it("Stop on a watch item with its card up stops it and takes the card down", async () => {
+    const root = await tempDir();
+    const daemon = makeDaemon(root);
+    await daemon.start();
+    const subject = await makeProject(root, "Orbit");
+    const id = await watchWithTells(daemon, subject);
+    await failAndTell(daemon, subject, id);
+
+    const res = await inboxOf(daemon).act({ action: "stop", taskId: `watch:${id}` });
+    expect(res).toMatchObject({ ok: true, stopOutcome: "stopped" });
+    expect(watchItem(daemon, id)).toMatchObject({ status: "stopped", nextDecision: null });
+    expect((await listWatches(daemon))[0]?.status).toBe("ended");
+  });
+
+  it("a watch item whose watch is gone from the record can still be stopped", async () => {
+    const root = await tempDir();
+    const daemon = makeDaemon(root);
+    await daemon.start();
+    const inbox = inboxOf(daemon);
+    // Its watch ended more than a day ago and was dropped, or the record loaded empty.
+    await inbox.upsertTask({
+      taskId: "watch:cmt-000000000000",
+      title: "Watching the Orbit build",
+      source: "mission",
+      status: "running",
+    });
+
+    const res = await inbox.act({ action: "stop", taskId: "watch:cmt-000000000000" });
+    expect(res).toMatchObject({ ok: true, stopOutcome: "stopped" });
+    expect(inbox.snapshot().items.find((t) => t.taskId === "watch:cmt-000000000000")?.status).toBe(
+      "stopped",
+    );
   });
 });

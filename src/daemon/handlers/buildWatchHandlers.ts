@@ -100,7 +100,15 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlerDeps): BuildWatc
       holdInDigest: (item) => arbiter?.holdInDigest(item),
       noteBuildResult: (lineage, id) => arbiter?.noteBuildResult(lineage, id),
       interruptible,
-      inbox,
+      inbox: inbox && {
+        upsertTask: (input) => inbox.upsertTask(input),
+        setNextDecision: (input) => inbox.setNextDecision(input),
+        // The store clears a card by its own id; the watch knows only its task.
+        clearTaskDecision: async (taskId) => {
+          const card = inbox.snapshot().items.find((t) => t.taskId === taskId)?.nextDecision;
+          return card ? inbox.clearDecision(card.id) : false;
+        },
+      },
       publishInbox: () => {
         if (inbox) deps.getReach()?.updateMissionInbox(inbox.snapshot());
       },
@@ -188,7 +196,7 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlerDeps): BuildWatc
       await supervisor?.handleInboxStop(task.taskId);
     },
     onDecisionResolved: async (decision, resolution) => {
-      await supervisor?.handleInboxDecision(decision.taskId, resolution.option);
+      await supervisor?.handleInboxDecision(decision.taskId, resolution);
     },
     services: () => service,
     preview: (input) => preview(input),
