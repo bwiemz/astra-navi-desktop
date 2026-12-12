@@ -75,9 +75,11 @@ describe("Phase 0 Unified Companion Foundations Integration", () => {
     expect(daemon.getIpcServer()?.getBinaryAudioPlane()).not.toBeNull();
 
     const reverseCalls: string[] = [];
+    // Found from the data folder, as the desktop app finds it: the daemon listens where
+    // resolveDaemonSocketPath() says, which is a pipe named for the account on Windows, not
+    // <data>/daemon.sock (a path the client turns into another pipe nobody listens on).
     const handle = await attachOrStartDaemon({
       dataDir: rig.dataDir,
-      socketPath: join(rig.dataDir, "daemon.sock"),
       tokenFile: ipcTokenFile(rig),
       createEmbeddedDaemon: () => {
         throw new Error("Should attach to running daemon, not spawn embedded");
