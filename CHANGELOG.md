@@ -5,6 +5,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **Memory search no longer slows down with the square of her memories.** The word-match scorer (`MemoryStore.scored`, used by everyday recall) counted how many memories contain a query word again for every memory that matched it. It now counts once per word per search. Results, scores and order are unchanged; on 4,000 short notes that all contain the searched word, a search went from about 137 ms to 4 ms.
+
 ## [1.0.0-beta.1] - 2026-12-10
 
 First public beta. Feature freeze: from here to `1.0.0` only fixes, hardening and documentation land. Every claim below is mapped to code and proving tests in [docs/CLAIMS.md](docs/CLAIMS.md) (`CLM-89`–`CLM-97`), including what is not yet proven.

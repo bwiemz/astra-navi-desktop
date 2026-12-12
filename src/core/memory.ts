@@ -3451,6 +3451,20 @@ export class MemoryStore {
     }));
     const docCount = docs.length;
     const now = Date.now();
+    // How rare each query word is, counted once per search on its first match. Counting it again
+    // for every matching memory made a common word cost the square of the number of memories.
+    const idfByTerm = new Map<string, number>();
+    const idfOf = (term: string): number => {
+      const known = idfByTerm.get(term);
+      if (known !== undefined) return known;
+      let df = 0;
+      for (const doc of docs) {
+        if (doc.tokens.includes(term)) df += 1;
+      }
+      const idf = Math.log(1 + (docCount - df + 0.5) / (df + 0.5));
+      idfByTerm.set(term, idf);
+      return idf;
+    };
 
     return docs
       .map(({ memory, tokens }) => {
@@ -3458,9 +3472,7 @@ export class MemoryStore {
         for (const term of queryTokens) {
           const tf = tokens.filter((t) => t === term).length;
           if (tf === 0) continue;
-          const df = docs.filter((d) => d.tokens.includes(term)).length;
-          const idf = Math.log(1 + (docCount - df + 0.5) / (df + 0.5));
-          score += idf * (tf / (tf + 1.2));
+          score += idfOf(term) * (tf / (tf + 1.2));
         }
         if (score === 0) return { memory, score };
         const ageDays = (now - Date.parse(memory.updatedAt)) / 86_400_000;
