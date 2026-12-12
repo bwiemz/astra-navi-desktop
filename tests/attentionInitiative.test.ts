@@ -166,12 +166,7 @@ describe("Focus-Aware Proactivity & Digest Batching (F7.3)", () => {
           .action,
       );
     }
-    expect(actions).toEqual([
-      "deliver_desktop",
-      "deliver_desktop",
-      "queue_digest",
-      "queue_digest",
-    ]);
+    expect(actions).toEqual(["deliver_desktop", "deliver_desktop", "queue_digest", "queue_digest"]);
     expect(arbiter.queuedCount).toBe(2);
 
     // Critical alert still passes immediately
@@ -525,5 +520,115 @@ describe("Focus-Aware Proactivity & Digest Batching (F7.3)", () => {
     } finally {
       process.off("unhandledRejection", onUnhandled);
     }
+  });
+});
+
+describe("an alert routed to a channel nobody can take waits instead of being lost", () => {
+  type Signals = {
+    gameActive: boolean;
+    voiceActive: boolean;
+    screenLocked: boolean;
+    idleSeconds: number;
+    phoneOnLan: boolean;
+  };
+  const atDesk = (): Signals => ({
+    gameActive: false,
+    voiceActive: false,
+    screenLocked: false,
+    idleSeconds: 0,
+    phoneOnLan: true,
+  });
+
+  function setup(asyncSignals: boolean) {
+    let signals: Signals = atDesk();
+    const delivered: string[] = [];
+    const arbiter = new AttentionArbiter({ interruptionBudget: 5, focusFlushDelayMs: 10 });
+    const initiative = new Initiative({
+      deliver: (text) => delivered.push(text),
+      whenFree: async () => undefined,
+      doNotDisturb: () => false,
+      attentionArbiter: arbiter,
+      attentionSignals: asyncSignals ? async () => signals : () => signals,
+      // Neither a phone route, an overlay nor a plain notice is hooked up, as in the daemon.
+    });
+    return {
+      arbiter,
+      initiative,
+      delivered,
+      set: (next: Partial<Signals>) => {
+        signals = { ...atDesk(), ...next };
+      },
+      current: () => signals,
+    };
+  }
+
+  for (const asyncSignals of [false, true]) {
+    it(`keeps an away-from-desk alert for when the user is back (${asyncSignals ? "async" : "sync"} signals)`, async () => {
+      const { arbiter, initiative, delivered, set, current } = setup(asyncSignals);
+      set({ screenLocked: true });
+      initiative.raise({
+        kind: "mission",
+        urgency: "timely",
+        requested: false,
+        text: "The Orbit build failed.",
+        key: "build-orbit-red",
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(delivered).toEqual([]);
+      expect(arbiter.queuedDigest().map((item) => item.text)).toEqual(["The Orbit build failed."]);
+
+      // Unlocking: coming back to the desk tells what waited.
+      set({ screenLocked: false });
+      expect(arbiter.observeSignals(current()).autoFlushScheduled).toBe(true);
+      await new Promise((r) => setTimeout(r, 40));
+      expect(delivered).toHaveLength(1);
+      expect(delivered[0]).toContain("While you were away:");
+      expect(delivered[0]).toContain("The Orbit build failed.");
+      expect(arbiter.queuedCount).toBe(0);
+    });
+  }
+
+  it("keeps a critical in-game alert with no overlay or notice, and tells it after the game", async () => {
+    const { arbiter, initiative, delivered, set, current } = setup(false);
+    set({ gameActive: true });
+    initiative.raise({
+      kind: "alert",
+      urgency: "critical",
+      requested: false,
+      text: "Disk nearly full.",
+      key: "disk-full",
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(delivered).toEqual([]);
+    expect(arbiter.queuedCount).toBe(1);
+
+    set({ gameActive: false });
+    expect(arbiter.observeSignals(current()).autoFlushScheduled).toBe(true);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]).toContain("While you were playing:");
+    expect(delivered[0]).toContain("Disk nearly full.");
+  });
+
+  it("still sends to the phone when a phone route exists, and keeps nothing back", () => {
+    const mobile: string[] = [];
+    const arbiter = new AttentionArbiter({ interruptionBudget: 5 });
+    const initiative = new Initiative({
+      deliver: () => undefined,
+      whenFree: async () => undefined,
+      doNotDisturb: () => false,
+      attentionArbiter: arbiter,
+      attentionSignals: () => ({ ...atDesk(), screenLocked: true }),
+      onRouteMobile: (item) => mobile.push(item.text),
+    });
+    initiative.raise({
+      kind: "alert",
+      urgency: "timely",
+      requested: false,
+      text: "Ping",
+      key: "p",
+    });
+    expect(mobile).toEqual(["Ping"]);
+    expect(arbiter.queuedCount).toBe(0);
   });
 });

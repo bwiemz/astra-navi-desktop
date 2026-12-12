@@ -444,6 +444,13 @@ interface DigestLineageGroup {
   entries: DigestItem[];
 }
 
+/** What the digest is introduced with when the user comes back to the desk from each state. */
+const RETURN_FLUSH_LEADS: Partial<Record<AttentionState, string>> = {
+  deep_focus: "While you were focused:",
+  away_from_desk: "While you were away:",
+  gaming: "While you were playing:",
+};
+
 export class AttentionArbiter {
   private readonly digest: DigestItem[] = [];
   private readonly maxDigest: number;
@@ -697,12 +704,19 @@ export class AttentionArbiter {
       return { state, previousState, autoFlushScheduled: false };
     }
 
-    if (previousState === "deep_focus" && this.digest.length > 0 && !this.focusFlushTimer) {
+    // Coming back to the desk from focus, from being away or from a game tells what waited.
+    const lead = previousState === null ? undefined : RETURN_FLUSH_LEADS[previousState];
+    if (
+      previousState !== null &&
+      lead !== undefined &&
+      this.digest.length > 0 &&
+      !this.focusFlushTimer
+    ) {
       const fromState: AttentionState = previousState;
       this.focusFlushTimer = setTimeout(() => {
         this.focusFlushTimer = null;
         if (this.lastState !== "idle_at_desk" || this.digest.length === 0) return;
-        const flushed = this.flushDigest("While you were focused:");
+        const flushed = this.flushDigest(lead);
         if (flushed.count === 0) return;
         const event: AutoFlushDigestEvent = {
           ...flushed,
@@ -806,6 +820,14 @@ export class AttentionArbiter {
       if (oldest !== undefined) this.lineageLatest.delete(oldest);
     }
     return false;
+  }
+
+  /**
+   * Queues an item whose route named a channel nobody could take (no phone or overlay is
+   * hooked up), so it is told with the digest instead of being lost.
+   */
+  holdInDigest(item: AttentionItem): void {
+    this.pushDigest(item);
   }
 
   private pushDigest(item: AttentionItem, stale = false): void {

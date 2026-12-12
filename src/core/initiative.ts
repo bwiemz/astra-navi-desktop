@@ -1153,6 +1153,10 @@ export class Initiative {
               this.onRouteMobile(item);
               this.told([event]);
               this.logProactiveDeliveries([event], "mobile", probeResult);
+            } else {
+              // Nothing can take it to the phone: it waits in the digest rather than being lost.
+              this.arbiter.holdInDigest(item);
+              this.digested(event);
             }
             return true;
           }
@@ -1168,6 +1172,9 @@ export class Initiative {
               });
               this.told([event]);
               this.logProactiveDeliveries([event], "plain", probeResult);
+            } else {
+              this.arbiter.holdInDigest(item);
+              this.digested(event);
             }
             return true;
           }
@@ -1407,6 +1414,10 @@ export class Initiative {
                   this.onRouteMobile(item);
                   this.told([event]);
                   this.logProactiveDeliveries([event], "mobile", signals);
+                } else {
+                  // Nothing can take it to the phone: it waits in the digest rather than being lost.
+                  this.arbiter.holdInDigest(item);
+                  this.digested(event);
                 }
                 continue;
               }
@@ -1422,6 +1433,9 @@ export class Initiative {
                   });
                   this.told([event]);
                   this.logProactiveDeliveries([event], "plain", signals);
+                } else {
+                  this.arbiter.holdInDigest(item);
+                  this.digested(event);
                 }
                 continue;
               }
