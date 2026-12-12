@@ -936,13 +936,16 @@ describe("Phase 6 C-8: Multi-IDE Continuity (Neovim LuaJIT, JetBrains, Remote-SS
       }),
     ).rejects.toThrow(/Refused unmapped or unsafe remote/i);
 
-    // 5. Verify ide-bridge/vscode compiles cleanly with tsc --noEmit
-    const tscBin = join(ROOT, "node_modules", ".bin", process.platform === "win32" ? "tsc.cmd" : "tsc");
-    expect(existsSync(tscBin)).toBe(true);
-    execFileSync(tscBin, ["--noEmit", "-p", join(ROOT, "ide-bridge", "vscode", "tsconfig.json")], {
-      cwd: ROOT,
-      stdio: "pipe",
-    });
+    // 5. Verify ide-bridge/vscode compiles cleanly with tsc --noEmit. TypeScript's own script is
+    // run by this Node: on Windows `.bin` holds `tsc.cmd`, which Node refuses to start without a
+    // shell (EINVAL), and a shell would re-read the arguments.
+    const tscJs = join(ROOT, "node_modules", "typescript", "bin", "tsc");
+    expect(existsSync(tscJs)).toBe(true);
+    execFileSync(
+      process.execPath,
+      [tscJs, "--noEmit", "-p", join(ROOT, "ide-bridge", "vscode", "tsconfig.json")],
+      { cwd: ROOT, stdio: "pipe" },
+    );
   });
 
   it("streams > 25 s AsyncLongBuildTracker builds (Unreal/CMake/CTest/Gradle/Maven) to Phone/Watch MissionInboxStore with secret scrubbing, auto jump-to-error, handsOff cancelAll, and bounded memory", async () => {
