@@ -7,18 +7,10 @@
  */
 
 export type AttentionTargetKind =
-  | "unreal_project"
-  | "ide_selection"
-  | "ide_file"
-  | "browser_tab"
-  | "window";
+  "unreal_project" | "ide_selection" | "ide_file" | "browser_tab" | "window";
 
 export type AttentionSource =
-  | "active_window"
-  | "ide_bridge"
-  | "browser_bridge"
-  | "unreal_discovery"
-  | "user_correction";
+  "active_window" | "ide_bridge" | "browser_bridge" | "unreal_discovery" | "user_correction";
 
 export interface AttentionTarget {
   id: string;
@@ -41,10 +33,38 @@ export interface AttentionTarget {
   pinned: boolean;
 }
 
+/** One project a request could mean, with the short label that tells it apart (e.g. `main`). */
+export interface ProjectChoice {
+  projectPath: string;
+  projectName: string;
+  label: string;
+}
+
+/**
+ * Several projects fit and nothing tells them apart (two worktrees both named `Orbit`).
+ * Nothing is acted on until the user picks one; `question` is the short spoken form.
+ */
+export interface ProjectAmbiguity {
+  /** The shared project name, or `"project"` when the candidates' names differ. */
+  projectName: string;
+  question: string;
+  choices: ProjectChoice[];
+}
+
+/** How a single project was settled on: identity is the `.uproject` path, never the name. */
+export type ProjectResolutionVia = "only_match" | "pin" | "focus" | "ide" | "workspace";
+
+export type ProjectResolution =
+  | { status: "none" }
+  | { status: "resolved"; projectPath: string; via: ProjectResolutionVia }
+  | { status: "ambiguous"; ambiguity: ProjectAmbiguity };
+
 export interface SharedAttentionState {
   current: AttentionTarget | null;
   candidates: AttentionTarget[];
   pinnedTarget: AttentionTarget | null;
+  /** A pending "which one?" question; cleared once a pin, the IDE, or a new focus decides. */
+  ambiguity: ProjectAmbiguity | null;
   updatedAt: string;
 }
 
@@ -59,6 +79,8 @@ export interface DeicticResolution {
   pinned: boolean;
   candidates: AttentionTarget[];
   reason: string;
+  /** Set (with `resolved: false`) when the reference fits several projects; ask, don't act. */
+  ambiguity?: ProjectAmbiguity;
 }
 
 export const SHARED_ATTENTION_IPC = {
@@ -86,7 +108,9 @@ function basenameLoose(filePath: string): string {
   return idx >= 0 ? norm.slice(idx + 1) : norm;
 }
 
-function formatFileRef(target: Pick<AttentionTarget, "file" | "relativeFile" | "line" | "column">): string {
+function formatFileRef(
+  target: Pick<AttentionTarget, "file" | "relativeFile" | "line" | "column">,
+): string {
   const display = target.relativeFile || (target.file ? basenameLoose(target.file) : "");
   if (!display) return "";
   if (typeof target.line === "number" && target.line > 0) {
@@ -118,11 +142,11 @@ export function formatAttentionSummary(
         : target.label;
     const fileRef =
       formatFileRef(target) ||
-      (pairedCodeTarget && pairedCodeTarget.id !== target.id ? formatFileRef(pairedCodeTarget) : "");
+      (pairedCodeTarget && pairedCodeTarget.id !== target.id
+        ? formatFileRef(pairedCodeTarget)
+        : "");
     const symbolText = target.symbol || pairedCodeTarget?.symbol;
-    const suffix = fileRef
-      ? ` — ${fileRef}${symbolText ? ` (${symbolText})` : ""}`
-      : "";
+    const suffix = fileRef ? ` — ${fileRef}${symbolText ? ` (${symbolText})` : ""}` : "";
     return `Looking at ${projectLabel} (${target.app || "Unreal Editor"})${suffix}${pinTag}`;
   }
 
