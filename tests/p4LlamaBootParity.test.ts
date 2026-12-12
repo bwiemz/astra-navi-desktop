@@ -728,6 +728,10 @@ describe("Phase 4 P4-3a: <1.5s Cold-Boot, Zero-Dep toolFunction.ts & Lazy ONNX I
     };
     expect(parsed.forbidden).toEqual([]);
     expect(parsed.cpuMs, `${parsed.elapsedMs.toFixed(0)} ms on the wall clock`).toBeLessThan(1_500);
+    // The CPU budget above is the real check: it holds on a busy machine. Main-thread CPU does
+    // not see an import made slow by waiting (disk, a native library loading, a worker), so the
+    // wall clock gets a loose ceiling too, well above the 2.1 s a fully loaded 8 GB PC took.
+    expect(parsed.elapsedMs, `${parsed.cpuMs.toFixed(0)} ms of CPU`).toBeLessThan(5_000);
     expect(parsed.rssMiB).toBeLessThan(300);
   });
 });
