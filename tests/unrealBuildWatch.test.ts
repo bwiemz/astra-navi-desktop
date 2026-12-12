@@ -522,3 +522,38 @@ describe("Unreal project detection with two projects of the same name", () => {
     ).toBe(canon(join(ws, "Beta", "Beta.uproject")));
   });
 });
+
+describe("UnrealBuildWatcher.checkNow", () => {
+  it("waits for a check already under way, so every build found so far was delivered", async () => {
+    const ws = await makeTempDir("astra-ue-check-now-");
+    const projectPath = join(ws, "Orbit.uproject");
+    const logFile = join(ws, "Saved", "Logs", "Orbit.log");
+    await mkdir(join(ws, "Saved", "Logs"), { recursive: true });
+    await writeFile(projectPath, "{}\n", "utf8");
+    await writeFile(logFile, "Log file open\n", "utf8");
+    const events: UnrealWatchedBuildEvent[] = [];
+    const watcher = await watchNextBuild({
+      projectPath,
+      pollIntervalMs: 60_000,
+      onBuildDetected: (event) => events.push(event),
+    });
+    cleanups.push(async () => watcher.stop());
+
+    await appendFile(
+      logFile,
+      [
+        "Building OrbitEditor...",
+        `${ws}/Source/Orbit/Foo.cpp:3:1: error: expected ';'`,
+        "Result: Failed (OtherCompilationError)",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const first = watcher.checkNow();
+    // Asked while the first check is still reading the log.
+    await watcher.checkNow();
+    expect(events.map((e) => e.parseResult.status)).toEqual(["red"]);
+    await first;
+    expect(events).toHaveLength(1);
+  });
+});

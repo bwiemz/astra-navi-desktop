@@ -9,6 +9,7 @@ import {
   type RequestSummary,
   stringField,
   TOOLS,
+  watchFor,
 } from "./permissions.ts";
 import { describeCheck, describeCondition } from "./standingOrders.ts";
 
@@ -190,7 +191,9 @@ export function describeRequest(
       return {
         title: (stringField(input, "cancel") ?? "").startsWith("w-")
           ? "Cancel this standing order?"
-          : "Cancel this reminder?",
+          : (stringField(input, "cancel") ?? "").startsWith("cmt-")
+            ? "Cancel this build watch?"
+            : "Cancel this reminder?",
         detail: stringField(input, "cancel") ?? "",
         note: null,
       };
@@ -208,6 +211,14 @@ export function describeRequest(
         note: null,
       };
     }
+    case TOOLS.watchBuild:
+      return {
+        title: "Watch a build",
+        // The project's name only: its folder is the user's business, and kept sealed.
+        detail:
+          watchFor(input)?.projectName ?? (stringField(input, "project") || "the Unreal project"),
+        note: null,
+      };
     case TOOLS.missions:
       if (missionToResume(input) !== null) {
         return {

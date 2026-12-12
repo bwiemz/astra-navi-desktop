@@ -653,6 +653,8 @@ export class UnrealBuildWatcher {
   private fsWatcher: FSWatcher | null = null;
   private pollTimer: NodeJS.Timeout | null = null;
   private checking = false;
+  /** Settles when the check under way, and any look again it was asked for, is done. */
+  private checkDone: Promise<void> = Promise.resolve();
   private recheckRequested = false;
   private running = false;
 
@@ -734,14 +736,24 @@ export class UnrealBuildWatcher {
     this.pollTimer.unref();
   }
 
-  /** Inspects `Saved/Logs/` immediately for any newly completed red/green build runs. */
+  /**
+   * Inspects `Saved/Logs/` immediately for any newly completed red/green build runs. Asked while
+   * a check is under way, it has that check look again and waits for it: the builds are delivered
+   * through `onBuildDetected` and returned by the first call, so this one returns none, but when
+   * it settles every build written before it was asked has been delivered.
+   */
   async checkNow(): Promise<UnrealWatchedBuildEvent[]> {
     if (!this.running) return [];
     if (this.checking) {
       this.recheckRequested = true;
+      await this.checkDone;
       return [];
     }
     this.checking = true;
+    let settle: () => void = () => undefined;
+    this.checkDone = new Promise((resolve) => {
+      settle = resolve;
+    });
     const detected: UnrealWatchedBuildEvent[] = [];
 
     try {
@@ -868,6 +880,7 @@ export class UnrealBuildWatcher {
       } while (this.running && this.recheckRequested);
     } finally {
       this.checking = false;
+      settle();
     }
 
     return detected;

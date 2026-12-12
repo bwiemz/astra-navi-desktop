@@ -1,0 +1,1524 @@
+import {
+  appendFile,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rename,
+  rm,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { afterEach, describe, expect, it, vi, type Mock } from "vitest";
+import type { AttentionItem, BuildLineage } from "../src/core/attention.ts";
+import {
+  BuildWatchSupervisor,
+  type BuildWatchSupervisorDeps,
+} from "../src/core/buildWatchSupervisor.ts";
+import { CommitmentLedger, type CommitmentSubject } from "../src/core/commitments.ts";
+import type { ShipEvent } from "../src/core/initiative.ts";
+import type { SetNextDecisionInput, UpsertInboxTaskInput } from "../src/core/missionInbox.ts";
+import type * as UbtLogModule from "../src/core/ubtLog.ts";
+import { parseUnrealBuildLog, type UnrealWatchedBuildEvent } from "../src/core/unrealBuildWatch.ts";
+
+// Runs just before UnrealBuildTool's log is read, after it was found changed: a test can delete
+// the log there, or make the read fail.
+const ubtHooks = vi.hoisted(() => ({
+  beforeRead: null as null | ((path: string) => Promise<void>),
+}));
+vi.mock("../src/core/ubtLog.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof UbtLogModule>();
+  return {
+    ...actual,
+    readUbtLogFile: async (path: string) => {
+      const hook = ubtHooks.beforeRead;
+      if (hook) await hook(path);
+      return actual.readUbtLogFile(path);
+    },
+  };
+});
+
+const T0 = Date.parse("2026-12-11T09:00:00Z");
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+
+function clock(ms: number): string {
+  return new Date(ms).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+}
+
+const roots: string[] = [];
+const running: BuildWatchSupervisor[] = [];
+
+async function tempRoot(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "astra-build-watch-"));
+  roots.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  ubtHooks.beforeRead = null;
+  for (const sup of running.splice(0)) await sup.stop();
+  vi.restoreAllMocks();
+  await Promise.all(roots.splice(0).map((d) => rm(d, { recursive: true, force: true })));
+});
+
+async function makeProject(
+  root: string,
+  name: string,
+  options: { logs?: boolean; branch?: string; git?: boolean } = {},
+): Promise<CommitmentSubject> {
+  const projectDir = join(root, "Unreal Projects", name);
+  await mkdir(projectDir, { recursive: true });
+  const projectPath = join(projectDir, `${name}.uproject`);
+  await writeFile(projectPath, "{}\n");
+  const logsDir = join(projectDir, "Saved", "Logs");
+  if (options.logs !== false) await mkdir(logsDir, { recursive: true });
+  if (options.git === false) return { projectName: name, projectPath, projectDir, logsDir };
+  await mkdir(join(projectDir, ".git"), { recursive: true });
+  await writeFile(
+    join(projectDir, ".git", "HEAD"),
+    `ref: refs/heads/${options.branch ?? "main"}\n`,
+  );
+  return { projectName: name, projectPath, projectDir, logsDir };
+}
+
+interface FakeEditor {
+  projectPath: string;
+  onBuild: (event: UnrealWatchedBuildEvent) => void;
+  stopped: boolean;
+  /** Builds the watcher has not found yet: its `checkNow()` delivers them. */
+  unread: UnrealWatchedBuildEvent[];
+}
+
+interface Harness {
+  root: string;
+  ledgerFile: string;
+  ubtLog: string;
+  ledger: CommitmentLedger;
+  sup: BuildWatchSupervisor;
+  time: { now: number };
+  attention: { interruptible: boolean };
+  raise: Mock<(event: ShipEvent) => boolean>;
+  holdInDigest: Mock<(item: AttentionItem) => void>;
+  noteBuildResult: Mock<(lineage: BuildLineage, id: string) => void>;
+  upsertTask: Mock<(input: UpsertInboxTaskInput) => Promise<unknown>>;
+  setNextDecision: Mock<(input: SetNextDecisionInput) => Promise<unknown>>;
+  clearTaskDecision: Mock<(taskId: string) => Promise<unknown>>;
+  publishInbox: Mock<() => void>;
+  editors: FakeEditor[];
+  deliver(subject: CommitmentSubject, event: UnrealWatchedBuildEvent): void;
+}
+
+async function harness(
+  options: {
+    root?: string;
+    ledgerFile?: string;
+    now?: number;
+    ubtFolder?: boolean;
+    ubtApproved?: boolean;
+    interruptible?: boolean;
+    deps?: Partial<BuildWatchSupervisorDeps>;
+  } = {},
+): Promise<Harness> {
+  const root = options.root ?? (await tempRoot());
+  const ledgerFile = options.ledgerFile ?? join(root, "data", "commitments.json");
+  const ubtDir = join(root, "ubt");
+  if (options.ubtFolder !== false) await mkdir(ubtDir, { recursive: true });
+  const ubtLog = join(ubtDir, "Log.txt");
+  const time = { now: options.now ?? T0 };
+  const attention = { interruptible: options.interruptible ?? true };
+  const ledger = new CommitmentLedger({ file: ledgerFile, now: () => new Date(time.now) });
+  if (options.ubtApproved) await ledger.approveUbtLog();
+  const editors: FakeEditor[] = [];
+  const raise = vi.fn<(event: ShipEvent) => boolean>(() => true);
+  const holdInDigest = vi.fn<(item: AttentionItem) => void>();
+  const noteBuildResult = vi.fn<(lineage: BuildLineage, id: string) => void>();
+  const upsertTask = vi.fn<(input: UpsertInboxTaskInput) => Promise<unknown>>(async () => ({}));
+  const setNextDecision = vi.fn<(input: SetNextDecisionInput) => Promise<unknown>>(
+    async () => ({}),
+  );
+  const clearTaskDecision = vi.fn<(taskId: string) => Promise<unknown>>(async () => true);
+  const publishInbox = vi.fn<() => void>();
+  const sup = new BuildWatchSupervisor({
+    ledger,
+    raise,
+    holdInDigest,
+    noteBuildResult,
+    interruptible: () => attention.interruptible,
+    inbox: { upsertTask, setNextDecision, clearTaskDecision },
+    publishInbox,
+    ubtLogPaths: () => [ubtLog],
+    watchEditorLogs: async (projectPath, onBuild) => {
+      const editor: FakeEditor = { projectPath, onBuild, stopped: false, unread: [] };
+      editors.push(editor);
+      return {
+        stop: () => {
+          editor.stopped = true;
+        },
+        checkNow: async () => {
+          const found = editor.unread.splice(0);
+          for (const event of found) editor.onBuild(event);
+          return found;
+        },
+      };
+    },
+    now: () => time.now,
+    graceMs: 50,
+    tickMs: 60_000,
+    pollIntervalMs: 60_000,
+    ...options.deps,
+  });
+  running.push(sup);
+  return {
+    root,
+    ledgerFile,
+    ubtLog,
+    ledger,
+    sup,
+    time,
+    attention,
+    raise,
+    holdInDigest,
+    noteBuildResult,
+    upsertTask,
+    setNextDecision,
+    clearTaskDecision,
+    publishInbox,
+    editors,
+    deliver(subject, event) {
+      const editor = editors.findLast((e) => e.projectPath === subject.projectPath && !e.stopped);
+      if (!editor) throw new Error(`no editor watcher for ${subject.projectName}`);
+      editor.onBuild(event);
+    },
+  };
+}
+
+/**
+ * An editor build log: the header line carries the editor's timestamp, as real ones do. The
+ * error is worded as clang words it, or (`msvc`) as Visual Studio's compiler does.
+ */
+function editorLog(
+  stamp: string,
+  outcome: "failed" | "passed",
+  projectDir: string,
+  compiler: "clang" | "msvc" = "clang",
+): string {
+  const prefix = (s: string): string => `[2026.12.11-${s}:000][  0]LogLiveCoding: Display: `;
+  const error =
+    compiler === "msvc"
+      ? `${projectDir}/Source/Orbit/Foo.cpp(12): error C2065: 'Bar': undeclared identifier`
+      : `${projectDir}/Source/Orbit/Foo.cpp:12:5: error: use of undeclared identifier 'Bar'`;
+  return [
+    `${prefix(stamp)}Starting Live Coding compile.`,
+    ...(outcome === "failed"
+      ? [`${prefix(stamp)}${error}`, `${prefix(stamp)}Live coding failed`]
+      : [`${prefix(stamp)}Live coding succeeded`]),
+  ].join("\n");
+}
+
+async function setMtime(path: string, ms: number): Promise<void> {
+  await utimes(path, new Date(ms), new Date(ms));
+}
+
+/** Writes an editor log with the given mtime and makes the event the editor watcher would. */
+async function editorEvent(
+  subject: CommitmentSubject,
+  fileName: string,
+  text: string,
+  mtimeMs: number,
+): Promise<UnrealWatchedBuildEvent> {
+  const logFile = join(subject.logsDir, fileName);
+  await writeFile(logFile, text);
+  await setMtime(logFile, mtimeMs);
+  return {
+    project: { ...subject, source: "explicit" },
+    logFile,
+    parseResult: parseUnrealBuildLog(text, { projectDir: subject.projectDir }),
+  };
+}
+
+/** A UnrealBuildTool log shaped like a Rider build on Windows, naming `projectPath`. */
+function ubtLines(
+  projectPath: string,
+  run: { started: string; outcome: "failed" | "passed"; target?: string },
+): string[] {
+  const target = run.target ?? "OrbitEditor";
+  const projectDir = dirname(projectPath);
+  return [
+    `Log started at 12/11/2026 09:05:00 (${run.started})`,
+    `Command line: /opt/UE/Engine/Binaries/DotNET/UnrealBuildTool/UnrealBuildTool.dll ${target} Linux Development -Project="${projectPath}" -WaitMutex -FromMsBuild`,
+    `Building UnrealEditor - ${target} - Linux - Development`,
+    "[1/2] Compile [x64] Foo.cpp",
+    ...(run.outcome === "failed"
+      ? [
+          `${projectDir}/Source/Orbit/Foo.cpp(12): error C2065: 'Bar': undeclared identifier`,
+          "Result: Failed (OtherCompilationError)",
+        ]
+      : ["Result: Succeeded"]),
+    "Total execution time: 12.31 seconds",
+  ];
+}
+
+/** Replaces UnrealBuildTool's log in one step, as a new run does, with the given mtime. */
+async function writeUbtLog(path: string, lines: string[], mtimeMs: number): Promise<void> {
+  const staged = `${path}.staged`;
+  await writeFile(staged, `${lines.join("\n")}\n`);
+  await setMtime(staged, mtimeMs);
+  await rename(staged, path);
+}
+
+async function startWatching(
+  h: Harness,
+  subject: CommitmentSubject,
+  endsAt?: Date,
+): Promise<string> {
+  const outcome = await h.sup.watch({ subject, ...(endsAt ? { endsAt } : {}) });
+  if (!outcome.ok) throw new Error(`watch refused: ${outcome.message}`);
+  return outcome.commitment.id;
+}
+
+describe("BuildWatchSupervisor", () => {
+  it("stays quiet when a retry fixes the build", async () => {
+    const h = await harness();
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+    const id = await startWatching(h, orbit);
+    const failed = await editorEvent(
+      orbit,
+      "Orbit.log",
+      editorLog("09.00.10", "failed", orbit.projectDir),
+      T0 + 10,
+    );
+    const fixed = await editorEvent(
+      orbit,
+      "Orbit_2.log",
+      editorLog("09.00.20", "passed", orbit.projectDir),
+      T0 + 20,
+    );
+
+    h.deliver(orbit, failed);
+    h.deliver(orbit, fixed);
+    h.time.now = T0 + 1_000;
+    await h.sup.tick();
+
+    expect(h.raise).not.toHaveBeenCalled();
+    expect(h.holdInDigest).toHaveBeenCalledTimes(1);
+    const [line] = h.holdInDigest.mock.calls[0] ?? [];
+    expect(line).toMatchObject({
+      kind: "mission",
+      urgency: "digestible",
+      text: "Orbit: a failed build on main was fixed by a later run.",
+      plain: "Orbit: a failed build on main was fixed by a later run.",
+      buildLineage: { branch: "main", target: "OrbitEditor", outcome: "passed", label: "Orbit" },
+    });
+    // The quiet line carries the id its result was noted under, so the digest can settle it.
+    expect(line?.id).toBe(h.noteBuildResult.mock.calls[1]?.[1]);
+    expect(line?.id).toMatch(new RegExp(`^watch:${id}:[0-9a-f]{12}:${T0 + 20}$`));
+    const watch = h.ledger.get(id);
+    expect(watch?.history.map((r) => r.outcome)).toEqual(["failed", "passed"]);
+    expect(watch?.status).toBe("watching");
+  });
+
+  it("tells a standing failure once, at a good moment", async () => {
+    const h = await harness();
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+    const id = await startWatching(h, orbit);
+    h.deliver(
+      orbit,
+      await editorEvent(
+        orbit,
+        "Orbit.log",
+        editorLog("09.00.10", "failed", orbit.projectDir),
+        T0 + 10,
+      ),
+    );
+
+    h.attention.interruptible = false;
+    h.time.now = T0 + 1_000;
+    await h.sup.tick();
+    expect(h.raise).not.toHaveBeenCalled();
+    expect(h.ledger.get(id)?.status).toBe("needs_you");
+    expect(h.upsertTask).toHaveBeenLastCalledWith(
+      expect.objectContaining({ taskId: `watch:${id}`, status: "waiting_decision" }),
+    );
+
+    h.attention.interruptible = true;
+    await h.sup.tick();
+    await h.sup.tick();
+    expect(h.raise).toHaveBeenCalledTimes(1);
+    const [told] = h.raise.mock.calls[0] ?? [];
+    const text =
+      "The Orbit build failed on main: Source/Orbit/Foo.cpp:12: use of undeclared identifier 'Bar'.";
+    expect(told).toMatchObject({
+      kind: "mission",
+      urgency: "timely",
+      requested: true,
+      // The compiler's words quote the project's source: text from outside.
+      outsideText: true,
+      text,
+      plain: text,
+      buildLineage: {
+        workspace: orbit.projectDir,
+        branch: "main",
+        target: "OrbitEditor",
+        outcome: "failed",
+        sequence: T0 + 10,
+        label: "Orbit",
+      },
+    });
+    expect(told?.key).toMatch(new RegExp(`^watch:${id}:`));
+    expect(h.setNextDecision).toHaveBeenCalledTimes(1);
+    expect(h.setNextDecision).toHaveBeenCalledWith({
+      taskId: `watch:${id}`,
+      kind: "review",
+      prompt: text,
+      options: ["Got it", "Stop"],
+      makeActionable: false,
+    });
+    // None of the watch's own updates makes it the task "stop" or "undo that" means.
+    for (const [input] of h.upsertTask.mock.calls) expect(input.makeActionable).toBe(false);
+    expect(h.ledger.get(id)?.told).toMatchObject({ run: told?.buildLineage?.run });
+  });
+
+  it("never tells a failure fixed while you were busy", async () => {
+    const h = await harness({ interruptible: false });
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+    const id = await startWatching(h, orbit);
+    h.deliver(
+      orbit,
+      await editorEvent(
+        orbit,
+        "Orbit.log",
+        editorLog("09.00.10", "failed", orbit.projectDir),
+        T0 + 10,
+      ),
+    );
+    h.time.now = T0 + 1_000;
+    await h.sup.tick();
+    expect(h.ledger.get(id)?.status).toBe("needs_you");
+
+    h.deliver(
+      orbit,
+      await editorEvent(
+        orbit,
+        "Orbit_2.log",
+        editorLog("09.00.40", "passed", orbit.projectDir),
+        T0 + 2_000,
+      ),
+    );
+    h.time.now = T0 + 3_000;
+    await h.sup.tick();
+    h.attention.interruptible = true;
+    await h.sup.tick();
+
+    expect(h.raise).not.toHaveBeenCalled();
+    expect(h.ledger.get(id)?.status).toBe("watching");
+    expect(h.holdInDigest.mock.calls.map(([item]) => item.text)).toEqual([
+      "Orbit: a failed build on main was fixed by a later run.",
+    ]);
+  });
+
+  it("reads a Rider build from UnrealBuildTool's log", async () => {
+    const h = await harness({ ubtApproved: true, deps: { pollIntervalMs: 20 } });
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+    const id = await startWatching(h, orbit);
+
+    await writeUbtLog(
+      h.ubtLog,
+      ubtLines(orbit.projectPath, { started: "2026-12-11T09:05:00Z", outcome: "failed" }),
+      T0 + 5_000,
+    );
+    // The poller finds it on its own.
+    await vi.waitFor(() => expect(h.noteBuildResult).toHaveBeenCalledTimes(1));
+    // UnrealBuildTool writes a last line after the result: the log changed, but it is the same
+    // run, so reading it again is no result.
+    await appendFile(h.ubtLog, "Timeline: 12.31 seconds\n");
+    await h.sup.tick();
+    expect(h.noteBuildResult).toHaveBeenCalledTimes(1);
+
+    const [lineage, noteId] = h.noteBuildResult.mock.calls[0] ?? [];
+    expect(lineage).toMatchObject({
+      workspace: orbit.projectDir,
+      branch: "main",
+      target: "OrbitEditor",
+      outcome: "failed",
+      sequence: T0 + 5_000,
+      label: "Orbit",
+    });
+    expect(noteId).toBe(`watch:${id}:${lineage?.run}:${T0 + 5_000}`);
+    const watch = h.ledger.get(id);
+    expect(watch?.history).toHaveLength(1);
+    expect(watch?.history[0]).toMatchObject({
+      at: new Date(T0 + 5_000).toISOString(),
+      outcome: "failed",
+      branch: "main",
+      source: "ubt",
+      firstError: {
+        file: "Source/Orbit/Foo.cpp",
+        line: 12,
+        message: "'Bar': undeclared identifier",
+      },
+    });
+  });
+
+  it("ignores and never stores another project's build", async () => {
+    const h = await harness({ ubtApproved: true });
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+    const id = await startWatching(h, orbit);
+
+    await writeUbtLog(
+      h.ubtLog,
+      ubtLines("/other/Nova/Nova.uproject", {
+        started: "2026-12-11T09:05:00Z",
+        outcome: "failed",
+        target: "NovaEditor",
+      }),
+      T0 + 5_000,
+    );
+    h.time.now = T0 + 1_000;
+    await h.sup.tick();
+
+    expect(h.noteBuildResult).not.toHaveBeenCalled();
+    expect(h.holdInDigest).not.toHaveBeenCalled();
+    expect(h.raise).not.toHaveBeenCalled();
+    expect(h.ledger.get(id)?.history).toEqual([]);
+    await h.ledger.flush();
+    expect(await readFile(h.ledgerFile, "utf8")).not.toContain("Nova");
+    expect(JSON.stringify(h.upsertTask.mock.calls)).not.toContain("Nova");
+  });
+
+  it("reads an editor build through the real log watcher by default", async () => {
+    const h = await harness({ deps: { watchEditorLogs: undefined, pollIntervalMs: 20 } });
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+    const id = await startWatching(h, orbit);
+
+    await writeFile(
+      join(orbit.logsDir, "Orbit.log"),
+      editorLog("09.00.10", "failed", orbit.projectDir),
+    );
+    await vi.waitFor(() => expect(h.noteBuildResult).toHaveBeenCalledTimes(1), {
+      timeout: 3_000,
+    });
+    expect(h.ledger.get(id)?.history[0]).toMatchObject({ outcome: "failed", source: "editor" });
+  });
+
+  it("a log renamed on editor restart is the same run", async () => {
+    const h = await harness();
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+    const id = await startWatching(h, orbit);
+    const text = editorLog("09.00.10", "failed", orbit.projectDir);
+    const first = await editorEvent(orbit, "Orbit.log", text, T0 + 10);
+    const renamed = await editorEvent(orbit, "Orbit-backup-2026.12.11-09.01.00.log", text, T0 + 30);
+
+    h.deliver(orbit, first);
+    h.deliver(orbit, renamed);
+    await h.sup.tick();
+
+    expect(h.ledger.get(id)?.history).toHaveLength(1);
+    expect(h.noteBuildResult).toHaveBeenCalledTimes(1);
+  });
+
+  it("a header line with no timestamp does not make a later build look already seen", async () => {
+    const h = await harness();
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+    const id = await startWatching(h, orbit);
+    // Without the editor's timestamp prefix, the header is the same text on every compile.
+    const header = "LogLiveCoding: Display: Starting Live Coding compile.";
+    const failed = [
+      header,
+      `LogLiveCoding: Display: ${orbit.projectDir}/Source/Orbit/Foo.cpp:12:5: error: use of undeclared identifier 'Bar'`,
+      "LogLiveCoding: Display: Live coding failed",
+    ].join("\n");
+    const passed = `${failed}\n${header}\nLogLiveCoding: Display: Live coding succeeded`;
+
+    const first = await editorEvent(orbit, "Orbit.log", failed, T0 + 10);
+    expect(first.parseResult.segmentHeaderLine).toBe(header);
+    h.deliver(orbit, first);
+    await h.sup.tick();
+    // The next compile is appended to the same log.
+    const second = await editorEvent(orbit, "Orbit.log", passed, T0 + 20);
+    expect(second.parseResult.segmentHeaderLine).toBe(header);
+    h.deliver(orbit, second);
+    await h.sup.tick();
+
+    const history = h.ledger.get(id)?.history ?? [];
+    expect(history.map((r) => r.outcome)).toEqual(["failed", "passed"]);
+    // The pass carries the chain the failure opened, keyed by the log's mtime and a counter.
+    expect(history.map((r) => r.run)).toEqual([`editor:${T0 + 10}:1`, `editor:${T0 + 10}:1`]);
+
+    // The same log seen again is the same build; another compile with word-for-word the same
+    // lines, appended below it, is a new one.
+    h.deliver(orbit, second);
+    const passedAgain = `${passed}\n${header}\nLogLiveCoding: Display: Live coding succeeded`;
+    const third = await editorEvent(orbit, "Orbit.log", passedAgain, T0 + 30);
+    expect(third.parseResult.buildSegmentHash).toBe(second.parseResult.buildSegmentHash);
+    h.deliver(orbit, third);
+    await h.sup.tick();
+    expect(h.ledger.get(id)?.history.map((r) => r.outcome)).toEqual(["failed", "passed", "passed"]);
+  });
+
+  it("tells editor builds with no header line apart by their content", async () => {
+    const h = await harness();
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+    const id = await startWatching(h, orbit);
+    // No start marker and a blank first line: the segment has no header to key on.
+    const oneRun = `\n${orbit.projectDir}/Source/Orbit/Foo.cpp:12:5: error: one\nResult: Failed`;
+    const otherRun = `\n${orbit.projectDir}/Source/Orbit/Foo.cpp:20:1: error: two\nResult: Failed`;
+    const a = await editorEvent(orbit, "Orbit.log", oneRun, T0 + 10);
+    const aAgain = await editorEvent(orbit, "Orbit-backup.log", oneRun, T0 + 20);
+    const b = await editorEvent(orbit, "Orbit_2.log", otherRun, T0 + 30);
+    expect(a.parseResult.segmentHeaderLine).toBe("");
+
+    h.deliver(orbit, a);
+    h.deliver(orbit, aAgain);
+    h.deliver(orbit, b);
+    await h.sup.tick();
+
+    const history = h.ledger.get(id)?.history ?? [];
+    expect(history.map((r) => r.firstError?.message)).toEqual(["one", "two"]);
+    // The first run opened the chain; its key is the log's mtime and a counter.
+    expect(history[0]?.run).toBe(`editor:${T0 + 10}:1`);
+  });
+
+  it("refuses honestly when there is nothing to read", async () => {
+    const message =
+      "I can't watch the Orbit build: I can't find its logs or UnrealBuildTool's log.";
+    const h = await harness({ ubtFolder: false, ubtApproved: true });
+    const orbit = await makeProject(h.root, "Orbit", { logs: false });
+    await h.sup.start();
+
+    expect(await h.sup.watch({ subject: orbit })).toEqual({
+      ok: false,
+      reason: "no_source",
+      message,
+    });
+    expect(h.ledger.list()).toEqual([]);
+    expect(h.editors).toEqual([]);
+    expect(h.upsertTask).not.toHaveBeenCalled();
+    await h.ledger.flush();
+    expect(JSON.parse(await readFile(h.ledgerFile, "utf8"))).toMatchObject({ commitments: [] });
+
+    // UnrealBuildTool's folder is there but reading it was never approved: she won't read it,
+    // so she must not claim it.
+    const unapproved = await harness({ ubtFolder: true, ubtApproved: false });
+    const comet = await makeProject(unapproved.root, "Orbit", { logs: false });
+    await unapproved.sup.start();
+    expect(await unapproved.sup.watch({ subject: comet })).toEqual({
+      ok: false,
+      reason: "no_source",
+      message,
+    });
+    expect(unapproved.ledger.list()).toEqual([]);
+  });
+
+  it("confirms which builds she will see, and the last build", async () => {
+    const h = await harness({ ubtApproved: true });
+    const orbit = await makeProject(h.root, "Orbit");
+    // An older Rider build of Orbit, then a failed editor build two minutes ago.
+    await writeUbtLog(
+      h.ubtLog,
+      ubtLines(orbit.projectPath, { started: "2026-12-11T08:00:00Z", outcome: "passed" }),
+      T0 - HOUR,
+    );
+    await editorEvent(
+      orbit,
+      "Orbit.log",
+      editorLog("08.58.00", "failed", orbit.projectDir),
+      T0 - 2 * MINUTE,
+    );
+    await h.sup.start();
+
+    const endsAt = T0 + 3 * HOUR;
+    const outcome = await h.sup.watch({ subject: orbit, endsAt: new Date(endsAt) });
+    expect(outcome).toMatchObject({
+      ok: true,
+      updated: false,
+      sources: ["editor", "ubt"],
+      editorOpen: true,
+      branch: "main",
+      promise: `Watching the Orbit build on main: builds from Rider or Visual Studio, and from the editor while it's open. It ends by itself at ${clock(endsAt)}.`,
+      lastBuild: {
+        at: new Date(T0 - 2 * MINUTE).toISOString(),
+        outcome: "failed",
+        branch: "main",
+        source: "editor",
+        firstError: { file: "Source/Orbit/Foo.cpp", line: 12 },
+      },
+    });
+    if (!outcome.ok) return;
+    const id = outcome.commitment.id;
+    expect(outcome.commitment.promise).toBe(outcome.promise);
+    expect(h.upsertTask).toHaveBeenCalledWith(
+      expect.objectContaining({
+        taskId: `watch:${id}`,
+        title: "Watching the Orbit build",
+        source: "mission",
+        status: "running",
+      }),
+    );
+    expect(h.publishInbox).toHaveBeenCalled();
+
+    // The Rider build already in the log when the watch began is not news, even when a last
+    // line is written to it afterwards.
+    await h.sup.tick();
+    await appendFile(h.ubtLog, "Timeline: 68.74 seconds\n");
+    await h.sup.tick();
+    expect(h.noteBuildResult).not.toHaveBeenCalled();
+
+    // Asking again updates the same watch: no second editor watcher, the same inbox item.
+    const again = await h.sup.watch({ subject: orbit });
+    expect(again).toMatchObject({ ok: true, updated: true, commitment: { id } });
+    expect(h.editors).toHaveLength(1);
+    expect(new Set(h.upsertTask.mock.calls.map(([input]) => input.taskId))).toEqual(
+      new Set([`watch:${id}`]),
+    );
+  });
+
+  it("names only the sources it has", async () => {
+    const editorOnly = await harness({ ubtApproved: false });
+    const orbit = await makeProject(editorOnly.root, "Orbit");
+    await editorOnly.sup.start();
+    const endsAt = T0 + 2 * HOUR;
+    expect(await editorOnly.sup.watch({ subject: orbit, endsAt: new Date(endsAt) })).toMatchObject({
+      ok: true,
+      sources: ["editor"],
+      editorOpen: false,
+      promise: `Watching the Orbit build on main: builds from the editor while it's open. It ends by itself at ${clock(endsAt)}.`,
+    });
+
+    const ubtOnly = await harness({ ubtApproved: true });
+    const comet = await makeProject(ubtOnly.root, "Comet", { logs: false, branch: "release" });
+    await ubtOnly.sup.start();
+    const outcome = await ubtOnly.sup.watch({ subject: comet, endsAt: new Date(endsAt) });
+    expect(outcome).toMatchObject({
+      ok: true,
+      sources: ["ubt"],
+      editorOpen: false,
+      branch: "release",
+      promise: `Watching the Comet build on release: builds from Rider or Visual Studio. It ends by itself at ${clock(endsAt)}.`,
+    });
+    expect(outcome).not.toHaveProperty("lastBuild");
+  });
+
+  it("resumes after a restart and closes overdue watches", async () => {
+    const root = await tempRoot();
+    const before = await harness({ root });
+    const orbit = await makeProject(root, "Orbit");
+    const comet = await makeProject(root, "Comet");
+    await before.sup.start();
+    const orbitId = await startWatching(before, orbit);
+    const cometId = await startWatching(before, comet, new Date(T0 + HOUR));
+    await before.sup.stop();
+
+    const after = await harness({ root, ledgerFile: before.ledgerFile, now: T0 + 2 * HOUR });
+    await after.sup.start();
+
+    expect(after.editors.map((e) => e.projectPath)).toEqual([orbit.projectPath]);
+    expect(after.holdInDigest).toHaveBeenCalledTimes(1);
+    expect(after.holdInDigest.mock.calls[0]?.[0]).toMatchObject({
+      id: `watch:${cometId}:end`,
+      kind: "mission",
+      urgency: "digestible",
+      text: "I've stopped watching the Comet build. No build ran while I watched.",
+    });
+    expect(after.raise).not.toHaveBeenCalled();
+    expect(after.ledger.get(cometId)).toMatchObject({ status: "ended", endReason: "lifetime" });
+    expect(after.ledger.get(orbitId)?.status).toBe("watching");
+    expect(after.upsertTask).toHaveBeenCalledWith(
+      expect.objectContaining({ taskId: `watch:${cometId}`, status: "completed" }),
+    );
+  });
+
+  it("an overdue watch's end is read out with the digest even when a failure stands", async () => {
+    const root = await tempRoot();
+    const before = await harness({ root, interruptible: false });
+    const comet = await makeProject(root, "Comet");
+    await before.sup.start();
+    const id = await startWatching(before, comet, new Date(T0 + HOUR));
+    before.deliver(
+      comet,
+      await editorEvent(
+        comet,
+        "Comet.log",
+        editorLog("09.00.10", "failed", comet.projectDir),
+        T0 + 10,
+      ),
+    );
+    before.time.now = T0 + 1_000;
+    await before.sup.tick();
+    expect(before.ledger.get(id)?.status).toBe("needs_you");
+    await before.sup.stop();
+
+    // Back after the watch ran out, at the desk: the end line goes to the digest, not aloud.
+    const after = await harness({ root, ledgerFile: before.ledgerFile, now: T0 + 2 * HOUR });
+    await after.sup.start();
+    await after.sup.tick();
+
+    expect(after.raise).not.toHaveBeenCalled();
+    expect(after.holdInDigest.mock.calls.map(([item]) => [item.id, item.text])).toEqual([
+      [
+        `watch:${id}:end`,
+        `I've stopped watching the Comet build. It was still failing at ${clock(T0 + 10)}.`,
+      ],
+    ]);
+    expect(after.ledger.get(id)).toMatchObject({ status: "ended", endReason: "lifetime" });
+  });
+
+  // M3: spec line 268, a failure while she was off is reported in the resume line.
+  it("a failure while she was off goes to the digest, never aloud", async () => {
+    const root = await tempRoot();
+    const before = await harness({ root });
+    const orbit = await makeProject(root, "Orbit");
+    await before.sup.start();
+    const id = await startWatching(before, orbit);
+    await before.sup.stop();
+
+    // While she is off, the editor logs a failed build.
+    await editorEvent(
+      orbit,
+      "Orbit.log",
+      editorLog("09.30.00", "failed", orbit.projectDir),
+      T0 + 30 * MINUTE,
+    );
+    const after = await harness({ root, ledgerFile: before.ledgerFile, now: T0 + HOUR });
+    await after.sup.start();
+    await after.sup.tick();
+    after.time.now = T0 + HOUR + 10 * MINUTE;
+    await after.sup.tick();
+
+    expect(after.raise).not.toHaveBeenCalled();
+    expect(after.holdInDigest.mock.calls.map(([item]) => item.text)).toEqual([
+      `The Orbit build failed on main at ${clock(T0 + 30 * MINUTE)}, while I was off.`,
+    ]);
+    expect(after.holdInDigest.mock.calls[0]?.[0]).toMatchObject({
+      urgency: "digestible",
+      buildLineage: { outcome: "failed", target: "OrbitEditor", sequence: T0 + 30 * MINUTE },
+    });
+    expect(after.ledger.get(id)).toMatchObject({ status: "watching" });
+    expect(after.ledger.get(id)?.history.map((r) => r.outcome)).toEqual(["failed"]);
+
+    // The editor watcher finding the same build later is no second result; a fix is quiet.
+    after.deliver(
+      orbit,
+      await editorEvent(
+        orbit,
+        "Orbit.log",
+        editorLog("09.30.00", "failed", orbit.projectDir),
+        T0 + 31 * MINUTE,
+      ),
+    );
+    after.deliver(
+      orbit,
+      await editorEvent(
+        orbit,
+        "Orbit_2.log",
+        editorLog("10.15.00", "passed", orbit.projectDir),
+        T0 + HOUR + 15 * MINUTE,
+      ),
+    );
+    after.time.now = T0 + HOUR + 20 * MINUTE;
+    await after.sup.tick();
+    expect(after.raise).not.toHaveBeenCalled();
+    expect(after.ledger.get(id)?.history.map((r) => r.outcome)).toEqual(["failed", "passed"]);
+    expect(after.holdInDigest.mock.calls.at(-1)?.[0].text).toBe(
+      "Orbit: a failed build on main was fixed by a later run.",
+    );
+  });
+
+  it("a fix while she was off means a failure held from before is never told", async () => {
+    const root = await tempRoot();
+    const before = await harness({ root, interruptible: false, ubtApproved: true });
+    const orbit = await makeProject(root, "Orbit");
+    await before.sup.start();
+    const id = await startWatching(before, orbit);
+    before.deliver(
+      orbit,
+      await editorEvent(
+        orbit,
+        "Orbit.log",
+        editorLog("09.00.10", "failed", orbit.projectDir),
+        T0 + 10,
+      ),
+    );
+    before.time.now = T0 + 1_000;
+    await before.sup.tick();
+    expect(before.ledger.get(id)?.status).toBe("needs_you");
+    await before.sup.stop();
+
+    // While she is off, a Rider build of the editor target passes.
+    await writeUbtLog(
+      before.ubtLog,
+      ubtLines(orbit.projectPath, { started: "2026-12-11T09:05:00Z", outcome: "passed" }),
+      T0 + 5 * MINUTE,
+    );
+    const after = await harness({ root, ledgerFile: before.ledgerFile, now: T0 + 10 * MINUTE });
+    await after.sup.start();
+    await after.sup.tick();
+    await after.sup.tick();
+
+    expect(after.raise).not.toHaveBeenCalled();
+    expect(after.ledger.get(id)?.status).toBe("watching");
+    expect(after.ledger.get(id)?.history.map((r) => r.outcome)).toEqual(["failed", "passed"]);
+    expect(after.holdInDigest.mock.calls.map(([item]) => item.text)).toEqual([
+      "Orbit: a failed build on main was fixed by a later run.",
+    ]);
+  });
+
+  it("a build it already had, or found in the logs when it began, is not news at a restart", async () => {
+    const root = await tempRoot();
+    const before = await harness({ root });
+    const orbit = await makeProject(root, "Orbit");
+    const comet = await makeProject(root, "Comet");
+    // Comet's last build failed before the watch began: told in the confirmation, not news.
+    await editorEvent(
+      comet,
+      "Comet.log",
+      editorLog("08.50.00", "failed", comet.projectDir),
+      T0 - 10 * MINUTE,
+    );
+    await before.sup.start();
+    const orbitId = await startWatching(before, orbit);
+    const cometId = await startWatching(before, comet);
+    before.deliver(
+      orbit,
+      await editorEvent(
+        orbit,
+        "Orbit.log",
+        editorLog("09.00.10", "failed", orbit.projectDir),
+        T0 + 10,
+      ),
+    );
+    before.time.now = T0 + 1_000;
+    await before.sup.tick();
+    await before.sup.tick();
+    expect(before.raise).toHaveBeenCalledTimes(1);
+    await before.sup.stop();
+
+    // The editors stay open and keep writing to their logs, so both files are newer now.
+    const later = T0 + 40 * MINUTE;
+    await setMtime(join(orbit.logsDir, "Orbit.log"), later);
+    await setMtime(join(comet.logsDir, "Comet.log"), later);
+    const after = await harness({ root, ledgerFile: before.ledgerFile, now: T0 + HOUR });
+    await after.sup.start();
+    await after.sup.tick();
+
+    expect(after.holdInDigest.mock.calls.map(([i]) => i.text)).toEqual([]);
+    expect(after.raise).not.toHaveBeenCalled();
+    expect(after.ledger.get(orbitId)?.history).toHaveLength(1);
+    expect(after.ledger.get(cometId)?.history).toEqual([]);
+  });
+
+  it("a log that disappears mid-read is no result", async () => {
+    const h = await harness({ ubtApproved: true });
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+    const id = await startWatching(h, orbit);
+    await writeUbtLog(
+      h.ubtLog,
+      ubtLines(orbit.projectPath, { started: "2026-12-11T09:05:00Z", outcome: "failed" }),
+      T0 + 5_000,
+    );
+    ubtHooks.beforeRead = async (path) => {
+      await rm(path, { force: true });
+    };
+
+    await expect(h.sup.tick()).resolves.toBeUndefined();
+    expect(h.noteBuildResult).not.toHaveBeenCalled();
+    expect(h.ledger.get(id)?.history).toEqual([]);
+
+    // She keeps watching: the next run is read.
+    ubtHooks.beforeRead = null;
+    await writeUbtLog(
+      h.ubtLog,
+      ubtLines(orbit.projectPath, { started: "2026-12-11T09:06:00Z", outcome: "failed" }),
+      T0 + 6_000,
+    );
+    await h.sup.tick();
+    expect(h.noteBuildResult).toHaveBeenCalledTimes(1);
+  });
+
+  it("a log read that throws is logged once and is no result", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const h = await harness({ ubtApproved: true });
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+    const id = await startWatching(h, orbit);
+    ubtHooks.beforeRead = async () => {
+      throw new Error("EIO: the disk went away");
+    };
+
+    for (const [started, at] of [
+      ["2026-12-11T09:05:00Z", T0 + 5_000],
+      ["2026-12-11T09:06:00Z", T0 + 6_000],
+    ] as const) {
+      await writeUbtLog(h.ubtLog, ubtLines(orbit.projectPath, { started, outcome: "failed" }), at);
+      await expect(h.sup.tick()).resolves.toBeUndefined();
+    }
+    expect(h.noteBuildResult).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(h.ledger.get(id)?.status).toBe("watching");
+
+    ubtHooks.beforeRead = null;
+    await writeUbtLog(
+      h.ubtLog,
+      ubtLines(orbit.projectPath, { started: "2026-12-11T09:07:00Z", outcome: "failed" }),
+      T0 + 7_000,
+    );
+    await h.sup.tick();
+    expect(h.noteBuildResult).toHaveBeenCalledTimes(1);
+  });
+
+  // I5: an editor compile builds the editor target, as a Rider build of <Name>Editor does.
+  it("editor and UnrealBuildTool builds of the editor target share one chain", async () => {
+    const h = await harness({ ubtApproved: true });
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+    const id = await startWatching(h, orbit);
+    h.deliver(
+      orbit,
+      await editorEvent(
+        orbit,
+        "Orbit.log",
+        editorLog("09.00.10", "failed", orbit.projectDir, "msvc"),
+        T0 + 10,
+      ),
+    );
+    h.time.now = T0 + 1_000;
+    await h.sup.tick();
+    await h.sup.tick();
+    expect(h.raise).toHaveBeenCalledTimes(1);
+
+    // The same failure seen again in UnrealBuildTool's log: the same chain, not told again.
+    await writeUbtLog(
+      h.ubtLog,
+      ubtLines(orbit.projectPath, { started: "2026-12-11T09:01:00Z", outcome: "failed" }),
+      T0 + 2_000,
+    );
+    h.time.now = T0 + 3_000;
+    await h.sup.tick();
+    await h.sup.tick();
+    expect(h.raise).toHaveBeenCalledTimes(1);
+    const noted = h.noteBuildResult.mock.calls.map(([lineage]) => lineage);
+    expect(noted.map((l) => l.target)).toEqual(["OrbitEditor", "OrbitEditor"]);
+    expect(new Set(noted.map((l) => l.run)).size).toBe(1);
+    expect(h.holdInDigest.mock.calls.map(([item]) => item.text)).toEqual([
+      "The Orbit build failed again with the same error.",
+    ]);
+
+    // A Rider build of OrbitEditor that passes closes the loop she opened from the editor.
+    await writeUbtLog(
+      h.ubtLog,
+      ubtLines(orbit.projectPath, { started: "2026-12-11T09:02:00Z", outcome: "passed" }),
+      T0 + 4_000,
+    );
+    h.time.now = T0 + 5_000;
+    await h.sup.tick();
+    await h.sup.tick();
+    expect(h.raise).toHaveBeenCalledTimes(2);
+    expect(h.raise.mock.calls[1]?.[0]).toMatchObject({ text: "The Orbit build is green again." });
+    expect(h.raise.mock.calls[1]?.[0]).not.toHaveProperty("outsideText");
+    expect(h.ledger.get(id)?.status).toBe("watching");
+  });
+
+  // I8: "-" is the lineage's word for no branch, never one she says.
+  it("leaves the branch out of her lines when the project isn't a git repository", async () => {
+    const h = await harness();
+    const orbit = await makeProject(h.root, "Orbit", { git: false });
+    await h.sup.start();
+    const endsAt = T0 + 2 * HOUR;
+    const outcome = await h.sup.watch({ subject: orbit, endsAt: new Date(endsAt) });
+    expect(outcome).toMatchObject({
+      ok: true,
+      branch: "-",
+      promise: `Watching the Orbit build: builds from the editor while it's open. It ends by itself at ${clock(endsAt)}.`,
+    });
+    expect(h.sup.describe()).toBe(`I'm watching the Orbit build until ${clock(endsAt)}.`);
+
+    h.deliver(
+      orbit,
+      await editorEvent(
+        orbit,
+        "Orbit.log",
+        editorLog("09.00.10", "failed", orbit.projectDir),
+        T0 + 10,
+      ),
+    );
+    h.time.now = T0 + 1_000;
+    await h.sup.tick();
+    await h.sup.tick();
+    expect(h.raise.mock.calls[0]?.[0]).toMatchObject({
+      text: "The Orbit build failed: Source/Orbit/Foo.cpp:12: use of undeclared identifier 'Bar'.",
+      buildLineage: { branch: "-" },
+    });
+    const summaries = h.upsertTask.mock.calls.flatMap(([input]) =>
+      input.summary === undefined ? [] : [input.summary],
+    );
+    expect(summaries).toContain(
+      `The last build failed at ${clock(T0 + 10)}: Source/Orbit/Foo.cpp:12: use of undeclared identifier 'Bar'.`,
+    );
+    for (const line of [...summaries, h.sup.describe()]) expect(line).not.toContain(" on -");
+  });
+
+  it("cancel() still marks the inbox item stopped", async () => {
+    const h = await harness();
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+    const id = await startWatching(h, orbit);
+    await expect(h.sup.cancel(id)).resolves.toMatchObject({ ok: true });
+    expect(h.upsertTask).toHaveBeenLastCalledWith(
+      expect.objectContaining({ taskId: `watch:${id}`, status: "stopped" }),
+    );
+  });
+
+  it("Stop in the inbox cancels the watch", async () => {
+    const h = await harness({ interruptible: false });
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+    const id = await startWatching(h, orbit);
+    h.deliver(
+      orbit,
+      await editorEvent(
+        orbit,
+        "Orbit.log",
+        editorLog("09.00.10", "failed", orbit.projectDir),
+        T0 + 10,
+      ),
+    );
+    h.time.now = T0 + 1_000;
+    await h.sup.tick();
+    expect(h.ledger.get(id)?.status).toBe("needs_you");
+
+    await expect(h.sup.handleInboxStop(`watch:${id}`)).resolves.toBe(true);
+    expect(h.ledger.get(id)).toMatchObject({ status: "ended", endReason: "cancelled" });
+    expect(h.editors[0]?.stopped).toBe(true);
+    // The inbox store marks the item stopped itself once the hook returns.
+    expect(h.upsertTask).not.toHaveBeenCalledWith(
+      expect.objectContaining({ taskId: `watch:${id}`, status: "stopped" }),
+    );
+
+    h.attention.interruptible = true;
+    await h.sup.tick();
+    expect(h.raise).not.toHaveBeenCalled();
+    expect(h.holdInDigest).not.toHaveBeenCalled();
+
+    await expect(h.sup.handleInboxStop("task-1234")).resolves.toBe(false);
+    // Gone from the record (dropped a day after it ended): already stopped, so Stop confirms.
+    await expect(h.sup.handleInboxStop("watch:cmt-000000000000")).resolves.toBe(true);
+  });
+
+  it("the decision card's Stop cancels, and Got it changes nothing", async () => {
+    const h = await harness();
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+    const id = await startWatching(h, orbit);
+
+    await h.sup.handleInboxDecision(`watch:${id}`, { allowed: true, option: "Got it" });
+    expect(h.ledger.get(id)?.status).toBe("watching");
+    expect(h.editors[0]?.stopped).toBe(false);
+
+    await h.sup.handleInboxDecision("task-1234", { allowed: false, option: "Stop" });
+    expect(h.ledger.get(id)?.status).toBe("watching");
+
+    // The store's reading of the answer decides: what it marks running keeps running.
+    await h.sup.handleInboxDecision(`watch:${id}`, { allowed: true, option: "Stop" });
+    expect(h.ledger.get(id)?.status).toBe("watching");
+
+    const upserts = h.upsertTask.mock.calls.length;
+    await h.sup.handleInboxDecision(`watch:${id}`, { allowed: false, option: "Stop" });
+    expect(h.ledger.get(id)).toMatchObject({ status: "ended", endReason: "cancelled" });
+    // The store marks the item stopped itself once the hook returns.
+    expect(h.upsertTask).toHaveBeenCalledTimes(upserts);
+    expect(h.clearTaskDecision).toHaveBeenCalledWith(`watch:${id}`);
+    expect(h.raise).not.toHaveBeenCalled();
+
+    // Answered with no reading of its own, "Stop" is a stop.
+    const comet = await makeProject(h.root, "Comet");
+    const cometId = await startWatching(h, comet);
+    await h.sup.handleInboxDecision(`watch:${cometId}`, { option: "Stop" });
+    expect(h.ledger.get(cometId)?.status).toBe("ended");
+  });
+
+  it("takes the decision card down once the build is green again, and when the watch ends", async () => {
+    const h = await harness();
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+    const id = await startWatching(h, orbit);
+    h.deliver(
+      orbit,
+      await editorEvent(
+        orbit,
+        "Orbit.log",
+        editorLog("09.00.10", "failed", orbit.projectDir),
+        T0 + 10,
+      ),
+    );
+    h.time.now = T0 + 1_000;
+    await h.sup.tick();
+    await h.sup.tick();
+    expect(h.setNextDecision).toHaveBeenCalledTimes(1);
+    expect(h.clearTaskDecision).not.toHaveBeenCalled();
+
+    h.deliver(
+      orbit,
+      await editorEvent(
+        orbit,
+        "Orbit_2.log",
+        editorLog("09.00.40", "passed", orbit.projectDir),
+        T0 + 2_000,
+      ),
+    );
+    await h.sup.tick();
+    expect(h.clearTaskDecision).toHaveBeenCalledTimes(1);
+    expect(h.clearTaskDecision).toHaveBeenCalledWith(`watch:${id}`);
+    // Taken down before the item is updated to running again.
+    const cleared = h.clearTaskDecision.mock.invocationCallOrder[0] ?? 0;
+    const running = h.upsertTask.mock.calls.findLastIndex(([i]) => i.status === "running");
+    expect(h.upsertTask.mock.invocationCallOrder[running]).toBeGreaterThan(cleared);
+
+    await h.sup.cancel(id);
+    expect(h.clearTaskDecision).toHaveBeenCalledTimes(2);
+  });
+
+  it("what are you watching", async () => {
+    const h = await harness();
+    await h.sup.start();
+    expect(h.sup.describe()).toBe("I'm not watching any builds.");
+
+    const orbit = await makeProject(h.root, "Orbit");
+    const comet = await makeProject(h.root, "Comet", { branch: "experimental" });
+    const orbitEnds = T0 + 9 * HOUR;
+    const cometEnds = T0 + 10 * HOUR;
+    const orbitId = await startWatching(h, orbit, new Date(orbitEnds));
+    await startWatching(h, comet, new Date(cometEnds));
+
+    expect(h.sup.describe()).toBe(
+      `I'm watching the Orbit build on main until ${clock(orbitEnds)}. ` +
+        `I'm watching the Comet build on experimental until ${clock(cometEnds)}.`,
+    );
+    expect(h.sup.list()).toEqual([
+      expect.objectContaining({
+        id: orbitId,
+        projectName: "Orbit",
+        branch: "main",
+        status: "watching",
+        endsAt: new Date(orbitEnds).toISOString(),
+      }),
+      expect.objectContaining({ projectName: "Comet", branch: "experimental" }),
+    ]);
+
+    await h.sup.cancel("orbit");
+    expect(h.sup.describe()).toBe(
+      `I'm watching the Comet build on experimental until ${clock(cometEnds)}.`,
+    );
+    expect(h.sup.list().find((w) => w.id === orbitId)?.status).toBe("ended");
+  });
+
+  it("cancel by name asks which when two watches share it", async () => {
+    const h = await harness();
+    await h.sup.start();
+    const main = await makeProject(join(h.root, "main"), "Orbit");
+    const experimental = await makeProject(join(h.root, "experimental"), "Orbit");
+    await startWatching(h, main);
+    await startWatching(h, experimental);
+
+    expect(await h.sup.cancel("Orbit")).toEqual({
+      ok: false,
+      reason: "ambiguous",
+      names: ["Orbit", "Orbit"],
+    });
+    expect(await h.sup.cancel("Nova")).toMatchObject({ ok: false, reason: "none" });
+    expect(h.ledger.list({ active: true })).toHaveLength(2);
+  });
+
+  // Ruling 1: one queue for every state change.
+  it("applies results that arrive together one after the other", async () => {
+    const delays: number[] = [];
+    const h = await harness({
+      deps: {
+        readBranch: async () => {
+          await new Promise((resolve) => setTimeout(resolve, delays.shift() ?? 0));
+          return "main";
+        },
+      },
+    });
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+    const id = await startWatching(h, orbit);
+    const first = await editorEvent(
+      orbit,
+      "Orbit.log",
+      editorLog("09.00.10", "failed", orbit.projectDir),
+      T0 + 10,
+    );
+    const second = await editorEvent(
+      orbit,
+      "Orbit_2.log",
+      editorLog("09.00.20", "failed", orbit.projectDir),
+      T0 + 20,
+    );
+
+    // The first result's branch read is the slow one: without one queue, the second would be
+    // applied first, and both would start from the same old state.
+    delays.push(40, 0);
+    h.deliver(orbit, first);
+    h.deliver(orbit, second);
+    await h.sup.tick();
+
+    const noted = h.noteBuildResult.mock.calls.map(([lineage]) => lineage);
+    expect(noted.map((l) => l.sequence)).toEqual([T0 + 10, T0 + 20]);
+    // The retry carries the chain its first failure opened.
+    expect(noted[1]?.run).toBe(noted[0]?.run);
+    expect(h.ledger.get(id)?.history.map((r) => r.at)).toEqual([
+      new Date(T0 + 10).toISOString(),
+      new Date(T0 + 20).toISOString(),
+    ]);
+  });
+
+  it("a step that throws is logged and the next one still runs", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const h = await harness();
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+    const id = await startWatching(h, orbit);
+    vi.spyOn(h.ledger, "update").mockRejectedValueOnce(new Error("disk full"));
+    const first = await editorEvent(
+      orbit,
+      "Orbit.log",
+      editorLog("09.00.10", "failed", orbit.projectDir),
+      T0 + 10,
+    );
+    const second = await editorEvent(
+      orbit,
+      "Orbit_2.log",
+      editorLog("09.00.20", "failed", orbit.projectDir),
+      T0 + 20,
+    );
+
+    h.deliver(orbit, first);
+    h.deliver(orbit, second);
+    await expect(h.sup.tick()).resolves.toBeUndefined();
+
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("[build-watch]"), expect.any(Error));
+    expect(h.ledger.get(id)?.history.map((r) => r.at)).toEqual([new Date(T0 + 20).toISOString()]);
+  });
+
+  // Ruling 2: piled-up results first, then a fresh look at the sources, then the tick.
+  it("applies results that piled up during a sleep before the first tick after it", async () => {
+    const h = await harness({ ubtApproved: true });
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+    const id = await startWatching(h, orbit);
+    h.deliver(
+      orbit,
+      await editorEvent(
+        orbit,
+        "Orbit.log",
+        editorLog("09.00.10", "failed", orbit.projectDir),
+        T0 + 10,
+      ),
+    );
+    h.time.now = T0 + 20;
+    await h.sup.tick();
+    expect(h.ledger.get(id)?.history).toHaveLength(1);
+
+    // The computer sleeps through the grace period; meanwhile a Rider build fixes it.
+    await writeUbtLog(
+      h.ubtLog,
+      ubtLines(orbit.projectPath, { started: "2026-12-11T09:01:00Z", outcome: "passed" }),
+      T0 + MINUTE,
+    );
+    h.time.now = T0 + 20 * MINUTE;
+    await h.sup.tick();
+
+    expect(h.raise).not.toHaveBeenCalled();
+    expect(h.ledger.get(id)?.status).toBe("watching");
+    expect(h.holdInDigest.mock.calls.map(([item]) => item.text)).toEqual([
+      "Orbit: a failed build on main was fixed by a later run.",
+    ]);
+
+    // A long quiet spell with the logs still there is not a lost source.
+    h.time.now = T0 + 40 * MINUTE;
+    await h.sup.tick();
+    expect(h.ledger.get(id)?.status).toBe("watching");
+  });
+
+  // Ruling 10: an ended watch can still owe a line.
+  it("tells a lost source once, at the next good moment after the watch ended", async () => {
+    const h = await harness({ interruptible: false });
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+    const id = await startWatching(h, orbit);
+
+    await rm(orbit.logsDir, { recursive: true, force: true });
+    h.time.now = T0 + 11 * MINUTE;
+    await h.sup.tick();
+    expect(h.ledger.get(id)).toMatchObject({ status: "ended", endReason: "source_lost" });
+    expect(h.editors[0]?.stopped).toBe(true);
+    expect(h.raise).not.toHaveBeenCalled();
+
+    h.attention.interruptible = true;
+    h.time.now = T0 + 12 * MINUTE;
+    await h.sup.tick();
+    await h.sup.tick();
+    expect(h.raise).toHaveBeenCalledTimes(1);
+    expect(h.raise.mock.calls[0]?.[0]).toMatchObject({
+      kind: "mission",
+      urgency: "timely",
+      requested: true,
+      key: `watch:${id}:lost`,
+      text: "I've stopped watching the Orbit build: I can't read its logs any more.",
+    });
+    // Her own words, not a program's.
+    expect(h.raise.mock.calls[0]?.[0]).not.toHaveProperty("outsideText");
+    expect(h.upsertTask).toHaveBeenLastCalledWith(
+      expect.objectContaining({ taskId: `watch:${id}`, status: "completed" }),
+    );
+  });
+
+  it("a line still owed at a restart goes to the digest", async () => {
+    const root = await tempRoot();
+    const before = await harness({ root, interruptible: false });
+    const orbit = await makeProject(root, "Orbit");
+    await before.sup.start();
+    const id = await startWatching(before, orbit);
+    await rm(orbit.logsDir, { recursive: true, force: true });
+    before.time.now = T0 + 11 * MINUTE;
+    await before.sup.tick();
+    expect(before.ledger.get(id)?.endReason).toBe("source_lost");
+    await before.sup.stop();
+
+    const after = await harness({ root, ledgerFile: before.ledgerFile, now: T0 + 30 * MINUTE });
+    await after.sup.start();
+    expect(after.holdInDigest).toHaveBeenCalledTimes(1);
+    expect(after.holdInDigest.mock.calls[0]?.[0]).toMatchObject({
+      id: `watch:${id}:end`,
+      urgency: "digestible",
+      text: "I've stopped watching the Orbit build: I can't read its logs any more.",
+    });
+    await after.sup.tick();
+    expect(after.raise).not.toHaveBeenCalled();
+    expect(after.editors).toEqual([]);
+  });
+
+  // Review Focus 2, the editor half: a fix the editor logged during a sleep beats the failure.
+  it("asks the editor watchers to look before a tick, so a fix made during a sleep wins", async () => {
+    const h = await harness();
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+    const id = await startWatching(h, orbit);
+    h.deliver(
+      orbit,
+      await editorEvent(
+        orbit,
+        "Orbit.log",
+        editorLog("09.00.10", "failed", orbit.projectDir),
+        T0 + 10,
+      ),
+    );
+    h.time.now = T0 + 20;
+    await h.sup.tick();
+
+    // The computer slept past the grace period; the editor logged a fix that its watcher has
+    // not found yet when the first tick after the wake comes.
+    const editor = h.editors[0];
+    if (!editor) throw new Error("no editor watcher");
+    editor.unread.push(
+      await editorEvent(
+        orbit,
+        "Orbit_2.log",
+        editorLog("09.00.30", "passed", orbit.projectDir),
+        T0 + 30,
+      ),
+    );
+    h.time.now = T0 + 20 * MINUTE;
+    await h.sup.tick();
+
+    expect(h.raise).not.toHaveBeenCalled();
+    expect(h.ledger.get(id)?.status).toBe("watching");
+    expect(h.holdInDigest.mock.calls.map(([item]) => item.text)).toEqual([
+      "Orbit: a failed build on main was fixed by a later run.",
+    ]);
+  });
+
+  it("does nothing after stop() resolves, even with a tick under way", async () => {
+    const h = await harness();
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+    await startWatching(h, orbit);
+    // The next tick would end the watch and say so at once.
+    await rm(orbit.logsDir, { recursive: true, force: true });
+    h.time.now = T0 + 11 * MINUTE;
+    const update = vi.spyOn(h.ledger, "update");
+    const counts = (): number[] => [
+      h.raise.mock.calls.length,
+      h.holdInDigest.mock.calls.length,
+      h.upsertTask.mock.calls.length,
+      update.mock.calls.length,
+    ];
+
+    const ticking = h.sup.tick();
+    await h.sup.stop();
+    const atStop = counts();
+    await ticking;
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    expect(counts()).toEqual(atStop);
+  });
+
+  it("drops a build found while it is stopping", async () => {
+    const h = await harness({ ubtApproved: true });
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+    const id = await startWatching(h, orbit);
+    await writeUbtLog(
+      h.ubtLog,
+      ubtLines(orbit.projectPath, { started: "2026-12-11T09:05:00Z", outcome: "failed" }),
+      T0 + 5_000,
+    );
+    // The stop lands between finding the log changed and reading it.
+    let stopping: Promise<void> | null = null;
+    ubtHooks.beforeRead = async () => {
+      stopping ??= h.sup.stop();
+    };
+
+    await h.sup.tick();
+    await stopping;
+
+    expect(stopping).not.toBeNull();
+    expect(h.noteBuildResult).not.toHaveBeenCalled();
+    expect(h.ledger.get(id)?.history).toEqual([]);
+  });
+
+  it("does nothing after stop() resolves when it lands during start()", async () => {
+    const root = await tempRoot();
+    const before = await harness({ root });
+    const orbit = await makeProject(root, "Orbit");
+    const comet = await makeProject(root, "Comet");
+    await before.sup.start();
+    await startWatching(before, orbit);
+    await startWatching(before, comet, new Date(T0 + HOUR));
+    await before.sup.stop();
+
+    // Comet ran out while she was off: a start would close it and keep its end line.
+    const after = await harness({ root, ledgerFile: before.ledgerFile, now: T0 + 2 * HOUR });
+    const update = vi.spyOn(after.ledger, "update");
+    const starting = after.sup.start();
+    await after.sup.stop();
+    await starting;
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    expect(after.editors).toEqual([]);
+    expect(after.holdInDigest.mock.calls.map(([i]) => i.text)).toEqual([]);
+    expect(after.upsertTask).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+  });
+});

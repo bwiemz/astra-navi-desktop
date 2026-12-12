@@ -146,6 +146,8 @@ const EVERY_TOOL: Record<ToolName, Row> = {
   [TOOLS.shipStatus]: { call: {}, role: "neutral" },
   [TOOLS.setReminder]: { call: { text: "tea", when: "in 5 minutes" }, role: "neutral" },
   [TOOLS.reminders]: { call: { action: "list" }, role: "neutral" },
+  // It reads the project's build logs and git branch name on this computer, and sends nothing.
+  [TOOLS.watchBuild]: { call: { project: "Orbit" }, role: "neutral" },
   [TOOLS.planMission]: { call: { goal: "tidy the downloads folder" }, role: "neutral" },
   [TOOLS.missions]: { call: { action: "list" }, role: "neutral" },
   [TOOLS.deckLog]: { call: { text: "made tea" }, role: "neutral" },

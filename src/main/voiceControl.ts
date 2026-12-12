@@ -571,6 +571,10 @@ export interface VoiceControllerDeps {
   missionInbox?: MissionInboxStore | (() => MissionInboxStore | null);
   /** Optional GameWatch instance for fast-voice latency telemetry. */
   gameWatch?: Pick<GameWatch, "current"> | (() => Pick<GameWatch, "current"> | null);
+  /** Optional build-watch supervisor for fast-voice "what are you watching?" / "stop watching". */
+  buildWatch?: () => FastVoiceCommandContext["buildWatch"];
+  /** Optional standing orders, which "stop watching" can also end. */
+  standingOrders?: () => FastVoiceCommandContext["standingOrders"];
   /** Optional lock-screen predicate preserving locked-screen security invariants on voice commands. */
   isScreenLocked?: () => boolean;
   /** Optional pending-approval predicate preserving approval invariants on voice commands. */
@@ -1229,6 +1233,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           ? null
           : resolveMissionInbox();
       const gameWatch = resolveGameWatch();
+      const buildWatch = deps.buildWatch?.() ?? null;
+      const standingOrders = deps.standingOrders?.() ?? null;
       const canEmitFastAudio =
         !voiceMuted &&
         !isLocked &&
@@ -1253,6 +1259,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         timers,
         missionInbox,
         gameWatch,
+        buildWatch,
+        standingOrders,
         setMuted: (muted, target) => {
           setMuted({
             ...(target === "mic" || target === "all" ? { mic: muted } : {}),

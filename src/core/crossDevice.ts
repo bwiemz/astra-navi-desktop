@@ -437,7 +437,7 @@ const CROSS_DEVICE_PRIVATE_READ_COMMANDS: ReadonlySet<string> = new Set([
   "episodic_search",
 ]);
 
-const CROSS_DEVICE_EGRESS_COMMANDS: ReadonlySet<string> = new Set([
+export const CROSS_DEVICE_EGRESS_COMMANDS: ReadonlySet<string> = new Set([
   "export",
   "export_memory",
   "export_render",

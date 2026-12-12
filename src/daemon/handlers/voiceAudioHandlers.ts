@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import type { DesktopApp } from "../../core/apps.ts";
 import type { Brain } from "../../core/brain.ts";
+import type { BuildWatchSupervisor } from "../../core/buildWatchSupervisor.ts";
 import type { ConfigStore } from "../../core/config.ts";
 import {
   tryHandleFastVoiceCommand,
@@ -13,6 +14,7 @@ import type { GameWatch } from "../../core/gameWatch.ts";
 import type { MayDownloadHelper } from "../../core/helperModels.ts";
 import type { MissionInboxSource, MissionInboxStore } from "../../core/missionInbox.ts";
 import { modelsDir } from "../../core/paths.ts";
+import type { StandingOrders } from "../../core/standingOrders.ts";
 import { ClipTranscriber } from "../../core/transcriber.ts";
 import type {
   DaemonVoice,
@@ -66,6 +68,8 @@ export interface VoiceAudioHandlerDeps {
   getFastVoiceTimers: () => FastVoiceTimerManager | null;
   getMissionInbox: () => MissionInboxStore | null;
   getGameWatch: () => GameWatch | null;
+  getBuildWatch: () => BuildWatchSupervisor | null;
+  getStandingOrders: () => StandingOrders | null;
   getIpcServer: () => DaemonIpcServer | null;
   setHandsOff?: (off: boolean) => Promise<void> | void;
   isScreenLocked?: () => boolean;
@@ -217,6 +221,8 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
       timers: deps.getFastVoiceTimers(),
       missionInbox: deps.getMissionInbox(),
       gameWatch: deps.getGameWatch(),
+      buildWatch: deps.getBuildWatch(),
+      standingOrders: deps.getStandingOrders(),
       setMuted: (muted, target) => {
         setVoiceMuteState({
           ...(target === "mic" || target === "all" ? { mic: muted } : {}),

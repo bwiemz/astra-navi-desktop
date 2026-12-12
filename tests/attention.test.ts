@@ -456,3 +456,67 @@ describe("Attention digest tells what remains true, not every event", () => {
     });
   });
 });
+
+describe("Attention arbiter learns of results told directly and announces observations", () => {
+  const IDLE: AttentionSignals = {
+    gameActive: false,
+    voiceActive: false,
+    screenLocked: false,
+    idleSeconds: 0,
+    phoneOnLan: false,
+  };
+  const lineage = (outcome: BuildLineage["outcome"], sequence: number): BuildLineage => ({
+    workspace: "/tmp/astra-digest-test/orbit",
+    branch: "main",
+    target: "orbit:build",
+    run: "run-1",
+    outcome,
+    sequence,
+    label: "Orbit",
+  });
+  const queued = (id: string, text: string, buildLineage: BuildLineage): AttentionItem => ({
+    id,
+    kind: "mission",
+    urgency: "timely",
+    text,
+    plain: text,
+    buildLineage,
+  });
+
+  it("a result told directly makes an older queued one no longer news", () => {
+    const arbiter = new AttentionArbiter();
+    arbiter.holdInDigest(queued("a", "Orbit: broken import.", lineage("failed", 1)));
+    arbiter.noteBuildResult(lineage("passed", 2), "b");
+    expect(arbiter.flushDigest().summary).not.toContain("broken import");
+  });
+
+  it("a queued line about the newest result stays news", () => {
+    const arbiter = new AttentionArbiter();
+    arbiter.noteBuildResult(lineage("failed", 1), "a");
+    arbiter.holdInDigest(queued("a", "Orbit: fixed by a later run.", lineage("failed", 1)));
+    expect(arbiter.flushDigest().summary).toContain("fixed by a later run");
+  });
+
+  it("tells observers each observed state", () => {
+    const arbiter = new AttentionArbiter();
+    const told: string[] = [];
+    const gone: string[] = [];
+    arbiter.onObserved((state) => told.push(state));
+    arbiter.onObserved((state) => gone.push(state))();
+    arbiter.observeSignals(IDLE);
+    arbiter.observeSignals({ ...IDLE, gameActive: true });
+    expect(told).toEqual(["idle_at_desk", "gaming"]);
+    expect(gone).toEqual([]);
+  });
+
+  it("a throwing observer doesn't stop the others", () => {
+    const arbiter = new AttentionArbiter();
+    const told: string[] = [];
+    arbiter.onObserved(() => {
+      throw new Error("boom");
+    });
+    arbiter.onObserved((state) => told.push(state));
+    expect(() => arbiter.observeSignals(IDLE)).not.toThrow();
+    expect(told).toEqual(["idle_at_desk"]);
+  });
+});
