@@ -1,8 +1,10 @@
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { MemoryStore, tokenize } from "../src/core/memory.ts";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Memory } from "../src/core/memory.ts";
+import { meaningfulTokens, MemoryStore, tokenize } from "../src/core/memory.ts";
+import { searchableText } from "../src/core/memoryText.ts";
 
 let dir: string;
 let file: string;
@@ -168,5 +170,118 @@ describe("tokenize", () => {
 
   it("indexes text without spaces as overlapping pairs", () => {
     expect(tokenize("爱酱可爱")).toEqual(["爱酱", "酱可", "可爱"]);
+  });
+});
+
+/** The scorer as it was before word rarity was counted once per search: the reference to match. */
+function referenceScored(
+  store: MemoryStore,
+  query: string,
+  namespace?: string,
+): { id: string; score: number }[] {
+  const queryTokens = meaningfulTokens(query);
+  if (queryTokens.length === 0) return [];
+  const docs = store.all(namespace).map((memory: Memory) => ({
+    memory,
+    tokens: tokenize(searchableText(memory)),
+  }));
+  const docCount = docs.length;
+  const now = Date.now();
+  return docs
+    .map(({ memory, tokens }) => {
+      let score = 0;
+      for (const term of queryTokens) {
+        const tf = tokens.filter((t) => t === term).length;
+        if (tf === 0) continue;
+        const df = docs.filter((d) => d.tokens.includes(term)).length;
+        const idf = Math.log(1 + (docCount - df + 0.5) / (df + 0.5));
+        score += idf * (tf / (tf + 1.2));
+      }
+      if (score === 0) return { id: memory.id, score };
+      const ageDays = (now - Date.parse(memory.updatedAt)) / 86_400_000;
+      const recency = 1 + 0.15 / (1 + ageDays / 30);
+      return { id: memory.id, score: score * recency };
+    })
+    .filter((entry) => entry.score > 0)
+    .sort((a, b) => b.score - a.score);
+}
+
+describe("MemoryStore.scored: word rarity is counted once per search", () => {
+  const SUBJECTS = ["Orbit", "Lumen", "Harbor", "Quill", "Ember", "Juniper"];
+  const TOPICS = ["unreal build", "rendering pass", "project notes", "shader cache", "audio mix"];
+
+  async function seededStore(count: number): Promise<MemoryStore> {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const store = new MemoryStore(file);
+    for (let i = 0; i < count; i += 1) {
+      vi.setSystemTime(new Date(Date.UTC(2026, 0, 1) + i * 3 * 86_400_000));
+      const subject = SUBJECTS[i % SUBJECTS.length] ?? "Orbit";
+      const topic = TOPICS[i % TOPICS.length] ?? "project notes";
+      // Every note says "project"; some say it twice, some mention rendering or unreal.
+      const extra = i % 4 === 0 ? " The project project log grew." : "";
+      await store.save({
+        kind: "fact",
+        text: `Project ${subject} note ${i}: ${topic} for milestone ${i % 7}.${extra}`,
+        ...(i % 3 === 0 ? { tags: ["rendering"] } : {}),
+        ...(i % 5 === 0 ? { namespace: "work" } : {}),
+      });
+    }
+    vi.setSystemTime(new Date(Date.UTC(2026, 6, 1)));
+    return store;
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it("returns the same memories, scores and order as before", async () => {
+    const store = await seededStore(60);
+    // Forgotten notes must stay out of both the counts and the results.
+    const forgotten = store.all().slice(10, 13);
+    for (const memory of forgotten) await store.forget(memory.id);
+
+    const queries = [
+      "project unreal",
+      "rendering",
+      "project project rendering",
+      "milestone 3 orbit",
+      "note 42",
+      "shader cache audio",
+      "nothing matches this",
+    ];
+    for (const namespace of [undefined, "work"]) {
+      for (const query of queries) {
+        const expected = referenceScored(store, query, namespace);
+        const actual = store
+          .scored(query, namespace)
+          .map((entry) => ({ id: entry.memory.id, score: entry.score }));
+        expect(actual.map((e) => e.id)).toEqual(expected.map((e) => e.id));
+        for (const [index, entry] of actual.entries()) {
+          expect(entry.score).toBe(expected[index]?.score);
+        }
+        for (const memory of forgotten) {
+          expect(actual.some((e) => e.id === memory.id)).toBe(false);
+        }
+      }
+    }
+  });
+
+  it("checks each memory once per query word, not once per match", async () => {
+    const count = 60;
+    const store = await seededStore(count);
+    const docCount = store.all().length;
+    // "project" is in every memory and "rendering" in many: the old scorer rescanned every
+    // memory for each memory that matched, about docCount * docCount checks per word.
+    const includes = vi.spyOn(Array.prototype, "includes");
+    const results = store.scored("project rendering");
+    // Count only membership checks for the query words, so other uses of includes() don't count.
+    const calls = includes.mock.calls.filter(
+      ([value]) => value === "project" || value === "rendering",
+    ).length;
+    includes.mockRestore();
+
+    expect(results).toHaveLength(docCount);
+    expect(calls).toBeLessThanOrEqual(2 * docCount);
   });
 });
