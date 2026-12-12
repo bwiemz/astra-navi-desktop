@@ -216,6 +216,11 @@ export function voiceTimersFile(rootDir = dataDir()): string {
   return join(rootDir, "voice-timers.json");
 }
 
+/** The builds she promised to watch, kept across restarts. */
+export function commitmentsFile(rootDir = dataDir()): string {
+  return join(rootDir, "commitments.json");
+}
+
 export function deckLogFile(wsDir = workspaceDir()): string {
   return join(wsDir, "deck-log.md");
 }
