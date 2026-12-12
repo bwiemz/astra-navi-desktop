@@ -9,7 +9,24 @@ import {
   MAX_ACTIVE_WATCHES,
   type CommitmentSubject,
 } from "../src/core/commitments.ts";
+import type * as DurableFileModule from "../src/core/durableFile.ts";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
+
+// The first save is made slow, so only a chain keeps a later, fuller save from being overwritten.
+const slowFirstSave = vi.hoisted(() => ({ armed: false }));
+vi.mock("../src/core/durableFile.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof DurableFileModule>();
+  return {
+    ...actual,
+    writeFileDurably: async (...args: Parameters<typeof actual.writeFileDurably>) => {
+      if (slowFirstSave.armed) {
+        slowFirstSave.armed = false;
+        await new Promise((resolve) => setTimeout(resolve, 60));
+      }
+      return actual.writeFileDurably(...args);
+    },
+  };
+});
 
 const roots: string[] = [];
 async function tempRoot(): Promise<string> {
@@ -157,6 +174,7 @@ describe("CommitmentLedger", () => {
   it("serialises concurrent writes", async () => {
     const file = join(await tempRoot(), "c.json");
     const a = new CommitmentLedger({ file });
+    slowFirstSave.armed = true;
     await Promise.all([
       a.startWatch({ subject: subject("/w/a/A.uproject"), promise: "p", policy: {} }),
       a.startWatch({ subject: subject("/w/b/B.uproject"), promise: "p", policy: {} }),
