@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createTools, type ToolHost } from "../src/core/agentTools.ts";
 import { Brain } from "../src/core/brain.ts";
 import { ConfigStore } from "../src/core/config.ts";
@@ -463,11 +463,19 @@ describe("Connector Untrusted Metadata, Isolation, Taint, Local-Only Lock & Sync
       expect(JSON.stringify(historyItems)).toContain(
         "what this returned was read at the time and is not kept",
       );
-      // 3. Learner journal withheld assistant reply because readOutsideText=true
-      await new Promise((r) => setTimeout(r, 40));
-      const journal = JSON.parse(await readFile(join(dataDir, "journal.json"), "utf8")) as {
-        turns: Array<{ reply: string | null }>;
-      };
+      // 3. Learner journal withheld assistant reply because readOutsideText=true. The Learner
+      // saves its journal in the background once the turn is noted: wait for the turn to be in
+      // it, not for a fixed time (40 ms was too short on a busy Windows PC: ENOENT).
+      const journal = await vi.waitFor(
+        async () => {
+          const saved = JSON.parse(await readFile(join(dataDir, "journal.json"), "utf8")) as {
+            turns: Array<{ reply: string | null }>;
+          };
+          expect(saved.turns).toHaveLength(1);
+          return saved;
+        },
+        { timeout: 10_000, interval: 20 },
+      );
       expect(journal.turns[0]?.reply).toBeNull();
       // 4. CostAudit recorded local-only & connector disclosure kinds
       const auditText = JSON.stringify(costAudit.query({ limit: 10 }));
