@@ -610,6 +610,49 @@ describe("an alert routed to a channel nobody can take waits instead of being lo
     expect(delivered[0]).toContain("Disk nearly full.");
   });
 
+  it("sees the return to the desk even when an alert was routed just before it", async () => {
+    const { arbiter, initiative, delivered, set, current } = setup(false);
+    set({ screenLocked: true });
+    arbiter.observeSignals(current());
+    initiative.raise({
+      kind: "mission",
+      urgency: "timely",
+      requested: false,
+      text: "The Orbit build failed.",
+      key: "build-orbit-red-2",
+    });
+    expect(arbiter.queuedCount).toBe(1);
+
+    // An alert routed with fresher signals, already back at the desk, before the bus notices.
+    set({});
+    arbiter.route(
+      { id: "other", kind: "alert", urgency: "digestible", text: "Unrelated note." },
+      current(),
+    );
+    expect(arbiter.observeSignals(current()).autoFlushScheduled).toBe(true);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(delivered.join("\n")).toContain("The Orbit build failed.");
+  });
+
+  it("counts the return from being away even when the user talks to her first", async () => {
+    const { arbiter, initiative, delivered, set, current } = setup(false);
+    set({ screenLocked: true });
+    arbiter.observeSignals(current());
+    initiative.raise({
+      kind: "mission",
+      urgency: "timely",
+      requested: false,
+      text: "The Orbit build failed.",
+      key: "build-orbit-red-3",
+    });
+    set({ voiceActive: true });
+    expect(arbiter.observeSignals(current()).autoFlushScheduled).toBe(false);
+    set({});
+    expect(arbiter.observeSignals(current()).autoFlushScheduled).toBe(true);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(delivered.join("\n")).toContain("While you were away:");
+  });
+
   it("still sends to the phone when a phone route exists, and keeps nothing back", () => {
     const mobile: string[] = [];
     const arbiter = new AttentionArbiter({ interruptionBudget: 5 });

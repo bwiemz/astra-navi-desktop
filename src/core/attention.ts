@@ -470,6 +470,8 @@ export class AttentionArbiter {
   >();
   private readonly autoFlushListeners = new Set<(event: AutoFlushDigestEvent) => void>();
   private lastState: AttentionState | null = null;
+  /** The state a return to the desk is judged from (see `noteReturnBaseline`). */
+  private observedState: AttentionState | null = null;
   private focusFlushTimer: NodeJS.Timeout | null = null;
   private busUnsubscribe: (() => void) | null = null;
 
@@ -695,9 +697,10 @@ export class AttentionArbiter {
     previousState: AttentionState | null;
     autoFlushScheduled: boolean;
   } {
-    const previousState = this.lastState;
+    const previousState = this.observedState;
     const state = deriveAttentionState(signals);
     this.lastState = state;
+    this.noteReturnBaseline(state, true);
 
     if (state !== "idle_at_desk") {
       this.cancelPendingAutoFlush();
@@ -830,6 +833,21 @@ export class AttentionArbiter {
     this.pushDigest(item);
   }
 
+  /**
+   * Moves the state a return to the desk is judged from. Routing an alert may learn that the
+   * user is away, focused or playing, but only an observation decides they are back, so an
+   * alert routed with fresher signals can't hide the return. Talking to her in between doesn't
+   * end the time away, in focus or in a game: the return still counts from there afterwards.
+   */
+  private noteReturnBaseline(state: AttentionState, fromObservation: boolean): void {
+    const from = this.observedState;
+    if (state === "conversational" && from !== null && RETURN_FLUSH_LEADS[from] !== undefined) {
+      return;
+    }
+    if (!fromObservation && state === "idle_at_desk") return;
+    this.observedState = state;
+  }
+
   private pushDigest(item: AttentionItem, stale = false): void {
     // The same event sent twice is queued once; the first copy stays where it was.
     if (this.digest.some((entry) => entry.id === item.id)) return;
@@ -852,6 +870,7 @@ export class AttentionArbiter {
   route(item: AttentionItem, signals: AttentionSignals): AttentionRouteDecision {
     const state = deriveAttentionState(signals);
     this.lastState = state;
+    this.noteReturnBaseline(state, false);
     if (state !== "idle_at_desk") {
       this.cancelPendingAutoFlush();
     }
