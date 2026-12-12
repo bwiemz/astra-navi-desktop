@@ -1001,7 +1001,11 @@ describe("Tactical Officer — Multi-Game Telemetry & Between-Fights Initiative"
       const bodyLength = pieces.reduce((sum, piece) => sum + piece.length, 0);
       const head = "POST /gsi HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n";
 
-      const declared = await postInPieces(port, `${head}Content-Length: ${bodyLength}\r\n\r\n`, pieces);
+      const declared = await postInPieces(
+        port,
+        `${head}Content-Length: ${bodyLength}\r\n\r\n`,
+        pieces,
+      );
       expect(declared.statusLine).toMatch(/^HTTP\/1\.1 413 /);
       expect(declared).toMatchObject({ error: null, sentAll: true });
 
@@ -1014,7 +1018,11 @@ describe("Tactical Officer — Multi-Game Telemetry & Between-Fights Initiative"
 
       // What is read for a refusal is bounded: a body declared past the bound is cut off at once.
       const huge = Array.from({ length: 40 }, () => "x".repeat(64 * 1024));
-      const cut = await postInPieces(port, `${head}Content-Length: ${40 * 64 * 1024}\r\n\r\n`, huge);
+      const cut = await postInPieces(
+        port,
+        `${head}Content-Length: ${40 * 64 * 1024}\r\n\r\n`,
+        huge,
+      );
       expect(cut.sentAll).toBe(false);
       expect(server.getStatus().packetsRejected).toBe(3);
     } finally {
