@@ -931,6 +931,8 @@ export class AstraDaemon {
       getFastVoiceTimers: () => this.fastVoiceTimers,
       getMissionInbox: () => this.missionInbox,
       getGameWatch: () => this.gameWatch,
+      getBuildWatch: () => this.buildWatch.supervisor(),
+      getStandingOrders: () => this.orders,
       getIpcServer: () => this.ipcServer,
       setHandsOff: (off) => this.setHandsOff(off),
       isScreenLocked: () => this.isLocked() || this.screenLocked,

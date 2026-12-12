@@ -4,6 +4,7 @@ import { dirname } from "node:path";
 import { performance } from "node:perf_hooks";
 import { z } from "zod";
 import { listApps, openApp, rankApps, type DesktopApp } from "./apps.ts";
+import type { BuildWatchSupervisor } from "./buildWatchSupervisor.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { GameWatch } from "./gameWatch.ts";
@@ -15,6 +16,7 @@ import type {
 } from "./missionInbox.ts";
 import { TOOLS, toolVerdict, type PolicyContext } from "./permissions.ts";
 import { SealedDocument } from "./sealedFile.ts";
+import type { StandingOrders } from "./standingOrders.ts";
 import { floatToPcm16le } from "./voice/pcm16.ts";
 
 /**
@@ -31,7 +33,7 @@ import { floatToPcm16le } from "./voice/pcm16.ts";
  */
 
 export type FastVoiceCommandKind =
-  "timer" | "mute" | "stop" | "undo" | "app_launch" | "task_status" | "hands_off";
+  "timer" | "mute" | "stop" | "undo" | "app_launch" | "task_status" | "hands_off" | "watch";
 
 /**
  * Canonical ownership boundary between desktop-local hardware/UI controls and daemon-owned
@@ -149,6 +151,15 @@ export function classifyVoiceCommandOwnership(
           allowedWhenScreenLocked: cmd.enabled === true,
           canonicalCommand: cmd.enabled ? "handsOff.on" : "handsOff.off",
         };
+      case "watch":
+        // Both name her projects, so neither is said on a locked screen.
+        return {
+          owner: "daemon_service",
+          mutating: cmd.subcommand === "cancel",
+          requiresDesktopLocalHook: false,
+          allowedWhenScreenLocked: false,
+          canonicalCommand: `watch.${cmd.subcommand}`,
+        };
     }
   }
 
@@ -227,6 +238,7 @@ export function classifyVoiceCommandOwnership(
     lower === "timer.status" ||
     lower === "timer.list" ||
     lower === "timer.clarify" ||
+    lower === "watch.list" ||
     lower === "task_status"
   ) {
     return {
@@ -335,7 +347,10 @@ export type ParsedFastVoiceCommand =
   | { kind: "undo" }
   | { kind: "app_launch"; query: string }
   | { kind: "task_status"; variant: "where_were_we" | "status" }
-  | { kind: "hands_off"; enabled: boolean };
+  | { kind: "hands_off"; enabled: boolean }
+  | { kind: "watch"; subcommand: "list" }
+  /** `target`: the project or order named, or null for "whichever she is watching". */
+  | { kind: "watch"; subcommand: "cancel"; target: string | null };
 
 export interface FastVoiceCommandContext {
   /** High-resolution timestamp (ms, e.g. `performance.now()`) when end-of-sentence fired. */
@@ -378,6 +393,10 @@ export interface FastVoiceCommandContext {
   ) =>
     | Promise<{ decision: "allow" | "ask" | "refuse"; reason?: string }>
     | { decision: "allow" | "ask" | "refuse"; reason?: string };
+  /** The build-watch supervisor, for "what are you watching?" and "stop watching". */
+  buildWatch?: Pick<BuildWatchSupervisor, "list" | "describe" | "cancel"> | null;
+  /** Her standing orders, which "stop watching" can also end. */
+  standingOrders?: Pick<StandingOrders, "list" | "cancel"> | null;
   /** Synchronous sink receiving the immediate pre-rendered PCM16 earcon audio frame. */
   onAudioFrame?: (frame: FastVoiceAudioFrame) => void;
   /** Non-blocking short-phrase TTS dispatch triggered right after the instant earcon. */
@@ -2153,6 +2172,27 @@ function stripTrailingPunctuation(text: string): string {
   return end === text.length ? text : text.slice(0, end);
 }
 
+const WATCH_LIST_RE =
+  /^(?:what\s+are\s+you\s+(?:watching|keeping\s+an\s+eye\s+on)|are\s+you\s+watching\s+anything)$/i;
+const WATCH_CANCEL_RE = /^(?:please\s+)?(?:you\s+can\s+)?stop\s+watching(?:\s+(.+))?$/i;
+
+/** "stop watching the Orbit build" names Orbit; "stop watching" and "...the build" name nothing. */
+function parseWatchCommand(text: string): ParsedFastVoiceCommand | null {
+  if (WATCH_LIST_RE.test(text)) return { kind: "watch", subcommand: "list" };
+  const cancel = WATCH_CANCEL_RE.exec(text);
+  if (!cancel) return null;
+  const target = (cancel[1] ?? "")
+    .replace(/^the\s+/i, "")
+    .replace(/(?:^|\s+)(?:build|project)$/i, "")
+    .trim();
+  if (target === "") return { kind: "watch", subcommand: "cancel", target: null };
+  // A long or odd tail is conversation ("stop watching me type, it's creepy"), not a name.
+  if (target.length > 60 || target.split(/\s+/).length > 4 || !/^[\w][\w .-]*$/.test(target)) {
+    return null;
+  }
+  return { kind: "watch", subcommand: "cancel", target };
+}
+
 function cleanUtterance(raw: string): string {
   const withoutWake = raw.replace(/\s+/g, " ").trim().replace(WAKE_PREFIX_RE, "");
   return stripTrailingPunctuation(withoutWake).trim();
@@ -2296,6 +2336,10 @@ export function parseFastVoiceCommand(utterance: string): ParsedFastVoiceCommand
     return { kind: "task_status", variant: "status" };
   }
 
+  // 5b. What she is watching, and stopping a watch.
+  const watchCommand = parseWatchCommand(text);
+  if (watchCommand) return watchCommand;
+
   // 6. Safe App Launch ("open VS Code", "launch Unreal", "open Firefox")
   const appMatch = /^(?:please\s+)?(?:open|launch|start)\s+(.+)$/i.exec(text);
   if (appMatch) {
@@ -2385,6 +2429,100 @@ function recordTelemetry(
   } catch (error) {
     console.warn("[fast-voice] telemetry callback failed:", error);
   }
+}
+
+// ---------- "What are you watching?" and "stop watching" ----------
+
+const WATCH_UNAVAILABLE_REPLY = "I can't check that right now.";
+
+/** `A or B`, or `A, B or C`. */
+function orList(names: readonly string[]): string {
+  return names.length < 2
+    ? (names[0] ?? "")
+    : `${names.slice(0, -1).join(", ")} or ${names[names.length - 1]}`;
+}
+
+/** The one order a spoken name means: its whole title, else one whole word of it. */
+function orderNamed(
+  orders: readonly { id: string; title: string }[],
+  target: string,
+): { id: string; title: string } | null {
+  const wanted = target.toLowerCase();
+  const whole = orders.filter((o) => o.title.toLowerCase() === wanted);
+  if (whole.length === 1) return whole[0] ?? null;
+  if (whole.length > 1) return null;
+  const escaped = wanted.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const word = new RegExp(`(?<![\\w])${escaped}(?![\\w])`, "i");
+  const partial = orders.filter((o) => word.test(o.title));
+  return partial.length === 1 ? (partial[0] ?? null) : null;
+}
+
+/**
+ * Answers a watch command from the supervisor and the standing orders, never the brain. With
+ * `dryRun` the reply is worked out from the lists alone and nothing is cancelled.
+ */
+async function runWatchCommand(
+  parsed: Extract<ParsedFastVoiceCommand, { kind: "watch" }>,
+  ctx: FastVoiceCommandContext,
+  dryRun: boolean,
+): Promise<{ reply: string; ok: boolean }> {
+  const refused = (reply: string) => ({ reply, ok: false });
+  if (ctx.isScreenLocked?.() === true) {
+    return refused("I can't do that while the screen is locked.");
+  }
+  const supervisor = ctx.buildWatch;
+  if (!supervisor) return refused(WATCH_UNAVAILABLE_REPLY);
+  const orders = ctx.standingOrders?.list() ?? [];
+
+  if (parsed.subcommand === "list") {
+    const building = supervisor.describe();
+    const titles = orders.map((o) => o.title).join(", ");
+    const hasBuilds = supervisor.list().some((w) => w.status !== "ended");
+    if (!hasBuilds && orders.length === 0) return { reply: "I'm not watching anything.", ok: true };
+    if (orders.length === 0) return { reply: building, ok: true };
+    const orderLine = `I'm ${hasBuilds ? "also " : ""}keeping watch on: ${titles}.`;
+    return { reply: hasBuilds ? `${building} ${orderLine}` : orderLine, ok: true };
+  }
+
+  const builds = supervisor.list().filter((w) => w.status !== "ended");
+  const stoppedBuild = (name: string) => `Stopped watching the ${name} build.`;
+  const stopOrder = async (order: { id: string; title: string }) => {
+    if (!dryRun) await ctx.standingOrders?.cancel(order.id);
+    return { reply: `Stopped keeping watch on ${order.title}.`, ok: true };
+  };
+
+  if (parsed.target === null) {
+    const total = builds.length + orders.length;
+    if (total === 0) return { reply: "I'm not watching anything.", ok: true };
+    if (total > 1) {
+      const names = [...builds.map((w) => w.projectName), ...orders.map((o) => o.title)];
+      return { reply: `Which one: ${orList(names)}?`, ok: true };
+    }
+    const [build] = builds;
+    if (build) {
+      if (!dryRun) await supervisor.cancel(build.id);
+      return { reply: stoppedBuild(build.projectName), ok: true };
+    }
+    const [order] = orders;
+    return order ? stopOrder(order) : { reply: "I'm not watching anything.", ok: true };
+  }
+
+  const target = parsed.target;
+  if (dryRun) {
+    const build = builds.find((w) => w.projectName.toLowerCase() === target.toLowerCase());
+    if (build) return { reply: stoppedBuild(build.projectName), ok: true };
+  } else {
+    const outcome = await supervisor.cancel(target);
+    if (outcome.ok) {
+      return { reply: stoppedBuild(outcome.commitment.subject.projectName), ok: true };
+    }
+    if (outcome.reason === "ambiguous") {
+      return { reply: `Which one: ${orList(outcome.names)}?`, ok: true };
+    }
+  }
+  const order = orderNamed(orders, target);
+  if (order) return stopOrder(order);
+  return { reply: `I'm not watching anything called ${target}.`, ok: true };
 }
 
 // ---------- Main zero-LLM fast-path handler ----------
@@ -2888,6 +3026,25 @@ export async function tryHandleFastVoiceCommand(
       telemetry: buildTelemetry(executedAtMs),
       ...(dryRun ? { dryRun: true } : {}),
       whereWereWe: report,
+    };
+  }
+
+  // --- 5b. WHAT SHE IS WATCHING / STOP WATCHING ---
+  if (parsed.kind === "watch") {
+    const outcome = await runWatchCommand(parsed, ctx, dryRun);
+    const earcon: EarconKind = outcome.ok ? "status" : "stopped";
+    const audioFrame = emitCue(earcon);
+    const executedAtMs = clock();
+    dispatchShortPhrase(outcome.reply, earcon);
+    return {
+      matched: true,
+      ok: outcome.ok,
+      commandKind: "watch",
+      reply: outcome.reply,
+      earcon,
+      audioFrame,
+      telemetry: buildTelemetry(executedAtMs),
+      ...(dryRun ? { dryRun: true } : {}),
     };
   }
 
