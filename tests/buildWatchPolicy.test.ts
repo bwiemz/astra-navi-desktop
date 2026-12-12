@@ -1,0 +1,775 @@
+import { describe, expect, it } from "vitest";
+import type { BuildLineage } from "../src/core/attention.ts";
+import {
+  cancelled,
+  errorKey,
+  GRACE_MS,
+  initialPolicyState,
+  onResult,
+  onTick,
+  parsePolicyState,
+  SOURCE_LOST_MS,
+  type BuildResult,
+  type PendingTell,
+  type PolicyEffect,
+  type PolicyWatch,
+  type WatchPolicyState,
+} from "../src/core/buildWatchPolicy.ts";
+
+const MIN = 60_000;
+const T0 = Date.UTC(2026, 11, 11, 15, 0, 0);
+const ERR = {
+  file: "Source/Orbit/Foo.cpp",
+  line: 12,
+  message: "use of undeclared identifier 'x'",
+};
+const OTHER_ERR = {
+  file: "Source/Orbit/Bar.cpp",
+  line: 40,
+  message: "no matching function for call to 'Spin'",
+};
+const MAIN = "main\u0000OrbitEditor";
+const FAIL_TEXT =
+  "The Orbit build failed on main: Source/Orbit/Foo.cpp:12: use of undeclared identifier 'x'.";
+const FIXED_TEXT = "Orbit: a failed build on main was fixed by a later run.";
+
+const WATCH: PolicyWatch = {
+  id: "w1",
+  projectName: "Orbit",
+  projectDir: "/w/Orbit",
+  startedAt: T0 - 60 * MIN,
+  endsAt: T0 + 12 * 60 * MIN,
+};
+
+function hhmm(at: number): string {
+  return new Date(at).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+}
+
+function failure(at: number, over: Partial<BuildResult> = {}): BuildResult {
+  return {
+    at,
+    outcome: "failed",
+    branch: "main",
+    target: "OrbitEditor",
+    runKey: `run-${at}`,
+    source: "editor",
+    firstError: ERR,
+    ...over,
+  };
+}
+
+function success(at: number, over: Partial<BuildResult> = {}): BuildResult {
+  return {
+    at,
+    outcome: "passed",
+    branch: "main",
+    target: "OrbitEditor",
+    runKey: `run-${at}`,
+    source: "editor",
+    ...over,
+  };
+}
+
+function lineage(result: BuildResult, run: string): BuildLineage {
+  return {
+    workspace: "/w/Orbit",
+    branch: result.branch,
+    target: result.target,
+    run,
+    outcome: result.outcome,
+    sequence: result.at,
+  };
+}
+
+type Step =
+  { result: BuildResult } | { tick: number; interruptible?: boolean; sourceSeenAt?: number | null };
+
+/** Feeds results and ticks in order. A tick sees its sources as readable unless told otherwise. */
+function play(
+  steps: readonly Step[],
+  options: { state?: WatchPolicyState; watch?: PolicyWatch } = {},
+): { state: WatchPolicyState; effects: PolicyEffect[] } {
+  const watch = options.watch ?? WATCH;
+  let state = options.state ?? initialPolicyState();
+  const effects: PolicyEffect[] = [];
+  for (const step of steps) {
+    const out =
+      "result" in step
+        ? onResult(state, step.result, watch)
+        : onTick(state, watch, {
+            now: step.tick,
+            interruptible: step.interruptible ?? false,
+            sourceSeenAt: step.sourceSeenAt === undefined ? step.tick : step.sourceSeenAt,
+          });
+    state = out.state;
+    effects.push(...out.effects);
+  }
+  return { state, effects };
+}
+
+function tick(
+  state: WatchPolicyState,
+  now: number,
+  interruptible: boolean,
+  watch: PolicyWatch = WATCH,
+): { state: WatchPolicyState; effects: PolicyEffect[] } {
+  return onTick(state, watch, { now, interruptible, sourceSeenAt: now });
+}
+
+function kinds(effects: readonly PolicyEffect[]): PolicyEffect["kind"][] {
+  return effects.map((effect) => effect.kind);
+}
+
+function tellsIn(effects: readonly PolicyEffect[]): PendingTell[] {
+  return effects.flatMap((effect) => (effect.kind === "tell" ? [effect.tell] : []));
+}
+
+function quietsIn(effects: readonly PolicyEffect[]): Extract<PolicyEffect, { kind: "quiet" }>[] {
+  return effects.flatMap((effect) => (effect.kind === "quiet" ? [effect] : []));
+}
+
+function recordsIn(effects: readonly PolicyEffect[]): Extract<PolicyEffect, { kind: "record" }>[] {
+  return effects.flatMap((effect) => (effect.kind === "record" ? [effect] : []));
+}
+
+/** A failure on main at T0, held past its grace and not yet told. */
+function pendingFailure(): WatchPolicyState {
+  return play([{ result: failure(T0) }, { tick: T0 + GRACE_MS }]).state;
+}
+
+/** A failure on main at T0, told the moment its grace ended (T0 + GRACE_MS). */
+function toldFailure(): WatchPolicyState {
+  return play([{ result: failure(T0) }, { tick: T0 + GRACE_MS, interruptible: true }]).state;
+}
+
+/** The failure line she would say for a failure on main carrying `firstError`. */
+function failureLine(firstError: BuildResult["firstError"]): string | undefined {
+  const { state } = play([{ result: failure(T0, { firstError }) }, { tick: T0 + GRACE_MS }]);
+  return state.pendingTell?.text;
+}
+
+function deepFreeze<T>(value: T): T {
+  if (value !== null && typeof value === "object") {
+    for (const inner of Object.values(value)) deepFreeze(inner);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+describe("build watch policy rules", () => {
+  it("failure", () => {
+    const first = failure(T0);
+    const out = onResult(initialPolicyState(), first, WATCH);
+    expect(out.effects).toEqual([
+      {
+        kind: "record",
+        record: {
+          at: new Date(T0).toISOString(),
+          outcome: "failed",
+          branch: "main",
+          run: `run-${T0}`,
+          source: "editor",
+          firstError: ERR,
+        },
+        lineage: lineage(first, `run-${T0}`),
+      },
+    ]);
+    expect(out.state.hold).toEqual({
+      chainKey: MAIN,
+      chain: `run-${T0}`,
+      result: first,
+      until: T0 + GRACE_MS,
+    });
+    expect(out.state.status).toBe("watching");
+    expect(out.state.pendingTell).toBeUndefined();
+
+    // A retry that fails on the same branch and target replaces the hold and restarts its grace.
+    const retry = failure(T0 + MIN, { firstError: OTHER_ERR });
+    const again = onResult(out.state, retry, WATCH);
+    expect(kinds(again.effects)).toEqual(["record"]);
+    expect(again.state.hold).toEqual({
+      chainKey: MAIN,
+      chain: `run-${T0}`,
+      result: retry,
+      until: T0 + MIN + GRACE_MS,
+    });
+
+    // The watch's own grace period is used when it has one.
+    const quick = onResult(initialPolicyState(), first, { ...WATCH, graceMs: 50 });
+    expect(quick.state.hold?.until).toBe(T0 + 50);
+  });
+
+  it("pass during a hold for the same chainKey", () => {
+    const held = play([{ result: failure(T0) }]).state;
+    const fix = success(T0 + MIN);
+    const out = onResult(held, fix, WATCH);
+    expect(kinds(out.effects)).toEqual(["record", "quiet"]);
+    expect(quietsIn(out.effects)).toEqual([
+      { kind: "quiet", text: FIXED_TEXT, lineage: lineage(fix, `run-${T0}`) },
+    ]);
+    expect(out.state.hold).toBeUndefined();
+    expect(out.state.openChains).toEqual({});
+    expect(out.state.status).toBe("watching");
+
+    // When the grace would have ended, there is nothing to tell.
+    expect(
+      play([{ tick: T0 + GRACE_MS, interruptible: true }], { state: out.state }).effects,
+    ).toEqual([]);
+  });
+
+  it("tick: hold expired, errorKey !== told?.errorKey", () => {
+    const held = play([{ result: failure(T0) }]).state;
+
+    // One millisecond before the grace ends, the hold still stands.
+    const early = tick(held, T0 + GRACE_MS - 1, true);
+    expect(early.effects).toEqual([]);
+    expect(early.state.hold).toBeDefined();
+
+    const out = tick(held, T0 + GRACE_MS, false);
+    expect(out.effects).toEqual([{ kind: "status", status: "needs_you" }]);
+    expect(out.state.status).toBe("needs_you");
+    expect(out.state.hold).toBeUndefined();
+    expect(out.state.pendingTell).toEqual({
+      reason: "failure",
+      text: FAIL_TEXT,
+      key: `watch:w1:run-${T0}:${errorKey(ERR)}`,
+      lineage: lineage(failure(T0), `run-${T0}`),
+      errorKey: errorKey(ERR),
+      chain: `run-${T0}`,
+    });
+  });
+
+  it("tick: hold expired, same errorKey as told", () => {
+    const againAt = T0 + 10 * MIN;
+    const out = play(
+      [{ result: failure(againAt) }, { tick: againAt + GRACE_MS, interruptible: true }],
+      { state: toldFailure() },
+    );
+    expect(kinds(out.effects)).toEqual(["record", "quiet"]);
+    expect(quietsIn(out.effects)).toEqual([
+      {
+        kind: "quiet",
+        text: "The Orbit build failed again with the same error.",
+        lineage: lineage(failure(againAt), `run-${T0}`),
+      },
+    ]);
+    expect(out.state.hold).toBeUndefined();
+    expect(out.state.pendingTell).toBeUndefined();
+    expect(out.state.status).toBe("needs_you");
+  });
+
+  it("tick with pendingTell and interruptible", () => {
+    const pending = pendingFailure();
+    const at = T0 + GRACE_MS + 20_000;
+    const out = tick(pending, at, true);
+    expect(out.effects).toEqual([{ kind: "tell", tell: pending.pendingTell }]);
+    expect(out.state.pendingTell).toBeUndefined();
+    expect(out.state.told).toEqual({ chain: `run-${T0}`, errorKey: errorKey(ERR), at });
+    expect(out.state.lastFailureTellAt).toBe(at);
+
+    // Told once: the next good moment has nothing more to say.
+    expect(tick(out.state, at + 20_000, true).effects).toEqual([]);
+
+    // A grace that ends at a good moment is told in that same check.
+    const direct = play([{ result: failure(T0) }, { tick: T0 + GRACE_MS, interruptible: true }]);
+    expect(kinds(direct.effects)).toEqual(["record", "status", "tell"]);
+  });
+
+  it("tick with pendingTell, not interruptible", () => {
+    const pending = pendingFailure();
+    const steps: Step[] = Array.from({ length: 30 }, (_, i) => ({
+      tick: T0 + GRACE_MS + (i + 1) * 20_000,
+      interruptible: false,
+    }));
+    const out = play(steps, { state: pending });
+    expect(out.effects).toEqual([]);
+    expect(out.state.pendingTell).toEqual(pending.pendingTell);
+    expect(out.state.status).toBe("needs_you");
+  });
+
+  it("pass while a failure tell is pending for the same chainKey", () => {
+    const fix = success(T0 + 5 * MIN);
+    const out = onResult(pendingFailure(), fix, WATCH);
+    expect(kinds(out.effects)).toEqual(["record", "status", "quiet"]);
+    expect(out.effects[1]).toEqual({ kind: "status", status: "watching" });
+    expect(quietsIn(out.effects)).toEqual([
+      { kind: "quiet", text: FIXED_TEXT, lineage: lineage(fix, `run-${T0}`) },
+    ]);
+    expect(out.state.pendingTell).toBeUndefined();
+    expect(out.state.status).toBe("watching");
+
+    // It is never told, however good the moments that follow.
+    const later = play(
+      [
+        { tick: T0 + 5 * MIN + 20_000, interruptible: true },
+        { tick: T0 + 60 * MIN, interruptible: true },
+      ],
+      { state: out.state },
+    );
+    expect(tellsIn(later.effects)).toEqual([]);
+  });
+
+  it("pass after told, same chainKey", () => {
+    const told = toldFailure();
+    const passAt = T0 + 10 * MIN;
+    const fix = success(passAt);
+    const out = onResult(told, fix, WATCH);
+    expect(kinds(out.effects)).toEqual(["record", "status"]);
+    expect(out.effects[1]).toEqual({ kind: "status", status: "watching" });
+    expect(out.state.pendingTell).toEqual({
+      reason: "green_again",
+      text: "The Orbit build is green again.",
+      key: `watch:w1:run-${T0}:green`,
+      lineage: lineage(fix, `run-${T0}`),
+      chain: `run-${T0}`,
+    });
+    expect(out.state.told).toBeUndefined();
+    expect(out.state.status).toBe("watching");
+
+    // It waits for a good moment, then is said once. The 30-minute gap between failure tells
+    // (the failure was told 7 minutes ago) does not delay it.
+    expect(tick(out.state, passAt + 20_000, false).effects).toEqual([]);
+    const said = play(
+      [
+        { tick: passAt + 40_000, interruptible: true },
+        { tick: passAt + 60_000, interruptible: true },
+      ],
+      { state: out.state },
+    );
+    expect(tellsIn(said.effects)).toEqual([out.state.pendingTell]);
+    expect(said.state.pendingTell).toBeUndefined();
+    expect(said.state.lastFailureTellAt).toBe(T0 + GRACE_MS);
+  });
+
+  it("result on another branch", () => {
+    const fixElsewhere = success(T0 + MIN, { branch: "feature/rings", runKey: "feat-1" });
+    const out = play([{ result: failure(T0) }, { result: fixElsewhere }]);
+    expect(kinds(out.effects)).toEqual(["record", "record"]);
+    expect(recordsIn(out.effects)[1]?.lineage).toEqual(lineage(fixElsewhere, "feat-1"));
+    expect(out.state.hold?.chainKey).toBe(MAIN);
+    expect(out.state.openChains).toEqual({ [MAIN]: `run-${T0}` });
+
+    // A pass on another branch does not fix main: its failure still stands when the grace ends.
+    const after = tick(out.state, T0 + GRACE_MS, false);
+    expect(after.state.pendingTell?.chain).toBe(`run-${T0}`);
+
+    // A failure on another branch, or for another target, opens its own chain.
+    const elsewhere = play([
+      { result: failure(T0, { runKey: "main-1" }) },
+      { result: failure(T0 + MIN, { branch: "feature/rings", runKey: "feat-2" }) },
+      { result: failure(T0 + 2 * MIN, { target: "OrbitServer", runKey: "server-1" }) },
+    ]);
+    expect(recordsIn(elsewhere.effects).map((r) => r.lineage.run)).toEqual([
+      "main-1",
+      "feat-2",
+      "server-1",
+    ]);
+    expect(elsewhere.state.openChains).toEqual({
+      [MAIN]: "main-1",
+      "feature/rings\u0000OrbitEditor": "feat-2",
+      "main\u0000OrbitServer": "server-1",
+    });
+
+    // The old branch's held failure does not carry over to the new branch's hold.
+    const moved = play([
+      { result: failure(T0) },
+      { result: failure(T0 + MIN, { branch: "feature/rings", runKey: "feat-3" }) },
+      { tick: T0 + GRACE_MS, interruptible: true },
+    ]);
+    expect(tellsIn(moved.effects)).toEqual([]);
+    expect(moved.state.hold?.chainKey).toBe("feature/rings\u0000OrbitEditor");
+  });
+
+  it("tick: now >= endsAt", () => {
+    const end = WATCH.endsAt;
+    const passed = play([{ result: success(T0) }]).state;
+
+    // Not yet.
+    expect(tick(passed, end - 1, true).effects).toEqual([]);
+
+    // Nothing standing and no deadline: the end line is quiet.
+    const quiet = tick(passed, end, true);
+    expect(quiet.effects).toEqual([
+      { kind: "end", reason: "lifetime" },
+      {
+        kind: "quiet",
+        text: `I've stopped watching the Orbit build. The last build passed at ${hhmm(T0)}.`,
+      },
+    ]);
+    expect(quiet.state.ended).toBe(true);
+    expect(quiet.state.pendingTell).toBeUndefined();
+
+    // No build ran at all.
+    expect(tick(initialPolicyState(), end, true).effects).toEqual([
+      { kind: "end", reason: "lifetime" },
+      {
+        kind: "quiet",
+        text: "I've stopped watching the Orbit build. No build ran while I watched.",
+      },
+    ]);
+
+    // A failure she told you about still stands: the end is said at the next good moment.
+    const standing = tick(toldFailure(), end, false);
+    expect(standing.effects).toEqual([{ kind: "end", reason: "lifetime" }]);
+    expect(standing.state.pendingTell).toEqual({
+      reason: "end",
+      text: `I've stopped watching the Orbit build. The last build failed at ${hhmm(T0)}.`,
+      key: "watch:w1:end",
+    });
+    expect(standing.state.ended).toBe(true);
+    expect(tick(standing.state, end + 20_000, true).effects).toEqual([
+      { kind: "tell", tell: standing.state.pendingTell },
+    ]);
+
+    // A deadline you gave ends as "deadline", and is said even with nothing standing.
+    const byDeadline = tick(passed, end, false, { ...WATCH, deadline: end });
+    expect(byDeadline.effects).toEqual([{ kind: "end", reason: "deadline" }]);
+    expect(byDeadline.state.pendingTell?.reason).toBe("end");
+
+    // A failure tell still waiting is replaced by the end line, which says the last build failed.
+    const replaced = tick(pendingFailure(), end, true);
+    expect(kinds(replaced.effects)).toEqual(["end", "tell"]);
+    expect(tellsIn(replaced.effects)).toEqual([
+      {
+        reason: "end",
+        text: `I've stopped watching the Orbit build. The last build failed at ${hhmm(T0)}.`,
+        key: "watch:w1:end",
+      },
+    ]);
+
+    // A failure still inside its grace when the watch ends is standing too: nothing can fix it now.
+    const held = play([{ result: failure(end - MIN) }]).state;
+    const heldEnd = tick(held, end, false);
+    expect(heldEnd.effects).toEqual([{ kind: "end", reason: "lifetime" }]);
+    expect(heldEnd.state.pendingTell?.text).toBe(
+      `I've stopped watching the Orbit build. The last build failed at ${hhmm(end - MIN)}.`,
+    );
+    expect(heldEnd.state.hold).toBeUndefined();
+  });
+
+  it("tick: sourceSeenAt older than SOURCE_LOST_MS", () => {
+    const seen = T0;
+    const quietTick = onTick(initialPolicyState(), WATCH, {
+      now: seen + SOURCE_LOST_MS - 1,
+      interruptible: true,
+      sourceSeenAt: seen,
+    });
+    expect(quietTick.effects).toEqual([]);
+
+    const lost = onTick(initialPolicyState(), WATCH, {
+      now: seen + SOURCE_LOST_MS,
+      interruptible: false,
+      sourceSeenAt: seen,
+    });
+    expect(lost.effects).toEqual([{ kind: "end", reason: "source_lost" }]);
+    expect(lost.state.pendingTell).toEqual({
+      reason: "source_lost",
+      text: "I've stopped watching the Orbit build: I can't read its logs any more.",
+      key: "watch:w1:lost",
+    });
+    expect(lost.state.ended).toBe(true);
+    const said = play(
+      [
+        { tick: seen + SOURCE_LOST_MS + 20_000, interruptible: true, sourceSeenAt: seen },
+        { tick: seen + SOURCE_LOST_MS + 40_000, interruptible: true, sourceSeenAt: seen },
+      ],
+      { state: lost.state },
+    );
+    expect(said.effects).toEqual([{ kind: "tell", tell: lost.state.pendingTell }]);
+
+    // Never readable since the watch began: counted from its start.
+    const neverEarly = onTick(initialPolicyState(), WATCH, {
+      now: WATCH.startedAt + SOURCE_LOST_MS - 1,
+      interruptible: true,
+      sourceSeenAt: null,
+    });
+    expect(neverEarly.effects).toEqual([]);
+    const never = onTick(initialPolicyState(), WATCH, {
+      now: WATCH.startedAt + SOURCE_LOST_MS,
+      interruptible: true,
+      sourceSeenAt: null,
+    });
+    expect(kinds(never.effects)).toEqual(["end", "tell"]);
+
+    // A held failure is dropped with the watch: the lost line is what she says.
+    const held = play([{ result: failure(T0) }]).state;
+    const heldLost = onTick(held, WATCH, {
+      now: T0 + SOURCE_LOST_MS,
+      interruptible: true,
+      sourceSeenAt: T0,
+    });
+    expect(tellsIn(heldLost.effects).map((t) => t.reason)).toEqual(["source_lost"]);
+    expect(heldLost.state.hold).toBeUndefined();
+  });
+
+  it("any call once ended and no pendingTell", () => {
+    const ended = tick(play([{ result: success(T0) }]).state, WATCH.endsAt, true).state;
+    expect(ended.ended).toBe(true);
+    expect(ended.pendingTell).toBeUndefined();
+
+    expect(onResult(ended, failure(WATCH.endsAt + MIN), WATCH)).toEqual({
+      state: ended,
+      effects: [],
+    });
+    expect(
+      onTick(ended, WATCH, {
+        now: WATCH.endsAt + 60 * MIN,
+        interruptible: true,
+        sourceSeenAt: null,
+      }),
+    ).toEqual({ state: ended, effects: [] });
+    expect(cancelled(ended, WATCH)).toEqual({ state: ended, effects: [] });
+  });
+});
+
+describe("build watch policy scenarios", () => {
+  it("a retry chain shares one run", () => {
+    const out = play([
+      { result: failure(T0, { runKey: "A" }) },
+      { result: failure(T0 + MIN, { runKey: "B" }) },
+      { result: success(T0 + 2 * MIN, { runKey: "C" }) },
+    ]);
+    const records = recordsIn(out.effects);
+    expect(records.map((r) => r.lineage.run)).toEqual(["A", "A", "A"]);
+    expect(records.map((r) => r.record.run)).toEqual(["A", "A", "A"]);
+    expect(out.state.openChains).toEqual({});
+
+    // The chain is closed: the next failure opens a new one.
+    const next = onResult(out.state, failure(T0 + 3 * MIN, { runKey: "D" }), WATCH);
+    expect(recordsIn(next.effects)[0]?.lineage.run).toBe("D");
+  });
+
+  it("the computer slept through the grace period and the fix", () => {
+    // Failed at t0; the fix ran at t0 + 1 min but is only delivered on wake at t0 + 10 min,
+    // in order, before the first tick after the sleep.
+    const out = play([
+      { result: failure(T0) },
+      { result: success(T0 + MIN) },
+      { tick: T0 + 10 * MIN, interruptible: true },
+    ]);
+    expect(tellsIn(out.effects)).toEqual([]);
+    expect(quietsIn(out.effects).map((q) => q.text)).toEqual([FIXED_TEXT]);
+  });
+
+  it("one end line after a long sleep", () => {
+    const watch: PolicyWatch = { ...WATCH, endsAt: T0 + 30 * MIN };
+    const wake = watch.endsAt + 3 * 60 * MIN;
+    // The sources were last read before the sleep; the watch's end, not lost logs, is the reason.
+    const steps: Step[] = Array.from({ length: 50 }, (_, i) => ({
+      tick: wake + i * 20_000,
+      interruptible: true,
+      sourceSeenAt: T0 + 20 * MIN,
+    }));
+
+    const told = play(steps, { state: toldFailure(), watch });
+    expect(told.effects.filter((e) => e.kind === "end")).toEqual([
+      { kind: "end", reason: "lifetime" },
+    ]);
+    expect(tellsIn(told.effects).map((t) => t.reason)).toEqual(["end"]);
+
+    const calm = play(steps, { state: play([{ result: success(T0) }]).state, watch });
+    expect(calm.effects.filter((e) => e.kind === "end")).toEqual([
+      { kind: "end", reason: "lifetime" },
+    ]);
+    expect(tellsIn(calm.effects)).toEqual([]);
+    expect(quietsIn(calm.effects)).toHaveLength(1);
+  });
+
+  it("a second different failure inside 30 minutes waits", () => {
+    const t = T0 + GRACE_MS;
+    const told = toldFailure();
+    expect(told.told?.at).toBe(t);
+
+    const newErrorAt = t + 5 * MIN;
+    const steps: Step[] = [{ result: failure(newErrorAt, { firstError: OTHER_ERR }) }];
+    for (let now = newErrorAt + 20_000; now <= t + 29 * MIN; now += 20_000) {
+      steps.push({ tick: now, interruptible: true });
+    }
+    const waiting = play(steps, { state: told });
+    expect(tellsIn(waiting.effects)).toEqual([]);
+    expect(waiting.state.pendingTell?.errorKey).toBe(errorKey(OTHER_ERR));
+
+    const atGap = tick(waiting.state, t + 30 * MIN, true);
+    expect(tellsIn(atGap.effects)).toEqual([waiting.state.pendingTell]);
+    expect(atGap.state.told).toEqual({
+      chain: `run-${T0}`,
+      errorKey: errorKey(OTHER_ERR),
+      at: t + 30 * MIN,
+    });
+    expect(atGap.state.lastFailureTellAt).toBe(t + 30 * MIN);
+  });
+
+  it("a fix on another branch leaves the failure she told you about standing", () => {
+    const featureFix = success(T0 + 15 * MIN, { branch: "feature/rings" });
+    const out = play(
+      [
+        {
+          result: failure(T0 + 10 * MIN, {
+            branch: "feature/rings",
+            runKey: "feat-1",
+            firstError: OTHER_ERR,
+          }),
+        },
+        { tick: T0 + 10 * MIN + GRACE_MS },
+        { result: featureFix },
+      ],
+      { state: toldFailure() },
+    );
+    expect(out.state.pendingTell).toBeUndefined();
+    expect(out.state.status).toBe("needs_you");
+    expect(out.state.told?.chain).toBe(`run-${T0}`);
+    expect(out.effects.filter((e) => e.kind === "status")).toEqual([
+      { kind: "status", status: "needs_you" },
+    ]);
+    expect(quietsIn(out.effects)).toEqual([
+      {
+        kind: "quiet",
+        text: "Orbit: a failed build on feature/rings was fixed by a later run.",
+        lineage: lineage(featureFix, "feat-1"),
+      },
+    ]);
+  });
+
+  it("a pass that ends a hold after told is green again, not a fixed line", () => {
+    const out = play(
+      [
+        { result: failure(T0 + 10 * MIN, { firstError: OTHER_ERR }) },
+        { result: success(T0 + 11 * MIN) },
+      ],
+      { state: toldFailure() },
+    );
+    expect(quietsIn(out.effects)).toEqual([]);
+    expect(out.state.hold).toBeUndefined();
+    expect(out.state.pendingTell?.reason).toBe("green_again");
+
+    // The same when a different failure is still waiting out the 30-minute gap.
+    const waiting = play(
+      [
+        { result: failure(T0 + 10 * MIN, { firstError: OTHER_ERR }) },
+        { tick: T0 + 10 * MIN + GRACE_MS, interruptible: true },
+      ],
+      { state: toldFailure() },
+    ).state;
+    expect(waiting.pendingTell?.reason).toBe("failure");
+    const fixed = onResult(waiting, success(T0 + 15 * MIN), WATCH);
+    expect(quietsIn(fixed.effects)).toEqual([]);
+    expect(fixed.state.pendingTell?.reason).toBe("green_again");
+    expect(fixed.state.status).toBe("watching");
+  });
+
+  it("a cancel you asked for ends the watch without a line", () => {
+    const out = cancelled(pendingFailure(), WATCH);
+    expect(out.effects).toEqual([{ kind: "end", reason: "cancelled" }]);
+    expect(out.state.ended).toBe(true);
+    expect(out.state.pendingTell).toBeUndefined();
+    expect(tick(out.state, T0 + 60 * MIN, true).effects).toEqual([]);
+
+    const held = cancelled(play([{ result: failure(T0) }]).state, WATCH);
+    expect(held.state.hold).toBeUndefined();
+    expect(tick(held.state, T0 + GRACE_MS, true).effects).toEqual([]);
+
+    // An end line still waiting is dropped too: you asked her to stop.
+    const lost = onTick(initialPolicyState(), WATCH, {
+      now: WATCH.startedAt + SOURCE_LOST_MS,
+      interruptible: false,
+      sourceSeenAt: null,
+    }).state;
+    const afterLost = cancelled(lost, WATCH);
+    expect(afterLost.effects).toEqual([]);
+    expect(tick(afterLost.state, WATCH.startedAt + SOURCE_LOST_MS + MIN, true).effects).toEqual([]);
+  });
+
+  it("the failure line names what it can and stays short", () => {
+    expect(failureLine(undefined)).toBe("The Orbit build failed on main.");
+    expect(failureLine({ file: "Source/Orbit/Foo.cpp", message: "bad" })).toBe(
+      "The Orbit build failed on main: Source/Orbit/Foo.cpp: bad.",
+    );
+    expect(failureLine({ line: 12, message: "bad" })).toBe("The Orbit build failed on main: bad.");
+    expect(failureLine({ message: "x was not declared." })).toBe(
+      "The Orbit build failed on main: x was not declared.",
+    );
+
+    const long = failureLine({ file: "Source/Orbit/Foo.cpp", line: 12, message: "y".repeat(400) });
+    expect(long).toHaveLength(160);
+    expect(long?.endsWith("…")).toBe(true);
+    expect(long?.startsWith("The Orbit build failed on main: Source/Orbit/Foo.cpp:12: yyy")).toBe(
+      true,
+    );
+  });
+
+  it("errorKey is file, line and message, lowercased", () => {
+    expect(errorKey({ file: "Source/Foo.CPP", line: 12, message: "Bad Thing" })).toBe(
+      "source/foo.cpp:12:bad thing",
+    );
+    expect(errorKey({ message: "Bad" })).toBe("::bad");
+    expect(errorKey(undefined)).toBe("::");
+  });
+
+  it("never changes the state it is given", () => {
+    const states = [
+      initialPolicyState(),
+      play([{ result: failure(T0) }]).state,
+      pendingFailure(),
+      toldFailure(),
+      tick(toldFailure(), WATCH.endsAt, false).state,
+    ];
+    for (const state of states) {
+      const frozen = deepFreeze(structuredClone(state));
+      expect(() => onResult(frozen, success(T0 + 5 * MIN), WATCH)).not.toThrow();
+      expect(() => onResult(frozen, failure(T0 + 5 * MIN), WATCH)).not.toThrow();
+      expect(() => tick(frozen, T0 + 40 * MIN, true)).not.toThrow();
+      expect(() => tick(frozen, WATCH.endsAt, true)).not.toThrow();
+      expect(() => cancelled(frozen, WATCH)).not.toThrow();
+      expect(frozen).toStrictEqual(state);
+    }
+  });
+});
+
+describe("parsePolicyState", () => {
+  it("round-trips every kind of state through JSON", () => {
+    const busy = play(
+      [
+        { result: failure(T0 + 10 * MIN, { firstError: OTHER_ERR }) },
+        { tick: T0 + 10 * MIN + GRACE_MS, interruptible: true },
+        { result: failure(T0 + 14 * MIN, { branch: "feature/rings", runKey: "feat-1" }) },
+      ],
+      { state: toldFailure() },
+    ).state;
+    expect(busy.hold).toBeDefined();
+    expect(busy.pendingTell?.lineage).toBeDefined();
+    expect(busy.told).toBeDefined();
+    expect(busy.lastFailureTellAt).toBeDefined();
+    expect(busy.last).toBeDefined();
+    expect(Object.keys(busy.openChains)).toHaveLength(2);
+
+    const ended = tick(toldFailure(), WATCH.endsAt, false).state;
+    for (const state of [initialPolicyState(), busy, ended]) {
+      const json: unknown = JSON.parse(JSON.stringify(state));
+      // Only plain JSON values: nothing is lost on the way through.
+      expect(json).toStrictEqual(state);
+      expect(parsePolicyState(json)).toStrictEqual(state);
+    }
+  });
+
+  it("starts fresh from anything that is not its state", () => {
+    const invalid: unknown[] = [
+      undefined,
+      null,
+      42,
+      "watching",
+      [],
+      {},
+      { status: "asleep", openChains: {} },
+      { status: "watching", openChains: { [MAIN]: 5 } },
+      { status: "watching", openChains: {}, hold: { chainKey: MAIN } },
+      { status: "watching", openChains: {}, ended: false },
+      { status: "watching", openChains: {}, pendingTell: { reason: "later", text: "x", key: "k" } },
+    ];
+    for (const raw of invalid) {
+      expect(parsePolicyState(raw)).toStrictEqual(initialPolicyState());
+    }
+    const fresh = initialPolicyState();
+    fresh.openChains[MAIN] = "x";
+    expect(initialPolicyState().openChains).toEqual({});
+  });
+});
