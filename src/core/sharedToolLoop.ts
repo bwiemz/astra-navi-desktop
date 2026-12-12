@@ -22,6 +22,21 @@ import type { ChatModelResponse, ChatSessionModelFunctions } from "node-llama-cp
 export const DEFAULT_MAX_TOOL_STEPS = 14;
 
 /**
+ * Default cap on automatic continuation segments when a productive multi-step text turn hits
+ * `maxToolSteps` mid-work (4 continuations = up to 5 segments total, bounded so a turn can
+ * never run unboundedly).
+ */
+export const DEFAULT_MAX_AUTO_CONTINUATIONS = 4;
+
+/**
+ * Neutral continuation prompt injected automatically when a productive, non-spoken,
+ * user-initiated multi-step turn pauses at the per-segment step ceiling without waiting on
+ * user input or tripping any safety/loop guard.
+ */
+export const STEP_LIMIT_CONTINUATION_PROMPT =
+  "You paused at the per-segment tool step checkpoint while working on the user's request. Continue directly from where you left off without repeating completed steps. Stop and report clearly as soon as the task is complete or if you need a decision or action from the user.";
+
+/**
  * Tool-result refusal returned by local tool wrappers (`agentTools.ts`) when a turn exceeds
  * `DEFAULT_MAX_TOOL_STEPS`, prompting the model to stop calling tools and report what it found.
  */
@@ -148,6 +163,93 @@ export function resolveMaxToolSteps(override?: number): number {
     return Math.trunc(override);
   }
   return DEFAULT_MAX_TOOL_STEPS;
+}
+
+/** Validates an optional auto-continuation cap (`0` disables auto-continuation). */
+export function resolveMaxAutoContinuations(override?: number): number {
+  if (typeof override === "number" && Number.isFinite(override) && override >= 0) {
+    return Math.min(12, Math.trunc(override));
+  }
+  return DEFAULT_MAX_AUTO_CONTINUATIONS;
+}
+
+export interface StepLimitContinuationDecisionInput {
+  /** True when the turn was cancelled or stopped. */
+  aborted: boolean;
+  /** True for voice/spoken replies (never auto-continue multi-segment monologues aloud). */
+  spoken: boolean;
+  /** True when running in dry-run/preview mode. */
+  dryRun: boolean;
+  /** True when the queued item was an internal event rather than direct user text. */
+  isEvent: boolean;
+  /** True when this turn itself is an auto-continuation segment of a user turn. */
+  isContinuation: boolean;
+  /** True for bounded 1-shot empty-reply recovery turns. */
+  isEmptyRetry: boolean;
+  /** Zero-based count of continuations already taken for the originating user request. */
+  continuationIndex: number;
+  /** Maximum auto-continuations permitted (default `DEFAULT_MAX_AUTO_CONTINUATIONS = 4`). */
+  maxAutoContinuations: number;
+  /** Total tool steps invoked in this segment. */
+  stepsExecuted: number;
+  /** Effective per-segment tool step ceiling (`maxToolSteps`). */
+  stepLimit: number;
+  /** Number of tool calls that completed cleanly (`ok: true`) in this segment. */
+  successfulToolCalls: number;
+  /** Number of `ToolLoopGuard` breaks recorded in this segment (must be `0`). */
+  loopGuardBreaks: number;
+  /** True if the user denied any permission prompt in this segment. */
+  userDeclined: boolean;
+  /** True if follow-through queued a correction turn. */
+  hasPendingFollowUp: boolean;
+  /** True if a newer user message is already waiting in the backlog. */
+  hasWaitingUserMessage: boolean;
+  /** Visible checkpoint summary emitted when the segment paused at `stepLimit`. */
+  replyText: string;
+}
+
+const BLOCKING_USER_REQUEST_RE =
+  /\b(?:what\s+(?:astra|i)\s+needs?\s+from\s+you|need(?:s)?\s+your\s+(?:input|decision|approval|confirmation|help)|can\s+you\s+(?:check|confirm|choose|decide|run|provide|tell\s+me)|could\s+you\s+(?:check|confirm|choose|decide|run|provide)|would\s+you\s+like\s+(?:me\s+to|to)|please\s+(?:confirm|choose|decide|provide|check|let\s+me\s+know)|which\s+option\s+would\s+you|waiting\s+(?:on|for)\s+your\s+(?:input|decision|go-ahead|reply))\b/i;
+
+/**
+ * Returns true when a step-limit checkpoint reply explicitly asks the user a question or
+ * requests user action/decision — in which case Astra must pause and wait for the user
+ * instead of auto-continuing past their question.
+ */
+export function replyAsksUserForActionOrDecision(replyText: string): boolean {
+  const trimmed = replyText.trim();
+  if (!trimmed) return false;
+  if (BLOCKING_USER_REQUEST_RE.test(trimmed)) return true;
+  // Check the closing paragraph/line for a direct question aimed at the user.
+  const tailLines = trimmed
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .slice(-3);
+  return tailLines.some((line) => line.endsWith("?"));
+}
+
+/**
+ * Pure eligibility gate deciding whether a text turn that reached the per-segment tool-step
+ * ceiling should automatically queue the next bounded continuation segment.
+ */
+export function shouldAutoContinueStepLimitedTurn(
+  input: StepLimitContinuationDecisionInput,
+): boolean {
+  if (input.aborted || input.spoken || input.dryRun) return false;
+  if (input.isEvent && !input.isContinuation) return false;
+  if (input.isEmptyRetry) return false;
+  if (input.maxAutoContinuations <= 0 || input.continuationIndex >= input.maxAutoContinuations) {
+    return false;
+  }
+  if (input.stepsExecuted < input.stepLimit) return false;
+  if (input.successfulToolCalls < 2) return false;
+  if (input.loopGuardBreaks > 0) return false;
+  if (input.userDeclined) return false;
+  if (input.hasPendingFollowUp) return false;
+  if (input.hasWaitingUserMessage) return false;
+  if (replyAsksUserForActionOrDecision(input.replyText)) return false;
+  return true;
 }
 
 /** Parses tool call arguments uniformly into a plain JSON object. */
