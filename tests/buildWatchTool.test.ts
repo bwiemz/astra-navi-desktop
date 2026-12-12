@@ -431,6 +431,53 @@ describe("asking her to watch a build", () => {
     });
   });
 
+  it("takes the answer to its question: the folder's label, with or without the name", async () => {
+    const root = await tempRoot();
+    const experimental = await makeProject(join(root, "experimental"), "Orbit");
+    const main = await makeProject(join(root, "main"), "Orbit");
+    const both = [main.projectPath, experimental.projectPath];
+    const signals = { ideWorkspaces: [] };
+    const toMain = { status: "resolved", projectPath: main.projectPath, via: "pin" };
+
+    expect(resolveWatchTarget("main", both, signals)).toEqual(toMain);
+    expect(resolveWatchTarget("the experimental one", both, signals)).toEqual({
+      status: "resolved",
+      projectPath: experimental.projectPath,
+      via: "pin",
+    });
+    expect(resolveWatchTarget("Orbit main", both, signals)).toEqual(toMain);
+    expect(resolveWatchTarget("main Orbit", both, signals)).toEqual(toMain);
+    expect(resolveWatchTarget("Orbit in main", both, signals)).toEqual(toMain);
+    expect(resolveWatchTarget("nova", both, signals)).toEqual({ status: "none" });
+
+    // A label two projects' questions share says nothing about which.
+    const nebulaMain = await makeProject(join(root, "main"), "Nebula");
+    const nebulaExperimental = await makeProject(join(root, "experimental"), "Nebula");
+    expect(
+      resolveWatchTarget(
+        "main",
+        [...both, nebulaMain.projectPath, nebulaExperimental.projectPath],
+        signals,
+      ),
+    ).toEqual({ status: "none" });
+  });
+
+  it("watches the one she is told after asking which", async () => {
+    const r = await rig({ ubtApproved: true });
+    await makeProject(join(r.workspace, "experimental"), "Orbit");
+    const main = await makeProject(join(r.workspace, "main"), "Orbit");
+
+    expect(await r.tool(TOOLS.watchBuild)({ project: "Orbit" })).toBe(
+      "Which Orbit: experimental or main?",
+    );
+    const reply = await r.tool(TOOLS.watchBuild)({ project: "main" });
+    expect(reply).toMatch(/^Watching the Orbit build on main: /);
+    const record = JSON.parse(await readFile(join(r.dataDir, "commitments.json"), "utf8")) as {
+      commitments: { subject: { projectPath: string } }[];
+    };
+    expect(record.commitments.map((c) => c.subject.projectPath)).toEqual([main.projectPath]);
+  });
+
   it("says plainly when no project has that name", async () => {
     const r = await rig({ ubtApproved: true });
     await makeProject(r.workspace, "Orbit");

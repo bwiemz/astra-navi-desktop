@@ -355,7 +355,10 @@ export function resolveAmongProjects(
 }
 
 /** Matches a reply such as `main`, `the experimental one`, or a full path to one pending choice. */
-function matchProjectChoice(ambiguity: ProjectAmbiguity, reply: string): ProjectChoice | null {
+export function matchProjectChoice(
+  ambiguity: ProjectAmbiguity,
+  reply: string,
+): ProjectChoice | null {
   // Each trailing run is matched only where it starts (`(?<!x)x+$`), so a long run that stops
   // short of the end costs linear time, not a retry from every character of it.
   const text = reply

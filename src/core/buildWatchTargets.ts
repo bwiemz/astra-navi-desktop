@@ -1,9 +1,13 @@
 import { readdir, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, posix, win32 } from "node:path";
-import type { ProjectResolution } from "../shared/sharedAttention.ts";
+import type { ProjectChoice, ProjectResolution } from "../shared/sharedAttention.ts";
 import type { CommitmentSubject } from "./commitments.ts";
 import { isPathInsideWorkspace } from "./ideBridge.ts";
-import { resolveAmongProjects } from "./sharedAttention.ts";
+import {
+  buildProjectAmbiguity,
+  matchProjectChoice,
+  resolveAmongProjects,
+} from "./sharedAttention.ts";
 import { projectPathsInUbtLogs } from "./ubtLog.ts";
 
 /**
@@ -118,9 +122,29 @@ export async function findWatchCandidates(input: {
 }
 
 /**
+ * The project an answer to "Which Orbit: experimental or main?" names ("main", "the experimental
+ * one", "Orbit in main"). Each set of projects sharing a name is labelled as the question labelled
+ * it; the answer counts only when it fits exactly one project of exactly one such set.
+ */
+function answerToWhichOne(reply: string, candidates: readonly string[]): string | null {
+  const byName = new Map<string, string[]>();
+  for (const path of candidates) {
+    const key = projectNameOf(path).toLowerCase();
+    byName.set(key, [...(byName.get(key) ?? []), path]);
+  }
+  const picked = [...byName.values()]
+    .filter((group) => new Set(group).size >= 2)
+    .map((group) => matchProjectChoice(buildProjectAmbiguity(group), reply))
+    .filter((choice): choice is ProjectChoice => choice !== null);
+  const [only] = picked;
+  return picked.length === 1 && only ? only.projectPath : null;
+}
+
+/**
  * Narrows the candidates by name (an exact name first, case aside; else the names that start
  * with it), then chooses among them as everywhere else: a verified IDE folder, never the first
- * match. With no name every candidate is in the running.
+ * match. With no name every candidate is in the running. A name that fits no project may be the
+ * answer to the question she asked, which is the user's own choice, like a pin.
  */
 export function resolveWatchTarget(
   name: string | undefined,
@@ -135,6 +159,8 @@ export function resolveWatchTarget(
       exact.length > 0
         ? exact
         : candidates.filter((p) => projectNameOf(p).toLowerCase().startsWith(wanted));
+    const answer = narrowed.length === 0 ? answerToWhichOne(name ?? "", candidates) : null;
+    if (answer !== null) return { status: "resolved", projectPath: answer, via: "pin" };
   }
   return resolveAmongProjects(
     narrowed,
