@@ -67,8 +67,10 @@ afterEach(async () => {
  * Keeps the machine's and the user's git settings out of the test's repositories, for the
  * product's git runs as well as the test's own: they inherit this process's environment, as they
  * do for her missions. Git for Windows' installer turns `core.autocrlf` on in its system-wide
- * settings by default, and files merged back then came out with CRLF. The user's settings are an
- * empty file of the test's own, not `os.devNull`: Git for Windows refuses `\\.\nul`.
+ * settings by default, and files merged back then came out with CRLF. The machine-wide
+ * attributes file is left out too: a `text` attribute there would convert line endings as well.
+ * The user's settings are an empty file of the test's own, not `os.devNull`: Git for Windows
+ * refuses `\\.\nul`.
  */
 function keepMachineGitSettingsOut(): void {
   const dir = mkdtempSync(join(tmpdir(), "astra-no-git-settings-"));
@@ -77,6 +79,7 @@ function keepMachineGitSettingsOut(): void {
   writeFileSync(noGitSettings, "");
   vi.stubEnv("GIT_CONFIG_GLOBAL", noGitSettings);
   vi.stubEnv("GIT_CONFIG_NOSYSTEM", "1");
+  vi.stubEnv("GIT_ATTR_NOSYSTEM", "1");
 }
 
 function initTempGitRepo(repoDir: string): { baseBranch: string; initialCommit: string } {
