@@ -3164,10 +3164,16 @@ export class AstraDaemon {
             : { from: "pc" },
         )) ?? "failed",
       rollbackMission: async (missionId) => (await this.board?.rollback(missionId)) ?? false,
+      // Says which case it was, so "refused" (a phone and a PC-only card) is never read as
+      // "no longer open". With no desk, no card can be open on it.
       answerApproval: (approvalId, allowed, ctx) =>
-        (ctx.source === "phone"
-          ? this.approvalDesk?.answerFromDevice(approvalId, allowed, ctx.deviceName ?? "Phone")
-          : this.approvalDesk?.answerFromPc(approvalId, allowed)) ?? false,
+        this.approvalDesk?.answer(
+          approvalId,
+          allowed,
+          ctx.source === "phone"
+            ? { from: "device", name: ctx.deviceName ?? "Phone" }
+            : { from: "pc" },
+        ) ?? "absent",
       onRecoveryDecided: async (proposal, decision, ctx) => {
         if (this.syncingRecoveryIds.has(proposal.proposalId)) return { ok: true };
         const board = this.board;

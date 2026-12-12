@@ -159,7 +159,7 @@ describe("MissionInboxStore", () => {
       file: join(dir, "inbox.json"),
       answerApproval: (approvalId, allowed) => {
         answered.push({ id: approvalId, allow: allowed });
-        return true;
+        return "settled";
       },
     });
 
@@ -680,7 +680,7 @@ describe("MissionInboxStore stop: a task whose mission is not on the board", () 
   }
 
   it("declines the step-up approval through the approval path, marks the task stopped, and repeats truthfully", async () => {
-    const { inbox, cancels, answers } = await stepUpInbox(() => true);
+    const { inbox, cancels, answers } = await stepUpInbox(() => "settled");
     expect(inbox.snapshot().nextDecision?.approvalId).toBe("browser-stepup-0a1b2c3d4e5f");
 
     const res = await inbox.stopActiveTask({ source: "voice" });
@@ -707,7 +707,7 @@ describe("MissionInboxStore stop: a task whose mission is not on the board", () 
   });
 
   it("clears an approval that was no longer open and says nothing was running", async () => {
-    const { inbox, answers } = await stepUpInbox(() => false);
+    const { inbox, answers } = await stepUpInbox(() => "absent");
     const res = await inbox.stopActiveTask({ source: "desktop" });
     expect(res).toMatchObject({
       ok: true,
@@ -730,6 +730,10 @@ describe("MissionInboxStore stop: a task whose mission is not on the board", () 
         },
       },
       { name: "no approval path", answerApproval: undefined },
+      // Not this surface's to answer: the approval is still open elsewhere.
+      { name: "refused", answerApproval: () => "refused" },
+      // An answer that says nothing about which case it was.
+      { name: "unclassified", answerApproval: () => false as never },
     ];
     for (const { name, answerApproval } of cases) {
       const { inbox } = await stepUpInbox(answerApproval);
@@ -744,7 +748,7 @@ describe("MissionInboxStore stop: a task whose mission is not on the board", () 
     }
   });
 
-  it("does not take a phone's refused answer to a PC-only approval as the approval being gone", async () => {
+  it("keeps a PC-only decision loaded from disk when a phone's decline is refused", async () => {
     const dir = await tempDir("astra-inbox-stop-pconly-");
     const file = join(dir, "mission-inbox.json");
     const at = "2026-12-11T10:00:00.000Z";
@@ -786,14 +790,76 @@ describe("MissionInboxStore stop: a task whose mission is not on the board", () 
     const inbox = new MissionInboxStore({
       file,
       stopMission: () => "missing",
-      // As the approval desk answers a device about a PC-only card: not settled.
-      answerApproval: () => false,
+      // As the approval desk answers a device about a PC-only card.
+      answerApproval: () => "refused",
     });
     await inbox.load();
     const res = await inbox.stopActiveTask({ source: "phone", deviceName: "Pixel 9" });
     expect(res).toMatchObject({ ok: false, stopOutcome: "unconfirmed" });
     expect(inbox.snapshot().items[0]?.status).toBe("waiting_decision");
     expect(inbox.snapshot().items[0]?.nextDecision?.approvalId).toBe("pc-only-1");
+  });
+
+  it("leaves recovery proposals alone when the approval decline fails", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    cleanups.push(async () => warn.mockRestore());
+    const dir = await tempDir("astra-inbox-stop-order-");
+    const inbox = new MissionInboxStore({
+      file: join(dir, "mission-inbox.json"),
+      stopMission: () => "missing",
+      answerApproval: () => {
+        throw new Error("approval desk unreachable");
+      },
+    });
+    await inbox.upsertTask({
+      taskId: "mission:m-abc123",
+      missionId: "m-abc123",
+      title: "Render",
+      status: "waiting_decision",
+      source: "mission",
+    });
+    await inbox.proposeHybridRecovery({
+      proposalId: "rec-order-01",
+      missionId: "m-abc123",
+      taskId: "mission:m-abc123",
+      stepNumber: 1,
+      totalSteps: 2,
+      failedStepTitle: "Encode frames",
+      failureReason: "disk full",
+      proposedStepTitle: "Encode frames to the spare disk",
+      proposedToolName: "run_command",
+      proposedCommandPreview: "encode --out /tmp/spare",
+      recoveryAttempt: 1,
+      maxAttempts: 2,
+    });
+    await inbox.syncFromApprovalCard({
+      id: "card-order-0001",
+      mission: "Render",
+      missionId: "m-abc123",
+      step: 2,
+      steps: 2,
+      title: "Publish frames",
+      where: "this PC",
+      command: "publish /tmp/frames",
+      reason: "It changes things.",
+      askedAt: "2026-12-11T10:00:00.000Z",
+    });
+    const res = await inbox.stopActiveTask();
+    expect(res).toMatchObject({ ok: false, stopOutcome: "unconfirmed" });
+    // Nothing was settled, so nothing was expired.
+    expect(inbox.getPendingRecoveryProposals().map((entry) => entry.proposalId)).toEqual([
+      "rec-order-01",
+    ]);
+  });
+
+  it("stamps a sensitive card's flags on the decision it syncs", async () => {
+    const dir = await tempDir("astra-inbox-sensitive-card-");
+    const inbox = new MissionInboxStore({ file: join(dir, "mission-inbox.json") });
+    await inbox.syncFromApprovalCard({ ...stepUpCard(), sensitive: true });
+    expect(inbox.snapshot().nextDecision).toMatchObject({ sensitive: true, pcOnly: true });
+    await inbox.syncFromApprovalCard(stepUpCard("browser-stepup-ffffffffffff"));
+    expect(inbox.snapshot().nextDecision?.sensitive).toBeUndefined();
+    expect(inbox.snapshot().nextDecision?.pcOnly).toBeUndefined();
   });
 
   it("expires recovery proposals for a mission the board no longer holds", async () => {

@@ -24,7 +24,7 @@ import {
 } from "../shared/missionInbox.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
-import type { ApprovalCard } from "./missionApproval.ts";
+import type { ApprovalAnswerOutcome, ApprovalCard } from "./missionApproval.ts";
 import type { DurableMission, MissionCancelOutcome, PinnedMissionView } from "./missionPlan.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
@@ -325,12 +325,15 @@ export interface MissionInboxDeps {
   ) => Promise<MissionCancelOutcome> | MissionCancelOutcome;
   /** Called when rolling back a durable mission without file snapshots. */
   rollbackMission?: (missionId: string) => Promise<boolean> | boolean;
-  /** Settles an open `ApprovalDesk` approval card by ID when resolving a decision. */
+  /**
+   * Answers an open `ApprovalDesk` approval card by ID, saying which case it was: settled,
+   * absent (no such open card) or refused (not this surface's to answer; still open).
+   */
   answerApproval?: (
     approvalId: string,
     allowed: boolean,
     ctx: MissionInboxActionContext,
-  ) => Promise<boolean> | boolean;
+  ) => Promise<ApprovalAnswerOutcome> | ApprovalAnswerOutcome;
   /** Called after any non-approval decision (clarification/review) is resolved. */
   onDecisionResolved?: (
     decision: MissionInboxDecision,
@@ -413,6 +416,9 @@ export interface SetNextDecisionInput {
   prompt: string;
   options?: readonly string[];
   approvalId?: string;
+  /** Only the PC may answer it (a sensitive approval card). */
+  pcOnly?: boolean;
+  sensitive?: boolean;
   createdAt?: string;
 }
 
@@ -1141,6 +1147,8 @@ export class MissionInboxStore {
       prompt: cleanText(input.prompt, MAX_TEXT_CHARS) || "Decision needed.",
       options,
       ...(input.approvalId?.trim() ? { approvalId: input.approvalId.trim() } : {}),
+      ...(input.pcOnly === true ? { pcOnly: true } : {}),
+      ...(input.sensitive === true ? { sensitive: true } : {}),
       createdAt: now,
     };
     item.nextDecision = decision;
@@ -1336,34 +1344,36 @@ export class MissionInboxStore {
   /**
    * The board holds no mission by this id: a finished one it has since let go, or an id
    * that was never a board mission. There is nothing there to cancel, so the task is not
-   * left unstoppable. What can still be live for it is settled first: its recovery
-   * proposals can no longer apply and are expired, and a pending approval is declined
-   * through the approval path, so no open approval is left behind a stopped task. An
-   * approval that cannot be declined from here keeps the stop unconfirmed.
+   * left unstoppable. A pending approval is first declined through the approval path, so
+   * no open approval is left behind a stopped task; only `settled` (declined now) and
+   * `absent` (no longer open) let the stop settle. `refused`, a throw, no approval path, or
+   * an answer that says nothing keeps the stop unconfirmed and changes nothing. Once it will
+   * settle, recovery proposals for the mission, which can no longer apply, are expired.
    */
   private async settleWithoutMission(
     item: MissionInboxItem,
     missionId: string,
     ctx: MissionInboxActionContext,
   ): Promise<MissionInboxStopOutcome> {
-    await this.expireRecoveryProposalsForMission(missionId, "mission:missing");
     const decision = item.nextDecision;
-    if (!decision?.approvalId || decision.resolvedAt) return "nothing_running";
-    // An approval may still be waiting and nothing here can answer it.
-    if (!this.deps.answerApproval) return "unconfirmed";
-    let declined: boolean;
-    try {
-      declined = (await this.deps.answerApproval(decision.approvalId, false, ctx)) === true;
-    } catch (error) {
-      console.warn("[mission-inbox] answerApproval hook failed:", error);
-      return "unconfirmed";
+    let declined = false;
+    // A recovery decision (`proposalId`) is settled by expiring its proposal, below.
+    if (decision?.approvalId && !decision.proposalId && !decision.resolvedAt) {
+      // An approval may still be waiting and nothing here can answer it.
+      if (!this.deps.answerApproval) return "unconfirmed";
+      let answer: unknown;
+      try {
+        answer = await this.deps.answerApproval(decision.approvalId, false, ctx);
+      } catch (error) {
+        console.warn("[mission-inbox] answerApproval hook failed:", error);
+        return "unconfirmed";
+      }
+      if (answer !== "settled" && answer !== "absent") return "unconfirmed";
+      declined = answer === "settled";
+      if (item.nextDecision?.id === decision.id) item.nextDecision = null;
     }
-    // A device is refused a PC-only approval: not settled is not the same as not open.
-    if (!declined && ctx.source === "phone" && (decision.pcOnly || decision.sensitive)) {
-      return "unconfirmed";
-    }
-    if (item.nextDecision?.id === decision.id) item.nextDecision = null;
-    // Declined now: the step it held is stopped. Not settled: it was no longer open.
+    await this.expireRecoveryProposalsForMission(missionId, "mission:missing");
+    // Declined now: the step it held is stopped. Otherwise nothing was left running.
     return declined ? "stopped" : "nothing_running";
   }
 
@@ -1583,13 +1593,17 @@ export class MissionInboxStore {
     };
 
     if (decision.approvalId && this.deps.answerApproval) {
-      const settled = await this.deps.answerApproval(decision.approvalId, allowed, ctx);
-      if (!settled) {
+      const answer = await this.deps.answerApproval(decision.approvalId, allowed, ctx);
+      if (answer !== "settled") {
         return {
           ok: false,
           action: "decide",
           taskId: item.taskId,
-          message: "That approval was already answered or is no longer open.",
+          message:
+            answer === "refused"
+              ? "That approval can only be answered at the PC."
+              : "That approval was already answered or is no longer open.",
+          ...(answer === "refused" ? { statusCode: 403 } : {}),
           snapshot: this.snapshot(),
         };
       }
@@ -1698,6 +1712,8 @@ export class MissionInboxStore {
       prompt: `Allow step ${card.step}/${card.steps} ("${card.title}") on ${card.where}? ${card.reason}`,
       options: ["Allow", "Deny"],
       approvalId: card.id,
+      // A sensitive card is the PC's alone to answer; the decision says so on every surface.
+      ...(card.sensitive === true ? { sensitive: true, pcOnly: true } : {}),
       createdAt: card.askedAt,
     });
   }
