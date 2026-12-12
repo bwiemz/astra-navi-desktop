@@ -1159,4 +1159,95 @@ describe("fast voice timers: corrections, fractions, several timers and edits", 
     );
     expect(sauce.cancelledTimers?.map((t) => t.label)).toEqual(["pasta sauce"]);
   });
+
+  it("matches a name for status exactly as it does for cancel and edits", async () => {
+    const { mgr } = await timerRig();
+    await tryHandleFastVoiceCommand("set a 10 minute timer for steak", { timers: mgr });
+    await tryHandleFastVoiceCommand("set a 3 minute timer for tea", { timers: mgr });
+    await tryHandleFastVoiceCommand("set a 7 minute timer for pasta sauce", { timers: mgr });
+
+    const tea = expectMatched(
+      await tryHandleFastVoiceCommand("how much time is left on the tea timer", { timers: mgr }),
+    );
+    expect(tea.reply).toBe("3 minutes left on the tea timer.");
+    const teaPreview = expectMatched(
+      await tryHandleFastVoiceCommand("check the tea timer", { timers: mgr, dryRun: true }),
+    );
+    expect(teaPreview.reply).toContain("3 minutes left on the tea timer.");
+    expect(teaPreview.reply).not.toContain("steak");
+
+    // Whole words of a longer name still match; part of a word never does.
+    const pasta = expectMatched(
+      await tryHandleFastVoiceCommand("check the pasta timer", { timers: mgr }),
+    );
+    expect(pasta.reply).toBe("7 minutes left on the pasta sauce timer.");
+    const ste = expectMatched(
+      await tryHandleFastVoiceCommand("check the ste timer", { timers: mgr }),
+    );
+    expect(ste.reply).toMatch(/^No active timer matching/);
+  });
+
+  it("refuses, with no side effects, timers past the running limit instead of evicting any", async () => {
+    const { mgr, file } = await timerRig();
+    for (let n = 0; n < 31; n += 1) mgr.setTimer(60 * MINUTE, `batch ${n}`);
+    await mgr.flush();
+    const before = mgr.listActive();
+    const diskBefore = await fileText(file);
+
+    // 31 running + 2 asked for > 32: refused whole, nothing set or evicted, preview agrees.
+    const pair = "set a timer for five minutes and another for ten minutes";
+    const dry = expectMatched(await tryHandleFastVoiceCommand(pair, { timers: mgr, dryRun: true }));
+    const live = expectMatched(await tryHandleFastVoiceCommand(pair, { timers: mgr }));
+    expect(live.ok).toBe(false);
+    expect(live.reply).toMatch(/32 timers/);
+    expect(live.reply).toMatch(/31/);
+    expect(live.createdTimers).toBeUndefined();
+    expect(live.timerPlan).toEqual(dry.timerPlan);
+    expect(dry.reply).toBe(`[Dry-run preview] Would reply: ${live.reply}`);
+    expect(mgr.listActive()).toEqual(before);
+    expect(await fileText(file)).toBe(diskBefore);
+
+    // One more fits exactly; the 33rd single timer is refused the same way.
+    const fits = expectMatched(
+      await tryHandleFastVoiceCommand("set a timer for 5 minutes", { timers: mgr }),
+    );
+    expect(fits.ok).toBe(true);
+    expect(mgr.listActive()).toHaveLength(32);
+    const full = mgr.listActive();
+    const refused = expectMatched(
+      await tryHandleFastVoiceCommand("set a timer for 6 minutes", { timers: mgr }),
+    );
+    expect(refused.ok).toBe(false);
+    expect(refused.reply).toMatch(/32 timers/);
+    expect(mgr.listActive()).toEqual(full);
+  });
+
+  it("never evicts a running timer because an overdue one has not been ticked yet", async () => {
+    const dir = await tempDir("astra-timer-cap-");
+    const clock = { now: START };
+    const expired: ActiveVoiceTimer[] = [];
+    const mgr = new FastVoiceTimerManager({
+      file: join(dir, "voice-timers.json"),
+      now: () => clock.now,
+      onExpired: (t) => expired.push(t),
+    });
+    await mgr.start();
+    cleanups.push(async () => mgr.stop());
+    for (let n = 0; n < 31; n += 1) mgr.setTimer(60 * MINUTE, `long ${n}`);
+    mgr.setTimer(10 * MINUTE, "short");
+    // The short one is due by the fake clock; the real scheduler waits up to 30 s, so no tick ran.
+    clock.now += 11 * MINUTE;
+    const longOnes = mgr.listActive().map((t) => t.id);
+    expect(longOnes).toHaveLength(31);
+
+    const res = expectMatched(
+      await tryHandleFastVoiceCommand("set a timer for 5 minutes", { timers: mgr }),
+    );
+    expect(res.ok).toBe(true);
+    const nowActive = new Set(mgr.listActive().map((t) => t.id));
+    expect(longOnes.every((id) => nowActive.has(id))).toBe(true);
+    expect(nowActive.size).toBe(32);
+    // The overdue timer was announced, not dropped in silence.
+    expect(expired.map((t) => t.label)).toEqual(["short"]);
+  });
 });

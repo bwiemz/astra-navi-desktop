@@ -546,6 +546,35 @@ const MAX_TIMER_DURATION_MS = 24 * 60 * 60 * 1000;
 const MIN_TIMER_DURATION_MS = 1_000;
 const TIMER_POLL_CAP_MS = 30_000;
 
+function labelWords(label: string): string[] {
+  return label
+    .toLowerCase()
+    .split(/[\s_-]+/)
+    .filter(Boolean);
+}
+
+/** True when the name's words appear together, as whole words, in the label ("pasta" in "pasta sauce", never "tea" in "steak"). */
+function labelContainsWords(label: string, name: string): boolean {
+  const haystack = labelWords(label);
+  const needle = labelWords(name);
+  if (needle.length === 0) return false;
+  for (let start = 0; start + needle.length <= haystack.length; start += 1) {
+    if (needle.every((word, k) => haystack[start + k] === word)) return true;
+  }
+  return false;
+}
+
+/**
+ * The timers a spoken name means: an exact name first, else those whose name contains its words
+ * as whole words. Status, cancel and edits all match names this one way.
+ */
+function timersNamed(active: readonly ActiveVoiceTimer[], name: string): ActiveVoiceTimer[] {
+  const needle = name.trim().toLowerCase();
+  if (!needle) return [...active];
+  const exact = active.filter((t) => t.label.toLowerCase() === needle);
+  return exact.length > 0 ? exact : active.filter((t) => labelContainsWords(t.label, needle));
+}
+
 export interface FastVoiceTimerManagerOptions {
   /** Path where active timers are durably persisted (`<data>/voice-timers.json`). */
   file: string;
@@ -653,6 +682,9 @@ export class FastVoiceTimerManager {
    * durable disk persistence via `writeFileDurably`.
    */
   setTimer(durationMs: number, rawLabel?: string): ActiveVoiceTimer {
+    // Overdue timers the scheduler has not reached yet still fill slots: fire them (they are due)
+    // before counting, so the cap below never pushes out a timer that is still running.
+    if (this.timers.length >= MAX_ACTIVE_TIMERS) this.tick();
     const clampedMs = Math.max(
       MIN_TIMER_DURATION_MS,
       Math.min(MAX_TIMER_DURATION_MS, Math.round(durationMs)),
@@ -667,6 +699,8 @@ export class FastVoiceTimerManager {
       expiresAt: new Date(now + clampedMs).toISOString(),
     };
     this.timers.push(timer);
+    // Last resort for direct callers only: voice requests are refused before reaching the cap
+    // (`planTimerCommand`), so they never evict a running timer.
     if (this.timers.length > MAX_ACTIVE_TIMERS) {
       this.timers.shift();
     }
@@ -684,8 +718,7 @@ export class FastVoiceTimerManager {
     if (all) {
       toRemove = active;
     } else if (labelQuery && labelQuery.trim()) {
-      const needle = labelQuery.trim().toLowerCase();
-      toRemove = active.filter((t) => t.label.toLowerCase().includes(needle));
+      toRemove = timersNamed(active, labelQuery);
     } else {
       const first = active[0];
       toRemove = first ? [first] : [];
@@ -766,8 +799,7 @@ export class FastVoiceTimerManager {
     const now = this.nowMs();
     let active = this.listActive();
     if (labelQuery && labelQuery.trim()) {
-      const needle = labelQuery.trim().toLowerCase();
-      active = active.filter((t) => t.label.toLowerCase().includes(needle));
+      active = timersNamed(active, labelQuery);
       if (active.length === 0) {
         return `No active timer matching "${labelQuery.trim()}".`;
       }
@@ -1922,24 +1954,6 @@ function whichTimerQuestion(
   return `${candidates.length} timers are running: ${joinSpoken(shown)}. Which one do you mean?`;
 }
 
-function labelWords(label: string): string[] {
-  return label
-    .toLowerCase()
-    .split(/[\s_-]+/)
-    .filter(Boolean);
-}
-
-/** True when the name's words appear together, as whole words, in the label ("pasta" in "pasta sauce", never "tea" in "steak"). */
-function labelContainsWords(label: string, name: string): boolean {
-  const haystack = labelWords(label);
-  const needle = labelWords(name);
-  if (needle.length === 0) return false;
-  for (let start = 0; start + needle.length <= haystack.length; start += 1) {
-    if (needle.every((word, k) => haystack[start + k] === word)) return true;
-  }
-  return false;
-}
-
 /**
  * Finds the one timer a command means: the only one running, or the one it names (an exact name
  * first, else whole words of a longer name). None, or several, change nothing.
@@ -1951,12 +1965,7 @@ function resolveTimerTarget(
   const active = timers.listActive();
   const wanted = labelQuery?.trim() ?? "";
   const needle = wanted.toLowerCase();
-  let candidates = active;
-  if (needle) {
-    const exact = active.filter((t) => t.label.toLowerCase() === needle);
-    candidates =
-      exact.length > 0 ? exact : active.filter((t) => labelContainsWords(t.label, needle));
-  }
+  const candidates = timersNamed(active, wanted);
   const [only] = candidates;
   if (candidates.length === 1 && only) return { timer: only };
   if (!only) {
@@ -1971,6 +1980,14 @@ function resolveTimerTarget(
       candidateIds: candidates.map((t) => t.id),
     },
   };
+}
+
+/** Says plainly why no timer was set when the request would pass the running limit. */
+function timerCapacityReply(running: number, asked: number): string {
+  const room = Math.max(0, MAX_ACTIVE_TIMERS - running);
+  const what = asked === 1 ? "another" : `these ${asked}`;
+  const roomPart = room === 0 ? "" : ` There's room for ${room} more.`;
+  return `Only ${MAX_ACTIVE_TIMERS} timers can run at once and ${running} ${running === 1 ? "is" : "are"} running, so I didn't set ${what}.${roomPart}`;
 }
 
 /** Resolves a timer command against the running timers, without changing anything. */
@@ -1991,9 +2008,17 @@ function planTimerCommand(
   }
   switch (cmd.subcommand) {
     case "set":
-      return { action: "set", timers: [{ durationMs: cmd.durationMs, label: cmd.label }] };
-    case "set_many":
-      return { action: "set", timers: cmd.timers.map((spec) => ({ ...spec })) };
+    case "set_many": {
+      const specs =
+        cmd.subcommand === "set"
+          ? [{ durationMs: cmd.durationMs, label: cmd.label }]
+          : cmd.timers.map((spec) => ({ ...spec }));
+      const running = timers.listActive().length;
+      if (running + specs.length > MAX_ACTIVE_TIMERS) {
+        return { action: "decline", reply: timerCapacityReply(running, specs.length) };
+      }
+      return { action: "set", timers: specs };
+    }
     case "status":
       return { action: "status", labelQuery: cmd.labelQuery };
     case "cancel": {
