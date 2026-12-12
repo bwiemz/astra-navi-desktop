@@ -3,7 +3,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { constants as fsConstants, statSync } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, join, win32 } from "node:path";
+import { posix, win32 } from "node:path";
 import { openNoFollow } from "./noFollowOpen.ts";
 import { isNetworkPath } from "./pathIdentity.ts";
 import { withoutSecrets } from "./secrets.ts";
@@ -158,11 +158,11 @@ function hasControlChars(candidate: string): boolean {
 function isAbsoluteForPlatform(candidate: string, platform: NodeJS.Platform): boolean {
   if (!candidate || hasControlChars(candidate)) return false;
   if (isUncOrNetworkPath(candidate)) return false;
-  return platform === "win32" ? win32.isAbsolute(candidate) : isAbsolute(candidate);
+  return platform === "win32" ? win32.isAbsolute(candidate) : posix.isAbsolute(candidate);
 }
 
 function joinForPlatform(platform: NodeJS.Platform, ...parts: string[]): string {
-  return platform === "win32" ? win32.join(...parts) : join(...parts);
+  return platform === "win32" ? win32.join(...parts) : posix.join(...parts);
 }
 
 function defaultIsRegularFile(candidate: string): boolean {
@@ -193,7 +193,7 @@ export function buildScrubbedProbeEnv(
   out["LANG"] = "C.UTF-8";
   out["LC_ALL"] = "C.UTF-8";
   const tmpVal = env["TMPDIR"];
-  if (typeof tmpVal === "string" && isAbsolute(tmpVal) && !hasControlChars(tmpVal)) {
+  if (typeof tmpVal === "string" && posix.isAbsolute(tmpVal) && !hasControlChars(tmpVal)) {
     out["TMPDIR"] = tmpVal;
   }
   return out;
