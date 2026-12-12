@@ -240,10 +240,19 @@ describe("Phase 4 Cross-Track Integration Wiring", () => {
     const hudMod = (await import(stageHudPath)) as StageHudTestModule;
     const container = win.document.createElement("div");
     win.document.body.appendChild(container);
+    // The undo the chip starts, to wait for all of it: it restores the file first and then
+    // saves the snapshot's record as undone, and a test that ended on the restored file had
+    // its folder removed while that save was still renaming its new copy into place.
+    const undos: Promise<{ ok: boolean; restoredCount: number; message?: string }>[] = [];
     const undoCtrl = hudMod.createLiveUndoChipsController(container, {
-      onUndo: async (snapshotId) => {
-        const res = await snapshotUndo.undo(snapshotId);
-        return { ok: res.ok, restoredCount: res.restoredPaths.length, message: res.error };
+      onUndo: (snapshotId) => {
+        const undoing = snapshotUndo.undo(snapshotId).then((res) => ({
+          ok: res.ok,
+          restoredCount: res.restoredPaths.length,
+          ...(res.error !== undefined ? { message: res.error } : {}),
+        }));
+        undos.push(undoing);
+        return undoing;
       },
     });
     cleanups.push(() => undoCtrl.unmount());
@@ -254,9 +263,9 @@ describe("Phase 4 Cross-Track Integration Wiring", () => {
     expect(btn).not.toBeNull();
     btn?.click();
 
-    await vi.waitFor(async () => {
-      expect(await readFile(targetFile, "utf8")).toBe("original safe text\n");
-    });
+    await vi.waitFor(() => expect(undos).toHaveLength(1));
+    expect(await undos[0]).toEqual({ ok: true, restoredCount: 1 });
+    expect(await readFile(targetFile, "utf8")).toBe("original safe text\n");
   });
 
   it("2. CompanionState.toStagePresenceEnums() stays strictly enum-only (NEVER leaks recentTopic) and main/index.ts uses it", async () => {
@@ -427,7 +436,12 @@ describe("Phase 4 Cross-Track Integration Wiring", () => {
         registeredChannels.push(channel);
       },
     });
-    cleanups.push(() => updater.dispose());
+    cleanups.push(async () => {
+      updater.dispose();
+      // Its boot-health saves run in the background; the folder goes only after they end, or a
+      // late save makes it again (seen on Windows).
+      await updater.controller.whenSaved();
+    });
 
     expect(registeredChannels).toEqual(["updater:status", "updater:check", "updater:restart"]);
 
@@ -448,6 +462,12 @@ describe("Phase 4 Cross-Track Integration Wiring", () => {
     updater.markBootHealthy();
     expect(updater.getStatus().rollback.rollbackRecommended).toBe(false);
     expect(updater.getStatus().rollback.consecutiveRapidCrashes).toBe(0);
+
+    await updater.controller.whenSaved();
+    const saved = JSON.parse(await readFile(join(dir, "updates", "boot-health.json"), "utf8")) as {
+      consecutiveRapidCrashes?: unknown;
+    };
+    expect(saved.consecutiveRapidCrashes).toBe(0);
   });
 
   it("6. LinuxInputRegionController stays strictly input-only (never calls unpadded win.setShape())", () => {

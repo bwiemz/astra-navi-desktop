@@ -927,7 +927,10 @@ describe("PR22 P1 Delegation: Execution-Time Multi-PC Lease Enforcement & Exactl
     await leaseMgr1.ensureLoaded();
 
     const markerFile = join(dir, "execution-count.log");
-    const cmd = `node -e 'require("node:fs").appendFileSync(${JSON.stringify(markerFile)}, "RUN\\n")'`;
+    // Missions run in bash, or in cmd.exe on Windows (runCommand), where `'` quotes nothing:
+    // only double quotes read the same in both, and the file is handed to the script as an
+    // argument rather than written into it.
+    const cmd = `node -e "require('node:fs').appendFileSync(process.argv[1], 'RUN\\n')" "${markerFile}"`;
 
     // Simulated Phone / Station verified completion notification sink across restarts
     const stationCompletions: Mission[] = [];

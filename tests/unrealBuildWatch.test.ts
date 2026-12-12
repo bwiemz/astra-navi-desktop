@@ -361,9 +361,9 @@ async function makeTwoOrbits(prefix: string): Promise<{
     ws: canon(ws),
     mainDir,
     expDir,
-    mainProj: `${mainDir}/Orbit.uproject`,
-    expProj: `${expDir}/Orbit.uproject`,
-    mainCpp: `${mainDir}/Source/Orbit/Thruster.cpp`,
+    mainProj: join(mainDir, "Orbit.uproject"),
+    expProj: join(expDir, "Orbit.uproject"),
+    mainCpp: join(mainDir, "Source", "Orbit", "Thruster.cpp"),
   };
 }
 

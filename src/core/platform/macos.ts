@@ -1,6 +1,6 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { existsSync, lstatSync } from "node:fs";
-import { join } from "node:path";
+import { posix } from "node:path";
 import { promisify } from "node:util";
 import {
   assertAntiCheatBoundary,
@@ -642,7 +642,9 @@ export function findExecutableOnMacOsPath(
     if (!dir || !dir.startsWith("/") || dir.split("/").includes("..")) {
       continue;
     }
-    const candidate = join(dir, name);
+    // A macOS path, joined the POSIX way whatever system makes the plan: the bare `join` is
+    // this machine's, and on Windows named `\opt\homebrew\bin\rec`.
+    const candidate = posix.join(dir, name);
     if (checkExists) {
       if (checkExists(candidate)) return candidate;
       continue;
@@ -690,7 +692,11 @@ export function resolveMacOsAudioCapturePlan(
     deps.validateBinaryPath ??
     ((binPath: string) =>
       validateNativeBinaryPath(binPath, {
-        platform: "darwin",
+        // The file is looked at on this machine's disk (`checkDisk`), so it is judged by this
+        // machine's rules: on a Mac, macOS's. Judged by macOS's elsewhere, a Windows path was
+        // "not absolute", and a Windows file, which keeps no POSIX modes and reads as 0o666,
+        // would have been refused as world-writable.
+        platform: process.platform,
         checkDisk: true,
         rejectSymlinks: true,
         ...(deps.allowedBinaryRoots ? { allowedRoots: deps.allowedBinaryRoots } : {}),

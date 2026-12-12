@@ -1,10 +1,10 @@
-import { existsSync } from "node:fs";
+import { existsSync, promises as fsPromises } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { resolveConfig } from "electron-vite";
 import { build as viteBuild } from "vite";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 /**
  * Permanent P0 guard for Electron `sandbox: true` preload scripts:
@@ -19,6 +19,8 @@ const ROOT = resolve(import.meta.dirname, "..");
 const PRELOAD_SRC_DIR = join(ROOT, "src", "preload");
 const PRELOAD_OUT_DIR = join(ROOT, "out", "preload");
 const EXPECTED_ENTRIES = ["coach.cjs", "index.cjs", "settings.cjs", "subtitles.cjs", "workbench.cjs"];
+/** The files Vite's PostCSS config search asks for in every folder it walks. */
+const POSTCSS_CONFIG_FILE = /^(?:\.postcssrc(?:\.[a-z]+)?|postcss\.config\.[a-z]+)$/;
 
 async function assertSelfContainedPreloadDir(outDir: string, label: string): Promise<void> {
   expect(existsSync(outDir), `${label} directory must exist`).toBe(true);
@@ -76,17 +78,30 @@ describe("Sandboxed Electron preload bundle purity (P0)", () => {
       );
       const preloadCfg = resolved.config?.preload;
       expect(preloadCfg, "electron.vite.config.ts must define a preload build config").toBeDefined();
-      await viteBuild({
-        ...preloadCfg,
-        root: buildRoot,
-        configFile: false,
-        logLevel: "silent",
-        build: {
-          ...preloadCfg?.build,
-          outDir: tempOutDir,
-          emptyOutDir: true,
-        },
-      });
+      // The config gives PostCSS settings, so the build looks for no PostCSS config at all: on
+      // Windows Vite's search for one passes the folder it should stop at and walks up through
+      // the user's profile (the files above stop only Vite's package and workspace searches).
+      const access = vi.spyOn(fsPromises, "access");
+      let looked: string[] = [];
+      try {
+        await viteBuild({
+          ...preloadCfg,
+          root: buildRoot,
+          configFile: false,
+          logLevel: "silent",
+          build: {
+            ...preloadCfg?.build,
+            outDir: tempOutDir,
+            emptyOutDir: true,
+          },
+        });
+      } finally {
+        // Read before the restore, which forgets the calls.
+        looked = access.mock.calls.map(([path]) => String(path));
+        access.mockRestore();
+      }
+      const postcssLookups = looked.filter((path) => POSTCSS_CONFIG_FILE.test(basename(path)));
+      expect(postcssLookups, "the preload build must look for no PostCSS config file").toEqual([]);
       await assertSelfContainedPreloadDir(tempOutDir, "fresh preload build");
     } finally {
       await rm(tempBaseDir, { recursive: true, force: true });

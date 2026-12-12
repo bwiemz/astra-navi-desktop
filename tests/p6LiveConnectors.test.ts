@@ -1081,14 +1081,17 @@ describe("SA-8 Local Obsidian/Markdown VaultRagIndex", () => {
       await expect(index.indexVault(netPath), `Should reject ${netPath}`).rejects.toThrow(VaultSecurityError);
     }
 
-    // Linux NFS/CIFS mount detection via mountTableProvider
+    // Linux NFS/CIFS mount detection via mountTableProvider. A Linux mount table names POSIX
+    // paths, so the vault is named the Linux way wherever this runs; it is refused before any
+    // look at the disk (tests/vaultMountTableByPlatform.test.ts stands in a Windows host).
+    const nfsVault = "/srv/notes/obsidian-vault";
     const nfsIndex = new VaultRagIndex({
       sealedDataDir,
       platform: "linux",
       mountTableProvider: () =>
-        `nas:/exports/notes ${vaultDir} nfs4 rw,relatime 0 0\n/dev/nvme0n1p2 / ext4 rw 0 0\n`,
+        `nas:/exports/notes ${nfsVault} nfs4 rw,relatime 0 0\n/dev/nvme0n1p2 / ext4 rw 0 0\n`,
     });
-    await expect(nfsIndex.indexVault(vaultDir)).rejects.toThrow(/network|NFS|SMB/i);
+    await expect(nfsIndex.indexVault(nfsVault)).rejects.toThrow(/network|NFS|SMB/i);
 
     // 2. Vault root inside or equal to sealed dataDir MUST be refused!
     await expect(index.indexVault(sealedDataDir)).rejects.toThrow(/sealed Astra dataDir/i);

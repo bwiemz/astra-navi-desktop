@@ -14,6 +14,7 @@ import { TraceKeeper } from "../src/core/trace.ts";
 import { VaultRagIndex } from "../src/core/vaultRag.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import type { Wave2Snapshot } from "../src/shared/wave2Control.ts";
+import { createUnavailableWasmtimeProbeStatus } from "../src/shared/wasmPluginSandbox.ts";
 
 const ipcHandlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
 
@@ -177,6 +178,8 @@ describe("Wave 2 Workbench Management UI & IPC (`Extensions & Sync`)", () => {
       localNodeId: "test-workstation",
       platform: "linux",
       probeBwrap: async () => true,
+      // Nor is the host asked for a Wasmtime: a machine without one answers the same.
+      probeWasmtime: async () => createUnavailableWasmtimeProbeStatus("not installed"),
       pluginPins: () => pins,
       isAuthorizedSender: (ev) => ev.sender === authSender,
     });

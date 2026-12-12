@@ -29,6 +29,7 @@ import {
   type LongBuildCompanionUpdate,
 } from "../src/core/unrealBuildWatch.ts";
 import { requireLuajit, shouldRunLuajit } from "./helpers/luajit.ts";
+import { childrenNamed, parseXml } from "./helpers/xmlTree.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -503,30 +504,19 @@ describe("Phase 6 C-8: Multi-IDE Continuity (Neovim LuaJIT, JetBrains, Remote-SS
     const pluginXmlPath = join(jbDir, "src", "main", "resources", "META-INF", "plugin.xml");
     const ktDir = join(jbDir, "src", "main", "kotlin", "app", "astranavi", "idebridge");
 
-    // 1. Real XML validation via python3 xml.etree.ElementTree
-    const xmlSummary = execFileSync(
-      "python3",
-      [
-        "-c",
-        [
-          "import json, sys, xml.etree.ElementTree as ET",
-          "root = ET.parse(sys.argv[1]).getroot()",
-          "deps = [e.text.strip() for e in root.findall('depends')]",
-          "ext = root.find('extensions')",
-          "startup = [e.attrib.get('implementation') for e in ext.findall('postStartupActivity')]",
-          "services = [e.attrib.get('serviceImplementation') for e in ext.findall('projectService')]",
-          "print(json.dumps({'tag': root.tag, 'id': root.findtext('id'), 'deps': deps, 'startup': startup, 'services': services}))",
-        ].join("; "),
-        pluginXmlPath,
-      ],
-      { encoding: "utf8" },
-    );
-    const parsedXml = JSON.parse(xmlSummary) as {
-      tag: string;
-      id: string;
-      deps: string[];
-      startup: string[];
-      services: string[];
+    // 1. Real XML validation: a strict XML 1.0 reader in Node (no python3, which Windows lacks)
+    const xmlRoot = parseXml(readFileSync(pluginXmlPath, "utf8"));
+    const [ext] = childrenNamed(xmlRoot, "extensions");
+    const parsedXml = {
+      tag: xmlRoot.name,
+      id: childrenNamed(xmlRoot, "id")[0]?.text,
+      deps: childrenNamed(xmlRoot, "depends").map((e) => e.text.trim()),
+      startup: ext
+        ? childrenNamed(ext, "postStartupActivity").map((e) => e.attributes.get("implementation"))
+        : [],
+      services: ext
+        ? childrenNamed(ext, "projectService").map((e) => e.attributes.get("serviceImplementation"))
+        : [],
     };
     expect(parsedXml.tag).toBe("idea-plugin");
     expect(parsedXml.id).toBe("app.astranavi.idebridge");
@@ -946,13 +936,16 @@ describe("Phase 6 C-8: Multi-IDE Continuity (Neovim LuaJIT, JetBrains, Remote-SS
       }),
     ).rejects.toThrow(/Refused unmapped or unsafe remote/i);
 
-    // 5. Verify ide-bridge/vscode compiles cleanly with tsc --noEmit
-    const tscBin = join(ROOT, "node_modules", ".bin", process.platform === "win32" ? "tsc.cmd" : "tsc");
-    expect(existsSync(tscBin)).toBe(true);
-    execFileSync(tscBin, ["--noEmit", "-p", join(ROOT, "ide-bridge", "vscode", "tsconfig.json")], {
-      cwd: ROOT,
-      stdio: "pipe",
-    });
+    // 5. Verify ide-bridge/vscode compiles cleanly with tsc --noEmit. TypeScript's own script is
+    // run by this Node: on Windows `.bin` holds `tsc.cmd`, which Node refuses to start without a
+    // shell (EINVAL), and a shell would re-read the arguments.
+    const tscJs = join(ROOT, "node_modules", "typescript", "bin", "tsc");
+    expect(existsSync(tscJs)).toBe(true);
+    execFileSync(
+      process.execPath,
+      [tscJs, "--noEmit", "-p", join(ROOT, "ide-bridge", "vscode", "tsconfig.json")],
+      { cwd: ROOT, stdio: "pipe" },
+    );
   });
 
   it("streams > 25 s AsyncLongBuildTracker builds (Unreal/CMake/CTest/Gradle/Maven) to Phone/Watch MissionInboxStore with secret scrubbing, auto jump-to-error, handsOff cancelAll, and bounded memory", async () => {

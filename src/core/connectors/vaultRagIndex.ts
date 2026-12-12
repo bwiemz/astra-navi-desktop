@@ -1,6 +1,6 @@
 import { constants as fsConstants, readFileSync } from "node:fs";
 import { lstat, readdir, realpath } from "node:fs/promises";
-import { basename, extname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, extname, isAbsolute, join, posix, relative, resolve, win32 } from "node:path";
 import type { ExclusionPolicy } from "../exclusionPolicy.ts";
 import { openNoFollow } from "../noFollowOpen.ts";
 import { isNetworkPath } from "../pathIdentity.ts";
@@ -210,6 +210,17 @@ function decodeMountEscape(raw: string): string {
 }
 
 /**
+ * A path as the mount table check compares it, by the rules of `platform` rather than of the
+ * system this runs on: a Linux mount table names POSIX paths, where `\` is part of a name. On
+ * Windows (only a supplied table) `\` and `/` are one separator and case is ignored.
+ */
+function mountComparable(path: string, platform: NodeJS.Platform): string {
+  const spelled =
+    platform === "win32" ? win32.resolve(path).replace(/\\/g, "/").toLowerCase() : posix.resolve(path);
+  return spelled.replace(/(?<!\/)\/+$/, "") || "/";
+}
+
+/**
  * Checks whether a path is a UNC/SMB/NFS network path (on any platform) or resides under a
  * mounted network filesystem (NFS/CIFS/SMB/SSHFS/WebDAV).
  */
@@ -236,14 +247,14 @@ export function isVaultNetworkOrRemotePath(
     : defaultReadMountTable(platform);
   if (!mountTable) return false;
 
-  const normCandidate = resolve(trimmed).replace(/\\/g, "/").replace(/(?<!\/)\/+$/, "") || "/";
+  const normCandidate = mountComparable(trimmed, platform);
   let bestMountLen = -1;
   let bestFsType = "";
 
   for (const line of mountTable.split(/\r?\n/)) {
     const parts = line.trim().split(/\s+/);
     if (parts.length < 3) continue;
-    const mountPoint = decodeMountEscape(parts[1] ?? "").replace(/(?<!\/)\/+$/, "") || "/";
+    const mountPoint = mountComparable(decodeMountEscape(parts[1] ?? ""), platform);
     const fsType = (parts[2] ?? "").toLowerCase();
     const matches =
       mountPoint === "/"

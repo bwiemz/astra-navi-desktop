@@ -740,6 +740,8 @@ export class AutoUpdaterController {
   private readonly nowMs: () => number;
   private readonly floorStore: UpdateFloorStore | null;
   private readonly unsubInhibitors: () => void;
+  /** Boot-health saves run one after another; this settles once the last one has ended. */
+  private bootSaves: Promise<void> = Promise.resolve();
 
   private phase: AutoUpdaterPhase = "idle";
   private channel: ManagedDistributionChannel;
@@ -800,7 +802,7 @@ export class AutoUpdaterController {
       ...(previousStableVersion !== undefined ? { previousStableVersion } : {}),
     });
     if (this.options.stagingDir) {
-      void this.bootTracker.flush().catch(() => undefined);
+      void this.queueBootSave().catch(() => undefined);
     }
     if (assessment.rollbackRecommended) {
       this.options.onRollbackRecommended?.(assessment);
@@ -812,7 +814,7 @@ export class AutoUpdaterController {
   recordBootCrash(nowMs?: number): RollbackAssessment {
     const assessment = this.bootTracker.recordBootCrash(nowMs);
     if (this.options.stagingDir) {
-      void this.bootTracker.flush().catch(() => undefined);
+      void this.queueBootSave().catch(() => undefined);
     }
     if (assessment.rollbackRecommended) {
       this.options.onRollbackRecommended?.(assessment);
@@ -824,13 +826,29 @@ export class AutoUpdaterController {
   markBootHealthy(): void {
     this.bootTracker.markBootHealthy();
     if (this.options.stagingDir) {
-      void this.bootTracker.flush().catch(() => undefined);
+      void this.queueBootSave().catch(() => undefined);
     }
     this.emitState();
   }
 
   async flushBootHealth(): Promise<void> {
-    await this.bootTracker.flush();
+    await this.queueBootSave();
+  }
+
+  /**
+   * Resolves once every boot-health save started so far has ended, whether it worked or not.
+   * The saves run in the background, so a caller about to delete `stagingDir` waits on this
+   * first; a save still in flight would otherwise make the folder again.
+   */
+  whenSaved(): Promise<void> {
+    return this.bootSaves;
+  }
+
+  /** Saves after any save already queued, so two writes of the same file never overlap. */
+  private queueBootSave(): Promise<void> {
+    const save = this.bootSaves.then(() => this.bootTracker.flush());
+    this.bootSaves = save.catch(() => undefined);
+    return save;
   }
 
   shouldOfferRollback(): RollbackAssessment {

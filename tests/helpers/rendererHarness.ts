@@ -660,25 +660,28 @@ async function loadPage(
     reset.call(node);
   };
 
+  /** Whether `node` hides itself, leaving aside what it is inside. */
+  const shownItself = (node: Element): boolean => {
+    if (node.hasAttribute("hidden")) return false;
+    if (node.tagName === "DIALOG" && !node.hasAttribute("open")) return false;
+    freshStyle(node);
+    if (win.getComputedStyle(node as HTMLElement).display === "none") return false;
+    // A closed <details> shows its <summary> only.
+    const parent = node.parentElement;
+    return !(
+      parent?.tagName === "DETAILS" &&
+      !parent.hasAttribute("open") &&
+      node.tagName !== "SUMMARY"
+    );
+  };
+
   const isShown = (target: Target): boolean => {
     for (
       let node: Element | null = find(target);
       node !== null;
       node = node.parentElement as Element | null
     ) {
-      if (node.hasAttribute("hidden")) return false;
-      if (node.tagName === "DIALOG" && !node.hasAttribute("open")) return false;
-      freshStyle(node);
-      if (win.getComputedStyle(node as HTMLElement).display === "none") return false;
-      // A closed <details> shows its <summary> only.
-      const parent = node.parentElement;
-      if (
-        parent?.tagName === "DETAILS" &&
-        !parent.hasAttribute("open") &&
-        node.tagName !== "SUMMARY"
-      ) {
-        return false;
-      }
+      if (!shownItself(node)) return false;
     }
     return true;
   };
@@ -686,13 +689,18 @@ async function loadPage(
   const shownText = (root: Element): string => {
     if (!isShown(root)) return "";
     const parts: string[] = [];
+    // The walk goes into shown elements only, so each element is judged by itself: what it is
+    // inside was judged on the way down. Judging every element with isShown() judged all its
+    // ancestors again, and the cache reset of each one (up to <html>) made happy-dom work the
+    // styles of the whole chain out afresh: the text of Settings' memory section took 2 s
+    // here, and a page test ran past 60 s on a busy Windows PC.
     const walk = (node: Element): void => {
       for (const child of node.childNodes) {
         if (child.nodeType === 3) parts.push(child.textContent ?? "");
         else if (child.nodeType === 1) {
           const element = child as unknown as Element;
           if (["SCRIPT", "STYLE", "TEMPLATE"].includes(element.tagName)) continue;
-          if (isShown(element)) walk(element);
+          if (shownItself(element)) walk(element);
         }
       }
     };

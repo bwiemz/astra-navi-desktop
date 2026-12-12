@@ -2,12 +2,12 @@ import { execFile, type ChildProcess } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { existsSync, readFileSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { deflateRawSync, gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -33,6 +33,7 @@ import {
   resolveManagedLlamaRuntimeDir,
   selectLlamaGpuPluginArtifact,
   verifyGpuPluginBeforeLoad,
+  type LlamaGpuBackendTargetId,
 } from "../src/core/llamaRuntimeProvisioner.ts";
 import {
   buildManagedLlamaServerArgs,
@@ -79,6 +80,7 @@ import {
   ENTERPRISE_OPENAI_SERVER_PRESETS,
   getOpenAiPresetMetadata,
 } from "../src/shared/openaiPresets.ts";
+import { expectMode } from "./helpers/posixModes.ts";
 
 const execFileAsync = promisify(execFile);
 const ROOT = resolve(import.meta.dirname, "..");
@@ -281,6 +283,58 @@ async function generateSelfSignedCert(
   return { certPem, keyPem, sha256: certDerSha256(der) };
 }
 
+/**
+ * The GPU plugin this machine would provision and load, for the tests that stage one on its own
+ * disk or load one from there. The provisioner stages only the host's own target, and
+ * `ManagedLlamaServerBackend` loads only the host's kind of library: a Linux `.so` (its folder
+ * put first in `LD_LIBRARY_PATH`), a Windows `.dll` (in `PATH`), a macOS `.dylib` (in
+ * `DYLD_FALLBACK_LIBRARY_PATH`). A Linux plugin cannot be staged on a Windows disk: a folder
+ * there is no absolute POSIX path. On Linux these are the values the tests always used.
+ */
+interface HostGpuPlugin {
+  target: LlamaGpuBackendTargetId;
+  /** Where the plugin sits inside its release archive. */
+  archiveEntry: string;
+  libraryPathVar: "LD_LIBRARY_PATH" | "PATH" | "DYLD_FALLBACK_LIBRARY_PATH";
+  delimiter: ":" | ";";
+  /** A llama-server elsewhere on this system, its folder, and a folder already on the variable. */
+  llamaServerPath: string;
+  llamaServerDir: string;
+  existingLibraryDir: string;
+}
+
+const HOST_GPU_PLUGIN: HostGpuPlugin =
+  process.platform === "win32"
+    ? {
+        target: "win-cuda12",
+        archiveEntry: "cuda_v12/ggml-cuda.dll",
+        libraryPathVar: "PATH",
+        delimiter: ";",
+        llamaServerPath: "C:\\llama\\bin\\llama-server.exe",
+        llamaServerDir: "C:\\llama\\bin",
+        existingLibraryDir: "C:\\Windows\\System32",
+      }
+    : process.platform === "darwin"
+      ? {
+          target: "darwin-metal-arm64",
+          archiveEntry: "metal/libggml-metal.dylib",
+          libraryPathVar: "DYLD_FALLBACK_LIBRARY_PATH",
+          delimiter: ":",
+          llamaServerPath: "/opt/llama/bin/llama-server",
+          llamaServerDir: "/opt/llama/bin",
+          existingLibraryDir: "/usr/local/lib",
+        }
+      : {
+          target: "linux-cuda13",
+          archiveEntry: "cuda_v13/libggml-cuda.so",
+          libraryPathVar: "LD_LIBRARY_PATH",
+          delimiter: ":",
+          llamaServerPath: "/opt/llama/bin/llama-server",
+          llamaServerDir: "/opt/llama/bin",
+          existingLibraryDir: "/usr/local/lib",
+        };
+const HOST_GPU_SPEC = LLAMA_GPU_PLUGIN_TARGETS[HOST_GPU_PLUGIN.target];
+
 describe("P5-1.1: GGML_BACKEND_DL=ON Modular llama-server GPU Plugin Provisioner", () => {
   it("enforces zero hidden boot downloads, exposes all 8 per-OS/arch GPU targets, and refuses consentless calls with 0 fetch/disk I/O", async () => {
     expect(LLAMA_RUNTIME_AUTO_DOWNLOAD_ON_BOOT).toBe(false);
@@ -373,33 +427,33 @@ describe("P5-1.1: GGML_BACKEND_DL=ON Modular llama-server GPU Plugin Provisioner
     const enc = new EncryptedStore({ dataDir, passphrase: "p5-gpu-floor-passphrase" });
     const floorStore = new UpdateFloorStore({ encryptedStore: enc, nowMs: () => NOW_VALID });
 
+    // This machine's own target: the plugin is staged on its disk (see HOST_GPU_PLUGIN).
+    const { target, archiveEntry, libraryPathVar } = HOST_GPU_PLUGIN;
+    const { platform, arch, pluginFileName } = HOST_GPU_SPEC;
+
     const pluginBytes = Buffer.from("\x7fELF-fake-libggml-cuda-so-payload-v13");
     const pluginSha = computeSha256Hex(pluginBytes);
-    const tarBytes = buildTestTar([
-      { name: "cuda_v13/libggml-cuda.so", data: pluginBytes },
-    ]);
+    const tarBytes = buildTestTar([{ name: archiveEntry, data: pluginBytes }]);
     const tgzBytes = gzipSync(tarBytes);
     const tgzSha = computeSha256Hex(tgzBytes);
 
-    const artifactUrl =
-      "https://github.com/ggml-org/llama.cpp/releases/download/b5500/llama-gpu-linux-cuda13.tar.gz";
+    const artifactUrl = `https://github.com/ggml-org/llama.cpp/releases/download/b5500/llama-gpu-${target}.tar.gz`;
+    const hostArtifact = (version: string): SignedRuntimeArtifact => ({
+      kind: "llama-server",
+      id: `llama-gpu-${target}`,
+      version,
+      platform,
+      arch,
+      format: "tar.gz",
+      url: artifactUrl,
+      sha256: tgzSha,
+      extractedBinaryPath: archiveEntry,
+      extractedBinarySha256: pluginSha,
+      osSignaturePolicy: "ed25519-only",
+      ...(HOST_GPU_SPEC.manifestGpuBackend ? { gpuBackend: HOST_GPU_SPEC.manifestGpuBackend } : {}),
+    });
     const signedManifest = signRuntimeManifest(
-      makePluginManifest([
-        {
-          kind: "llama-server",
-          id: "llama-gpu-linux-cuda13",
-          version: "b5500",
-          platform: "linux",
-          arch: "x64",
-          format: "tar.gz",
-          url: artifactUrl,
-          sha256: tgzSha,
-          extractedBinaryPath: "cuda_v13/libggml-cuda.so",
-          extractedBinarySha256: pluginSha,
-          osSignaturePolicy: "ed25519-only",
-          gpuBackend: "cuda",
-        },
-      ]),
+      makePluginManifest([hostArtifact("b5500")]),
       privateKeyPem,
     );
 
@@ -413,38 +467,37 @@ describe("P5-1.1: GGML_BACKEND_DL=ON Modular llama-server GPU Plugin Provisioner
 
     const prov = await provisionLlamaGpuPlugin({
       explicitUserConsent: true,
-      target: "linux-cuda13",
+      target,
       signedManifest,
       trustedPublicKeysPem: [publicKeyPem],
       floorStore,
       managedDir,
       dataDir,
-      platform: "linux",
-      arch: "x64",
+      platform,
+      arch,
       nowMs: () => NOW_VALID,
       fetchImpl: fakeFetch,
     });
     expect(prov.ok).toBe(true);
     if (!prov.ok) throw new Error(prov.reason);
 
-    expect(prov.pluginPath.endsWith("/libggml-cuda.so")).toBe(true);
+    expect(prov.pluginPath.endsWith(`${sep}${pluginFileName}`)).toBe(true);
     expect(prov.pluginSha256).toBe(pluginSha);
     expect(prov.archiveSha256).toBe(tgzSha);
     expect(existsSync(join(dataDir, UPDATE_FLOOR_SEALED_FILE))).toBe(true);
     expect(existsSync(join(dataDir, "update-floor.json"))).toBe(false);
 
-    // 0o700 permissions on managed runtime directory
-    const dirStat = await stat(managedDir);
-    expect(dirStat.mode & 0o777).toBe(0o700);
+    // 0o700 permissions on managed runtime directory, where the system keeps modes
+    await expectMode(managedDir, 0o700);
 
     // GGML_BACKEND_PATH MUST be the exact `.so` file — NEVER a directory!
     expect(prov.env["GGML_BACKEND_PATH"]).toBe(prov.pluginPath);
-    expect(prov.env["LD_LIBRARY_PATH"]).toContain(join(managedDir, "linux-cuda13", "b5500"));
+    expect(prov.env[libraryPathVar]).toContain(join(managedDir, target, "b5500"));
 
     // Pre-spawn verification succeeds on clean staged plugin
     const preLoadOk = await verifyGpuPluginBeforeLoad(prov.pluginPath, {
       expectedSha256: pluginSha,
-      platform: "linux",
+      platform,
     });
     expect(preLoadOk.ok).toBe(true);
 
@@ -452,54 +505,36 @@ describe("P5-1.1: GGML_BACKEND_DL=ON Modular llama-server GPU Plugin Provisioner
     await writeFile(prov.pluginPath, Buffer.from("TAMPERED_PLUGIN_BYTES"));
     const preLoadTampered = await verifyGpuPluginBeforeLoad(prov.pluginPath, {
       expectedSha256: pluginSha,
-      platform: "linux",
+      platform,
     });
     expect(preLoadTampered.ok).toBe(false);
     if (!preLoadTampered.ok) expect(preLoadTampered.code).toBe("SHA256_MISMATCH");
 
     // Pre-spawn verification refuses symlink swaps via openNoFollow!
-    const symPath = join(root, "symlinked-libggml-cuda.so");
+    const symPath = join(root, `symlinked-${pluginFileName}`);
     await symlink(prov.pluginPath, symPath);
     const preLoadSym = await verifyGpuPluginBeforeLoad(symPath, {
       expectedSha256: pluginSha,
-      platform: "linux",
+      platform,
     });
     expect(preLoadSym.ok).toBe(false);
     if (!preLoadSym.ok) expect(preLoadSym.code).toBe("SYMLINK_REFUSED");
 
     // Rollback manifest with lower sequenceNumber is rejected by sealed UpdateFloorStore!
     const olderManifest = signRuntimeManifest(
-      makePluginManifest(
-        [
-          {
-            kind: "llama-server",
-            id: "llama-gpu-linux-cuda13",
-            version: "b5400",
-            platform: "linux",
-            arch: "x64",
-            format: "tar.gz",
-            url: artifactUrl,
-            sha256: tgzSha,
-            extractedBinaryPath: "cuda_v13/libggml-cuda.so",
-            extractedBinarySha256: pluginSha,
-            osSignaturePolicy: "ed25519-only",
-            gpuBackend: "cuda",
-          },
-        ],
-        { sequenceNumber: 19 },
-      ),
+      makePluginManifest([hostArtifact("b5400")], { sequenceNumber: 19 }),
       privateKeyPem,
     );
     const rollbackRes = await provisionLlamaGpuPlugin({
       explicitUserConsent: true,
-      target: "linux-cuda13",
+      target,
       signedManifest: olderManifest,
       trustedPublicKeysPem: [publicKeyPem],
       floorStore,
       managedDir,
       dataDir,
-      platform: "linux",
-      arch: "x64",
+      platform,
+      arch,
       nowMs: () => NOW_VALID,
       fetchImpl: fakeFetch,
     });
@@ -631,34 +666,41 @@ describe("P5-1.1: GGML_BACKEND_DL=ON Modular llama-server GPU Plugin Provisioner
     expect(existsSync(join(root, "runtimes-tamper", "win-sycl"))).toBe(false);
 
     // 6. buildDynamicBackendEnv strictly refuses directories, symlinks, non-library files, and UNC paths
+    // The files are on this machine's disk, and only the host's own kind of plugin is looked at
+    // there (see HOST_GPU_PLUGIN): a Linux `.so` with `LD_LIBRARY_PATH` here.
+    const { platform, pluginExtension } = HOST_GPU_SPEC;
+    const { libraryPathVar, delimiter, llamaServerPath, llamaServerDir, existingLibraryDir } =
+      HOST_GPU_PLUGIN;
     const realDir = join(root, "backend-dir");
     await mkdir(realDir, { recursive: true });
-    const fakeSo = join(realDir, "libggml-cuda.so");
-    await writeFile(fakeSo, Buffer.from("elf"));
-    const symSo = join(realDir, "link-cuda.so");
-    await symlink(fakeSo, symSo);
+    const fakeLib = join(realDir, HOST_GPU_SPEC.pluginFileName);
+    await writeFile(fakeLib, Buffer.from("elf"));
+    const symLib = join(realDir, `link-cuda${pluginExtension}`);
+    await symlink(fakeLib, symLib);
 
-    expect(() => buildDynamicBackendEnv({ pluginPath: realDir, platform: "linux" })).toThrow(
-      /exact \.so/i,
+    expect(() => buildDynamicBackendEnv({ pluginPath: realDir, platform })).toThrow(
+      new RegExp(`exact \\${pluginExtension}`, "i"),
     );
-    expect(() =>
-      buildDynamicBackendEnv({ pluginPath: `${realDir}/`, platform: "linux" }),
-    ).toThrow(/never a directory/i);
-    expect(() => buildDynamicBackendEnv({ pluginPath: symSo, platform: "linux" })).toThrow(
+    expect(() => buildDynamicBackendEnv({ pluginPath: `${realDir}/`, platform })).toThrow(
+      /never a directory/i,
+    );
+    expect(() => buildDynamicBackendEnv({ pluginPath: symLib, platform })).toThrow(
       /symlinked GPU plugin/i,
     );
     expect(() =>
       buildDynamicBackendEnv({ pluginPath: "\\\\server\\share\\ggml-cuda.dll", platform: "win32" }),
     ).toThrow(/network\/UNC/i);
 
-    const envLinux = buildDynamicBackendEnv({
-      pluginPath: fakeSo,
-      binaryPath: "/opt/llama/bin/llama-server",
-      platform: "linux",
-      baseEnv: { LD_LIBRARY_PATH: "/usr/local/lib" },
+    const envHost = buildDynamicBackendEnv({
+      pluginPath: fakeLib,
+      binaryPath: llamaServerPath,
+      platform,
+      baseEnv: { [libraryPathVar]: existingLibraryDir },
     });
-    expect(envLinux["GGML_BACKEND_PATH"]).toBe(fakeSo);
-    expect(envLinux["LD_LIBRARY_PATH"]).toBe(`${realDir}:/opt/llama/bin:/usr/local/lib`);
+    expect(envHost["GGML_BACKEND_PATH"]).toBe(fakeLib);
+    expect(envHost[libraryPathVar]).toBe(
+      [realDir, llamaServerDir, existingLibraryDir].join(delimiter),
+    );
 
     const envWin = buildDynamicBackendEnv({
       pluginPath: "C:\\Users\\test\\llama\\ggml-cuda.dll",
@@ -675,7 +717,8 @@ describe("P5-1.1: GGML_BACKEND_DL=ON Modular llama-server GPU Plugin Provisioner
     const dir = await makeTempDir("astra-p5-spawn-plugin-");
     const fakeBin = join(dir, "llama-server");
     const fakeModel = join(dir, "Qwen3.5-9B-Q4_K_M.gguf");
-    const fakePlugin = join(dir, "libggml-cuda.so");
+    // The backend runs on this machine and loads only its kind of library (see HOST_GPU_PLUGIN).
+    const fakePlugin = join(dir, HOST_GPU_SPEC.pluginFileName);
     const pluginBytes = Buffer.from("\x7fELF-clean-cuda-plugin");
     const pluginSha = computeSha256Hex(pluginBytes);
     await writeFile(fakeBin, "#!/bin/sh\n");
@@ -715,7 +758,7 @@ describe("P5-1.1: GGML_BACKEND_DL=ON Modular llama-server GPU Plugin Provisioner
 
     await backend.ensureStarted();
     expect(spawnedEnv?.["GGML_BACKEND_PATH"]).toBe(fakePlugin);
-    expect(spawnedEnv?.["LD_LIBRARY_PATH"]).toContain(dir);
+    expect(spawnedEnv?.[HOST_GPU_PLUGIN.libraryPathVar]).toContain(dir);
     await backend.stop();
 
     // Tamper the plugin on disk -> next ensureStarted MUST refuse BEFORE spawning!
@@ -981,7 +1024,7 @@ describe("P5-1.2: ManagedLlamaServerBackend libmtmd Audio+Vision, Zero-PII Stati
       `${stockPrompt}\n<|im_start|>user\nHello`,
       `${stockPrompt}\nUser: tell me a secret`,
       `${stockPrompt}\nRunning on workstation-42 right now.`,
-      `${stockPrompt}\nPath: /home/brandon/secret.txt`,
+      `${stockPrompt}\nPath: /home/dev/secret.txt`,
     ];
     for (const bad of forbiddenPrompts) {
       const check = validateStaticBasePrefixPrompt(bad, { hostName: "workstation-42" });
@@ -1003,7 +1046,7 @@ describe("P5-1.2: ManagedLlamaServerBackend libmtmd Audio+Vision, Zero-PII Stati
     ).rejects.toThrow(/inside sealed dataDir/i);
 
     const resolvedSlotDir = await resolveStaticBasePrefixCacheDir({ slotCacheDir: slotDir, dataDir });
-    expect((await stat(resolvedSlotDir)).mode & 0o777).toBe(0o700);
+    await expectMode(resolvedSlotDir, 0o700);
 
     // buildManagedLlamaServerArgs omits --slot-save-path by default, emits only when opt-in + verified
     const defaultArgs = buildManagedLlamaServerArgs({
@@ -1557,8 +1600,8 @@ describe("P5-1.5: BootCrashTracker.persist() Fresh-Profile Parent Directory Hygi
 
     expect(existsSync(freshParent)).toBe(true);
     expect(existsSync(freshStateFile)).toBe(true);
-    expect((await stat(freshParent)).mode & 0o777).toBe(0o700);
-    expect((await stat(freshStateFile)).mode & 0o777).toBe(0o600);
+    await expectMode(freshParent, 0o700);
+    await expectMode(freshStateFile, 0o600);
 
     // Reload cleanly from disk on next boot
     const reloaded = new BootCrashTracker({ stateFilePath: freshStateFile, dataDir });
