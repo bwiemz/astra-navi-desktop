@@ -436,7 +436,12 @@ describe("Phase 4 Cross-Track Integration Wiring", () => {
         registeredChannels.push(channel);
       },
     });
-    cleanups.push(() => updater.dispose());
+    cleanups.push(async () => {
+      updater.dispose();
+      // Its boot-health saves run in the background; the folder goes only after they end, or a
+      // late save makes it again (seen on Windows).
+      await updater.controller.whenSaved();
+    });
 
     expect(registeredChannels).toEqual(["updater:status", "updater:check", "updater:restart"]);
 
@@ -457,6 +462,12 @@ describe("Phase 4 Cross-Track Integration Wiring", () => {
     updater.markBootHealthy();
     expect(updater.getStatus().rollback.rollbackRecommended).toBe(false);
     expect(updater.getStatus().rollback.consecutiveRapidCrashes).toBe(0);
+
+    await updater.controller.whenSaved();
+    const saved = JSON.parse(await readFile(join(dir, "updates", "boot-health.json"), "utf8")) as {
+      consecutiveRapidCrashes?: unknown;
+    };
+    expect(saved.consecutiveRapidCrashes).toBe(0);
   });
 
   it("6. LinuxInputRegionController stays strictly input-only (never calls unpadded win.setShape())", () => {
