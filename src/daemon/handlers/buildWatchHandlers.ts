@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { dirname } from "node:path";
+import { dirname, isAbsolute } from "node:path";
 import {
   BuildWatchSupervisor,
   type BuildWatchSupervisorDeps,
@@ -145,6 +145,10 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlerDeps): BuildWatc
     preview: (input) => preview(input),
     approve: async (projectDir) => {
       const { ledger: record } = running();
+      // A relative folder would be approved wherever it happened to resolve later.
+      if (!isAbsolute(projectDir)) {
+        throw new Error("Only a full folder path can be approved for watching.");
+      }
       await record.approveRoot(projectDir);
       await record.approveUbtLog();
     },

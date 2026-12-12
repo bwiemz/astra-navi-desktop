@@ -359,6 +359,54 @@ describe("asking her to watch a build", () => {
     expect(candidates).toEqual([hidden.projectPath]);
   });
 
+  it("ignores a relative project path in UnrealBuildTool's log, wherever the daemon runs", async () => {
+    const r = await rig({ ubtApproved: true });
+    // The file is there relative to the daemon's folder, which is not her workspace: judged
+    // against the workspace, its folder would look approved and the question would be skipped.
+    const daemonCwd = join(r.root, "daemon-cwd");
+    await makeProject(join(daemonCwd, "rel"), "Orbit");
+    await writeFile(join(r.ubtDir, "Log.txt"), ubtHead("rel/Orbit/Orbit.uproject"));
+
+    const before = process.cwd();
+    process.chdir(daemonCwd);
+    try {
+      expect(await readFile("rel/Orbit/Orbit.uproject", "utf8")).toBe("{}\n");
+      const lists = {
+        workspace: r.workspace,
+        approvedRoots: [],
+        ideWorkspaces: [],
+        ubtLogDirs: [r.ubtDir],
+      };
+      expect(await findWatchCandidates(lists)).toEqual([]);
+      expect(await previewBuildWatch({ ...lists, project: "Orbit", ubtLogApproved: true })).toEqual(
+        { kind: "none", name: "Orbit" },
+      );
+      expect(await r.tool(TOOLS.watchBuild)({ project: "Orbit" })).toBe(
+        "I couldn't find an Unreal project called Orbit.",
+      );
+      expect(r.asked).toEqual([]);
+      expect(activeWatches(r)).toEqual([]);
+    } finally {
+      process.chdir(before);
+    }
+  });
+
+  it("never approves a relative folder", async () => {
+    const r = await rig();
+    await makeProject(r.workspace, "Orbit");
+
+    await expect(r.handlers.services().approve("rel/Orbit")).rejects.toThrow(
+      "Only a full folder path can be approved for watching.",
+    );
+    const record = await readFile(join(r.dataDir, "commitments.json"), "utf8").catch(() => "");
+    expect(record).not.toContain("rel/Orbit");
+    // Nothing was approved: UnrealBuildTool's log still needs the user's OK.
+    expect(await r.handlers.preview({ project: "Orbit" })).toMatchObject({
+      kind: "ready",
+      needsUbtApproval: true,
+    });
+  });
+
   it("finds projects up to two folders down, once each", async () => {
     const r = await rig();
     const near = await makeProject(r.workspace, "Near");
