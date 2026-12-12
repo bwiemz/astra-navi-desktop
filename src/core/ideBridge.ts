@@ -18,7 +18,7 @@ import {
 } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, parse, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { writeFileDurably } from "./durableFile.ts";
 import {
@@ -432,6 +432,14 @@ export function decodeFileUriInput(raw: string): string {
   return decoded;
 }
 
+/**
+ * A canonical path names a real file the way the system does: `C:\Users\…` on Windows, as
+ * `join`, `dirname` and the IDE give it, not `C:/Users/…`. The walk itself works on `/`.
+ */
+function withSystemSeparators(path: string): string {
+  return sep === "\\" ? path.replace(/\//g, "\\") : path;
+}
+
 export function resolveCanonicalPathSync(inputPath: string): { path: string; loop: boolean } {
   const clean = decodeFileUriInput(inputPath).replace(/\\/g, "/");
   if (!isAbsolute(clean)) return { path: clean, loop: false };
@@ -489,12 +497,12 @@ export function resolveCanonicalPathSync(inputPath: string): { path: string; loo
     }
     if (st.isSymbolicLink()) {
       hops += 1;
-      if (hops > 64) return { path: candidate, loop: true };
+      if (hops > 64) return { path: withSystemSeparators(candidate), loop: true };
       let rawTarget: string;
       try {
         rawTarget = readlinkSync(candidate);
       } catch {
-        return { path: candidate, loop: true };
+        return { path: withSystemSeparators(candidate), loop: true };
       }
       let targetNorm = rawTarget.replace(/\\/g, "/");
       if (/^\/\/\?\/UNC\//i.test(targetNorm)) {
@@ -536,7 +544,7 @@ export function resolveCanonicalPathSync(inputPath: string): { path: string; loo
     }
   }
 
-  return { path: buildPath(resolvedSegs), loop: false };
+  return { path: withSystemSeparators(buildPath(resolvedSegs)), loop: false };
 }
 
 function normalizeCompare(input: string): string {
