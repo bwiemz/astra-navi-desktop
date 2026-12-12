@@ -201,6 +201,35 @@ export function describeFrom(by: AnsweredFrom): string {
   return by.from === "pc" ? "at the PC" : `on the device "${by.name}"`;
 }
 
+/**
+ * What asking the board to cancel a mission came to. Only `cancelled` means this request
+ * stopped it; a caller must never read any other outcome as "it stopped".
+ * - `cancelled`: stopped for good now, and written down.
+ * - `already_cancelled`: it had been cancelled before; nothing was changed.
+ * - `already_finished`: it had completed; there was nothing left to stop.
+ * - `missing`: the board has no mission with that id.
+ * - `failed`: what was running was halted, but the cancel could not be written down, so it
+ *   is not certain to stay cancelled. Asking again tries to write it down again.
+ */
+export type MissionCancelOutcome =
+  "cancelled" | "already_cancelled" | "already_finished" | "missing" | "failed";
+
+/** A short, plain sentence for a cancel's outcome, for Mission Control and the CLI. */
+export function describeCancelOutcome(outcome: MissionCancelOutcome): string {
+  switch (outcome) {
+    case "cancelled":
+      return "Mission cancelled.";
+    case "already_cancelled":
+      return "Mission was already cancelled.";
+    case "already_finished":
+      return "Mission already finished.";
+    case "missing":
+      return "No mission has that id.";
+    case "failed":
+      return "The mission was halted, but its cancel could not be saved. Try again.";
+  }
+}
+
 export type MissionState =
   /** Made, and waiting for its time or for the card. */
   | "planned"
@@ -1031,6 +1060,12 @@ export class MissionBoard {
   private readonly pendingArtifacts = new Set<Promise<void>>();
   private readonly pendingCleanups = new Set<Promise<void>>();
   private saveChain: Promise<void> = Promise.resolve();
+  /**
+   * Missions cancelled in memory whose cancel has not yet been written down, with whether
+   * that cancel cleared a pending recovery. Nothing about such a cancel is announced until a
+   * save writes it down.
+   */
+  private readonly unsavedCancels = new Map<string, boolean>();
   private disposed = false;
 
   private readonly sealed: SealedDocument | null;
@@ -1050,7 +1085,11 @@ export class MissionBoard {
 
   private notifyPinned(): void {
     try {
-      this.deps.onChanged?.(this.pinnedView());
+      const pinned = this.pinnedView();
+      // A cancel not yet written down is not announced: devices and the inbox would show it
+      // as done. The save that writes it down announces it (see `announceSavedCancels`).
+      if (pinned && this.unsavedCancels.has(pinned.id)) return;
+      this.deps.onChanged?.(pinned);
     } catch {
       // notifying remote viewers must never disrupt the mission board
     }
@@ -1344,6 +1383,8 @@ export class MissionBoard {
 
   private save(): Promise<void> {
     const snapshot = JSON.stringify({ version: 1, missions: this.missions }, null, 2);
+    // Every cancel made so far is in this snapshot: once it is written, they all are.
+    const cancelsCovered = [...this.unsavedCancels.keys()];
     const { file } = this.deps;
     const sealed = this.sealed;
     this.saveChain = this.saveChain
@@ -1351,10 +1392,11 @@ export class MissionBoard {
       .then(async () => {
         if (sealed) {
           await sealed.write(snapshot);
-          return;
+        } else {
+          await mkdir(dirname(file), { recursive: true });
+          await writeFileDurably(file, snapshot);
         }
-        await mkdir(dirname(file), { recursive: true });
-        await writeFileDurably(file, snapshot);
+        this.announceSavedCancels(cancelsCovered);
       });
     return this.saveChain;
   }
@@ -1427,11 +1469,14 @@ export class MissionBoard {
     return copyOf(mission);
   }
 
-  /** Stops the pinned mission from a paired device; refuses if not pinned or already finished. */
+  /**
+   * Stops the pinned mission from a paired device; refuses if not pinned or already finished.
+   * True only when this request cancelled it and that was written down.
+   */
   async cancelPinned(id: string, by: AnsweredFrom): Promise<boolean> {
     const mission = this.missions.find((entry) => entry.id === id);
     if (!mission || !mission.pinnedToDevices) return false;
-    return this.cancel(id, by);
+    return (await this.cancel(id, by)) === "cancelled";
   }
 
   /** Wakes missions waiting on a standing order once that order triggers. */
@@ -1563,13 +1608,23 @@ export class MissionBoard {
     }
   }
 
-  /** Stops a mission for good. A step that is running is stopped. */
-  async cancel(id: string, by: AnsweredFrom = { from: "pc" }): Promise<boolean> {
+  /**
+   * Stops a mission for good. A step that is running is stopped. The outcome says which of
+   * the cases it was (see `MissionCancelOutcome`); asking twice cancels once.
+   */
+  async cancel(id: string, by: AnsweredFrom = { from: "pc" }): Promise<MissionCancelOutcome> {
     const mission = this.missions.find((entry) => entry.id === id);
-    if (!mission || mission.state === "completed" || mission.state === "cancelled") return false;
+    if (!mission) return "missing";
+    if (mission.state === "completed") return "already_finished";
+    if (mission.state === "cancelled") {
+      if (!this.unsavedCancels.has(id)) return "already_cancelled";
+      // An earlier cancel halted it but was not written down: this request writes it down.
+      return (await this.saveCancel(id)) ? "cancelled" : "failed";
+    }
     mission.state = "cancelled";
     mission.finishedAt = this.now().toISOString();
     mission.note = null;
+    // A stop that cannot be written down still stops what is running now.
     this.halt(id);
     let clearedRecovery = false;
     for (const step of mission.steps) {
@@ -1578,16 +1633,40 @@ export class MissionBoard {
       step.pendingRecovery = null;
     }
     this.pushThread(mission, by, "state", `Mission cancelled (${describeFrom(by)}).`);
-    await this.save();
-    if (clearedRecovery) {
-      try {
-        this.deps.onRecoveryCleared?.(id, "cancelled");
-      } catch {
-        // ignore listener failure
+    this.unsavedCancels.set(id, clearedRecovery);
+    // Announced by the save that writes it down, and not before.
+    return (await this.saveCancel(id)) ? "cancelled" : "failed";
+  }
+
+  /**
+   * Tells the recovery listener and paired devices about the cancels a save has just written
+   * down: this request's, or one an earlier save failed to write. Each is told once.
+   */
+  private announceSavedCancels(ids: readonly string[]): void {
+    for (const id of ids) {
+      const clearedRecovery = this.unsavedCancels.get(id);
+      if (clearedRecovery === undefined) continue; // an earlier save already announced it
+      this.unsavedCancels.delete(id);
+      if (clearedRecovery) {
+        try {
+          this.deps.onRecoveryCleared?.(id, "cancelled");
+        } catch {
+          // ignore listener failure
+        }
       }
+      if (this.missions.find((entry) => entry.id === id)?.pinnedToDevices) this.notifyPinned();
     }
-    if (mission.pinnedToDevices) this.notifyPinned();
-    return true;
+  }
+
+  /** Writes a cancel down; false (and a warning) when that could not be done. */
+  private async saveCancel(id: string): Promise<boolean> {
+    try {
+      await this.save();
+      return true;
+    } catch (error) {
+      console.warn(`[missions] the cancel of ${id} could not be written down:`, error);
+      return false;
+    }
   }
 
   /**

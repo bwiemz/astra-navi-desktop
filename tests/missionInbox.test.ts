@@ -4,15 +4,18 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Window, type HTMLButtonElement, type HTMLElement } from "happy-dom";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { FastVoiceTimerManager } from "../src/core/fastVoiceCommands.ts";
 import {
   getDefaultMissionInbox,
   MissionInboxStore,
   setDefaultMissionInbox,
+  type MissionInboxDeps,
   type MissionInboxSnapshot,
+  type MissionInboxStatus,
 } from "../src/core/missionInbox.ts";
+import type { MissionCancelOutcome } from "../src/core/missionPlan.ts";
 import { SnapshotUndoManager } from "../src/core/snapshotUndo.ts";
 import { auditDataDir, textNeedles } from "./helpers/zpDataDir.ts";
 
@@ -393,5 +396,241 @@ describe("MissionInboxStore", () => {
     });
     const taskAfter = inbox.snapshot().items.find((t) => t.taskId === "task-multi-1");
     expect(taskAfter?.nextDecision).toBeNull();
+  });
+});
+
+describe("MissionInboxStore stop: says a task stopped only when that is confirmed", () => {
+  const UNCONFIRMED = `I couldn't confirm "Render" stopped.`;
+
+  /** A temporary inbox holding one running task, "Render", bound to a board mission. */
+  async function renderInbox(
+    deps: Omit<MissionInboxDeps, "file"> = {},
+    status: MissionInboxStatus = "running",
+  ): Promise<{ inbox: MissionInboxStore; file: string; seen: MissionInboxSnapshot[] }> {
+    const dir = await tempDir("astra-inbox-stop-");
+    const file = join(dir, "mission-inbox.json");
+    const inbox = new MissionInboxStore({ file, ...deps });
+    await inbox.upsertTask({
+      taskId: "mission:m-abc123",
+      missionId: "m-abc123",
+      title: "Render",
+      status,
+      progress: "Step 1/3",
+      source: "mission",
+    });
+    const seen: MissionInboxSnapshot[] = [];
+    const unsub = inbox.subscribe((snap) => seen.push(snap));
+    cleanups.push(async () => unsub());
+    return { inbox, file, seen };
+  }
+
+  function quietWarnings(): void {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    cleanups.push(async () => warn.mockRestore());
+  }
+
+  function statusOf(snap: MissionInboxSnapshot): MissionInboxStatus | undefined {
+    return snap.items.find((item) => item.taskId === "mission:m-abc123")?.status;
+  }
+
+  it("answers the reviewer's three cancellation callbacks truthfully (success, false, throw)", async () => {
+    quietWarnings();
+    const confirmed = await renderInbox({ stopMission: () => "cancelled" });
+    const stopped = await confirmed.inbox.stopActiveTask();
+    expect(stopped).toMatchObject({
+      ok: true,
+      taskId: "mission:m-abc123",
+      message: 'Stopped "Render".',
+      stopOutcome: "stopped",
+    });
+    expect(statusOf(confirmed.inbox.snapshot())).toBe("stopped");
+
+    const unconfirmedCallbacks: NonNullable<MissionInboxDeps["stopMission"]>[] = [
+      // A caller still on the old boolean contract: false says nothing about why.
+      () => false as never,
+      () => {
+        throw new Error("mission board unreachable");
+      },
+    ];
+    for (const stopMission of unconfirmedCallbacks) {
+      const { inbox, file, seen } = await renderInbox({ stopMission });
+      const res = await inbox.stopActiveTask();
+      expect(res).toMatchObject({
+        ok: false,
+        taskId: "mission:m-abc123",
+        message: UNCONFIRMED,
+        stopOutcome: "unconfirmed",
+      });
+      // Desktop, phone and the file on disk all keep the task's real status.
+      expect(statusOf(res.snapshot)).toBe("running");
+      expect(statusOf(inbox.snapshot())).toBe("running");
+      expect(seen.map(statusOf)).not.toContain("stopped");
+      expect(inbox.snapshot().items[0]?.stoppedAt).toBeUndefined();
+      await inbox.flush();
+      const reloaded = new MissionInboxStore({ file });
+      await reloaded.load();
+      expect(statusOf(reloaded.snapshot())).toBe("running");
+    }
+  });
+
+  it("maps every board outcome to the truth, marking stopped only for a confirmed cancel", async () => {
+    const cases: {
+      outcome: MissionCancelOutcome;
+      ok: boolean;
+      message: string;
+      stopOutcome: string;
+      status: MissionInboxStatus;
+    }[] = [
+      {
+        outcome: "cancelled",
+        ok: true,
+        message: 'Stopped "Render".',
+        stopOutcome: "stopped",
+        status: "stopped",
+      },
+      {
+        outcome: "already_cancelled",
+        ok: true,
+        message: '"Render" was already stopped.',
+        stopOutcome: "already_stopped",
+        status: "stopped",
+      },
+      {
+        outcome: "already_finished",
+        ok: true,
+        message: '"Render" had already finished.',
+        stopOutcome: "already_finished",
+        status: "completed",
+      },
+      {
+        outcome: "missing",
+        ok: false,
+        message: UNCONFIRMED,
+        stopOutcome: "unconfirmed",
+        status: "running",
+      },
+      {
+        outcome: "failed",
+        ok: false,
+        message: UNCONFIRMED,
+        stopOutcome: "unconfirmed",
+        status: "running",
+      },
+    ];
+    for (const expected of cases) {
+      const { inbox, seen } = await renderInbox({ stopMission: () => expected.outcome });
+      const res = await inbox.stopActiveTask();
+      expect(res, expected.outcome).toMatchObject({
+        ok: expected.ok,
+        message: expected.message,
+        stopOutcome: expected.stopOutcome,
+      });
+      expect(statusOf(inbox.snapshot()), expected.outcome).toBe(expected.status);
+      const item = inbox.snapshot().items[0];
+      expect(item?.stoppedAt !== undefined, expected.outcome).toBe(expected.status === "stopped");
+      if (expected.status !== "stopped") {
+        expect(seen.map(statusOf), expected.outcome).not.toContain("stopped");
+      }
+    }
+  });
+
+  it("reaches the mission's cancel once per stop, and a repeated stop after a lost reply is idempotent", async () => {
+    const cancels: { missionId: string; source?: string; deviceName?: string }[] = [];
+    let localHalts = 0;
+    const { inbox } = await renderInbox({
+      onStopTask: () => {
+        localHalts += 1;
+      },
+      stopMission: (missionId, ctx) => {
+        cancels.push({ missionId, ...ctx });
+        return "cancelled";
+      },
+    });
+
+    const first = await inbox.act({ action: "stop" }, { source: "phone", deviceName: "Pixel 9" });
+    expect(first).toMatchObject({ ok: true, message: 'Stopped "Render".', stopOutcome: "stopped" });
+    expect(cancels).toEqual([{ missionId: "m-abc123", source: "phone", deviceName: "Pixel 9" }]);
+
+    // The phone never got the answer, so the user asks again.
+    const again = await inbox.act({ action: "stop" }, { source: "phone", deviceName: "Pixel 9" });
+    expect(again).toMatchObject({
+      ok: true,
+      taskId: "mission:m-abc123",
+      message: '"Render" was already stopped.',
+      stopOutcome: "already_stopped",
+    });
+    expect(cancels).toHaveLength(1);
+    // Speech and the brain turn are cut on every stop, whatever the task's state.
+    expect(localHalts).toBe(2);
+    expect(inbox.snapshot().lastActionableTaskId).toBe("mission:m-abc123");
+    expect(statusOf(inbox.snapshot())).toBe("stopped");
+  });
+
+  it("does not cancel or relabel a task that had already finished", async () => {
+    let cancels = 0;
+    const { inbox } = await renderInbox(
+      {
+        stopMission: () => {
+          cancels += 1;
+          return "cancelled";
+        },
+      },
+      "completed",
+    );
+    const res = await inbox.stopActiveTask();
+    expect(res).toMatchObject({
+      ok: true,
+      message: '"Render" had already finished.',
+      stopOutcome: "already_finished",
+    });
+    expect(cancels).toBe(0);
+    expect(statusOf(inbox.snapshot())).toBe("completed");
+  });
+
+  it("keeps a mission task's status when there is no way to confirm its cancel", async () => {
+    const { inbox } = await renderInbox({ onStopTask: () => undefined });
+    const res = await inbox.stopActiveTask();
+    expect(res).toMatchObject({ ok: false, message: UNCONFIRMED, stopOutcome: "unconfirmed" });
+    expect(statusOf(inbox.snapshot())).toBe("running");
+  });
+
+  it("lets the board's confirmation decide for a mission task even if the local halt hook throws", async () => {
+    quietWarnings();
+    const { inbox } = await renderInbox({
+      onStopTask: () => {
+        throw new Error("speech engine gone");
+      },
+      stopMission: () => "cancelled",
+    });
+    const res = await inbox.stopActiveTask();
+    expect(res).toMatchObject({ ok: true, message: 'Stopped "Render".', stopOutcome: "stopped" });
+    expect(statusOf(inbox.snapshot())).toBe("stopped");
+  });
+
+  it("marks a task with no outside work stopped as before, unless its halt hook throws", async () => {
+    quietWarnings();
+    const dir = await tempDir("astra-inbox-stop-local-");
+    const plain = new MissionInboxStore({ file: join(dir, "plain.json") });
+    await plain.upsertTask({ taskId: "task-notes", title: "Tidy notes", status: "running" });
+    expect(await plain.stopActiveTask()).toMatchObject({
+      ok: true,
+      message: 'Stopped "Tidy notes".',
+      stopOutcome: "stopped",
+    });
+
+    const broken = new MissionInboxStore({
+      file: join(dir, "broken.json"),
+      onStopTask: () => {
+        throw new Error("brain turn would not stop");
+      },
+    });
+    await broken.upsertTask({ taskId: "task-notes", title: "Tidy notes", status: "running" });
+    const res = await broken.stopActiveTask();
+    expect(res).toMatchObject({
+      ok: false,
+      message: `I couldn't confirm "Tidy notes" stopped.`,
+      stopOutcome: "unconfirmed",
+    });
+    expect(broken.snapshot().items[0]?.status).toBe("running");
   });
 });

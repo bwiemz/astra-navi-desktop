@@ -1458,6 +1458,7 @@ export async function tryHandleFastVoiceCommand(
       };
     }
     // Interrupt active TTS playback and brain turn FIRST, then emit crisp stopped cue!
+    // None of this waits on, or depends on, how the task's cancel turns out.
     ctx.stopSpeaking?.();
     ctx.interruptTurn?.();
     const audioFrame = emitCue("stopped");
@@ -1468,11 +1469,20 @@ export async function tryHandleFastVoiceCommand(
         })
       : undefined;
     const executedAtMs = clock();
-    const reply = inboxResult?.ok ? inboxResult.message : "Stopped.";
+    const stopOutcome = inboxResult?.stopOutcome;
+    const unconfirmed = stopOutcome === "unconfirmed";
+    // A task's message says what its stop came to; with no task, speech is all that stopped.
+    // "Stopped talking" is said only where this path really cut speech.
+    const reply =
+      inboxResult && stopOutcome
+        ? unconfirmed && ctx.stopSpeaking
+          ? `I've stopped talking. ${inboxResult.message}`
+          : inboxResult.message
+        : "Stopped.";
     dispatchShortPhrase(reply, "stopped");
     return {
       matched: true,
-      ok: true,
+      ok: !unconfirmed,
       commandKind: "stop",
       reply,
       earcon: "stopped",

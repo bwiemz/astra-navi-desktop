@@ -526,11 +526,22 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
               : `Nothing was added: mission ${targetId} could not be steered.`;
           }
           if (input.stop) {
-            return services.missions.stop(input.stop) ||
-              services.research?.stop(input.stop) ||
-              (await services.board?.cancel(input.stop))
-              ? `Stopping ${input.stop}.`
-              : `Nothing running has the id ${input.stop}.`;
+            if (services.missions.stop(input.stop) || services.research?.stop(input.stop)) {
+              return `Stopping ${input.stop}.`;
+            }
+            // Only a confirmed cancel is reported as stopping; the rest read as not done.
+            switch (await services.board?.cancel(input.stop)) {
+              case "cancelled":
+                return `Stopping ${input.stop}.`;
+              case "already_cancelled":
+                return `No running mission has the id ${input.stop}: it was already cancelled.`;
+              case "already_finished":
+                return `No running mission has the id ${input.stop}: it had already finished.`;
+              case "failed":
+                return `That failed: mission ${input.stop} was halted, but its cancel could not be saved.`;
+              default:
+                return `Nothing running has the id ${input.stop}.`;
+            }
           }
           const all = services.missions.list();
           const research = services.research?.list() ?? [];

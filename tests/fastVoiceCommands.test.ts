@@ -17,7 +17,8 @@ import {
   type FastVoiceLatencyTelemetry,
 } from "../src/core/fastVoiceCommands.ts";
 import { GameWatch } from "../src/core/gameWatch.ts";
-import { MissionInboxStore } from "../src/core/missionInbox.ts";
+import { MissionInboxStore, type MissionInboxDeps } from "../src/core/missionInbox.ts";
+import type { AnsweredFrom, MissionCancelOutcome } from "../src/core/missionPlan.ts";
 import { SnapshotUndoManager } from "../src/core/snapshotUndo.ts";
 import { DaemonVoice } from "../src/core/voice/daemonVoice.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
@@ -395,6 +396,205 @@ describe("fastVoiceCommands", () => {
 
     // Telemetry buffer captured both invocations
     expect(getFastVoiceTelemetry().length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("says a task stopped only when its cancel is confirmed, cutting speech first either way", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    cleanups.push(async () => warn.mockRestore());
+    const dir = await tempDir("astra-voice-stop-confirmed-");
+    const unconfirmed = `I've stopped talking. I couldn't confirm "Render" stopped.`;
+    // The reviewer's three cancellation callbacks: success, returning false, throwing.
+    const cases: {
+      stopMission: NonNullable<MissionInboxDeps["stopMission"]>;
+      ok: boolean;
+      reply: string;
+      status: string;
+    }[] = [
+      { stopMission: () => "cancelled", ok: true, reply: 'Stopped "Render".', status: "stopped" },
+      { stopMission: () => false as never, ok: false, reply: unconfirmed, status: "running" },
+      {
+        stopMission: () => {
+          throw new Error("mission board unreachable");
+        },
+        ok: false,
+        reply: unconfirmed,
+        status: "running",
+      },
+    ];
+    for (const [index, expected] of cases.entries()) {
+      const events: string[] = [];
+      const inbox = new MissionInboxStore({
+        file: join(dir, `inbox-${index}.json`),
+        stopMission: (missionId, ctx) => {
+          events.push("cancel");
+          return expected.stopMission(missionId, ctx);
+        },
+      });
+      await inbox.upsertTask({
+        taskId: "mission:m-abc123",
+        missionId: "m-abc123",
+        title: "Render",
+        status: "running",
+        source: "mission",
+      });
+      const spoken: string[] = [];
+      const res = await tryHandleFastVoiceCommand("stop", {
+        missionInbox: inbox,
+        stopSpeaking: () => events.push("speech-cut"),
+        interruptTurn: () => events.push("turn-cut"),
+        onAudioFrame: () => events.push("earcon"),
+        speakShortPhrase: (text) => {
+          spoken.push(text);
+        },
+      });
+      if (!res.matched) throw new Error("expected stop match");
+      expect(res.reply, `case ${index}`).toBe(expected.reply);
+      expect(res.ok, `case ${index}`).toBe(expected.ok);
+      expect(res.earcon).toBe("stopped");
+      expect(spoken).toEqual([expected.reply]);
+      // Speech is cut and the cue played before the cancel is even asked, whatever it answers.
+      expect(events).toEqual(["speech-cut", "turn-cut", "earcon", "cancel"]);
+      expect(inbox.snapshot().items[0]?.status, `case ${index}`).toBe(expected.status);
+    }
+  });
+
+  it("does not claim to have stopped talking on a path that cuts no speech", async () => {
+    const dir = await tempDir("astra-voice-stop-nospeech-");
+    const inbox = new MissionInboxStore({
+      file: join(dir, "inbox.json"),
+      stopMission: () => "failed",
+    });
+    await inbox.upsertTask({
+      taskId: "mission:m-abc123",
+      missionId: "m-abc123",
+      title: "Render",
+      status: "running",
+      source: "mission",
+    });
+    const res = await tryHandleFastVoiceCommand("stop", { missionInbox: inbox });
+    if (!res.matched) throw new Error("expected stop match");
+    expect(res.reply).toBe(`I couldn't confirm "Render" stopped.`);
+    expect(res.ok).toBe(false);
+  });
+
+  it("cuts speech without waiting for a slow cancel, and answers a repeated stop truthfully", async () => {
+    const dir = await tempDir("astra-voice-stop-slow-");
+    const events: string[] = [];
+    let release: (outcome: MissionCancelOutcome) => void = () => undefined;
+    let cancelAsked: () => void = () => undefined;
+    const asked = new Promise<void>((resolve) => (cancelAsked = resolve));
+    let cancels = 0;
+    const inbox = new MissionInboxStore({
+      file: join(dir, "inbox.json"),
+      stopMission: () => {
+        cancels += 1;
+        events.push("cancel");
+        cancelAsked();
+        return new Promise<MissionCancelOutcome>((resolve) => (release = resolve));
+      },
+    });
+    await inbox.upsertTask({
+      taskId: "mission:m-abc123",
+      missionId: "m-abc123",
+      title: "Render",
+      status: "running",
+      source: "mission",
+    });
+    const pending = tryHandleFastVoiceCommand("stop", {
+      missionInbox: inbox,
+      stopSpeaking: () => events.push("speech-cut"),
+    });
+    await asked;
+    // The cancel has not answered yet; speech was already cut.
+    expect(events).toEqual(["speech-cut", "cancel"]);
+    expect(inbox.snapshot().items[0]?.status).toBe("running");
+    release("cancelled");
+    const res = await pending;
+    if (!res.matched) throw new Error("expected stop match");
+    expect(res.reply).toBe('Stopped "Render".');
+
+    // The reply was lost; the user says it again.
+    const again = await tryHandleFastVoiceCommand("stop", {
+      missionInbox: inbox,
+      stopSpeaking: () => events.push("speech-cut"),
+    });
+    if (!again.matched) throw new Error("expected stop match");
+    expect(again.reply).toBe('"Render" was already stopped.');
+    expect(again.ok).toBe(true);
+    expect(cancels).toBe(1);
+  });
+
+  it("routes the daemon's inbox stop to the mission board exactly once, credited to the phone", async () => {
+    const root = await tempDir("astra-daemon-stop-once-");
+    const events: string[] = [];
+    const daemon = new AstraDaemon({
+      dataDirOverride: join(root, "data"),
+      workspaceDirOverride: join(root, "workspace"),
+      cacheDirOverride: join(root, "cache"),
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      encryptionPassphrase: "stop-once-test-passphrase",
+      uiBridge: { onVoiceStopSpeaking: () => events.push("speech-cut") },
+    });
+    cleanups.push(() => daemon.stop());
+    await daemon.start();
+    const board = daemon.getMissionBoard();
+    const inbox = daemon.getMissionInbox();
+    if (!board || !inbox) throw new Error("expected the daemon's mission board and inbox");
+
+    const outcomes: Record<string, MissionCancelOutcome> = {
+      "m-abc123": "cancelled",
+      "m-def456": "failed",
+    };
+    const cancels: { id: string; by: AnsweredFrom | undefined }[] = [];
+    vi.spyOn(board, "cancel").mockImplementation(async (id, by) => {
+      events.push("cancel");
+      cancels.push({ id, by });
+      return outcomes[id] ?? "missing";
+    });
+    await inbox.upsertTask({
+      taskId: "mission:m-abc123",
+      missionId: "m-abc123",
+      title: "Render",
+      status: "running",
+      source: "mission",
+    });
+
+    const res = await daemon.handleFastVoiceUtterance("stop", {
+      source: "phone",
+      deviceName: "Pixel 9",
+    });
+    if (!res.matched) throw new Error("expected stop match");
+    expect(res.reply).toBe('Stopped "Render".');
+    expect(cancels).toEqual([{ id: "m-abc123", by: { from: "device", name: "Pixel 9" } }]);
+    expect(events.indexOf("speech-cut")).toBeGreaterThanOrEqual(0);
+    expect(events.indexOf("speech-cut")).toBeLessThan(events.indexOf("cancel"));
+
+    const again = await daemon.handleFastVoiceUtterance("stop", {
+      source: "phone",
+      deviceName: "Pixel 9",
+    });
+    if (!again.matched) throw new Error("expected stop match");
+    expect(again.reply).toBe('"Render" was already stopped.');
+    expect(cancels).toHaveLength(1);
+
+    // A cancel the board could not confirm is not reported, or shown, as a stop.
+    await inbox.upsertTask({
+      taskId: "mission:m-def456",
+      missionId: "m-def456",
+      title: "Encode",
+      status: "running",
+      source: "mission",
+    });
+    const failed = await daemon.handleFastVoiceUtterance("stop", { source: "voice" });
+    if (!failed.matched) throw new Error("expected stop match");
+    expect(failed.reply).toBe(`I've stopped talking. I couldn't confirm "Encode" stopped.`);
+    expect(failed.ok).toBe(false);
+    expect(cancels.at(-1)).toEqual({ id: "m-def456", by: { from: "pc" } });
+    expect(cancels).toHaveLength(2);
+    expect(inbox.snapshot().items.find((item) => item.taskId === "mission:m-def456")?.status).toBe(
+      "running",
+    );
   });
 
   it("handles spoken fast voice commands inside AstraDaemon before any LLM call", async () => {
