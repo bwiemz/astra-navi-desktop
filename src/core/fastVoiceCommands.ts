@@ -2459,13 +2459,15 @@ function orderNamed(
 
 /**
  * Answers a watch command from the supervisor and the standing orders, never the brain. With
- * `dryRun` the reply is worked out from the lists alone and nothing is cancelled.
+ * `dryRun` the reply is worked out from the lists alone and nothing is cancelled. Null when
+ * "stop watching" names nothing of hers, or there is nothing of hers to stop: she can also
+ * keep an eye on the screen, so the brain has it.
  */
 async function runWatchCommand(
   parsed: Extract<ParsedFastVoiceCommand, { kind: "watch" }>,
   ctx: FastVoiceCommandContext,
   dryRun: boolean,
-): Promise<{ reply: string; ok: boolean }> {
+): Promise<{ reply: string; ok: boolean } | null> {
   const refused = (reply: string) => ({ reply, ok: false });
   if (ctx.isScreenLocked?.() === true) {
     return refused("I can't do that while the screen is locked.");
@@ -2478,7 +2480,9 @@ async function runWatchCommand(
     const building = supervisor.describe();
     const titles = orders.map((o) => o.title).join(", ");
     const hasBuilds = supervisor.list().some((w) => w.status !== "ended");
-    if (!hasBuilds && orders.length === 0) return { reply: "I'm not watching anything.", ok: true };
+    if (!hasBuilds && orders.length === 0) {
+      return { reply: "I'm not watching any builds or standing orders.", ok: true };
+    }
     if (orders.length === 0) return { reply: building, ok: true };
     const orderLine = `I'm ${hasBuilds ? "also " : ""}keeping watch on: ${titles}.`;
     return { reply: hasBuilds ? `${building} ${orderLine}` : orderLine, ok: true };
@@ -2493,7 +2497,7 @@ async function runWatchCommand(
 
   if (parsed.target === null) {
     const total = builds.length + orders.length;
-    if (total === 0) return { reply: "I'm not watching anything.", ok: true };
+    if (total === 0) return null;
     if (total > 1) {
       const names = [...builds.map((w) => w.projectName), ...orders.map((o) => o.title)];
       return { reply: `Which one: ${orList(names)}?`, ok: true };
@@ -2504,7 +2508,7 @@ async function runWatchCommand(
       return { reply: stoppedBuild(build.projectName), ok: true };
     }
     const [order] = orders;
-    return order ? stopOrder(order) : { reply: "I'm not watching anything.", ok: true };
+    return order ? stopOrder(order) : null;
   }
 
   const target = parsed.target;
@@ -2521,8 +2525,7 @@ async function runWatchCommand(
     }
   }
   const order = orderNamed(orders, target);
-  if (order) return stopOrder(order);
-  return { reply: `I'm not watching anything called ${target}.`, ok: true };
+  return order ? stopOrder(order) : null;
 }
 
 // ---------- Main zero-LLM fast-path handler ----------
@@ -3032,6 +3035,7 @@ export async function tryHandleFastVoiceCommand(
   // --- 5b. WHAT SHE IS WATCHING / STOP WATCHING ---
   if (parsed.kind === "watch") {
     const outcome = await runWatchCommand(parsed, ctx, dryRun);
+    if (!outcome) return { matched: false };
     const earcon: EarconKind = outcome.ok ? "status" : "stopped";
     const audioFrame = emitCue(earcon);
     const executedAtMs = clock();

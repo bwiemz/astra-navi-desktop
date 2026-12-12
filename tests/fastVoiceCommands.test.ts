@@ -1582,6 +1582,25 @@ describe("fast voice: what she is watching, and stopping a watch", () => {
     return { reply: res.reply, ok: res.ok };
   }
 
+  /** Left to the brain: she may mean the screen she's keeping an eye on, or nothing of hers. */
+  async function leftToTheBrain(
+    utterance: string,
+    ctx: Parameters<typeof tryHandleFastVoiceCommand>[1],
+  ): Promise<void> {
+    const frames: unknown[] = [];
+    const spoken: string[] = [];
+    const res = await tryHandleFastVoiceCommand(utterance, {
+      ...ctx,
+      onAudioFrame: (frame) => frames.push(frame),
+      speakShortPhrase: (reply) => {
+        spoken.push(reply);
+      },
+    });
+    expect(res, utterance).toEqual({ matched: false });
+    expect(frames).toEqual([]);
+    expect(spoken).toEqual([]);
+  }
+
   it("parses every phrase, and leaves nearby phrases alone", () => {
     for (const phrase of [
       "what are you watching",
@@ -1645,8 +1664,9 @@ describe("fast voice: what she is watching, and stopping a watch", () => {
     expect(
       (await say("what are you watching", { buildWatch: none, standingOrders: orders })).reply,
     ).toBe("I'm keeping watch on: the nightly backup, disk space.");
+    // She may still be keeping an eye on the screen: only builds and orders are named.
     expect((await say("are you watching anything", { buildWatch: none })).reply).toBe(
-      "I'm not watching anything.",
+      "I'm not watching any builds or standing orders.",
     );
   });
 
@@ -1686,24 +1706,26 @@ describe("fast voice: what she is watching, and stopping a watch", () => {
     expect(cancel).toHaveBeenLastCalledWith("o1");
     // A fragment of a word is not a match.
     const before = cancel.mock.calls.length;
-    expect((await say("stop watching back", ctx)).reply).toBe(
-      "I'm not watching anything called back.",
-    );
+    await leftToTheBrain("stop watching back", ctx);
     expect(cancel).toHaveBeenCalledTimes(before);
   });
 
-  it("says no match plainly, with the target as spoken", async () => {
-    const { watch } = stubWatch(["Orbit"]);
-    expect((await say("stop watching Zephyr", { buildWatch: watch })).reply).toBe(
-      "I'm not watching anything called Zephyr.",
-    );
+  it("leaves a name that fits no watch to the brain", async () => {
+    const { watch, cancel } = stubWatch(["Orbit"]);
+    const { orders, cancel: cancelOrder } = stubOrders(["disk space"]);
+    const ctx = { buildWatch: watch, standingOrders: orders };
+    for (const phrase of ["stop watching Zephyr", "stop watching me", "stop watching the screen"]) {
+      await leftToTheBrain(phrase, ctx);
+    }
+    expect(cancelOrder).not.toHaveBeenCalled();
+    // The supervisor was asked about the name and found none: nothing was stopped.
+    expect(cancel.mock.calls.map(([name]) => name)).toEqual(["Zephyr", "me", "screen"]);
   });
 
   it("with no name, counts builds and orders together", async () => {
+    // Nothing of hers to stop: it may be the screen, so the brain has it.
     const empty = stubWatch([]);
-    expect((await say("stop watching", { buildWatch: empty.watch })).reply).toBe(
-      "I'm not watching anything.",
-    );
+    await leftToTheBrain("stop watching", { buildWatch: empty.watch });
 
     const onlyOrder = stubOrders(["disk space"]);
     expect(
@@ -1752,9 +1774,7 @@ describe("fast voice: what she is watching, and stopping a watch", () => {
       "Stopped keeping watch on disk space.",
     );
     expect((await say("stop watching", ctx)).reply).toBe("Which one: Orbit, Nova or disk space?");
-    expect((await say("stop watching nothing", ctx)).reply).toBe(
-      "I'm not watching anything called nothing.",
-    );
+    await leftToTheBrain("stop watching nothing", ctx);
     expect(cancel).not.toHaveBeenCalled();
     expect(cancelOrder).not.toHaveBeenCalled();
   });
@@ -1775,6 +1795,6 @@ describe("fast voice: what she is watching, and stopping a watch", () => {
       source: "desktop",
     });
     if (!res.matched) throw new Error("expected a watch match");
-    expect(res.reply).toBe("I'm not watching anything.");
+    expect(res.reply).toBe("I'm not watching any builds or standing orders.");
   });
 });
