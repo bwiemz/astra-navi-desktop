@@ -15,6 +15,7 @@ import {
   type MissionInboxSnapshot,
   type MissionInboxStatus,
 } from "../src/core/missionInbox.ts";
+import type { ApprovalCard } from "../src/core/missionApproval.ts";
 import type { MissionCancelOutcome } from "../src/core/missionPlan.ts";
 import { SnapshotUndoManager } from "../src/core/snapshotUndo.ts";
 import { auditDataDir, textNeedles } from "./helpers/zpDataDir.ts";
@@ -503,11 +504,12 @@ describe("MissionInboxStore stop: says a task stopped only when that is confirme
         status: "completed",
       },
       {
+        // The board holds nothing to cancel: settled, not left "unconfirmed" forever.
         outcome: "missing",
-        ok: false,
-        message: UNCONFIRMED,
-        stopOutcome: "unconfirmed",
-        status: "running",
+        ok: true,
+        message: `"Render" wasn't running any more, so I've marked it stopped.`,
+        stopOutcome: "nothing_running",
+        status: "stopped",
       },
       {
         outcome: "failed",
@@ -632,5 +634,199 @@ describe("MissionInboxStore stop: says a task stopped only when that is confirme
       stopOutcome: "unconfirmed",
     });
     expect(broken.snapshot().items[0]?.status).toBe("running");
+  });
+});
+
+describe("MissionInboxStore stop: a task whose mission is not on the board", () => {
+  /** A step-up card as the browser bridge makes one: its mission id is no board mission. */
+  function stepUpCard(id = "browser-stepup-0a1b2c3d4e5f"): ApprovalCard {
+    return {
+      id,
+      mission: "Browser Action Step-Up",
+      missionId: "browser-step-up",
+      step: 1,
+      steps: 1,
+      title: "Confirm browser submit",
+      where: "this PC",
+      command: "[browser] submit https://example.test/form",
+      reason: "Step-up confirmation required for browser write.",
+      askedAt: "2026-12-11T10:00:00.000Z",
+    };
+  }
+
+  async function stepUpInbox(
+    answerApproval: MissionInboxDeps["answerApproval"],
+  ): Promise<{ inbox: MissionInboxStore; cancels: string[]; answers: unknown[][] }> {
+    const dir = await tempDir("astra-inbox-stop-missing-");
+    const cancels: string[] = [];
+    const answers: unknown[][] = [];
+    const inbox = new MissionInboxStore({
+      file: join(dir, "mission-inbox.json"),
+      stopMission: (missionId) => {
+        cancels.push(missionId);
+        return "missing";
+      },
+      ...(answerApproval
+        ? {
+            answerApproval: (approvalId: string, allowed: boolean, ctx: object) => {
+              answers.push([approvalId, allowed, ctx]);
+              return answerApproval(approvalId, allowed, ctx);
+            },
+          }
+        : {}),
+    });
+    await inbox.syncFromApprovalCard(stepUpCard());
+    return { inbox, cancels, answers };
+  }
+
+  it("declines the step-up approval through the approval path, marks the task stopped, and repeats truthfully", async () => {
+    const { inbox, cancels, answers } = await stepUpInbox(() => true);
+    expect(inbox.snapshot().nextDecision?.approvalId).toBe("browser-stepup-0a1b2c3d4e5f");
+
+    const res = await inbox.stopActiveTask({ source: "voice" });
+    expect(res).toMatchObject({
+      ok: true,
+      taskId: "mission:browser-step-up",
+      message: 'Stopped "Browser Action Step-Up".',
+      stopOutcome: "stopped",
+    });
+    expect(answers).toEqual([["browser-stepup-0a1b2c3d4e5f", false, { source: "voice" }]]);
+    // No live approval is left behind a stopped task.
+    expect(inbox.snapshot().items[0]?.status).toBe("stopped");
+    expect(inbox.snapshot().items[0]?.nextDecision).toBeNull();
+    expect(inbox.snapshot().nextDecision).toBeNull();
+
+    const again = await inbox.stopActiveTask({ source: "voice" });
+    expect(again).toMatchObject({
+      ok: true,
+      message: '"Browser Action Step-Up" was already stopped.',
+      stopOutcome: "already_stopped",
+    });
+    expect(cancels).toEqual(["browser-step-up"]);
+    expect(answers).toHaveLength(1);
+  });
+
+  it("clears an approval that was no longer open and says nothing was running", async () => {
+    const { inbox, answers } = await stepUpInbox(() => false);
+    const res = await inbox.stopActiveTask({ source: "desktop" });
+    expect(res).toMatchObject({
+      ok: true,
+      message: `"Browser Action Step-Up" wasn't running any more, so I've marked it stopped.`,
+      stopOutcome: "nothing_running",
+    });
+    expect(answers).toHaveLength(1);
+    expect(inbox.snapshot().items[0]?.status).toBe("stopped");
+    expect(inbox.snapshot().items[0]?.nextDecision).toBeNull();
+  });
+
+  it("keeps the task and its approval when the approval cannot be declined", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    cleanups.push(async () => warn.mockRestore());
+    const cases: { name: string; answerApproval: MissionInboxDeps["answerApproval"] }[] = [
+      {
+        name: "throws",
+        answerApproval: () => {
+          throw new Error("approval desk unreachable");
+        },
+      },
+      { name: "no approval path", answerApproval: undefined },
+    ];
+    for (const { name, answerApproval } of cases) {
+      const { inbox } = await stepUpInbox(answerApproval);
+      const res = await inbox.stopActiveTask();
+      expect(res, name).toMatchObject({
+        ok: false,
+        message: `I couldn't confirm "Browser Action Step-Up" stopped.`,
+        stopOutcome: "unconfirmed",
+      });
+      expect(inbox.snapshot().items[0]?.status, name).toBe("waiting_decision");
+      expect(inbox.snapshot().nextDecision?.approvalId, name).toBe("browser-stepup-0a1b2c3d4e5f");
+    }
+  });
+
+  it("does not take a phone's refused answer to a PC-only approval as the approval being gone", async () => {
+    const dir = await tempDir("astra-inbox-stop-pconly-");
+    const file = join(dir, "mission-inbox.json");
+    const at = "2026-12-11T10:00:00.000Z";
+    await writeFile(
+      file,
+      JSON.stringify({
+        version: 1,
+        lastActionableTaskId: "mission:m-0f0f0f",
+        updatedAt: at,
+        items: [
+          {
+            taskId: "mission:m-0f0f0f",
+            missionId: "m-0f0f0f",
+            title: "Rotate keys",
+            summary: "",
+            status: "waiting_decision",
+            progress: "Step 1/1",
+            snapshotIds: [],
+            verifiedOutcomes: [],
+            draftOutcomes: [],
+            nextDecision: {
+              id: "approval:pc-only-1",
+              taskId: "mission:m-0f0f0f",
+              kind: "approval",
+              prompt: "Allow step 1/1?",
+              options: ["Allow", "Deny"],
+              approvalId: "pc-only-1",
+              pcOnly: true,
+              createdAt: at,
+            },
+            source: "mission",
+            createdAt: at,
+            updatedAt: at,
+          },
+        ],
+        recoveryProposals: [],
+      }),
+    );
+    const inbox = new MissionInboxStore({
+      file,
+      stopMission: () => "missing",
+      // As the approval desk answers a device about a PC-only card: not settled.
+      answerApproval: () => false,
+    });
+    await inbox.load();
+    const res = await inbox.stopActiveTask({ source: "phone", deviceName: "Pixel 9" });
+    expect(res).toMatchObject({ ok: false, stopOutcome: "unconfirmed" });
+    expect(inbox.snapshot().items[0]?.status).toBe("waiting_decision");
+    expect(inbox.snapshot().items[0]?.nextDecision?.approvalId).toBe("pc-only-1");
+  });
+
+  it("expires recovery proposals for a mission the board no longer holds", async () => {
+    const dir = await tempDir("astra-inbox-stop-recovery-");
+    const inbox = new MissionInboxStore({
+      file: join(dir, "mission-inbox.json"),
+      stopMission: () => "missing",
+    });
+    await inbox.upsertTask({
+      taskId: "mission:m-abc123",
+      missionId: "m-abc123",
+      title: "Render",
+      status: "waiting_decision",
+      source: "mission",
+    });
+    await inbox.proposeHybridRecovery({
+      proposalId: "rec-missing-01",
+      missionId: "m-abc123",
+      taskId: "mission:m-abc123",
+      stepNumber: 1,
+      totalSteps: 2,
+      failedStepTitle: "Encode frames",
+      failureReason: "disk full",
+      proposedStepTitle: "Encode frames to the spare disk",
+      proposedToolName: "run_command",
+      proposedCommandPreview: "encode --out /tmp/spare",
+      recoveryAttempt: 1,
+      maxAttempts: 2,
+    });
+    const res = await inbox.stopActiveTask();
+    expect(res).toMatchObject({ ok: true, stopOutcome: "nothing_running" });
+    expect(inbox.getPendingRecoveryProposals()).toHaveLength(0);
+    expect(inbox.snapshot().items[0]?.nextDecision).toBeNull();
+    expect(inbox.snapshot().items[0]?.status).toBe("stopped");
   });
 });

@@ -173,11 +173,12 @@ export interface MissionInboxUndoReport {
 }
 
 /**
- * What a "stop" came to for the bound task. Only `stopped` and `already_stopped` leave it
- * marked stopped; `unconfirmed` keeps its real status and says so.
+ * What a "stop" came to for the bound task. `stopped`, `already_stopped` and
+ * `nothing_running` (the board held nothing left to cancel) leave it marked stopped;
+ * `unconfirmed` keeps its real status and says so.
  */
 export type MissionInboxStopOutcome =
-  "stopped" | "already_stopped" | "already_finished" | "unconfirmed";
+  "stopped" | "already_stopped" | "already_finished" | "nothing_running" | "unconfirmed";
 
 export interface MissionInboxActResult {
   ok: boolean;
