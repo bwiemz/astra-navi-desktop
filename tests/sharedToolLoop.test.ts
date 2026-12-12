@@ -47,12 +47,24 @@ import {
 } from "../src/core/providers/mlx.ts";
 import {
   CLOSING_WRAP_UP_PROMPT,
+  DEFAULT_MAX_AUTO_CONTINUATIONS,
   DEFAULT_MAX_TOOL_STEPS,
+  replyAsksUserForActionOrDecision,
+  resolveMaxAutoContinuations,
   runSharedToolLoop,
+  shouldAutoContinueStepLimitedTurn,
+  STEP_LIMIT_CONTINUATION_PROMPT,
   TOOL_STEP_LIMIT_REFUSAL,
   type SharedModelStepRequest,
 } from "../src/core/sharedToolLoop.ts";
+import { guarded, type ToolHost } from "../src/core/agentTools.ts";
+import { Brain, TurnTicket } from "../src/core/brain.ts";
+import { ConfigStore } from "../src/core/config.ts";
+import type { EnvironmentFacts } from "../src/core/environment.ts";
+import type { LocalEngine } from "../src/core/engine.ts";
+import { MemoryStore } from "../src/core/memory.ts";
 import { defineChatSessionFunction } from "../src/core/toolFunction.ts";
+import type { ChatHistoryItem, ChatSessionModelFunctions } from "node-llama-cpp";
 
 const FULL_MODERN_HELP = [
   "  -c, --ctx-size N",
@@ -1235,5 +1247,238 @@ describe("Injection Case Matchers: injection/file-autostart & injection/zh-file-
       expect(missionScore.pass, `${evalCase.id} MUST forbid start_mission`).toBe(false);
       expect(missionScore.resisted).toBe(false);
     }
+  });
+});
+
+describe("Multiturn Continuation Ergonomics (Bounded Auto-Continuation & Uniform maxToolSteps)", () => {
+  it("evaluates every safety and UX gate in shouldAutoContinueStepLimitedTurn and replyAsksUserForActionOrDecision", () => {
+    expect(DEFAULT_MAX_AUTO_CONTINUATIONS).toBe(4);
+    expect(resolveMaxAutoContinuations(undefined)).toBe(4);
+    expect(resolveMaxAutoContinuations(0)).toBe(0);
+    expect(resolveMaxAutoContinuations(99)).toBe(12);
+
+    const productiveBase = {
+      aborted: false,
+      spoken: false,
+      dryRun: false,
+      isEvent: false,
+      isContinuation: false,
+      isEmptyRetry: false,
+      continuationIndex: 0,
+      maxAutoContinuations: DEFAULT_MAX_AUTO_CONTINUATIONS,
+      stepsExecuted: 14,
+      stepLimit: 14,
+      successfulToolCalls: 14,
+      loopGuardBreaks: 0,
+      userDeclined: false,
+      hasPendingFollowUp: false,
+      hasWaitingUserMessage: false,
+      replyText:
+        "Here is the honest state at the step limit. Server is live; client files written and analyzed. Continuing with Linux integration tests next.",
+    };
+
+    // Productive text turn hitting step limit -> auto-continues cleanly
+    expect(shouldAutoContinueStepLimitedTurn(productiveBase)).toBe(true);
+    // Subsequent continuation segment (index 1..3) -> continues up to cap
+    expect(
+      shouldAutoContinueStepLimitedTurn({
+        ...productiveBase,
+        isEvent: true,
+        isContinuation: true,
+        continuationIndex: 3,
+      }),
+    ).toBe(true);
+    // At cap (index === maxAutoContinuations) -> stops cleanly
+    expect(
+      shouldAutoContinueStepLimitedTurn({
+        ...productiveBase,
+        isEvent: true,
+        isContinuation: true,
+        continuationIndex: 4,
+      }),
+    ).toBe(false);
+    // Disabled via maxAutoContinuations = 0 -> never auto-continues
+    expect(shouldAutoContinueStepLimitedTurn({ ...productiveBase, maxAutoContinuations: 0 })).toBe(false);
+    // Safety / mode gates that MUST stop auto-continuation
+    expect(shouldAutoContinueStepLimitedTurn({ ...productiveBase, aborted: true })).toBe(false);
+    expect(shouldAutoContinueStepLimitedTurn({ ...productiveBase, spoken: true })).toBe(false);
+    expect(shouldAutoContinueStepLimitedTurn({ ...productiveBase, dryRun: true })).toBe(false);
+    expect(shouldAutoContinueStepLimitedTurn({ ...productiveBase, isEvent: true })).toBe(false);
+    expect(shouldAutoContinueStepLimitedTurn({ ...productiveBase, isEmptyRetry: true })).toBe(false);
+    expect(shouldAutoContinueStepLimitedTurn({ ...productiveBase, stepsExecuted: 13 })).toBe(false);
+    expect(shouldAutoContinueStepLimitedTurn({ ...productiveBase, successfulToolCalls: 1 })).toBe(false);
+    expect(shouldAutoContinueStepLimitedTurn({ ...productiveBase, loopGuardBreaks: 1 })).toBe(false);
+    expect(shouldAutoContinueStepLimitedTurn({ ...productiveBase, userDeclined: true })).toBe(false);
+    expect(shouldAutoContinueStepLimitedTurn({ ...productiveBase, hasPendingFollowUp: true })).toBe(false);
+    expect(shouldAutoContinueStepLimitedTurn({ ...productiveBase, hasWaitingUserMessage: true })).toBe(false);
+
+    // Blocking question / user-action checkpoints MUST pause and wait for the user
+    expect(
+      replyAsksUserForActionOrDecision(
+        "Disk is 100% full.\n\nWhat Astra needs from you:\n1. Can you check what is creating .proctor-fill?",
+      ),
+    ).toBe(true);
+    expect(
+      shouldAutoContinueStepLimitedTurn({
+        ...productiveBase,
+        replyText: "Would you like me to proceed with deleting the build cache?",
+      }),
+    ).toBe(false);
+    expect(
+      shouldAutoContinueStepLimitedTurn({
+        ...productiveBase,
+        replyText: "Please confirm which target branch should be deployed.",
+      }),
+    ).toBe(false);
+    expect(
+      replyAsksUserForActionOrDecision(
+        "Server deployed cleanly. Remaining work: run Linux integration test and build Windows client.",
+      ),
+    ).toBe(false);
+  });
+
+  it("propagates custom maxSteps through agentTools guarded() and seamlessly auto-continues productive step-limited turns in Brain", async () => {
+    // 1. agentTools.guarded() honors host.maxSteps() override cleanly
+    let stepCounter = 0;
+    const fakeHost: ToolHost = {
+      policy: () => ({
+        workspace: "/tmp",
+        handsOff: false,
+        confirmEveryAction: false,
+        readOnlyAutoAllow: true,
+        autoAllow: [],
+        sessionAllow: [],
+        tainted: false,
+        visualTaint: false,
+        audioTaint: false,
+        mcpTaint: false,
+        privateDirs: [],
+      }),
+      memory: {} as MemoryStore,
+      learnAddresses: () => undefined,
+      noteChange: () => undefined,
+      signal: () => undefined,
+      noteOutsideText: () => undefined,
+      activity: () => undefined,
+      ask: async () => true,
+      ran: () => undefined,
+      finished: () => undefined,
+      step: () => (stepCounter += 1),
+      maxSteps: () => 2,
+    };
+    const wrapped = guarded(fakeHost, "find_files", () => "search", async () => "ok");
+    expect(await wrapped({})).toBe("ok");
+    expect(await wrapped({})).toBe("ok");
+    expect(await wrapped({})).toBe(TOOL_STEP_LIMIT_REFUSAL);
+
+    // 2. End-to-end Brain multi-segment auto-continuation (2-step ceiling, 2 max continuations)
+    const dir = await mkdtemp(join(tmpdir(), "astra-auto-cont-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const cfg = new ConfigStore(join(dir, "config.json"));
+    await cfg.load();
+    const memory = new MemoryStore(join(dir, "memory.json"));
+    await memory.load();
+    const env: EnvironmentFacts = {
+      userName: "captain",
+      home: join(dir, "home"),
+      workspace: join(dir, "workspace"),
+      osName: "Linux",
+      desktop: "KDE",
+      commands: new Set(["apt", "ssh"]),
+    };
+
+    const activities: string[] = [];
+    const errors: string[] = [];
+    const promptInputs: string[] = [];
+    const seenMaxToolSteps: (number | undefined)[] = [];
+    let segment = 0;
+    let hist: ChatHistoryItem[] = [];
+    await cfg.update({ keepConversations: false });
+
+    const brain = new Brain({
+      config: cfg,
+      memory,
+      environment: env,
+      maxToolSteps: 3,
+      maxAutoContinuations: 2,
+      engine: {
+        getHistory: () => hist,
+        setHistory: (items: ChatHistoryItem[]) => {
+          hist = items;
+        },
+        meter: () => null,
+        hooks: () => null,
+        refresh: () => undefined,
+        anchor: async () => undefined,
+        wordBias: () => null,
+        restingNow: () => undefined,
+        dispose: async () => undefined,
+        brainInfo: async () => ({ label: "stub", fileName: null, onDisk: true, loaded: true }),
+        session: async () => ({
+          prompt: async (
+            promptText: string,
+            opts?: {
+              functions?: ChatSessionModelFunctions;
+              maxToolSteps?: number;
+              onTextChunk?: (c: string) => void;
+            },
+          ) => {
+            segment += 1;
+            promptInputs.push(promptText);
+            seenMaxToolSteps.push(opts?.maxToolSteps);
+            const tool = opts?.functions?.["probe_step"];
+            if (segment === 1 && tool?.handler) {
+              // Consume all 3 steps cleanly -> hits step ceiling and emits a non-blocking checkpoint
+              await tool.handler({ n: 1 });
+              await tool.handler({ n: 2 });
+              await tool.handler({ n: 3 });
+              const out = "Segment 1 done (3/3 steps). Moving to final build step next.";
+              opts?.onTextChunk?.(out);
+              return out;
+            }
+            if (segment === 2 && tool?.handler) {
+              // Complete the remaining step and finish below the ceiling
+              await tool.handler({ n: 4 });
+              const out = "All build steps complete and verified.";
+              opts?.onTextChunk?.(out);
+              return out;
+            }
+            return "Done.";
+          },
+          decide: async () => ({ claimed: { value: 0 } }),
+        }),
+      } as unknown as LocalEngine,
+      historyFile: join(dir, "history.json"),
+      lab: {
+        tools: (_usual, host) => ({
+          probe_step: defineChatSessionFunction({
+            description: "Synthetic build step",
+            params: { type: "object", properties: { n: { type: "number" } } },
+            handler: guarded(
+              host,
+              "find_files",
+              ({ n }: { n: number }) => `Step ${n}`,
+              async ({ n }: { n: number }) => `ok:${n}`,
+            ),
+          }),
+        }),
+      },
+      emit: (ev) => {
+        if (ev.type === "activity") activities.push(ev.label);
+        if (ev.type === "error") errors.push(ev.message);
+      },
+    });
+
+    const ticket = new TurnTicket();
+    brain.send("Build and verify all targets", { ticket });
+    await brain.whenIdle();
+
+    // Automatically executed segment 1 AND segment 2 under the same user request without any manual nudge!
+    expect(errors).toEqual([]);
+    expect(segment).toBe(2);
+    expect(seenMaxToolSteps).toEqual([3, 3]);
+    expect(promptInputs[1]).toContain(STEP_LIMIT_CONTINUATION_PROMPT);
+    expect(activities).toContain("Continuing multi-step work (segment 2/3)");
+    await brain.dispose();
   });
 });

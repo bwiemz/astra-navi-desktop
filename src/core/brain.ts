@@ -118,6 +118,12 @@ import { ToolRouter, type CompiledWorkflowRouteDescriptor } from "./toolRouter.t
 import { WorkflowRecorder } from "./workflowRecorder.ts";
 import { WorkflowRunner } from "./workflowRunner.ts";
 import {
+  resolveMaxAutoContinuations,
+  resolveMaxToolSteps,
+  shouldAutoContinueStepLimitedTurn,
+  STEP_LIMIT_CONTINUATION_PROMPT,
+} from "./sharedToolLoop.ts";
+import {
   hardenFunctionsForGrammar,
   StreamingJsonParamGuard,
   ToolLoopGuard,
@@ -207,6 +213,10 @@ export interface BrainDeps {
   semanticCache?: SemanticCommandCache;
   /** Optional closed allowlist of user-configured weather towns for MCP10 (`T-1`). */
   weatherAllowedPlaces?: () => readonly string[];
+  /** Optional per-segment tool-step ceiling override (defaults to `DEFAULT_MAX_TOOL_STEPS = 14`). */
+  maxToolSteps?: number;
+  /** Optional cap on bounded automatic continuation segments (`0` disables; defaults to `4`). */
+  maxAutoContinuations?: number;
   /** The record of every tool call. */
   actions?: ActionLog;
   /** Where her own settings, memory and records are kept; she may not touch these unasked. */
@@ -399,6 +409,10 @@ interface QueuedMessage {
   emptyRetry?: boolean;
   /** True when the original empty user turn already succeeded with a tool call. */
   emptyRetryHadTools?: boolean;
+  /** True when queued automatically after a productive turn hit the per-segment step ceiling. */
+  continuation?: boolean;
+  /** 1-based auto-continuation segment index (`1..maxAutoContinuations`). */
+  continuationIndex?: number;
   /** Announcement carrying untrusted external text (e.g. email/notice) requiring quarantine (F6.2). */
   outsideText?: boolean;
   /** Announcement carrying text read off pictures of these windows (her screen watch). */
@@ -1358,7 +1372,7 @@ export class Brain {
 
   /** Stops the current reply and drops what the user had queued behind it. Events still get told. */
   interrupt(): void {
-    this.dropWaiting((message) => !message.event);
+    this.dropWaiting((message) => !message.event || message.continuation === true);
     this.denyAllPending();
     this.abort?.abort();
   }
@@ -2698,7 +2712,8 @@ export class Brain {
       });
       if (signal.aborted) return;
 
-      const host = this.toolHost();
+      const effectiveMaxToolSteps = resolveMaxToolSteps(deps.maxToolSteps);
+      const host = this.toolHost(effectiveMaxToolSteps);
       const mark = message.event
         ? `${EVENT_MARK} `
         : message.spoken
@@ -2723,7 +2738,7 @@ export class Brain {
               ...(await this.createSkillAndWorkflowTools(host, builtInUsual)),
             };
       const everyTool = deps.lab?.tools ? deps.lab.tools(usual, host) : usual;
-      const loopGuard = new ToolLoopGuard();
+      const loopGuard = new ToolLoopGuard({ maxCallsPerTurn: effectiveMaxToolSteps });
       const fitted = await this.fitting(everyTool, message);
       const selectedTools =
         routedOfferedOverride && !message.event
@@ -3134,6 +3149,7 @@ export class Brain {
           }
         },
         functions,
+        maxToolSteps: effectiveMaxToolSteps,
         maxParallelFunctionCalls: 1,
         signal: promptController.signal,
         stopOnAbortSignal: true,
@@ -3351,6 +3367,63 @@ export class Brain {
           correction: true,
           emptyRetry: true,
           emptyRetryHadTools: this.toolsDone > 0,
+          ...(message.taskId !== undefined ? { taskId: message.taskId } : {}),
+          ...(message.ticket ? { ticket: message.ticket } : {}),
+          ...(message.modelOverride ? { modelOverride: message.modelOverride } : {}),
+          ...(message.cloudConsent !== undefined ? { cloudConsent: message.cloudConsent } : {}),
+          ...(message.cloudConsentTarget !== undefined
+            ? { cloudConsentTarget: message.cloudConsentTarget }
+            : {}),
+          ...(message.allowHistoryTransfer !== undefined
+            ? { allowHistoryTransfer: message.allowHistoryTransfer }
+            : {}),
+          ...(message.dryRun !== undefined ? { dryRun: message.dryRun } : {}),
+        });
+      }
+      // Bounded multi-segment auto-continuation: when a productive, non-spoken multi-step
+      // text turn pauses cleanly at the per-segment tool-step ceiling without asking the user
+      // for input or tripping any loop/refusal guard, seamlessly continue the work under the
+      // same ticket/task instead of idling for a manual "Continue" nudge.
+      const maxAutoContinuations = resolveMaxAutoContinuations(deps.maxAutoContinuations);
+      const currentContinuationIndex = message.continuationIndex ?? 0;
+      const hasQueuedContinuationOrFollowUp =
+        followUps.some((followUp) => followUp.correction !== undefined) ||
+        this.backlog.some(
+          (waiting) => waiting.ticket !== undefined && waiting.ticket === message.ticket,
+        );
+      if (
+        shouldAutoContinueStepLimitedTurn({
+          aborted: signal.aborted,
+          spoken: message.spoken,
+          dryRun: turnDryRun,
+          isEvent: message.event,
+          isContinuation: message.continuation === true,
+          isEmptyRetry: message.emptyRetry === true,
+          continuationIndex: currentContinuationIndex,
+          maxAutoContinuations,
+          stepsExecuted: this.steps,
+          stepLimit: effectiveMaxToolSteps,
+          successfulToolCalls: this.toolsDone,
+          loopGuardBreaks: loopGuard.stats().loopBreaks,
+          userDeclined: this.turnRefused,
+          hasPendingFollowUp: hasQueuedContinuationOrFollowUp,
+          hasWaitingUserMessage: this.backlog.some((waiting) => !waiting.event),
+          replyText: this.replyText,
+        })
+      ) {
+        const nextIndex = currentContinuationIndex + 1;
+        this.tracedChecks.push({ found: "stopped", did: "again" });
+        deps.emit({
+          type: "activity",
+          label: `Continuing multi-step work (segment ${nextIndex + 1}/${maxAutoContinuations + 1})`,
+        });
+        this.backlog.unshift({
+          text: STEP_LIMIT_CONTINUATION_PROMPT,
+          spoken: false,
+          event: true,
+          correction: true,
+          continuation: true,
+          continuationIndex: nextIndex,
           ...(message.taskId !== undefined ? { taskId: message.taskId } : {}),
           ...(message.ticket ? { ticket: message.ticket } : {}),
           ...(message.modelOverride ? { modelOverride: message.modelOverride } : {}),
@@ -4421,7 +4494,7 @@ export class Brain {
     return Object.fromEntries(entries) as ChatSessionModelFunctions;
   }
 
-  private toolHost(): ToolHost {
+  private toolHost(maxToolSteps?: number): ToolHost {
     const { deps } = this;
     const mcp = deps.mcp;
     return {
@@ -4682,6 +4755,7 @@ export class Brain {
         this.saidBeforeLastTool = this.replyText.length;
         return (this.steps += 1);
       },
+      ...(maxToolSteps !== undefined ? { maxSteps: () => maxToolSteps } : {}),
     };
   }
 

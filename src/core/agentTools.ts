@@ -366,6 +366,8 @@ export interface ToolHost {
   ): Promise<boolean>;
   /** Counts a tool call in the current reply and returns how many there have been. */
   step(): number;
+  /** Optional per-reply tool-step ceiling override (defaults to `DEFAULT_MAX_TOOL_STEPS`). */
+  maxSteps?(): number;
   /**
    * How many web searches one reply may make. A small model that cannot open a page
    * will otherwise reword the same search until its steps run out. Left out: no limit,
@@ -637,7 +639,8 @@ function gate<Input>(
     const adapt = (msg: string): string => replaceInternalCaptain(msg, userAddr);
     /** Set once the call is known to be going ahead; see the ledger's `lastCall`. */
     let noteAnswer: (answer: string) => void = () => undefined;
-    if (host.step() > MAX_STEPS_PER_REPLY) {
+    const maxSteps = host.maxSteps?.() ?? MAX_STEPS_PER_REPLY;
+    if (host.step() > maxSteps) {
       audit("refused", "refused", "reply step limit reached");
       return TOOL_STEP_LIMIT_REFUSAL;
     }
