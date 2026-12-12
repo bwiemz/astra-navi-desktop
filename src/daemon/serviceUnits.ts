@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { constants as fsConstants, existsSync } from "node:fs";
 import { lstat, mkdir, rm, rmdir, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join, resolve, win32 as win32Path } from "node:path";
+import { dirname, join, posix as posixPath, resolve, win32 as win32Path } from "node:path";
 import { promisify } from "node:util";
 import { writeFileDurably } from "../core/durableFile.ts";
 import { moveFileWithoutOverwriting } from "../core/exportFiles.ts";
@@ -153,6 +153,13 @@ export function resolveDefaultServiceUnitPath(
   return join(homeDir, ".config", "systemd", "user", "astranavi-daemon.service");
 }
 
+/**
+ * A path under the app's folder, written the way the unit's own system writes it: a Windows
+ * unit's entry with `\`, a Linux or macOS unit's with `/`, whichever system makes the unit
+ * (the bare `join` is this machine's, and on Windows wrote `\opt\...\entry.cjs` into a Linux
+ * unit). A folder that is not a path of the unit's system at all is one of this machine's own,
+ * and is joined as this machine joins its paths.
+ */
 function joinForAppRoot(
   platform: ServiceUnitPlatform,
   appRoot: string,
@@ -160,6 +167,9 @@ function joinForAppRoot(
 ): string {
   if (platform === "win32" && /^[A-Za-z]:[\\/]/.test(appRoot)) {
     return win32Path.join(appRoot, ...parts);
+  }
+  if (platform !== "win32" && appRoot.startsWith("/")) {
+    return posixPath.join(appRoot, ...parts);
   }
   return join(appRoot, ...parts);
 }
