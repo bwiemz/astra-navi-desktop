@@ -5,6 +5,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **Memory search no longer slows down with the square of her memories.** The word-match scorer (`MemoryStore.scored`, used by everyday recall) counted how many memories contain a query word again for every memory that matched it. It now counts once per word per search. Results, scores and order are unchanged; on 4,000 short notes that all contain the searched word, a search went from about 137 ms to 4 ms.
 ### Fixed
 
 - **"Stop" only says a task stopped when it did.** The Mission Inbox marked a task stopped and replied `Stopped "<task>".` whatever the cancel returned, even when it failed or threw, and the daemon cancelled the same mission through two hooks. The board's cancel now reports `cancelled`, `already_cancelled`, `already_finished`, `missing` or `failed`; one hook owns the cancel and credits the device that asked; the inbox, the phone and Mission Control show "stopped" only after a confirmed cancel. Otherwise she says `I couldn't confirm "<task>" stopped.` and keeps its real status. A task whose mission the board no longer holds is settled instead of staying stuck: a pending approval for it is declined and it is marked stopped. An approval only the PC may answer stays open when the stop comes from the phone, and she says she couldn't confirm the stop. Speech is still cut at once, without waiting for the cancel.
