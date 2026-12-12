@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as DurableFile from "../src/core/durableFile.ts";
+import { MissionInboxStore } from "../src/core/missionInbox.ts";
 import {
   describeFrom,
   describeMission,
@@ -454,6 +455,56 @@ describe("carrying a mission out", () => {
     expect(cancels.map((entry) => entry.text)).toEqual([
       'Mission cancelled (on the device "Pixel").',
     ]);
+  });
+
+  it("lets a stop settle an inbox task whose mission the board has since let go", async () => {
+    const missions = board();
+    const first = await missions.add(plan([{ command: "render" }]));
+    await until(() => missions.get(first.id)?.state === "completed", "the first mission finishing");
+    const cancels: string[] = [];
+    const inbox = new MissionInboxStore({
+      file: join(dir, "mission-inbox.json"),
+      stopMission: (missionId) => {
+        cancels.push(missionId);
+        return missions.cancel(missionId);
+      },
+    });
+    // Saved while it ran; nothing told the inbox it finished (it was never pinned).
+    await inbox.upsertTask({
+      taskId: `mission:${first.id}`,
+      missionId: first.id,
+      title: "Render",
+      status: "running",
+      source: "mission",
+    });
+    // Thirty newer finished missions, then one more: the board lets the oldest go.
+    for (let index = 0; index <= 30; index += 1) {
+      clock = new Date(clock.getTime() + 1000);
+      const later = await missions.add(plan([{ command: `encode ${index}` }]));
+      if (index < 30) {
+        await until(() => missions.get(later.id)?.state === "completed", `mission ${index}`);
+      }
+    }
+    expect(missions.get(first.id)).toBeNull();
+
+    const res = await inbox.stopActiveTask({ taskId: `mission:${first.id}` });
+    expect(res).toMatchObject({
+      ok: true,
+      message: `"Render" wasn't running any more, so I've marked it stopped.`,
+      stopOutcome: "nothing_running",
+    });
+    expect(inbox.snapshot().items.find((item) => item.missionId === first.id)?.status).toBe(
+      "stopped",
+    );
+
+    const again = await inbox.stopActiveTask({ taskId: `mission:${first.id}` });
+    expect(again).toMatchObject({
+      ok: true,
+      message: '"Render" was already stopped.',
+      stopOutcome: "already_stopped",
+    });
+    expect(cancels).toEqual([first.id]);
+    await inbox.flush();
   });
 
   it("announces a cancel that could not be written down once any later save writes it, and never before", async () => {

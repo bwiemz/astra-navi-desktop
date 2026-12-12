@@ -281,6 +281,8 @@ function stopMessage(title: string, outcome: MissionInboxStopOutcome): string {
       return `"${title}" was already stopped.`;
     case "already_finished":
       return `"${title}" had already finished.`;
+    case "nothing_running":
+      return `"${title}" wasn't running any more, so I've marked it stopped.`;
     case "unconfirmed":
       return `I couldn't confirm "${title}" stopped.`;
   }
@@ -1232,9 +1234,10 @@ export class MissionInboxStore {
    * Stops the exact bound task (`lastActionableTaskId` or explicit `taskId`) and says only
    * what is confirmed. `onStopTask` cuts speech and the brain turn first, whatever follows.
    * A task bound to a mission is marked stopped only when the board confirms the cancel
-   * (`cancelled` or `already_cancelled`); one that had finished is said to have finished. A
-   * task with no outside work is marked stopped once `onStopTask` returns. Anything else
-   * keeps the task's real status on every surface and answers `ok: false`.
+   * (`cancelled` or `already_cancelled`) or holds no such mission (`missing`: see
+   * `settleWithoutMission`); one that had finished is said to have finished. A task with no
+   * outside work is marked stopped once `onStopTask` returns. Anything else keeps the
+   * task's real status on every surface and answers `ok: false`.
    * Keeps `lastActionableTaskId` pointed at this task so an immediate "undo that" rolls it back.
    */
   async stopActiveTask(
@@ -1269,14 +1272,18 @@ export class MissionInboxStore {
     let outcome: MissionInboxStopOutcome;
     if (item.status === "stopped") outcome = "already_stopped";
     else if (item.status === "completed") outcome = "already_finished";
-    else if (item.missionId) outcome = await this.cancelBoundMission(item.missionId, ctx);
+    else if (item.missionId) outcome = await this.cancelBoundMission(item, item.missionId, ctx);
     else outcome = localHaltFailed ? "unconfirmed" : "stopped";
 
     const now = this.nowIso();
     let changed = this.lastActionableTaskId !== item.taskId;
     // Preserve binding to this exact task so "undo that" right after "stop that" acts on it!
     this.lastActionableTaskId = item.taskId;
-    if (outcome === "stopped" || (outcome === "already_stopped" && item.status !== "stopped")) {
+    if (
+      outcome === "stopped" ||
+      outcome === "nothing_running" ||
+      (outcome === "already_stopped" && item.status !== "stopped")
+    ) {
       item.status = "stopped";
       item.stoppedAt = now;
       item.updatedAt = now;
@@ -1304,6 +1311,7 @@ export class MissionInboxStore {
 
   /** Asks the board, through `stopMission` alone, to cancel a task's mission. */
   private async cancelBoundMission(
+    item: MissionInboxItem,
     missionId: string,
     ctx: MissionInboxActionContext,
   ): Promise<MissionInboxStopOutcome> {
@@ -1320,8 +1328,43 @@ export class MissionInboxStore {
     if (outcome === "cancelled") return "stopped";
     if (outcome === "already_cancelled") return "already_stopped";
     if (outcome === "already_finished") return "already_finished";
-    // `missing`, `failed`, or an answer outside the contract (an old boolean): unconfirmed.
+    if (outcome === "missing") return this.settleWithoutMission(item, missionId, ctx);
+    // `failed`, or an answer outside the contract (an old boolean): unconfirmed.
     return "unconfirmed";
+  }
+
+  /**
+   * The board holds no mission by this id: a finished one it has since let go, or an id
+   * that was never a board mission. There is nothing there to cancel, so the task is not
+   * left unstoppable. What can still be live for it is settled first: its recovery
+   * proposals can no longer apply and are expired, and a pending approval is declined
+   * through the approval path, so no open approval is left behind a stopped task. An
+   * approval that cannot be declined from here keeps the stop unconfirmed.
+   */
+  private async settleWithoutMission(
+    item: MissionInboxItem,
+    missionId: string,
+    ctx: MissionInboxActionContext,
+  ): Promise<MissionInboxStopOutcome> {
+    await this.expireRecoveryProposalsForMission(missionId, "mission:missing");
+    const decision = item.nextDecision;
+    if (!decision?.approvalId || decision.resolvedAt) return "nothing_running";
+    // An approval may still be waiting and nothing here can answer it.
+    if (!this.deps.answerApproval) return "unconfirmed";
+    let declined: boolean;
+    try {
+      declined = (await this.deps.answerApproval(decision.approvalId, false, ctx)) === true;
+    } catch (error) {
+      console.warn("[mission-inbox] answerApproval hook failed:", error);
+      return "unconfirmed";
+    }
+    // A device is refused a PC-only approval: not settled is not the same as not open.
+    if (!declined && ctx.source === "phone" && (decision.pcOnly || decision.sensitive)) {
+      return "unconfirmed";
+    }
+    if (item.nextDecision?.id === decision.id) item.nextDecision = null;
+    // Declined now: the step it held is stopped. Not settled: it was no longer open.
+    return declined ? "stopped" : "nothing_running";
   }
 
   /**
