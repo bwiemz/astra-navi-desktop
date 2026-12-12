@@ -692,7 +692,11 @@ export function resolveMacOsAudioCapturePlan(
     deps.validateBinaryPath ??
     ((binPath: string) =>
       validateNativeBinaryPath(binPath, {
-        platform: "darwin",
+        // The file is looked at on this machine's disk (`checkDisk`), so it is judged by this
+        // machine's rules: on a Mac, macOS's. Judged by macOS's elsewhere, a Windows path was
+        // "not absolute", and a Windows file, which keeps no POSIX modes and reads as 0o666,
+        // would have been refused as world-writable.
+        platform: process.platform,
         checkDisk: true,
         rejectSymlinks: true,
         ...(deps.allowedBinaryRoots ? { allowedRoots: deps.allowedBinaryRoots } : {}),
