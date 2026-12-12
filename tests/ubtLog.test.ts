@@ -1,5 +1,5 @@
 import * as fs from "node:fs";
-import { mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -115,9 +115,31 @@ describe("ubtLog", () => {
     const headOnly = head.split("\n").slice(0, 3).join("\n");
     const filler = "Compiling x.cpp\n".repeat((6 * 1024 * 1024) / 16);
     await writeFile(file, `${headOnly}\n${filler}Result: Failed (OtherCompilationError)\n`);
-    const spy = vi.spyOn(fs.promises, "readFile");
+    const size = (await stat(file)).size;
+    const probe = await fs.promises.open(file, "r");
+    const handleProto = Object.getPrototypeOf(probe) as {
+      read: (...args: unknown[]) => Promise<unknown>;
+    };
+    await probe.close();
+    const requested: number[] = [];
+    const originalRead = handleProto.read;
+    const readSpy = vi.spyOn(handleProto, "read").mockImplementation(function (
+      this: unknown,
+      ...args: unknown[]
+    ) {
+      const length = args[2];
+      requested.push(typeof length === "number" ? length : 0);
+      return originalRead.apply(this, args);
+    });
+    const readFileSpy = vi.spyOn(fs.promises, "readFile");
     const run = await readUbtLogFile(file);
-    expect(spy).not.toHaveBeenCalled();
+    expect(readFileSpy).not.toHaveBeenCalled();
+    expect(readSpy).toHaveBeenCalled();
+    expect(size).toBeGreaterThan(6 * 1024 * 1024);
+    expect(requested.reduce((sum, n) => sum + n, 0)).toBeLessThanOrEqual(
+      64 * 1024 + 2 * 1024 * 1024,
+    );
+    expect(Math.max(...requested)).toBeLessThan(size);
     expect(run?.parse.status).toBe("red");
     expect(run?.projectPath).toBe("/home/user/Documents/Unreal Projects/Orbit/Orbit.uproject");
     expect(run?.startedAt).toBe("2026-11-21T03:50:10Z");
