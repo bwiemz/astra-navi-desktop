@@ -86,6 +86,8 @@ interface FakeEditor {
   projectPath: string;
   onBuild: (event: UnrealWatchedBuildEvent) => void;
   stopped: boolean;
+  /** Builds the watcher has not found yet: its `checkNow()` delivers them. */
+  unread: UnrealWatchedBuildEvent[];
 }
 
 interface Harness {
@@ -145,11 +147,16 @@ async function harness(
     publishInbox,
     ubtLogPaths: () => [ubtLog],
     watchEditorLogs: async (projectPath, onBuild) => {
-      const editor: FakeEditor = { projectPath, onBuild, stopped: false };
+      const editor: FakeEditor = { projectPath, onBuild, stopped: false, unread: [] };
       editors.push(editor);
       return {
         stop: () => {
           editor.stopped = true;
+        },
+        checkNow: async () => {
+          const found = editor.unread.splice(0);
+          for (const event of found) editor.onBuild(event);
+          return found;
         },
       };
     },
@@ -1081,5 +1088,118 @@ describe("BuildWatchSupervisor", () => {
     await after.sup.tick();
     expect(after.raise).not.toHaveBeenCalled();
     expect(after.editors).toEqual([]);
+  });
+
+  // Review Focus 2, the editor half: a fix the editor logged during a sleep beats the failure.
+  it("asks the editor watchers to look before a tick, so a fix made during a sleep wins", async () => {
+    const h = await harness();
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+    const id = await startWatching(h, orbit);
+    h.deliver(
+      orbit,
+      await editorEvent(
+        orbit,
+        "Orbit.log",
+        editorLog("09.00.10", "failed", orbit.projectDir),
+        T0 + 10,
+      ),
+    );
+    h.time.now = T0 + 20;
+    await h.sup.tick();
+
+    // The computer slept past the grace period; the editor logged a fix that its watcher has
+    // not found yet when the first tick after the wake comes.
+    const editor = h.editors[0];
+    if (!editor) throw new Error("no editor watcher");
+    editor.unread.push(
+      await editorEvent(
+        orbit,
+        "Orbit_2.log",
+        editorLog("09.00.30", "passed", orbit.projectDir),
+        T0 + 30,
+      ),
+    );
+    h.time.now = T0 + 20 * MINUTE;
+    await h.sup.tick();
+
+    expect(h.raise).not.toHaveBeenCalled();
+    expect(h.ledger.get(id)?.status).toBe("watching");
+    expect(h.holdInDigest.mock.calls.map(([item]) => item.text)).toEqual([
+      "Orbit: a failed build on main was fixed by a later run.",
+    ]);
+  });
+
+  it("does nothing after stop() resolves, even with a tick under way", async () => {
+    const h = await harness();
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+    await startWatching(h, orbit);
+    // The next tick would end the watch and say so at once.
+    await rm(orbit.logsDir, { recursive: true, force: true });
+    h.time.now = T0 + 11 * MINUTE;
+    const update = vi.spyOn(h.ledger, "update");
+    const counts = (): number[] => [
+      h.raise.mock.calls.length,
+      h.holdInDigest.mock.calls.length,
+      h.upsertTask.mock.calls.length,
+      update.mock.calls.length,
+    ];
+
+    const ticking = h.sup.tick();
+    await h.sup.stop();
+    const atStop = counts();
+    await ticking;
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    expect(counts()).toEqual(atStop);
+  });
+
+  it("drops a build found while it is stopping", async () => {
+    const h = await harness({ ubtApproved: true });
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+    const id = await startWatching(h, orbit);
+    await writeUbtLog(
+      h.ubtLog,
+      ubtLines(orbit.projectPath, { started: "2026-12-11T09:05:00Z", outcome: "failed" }),
+      T0 + 5_000,
+    );
+    // The stop lands between finding the log changed and reading it.
+    let stopping: Promise<void> | null = null;
+    ubtHooks.beforeRead = async () => {
+      stopping ??= h.sup.stop();
+    };
+
+    await h.sup.tick();
+    await stopping;
+
+    expect(stopping).not.toBeNull();
+    expect(h.noteBuildResult).not.toHaveBeenCalled();
+    expect(h.ledger.get(id)?.history).toEqual([]);
+  });
+
+  it("does nothing after stop() resolves when it lands during start()", async () => {
+    const root = await tempRoot();
+    const before = await harness({ root });
+    const orbit = await makeProject(root, "Orbit");
+    const comet = await makeProject(root, "Comet");
+    await before.sup.start();
+    await startWatching(before, orbit);
+    await startWatching(before, comet, new Date(T0 + HOUR));
+    await before.sup.stop();
+
+    // Comet ran out while she was off: a start would close it and keep its end line.
+    const after = await harness({ root, ledgerFile: before.ledgerFile, now: T0 + 2 * HOUR });
+    const update = vi.spyOn(after.ledger, "update");
+    const starting = after.sup.start();
+    await after.sup.stop();
+    await starting;
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    expect(after.editors).toEqual([]);
+    expect(after.holdInDigest).not.toHaveBeenCalled();
+    expect(after.upsertTask).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
   });
 });

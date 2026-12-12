@@ -65,7 +65,7 @@ export interface BuildWatchSupervisorDeps {
   watchEditorLogs?(
     projectPath: string,
     onBuild: (event: UnrealWatchedBuildEvent) => void,
-  ): Promise<{ stop(): void }>;
+  ): Promise<EditorLogWatch>;
   now?(): number;
   platform?: NodeJS.Platform;
   /** Default `GRACE_MS`. */
@@ -94,6 +94,16 @@ export type WatchStartOutcome =
 export type WatchCancelOutcome =
   | { ok: true; commitment: Commitment }
   | { ok: false; reason: "none" | "ambiguous"; names: string[] };
+
+/** One project's editor log watcher. */
+export interface EditorLogWatch {
+  stop(): void;
+  /**
+   * Looks at the logs now and delivers any build found before it settles. A re-check asks first,
+   * so a fix logged while the computer slept is applied before a failure is told.
+   */
+  checkNow?(): Promise<unknown>;
+}
 
 export interface WatchSummary {
   id: string;
@@ -136,7 +146,7 @@ interface WatchRuntime {
   branch: string | null;
   /** The latest time one of its sources could be read. */
   sourceSeenAt: number | null;
-  editor: { stop(): void } | null;
+  editor: EditorLogWatch | null;
   editorStarting: Promise<void> | null;
   /** The UnrealBuildTool runs already in the log when it began are marked seen. */
   ubtBaselined: boolean;
@@ -190,6 +200,8 @@ export class BuildWatchSupervisor {
     if (this.phase !== "idle") return;
     this.phase = "running";
     await this.ledger.load();
+    // Stopped while loading: nothing is resumed.
+    if (this.phase !== "running") return;
     await this.enqueue(() => this.resumeAll());
     if (this.phase !== "running") return;
     this.tickTimer = setInterval(() => {
@@ -207,8 +219,13 @@ export class BuildWatchSupervisor {
     this.ubtTimer = null;
     for (const rt of this.runtimes.values()) this.stopEditor(rt);
     await Promise.all([...this.runtimes.values()].map((rt) => rt.editorStarting));
-    await this.queue;
+    // A pass feeds the queue, so it goes first; then the queue, until no step adds another.
     await this.ubtLock;
+    let drained: Promise<void>;
+    do {
+      drained = this.queue;
+      await drained;
+    } while (drained !== this.queue);
     await this.ledger.flush();
   }
 
@@ -291,7 +308,26 @@ export class BuildWatchSupervisor {
   async tick(): Promise<void> {
     if (this.phase !== "running") return;
     await this.pollUbt();
+    await this.checkEditors();
+    if (this.phase !== "running") return;
     await this.enqueue(() => this.tickStep()).catch(() => undefined);
+  }
+
+  /** Has each editor watcher look now: a build it finds is queued ahead of the tick step. */
+  private async checkEditors(): Promise<void> {
+    await Promise.all(
+      [...this.runtimes].map(async ([id, rt]) => {
+        const editor = rt.editor;
+        if (rt.ended || !editor?.checkNow) return;
+        const warnKey = `editor-check:${id}`;
+        try {
+          await editor.checkNow();
+          this.warned.delete(warnKey);
+        } catch (error) {
+          this.warnOnce(warnKey, "could not check the editor logs", error);
+        }
+      }),
+    );
   }
 
   // ---------- The queue ----------
@@ -316,6 +352,7 @@ export class BuildWatchSupervisor {
   // ---------- Steps (each runs inside the queue) ----------
 
   private async resumeAll(): Promise<void> {
+    if (this.phase !== "running") return;
     const now = this.now();
     // Lines owed by watches that had already ended: read out with the digest, never aloud.
     for (const c of this.ledger.list({ active: false })) {
@@ -416,6 +453,8 @@ export class BuildWatchSupervisor {
   }
 
   private async applyResult(id: string, input: ResultInput): Promise<void> {
+    // Found just before a stop: dropped, so nothing is written or said after it.
+    if (this.phase !== "running") return;
     const c = this.ledger.get(id);
     if (!c || c.status === "ended") return;
     const rt = this.runtimeFor(id);
@@ -435,10 +474,12 @@ export class BuildWatchSupervisor {
   }
 
   private async tickStep(): Promise<void> {
+    if (this.phase !== "running") return;
     const now = this.now();
     const interruptible = this.isInterruptible();
     const ubtReadable = this.ledger.ubtLogApproved() && this.ubtReadable;
     for (const c of this.ledger.list({ active: true })) {
+      if (this.phase !== "running") return;
       const rt = this.runtimeFor(c.id);
       if (ubtReadable || (await isDirectory(c.subject.logsDir))) rt.sourceSeenAt = now;
       const step = onTick(parsePolicyState(c.policy), this.policyWatch(c), {
@@ -451,6 +492,7 @@ export class BuildWatchSupervisor {
     }
     // An ended watch can still owe its end or lost-source line until it is told.
     for (const c of this.ledger.list({ active: false })) {
+      if (this.phase !== "running") return;
       const state = parsePolicyState(c.policy);
       if (!state.pendingTell) continue;
       const step = onTick(state, this.policyWatch(c), { now, interruptible, sourceSeenAt: null });
@@ -621,7 +663,7 @@ export class BuildWatchSupervisor {
   private watchEditorLogs(
     projectPath: string,
     onBuild: (event: UnrealWatchedBuildEvent) => void,
-  ): Promise<{ stop(): void }> {
+  ): Promise<EditorLogWatch> {
     if (this.deps.watchEditorLogs) return this.deps.watchEditorLogs(projectPath, onBuild);
     return watchNextBuild({
       projectPath,
@@ -762,6 +804,7 @@ export class BuildWatchSupervisor {
 
   /** A run for no watched project, or of no outcome, is dropped here and never written anywhere. */
   private takeUbtRun(run: UbtRun, mtimeMs: number): void {
+    if (this.phase !== "running") return;
     const outcome = outcomeOf(run.parse.status);
     if (!outcome || !run.projectPath) return;
     const c = this.ledger.findActiveByProject(run.projectPath, this.platform);
