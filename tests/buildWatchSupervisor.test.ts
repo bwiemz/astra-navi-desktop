@@ -773,6 +773,150 @@ describe("BuildWatchSupervisor", () => {
     expect(after.ledger.get(id)).toMatchObject({ status: "ended", endReason: "lifetime" });
   });
 
+  // M3: spec line 268, a failure while she was off is reported in the resume line.
+  it("a failure while she was off goes to the digest, never aloud", async () => {
+    const root = await tempRoot();
+    const before = await harness({ root });
+    const orbit = await makeProject(root, "Orbit");
+    await before.sup.start();
+    const id = await startWatching(before, orbit);
+    await before.sup.stop();
+
+    // While she is off, the editor logs a failed build.
+    await editorEvent(
+      orbit,
+      "Orbit.log",
+      editorLog("09.30.00", "failed", orbit.projectDir),
+      T0 + 30 * MINUTE,
+    );
+    const after = await harness({ root, ledgerFile: before.ledgerFile, now: T0 + HOUR });
+    await after.sup.start();
+    await after.sup.tick();
+    after.time.now = T0 + HOUR + 10 * MINUTE;
+    await after.sup.tick();
+
+    expect(after.raise).not.toHaveBeenCalled();
+    expect(after.holdInDigest.mock.calls.map(([item]) => item.text)).toEqual([
+      `The Orbit build failed on main at ${clock(T0 + 30 * MINUTE)}, while I was off.`,
+    ]);
+    expect(after.holdInDigest.mock.calls[0]?.[0]).toMatchObject({
+      urgency: "digestible",
+      buildLineage: { outcome: "failed", target: "OrbitEditor", sequence: T0 + 30 * MINUTE },
+    });
+    expect(after.ledger.get(id)).toMatchObject({ status: "watching" });
+    expect(after.ledger.get(id)?.history.map((r) => r.outcome)).toEqual(["failed"]);
+
+    // The editor watcher finding the same build later is no second result; a fix is quiet.
+    after.deliver(
+      orbit,
+      await editorEvent(
+        orbit,
+        "Orbit.log",
+        editorLog("09.30.00", "failed", orbit.projectDir),
+        T0 + 31 * MINUTE,
+      ),
+    );
+    after.deliver(
+      orbit,
+      await editorEvent(
+        orbit,
+        "Orbit_2.log",
+        editorLog("10.15.00", "passed", orbit.projectDir),
+        T0 + HOUR + 15 * MINUTE,
+      ),
+    );
+    after.time.now = T0 + HOUR + 20 * MINUTE;
+    await after.sup.tick();
+    expect(after.raise).not.toHaveBeenCalled();
+    expect(after.ledger.get(id)?.history.map((r) => r.outcome)).toEqual(["failed", "passed"]);
+    expect(after.holdInDigest.mock.calls.at(-1)?.[0].text).toBe(
+      "Orbit: a failed build on main was fixed by a later run.",
+    );
+  });
+
+  it("a fix while she was off means a failure held from before is never told", async () => {
+    const root = await tempRoot();
+    const before = await harness({ root, interruptible: false, ubtApproved: true });
+    const orbit = await makeProject(root, "Orbit");
+    await before.sup.start();
+    const id = await startWatching(before, orbit);
+    before.deliver(
+      orbit,
+      await editorEvent(
+        orbit,
+        "Orbit.log",
+        editorLog("09.00.10", "failed", orbit.projectDir),
+        T0 + 10,
+      ),
+    );
+    before.time.now = T0 + 1_000;
+    await before.sup.tick();
+    expect(before.ledger.get(id)?.status).toBe("needs_you");
+    await before.sup.stop();
+
+    // While she is off, a Rider build of the editor target passes.
+    await writeUbtLog(
+      before.ubtLog,
+      ubtLines(orbit.projectPath, { started: "2026-12-11T09:05:00Z", outcome: "passed" }),
+      T0 + 5 * MINUTE,
+    );
+    const after = await harness({ root, ledgerFile: before.ledgerFile, now: T0 + 10 * MINUTE });
+    await after.sup.start();
+    await after.sup.tick();
+    await after.sup.tick();
+
+    expect(after.raise).not.toHaveBeenCalled();
+    expect(after.ledger.get(id)?.status).toBe("watching");
+    expect(after.ledger.get(id)?.history.map((r) => r.outcome)).toEqual(["failed", "passed"]);
+    expect(after.holdInDigest.mock.calls.map(([item]) => item.text)).toEqual([
+      "Orbit: a failed build on main was fixed by a later run.",
+    ]);
+  });
+
+  it("a build it already had, or found in the logs when it began, is not news at a restart", async () => {
+    const root = await tempRoot();
+    const before = await harness({ root });
+    const orbit = await makeProject(root, "Orbit");
+    const comet = await makeProject(root, "Comet");
+    // Comet's last build failed before the watch began: told in the confirmation, not news.
+    await editorEvent(
+      comet,
+      "Comet.log",
+      editorLog("08.50.00", "failed", comet.projectDir),
+      T0 - 10 * MINUTE,
+    );
+    await before.sup.start();
+    const orbitId = await startWatching(before, orbit);
+    const cometId = await startWatching(before, comet);
+    before.deliver(
+      orbit,
+      await editorEvent(
+        orbit,
+        "Orbit.log",
+        editorLog("09.00.10", "failed", orbit.projectDir),
+        T0 + 10,
+      ),
+    );
+    before.time.now = T0 + 1_000;
+    await before.sup.tick();
+    await before.sup.tick();
+    expect(before.raise).toHaveBeenCalledTimes(1);
+    await before.sup.stop();
+
+    // The editors stay open and keep writing to their logs, so both files are newer now.
+    const later = T0 + 40 * MINUTE;
+    await setMtime(join(orbit.logsDir, "Orbit.log"), later);
+    await setMtime(join(comet.logsDir, "Comet.log"), later);
+    const after = await harness({ root, ledgerFile: before.ledgerFile, now: T0 + HOUR });
+    await after.sup.start();
+    await after.sup.tick();
+
+    expect(after.holdInDigest.mock.calls.map(([i]) => i.text)).toEqual([]);
+    expect(after.raise).not.toHaveBeenCalled();
+    expect(after.ledger.get(orbitId)?.history).toHaveLength(1);
+    expect(after.ledger.get(cometId)?.history).toEqual([]);
+  });
+
   it("a log that disappears mid-read is no result", async () => {
     const h = await harness({ ubtApproved: true });
     const orbit = await makeProject(h.root, "Orbit");
@@ -1373,7 +1517,7 @@ describe("BuildWatchSupervisor", () => {
     await new Promise((resolve) => setTimeout(resolve, 30));
 
     expect(after.editors).toEqual([]);
-    expect(after.holdInDigest).not.toHaveBeenCalled();
+    expect(after.holdInDigest.mock.calls.map(([i]) => i.text)).toEqual([]);
     expect(after.upsertTask).not.toHaveBeenCalled();
     expect(update).not.toHaveBeenCalled();
   });

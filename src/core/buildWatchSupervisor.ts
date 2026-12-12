@@ -8,6 +8,7 @@ import {
   initialPolicyState,
   onBranch,
   onResult,
+  onResumeResult,
   onTick,
   parsePolicyState,
   type BuildResult,
@@ -388,10 +389,58 @@ export class BuildWatchSupervisor {
         });
         await this.apply(c, toDigest(step));
       } else {
-        await this.resume(c);
+        await this.catchUp(c.id, await this.resume(c));
       }
     }
     this.refreshUbtPoller();
+  }
+
+  /**
+   * Builds that finished while she was off: the newest from each source that is newer than
+   * the watch and its last result and not one it already knows. A pass is applied as any
+   * result is, so a failure held or waiting from before that it fixed is never told; a failure
+   * goes in the digest, never aloud (`onResumeResult`).
+   */
+  private async catchUp(id: string, newestUbt: UbtRunOnDisk | null): Promise<void> {
+    const c = this.ledger.get(id);
+    if (!c || c.status === "ended" || this.phase !== "running") return;
+    const rt = this.runtimeFor(id);
+    const known = new Set(parsePolicyState(c.policy).knownRuns ?? []);
+    const after = Math.max(Date.parse(c.createdAt), c.last ? Date.parse(c.last.at) : -Infinity);
+    const missed: ResultInput[] = [];
+    // A run with no key of its own can't be told from one already taken: it is left alone.
+    const ubtKey = newestUbt?.run.runKey;
+    const ubtOutcome = newestUbt ? outcomeOf(newestUbt.run.parse.status) : null;
+    if (newestUbt && ubtKey && ubtOutcome && newestUbt.mtimeMs > after && !known.has(ubtKey)) {
+      missed.push({
+        at: newestUbt.mtimeMs,
+        outcome: ubtOutcome,
+        runKey: ubtKey,
+        source: "ubt",
+        target: newestUbt.run.target,
+        firstError: firstErrorOf(newestUbt.run.parse.firstError),
+      });
+    }
+    // An open editor keeps writing its log, so the time alone says little: the key decides.
+    const editor = (await this.editorLogsNow(c.subject, rt.branch ?? "-")).last;
+    const editorKey = editor?.runKey;
+    if (editor && editorKey && editor.atMs > after && !known.has(editorKey)) {
+      // The editor watcher took it first: it is already on its way.
+      if (!rt.seen.has(editorKey)) {
+        rt.seen.add(editorKey);
+        missed.push({
+          at: editor.atMs,
+          outcome: editor.record.outcome,
+          runKey: editorKey,
+          source: "editor",
+          target: null,
+          firstError: editor.record.firstError,
+        });
+      }
+    }
+    for (const input of missed.sort((a, b) => a.at - b.at)) {
+      await this.applyResult(id, input, { whileOff: true });
+    }
   }
 
   private async startWatch(input: {
@@ -416,11 +465,15 @@ export class BuildWatchSupervisor {
     const endsAt = input.endsAt ?? new Date(now + DEFAULT_WATCH_LIFETIME_MS);
     const words = editor && ubt ? SOURCE_WORDS.both : ubt ? SOURCE_WORDS.ubt : SOURCE_WORDS.editor;
     const promise = `Watching the ${subject.projectName} build${onBranch(branch)}: ${words}. It ends by itself at ${clockTime(endsAt.getTime())}.`;
+    const seen = await this.editorLogsNow(subject, branch);
+    // The editor build already in the logs is known from the start, so a restart never takes
+    // it for one that ran while she was off.
+    const knownRuns = seen.last?.runKey ? [seen.last.runKey] : [];
     const started = await this.ledger.startWatch({
       subject,
       promise,
       endsAt,
-      policy: toRecord(initialPolicyState()),
+      policy: toRecord({ ...initialPolicyState(), ...(knownRuns.length > 0 ? { knownRuns } : {}) }),
     });
     if (!started.ok) {
       return {
@@ -444,7 +497,6 @@ export class BuildWatchSupervisor {
       newestUbt = await this.resume(commitment, branch);
     }
     this.refreshUbtPoller();
-    const seen = await this.editorLogsNow(commitment.subject, branch);
     const fromUbt = newestUbt ? ubtRecord(newestUbt, branch) : null;
     const lastBuild =
       seen.last && (!fromUbt || seen.last.atMs >= fromUbt.atMs) ? seen.last : fromUbt;
@@ -472,7 +524,12 @@ export class BuildWatchSupervisor {
     return this.withUbtLock(() => this.baselineUbt(c, rt));
   }
 
-  private async applyResult(id: string, input: ResultInput): Promise<void> {
+  /** `whileOff`: found at a restart, so a failure goes to the digest (`onResumeResult`). */
+  private async applyResult(
+    id: string,
+    input: ResultInput,
+    options: { whileOff?: boolean } = {},
+  ): Promise<void> {
     // Found just before a stop: dropped, so nothing is written or said after it.
     if (this.phase !== "running") return;
     const c = this.ledger.get(id);
@@ -492,7 +549,8 @@ export class BuildWatchSupervisor {
       source: input.source,
       ...(input.firstError ? { firstError: input.firstError } : {}),
     };
-    await this.apply(c, onResult(parsePolicyState(c.policy), result, this.policyWatch(c)));
+    const step = options.whileOff ? onResumeResult : onResult;
+    await this.apply(c, step(parsePolicyState(c.policy), result, this.policyWatch(c)));
   }
 
   private async tickStep(): Promise<void> {
@@ -1000,11 +1058,14 @@ export class BuildWatchSupervisor {
     return false;
   }
 
-  /** When the editor last wrote a log, and the last build it logged. */
+  /**
+   * When the editor last wrote a log, and the last build it logged with its run key (null when
+   * its header has no timestamp to tell it from the next).
+   */
   private async editorLogsNow(
     subject: CommitmentSubject,
     branch: string,
-  ): Promise<{ newestAt: number | null; last: TimedRecord | null }> {
+  ): Promise<{ newestAt: number | null; last: (TimedRecord & { runKey: string | null }) | null }> {
     let newestAt: number | null = null;
     try {
       for (const entry of await readdir(subject.logsDir, { withFileTypes: true })) {
@@ -1025,16 +1086,18 @@ export class BuildWatchSupervisor {
       const outcome = outcomeOf(parse.status);
       if (!outcome) return { newestAt, last: null };
       const header = parse.segmentHeaderLine;
+      const runKey = HEADER_TIMESTAMP.test(header) ? shortHash(header) : null;
       const firstError = firstErrorOf(parse.firstError);
       return {
         newestAt,
         last: {
           atMs: at,
+          runKey,
           record: {
             at: new Date(at).toISOString(),
             outcome,
             branch,
-            run: HEADER_TIMESTAMP.test(header) ? shortHash(header) : `editor:${at}`,
+            run: runKey ?? `editor:${at}`,
             source: "editor",
             ...(firstError ? { firstError } : {}),
           },

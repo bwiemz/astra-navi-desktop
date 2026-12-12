@@ -119,7 +119,15 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlerDeps): BuildWatc
         ? { pollIntervalMs: deps.overrides.pollIntervalMs }
         : {}),
     } satisfies BuildWatchSupervisorDeps);
-    await created.start();
+    try {
+      await created.start();
+    } catch (error) {
+      // A fault here must not stop the daemon starting. Without a supervisor the tools and
+      // voice say watching is not running, so nothing claims a watch it can't keep.
+      console.warn("[build-watch] build watches could not start:", error);
+      await created.stop().catch(() => undefined);
+      return;
+    }
     supervisor = created;
     ledger = record;
     unsubscribe = arbiter?.onObserved(() => void created.tick()) ?? null;

@@ -18,6 +18,8 @@ export const SOURCE_LOST_MS = 10 * 60_000;
 
 /** The longest failure line she says; a longer one is cut and ends with an ellipsis. */
 const MAX_FAILURE_TEXT = 160;
+/** How many run keys a watch remembers, as many as its history holds. */
+const KNOWN_RUNS = 20;
 /** A run of spaces and stops at the end, tried only where such a run starts. */
 const TRAILING_STOPS = /(?<![\s.!?])[\s.!?]+$/;
 
@@ -56,6 +58,13 @@ export interface WatchPolicyState {
   lastFailureTellAt?: number;
   /** The newest result seen, for the end line. */
   last?: { outcome: "failed" | "passed"; at: number };
+  /**
+   * The run keys of the results it took, and of the builds already in the logs when it
+   * began, newest last: a restart tells a build it missed from one it saw by these.
+   */
+  knownRuns?: string[];
+  /** Chains a failure opened while she was off, put in the digest: their pass is a quiet line. */
+  digestedChains?: string[];
   ended?: true;
 }
 
@@ -137,6 +146,8 @@ const PolicyStateSchema: z.ZodType<WatchPolicyState> = z.object({
   told: z.object({ chain: z.string(), errorKey: z.string(), at: z.number() }).optional(),
   lastFailureTellAt: z.number().optional(),
   last: z.object({ outcome: OutcomeSchema, at: z.number() }).optional(),
+  knownRuns: z.array(z.string()).optional(),
+  digestedChains: z.array(z.string()).optional(),
   ended: z.literal(true).optional(),
 });
 
@@ -177,11 +188,10 @@ export function onResult(
   const chain = openChain(s, chainKey) ?? result.runKey;
   const lineage = lineageOf(watch, result, chain);
   const effects: PolicyEffect[] = [{ kind: "record", record: recordOf(result, chain), lineage }];
-  s.last = { outcome: result.outcome, at: result.at };
+  takeResult(s, result);
 
   if (result.outcome === "failed") {
-    s.openChains = { ...s.openChains, [chainKey]: chain };
-    s.failedAt = { ...s.failedAt, [chainKey]: result.at };
+    openFailure(s, chainKey, chain, result);
     s.hold = {
       chainKey,
       chain,
@@ -199,6 +209,8 @@ export function onResult(
   }
   const wasHeld = s.hold?.chainKey === chainKey;
   if (wasHeld) delete s.hold;
+  const wasDigested = s.digestedChains?.includes(chainKey) === true;
+  if (wasDigested) s.digestedChains = s.digestedChains?.filter((key) => key !== chainKey);
 
   // She interrupted you for this chain: close the loop she opened. A hold or a waiting failure
   // tell for the same chain goes with it, unsaid. A failure tell waiting for another chain is
@@ -231,10 +243,71 @@ export function onResult(
       effects.push({ kind: "status", status: "watching" });
     }
   }
-  if (wasHeld || wasPending) {
+  if (wasHeld || wasPending || wasDigested) {
     effects.push({ kind: "quiet", text: fixedText(watch, result), lineage });
   }
   return { state: s, effects };
+}
+
+/**
+ * A result that came while she was off, found when she starts again. A pass is like any other
+ * (`onResult`), so a failure held or waiting from before that it fixed is never told. A
+ * failure is recorded and goes in the digest as one line, never as an interruption: its chain
+ * opens with no grace hold and nothing waiting to be told, so a later pass is a quiet "fixed"
+ * line. It takes the place of a failure held or waiting on its chain from before; one she
+ * told you about stays told.
+ */
+export function onResumeResult(
+  state: WatchPolicyState,
+  result: BuildResult,
+  watch: PolicyWatch,
+): PolicyStep {
+  if (result.outcome === "passed") return onResult(state, result, watch);
+  const s = structuredClone(state);
+  if (s.ended) return { state: s, effects: [] };
+  const chainKey = `${result.branch}\u0000${result.target}`;
+  const chain = openChain(s, chainKey) ?? result.runKey;
+  const lineage = lineageOf(watch, result, chain);
+  const effects: PolicyEffect[] = [{ kind: "record", record: recordOf(result, chain), lineage }];
+  takeResult(s, result);
+  openFailure(s, chainKey, chain, result);
+  if (!s.digestedChains?.includes(chainKey)) {
+    s.digestedChains = [...(s.digestedChains ?? []), chainKey];
+  }
+  if (s.hold?.chainKey === chainKey) delete s.hold;
+  const tell = s.pendingTell;
+  if (tell?.reason === "failure" && tell.chain === chain) {
+    delete s.pendingTell;
+    if (s.told === undefined) {
+      s.status = "watching";
+      effects.push({ kind: "status", status: "watching" });
+    }
+  } else if (
+    tell?.reason === "green_again" &&
+    `${tell.lineage?.branch}\u0000${tell.lineage?.target}` === chainKey
+  ) {
+    // Green again is no longer true.
+    delete s.pendingTell;
+  }
+  const text = `The ${watch.projectName} build failed${onBranch(result.branch)} at ${clockTime(result.at)}, while I was off.`;
+  effects.push({ kind: "quiet", text, lineage });
+  return { state: s, effects };
+}
+
+/** Notes a result as the newest, and its run as known. */
+function takeResult(s: WatchPolicyState, result: BuildResult): void {
+  s.last = { outcome: result.outcome, at: result.at };
+  s.knownRuns = [...(s.knownRuns ?? []), result.runKey].slice(-KNOWN_RUNS);
+}
+
+function openFailure(
+  s: WatchPolicyState,
+  chainKey: string,
+  chain: string,
+  result: BuildResult,
+): void {
+  s.openChains = { ...s.openChains, [chainKey]: chain };
+  s.failedAt = { ...s.failedAt, [chainKey]: result.at };
 }
 
 /**

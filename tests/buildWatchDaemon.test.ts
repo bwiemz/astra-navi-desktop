@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CommitmentSubject } from "../src/core/commitments.ts";
-import type { WatchSummary } from "../src/core/buildWatchSupervisor.ts";
+import { BuildWatchSupervisor, type WatchSummary } from "../src/core/buildWatchSupervisor.ts";
 import type { MissionInboxStore } from "../src/core/missionInbox.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
@@ -122,6 +122,26 @@ describe("build watches in the daemon", () => {
     const daemon = makeDaemon(root);
     await daemon.start();
     expect(await listWatches(daemon)).toEqual([]);
+  });
+
+  // I7: a build-watch fault must not stop her starting; watching then fails closed.
+  it("starts without build watches when they fail to start", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    vi.spyOn(BuildWatchSupervisor.prototype, "start").mockRejectedValueOnce(
+      new Error("the record could not be read"),
+    );
+    const stop = vi.spyOn(BuildWatchSupervisor.prototype, "stop");
+    const root = await tempDir();
+    const daemon = makeDaemon(root);
+
+    await expect(daemon.start()).resolves.toBeUndefined();
+    expect(daemon.getBuildWatch()).toBeNull();
+    expect(await listWatches(daemon)).toEqual([]);
+    // What it had begun is stopped again.
+    expect(stop).toHaveBeenCalledTimes(1);
+    const logged = warn.mock.calls.filter(([what]) => String(what).includes("[build-watch]"));
+    expect(logged).toHaveLength(1);
+    expect(daemon.getMissionInbox()).not.toBeNull();
   });
 
   it("needs an id to cancel a watch", async () => {

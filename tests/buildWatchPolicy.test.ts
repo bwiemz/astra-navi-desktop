@@ -7,6 +7,7 @@ import {
   GRACE_MS,
   initialPolicyState,
   onResult,
+  onResumeResult,
   onTick,
   parsePolicyState,
   SOURCE_LOST_MS,
@@ -891,6 +892,126 @@ describe("build watch policy scenarios", () => {
       expect(() => cancelled(frozen, WATCH)).not.toThrow();
       expect(frozen).toStrictEqual(state);
     }
+  });
+});
+
+// M3 (spec: "A failure that happened while the daemon was down is reported in the resume line,
+// not as an interruption").
+describe("a build that ran while she was off", () => {
+  const MISSED = `The Orbit build failed on main at ${hhmm(T0)}, while I was off.`;
+
+  it("a failure is recorded with one digest line, and never told", () => {
+    const missed = failure(T0);
+    const out = onResumeResult(initialPolicyState(), missed, WATCH);
+    expect(out.effects).toEqual([
+      {
+        kind: "record",
+        record: recordsIn(out.effects)[0]?.record,
+        lineage: lineage(missed, `run-${T0}`),
+      },
+      { kind: "quiet", text: MISSED, lineage: lineage(missed, `run-${T0}`) },
+    ]);
+    expect(recordsIn(out.effects)[0]?.record).toMatchObject({
+      outcome: "failed",
+      run: `run-${T0}`,
+    });
+    // The line names no compiler text: it goes to the brain with the digest.
+    expect(MISSED).not.toContain("undeclared");
+    expect(out.state.openChains).toEqual({ [MAIN]: `run-${T0}` });
+    expect(out.state.hold).toBeUndefined();
+    expect(out.state.pendingTell).toBeUndefined();
+    expect(out.state.status).toBe("watching");
+
+    const later = play(
+      [
+        { tick: T0 + GRACE_MS, interruptible: true },
+        { tick: T0 + 60 * MIN, interruptible: true },
+      ],
+      { state: out.state },
+    );
+    expect(tellsIn(later.effects)).toEqual([]);
+
+    // A later pass on its chain is a quiet "fixed" line, once.
+    const fix = success(T0 + 70 * MIN);
+    const fixed = onResult(out.state, fix, WATCH);
+    expect(quietsIn(fixed.effects)).toEqual([
+      { kind: "quiet", text: FIXED_TEXT, lineage: lineage(fix, `run-${T0}`) },
+    ]);
+    expect(quietsIn(onResult(fixed.state, success(T0 + 80 * MIN), WATCH).effects)).toEqual([]);
+
+    // Until then it still stands, and the end line says so.
+    expect(quietsIn(tick(out.state, WATCH.endsAt, false).effects).at(-1)?.text).toBe(
+      `I've stopped watching the Orbit build. It was still failing at ${hhmm(T0)}.`,
+    );
+  });
+
+  it("takes the place of a failure held or waiting on the same chain", () => {
+    const later = failure(T0 + 10 * MIN, { firstError: OTHER_ERR });
+    const held = play([{ result: failure(T0) }]).state;
+    const overHeld = onResumeResult(held, later, WATCH);
+    expect(overHeld.state.hold).toBeUndefined();
+    expect(recordsIn(overHeld.effects)[0]?.lineage.run).toBe(`run-${T0}`);
+    expect(
+      tellsIn(
+        play([{ tick: T0 + 60 * MIN, interruptible: true }], { state: overHeld.state }).effects,
+      ),
+    ).toEqual([]);
+
+    const overWaiting = onResumeResult(pendingFailure(), later, WATCH);
+    expect(overWaiting.state.pendingTell).toBeUndefined();
+    expect(overWaiting.state.status).toBe("watching");
+    expect(overWaiting.effects).toContainEqual({ kind: "status", status: "watching" });
+
+    // Another chain's held failure is its own.
+    const elsewhere = onResumeResult(
+      held,
+      failure(T0 + 10 * MIN, { branch: "feature/rings", runKey: "feat-1" }),
+      WATCH,
+    );
+    expect(elsewhere.state.hold?.chainKey).toBe(MAIN);
+
+    // "Green again", still waiting to be said, is no longer true.
+    const green = onResult(toldFailure(), success(T0 + 5 * MIN), WATCH).state;
+    expect(green.pendingTell?.reason).toBe("green_again");
+    expect(onResumeResult(green, later, WATCH).state.pendingTell).toBeUndefined();
+
+    // A failure she told you about stays told: its pass is still "green again".
+    const told = onResumeResult(toldFailure(), later, WATCH);
+    expect(told.state.status).toBe("needs_you");
+    expect(onResult(told.state, success(T0 + 20 * MIN), WATCH).state.pendingTell?.reason).toBe(
+      "green_again",
+    );
+  });
+
+  it("a pass is like any other: a failure it fixed is never told", () => {
+    const fix = success(T0 + 10 * MIN);
+    expect(onResumeResult(pendingFailure(), fix, WATCH)).toEqual(
+      onResult(pendingFailure(), fix, WATCH),
+    );
+    const out = onResumeResult(pendingFailure(), fix, WATCH);
+    expect(out.state.pendingTell).toBeUndefined();
+    expect(quietsIn(out.effects).map((q) => q.text)).toEqual([FIXED_TEXT]);
+  });
+
+  it("does nothing once the watch has ended", () => {
+    const ended = cancelled(initialPolicyState(), WATCH).state;
+    expect(onResumeResult(ended, failure(T0), WATCH)).toEqual({ state: ended, effects: [] });
+  });
+
+  it("keeps the runs it has taken, newest last, so a restart can tell one it missed", () => {
+    const out = play([
+      { result: failure(T0, { runKey: "a" }) },
+      { result: success(T0 + MIN, { runKey: "b" }) },
+    ]);
+    expect(out.state.knownRuns).toEqual(["a", "b"]);
+    expect(
+      onResumeResult(out.state, failure(T0 + 2 * MIN, { runKey: "c" }), WATCH).state.knownRuns,
+    ).toEqual(["a", "b", "c"]);
+    const many = play(
+      Array.from({ length: 30 }, (_, i) => ({ result: success(T0 + i, { runKey: `r${i}` }) })),
+    );
+    expect(many.state.knownRuns).toHaveLength(20);
+    expect(many.state.knownRuns?.at(-1)).toBe("r29");
   });
 });
 
