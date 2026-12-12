@@ -1,11 +1,14 @@
 import { homedir } from "node:os";
+import { dirname } from "node:path";
 import {
   BuildWatchSupervisor,
   type BuildWatchSupervisorDeps,
   type WatchSummary,
 } from "../../core/buildWatchSupervisor.ts";
+import { previewBuildWatch, type BuildWatchPreview } from "../../core/buildWatchTargets.ts";
 import { CommitmentLedger } from "../../core/commitments.ts";
 import type { EncryptedStore } from "../../core/encryptedStore.ts";
+import type { IdeBridgeServer } from "../../core/ideBridge.ts";
 import type { Initiative } from "../../core/initiative.ts";
 import type {
   MissionInboxDecision,
@@ -13,7 +16,9 @@ import type {
   MissionInboxStore,
 } from "../../core/missionInbox.ts";
 import { commitmentsFile } from "../../core/paths.ts";
+import { stringField } from "../../core/permissions.ts";
 import type { Reach } from "../../core/reach.ts";
+import type { BuildWatchService } from "../../core/shipTools.ts";
 import { ubtLogCandidates } from "../../core/ubtLog.ts";
 import type { DaemonRpcHandler } from "../ipcServer.ts";
 
@@ -30,6 +35,10 @@ export interface BuildWatchHandlerDeps {
   getInitiative: () => Initiative | null;
   getMissionInbox: () => MissionInboxStore | null;
   getReach: () => Reach | null;
+  /** Her workspace folder: a project inside it is watched without asking. */
+  getWorkspace: () => string;
+  /** The folders the IDE has open, where "the build" may be. */
+  getIdeBridgeServer: () => Pick<IdeBridgeServer, "listWorkspaces"> | null;
   overrides?: BuildWatchOverrides;
 }
 
@@ -45,11 +54,24 @@ export interface BuildWatchHandlers {
     decision: MissionInboxDecision,
     resolution: { allowed?: boolean; option?: string },
   ): Promise<void>;
+  /** What the `watch_build` and `reminders` tools work with. Fails closed until started. */
+  services(): BuildWatchService;
+  /** The project a `watch_build` call names, and what still needs approving: for the rules. */
+  preview(input: unknown): Promise<BuildWatchPreview>;
 }
 
 export function createBuildWatchHandlers(deps: BuildWatchHandlerDeps): BuildWatchHandlers {
   let supervisor: BuildWatchSupervisor | null = null;
+  let ledger: CommitmentLedger | null = null;
   let unsubscribe: (() => void) | null = null;
+
+  const ubtLogPaths = (): readonly string[] =>
+    deps.overrides?.ubtLogPaths ??
+    ubtLogCandidates({
+      platform: process.platform,
+      home: homedir(),
+      localAppData: process.env["LOCALAPPDATA"],
+    });
 
   const interruptible = (): boolean => {
     const initiative = deps.getInitiative();
@@ -67,11 +89,9 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlerDeps): BuildWatc
     const arbiter = initiative?.attentionArbiter ?? null;
     const inbox = deps.getMissionInbox();
     const encryptedStore = deps.getEncryptedStore();
+    const record = new CommitmentLedger({ file: commitmentsFile(deps.dataPath), encryptedStore });
     const created = new BuildWatchSupervisor({
-      ledger: new CommitmentLedger({
-        file: commitmentsFile(deps.dataPath),
-        encryptedStore,
-      }),
+      ledger: record,
       raise: (event) => initiative?.raise(event) ?? false,
       holdInDigest: (item) => arbiter?.holdInDigest(item),
       noteBuildResult: (lineage, id) => arbiter?.noteBuildResult(lineage, id),
@@ -80,13 +100,7 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlerDeps): BuildWatc
       publishInbox: () => {
         if (inbox) deps.getReach()?.updateMissionInbox(inbox.snapshot());
       },
-      ubtLogPaths: () =>
-        deps.overrides?.ubtLogPaths ??
-        ubtLogCandidates({
-          platform: process.platform,
-          home: homedir(),
-          localAppData: process.env["LOCALAPPDATA"],
-        }),
+      ubtLogPaths,
       ...(deps.overrides?.graceMs !== undefined ? { graceMs: deps.overrides.graceMs } : {}),
       ...(deps.overrides?.tickMs !== undefined ? { tickMs: deps.overrides.tickMs } : {}),
       ...(deps.overrides?.pollIntervalMs !== undefined
@@ -95,6 +109,7 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlerDeps): BuildWatc
     } satisfies BuildWatchSupervisorDeps);
     await created.start();
     supervisor = created;
+    ledger = record;
     unsubscribe = arbiter?.onObserved(() => void created.tick()) ?? null;
   }
 
@@ -104,8 +119,40 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlerDeps): BuildWatc
     unsubscribe = null;
     const current = supervisor;
     supervisor = null;
+    ledger = null;
     await current?.stop();
   }
+
+  /** The loaded record, or a refusal: approving before it has loaded would overwrite it. */
+  const running = (): { supervisor: BuildWatchSupervisor; ledger: CommitmentLedger } => {
+    if (!supervisor || !ledger) throw new Error("Build watches are not running yet.");
+    return { supervisor, ledger };
+  };
+
+  async function preview(input: unknown): Promise<BuildWatchPreview> {
+    const { ledger: record } = running();
+    return previewBuildWatch({
+      project: stringField(input, "project"),
+      workspace: deps.getWorkspace(),
+      approvedRoots: record.approvedRoots(),
+      ideWorkspaces: deps.getIdeBridgeServer()?.listWorkspaces() ?? [],
+      ubtLogDirs: ubtLogPaths().map((path) => dirname(path)),
+      ubtLogApproved: record.ubtLogApproved(),
+    });
+  }
+
+  const service: BuildWatchService = {
+    preview: (input) => preview(input),
+    approve: async (projectDir) => {
+      const { ledger: record } = running();
+      await record.approveRoot(projectDir);
+      await record.approveUbtLog();
+    },
+    watch: (subject) => running().supervisor.watch({ subject }),
+    list: () => supervisor?.list() ?? [],
+    cancel: async (idOrName) =>
+      supervisor ? supervisor.cancel(idOrName) : { ok: false, reason: "none", names: [] },
+  };
 
   const rpc = (): Record<string, DaemonRpcHandler> => ({
     "watches.list": () => ({ ok: true, watches: supervisor?.list() ?? [] }),
@@ -135,5 +182,7 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlerDeps): BuildWatc
     onDecisionResolved: async (decision, resolution) => {
       await supervisor?.handleInboxDecision(decision.taskId, resolution.option);
     },
+    services: () => service,
+    preview: (input) => preview(input),
   };
 }

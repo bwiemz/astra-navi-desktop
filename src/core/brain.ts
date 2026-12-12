@@ -486,6 +486,7 @@ export const ACTION_TOOLS: ReadonlySet<string> = new Set([
   TOOLS.borrowPhoneCamera,
   TOOLS.remote,
   TOOLS.keepWatch,
+  TOOLS.watchBuild,
   TOOLS.agenda,
   TOOLS.arrangeWindows,
   TOOLS.batchOrganize,
@@ -4424,6 +4425,7 @@ export class Brain {
   private toolHost(): ToolHost {
     const { deps } = this;
     const mcp = deps.mcp;
+    const buildWatch = deps.ship?.buildWatch;
     return {
       policy: () => ({
         workspace: deps.environment.workspace,
@@ -4472,6 +4474,8 @@ export class Brain {
             }
           : {}),
         machines: deps.fleet ? () => deps.fleet?.machines() ?? [] : undefined,
+        // Whether a build watch needs the user's yes is known only from the project it finds.
+        ...(buildWatch ? { buildWatchPreview: (input: unknown) => buildWatch.preview(input) } : {}),
         taskId: this.activeTaskId,
         principal: this.principal,
         ...(this.capabilityGrants ? { capabilityGrants: this.capabilityGrants } : {}),

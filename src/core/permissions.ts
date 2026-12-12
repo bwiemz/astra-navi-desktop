@@ -1,6 +1,7 @@
 import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
+import type { BuildWatchPreview, ReadyBuildWatch } from "./buildWatchTargets.ts";
 import {
   extractPolicyRequestPaths,
   RequestPathDepthError,
@@ -254,6 +255,12 @@ export interface PolicyContext {
   /** The user's other machines, for a standing order that is to look at one of them. */
   machines?(): readonly Machine[];
   /**
+   * The project a `watch_build` call would watch, and whether its folder or UnrealBuildTool's
+   * log still needs the user's yes. Left out, the call is let through and the tool refuses
+   * anything not yet approved itself.
+   */
+  buildWatchPreview?(input: unknown): Promise<BuildWatchPreview>;
+  /**
    * The message being answered came from one of the user's other devices. Whoever holds
    * that device is not at the PC, so nothing that shows what is on it or what it played
    * goes ahead on standing permission.
@@ -338,6 +345,7 @@ export const TOOLS = {
   borrowPhoneCamera: "borrow_phone_camera",
   remote: "remote",
   keepWatch: "keep_watch",
+  watchBuild: "watch_build",
   notifications: "notifications",
   agenda: "agenda",
   searchConnectors: "search_connectors",
@@ -409,6 +417,8 @@ const ONLY_LOOKS: ReadonlySet<string> = new Set([
 
 /** The standing order the user was asked about for a keep_watch call, by its arguments object. */
 const settledOrders = new WeakMap<object, StandingOrder>();
+/** The project the user was asked about for a watch_build call, by its arguments object. */
+const settledWatches = new WeakMap<object, ReadyBuildWatch>();
 const settledMissions = new WeakMap<object, DurableMission>();
 
 /** The mission that was put to the user for these arguments, or undefined when none was. */
@@ -489,6 +499,11 @@ export function describePlan(mission: DurableMission): string {
 /** The order that was put to the user for these arguments, or undefined when none was. */
 export function orderFor(input: unknown): StandingOrder | undefined {
   return typeof input === "object" && input !== null ? settledOrders.get(input) : undefined;
+}
+
+/** The project that was put to the user for these arguments, or undefined when none was. */
+export function watchFor(input: unknown): ReadyBuildWatch | undefined {
+  return typeof input === "object" && input !== null ? settledWatches.get(input) : undefined;
 }
 
 /** A keep_watch call's arguments in the form the standing-order rules take. */
@@ -844,7 +859,7 @@ const SAFE_GRANT_FILE_COMMANDS: ReadonlySet<string> = new Set([
 const INLINE_EXEC_FLAG_RE =
   /^(?:-(?:c|e|r|m)|--(?:eval|exec|command|checkpoint-action(?:=.*)?|to-command(?:=.*)?)|-(?:exec|execdir|ok|okdir|delete)|\/[ck])$/i;
 
-const OUTBOUND_EXFIL_TOOLS: ReadonlySet<string> = new Set([
+export const OUTBOUND_EXFIL_TOOLS: ReadonlySet<string> = new Set([
   TOOLS.webSearch,
   TOOLS.research,
   TOOLS.readWebPage,
@@ -1975,6 +1990,28 @@ async function evaluateRuleVerdict(
         rememberable: false,
         reason: `It only looks. ${ends} You can ask her to list or cancel it.`,
         summary,
+      };
+    }
+    // Watching only reads, so a project already in her reach is watched without a question.
+    // A folder outside it, or UnrealBuildTool's shared log the first time, is put to the user
+    // once, at the PC, and the tool watches the project the user was shown.
+    case TOOLS.watchBuild: {
+      const preview = await context.buildWatchPreview?.(input);
+      if (preview?.kind !== "ready" || (!preview.needsApproval && !preview.needsUbtApproval)) {
+        return { decision: "allow" };
+      }
+      if (typeof input === "object" && input !== null) settledWatches.set(input, preview);
+      return {
+        decision: "ask",
+        sensitive: true,
+        rememberable: false,
+        reason:
+          "Watching reads this project's build logs, its git branch name and UnrealBuildTool's log, and nothing else.",
+        summary: {
+          title: "Let her watch this project's builds?",
+          detail: `Read-only: ${preview.projectName}'s build logs, its git branch name, and UnrealBuildTool's log.`,
+          note: preview.projectDir,
+        },
       };
     }
     // A mission is taken on only with the user's yes to the whole plan, shown step by

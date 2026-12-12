@@ -915,6 +915,8 @@ export class AstraDaemon {
       getInitiative: () => this.initiative,
       getMissionInbox: () => this.missionInbox,
       getReach: () => this.reach,
+      getWorkspace: () => this.getWorkspaceDir(),
+      getIdeBridgeServer: () => this.ideBridgeServer,
       overrides: this.options.buildWatchOverrides,
     });
     this.voiceAudio = createVoiceAudioHandlers({
@@ -3954,6 +3956,7 @@ export class AstraDaemon {
                   : Promise.resolve({ lines: [], storage: [], freeBytes: null }),
               orders: this.orders ?? undefined,
               games: this.gameWatch ?? undefined,
+              buildWatch: this.buildWatch.services(),
               agenda: this.options.brainOverrides?.shipAgenda
                 ? this.options.brainOverrides.shipAgenda().agenda
                 : (this.agenda ?? undefined),
