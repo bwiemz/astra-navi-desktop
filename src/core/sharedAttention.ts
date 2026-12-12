@@ -1775,4 +1775,9 @@ export class SharedAttention {
       });
     return this.writeChain;
   }
+
+  /** Settles once every save started so far is done (a pin, correction or unpin starts one). */
+  whenSaved(): Promise<void> {
+    return this.writeChain;
+  }
 }
