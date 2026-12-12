@@ -348,6 +348,15 @@ describe("SharedAttention with two projects of the same name", () => {
     expect(res.pinned).toBe(true);
   });
 
+  it("takes a spoken answer with filler and punctuation ('The experimental one!')", async () => {
+    const { ws, expProj } = await makeSameNameProjects("astra-same-name-spoken-");
+    const attn = new SharedAttention({ allowedWorkspaces: [ws] });
+    attn.observeActiveWindow(ORBIT_TITLE);
+    const res = attn.resolveDeicticThis("The experimental one!");
+    expect(res.intent).toBe("correct");
+    expect(res.target?.projectPath).toBe(expProj);
+  });
+
   it("does not take a word that is not one of the choices as an answer", async () => {
     const { ws } = await makeSameNameProjects("astra-same-name-wrong-answer-");
     const attn = new SharedAttention({ allowedWorkspaces: [ws] });

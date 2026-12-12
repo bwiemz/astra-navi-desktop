@@ -356,16 +356,18 @@ export function resolveAmongProjects(
 
 /** Matches a reply such as `main`, `the experimental one`, or a full path to one pending choice. */
 function matchProjectChoice(ambiguity: ProjectAmbiguity, reply: string): ProjectChoice | null {
+  // Each trailing run is matched only where it starts (`(?<!x)x+$`), so a long run that stops
+  // short of the end costs linear time, not a retry from every character of it.
   const text = reply
     .trim()
-    .replace(/^["'`]+|["'`]+$/g, "")
-    .replace(/[\s.!?]+$/, "")
+    .replace(/^["'`]+|(?<!["'`])["'`]+$/g, "")
+    .replace(/(?<![\s.!?])[\s.!?]+$/, "")
     .trim();
   if (!text) return null;
   const lower = text.toLowerCase();
   const core = lower
     .replace(/^the\s+/, "")
-    .replace(/\s+(?:one|project|folder|worktree|copy|version)$/, "")
+    .replace(/(?<!\s)\s+(?:one|project|folder|worktree|copy|version)$/, "")
     .trim();
   const hits = ambiguity.choices.filter((choice) => {
     if (choice.projectPath === text || choice.projectPath.toLowerCase() === lower) return true;
