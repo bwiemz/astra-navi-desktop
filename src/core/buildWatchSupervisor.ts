@@ -285,7 +285,9 @@ export class BuildWatchSupervisor {
     if (id === null) return false;
     const outcome = await this.enqueue(async () => {
       const c = this.ledger.get(id);
-      return c ? this.cancelWatch(c) : null;
+      // The inbox store marks its own item stopped once its hook returns; marking it here first
+      // would make it report the stop as already done.
+      return c ? this.cancelWatch(c, { leaveInboxItem: true }) : null;
     });
     if (outcome === null) throw new Error(`There is no build watch ${id} to stop.`);
     return true;
@@ -500,13 +502,20 @@ export class BuildWatchSupervisor {
     }
   }
 
-  private async cancelWatch(c: Commitment): Promise<WatchCancelOutcome> {
-    await this.apply(c, cancelled(parsePolicyState(c.policy), this.policyWatch(c)));
+  private async cancelWatch(
+    c: Commitment,
+    options: { leaveInboxItem?: boolean } = {},
+  ): Promise<WatchCancelOutcome> {
+    await this.apply(c, cancelled(parsePolicyState(c.policy), this.policyWatch(c)), options);
     return { ok: true, commitment: this.ledger.get(c.id) ?? c };
   }
 
   /** Saves the policy's new state with the record and status, then carries out the effects. */
-  private async apply(c: Commitment, step: PolicyStep): Promise<void> {
+  private async apply(
+    c: Commitment,
+    step: PolicyStep,
+    options: { leaveInboxItem?: boolean } = {},
+  ): Promise<void> {
     const { state, effects } = step;
     const { id } = c;
     const saved = await this.ledger.update(id, (draft) => {
@@ -572,6 +581,7 @@ export class BuildWatchSupervisor {
           break;
       }
     }
+    if (options.leaveInboxItem) return;
     if (inbox.changed || inbox.decision !== undefined) await this.syncInbox(id, inbox);
   }
 

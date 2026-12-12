@@ -117,10 +117,9 @@ describe("build watches in the daemon", () => {
     if (!inbox) throw new Error("expected the mission inbox");
 
     const res = await inbox.stopActiveTask({ taskId: `watch:${started.commitment.id}` });
-    // The watch's own cancel marks the inbox item stopped during the hook, and the inbox reads
-    // its status after the hook, so it reports "already_stopped"; the stop is confirmed (ok).
     expect(res.ok).toBe(true);
-    expect(res.stopOutcome).toBe("already_stopped");
+    expect(res.stopOutcome).toBe("stopped");
+    expect(res.message).not.toMatch(/already stopped/);
     expect(
       inbox.snapshot().items.find((t) => t.taskId === `watch:${started.commitment.id}`)?.status,
     ).toBe("stopped");

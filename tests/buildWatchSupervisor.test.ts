@@ -815,6 +815,17 @@ describe("BuildWatchSupervisor", () => {
     expect(h.noteBuildResult).toHaveBeenCalledTimes(1);
   });
 
+  it("cancel() still marks the inbox item stopped", async () => {
+    const h = await harness();
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+    const id = await startWatching(h, orbit);
+    await expect(h.sup.cancel(id)).resolves.toMatchObject({ ok: true });
+    expect(h.upsertTask).toHaveBeenLastCalledWith(
+      expect.objectContaining({ taskId: `watch:${id}`, status: "stopped" }),
+    );
+  });
+
   it("Stop in the inbox cancels the watch", async () => {
     const h = await harness({ interruptible: false });
     const orbit = await makeProject(h.root, "Orbit");
@@ -836,7 +847,8 @@ describe("BuildWatchSupervisor", () => {
     await expect(h.sup.handleInboxStop(`watch:${id}`)).resolves.toBe(true);
     expect(h.ledger.get(id)).toMatchObject({ status: "ended", endReason: "cancelled" });
     expect(h.editors[0]?.stopped).toBe(true);
-    expect(h.upsertTask).toHaveBeenLastCalledWith(
+    // The inbox store marks the item stopped itself once the hook returns.
+    expect(h.upsertTask).not.toHaveBeenCalledWith(
       expect.objectContaining({ taskId: `watch:${id}`, status: "stopped" }),
     );
 
