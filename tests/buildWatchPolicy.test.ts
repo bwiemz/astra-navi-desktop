@@ -232,7 +232,7 @@ describe("build watch policy rules", () => {
     expect(out.state.pendingTell).toEqual({
       reason: "failure",
       text: FAIL_TEXT,
-      key: `watch:w1:run-${T0}:${errorKey(ERR)}`,
+      key: `watch:w1:run-${T0}:${errorKey(ERR)}:${T0}`,
       lineage: lineage(failure(T0), `run-${T0}`),
       errorKey: errorKey(ERR),
       chain: `run-${T0}`,
@@ -319,7 +319,7 @@ describe("build watch policy rules", () => {
     expect(out.state.pendingTell).toEqual({
       reason: "green_again",
       text: "The Orbit build is green again.",
-      key: `watch:w1:run-${T0}:green`,
+      key: `watch:w1:run-${T0}:green:${passAt}`,
       lineage: lineage(fix, `run-${T0}`),
       chain: `run-${T0}`,
     });
@@ -628,6 +628,96 @@ describe("build watch policy scenarios", () => {
         lineage: lineage(featureFix, "feat-1"),
       },
     ]);
+  });
+
+  it("a newer failure with the told error makes a waiting different error stale", () => {
+    // E1 told at T0 + 3 min; E2 waits out the 30-minute gap; a retry fails with E1 again.
+    const out = play(
+      [
+        { result: failure(T0 + 5 * MIN, { firstError: OTHER_ERR }) },
+        { tick: T0 + 5 * MIN + GRACE_MS, interruptible: true },
+        { result: failure(T0 + 10 * MIN) },
+        { tick: T0 + 10 * MIN + GRACE_MS, interruptible: true },
+        { tick: T0 + GRACE_MS + 30 * MIN, interruptible: true },
+        { tick: T0 + GRACE_MS + 40 * MIN, interruptible: true },
+      ],
+      { state: toldFailure() },
+    );
+    expect(tellsIn(out.effects)).toEqual([]);
+    expect(quietsIn(out.effects).map((q) => q.text)).toEqual([
+      "The Orbit build failed again with the same error.",
+    ]);
+    expect(out.state.pendingTell).toBeUndefined();
+    expect(out.state.status).toBe("needs_you");
+    expect(out.state.told?.errorKey).toBe(errorKey(ERR));
+  });
+
+  it("green again on one target never hides a failure waiting on another", () => {
+    // OrbitEditor's failure is told at T0 + 3 min. The game target fails with a different error,
+    // and its tell waits out the 30-minute gap. Then OrbitEditor passes.
+    const gameFailure = failure(T0 + 5 * MIN, {
+      target: "Orbit",
+      runKey: "game-1",
+      firstError: OTHER_ERR,
+    });
+    const waiting = play([{ result: gameFailure }, { tick: T0 + 5 * MIN + GRACE_MS }], {
+      state: toldFailure(),
+    }).state;
+    expect(waiting.pendingTell?.chain).toBe("game-1");
+
+    const editorFix = success(T0 + 10 * MIN);
+    const fixed = onResult(waiting, editorFix, WATCH);
+    expect(fixed.effects).toEqual([
+      expect.objectContaining({ kind: "record" }),
+      { kind: "quiet", text: FIXED_TEXT, lineage: lineage(editorFix, `run-${T0}`) },
+    ]);
+    expect(fixed.state.told).toBeUndefined();
+    expect(fixed.state.status).toBe("needs_you");
+    expect(fixed.state.pendingTell).toEqual(waiting.pendingTell);
+
+    // Every good moment until the gap passes keeps it waiting, and never shows an all-clear.
+    let state = fixed.state;
+    const effects: PolicyEffect[] = [];
+    for (let now = T0 + 10 * MIN + 20_000; now <= T0 + GRACE_MS + 30 * MIN; now += 20_000) {
+      const out = tick(state, now, true);
+      state = out.state;
+      effects.push(...out.effects);
+      if (state.pendingTell) expect(state.status).toBe("needs_you");
+    }
+    expect(effects.filter((e) => e.kind === "status")).toEqual([]);
+    expect(tellsIn(effects)).toEqual([waiting.pendingTell]);
+    expect(state.told).toEqual({
+      chain: "game-1",
+      errorKey: errorKey(OTHER_ERR),
+      at: T0 + GRACE_MS + 30 * MIN,
+    });
+  });
+
+  it("each tell has its own key, even when an error comes back", () => {
+    // E1 told; then E2 told after the gap; then E1 again, told after the next gap.
+    const out = play([
+      { result: failure(T0) },
+      { tick: T0 + GRACE_MS, interruptible: true },
+      { result: failure(T0 + 10 * MIN, { firstError: OTHER_ERR }) },
+      { tick: T0 + 10 * MIN + GRACE_MS, interruptible: true },
+      { tick: T0 + GRACE_MS + 30 * MIN, interruptible: true },
+      { result: failure(T0 + 40 * MIN) },
+      { tick: T0 + 40 * MIN + GRACE_MS, interruptible: true },
+      { tick: T0 + GRACE_MS + 60 * MIN, interruptible: true },
+      { result: success(T0 + 70 * MIN) },
+      { tick: T0 + 70 * MIN, interruptible: true },
+    ]);
+    const tells = tellsIn(out.effects);
+    expect(tells.map((t) => t.reason)).toEqual(["failure", "failure", "failure", "green_again"]);
+    expect(tells.map((t) => t.errorKey)).toEqual([
+      errorKey(ERR),
+      errorKey(OTHER_ERR),
+      errorKey(ERR),
+      undefined,
+    ]);
+    expect(new Set(tells.map((t) => t.key)).size).toBe(4);
+    expect(tells[2]?.key).toBe(`watch:w1:run-${T0}:${errorKey(ERR)}:${T0 + 40 * MIN}`);
+    expect(tells[3]?.key).toBe(`watch:w1:run-${T0}:green:${T0 + 70 * MIN}`);
   });
 
   it("a pass that ends a hold after told is green again, not a fixed line", () => {

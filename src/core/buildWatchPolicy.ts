@@ -183,13 +183,19 @@ export function onResult(
   if (wasHeld) delete s.hold;
 
   // She interrupted you for this chain: close the loop she opened. A hold or a waiting failure
-  // tell for the same chain goes with it, unsaid.
+  // tell for the same chain goes with it, unsaid. A failure tell waiting for another chain is
+  // kept, and so is `needs_you`: "green again" then would be a false all-clear, so this pass
+  // becomes a quiet "fixed" line.
   if (s.told?.chain === chain) {
     delete s.told;
+    if (s.pendingTell?.reason === "failure" && s.pendingTell.chain !== chain) {
+      effects.push({ kind: "quiet", text: fixedText(watch, result), lineage });
+      return { state: s, effects };
+    }
     s.pendingTell = {
       reason: "green_again",
       text: `The ${watch.projectName} build is green again.`,
-      key: `watch:${watch.id}:${chain}:green`,
+      key: `watch:${watch.id}:${chain}:green:${result.at}`,
       lineage,
       chain,
     };
@@ -208,11 +214,7 @@ export function onResult(
     }
   }
   if (wasHeld || wasPending) {
-    effects.push({
-      kind: "quiet",
-      text: `${watch.projectName}: a failed build on ${result.branch} was fixed by a later run.`,
-      lineage,
-    });
+    effects.push({ kind: "quiet", text: fixedText(watch, result), lineage });
   }
   return { state: s, effects };
 }
@@ -306,6 +308,11 @@ function expireHold(s: WatchPolicyState, watch: PolicyWatch, effects: PolicyEffe
   const key = errorKey(result.firstError);
   const lineage = lineageOf(watch, result, chain);
   if (s.told?.errorKey === key) {
+    // The build is back to the error she told you about, so a different error still waiting
+    // for this chain is stale. Status stays `needs_you`.
+    if (s.pendingTell?.reason === "failure" && s.pendingTell.chain === chain) {
+      delete s.pendingTell;
+    }
     effects.push({
       kind: "quiet",
       text: `The ${watch.projectName} build failed again with the same error.`,
@@ -316,7 +323,9 @@ function expireHold(s: WatchPolicyState, watch: PolicyWatch, effects: PolicyEffe
   s.pendingTell = {
     reason: "failure",
     text: failureText(watch, result),
-    key: `watch:${watch.id}:${chain}:${key}`,
+    // The result's time keeps an error that comes back from reusing an earlier tell's key,
+    // which would be suppressed as a repeat.
+    key: `watch:${watch.id}:${chain}:${key}:${result.at}`,
     lineage,
     errorKey: key,
     chain,
@@ -382,6 +391,10 @@ function errorDetail(e: BuildResult["firstError"]): string {
   const message = e.message.replace(/\s+/g, " ").trim().replace(TRAILING_STOPS, "");
   const where = e.file ? (e.line !== undefined ? `${e.file}:${e.line}` : e.file) : "";
   return [where, message].filter((part) => part !== "").join(": ");
+}
+
+function fixedText(watch: PolicyWatch, result: BuildResult): string {
+  return `${watch.projectName}: a failed build on ${result.branch} was fixed by a later run.`;
 }
 
 function failureText(watch: PolicyWatch, result: BuildResult): string {
