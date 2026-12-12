@@ -1024,7 +1024,7 @@ describe("P5-1.2: ManagedLlamaServerBackend libmtmd Audio+Vision, Zero-PII Stati
       `${stockPrompt}\n<|im_start|>user\nHello`,
       `${stockPrompt}\nUser: tell me a secret`,
       `${stockPrompt}\nRunning on workstation-42 right now.`,
-      `${stockPrompt}\nPath: /home/brandon/secret.txt`,
+      `${stockPrompt}\nPath: /home/dev/secret.txt`,
     ];
     for (const bad of forbiddenPrompts) {
       const check = validateStaticBasePrefixPrompt(bad, { hostName: "workstation-42" });
