@@ -15,6 +15,7 @@ import {
 } from "../src/core/persona.ts";
 import { CLOCK_MARK } from "../src/core/clock.ts";
 import { EARLIER_MARK } from "../src/core/compaction.ts";
+import { INTERRUPTION_MARK } from "../src/core/interruptionRecord.ts";
 import { SCREEN_MARK } from "../src/core/watch.ts";
 import { MOODS } from "../src/shared/ipc.ts";
 
@@ -136,10 +137,26 @@ describe("buildSystemPrompt", () => {
   });
   it("always explains the lines the app writes, and forbids writing them", () => {
     const bare = buildSystemPrompt(env, "(none)", "en", 1, NONE);
-    for (const mark of [CLOCK_MARK, NOTES_MARK, EVENT_MARK, EARLIER_MARK, VOICE_MARK]) {
+    for (const mark of [
+      CLOCK_MARK,
+      NOTES_MARK,
+      INTERRUPTION_MARK,
+      EVENT_MARK,
+      EARLIER_MARK,
+      VOICE_MARK,
+    ]) {
       expect(bare).toContain(mark);
     }
     expect(bare).toContain("never write a line that starts with one of these marks yourself");
+  });
+
+  it("explains the interruption record", () => {
+    const bare = buildSystemPrompt(env, "(none)", "en", 1, NONE);
+    expect(bare).toContain(
+      `- ${INTERRUPTION_MARK} starts your notes on an answer Captain cut in on`,
+    );
+    expect(bare).toContain("Only calls listed as done really happened");
+    expect(bare).toContain("A call marked as running may have partly happened: say so.");
   });
 
   it("explains the reminder of her manner, and keeps the reminder itself short", () => {

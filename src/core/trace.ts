@@ -120,6 +120,8 @@ export interface TurnTrace {
   };
   /** How each hold for his words in this reply ended, and how long it held; absent when none. */
   holds?: { endedBy: HoldEnd; ms: number }[];
+  /** This reply answered his edit of the answer he cut in on, and was given its record. */
+  afterInterruption?: true;
 }
 
 /** Long inputs and answers are cut to this many characters in a trace. */

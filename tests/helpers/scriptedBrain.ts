@@ -8,6 +8,7 @@ import type { LocalEngine } from "../../src/core/engine.ts";
 import type { EnvironmentFacts } from "../../src/core/environment.ts";
 import type { HoldTimers } from "../../src/core/interruptionHold.ts";
 import { MemoryStore } from "../../src/core/memory.ts";
+import type { ChatSessionModelFunctions } from "../../src/core/toolFunction.ts";
 import type { TurnTrace } from "../../src/core/trace.ts";
 import { DEFAULT_TURN_BUDGETS } from "../../src/core/turnBudget.ts";
 import type { BrainEvent } from "../../src/shared/ipc.ts";
@@ -62,7 +63,13 @@ export function expectNoThrownErrors(): void {
 
 export async function scriptedBrain(
   dir: string,
-  options: { budgets?: boolean; holdTimers?: HoldTimers; maxToolSteps?: number } = {},
+  options: {
+    budgets?: boolean;
+    holdTimers?: HoldTimers;
+    maxToolSteps?: number;
+    /** Changes the tools each segment is offered: a stand-in for a tool, say. */
+    tools?: (functions: ChatSessionModelFunctions, host: ToolHost) => ChatSessionModelFunctions;
+  } = {},
 ): Promise<ScriptedBrain> {
   const budgets = options.budgets ?? true;
   const config = new ConfigStore(join(dir, "config.json"));
@@ -168,7 +175,7 @@ export async function scriptedBrain(
     lab: {
       tools: (functions, host) => {
         hosts.push(host);
-        return functions;
+        return options.tools ? options.tools(functions, host) : functions;
       },
     },
     // The clock is given with or without budgets: a budget given by default would otherwise

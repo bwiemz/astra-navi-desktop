@@ -71,6 +71,12 @@ import {
   type HoldTimers,
   type InterruptionHold,
 } from "./interruptionHold.ts";
+import {
+  buildInterruptionRecord,
+  doneLine,
+  INTERRUPTION_MARK,
+  type InterruptionRecordInput,
+} from "./interruptionRecord.ts";
 import { withoutSecrets, type Learner, type ToolRecord } from "./learner.ts";
 import type { OmniAudioTransportEnvelope } from "./llamaServerBackend.ts";
 import {
@@ -180,7 +186,6 @@ import {
   cutWhole,
   matchesCarryOn,
   OFFER_LAPSE_MS,
-  oneLine,
   type TurnBudget,
   type TurnBudgetLimits,
   WRAP_UP_LINES,
@@ -571,20 +576,6 @@ function readFromOutside(taint: TaintSnapshot): boolean {
     taint.mcpTaint ||
     taint.untrustedLocalOnly
   );
-}
-
-/**
- * A call of hers that ran, as one line of what was already done: the tool and what it said.
- * `withheld` (her turn read what is never written down, or text from outside) keeps only the
- * tool: the job's turn reads that line as his message, and so as his to vouch for.
- */
-function doneLine(
-  call: Pick<TracedCall, "tool" | "result" | "outcome">,
-  withheld: boolean,
-): string {
-  const summary = withheld ? "" : cutWhole(oneLine(call.result), 120, "…");
-  const failed = call.outcome === "failed" ? " (failed)" : "";
-  return `- ${call.tool}${failed}${summary ? `: ${summary}` : ""}`;
 }
 
 /** A saved task or skill that went through in a turn. Its handler writes no trace record. */
@@ -1016,9 +1007,24 @@ export class Brain {
   /**
    * His own words in the message being answered (`ownerWordsOf`), a line for each call that ran
    * for it, and whether files or something he pointed at came with it, which a job "carry on"
-   * starts could not take along: kept as `turnBudget` is.
+   * starts could not take along: kept as `turnBudget` is. And, for the record an edit of the
+   * answer is given (8B-1), each segment's calls (the cut one left out), what she said, and
+   * whether what she read may not be kept, stays here, or came from outside.
    */
-  private turnAsk: { words: string; done: string[]; keptOut: boolean } | null = null;
+  private turnAsk: {
+    words: string;
+    done: string[];
+    keptOut: boolean;
+    calls: Pick<TracedCall, "tool" | "result" | "outcome">[];
+    shown: string;
+    readUnsaved: boolean;
+    readLocalOnly: boolean;
+    readOutside: boolean;
+  } | null = null;
+  /** The call of hers that is running now, past its wait for his words (8B-1). */
+  private inFlight: { tool: string; startedAt: number } | null = null;
+  /** A call that came back after its answer was stopped, and did not go through (8B-1). */
+  private cutCall: { tool: string; result: string; traced?: TracedCall } | null = null;
   /**
    * Her offer to finish a budget-stopped message in the background, until his next message
    * of his own: his words, what was done, when the answer ended, and what had been read by then.
@@ -1224,6 +1230,7 @@ export class Brain {
           CLOCK_MARK,
           SCREEN_MARK,
           NOTES_MARK,
+          INTERRUPTION_MARK,
           RAPPORT_MARK,
           TONE_MARK,
           CONTEXT_PULSE_MARK,
@@ -1576,9 +1583,7 @@ export class Brain {
     if (settle === "edit") {
       // His messages waiting behind her answer go. A `queue:` job is not his words (and does not
       // settle the hold either), and her own segments are not his.
-      this.dropWaiting(
-        (m) => !m.event && !m.correction && !(m.taskId ?? "").startsWith("queue:"),
-      );
+      this.dropWaiting((m) => !m.event && !m.correction && !(m.taskId ?? "").startsWith("queue:"));
       // A correction segment belongs to the held answer: its ticket settles when that answer ends.
       this.backlog = this.backlog.filter((m) => !m.correction);
       this.denyAllPending();
@@ -1847,6 +1852,44 @@ export class Brain {
     const next = this.backlog[0];
     if (next?.correction === true && !offersNoTools(next)) return;
     this.wordsHold?.settle("turn-ended");
+  }
+
+  /**
+   * A call that came back once the answer it ran in was stopped was cut off, unless it went
+   * through: a traced call that ended done, or a saved task or skill that ran (8B-1).
+   */
+  private noteCutCall(
+    tool: string,
+    signal: AbortSignal,
+    tracedBefore: number,
+    untracedBefore: number,
+    returned: unknown,
+  ): void {
+    // The answer being written only: a call outliving its answer belongs to none.
+    if (!signal.aborted || this.abort?.signal !== signal) return;
+    const traced = this.tracedCalls.length > tracedBefore ? this.tracedCalls.at(-1) : undefined;
+    if (traced?.outcome === "done" || this.untracedRuns.length > untracedBefore) return;
+    // As the trace keeps it: what may not be written down is blank there.
+    this.cutCall = traced
+      ? { tool, result: traced.result, traced }
+      : {
+          tool,
+          result: typeof returned === "string" ? clipForTrace(withoutSecrets(returned)) : "",
+        };
+  }
+
+  /** What a segment did and said, kept for the record an edit of its answer is given (8B-1). */
+  private noteSegmentForEdit(): void {
+    const ask = this.turnAsk;
+    if (ask === null) return;
+    const cut = this.cutCall?.traced;
+    ask.calls.push(
+      ...callsInOrder(this.tracedCalls, this.untracedRuns).filter((call) => call !== cut),
+    );
+    if (this.replyText) ask.shown = ask.shown ? `${ask.shown}\n${this.replyText}` : this.replyText;
+    ask.readUnsaved ||= this.turnReadUnsaved;
+    ask.readLocalOnly ||= this.turnReadLocalOnly;
+    ask.readOutside ||= readFromOutside(this.taintSnapshot());
   }
 
   /** True while the turn being written is the one for the message sent with `ticket`. */
@@ -2548,8 +2591,39 @@ export class Brain {
     });
   }
 
+  /**
+   * What the answer he cut in on did, for the record his edit is given (everything but the
+   * edit turn's route); the cut call is then forgotten. A call still running is named with no
+   * result.
+   */
+  private takeInterruptedAnswer(): Omit<InterruptionRecordInput, "offMachine"> | null {
+    const ask = this.turnAsk;
+    const cut = this.cutCall ?? (this.inFlight && { tool: this.inFlight.tool, result: null });
+    this.inFlight = null;
+    this.cutCall = null;
+    if (ask === null) return null;
+    const userAddress = this.deps.config.value.character.userAddress;
+    return {
+      request: ask.words,
+      said: ask.shown,
+      saidWithheldNote: replaceInternalCaptain(SAID_NOT_KEPT, userAddress).replace(
+        /^\[\[[^\]]*\]\]\s*/,
+        "",
+      ),
+      calls: [...ask.calls],
+      cut: cut ? { tool: cut.tool, result: cut.result } : null,
+      readUnsaved: ask.readUnsaved,
+      readLocalOnly: ask.readLocalOnly,
+      readOutside: ask.readOutside,
+      nameOnly: new Set([...NEVER_SAVED, ...LOCAL_ONLY_RESULT_TOOLS]),
+      addressLine: (line) => replaceInternalCaptain(line, userAddress),
+    };
+  }
+
   private async runTurn(message: QueuedMessage): Promise<void> {
     const { deps } = this;
+    // An edit of the answer he cut in on: what that answer did, taken before anything is reset.
+    const interrupted = message.interruption ? this.takeInterruptedAnswer() : null;
     this.turnActive = true;
     this.turnsBegun += 1;
     this.makingRoom?.abort();
@@ -2569,7 +2643,14 @@ export class Brain {
         words: ownerWordsOf(message.text),
         done: [],
         keptOut: carriesFiles(message.text) || pointsAtScreen(message.text),
+        calls: [],
+        shown: "",
+        readUnsaved: false,
+        readLocalOnly: false,
+        readOutside: false,
       };
+      // A call cut off in an answer before belongs to that answer, not this one.
+      this.cutCall = null;
     }
     const turnTaskId =
       message.taskId ?? this.deps.engine.routeSummary?.()?.activeTaskId ?? "default";
@@ -3381,6 +3462,10 @@ export class Brain {
                 const latchesBefore = this.currentLatchState();
                 // Whether this call itself brings outside text in, even once the latches are on.
                 const notesBefore = this.outsideNotes;
+                // Running from here, past its wait: cut in on now, it may partly happen.
+                const untracedBefore = this.untracedRuns.length;
+                const running = { tool: toolName, startedAt: Date.now() };
+                this.inFlight = running;
                 let result: Awaited<ReturnType<typeof origHandler>>;
                 try {
                   result = await origHandler(params as never);
@@ -3394,8 +3479,12 @@ export class Brain {
                     after: this.currentLatchState(),
                     notedOutside: this.outsideNotes > notesBefore,
                   });
+                  this.noteCutCall(toolName, signal, tracedBefore, untracedBefore, undefined);
                   throw error;
+                } finally {
+                  if (this.inFlight === running) this.inFlight = null;
                 }
+                const stoppedUnderIt = signal.aborted;
                 // She believes saved tasks live in her notes. When a recall finds nothing and
                 // a task is saved, point her at the tool it is, never at "not saved".
                 if (
@@ -3445,6 +3534,9 @@ export class Brain {
                     outcome: "done",
                     after: this.tracedCalls.length,
                   });
+                }
+                if (stoppedUnderIt) {
+                  this.noteCutCall(toolName, signal, tracedBefore, untracedBefore, result);
                 }
                 collectPrivacySignalsFromValue(result, privacyBuckets, {
                   scanAppsInStrings: true,
@@ -3672,7 +3764,14 @@ export class Brain {
       const form = message.event
         ? ""
         : `\n\n${formLine(message.spoken, characterOverride, promptTier)}`;
-      const rawPrompt = `${mark}${effectiveMessageText}${aside ? `\n\n${aside}` : ""}${notes?.text ?? ""}${form}`;
+      // Beside his words, never in them: her notes on the answer he cut in on, by this route's rules.
+      const record = interrupted
+        ? buildInterruptionRecord({
+            ...interrupted,
+            offMachine: activeLocality?.leavesMachine === true,
+          })
+        : "";
+      const rawPrompt = `${mark}${effectiveMessageText}${aside ? `\n\n${aside}` : ""}${record}${notes?.text ?? ""}${form}`;
       const prompt = activeLocality?.leavesMachine
         ? scrubTextForCloud(rawPrompt, new Map(), deps.environment.home, deps.environment.userName)
         : rawPrompt;
@@ -4591,6 +4690,7 @@ export class Brain {
                 }
               : {}),
             ...(this.segmentHolds.length > 0 ? { holds: [...this.segmentHolds] } : {}),
+            ...(message.interruption ? { afterInterruption: true as const } : {}),
           });
         } catch (error) {
           console.warn("[brain] the record of that reply could not be kept:", error);
@@ -4684,6 +4784,9 @@ export class Brain {
       // A safety net for an answer that ended before its trace was written.
       this.settleHoldAtAnswerEnd();
       this.currentMessage = null;
+      // Before the next message can start: the rest of what she said is let out first.
+      this.moodStream.flush();
+      this.noteSegmentForEdit();
       this.finishReply(turnDryRun);
     }
   }
@@ -4817,7 +4920,14 @@ export class Brain {
           contextTokens: meter.size,
           // Her instructions and tools: what is held beyond the conversation itself.
           fixedTokens: Math.max(0, meter.held - historyTokens),
-          notesMark: [NOTES_MARK, FORM_MARK, RAPPORT_MARK, TONE_MARK, CONTEXT_PULSE_MARK],
+          notesMark: [
+            NOTES_MARK,
+            INTERRUPTION_MARK,
+            FORM_MARK,
+            RAPPORT_MARK,
+            TONE_MARK,
+            CONTEXT_PULSE_MARK,
+          ],
           fromTheShip: (text) => text.startsWith(EVENT_MARK),
           userAddress: this.deps.config.value.character.userAddress,
         },
@@ -5940,6 +6050,7 @@ export class Brain {
       // What old tool calls returned is not needed word for word after a restart.
       const saved = trimOldResults(items, undefined, [
         NOTES_MARK,
+        INTERRUPTION_MARK,
         FORM_MARK,
         RAPPORT_MARK,
         TONE_MARK,
