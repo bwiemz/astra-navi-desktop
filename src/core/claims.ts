@@ -254,10 +254,12 @@ const HAPPENING_NOW: readonly RegExp[] = [
     "i",
   ),
   // "Astra's running that saved cleanup job on Downloads…": a saved task said to be under way.
-  // Not after "next time", "when" and the like: "Next time I'm running the saved task, I'll
-  // show you first" is about a later run, and none of the guards below knows that wording.
+  // Not after "next time", "when" and the like, up to four words and a comma before the
+  // subject: "Next time I'm running the saved task, I'll show you first" and "When you're
+  // ready, I'm starting the saved cleanup" are about a later run, and none of the guards below
+  // knows that wording.
   new RegExp(
-    String.raw`(?<!\b(?:next time|when|whenever|while|once|if|after|until)\s+)\b(?:i'm|i am|${NAVI_NAME}'s|${NAVI_NAME}\s+is)\s+(?:now\s+)?(?:running|doing|starting)\s+(?:that|the|your|this)\s+saved\b`,
+    String.raw`(?<!\b(?:next time|when|whenever|while|once|if|after|until)\b(?:\s+[\w']+){0,4}?,?\s+)\b(?:i'm|i am|${NAVI_NAME}'s|${NAVI_NAME}\s+is)\s+(?:now\s+)?(?:running|doing|starting)\s+(?:that|the|your|this)\s+saved\b`,
     "i",
   ),
 ];

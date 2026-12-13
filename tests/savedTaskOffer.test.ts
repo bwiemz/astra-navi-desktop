@@ -223,6 +223,9 @@ describe("she says a saved task is running now (K2b)", () => {
     "Want me to run the saved task?",
     "I'm running low on ideas.",
     "Next time I'm running the saved task, I'll show you first.",
+    // A guard word that opens a clause before a comma (F6).
+    "Next time, I'm running the saved task first.",
+    "When you're ready, I'm starting the saved cleanup.",
   ])("is not caught: %s", (said) => {
     expect(saysItIsHappeningNow(said)).toBe(false);
   });
