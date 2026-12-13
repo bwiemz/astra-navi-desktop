@@ -334,14 +334,20 @@ export function mountTurnXrayPanel(
     summary.append(
       "Stopped at the time budget: ",
       el("span", "p3-budget-num", `${Math.round(stop.limitMs / 1000)} s`),
-      ` for a ${BUDGET_KIND_WORDS[stop.kind]}, `,
+      ` for a ${BUDGET_KIND_WORDS[stop.kind] ?? "turn"}, `,
       el("span", "p3-budget-num", `${(stop.usedMs / 1000).toFixed(1)} s`),
       " used",
     );
     budgetLine.append(summary);
-    if (stop.notStarted.length > 0) {
-      budgetLine.append(el("p", "p3-budget-detail", `Not started: ${stop.notStarted.join(", ")}`));
-    }
+    budgetLine.append(
+      el(
+        "p",
+        "p3-budget-detail",
+        stop.notStarted.length > 0
+          ? `Not started: ${stop.notStarted.join(", ")}`
+          : "Wrapped up before her next step.",
+      ),
+    );
   };
 
   const render = (): void => {

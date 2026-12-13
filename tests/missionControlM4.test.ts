@@ -308,6 +308,10 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
     const jobInput = formRoot.findAll((el) => el.tagName === "input" && el.type === "text")[0];
     expect(jobInput?.placeholder).toBe("New background job...");
     expect(jobInput?.attributes.get("aria-label")).toBe("New background job title");
+    expect(formRoot.findAll((el) => el.tagName === "button")[0]?.textContent).toBe("Add job");
+    expect(
+      formRoot.findAll((el) => el.attributes.get("aria-label") === "Job priority"),
+    ).toHaveLength(1);
 
     const wsRoot = new FakeElement("div");
     const sentInputs: unknown[] = [];

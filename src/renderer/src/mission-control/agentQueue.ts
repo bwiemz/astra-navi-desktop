@@ -71,8 +71,8 @@ export function renderAgentQueuePanel(
     prioInput.value = "1";
     prioInput.min = "0";
     prioInput.max = "100";
-    prioInput.setAttribute("aria-label", "Agent priority");
-    const addBtn = el("button", "btn-primary", "Enqueue Agent");
+    prioInput.setAttribute("aria-label", "Job priority");
+    const addBtn = el("button", "btn-primary", "Add job");
     addBtn.type = "button";
     addBtn.addEventListener("click", () => {
       const title = titleInput.value.trim();

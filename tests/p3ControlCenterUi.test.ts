@@ -1050,6 +1050,26 @@ describe("Phase 3 Control Center UIs — anchors, DOM safety, panels, and lock/o
         }
       });
 
+      it("always opens to something, even with nothing declined", async () => {
+        const { root } = await mountWith({
+          recentHearing: [],
+          budgetStop: { kind: "spoken", limitMs: 20_000, usedMs: 20_100, notStarted: [] },
+        });
+        expect(lineOf(root)?.querySelector(".p3-budget-detail")?.textContent).toBe(
+          "Wrapped up before her next step.",
+        );
+      });
+
+      it("says turn for a kind it does not know", async () => {
+        const { root } = await mountWith({
+          recentHearing: [],
+          budgetStop: { kind: "mystery", limitMs: 20_000, usedMs: 21_400, notStarted: [] },
+        });
+        const text = lineOf(root)?.querySelector("summary")?.textContent;
+        expect(text).toBe("Stopped at the time budget: 20 s for a turn, 21.4 s used");
+        expect(lineOf(root)?.textContent).not.toContain("undefined");
+      });
+
       it("is absent when budgetStop is null or missing", async () => {
         for (const diag of [{ recentHearing: [], budgetStop: null }, { recentHearing: [] }]) {
           const line = lineOf((await mountWith(diag)).root);

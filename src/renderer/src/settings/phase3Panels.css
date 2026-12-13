@@ -405,8 +405,23 @@
 
 .p3-budget-stop > .p3-budget-summary {
   cursor: pointer;
+  list-style: none;
   font-weight: 800;
   color: var(--beacon);
+}
+
+.p3-budget-summary::-webkit-details-marker {
+  display: none;
+}
+
+.p3-budget-summary::before {
+  content: "▸";
+  margin-right: 6px;
+  color: var(--holo);
+}
+
+.p3-budget-stop[open] > .p3-budget-summary::before {
+  content: "▾";
 }
 
 .p3-budget-stop > .p3-budget-summary:focus-visible {
