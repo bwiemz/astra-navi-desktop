@@ -250,9 +250,13 @@ Her reply balloon, message box and log are part of her window, which grows from 
 - **When her work is done** (the `done` phase, after the turn ends), the balloon opens where she
   is, showing the reply. Her window grows up and left as today; the perch engine clamps it on
   screen, and she may shift a little, which is fine because no reach is active then.
-- **Going home:** after the balloon closes (as it does today), plus the linger; with no reply
-  text, 2.5 s after the turn ends as before. A new target while the balloon is open keeps her
-  there: the balloon closes and the trip begins.
+- **Going home (RB34):** once the balloon is reported open after `done`, she stays until it
+  closes plus the 2.5 s linger, or until a reading cap of 8 s (`WORK_PRESENCE_READ_MS`) from that
+  first report, whichever comes first. She then flies home with the balloon still open: it is
+  part of her window and rides home with it, and it is never hidden to make her leave. With no
+  reply text she goes home 2.5 s after the turn ends as before; if the balloon is never reported
+  open, 20 s after the turn ends. A new target while the balloon is open keeps her there: the
+  pending return is cancelled, the balloon is held back and the trip begins.
 
 ### Her own pixels in her screenshots
 
@@ -301,8 +305,10 @@ New `src/main/workPresence.ts` (`WorkPresenceController`), fed from both BrainEv
    `ui.workTarget` / `onWorkTarget` call with `ready` (or at the cap).
 7. After the turn ends (`status idle`, `reply-end`, or `error`), sends `done` (the renderer plays
    the "done" gesture and opens the held balloon). It ends the visit (`return`) once the balloon has
-   closed plus a **2.5 s linger**, or 2.5 s after the turn ends when there is no reply text. A new
-   target during the linger or while the balloon is open cancels the return.
+   closed plus a **2.5 s linger**, or **8 s** after the balloon was first reported open, whichever
+   comes first (RB34; the balloon stays open and goes home with her), or 2.5 s after the turn ends
+   when there is no reply text. A new target during the linger or while the balloon is open
+   cancels the return.
 8. Refuses to start a trip while the message box or log is open (the renderer reports both).
 
 ### Perch controller: on-demand visits
