@@ -600,7 +600,14 @@ export function registerSelfRepairSubsystem(
       "repair.list": async () => {
         ready();
         await refreshJobs();
-        return { jobs: [...jobs].reverse(), enabled: enabled(), safeMode: safeMode() };
+        return {
+          // Each job carries its title-form label from this daemon's live config (an MCP part is
+          // named by his config, which the asking CLI or card may not hold).
+          jobs: [...jobs].reverse().map((job) => ({ ...job, label: jobLabel(job, mcpNames) })),
+          enabled: enabled(),
+          safeMode: safeMode(),
+          maxAttempts: maxAttempts(),
+        };
       },
       "repair.retry": async (params) => {
         ready();

@@ -93,7 +93,12 @@ describe("self-repair is opt-in at the daemon", () => {
     expect(polling).toHaveBeenCalledWith(60_000);
     const list = daemon.getRegisteredRpcHandler("repair.list");
     expect(list).toBeDefined();
-    expect(await list?.({}, {} as never)).toEqual({ jobs: [], enabled: true, safeMode: false });
+    expect(await list?.({}, {} as never)).toEqual({
+      jobs: [],
+      enabled: true,
+      safeMode: false,
+      maxAttempts: expect.any(Number),
+    });
     expect(order.slice(0, 2)).toEqual(["seal", "host-start"]);
 
     await daemon.stop();

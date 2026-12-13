@@ -13,6 +13,8 @@ import {
   type RoutingMode,
 } from "../core/dataRoutingPolicy.ts";
 import { dataDir } from "../core/paths.ts";
+import type { RepairJob } from "../core/selfRepair/journal.ts";
+import { summaryRow, targetOf } from "../core/selfRepair/report.ts";
 import type { ProviderKind } from "../core/providers/types.ts";
 import { floatToPcm16le, wavFromPcm16le } from "../core/voice/pcm16.ts";
 import { offMachineConsentKey } from "../core/openaiBackend.ts";
@@ -83,6 +85,8 @@ export interface CliDeps {
   stderr?: CliOutputStream;
   stdin?: NodeJS.ReadableStream;
   createClient?: () => DaemonIpcClient;
+  /** The clock `astra repairs` words its times against (tests pin it). */
+  now?: () => number;
   createDaemon?: () => AstraDaemon;
   spawnDetachedDaemon?: (cliPath: string) => number | undefined;
   /** Her data folder, for commands that work on it without a daemon (`dataDir()` if not given). */
@@ -165,6 +169,9 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
   return { positional, flags, multiFlags };
 }
 
+const REPAIR_TARGET_FORMS =
+  "Targets: brain, voice:daemon, hearing:daemon, mcp:<id> (voice:desktop and hearing:desktop are repaired by the desktop app).";
+
 function printHelp(out: CliOutputStream): void {
   out.write(
     [
@@ -173,6 +180,8 @@ function printHelp(out: CliOutputStream): void {
       "Usage:",
       "  astra health [--json]",
       "  astra status [--json]",
+      "  astra repairs [--json]   (what she has repaired in herself, and is repairing)",
+      "  astra repair stop|retry <brain|voice:daemon|hearing:daemon|mcp:<id>>",
       ...DOCTOR_HELP_LINES,
       "  astra chat [message] [--task <id>] [--model <provider:model>] [--consent-remote] [--dry-run] [--standalone] [--json]",
       "  astra run <prompt> [--task <id>] [--model <provider:model>] [--consent-remote] [--auto-approve allow|deny] [--dry-run] [--json]",
@@ -913,6 +922,71 @@ export async function runCli(
           ? `"${folder}" is no longer recorded as imported: it loads as your own skill from her next start (restart Astra Navi if it is running).\n`
           : `"${folder}" was not recorded as imported. Nothing was changed.\n`,
       );
+      return 0;
+    }
+
+    if (cmd === "repairs" || cmd === "repair") {
+      const callRepair = async (
+        method: string,
+        rpcParams: Record<string, unknown>,
+      ): Promise<unknown> => {
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call(method, rpcParams),
+          (d) => {
+            const handler = d.getRegisteredRpcHandler(method);
+            if (!handler) throw new Error(`Self-repair is not available (${method}).`);
+            return Promise.resolve(
+              handler(rpcParams, {
+                emitEvent: () => undefined,
+                principal: resolveLocalIpcPrincipal(),
+              }),
+            );
+          },
+        );
+        return result;
+      };
+
+      if (cmd === "repairs") {
+        const list = (await callRepair("repair.list", {})) as {
+          jobs: (RepairJob & { label: string })[];
+          enabled: boolean;
+          safeMode: boolean;
+          maxAttempts: number;
+        };
+        if (asJson) {
+          out.write(`${JSON.stringify(list, null, 2)}\n`);
+          return 0;
+        }
+        const now = (deps.now ?? Date.now)();
+        // The daemon sends the newest job first, with the label from its live config.
+        const rows = list.jobs.map((j) => summaryRow(j, j.label, now, list.maxAttempts));
+        out.write(`${rows.length > 0 ? rows.join("\n") : "Nothing has needed repairing."}\n`);
+        if (!list.enabled) out.write("Self-repair is off. Turn it on in Settings.\n");
+        if (list.safeMode) out.write("Repairs are paused in safe mode.\n");
+        return 0;
+      }
+
+      const target = positional[2];
+      if ((sub !== "stop" && sub !== "retry") || target === undefined || positional.length > 3) {
+        err.write(`Usage: astra repair stop|retry <target>\n${REPAIR_TARGET_FORMS}\n`);
+        return 1;
+      }
+      const parsed = targetOf(target);
+      if (parsed === null || parsed.kind === "tool") {
+        err.write(`"${target}" is not a part she repairs.\n${REPAIR_TARGET_FORMS}\n`);
+        return 1;
+      }
+      if ((parsed.kind === "voice" || parsed.kind === "hearing") && parsed.host === "desktop") {
+        // The daemon refuses these too: the desktop app runs its own repairs of them.
+        err.write(
+          `${target} is repaired by the desktop app; ${sub === "stop" ? "stop it" : "retry it"} there.\n`,
+        );
+        return 1;
+      }
+      await callRepair(sub === "stop" ? "repair.stop" : "repair.retry", { target });
+      out.write(sub === "stop" ? `Stopped repairing ${target}.\n` : `Trying ${target} again.\n`);
       return 0;
     }
 

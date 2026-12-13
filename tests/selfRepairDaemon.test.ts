@@ -744,9 +744,13 @@ describe("the RPCs", () => {
     await rig.rpc("repair.record", { record: { t: "host-start", host: "desktop", at: t } });
     await rig.rpc("repair.record", { record: desktopStart("d1", "hearing:desktop", t + 1) });
     await rig.rpc("repair.record", { record: desktopStart("d2", "voice:desktop", t + 2) });
-    const list = (await rig.rpc("repair.list")) as { jobs: RepairJob[]; enabled: boolean };
+    const list = (await rig.rpc("repair.list")) as {
+      jobs: (RepairJob & { label: string })[];
+      enabled: boolean;
+    };
     expect(list.jobs.map((j) => j.id)).toEqual(["d2", "d1"]);
-    expect(list).toMatchObject({ enabled: true, safeMode: false });
+    expect(list).toMatchObject({ enabled: true, safeMode: false, maxAttempts: 3 });
+    expect(list.jobs.map((j) => j.label)).toEqual(["Voice (desktop app)", "Hearing (desktop app)"]);
   });
 
   it("repair.hostState reads the game, safe mode and settings live", async () => {
