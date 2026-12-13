@@ -2,7 +2,12 @@
  * Tool side of work presence: what a tool calls to say where it is about to act. The answer
  * never changes what the tool does, so every failure is swallowed here.
  */
-import type { PresenceRect, WorkPresencePort, WorkTargetRequest } from "../shared/workPresence.ts";
+import type {
+  PresenceRect,
+  WorkPresencePort,
+  WorkTargetOutcome,
+  WorkTargetRequest,
+} from "../shared/workPresence.ts";
 import type { DesktopLayout, WindowDetail } from "./desktop.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import { findIdeWindow } from "./ideWindowMatch.ts";
@@ -32,7 +37,8 @@ function isBrowserClass(appClass: string): boolean {
 export type WorkSubject = { kind: "path"; path: string } | { kind: "ide" } | { kind: "browser" };
 
 export interface ToolPresence {
-  target(req: WorkTargetRequest): Promise<void>;
+  /** The port's answer, or null when nothing was sent or it failed. */
+  target(req: WorkTargetRequest): Promise<WorkTargetOutcome | null>;
   subject(s: WorkSubject): Promise<void>;
   launch<T>(hint: { appId?: string }, run: () => Promise<T>): Promise<T>;
 }
@@ -67,11 +73,12 @@ export function createToolPresence(deps: ToolPresenceDeps): ToolPresence {
     return layout;
   }
 
-  async function target(req: WorkTargetRequest): Promise<void> {
+  async function target(req: WorkTargetRequest): Promise<WorkTargetOutcome | null> {
     try {
-      await deps.port.show(req, { away: deps.away() });
+      return await deps.port.show(req, { away: deps.away() });
     } catch {
       // Presence is decoration; a failure must never reach the tool.
+      return null;
     }
   }
 
@@ -149,13 +156,34 @@ export function windowRectOf(w: PresenceRect): PresenceRect {
   return { x: w.x, y: w.y, width: w.width, height: w.height };
 }
 
-/** The boxes of her own windows (matched by app, as everywhere): geometry only, no titles. */
+/** True when a look announcement may have moved her, so her place must be read afresh. */
+export function mayHaveMoved(outcome: WorkTargetOutcome | null): boolean {
+  return outcome === "ready" || outcome === "timeout";
+}
+
+/**
+ * The boxes of her own windows (matched by app, as everywhere): geometry only, no titles.
+ * A minimized one covers nothing, and one that holds the whole target window cannot be her
+ * avatar (a click-through overlay, say): neither masks.
+ */
 export function ownWindowRects(
   windows: readonly WindowDetail[],
   ownApps: readonly string[],
+  target?: PresenceRect,
 ): PresenceRect[] {
   return windows
-    .filter((w) => ownApps.some((own) => own.toLowerCase() === w.app.toLowerCase()))
+    .filter(
+      (w) =>
+        !w.minimized &&
+        ownApps.some((own) => own.toLowerCase() === w.app.toLowerCase()) &&
+        !(
+          target &&
+          w.x <= target.x &&
+          w.y <= target.y &&
+          w.x + w.width >= target.x + target.width &&
+          w.y + w.height >= target.y + target.height
+        ),
+    )
     .map(windowRectOf);
 }
 

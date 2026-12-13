@@ -51,8 +51,8 @@ import { ShipEars, SHIP_EARS_RATE, trimSilence } from "./shipEars.ts";
 import type { Sight } from "./sight.ts";
 import { describeSomMarks } from "./som.ts";
 import { describeTimeline, type ScreenWatch } from "./watch.ts";
-import { ownWindowRects, windowRectOf } from "./workPresenceHost.ts";
-import type { WorkTargetKind } from "../shared/workPresence.ts";
+import { mayHaveMoved, ownWindowRects, windowRectOf } from "./workPresenceHost.ts";
+import type { WorkTargetKind, WorkTargetOutcome } from "../shared/workPresence.ts";
 
 /**
  * What she is told when a helper model is not on this computer and its download has not been
@@ -180,9 +180,11 @@ export function createDesktopTools(
 ): ChatSessionModelFunctions {
   const { sight, scriptDir, adapter, antiCheatGuard } = services;
   /** Tells the desktop app which window she is about to act on (geometry only). */
-  const showAt = async (kind: WorkTargetKind, target: WindowDetail): Promise<void> => {
-    await host.presence?.target({ kind, windowRect: windowRectOf(target) });
-  };
+  const showAt = async (
+    kind: WorkTargetKind,
+    target: WindowDetail,
+  ): Promise<WorkTargetOutcome | null> =>
+    (await host.presence?.target({ kind, windowRect: windowRectOf(target) })) ?? null;
   const assertDesktopAntiCheat = (
     action: string,
     target?: { app?: string; title?: string } | null,
@@ -363,13 +365,17 @@ export function createDesktopTools(
                                 .catch(() => [])
                             : [];
                         let somSeen;
-                        await showAt("look", chosen);
+                        const looked = await showAt("look", chosen);
+                        // She may have stepped aside: the mask is where she is now.
+                        const herNow = mayHaveMoved(looked)
+                          ? await getLayout().catch(() => layout)
+                          : layout;
                         try {
                           somSeen = await sight.lookAtWindowWithSom({
                             window: chosen,
                             desktop: { width: layout.width, height: layout.height },
                             controls,
-                            excludeRects: ownWindowRects(layout.windows, ownApps),
+                            excludeRects: ownWindowRects(herNow.windows, ownApps, chosen),
                             ...(input.question ? { question: input.question } : {}),
                             signal: host.signal(),
                           });

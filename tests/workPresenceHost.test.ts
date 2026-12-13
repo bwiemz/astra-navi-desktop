@@ -24,7 +24,7 @@ describe("createToolPresence", () => {
   it("swallows a rejecting port", async () => {
     const show = vi.fn<WorkPresencePort["show"]>(async () => Promise.reject(new Error("x")));
     const presence = createToolPresence({ port: { show }, away: () => false });
-    await expect(presence.target(REQ)).resolves.toBeUndefined();
+    await expect(presence.target(REQ)).resolves.toBeNull();
   });
 
   it("swallows a port that throws synchronously", async () => {
@@ -36,7 +36,7 @@ describe("createToolPresence", () => {
       },
       away: () => false,
     });
-    await expect(presence.target(REQ)).resolves.toBeUndefined();
+    await expect(presence.target(REQ)).resolves.toBeNull();
   });
 
   it("subject resolves and launch just runs without a layout source", async () => {

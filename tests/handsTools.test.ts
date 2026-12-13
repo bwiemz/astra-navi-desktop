@@ -10,7 +10,7 @@ import {
 } from "../src/core/hands.ts";
 import { createDesktopTools } from "../src/core/desktopTools.ts";
 import type { ToolPresence } from "../src/core/workPresenceHost.ts";
-import type { WorkTargetRequest } from "../src/shared/workPresence.ts";
+import type { WorkTargetOutcome, WorkTargetRequest } from "../src/shared/workPresence.ts";
 import type { PlatformAdapter } from "../src/core/platform/adapter.ts";
 import { SemanticResolver } from "../src/core/semanticBridge.ts";
 import { createHandsTools } from "../src/core/handsTools.ts";
@@ -832,9 +832,18 @@ describe("clicking on words she can see", () => {
       expect(hands.pointer).not.toHaveBeenCalled();
     });
 
-    it("does not click a numbered mark inside her window", async () => {
+    it("does not refuse a numbered mark under where she is now", async () => {
       coverKate();
-      const { operate, hands } = rig();
+      const order: string[] = [];
+      const presence: ToolPresence = {
+        target: async (req) => {
+          order.push(`presence:${req.kind}`);
+          return null;
+        },
+        subject: async () => undefined,
+        launch: (_hint, run) => run(),
+      };
+      const { operate, hands } = rig({ presence });
       rememberSomMarks(
         "{kate}",
         buildSomMarks({
@@ -857,8 +866,80 @@ describe("clicking on words she can see", () => {
       );
       const result = await operate({ action: "click", window: "kate", which: 1 });
       rememberSomMarks("{kate}", []);
-      expect(result).toContain("Nothing was clicked");
-      expect(hands.pointer).not.toHaveBeenCalled();
+      expect(result).toContain("Clicked [1]");
+      expect(order[0]).toBe("presence:pointer");
+      expect(hands.pointer).toHaveBeenCalledTimes(1);
+    });
+
+    describe("where she is when the picture is taken", () => {
+      const corner = { x: 1700, y: 550 };
+      /** Her window over the editor until the look announcement, then back in the corner. */
+      function moving(outcome: WorkTargetOutcome | null) {
+        let moved = false;
+        desk.desktopLayout.mockImplementation(async () =>
+          layoutOf([kate, konsole, game, moved ? { ...hers, ...corner } : herOver()]),
+        );
+        const presence: ToolPresence = {
+          target: async (req) => {
+            if (req.kind === "look") moved = true;
+            return req.kind === "look" ? outcome : null;
+          },
+          subject: async () => undefined,
+          launch: (_hint, run) => run(),
+        };
+        return presence;
+      }
+
+      it.each<WorkTargetOutcome>(["ready", "timeout"])(
+        "reads her place afresh after a look that reports %s",
+        async (outcome) => {
+          const { operate, hands, findOnScreen } = rig({ presence: moving(outcome) });
+          findOnScreen.mockResolvedValue([{ line: "Play", x: 0.25, y: 0.3 }]);
+          expect(await operate({ action: "click", window: "kate", name: "Play" })).toContain(
+            'Clicked on "Play"',
+          );
+          expect(hands.pointer).toHaveBeenCalledWith(0.25, 0.3, { button: "left", clicks: 1 });
+        },
+      );
+
+      it.each<WorkTargetOutcome | null>(["gated", "cannot-move", "no-app", null])(
+        "keeps the layout she held after a look that reports %s",
+        async (outcome) => {
+          const { operate, hands, findOnScreen } = rig({ presence: moving(outcome) });
+          findOnScreen.mockResolvedValue([{ line: "Play", x: 0.25, y: 0.3 }]);
+          // The first listing, taken before the look, put her over that spot.
+          desk.desktopLayout.mockImplementationOnce(async () =>
+            layoutOf([kate, konsole, game, herOver()]),
+          );
+          expect(await operate({ action: "click", window: "kate", name: "Play" })).toContain(
+            "is not written anywhere she can see in that window",
+          );
+          expect(hands.pointer).not.toHaveBeenCalled();
+        },
+      );
+    });
+
+    it("is not masked by a minimized window of hers", async () => {
+      desk.desktopLayout.mockResolvedValue(
+        layoutOf([kate, konsole, game, { ...herOver(), minimized: true }]),
+      );
+      const { operate, hands, findOnScreen } = rig();
+      findOnScreen.mockResolvedValue([{ line: "Play", x: 0.25, y: 0.3 }]);
+      expect(await operate({ action: "click", window: "kate", name: "Play" })).toContain(
+        'Clicked on "Play"',
+      );
+      expect(hands.pointer).toHaveBeenCalledTimes(1);
+    });
+
+    it("is not masked by a window of hers that holds the whole target window", async () => {
+      const overlay = { ...hers, x: 0, y: 0, width: 2000, height: 1000 };
+      desk.desktopLayout.mockResolvedValue(layoutOf([kate, konsole, game, overlay]));
+      const { operate, hands, findOnScreen } = rig();
+      findOnScreen.mockResolvedValue([{ line: "Play", x: 0.25, y: 0.3 }]);
+      expect(await operate({ action: "click", window: "kate", name: "Play" })).toContain(
+        'Clicked on "Play"',
+      );
+      expect(hands.pointer).toHaveBeenCalledTimes(1);
     });
   });
 });
@@ -1387,12 +1468,16 @@ describe("telling where she is about to act", () => {
   const SAVE_RECT = { x: 140, y: 150, width: 80, height: 30 };
 
   /** A presence stand-in that writes into a log shared with the fake hands. */
-  function recorder(order: string[]): { presence: ToolPresence; calls: WorkTargetRequest[] } {
+  function recorder(
+    order: string[],
+    outcome: WorkTargetOutcome | null = null,
+  ): { presence: ToolPresence; calls: WorkTargetRequest[] } {
     const calls: WorkTargetRequest[] = [];
     const presence: ToolPresence = {
       target: async (req) => {
         calls.push(req);
         order.push(`presence:${req.kind}`);
+        return outcome;
       },
       subject: async () => undefined,
       launch: (_hint, run) => run(),
@@ -1686,19 +1771,26 @@ describe("telling where she is about to act", () => {
 describe("window tools telling where they act", () => {
   const KATE_RECT = { x: 100, y: 100, width: 800, height: 600 };
 
-  function desktopRig(order: string[], calls: WorkTargetRequest[]) {
+  function desktopRig(
+    order: string[],
+    calls: WorkTargetRequest[],
+    outcome: WorkTargetOutcome | null = null,
+  ) {
     const presence: ToolPresence = {
       target: async (req) => {
         calls.push(req);
         order.push(`presence:${req.kind}`);
+        return outcome;
       },
       subject: async () => undefined,
       launch: (_hint, run) => run(),
     };
-    const lookAtWindowWithSom = vi.fn(async () => {
-      order.push("capture");
-      return { description: "", text: "", marks: [] };
-    });
+    const lookAtWindowWithSom = vi.fn<(options: Record<string, unknown>) => Promise<unknown>>(
+      async () => {
+        order.push("capture");
+        return { description: "", text: "", marks: [] };
+      },
+    );
     const tools = createDesktopTools(
       {
         policy: () => ({ workspace: SCRIPTS, home: SCRIPTS, ownApps: OWN }),
@@ -1721,6 +1813,7 @@ describe("window tools telling where they act", () => {
       },
     );
     return {
+      lookAtWindowWithSom,
       look: tools[TOOLS.lookAtScreen] as unknown as {
         handler(input: { window?: string }): Promise<string>;
       },
@@ -1737,6 +1830,36 @@ describe("window tools telling where they act", () => {
     await look.handler({ window: "kate" });
     expect(calls).toEqual([{ kind: "look", windowRect: KATE_RECT }]);
     expect(order).toEqual(["presence:look", "capture"]);
+  });
+
+  it("masks with her place as it is after the look, not before", async () => {
+    const stepAside = (outcome: WorkTargetOutcome | null) => {
+      const calls: WorkTargetRequest[] = [];
+      let moved = false;
+      desk.desktopLayout.mockImplementation(async () =>
+        layoutOf([
+          kate,
+          konsole,
+          game,
+          moved ? { ...hers, x: 1700, y: 550 } : { ...hers, x: 400, y: 200 },
+        ]),
+      );
+      const rig = desktopRig([], calls, outcome);
+      return { ...rig, flip: () => (moved = true), calls };
+    };
+    const excluded = async (outcome: WorkTargetOutcome | null) => {
+      const r = stepAside(outcome);
+      r.flip();
+      // The listing she held was taken before she moved: only a fresh one has her in the corner.
+      desk.desktopLayout.mockImplementationOnce(async () =>
+        layoutOf([kate, konsole, game, { ...hers, x: 400, y: 200 }]),
+      );
+      await r.look.handler({ window: "kate" });
+      return r.lookAtWindowWithSom.mock.calls[0]?.[0]?.excludeRects;
+    };
+    expect(await excluded("ready")).toEqual([{ x: 1700, y: 550, width: 280, height: 430 }]);
+    expect(await excluded("gated")).toEqual([{ x: 400, y: 200, width: 280, height: 430 }]);
+    expect(await excluded(null)).toEqual([{ x: 400, y: 200, width: 280, height: 430 }]);
   });
 
   it("says which window she is about to move, before moving it", async () => {

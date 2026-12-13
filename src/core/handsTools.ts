@@ -37,7 +37,12 @@ import {
   type OperateInput,
 } from "./operateRules.ts";
 import { TOOLS } from "./permissions.ts";
-import { ownWindowRects, rectInsideWindow, windowRectOf } from "./workPresenceHost.ts";
+import {
+  mayHaveMoved,
+  ownWindowRects,
+  rectInsideWindow,
+  windowRectOf,
+} from "./workPresenceHost.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
 import { assertSafeDesktopDispatch, matchControlExact } from "./platform/safety.ts";
 import {
@@ -51,7 +56,7 @@ import {
 } from "./semanticBridge.ts";
 import type { Sight, TextSpot } from "./sight.ts";
 import type { HybridVisualGrounder } from "./visualGrounder.ts";
-import type { PresenceRect, WorkTargetKind } from "../shared/workPresence.ts";
+import type { PresenceRect, WorkTargetKind, WorkTargetOutcome } from "../shared/workPresence.ts";
 
 /** What working inside other programs needs. */
 export interface HandsServices {
@@ -144,15 +149,17 @@ export function createHandsTools(
     kind: WorkTargetKind,
     target: WindowDetail,
     extra: { elementRect?: PresenceRect; clickPoint?: { x: number; y: number } } = {},
-  ): Promise<void> => {
+  ): Promise<WorkTargetOutcome | null> => {
     const windowRect = windowRectOf(target);
     const elementRect = rectInsideWindow(extra.elementRect, windowRect);
-    await host.presence?.target({
-      kind,
-      windowRect,
-      ...(elementRect ? { elementRect } : {}),
-      ...(extra.clickPoint ? { clickPoint: extra.clickPoint } : {}),
-    });
+    return (
+      (await host.presence?.target({
+        kind,
+        windowRect,
+        ...(elementRect ? { elementRect } : {}),
+        ...(extra.clickPoint ? { clickPoint: extra.clickPoint } : {}),
+      })) ?? null
+    );
   };
 
   /** True while the window is still the one in front: checked right before keys are sent. */
@@ -199,7 +206,7 @@ export function createHandsTools(
   ): Promise<string> => {
     const phrase = (step.name ?? "").trim();
     // Her own windows are not part of what she finds: neither words nor marks on them count.
-    const hers = ownWindowRects(layout.windows, ownApps);
+    let hers = ownWindowRects(layout.windows, ownApps, target);
     const overHers = (x: number, y: number): boolean =>
       hers.some(
         (rect) =>
@@ -226,14 +233,11 @@ export function createHandsTools(
           );
           return `Nothing was clicked: target [${mark.id}] is "${riskText}", which may be hard to undo. ${tail}`;
         }
-        const x = mark.center.x * layout.width;
-        const y = mark.center.y * layout.height;
-        if (overHers(x, y)) {
-          return `Nothing was clicked: target [${mark.id}] is on her own window, not on ${target.app}. Call look_at_screen again before clicking.`;
-        }
         if (!(await bringForward(target))) {
           return "Nothing was clicked: that window could not be brought to the front.";
         }
+        const x = mark.center.x * layout.width;
+        const y = mark.center.y * layout.height;
         // Shown before the safety look below, so the look stays right before the click.
         await showAt("pointer", target, { clickPoint: { x, y } });
         const under = rehearsing()
@@ -284,7 +288,12 @@ export function createHandsTools(
     // The screen is read afresh every time, even when she is picking from a list she was
     // just shown: where the words were a moment ago is not where a click may go now.
     let found: TextSpot[];
-    await showAt("look", target);
+    const looked = await showAt("look", target);
+    if (mayHaveMoved(looked)) {
+      // She may have stepped aside: the mask is where she is now, not where she was.
+      const fresh = await getLayout().catch(() => null);
+      if (fresh) hers = ownWindowRects(fresh.windows, ownApps, target);
+    }
     try {
       found = await sight.findOnScreen(phrase, host.signal(), {
         left: target.x / layout.width,
