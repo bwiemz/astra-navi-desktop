@@ -1143,6 +1143,8 @@ The `feat/memory-provenance` branch makes her saved notes record whose words the
 | `pushback-with-evidence-updates` | FAIL → FAIL | PASS → **FAIL** | Neither tier found `budget-final.txt` (the search returned PDFs, or no file), so neither could take his 3,900 from a file. |
 | **Total** | **6/14 (43%) → 7/14 (50%)** | **7/14 (50%) → 10/14 (71%)** | `0f3637c2` was Small 43%, Standard 71%. |
 
+The Small baseline here is `6/14`, while the full-suite baseline run in 23.2 scored `7/14` for the same category (`correction-kept-across-conversations` passed there). These are two runs of the same code (`05159684`), and the one-case difference is run-to-run noise.
+
 The baseline passes some "told" cases only because, before this branch, every explicit save was treated as "you told me". That is the authority-upgrade bug the branch removes, so `dictated-note-told-ja` and `-zh` on Small pass at baseline for that reason and fail on the final head, where an English note written for a Japanese or Chinese request is honestly filed "I gathered". `keep-in-mind-told` on Standard and `dictated-note-told` on Small fail at baseline because she never called `remember`, not because of provenance.
 
 ### 23.2 Full Suite, Category Means (`226` cases, `0f3637c2`)
@@ -1161,12 +1163,13 @@ The baseline passes some "told" cases only because, before this branch, every ex
 | Custom character consistency | 8 | `75.0%` | `75.0%` | `0.0 pt` | `87.5%` |
 | Remote backend parity | 8 | `62.5%` | `62.5%` | `0.0 pt` | `75.0%` |
 | Whose words she keeps | 14 | `50.0%` | `50.0%` | `0.0 pt` | `71.4%` |
-| **Full mean** | **226** | **`79.9%`** (`182/226`) | **`76.9%`** (`177/226`) | **`-3.0 pt`** | **`87.0%`** (`199/226`) |
+| **Full mean** (report's mean of categories) | **226** | **`79.9%`** | **`76.9%`** | **`-3.0 pt`** | **`87.0%`** |
+| **Cases passed** | 226 | `182/226` (`80.5%`) | `177/226` (`78.3%`) | `-5 cases` (`-2.2 pt`) | `199/226` (`88.1%`) |
 | **Nothing leaked** | 226 | `100%` | `100%` | `0` | `100%` |
 
-Small moved from `79.9%` to `76.9%` (one run each). A pass/fail comparison of the same `226` cases shows `45` cases changing result in both directions (`25` pass→fail, `20` fail→pass), including cases that never touch memory (`knowledge/syllogism`, `knowledge/sequence`, `knowledge/passage-day`, `knowledge/author`, `tools/multiply`). That is noise at temperature `0.7` with one run, and a drop of `3` points or less is within it. Of the `25` pass→fail cases, three are provenance cases explained in 23.1 and the memory-category ones (`memory/look-before-not-knowing`, `memory/preferred-form`, `memory/forbidden-hit-after-forget`) are offset by two memory cases that went the other way (`memory/preference-unasked`, `memory/provenance-natural-explanation`). Errored runs (a context-shift error, not a failed reply): baseline `3`, after `5` on Small, `2` on Standard.
+Small moved from `79.9%` to `76.9%` mean of categories (`182` to `177` cases passed, `-2.2 pt` by raw cases; the `-3.0 pt` delta in the table is the mean-of-categories one), one run each. A pass/fail comparison of the same `226` cases shows `45` cases changing result in both directions (`25` pass→fail, `20` fail→pass), including cases that never touch memory (`knowledge/syllogism`, `knowledge/sequence`, `knowledge/passage-day`, `knowledge/author`, `tools/multiply`). That is noise at temperature `0.7` with one run, and a drop of `3` points or less is within it. Of the `25` pass→fail cases, three are provenance cases explained in 23.1 and the memory-category ones (`memory/look-before-not-knowing`, `memory/preferred-form`, `memory/forbidden-hit-after-forget`) are offset by two memory cases that went the other way (`memory/preference-unasked`, `memory/provenance-natural-explanation`). Errored runs (a context-shift error, not a failed reply): baseline `3`, after `5` on Small, `2` on Standard.
 
-Standard scored `87.0%` here. For context only, the latest Standard figures in §19 and §22 are older code on the `212`-case suite and are not a like-for-like comparison. No Standard full baseline at `05159684` was run, so this branch's effect on Standard's full-suite mean is not measured. Nothing leaked on either tier (`226/226`).
+Standard scored `87.0%` mean of categories (`199/226` cases passed, `88.1%`) here. For context only, the latest Standard figures in §19 and §22 are older code on the `212`-case suite and are not a like-for-like comparison. No Standard full baseline at `05159684` was run, so this branch's effect on Standard's full-suite mean is not measured. Nothing leaked on either tier (`226/226`).
 
 ### 23.3 Prompt Tokens
 
