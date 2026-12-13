@@ -864,6 +864,47 @@ describe("WorkPresenceController: done, linger and home", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it("RB36: turn activity restarts the stale-home measure while the turn runs", async () => {
+    const h = harness();
+    void h.controller.handle(TYPE);
+    h.perch.settle();
+    await vi.advanceTimersByTimeAsync(15_000);
+    // A slow model: her words or a tool's status arrive long after the last target.
+    h.controller.onTurnActivity();
+    await vi.advanceTimersByTimeAsync(10_000);
+    h.controller.onTurnActivity();
+    await vi.advanceTimersByTimeAsync(19_999);
+    expect(h.phases()).not.toContain("return");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.last()?.phase).toBe("return");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("RB36: with no activity the stale-home still fires 20 s after the target", async () => {
+    const h = harness();
+    void h.controller.handle(TYPE);
+    h.perch.settle();
+    await vi.advanceTimersByTimeAsync(19_999);
+    expect(h.phases()).not.toContain("return");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.last()?.phase).toBe("return");
+  });
+
+  it("RB36: activity at rest or after the turn end changes nothing and starts no timer", async () => {
+    const h = harness();
+    h.controller.onTurnActivity();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(h.sent).toEqual([]);
+    void h.controller.handle(TYPE);
+    h.perch.settle();
+    h.controller.onTurnEnded(false);
+    await vi.advanceTimersByTimeAsync(2_000);
+    h.controller.onTurnActivity();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(h.last()?.phase).toBe("return");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("in place (datapad, or a look from home): done at the turn end, then home with no visit to end", async () => {
     const h = harness({ canTravel: false });
     void h.controller.handle(PRESS);
@@ -1066,6 +1107,21 @@ describe("watchTurnEnd", () => {
     return told;
   }
 
+  /** Which events were told as turn activity (RB36), by type. */
+  function activity(events: BrainEvent[]): string[] {
+    const seen: string[] = [];
+    let current = "";
+    const watch = watchTurnEnd(
+      () => undefined,
+      () => seen.push(current),
+    );
+    for (const event of events) {
+      current = event.type === "status" ? `status:${event.state}` : event.type;
+      watch(event);
+    }
+    return seen;
+  }
+
   const thinking: BrainEvent = {
     type: "status",
     state: "thinking",
@@ -1092,6 +1148,23 @@ describe("watchTurnEnd", () => {
 
   it("an error ends the turn", () => {
     expect(run([thinking, { type: "error", message: "x" }, idle])).toEqual([false]);
+  });
+
+  it("RB36: tells each event of a running turn as activity, and nothing at or after its end", () => {
+    expect(
+      activity([
+        thinking,
+        { type: "activity", label: "Reading a file" },
+        { type: "reply-start" },
+        { type: "text", delta: "Done." },
+        { type: "reply-end" },
+        idle,
+        { type: "mood", mood: "happy" },
+        thinking,
+        { type: "text", delta: "" },
+        { type: "error", message: "x" },
+      ]),
+    ).toEqual(["status:thinking", "activity", "reply-start", "text", "status:thinking", "text"]);
   });
 
   it("each turn is told on its own", () => {

@@ -246,6 +246,17 @@ export class WorkPresenceController {
     }
   }
 
+  /**
+   * RB36: something happened in her turn (a status, her words, a tool starting). While the turn
+   * runs, the stale-home span counts from the last such event, not only from the last target, so
+   * a slow model does not send her home mid-turn. The running stale-home timer re-arms itself
+   * from this; nothing new is scheduled, and it does nothing at rest or after the turn end.
+   */
+  onTurnActivity(): void {
+    if (this.disposed || !this.active || this.turnEnded) return;
+    this.lastActivityAt = this.deps.now();
+  }
+
   /** Presence paused (or he took hold of her window): home at once, nothing waits. */
   onPause(): void {
     if (this.disposed || (!this.active && this.pending === null)) return;
@@ -561,29 +572,36 @@ export function perchStatusEndsPresence(status: Pick<PerchStatus, "state">): boo
 
 /**
  * Follows her brain events for the end of a turn (`reply-end`, `status idle` or `error`, told
- * once per turn) and calls `onTurnEnded` with whether her reply had text. Only that boolean is
- * kept: the reply's words never reach work presence.
+ * once per turn) and calls `onTurnEnded` with whether her reply had text. Every other event from
+ * `status thinking` until that end is told to `onTurnActivity` (RB36). Only that boolean is kept:
+ * the reply's words never reach work presence.
  */
 export function watchTurnEnd(
   onTurnEnded: (hasReplyText: boolean) => void,
+  onTurnActivity: () => void = () => undefined,
 ): (event: BrainEvent) => void {
   let hasText = false;
   let told = false;
+  let running = false;
   return (event) => {
     if (event.type === "status" && event.state === "thinking") {
       hasText = false;
       told = false;
-      return;
-    }
-    if (event.type === "text") {
-      if (event.delta.length > 0) hasText = true;
+      running = true;
+      onTurnActivity();
       return;
     }
     const ended =
       event.type === "reply-end" ||
       event.type === "error" ||
       (event.type === "status" && event.state === "idle");
-    if (!ended || told) return;
+    if (!ended) {
+      if (event.type === "text" && event.delta.length > 0) hasText = true;
+      if (running) onTurnActivity();
+      return;
+    }
+    running = false;
+    if (told) return;
     told = true;
     onTurnEnded(hasText);
   };

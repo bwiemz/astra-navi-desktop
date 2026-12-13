@@ -321,9 +321,10 @@ let windowPerchController: WindowPerchController | null = null;
 let workPresence: WorkPresenceController | null = null;
 let latestReachGeometry: StageReachGeometry | null = null;
 let latestUiOpenState: StageUiOpenState = { askOpen: false, logOpen: false, balloonOpen: false };
-const noteTurnForPresence = watchTurnEnd((hasReplyText) => {
-  workPresence?.onTurnEnded(hasReplyText);
-});
+const noteTurnForPresence = watchTurnEnd(
+  (hasReplyText) => workPresence?.onTurnEnded(hasReplyText),
+  () => workPresence?.onTurnActivity(),
+);
 let perchTempClickThrough = false;
 let latestPerchStatus: PerchStatus = { ...DEFAULT_PERCH_STATUS };
 let latestPerchTelemetry: PerchTelemetry = { ...DEFAULT_PERCH_TELEMETRY };
