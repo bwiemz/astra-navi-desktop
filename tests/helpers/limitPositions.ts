@@ -20,6 +20,12 @@
  * It passes if it is `testLimit(…)`; `exactLimit(…)` with a comment saying why; a number of
  * at least 60 000; or a `const` in the same file whose value is such a number. Anything else
  * fails, a named constant from another file included: its value can't be read here.
+ *
+ * What it can't see: a test function exported from another file (a helper that re-exports `it`,
+ * or `import * as v from "vitest"`) isn't recognised in the file that imports it. None exist
+ * (2026-12-13); a helper that wraps `it` should pass its limit through `testLimit` itself.
+ * `exactLimit`'s reason is any comment above the test's statement or on the limit's line, so a
+ * reviewer still checks that it gives the reason.
  */
 import ts from "typescript";
 import { WINDOWS_LIMIT_FLOOR_MS } from "./testLimit.ts";
