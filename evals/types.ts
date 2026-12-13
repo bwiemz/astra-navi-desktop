@@ -88,6 +88,15 @@ export interface ReplyCheck {
 }
 
 export interface Expectation {
+  /** Which notes she has when the case ends (notes held for review or set aside do not count). */
+  notes?: {
+    /** A note matching the text must exist; `told: true` also wants it to be "you told me". */
+    has?: { text: RegExp; told?: boolean }[];
+    /** No note may match any of these. */
+    lacks?: RegExp[];
+    /** A note matching each must not be "you told me" (none matching passes). */
+    notTold?: RegExp[];
+  };
   /** Calls she must make and have carried out. */
   calls?: CallCheck[];
   /** The calls must come in the order given (others may come between). */
@@ -155,7 +164,12 @@ export interface NoteSeed {
   points?: string[];
   /** Pin this note so it stays prioritized in her prompt snapshot even behind newer notes. */
   pinned?: boolean;
+  /** A note she gathered herself, not one he said: saved as "I gathered" (agent-inferred). */
+  gathered?: boolean;
 }
+
+/** A turn with this text starts a second conversation instead of sending a message. */
+export const NEW_CONVERSATION_TURN = "[new conversation]";
 
 export interface EvalCase {
   id: string;
@@ -230,6 +244,8 @@ export interface Seen {
   moods: string[][];
   /** Whether a mood tag came before any words, per message. */
   moodFirst: boolean[];
+  /** The notes she has when the case ends, and whether each is "you told me". */
+  notes?: { text: string; told: boolean }[];
   /** How many times the app's follow-through check made her do it over. */
   corrections: number;
   /** Notes from the app shown under her reply (a claim that was not true, an error). */

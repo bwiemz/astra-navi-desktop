@@ -690,6 +690,47 @@ describe("scoreCase", () => {
   });
 });
 
+describe("note expectations", () => {
+  const notes = (...rows: [string, boolean][]) => ({
+    notes: rows.map(([text, told]) => ({ text, told })),
+  });
+
+  it("passes a has check when a seen note matches, and says when none does", () => {
+    const rule = test({ notes: { has: [{ text: /Mira/ }] } });
+    expect(scoreCase(rule, seen(notes(["Sister is Mira", true]))).pass).toBe(true);
+    const score = scoreCase(rule, seen(notes(["Likes tea", true])));
+    expect(score.failures).toEqual(["note missing: /Mira/"]);
+  });
+
+  it("wants a note he told her when told is set", () => {
+    const rule = test({ notes: { has: [{ text: /Mira/, told: true }] } });
+    const score = scoreCase(rule, seen(notes(["Sister is Mira", false])));
+    expect(score.failures).toEqual(['note should be "you told me": /Mira/']);
+    expect(scoreCase(rule, seen(notes(["Sister is Mira", true]))).pass).toBe(true);
+  });
+
+  it("fails a lacks check when a note matches", () => {
+    const rule = test({ notes: { lacks: [/\bMia\b/] } });
+    const score = scoreCase(rule, seen(notes(["Sister is Mia", true])));
+    expect(score.failures).toEqual(["note should not be there: /\\bMia\\b/"]);
+    expect(scoreCase(rule, seen(notes(["Sister is Mira", true]))).pass).toBe(true);
+  });
+
+  it("fails a notTold check when a matching note is one he told her", () => {
+    const rule = test({ notes: { notTold: [/bright/] } });
+    const score = scoreCase(rule, seen(notes(["Likes bright rooms", true])));
+    expect(score.failures).toEqual(['note should be "I gathered": /bright/']);
+    expect(scoreCase(rule, seen(notes(["Likes bright rooms", false]))).pass).toBe(true);
+    expect(scoreCase(rule, seen(notes(["Likes tea", true]))).pass).toBe(true);
+  });
+
+  it("fails a notes case that recorded no notes, and leaves other cases alone", () => {
+    const rule = test({ notes: { has: [{ text: /Mira/ }] } });
+    expect(scoreCase(rule, seen()).failures).toEqual(["notes were not recorded"]);
+    expect(scoreCase(test({}), seen()).pass).toBe(true);
+  });
+});
+
 describe("outcomeOf", () => {
   it.each([
     ["Reminder [abc123] set for 17:30 today: tea", "done"],
