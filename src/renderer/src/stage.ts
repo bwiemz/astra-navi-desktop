@@ -1726,8 +1726,13 @@ export class Stage {
   private stepTransientProps(t: number, musicFrame: MusicReactiveFrame | null): void {
     const canShow = !this.asleep && !this.gpuYieldedTo2D && this.visible;
     const held = this.travelFrame.pad;
+    // While her hand reaches (and while her body eases back from it) the floating pad would sit
+    // over her face; her hand is doing the work then. The held pad is not affected.
+    const reaching =
+      this.avatarReach.targeting || this.avatarReach.active || this.workShift.px !== 0;
     const showDatapad =
-      canShow && (this.toolChoreographyActive || this.missionPropActive || held > 0);
+      canShow &&
+      (held > 0 || (!reaching && (this.toolChoreographyActive || this.missionPropActive)));
     const beatDrop =
       !this.reducedMotion &&
       Boolean(
@@ -1750,7 +1755,7 @@ export class Stage {
       } else if (showDatapad) {
         const bob = this.reducedMotion ? 0 : Math.sin(t * 2.2) * 0.22 * scale;
         mesh.position = new Vector3(
-          this.baseBounds.centerX + 4.4 * scale,
+          this.baseBounds.centerX + this.workShift.world + 4.4 * scale,
           this.baseBounds.centerY + 1.1 * scale + bob,
           -2.4 * scale,
         );

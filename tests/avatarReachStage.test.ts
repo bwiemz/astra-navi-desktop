@@ -120,6 +120,8 @@ interface ReachStage {
   lookAt(x: number, y: number): void;
   setWorkPresence(msg: StageWorkPresence): void;
   getReachGeometry(): StageReachGeometry | null;
+  applyToolActivityChoreography(label: string): unknown;
+  getTransientPropsState(): { datapad: { active: boolean } };
   onReachReady(listener: (targetId: string) => void): () => void;
   debugSnapshot(): { info: Record<string, unknown>; image: string };
   dispose(): void;
@@ -387,6 +389,30 @@ describe("avatar reach on the real stage with her bundled MMD model", () => {
     frames(s, 0.8);
     expect(Math.abs(reachInfo(s).shiftPx)).toBeLessThan(0.5);
     expect(distance(mmdBonePx(s, "右腕"), geometry.leftShoulder)).toBeLessThan(3);
+  });
+
+  it("RB47: hides the floating datapad while her hand is reaching and brings it back afterwards", () => {
+    const s = stage as ReachStage;
+    frames(s, 0.1);
+    const geometry = s.getReachGeometry();
+    if (!geometry) throw new Error("no reach geometry");
+    s.applyToolActivityChoreography("Reading the screen");
+    frames(s, 0.1);
+    expect(s.getTransientPropsState().datapad.active).toBe(true);
+
+    s.setWorkPresence(
+      cue({ targetId: "t-pad", handTarget: reachableLeftTarget(geometry, 40), modelShiftPx: 40 }),
+    );
+    frames(s, 0.6);
+    expect(s.getTransientPropsState().datapad.active).toBe(false);
+
+    s.setWorkPresence(cue({ phase: "home" }));
+    frames(s, 0.05);
+    // Still easing back: her body has not returned, so the pad stays away.
+    expect(s.getTransientPropsState().datapad.active).toBe(false);
+    frames(s, 1);
+    expect(Math.abs(reachInfo(s).shiftPx)).toBeLessThan(0.5);
+    expect(s.getTransientPropsState().datapad.active).toBe(true);
   });
 
   it("ends a reach when the model is swapped, and the next frame's arm rotations are finite", async () => {
