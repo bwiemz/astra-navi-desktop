@@ -543,21 +543,79 @@ describe("history", () => {
     return { toldId: old.id, guessId: r.memory.id };
   }
 
-  it("editing the told note brings the held guess back, still her reading", async () => {
+  /** The guess is still held, and he is asked about it against `toldId` and nothing else. */
+  function expectHeldAgainst(guessId: string, toldId: string, closedIds: string[] = []): void {
+    const guess = memory.get(guessId);
+    expect(guess?.heldForReview).toBe(true);
+    expect(guess?.reviewNeeded?.code).toBe("inferred_vs_owner");
+    expect(guess?.reviewNeeded?.conflictsWith).toEqual([toldId]);
+    expect(memory.get(toldId)?.reviewNeeded?.conflictsWith).toContain(guessId);
+    for (const id of closedIds) {
+      expect(memory.get(id)?.reviewNeeded?.conflictsWith ?? []).not.toContain(guessId);
+    }
+    expect(memory.snapshot()).not.toContain("Denver");
+    const listed = memory.needingReview().find((r) => r.memory.id === guessId);
+    expect(listed?.conflictsWith.map((m) => m.id)).toEqual([toldId]);
+  }
+
+  it("editing the told note keeps the guess held, flagged against the edited note (R22)", async () => {
     const { toldId, guessId } = await heldGuess();
     await memory.update(toldId, "Captain lives in Austin");
+    expectHeldAgainst(guessId, toldId);
+    expect(memory.snapshot()).toContain("Austin");
+  });
+
+  it("correcting the told note moves the held guess onto the correction (R22)", async () => {
+    const { toldId, guessId } = await heldGuess();
+    const r = await memory.correct(toldId, told("Captain lives in Austin"));
+    if (r.outcome !== "replaced") throw new Error(`got ${r.outcome}`);
+    expectHeldAgainst(guessId, r.memory.id, [toldId]);
+    expect(memory.snapshot()).toContain("Austin");
+  });
+
+  it("a chain of his corrections carries the held guess to the newest one (R22)", async () => {
+    const { toldId, guessId } = await heldGuess();
+    const b = await memory.correct(toldId, told("Captain lives in Austin"));
+    if (b.outcome !== "replaced") throw new Error(`got ${b.outcome}`);
+    expectHeldAgainst(guessId, b.memory.id, [toldId]);
+    const c = await memory.correct(b.memory.id, told("Captain lives in Chicago"));
+    if (c.outcome !== "replaced") throw new Error(`got ${c.outcome}`);
+    expectHeldAgainst(guessId, c.memory.id, [toldId, b.memory.id]);
+    // Forgetting the newest takes the whole chain: nothing of his is left to wait on.
+    await memory.forget(c.memory.id);
+    for (const id of [toldId, b.memory.id, c.memory.id]) expect(memory.get(id)).toBeUndefined();
+    expect(memory.get(guessId)?.heldForReview).not.toBe(true);
+    expect(memory.snapshot()).toContain("Denver");
+  });
+
+  it("a dreaming merge of the told note moves the held guess onto the survivor (R22)", async () => {
+    const { toldId, guessId } = await heldGuess();
+    const survivor = (await memory.save(told("Captain resides in Boston"))).memory;
+    // What the dreamer's merge does to the note it folds into another.
+    await memory.invalidateFact(toldId, {
+      setAside: { by: "dreaming", how: "merged", causeId: survivor.id },
+    });
+    expectHeldAgainst(guessId, survivor.id, [toldId]);
+  });
+
+  it("a told note closed with nothing in its place lets the held guess back (R22)", async () => {
+    const { toldId, guessId } = await heldGuess();
+    await memory.invalidateFact(toldId);
     const back = memory.get(guessId);
     expect(back?.heldForReview).not.toBe(true);
+    expect(back?.reviewNeeded).toBeUndefined();
     expect(inferProvenanceClass(back as NonNullable<typeof back>)).toBe("agent_inferred");
     expect(memory.snapshot()).toContain("Denver");
   });
 
-  it("correcting the told note brings the held guess back", async () => {
+  it("a told note whose replacement is gone lets the held guess back (R22)", async () => {
     const { toldId, guessId } = await heldGuess();
-    const r = await memory.correct(toldId, told("Captain lives in Austin"));
-    expect(r.outcome).toBe("replaced");
+    const other = (await memory.save(told("Captain resides in Boston"))).memory;
+    await memory.invalidateFact(other.id);
+    await memory.invalidateFact(toldId, {
+      setAside: { by: "dreaming", how: "merged", causeId: other.id },
+    });
     expect(memory.get(guessId)?.heldForReview).not.toBe(true);
-    expect(memory.snapshot()).toContain("Denver");
   });
 
   it("a sweep of orphaned holds cannot release a guess while it is being held", async () => {

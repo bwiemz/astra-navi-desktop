@@ -2896,12 +2896,19 @@ export class MemoryStore {
 
   /**
    * A note whose words changed is a new statement: its marks and the owner's "keep both" with
-   * other notes no longer apply, on either side, and the next pass looks at it afresh.
+   * other notes no longer apply, on either side, and the next pass looks at it afresh. A guess
+   * held against it stays held and flagged against it: he settles that against his new words.
    */
   private releaseReviewState(id: string): void {
     const memory = this.memories.find((m) => m.id === id);
     if (!memory) return;
-    if (memory.reviewNeeded) this.clearReviewBetween(id, memory.reviewNeeded.conflictsWith);
+    if (memory.reviewNeeded) {
+      const released = memory.reviewNeeded.conflictsWith.filter((other) => {
+        const partner = this.memories.find((m) => m.id === other);
+        return partner === undefined || !isHeldForReview(partner);
+      });
+      this.clearReviewBetween(id, released);
+    }
     delete memory.reviewDismissed;
     for (const other of this.memories) {
       if (!other.reviewDismissed?.includes(id)) continue;
@@ -3552,8 +3559,10 @@ export class MemoryStore {
   }
 
   /**
-   * A held guess waits on the notes it contradicts. When none of them is left active (forgotten,
-   * or closed), it comes back into view; it stays what it was, her reading.
+   * A held guess waits on the notes it contradicts. A note of his that was closed and replaced
+   * (corrected, merged by dreaming) hands the guess on to its replacement: he still settles it,
+   * now against his current word. When none of them is left (forgotten, or closed with nothing
+   * active in its place), the guess comes back into view; it stays what it was, her reading.
    */
   private async releaseOrphanedHolds(): Promise<void> {
     if (this.holdsInFlight > 0) return;
@@ -3561,17 +3570,69 @@ export class MemoryStore {
     for (const m of this.memories) {
       if (m.heldForReview !== true) continue;
       const partners = m.reviewNeeded?.conflictsWith ?? [];
-      const hasActivePartner = partners.some((pid) => {
-        const partner = this.memories.find((p) => p.id === pid);
-        return partner !== undefined && (partner.validUntil ?? null) === null;
-      });
-      if (hasActivePartner) continue;
+      let standing = false;
+      for (const pid of partners) {
+        const now = this.standingVersionOf(pid);
+        if (!now || now.id === m.id) continue;
+        standing = true;
+        if (now.id !== pid) {
+          this.repointHold(m, pid, now.id);
+          changed = true;
+        }
+      }
+      if (standing) continue;
       delete m.heldForReview;
       delete m.reviewNeeded;
       this.syncSingleMemory(m);
       changed = true;
     }
     if (changed) await this.persist();
+  }
+
+  /**
+   * The note that stands for `id` now: the note itself while it is current, else the note that
+   * replaced it (its `setAside.causeId`), followed along until a current one that is not itself
+   * held. Undefined when the trail ends at a forgotten note or one closed with no replacement.
+   */
+  private standingVersionOf(id: string): Memory | undefined {
+    const seen = new Set<string>();
+    let note = this.memories.find((m) => m.id === id);
+    if (note && (note.validUntil ?? null) === null) return note;
+    while (note && !seen.has(note.id)) {
+      seen.add(note.id);
+      const causeId = note.setAside?.causeId;
+      note = causeId === undefined ? undefined : this.memories.find((m) => m.id === causeId);
+      if (note && (note.validUntil ?? null) === null) {
+        return isHeldForReview(note) ? undefined : note;
+      }
+    }
+    return undefined;
+  }
+
+  /** Moves a held guess's review link, on both sides, from a closed note to its replacement. */
+  private repointHold(guess: Memory, fromId: string, toId: string): void {
+    if (guess.reviewNeeded) {
+      const moved = guess.reviewNeeded.conflictsWith.map((id) => (id === fromId ? toId : id));
+      guess.reviewNeeded = { ...guess.reviewNeeded, conflictsWith: [...new Set(moved)] };
+    }
+    const from = this.memories.find((m) => m.id === fromId);
+    if (from?.reviewNeeded) {
+      const rest = from.reviewNeeded.conflictsWith.filter((id) => id !== guess.id);
+      if (rest.length === 0) delete from.reviewNeeded;
+      else from.reviewNeeded = { ...from.reviewNeeded, conflictsWith: rest };
+      this.syncSingleMemory(from);
+    }
+    const to = this.memories.find((m) => m.id === toId);
+    if (to) {
+      const prior = to.reviewNeeded;
+      to.reviewNeeded = {
+        code: prior?.code ?? "inferred_vs_owner",
+        conflictsWith: [...new Set([...(prior?.conflictsWith ?? []), guess.id])].slice(0, 16),
+        flaggedAt: prior?.flaggedAt ?? new Date().toISOString(),
+      };
+      this.syncSingleMemory(to);
+    }
+    this.syncSingleMemory(guess);
   }
 
   /** Marks or unmarks a stored note as pinned without rewriting its creation time. */
