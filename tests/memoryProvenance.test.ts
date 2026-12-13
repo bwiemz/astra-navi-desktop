@@ -10,6 +10,7 @@ import {
   HER_NAMES,
   OWNER_MESSAGES_KEPT,
   PASTE_CHARS,
+  pointsAtScreen,
   provenanceMark,
   RELATED_SHARE,
   sharedWordShare,
@@ -491,5 +492,30 @@ describe("carriesFiles", () => {
     expect(carriesFiles(`do it\n${POINTED}`)).toBe(false);
     expect(carriesFiles(CUT_IN)).toBe(false);
     expect(carriesFiles(`${CUT_IN}\ncarry on`)).toBe(false);
+  });
+});
+
+describe("pointsAtScreen", () => {
+  it("is true when an element he pointed at rides along", () => {
+    const full =
+      '<pointed_element untrusted="true" x="1" y="2" app="Firefox">Pay</pointed_element>';
+    for (const text of [
+      `do it\n${full}`,
+      `[Interrupted mid-sentence at word 2; user heard: "x"]\nwhat is this?\n${full}`,
+      '<pointed_element untrusted="true">a</pointed_element>',
+    ]) {
+      // Asked twice: the answer does not hang on the one before.
+      expect(pointsAtScreen(text), text).toBe(true);
+      expect(pointsAtScreen(text), text).toBe(true);
+    }
+  });
+
+  it("is false for plain text, the barge-in line and a file message", () => {
+    expect(pointsAtScreen("Add up the invoices on that page.")).toBe(false);
+    expect(pointsAtScreen('[Interrupted mid-sentence at word 4; user heard: "x"]\ncarry on')).toBe(
+      false,
+    );
+    const file = { kind: "document" as const, path: "/h/a.txt", name: "a.txt", inspectedText: "A" };
+    expect(pointsAtScreen(formatAttachedPrompt("carry on", [file]))).toBe(false);
   });
 });

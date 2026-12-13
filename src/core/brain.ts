@@ -72,7 +72,12 @@ import {
   type MemoryStore,
   type ProvenanceClass,
 } from "./memory.ts";
-import { OWNER_MESSAGES_KEPT, carriesFiles, ownerWordsOf } from "./memoryProvenance.ts";
+import {
+  OWNER_MESSAGES_KEPT,
+  carriesFiles,
+  ownerWordsOf,
+  pointsAtScreen,
+} from "./memoryProvenance.ts";
 import type { MemoryConnectorManager } from "./memoryConnectors/index.ts";
 import { EscalationRefusedError } from "./cascade.ts";
 import { MoodStream } from "./moodStream.ts";
@@ -961,10 +966,11 @@ export class Brain {
   /** The reply's time budget; kept for its corrections and continuations, as `turnAway` is. */
   private turnBudget: TurnBudget | null = null;
   /**
-   * His own words in the message being answered (`ownerWordsOf`), and a line for each call that
-   * ran for it: kept as `turnBudget` is.
+   * His own words in the message being answered (`ownerWordsOf`), a line for each call that ran
+   * for it, and whether files or something he pointed at came with it, which a job "carry on"
+   * starts could not take along: kept as `turnBudget` is.
    */
-  private turnAsk: { words: string; done: string[] } | null = null;
+  private turnAsk: { words: string; done: string[]; keptOut: boolean } | null = null;
   /**
    * Her offer to finish a budget-stopped message in the background, until his next message
    * of his own: his words, what was done, when the answer ended, and what had been read by then.
@@ -2363,7 +2369,13 @@ export class Brain {
     if (!message.correction) this.turnBudget = this.freshTurnBudget(message);
     // Only his words: what he heard her say as he cut in, what he pointed at and a dropped
     // file's text ride along with them, and a job "carry on" starts keeps and shows them (R19).
-    if (!message.correction) this.turnAsk = { words: ownerWordsOf(message.text), done: [] };
+    if (!message.correction) {
+      this.turnAsk = {
+        words: ownerWordsOf(message.text),
+        done: [],
+        keptOut: carriesFiles(message.text) || pointsAtScreen(message.text),
+      };
+    }
     const turnTaskId =
       message.taskId ?? this.deps.engine.routeSummary?.()?.activeTaskId ?? "default";
     this.activeTaskId = turnTaskId;
@@ -5161,8 +5173,11 @@ export class Brain {
       // A preview did nothing for real, so there is nothing to carry on from.
       this.turnDryRun ||
       ask === null ||
-      // No words of his own (a file dropped with nothing typed): no job to name or carry on.
+      // No words of his own: no job to name or carry on.
       ask.words === "" ||
+      // Files are outside text, and "that page" means nothing without the pointer: a job could
+      // take neither along. What she was saying when he cut in is not needed, and does not count.
+      ask.keptOut ||
       budget?.isStopped() !== true ||
       (budget.kind !== "spoken" && budget.kind !== "typed") ||
       budget.notStarted().length === 0 ||
