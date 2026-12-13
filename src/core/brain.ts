@@ -108,6 +108,7 @@ import {
   type PluginActionTraits,
   type VisualCaptureTarget,
 } from "./riskRules.ts";
+import { brainLatchState, SavedTaskJournal, type LatchState } from "./savedTaskJournal.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import { CACHEABLE_SAFE_TOOLS, type SemanticCommandCache } from "./semanticCache.ts";
 import type { SemanticResolver } from "./semanticBridge.ts";
@@ -866,6 +867,8 @@ export class Brain {
   private readonly sessionLocalOnlySources = new Set<string>();
   /** For the record of the reply being written: its calls, the checks that stepped in, its first word. */
   private tracedCalls: TracedCall[] = [];
+  /** Every tool call of this conversation in full, kept in memory only (never written to disk). */
+  private readonly savedTasks = new SavedTaskJournal();
   private tracedChecks: TracedCheck[] = [];
   private firstWordAt: number | null = null;
   private offeredNow: string[] = [];
@@ -1553,6 +1556,7 @@ export class Brain {
   async clearContextTaintWithExcision(): Promise<ContextTaintExcisionResult> {
     this.interrupt();
     await this.whenIdle();
+    this.savedTasks.clear();
     this.makingRoom?.abort();
     await this.loadSavedConversationOnce();
 
@@ -1636,6 +1640,7 @@ export class Brain {
   async newConversation(options: { keepLoaded?: boolean } = {}): Promise<void> {
     this.interrupt();
     await this.whenIdle(); // the model must not be let go from under a reply still winding down
+    this.savedTasks.clear();
     // Anything being worked out about the old conversation no longer applies.
     this.turnsBegun += 1;
     this.makingRoom?.abort();
@@ -2041,6 +2046,21 @@ export class Brain {
     for (const answer of [...this.pendingPermissions.values()]) answer("deny");
   }
 
+  /** Everything she did this conversation, in full, for saving a task. */
+  savedTaskJournal(): SavedTaskJournal {
+    return this.savedTasks;
+  }
+
+  private currentLatchState(): LatchState {
+    return brainLatchState({
+      readOutsideText: this.readOutsideText,
+      visualTaint: this.visualTaint,
+      audioTaint: this.audioTaint,
+      contextPulseTaint: this.contextPulseTaint,
+      mcpTaint: this.mcpTaint,
+    });
+  }
+
   private async runTurn(message: QueuedMessage): Promise<void> {
     const { deps } = this;
     this.turnActive = true;
@@ -2067,6 +2087,12 @@ export class Brain {
     this.actionsRun = 0;
     this.turnTools = [];
     this.tracedCalls = [];
+    // Only a real new message from him starts a new request; events, corrections and
+    // empty-retries continue the one before.
+    if (!message.event && !message.correction && !message.emptyRetry) {
+      this.savedTasks.noteUserRequest();
+      this.savedTasks.noteLatches(this.currentLatchState());
+    }
     this.tracedChecks = [];
     this.firstWordAt = null;
     this.offeredNow = [];
@@ -2773,7 +2799,35 @@ export class Brain {
                   dataKinds: [...turnDataKinds],
                 });
                 const tracedBefore = this.tracedCalls.length;
-                const result = await origHandler(params as never);
+                const latchesBefore = this.currentLatchState();
+                let result: Awaited<ReturnType<typeof origHandler>>;
+                try {
+                  result = await origHandler(params as never);
+                } catch (error) {
+                  this.savedTasks.record({
+                    tool: toolName,
+                    args: params,
+                    ok: false,
+                    asked: false,
+                    before: latchesBefore,
+                    after: this.currentLatchState(),
+                  });
+                  throw error;
+                }
+                {
+                  const tracedNow =
+                    this.tracedCalls.length > tracedBefore
+                      ? this.tracedCalls[this.tracedCalls.length - 1]
+                      : undefined;
+                  this.savedTasks.record({
+                    tool: toolName,
+                    args: params,
+                    ok: tracedNow?.outcome === "done",
+                    asked: tracedNow?.asked === true,
+                    before: latchesBefore,
+                    after: this.currentLatchState(),
+                  });
+                }
                 collectPrivacySignalsFromValue(result, privacyBuckets, {
                   scanAppsInStrings: true,
                   scanDomainCandidates: true,
