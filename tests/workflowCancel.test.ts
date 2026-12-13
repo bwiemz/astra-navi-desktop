@@ -35,6 +35,7 @@ import {
   type StepCard,
   type WorkflowRig,
 } from "./helpers/workflowDaemonRig.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => {
@@ -124,7 +125,7 @@ describe("cancelling a workflow.run", () => {
     expect(await rig.rpc("workflow.cancel")({ id: "run-cancel-1" }, RPC_CTX)).toEqual({
       cancelled: [],
     });
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("is cancelled when its caller goes away (Ctrl-C on astra workflow run)", async () => {
     const cards: StepCard[] = [];
@@ -144,7 +145,7 @@ describe("cancelling a workflow.run", () => {
     // And the step after it never runs.
     await new Promise((resolve) => setTimeout(resolve, 300));
     expect(existsSync(marker)).toBe(false);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("astra workflow cancel <workflowId> stops a run started elsewhere", async () => {
     const cards: StepCard[] = [];
@@ -182,7 +183,7 @@ describe("cancelling a workflow.run", () => {
     });
     expect(again).toBe(1);
     expect(out).toMatch(/Nothing running/);
-  }, 30_000);
+  }, testLimit(30_000));
 });
 
 describe("cancelling a queued workflow job", () => {
@@ -203,7 +204,7 @@ describe("cancelling a queued workflow job", () => {
     expect(existsSync(marker)).toBe(false);
     const { jobs } = (await rig.rpc("queue.list")({}, RPC_CTX)) as { jobs: AgentJob[] };
     expect(jobs.find((j) => j.id === "job-slow")?.state).toBe("cancelled");
-  }, 30_000);
+  }, testLimit(30_000));
 });
 
 describe("a plugin step, cancelled", () => {

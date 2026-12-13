@@ -3,6 +3,7 @@ import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { WebcamPresenceStatus } from "../src/shared/ipc.ts";
 import type { LayeredSpriteRigManifest } from "../src/shared/avatar2d.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 /**
  * Tests the REAL `Stage` class (`src/renderer/src/stage.ts`) headless via Babylon `NullEngine`
@@ -353,7 +354,7 @@ describe("Real Stage webcam presence, smooth 3D/2D parallax, and track disposal"
 
     // Zero network requests made during webcam capture & tracking.
     expect(fetchSpy).not.toHaveBeenCalled();
-  }, 20_000);
+  }, testLimit(20_000));
 
   it("ignores static camera sensor noise (~0.0045) while waking on gentle seated head leans (~0.014)", async () => {
     installMockDomAndMedia(async () => ({ getTracks: () => [makeMockTrack()] }));

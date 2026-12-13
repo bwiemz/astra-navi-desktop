@@ -18,6 +18,7 @@ import {
   type SettingsPage,
 } from "./helpers/rendererHarness.ts";
 import { standInStage } from "./helpers/stageStandIn.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
 vi.mock("../src/renderer/src/stage.ts", async () =>
@@ -360,7 +361,7 @@ describe("Webcam presence on the real stage — permission gating, renderer IPC 
     await companionPage.settle();
     expect(stage.callsOf("setWebcamPresenceEnabled")).toHaveLength(callsAtUnload);
     expect(stage.callsOf("dispose")).toHaveLength(1);
-  }, 20_000);
+  }, testLimit(20_000));
 
   it("toggles webcamPresence through the real Settings page and displays live active, paused, no-camera, and denied statuses", async () => {
     settingsPage = await openSettingsPage();
@@ -435,7 +436,7 @@ describe("Webcam presence on the real stage — permission gating, renderer IPC 
     await settingsPage.settle();
     expect(settingsPage.config.value.webcamPresence).toBe(false);
     expect(settingsPage.input("webcamPresence").checked).toBe(false);
-  }, 20_000);
+  }, testLimit(20_000));
 
   it("applies depth-layered webcam parallax cleanly to 2D layered-sprite rigs while staying zero when absent", () => {
     const manifest: LayeredSpriteRigManifest = {

@@ -7,6 +7,7 @@ import type {
 import { openCompanionPage, type CompanionPage } from "./helpers/rendererHarness.ts";
 import { useScriptedLocalModel } from "./helpers/scriptedLocalModel.ts";
 import { standInStage } from "./helpers/stageStandIn.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 /**
  * Where she is and what is pointed at, on her real page (`tests/helpers/rendererHarness.ts`).
@@ -241,7 +242,7 @@ describe("her window: the microphone button before the speech models are allowed
     expect(models.loaded).toBe(0);
     expect(models.recognised).toBe(0);
     expect(companion.refusedRequests).toEqual([]);
-  }, 30_000);
+  }, testLimit(30_000));
 });
 
 describe("her window: where she stands in it", () => {
@@ -305,7 +306,7 @@ describe("her window: where she stands in it", () => {
       offsetX: 0,
       offsetY: 0,
     });
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("follows the pointer with her eyes across the window, and looks ahead when it leaves", async () => {
     const companion = await openCompanionPage({ model: MODEL });

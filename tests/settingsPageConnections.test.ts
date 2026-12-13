@@ -11,6 +11,7 @@ import {
   type SettingsPage,
   type SettingsPageOptions,
 } from "./helpers/rendererHarness.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
 
@@ -251,7 +252,7 @@ describe("Settings: local listeners and their tokens", () => {
     expect(settings.text("listener-localapi-status")).toBe("Off (no token)");
     expect(settings.config.value.listeners.localApi.enabled).toBe(false);
     expect(settings.daemon?.getListenersStatus().localApi.running).toBe(false);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("makes and clears a token for each of the other listeners from its own buttons", async () => {
     const settings = await open({ daemon: true });
@@ -369,7 +370,7 @@ describe("Settings: memory connectors and idle dreaming", () => {
     expect(settings.text(emailRow())).toContain("Off");
     expect(settings.config.value.connectors.email.enabled).toBe(false);
     expect(settings.refusedRequests).toEqual([]);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("says so when the screen timeline's memory cannot be cleared", async () => {
     const settings = await open({ daemon: true });
@@ -401,7 +402,7 @@ describe("Settings: memory connectors and idle dreaming", () => {
 
     settings.click(settings.button("Disable", timelineRow()));
     await settings.until(() => settings.stamp().text === "Connector disabled", "it to disable");
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("switches idle dreaming on from its box and runs a pass from Run Dreaming Check", async () => {
     const settings = await open({
@@ -458,7 +459,7 @@ describe("Settings: memory connectors and idle dreaming", () => {
     expect(settings.stamp().text).toBe("Idle dreaming disabled");
     expect(settings.daemon?.getDreamingStatus().enabled).toBe(false);
     expect(settings.refusedRequests).toEqual([]);
-  }, 30_000);
+  }, testLimit(30_000));
 });
 
 describe("Settings: calendars", () => {

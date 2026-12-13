@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 describe("MCP server stdio transport never blocks daemon boot", () => {
   const dirs: string[] = [];
@@ -52,5 +53,5 @@ describe("MCP server stdio transport never blocks daemon boot", () => {
     } finally {
       await daemon.stop();
     }
-  }, 20_000);
+  }, testLimit(20_000));
 });

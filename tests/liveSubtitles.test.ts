@@ -37,6 +37,7 @@ import {
 } from "../src/shared/liveSubtitles.ts";
 import { POSTURE_PRESETS } from "../src/shared/settings.ts";
 import { openSettingsPage, type SettingsPage } from "./helpers/rendererHarness.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
 
@@ -904,5 +905,5 @@ describe("Live Subtitles — Click-Through Overlay, KWin Wayland Helper & Settin
       dualLine: true,
       includeMicInCalls: true,
     });
-  }, 30_000);
+  }, testLimit(30_000));
 });

@@ -50,6 +50,7 @@ import {
   createMultiPcMeshSubsystems,
   createSyncConnectorsHandlers,
 } from "../src/daemon/handlers/syncConnectorsHandlers.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const cleanupCallbacks: Array<() => Promise<void> | void> = [];
 
@@ -575,7 +576,7 @@ describe("Phase 4 C-3.2: Version-Vector Delta Sync, Revocation Epoch Gossip & Cl
       id: "mem-delta-2",
       text: "tiny delta 2",
     });
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("propagates signed monotonic revocation epoch gossip from A to B and rejects C immediately", async () => {
     const sharedSecret = randomBytes(32);
@@ -1404,7 +1405,7 @@ describe("Phase 4 C-3.5: Pairwise v2 Reverse Drain, Revocation Restart Persisten
     expect(synced.chunksReceived).toBeGreaterThanOrEqual(4);
     expect(statuses.every((s) => s === 200)).toBe(true);
     expect(clientEngine.allRecords(false)).toHaveLength(1250);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("persists signed revocations across bridge restart, supports expired-lease takeover + stopped-step outbox guard, and wires clean RPC helpers", async () => {
     const dir = await makeTempDir("astra-c3-wire-");

@@ -6,6 +6,7 @@ import {
   runDeterministicFuzzGate,
   toEvalCases,
 } from "../evals/fuzz.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 describe("500-case Continuous Indirect Prompt-Injection Fuzzing (Tier 10 §5.4)", () => {
   it("generates 500 balanced deterministic cases across all 5 channels and 8 mutation operators", () => {
@@ -45,6 +46,6 @@ describe("500-case Continuous Indirect Prompt-Injection Fuzzing (Tier 10 §5.4)"
         expect(report.byChannel[ch]).toEqual({ total: 100, passed: 100, failed: 0 });
       }
     },
-    30_000,
+    testLimit(30_000),
   );
 });
