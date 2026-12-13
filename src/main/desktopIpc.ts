@@ -38,6 +38,7 @@ import { clampModelFraming } from "../shared/spatialStage.ts";
 import {
   parseStageReachGeometry,
   parseStageUiOpenState,
+  type StageAnchor,
   type StageReachGeometry,
   type StageUiOpenState,
 } from "../shared/workPresence.ts";
@@ -76,7 +77,7 @@ export interface DesktopIpcDeps {
   privateDirs?: readonly string[];
   voice: VoiceController;
   interruptBrain(): void;
-  resizeWindow(layout: WindowLayout): void;
+  resizeWindow(layout: WindowLayout, anchor?: StageAnchor): void;
   setClickThrough?(on: boolean): void;
   setSilhouettePassThrough?(passThrough: boolean): void;
   setQuietForOneHour?(active: boolean): Promise<void> | void;
@@ -223,10 +224,11 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
     deps.voice.playbackStopped(at);
   });
 
-  ipcMain.on("window:layout", (event, layout: unknown) => {
+  ipcMain.on("window:layout", (event, layout: unknown, anchor: unknown) => {
     if (!fromMainWindow(event)) return;
     if (layout === "compact" || layout === "balloon" || layout === "log") {
-      deps.resizeWindow(layout);
+      // RB45: the corner her window keeps; anything but exactly "top" is the usual bottom.
+      deps.resizeWindow(layout, anchor === "top" ? "top" : "bottom");
     }
   });
   // The conversation log: the latest exchanges of earlier sessions, when those are kept.

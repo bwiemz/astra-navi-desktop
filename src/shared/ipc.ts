@@ -31,7 +31,12 @@ import type {
   PerchStatus,
   PerchTelemetry,
 } from "./windowPerching.ts";
-import type { StageReachGeometry, StageUiOpenState, StageWorkPresence } from "./workPresence.ts";
+import type {
+  StageAnchor,
+  StageReachGeometry,
+  StageUiOpenState,
+  StageWorkPresence,
+} from "./workPresence.ts";
 import type {
   TacticalCalloutView,
   TacticalGameId,
@@ -653,6 +658,23 @@ export function resizeAboutCorner(
   return { bounds: placed, held: moved ? { corner, placed } : null };
 }
 
+/**
+ * RB45: resizes a window about its top-right corner, keeping it on the work area. While her
+ * balloon opens below her at a work spot her body is drawn at the window's top, so that corner
+ * is the part that must not move. Where the area is smaller than the window, its left and top
+ * edges are the ones kept in view, as `placeByCorner` does.
+ */
+export function resizeAboutTopRight(
+  bounds: Box,
+  size: { width: number; height: number },
+  area: Box,
+): Box {
+  const right = bounds.x + bounds.width;
+  const x = Math.max(area.x, Math.min(right - size.width, area.x + area.width - size.width));
+  const y = Math.max(area.y, Math.min(bounds.y, area.y + area.height - size.height));
+  return { x, y, width: size.width, height: size.height };
+}
+
 export const APP_NOTICE =
   "Astra Navi Desktop is an open-source, local-first AI desktop companion. " +
   "Local LLM inference, local voice, local memory, and explicit user approvals run on your own hardware by default; " +
@@ -675,7 +697,8 @@ export interface AichanBridge {
   send(text: string): void;
   interrupt(): void;
   answerPermission(id: string, decision: PermissionDecision): void;
-  setLayout(layout: WindowLayout): void;
+  /** `anchor`: the edge her body is drawn at, the corner kept as her window resizes (RB45). */
+  setLayout(layout: WindowLayout, anchor?: StageAnchor): void;
   /** The most recent exchanges from earlier sessions, oldest first. Empty when none are kept. */
   history(): Promise<PastExchange[]>;
   /** Puts text on the clipboard: used by the log's copy control. */

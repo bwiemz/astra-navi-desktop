@@ -96,6 +96,7 @@ import {
   WINDOW_LOG,
   fitWindow,
   resizeAboutCorner,
+  resizeAboutTopRight,
   resolveMainWindowIgnoreMouseEvents,
 } from "../shared/ipc.ts";
 import {
@@ -120,6 +121,7 @@ import {
 import {
   WORK_PRESENCE_CAPABILITY,
   parseWorkTarget,
+  type StageAnchor,
   type StageReachGeometry,
   type StageUiOpenState,
   type WorkTargetReply,
@@ -1188,7 +1190,11 @@ export function snapWindowToNearestEdge(thresholdPx = 36): DockEdge | null {
   return snapped.edge;
 }
 
-function resizeWindow(layout: WindowLayout): void {
+/**
+ * `anchor` is the edge her body is drawn at (RB45): the window keeps its bottom-right corner, or
+ * its top-right while her balloon opens below her at a work spot.
+ */
+function resizeWindow(layout: WindowLayout, anchor: StageAnchor = "bottom"): void {
   if (!mainWindow || !canResize) return;
   const bounds = mainWindow.getBounds();
   const display = screen.getDisplayMatching(bounds);
@@ -1206,6 +1212,9 @@ function resizeWindow(layout: WindowLayout): void {
   try {
     if (removeKwinHelper || (linuxDesktopEnv?.isKdeWayland && perchMayMoveStage())) {
       mainWindow.setSize(size.width, size.height);
+    } else if (anchor === "top") {
+      heldCorner = null;
+      mainWindow.setBounds(resizeAboutTopRight(bounds, size, display.workArea));
     } else {
       const next = resizeAboutCorner(bounds, size, display.workArea, heldCorner);
       heldCorner = next.held;
@@ -1218,7 +1227,7 @@ function resizeWindow(layout: WindowLayout): void {
       mainWindow.setResizable(false);
     }
   }
-  if (perchMayMoveStage()) windowPerchController?.notifyStageSize(size);
+  if (perchMayMoveStage()) windowPerchController?.notifyStageSize(size, anchor);
 }
 
 function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWindow {
