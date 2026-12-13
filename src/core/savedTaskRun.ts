@@ -12,7 +12,7 @@ import {
 } from "./savedTaskPreview.ts";
 import { callOnlyLooks } from "./savedTaskJournal.ts";
 import {
-  EXAMPLE_FULL_PATH,
+  exampleFullPath,
   isFullPath,
   isOfferableWorkflow,
   isSavedTask,
@@ -147,7 +147,7 @@ function blankNotFullPath(
     if (p.type !== "string" || !pathBlanks.has(p.name)) continue;
     const value = Object.hasOwn(params, p.name) ? params[p.name] : p.defaultValue;
     if (typeof value === "string" && !isFullPath(value, pathBlanks.get(p.name))) {
-      return `the value for "${p.name}" must be a full path, like ${p.example ?? EXAMPLE_FULL_PATH}, not "${value}".`;
+      return `the value for "${p.name}" must be a full path, like ${p.example ?? exampleFullPath()}, not "${value}".`;
     }
   }
   return null;
@@ -155,7 +155,7 @@ function blankNotFullPath(
 
 /**
  * The parameter schema of a saved task's tool, with what each blank held when it was saved
- * added to its description ("... (last time: /home/brandon/Downloads)"), so she can see what
+ * added to its description ("... (last time: /home/you/Downloads)"), so she can see what
  * a value looks like. A task saved before examples were kept is shown as it was.
  */
 export function savedTaskParamsSchema(wf: WorkflowSpec): Record<string, unknown> {

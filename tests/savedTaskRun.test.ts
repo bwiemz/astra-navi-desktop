@@ -474,7 +474,7 @@ describe("running a saved task", () => {
       },
     );
 
-    // A folder like /home/brandon/Downloads; tests have a home of their own.
+    // A folder like ~/Downloads; tests have a home of their own.
     it.each([join(homedir(), "Downloads"), `${join(homedir(), "Downloads")}/`])(
       "still runs a folder under his home: %j (I4)",
       async (value) => {
@@ -776,7 +776,7 @@ describe("a blank that fills a path must be a full path (9j P1)", () => {
     });
     const out = await runSavedTask(wf, { folder: "Downloads" }, deps());
     expect(notRunReason(out)).toBe(
-      'the value for "folder" must be a full path, like /home/brandon/Downloads, not "Downloads".',
+      `the value for "folder" must be a full path, like ${join(homedir(), "Downloads")}, not "Downloads".`,
     );
   });
 
@@ -789,7 +789,7 @@ describe("a blank that fills a path must be a full path (9j P1)", () => {
 
   it("refuses a drive path on Linux, where it is a relative path", async () => {
     const wf = await savedCleanup();
-    const value = "C:/Users/brandon/Downloads";
+    const value = "C:/Users/you/Downloads";
     expect(
       notRunReason(await runSavedTask(wf, { folder: value }, deps({ windows: false }))),
     ).toMatch(/must be a full path/);

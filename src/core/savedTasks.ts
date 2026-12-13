@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { posix, win32 } from "node:path";
+import { homedir } from "node:os";
+import { join, posix, win32 } from "node:path";
 import { TOOLS } from "./permissions.ts";
 import type { SavedTaskJournal } from "./savedTaskJournal.ts";
 import { computeWorkflowDigest, type WorkflowSpec } from "./workflowRecorder.ts";
@@ -53,8 +54,10 @@ export function isFullPath(value: string, windows = false): boolean {
   return windows ? /^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(value) : value.startsWith("/");
 }
 
-/** The example of a full path used in the messages that ask for one. */
-export const EXAMPLE_FULL_PATH = "/home/brandon/Downloads";
+/** The example of a full path used in the messages that ask for one: the Downloads folder in his home. */
+export function exampleFullPath(): string {
+  return join(homedir(), "Downloads");
+}
 
 /** The reason given when a blank is filled in with one. */
 export const rootBlankReason = (blank: string): string =>

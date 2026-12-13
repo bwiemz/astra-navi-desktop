@@ -3,7 +3,7 @@
  * action and says yes, and a draft that does not match what she really did is refused.
  */
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createTools, looksLikeFailedResult, type ToolHost } from "../src/core/agentTools.ts";
@@ -770,7 +770,7 @@ describe("save_task: a blank that fills a path must be a full path (9j P1)", () 
     "refuses the example %s for a find target",
     (example) => {
       expect(reasonOf(withExample(example))).toBe(
-        'the example for "folder" must be a full path, like /home/brandon/Downloads.',
+        `the example for "folder" must be a full path, like ${join(homedir(), "Downloads")}.`,
       );
     },
   );
@@ -780,7 +780,7 @@ describe("save_task: a blank that fills a path must be a full path (9j P1)", () 
     );
   });
   it("accepts a full path", () => {
-    expect(reasonOf(withExample("/home/brandon/Downloads"))).toBe("OK");
+    expect(reasonOf(withExample("/srv/media/Downloads"))).toBe("OK");
   });
   const windowsCheck = (draft: SaveTaskDraft, windows: boolean): string => {
     const r = checkSaveDraft(draft, journal, [], { windows });

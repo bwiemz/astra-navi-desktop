@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- Work only in `/home/brandon/Projects/AI Chan/.claude/worktrees/saved-tasks` on `feat/saved-tasks` (based on `origin/next`). `node_modules` is a symlink to the primary checkout's; never `npm install` here.
+- Work only in `<repo>/.claude/worktrees/saved-tasks` on `feat/saved-tasks` (based on `origin/next`). `node_modules` is a symlink to the primary checkout's; never `npm install` here.
 - Never edit `src/core/sharedToolLoop.ts` (owned by the self-repair part 2 plan / avatar agreement) or `src/daemon/runtime.ts` (5,491 / 5,500-line cap; this plan needs no change there).
 - Local only: no hosted model, network call or account.
 - Nothing runs a changing step without his OK. Every approval is `host.ask({..., rememberable: false})`. Pre-approval only through content-bound keys (`workflowStepApprovalKey`); no new bypass of the permission gate.
@@ -22,7 +22,7 @@
 - Blank values must match `SAVED_TASK_PARAM_PATTERN` = `^[^'"\`$;&|<>\\\r\n]{1,200}$`, and every `{{blank}}` inside a `run_command`/`remote` command must be written `'{{blank}}'`.
 - Code style: match neighbours (plain-language doc comments saying why, `.ts` suffix imports, zod schemas, no `any`). `npm run typecheck`, `npm run lint` and `npx prettier --check <changed files>` clean before each commit.
 - Commit messages say why, and end with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
-- Before editing a file another session might touch, check `/home/brandon/Projects/AI Chan/.claude/coordination/BOARD.md`.
+- Before editing a file another session might touch, check `<repo>/.claude/coordination/BOARD.md`.
 
 ## Review Focus
 

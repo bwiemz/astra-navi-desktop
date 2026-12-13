@@ -16,7 +16,7 @@ import {
   type PreviewSummaryItem,
 } from "./savedTaskPreview.ts";
 import {
-  EXAMPLE_FULL_PATH,
+  exampleFullPath,
   isFullPath,
   isWholeRootValue,
   OWN_MACHINE_TOOLS,
@@ -566,7 +566,7 @@ export function checkSaveDraft(
     for (const [name, windowsOk] of pathBlankPlatforms([asStep], options.windows)) {
       const example = blanks.find((p) => p.name === name && p.type === "string")?.example;
       if (example !== undefined && !isFullPath(example, windowsOk)) {
-        return refuse(`the example for "${name}" must be a full path, like ${EXAMPLE_FULL_PATH}.`);
+        return refuse(`the example for "${name}" must be a full path, like ${exampleFullPath()}.`);
       }
     }
     if (
