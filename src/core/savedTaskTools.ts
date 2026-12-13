@@ -113,6 +113,116 @@ function isWholeSingleQuotedWord(command: string, at: number, length: number): b
   return false;
 }
 
+/**
+ * Programs that run the command they are handed (or the words after them), whatever it is.
+ * The review named the first nine; the rest also run what follows them, so a re-reading
+ * program such as `ssh` could hide behind one (`nice ssh host ls '{{x}}'`).
+ */
+const RUNS_ANOTHER: ReadonlySet<string> = new Set([
+  "eval",
+  "xargs",
+  "ssh",
+  "sudo",
+  "su",
+  "env",
+  "nohup",
+  "timeout",
+  "watch",
+  "command",
+  "exec",
+  "nice",
+  "ionice",
+  "time",
+  "stdbuf",
+  "setsid",
+  "doas",
+  "pkexec",
+  "runuser",
+  "chroot",
+  "flock",
+  "parallel",
+  "busybox",
+]);
+/** Shells, which run the text after `-c` as a new command line. */
+const SHELLS: ReadonlySet<string> = new Set(["sh", "bash", "zsh", "dash", "fish"]);
+/** `find` actions that run a program on what it found. */
+const FIND_RUNS: ReadonlySet<string> = new Set(["-exec", "-execdir", "-ok", "-okdir"]);
+
+/**
+ * The words of each simple command in a line, as the shell would hand them on: quotes and
+ * escapes taken off, split at an unquoted `;`, `|`, `&`, `(`, `)`, backtick or line break.
+ * Only for finding which programs a line starts; it runs nothing.
+ */
+function simpleCommands(line: string): string[][] {
+  const commands: string[][] = [];
+  let words: string[] = [];
+  let word = "";
+  let inWord = false;
+  let quote: "'" | '"' | null = null;
+  const endWord = (): void => {
+    if (inWord) words.push(word);
+    word = "";
+    inWord = false;
+  };
+  const endCommand = (): void => {
+    endWord();
+    if (words.length > 0) commands.push(words);
+    words = [];
+  };
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i] ?? "";
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      else word += ch;
+    } else if (quote === '"') {
+      if (ch === "\\" && i + 1 < line.length) word += line[++i] ?? "";
+      else if (ch === '"') quote = null;
+      else word += ch;
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+      inWord = true;
+    } else if (ch === "\\" && i + 1 < line.length) {
+      word += line[++i] ?? "";
+      inWord = true;
+    } else if (ch === " " || ch === "\t") {
+      endWord();
+    } else if (";|&()`\n\r".includes(ch)) {
+      endCommand();
+    } else {
+      word += ch;
+      inWord = true;
+    }
+  }
+  endCommand();
+  return commands;
+}
+
+/**
+ * The program in a command line that runs another command, as it is named in a refusal
+ * ("sudo", "bash -c", "find -exec"), or null. Such a program re-reads or hands on the words
+ * it is given (`ssh` joins them into a remote command line, `xargs` splits its input at
+ * spaces, a shell runs the text after `-c`), so single quotes no longer keep a blank's value
+ * to one word. Read where a program stands: first in each simple command, after any
+ * `NAME=value`, by the last part of its path.
+ */
+function commandThatRunsAnother(command: string): string | null {
+  for (const words of simpleCommands(command)) {
+    let at = 0;
+    while (at < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[at] ?? "")) at += 1;
+    const program = (words[at] ?? "").split("/").pop() ?? "";
+    const rest = words.slice(at + 1);
+    const runsText = (w: string): boolean => w === "--command" || /^-[A-Za-z]*c[A-Za-z]*$/.test(w);
+    if (program === "su") return rest.some(runsText) ? "su -c" : "su";
+    if (RUNS_ANOTHER.has(program)) return program;
+    if (SHELLS.has(program) && rest.some(runsText)) return `${program} -c`;
+    if (program === "find") {
+      const action = rest.find((w) => FIND_RUNS.has(w));
+      if (action !== undefined) return `find ${action}`;
+    }
+  }
+  return null;
+}
+
 /** What came in as an event, by the kind the journal records (`event:<kind>`), in plain words. */
 const EVENT_KINDS: Readonly<Record<string, string>> = {
   text: "a message or a job's output",
@@ -253,6 +363,10 @@ export function checkSaveDraft(
     declared.add(p.name);
   }
   const usedBlanks = new Set<string>();
+  const windows = options.windows ?? process.platform === "win32";
+  // Kept until the deletion check below has run, so a deletion in such a form hears the reason
+  // that says how to write it instead; anything that check lets through is refused with this.
+  let runsAnother: string | null = null;
   for (const [i, step] of draft.steps.entries()) {
     for (const [key, value] of Object.entries(step.args)) {
       if (typeof value !== "string") continue;
@@ -266,6 +380,19 @@ export function checkSaveDraft(
         }
         const isCommand =
           key === "command" && (step.tool === TOOLS.runCommand || step.tool === TOOLS.remote);
+        // A local command on Windows runs in cmd.exe, where ' is an ordinary character: a value
+        // with a space would split, and %NAME% or ^ in it would expand or escape. Until blanks
+        // are quoted the Windows way, none goes inside one. A remote command runs in POSIX sh.
+        if (isCommand && step.tool === TOOLS.runCommand && windows) {
+          return refuse(
+            "on Windows a blank can't be used inside a command yet, so this step can't vary. Write the value itself.",
+          );
+        }
+        const runner: string | null =
+          isCommand && runsAnother === null ? commandThatRunsAnother(value) : null;
+        if (runner !== null) {
+          runsAnother = `step ${i + 1} puts a blank inside a command that runs another command (${runner}), where quotes don't protect it.`;
+        }
         const at = m.index;
         if (isCommand && !isWholeSingleQuotedWord(value, at, m[0].length)) {
           return refuse(
@@ -316,6 +443,7 @@ export function checkSaveDraft(
       );
     }
   }
+  if (runsAnother !== null) return refuse(runsAnother);
 
   for (const { where, text } of draftStrings(draft)) {
     if (text.length > MAX_TEXT) {

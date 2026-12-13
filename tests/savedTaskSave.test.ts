@@ -743,10 +743,10 @@ describe("save_task: a blank that fills a path must be a full path (9j P1)", () 
   it("refuses a drive path on Linux, where it is relative", () => {
     expect(windowsCheck(withExample("C:/Users/me/Downloads"), false)).toMatch(/full path/);
   });
-  it("accepts a drive path for a local step when this PC is Windows", () => {
-    // Not a delete: on Windows a local find -delete has no preview (its listing is POSIX).
+  it("refuses a blank in a local command when this PC is Windows (I2)", () => {
+    // cmd.exe does not treat ' as a quote: no blank goes inside a local command there yet.
     expect(windowsCheck(withExample("C:/Users/me/Downloads", "du -sh '{{folder}}'"), true)).toBe(
-      "OK",
+      "on Windows a blank can't be used inside a command yet, so this step can't vary. Write the value itself.",
     );
   });
   it("refuses a drive path for a remote step even on Windows", () => {
@@ -964,5 +964,102 @@ describe("save_task: what can't vary, and what changes (C1)", () => {
     );
     const detail = (ask.mock.calls[0]?.[0] as { detail: string }).detail;
     expect(detail).toContain("Nothing in it changes anything.");
+  });
+});
+
+describe("save_task: blanks inside commands (I2, M-c)", () => {
+  const reasonOn = (draft: SaveTaskDraft, windows: boolean): string => {
+    const r = checkSaveDraft(draft, journal, [], { windows });
+    return r.ok ? "OK" : r.reason;
+  };
+  const local = (command: string): SaveTaskDraft =>
+    cleanDrives({ steps: [{ tool: "run_command", args: { command } }] });
+  const remote = (command: string): SaveTaskDraft =>
+    cleanDrives({
+      steps: [{ tool: "remote", args: { action: "run", machine: "pve", command, why: "x" } }],
+    });
+  beforeEach(() => {
+    didCleanup();
+    did("remote", { action: "run", machine: "pve", command: "uptime" });
+  });
+
+  it("refuses a blank in a local command on Windows, and allows it on Linux and for a remote step", () => {
+    const windowsText =
+      "on Windows a blank can't be used inside a command yet, so this step can't vary. Write the value itself.";
+    expect(reasonOn(local(deleteCmd), true)).toBe(windowsText);
+    expect(reasonOn(local(deleteCmd), false)).toBe("OK");
+    expect(reasonOn(remote(deleteCmd), true)).toBe("OK");
+  });
+
+  it("still lets a Windows local command without a blank be saved", () => {
+    expect(
+      reasonOn(
+        cleanDrives({ params: [], steps: [{ tool: "run_command", args: { command: "dir" } }] }),
+        true,
+      ),
+    ).toBe("OK");
+  });
+
+  const runsAnother = (word: string): string =>
+    `step 1 puts a blank inside a command that runs another command (${word}), where quotes don't protect it.`;
+
+  it.each([
+    ["sh -c 'du -sh \"$1\"' sh '{{folder}}'", "sh -c"],
+    ["bash -c 'ls' '{{folder}}'", "bash -c"],
+    ["bash -lc 'ls' '{{folder}}'", "bash -c"],
+    ["zsh -c 'ls' '{{folder}}'", "zsh -c"],
+    ["dash -c 'ls' '{{folder}}'", "dash -c"],
+    ["fish -c 'ls' '{{folder}}'", "fish -c"],
+    ["eval ls '{{folder}}'", "eval"],
+    ["echo '{{folder}}' | xargs du -sh", "xargs"],
+    ["ssh pve du -sh '{{folder}}'", "ssh"],
+    ["su -c 'ls' root '{{folder}}'", "su -c"],
+    ["sudo du -sh '{{folder}}'", "sudo"],
+    ["/usr/bin/sudo du -sh '{{folder}}'", "sudo"],
+    ["cd /tmp && sudo du -sh '{{folder}}'", "sudo"],
+    ["env LANG=C du -sh '{{folder}}'", "env"],
+    ["nohup du -sh '{{folder}}'", "nohup"],
+    ["timeout 60 du -sh '{{folder}}'", "timeout"],
+    ["watch du -sh '{{folder}}'", "watch"],
+    ["nice ssh pve du -sh '{{folder}}'", "nice"],
+    ["doas du -sh '{{folder}}'", "doas"],
+    ["find '{{folder}}' -name '*.tmp' -exec ls -l {} +", "find -exec"],
+    ["find '{{folder}}' -name '*.tmp' -execdir ls -l {} +", "find -execdir"],
+    ["find '{{folder}}' -name '*.tmp' -ok ls -l {} \\;", "find -ok"],
+  ])("refuses a blank in %s", (command, word) => {
+    expect(reasonOn(local(command), false)).toBe(runsAnother(word));
+    expect(reasonOn(remote(command), false)).toBe(runsAnother(word));
+  });
+
+  it.each(["sudo rm -rf '{{folder}}'", "echo '{{folder}}' | xargs rm -rf"])(
+    "gives a deletion through a runner the reason that says how to write it: %s",
+    (command) => {
+      expect(reasonOn(local(command), false)).toMatch(
+        /^step 1 deletes files in a form I can't preview\./,
+      );
+      expect(reasonOn(remote(command), false)).toMatch(
+        /^step 1 deletes files in a form I can't preview\./,
+      );
+    },
+  );
+
+  it.each([
+    "find '{{folder}}' -name 'env' -delete",
+    "du -sh '{{folder}}' --exclude=sudo",
+    "ls -la '{{folder}}'",
+  ])("does not mistake a word in another place for a runner: %s", (command) => {
+    expect(reasonOn(local(command), false)).toBe("OK");
+  });
+
+  it("leaves a runner without a blank alone", () => {
+    expect(
+      reasonOn(
+        cleanDrives({
+          params: [],
+          steps: [{ tool: "run_command", args: { command: "sudo apt update" } }],
+        }),
+        false,
+      ),
+    ).toBe("OK");
   });
 });

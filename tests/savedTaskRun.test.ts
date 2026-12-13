@@ -22,6 +22,7 @@ import {
   type RunSavedTaskDeps,
 } from "../src/core/savedTaskRun.ts";
 import { createSaveTaskTool, type SaveTaskDraft } from "../src/core/savedTaskTools.ts";
+import { isFullPath } from "../src/core/savedTasks.ts";
 import { WorkflowRecorder, type WorkflowSpec } from "../src/core/workflowRecorder.ts";
 import { WorkflowRunner } from "../src/core/workflowRunner.ts";
 
@@ -704,13 +705,15 @@ describe("a blank that fills a path must be a full path (9j P1)", () => {
     expect(ran).toEqual([]);
   });
 
-  it("refuses a drive path on Linux and accepts it for a local step on Windows", async () => {
+  it("refuses a drive path on Linux, where it is a relative path", async () => {
     const wf = await savedCleanup();
     const value = "C:/Users/brandon/Downloads";
     expect(
       notRunReason(await runSavedTask(wf, { folder: value }, deps({ windows: false }))),
     ).toMatch(/must be a full path/);
-    expect((await runSavedTask(wf, { folder: value }, deps({ windows: true }))).ran).toBe(true);
+    // Under Windows rules a drive path is full; a Windows local command can't hold a blank
+    // yet (I2), so no saved task reaches this, but the rule stays as written.
+    expect(isFullPath(value, true)).toBe(true);
   });
 
   it("refuses a drive path for a remote step, even on Windows", async () => {
