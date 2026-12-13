@@ -54,6 +54,14 @@ export function classifyError(error: unknown): ErrorClass {
   return "other";
 }
 
+function unescapeUrlPath(path: string): string {
+  try {
+    return decodeURIComponent(path);
+  } catch {
+    return path;
+  }
+}
+
 /** `src/...:line` of the top stack frame when it lies under `srcRoot`, for a TypeError, ReferenceError or RangeError. */
 export function ownCodeFrame(error: unknown, srcRoot: string): string | null {
   if (!isProgrammingError(error)) return null;
@@ -66,7 +74,10 @@ export function ownCodeFrame(error: unknown, srcRoot: string): string | null {
     const match = /^\s*at\s+(?:.*?\()?(.+?):(\d+):\d+\)?\s*$/.exec(raw.replaceAll("\\", "/"));
     if (!match) continue;
     // Only the top frame counts: if it is not ours, the fault is not ours.
-    const full = (match[1] ?? "").replace(/^file:\/\//, "").replace(/^\/(?=[A-Za-z]:)/, "");
+    const where = match[1] ?? "";
+    // An ES module's frame is a file URL, escaped: a space in the path is `%20` there.
+    const path = where.startsWith("file://") ? unescapeUrlPath(where.slice(7)) : where;
+    const full = path.replace(/^\/(?=[A-Za-z]:)/, "");
     const prefix = `${root}/`;
     if (!full.startsWith(prefix)) return null;
     return `${rootName}/${full.slice(prefix.length)}:${match[2]}`;

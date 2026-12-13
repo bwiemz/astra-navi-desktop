@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { lstat, mkdir, open, readdir, realpath, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
 import { defineChatSessionFunction } from "./toolFunction.ts";
 import type { AntiCheatBoundaryGuard } from "./antiCheatGuard.ts";
@@ -98,6 +99,9 @@ import {
   sanitizeSkillFragment,
   type SkillMdLoader,
 } from "./skillMdLoader.ts";
+import { withoutSecrets } from "./secrets.ts";
+import { classifyError, ownCodeFrame } from "./selfRepair/signature.ts";
+import type { RepairHint } from "./selfRepair/supervisor.ts";
 import { clip, mayPrintOutsideText, runCommand } from "./shell.ts";
 import { DEFAULT_MAX_TOOL_STEPS, TOOL_STEP_LIMIT_REFUSAL } from "./sharedToolLoop.ts";
 import type { CommandSnapshotTargetPlan } from "./shellSnapshotTargets.ts";
@@ -343,6 +347,8 @@ export interface ToolHost {
   /** Writes the call into the record of everything she does. */
   /** Every call as it ended, with what was asked of the tool and what it answered: for the trace of a reply. */
   traced?(call: TracedCall): void;
+  /** Self-repair, told of a fault in her own code. Never handed what the call was asked or said. */
+  repairHint?(hint: RepairHint): void;
   audit?(entry: {
     tool: string;
     detail: string;
@@ -679,6 +685,39 @@ async function quarantineGateResult(
   return rawResult;
 }
 
+/**
+ * Where her own code runs from: `src` when run from source, the bundle's folder in the built app.
+ * A fault whose top frame is under it is a fault in her code.
+ */
+const OWN_CODE_ROOT = fileURLToPath(new URL("..", import.meta.url));
+/** How much of a fault's own message is kept, for his repair log only. */
+const OWN_CODE_MESSAGE_CHARS = 300;
+
+/**
+ * A programming error in her own code, handed to self-repair by the tool's name, the error's
+ * class and her top frame. The error's own message goes along, without secrets and cut short,
+ * for his log; never what the call was asked or answered.
+ */
+function hintOwnCodeFault(host: ToolHost, toolName: string, error: unknown): void {
+  if (!host.repairHint) return;
+  try {
+    const topFrame = ownCodeFrame(error, OWN_CODE_ROOT);
+    if (topFrame === null) return;
+    const message = error instanceof Error ? withoutSecrets(error.message) : "";
+    host.repairHint({
+      kind: "own-code",
+      tool: toolName,
+      codeSuspect: {
+        errorClass: classifyError(error),
+        topFrame,
+        ...(message ? { message: message.slice(0, OWN_CODE_MESSAGE_CHARS) } : {}),
+      },
+    });
+  } catch {
+    // A hint must never be what breaks a call.
+  }
+}
+
 function gate<Input>(
   host: ToolHost,
   toolName: string,
@@ -996,6 +1035,7 @@ function gate<Input>(
       return result;
     } catch (error) {
       finished(false);
+      hintOwnCodeFault(host, toolName, error);
       const rawReason = error instanceof Error ? error.message : String(error);
       const isUntrustedExternal =
         toolName.startsWith("mcp:") ||

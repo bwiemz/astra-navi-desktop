@@ -99,7 +99,7 @@ export interface SelfRepairDaemon {
   getMcpHub(): McpHubLike | null;
   getEngine(): EngineForRepair | null;
   getManagedLlamaServer(): ManagedServerForRepair | null;
-  getBrain(): { isTurnActive(): boolean } | null;
+  getBrain(): { isTurnActive(): boolean; setRepairHints(sink: RepairHintSink | null): void } | null;
   getGameWatch(): { current(): { game: string } | null } | null;
   getSafeModeStatus(): { safeMode: boolean };
   getInitiative(): Pick<Initiative, "raise" | "holding"> | null;
@@ -403,7 +403,11 @@ export function registerSelfRepairSubsystem(
 
   const hint = (h: RepairHint): void => {
     if (!started || stopped || !enabled()) return;
-    if (h.kind === "turn-error") lastTurnError = h.errorClass ?? "other";
+    if (h.kind === "turn-error") {
+      // No brain target is registered: nothing of hers to repair, and nothing kept for later.
+      if (brainMode === "none") return;
+      lastTurnError = h.errorClass ?? "other";
+    }
     supervisor.hint(h);
   };
 
@@ -415,6 +419,10 @@ export function registerSelfRepairSubsystem(
       return aside;
     },
     selfCheckLine: () => selfCheckLine(jobs, phraseFor, clock.now()),
+    // A reply her brain wrote: a kept error would have a lifted latch repair a working brain.
+    turnOk: () => {
+      lastTurnError = null;
+    },
   };
 
   /** The journal is sealed only once started: nothing reads or writes it before, or after stop. */
@@ -560,7 +568,7 @@ export function registerSelfRepairSubsystem(
       await journal.recoverOpenAttempts();
       await journal.trim(KEPT_JOBS);
       await refreshJobs();
-      // Task 10 hands `sink` to her brain here (`brain.setRepairHints(sink)`).
+      daemon.getBrain()?.setRepairHints(sink);
       unsubscribe.push(
         deps.voiceAudio.repair.onError((kind) => hint({ kind })),
         supervisor.on(broadcast),
@@ -575,6 +583,7 @@ export function registerSelfRepairSubsystem(
       if (!started || stopped) return;
       stopped = true;
       tickCtl.abort();
+      daemon.getBrain()?.setRepairHints(null);
       if (config.onChange === onConfigChange) config.onChange = previousOnChange;
       for (const off of unsubscribe.splice(0)) off();
       // Appends host-stop and resolves once the journal is saved (R-A).

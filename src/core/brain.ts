@@ -139,6 +139,8 @@ import {
   saveOfferLine,
   shouldOfferSave,
 } from "./savedTasks.ts";
+import { classifyError } from "./selfRepair/signature.ts";
+import type { RepairHint, RepairHintSink } from "./selfRepair/supervisor.ts";
 import { WorkflowRecorder } from "./workflowRecorder.ts";
 import { WorkflowRunner } from "./workflowRunner.ts";
 import {
@@ -147,7 +149,7 @@ import {
   shouldAutoContinueStepLimitedTurn,
   STEP_LIMIT_CONTINUATION_PROMPT,
 } from "./sharedToolLoop.ts";
-import { plainTurnError } from "./contextFit.ts";
+import { isContextOverflow, plainTurnError } from "./contextFit.ts";
 import {
   hardenFunctionsForGrammar,
   StreamingJsonParamGuard,
@@ -581,6 +583,19 @@ function callsInOrder(
   ]
     .sort((a, b) => a.at - b.at)
     .map(({ call }) => call);
+}
+
+/**
+ * Whether a turn's error may be her brain failing, for self-repair. A conversation too long to
+ * hold, a policy block and a refused model off this machine are not breakage.
+ */
+function mayBeHerBrain(error: unknown): boolean {
+  return !(
+    isContextOverflow(error) ||
+    error instanceof DataRoutingPolicyViolationError ||
+    error instanceof EscalationRefusedError ||
+    error instanceof OffMachineRefusedError
+  );
 }
 
 /** In the task of a job "carry on" starts: what comes between his words and what was done. */
@@ -1047,6 +1062,8 @@ export class Brain {
   private saidBeforeLastTool = 0;
   /** What he has said in this conversation, oldest first, for telling his words from her reading. */
   private ownerWordsThisConversation: string[] = [];
+  /** Self-repair's hints in and fixed words out; null when it does not run. */
+  private repairHints: RepairHintSink | null = null;
   /** How many of her replies ago a tool last worked in this conversation; large when none has. */
   private turnsSinceTool = 99;
   /** A step of the reply being written was put to the user and refused, or could not be put. */
@@ -1996,6 +2013,27 @@ export class Brain {
     return this.turnActive;
   }
 
+  /** Self-repair, while it runs: the daemon's host hands it over at start, and null at stop. */
+  setRepairHints(sink: RepairHintSink | null): void {
+    this.repairHints = sink;
+  }
+
+  /** Tells self-repair of a failure, by kind and tool name only; nothing from a stopped turn. */
+  private repairHint(hint: RepairHint): void {
+    if (this.abort?.signal.aborted === true) return;
+    this.toRepairs((sink) => sink.hint(hint));
+  }
+
+  /** Self-repair, told something. Never what breaks her turn. */
+  private toRepairs<T>(tell: (sink: RepairHintSink) => T): T | null {
+    if (this.repairHints === null) return null;
+    try {
+      return tell(this.repairHints);
+    } catch {
+      return null;
+    }
+  }
+
   /**
    * Marks the system prompt dirty (e.g. after editing/pinning a memory note or changing
    * character fields) so the next reply picks up fresh instructions via `engine.refresh()`
@@ -2389,13 +2427,14 @@ export class Brain {
     let historyBeforeDryRun: ChatHistoryItem[] | null = null;
     this.steps = 0;
     this.saidBeforeLastTool = 0;
-    if (
+    // His own message, read now: a clip of audio is dropped later in the turn with her hands off.
+    const ownTurn =
       !message.event &&
       !message.correction &&
       !message.lookup &&
       !message.emptyRetry &&
-      !message.omniAudio
-    ) {
+      !message.omniAudio;
+    if (ownTurn) {
       // A queued background job's text is written by a planner, not said by him. A job "carry
       // on" started brings his words along (kept here, never taken from the message), so they
       // count as his even after a new conversation has forgotten them; once is enough.
@@ -2780,7 +2819,12 @@ export class Brain {
                 ...(deps.fleet && deps.fleet.machines().length > 0
                   ? createFleetTools(host, deps.fleet)
                   : {}),
-                ...(deps.ship ? createShipTools(host, deps.ship) : {}),
+                ...(deps.ship
+                  ? createShipTools(host, {
+                      ...deps.ship,
+                      repairs: () => this.toRepairs((sink) => sink.selfCheckLine()),
+                    })
+                  : {}),
                 ...(deps.directHands
                   ? createDirectHandTools(host, {
                       ...deps.directHands,
@@ -3454,10 +3498,17 @@ export class Brain {
               )
               .join("\n")
           : "";
+      // A part self-repair fixed, said once, on his own message only: an event, a correction,
+      // a queued job's turn or a turn off this machine leaves it waiting for his next.
+      const repairAside =
+        ownTurn && !isQueuedBackgroundTask && !activeLocality?.leavesMachine
+          ? this.toRepairs((sink) => sink.takeFixedAside())
+          : null;
       const aside = [
         this.clock.next(deps.lab?.now?.()),
         onScreen,
         savedTaskAside,
+        repairAside,
         rapportAside,
         toneAside,
         contextPulseAside?.text ?? null,
@@ -3683,6 +3734,10 @@ export class Brain {
       });
       const rawPromptReturn: unknown = await promptRun.finally(() => stopListener?.());
       const promptWallMs = Date.now() - promptBegan;
+      // Her own brain answered: a turn error self-repair kept from before is stale now.
+      if (!signal.aborted && offMachine.first === null && offMachine.call === null) {
+        this.toRepairs((sink) => sink.turnOk());
+      }
       // What she wrote after her last tool call is still being held back, in case it
       // was thinking that slipped out. She has finished: let it go now, so that the
       // checks below read the whole of what she said and not only the part before it.
@@ -4413,6 +4468,10 @@ export class Brain {
       if (!signal.aborted) {
         console.error("[brain]", error);
         deps.emit({ type: "error", message: plainTurnError(error) });
+        // Her own brain failing, by its fixed class: a turn sent off this machine is not hers.
+        if (offMachine.first === null && offMachine.call === null && mayBeHerBrain(error)) {
+          this.repairHint({ kind: "turn-error", errorClass: classifyError(error) });
+        }
       }
     } finally {
       // The call the turn started on, and the one it escalated to if any: each that went out
@@ -5096,9 +5155,11 @@ export class Brain {
                   policyContext: () => host.policy(),
                   onOutsideText: () => host.noteOutsideText(),
                   onVisualTaint: (seen) => host.noteVisualTaint?.(seen),
-                  ...(this.deps.onSavedTaskFailure
-                    ? { onFailure: this.deps.onSavedTaskFailure }
-                    : {}),
+                  onFailure: (failure) => {
+                    // A hint only, with no reason text; a repair never runs his task again.
+                    this.repairHint({ kind: "saved-task-failed" });
+                    this.deps.onSavedTaskFailure?.(failure);
+                  },
                   dryRun: Boolean(host.dryRun),
                   // The same condition under which her `ask` answers no at once.
                   canAsk: () => !host.nobodyToAsk && !this.turnAway,
@@ -5528,7 +5589,7 @@ export class Brain {
           at: new Date().toISOString(),
           by: "her",
         }),
-      traced: (call) =>
+      traced: (call) => {
         this.tracedCalls.push({
           ...call,
           endedAt: Date.now(),
@@ -5540,7 +5601,11 @@ export class Brain {
           ...(call.gateReason
             ? { gateReason: withoutSecrets(call.gateReason).slice(0, 300) }
             : {}),
-        }),
+        });
+        // Self-repair hears of it by the tool's name only, never what it was asked or said.
+        if (call.outcome === "failed") this.repairHint({ kind: "tool-failed", tool: call.tool });
+      },
+      repairHint: (hint) => this.repairHint(hint),
       finished: (record) => {
         if (record.tool.startsWith("mcp:")) this.mcpTaint = true;
         if (NEVER_SAVED.has(record.tool)) this.turnReadUnsaved = true;

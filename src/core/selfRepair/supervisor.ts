@@ -84,6 +84,11 @@ export interface RepairHintSink {
   takeFixedAside(): string | null;
   /** The repairs of the last day, in one line for `self_check`; null when there were none. */
   selfCheckLine(): { ok: boolean; detail: string } | null;
+  /**
+   * A reply her own brain wrote worked, so a turn error kept from before is stale. Not a hint
+   * kind: it starts nothing, and the supervisor never sees it.
+   */
+  turnOk(): void;
 }
 
 /** A gate re-checks this often. */

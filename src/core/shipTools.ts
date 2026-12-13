@@ -24,6 +24,8 @@ import {
   gigabytes,
   removeSpareStorage,
   spareStorage,
+  withRepairs,
+  type RepairsReading,
   type SelfCheckResult,
 } from "./selfCheck.ts";
 import {
@@ -73,6 +75,8 @@ export interface ShipServices {
   research?: ResearchDesk;
   /** Looks over her own systems and storage. */
   selfCheck?(): Promise<SelfCheckResult>;
+  /** Her repairs of the last day, in self-repair's fixed words; null when there were none. */
+  repairs?(): RepairsReading | null;
   /** Checks that are run again and again until something happens. */
   orders?: StandingOrders;
   /** What is on: the user's calendars, which she reads, and her own list. */
@@ -446,7 +450,10 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
               () => "Running a self-check",
               async () =>
                 describeSelfCheck(
-                  await (services.selfCheck?.() ?? Promise.reject(new Error("unavailable"))),
+                  withRepairs(
+                    await (services.selfCheck?.() ?? Promise.reject(new Error("unavailable"))),
+                    services.repairs?.(),
+                  ),
                 ),
             ),
           }),

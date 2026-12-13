@@ -124,6 +124,15 @@ describe("ownCodeFrame", () => {
     expect(ownCodeFrame(u, "/home/me/src")).toBe("src/core/y.ts:5");
   });
 
+  it("unescapes file URLs, as Node prints an ES module's frames", () => {
+    const e = fail(
+      "TypeError: x\n    at f (file:///C:/Users/Jane%20Doe/Astra%20Navi/out/c.js:4:2)",
+    );
+    expect(ownCodeFrame(e, "C:\\Users\\Jane Doe\\Astra Navi\\out\\")).toBe("out/c.js:4");
+    const u = fail("TypeError: x\n    at f (file:///home/a%20b/AI%20Chan/src/core/y.ts:5:3)");
+    expect(ownCodeFrame(u, "/home/a b/AI Chan/src/")).toBe("src/core/y.ts:5");
+  });
+
   it("is null for node_modules frames and plain errors", () => {
     expect(
       ownCodeFrame(fail("TypeError: x\n    at f (/repo/node_modules/a/i.js:1:1)"), "/repo/src"),

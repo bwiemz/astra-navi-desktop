@@ -20,6 +20,7 @@ import {
 } from "../../src/core/mcpClient.ts";
 import { FakeRepairClock } from "../../src/core/selfRepair/clock.ts";
 import type { ErrorClass } from "../../src/core/selfRepair/signature.ts";
+import type { RepairHintSink } from "../../src/core/selfRepair/supervisor.ts";
 import { HerStore } from "../../src/core/store.ts";
 import type { DaemonSubsystemContext, SubsystemLifecycleHooks } from "../../src/daemon/runtime.ts";
 import {
@@ -136,6 +137,8 @@ export type Rig = {
   phone: PhoneAlert[];
   /** Raise calls made on the Initiative. */
   raised: ShipEvent[];
+  /** What the host handed her brain, in order: the sink at start, null at stop. */
+  brainSinks: (RepairHintSink | null)[];
   state: {
     game: string | null;
     /** Her data is locked: the daemon has no store to hand over. */
@@ -197,6 +200,7 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
   const broadcasts: Rig["broadcasts"] = [];
   const phone: PhoneAlert[] = [];
   const raised: ShipEvent[] = [];
+  const brainSinks: (RepairHintSink | null)[] = [];
   const state: Rig["state"] = {
     game: null,
     locked: false,
@@ -248,7 +252,12 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
     getMcpHub: () => hub,
     getEngine: () => state.engine,
     getManagedLlamaServer: () => state.managed,
-    getBrain: () => ({ isTurnActive: () => state.turnActive }),
+    getBrain: () => ({
+      isTurnActive: () => state.turnActive,
+      setRepairHints: (sink) => {
+        brainSinks.push(sink);
+      },
+    }),
     getGameWatch: () => ({
       current: () => (state.game === null ? null : { game: state.game }),
     }),
@@ -298,6 +307,7 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
     broadcasts,
     phone,
     raised,
+    brainSinks,
     state,
     hooks: registered,
     handle,
