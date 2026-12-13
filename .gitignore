@@ -12,11 +12,10 @@ __pycache__/
 *.pyc
 .ruff_cache/
 
-# Keep third-party & Supporter overlay character model files out of public git
+# Keep third-party and source character model files out of public git
 # while shipping our original compiled default Astra Navi asset.
 model-src/
 assets/models/variants/
-_supporter/
 *.blend
 *.pmx
 !assets/models/ai-navigator/ai-navigator.pmx
