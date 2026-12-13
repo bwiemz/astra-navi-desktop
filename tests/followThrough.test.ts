@@ -415,6 +415,25 @@ describe("words with nothing behind them, when her own second look would let the
     }
   });
 
+  it("each traced call records when it ended", async () => {
+    const { brain, script, traces } = await rig(dir);
+    script.reply = async (prompt) => {
+      const sum = prompt.functions[TOOLS.calculate];
+      if (!sum) throw new Error("no calculator");
+      prompt.say(`[[happy]] ${await sum.handler({ expression: "2 + 2" })}`);
+    };
+    brain.send("What is 2 + 2?");
+    await brain.whenIdle();
+    const trace = traces[0];
+    const call = trace?.calls[0];
+    if (!trace || !call) throw new Error("no traced call");
+    // The order is the assertion, never a duration.
+    expect(typeof call.endedAt).toBe("number");
+    expect(call.endedAt).toBeGreaterThanOrEqual(Date.parse(trace.at));
+    expect(call.endedAt).toBeLessThanOrEqual(Date.now());
+    await brain.dispose();
+  });
+
   it("sees what she says after a tool that ran, not only what came before it", async () => {
     // Found on 2026-11-22: what she writes after a tool call is held back a moment in
     // case it is thinking that slipped out, and the checks were reading her reply

@@ -32,6 +32,8 @@ export interface TracedCall {
   /** True when the user was asked before it ran (or would have run). */
   asked: boolean;
   ms: number;
+  /** Epoch milliseconds when the call was traced, that is, when its result came back. */
+  endedAt?: number;
   gate?: CallGate;
   gateReason?: string;
 }
