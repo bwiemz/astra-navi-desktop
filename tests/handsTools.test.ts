@@ -119,6 +119,8 @@ interface RigOptions {
   resolver?: boolean;
   /** Extra eyes: what a grounding sight adds to the stand-in. */
   sightExtras?: Record<string, unknown>;
+  /** The turn's Stop signal, as `host.signal()` hands it to the tool. */
+  signal?: AbortSignal;
 }
 
 function rig(options: RigOptions = {}): Rig {
@@ -161,7 +163,7 @@ function rig(options: RigOptions = {}): Rig {
       state.tainted += 1;
     },
     noteChange: () => undefined,
-    signal: () => undefined,
+    signal: () => options.signal,
     activity: () => undefined,
     ran: () => undefined,
     audit: (entry) => audited.push(`${entry.outcome}${entry.asked ? ":asked" : ""}`),
@@ -1772,6 +1774,130 @@ describe("telling where she is about to act", () => {
   });
 });
 
+describe("Stop pressed while she is on her way (I3)", () => {
+  const SAVE_RECT = { x: 140, y: 150, width: 80, height: 30 };
+
+  /** A presence stand-in that presses Stop during the wait for `kinds` (all kinds by default). */
+  function stopDuring(
+    stop: AbortController,
+    kinds?: readonly string[],
+  ): { presence: ToolPresence; signals: (AbortSignal | undefined)[] } {
+    const signals: (AbortSignal | undefined)[] = [];
+    const presence: ToolPresence = {
+      canShow: () => true,
+      target: async (req, opts) => {
+        signals.push(opts?.signal);
+        if (!kinds || kinds.includes(req.kind)) stop.abort();
+        return "timeout";
+      },
+      subject: async () => undefined,
+      launch: (_hint, run) => run(),
+    };
+    return { presence, signals };
+  }
+
+  beforeEach(() => {
+    desk.rehearsing.mockReturnValue(false);
+  });
+
+  it("a press: nothing is pressed, she is told it stopped, and the wait had the turn's signal", async () => {
+    const stop = new AbortController();
+    const { presence, signals } = stopDuring(stop);
+    const { operate, hands } = rig({ presence, adapter: true, signal: stop.signal });
+    hands.controls.mockResolvedValue({
+      window: "notes.txt",
+      controls: [{ n: 1, kind: "button", name: "Save", rect: SAVE_RECT }],
+      more: 0,
+      text: [],
+    });
+    hands.press.mockResolvedValue({ kind: "button", name: "Save" });
+    expect(await operate({ action: "press", window: "kate", name: "Save" })).toBe(
+      "Nothing was pressed: stopped.",
+    );
+    expect(hands.press).not.toHaveBeenCalled();
+    expect(signals).toEqual([stop.signal]);
+  });
+
+  it("a click on words: no pointer when Stop comes on the way to the spot", async () => {
+    const stop = new AbortController();
+    const { presence } = stopDuring(stop, ["pointer"]);
+    const { operate, hands, findOnScreen } = rig({ presence, signal: stop.signal });
+    findOnScreen.mockResolvedValue([{ line: "Play", x: 0.25, y: 0.3 }]);
+    expect(await operate({ action: "click", window: "kate", name: "Play" })).toBe(
+      "Nothing was clicked: stopped.",
+    );
+    expect(hands.pointer).not.toHaveBeenCalled();
+    expect(desk.windowAt).not.toHaveBeenCalled();
+  });
+
+  it("a click on words: no reading of the screen when Stop comes during the look", async () => {
+    const stop = new AbortController();
+    const { presence } = stopDuring(stop, ["look"]);
+    const { operate, hands, findOnScreen } = rig({ presence, signal: stop.signal });
+    findOnScreen.mockResolvedValue([{ line: "Play", x: 0.25, y: 0.3 }]);
+    expect(await operate({ action: "click", window: "kate", name: "Play" })).toBe(
+      "Nothing was clicked: stopped.",
+    );
+    expect(findOnScreen).not.toHaveBeenCalled();
+    expect(hands.pointer).not.toHaveBeenCalled();
+  });
+
+  it("typing, keys, scrolling and filling in: nothing reaches the window", async () => {
+    for (const [input, said] of [
+      [{ action: "type", text: "hello" }, "Nothing was typed: stopped."],
+      [{ action: "key", keys: "enter" }, "Nothing was pressed: stopped."],
+      [{ action: "scroll" }, "Nothing was scrolled: stopped."],
+      [{ action: "fill", name: "Find", text: "x" }, "Nothing was filled in: stopped."],
+    ] as const) {
+      const stop = new AbortController();
+      const { presence } = stopDuring(stop);
+      const { operate, hands } = rig({ presence, signal: stop.signal });
+      desk.writeClipboard.mockClear();
+      desk.windowAt.mockClear();
+      expect(await operate({ ...input, window: "kate" })).toBe(said);
+      expect(desk.writeClipboard).not.toHaveBeenCalled();
+      expect(desk.windowAt).not.toHaveBeenCalled();
+      expect(hands.keys).not.toHaveBeenCalled();
+      expect(hands.pointer).not.toHaveBeenCalled();
+      expect(hands.scroll).not.toHaveBeenCalled();
+      expect(hands.fill).not.toHaveBeenCalled();
+    }
+  });
+
+  it("a click found by the structured resolver: no double click and no press", async () => {
+    const listed = {
+      window: "notes.txt",
+      controls: [{ n: 1, kind: "button", name: "Save", rect: SAVE_RECT }],
+      more: 0,
+      text: [],
+    };
+    for (const [how, said] of [
+      ["double", "Nothing was clicked: stopped."],
+      [undefined, "Nothing was pressed: stopped."],
+    ] as const) {
+      const stop = new AbortController();
+      const { presence } = stopDuring(stop);
+      const { operate, hands } = rig({ presence, resolver: true, signal: stop.signal });
+      hands.controls.mockResolvedValue(listed);
+      hands.press.mockResolvedValue({ kind: "button", name: "Save" });
+      expect(
+        await operate({ action: "click", window: "kate", name: "Save", ...(how ? { how } : {}) }),
+      ).toBe(said);
+      expect(hands.pointer).not.toHaveBeenCalled();
+      expect(hands.press).not.toHaveBeenCalled();
+    }
+  });
+
+  it("typing through the adapter: nothing is typed", async () => {
+    const stop = new AbortController();
+    const { presence } = stopDuring(stop);
+    const { operate } = rig({ presence, adapter: true, signal: stop.signal });
+    expect(await operate({ action: "type", window: "kate", text: "hello" })).toBe(
+      "Nothing was typed: stopped.",
+    );
+  });
+});
+
 describe("window tools telling where they act", () => {
   const KATE_RECT = { x: 100, y: 100, width: 800, height: 600 };
 
@@ -1779,13 +1905,15 @@ describe("window tools telling where they act", () => {
     order: string[],
     calls: WorkTargetRequest[],
     outcome: WorkTargetOutcome | null = null,
-    extra: { exclusionPolicy?: ExclusionPolicy; canShow?: boolean } = {},
+    extra: { exclusionPolicy?: ExclusionPolicy; canShow?: boolean; stop?: AbortController } = {},
   ) {
     const presence: ToolPresence = {
       canShow: () => extra.canShow ?? true,
       target: async (req) => {
         calls.push(req);
         order.push(`presence:${req.kind}`);
+        // Stop pressed while she is on her way.
+        extra.stop?.abort();
         return outcome;
       },
       subject: async () => undefined,
@@ -1804,7 +1932,7 @@ describe("window tools telling where they act", () => {
         learnAddresses: () => undefined,
         noteOutsideText: () => undefined,
         noteChange: () => undefined,
-        signal: () => undefined,
+        signal: () => extra.stop?.signal,
         activity: () => undefined,
         ran: () => undefined,
         ask: async () => true,
@@ -1902,6 +2030,20 @@ describe("window tools telling where they act", () => {
       // The action itself is not presence's to refuse.
       expect(desk.actOnWindow, wanted).toHaveBeenCalledTimes(1);
     }
+  });
+
+  it("I3: Stop on the way to a window: no picture, and the window is not touched", async () => {
+    const order: string[] = [];
+    const look = desktopRig(order, [], null, { stop: new AbortController() });
+    expect(await look.look.handler({ window: "kate" })).toBe("Nothing was looked at: stopped.");
+    expect(order).toEqual(["presence:look"]);
+    const windows = desktopRig([], [], null, { stop: new AbortController() });
+    desk.listWindows.mockResolvedValue([kate, konsole, game, hers]);
+    desk.actOnWindow.mockClear();
+    expect(await windows.windows.handler({ action: "close", window: "kate" })).toBe(
+      "Nothing was done to that window: stopped.",
+    );
+    expect(desk.actOnWindow).not.toHaveBeenCalled();
   });
 
   it("asks for no layout when presence cannot show anything", async () => {

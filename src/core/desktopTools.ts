@@ -191,8 +191,17 @@ export function createDesktopTools(
   const showAt = async (
     kind: WorkTargetKind,
     target: WindowDetail,
-  ): Promise<WorkTargetOutcome | null> =>
-    (await host.presence?.target({ kind, windowRect: windowRectOf(target) })) ?? null;
+  ): Promise<WorkTargetOutcome | null> => {
+    const signal = host.signal();
+    return (
+      (await host.presence?.target(
+        { kind, windowRect: windowRectOf(target) },
+        signal ? { signal } : {},
+      )) ?? null
+    );
+  };
+  /** After a presence wait: Stop was pressed meanwhile, so nothing more is done. */
+  const stopped = (): boolean => host.signal()?.aborted === true;
   const assertDesktopAntiCheat = (
     action: string,
     target?: { app?: string; title?: string } | null,
@@ -374,6 +383,7 @@ export function createDesktopTools(
                             : [];
                         let somSeen;
                         const looked = await showAt("look", chosen);
+                        if (stopped()) return "Nothing was looked at: stopped.";
                         // She may have stepped aside: the mask is where she is now.
                         const herNow = mayHaveMoved(looked)
                           ? await getLayout().catch(() => layout)
@@ -689,6 +699,7 @@ export function createDesktopTools(
               (window) => window.id === target.id,
             );
             if (placed) await showAt("window", placed);
+            if (stopped()) return "Nothing was done to that window: stopped.";
           }
           const done = adapter
             ? await adapter.windowManager.act(target.id, input.action)

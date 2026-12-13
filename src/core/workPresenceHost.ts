@@ -39,8 +39,14 @@ export type WorkSubject = { kind: "path"; path: string } | { kind: "ide" } | { k
 export interface ToolPresence {
   /** Cheap, no waiting: false when nothing a tool says could move her (away, setting, no app). */
   canShow(): boolean;
-  /** The port's answer, or null when nothing was sent or it failed. */
-  target(req: WorkTargetRequest): Promise<WorkTargetOutcome | null>;
+  /**
+   * The port's answer, or null when nothing was sent or it failed. `signal` is the turn's Stop:
+   * aborting it ends the wait early, and nothing is sent once it has been aborted.
+   */
+  target(
+    req: WorkTargetRequest,
+    opts?: { signal?: AbortSignal },
+  ): Promise<WorkTargetOutcome | null>;
   subject(s: WorkSubject): Promise<void>;
   launch<T>(hint: { appId?: string }, run: () => Promise<T>): Promise<T>;
 }
@@ -75,9 +81,14 @@ export function createToolPresence(deps: ToolPresenceDeps): ToolPresence {
     return layout;
   }
 
-  async function target(req: WorkTargetRequest): Promise<WorkTargetOutcome | null> {
+  async function target(
+    req: WorkTargetRequest,
+    opts: { signal?: AbortSignal } = {},
+  ): Promise<WorkTargetOutcome | null> {
+    const { signal } = opts;
+    if (signal?.aborted) return null;
     try {
-      return await deps.port.show(req, { away: deps.away() });
+      return await deps.port.show(req, { away: deps.away(), ...(signal ? { signal } : {}) });
     } catch {
       // Presence is decoration; a failure must never reach the tool.
       return null;

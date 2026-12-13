@@ -49,16 +49,23 @@ function replyOutcome(raw: unknown): WorkTargetOutcome {
   return "timeout";
 }
 
-/** Races `work` against the daemon cap; a loss or a rejection is "timeout". */
-async function withinCap(work: Promise<unknown>): Promise<WorkTargetOutcome> {
+/**
+ * Races `work` against the daemon cap and the turn's Stop; a loss or a rejection is "timeout".
+ * Stop only ever shortens the wait.
+ */
+async function withinCap(work: Promise<unknown>, signal?: AbortSignal): Promise<WorkTargetOutcome> {
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
   const cap = new Promise<WorkTargetOutcome>((resolve) => {
     timer = setTimeout(() => resolve("timeout"), WORK_PRESENCE_DAEMON_CAP_MS);
+    onAbort = () => resolve("timeout");
+    signal?.addEventListener("abort", onAbort, { once: true });
   });
   try {
     return await Promise.race([work.then(replyOutcome, (): WorkTargetOutcome => "timeout"), cap]);
   } finally {
     clearTimeout(timer);
+    if (onAbort) signal?.removeEventListener("abort", onAbort);
   }
 }
 
@@ -76,13 +83,17 @@ export function createDaemonWorkPresence(deps: DaemonWorkPresenceDeps): WorkPres
     },
     async show(req: WorkTargetRequest, opts): Promise<WorkTargetOutcome> {
       try {
-        if (!deps.enabled() || opts.away) return "gated";
+        // Stopped already: she is not sent anywhere.
+        if (!deps.enabled() || opts.away || opts.signal?.aborted) return "gated";
         // Rebuilt through the strict parser: only known geometry keys survive, bad geometry stops.
         const target: WorkTarget | null = parseWorkTarget({ ...req, targetId: newId() });
         if (!target) return "gated";
         const onWorkTarget = deps.uiBridge().onWorkTarget;
         if (onWorkTarget) {
-          return await withinCap(Promise.resolve().then(() => onWorkTarget(target)));
+          return await withinCap(
+            Promise.resolve().then(() => onWorkTarget(target)),
+            opts.signal,
+          );
         }
         const ipc = deps.ipc();
         if (ipc && ipcAttached()) {
@@ -96,6 +107,7 @@ export function createDaemonWorkPresence(deps: DaemonWorkPresenceDeps): WorkPres
                 ...(opts.signal ? { signal: opts.signal } : {}),
               },
             ),
+            opts.signal,
           );
         }
         return "no-app";

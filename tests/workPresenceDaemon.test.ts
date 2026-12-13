@@ -147,6 +147,53 @@ describe("createDaemonWorkPresence", () => {
     expect(outcome).toBe("timeout");
   });
 
+  it("I3: Stop ends the wait for the in-process bridge at once", async () => {
+    const port = createDaemonWorkPresence({
+      uiBridge: () => ({ onWorkTarget: () => new Promise(() => undefined) }),
+      ipc: () => null,
+      enabled: () => true,
+    });
+    const stop = new AbortController();
+    let outcome: string | undefined;
+    void port.show(REQ, { away: false, signal: stop.signal }).then((o) => (outcome = o));
+    await vi.advanceTimersByTimeAsync(200);
+    expect(outcome).toBeUndefined();
+    stop.abort();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(outcome).toBe("timeout");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("I3: Stop ends the wait for an attached client even if its call ignores the signal", async () => {
+    const ipc = fakeIpc(true);
+    ipc.callMock.mockImplementation(() => new Promise(() => undefined));
+    const port = createDaemonWorkPresence({
+      uiBridge: () => ({}),
+      ipc: () => ipc,
+      enabled: () => true,
+    });
+    const stop = new AbortController();
+    let outcome: string | undefined;
+    void port.show(REQ, { away: false, signal: stop.signal }).then((o) => (outcome = o));
+    await vi.advanceTimersByTimeAsync(100);
+    stop.abort();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(outcome).toBe("timeout");
+  });
+
+  it("I3: once Stop was pressed nothing is sent", async () => {
+    const onWorkTarget = vi.fn(async () => ({ outcome: "ready" as const }));
+    const ipc = fakeIpc(true);
+    const stop = new AbortController();
+    stop.abort();
+    for (const uiBridge of [() => ({ onWorkTarget }), () => ({})]) {
+      const port = createDaemonWorkPresence({ uiBridge, ipc: () => ipc, enabled: () => true });
+      await expect(port.show(REQ, { away: false, signal: stop.signal })).resolves.toBe("gated");
+    }
+    expect(onWorkTarget).not.toHaveBeenCalled();
+    expect(ipc.callMock).not.toHaveBeenCalled();
+  });
+
   it("a rejecting bridge is a timeout, never a throw", async () => {
     const port = createDaemonWorkPresence({
       uiBridge: () => ({ onWorkTarget: async () => Promise.reject(new Error("boom")) }),

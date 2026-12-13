@@ -26,6 +26,19 @@ describe("createToolPresence", () => {
     expect(show.mock.calls[0]?.[0]).toBe(REQ);
   });
 
+  it("I3: hands the turn's Stop to the port, and sends nothing once it was pressed", async () => {
+    const show = vi.fn<WorkPresencePort["show"]>(async () => "ready");
+    const presence = createToolPresence({ port: { show }, away: () => false });
+    const stop = new AbortController();
+    await presence.target(REQ, { signal: stop.signal });
+    expect(show.mock.calls[0]?.[1]).toEqual({ away: false, signal: stop.signal });
+    await presence.target(REQ);
+    expect(show.mock.calls[1]?.[1]).toEqual({ away: false });
+    stop.abort();
+    await expect(presence.target(REQ, { signal: stop.signal })).resolves.toBeNull();
+    expect(show).toHaveBeenCalledTimes(2);
+  });
+
   it("swallows a rejecting port", async () => {
     const show = vi.fn<WorkPresencePort["show"]>(async () => Promise.reject(new Error("x")));
     const presence = createToolPresence({ port: { show }, away: () => false });

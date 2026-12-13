@@ -95,6 +95,10 @@ export interface HandsServices {
 const BARE =
   "This program does not describe its controls (games and some older programs do not). Use look_at_screen to see it, then operate with action click and the words written on the thing you want, or type and key.";
 const NEXT = " Check what changed before the next step.";
+/** Stop was pressed while she went to the spot: what the tool says instead of acting. */
+const CLICK_STOPPED = "Nothing was clicked: stopped.";
+const PRESS_STOPPED = "Nothing was pressed: stopped.";
+const TYPE_STOPPED = "Nothing was typed: stopped.";
 
 function describeControl(control: Control): string {
   const parts = [`${control.n}. ${control.kind} "${control.name}"`];
@@ -152,15 +156,21 @@ export function createHandsTools(
   ): Promise<WorkTargetOutcome | null> => {
     const windowRect = windowRectOf(target);
     const elementRect = rectInsideWindow(extra.elementRect, windowRect);
+    const signal = host.signal();
     return (
-      (await host.presence?.target({
-        kind,
-        windowRect,
-        ...(elementRect ? { elementRect } : {}),
-        ...(extra.clickPoint ? { clickPoint: extra.clickPoint } : {}),
-      })) ?? null
+      (await host.presence?.target(
+        {
+          kind,
+          windowRect,
+          ...(elementRect ? { elementRect } : {}),
+          ...(extra.clickPoint ? { clickPoint: extra.clickPoint } : {}),
+        },
+        signal ? { signal } : {},
+      )) ?? null
     );
   };
+  /** After a presence wait: Stop was pressed meanwhile, so the step ends with nothing done. */
+  const stopped = (): boolean => host.signal()?.aborted === true;
 
   /** True while the window is still the one in front: checked right before keys are sent. */
   const stillInFront = async (target: WindowDetail): Promise<boolean> => {
@@ -240,6 +250,7 @@ export function createHandsTools(
         const y = mark.center.y * layout.height;
         // Shown before the safety look below, so the look stays right before the click.
         await showAt("pointer", target, { clickPoint: { x, y } });
+        if (stopped()) return CLICK_STOPPED;
         const under = rehearsing()
           ? { id: target.id, app: target.app, title: target.title }
           : await getWindowAt(x, y);
@@ -289,6 +300,7 @@ export function createHandsTools(
     // just shown: where the words were a moment ago is not where a click may go now.
     let found: TextSpot[];
     const looked = await showAt("look", target);
+    if (stopped()) return CLICK_STOPPED;
     if (mayHaveMoved(looked)) {
       // She may have stepped aside: the mask is where she is now, not where she was.
       const fresh = await getLayout().catch(() => null);
@@ -349,6 +361,7 @@ export function createHandsTools(
           const gx = grounded.coordinate.normX * layout.width;
           const gy = grounded.coordinate.normY * layout.height;
           await showAt("pointer", target, { clickPoint: { x: gx, y: gy } });
+          if (stopped()) return CLICK_STOPPED;
           const underGrounded = rehearsing()
             ? { id: target.id, app: target.app, title: target.title }
             : await getWindowAt(gx, gy);
@@ -413,6 +426,7 @@ export function createHandsTools(
     const x = spot.x * layout.width;
     const y = spot.y * layout.height;
     await showAt("pointer", target, { clickPoint: { x, y } });
+    if (stopped()) return CLICK_STOPPED;
     // The click lands on whatever is on top at that spot. It must be the window she was
     // allowed into: not a panel, not another program, and never her own window.
     const under = rehearsing()
@@ -647,6 +661,7 @@ export function createHandsTools(
               }
               try {
                 await showAt("press", target, { elementRect: pressRect });
+                if (stopped()) return PRESS_STOPPED;
                 const pressed = await a11y.press(where, pressing);
                 const state =
                   pressed.on === undefined ? "" : ` It is now ${pressed.on ? "on" : "off"}.`;
@@ -735,6 +750,7 @@ export function createHandsTools(
                         clickPoint: { x: px, y: py },
                         elementRect: rect,
                       });
+                      if (stopped()) return CLICK_STOPPED;
                       const under = rehearsing()
                         ? { id: target.id, app: target.app, title: target.title }
                         : await getWindowAt(px, py);
@@ -759,6 +775,7 @@ export function createHandsTools(
                       return `Clicked (${step.how}) the ${matched.control.kind} "${matched.control.name}" in ${target.app}${rehearsing() ? " (rehearsal: nothing was really clicked)" : ""}.${NEXT}`;
                     }
                     await showAt("press", target, { elementRect: matched.control.rect });
+                    if (stopped()) return PRESS_STOPPED;
                     const pressed = await a11y.press(where, { name: matched.control.name });
                     const state =
                       pressed.on === undefined ? "" : ` It is now ${pressed.on ? "on" : "off"}.`;
@@ -786,6 +803,7 @@ export function createHandsTools(
               }
               try {
                 await showAt("press", target);
+                if (stopped()) return "Nothing was filled in: stopped.";
                 const filled = await a11y.fill(where, control, step.text);
                 return `Filled in the field${filled.field ? ` "${filled.field}"` : ""} in ${target.app}${rehearsing() ? " (rehearsal: nothing was really changed)" : `. It now reads: "${filled.now.slice(0, 200)}"`}.${NEXT}`;
               } catch (error) {
@@ -809,6 +827,7 @@ export function createHandsTools(
               }
               if (adapter) {
                 await showAt("type", target);
+                if (stopped()) return TYPE_STOPPED;
                 await wait(120);
                 if (!(await stillInFront(target))) {
                   return "Nothing was typed: another window came to the front just then.";
@@ -821,6 +840,7 @@ export function createHandsTools(
               // copied is put back afterwards.
               assertAntiCheatSafe("type", target, activeForeground);
               await showAt("type", target);
+              if (stopped()) return TYPE_STOPPED;
               const writePasteClip = (clipText: string) =>
                 antiCheatGuard
                   ? writeClipboard(clipText, undefined, {
@@ -862,6 +882,7 @@ export function createHandsTools(
               }
               const times = Math.min(30, Math.max(1, step.amount ?? 1));
               await showAt("type", target);
+              if (stopped()) return PRESS_STOPPED;
               if (!(await stillInFront(target))) {
                 return "Nothing was pressed: another window came to the front just then.";
               }
@@ -876,6 +897,7 @@ export function createHandsTools(
               const x = target.x + target.width / 2;
               const y = target.y + target.height / 2;
               await showAt("type", target);
+              if (stopped()) return "Nothing was scrolled: stopped.";
               const under = rehearsing()
                 ? { id: target.id, app: target.app, title: target.title }
                 : await getWindowAt(x, y);
