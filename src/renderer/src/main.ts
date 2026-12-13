@@ -2085,7 +2085,27 @@ function syncFramingInputs(framing: ModelFraming): void {
   framingOutline.value = String(framing.outlineThickness);
 }
 
+/** Her shoulders and arm reach on the canvas, so the app can plan where her hand goes. */
+function reportReachGeometry(): void {
+  const geometry = stage?.getReachGeometry?.();
+  if (geometry) bridge.reportReachGeometry?.(geometry);
+}
+
+let reachGeometryQueued = false;
+/** At most one report a frame, however fast the wheel, a slider, or a resize fires. */
+function queueReachGeometryReport(): void {
+  if (reachGeometryQueued) return;
+  reachGeometryQueued = true;
+  requestAnimationFrame(() => {
+    reachGeometryQueued = false;
+    reportReachGeometry();
+  });
+}
+// On the next frame, once the stage's own resize listener has resized its engine.
+window.addEventListener("resize", () => queueReachGeometryReport());
+
 function scheduleFramingSave(framing: ModelFraming): void {
+  queueReachGeometryReport();
   if (!loadedModelHash) return;
   const targetHash = loadedModelHash;
   if (framingSaveTimer !== null) window.clearTimeout(framingSaveTimer);
@@ -2441,6 +2461,7 @@ async function applyState(state: AppState): Promise<void> {
       loadedModelUrl = state.modelUrl;
       const framing = stage.setFraming(state.modelFraming ?? DEFAULT_MODEL_FRAMING);
       syncFramingInputs(framing);
+      reportReachGeometry();
       standIn.hidden = true;
       stage.play("wave"); // hello
     }
@@ -2701,6 +2722,9 @@ async function start(): Promise<void> {
   bridge.onActiveWindowDirection?.((dir) => {
     stage?.setActiveWindowDirection(dir);
   });
+  bridge.onWorkPresence?.((msg) => {
+    stage?.setWorkPresence?.(msg);
+  });
   let pendingPerchTelemetry: PerchTelemetry | null = null;
   bridge.onPerchTelemetry?.((telemetry) => {
     pendingPerchTelemetry = telemetry;
@@ -2905,6 +2929,7 @@ async function start(): Promise<void> {
   try {
     stage = await Stage.create(canvas, { canvas2d });
     stage.setAudioClock?.(() => voice.currentAudioTime());
+    stage.onReachReady?.((targetId) => bridge.reportWorkPresenceReady?.(targetId));
     if (pendingPerchTelemetry) {
       stage.setPerchTelemetry(pendingPerchTelemetry);
     }

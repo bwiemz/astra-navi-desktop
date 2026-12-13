@@ -84,6 +84,7 @@ export class StandInStage {
     createDefaultPluginSandboxPlatformSummary();
   private customBrainTelemetry: CustomBrainDebugTelemetry | null = null;
   private readonly webcamListeners = new Set<(status: WebcamPresenceStatus) => void>();
+  private readonly reachReadyListeners = new Set<(targetId: string) => void>();
   private readonly touch = new TactileTouchController();
 
   static create(): Promise<StandInStage> {
@@ -420,6 +421,23 @@ export class StandInStage {
   emitWebcamStatus(status: WebcamPresenceStatus): void {
     this.webcamStatus = { ...status };
     for (const listener of this.webcamListeners) listener({ ...status });
+  }
+  setWorkPresence(...args: unknown[]): void {
+    this.note("setWorkPresence", ...args);
+  }
+  /** The stand-in has no arm bones, so there is no reach geometry to report. */
+  getReachGeometry(): null {
+    return null;
+  }
+  onReachReady(listener: (targetId: string) => void): () => void {
+    this.reachReadyListeners.add(listener);
+    return () => {
+      this.reachReadyListeners.delete(listener);
+    };
+  }
+  /** Tells the page her hand is in place for `targetId`, as the real stage does. */
+  emitReachReady(targetId: string): void {
+    for (const listener of this.reachReadyListeners) listener(targetId);
   }
   dispose(): void {
     this.note("dispose");

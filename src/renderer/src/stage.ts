@@ -23,6 +23,7 @@ import { Scene } from "@babylonjs/core/scene";
 import { MmdStandardMaterialBuilder } from "babylon-mmd/esm/Loader/mmdStandardMaterialBuilder";
 import { SdefInjector } from "babylon-mmd/esm/Loader/sdefInjector";
 import { VmdLoader } from "babylon-mmd/esm/Loader/vmdLoader";
+import type { IMmdRuntimeBone } from "babylon-mmd/esm/Runtime/IMmdRuntimeBone";
 import type { IMmdRuntimeLinkedBone } from "babylon-mmd/esm/Runtime/IMmdRuntimeLinkedBone";
 import type { MmdModel } from "babylon-mmd/esm/Runtime/mmdModel";
 import { MmdRuntime } from "babylon-mmd/esm/Runtime/mmdRuntime";
@@ -195,6 +196,25 @@ import {
 import { loadVrmIntoScene, type LoadedVrmRig } from "./vrmLoader.ts";
 import { createCanvas2DLayer, StageLayerManager, type StageLayer } from "./stageLayers.ts";
 import { VrmaStageBridge } from "./vrmaStageBridge.ts";
+import {
+  armBones,
+  armForSide,
+  AvatarReach,
+  blendArmPose,
+  canvasToWorldOnPlane,
+  fingerBones,
+  fingerCurlRotation,
+  HOVER_HAND_POSE,
+  projectedLength,
+  REACH_READY_FRACTION,
+  REACH_SHIFT_MAX_PX,
+  worldToCanvas,
+  type ArmSide,
+  type FingerPose,
+  type ReachBoneFrame,
+  type ReachFrame,
+} from "./avatarReach.ts";
+import type { StageReachGeometry, StageWorkPresence } from "../../shared/workPresence.ts";
 import {
   computeCompanionStateModulation,
   computeSeatedAndPeekBones,
@@ -739,6 +759,157 @@ interface Rig {
   dispose(): void;
   /** Morph weights currently applied for the mood, eased toward their targets. */
   face: Map<string, number>;
+  // Arm reach (avatarReach.ts), in model space with rest rotations composed out; MMD and VRM only.
+  /** A bone's origin now and the frame its pose rotation turns in (its parent's). */
+  getBoneWorld?(bone: RigBoneKey): ReachBoneFrame | null;
+  /** Rest offset to the child arm bone: arm to elbow, elbow to wrist. */
+  getBoneRestDir?(bone: RigBoneKey): Vector3 | null;
+  /** A bone's rest origin, so reach geometry is known before the first frame poses her. */
+  getBoneRestPosition?(bone: RigBoneKey): Vector3 | null;
+  /** Model space to the scene, with the model root's sideways shift. */
+  getModelToWorld?(): Matrix | null;
+  /** Finger curls 0..1 on one hand. */
+  setFingerPose?(side: ArmSide, pose: FingerPose): void;
+}
+
+type ReachAccess = Required<
+  Pick<
+    Rig,
+    "getBoneWorld" | "getBoneRestDir" | "getBoneRestPosition" | "getModelToWorld" | "setFingerPose"
+  >
+>;
+const REACH_KEYS = [
+  "leftArm",
+  "rightArm",
+  "leftElbow",
+  "rightElbow",
+  "leftHand",
+  "rightHand",
+  "head",
+] as const;
+const REACH_CHILD: Partial<Record<RigBoneKey, RigBoneKey>> = {
+  leftArm: "leftElbow",
+  rightArm: "rightElbow",
+  leftElbow: "leftHand",
+  rightElbow: "rightHand",
+};
+
+/** MMD: babylon-mmd bone world matrices are model space, and PMX rest rotations are identity. */
+function mmdReachAccess(
+  model: MmdModel,
+  linked: Record<RigBoneKey, IMmdRuntimeLinkedBone | null>,
+): ReachAccess {
+  const bones = new Map<RigBoneKey, IMmdRuntimeBone>();
+  for (const key of REACH_KEYS) {
+    const found = model.runtimeBones.find(
+      (b) => linked[key] !== null && b.linkedBone === linked[key],
+    );
+    if (found) bones.set(key, found);
+  }
+  const rest = new Map<RigBoneKey, Vector3>();
+  for (const [key, bone] of bones) {
+    const at = Vector3.Zero();
+    for (let b: IMmdRuntimeBone | null = bone; b; b = b.parentBone) {
+      at.addInPlace(b.linkedBone.getRestMatrix().getTranslation());
+    }
+    rest.set(key, at);
+  }
+  const byName = new Map(model.runtimeBones.map((b) => [b.name, b.linkedBone] as const));
+  const hand = (side: ArmSide): { bone: IMmdRuntimeLinkedBone; kind: keyof FingerPose }[] =>
+    fingerBones("mmd", side).flatMap(({ name, kind }) => {
+      const bone = byName.get(name);
+      return bone ? [{ bone, kind }] : [];
+    });
+  const hands = { left: hand("left"), right: hand("right") };
+  const scratch = new Matrix();
+  return {
+    getBoneWorld: (key) => {
+      const bone = bones.get(key);
+      if (!bone) return null;
+      const rotation = Quaternion.Identity();
+      bone.parentBone?.getWorldMatrixToRef(scratch).decompose(undefined, rotation);
+      return { position: bone.getWorldTranslationToRef(new Vector3()), rotation };
+    },
+    getBoneRestDir: (key) => {
+      const from = rest.get(key);
+      const child = REACH_CHILD[key];
+      const to = child ? rest.get(child) : undefined;
+      return from && to ? to.subtract(from) : null;
+    },
+    getBoneRestPosition: (key) => rest.get(key)?.clone() ?? null,
+    getModelToWorld: () => model.mesh.computeWorldMatrix(true),
+    setFingerPose: (side, pose) => {
+      for (const { bone, kind } of hands[side]) {
+        bone.rotationQuaternion = fingerCurlRotation(side, pose[kind], kind);
+      }
+    },
+  };
+}
+
+/** VRM: root-local space (the root mirrors Z, so nothing is composed in the scene's space). */
+function vrmReachAccess(
+  vrmRig: LoadedVrmRig,
+  boneMap: Record<RigBoneKey, readonly string[]>,
+): ReachAccess {
+  const node = (key: RigBoneKey): TransformNode | null => {
+    const name = boneMap[key].find((b) => vrmRig.humanNodes.has(b));
+    return name ? (vrmRig.humanNodes.get(name) ?? null) : null;
+  };
+  const parentOf = (tn: TransformNode): TransformNode | null =>
+    tn.parent instanceof TransformNode && tn.parent !== vrmRig.root ? tn.parent : null;
+  const frameOf = (tn: TransformNode): { position: Vector3; rotation: Quaternion } => {
+    const local = (n: TransformNode): Matrix =>
+      Matrix.Compose(n.scaling, n.rotationQuaternion ?? Quaternion.Identity(), n.position);
+    let m = local(tn);
+    for (let p = parentOf(tn); p; p = parentOf(p)) m = m.multiply(local(p));
+    const position = new Vector3();
+    const rotation = new Quaternion();
+    m.decompose(undefined, rotation, position);
+    return { position, rotation };
+  };
+  // Taken at mount, while every bone is still at rest.
+  const rest = new Map<TransformNode, { position: Vector3; rotation: Quaternion }>();
+  for (const key of REACH_KEYS) {
+    const tn = node(key);
+    const parent = tn ? parentOf(tn) : null;
+    if (tn) rest.set(tn, frameOf(tn));
+    if (parent) rest.set(parent, frameOf(parent));
+  }
+  const restOf = (
+    key: RigBoneKey | undefined,
+  ): { position: Vector3; rotation: Quaternion } | null => {
+    const tn = key ? node(key) : null;
+    return tn ? (rest.get(tn) ?? null) : null;
+  };
+  return {
+    getBoneWorld: (key) => {
+      const tn = node(key);
+      const own = restOf(key);
+      if (!tn || !own) return null;
+      // The parent's frame with its rest rotation taken out (identity at rest).
+      const parent = parentOf(tn);
+      const parentRest = parent ? rest.get(parent) : undefined;
+      const rotation =
+        parent && parentRest
+          ? frameOf(parent).rotation.multiply(Quaternion.Inverse(parentRest.rotation))
+          : Quaternion.Identity();
+      return { position: frameOf(tn).position, rotation, restRotation: own.rotation.clone() };
+    },
+    getBoneRestDir: (key) => {
+      const from = restOf(key);
+      const to = restOf(REACH_CHILD[key]);
+      return from && to ? to.position.subtract(from.position) : null;
+    },
+    getBoneRestPosition: (key) => restOf(key)?.position.clone() ?? null,
+    getModelToWorld: () => vrmRig.root.computeWorldMatrix(true),
+    setFingerPose: (side, pose) => {
+      for (const { name, kind } of fingerBones("vrm", side)) {
+        if (vrmRig.humanNodes.has(name)) {
+          vrmRig.setBoneLocalRotation(name, fingerCurlRotation(side, pose[kind], kind));
+        }
+      }
+    },
+  };
 }
 
 /**
@@ -1060,6 +1231,18 @@ export class Stage {
   private attention = 0;
   private listening = false;
   private gesture: { kind: Gesture; startedAt: number } | null = null;
+  // Work presence: her hand toward the spot she is about to act on (geometry only).
+  private readonly avatarReach = new AvatarReach();
+  private reachFrame: ReachFrame | null = null;
+  /** The reach whose "hand in place" is still owed to the app, and the last one reported. */
+  private reachOwed: string | null = null;
+  private reachReported: string | null = null;
+  private readonly reachReadyListeners = new Set<(targetId: string) => void>();
+  /** Eyes toward a look cue (x right, y up), held until the next cue. */
+  private workLook: { x: number; y: number } | null = null;
+  /** Sideways shift while reaching: goal and eased value in canvas px, applied in world units. */
+  private workShift = { goalPx: 0, px: 0, world: 0 };
+  private workFingers: ArmSide | null = null;
   /** A start that fades by itself: used when she is woken. */
   private startle = 0;
   private touchSquishDeg = 0;
@@ -2434,7 +2617,8 @@ export class Stage {
     }
 
     const vpMatrix = this.camera.getTransformationMatrix().asArray();
-    const capsules = buildAvatarProxyCapsules(this.baseBounds);
+    const shifted = { ...this.baseBounds, centerX: this.baseBounds.centerX + this.workShift.world };
+    const capsules = buildAvatarProxyCapsules(shifted);
     return hitTestAvatarCapsules(localX, localY, capsules, vpMatrix, width, height).hit;
   }
 
@@ -3546,6 +3730,172 @@ export class Stage {
     this.livelyUntil = performance.now() + GESTURES[kind] * 1000 + LIVELY_FOR_MS;
   }
 
+  /**
+   * A work-presence cue. `reach` sends her hand to `handTarget` and holds it there until a cue
+   * that is not a reach; `look` turns her eyes and head toward `lookDir`; every other cue lowers
+   * the hand (their own visuals are drawn elsewhere). Without arm bones she points toward the
+   * side instead and is ready at once.
+   */
+  setWorkPresence(msg: StageWorkPresence): void {
+    this.stir();
+    const hand = msg.handTarget;
+    const usable = hand !== null && Number.isFinite(hand.x) && Number.isFinite(hand.y);
+    if (msg.phase === "reach" && hand !== null && usable && this.rig?.getBoneWorld) {
+      const shift = Number.isFinite(msg.modelShiftPx) ? msg.modelShiftPx : 0;
+      this.workShift.goalPx = Math.max(-REACH_SHIFT_MAX_PX, Math.min(REACH_SHIFT_MAX_PX, shift));
+      this.workLook = null;
+      this.avatarReach.setTarget({ canvas: { x: hand.x, y: hand.y }, side: msg.side });
+      this.reachOwed = msg.targetId !== this.reachReported ? msg.targetId : null;
+      return;
+    }
+    this.avatarReach.setTarget(null);
+    this.reachOwed = null;
+    this.workShift.goalPx = 0;
+    const look = msg.phase === "look" ? msg.lookDir : null;
+    this.workLook = look
+      ? { x: Math.max(-1, Math.min(1, look.dx)), y: Math.max(-1, Math.min(1, -look.dy)) }
+      : null;
+    if (msg.phase === "reach") {
+      this.play("point");
+      this.workLook = { x: msg.side === "left" ? -0.8 : 0.8, y: 0 };
+      if (msg.targetId !== null && msg.targetId !== this.reachReported) {
+        this.reportReachReady(msg.targetId);
+      }
+    }
+  }
+
+  /** Her shoulders and arm reach in canvas CSS px at her unshifted place; null without arm bones. */
+  getReachGeometry(): StageReachGeometry | null {
+    const rig = this.rig;
+    const toWorld = rig?.getModelToWorld?.();
+    if (!rig || !toWorld) return null;
+    const canvas = this.cssCanvasSize();
+    const vp = this.freshViewProjection();
+    const scale = Vector3.TransformNormal(new Vector3(1, 0, 0), toWorld).length();
+    const measure = (
+      side: "left" | "right",
+    ): { at: { x: number; y: number }; radius: number } | null => {
+      const bones = armBones(armForSide(side));
+      const rest = rig.getBoneRestPosition?.(bones.upper);
+      const upper = rig.getBoneRestDir?.(bones.upper);
+      const lower = rig.getBoneRestDir?.(bones.lower);
+      if (!rest || !upper || !lower) return null;
+      const world = Vector3.TransformCoordinates(rest, toWorld);
+      world.x -= this.workShift.world;
+      const at = worldToCanvas(world, vp, canvas);
+      const radius = projectedLength(world, (upper.length() + lower.length()) * scale, vp, canvas);
+      return at && radius !== null ? { at, radius } : null;
+    };
+    const left = measure("left");
+    const right = measure("right");
+    if (!left || !right) return null;
+    return {
+      canvas,
+      leftShoulder: left.at,
+      rightShoulder: right.at,
+      radiusPx: Math.min(left.radius, right.radius),
+      shiftMaxPx: REACH_SHIFT_MAX_PX,
+    };
+  }
+
+  /** Called once per reach target when her hand is in place; returns the unsubscribe. */
+  onReachReady(listener: (targetId: string) => void): () => void {
+    this.reachReadyListeners.add(listener);
+    return () => {
+      this.reachReadyListeners.delete(listener);
+    };
+  }
+
+  private reportReachReady(targetId: string): void {
+    this.reachReported = targetId;
+    for (const listener of [...this.reachReadyListeners]) {
+      try {
+        listener(targetId);
+      } catch {
+        // A listener's failure must not stop her frame; the app's own cap covers a lost answer.
+      }
+    }
+  }
+
+  /** The reach for one frame: runs only while a reach is on, easing back, or she is shifted. */
+  private stepWorkPresence(rig: Rig, dt: number): void {
+    const shift = this.workShift;
+    const goal = this.avatarReach.targeting ? shift.goalPx : 0;
+    if (!this.avatarReach.active && shift.px === 0 && goal === 0 && this.workFingers === null) {
+      this.reachFrame = null;
+      return;
+    }
+    const canvasSize = this.cssCanvasSize();
+    const vp = this.freshViewProjection();
+    shift.px = Math.abs(goal - shift.px) < 0.05 ? goal : approach(shift.px, goal, 10, dt);
+    const root = rig.mmdModel?.mesh ?? rig.vrmRig?.root;
+    if (root) {
+      const plane = new Vector3(this.baseBounds.centerX, this.baseBounds.centerY, 0);
+      const mid = { x: canvasSize.width / 2, y: canvasSize.height / 2 };
+      const from = canvasToWorldOnPlane(mid, canvasSize, vp, plane);
+      const to = canvasToWorldOnPlane({ x: mid.x + shift.px, y: mid.y }, canvasSize, vp, plane);
+      shift.world = from && to ? to.x - from.x : 0;
+      root.position.x = shift.world;
+    }
+    const camera = { getTransformationMatrix: (): Matrix => vp };
+    const frame = this.avatarReach.update(dt, {
+      rig,
+      camera,
+      canvasSize,
+      reducedMotion: this.reducedMotion,
+    });
+    this.reachFrame = frame;
+    const curl = Math.max(0, Math.min(1, frame.weight));
+    if (this.workFingers !== null && (this.workFingers !== frame.arm || curl <= 0)) {
+      rig.setFingerPose?.(this.workFingers, { index: 0, others: 0, thumb: 0 });
+      this.workFingers = null;
+    }
+    if (frame.arm && curl > 0) {
+      const { index, others, thumb } = HOVER_HAND_POSE;
+      rig.setFingerPose?.(frame.arm, {
+        index: index * curl,
+        others: others * curl,
+        thumb: thumb * curl,
+      });
+      this.workFingers = frame.arm;
+    }
+    if (this.reachOwed !== null && this.avatarReach.readyFraction() >= REACH_READY_FRACTION) {
+      const id = this.reachOwed;
+      this.reachOwed = null;
+      this.reportReachReady(id);
+    }
+  }
+
+  /** A swapped or removed model ends any reach; nothing is reported for it. */
+  private endWorkPresence(): void {
+    this.avatarReach.reset();
+    this.reachFrame = null;
+    this.reachOwed = null;
+    this.workShift = { goalPx: 0, px: 0, world: 0 };
+    this.workFingers = null;
+  }
+
+  /** Where her eyes go for her work, with how strongly: her hand while reaching, else a look. */
+  private workGaze(): { x: number; y: number; w: number } | null {
+    const frame = this.reachFrame;
+    if (frame?.gaze && frame.weight > 0) return { ...frame.gaze, w: Math.min(1, frame.weight) };
+    return this.workLook ? { ...this.workLook, w: 1 } : null;
+  }
+
+  /** The stage canvas in CSS px, as the silhouette hit test measures it. */
+  private cssCanvasSize(): { width: number; height: number } {
+    const rect = this.canvas.getBoundingClientRect();
+    return {
+      width: rect.width > 0 ? rect.width : this.canvas.clientWidth || 280,
+      height: rect.height > 0 ? rect.height : this.canvas.clientHeight || 430,
+    };
+  }
+
+  /** View-projection now, even if the camera moved since the last render. */
+  private freshViewProjection(): Matrix {
+    return this.camera.getViewMatrix().multiply(this.camera.getProjectionMatrix());
+  }
+
   /** Returns the loaded rig format (`"vrm"`, `"mmd"`, `"glb"`, `"sprite2d"`, or `null`). */
   rigKind(): "mmd" | "vrm" | "glb" | "sprite2d" | null {
     return this.rig?.kind ?? null;
@@ -3749,6 +4099,7 @@ export class Stage {
 
   /** Removes the current model, if any. */
   clearModel(): void {
+    this.endWorkPresence();
     this.stopMotionClip();
     this.cortanaHologram.detachRigMaterials();
     this.layers.unregister("canvas-2d-avatar");
@@ -3813,6 +4164,7 @@ export class Stage {
       stepPhysics: (dt, windForce) => vrmRig.stepSpringBones(dt, windForce),
       face: new Map(),
       dispose: () => vrmRig.dispose(),
+      ...vrmReachAccess(vrmRig, VRM_BONE_MAP),
     };
     this.setCanvasVisibilityForMode(this.gpuYieldedTo2D);
     this.frameMeshes(vrmRig.meshes);
@@ -4289,6 +4641,7 @@ export class Stage {
       },
       face: new Map(),
       dispose: () => container.dispose(),
+      ...mmdReachAccess(model, mmdBones),
     };
     this.setCanvasVisibilityForMode(this.gpuYieldedTo2D);
     const mmdMeshes = [mesh, ...mesh.getChildMeshes()];
@@ -4338,6 +4691,11 @@ export class Stage {
         projectionMatrix: Array.from(this.camera.getProjectionMatrix().asArray()),
         eyeGaze: [Number(this.eyeGaze.x.toFixed(4)), Number(this.eyeGaze.y.toFixed(4))],
         headGaze: [Number(this.gaze.x.toFixed(4)), Number(this.gaze.y.toFixed(4))],
+        workPresence: {
+          reachWeight: Number((this.reachFrame?.weight ?? 0).toFixed(4)),
+          readyFraction: Number(this.avatarReach.readyFraction().toFixed(4)),
+          shiftPx: Number(this.workShift.px.toFixed(2)),
+        },
         gazeTarget: [Number(this.gazeTarget.x.toFixed(4)), Number(this.gazeTarget.y.toFixed(4))],
         desktopCursorDir: this.getDesktopCursorDirection(),
         avatarVisible: this.visible,
@@ -5092,6 +5450,7 @@ export class Stage {
 
     // --- body + motion clips (VMD / VRMA) + unified procedural soul --------
     const awake = 1 - this.sleep;
+    this.stepWorkPresence(rig, dt);
     const idleProfile = IDLE_LOOP_PROFILES[this.idlePreset] ?? IDLE_LOOP_PROFILES["calm-breathe"];
     if (t >= this.nextSaccadeAt) {
       const saccadeSpan = Math.max(
@@ -5147,6 +5506,14 @@ export class Stage {
         ? (this.desktopCursorDir?.dy ?? 0) * 0.35
         : this.gazeTarget.y;
     const saccadeScale = hologramGazeActive ? 0.3 : 1;
+    // Work presence comes first: eyes on her hand while she reaches, or toward a look cue.
+    const work = this.workGaze();
+    const toWork = (base: number, aim: number): number =>
+      work ? base + (aim - base) * work.w : base;
+    const eyeX = toWork(desiredEyeX, work?.x ?? 0);
+    const eyeY = toWork(desiredEyeY, work?.y ?? 0);
+    const headX = toWork(desiredHeadX, work?.x ?? 0);
+    const headY = toWork(desiredHeadY, work?.y ?? 0);
 
     const perchSeated =
       this.perchTelemetry.enabled &&
@@ -5160,7 +5527,7 @@ export class Stage {
     this.procedural.setReducedMotion(this.reducedMotion);
     this.procedural.setSeated(isSeated);
     this.procedural.setEdgePeek(isEdgePeek, this.whisperPeekSide);
-    this.procedural.setCursorTarget(desiredEyeX * awake, desiredEyeY * awake);
+    this.procedural.setCursorTarget(eyeX * awake, eyeY * awake);
     this.procedural.setMusicReactiveFrame(musicFrame);
     const procPose = this.procedural.step(dt);
 
@@ -5178,7 +5545,7 @@ export class Stage {
       Math.min(
         1,
         (procPose.headYawDeg / (42 * 0.72)) * 0.75 +
-          approach(this.gaze.x, desiredHeadX * awake, 7.5, dt) * 0.25,
+          approach(this.gaze.x, headX * awake, 7.5, dt) * 0.25,
       ),
     );
     this.gaze.y = Math.max(
@@ -5186,7 +5553,7 @@ export class Stage {
       Math.min(
         1,
         (procPose.headPitchDeg / (26 * 0.7)) * 0.75 +
-          approach(this.gaze.y, desiredHeadY * awake, 7.5, dt) * 0.25,
+          approach(this.gaze.y, headY * awake, 7.5, dt) * 0.25,
       ),
     );
     this.spineGaze.x = approach(this.spineGaze.x, this.gaze.x * awake, 3.0, dt);
@@ -5456,8 +5823,10 @@ export class Stage {
       const leftBusy = Math.max(motion.cheer, motion.shrug);
       const rightEase = 1 - rightBusy;
       const leftEase = 1 - leftBusy;
+      const setArm = (bone: RigBoneKey, pose: Quaternion): void =>
+        rig.setBoneRotation(bone, blendArmPose(this.reachFrame, bone, pose));
 
-      rig.setBoneRotation(
+      setArm(
         "leftArm",
         Quaternion.RotationYawPitchRoll(
           motion.cheer * 14 * DEG,
@@ -5465,7 +5834,7 @@ export class Stage {
           -armDrop + motion.cheer * 78 * DEG - motion.shrug * 10 * DEG,
         ),
       );
-      rig.setBoneRotation(
+      setArm(
         "leftElbow",
         Quaternion.RotationYawPitchRoll(
           elbowForward * leftEase,
@@ -5474,7 +5843,7 @@ export class Stage {
         ),
       );
 
-      rig.setBoneRotation(
+      setArm(
         "rightArm",
         Quaternion.RotationYawPitchRoll(
           (motion.wave * -15 + motion.point * -32 + motion.think * -24 + motion.salute * -28 + motion.cheer * -14) * DEG,
@@ -5482,7 +5851,7 @@ export class Stage {
           armDrop - (motion.wave * 86 + motion.cheer * 78 + motion.salute * 68 + motion.think * 42 + motion.point * 44) * DEG,
         ),
       );
-      rig.setBoneRotation(
+      setArm(
         "rightElbow",
         Quaternion.RotationYawPitchRoll(
           -elbowForward * rightEase,
