@@ -1,7 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { PRIVATE_WINDOW_TITLE, type DesktopLayout } from "../src/core/desktop.ts";
 import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
 import { SessionBus } from "../src/core/sessionBus.ts";
@@ -953,3 +953,309 @@ describe("Window Perching — Settings UI, posture preset & Companion debug tele
 
 // Keep KwinPerchBridge referenced cleanly for CLM ledger traceability.
 expect(KwinPerchBridge).toBeDefined();
+
+describe("WindowPerchController — on-demand visits and travel-only mode", () => {
+  const HOME: PerchRect = { x: 2260, y: 960, width: 280, height: 430 };
+  const SPOT: PerchRect = { x: 600, y: 300, width: 280, height: 430 };
+  const OTHER_SPOT: PerchRect = { x: 1400, y: 200, width: 280, height: 430 };
+
+  const OPEN_GATE = {
+    windowVisible: true,
+    windowMode: "floating",
+    handsOff: false,
+    gameActive: false,
+    screenLocked: false,
+  } as const;
+
+  interface FakeBridge {
+    running: boolean;
+    start(): Promise<boolean>;
+    sendMove(x: number, y: number): void;
+    sendRestore(x: number, y: number): void;
+    stop(restoreTo?: { x: number; y: number } | null): Promise<void>;
+  }
+
+  interface Harness {
+    controller: WindowPerchController;
+    moves: Array<PerchRect & { at: number }>;
+    bounds: () => PerchRect;
+    layoutCalls: () => number;
+    bridgeMoves: Array<{ x: number; y: number }>;
+    bridgeStops: Array<{ x: number; y: number } | null>;
+    bridgeRunning: () => boolean;
+  }
+
+  function makeHarness(backend: "electron-bounds" | "kwin-wayland" = "electron-bounds"): Harness {
+    let stage: PerchRect = { ...HOME };
+    let layoutCalls = 0;
+    const moves: Array<PerchRect & { at: number }> = [];
+    const bridgeMoves: Array<{ x: number; y: number }> = [];
+    const bridgeStops: Array<{ x: number; y: number } | null> = [];
+    let bridgeRef: FakeBridge | null = null;
+    const controller = new WindowPerchController({
+      backend,
+      getLayout: async () => {
+        layoutCalls += 1;
+        return {
+          width: 2560,
+          height: 1440,
+          windows: [
+            {
+              id: "code-1",
+              app: "code",
+              title: "work",
+              pid: 5500,
+              active: true,
+              minimized: false,
+              fullScreen: false,
+              dialog: false,
+              x: 300,
+              y: 520,
+              width: 1400,
+              height: 750,
+            },
+          ],
+        } satisfies DesktopLayout;
+      },
+      getDisplays: () => [PRIMARY_DISPLAY],
+      getCursorPoint: () => null,
+      getStageBounds: () => ({ ...stage }),
+      setStageBounds: (rect) => {
+        stage = { ...rect };
+        moves.push({ ...rect, at: Date.now() });
+      },
+      ownPid: 9999,
+      now: () => Date.now(),
+      kwin: {
+        appId: "astra-navi-desktop",
+        title: "Astra Navi",
+        scriptDir: "/nonexistent",
+        createBridge: () => {
+          const bridge: FakeBridge = {
+            running: false,
+            start: async () => {
+              bridge.running = true;
+              return true;
+            },
+            sendMove: (x, y) => bridgeMoves.push({ x, y }),
+            sendRestore: (x, y) => bridgeMoves.push({ x, y }),
+            stop: async (restoreTo) => {
+              bridge.running = false;
+              bridgeStops.push(restoreTo ?? null);
+            },
+          };
+          bridgeRef = bridge;
+          return bridge;
+        },
+      },
+    });
+    return {
+      controller,
+      moves,
+      bounds: () => ({ ...stage }),
+      layoutCalls: () => layoutCalls,
+      bridgeMoves,
+      bridgeStops,
+      bridgeRunning: () => bridgeRef?.running === true,
+    };
+  }
+
+  async function startKwinSession(h: Harness): Promise<void> {
+    await vi.advanceTimersByTimeAsync(0);
+    h.controller.handleKwinEvent({
+      type: "companion",
+      companionRect: { ...HOME },
+      userDragging: false,
+      cursor: null,
+      displays: [PRIMARY_DISPLAY],
+      desktopSize: { width: 2560, height: 1440 },
+    });
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers({ now: 1_000_000 });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("flies to the spot at 16 ms frames with perching off, settles once, goes home, then has no timer", async () => {
+    const h = makeHarness();
+    h.controller.syncGate({ ...OPEN_GATE, enabled: false, travel: true });
+    expect(vi.getTimerCount()).toBe(0);
+    expect(h.controller.canTravel()).toBe(true);
+
+    const settled: PerchRect[] = [];
+    h.controller.onVisitSettled((r) => settled.push({ ...r }));
+    expect(h.controller.visit(SPOT)).toBe(true);
+    expect(h.controller.isVisiting()).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(16 * 4);
+    expect(h.moves.length).toBeGreaterThan(0);
+    const early = h.bounds();
+    expect(Math.hypot(early.x - SPOT.x, early.y - SPOT.y)).toBeLessThan(
+      Math.hypot(HOME.x - SPOT.x, HOME.y - SPOT.y),
+    );
+    const gaps = h.moves.slice(1).map((m, i) => m.at - (h.moves[i]?.at ?? 0));
+    expect(gaps.length).toBeGreaterThan(0);
+    expect(gaps.every((g) => g % 16 === 0)).toBe(true);
+    expect(Math.min(...gaps)).toBe(16);
+
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(h.bounds()).toEqual(SPOT);
+    expect(settled).toEqual([SPOT]);
+    expect(h.controller.isVisiting()).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+
+    h.controller.endVisit();
+    expect(h.controller.isVisiting()).toBe(false);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(h.bounds()).toEqual(HOME);
+    expect(settled).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(h.layoutCalls()).toBe(0);
+  });
+
+  it("refuses a visit when travel is off and starts nothing", async () => {
+    const h = makeHarness();
+    h.controller.syncGate({ ...OPEN_GATE, enabled: false, travel: false });
+    expect(h.controller.canTravel()).toBe(false);
+    expect(h.controller.visit(SPOT)).toBe(false);
+    expect(h.controller.isVisiting()).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(h.moves).toHaveLength(0);
+  });
+
+  it("refuses a visit on an unsupported backend", () => {
+    const controller = new WindowPerchController({
+      backend: "unsupported",
+      getLayout: async () => null,
+      getDisplays: () => [PRIMARY_DISPLAY],
+      getCursorPoint: () => null,
+      getStageBounds: () => ({ ...HOME }),
+      setStageBounds: () => undefined,
+    });
+    controller.syncGate({ ...OPEN_GATE, enabled: false, travel: true });
+    expect(controller.canTravel()).toBe(false);
+    expect(controller.visit(SPOT)).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("starts the KWin bridge for a visit with perching off and stops it once she is home", async () => {
+    const h = makeHarness("kwin-wayland");
+    h.controller.syncGate({ ...OPEN_GATE, enabled: false, travel: true });
+    expect(h.bridgeRunning()).toBe(false);
+
+    expect(h.controller.visit(SPOT)).toBe(true);
+    await startKwinSession(h);
+    expect(h.bridgeRunning()).toBe(true);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(h.bridgeMoves.length).toBeGreaterThan(0);
+    expect(h.bridgeMoves.at(-1)).toEqual({ x: SPOT.x, y: SPOT.y });
+
+    h.controller.endVisit();
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(h.bridgeRunning()).toBe(false);
+    expect(h.bridgeStops).toHaveLength(1);
+    expect(h.bridgeMoves.at(-1)).toEqual({ x: HOME.x, y: HOME.y });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("returns home at once and stops visiting when a game starts mid-visit", async () => {
+    const h = makeHarness();
+    h.controller.syncGate({ ...OPEN_GATE, enabled: false, travel: true });
+    h.controller.visit(SPOT);
+    await vi.advanceTimersByTimeAsync(16 * 6);
+    expect(h.bounds()).not.toEqual(HOME);
+
+    h.controller.syncGate({ gameActive: true });
+    expect(h.controller.isVisiting()).toBe(false);
+    expect(h.controller.getTelemetry().state).toBe("paused");
+    expect(h.controller.getTelemetry().pauseReason).toBe("game-mode");
+    expect(h.bounds()).toEqual(HOME);
+    expect(h.controller.canTravel()).toBe(false);
+    expect(h.controller.visit(SPOT)).toBe(false);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(h.bounds()).toEqual(HOME);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("returns to the active window's title bar after the visit when perching is on", async () => {
+    const h = makeHarness();
+    h.controller.syncGate({ ...OPEN_GATE, enabled: true, travel: true });
+    await h.controller.pollLayoutOnce();
+    await vi.advanceTimersByTimeAsync(2000);
+    const perched = h.bounds();
+    expect(perched.y).toBe(520 - 430 + 32);
+
+    expect(h.controller.visit(SPOT)).toBe(true);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(h.bounds()).toEqual(SPOT);
+    expect(h.controller.getTelemetry().anchor).toBe("work-visit");
+
+    h.controller.endVisit();
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(h.bounds()).toEqual(perched);
+    expect(h.controller.getTelemetry().anchor).not.toBe("work-visit");
+  });
+
+  it("retargets to a second spot without going home in between", async () => {
+    const h = makeHarness();
+    h.controller.syncGate({ ...OPEN_GATE, enabled: false, travel: true });
+    const settled: PerchRect[] = [];
+    h.controller.onVisitSettled((r) => settled.push({ ...r }));
+    h.controller.visit(SPOT);
+    await vi.advanceTimersByTimeAsync(16 * 5);
+    const mark = h.moves.length;
+    expect(h.controller.visit(OTHER_SPOT)).toBe(true);
+    expect(h.controller.isVisiting()).toBe(true);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(h.bounds()).toEqual(OTHER_SPOT);
+    expect(settled).toEqual([OTHER_SPOT]);
+    // She never came back toward home: x keeps decreasing from HOME toward the spots.
+    const after = h.moves.slice(mark);
+    expect(after.every((m) => m.x <= HOME.x && m.y <= HOME.y)).toBe(true);
+  });
+
+  it("stops notifying a listener once it unsubscribes, and clamps the spot into the work area", async () => {
+    const h = makeHarness();
+    h.controller.syncGate({ ...OPEN_GATE, enabled: false, travel: true });
+    const calls: PerchRect[] = [];
+    const off = h.controller.onVisitSettled((r) => calls.push(r));
+    off();
+    h.controller.visit({ x: 9000, y: 9000, width: 280, height: 430 });
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(calls).toHaveLength(0);
+    const wa = PRIMARY_DISPLAY.workArea;
+    expect(h.bounds()).toEqual({
+      x: wa.x + wa.width - 280,
+      y: wa.y + wa.height - 430,
+      width: 280,
+      height: 430,
+    });
+  });
+
+  it("reports work-visit telemetry with velocity in flight and zero at rest, numbers and enums only", async () => {
+    const h = makeHarness();
+    h.controller.syncGate({ ...OPEN_GATE, enabled: false, travel: true });
+    h.controller.visit(SPOT);
+    await vi.advanceTimersByTimeAsync(16 * 4);
+    const flying = h.controller.getTelemetry();
+    expect(flying.anchor).toBe("work-visit");
+    expect(Math.hypot(flying.velocity.x, flying.velocity.y)).toBeGreaterThan(0);
+    expect(flying.targetRect).toEqual(SPOT);
+    expect(flying.facingYawDeg).toBe(-14);
+
+    await vi.advanceTimersByTimeAsync(4000);
+    const resting = h.controller.getTelemetry();
+    expect(resting.velocity).toEqual({ x: 0, y: 0 });
+    expect(resting.stageRect).toEqual(SPOT);
+
+    const stringFields = Object.entries(resting)
+      .filter(([, v]) => typeof v === "string")
+      .map(([k]) => k)
+      .sort();
+    expect(stringFields).toEqual(["anchor", "backend", "displayId", "state"]);
+  });
+});

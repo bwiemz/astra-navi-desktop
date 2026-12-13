@@ -42,6 +42,8 @@ const DEFAULT_OWN_APPS = [
 ];
 
 const ANIMATION_INTERVAL_MS = 33; // ~30Hz smooth glide while moving; 0Hz when settled.
+const VISIT_ANIMATION_INTERVAL_MS = 16; // ~60Hz while she flies to a work window and back.
+const VISIT_ARRIVED_PX = 1.5;
 const CURSOR_POLL_MS = 45;
 const LAYOUT_POLL_IDLE_MS = 360;
 const LAYOUT_POLL_CARRY_MS = 110;
@@ -54,6 +56,8 @@ export interface PerchGateState {
   handsOff: boolean;
   gameActive: boolean;
   screenLocked: boolean;
+  /** "Go where she works": lets her be sent to a spot on demand even when perching is off. */
+  travel: boolean;
 }
 
 /**
@@ -370,6 +374,7 @@ export class WindowPerchController {
     handsOff: false,
     gameActive: false,
     screenLocked: false,
+    travel: false,
   };
   private compositorBackend: MultiCompositorPerchBackend;
   private backend: PerchBackend;
@@ -401,9 +406,19 @@ export class WindowPerchController {
   private cachedLayoutAtMs = -Infinity;
 
   private animTimer: ReturnType<typeof setInterval> | null = null;
+  private animTimerMs = ANIMATION_INTERVAL_MS;
   private cursorTimer: ReturnType<typeof setInterval> | null = null;
   private layoutTimer: ReturnType<typeof setTimeout> | null = null;
   private layoutInFlight: Promise<void> | null = null;
+
+  // On-demand visit (see `visit()`): the rect she is sent to, or null.
+  private visitRect: PerchRect | null = null;
+  private visitArrivedNotified = false;
+  /** True from the first visit until she is back at rest; keeps the 16 ms cadence for the way home. */
+  private visitMotion = false;
+  /** Travel-only mode (perching off): she is flying home and the session ends when she lands. */
+  private visitHoming = false;
+  private readonly visitSettledListeners = new Set<(stageRect: PerchRect) => void>();
 
   private dodgePassThrough = false;
   private monitorHops = 0;
@@ -464,6 +479,7 @@ export class WindowPerchController {
       activeWindowRect: this.telemetry.activeWindowRect
         ? { ...this.telemetry.activeWindowRect }
         : null,
+      velocity: { ...this.telemetry.velocity },
     };
   }
 
@@ -508,9 +524,116 @@ export class WindowPerchController {
     if (this.kwinCompanionRect) {
       this.kwinCompanionRect = { ...this.kwinCompanionRect, width, height };
     }
-    if (this.gate.enabled) {
+    if (this.isActive()) {
       this.stepNow(this.now());
     }
+  }
+
+  /** True while perching is on or she is out on a visit (including the flight home). */
+  private isActive(): boolean {
+    return this.gate.enabled || this.visitRect !== null || this.visitHoming;
+  }
+
+  private clearVisit(): void {
+    this.visitRect = null;
+    this.visitHoming = false;
+    this.visitMotion = false;
+    this.visitArrivedNotified = false;
+  }
+
+  private currentPauseReason(extra?: {
+    activeWindowFullScreen: boolean;
+    activeWindowPrivate: boolean;
+  }): PerchPauseReason {
+    return resolvePerchPauseReason({
+      ...this.gate,
+      // Travel-only mode runs with perching off but is held to the same safety gates.
+      enabled: true,
+      userDragging: this.kwinUserDragging,
+      activeWindowFullScreen: extra?.activeWindowFullScreen ?? false,
+      activeWindowPrivate: extra?.activeWindowPrivate ?? false,
+    });
+  }
+
+  /**
+   * True when she can be sent somewhere on demand: "go where she works" is on, no safety pause
+   * is active, and the backend can actually move her window.
+   */
+  canTravel(): boolean {
+    if (this.disposed || !this.gate.travel) return false;
+    if (this.backend === "unsupported") return false;
+    if (this.degradationMode === "portal-only" || this.degradationMode === "unsupported") {
+      return false;
+    }
+    return this.currentPauseReason() === null;
+  }
+
+  /** True while she is flying to, or standing at, an on-demand visit spot. */
+  isVisiting(): boolean {
+    return this.visitRect !== null;
+  }
+
+  /**
+   * Sends her to `stageRect` (stage window rect in logical DIPs, clamped into the work area) and
+   * keeps her there until `endVisit()`. Works with perching off. A second call retargets without
+   * going home in between. Returns false when she cannot travel right now.
+   */
+  visit(stageRect: PerchRect): boolean {
+    if (!isValidPerchRect(stageRect) || !this.canTravel()) return false;
+    const wasActive = this.isActive();
+    this.visitRect = { ...stageRect };
+    this.visitArrivedNotified = false;
+    this.visitMotion = true;
+    this.visitHoming = false;
+    if (!wasActive) this.beginTravelSession();
+    if (this.isWaylandBridgeBackend()) {
+      void this.ensureKwinBridgeStarted();
+      // The bridge's start step restarts the flight once she can actually be moved.
+      if (!this.kwinBridge?.running) return true;
+    }
+    this.ensureAnimTimer();
+    return true;
+  }
+
+  /** Ends the visit; she returns to the active window (perching on) or to her saved spot. */
+  endVisit(): void {
+    if (this.visitRect === null) return;
+    this.visitRect = null;
+    this.visitArrivedNotified = false;
+    if (!this.gate.enabled) this.visitHoming = true;
+    this.ensureAnimTimer();
+  }
+
+  /**
+   * Calls `listener` with the visit rect each time she reaches a visit target (within 1.5 px),
+   * once per target. Returns an unsubscribe function.
+   */
+  onVisitSettled(listener: (stageRect: PerchRect) => void): () => void {
+    this.visitSettledListeners.add(listener);
+    return () => {
+      this.visitSettledListeners.delete(listener);
+    };
+  }
+
+  /** Travel-only start: remember home and seed the spring where she stands, with no polling. */
+  private beginTravelSession(): void {
+    this.captureSavedPositionIfNeeded();
+    this.engine.reset();
+    const seed = this.currentStageBounds();
+    if (seed) this.engine.seedPosition(seed);
+    this.lastAppliedRect = seed ? { ...seed } : null;
+    this.lastStepAtMs = this.now();
+  }
+
+  /** Perching is off but a visit is under way: apply the pause gates, or keep flying. */
+  private syncTravelOnlyGate(): void {
+    const pause = this.currentPauseReason();
+    if (pause !== null) {
+      this.handleGlobalPause(pause);
+      return;
+    }
+    if (!this.gate.travel) this.endVisit();
+    else this.stepNow(this.now());
   }
 
   /** Updates runtime safety gates and starts, pauses, resumes, or stops perching cleanly. */
@@ -520,6 +643,10 @@ export class WindowPerchController {
     this.gate = { ...this.gate, ...patch };
 
     if (!this.gate.enabled) {
+      if (!prevEnabled && this.isActive()) {
+        this.syncTravelOnlyGate();
+        return;
+      }
       if (prevEnabled || this.kwinBridge || this.animTimer || this.cursorTimer || this.layoutTimer) {
         void this.deactivateAndRestore();
       } else {
@@ -536,6 +663,7 @@ export class WindowPerchController {
     }
 
     if (!prevEnabled) {
+      this.visitHoming = false;
       this.captureSavedPositionIfNeeded();
       this.engine.reset();
       const seed = this.currentStageBounds();
@@ -573,7 +701,7 @@ export class WindowPerchController {
 
   /** Handles an incoming KWin Wayland compositor event (exposed for deterministic tests). */
   handleKwinEvent(event: KwinPerchEvent): void {
-    if (this.disposed || !this.gate.enabled) return;
+    if (this.disposed || !this.isActive()) return;
 
     if (event.companionRect) {
       this.kwinCompanionRect = { ...event.companionRect };
@@ -614,7 +742,8 @@ export class WindowPerchController {
       this.engine.seedPosition(event.companionRect);
     }
 
-    if (event.type !== "cursor" && event.active !== undefined) {
+    // Travel-only mode never looks at what is on screen.
+    if (this.gate.enabled && event.type !== "cursor" && event.active !== undefined) {
       const globalPause = resolvePerchPauseReason({
         ...this.gate,
         userDragging: false,
@@ -664,13 +793,11 @@ export class WindowPerchController {
 
   /** Advances spring motion & applies compositor moves; exposed for deterministic unit tests. */
   stepNow(nowMs = this.now()): PerchTelemetry {
-    if (this.disposed || !this.gate.enabled || this.backend === "unsupported") {
+    if (this.disposed || !this.isActive() || this.backend === "unsupported") {
       return this.getTelemetry();
     }
 
-    const pauseReason = resolvePerchPauseReason({
-      ...this.gate,
-      userDragging: this.kwinUserDragging,
+    const pauseReason = this.currentPauseReason({
       activeWindowFullScreen: this.activeWindowFullScreen,
       activeWindowPrivate: this.activeWindowPrivate,
     });
@@ -702,12 +829,17 @@ export class WindowPerchController {
       return this.getTelemetry();
     }
 
+    // A zero-length step would snap the spring to its target; never let that cut a flight short.
+    if (this.visitMotion && this.lastStepAtMs > 0 && nowMs <= this.lastStepAtMs) {
+      return this.getTelemetry();
+    }
     const dtSec =
       this.lastStepAtMs > 0 ? Math.max(0, Math.min(0.25, (nowMs - this.lastStepAtMs) / 1000)) : 0;
     this.lastStepAtMs = nowMs;
 
-    const cursor = this.currentCursorPoint();
-    const shouldPark = pauseReason !== null || this.activeTarget === null;
+    const visit = pauseReason === null && this.visitRect ? { stageRect: this.visitRect } : null;
+    const cursor = visit || !this.gate.enabled ? null : this.currentCursorPoint();
+    const shouldPark = pauseReason !== null || (this.activeTarget === null && visit === null);
 
     // When Astra's stage window itself resizes (e.g. speech balloon/log opens or closes),
     // re-anchor immediately to preserve the bottom-right character's perch on the title bar
@@ -726,6 +858,7 @@ export class WindowPerchController {
         savedRect: this.savedStageRect,
         park: shouldPark,
         nowMs,
+        visit,
       });
       this.engine.seedPosition(snapped.targetRect, snapped.display.id);
     }
@@ -739,6 +872,7 @@ export class WindowPerchController {
       park: shouldPark,
       nowMs,
       dtSec,
+      visit,
     });
 
     if (result.monitorHopped && !shouldPark) this.monitorHops += 1;
@@ -759,6 +893,7 @@ export class WindowPerchController {
       this.ensureAnimTimer();
     } else {
       this.stopAnimTimer();
+      if (this.visitRect === null) this.visitMotion = false;
     }
 
     // While dodging on a Wayland compositor bridge that supports cursor polling, schedule one trailing
@@ -792,8 +927,32 @@ export class WindowPerchController {
       result.cursorDistancePx,
       result.facingYawDeg,
       result.displayId,
+      result.velocity,
     );
+
+    if (this.visitHoming && result.settled && this.visitRect === null) {
+      // Travel-only: she is home, so give back the bridge and every timer.
+      void this.deactivateAndRestore();
+    }
+    this.notifyVisitArrival(visit?.stageRect ?? null, result.rect, result.targetRect);
     return this.getTelemetry();
+  }
+
+  private notifyVisitArrival(
+    visitRect: PerchRect | null,
+    rect: PerchRect,
+    targetRect: PerchRect,
+  ): void {
+    if (!visitRect || this.visitArrivedNotified) return;
+    if (Math.hypot(rect.x - targetRect.x, rect.y - targetRect.y) > VISIT_ARRIVED_PX) return;
+    this.visitArrivedNotified = true;
+    for (const listener of [...this.visitSettledListeners]) {
+      try {
+        listener({ ...visitRect });
+      } catch {
+        // A faulty listener must never stall her animation loop.
+      }
+    }
   }
 
   async dispose(): Promise<void> {
@@ -1060,6 +1219,8 @@ export class WindowPerchController {
   }
 
   private handleGlobalPause(reason: Exclude<PerchPauseReason, null>): void {
+    const travelOnly = !this.gate.enabled && this.isActive();
+    this.clearVisit();
     this.stopPollingTimers();
     this.setDodgePassThrough(false);
     this.cachedLayout = null;
@@ -1090,6 +1251,13 @@ export class WindowPerchController {
       null,
       -14,
     );
+    if (travelOnly) {
+      // Perching is off, so nothing else needs the bridge: end the trip and keep the paused state.
+      void this.deactivateAndRestore({
+        emitOff: false,
+        moveHome: reason === "hands-off" || reason === "screen-locked" || reason === "game-mode",
+      });
+    }
   }
 
   private createCompositorBridge(): PerchBridgeLike | null {
@@ -1137,10 +1305,10 @@ export class WindowPerchController {
   }
 
   private async ensureKwinBridgeStarted(): Promise<void> {
-    if (this.disposed || !this.gate.enabled || !this.isWaylandBridgeBackend()) return;
+    if (this.disposed || !this.isActive() || !this.isWaylandBridgeBackend()) return;
     if (this.kwinBridge?.running) return;
     if (this.kwinStopping) await this.kwinStopping.catch(() => undefined);
-    if (this.disposed || !this.gate.enabled) return;
+    if (this.disposed || !this.isActive()) return;
     if (this.kwinStarting) {
       await this.kwinStarting;
       return;
@@ -1159,10 +1327,11 @@ export class WindowPerchController {
     this.kwinStarting = bridge
       .start()
       .then((ok) => {
-        if (!ok || this.disposed || !this.gate.enabled) {
+        if (!ok || this.disposed || !this.isActive()) {
           if (this.kwinBridge === bridge) this.kwinBridge = null;
           if (ok) void bridge.stop(null).catch(() => undefined);
-          if (!ok && this.gate.enabled && !this.disposed) {
+          if (!ok && this.isActive() && !this.disposed) {
+            this.clearVisit();
             this.degradationMode = bridge.degradationMode ?? "unsupported";
             this.compositorBackend = "unsupported";
             this.backend = "unsupported";
@@ -1185,6 +1354,8 @@ export class WindowPerchController {
         }
         this.degradationMode = bridge.degradationMode ?? "native-compositor";
         this.kwinBridge = bridge;
+        // Fly from where she stands now, not from the time the visit was asked for.
+        if (this.visitRect) this.lastStepAtMs = this.now() - VISIT_ANIMATION_INTERVAL_MS;
         this.stepNow(this.now());
         return true;
       })
@@ -1194,7 +1365,11 @@ export class WindowPerchController {
     await this.kwinStarting;
   }
 
-  private async deactivateAndRestore(): Promise<void> {
+  private async deactivateAndRestore(
+    opts: { emitOff?: boolean; moveHome?: boolean } = {},
+  ): Promise<void> {
+    const moveHome = opts.moveHome !== false;
+    this.clearVisit();
     this.stopTimers();
     this.setDodgePassThrough(false);
     this.cachedLayout = null;
@@ -1216,7 +1391,7 @@ export class WindowPerchController {
       const stopping = (async () => {
         if (bridge) {
           await bridge
-            .stop(restore ? { x: restore.x, y: restore.y } : null)
+            .stop(restore && moveHome ? { x: restore.x, y: restore.y } : null)
             .catch(() => undefined);
         }
         if (isKwin) {
@@ -1229,7 +1404,7 @@ export class WindowPerchController {
       await stopping.finally(() => {
         if (this.kwinStopping === stopping) this.kwinStopping = null;
       });
-    } else if (this.backend === "electron-bounds" && restore) {
+    } else if (this.backend === "electron-bounds" && restore && moveHome) {
       this.options.setStageBounds(restore);
     }
 
@@ -1237,7 +1412,9 @@ export class WindowPerchController {
     this.lastStageSize = null;
     this.savedStageRect = null;
     this.engine.reset();
-    this.emitState("off", null, "parked", restore, null, null, 1, false, 0, 0, null, -14);
+    if (opts.emitOff !== false) {
+      this.emitState("off", null, "parked", restore, null, null, 1, false, 0, 0, null, -14);
+    }
   }
 
   private setDodgePassThrough(on: boolean): void {
@@ -1248,10 +1425,16 @@ export class WindowPerchController {
   }
 
   private ensureAnimTimer(): void {
-    if (this.animTimer !== null || this.disposed) return;
+    if (this.disposed) return;
+    const intervalMs = this.visitMotion ? VISIT_ANIMATION_INTERVAL_MS : ANIMATION_INTERVAL_MS;
+    if (this.animTimer !== null) {
+      if (this.animTimerMs === intervalMs) return;
+      this.stopAnimTimer();
+    }
+    this.animTimerMs = intervalMs;
     this.animTimer = setInterval(() => {
       this.stepNow(this.now());
-    }, ANIMATION_INTERVAL_MS);
+    }, intervalMs);
     this.animTimer.unref();
   }
 
@@ -1340,6 +1523,7 @@ export class WindowPerchController {
     cursorDistancePx: number | null,
     facingYawDeg: number,
     displayId: string | null = null,
+    velocity: { x: number; y: number } = { x: 0, y: 0 },
   ): void {
     const enabled = this.gate.enabled;
     const baseDetail = formatPerchStatusDetail({
@@ -1380,6 +1564,7 @@ export class WindowPerchController {
       dodgeDirection,
       cursorDistancePx,
       facingYawDeg,
+      velocity: { x: velocity.x, y: velocity.y },
       hasSavedPosition: this.savedStageRect !== null,
       monitorHops: this.monitorHops,
       windowSwitches: this.windowSwitches,

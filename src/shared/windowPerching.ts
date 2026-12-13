@@ -48,10 +48,7 @@ export interface PerchTargetWindow {
 }
 
 export type PerchAnchor =
-  | "parked"
-  | "titlebar-top"
-  | "titlebar-clamped"
-  | "maximized-top";
+  "parked" | "titlebar-top" | "titlebar-clamped" | "maximized-top" | "work-visit";
 
 export type PerchState = "off" | "idle" | "perched" | "dodging" | "paused" | "unsupported";
 
@@ -103,6 +100,8 @@ export interface PerchTelemetry {
   dodgeDirection: -1 | 0 | 1;
   cursorDistancePx: number | null;
   facingYawDeg: number;
+  /** Spring velocity of her window in px/s (zero when settled). Numbers only. */
+  velocity: { x: number; y: number };
   hasSavedPosition: boolean;
   monitorHops: number;
   windowSwitches: number;
@@ -138,6 +137,7 @@ export const DEFAULT_PERCH_TELEMETRY: Readonly<PerchTelemetry> = {
   dodgeDirection: 0,
   cursorDistancePx: null,
   facingYawDeg: -14,
+  velocity: { x: 0, y: 0 },
   hasSavedPosition: false,
   monitorHops: 0,
   windowSwitches: 0,
@@ -213,6 +213,9 @@ export function formatPerchStatusDetail(input: {
     return `Active (${backendLabel}) — stepping out of the cursor's way along the title bar.`;
   }
   if (input.state === "perched") {
+    if (input.anchor === "work-visit") {
+      return `Active (${backendLabel}) — visiting the window she is working in.`;
+    }
     if (input.anchor === "maximized-top") {
       return `Active (${backendLabel}) — perched inside top edge of maximized window (clear of window controls).`;
     }
@@ -384,6 +387,11 @@ export interface PerchStepInput {
   nowMs: number;
   /** Elapsed time since last step in seconds. */
   dtSec: number;
+  /**
+   * On-demand visit: fly to this stage rect (clamped into the work area), with no cursor dodge.
+   * Ignored while `park` is set.
+   */
+  visit?: { stageRect: PerchRect } | null;
 }
 
 export interface PerchStepResult {
@@ -403,6 +411,8 @@ export interface PerchStepResult {
   /** True when the cursor is near the title bar or overlapping the stage during a dodge. */
   cursorNearControls: boolean;
   facingYawDeg: number;
+  /** Spring velocity in px/s after this step (zero when settled). */
+  velocity: { x: number; y: number };
   /** True when spring motion has settled within sub-pixel threshold of targetRect. */
   settled: boolean;
   /** True when this step moved to a different monitor than the previous step. */
@@ -457,6 +467,7 @@ export class WindowPerchEngine {
   private activeDodgeDir: -1 | 0 | 1 = 0;
   private lastDodgeTriggerMs = -Infinity;
   private wasDodging = false;
+  private visitYawDeg: number | null = null;
 
   constructor(options: WindowPerchEngineOptions = {}) {
     this.charWidth = Math.max(120, Math.round(options.characterSize?.width ?? 280));
@@ -495,6 +506,7 @@ export class WindowPerchEngine {
     this.activeDodgeDir = 0;
     this.lastDodgeTriggerMs = -Infinity;
     this.wasDodging = false;
+    this.visitYawDeg = null;
   }
 
   /**
@@ -521,6 +533,10 @@ export class WindowPerchEngine {
     // (`.stage-wrap { right: 0; bottom: 0 }`). Extra width/height belongs to speech balloon/log.
     const extraLeft = stageW - charW;
     const extraTop = stageH - charH;
+
+    if (input.visit && !input.park) {
+      return this.computeVisitTarget(input.visit.stageRect, input.displays, charW, charH);
+    }
 
     const active = input.park ? null : input.activeWindow;
     const usableActive =
@@ -762,8 +778,55 @@ export class WindowPerchEngine {
     };
   }
 
+  /**
+   * Target for an on-demand visit: the requested stage rect clamped into the work area of the
+   * display it lies on, never dodging the cursor, facing the way she is travelling.
+   */
+  private computeVisitTarget(
+    wanted: PerchRect,
+    displays: readonly PerchDisplay[],
+    charW: number,
+    charH: number,
+  ): ReturnType<WindowPerchEngine["computeTarget"]> {
+    const display = resolveDisplayForRect(displays, wanted);
+    const wa = display.workArea;
+    const width = Math.min(wa.width, Math.max(120, Math.round(finite(wanted.width, charW))));
+    const height = Math.min(wa.height, Math.max(160, Math.round(finite(wanted.height, charH))));
+    const x = Math.round(clamp(finite(wanted.x, wa.x), wa.x, wa.x + wa.width - width));
+    const y = Math.round(clamp(finite(wanted.y, wa.y), wa.y, wa.y + wa.height - height));
+    const targetRect: PerchRect = { x, y, width, height };
+    const cw = Math.min(width, this.charWidth);
+    const ch = Math.min(height, this.charHeight);
+    const characterRect: PerchRect = {
+      x: x + (width - cw),
+      y: y + (height - ch),
+      width: cw,
+      height: ch,
+    };
+    this.activeDodgeDir = 0;
+    // Face the direction of travel; hold the last heading while (almost) not moving sideways.
+    const dx = x - this.xState.value;
+    if (Math.abs(dx) >= 24) this.visitYawDeg = dx > 0 ? 14 : -14;
+    else if (this.visitYawDeg === null) {
+      this.visitYawDeg = characterRect.x + cw / 2 >= wa.x + wa.width / 2 ? -14 : 14;
+    }
+    return {
+      targetRect,
+      characterRect,
+      anchor: "work-visit",
+      display,
+      dodging: false,
+      dodgeOffsetPx: 0,
+      dodgeDirection: 0,
+      cursorDistancePx: null,
+      cursorNearControls: false,
+      facingYawDeg: this.visitYawDeg,
+    };
+  }
+
   /** Advances smooth critically-damped motion by `dtSec` seconds toward the computed perch target. */
   step(input: PerchStepInput): PerchStepResult {
+    if (!input.visit || input.park) this.visitYawDeg = null;
     const computed = this.computeTarget(input);
     const active = input.park ? null : input.activeWindow;
     const winId = active && active.minimized !== true && active.fullScreen !== true ? active.id : null;
@@ -805,6 +868,7 @@ export class WindowPerchEngine {
         cursorDistancePx: computed.cursorDistancePx,
         cursorNearControls: computed.cursorNearControls,
         facingYawDeg: computed.facingYawDeg,
+        velocity: { x: 0, y: 0 },
         settled: true,
         monitorHopped,
         windowSwitched,
@@ -864,6 +928,7 @@ export class WindowPerchEngine {
       cursorDistancePx: computed.cursorDistancePx,
       cursorNearControls: computed.cursorNearControls,
       facingYawDeg: computed.facingYawDeg,
+      velocity: { x: this.xState.velocity, y: this.yState.velocity },
       settled,
       monitorHopped,
       windowSwitched,
