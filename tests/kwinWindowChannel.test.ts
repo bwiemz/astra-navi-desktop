@@ -28,6 +28,7 @@ import { isPrivate } from "../src/core/watch.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { startKwinStandIn, type FakeWindow, type KwinStandIn } from "./helpers/kwinStandIn.ts";
 import { shouldRunPrivateBus, startPrivateBus, type PrivateBus } from "./helpers/privateBus.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 /**
  * How she reads windows on KDE: KWin runs a script of hers, and the answer must reach her
@@ -277,7 +278,7 @@ describe.runIf(shouldRunPrivateBus())("reading windows from KWin over the sessio
     expect(await readdir(dir)).toEqual([]);
     expect(kwin.scripts).toHaveLength(4);
     for (const script of kwin.scripts) expect(script).not.toMatch(/\bprint\s*\(|console\./);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("carries each window's client-area origin, and drops a window whose origin is not a number", async () => {
     const framed: FakeWindow = {
@@ -306,7 +307,7 @@ describe.runIf(shouldRunPrivateBus())("reading windows from KWin over the sessio
     kwin = await startKwinStandIn(bus.address, [bad, KONSOLE], { activeId: KONSOLE.internalId });
     const dropped = await desktopLayout(await scriptDir(), { env: kde() });
     expect(dropped.windows.map((w) => w.id)).toEqual([KONSOLE.internalId]);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("replaces a private window's title inside KWin, so it never leaves it", async () => {
     kwin = await startKwinStandIn(bus.address, [KATE, ...PRIVATE_WINDOWS], {
@@ -344,7 +345,7 @@ describe.runIf(shouldRunPrivateBus())("reading windows from KWin over the sessio
     expect(layout.windows.filter((w) => isPrivate(w, [])).map((w) => w.id)).toEqual(
       PRIVATE_WINDOWS.map((w) => w.internalId),
     );
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("the standing watch reports the window in front to her helper, prints nothing, and keeps private titles inside KWin", async () => {
     kwin = await startKwinStandIn(bus.address, [KATE, VAULT, BANK, { ...KONSOLE, broken: true }], {
@@ -442,7 +443,7 @@ describe.runIf(shouldRunPrivateBus())("reading windows from KWin over the sessio
         minimized: false,
       },
     ]);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("a KWin that does not answer, or whose script fails, is an error with nothing printed or left behind", async () => {
     kwin = await startKwinStandIn(bus.address, [KATE], { mode: "drop" });
@@ -465,7 +466,7 @@ describe.runIf(shouldRunPrivateBus())("reading windows from KWin over the sessio
     expect(kwin.sent.map((call) => [call.member, call.args.length])).toEqual([["Failed", 1]]);
     expect(kwin.loadedNames()).toEqual([]);
     expect(await readdir(dir)).toEqual([]);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("with no KWin on the bus, or no bus at all, falls back to the next backend and hands nothing over", async () => {
     const dir = await scriptDir();

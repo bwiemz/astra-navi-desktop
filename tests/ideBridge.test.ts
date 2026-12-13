@@ -69,6 +69,7 @@ import {
   signPluginManifest,
   type PluginManifest,
 } from "../src/core/pluginSdk.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const bwrapReady = await bwrapReadyForSuite();
 const cleanups: Array<() => Promise<void>> = [];
@@ -1160,7 +1161,7 @@ test("spawns SIGTERM-ignoring grandchild holding stdout open", async () => {
       }
       expect(alive).toBe(false);
     });
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("enforces fail-closed workspace allowlists in IdeBridgeServer and VS Code testRunner", async () => {
     const allowedDir = await makeTempDir("astra-ide-allowed-");
@@ -1856,7 +1857,7 @@ test("sleeps 1.2s then passes", async () => {
       },
       { timeout: 5_000 },
     );
-  }, 45_000);
+  }, testLimit(45_000));
 
   it.skipIf(!bwrapReady)("Fix 2c (bwrap): passes a >5s real test under 30s sandbox timeout and returns structured timedOut JSON before sandbox kills plugin", async () => {
     const dir = await makeTempDir("astra-ide-bwrap-timeout-");

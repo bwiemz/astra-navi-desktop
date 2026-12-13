@@ -19,6 +19,7 @@ import { WorkflowRecorder } from "../src/core/workflowRecorder.ts";
 import { WorkflowRunner } from "../src/core/workflowRunner.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { useScriptedLocalModel, type ScriptedCall } from "./helpers/scriptedLocalModel.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 /**
  * SECURITY.md §2 (VPI-Bench visual taint latch), for the ways her screen reaches her other
@@ -376,7 +377,7 @@ describe("VPI-Bench visual taint latch from her screen watch", () => {
     expect(h.asked).toEqual([`Look this up online? ${SEARCHED}`]);
     expect(h.sentToWeb).toEqual([]);
     expect(h.toolResults[0]).toContain("The user said no to this.");
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("asks before a web search when trouble from a safe window and an unsafe one is told as one", async () => {
     const prompts: string[] = [];

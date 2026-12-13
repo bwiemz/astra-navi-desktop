@@ -55,6 +55,14 @@ export interface SentCall {
 /** How the stand-in treats the calls scripts make: send them, hold them until `release`, or drop them. */
 export type CallMode = "send" | "hold" | "drop";
 
+/**
+ * How long a script's `callDBus` waits for its answer. Real KWin sends it with Qt D-Bus's
+ * default, 25 s, and her perch bridge holds a `NextCmd` poll up to 12 s before it answers. KWin
+ * runs a script's callback only on an answer, and the perch script sends its next poll from that
+ * callback: a shorter wait here would end a poll KWin keeps, and the script would stop polling.
+ */
+const KWIN_CALL_TIMEOUT_MS = 25_000;
+
 interface Signal {
   connect(handler: (...args: unknown[]) => void): void;
   fire(...args: unknown[]): void;
@@ -117,6 +125,11 @@ export interface KwinStandIn {
   readonly printed: string[];
   /** Every call a script made with `callDBus`, as it left KWin. */
   readonly sent: SentCall[];
+  /**
+   * Every sent call that came back with an error, or with no answer in time, as "Member: reason".
+   * KWin runs no callback for those, so a failed `NextCmd` is the end of a perch script's polling.
+   */
+  readonly failedCalls: string[];
   /** The text of every script loaded. */
   readonly scripts: string[];
   /** Names of the scripts loaded and not yet unloaded. */
@@ -180,6 +193,8 @@ export async function startKwinStandIn(
     printed.push(`script error: ${error instanceof Error ? error.message : String(error)}`);
   };
   const sent: SentCall[] = [];
+  const failedCalls: string[] = [];
+  let stopped = false;
   const scripts: string[] = [];
   const held: (() => void)[] = [];
   const loaded = new Map<string, { text: string; started: boolean }>();
@@ -329,6 +344,7 @@ export async function startKwinStandIn(
   const standIn: KwinStandIn = {
     printed,
     sent,
+    failedCalls,
     scripts,
     mode: options.mode ?? "send",
     loadedNames: () => [...loaded.keys()],
@@ -396,7 +412,10 @@ export async function startKwinStandIn(
       windowAdded.fire(made);
     },
     windows: () => windows,
-    stop: () => bus.close(),
+    stop: () => {
+      stopped = true;
+      bus.close();
+    },
   };
 
   const callDBus = (
@@ -418,7 +437,9 @@ export async function startKwinStandIn(
     sent.push({ destination, path, iface, member, args: values });
     const send = (): void => {
       void bus
-        .call(destination, path, iface, member, "s".repeat(values.length), values)
+        .call(destination, path, iface, member, "s".repeat(values.length), values, {
+          timeoutMs: KWIN_CALL_TIMEOUT_MS,
+        })
         .then((reply) => {
           if (!callback) return;
           try {
@@ -427,7 +448,11 @@ export async function startKwinStandIn(
             scriptError(error);
           }
         })
-        .catch(() => undefined);
+        .catch((error: unknown) => {
+          // Calls cut off by stopping the stand-in are not failures of the script's.
+          if (stopped) return;
+          failedCalls.push(`${member}: ${error instanceof Error ? error.message : String(error)}`);
+        });
     };
     if (standIn.mode === "send") send();
     else if (standIn.mode === "hold") held.push(send);

@@ -22,6 +22,7 @@ import {
   StoreFromTheFuture,
   unpackVector,
 } from "../src/core/store.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 describe("her records in one database", () => {
   let dir: string;
@@ -629,7 +630,7 @@ describe("records backed by HerStore", () => {
 
   it(
     "truncates uncommitted plaintext WAL frames immediately on encrypted HerStore open, fails closed on busy reader/FIFO, and keeps WAL at 0B on ActionLog read queries",
-    { timeout: 15_000 },
+    { timeout: testLimit(15_000) },
     async () => {
     // 1. P1c: Uncommitted plaintext WAL frames spilled to her.db-wal are purged immediately on HerStore open
     const p1cDir = join(dir, "p1c");

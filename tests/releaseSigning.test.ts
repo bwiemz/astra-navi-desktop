@@ -18,6 +18,7 @@ import {
   signPluginManifest,
 } from "../src/core/pluginSdk.ts";
 import { BUNDLED_PLUGIN_RELEASE_PUBLIC_KEY_PEM } from "../src/core/pluginSigning.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 // The release signing scripts, run as the release workflow and the owner run them: as
 // programs, on files. The real release key exists on one machine and is not in the
@@ -194,7 +195,7 @@ describe("signing the shipped plugins (scripts/sign-plugins.ts)", () => {
     const unsigned = await run("sign-plugins.ts", verifyArgs);
     expect(unsigned.code, unsigned.out).toBe(1);
     expect(unsigned.out).toContain("Missing manifest.sig");
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("fails verification against any key but the one that signed", async () => {
     const { dir, plugins } = await workFolder();
@@ -419,7 +420,7 @@ describe("the release key check and the signed checksum list (scripts/sign-relea
     const missing = await run("sign-release.ts", ["verify-checksums", "--file", sums, ...keyArgs]);
     expect(missing.code, missing.out).toBe(1);
     expect(missing.out).toContain("edition-manifest.json is named in the list and is not there.");
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("refuses to sign a checksum list with a key that is not the expected one", async () => {
     const { dir } = await workFolder();

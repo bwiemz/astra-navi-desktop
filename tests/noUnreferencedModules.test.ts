@@ -9,6 +9,7 @@ import {
   REPO_ROOT,
   valueImportCycles,
 } from "./helpers/moduleGraph.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 /**
  * No dead modules under `src/`.
@@ -140,7 +141,7 @@ describe("no unreferenced modules under src/", () => {
         "these modules carry runtime code yet production only imports their types: the code is dead",
       ).toEqual([]);
     },
-    30_000,
+    testLimit(30_000),
   );
 
   it("keeps the deleted duplicates and orphans deleted", () => {
@@ -188,7 +189,7 @@ describe("architecture ceilings checked alongside the module graph", () => {
       expect(sccs, "value-import cycles found").toEqual([]);
       expect(sccs.length).toBe(MAX_VALUE_IMPORT_SCCS);
     },
-    30_000,
+    testLimit(30_000),
   );
 
   it(
@@ -199,7 +200,7 @@ describe("architecture ceilings checked alongside the module graph", () => {
       );
       expect(offenders, "load these lazily with await import(...)").toEqual([]);
     },
-    30_000,
+    testLimit(30_000),
   );
 
   const outDir = join(REPO_ROOT, "out");
