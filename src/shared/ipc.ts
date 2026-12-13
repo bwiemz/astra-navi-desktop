@@ -270,7 +270,7 @@ export type BrainEvent =
   | { type: "activity"; label: string }
   | { type: "permission"; request: PermissionRequest }
   /** `allowed` is how the question really ended, whatever was pressed in the window. */
-  | { type: "permission-resolved"; id: string; allowed: boolean }
+  | { type: "permission-resolved"; id: string; allowed: boolean; reason?: "spoke-over" }
   /** Something she said does not match what actually happened; shown beneath her reply. */
   | { type: "caution"; message: string }
   /** Pre-change snapshot captured for 1-click Quick-Undo chips in `#live-footer`. */

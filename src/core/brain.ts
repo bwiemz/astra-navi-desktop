@@ -967,7 +967,15 @@ export { CLAIM_THRESHOLD } from "./followThrough.ts";
 export class Brain {
   private readonly deps: BrainDeps;
   private readonly moodStream: MoodStream;
-  private readonly pendingPermissions = new Map<string, (decision: PermissionDecision) => void>();
+  private readonly pendingPermissions = new Map<
+    string,
+    (decision: PermissionDecision, why?: "spoke-over") => void
+  >();
+  /**
+   * Questions closed because he spoke over them. The gate reads this to tell that apart from
+   * a no: `askUserDecision` keeps returning a plain "deny", which the consent check compares.
+   */
+  private readonly spokenOver = new WeakSet<object>();
   /** Actions the user allowed "for this chat"; identical requests are not asked again. */
   private readonly allowedForChat = new Set<string>();
   private replyOpen = false;
@@ -984,8 +992,11 @@ export class Brain {
   /** The reply's time budget; kept for its corrections and continuations, as `turnAway` is. */
   private turnBudget: TurnBudget | null = null;
   /**
-   * The hold for his words while one is open (8B-1): no call, step or question starts until it
-   * settles. It may carry into a correction of the same answer, never past the answer.
+   * The hold for his words while one is open (8B-1). What waits on it: new tool calls,
+   * cached-tool dispatches, workflow steps and the saved-task questions. A question raised by
+   * a call that was already past its wait can still open. Pending questions are closed as
+   * spoken-over when the hold starts, and ones opened during it are handled when his words
+   * become an edit. It may carry into a correction of the same answer, never past the answer.
    */
   private wordsHold: InterruptionHold | null = null;
   /** Ends the open hold's tie to the segment being written (see `linkHoldToSegment`). */
@@ -1710,9 +1721,11 @@ export class Brain {
     if (this.wordsHold) return "held";
     const message = this.currentMessage;
     if (this.turnBudget?.isStopped() || !message || offersNoTools(message)) return "none";
+    // A stopped turn still tearing down has no work left to hold.
+    if (this.abort?.signal.aborted) return "none";
     const hold = createInterruptionHold(this.deps.holdTimers);
     this.wordsHold = hold;
-    this.denyAllPending();
+    this.denyAllPending("spoke-over");
     // Its time is his, not the reply's: the budget it captured waits with it.
     const budget = this.turnBudget;
     budget?.pause();
@@ -2467,8 +2480,8 @@ export class Brain {
     return Object.fromEntries(orderedEntries);
   }
 
-  private denyAllPending(): void {
-    for (const answer of [...this.pendingPermissions.values()]) answer("deny");
+  private denyAllPending(why?: "spoke-over"): void {
+    for (const answer of [...this.pendingPermissions.values()]) answer("deny", why);
   }
 
   /** Everything she did this conversation, in full, for saving a task. */
@@ -5647,6 +5660,7 @@ export class Brain {
       },
       signal: () => this.abort?.signal,
       waitWhileHeld: (signal) => this.waitWhileHeld(signal),
+      wasSpokenOver: (request) => this.spokenOver.has(request),
       ran: (toolName) => {
         // What it returns stays on this computer (a memory, a notification, an agenda entry):
         // from now on every turn of this conversation stays on this machine, whatever model
@@ -5808,13 +5822,20 @@ export class Brain {
 
     return new Promise<PermissionDecision>((resolve) => {
       const id = randomUUID();
-      const answer = (decision: PermissionDecision): void => {
+      const answer = (decision: PermissionDecision, why?: "spoke-over"): void => {
         if (!this.pendingPermissions.delete(id)) return;
         signal.removeEventListener("abort", onAbort);
         // Anything that is not a clear yes is a no.
         const allowed = decision === "allow" || decision === "allow-session";
         // How it really ended goes with it: a yes clicked just as the reply was stopped is a no.
-        this.deps.emit({ type: "permission-resolved", id, allowed });
+        const spokeOver = why === "spoke-over" && !allowed;
+        if (spokeOver) this.spokenOver.add(request);
+        this.deps.emit({
+          type: "permission-resolved",
+          id,
+          allowed,
+          ...(spokeOver ? { reason: "spoke-over" as const } : {}),
+        });
         if (decision === "allow-session" && keepForChat) this.allowedForChat.add(key);
         resolve(allowed ? decision : "deny");
       };

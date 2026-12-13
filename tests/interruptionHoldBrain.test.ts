@@ -514,6 +514,27 @@ describe("the hold in the brain", () => {
     }
   });
 
+  it("holdForWords while a stopped turn is still tearing down returns none and makes no hold", async () => {
+    const timers = fakeHoldTimers();
+    const { brain, script, events } = await scriptedBrain(dir, { holdTimers: timers });
+    let result: HoldForWordsResult | null = null;
+    let heldAfter = true;
+    script.reply = (prompt) => {
+      // Stopped, but the reply is still unwinding: the turn is active and its signal aborted.
+      brain.interrupt();
+      expect(prompt.signal.aborted).toBe(true);
+      result = brain.holdForWords();
+      heldAfter = brain.isHeldForWords();
+    };
+    brain.send("Hello there.");
+    await brain.whenIdle();
+    expect(result).toBe("none");
+    expect(heldAfter).toBe(false);
+    expect(holdEvents(events)).toEqual([]);
+    expect(timers.active()).toBe(0);
+    await brain.dispose();
+  });
+
   it("a link that is already closed settles the hold at once", async () => {
     const { brain, script, events } = await scriptedBrain(dir, { holdTimers: fakeHoldTimers() });
     let held: HoldForWordsResult | null = null;
