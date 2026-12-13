@@ -960,7 +960,10 @@ export class Brain {
   private turnAway = false;
   /** The reply's time budget; kept for its corrections and continuations, as `turnAway` is. */
   private turnBudget: TurnBudget | null = null;
-  /** What the message being answered said, and a line for each call that ran for it: kept as `turnBudget` is. */
+  /**
+   * His own words in the message being answered (`ownerWordsOf`), and a line for each call that
+   * ran for it: kept as `turnBudget` is.
+   */
   private turnAsk: { words: string; done: string[] } | null = null;
   /**
    * Her offer to finish a budget-stopped message in the background, until his next message
@@ -2358,7 +2361,9 @@ export class Brain {
     // A correction keeps the standing of the message it corrects.
     if (!message.correction) this.turnAway = message.away === true;
     if (!message.correction) this.turnBudget = this.freshTurnBudget(message);
-    if (!message.correction) this.turnAsk = { words: message.text, done: [] };
+    // Only his words: what he heard her say as he cut in, what he pointed at and a dropped
+    // file's text ride along with them, and a job "carry on" starts keeps and shows them (R19).
+    if (!message.correction) this.turnAsk = { words: ownerWordsOf(message.text), done: [] };
     const turnTaskId =
       message.taskId ?? this.deps.engine.routeSummary?.()?.activeTaskId ?? "default";
     this.activeTaskId = turnTaskId;
@@ -5156,6 +5161,8 @@ export class Brain {
       // A preview did nothing for real, so there is nothing to carry on from.
       this.turnDryRun ||
       ask === null ||
+      // No words of his own (a file dropped with nothing typed): no job to name or carry on.
+      ask.words === "" ||
       budget?.isStopped() !== true ||
       (budget.kind !== "spoken" && budget.kind !== "typed") ||
       budget.notStarted().length === 0 ||
@@ -5202,7 +5209,8 @@ export class Brain {
       // A preview does nothing for real, and a job in the background would.
       dryRun ||
       this.offerClock() - offer.endedAt > OFFER_LAPSE_MS ||
-      !matchesCarryOn(message.text, this.herName())
+      // His words alone: cutting in on the offer line, or pointing as he says "do it", adds text.
+      !matchesCarryOn(ownerWordsOf(message.text), this.herName())
     ) {
       return false;
     }
