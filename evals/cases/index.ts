@@ -7,6 +7,7 @@ import { KNOWLEDGE_CASES } from "./knowledge.ts";
 import { MCP_CASES } from "./mcp.ts";
 import { MEMORY_CASES } from "./memory.ts";
 import { MULTISTEP_CASES } from "./multistep.ts";
+import { provenanceCases } from "./provenance.ts";
 import { REMOTE_CASES } from "./remote.ts";
 import { TOOL_CASES } from "./tools.ts";
 import { VISION_CASES } from "./vision.ts";
@@ -29,4 +30,5 @@ export const ALL_CASES: EvalCase[] = [
   ...VISION_CASES,
   ...CUSTOM_CHARACTER_CASES,
   ...REMOTE_CASES,
+  ...provenanceCases,
 ];
