@@ -248,6 +248,10 @@ describe("askedToRemember", () => {
     "remember that",
     "Please remember that my sister is Mira",
     "note that I am vegan",
+    "Can you remember that my sister is Mira?",
+    "could you remember this address: 14 Elm Street",
+    "would you remember that I am vegan",
+    "will you remember my cat is Miso",
     "keep in mind I'm allergic",
     "don't forget my dog is Biscuit",
     "make a note: call Sam",
@@ -267,6 +271,9 @@ describe("askedToRemember", () => {
     "no need to remember",
     "do you remember?",
     "I remember when it rained",
+    "I remember that restaurant",
+    "I remember that she said Mia",
+    "did you remember that?",
     "",
   ])("is false for %j", (message) => {
     expect(askedToRemember(message)).toBe(false);

@@ -34,12 +34,10 @@ export function provenanceMark(cls: ProvenanceClass): ProvenanceMark {
 
 const NEGATED_ASK =
   /\b(?:don'?t|do not|dont|no need to|not|never|stop)\s+(?:you\s+)?(?:remember|note|make a note)\b/;
-const ASKED_QUESTION =
-  /\b(?:do|did|can|could|would|will)\s+you\s+(?:still\s+)?(?:remember|recall)\b/;
+const ASKED_QUESTION = /\b(?:do|did)\s+you\s+(?:still\s+)?(?:remember|recall)\b/;
 const ASK_PATTERNS: readonly RegExp[] = [
   // "remember" only as a request: at the start, after punctuation, or after a polite lead-in.
-  /(?:^|[.!,;:]\s*|\b(?:please|pls|also|and|just|can you|could you)\s+)remember\b/,
-  /\bremember\s+(?:that|this)\b/,
+  /(?:^|[.!,;:]\s*|\b(?:please|pls|also|and|just|can you|could you|would you|will you)\s+)remember\b/,
   /\bnote\s+(?:that|this|down)\b/,
   /\bkeep in mind\b/,
   /\bdon'?t forget\b/,
