@@ -3167,7 +3167,7 @@ export class Brain {
       const promptBegan = Date.now();
       let receivedTextChunk = false;
       let receivedResponseChunk = false;
-      const rawPromptReturn: unknown = await session.prompt(prompt, {
+      const promptRun = session.prompt(prompt, {
         ...(bias
           ? {
               tokenBias: () => (thinking ? bias.off : bias.on),
@@ -3225,7 +3225,8 @@ export class Brain {
           this.openReply();
           this.moodStream.push(chunk);
         },
-      }).finally(() => stopListener?.());
+      });
+      const rawPromptReturn: unknown = await promptRun.finally(() => stopListener?.());
       const promptWallMs = Date.now() - promptBegan;
       // What she wrote after her last tool call is still being held back, in case it
       // was thinking that slipped out. She has finished: let it go now, so that the
@@ -3327,17 +3328,23 @@ export class Brain {
         stripThinkingBlocks(rawPromptReturn)
           .replace(/\[\[\s*[a-z]{3,14}\s*\]\]/gi, " ")
           .trim().length > 0;
-      // Out of time: a stopped prompt, or a declined call answered with nothing, gets one
-      // tool-free answer. It takes the place of the empty-reply retry and carries whatever
-      // follow-through wanted said, so there is one more turn and not two.
+      // Out of time: a stopped prompt, or a declined call answered with nothing or with a
+      // claim follow-through would send her back over, gets one tool-free answer. It takes
+      // the place of the empty-reply retry and of that correction (carrying what it wanted
+      // said), so there is one more turn and not two.
       const wrapUp =
         !signal.aborted &&
         !message.wrapUp &&
         (budgetStop.ended ||
-          (budget?.isStopped() === true && !this.replyHasText && !hasVisibleNonStreamReturn));
+          (budget?.isStopped() === true &&
+            ((!this.replyHasText && !hasVisibleNonStreamReturn) ||
+              followUps.some((followUp) => followUp.correction !== undefined))));
       const foldedCorrections: string[] = [];
       for (const followUp of followUps) {
-        this.tracedChecks.push({ found: followUp.found, did: followUp.did });
+        this.tracedChecks.push({
+          found: followUp.found,
+          did: wrapUp && followUp.correction ? "wrap-up" : followUp.did,
+        });
         if (followUp.notice !== undefined) {
           deps.emit({ type: "caution", message: followUp.notice });
         }

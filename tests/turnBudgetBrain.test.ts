@@ -463,7 +463,7 @@ describe("a turn that ignores the decline", () => {
   });
 
   it("follow-through findings fold into the one wrap-up", async () => {
-    const { brain, prompts, script, clock } = await rig(dir);
+    const { brain, prompts, script, clock, traces } = await rig(dir);
     script.reply = async (prompt, turn) => {
       if (turn !== 1) return;
       await tool(prompt, TOOLS.calculate)({ expression: "((" });
@@ -485,6 +485,28 @@ describe("a turn that ignores the decline", () => {
     expect(lineAt).toBeGreaterThan(-1);
     expect(text.indexOf(BUDGET_WRAP_UP_PROMPT)).toBeGreaterThan(lineAt);
     expect(text).not.toContain("tools are allowed");
+    expect(traces[0]?.checks).toContainEqual({ found: "claimed", did: "wrap-up" });
+    expect(Object.keys(prompts[1]?.functions ?? { x: 1 })).toHaveLength(0);
+    await brain.dispose();
+  });
+
+  it("an obeyed decline followed by a false claim gets one wrap-up, offered no tools", async () => {
+    const { brain, prompts, script, clock } = await rig(dir);
+    script.reply = async (prompt, turn) => {
+      if (turn !== 1) return;
+      await tool(prompt, TOOLS.calculate)({ expression: "((" });
+      clock.t += DEFAULT_TURN_BUDGETS.spoken + 1;
+      await tool(prompt, TOOLS.runCommand)({ command: "loginctl lock-session", why: "lock" });
+      // She obeys the decline in that she makes no third call, but claims it is done.
+      prompt.say("[[happy]] Done, Captain. Screen locked and safe.");
+    };
+    brain.send("Lock the screen.", { spoken: true });
+    await brain.whenIdle();
+    expect(prompts).toHaveLength(2);
+    const text = prompts[1]?.text ?? "";
+    const lineAt = text.indexOf(WRAP_UP_LINES["claimed"] ?? "missing");
+    expect(lineAt).toBeGreaterThan(-1);
+    expect(text.indexOf(BUDGET_WRAP_UP_PROMPT)).toBeGreaterThan(lineAt);
     expect(Object.keys(prompts[1]?.functions ?? { x: 1 })).toHaveLength(0);
     await brain.dispose();
   });

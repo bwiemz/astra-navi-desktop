@@ -260,6 +260,9 @@ describe("the records as the settings page shows them", () => {
       "A sum she wrote out does not come to what she said: the right figure was put under her reply.",
     );
     expect(describeCheck({ found: "no-way", did: "again" })).toContain("given every tool");
+    expect(describeCheck({ found: "claimed", did: "wrap-up" })).toBe(
+      "She said it was done, or under way, with nothing done: out of time, so she was told to say plainly what was not done.",
+    );
   });
 
   it("says why a tool was picked out, and how many were on offer", () => {

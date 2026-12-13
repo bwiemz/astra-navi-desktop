@@ -56,8 +56,12 @@ export interface TracedCheck {
     | "sum"
     | "wrong-sum"
     | "check-failed";
-  /** She was sent back to do it ("again"), a note was put under her reply ("note"), or a verifier error fell back ("skipped"). */
-  did: "again" | "note" | "skipped";
+  /**
+   * She was sent back to do it ("again"), a note was put under her reply ("note"), a verifier
+   * error fell back ("skipped"), or the turn was out of time and she was told to say plainly
+   * what was not done ("wrap-up").
+   */
+  did: "again" | "note" | "skipped" | "wrap-up";
 }
 
 export interface TurnTrace {
@@ -341,15 +345,17 @@ export function describeCheck(check: TracedCheck): string {
   const did =
     check.did === "skipped"
       ? "skipped and fell back to local heuristics"
-      : check.did === "again"
-      ? check.found === "no-way"
-        ? "given every tool and sent back to try once more"
-        : check.found === "sum"
-          ? "sent back to use it"
-          : "sent back to do it properly"
-      : check.found === "wrong-sum"
-        ? "the right figure was put under her reply"
-        : "a note saying so was put under her reply";
+      : check.did === "wrap-up"
+        ? "out of time, so she was told to say plainly what was not done"
+        : check.did === "again"
+          ? check.found === "no-way"
+            ? "given every tool and sent back to try once more"
+            : check.found === "sum"
+              ? "sent back to use it"
+              : "sent back to do it properly"
+          : check.found === "wrong-sum"
+            ? "the right figure was put under her reply"
+            : "a note saying so was put under her reply";
   return `${FOUND[check.found]}: ${did}.`;
 }
 
