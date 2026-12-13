@@ -86,9 +86,18 @@ So today:
      mark, so it vouches nothing. That is fail-closed, and such jobs are rare: they must be queued before the update
      and resumed after a restart;
    - carry-on passes `"not-his"`, because its words already come from the continuation map.
-3. The Brain gets `noteJobWords(jobId: string, words: string)`, a private map that holds the words until that job's
-   turn ends, and a lookup `queuedWordsOf(message)`: continuation `ownerWords`, then the job's noted words, else `""`.
-   Only the daemon calls it, right before `sendChat`, never an RPC.
+3. The Brain gets `noteJobWords(jobId: string, words: string)`, a private map, and a lookup `queuedWordsOf(message)`:
+   continuation `ownerWords`, then the job's noted words, else `""`. Only the daemon calls it, right before `sendChat`,
+   never an RPC.
+   - **Lifetime (G13 C1, coordinator).** The words last until the job ends, not until its first segment ends. A
+     queued reply can run more segments under the same `taskId`: the outcome-honesty correction (`brain.ts`
+     ~4122-4262 unshifts `{ correction: true, taskId }`, and the ticket settles only after it) and the once-retold
+     event (~4744). If the map were cleared at the first `runTurn`'s end, a correction that reopens an address he
+     typed would ask at the PC for 30 minutes. So `runQueuedTask` clears it in its `finally` through
+     `forgetJobWords(jobId)`.
+   - **No leak (G13 C2).** The entry is cleared on every exit: done, stopped (`cancelTask`, interrupt), timed out,
+     failed before its turn started (`runQueuedTask`'s early throws come before `noteJobWords`, or inside the same
+     `try`), and `dispose`, which clears the whole map.
 4. Vouching (`brain.ts` ~2459): a `queue:` turn uses `queuedWordsOf(message)`, and every other turn keeps
    `ownerWordsOf(message.text)`.
 5. The recorder (~2404): a `queue:` turn records `queuedWordsOf(message)`, once, with the dedupe from #62. Fix the
@@ -110,6 +119,9 @@ So today:
 - A Mission Control task's "remember …" is saved as "you told me".
 - `chat.send` options can't set job words (type test, and a runtime check that an unknown field is ignored).
 - Carry-on is unchanged (the #60 and #62 tests stay green).
+- C1: a queued job whose reply gets a correction segment reads his typed address without asking in that segment, and
+  the recorder still records his words once (correction turns are skipped by the recorder).
+- C2: after a job is stopped, times out or fails, the map is empty. `dispose` empties it.
 - Compile-time guard: a new `runQueuedTask` caller can't omit `words`.
 
 **Files:** `agencyMissionHandlers.ts` (`runQueuedTask`), `workflowRunner.ts` (three call sites and the payload
@@ -136,5 +148,5 @@ Tests go in a new `tests/queueJobWords.test.ts`.
 
 ## 7. Left to the builder
 
-The names (`taskBy`, `noteJobWords`, `queuedWordsOf`), where the map is cleared (turn end or job end), and the exact
-not-done wording if Q3 picks the alternative.
+The names (`taskBy`, `noteJobWords`, `forgetJobWords`, `queuedWordsOf`), and the exact not-done wording if Q3 picks
+the alternative. When the map is cleared is decided: at job end (C1, C2).
