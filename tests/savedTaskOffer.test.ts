@@ -30,6 +30,7 @@ import { checkReply, type FinishedReply } from "../src/core/followThrough.ts";
 import { claimsAnAction, claimsTaskSaved, saysItIsHappeningNow } from "../src/core/claims.ts";
 import { looksLikeFailedResult } from "../src/core/agentTools.ts";
 import { DAEMON_STEP_FAILED_RE } from "../src/core/workflowRunner.ts";
+import type { CompiledSkill, CompiledSkillStore } from "../src/core/skillCompiler.ts";
 import { WorkflowRecorder } from "../src/core/workflowRecorder.ts";
 import { WorkflowRunner } from "../src/core/workflowRunner.ts";
 
@@ -374,6 +375,7 @@ interface Harness {
   started: CarryOnJob[];
   /** The command of each step the runner really ran, listings and the task's own steps alike. */
   stepCommands: string[];
+  recorder: WorkflowRecorder;
 }
 
 /** How the test answers a question put to him: yes, no, or not at all (it waits). */
@@ -398,6 +400,10 @@ async function harness(
     answer?: (request: { id: string; title: string }) => Answer;
     /** Which commands the runner's steps fail on; none by default. */
     stepFails?: (command: string) => boolean;
+    /** Called as each step runs, with the brain: a test stops the turn from here. */
+    onStep?: (command: string, brain: Brain) => void;
+    /** Compiled skills she is offered as `skill:<slug>` tools. */
+    skills?: CompiledSkill[];
   } = {},
 ): Promise<Harness> {
   const root = await mkdtemp(join(tmpdir(), "aichan-offer-"));
@@ -429,6 +435,7 @@ async function harness(
     stepExecutor: async ({ renderedArgs }) => {
       const command = String(renderedArgs["command"]);
       stepCommands.push(command);
+      if (brainRef) options.onStep?.(command, brainRef);
       if (options.stepFails?.(command)) return { ok: false, error: "the disk was busy" };
       return { ok: true, output: options.stepOutput ?? "ok" };
     },
@@ -507,6 +514,23 @@ async function harness(
     historyFile: join(dataDir, "history.json"),
     workflowRecorder: () => recorder,
     workflowRunner: () => runner,
+    ...(options.skills
+      ? {
+          compiledSkills: {
+            list: () => options.skills ?? [],
+            // Found by name, as the real store's router descriptors are.
+            toRouterDescriptors: () =>
+              Promise.resolve(
+                (options.skills ?? []).map((sk) => ({
+                  toolName: `skill:${sk.slug}`,
+                  name: sk.name,
+                  description: sk.description,
+                  sayings: [sk.name, sk.slug],
+                })),
+              ),
+          } as unknown as CompiledSkillStore,
+        }
+      : {}),
     ...(options.budget
       ? {
           turnBudgets: {
@@ -548,6 +572,7 @@ async function harness(
     config,
     started,
     stepCommands,
+    recorder,
     text: () =>
       events
         .filter((e): e is Extract<BrainEvent, { type: "text" }> => e.type === "text")
@@ -871,6 +896,116 @@ describe("re-running a saved task through the brain", () => {
       expect(schema?.properties["folder"]?.description).toBe("Where (last time: /tmp/astra-x)");
     },
   );
+
+  // On Windows a local command can't hold a blank (I2): this POSIX task is refused there.
+  it.skipIf(process.platform === "win32")(
+    "stops a saved task between its steps when he stops the turn",
+    async () => {
+      const twoSteps = {
+        ...draft,
+        steps: [
+          ...draft.steps,
+          { tool: "run_command", args: { command: "touch '{{folder}}'/second", why: "mark" } },
+        ],
+      };
+      let result = "";
+      const h = await harness(
+        async (turn, { fns, say }) => {
+          if (turn === 1) {
+            await threeCalls(fns);
+            say("Tidied up, Captain.");
+          } else if (turn === 2) {
+            say(String(await fns[TOOLS.saveTask]?.handler(twoSteps)));
+          } else if (turn === 3) {
+            result = String(await fns["workflow:tidy-tmp"]?.handler({ folder: "/tmp/astra-x" }));
+            say("Okay.");
+          }
+        },
+        {
+          // He says stop while the first step deletes: the window button, phone /stop, "stop".
+          onStep: (command, brain) => {
+            if (command.endsWith("-delete")) brain.interrupt();
+          },
+        },
+      );
+      h.brain.send("tidy the workspace");
+      await h.brain.whenIdle();
+      h.brain.send("save that as a task");
+      await h.brain.whenIdle();
+      h.brain.send("run Tidy tmp again");
+      await h.brain.whenIdle();
+      expect(h.stepCommands.filter((c) => c.endsWith("-delete"))).toHaveLength(1);
+      expect(h.stepCommands.some((c) => c.includes("second"))).toBe(false);
+      expect(result).not.toMatch(/2 of 2 steps done/);
+    },
+  );
+
+  it("stops a recorded workflow between its steps when he stops the turn", async () => {
+    const h = await harness(
+      async (turn, { fns, say }) => {
+        if (turn === 1) {
+          await fns["workflow:two-looks"]?.handler({});
+          say("Okay.");
+        }
+      },
+      {
+        fitting: false,
+        onStep: (command, brain) => {
+          if (command === "ls") brain.interrupt();
+        },
+      },
+    );
+    await h.recorder.startRecording({ name: "Two looks" });
+    await h.recorder.recordStep({ tool: TOOLS.runCommand, args: { command: "ls" } });
+    await h.recorder.recordStep({ tool: TOOLS.runCommand, args: { command: "pwd" } });
+    await h.recorder.save(await h.recorder.stopRecording());
+    h.brain.send("run Two looks");
+    await h.brain.whenIdle();
+    expect(h.stepCommands).toEqual(["ls"]);
+  });
+
+  it("stops a compiled skill between its steps when he stops the turn", async () => {
+    const at = "2026-12-13T00:00:00.000Z";
+    const look = (command: string): CompiledSkill["steps"][number] => ({
+      tool: TOOLS.runCommand,
+      argsTemplate: { command },
+      capability: "shell",
+    });
+    const skill: CompiledSkill = {
+      id: "skill-two-looks",
+      name: "Two looks",
+      slug: "two-looks",
+      description: "Looks twice",
+      params: [],
+      steps: [look("ls"), look("pwd")],
+      requiredCapabilities: ["shell"],
+      status: "active",
+      verifiedRuns: 3,
+      createdAt: at,
+      updatedAt: at,
+      ratifiedAt: at,
+      driftReason: null,
+      sayings: [],
+    };
+    const h = await harness(
+      async (turn, { fns, say }) => {
+        if (turn === 1) {
+          await fns["skill:two-looks"]?.handler({});
+          say("Okay.");
+        }
+      },
+      {
+        fitting: false,
+        skills: [skill],
+        onStep: (command, brain) => {
+          if (command === "ls") brain.interrupt();
+        },
+      },
+    );
+    h.brain.send("run Two looks");
+    await h.brain.whenIdle();
+    expect(h.stepCommands).toEqual(["ls"]);
+  });
 
   it("counts no action in a turn that calls no tool", async () => {
     const h = await harness(async (_turn, { say }) => {
