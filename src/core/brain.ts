@@ -1133,6 +1133,13 @@ export class Brain {
   private ownerWordsThisConversation: string[] = [];
   /** Self-repair's hints in and fixed words out; null when it does not run. */
   private repairHints: RepairHintSink | null = null;
+  /** The repair aside the segment being written took, until that segment ends. */
+  private repairAsideTaken: string | null = null;
+  /**
+   * A repair aside taken into an answer that was stopped (by him, or by his edit) before a word of
+   * it went out: not said, so his next own message offers it again.
+   */
+  private repairAsideAgain: string | null = null;
   /** How many of her replies ago a tool last worked in this conversation; large when none has. */
   private turnsSinceTool = 99;
   /** A step of the reply being written was put to the user and refused, or could not be put. */
@@ -2286,6 +2293,28 @@ export class Brain {
   private repairHint(hint: RepairHint, turn?: AbortSignal): void {
     if (turn?.aborted === true || this.abort?.signal.aborted === true) return;
     this.toRepairs((sink) => sink.hint(hint));
+  }
+
+  /**
+   * The repair aside for his message now, one at a time and the newest first, as self-repair keeps
+   * them: a fresh one, else the one an answer stopped before a word of it went out did not say.
+   */
+  private takeRepairAside(): string | null {
+    const again = this.repairAsideAgain;
+    this.repairAsideAgain = null;
+    return this.toRepairs((sink) => sink.takeFixedAside()) ?? again;
+  }
+
+  /**
+   * As a segment ends: the repair aside it took was not said when it was stopped before a word of
+   * hers went out (`firstWordAt` is set only as her text reaches him), so it is kept for his next.
+   */
+  private keepUnsaidRepairAside(stopped: boolean): void {
+    const taken = this.repairAsideTaken;
+    this.repairAsideTaken = null;
+    if (taken !== null && stopped && this.firstWordAt === null && !this.disposed) {
+      this.repairAsideAgain = taken;
+    }
   }
 
   /** Self-repair, told something. Never what breaks her turn. */
@@ -3836,8 +3865,9 @@ export class Brain {
       // a queued job's turn or a turn off this machine leaves it waiting for his next.
       const repairAside =
         ownTurn && !isQueuedBackgroundTask && !activeLocality?.leavesMachine
-          ? this.toRepairs((sink) => sink.takeFixedAside())
+          ? this.takeRepairAside()
           : null;
+      this.repairAsideTaken = repairAside;
       const aside = [
         this.clock.next(deps.lab?.now?.()),
         onScreen,
@@ -4887,6 +4917,8 @@ export class Brain {
       this.currentMessage = null;
       // Before the next message can start: the rest of what she said is let out first.
       this.moodStream.flush();
+      // After that: what was let out counts as said.
+      this.keepUnsaidRepairAside(signal.aborted);
       this.noteSegmentForEdit();
       this.finishReply(turnDryRun);
     }

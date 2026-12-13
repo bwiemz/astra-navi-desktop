@@ -716,6 +716,113 @@ describe("the repair aside", () => {
   });
 });
 
+describe("a repair aside an answer took but never said", () => {
+  const ASIDE = "[repairs] At 09:00 my voice stopped; I rebuilt it; fixed.";
+  const FRESH = "[repairs] At 09:05 my hearing stopped; I rebuilt it; fixed.";
+
+  /**
+   * Her model: the first answer to `held` words waits until it is stopped, saying `first` before
+   * that; every other answer is said at once.
+   */
+  function stoppable(
+    held: string,
+    first = "",
+  ): { reply: (prompt: Prompted) => Promise<void>; began: Promise<void> } {
+    const began = signal();
+    let waited = false;
+    return {
+      began: began.promise,
+      reply: async ({ text, say, signal: stopped }) => {
+        if (waited || !text.includes(held)) {
+          say("[[happy]] Okay.");
+          return;
+        }
+        waited = true;
+        if (first) say(first);
+        began.fire();
+        await new Promise<void>((_resolve, reject) => {
+          stopped?.addEventListener("abort", () => reject(new Error("The operation was aborted.")));
+        });
+      },
+    };
+  }
+
+  it("stopped before she said a word, it is in his next turn's prompt exactly once", async () => {
+    const sink = new RecordingSink();
+    sink.aside = ASIDE;
+    const model = stoppable("look it up");
+    const rig = await brainRig(model.reply, { sink });
+    expect(rig.brain.send("look it up")).toBe(true);
+    await model.began;
+    rig.brain.interrupt();
+    await rig.brain.whenIdle();
+    await said(rig, "never mind, hello");
+    await said(rig, "and now?");
+    const texts = rig.prompts.map((p) => p.text);
+    expect(texts).toHaveLength(3);
+    expect(count(texts[0] ?? "", ASIDE)).toBe(1);
+    expect(count(texts[1] ?? "", ASIDE)).toBe(1);
+    expect(texts[2]).not.toContain("[repairs]");
+  });
+
+  it("an answer he edits before she says a word gives it to the edit's own turn, once", async () => {
+    const sink = new RecordingSink();
+    sink.aside = ASIDE;
+    const model = stoppable("look it up on x");
+    const rig = await brainRig(model.reply, { sink });
+    expect(rig.brain.send("look it up on x")).toBe(true);
+    await model.began;
+    expect(rig.brain.holdForWords()).toBe("held");
+    expect(rig.brain.send("no, look it up on y")).toBe(true);
+    await rig.brain.whenIdle();
+    await said(rig, "and now?");
+    const texts = rig.prompts.map((p) => p.text);
+    expect(texts).toHaveLength(3);
+    expect(count(texts[0] ?? "", ASIDE)).toBe(1);
+    expect(texts[1]).toContain("look it up on y");
+    expect(count(texts[1] ?? "", ASIDE)).toBe(1);
+    expect(texts[2]).not.toContain("[repairs]");
+  });
+
+  it("an answer that got words out before it was stopped is not given it again", async () => {
+    const sink = new RecordingSink();
+    sink.aside = ASIDE;
+    const model = stoppable("look it up", "[[happy]] Sure, one moment.");
+    const rig = await brainRig(model.reply, { sink });
+    expect(rig.brain.send("look it up")).toBe(true);
+    await model.began;
+    rig.brain.interrupt();
+    await rig.brain.whenIdle();
+    await said(rig, "hello");
+    expect(rig.prompts).toHaveLength(2);
+    expect(count(rig.prompts[0]?.text ?? "", ASIDE)).toBe(1);
+    expect(rig.prompts[1]?.text).not.toContain("[repairs]");
+  });
+
+  it("waits through a turn of her own; a fresh aside waiting too goes in its place", async () => {
+    const sink = new RecordingSink();
+    sink.aside = ASIDE;
+    const model = stoppable("look it up");
+    const rig = await brainRig(model.reply, { sink });
+    expect(rig.brain.send("look it up")).toBe(true);
+    await model.began;
+    rig.brain.interrupt();
+    await rig.brain.whenIdle();
+    // An event she tells of: not his words, so it waits.
+    rig.brain.announce("A reminder came due: stretch.");
+    await rig.brain.whenIdle();
+    expect(rig.prompts[1]?.text).not.toContain("[repairs]");
+    // A newer one has come meanwhile: one at a time, the newest first, as self-repair keeps them.
+    sink.aside = FRESH;
+    await said(rig, "hello");
+    await said(rig, "and now?");
+    const [own, next] = rig.prompts.slice(-2).map((p) => p.text);
+    expect(count(own ?? "", FRESH)).toBe(1);
+    expect(own).not.toContain(ASIDE);
+    expect(next).not.toContain("[repairs]");
+  });
+});
+
 describe("self_check", () => {
   it("reports her repairs of the last day as an OK Repairs line", async () => {
     const { repair } = await fixedRepair();
