@@ -1,6 +1,6 @@
 # Phase 7b: a per-turn time budget — design
 
-Status: proposed to the sessions' group (G5), 2026-12-13. Brandon is away; under his standing rule,
+Status: proposed to the sessions' group (G5), 2026-12-13; revised with the G5 answers. Brandon is away; under his standing rule,
 design calls are made by the sessions as a group (board rule 7). G4 on the coordination board holds the
 13 agreed conditions this design implements; each is cited as (G4.n).
 
@@ -104,9 +104,12 @@ For the offer to continue:
 - Which kind a message gets, first match wins (my call): `queue:` task → none; away → away (a phone
   voice turn is away: he is not at the PC, and nobody there can answer an offer); event and not a
   correction → event; spoken → spoken; otherwise typed.
-- Brain's default is **no budget**. The daemon's composition passes the defaults from config, so a brain
-  built directly in a test has none, and the daemon test helpers set the config off. Budget tests pass
-  their own clock. No environment sniffing (G4.6).
+- Budgets are **opt-in** at every level (G4.6, as refined in G5 by adbb97). Brain's default is no budget.
+  `AstraDaemonOptions` gains a field (for example `turnBudgets?: "config"`); absent means no budget. Only
+  the three production construction sites pass it (main/index.ts ~2757, cli/index.ts ~533 and ~2775),
+  with one test per site that it does. The ~195 test files that construct `new AstraDaemon({...})`
+  directly need no edit, and new tests are safe by default. The option is read where the brain deps are
+  built, aiming for 0 runtime.ts lines. Budget tests pass their own clock. No environment sniffing.
 
 ### Ownership and lifetime
 
@@ -148,18 +151,24 @@ For the offer to continue:
 - A budget-stopped turn queues exactly one tool-free **wrap-up correction** (`wrapUp: true`, same budget,
   same ticket). It replaces any empty-reply retry for that turn. The no-tools predicate becomes one
   helper used at both sites, and it includes `wrapUp`.
-- The wrap-up asks her to say what she found, what she did not get to, and (spoken) to offer to finish
-  it in the background. If the wrap-up itself fails, the error goes through `plainTurnError`, with a new
+- The wrap-up asks her to say what she found, what she did not get to, and (spoken or typed) to offer
+  to finish it in the background. If the wrap-up itself fails, the error goes through `plainTurnError`, with a new
   plain line beside `TOO_LONG_TO_HOLD` only if one is needed (G4.9).
 - Test (G4.11): a model that ignores the decline and calls again ends within one extra generation.
+- The stop comes from inside a tool handler, while node-llama-cpp (3.22.3) awaits
+  `Promise.race([results, abort])`. With `stopOnAbortSignal` it returns without throwing; the in-flight
+  call's result is not appended, the partial text comes back, and earlier calls stay in the history. So
+  the declined "That failed:" result never reaches the session history, and follow-through reads the
+  decline from the brain's own records. Test: a stop from inside a handler returns without throwing,
+  and no declined call reads as done (63c502, G5). The wrap-up turn offers no tools.
 
 ### The offer and the background job
 
-- When a **spoken** turn ends at its budget with calls not started, the brain keeps one pending offer:
+- When a **spoken or typed** turn ends at its budget with calls not started, the brain keeps one pending
+  offer (typed turns were added by G5 (a)):
   his original words, a short note of what was done (the calls that ran, by tool name and a one-line
   summary of each result; my call), and the time her wrap-up reply ended. It lapses at his next message
-  that is not a yes, or 2 minutes after that time. (Open question for the group, G5 (a): should typed
-  turns get the same offer?)
+  that is not a yes, or 2 minutes after that time.
 - Only his own next message at the PC can answer it, spoken or typed (my call). Events, `queue:` tasks
   and away or phone messages neither answer nor clear it. The match runs in the brain where a message
   is taken in, not in the voice layer.
@@ -174,16 +183,22 @@ For the offer to continue:
   - says one short line that it is carrying on, and that he can see or cancel it in the jobs list.
 - The job runs as today's chat jobs do (`queue:<id>`, `runQueuedTask`):
   - it inherits no approval: each changing step asks again through `guarded()` → `host.ask` (G4.8);
-  - the Brain-wide taint latches stay set, so outside text from the turn carries into the job (G4.8);
+  - the turn's taint latches go with the job (G4.8). The Brain-wide latches alone are not enough, because
+    a new conversation and the excision path clear them. So at enqueue the turn's latches are snapshotted
+    into the job spec, and when the job's turn starts they are ORed into its state. Test: enqueue after
+    outside text, start a new conversation, run the job; its turn is still tainted (f7dfc8, G5);
   - his original words travel as a separate field to the job's turn, so memory provenance can record
     them as his. That field is not on next; 7b adds it (an optional `ownerWords` on the job spec, on
     `runQueuedTask`'s send and on the queued message), and 3a98d3 reads it when their branch merges (my
-    call);
+    call). It is passed verbatim. Only the brain's own offer path may set it: the local API, phone, MCP
+    and daemon RPC enqueue paths strip it, so outside text can never count as his words. Test: an
+    external job spec carrying `ownerWords` arrives without it (3a98d3, G5). The taint snapshot is set
+    the same way, by the offer path only;
   - no avatar presence for `queue:` turns (G4.8). This uses 3cfb4f's "no presence port" option rather
     than `away`, because an away turn refuses approval asks and the job could not make the changes he
-    agreed to. Presence is not on next, so 7b builds no presence code; 3cfb4f adds the
-    `isQueuedBackgroundTask` check (and its test) to `toolPresence()` on their branch, or 7b adds it if
-    avatar part 1 is on next before 7b's PR (my call).
+    agreed to. 7b builds no presence code: 3cfb4f's part 1 gives the presence host
+    `away = turnAway || activeTaskId.startsWith("queue:")`, a presence-only flag that leaves the brain's
+    `turnAway` and approval asks untouched, with its own test (3cfb4f, G5).
 - The brain reaches the queue through a new optional dep (for example
   `continueInBackground?(job): Promise<{ id; title } | null>`). It is wired in a daemon handler module,
   not in runtime.ts (cap).
