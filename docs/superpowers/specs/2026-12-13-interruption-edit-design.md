@@ -637,14 +637,15 @@ Grouped by the task that settled them.
 - Work that waits for his words never rejects: it resolves on a settle or an abort, so a step waiting inside it cannot throw the whole run.
 - An edit drops his queued messages and any waiting correction, but not a waiting `queue:` job, because that is not his words and does not settle the hold.
 - A held message that carries files is always an edit, never a release, so the files are not thrown away.
-- The hold is not started for a turn that offers no tools or is a `queue:` job, since there is nothing to pause.
+- The hold is not started for a turn that offers no tools or is a `queue:` job, since there is nothing to pause. A bare `queue` (a job queued with no id) counts as a job everywhere the hold asks, and the wire drops it as it drops `queue:*`.
+- A settle listener that throws is logged and the rest still run. The brain clears its own hold state before it tells the windows, and tells them a hold began only once a stop or a closed link can end it, so a throwing emit can neither stop a stop nor leave a hold open. A non-correction turn settles any hold still open as `turn-ended`, beside `turnAway`.
 - Denied approvals at barge-in read "Not approved: you spoke over the question", and the edit path denies pending approvals the way `interrupt()` does.
 - After an edit settles, the next thinking step finishes the earlier log entry first, so the edited reply has an element to carry its mark.
 
 **Phrases (Task 2)**
 
 - The whole utterance must be the phrase, apart from "please", "just", "thanks" or "thank you" and her name, each stripped at most once. Anything longer is an edit.
-- Her short name is resolved the same way as for wake handling, so "Astra, stop reading" is a speech phrase for the default character.
+- Her short name is resolved by one shared function (`herShortName`) on the voice side and in the brain, as the brain resolved it before: an untrusted import's name is not used, and "Astra Navi" answers to "Astra". Her name counts whole or by its first word, each at most once, so "Astra, stop reading" is a speech phrase for the default character and "Kira, keep going" a work phrase for "Kira Moon".
 
 **Speaker (Task 8)**
 
@@ -657,7 +658,8 @@ Grouped by the task that settled them.
 **Voice (Tasks 9-10)**
 
 - A corrected reply's unplayed speech is lost as before (a new reply replaces whatever she was still saying), and is now marked "Not read aloud", which is accurate.
-- A cough (no words) resumes the speech from the next sentence and lets held work go on; a second one in the same reply drops what she had left to say. The work is released either time.
+- A cough (no words) resumes the speech from the next sentence and lets held work go on; a second one in the same reply drops what she had left to say. The work is released either time, unless his words are still being routed.
+- After her name alone, a sound with no words ends nothing: nothing is released or resumed, the snapshot is kept, the hold hears `called` again and, with nothing held, the voice side's called limit starts again. "Hearing" and speech starting stop that limit but not the wait, so a click that the listener announced does not turn the called limit into the idle one.
 - A no-words release never fires while an utterance is still being routed, because those words should edit the work, not let it go on.
 - Routing and hold failures are logged, not swallowed, and still report the listener as idle so the hold does not wait for its cap.
 - Turning listening or the mic off releases the hold as "no words", since his words can no longer come. A voice-only mute does not.
@@ -669,7 +671,8 @@ Grouped by the task that settled them.
 
 - Attached works the same as embedded: the daemon owns the hold, queues the work and decides when the words arrive. A hello check refuses a daemon that does not know the new calls.
 - The daemon client writes each call after the previous call's frame, so a call made just after the socket comes up cannot overtake calls still waiting to connect. This is shared by every client.
-- The held path returns `taskId: "default"`, because no caller reads it and the held answer's id stays inside the brain.
+- The held path returns what the caller sent (`input.taskId ?? "default"`), the same contract the queued path has for the same input. The held answer's own task id stays inside the brain.
+- A held stop in dry-run really aborts, so its answer is not marked `dryRun`.
 - No extra timeout is put on the attached hold call: the client already rejects pending calls when the connection closes, and a daemon that is stuck on a live connection is out of scope.
 - `Presence` carries `attached`, set where the desktop knows its mode, because the renderer cannot tell by itself.
 - Attached, an edit reorders each waiting caption list so the edit's own captions go first and the older ones follow, because the daemon answers the edit before the chat messages it still holds. Captions of those messages stay; trimming them would drop words the daemon still runs.

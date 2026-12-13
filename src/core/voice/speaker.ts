@@ -92,7 +92,10 @@ export class ThinkBlockStripper {
 }
 
 export interface DualLanguageSpeakerOptions extends DualLanguageConfig {
-  /** Called with each paired spoken + user-language subtitle segment right before/as audio plays. */
+  /**
+   * Called with each paired spoken + user-language subtitle segment right before/as audio plays.
+   * A paused item that resumes is sent again with the same `pairIndex`: dedupe by that index.
+   */
   onSubtitle?(pair: DualLanguageSubtitlePair): void;
   /** Optional translator invoked when an untagged fallback utterance needs spoken-language conversion. */
   translateToSpoken?(text: string, from: LanguageCode, to: LanguageCode): Promise<string>;
