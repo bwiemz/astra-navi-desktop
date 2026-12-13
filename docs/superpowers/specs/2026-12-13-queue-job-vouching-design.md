@@ -86,6 +86,12 @@ So today:
      listeners) or any other principal stores no mark and passes `"not-his"`. Only the daemon writes `taskBy`.
      The payload stays built field by field (`workflowRunner.ts` ~5565), with no spread of `params`, so a caller
      sending `taskBy` in its params is ignored (G13 C3, 63c502);
+   - **a job she queues with her own CLI is `"not-his"`** (G13 C4, adbb97). Her shell commands carry
+     `ASTRA_NAVI_HER_COMMAND` (`HER_COMMAND_ENV`, set in `shell.ts` ~166 and already read at `cli/index.ts` ~900).
+     When `astra queue enqueue` sees it, it sends a downgrade-only flag (for example `notHis: true`), and the RPC
+     then passes `"not-his"` and stores no mark. Her own CLI is already asked about every time with the command
+     shown, but once he says yes, the text she composed (perhaps holding an address from a page) must not become
+     his. A field that can only lower trust is safe for any caller to send, so the anti-goal holds;
    - Mission Control's task box passes `"his"`, with the same payload mark;
    - the durable resume passes `"his"` only when `payload.taskBy === "owner"`. A job queued before this change has no
      mark, so it vouches nothing. That is fail-closed, and such jobs are rare: they must be queued before the update
@@ -120,7 +126,9 @@ So today:
 **Tests:**
 
 - An RPC-queued job's typed address is read without asking. The same text queued with `"not-his"` asks.
-- A resumed record without `taskBy` asks. With `taskBy: "owner"`, it doesn't.
+- A resumed record without `taskBy` asks. With `taskBy: "owner"`, it doesn't. This is a real persist-and-reload round
+  trip through the durable store (adbb97's note). A loader that dropped the mark would otherwise fail closed
+  silently, and every resumed job of his would ask at the PC for up to 30 minutes.
 - A Mission Control task's "remember …" is saved as "you told me".
 - `chat.send` options can't set job words (type test, and a runtime check that an unknown field is ignored).
 - Carry-on is unchanged (the #60 and #62 tests stay green).
@@ -129,6 +137,8 @@ So today:
 - C2: after a job is stopped, times out or fails, the map is empty. `dispose` empties it.
 - C3: `queue.enqueue` params carrying `taskBy: "owner"` store no mark, and a non-owner principal stores no mark;
   both vouch nothing.
+- C4: with `ASTRA_NAVI_HER_COMMAND` set, `astra queue enqueue --task` sends the downgrade flag, stores no mark,
+  and the typed address asks.
 - Compile-time guard: a new `runQueuedTask` caller can't omit `words`.
 
 **Files:** `agencyMissionHandlers.ts` (`runQueuedTask`), `workflowRunner.ts` (three call sites and the payload
