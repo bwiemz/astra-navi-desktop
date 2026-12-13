@@ -2,7 +2,7 @@ import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { CausalDryRunner } from "../src/core/dryRun.ts";
 import { TOOLS } from "../src/core/permissions.ts";
 import {
@@ -488,7 +488,7 @@ describe("compileSafeRegex UTF-16 interval AST hardening (F17e)", () => {
     expect(kvMs).toBeLessThan(ciBudget(50));
   });
 
-  it("rejects [^](a+)+$, ((a|a))+$, .*a.*a.*=, finite variable {min,max}, non-ASCII (?i:...), and unquantified/optional alternation chains across all 5 F17e entry points in < 50ms", async () => {
+  it("rejects [^](a+)+$, ((a|a))+$, .*a.*a.*=, finite variable {min,max}, non-ASCII (?i:...), and unquantified/optional alternation chains across all 5 F17e entry points without ever running one", async () => {
     const dir = await makeTempDir();
     const dataDir = join(dir, "data");
     const wsDir = join(dir, "ws");
@@ -560,8 +560,28 @@ describe("compileSafeRegex UTF-16 interval AST hardening (F17e)", () => {
       exec: async () => ({ stdout: "ext4 /dev/sda1\n", stderr: "" }),
     });
 
+    // Every entry point must refuse these patterns before anything runs one. Run on payload.txt,
+    // `[^](a+)+$` alone takes over a minute, so a run is made to fail at once instead of being
+    // timed: the loop's own time is mostly a shell spawn, a clone and file writes, which a busy
+    // runner stretches past any short bound.
+    const unsafeSources = vectors.map((pattern) => new RegExp(pattern).source);
+    const ranUnsafe: string[] = [];
+    const nativeExec = RegExp.prototype.exec;
+    const execSpy = vi.spyOn(RegExp.prototype, "exec").mockImplementation(function (
+      this: RegExp,
+      input: string,
+    ) {
+      if (unsafeSources.some((source) => this.source.includes(source))) {
+        ranUnsafe.push(this.source);
+        throw new Error(`An unsafe pattern was run: /${this.source}/`);
+      }
+      return nativeExec.call(this, input);
+    });
+    onTestFinished(() => execSpy.mockRestore());
+
     for (const evil of vectors) {
-      const t0 = performance.now();
+      // The analysis that refuses it stays quick, timed on its own at its fastest.
+      expect(refusalMs(evil, "entryPoints"), evil).toBeLessThan(50);
 
       // 1. WorkflowRecorder.startRecording(paramsSchema)
       const schemaRec = new WorkflowRecorder({ dataDir });
@@ -666,9 +686,8 @@ describe("compileSafeRegex UTF-16 interval AST hardening (F17e)", () => {
       expect(dryRes.ok).toBe(false);
       expect(dryRes.postConditions[0]?.detail).toMatch(/Unsafe regular expression/i);
       expect(dryRes.postConditions[1]?.detail).toMatch(/Unsafe regular expression/i);
-
-      expect(performance.now() - t0, evil).toBeLessThan(1000);
     }
+    expect(ranUnsafe).toEqual([]);
   });
 });
 
