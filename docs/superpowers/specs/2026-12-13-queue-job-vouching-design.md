@@ -80,7 +80,12 @@ So today:
 1. `runQueuedTask(task, signal, jobId, onOutsideText, words: "his" | "not-his")`. The parameter is required, and so
    is the same one on `WorkspaceWorkflowRuntimeRef.runTask` and Mission Control's `taskRunner`.
 2. Callers:
-   - the `queue.enqueue` RPC run passes `"his"`, and records `payload.taskBy = "owner"`;
+   - the `queue.enqueue` RPC run passes `"his"`, and records `payload.taskBy = "owner"`, **only when the caller's
+     `rpcCtx.principal` is the daemon's local owner** (`resolveLocalIpcPrincipal()`: `ipc:uid:<uid>`, or
+     `ipc:sid:<sid>` on Windows). A scoped client token (`client:<id>`, from the local API, MCP or Wyoming
+     listeners) or any other principal stores no mark and passes `"not-his"`. Only the daemon writes `taskBy`.
+     The payload stays built field by field (`workflowRunner.ts` ~5565), with no spread of `params`, so a caller
+     sending `taskBy` in its params is ignored (G13 C3, 63c502);
    - Mission Control's task box passes `"his"`, with the same payload mark;
    - the durable resume passes `"his"` only when `payload.taskBy === "owner"`. A job queued before this change has no
      mark, so it vouches nothing. That is fail-closed, and such jobs are rare: they must be queued before the update
@@ -122,6 +127,8 @@ So today:
 - C1: a queued job whose reply gets a correction segment reads his typed address without asking in that segment, and
   the recorder still records his words once (correction turns are skipped by the recorder).
 - C2: after a job is stopped, times out or fails, the map is empty. `dispose` empties it.
+- C3: `queue.enqueue` params carrying `taskBy: "owner"` store no mark, and a non-owner principal stores no mark;
+  both vouch nothing.
 - Compile-time guard: a new `runQueuedTask` caller can't omit `words`.
 
 **Files:** `agencyMissionHandlers.ts` (`runQueuedTask`), `workflowRunner.ts` (three call sites and the payload
