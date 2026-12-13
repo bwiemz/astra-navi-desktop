@@ -1566,6 +1566,14 @@ const voice = createVoiceController({
   spatialBinder: () => daemon?.getSpatialBinder() ?? null,
   fastVoiceTimers: () => daemon?.getFastVoiceTimers() ?? null,
   missionInbox: () => daemon?.getMissionInbox() ?? null,
+  stopAttachedTask: (actionCtx) => {
+    const remote = attachedClient;
+    if (!remote) return Promise.reject(new Error("Not attached to her daemon."));
+    return remote.actMissionInbox(
+      { action: "stop" },
+      actionCtx.source ? { source: actionCtx.source } : {},
+    );
+  },
   gameWatch: () => daemon?.getGameWatch() ?? null,
   expressiveGpuTtsConfig: () => config.value.voice.expressiveGpuTts,
   resourceGovernor: () => daemon?.getResourceGovernor() ?? null,
