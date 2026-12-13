@@ -23,6 +23,8 @@ export const RELATED_MEANING = 0.85;
 export const SIMILAR_MEANING = 0.92;
 /** A message longer than this is a paste, not him talking, unless he asked her to remember it. */
 export const PASTE_CHARS = 400;
+/** In a message longer than `PASTE_CHARS`, an ask counts only within this many first characters. */
+export const ASK_HEAD_CHARS = 120;
 /** How many of his latest messages are looked at. */
 export const OWNER_MESSAGES_KEPT = 6;
 
@@ -34,6 +36,8 @@ export function provenanceMark(cls: ProvenanceClass): ProvenanceMark {
 
 const NEGATED_ASK =
   /\b(?:don'?t|do not|dont|no need to|not|never|stop)\s+(?:you\s+)?(?:remember|note|make a note)\b/;
+/** Chinese "don't remember / no need to note it" (不要记住, 别记, 不用记). */
+const NEGATED_ASK_ZH = /(?:不要|不用|不必|别|別)\s*(?:记|記)/;
 const ASKED_QUESTION = /\b(?:do|did)\s+you\s+(?:still\s+)?(?:remember|recall)\b/;
 const ASK_PATTERNS: readonly RegExp[] = [
   // "remember" only as a request: at the start, after punctuation, or after a polite lead-in.
@@ -42,15 +46,28 @@ const ASK_PATTERNS: readonly RegExp[] = [
   /\bkeep in mind\b/,
   /\bdon'?t forget\b/,
   /\bmake (?:a |another )?(?:quick )?note\b/,
-  /覚えて|忘れないで|メモして/,
+  // 覚えて as a request (覚えて, 覚えておいて, 覚えててね), never 覚えてない ("I don't remember"),
+  // 覚えてる / 覚えてます ("I remember", or with a question mark "do you remember?").
+  /覚えて(?!る|ない|ません|ます)|忘れないで|メモして/,
   /记住|記住|别忘了|別忘了|记一下|記一下/,
 ];
 
 /** True when the message asks her to remember something. Negations and questions do not count. */
 export function askedToRemember(message: string): boolean {
   const text = message.toLowerCase().replace(/[’]/g, "'");
-  if (NEGATED_ASK.test(text) || ASKED_QUESTION.test(text)) return false;
+  if (NEGATED_ASK.test(text) || NEGATED_ASK_ZH.test(text) || ASKED_QUESTION.test(text)) {
+    return false;
+  }
   return ASK_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+/**
+ * True when the message asks her to remember, looking where his ask would be: anywhere in a
+ * short message, only at the head of a long one ("remember this: <paste>"). A "note that"
+ * inside pasted web text is not his request.
+ */
+function asksAtHead(message: string): boolean {
+  return askedToRemember(message.length > PASTE_CHARS ? message.slice(0, ASK_HEAD_CHARS) : message);
 }
 
 const CJK_CLASS = "\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\u30fc";
@@ -145,7 +162,7 @@ export function contentWords(text: string, addressTerms: readonly string[] = [])
 function countedMessages(ownerMessages: readonly string[]): string[] {
   return ownerMessages
     .slice(-OWNER_MESSAGES_KEPT)
-    .filter((message) => message.length <= PASTE_CHARS || askedToRemember(message));
+    .filter((message) => message.length <= PASTE_CHARS || asksAtHead(message));
 }
 
 function wordsOfAll(messages: readonly string[], addressTerms: readonly string[]): Set<string> {
@@ -212,19 +229,32 @@ export function classifyNoteProvenance(
   }
 
   const share = shareFound(noteWords, heard);
-  const asked = counted.slice(-2).some(askedToRemember);
+  const asked = counted.slice(-2).some(asksAtHead);
   return (asked && share >= TOLD_SHARE_ASKED) || share >= TOLD_SHARE_UNASKED
     ? "owner_direct"
     : "agent_inferred";
 }
 
+/** How a message with dropped or attached files begins (see `formatAttachedPrompt`). */
+const ATTACHED_HEAD = /^\[(?:Dropped|Attached) /;
+/** What `formatAttachedPrompt` sends as his request when he typed nothing with the files. */
+const DEFAULT_ATTACHED_BODY = "Please inspect the attached file(s) and help me with them.";
+
 /**
  * The part of a message that is his own: outside text that rides along with it (an element he
- * pointed at on screen, what she was saying aloud when he cut in) is taken out.
+ * pointed at on screen, what she was saying aloud when he cut in, the text read from a file he
+ * dropped) is taken out.
  */
 export function ownerWordsOf(text: string): string {
-  return text
+  const own = text
     .replace(/<pointed_element\b[^>]*>[\s\S]*?<\/pointed_element>/gi, " ")
     .replace(/^\s*\[Interrupted mid-sentence[^\n]*\]\s*\n?/i, "")
     .trim();
+  if (!ATTACHED_HEAD.test(own)) return own;
+  // `formatAttachedPrompt` puts the files first and what he typed last, trimmed, after a blank
+  // line; a file's own text may hold blank lines, so only what follows the last one is his.
+  // Earlier paragraphs of his own are lost with it, which errs toward "I gathered".
+  const lastBreak = own.lastIndexOf("\n\n");
+  const typed = lastBreak === -1 ? "" : own.slice(lastBreak + 2).trim();
+  return typed === DEFAULT_ATTACHED_BODY ? "" : typed;
 }

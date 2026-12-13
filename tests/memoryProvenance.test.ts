@@ -37,6 +37,10 @@ const FILLERS = [
 const PASTE = `remember this address: Captain's delivery address is 14 Elm Street Unit 9 Springfield. ${"lorem ipsum dolor sit amet ".repeat(24)}`;
 const PASTE_NO_ASK = PASTE.replace("remember this address: ", "");
 const PASTE_NOTE = "Captain's delivery address is 14 Elm Street Unit 9 Springfield";
+/** A paste with "note that" in its middle and no ask at its head: web text, not his request. */
+const PASTE_ASK_INSIDE = `${"lorem ipsum dolor sit amet ".repeat(12)}note that ${PASTE_NOTE}. ${"lorem ipsum dolor sit amet ".repeat(12)}`;
+/** A paste that ends with his ask: only the head is read, so it files "I gathered". */
+const PASTE_ASK_AT_END = `${PASTE_NO_ASK.trimEnd()}. Please remember this.`;
 
 const rows: Row[] = [
   // Dictated and "keep in mind".
@@ -157,6 +161,9 @@ const rows: Row[] = [
   // Pastes.
   [PASTE_NOTE, [PASTE_NO_ASK], undefined, undefined, AI],
   [PASTE_NOTE, [PASTE], undefined, undefined, OD],
+  // An ask counts in a long message only at its head (R20).
+  [PASTE_NOTE, [PASTE_ASK_INSIDE], undefined, undefined, AI],
+  [PASTE_NOTE, [PASTE_ASK_AT_END], undefined, undefined, AI],
   // Custom address terms.
   ["Boss's sister is Mira", ["my sister is Mira"], undefined, ["Boss"], OD],
   ["Boss's sister is Mira", ["my sister is Mira"], undefined, undefined, AI],
@@ -222,6 +229,11 @@ describe("classifyNoteProvenance table", () => {
 
   it("builds a paste longer than the paste limit", () => {
     expect(PASTE_NO_ASK.length).toBeGreaterThan(PASTE_CHARS);
+    expect(PASTE_ASK_INSIDE.length).toBeGreaterThan(600);
+    expect(PASTE_ASK_INSIDE.indexOf("note that")).toBeGreaterThan(120);
+    // The ask at its end is a real one: alone, it would count.
+    expect(askedToRemember(PASTE_ASK_AT_END)).toBe(true);
+    expect(askedToRemember(PASTE_ASK_INSIDE)).toBe(true);
   });
 
   it("keeps six messages", () => {
@@ -256,6 +268,8 @@ describe("askedToRemember", () => {
     "don't forget my dog is Biscuit",
     "make a note: call Sam",
     "覚えて",
+    "覚えておいて",
+    "覚えててね",
     "忘れないで",
     "メモして",
     "记住",
@@ -275,6 +289,17 @@ describe("askedToRemember", () => {
     "I remember that she said Mia",
     "did you remember that?",
     "",
+    // Japanese: "I don't remember", "no need to remember", "do you remember?".
+    "覚えてない",
+    "妹の名前、覚えてないの",
+    "覚えなくていいよ",
+    "覚えてる？",
+    "覚えてる?",
+    "妹の名前覚えてる？",
+    // Chinese: "don't remember", "don't note it".
+    "不要记住",
+    "不要记住这个",
+    "别记了",
   ])("is false for %j", (message) => {
     expect(askedToRemember(message)).toBe(false);
   });
