@@ -33,8 +33,9 @@ import {
  * what it would do first and wait for his OK, and that for a server she asks before even
  * looking. So: a task whose every step is provably read-only runs straight through;
  * otherwise she asks to look (servers), runs the read-only listings made from the commands
- * themselves, shows one summary, and runs only on his yes. The listings are run again after his yes: if what the
- * task would change grew while he read, he is asked again, up to a few times, then it stops.
+ * themselves, shows one summary, and runs only on his yes. The listings are run again after
+ * his yes: if what the task would change grew while he read, he is asked again, up to a few
+ * times, then it stops.
  */
 
 /** One failed run of a saved task, handed on so a later step can offer to repair it. */
@@ -349,7 +350,7 @@ export async function runSavedTask(
           stepId: step.id,
           exactAction: exactOf.get(step.id) ?? step.tool ?? step.id,
           preview: "none" as const,
-          // Only a provably read-only step carries the marker; any other says "no preview possible".
+          // Only a provably read-only step carries the marker; others say "no preview possible".
           ...(onlyLooks.has(step.id) ? { onlyLooks: true } : {}),
         },
       ];
