@@ -275,9 +275,12 @@ export function pathPositionBlanks(command: string): Set<string> {
   return found;
 }
 
-/** A command word that removes files: `rm`, `rmdir`, `unlink`, `shred`, `-delete`, or a Windows delete. */
+/**
+ * A command word that removes files: `rm`, `rmdir`, `unlink`, `shred`, `-delete` (or `\-delete`,
+ * which a POSIX shell runs as `-delete`), or a Windows delete.
+ */
 const DELETING_WORD =
-  /(?:^|[\s;|&(])(?:rm|rmdir|unlink|shred|Remove-Item|del|erase|rd)(?=[\s;|&)]|$)|(?:^|\s)-delete(?=\s|$)/i;
+  /(?:^|[\s;|&(])(?:rm|rmdir|unlink|shred|Remove-Item|del|erase|rd)(?=[\s;|&)]|$)|(?:^|\s)\\?-delete(?=\s|$)/i;
 
 /** Whether the command text deletes files (an `xargs rm` counts: the `rm` is a word of it). */
 export function commandDeletes(command: string): boolean {

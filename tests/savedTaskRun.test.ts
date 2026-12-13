@@ -272,6 +272,18 @@ describe("running a saved task", () => {
       expect(asks[1]?.detail).toMatch(/3 /);
       expect(deletions()).toHaveLength(1);
     });
+
+    it("takes an escaped -delete for a change, under the one high-impact OK (F3)", async () => {
+      const wf = await server("find /var/lib/vz/dump -name '*.zst' \\-delete");
+      answers.push(true, false);
+      const out = await runSavedTask(wf, {}, deps());
+      expect(out.ran).toBe(false);
+      expect(asks).toHaveLength(2);
+      expect(asks[1]).toMatchObject({ risk: "high-impact", rememberable: false });
+      expect(asks[1]?.detail).toMatch(/3 /);
+      expect(asks[1]?.detail).not.toContain("only looks");
+      expect(deletions()).toHaveLength(0);
+    });
   });
 
   // On Windows the gate reads this local POSIX listing by cmd.exe rules and asks first, by design.

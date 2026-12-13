@@ -4,8 +4,10 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { isReadOnlyCommand } from "../src/core/shell.ts";
+import { callOnlyLooks } from "../src/core/savedTaskJournal.ts";
 import {
   buildPreviewWorkflow,
+  commandDeletes,
   deriveStepPreview,
   formatPreviewSummary,
   pathPositionBlanks,
@@ -385,25 +387,39 @@ describe("her own way of writing a command (F4)", () => {
     );
   });
 
-  const derivesGroupedListing = (written: string): void => {
+  it.each([
+    "find '{{folder}}' \\( -name '*.tmp' -o -name '*.part' \\) -delete",
+    "find '{{folder}}' '(' -name '*.tmp' -o -name '*.part' ')' -delete",
+  ])("derives a listing, passing its own read-only check, for a grouped find: %s", (written) => {
     const out = derive(cmd(written));
     expect(out?.kind).toBe("listing");
     if (out?.kind !== "listing") return;
     expect(isReadOnlyCommand(String(out.args["command"]), false)).toBe(true);
     expect(String(out.args["command"])).toContain("-o -name '*.part'");
     expect(String(out.args["command"])).not.toContain("-delete");
-  };
-  const escapedGroup = "find '{{folder}}' \\( -name '*.tmp' -o -name '*.part' \\) -delete";
-  // Not on Windows: there the POSIX reading takes `\` as a path separator even with
-  // `windows: false` (parsePosixSimpleLine asks this PC, not the flag), so `\(` gets no listing.
-  it.skipIf(process.platform === "win32")(
-    `derives a listing, passing its own read-only check, for a grouped find: ${escapedGroup}`,
-    () => derivesGroupedListing(escapedGroup),
-  );
-  it.each(["find '{{folder}}' '(' -name '*.tmp' -o -name '*.part' ')' -delete"])(
-    "derives a listing, passing its own read-only check, for a grouped find: %s",
-    derivesGroupedListing,
-  );
+  });
+});
+
+describe("an escaped dash before -delete (F3)", () => {
+  // The remote shell takes the backslash off and runs `-delete`.
+  const escaped = "find '/x' -name '*.tmp' \\-delete";
+  it("is never a remote command that only looks, whatever this PC runs", () => {
+    expect(callOnlyLooks("remote", { action: "run", machine: "pve", command: escaped })).toBe(
+      false,
+    );
+  });
+  it("is seen as deleting, with a listing to preview it", () => {
+    expect(commandDeletes("find '{{folder}}' -name '*.tmp' \\-delete")).toBe(true);
+    expect(derive(remote("pve", escaped, "tidy"))?.kind).toBe("listing");
+  });
+  it("is refused by find's rule where a reading keeps the backslash", () => {
+    // cmd.exe keeps `\`: under Windows rules the word stays `\-delete`.
+    expect(isReadOnlyCommand("find . -name x \\-delete", true)).toBe(false);
+  });
+  it("leaves an escaped wildcard read-only by POSIX rules", () => {
+    // Only `\-` is refused, never every backslash. (Under Windows rules `\*` was never read-only.)
+    expect(isReadOnlyCommand("find . -name \\*.txt", false)).toBe(true);
+  });
 });
 
 describe("pathPositionBlanks (9j P1)", () => {

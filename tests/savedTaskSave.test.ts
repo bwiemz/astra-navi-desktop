@@ -495,18 +495,12 @@ describe("checkSaveDraft", () => {
       );
     });
 
-    const escapedGroup = "find '{{folder}}' \\( -name '*.tmp' -o -name '*.part' \\) -delete";
-    // Not on Windows: there the POSIX reading takes `\` as a path separator even with
-    // `windows: false` (parsePosixSimpleLine asks this PC, not the flag), so `\(` gets no listing.
-    it.skipIf(process.platform === "win32")(`accepts the grouped form: ${escapedGroup}`, () => {
-      expect(check(cmdDraft(escapedGroup))).toEqual({ ok: true });
+    it.each([
+      "find '{{folder}}' \\( -name '*.tmp' -o -name '*.part' \\) -delete",
+      "find '{{folder}}' '(' -name '*.tmp' -o -name '*.part' ')' -delete",
+    ])("accepts the grouped form: %s", (command) => {
+      expect(check(cmdDraft(command))).toEqual({ ok: true });
     });
-    it.each(["find '{{folder}}' '(' -name '*.tmp' -o -name '*.part' ')' -delete"])(
-      "accepts the grouped form: %s",
-      (command) => {
-        expect(check(cmdDraft(command))).toEqual({ ok: true });
-      },
-    );
 
     it("does not read -o inside a quoted pattern as an operator", () => {
       expect(check(cmdDraft("find '{{folder}}' -name '-o' -delete"))).toEqual({ ok: true });
