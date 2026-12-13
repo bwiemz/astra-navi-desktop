@@ -42,6 +42,10 @@ decisions G7 and G8 are on the coordination board.
     `runtime.ts`.
   - There are no value-import cycles across `src/core`, `src/daemon`, `src/main` and `src/shared`.
   - Every new `src` module is imported by production code (the unreferenced-modules test).
+    `interruptionHold.ts` (Task 1) gets its first production importer in Task 4, and
+    `interruptionPhrases.ts` (Task 2) in Task 6, so `tests/noUnreferencedModules.test.ts` is
+    expected to fail on those two names between those tasks. Do not add a stray import to quiet
+    it; Task 13's full check proves it green. [pre-flight F15]
 - **Strict TypeScript with `erasableSyntaxOnly`:** no parameter properties, enums or namespaces. Use
   closures or classes with plain fields, in the style of `src/core/turnBudget.ts`.
 - **Tests.**
@@ -50,8 +54,9 @@ decisions G7 and G8 are on the coordination board.
     work to land is fine; a `setTimeout` delay to wait time out is not.
   - Every `vi.waitFor` passes an explicit `timeout` below its own test's limit: at most `4_000` in
     an in-process test, since the test limit on Linux is 5 s. The default 1 s is too tight on a
-    loaded runner. The two real-socket tests in Task 11 set their own test limit, copied from
-    `tests/desktopDaemonAttach.test.ts`, and may wait up to ~20 s inside it. [G9, adbb97]
+    loaded runner. The two real-socket tests in Task 11 set an explicit per-test limit of `30_000`
+    (the third argument of `it`; `tests/desktopDaemonAttach.test.ts` sets none, so the 5 s default
+    would apply) and keep every wait there at or under `20_000`. [G9, adbb97; pre-flight F4]
   - A test that changes config (mute, listening, hands-off) waits on the save, never on time, and
     its cleanup awaits the save before removing the temp folder: `await config.whenSaved()` if
     `ConfigStore.whenSaved()` is on the branch (63c502's settings-flake fix to main brings it to
@@ -83,7 +88,8 @@ decisions G7 and G8 are on the coordination board.
     `addressed` stays wordless.
 - **Pinned values** (named constants, exported where tests read them):
   - `HOLD_IDLE_LIMIT_MS = 3_000`, `HOLD_CALLED_LIMIT_MS = 10_000`, `HOLD_CAP_MS = 45_000`;
-  - `INTERRUPTION_MARK = "[when he cut in]"`;
+  - `INTERRUPTION_MARK = "[when you were interrupted]"` (neutral and constant, like `[your notes]`;
+    pre-flight F11);
   - `RECORD_REQUEST_MAX = 400`, `RECORD_SAID_MAX = 600`, `RECORD_RESULT_MAX = 120`,
     `RECORD_CUT_RESULT_MAX = 600`, `RECORD_CALLS_MAX = 12`;
   - pill label `Paused, listening`;
@@ -228,7 +234,9 @@ The behaviour this signature does not determine:
 
 The matching algorithm, shared by both functions:
 1. Lowercase the text, drop commas and collapse whitespace.
-2. Strip trailing `.`, `!`, `?`, `…` and spaces, then strip one trailing ` please`.
+2. Strip trailing `.`, `!`, `?`, `…` and spaces, then strip trailing tokens in any order, each at
+   most once: ` please`, ` thanks` or ` thank you`, and her name (only when `herName` is given).
+   [pre-flight F20]
 3. Strip leading tokens in any order, each at most once: her name (only when `herName` is given),
    `please` and `just`.
 4. The rest must equal a phrase exactly.
@@ -239,7 +247,8 @@ The matching algorithm, shared by both functions:
   - `work phrases match the whole utterance`:
     - true: "keep working", "Keep going.", "carry on!", "go on", "continue", "go ahead", "please
       keep working", "Astra, keep working please" (herName "Astra"), "just keep going", "Astra just
-      carry on", "please just continue…";
+      carry on", "please just continue…", "carry on, Astra" (herName "Astra"), "keep going
+      thanks", "Astra keep going, thank you";
     - false: "keep working, and remember the port is 8080", "keep working on the email", "carry on
       with that", "yes carry on", "finish it", "do it", "go", "", "don't keep going".
   - `speech phrases match only stop reading and stop talking`:
@@ -367,7 +376,9 @@ What `holdForWords` does (pinned order; the first match wins):
 2. If `activeTaskId` starts with `queue:` → `"none"`.
 3. If `!answerIsHis` → `this.interrupt()` → `"interrupted"`.
 4. If already held → `"held"`, with no second hold.
-5. If `turnBudget?.isStopped()` or `currentMessage?.wrapUp` → `"none"`.
+5. If `turnBudget?.isStopped()`, or `currentMessage` cannot start a tool call
+   (`offersNoTools(currentMessage)`, which covers a wrap-up and an empty retry after a tool ran)
+   → `"none"`. [pre-flight F5]
 6. Otherwise create a hold with `deps.holdTimers`, then:
    - `denyAllPending()` (Task 5 adds the reason);
    - pause the budget it captures (`turnBudget?.pause()`);
@@ -382,8 +393,9 @@ Across segments:
 - At each segment start, if the brain is held, the new segment's signal is linked in place of the
   old one.
 - The hold settles `turn-ended` just before the trace write, and again in `finally` as a safety net,
-  unless `backlog[0]` is a `correction` that is not `wrapUp`. Only this answer unshifts corrections,
-  so one at the front belongs to it.
+  unless `backlog[0]` is a `correction` that can still start a tool call
+  (`!offersNoTools(backlog[0])`; the spec settles `turn-ended` when the next segment cannot).
+  Only this answer unshifts corrections, so one at the front belongs to it. [pre-flight F5]
 - `interrupt()` and the aborting branch of `cancelTask` call `wordsHold?.settle("aborted")` before
   `abort()`. This covers the gap between segments; `dispose`, `newConversation` and
   `forgetLastTurn` reach it through `interrupt()`.
@@ -414,7 +426,7 @@ Where calls wait:
     - `releaseHold("no-words")` → B runs, and A's result is in `traces[0].calls`.
   - `the button, phone /stop or the fast stop during the hold aborts at once, with no wait left pending` (c):
     - held while the script awaits B's wrapper, for each of `interrupt()` and
-      `cancelTask(activeTaskId)`;
+      `cancelTask("default")` (the task id of a plain `send`; `activeTaskId` is private);
     - the hold settles `aborted`;
     - B's handler body never ran, and the script's await of B settled rather than hanging;
     - `timers.active()` is 0.
@@ -423,8 +435,14 @@ Where calls wait:
   - `a second barge-in while held makes no second hold` (e): the second call returns `"held"`, and
     there is exactly one `hold held` event.
   - `the hold carries into a queued correction segment, and no tool call starts there before the settle`.
-    Make the second segment with the empty-reply retry used by
-    `carries the budget into the retry of an empty reply…` (`tests/turnBudgetBrain.test.ts:281`).
+    Make the second segment with the follow-through correction route of
+    `makes her do what she said was under way…` (`tests/followThrough.test.ts` ~132): segment 1
+    says "Remembering that now" without calling a tool, which queues a correction that still offers
+    tools. Budgets off. (An empty-reply retry after a tool ran offers no tools, so it cannot carry a
+    hold.) [pre-flight F6]
+  - `the hold does not carry into a segment that cannot start a tool call: it settles turn-ended`:
+    segment 1 calls a tool and returns empty, which queues the tool-free retry; held during segment
+    1 → `hold settled turn-ended` before the retry runs. [pre-flight F5]
   - `the budget does not run while held`: with budgets on, hold, advance the budget clock 60_000,
     release, then a call within budget gets "go".
   - `holdForWords results`:
@@ -469,7 +487,8 @@ Where calls wait:
 - [ ] **Step 2: Run** the three files. They must FAIL.
 - [ ] **Step 3: Implement** as specified above.
 - [ ] **Step 4: Run** the three files plus `tests/turnBudgetBrain.test.ts`, `tests/followThrough*.test.ts`,
-  `tests/savedTaskRun.test.ts` and `tests/agentTools*.test.ts` (all PASS). Then typecheck and lint.
+  `tests/savedTaskRun.test.ts`, `tests/gate.test.ts` and `tests/offMachineGate.test.ts` (all PASS;
+  pre-flight F18). Then typecheck and lint.
 - [ ] **Step 5: Commit.** First refresh the README counts. Subject:
   `feat(8b): a barge-in holds her work instead of throwing it away`.
 
@@ -529,8 +548,9 @@ keep returning plain `"deny"`.
     reason "he spoke over the question".
   - `a spoken-over question does not count as declined for the same way`: right after the release,
     the same call is asked again, not refused as already declined.
-  - `a question opened during the hold is denied when his words become an edit turn`: a running
-    workflow's `approveStep` opens a question while held; `send("use the other folder")` (Task 6) →
+  - `a question opened during the hold is denied when his words become an edit turn`: a rig tool
+    started before the hold awaits a deferred and then calls `host.ask(...)`, so the question opens
+    while held (`scriptedBrain` has no workflow runner) [pre-flight F14]; `send("use the other folder")` (Task 6) →
     `permission-resolved allowed:false`. Mark this case `it.todo` until Task 6, which turns it on.
   - `a plain deny still reads as he said no`: there is no regression to `DECLINED`.
 - [ ] **Step 2: Run** the file. It must FAIL.
@@ -569,9 +589,12 @@ keep returning plain `"deny"`.
   - **Work phrase** (`isWorkPhrase(words, this.herName())`): `settle("words")`, then
     `options.ticket?.settle("finished")`, enqueue nothing, return `true`.
   - **Anything else (edit)**, in this order:
-    1. `dropWaiting((m) => !m.event || m.continuation === true)`.
-    2. Remove queued `correction` segments without settling a ticket; their ticket is the held
-       answer's and settles at its `finishReply`.
+    1. `dropWaiting((m) => !m.event && !m.correction)`: his queued messages only; their tickets
+       settle `"dropped"`. Never `interrupt()`'s predicate, which also drops continuation segments
+       and would settle the held answer's ticket `"dropped"`, so an attached `chat.send` caller
+       would get an error for an answer that was edited. [pre-flight F3]
+    2. Remove every queued `correction` segment (continuation segments included) without settling a
+       ticket; their ticket is the held answer's and settles at its `finishReply`.
     3. `denyAllPending()`.
     4. `settle("edit")`.
     5. `backlog.unshift({ …the message send() builds, interruption: true, taskId: options.taskId ?? this.activeTaskId })`.
@@ -622,8 +645,11 @@ keep returning plain `"deny"`.
 ### Task 7: The interruption record and the prompt rule
 
 **Files:**
-- Create: `src/core/interruptionRecord.ts`. It is pure and imports only `type { TracedCall }` from
-  `./trace.ts`.
+- Create: `src/core/interruptionRecord.ts`. It is pure. It imports `type { TracedCall }` from
+  `./trace.ts` and `{ cutWhole, oneLine }` from `./turnBudget.ts` (no cycle: turnBudget imports only
+  `unseen.ts`). `doneLine` moves here from brain.ts (~558), exported, and brain.ts imports it, so 7b's
+  done list and the record share one formatter, including its invisible-character stripping.
+  [pre-flight F8]
 - Modify: `src/core/brain.ts`:
   - `turnAsk` (it grows `calls`, `shown`, `readUnsaved`, `readLocalOnly` and `readOutside`);
   - new `inFlight` and `cutCall` fields;
@@ -644,7 +670,7 @@ keep returning plain `"deny"`.
 **Interfaces:**
 - Produces:
   ```ts
-  export const INTERRUPTION_MARK = "[when he cut in]";
+  export const INTERRUPTION_MARK = "[when you were interrupted]";
   export const RECORD_REQUEST_MAX = 400;
   export const RECORD_SAID_MAX = 600;
   export const RECORD_RESULT_MAX = 120;
@@ -661,6 +687,8 @@ keep returning plain `"deny"`.
     readOutside: boolean;
     offMachine: boolean;              // the edit turn's route leaves this PC
     nameOnly: ReadonlySet<string>;    // NEVER_SAVED ∪ LOCAL_ONLY_RESULT_TOOLS
+    addressLine?: (line: string) => string; // applied to the fixed lines only; brain passes
+                                            // (l) => replaceInternalCaptain(l, userAddress)
   }
   export function buildInterruptionRecord(input: InterruptionRecordInput): string;
   ```
@@ -678,11 +706,13 @@ keep returning plain `"deny"`.
       → `- remember: saved [<id>]`. These are the heads `agentTools.ts` writes for a note she saved,
       refreshed or corrected; `formatMemory` puts the id right after the head.
     - `/^Kept what .{1,80}? told you; your reading is on the review list\./` (the `held` correction
-      outcome: she saved nothing, and the id there is his kept note) → `- remember: held for his
-      review`, with no id.
+      outcome: she saved nothing, and the id there is his kept note) → `- remember: held for their
+      review`, with no id (neutral wording, pre-flight F11).
     - Anything else, including a head whose id is not 8 lowercase hex characters (an imported or
       synced note can carry another id), → plain `- remember`.
     Nothing else of the result appears.
+  - `request`, `said` and every result go through `oneLine` before clipping, so the layout stays
+    one line per entry and invisible characters are stripped. [pre-flight F8]
   - A tool in `nameOnly` shows its name and status only.
   - **The Done list** shows outcomes `done` and `failed`, the second marked ` (failed)`.
   - Outcomes `declined` and `refused` go on a separate "Not run" line, never under Done.
@@ -694,13 +724,16 @@ keep returning plain `"deny"`.
 - Exact layout. Lines are joined with `\n`, and the block starts with `\n\n` so that `withoutTails`
   cuts it:
   ```text
-  [when he cut in] Your own notes on the answer he cut in on. Only the request line is his words.
-  His request, as he said it: "<request>"
+  [when you were interrupted] Your own notes on the answer Captain cut in on. Only the request line is their words.
+  Captain's request, as they said it: "<request>"
   What you had said so far (your words, not proof that anything was done): "<said>" | <saidWithheldNote>
   Done (only these really happened): nothing yet | then one "- tool[ (failed)][: result]" per line
   Not run (not approved or refused): tool, tool          ← only when there are any
-  Was running when he cut in, and may have partly happened: - tool[: result]   ← only with a cut call
+  Was running when Captain cut in, and may have partly happened: - tool[: result]   ← only with a cut call
   ```
+  The fixed text of each line goes through `addressLine` before the quoted values are inserted, so
+  his own words, her said text and results are never rewritten. Prompt text says "Captain" and
+  "they", never "he" (Global Constraints). [pre-flight F11]
 - Brain state:
   - `turnAsk` gains `calls`, `shown`, `readUnsaved`, `readLocalOnly` and `readOutside`.
   - These accumulate in each segment's `finally`, before `finishReply`:
@@ -751,7 +784,7 @@ keep returning plain `"deny"`.
     [a1b2c3d4] …` and `Corrected: [a1b2c3d4] …` each give `- remember: saved [a1b2c3d4]`.
   - `a held correction shows no id and never says saved` [G9, 3a98d3]: result
     `Kept what Captain told you; your reading is on the review list. [b2c3d4e5] (fact, you told me, 2026-12-13) …`
-    → the line is exactly `- remember: held for his review`, and neither "b2c3d4e5" nor "saved"
+    → the line is exactly `- remember: held for their review`, and neither "b2c3d4e5" nor "saved"
     appears.
   - `a Saved reply with a non-hex id and a hex similar-note id shows no id`: result
     `Saved [imported-note] (fact, …) … A similar note is already there: [c3d4e5f6] …` → plain
@@ -759,19 +792,25 @@ keep returning plain `"deny"`.
   - `what she said is replaced after an unsaved read, and after a local-only read on an off-machine route`.
   - `the cut call may have partly happened, and a stopped workflow's own text is quoted`.
   - `more calls than the limit end with a count of the rest`.
-  - `old history drops the record`: `trimOldResults([...items with a record block], 0, [INTERRUPTION_MARK])`
-    leaves the user text without the block.
+  - `old history drops the record`: two exchanges, each with a record block;
+    `trimOldResults(items, 1, [INTERRUPTION_MARK])` leaves the older exchange's user text without
+    the block and the newest one with it. (`recent = 0` trims nothing.) [pre-flight F10]
 
   `tests/interruptionRecordBrain.test.ts`:
   - `the edit turn carries the record, covering done calls and said text from all segments, and the cut call`:
-    - segment 1 calls A (done) and returns empty, which queues the retry segment;
+    - segment 1 calls A (done) and then queues a second segment that still offers tools: use the
+      follow-through correction route (`tests/followThrough.test.ts` ~111/~132) or a step-limit
+      continuation (`maxToolSteps`), whichever lets segment 1 run A first. An empty-reply retry
+      after a tool ran offers no tools, so segment 2 could not call B or C. Keep every assertion.
+      [pre-flight F1]
     - segment 2 says "Looking now." and calls B (done), then C, which hangs;
     - hold; send "use the other folder"; C ends with the abort and reports failed;
     - the next prompt has A and B under Done, C under "Was running", and "Looking now." in the said
       line.
   - `a false "I've saved it" in an earlier segment's said text does not appear as done`. Produce the
-    correction segment by the false-claim route of
-    `an obeyed decline followed by a false claim…` (`tests/turnBudgetBrain.test.ts:511`).
+    correction segment by the follow-through false-claim route (`tests/followThrough.test.ts` ~132,
+    "Remembering that now"), with budgets off. The `turnBudgetBrain.test.ts:511` route is a wrap-up
+    with the budget stopped, where `holdForWords` returns `"none"`. [pre-flight F6]
   - `local-only and tainted results stay out of the record`. Use a tool from
     `LOCAL_ONLY_RESULT_TOOLS` that the rig offers, plus an outside read that sets the taint.
   - `an edit while the running call ignores the abort starts only after the old answer ended, and the record lists what finished`
@@ -860,6 +899,14 @@ as it is.
     stripper holds text, the timeline is not empty, or `endReply` has not been called. Then it does
     `stop()` and clears `paused` and the kept items.
   - **`stop()`, `say()` and `rest()`** never report unspoken text.
+  - **The paused state** [pre-flight F17]:
+    - `quiet` reads false while paused, so idle-memory release never unloads the voice engine during
+      a hold and a resume is not slow;
+    - `stop()` clears `paused` and the kept items, so `say()` (a voice change) and `discardRest()`
+      both inherit that;
+    - `pauseForBargeIn` while already paused returns `null` and changes nothing.
+    Tests: `quiet is false while paused`, `stop clears the pause and the kept sentences`, and `a
+    second pause while paused returns null and keeps the first snapshot`.
   - **`beginReply`** sets the current reply id and resets `seq` and the reply-ended flag.
 
 - [ ] **Step 1: Write the failing tests**:
@@ -907,8 +954,12 @@ Task 10 swaps that call.
   - the listener wiring (~1640-1680);
   - `setMuted` (~1721);
   - `onBrainEvent` (~1773): thinking and idle.
-- Test: `tests/voiceInterruptionSpeech.test.ts`, new. Copy `standaloneVoice()` and `cutHerOff()` from
-  `tests/voiceStopAfterBargeIn.test.ts`.
+- Test: `tests/voiceInterruptionSpeech.test.ts`, new. Copy only the construction in `standaloneVoice()`
+  from `tests/voiceStopAfterBargeIn.test.ts`, and give its `vi.waitFor` an explicit `timeout: 4_000`.
+  Do not copy `cutHerOff()`: it sleeps 25 ms and calls `speaker.interrupt()` directly, so it would
+  bypass the pause and the hold. Write a `bargeIn()` helper instead that sets the speaker playing and
+  drives the listener's `onBargeIn`/`onSpeechStart` callbacks, so the real
+  `triggerSpeechInterruption` runs. [pre-flight F9]
 - Test: `tests/listenerEndedWithoutWords.test.ts`, new. Copy the `new Listener({...})` setup from
   `tests/voiceBargeInWiring.test.ts:119`, and drive frames with `listener.evaluateScoredFrame(frame, p)`.
   STT is a stub `multilingualAsrClient: { transcribePcm: async () => ({ text }) }`.
@@ -939,7 +990,10 @@ Task 10 swaps that call.
     `"not-for-her"`.
   - **A bare wake word** keeps the pause and the snapshot, and returns `"called"`.
   - **Speech phrases.** After the wake handling and before `deps.hearing?.begin`, the check is
-    `(speakerPlaying || speaker?.paused) && isSpeechPhrase(said, displayName)`. When it matches:
+    `(speakerPlaying || speaker?.paused) && isSpeechPhrase(said, shortName)`, where `shortName` is the
+    same resolved name the wake handling uses (never the raw `displayName`, which defaults to `""`
+    while the brain's `herName()` gives "Astra"). Add a case with the default character: "Astra,
+    stop reading" is taken here and never sent to the brain. [pre-flight F16] When it matches:
     `stopSpeaking()`, then `answeredWithoutBrain(said)`, then return `"speech-phrase"`. It is never
     sent to the brain.
   - **Any other routed utterance:** `if (speaker?.paused) stopSpeaking()` right after the speech-phrase
@@ -949,6 +1003,9 @@ Task 10 swaps that call.
   - **`status thinking`:** `stopSpeaking()` as today, which discards and names the old reply. After
     `speakThisReply` is computed, call `speaker.beginReply(speakThisReply ? event.reply ?? null : null)`.
   - **Idle status:** `speaker.endReply()` always, plus the existing `end()`.
+  - **`reply-end`:** `speaker.endReply()` as well, since every segment ends with one. A segment then
+    counts as unspoken only when text really remained. Test: `a finished segment followed by a
+    correction segment sends no unspoken`. [pre-flight F13]
   - **The speaker** gets `onUnspoken: (reply) => sendVoice({ type: "unspoken", reply })`.
   - **The barge prefix** keeps its format. `heardText` has its whitespace collapsed to single spaces
     when the prefix is built, so it stays one line, which `ownerWordsOf` relies on.
@@ -1001,9 +1058,10 @@ Task 10 swaps that call.
   - the listener wiring;
   - `onBrainEvent`: the `hold` events.
 - Modify: `src/main/index.ts`, the embedded deps beside `interruptBrain()` (~2384).
-- Test: `tests/voiceInterruptionHold.test.ts`, new. Copy `standaloneVoice()` and
+- Test: `tests/voiceInterruptionHold.test.ts`, new. Copy the construction in `standaloneVoice()` and
   `attachedVoice({ stopAttachedTask, hasPendingApproval })` from
-  `tests/voiceStopAfterBargeIn.test.ts`. `holdBrain` is a fake that returns a deferred, to model a
+  `tests/voiceStopAfterBargeIn.test.ts`, with an explicit `timeout: 4_000` on every `vi.waitFor`, and
+  reuse Task 9's `bargeIn()` helper (never `cutHerOff()`). [pre-flight F9] `holdBrain` is a fake that returns a deferred, to model a
   `chat.hold` still in flight.
 
 **Interfaces:**
@@ -1141,6 +1199,7 @@ The handler **can** see the `chat.hold` connection close. `DaemonRpcContext.sign
   ): Promise<{ reply: string; dryRun: boolean } | null>;
   export interface ChatHoldHandlerDeps {
     getBrain(): Brain | null;
+    getSpatialBinder(): SpatialContextBinder | null; // as createCompanionHandlers has it [pre-flight F12]
     sendChat(input: ChatSendInput, onEvent?: (event: string, params: unknown) => void): Promise<ChatSendResult>;
     handleFastVoiceUtterance(text: string, options: { source: "voice" | "phone"; dryRun: boolean;
       onAudioFrame?: (frame: FastVoiceAudioFrame) => void }): Promise<FastVoiceCommandResult>;
@@ -1165,13 +1224,21 @@ The handler **can** see the `chat.hold` connection close. `DaemonRpcContext.sign
     3. When spoken, `answerFastVoiceFirst` runs. On a match, it calls
        `brain.releaseHold("answered-here")` unless `parseFastVoiceCommand(text)?.kind === "stop"`,
        and returns the fast reply.
-    4. Otherwise it calls `outcome = brain.holdSettleFor(text)`, then **in the same tick**
+    4. Otherwise, re-check `brain.isHeldForWords()`: the fast path is awaited, and the hold may
+       have settled meanwhile (the limit, the cap, or another client's release). If it is no longer
+       held, fall back to `deps.sendChat(input, emit)`, so the turn gets its task id, ticket and
+       queue slot. Test: `a hold that settles while the fast path runs falls back to the queued
+       path` (a fast path that resolves after `timers.advance(3_000)`). [pre-flight F7]
+       If still held, it calls `outcome = brain.holdSettleFor(text)`, then **in the same tick**
        `brain.send(text, { spoken, vocalTone, vocalToneConfidence, away, dryRun, cloudConsent, cloudConsentTarget, allowHistoryTransfer })`.
        That call has no `taskId`, no `ticket` and no `setActiveTask`.
        - **`pointerContext` is honoured exactly as on the queued path.** Move `sendChat`'s pointer
          formatting (runtime.ts ~4945-4955: `formatRawPointerContext` / `binder.formatForPrompt`) into
          a helper in `chatHoldHandlers.ts` that both paths call, and append its result to `text` before
-         `holdSettleFor`/`send`. A deictic edit typed by another client then keeps what he pointed at.
+         `holdSettleFor`/`send`. The helper uses `deps.getSpatialBinder()` and falls back to a fresh
+         binder only when that is `null`, exactly as runtime does, so the excluded-window list still
+         applies. Test: `an excluded window gives no pointer text on the held path`.
+         [pre-flight F12] A deictic edit typed by another client then keeps what he pointed at.
          (Desktop voice already carries `<pointed_element>` in the text.)
        - `modelOverride` is ignored on the held path: the edit turn runs on the held answer's route.
        - Add a test: `a held chat.send with pointerContext keeps the pointed element in the edit turn`.
@@ -1222,9 +1289,9 @@ The handler **can** see the `chat.hold` connection close. `DaemonRpcContext.sign
     no `ctx.signal`, then `timers.advance(45_000)` → settled `cap`.
   - `chat.holdListener and chat.releaseHold refuse values outside their lists`.
 
-  `tests/attachedInterruptionHold.test.ts`. Each test sets its own test limit, copied from
-  `tests/desktopDaemonAttach.test.ts`, and its `vi.waitFor` timeouts stay under it (up to ~20 s).
-  The fake endpoint holds only requests that contain `USER-HOLD` and not `[when he cut in]`: the
+  `tests/attachedInterruptionHold.test.ts`. Each test sets an explicit limit of `30_000` (the third
+  argument of `it`), and its `vi.waitFor` timeouts stay at or under `20_000`. [pre-flight F4]
+  The fake endpoint holds only requests that contain `USER-HOLD` and not `INTERRUPTION_MARK`: the
   record quotes "USER-HOLD", so without that exclusion the edit turn's own request would be held
   too. [G9, adbb97]
   - `barge-in, chat.hold, then chat.send with edit words while held: the edit turn runs with a record`:
@@ -1233,8 +1300,9 @@ The handler **can** see the `chat.hold` connection close. `DaemonRpcContext.sign
       `chat.hold`: before `brain.send` has started the turn, `holdForWords` returns `"none"`;
     - `chat.hold` → `"held"`;
     - `chat.send "no, the other folder"` → `held: "edit"`;
-    - the next request the fake endpoint gets contains `[when he cut in]` and
-      `His request, as he said it: "USER-HOLD list my notes"`;
+    - the next request the fake endpoint gets contains `INTERRUPTION_MARK` and
+      `request, as they said it: "USER-HOLD list my notes"` (the line's head depends on the
+      address setting) [pre-flight F11];
     - the events arrive in the order `hold held`, `hold settled edit`;
     - this asserts order, never milliseconds.
   - `closing the connection that sent chat.hold settles it link-closed`: a second client calls
@@ -1290,10 +1358,17 @@ The handler **can** see the `chat.hold` connection close. `DaemonRpcContext.sign
   - `words` removes the entries in both lists with `at >= heldSince`, which is the consumed work
     phrase;
   - `edit` keeps only the entries with `at >= heldSince`, because the brain dropped the older
-    queued ones;
+    queued ones. Attached, it changes nothing: the daemon keeps queued `chat.send`s on an edit,
+    so their captions must stay. [pre-flight F19]
   - every other outcome changes nothing.
 - Renderer state:
   - `held` and `heldSince` are set from `hold` events, and `held` is cleared on `status idle`;
+  - after a `hold settled edit`, the next `status thinking` calls `finishEntry()` first when
+    `entryInProgress` exists: no `status idle` comes between the aborted answer and the edit turn,
+    so without this the interrupted reply never gets a log element and its "Not read aloud" mark has
+    nowhere to go. Only after an edit, so other logging is unchanged. Page test: `an edited reply is
+    logged and carries the mark`: thinking r1, text, `hold held`, `hold settled edit`, `unspoken r1`,
+    thinking r2 (no idle) → r1's `.log-her` exists and holds the mark. [pre-flight F2]
   - `entryInProgress.replyId = event.reply`;
   - the `.log-her` element gets `dataset.replyId`;
   - `unspokenReplies: Set<string>` is capped at the newest 50.
@@ -1359,8 +1434,9 @@ The handler **can** see the `chat.hold` connection close. `DaemonRpcContext.sign
   - voice satellites keep the old behaviour;
   - approvals are still answered only by a click or the phone;
   - there is no Turn X-Ray row for pauses yet, though the trace records them.
-- [ ] **Step 2: Fill in the spec's "Decisions made while building"** from the decision list in the
-  plan hand-off. One line each.
+- [ ] **Step 2: Fill in the spec's "Decisions made while building"** from the SDD ledger's rulings
+  (`.superpowers/sdd/2026-12-13-interruption-edit/progress.md`, including the pre-flight rulings).
+  One line each.
 - [ ] **Step 3: Full check:**
   - `node scripts/check-doc-counts.mjs --write`, then `node scripts/check-doc-counts.mjs`;
   - `npm run typecheck`;
