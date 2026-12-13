@@ -187,6 +187,50 @@ describe("MissionInboxStore", () => {
     expect(inbox.snapshot().activeObjective?.status).toBe("running");
   });
 
+  function renderCard(): ApprovalCard {
+    return {
+      id: "approval_card_early_0001",
+      mission: "Render",
+      missionId: "m-render",
+      step: 1,
+      steps: 1,
+      title: "Run blender",
+      where: "this PC",
+      command: "blender --background scene.blend",
+      reason: "Render frame",
+      askedAt: new Date().toISOString(),
+    };
+  }
+
+  // The daemon offers a step's question to the inbox and takes it down when it is answered,
+  // without waiting for either to be saved. A phone can answer within milliseconds.
+  it("takes down a step's question answered while the task it belongs to is still being saved", async () => {
+    const dir = await tempDir("astra-mission-inbox-early-answer-");
+    const inbox = new MissionInboxStore({ file: join(dir, "inbox.json") });
+
+    const offered = inbox.syncFromApprovalCard(renderCard());
+    const cleared = inbox.clearDecision(renderCard().id);
+    await offered;
+
+    await expect(cleared).resolves.toBe(true);
+    expect(inbox.snapshot().nextDecision).toBeNull();
+  });
+
+  it("does not return from flush while a step's question it was given is still unsaved", async () => {
+    const dir = await tempDir("astra-mission-inbox-flush-question-");
+    const file = join(dir, "inbox.json");
+    const inbox = new MissionInboxStore({ file });
+
+    const offered = inbox.syncFromApprovalCard(renderCard());
+    await inbox.flush();
+
+    const saved = JSON.parse(await readFile(file, "utf8")) as {
+      items: { nextDecision: { approvalId?: string } | null }[];
+    };
+    expect(saved.items[0]?.nextDecision?.approvalId).toBe(renderCard().id);
+    await offered;
+  });
+
   it("renders the Mission Inbox card inside desktop Mission Control and wires Where were we? / Stop that / Undo that", async () => {
     const dir = await tempDir("astra-mission-inbox-ui-");
     const inbox = new MissionInboxStore({ file: join(dir, "inbox.json") });
