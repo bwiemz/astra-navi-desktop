@@ -4,7 +4,7 @@ import {
   buildPreviewWorkflow,
   deriveStepPreview,
   formatPreviewSummary,
-  pathPositionBlanks,
+  pathBlankPlatforms,
   previewFigures,
   runPreviewListings,
   type ListingSummary,
@@ -54,6 +54,8 @@ export interface RunSavedTaskDeps {
   onVisualTaint?: ExecuteWorkflowOptions["onVisualTaint"];
   onFailure?: (failure: SavedTaskFailure) => void;
   dryRun?: boolean;
+  /** Whether a local command runs under Windows rules (default: this PC). A remote one never does. */
+  windows?: boolean;
   /** False when a question cannot be put to anyone (away, phone unreachable): nothing that needs an OK is then started. */
   canAsk?: () => boolean;
   /** Reads the task again, so what runs is what is on disk now, not what was listed earlier. */
@@ -129,22 +131,13 @@ function blankTooLong(wf: WorkflowSpec, params: Readonly<Record<string, unknown>
 function blankNotFullPath(
   wf: WorkflowSpec,
   params: Readonly<Record<string, unknown>>,
+  windows: boolean | undefined,
 ): string | null {
-  const pathBlanks = new Set<string>();
-  for (const step of wf.steps) {
-    const tool = step.tool ?? "run_command";
-    const command = step.args["command"] ?? step.command;
-    const runs =
-      tool === "run_command" ||
-      (tool === "remote" && (step.args["action"] ?? step.action) === "run");
-    if (runs && typeof command === "string") {
-      for (const name of pathPositionBlanks(command)) pathBlanks.add(name);
-    }
-  }
+  const pathBlanks = pathBlankPlatforms(wf.steps, windows);
   for (const p of wf.params) {
     if (p.type !== "string" || !pathBlanks.has(p.name)) continue;
     const value = Object.hasOwn(params, p.name) ? params[p.name] : p.defaultValue;
-    if (typeof value === "string" && !isFullPath(value)) {
+    if (typeof value === "string" && !isFullPath(value, pathBlanks.get(p.name))) {
       return `the value for "${p.name}" must be a full path, like ${p.example ?? EXAMPLE_FULL_PATH}, not "${value}".`;
     }
   }
@@ -191,7 +184,7 @@ export async function runSavedTask(
   }
   const tooLong = blankTooLong(wf, given);
   if (tooLong) return notRun(tooLong);
-  const notFull = blankNotFullPath(wf, given);
+  const notFull = blankNotFullPath(wf, given, deps.windows);
   if (notFull) return notRun(notFull);
 
   // Checks every blank against its pattern before anything runs, and says what each step does.

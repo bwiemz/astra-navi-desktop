@@ -694,6 +694,38 @@ describe("a blank that fills a path must be a full path (9j P1)", () => {
     expect(ran).toEqual([]);
   });
 
+  it("refuses a drive path on Linux and accepts it for a local step on Windows", async () => {
+    const wf = await savedCleanup();
+    const value = "C:/Users/brandon/Downloads";
+    expect(
+      notRunReason(await runSavedTask(wf, { folder: value }, deps({ windows: false }))),
+    ).toMatch(/must be a full path/);
+    expect((await runSavedTask(wf, { folder: value }, deps({ windows: true }))).ran).toBe(true);
+  });
+
+  it("refuses a drive path for a remote step, even on Windows", async () => {
+    did("remote", { action: "run", machine: "pve", command: "uptime" }, OUTSIDE);
+    const wf = await saveTask(
+      cleanup({
+        name: "Prune remote",
+        params: [{ name: "folder", type: "string", description: "Where", example: "/srv/x" }],
+        steps: [
+          {
+            tool: "remote",
+            args: {
+              action: "run",
+              machine: "pve",
+              command: "find '{{folder}}' -name '*.zst' -delete",
+              why: "prune",
+            },
+          },
+        ],
+      }),
+    );
+    const out = await runSavedTask(wf, { folder: "C:/x" }, deps({ windows: true }));
+    expect(notRunReason(out)).toMatch(/must be a full path/);
+  });
+
   it("refuses a value with a leading space", async () => {
     const wf = await savedCleanup();
     expect(notRunReason(await runSavedTask(wf, { folder: ` ${folder}` }, deps()))).toMatch(

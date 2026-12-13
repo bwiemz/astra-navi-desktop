@@ -26,13 +26,14 @@ export function isWholeRootValue(value: string): boolean {
 }
 
 /**
- * Whether a path is written in full: from `/`, or from a drive (`C:\`, `C:/`) or `\\` on
- * Windows. `~` is not: inside the single quotes a blank sits in, the shell does not expand it,
+ * Whether a path is written in full: from `/`; and, only where the command runs under
+ * Windows rules (`windows`), from a drive (`C:\`, `C:/`) or `\\`. On Linux, and on any remote
+ * machine, `C:/x` is a relative path. `~` is not: inside the single quotes a blank sits in, the shell does not expand it,
  * and a relative path would mean the daemon's own folder, not the one he meant. Not trimmed:
  * a leading space inside the quotes makes the path relative.
  */
-export function isFullPath(value: string): boolean {
-  return /^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(value);
+export function isFullPath(value: string, windows = false): boolean {
+  return windows ? /^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(value) : value.startsWith("/");
 }
 
 /** The example of a full path used in the messages that ask for one. */

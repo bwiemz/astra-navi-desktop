@@ -11,7 +11,7 @@ import {
   deriveStepPreview,
   findDeleteHasUngroupedOr,
   formatPreviewSummary,
-  pathPositionBlanks,
+  pathBlankPlatforms,
   runPreviewListings,
   type PreviewSummaryItem,
 } from "./savedTaskPreview.ts";
@@ -137,6 +137,7 @@ export function checkSaveDraft(
   draft: SaveTaskDraft,
   journal: SavedTaskJournal,
   existingNames: readonly string[],
+  options: { windows?: boolean } = {},
 ): { ok: true } | { ok: false; reason: string } {
   const refuse = (reason: string): { ok: false; reason: string } => ({ ok: false, reason });
 
@@ -248,14 +249,6 @@ export function checkSaveDraft(
       (step.tool === TOOLS.runCommand ||
         (step.tool === TOOLS.remote && step.args["action"] === "run"));
     if (!runsCommand) continue;
-    // A blank that starts a path is used inside single quotes, where `~` and a relative
-    // folder would mean something else (the daemon's own folder), so its example must be full.
-    for (const name of pathPositionBlanks(command)) {
-      const example = blanks.find((p) => p.name === name && p.type === "string")?.example;
-      if (example !== undefined && !isFullPath(example)) {
-        return refuse(`the example for "${name}" must be a full path, like ${EXAMPLE_FULL_PATH}.`);
-      }
-    }
     if (findDeleteHasUngroupedOr(command)) {
       return refuse(
         `step ${i + 1}'s find uses -o without \\( … \\) around the tests, so -delete would apply only to the last one. Put the tests inside \\( … \\).`,
@@ -268,6 +261,14 @@ export function checkSaveDraft(
       args: step.args,
       capability: "workflow.step",
     };
+    // A blank that starts a path is used inside single quotes, where `~` and a relative
+    // folder would mean something else (the daemon's own folder), so its example must be full.
+    for (const [name, windowsOk] of pathBlankPlatforms([asStep], options.windows)) {
+      const example = blanks.find((p) => p.name === name && p.type === "string")?.example;
+      if (example !== undefined && !isFullPath(example, windowsOk)) {
+        return refuse(`the example for "${name}" must be a full path, like ${EXAMPLE_FULL_PATH}.`);
+      }
+    }
     if (commandDeletes(command) && deriveStepPreview(asStep)?.kind === "none") {
       return refuse(
         `step ${i + 1} deletes files in a form I can't preview. Write it as one plain command, find '<folder>' <tests> -delete, or rm -- '<path>' …, with no pipes, ";" or "&&", so the preview can count what it would remove.`,

@@ -516,6 +516,31 @@ function formatBytes(n: number): string {
   return `${value.toFixed(1)} ${units[unit]}`;
 }
 
+/**
+ * For each blank that stands where a path starts in some step's command, whether a Windows
+ * drive or share counts as a full path there: true only if every such step is a local
+ * `run_command` and this PC is Windows (`windows`; default: this PC). A remote command is
+ * always read by POSIX rules.
+ */
+export function pathBlankPlatforms(
+  steps: readonly WorkflowStep[],
+  windows: boolean = process.platform === "win32",
+): Map<string, boolean> {
+  const out = new Map<string, boolean>();
+  for (const step of steps) {
+    const tool = step.tool ?? (step.command ? TOOLS.runCommand : undefined);
+    const command = step.args["command"] ?? step.command;
+    const isRemote = tool === TOOLS.remote;
+    const runs =
+      tool === TOOLS.runCommand || (isRemote && (step.args["action"] ?? step.action) === "run");
+    if (!runs || typeof command !== "string") continue;
+    for (const name of pathPositionBlanks(command)) {
+      out.set(name, (out.get(name) ?? true) && windows && !isRemote);
+    }
+  }
+  return out;
+}
+
 /** What a listing found, in the words the summary used ("107 items, 41.3 GB"), for the result she is handed after the run. */
 export function previewFigures(summary: ListingSummary): string {
   const size = summary.totalBytes === null ? "" : `, ${formatBytes(summary.totalBytes)}`;

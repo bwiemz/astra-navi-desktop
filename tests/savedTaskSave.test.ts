@@ -724,8 +724,29 @@ describe("save_task: a blank that fills a path must be a full path (9j P1)", () 
       /must be a full path/,
     );
   });
-  it.each(["/home/brandon/Downloads", "C:/Users/me/Downloads"])("accepts %s", (example) => {
-    expect(reasonOf(withExample(example))).toBe("OK");
+  it("accepts a full path", () => {
+    expect(reasonOf(withExample("/home/brandon/Downloads"))).toBe("OK");
+  });
+  const windowsCheck = (draft: SaveTaskDraft, windows: boolean): string => {
+    const r = checkSaveDraft(draft, journal, [], { windows });
+    return r.ok ? "OK" : r.reason;
+  };
+  it("refuses a drive path on Linux, where it is relative", () => {
+    expect(windowsCheck(withExample("C:/Users/me/Downloads"), false)).toMatch(/full path/);
+  });
+  it("accepts a drive path for a local step when this PC is Windows", () => {
+    expect(windowsCheck(withExample("C:/Users/me/Downloads"), true)).toBe("OK");
+  });
+  it("refuses a drive path for a remote step even on Windows", () => {
+    did("remote", { action: "run", machine: "pve", command: "uptime" });
+    const draft = withExample("C:/Users/me/Downloads");
+    draft.steps = [
+      {
+        tool: "remote",
+        args: { action: "run", machine: "pve", command: deleteCmd, why: "clean" },
+      },
+    ];
+    expect(windowsCheck(draft, true)).toMatch(/full path/);
   });
   it("lets a blank that is no path stay relative", () => {
     expect(

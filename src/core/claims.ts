@@ -714,6 +714,8 @@ const CLAIMS_TASK_SAVED: readonly RegExp[] = [
   /\btask\b[^.!?]{0,60}?\b(?:is|has been|was|got)\s+saved\b/i,
   /\bsaved\s+(?:(?:it|this|that)\s+)?as\s+a\s+(?:saved\s+)?task\b/i,
 ];
+/** A negation before "saved": "it wasn't saved as a task", "No task has been saved yet" are honest denials, not claims. */
+const DENIES_SAVE = /(?:\b(?:not|never|no|nothing|none)\b|n't\b)[^]*\bsav(?:e|es|ed)\b/i;
 /** "Next time ... one step": a promise about the task, counted only as the answer to her offer. */
 const PROMISES_NEXT_TIME = /\bnext time\b[^.!?]{0,80}?\b(?:one step|just say|will do exactly)\b/i;
 
@@ -727,7 +729,7 @@ export function claimsTaskSaved(said: string, options: { answeringOffer?: boolea
     (sentence) =>
       !NOT_A_CLAIM.test(sentence) &&
       !NEGATED_CAPABILITY.test(sentence) &&
-      (CLAIMS_TASK_SAVED.some((pattern) => pattern.test(sentence)) ||
+      (CLAIMS_TASK_SAVED.some((pattern) => pattern.test(sentence) && !DENIES_SAVE.test(sentence)) ||
         (options.answeringOffer === true && PROMISES_NEXT_TIME.test(sentence))),
   );
 }

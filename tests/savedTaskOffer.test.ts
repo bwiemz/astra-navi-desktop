@@ -146,6 +146,15 @@ describe("a false 'saved' claim in the present tense (N4)", () => {
   });
 
   it.each([
+    "Okay, it wasn't saved as a task.",
+    "I haven't saved it as a task.",
+    "No task has been saved yet.",
+    "Nothing was saved as a task, since you said no.",
+  ])("an honest denial is not caught: %s", (said) => {
+    expect(claimsTaskSaved(said)).toBe(false);
+  });
+
+  it.each([
     "Your file is saved.",
     "The notes are saved in notes.txt.",
     "The file has been saved.",
