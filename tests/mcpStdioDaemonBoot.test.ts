@@ -3,7 +3,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
-import { testLimit } from "./helpers/testLimit.ts";
 
 describe("MCP server stdio transport never blocks daemon boot", () => {
   const dirs: string[] = [];
@@ -33,10 +32,13 @@ describe("MCP server stdio transport never blocks daemon boot", () => {
       startIpcServer: false,
       skipBackgroundTimers: true,
     });
+    // A stdio transport that blocks boot never lets start finish, however long it is given; the
+    // guard only has to outlast a slow start. On Windows CI this test took 1.3-2.3 s when it
+    // passed, and 4.4 s and 11.6 s on busy runners, where a 3 s guard ran out without any hang.
     const booted = await Promise.race([
       daemon.start().then(() => "booted" as const),
       new Promise<"hung">((resolve) => {
-        setTimeout(() => resolve("hung"), 3_000).unref();
+        setTimeout(() => resolve("hung"), 15_000).unref();
       }),
     ]);
     try {
@@ -53,5 +55,7 @@ describe("MCP server stdio transport never blocks daemon boot", () => {
     } finally {
       await daemon.stop();
     }
-  }, testLimit(20_000));
+    // 60 s on every platform (Windows' default, vitest.config.ts): room for the 15 s guard and a
+    // slow stop after it, so a real hang fails on the guard's message, not on this limit.
+  }, 60_000);
 });
