@@ -126,12 +126,31 @@ function inputIsFinite(input: WorkPlacementInput): boolean {
   return displays.every((display) => rectFinite(display.workArea));
 }
 
-/** The shoulders in stage px: the canvas origin is the stage window's origin. */
-function scaledShoulders(reach: StageReachGeometry, stageSize: Size): Record<Side, Point> {
+interface StageScale {
+  sx: number;
+  sy: number;
+  shoulders: Record<Side, Point>;
+  /** Reach radius in stage px (the smaller axis scale, so it never over-reaches). */
+  radius: number;
+}
+
+/** Canvas px to stage px (screen DIP): the canvas origin is the stage window's origin. */
+function stageScale(reach: StageReachGeometry, stageSize: Size): StageScale {
   const sx = stageSize.width / reach.canvas.width;
   const sy = stageSize.height / reach.canvas.height;
   const scale = (p: Point): Point => ({ x: p.x * sx, y: p.y * sy });
-  return { left: scale(reach.leftShoulder), right: scale(reach.rightShoulder) };
+  return {
+    sx,
+    sy,
+    shoulders: { left: scale(reach.leftShoulder), right: scale(reach.rightShoulder) },
+    radius: reach.radiusPx * Math.min(sx, sy),
+  };
+}
+
+function intersectionArea(a: PresenceRect, b: PresenceRect): number {
+  const w = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
+  const h = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
+  return w > 0 && h > 0 ? w * h : 0;
 }
 
 function lookDirection(stageRect: PerchRect, at: Point): { dx: number; dy: number } {
@@ -159,16 +178,15 @@ function placePress(
   reach: StageReachGeometry,
   area: PerchRect,
 ): WorkPlacement | null {
-  const radius = reach.radiusPx;
-  if (!Number.isFinite(radius) || radius <= 0) return null;
+  if (!Number.isFinite(reach.radiusPx) || reach.radiusPx <= 0) return null;
   const { elementRect, windowRect } = target;
   const centre = rectCentre(elementRect);
   const hand = {
     x: centre.x,
     y: centre.y - Math.min(PRESS_RAISE_MAX_PX, elementRect.height / 4),
   };
-  const shoulders = scaledShoulders(reach, stageSize);
-  const candidates: { side: Side; rect: PerchRect; local: Point; covers: boolean; room: number }[] =
+  const { sx, sy, shoulders, radius } = stageScale(reach, stageSize);
+  const candidates: { side: Side; rect: PerchRect; local: Point; covered: number; room: number }[] =
     [];
   for (const side of ["right", "left"] as const) {
     const shoulder = shoulders[side];
@@ -186,17 +204,19 @@ function placePress(
       side,
       rect,
       local,
-      covers: intersects(rect, windowRect),
+      covered: intersectionArea(rect, windowRect),
       room: side === "right" ? centre.x - area.x : area.x + area.width - centre.x,
     });
   }
   const best = candidates.reduce<(typeof candidates)[number] | null>((chosen, next) => {
     if (chosen === null) return next;
-    if (chosen.covers !== next.covers) return next.covers ? chosen : next;
+    if (Math.abs(chosen.covered - next.covered) > 1) {
+      return next.covered < chosen.covered ? next : chosen;
+    }
     return next.room > chosen.room ? next : chosen;
   }, null);
   if (best === null) return null;
-  return finish(best.rect, best.side, best.local, 0, centre);
+  return finish(best.rect, best.side, { x: best.local.x / sx, y: best.local.y / sy }, 0, centre);
 }
 
 function placePointer(
@@ -205,7 +225,7 @@ function placePointer(
   reach: StageReachGeometry,
   area: PerchRect,
 ): WorkPlacement | null {
-  const shoulders = scaledShoulders(reach, stageSize);
+  const { sy, shoulders } = stageScale(reach, stageSize);
   const shiftMax = Number.isFinite(reach.shiftMaxPx) ? Math.abs(reach.shiftMaxPx) : 0;
   const gap = POINTER_CLEARANCE_PX + CLEARANCE_EPSILON_PX;
   const roomRight = clickPoint.x - area.x;
@@ -226,11 +246,11 @@ function placePointer(
         : rect.x - clickPoint.x >= POINTER_CLEARANCE_PX;
     if (!clear) continue;
     const edgeX =
-      side === "right" ? stageSize.width - POINTER_EDGE_INSET_PX : POINTER_EDGE_INSET_PX;
+      side === "right" ? reach.canvas.width - POINTER_EDGE_INSET_PX : POINTER_EDGE_INSET_PX;
     return finish(
       rect,
       side,
-      { x: edgeX, y: shoulder.y },
+      { x: edgeX, y: shoulder.y / sy },
       side === "right" ? shiftMax : -shiftMax,
       clickPoint,
     );
@@ -281,7 +301,9 @@ function placeBesideWindow(
 }
 
 /**
- * Where her window goes for a work target. `null` when she cannot be placed safely (the stage
+ * Where her window goes for a work target. `stageRect` is in screen DIP; `handTarget` is in canvas
+ * px relative to the stage origin; `modelShiftPx` is in canvas px, +reach.shiftMaxPx (toward screen
+ * right) when she reaches with her right shoulder and -reach.shiftMaxPx otherwise. `null` when she cannot be placed safely (the stage
  * does not fit the display, a click point cannot be kept clear, a press cannot be reached from
  * either shoulder, a look cannot avoid the window, or any input number is not finite).
  */

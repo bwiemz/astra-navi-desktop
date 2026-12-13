@@ -160,20 +160,43 @@ describe("press", () => {
     },
   );
 
-  it("scales the shoulders when the canvas differs from the stage size", () => {
-    const placed = placeForTarget({
-      target: { targetId: "t", kind: "press", windowRect: KCALC_WINDOW, elementRect: SIX },
+  it("a consistent 2x canvas gives the same stage rect and side, and a 2x hand target", () => {
+    const target = {
+      targetId: "t",
+      kind: "press",
+      windowRect: KCALC_WINDOW,
+      elementRect: SIX,
+    } as const;
+    const doubled = placeForTarget({
+      target,
       stageSize: STAGE,
       reach: {
-        ...REACH,
         canvas: { width: 560, height: 860 },
         leftShoulder: { x: 200, y: 400 },
         rightShoulder: { x: 360, y: 400 },
+        radiusPx: 240,
+        shiftMaxPx: 30,
       },
       displays: [MAIN],
     });
     const reference = place({ kind: "press", windowRect: KCALC_WINDOW, elementRect: SIX });
-    expect(placed).toEqual(reference);
+    if (!doubled?.handTarget || !reference?.handTarget) throw new Error("expected placements");
+    expect(doubled.stageRect).toEqual(reference.stageRect);
+    expect(doubled.side).toBe(reference.side);
+    expect(doubled.handTarget.x).toBeCloseTo(reference.handTarget.x * 2, 9);
+    expect(doubled.handTarget.y).toBeCloseTo(reference.handTarget.y * 2, 9);
+    expect(doubled.modelShiftPx).toBe(0);
+  });
+
+  it("prefers the side that covers the window least even if the other has more room", () => {
+    // Button near the window's right edge: the stage to its left (side right) sits over the
+    // window, the stage to its right (side left) sits mostly outside it, though room is larger left.
+    const placed = place({
+      kind: "press",
+      windowRect: { x: 400, y: 100, width: 800, height: 600 },
+      elementRect: { x: 1120, y: 300, width: 40, height: 20 },
+    });
+    expect(placed?.side).toBe("left");
   });
 
   it("without an element rect is placed and played like type", () => {
