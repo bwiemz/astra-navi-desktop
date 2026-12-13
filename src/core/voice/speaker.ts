@@ -339,6 +339,8 @@ export class Speaker {
   /** Speaks one whole piece of text, for example a sample of a newly chosen voice. */
   say(text: string): void {
     this.stop();
+    // What is said this way belongs to no reply: cutting it short leaves no reply unread.
+    this.currentReply = null;
     this.push(text);
     this.end();
   }

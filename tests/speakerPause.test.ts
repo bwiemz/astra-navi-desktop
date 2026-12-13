@@ -386,13 +386,36 @@ describe("her speech pauses on a barge-in", () => {
     r.speaker.beginReply("r1");
     r.speaker.push(`${S1} ${S2}`);
     r.speaker.stop();
+    expect(r.unspoken).toEqual([]);
+    // A stop keeps the reply: it never ended, so a discard still names it.
+    r.speaker.discardRest();
+    expect(r.unspoken).toEqual(["r1"]);
+
+    r.speaker.beginReply("r2");
     r.speaker.push(`${S1} ${S2}`);
     r.speaker.say("A new voice for you.");
     await r.speaker.rest();
-    expect(r.unspoken).toEqual([]);
-    // The reply never ended, so a discard still would.
+    // What `say` speaks belongs to no reply, so a discard after it names none.
     r.speaker.discardRest();
     expect(r.unspoken).toEqual(["r1"]);
+  });
+
+  it("speech from say after a reply was read in full is not reported when cut short", async () => {
+    const r = rig();
+    await endedReply(r, `${S1} ${S2}`, 2);
+    // The reply's audio finished playing.
+    r.speaker.clearPlaybackState();
+
+    r.speaker.say("Nothing is waiting for you.");
+    await vi.waitFor(() => expect(r.audio).toHaveLength(3), WAIT);
+    const t0 = Date.now();
+    play(r, 2, t0);
+    // Inside the said phrase: it is cut short.
+    r.speaker.pauseForBargeIn(t0 + 200);
+    expect(r.speaker.paused).toBe(true);
+
+    r.speaker.discardRest();
+    expect(r.unspoken).toEqual([]);
   });
 
   it("the dual-language path pauses and resumes the same way", async () => {

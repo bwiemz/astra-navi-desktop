@@ -1924,7 +1924,9 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         if (speakThisReply) speaker?.push(event.delta);
         break;
       case "reply-end":
-        // Every segment ends with one: a segment counts as unspoken only when text remained.
+        // Every segment ends with one, and its text is complete: its last sentence is spoken
+        // now, not left waiting for idle. It counts as unspoken only when text remained.
+        if (speakThisReply) speaker?.end();
         speaker?.endReply();
         break;
       case "activity":

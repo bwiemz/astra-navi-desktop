@@ -235,10 +235,10 @@ describe("a barge-in pauses her speech until his words are known", () => {
   it("a finished segment followed by a correction segment sends no unspoken", async () => {
     const v = await standaloneVoice();
     brain(v, { type: "status", state: "thinking", spoken: true, initiated: false, reply: "r1" });
-    // A sentence is let go once something follows it: this segment's text is all out.
-    brain(v, { type: "text", delta: `${S1} ${S2}\n` });
-    await vi.waitFor(() => expect(spokenSince(v, 0)).toEqual([S1, S2]), WAIT);
+    brain(v, { type: "text", delta: `${S1} ${S2}` });
+    // Its last sentence waits for what follows it until the segment ends.
     brain(v, { type: "reply-end" });
+    await vi.waitFor(() => expect(spokenSince(v, 0)).toEqual([S1, S2]), WAIT);
     // It finished playing before the correction began.
     v.controller.setSpeakerPlaying(true);
     v.controller.setSpeakerPlaying(false);
@@ -253,6 +253,124 @@ describe("a barge-in pauses her speech until his words are known", () => {
     });
 
     expect(unspoken(v)).toEqual([]);
+  });
+
+  it("a segment's last sentence is spoken at reply-end, and idle after it says nothing twice", async () => {
+    const v = await standaloneVoice();
+    brain(v, { type: "status", state: "thinking", spoken: true, initiated: false, reply: "r1" });
+    brain(v, { type: "text", delta: `${S1} ${S2}` });
+    brain(v, { type: "reply-end" });
+    await vi.waitFor(() => expect(spokenSince(v, 0)).toEqual([S1, S2]), WAIT);
+
+    brain(v, { type: "status", state: "idle" });
+
+    await flush();
+    expect(spokenSince(v, 0)).toEqual([S1, S2]);
+    expect(v.events.filter((event) => event.type === "error")).toEqual([]);
+  });
+
+  it("a reply read in full is not reported when a spoken fast answer after it is cut short", async () => {
+    const v = await standaloneVoice();
+    await speaking(v, "r1");
+    brain(v, { type: "reply-end" });
+    brain(v, { type: "status", state: "idle" });
+    await vi.waitFor(() => expect(spokenSince(v, 0)).toEqual([S1, S2, S3]), WAIT);
+    // All of it played out.
+    v.controller.setSpeakerPlaying(true);
+    v.controller.setSpeakerPlaying(false);
+
+    // A fast command answered here, aloud.
+    const asked = v.events.length;
+    v.listener.options.onUtterance("where were we");
+    await vi.waitFor(() => expect(v.fastResults).toHaveLength(1), WAIT);
+    await vi.waitFor(() => expect(spokenSince(v, asked)).toHaveLength(1), WAIT);
+    // He talks over that answer, then says something else.
+    bargeIn(v);
+    expect(paused(v)).toBe(true);
+    v.listener.options.onUtterance(FOR_THE_BRAIN);
+
+    await vi.waitFor(() => expect(v.sentToBrain).toHaveLength(1), WAIT);
+    expect(paused(v)).toBe(false);
+    expect(unspoken(v)).toEqual([]);
+  });
+
+  it("a new reply starts with its no-word release unused", async () => {
+    const v = await standaloneVoice();
+    await speaking(v, "r1");
+    bargeIn(v);
+    v.listener.options.onEndedWithoutWords?.();
+    bargeIn(v);
+    v.listener.options.onEndedWithoutWords?.();
+    expect(unspoken(v)).toEqual(["r1"]);
+
+    await speaking(v, "r2");
+    const mark = bargeIn(v);
+    v.listener.options.onEndedWithoutWords?.();
+
+    expect(paused(v)).toBe(false);
+    await vi.waitFor(() => expect(spokenSince(v, mark)).toContain(S2), WAIT);
+    expect(unspoken(v)).toEqual(["r1"]);
+  });
+});
+
+describe("words not meant for her, or her name alone, leave the pause to her", () => {
+  it("her name alone keeps the pause and what he heard", async () => {
+    const v = await standaloneVoice({ needsName: true });
+    await speaking(v, "r1", { initiated: true });
+    const mark = bargeIn(v);
+    const heard = v.controller.lastBargeIn();
+    expect(heard).not.toBeNull();
+
+    v.listener.options.onUtterance("Astra");
+
+    expect(v.events.slice(mark)).toContainEqual({ type: "heard", text: "Astra", noReply: true });
+    expect(paused(v)).toBe(true);
+    expect(v.controller.lastBargeIn()).toBe(heard);
+    await flush();
+    expect(spokenSince(v, mark)).toEqual([]);
+    expect(unspoken(v)).toEqual([]);
+    expect(v.sentToBrain).toEqual([]);
+  });
+
+  it("words hushed by a call resume speech and use up the snapshot", async () => {
+    const v = await standaloneVoice({ needsName: true });
+    // A conversation is going on, so he can cut into her reply without her name.
+    v.listener.options.onUtterance(`Astra, ${FOR_THE_BRAIN}`);
+    await vi.waitFor(() => expect(v.sentToBrain).toEqual([FOR_THE_BRAIN]), WAIT);
+    await speaking(v, "r1");
+    const mark = bargeIn(v);
+    expect(paused(v)).toBe(true);
+    // Her audio stopped; then a call starts.
+    v.controller.setSpeakerPlaying(false);
+    v.controller.setCallHushing({ active: true, source: "app", detectedAtMs: Date.now() });
+    expect(paused(v)).toBe(true);
+
+    v.listener.options.onUtterance("sorry, I have to take this");
+
+    expect(paused(v)).toBe(false);
+    expect(v.controller.lastBargeIn()).toBeNull();
+    await vi.waitFor(() => expect(spokenSince(v, mark)).toContain(S2), WAIT);
+    expect(unspoken(v)).toEqual([]);
+    expect(v.sentToBrain).toEqual([FOR_THE_BRAIN]);
+  });
+
+  it("words the wake-room gate turns away resume speech and use up the snapshot", async () => {
+    const v = await standaloneVoice({ needsName: true });
+    await speaking(v, "r1", { initiated: true });
+    const mark = bargeIn(v);
+    expect(paused(v)).toBe(true);
+
+    // Loud and clear, but without her name: the gate refuses it.
+    v.listener.options.onUtterance("no, I'm on the phone", 40, null, {
+      signalRms: 0.2,
+      noiseFloorRms: 0.002,
+    });
+
+    expect(paused(v)).toBe(false);
+    expect(v.controller.lastBargeIn()).toBeNull();
+    await vi.waitFor(() => expect(spokenSince(v, mark)).toContain(S2), WAIT);
+    expect(unspoken(v)).toEqual([]);
+    expect(v.sentToBrain).toEqual([]);
   });
 });
 
