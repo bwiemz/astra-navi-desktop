@@ -15,7 +15,8 @@ import { limitPositions } from "./helpers/limitPositions.ts";
 import { exactLimit, limitOn, testLimit, WINDOWS_LIMIT_FLOOR_MS } from "./helpers/testLimit.ts";
 
 const TESTS = import.meta.dirname;
-const HEAD = 'import { afterAll, beforeAll, describe, it, test, vi } from "vitest";\n';
+const HEAD =
+  'import { afterAll, beforeAll, describe, it, onTestFinished, test, vi } from "vitest";\n';
 
 /** `line verdict` for each limit in `body`, which is given the vitest import above. */
 function verdicts(body: string): string[] {
@@ -49,6 +50,9 @@ describe("the limit finder", () => {
           'it.each([1, 2])("f %i", async () => {}, 20_000);',
           'describe.skipIf(process.platform === "win32")("g", () => {}, 20_000);',
           "vi.setConfig({ testTimeout: 10_000, hookTimeout: 20_000 });",
+          'it.each`a ${1}`("h $a", async () => {}, 20_000);',
+          'test("i", { "timeout": 20_000 }, async () => {});',
+          "onTestFinished(async () => {}, 20_000);",
         ].join("\n"),
       ),
     ).toEqual([
@@ -63,6 +67,9 @@ describe("the limit finder", () => {
       "9 cuts-windows",
       "10 cuts-windows",
       "10 cuts-windows",
+      "11 cuts-windows",
+      "12 cuts-windows",
+      "13 cuts-windows",
     ]);
   });
 
@@ -142,7 +149,9 @@ describe("the limit finder", () => {
   });
 });
 
-describe("every test file", () => {
+// Every TypeScript file under tests/, not only the test files: tests/setup.ts registers hooks
+// that run in every file of both suites, and a helper can register them too.
+describe("every file under tests/", () => {
   it(
     "gives no test, suite or hook a limit that cuts Windows' 60 s",
     () => {
@@ -151,11 +160,12 @@ describe("every test file", () => {
         for (const entry of readdirSync(dir, { withFileTypes: true })) {
           const path = join(dir, entry.name);
           if (entry.isDirectory()) walk(path);
-          else if (/\.(test|spec|e2e)\.tsx?$/.test(entry.name)) files.push(path);
+          else if (/\.[cm]?tsx?$/.test(entry.name)) files.push(path);
         }
       };
       walk(TESTS);
       expect(files.length).toBeGreaterThan(500);
+      expect(files).toContain(join(TESTS, "setup.ts"));
 
       const bad = files.flatMap((file) =>
         limitPositions(file, readFileSync(file, "utf8"))
@@ -165,7 +175,8 @@ describe("every test file", () => {
       expect(
         bad,
         "Each limit below 60 s cuts Windows' 60 s: wrap it in testLimit(…) from " +
-          "tests/helpers/testLimit.ts, or, for a speed check, exactLimit(…) with a comment saying why",
+          "tests/helpers/testLimit.ts, or, for a speed check, in exactLimit(…) with a " +
+          "comment saying why",
       ).toEqual([]);
     },
     testLimit(30_000),

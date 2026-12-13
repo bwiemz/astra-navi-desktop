@@ -6,14 +6,15 @@
  * `setTimeout` calls and waits, and those are not limits.
  *
  * The test functions are the names the file imports from "vitest" (`it`, `test`, `describe`,
- * `suite` and the four hooks, under whatever local name), plus any `const` made from one of
- * them: `const onAPosixHost = it.skipIf(…)`, `const run = cond ? it : it.skip`. A file's own
- * function that happens to be called `test` is not one.
+ * `suite`, the four hooks, `onTestFinished` and `onTestFailed`, under whatever local name), plus
+ * any `const` made from one of them: `const onAPosixHost = it.skipIf(…)`,
+ * `const run = cond ? it : it.skip`. A file's own function that happens to be called `test` is
+ * not one.
  *
  * A limit is:
  * - a test's or suite's third argument, or the `timeout` of an options object given second or
  *   third, through any modifier chain (`it.skip`, `it.each(rows)`, `describe.skipIf(x)`, …);
- * - a hook's second argument;
+ * - a hook's second argument (`onTestFinished` and `onTestFailed` count as hooks);
  * - `testTimeout` or `hookTimeout` in `vi.setConfig({ … })`.
  *
  * It passes if it is `testLimit(…)`; `exactLimit(…)` with a comment saying why; a number of
@@ -34,6 +35,8 @@ const VITEST_ROLES: ReadonlyMap<string, Role> = new Map([
   ["beforeEach", "hook"],
   ["afterAll", "hook"],
   ["afterEach", "hook"],
+  ["onTestFinished", "hook"],
+  ["onTestFailed", "hook"],
 ]);
 
 export type LimitVerdict = "ok" | "cuts-windows" | "exact-without-reason";
@@ -62,10 +65,14 @@ function bare(expr: ts.Expression): ts.Expression {
   return e;
 }
 
-/** The identifier at the root of `it.skip`, `it.each(rows)`, `describe.skipIf(x).concurrent`. */
+/** The root of `it.skip`, `it.each(rows)`, a tagged `it.each`, `describe.skipIf(x)`, … */
 function chainRoot(expr: ts.Expression): ts.Identifier | undefined {
   let e = bare(expr);
-  while (ts.isPropertyAccessExpression(e) || ts.isCallExpression(e)) e = bare(e.expression);
+  for (;;) {
+    if (ts.isPropertyAccessExpression(e) || ts.isCallExpression(e)) e = bare(e.expression);
+    else if (ts.isTaggedTemplateExpression(e)) e = bare(e.tag);
+    else break;
+  }
   return ts.isIdentifier(e) ? e : undefined;
 }
 
@@ -142,10 +149,16 @@ function numberOf(literal: ts.NumericLiteral): number {
   return Number(literal.text.replaceAll("_", ""));
 }
 
-/** The `timeout` value in `{ timeout: … }` or `{ timeout }`, if there is one. */
+/** The value of `key` in `{ key: … }`, `{ "key": … }` or `{ key }`, if there is one. */
 function propertyValue(obj: ts.ObjectLiteralExpression, key: string): ts.Expression | undefined {
   for (const p of obj.properties) {
-    if (ts.isPropertyAssignment(p) && p.name.getText() === key) return p.initializer;
+    if (
+      ts.isPropertyAssignment(p) &&
+      (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) &&
+      p.name.text === key
+    ) {
+      return p.initializer;
+    }
     if (ts.isShorthandPropertyAssignment(p) && p.name.text === key) return p.name;
   }
   return undefined;
