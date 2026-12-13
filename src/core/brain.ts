@@ -2430,9 +2430,11 @@ export class Brain {
     this.replyText = "";
     deps.learner?.busy();
     // Only what the user wrote can vouch for a web address; an event's text cannot, nor can
-    // what was done in the text of a job "carry on" started: only his words in it.
+    // what was done in the text of a job "carry on" started: only his words in it. Nor can
+    // what rides along with his words (what was under his pointer, what she was saying when
+    // he cut in, a dropped file's text): an address there is read only once he says yes.
     if (!message.event) {
-      const vouched = this.continuationOf(message)?.ownerWords ?? message.text;
+      const vouched = this.continuationOf(message)?.ownerWords ?? ownerWordsOf(message.text);
       for (const url of vouched.match(/https?:\/\/[^\s<>"')\]]+/gi) ?? []) {
         this.learnAddress(url);
       }
