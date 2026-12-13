@@ -4700,6 +4700,7 @@ export class Brain {
       traced: (call) =>
         this.tracedCalls.push({
           ...call,
+          endedAt: Date.now(),
           // Secrets are taken out of the whole text first, then it is cut short: cut
           // first, and a secret that straddles the cut would keep its beginning.
           input: clipForTrace(withoutSecrets(call.input)),

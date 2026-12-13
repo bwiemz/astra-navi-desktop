@@ -68,6 +68,7 @@ import { configuredVoice } from "../core/voice/daemonVoice.ts";
 import { OnnxVoice } from "../core/voice/onnxVoice.ts";
 import { Speaker } from "../core/voice/speaker.ts";
 import { afterWakeName } from "../core/wakeName.ts";
+import type { HearingTimeline } from "./hearingTimeline.ts";
 import type { BrainEvent, Mood, VoiceEvent, VoicePlaybackAck } from "../shared/ipc.ts";
 import type {
   CallHushingSignal,
@@ -579,6 +580,8 @@ export interface VoiceControllerDeps {
   isScreenLocked?: () => boolean;
   /** Optional pending-approval predicate preserving approval invariants on voice commands. */
   hasPendingApproval?: () => boolean;
+  /** Timing-only record of when he heard her; absent in tests and when not wired. */
+  hearing?: HearingTimeline;
   /** Optional overrides and observers for desktop `tryHandleFastVoiceCommand` wiring. */
   fastVoice?: {
     listApps?: () => Promise<DesktopApp[]>;
@@ -652,6 +655,8 @@ export interface VoiceController {
   setSpeakerPlaying(speaking: boolean): void;
   /** Locks `BargeInController` and `Speaker` playback timelines to renderer `source.start()` ACKs. */
   ackPlaybackStart(ack: VoicePlaybackAck): void;
+  /** Her audio went silent at `at` (epoch ms); pairs with a barge-in in the hearing record. */
+  playbackStopped(at: number): void;
   /** Plays a pre-cached `<50ms` soft harmonic earcon from RAM (`V-4a`). */
   playMicroFiller(kind: MicroFillerKind): boolean;
   /** Plays a character-matched voiced micro-filler variant subject to `>= 15 s` cooldown (`VO-2`). */
@@ -1026,6 +1031,13 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     if (ack.chunkId !== undefined) {
       speaker?.ackChunkPlaybackStart(ack.chunkId, ack.startedAtMs, ack.durationMs);
     }
+    const turnStart = deps.hearing?.transcriptAt();
+    if (ack.chunkId !== undefined && turnStart !== undefined && ack.startedAtMs >= turnStart) {
+      deps.hearing?.mark(
+        ack.phase === "started" ? "answerStarted" : "answerScheduled",
+        ack.startedAtMs,
+      );
+    }
     bargeIn.ackPlaybackStart(ack);
   }
 
@@ -1050,6 +1062,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     // Permit interrupting proactive/initiated replies (`replyWasInitiated`) even when name is required.
     if (nameRequired() && !conversationOpen() && !replyWasInitiated) return;
     interruptedForCurrentSpeech = true;
+    deps.hearing?.interrupted(Date.now());
     const report = speaker?.interrupt();
     const chosen = report ?? bargeEvent;
     if (chosen) {
@@ -1069,6 +1082,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     text: string,
     sttMs?: number,
     audioStats?: ListenerUtteranceAudioStats,
+    speechEndAt?: number,
   ): Promise<void> {
     if (!listening) return;
     // A-3b: During an active OS call (Discord, Zoom, Meet, Teams, etc.), automatically hush
@@ -1140,6 +1154,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
 
     // Snapshot VAD-trimmed utterance PCM synchronously before any await so a subsequent
     // utterance cannot overwrite or bleed into this turn's vocal tone classification.
+    deps.hearing?.begin(speechEndAt !== undefined ? { speechEndAt } : {});
+    deps.hearing?.mark("transcript", Date.now());
     const capturedPcm = takeUtteranceTonePcm();
 
     // O-3a: Do NOT intercept "show me how to ..." before Brain — let Brain answer directly.
@@ -1158,6 +1174,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
 
     // Fail-closed lock-screen gate BEFORE either local execution or forwarding to an attached daemon.
     if (parsedFast && fastOwnership && isLocked && !fastOwnership.allowedWhenScreenLocked) {
+      deps.hearing?.setRoute("fast");
       spatialCaptureGen += 1;
       pendingSpatialPromise = null;
       pendingSpatialContext = null;
@@ -1203,6 +1220,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       };
       const cmdResult = await dispatchVoiceCommand(said, commandHandlers, { dryRun: isDryRun });
       if (cmdResult.handled) {
+        deps.hearing?.setRoute("fast");
         spatialCaptureGen += 1;
         pendingSpatialPromise = null;
         pendingSpatialContext = null;
@@ -1220,6 +1238,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         ((parsedFast.kind === "undo" && (isHandsOff || pendingApproval)) ||
           (parsedFast.kind === "timer" && fastOwnership?.mutating === true && pendingApproval));
       if (blockedMutation) {
+        deps.hearing?.setRoute("fast");
         spatialCaptureGen += 1;
         pendingSpatialPromise = null;
         pendingSpatialContext = null;
@@ -1245,9 +1264,13 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         speaker?.canSpeak === true &&
         (voiceBackend?.modelsMissing?.().length ?? 0) === 0;
 
+      // The cue and any short spoken reply play from inside the fast path, so it is this turn's.
+      deps.hearing?.arm();
       const fastResult = await tryHandleFastVoiceCommand(said, {
         source: "voice",
         dryRun: isDryRun,
+        nowMs: Date.now,
+        ...(speechEndAt !== undefined ? { eosAtMs: speechEndAt } : {}),
         isScreenLocked: () => isLocked,
         setHandsOff: (enabled) => {
           if (isLocked && !enabled) return;
@@ -1311,6 +1334,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         onAudioFrame: (frame) => {
           deps.fastVoice?.onAudioFrame?.(frame);
           if (!canEmitFastAudio) return;
+          deps.hearing?.mark("firstCue", Date.now());
           sendVoice({
             type: "audio",
             samples: frame.samples,
@@ -1327,7 +1351,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         ...(deps.fastVoice?.onTelemetry ? { onTelemetry: deps.fastVoice.onTelemetry } : {}),
       });
 
-      if (fastResult.matched) {
+      if (!fastResult.matched) {
+        deps.hearing?.disarm();
+      } else {
+        deps.hearing?.setRoute("fast");
         deps.fastVoice?.onResult?.(fastResult);
         spatialCaptureGen += 1;
         pendingSpatialPromise = null;
@@ -1641,8 +1668,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         pendingVadTrimmedAudio = audio;
         return false;
       },
-      onUtterance: (text, sttMs, _speaker, audioStats) => {
-        void handleUtterance(text, sttMs, audioStats);
+      onUtterance: (text, sttMs, _speaker, audioStats, meta) => {
+        void handleUtterance(text, sttMs, audioStats, meta?.speechEndAt);
       },
       onError: (message) => sendVoice({ type: "error", message: `Listening failed: ${message}` }),
     });
@@ -1755,6 +1782,19 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     switch (event.type) {
       case "status":
         if (event.state === "thinking") {
+          // Only the reply to his spoken words (or her correction of it) answers the open spoken
+          // turn. A typed, self-started or phone reply that runs first must not mark it, and
+          // must not end it either: the turn's own reply may still be queued behind this one.
+          const answersSpokenTurn =
+            event.spoken && event.away !== true && (!event.initiated || event.correction === true);
+          if (answersSpokenTurn) {
+            deps.hearing?.arm();
+          } else {
+            deps.hearing?.disarm();
+            if (!event.spoken && !event.initiated && event.away !== true) {
+              deps.hearing?.noteTyped(Date.now());
+            }
+          }
           interruptedForCurrentSpeech = false;
           hasEmittedAudioForTurn = false;
           stopSpeaking(); // a new reply replaces whatever she was still saying
@@ -1796,6 +1836,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         }
         break;
       case "permission":
+        deps.hearing?.waited();
         pendingPermissionIds.add(event.request.id);
         break;
       case "permission-resolved":
@@ -1885,6 +1926,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     feedAudio,
     setSpeakerPlaying,
     ackPlaybackStart,
+    playbackStopped: (at: number) => deps.hearing?.silent(at),
     playMicroFiller,
     playVoicedFiller,
     onBrainEvent,

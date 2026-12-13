@@ -402,6 +402,148 @@ describe("Phase 3 Cross-Track Integration Wiring (Tracks 1, 2, 3, 4, 5)", () => 
     expect(xray.attentionState).toBe("deep_focus");
   });
 
+  it("the snapshot carries the latest spoken turn and the last 10 records", async () => {
+    const handlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
+    vi.doMock("electron", () => ({
+      ipcMain: {
+        handle: (channel: string, listener: (event: unknown, ...args: unknown[]) => unknown) => {
+          handlers.set(channel, listener);
+        },
+        on: vi.fn(),
+        removeHandler: (channel: string) => {
+          handlers.delete(channel);
+        },
+      },
+      dialog: { showOpenDialog: vi.fn(), showSaveDialog: vi.fn() },
+    }));
+    const dir = await makeTempDir("astra-p3-hearing-snap-");
+    const { registerCompanionSoulIpc } = await import(
+      "../src/main/settingsHandlers/companionSoulIpc.ts"
+    );
+    const config = new ConfigStore(join(dir, "config.json"));
+    await config.load();
+
+    // oldest first, as HearingTimeline.recent returns them
+    const turns = Array.from({ length: 12 }, (_, i) => ({
+      seq: i + 1,
+      route: "voice" as const,
+      base: "speech-end" as const,
+      startedAt: 1000 + i,
+      marks: { answerStarted: 500 + i },
+      interruptions: [],
+      heardAfterMs: 500 + i,
+      heardFrom: "answerStarted" as const,
+    }));
+    const asked: number[] = [];
+    const spokenTrace = (spoken: boolean, firstWord: number) =>
+      ({ spoken, ms: { whole: 900, firstWord, tts: 100 } }) as never;
+    let traces: unknown[] = [];
+    let notedTypedAt: number | undefined;
+    const deps = {
+      config,
+      assertSettingsWindow: (() => undefined) as never,
+      assertDataUnlocked: (() => undefined) as never,
+      getSettingsWindow: () => null,
+      settingsView: () => ({}) as never,
+      memoryStore: () => null,
+      isDataLocked: () => false,
+      latestTtfaMs: () => 500 + 11,
+      traces: () => traces as never,
+      hearing: () => ({
+        latest: () => turns[11],
+        recent: (n: number) => {
+          asked.push(n);
+          return turns.slice(-n);
+        },
+        latestTypedAt: () => notedTypedAt,
+      }),
+      dataDir: () => dir,
+      workspaceDir: () => dir,
+    };
+    registerCompanionSoulIpc(deps as never);
+    const call = async (): Promise<Record<string, unknown>> =>
+      (await handlers.get("settings:turn-xray-diagnostics")?.({ sender: "settings-win" })) as Record<
+        string,
+        unknown
+      >;
+
+    traces = [spokenTrace(true, 410)];
+    const spoken = await call();
+    expect(spoken["ttfaMs"]).toBe(511);
+    expect(spoken["heardFrom"]).toBe("answerStarted");
+    const recent = spoken["recentHearing"] as Array<{ seq: number }>;
+    expect(recent).toHaveLength(10);
+    expect(recent[0]?.seq).toBe(12); // newest first
+    expect(recent[9]?.seq).toBe(3);
+    expect(spoken["firstTextMs"] ?? null).toBeNull();
+
+    // The records start at 1000 + i ms, so the latest spoken one started at 1011.
+    const trace = (
+      kind: string,
+      spoken: boolean,
+      at: number,
+      firstWord: number | null,
+    ): unknown => ({
+      kind,
+      spoken,
+      at: new Date(at).toISOString(),
+      ms: { whole: 900, firstWord, tts: 100 },
+    });
+
+    // forShow lists newest first: a newer typed user trace
+    traces = [trace("user", false, 5000, 350)];
+    const typed = await call();
+    expect(typed["ttfaMs"]).toBeNull();
+    expect(typed["latestTyped"]).toBe(true);
+    expect(typed["firstTextMs"]).toBe(350);
+    expect(typed["heardFrom"]).toBeUndefined();
+    expect((typed["recentHearing"] as unknown[]).length).toBe(10);
+
+    // typed with no first word: still no spoken number
+    traces = [trace("user", false, 5000, null)];
+    const noWord = await call();
+    expect(noWord["ttfaMs"]).toBeNull();
+    expect(noWord["latestTyped"]).toBe(true);
+    expect(noWord["firstTextMs"]).toBeNull();
+
+    // a typed trace older than the newest spoken record loses
+    traces = [trace("user", false, 500, 350)];
+    const older = await call();
+    expect(older["ttfaMs"]).toBe(511);
+    expect(older["latestTyped"]).toBe(false);
+    expect(older["firstTextMs"]).toBeNull();
+
+    // a newer ship trace is not the latest turn
+    traces = [trace("ship", false, 5000, 350), trace("user", true, 500, 410)];
+    const ship = await call();
+    expect(ship["ttfaMs"]).toBe(511);
+    expect(ship["latestTyped"]).toBe(false);
+
+    // attached mode has no traces at all: the time main noted for a typed turn decides
+    traces = [];
+    notedTypedAt = 5000;
+    const attachedTyped = await call();
+    expect(attachedTyped["ttfaMs"]).toBeNull();
+    expect(attachedTyped["latestTyped"]).toBe(true);
+    expect(attachedTyped["heardFrom"]).toBeUndefined();
+    expect(attachedTyped["firstTextMs"]).toBeNull();
+    // ... and a spoken turn that began after it is the latest again
+    notedTypedAt = 900;
+    const attachedSpoken = await call();
+    expect(attachedSpoken["ttfaMs"]).toBe(511);
+    expect(attachedSpoken["latestTyped"]).toBe(false);
+    notedTypedAt = undefined;
+
+    // no record and a fallback-able trace: the old firstWord + tts sum is gone
+    const bare = { ...deps, latestTtfaMs: () => null, hearing: () => ({ latest: () => undefined, recent: () => [], latestTypedAt: () => undefined }) };
+    handlers.clear();
+    registerCompanionSoulIpc(bare as never);
+    traces = [spokenTrace(true, 410)];
+    const none = await call();
+    expect(none["ttfaMs"]).toBeNull();
+    expect(none["recentHearing"]).toEqual([]);
+  });
+
   it("wires Controls Island stage:set-hologram-shader and stage:set-live-subtitles strictly for mainWindow", async () => {
     const dir = await makeTempDir("astra-p3-stage-ipc-");
     const onListeners = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
