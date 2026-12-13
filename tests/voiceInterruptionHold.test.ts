@@ -1,0 +1,691 @@
+/**
+ * The voice side tells the brain when his words are known (phase 8B-1). A barge-in holds her work
+ * instead of interrupting it; how his words came out releases the hold, and what the listener is
+ * doing sets its limits. A stop while held always stops.
+ */
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ConfigStore, type Config } from "../src/core/config.ts";
+import type { FastVoiceCommandResult } from "../src/core/fastVoiceCommands.ts";
+import { HOLD_CALLED_LIMIT_MS } from "../src/core/interruptionHold.ts";
+import { SpatialContextBinder } from "../src/core/spatialBinding.ts";
+import type { BargeInEvent } from "../src/core/voice/aec.ts";
+import type { ListenerOptions } from "../src/core/voice/listener.ts";
+import { createHearingTimeline, type HearingTimeline } from "../src/main/hearingTimeline.ts";
+import { createVoiceController, type VoiceController } from "../src/main/voiceControl.ts";
+import type { BrainEvent, HoldEnd, HoldForWordsResult, VoiceEvent } from "../src/shared/ipc.ts";
+
+vi.mock("electron", () => ({
+  app: { getAppPath: () => process.cwd() },
+}));
+
+const WAIT = { timeout: 4_000 };
+
+const S1 = "The kettle is on.";
+const S2 = "The tea will be ready soon.";
+const S3 = "Your cup is on the desk.";
+
+const PREFIX = /^\[Interrupted mid-sentence at word \d+; user heard: "/;
+/** Words that go to the brain: no fast command reads them. */
+const FOR_THE_BRAIN = "tell me more about the second option";
+
+const cleanups: (() => Promise<void> | void)[] = [];
+
+afterEach(async () => {
+  while (cleanups.length > 0) await cleanups.pop()?.();
+});
+
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve(value: T): void;
+  reject(error: unknown): void;
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolve: (value: T) => void = () => undefined;
+  let reject: (error: unknown) => void = () => undefined;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+interface ListenerInternals {
+  warm: () => Promise<void>;
+  options: ListenerOptions;
+}
+
+interface HoldVoiceOptions {
+  voice?: Partial<Config["voice"]>;
+  hasPendingApproval?: () => boolean;
+  isScreenLocked?: () => boolean;
+  isDryRunMode?: () => boolean;
+  hearing?: HearingTimeline;
+  /** Runs before the brain takes his words; throwing makes routing fail. */
+  send?: (text: string) => void;
+}
+
+interface HoldVoice {
+  controller: VoiceController;
+  listener: ListenerInternals;
+  config: ConfigStore;
+  events: VoiceEvent[];
+  sentToBrain: string[];
+  fastResults: FastVoiceCommandResult[];
+  /**
+   * What the voice side told the brain, in order: `hold` (a hold asked for), `release(how)`, the
+   * listener states, `sent` (his words) and `interrupt`.
+   */
+  log: string[];
+  /** One per hold asked for: the brain's answer, still to come (a `chat.hold` in flight). */
+  holds: Deferred<HoldForWordsResult>[];
+  interrupts: () => number;
+}
+
+/**
+ * A listening voice controller in standalone mode whose brain writes down what it is told. Its
+ * holds are answered only when a test says so.
+ */
+async function holdVoice(options: HoldVoiceOptions = {}): Promise<HoldVoice> {
+  const dir = await mkdtemp(join(tmpdir(), "astra-voice-hold-"));
+  cleanups.push(() => rm(dir, { recursive: true, force: true }));
+  const config = new ConfigStore(join(dir, "config.json"));
+  await config.load();
+  cleanups.push(() => config.whenSaved());
+  await config.update({
+    voice: {
+      ...config.value.voice,
+      needsName: false,
+      alwaysListening: false,
+      speak: "always",
+      ...options.voice,
+    },
+  });
+  const sentToBrain: string[] = [];
+  const events: VoiceEvent[] = [];
+  const fastResults: FastVoiceCommandResult[] = [];
+  const log: string[] = [];
+  const holds: Deferred<HoldForWordsResult>[] = [];
+  let interrupts = 0;
+  const controller = createVoiceController({
+    config,
+    mainWindow: () => null,
+    brain: () =>
+      ({
+        send: (text: string) => {
+          options.send?.(text);
+          sentToBrain.push(text);
+          log.push("sent");
+        },
+        interrupt: () => undefined,
+      }) as unknown as ReturnType<Parameters<typeof createVoiceController>[0]["brain"]>,
+    ...(options.hasPendingApproval ? { hasPendingApproval: options.hasPendingApproval } : {}),
+    ...(options.isScreenLocked ? { isScreenLocked: options.isScreenLocked } : {}),
+    ...(options.isDryRunMode ? { isDryRunMode: options.isDryRunMode } : {}),
+    ...(options.hearing ? { hearing: options.hearing } : {}),
+    sendToWindow: (channel, payload) => {
+      if (channel === "voice:event") events.push(payload as VoiceEvent);
+    },
+    interruptBrain: () => {
+      interrupts += 1;
+      log.push("interrupt");
+    },
+    holdBrain: () => {
+      log.push("hold");
+      const hold = deferred<HoldForWordsResult>();
+      holds.push(hold);
+      return hold.promise;
+    },
+    releaseHold: (how) => {
+      log.push(`release(${how})`);
+    },
+    holdListenerState: (state) => {
+      log.push(state);
+    },
+    rebuildTrayMenu: () => undefined,
+    fastVoice: { onResult: (result) => fastResults.push(result) },
+    // Where the pointer is, without asking the desktop: no process is started.
+    spatialBinder: new SpatialContextBinder({
+      getCursorPosition: async () => ({ x: 10, y: 10 }),
+      getWindowAt: async () => null,
+      getElementAtPoint: async () => null,
+      runner: () => Promise.reject(new Error("no desktop queries in this test")),
+    }),
+    createBackendOverride: () => ({
+      label: "mock-voice",
+      supports: () => true,
+      warm: async () => undefined,
+      synthesize: async () => ({ samples: new Float32Array(16_000), sampleRate: 16_000 }),
+      rest: async () => undefined,
+      dispose: async () => undefined,
+    }),
+  });
+  cleanups.push(() => controller.dispose());
+  await controller.createVoice();
+  const listener = controller.listener() as unknown as ListenerInternals;
+  listener.warm = async () => undefined;
+  controller.setListening(true);
+  await vi.waitFor(() => expect(controller.listening()).toBe(true), WAIT);
+  return {
+    controller,
+    listener,
+    config,
+    events,
+    sentToBrain,
+    fastResults,
+    log,
+    holds,
+    interrupts: () => interrupts,
+  };
+}
+
+function brain(v: HoldVoice, event: BrainEvent): void {
+  v.controller.onBrainEvent(event);
+}
+
+function settled(how: HoldEnd): BrainEvent {
+  return { type: "hold", state: "settled", how };
+}
+
+/** Reply `id` begins, answering his spoken words unless `initiated`, and says S1 to S3. */
+async function speaking(v: HoldVoice, id: string, options: { initiated?: boolean } = {}) {
+  const initiated = options.initiated === true;
+  const mark = v.events.length;
+  brain(v, { type: "status", state: "thinking", spoken: !initiated, initiated, reply: id });
+  brain(v, { type: "text", delta: `${S1} ${S2} ${S3}` });
+  await vi.waitFor(() => expect(spokenSince(v, mark)).toContain(S2), WAIT);
+}
+
+/**
+ * He talks over her, as the listener reports it, so the real `triggerSpeechInterruption` runs:
+ * her audio is playing, and the listener hears speech start (or a barge-in, given `event`).
+ * Returns where the voice events stood just before.
+ */
+function bargeIn(v: HoldVoice, event?: BargeInEvent): number {
+  const mark = v.events.length;
+  v.controller.setSpeakerPlaying(true);
+  if (event) v.listener.options.onBargeIn?.(event);
+  else v.listener.options.onSpeechStart();
+  return mark;
+}
+
+/** The brain answers the latest hold asked of it. */
+async function answer(v: HoldVoice, result: HoldForWordsResult): Promise<void> {
+  const hold = v.holds[v.holds.length - 1];
+  if (!hold) throw new Error("no hold was asked for");
+  hold.resolve(result);
+  await flush();
+}
+
+/** He talks over her and the brain holds her work. */
+async function heldBargeIn(v: HoldVoice): Promise<number> {
+  const mark = bargeIn(v);
+  await answer(v, "held");
+  return mark;
+}
+
+/** The sentences she handed out to be played since event `mark`, fillers and earcons aside. */
+function spokenSince(v: HoldVoice, mark: number): string[] {
+  return v.events
+    .slice(mark)
+    .flatMap((event) =>
+      event.type === "audio" && event.isFiller !== true && event.text ? [event.text] : [],
+    );
+}
+
+function unspoken(v: HoldVoice): string[] {
+  return v.events.flatMap((event) => (event.type === "unspoken" ? [event.reply] : []));
+}
+
+function stopsSince(v: HoldVoice, mark: number): number {
+  return v.events.slice(mark).filter((event) => event.type === "stop").length;
+}
+
+function paused(v: HoldVoice): boolean {
+  return v.controller.speaker()?.paused === true;
+}
+
+function releases(v: HoldVoice): string[] {
+  return v.log.filter((entry) => entry.startsWith("release("));
+}
+
+/** Lets pending work run: a sentence that was going to be synthesised would have been by now. */
+async function flush(): Promise<void> {
+  for (let i = 0; i < 3; i += 1) await new Promise((resolve) => setImmediate(resolve));
+}
+
+describe("a barge-in holds her work until his words are known", () => {
+  it("a barge-in pauses speech and holds the brain without interrupting it", async () => {
+    const v = await holdVoice();
+    await speaking(v, "r1");
+
+    const mark = bargeIn(v);
+
+    expect(v.holds).toHaveLength(1);
+    expect(v.interrupts()).toBe(0);
+    expect(paused(v)).toBe(true);
+    expect(stopsSince(v, mark)).toBe(1);
+    await answer(v, "held");
+    expect(v.log).toEqual(["hold", "busy"]);
+    expect(unspoken(v)).toEqual([]);
+    expect(spokenSince(v, mark)).toEqual([]);
+  });
+
+  it("no words: the hold is released with no-words and speech resumes", async () => {
+    const v = await holdVoice();
+    await speaking(v, "r1");
+    const mark = await heldBargeIn(v);
+
+    v.listener.options.onEndedWithoutWords?.();
+
+    expect(v.log).toEqual(["hold", "busy", "release(no-words)", "idle"]);
+    expect(paused(v)).toBe(false);
+    await vi.waitFor(() => expect(spokenSince(v, mark)).toContain(S2), WAIT);
+    expect(unspoken(v)).toEqual([]);
+  });
+
+  it("no words with nothing held resumes the same way", async () => {
+    const v = await holdVoice();
+    await speaking(v, "r1");
+    const mark = bargeIn(v);
+    await answer(v, "none");
+
+    v.listener.options.onEndedWithoutWords?.();
+
+    expect(v.log).toEqual(["hold", "busy"]);
+    expect(paused(v)).toBe(false);
+    await vi.waitFor(() => expect(spokenSince(v, mark)).toContain(S2), WAIT);
+    expect(unspoken(v)).toEqual([]);
+  });
+
+  it("stop reading while held releases with words", async () => {
+    const v = await holdVoice();
+    await speaking(v, "r1");
+    const mark = await heldBargeIn(v);
+
+    v.listener.options.onUtterance("stop reading");
+
+    await vi.waitFor(() => expect(v.log).toContain("idle"), WAIT);
+    expect(v.log).toEqual(["hold", "busy", "release(words)", "idle"]);
+    expect(paused(v)).toBe(false);
+    expect(unspoken(v)).toEqual(["r1"]);
+    await flush();
+    expect(v.sentToBrain).toEqual([]);
+    expect(spokenSince(v, mark)).toEqual([]);
+  });
+
+  it("words not for her release with not-for-her and resume", async () => {
+    const v = await holdVoice({ voice: { needsName: true } });
+    await speaking(v, "r1", { initiated: true });
+    const mark = await heldBargeIn(v);
+
+    v.listener.options.onUtterance("no, I'm on the phone");
+
+    await vi.waitFor(() => expect(v.log).toContain("idle"), WAIT);
+    expect(v.log).toEqual(["hold", "busy", "release(not-for-her)", "idle"]);
+    expect(paused(v)).toBe(false);
+    await vi.waitFor(() => expect(spokenSince(v, mark)).toContain(S2), WAIT);
+    expect(unspoken(v)).toEqual([]);
+    expect(v.sentToBrain).toEqual([]);
+  });
+
+  it("answered here releases with answered-here, with no resume", async () => {
+    const v = await holdVoice();
+    await speaking(v, "r1");
+    const mark = await heldBargeIn(v);
+
+    // A fast command answered on this machine, without the brain.
+    v.listener.options.onUtterance("where were we");
+
+    await vi.waitFor(() => expect(v.log).toContain("idle"), WAIT);
+    expect(v.fastResults[0]?.matched).toBe(true);
+    expect(v.log).toEqual(["hold", "busy", "release(answered-here)", "idle"]);
+    expect(paused(v)).toBe(false);
+    expect(unspoken(v)).toEqual(["r1"]);
+    await flush();
+    expect(v.sentToBrain).toEqual([]);
+    const after = spokenSince(v, mark);
+    expect(after).not.toContain(S2);
+    expect(after).not.toContain(S3);
+  });
+
+  it("a bare wake word reports called and keeps the snapshot", async () => {
+    const v = await holdVoice({ voice: { needsName: true } });
+    await speaking(v, "r1", { initiated: true });
+    const mark = await heldBargeIn(v);
+    const heard = v.controller.lastBargeIn();
+    expect(heard).not.toBeNull();
+
+    v.listener.options.onUtterance("Astra");
+
+    await vi.waitFor(() => expect(v.log).toContain("called"), WAIT);
+    expect(v.log).toEqual(["hold", "busy", "called"]);
+    expect(paused(v)).toBe(true);
+    expect(v.controller.lastBargeIn()).toBe(heard);
+    await flush();
+    expect(spokenSince(v, mark)).toEqual([]);
+
+    // Her name opened the conversation: his next words are for her, and carry what he heard.
+    v.listener.options.onUtterance(FOR_THE_BRAIN);
+
+    await vi.waitFor(() => expect(v.sentToBrain).toHaveLength(1), WAIT);
+    expect(v.sentToBrain[0]).toMatch(PREFIX);
+    expect(v.sentToBrain[0]).toContain(FOR_THE_BRAIN);
+    await vi.waitFor(() => expect(v.log.at(-1)).toBe("idle"), WAIT);
+    expect(v.log).toEqual(["hold", "busy", "called", "busy", "sent", "idle"]);
+    expect(releases(v)).toEqual([]);
+  });
+
+  it("idle is reported only after routing finishes or after onEndedWithoutWords, never on listening", async () => {
+    const v = await holdVoice();
+    await speaking(v, "r1");
+    const mark = await heldBargeIn(v);
+    const { onState } = v.listener.options;
+
+    // The listener works his words out; a state told once is not told again.
+    onState("hearing");
+    onState("transcribing");
+    expect(v.log).toEqual(["hold", "busy"]);
+    // It says it is listening again before his words are routed.
+    onState("listening");
+    expect(v.log).toEqual(["hold", "busy"]);
+    v.listener.options.onUtterance(FOR_THE_BRAIN);
+
+    await vi.waitFor(() => expect(v.log.at(-1)).toBe("idle"), WAIT);
+    expect(v.log).toEqual(["hold", "busy", "sent", "idle"]);
+    // Every state still reaches the window.
+    const states = v.events
+      .slice(mark)
+      .flatMap((event) => (event.type === "state" ? [event.state] : []));
+    expect(states).toEqual(["hearing", "transcribing", "listening"]);
+  });
+
+  it("a rejected handleUtterance still reports idle", async () => {
+    const v = await holdVoice({
+      send: () => {
+        throw new Error("the brain went away");
+      },
+    });
+    await speaking(v, "r1");
+    await heldBargeIn(v);
+
+    v.listener.options.onUtterance(FOR_THE_BRAIN);
+
+    await vi.waitFor(() => expect(v.log.at(-1)).toBe("idle"), WAIT);
+    expect(v.log).toEqual(["hold", "busy", "idle"]);
+    expect(v.sentToBrain).toEqual([]);
+  });
+
+  it("a settled event that arrives before the chat.hold reply wins", async () => {
+    const v = await holdVoice();
+    await speaking(v, "r1");
+    const mark = bargeIn(v);
+    // The brain held and then settled the hold before its answer to the ask came back.
+    brain(v, { type: "hold", state: "held" });
+    brain(v, settled("turn-ended"));
+    await answer(v, "held");
+
+    v.listener.options.onEndedWithoutWords?.();
+
+    expect(v.log).toEqual(["hold", "busy"]);
+    expect(paused(v)).toBe(false);
+    await vi.waitFor(() => expect(spokenSince(v, mark)).toContain(S2), WAIT);
+  });
+
+  it("a hold settled and then held again before the chat.hold reply counts as held", async () => {
+    const v = await holdVoice();
+    await speaking(v, "r1");
+    bargeIn(v);
+    // An earlier hold ends while this ask is in flight; then the brain holds for this barge-in.
+    brain(v, settled("turn-ended"));
+    brain(v, { type: "hold", state: "held" });
+    await answer(v, "held");
+
+    v.listener.options.onEndedWithoutWords?.();
+
+    expect(v.log).toEqual(["hold", "busy", "release(no-words)", "idle"]);
+  });
+
+  it("an earlier hold's settle or late answer does not change the next one", async () => {
+    const v = await holdVoice();
+    await speaking(v, "r1");
+    // The first ask is still in flight when its hold settles; a cough picks her speech up again.
+    const first = bargeIn(v);
+    brain(v, settled("turn-ended"));
+    v.listener.options.onEndedWithoutWords?.();
+    await vi.waitFor(() => expect(spokenSince(v, first)).toContain(S2), WAIT);
+
+    bargeIn(v);
+    await answer(v, "held");
+    // The first ask's answer comes in only now.
+    v.holds[0]?.resolve("none");
+    await flush();
+    v.listener.options.onUtterance("stop reading");
+
+    await vi.waitFor(() => expect(v.log.at(-1)).toBe("idle"), WAIT);
+    expect(v.log).toEqual([
+      "hold",
+      "busy",
+      "release(no-words)",
+      "idle",
+      "hold",
+      "busy",
+      "release(words)",
+      "idle",
+    ]);
+  });
+
+  it("limit, cap or link-closed discard speech", async () => {
+    const v = await holdVoice();
+    const expected: string[] = [];
+    for (const [index, how] of (["limit", "cap", "link-closed"] as const).entries()) {
+      const id = `r${index + 1}`;
+      await speaking(v, id);
+      const mark = await heldBargeIn(v);
+
+      brain(v, settled(how));
+
+      expected.push(id);
+      expect(paused(v), how).toBe(false);
+      expect(unspoken(v), how).toEqual(expected);
+      await flush();
+      expect(spokenSince(v, mark), how).toEqual([]);
+    }
+
+    // Control: the brain settling a hold the voice side released itself leaves her speech alone.
+    await speaking(v, "r4");
+    const mark = await heldBargeIn(v);
+    v.listener.options.onEndedWithoutWords?.();
+    brain(v, settled("no-words"));
+    await vi.waitFor(() => expect(spokenSince(v, mark)).toContain(S2), WAIT);
+    expect(unspoken(v)).toEqual(expected);
+  });
+
+  it("a rejected chat.hold leaves nothing held", async () => {
+    const v = await holdVoice({ hasPendingApproval: () => true });
+    await speaking(v, "r1");
+    bargeIn(v);
+
+    v.holds[0]?.reject(new Error("the daemon link closed"));
+    await flush();
+    v.listener.options.onEndedWithoutWords?.();
+
+    expect(v.log).toEqual(["hold", "busy"]);
+    // Nothing held: a stop under a waiting question leaves her work alone, as before 8B-1.
+    v.listener.options.onUtterance("stop");
+    await vi.waitFor(() => expect(v.fastResults).toHaveLength(1), WAIT);
+    expect(v.interrupts()).toBe(0);
+    expect(v.log).toEqual(["hold", "busy"]);
+  });
+
+  it("a third barge-in in the same reply still holds the work, but speech does not resume", async () => {
+    const v = await holdVoice({ voice: { needsName: true } });
+    await speaking(v, "r1", { initiated: true });
+
+    // 1: words not for her; she picks up again.
+    const first = await heldBargeIn(v);
+    v.listener.options.onUtterance("no, I'm on the phone");
+    await vi.waitFor(() => expect(spokenSince(v, first)).toContain(S2), WAIT);
+    brain(v, settled("not-for-her"));
+
+    // 2: a cough; she picks up again.
+    await heldBargeIn(v);
+    v.listener.options.onEndedWithoutWords?.();
+    expect(paused(v)).toBe(false);
+    brain(v, settled("no-words"));
+
+    // 3: the brain holds her work again, but a second cough in one reply drops her speech.
+    const third = bargeIn(v);
+    brain(v, { type: "hold", state: "held" });
+    await answer(v, "held");
+    expect(v.holds).toHaveLength(3);
+    v.listener.options.onEndedWithoutWords?.();
+
+    expect(releases(v)).toEqual(["release(not-for-her)", "release(no-words)", "release(no-words)"]);
+    expect(paused(v)).toBe(false);
+    expect(unspoken(v)).toEqual(["r1"]);
+    await flush();
+    expect(spokenSince(v, third)).toEqual([]);
+  });
+});
+
+describe("a stop while held always stops", () => {
+  it("stop while held aborts, even with a question pending, the screen locked, or chat.hold still in flight", async () => {
+    const cases: [string, HoldVoiceOptions, HoldForWordsResult | null][] = [
+      ["a question pending", { hasPendingApproval: () => true }, "held"],
+      ["the screen locked", { isScreenLocked: () => true }, "held"],
+      ["chat.hold still in flight", { hasPendingApproval: () => true }, null],
+    ];
+    for (const [why, options, result] of cases) {
+      const v = await holdVoice(options);
+      await speaking(v, "r1");
+      bargeIn(v);
+      if (result) await answer(v, result);
+      expect(v.interrupts(), why).toBe(0);
+
+      v.listener.options.onUtterance("stop");
+
+      await vi.waitFor(() => expect(v.fastResults, why).toHaveLength(1), WAIT);
+      expect(v.fastResults[0]?.matched && v.fastResults[0].commandKind, why).toBe("stop");
+      expect(v.interrupts(), why).toBe(1);
+      expect(paused(v), why).toBe(false);
+    }
+  });
+
+  it("stop never sends a release", async () => {
+    const v = await holdVoice();
+    await speaking(v, "r1");
+    await heldBargeIn(v);
+
+    v.listener.options.onUtterance("stop");
+
+    await vi.waitFor(() => expect(v.log.at(-1)).toBe("idle"), WAIT);
+    expect(v.fastResults).toHaveLength(1);
+    expect(v.log).toEqual(["hold", "busy", "interrupt", "idle"]);
+  });
+
+  it("a held stop in dry-run aborts and does not reply with the preview text", async () => {
+    const hearing = createHearingTimeline({ now: () => Date.now() });
+    const setRoute = vi.spyOn(hearing, "setRoute");
+    const v = await holdVoice({ isDryRunMode: () => true, hearing });
+    await speaking(v, "r1");
+    const mark = await heldBargeIn(v);
+
+    v.listener.options.onUtterance("stop");
+
+    await vi.waitFor(() => expect(v.log.at(-1)).toBe("idle"), WAIT);
+    expect(v.log).toEqual(["hold", "busy", "interrupt", "idle"]);
+    expect(setRoute).toHaveBeenCalledWith("fast");
+    expect(v.events.slice(mark)).toContainEqual({ type: "heard", text: "stop", noReply: true });
+    expect(paused(v)).toBe(false);
+    expect(unspoken(v)).toEqual(["r1"]);
+    await flush();
+    expect(v.fastResults).toEqual([]);
+    expect(spokenSince(v, mark)).toEqual([]);
+    expect(JSON.stringify(v.events.slice(mark))).not.toContain("Dry-run preview");
+  });
+
+  it("hands off said while held: the release follows the setting", async () => {
+    const v = await holdVoice();
+    const save = v.config.update.bind(v.config);
+    const saving = deferred<undefined>();
+    vi.spyOn(v.config, "update").mockImplementation(async (patch) => {
+      await saving.promise;
+      await save(patch);
+      v.log.push(`saved handsOff=${String(patch.handsOff)}`);
+    });
+    await speaking(v, "r1");
+    await heldBargeIn(v);
+
+    v.listener.options.onUtterance("hands off");
+    await flush();
+    expect(v.log).toEqual(["hold", "busy"]);
+    saving.resolve(undefined);
+
+    await vi.waitFor(() => expect(v.log.at(-1)).toBe("idle"), WAIT);
+    expect(v.log).toEqual([
+      "hold",
+      "busy",
+      "saved handsOff=true",
+      "release(answered-here)",
+      "idle",
+    ]);
+    expect(v.config.value.handsOff).toBe(true);
+  });
+});
+
+describe("her name alone with nothing held", () => {
+  it("a bare wake word with nothing held ends the pause after the called limit", async () => {
+    const v = await holdVoice({ voice: { needsName: true } });
+    await speaking(v, "r1", { initiated: true });
+    const mark = bargeIn(v);
+    await answer(v, "none");
+    // Only the timers the controller sets: everything else runs as it would.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    cleanups.push(() => {
+      vi.useRealTimers();
+    });
+
+    v.listener.options.onUtterance("Astra");
+    await flush();
+
+    expect(paused(v)).toBe(true);
+    vi.advanceTimersByTime(HOLD_CALLED_LIMIT_MS - 1);
+    expect(paused(v)).toBe(true);
+    expect(unspoken(v)).toEqual([]);
+    vi.advanceTimersByTime(1);
+    expect(paused(v)).toBe(false);
+    expect(unspoken(v)).toEqual(["r1"]);
+    await flush();
+    expect(spokenSince(v, mark)).toEqual([]);
+
+    // Control: his words within the limit end that pause, and the limit goes with it. A later
+    // pause, with no wake word of its own, is not cut short when the first limit would have run out.
+    await speaking(v, "r2", { initiated: true });
+    bargeIn(v);
+    await answer(v, "none");
+    v.listener.options.onUtterance("Astra");
+    await flush();
+    vi.advanceTimersByTime(HOLD_CALLED_LIMIT_MS / 2);
+    v.listener.options.onUtterance(FOR_THE_BRAIN);
+    await vi.waitFor(() => expect(v.sentToBrain).toHaveLength(1), WAIT);
+    expect(unspoken(v)).toEqual(["r1", "r2"]);
+    await speaking(v, "r3", { initiated: true });
+    // Through the listener's barge-in report alone: speech starting would end the limit itself.
+    bargeIn(v, {
+      fullText: `${S1} ${S2} ${S3}`,
+      heardText: S1,
+      spokenWordOffset: 4,
+      elapsedMs: 900,
+      ratio: 0.3,
+    });
+    await answer(v, "none");
+    expect(paused(v)).toBe(true);
+    vi.advanceTimersByTime(HOLD_CALLED_LIMIT_MS);
+    expect(paused(v)).toBe(true);
+    expect(unspoken(v)).toEqual(["r1", "r2"]);
+  });
+});

@@ -82,6 +82,7 @@ import {
   type AppState,
   type BrainEvent,
   type HeldCorner,
+  type HoldForWordsResult,
   type LiveSubtitlesMode,
   type LiveSubtitlesStatus,
   type LiveSubtitlesTelemetry,
@@ -1604,6 +1605,11 @@ const voice = createVoiceController({
     sendToWindow(channel, ...args);
   },
   interruptBrain,
+  holdBrain: holdBrainForWords,
+  releaseHold: (how) => {
+    brain?.releaseHold(how);
+  },
+  holdListenerState: (state) => brain?.holdListenerState(state),
   rebuildTrayMenu: () => rebuildTrayMenu(),
   onCallHushingChange: (_sig, state) => {
     syncUpdaterInhibitor("call-hushing", Boolean(state?.active), state?.appName ?? undefined);
@@ -2395,6 +2401,23 @@ function interruptBrain(): void {
   if (!brain && attachedClient) {
     void attachedClient.interruptChat().catch(() => undefined);
   }
+}
+
+/**
+ * He talked over her (8B-1): her brain holds its work until his words are known. Attached to her
+ * daemon, it is interrupted as before, for now.
+ */
+function holdBrainForWords(): Promise<HoldForWordsResult> {
+  if (brain) {
+    const result = brain.holdForWords();
+    if (result === "interrupted") toldStopped();
+    return Promise.resolve(result);
+  }
+  if (attachedClient) {
+    interruptBrain();
+    return Promise.resolve("interrupted");
+  }
+  return Promise.resolve("none");
 }
 
 function onEngineStatus(status: EngineStatus): void {
