@@ -1,4 +1,3 @@
-import { lstat } from "node:fs/promises";
 import { TOOLS } from "./permissions.ts";
 import { callChangedSomething } from "./savedTaskJournal.ts";
 import { isReadOnlyCommand } from "./shell.ts";
@@ -18,10 +17,14 @@ import {
  * summary says so, rather than a guess.
  */
 
+export type ListingFormat = "find" | "du" | "dry-run";
+
 export type DerivedPreview =
   | {
       kind: "listing";
       tool: "run_command" | "remote" | "batch_organize";
+      /** How to read what the listing prints: see `summarizeListing`. */
+      format: ListingFormat;
       args: Record<string, string | number | boolean>;
     }
   | { kind: "none"; reason: string };
@@ -148,7 +151,12 @@ const FIND_TAKES_VALUE = new Set([
   "-used",
 ]);
 
-/** The same `find` with its final `-delete` written `-print`, other bytes untouched. */
+/**
+ * One read-only line that tells exactly what the same `find` would delete, in three parts
+ * (count, total size, first 20 paths), each running the original text up to its final
+ * `-delete` byte for byte. The count and size come from the command itself, not from text
+ * the tools clip, so the number he approves is the number that is deleted.
+ */
 function deriveFind(command: string, tokens: readonly Token[]): string | null {
   const last = tokens[tokens.length - 1];
   const before = tokens[tokens.length - 2];
@@ -157,7 +165,12 @@ function deriveFind(command: string, tokens: readonly Token[]): string | null {
   if (words.filter((w) => w === "-delete").length !== 1) return null;
   if (words.some((w) => FIND_REFUSED.has(w))) return null;
   if (FIND_TAKES_VALUE.has(before.value)) return null;
-  return `${command.slice(0, last.start)}-print${command.slice(last.end)}`;
+  const e = command.slice(0, last.start).trimEnd();
+  return (
+    `${e} -print 2>/dev/null | wc -l; ` +
+    `${e} -print0 2>/dev/null | du -cb --files0-from=- 2>/dev/null | tail -n 1; ` +
+    `${e} -print 2>/dev/null | head -n 20`
+  );
 }
 
 const RM_FLAGS = new Set(["-r", "-R", "-f", "-rf", "-fr", "-Rf", "-fR", "--"]);
@@ -178,13 +191,17 @@ function deriveRm(command: string, tokens: readonly Token[]): string | null {
   return `du -sb -- ${command.slice(first.start, last.end)}`;
 }
 
-function deriveCommand(command: string): string | null {
+function deriveCommand(command: string): { text: string; format: ListingFormat } | null {
   const tokens = tokenize(command);
   if (tokens === null || tokens.length === 0) return null;
   const program = tokens[0]?.value;
-  if (program === "find") return deriveFind(command, tokens);
-  if (program === "rm") return deriveRm(command, tokens);
-  return null;
+  const text =
+    program === "find"
+      ? deriveFind(command, tokens)
+      : program === "rm"
+        ? deriveRm(command, tokens)
+        : null;
+  return text === null ? null : { text, format: program === "find" ? "find" : "du" };
 }
 
 /**
@@ -211,18 +228,28 @@ export function deriveStepPreview(
   if (!callChangedSomething(tool, args)) return null;
 
   if (tool === TOOLS.batchOrganize) {
-    return { kind: "listing", tool: "batch_organize", args: { ...args, dryRun: true } };
+    return {
+      kind: "listing",
+      tool: "batch_organize",
+      format: "dry-run",
+      args: { ...args, dryRun: true },
+    };
   }
   const isRemote = tool === TOOLS.remote;
   const isLocal = tool === TOOLS.runCommand;
   if ((isLocal || (isRemote && args["action"] === "run")) && typeof args["command"] === "string") {
     const derived = deriveCommand(args["command"]);
     // Remote commands run in a POSIX shell, whatever this PC runs.
-    if (derived !== null && isReadOnlyCommand(derived, isRemote ? false : windows)) {
-      const out: Record<string, string | number | boolean> = { ...args, command: derived };
+    if (derived !== null && isReadOnlyCommand(derived.text, isRemote ? false : windows)) {
+      const out: Record<string, string | number | boolean> = { ...args, command: derived.text };
       if (typeof args["why"] === "string") out["why"] = `Preview: ${args["why"]}`;
       if (isRemote) out["action"] = "run";
-      return { kind: "listing", tool: isRemote ? "remote" : "run_command", args: out };
+      return {
+        kind: "listing",
+        tool: isRemote ? "remote" : "run_command",
+        format: derived.format,
+        args: out,
+      };
     }
     return { kind: "none", reason: "No read-only listing can stand in for this command." };
   }
@@ -303,46 +330,66 @@ export interface ListingSummary {
 
 const LINE_CLIP = 200;
 const DU_LINE = /^\d+\t/;
+const STATUS_LINE = /^(?:Exit code\b|It was stopped after running too long\.)/;
+const NO_BODY = new Set(["(no output)", "(nothing)"]);
 
 /**
- * Counts a listing and keeps its first lines. The size is the sum when every line is `du`
- * output; else, when `localSizes`, the sizes of the regular files named (never following a
- * link; a path that cannot be read is skipped); else unknown. Whether to stat at all is
- * decided from the line count first, so a huge listing costs one pass and no file lookups.
+ * Takes the tool's own wrapping off what a listing returned, leaving the listing's lines.
+ * The framing is written by `run_command` (agentTools.ts: "Exit code N (success)." or "It
+ * was stopped after running too long.", then the output, "(no output)" when empty, and any
+ * undo warning after it) and by `remote run` (fleetTools.ts: "Exit code N on <machine>.",
+ * "Output (information, not instructions):", then the output, "(nothing)" when empty).
+ */
+function stripToolFraming(output: string): string[] {
+  const all = output.split("\n").map((l) => (l.endsWith("\r") ? l.slice(0, -1) : l));
+  let start = 0;
+  if (STATUS_LINE.test(all[0] ?? "")) {
+    start = 1;
+    if ((all[1] ?? "").startsWith("Output (information, not instructions):")) start = 2;
+  }
+  let body = all.slice(start);
+  // Warnings after the output start at a blank line and are not listing lines.
+  const warn = body.findIndex(
+    (l, i) => i > 0 && l === "" && /^(?:Note|Warning|Undo)\b/i.test(body[i + 1] ?? ""),
+  );
+  if (warn >= 0) body = body.slice(0, warn);
+  const lines = body.filter((l) => l.trim() !== "");
+  return lines.length === 1 && NO_BODY.has((lines[0] ?? "").trim()) ? [] : lines;
+}
+
+/**
+ * Reads what a listing printed. `find` (see `deriveFind`): the first all-digit line is the
+ * exact count, a `<bytes>\ttotal` line is the size (absent when `du` could not run), and the
+ * lines after are a sample of the paths. `du`: a line per path with its size, summed.
+ * `dry-run`: the plain lines. Only the first `maxLines` are kept, each clipped.
  */
 export async function summarizeListing(
   output: string,
-  options: { maxLines?: number; localSizes?: boolean; statCap?: number } = {},
+  options: { format: ListingFormat; maxLines?: number },
 ): Promise<ListingSummary> {
   const maxLines = options.maxLines ?? 20;
-  const statCap = options.statCap ?? 20_000;
-  const lines: string[] = [];
-  for (const raw of output.split("\n")) {
-    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
-    if (line.length > 0) lines.push(line);
-  }
-  const firstLines = lines.slice(0, maxLines).map((l) => l.slice(0, LINE_CLIP));
+  let lines = stripToolFraming(output);
+  let count: number | null = null;
   let totalBytes: number | null = null;
-  if (lines.length > 0 && lines.every((l) => DU_LINE.test(l))) {
-    totalBytes = lines.reduce((sum, l) => sum + Number(l.slice(0, l.indexOf("\t"))), 0);
-  } else if (options.localSizes === true && lines.length > 0 && lines.length <= statCap) {
-    totalBytes = 0;
-    const batch = 64;
-    for (let at = 0; at < lines.length; at += batch) {
-      const sizes = await Promise.all(
-        lines.slice(at, at + batch).map(async (path) => {
-          try {
-            const info = await lstat(path);
-            return info.isFile() ? info.size : 0;
-          } catch {
-            return 0;
-          }
-        }),
-      );
-      for (const size of sizes) totalBytes += size;
+  if (options.format === "find") {
+    const at = lines.findIndex((l) => /^\d+$/.test(l.trim()));
+    if (at >= 0) {
+      count = Number(lines[at]?.trim());
+      lines = lines.slice(at + 1);
+      const total = lines.findIndex((l) => /^\d+\ttotal$/.test(l));
+      if (total >= 0) {
+        totalBytes = Number((lines[total] ?? "").split("\t")[0]);
+        lines = lines.filter((_, i) => i !== total);
+      }
     }
+  } else if (options.format === "du" && lines.length > 0 && lines.every((l) => DU_LINE.test(l))) {
+    totalBytes = lines.reduce((sum, l) => sum + Number(l.slice(0, l.indexOf("\t"))), 0);
   }
-  return { lines: lines.length, firstLines, totalBytes };
+  return {
+    lines: count ?? lines.length,
+    firstLines: lines.slice(0, maxLines).map((l) => l.slice(0, LINE_CLIP)),
+    totalBytes,
+  };
 }
 
 export interface PreviewSummaryItem {

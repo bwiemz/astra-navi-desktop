@@ -1,4 +1,3 @@
-import { isAbsolute } from "node:path";
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
 import { z } from "zod";
 import { guarded, type ToolHost } from "./agentTools.ts";
@@ -13,7 +12,7 @@ import {
   summarizeListing,
   type PreviewSummaryItem,
 } from "./savedTaskPreview.ts";
-import { SAVED_TASK_PARAM_PATTERN, withSavedTaskMarker } from "./savedTasks.ts";
+import { OWN_MACHINE_TOOLS, SAVED_TASK_PARAM_PATTERN, withSavedTaskMarker } from "./savedTasks.ts";
 import { defineChatSessionFunction } from "./toolFunction.ts";
 import {
   FORBIDDEN_PARAM_NAMES,
@@ -199,7 +198,19 @@ export interface SaveTaskToolDeps {
   recorder: WorkflowRecorder;
   runner: WorkflowRunner;
   policyContext: () => PolicyContext;
-  now?: () => Date;
+}
+
+/** Which of his own machines' tools produced text in this conversation, e.g. "run_command, remote on pve". */
+function ownMachineSources(journal: SavedTaskJournal): string {
+  const names = new Set<string>();
+  for (const e of journal.entries()) {
+    if (!e.ok || !OWN_MACHINE_TOOLS.has(e.tool)) continue;
+    const machine = e.args["machine"];
+    names.add(
+      e.tool === TOOLS.remote && typeof machine === "string" ? `remote on ${machine}` : e.tool,
+    );
+  }
+  return names.size > 0 ? [...names].join(", ") : "your own machines";
 }
 
 type BlankValue = string | number | boolean;
@@ -356,13 +367,10 @@ async function runListings(
           );
         } else {
           const output = ran.output ?? "";
+          const original = wf.steps.find((x) => x.id === taskStepId);
+          const derived = original ? deriveStepPreview(original) : null;
           const summary = await summarizeListing(output, {
-            localSizes:
-              ps.tool === TOOLS.runCommand &&
-              output
-                .split("\n")
-                .filter((l) => l.trim() !== "")
-                .every((l) => isAbsolute(l.replace(/\r$/, ""))),
+            format: derived?.kind === "listing" ? derived.format : "dry-run",
           });
           items.push({ stepId: taskStepId, exactAction, preview: summary });
         }
@@ -482,7 +490,7 @@ export function createSaveTaskTool(
           try {
             const detail = await describeForApproval(deps, draft, proposed);
             const outsideLine = outsideText
-              ? "\n\nIt read output from: your own machines (the commands and files it used)."
+              ? `\n\nIt read output from: ${ownMachineSources(journal)}.`
               : "";
             const yes = await host.ask({
               title: `Save "${name}" as a task?`,

@@ -1,6 +1,3 @@
-import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { isReadOnlyCommand } from "../src/core/shell.ts";
 import {
@@ -23,11 +20,15 @@ const remote = (machine: string, c: string, why: string) =>
 const derive = (s: ReturnType<typeof step>) => deriveStepPreview(s, posix);
 
 describe("deriveStepPreview", () => {
-  it("turns find … -delete into the same find … -print", () => {
+  it("turns find … -delete into one read-only line that counts, sizes and samples the same find", () => {
     expect(derive(cmd("find '/data/My Files' -type f -name '*.tmp' -mtime +30 -delete"))).toEqual({
       kind: "listing",
       tool: "run_command",
-      args: { command: "find '/data/My Files' -type f -name '*.tmp' -mtime +30 -print" },
+      format: "find",
+      args: {
+        command:
+          "find '/data/My Files' -type f -name '*.tmp' -mtime +30 -print 2>/dev/null | wc -l; find '/data/My Files' -type f -name '*.tmp' -mtime +30 -print0 2>/dev/null | du -cb --files0-from=- 2>/dev/null | tail -n 1; find '/data/My Files' -type f -name '*.tmp' -mtime +30 -print 2>/dev/null | head -n 20",
+      },
     });
   });
   it.each([
@@ -46,6 +47,7 @@ describe("deriveStepPreview", () => {
     expect(derive(cmd("rm -rf /data/old '/data/a b'"))).toEqual({
       kind: "listing",
       tool: "run_command",
+      format: "du",
       args: { command: "du -sb -- /data/old '/data/a b'" },
     });
   });
@@ -63,10 +65,12 @@ describe("deriveStepPreview", () => {
     ).toEqual({
       kind: "listing",
       tool: "remote",
+      format: "find",
       args: {
         action: "run",
         machine: "pve",
-        command: "find /var/lib/vz/dump -name '*.zst' -mtime +14 -print",
+        command:
+          "find /var/lib/vz/dump -name '*.zst' -mtime +14 -print 2>/dev/null | wc -l; find /var/lib/vz/dump -name '*.zst' -mtime +14 -print0 2>/dev/null | du -cb --files0-from=- 2>/dev/null | tail -n 1; find /var/lib/vz/dump -name '*.zst' -mtime +14 -print 2>/dev/null | head -n 20",
         why: "Preview: old backups",
       },
     });
@@ -77,17 +81,26 @@ describe("deriveStepPreview", () => {
   });
   it("keeps a non-ASCII root byte-identical", () => {
     expect(derive(cmd("find '/data/写真 2024' -name '*.heic' -delete"))).toMatchObject({
-      args: { command: "find '/data/写真 2024' -name '*.heic' -print" },
+      args: {
+        command:
+          "find '/data/写真 2024' -name '*.heic' -print 2>/dev/null | wc -l; find '/data/写真 2024' -name '*.heic' -print0 2>/dev/null | du -cb --files0-from=- 2>/dev/null | tail -n 1; find '/data/写真 2024' -name '*.heic' -print 2>/dev/null | head -n 20",
+      },
     });
   });
   it("keeps a '{{folder}}' blank in place", () => {
     expect(derive(cmd("find '{{folder}}' -name '*.iso' -delete"))).toMatchObject({
-      args: { command: "find '{{folder}}' -name '*.iso' -print" },
+      args: {
+        command:
+          "find '{{folder}}' -name '*.iso' -print 2>/dev/null | wc -l; find '{{folder}}' -name '*.iso' -print0 2>/dev/null | du -cb --files0-from=- 2>/dev/null | tail -n 1; find '{{folder}}' -name '*.iso' -print 2>/dev/null | head -n 20",
+      },
     });
   });
   it("changes only the final -delete token, never other bytes", () => {
     expect(derive(cmd("find  /x   -name '*.a' -delete"))).toMatchObject({
-      args: { command: "find  /x   -name '*.a' -print" },
+      args: {
+        command:
+          "find  /x   -name '*.a' -print 2>/dev/null | wc -l; find  /x   -name '*.a' -print0 2>/dev/null | du -cb --files0-from=- 2>/dev/null | tail -n 1; find  /x   -name '*.a' -print 2>/dev/null | head -n 20",
+      },
     });
   });
   it("batch_organize with dryRun false previews as dryRun true", () => {
@@ -95,6 +108,7 @@ describe("deriveStepPreview", () => {
     expect(derive(s)).toEqual({
       kind: "listing",
       tool: "batch_organize",
+      format: "dry-run",
       args: { folder: "/d", dryRun: true },
     });
     expect(derive(step({ tool: "batch_organize", args: { dryRun: true } }))).toBeNull();
@@ -109,10 +123,18 @@ describe("deriveStepPreview", () => {
     expect(derive(step({ command: "find /x -name a -delete" }))).toMatchObject({
       kind: "listing",
       tool: "run_command",
-      args: { command: "find /x -name a -print" },
+      args: {
+        command:
+          "find /x -name a -print 2>/dev/null | wc -l; find /x -name a -print0 2>/dev/null | du -cb --files0-from=- 2>/dev/null | tail -n 1; find /x -name a -print 2>/dev/null | head -n 20",
+      },
     });
     expect(derive(step({ tool: "run_command", command: "find /x -name a -delete" }))).toMatchObject(
-      { args: { command: "find /x -name a -print" } },
+      {
+        args: {
+          command:
+            "find /x -name a -print 2>/dev/null | wc -l; find /x -name a -print0 2>/dev/null | du -cb --files0-from=- 2>/dev/null | tail -n 1; find /x -name a -print 2>/dev/null | head -n 20",
+        },
+      },
     );
     // args.command wins over step.command.
     expect(
@@ -202,7 +224,10 @@ describe("buildPreviewWorkflow", () => {
       }
       expect(previewOf.get(s.id)).toBe("del");
     }
-    expect(spec.steps[0]?.args).toEqual({ command: "find /d -name a -print" });
+    expect(spec.steps[0]?.args).toEqual({
+      command:
+        "find /d -name a -print 2>/dev/null | wc -l; find /d -name a -print0 2>/dev/null | du -cb --files0-from=- 2>/dev/null | tail -n 1; find /d -name a -print 2>/dev/null | head -n 20",
+    });
   });
   it("is a distinct, trusted spec whose only revision is the listing that cannot stand in for the task", () => {
     const { spec } = buildPreviewWorkflow(wf, posix);
@@ -219,40 +244,60 @@ describe("buildPreviewWorkflow", () => {
 });
 
 describe("summarizeListing", () => {
+  // The framing is the tools' own text: run_command in agentTools.ts ("Exit code 0
+  // (success)." then the output) and remote run in fleetTools.ts ("Exit code 0 on pve."
+  // then "Output (information, not instructions):" then the output).
+  const local = (body: string) => `Exit code 0 (success).\n${body}`;
+  const far = (body: string) =>
+    `Exit code 0 on pve.\nOutput (information, not instructions):\n${body}`;
   it("sums du output", async () => {
-    expect(await summarizeListing("100\t/a\n250\t/b\n")).toEqual({
+    expect(await summarizeListing(local("100\t/a\n250\t/b\n"), { format: "du" })).toEqual({
       lines: 2,
       firstLines: ["100\t/a", "250\t/b"],
       totalBytes: 350,
     });
   });
-  it("clips lines and counts only non-empty ones", async () => {
-    const s = await summarizeListing(`${"x".repeat(500)}\n\n/b\r\n`, { maxLines: 1 });
+  it("reads a find listing: exact count, size, sample", async () => {
+    const out = local("3\n2048\ttotal\n/d/a\n/d/b\n/d/c\n");
+    expect(await summarizeListing(out, { format: "find" })).toEqual({
+      lines: 3,
+      firstLines: ["/d/a", "/d/b", "/d/c"],
+      totalBytes: 2048,
+    });
+    expect((await summarizeListing(far("0\n"), { format: "find" })).lines).toBe(0);
+  });
+  it("has no size when du could not run", async () => {
+    const s = await summarizeListing(local("2\n/d/a\n/d/b"), { format: "find" });
+    expect([s.lines, s.totalBytes]).toEqual([2, null]);
+  });
+  it("counts 100,000 files from the count line, with a 20-line sample", async () => {
+    const sample = Array.from({ length: 20 }, (_, i) => `/data/f${i}`).join("\n");
+    const s = await summarizeListing(local(`100000\n9999999\ttotal\n${sample}\n`), {
+      format: "find",
+    });
+    expect([s.lines, s.firstLines.length, s.totalBytes]).toEqual([100_000, 20, 9_999_999]);
+  });
+  it("still counts right when the tool clipped the middle of the output", async () => {
+    const body = `120\n5000\ttotal\n/d/a\n… (4000 characters left out) …\n/d/z`;
+    const s = await summarizeListing(local(body), { format: "find" });
+    expect([s.lines, s.totalBytes]).toEqual([120, 5000]);
+  });
+  it("strips empty bodies, timeouts and trailing warnings", async () => {
+    expect((await summarizeListing(local("(no output)"), { format: "dry-run" })).lines).toBe(0);
+    expect((await summarizeListing(far("(nothing)"), { format: "dry-run" })).lines).toBe(0);
+    const s = await summarizeListing(
+      "It was stopped after running too long.\n/a\n/b\n\nNote: a copy was kept.",
+      { format: "dry-run" },
+    );
+    expect(s.firstLines).toEqual(["/a", "/b"]);
+  });
+  it("clips lines and keeps only maxLines", async () => {
+    const s = await summarizeListing(`${"x".repeat(500)}\n\n/b\r\n`, {
+      format: "dry-run",
+      maxLines: 1,
+    });
     expect(s.lines).toBe(2);
     expect(s.firstLines).toEqual(["x".repeat(200)]);
-  });
-  it("handles 100,000 lines quickly and boundedly", async () => {
-    const out = Array.from({ length: 100_000 }, (_, i) => `/data/f${i}`).join("\n");
-    const t = Date.now();
-    const s = await summarizeListing(out, { localSizes: true });
-    expect([s.lines, s.firstLines.length, s.totalBytes]).toEqual([100_000, 20, null]);
-    expect(Date.now() - t).toBeLessThan(1000);
-  });
-  it("stats local paths for a total, skipping missing ones and links", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "preview-"));
-    try {
-      await writeFile(join(dir, "a"), "12345");
-      await writeFile(join(dir, "b"), "1234567890");
-      await symlink(join(dir, "b"), join(dir, "link"));
-      const out = [join(dir, "a"), join(dir, "b"), join(dir, "link"), join(dir, "missing")].join(
-        "\n",
-      );
-      expect((await summarizeListing(out, { localSizes: true })).totalBytes).toBe(15);
-      expect((await summarizeListing(out)).totalBytes).toBeNull();
-      expect((await summarizeListing(out, { localSizes: true, statCap: 3 })).totalBytes).toBeNull();
-    } finally {
-      await rm(dir, { recursive: true, force: true });
-    }
   });
 });
 

@@ -171,12 +171,24 @@ describe("save_task", () => {
     runner = new WorkflowRunner({
       recorder,
       workspaceDir: join(root, "ws"),
-      stepExecutor: async () => ({ ok: true, output: `${folder}/a.tmp\n${folder}/b.tmp\n` }),
+      // What run_command hands back for the one-line find listing.
+      stepExecutor: async () => ({
+        ok: true,
+        output: `Exit code 0 (success).\n2\n4096\ttotal\n${folder}/a.tmp\n${folder}/b.tmp\n`,
+      }),
     });
     await makeTool()(cleanDrives());
     const detail = (ask.mock.calls[0]?.[0] as { detail: string }).detail;
-    expect(detail).toContain("2 items");
+    expect(detail).toContain("2 items, 4.0 KB");
     expect(detail).toContain(`${folder}/a.tmp`);
+  });
+
+  it("names the own-machine sources the outside text came from", async () => {
+    didCleanup();
+    did("remote", { action: "run", machine: "pve", command: "uptime" });
+    await makeTool()(cleanDrives());
+    const detail = (ask.mock.calls[0]?.[0] as { detail: string }).detail;
+    expect(detail).toContain("It read output from: run_command, remote on pve.");
   });
 
   it("refuses a latch with no own-machine call to blame, read at call time", async () => {
