@@ -110,6 +110,12 @@ interface ReachStage {
     options?: { ctx?: Canvas2DContextLike; loadAsset?: (assetPath: string) => Promise<unknown> },
   ): Promise<boolean>;
   rigKind(): string | null;
+  yieldGpuTo2D(options?: {
+    manifest?: LayeredSpriteRigManifest;
+    ctx?: Canvas2DContextLike | null;
+    loadAsset?: (assetPath: string) => Promise<unknown>;
+  }): Promise<unknown>;
+  restoreGpuFrom2D(): unknown;
   setReducedMotion(reduced: boolean): void;
   lookAt(x: number, y: number): void;
   setWorkPresence(msg: StageWorkPresence): void;
@@ -403,6 +409,31 @@ describe("avatar reach on the real stage with her bundled MMD model", () => {
     for (const name of ["右腕", "右ひじ"]) {
       expect(finiteQuat(mmdBone(s, name).linkedBone.rotationQuaternion)).toBe(true);
     }
+  });
+
+  it("M1: yielded to 2D for a game, she points toward the side and is ready at once", async () => {
+    const s = stage as ReachStage;
+    frames(s, 0.1);
+    await s.yieldGpuTo2D({
+      manifest: SPRITE_RIG,
+      ctx: mock2DCtx,
+      loadAsset: async (assetPath) => ({ src: assetPath }),
+    });
+    // The 3D model is still loaded, so her arm geometry is still reported.
+    const geometry = s.getReachGeometry();
+    if (!geometry) throw new Error("no reach geometry");
+    const ready: string[] = [];
+    s.onReachReady((id) => ready.push(id));
+    s.setWorkPresence(cue({ targetId: "y-1", handTarget: reachableLeftTarget(geometry) }));
+    // No 3D frame steps the reach while she is drawn in 2D: ready now, not at the app's cap.
+    expect(ready).toEqual(["y-1"]);
+    expect(reachInfo(s).reachWeight).toBe(0);
+    // Back in 3D, a reach is stepped by her arm again and reported once the hand is there.
+    s.restoreGpuFrom2D();
+    s.setWorkPresence(cue({ targetId: "y-2", handTarget: reachableLeftTarget(geometry) }));
+    expect(ready).toEqual(["y-1"]);
+    frames(s, 0.5);
+    expect(ready).toEqual(["y-1", "y-2"]);
   });
 
   it("looks toward a look cue's direction with no arm reach", () => {

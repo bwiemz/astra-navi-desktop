@@ -3814,8 +3814,9 @@ export class Stage {
   /**
    * A work-presence cue. `reach` sends her hand to `handTarget` and holds it there until a cue
    * that is not a reach; `look` turns her eyes and head toward `lookDir`; every other cue lowers
-   * the hand. Without arm bones she points toward the side instead and is ready at once. Her
-   * flight, datapad, typing and "done" (a nod and a perk) follow every cue (`stepTravel`).
+   * the hand. Without arm bones, or while she is drawn in 2D, she points toward the side instead
+   * and is ready at once. Her flight, datapad, typing and "done" (a nod and a perk) follow every
+   * cue (`stepTravel`).
    */
   setWorkPresence(msg: StageWorkPresence): void {
     this.stir();
@@ -3823,7 +3824,8 @@ export class Stage {
     if (msg.phase === "done") this.play("nod");
     const hand = msg.handTarget;
     const usable = hand !== null && Number.isFinite(hand.x) && Number.isFinite(hand.y);
-    if (msg.phase === "reach" && hand !== null && usable && this.rig?.getBoneWorld) {
+    const arm = Boolean(this.rig?.getBoneWorld) && !this.is2DOnlyMode();
+    if (msg.phase === "reach" && hand !== null && usable && arm) {
       const shift = Number.isFinite(msg.modelShiftPx) ? msg.modelShiftPx : 0;
       this.workShift.goalPx = Math.max(-REACH_SHIFT_MAX_PX, Math.min(REACH_SHIFT_MAX_PX, shift));
       this.workLook = null;
