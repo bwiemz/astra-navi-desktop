@@ -411,25 +411,79 @@ export function describeSavedTaskRun(
   const lines: string[] = [];
   let size = head.length;
   for (const [i, step] of result.stepResults.entries()) {
-    const shownFigures = step.ok ? previews?.get(step.stepId) : undefined;
-    const said = oneLine(
-      step.ok ? (step.output ?? "") : (step.reason ?? step.output ?? ""),
-      MAX_STEP_OUTPUT_CHARS,
-    );
-    // What the listing showed is what she may say about the amount: the step's own output
-    // (often nothing, for a delete) says none, and she would invent one. Worded as what the
-    // step did, never "preview": a 9B read that word as "only a preview ran" and offered to
-    // delete files already gone.
-    const text =
-      shownFigures === undefined
-        ? said
-        : `it acted on what the listing showed: ${shownFigures}${said ? `; ${said}` : ""}`;
+    const text = whatStepSaid(step, previews);
     const what = step.ok ? "done" : "failed";
     const line = `${i + 1}. ${toolOf.get(step.stepId) ?? step.stepId}: ${what}${text ? ` — ${text}` : ""}`;
     const left = result.stepResults.length - i - 1;
     // Leave room for the "more steps" line, so the whole reply stays inside the cap.
     if (size + 1 + line.length > MAX_RESULT_CHARS - (left > 0 ? 40 : 0)) {
       const more = result.stepResults.length - i;
+      lines.push(`…and ${more} more step${more === 1 ? "" : "s"}.`);
+      break;
+    }
+    lines.push(line);
+    size += 1 + line.length;
+  }
+  return [head, ...lines].join("\n").slice(0, MAX_RESULT_CHARS);
+}
+
+/** What one step that ran said, short: for a step that worked, with what its listing showed. */
+function whatStepSaid(
+  step: WorkflowExecutionResult["stepResults"][number],
+  previews?: ReadonlyMap<string, string>,
+): string {
+  const shownFigures = step.ok ? previews?.get(step.stepId) : undefined;
+  const said = oneLine(
+    step.ok ? (step.output ?? "") : (step.reason ?? step.output ?? ""),
+    MAX_STEP_OUTPUT_CHARS,
+  );
+  // What the listing showed is what she may say about the amount: the step's own output
+  // (often nothing, for a delete) says none, and she would invent one. Worded as what the
+  // step did, never "preview": a 9B read that word as "only a preview ran" and offered to
+  // delete files already gone.
+  return shownFigures === undefined
+    ? said
+    : `it acted on what the listing showed: ${shownFigures}${said ? `; ${said}` : ""}`;
+}
+
+/**
+ * What she is told when a run of a saved task, workflow or skill was stopped (he said stop,
+ * pressed the button, or the job was cancelled): each step in order, as done, cut off while
+ * running, or never started. The record of an interruption quotes it, so it says what really
+ * happened: a step cut off may have partly happened, and nothing after the stop ran. It starts
+ * with "Stopped before it finished", which every check that decides a result failed reads as
+ * not finished, so she never calls the job done.
+ */
+export function describeStoppedRun(
+  wf: WorkflowSpec,
+  params: Readonly<Record<string, unknown>>,
+  result: WorkflowExecutionResult,
+  previews?: ReadonlyMap<string, string>,
+): string {
+  const resultOf = new Map(result.stepResults.map((r) => [r.stepId, r]));
+  const done = result.stepResults.filter((r) => r.ok).length;
+  const head = `Stopped before it finished: ${done} of ${wf.steps.length} steps of "${wf.name}" done; nothing ran after the stop.`;
+  const lines: string[] = [];
+  let size = head.length;
+  for (const [i, step] of wf.steps.entries()) {
+    const ran = resultOf.get(step.id);
+    let state: string;
+    if (ran?.ok) {
+      const said = whatStepSaid(ran, previews);
+      state = said ? `done — ${said}` : "done";
+    } else if (!ran || (ran.cancelled === true && ran.reachedTool !== true)) {
+      state = "not started";
+    } else if (ran.cancelled === true) {
+      state = "cut off by the stop while running: it may have partly happened";
+    } else {
+      const said = whatStepSaid(ran);
+      state = said ? `failed — ${said}` : "failed";
+    }
+    const line = `${i + 1}. ${stepText(step, params)} — ${state}`;
+    const left = wf.steps.length - i - 1;
+    // Leave room for the "more steps" line, so the whole reply stays inside the cap.
+    if (size + 1 + line.length > MAX_RESULT_CHARS - (left > 0 ? 40 : 0)) {
+      const more = wf.steps.length - i;
       lines.push(`…and ${more} more step${more === 1 ? "" : "s"}.`);
       break;
     }
@@ -458,13 +512,16 @@ function stepText(
  * What she is told when a saved task stopped on a failing step: which step failed and why,
  * and which steps never ran. A failing check ends the task on purpose (it may be a guard
  * before a delete), so she must be able to say that the later steps did not happen. It starts
- * with "That failed", so every check that decides a result failed reads it as one.
+ * with "That failed", so every check that decides a result failed reads it as one. A run that
+ * was stopped is described by `describeStoppedRun` instead.
  */
 export function describeSavedTaskFailure(
   wf: WorkflowSpec,
   params: Readonly<Record<string, unknown>>,
   result: WorkflowExecutionResult,
+  previews?: ReadonlyMap<string, string>,
 ): string {
+  if (result.cancelled === true) return describeStoppedRun(wf, params, result, previews);
   const failedResult = result.stepResults.find((r) => !r.ok);
   const reason = oneLine(
     result.reason ?? failedResult?.reason ?? `Workflow "${wf.id}" failed.`,
