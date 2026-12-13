@@ -47,7 +47,7 @@ import {
  * Phase 6 (`EM-9`): 1-Click Data-Only MIT `.anpack` Avatar Studio Exporter & Validator.
  *
  * Security & Open-Core Invariants:
- * - Open-Core §4: 100% MIT Community FREE — ZERO supporter/paywall gates!
+ * - Free for everyone (MIT): no paywall or edition gate.
  * - Preserves `workshopPack.ts:101` `.svg` & executable code ban strictly without weakening.
  *   Every 2D `.anpack` sprite is emitted strictly as `.png` or `.webp` raster bytes via our
  *   pure-TS RGBA->PNG encoder & safe geometric SVG->PNG software rasterizer (ZERO `.svg` files
