@@ -16,6 +16,7 @@ import {
   type PolicyEffect,
   type PolicyStep,
   type PolicyWatch,
+  type TellMoment,
   type WatchPolicyState,
 } from "./buildWatchPolicy.ts";
 import {
@@ -31,6 +32,7 @@ import { branchLabel, readGitBranch } from "./gitBranch.ts";
 import type { ShipEvent } from "./initiative.ts";
 import type { SetNextDecisionInput, UpsertInboxTaskInput } from "./missionInbox.ts";
 import { readUbtLogFile, sameProjectPath, type UbtRun } from "./ubtLog.ts";
+import { deadlineWords, parseWatchUntil } from "./watchDeadline.ts";
 import {
   findLatestUnrealBuildLog,
   MAX_UNREAL_LOG_TAIL_BYTES,
@@ -53,8 +55,25 @@ export interface BuildWatchSupervisorDeps {
   raise(event: ShipEvent): boolean;
   holdInDigest(item: AttentionItem): void;
   noteBuildResult(lineage: BuildLineage, id: string): void;
-  /** Idle at the desk or talking to her, and not on do-not-disturb, in a game or in deep focus. */
-  interruptible(): boolean;
+  /**
+   * What the person is doing now: "free" (idle at the desk or talking to her), "busy" (on
+   * do-not-disturb or in deep focus), "game" or "away". Fails closed to "busy".
+   */
+  moment(): TellMoment;
+  /** Shows a line on screen without speaking. A deadline break-through in a game uses it. */
+  showNotice?(text: string): void;
+  /** The paired phone on the Station: a standing failure goes there while Captain is away. */
+  phone?: {
+    reachable(): boolean;
+    /** True only when the alert was recorded. */
+    alert(alert: { title: string; body: string }): boolean;
+  };
+  /**
+   * Whether the paired phone may answer a card with this prompt. The Station refuses a decision
+   * whose prompt looks PC-only, so a failure's own words (a "signing key" error) could leave the
+   * card unanswerable there. Absent means every prompt is fine.
+   */
+  phoneCanAnswer?(prompt: string): boolean;
   inbox?: {
     upsertTask(input: UpsertInboxTaskInput): Promise<unknown>;
     setNextDecision(input: SetNextDecisionInput): Promise<unknown>;
@@ -92,7 +111,7 @@ export type WatchStartOutcome =
       lastBuild?: WatchResultRecord;
       promise: string;
     }
-  | { ok: false; reason: "cap" | "no_source"; message: string };
+  | { ok: false; reason: "cap" | "no_source" | "deadline"; message: string };
 
 /** `names`: the matching watches when ambiguous; for `none`, the watches there are. */
 export type WatchCancelOutcome =
@@ -115,6 +134,8 @@ export interface WatchSummary {
   branch: string;
   status: Commitment["status"];
   endsAt: string;
+  /** The end Captain gave, if any (ISO). */
+  deadline?: string;
   promise: string;
   last?: WatchResultRecord;
 }
@@ -127,6 +148,8 @@ const EDITOR_OPEN_MS = 10 * 60_000;
 const DECISION_OPTIONS = ["Got it", "Stop"];
 const STOP_OPTION = "stop";
 const TASK_PREFIX = "watch:";
+/** The most of a failure line the phone alert carries; the Station cuts at 500 too. */
+const PHONE_BODY_MAX = 500;
 const TRAILING_STOPS = /(?<![\s.!?])[\s.!?]+$/;
 /**
  * A date and a time in a log line: the editor's `[2026.12.11-09.00.10:000]` prefix, or an ISO-like
@@ -156,6 +179,8 @@ interface WatchRuntime {
   /** The UnrealBuildTool runs already in the log when it began are marked seen. */
   ubtBaselined: boolean;
   ended: boolean;
+  /** The promise last written to the Mission Inbox as its summary, while that is the summary. */
+  promiseShown?: string;
 }
 
 interface ResultInput {
@@ -236,7 +261,12 @@ export class BuildWatchSupervisor {
     await this.ledger.flush();
   }
 
-  watch(input: { subject: CommitmentSubject; endsAt?: Date }): Promise<WatchStartOutcome> {
+  /** `until`: Captain's words for the end; read against this supervisor's clock. */
+  watch(input: {
+    subject: CommitmentSubject;
+    endsAt?: Date;
+    until?: string;
+  }): Promise<WatchStartOutcome> {
     return this.enqueue(() => this.startWatch(input));
   }
 
@@ -267,9 +297,23 @@ export class BuildWatchSupervisor {
       branch: this.branchOf(c),
       status: c.status,
       endsAt: c.endsAt,
-      promise: c.promise,
+      ...(c.deadline === undefined ? {} : { deadline: c.deadline }),
+      promise: this.promiseNow(c),
       ...(c.last ? { last: c.last } : {}),
     }));
+  }
+
+  /**
+   * The promise as it reads now. Stored at the start, "until 06:00 tomorrow" is wrong after
+   * midnight, so a deadline's end is worded again from the stored time.
+   */
+  private promiseNow(c: Commitment): string {
+    // An ended watch keeps the words it was given.
+    if (c.deadline === undefined || c.status === "ended") return c.promise;
+    const at = new Date(c.deadline);
+    if (Number.isNaN(at.getTime())) return c.promise;
+    const words = deadlineWords(at, new Date(this.now()));
+    return c.promise.replace(/I'll watch until \d\d:\d\d(?: tomorrow)?\.$/, `I'll watch ${words}.`);
   }
 
   describe(): string {
@@ -278,7 +322,7 @@ export class BuildWatchSupervisor {
     return active
       .map(
         (c) =>
-          `I'm watching the ${c.subject.projectName} build${onBranch(this.branchOf(c))} until ${clockTime(Date.parse(c.endsAt))}.`,
+          `I'm watching the ${c.subject.projectName} build${onBranch(this.branchOf(c))} until ${clockTime(Date.parse(c.endsAt))}${c.deadline === undefined ? "" : " (your deadline)"}.`,
       )
       .join(" ");
   }
@@ -384,7 +428,8 @@ export class BuildWatchSupervisor {
       if (now >= Date.parse(c.endsAt)) {
         const step = onTick(parsePolicyState(c.policy), this.policyWatch(c), {
           now,
-          interruptible: false,
+          moment: "busy",
+          phone: false,
           sourceSeenAt: now,
         });
         await this.apply(c, toDigest(step));
@@ -446,9 +491,16 @@ export class BuildWatchSupervisor {
   private async startWatch(input: {
     subject: CommitmentSubject;
     endsAt?: Date;
+    until?: string;
   }): Promise<WatchStartOutcome> {
     const { subject } = input;
     const now = this.now();
+    let deadline: Date | undefined;
+    if (input.until !== undefined) {
+      const parsed = parseWatchUntil(input.until, new Date(now));
+      if (!parsed.ok) return { ok: false, reason: "deadline", message: parsed.message };
+      deadline = parsed.at;
+    }
     const editor = await isDirectory(subject.logsDir);
     const ubt = this.ledger.ubtLogApproved() && (await this.anyUbtFolder());
     if (!editor && !ubt) {
@@ -462,9 +514,12 @@ export class BuildWatchSupervisor {
     if (editor) sources.push("editor");
     if (ubt) sources.push("ubt");
     const branch = await this.readBranch(subject.projectDir);
-    const endsAt = input.endsAt ?? new Date(now + DEFAULT_WATCH_LIFETIME_MS);
+    const endsAt = deadline ?? input.endsAt ?? new Date(now + DEFAULT_WATCH_LIFETIME_MS);
     const words = editor && ubt ? SOURCE_WORDS.both : ubt ? SOURCE_WORDS.ubt : SOURCE_WORDS.editor;
-    const promise = `Watching the ${subject.projectName} build${onBranch(branch)}: ${words}. It ends by itself at ${clockTime(endsAt.getTime())}.`;
+    const ending = deadline
+      ? `I'll watch ${deadlineWords(deadline, new Date(now))}.`
+      : `It ends by itself at ${clockTime(endsAt.getTime())}.`;
+    const promise = `Watching the ${subject.projectName} build${onBranch(branch)}: ${words}. ${ending}`;
     const seen = await this.editorLogsNow(subject, branch);
     // The editor build already in the logs is known from the start, so a restart never takes
     // it for one that ran while she was off.
@@ -473,6 +528,7 @@ export class BuildWatchSupervisor {
       subject,
       promise,
       endsAt,
+      ...(deadline ? { deadline } : {}),
       policy: toRecord({ ...initialPolicyState(), ...(knownRuns.length > 0 ? { knownRuns } : {}) }),
     });
     if (!started.ok) {
@@ -550,34 +606,58 @@ export class BuildWatchSupervisor {
       ...(input.firstError ? { firstError: input.firstError } : {}),
     };
     const step = options.whileOff ? onResumeResult : onResult;
-    await this.apply(c, step(parsePolicyState(c.policy), result, this.policyWatch(c)));
+    const next = step(parsePolicyState(c.policy), result, this.policyWatch(c));
+    await this.apply(c, next);
+    // A failure with no grace (the last 15 minutes) is waiting now: tell it without waiting for
+    // the next tick.
+    if (!options.whileOff && next.state.pendingTell) await this.tickStep();
   }
 
   private async tickStep(): Promise<void> {
     if (this.phase !== "running") return;
     const now = this.now();
-    const interruptible = this.isInterruptible();
+    const moment = this.currentMoment();
+    const phone = this.phoneReachable();
     const ubtReadable = this.ledger.ubtLogApproved() && this.ubtReadable;
     for (const c of this.ledger.list({ active: true })) {
       if (this.phase !== "running") return;
       const rt = this.runtimeFor(c.id);
       if (ubtReadable || (await isDirectory(c.subject.logsDir))) rt.sourceSeenAt = now;
+      await this.refreshPromiseSummary(c, rt);
       const step = onTick(parsePolicyState(c.policy), this.policyWatch(c), {
         now,
-        interruptible,
+        moment,
+        phone,
         sourceSeenAt: rt.sourceSeenAt,
       });
       // No effect means no change: nothing to save.
-      if (step.effects.length > 0) await this.apply(c, step);
+      if (step.effects.length > 0) await this.apply(c, step, { moment });
     }
     // An ended watch can still owe its end or lost-source line until it is told.
     for (const c of this.ledger.list({ active: false })) {
       if (this.phase !== "running") return;
       const state = parsePolicyState(c.policy);
       if (!state.pendingTell) continue;
-      const step = onTick(state, this.policyWatch(c), { now, interruptible, sourceSeenAt: null });
-      if (step.effects.length > 0) await this.apply(c, step);
+      const step = onTick(state, this.policyWatch(c), {
+        now,
+        moment,
+        phone,
+        sourceSeenAt: null,
+      });
+      if (step.effects.length > 0) await this.apply(c, step, { moment });
     }
+  }
+
+  /**
+   * Until a build result replaces it, the inbox summary is the promise, and a deadline's
+   * "tomorrow" in it goes stale at midnight: word it again when it would read differently.
+   */
+  private async refreshPromiseSummary(c: Commitment, rt: WatchRuntime): Promise<void> {
+    if (c.deadline === undefined || c.history.length > 0) return;
+    const fresh = this.promiseNow(c);
+    if (fresh === (rt.promiseShown ?? c.promise)) return;
+    rt.promiseShown = fresh;
+    await this.syncInbox(c.id, { changed: true, summary: fresh });
   }
 
   private async cancelWatch(
@@ -592,7 +672,7 @@ export class BuildWatchSupervisor {
   private async apply(
     c: Commitment,
     step: PolicyStep,
-    options: { leaveInboxItem?: boolean } = {},
+    options: { leaveInboxItem?: boolean; moment?: TellMoment } = {},
   ): Promise<void> {
     const { state, effects } = step;
     const { id } = c;
@@ -647,8 +727,12 @@ export class BuildWatchSupervisor {
           break;
         }
         case "tell":
-          this.tell(effect.tell, label);
+          this.tell(effect.tell, label, effect.breakThrough === true && options.moment === "game");
           if (effect.tell.reason === "failure") inbox.decision = effect.tell.text;
+          break;
+        case "phone":
+          this.sendToPhone(id, effect.tell, label);
+          inbox.decision = effect.tell.text;
           break;
         case "status":
           inbox.changed = true;
@@ -668,8 +752,58 @@ export class BuildWatchSupervisor {
     if (inbox.changed || inbox.decision !== undefined) await this.syncInbox(id, inbox);
   }
 
-  private tell(tell: PendingTell, label: string): void {
+  /** The failure goes to the phone, and a line in the digest tells Captain on return. */
+  private sendToPhone(id: string, tell: PendingTell, label: string): void {
     const lineage = tell.lineage ? { ...tell.lineage, label } : undefined;
+    let sent = false;
+    this.safely("send a build failure to the phone", () => {
+      sent =
+        this.deps.phone?.alert({
+          title: `The ${label} build failed`,
+          body: tell.text.slice(0, PHONE_BODY_MAX),
+        }) === true;
+    });
+    // The digest reaches the brain untainted, and the failure line quotes the compiler, which
+    // quotes the project's source: so the line names the build, never the error. Only claim the
+    // send when it happened.
+    const when = tell.lineage ? ` at ${clockTime(tell.lineage.sequence)}` : "";
+    const named = `The ${label} build failed${onBranch(tell.lineage?.branch ?? "-")}${when}`;
+    const text = sent
+      ? `${named}. I sent it to your phone.`
+      : this.deps.inbox
+        ? `${named}; the error is on its Mission Inbox item.`
+        : `${named}.`;
+    this.safely("keep a line for the digest", () => {
+      this.deps.holdInDigest({
+        id: lineage ? lineageId(id, lineage) : `${TASK_PREFIX}${id}:phone`,
+        kind: "mission",
+        urgency: "digestible",
+        text,
+        plain: text,
+        ...(lineage ? { buildLineage: lineage } : {}),
+      });
+    });
+  }
+
+  private phoneReachable(): boolean {
+    try {
+      return this.deps.phone?.reachable() === true;
+    } catch (error) {
+      this.warnOnce("phone", "could not tell whether the phone is reachable", error);
+      return false;
+    }
+  }
+
+  private tell(tell: PendingTell, label: string, asNotice = false): void {
+    const lineage = tell.lineage ? { ...tell.lineage, label } : undefined;
+    const showNotice = this.deps.showNotice;
+    if (asNotice && showNotice) {
+      // In a game a voice would talk over it: the line goes on screen, and the card is in the inbox.
+      this.safely("show a build result", () => {
+        showNotice.call(this.deps, tell.text);
+      });
+      return;
+    }
     this.safely("tell a build result", () => {
       const told = this.deps.raise({
         kind: "mission",
@@ -701,6 +835,21 @@ export class BuildWatchSupervisor {
     const c = this.ledger.get(id);
     if (!inbox || !c) return;
     const taskId = `${TASK_PREFIX}${id}`;
+    let { summary, decision } = change;
+    const { phoneCanAnswer } = this.deps;
+    if (
+      decision !== undefined &&
+      phoneCanAnswer &&
+      !this.safelyAnswerable(phoneCanAnswer, decision)
+    ) {
+      // The failure's words would make the Station keep this card to the PC. The card says only
+      // that the build is failing; the error stays in the item's summary.
+      summary = decision;
+      const named = `The ${c.subject.projectName} build is failing. The error is in the watch's details.`;
+      decision = this.safelyAnswerable(phoneCanAnswer, named)
+        ? named
+        : "The build is failing. The error is in the watch's details.";
+    }
     try {
       // A watch's own news never makes it the task "stop", "undo that" or "where were we?"
       // mean: that stays whatever the user was last working on.
@@ -709,14 +858,14 @@ export class BuildWatchSupervisor {
         title: `Watching the ${c.subject.projectName} build`,
         source: "mission",
         status: inboxStatus(c),
-        ...(change.summary !== undefined ? { summary: change.summary } : {}),
+        ...(summary !== undefined ? { summary } : {}),
         makeActionable: false,
       });
-      if (change.decision !== undefined) {
+      if (decision !== undefined) {
         await inbox.setNextDecision({
           taskId,
           kind: "review",
-          prompt: change.decision,
+          prompt: decision,
           options: [...DECISION_OPTIONS],
           makeActionable: false,
         });
@@ -728,6 +877,15 @@ export class BuildWatchSupervisor {
     this.safely("publish the Mission Inbox", () => {
       this.deps.publishInbox?.();
     });
+  }
+
+  /** A check that throws counts as "no": the safe card is the one that always works. */
+  private safelyAnswerable(check: (prompt: string) => boolean, prompt: string): boolean {
+    try {
+      return check(prompt);
+    } catch {
+      return false;
+    }
   }
 
   private async clearInboxDecision(id: string): Promise<void> {
@@ -1033,12 +1191,12 @@ export class BuildWatchSupervisor {
     };
   }
 
-  private isInterruptible(): boolean {
+  private currentMoment(): TellMoment {
     try {
-      return this.deps.interruptible();
+      return this.deps.moment();
     } catch (error) {
-      this.warnOnce("interruptible", "could not tell whether now is a good moment", error);
-      return false;
+      this.warnOnce("moment", "could not tell whether now is a good moment", error);
+      return "busy";
     }
   }
 
