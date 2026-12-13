@@ -4,11 +4,11 @@ This playbook translates roadmap items **8, 9, and 10**, **Phase 4 (`P4-6b`) Sig
 
 ---
 
-## 1. Steam (Primary Storefront — Base App + Supporter Edition DLC)
+## 1. Steam (Primary Storefront — Free App)
 
-### Packaging & DLC Mapping
-- **Base App (Free / Community):** Core local desktop companion (3D VRM/MMD stage, local GGUF brain, live MCP tool integration, editable memory, native vision sidecar, character bundles & persona cards, built-in offline voice).
-- **Supporter Edition DLC (Steam DLC AppID):** Unlocks bonus cosmetic avatar rigs, 2D layered sprite overlays, extra emote packs, and supporter themes without paywalling security, MCP, memory ownership, or local inference.
+### Packaging
+- **The app (free):** Core local desktop companion (3D VRM/MMD stage, local GGUF brain, live MCP tool integration, editable memory, native vision sidecar, character bundles & persona cards, built-in offline voice).
+- **No DLC, paid tiers or in-app purchases:** the app is free, and every build has every feature.
 
 ### Steamworks AI-Generated Content Disclosure (Ready-to-Paste Draft)
 - **Live-Generated Content:** *Yes — local, on-device open-weight language model inference (default Qwen3.5 GGUF via `llama.cpp`, or an optional user-configured OpenAI-compatible server via Settings -> Mind, or Anthropic/OpenAI/Gemini bound with the `astra models bind` CLI, the key typed or piped in with `astra config set <path> --stdin` and kept sealed in `config.enc`).*

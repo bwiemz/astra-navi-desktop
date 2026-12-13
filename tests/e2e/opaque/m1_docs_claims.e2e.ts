@@ -2,10 +2,6 @@ import { existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import {
-  editionFeatures,
-  resolveEdition,
-} from "../../../src/shared/edition.ts";
 import { REPO_ROOT } from "../helpers/contractProbe.ts";
 import { createIsolatedE2eEnv, type IsolatedE2eEnv } from "./helpers/envIsolation.ts";
 
@@ -301,33 +297,18 @@ describe("F09: Docs Truth Pass, Privacy Policy & Claims Ledger", () => {
     }
   });
 
-  it("[Tier 2][F09] Open-core boundary invariant holds across Community vs Supporter editions without paywalling security or core features", async () => {
+  it("[Tier 2][F09] There is one free edition: no edition switch and no paid-edition gate in the shipped source", async () => {
     await makeIsolatedEnv("f09-open-core-boundary");
 
-    expect(resolveEdition({ ASTRA_NAVI_EDITION: undefined })).toBe("community");
-    expect(resolveEdition({ ASTRA_NAVI_EDITION: "community" })).toBe("community");
-    expect(resolveEdition({ ASTRA_NAVI_EDITION: "supporter" })).toBe("supporter");
-
-    const community = editionFeatures("community");
-    const supporter = editionFeatures("supporter");
-
-    for (const features of [community, supporter]) {
-      expect(features.coreRuntime).toBe(true);
-      expect(features.securityGating).toBe(true);
-      expect(features.defaultAstraAvatar).toBe(true);
-      expect(features.byoMmdImport).toBe(true);
-      expect(features.offlineEvalSuite).toBe(true);
-      expect(features.localLoraTrainer).toBe(true);
-      expect(features.mobileStation).toBe(true);
-    }
-
-    // Verify no security/runtime core file gates on supporter edition
-    const coreFiles = await readdir(resolve(REPO_ROOT, "src/core"));
-    for (const entry of coreFiles) {
-      if (!entry.endsWith(".ts")) continue;
-      const src = await readFile(join(REPO_ROOT, "src/core", entry), "utf8");
-      expect(src, `${entry} must not paywall on supporter edition`).not.toMatch(
-        /edition\s*===\s*["']supporter["'][\s\S]{0,120}(?:security|antiCheat|toolVerdict|migration|plugin)/i,
+    expect(existsSync(resolve(REPO_ROOT, "src/shared/edition.ts"))).toBe(false);
+    const srcFiles = (await readdir(resolve(REPO_ROOT, "src"), { recursive: true })).filter(
+      (entry) => /\.(?:ts|tsx|mts|js|mjs)$/.test(entry),
+    );
+    expect(srcFiles.length).toBeGreaterThan(0);
+    for (const entry of srcFiles) {
+      const src = await readFile(join(REPO_ROOT, "src", entry), "utf8");
+      expect(src, `${entry} must not read an edition switch or gate on a paid edition`).not.toMatch(
+        /\bASTRA_NAVI_EDITION\b|\bedition\s*===?\s*["']supporter["']|\bresolveEdition\s*\(|\beditionFeatures\s*\(/,
       );
     }
   });

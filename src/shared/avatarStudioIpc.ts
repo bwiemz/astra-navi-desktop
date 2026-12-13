@@ -4,7 +4,7 @@ import type { Rig2dManifest, Rig2dManifestSource } from "./rig2dSchema.ts";
  * Pure renderer/preload/main-safe IPC contracts and schema types for Phase 6 (`EM-9`):
  * Creator-Grade 3D/2D Avatar Studio & 1-Click Data-Only MIT `.anpack` Workbench.
  *
- * Open-Core Invariant (§4): 100% MIT Community FREE — zero supporter/paywall gates.
+ * Free for everyone (MIT): no paywall or edition gate.
  * Preload Invariant: ZERO `node:*`, `electron`, `Buffer`, or DOM globals so `src/preload/*`
  * imports types only and emits ZERO `out/preload/chunks/`.
  */

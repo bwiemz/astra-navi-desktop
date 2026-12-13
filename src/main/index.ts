@@ -189,6 +189,7 @@ import { resolveUnifiedDesktopKeyring } from "./safeStorageKeyring.ts";
 import { createSettingsController } from "./settingsIpc.ts";
 import { programShown } from "./shown.ts";
 import { createTrayMenu } from "./tray.ts";
+import { createHearingTimeline } from "./hearingTimeline.ts";
 import { createVoiceController } from "./voiceControl.ts";
 import {
   applyGpuCompositingEscapeHatch,
@@ -1602,7 +1603,9 @@ async function loadAndBindCharacterBundle(bundlePath: string): Promise<{ name: s
   return { name: manifest.persona?.displayName ?? manifest.name };
 }
 
+const hearing = createHearingTimeline();
 const voice = createVoiceController({
+  hearing,
   config,
   mainWindow: () => mainWindow,
   brain: () => daemon?.getBrain() ?? null,
@@ -2254,11 +2257,8 @@ const settings = createSettingsController({
       lastEvent: null,
     };
   },
-  latestTtfaMs: () => {
-    const samples = daemon?.getFastVoiceTelemetry() ?? [];
-    const last = samples.at(-1);
-    return last && Number.isFinite(last.eosToFirstSoundMs) ? Math.round(last.eosToFirstSoundMs) : null;
-  },
+  latestTtfaMs: () => hearing.latest()?.heardAfterMs ?? null,
+  hearing: () => hearing,
   attachedClient: () => attachedClient,
   micHotplugState: () => latestMicHotplugState,
   selectMicDevice: (pref) => {
@@ -3020,6 +3020,7 @@ async function main(): Promise<void> {
         getTtsMsThisTurn: () => ttsThisTurn,
         setTraceForTurn: (t) => {
           traceForTurn = t;
+          if (t) hearing.attachTrace(t);
         },
         stationUsername: () => settings.stationUsername(),
         noteResetAsked: (device) => settings.noteResetAsked(device),

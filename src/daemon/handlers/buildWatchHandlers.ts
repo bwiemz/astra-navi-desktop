@@ -1,5 +1,6 @@
 import { homedir } from "node:os";
 import { dirname } from "node:path";
+import type { TellMoment } from "../../core/buildWatchPolicy.ts";
 import {
   BuildWatchSupervisor,
   type BuildWatchSupervisorDeps,
@@ -23,6 +24,7 @@ import { commitmentsFile } from "../../core/paths.ts";
 import { stringField } from "../../core/permissions.ts";
 import type { Reach } from "../../core/reach.ts";
 import type { BuildWatchService } from "../../core/shipTools.ts";
+import { isPcOnlyApprovalCard } from "../../core/station.ts";
 import { ubtLogCandidates } from "../../core/ubtLog.ts";
 import type { DaemonRpcHandler } from "../ipcServer.ts";
 
@@ -43,6 +45,8 @@ export interface BuildWatchHandlerDeps {
   getWorkspace: () => string;
   /** The folders the IDE has open, where "the build" may be. */
   getIdeBridgeServer: () => Pick<IdeBridgeServer, "listWorkspaces"> | null;
+  /** Shows a line on screen without speaking, for a deadline break-through in a game. */
+  showNotice?: (text: string) => void;
   overrides?: BuildWatchOverrides;
 }
 
@@ -77,14 +81,17 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlerDeps): BuildWatc
       localAppData: process.env["LOCALAPPDATA"],
     });
 
-  const interruptible = (): boolean => {
+  const moment = (): TellMoment => {
     const initiative = deps.getInitiative();
-    const state = initiative?.attentionArbiter?.currentState() ?? null;
-    return (
-      initiative !== null &&
-      (state === null || state === "idle_at_desk" || state === "conversational") &&
-      !initiative.holding
-    );
+    if (initiative === null) return "busy";
+    const state = initiative.attentionArbiter?.currentState() ?? null;
+    if (state === "gaming") return "game";
+    // Away comes before do-not-disturb: an empty desk is not spoken to, and do-not-disturb while
+    // away sends nothing to the phone either (see `reachable`), so the failure waits for you.
+    if (state === "away_from_desk") return "away";
+    if (initiative.holding) return "busy";
+    if (state === "deep_focus") return "busy";
+    return "free";
   };
 
   async function start(): Promise<void> {
@@ -99,7 +106,25 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlerDeps): BuildWatc
       raise: (event) => initiative?.raise(event) ?? false,
       holdInDigest: (item) => arbiter?.holdInDigest(item),
       noteBuildResult: (lineage, id) => arbiter?.noteBuildResult(lineage, id),
-      interruptible,
+      moment,
+      // The Station's own test, so a card the phone is shown is one it may answer.
+      phoneCanAnswer: (prompt) => !isPcOnlyApprovalCard({ reason: prompt, title: prompt }),
+      ...(deps.showNotice ? { showNotice: deps.showNotice } : {}),
+      // Reach is made after the build watch starts, so it is read at each call.
+      phone: {
+        reachable: () => {
+          // Do-not-disturb sends nothing to the phone.
+          if (deps.getInitiative()?.holding === true) return false;
+          const station = deps.getReach()?.station;
+          return station?.running === true && station.devices().length > 0;
+        },
+        alert: (alert) => {
+          const reach = deps.getReach();
+          if (!reach) return false;
+          reach.recordAlert({ ...alert, kind: "order" });
+          return true;
+        },
+      },
       inbox: inbox && {
         upsertTask: (input) => inbox.upsertTask(input),
         setNextDecision: (input) => inbox.setNextDecision(input),
@@ -172,7 +197,8 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlerDeps): BuildWatc
       await record.approveRoot(projectDir);
       await record.approveUbtLog();
     },
-    watch: (subject) => running().supervisor.watch({ subject }),
+    watch: (subject, until) =>
+      running().supervisor.watch({ subject, ...(until === undefined ? {} : { until }) }),
     list: () => supervisor?.list() ?? [],
     cancel: async (idOrName) =>
       supervisor ? supervisor.cancel(idOrName) : { ok: false, reason: "none", names: [] },

@@ -25,7 +25,7 @@ import type { Rig2dManifest } from "../../shared/rig2dSchema.ts";
  * Data-Only MIT `.anpack` Export.
  *
  * Security, Memory & Open-Core Invariants:
- * - Open-Core §4: 100% MIT Community FREE — ZERO supporter/paywall checks.
+ * - Free for everyone (MIT): no paywall or edition check.
  * - Every IPC handler enforces `assertSettingsWindow(event)`.
  * - File/export/studio-activation handlers enforce `assertDataUnlocked(...)`.
  * - Export path confinement strictly refuses targets or symlink ancestors inside sealed `dataDir`.

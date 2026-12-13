@@ -17,6 +17,7 @@ import {
   type ConfigStore,
 } from "../core/config.ts";
 import { MASKED_SECRET } from "../core/configSecrets.ts";
+import type { HearingTimeline } from "./hearingTimeline.ts";
 import { registerTailscaleMeshIpc } from "./tailscaleMeshIpc.ts";
 import { type WindowsAgentPlatformController } from "../core/windowsAgentPlatform/index.ts";
 import { createOffTacticalOfficerStatus, MIN_TACTICAL_GSI_TOKEN_LENGTH, toTacticalOfficerSettingsView, type TacticalOfficerStatus } from "../shared/tacticalOfficer.ts";
@@ -107,11 +108,7 @@ import { attachNavigationGuards, buildHardenedWebPreferences } from "./windowSec
 import { wakeAliasWarnings } from "../core/wakeName.ts";
 import { windowsSystemProgram } from "../core/windowsPrograms.ts";
 import type { ConversationArchive } from "../core/archive.ts";
-import {
-  detectDistributionChannel,
-  resolveEdition,
-  shouldCheckGithubUpdates,
-} from "../shared/edition.ts";
+import { detectDistributionChannel, shouldCheckGithubUpdates } from "../shared/distribution.ts";
 import type { BootstrapStatusView, ConnectorStatusView, DreamingStatusView, EncryptionRecoveryStatusView, HardwareRecommendationView, ModelDownloadStatusView, PolicyAuditSummaryView, ProfileBackupActionResult, ProfileRestoreActionResult, SettingsPatch, SettingsView, SupportBundleResultView, SyncRunResultView, SyncSettingsSummaryView } from "../shared/settings.ts";
 import type {
   LiveSubtitlesStatus,
@@ -356,6 +353,7 @@ export interface SettingsIpcDeps {
   /** Phase 6 (`EM-9`): yields/restores main Stage 3D WebGL/WebGPU context for Avatar Studio. */
   onAvatarStudioStageYield?(req: { yield: boolean; reason: string }): void;
   latestTtfaMs?(): number | null;
+  hearing?(): Pick<HearingTimeline, "latest" | "recent" | "latestTypedAt"> | null;
   latestAecErleDb?(): number | null;
   approveMissionRecovery?(
     missionId: string,
@@ -1949,7 +1947,8 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
 
     const bundle = buildRedactedSupportBundle({
       appVersion: app.getVersion(),
-      edition: resolveEdition(),
+      // There is one edition, the free one; the field keeps the bundle format stable.
+      edition: "community",
       platform: process.platform,
       arch: process.arch,
       nodeVersion: process.versions.node,
@@ -2398,6 +2397,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       modelRouter: deps.modelRouter,
       traces: () => forShow(deps.traces.list()),
       latestTtfaMs: deps.latestTtfaMs,
+      hearing: deps.hearing,
       latestAecErleDb: deps.latestAecErleDb,
       attachedClient: deps.attachedClient,
       encryptedStore: deps.encryptedStore,

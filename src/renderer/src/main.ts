@@ -2034,6 +2034,7 @@ const voice = new VoiceIO({
   },
   onLevel: (level) => stage?.setVoiceLevel(level),
   onPlaybackScheduled: (ack) => bridge.reportPlaybackAck?.(ack),
+  onPlaybackStopped: (s) => bridge.reportPlaybackStopped?.(s),
   onMicHotplugState: (state) => bridge.reportMicHotplugState?.(state),
   isHotplugBlocked: () => ({ handsOff: senses?.handsOff === true }),
 });

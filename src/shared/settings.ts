@@ -27,7 +27,7 @@ import type { QrMatrix } from "../core/qrCode.ts";
 import type { ShownTrace } from "../core/trace.ts";
 import type { DailyRitualsConfig, ScrapbookEntry } from "../core/dailyRituals.ts";
 import type { DoctorReport } from "../core/doctorFix.ts";
-import type { UpdateCheckResult } from "./edition.ts";
+import type { UpdateCheckResult } from "./distribution.ts";
 import type { AvatarStudioBridge } from "./avatarStudioIpc.ts";
 import type {
   CallHushingState,

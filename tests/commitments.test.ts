@@ -129,6 +129,44 @@ describe("CommitmentLedger", () => {
     expect(ledger.findActiveByProject("C:\\WORK\\ORBIT\\orbit.uproject", "win32")).toBeDefined();
   });
 
+  it("stores a given deadline as the watch's end", async () => {
+    const ledger = new CommitmentLedger({ file: join(await tempRoot(), "c.json") });
+    const deadline = new Date("2026-12-11T18:00:00Z");
+    const r = await ledger.startWatch({
+      subject: subject("/w/a/A.uproject"),
+      promise: "p",
+      deadline,
+      policy: {},
+    });
+    expect(r.ok && r.commitment.deadline).toBe(deadline.toISOString());
+    expect(r.ok && r.commitment.endsAt).toBe(deadline.toISOString());
+  });
+
+  it("replaces or clears the deadline when the same project is watched again", async () => {
+    const now = new Date("2026-12-11T08:00:00Z");
+    const ledger = new CommitmentLedger({ file: join(await tempRoot(), "c.json"), now: () => now });
+    const a = new Date("2026-12-11T12:00:00Z");
+    const b = new Date("2026-12-11T15:00:00Z");
+    const watch = (extra: { deadline?: Date }): ReturnType<typeof ledger.startWatch> =>
+      ledger.startWatch({
+        subject: subject("/w/a/A.uproject"),
+        promise: "p",
+        ...extra,
+        policy: {},
+      });
+    await watch({ deadline: a });
+    await watch({ deadline: b });
+    expect(ledger.list()[0]).toMatchObject({
+      deadline: b.toISOString(),
+      endsAt: b.toISOString(),
+    });
+    await watch({});
+    const [only] = ledger.list();
+    expect(ledger.list()).toHaveLength(1);
+    expect(only?.deadline).toBeUndefined();
+    expect(only?.endsAt).toBe(new Date(now.getTime() + 12 * 3_600_000).toISOString());
+  });
+
   it("forgets ended watches after a day", async () => {
     let now = new Date("2026-12-11T08:00:00Z");
     const ledger = new CommitmentLedger({

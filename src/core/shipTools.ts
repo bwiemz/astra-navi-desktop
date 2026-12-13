@@ -48,6 +48,7 @@ import {
   type StandingOrders,
 } from "./standingOrders.ts";
 import { describeShipStatus, findAlerts, readShipStatus } from "./status.ts";
+import { parseWatchUntil } from "./watchDeadline.ts";
 
 /** Her promises to keep an eye on Unreal builds. */
 export interface BuildWatchService {
@@ -55,7 +56,7 @@ export interface BuildWatchService {
   preview(input: unknown): Promise<BuildWatchPreview>;
   /** The user said yes at the PC: the project's folder and UnrealBuildTool's log may be read. */
   approve(projectDir: string): Promise<void>;
-  watch(subject: CommitmentSubject): Promise<WatchStartOutcome>;
+  watch(subject: CommitmentSubject, until?: string): Promise<WatchStartOutcome>;
   list(): WatchSummary[];
   cancel(idOrName: string): Promise<WatchCancelOutcome>;
 }
@@ -311,7 +312,7 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
       ? {
           [TOOLS.watchBuild]: defineChatSessionFunction({
             description:
-              'Keep an eye on an Unreal project\'s builds ("watch the Orbit build", "keep an eye on the Unreal build"): from Rider or Visual Studio, and from the editor while it is open. Captain is told when a build fails and when it is fixed. It ends by itself after 12 hours; reminders lists and cancels it. For a command or a web address use keep_watch. Say exactly what it answers.',
+              'Keep an eye on an Unreal project\'s builds ("watch the Orbit build", "keep an eye on the Unreal build"): from Rider or Visual Studio, and from the editor while it is open. Captain is told when a build fails and when it is fixed. If Captain said when to stop ("until 6", "for the next hour", "before my 3 o\'clock"), pass it in until; otherwise it ends by itself after 12 hours. reminders lists and cancels it. For a command or a web address use keep_watch. Say exactly what it answers.',
             params: {
               type: "object",
               properties: {
@@ -322,7 +323,8 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
                 },
                 until: {
                   type: "string",
-                  description: 'When to stop, if Captain said ("18:00"). Else empty.',
+                  description:
+                    'When to stop, in Captain\'s words ("until 6", "for an hour"). Else empty.',
                 },
               },
             },
@@ -333,6 +335,12 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
               async (input) => {
                 const buildWatch = services.buildWatch;
                 if (!buildWatch) return "Nothing is watched: build watches are not available.";
+                // An end that cannot be read is refused before any folder is approved.
+                const wanted = typeof input.until === "string" ? input.until.trim() : "";
+                if (wanted !== "") {
+                  const parsed = parseWatchUntil(wanted, new Date());
+                  if (!parsed.ok) return parsed.message;
+                }
                 // The project the user was shown and said yes to, not one found a second time.
                 const settled = watchFor(input);
                 const target = settled ?? (await buildWatch.preview(input));
@@ -349,17 +357,16 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
                   }
                   await buildWatch.approve(target.projectDir);
                 }
-                const outcome = await buildWatch.watch(watchSubject(target));
+                const outcome = await buildWatch.watch(
+                  watchSubject(target),
+                  wanted === "" ? undefined : wanted,
+                );
                 if (!outcome.ok) return outcome.message;
                 const { lastBuild } = outcome;
                 // A compiler's words quote the project's source: text from outside.
                 if (lastBuild?.outcome === "failed") host.noteOutsideText();
                 const last = lastBuild ? lastBuildSentence(lastBuild) : "";
-                const deadline =
-                  typeof input.until === "string" && input.until.trim() !== ""
-                    ? " I can't take a deadline yet, so I'll watch for 12 hours."
-                    : "";
-                return `${outcome.promise}${last}${deadline}`;
+                return `${outcome.promise}${last}`;
               },
             ),
           }),

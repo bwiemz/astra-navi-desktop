@@ -1211,17 +1211,6 @@ describe("Phase 6 EM-9: Avatar Studio Mapper, 1-Click .anpack Exporter, Stage 3D
         ),
         `Static ML/sharp import found in ${rel}`,
       ).toBe(false);
-      // Open-Core §4: zero supporter / edition gating logic in code
-      const codeLines = src
-        .split("\n")
-        .filter((line) => !/^\s*(?:\/\/|\*|\/\*)/.test(line))
-        .join("\n");
-      expect(
-        /\b(?:supporterOnly|requireSupporter|editionFeatures|resolveEdition|supporterAvatarPacks)\b/i.test(
-          codeLines,
-        ),
-        `Supporter/edition gate found in ${rel}`,
-      ).toBe(false);
     }
 
     // Lazy dynamic import check on avatarStudioIpc.ts (no top-level static import of avatarStudioExport)

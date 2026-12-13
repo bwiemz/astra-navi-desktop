@@ -918,6 +918,7 @@ export class AstraDaemon {
       getReach: () => this.reach,
       getWorkspace: () => this.getWorkspaceDir(),
       getIdeBridgeServer: () => this.ideBridgeServer,
+      showNotice: (text) => this.showNotice(text),
       overrides: this.options.buildWatchOverrides,
     });
     this.voiceAudio = createVoiceAudioHandlers({

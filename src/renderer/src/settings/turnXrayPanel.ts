@@ -1,13 +1,16 @@
 import type { AttentionState } from "../../../core/attention.ts";
 import type { DoctorReport } from "../../../core/doctorFix.ts";
 import type { ShownTrace } from "../../../core/trace.ts";
+import type { HearingHeardFrom, HearingTurn } from "../../../shared/hearingTimeline.ts";
 import type { SettingsBridge, SettingsView } from "../../../shared/settings.ts";
 
 /**
  * Phase 3 Developer / X-Ray Control Center panel (`#turn-xray-root`) and `#doctor-status-root`
  * interactive fail-closed `Run Doctor Fix` enhancement (`astra doctor --fix`):
  * - Live Turn X-Ray & Companion Diagnostics strip:
- *   - Time-to-First-Audio (TTFA) ms
+ *   - Heard her after: ms from the end of his speech to the first moment he could hear her
+ *     (her first audio, scheduled audio, or a cue), or first words on screen for a typed turn
+ *   - A compact table of the last 10 spoken turns, each with its timing details
  *   - VRAM / CPU RAM / ONNX helper pool occupancy
  *   - Active brain tier & cascade route
  *   - AEC ERLE (dB)
@@ -22,8 +25,17 @@ export const TURN_XRAY_ROOT_ID = "turn-xray-root";
 export const DOCTOR_STATUS_ROOT_ID = "doctor-status-root";
 
 export interface TurnXrayDiagnosticsSnapshot {
-  /** End-to-end Time-to-First-Audio in milliseconds (target < 1000 ms). */
+  /** Heard-her-after for the latest spoken turn, in milliseconds (target < 1000 ms). */
   ttfaMs: number | null;
+  heardFrom?: HearingHeardFrom;
+  /** Newest first, at most 10. Numbers and route only; never any text from the turn. */
+  recentHearing?: HearingTurn[];
+  /** First words on screen when the latest turn was typed. */
+  firstTextMs?: number | null;
+  /** The latest turn was typed: never show a spoken number for it. */
+  latestTyped?: boolean;
+  /** Attached mode: first result is not measured, so say why instead of a bare dash. */
+  firstResultUnmeasured?: true;
   vramUsedMb: number | null;
   vramTotalMb: number | null;
   cpuRamUsedMb: number | null;
@@ -92,15 +104,36 @@ function formatGibFromMb(mb: number | null): string {
   return `${(mb / 1024).toFixed(1)} GiB`;
 }
 
-function deriveTtfaFromTraces(traces: readonly ShownTrace[]): number | null {
-  for (const trace of traces) {
-    const firstWord = typeof trace.ms.firstWord === "number" ? trace.ms.firstWord : null;
-    const tts = typeof trace.ms.tts === "number" ? trace.ms.tts : null;
-    if (firstWord !== null && tts !== null) return Math.round(firstWord + tts);
-    if (firstWord !== null) return Math.round(firstWord);
-    if (typeof trace.ms.whole === "number" && trace.ms.whole > 0) return Math.round(trace.ms.whole);
-  }
-  return null;
+const HEARD_FROM_LABEL: Record<HearingHeardFrom, string> = {
+  answerStarted: "her first audio",
+  answerScheduled: "scheduled audio",
+  firstCue: "cue",
+};
+
+const HEARD_FROM_DETAIL: Record<HearingHeardFrom, string> = {
+  answerStarted: "From her first audio",
+  answerScheduled: "From scheduled audio",
+  firstCue: "From the cue",
+};
+
+const ROUTE_LABEL: Record<HearingTurn["route"], string> = {
+  voice: "Voice",
+  fast: "Fast command",
+};
+
+const MAX_HEARING_ROWS = 10;
+
+function ms(value: number | undefined): string {
+  return typeof value === "number" && Number.isFinite(value) ? `${Math.round(value)} ms` : "—";
+}
+
+function clockTime(startedAt: number): string {
+  if (!Number.isFinite(startedAt)) return "—";
+  return new Date(startedAt).toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
 }
 
 export function mountTurnXrayPanel(
@@ -113,6 +146,11 @@ export function mountTurnXrayPanel(
 
   let diag: TurnXrayDiagnosticsSnapshot = {
     ttfaMs: options.initialDiagnostics?.ttfaMs ?? null,
+    heardFrom: options.initialDiagnostics?.heardFrom,
+    recentHearing: options.initialDiagnostics?.recentHearing ?? [],
+    firstTextMs: options.initialDiagnostics?.firstTextMs ?? null,
+    latestTyped: options.initialDiagnostics?.latestTyped ?? false,
+    firstResultUnmeasured: options.initialDiagnostics?.firstResultUnmeasured,
     vramUsedMb: options.initialDiagnostics?.vramUsedMb ?? null,
     vramTotalMb: options.initialDiagnostics?.vramTotalMb ?? null,
     cpuRamUsedMb: options.initialDiagnostics?.cpuRamUsedMb ?? null,
@@ -157,7 +195,7 @@ export function mountTurnXrayPanel(
     return { box, valueEl, detailEl };
   };
 
-  const ttfaMetric = makeMetric("Time-to-First-Audio", "— ms", "Target < 1000 ms", "ttfa");
+  const ttfaMetric = makeMetric("Heard her after", "— ms", "Target < 1000 ms", "ttfa");
   const vramMetric = makeMetric("VRAM / CPU RAM", "— / —", "ONNX pool: —", "memory-pool");
   const tierMetric = makeMetric("Active Tier & Route", "auto", "Cascade: standby", "tier-route");
   const aecMetric = makeMetric("AEC ERLE", "— dB", "Barge-in echo suppression", "aec-erle");
@@ -181,21 +219,115 @@ export function mountTurnXrayPanel(
   statusLine.setAttribute("role", "status");
   statusLine.setAttribute("aria-live", "polite");
 
+  const hearingList = el("ul", "p3-hearing-list");
+  hearingList.setAttribute("aria-label", "Recent spoken turns");
+
   const tracesList = el("ul", "p3-list");
 
-  card.append(head, metricsGrid, actionsRow, statusLine, tracesList);
+  card.append(head, metricsGrid, actionsRow, statusLine, hearingList, tracesList);
   container.append(card);
   root.replaceChildren(container);
 
+  const hearingRow = (turn: HearingTurn): HTMLElement => {
+    const li = el("li", "p3-hearing-row");
+    li.dataset["hearingRow"] = String(turn.seq);
+    const details = el("details", "p3-hearing-details");
+    const summary = el("summary", "p3-hearing-summary");
+    const source = turn.heardFrom ? ` (${HEARD_FROM_LABEL[turn.heardFrom]})` : "";
+    const when = clockTime(turn.startedAt);
+    const heardPart =
+      typeof turn.heardAfterMs === "number"
+        ? `Heard after ${ms(turn.heardAfterMs)}${turn.heardFrom ? `, from ${HEARD_FROM_LABEL[turn.heardFrom]}` : ""}`
+        : "Not heard";
+    summary.setAttribute(
+      "aria-label",
+      `${heardPart}, at ${when}, ${ROUTE_LABEL[turn.route].toLowerCase()}`,
+    );
+    const heard = el("span", "p3-hearing-num", `${ms(turn.heardAfterMs)}${source}`);
+    if (typeof turn.heardAfterMs === "number" && turn.heardAfterMs > 1000) {
+      heard.classList.add("p3-hearing-slow");
+    }
+    summary.append(
+      heard,
+      el("span", "p3-hearing-when", when),
+      el("span", "p3-hearing-route", ROUTE_LABEL[turn.route]),
+    );
+    const fields = el("dl", "p3-hearing-fields");
+    const field = (key: string, label: string, value: string, hint?: string): void => {
+      const dt = el("dt", "p3-hearing-label", label);
+      if (hint) dt.title = hint;
+      const dd = el("dd", "p3-hearing-num", value);
+      dd.dataset["hearingField"] = key;
+      fields.append(dt, dd);
+    };
+    field("transcript", "Transcript", ms(turn.marks.transcript));
+    field("firstCue", "Cue", ms(turn.marks.firstCue));
+    field("answerScheduled", "Answer scheduled", ms(turn.marks.answerScheduled));
+    field("answerStarted", "Answer started", ms(turn.marks.answerStarted));
+    field(
+      "firstResult",
+      "First result",
+      turn.marks.firstResult === undefined && diag.firstResultUnmeasured === true
+        ? "Not measured when attached"
+        : turn.waitedOnHim === true
+          ? `${ms(turn.marks.firstResult)} · waited on you`
+          : ms(turn.marks.firstResult),
+      diag.firstResultUnmeasured === true
+        ? "Not measured when the app is attached to a separate background service"
+        : undefined,
+    );
+    field(
+      "interruptions",
+      "Interruption → silence",
+      turn.interruptions.length === 0
+        ? "—"
+        : turn.interruptions.map((i) => `${ms(i.atMs)} → ${ms(i.silentAfterMs)}`).join(", "),
+    );
+    details.append(summary, fields);
+    li.append(details);
+    return li;
+  };
+
+  const renderHearing = (): void => {
+    hearingList.replaceChildren();
+    const turns = (diag.recentHearing ?? []).slice(0, MAX_HEARING_ROWS);
+    if (turns.length === 0) {
+      hearingList.append(el("li", "p3-note", "No spoken turns yet since the app started"));
+      return;
+    }
+    const header = el("li", "p3-hearing-head");
+    header.setAttribute("aria-hidden", "true");
+    header.append(
+      el("span", "", "Heard after"),
+      el("span", "", "When"),
+      el("span", "", "Route"),
+    );
+    hearingList.append(header, ...turns.map(hearingRow));
+  };
+
   const render = (): void => {
-    const effectiveTtfa = diag.ttfaMs ?? deriveTtfaFromTraces(recentTraces);
-    if (effectiveTtfa !== null) {
-      ttfaMetric.valueEl.textContent = `${Math.round(effectiveTtfa)} ms`;
-      ttfaMetric.detailEl.textContent =
-        effectiveTtfa <= 1000 ? "Within < 1000 ms target" : "Above 1000 ms target";
+    const heardAfter = diag.ttfaMs;
+    if (diag.latestTyped === true) {
+      if (typeof diag.firstTextMs === "number") {
+        ttfaMetric.valueEl.textContent = `${Math.round(diag.firstTextMs)} ms`;
+        ttfaMetric.detailEl.textContent = "First words on screen (typed turn, no audio)";
+      } else {
+        ttfaMetric.valueEl.textContent = "—";
+        ttfaMetric.detailEl.textContent = "Latest turn was typed";
+      }
+    } else if (heardAfter !== null) {
+      ttfaMetric.valueEl.textContent = `${Math.round(heardAfter)} ms`;
+      const from = diag.heardFrom ? `${HEARD_FROM_DETAIL[diag.heardFrom]} · ` : "";
+      ttfaMetric.detailEl.textContent = `${from}${
+        heardAfter <= 1000 ? "within target < 1000 ms" : "above target < 1000 ms"
+      }`;
     } else {
-      ttfaMetric.valueEl.textContent = "— ms";
-      ttfaMetric.detailEl.textContent = "Awaiting spoken turn telemetry";
+      ttfaMetric.valueEl.textContent = "—";
+      // A record with no number means nothing of hers was heard for the latest turn.
+      ttfaMetric.detailEl.textContent =
+        (diag.recentHearing ?? []).length > 0
+          ? "Not heard — no answer audio for the latest turn"
+          : "Awaiting spoken turn telemetry";
     }
 
     const vramText =
@@ -249,6 +381,8 @@ export function mountTurnXrayPanel(
         : att === "conversational"
           ? "p3-badge p3-badge-info"
           : "p3-badge p3-badge-ok";
+
+    renderHearing();
 
     tracesList.replaceChildren();
     if (recentTraces.length === 0) {
