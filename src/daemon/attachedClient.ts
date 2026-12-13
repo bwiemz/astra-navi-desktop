@@ -15,7 +15,13 @@ import type {
   WhereWereWeReport,
 } from "../shared/missionInbox.ts";
 import type { PluginSandboxPlatformSummary } from "../shared/wasmPluginSandbox.ts";
-import type { PastExchange, PermissionDecision } from "../shared/ipc.ts";
+import type {
+  HoldForWordsResult,
+  HoldListenerState,
+  PastExchange,
+  PermissionDecision,
+  VoiceHoldRelease,
+} from "../shared/ipc.ts";
 import {
   BinaryAudioPlaneClient,
   DAEMON_IPC_PROTOCOL_VERSION,
@@ -558,6 +564,29 @@ export class AttachedDaemonClient {
 
   interruptChat(): Promise<{ ok: boolean }> {
     return this.call("chat.interrupt");
+  }
+
+  /**
+   * He started talking over her (8B-1): asks her daemon to hold its work until his words are
+   * known. Closing this connection settles the hold. An answer it does not know is "none".
+   */
+  async holdChat(): Promise<HoldForWordsResult> {
+    const answer = await this.call<unknown>("chat.hold");
+    const result =
+      typeof answer === "object" && answer !== null
+        ? (answer as { result?: unknown }).result
+        : undefined;
+    return result === "held" || result === "interrupted" ? result : "none";
+  }
+
+  /** What the listener is doing while her daemon holds its work. */
+  async holdListener(state: HoldListenerState): Promise<void> {
+    await this.call("chat.holdListener", { state });
+  }
+
+  /** How his words came out, for the hold her daemon keeps. */
+  async releaseHold(how: VoiceHoldRelease): Promise<void> {
+    await this.call("chat.releaseHold", { how });
   }
 
   newConversation(): Promise<{ ok: boolean }> {

@@ -1372,6 +1372,8 @@ export class DaemonIpcClient {
   private socket: Socket | null = null;
   /** The connection under way, which calls made meanwhile wait for. */
   private connecting: Promise<void> | null = null;
+  /** Settles once the last call's frame is written, or it failed: the next call writes after. */
+  private lastWrite: Promise<void> = Promise.resolve();
   private token = "";
   private nextId = 1;
   private buffer = "";
@@ -1727,12 +1729,34 @@ export class DaemonIpcClient {
     return () => this.eventListeners.delete(listener);
   }
 
+  /**
+   * Sends a request and waits for its answer. Frames are written in the order the calls were
+   * made: each waits for the frame of the call before it. Waiting for the connection alone would
+   * not keep that order: a call made while connecting resumes a few steps after the connection
+   * is up, and a call made in those steps finds it up at once and would be written first.
+   */
   async call<T = unknown>(
     method: string,
     params: Record<string, unknown> = {},
     onEvent?: (ev: DaemonIpcEvent) => void,
   ): Promise<T> {
-    await this.connect();
+    // Asked for now, so calls made while a connection is under way share it.
+    const turn = Promise.all([this.connect(), this.lastWrite]);
+    // The answer is wrapped, so the next call waits for this frame only, never for its answer.
+    const written = turn.then(() => ({ answer: this.writeRequest<T>(method, params, onEvent) }));
+    this.lastWrite = written.then(
+      () => undefined,
+      () => undefined,
+    );
+    const { answer } = await written;
+    return answer;
+  }
+
+  private writeRequest<T>(
+    method: string,
+    params: Record<string, unknown>,
+    onEvent: ((ev: DaemonIpcEvent) => void) | undefined,
+  ): Promise<T> {
     const sock = this.socket;
     if (!sock || sock.destroyed) {
       throw new Error("Daemon IPC socket is not connected.");

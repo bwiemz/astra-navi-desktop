@@ -1606,11 +1606,14 @@ const voice = createVoiceController({
   },
   interruptBrain,
   holdBrain: holdBrainForWords,
+  // Attached, her daemon keeps the hold: these reach it on chat.send's link, in call order.
   releaseHold: (how) => {
     brain?.releaseHold(how);
+    if (!brain && attachedClient) void attachedClient.releaseHold(how).catch(() => undefined);
   },
   holdListenerState: (state) => {
     brain?.holdListenerState(state);
+    if (!brain && attachedClient) void attachedClient.holdListener(state).catch(() => undefined);
   },
   rebuildTrayMenu: () => rebuildTrayMenu(),
   onCallHushingChange: (_sig, state) => {
@@ -2407,7 +2410,7 @@ function interruptBrain(): void {
 
 /**
  * He talked over her (8B-1): her brain holds its work until his words are known. Attached to her
- * daemon, it is interrupted as before, for now.
+ * daemon, the daemon's brain holds it, and stops it there when there is nothing of his to hold.
  */
 function holdBrainForWords(): Promise<HoldForWordsResult> {
   if (brain) {
@@ -2416,8 +2419,10 @@ function holdBrainForWords(): Promise<HoldForWordsResult> {
     return Promise.resolve(result);
   }
   if (attachedClient) {
-    interruptBrain();
-    return Promise.resolve("interrupted");
+    return attachedClient.holdChat().then((result) => {
+      if (result === "interrupted") toldStopped();
+      return result;
+    });
   }
   return Promise.resolve("none");
 }
