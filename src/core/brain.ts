@@ -533,8 +533,10 @@ function withoutClosingPeriods(text: string): string {
 }
 
 /** What `recall` says, when it finds nothing and a saved task exists, in place of "Nothing saved matches that." */
-const SAVED_TASKS_ARE_NOT_NOTES =
-  "Nothing in my notes matches that. Saved tasks are not notes: each is its own tool, named workflow:<slug>.";
+const savedTasksAreNotNotes = (tasks: readonly { toolName: string; name: string }[]): string =>
+  `Nothing in my notes matches that. Saved tasks are not notes: each is its own tool: ${tasks
+    .map((t) => `${t.toolName} ("${t.name}")`)
+    .join(", ")}.`;
 const NOT_JOURNALLED: ReadonlySet<string> = new Set([TOOLS.remember, TOOLS.recall, TOOLS.forget]);
 /** Messages shorter than this ("hi", "thanks") skip standalone recall, or query with `saidBefore + text` (`S-5`). */
 const MIN_CHARS_FOR_NOTES = 12;
@@ -2893,10 +2895,10 @@ export class Brain {
                 // a task is saved, point her at the tool it is, never at "not saved".
                 if (
                   toolName === TOOLS.recall &&
-                  result === "Nothing saved matches that." &&
-                  (await this.hasSavedTask())
+                  result === "Nothing saved matches that."
                 ) {
-                  result = SAVED_TASKS_ARE_NOT_NOTES;
+                  const saved = await this.savedTaskTools();
+                  if (saved.length > 0) result = savedTasksAreNotNotes(saved.slice(0, 2));
                 }
                 {
                   const tracedNow =
@@ -3359,6 +3361,7 @@ export class Brain {
         actionsRun: this.actionsRun,
         refused: this.turnRefused,
         taskSaved: this.turnSavedTask,
+        answeredSaveOffer: offerSaveTask,
         handsOff: deps.config.value.handsOff,
         hadNotes: notes !== null,
         onScreen,
@@ -4497,12 +4500,14 @@ export class Brain {
     };
   }
 
-  /** Whether any task he saved is on offer, as the `workflow:` tools are built. */
-  private async hasSavedTask(): Promise<boolean> {
+  /** The tasks he saved that are on offer, named as their `workflow:` tools are. */
+  private async savedTaskTools(): Promise<{ toolName: string; name: string }[]> {
     const workflows = await this.resolveWorkflowRecorder()
       ?.list()
       .catch(() => []);
-    return (workflows ?? []).some((wf) => Boolean(wf.savedTask) && isOfferableWorkflow(wf));
+    return (workflows ?? [])
+      .filter((wf) => Boolean(wf.savedTask) && isOfferableWorkflow(wf))
+      .map((wf) => ({ toolName: `workflow:${wf.slug}`, name: wf.name }));
   }
 
   private resolveWorkflowRecorder(): WorkflowRecorder | undefined {

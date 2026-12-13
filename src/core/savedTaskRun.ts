@@ -66,7 +66,7 @@ const notRun = (reason: string): SavedTaskRunResult => ({ ran: false, reason });
 /** What one look at the task's changing steps found, for the summary and the re-check. */
 interface Look {
   items: PreviewSummaryItem[];
-  failures: { stepId: string; text: string }[];
+  failures: { stepId: string; exactAction: string; reason: string }[];
 }
 
 function summaryOf(look: Look): Map<string, ListingSummary | "failed"> {
@@ -228,10 +228,7 @@ export async function runSavedTask(
       } else if (outcome.ok) {
         items.push({ stepId: step.id, exactAction, preview: outcome.summary });
       } else {
-        failures.push({
-          stepId: step.id,
-          text: `- ${exactAction}\n  the preview failed (${outcome.reason}), so what it would change is not known`,
-        });
+        failures.push({ stepId: step.id, exactAction, reason: outcome.reason });
       }
     }
     return { items, failures };
@@ -242,11 +239,22 @@ export async function runSavedTask(
     if (prompts >= MAX_SUMMARIES) {
       return notRun("what it would change kept growing while I checked");
     }
-    // Every step, in order: a step that only looks can still stop the task, so he sees it too.
+    // Every step, in its own order: a step that only looks can still stop the task, and a
+    // failed look must stay beside the check that guards what follows it.
     const everyStep: PreviewSummaryItem[] = wf.steps.flatMap((step) => {
       const item = shown.items.find((i) => i.stepId === step.id);
       if (item) return [item];
-      if (changing.some((c) => c.id === step.id)) return [];
+      const failed = shown.failures.find((f) => f.stepId === step.id);
+      if (failed) {
+        return [
+          {
+            stepId: step.id,
+            exactAction: failed.exactAction,
+            preview: "none" as const,
+            failure: failed.reason,
+          },
+        ];
+      }
       return [
         {
           stepId: step.id,
@@ -256,12 +264,7 @@ export async function runSavedTask(
         },
       ];
     });
-    const detail = [
-      shown.items.length > 0
-        ? formatPreviewSummary(wf.name, everyStep)
-        : `Running "${wf.name}" would change things. Nothing has been changed yet.`,
-      ...shown.failures.map((f) => `\n${f.text}`),
-    ].join("\n");
+    const detail = formatPreviewSummary(wf.name, everyStep);
     const yes = await deps.ask({
       title: `Run "${wf.name}"?`,
       detail,

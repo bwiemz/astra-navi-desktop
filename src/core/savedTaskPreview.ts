@@ -447,6 +447,8 @@ export interface PreviewSummaryItem {
   preview: ListingSummary | "none";
   /** A step that changes nothing: listed so he sees it, and that its failing stops the task. */
   onlyLooks?: boolean;
+  /** Why this step's preview could not be had: shown under it, so what it would change is not guessed. */
+  failure?: string;
 }
 
 function formatBytes(n: number): string {
@@ -469,6 +471,10 @@ export function formatPreviewSummary(
   const out = [`Running "${taskName}" would do the following. Nothing has been changed yet.`];
   for (const item of items) {
     out.push("", `- ${item.exactAction}`);
+    if (item.failure !== undefined) {
+      out.push(`  the preview failed (${item.failure}), so what it would change is not known`);
+      continue;
+    }
     if (item.onlyLooks) {
       out.push("  (only looks; if it fails, the task stops here)");
       continue;

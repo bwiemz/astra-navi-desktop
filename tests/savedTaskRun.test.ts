@@ -607,6 +607,47 @@ describe("a failing check stops the task, and he is told so (N6)", () => {
     expect(detail).toMatch(/3 items/);
   });
 
+  async function deleteCheckDelete(): Promise<WorkflowSpec> {
+    did("run_command", { command: "df -h" }, OUTSIDE);
+    return saveTask(
+      cleanup({
+        name: "Two deletes and a check",
+        steps: [
+          { tool: "run_command", args: { command: "find '{{folder}}' -name '*.tmp' -delete" } },
+          { tool: "run_command", args: { command: "df -h '{{folder}}'" } },
+          { tool: "run_command", args: { command: "find '{{folder}}' -name '*.part' -delete" } },
+        ],
+      }),
+    );
+  }
+
+  it("keeps a failed preview in step order, beside the check that guards what follows", async () => {
+    const wf = await deleteCheckDelete();
+    failOn = "*.tmp' -print";
+    answers.push(false);
+    await runSavedTask(wf, { folder }, deps());
+    const detail = asks.find((a) => a.title.startsWith("Run "))?.detail ?? "";
+    const a = detail.indexOf("*.tmp");
+    const check = detail.indexOf("df -h");
+    const b = detail.indexOf("*.part");
+    expect(a).toBeGreaterThan(-1);
+    expect(check).toBeGreaterThan(a);
+    expect(b).toBeGreaterThan(check);
+    expect(detail.slice(a, check)).toMatch(/preview failed/);
+  });
+
+  it("still lists the checks in place when every preview failed", async () => {
+    const wf = await deleteCheckDelete();
+    failOn = "-print";
+    answers.push(false);
+    await runSavedTask(wf, { folder }, deps());
+    const detail = asks.find((a) => a.title.startsWith("Run "))?.detail ?? "";
+    expect(detail.match(/preview failed/g)).toHaveLength(2);
+    expect(detail).toContain("(only looks; if it fails, the task stops here)");
+    expect(detail.indexOf("*.tmp")).toBeLessThan(detail.indexOf("df -h"));
+    expect(detail.indexOf("df -h")).toBeLessThan(detail.indexOf("*.part"));
+  });
+
   it("names the failed step and the one that did not run, and still reads as failed", async () => {
     const wf = await checkThenDelete();
     failOn = "df -h";

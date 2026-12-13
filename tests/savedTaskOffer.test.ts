@@ -123,9 +123,14 @@ describe("a false 'saved' claim in the present tense (N4)", () => {
     "Astra saves the rule: delete .tmp files in Downloads. Next time you say 'tidy Downloads', Astra will do exactly this.",
     "Saved it as a task.",
     "I saved it as a task, so next time just say tidy Downloads.",
-    "I've saved this. Next time it's one step.",
   ])("is caught: %s", (said) => {
     expect(claimsTaskSaved(said)).toBe(true);
+  });
+
+  it("counts the next-time promise only as the answer to her offer", () => {
+    const said = "Done. Next time just say 'tidy Downloads'.";
+    expect(claimsTaskSaved(said)).toBe(false);
+    expect(claimsTaskSaved(said, { answeringOffer: true })).toBe(true);
   });
 
   it.each([
@@ -136,6 +141,9 @@ describe("a false 'saved' claim in the present tense (N4)", () => {
     "I can save it as a task if you like.",
     "Want me to save that?",
     "Okay, I deleted the temp files.",
+    "I've saved that.",
+    "I saved it to notes.txt.",
+    "Saved that.",
   ])("is not caught: %s", (said) => {
     expect(claimsTaskSaved(said)).toBe(false);
   });
@@ -169,6 +177,35 @@ describe("follow-through on a saved-task claim (N4)", () => {
   it("corrects it even when another action tool worked in the reply", async () => {
     const out = await checkReply(turn({ actionsRun: 1, toolsDone: 1, steps: 1 }));
     expect(out.falseClaim).toBe(true);
+  });
+  const live =
+    "Astra saves the rule: delete .tmp files. Next time you say 'tidy Downloads', Astra will do exactly this.";
+  it("still catches the live sentence after his yes to the offer", async () => {
+    const out = await checkReply(turn({ reply: live, answeredSaveOffer: true }));
+    expect(out.falseClaim).toBe(true);
+  });
+  it("does not correct 'I've saved that' after a worked remember", async () => {
+    const out = await checkReply(
+      turn({ reply: "I've saved that.", actionsRun: 1, toolsDone: 1, steps: 1 }),
+    );
+    expect(out.followUps).toEqual([]);
+  });
+  it("does not correct 'I saved it to notes.txt' after a worked run_command", async () => {
+    const out = await checkReply(
+      turn({ reply: "I saved it to notes.txt.", actionsRun: 1, toolsDone: 1, steps: 1 }),
+    );
+    expect(out.followUps).toEqual([]);
+  });
+  it("does not correct 'Next time just say ...' after a real re-run", async () => {
+    const out = await checkReply(
+      turn({
+        reply: "Done. Next time just say 'tidy Downloads'.",
+        actionsRun: 1,
+        toolsDone: 1,
+        steps: 1,
+      }),
+    );
+    expect(out.followUps).toEqual([]);
   });
   it("leaves it alone when save_task worked in this reply", async () => {
     const out = await checkReply(turn({ actionsRun: 1, toolsDone: 1, steps: 1, taskSaved: true }));
@@ -669,7 +706,7 @@ describe("she is pointed at the saved task (N2)", () => {
     'He may mean the task he saved, "Tidy tmp" (tool workflow:tidy-tmp). Use it rather than redoing the steps.';
   const MISSING = "Nothing saved matches that.";
   const RECALL_REWRITE =
-    "Nothing in my notes matches that. Saved tasks are not notes: each is its own tool, named workflow:<slug>.";
+    'Nothing in my notes matches that. Saved tasks are not notes: each is its own tool: workflow:tidy-tmp ("Tidy tmp").';
 
   /** Turn 1 works, turn 2 saves, turns 3 and 4 are his; turn 3's recall result is kept. */
   async function withSavedTask(
@@ -728,5 +765,35 @@ describe("she is pointed at the saved task (N2)", () => {
     // Before anything was saved the recall handler's own answer stands.
     expect(recalls[0]).toBe(MISSING);
     expect(recalls[1]).toBe(RECALL_REWRITE);
+  });
+
+  it("names at most two of three saved tasks in the recall answer", async () => {
+    const recalls: string[] = [];
+    const h = await harness(
+      async (turn, { fns, say }) => {
+        if (turn === 1) await threeCalls(fns);
+        else if (turn === 2) {
+          for (const name of ["Tidy tmp", "Tidy two", "Tidy three"]) {
+            await fns[TOOLS.saveTask]?.handler({ ...draft, name });
+          }
+        } else {
+          recalls.push(String(await fns[TOOLS.recall]?.handler({ query: "tidy tmp task" })));
+        }
+        say("Okay.");
+      },
+      { fitting: false },
+    );
+    h.brain.send("tidy the workspace");
+    await h.brain.whenIdle();
+    h.brain.send("save that as a task");
+    await h.brain.whenIdle();
+    h.brain.send("hello");
+    await h.brain.whenIdle();
+    expect(recalls[0]).toMatch(/^Nothing in my notes matches that\. Saved tasks are not notes/);
+    const saved = await (
+      h.brain as unknown as { savedTaskTools(): Promise<unknown[]> }
+    ).savedTaskTools();
+    expect(saved).toHaveLength(3);
+    expect(recalls[0]?.match(/workflow:[a-z-]+/g)).toHaveLength(2);
   });
 });

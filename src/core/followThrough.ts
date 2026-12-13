@@ -115,6 +115,8 @@ export interface FinishedReply {
   refused: boolean;
   /** A `save_task` call worked in this reply. */
   taskSaved?: boolean;
+  /** His message answered her offer to save (the one-turn flag was consumed by it). */
+  answeredSaveOffer?: boolean;
   /** Hands-Off mode is active: she must not be pushed to retry with more tools. */
   handsOff?: boolean;
   /** Her notes on the subject were handed to her with the message. */
@@ -205,7 +207,7 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
     !turn.aborted() &&
     (!message.event || message.correction === true) &&
     turn.taskSaved !== true &&
-    claimsTaskSaved(said);
+    claimsTaskSaved(said, { answeringOffer: turn.answeredSaveOffer === true });
   const worthChecking =
     (!turn.aborted() &&
       turn.actionsRun === 0 &&

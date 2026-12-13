@@ -696,26 +696,34 @@ export function claimsAnAction(said: string): boolean {
 }
 
 /**
- * What a reply says when it tells him a task was saved: "Astra saves the rule", "I saved it as
- * a task", "Saved it as a task.", "next time ... will do exactly this". Kept narrow on purpose:
- * an offer ("I can save it so next time it's one step") is no claim, and a sentence that
- * offers, asks or speaks of ability is skipped as it is for every other claim.
+ * What a reply says when it tells him a task was saved, always naming the task: "Astra saves
+ * the rule", "I saved it as a task", "Saved it as a task.". "I saved that" alone is no match:
+ * it is as often true of a note or a file. Kept narrow on purpose: an offer ("I can save it so
+ * next time it's one step") is no claim, and a sentence that offers, asks or speaks of ability
+ * is skipped as it is for every other claim.
  */
+const TASK_WORDING = String.raw`(?:as\s+(?:a|the|your)\s+(?:saved\s+)?task\b|the\s+(?:rule|rules|task|steps?)\b|(?:a|the)\s+saved\s+task\b)`;
 const CLAIMS_TASK_SAVED: readonly RegExp[] = [
   new RegExp(
-    String.raw`\b(?:i(?:'ve| have)?|${NAVI_NAME}(?: has|'s)?)\s+(?:just |already |now )?(?:saved|saves|save)\s+(?:it|this|that|the (?:rule|rules|task|steps?))\b`,
+    String.raw`\b(?:i(?:'ve| have)?|${NAVI_NAME}(?: has|'s)?)\s+(?:just |already |now )?(?:saved|saves|save)\s+(?:(?:it|this|that)\s+)?${TASK_WORDING}`,
     "i",
   ),
-  /^\W*(?:captain,? )?saved\s+(?:it|this|that|the (?:rule|rules|task|steps?))\b/i,
-  /\bnext time\b[^.!?]{0,80}?\b(?:one step|just say|will do exactly)\b/i,
+  new RegExp(String.raw`^\W*(?:captain,? )?saved\s+(?:(?:it|this|that)\s+)?${TASK_WORDING}`, "i"),
 ];
+/** "Next time ... one step": a promise about the task, counted only as the answer to her offer. */
+const PROMISES_NEXT_TIME = /\bnext time\b[^.!?]{0,80}?\b(?:one step|just say|will do exactly)\b/i;
 
-/** True when the reply tells him a task was saved (see `CLAIMS_TASK_SAVED`). */
-export function claimsTaskSaved(said: string): boolean {
+/**
+ * True when the reply tells him a task was saved (see `CLAIMS_TASK_SAVED`). The "next time"
+ * promise counts only when `answeringOffer`: his message answered her offer to save. After a
+ * real re-run, "Next time just say ..." is true.
+ */
+export function claimsTaskSaved(said: string, options: { answeringOffer?: boolean } = {}): boolean {
   return sentencesOf(said).some(
     (sentence) =>
       !NOT_A_CLAIM.test(sentence) &&
       !NEGATED_CAPABILITY.test(sentence) &&
-      CLAIMS_TASK_SAVED.some((pattern) => pattern.test(sentence)),
+      (CLAIMS_TASK_SAVED.some((pattern) => pattern.test(sentence)) ||
+        (options.answeringOffer === true && PROMISES_NEXT_TIME.test(sentence))),
   );
 }
