@@ -1,0 +1,77 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ConfigStore } from "../src/core/config.ts";
+import { SettingsPatchSchema } from "../src/main/settingsSchema.ts";
+import { openSettingsPage, type SettingsPage } from "./helpers/rendererHarness.ts";
+
+vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
+
+let dir: string;
+beforeEach(async () => {
+  dir = await mkdtemp(join(tmpdir(), "aichan-selfrepair-settings-"));
+});
+afterEach(async () => {
+  await rm(dir, { recursive: true, force: true });
+});
+
+describe("the self-repair settings", () => {
+  it("default to on, with ten tries", async () => {
+    const config = new ConfigStore(join(dir, "config.json"));
+    await config.load();
+    expect(config.value.selfRepair).toEqual({ enabled: true, maxAttempts: 10 });
+  });
+
+  it("accept three to twenty tries and refuse anything else", () => {
+    for (const maxAttempts of [3, 10, 20]) {
+      expect(SettingsPatchSchema.safeParse({ selfRepair: { maxAttempts } }).success).toBe(true);
+    }
+    for (const maxAttempts of [2, 25, 4.5, "5"]) {
+      expect(SettingsPatchSchema.safeParse({ selfRepair: { maxAttempts } }).success).toBe(false);
+    }
+    expect(SettingsPatchSchema.safeParse({ selfRepair: { enabled: false } }).success).toBe(true);
+    expect(SettingsPatchSchema.safeParse({ selfRepair: { enabled: "no" } }).success).toBe(false);
+    expect(SettingsPatchSchema.safeParse({ selfRepair: { other: 1 } }).success).toBe(false);
+  });
+});
+
+describe("the self-repair controls on the settings page", () => {
+  let page: SettingsPage | null = null;
+  afterEach(async () => {
+    const closing = page;
+    page = null;
+    await closing?.close();
+  });
+
+  it("show the saved values under the right words", async () => {
+    page = await openSettingsPage();
+    expect(page.section("sec-self-repair").text()).toContain("Self-repair");
+    expect(page.text("sec-self-repair")).toContain("Repair her own parts when they break");
+    expect(page.text("sec-self-repair")).toContain("Tries before she tells you");
+    expect(page.input("selfRepair").checked).toBe(true);
+    expect(page.input("selfRepair-maxAttempts").value).toBe("10");
+    expect(page.input("selfRepair-maxAttempts").min).toBe("3");
+    expect(page.input("selfRepair-maxAttempts").max).toBe("20");
+  });
+
+  it("write a patch when the switch is flipped and the tries are changed", async () => {
+    page = await openSettingsPage();
+    page.setChecked("selfRepair", false);
+    await page.settle();
+    expect(page.config.value.selfRepair).toEqual({ enabled: false, maxAttempts: 10 });
+
+    page.fill("selfRepair-maxAttempts", "6");
+    await page.settle();
+    expect(page.config.value.selfRepair).toEqual({ enabled: false, maxAttempts: 6 });
+    expect(page.input("selfRepair-maxAttempts").value).toBe("6");
+  });
+
+  it("refuse a number out of range and say so, leaving the saved value", async () => {
+    page = await openSettingsPage();
+    page.fill("selfRepair-maxAttempts", "25");
+    await page.settle();
+    expect(page.config.value.selfRepair.maxAttempts).toBe(10);
+    expect(page.stamp().failed).toBe(true);
+  });
+});

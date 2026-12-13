@@ -845,6 +845,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
               detail: DEFAULT_PERCH_OFF_DETAIL,
             }),
       liveSubtitles: { ...config.value.liveSubtitles },
+      selfRepair: { ...config.value.selfRepair },
       liveSubtitlesStatus:
         deps.liveSubtitlesStatus?.() ??
         (config.value.liveSubtitles.enabled
@@ -1435,6 +1436,9 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
               ...patch.liveSubtitles,
             },
           }
+        : {}),
+      ...(patch.selfRepair !== undefined
+        ? { selfRepair: { ...config.value.selfRepair, ...patch.selfRepair } }
         : {}),
       ...(patch.tacticalOfficer !== undefined
         ? (() => {
