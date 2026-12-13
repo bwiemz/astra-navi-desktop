@@ -581,6 +581,72 @@ describe("P4-2 Track 2: Sub-500ms Conversational Voice & #sec-voice Control Cent
       await listener.dispose();
     });
 
+    it("the listener passes when his speech ended to onUtterance", async () => {
+      const stamp = 1_800_000_000_000;
+      const nowSpy = vi.spyOn(Date, "now").mockReturnValue(stamp);
+      const heard: Array<{ speechEndAt?: number; calledAt: number }> = [];
+      const gate = new MoonshineV2StreamingGate({
+        tier: "small",
+        hopMs: 96,
+        windowMs: 2_000,
+        autoFlushOnSilence: false,
+        decodeWindow: async () => "what time is it?",
+      });
+      const detector = new SmartTurnV3EndpointDetector({ pauseTriggerMs: 180, maxHoldMs: 1_400 });
+      const evaluate = detector.evaluate.bind(detector);
+      let committedSilenceMs = -1;
+      detector.evaluate = async (input) => {
+        const decision = await evaluate(input);
+        if (decision.decision === "commit") committedSilenceMs = input.silenceMs;
+        return decision;
+      };
+      const listener = new Listener({
+        cacheDir: tmpdir(),
+        language: null,
+        endpointDetector: detector,
+        streamingAsrGate: gate,
+        onState: () => undefined,
+        onSpeechStart: () => undefined,
+        onUtterance: (_text, _sttMs, _speaker, _stats, meta) =>
+          heard.push({ ...meta, calledAt: Date.now() }),
+        onError: (msg) => {
+          throw new Error(msg);
+        },
+      });
+      const internal = listener as unknown as {
+        models: Promise<unknown>;
+        loadedModels: unknown;
+        vadState: unknown;
+      };
+      let speechMode = true;
+      const stubModels = {
+        vad: async () => ({
+          output: { data: new Float32Array([speechMode ? 0.92 : 0.02]) },
+          stateN: internal.vadState,
+        }),
+        transcribe: async () => ({ text: "what time is it?" }),
+      };
+      internal.models = Promise.resolve(stubModels);
+      internal.loadedModels = stubModels;
+
+      listener.feed(makeTonePcm(0.416, 16_000, 240, 175, 0.25, 0.12));
+      await vi.waitFor(() => {
+        expect(gate.latestText).toBe("what time is it?");
+      });
+      speechMode = false;
+      listener.feed(new Float32Array(7 * 512));
+
+      await vi.waitFor(() => {
+        expect(heard).toHaveLength(1);
+      });
+      // The commit time minus the trailing silence that had to pass before it.
+      expect(committedSilenceMs).toBeGreaterThan(0);
+      expect(heard[0]?.speechEndAt).toBe(stamp - committedSilenceMs);
+      expect(heard[0]?.speechEndAt).toBeLessThanOrEqual(heard[0]?.calledAt ?? 0);
+      nowSpy.mockRestore();
+      await listener.dispose();
+    });
+
     it("registers OnnxVoice Kokoro-82M session in ResourceGovernor.onnxPool and evicts cleanly after 5-min idle", async () => {
       const gov = new ResourceGovernor();
       let engineDisposed = false;

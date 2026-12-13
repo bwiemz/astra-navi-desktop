@@ -1001,6 +1001,8 @@ export interface ListenerOptions {
     sttMs?: number,
     speaker?: HouseholdProfile | null,
     audioStats?: ListenerUtteranceAudioStats,
+    /** `speechEndAt` is when his speech ended (epoch ms), not when the endpoint was committed. */
+    meta?: { speechEndAt?: number },
   ): void;
   onError(message: string): void;
 }
@@ -1424,6 +1426,8 @@ export class Listener {
       }
     }
 
+    // The commit time minus the trailing silence: when his speech actually ended.
+    const speechEndAt = Date.now() - this.silenceMs;
     const frames = this.utterance;
     const wasSpeech = this.announcedStart;
     this.recording = false;
@@ -1488,7 +1492,7 @@ export class Listener {
         signalRms: computeRms(audio),
         noiseFloorRms: this.noiseFloorRms,
       };
-      this.options.onUtterance(text, sttMs, speaker, audioStats);
+      this.options.onUtterance(text, sttMs, speaker, audioStats, { speechEndAt });
     }
   }
 }
