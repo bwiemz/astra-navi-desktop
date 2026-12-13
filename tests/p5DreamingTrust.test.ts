@@ -354,6 +354,53 @@ describe("SA-4: Dreaming 2.0 — Granular Taint, MINJA Ban, Triples, ACT-R Decay
     store.close();
   });
 
+  it("phase 1b sends a triple that contradicts something he told her to review, held, instead of skipping it", async () => {
+    const dir = await makeTempDir("p5-triple-held-");
+    const enc = makeEncrypted(dir);
+    const store = await HerStore.open(join(dir, "her.db"), { encryptedStore: enc });
+    const memory = new MemoryStore(join(dir, "memory.enc"), store, { encryptedStore: enc });
+    await memory.load();
+    const recall = new Recall(memory, stubEmbedder, store);
+    const archive = new ConversationArchive(join(dir, "conversations.enc"), stubEmbedder, 4000, store, {
+      encryptedStore: enc,
+    });
+    await archive.load();
+    const told = await memory.save({
+      kind: "fact",
+      text: "Owner favorite editor: Vim",
+      subject: "owner",
+      field: "favorite_editor",
+      value: "Vim",
+      source: "explicit",
+    });
+    await archive.add({
+      at: "2026-06-01T10:00:00.000Z",
+      said: "My favorite editor is Helix.",
+      reply: "Got it!",
+      outside: false,
+      sourceKind: "owner_chat",
+    });
+    const dreamer = new MemoryDreamer({ memory, recall, archive, db: store });
+    await dreamer.dream(READY_DREAM_WINDOW);
+
+    const held = memory.allHistory().find((m) => m.value === "Helix");
+    expect(held?.heldForReview).toBe(true);
+    expect(held?.reviewNeeded?.code).toBe("inferred_vs_owner");
+    expect(held?.tags).toContain("dreaming-triple");
+    expect(held?.reason).toContain("Backfilled by Dreaming 2.0");
+    expect(memory.get(told.memory.id)?.reviewNeeded?.code).toBe("inferred_vs_owner");
+    expect(memory.get(told.memory.id)?.validUntil ?? null).toBeNull();
+    expect(memory.snapshot()).toContain("Vim");
+    expect(memory.snapshot()).not.toContain("Helix");
+    expect(held?.validUntil ?? null).toBeNull();
+
+    // A second night must not hold the same guess again.
+    await dreamer.dream(READY_DREAM_WINDOW);
+    expect(memory.allHistory().filter((m) => m.value === "Helix")).toHaveLength(1);
+
+    store.close();
+  });
+
   it("MINJA poisoning hard ban: NEVER promotes passive_os_event, imported, peer_synced, vault_rag, outside, tainted, audioTaint, contextPulseTaint, or visualTaint rows", async () => {
     const dir = await makeTempDir("p5-minja-ban-");
     const enc = makeEncrypted(dir);

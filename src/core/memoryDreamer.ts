@@ -15,6 +15,7 @@ import {
   detectMemoryPoisoning,
   inferProvenanceClass,
   isActiveMemory,
+  isHeldForReview,
   isTrustedProvenance,
   isUntrustedOrLocalOnlyMemory,
   normalizeEntity,
@@ -26,6 +27,7 @@ import {
   type MemoryStore,
   type ProvenanceClass,
   type ReviewCode,
+  type SaveInput,
   type TurnSourceKind,
 } from "./memory.ts";
 import type { OpenLoopTracker } from "./openLoops.ts";
@@ -828,32 +830,41 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
         (m) => normalizeKey(m.text) === normalizeKey(triple.text),
       );
       if (sameTextExists) continue;
-      const conflictingOwnerDirect = existingActive.some(
-        (m) =>
-          inferProvenanceClass(m) === "owner_direct" &&
-          normalizeEntity(m.subject ?? "") === triple.subject &&
-          normalizeField(m.field ?? "") === triple.field &&
-          m.value !== undefined &&
-          normalizeKey(m.value) !== normalizeKey(triple.value),
-      );
-      if (conflictingOwnerDirect) continue;
+      // What he told her is not overwritten by her reading of a turn: a differing value goes to
+      // his review list as a held note, with the same reason and tags as any other backfill.
+      const holder = memory.protectedSlotHolder(triple.subject, triple.field);
+      const conflictsWithOwner =
+        holder !== undefined &&
+        holder.value !== undefined &&
+        normalizeKey(holder.value) !== normalizeKey(triple.value);
+
+      const tripleInput: SaveInput = {
+        kind: triple.kind,
+        text: triple.text,
+        subject: triple.subject,
+        field: triple.field,
+        value: triple.value,
+        source: "learned",
+        provenanceClass: "agent_inferred",
+        tags: ["learned", "dreaming-triple"],
+        reason: `Backfilled by Dreaming 2.0 from clean owner turn (${triple.sourceTurnAt.slice(0, 10)}, confidence ${Math.round(triple.confidence * 100)}%)`,
+        validFrom: triple.sourceTurnAt || nowIso,
+        ingestedAt: nowIso,
+        autonomous: true,
+        enforcePoisonCheck: true,
+      };
+      if (holder && conflictsWithOwner) {
+        try {
+          // Held, so not promoted: no journal entry or promoted-triple record for it.
+          await memory.holdConflictingGuess(tripleInput, holder.id);
+        } catch {
+          // Policy / exclusion / poison contract rejected the guess: fail closed silently.
+        }
+        continue;
+      }
 
       try {
-        const saved = await memory.save({
-          kind: triple.kind,
-          text: triple.text,
-          subject: triple.subject,
-          field: triple.field,
-          value: triple.value,
-          source: "learned",
-          provenanceClass: "agent_inferred",
-          tags: ["learned", "dreaming-triple"],
-          reason: `Backfilled by Dreaming 2.0 from clean owner turn (${triple.sourceTurnAt.slice(0, 10)}, confidence ${Math.round(triple.confidence * 100)}%)`,
-          validFrom: triple.sourceTurnAt || nowIso,
-          ingestedAt: nowIso,
-          autonomous: true,
-          enforcePoisonCheck: true,
-        });
+        const saved = await memory.save(tripleInput);
         promotedMemoryIds.add(saved.memory.id);
         let jEntry: DreamingJournalEntry | null = null;
         if (journal) {
@@ -890,9 +901,13 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
   }
 
   // Phase 2: Deduplicate verified `owner_direct` / `agent_inferred` active facts.
+  // A guess held for his review is left alone by every later phase until he settles it.
   const verifiedActive = memory
     .all()
-    .filter((m) => isActiveMemory(m) && isTrustedProvenance(inferProvenanceClass(m)));
+    .filter(
+      (m) =>
+        isActiveMemory(m) && !isHeldForReview(m) && isTrustedProvenance(inferProvenanceClass(m)),
+    );
   const vectors = await resolveVectors(verifiedActive, deps);
 
   const ordered = [...verifiedActive].sort((a, b) => {
@@ -1036,7 +1051,10 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
   // Phase 3: Contradiction & temporal supersession hygiene over verified `(subject, field)` facts.
   const remainingVerified = memory
     .all()
-    .filter((m) => isActiveMemory(m) && isTrustedProvenance(inferProvenanceClass(m)));
+    .filter(
+      (m) =>
+        isActiveMemory(m) && !isHeldForReview(m) && isTrustedProvenance(inferProvenanceClass(m)),
+    );
   /**
    * Newest first. An older entry that says the same thing as the newest is a duplicate and
    * is superseded; one that says something different is a contradiction and is queued for
@@ -1165,7 +1183,7 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
   // Phase 3b (Dreaming 2.0 `SA-4`): ACT-R decay archival for stale, low-activation `agent_inferred`
   // noise while unconditionally preserving `owner_direct`, pinned, high-activation, review-flagged,
   // and owner-restored memories. NEVER deletes without a restorable set-aside & journal record!
-  const activeForDecay = memory.all().filter((m) => isActiveMemory(m));
+  const activeForDecay = memory.all().filter((m) => isActiveMemory(m) && !isHeldForReview(m));
   for (const item of activeForDecay) {
     if (promotedMemoryIds.has(item.id)) continue;
     if (item.pinned === true) continue;
@@ -1245,7 +1263,8 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
     activeEdges.map((e) => e.factId).filter((id): id is string => id !== null),
   );
   for (const item of memory.all()) {
-    if (!isActiveMemory(item)) continue;
+    // A guess held for his review has no edge in her graph until he settles it.
+    if (!isActiveMemory(item) || isHeldForReview(item)) continue;
     const prov = inferProvenanceClass(item);
     if (!isTrustedProvenance(prov)) continue;
     if (!item.subject || !item.field || !item.value) continue;

@@ -9,6 +9,7 @@ import {
   computeActrActivation,
   inferProvenanceClass,
   isActiveMemory,
+  isHeldForReview,
   isProactiveCooldownActive,
   isUntrustedOrLocalOnlyMemory,
   meaningfulTokens,
@@ -902,7 +903,12 @@ export class Recall {
     const activeExclusion = this.exclusionPolicy ?? this.store.getExclusionPolicy();
     const candidates = this.store
       .all()
-      .filter((memory) => kinds.includes(memory.kind) && !activeExclusion?.isMemoryExcluded(memory));
+      .filter(
+        (memory) =>
+          kinds.includes(memory.kind) &&
+          !isHeldForReview(memory) &&
+          !activeExclusion?.isMemoryExcluded(memory),
+      );
     if (candidates.length === 0) return null;
     try {
       // Both sides are embedded the same way here: this compares two statements with
