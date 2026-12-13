@@ -1,0 +1,185 @@
+import { describe, expect, it } from "vitest";
+import {
+  BUDGET_DECLINE_RESULT,
+  DEFAULT_TURN_BUDGETS,
+  OFFER_LAPSE_MS,
+  budgetKindOf,
+  createTurnBudget,
+  matchesCarryOn,
+} from "../src/core/turnBudget";
+
+function fakeClocks() {
+  const t = { mono: 1_000, wall: 1_700_000_000_000 };
+  return {
+    t,
+    now: () => t.mono,
+    wallNow: () => t.wall,
+    advance(ms: number) {
+      t.mono += ms;
+      t.wall += ms;
+    },
+  };
+}
+
+describe("createTurnBudget", () => {
+  it("the first call always goes ahead and starts the clock", () => {
+    const c = fakeClocks();
+    const b = createTurnBudget({ kind: "spoken", limitMs: 1_000, now: c.now, wallNow: c.wallNow });
+    c.advance(5_000);
+    expect(b.noteCallStarting("web_search")).toBe("go");
+    expect(b.usedMs()).toBe(0);
+    expect(b.isStopped()).toBe(false);
+  });
+
+  it("a call past the limit is declined, then the next one stops", () => {
+    const c = fakeClocks();
+    const b = createTurnBudget({ kind: "typed", limitMs: 1_000, now: c.now, wallNow: c.wallNow });
+    let fired = 0;
+    b.onStop(() => {
+      fired += 1;
+    });
+    expect(b.noteCallStarting("a")).toBe("go");
+    c.advance(1_001);
+    const declinedAt = c.t.wall;
+    expect(b.noteCallStarting("b")).toBe("decline");
+    expect(fired).toBe(0);
+    c.advance(50);
+    expect(b.noteCallStarting("c")).toBe("stop");
+    expect(b.notStarted()).toEqual(["b", "c"]);
+    expect(b.isStopped()).toBe(true);
+    expect(b.stoppedAt()).toBe(declinedAt);
+    expect(fired).toBe(1);
+  });
+
+  it("onStop returns an unsubscribe function", () => {
+    const c = fakeClocks();
+    const b = createTurnBudget({ kind: "typed", limitMs: 10, now: c.now, wallNow: c.wallNow });
+    let fired = 0;
+    const off = b.onStop(() => {
+      fired += 1;
+    });
+    off();
+    b.noteCallStarting("a");
+    c.advance(11);
+    b.noteCallStarting("b");
+    b.noteCallStarting("c");
+    expect(fired).toBe(0);
+  });
+
+  it("paused time is not counted", () => {
+    const c = fakeClocks();
+    const b = createTurnBudget({ kind: "spoken", limitMs: 1_000, now: c.now, wallNow: c.wallNow });
+    expect(b.noteCallStarting("a")).toBe("go");
+    b.pause();
+    c.advance(10_000);
+    b.resume();
+    c.advance(500);
+    expect(b.usedMs()).toBe(500);
+    expect(b.noteCallStarting("b")).toBe("go");
+  });
+
+  it("nested pauses stay paused until every one is resumed", () => {
+    const c = fakeClocks();
+    const b = createTurnBudget({ kind: "spoken", limitMs: 1_000, now: c.now, wallNow: c.wallNow });
+    b.noteCallStarting("a");
+    b.pause();
+    b.pause();
+    b.resume();
+    c.advance(5_000);
+    expect(b.usedMs()).toBe(0);
+    b.resume();
+    c.advance(200);
+    expect(b.usedMs()).toBe(200);
+  });
+
+  it("shouldWrapUp is false before the first call and true past the limit", () => {
+    const c = fakeClocks();
+    const b = createTurnBudget({ kind: "event", limitMs: 1_000, now: c.now, wallNow: c.wallNow });
+    c.advance(9_000);
+    expect(b.shouldWrapUp()).toBe(false);
+    expect(b.isStopped()).toBe(false);
+    b.noteCallStarting("a");
+    c.advance(900);
+    expect(b.shouldWrapUp()).toBe(false);
+    c.advance(200);
+    const at = c.t.wall;
+    expect(b.shouldWrapUp()).toBe(true);
+    expect(b.isStopped()).toBe(true);
+    expect(b.stoppedAt()).toBe(at);
+    expect(b.notStarted()).toEqual([]);
+  });
+
+  it("elapsed uses the monotonic clock and never goes negative", () => {
+    const c = fakeClocks();
+    const b = createTurnBudget({ kind: "away", limitMs: 1_000, now: c.now, wallNow: c.wallNow });
+    b.noteCallStarting("a");
+    c.t.mono -= 5_000;
+    expect(b.usedMs()).toBeGreaterThanOrEqual(0);
+    c.t.mono += 5_000;
+    c.t.wall += 3_600_000;
+    expect(b.usedMs()).toBe(0);
+    expect(b.noteCallStarting("b")).toBe("go");
+  });
+});
+
+describe("budgetKindOf", () => {
+  it("follows the precedence", () => {
+    const base = { event: false, spoken: false };
+    expect(budgetKindOf({ ...base, taskId: "queue:abc", spoken: true })).toBeNull();
+    expect(budgetKindOf({ ...base, away: true, spoken: true })).toBe("away");
+    expect(budgetKindOf({ ...base, event: true })).toBe("event");
+    expect(budgetKindOf({ ...base, spoken: true })).toBe("spoken");
+    expect(budgetKindOf(base)).toBe("typed");
+    expect(budgetKindOf({ ...base, event: true, correction: true, spoken: true })).toBe("spoken");
+    expect(budgetKindOf({ ...base, event: true, correction: true })).toBe("typed");
+  });
+});
+
+describe("constants", () => {
+  it("DEFAULT_TURN_BUDGETS has the agreed values", () => {
+    expect(DEFAULT_TURN_BUDGETS).toEqual({
+      spoken: 20_000,
+      typed: 120_000,
+      event: 30_000,
+      away: 600_000,
+    });
+    expect(OFFER_LAPSE_MS).toBe(120_000);
+  });
+
+  it("the decline result reads as a failure", () => {
+    expect(BUDGET_DECLINE_RESULT.startsWith("That failed:")).toBe(true);
+    expect(BUDGET_DECLINE_RESULT).toBe(
+      "That failed: there is no time left in this reply to start this. Stop using tools now and answer with what you have: say what you found and what you did not get to. Do not end with a question.",
+    );
+  });
+});
+
+describe("matchesCarryOn", () => {
+  it("takes only the named phrases", () => {
+    for (const ok of [
+      "carry on",
+      "Carry on.",
+      "yes, keep going",
+      "please finish it",
+      "Do it!",
+      "yeah go ahead",
+      "continue, thanks",
+      "go ahead please",
+    ]) {
+      expect(matchesCarryOn(ok), ok).toBe(true);
+    }
+    expect(matchesCarryOn("Astra, go ahead please", "Astra")).toBe(true);
+    for (const no of [
+      "yes",
+      "yeah",
+      "sure",
+      "ok",
+      "carry on with the email and also check X",
+      "",
+      "no",
+    ]) {
+      expect(matchesCarryOn(no), no).toBe(false);
+    }
+    expect(matchesCarryOn("Astra, go ahead please")).toBe(false);
+  });
+});
