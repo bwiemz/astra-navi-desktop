@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WorkflowRecorder, type WorkflowSpec } from "../src/core/workflowRecorder.ts";
+import { buildPreviewWorkflow, PREVIEW_RUN_OPTIONS } from "../src/core/savedTaskPreview.ts";
 import { approveStepForKeys, WorkflowRunner } from "../src/core/workflowRunner.ts";
 
 let root: string;
@@ -65,5 +66,50 @@ describe("saved task runner groundwork", () => {
     expect(await runner.removeWorkflow(spec.id)).toBe(true);
     expect((await recorder.list()).map((w) => w.id)).not.toContain(spec.id);
     expect(await runner.removeWorkflow(spec.id)).toBe(false);
+  });
+
+  it("runs the preview of a proposed, untrusted task through a real runner", async () => {
+    const { spec } = await recorder.compileLiveTraceToWorkflow({ name: "Cleanup" }, [
+      { tool: "run_command", args: { command: "find /d -name a -delete" }, ok: true },
+    ]);
+    const task = { ...spec, status: "proposed" as const, untrusted: true };
+    const { spec: preview } = buildPreviewWorkflow(task, { windows: false });
+    expect(preview.steps).toHaveLength(1);
+    const result = await runner.execute(
+      preview,
+      {},
+      {
+        ...PREVIEW_RUN_OPTIONS,
+        approveStep: async () => true,
+      },
+    );
+    expect(result.reason ?? "").not.toMatch(/untrusted|cannot execute/);
+    expect(result.ok).toBe(true);
+  });
+
+  it("noRepair reports a failed step as failed and saves nothing over the task", async () => {
+    const spec = await recordTwoStepSpec(recorder);
+    const task = { ...spec, status: "active" as const, untrusted: false };
+    await recorder.saveNew(task);
+    const repairModel = vi.fn(async () => ({}));
+    const failing = new WorkflowRunner({
+      recorder,
+      workspaceDir: join(root, "ws"),
+      repairModel,
+      stepExecutor: async () => ({ ok: false, output: "boom", error: "boom" }),
+    });
+    const result = await failing.execute(
+      task,
+      {},
+      {
+        ...PREVIEW_RUN_OPTIONS,
+        approveStep: async () => true,
+      },
+    );
+    expect(result.ok).toBe(false);
+    expect(repairModel).not.toHaveBeenCalled();
+    const saved = await recorder.load(task.id);
+    expect(saved?.steps.map((s) => s.id)).toEqual(task.steps.map((s) => s.id));
+    expect(saved?.version).toBe(task.version);
   });
 });

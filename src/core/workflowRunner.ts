@@ -445,6 +445,11 @@ export interface ExecuteWorkflowOptions {
   repairModel?: RepairModelFn;
   approveRepair?: RepairApprovalFn;
   maxRepairAttempts?: number;
+  /**
+   * A preview or other run that must report a failed step as failed: never repair it and
+   * never persist the workflow, whatever repair model or endpoint the runner has.
+   */
+  noRepair?: boolean;
   dryRun?: boolean;
   enforcedPathGlobs?: readonly string[];
   enforcedHome?: string;
@@ -3824,7 +3829,9 @@ export class WorkflowRunner {
         options.onVisualTaint?.(seen);
       },
     };
-    const hasRepair = Boolean(options.repairModel || this.repairModel || this.endpointUrl);
+    const hasRepair =
+      options.noRepair !== true &&
+      Boolean(options.repairModel || this.repairModel || this.endpointUrl);
     const maxAttempts = Math.min(
       3,
       Math.max(1, options.maxRepairAttempts ?? this.maxRepairAttempts),

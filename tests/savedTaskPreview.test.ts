@@ -9,7 +9,11 @@ import {
   formatPreviewSummary,
   summarizeListing,
 } from "../src/core/savedTaskPreview.ts";
-import { WorkflowSpecSchema, WorkflowStepSchema } from "../src/core/workflowRecorder.ts";
+import {
+  WORKFLOW_ID_RE,
+  WorkflowSpecSchema,
+  WorkflowStepSchema,
+} from "../src/core/workflowRecorder.ts";
 
 const posix = { windows: false };
 const step = (over: Record<string, unknown>) => WorkflowStepSchema.parse({ id: "s1", ...over });
@@ -199,6 +203,18 @@ describe("buildPreviewWorkflow", () => {
       expect(previewOf.get(s.id)).toBe("del");
     }
     expect(spec.steps[0]?.args).toEqual({ command: "find /d -name a -print" });
+  });
+  it("is a distinct, trusted spec whose only revision is the listing that cannot stand in for the task", () => {
+    const { spec } = buildPreviewWorkflow(wf, posix);
+    expect(spec.id).toBe("wf-1-preview");
+    expect(spec.revisions).toHaveLength(1);
+    expect(spec.revisions[0]?.steps).toEqual(spec.steps);
+    expect(JSON.stringify(spec.revisions)).not.toContain("-delete");
+    expect(spec.untrusted).toBe(false);
+    expect(spec.imported).toBe(false);
+    const long = buildPreviewWorkflow({ ...wf, id: "w".repeat(120) }, posix).spec.id;
+    expect(long).toMatch(WORKFLOW_ID_RE);
+    expect(long.endsWith("-preview")).toBe(true);
   });
 });
 

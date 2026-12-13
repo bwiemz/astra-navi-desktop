@@ -2,7 +2,13 @@ import { lstat } from "node:fs/promises";
 import { TOOLS } from "./permissions.ts";
 import { callChangedSomething } from "./savedTaskJournal.ts";
 import { isReadOnlyCommand } from "./shell.ts";
-import { WorkflowStepSchema, type WorkflowSpec, type WorkflowStep } from "./workflowRecorder.ts";
+import type { ExecuteWorkflowOptions } from "./workflowRunner.ts";
+import {
+  computeWorkflowDigest,
+  WorkflowStepSchema,
+  type WorkflowSpec,
+  type WorkflowStep,
+} from "./workflowRecorder.ts";
 
 /*
  * When he re-runs a saved task that deletes or changes things, she first shows what it would
@@ -224,10 +230,26 @@ export function deriveStepPreview(
 }
 
 /**
+ * What every run of a preview spec must pass to `WorkflowRunner.execute`: a failed listing
+ * is reported as failed, never sent to step repair, so nothing is rewritten or saved.
+ */
+export const PREVIEW_RUN_OPTIONS: ExecuteWorkflowOptions = {
+  noRepair: true,
+  approveRepair: async () => false,
+};
+
+/**
  * The preview of a whole task, in memory only: one listing step for each step that would
  * change something and can be previewed. Its steps carry only `id`, `tool` and `args`
  * (plus schema defaults), so nothing can fall back to the deleting text. `previewOf` maps
  * each preview step to the task step it stands for.
+ *
+ * The spec gets its own id and a single revision holding only the listing steps, so it can never be mistaken for, or saved over,
+ * the task (whose revisions still hold the deleting steps). `untrusted` and `imported` are
+ * lifted so a task that is still only proposed can be previewed at save time. That is safe
+ * because every step is a listing derived by code that passed the shell's read-only check,
+ * each still goes through the permission gate, and callers run it with `approveStep`
+ * refusing anything that would ask. Run it with `PREVIEW_RUN_OPTIONS`.
  */
 export function buildPreviewWorkflow(
   wf: WorkflowSpec,
@@ -242,12 +264,36 @@ export function buildPreviewWorkflow(
     steps.push(WorkflowStepSchema.parse({ id, tool: preview.tool, args: preview.args }));
     previewOf.set(id, original.id);
   }
+  // 120 is the longest id allowed; leave room for the suffix.
+  const spec: WorkflowSpec = {
+    ...wf,
+    id: `${wf.id.slice(0, 120 - PREVIEW_ID_SUFFIX.length)}${PREVIEW_ID_SUFFIX}`,
+    status: "active",
+    steps,
+    revisions: [],
+    untrusted: false,
+    imported: false,
+  };
+  // The runner's schema wants one revision. It holds the listing steps only, never the task's.
+  spec.revisions = [
+    {
+      version: 1,
+      createdAt: wf.updatedAt,
+      digest: computeWorkflowDigest(spec),
+      reason: "Preview of a saved task",
+      createdBy: "agent",
+      preChecks: spec.preChecks,
+      steps,
+      requiredCapabilities: spec.requiredCapabilities,
+    },
+  ];
   // The approval marker and signature belong to the task as saved, not to this listing.
-  const spec: WorkflowSpec = { ...wf, status: "active", steps };
   delete spec.savedTask;
   delete spec.signature;
   return { spec, previewOf };
 }
+
+const PREVIEW_ID_SUFFIX = "-preview";
 
 export interface ListingSummary {
   lines: number;
