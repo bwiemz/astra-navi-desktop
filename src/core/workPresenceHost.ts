@@ -210,8 +210,9 @@ export function ownWindowRects(
 }
 
 /**
- * A control's box, but only when it has an area and its centre lies inside the window. Some toolkits still report
- * boxes relative to the window; such a box would send her to the wrong place, so it is dropped.
+ * A control's box, but only when it has an area and its centre lies inside the window. Some
+ * toolkits still report boxes relative to the window; such a box would send her to the wrong
+ * place, so it is dropped.
  */
 export function rectInsideWindow(
   rect: PresenceRect | undefined,
