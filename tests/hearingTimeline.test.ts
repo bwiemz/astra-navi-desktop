@@ -70,6 +70,37 @@ describe("the record of when he heard her", () => {
     expect(heardAfter({})).toBeUndefined();
   });
 
+  it("close() stops marks on the open turn but a late silence still pairs and a trace still joins", () => {
+    const { timeline, set } = make(1000);
+    timeline.begin({ speechEndAt: 1000 });
+    set(1200);
+    timeline.mark("transcript", 1200);
+    set(5000);
+    timeline.interrupted(5000);
+    timeline.close();
+    timeline.mark("answerStarted", 5100);
+    timeline.interrupted(5200);
+    timeline.waited();
+    timeline.setRoute("fast");
+    expect(timeline.transcriptAt()).toBeUndefined();
+    set(6000);
+    timeline.silent(6000);
+    timeline.attachTrace({
+      at: iso(1000),
+      spoken: true,
+      calls: [{ outcome: "done", asked: false, endedAt: 3000 }],
+    });
+    const turn = timeline.latest();
+    expect(turn?.marks.answerStarted).toBeUndefined();
+    expect(turn?.route).toBe("voice");
+    expect(turn?.waitedOnHim).toBeUndefined();
+    expect(turn?.interruptions).toEqual([{ atMs: 4000, silentAfterMs: 1000 }]);
+    expect(turn?.marks.firstResult).toBe(2000);
+    timeline.begin({ speechEndAt: 7000 });
+    timeline.mark("transcript", 7100);
+    expect(timeline.latest()?.marks.transcript).toBe(100);
+  });
+
   it("setRoute marks a fast-command turn", () => {
     const { timeline } = make(0);
     timeline.begin({ speechEndAt: 0 });

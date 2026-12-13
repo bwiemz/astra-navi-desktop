@@ -1773,6 +1773,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     switch (event.type) {
       case "status":
         if (event.state === "thinking") {
+          // A typed, self-started or phone reply is not an answer to the spoken turn still open.
+          if (!event.spoken || event.initiated || event.away === true) deps.hearing?.close();
           interruptedForCurrentSpeech = false;
           hasEmittedAudioForTurn = false;
           stopSpeaking(); // a new reply replaces whatever she was still saying

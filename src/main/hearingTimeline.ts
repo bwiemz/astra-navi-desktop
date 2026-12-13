@@ -21,6 +21,8 @@ export interface HearingTimeline {
   interrupted(at: number): void;
   silent(at: number): void;
   waited(): void;
+  /** Closes the open turn: no more marks until the next begin(). Late silence and traces still join. */
+  close(): void;
   attachTrace(t: HearingTraceInput): void;
   latest(): HearingTurn | undefined;
   recent(n: number): HearingTurn[];
@@ -34,6 +36,7 @@ interface Entry {
   lastMarkAt: number;
   /** Absolute times of the interruptions, parallel to turn.interruptions. */
   interruptedAt: number[];
+  closed?: boolean;
 }
 
 export function createHearingTimeline(
@@ -46,7 +49,9 @@ export function createHearingTimeline(
 
   const open = (): Entry | undefined => {
     const entry = ring[ring.length - 1];
-    return entry !== undefined && now() - entry.lastMarkAt <= IDLE_CLOSE_MS ? entry : undefined;
+    return entry !== undefined && entry.closed !== true && now() - entry.lastMarkAt <= IDLE_CLOSE_MS
+      ? entry
+      : undefined;
   };
 
   const refreshHeard = (turn: HearingTurn): void => {
@@ -130,6 +135,11 @@ export function createHearingTimeline(
     waited() {
       const entry = open();
       if (entry !== undefined) entry.turn.waitedOnHim = true;
+    },
+
+    close() {
+      const entry = ring[ring.length - 1];
+      if (entry !== undefined) entry.closed = true;
     },
 
     attachTrace(trace) {

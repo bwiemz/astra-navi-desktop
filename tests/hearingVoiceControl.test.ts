@@ -10,6 +10,7 @@ import type {
 } from "../src/core/fastVoiceCommands.ts";
 import { createVoiceController } from "../src/main/voiceControl.ts";
 import { createHearingTimeline, type HearingTimeline } from "../src/main/hearingTimeline.ts";
+import type { SpatialContextBinder } from "../src/core/spatialBinding.ts";
 import type { BrainEvent } from "../src/shared/ipc.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
@@ -52,6 +53,11 @@ interface ListenerInternal {
   };
 }
 
+const PERMISSION = {
+  type: "permission",
+  request: { id: "p1", title: "t", detail: "d", note: null, sensitive: false },
+} as BrainEvent;
+
 const STATS = { signalRms: 0.1, noiseFloorRms: 0.01 };
 
 async function setup(withHearing: boolean) {
@@ -66,6 +72,7 @@ async function setup(withHearing: boolean) {
   const hearing: HearingTimeline = createHearingTimeline({ now: () => Date.now() });
   const brainCalls: string[] = [];
   const interrupts: number[] = [];
+  const sent: { type: string }[] = [];
   const controller = createVoiceController({
     config,
     mainWindow: () => null,
@@ -76,7 +83,11 @@ async function setup(withHearing: boolean) {
         },
         standingPolicy: () => ({ workspace: dir, handsOff: false }),
       }) as unknown as ReturnType<Parameters<typeof createVoiceController>[0]["brain"]>,
-    sendToWindow: () => undefined,
+    sendToWindow: (_channel, payload) => {
+      sent.push(payload as { type: string });
+    },
+    // The real binder probes the screen through a python helper; no test here needs it.
+    spatialBinder: { capture: async () => null } as unknown as SpatialContextBinder,
     interruptBrain: () => {
       interrupts.push(Date.now());
     },
@@ -97,7 +108,7 @@ async function setup(withHearing: boolean) {
   listener.warm = async () => undefined;
   controller.setListening(true);
   await vi.waitFor(() => expect(controller.listening()).toBe(true));
-  return { controller, listener, hearing, brainCalls, interrupts };
+  return { controller, listener, hearing, brainCalls, interrupts, sent };
 }
 
 describe("hearing timeline in the desktop voice", () => {
@@ -199,24 +210,58 @@ describe("hearing timeline in the desktop voice", () => {
     expect(hearing.latest()?.waitedOnHim).toBe(true);
   });
 
-  it("with no hearing dep nothing changes", async () => {
-    const { controller, listener, hearing } = await setup(false);
+  it("a typed reply after a spoken turn does not mark the spoken turn", async () => {
+    const { controller, listener, hearing, interrupts } = await setup(true);
     listener.options.onUtterance("what are you watching", 120, null, STATS, {
       speechEndAt: Date.now() - 50,
     });
-    await vi.waitFor(() => expect(fastSeen).toHaveLength(1));
-    controller.ackPlaybackStart({
-      chunkId: 1,
-      startedAtMs: Date.now(),
-      durationMs: 10,
-      phase: "started",
-    });
+    await vi.waitFor(() => expect(hearing.latest()?.marks.firstCue).toBeDefined());
+    const at = (hearing.transcriptAt() ?? 0) + 100;
+    controller.onBrainEvent({ type: "status", state: "thinking", spoken: false, initiated: false });
+    controller.ackPlaybackStart({ chunkId: 1, startedAtMs: at, durationMs: 500, phase: "started" });
     controller.setSpeakerPlaying(true);
     listener.options.onSpeechStart();
-    controller.onBrainEvent({
-      type: "permission",
-      request: { id: "p1", title: "t", detail: "d", note: null, sensitive: false },
-    } as BrainEvent);
-    expect(hearing.latest()).toBeUndefined();
+    controller.onBrainEvent(PERMISSION);
+    const turn = hearing.latest();
+    expect(interrupts).toHaveLength(1);
+    expect(turn?.marks.answerStarted).toBeUndefined();
+    expect(turn?.interruptions).toEqual([]);
+    expect(turn?.waitedOnHim).toBeUndefined();
+    expect(turn?.heardFrom).toBe("firstCue");
+  });
+
+  it("with no hearing dep the same paths run and behave as with one", async () => {
+    const observe = async (withHearing: boolean) => {
+      const env = await setup(withHearing);
+      const { controller, listener } = env;
+      fastSeen.length = 0;
+      listener.options.onUtterance("what are you watching", 120, null, STATS, {
+        speechEndAt: Date.now() - 50,
+      });
+      await vi.waitFor(() => expect(fastSeen).toHaveLength(1));
+      const ctx = fastSeen[0];
+      controller.ackPlaybackStart({
+        chunkId: 1,
+        startedAtMs: Date.now(),
+        durationMs: 10,
+        phase: "started",
+      });
+      controller.setSpeakerPlaying(true);
+      listener.options.onSpeechStart();
+      controller.onBrainEvent(PERMISSION);
+      return {
+        eosPassed: typeof ctx?.eosAtMs === "number",
+        heard: env.sent.filter((e) => e.type === "heard"),
+        cues: env.sent.filter((e) => e.type === "audio").length,
+        interrupts: env.interrupts.length,
+        brainCalls: env.brainCalls,
+      };
+    };
+    const without = await observe(false);
+    const withOne = await observe(true);
+    expect(without.heard).toEqual([
+      { type: "heard", text: "what are you watching", noReply: true },
+    ]);
+    expect(without).toEqual(withOne);
   });
 });
