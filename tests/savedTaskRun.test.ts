@@ -405,20 +405,85 @@ describe("running a saved task", () => {
   });
 
   describe("when the turn is stopped", () => {
-    /** The same runner, except that reaching a command containing `stopAt` stops the turn. */
-    function stoppingRunner(stop: AbortController, stopAt: string): WorkflowRunner {
+    /**
+     * The same runner, except that reaching a command containing `stopAt` stops the turn. With
+     * `honoursStop` that step's tool gives up as a real one does, so it is cut off mid-run.
+     */
+    function stoppingRunner(
+      stop: AbortController,
+      stopAt: string,
+      honoursStop = false,
+    ): WorkflowRunner {
       return new WorkflowRunner({
         recorder,
         workspaceDir: join(root, "ws"),
         stepExecutor: async ({ renderedArgs, step }) => {
           const command = String(renderedArgs["command"] ?? step.tool ?? "");
           ran.push(command);
-          if (command.includes(stopAt)) stop.abort(new Error("he said stop"));
+          if (command.includes(stopAt)) {
+            stop.abort(new Error("he said stop"));
+            if (honoursStop) return { ok: false, error: "Stopped: he said stop" };
+          }
           if (command.includes("-print")) return { ok: true, output: listing() };
           return { ok: true, output: "done" };
         },
       });
     }
+
+    const twoSteps = (): Promise<WorkflowSpec> =>
+      savedCleanup({
+        steps: [
+          { tool: "run_command", args: { command: "find '{{folder}}' -name '*.tmp' -delete" } },
+          { tool: "run_command", args: { command: "echo second" } },
+        ],
+      });
+
+    it.skipIf(WINDOWS_TEMP_PATHS)(
+      "tells her the step that ran was done and the next one never started",
+      async () => {
+        const wf = await twoSteps();
+        const stop = new AbortController();
+        runner = stoppingRunner(stop, "-delete");
+        const out = await runSavedTask(wf, { folder }, deps({ signal: stop.signal }));
+        if (!out.ran) throw new Error("expected a run");
+        const text = describeSavedTaskFailure(wf, { folder }, out.result, out.previews);
+        const [head, first, second] = text.split("\n");
+        expect(head).toBe(
+          'Stopped before it finished: 1 of 2 steps of "Clean drives" done; nothing ran after the stop.',
+        );
+        expect(first).toMatch(
+          /^1\. run_command: find '.*' -name '\*\.tmp' -delete — done — it acted on what the listing showed: 3 items/,
+        );
+        expect(second).toBe("2. run_command: echo second — not started");
+        expect(text).not.toContain("failed at step");
+        // Still not a finished job: no check may take it for one.
+        expect(looksLikeFailedResult(text)).toBe(true);
+        expect(out.result.stepResults[1]).toMatchObject({ cancelled: true });
+        expect(out.result.stepResults[1]?.reachedTool).toBeUndefined();
+      },
+    );
+
+    it.skipIf(WINDOWS_TEMP_PATHS)(
+      "tells her a step cut off by the stop may have partly happened",
+      async () => {
+        const wf = await twoSteps();
+        const stop = new AbortController();
+        runner = stoppingRunner(stop, "-delete", true);
+        const out = await runSavedTask(wf, { folder }, deps({ signal: stop.signal }));
+        if (!out.ran) throw new Error("expected a run");
+        expect(out.result.stepResults[0]).toMatchObject({ cancelled: true, reachedTool: true });
+        const text = describeSavedTaskFailure(wf, { folder }, out.result, out.previews);
+        const [head, first, second] = text.split("\n");
+        expect(head).toBe(
+          'Stopped before it finished: 0 of 2 steps of "Clean drives" done; nothing ran after the stop.',
+        );
+        expect(first).toMatch(/ — cut off by the stop while running: it may have partly happened$/);
+        // The figures are what the listing found, not what was deleted: not shown for a cut step.
+        expect(first).not.toContain("3 items");
+        expect(second).toBe("2. run_command: echo second — not started");
+        expect(onFailure).not.toHaveBeenCalled();
+      },
+    );
 
     it.skipIf(WINDOWS_TEMP_PATHS)(
       "finishes the step in flight and starts no other, and reports no failure to repair",

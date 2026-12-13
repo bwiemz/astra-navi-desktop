@@ -127,6 +127,7 @@ import { HINTS, ToolRouter, type CompiledWorkflowRouteDescriptor } from "./toolR
 import {
   describeSavedTaskFailure,
   describeSavedTaskRun,
+  describeStoppedRun,
   runSavedTask,
   savedTaskParamsSchema,
   type SavedTaskFailure,
@@ -5034,6 +5035,8 @@ export class Brain {
                 ...(stop ? { signal: stop } : {}),
               });
               if (!res.ok) {
+                if (res.cancelled === true)
+                  return describeStoppedRun(res.workflow ?? spec, input ?? {}, res);
                 return `That failed: ${res.reason ?? `Skill "${skill.slug}" failed.`}`;
               }
               return JSON.stringify(res);
@@ -5099,7 +5102,8 @@ export class Brain {
                   ...(stop ? { signal: stop } : {}),
                 });
                 if (!run.ran) return `Not run: ${run.reason}`;
-                if (!run.result.ok) return describeSavedTaskFailure(wf, input ?? {}, run.result);
+                if (!run.result.ok)
+                  return describeSavedTaskFailure(wf, input ?? {}, run.result, run.previews);
                 return describeSavedTaskRun(wf, run.result, run.previews);
               }
               const res = await activeRunner.execute(wf.id, input ?? {}, {
@@ -5112,6 +5116,9 @@ export class Brain {
                 ...(stop ? { signal: stop } : {}),
               });
               if (!res.ok) {
+                // Stopped: say which steps ran, so she never says it all happened, or none of it.
+                if (res.cancelled === true)
+                  return describeStoppedRun(res.workflow ?? wf, input ?? {}, res);
                 return `That failed: ${res.reason ?? `Workflow "${wf.id}" failed.`}`;
               }
               return JSON.stringify(res);
