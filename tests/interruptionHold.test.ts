@@ -1,5 +1,5 @@
 import { getEventListeners } from "node:events";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   createInterruptionHold,
   HOLD_CALLED_LIMIT_MS,
@@ -163,6 +163,45 @@ describe("interruptionHold", () => {
     expect(hold.isHeld()).toBe(true);
     timers.advance(1);
     expect(calls).toEqual([["cap", 45_000]]);
+  });
+
+  it("a listener that throws is logged, and the settle and the listeners after it still run", () => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const { hold, timers } = make();
+      const failure = new Error("the window is gone");
+      const later: HoldEnd[] = [];
+      hold.onSettled(() => {
+        throw failure;
+      });
+      hold.onSettled((end) => later.push(end));
+
+      expect(hold.settle("aborted")).toBe(true);
+
+      expect(later).toEqual(["aborted"]);
+      expect(hold.isHeld()).toBe(false);
+      expect(timers.active()).toBe(0);
+      expect(logged).toHaveBeenCalledWith("[hold] settle listener failed:", failure);
+    } finally {
+      logged.mockRestore();
+    }
+  });
+
+  it("a timer given as undefined keeps its default", () => {
+    const t = fakeHoldTimers();
+    const hold = createInterruptionHold({
+      now: undefined,
+      setTimer: t.setTimer,
+      clearTimer: t.clearTimer,
+    });
+    const calls: number[] = [];
+    hold.onSettled((_end, ms) => calls.push(ms));
+
+    expect(hold.settle("words")).toBe(true);
+
+    expect(calls).toHaveLength(1);
+    expect(Number.isFinite(calls[0])).toBe(true);
+    expect(t.active()).toBe(0);
   });
 
   it("settling clears every timer, and setListener after it changes nothing", () => {

@@ -51,7 +51,10 @@ interface Voice {
 }
 
 /** A listening voice controller in standalone mode whose brain writes down what it is sent. */
-async function standaloneVoice(voice: Partial<Config["voice"]> = {}): Promise<Voice> {
+async function standaloneVoice(
+  voice: Partial<Config["voice"]> = {},
+  character: Partial<Config["character"]> = {},
+): Promise<Voice> {
   const dir = await mkdtemp(join(tmpdir(), "astra-voice-pause-"));
   cleanups.push(() => rm(dir, { recursive: true, force: true }));
   const config = new ConfigStore(join(dir, "config.json"));
@@ -65,6 +68,7 @@ async function standaloneVoice(voice: Partial<Config["voice"]> = {}): Promise<Vo
       speak: "always",
       ...voice,
     },
+    character: { ...config.value.character, ...character },
   });
   const sentToBrain: string[] = [];
   const events: VoiceEvent[] = [];
@@ -406,6 +410,33 @@ describe("his words end the pause", () => {
     await flush();
     expect(v.sentToBrain).toEqual([]);
     expect(spokenSince(v, mark)).toEqual([]);
+  });
+
+  it("her name counts as the brain resolves it: by its first word, and never an untrusted import's", async () => {
+    const cases: [string, Partial<Config["character"]>][] = [
+      ["Kira, stop reading", { displayName: "Kira Moon" }],
+      ["Astra, stop reading", { displayName: "Astra Navi" }],
+      // An untrusted import's name is not hers to answer to: the brain uses the default.
+      ["Astra, stop reading", { displayName: "Kira Moon", untrusted: true }],
+    ];
+    for (const [words, character] of cases) {
+      const v = await standaloneVoice({}, character);
+      await speaking(v, "r1");
+      bargeIn(v);
+
+      v.listener.options.onUtterance(words);
+
+      expect(unspoken(v), words).toEqual(["r1"]);
+      await flush();
+      expect(v.sentToBrain, words).toEqual([]);
+    }
+    // And an untrusted import's own name is just words, for the brain.
+    const v = await standaloneVoice({}, { displayName: "Kira Moon", untrusted: true });
+    await speaking(v, "r1");
+    bargeIn(v);
+    v.listener.options.onUtterance("Kira, stop reading");
+    await vi.waitFor(() => expect(v.sentToBrain).toHaveLength(1), WAIT);
+    expect(v.sentToBrain[0]).toContain("Kira, stop reading");
   });
 
   it("stop talking with nothing playing or paused passes through as normal words", async () => {

@@ -294,6 +294,16 @@ async function pauseByReport(v: HoldVoice): Promise<void> {
   expect(paused(v)).toBe(true);
 }
 
+/**
+ * A sound that ends with no words: one too short for the listener to announce, or one it
+ * announced as hearing, or as speech starting.
+ */
+const WORDLESS_SOUNDS: [string, (v: HoldVoice) => void][] = [
+  ["too short to announce", () => undefined],
+  ["after hearing", (v) => v.listener.options.onState("hearing")],
+  ["after speech start", (v) => v.listener.options.onSpeechStart()],
+];
+
 /** Her name alone, with nothing held: the voice side's called limit is running. */
 async function calledWithNothingHeld(): Promise<HoldVoice> {
   const v = await holdVoice({ voice: { needsName: true } });
@@ -429,6 +439,37 @@ describe("a barge-in holds her work until his words are known", () => {
     await vi.waitFor(() => expect(v.log.at(-1)).toBe("idle"), WAIT);
     expect(v.log).toEqual(["hold", "busy", "called", "busy", "sent", "idle"]);
     expect(releases(v)).toEqual([]);
+  });
+
+  it("after a bare wake word, a sound with no words releases nothing, resumes nothing and keeps the snapshot", async () => {
+    for (const [how, start] of WORDLESS_SOUNDS) {
+      const v = await holdVoice({ voice: { needsName: true } });
+      await speaking(v, "r1", { initiated: true });
+      const mark = await heldBargeIn(v);
+      const heard = v.controller.lastBargeIn();
+      v.listener.options.onUtterance("Astra");
+      await vi.waitFor(() => expect(v.log, how).toContain("called"), WAIT);
+
+      // Twice: a second cough is no more his words than the first.
+      for (let i = 0; i < 2; i += 1) {
+        start(v);
+        v.listener.options.onEndedWithoutWords?.();
+      }
+
+      expect(releases(v), how).toEqual([]);
+      expect(paused(v), how).toBe(true);
+      expect(v.controller.lastBargeIn(), how).toBe(heard);
+      // Still waiting on his words under the called limit, not the idle one.
+      expect(v.log.at(-1), how).toBe("called");
+      await flush();
+      expect(spokenSince(v, mark), how).toEqual([]);
+      expect(unspoken(v), how).toEqual([]);
+
+      // His words, when they come, still carry what he heard.
+      v.listener.options.onUtterance(FOR_THE_BRAIN);
+      await vi.waitFor(() => expect(v.sentToBrain, how).toHaveLength(1), WAIT);
+      expect(v.sentToBrain[0], how).toMatch(PREFIX);
+    }
   });
 
   it("idle is reported only after routing finishes or after onEndedWithoutWords, never on listening", async () => {
@@ -863,17 +904,23 @@ describe("her name alone with nothing held", () => {
     }
   });
 
-  it("speech picking up again ends the called limit", async () => {
-    const v = await calledWithNothingHeld();
+  it("a sound with no words keeps the pause and starts the called limit again", async () => {
+    for (const [how, start] of WORDLESS_SOUNDS) {
+      const v = await calledWithNothingHeld();
+      vi.advanceTimersByTime(HOLD_CALLED_LIMIT_MS / 2);
 
-    // A cough: she picks up again.
-    v.listener.options.onEndedWithoutWords?.();
+      start(v);
+      v.listener.options.onEndedWithoutWords?.();
 
-    expect(paused(v)).toBe(false);
-    await pauseByReport(v);
-    vi.advanceTimersByTime(HOLD_CALLED_LIMIT_MS);
-    expect(paused(v)).toBe(true);
-    expect(unspoken(v)).toEqual([]);
+      expect(paused(v), how).toBe(true);
+      expect(unspoken(v), how).toEqual([]);
+      vi.advanceTimersByTime(HOLD_CALLED_LIMIT_MS - 1);
+      expect(paused(v), how).toBe(true);
+      vi.advanceTimersByTime(1);
+      expect(paused(v), how).toBe(false);
+      expect(unspoken(v), how).toEqual(["r1"]);
+      vi.useRealTimers();
+    }
   });
 
   it("dispose ends the called limit", async () => {

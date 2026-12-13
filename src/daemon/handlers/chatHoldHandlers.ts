@@ -85,8 +85,8 @@ const WIRE_HOLD_RELEASES: readonly VoiceHoldRelease[] = [
 
 /**
  * The fields `chat.send` accepts from the wire, and nothing else. The brain-only fields
- * (`interruption`, `ownerWords`, `continuation`, `event`) are never read, and a `queue:` task id,
- * which marks one of her queued jobs rather than his words, is dropped.
+ * (`interruption`, `ownerWords`, `continuation`, `event`) are never read, and a `queue` or
+ * `queue:` task id, which marks one of her queued jobs rather than his words, is dropped.
  */
 export function parseChatSendParams(params: Record<string, unknown>): ChatSendInput {
   const rawPointer = params["pointerContext"];
@@ -107,7 +107,7 @@ export function parseChatSendParams(params: Record<string, unknown>): ChatSendIn
       : undefined;
   const taskId = typeof params["taskId"] === "string" ? params["taskId"].trim() : "";
   return {
-    ...(taskId && !taskId.startsWith("queue:") ? { taskId } : {}),
+    ...(taskId && !/^queue(?::|$)/.test(taskId) ? { taskId } : {}),
     text: typeof params["text"] === "string" ? params["text"] : "",
     ...(typeof params["modelOverride"] === "string"
       ? { modelOverride: params["modelOverride"] }
@@ -211,7 +211,9 @@ export function createChatHoldHandlers(deps: ChatHoldHandlerDeps): ChatHoldContr
         if (!stop) brain.releaseHold("answered-here");
         const reply = previewedStop ? HELD_STOP_REPLY : fast.reply;
         if (previewedStop) emit("text", { delta: reply });
-        return { ok: true, taskId, reply, ...(fast.dryRun ? { dryRun: true } : {}) };
+        // A previewed stop is not reported as a preview: the work really stopped.
+        const preview = fast.dryRun && !previewedStop;
+        return { ok: true, taskId, reply, ...(preview ? { dryRun: true } : {}) };
       }
       // The hold may have ended while the fast path was asked (its limit, its cap, another
       // client's release): then these words are a message of their own, and queue as one.

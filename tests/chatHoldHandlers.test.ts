@@ -231,7 +231,8 @@ describe("chat.send while the daemon holds her work", () => {
 
     const result = await r.send({ text: "stop", spoken: true, dryRun: true });
 
-    expect(result).toEqual({ ok: true, taskId: "default", reply: "Stopped.", dryRun: true });
+    // Not marked as a preview: the stop really happened.
+    expect(result).toEqual({ ok: true, taskId: "default", reply: "Stopped." });
     expect(r.holdEvents()).toEqual([HELD, settled("aborted")]);
     expect(release).not.toHaveBeenCalled();
     expect(r.emitted).toContainEqual({ event: "text", params: { delta: "Stopped." } });
@@ -259,6 +260,10 @@ describe("chat.send while the daemon holds her work", () => {
       expect(plain).not.toHaveProperty(field);
     }
     expect(plain?.taskId).toBeUndefined();
+    // A bare "queue" is a background job's id too (one queued with no id of its own).
+    await r.send({ text: "hello again", ...smuggled, taskId: "queue" });
+    expect(r.queued).toHaveLength(2);
+    expect(r.queued[1]?.taskId).toBeUndefined();
 
     // Held: the edit turn's record and its mark come from the brain alone.
     await heldAnswer(r, { taskId: "task-a" });
@@ -275,7 +280,7 @@ describe("chat.send while the daemon holds her work", () => {
     await r.finish();
     expect(r.traces.find((trace) => trace.said.includes(EDIT))?.afterInterruption).toBe(true);
     expect(r.activeTasks).not.toContain("queue:9");
-    expect(r.queued).toHaveLength(1);
+    expect(r.queued).toHaveLength(2);
     await r.brain.dispose();
   });
 
@@ -357,6 +362,31 @@ describe("chat.send while the daemon holds her work", () => {
 
     expect(r.holdEvents()).toEqual([HELD, settled("edit"), HELD, settled("words")]);
     expect(r.prompts).toHaveLength(2);
+    expect(r.sendChat).not.toHaveBeenCalled();
+    await r.finish();
+    await r.brain.dispose();
+  });
+
+  it("a spoken edit, then the listener's idle in the same tick, settles as an edit and never by the limit", async () => {
+    const r = await rig(dir);
+    await heldAnswer(r);
+
+    // As the desktop writes them on its one link: his words, then the listener going idle. The
+    // idle reaches the hold while the words are still with the fast path, and starts its limit.
+    const sent = r.send({ text: EDIT, spoken: true });
+    const idle = r.call("chat.holdListener", { state: "idle" });
+    // Still held, with the idle limit running beside the cap.
+    expect(r.brain.isHeldForWords()).toBe(true);
+    expect(r.timers.active()).toBe(2);
+
+    expect(await sent).toEqual({ ok: true, taskId: "default", reply: "", held: "edit" });
+    expect(await idle).toEqual({ ok: true });
+    // The edit took the limit with it.
+    expect(r.timers.active()).toBe(0);
+    r.timers.advance(HOLD_IDLE_LIMIT_MS + 1);
+    await r.turn(2).started;
+    expect(r.holdEvents()).toEqual([HELD, settled("edit")]);
+    expect(r.prompts[1]?.text).toContain(EDIT);
     expect(r.sendChat).not.toHaveBeenCalled();
     await r.finish();
     await r.brain.dispose();

@@ -71,7 +71,7 @@ import { OnnxVoice } from "../core/voice/onnxVoice.ts";
 import { Speaker } from "../core/voice/speaker.ts";
 import { afterWakeName } from "../core/wakeName.ts";
 import type { HearingTimeline } from "./hearingTimeline.ts";
-import { isSpeechPhrase } from "../shared/interruptionPhrases.ts";
+import { herShortName, isSpeechPhrase } from "../shared/interruptionPhrases.ts";
 import type {
   BrainEvent,
   HoldForWordsResult,
@@ -977,9 +977,14 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     reportListener("idle");
   }
 
-  /** The wait after her name alone is over, or his words are coming: it is no longer timed. */
+  /** The wait after her name alone is over: it is no longer timed. */
   function cancelCalledTimer(): void {
     calledWait = false;
+    clearCalledTimer();
+  }
+
+  /** He may be starting to speak: the wait after her name alone goes on, untimed for now. */
+  function clearCalledTimer(): void {
     if (calledTimer !== null) {
       clearTimeout(calledTimer);
       calledTimer = null;
@@ -1343,8 +1348,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     conversationOpenUntil = Date.now() + CONVERSATION_WINDOW_MS;
 
     // "Stop reading" silences her voice and nothing else; it is never sent to the brain. Her
-    // name is the one the wake handling answers to ("Astra" while none is set).
-    const shortName = (deps.config.value.character.displayName ?? "").trim() || "Astra";
+    // name is the one the brain reads "keep going" with, so the two never disagree.
+    const shortName = herShortName(deps.config.value.character);
     if ((speakerPlaying || speaker?.paused) && isSpeechPhrase(said, shortName)) {
       clearUtterancePcm();
       stopSpeaking();
@@ -1865,13 +1870,13 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       },
       onState: (state) => {
         if (listening) sendVoice({ type: "state", state });
-        if (state === "hearing") cancelCalledTimer();
+        if (state === "hearing") clearCalledTimer();
         // Never "listening": the listener says that before his words are routed.
         if (state === "hearing" || state === "transcribing") reportListener("busy");
       },
       onSpeechStart: () => {
         pendingVadTrimmedAudio = null;
-        cancelCalledTimer();
+        clearCalledTimer();
         void captureSpatialForTurn();
         // Talking over her while she is speaking interrupts her, the way it would with a
         // person. While she is silently working, speech is just the next thing to answer:
@@ -1900,6 +1905,13 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         );
       },
       onEndedWithoutWords: () => {
+        // After her name alone she waits for his words, and a click is not them: nothing is
+        // released or resumed, what he heard is kept, and the called limit runs again.
+        if (calledWait) {
+          reportListener("called");
+          if (!heldNow()) startCalledTimer();
+          return;
+        }
         // A cough or a click: no words to wait for, so held work goes on, unless words he said
         // before it are still being routed (they settle it). Paused speech: the first picks it
         // up again from the next sentence; a second in the same reply drops it.

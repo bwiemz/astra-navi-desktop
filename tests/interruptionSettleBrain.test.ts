@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { TurnTicket } from "../src/core/brain.ts";
 import { TOOLS } from "../src/core/permissions.ts";
+import { TurnHookPipeline } from "../src/core/turnHooks.ts";
 import { formatAttachedPrompt, type DroppedAttachment } from "../src/shared/dropPrompt.ts";
 import type { BrainEvent, HoldEnd, HoldForWordsResult } from "../src/shared/ipc.ts";
 import { fakeHoldTimers } from "./helpers/fakeHoldTimers.ts";
@@ -225,21 +226,63 @@ describe("his words settle the hold", () => {
     await rig.brain.dispose();
   });
 
+  it("an edit while an after-plan hook is still deciding is not overtaken by that answer's correction", async () => {
+    const reached = deferred();
+    const gate = deferred();
+    const hooks = new TurnHookPipeline();
+    hooks.register({
+      id: "slow-after-plan",
+      afterPlan: async () => {
+        reached.resolve();
+        await gate.promise;
+        return undefined;
+      },
+    });
+    const { brain, script, prompts } = await scriptedBrain(dir, {
+      budgets: false,
+      holdTimers: fakeHoldTimers(),
+      hooks,
+    });
+    script.reply = (prompt, turn) => {
+      if (turn === 1) {
+        brain.holdForWords();
+        // She says it is under way without calling the tool: a correction follows this answer.
+        prompt.say("[[happy]] Remembering that now, Captain!");
+        return;
+      }
+      prompt.say("[[happy]] Your brother is Sam, noted, Captain.");
+    };
+    brain.send("Remember that my sister is called Dana.", { spoken: true });
+    await reached.promise;
+
+    brain.send("no, my brother, and he is called Sam", { spoken: true });
+    gate.resolve();
+    await brain.whenIdle();
+
+    const texts = prompts.map((p) => p.text);
+    expect(texts.some((text) => text.includes("you did not call the tool for it"))).toBe(false);
+    expect(texts[1]).toContain("no, my brother, and he is called Sam");
+    await brain.dispose();
+  });
+
   it("an edit leaves a waiting queue: job alone, and it runs after the edit turn", async () => {
-    const rig = await heldRig();
-    rig.brain.send("Add two and two.", { spoken: true });
-    const job = new TurnTicket();
-    expect(rig.brain.send("tidy the logs", { taskId: "queue:7", ticket: job })).toBe(true);
-    await rig.ready;
-    rig.brain.send("use the other folder", { spoken: true });
-    await rig.brain.whenIdle();
-    await expect(job.settled).resolves.toBe("finished");
-    const texts = rig.prompts.map((p) => p.text);
-    const edit = texts.findIndex((t) => t.includes("use the other folder"));
-    const ran = texts.findIndex((t) => t.includes("tidy the logs"));
-    expect(edit).toBeGreaterThan(-1);
-    expect(ran).toBeGreaterThan(edit);
-    await rig.brain.dispose();
+    // A job queued with no id of its own runs as a bare "queue".
+    for (const taskId of ["queue:7", "queue"]) {
+      const rig = await heldRig();
+      rig.brain.send("Add two and two.", { spoken: true });
+      const job = new TurnTicket();
+      expect(rig.brain.send("tidy the logs", { taskId, ticket: job }), taskId).toBe(true);
+      await rig.ready;
+      rig.brain.send("use the other folder", { spoken: true });
+      await rig.brain.whenIdle();
+      await expect(job.settled, taskId).resolves.toBe("finished");
+      const texts = rig.prompts.map((p) => p.text);
+      const edit = texts.findIndex((t) => t.includes("use the other folder"));
+      const ran = texts.findIndex((t) => t.includes("tidy the logs"));
+      expect(edit, taskId).toBeGreaterThan(-1);
+      expect(ran, taskId).toBeGreaterThan(edit);
+      await rig.brain.dispose();
+    }
   });
 
   it("a message that carries files is an edit even when its words are a work phrase", async () => {
@@ -263,15 +306,18 @@ describe("his words settle the hold", () => {
   });
 
   it("a queue: message does not settle the hold", async () => {
-    const rig = await heldRig();
-    rig.brain.send("Add two and two.", { spoken: true });
-    await rig.ready;
-    rig.brain.send("x", { taskId: "queue:1" });
-    expect(rig.brain.isHeldForWords()).toBe(true);
-    expect(rig.brain.releaseHold("no-words")).toBe(true);
-    rig.proceed();
-    await rig.brain.whenIdle();
-    await rig.brain.dispose();
+    for (const taskId of ["queue:1", "queue"]) {
+      const rig = await heldRig();
+      rig.brain.send("Add two and two.", { spoken: true });
+      await rig.ready;
+      expect(rig.brain.holdSettleFor("x", { taskId }), taskId).toBeNull();
+      rig.brain.send("x", { taskId });
+      expect(rig.brain.isHeldForWords(), taskId).toBe(true);
+      expect(rig.brain.releaseHold("no-words"), taskId).toBe(true);
+      rig.proceed();
+      await rig.brain.whenIdle();
+      await rig.brain.dispose();
+    }
   });
 
   it("a typed message while held settles the hold", async () => {
@@ -291,6 +337,32 @@ describe("his words settle the hold", () => {
     again.proceed();
     await again.brain.whenIdle();
     await again.brain.dispose();
+  });
+
+  it("her name, whole or by its first word, as the voice side resolves it", async () => {
+    const rig = await heldRig();
+    rig.brain.send("Add two and two.", { spoken: true });
+    await rig.ready;
+    const named = async (character: { displayName: string; untrusted?: boolean }) => {
+      await rig.config.update({
+        character: { ...rig.config.value.character, untrusted: false, ...character },
+      });
+      return ["Kira, keep going", "Kira Moon, keep going", "Astra, keep going"].map((words) =>
+        rig.brain.holdSettleFor(words),
+      );
+    };
+    expect(await named({ displayName: "Kira Moon" })).toEqual(["released", "released", "edit"]);
+    // An untrusted import's name is not hers: she answers to the default.
+    expect(await named({ displayName: "Kira Moon", untrusted: true })).toEqual([
+      "edit",
+      "edit",
+      "released",
+    ]);
+    expect(rig.brain.releaseHold("no-words")).toBe(true);
+    rig.proceed();
+    await rig.brain.whenIdle();
+    await rig.config.whenSaved();
+    await rig.brain.dispose();
   });
 
   it("holdSettleFor matches what send() does", async () => {

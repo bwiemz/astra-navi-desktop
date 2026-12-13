@@ -14,7 +14,7 @@ import type {
   PermissionDecision,
   VoiceHoldRelease,
 } from "../shared/ipc.ts";
-import { isWorkPhrase } from "../shared/interruptionPhrases.ts";
+import { herShortName, isWorkPhrase } from "../shared/interruptionPhrases.ts";
 import { buildSnapshotCapturedEvent } from "../shared/snapshotUndoEvents.ts";
 import { defineChatSessionFunction } from "./toolFunction.ts";
 import {
@@ -897,7 +897,7 @@ function offersNoTools(message: QueuedMessage): boolean {
 }
 
 /** Whether this is a background job's turn (`queue`, or `queue:<job id>`). */
-function isQueuedTurn(message: QueuedMessage): boolean {
+function isQueuedTurn(message: Pick<QueuedMessage, "taskId">): boolean {
   return /^queue(?::|$)/.test(message.taskId ?? "");
 }
 
@@ -1590,7 +1590,7 @@ export class Brain {
     if (settle === "edit") {
       // His messages waiting behind her answer go. A `queue:` job is not his words (and does not
       // settle the hold either), and her own segments are not his.
-      this.dropWaiting((m) => !m.event && !m.correction && !(m.taskId ?? "").startsWith("queue:"));
+      this.dropWaiting((m) => !m.event && !m.correction && !isQueuedTurn(m));
       // A correction segment belongs to the held answer: its ticket settles when that answer ends.
       this.backlog = this.backlog.filter((m) => !m.correction);
       this.denyAllPending();
@@ -1617,7 +1617,7 @@ export class Brain {
     text: string,
     options: Pick<SendOptions, "taskId"> = {},
   ): "released" | "edit" | null {
-    if (!this.wordsHold?.isHeld() || options.taskId?.startsWith("queue:")) return null;
+    if (!this.wordsHold?.isHeld() || isQueuedTurn(options)) return null;
     const trimmed = text.trim();
     // Files he attached are part of what he means: they are never dropped as a release.
     if (carriesFiles(trimmed)) return "edit";
@@ -1774,7 +1774,7 @@ export class Brain {
    */
   holdForWords(link?: AbortSignal): HoldForWordsResult {
     if (!this.turnActive) return "none";
-    if (this.activeTaskId.startsWith("queue:")) return "none";
+    if (isQueuedTurn({ taskId: this.activeTaskId })) return "none";
     if (!this.answerIsHis) {
       this.interrupt();
       return "interrupted";
@@ -1790,20 +1790,24 @@ export class Brain {
     // Its time is his, not the reply's: the budget it captured waits with it.
     const budget = this.turnBudget;
     budget?.pause();
-    this.deps.emit({ type: "hold", state: "held" });
     const linkClosed = (): void => void hold.settle("link-closed");
     hold.onSettled((end, ms) => {
+      // Her own state first: telling the windows comes last, so a throw there leaves none open.
+      this.wordsHold = null;
+      this.segmentHolds.push({ endedBy: end, ms });
       budget?.resume();
       this.unlinkHoldSegment?.();
       this.unlinkHoldSegment = null;
       link?.removeEventListener("abort", linkClosed);
       this.deps.emit({ type: "hold", state: "settled", how: end });
-      this.segmentHolds.push({ endedBy: end, ms });
-      this.wordsHold = null;
     });
     this.linkHoldToSegment(hold, this.abort?.signal);
+    // Told once the hold can end, by a stop or by the link closing.
+    if (hold.isHeld()) {
+      link?.addEventListener("abort", linkClosed, { once: true });
+      this.deps.emit({ type: "hold", state: "held" });
+    }
     if (link?.aborted) hold.settle("link-closed");
-    else if (hold.isHeld()) link?.addEventListener("abort", linkClosed, { once: true });
     return "held";
   }
 
@@ -2636,11 +2640,16 @@ export class Brain {
     this.makingRoom?.abort();
     // A correction keeps the standing of the message it corrects.
     if (!message.correction) this.turnAway = message.away === true;
+    // A hold carries into a correction of its answer, never past it: one still here is stale.
+    if (!message.correction && this.wordsHold) {
+      this.wordsHold.settle("turn-ended");
+      this.wordsHold = null;
+    }
     if (!message.correction) this.turnBudget = this.freshTurnBudget(message);
     // Only an answer to his own words is held when he talks over it: never an event's, nor a
     // queued job's, whose text a planner wrote.
     if (!message.correction) {
-      this.answerIsHis = !message.event && !(message.taskId ?? "").startsWith("queue:");
+      this.answerIsHis = !message.event && !isQueuedTurn(message);
     }
     this.currentMessage = message;
     // Only his words: what he heard her say as he cut in, what he pointed at and a dropped
@@ -4123,7 +4132,9 @@ export class Brain {
           // that asks for no tool instead.
           const line = WRAP_UP_LINES[followUp.found];
           if (line !== undefined && !foldedCorrections.includes(line)) foldedCorrections.push(line);
-        } else if (followUp.correction) {
+        } else if (followUp.correction && !signal.aborted) {
+          // Stopped while a hook was still deciding (a stop, or his edit now at the front of
+          // the line): no correction of what he cut off is run after it.
           // Part of the same message: it runs under the message's task (so stopping the task
           // drops it), and the message's ticket settles only once the correction is done.
           // It keeps the message's one-off model, consent and dry-run choice, so the
@@ -5511,9 +5522,7 @@ export class Brain {
 
   /** The name she goes by, as her instructions give it, for "Astra, carry on". */
   private herName(): string {
-    const { character } = this.deps.config.value;
-    const name = (character.untrusted ? "" : character.displayName.trim()) || "Astra Navi";
-    return name === "Astra Navi" ? "Astra" : name;
+    return herShortName(this.deps.config.value.character);
   }
 
   /**

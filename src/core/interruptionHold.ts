@@ -46,7 +46,9 @@ function defaultTimers(): HoldTimers {
 }
 
 export function createInterruptionHold(timers: Partial<HoldTimers> = {}): InterruptionHold {
-  const t: HoldTimers = { ...defaultTimers(), ...timers };
+  // A timer given as undefined keeps its default.
+  const given = Object.fromEntries(Object.entries(timers).filter(([, fn]) => fn !== undefined));
+  const t: HoldTimers = { ...defaultTimers(), ...given };
   const createdAt = t.now();
   const listeners: Array<(end: HoldEnd, heldMs: number) => void> = [];
   const waits = new Set<() => void>();
@@ -69,7 +71,14 @@ export function createInterruptionHold(timers: Partial<HoldTimers> = {}): Interr
     if (capTimer !== null) t.clearTimer(capTimer);
     capTimer = null;
     for (const release of [...waits]) release();
-    for (const l of listeners.splice(0)) l(end, heldMs);
+    // One that throws must not stop the rest, nor the caller: a stop still has to stop.
+    for (const l of listeners.splice(0)) {
+      try {
+        l(end, heldMs);
+      } catch (error) {
+        console.error("[hold] settle listener failed:", error);
+      }
+    }
     return true;
   }
 

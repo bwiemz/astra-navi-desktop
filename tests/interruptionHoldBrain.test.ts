@@ -1,15 +1,21 @@
 /**
  * The hold in the brain (phase 8B-1): when he talks over her, her work pauses until his words
- * are known. A call already running finishes; no new call, step or question starts until the
- * hold settles, and a stop during it ends the reply at once.
+ * are known. A call already running finishes and no new tool call starts until the hold settles;
+ * the hold carries into a correction that can start a call, never past its answer, and a stop
+ * during it ends the reply at once, even when telling the window throws. Also what
+ * `holdForWords` answers, and how each hold ends up in the trace.
  */
 import { getEventListeners } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Brain } from "../src/core/brain.ts";
-import { HOLD_CAP_MS, type InterruptionHold } from "../src/core/interruptionHold.ts";
+import {
+  createInterruptionHold,
+  HOLD_CAP_MS,
+  type InterruptionHold,
+} from "../src/core/interruptionHold.ts";
 import { TOOLS } from "../src/core/permissions.ts";
 import { BUDGET_DECLINE_RESULT, DEFAULT_TURN_BUDGETS } from "../src/core/turnBudget.ts";
 import type { BrainEvent, HoldEnd, HoldForWordsResult } from "../src/shared/ipc.ts";
@@ -317,33 +323,37 @@ describe("the hold in the brain", () => {
     });
 
     it("a running queue job gives none, and is neither stopped nor held when he speaks", async () => {
-      const { brain, script, prompts, events } = await scriptedBrain(dir, {
-        holdTimers: fakeHoldTimers(),
-      });
-      const results: HoldForWordsResult[] = [];
-      let abortedAfter = true;
-      let next = "";
-      script.reply = async (prompt, turn) => {
-        if (turn !== 1) {
-          prompt.say("[[happy]] You're welcome, Captain.");
-          return;
-        }
-        results.push(brain.holdForWords());
-        brain.send("thanks");
-        results.push(brain.holdForWords());
-        abortedAfter = prompt.signal.aborted;
-        next = await tool(prompt, TOOLS.calculate)(SUM);
-        prompt.say("Four.");
-      };
-      brain.send("Add two and two.", { taskId: "queue:job-1" });
-      await brain.whenIdle();
-      expect(results).toEqual(["none", "none"]);
-      expect(abortedAfter).toBe(false);
-      expect(next).not.toBe("");
-      expect(next).not.toMatch(/^Not done/);
-      expect(prompts).toHaveLength(2);
-      expect(holdEvents(events)).toEqual([]);
-      await brain.dispose();
+      // A job queued with no id of its own runs as a bare "queue".
+      for (const taskId of ["queue:job-1", "queue"]) {
+        const { brain, script, prompts, events } = await scriptedBrain(
+          await mkdtemp(join(dir, "job-")),
+          { holdTimers: fakeHoldTimers() },
+        );
+        const results: HoldForWordsResult[] = [];
+        let abortedAfter = true;
+        let next = "";
+        script.reply = async (prompt, turn) => {
+          if (turn !== 1) {
+            prompt.say("[[happy]] You're welcome, Captain.");
+            return;
+          }
+          results.push(brain.holdForWords());
+          brain.send("thanks");
+          results.push(brain.holdForWords());
+          abortedAfter = prompt.signal.aborted;
+          next = await tool(prompt, TOOLS.calculate)(SUM);
+          prompt.say("Four.");
+        };
+        brain.send("Add two and two.", { taskId });
+        await brain.whenIdle();
+        expect(results, taskId).toEqual(["none", "none"]);
+        expect(abortedAfter, taskId).toBe(false);
+        expect(next, taskId).not.toBe("");
+        expect(next, taskId).not.toMatch(/^Not done/);
+        expect(prompts, taskId).toHaveLength(2);
+        expect(holdEvents(events), taskId).toEqual([]);
+        await brain.dispose();
+      }
     });
   });
 
@@ -546,6 +556,179 @@ describe("the hold in the brain", () => {
     await brain.whenIdle();
     expect(held).toBe("held");
     expect(holdEvents(events)).toEqual([HELD, settled("link-closed")]);
+    await brain.dispose();
+  });
+
+  describe("an emit that throws as the hold settles", () => {
+    /** Her window is gone: telling it that a hold settled throws. */
+    function throwOnSettled(event: BrainEvent): void {
+      if (event.type === "hold" && event.state === "settled") {
+        throw new Error("the window is gone");
+      }
+    }
+
+    /** What the hold logs when its listener throws, kept out of the test output. */
+    function quietErrors() {
+      return vi.spyOn(console, "error").mockImplementation(() => undefined);
+    }
+
+    it("a stop during the hold still stops, and leaves no hold behind", async () => {
+      const logged = quietErrors();
+      try {
+        const { brain, script, events } = await scriptedBrain(dir, {
+          holdTimers: fakeHoldTimers(),
+          onEmit: throwOnSettled,
+        });
+        const waiting = deferred();
+        const results: HoldForWordsResult[] = [];
+        let stopped = false;
+        script.reply = async (prompt, turn) => {
+          results.push(brain.holdForWords());
+          if (turn === 1) {
+            waiting.resolve();
+            await whenAborted(prompt.signal);
+            stopped = true;
+            return;
+          }
+          prompt.say("[[happy]] Hello again, Captain.");
+        };
+        brain.send("Remember I like tea.", { spoken: true });
+        await waiting.promise;
+
+        expect(() => brain.interrupt()).not.toThrow();
+
+        expect(brain.isHeldForWords()).toBe(false);
+        await brain.whenIdle();
+        expect(stopped).toBe(true);
+        // The next barge-in makes a hold of its own.
+        brain.send("Hello again.", { spoken: true });
+        await brain.whenIdle();
+        expect(results).toEqual(["held", "held"]);
+        expect(holdEvents(events)).toEqual([HELD, settled("aborted"), HELD, settled("turn-ended")]);
+        expect(logged).toHaveBeenCalledWith("[hold] settle listener failed:", expect.any(Error));
+        await brain.dispose();
+      } finally {
+        logged.mockRestore();
+      }
+    });
+
+    it("a hold whose held emit throws is already tied to the stop that ends it", async () => {
+      const { brain, script, events } = await scriptedBrain(dir, {
+        holdTimers: fakeHoldTimers(),
+        onEmit: (event) => {
+          if (event.type === "hold" && event.state === "held") {
+            throw new Error("the window is gone");
+          }
+        },
+      });
+      const waiting = deferred();
+      let threw = false;
+      script.reply = async (prompt) => {
+        try {
+          brain.holdForWords();
+        } catch {
+          threw = true;
+        }
+        waiting.resolve();
+        await whenAborted(prompt.signal);
+      };
+      brain.send("Tidy my downloads folder.", { spoken: true });
+      await waiting.promise;
+      expect(threw).toBe(true);
+
+      brain.interrupt();
+
+      expect(brain.isHeldForWords()).toBe(false);
+      await brain.whenIdle();
+      expect(holdEvents(events)).toEqual([HELD, settled("aborted")]);
+      await brain.dispose();
+    });
+
+    it("an edit during the hold is still queued and answered", async () => {
+      const logged = quietErrors();
+      try {
+        const { brain, script, prompts, events } = await scriptedBrain(dir, {
+          holdTimers: fakeHoldTimers(),
+          onEmit: throwOnSettled,
+        });
+        const waiting = deferred();
+        script.reply = async (prompt, turn) => {
+          if (turn === 1) {
+            brain.holdForWords();
+            waiting.resolve();
+            await whenAborted(prompt.signal);
+            return;
+          }
+          prompt.say("[[happy]] The other folder it is, Captain.");
+        };
+        brain.send("Tidy my downloads folder.", { spoken: true });
+        await waiting.promise;
+
+        expect(brain.send("no, the other folder", { spoken: true })).toBe(true);
+
+        expect(brain.isHeldForWords()).toBe(false);
+        await brain.whenIdle();
+        expect(prompts).toHaveLength(2);
+        expect(prompts[1]?.text).toContain("no, the other folder");
+        expect(holdEvents(events)).toEqual([HELD, settled("edit")]);
+        expect(logged).toHaveBeenCalledWith("[hold] settle listener failed:", expect.any(Error));
+        await brain.dispose();
+      } finally {
+        logged.mockRestore();
+      }
+    });
+  });
+
+  it("a hold still open when a new message's turn starts is settled there, turn-ended", async () => {
+    const timers = fakeHoldTimers();
+    const { brain, script } = await scriptedBrain(dir, { holdTimers: timers });
+    // Left open by an answer that is over: it holds nothing of the new message's.
+    const stale = createInterruptionHold(timers);
+    const ended: HoldEnd[] = [];
+    stale.onSettled((end) => ended.push(end));
+    (brain as unknown as { wordsHold: InterruptionHold | null }).wordsHold = stale;
+    let atStart: { held: boolean; ended: HoldEnd[] } | null = null;
+    script.reply = (prompt) => {
+      atStart = { held: brain.isHeldForWords(), ended: [...ended] };
+      prompt.say("[[neutral]] A reminder came due, Captain.");
+    };
+
+    brain.announce("A reminder came due.");
+    await brain.whenIdle();
+
+    expect(atStart).toEqual({ held: false, ended: ["turn-ended"] });
+    expect(timers.active()).toBe(0);
+    await brain.dispose();
+  });
+
+  it("a settled hold the brain still points at is let go when a new message's turn starts", async () => {
+    const timers = fakeHoldTimers();
+    const { brain, script, events } = await scriptedBrain(dir, { holdTimers: timers });
+    const stale = createInterruptionHold(timers);
+    let heldAtStart: boolean | null = null;
+    let result: HoldForWordsResult | null = null;
+    script.reply = (prompt, turn) => {
+      if (turn === 1) {
+        // A hold whose settle does not clear it here: this answer's end settles it.
+        (brain as unknown as { wordsHold: InterruptionHold | null }).wordsHold = stale;
+        prompt.say("[[happy]] Hello, Captain.");
+        return;
+      }
+      heldAtStart = brain.isHeldForWords();
+      result = brain.holdForWords();
+      prompt.say("[[happy]] Hello again, Captain.");
+    };
+
+    brain.send("Hello there.", { spoken: true });
+    brain.send("Hello again.", { spoken: true });
+    await brain.whenIdle();
+
+    expect(stale.isHeld()).toBe(false);
+    expect(heldAtStart).toBe(false);
+    // A hold of its own, not the stale one answered for.
+    expect(result).toBe("held");
+    expect(holdEvents(events)).toEqual([HELD, settled("turn-ended")]);
+    expect(timers.active()).toBe(0);
     await brain.dispose();
   });
 

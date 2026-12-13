@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { TurnTicket } from "../src/core/brain.ts";
 import { parseFastVoiceCommand } from "../src/core/fastVoiceCommands.ts";
 import { INTERRUPTION_MARK } from "../src/core/interruptionRecord.ts";
+import { AttachedDaemonClient } from "../src/daemon/attachedClient.ts";
 import { DaemonIpcClient, DaemonIpcServer } from "../src/daemon/ipcServer.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import type { BrainEvent, HoldEnd } from "../src/shared/ipc.ts";
@@ -316,6 +317,18 @@ describe("attached to her daemon, the daemon holds the work", () => {
     },
     testLimit(30_000),
   );
+
+  it("the desktop client's chat.send answer says how his words settled the hold", async () => {
+    const answered = { ok: true, taskId: "default", reply: "", held: "edit" };
+    const client = new AttachedDaemonClient({
+      createClient: () => ({ call: async () => answered }) as unknown as DaemonIpcClient,
+    });
+
+    const result = await client.sendChat({ text: EDIT, spoken: true });
+
+    const held: "released" | "edit" | undefined = result.held;
+    expect(held).toBe("edit");
+  });
 
   it(
     "frames reach the daemon in call order, even when the connection comes up while an earlier call waits for it",

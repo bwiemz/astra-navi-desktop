@@ -31,10 +31,27 @@ function normalise(words: string): string {
   return words.toLowerCase().replace(/,/g, "").replace(/\s+/g, " ").trim();
 }
 
-function stripTrailing(text: string, name: string): string {
+/**
+ * The name she answers to, for "Astra, keep going": the voice side and the brain both read it
+ * here. An untrusted import's name is not used, and "Astra Navi" answers to "Astra".
+ */
+export function herShortName(character: { displayName?: string; untrusted?: boolean }): string {
+  const name = (character.untrusted ? "" : (character.displayName ?? "").trim()) || "Astra Navi";
+  return name === "Astra Navi" ? "Astra" : name;
+}
+
+/** Her name as he may say it: whole, or by its first word ("Kira" for "Kira Moon"), whole first. */
+function nameForms(herName: string | undefined): readonly string[] {
+  const name = herName ? normalise(herName) : "";
+  if (!name) return [];
+  const first = name.split(" ")[0] ?? name;
+  return first === name ? [name] : [name, first];
+}
+
+function stripTrailing(text: string, name: readonly string[]): string {
   // Each kind (please, thanks / thank you, her name) is stripped at most once.
   const remaining: (readonly string[])[] = [["please"], ["thanks", "thank you"]];
-  if (name) remaining.push([name]);
+  if (name.length > 0) remaining.push(name);
   let current = trimEnd(text);
   for (;;) {
     let stripped = false;
@@ -50,21 +67,27 @@ function stripTrailing(text: string, name: string): string {
   }
 }
 
-function stripLeading(text: string, name: string): string {
+function stripLeading(text: string, name: readonly string[]): string {
   // Each kind (her name, please, just) is stripped at most once.
-  const remaining: string[] = ["please", "just"];
-  if (name) remaining.push(name);
+  const remaining: (readonly string[])[] = [["please"], ["just"]];
+  if (name.length > 0) remaining.push(name);
   let current = text;
   for (;;) {
-    const token = remaining.find((t) => current.startsWith(`${t} `));
-    if (token === undefined) return current;
-    current = current.slice(token.length + 1);
-    remaining.splice(remaining.indexOf(token), 1);
+    let stripped = false;
+    for (const [index, kind] of remaining.entries()) {
+      const token = kind.find((t) => current.startsWith(`${t} `));
+      if (token === undefined) continue;
+      current = current.slice(token.length + 1);
+      remaining.splice(index, 1);
+      stripped = true;
+      break;
+    }
+    if (!stripped) return current;
   }
 }
 
 function matches(words: string, phrases: readonly string[], herName?: string): boolean {
-  const name = herName ? normalise(herName) : "";
+  const name = nameForms(herName);
   const text = stripLeading(stripTrailing(normalise(words), name), name);
   return phrases.includes(text);
 }

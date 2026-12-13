@@ -11,6 +11,7 @@ import type { HoldTimers } from "../../src/core/interruptionHold.ts";
 import { MemoryStore } from "../../src/core/memory.ts";
 import type { ChatSessionModelFunctions } from "../../src/core/toolFunction.ts";
 import type { TurnTrace } from "../../src/core/trace.ts";
+import type { TurnHookPipeline } from "../../src/core/turnHooks.ts";
 import { DEFAULT_TURN_BUDGETS } from "../../src/core/turnBudget.ts";
 import type { BrainEvent } from "../../src/shared/ipc.ts";
 
@@ -39,6 +40,8 @@ export interface Audited {
 
 export interface ScriptedBrain {
   brain: Brain;
+  /** Her settings: a test that changes them awaits `whenSaved()` before its folder goes. */
+  config: ConfigStore;
   prompts: Prompted[];
   events: BrainEvent[];
   audited: Audited[];
@@ -71,6 +74,10 @@ export async function scriptedBrain(
     /** Changes the tools each segment is offered: a stand-in for a tool, say. */
     tools?: (functions: ChatSessionModelFunctions, host: ToolHost) => ChatSessionModelFunctions;
     contextPulse?: SemanticContextPulse;
+    /** Runs on each event she emits, after it is kept: throwing here makes the emit throw. */
+    onEmit?: (event: BrainEvent) => void;
+    /** The engine's turn hooks: none by default. */
+    hooks?: TurnHookPipeline;
   } = {},
 ): Promise<ScriptedBrain> {
   const budgets = options.budgets ?? true;
@@ -145,6 +152,7 @@ export async function scriptedBrain(
       setActiveTask: (taskId: string) => {
         activeTasks.push(taskId);
       },
+      ...(options.hooks ? { hooks: () => options.hooks } : {}),
     } as Record<string, unknown>,
     {
       get: (target, key: string) =>
@@ -169,7 +177,10 @@ export async function scriptedBrain(
     environment,
     engine: engine as unknown as LocalEngine,
     historyFile: join(dir, "conversation.json"),
-    emit: (event) => events.push(event),
+    emit: (event) => {
+      events.push(event);
+      options.onEmit?.(event);
+    },
     actions,
     onTrace: (trace) => traces.push(trace),
     ...(options.maxToolSteps !== undefined ? { maxToolSteps: options.maxToolSteps } : {}),
@@ -186,5 +197,17 @@ export async function scriptedBrain(
     budgetClock: { now: () => clock.t, wallNow: () => clock.t },
     ...(budgets ? { turnBudgets: DEFAULT_TURN_BUDGETS } : {}),
   });
-  return { brain, prompts, events, audited, traces, hosts, clock, script, memory, activeTasks };
+  return {
+    brain,
+    config,
+    prompts,
+    events,
+    audited,
+    traces,
+    hosts,
+    clock,
+    script,
+    memory,
+    activeTasks,
+  };
 }

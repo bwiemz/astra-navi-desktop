@@ -540,7 +540,14 @@ export class AttachedDaemonClient {
   sendChat(
     params: AttachedChatSendParams,
     onEvent?: (ev: DaemonIpcEvent) => void,
-  ): Promise<{ ok: true; taskId: string; reply: string; dryRun?: boolean }> {
+  ): Promise<{
+    ok: true;
+    taskId: string;
+    reply: string;
+    dryRun?: boolean;
+    /** How his words settled the hold they arrived during, when they did (8B-1). */
+    held?: "released" | "edit";
+  }> {
     const payload: Record<string, unknown> = { text: params.text };
     if (params.taskId !== undefined) payload["taskId"] = params.taskId;
     if (params.modelOverride !== undefined) payload["modelOverride"] = params.modelOverride;
