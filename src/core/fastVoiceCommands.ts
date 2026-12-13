@@ -944,7 +944,7 @@ function joinSpoken(items: readonly string[]): string {
 // two timers. What does not read cleanly is asked about (with no effects) or left to the
 // conversation path, rather than turned into a wrong timer.
 
-type TimerUnit = "h" | "m" | "s";
+export type TimerUnit = "h" | "m" | "s";
 
 const TIMER_UNIT_MS: Readonly<Record<TimerUnit, number>> = { h: 3_600_000, m: 60_000, s: 1_000 };
 const TIMER_UNIT_RANK: Readonly<Record<TimerUnit, number>> = { h: 3, m: 2, s: 1 };
