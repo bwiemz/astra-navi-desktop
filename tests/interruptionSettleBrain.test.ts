@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { TurnTicket } from "../src/core/brain.ts";
 import { TOOLS } from "../src/core/permissions.ts";
+import { formatAttachedPrompt, type DroppedAttachment } from "../src/shared/dropPrompt.ts";
 import type { BrainEvent, HoldEnd, HoldForWordsResult } from "../src/shared/ipc.ts";
 import { fakeHoldTimers } from "./helpers/fakeHoldTimers.ts";
 import { expectNoThrownErrors, scriptedBrain, type Prompted } from "./helpers/scriptedBrain.ts";
@@ -137,6 +138,12 @@ describe("his words settle the hold", () => {
     expect(holdEvents(rig.events)).toEqual([HELD, settled("edit")]);
     expect(rig.prompts[0]?.signal.aborted).toBe(true);
     await rig.brain.whenIdle();
+    // The held work stopped: its next call returned the not-started text, which the rig's
+    // session drops on an aborted prompt, so what shows is that nothing ran and no result came back.
+    expect(rig.afterHold).toEqual([]);
+    expect(rig.traces.flatMap((trace) => trace.calls.map((call) => call.tool))).not.toContain(
+      TOOLS.calculate,
+    );
     expect(rig.prompts).toHaveLength(2);
     expect(rig.prompts[1]?.text).toContain("remember the port is 8080");
     const thinking = rig.events.filter(
@@ -196,14 +203,17 @@ describe("his words settle the hold", () => {
     const own = new TurnTicket();
     rig.brain.send("Add two and two.", { spoken: true, ticket: own });
     await rig.ready;
-    // A correction segment waiting at the front of the line carries the held answer's ticket.
+    // A correction can wait in the backlog while held, across the real awaits between its
+    // unshift and the trace-write settle; this seed makes that deterministic. As in the real
+    // thing it is an event, a continuation, and carries the held answer's own ticket.
     (
       rig.brain as unknown as { backlog: { text: string; [key: string]: unknown }[] }
     ).backlog.unshift({
       text: "You said it was under way without calling the tool: correct-this-segment",
       spoken: true,
-      event: false,
+      event: true,
       correction: true,
+      continuation: true,
       ticket: own,
     });
     rig.brain.send("use the other folder", { spoken: true });
@@ -212,6 +222,43 @@ describe("his words settle the hold", () => {
     const texts = rig.prompts.map((p) => p.text).join("\n");
     expect(texts).not.toContain("correct-this-segment");
     expect(rig.prompts.at(-1)?.text).toContain("use the other folder");
+    await rig.brain.dispose();
+  });
+
+  it("an edit leaves a waiting queue: job alone, and it runs after the edit turn", async () => {
+    const rig = await heldRig();
+    rig.brain.send("Add two and two.", { spoken: true });
+    const job = new TurnTicket();
+    expect(rig.brain.send("tidy the logs", { taskId: "queue:7", ticket: job })).toBe(true);
+    await rig.ready;
+    rig.brain.send("use the other folder", { spoken: true });
+    await rig.brain.whenIdle();
+    await expect(job.settled).resolves.toBe("finished");
+    const texts = rig.prompts.map((p) => p.text);
+    const edit = texts.findIndex((t) => t.includes("use the other folder"));
+    const ran = texts.findIndex((t) => t.includes("tidy the logs"));
+    expect(edit).toBeGreaterThan(-1);
+    expect(ran).toBeGreaterThan(edit);
+    await rig.brain.dispose();
+  });
+
+  it("a message that carries files is an edit even when its words are a work phrase", async () => {
+    const rig = await heldRig();
+    rig.brain.send("Add two and two.", { spoken: true });
+    await rig.ready;
+    const text = formatAttachedPrompt("keep going", [
+      {
+        kind: "document",
+        path: "notes.txt",
+        name: "notes.txt",
+        inspectedText: "the port is 8080",
+      } satisfies DroppedAttachment,
+    ]);
+    expect(rig.brain.holdSettleFor(text)).toBe("edit");
+    rig.brain.send(text, { spoken: false });
+    expect(holdEvents(rig.events)).toEqual([HELD, settled("edit")]);
+    await rig.brain.whenIdle();
+    expect(rig.prompts.at(-1)?.text).toContain("the port is 8080");
     await rig.brain.dispose();
   });
 
@@ -252,6 +299,7 @@ describe("his words settle the hold", () => {
     await rig.ready;
     expect(rig.brain.holdSettleFor("keep going")).toBe("released");
     expect(rig.brain.holdSettleFor("use the other folder")).toBe("edit");
+    expect(rig.brain.holdSettleFor("x", { taskId: "queue:1" })).toBeNull();
     // Asking changes nothing.
     expect(rig.brain.isHeldForWords()).toBe(true);
     expect(rig.brain.releaseHold("no-words")).toBe(true);

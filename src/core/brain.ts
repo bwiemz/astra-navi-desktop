@@ -1574,8 +1574,11 @@ export class Brain {
       return true;
     }
     if (settle === "edit") {
-      // His messages waiting behind her answer go; her own continuation segments are not his.
-      this.dropWaiting((m) => !m.event && !m.correction);
+      // His messages waiting behind her answer go. A `queue:` job is not his words (and does not
+      // settle the hold either), and her own segments are not his.
+      this.dropWaiting(
+        (m) => !m.event && !m.correction && !(m.taskId ?? "").startsWith("queue:"),
+      );
       // A correction segment belongs to the held answer: its ticket settles when that answer ends.
       this.backlog = this.backlog.filter((m) => !m.correction);
       this.denyAllPending();
@@ -1595,14 +1598,18 @@ export class Brain {
   /**
    * The settle `send(text, …)` would make for these words now, without making it: "released"
    * for a work phrase while a hold is open, "edit" for anything else, null with no hold open.
-   * Asked synchronously right before `send`.
+   * It predicts the settle for text `send` would take: it does not repeat `wouldTake`'s refusals
+   * (blank, disposed, a profile hold, a full away backlog). Asked synchronously right before `send`.
    */
   holdSettleFor(
     text: string,
     options: Pick<SendOptions, "taskId"> = {},
   ): "released" | "edit" | null {
     if (!this.wordsHold?.isHeld() || options.taskId?.startsWith("queue:")) return null;
-    return isWorkPhrase(ownerWordsOf(text.trim()), this.herName()) ? "released" : "edit";
+    const trimmed = text.trim();
+    // Files he attached are part of what he means: they are never dropped as a release.
+    if (carriesFiles(trimmed)) return "edit";
+    return isWorkPhrase(ownerWordsOf(trimmed), this.herName()) ? "released" : "edit";
   }
 
   /**

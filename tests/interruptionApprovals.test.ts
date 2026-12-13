@@ -182,6 +182,7 @@ describe("approvals he spoke over", () => {
     const { brain, events, run } = await setup();
     let turns = 0;
     const said: string[] = [];
+    let heldResult = "";
     await run(async (prompt, b) => {
       turns += 1;
       if (turns > 1) {
@@ -193,12 +194,17 @@ describe("approvals he spoke over", () => {
       // Asked while held: it waits for his words, and his words are an edit of this answer.
       const call = tool(prompt, TOOLS.runCommand)(touch("five"));
       b.send("use the other folder");
-      await call.catch(() => undefined);
+      heldResult = await call.then(
+        () => "ran",
+        () => "stopped",
+      );
     });
     expect(said).toHaveLength(1);
     expect(said[0]).toContain("use the other folder");
     expect(questions(events)).toEqual([]);
     expect(resolved(events)).toEqual([]);
+    // The rig's session drops the not-started text of a call on an aborted prompt: it ends stopped.
+    expect(heldResult).toBe("stopped");
     await expect(access(join(dir, "five"))).rejects.toThrow();
     await brain.dispose();
   });
