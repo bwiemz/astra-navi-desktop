@@ -155,17 +155,6 @@ export function createHandsTools(
     });
   };
 
-  /** Where a named control is, for the presence call only; looked up only when someone listens. */
-  const controlRectOf = async (
-    where: { pid: number; title: string },
-    wanted: { name?: string; which?: number },
-  ): Promise<PresenceRect | undefined> => {
-    if (!host.presence) return undefined;
-    const list = await a11y.controls(where, wanted.name ?? "").catch(() => null);
-    const matched = list ? matchControlExact(list.controls, wanted) : null;
-    return matched?.kind === "match" ? matched.control.rect : undefined;
-  };
-
   /** True while the window is still the one in front: checked right before keys are sent. */
   const stillInFront = async (target: WindowDetail): Promise<boolean> => {
     if (antiCheatGuard?.isVirtualHidLocked()) return false;
@@ -235,6 +224,8 @@ export function createHandsTools(
         }
         const x = mark.center.x * layout.width;
         const y = mark.center.y * layout.height;
+        // Shown before the safety look below, so the look stays right before the click.
+        await showAt("pointer", target, { clickPoint: { x, y } });
         const under = rehearsing()
           ? { id: target.id, app: target.app, title: target.title }
           : await getWindowAt(x, y);
@@ -254,7 +245,6 @@ export function createHandsTools(
         }
         const button = step.how === "right" ? "right" : "left";
         assertAntiCheatSafe("click", target, under);
-        await showAt("pointer", target, { clickPoint: { x, y } });
         await injector.pointer(mark.center.x, mark.center.y, {
           button,
           clicks: step.how === "double" ? 2 : 1,
@@ -332,6 +322,7 @@ export function createHandsTools(
           }
           const gx = grounded.coordinate.normX * layout.width;
           const gy = grounded.coordinate.normY * layout.height;
+          await showAt("pointer", target, { clickPoint: { x: gx, y: gy } });
           const underGrounded = rehearsing()
             ? { id: target.id, app: target.app, title: target.title }
             : await getWindowAt(gx, gy);
@@ -351,7 +342,6 @@ export function createHandsTools(
           }
           const button = step.how === "right" ? "right" : "left";
           assertAntiCheatSafe("click", target, underGrounded);
-          await showAt("pointer", target, { clickPoint: { x: gx, y: gy } });
           await injector.pointer(grounded.coordinate.normX, grounded.coordinate.normY, {
             button,
             clicks: step.how === "double" ? 2 : 1,
@@ -396,6 +386,7 @@ export function createHandsTools(
     }
     const x = spot.x * layout.width;
     const y = spot.y * layout.height;
+    await showAt("pointer", target, { clickPoint: { x, y } });
     // The click lands on whatever is on top at that spot. It must be the window she was
     // allowed into: not a panel, not another program, and never her own window.
     const under = rehearsing()
@@ -417,7 +408,6 @@ export function createHandsTools(
     }
     const button = step.how === "right" ? "right" : "left";
     assertAntiCheatSafe("click", target, under);
-    await showAt("pointer", target, { clickPoint: { x, y } });
     await injector.pointer(spot.x, spot.y, { button, clicks: step.how === "double" ? 2 : 1 });
     return `Clicked on "${phrase}" in ${target.app}${rehearsing() ? " (rehearsal: nothing was really clicked)" : ""}.${NEXT}`;
   };
@@ -616,6 +606,9 @@ export function createHandsTools(
                 }
                 pressing = { name: chosen.name, which: step.which };
               }
+              // Only a listing this step already holds gives a rect: asking the helper for a fresh
+              // list would renumber the one she was shown, and a number must keep its control.
+              let pressRect: PresenceRect | undefined;
               if (adapter && pressing.name) {
                 const fullList = await a11y.controls(where, "").catch(() => null);
                 if (fullList && fullList.controls.length > 0) {
@@ -626,12 +619,11 @@ export function createHandsTools(
                   if (matched.kind === "none") {
                     throw new NoSuchControl("NOMATCH");
                   }
+                  if (matched.kind === "match") pressRect = matched.control.rect;
                 }
               }
               try {
-                await showAt("press", target, {
-                  elementRect: await controlRectOf(where, pressing),
-                });
+                await showAt("press", target, { elementRect: pressRect });
                 const pressed = await a11y.press(where, pressing);
                 const state =
                   pressed.on === undefined ? "" : ` It is now ${pressed.on ? "on" : "off"}.`;
@@ -721,6 +713,10 @@ export function createHandsTools(
                       }
                       const px = rect.x + rect.width / 2;
                       const py = rect.y + rect.height / 2;
+                      await showAt("pointer", target, {
+                        clickPoint: { x: px, y: py },
+                        elementRect: rect,
+                      });
                       const under = rehearsing()
                         ? { id: target.id, app: target.app, title: target.title }
                         : await getWindowAt(px, py);
@@ -741,10 +737,6 @@ export function createHandsTools(
                       assertAntiCheatSafe("click", target, under);
                       const button = step.how === "right" ? "right" : "left";
                       const clicks = step.how === "double" ? 2 : 1;
-                      await showAt("pointer", target, {
-                        clickPoint: { x: px, y: py },
-                        elementRect: rect,
-                      });
                       await injector.pointer(px / layout.width, py / layout.height, {
                         button,
                         clicks,
@@ -778,7 +770,7 @@ export function createHandsTools(
                 return "Nothing was filled in: say which field (name). To add text where the cursor is, use type.";
               }
               try {
-                await showAt("press", target, { elementRect: await controlRectOf(where, control) });
+                await showAt("press", target);
                 const filled = await a11y.fill(where, control, step.text);
                 return `Filled in the field${filled.field ? ` "${filled.field}"` : ""} in ${target.app}${rehearsing() ? " (rehearsal: nothing was really changed)" : `. It now reads: "${filled.now.slice(0, 200)}"`}.${NEXT}`;
               } catch (error) {
@@ -868,6 +860,7 @@ export function createHandsTools(
               }
               const x = target.x + target.width / 2;
               const y = target.y + target.height / 2;
+              await showAt("type", target);
               const under = rehearsing()
                 ? { id: target.id, app: target.app, title: target.title }
                 : await getWindowAt(x, y);
@@ -883,7 +876,6 @@ export function createHandsTools(
                 return "Nothing was scrolled: another window is covering the middle of that one.";
               }
               assertAntiCheatSafe("scroll", target, under);
-              await showAt("type", target);
               await injector.pointer(x / layout.width, y / layout.height);
               const notches = Math.min(40, Math.max(-40, step.amount ?? 3));
               await injector.scroll(notches);
