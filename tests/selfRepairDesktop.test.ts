@@ -113,6 +113,10 @@ class WatchedLink implements DaemonRepairLink {
   state: RepairHostState = { ...ENABLED };
   /** Every call fails, as when the daemon cannot be reached. */
   down = false;
+  /** While set, `hostState` answers only once it settles: a daemon that stopped answering. */
+  stall: Promise<void> | null = null;
+  /** `hostState` calls waiting on `stall` now. */
+  stalled = 0;
   hostStateCalls = 0;
   private readonly inner: DaemonRepairLink | null;
   private readonly recordWaiters: Waiter<JournalRecord>[] = [];
@@ -148,6 +152,11 @@ class WatchedLink implements DaemonRepairLink {
   async hostState(): Promise<RepairHostState> {
     this.hostStateCalls += 1;
     try {
+      if (this.stall) {
+        this.stalled += 1;
+        await this.stall;
+        this.stalled -= 1;
+      }
       if (this.down) throw new Error(UNREACHABLE);
       return this.inner === null ? { ...this.state } : await this.inner.hostState();
     } finally {
@@ -484,6 +493,26 @@ describe("the desktop host over a link", () => {
     await pass(clock, 15_000);
     expect(voice.hearingStateReads).toBeGreaterThan(0);
     expect(link.records.filter(isT("job-start"))).toHaveLength(1);
+  });
+
+  it("while the daemon says held, the hold checks read it again one call at a time, even when it stops answering", async () => {
+    const clock = new FakeRepairClock(START_MS);
+    const link = new WatchedLink();
+    const voice = new FakeVoice();
+    voice.hearingState = "broken";
+    link.state.held = true;
+    const { host } = makeHost(voice, link, clock);
+    await started(link);
+    const before = link.hostStateCalls;
+    host.hint("hearing-error");
+    // The probe reads safe mode, then the first hold check reads the daemon again.
+    await link.askedState(before + 2);
+    await flush();
+    // From here the daemon takes calls and never answers them.
+    link.stall = new Promise<void>(() => undefined);
+    await pass(clock, 30_000);
+    expect(link.stalled).toBe(1);
+    expect(voice.hearingStateReads).toBe(0);
   });
 
   it("a session-end on the main window appends host-stop, best effort (R4)", async () => {

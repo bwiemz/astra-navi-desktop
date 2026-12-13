@@ -122,6 +122,8 @@ export function createDesktopSelfRepair(deps: DesktopSelfRepairDeps): DesktopSel
   let stopping: Promise<void> | null = null;
   let reconciling: Promise<void> = Promise.resolve();
   let reporting: Promise<void> = Promise.resolve();
+  /** The hold check's own read of the daemon, while one is out: never more than one at a time. */
+  let refreshing: Promise<unknown> | null = null;
   const tickCtl = new AbortController();
 
   /** The daemon's settings now, or the last it gave when it cannot be reached (Task 4, I2). */
@@ -188,8 +190,11 @@ export function createDesktopSelfRepair(deps: DesktopSelfRepairDeps): DesktopSel
     isHeld: () => {
       if (repair.held()) return true;
       if (last?.held !== true) return false;
-      // Read again for the next check: a hold that ended is seen then, not at the next tick.
-      void state();
+      // Read again for the next check: a hold that ended is seen then, not at the next tick. One
+      // read at a time: an answer that never comes must not pile up a call at every check.
+      refreshing ??= state().finally(() => {
+        refreshing = null;
+      });
       return true;
     },
     isSpeakerPaused: () => repair.speakerPaused(),
