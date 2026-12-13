@@ -46,6 +46,7 @@ describe("the record of when he heard her", () => {
     expect(timeline.transcriptAt()).toBeUndefined();
     set(1000);
     timeline.begin({ speechEndAt: 1000 });
+    timeline.arm();
     timeline.mark("firstCue", 900);
     expect(timeline.latest()?.marks.firstCue).toBeUndefined();
   });
@@ -53,36 +54,59 @@ describe("the record of when he heard her", () => {
   it("heard her after prefers answerStarted, then answerScheduled, then firstCue", () => {
     const { timeline } = make(0);
     timeline.begin({ speechEndAt: 0 });
+    timeline.arm();
     timeline.mark("firstCue", 100);
     timeline.mark("answerScheduled", 300);
     timeline.mark("answerStarted", 700);
     expect(timeline.latest()).toMatchObject({ heardAfterMs: 700, heardFrom: "answerStarted" });
 
     timeline.begin({ speechEndAt: 10 });
+    timeline.arm();
     timeline.mark("firstCue", 110);
     timeline.mark("answerScheduled", 310);
     expect(timeline.latest()).toMatchObject({ heardAfterMs: 300, heardFrom: "answerScheduled" });
 
     timeline.begin({ speechEndAt: 20 });
+    timeline.arm();
     timeline.mark("firstCue", 120);
     expect(timeline.latest()).toMatchObject({ heardAfterMs: 100, heardFrom: "firstCue" });
 
     expect(heardAfter({})).toBeUndefined();
   });
 
-  it("close() stops marks on the open turn but a late silence still pairs and a trace still joins", () => {
+  it("a new turn is not armed: only the transcript is recorded until it is", () => {
     const { timeline, set } = make(1000);
     timeline.begin({ speechEndAt: 1000 });
     set(1200);
     timeline.mark("transcript", 1200);
+    timeline.mark("firstCue", 1300);
+    timeline.mark("answerScheduled", 1400);
+    timeline.mark("answerStarted", 1500);
+    timeline.interrupted(1600);
+    timeline.waited();
+    expect(timeline.latest()).toMatchObject({ marks: { transcript: 200 }, interruptions: [] });
+    expect(timeline.latest()?.waitedOnHim).toBeUndefined();
+    timeline.arm();
+    timeline.mark("answerStarted", 1700);
+    timeline.interrupted(1800);
+    timeline.waited();
+    expect(timeline.latest()?.marks.answerStarted).toBe(700);
+    expect(timeline.latest()?.interruptions).toEqual([{ atMs: 800 }]);
+    expect(timeline.latest()?.waitedOnHim).toBe(true);
+  });
+
+  it("disarm() stops marks but a late silence still pairs, a trace still joins, and arm() resumes", () => {
+    const { timeline, set } = make(1000);
+    timeline.begin({ speechEndAt: 1000 });
+    timeline.arm();
+    set(1200);
+    timeline.mark("transcript", 1200);
     set(5000);
     timeline.interrupted(5000);
-    timeline.close();
+    timeline.disarm();
     timeline.mark("answerStarted", 5100);
     timeline.interrupted(5200);
     timeline.waited();
-    timeline.setRoute("fast");
-    expect(timeline.transcriptAt()).toBeUndefined();
     set(6000);
     timeline.silent(6000);
     timeline.attachTrace({
@@ -92,13 +116,25 @@ describe("the record of when he heard her", () => {
     });
     const turn = timeline.latest();
     expect(turn?.marks.answerStarted).toBeUndefined();
-    expect(turn?.route).toBe("voice");
     expect(turn?.waitedOnHim).toBeUndefined();
     expect(turn?.interruptions).toEqual([{ atMs: 4000, silentAfterMs: 1000 }]);
     expect(turn?.marks.firstResult).toBe(2000);
+    timeline.arm();
+    timeline.mark("answerStarted", 6100);
+    expect(timeline.latest()?.marks.answerStarted).toBe(5100);
     timeline.begin({ speechEndAt: 7000 });
     timeline.mark("transcript", 7100);
     expect(timeline.latest()?.marks.transcript).toBe(100);
+  });
+
+  it("noteTyped keeps only the newest time, and nothing before one", () => {
+    const { timeline } = make(0);
+    expect(timeline.latestTypedAt()).toBeUndefined();
+    timeline.noteTyped(500);
+    timeline.noteTyped(300);
+    expect(timeline.latestTypedAt()).toBe(500);
+    timeline.noteTyped(900);
+    expect(timeline.latestTypedAt()).toBe(900);
   });
 
   it("setRoute marks a fast-command turn", () => {
@@ -112,6 +148,7 @@ describe("the record of when he heard her", () => {
   it("a late stopped ack pairs with the previous turn's interruption", () => {
     const { timeline, set } = make(1000);
     timeline.begin({ speechEndAt: 1000 });
+    timeline.arm();
     set(5000);
     timeline.interrupted(5000);
     set(6000);
@@ -126,6 +163,7 @@ describe("the record of when he heard her", () => {
   it("silence more than 10 s after the interruption is ignored", () => {
     const { timeline, set } = make(1000);
     timeline.begin({ speechEndAt: 1000 });
+    timeline.arm();
     set(5000);
     timeline.interrupted(5000);
     set(15_001);
@@ -136,6 +174,7 @@ describe("the record of when he heard her", () => {
   it("a turn stops taking marks 2 minutes after its last mark", () => {
     const { timeline, set } = make(1000);
     timeline.begin({ speechEndAt: 1000 });
+    timeline.arm();
     set(1100);
     timeline.mark("firstCue", 1100);
     set(1100 + 120_001);
@@ -203,6 +242,7 @@ describe("the record of when he heard her", () => {
     const { timeline } = make(1000);
     expect(() => timeline.waited()).not.toThrow();
     timeline.begin({ speechEndAt: 1000 });
+    timeline.arm();
     timeline.waited();
     expect(timeline.latest()?.waitedOnHim).toBe(true);
   });

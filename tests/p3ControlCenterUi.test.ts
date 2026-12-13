@@ -1041,6 +1041,23 @@ describe("Phase 3 Control Center UIs — anchors, DOM safety, panels, and lock/o
       expect(text).not.toContain("777");
     });
 
+    it("a latest record with no number says it was not heard, not that telemetry is awaited", async () => {
+      const heard = await mountWith({
+        ttfaMs: null,
+        recentHearing: [hearingTurn({ heardAfterMs: undefined, heardFrom: undefined })],
+      });
+      const text = heard.root.querySelector('[data-metric="ttfa"]')?.textContent ?? "";
+      expect(text).toContain("Not heard — no answer audio for the latest turn");
+      expect(text).not.toContain("Awaiting");
+    });
+
+    it("with no record at all it still says telemetry is awaited", async () => {
+      const none = await mountWith({ ttfaMs: null, recentHearing: [] });
+      expect(none.root.querySelector('[data-metric="ttfa"]')?.textContent).toContain(
+        "Awaiting spoken turn telemetry",
+      );
+    });
+
     it("slow turns take the beacon colour and the hint shows only when attached", async () => {
       const css = readFileSync(join(ROOT, "src/renderer/src/settings/phase3Panels.css"), "utf8");
       // Same specificity as .p3-hearing-num, so the slow rule must be compound or come later.

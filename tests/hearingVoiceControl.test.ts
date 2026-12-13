@@ -58,6 +58,28 @@ const PERMISSION = {
   request: { id: "p1", title: "t", detail: "d", note: null, sensitive: false },
 } as BrainEvent;
 
+const SPOKEN_THINKING = {
+  type: "status",
+  state: "thinking",
+  spoken: true,
+  initiated: false,
+} as BrainEvent;
+const TYPED_THINKING = {
+  type: "status",
+  state: "thinking",
+  spoken: false,
+  initiated: false,
+} as BrainEvent;
+// The shape brain.ts really sends for a follow-through or empty-reply correction of a spoken turn.
+const CORRECTION_THINKING = {
+  type: "status",
+  state: "thinking",
+  spoken: true,
+  initiated: true,
+  away: false,
+  correction: true,
+} as BrainEvent;
+
 const STATS = { signalRms: 0.1, noiseFloorRms: 0.01 };
 
 async function setup(withHearing: boolean) {
@@ -140,6 +162,7 @@ describe("hearing timeline in the desktop voice", () => {
     const { controller, listener, hearing } = await setup(true);
     listener.options.onUtterance("hello", 120, null, STATS, { speechEndAt: Date.now() - 50 });
     await vi.waitFor(() => expect(hearing.transcriptAt()).toBeDefined());
+    controller.onBrainEvent(SPOKEN_THINKING);
     const at = (hearing.transcriptAt() ?? 0) + 100;
     controller.ackPlaybackStart({
       chunkId: 1,
@@ -166,6 +189,7 @@ describe("hearing timeline in the desktop voice", () => {
     const { controller, listener, hearing } = await setup(true);
     listener.options.onUtterance("hello", 120, null, STATS, { speechEndAt: Date.now() - 50 });
     await vi.waitFor(() => expect(hearing.transcriptAt()).toBeDefined());
+    controller.onBrainEvent(SPOKEN_THINKING);
     const stale = (hearing.transcriptAt() ?? 0) - 1_000;
     controller.ackPlaybackStart({
       chunkId: 7,
@@ -182,6 +206,7 @@ describe("hearing timeline in the desktop voice", () => {
     const { controller, listener, hearing } = await setup(true);
     listener.options.onUtterance("hello", 120, null, STATS, { speechEndAt: Date.now() - 50 });
     await vi.waitFor(() => expect(hearing.transcriptAt()).toBeDefined());
+    controller.onBrainEvent(SPOKEN_THINKING);
     const at = (hearing.transcriptAt() ?? 0) + 100;
     controller.ackPlaybackStart({ startedAtMs: at, durationMs: 500, phase: "started" });
     expect(hearing.latest()?.marks.answerStarted).toBeUndefined();
@@ -191,6 +216,7 @@ describe("hearing timeline in the desktop voice", () => {
     const { controller, listener, hearing, interrupts } = await setup(true);
     listener.options.onUtterance("hello", 120, null, STATS, { speechEndAt: Date.now() - 50 });
     await vi.waitFor(() => expect(hearing.transcriptAt()).toBeDefined());
+    controller.onBrainEvent(SPOKEN_THINKING);
     controller.setSpeakerPlaying(true);
     listener.options.onSpeechStart();
     expect(interrupts).toHaveLength(1);
@@ -201,6 +227,7 @@ describe("hearing timeline in the desktop voice", () => {
     const { controller, listener, hearing } = await setup(true);
     listener.options.onUtterance("hello", 120, null, STATS, { speechEndAt: Date.now() - 50 });
     await vi.waitFor(() => expect(hearing.transcriptAt()).toBeDefined());
+    controller.onBrainEvent(SPOKEN_THINKING);
     expect(hearing.latest()?.waitedOnHim).toBeUndefined();
     const event: BrainEvent = {
       type: "permission",
@@ -217,7 +244,7 @@ describe("hearing timeline in the desktop voice", () => {
     });
     await vi.waitFor(() => expect(hearing.latest()?.marks.firstCue).toBeDefined());
     const at = (hearing.transcriptAt() ?? 0) + 100;
-    controller.onBrainEvent({ type: "status", state: "thinking", spoken: false, initiated: false });
+    controller.onBrainEvent(TYPED_THINKING);
     controller.ackPlaybackStart({ chunkId: 1, startedAtMs: at, durationMs: 500, phase: "started" });
     controller.setSpeakerPlaying(true);
     listener.options.onSpeechStart();
@@ -228,6 +255,89 @@ describe("hearing timeline in the desktop voice", () => {
     expect(turn?.interruptions).toEqual([]);
     expect(turn?.waitedOnHim).toBeUndefined();
     expect(turn?.heardFrom).toBe("firstCue");
+  });
+
+  it("a correction of a spoken turn keeps the record open for the corrected answer", async () => {
+    const { controller, listener, hearing } = await setup(true);
+    listener.options.onUtterance("hello", 120, null, STATS, { speechEndAt: Date.now() - 50 });
+    await vi.waitFor(() => expect(hearing.transcriptAt()).toBeDefined());
+    controller.onBrainEvent(SPOKEN_THINKING);
+    controller.onBrainEvent(CORRECTION_THINKING);
+    const at = (hearing.transcriptAt() ?? 0) + 100;
+    controller.ackPlaybackStart({ chunkId: 1, startedAtMs: at, durationMs: 500, phase: "started" });
+    expect(hearing.latest()?.marks.answerStarted).toBeDefined();
+  });
+
+  it("audio from an earlier turn's reply is not credited to a newer turn until its own reply starts", async () => {
+    const { controller, listener, hearing } = await setup(true);
+    listener.options.onUtterance("hello", 120, null, STATS, { speechEndAt: Date.now() - 50 });
+    await vi.waitFor(() => expect(hearing.transcriptAt()).toBeDefined());
+    controller.onBrainEvent(SPOKEN_THINKING);
+    // He speaks again while turn 1's slow tool is still running.
+    listener.options.onUtterance("and another", 120, null, STATS, { speechEndAt: Date.now() - 50 });
+    await vi.waitFor(() => expect(hearing.latest()?.seq).toBe(2));
+    const lateStart = (hearing.transcriptAt() ?? 0) + 100;
+    controller.ackPlaybackStart({
+      chunkId: 1,
+      startedAtMs: lateStart,
+      durationMs: 500,
+      phase: "scheduled",
+    });
+    controller.ackPlaybackStart({
+      chunkId: 1,
+      startedAtMs: lateStart + 10,
+      durationMs: 500,
+      phase: "started",
+    });
+    expect(hearing.latest()?.marks.answerScheduled).toBeUndefined();
+    expect(hearing.latest()?.marks.answerStarted).toBeUndefined();
+    // A typed message queued ahead of turn 2 runs first; it must not end turn 2's record.
+    controller.onBrainEvent(TYPED_THINKING);
+    controller.onBrainEvent(SPOKEN_THINKING);
+    controller.ackPlaybackStart({
+      chunkId: 2,
+      startedAtMs: lateStart + 50,
+      durationMs: 500,
+      phase: "started",
+    });
+    expect(hearing.latest()?.marks.answerStarted).toBeDefined();
+    expect(hearing.recent(2)[0]?.marks.answerStarted).toBeUndefined();
+  });
+
+  it("an interruption of an armed reply still pairs with the silence that follows", async () => {
+    const { controller, listener, hearing } = await setup(true);
+    listener.options.onUtterance("hello", 120, null, STATS, { speechEndAt: Date.now() - 50 });
+    await vi.waitFor(() => expect(hearing.transcriptAt()).toBeDefined());
+    controller.onBrainEvent(SPOKEN_THINKING);
+    controller.setSpeakerPlaying(true);
+    listener.options.onSpeechStart();
+    expect(hearing.latest()?.interruptions).toHaveLength(1);
+    controller.playbackStopped(Date.now() + 40);
+    expect(hearing.latest()?.interruptions[0]?.silentAfterMs).toBeGreaterThanOrEqual(0);
+  });
+
+  it("a typed turn is noted as a time and a spoken one is not", async () => {
+    const { controller, hearing } = await setup(true);
+    expect(hearing.latestTypedAt()).toBeUndefined();
+    controller.onBrainEvent(SPOKEN_THINKING);
+    controller.onBrainEvent({
+      type: "status",
+      state: "thinking",
+      spoken: false,
+      initiated: true,
+    } as BrainEvent);
+    expect(hearing.latestTypedAt()).toBeUndefined();
+    controller.onBrainEvent(TYPED_THINKING);
+    expect(hearing.latestTypedAt()).toBeGreaterThan(0);
+  });
+
+  it("a command that never reaches the brain reads as the fast route", async () => {
+    const { listener, hearing } = await setup(true);
+    listener.options.onUtterance("stop listening", 120, null, STATS, {
+      speechEndAt: Date.now() - 50,
+    });
+    await vi.waitFor(() => expect(hearing.latest()).toBeDefined());
+    await vi.waitFor(() => expect(hearing.latest()?.route).toBe("fast"));
   });
 
   it("with no hearing dep the same paths run and behave as with one", async () => {

@@ -598,6 +598,8 @@ describe("P4-2 Track 2: Sub-500ms Conversational Voice & #sec-voice Control Cent
       detector.evaluate = async (input) => {
         const decision = await evaluate(input);
         if (decision.decision === "commit") committedSilenceMs = input.silenceMs;
+        // The detector took 300 ms: that time must not be taken off his speech end.
+        nowSpy.mockReturnValue(stamp + 300);
         return decision;
       };
       const listener = new Listener({
@@ -643,7 +645,6 @@ describe("P4-2 Track 2: Sub-500ms Conversational Voice & #sec-voice Control Cent
       expect(committedSilenceMs).toBeGreaterThan(0);
       expect(heard[0]?.speechEndAt).toBe(stamp - committedSilenceMs);
       expect(heard[0]?.speechEndAt).toBeLessThanOrEqual(heard[0]?.calledAt ?? 0);
-      nowSpy.mockRestore();
       await listener.dispose();
     });
 
@@ -811,7 +812,11 @@ describe("P4-2 Track 2: Sub-500ms Conversational Voice & #sec-voice Control Cent
           onMicAudio: (samples: Float32Array) => void;
           onSpeakingChange: (speaking: boolean) => void;
           onLevel: (level: number) => void;
-          onPlaybackScheduled?: (ack: { chunkId?: number; text?: string }) => void;
+          onPlaybackScheduled?: (ack: {
+            chunkId?: number;
+            text?: string;
+            phase?: string;
+          }) => void;
         }) => VoiceIOLike;
       }
       const { VoiceIO } = await importRenderer<VoiceModule>("src/renderer/src/voice.ts");
@@ -904,7 +909,7 @@ describe("P4-2 Track 2: Sub-500ms Conversational Voice & #sec-voice Control Cent
         target["AudioContext"] = MockAudioContext;
         target["AudioWorkletNode"] = MockWorkletNode;
 
-        const scheduledAcks: { chunkId?: number; text?: string }[] = [];
+        const scheduledAcks: { chunkId?: number; text?: string; phase?: string }[] = [];
         const levels: number[] = [];
         const speakingChanges: boolean[] = [];
 
@@ -951,6 +956,9 @@ describe("P4-2 Track 2: Sub-500ms Conversational Voice & #sec-voice Control Cent
 
         expect(levels.some((v) => v > 0)).toBe(true);
         expect(scheduledAcks.some((a) => a.chunkId === 42 && a.text === "Ready.")).toBe(true);
+        // The hearing record tells the two apart by this field; it was dropped once on the way.
+        expect(scheduledAcks.some((a) => a.chunkId === 42 && a.phase === "scheduled")).toBe(true);
+        expect(scheduledAcks.some((a) => a.chunkId === 42 && a.phase === "started")).toBe(true);
         expect(speakingChanges.at(-1)).toBe(false);
 
         voice.stopPlayback(25);

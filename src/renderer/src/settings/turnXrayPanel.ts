@@ -323,7 +323,11 @@ export function mountTurnXrayPanel(
       }`;
     } else {
       ttfaMetric.valueEl.textContent = "—";
-      ttfaMetric.detailEl.textContent = "Awaiting spoken turn telemetry";
+      // A record with no number means nothing of hers was heard for the latest turn.
+      ttfaMetric.detailEl.textContent =
+        (diag.recentHearing ?? []).length > 0
+          ? "Not heard — no answer audio for the latest turn"
+          : "Awaiting spoken turn telemetry";
     }
 
     const vramText =

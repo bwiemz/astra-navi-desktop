@@ -357,7 +357,7 @@ export interface SettingsIpcDeps {
   /** Phase 6 (`EM-9`): yields/restores main Stage 3D WebGL/WebGPU context for Avatar Studio. */
   onAvatarStudioStageYield?(req: { yield: boolean; reason: string }): void;
   latestTtfaMs?(): number | null;
-  hearing?(): Pick<HearingTimeline, "latest" | "recent"> | null;
+  hearing?(): Pick<HearingTimeline, "latest" | "recent" | "latestTypedAt"> | null;
   latestAecErleDb?(): number | null;
   approveMissionRecovery?(
     missionId: string,

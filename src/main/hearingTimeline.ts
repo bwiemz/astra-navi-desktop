@@ -21,8 +21,17 @@ export interface HearingTimeline {
   interrupted(at: number): void;
   silent(at: number): void;
   waited(): void;
-  /** Closes the open turn: no more marks until the next begin(). Late silence and traces still join. */
-  close(): void;
+  /**
+   * A turn opens not armed: her answer audio, barge-ins and waits belong to whichever reply is
+   * running, which may be an earlier turn's, so they are ignored until the reply that answers
+   * this turn announces itself. Only the transcript is recorded before then.
+   */
+  arm(): void;
+  /** Stops taking marks (a reply that is not this turn's has begun). Late silence and traces still join. */
+  disarm(): void;
+  /** A typed turn began at `at`: a time only, so the panel never shows a spoken number for it. */
+  noteTyped(at: number): void;
+  latestTypedAt(): number | undefined;
   attachTrace(t: HearingTraceInput): void;
   latest(): HearingTurn | undefined;
   recent(n: number): HearingTurn[];
@@ -36,7 +45,7 @@ interface Entry {
   lastMarkAt: number;
   /** Absolute times of the interruptions, parallel to turn.interruptions. */
   interruptedAt: number[];
-  closed?: boolean;
+  armed?: boolean;
 }
 
 export function createHearingTimeline(
@@ -46,12 +55,11 @@ export function createHearingTimeline(
   const capacity = o.capacity ?? CAPACITY;
   const ring: Entry[] = [];
   let nextSeq = 1;
+  let typedAt: number | undefined;
 
   const open = (): Entry | undefined => {
     const entry = ring[ring.length - 1];
-    return entry !== undefined && entry.closed !== true && now() - entry.lastMarkAt <= IDLE_CLOSE_MS
-      ? entry
-      : undefined;
+    return entry !== undefined && now() - entry.lastMarkAt <= IDLE_CLOSE_MS ? entry : undefined;
   };
 
   const refreshHeard = (turn: HearingTurn): void => {
@@ -94,6 +102,7 @@ export function createHearingTimeline(
     mark(moment, at) {
       const entry = open();
       if (entry === undefined) return;
+      if (moment !== "transcript" && entry.armed !== true) return;
       if (entry.baseAt === undefined) {
         // Only the transcript can set the base when the end of his speech was not stamped.
         if (moment !== "transcript") return;
@@ -108,7 +117,7 @@ export function createHearingTimeline(
 
     interrupted(at) {
       const entry = open();
-      if (entry?.baseAt === undefined || at < entry.baseAt) return;
+      if (entry?.baseAt === undefined || entry.armed !== true || at < entry.baseAt) return;
       entry.turn.interruptions.push({ atMs: at - entry.baseAt });
       entry.interruptedAt.push(at);
       entry.lastMarkAt = now();
@@ -134,12 +143,25 @@ export function createHearingTimeline(
 
     waited() {
       const entry = open();
-      if (entry !== undefined) entry.turn.waitedOnHim = true;
+      if (entry?.armed === true) entry.turn.waitedOnHim = true;
     },
 
-    close() {
+    arm() {
+      const entry = open();
+      if (entry !== undefined) entry.armed = true;
+    },
+
+    disarm() {
       const entry = ring[ring.length - 1];
-      if (entry !== undefined) entry.closed = true;
+      if (entry !== undefined) entry.armed = false;
+    },
+
+    noteTyped(at) {
+      if (typedAt === undefined || at > typedAt) typedAt = at;
+    },
+
+    latestTypedAt() {
+      return typedAt;
     },
 
     attachTrace(trace) {

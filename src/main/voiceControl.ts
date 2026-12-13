@@ -1174,6 +1174,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
 
     // Fail-closed lock-screen gate BEFORE either local execution or forwarding to an attached daemon.
     if (parsedFast && fastOwnership && isLocked && !fastOwnership.allowedWhenScreenLocked) {
+      deps.hearing?.setRoute("fast");
       spatialCaptureGen += 1;
       pendingSpatialPromise = null;
       pendingSpatialContext = null;
@@ -1219,6 +1220,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       };
       const cmdResult = await dispatchVoiceCommand(said, commandHandlers, { dryRun: isDryRun });
       if (cmdResult.handled) {
+        deps.hearing?.setRoute("fast");
         spatialCaptureGen += 1;
         pendingSpatialPromise = null;
         pendingSpatialContext = null;
@@ -1236,6 +1238,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         ((parsedFast.kind === "undo" && (isHandsOff || pendingApproval)) ||
           (parsedFast.kind === "timer" && fastOwnership?.mutating === true && pendingApproval));
       if (blockedMutation) {
+        deps.hearing?.setRoute("fast");
         spatialCaptureGen += 1;
         pendingSpatialPromise = null;
         pendingSpatialContext = null;
@@ -1261,6 +1264,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         speaker?.canSpeak === true &&
         (voiceBackend?.modelsMissing?.().length ?? 0) === 0;
 
+      // The cue and any short spoken reply play from inside the fast path, so it is this turn's.
+      deps.hearing?.arm();
       const fastResult = await tryHandleFastVoiceCommand(said, {
         source: "voice",
         dryRun: isDryRun,
@@ -1346,7 +1351,9 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         ...(deps.fastVoice?.onTelemetry ? { onTelemetry: deps.fastVoice.onTelemetry } : {}),
       });
 
-      if (fastResult.matched) {
+      if (!fastResult.matched) {
+        deps.hearing?.disarm();
+      } else {
         deps.hearing?.setRoute("fast");
         deps.fastVoice?.onResult?.(fastResult);
         spatialCaptureGen += 1;
@@ -1775,8 +1782,19 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     switch (event.type) {
       case "status":
         if (event.state === "thinking") {
-          // A typed, self-started or phone reply is not an answer to the spoken turn still open.
-          if (!event.spoken || event.initiated || event.away === true) deps.hearing?.close();
+          // Only the reply to his spoken words (or her correction of it) answers the open spoken
+          // turn. A typed, self-started or phone reply that runs first must not mark it, and
+          // must not end it either: the turn's own reply may still be queued behind this one.
+          const answersSpokenTurn =
+            event.spoken && event.away !== true && (!event.initiated || event.correction === true);
+          if (answersSpokenTurn) {
+            deps.hearing?.arm();
+          } else {
+            deps.hearing?.disarm();
+            if (!event.spoken && !event.initiated && event.away !== true) {
+              deps.hearing?.noteTyped(Date.now());
+            }
+          }
           interruptedForCurrentSpeech = false;
           hasEmittedAudioForTurn = false;
           stopSpeaking(); // a new reply replaces whatever she was still saying

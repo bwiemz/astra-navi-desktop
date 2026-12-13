@@ -438,6 +438,7 @@ describe("Phase 3 Cross-Track Integration Wiring (Tracks 1, 2, 3, 4, 5)", () => 
     const spokenTrace = (spoken: boolean, firstWord: number) =>
       ({ spoken, ms: { whole: 900, firstWord, tts: 100 } }) as never;
     let traces: unknown[] = [];
+    let notedTypedAt: number | undefined;
     const deps = {
       config,
       assertSettingsWindow: (() => undefined) as never,
@@ -454,6 +455,7 @@ describe("Phase 3 Cross-Track Integration Wiring (Tracks 1, 2, 3, 4, 5)", () => 
           asked.push(n);
           return turns.slice(-n);
         },
+        latestTypedAt: () => notedTypedAt,
       }),
       dataDir: () => dir,
       workspaceDir: () => dir,
@@ -517,8 +519,23 @@ describe("Phase 3 Cross-Track Integration Wiring (Tracks 1, 2, 3, 4, 5)", () => 
     expect(ship["ttfaMs"]).toBe(511);
     expect(ship["latestTyped"]).toBe(false);
 
+    // attached mode has no traces at all: the time main noted for a typed turn decides
+    traces = [];
+    notedTypedAt = 5000;
+    const attachedTyped = await call();
+    expect(attachedTyped["ttfaMs"]).toBeNull();
+    expect(attachedTyped["latestTyped"]).toBe(true);
+    expect(attachedTyped["heardFrom"]).toBeUndefined();
+    expect(attachedTyped["firstTextMs"]).toBeNull();
+    // ... and a spoken turn that began after it is the latest again
+    notedTypedAt = 900;
+    const attachedSpoken = await call();
+    expect(attachedSpoken["ttfaMs"]).toBe(511);
+    expect(attachedSpoken["latestTyped"]).toBe(false);
+    notedTypedAt = undefined;
+
     // no record and a fallback-able trace: the old firstWord + tts sum is gone
-    const bare = { ...deps, latestTtfaMs: () => null, hearing: () => ({ latest: () => undefined, recent: () => [] }) };
+    const bare = { ...deps, latestTtfaMs: () => null, hearing: () => ({ latest: () => undefined, recent: () => [], latestTypedAt: () => undefined }) };
     handlers.clear();
     registerCompanionSoulIpc(bare as never);
     traces = [spokenTrace(true, 410)];

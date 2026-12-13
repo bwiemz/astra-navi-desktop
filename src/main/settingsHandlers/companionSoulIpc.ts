@@ -59,7 +59,7 @@ export interface CompanionSoulIpcDeps {
   modelRouter?: () => ModelRouter | null;
   traces?: () => ShownTrace[];
   latestTtfaMs?: () => number | null;
-  hearing?: () => Pick<HearingTimeline, "latest" | "recent"> | null;
+  hearing?: () => Pick<HearingTimeline, "latest" | "recent" | "latestTypedAt"> | null;
   latestAecErleDb?: () => number | null;
   attachedClient?: () => {
     call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
@@ -737,18 +737,26 @@ export function registerCompanionSoulIpc(deps: CompanionSoulIpcDeps): void {
       const hearing = deps.hearing?.() ?? null;
       // Newest first, at most 10; the timeline hands them back oldest first.
       const recentHearing = (hearing?.recent(10) ?? []).slice().reverse();
-      // The latest turn is the newer of the newest user trace and the newest spoken record
-      // (a fast voice command writes no trace). `traces` is shown newest first.
+      // The latest turn is the newer of the newest typed turn and the newest spoken record (a
+      // fast voice command writes no trace). A typed turn is seen two ways: the newest user trace
+      // (`traces` is newest first; empty when attached), and the time main noted a typed
+      // thinking event, which works in both modes.
       const latestSpoken = hearing?.latest();
       const userTrace = traces.find((t) => t.kind === "user");
+      const typedTrace = userTrace?.spoken === false ? userTrace : undefined;
+      const traceTypedAt = typedTrace === undefined ? Number.NaN : Date.parse(typedTrace.at);
+      const typedAt = Math.max(
+        Number.isNaN(traceTypedAt) ? Number.NEGATIVE_INFINITY : traceTypedAt,
+        hearing?.latestTypedAt() ?? Number.NEGATIVE_INFINITY,
+      );
       const latestTyped =
-        userTrace?.spoken === false &&
-        (latestSpoken === undefined || Date.parse(userTrace.at) > latestSpoken.startedAt);
+        Number.isFinite(typedAt) &&
+        (latestSpoken === undefined || typedAt > latestSpoken.startedAt);
       // A typed turn has no audio: never show the last spoken number for it.
       const ttfaMs: number | null = latestTyped ? null : (deps.latestTtfaMs?.() ?? null);
       const firstTextMs =
-        latestTyped && typeof userTrace.ms.firstWord === "number"
-          ? Math.round(userTrace.ms.firstWord)
+        latestTyped && typedTrace !== undefined && typeof typedTrace.ms.firstWord === "number"
+          ? Math.round(typedTrace.ms.firstWord)
           : null;
       const toMb = (bytes: number | null | undefined): number | null =>
         typeof bytes === "number" && Number.isFinite(bytes) && bytes >= 0

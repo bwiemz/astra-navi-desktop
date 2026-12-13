@@ -108,7 +108,7 @@ describe("hearing timeline wiring (silence, ipc, first result)", () => {
     }
   });
 
-  it("the stopped ack reaches the record", async () => {
+  it("the stopped ack and the playback phase reach the controller", async () => {
     const dir = await mkdtemp(join(tmpdir(), "astra-hearing-wiring-"));
     tempDirs.push(dir);
     const listeners = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
@@ -128,6 +128,7 @@ describe("hearing timeline wiring (silence, ipc, first result)", () => {
     await config.load();
     const MAIN = { sender: "main-win" };
     const playbackStopped = vi.fn();
+    const ackPlaybackStart = vi.fn();
     registerDesktopIpc({
       config,
       fromMainWindow: (ev) => (ev as unknown) === MAIN,
@@ -137,7 +138,7 @@ describe("hearing timeline wiring (silence, ipc, first result)", () => {
       noteTyped: vi.fn(),
       brain: () => null,
       archive: () => null,
-      voice: { playbackStopped } as never,
+      voice: { playbackStopped, ackPlaybackStart } as never,
       interruptBrain: vi.fn(),
       resizeWindow: vi.fn(),
       setHologramShaderEnabled: vi.fn(),
@@ -158,6 +159,19 @@ describe("hearing timeline wiring (silence, ipc, first result)", () => {
     fn(MAIN, 7);
     fn(MAIN, {});
     expect(playbackStopped).toHaveBeenCalledTimes(1);
+
+    // The phase is what tells a scheduled chunk from one that started; an unknown one is dropped.
+    const ack = listeners.get("voice:playback-ack");
+    if (!ack) throw new Error("voice:playback-ack is not registered");
+    ack(MAIN, { chunkId: 3, startedAtMs: 10, durationMs: 20, phase: "started" });
+    ack(MAIN, { chunkId: 3, startedAtMs: 11, durationMs: 20, phase: "scheduled" });
+    ack(MAIN, { chunkId: 3, startedAtMs: 12, durationMs: 20, phase: "bogus" });
+    ack({ sender: "rogue" }, { chunkId: 3, startedAtMs: 13, durationMs: 20, phase: "started" });
+    expect(ackPlaybackStart.mock.calls.map(([a]) => a)).toEqual([
+      { chunkId: 3, startedAtMs: 10, durationMs: 20, phase: "started" },
+      { chunkId: 3, startedAtMs: 11, durationMs: 20, phase: "scheduled" },
+      { chunkId: 3, startedAtMs: 12, durationMs: 20 },
+    ]);
   });
 
   it("a silence the controller is told about lands on the interruption in the record", async () => {
@@ -169,6 +183,7 @@ describe("hearing timeline wiring (silence, ipc, first result)", () => {
     await config.load();
     const hearing = createHearingTimeline();
     hearing.begin({ speechEndAt: 1000 });
+    hearing.arm();
     hearing.mark("transcript", 1100);
     hearing.interrupted(2000);
     const voice = createVoiceController({
@@ -181,10 +196,11 @@ describe("hearing timeline wiring (silence, ipc, first result)", () => {
     expect(hearing.latest()?.interruptions[0]?.silentAfterMs).toBe(60);
   });
 
-  it("latestTtfaMs reads the record, with no daemon in main", () => {
+  it("latestTtfaMs reads the record and index.ts wires it from the same timeline", () => {
     const hearing = createHearingTimeline();
     expect(hearing.latest()?.heardAfterMs ?? null).toBeNull();
     hearing.begin({ speechEndAt: 1000 });
+    hearing.arm();
     hearing.mark("transcript", 1100);
     hearing.mark("answerStarted", 1450);
     expect(hearing.latest()?.heardAfterMs ?? null).toBe(450);

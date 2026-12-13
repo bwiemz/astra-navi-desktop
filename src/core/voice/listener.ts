@@ -1399,6 +1399,9 @@ export class Listener {
       this.silenceMs += FRAME_MS;
     }
 
+    // The time now minus the trailing silence so far: when his speech actually ended. Taken before
+    // the endpoint detector runs, so its load or inference time is not counted as silence.
+    const speechEndAt = Date.now() - this.silenceMs;
     const tooLong = this.utterance.length * FRAME_MS >= MAX_UTTERANCE_MS;
     if (!tooLong) {
       const detector = this.options.endpointDetector;
@@ -1426,8 +1429,6 @@ export class Listener {
       }
     }
 
-    // The commit time minus the trailing silence: when his speech actually ended.
-    const speechEndAt = Date.now() - this.silenceMs;
     const frames = this.utterance;
     const wasSpeech = this.announcedStart;
     this.recording = false;
