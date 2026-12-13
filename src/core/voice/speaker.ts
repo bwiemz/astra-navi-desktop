@@ -218,12 +218,14 @@ export class Speaker {
   /** Bumped on stop and on a pause, so audio from an interrupted reply is thrown away. */
   private generation = 0;
   private nextChunkId = 1;
-  /** The `seq` of the last sentence queued in this reply. */
+  /** The `seq` of the last sentence queued. It only grows, so no two sentences share one. */
   private lastSeq = 0;
   /** The sentence the work loop is synthesising, for a pause to keep. */
   private synthesising: QueuedSpeechItem | null = null;
   /** While a barge-in has paused her: the sentences to speak on resume, in `seq` order. */
   private kept: QueuedSpeechItem[] | null = null;
+  /** The pause cut a sentence before its end, so some of this reply went unspoken. */
+  private cutShort = false;
   /** The reply being spoken, for a discard to report; null when this reply is not spoken. */
   private currentReply: string | null = null;
   private replyEnded = false;
@@ -295,8 +297,8 @@ export class Speaker {
   /** A new reply begins; `reply` names it, or is null when this reply is not spoken. */
   beginReply(reply: string | null): void {
     this.currentReply = reply;
-    this.lastSeq = 0;
     this.replyEnded = false;
+    this.cutShort = false;
   }
 
   /** The brain's reply is complete: no more of its text will come. */
@@ -347,6 +349,7 @@ export class Speaker {
     this.queue = [];
     this.synthesising = null;
     this.kept = null;
+    this.cutShort = false;
     this.thinkStripper.reset();
     this.splitter = this.createSplitter();
     this.dualSegmenter?.reset();
@@ -382,7 +385,8 @@ export class Speaker {
   /**
    * Pauses her speech where he cut in (8B-1), reporting what he heard as `interrupt` does. Every
    * sentence after the one he cut into is kept for `resume`, and text still arriving joins them.
-   * While already paused it returns null and changes nothing.
+   * With nothing on the timeline yet it still pauses, keeping every sentence, but returns null:
+   * there is nothing he heard to report. While already paused it returns null and changes nothing.
    */
   pauseForBargeIn(nowMs = Date.now()): BargeInReport | null {
     if (this.kept !== null) return null;
@@ -390,6 +394,16 @@ export class Speaker {
     // When nothing has played yet, every sentence is still to say.
     const keepAfter =
       cut && nowMs >= cut.active.startedAtMs ? cut.active.item.seq : Number.NEGATIVE_INFINITY;
+    // Once some of it has played, the sentence he cut into is not kept, so cutting it before its
+    // end leaves text unspoken: it is still playing, has audio still to play, or (streamed) is
+    // still being synthesised.
+    this.cutShort =
+      cut !== null &&
+      (nowMs < cut.active.startedAtMs + cut.active.durationMs ||
+        this.synthesising === cut.active.item ||
+        this.playbackTimeline.some(
+          (entry) => entry.item === cut.active.item && nowMs < entry.startedAtMs + entry.durationMs,
+        ));
     // A sentence being streamed is on the timeline and still synthesising: keep it once.
     const sentences = new Set([
       ...this.playbackTimeline.map((entry) => entry.item),
@@ -411,6 +425,7 @@ export class Speaker {
     if (this.kept === null) return;
     this.queue.push(...this.kept);
     this.kept = null;
+    this.cutShort = false;
     this.startWork();
   }
 
@@ -430,6 +445,7 @@ export class Speaker {
   private hasUnspokenText(): boolean {
     return (
       !this.replyEnded ||
+      this.cutShort ||
       (this.kept !== null && this.kept.length > 0) ||
       this.queue.length > 0 ||
       this.synthesising !== null ||
@@ -780,7 +796,7 @@ export class Speaker {
     } finally {
       this.working = false;
       // Sentences that arrived while work was finishing still get their turn.
-      if (this.queue.length > 0) void this.work();
+      this.startWork();
     }
   }
 }

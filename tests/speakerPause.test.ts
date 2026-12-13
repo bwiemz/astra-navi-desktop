@@ -90,6 +90,16 @@ function play(r: Rig, index: number, atMs: number): void {
   r.speaker.ackChunkPlaybackStart(piece.chunkId, atMs, SENTENCE_MS);
 }
 
+/** Reply "r1" says `text` and ends; resolves once its `pieces` of audio are out and work is done. */
+async function endedReply(r: Rig, text: string, pieces: number): Promise<void> {
+  r.speaker.beginReply("r1");
+  r.speaker.push(text);
+  r.speaker.end();
+  r.speaker.endReply();
+  await vi.waitFor(() => expect(r.audio).toHaveLength(pieces), WAIT);
+  await vi.waitFor(() => expect(r.speaker.quiet).toBe(true), WAIT);
+}
+
 /** Lets pending work run: a sentence that was going to be synthesised would have been by now. */
 function flush(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
@@ -221,10 +231,12 @@ describe("her speech pauses on a barge-in", () => {
     r.speaker.beginReply("r1");
     r.speaker.push(`${S1} ${S2} ${S3}`);
     r.speaker.end();
+    r.speaker.endReply();
     await vi.waitFor(() => expect(r.audio).toHaveLength(3), WAIT);
     const t0 = Date.now();
-    play(r, 0, t0);
-    r.speaker.pauseForBargeIn(t0 + 300);
+    for (const index of [0, 1, 2]) play(r, index, t0 + index * (SENTENCE_MS + 120));
+    // Between the first two sentences: none is cut short, and the last two are kept.
+    r.speaker.pauseForBargeIn(t0 + SENTENCE_MS + 60);
 
     r.speaker.discardRest();
     expect(r.unspoken).toEqual(["r1"]);
@@ -250,6 +262,101 @@ describe("her speech pauses on a barge-in", () => {
 
     r.speaker.discardRest();
     expect(r.unspoken).toEqual([]);
+  });
+
+  it("discardRest reports an ended reply whose last sentence is still playing", async () => {
+    const r = rig();
+    await endedReply(r, S1, 1);
+
+    r.speaker.discardRest();
+    expect(r.unspoken).toEqual(["r1"]);
+  });
+
+  describe("a pause that cuts a sentence short", () => {
+    it("reports the ended reply as unspoken when its last sentence was cut", async () => {
+      const r = rig();
+      await endedReply(r, S1, 1);
+      const t0 = Date.now();
+      play(r, 0, t0);
+      r.speaker.pauseForBargeIn(t0 + 200);
+
+      r.speaker.discardRest();
+      expect(r.unspoken).toEqual(["r1"]);
+    });
+
+    it("reports nothing when the pause came after the last sentence ended", async () => {
+      const r = rig();
+      await endedReply(r, S1, 1);
+      const t0 = Date.now();
+      play(r, 0, t0);
+      r.speaker.pauseForBargeIn(t0 + SENTENCE_MS + 500);
+
+      r.speaker.discardRest();
+      expect(r.unspoken).toEqual([]);
+    });
+
+    it("counts a streamed sentence whose rest is still being synthesised", async () => {
+      const held = deferred();
+      const r = rig({ stream: true, gate: (call) => (call === 1 ? held.promise : undefined) });
+      r.speaker.beginReply("r1");
+      r.speaker.push(S1);
+      r.speaker.end();
+      r.speaker.endReply();
+      await vi.waitFor(() => expect(r.audio).toHaveLength(1), WAIT);
+      const t0 = Date.now();
+      play(r, 0, t0);
+      // Its first half has played out, and the second is not back yet.
+      r.speaker.pauseForBargeIn(t0 + SENTENCE_MS + 500);
+
+      r.speaker.discardRest();
+      expect(r.unspoken).toEqual(["r1"]);
+      held.resolve();
+      await flush();
+      expect(r.audio).toHaveLength(1);
+    });
+
+    it("is forgotten by resume, stop or a new reply", async () => {
+      const forget: [string, (speaker: Speaker) => void][] = [
+        ["resume", (speaker) => speaker.resume()],
+        ["stop", (speaker) => speaker.stop()],
+        [
+          "beginReply",
+          (speaker) => {
+            speaker.beginReply("r2");
+            speaker.endReply();
+          },
+        ],
+      ];
+      for (const [name, forgetIt] of forget) {
+        const r = rig();
+        await endedReply(r, S1, 1);
+        const t0 = Date.now();
+        play(r, 0, t0);
+        r.speaker.pauseForBargeIn(t0 + 200);
+        forgetIt(r.speaker);
+
+        r.speaker.discardRest();
+        expect(r.unspoken, name).toEqual([]);
+      }
+    });
+  });
+
+  it("a new reply's sentences come after the old reply's, so a pause keeps both in order", async () => {
+    const r = rig();
+    r.speaker.beginReply("r1");
+    r.speaker.push(`${S1} ${S2} `);
+    await vi.waitFor(() => expect(r.audio).toHaveLength(2), WAIT);
+    // The next reply begins with the old one still out to play.
+    r.speaker.beginReply("r2");
+    r.speaker.push(`${S3} `);
+    await vi.waitFor(() => expect(r.audio).toHaveLength(3), WAIT);
+    const t0 = Date.now();
+    play(r, 0, t0);
+    r.speaker.pauseForBargeIn(t0 + 300);
+
+    r.speaker.resume();
+    await vi.waitFor(() => expect(r.synthesized).toHaveLength(5), WAIT);
+    expect(r.synthesized.slice(3)).toEqual([S2, S3]);
   });
 
   it("a reply that is not spoken never reports unspoken", async () => {
