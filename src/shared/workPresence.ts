@@ -49,6 +49,9 @@ export interface WorkPresencePort {
 export type WorkPresencePhase =
   "home" | "travel" | "arrive" | "reach" | "work" | "look" | "done" | "return";
 
+/** The corner of her window that stays put when it is resized: her body is drawn at that edge. */
+export type StageAnchor = "top" | "bottom";
+
 /**
  * One cue from the desktop app to the renderer about where she is in her work.
  *
@@ -67,6 +70,11 @@ export interface StageWorkPresence {
   handTarget: { x: number; y: number } | null;
   modelShiftPx: number;
   lookDir: { dx: number; dy: number } | null;
+  /**
+   * RB45: true only on a visit's cues (non-null `targetId`) when her balloon opens below her at
+   * that spot, because the grown window cannot fit above her body there. Absent otherwise.
+   */
+  balloonBelow?: boolean;
 }
 
 /** Canvas px; "left" is screen left. */
@@ -99,6 +107,8 @@ export const WORK_PRESENCE_LINGER_MS = 2500;
 export const WORK_PRESENCE_READ_MS = 8000;
 /** She goes home this long after the last target even if no turn end arrives. */
 export const WORK_PRESENCE_STALE_HOME_MS = 20000;
+/** RB46: after a visit with her balloon below her, `home` comes by this long after `return`. */
+export const WORK_PRESENCE_RETURN_CAP_MS = 3000;
 /** How long a window that has not appeared yet is watched for. */
 export const LATE_WINDOW_WATCH_MS = 4000;
 export const LATE_WINDOW_POLL_MS = 400;

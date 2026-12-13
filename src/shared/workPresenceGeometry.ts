@@ -33,6 +33,8 @@ export interface WorkPlacementInput {
   stageSize: Size;
   reach: StageReachGeometry;
   displays: readonly PerchDisplay[];
+  /** The size her window grows to when her balloon opens; without it the balloon opens above. */
+  grownSize?: Size;
 }
 
 export interface WorkPlacement {
@@ -43,7 +45,12 @@ export interface WorkPlacement {
   handTarget: Point | null;
   modelShiftPx: number;
   lookDir: { dx: number; dy: number };
+  /** RB45: her balloon opens below her at this spot (see `balloonGoesBelow`). */
+  balloonBelow: boolean;
 }
+
+/** A placement before the balloon side is decided on the work area it was placed in. */
+type Placed = Omit<WorkPlacement, "balloonBelow">;
 
 /** The hand sits this far outward and up from the shoulder when she presses. */
 const PRESS_OUT_FRACTION = 0.75;
@@ -166,7 +173,7 @@ function finish(
   handTarget: Point | null,
   modelShiftPx: number,
   lookAt: Point,
-): WorkPlacement {
+): Placed {
   return { stageRect, side, handTarget, modelShiftPx, lookDir: lookDirection(stageRect, lookAt) };
 }
 
@@ -175,7 +182,7 @@ function placePress(
   stageSize: Size,
   reach: StageReachGeometry,
   area: PerchRect,
-): WorkPlacement | null {
+): Placed | null {
   if (!Number.isFinite(reach.radiusPx) || reach.radiusPx <= 0) return null;
   const { elementRect, windowRect } = target;
   const centre = rectCentre(elementRect);
@@ -222,7 +229,7 @@ function placePointer(
   stageSize: Size,
   reach: StageReachGeometry,
   area: PerchRect,
-): WorkPlacement | null {
+): Placed | null {
   const { sy, shoulders } = stageScale(reach, stageSize);
   const shiftMax = Number.isFinite(reach.shiftMaxPx) ? Math.abs(reach.shiftMaxPx) : 0;
   const roomRight = clickPoint.x - area.x;
@@ -274,7 +281,7 @@ function placeBesideWindow(
   stageSize: Size,
   area: PerchRect,
   strict: boolean,
-): WorkPlacement | null {
+): Placed | null {
   const centreY = windowRect.y + windowRect.height * UPPER_THIRD;
   const y = centreY - stageSize.height / 2;
   const maxOverlap = stageSize.width * MAX_EDGE_OVERLAP;
@@ -311,15 +318,30 @@ function placeBesideWindow(
 }
 
 /**
+ * RB45: whether her balloon opens below her at `stageRect`, where her window grows to
+ * `grownSize`. Grown about its bottom (balloon above), the top clamp of `area` pushes her body
+ * down; grown about its top (balloon below), the bottom clamp pushes it up. Below wins only when
+ * it moves her body strictly less; a tie goes above.
+ */
+export function balloonGoesBelow(stageRect: PerchRect, grownSize: Size, area: PerchRect): boolean {
+  const h = Math.min(grownSize.height, area.height);
+  if (h <= stageRect.height) return false;
+  const aboveMove = Math.max(0, area.y - (stageRect.y + stageRect.height - h));
+  const belowMove = Math.max(0, stageRect.y + h - (area.y + area.height));
+  return belowMove < aboveMove;
+}
+
+/**
  * Where her window goes for a work target. `stageRect` is in screen DIP; `handTarget` is in canvas
  * px relative to the stage origin; `modelShiftPx` is in canvas px, +reach.shiftMaxPx (toward screen
  * right) when she reaches with her right shoulder and -reach.shiftMaxPx otherwise. `null` when she cannot be placed safely (the stage
  * does not fit the display, a click point cannot be kept clear, a press cannot be reached from
  * either shoulder, a look cannot avoid the window, or any input number is not finite).
+ * `balloonBelow` is decided on the same work area, and is false without `grownSize`.
  */
 export function placeForTarget(input: WorkPlacementInput): WorkPlacement | null {
   if (!inputIsFinite(input)) return null;
-  const { target, stageSize, reach, displays } = input;
+  const { target, stageSize, reach, displays, grownSize } = input;
   const point =
     target.elementRect !== undefined
       ? rectCentre(target.elementRect)
@@ -329,11 +351,16 @@ export function placeForTarget(input: WorkPlacementInput): WorkPlacement | null 
   const area = display.workArea;
   if (stageSize.width > area.width || stageSize.height > area.height) return null;
 
+  let placed: Placed | null;
   if (target.kind === "press" && target.elementRect !== undefined) {
-    return placePress({ ...target, elementRect: target.elementRect }, stageSize, reach, area);
+    placed = placePress({ ...target, elementRect: target.elementRect }, stageSize, reach, area);
+  } else if (target.kind === "pointer" && target.clickPoint !== undefined) {
+    placed = placePointer(target.clickPoint, stageSize, reach, area);
+  } else {
+    placed = placeBesideWindow(target.windowRect, stageSize, area, target.kind === "look");
   }
-  if (target.kind === "pointer" && target.clickPoint !== undefined) {
-    return placePointer(target.clickPoint, stageSize, reach, area);
-  }
-  return placeBesideWindow(target.windowRect, stageSize, area, target.kind === "look");
+  if (placed === null) return null;
+  const balloonBelow =
+    grownSize !== undefined && balloonGoesBelow(placed.stageRect, grownSize, area);
+  return { ...placed, balloonBelow };
 }

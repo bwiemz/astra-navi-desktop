@@ -5,7 +5,7 @@ import {
   type StageReachGeometry,
   type WorkTarget,
 } from "../src/shared/workPresence.ts";
-import { placeForTarget } from "../src/shared/workPresenceGeometry.ts";
+import { balloonGoesBelow, placeForTarget } from "../src/shared/workPresenceGeometry.ts";
 
 const STAGE = { width: 280, height: 430 };
 const REACH: StageReachGeometry = {
@@ -472,5 +472,91 @@ describe("untrusted numbers", () => {
     const a = place({ kind: "press", windowRect: KCALC_WINDOW, elementRect: SIX });
     const b = place({ kind: "press", windowRect: KCALC_WINDOW, elementRect: SIX });
     expect(a).toEqual(b);
+  });
+});
+
+describe("where her balloon opens at a work spot (RB45)", () => {
+  const AREA: PerchRect = { x: 0, y: 0, width: 1600, height: 900 };
+  const GROWN = { width: 440, height: 820 };
+  const at = (y: number): PerchRect => ({ x: 800, y, width: 280, height: 430 });
+
+  it("opens above at a spot near the bottom, where the grown window fits above her", () => {
+    expect(balloonGoesBelow(at(470), GROWN, AREA)).toBe(false);
+  });
+
+  it("opens below near the top when there is room below her", () => {
+    // Above, the top clamp would push her down 350 px; below, the window fits.
+    expect(balloonGoesBelow(at(40), GROWN, AREA)).toBe(true);
+  });
+
+  it("when neither side fits, the side that moves her less wins", () => {
+    // Above pushes her down 190 px, below pushes her up 120 px.
+    expect(balloonGoesBelow(at(200), GROWN, AREA)).toBe(true);
+    // Above pushes her down 90 px, below pushes her up 220 px.
+    expect(balloonGoesBelow(at(300), GROWN, AREA)).toBe(false);
+  });
+
+  it("an exact tie goes above", () => {
+    // Both ways she moves 155 px.
+    expect(balloonGoesBelow(at(235), GROWN, AREA)).toBe(false);
+    // Both ways she moves 0 px.
+    const tall: PerchRect = { ...AREA, height: 2000 };
+    expect(balloonGoesBelow(at(500), GROWN, tall)).toBe(false);
+  });
+
+  it("opens above when the grown window is no taller than her stage", () => {
+    expect(balloonGoesBelow(at(40), STAGE, AREA)).toBe(false);
+    // The work area caps the grown height: no taller than her stage either.
+    expect(balloonGoesBelow(at(0), GROWN, { ...AREA, height: 430 })).toBe(false);
+  });
+
+  const nearTheTop: [
+    string,
+    Pick<WorkTarget, "kind" | "windowRect" | "elementRect" | "clickPoint">,
+  ][] = [
+    [
+      "press",
+      {
+        kind: "press",
+        windowRect: { x: 500, y: 0, width: 400, height: 300 },
+        elementRect: { x: 696, y: 150, width: 99, height: 55 },
+      },
+    ],
+    [
+      "pointer",
+      {
+        kind: "pointer",
+        windowRect: { x: 500, y: 0, width: 400, height: 300 },
+        clickPoint: { x: 700, y: 100 },
+      },
+    ],
+    ["beside a window", { kind: "type", windowRect: { x: 500, y: 0, width: 400, height: 300 } }],
+  ];
+
+  for (const [kind, target] of nearTheTop) {
+    it(`${kind}: placeForTarget says below near the top with a grown size, above without`, () => {
+      const input = {
+        target: { targetId: "t1", ...target },
+        stageSize: STAGE,
+        reach: REACH,
+        displays: [MAIN],
+      };
+      const grown = placeForTarget({ ...input, grownSize: GROWN });
+      if (grown === null) throw new Error("expected a placement");
+      expect(grown.balloonBelow).toBe(balloonGoesBelow(grown.stageRect, GROWN, MAIN.workArea));
+      expect(grown.balloonBelow).toBe(true);
+      expect(placeForTarget(input)?.balloonBelow).toBe(false);
+    });
+  }
+
+  it("placeForTarget says above for the KCalc Six button, low enough to grow upward", () => {
+    const placed = placeForTarget({
+      target: { targetId: "t1", kind: "press", windowRect: KCALC_WINDOW, elementRect: SIX },
+      stageSize: STAGE,
+      reach: REACH,
+      displays: [MAIN],
+      grownSize: GROWN,
+    });
+    expect(placed?.balloonBelow).toBe(false);
   });
 });
