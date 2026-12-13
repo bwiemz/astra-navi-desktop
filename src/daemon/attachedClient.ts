@@ -40,7 +40,7 @@ export interface AttachedDaemonHealth {
   safeMode: boolean;
   offline: unknown;
   subsystems: Record<string, { ok: boolean; detail?: string }>;
-  /** True while her data is locked (absent from daemons older than this field). */
+  /** True while her data is locked, so a client stops waiting (absent from older daemons). */
   locked?: boolean;
 }
 

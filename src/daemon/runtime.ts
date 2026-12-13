@@ -4690,7 +4690,6 @@ export class AstraDaemon {
     safeMode: boolean;
     offline: ReturnType<OfflineCoordinator["getState"]> | null;
     subsystems: Record<string, { ok: boolean; detail?: string }>;
-    locked: boolean;
   }> {
     const subs: Record<string, { ok: boolean; detail?: string }> = {};
     for (const [name, entry] of this.subsystems.entries()) {
@@ -4717,8 +4716,6 @@ export class AstraDaemon {
       safeMode: this.safeModeBoot.safeMode,
       offline: this.offlineCoordinator?.getState() ?? null,
       subsystems: subs,
-      // Lets an attaching client tell data that waits to be unlocked from a start in progress.
-      locked: this.isLocked(),
     };
   }
 
@@ -5145,7 +5142,7 @@ export class AstraDaemon {
         pid: process.pid,
         uptimeMs: this.startedAtMs ? Date.now() - this.startedAtMs : 0,
       }),
-      health: () => this.health(),
+      health: async () => ({ ...(await this.health()), locked: this.isLocked() }),
       status: () => this.status(),
       "handsOff.set": async (params) => {
         const off = params["off"] === true;

@@ -822,18 +822,23 @@ describe("attaching while a daemon is still starting (its socket opens before st
     activeDaemons.push(locked);
     await locked.start();
     expect(locked.isLocked()).toBe(true);
-    expect(await locked.health()).toMatchObject({ ok: false, locked: true });
     const createEmbeddedDaemon = neverEmbedded();
-
-    const began = Date.now();
-    await expect(
-      attachOrStartDaemon({ socketPath, tokenFile, notReadyWaitMs: 10_000, createEmbeddedDaemon }),
-    ).rejects.toThrow(/her data is locked\. Unlock it/);
-    expect(Date.now() - began).toBeLessThan(2000);
 
     const cli = new DaemonIpcClient({ socketPath, tokenFile });
     await cli.connect();
     try {
+      expect(await cli.call("health")).toMatchObject({ ok: false, locked: true });
+      const began = Date.now();
+      await expect(
+        attachOrStartDaemon({
+          socketPath,
+          tokenFile,
+          notReadyWaitMs: 10_000,
+          createEmbeddedDaemon,
+        }),
+      ).rejects.toThrow(/her data is locked\. Unlock it/);
+      expect(Date.now() - began).toBeLessThan(2000);
+
       await cli.call("auth.unlockWithPassphrase", {
         passphraseBase64: Buffer.from(passphrase, "utf8").toString("base64"),
       });
