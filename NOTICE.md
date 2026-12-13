@@ -3,7 +3,7 @@
 ## Codebase & Bundled Character License
 
 - **Core Codebase & Evaluation Suite:** Licensed under the **MIT License** ([LICENSE](LICENSE)). Open-core, local-first, and independent.
-- **Bundled Original 3D Character (`Astra Navi`):** Compiled model and textures located in [`assets/models/ai-navigator/`](assets/models/ai-navigator/LICENSE.txt), excluded from the MIT code license under an **All-Rights-Reserved Bundled-App Asset License** (unmodified redistribution permitted solely as the default bundled character inside Astra Navi Desktop; source `.blend` rig, palette variants, 2D sprite rig overlay, and storefront packages live in the private Supporter overlay repository).
+- **Bundled Original 3D Character (`Astra Navi`):** Compiled model and textures located in [`assets/models/ai-navigator/`](assets/models/ai-navigator/LICENSE.txt), excluded from the MIT code license under an **All-Rights-Reserved Bundled-App Asset License** (unmodified redistribution permitted solely as the default bundled character inside Astra Navi Desktop; the source `.blend` rig is not part of this repository).
 
 ## Bring-Your-Own VRM, MMD & 2D Sprite Models
 
@@ -37,7 +37,7 @@ The assistant runs on the user's computer using open-weight models downloaded fr
 
 ## Commercial & Redistributed Software Licenses & Protocol Specifications
 
-All direct production npm packages, native helpers, and optional runtimes redistributed or invoked by **Astra Navi Desktop** (including commercial Supporter Edition builds) use permissive open-source licenses or open technical standards compatible with commercial distribution (`npm notice`, `OFL-1.1` font attribution):
+All direct production npm packages, native helpers, and optional runtimes redistributed or invoked by **Astra Navi Desktop** use permissive open-source licenses or open technical standards compatible with commercial distribution (`npm notice`, `OFL-1.1` font attribution):
 
 | Component / Standard | Role | License / Spec |
 | --- | --- | --- |

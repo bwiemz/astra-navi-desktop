@@ -1,23 +1,17 @@
 #!/usr/bin/env node
 /**
- * Release packager for Astra Navi Desktop (`community` open-core vs `supporter` edition).
+ * Release packager for Astra Navi Desktop.
  *
  *   npm run package:dry
- *   node scripts/package-release.ts --edition supporter --platform win --dry-run
- *   node scripts/package-release.ts --edition community --platform mac --arch arm64 --dry-run
- *   node scripts/package-release.ts --edition community --platform linux --checksums
+ *   node scripts/package-release.ts --platform win --dry-run
+ *   node scripts/package-release.ts --platform mac --arch arm64 --dry-run
+ *   node scripts/package-release.ts --platform linux --checksums
  */
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { copyFile, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import {
-  detectBundledPacks,
-  editionFeatures,
-  resolveEdition,
-  type Edition,
-} from "../src/shared/edition.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
 
@@ -155,9 +149,6 @@ async function main(): Promise<void> {
   const dryRun = process.argv.includes("--dry-run");
   const generateChecksums = process.argv.includes("--checksums");
   const includeRpm = process.argv.includes("--rpm");
-  const rawEdition = parseFlag("--edition");
-  const edition: Edition =
-    rawEdition === "supporter" || rawEdition === "community" ? rawEdition : resolveEdition();
 
   const defaultPlatform: ReleasePlatform =
     process.platform === "win32" ? "win" : process.platform === "darwin" ? "mac" : "linux";
@@ -192,12 +183,6 @@ async function main(): Promise<void> {
   const pkgVersion = readManifestVersion(join(ROOT, "package.json"));
   const extVersion = readManifestVersion(join(ROOT, "browser-bridge", "manifest.json"));
 
-  const bundledPacks = detectBundledPacks({
-    bundledRoot: ROOT,
-    exists: existsSync,
-    readDir: (dir) => readdirSync(dir),
-  });
-  const features = editionFeatures(edition, bundledPacks);
   const nativeWinHandsX64 = join(
     ROOT,
     "hands",
@@ -229,11 +214,8 @@ async function main(): Promise<void> {
   const macArches: readonly ReleaseArch[] = arch ? [arch] : ["arm64", "x64"];
 
   const plan = {
-    edition,
     version: pkgVersion,
     extensionVersion: extVersion,
-    features,
-    bundledPacks,
     platform,
     arch: arch ?? "default",
     stage,
@@ -285,12 +267,6 @@ async function main(): Promise<void> {
     process.exit(0);
   }
 
-  if (edition === "supporter" && bundledPacks.variantIds.length === 0) {
-    throw new Error(
-      "Supporter Edition build requested, but no Supporter overlay variants were found under assets/models/variants/. Apply bwiemz/astra-navi-supporter overlay/ first (or configure SUPPORTER_OVERLAY_TOKEN in CI).",
-    );
-  }
-
   const distDir = join(ROOT, "dist");
 
   if (stage === "all" || stage === "unpacked") {
@@ -298,11 +274,6 @@ async function main(): Promise<void> {
     await runCommand(process.execPath, [join(ROOT, "scripts", "package-extension.ts")]);
 
     await mkdir(distDir, { recursive: true });
-    await writeFile(
-      join(distDir, "edition-manifest.json"),
-      `${JSON.stringify({ edition, version: pkgVersion, features, bundledPacks, builtAt: new Date().toISOString() }, null, 2)}\n`,
-      "utf8",
-    );
   }
 
   // Strip win.azureSignOptions whenever Azure Artifact Signing env vars are absent (regardless of
@@ -381,7 +352,6 @@ async function main(): Promise<void> {
   try {
     await runCommand("npx", ["--yes", "electron-builder", ...builderArgs], {
       ...process.env,
-      ASTRA_NAVI_EDITION: edition,
       ...(macUnsignedFallback ? { CSC_IDENTITY_AUTO_DISCOVERY: "false" } : {}),
     });
   } finally {
