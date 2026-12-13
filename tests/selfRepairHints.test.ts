@@ -12,7 +12,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createTools, guarded, type ToolHost, type WebAccess } from "../src/core/agentTools.ts";
 import { Brain } from "../src/core/brain.ts";
 import { ConfigStore } from "../src/core/config.ts";
-import { TOO_LONG_TO_HOLD } from "../src/core/contextFit.ts";
+import { plainTurnError, TOO_LONG_TO_HOLD } from "../src/core/contextFit.ts";
 import type { LocalEngine } from "../src/core/engine.ts";
 import type { EnvironmentFacts } from "../src/core/environment.ts";
 import { MemoryStore } from "../src/core/memory.ts";
@@ -444,6 +444,28 @@ describe("hints from her turns", () => {
     await said(rig, "hello");
     expect(rig.events).toContainEqual({ type: "error", message: TOO_LONG_TO_HOLD });
     expect(sink.hints).toEqual([]);
+  });
+
+  it("the managed llama-server's overflow sends nothing; her brain failing to load still does", async () => {
+    // The body llama-server sends when a prompt is too long, in the managed session's error,
+    // cut to 180 characters as llamaServerBackend.ts cuts it.
+    const body =
+      '{"error":{"code":400,"message":"the request exceeds the available context size, try increasing it","type":"exceed_context_size_error","n_prompt_tokens":40213,"n_ctx":32768}}';
+    const overflow = new Error(`Managed llama-server returned HTTP 400: ${body.slice(0, 180)}`);
+    const sink = new RecordingSink();
+    const rig = await brainRig(
+      () => {
+        throw overflow;
+      },
+      { sink },
+    );
+    await said(rig, "here is a very long paste");
+    // He is told what he was told before: the wording is unchanged.
+    expect(rig.events).toContainEqual({ type: "error", message: plainTurnError(overflow) });
+    expect(sink.hints).toEqual([]);
+    rig.engine.loadError = new Error("Failed to load model");
+    await said(rig, "and again");
+    expect(sink.hints).toEqual([{ kind: "turn-error", errorClass: "load" }]);
   });
 
   it("her brain failing to load sends turn-error with its fixed class", async () => {

@@ -586,12 +586,21 @@ function callsInOrder(
 }
 
 /**
+ * A server's own words for a prompt too long for its context: the managed llama-server's HTTP 400
+ * body, and the OpenAI-style wording. Kept out of `isContextOverflow`, which also decides the error
+ * words he is shown.
+ */
+const SERVER_CONTEXT_OVERFLOW =
+  /exceed_context_size_error|exceeds the available context size|context_length_exceeded|maximum context length/;
+
+/**
  * Whether a turn's error may be her brain failing, for self-repair. A conversation too long to
  * hold, a policy block and a refused model off this machine are not breakage.
  */
 function mayBeHerBrain(error: unknown): boolean {
   return !(
     isContextOverflow(error) ||
+    SERVER_CONTEXT_OVERFLOW.test(error instanceof Error ? error.message : String(error)) ||
     error instanceof DataRoutingPolicyViolationError ||
     error instanceof EscalationRefusedError ||
     error instanceof OffMachineRefusedError
