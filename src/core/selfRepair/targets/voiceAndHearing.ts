@@ -6,6 +6,7 @@
 
 import { resampleLinear } from "../../voiceWav.ts";
 import type { RepairClock } from "../clock.ts";
+import { waitUntil } from "../gates.ts";
 import type { ErrorClass } from "../signature.ts";
 import type { ProbeResult, RepairFix, RepairTarget } from "../supervisor.ts";
 
@@ -34,6 +35,8 @@ export interface HearingRepairApi {
 }
 
 const REBUILD_LATER_WAIT_MS = 30_000;
+/** How often a rebuild waiting for the part to fall quiet looks again. */
+const IN_USE_RECHECK_MS = 1_000;
 const VERIFY_TIMEOUT_MS = 60_000;
 const MIN_RMS = 0.01;
 const MIN_SECONDS = 0.3;
@@ -66,11 +69,26 @@ function probeOf(
   return { state: "broken", errorClass: lastErrorClass() ?? "other" };
 }
 
+/** The target's own `inUse`, read live: a host may add it after the target is made. */
+function targetInUse(target: RepairTarget): boolean {
+  return target.inUse?.() === true;
+}
+
+/**
+ * `inUse` is read when the rebuild is about to run, not only at the supervisor's gate: a sentence
+ * or his speech that began since (during the link's round trips, or the 30 s wait) is never cut
+ * off. A stopped job's wait ends with its signal, and then nothing is rebuilt.
+ */
 function rebuildFixes(
   rebuild: () => Promise<void>,
   clock: RepairClock,
   gpu: () => boolean,
+  inUse: () => boolean,
 ): RepairFix[] {
+  const rebuildWhenQuiet = async (signal: AbortSignal): Promise<void> => {
+    if (!(await waitUntil(() => !inUse(), clock, signal, IN_USE_RECHECK_MS))) return;
+    await rebuild();
+  };
   return [
     {
       id: "rebuild",
@@ -78,7 +96,7 @@ function rebuildFixes(
         return gpu();
       },
       restartType: true,
-      run: () => rebuild(),
+      run: (signal) => rebuildWhenQuiet(signal),
     },
     {
       id: "rebuild-later",
@@ -89,7 +107,7 @@ function rebuildFixes(
       run: async (signal) => {
         await clock.sleep(REBUILD_LATER_WAIT_MS, signal);
         if (signal.aborted) return;
-        await rebuild();
+        await rebuildWhenQuiet(signal);
       },
     },
   ];
@@ -101,11 +119,16 @@ export function voiceTarget(
   clock: RepairClock,
 ): RepairTarget {
   const usesGpu = (): boolean => api.usesGpu?.() === true;
-  return {
+  const target: RepairTarget = {
     id: { kind: "voice", host },
     probe: () => Promise.resolve(probeOf(api.state(), () => api.lastErrorClass())),
     fixes(): readonly RepairFix[] {
-      const fixes = rebuildFixes(() => api.rebuild(), clock, usesGpu);
+      const fixes = rebuildFixes(
+        () => api.rebuild(),
+        clock,
+        usesGpu,
+        () => targetInUse(target),
+      );
       const fallback = api.cpuFallback;
       if (fallback) {
         fixes.push({
@@ -135,6 +158,7 @@ export function voiceTarget(
     verifyTimeoutMs: VERIFY_TIMEOUT_MS,
     voiceOrHearing: true,
   };
+  return target;
 }
 
 export function hearingTarget(
@@ -154,7 +178,7 @@ export function hearingTarget(
       return null;
     }
   };
-  return {
+  const target: RepairTarget = {
     id: { kind: "hearing", host },
     probe: () => Promise.resolve(probeOf(api.state(), () => api.lastErrorClass())),
     fixes: () =>
@@ -162,6 +186,7 @@ export function hearingTarget(
         () => api.rebuild(),
         clock,
         () => false,
+        () => targetInUse(target),
       ),
     async verify() {
       const spoken = await phrase();
@@ -194,4 +219,5 @@ export function hearingTarget(
     verifyTimeoutMs: VERIFY_TIMEOUT_MS,
     voiceOrHearing: true,
   };
+  return target;
 }

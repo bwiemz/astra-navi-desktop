@@ -779,6 +779,12 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   let resumeListening = false;
   /** Repair checks (the test phrase made or heard) running now: a rebuild would cut them off. */
   let repairChecks = 0;
+  /** Bumped by each listening or mic choice of his, so a repair can tell one came. */
+  let listenChoices = 0;
+  /** Listening paused while the voice is rebuilt, to come back after: still his listening. */
+  let pausedForRebuild = false;
+  /** A reply is being written (from "thinking" to the next status): gaps in it are not silence. */
+  let replyOpen = false;
   const voicedGraceMs = Math.max(
     VOICED_FILLER_GRACE_MS,
     Math.round(deps.voicedFillerGraceMs ?? VOICED_FILLER_GRACE_MS),
@@ -1495,8 +1501,15 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     }
   }
 
+  /** His choice: listening on or off. A repair never undoes it. */
   function setListening(on: boolean): void {
+    listenChoices += 1;
     resumeListening = false;
+    pausedForRebuild = false;
+    applyListening(on);
+  }
+
+  function applyListening(on: boolean): void {
     if (on && micMuted) {
       micMuted = false;
       listeningBeforeMicMute = false;
@@ -1504,7 +1517,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     if (!listener || !speaker || on === listening) return;
     if (rebuildingVoice && on) {
       // Asked for while the voice is being swapped: do it once the swap is done.
-      void voiceRebuild.then(() => setListening(true));
+      void voiceRebuild.then(() => applyListening(true));
       return;
     }
     listening = on;
@@ -1528,6 +1541,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       tellVoiceNeedsDownload(error.keys);
     });
     const ears = listener;
+    const choices = listenChoices;
     let earsFailed = false;
     const warmEars = listener.warm().catch((error: unknown) => {
       earsFailed = true;
@@ -1546,6 +1560,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         }
       })
       .catch((error: unknown) => {
+        // Still wanted only if he has not chosen since this start (off, or the mic muted).
+        const stillWanted = listening && choices === listenChoices;
         listening = false;
         sendVoice({ type: "state", state: "off" });
         sendVoice({
@@ -1554,7 +1570,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         });
         // Not one being swapped out: listening stopped because a part broke, not because he chose.
         if (listener === ears && !rebuildingVoice && !isBenignFailure(error)) {
-          resumeListening = true;
+          if (stillWanted) resumeListening = true;
           noteRepairError(earsFailed ? "hearing-error" : "voice-error", error);
         }
       });
@@ -1754,10 +1770,15 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     listener = ears;
   }
 
-  async function rebuildVoice(): Promise<void> {
+  /** `byRepair`: her self-repair asked for it, so his listening or mic choice made meanwhile stands. */
+  async function rebuildVoice(byRepair: boolean): Promise<void> {
     const wasListening = listening;
+    const choices = listenChoices;
     const prevWasOnnx = voiceBackend instanceof OnnxVoice;
-    if (wasListening) setListening(false);
+    if (wasListening) {
+      applyListening(false);
+      pausedForRebuild = byRepair;
+    }
     stopSpeaking();
     rebuildingVoice = true;
     try {
@@ -1769,13 +1790,19 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       }
     } finally {
       rebuildingVoice = false;
+      pausedForRebuild = false;
     }
-    if (wasListening) setListening(true);
+    // A repair's rebuild never undoes his mute or his "stop listening" made while it ran.
+    if (wasListening && (!byRepair || choices === listenChoices)) applyListening(true);
   }
 
   /** Builds the voice and the listener for the current settings, replacing any earlier ones. */
   function createVoice(): Promise<void> {
-    voiceRebuild = voiceRebuild.catch(() => undefined).then(rebuildVoice);
+    return queueRebuild(false);
+  }
+
+  function queueRebuild(byRepair: boolean): Promise<void> {
+    voiceRebuild = voiceRebuild.catch(() => undefined).then(() => rebuildVoice(byRepair));
     return voiceRebuild;
   }
 
@@ -1805,9 +1832,15 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       }
     }
     if (typeof state.mic === "boolean") {
+      if (state.mic !== micMuted) {
+        // His mic choice: a repair must not undo it, nor bring back listening that broke before.
+        listenChoices += 1;
+        resumeListening = false;
+      }
       if (state.mic && !micMuted) {
         micMuted = true;
-        listeningBeforeMicMute = listening;
+        // Listening paused for a rebuild is still his listening: unmuting brings it back.
+        listeningBeforeMicMute = listening || pausedForRebuild;
         if (listening) {
           listening = false;
           listener?.reset();
@@ -1876,6 +1909,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           }
           interruptedForCurrentSpeech = false;
           hasEmittedAudioForTurn = false;
+          replyOpen = true;
           stopSpeaking(); // a new reply replaces whatever she was still saying
           const policy = deps.config.value.voice.speak;
           const hushedProactive = callHushingSignalState.active && event.initiated;
@@ -1907,6 +1941,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
             scheduleVoicedActivityFiller();
           }
         } else {
+          replyOpen = false;
           cancelVoicedActivityFiller();
           pendingPermissionIds.clear();
           if (speakThisReply) speaker?.end();
@@ -2063,13 +2098,17 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   /** One `createVoice` rebuilds the voice and the listener together, so both repairs use it. */
   async function repairRebuild(): Promise<void> {
     const wanted = listening || resumeListening;
+    const choices = listenChoices;
     try {
-      await createVoice();
-      // Listening stopped only because it broke: back on, unless he has muted the mic since.
-      if (resumeListening && !micMuted) setListening(true);
+      await queueRebuild(true);
+      // Listening stopped only because it broke: back on. A choice of his since cleared this.
+      if (resumeListening && !micMuted) {
+        resumeListening = false;
+        applyListening(true);
+      }
     } catch (error) {
-      // A rebuild that failed midway left listening off: still wanted, so a good one restores it.
-      if (wanted && !listening && !micMuted) resumeListening = true;
+      // A rebuild that failed midway left listening off: still wanted, unless he chose since.
+      if (wanted && choices === listenChoices && !listening && !micMuted) resumeListening = true;
       throw error;
     } finally {
       // Her gaze follows the state events: after a rebuild, done or cut short, a fresh one lets
@@ -2135,7 +2174,12 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       lastErrorClass: () => hearingErrorClass,
     },
     inUse: () =>
-      repairChecks > 0 || speakerPlaying || speaker?.quiet === false || listener?.busy() === true,
+      repairChecks > 0 ||
+      speakerPlaying ||
+      speaker?.quiet === false ||
+      // A spoken reply still being written: a rebuild in a gap would leave the rest unspoken.
+      (replyOpen && speakThisReply) ||
+      listener?.busy() === true,
   };
 
   return {

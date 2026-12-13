@@ -818,6 +818,154 @@ describe("the desktop voice controller's repair API", () => {
     expect(v.backends).toHaveLength(2);
   });
 
+  it("a job's rebuild-later attempt, past the gate, waits while she speaks and rebuilds once she stops", async () => {
+    // The first rebuild does not help (the next engine fails too), so the job reaches attempt 2.
+    const v = await realVoice([{ fails: ENGINE_DIED }, { fails: ENGINE_DIED }, {}]);
+    v.controller.speaker()?.say("Hello there.");
+    await drive(
+      v.clock,
+      v.link.recorded((r) => r.t === "attempt-start" && r.n === 2),
+    );
+    expect(v.link.records.find((r) => r.t === "attempt-start" && r.n === 2)).toMatchObject({
+      fix: "rebuild-later",
+    });
+    expect(v.backends).toHaveLength(2);
+    // She starts speaking during its 30 s wait: the gate is already behind it.
+    v.controller.setSpeakerPlaying(true);
+    await pass(v.clock, 90_000);
+    expect(v.backends).toHaveLength(2);
+    v.controller.setSpeakerPlaying(false);
+    const end = await drive(v.clock, v.link.recorded(isT("job-end")));
+    expect(end).toMatchObject({ outcome: "fixed", fixThatWorked: "rebuild-later" });
+    expect(v.backends).toHaveLength(3);
+  });
+
+  it("a gap in a spoken reply still being written is in use: a rebuild waits for the reply to end", async () => {
+    const v = await realVoice([{ fails: ENGINE_DIED }, {}]);
+    expect(v.controller.repair.inUse()).toBe(false);
+    v.controller.onBrainEvent({
+      type: "status",
+      state: "thinking",
+      spoken: true,
+      initiated: false,
+    });
+    // Nothing queued, nothing playing: a gap (the cold-KV wait, a tool call), not silence.
+    expect(v.controller.speaker()?.quiet).toBe(true);
+    expect(v.controller.repair.inUse()).toBe(true);
+    v.controller.speaker()?.say("Hello there.");
+    await v.link.recorded(isT("job-start"));
+    await pass(v.clock, 30_000);
+    expect(v.backends).toHaveLength(1);
+    expect(v.link.records.filter(isT("attempt-start"))).toEqual([]);
+    v.controller.onBrainEvent({ type: "status", state: "idle" });
+    expect(v.controller.repair.inUse()).toBe(false);
+    const end = await drive(v.clock, v.link.recorded(isT("job-end")));
+    expect(end).toMatchObject({ outcome: "fixed" });
+    expect(v.backends).toHaveLength(2);
+  });
+
+  it("a mic mute made during a repair's rebuild survives it, and unmuting brings his listening back", async () => {
+    vi.spyOn(Listener.prototype, "modelsMissing").mockReturnValue([]);
+    vi.spyOn(Listener.prototype, "warm").mockResolvedValue(undefined);
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const v = await realVoice([{ disposeGate: gate }, {}]);
+    await v.host.stop();
+    v.controller.setListening(true);
+    await v.nextSent((e) => e.type === "state" && e.state === "listening");
+    const rebuilt = v.controller.repair.voice.rebuild();
+    const first = v.backends[0];
+    if (first === undefined) throw new Error("no engine was built");
+    await first.disposed;
+    v.controller.setMuted({ mic: true });
+    release();
+    await rebuilt;
+    expect(v.controller.muteState().mic).toBe(true);
+    expect(v.controller.listening()).toBe(false);
+    v.controller.setMuted({ mic: false });
+    expect(v.controller.listening()).toBe(true);
+  });
+
+  it("a rebuild he caused (not a repair) keeps today's behaviour: a mute made meanwhile is undone", async () => {
+    vi.spyOn(Listener.prototype, "modelsMissing").mockReturnValue([]);
+    vi.spyOn(Listener.prototype, "warm").mockResolvedValue(undefined);
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const v = await realVoice([{ disposeGate: gate }, {}]);
+    await v.host.stop();
+    v.controller.setListening(true);
+    await v.nextSent((e) => e.type === "state" && e.state === "listening");
+    const rebuilt = v.controller.createVoice();
+    const first = v.backends[0];
+    if (first === undefined) throw new Error("no engine was built");
+    await first.disposed;
+    v.controller.setMuted({ mic: true });
+    release();
+    await rebuilt;
+    expect(v.controller.muteState().mic).toBe(false);
+    expect(v.controller.listening()).toBe(true);
+  });
+
+  it("listening he turns off during a repair's rebuild that fails stays off after the next good one", async () => {
+    vi.spyOn(Listener.prototype, "modelsMissing").mockReturnValue([]);
+    vi.spyOn(Listener.prototype, "warm").mockResolvedValue(undefined);
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let builds = 0;
+    const built: TestBackend[] = [];
+    const v = await realVoice([], {
+      backend: () => {
+        builds += 1;
+        if (builds === 2) throw new Error("the voice engine would not start");
+        const backend = testBackend(builds === 1 ? { disposeGate: gate } : {});
+        built.push(backend);
+        return backend;
+      },
+    });
+    await v.host.stop();
+    v.controller.setListening(true);
+    await v.nextSent((e) => e.type === "state" && e.state === "listening");
+    const failing = v.controller.repair.voice.rebuild();
+    const first = built[0];
+    if (first === undefined) throw new Error("no engine was built");
+    await first.disposed;
+    v.controller.setListening(false);
+    release();
+    await expect(failing).rejects.toThrow("would not start");
+    expect(v.controller.repair.hearing.state()).toBe("off");
+    await v.controller.repair.voice.rebuild();
+    expect(v.controller.listening()).toBe(false);
+  });
+
+  it("a listening start that fails after he turned listening off does not come back with a repair", async () => {
+    vi.spyOn(Listener.prototype, "modelsMissing").mockReturnValue([]);
+    let fail: (error: Error) => void = () => undefined;
+    vi.spyOn(Listener.prototype, "warm")
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((_, reject) => {
+            fail = reject;
+          }),
+      )
+      .mockResolvedValue(undefined);
+    const v = await realVoice([{}]);
+    await v.host.stop();
+    v.controller.setListening(true);
+    v.controller.setListening(false);
+    fail(new Error("could not load the speech model"));
+    await v.nextSent((e) => e.type === "error" && e.message.startsWith("Voice could not start"));
+    await flush();
+    expect(v.controller.repair.hearing.state()).toBe("off");
+    await v.controller.repair.hearing.rebuild();
+    expect(v.controller.listening()).toBe(false);
+  });
+
   it("never rebuilds while his speech is being captured", async () => {
     vi.spyOn(Listener.prototype, "warm").mockResolvedValue(undefined);
     const v = await realVoice([{ fails: ENGINE_DIED }, {}]);

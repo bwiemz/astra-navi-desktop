@@ -306,6 +306,66 @@ describe("voiceTarget", () => {
     expect(api.calls).toEqual(["rebuild"]);
   });
 
+  it("rebuild-later whose part is in use when the 30 s end waits, and rebuilds only once it is free", async () => {
+    const clock = new FakeRepairClock();
+    const api = fakeVoiceApi();
+    const t = voiceTarget("desktop", api, clock);
+    let busy = false;
+    // As a host adds it, after the target is made: read when the rebuild is about to run.
+    t.inUse = () => busy;
+    const later = t.fixes().find((f) => f.id === "rebuild-later");
+    let done = false;
+    const run = later?.run(new AbortController().signal).then(() => {
+      done = true;
+    });
+    await clock.advance(20_000);
+    busy = true; // a sentence begins during the wait
+    await clock.advance(10_000);
+    await clock.advance(60_000);
+    expect(api.calls).toEqual([]);
+    expect(done).toBe(false);
+    busy = false;
+    await clock.advance(1_000);
+    await run;
+    expect(api.calls).toEqual(["rebuild"]);
+  });
+
+  it("rebuild also waits while the part is in use when it is about to run", async () => {
+    const clock = new FakeRepairClock();
+    const api = fakeVoiceApi();
+    const t = voiceTarget("desktop", api, clock);
+    let busy = true;
+    t.inUse = () => busy;
+    const run = t
+      .fixes()
+      .find((f) => f.id === "rebuild")
+      ?.run(new AbortController().signal);
+    await clock.advance(10_000);
+    expect(api.calls).toEqual([]);
+    busy = false;
+    await clock.advance(1_000);
+    await run;
+    expect(api.calls).toEqual(["rebuild"]);
+  });
+
+  it("a stopped job's wait for a quiet part ends with its signal, and nothing is rebuilt", async () => {
+    const clock = new FakeRepairClock();
+    const api = fakeVoiceApi();
+    const t = voiceTarget("desktop", api, clock);
+    t.inUse = () => true;
+    const stop = new AbortController();
+    const run = t
+      .fixes()
+      .find((f) => f.id === "rebuild-later")
+      ?.run(stop.signal);
+    await clock.advance(40_000);
+    stop.abort();
+    // Settles on the abort alone: the clock does not move.
+    await run;
+    expect(api.calls).toEqual([]);
+    expect(clock.pendingSleeps()).toBe(0);
+  });
+
   it("probe maps the states", async () => {
     let state: "off" | "ok" | "broken" = "off";
     let cls: ErrorClass | null = null;
@@ -354,6 +414,25 @@ describe("hearingTarget", () => {
     expect(t.voiceOrHearing).toBe(true);
     expect(t.verifyTimeoutMs).toBe(60_000);
     expect(t.verifyUsesGpu).toBe(false);
+  });
+
+  it("rebuild-later waits while the listener is in use when the 30 s end, then rebuilds", async () => {
+    const clock = new FakeRepairClock();
+    const hearing = fakeHearingApi(() => Promise.resolve(""));
+    const t = hearingTarget("desktop", hearing, clock);
+    let busy = true; // his speech is being captured
+    t.inUse = () => busy;
+    const run = t
+      .fixes()
+      .find((f) => f.id === "rebuild-later")
+      ?.run(new AbortController().signal);
+    await clock.advance(30_000);
+    await clock.advance(30_000);
+    expect(hearing.calls).toEqual([]);
+    busy = false;
+    await clock.advance(1_000);
+    await run;
+    expect(hearing.calls).toEqual(["rebuild"]);
   });
 
   it("round trip resamples the phrase to 16 kHz and matches a whole word, ignoring case", async () => {
