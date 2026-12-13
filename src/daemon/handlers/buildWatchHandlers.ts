@@ -172,7 +172,8 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlerDeps): BuildWatc
       await record.approveRoot(projectDir);
       await record.approveUbtLog();
     },
-    watch: (subject) => running().supervisor.watch({ subject }),
+    watch: (subject, until) =>
+      running().supervisor.watch({ subject, ...(until === undefined ? {} : { until }) }),
     list: () => supervisor?.list() ?? [],
     cancel: async (idOrName) =>
       supervisor ? supervisor.cancel(idOrName) : { ok: false, reason: "none", names: [] },

@@ -31,6 +31,7 @@ import { branchLabel, readGitBranch } from "./gitBranch.ts";
 import type { ShipEvent } from "./initiative.ts";
 import type { SetNextDecisionInput, UpsertInboxTaskInput } from "./missionInbox.ts";
 import { readUbtLogFile, sameProjectPath, type UbtRun } from "./ubtLog.ts";
+import { deadlineWords, parseWatchUntil } from "./watchDeadline.ts";
 import {
   findLatestUnrealBuildLog,
   MAX_UNREAL_LOG_TAIL_BYTES,
@@ -92,7 +93,7 @@ export type WatchStartOutcome =
       lastBuild?: WatchResultRecord;
       promise: string;
     }
-  | { ok: false; reason: "cap" | "no_source"; message: string };
+  | { ok: false; reason: "cap" | "no_source" | "deadline"; message: string };
 
 /** `names`: the matching watches when ambiguous; for `none`, the watches there are. */
 export type WatchCancelOutcome =
@@ -115,6 +116,8 @@ export interface WatchSummary {
   branch: string;
   status: Commitment["status"];
   endsAt: string;
+  /** The end Captain gave, if any (ISO). */
+  deadline?: string;
   promise: string;
   last?: WatchResultRecord;
 }
@@ -236,7 +239,12 @@ export class BuildWatchSupervisor {
     await this.ledger.flush();
   }
 
-  watch(input: { subject: CommitmentSubject; endsAt?: Date }): Promise<WatchStartOutcome> {
+  /** `until`: Captain's words for the end; read against this supervisor's clock. */
+  watch(input: {
+    subject: CommitmentSubject;
+    endsAt?: Date;
+    until?: string;
+  }): Promise<WatchStartOutcome> {
     return this.enqueue(() => this.startWatch(input));
   }
 
@@ -267,6 +275,7 @@ export class BuildWatchSupervisor {
       branch: this.branchOf(c),
       status: c.status,
       endsAt: c.endsAt,
+      ...(c.deadline === undefined ? {} : { deadline: c.deadline }),
       promise: c.promise,
       ...(c.last ? { last: c.last } : {}),
     }));
@@ -278,7 +287,7 @@ export class BuildWatchSupervisor {
     return active
       .map(
         (c) =>
-          `I'm watching the ${c.subject.projectName} build${onBranch(this.branchOf(c))} until ${clockTime(Date.parse(c.endsAt))}.`,
+          `I'm watching the ${c.subject.projectName} build${onBranch(this.branchOf(c))} until ${clockTime(Date.parse(c.endsAt))}${c.deadline === undefined ? "" : " (your deadline)"}.`,
       )
       .join(" ");
   }
@@ -446,9 +455,16 @@ export class BuildWatchSupervisor {
   private async startWatch(input: {
     subject: CommitmentSubject;
     endsAt?: Date;
+    until?: string;
   }): Promise<WatchStartOutcome> {
     const { subject } = input;
     const now = this.now();
+    let deadline: Date | undefined;
+    if (input.until !== undefined) {
+      const parsed = parseWatchUntil(input.until, new Date(now));
+      if (!parsed.ok) return { ok: false, reason: "deadline", message: parsed.message };
+      deadline = parsed.at;
+    }
     const editor = await isDirectory(subject.logsDir);
     const ubt = this.ledger.ubtLogApproved() && (await this.anyUbtFolder());
     if (!editor && !ubt) {
@@ -462,9 +478,12 @@ export class BuildWatchSupervisor {
     if (editor) sources.push("editor");
     if (ubt) sources.push("ubt");
     const branch = await this.readBranch(subject.projectDir);
-    const endsAt = input.endsAt ?? new Date(now + DEFAULT_WATCH_LIFETIME_MS);
+    const endsAt = deadline ?? input.endsAt ?? new Date(now + DEFAULT_WATCH_LIFETIME_MS);
     const words = editor && ubt ? SOURCE_WORDS.both : ubt ? SOURCE_WORDS.ubt : SOURCE_WORDS.editor;
-    const promise = `Watching the ${subject.projectName} build${onBranch(branch)}: ${words}. It ends by itself at ${clockTime(endsAt.getTime())}.`;
+    const ending = deadline
+      ? `I'll watch ${deadlineWords(deadline, new Date(now))}.`
+      : `It ends by itself at ${clockTime(endsAt.getTime())}.`;
+    const promise = `Watching the ${subject.projectName} build${onBranch(branch)}: ${words}. ${ending}`;
     const seen = await this.editorLogsNow(subject, branch);
     // The editor build already in the logs is known from the start, so a restart never takes
     // it for one that ran while she was off.
@@ -473,6 +492,7 @@ export class BuildWatchSupervisor {
       subject,
       promise,
       endsAt,
+      ...(deadline ? { deadline } : {}),
       policy: toRecord({ ...initialPolicyState(), ...(knownRuns.length > 0 ? { knownRuns } : {}) }),
     });
     if (!started.ok) {

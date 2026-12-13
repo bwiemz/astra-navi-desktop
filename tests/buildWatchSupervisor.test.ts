@@ -271,9 +271,15 @@ async function writeUbtLog(path: string, lines: string[], mtimeMs: number): Prom
 async function startWatching(
   h: Harness,
   subject: CommitmentSubject,
-  endsAt?: Date,
+  given: { endsAt?: Date; until?: string } | Date = {},
 ): Promise<string> {
-  const outcome = await h.sup.watch({ subject, ...(endsAt ? { endsAt } : {}) });
+  // A bare Date is the end the older tests give.
+  const { endsAt, until } = given instanceof Date ? { endsAt: given, until: undefined } : given;
+  const outcome = await h.sup.watch({
+    subject,
+    ...(endsAt ? { endsAt } : {}),
+    ...(until === undefined ? {} : { until }),
+  });
   if (!outcome.ok) throw new Error(`watch refused: ${outcome.message}`);
   return outcome.commitment.id;
 }
@@ -707,6 +713,62 @@ describe("BuildWatchSupervisor", () => {
       promise: `Watching the Comet build on release: builds from Rider or Visual Studio. It ends by itself at ${clock(endsAt)}.`,
     });
     expect(outcome).not.toHaveProperty("lastBuild");
+  });
+
+  it('a watch given "until 18:00" ends at 18:00 with the end line, told when free', async () => {
+    const at17 = new Date(2026, 11, 11, 17, 0).getTime();
+    const h = await harness({ now: at17, interruptible: true });
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+    const id = await startWatching(h, orbit, { until: "18:00" });
+    const watch = h.ledger.get(id);
+    expect(watch?.endsAt).toBe(new Date(2026, 11, 11, 18, 0).toISOString());
+    expect(watch?.deadline).toBe(watch?.endsAt);
+    expect(watch?.promise).toMatch(/I'll watch until 18:00\.$/);
+    expect(h.sup.describe()).toBe(
+      "I'm watching the Orbit build on main until 18:00 (your deadline).",
+    );
+    expect(h.sup.list()[0]?.deadline).toBe(watch?.endsAt);
+
+    h.time.now = new Date(2026, 11, 11, 18, 5).getTime();
+    await h.sup.tick();
+
+    expect(h.raise).toHaveBeenCalledTimes(1);
+    expect(h.raise.mock.calls[0]?.[0].text).toMatch(/stopped watching/);
+    expect(h.ledger.get(id)).toMatchObject({ status: "ended", endReason: "deadline" });
+  });
+
+  it("refuses an unclear until and records nothing", async () => {
+    const h = await harness();
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+
+    const outcome = await h.sup.watch({ subject: orbit, until: "when it feels right" });
+
+    expect(outcome).toMatchObject({ ok: false, reason: "deadline" });
+    expect(h.ledger.list()).toEqual([]);
+  });
+
+  it("ends a watch whose deadline passed while the daemon was down, in the digest", async () => {
+    const root = await tempRoot();
+    const at17 = new Date(2026, 11, 11, 17, 0).getTime();
+    const before = await harness({ root, now: at17 });
+    const orbit = await makeProject(root, "Orbit");
+    await before.sup.start();
+    const id = await startWatching(before, orbit, { until: "18:00" });
+    await before.sup.stop();
+
+    const after = await harness({
+      root,
+      ledgerFile: before.ledgerFile,
+      now: new Date(2026, 11, 11, 19, 0).getTime(),
+    });
+    await after.sup.start();
+
+    expect(after.holdInDigest).toHaveBeenCalledTimes(1);
+    expect(after.holdInDigest.mock.calls[0]?.[0].text).toMatch(/stopped watching/);
+    expect(after.raise).not.toHaveBeenCalled();
+    expect(after.ledger.get(id)).toMatchObject({ status: "ended", endReason: "deadline" });
   });
 
   it("resumes after a restart and closes overdue watches", async () => {

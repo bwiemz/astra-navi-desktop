@@ -184,14 +184,19 @@ export class CommitmentLedger {
     subject: CommitmentSubject;
     promise: string;
     endsAt?: Date;
+    /** The end Captain gave; it is the watch's end, and stays apart from the 12-hour default. */
+    deadline?: Date;
     policy: Record<string, unknown>;
   }): Promise<
     { ok: true; commitment: Commitment; updated: boolean } | { ok: false; reason: "cap" }
   > {
     const now = this.now();
     const endsAt = (
-      input.endsAt ?? new Date(now.getTime() + DEFAULT_WATCH_LIFETIME_MS)
+      input.deadline ??
+      input.endsAt ??
+      new Date(now.getTime() + DEFAULT_WATCH_LIFETIME_MS)
     ).toISOString();
+    const deadline = input.deadline?.toISOString();
     const existing = this.commitments.find(
       (c) =>
         c.status !== "ended" &&
@@ -199,6 +204,8 @@ export class CommitmentLedger {
     );
     if (existing) {
       existing.endsAt = endsAt;
+      if (deadline === undefined) delete existing.deadline;
+      else existing.deadline = deadline;
       existing.promise = input.promise;
       await this.persist();
       return { ok: true, commitment: copyOf(existing), updated: true };
@@ -211,6 +218,7 @@ export class CommitmentLedger {
       status: "watching",
       createdAt: now.toISOString(),
       endsAt,
+      ...(deadline === undefined ? {} : { deadline }),
       promise: input.promise,
       subject: { ...input.subject },
       history: [],
