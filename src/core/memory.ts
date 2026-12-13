@@ -1914,6 +1914,18 @@ export class MemoryStore {
           ? tags.filter((t) => t !== "learned")
           : tags;
       existing.tags = [...new Set([...existing.tags, ...nextTags])];
+      // His own words matching a held guess confirm it: it is his now, and the question is settled.
+      if (
+        existing.heldForReview === true &&
+        input.heldForReview !== true &&
+        provenanceClass === "owner_direct"
+      ) {
+        delete existing.heldForReview;
+        existing.provenanceClass = "owner_direct";
+        if (existing.reviewNeeded?.code === "inferred_vs_owner") {
+          this.clearReviewBetween(existing.id, [...existing.reviewNeeded.conflictsWith]);
+        }
+      }
       if (input.points && input.points.length > 0 && existing.points.length === 0) {
         existing.points = input.points.map((p) => oneLine(p).slice(0, MAX_POINT_CHARS)).filter(Boolean).slice(0, MAX_POINTS);
       }
@@ -2437,6 +2449,8 @@ export class MemoryStore {
     memory.validUntil = at;
     memory.invalidatedByEpisodeId = options.episodeId ?? null;
     memory.updatedAt = at;
+    // A closed note is not waiting on him; if it comes back it must not come back hidden.
+    delete memory.heldForReview;
 
     const touchedEdges: BiTemporalEdge[] = [];
     for (const edge of this.edges) {
@@ -2799,21 +2813,31 @@ export class MemoryStore {
     this.assertWritable();
     if (this.rules.some((r) => r.id === oldId)) return { outcome: "refused", reason: "owner_rule" };
     const old = this.memories.find((m) => m.id === oldId);
-    if (!old || (old.validUntil ?? null) !== null) return { outcome: "refused", reason: "unknown" };
+    if (!old || (old.validUntil ?? null) !== null || isHeldForReview(old)) {
+      return { outcome: "refused", reason: "unknown" };
+    }
     if (isUntrustedOrLocalOnlyMemory(old)) return { outcome: "refused", reason: "untrusted" };
     if (old.kind !== input.kind) return { outcome: "refused", reason: "unrelated" };
-    if (oneLine(input.text) === old.text) return { outcome: "refused", reason: "same" };
+    if (input.namespace !== undefined && input.namespace !== old.namespace) {
+      return { outcome: "refused", reason: "unrelated" };
+    }
+    if (normalize(oneLine(input.text)) === normalize(old.text)) {
+      return { outcome: "refused", reason: "same" };
+    }
     const related =
       options.relatedByMeaning === true ||
       sharedWordShare(old.text, input.text, options.addressTerms ?? ["Captain"]) >= RELATED_SHARE;
     if (!related) return { outcome: "refused", reason: "unrelated" };
 
-    const inputIsTold = inferProvenanceClass({ ...input, tags: input.tags ?? [] }) === "owner_direct";
+    const inputIsTold = resolveIncomingProvenance(input) === "owner_direct";
     if (isProtectedNote(old) && !inputIsTold) {
-      const held = await this.holdConflictingGuess(input, oldId);
+      const held = await this.holdConflictingGuess(
+        { ...input, namespace: input.namespace ?? old.namespace },
+        oldId,
+      );
       return { outcome: "held", memory: held, keptId: oldId };
     }
-    const { memory } = await this.save(input);
+    const { memory } = await this.save({ ...input, namespace: input.namespace ?? old.namespace });
     if (memory.id === oldId) return { outcome: "refused", reason: "same" };
     const how: SetAsideReason = inputIsTold ? "replaced_by_owner" : "superseded";
     await this.invalidateFact(oldId, {
@@ -3432,6 +3456,8 @@ export class MemoryStore {
     }
     memory.source = "user-edited";
     memory.provenanceClass = "owner_direct";
+    // He has decided what this note says; it is no longer held back.
+    delete memory.heldForReview;
     if (options.reason !== undefined) {
       memory.reason = nextReason;
     } else if (!memory.reason) {
@@ -3543,10 +3569,12 @@ export class MemoryStore {
     const queryTokens = meaningfulTokens(query);
     if (queryTokens.length === 0) return [];
 
-    const docs = this.scoped(namespace).map((memory) => ({
-      memory,
-      tokens: tokenize(searchableText(memory)),
-    }));
+    const docs = this.scoped(namespace)
+      .filter((memory) => !isHeldForReview(memory))
+      .map((memory) => ({
+        memory,
+        tokens: tokenize(searchableText(memory)),
+      }));
     const docCount = docs.length;
     const now = Date.now();
     // How rare each query word is, counted once per search on its first match. Counting it again
