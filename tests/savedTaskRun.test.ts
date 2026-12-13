@@ -880,8 +880,8 @@ describe("the result carries what the preview showed (9j P3)", () => {
       if (!out.ran) throw new Error(out.reason);
       const text = describeSavedTaskRun(wf, out.result, out.previews);
       const lines = text.split("\n");
-      expect(lines[1]).not.toContain("preview");
-      expect(lines[2]).toContain("done — the preview had shown 107 items, 41.3 GB");
+      expect(lines[1]).not.toContain("listing showed");
+      expect(lines[2]).toContain("done — it acted on what the listing showed: 107 items, 41.3 GB");
       expect(text.length).toBeLessThanOrEqual(1500);
     },
   );
@@ -896,8 +896,24 @@ describe("the result carries what the preview showed (9j P3)", () => {
       stepResults: [{ stepId: "s0", index: 0, repaired: false, ok: true, output: "removed" }],
     } as unknown as Parameters<typeof describeSavedTaskRun>[1];
     const text = describeSavedTaskRun(spec, result, new Map([["s0", "3 items, 30 B"]]));
-    expect(text).toContain("1. run_command: done — the preview had shown 3 items, 30 B; removed");
+    expect(text).toContain(
+      "1. run_command: done — it acted on what the listing showed: 3 items, 30 B; removed",
+    );
   });
+
+  // On Windows the gate reads this local POSIX listing by cmd.exe rules and asks first, by design.
+  it.skipIf(process.platform === "win32")(
+    "never calls a local cleanup that went ahead a preview (K1)",
+    async () => {
+      const wf = await savedCleanup();
+      const out = await runSavedTask(wf, { folder }, deps());
+      if (!out.ran) throw new Error(out.reason);
+      expect(deletions()).toHaveLength(1);
+      const text = describeSavedTaskRun(wf, out.result, out.previews);
+      expect(text).toContain("it acted on what the listing showed: 3 items");
+      expect(text).not.toMatch(/preview/i);
+    },
+  );
 });
 
 describe("a step that changes something is never approved as only looking (C1)", () => {

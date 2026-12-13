@@ -655,7 +655,7 @@ describe("re-running a saved task through the brain", () => {
     async () => {
       const { result } = await saveThenRerun("0 failed, 3 passed");
       expect(result).toBe(
-        'Ran the saved task "Tidy tmp": 1 of 1 steps done.\n1. run_command: done — the preview had shown 1 item; 0 failed, 3 passed',
+        'Ran the saved task "Tidy tmp": 1 of 1 steps done.\n1. run_command: done — it acted on what the listing showed: 1 item; 0 failed, 3 passed',
       );
       expect(result).not.toContain("revisions");
       expect(looksLikeFailedResult(result)).toBe(false);

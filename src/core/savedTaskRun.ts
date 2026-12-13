@@ -408,12 +408,14 @@ export function describeSavedTaskRun(
       step.ok ? (step.output ?? "") : (step.reason ?? step.output ?? ""),
       MAX_STEP_OUTPUT_CHARS,
     );
-    // What the preview showed is what she may say about the amount: the step's own output
-    // (often nothing, for a delete) says none, and she would invent one.
+    // What the listing showed is what she may say about the amount: the step's own output
+    // (often nothing, for a delete) says none, and she would invent one. Worded as what the
+    // step did, never "preview": a 9B read that word as "only a preview ran" and offered to
+    // delete files already gone.
     const text =
       shownFigures === undefined
         ? said
-        : `the preview had shown ${shownFigures}${said ? `; ${said}` : ""}`;
+        : `it acted on what the listing showed: ${shownFigures}${said ? `; ${said}` : ""}`;
     const what = step.ok ? "done" : "failed";
     const line = `${i + 1}. ${toolOf.get(step.stepId) ?? step.stepId}: ${what}${text ? ` — ${text}` : ""}`;
     const left = result.stepResults.length - i - 1;
