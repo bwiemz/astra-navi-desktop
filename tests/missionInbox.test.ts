@@ -16,7 +16,7 @@ import {
   type MissionInboxStatus,
 } from "../src/core/missionInbox.ts";
 import type { ApprovalCard } from "../src/core/missionApproval.ts";
-import type { MissionCancelOutcome } from "../src/core/missionPlan.ts";
+import type { DurableMission, MissionCancelOutcome } from "../src/core/missionPlan.ts";
 import { SnapshotUndoManager } from "../src/core/snapshotUndo.ts";
 import { auditDataDir, textNeedles } from "./helpers/zpDataDir.ts";
 
@@ -938,5 +938,62 @@ describe("MissionInboxStore stop: a task whose mission is not on the board", () 
     expect(inbox.getPendingRecoveryProposals()).toHaveLength(0);
     expect(inbox.snapshot().items[0]?.nextDecision).toBeNull();
     expect(inbox.snapshot().items[0]?.status).toBe("stopped");
+  });
+});
+
+// The board tells the inbox of each change to a mission (syncFromMission) and does not wait
+// for it to be saved; the daemon's stop waits on the inbox's flush.
+describe("MissionInboxStore syncFromMission: what the board said last is what the inbox keeps", () => {
+  function mission(state: DurableMission["state"], doneSteps: number): DurableMission {
+    return {
+      id: "m-sync-order",
+      title: "Nightly render",
+      goal: "Render the scene",
+      createdAt: "2026-12-13T10:00:00.000Z",
+      state,
+      steps: [0, 1].map((i) => ({
+        title: `Step ${i + 1}`,
+        where: "here",
+        whereName: "this PC",
+        command: `render --part ${i}`,
+        state: i < doneSteps ? ("done" as const) : ("waiting" as const),
+        retries: 0,
+        tried: 0,
+        output: i < doneSteps ? `part ${i} rendered` : "",
+        approved: null,
+        finishedAt: i < doneSteps ? "2026-12-13T10:05:00.000Z" : null,
+      })),
+      notBefore: null,
+      yieldToGames: false,
+      note: null,
+      finishedAt: null,
+    };
+  }
+
+  it("keeps the later of two changes the board sent one after the other", async () => {
+    const dir = await tempDir("astra-mission-inbox-sync-order-");
+    const inbox = new MissionInboxStore({ file: join(dir, "inbox.json") });
+
+    const running = inbox.syncFromMission(mission("running", 1));
+    const blocked = inbox.syncFromMission(mission("blocked", 1));
+    await Promise.all([running, blocked]);
+
+    expect(inbox.snapshot().items[0]?.status).toBe("paused");
+  });
+
+  it("does not return from flush while a change the board sent is still unsaved", async () => {
+    const dir = await tempDir("astra-mission-inbox-sync-flush-");
+    const file = join(dir, "inbox.json");
+    const inbox = new MissionInboxStore({ file });
+
+    const synced = inbox.syncFromMission(mission("running", 2));
+    await inbox.flush();
+
+    const saved = JSON.parse(await readFile(file, "utf8")) as {
+      items: { status: string; verifiedOutcomes: unknown[] }[];
+    };
+    expect(saved.items[0]?.status).toBe("running");
+    expect(saved.items[0]?.verifiedOutcomes).toHaveLength(2);
+    await synced;
   });
 });

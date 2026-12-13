@@ -1775,12 +1775,15 @@ export class MissionInboxStore {
     const missionHasPendingRecovery = mission.steps.some(
       (step) => step.pendingRecovery?.status === "pending",
     );
-    if (mission.state !== "blocked" || !missionHasPendingRecovery) {
-      // If a mission left blocked state or cleared its pendingRecovery (cancel/resume/rollback),
-      // expire stale proposals so phone/watch never keep showing dead recovery prompts.
-      if (mission.state !== "blocked") {
-        await this.expireRecoveryProposalsForMission(mission.id, `mission:${mission.state}`);
-      }
+    // Every change below is made before anything is awaited (each method changes the inbox
+    // before its save). The board does not wait for this, and sends the next change as soon
+    // as it has one: awaiting a save in between let an earlier change land after a later
+    // one, and queued saves after a `flush()` had returned.
+    const saves: Promise<unknown>[] = [];
+    if (mission.state !== "blocked") {
+      // If a mission left blocked state (cancel/resume/rollback), expire stale proposals so
+      // phone/watch never keep showing dead recovery prompts.
+      saves.push(this.expireRecoveryProposalsForMission(mission.id, `mission:${mission.state}`));
     }
     const hasPendingRecovery =
       missionHasPendingRecovery ||
@@ -1800,27 +1803,32 @@ export class MissionInboxStore {
               ? "completed"
               : "stopped";
 
-    await this.upsertTask({
-      taskId,
-      missionId: mission.id,
-      title: mission.title,
-      summary: mission.goal || mission.note || "",
-      status: mappedStatus,
-      progress: totalSteps > 0 ? `Step ${doneSteps}/${totalSteps}` : mappedStatus,
-      source: "mission",
-    });
+    saves.push(
+      this.upsertTask({
+        taskId,
+        missionId: mission.id,
+        title: mission.title,
+        summary: mission.goal || mission.note || "",
+        status: mappedStatus,
+        progress: totalSteps > 0 ? `Step ${doneSteps}/${totalSteps}` : mappedStatus,
+        source: "mission",
+      }),
+    );
 
     for (let i = 0; i < mission.steps.length; i += 1) {
       const step = mission.steps[i];
       if (!step || step.state !== "done") continue;
-      await this.recordVerifiedOutcome({
-        taskId,
-        id: `mission-step:${mission.id}:${i}`,
-        label: `Step ${i + 1}: ${step.title}`,
-        detail: "outputPreview" in step ? step.outputPreview : step.output.slice(-240),
-        verifiedAt: step.finishedAt ?? this.nowIso(),
-      });
+      saves.push(
+        this.recordVerifiedOutcome({
+          taskId,
+          id: `mission-step:${mission.id}:${i}`,
+          label: `Step ${i + 1}: ${step.title}`,
+          detail: "outputPreview" in step ? step.outputPreview : step.output.slice(-240),
+          verifiedAt: step.finishedAt ?? this.nowIso(),
+        }),
+      );
     }
+    await Promise.all(saves);
   }
 }
 
