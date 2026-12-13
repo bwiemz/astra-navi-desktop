@@ -12,7 +12,8 @@
  * it, and nothing here is logged. `targetId` is an opaque id.
  *
  * No timers at rest: the answer cap, the linger and the stale-home timers exist only while she is
- * showing work, and `dispose()` clears them.
+ * showing work, the return cap (RB46) only from the end of a visit with her balloon below her
+ * until she lands, and `dispose()` clears them.
  */
 
 import type { BrainEvent } from "../shared/ipc.ts";
@@ -27,6 +28,7 @@ import {
   WORK_PRESENCE_LINGER_MS,
   WORK_PRESENCE_REACH_CAP_MS,
   WORK_PRESENCE_READ_MS,
+  WORK_PRESENCE_RETURN_CAP_MS,
   WORK_PRESENCE_STALE_HOME_MS,
   WORK_PRESENCE_TRIP_CAP_MS,
   type PresenceRect,
@@ -62,7 +64,7 @@ const FULLSCREEN_SLACK_PX = 1;
 
 export type WorkPresencePerch = Pick<
   WindowPerchController,
-  "visit" | "endVisit" | "isVisiting" | "canTravel" | "onVisitSettled"
+  "visit" | "endVisit" | "isVisiting" | "canTravel" | "onVisitSettled" | "onReturnSettled"
 >;
 
 export interface WorkPresenceDeps {
@@ -77,6 +79,8 @@ export interface WorkPresenceDeps {
   toLogical(rect: PresenceRect): PresenceRect;
   /** Her window size during a trip (compact: the renderer holds the balloon back). */
   stageSize(): Size;
+  /** RB45: the size her window grows to when her balloon opens. */
+  grownSize(): Size;
   /** Her window's live rect in DIP, or null when unknown. */
   currentStageRect(): PresenceRect | null;
   /** Her arm geometry as the renderer last reported it, or null before the first report. */
@@ -106,7 +110,10 @@ interface PendingReply {
 }
 
 type StageFields = Partial<
-  Pick<StageWorkPresence, "targetId" | "kind" | "handTarget" | "modelShiftPx" | "lookDir">
+  Pick<
+    StageWorkPresence,
+    "targetId" | "kind" | "handTarget" | "modelShiftPx" | "lookDir" | "balloonBelow"
+  >
 >;
 
 function answer(outcome: WorkTargetReplyOutcome): Promise<WorkTargetReply> {
@@ -170,6 +177,7 @@ function handTargetAt(trip: Trip, settled: PerchRect): Point | null {
 export class WorkPresenceController {
   private readonly deps: WorkPresenceDeps;
   private readonly unsubscribeSettled: () => void;
+  private readonly unsubscribeReturned: () => void;
   /** True from the first target shown until she is home again. */
   private active = false;
   /** The visit she was sent on, or null while she works in place. */
@@ -187,11 +195,17 @@ export class WorkPresenceController {
   private homeTimer: Timer | null = null;
   /** Until a turn end arrives: home once no target has come for the stale-home span. */
   private staleTimer: Timer | null = null;
+  /**
+   * RB46: after a visit with her balloon below her, `home` once she has landed or at the return
+   * cap, whichever comes first; null otherwise.
+   */
+  private returnTimer: Timer | null = null;
   private disposed = false;
 
   constructor(deps: WorkPresenceDeps) {
     this.deps = deps;
     this.unsubscribeSettled = deps.perch.onVisitSettled((rect) => this.onSettled(rect));
+    this.unsubscribeReturned = deps.perch.onReturnSettled(() => this.onReturned());
   }
 
   /** A tool is about to act here: place her, and answer when she is there (bounded). */
@@ -259,7 +273,8 @@ export class WorkPresenceController {
 
   /** Presence paused (or he took hold of her window): home at once, nothing waits. */
   onPause(): void {
-    if (this.disposed || (!this.active && this.pending === null)) return;
+    if (this.disposed) return;
+    if (!this.active && this.pending === null && this.returnTimer === null) return;
     this.settlePending("gated");
     if (this.trip !== null) this.deps.perch.endVisit();
     this.send("home", {});
@@ -272,6 +287,7 @@ export class WorkPresenceController {
     this.reset();
     this.disposed = true;
     this.unsubscribeSettled();
+    this.unsubscribeReturned();
   }
 
   private show(raw: WorkTarget): Promise<WorkTargetReply> {
@@ -289,7 +305,13 @@ export class WorkPresenceController {
     const placement =
       reach === null
         ? null
-        : placeForTarget({ target, stageSize, reach, displays: this.deps.displays() });
+        : placeForTarget({
+            target,
+            stageSize,
+            reach,
+            displays: this.deps.displays(),
+            grownSize: this.deps.grownSize(),
+          });
     if (reach === null || placement === null) return this.lookFromHere(target);
     const flight = this.movesFar(placement.stageRect);
     if (!this.deps.perch.visit(placement.stageRect)) return this.lookFromHere(target);
@@ -304,6 +326,8 @@ export class WorkPresenceController {
       settled: false,
     };
     this.trip = trip;
+    // A new trip: the last one's landing no longer opens her balloon (RB46).
+    this.clearReturnTimer();
     this.send("travel", this.tripFields(trip));
     return this.wait(
       target.targetId,
@@ -362,7 +386,14 @@ export class WorkPresenceController {
   }
 
   private tripFields(trip: Trip): StageFields {
-    return { targetId: trip.targetId, kind: trip.kind, lookDir: trip.placement.lookDir };
+    const fields: StageFields = {
+      targetId: trip.targetId,
+      kind: trip.kind,
+      lookDir: trip.placement.lookDir,
+    };
+    // RB45: only said when true, so every other cue keeps exactly the keys it always had.
+    if (trip.placement.balloonBelow) fields.balloonBelow = true;
+    return fields;
   }
 
   private logical(target: WorkTarget): WorkTarget {
@@ -508,13 +539,37 @@ export class WorkPresenceController {
     }, delayMs);
   }
 
-  /** The work is over: back from the visit (`return`), or `home` when she never left. */
+  /**
+   * The work is over: back from the visit (`return`), or `home` when she never left. After a
+   * visit with her balloon below her, `home` follows once she has landed (RB46): the renderer
+   * keeps the balloon folded for the flight and opens it above her then.
+   */
   private goHome(): void {
     this.settlePending("ready");
-    const away = this.trip !== null && this.deps.perch.isVisiting();
+    const trip = this.trip;
+    const away = trip !== null && this.deps.perch.isVisiting();
     if (away) this.deps.perch.endVisit();
     this.send(away ? "return" : "home", {});
     this.reset();
+    if (away && trip.placement.balloonBelow) {
+      this.returnTimer = this.schedule(() => {
+        this.returnTimer = null;
+        this.send("home", {});
+      }, WORK_PRESENCE_RETURN_CAP_MS);
+    }
+  }
+
+  /** RB46: she has landed after a visit; `home` if the end of a below visit is waiting on it. */
+  private onReturned(): void {
+    if (this.disposed || this.returnTimer === null) return;
+    this.clearReturnTimer();
+    this.send("home", {});
+  }
+
+  private clearReturnTimer(): void {
+    if (this.returnTimer === null) return;
+    this.cancel(this.returnTimer);
+    this.returnTimer = null;
   }
 
   private clearStaleHome(): void {
@@ -526,6 +581,7 @@ export class WorkPresenceController {
   private reset(): void {
     this.clearHomeTimer();
     this.clearStaleHome();
+    this.clearReturnTimer();
     this.active = false;
     this.trip = null;
     this.turnEnded = false;
@@ -544,6 +600,7 @@ export class WorkPresenceController {
       modelShiftPx: fields.modelShiftPx ?? 0,
       lookDir: lookDir ? { dx: lookDir.dx, dy: lookDir.dy } : null,
     };
+    if (fields.balloonBelow === true) msg.balloonBelow = true;
     try {
       this.deps.sendToStage(msg);
     } catch {

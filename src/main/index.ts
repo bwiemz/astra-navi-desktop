@@ -845,6 +845,8 @@ function createWorkPresence(perch: WindowPerchController): WorkPresenceControlle
         getMainWindow: () => null,
       }).dipRect,
     stageSize: workPresenceStageSize,
+    // RB45: fixed-size windows are already big, so her balloon never opens below her in them.
+    grownSize: () => (canResize ? { ...WINDOW_EXPANDED } : workPresenceStageSize()),
     currentStageRect: () => perch.getLiveStageBounds(),
     reach: () => latestReachGeometry,
     uiOpen: () => latestUiOpenState,

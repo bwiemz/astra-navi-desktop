@@ -68,6 +68,17 @@ const POINTER: WorkTarget = {
   clickPoint: { x: 700, y: 400 },
 };
 
+/** RB45: her window with the balloon open. */
+const GROWN = { width: 440, height: 820 };
+/** A calculator at the top of the screen: the grown window cannot fit above her there. */
+const TOP_WINDOW = { x: 500, y: 0, width: 400, height: 300 };
+const TOP_PRESS: WorkTarget = {
+  targetId: "t-top",
+  kind: "press",
+  windowRect: TOP_WINDOW,
+  elementRect: { x: 696, y: 150, width: 99, height: 55 },
+};
+
 const PHASES = ["home", "travel", "arrive", "reach", "work", "look", "done", "return"];
 const KINDS = ["press", "pointer", "type", "window", "look", "datapad"];
 const MESSAGE_KEYS = [
@@ -86,13 +97,17 @@ interface FakePerch {
   isVisiting: ReturnType<typeof vi.fn<() => boolean>>;
   canTravel: ReturnType<typeof vi.fn<() => boolean>>;
   onVisitSettled(listener: (rect: PerchRect) => void): () => void;
+  onReturnSettled(listener: () => void): () => void;
   /** She reaches the visit target: listeners get `rect` (default: the rect asked for). */
   settle(rect?: PerchRect): void;
+  /** She has landed after a visit ended (RB46). */
+  landHome(): void;
   listenerCount(): number;
 }
 
 function fakePerch(canTravel = true): FakePerch {
   const listeners = new Set<(rect: PerchRect) => void>();
+  const returnListeners = new Set<() => void>();
   let visiting: PerchRect | null = null;
   const perch: FakePerch = {
     visit: vi.fn((rect: PerchRect) => {
@@ -111,12 +126,21 @@ function fakePerch(canTravel = true): FakePerch {
         listeners.delete(listener);
       };
     },
+    onReturnSettled(listener) {
+      returnListeners.add(listener);
+      return () => {
+        returnListeners.delete(listener);
+      };
+    },
     settle(rect) {
       const at = rect ?? visiting;
       if (at === null) throw new Error("not visiting");
       for (const listener of [...listeners]) listener({ ...at });
     },
-    listenerCount: () => listeners.size,
+    landHome() {
+      for (const listener of [...returnListeners]) listener();
+    },
+    listenerCount: () => listeners.size + returnListeners.size,
   };
   return perch;
 }
@@ -146,6 +170,8 @@ function harness(
     displays: () => [MAIN],
     toLogical: (rect) => rect,
     stageSize: () => STAGE,
+    // A window that does not grow: her balloon opens above her everywhere.
+    grownSize: () => STAGE,
     currentStageRect: () => here,
     reach: () => REACH,
     uiOpen: () => ui,
@@ -664,6 +690,7 @@ describe("WorkPresenceController: the perch drops her visit (I1)", () => {
       displays: () => [MAIN],
       toLogical: (rect) => rect,
       stageSize: () => STAGE,
+      grownSize: () => GROWN,
       currentStageRect: () => perch.getLiveStageBounds(),
       reach: () => REACH,
       uiOpen: () => ({ askOpen: false, logOpen: false, balloonOpen: false }),
@@ -929,6 +956,132 @@ describe("WorkPresenceController: done, linger and home", () => {
   });
 });
 
+describe("WorkPresenceController: her balloon below her at a spot near the top (RB45, RB46)", () => {
+  /** Sends her on a trip to `target`, and through her turn to `return`. */
+  async function tripAndReturn(h: Harness, target: WorkTarget): Promise<void> {
+    void h.controller.handle(target);
+    h.perch.settle();
+    h.controller.onStageReady(target.targetId);
+    h.controller.onTurnEnded(false);
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(h.phases().slice(-2)).toEqual(["done", "return"]);
+  }
+
+  function homes(h: Harness): number {
+    return h.phases().filter((phase) => phase === "home").length;
+  }
+
+  it("a below placement says so on every visit cue; done, return and an above placement do not", async () => {
+    const press = harness({ grownSize: () => GROWN });
+    void press.controller.handle(TOP_PRESS);
+    press.perch.settle();
+    expect(press.phases()).toEqual(["travel", "arrive", "reach"]);
+    for (const msg of press.sent) expect(msg.balloonBelow).toBe(true);
+
+    for (const target of [
+      { ...TYPE, windowRect: TOP_WINDOW },
+      { ...LOOK, windowRect: TOP_WINDOW },
+    ]) {
+      const h = harness({ grownSize: () => GROWN });
+      void h.controller.handle(target);
+      h.perch.settle();
+      expect(h.phases()).toEqual(["travel", "arrive", target.kind === "look" ? "look" : "work"]);
+      for (const msg of h.sent) expect(msg.balloonBelow).toBe(true);
+    }
+
+    press.controller.onTurnEnded(false);
+    await vi.advanceTimersByTimeAsync(2_500);
+    for (const msg of press.sent.slice(3)) expect(Object.keys(msg)).not.toContain("balloonBelow");
+
+    // The KCalc Six button is low enough for the grown window to fit above her.
+    const above = harness({ grownSize: () => GROWN });
+    void above.controller.handle(PRESS);
+    above.perch.settle();
+    expect(above.phases()).toEqual(["travel", "arrive", "reach"]);
+    for (const msg of above.sent) expect(Object.keys(msg).sort()).toEqual(MESSAGE_KEYS);
+  });
+
+  it("after a below trip: return, then home once she has landed", async () => {
+    const h = harness({ grownSize: () => GROWN });
+    void h.controller.handle(TOP_PRESS);
+    h.perch.settle();
+    // A landing told while she is still out is not hers to answer.
+    h.perch.landHome();
+    expect(homes(h)).toBe(0);
+    h.controller.onStageReady("t-top");
+    h.controller.onTurnEnded(false);
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(h.phases().slice(-2)).toEqual(["done", "return"]);
+    expect(homes(h)).toBe(0);
+
+    h.perch.landHome();
+    expect(h.phases().slice(-1)).toEqual(["home"]);
+    expect(h.last()).toEqual({
+      phase: "home",
+      targetId: null,
+      kind: null,
+      side: h.last()?.side,
+      handTarget: null,
+      modelShiftPx: 0,
+      lookDir: null,
+    });
+    expect(vi.getTimerCount()).toBe(0);
+    h.perch.landHome();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(homes(h)).toBe(1);
+  });
+
+  it("home comes at the 3,000 ms cap when the perch never tells of her landing", async () => {
+    const h = harness({ grownSize: () => GROWN });
+    await tripAndReturn(h, TOP_PRESS);
+    await vi.advanceTimersByTimeAsync(2_999);
+    expect(homes(h)).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.phases().slice(-1)).toEqual(["home"]);
+    expect(vi.getTimerCount()).toBe(0);
+    h.perch.landHome();
+    expect(homes(h)).toBe(1);
+  });
+
+  it("no home when a new trip starts first", async () => {
+    const h = harness({ grownSize: () => GROWN });
+    await tripAndReturn(h, TOP_PRESS);
+    const mark = h.sent.length;
+    void h.controller.handle(TYPE);
+    expect(h.phases().slice(mark)).toEqual(["travel"]);
+    h.perch.landHome();
+    await vi.advanceTimersByTimeAsync(3_500);
+    expect(h.phases().slice(mark)).toEqual(["travel"]);
+  });
+
+  it("a pause while she flies home sends home itself, once; dispose leaves nothing waiting", async () => {
+    const paused = harness({ grownSize: () => GROWN });
+    await tripAndReturn(paused, TOP_PRESS);
+    paused.controller.onPause();
+    expect(paused.phases().slice(-1)).toEqual(["home"]);
+    paused.perch.landHome();
+    await vi.advanceTimersByTimeAsync(3_500);
+    expect(homes(paused)).toBe(1);
+    expect(vi.getTimerCount()).toBe(0);
+
+    const disposed = harness({ grownSize: () => GROWN });
+    await tripAndReturn(disposed, TOP_PRESS);
+    disposed.controller.dispose();
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(3_500);
+    expect(homes(disposed)).toBe(0);
+  });
+
+  it("an above trip sends no home after its return (RB34 unchanged)", async () => {
+    const h = harness({ grownSize: () => GROWN });
+    await tripAndReturn(h, PRESS);
+    expect(vi.getTimerCount()).toBe(0);
+    h.perch.landHome();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(homes(h)).toBe(0);
+  });
+});
+
 describe("WorkPresenceController: geometry", () => {
   it("Windows mixed-DPI: toLogical converts windowRect, elementRect and clickPoint before placement", () => {
     const scale = 1.5;
@@ -1052,7 +1205,8 @@ describe("WorkPresenceController: timers and teardown", () => {
   it("dispose answers a pending wait gated, clears every timer and stops listening", async () => {
     const h = harness();
     const reply = track(h.controller.handle(PRESS));
-    expect(h.perch.listenerCount()).toBe(1);
+    // One listener for her arrivals, one for her landings (RB46).
+    expect(h.perch.listenerCount()).toBe(2);
     h.controller.dispose();
     await flush();
     expect(reply.value).toEqual({ outcome: "gated" });
