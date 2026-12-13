@@ -141,6 +141,11 @@ export class RepairSupervisor {
   /** Key -> when the last give-up happened; lifts after 6 h, a retry or a restart. */
   private readonly givenUp = new Map<string, number>();
   private readonly lastGaveUp = new Map<string, number>();
+  /** Key -> when he cancelled its job; latches like a give-up but is never reported. */
+  private readonly cancelLatch = new Map<string, number>();
+  /** Targets whose one safe-mode job is already recorded; cleared when safe mode reads off. */
+  private readonly safeLatched = new Set<string>();
+  private lastSafe: boolean | null = null;
   /** Key -> when its job last ended fixed, and the total attempts so far. */
   private readonly lastFixed = new Map<string, { at: number; attempts: number }>();
   private readonly ownCodeSeen = new Map<string, number>();
@@ -187,6 +192,9 @@ export class RepairSupervisor {
   /** Lifts the give-up for a target, then probes it at once. */
   retry(key: string): void {
     this.givenUp.delete(key);
+    this.cancelLatch.delete(key);
+    this.safeLatched.delete(key);
+    this.lastGaveUp.delete(key);
     this.lastFixed.delete(key);
     void (async () => {
       try {
@@ -199,13 +207,16 @@ export class RepairSupervisor {
   }
 
   cancel(key: string): void {
-    this.running.get(key)?.controller.abort();
+    const job = this.running.get(key);
+    if (job === undefined) return;
+    this.cancelLatch.set(key, this.opts.clock.now());
+    job.controller.abort();
   }
 
   state(): { jobs: RepairJob[]; givenUp: string[] } {
     return {
       jobs: [...this.jobs].reverse().map((j) => ({ ...j, attempts: [...j.attempts] })),
-      givenUp: [...this.givenUp.keys()].filter((k) => this.isGivenUp(k)),
+      givenUp: [...this.givenUp.keys()].filter((k) => this.latched(this.givenUp, k)),
     };
   }
 
@@ -292,10 +303,14 @@ export class RepairSupervisor {
   }
 
   private isGivenUp(key: string): boolean {
-    const at = this.givenUp.get(key);
+    return this.latched(this.givenUp, key) || this.latched(this.cancelLatch, key);
+  }
+
+  private latched(map: Map<string, number>, key: string): boolean {
+    const at = map.get(key);
     if (at === undefined) return false;
     if (this.opts.clock.now() - at >= GIVE_UP_LIFTS_MS) {
-      this.givenUp.delete(key);
+      map.delete(key);
       return false;
     }
     return true;
@@ -329,6 +344,10 @@ export class RepairSupervisor {
     if (target === undefined) return;
     this.probing.add(key);
     try {
+      const safe = await this.readSafeMode(this.stopCtl.signal);
+      if (safe === null) return;
+      if (!safe) this.safeLatched.delete(key);
+      else if (this.safeLatched.has(key)) return;
       if (target.voiceOrHearing === true) {
         const clear = await waitUntil(
           () => !this.isHeldNow(),
@@ -353,6 +372,8 @@ export class RepairSupervisor {
       ) {
         return;
       }
+      // In safe mode the job records one cancelled note, then the target waits for safe mode to end.
+      if (safe) this.safeLatched.add(key);
       void this.runJob(key, { target: key, errorClass: result.errorClass }, hintKind);
     } catch {
       // A probe or a start that fails counts as nothing.
@@ -426,14 +447,30 @@ export class RepairSupervisor {
 
   private remember(job: RepairJob): void {
     this.jobs.push(job);
-    if (this.jobs.length > KEPT_JOBS) this.jobs.splice(0, this.jobs.length - KEPT_JOBS);
+    // The cap is for ended jobs only: a running job is always listed.
+    while (this.jobs.length > KEPT_JOBS) {
+      const oldest = this.jobs.findIndex((j) => j.outcome !== null);
+      if (oldest < 0) break;
+      this.jobs.splice(oldest, 1);
+    }
   }
 
-  private async paused(): Promise<boolean> {
-    try {
-      return (await this.opts.safeMode?.()) === true;
-    } catch {
-      return false;
+  /**
+   * Safe mode, read with the last good value as the fallback when the read fails (the desktop asks
+   * the daemon). With no good value yet it waits and re-reads. Null means the signal aborted.
+   */
+  private async readSafeMode(signal: AbortSignal): Promise<boolean | null> {
+    const read = this.opts.safeMode;
+    if (read === undefined) return false;
+    for (;;) {
+      if (signal.aborted) return null;
+      try {
+        this.lastSafe = (await read()) === true;
+      } catch {
+        // Keep the last good value.
+      }
+      if (this.lastSafe !== null) return this.lastSafe;
+      await this.opts.clock.sleep(GATE_RECHECK_MS, signal);
     }
   }
 
@@ -447,23 +484,20 @@ export class RepairSupervisor {
     step: { gpu: boolean; checkInUse: boolean },
   ): Promise<Lease | null> {
     const { clock } = this.opts;
-    if (
-      target.voiceOrHearing === true &&
-      !(await waitUntil(() => !this.isHeldNow(), clock, signal, GATE_RECHECK_MS))
-    ) {
-      return null;
+    // One predicate, re-checked together, so a hold or a use that starts during a long GPU wait
+    // still stops the step.
+    const ready = async (): Promise<boolean> => {
+      if (target.voiceOrHearing === true && this.isHeldNow()) return false;
+      if (step.checkInUse && target.inUse?.() === true) return false;
+      return step.gpu ? await this.opts.gpuFree() : true;
+    };
+    if (!step.gpu) {
+      if (!(await waitUntil(ready, clock, signal, GATE_RECHECK_MS))) return null;
+      return { release: () => undefined, handedOff: false };
     }
-    if (
-      step.checkInUse &&
-      !(await waitUntil(() => target.inUse?.() !== true, clock, signal, GATE_RECHECK_MS))
-    ) {
-      return null;
-    }
-    if (!step.gpu) return { release: () => undefined, handedOff: false };
     const release = await this.gpu.acquire(signal);
     if (release === null) return null;
-    const free = await waitUntil(() => this.opts.gpuFree(), clock, signal, GATE_RECHECK_MS);
-    if (!free) {
+    if (!(await waitUntil(ready, clock, signal, GATE_RECHECK_MS))) {
       release();
       return null;
     }
@@ -551,7 +585,7 @@ export class RepairSupervisor {
         if (before !== undefined && job.endedAt - before <= QUIET_WINDOW_MS) job.quiet = true;
         this.lastGaveUp.set(key, job.endedAt);
         this.givenUp.set(key, job.endedAt);
-      } else if (outcome === "fixed") {
+      } else if (outcome === "fixed" || outcome === "worked_around") {
         this.lastFixed.set(key, { at: job.endedAt, attempts: base + job.attempts.length });
       }
       if (started) {
@@ -611,7 +645,9 @@ export class RepairSupervisor {
         try {
           // The limit may have been lowered during the wait.
           if (base + done >= (await this.limit())) return await finish("gave_up", null);
-          if (await this.paused()) return await finish("cancelled", null, SAFE_MODE_NOTE);
+          const safe = await this.readSafeMode(signal);
+          if (safe === null) return await finish("cancelled", null);
+          if (safe) return await finish("cancelled", null, SAFE_MODE_NOTE);
           if (signal.aborted) return await finish("cancelled", null);
           done += 1;
           const attempt = await this.attempt(target, job, base + done, step, signal, event, lease);

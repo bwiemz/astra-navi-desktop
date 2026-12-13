@@ -786,3 +786,221 @@ describe("hint type", () => {
     expectTypeOf<keyof Suspect>().toEqualTypeOf<"errorClass" | "topFrame" | "message">();
   });
 });
+
+describe("fix round 1", () => {
+  const sigA = { target: "mcp:a", errorClass: "exit" } as const;
+
+  it("a hold that starts during a gpu wait stops the fix until it ends", async () => {
+    let free = false;
+    let held = false;
+    const { sup, clock, journal } = setup({ gpuFree: () => free, isHeld: () => held });
+    const t = makeTarget(
+      { kind: "voice", host: "daemon" },
+      (x) => [recFix(x, "g", { gpu: true })],
+      { voiceOrHearing: true },
+    );
+    sup.addTarget(t);
+    sup.hint({ kind: "voice-error" });
+    await settled(clock);
+    await clock.advance(5000);
+    held = true;
+    free = true;
+    await clock.advance(5000);
+    await clock.advance(5000);
+    expect(t.fixRuns).toEqual([]);
+    expect(journal.of("attempt-start")).toEqual([]);
+    held = false;
+    await clock.advance(5000);
+    expect(t.fixRuns).toEqual(["g"]);
+  });
+
+  it("an in-use that starts during a gpu wait stops the fix too", async () => {
+    let free = false;
+    let used = false;
+    const { sup, clock } = setup({ gpuFree: () => free });
+    const t = makeTarget(MCP_A, (x) => [recFix(x, "g", { gpu: true })], { inUse: () => used });
+    sup.addTarget(t);
+    sup.hint(HINT_A);
+    await settled(clock);
+    used = true;
+    free = true;
+    await clock.advance(5000);
+    expect(t.fixRuns).toEqual([]);
+    used = false;
+    await clock.advance(5000);
+    expect(t.fixRuns).toEqual(["g"]);
+  });
+
+  it("a safeMode() that throws with a last good false proceeds", async () => {
+    let calls = 0;
+    const { sup, clock, outcomes } = setup({
+      safeMode: () => {
+        calls += 1;
+        if (calls > 1) throw new Error("daemon struggling");
+        return false;
+      },
+    });
+    const t = makeTarget(MCP_A, (x) => [recFix(x, "a")]);
+    t.verifyOk = false;
+    t.fixes = () => [recFix(t, "a"), recFix(t, "b")];
+    sup.addTarget(t);
+    sup.hint(HINT_A);
+    await settled(clock);
+    expect(t.fixRuns).toEqual(["a", "b"]);
+    expect(outcomes.at(-1)?.detail).toBeUndefined();
+  });
+
+  it("a safeMode() that throws with no good value waits, then proceeds", async () => {
+    let state: "throw" | "off" = "throw";
+    const { sup, clock, journal } = setup({
+      safeMode: () => {
+        if (state === "throw") throw new Error("down");
+        return false;
+      },
+    });
+    const t = makeTarget(MCP_A, (x) => [recFix(x, "a")]);
+    sup.addTarget(t);
+    sup.hint(HINT_A);
+    await settled(clock);
+    await clock.advance(5000);
+    await clock.advance(5000);
+    expect(t.probeCalls).toBe(0);
+    expect(journal.records).toEqual([]);
+    state = "off";
+    await clock.advance(5000);
+    expect(t.fixRuns).toEqual(["a"]);
+  });
+
+  it("a safeMode() that throws after a good true is the safe-mode cancel", async () => {
+    let calls = 0;
+    const { sup, clock, outcomes } = setup({
+      safeMode: () => {
+        calls += 1;
+        if (calls > 1) throw new Error("down");
+        return true;
+      },
+    });
+    const t = makeTarget(MCP_A, (x) => [recFix(x, "a")]);
+    sup.addTarget(t);
+    const out = await sup.runJob("mcp:a", sigA, "x");
+    await settled(clock);
+    expect(out).toBe("cancelled");
+    const second = await sup.runJob("mcp:a", sigA, "x");
+    expect(second).toBe("cancelled");
+    expect(t.fixRuns).toEqual([]);
+    expect(outcomes.map((j) => j.detail)).toEqual([
+      "Repairs are paused in safe mode.",
+      "Repairs are paused in safe mode.",
+    ]);
+  });
+
+  it("a user cancel latches the target until retry or 6 h, with no give-up", async () => {
+    const { sup, clock, journal, outcomes } = setup();
+    const t = makeTarget(MCP_A, () => [fx("a", { run: () => new Promise<void>(() => undefined) })]);
+    sup.addTarget(t);
+    sup.hint(HINT_A);
+    await settled(clock);
+    sup.cancel("mcp:a");
+    await settled(clock);
+    expect(outcomes.map((j) => j.outcome)).toEqual(["cancelled"]);
+    expect(sup.state().givenUp).toEqual([]);
+    sup.startPolling();
+    await clock.advance(MIN);
+    await clock.advance(MIN);
+    sup.hint(HINT_A);
+    await settled(clock);
+    expect(journal.of("job-start")).toHaveLength(1);
+    sup.retry("mcp:a");
+    await settled(clock);
+    expect(journal.of("job-start")).toHaveLength(2);
+    sup.cancel("mcp:a");
+    await settled(clock);
+    await clock.advance(6 * HOUR);
+    expect(journal.of("job-start")).toHaveLength(3);
+    await sup.stop();
+  });
+
+  it("a cancel does not count toward the quiet rule", async () => {
+    const { sup, clock, outcomes } = setup({ maxAttempts: () => 3 });
+    const t = makeTarget(MCP_A, (x) => [recFix(x, "a")]);
+    t.verifyOk = false;
+    sup.addTarget(t);
+    sup.hint(HINT_A);
+    await settled(clock);
+    sup.retry("mcp:a");
+    await settled(clock);
+    expect(outcomes.map((j) => [j.outcome, j.quiet])).toEqual([
+      ["gave_up", undefined],
+      ["gave_up", undefined],
+    ]);
+  });
+
+  it("safe mode with polls records one cancelled job per target, then starts once it clears", async () => {
+    let safe = true;
+    const { sup, clock, journal, outcomes } = setup({ safeMode: () => safe });
+    const t = makeTarget(MCP_A, (x) => [recFix(x, "a")]);
+    sup.addTarget(t);
+    sup.startPolling();
+    await clock.advance(MIN);
+    await clock.advance(MIN);
+    await clock.advance(MIN);
+    expect(journal.of("job-start")).toHaveLength(1);
+    expect(outcomes.map((j) => j.outcome)).toEqual(["cancelled"]);
+    expect(t.probeCalls).toBe(1);
+    safe = false;
+    await clock.advance(MIN);
+    expect(outcomes.map((j) => j.outcome)).toEqual(["cancelled", "fixed"]);
+    await sup.stop();
+  });
+
+  it("flapping follows a worked_around job and hits the total limit", async () => {
+    const { sup, clock, journal } = setup({ maxAttempts: () => 3 });
+    const t = makeTarget(MCP_A, (x) => [recFix(x, "w", { workaround: true })]);
+    sup.addTarget(t);
+    expect(await sup.runJob("mcp:a", sigA, "x")).toBe("worked_around");
+    await clock.advance(MIN);
+    await sup.runJob("mcp:a", sigA, "x");
+    await clock.advance(MIN);
+    await sup.runJob("mcp:a", sigA, "x");
+    expect(journal.of("attempt-start").map((r) => r.n)).toEqual([1, 2, 3]);
+    expect(await sup.runJob("mcp:a", sigA, "x")).toBe("gave_up");
+  });
+
+  it("retry clears the quiet memory, so his try-again give-up is spoken", async () => {
+    const { sup, clock, outcomes } = setup({ maxAttempts: () => 3 });
+    const t = makeTarget(MCP_A, (x) => [recFix(x, "a")]);
+    t.verifyOk = false;
+    sup.addTarget(t);
+    sup.hint(HINT_A);
+    await settled(clock);
+    await clock.advance(6 * HOUR);
+    sup.hint(HINT_A);
+    await settled(clock);
+    expect(outcomes.map((j) => j.quiet)).toEqual([undefined, true]);
+    sup.retry("mcp:a");
+    await settled(clock);
+    expect(outcomes.at(-1)?.quiet).toBeUndefined();
+  });
+
+  it("state() always lists running jobs; the cap is for ended ones", async () => {
+    const { sup, clock } = setup();
+    const stuck = makeTarget(BRAIN, () => [
+      fx("a", { run: () => new Promise<void>(() => undefined) }),
+    ]);
+    sup.addTarget(stuck);
+    sup.hint({ kind: "turn-error" });
+    await settled(clock);
+    for (let i = 0; i < 210; i += 1) {
+      sup.hint({
+        kind: "own-code",
+        tool: `t${i}`,
+        codeSuspect: { errorClass: "other", topFrame: "x" },
+      });
+    }
+    await settled(clock);
+    const jobs = sup.state().jobs;
+    expect(jobs).toHaveLength(200);
+    expect(jobs.some((j) => j.target === "brain" && j.outcome === null)).toBe(true);
+    expect(jobs[0]?.target).toBe("tool:t209");
+  });
+});
