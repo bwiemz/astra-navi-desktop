@@ -4036,9 +4036,11 @@ export class WorkflowRunner {
 
       let lastFailure = firstTry.reason ?? "Step check failed.";
       let stepRepaired = false;
+      // Whether any try of this step (the first, or a patched one) called its tool: if the run
+      // is stopped now, what that call did may have partly happened.
+      let reachedTool = firstTry.reachedTool === true;
       for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-        // The step already ran once and failed: what it did may have partly happened.
-        if (signal?.aborted) return stopped(idx, undefined, firstTry.reachedTool === true);
+        if (signal?.aborted) return stopped(idx, undefined, reachedTool);
         llmCalls += 1;
         try {
           const patch = await this.invokeRepairModel(
@@ -4070,6 +4072,7 @@ export class WorkflowRunner {
             turnState,
             runId,
           );
+          if (recheck.reachedTool === true) reachedTool = true;
           if (recheck.ok) {
             const nowIso = this.now().toISOString();
             const nextSteps = activeWorkflow.steps.map((s, sIdx) =>
@@ -4165,6 +4168,10 @@ export class WorkflowRunner {
           }
         }
       }
+
+      // Stopped during a repair (the patched step, or the repair model's answer, was cut off):
+      // a stop, not a failure, whichever ended the loop.
+      if (!stepRepaired && signal?.aborted) return stopped(idx, lastFailure, reachedTool);
 
       if (!stepRepaired) {
         const safeLastFailure = scrubDurableText(lastFailure);
