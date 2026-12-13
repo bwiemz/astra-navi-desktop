@@ -1041,6 +1041,29 @@ describe("Phase 3 Control Center UIs — anchors, DOM safety, panels, and lock/o
       expect(text).not.toContain("777");
     });
 
+    it("slow turns take the beacon colour and the hint shows only when attached", async () => {
+      const css = readFileSync(join(ROOT, "src/renderer/src/settings/phase3Panels.css"), "utf8");
+      // Same specificity as .p3-hearing-num, so the slow rule must be compound or come later.
+      expect(css).toContain(".p3-hearing-num.p3-hearing-slow {");
+      expect(css).toMatch(/\.p3-hearing-num\.p3-hearing-slow \{[^}]*var\(--beacon\)/);
+      const { root } = await mountWith({
+        ttfaMs: 1500,
+        heardFrom: "answerStarted",
+        recentHearing: [
+          hearingTurn({ heardAfterMs: 1500 }),
+          hearingTurn({ seq: 2, heardAfterMs: undefined, heardFrom: undefined }),
+        ],
+      });
+      const rows = root.querySelectorAll("[data-hearing-row]") as unknown as ArrayLike<{
+        querySelector: (s: string) => { getAttribute: (n: string) => string | null; title?: string } | null;
+      }>;
+      expect(rows[0]?.querySelector(".p3-hearing-slow")).not.toBeNull();
+      expect(root.querySelectorAll("dt[title]")).toHaveLength(0);
+      expect(rows[1]?.querySelector("summary")?.getAttribute("aria-label")).toMatch(
+        /^Not heard, at .+, voice$/,
+      );
+    });
+
     it("attached mode says why the first result is missing", async () => {
       const { root } = await mountWith({
         ttfaMs: 640,

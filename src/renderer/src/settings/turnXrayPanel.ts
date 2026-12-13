@@ -235,9 +235,13 @@ export function mountTurnXrayPanel(
     const summary = el("summary", "p3-hearing-summary");
     const source = turn.heardFrom ? ` (${HEARD_FROM_LABEL[turn.heardFrom]})` : "";
     const when = clockTime(turn.startedAt);
+    const heardPart =
+      typeof turn.heardAfterMs === "number"
+        ? `Heard after ${ms(turn.heardAfterMs)}${turn.heardFrom ? `, from ${HEARD_FROM_LABEL[turn.heardFrom]}` : ""}`
+        : "Not heard";
     summary.setAttribute(
       "aria-label",
-      `Heard after ${ms(turn.heardAfterMs)}${turn.heardFrom ? `, from ${HEARD_FROM_LABEL[turn.heardFrom]}` : ""}, at ${when}, ${ROUTE_LABEL[turn.route].toLowerCase()}`,
+      `${heardPart}, at ${when}, ${ROUTE_LABEL[turn.route].toLowerCase()}`,
     );
     const heard = el("span", "p3-hearing-num", `${ms(turn.heardAfterMs)}${source}`);
     if (typeof turn.heardAfterMs === "number" && turn.heardAfterMs > 1000) {
@@ -268,7 +272,9 @@ export function mountTurnXrayPanel(
         : turn.waitedOnHim === true
           ? `${ms(turn.marks.firstResult)} · waited on you`
           : ms(turn.marks.firstResult),
-      "Not measured when the app is attached to a separate background service",
+      diag.firstResultUnmeasured === true
+        ? "Not measured when the app is attached to a separate background service"
+        : undefined,
     );
     field(
       "interruptions",

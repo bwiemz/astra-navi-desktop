@@ -398,7 +398,7 @@
   content: "";
 }
 
-.p3-hearing-slow {
+.p3-hearing-num.p3-hearing-slow {
   color: var(--beacon);
 }
 
