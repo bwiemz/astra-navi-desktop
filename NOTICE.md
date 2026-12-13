@@ -3,7 +3,7 @@
 ## Codebase & Bundled Character License
 
 - **Core Codebase & Evaluation Suite:** Licensed under the **MIT License** ([LICENSE](LICENSE)). Open-core, local-first, and independent.
-- **Bundled Original 3D Character (`Astra Navi`):** Compiled model and textures located in [`assets/models/ai-navigator/`](assets/models/ai-navigator/LICENSE.txt), excluded from the MIT code license under an **All-Rights-Reserved Bundled-App Asset License** (unmodified redistribution permitted solely as the default bundled character inside Astra Navi Desktop; source `.blend` rig, palette variants, 2D sprite rig overlay, and storefront packages live in the private Supporter overlay repository).
+- **Bundled Original 3D Character (`Astra Navi`):** Compiled model and textures located in [`assets/models/ai-navigator/`](assets/models/ai-navigator/LICENSE.txt), excluded from the MIT code license under an **All-Rights-Reserved Bundled-App Asset License** (unmodified redistribution permitted solely as the default bundled character inside Astra Navi Desktop; the source `.blend` rig is not part of this repository).
 
 ## Bring-Your-Own VRM, MMD & 2D Sprite Models
 
@@ -37,7 +37,7 @@ The assistant runs on the user's computer using open-weight models downloaded fr
 
 ## Commercial & Redistributed Software Licenses & Protocol Specifications
 
-All direct production npm packages, native helpers, and optional runtimes redistributed or invoked by **Astra Navi Desktop** (including commercial Supporter Edition builds) use permissive open-source licenses or open technical standards compatible with commercial distribution (`npm notice`, `OFL-1.1` font attribution):
+All direct production npm packages, native helpers, and optional runtimes redistributed or invoked by **Astra Navi Desktop** use permissive open-source licenses or open technical standards compatible with commercial distribution (`npm notice`, `OFL-1.1` font attribution):
 
 | Component / Standard | Role | License / Spec |
 | --- | --- | --- |
@@ -48,6 +48,7 @@ All direct production npm packages, native helpers, and optional runtimes redist
 | Model Context Protocol (MCP `2026-07-28`) JSON-RPC 2.0 | Pure-TS two-way stdio & Streamable HTTP/SSE client (`mcpClient.ts`) and loopback server (`mcpServer.ts`, **planned M3**) | MIT (original implementation; Linux Foundation / Agentic AI Foundation spec) |
 | Agent-to-Agent (A2A `v1.0`) & OpenAPI `3.1` | Pure-TS Agent Card, policy engine, Ed25519/mTLS transport (`a2a*.ts`), and Local Developer API (`localApiServer.ts`, `docs/api/openapi.yaml`) (**planned M3**) | MIT (original implementation; open specs) |
 | `@fontsource/m-plus-rounded-1c` | Bundled UI typography (`SIL Open Font License 1.1`) | OFL-1.1 |
+| `@fontsource/chakra-petch` | Bundled UI typography for headings and buttons (`SIL Open Font License 1.1`) | OFL-1.1 |
 | `node-llama-cpp` | Local GGUF LLM inference bindings & GBNF grammar engine (`llama.cpp`) | MIT |
 | `@huggingface/transformers` | Local embeddings, STT, and vision pipelines | Apache-2.0 |
 | `kokoro-js` | Built-in zero-Python ONNX neural TTS | Apache-2.0 |

@@ -6,7 +6,7 @@ _Last updated: 2026-12-07_
 
 ## 1. Zero Telemetry or Cloud Accounts
 - **No analytics or crash reporting phone-home:** Astra Navi Desktop contains no telemetry SDKs, usage trackers, ad networks, or automatic crash uploaders.
-- **No required cloud accounts or paywalled telemetry:** Neither the Community (open-core) nor the Supporter Edition requires an account or sends conversation content, prompts, or desktop state to the developer.
+- **No required cloud accounts or paywalled telemetry:** Astra Navi Desktop never requires an account or sends conversation content, prompts, or desktop state to the developer.
 
 ## 2. Where Local Data Is Stored & Protected
 On desktop systems, user state is written outside the source/install folder to:

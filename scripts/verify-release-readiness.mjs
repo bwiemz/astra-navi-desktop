@@ -13,8 +13,8 @@
  *    `BUNDLED_PLUGIN_RELEASE_PUBLIC_KEY_PEM` in `src/core/pluginSigning.ts`.
  * 5. Zero-plaintext `dataDir` registry parity: every exported sealed `.enc` file constant in
  *    `src/core/` is tracked in BOTH `tests/helpers/zpDataDir.ts` and `src/core/profileBackup.ts`.
- * 6. Open-core §4 boundary invariants: MIT license, all 7 open-core features unconditionally true
- *    in `src/shared/edition.ts`, and zero supporter-paywall checks in `src/core/`.
+ * 6. Free-build invariants: MIT license, and no paid-edition switch anywhere in `src/` (no read of
+ *    `ASTRA_NAVI_EDITION`, no edition or supporter gate). There is one edition, the free one.
  * 7. Documentation drift (`scripts/check-doc-counts.mjs`): README.md count markers match the live
  *    unit/E2E file and signed-plugin counts, no hand-typed test count in README.md/SECURITY.md
  *    contradicts them, and every repo path cited in `docs/CLAIMS.md` exists. Skipped (passing)
@@ -63,16 +63,6 @@ const IGNORED_SEALED_FILE_CONSTANTS = new Set([
   // Pre-restore backup copy suffix inside pre-restore-backups/.
   ".copy.enc",
 ]);
-
-const CORE_OPEN_SOURCE_FEATURE_KEYS = [
-  "coreRuntime",
-  "securityGating",
-  "defaultAstraAvatar",
-  "byoMmdImport",
-  "offlineEvalSuite",
-  "localLoraTrainer",
-  "mobileStation",
-];
 
 /**
  * Recursively lists `.ts` files under `dir`.
@@ -635,7 +625,8 @@ async function checkZeroPlaintextRegistryParity(root) {
 }
 
 /**
- * Check 6: Open-core §4 boundary invariants.
+ * Check 6: Free-build invariants. The app has one edition, the free one, so nothing in `src/` may
+ * read an edition switch or gate behaviour on a paid edition.
  * @param {string} root
  */
 async function checkOpenCoreBoundary(root) {
@@ -650,25 +641,14 @@ async function checkOpenCoreBoundary(root) {
     }
   }
 
-  const editionText = await readTextIfExists(join(root, "src", "shared", "edition.ts"));
-  if (!editionText) {
-    failures.push("Missing src/shared/edition.ts");
-  } else {
-    for (const key of CORE_OPEN_SOURCE_FEATURE_KEYS) {
-      if (!new RegExp(`\\b${key}:\\s*true\\b`).test(editionText)) {
-        failures.push(`src/shared/edition.ts must keep open-core feature "${key}: true"`);
-      }
-    }
-  }
-
-  const coreFiles = await walkTsFiles(join(root, "src", "core"));
-  const supporterGateRe =
-    /\bedition\s*===?\s*["']supporter["']|\bresolveEdition\s*\(|\beditionFeatures\s*\(/;
-  for (const filePath of coreFiles) {
+  const srcFiles = await walkTsFiles(join(root, "src"));
+  const paidEditionRe =
+    /\bASTRA_NAVI_EDITION\b|\bedition\s*===?\s*["']supporter["']|\bresolveEdition\s*\(|\beditionFeatures\s*\(/;
+  for (const filePath of srcFiles) {
     const content = await readFile(filePath, "utf8");
-    if (supporterGateRe.test(content)) {
+    if (paidEditionRe.test(content)) {
       failures.push(
-        `Open-core §4 violation: ${filePath.slice(root.length + 1)} gates core behavior on supporter edition`,
+        `${filePath.slice(root.length + 1)} reads an edition switch or gates on a paid edition (the app has one free edition)`,
       );
     }
   }
@@ -678,7 +658,7 @@ async function checkOpenCoreBoundary(root) {
     ok: failures.length === 0,
     detail:
       failures.length === 0
-        ? "MIT license, 7/7 core editionFeatures unconditional, and 0 supporter-paywall checks in src/core/"
+        ? "MIT license and no paid-edition switch in src/"
         : failures.join("; "),
     failures,
   };

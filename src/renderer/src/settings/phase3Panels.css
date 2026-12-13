@@ -1,22 +1,25 @@
+@import "../theme.css";
+
 /* Phase 3 Control Center Panels stylesheet.
- * Matches Astra Navi's comic-panel tokens from settings.css with clean standalone fallbacks.
+ * Uses Astra Navi's holographic tokens from theme.css: hull-glass cards, quiet hairlines,
+ * and one colour per status (signal ok, beacon warn, flare danger, holo info).
  */
 
 .p3-panel {
   display: grid;
   gap: 14px;
   margin-top: 14px;
-  color: var(--ink, #1b1f3b);
+  color: var(--starlight);
 }
 
 .p3-card {
   display: grid;
   gap: 10px;
   padding: 14px 16px;
-  background: var(--paper, #fffdf6);
-  border: var(--outline, 2.5px solid #1b1f3b);
-  border-radius: 14px;
-  box-shadow: var(--drop, 4px 4px 0 #1b1f3b);
+  background: linear-gradient(180deg, rgb(98 227 255 / 5%), transparent 40%), var(--hull);
+  border: 1px solid var(--edge);
+  border-radius: 12px;
+  box-shadow: var(--lift-small);
 }
 
 .p3-card-head {
@@ -29,39 +32,41 @@
 
 .p3-title {
   margin: 0;
+  font-family: var(--font-display);
   font-size: 16px;
-  font-weight: 800;
+  font-weight: 700;
 }
 
 .p3-subtitle {
   margin: 0;
+  font-family: var(--font-display);
   font-size: 14px;
-  font-weight: 800;
+  font-weight: 600;
 }
 
 .p3-note {
   margin: 0;
   font-size: 13px;
-  color: var(--ink-soft, #5c6187);
+  color: var(--nebula);
 }
 
 .p3-status {
   margin: 0;
   font-size: 13px;
-  font-weight: 700;
-  color: var(--ink, #1b1f3b);
+  font-weight: 800;
+  color: var(--starlight);
 }
 
 .p3-status-warn {
-  color: #8a5600;
+  color: var(--beacon);
 }
 
 .p3-status-error {
-  color: #a81c45;
+  color: var(--flare);
 }
 
 .p3-status-ok {
-  color: #166534;
+  color: var(--signal);
 }
 
 .p3-badge-row {
@@ -76,50 +81,61 @@
   align-items: center;
   padding: 2px 9px;
   border-radius: 999px;
-  border: 1.5px solid var(--ink, #1b1f3b);
-  background: #f3f5fc;
-  color: var(--ink, #1b1f3b);
+  border: 1px solid var(--hull-line);
+  background: var(--hull-hi);
+  color: var(--starlight);
+  font-family: var(--font-display);
   font-size: 11.5px;
-  font-weight: 800;
-  letter-spacing: 0.01em;
+  font-weight: 600;
 }
 
 .p3-badge-ok {
-  background: #dff7e7;
+  border-color: rgb(108 245 194 / 55%);
+  background: var(--signal-soft);
+  color: var(--signal);
 }
 
 .p3-badge-warn {
-  background: var(--lemon, #ffe27a);
+  border-color: rgb(255 194 102 / 60%);
+  background: var(--beacon-soft);
+  color: var(--beacon);
 }
 
 .p3-badge-danger {
-  background: #ffd6e5;
-  color: #8c1230;
+  border-color: rgb(255 107 139 / 60%);
+  background: var(--flare-soft);
+  color: var(--flare);
 }
 
 .p3-badge-info {
-  background: #dcf3ff;
+  border-color: var(--edge-strong);
+  background: var(--holo-soft);
+  color: var(--holo);
 }
 
 .p3-banner {
   padding: 9px 12px;
-  border-radius: 10px;
-  border: 2px solid var(--ink, #1b1f3b);
-  background: #f4faff;
+  border-radius: 8px;
+  border: 1px solid var(--edge);
+  border-left: 3px solid var(--holo);
+  background: var(--holo-soft);
+  color: var(--starlight);
   font-size: 12.5px;
-  font-weight: 700;
+  font-weight: 800;
 }
 
 .p3-banner-warn {
-  background: #fff7d6;
-  border-color: #8a5600;
-  color: #6b4100;
+  background: var(--beacon-soft);
+  border-color: rgb(255 194 102 / 45%);
+  border-left-color: var(--beacon);
+  color: var(--starlight);
 }
 
 .p3-banner-danger {
-  background: #fff0f4;
-  border-color: #a11a3b;
-  color: #8c1230;
+  background: var(--flare-soft);
+  border-color: rgb(255 107 139 / 45%);
+  border-left-color: var(--flare);
+  color: var(--starlight);
 }
 
 .p3-form {
@@ -136,16 +152,18 @@
 .p3-label {
   display: grid;
   gap: 4px;
+  font-family: var(--font-display);
   font-size: 13px;
-  font-weight: 700;
+  font-weight: 600;
 }
 
 .p3-switch {
   display: flex;
   align-items: flex-start;
   gap: 9px;
+  font-family: var(--font-display);
   font-size: 13.5px;
-  font-weight: 700;
+  font-weight: 600;
   cursor: pointer;
 }
 
@@ -160,11 +178,19 @@
   width: 100%;
   font: inherit;
   font-size: 13px;
-  color: var(--ink, #1b1f3b);
-  background: #ffffff;
-  border: 2px solid var(--ink, #1b1f3b);
-  border-radius: 9px;
+  color: var(--starlight);
+  background: var(--void);
+  border: 1px solid var(--hull-line);
+  border-radius: 8px;
   padding: 6px 10px;
+}
+
+.p3-input:focus-visible,
+.p3-select:focus-visible,
+.p3-textarea:focus-visible {
+  outline: 2px solid var(--holo);
+  outline-offset: 1px;
+  border-color: var(--holo);
 }
 
 .p3-textarea {
@@ -182,10 +208,11 @@
 .p3-pre {
   margin: 0;
   padding: 8px 10px;
-  border-radius: 9px;
-  border: 1.5px solid rgb(27 31 59 / 28%);
-  background: #f7f8fd;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  border-radius: 8px;
+  border: 1px solid var(--hull-line);
+  background: var(--void);
+  color: var(--starlight);
+  font-family: var(--font-code);
   font-size: 12px;
   white-space: pre-wrap;
   word-break: break-word;
@@ -201,28 +228,29 @@
   display: grid;
   gap: 3px;
   padding: 9px 11px;
-  border: 2px solid var(--ink, #1b1f3b);
-  border-radius: 11px;
-  background: #ffffff;
+  border: 1px solid var(--hull-line);
+  border-radius: 10px;
+  background: var(--void);
 }
 
 .p3-metric-label {
-  font-size: 11px;
-  font-weight: 800;
-  text-transform: uppercase;
-  letter-spacing: 0.03em;
-  color: var(--ink-soft, #5c6187);
+  font-family: var(--font-display);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--nebula);
 }
 
 .p3-metric-value {
-  font-size: 15px;
-  font-weight: 800;
-  color: var(--ink, #1b1f3b);
+  font-family: var(--font-display);
+  font-size: 16px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--holo);
 }
 
 .p3-metric-detail {
   font-size: 11.5px;
-  color: var(--ink-soft, #5c6187);
+  color: var(--nebula);
 }
 
 .p3-list {
@@ -240,9 +268,9 @@
   justify-content: space-between;
   gap: 8px 12px;
   padding: 8px 10px;
-  border: 2px solid var(--ink, #1b1f3b);
+  border: 1px solid var(--hull-line);
   border-radius: 10px;
-  background: #ffffff;
+  background: var(--void);
 }
 
 .p3-item-body {
@@ -253,13 +281,14 @@
 }
 
 .p3-item-title {
+  font-family: var(--font-display);
   font-size: 13px;
-  font-weight: 800;
+  font-weight: 600;
 }
 
 .p3-item-meta {
   font-size: 12px;
-  color: var(--ink-soft, #5c6187);
+  color: var(--nebula);
 }
 
 .p3-chips {
@@ -273,11 +302,12 @@
   align-items: center;
   gap: 6px;
   padding: 3px 8px;
-  border: 1.5px solid var(--ink, #1b1f3b);
+  border: 1px solid var(--edge);
   border-radius: 999px;
-  background: #f3f5fc;
+  background: var(--hull-hi);
+  color: var(--starlight);
   font-size: 12px;
-  font-weight: 700;
+  font-weight: 800;
 }
 
 .p3-chip-remove {
@@ -305,5 +335,97 @@
 .p3-doctor-fix-note {
   margin: 6px 0 0;
   font-size: 12px;
-  color: var(--ink-soft, #5c6187);
+  color: var(--nebula);
+}
+
+/* Hearing timeline: the last spoken turns, one compact row each. */
+.p3-hearing-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 4px;
+}
+
+.p3-hearing-head,
+.p3-hearing-summary {
+  display: grid;
+  grid-template-columns: 1.1em minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr);
+  gap: 8px;
+  align-items: center;
+}
+
+.p3-hearing-head {
+  padding: 0 10px;
+  font-family: var(--font-display);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--nebula);
+}
+
+.p3-hearing-row {
+  border: 1px solid var(--hull-line);
+  border-radius: 10px;
+  background: var(--void);
+}
+
+.p3-hearing-summary {
+  padding: 6px 10px;
+  cursor: pointer;
+  list-style: none;
+  color: var(--starlight);
+}
+
+.p3-hearing-summary::-webkit-details-marker {
+  display: none;
+}
+
+.p3-hearing-summary::before {
+  content: "▸";
+  color: var(--holo);
+}
+
+.p3-hearing-details[open] > .p3-hearing-summary::before {
+  content: "▾";
+}
+
+.p3-hearing-summary:focus-visible {
+  outline: 2px solid var(--holo);
+  outline-offset: 2px;
+}
+
+.p3-hearing-head::before {
+  content: "";
+}
+
+.p3-hearing-num.p3-hearing-slow {
+  color: var(--beacon);
+}
+
+.p3-hearing-num {
+  font-family: var(--font-code);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--holo);
+}
+
+.p3-hearing-when,
+.p3-hearing-route,
+.p3-hearing-label {
+  font-size: 11.5px;
+  color: var(--nebula);
+}
+
+.p3-hearing-fields {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 3px 12px;
+  margin: 0;
+  padding: 6px 10px 8px;
+  border-top: 1px solid var(--hull-line);
+  background: var(--hull);
+}
+
+.p3-hearing-fields dd {
+  margin: 0;
 }

@@ -554,7 +554,9 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
       hf.env.allowRemoteModels = prevRemote;
       await daemon.stop();
     }
-  }, 15_000);
+    // Windows' 60 s default (vitest.config.ts), not less: a daemon, its RPCs and its stop take
+    // about 1 s on Linux but 8.6-11.2 s on Windows CI, so 15 s ran out there on a busy runner.
+  }, 60_000);
 
   it("protects owner_direct/pinned memories on importMemoryBundle, defaults imported episodes to imported, screens ep.context, validates edges, and blocks ChatML tags", async () => {
     const dir = await makeTempDir("astra-imp-prot-");

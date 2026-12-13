@@ -1,10 +1,11 @@
 import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigStore } from "../src/core/config.ts";
 import { MASKED_SECRET } from "../src/core/configSecrets.ts";
+import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { planMission } from "../src/core/missionPlan.ts";
 import {
   attachOrStartDaemon,
@@ -13,10 +14,12 @@ import {
 import {
   DaemonAlreadyActiveError,
   DaemonIpcClient,
+  DaemonIpcServer,
   DaemonNotRunningError,
   type DaemonIpcEvent,
 } from "../src/daemon/ipcServer.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { ipcTokenFile, makeRig } from "./helpers/zpDataDir.ts";
 
 const tempDirs: string[] = [];
 const activeDaemons: AstraDaemon[] = [];
@@ -614,6 +617,277 @@ describe("P1-2: Electron attaches to existing headless AstraDaemon (shared runti
       }),
     ).rejects.toThrow(/Unauthorized/);
     expect(persistentAttempts).toBe(3);
+    expect(createEmbeddedDaemon).not.toHaveBeenCalled();
+  });
+});
+
+describe("attaching while a daemon is still starting (its socket opens before start() finishes)", () => {
+  const servers: DaemonIpcServer[] = [];
+
+  afterEach(async () => {
+    while (servers.length > 0)
+      await servers
+        .pop()
+        ?.stop()
+        .catch(() => undefined);
+  });
+
+  /** A real IPC server (socket, token, owner checks) whose `health` answers as the test says. */
+  async function standInDaemon(
+    health: () => Record<string, unknown>,
+    { start = true }: { start?: boolean } = {},
+  ) {
+    const dir = await makeTempDir("astranavi-attach-window-");
+    const socketPath = join(dir, "daemon.sock");
+    const tokenFile = join(dir, "daemon.token");
+    let healthCalls = 0;
+    const server = new DaemonIpcServer({
+      socketPath,
+      tokenFile,
+      handlers: {
+        health: () => {
+          healthCalls += 1;
+          return health();
+        },
+      },
+    });
+    servers.push(server);
+    if (start) await server.start();
+    return { dir, socketPath, tokenFile, server, healthCalls: () => healthCalls };
+  }
+
+  const healthAnswer = (ok: boolean, extra: Record<string, unknown> = {}) => ({
+    ok,
+    pid: process.pid,
+    startedAt: null,
+    uptimeMs: 0,
+    safeMode: false,
+    offline: null,
+    subsystems: {},
+    ...extra,
+  });
+
+  const neverEmbedded = () =>
+    vi.fn((): AstraDaemon => {
+      throw new Error("A daemon is listening: the desktop must attach, never start a second one");
+    });
+
+  it("attaches once a daemon that is still starting reports healthy", async () => {
+    const readyAt = Date.now() + 300;
+    const daemon = await standInDaemon(() => healthAnswer(Date.now() >= readyAt));
+    const createEmbeddedDaemon = neverEmbedded();
+
+    const handle = await attachOrStartDaemon({
+      socketPath: daemon.socketPath,
+      tokenFile: daemon.tokenFile,
+      createEmbeddedDaemon,
+    });
+    try {
+      expect(handle.mode).toBe("attached");
+      if (handle.mode !== "attached") throw new Error("expected to attach");
+      expect(handle.health.ok).toBe(true);
+      expect(Date.now()).toBeGreaterThanOrEqual(readyAt);
+      expect(daemon.healthCalls()).toBeGreaterThan(1);
+      expect(createEmbeddedDaemon).not.toHaveBeenCalled();
+    } finally {
+      await handle.dispose();
+    }
+  });
+
+  it("gives up within its deadline, saying so, when the daemon never finishes starting", async () => {
+    const daemon = await standInDaemon(() => healthAnswer(false));
+    const createEmbeddedDaemon = neverEmbedded();
+
+    const began = Date.now();
+    await expect(
+      attachOrStartDaemon({
+        socketPath: daemon.socketPath,
+        tokenFile: daemon.tokenFile,
+        notReadyWaitMs: 400,
+        createEmbeddedDaemon,
+      }),
+    ).rejects.toThrow(/has not become ready after 0\.4 s/);
+    const took = Date.now() - began;
+    expect(took).toBeGreaterThanOrEqual(400);
+    expect(took).toBeLessThan(3000);
+    expect(daemon.healthCalls()).toBeGreaterThan(1);
+    expect(createEmbeddedDaemon).not.toHaveBeenCalled();
+  });
+
+  it("starts its own daemon when the one answering not-ready shuts down instead", async () => {
+    // A stand-in client, so the shutdown falls between two attempts rather than on a timer.
+    let connects = 0;
+    let healthCalls = 0;
+    let embeddedStarts = 0;
+    const handle = await attachOrStartDaemon({
+      createClient: () =>
+        ({
+          getSocketPath: () => "/tmp/stopping-daemon.sock",
+          isConnected: () => true,
+          connect: async () => {
+            connects += 1;
+            // A stopping daemon answers "not ready" until its socket is gone.
+            if (connects > 2) throw new DaemonNotRunningError("/tmp/stopping-daemon.sock");
+          },
+          call: async (method: string) => {
+            if (method !== "health") return {};
+            healthCalls += 1;
+            return healthAnswer(false);
+          },
+          onEvent: () => () => undefined,
+          close: async () => undefined,
+        }) as unknown as DaemonIpcClient,
+      createEmbeddedDaemon: () => ({
+        start: async () => {
+          embeddedStarts += 1;
+        },
+        stop: async () => undefined,
+      }),
+    });
+    expect(handle.mode).toBe("embedded");
+    expect(embeddedStarts).toBe(1);
+    expect(healthCalls).toBe(2);
+    await handle.dispose();
+  });
+
+  it("waits out the winner's start after losing a bind race to it", async () => {
+    // The probe finds no daemon; as this desktop starts its own, another binds the socket first
+    // and is still starting (not ready for 800 ms, longer than the race retries' 6 x 80 ms).
+    let readyAt = Number.POSITIVE_INFINITY;
+    const winner = await standInDaemon(() => healthAnswer(Date.now() >= readyAt), {
+      start: false,
+    });
+    const handle = await attachOrStartDaemon({
+      socketPath: winner.socketPath,
+      tokenFile: winner.tokenFile,
+      createEmbeddedDaemon: () => ({
+        start: async () => {
+          await winner.server.start();
+          readyAt = Date.now() + 800;
+          throw new DaemonAlreadyActiveError(winner.socketPath);
+        },
+        stop: async () => undefined,
+      }),
+    });
+    try {
+      expect(handle.mode).toBe("attached");
+      if (handle.mode !== "attached") throw new Error("expected to attach to the winner");
+      expect(handle.health.ok).toBe(true);
+      expect(Date.now()).toBeGreaterThanOrEqual(readyAt);
+    } finally {
+      await handle.dispose();
+    }
+  });
+
+  it("does not wait on a daemon whose data is locked: that will not pass by itself", async () => {
+    const daemon = await standInDaemon(() => healthAnswer(false, { locked: true }));
+    const createEmbeddedDaemon = neverEmbedded();
+
+    const began = Date.now();
+    await expect(
+      attachOrStartDaemon({
+        socketPath: daemon.socketPath,
+        tokenFile: daemon.tokenFile,
+        notReadyWaitMs: 10_000,
+        createEmbeddedDaemon,
+      }),
+    ).rejects.toThrow(/data is locked/);
+    expect(Date.now() - began).toBeLessThan(2000);
+    expect(daemon.healthCalls()).toBe(1);
+    expect(createEmbeddedDaemon).not.toHaveBeenCalled();
+  });
+
+  it("tells a real daemon whose data is locked from one still starting, and attaches once unlocked", async () => {
+    const rig = await makeRig("astranavi-attach-locked-", tempDirs);
+    const passphrase = "attach-window-unlock-passphrase";
+    const secretBackend = {
+      platform: "linux" as const,
+      safeStorageAvailable: false,
+      hasSecretService: false,
+    };
+    new EncryptedStore({ dataDir: rig.dataDir, passphrase, secretBackend }).verifyKeyAccess();
+    const socketPath = join(rig.dataDir, "daemon.sock");
+    const tokenFile = ipcTokenFile(rig);
+    const locked = new AstraDaemon({
+      dataDirOverride: rig.dataDir,
+      workspaceDirOverride: rig.workspace,
+      runtimeDirOverride: join(rig.root, "runtime"),
+      cacheDirOverride: join(rig.root, "cache"),
+      socketPath,
+      tokenFile,
+      secretBackend,
+      serveIpcWhileLocked: true,
+      skipBackgroundTimers: true,
+    });
+    activeDaemons.push(locked);
+    await locked.start();
+    expect(locked.isLocked()).toBe(true);
+    const createEmbeddedDaemon = neverEmbedded();
+
+    const cli = new DaemonIpcClient({ socketPath, tokenFile });
+    await cli.connect();
+    try {
+      expect(await cli.call("health")).toMatchObject({ ok: false, locked: true });
+      const began = Date.now();
+      await expect(
+        attachOrStartDaemon({
+          socketPath,
+          tokenFile,
+          notReadyWaitMs: 10_000,
+          createEmbeddedDaemon,
+        }),
+      ).rejects.toThrow(/her data is locked\. Unlock it/);
+      expect(Date.now() - began).toBeLessThan(2000);
+
+      await cli.call("auth.unlockWithPassphrase", {
+        passphraseBase64: Buffer.from(passphrase, "utf8").toString("base64"),
+      });
+    } finally {
+      await cli.close();
+    }
+    const handle = await attachOrStartDaemon({ socketPath, tokenFile, createEmbeddedDaemon });
+    try {
+      expect(handle.mode).toBe("attached");
+      if (handle.mode !== "attached") throw new Error("expected to attach");
+      expect(handle.health).toMatchObject({ ok: true, locked: false });
+    } finally {
+      await handle.dispose();
+    }
+    expect(createEmbeddedDaemon).not.toHaveBeenCalled();
+  });
+
+  it("still fails fast on a real refusal: a wrong token, or a health check that is refused", async () => {
+    const daemon = await standInDaemon(() => healthAnswer(false));
+    const wrongToken = join(daemon.dir, "wrong.token");
+    await writeFile(wrongToken, "not-the-daemons-token", { mode: 0o600 });
+    const createEmbeddedDaemon = neverEmbedded();
+
+    const began = Date.now();
+    await expect(
+      attachOrStartDaemon({
+        socketPath: daemon.socketPath,
+        tokenFile: wrongToken,
+        notReadyWaitMs: 10_000,
+        createEmbeddedDaemon,
+      }),
+    ).rejects.toThrow(/unauthorized/i);
+    expect(Date.now() - began).toBeLessThan(2000);
+    expect(daemon.healthCalls()).toBe(0);
+
+    const refusing = await standInDaemon(() => {
+      throw new Error("Refused: this client may not ask");
+    });
+    const refusedAt = Date.now();
+    await expect(
+      attachOrStartDaemon({
+        socketPath: refusing.socketPath,
+        tokenFile: refusing.tokenFile,
+        notReadyWaitMs: 10_000,
+        createEmbeddedDaemon,
+      }),
+    ).rejects.toThrow(/Refused: this client may not ask/);
+    expect(Date.now() - refusedAt).toBeLessThan(2000);
+    expect(refusing.healthCalls()).toBe(1);
     expect(createEmbeddedDaemon).not.toHaveBeenCalled();
   });
 });

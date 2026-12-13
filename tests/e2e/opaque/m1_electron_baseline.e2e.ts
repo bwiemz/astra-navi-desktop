@@ -255,7 +255,7 @@ describe("F07: Electron Security Baseline", () => {
     let observedRedirectMode: string | undefined;
     const spoofedRes = await checkGithubReleaseUpdate({
       currentVersion: "1.0.0",
-      env: { ASTRA_NAVI_EDITION: "community", ASTRA_NAVI_DISTRIBUTION: "standalone" },
+      env: { ASTRA_NAVI_DISTRIBUTION: "standalone" },
       exists: () => false,
       fetchImpl: async (_url, init) => {
         observedRedirectMode = init?.redirect;
@@ -275,7 +275,7 @@ describe("F07: Electron Security Baseline", () => {
     // Oversized response (> 256 KB) must fail closed
     const oversizedRes = await checkGithubReleaseUpdate({
       currentVersion: "1.0.0",
-      env: { ASTRA_NAVI_EDITION: "community", ASTRA_NAVI_DISTRIBUTION: "standalone" },
+      env: { ASTRA_NAVI_DISTRIBUTION: "standalone" },
       exists: () => false,
       fetchImpl: async () =>
         new Response("x".repeat(300 * 1024), {
@@ -288,7 +288,7 @@ describe("F07: Electron Security Baseline", () => {
     // Malicious html_url inside valid API origin gets sanitized to PINNED_RELEASES_BASE
     const sanitizedUpdate = await checkGithubReleaseUpdate({
       currentVersion: "1.0.0",
-      env: { ASTRA_NAVI_EDITION: "community", ASTRA_NAVI_DISTRIBUTION: "standalone" },
+      env: { ASTRA_NAVI_DISTRIBUTION: "standalone" },
       exists: () => false,
       fetchImpl: async () => {
         const res = new Response(

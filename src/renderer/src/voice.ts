@@ -55,6 +55,8 @@ export interface VoiceCallbacks {
   onLevel(level: number | null): void;
   /** Optional wall-clock scheduling ACK fired immediately when `source.start(startAt)` runs. */
   onPlaybackScheduled?(ack: VoicePlaybackAck): void;
+  /** Optional: her audio was stopped; `at` (epoch ms) is when silence is heard, after the fade. */
+  onPlaybackStopped?(s: { at: number }): void;
   /** Optional hot-plug status / device-list updates for Settings UI & diagnostics (`V-6a`). */
   onMicHotplugState?(state: MicHotplugState): void;
   /** Optional dynamic mute / hands-off guard queried before automatic USB mic rebinds (`V-6a`). */
@@ -326,6 +328,7 @@ export class VoiceIO {
         ...(msg.text ? { text: msg.text } : {}),
         startedAtMs: startAtWallMs,
         durationMs: (msg.durationSec ?? 0) * 1000,
+        phase: "started",
       });
       return;
     }
@@ -504,6 +507,7 @@ export class VoiceIO {
         ...(options.text ? { text: options.text } : {}),
         startedAtMs: startAtWallMs,
         durationMs: durationSec * 1000,
+        phase: "scheduled",
       });
       this.setSpeaking(true);
 
@@ -567,6 +571,7 @@ export class VoiceIO {
       ...(options.text ? { text: options.text } : {}),
       startedAtMs: startAtWallMs,
       durationMs: buffer.duration * 1000,
+      phase: "scheduled",
     });
 
     source.onended = () => {
@@ -647,10 +652,12 @@ export class VoiceIO {
 
   /** Stops her mid-word and drops anything queued. Safe and idempotent when idle. */
   stopPlayback(fadeOutMs = 5): void {
+    let appliedFadeMs = 0;
     if (this.playbackNode) {
       const sr = this.audioContext?.sampleRate || 48_000;
       const effectiveFadeMs = this.fillerPlaying ? Math.max(fadeOutMs, FILLER_ABORT_FADE_MS) : fadeOutMs;
-      const fadeSamples = Math.max(0, Math.round((sr * Math.min(50, effectiveFadeMs)) / 1000));
+      appliedFadeMs = Math.max(0, Math.min(50, effectiveFadeMs));
+      const fadeSamples = Math.max(0, Math.round((sr * appliedFadeMs) / 1000));
       try {
         this.playbackNode.port.postMessage({ type: "clear", fadeSamples });
       } catch {
@@ -677,6 +684,7 @@ export class VoiceIO {
     }
     this.nextStartAt = 0;
     this.setSpeaking(false);
+    this.callbacks.onPlaybackStopped?.({ at: Date.now() + appliedFadeMs });
   }
 
   /** Releases mic tracks, hot-plug listeners, playback sources, and the shared `AudioContext`. */

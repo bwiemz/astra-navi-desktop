@@ -1001,6 +1001,8 @@ export interface ListenerOptions {
     sttMs?: number,
     speaker?: HouseholdProfile | null,
     audioStats?: ListenerUtteranceAudioStats,
+    /** `speechEndAt` is when his speech ended (epoch ms), not when the endpoint was committed. */
+    meta?: { speechEndAt?: number },
   ): void;
   onError(message: string): void;
 }
@@ -1397,6 +1399,9 @@ export class Listener {
       this.silenceMs += FRAME_MS;
     }
 
+    // The time now minus the trailing silence so far: when his speech actually ended. Taken before
+    // the endpoint detector runs, so its load or inference time is not counted as silence.
+    const speechEndAt = Date.now() - this.silenceMs;
     const tooLong = this.utterance.length * FRAME_MS >= MAX_UTTERANCE_MS;
     if (!tooLong) {
       const detector = this.options.endpointDetector;
@@ -1488,7 +1493,7 @@ export class Listener {
         signalRms: computeRms(audio),
         noiseFloorRms: this.noiseFloorRms,
       };
-      this.options.onUtterance(text, sttMs, speaker, audioStats);
+      this.options.onUtterance(text, sttMs, speaker, audioStats, { speechEndAt });
     }
   }
 }
