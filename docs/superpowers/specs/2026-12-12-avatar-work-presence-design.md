@@ -157,11 +157,14 @@ interface WorkTarget {
 }
 ```
 
-Add a `BrainEvent` variant `{ type: "work-target"; target: WorkTarget }` in
-`src/shared/ipc.ts`. It travels both existing paths unchanged (in-process `onBrainEvent`, attached
-`brain:event` relay), so `runtime.ts` is not touched. It must be excluded from what goes to the
-phone/station (`src/core/reach.ts` `toStationEvent`), from the action log and from the journal.
-Geometry only: no names, titles, ids or text.
+**How it reaches the desktop app (revised while planning, 2026-12-12):** not as a broadcast
+`BrainEvent`, but as a question the daemon asks the desktop app and waits on, the way it already
+asks for permission and browser searches (`DaemonUiBridge` callbacks in-process, reverse RPC
+`ipcServer.callClient` for an attached app). In-process: `DaemonUiBridge.onWorkTarget?(t):
+Promise<WorkTargetReply>`; attached: reverse call `ui.workTarget` to the client that announced the
+`ui-work-presence` capability. The reply is `{ outcome: "ready" | "cannot-move" | "gated" }`. So the
+target never goes to the phone/station, the CLI, the action log or the journal; with no desktop app
+attached nothing is asked and nothing waits. Geometry only: no names, titles, ids or text.
 
 ### Emitting targets (daemon / core)
 
@@ -216,15 +219,16 @@ Geometry only: no names, titles, ids or text.
 ### The bounded wait ("her hand is there before the press")
 
 So that the hand really hovers before the folder opens, the tool waits briefly for the avatar.
-`showWorkTarget` resolves when the desktop app reports `ready` for that `targetId`, or after a
-cap: **1,200 ms** when she has to fly to a new window, **400 ms** for a reach within the window
-she is already at, **0 ms** (no wait) when: the setting is off, presence is paused (game,
-fullscreen, hands-off, screen locked, private target), no desktop UI is attached (headless
-daemon, CLI), the turn came from another device (`turnAway`: nobody is at the PC), or the
-avatar reports it cannot move. The daemon learns "ready" through a small new daemon request
-(`presence.ready {targetId}`) from the desktop app (attached path) or a direct callback
-(in-process path). It lives in a handler module under `src/daemon/handlers/`, not in
-`runtime.ts`; if registering it needs a `runtime.ts` line, at most one or two.
+`showWorkTarget` resolves when the desktop app answers, or after a cap. The desktop app answers
+`ready` once the hand is in place (or the window has settled for kinds without a reach), and never
+later than **1,200 ms** when she has to fly to a new window or **400 ms** for a reach within the
+window she is already at (it answers at the cap if she is not there yet). The daemon keeps its own
+safety cap of 1,500 ms in case an answer is lost. No wait at all when: the setting is off, presence
+is paused (game, fullscreen, hands-off, screen locked, private target; the app answers `gated` at
+once), no desktop app is attached (headless daemon, CLI), the turn came from another device
+(`turnAway`: nobody is at the PC), or the avatar cannot move (`cannot-move`). Daemon side this is a
+small new module (`src/daemon/workPresence.ts`) handed to the brain as a dependency; `runtime.ts`
+gets three lines (an import, the `DaemonUiBridge` field, the brain dependency).
 
 (The caps are my call: long enough for a ~1 s flight, short enough that ten presses in one
 window add ~4 s at most. They are constants, easy to tune once Brandon has watched it.)
@@ -272,7 +276,7 @@ per capture on every platform).
 The first build covers chat turns. Missions and workflows that drive the real desktop
 (`missionPlan.ts` `operate` / `ide` steps; `workflowRunner.ts` ~4969 builds its own hands tools
 and host) follow as a second step with the same pieces: their tool hosts implement
-`showWorkTarget`, their targets reach the desktop app through a geometry-only daemon event, and
+`showWorkTarget`, their targets reach the desktop app through the same `ui.workTarget` question, and
 "work is over" is the step finishing plus the linger. When a chat turn and a mission both have
 a target, the chat turn wins; the mission's targets are dropped (not queued) while a chat turn
 is working.
@@ -293,7 +297,8 @@ New `src/main/workPresence.ts` (`WorkPresenceController`), fed from both BrainEv
    `{ phase: "travel" | "arrive" | "reach" | "work" | "done" | "return", kind, handTarget?: {x, y}
    (in canvas pixels), side: "left" | "right", windowDir?: {dx, dy} }`. Geometry only.
 6. When the renderer reports the hand in place (`stage:work-presence-ready {targetId}`; or the
-   window settled for `window` / `type` / `datapad` kinds), sends `presence.ready` to the daemon.
+   window settled for `window` / `type` / `look` / `datapad` kinds), answers the daemon's pending
+   `ui.workTarget` / `onWorkTarget` call with `ready` (or at the cap).
 7. After the turn ends (`status idle`, `reply-end`, or `error`), sends `done` (the renderer plays
    the "done" gesture and opens the held balloon). It ends the visit (`return`) once the balloon has
    closed plus a **2.5 s linger**, or 2.5 s after the turn ends when there is no reply text. A new
