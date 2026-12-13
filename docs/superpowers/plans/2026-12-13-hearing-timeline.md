@@ -196,7 +196,7 @@ Turn X-Ray reads the recorder instead of the daemon's fast-command telemetry.
 - Modify: `src/renderer/src/settings/turnXrayPanel.ts`:
   - remove `deriveTtfaFromTraces` (L191);
   - show "heard her after N ms (from her first audio / scheduled audio / cue)", or "first words on screen after N ms" for a typed turn;
-  - add a compact table of `recentHearing` with these columns: heard after, transcript, cue, answer scheduled, answer started, first result (with a "waited on you" mark), and interruption → silence;
+  - add a compact table of `recentHearing` with three columns: heard after (with its source), when, and route (voice or fast). Each row's details hold transcript, cue, answer scheduled, answer started, first result (with a "waited on you" mark) and interruption → silence (d9bb79, G3);
   - use "—" for a missing value.
 - Modify: the panel CSS (`src/renderer/src/settings.css`, the Turn X-Ray block): use the tokens only.
 - UI notes from d9bb79 (G2):
