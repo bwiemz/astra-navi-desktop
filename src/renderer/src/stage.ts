@@ -214,6 +214,7 @@ import {
   type ReachBoneFrame,
   type ReachFrame,
 } from "./avatarReach.ts";
+import { TRAVEL_IDLE_FRAME, TravelChoreography, type TravelFrame } from "./avatarTravel.ts";
 import type { StageReachGeometry, StageWorkPresence } from "../../shared/workPresence.ts";
 import {
   computeCompanionStateModulation,
@@ -709,6 +710,8 @@ const LIVELY_FOR_MS = 2500;
 
 const TALK_MORPHS = ["あ", "aa", "a", "A", "jawOpen", "mouthOpen"] as const;
 const DEG = Math.PI / 180;
+/** Her feet trail more than this in flight: MMD leg IK is off so her legs can move. */
+const FLIGHT_IK_OFF_DEG = 0.5;
 
 /** Moves a value toward its target at a rate that does not depend on the frame rate. */
 function approach(current: number, target: number, perSecond: number, dt: number): number {
@@ -1255,6 +1258,15 @@ export class Stage {
   /** Sideways shift while reaching: goal and eased value in canvas px, applied in world units. */
   private workShift = { goalPx: 0, px: 0, world: 0 };
   private workFingers: ArmSide | null = null;
+  /** Her flight and her datapad or typing (avatarTravel.ts): idle unless one of them is live. */
+  private readonly travel = new TravelChoreography();
+  private travelFrame: Readonly<TravelFrame> = TRAVEL_IDLE_FRAME;
+  /** Her flight's lift of the model root, in world units. */
+  private travelLiftWorld = 0;
+  /** Where the held datapad sits (between her wrists) and how far apart her wrists are. */
+  private padSpot: { at: Vector3; span: number } | null = null;
+  /** MMD IK states as they were before her flight turned them off, to put back after. */
+  private mmdIkBeforeFlight: Uint8Array | null = null;
   /** A start that fades by itself: used when she is woken. */
   private startle = 0;
   private touchSquishDeg = 0;
@@ -1697,7 +1709,9 @@ export class Stage {
 
   private stepTransientProps(t: number, musicFrame: MusicReactiveFrame | null): void {
     const canShow = !this.asleep && !this.gpuYieldedTo2D && this.visible;
-    const showDatapad = canShow && (this.toolChoreographyActive || this.missionPropActive);
+    const held = this.travelFrame.pad;
+    const showDatapad =
+      canShow && (this.toolChoreographyActive || this.missionPropActive || held > 0);
     const beatDrop =
       !this.reducedMotion &&
       Boolean(
@@ -1715,7 +1729,9 @@ export class Stage {
       const { mesh, material } = this.transientPropDatapad;
       mesh.setEnabled(showDatapad);
       mesh.isVisible = showDatapad;
-      if (showDatapad) {
+      if (showDatapad && held > 0) {
+        this.holdDatapad(mesh, material, held, scale);
+      } else if (showDatapad) {
         const bob = this.reducedMotion ? 0 : Math.sin(t * 2.2) * 0.22 * scale;
         mesh.position = new Vector3(
           this.baseBounds.centerX + 4.4 * scale,
@@ -1783,6 +1799,24 @@ export class Stage {
       },
       reducedMotion: this.reducedMotion,
     };
+  }
+
+  /**
+   * The datapad held at her chest in both hands, between her wrists and a little toward the
+   * viewer, tilted up toward her face; it fades in and out with the hold. Without arm bones it
+   * sits where her chest is in her bounds.
+   */
+  private holdDatapad(mesh: Mesh, material: StandardMaterial, hold: number, scale: number): void {
+    const b = this.baseBounds;
+    const spot = this.padSpot ?? {
+      at: new Vector3(b.centerX + this.workShift.world, b.centerY + b.height * 0.16, 0),
+      span: b.height * 0.22,
+    };
+    const size = Math.max(0.2 * scale, (spot.span * 1.15) / 2.1);
+    mesh.position = new Vector3(spot.at.x, spot.at.y, spot.at.z - spot.span * 0.2);
+    mesh.scaling = new Vector3(size, size, size);
+    mesh.rotation = new Vector3(-0.6, 0, 0);
+    material.alpha = 0.52 * hold;
   }
 
   private readCurrentDpr(): number {
@@ -3745,11 +3779,13 @@ export class Stage {
   /**
    * A work-presence cue. `reach` sends her hand to `handTarget` and holds it there until a cue
    * that is not a reach; `look` turns her eyes and head toward `lookDir`; every other cue lowers
-   * the hand (their own visuals are drawn elsewhere). Without arm bones she points toward the
-   * side instead and is ready at once.
+   * the hand. Without arm bones she points toward the side instead and is ready at once. Her
+   * flight, datapad, typing and "done" (a nod and a perk) follow every cue (`stepTravel`).
    */
   setWorkPresence(msg: StageWorkPresence): void {
     this.stir();
+    this.travel.cue(msg);
+    if (msg.phase === "done") this.play("nod");
     const hand = msg.handTarget;
     const usable = hand !== null && Number.isFinite(hand.x) && Number.isFinite(hand.y);
     if (msg.phase === "reach" && hand !== null && usable && this.rig?.getBoneWorld) {
@@ -3794,6 +3830,7 @@ export class Stage {
       if (!rest || !upper || !lower) return null;
       const world = Vector3.TransformCoordinates(rest, toWorld);
       world.x -= this.workShift.world;
+      world.y -= this.travelLiftWorld;
       const at = worldToCanvas(world, vp, canvas);
       const radius = projectedLength(world, (upper.length() + lower.length()) * scale, vp, canvas);
       return at && radius !== null ? { at, radius } : null;
@@ -3885,6 +3922,87 @@ export class Stage {
     this.reachOwed = null;
     this.workShift = { goalPx: 0, px: 0, world: 0 };
     this.workFingers = null;
+    this.travel.reset();
+    this.travelFrame = TRAVEL_IDLE_FRAME;
+    this.travelLiftWorld = 0;
+    this.padSpot = null;
+    this.mmdIkBeforeFlight = null;
+    this.setStageOpacity(1);
+  }
+
+  /** Her flight and work poses for one frame: runs only while a travel or work term is live. */
+  private stepTravel(rig: Rig | null, dt: number): void {
+    if (!this.travel.active) {
+      this.travelFrame = TRAVEL_IDLE_FRAME;
+      return;
+    }
+    const velocity = this.perchTelemetry.velocity;
+    const frame = this.travel.step(dt, { velocity, reducedMotion: this.reducedMotion });
+    this.travelFrame = frame;
+    this.setStageOpacity(frame.pose.opacity);
+    if (rig) {
+      this.liftModel(rig, frame.pose.liftPx);
+      this.padSpot = frame.pad > 0 ? this.datapadSpot(rig) : null;
+      this.holdMmdIk(rig, frame.pose.legTrailDeg > FLIGHT_IK_OFF_DEG);
+    }
+    this.stir();
+  }
+
+  /**
+   * MMD leg IK keeps her feet planted, which is right for the take-off crouch and the landing
+   * but holds her legs still in flight: it is off while her feet trail, and put back after.
+   */
+  private holdMmdIk(rig: Rig, flying: boolean): void {
+    const states = rig.mmdModel?.ikSolverStates;
+    if (!states) return;
+    if (flying && this.mmdIkBeforeFlight === null) {
+      this.mmdIkBeforeFlight = states.slice();
+      states.fill(0);
+    } else if (!flying && this.mmdIkBeforeFlight !== null) {
+      states.set(this.mmdIkBeforeFlight);
+      this.mmdIkBeforeFlight = null;
+    }
+  }
+
+  /** Raises the model root by `liftPx` canvas px (MMD and VRM roots; others stay down). */
+  private liftModel(rig: Rig, liftPx: number): void {
+    const root = rig.mmdModel?.mesh ?? rig.vrmRig?.root;
+    if (!root) return;
+    let world = 0;
+    if (liftPx !== 0) {
+      const canvas = this.cssCanvasSize();
+      const vp = this.freshViewProjection();
+      const plane = new Vector3(this.baseBounds.centerX, this.baseBounds.centerY, 0);
+      const mid = { x: canvas.width / 2, y: canvas.height / 2 };
+      const from = canvasToWorldOnPlane(mid, canvas, vp, plane);
+      const to = canvasToWorldOnPlane({ x: mid.x, y: mid.y - liftPx }, canvas, vp, plane);
+      world = from && to ? to.y - from.y : 0;
+    }
+    this.travelLiftWorld = world;
+    root.position.y = world;
+  }
+
+  /** Between her wrists in the scene, with their distance apart; null without arm bones. */
+  private datapadSpot(rig: Rig): { at: Vector3; span: number } | null {
+    const toWorld = rig.getModelToWorld?.();
+    const left = rig.getBoneWorld?.("leftHand")?.position;
+    const right = rig.getBoneWorld?.("rightHand")?.position;
+    if (!toWorld || !left || !right) return null;
+    const a = Vector3.TransformCoordinates(left, toWorld);
+    const b = Vector3.TransformCoordinates(right, toWorld);
+    const at = a.add(b).scale(0.5);
+    const span = Vector3.Distance(a, b);
+    return [at.x, at.y, at.z, span].every(Number.isFinite) && span > 0 ? { at, span } : null;
+  }
+
+  /** Reduced motion's fade: her whole stage, both canvases, so every kind of model fades. */
+  private setStageOpacity(opacity: number): void {
+    const value = opacity >= 1 ? "" : opacity.toFixed(3);
+    for (const el of [this.canvas, this.canvas2d]) {
+      // Headless test canvases have no style.
+      const style = (el as { style?: CSSStyleDeclaration } | null)?.style;
+      if (style && style.opacity !== value) style.opacity = value;
+    }
   }
 
   /** Where her eyes go for her work, with how strongly: her hand while reaching, else a look. */
@@ -4112,6 +4230,7 @@ export class Stage {
   /** Removes the current model, if any. */
   clearModel(): void {
     this.endWorkPresence();
+    this.disposeTransientProps();
     this.stopMotionClip();
     this.cortanaHologram.detachRigMaterials();
     this.layers.unregister("canvas-2d-avatar");
@@ -4708,6 +4827,15 @@ export class Stage {
           readyFraction: Number(this.avatarReach.readyFraction().toFixed(4)),
           shiftPx: Number(this.workShift.px.toFixed(2)),
         },
+        travel: {
+          hipsPitchDeg: Number(this.travelFrame.pose.hipsPitchDeg.toFixed(3)),
+          hipsRollDeg: Number(this.travelFrame.pose.hipsRollDeg.toFixed(3)),
+          bodyYawDeg: Number(this.travelFrame.pose.bodyYawDeg.toFixed(3)),
+          liftPx: Number(this.travelFrame.pose.liftPx.toFixed(3)),
+          opacity: Number(this.travelFrame.pose.opacity.toFixed(3)),
+          pad: Number(this.travelFrame.pad.toFixed(3)),
+          typing: Number(this.travelFrame.typing.toFixed(3)),
+        },
         gazeTarget: [Number(this.gazeTarget.x.toFixed(4)), Number(this.gazeTarget.y.toFixed(4))],
         desktopCursorDir: this.getDesktopCursorDirection(),
         avatarVisible: this.visible,
@@ -5052,6 +5180,8 @@ export class Stage {
     this.clock += safeDt;
     const t = this.clock;
     this.stepWebcamParallax(safeDt);
+    // A 2D picture does not fly, but under reduced motion it fades like a 3D one.
+    this.stepTravel(null, safeDt);
 
     this.sleep = approach(this.sleep, this.asleep ? 1 : 0, this.asleep ? 1.2 : 5, safeDt);
     this.attention = approach(this.attention, this.listening && !this.asleep ? 1 : 0, 5, safeDt);
@@ -5467,6 +5597,9 @@ export class Stage {
     // --- body + motion clips (VMD / VRMA) + unified procedural soul --------
     const awake = 1 - this.sleep;
     this.stepWorkPresence(rig, dt);
+    this.stepTravel(rig, dt);
+    const trip = this.travelFrame.pose;
+    const workArms = this.travelFrame.arms;
     const idleProfile = IDLE_LOOP_PROFILES[this.idlePreset] ?? IDLE_LOOP_PROFILES["calm-breathe"];
     if (t >= this.nextSaccadeAt) {
       const saccadeSpan = Math.max(
@@ -5748,7 +5881,8 @@ export class Stage {
         motion.perk * 2 -
         motion.bow * 22 -
         this.sleep * 4 +
-        seatedPeek.upperPitchDeg;
+        seatedPeek.upperPitchDeg -
+        trip.upperPitchDeg;
 
       rig.setBoneRotation("eyes", eyeRotation);
       rig.setBoneRotation("leftEye", eyeRotation.clone());
@@ -5757,9 +5891,9 @@ export class Stage {
       rig.setBoneRotation(
         "hips",
         Quaternion.RotationYawPitchRoll(
-          (weightShift * 0.9 + musicYaw * 0.35) * DEG,
-          seatedPeek.hipsPitchDeg * DEG,
-          (weightShift * 0.7 + musicRoll * 0.35) * DEG,
+          (weightShift * 0.9 + musicYaw * 0.35 - trip.bodyYawDeg - this.travelFrame.turnDeg) * DEG,
+          (seatedPeek.hipsPitchDeg - trip.hipsPitchDeg) * DEG,
+          (weightShift * 0.7 + musicRoll * 0.35 - trip.hipsRollDeg) * DEG,
         ),
       );
       const parallaxYaw = hologramActive ? 0 : this.webcamParallax.yawDeg * awake;
@@ -5805,7 +5939,8 @@ export class Stage {
               this.audioCueSmoothed.nodDrive * 4.5) -
             this.sleep * 20 +
             this.startle * 6 +
-            this.touchSquishDeg * 0.65) *
+            this.touchSquishDeg * 0.65 -
+            workArms.headPitchDeg) *
             DEG,
           (this.tilt * 9 * awake +
             procPose.headTiltDeg * 0.5 * awake +
@@ -5840,37 +5975,56 @@ export class Stage {
       const setArm = (bone: RigBoneKey, pose: Quaternion): void =>
         rig.setBoneRotation(bone, blendArmPose(this.reachFrame, bone, pose));
 
+      // Her datapad or typing (avatarTravel.ts), with her arms swept back while she flies.
+      const { leftArm: wl, leftElbow: wle, rightArm: wr, rightElbow: wre } = workArms;
       setArm(
         "leftArm",
         Quaternion.RotationYawPitchRoll(
-          motion.cheer * 14 * DEG,
-          0,
-          -armDrop + motion.cheer * 78 * DEG - motion.shrug * 10 * DEG,
+          motion.cheer * 14 * DEG + (wl.yawDeg - trip.armsBackDeg) * DEG,
+          wl.pitchDeg * DEG,
+          -armDrop + motion.cheer * 78 * DEG - motion.shrug * 10 * DEG + wl.rollDeg * DEG,
         ),
       );
       setArm(
         "leftElbow",
         Quaternion.RotationYawPitchRoll(
-          elbowForward * leftEase,
-          0,
-          -elbowIn * leftEase + motion.cheer * (58 - motion.waveSwing * 22) * DEG - motion.shrug * 35 * DEG,
+          elbowForward * leftEase + wle.yawDeg * DEG,
+          wle.pitchDeg * DEG,
+          -elbowIn * leftEase +
+            motion.cheer * (58 - motion.waveSwing * 22) * DEG -
+            motion.shrug * 35 * DEG +
+            wle.rollDeg * DEG,
         ),
       );
 
       setArm(
         "rightArm",
         Quaternion.RotationYawPitchRoll(
-          (motion.wave * -15 + motion.point * -32 + motion.think * -24 + motion.salute * -28 + motion.cheer * -14) * DEG,
-          motion.point * -38 * DEG,
-          armDrop - (motion.wave * 86 + motion.cheer * 78 + motion.salute * 68 + motion.think * 42 + motion.point * 44) * DEG,
+          (motion.wave * -15 +
+            motion.point * -32 +
+            motion.think * -24 +
+            motion.salute * -28 +
+            motion.cheer * -14) *
+            DEG +
+            (wr.yawDeg + trip.armsBackDeg) * DEG,
+          motion.point * -38 * DEG + wr.pitchDeg * DEG,
+          armDrop -
+            (motion.wave * 86 +
+              motion.cheer * 78 +
+              motion.salute * 68 +
+              motion.think * 42 +
+              motion.point * 44) *
+              DEG +
+            wr.rollDeg * DEG,
         ),
       );
       setArm(
         "rightElbow",
         Quaternion.RotationYawPitchRoll(
-          -elbowForward * rightEase,
-          0,
-          elbowIn * rightEase +
+          -elbowForward * rightEase + wre.yawDeg * DEG,
+          wre.pitchDeg * DEG,
+          wre.rollDeg * DEG +
+            elbowIn * rightEase +
             (motion.wave * (-70 + motion.waveSwing * 28) +
               motion.cheer * (-58 + motion.waveSwing * 22) +
               motion.salute * -105 +
@@ -5882,6 +6036,10 @@ export class Stage {
       );
 
       // Drive extended lower-body & hand bones for seated titlebar-top perch and whisper edge-peek.
+      // While she flies her feet trail: thighs back, knees bent (identity at rest, so unchanged).
+      // A negative pitch takes a thigh back and bends a knee, measured on her MMD model and a VRM.
+      const thighTrail = Quaternion.RotationYawPitchRoll(0, -trip.legTrailDeg * 0.5 * DEG, 0);
+      const kneeTrail = Quaternion.RotationYawPitchRoll(0, -trip.legTrailDeg * DEG, 0);
       rig.setBoneRotation(
         "leftUpperLeg",
         new Quaternion(
@@ -5889,7 +6047,7 @@ export class Stage {
           seatedPeek.leftUpperLeg[1],
           seatedPeek.leftUpperLeg[2],
           seatedPeek.leftUpperLeg[3],
-        ),
+        ).multiply(thighTrail),
       );
       rig.setBoneRotation(
         "rightUpperLeg",
@@ -5898,7 +6056,7 @@ export class Stage {
           seatedPeek.rightUpperLeg[1],
           seatedPeek.rightUpperLeg[2],
           seatedPeek.rightUpperLeg[3],
-        ),
+        ).multiply(thighTrail),
       );
       rig.setBoneRotation(
         "leftLowerLeg",
@@ -5907,7 +6065,7 @@ export class Stage {
           seatedPeek.leftLowerLeg[1],
           seatedPeek.leftLowerLeg[2],
           seatedPeek.leftLowerLeg[3],
-        ),
+        ).multiply(kneeTrail),
       );
       rig.setBoneRotation(
         "rightLowerLeg",
@@ -5916,7 +6074,7 @@ export class Stage {
           seatedPeek.rightLowerLeg[1],
           seatedPeek.rightLowerLeg[2],
           seatedPeek.rightLowerLeg[3],
-        ),
+        ).multiply(kneeTrail),
       );
       rig.setBoneRotation(
         "leftFoot",

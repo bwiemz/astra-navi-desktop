@@ -86,6 +86,8 @@ import {
   Stage,
   type StageCompanionStateEnums,
 } from "./stage.ts";
+import { awayAfterCue } from "./avatarTravel.ts";
+import type { StageUiOpenState, StageWorkPresence } from "../../shared/workPresence.ts";
 import { VoiceIO } from "./voice.ts";
 
 /**
@@ -386,9 +388,27 @@ function initMagneticChat(rawSaved?: unknown): void {
 
 let logOpen = false;
 let layout: WindowLayout | null = null;
+/** From a visit's first cue until `done`, `return` or `home` (RB21): her window stays compact. */
+let workingAway = false;
+/** Her balloon had something to show while she was away: it opens where she is at `done`. */
+let balloonHeld = false;
+let reportedUiOpen: StageUiOpenState | null = null;
+
+/** Away, her reply waits; an approval question never does, as her turn waits on his answer. */
+function holdingBalloon(): boolean {
+  return workingAway && permissionQueue.length === 0;
+}
+
 function updateLayout(): void {
+  if (holdingBalloon() && !balloon.hidden) {
+    // What was up when she set off, or after a question was answered, waits for `done` too.
+    balloon.hidden = true;
+    balloonHeld = true;
+  }
+  // The ask box or the log he opens himself is not held back.
+  const away = holdingBalloon() && askForm.hidden && !logOpen;
   const wanted: WindowLayout =
-    avatarOnly
+    avatarOnly || away
       ? "compact"
       : logOpen && !fixedSize
         ? "log"
@@ -403,9 +423,51 @@ function updateLayout(): void {
     "--ask-clear",
     floating ? `${askForm.offsetHeight + 24}px` : "0px",
   );
+  reportUiOpen();
   if (wanted === layout) return;
   layout = wanted;
   bridge.setLayout(wanted);
+}
+
+/** What he can see open; in avatar-only mode none of them shows (style.css hides them). */
+function uiOpenState(): StageUiOpenState {
+  const shown = !avatarOnly;
+  return {
+    askOpen: shown && !askForm.hidden,
+    logOpen: shown && logOpen,
+    balloonOpen: shown && !balloon.hidden,
+  };
+}
+
+/** RB20: each open or close of the ask box, the log and her balloon, told to the app once. */
+function reportUiOpen(force = false): void {
+  const state = uiOpenState();
+  const last = reportedUiOpen;
+  const same =
+    last !== null &&
+    last.askOpen === state.askOpen &&
+    last.logOpen === state.logOpen &&
+    last.balloonOpen === state.balloonOpen;
+  if (same && !force) return;
+  reportedUiOpen = state;
+  bridge.reportUiOpenState?.(state);
+}
+
+/** A work-presence cue: away from a visit's first cue; what she held back opens when it ends. */
+function onWorkPresenceCue(msg: StageWorkPresence): void {
+  const wasAway = workingAway;
+  const before = reportedUiOpen;
+  workingAway = awayAfterCue(workingAway, msg);
+  if (wasAway && !workingAway && balloonHeld) {
+    balloonHeld = false;
+    if (liveHasContent()) showBalloon();
+  }
+  updateLayout();
+  // The app keeps her at her work only for a balloon reported open after `done`: it hears of an
+  // open balloon then, even when nothing changed.
+  if (msg.phase === "done" && uiOpenState().balloonOpen && reportedUiOpen === before) {
+    reportUiOpen(true);
+  }
 }
 
 function updateStatusPill(): void {
@@ -519,6 +581,11 @@ function showBalloon(): void {
   if (logOpen) {
     // With the conversation open, what is live is shown at its foot, not in a balloon.
     logLive.hidden = !liveHasContent();
+    return;
+  }
+  if (holdingBalloon()) {
+    // She is working away from home: what she has to say opens where she is at `done`.
+    balloonHeld = true;
     return;
   }
   balloon.hidden = false;
@@ -2724,6 +2791,7 @@ async function start(): Promise<void> {
   });
   bridge.onWorkPresence?.((msg) => {
     stage?.setWorkPresence?.(msg);
+    onWorkPresenceCue(msg);
   });
   let pendingPerchTelemetry: PerchTelemetry | null = null;
   bridge.onPerchTelemetry?.((telemetry) => {
