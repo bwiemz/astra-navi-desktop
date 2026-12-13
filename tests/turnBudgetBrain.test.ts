@@ -143,12 +143,10 @@ async function rig(
         return functions;
       },
     },
-    ...(budgets
-      ? {
-          turnBudgets: DEFAULT_TURN_BUDGETS,
-          budgetClock: { now: () => clock.t, wallNow: () => clock.t },
-        }
-      : {}),
+    // The clock is given with or without budgets: a budget given by default would otherwise
+    // run on the real clock, which the test's jumps never reach, and pass unseen.
+    budgetClock: { now: () => clock.t, wallNow: () => clock.t },
+    ...(budgets ? { turnBudgets: DEFAULT_TURN_BUDGETS } : {}),
   });
   return { brain, prompts, events, audited, traces, hosts, clock, script };
 }

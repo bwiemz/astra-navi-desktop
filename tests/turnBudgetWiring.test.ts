@@ -9,9 +9,10 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChatHistoryItem } from "node-llama-cpp";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { TOOLS } from "../src/core/permissions.ts";
 import type { ChatSessionLike, ChatSessionPromptOptions } from "../src/core/openaiBackend.ts";
+import { BUDGET_DECLINE_RESULT } from "../src/core/turnBudget.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
 const ROOT = process.cwd();
@@ -28,9 +29,11 @@ afterEach(async () => {
 class ThreeSumsSession implements ChatSessionLike {
   private history: ChatHistoryItem[];
   readonly results: string[];
-  constructor(results: string[], systemPrompt: string) {
+  private readonly afterFirst: () => void;
+  constructor(results: string[], systemPrompt: string, afterFirst: () => void = () => undefined) {
     this.results = results;
     this.history = [{ type: "system", text: systemPrompt }];
+    this.afterFirst = afterFirst;
   }
   getChatHistory(): ChatHistoryItem[] {
     return [...this.history];
@@ -43,6 +46,7 @@ class ThreeSumsSession implements ChatSessionLike {
     if (calculate) {
       for (let i = 0; i < 3; i += 1) {
         this.results.push(String(await calculate.handler({ expression: `2 + ${i}` })));
+        if (i === 0) this.afterFirst();
       }
     }
     const reply = "[[neutral]] Four, Captain.";
@@ -70,13 +74,24 @@ describe("turn budgets are opt-in at the daemon", () => {
     await daemon.start();
     cleanups.push(() => daemon.stop());
     const results: string[] = [];
+    // After the first call the clock a budget would read leaps a million seconds ahead, and no
+    // real time passes: a budget the daemon gave its brain by default would decline the rest.
+    // Production code gets no hook for this; the test moves the clock every budget defaults to.
+    const realNow = performance.now.bind(performance);
+    let leap = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => realNow() + leap);
+    cleanups.push(async () => clock.mockRestore());
     const engine = daemon.getEngine() as unknown as {
       nativeLocalSession: (systemPrompt: string) => Promise<ChatSessionLike>;
       isDownloaded: () => Promise<boolean>;
       hasLocalModelSync: () => boolean;
     };
     engine.nativeLocalSession = (systemPrompt) =>
-      Promise.resolve(new ThreeSumsSession(results, systemPrompt));
+      Promise.resolve(
+        new ThreeSumsSession(results, systemPrompt, () => {
+          leap = 1e9;
+        }),
+      );
     engine.isDownloaded = () => Promise.resolve(true);
     engine.hasLocalModelSync = () => true;
     const brain = daemon.getBrain();
@@ -84,9 +99,11 @@ describe("turn budgets are opt-in at the daemon", () => {
 
     brain.send("Add it up three times.", { spoken: true });
     await brain.whenIdle();
+    clock.mockRestore();
 
+    expect(leap).toBe(1e9);
     expect(results).toHaveLength(3);
-    for (const result of results) expect(result).not.toMatch(/ran out of time|out of time/i);
+    for (const result of results) expect(result).not.toContain(BUDGET_DECLINE_RESULT);
     const traces = daemon.traces.list();
     expect(traces.length).toBeGreaterThan(0);
     for (const trace of traces) expect(trace).not.toHaveProperty("budget");
