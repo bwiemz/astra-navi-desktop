@@ -646,20 +646,25 @@ export function createHandsTools(
               // Only a listing this step already holds gives a rect: asking the helper for a fresh
               // list would renumber the one she was shown, and a number must keep its control.
               let pressRect: PresenceRect | undefined;
-              if (adapter && pressing.name) {
-                const fullList = await a11y.controls(where, "").catch(() => null);
-                if (fullList && fullList.controls.length > 0) {
-                  const matched = matchControlExact(fullList.controls, pressing);
-                  if (matched.kind === "ambiguous") {
-                    throw new SeveralControls(matched.choices, matched.exact);
-                  }
-                  if (matched.kind === "none") {
-                    throw new NoSuchControl("NOMATCH");
-                  }
-                  if (matched.kind === "match") pressRect = matched.control.rect;
-                }
-              }
               try {
+                if (adapter && pressing.name) {
+                  // By name, the helper narrows its listing to those words, so its cap on a long
+                  // list cannot hide the control. By number, the full list: a number must keep
+                  // its control.
+                  const fullList = await a11y
+                    .controls(where, pressing.which === undefined ? pressing.name : "")
+                    .catch(() => null);
+                  if (fullList && fullList.controls.length > 0) {
+                    const matched = matchControlExact(fullList.controls, pressing);
+                    if (matched.kind === "ambiguous") {
+                      throw new SeveralControls(matched.choices, matched.exact);
+                    }
+                    if (matched.kind === "none") {
+                      throw new NoSuchControl("NOMATCH");
+                    }
+                    if (matched.kind === "match") pressRect = matched.control.rect;
+                  }
+                }
                 await showAt("press", target, { elementRect: pressRect });
                 if (stopped()) return PRESS_STOPPED;
                 const pressed = await a11y.press(where, pressing);

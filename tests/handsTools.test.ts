@@ -487,6 +487,61 @@ describe("pressing a control", () => {
     );
   });
 
+  describe("RB49: a press by name checks the listing narrowed to that name", () => {
+    const bits = Array.from({ length: 36 }, (_unused, index) => ({
+      n: index + 1,
+      kind: "checkbox",
+      name: `Bit ${index}`,
+    }));
+
+    it("finds a control past the cap of the full listing and presses it", async () => {
+      const { operate, hands } = rig({ adapter: true });
+      hands.controls.mockImplementation(async (_where: unknown, words: string) =>
+        words === ""
+          ? { window: "KCalc", controls: bits, more: 40, text: [] }
+          : { window: "KCalc", controls: [{ n: 1, kind: "button", name: "7" }], more: 0, text: [] },
+      );
+      hands.press.mockResolvedValue({ kind: "button", name: "7" });
+      expect(await operate({ action: "press", window: "kate", name: "7" })).toBe(
+        'Pressed the button "7" in org.kde.kate. Check what changed before the next step.',
+      );
+      expect(hands.controls).toHaveBeenCalledWith(expect.anything(), "7");
+      expect(hands.press).toHaveBeenCalledWith(
+        { pid: 4242, title: "notes.txt — Kate" },
+        { name: "7", which: undefined },
+      );
+    });
+
+    it("looks for the words on screen when no listing has the name", async () => {
+      const { operate, hands, findOnScreen, audited } = rig({ adapter: true });
+      hands.controls.mockResolvedValue({ window: "KCalc", controls: bits, more: 40, text: [] });
+      expect(await operate({ action: "press", window: "kate", name: "Frobnicate" })).toBe(
+        'No control matches "Frobnicate" in org.kde.kate, and those words are not on screen either. List the controls to see their names.',
+      );
+      expect(findOnScreen).toHaveBeenCalledWith("Frobnicate", undefined);
+      expect(hands.press).not.toHaveBeenCalled();
+      expect(audited).toEqual(["failed:asked"]);
+    });
+
+    it("lists numbered choices when two controls match exactly", async () => {
+      const { operate, hands, state } = rig({ adapter: true });
+      hands.controls.mockResolvedValue({
+        window: "KCalc",
+        controls: [
+          { n: 1, kind: "button", name: "7" },
+          { n: 2, kind: "menu item", name: "7", hidden: true },
+        ],
+        more: 0,
+        text: [],
+      });
+      expect(await operate({ action: "press", window: "kate", name: "7" })).toMatch(
+        /^Several controls match "7"\. Say which by its number \(which\):\n1\. button "7"\n2\. menu item "7"/,
+      );
+      expect(hands.press).not.toHaveBeenCalled();
+      expect(state.tainted).toBe(1);
+    });
+  });
+
   it("passes on the helper's own refusal in its words", async () => {
     const { operate, hands, audited } = rig();
     hands.press.mockRejectedValue(new HandsRefusal('The button "Save" is greyed out right now.'));
