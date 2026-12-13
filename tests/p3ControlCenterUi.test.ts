@@ -1015,10 +1015,23 @@ describe("Phase 3 Control Center UIs — anchors, DOM safety, panels, and lock/o
     });
 
     it("a typed latest turn is shown as text, not audio", async () => {
-      const { root } = await mountWith({ ttfaMs: null, firstTextMs: 350, recentHearing: [] });
+      const { root } = await mountWith({ ttfaMs: null, latestTyped: true, firstTextMs: 350, recentHearing: [] });
       const metric = root.querySelector('[data-metric="ttfa"]');
       expect(metric?.textContent).toContain("first words on screen after 350 ms");
       expect(metric?.textContent).not.toContain("from her first audio");
+    });
+
+    it("a typed latest turn without a first word never shows a spoken number", async () => {
+      const { root } = await mountWith({
+        ttfaMs: 777,
+        heardFrom: "answerStarted",
+        latestTyped: true,
+        firstTextMs: null,
+        recentHearing: [],
+      });
+      const text = root.querySelector('[data-metric="ttfa"]')?.textContent ?? "";
+      expect(text).toContain("— (latest turn was typed)");
+      expect(text).not.toContain("777");
     });
 
     it("a missing first result shows a dash", async () => {

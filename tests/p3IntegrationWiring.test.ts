@@ -475,9 +475,47 @@ describe("Phase 3 Cross-Track Integration Wiring (Tracks 1, 2, 3, 4, 5)", () => 
     expect(recent[9]?.seq).toBe(3);
     expect(spoken["firstTextMs"] ?? null).toBeNull();
 
-    // forShow lists newest first, so the latest trace is the first one
-    traces = [spokenTrace(false, 350), spokenTrace(true, 410)];
-    expect((await call())["firstTextMs"]).toBe(350);
+    // The records start at 1000 + i ms, so the latest spoken one started at 1011.
+    const trace = (
+      kind: string,
+      spoken: boolean,
+      at: number,
+      firstWord: number | null,
+    ): unknown => ({
+      kind,
+      spoken,
+      at: new Date(at).toISOString(),
+      ms: { whole: 900, firstWord, tts: 100 },
+    });
+
+    // forShow lists newest first: a newer typed user trace
+    traces = [trace("user", false, 5000, 350)];
+    const typed = await call();
+    expect(typed["ttfaMs"]).toBeNull();
+    expect(typed["latestTyped"]).toBe(true);
+    expect(typed["firstTextMs"]).toBe(350);
+    expect(typed["heardFrom"]).toBeUndefined();
+    expect((typed["recentHearing"] as unknown[]).length).toBe(10);
+
+    // typed with no first word: still no spoken number
+    traces = [trace("user", false, 5000, null)];
+    const noWord = await call();
+    expect(noWord["ttfaMs"]).toBeNull();
+    expect(noWord["latestTyped"]).toBe(true);
+    expect(noWord["firstTextMs"]).toBeNull();
+
+    // a typed trace older than the newest spoken record loses
+    traces = [trace("user", false, 500, 350)];
+    const older = await call();
+    expect(older["ttfaMs"]).toBe(511);
+    expect(older["latestTyped"]).toBe(false);
+    expect(older["firstTextMs"]).toBeNull();
+
+    // a newer ship trace is not the latest turn
+    traces = [trace("ship", false, 5000, 350), trace("user", true, 500, 410)];
+    const ship = await call();
+    expect(ship["ttfaMs"]).toBe(511);
+    expect(ship["latestTyped"]).toBe(false);
 
     // no record and a fallback-able trace: the old firstWord + tts sum is gone
     const bare = { ...deps, latestTtfaMs: () => null, hearing: () => ({ latest: () => undefined, recent: () => [] }) };

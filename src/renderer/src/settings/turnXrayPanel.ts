@@ -32,6 +32,8 @@ export interface TurnXrayDiagnosticsSnapshot {
   recentHearing?: HearingTurn[];
   /** First words on screen when the latest turn was typed. */
   firstTextMs?: number | null;
+  /** The latest turn was typed: never show a spoken number for it. */
+  latestTyped?: boolean;
   vramUsedMb: number | null;
   vramTotalMb: number | null;
   cpuRamUsedMb: number | null;
@@ -130,6 +132,7 @@ export function mountTurnXrayPanel(
     heardFrom: options.initialDiagnostics?.heardFrom,
     recentHearing: options.initialDiagnostics?.recentHearing ?? [],
     firstTextMs: options.initialDiagnostics?.firstTextMs ?? null,
+    latestTyped: options.initialDiagnostics?.latestTyped ?? false,
     vramUsedMb: options.initialDiagnostics?.vramUsedMb ?? null,
     vramTotalMb: options.initialDiagnostics?.vramTotalMb ?? null,
     cpuRamUsedMb: options.initialDiagnostics?.cpuRamUsedMb ?? null,
@@ -266,8 +269,11 @@ export function mountTurnXrayPanel(
 
   const render = (): void => {
     const heardAfter = diag.ttfaMs;
-    if (typeof diag.firstTextMs === "number") {
-      ttfaMetric.valueEl.textContent = `first words on screen after ${Math.round(diag.firstTextMs)} ms`;
+    if (diag.latestTyped === true) {
+      ttfaMetric.valueEl.textContent =
+        typeof diag.firstTextMs === "number"
+          ? `first words on screen after ${Math.round(diag.firstTextMs)} ms`
+          : "— (latest turn was typed)";
       ttfaMetric.detailEl.textContent = "Typed turn, no audio";
     } else if (heardAfter !== null) {
       const source = diag.heardFrom ? ` (from ${HEARD_FROM_LABEL[diag.heardFrom]})` : "";

@@ -734,15 +734,21 @@ export function registerCompanionSoulIpc(deps: CompanionSoulIpcDeps): void {
       const cascadeCfg = router?.getCascadeConfig() ?? null;
       const cascadeTarget = router?.getEscalationTarget() ?? null;
       const traces = deps.traces?.() ?? [];
-      const ttfaMs: number | null = deps.latestTtfaMs?.() ?? null;
       const hearing = deps.hearing?.() ?? null;
       // Newest first, at most 10; the timeline hands them back oldest first.
       const recentHearing = (hearing?.recent(10) ?? []).slice().reverse();
-      // `traces` is shown newest first. A typed turn has no audio, so show when words appeared.
-      const latestTrace = traces[0];
+      // The latest turn is the newer of the newest user trace and the newest spoken record
+      // (a fast voice command writes no trace). `traces` is shown newest first.
+      const latestSpoken = hearing?.latest();
+      const userTrace = traces.find((t) => t.kind === "user");
+      const latestTyped =
+        userTrace?.spoken === false &&
+        (latestSpoken === undefined || Date.parse(userTrace.at) > latestSpoken.startedAt);
+      // A typed turn has no audio: never show the last spoken number for it.
+      const ttfaMs: number | null = latestTyped ? null : (deps.latestTtfaMs?.() ?? null);
       const firstTextMs =
-        latestTrace?.spoken === false && typeof latestTrace.ms.firstWord === "number"
-          ? Math.round(latestTrace.ms.firstWord)
+        latestTyped && typeof userTrace.ms.firstWord === "number"
+          ? Math.round(userTrace.ms.firstWord)
           : null;
       const toMb = (bytes: number | null | undefined): number | null =>
         typeof bytes === "number" && Number.isFinite(bytes) && bytes >= 0
@@ -756,7 +762,8 @@ export function registerCompanionSoulIpc(deps: CompanionSoulIpcDeps): void {
             : "local";
       return {
         ttfaMs,
-        heardFrom: hearing?.latest()?.heardFrom,
+        heardFrom: latestTyped ? undefined : latestSpoken?.heardFrom,
+        latestTyped,
         recentHearing,
         firstTextMs,
         vramUsedMb: toMb(govSnap?.allocatedVramBytes),

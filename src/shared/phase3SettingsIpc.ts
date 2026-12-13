@@ -128,6 +128,8 @@ export interface TurnXrayDiagnosticsSnapshot {
   recentHearing?: HearingTurn[];
   /** First words on screen (ms) when the latest turn was typed, not spoken. */
   firstTextMs?: number | null;
+  /** True when the latest turn was typed, so `ttfaMs` is null and there is no audio time. */
+  latestTyped?: boolean;
   vramUsedMb: number | null;
   vramTotalMb: number | null;
   cpuRamUsedMb: number | null;
