@@ -58,6 +58,7 @@ import { MAX_VFS_READ_BYTES, WasmPluginVfs } from "../src/core/wasmPluginVfs.ts"
 import { WasmPluginWsManager } from "../src/core/wasmPluginWs.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { openSettingsPage, type SettingsPage } from "./helpers/rendererHarness.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
 
@@ -792,7 +793,7 @@ describe("Cross-Platform WebAssembly Plugin Sandbox (Wasmtime + WASI 0.3)", () =
     expect((await validateWasmPreopenRoot(dataDir, ctx, exclusionPolicy)).ok).toBe(false);
     expect((await validateWasmPreopenRoot(home, ctx, exclusionPolicy)).ok).toBe(false);
     expect((await validateWasmPreopenRoot("/", ctx, exclusionPolicy)).ok).toBe(false);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("blocks raw WASI sockets in Wasmtime and enforces allowlist, SSRF, reserved-port, offline, and secret-binding rules on host-mediated HTTP", async ({
     skip,
@@ -1567,7 +1568,7 @@ describe("Cross-Platform WebAssembly Plugin Sandbox (Wasmtime + WASI 0.3)", () =
     expect(serialized).not.toContain(canaryVal);
     expect(serialized).not.toContain("wasm-kv-alpha");
     expect(redacted).toMatchObject({ pluginCount: 1, totalKeys: 1, totalBytes: 48, redacted: true });
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("mediates WebSocket exchanges DNS-pinned with secret scrubbing, max 1 concurrent socket, SSRF/IPv4-mapped IPv6/metadata/reserved-port/offline blocking", async ({
     skip,
@@ -1724,7 +1725,7 @@ describe("Cross-Platform WebAssembly Plugin Sandbox (Wasmtime + WASI 0.3)", () =
     });
     expect(offlineWs.ok).toBe(false);
     expect(offlineWs.reason).toMatch(/Offline mode is on/i);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("enforces R-2 WASM RAM cap via ResourceGovernor (clamping min(manifestCap, governorBudget) and releasing tracked slot in finally)", async ({
     skip,
@@ -2143,7 +2144,7 @@ describe("Cross-Platform WebAssembly Plugin Sandbox (Wasmtime + WASI 0.3)", () =
     });
     expect(devDirectEcho.ok, devDirectEcho.reason).toBe(true);
     expect((devDirectEcho.result as Record<string, unknown>)["settingLabel"]).toBe("");
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("hardens VFS (case-insensitive .GIT/.ENV, trailing dots/spaces, ADS, DOS devices), WS (CRLF, 3xx redirects, NAT64/link-local, malformed RFC 6455 control/binary frames), KV (proto keys & locked store), HTTP (CRLF & scrubbing), and embedder (no-download)", async () => {
     const dir = await makeTempDir();

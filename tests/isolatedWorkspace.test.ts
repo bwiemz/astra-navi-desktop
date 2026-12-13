@@ -15,6 +15,7 @@ import {
 } from "../src/core/isolatedWorkspace.ts";
 import { requireBwrap } from "./helpers/bwrap.ts";
 import { testDoubleDriver } from "./helpers/workspaceTestDouble.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const tempDirs: string[] = [];
 const managers: IsolatedWorkspaceManager[] = [];
@@ -252,7 +253,7 @@ describe("F3.2 Isolated Virtual Workspace", () => {
 
       expect(existsSync(socketDir)).toBe(false);
     },
-    20_000,
+    testLimit(20_000),
   );
 
   it("rejects non-array mounts, broad paths (~, /, ~/.config, /etc), symlinks, and unsafe containerPaths", async () => {

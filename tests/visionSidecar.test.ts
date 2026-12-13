@@ -26,6 +26,7 @@ import {
   type VisionDescribeOptions,
   type VisionDescriber,
 } from "../src/core/visionSidecar.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const tempDirs: string[] = [];
 
@@ -1185,5 +1186,5 @@ describe("Round 3 vision catalog integrity, pairing precision, migration, flags,
     expect(r2).toBe("served-ngl-99");
     expect(r3).toBe("served-ngl-0");
     await drainSidecar.dispose();
-  }, 20_000);
+  }, testLimit(20_000));
 });

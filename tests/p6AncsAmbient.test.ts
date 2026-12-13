@@ -41,6 +41,7 @@ import { CompanionSenses } from "../src/core/companionSenses.ts";
 import { generateSelfSignedCertPem } from "../src/core/selfSignedCert.ts";
 import { shouldRunPrivateBus, startPrivateBus } from "./helpers/privateBus.ts";
 import { requirePythonDbus, shouldRunPythonDbus } from "./helpers/pythonDbus.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -753,7 +754,7 @@ describe("Phase 6 C-7: Live Persistent D-Bus GATT ANCS (Hot-Attach, Zero busctl,
         expect(() => process.kill(workerPid, 0)).toThrow();
       }
     },
-    20_000,
+    testLimit(20_000),
   );
 
   it("drops and zeros partial buffered ANCS Data Source attribute bytes in RAM immediately on handsOff/lock", async () => {

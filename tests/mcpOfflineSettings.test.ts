@@ -6,6 +6,7 @@ import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { buildMcpServerViews, registerMcpIpc } from "../src/main/mcpIpc.ts";
 import type { SettingsView } from "../src/shared/settings.ts";
 import { startHttpMcpServer, type HttpMcpServer } from "./helpers/httpMcpServer.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 type IpcHandler = (event: unknown, ...args: unknown[]) => unknown;
 const ipcHandlers = vi.hoisted(() => new Map<string, IpcHandler>());
@@ -126,5 +127,5 @@ describe("Settings' MCP buttons while offline", () => {
     await replay({}, { emitEvent: () => undefined });
     expect(mcp.initializes()).toBeGreaterThan(0);
     expect(connected(daemon, "lan-tools")).toBe(true);
-  }, 30_000);
+  }, testLimit(30_000));
 });

@@ -7,6 +7,7 @@ import { createPluginTools, type ToolHost } from "../src/core/agentTools.ts";
 import type { MemoryStore } from "../src/core/memory.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { requireBwrap } from "./helpers/bwrap.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 function makeStubHost(dir: string, memory: MemoryStore): ToolHost {
   return {
@@ -80,7 +81,7 @@ describe("Default-Off Per-Plugin Approval Across Daemon, Brain, and CLI (F16b)",
     } finally {
       await daemon.stop();
     }
-  }, 20_000);
+  }, testLimit(20_000));
 
   it("approves, executes in bwrap with CostAuditLog attribution, enforces handsOff, and revokes via RPC and CLI", async (ctx) => {
     await requireBwrap(ctx);
@@ -233,7 +234,7 @@ describe("Default-Off Per-Plugin Approval Across Daemon, Brain, and CLI (F16b)",
     } finally {
       await daemon.stop();
     }
-  }, 20_000);
+  }, testLimit(20_000));
 
   it("rejects non-Linux hosts and tampered plugins fail-closed across daemon and CLI", async () => {
     const dir = await makeTempDir();

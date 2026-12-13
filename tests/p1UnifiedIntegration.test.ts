@@ -25,6 +25,7 @@ import type {
   PrivateMeshEndpointInput,
   TailscaleMeshWizardApi,
 } from "../src/shared/tailscaleMesh.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const cleanups: (() => Promise<void>)[] = [];
 
@@ -278,7 +279,7 @@ describe("Phase 1 unified daemon integration glue", () => {
     expect(tone.confidence).toBeLessThanOrEqual(1);
 
     await daemon.stop();
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("keeps IDE bridge default-OFF on cold headless AstraDaemon boot (zero-footprint F08/F13 invariant)", async () => {
     const root = await mkdtemp(join(tmpdir(), "astra-p1-cold-"));
@@ -302,7 +303,7 @@ describe("Phase 1 unified daemon integration glue", () => {
     expect(coldDaemon.getSemanticBridgeStack()).not.toBeNull();
     expect(coldDaemon.getOsEventBus()).not.toBeNull();
     await coldDaemon.stop();
-  }, 20_000);
+  }, testLimit(20_000));
 
   it("enforces live HandoffContinuity privacy across continuity.handoff RPC, drop-taint, thread snapshot, claim/pending, and session resets (#91 Blockers 1 & 2)", async () => {
     const root = await mkdtemp(join(tmpdir(), "astra-p1-handoff-privacy-"));
@@ -415,7 +416,7 @@ describe("Phase 1 unified daemon integration glue", () => {
     bus?.setScreenLocked(false);
 
     await daemon.stop();
-  }, 25_000);
+  }, testLimit(25_000));
 
   it("propagates ApprovalDesk sensitive flag in allCards() for 403 pc-only-approval and passes useStationFingerprint from Tailscale wizard before scan (#91 Minors 1 & 2)", async () => {
     // 1. Generic-titled sensitive approval card is hidden from cards() and marked sensitive: true in allCards()
