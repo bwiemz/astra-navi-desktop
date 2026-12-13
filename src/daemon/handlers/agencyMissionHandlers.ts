@@ -4,6 +4,7 @@ import {
   assertAntiCheatBoundary,
   type AntiCheatBoundaryGuard,
 } from "../../core/antiCheatGuard.ts";
+import type { AgentQueueManager } from "../../core/agentQueueCore.ts";
 import type {
   BackgroundBrowserActionKind,
   BackgroundBrowserHands,
@@ -39,6 +40,8 @@ import type { Reach } from "../../core/reach.ts";
 import type { ToolSequenceGuard } from "../../core/riskRules.ts";
 import type { BrowserStepUpRequest, LiveSemanticBridgeStack } from "../../core/semanticBridge.ts";
 import { TacticalOfficerController } from "../../core/tacticalOfficer.ts";
+import type { CarryOnJob, CarryOnSettled } from "../../core/turnBudget.ts";
+import { withoutUnseen } from "../../core/unseen.ts";
 import type { WindowsAgentPlatformController } from "../../core/windowsAgentPlatform/index.ts";
 import type { PermissionDecision } from "../../shared/ipc.ts";
 import {
@@ -74,6 +77,7 @@ export interface AgencyMissionHandlerDeps {
   getMissions: () => MissionControl | null;
   getApprovalDesk: () => ApprovalDesk | null;
   getMissionInbox: () => MissionInboxStore | null;
+  getAgentQueue: () => AgentQueueManager | null;
   getGuidedCoach: () => GuidedCoach | null;
   getTacticalOfficer: () => TacticalOfficerController | null;
   getTacticalOfficerStatus: () => TacticalOfficerStatus;
@@ -129,6 +133,10 @@ export interface AgencyMissionController {
     jobId?: string,
     onOutsideText?: () => void,
   ): Promise<string>;
+  continueInBackground(
+    job: CarryOnJob,
+    onSettled: (outcome: CarryOnSettled) => void,
+  ): Promise<{ id: string; title: string } | null>;
   mcpServersToConnect(servers: readonly McpServerConfig[]): Promise<McpServerConfig[]>;
   activeMcpServers(): McpServerConfig[];
   mcpPendingDrift(options?: { refresh?: boolean }): Promise<{
@@ -703,6 +711,51 @@ export function createAgencyMissionHandlers(
     }
   }
 
+  /**
+   * Queues the chat job "carry on" starts after a budget stop, and calls `onSettled` once it is
+   * done, has failed or was cancelled. Null when there is no queue or it refuses the job.
+   */
+  async function continueInBackground(
+    job: CarryOnJob,
+    onSettled: (outcome: CarryOnSettled) => void,
+  ): Promise<{ id: string; title: string } | null> {
+    const queue = deps.getAgentQueue();
+    if (!queue) return null;
+    const { title, task } = job;
+    // Named here so that its end is heard even when it comes before `enqueue` returns.
+    const id = `job-${randomBytes(4).toString("hex")}`;
+    const unsubscribe = queue.onEvent(({ type, job: ended }) => {
+      if (ended.id !== id || (type !== "done" && type !== "failed" && type !== "cancelled")) {
+        return;
+      }
+      unsubscribe();
+      onSettled({
+        status: type,
+        ...(typeof ended.output === "string" ? { output: ended.output } : {}),
+        ...(ended.error !== undefined ? { error: ended.error } : {}),
+        readOutsideText: ended.readOutsideText === true,
+      });
+    });
+    try {
+      const queued = await queue.enqueue({
+        id,
+        title,
+        // The queue keeps no line breaks in what it shows; the turn is given the task whole.
+        task: withoutUnseen(task, { instead: " " }).replace(/\s+/g, " ").trim(),
+        // No task here: a restart could only run it again without what his turn gave it.
+        payload: { title },
+        idempotent: false,
+        run: ({ job: running, signal, noteOutsideText }) =>
+          runQueuedTask(task, signal, running.id, noteOutsideText),
+      });
+      return { id: queued.id, title: queued.title };
+    } catch (error) {
+      unsubscribe();
+      console.warn("[agency] could not queue the job to carry on:", error);
+      return null;
+    }
+  }
+
   async function mcpServersToConnect(
     servers: readonly McpServerConfig[],
   ): Promise<McpServerConfig[]> {
@@ -1243,6 +1296,7 @@ export function createAgencyMissionHandlers(
     runHybridMissionStep,
     proposeHybridMissionRecovery,
     runQueuedTask,
+    continueInBackground,
     mcpServersToConnect,
     activeMcpServers,
     mcpPendingDrift,

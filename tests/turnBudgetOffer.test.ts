@@ -1,0 +1,736 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { BrainEvent } from "../src/shared/ipc.ts";
+import { Brain } from "../src/core/brain.ts";
+import { ConfigStore } from "../src/core/config.ts";
+import type { LocalEngine } from "../src/core/engine.ts";
+import type { ToolHost } from "../src/core/agentTools.ts";
+import type { EnvironmentFacts } from "../src/core/environment.ts";
+import { MemoryStore } from "../src/core/memory.ts";
+import type { NoticeWatch } from "../src/core/notices.ts";
+import { TOOLS } from "../src/core/permissions.ts";
+import type { TurnTrace } from "../src/core/trace.ts";
+import {
+  BUDGET_OFFER_LINE,
+  CARRY_ON_CONFIRMATION,
+  CARRY_ON_FAILED,
+  DEFAULT_TURN_BUDGETS,
+  OFFER_LAPSE_MS,
+  type CarryOnJob,
+  type CarryOnSettled,
+} from "../src/core/turnBudget.ts";
+
+interface Prompted {
+  text: string;
+  functions: Record<string, { handler(input: unknown): Promise<string> }>;
+  say(words: string): void;
+}
+
+/** What the fake session throws to unwind a script once the session has stopped the prompt. */
+class PromptStopped extends Error {}
+
+/** One call "carry on" made to start a background job, and what it was answered with. */
+interface Started {
+  job: CarryOnJob;
+  onSettled(outcome: CarryOnSettled): void;
+}
+
+/** How the fake background queue answers the next "carry on": a job, nothing, or a throw. */
+type Answer = "job" | "none" | "throw";
+
+/** The message a turn was run for, as far as these tests look at it. */
+interface TurnMessage {
+  text: string;
+  taskId?: string;
+  ownerWords?: string;
+}
+
+/** A brain whose model says whatever the test scripts, and whose clock the test holds. */
+async function rig(
+  dir: string,
+  options: { carryOn?: boolean; displayName?: string; notices?: NoticeWatch } = {},
+): Promise<{
+  brain: Brain;
+  prompts: Prompted[];
+  events: BrainEvent[];
+  traces: TurnTrace[];
+  hosts: ToolHost[];
+  started: Started[];
+  answer: { next: Answer };
+  clock: { t: number };
+  turns: TurnMessage[];
+  script: { reply(prompt: Prompted, turn: number): Promise<void> | void };
+}> {
+  const config = new ConfigStore(join(dir, "config.json"));
+  await config.load();
+  if (options.displayName !== undefined) {
+    await config.update({
+      character: { ...config.value.character, displayName: options.displayName },
+    });
+  }
+  if (options.notices) await config.update({ notices: { ...config.value.notices, read: true } });
+  const prompts: Prompted[] = [];
+  const events: BrainEvent[] = [];
+  const traces: TurnTrace[] = [];
+  const hosts: ToolHost[] = [];
+  const started: Started[] = [];
+  const answer: { next: Answer } = { next: "job" };
+  const clock = { t: 1_000 };
+  const script: { reply(prompt: Prompted, turn: number): Promise<void> | void } = {
+    reply: () => undefined,
+  };
+  // As node-llama-cpp's LlamaChatSession does when the signal is aborted inside a function
+  // handler with stopOnAbortSignal: the call's result is dropped and nothing throws.
+  const session = {
+    prompt: async (
+      text: string,
+      opts: {
+        functions: Prompted["functions"];
+        onTextChunk(chunk: string): void;
+        signal: AbortSignal;
+      },
+    ): Promise<string> => {
+      const functions: Prompted["functions"] = {};
+      for (const [name, found] of Object.entries(opts.functions)) {
+        functions[name] = {
+          handler: async (input) => {
+            const result = await found.handler(input);
+            if (opts.signal.aborted) throw new PromptStopped();
+            return result;
+          },
+        };
+      }
+      const prompt = { text, functions, say: opts.onTextChunk };
+      prompts.push(prompt);
+      try {
+        await script.reply(prompt, prompts.length);
+      } catch (error) {
+        if (!(error instanceof PromptStopped)) throw error;
+      }
+      return "";
+    },
+    decide: vi.fn(() => Promise.resolve({ claimed: { value: 0.09 } })),
+  };
+  const engine = new Proxy(
+    {
+      getHistory: () => [],
+      session: () => Promise.resolve(session),
+      meter: () => null,
+      brainInfo: () =>
+        Promise.resolve({ label: "Test brain", fileName: null, onDisk: true, loaded: true }),
+    } as Record<string, unknown>,
+    {
+      get: (target, key: string) =>
+        key === "then" ? undefined : (target[key] ?? ((): undefined => undefined)),
+    },
+  );
+  const environment: EnvironmentFacts = {
+    userName: "tester",
+    home: dir,
+    workspace: join(dir, "workspace"),
+    osName: "Linux",
+    desktop: "KDE Plasma",
+    commands: new Set(),
+  };
+  const brain = new Brain({
+    config,
+    memory: new MemoryStore(join(dir, "memory.json")),
+    environment,
+    engine: engine as unknown as LocalEngine,
+    historyFile: join(dir, "conversation.json"),
+    emit: (event) => events.push(event),
+    onTrace: (trace) => traces.push(trace),
+    lab: {
+      tools: (functions, host) => {
+        hosts.push(host);
+        return functions;
+      },
+    },
+    turnBudgets: DEFAULT_TURN_BUDGETS,
+    budgetClock: { now: () => clock.t, wallNow: () => clock.t },
+    ...(options.notices ? { notices: () => options.notices ?? null } : {}),
+    ...(options.carryOn === false
+      ? {}
+      : {
+          continueInBackground: (job: CarryOnJob, onSettled: (o: CarryOnSettled) => void) => {
+            started.push({ job, onSettled });
+            const how = answer.next;
+            if (how === "throw") return Promise.reject(new Error("the queue fell over"));
+            return Promise.resolve(
+              how === "none" ? null : { id: `job-${started.length}`, title: job.title },
+            );
+          },
+        }),
+  });
+  // Only to read which message each turn was run for (his words ride on the job's turn and
+  // nowhere else): the brain keeps that message to itself.
+  const turns: TurnMessage[] = [];
+  const inner = brain as unknown as { runTurn(message: TurnMessage): Promise<void> };
+  const runTurn = inner.runTurn.bind(brain);
+  vi.spyOn(inner, "runTurn").mockImplementation((message) => {
+    turns.push(message);
+    return runTurn(message);
+  });
+  return { brain, prompts, events, traces, hosts, started, answer, clock, turns, script };
+}
+
+/** The text of each reply, in order. */
+function replies(events: readonly BrainEvent[]): string[] {
+  const out: string[] = [];
+  for (const event of events) {
+    if (event.type === "reply-start") out.push("");
+    else if (event.type === "text" && out.length > 0) out[out.length - 1] += event.delta;
+  }
+  return out;
+}
+
+function tool(prompt: Prompted, name: string): (input: unknown) => Promise<string> {
+  const found = prompt.functions[name];
+  if (!found) throw new Error(`no ${name} tool`);
+  return (input) => found.handler(input);
+}
+
+const SUM = { expression: "2 + 2" };
+const DONE_LINE_END = "\n\nCarry on from there. Do not redo a change that already went through.";
+
+/** One call that goes, time passes past `limit`, the second is declined, and she answers. */
+async function obeyTheDecline(
+  prompt: Prompted,
+  clock: { t: number },
+  limit: number,
+  said = "[[neutral]] Four, Captain. That is all I got to.",
+): Promise<void> {
+  const sum = tool(prompt, TOOLS.calculate);
+  await sum(SUM);
+  clock.t += limit + 1;
+  await sum(SUM);
+  prompt.say(said);
+}
+
+/** As `obeyTheDecline`, but she calls once more past the decline, so the prompt is ended. */
+async function ignoreTheDecline(
+  prompt: Prompted,
+  clock: { t: number },
+  limit: number,
+): Promise<void> {
+  const sum = tool(prompt, TOOLS.calculate);
+  await sum(SUM);
+  clock.t += limit + 1;
+  await sum(SUM);
+  await sum(SUM);
+}
+
+describe("the offer to carry on after a budget stop", () => {
+  let dir: string;
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), "aichan-budget-offer-"));
+  });
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+  });
+
+  it("a spoken stop ends with the offer line", async () => {
+    const { brain, events, prompts, script, clock } = await rig(dir);
+    script.reply = async (prompt, turn) => {
+      if (turn === 1) await ignoreTheDecline(prompt, clock, DEFAULT_TURN_BUDGETS.spoken);
+      else prompt.say("[[neutral]] I got the first sum, Captain, and no more.");
+    };
+    brain.send("Add it up.", { spoken: true });
+    await brain.whenIdle();
+    expect(prompts).toHaveLength(2);
+    // The wrap-up gave the final answer, so its reply ends with the offer, apart from her words.
+    expect(replies(events).at(-1)).toBe(
+      `I got the first sum, Captain, and no more.\n\n${BUDGET_OFFER_LINE}`,
+    );
+    expect(replies(events).filter((reply) => reply.includes(BUDGET_OFFER_LINE))).toHaveLength(1);
+    await brain.dispose();
+  });
+
+  it("a typed stop ends with the offer line", async () => {
+    const { brain, events, script, clock } = await rig(dir);
+    script.reply = async (prompt, turn) => {
+      if (turn === 1) await ignoreTheDecline(prompt, clock, DEFAULT_TURN_BUDGETS.typed);
+      else prompt.say("[[neutral]] I got the first sum, Captain.");
+    };
+    brain.send("Add it up.");
+    await brain.whenIdle();
+    expect(replies(events).at(-1)).toBe(`I got the first sum, Captain.\n\n${BUDGET_OFFER_LINE}`);
+    await brain.dispose();
+  });
+
+  it("an event or away stop has no offer", async () => {
+    const { brain, events, prompts, script, clock, hosts, started } = await rig(dir);
+    script.reply = async (prompt) => {
+      // An announcement gets no tools of its own, so its budget is read from the host.
+      const budget = hosts.at(-1)?.turnBudget?.();
+      budget?.noteCallStarting("probe");
+      clock.t += DEFAULT_TURN_BUDGETS.event + 1;
+      expect(budget?.noteCallStarting("probe")).toBe("decline");
+      prompt.say("[[neutral]] A reminder came due, Captain.");
+    };
+    brain.announce("A reminder came due.");
+    await brain.whenIdle();
+    script.reply = async (prompt, turn) => {
+      if (turn === 2) await ignoreTheDecline(prompt, clock, DEFAULT_TURN_BUDGETS.away);
+      else prompt.say("[[neutral]] That is as far as I got, Captain.");
+    };
+    brain.send("Add it up.", { away: true });
+    await brain.whenIdle();
+    expect(prompts).toHaveLength(3);
+    expect(replies(events).join("\n")).not.toContain(BUDGET_OFFER_LINE);
+    // Nothing is pending: "carry on" is put to her like any other message.
+    script.reply = (prompt) => prompt.say("[[neutral]] Carry on with what, Captain?");
+    brain.send("carry on");
+    await brain.whenIdle();
+    expect(prompts).toHaveLength(4);
+    expect(started).toHaveLength(0);
+    await brain.dispose();
+  });
+
+  it("a model that obeys the decline answers once and its reply ends with the offer line", async () => {
+    const { brain, events, prompts, script, clock } = await rig(dir);
+    script.reply = (prompt) => obeyTheDecline(prompt, clock, DEFAULT_TURN_BUDGETS.spoken);
+    brain.send("Add it up.", { spoken: true });
+    await brain.whenIdle();
+    expect(prompts).toHaveLength(1);
+    expect(replies(events)).toEqual([
+      `Four, Captain. That is all I got to.\n\n${BUDGET_OFFER_LINE}`,
+    ]);
+    await brain.dispose();
+  });
+
+  it("an aborted turn after a stop leaves no offer", async () => {
+    // Stopped in the turn itself, and stopped in its wrap-up.
+    for (const cutIn of [1, 2]) {
+      const { brain, events, prompts, script, clock, started } = await rig(
+        await mkdtemp(join(dir, "run-")),
+      );
+      script.reply = async (prompt, turn) => {
+        if (turn === 1) {
+          const sum = tool(prompt, TOOLS.calculate);
+          await sum(SUM);
+          clock.t += DEFAULT_TURN_BUDGETS.spoken + 1;
+          await sum(SUM);
+          if (cutIn === 1) brain.interrupt();
+          await sum(SUM);
+        } else {
+          if (cutIn === 2) brain.interrupt();
+          prompt.say("[[neutral]] I got the first sum, Captain.");
+        }
+      };
+      brain.send("Add it up.", { spoken: true });
+      await brain.whenIdle();
+      expect(prompts).toHaveLength(cutIn);
+      expect(replies(events).join("\n")).not.toContain(BUDGET_OFFER_LINE);
+      script.reply = (prompt) => prompt.say("[[neutral]] Carry on with what, Captain?");
+      brain.send("carry on");
+      await brain.whenIdle();
+      expect(prompts).toHaveLength(cutIn + 1);
+      expect(started).toHaveLength(0);
+      await brain.dispose();
+    }
+  });
+
+  it("a stop that left no call unstarted has no offer", async () => {
+    const { brain, events, prompts, script, clock, hosts } = await rig(dir);
+    script.reply = async (prompt) => {
+      await tool(prompt, TOOLS.calculate)(SUM);
+      clock.t += DEFAULT_TURN_BUDGETS.spoken + 1;
+      // Out of time between calls, as the shared tool loop finds it: stopped, nothing declined.
+      const budget = hosts.at(-1)?.turnBudget?.();
+      expect(budget?.shouldWrapUp()).toBe(true);
+      expect(budget?.notStarted()).toEqual([]);
+      prompt.say("[[neutral]] Four, Captain.");
+    };
+    brain.send("Add it up.", { spoken: true });
+    await brain.whenIdle();
+    expect(prompts).toHaveLength(1);
+    expect(replies(events)).toEqual(["Four, Captain."]);
+    await brain.dispose();
+  });
+});
+
+describe("carry on", () => {
+  let dir: string;
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), "aichan-carry-on-"));
+  });
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+  });
+
+  const WORDS =
+    "Add up every invoice in the March folder, then the April folder, and tell me the total of both.";
+
+  it("carry on queues one job with his words and what was done", async () => {
+    const { brain, events, prompts, script, clock, traces, started } = await rig(dir);
+    script.reply = (prompt) => obeyTheDecline(prompt, clock, DEFAULT_TURN_BUDGETS.spoken);
+    brain.send(WORDS, { spoken: true });
+    await brain.whenIdle();
+    const ran = traces[0]?.calls[0];
+    expect(ran?.outcome).toBe("done");
+    expect(ran?.result).not.toBe("");
+
+    brain.send("Carry on, please.", { spoken: true });
+    await brain.whenIdle();
+    expect(started).toHaveLength(1);
+    const job = started[0]?.job;
+    expect(job?.title).toBe(WORDS.slice(0, 80));
+    const task = job?.task ?? "";
+    expect(task.startsWith(`${WORDS}\n\nAlready done:\n`)).toBe(true);
+    expect(task.endsWith(DONE_LINE_END)).toBe(true);
+    // One line for the one call that ran, naming the tool and what it answered; the declined
+    // call is not among what was done.
+    const done = task.slice(`${WORDS}\n\nAlready done:\n`.length, -DONE_LINE_END.length);
+    expect(done.split("\n")).toHaveLength(1);
+    expect(done).toContain(TOOLS.calculate);
+    expect(done).toContain(ran?.result.split("\n")[0]?.slice(0, 40) ?? "missing");
+    // Answered without the model.
+    expect(prompts).toHaveLength(1);
+    expect(replies(events).at(-1)).toBe(CARRY_ON_CONFIRMATION);
+    await brain.dispose();
+  });
+
+  it("what was done keeps no result of a turn that read what is never written down", async () => {
+    const notice = {
+      app: "Signal",
+      summary: "Mia",
+      body: "The door code is 4471",
+      at: new Date(0).toISOString(),
+      notRead: false,
+    };
+    const notices = {
+      running: true,
+      trouble: null,
+      listeningSince: new Date(0),
+      recent: () => [notice],
+    } as unknown as NoticeWatch;
+    const { brain, script, clock, started } = await rig(dir, { notices });
+    script.reply = async (prompt) => {
+      await tool(prompt, TOOLS.calculate)(SUM);
+      expect(await tool(prompt, TOOLS.notifications)({ app: "", count: 0 })).toContain("4471");
+      clock.t += DEFAULT_TURN_BUDGETS.spoken + 1;
+      await tool(prompt, TOOLS.calculate)(SUM);
+      prompt.say("[[neutral]] Mia wrote, Captain. That is as far as I got.");
+    };
+    brain.send(WORDS, { spoken: true });
+    await brain.whenIdle();
+    brain.send("carry on", { spoken: true });
+    await brain.whenIdle();
+    const task = started[0]?.job.task ?? "";
+    // Only that each call ran: what any of them said may carry the notification along.
+    expect(task).toBe(
+      `${WORDS}\n\nAlready done:\n- ${TOOLS.calculate}\n- ${TOOLS.notifications}${DONE_LINE_END}`,
+    );
+    await brain.dispose();
+  });
+
+  it("knows her by the name she is given", async () => {
+    const { brain, script, clock, started } = await rig(dir, { displayName: "Nova" });
+    script.reply = (prompt) => obeyTheDecline(prompt, clock, DEFAULT_TURN_BUDGETS.spoken);
+    brain.send(WORDS, { spoken: true });
+    await brain.whenIdle();
+    brain.send("Nova, carry on.", { spoken: true });
+    await brain.whenIdle();
+    expect(started).toHaveLength(1);
+    await brain.dispose();
+  });
+
+  it("yes without a pending offer is a normal turn", async () => {
+    const { brain, events, prompts, script, clock, started } = await rig(dir);
+    script.reply = (prompt) => prompt.say("[[happy]] Yes to what, Captain?");
+    brain.send("carry on");
+    await brain.whenIdle();
+    expect(prompts).toHaveLength(1);
+    expect(started).toHaveLength(0);
+    // With an offer pending, a bare "yes" is not "carry on": it is put to her, and the offer goes.
+    script.reply = (prompt) => obeyTheDecline(prompt, clock, DEFAULT_TURN_BUDGETS.spoken);
+    brain.send(WORDS, { spoken: true });
+    await brain.whenIdle();
+    script.reply = (prompt) => prompt.say("[[happy]] Yes to what, Captain?");
+    brain.send("yes", { spoken: true });
+    await brain.whenIdle();
+    brain.send("carry on", { spoken: true });
+    await brain.whenIdle();
+    expect(prompts).toHaveLength(4);
+    expect(started).toHaveLength(0);
+    expect(replies(events)).not.toContain(CARRY_ON_CONFIRMATION);
+    await brain.dispose();
+  });
+
+  it("a lapsed offer starts nothing", async () => {
+    const { brain, prompts, script, clock, started } = await rig(dir);
+    const stop = (): void => {
+      script.reply = (prompt) => obeyTheDecline(prompt, clock, DEFAULT_TURN_BUDGETS.spoken);
+    };
+    const chat = (): void => {
+      script.reply = (prompt) => prompt.say("[[neutral]] With what, Captain?");
+    };
+    // Past the lapse.
+    stop();
+    brain.send(WORDS, { spoken: true });
+    await brain.whenIdle();
+    clock.t += OFFER_LAPSE_MS + 1;
+    chat();
+    brain.send("carry on", { spoken: true });
+    await brain.whenIdle();
+    expect(prompts).toHaveLength(2);
+    expect(started).toHaveLength(0);
+    // After another message of his in between.
+    stop();
+    brain.send(WORDS, { spoken: true });
+    await brain.whenIdle();
+    chat();
+    brain.send("Thanks, that will do.", { spoken: true });
+    await brain.whenIdle();
+    brain.send("carry on", { spoken: true });
+    await brain.whenIdle();
+    expect(prompts).toHaveLength(5);
+    expect(started).toHaveLength(0);
+    // Right at the lapse it still stands.
+    stop();
+    brain.send(WORDS, { spoken: true });
+    await brain.whenIdle();
+    clock.t += OFFER_LAPSE_MS;
+    brain.send("carry on", { spoken: true });
+    await brain.whenIdle();
+    expect(prompts).toHaveLength(6);
+    expect(started).toHaveLength(1);
+    await brain.dispose();
+  });
+
+  it("a new conversation drops the offer", async () => {
+    const { brain, prompts, script, clock, started } = await rig(dir);
+    script.reply = (prompt) => obeyTheDecline(prompt, clock, DEFAULT_TURN_BUDGETS.spoken);
+    brain.send(WORDS, { spoken: true });
+    await brain.whenIdle();
+    await brain.newConversation({ keepLoaded: true });
+    script.reply = (prompt) => prompt.say("[[neutral]] With what, Captain?");
+    brain.send("carry on", { spoken: true });
+    await brain.whenIdle();
+    expect(prompts).toHaveLength(2);
+    expect(started).toHaveLength(0);
+    await brain.dispose();
+  });
+
+  it("a dry-run carry on starts nothing", async () => {
+    const { brain, prompts, script, clock, started } = await rig(dir);
+    script.reply = (prompt) => obeyTheDecline(prompt, clock, DEFAULT_TURN_BUDGETS.spoken);
+    brain.send(WORDS, { spoken: true });
+    await brain.whenIdle();
+    script.reply = (prompt) => prompt.say("[[neutral]] In a preview I only say what I would do.");
+    brain.send("carry on", { spoken: true, dryRun: true });
+    await brain.whenIdle();
+    expect(prompts).toHaveLength(2);
+    expect(started).toHaveLength(0);
+    await brain.dispose();
+  });
+
+  it("only the newest offer is pending", async () => {
+    const { brain, script, clock, started } = await rig(dir);
+    script.reply = (prompt) => obeyTheDecline(prompt, clock, DEFAULT_TURN_BUDGETS.spoken);
+    brain.send("Add up the March invoices.", { spoken: true });
+    await brain.whenIdle();
+    brain.send("Add up the April invoices.", { spoken: true });
+    await brain.whenIdle();
+    brain.send("carry on", { spoken: true });
+    await brain.whenIdle();
+    brain.send("carry on", { spoken: true });
+    await brain.whenIdle();
+    expect(started.map((s) => s.job.title)).toEqual(["Add up the April invoices."]);
+    await brain.dispose();
+  });
+
+  it("events, away messages and queue turns neither answer nor clear the offer", async () => {
+    const { brain, prompts, script, clock, started } = await rig(dir);
+    script.reply = (prompt) => obeyTheDecline(prompt, clock, DEFAULT_TURN_BUDGETS.spoken);
+    brain.send(WORDS, { spoken: true });
+    await brain.whenIdle();
+    script.reply = (prompt) => prompt.say("[[neutral]] Carry on with what, Captain?");
+    brain.announce("A reminder came due.");
+    await brain.whenIdle();
+    brain.send("carry on", { away: true });
+    await brain.whenIdle();
+    brain.send("carry on", { taskId: "queue:job-elsewhere" });
+    await brain.whenIdle();
+    // Each of those was put to her, and none of them started anything.
+    expect(prompts).toHaveLength(4);
+    expect(started).toHaveLength(0);
+    brain.send("carry on", { spoken: true });
+    await brain.whenIdle();
+    expect(prompts).toHaveLength(4);
+    expect(started).toHaveLength(1);
+    await brain.dispose();
+  });
+
+  it("a failed enqueue says so", async () => {
+    for (const how of ["none", "throw", "absent"] as const) {
+      const { brain, events, script, clock, answer } = await rig(await mkdtemp(join(dir, "run-")), {
+        carryOn: how !== "absent",
+      });
+      if (how !== "absent") answer.next = how;
+      script.reply = (prompt) => obeyTheDecline(prompt, clock, DEFAULT_TURN_BUDGETS.spoken);
+      brain.send(WORDS, { spoken: true });
+      await brain.whenIdle();
+      brain.send("carry on", { spoken: true });
+      await brain.whenIdle();
+      expect(replies(events).at(-1)).toBe(CARRY_ON_FAILED);
+      await brain.dispose();
+    }
+  });
+
+  it("the job's turn carries his words and the turn's taint, even after a new conversation", async () => {
+    const { brain, script, clock, started, turns } = await rig(dir);
+    brain.noteDroppedVisualTaint({ source: "screen", app: "Firefox" });
+    script.reply = (prompt) => obeyTheDecline(prompt, clock, DEFAULT_TURN_BUDGETS.spoken);
+    // Said aloud: what was heard latches its own taint, and keeps the session on this PC.
+    brain.send(WORDS, { spoken: true, audioTaint: true });
+    await brain.whenIdle();
+    brain.send("carry on", { spoken: true });
+    await brain.whenIdle();
+    const id = "job-1";
+    expect(started).toHaveLength(1);
+
+    await brain.newConversation({ keepLoaded: true });
+    expect(brain.hasReadOutsideText()).toBe(false);
+    type Seen = {
+      grant: ReturnType<Brain["getGrantIssuanceContext"]>;
+      privacy: ReturnType<Brain["getSessionPrivacyState"]>;
+    };
+    const seen = new Map<string, Seen>();
+    script.reply = (prompt) => {
+      const which = prompt.text.includes("Already done:") ? "job" : "other";
+      if (!seen.has(which)) {
+        seen.set(which, {
+          grant: brain.getGrantIssuanceContext(),
+          privacy: brain.getSessionPrivacyState(),
+        });
+      }
+      prompt.say("[[neutral]] Which folder first, Captain?");
+    };
+    brain.send(started[0]?.job.task ?? "", { taskId: `queue:${id}` });
+    await brain.whenIdle();
+    expect(turns.find((m) => m.taskId === `queue:${id}`)?.ownerWords).toBe(WORDS);
+    expect(seen.get("job")?.grant).toMatchObject({
+      readOutsideText: true,
+      visualTaint: true,
+      audioTaint: true,
+    });
+    expect(seen.get("job")?.privacy).toMatchObject({
+      cloudEgressBlocked: true,
+      lanOwnerHandoffBlocked: true,
+    });
+    expect(seen.get("job")?.privacy.localOnlySources.length).toBeGreaterThan(0);
+
+    // Only that job's turn: another queued turn after a fresh start gets neither.
+    await brain.newConversation({ keepLoaded: true });
+    brain.send("Tidy the downloads folder.", { taskId: "queue:job-other" });
+    await brain.whenIdle();
+    expect(turns.find((m) => m.taskId === "queue:job-other")).not.toHaveProperty("ownerWords");
+    expect(seen.get("other")?.grant).toMatchObject({
+      readOutsideText: false,
+      visualTaint: false,
+      audioTaint: false,
+    });
+    expect(seen.get("other")?.privacy.cloudEgressBlocked).toBe(false);
+    await brain.dispose();
+  });
+
+  it("a finished or failed job is announced; a cancelled one is not", async () => {
+    const { brain, prompts, script, clock, started, turns } = await rig(dir);
+    const stopAndCarryOn = async (words: string): Promise<Started> => {
+      script.reply = (prompt) => obeyTheDecline(prompt, clock, DEFAULT_TURN_BUDGETS.spoken);
+      brain.send(words, { spoken: true });
+      await brain.whenIdle();
+      brain.send("carry on", { spoken: true });
+      await brain.whenIdle();
+      const last = started.at(-1);
+      if (!last) throw new Error("nothing was started");
+      return last;
+    };
+    const finished = await stopAndCarryOn("Add up the March invoices.");
+    const failed = await stopAndCarryOn("Add up the April invoices.");
+    const cancelled = await stopAndCarryOn("Add up the May invoices.");
+    // Each settles after a fresh start, which read nothing from outside.
+    await brain.newConversation({ keepLoaded: true });
+    script.reply = (prompt) => prompt.say("[[neutral]] Done, Captain.");
+
+    const long = `The total is 4,812.50 euros. ${"Every line was checked twice. ".repeat(40)}`;
+    finished.onSettled({ status: "done", output: long, readOutsideText: false });
+    await brain.whenIdle();
+    const told = prompts.at(-1)?.text ?? "";
+    expect(told).toContain('The background job "Add up the March invoices." is finished.');
+    expect(told).toContain("The total is 4,812.50 euros.");
+    expect(told).not.toContain(long.trim());
+    expect(brain.hasReadOutsideText()).toBe(false);
+
+    failed.onSettled({
+      status: "failed",
+      error: "The April folder is gone.",
+      readOutsideText: true,
+    });
+    await brain.whenIdle();
+    expect(prompts.at(-1)?.text).toContain(
+      'The background job "Add up the April invoices." failed: The April folder is gone.',
+    );
+    // The job read outside text, and so does what she is told about it.
+    expect(brain.hasReadOutsideText()).toBe(true);
+
+    const before = prompts.length;
+    cancelled.onSettled({ status: "cancelled", readOutsideText: false });
+    await brain.whenIdle();
+    expect(prompts).toHaveLength(before);
+
+    // Settled either way, a job's turn is no longer given his words.
+    script.reply = (prompt) => prompt.say("[[neutral]] Which invoices, Captain?");
+    for (const id of ["job-1", "job-2", "job-3"]) {
+      brain.send("Carry on with the invoices.", { taskId: `queue:${id}` });
+      await brain.whenIdle();
+      expect(turns.find((m) => m.taskId === `queue:${id}`)).not.toHaveProperty("ownerWords");
+    }
+    await brain.dispose();
+  });
+
+  it("the job keeps what was read when she offered, even if it was cleared before carry on", async () => {
+    const { brain, script, clock, started } = await rig(dir);
+    brain.noteDroppedOutsideText();
+    script.reply = (prompt) => obeyTheDecline(prompt, clock, DEFAULT_TURN_BUDGETS.spoken);
+    brain.send(WORDS, { spoken: true });
+    await brain.whenIdle();
+    // "Start fresh topic" lifts the latch from the conversation, but the offer's lines came
+    // from the turn that read it.
+    await brain.clearContextTaintWithExcision();
+    expect(brain.hasReadOutsideText()).toBe(false);
+    brain.send("carry on", { spoken: true });
+    await brain.whenIdle();
+    expect(started).toHaveLength(1);
+    await brain.newConversation({ keepLoaded: true });
+    let readOutside: boolean | null = null;
+    script.reply = (prompt) => {
+      readOutside ??= brain.hasReadOutsideText();
+      prompt.say("[[neutral]] Which folder first, Captain?");
+    };
+    brain.send(started[0]?.job.task ?? "", { taskId: "queue:job-1" });
+    await brain.whenIdle();
+    expect(readOutside).toBe(true);
+    await brain.dispose();
+  });
+
+  it("the report says outside text was read when his turn had read it", async () => {
+    const { brain, script, clock, started } = await rig(dir);
+    brain.noteDroppedOutsideText();
+    script.reply = (prompt) => obeyTheDecline(prompt, clock, DEFAULT_TURN_BUDGETS.spoken);
+    brain.send(WORDS, { spoken: true });
+    await brain.whenIdle();
+    brain.send("carry on", { spoken: true });
+    await brain.whenIdle();
+    await brain.newConversation({ keepLoaded: true });
+    script.reply = (prompt) => prompt.say("[[neutral]] Done, Captain.");
+    started[0]?.onSettled({ status: "done", output: "Total: 12.", readOutsideText: false });
+    await brain.whenIdle();
+    expect(brain.hasReadOutsideText()).toBe(true);
+    await brain.dispose();
+  });
+});

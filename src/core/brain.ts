@@ -130,14 +130,22 @@ import {
   ToolLoopGuard,
 } from "./grammarGuard.ts";
 import {
+  BUDGET_OFFER_LINE,
   BUDGET_WRAP_UP_PROMPT,
   budgetKindOf,
+  CARRY_ON_CONFIRMATION,
+  CARRY_ON_FAILED,
+  type CarryOnJob,
+  type CarryOnSettled,
   createTurnBudget,
+  matchesCarryOn,
+  OFFER_LAPSE_MS,
   type TurnBudget,
   type TurnBudgetLimits,
   WRAP_UP_LINES,
 } from "./turnBudget.ts";
 import { clipForTrace, type TracedCall, type TracedCheck, type TurnTrace } from "./trace.ts";
+import { withoutUnseen } from "./unseen.ts";
 import {
   applyTurnOutcomeHonesty,
   isDeterministicReadOnlyCacheDispatch,
@@ -228,6 +236,14 @@ export interface BrainDeps {
   turnBudgets?: TurnBudgetLimits;
   /** Clocks for the turn budget; tests only, production omits it. */
   budgetClock?: { now(): number; wallNow(): number };
+  /**
+   * Queues the background job "carry on" starts after a budget stop, and calls `onSettled`
+   * once it ends. Resolves with the job, or null when it could not be queued.
+   */
+  continueInBackground?(
+    job: CarryOnJob,
+    onSettled: (outcome: CarryOnSettled) => void,
+  ): Promise<{ id: string; title: string } | null>;
   /** Optional cap on bounded automatic continuation segments (`0` disables; defaults to `4`). */
   maxAutoContinuations?: number;
   /** The record of every tool call. */
@@ -443,7 +459,65 @@ interface QueuedMessage {
   omniAudio?: OmniAudioTransportEnvelope | null;
   /** Explicit WhisperInject `audioTaint` latch on this turn. */
   audioTaint?: boolean;
+  /**
+   * His words that a background job "carry on" started is finishing. Set only by the brain,
+   * at that job's turn, from what it kept when it queued the job: nothing from outside sets it.
+   */
+  ownerWords?: string;
   ticket?: TurnTicket;
+}
+
+/**
+ * Every restriction what a conversation read puts on a turn, as `newConversation` clears
+ * them: kept with a background job "carry on" starts, which may run after a new one began.
+ */
+interface TaintSnapshot {
+  readOutsideText: boolean;
+  nonPulseOutsideText: boolean;
+  nonPulseLanHandoffBlocked: boolean;
+  lanOwnerHandoffBlocked: boolean;
+  visualTaint: boolean;
+  visualTaintSource: string | null;
+  audioTaint: boolean;
+  contextPulseTaint: boolean;
+  mcpTaint: boolean;
+  exclusionPolicyHit: boolean;
+  /** Read local-only data, so nothing may leave this machine (`sessionReadLocalOnly`). */
+  cloudEgressBlocked: boolean;
+  untrustedLocalOnly: boolean;
+  localOnlySources: readonly string[];
+}
+
+/** Both: what either one says was read, or blocked, the other is held to as well. */
+function mergeTaint(a: TaintSnapshot, b: TaintSnapshot): TaintSnapshot {
+  return {
+    readOutsideText: a.readOutsideText || b.readOutsideText,
+    nonPulseOutsideText: a.nonPulseOutsideText || b.nonPulseOutsideText,
+    nonPulseLanHandoffBlocked: a.nonPulseLanHandoffBlocked || b.nonPulseLanHandoffBlocked,
+    lanOwnerHandoffBlocked: a.lanOwnerHandoffBlocked || b.lanOwnerHandoffBlocked,
+    visualTaint: a.visualTaint || b.visualTaint,
+    visualTaintSource: a.visualTaintSource ?? b.visualTaintSource,
+    audioTaint: a.audioTaint || b.audioTaint,
+    contextPulseTaint: a.contextPulseTaint || b.contextPulseTaint,
+    mcpTaint: a.mcpTaint || b.mcpTaint,
+    exclusionPolicyHit: a.exclusionPolicyHit || b.exclusionPolicyHit,
+    cloudEgressBlocked: a.cloudEgressBlocked || b.cloudEgressBlocked,
+    untrustedLocalOnly: a.untrustedLocalOnly || b.untrustedLocalOnly,
+    localOnlySources: [...new Set([...a.localOnlySources, ...b.localOnlySources])],
+  };
+}
+
+/**
+ * A call of hers that ran, as one line of what was already done: the tool and what it said.
+ * `withheld` (her turn read what is never written down) keeps only the tool, as the trace does.
+ */
+function doneLine(call: TracedCall, withheld: boolean): string {
+  const said = withheld
+    ? ""
+    : withoutUnseen(call.result, { instead: " " }).replace(/\s+/g, " ").trim();
+  const summary = said.length > 120 ? `${said.slice(0, 119)}…` : said;
+  const failed = call.outcome === "failed" ? " (failed)" : "";
+  return `- ${call.tool}${failed}${summary ? `: ${summary}` : ""}`;
 }
 
 /** A model to use for one turn instead of the task's binding. */
@@ -799,6 +873,20 @@ export class Brain {
   private turnAway = false;
   /** The reply's time budget; kept for its corrections and continuations, as `turnAway` is. */
   private turnBudget: TurnBudget | null = null;
+  /** What the message being answered said, and a line for each call that ran for it: kept as `turnBudget` is. */
+  private turnAsk: { words: string; done: string[] } | null = null;
+  /**
+   * Her offer to finish a budget-stopped message in the background, until his next message
+   * of his own: his words, what was done, when the answer ended, and what had been read by then.
+   */
+  private pendingOffer: {
+    words: string;
+    done: string;
+    endedAt: number;
+    taint: TaintSnapshot;
+  } | null = null;
+  /** Background jobs "carry on" started, by job id, until each ends: his words and what his turn had read. */
+  private readonly continuations = new Map<string, { ownerWords: string; taint: TaintSnapshot }>();
   /** How many tools that do something lasting ran in the reply being written. */
   private actionsRun = 0;
   /** What her tools did in the reply being written, for her journal. */
@@ -955,12 +1043,7 @@ export class Brain {
     this.offlineCoordinator = deps.offlineCoordinator ?? null;
     this.moodStream = new MoodStream(
       {
-        text: (delta) => {
-          this.replyHasText = true;
-          this.firstWordAt ??= Date.now();
-          this.replyText += delta;
-          this.deps.emit({ type: "text", delta });
-        },
+        text: (delta) => this.replyDelta(delta),
         mood: (mood) => this.deps.emit({ type: "mood", mood }),
       },
       {
@@ -1071,6 +1154,49 @@ export class Brain {
         this.visualTaint !== null || this.deps.desktop?.sight?.isVisuallyTainted?.() === true,
       mcpTaint: this.mcpTaint || this.turnTools.some((rec) => rec.tool.startsWith("mcp:")),
     };
+  }
+
+  /** Every restriction what this conversation read puts on a turn (see `TaintSnapshot`). */
+  private taintSnapshot(): TaintSnapshot {
+    const live = this.getGrantIssuanceContext();
+    return {
+      readOutsideText: live.readOutsideText,
+      nonPulseOutsideText: this.nonPulseOutsideText,
+      nonPulseLanHandoffBlocked: this.nonPulseLanHandoffBlocked,
+      lanOwnerHandoffBlocked:
+        this.lanOwnerHandoffBlocked || this.deps.engine.isLanOwnerHandoffBlocked?.() === true,
+      visualTaint: live.visualTaint,
+      visualTaintSource: this.visualTaint?.source ?? null,
+      audioTaint: live.audioTaint,
+      contextPulseTaint: live.contextPulseTaint,
+      mcpTaint: live.mcpTaint,
+      exclusionPolicyHit: this.exclusionPolicyHit,
+      cloudEgressBlocked:
+        this.sessionReadLocalOnly || this.deps.engine.isSessionLocalOnly?.() === true,
+      untrustedLocalOnly: this.sessionReadUntrustedLocalOnly,
+      localOnlySources: [...this.sessionLocalOnlySources],
+    };
+  }
+
+  /** Holds this conversation to a snapshot's restrictions as well as its own: it never lifts one. */
+  private latchTaint(taint: TaintSnapshot): void {
+    if (taint.readOutsideText) this.readOutsideText = true;
+    if (taint.nonPulseOutsideText) this.nonPulseOutsideText = true;
+    if (taint.nonPulseLanHandoffBlocked) this.nonPulseLanHandoffBlocked = true;
+    if (taint.lanOwnerHandoffBlocked) this.lanOwnerHandoffBlocked = true;
+    if (taint.visualTaint && this.visualTaint === null) {
+      this.visualTaint = { source: taint.visualTaintSource ?? "an earlier turn" };
+    }
+    if (taint.audioTaint) this.audioTaint = true;
+    if (taint.contextPulseTaint) this.contextPulseTaint = true;
+    if (taint.mcpTaint) this.mcpTaint = true;
+    if (taint.exclusionPolicyHit) this.exclusionPolicyHit = true;
+    if (taint.untrustedLocalOnly) this.sessionReadUntrustedLocalOnly = true;
+    for (const source of taint.localOnlySources) this.sessionLocalOnlySources.add(source);
+    if (taint.cloudEgressBlocked) {
+      this.sessionReadLocalOnly = true;
+      this.deps.engine.markSessionLocalOnly?.({ cloudOnly: !taint.lanOwnerHandoffBlocked });
+    }
   }
 
   grantCapability(
@@ -1678,6 +1804,8 @@ export class Brain {
     this.exchangeTaints = [];
     this.saidBefore = undefined;
     this.lastTurnRecord = null;
+    // An offer belongs to the conversation it was made in.
+    this.pendingOffer = null;
     this.clock.reset();
     this.deps.screen?.reset();
     // What this conversation read no longer stands against what the next one sends. What a
@@ -2081,6 +2209,7 @@ export class Brain {
     // A correction keeps the standing of the message it corrects.
     if (!message.correction) this.turnAway = message.away === true;
     if (!message.correction) this.turnBudget = this.freshTurnBudget(message);
+    if (!message.correction) this.turnAsk = { words: message.text, done: [] };
     const turnTaskId =
       message.taskId ?? this.deps.engine.routeSummary?.()?.activeTaskId ?? "default";
     this.activeTaskId = turnTaskId;
@@ -2138,6 +2267,9 @@ export class Brain {
       first: null,
     };
     try {
+      // "Carry on" after her offer starts the background job, and that is all its turn does.
+      if (await this.takeUpOffer(message, turnDryRun)) return;
+      this.carryOverContinuation(message);
       // A one-off model is bound for this message's turn alone and taken off again in
       // `finally`, before the next message in line starts: that one uses the task's own model.
       if (message.modelOverride) {
@@ -3895,6 +4027,13 @@ export class Brain {
           console.warn("[brain] the record of that reply could not be kept:", error);
         }
       }
+      const withheldFromJob = this.turnReadUnsaved;
+      this.turnAsk?.done.push(
+        ...this.tracedCalls
+          .filter((call) => call.outcome === "done" || call.outcome === "failed")
+          .map((call) => doneLine(call, withheldFromJob)),
+      );
+      this.offerToCarryOn(signal, wrapUp);
     } catch (error) {
       turnFailure = error;
       const call = offMachine.call;
@@ -4039,6 +4178,14 @@ export class Brain {
     this.replyOpen = true;
     this.replyHasText = false;
     this.deps.emit({ type: "reply-start" });
+  }
+
+  /** Text of the reply being written goes out, and is kept for the checks that read it. */
+  private replyDelta(delta: string): void {
+    this.replyHasText = true;
+    this.firstWordAt ??= Date.now();
+    this.replyText += delta;
+    this.deps.emit({ type: "text", delta });
   }
 
   private finishReply(skipPersist = false): void {
@@ -4588,6 +4735,133 @@ export class Brain {
     const kind = turnBudgets ? budgetKindOf(message) : null;
     if (!turnBudgets || !kind) return null;
     return createTurnBudget({ kind, limitMs: turnBudgets[kind], ...budgetClock });
+  }
+
+  /** The wall clock the offer to carry on is timed by: the budget's, so tests can hold it. */
+  private offerClock(): number {
+    return this.deps.budgetClock?.wallNow() ?? Date.now();
+  }
+
+  /** The name she goes by, as her instructions give it, for "Astra, carry on". */
+  private herName(): string {
+    const { character } = this.deps.config.value;
+    const name = (character.untrusted ? "" : character.displayName.trim()) || "Astra Navi";
+    return name === "Astra Navi" ? "Astra" : name;
+  }
+
+  /**
+   * At the end of the answer that closes a spoken or typed message her budget stopped, with
+   * calls it never started: a line offering to finish in the background, and the offer kept.
+   * That answer is the wrap-up when one runs; otherwise it is the stopped turn's own.
+   */
+  private offerToCarryOn(signal: AbortSignal, wrapUpQueued: boolean): void {
+    const budget = this.turnBudget;
+    const ask = this.turnAsk;
+    if (
+      signal.aborted ||
+      wrapUpQueued ||
+      ask === null ||
+      budget?.isStopped() !== true ||
+      (budget.kind !== "spoken" && budget.kind !== "typed") ||
+      budget.notStarted().length === 0
+    ) {
+      return;
+    }
+    this.openReply();
+    // Past the mood stream, which was flushed with her words and would trim the break: the
+    // line is a paragraph of its own, as text after a tool call is.
+    this.replyDelta(`${this.replyHasText ? "\n\n" : ""}${BUDGET_OFFER_LINE}`);
+    this.pendingOffer = {
+      words: ask.words,
+      done: ask.done.join("\n"),
+      endedAt: this.offerClock(),
+      taint: this.taintSnapshot(),
+    };
+  }
+
+  /**
+   * His next message of his own after her offer: "carry on" within the lapse starts the
+   * background job and is answered here (true); anything else drops the offer and goes on as
+   * usual. Events, messages from another device and background jobs' turns leave it alone.
+   */
+  private async takeUpOffer(message: QueuedMessage, dryRun: boolean): Promise<boolean> {
+    if (
+      message.event ||
+      message.correction ||
+      message.away ||
+      message.taskId?.startsWith("queue:")
+    ) {
+      return false;
+    }
+    const offer = this.pendingOffer;
+    this.pendingOffer = null;
+    if (
+      offer === null ||
+      // A preview does nothing for real, and a job in the background would.
+      dryRun ||
+      this.offerClock() - offer.endedAt > OFFER_LAPSE_MS ||
+      !matchesCarryOn(message.text, this.herName())
+    ) {
+      return false;
+    }
+    // What his turn had read when she offered, and anything read since.
+    const taint = mergeTaint(offer.taint, this.taintSnapshot());
+    const title = offer.words.slice(0, 80);
+    const job: { id: string | null; settled: boolean } = { id: null, settled: false };
+    const onSettled = (outcome: CarryOnSettled): void => {
+      job.settled = true;
+      if (job.id !== null) this.continuations.delete(job.id);
+      this.reportContinuation(title, taint, outcome);
+    };
+    let started: { id: string; title: string } | null = null;
+    try {
+      started =
+        (await this.deps.continueInBackground?.(
+          {
+            title,
+            task: `${offer.words}\n\nAlready done:\n${offer.done}\n\nCarry on from there. Do not redo a change that already went through.`,
+          },
+          onSettled,
+        )) ?? null;
+    } catch (error) {
+      console.warn("[brain] could not start the background job:", error);
+    }
+    if (started !== null) {
+      job.id = started.id;
+      // A job that has already ended needs nothing kept for its turn.
+      if (!job.settled) {
+        this.continuations.set(started.id, { ownerWords: offer.words, taint });
+      }
+    }
+    this.openReply();
+    this.moodStream.push(started !== null ? CARRY_ON_CONFIRMATION : CARRY_ON_FAILED);
+    this.moodStream.flush();
+    return true;
+  }
+
+  /**
+   * The turn of a background job "carry on" started is held to what his turn had read (a new
+   * conversation since cleared that from this one), and carries his words.
+   */
+  private carryOverContinuation(message: QueuedMessage): void {
+    const taskId = message.taskId;
+    if (!taskId?.startsWith("queue:")) return;
+    const carried = this.continuations.get(taskId.slice("queue:".length));
+    if (!carried) return;
+    this.latchTaint(carried.taint);
+    message.ownerWords = carried.ownerWords;
+  }
+
+  /** A job "carry on" started has ended: she is told how a finished or failed one went. */
+  private reportContinuation(title: string, taint: TaintSnapshot, outcome: CarryOnSettled): void {
+    if (outcome.status === "cancelled") return;
+    const report =
+      outcome.status === "done"
+        ? `The background job "${title}" is finished. What it found: ${outcome.output || "nothing was said"}`
+        : `The background job "${title}" failed: ${outcome.error || "no reason was given"}`;
+    this.announce(report.replace(/\s+/g, " ").trim().slice(0, 300), {
+      outsideText: outcome.readOutsideText || taint.readOutsideText,
+    });
   }
 
   private toolHost(maxToolSteps?: number): ToolHost {

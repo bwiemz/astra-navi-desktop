@@ -161,6 +161,21 @@ export const CARRY_ON_CONFIRMATION =
 
 export const CARRY_ON_FAILED = "That failed: I couldn't start it in the background.";
 
+/** The background job "carry on" asks for: his words, what was done, and to carry on. */
+export interface CarryOnJob {
+  title: string;
+  task: string;
+}
+
+/** How a background job "carry on" started ended. */
+export interface CarryOnSettled {
+  status: "done" | "failed" | "cancelled";
+  output?: string;
+  error?: string;
+  /** The job's run read text from outside (see `AgentJob.readOutsideText`). */
+  readOutsideText: boolean;
+}
+
 const CARRY_ON_PHRASES: ReadonlySet<string> = new Set([
   "carry on",
   "keep going",
