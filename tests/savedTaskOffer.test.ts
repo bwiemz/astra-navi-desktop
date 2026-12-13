@@ -620,39 +620,55 @@ describe("re-running a saved task through the brain", () => {
     return { h, result };
   }
 
-  it("hands her a short text, never the workflow, even when a step says 'failed'", async () => {
-    const { result } = await saveThenRerun("0 failed, 3 passed");
-    expect(result).toBe(
-      'Ran the saved task "Tidy tmp": 1 of 1 steps done.\n1. run_command: done — the preview had shown 1 item; 0 failed, 3 passed',
-    );
-    expect(result).not.toContain("revisions");
-    expect(looksLikeFailedResult(result)).toBe(false);
-    expect(DAEMON_STEP_FAILED_RE.test(result)).toBe(false);
-  });
+  // On Windows a local command can't hold a blank (I2): this POSIX task is refused there.
+  it.skipIf(process.platform === "win32")(
+    "hands her a short text, never the workflow, even when a step says 'failed'",
+    async () => {
+      const { result } = await saveThenRerun("0 failed, 3 passed");
+      expect(result).toBe(
+        'Ran the saved task "Tidy tmp": 1 of 1 steps done.\n1. run_command: done — the preview had shown 1 item; 0 failed, 3 passed',
+      );
+      expect(result).not.toContain("revisions");
+      expect(looksLikeFailedResult(result)).toBe(false);
+      expect(DAEMON_STEP_FAILED_RE.test(result)).toBe(false);
+    },
+  );
 
   const actionsAfterTurn3 = (h: Harness): number =>
     (h.brain as unknown as { actionsRun: number }).actionsRun;
 
-  it("counts a saved-task run that worked as an action, so a true 'done' is not corrected (9j P3)", async () => {
-    const { h } = await saveThenRerun("ok");
-    expect(actionsAfterTurn3(h)).toBe(1);
-  });
+  // On Windows a local command can't hold a blank (I2): this POSIX task is refused there.
+  it.skipIf(process.platform === "win32")(
+    "counts a saved-task run that worked as an action, so a true 'done' is not corrected (9j P3)",
+    async () => {
+      const { h } = await saveThenRerun("ok");
+      expect(actionsAfterTurn3(h)).toBe(1);
+    },
+  );
 
-  it("counts a saved-task run that was not run as no action", async () => {
-    const { h } = await saveThenRerun("ok", async (fns) => {
-      await fns["workflow:tidy-tmp"]?.handler({ folder: "/" });
-    });
-    // One run that worked and one refused: the refused one adds nothing.
-    expect(actionsAfterTurn3(h)).toBe(1);
-  });
+  // On Windows a local command can't hold a blank (I2): this POSIX task is refused there.
+  it.skipIf(process.platform === "win32")(
+    "counts a saved-task run that was not run as no action",
+    async () => {
+      const { h } = await saveThenRerun("ok", async (fns) => {
+        await fns["workflow:tidy-tmp"]?.handler({ folder: "/" });
+      });
+      // One run that worked and one refused: the refused one adds nothing.
+      expect(actionsAfterTurn3(h)).toBe(1);
+    },
+  );
 
-  it("gives the tool a blank's last value in its schema (9j P1)", async () => {
-    let schema: { properties: Record<string, { description: string }> } | undefined;
-    await saveThenRerun("ok", async (fns) => {
-      schema = (fns["workflow:tidy-tmp"] as unknown as { params: typeof schema }).params;
-    });
-    expect(schema?.properties["folder"]?.description).toBe("Where (last time: /tmp/astra-x)");
-  });
+  // On Windows a local command can't hold a blank (I2): this POSIX task is refused there.
+  it.skipIf(process.platform === "win32")(
+    "gives the tool a blank's last value in its schema (9j P1)",
+    async () => {
+      let schema: { properties: Record<string, { description: string }> } | undefined;
+      await saveThenRerun("ok", async (fns) => {
+        schema = (fns["workflow:tidy-tmp"] as unknown as { params: typeof schema }).params;
+      });
+      expect(schema?.properties["folder"]?.description).toBe("Where (last time: /tmp/astra-x)");
+    },
+  );
 
   it("counts no action in a turn that calls no tool", async () => {
     const h = await harness(async (_turn, { say }) => {
@@ -663,15 +679,19 @@ describe("re-running a saved task through the brain", () => {
     expect(actionsAfterTurn3(h)).toBe(0);
   });
 
-  it("journals a refused workflow call as not worked", async () => {
-    const { h, result } = await saveThenRerun("ok", async (fns) => {
-      await fns["workflow:tidy-tmp"]?.handler({ folder: "/" });
-    });
-    expect(result).toContain("Ran the saved task");
-    const journal = (h.brain as unknown as { savedTasks: SavedTaskJournal }).savedTasks;
-    const reruns = journal.entries().filter((e) => e.tool === "workflow:tidy-tmp");
-    expect(reruns.map((e) => e.ok)).toEqual([true, false]);
-  });
+  // On Windows a local command can't hold a blank (I2): this POSIX task is refused there.
+  it.skipIf(process.platform === "win32")(
+    "journals a refused workflow call as not worked",
+    async () => {
+      const { h, result } = await saveThenRerun("ok", async (fns) => {
+        await fns["workflow:tidy-tmp"]?.handler({ folder: "/" });
+      });
+      expect(result).toContain("Ran the saved task");
+      const journal = (h.brain as unknown as { savedTasks: SavedTaskJournal }).savedTasks;
+      const reruns = journal.entries().filter((e) => e.tool === "workflow:tidy-tmp");
+      expect(reruns.map((e) => e.ok)).toEqual([true, false]);
+    },
+  );
 
   it("does not count a saved-task re-run as outside text, and still makes no offer in its request", async () => {
     const { h } = await saveThenRerun("ok", async (fns) => {
@@ -683,35 +703,39 @@ describe("re-running a saved task through the brain", () => {
     expect(h.text().match(/one step\./g)?.length ?? 0).toBe(1);
   });
 
-  it("lets a later request in the same conversation be saved after a re-run", async () => {
-    let saved = "";
-    const h = await harness(async (turn, { fns, say }) => {
-      if (turn === 1) {
-        await threeCalls(fns);
-        say("Tidied up, Captain.");
-      } else if (turn === 2) {
-        say(String(await fns[TOOLS.saveTask]?.handler(draft)));
-      } else if (turn === 3) {
-        expect(fns["workflow:tidy-tmp"]).toBeDefined();
-        await fns["workflow:tidy-tmp"]?.handler({ folder: "/tmp/astra-x" });
-      } else if (turn === 4) {
-        await threeCalls(fns);
-      } else if (turn === 5) {
-        saved = String(await fns[TOOLS.saveTask]?.handler({ ...draft, name: "Tidy again" }));
+  // On Windows a local command can't hold a blank (I2): this POSIX task is refused there.
+  it.skipIf(process.platform === "win32")(
+    "lets a later request in the same conversation be saved after a re-run",
+    async () => {
+      let saved = "";
+      const h = await harness(async (turn, { fns, say }) => {
+        if (turn === 1) {
+          await threeCalls(fns);
+          say("Tidied up, Captain.");
+        } else if (turn === 2) {
+          say(String(await fns[TOOLS.saveTask]?.handler(draft)));
+        } else if (turn === 3) {
+          expect(fns["workflow:tidy-tmp"]).toBeDefined();
+          await fns["workflow:tidy-tmp"]?.handler({ folder: "/tmp/astra-x" });
+        } else if (turn === 4) {
+          await threeCalls(fns);
+        } else if (turn === 5) {
+          saved = String(await fns[TOOLS.saveTask]?.handler({ ...draft, name: "Tidy again" }));
+        }
+      });
+      for (const said of [
+        "tidy the workspace",
+        "save that as a task",
+        "run Tidy tmp again",
+        "tidy more",
+        "save that as a task",
+      ]) {
+        h.brain.send(said);
+        await h.brain.whenIdle();
       }
-    });
-    for (const said of [
-      "tidy the workspace",
-      "save that as a task",
-      "run Tidy tmp again",
-      "tidy more",
-      "save that as a task",
-    ]) {
-      h.brain.send(said);
-      await h.brain.whenIdle();
-    }
-    expect(saved).toMatch(/^Saved /);
-  });
+      expect(saved).toMatch(/^Saved /);
+    },
+  );
 
   it("still records a workflow call that is not a saved task as foreign", () => {
     const j = new SavedTaskJournal();
@@ -723,16 +747,20 @@ describe("re-running a saved task through the brain", () => {
     expect(k.foreignTaintSources()).toEqual([]);
   });
 
-  it("journals a successful workflow call as worked, and makes no offer after a re-run", async () => {
-    const { h } = await saveThenRerun("ok", async (fns) => {
-      await threeCalls(fns);
-    });
-    const journal = (h.brain as unknown as { savedTasks: SavedTaskJournal }).savedTasks;
-    const rerun = journal.entries().find((e) => e.tool === "workflow:tidy-tmp");
-    expect(rerun?.ok).toBe(true);
-    // Three own-machine calls, one of them a change, after the re-run: still no offer.
-    expect(h.text().match(/one step\./g)?.length ?? 0).toBe(1);
-  });
+  // On Windows a local command can't hold a blank (I2): this POSIX task is refused there.
+  it.skipIf(process.platform === "win32")(
+    "journals a successful workflow call as worked, and makes no offer after a re-run",
+    async () => {
+      const { h } = await saveThenRerun("ok", async (fns) => {
+        await threeCalls(fns);
+      });
+      const journal = (h.brain as unknown as { savedTasks: SavedTaskJournal }).savedTasks;
+      const rerun = journal.entries().find((e) => e.tool === "workflow:tidy-tmp");
+      expect(rerun?.ok).toBe(true);
+      // Three own-machine calls, one of them a change, after the re-run: still no offer.
+      expect(h.text().match(/one step\./g)?.length ?? 0).toBe(1);
+    },
+  );
 });
 
 describe("save_task is on offer only when it may be wanted (N11)", () => {
@@ -793,7 +821,8 @@ describe("save_task is on offer only when it may be wanted (N11)", () => {
   });
 });
 
-describe("she is pointed at the saved task (N2)", () => {
+// On Windows a local command can't hold a blank (I2): the POSIX task saved here is refused there.
+describe.skipIf(process.platform === "win32")("she is pointed at the saved task (N2)", () => {
   const draft = {
     name: "Tidy tmp",
     description: "Delete temp files in a folder",

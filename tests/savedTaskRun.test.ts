@@ -150,6 +150,8 @@ async function saveTask(draft: SaveTaskDraft): Promise<WorkflowSpec> {
       };
       return (tools[tool] as { params?: unknown } | undefined)?.params;
     },
+    // The tasks here are POSIX commands; on a Windows PC a local one can't hold a blank (I2).
+    windows: false,
   });
   const fn = fns["save_task"] as unknown as { handler: (input: unknown) => Promise<string> };
   expect(await fn.handler(draft)).toMatch(/^Saved /);
@@ -181,6 +183,8 @@ function deps(over: Partial<RunSavedTaskDeps> = {}): RunSavedTaskDeps {
     onOutsideText: onOutsideText as unknown as () => void,
     onFailure: onFailure as unknown as RunSavedTaskDeps["onFailure"],
     load: (id) => recorder.load(id),
+    // POSIX commands, whatever this PC runs; a test about Windows rules says windows: true.
+    windows: false,
     ...over,
   };
 }
@@ -203,25 +207,29 @@ describe("running a saved task", () => {
     expect(ran).toEqual(["df -h"]);
   });
 
-  it("shows one summary for a local cleanup and deletes only after yes", async () => {
-    const wf = await savedCleanup();
-    answers.push(false);
-    const refused = await runSavedTask(wf, { folder }, deps());
-    expect(refused.ran).toBe(false);
-    expect(deletions()).toHaveLength(0);
+  // On Windows the gate reads this local POSIX listing by cmd.exe rules and asks first, by design.
+  it.skipIf(process.platform === "win32")(
+    "shows one summary for a local cleanup and deletes only after yes",
+    async () => {
+      const wf = await savedCleanup();
+      answers.push(false);
+      const refused = await runSavedTask(wf, { folder }, deps());
+      expect(refused.ran).toBe(false);
+      expect(deletions()).toHaveLength(0);
 
-    asks.length = 0;
-    const done = await runSavedTask(wf, { folder }, deps());
-    expect(done.ran).toBe(true);
-    expect(asks.at(-1)?.detail).toMatch(/3 /);
-    expect(deletions()).toHaveLength(1);
-    // One summary for the run, and no per-step question after his yes.
-    expect(asks).toHaveLength(1);
-    expect(asks.every((a) => a.rememberable === false)).toBe(true);
-    expect(fallback).not.toHaveBeenCalled();
-    // Run for real: the runner must not repair and re-save the task it was given.
-    expect((await recorder.load(wf.id))?.revisions).toHaveLength(wf.revisions.length);
-  });
+      asks.length = 0;
+      const done = await runSavedTask(wf, { folder }, deps());
+      expect(done.ran).toBe(true);
+      expect(asks.at(-1)?.detail).toMatch(/3 /);
+      expect(deletions()).toHaveLength(1);
+      // One summary for the run, and no per-step question after his yes.
+      expect(asks).toHaveLength(1);
+      expect(asks.every((a) => a.rememberable === false)).toBe(true);
+      expect(fallback).not.toHaveBeenCalled();
+      // Run for real: the runner must not repair and re-save the task it was given.
+      expect((await recorder.load(wf.id))?.revisions).toHaveLength(wf.revisions.length);
+    },
+  );
 
   describe("on a server", () => {
     const serverDraft = (command: string): SaveTaskDraft =>
@@ -266,37 +274,49 @@ describe("running a saved task", () => {
     });
   });
 
-  it("asks again when the listing grew between preview and run", async () => {
-    const wf = await savedCleanup();
-    let calls = 0;
-    listing = () => findOutput(calls++ === 0 ? 3 : 5);
-    answers.push(true, false);
-    const out = await runSavedTask(wf, { folder }, deps());
-    expect(out.ran).toBe(false);
-    expect(asks).toHaveLength(2);
-    expect(asks[0]?.detail).toMatch(/3 items/);
-    expect(asks[1]?.detail).toMatch(/5 items/);
-    expect(deletions()).toHaveLength(0);
-  });
+  // On Windows the gate reads this local POSIX listing by cmd.exe rules and asks first, by design.
+  it.skipIf(process.platform === "win32")(
+    "asks again when the listing grew between preview and run",
+    async () => {
+      const wf = await savedCleanup();
+      let calls = 0;
+      listing = () => findOutput(calls++ === 0 ? 3 : 5);
+      answers.push(true, false);
+      const out = await runSavedTask(wf, { folder }, deps());
+      expect(out.ran).toBe(false);
+      expect(asks).toHaveLength(2);
+      expect(asks[0]?.detail).toMatch(/3 items/);
+      expect(asks[1]?.detail).toMatch(/5 items/);
+      expect(deletions()).toHaveLength(0);
+    },
+  );
 
-  it("stops asking after three summaries when the listing keeps growing", async () => {
-    const wf = await savedCleanup();
-    let calls = 0;
-    listing = () => findOutput(++calls);
-    const out = await runSavedTask(wf, { folder }, deps());
-    expect(out).toEqual({
-      ran: false,
-      reason: "what it would change kept growing while I checked",
-    });
-    expect(asks).toHaveLength(3);
-    expect(deletions()).toHaveLength(0);
-  });
+  // On Windows the gate reads this local POSIX listing by cmd.exe rules and asks first, by design.
+  it.skipIf(process.platform === "win32")(
+    "stops asking after three summaries when the listing keeps growing",
+    async () => {
+      const wf = await savedCleanup();
+      let calls = 0;
+      listing = () => findOutput(++calls);
+      const out = await runSavedTask(wf, { folder }, deps());
+      expect(out).toEqual({
+        ran: false,
+        reason: "what it would change kept growing while I checked",
+      });
+      expect(asks).toHaveLength(3);
+      expect(deletions()).toHaveLength(0);
+    },
+  );
 
-  it("does not ask again when the listing is unchanged on the re-check", async () => {
-    const wf = await savedCleanup();
-    await runSavedTask(wf, { folder }, deps());
-    expect(asks).toHaveLength(1);
-  });
+  // On Windows the gate reads this local POSIX listing by cmd.exe rules and asks first, by design.
+  it.skipIf(process.platform === "win32")(
+    "does not ask again when the listing is unchanged on the re-check",
+    async () => {
+      const wf = await savedCleanup();
+      await runSavedTask(wf, { folder }, deps());
+      expect(asks).toHaveLength(1);
+    },
+  );
 
   it("asks per step when a step's content differs from what he approved", async () => {
     const wf = await savedCleanup();
@@ -362,16 +382,20 @@ describe("running a saved task", () => {
     });
   });
 
-  it("shows a listing that failed as failed, not as nothing matching", async () => {
-    const wf = await savedCleanup();
-    failOn = "-print";
-    answers.push(false);
-    await runSavedTask(wf, { folder }, deps());
-    const detail = asks[0]?.detail ?? "";
-    expect(detail).toMatch(/preview failed/);
-    expect(detail).not.toMatch(/nothing matches/);
-    expect(deletions()).toHaveLength(0);
-  });
+  // On Windows the gate reads this local POSIX listing by cmd.exe rules and asks first, by design.
+  it.skipIf(process.platform === "win32")(
+    "shows a listing that failed as failed, not as nothing matching",
+    async () => {
+      const wf = await savedCleanup();
+      failOn = "-print";
+      answers.push(false);
+      await runSavedTask(wf, { folder }, deps());
+      const detail = asks[0]?.detail ?? "";
+      expect(detail).toMatch(/preview failed/);
+      expect(detail).not.toMatch(/nothing matches/);
+      expect(deletions()).toHaveLength(0);
+    },
+  );
 
   describe("blanks", () => {
     it("refuses shell syntax in a blank before anything runs", async () => {
@@ -640,19 +664,23 @@ describe("a failing check stops the task, and he is told so (N6)", () => {
     );
   }
 
-  it("lists every step in order and marks the one that only looks", async () => {
-    const wf = await checkThenDelete();
-    await runSavedTask(wf, { folder }, deps());
-    const detail = asks.find((a) => a.title.startsWith("Run "))?.detail ?? "";
-    const check = detail.indexOf("df -h");
-    const del = detail.indexOf("-delete");
-    expect(check).toBeGreaterThan(-1);
-    expect(del).toBeGreaterThan(check);
-    expect(detail).toContain("(only looks; if it fails, the task stops here)");
-    // Only the check carries the marker.
-    expect(detail.match(/only looks/g)).toHaveLength(1);
-    expect(detail).toMatch(/3 items/);
-  });
+  // On Windows the gate reads this local POSIX listing by cmd.exe rules and asks first, by design.
+  it.skipIf(process.platform === "win32")(
+    "lists every step in order and marks the one that only looks",
+    async () => {
+      const wf = await checkThenDelete();
+      await runSavedTask(wf, { folder }, deps());
+      const detail = asks.find((a) => a.title.startsWith("Run "))?.detail ?? "";
+      const check = detail.indexOf("df -h");
+      const del = detail.indexOf("-delete");
+      expect(check).toBeGreaterThan(-1);
+      expect(del).toBeGreaterThan(check);
+      expect(detail).toContain("(only looks; if it fails, the task stops here)");
+      // Only the check carries the marker.
+      expect(detail.match(/only looks/g)).toHaveLength(1);
+      expect(detail).toMatch(/3 items/);
+    },
+  );
 
   async function deleteCheckDelete(): Promise<WorkflowSpec> {
     did("run_command", { command: "df -h" }, OUTSIDE);
@@ -668,32 +696,40 @@ describe("a failing check stops the task, and he is told so (N6)", () => {
     );
   }
 
-  it("keeps a failed preview in step order, beside the check that guards what follows", async () => {
-    const wf = await deleteCheckDelete();
-    failOn = "*.tmp' -print";
-    answers.push(false);
-    await runSavedTask(wf, { folder }, deps());
-    const detail = asks.find((a) => a.title.startsWith("Run "))?.detail ?? "";
-    const a = detail.indexOf("*.tmp");
-    const check = detail.indexOf("df -h");
-    const b = detail.indexOf("*.part");
-    expect(a).toBeGreaterThan(-1);
-    expect(check).toBeGreaterThan(a);
-    expect(b).toBeGreaterThan(check);
-    expect(detail.slice(a, check)).toMatch(/preview failed/);
-  });
+  // On Windows the gate reads this local POSIX listing by cmd.exe rules and asks first, by design.
+  it.skipIf(process.platform === "win32")(
+    "keeps a failed preview in step order, beside the check that guards what follows",
+    async () => {
+      const wf = await deleteCheckDelete();
+      failOn = "*.tmp' -print";
+      answers.push(false);
+      await runSavedTask(wf, { folder }, deps());
+      const detail = asks.find((a) => a.title.startsWith("Run "))?.detail ?? "";
+      const a = detail.indexOf("*.tmp");
+      const check = detail.indexOf("df -h");
+      const b = detail.indexOf("*.part");
+      expect(a).toBeGreaterThan(-1);
+      expect(check).toBeGreaterThan(a);
+      expect(b).toBeGreaterThan(check);
+      expect(detail.slice(a, check)).toMatch(/preview failed/);
+    },
+  );
 
-  it("still lists the checks in place when every preview failed", async () => {
-    const wf = await deleteCheckDelete();
-    failOn = "-print";
-    answers.push(false);
-    await runSavedTask(wf, { folder }, deps());
-    const detail = asks.find((a) => a.title.startsWith("Run "))?.detail ?? "";
-    expect(detail.match(/preview failed/g)).toHaveLength(2);
-    expect(detail).toContain("(only looks; if it fails, the task stops here)");
-    expect(detail.indexOf("*.tmp")).toBeLessThan(detail.indexOf("df -h"));
-    expect(detail.indexOf("df -h")).toBeLessThan(detail.indexOf("*.part"));
-  });
+  // On Windows the gate reads this local POSIX listing by cmd.exe rules and asks first, by design.
+  it.skipIf(process.platform === "win32")(
+    "still lists the checks in place when every preview failed",
+    async () => {
+      const wf = await deleteCheckDelete();
+      failOn = "-print";
+      answers.push(false);
+      await runSavedTask(wf, { folder }, deps());
+      const detail = asks.find((a) => a.title.startsWith("Run "))?.detail ?? "";
+      expect(detail.match(/preview failed/g)).toHaveLength(2);
+      expect(detail).toContain("(only looks; if it fails, the task stops here)");
+      expect(detail.indexOf("*.tmp")).toBeLessThan(detail.indexOf("df -h"));
+      expect(detail.indexOf("df -h")).toBeLessThan(detail.indexOf("*.part"));
+    },
+  );
 
   it("names the failed step and the one that did not run, and still reads as failed", async () => {
     const wf = await checkThenDelete();
@@ -826,26 +862,30 @@ describe("a blank that fills a path must be a full path (9j P1)", () => {
 });
 
 describe("the result carries what the preview showed (9j P3)", () => {
-  it("puts the preview's figures on the step that had one, and none on a step without", async () => {
-    did("run_command", { command: "df -h" }, OUTSIDE);
-    const wf = await saveTask(
-      cleanup({
-        name: "Check then clean",
-        steps: [
-          { tool: "run_command", args: { command: "df -h '{{folder}}'" } },
-          { tool: "run_command", args: { command: "find '{{folder}}' -name '*.tmp' -delete" } },
-        ],
-      }),
-    );
-    listing = () => `107\n${44_300_000_000}\ttotal\n${folder}/a.tmp`;
-    const out = await runSavedTask(wf, { folder }, deps());
-    if (!out.ran) throw new Error(out.reason);
-    const text = describeSavedTaskRun(wf, out.result, out.previews);
-    const lines = text.split("\n");
-    expect(lines[1]).not.toContain("preview");
-    expect(lines[2]).toContain("done — the preview had shown 107 items, 41.3 GB");
-    expect(text.length).toBeLessThanOrEqual(1500);
-  });
+  // On Windows the gate reads this local POSIX listing by cmd.exe rules and asks first, by design.
+  it.skipIf(process.platform === "win32")(
+    "puts the preview's figures on the step that had one, and none on a step without",
+    async () => {
+      did("run_command", { command: "df -h" }, OUTSIDE);
+      const wf = await saveTask(
+        cleanup({
+          name: "Check then clean",
+          steps: [
+            { tool: "run_command", args: { command: "df -h '{{folder}}'" } },
+            { tool: "run_command", args: { command: "find '{{folder}}' -name '*.tmp' -delete" } },
+          ],
+        }),
+      );
+      listing = () => `107\n${44_300_000_000}\ttotal\n${folder}/a.tmp`;
+      const out = await runSavedTask(wf, { folder }, deps());
+      if (!out.ran) throw new Error(out.reason);
+      const text = describeSavedTaskRun(wf, out.result, out.previews);
+      const lines = text.split("\n");
+      expect(lines[1]).not.toContain("preview");
+      expect(lines[2]).toContain("done — the preview had shown 107 items, 41.3 GB");
+      expect(text.length).toBeLessThanOrEqual(1500);
+    },
+  );
 
   it("keeps the step's own output after the figures", () => {
     const spec = {
