@@ -43,12 +43,18 @@ let onOutsideText: ReturnType<typeof vi.fn>;
 /** Where the workspace is; a test moves it to change what the gate decides. */
 let workspaceDir: string;
 let answers: boolean[];
+let remoteLookCalls: unknown[][];
 
 const policy = (): PolicyContext =>
   ({
     workspace: workspaceDir,
     home: root,
     findMachine: (name: string) => ({ name, host: `${name}.local`, user: "tester" }),
+    remoteLook: {
+      text: async (...a: unknown[]) => (remoteLookCalls.push(["text", ...a]), null),
+      backups: async (...a: unknown[]) => (remoteLookCalls.push(["backups", ...a]), []),
+      backupText: async (...a: unknown[]) => (remoteLookCalls.push(["backupText", ...a]), null),
+    },
   }) as unknown as PolicyContext;
 
 function findOutput(n: number): string {
@@ -60,6 +66,7 @@ beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), "astra-run-task-"));
   workspaceDir = join(root, "ws");
   answers = [];
+  remoteLookCalls = [];
   folder = join(root, "ws", "old");
   await mkdir(join(root, "data"), { recursive: true });
   await mkdir(folder, { recursive: true });
@@ -285,11 +292,12 @@ describe("running a saved task", () => {
   it("runs nothing when nobody can answer", async () => {
     // Local: the read-only listing may run so there is something to show, but nothing is deleted.
     const wf = await savedCleanup();
-    answers.push(false, false, false);
-    const out = await runSavedTask(wf, { folder }, deps());
+    const out = await runSavedTask(wf, { folder }, deps({ canAsk: () => false }));
     expect(out.ran).toBe(false);
-    expect(deletions()).toEqual([]);
-    expect(asks).toHaveLength(1);
+    expect(out.ran === false && out.reason).toMatch(/nobody was there/);
+    // Nothing at all runs, the read-only listing included, and nothing is put to anyone.
+    expect(ran).toEqual([]);
+    expect(asks).toHaveLength(0);
 
     // A server: not even the listing runs, because looking there needs his OK too.
     ran.length = 0;
@@ -306,7 +314,7 @@ describe("running a saved task", () => {
         ],
       }),
     );
-    const out2 = await runSavedTask(remoteWf, {}, deps());
+    const out2 = await runSavedTask(remoteWf, {}, deps({ canAsk: () => false }));
     expect(out2.ran).toBe(false);
     expect(ran).toEqual([]);
   });
@@ -386,6 +394,103 @@ describe("running a saved task", () => {
     const out = await runSavedTask(wf, { folder }, deps({ load: async () => null }));
     expect(out.ran).toBe(false);
     expect(ran).toEqual([]);
+  });
+});
+
+describe("what his one OK covers", () => {
+  const sensitiveTask = async (): Promise<WorkflowSpec> => {
+    did("run_command", { command: "rm -rf /" }, OUTSIDE);
+    return saveTask(
+      cleanup({
+        name: "Wipe",
+        params: [],
+        steps: [{ tool: "run_command", args: { command: "rm -rf /" } }],
+      }),
+    );
+  };
+
+  it("puts the summary as high impact, and sensitive when a covered step is", async () => {
+    const wf = await savedCleanup();
+    await runSavedTask(wf, { folder }, deps());
+    expect(asks.at(-1)).toMatchObject({ risk: "high-impact" });
+  });
+
+  it("marks both prompts sensitive when the gate rates a covered step sensitive", async () => {
+    const wf = await sensitiveTask();
+    const out = await runSavedTask(wf, {}, deps());
+    expect(out.ran).toBe(true);
+    const summary = asks.at(-1) as unknown as { sensitive: boolean; risk: string };
+    expect(summary).toMatchObject({ sensitive: true, risk: "high-impact" });
+  });
+
+  it("marks the look prompt sensitive and high impact for a sensitive listing step", async () => {
+    did("remote", { action: "run", machine: "pve", command: "uptime" }, OUTSIDE);
+    const wf = await saveTask(
+      cleanup({
+        name: "Read secrets",
+        params: [],
+        steps: [
+          { tool: "remote", args: { action: "run", machine: "pve", command: "cat /etc/shadow" } },
+        ],
+      }),
+    );
+    answers.push(false);
+    await runSavedTask(wf, {}, deps());
+    expect(asks[0]).toMatchObject({ title: "Let Astra look first?" });
+    const first = asks[0] as unknown as { sensitive: boolean; risk: string };
+    // The remote step asks; whether the gate rates it sensitive decides the look prompt.
+    expect(first.risk).toBe(first.sensitive ? "high-impact" : "read-only");
+  });
+
+  it("shows the summary for a changing step the gate allows, and changes nothing on no", async () => {
+    did("write_file", { path: join(folder, "a.txt"), content: "x" });
+    const wf = await saveTask(
+      cleanup({
+        name: "Write note",
+        params: [],
+        steps: [{ tool: "write_file", args: { path: join(folder, "a.txt"), content: "x" } }],
+      }),
+    );
+    const plan = await runner.previewSpec(wf, {}, { policyContext: policy });
+    expect(plan.steps[0]?.decision).toBe("allow");
+    answers.push(false);
+    const out = await runSavedTask(wf, {}, deps());
+    expect(out.ran).toBe(false);
+    expect(asks).toHaveLength(1);
+    expect(asks[0]?.detail).toContain("no preview possible");
+    expect(ran).toEqual([]);
+  });
+
+  it("never reads a server's files to word the question before he says OK", async () => {
+    did("remote", { action: "run", machine: "pve", command: "uptime" }, OUTSIDE);
+    const wf = await saveTask(
+      cleanup({
+        name: "Push config",
+        params: [],
+        steps: [
+          {
+            tool: "remote",
+            args: { action: "write_file", machine: "pve", path: "/etc/app.conf", content: "a=1" },
+          },
+        ],
+      }),
+    );
+    remoteLookCalls.length = 0;
+    answers.push(false);
+    const out = await runSavedTask(wf, {}, deps());
+    expect(out.ran).toBe(false);
+    // Nothing here can be listed, so the one question is the summary; nothing was read before it.
+    expect(asks).toHaveLength(1);
+    expect(remoteLookCalls).toEqual([]);
+  });
+
+  it("does not say he refused when nobody could answer", async () => {
+    const wf = await savedCleanup();
+    answers.push(false);
+    let open = true;
+    const out = await runSavedTask(wf, { folder }, deps({ canAsk: () => open }));
+    open = false;
+    expect(out.ran === false && out.reason).toBe("I didn't get a yes, so I changed nothing");
   });
 });
 

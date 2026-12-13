@@ -4529,6 +4529,8 @@ export class Brain {
                     ? { onFailure: this.deps.onSavedTaskFailure }
                     : {}),
                   dryRun: Boolean(host.dryRun),
+                  // The same condition under which her `ask` answers no at once.
+                  canAsk: () => !host.nobodyToAsk && !this.turnAway,
                   load: (id) => wfRec.load(id),
                 });
                 if (!run.ran) return `Not run: ${run.reason}`;

@@ -46,6 +46,8 @@ export interface RunSavedTaskDeps {
   onVisualTaint?: ExecuteWorkflowOptions["onVisualTaint"];
   onFailure?: (failure: SavedTaskFailure) => void;
   dryRun?: boolean;
+  /** False when a question cannot be put to anyone (away, phone unreachable): nothing that needs an OK is then started. */
+  canAsk?: () => boolean;
   /** Reads the task again, so what runs is what is on disk now, not what was listed earlier. */
   load: (id: string) => Promise<WorkflowSpec | null>;
   now?: () => Date;
@@ -122,7 +124,14 @@ export async function runSavedTask(
   if (tooLong) return notRun(tooLong);
 
   // Checks every blank against its pattern before anything runs, and says what each step does.
-  const policy = { policyContext: deps.policyContext };
+  // Before he has said OK to look, the gate must not read a server's files or kept copies
+  // to word its question, so the context handed to these previews leaves that out.
+  const withoutLook = (): PolicyContext => {
+    const context = { ...deps.policyContext() };
+    delete context.remoteLook;
+    return context;
+  };
+  const policy = { policyContext: withoutLook };
   let plan: Awaited<ReturnType<WorkflowRunner["previewSpec"]>>;
   try {
     plan = await deps.runner.previewSpec(wf, given, policy);
@@ -155,9 +164,18 @@ export async function runSavedTask(
     return { ran: true, result };
   };
 
-  if (asking.length === 0) return execute();
-
   const changing = wf.steps.filter((s) => deriveStepPreview(s) !== null);
+  // His words: whatever deletes or changes things is shown and waits for his OK, even when
+  // the gate would let it through. Only a task with nothing to ask and nothing to change runs at once.
+  if (asking.length === 0 && changing.length === 0) return execute();
+  const canAsk = deps.canAsk ?? ((): boolean => true);
+  if (!canAsk()) return notRun("nobody was there to answer, so I changed nothing");
+  const noYes = (): SavedTaskRunResult =>
+    notRun(
+      canAsk()
+        ? "I didn't get a yes, so I changed nothing"
+        : "nobody was there to answer, so I changed nothing",
+    );
   const preview = buildPreviewWorkflow(wf);
   let previewPlan: typeof plan | null = null;
   if (preview.spec.steps.length > 0) {
@@ -170,22 +188,23 @@ export async function runSavedTask(
   // Listings that would ask, and read-only steps that ask: looking first covers both.
   const lookSteps = (previewPlan?.steps ?? []).filter((s) => s.ok && s.decision === "ask");
   const lookKeys = lookSteps.flatMap((s) => (s.approvalKey ? [s.approvalKey] : []));
+  const readOnlyAsking = asking.filter((s) => changing.every((c) => c.id !== s.stepId));
+  const lookSensitive = [...lookSteps, ...readOnlyAsking].some((s) => s.sensitive === true);
   const lookActions = [
     ...lookSteps.map((s) => s.exactAction ?? s.stepId),
-    ...asking
-      .filter((s) => changing.every((c) => c.id !== s.stepId))
-      .map((s) => exactOf.get(s.stepId) ?? s.stepId),
+    ...readOnlyAsking.map((s) => exactOf.get(s.stepId) ?? s.stepId),
   ];
   if (lookActions.length > 0) {
     const yes = await deps.ask({
       title: "Let Astra look first?",
       detail: ["To check this task she would run:", ...lookActions.map((a) => `- ${a}`)].join("\n"),
       note: null,
-      sensitive: false,
+      // A step the gate rates sensitive is pre-approved here too: it must be clicked, not Enter.
+      sensitive: lookSensitive,
       rememberable: false,
-      risk: "read-only",
+      risk: lookSensitive ? "high-impact" : "read-only",
     });
-    if (!yes) return notRun("you did not want me to look first");
+    if (!yes) return noYes();
   }
   if (changing.length === 0) return execute();
 
@@ -232,11 +251,12 @@ export async function runSavedTask(
       title: `Run "${wf.name}"?`,
       detail,
       note: null,
-      sensitive: false,
+      sensitive: asking.some((s) => s.sensitive === true),
       rememberable: false,
-      risk: "modify",
+      // It covers changing steps, so it is never answerable with a stray Enter.
+      risk: "high-impact",
     });
-    if (!yes) return notRun("you did not say yes to what it would do");
+    if (!yes) return noYes();
     // Look again now that he has said yes: it may have grown while he was reading.
     const again = await look();
     if (!grewSince(shown, again)) break;

@@ -196,6 +196,8 @@ export interface WorkflowStepPreview {
   /** The invocation spelled out in full, as the approval question shows it. */
   exactAction?: string;
   decision?: "allow" | "ask";
+  /** True when the gate rates what this step does as sensitive: its question must be clicked, never answered with Enter. */
+  sensitive?: boolean;
   /** Pass this in `approvedStepIds` to approve this step, and only while its content is unchanged. */
   approvalKey?: string;
 }
@@ -3539,6 +3541,9 @@ export class WorkflowRunner {
           ...(gate.invocation ? { invocation: gate.invocation } : {}),
           exactAction: describeStepSubject(gate.subject),
           decision: gate.asks.length > 0 ? "ask" : "allow",
+          ...(gate.asks.some((v) => v.decision === "ask" && v.sensitive === true)
+            ? { sensitive: true }
+            : {}),
           approvalKey: workflowStepApprovalKey(workflow.id, idx, step.id, gate.subject),
         });
       } catch (err) {
