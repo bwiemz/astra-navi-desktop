@@ -334,24 +334,38 @@ describe("the records as the settings page shows them", () => {
 });
 
 describe("a budget stop is not training data", () => {
-  it("training export never carries the budget", () => {
-    const budget: TurnTrace["budget"] = {
-      kind: "spoken",
-      limitMs: 25_000,
-      usedMs: 26_000,
-      stoppedAt: 1_700_000_000_000,
-      notStarted: ["sound"],
-    };
-    const sentBack = trace({ budget, checks: [{ found: "claimed", did: "again" }] });
-    const again = trace({ kind: "again", calls: [call("sound")], budget });
-    const withTool = trace({ calls: [call("sound")], budget });
-    const noTool = trace({ calls: [], budget });
-    const exported = [
-      ...correctedPairs([sentBack, again]),
-      ...cleanExamples([withTool]),
-      ...cleanNoToolExamples([noTool]),
+  const budget: TurnTrace["budget"] = {
+    kind: "spoken",
+    limitMs: 25_000,
+    usedMs: 26_000,
+    stoppedAt: 1_700_000_000_000,
+    notStarted: ["sound"],
+  };
+  /** One of each kind of export, from turns stopped at their budget or not. */
+  const exported = (stopped: { first?: boolean; second?: boolean }): unknown[] => {
+    const first = stopped.first ? { budget } : {};
+    const second = stopped.second ? { budget } : {};
+    return [
+      ...correctedPairs([
+        trace({ ...first, checks: [{ found: "claimed", did: "again" }] }),
+        trace({ ...second, kind: "again", calls: [call("sound")] }),
+      ]),
+      ...cleanExamples([trace({ ...first, calls: [call("sound")] })]),
+      ...cleanNoToolExamples([trace({ ...first, calls: [] })]),
     ];
-    expect(exported).toHaveLength(3);
-    for (const item of exported) expect(item).not.toHaveProperty("budget");
+  };
+
+  it("a turn stopped at its budget is left out of every export", () => {
+    // The control: the same turns, in time, give one of each.
+    expect(exported({})).toHaveLength(3);
+    for (const item of exported({})) expect(item).not.toHaveProperty("budget");
+    // Its reply answers "out of time", which no one asked: every call "done" and no check
+    // stepped in, yet it is no example of doing it right, nor of what was put right.
+    expect(exported({ first: true })).toEqual([]);
+    // A second go that ran out of time answered the same: it is no pair.
+    expect(exported({ second: true })).toHaveLength(2);
+    expect(exported({ second: true })).not.toContainEqual(
+      expect.objectContaining({ rejected: "Paused." }),
+    );
   });
 });

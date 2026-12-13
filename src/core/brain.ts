@@ -136,7 +136,7 @@ import {
   budgetKindOf,
   CARRY_ON_CONFIRMATION,
   CARRY_ON_FAILED,
-  type CarryOnJob,
+  type CarryOnQueue,
   type CarryOnSettled,
   carryOnTitle,
   createTurnBudget,
@@ -240,13 +240,10 @@ export interface BrainDeps {
   /** Clocks for the turn budget; tests only, production omits it. */
   budgetClock?: { now(): number; wallNow(): number };
   /**
-   * Queues the background job "carry on" starts after a budget stop, and calls `onSettled`
-   * once it ends. Resolves with the job, or null when it could not be queued.
+   * Where the background job "carry on" starts after a budget stop is queued. Without it, or
+   * while it has no queue, she does not offer to carry on.
    */
-  continueInBackground?(
-    job: CarryOnJob,
-    onSettled: (outcome: CarryOnSettled) => void,
-  ): Promise<{ id: string; title: string } | null>;
+  continueInBackground?: CarryOnQueue;
   /** Optional cap on bounded automatic continuation segments (`0` disables; defaults to `4`). */
   maxAutoContinuations?: number;
   /** The record of every tool call. */
@@ -2928,7 +2925,9 @@ export class Brain {
             : "";
       // Telling an event is only telling. Its text can carry a program's output or old
       // log lines, so she gets no tools while relaying it; whatever such text "asks for"
-      // cannot be carried out. A correction is the exception: it exists to make her act.
+      // cannot be carried out. A correction gets tools, as it exists to make her act, unless
+      // it only asks her to answer: a retry after tools ran, or the wrap-up once her time ran
+      // out (`offersNoTools`).
       const builtInUsual = buildBuiltInTools(host);
       const usual: ChatSessionModelFunctions =
         offersNoTools(message)
@@ -4813,7 +4812,9 @@ export class Brain {
       ask === null ||
       budget?.isStopped() !== true ||
       (budget.kind !== "spoken" && budget.kind !== "typed") ||
-      budget.notStarted().length === 0
+      budget.notStarted().length === 0 ||
+      // Nowhere to carry on: "carry on" could only fail.
+      this.deps.continueInBackground?.ready() !== true
     ) {
       return;
     }
@@ -4871,7 +4872,7 @@ export class Brain {
     let started: { id: string; title: string } | null = null;
     try {
       started =
-        (await this.deps.continueInBackground?.(
+        (await this.deps.continueInBackground?.start(
           {
             words: offer.words,
             task: `${offer.words}\n\nAlready done:\n${offer.done}\n\nCarry on from there. Do not redo a change that already went through.`,
@@ -4921,8 +4922,9 @@ export class Brain {
       outcome.status === "done"
         ? `The background job "${title}" is finished. What it found: ${outcome.output || "nothing was said"}`
         : `The background job "${title}" failed: ${outcome.error || "no reason was given"}`;
+    // Anything from outside his turn read, as for what was done, may be in what the job says.
     this.announce(cutWhole(report.replace(/\s+/g, " ").trim(), 300), {
-      outsideText: outcome.readOutsideText || taint.readOutsideText,
+      outsideText: outcome.readOutsideText || readFromOutside(taint),
     });
   }
 

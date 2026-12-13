@@ -3810,7 +3810,7 @@ export class AstraDaemon {
       ...(this.openLoops ? { openLoops: this.openLoops } : {}),
       weatherAllowedPlaces: () => this.getWeatherAllowedPlaces(),
       turnBudgets: this.options.turnBudgets,
-      continueInBackground: (job, onEnd) => this.agencyMission.continueInBackground(job, onEnd),
+      continueInBackground: this.agencyMission.continueInBackground,
       actions: this.actions,
       principal: localPrincipal,
       privateDirs: this.herPrivateDirs(),

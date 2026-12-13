@@ -44,6 +44,7 @@ import {
   carryOnTitle,
   oneLine,
   type CarryOnJob,
+  type CarryOnQueue,
   type CarryOnSettled,
 } from "../../core/turnBudget.ts";
 import type { WindowsAgentPlatformController } from "../../core/windowsAgentPlatform/index.ts";
@@ -137,10 +138,8 @@ export interface AgencyMissionController {
     jobId?: string,
     onOutsideText?: () => void,
   ): Promise<string>;
-  continueInBackground(
-    job: CarryOnJob,
-    onSettled: (outcome: CarryOnSettled) => void,
-  ): Promise<{ id: string; title: string } | null>;
+  /** Where the background job "carry on" starts is queued: the agent queue, when there is one. */
+  continueInBackground: CarryOnQueue;
   mcpServersToConnect(servers: readonly McpServerConfig[]): Promise<McpServerConfig[]>;
   activeMcpServers(): McpServerConfig[];
   mcpPendingDrift(options?: { refresh?: boolean }): Promise<{
@@ -719,7 +718,7 @@ export function createAgencyMissionHandlers(
    * Queues the chat job "carry on" starts after a budget stop, and calls `onSettled` once it is
    * done, has failed or was cancelled. Null when there is no queue or it refuses the job.
    */
-  async function continueInBackground(
+  async function queueCarryOn(
     job: CarryOnJob,
     onSettled: (outcome: CarryOnSettled) => void,
   ): Promise<{ id: string; title: string } | null> {
@@ -730,10 +729,12 @@ export function createAgencyMissionHandlers(
     const title = carryOnTitle(words);
     // Named here so that its end is heard even when it comes before `enqueue` returns.
     const id = `job-${randomBytes(4).toString("hex")}`;
+    /** The queue has told of this job: it holds it, and may have started it. */
+    let taken = false;
     const unsubscribe = queue.onEvent(({ type, job: ended }) => {
-      if (ended.id !== id || (type !== "done" && type !== "failed" && type !== "cancelled")) {
-        return;
-      }
+      if (ended.id !== id) return;
+      taken = true;
+      if (type !== "done" && type !== "failed" && type !== "cancelled") return;
       unsubscribe();
       onSettled({
         status: type,
@@ -759,6 +760,9 @@ export function createAgencyMissionHandlers(
       return { id: queued.id, title: queued.title };
     } catch (error) {
       unsubscribe();
+      // Taken and started before it failed (saving it, say): she says it could not start, so
+      // it must not run on with no turn to carry it and no report.
+      if (taken) void queue.cancel(id).catch(() => undefined);
       console.warn("[agency] could not queue the job to carry on:", error);
       return null;
     }
@@ -1304,7 +1308,7 @@ export function createAgencyMissionHandlers(
     runHybridMissionStep,
     proposeHybridMissionRecovery,
     runQueuedTask,
-    continueInBackground,
+    continueInBackground: { ready: () => deps.getAgentQueue() !== null, start: queueCarryOn },
     mcpServersToConnect,
     activeMcpServers,
     mcpPendingDrift,

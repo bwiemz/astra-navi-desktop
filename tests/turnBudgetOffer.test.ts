@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BrainEvent } from "../src/shared/ipc.ts";
 import { AgentQueueManager } from "../src/core/agentQueueCore.ts";
-import { Brain, type BrainDeps } from "../src/core/brain.ts";
+import { Brain } from "../src/core/brain.ts";
 import { ConfigStore } from "../src/core/config.ts";
 import type { LocalEngine } from "../src/core/engine.ts";
 import type { ToolHost, WebAccess } from "../src/core/agentTools.ts";
@@ -23,6 +23,7 @@ import {
   carryOnTitle,
   oneLine,
   type CarryOnJob,
+  type CarryOnQueue,
   type CarryOnSettled,
 } from "../src/core/turnBudget.ts";
 import {
@@ -69,12 +70,15 @@ afterEach(() => {
 async function rig(
   dir: string,
   options: {
+    /** False: the brain is given nowhere to queue "carry on" at all. */
     carryOn?: boolean;
+    /** False: it is given the way, but there is no queue to take the job. */
+    queueReady?: boolean;
     displayName?: string;
     notices?: NoticeWatch;
     web?: WebAccess;
     /** Where "carry on" is handed on to once recorded, in place of the fake queue's answer. */
-    forward?: NonNullable<BrainDeps["continueInBackground"]>;
+    forward?: CarryOnQueue["start"];
   } = {},
 ): Promise<{
   brain: Brain;
@@ -190,16 +194,19 @@ async function rig(
     ...(options.carryOn === false
       ? {}
       : {
-          continueInBackground: (job: CarryOnJob, onSettled: (o: CarryOnSettled) => void) => {
-            started.push({ job, onSettled });
-            if (options.forward) return options.forward(job, onSettled);
-            const how = answer.next;
-            if (how === "throw") return Promise.reject(new Error("the queue fell over"));
-            return Promise.resolve(
-              how === "none"
-                ? null
-                : { id: `job-${started.length}`, title: carryOnTitle(job.words) },
-            );
+          continueInBackground: {
+            ready: () => options.queueReady !== false,
+            start: (job: CarryOnJob, onSettled: (o: CarryOnSettled) => void) => {
+              started.push({ job, onSettled });
+              if (options.forward) return options.forward(job, onSettled);
+              const how = answer.next;
+              if (how === "throw") return Promise.reject(new Error("the queue fell over"));
+              return Promise.resolve(
+                how === "none"
+                  ? null
+                  : { id: `job-${started.length}`, title: carryOnTitle(job.words) },
+              );
+            },
           },
         }),
   });
@@ -284,7 +291,7 @@ async function realQueue(
   brain: () => Brain | null,
 ): Promise<{
   queue: AgentQueueManager;
-  forward: NonNullable<BrainDeps["continueInBackground"]>;
+  forward: CarryOnQueue["start"];
   /** Resolves once the job's turn has begun. */
   firstChat: Promise<Chat>;
 }> {
@@ -311,7 +318,7 @@ async function realQueue(
   const controller = createAgencyMissionHandlers(deps);
   return {
     queue,
-    forward: (job, onSettled) => controller.continueInBackground(job, onSettled),
+    forward: (job, onSettled) => controller.continueInBackground.start(job, onSettled),
     firstChat,
   };
 }
@@ -920,17 +927,36 @@ describe("carry on", () => {
   });
 
   it("a failed enqueue says so", async () => {
-    for (const how of ["none", "throw", "absent"] as const) {
-      const { brain, events, script, clock, answer } = await rig(await mkdtemp(join(dir, "run-")), {
-        carryOn: how !== "absent",
-      });
-      if (how !== "absent") answer.next = how;
+    for (const how of ["none", "throw"] as const) {
+      const { brain, events, script, clock, answer } = await rig(await mkdtemp(join(dir, "run-")));
+      answer.next = how;
       script.reply = (prompt) => obeyTheDecline(prompt, clock, DEFAULT_TURN_BUDGETS.spoken);
       brain.send(WORDS, { spoken: true });
       await brain.whenIdle();
       brain.send("carry on", { spoken: true });
       await brain.whenIdle();
       expect(replies(events).at(-1)).toBe(CARRY_ON_FAILED);
+      await brain.dispose();
+    }
+  });
+
+  it("she does not offer when there is nowhere to carry on", async () => {
+    for (const where of ["no way to queue", "no queue"] as const) {
+      const { brain, events, prompts, script, clock, started } = await rig(
+        await mkdtemp(join(dir, "run-")),
+        where === "no queue" ? { queueReady: false } : { carryOn: false },
+      );
+      script.reply = (prompt) => obeyTheDecline(prompt, clock, DEFAULT_TURN_BUDGETS.spoken);
+      brain.send(WORDS, { spoken: true });
+      await brain.whenIdle();
+      expect(replies(events), where).toEqual(["Four, Captain. That is all I got to."]);
+      // Nothing is pending: "carry on" is put to her, and nothing is queued.
+      script.reply = (prompt) => prompt.say("[[neutral]] Carry on with what, Captain?");
+      brain.send("carry on", { spoken: true });
+      await brain.whenIdle();
+      expect(prompts, where).toHaveLength(2);
+      expect(started, where).toHaveLength(0);
+      expect(replies(events), where).not.toContain(CARRY_ON_FAILED);
       await brain.dispose();
     }
   });
@@ -1111,5 +1137,29 @@ describe("carry on", () => {
     await brain.whenIdle();
     expect(brain.hasReadOutsideText()).toBe(true);
     await brain.dispose();
+  });
+
+  it("the report says outside text was read for anything from outside, as what was done does", async () => {
+    // Each latch on its own that keeps a done line to the tool's name (a tool's server, and
+    // untrusted text that must stay on this PC), neither of them the "read outside text" one.
+    for (const latch of ["mcpTaint", "sessionReadUntrustedLocalOnly"]) {
+      const { brain, script, clock, started } = await rig(await mkdtemp(join(dir, "run-")));
+      Object.assign(brain as unknown as Latches, { [latch]: true });
+      expect(brain.hasReadOutsideText(), latch).toBe(false);
+      script.reply = (prompt) => obeyTheDecline(prompt, clock, DEFAULT_TURN_BUDGETS.spoken);
+      brain.send(WORDS, { spoken: true });
+      await brain.whenIdle();
+      brain.send("carry on", { spoken: true });
+      await brain.whenIdle();
+      expect(started[0]?.job.task, latch).toBe(
+        `${WORDS}\n\nAlready done:\n- ${TOOLS.calculate}${DONE_LINE_END}`,
+      );
+      await brain.newConversation({ keepLoaded: true });
+      script.reply = (prompt) => prompt.say("[[neutral]] Done, Captain.");
+      started[0]?.onSettled({ status: "done", output: "Total: 12.", readOutsideText: false });
+      await brain.whenIdle();
+      expect(brain.hasReadOutsideText(), latch).toBe(true);
+      await brain.dispose();
+    }
   });
 });

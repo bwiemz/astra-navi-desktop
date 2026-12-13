@@ -109,7 +109,7 @@ export interface TurnTrace {
   provider?: string;
   modelId?: string;
   costUsd?: number;
-  /** Present only when the turn's time budget ran out; never carried into training exports. */
+  /** Present only when the turn's time budget ran out; such a turn is never trained on. */
   budget?: {
     kind: TurnBudgetKind;
     limitMs: number;
@@ -176,6 +176,8 @@ export function correctedPairs(traces: readonly TurnTrace[]): CorrectedPair[] {
     const sentBack = first.checks.find((check) => check.did === "again");
     if (!second || !sentBack || first.kind !== "user" || second.kind !== "again") return;
     if (first.withheld || second.withheld || second.checks.length > 0) return;
+    // Out of time, a reply answers the app's "no time left", not his message.
+    if (first.budget || second.budget) return;
     if (!second.calls.some((call) => call.outcome === "done")) return;
     if (first.reply.trim() === "" || second.reply.trim() === "") return;
     pairs.push({
@@ -202,6 +204,8 @@ export function cleanExamples(traces: readonly TurnTrace[]): CleanExample[] {
       (trace, index) =>
         trace.kind === "user" &&
         !trace.withheld &&
+        // Out of time, a reply answers the app's "no time left", not his message.
+        !trace.budget &&
         trace.checks.length === 0 &&
         trace.reply.trim() !== "" &&
         trace.calls.length > 0 &&
@@ -229,6 +233,7 @@ export function cleanNoToolExamples(traces: readonly TurnTrace[]): CleanExample[
       (trace, index) =>
         trace.kind === "user" &&
         !trace.withheld &&
+        !trace.budget &&
         trace.checks.length === 0 &&
         trace.calls.length === 0 &&
         trace.reply.trim() !== "" &&

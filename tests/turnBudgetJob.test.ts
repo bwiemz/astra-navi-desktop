@@ -133,7 +133,10 @@ describe("continueInBackground", () => {
     // Done: the job's turn is given the whole task, under the job's own task id.
     const done = settledOnce();
     const ok = await handlers(queue, () => Promise.resolve({ reply: "The total is 12." }));
-    const started = must(await ok.controller.continueInBackground(JOB, done.onSettled), "job");
+    const started = must(
+      await ok.controller.continueInBackground.start(JOB, done.onSettled),
+      "job",
+    );
     // Named from his words, where it is queued.
     expect(started.title).toBe(JOB.words);
     expect(await done.next).toEqual({
@@ -158,7 +161,7 @@ describe("continueInBackground", () => {
     const bad = await handlers(queue, () => Promise.reject(new Error("The folder is gone.")), {
       outside: true,
     });
-    await bad.controller.continueInBackground(JOB, failed.onSettled);
+    await bad.controller.continueInBackground.start(JOB, failed.onSettled);
     expect(await failed.next).toEqual({
       status: "failed",
       error: "The folder is gone.",
@@ -169,7 +172,7 @@ describe("continueInBackground", () => {
     const cancelled = settledOnce();
     const slow = await handlers(queue, held);
     const holding = must(
-      await slow.controller.continueInBackground(JOB, cancelled.onSettled),
+      await slow.controller.continueInBackground.start(JOB, cancelled.onSettled),
       "job",
     );
     await slow.firstChat;
@@ -182,7 +185,7 @@ describe("continueInBackground", () => {
     const queue = new AgentQueueManager();
     cleanups.push(() => queue.dispose());
     const { controller, firstChat } = await handlers(queue, held);
-    const started = must(await controller.continueInBackground(JOB, () => undefined), "job");
+    const started = must(await controller.continueInBackground.start(JOB, () => undefined), "job");
     await firstChat;
     await queue.pause(started.id);
     const asked = await queue.resume(started.id);
@@ -191,17 +194,40 @@ describe("continueInBackground", () => {
   });
 
   it("starts nothing without a queue, or when the queue refuses the job", async () => {
+    // Without a queue it says it is not ready, so she does not offer; asked anyway, it refuses.
     const none = await handlers(null, () => Promise.resolve({ reply: "ran" }));
-    expect(await none.controller.continueInBackground(JOB, () => undefined)).toBeNull();
+    expect(none.controller.continueInBackground.ready()).toBe(false);
+    expect(await none.controller.continueInBackground.start(JOB, () => undefined)).toBeNull();
 
     const full = new AgentQueueManager({ maxQueueSize: 1 });
     cleanups.push(() => full.dispose());
     await full.enqueue({ title: "Already here" });
     const settled = settledOnce();
     const refused = await handlers(full, () => Promise.resolve({ reply: "ran" }));
-    expect(await refused.controller.continueInBackground(JOB, settled.onSettled)).toBeNull();
+    expect(refused.controller.continueInBackground.ready()).toBe(true);
+    expect(await refused.controller.continueInBackground.start(JOB, settled.onSettled)).toBeNull();
     expect(refused.chats).toHaveLength(0);
     expect(settled.outcomes).toHaveLength(0);
+  });
+
+  it("a job the queue took but could not save is cancelled, not left running unreported", async () => {
+    const dir = await tempDir("astra-carry-on-unsaved-");
+    const queue = new AgentQueueManager({ statePath: join(dir, "durable-execution.json") });
+    cleanups.push(() => queue.dispose());
+    const store = must(queue.getDurableStore(), "durable store");
+    // The queue holds the job and starts it, and then cannot write it down.
+    vi.spyOn(store, "upsertJob").mockRejectedValueOnce(new Error("the disk is full"));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    cleanups.push(async () => warn.mockRestore());
+    const settled = settledOnce();
+    const { controller, chats } = await handlers(queue, held);
+    // She is told it could not start, so nothing may go on under her words unseen.
+    expect(await controller.continueInBackground.start(JOB, settled.onSettled)).toBeNull();
+    const [job] = queue.listSync();
+    expect(job?.state).toBe("cancelled");
+    // Its turn, if it had begun, was told to stop.
+    for (const chat of chats) expect(chat.signal?.aborted).toBe(true);
+    expect(settled.outcomes).toEqual([]);
   });
 
   it("what was done reaches only the job's turn, never what the queue keeps, shows or tells", async () => {
@@ -225,7 +251,10 @@ describe("continueInBackground", () => {
       () => Promise.resolve({ reply: "The fuel adds up to 12." }),
       { outside: true },
     );
-    const started = must(await controller.continueInBackground(job, settled.onSettled), "job");
+    const started = must(
+      await controller.continueInBackground.start(job, settled.onSettled),
+      "job",
+    );
     expect(await settled.next).toMatchObject({ status: "done", readOutsideText: true });
     await queue.flush();
 
@@ -391,7 +420,10 @@ describe("a carry-on job and the queue's other ways in", () => {
     const first = await startDaemon(dataDir, workspace);
     const queue = must(first.getAgentQueue(), "agentQueue");
     const { controller, firstChat } = await handlers(queue, held);
-    const offer = must(await controller.continueInBackground(JOB, () => undefined), "offer job");
+    const offer = must(
+      await controller.continueInBackground.start(JOB, () => undefined),
+      "offer job",
+    );
     // The control: a job queued as the offer job is, but whose record keeps its task, as one
     // with no payload of its own gets.
     let controlBegan: () => void = () => undefined;
@@ -461,7 +493,10 @@ describe("a carry-on job and the queue's other ways in", () => {
     }
     await Promise.all(busy);
     const { controller, chats } = await handlers(queue, held);
-    const offer = must(await controller.continueInBackground(JOB, () => undefined), "offer job");
+    const offer = must(
+      await controller.continueInBackground.start(JOB, () => undefined),
+      "offer job",
+    );
     expect(queue.listSync().find((j) => j.id === offer.id)?.state).toBe("queued");
     await first.stop();
     expect(chats).toHaveLength(0);

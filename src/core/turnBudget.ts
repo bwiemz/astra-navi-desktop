@@ -219,6 +219,20 @@ export interface CarryOnSettled {
   readOutsideText: boolean;
 }
 
+/** Where the background job "carry on" starts is queued. */
+export interface CarryOnQueue {
+  /** True while there is a queue to take the job: without one she does not offer. */
+  ready(): boolean;
+  /**
+   * Queues the job and calls `onSettled` once it is done, has failed or was cancelled.
+   * Resolves with the job, or null when it could not be queued.
+   */
+  start(
+    job: CarryOnJob,
+    onSettled: (outcome: CarryOnSettled) => void,
+  ): Promise<{ id: string; title: string } | null>;
+}
+
 const CARRY_ON_PHRASES: ReadonlySet<string> = new Set([
   "carry on",
   "keep going",
