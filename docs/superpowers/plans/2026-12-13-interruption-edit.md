@@ -52,6 +52,12 @@ decisions G7 and G8 are on the coordination board.
     an in-process test, since the test limit on Linux is 5 s. The default 1 s is too tight on a
     loaded runner. The two real-socket tests in Task 11 set their own test limit, copied from
     `tests/desktopDaemonAttach.test.ts`, and may wait up to ~20 s inside it. [G9, adbb97]
+  - A test that changes config (mute, listening, hands-off) waits on the save, never on time, and
+    its cleanup awaits the save before removing the temp folder: `await config.whenSaved()` if
+    `ConfigStore.whenSaved()` is on the branch (63c502's settings-flake fix to main brings it to
+    next with the next sync), otherwise a `vi.waitFor` on the saved value read back from disk.
+    This week's settingsWizard flake was cleanup removing the folder under a save still in flight.
+    [G9, 63c502]
   - Windows CI stays deterministic: no timer-granularity or path-separator assumptions, and copy
     22fd3e39's `it.skipIf(process.platform === "win32")` only where that harness already needs it.
   - Never touch real user data directories or the real OS keyring. Use temp dirs, `dataDirOverride`,
@@ -1019,8 +1025,9 @@ Task 10 swaps that call.
   - **A stop while held:**
     - The fast `interruptTurn` becomes `if (heldNow() || (!pendingApproval && !isLocked)) deps.interruptBrain()`.
     - In dry-run, before the fast path, `heldNow() && parsedFast?.kind === "stop"` does
-      `deps.interruptBrain()`, `stopSpeaking()` and `answeredWithoutBrain(said, null)`, then returns
-      `"answered-here"`, so there is no preview reply.
+      `deps.interruptBrain()`, `stopSpeaking()`, `deps.hearing?.setRoute("fast")` (as the other
+      answered-here sites do since 7a) and `answeredWithoutBrain(said, null)`, then returns
+      `"answered-here"`, so there is no preview reply. [G9, 63c502]
   - **Listener state**, reported only while `heldNow()`:
     - `busy` on `onState("hearing")`, `onSpeechStart`, `onState("transcribing")` and at the start of
       `handleUtterance`;
@@ -1060,7 +1067,11 @@ Task 10 swaps that call.
   - `stop while held aborts, even with a question pending, the screen locked, or chat.hold still in flight`:
     three cases, each with `interruptBrain` called.
   - `stop never sends a release`.
-  - `a held stop in dry-run aborts and does not reply with the preview text`.
+  - `a held stop in dry-run aborts and does not reply with the preview text`; the hearing route is
+    set to `"fast"`.
+  - `hands off said while held: the release follows the setting` [G9, 63c502]: the order log shows
+    `setHandsOff` resolved before `release(answered-here)`. (The released work's next call is then
+    refused by the tool host's live `handsOff` read, which is existing behaviour.)
   - `a third barge-in in the same reply still holds the work, but speech does not resume` (Review Focus 3):
     - barge 1, not for her → resume;
     - barge 2, no words → resume;
@@ -1132,10 +1143,15 @@ The handler **can** see the `chat.hold` connection close. `DaemonRpcContext.sign
       the held path; otherwise it calls `deps.sendChat(input, emit)`, unchanged.
   - **The held path:**
     1. Empty text throws the same error as `sendChat`.
-    2. When spoken, `answerFastVoiceFirst` runs. On a match, it calls
+    2. When spoken and `parseFastVoiceCommand(text)?.kind === "stop"`, it calls `brain.interrupt()`
+       first, before `answerFastVoiceFirst`. In dry-run it then returns `"Stopped."` as the reply in
+       place of the fast path's preview text. The daemon's dry-run fast stop returns its preview
+       before `ctx.interruptTurn`, so without this a held dry-run stop would neither abort nor release
+       and the work would carry on after the 3 s limit. [G9, 63c502]
+    3. When spoken, `answerFastVoiceFirst` runs. On a match, it calls
        `brain.releaseHold("answered-here")` unless `parseFastVoiceCommand(text)?.kind === "stop"`,
        and returns the fast reply.
-    3. Otherwise it calls `outcome = brain.holdSettleFor(text)`, then **in the same tick**
+    4. Otherwise it calls `outcome = brain.holdSettleFor(text)`, then **in the same tick**
        `brain.send(text, { spoken, vocalTone, vocalToneConfidence, away, dryRun, cloudConsent, cloudConsentTarget, allowHistoryTransfer })`.
        That call has no `taskId`, no `ticket` and no `setActiveTask`.
        - **`pointerContext` is honoured exactly as on the queued path.** Move `sendChat`'s pointer
@@ -1145,7 +1161,7 @@ The handler **can** see the `chat.hold` connection close. `DaemonRpcContext.sign
          (Desktop voice already carries `<pointed_element>` in the text.)
        - `modelOverride` is ignored on the held path: the edit turn runs on the held answer's route.
        - Add a test: `a held chat.send with pointerContext keeps the pointed element in the edit turn`.
-    4. It returns
+    5. It returns
        `{ ok: true, taskId: input.taskId ?? "default", reply: "", ...(outcome ? { held: outcome } : {}) }`.
        The reply streams by the `brain:event` broadcast. A `send` that returns `false` returns the
        same empty result without `held`, as `executeTurn` does when the brain does not take a
@@ -1174,6 +1190,9 @@ The handler **can** see the `chat.hold` connection close. `DaemonRpcContext.sign
   - `a daemon-owned fast command sent while held is answered by the daemon's fast path and releases with answered-here`.
     There is no new prompt, and `deps.sendChat` is not called.
   - `a stop word answered by the daemon's fast path while held never releases`.
+  - `a held stop in dry-run over chat.send aborts and does not reply with the preview text` [G9,
+    63c502]: held, `chat.send` with `spoken: true, dryRun: true` and text "stop" → the hold settles
+    `aborted`, no release is sent, and the reply is `"Stopped."`, not the preview text.
   - `chat.send cannot set interruption or the other brain-only fields`. The params carry
     `interruption: true`, `ownerWords`, `continuation: true`, `event: true` and `taskId: "queue:9"`.
     - not held: `deps.sendChat` receives none of them, and `taskId` is undefined;
@@ -1206,6 +1225,11 @@ The handler **can** see the `chat.hold` connection close. `DaemonRpcContext.sign
     - this asserts order, never milliseconds.
   - `closing the connection that sent chat.hold settles it link-closed`: a second client calls
     `chat.hold` and closes, and the first client's subscription sees `settled link-closed`.
+  - `a timer said while held sets a real daemon timer and starts no turn` [G9, 63c502]: the one
+    check of the real `runtime.ts` wiring into `createChatHoldHandlers` (the handler test's fake
+    `handleFastVoiceUtterance` cannot catch the wrong function or options passed there). While
+    held, spoken `chat.send "set a timer for 5 minutes"` → the daemon has exactly one timer, the
+    reply is the timer's confirmation, and the fake endpoint receives no new request.
   - `attached keeps a queued chat.send on interrupt; embedded drops it`:
     - attached: A is held by USER-HOLD, B is queued, `chat.interrupt` → B's text still reaches the
       endpoint;
