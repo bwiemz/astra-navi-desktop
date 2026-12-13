@@ -216,6 +216,9 @@ describe("she says a saved task is running now (K2b)", () => {
   it.each([
     "Astra's running that saved cleanup job on Downloads…",
     "I'm running the saved task now.",
+    // A guard word inside an earlier clause does not excuse the claim (G1).
+    "I looked when you asked and I'm running the saved task now.",
+    "Since you said yes when I asked, I'm running the saved cleanup.",
   ])("is caught: %s", (said) => {
     expect(saysItIsHappeningNow(said)).toBe(true);
   });

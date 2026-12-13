@@ -241,6 +241,8 @@ export function claimsFlatly(reply: string): boolean {
  * earlier, so in a reply in which no tool was so much as tried it is untrue however
  * the request was worded ("I can't find my phone, can you make it ring?").
  */
+/** Words that put what follows at a later time: "next time I'm running …" is no claim. */
+const LATER_RUN = "next time|when|whenever|while|once|if|after|until";
 /** Doing words for the things she has tools for. Writing, explaining and thinking are not among them. */
 const TOOL_DOING =
   "ringing|pausing|resuming|muting|unmuting|locking|opening|launching|closing|setting|starting|installing|uninstalling|downloading|saving|copying|deleting|removing|sending|scheduling|playing|stopping|skipping|turning|lowering|raising|dimming|minimi[sz]ing|maximi[sz]ing|restarting|shutting|cancell?ing|reminding|pinging";
@@ -254,12 +256,14 @@ const HAPPENING_NOW: readonly RegExp[] = [
     "i",
   ),
   // "Astra's running that saved cleanup job on Downloads…": a saved task said to be under way.
-  // Not after "next time", "when" and the like, up to four words and a comma before the
-  // subject: "Next time I'm running the saved task, I'll show you first" and "When you're
-  // ready, I'm starting the saved cleanup" are about a later run, and none of the guards below
-  // knows that wording.
+  // Not right after "next time", "when" and the like ("Next time I'm running the saved task,
+  // I'll show you first"), nor after a clause that opens the sentence with one and ends in a
+  // comma ("When you're ready, I'm starting the saved cleanup"): those are about a later run,
+  // and none of the guards below knows that wording. A guard word anywhere else ("I looked
+  // when you asked and I'm running …") excuses nothing. Each sentence is tested on its own,
+  // so `^` is where it starts.
   new RegExp(
-    String.raw`(?<!\b(?:next time|when|whenever|while|once|if|after|until)\b(?:\s+[\w']+){0,4}?,?\s+)\b(?:i'm|i am|${NAVI_NAME}'s|${NAVI_NAME}\s+is)\s+(?:now\s+)?(?:running|doing|starting)\s+(?:that|the|your|this)\s+saved\b`,
+    String.raw`(?<!\b(?:${LATER_RUN})\s+)(?<!^\W*(?:${LATER_RUN})\b[^,.!?]{0,40},\s*)\b(?:i'm|i am|${NAVI_NAME}'s|${NAVI_NAME}\s+is)\s+(?:now\s+)?(?:running|doing|starting)\s+(?:that|the|your|this)\s+saved\b`,
     "i",
   ),
 ];
