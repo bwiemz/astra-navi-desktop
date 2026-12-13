@@ -2747,6 +2747,8 @@ export class Brain {
       initiated: message.event,
       away: this.turnAway,
       ...(message.correction ? { correction: true } : {}),
+      // Each segment its own: a discarded one is reported as not read aloud by this id.
+      reply: randomUUID(),
     });
 
     let endModelOverride: (() => void) | null = null;

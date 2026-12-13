@@ -84,6 +84,11 @@ export class ThinkBlockStripper {
     this.insideThink = false;
     this.carry = "";
   }
+
+  /** Whether text a flush would hand on is held back, in case a tag was split. */
+  get holdsText(): boolean {
+    return !this.insideThink && this.carry !== "";
+  }
 }
 
 export interface DualLanguageSpeakerOptions extends DualLanguageConfig {
@@ -133,6 +138,11 @@ export interface SpeakerOptions {
     spokenWordOffset: number;
     elapsedMs: number;
   }): void;
+  /**
+   * Called when `discardRest` drops a reply before all of it was spoken, with the id given to
+   * `beginReply`. `stop`, `say` and `rest` never call it.
+   */
+  onUnspoken?: (reply: string) => void;
   /** Called after synthesising one sentence/chunk with how many milliseconds it took. */
   onSynthesized?(ms: number): void;
   /** `error` is what was thrown, for a caller that tells one kind of failure from another. */
@@ -146,6 +156,8 @@ interface QueuedSpeechItem {
   subtitleLanguage?: LanguageCode;
   pairIndex?: number;
   needsTranslation?: boolean;
+  /** Its place in the reply, so a pause keeps what comes after the sentence he cut into. */
+  seq: number;
 }
 
 interface PlaybackTimelineEntry {
@@ -153,6 +165,16 @@ interface PlaybackTimelineEntry {
   text: string;
   startedAtMs: number;
   durationMs: number;
+  /** The sentence this audio speaks. */
+  item: QueuedSpeechItem;
+}
+
+/** What he heard of her speech when he cut in. */
+interface BargeInReport {
+  fullText: string;
+  heardText: string;
+  spokenWordOffset: number;
+  elapsedMs: number;
 }
 
 function padSilence(
@@ -193,9 +215,18 @@ export class Speaker {
   private dualSegmenter: DualLanguageSegmenter | null;
   private queue: QueuedSpeechItem[] = [];
   private working = false;
-  /** Bumped on stop, so audio from an interrupted reply is thrown away. */
+  /** Bumped on stop and on a pause, so audio from an interrupted reply is thrown away. */
   private generation = 0;
   private nextChunkId = 1;
+  /** The `seq` of the last sentence queued in this reply. */
+  private lastSeq = 0;
+  /** The sentence the work loop is synthesising, for a pause to keep. */
+  private synthesising: QueuedSpeechItem | null = null;
+  /** While a barge-in has paused her: the sentences to speak on resume, in `seq` order. */
+  private kept: QueuedSpeechItem[] | null = null;
+  /** The reply being spoken, for a discard to report; null when this reply is not spoken. */
+  private currentReply: string | null = null;
+  private replyEnded = false;
   private prosodyOverride: ProsodyHints = {};
   private activeUtterance: PlaybackTimelineEntry | null = null;
   private playbackTimeline: PlaybackTimelineEntry[] = [];
@@ -226,9 +257,17 @@ export class Speaker {
     return this.options.backend.supports(this.effectiveSpokenLanguage);
   }
 
-  /** True when nothing is currently speaking or queued to be spoken. */
+  /**
+   * True when nothing is currently speaking or queued to be spoken. Paused, she is not quiet:
+   * her voice stays loaded, so picking up again is not slow.
+   */
   get quiet(): boolean {
-    return !this.working && this.queue.length === 0;
+    return !this.working && this.queue.length === 0 && this.kept === null;
+  }
+
+  /** True from `pauseForBargeIn` until `resume`, `discardRest` or `stop`. */
+  get paused(): boolean {
+    return this.kept !== null;
   }
 
   /** Updates runtime speed/gain prosody modulation hints (merged with `options.getProsody`). */
@@ -251,6 +290,18 @@ export class Speaker {
 
   warm(): Promise<void> {
     return this.canSpeak ? this.options.backend.warm() : Promise.resolve();
+  }
+
+  /** A new reply begins; `reply` names it, or is null when this reply is not spoken. */
+  beginReply(reply: string | null): void {
+    this.currentReply = reply;
+    this.lastSeq = 0;
+    this.replyEnded = false;
+  }
+
+  /** The brain's reply is complete: no more of its text will come. */
+  endReply(): void {
+    this.replyEnded = true;
   }
 
   /** Adds streamed reply text (stripping `<think>...</think>` blocks before sentence splitting). */
@@ -290,10 +341,12 @@ export class Speaker {
     this.end();
   }
 
-  /** Stops talking at once and forgets anything not yet spoken. */
+  /** Stops talking at once and forgets anything not yet spoken, paused or not. */
   stop(): void {
     this.generation += 1;
     this.queue = [];
+    this.synthesising = null;
+    this.kept = null;
     this.thinkStripper.reset();
     this.splitter = this.createSplitter();
     this.dualSegmenter?.reset();
@@ -318,12 +371,80 @@ export class Speaker {
   }
 
   /** Interrupts playback mid-utterance and reports how many words the user heard. */
-  interrupt(
-    nowMs = Date.now(),
-  ): { fullText: string; heardText: string; spokenWordOffset: number; elapsedMs: number } | null {
-    const timeline = [...this.playbackTimeline];
-    const fallbackActive = this.activeUtterance;
+  interrupt(nowMs = Date.now()): BargeInReport | null {
+    const cut = this.bargeInPoint(nowMs);
     this.stop();
+    if (!cut) return null;
+    this.options.onBargeIn?.(cut.report);
+    return cut.report;
+  }
+
+  /**
+   * Pauses her speech where he cut in (8B-1), reporting what he heard as `interrupt` does. Every
+   * sentence after the one he cut into is kept for `resume`, and text still arriving joins them.
+   * While already paused it returns null and changes nothing.
+   */
+  pauseForBargeIn(nowMs = Date.now()): BargeInReport | null {
+    if (this.kept !== null) return null;
+    const cut = this.bargeInPoint(nowMs);
+    // When nothing has played yet, every sentence is still to say.
+    const keepAfter =
+      cut && nowMs >= cut.active.startedAtMs ? cut.active.item.seq : Number.NEGATIVE_INFINITY;
+    // A sentence being streamed is on the timeline and still synthesising: keep it once.
+    const sentences = new Set([
+      ...this.playbackTimeline.map((entry) => entry.item),
+      ...(this.synthesising ? [this.synthesising] : []),
+      ...this.queue,
+    ]);
+    this.generation += 1;
+    this.queue = [];
+    this.synthesising = null;
+    this.clearPlaybackState();
+    this.kept = [...sentences].filter((item) => item.seq > keepAfter).sort((a, b) => a.seq - b.seq);
+    if (!cut) return null;
+    this.options.onBargeIn?.(cut.report);
+    return cut.report;
+  }
+
+  /** Picks up after a pause, from the sentence after the one he cut into. */
+  resume(): void {
+    if (this.kept === null) return;
+    this.queue.push(...this.kept);
+    this.kept = null;
+    this.startWork();
+  }
+
+  /**
+   * Drops the rest of this reply, paused or not. If any of it was not spoken, `onUnspoken` hears
+   * so first, once for the reply.
+   */
+  discardRest(): void {
+    if (this.currentReply !== null && this.hasUnspokenText()) {
+      this.options.onUnspoken?.(this.currentReply);
+    }
+    this.currentReply = null;
+    this.stop();
+  }
+
+  /** Whether any of this reply is still to be spoken or played, or still to come. */
+  private hasUnspokenText(): boolean {
+    return (
+      !this.replyEnded ||
+      (this.kept !== null && this.kept.length > 0) ||
+      this.queue.length > 0 ||
+      this.synthesising !== null ||
+      this.thinkStripper.holdsText ||
+      this.splitter.holdsText ||
+      this.dualSegmenter?.holdsText === true ||
+      this.playbackTimeline.length > 0
+    );
+  }
+
+  /** The timeline entry he cut into at `nowMs`, and what he heard of it. */
+  private bargeInPoint(
+    nowMs: number,
+  ): { active: PlaybackTimelineEntry; report: BargeInReport } | null {
+    const timeline = this.playbackTimeline;
     const active =
       timeline.find(
         (entry) => nowMs >= entry.startedAtMs && nowMs < entry.startedAtMs + entry.durationMs,
@@ -331,7 +452,7 @@ export class Speaker {
       [...timeline].reverse().find((entry) => nowMs >= entry.startedAtMs + entry.durationMs) ??
       timeline.find((entry) => nowMs < entry.startedAtMs) ??
       timeline[timeline.length - 1] ??
-      fallbackActive;
+      this.activeUtterance;
     if (!active) return null;
     const elapsedMs = Math.max(0, Math.min(active.durationMs, nowMs - active.startedAtMs));
     const offset = estimateSpokenOffset(active.text, elapsedMs, active.durationMs);
@@ -341,8 +462,7 @@ export class Speaker {
       spokenWordOffset: offset.spokenWordOffset,
       elapsedMs,
     };
-    this.options.onBargeIn?.(report);
-    return report;
+    return { active, report };
   }
 
   /** Stops and lets the voice give its memory back. */
@@ -356,23 +476,26 @@ export class Speaker {
    * Nothing is cut off and nothing waiting is forgotten.
    */
   async restIfQuiet(): Promise<void> {
-    if (this.working || this.queue.length > 0) return;
+    if (!this.quiet) return;
     await this.options.backend.restIfIdle?.();
   }
 
+  /** Queues sentences to speak; while paused they join the kept ones instead. */
   private enqueue(sentences: string[]): void {
     if (sentences.length === 0 || !this.canSpeak) return;
     const lang = this.options.language;
+    const into = this.kept ?? this.queue;
     for (const sentence of sentences) {
-      this.queue.push({ spokenText: sentence, spokenLanguage: lang });
+      into.push({ spokenText: sentence, spokenLanguage: lang, seq: ++this.lastSeq });
     }
-    if (!this.working) void this.work();
+    this.startWork();
   }
 
   private enqueueDualPairs(pairs: DualLanguageSubtitlePair[], untaggedFallback: boolean): void {
     if (pairs.length === 0 || !this.canSpeak) return;
+    const into = this.kept ?? this.queue;
     for (const pair of pairs) {
-      this.queue.push({
+      into.push({
         spokenText: pair.spokenText,
         spokenLanguage: pair.spokenLanguage,
         subtitleText: pair.subtitleText,
@@ -382,12 +505,19 @@ export class Speaker {
           untaggedFallback &&
           pair.spokenLanguage !== pair.subtitleLanguage &&
           pair.spokenText === pair.subtitleText,
+        seq: ++this.lastSeq,
       });
     }
-    if (!this.working) void this.work();
+    this.startWork();
+  }
+
+  /** Starts working through the queue, unless that is under way or her speech is paused. */
+  private startWork(): void {
+    if (!this.working && this.kept === null && this.queue.length > 0) void this.work();
   }
 
   private emitAudioChunk(params: {
+    item: QueuedSpeechItem;
     samples: Float32Array;
     sampleRate: number;
     chunkText: string;
@@ -451,6 +581,7 @@ export class Speaker {
       text: chunkText,
       startedAtMs: scheduledStart,
       durationMs,
+      item: params.item,
     };
     this.playbackTimeline.push(entry);
     if (this.playbackTimeline.length === 1) {
@@ -480,6 +611,7 @@ export class Speaker {
         const item = this.queue.shift();
         if (item === undefined) return;
         const generation = this.generation;
+        this.synthesising = item;
         try {
           const baseProsody = this.resolveProsody();
           const companionState = this.options.getCompanionState?.() ?? null;
@@ -589,6 +721,7 @@ export class Speaker {
               const chunkText = chunk.text?.trim() || spokenText;
               const isFirst = chunkCount === 0;
               this.emitAudioChunk({
+                item,
                 samples: chunk.samples,
                 sampleRate: chunk.sampleRate,
                 chunkText,
@@ -614,6 +747,7 @@ export class Speaker {
             this.options.onSynthesized?.(ms);
             emitSubtitleOnce();
             this.emitAudioChunk({
+              item,
               samples: audio.samples,
               sampleRate: audio.sampleRate,
               chunkText: spokenText,
@@ -639,6 +773,8 @@ export class Speaker {
             this.queue = [];
             return;
           }
+        } finally {
+          if (this.synthesising === item) this.synthesising = null;
         }
       }
     } finally {

@@ -548,4 +548,30 @@ describe("the hold in the brain", () => {
     expect(holdEvents(events)).toEqual([HELD, settled("link-closed")]);
     await brain.dispose();
   });
+
+  it("every reply segment's thinking status carries a fresh reply id", async () => {
+    const { brain, script, prompts, events } = await scriptedBrain(dir, {
+      budgets: false,
+      holdTimers: fakeHoldTimers(),
+    });
+    script.reply = async (prompt, turn) => {
+      if (turn === 1) {
+        // She says it is under way without calling the tool: a correction segment follows.
+        prompt.say("[[happy]] Remembering that now, Captain!");
+        return;
+      }
+      await tool(prompt, TOOLS.remember)(TEA);
+      prompt.say("[[happy]] Now it is saved, Captain.");
+    };
+    brain.send("Remember that I like tea.", { spoken: true });
+    await brain.whenIdle();
+    expect(prompts).toHaveLength(2);
+    const replies = events.flatMap((event) =>
+      event.type === "status" && event.state === "thinking" ? [event.reply] : [],
+    );
+    expect(replies).toHaveLength(2);
+    for (const reply of replies) expect(reply).toMatch(/^[0-9a-f-]{36}$/);
+    expect(new Set(replies).size).toBe(2);
+    await brain.dispose();
+  });
 });

@@ -248,6 +248,7 @@ export type BrainEvent =
   /** `initiated` is true when she is speaking first, about something that happened. */
   /** `away` is true when the message came from one of the user's other devices. */
   /** `correction` is true when she is putting right a reply of her own, not telling of an event. */
+  /** `reply` names this reply segment, so her voice and the window agree on what went unspoken. */
   | {
       type: "status";
       state: "thinking";
@@ -255,6 +256,7 @@ export type BrainEvent =
       initiated: boolean;
       away?: boolean;
       correction?: boolean;
+      reply?: string;
     }
   /** Getting her language model ready: fetching it the first time, then loading it. */
   | {
@@ -314,6 +316,8 @@ export type VoiceEvent =
     }
   /** Stop talking now and drop anything queued (optional smooth crossfade abort in ms). */
   | { type: "stop"; fadeOutMs?: number }
+  /** Her speech for this reply (the `reply` of its `status thinking`) was dropped before its end. */
+  | { type: "unspoken"; reply: string }
   | { type: "error"; message: string };
 
 export interface AvatarReactionEvent {
