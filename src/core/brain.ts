@@ -2166,8 +2166,12 @@ export class Brain {
     if (!message.event && !message.correction && !message.emptyRetry) {
       this.savedTasks.noteUserRequest();
       this.savedTasks.noteLatches(this.currentLatchState());
-      offerSaveTask = this.saveOfferPending;
-      this.saveOfferPending = false;
+      // A queued job can run between her offer and his reply: it is not his answer, so the
+      // offer stays for his next message.
+      if (!turnTaskId.startsWith("queue:")) {
+        offerSaveTask = this.saveOfferPending;
+        this.saveOfferPending = false;
+      }
     }
     // Something that came in (a notification, a job's output, what was on screen, sound) is
     // text from outside his own machines, whatever the latches already say.
