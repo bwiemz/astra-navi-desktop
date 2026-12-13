@@ -41,8 +41,8 @@ describe("release asset, legal, community & workflow completeness", () => {
     expect(privacy).toContain("app.astranavi.dom_bridge");
 
     const releaseYml = readFileSync(join(ROOT, ".github", "workflows", "release.yml"), "utf8");
-    expect(releaseYml).toContain("bwiemz/astra-navi-supporter");
-    expect(releaseYml).toContain("SUPPORTER_OVERLAY_TOKEN");
+    expect(releaseYml).not.toContain("astra-navi-supporter");
+    expect(releaseYml).not.toContain("SUPPORTER_OVERLAY_TOKEN");
     expect(releaseYml).toContain("id-token: write");
     expect(releaseYml).toContain("signing_mode");
     expect(releaseYml).toContain("--stage unpacked");
