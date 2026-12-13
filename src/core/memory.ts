@@ -16,7 +16,12 @@ import {
   readFileNoFollow,
   UnsealedFileRefusedError,
 } from "./encryptedStore.ts";
-import { provenanceMark, RELATED_SHARE, sharedWordShare } from "./memoryProvenance.ts";
+import {
+  addressTermsFor,
+  provenanceMark,
+  RELATED_SHARE,
+  sharedWordShare,
+} from "./memoryProvenance.ts";
 import { searchableText, tokenize } from "./memoryText.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import {
@@ -2852,9 +2857,10 @@ export class MemoryStore {
     if (normalize(oneLine(input.text)) === normalize(old.text)) {
       return { outcome: "refused", reason: "same" };
     }
+    const addressTerms = options.addressTerms ?? addressTermsFor("Captain");
     const related =
       options.relatedByMeaning === true ||
-      sharedWordShare(old.text, input.text, options.addressTerms ?? ["Captain"]) >= RELATED_SHARE;
+      sharedWordShare(old.text, input.text, addressTerms) >= RELATED_SHARE;
     if (!related) return { outcome: "refused", reason: "unrelated" };
 
     const inputIsTold = resolveIncomingProvenance(input) === "owner_direct";

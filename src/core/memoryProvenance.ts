@@ -98,6 +98,21 @@ const FOLDED = new Map<string, string>([
   ["you", "_self"],
 ]);
 
+/**
+ * How her Japanese and Chinese instructions tell her to address him (「艦長」, “舰长”): see
+ * `LANGUAGES` in languages.ts, which states them only inside the instruction text.
+ */
+const DEFAULT_CJK_ADDRESS = ["艦長", "舰长"] as const;
+
+/**
+ * The words that only name him, left out when his words are compared with a note: his
+ * configured address, "Captain", and the default Japanese and Chinese address, once each.
+ */
+export function addressTermsFor(address: string): string[] {
+  const own = address.trim();
+  return [...new Set([...(own === "" ? [] : [own]), "Captain", ...DEFAULT_CJK_ADDRESS])];
+}
+
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }

@@ -42,6 +42,7 @@ import {
   type MemoryStore,
 } from "./memory.ts";
 import {
+  addressTermsFor,
   classifyNoteProvenance,
   provenanceMark,
   RELATED_MEANING,
@@ -1481,7 +1482,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
           }
 
           const address = host.userAddress?.() ?? "Captain";
-          const addressTerms = [...new Set([address, "Captain"])];
+          const addressTerms = addressTermsFor(address);
           // The closest note by meaning, looked up once: it can say which note a correction
           // means, and whether a plain save is about to sit beside a near-copy.
           // On a route that leaves this machine her reply may not carry another saved note's

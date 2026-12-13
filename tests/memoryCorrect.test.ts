@@ -182,6 +182,14 @@ describe("MemoryStore.correct and held notes", () => {
       });
     });
 
+    it("does not let the default Japanese address alone make two notes related (I5)", async () => {
+      const old = (await memory.save(told("艦長は寿司"))).memory;
+      expect(await memory.correct(old.id, told("艦長は東京"))).toEqual({
+        outcome: "refused",
+        reason: "unrelated",
+      });
+    });
+
     it("refuses identical text", async () => {
       const old = (await memory.save(told("Captain lives in Boston"))).memory;
       expect(await memory.correct(old.id, told("Captain lives in Boston"))).toEqual({

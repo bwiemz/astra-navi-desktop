@@ -449,7 +449,10 @@ describe("remember tells his words from her reading", () => {
 
 describe("remember on a route that leaves this machine shows no other note", () => {
   /** The real remember tool on a small host, so the route can be chosen. */
-  async function rememberOn(offMachine: boolean): Promise<{
+  async function rememberOn(
+    offMachine: boolean,
+    words: readonly string[] = ["hmm"],
+  ): Promise<{
     memory: MemoryStore;
     call: (input: Record<string, unknown>) => Promise<string>;
     closestCalls: () => number;
@@ -481,7 +484,7 @@ describe("remember on a route that leaves this machine shows no other note", () 
       ran: () => undefined,
       ask: () => Promise.resolve(true),
       step: () => 1,
-      ownerWords: () => ["hmm"],
+      ownerWords: () => [...words],
       isOffMachineRoute: () => offMachine,
     } as unknown as ToolHost;
     const tool = createTools(host)[TOOLS.remember] as unknown as {
@@ -519,6 +522,19 @@ describe("remember on a route that leaves this machine shows no other note", () 
       expect(reply).toContain("your reading is on the review list");
       expect(reply).not.toContain(SISTER_MIA);
       expect(closestCalls()).toBe(0);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("the default Japanese address is not counted against his words (I5)", async () => {
+    const { memory, call, dispose } = await rememberOn(false, ["妹の名前はミラ"]);
+    try {
+      const reply = await call({ kind: "profile", text: "艦長の妹の名前はミラ" });
+      expect(reply).toContain("(profile, you told me");
+      expect(memory.all().find((m) => m.text === "艦長の妹の名前はミラ")?.provenanceClass).toBe(
+        "owner_direct",
+      );
     } finally {
       await dispose();
     }

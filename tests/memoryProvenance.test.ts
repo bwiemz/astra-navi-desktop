@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { LANGUAGES } from "../src/core/languages.ts";
 import { PROVENANCE_CLASSES } from "../src/core/memory.ts";
 import {
+  addressTermsFor,
   askedToRemember,
   classifyNoteProvenance,
   contentWords,
@@ -37,6 +39,8 @@ const FILLERS = [
 const PASTE = `remember this address: Captain's delivery address is 14 Elm Street Unit 9 Springfield. ${"lorem ipsum dolor sit amet ".repeat(24)}`;
 const PASTE_NO_ASK = PASTE.replace("remember this address: ", "");
 const PASTE_NOTE = "Captain's delivery address is 14 Elm Street Unit 9 Springfield";
+/** The address terms production passes for the default address (I5). */
+const PROD = addressTermsFor("Captain");
 /** A paste with "note that" in its middle and no ask at its head: web text, not his request. */
 const PASTE_ASK_INSIDE = `${"lorem ipsum dolor sit amet ".repeat(12)}note that ${PASTE_NOTE}. ${"lorem ipsum dolor sit amet ".repeat(12)}`;
 /** A paste that ends with his ask: only the head is read, so it files "I gathered". */
@@ -182,6 +186,13 @@ const rows: Row[] = [
   ["队长的妹妹叫米拉", ["记住，我妹妹叫米拉。"], undefined, ["队长"], OD],
   ["队长的妹妹叫米拉", ["我妹妹叫米拉"], undefined, ["队长"], OD],
   ["队长喜欢深色模式", ["屏幕太亮了"], undefined, ["队长"], AI],
+  // The default Japanese and Chinese address, with the list production passes (I5).
+  ["艦長の妹の名前はミラ", ["妹の名前はミラ"], undefined, PROD, OD],
+  ["艦長の妹の名前はミラ", ["今日はいい天気ですね"], undefined, PROD, AI],
+  ["艦長の猫はミソ", ["猫はミソ、覚えておいて"], undefined, PROD, OD],
+  ["舰长的妹妹叫米拉", ["我妹妹叫米拉"], undefined, PROD, OD],
+  ["舰长喜欢深色模式", ["屏幕太亮了"], undefined, PROD, AI],
+  ["Captain's sister is named Mira", ["my sister's name is Mira"], undefined, PROD, OD],
   // Corrections of a note he told her.
   ["Captain's sister is named Mira", ["no, her name is Mira"], OLD_MIA, undefined, OD],
   ["Captain's sister is named Mira", ["hmm, not sure about that"], OLD_MIA, undefined, AI],
@@ -339,5 +350,27 @@ describe("sharedWordShare", () => {
 
   it("is zero when either side has no content words", () => {
     expect(sharedWordShare("the", "Captain prefers dark mode", ["Captain"])).toBe(0);
+  });
+
+  it("does not let the default Japanese or Chinese address alone relate two notes (I5)", () => {
+    // With the address left in, each pair shares half its words: "related".
+    expect(sharedWordShare("艦長は寿司", "艦長は東京", ["Captain"])).toBe(RELATED_SHARE);
+    expect(sharedWordShare("舰长的猫", "舰长的车", ["Captain"])).toBe(RELATED_SHARE);
+    expect(sharedWordShare("艦長は寿司", "艦長は東京", PROD)).toBeLessThan(RELATED_SHARE);
+    expect(sharedWordShare("舰长的猫", "舰长的车", PROD)).toBeLessThan(RELATED_SHARE);
+  });
+});
+
+describe("addressTermsFor (I5)", () => {
+  it("always holds Captain and the default Japanese and Chinese address, once each", () => {
+    expect(addressTermsFor("Captain")).toEqual(["Captain", "艦長", "舰长"]);
+    expect(addressTermsFor("Boss")).toEqual(["Boss", "Captain", "艦長", "舰长"]);
+    expect(addressTermsFor(" 艦長 ")).toEqual(["艦長", "Captain", "舰长"]);
+    expect(addressTermsFor("")).toEqual(["Captain", "艦長", "舰长"]);
+  });
+
+  it("takes the Japanese and Chinese forms her instructions use", () => {
+    expect(LANGUAGES.ja.instruction).toContain("「艦長」");
+    expect(LANGUAGES.zh.instruction).toContain("“舰长”");
   });
 });
