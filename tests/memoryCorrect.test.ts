@@ -7,6 +7,7 @@ import {
   inferProvenanceClass,
   isCleanAutoSurfaceMemory,
   MemoryStore,
+  SET_ASIDE_KEEP_DAYS,
   type SaveInput,
 } from "../src/core/memory.ts";
 import { Recall } from "../src/core/recall.ts";
@@ -403,5 +404,135 @@ describe("held notes and the existing store paths", () => {
     expect(inferProvenanceClass(again.memory)).toBe("agent_inferred");
     expect(again.memory.source).toBe("learned");
     expect(again.memory.tags).toContain("learned");
+  });
+});
+
+describe("history", () => {
+  let dir: string;
+  let db: HerStore;
+  let memory: MemoryStore;
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), "astra-history-"));
+    db = new HerStore(join(dir, "kept", "her.db"));
+    memory = new MemoryStore(join(dir, "memory.json"), db);
+  });
+
+  afterEach(async () => {
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const told = (text: string, extra: Partial<SaveInput> = {}): SaveInput => ({
+    kind: "fact",
+    text,
+    provenanceClass: "owner_direct",
+    source: "explicit",
+    ...extra,
+  });
+  const guess = (text: string, extra: Partial<SaveInput> = {}): SaveInput => ({
+    kind: "fact",
+    text,
+    provenanceClass: "agent_inferred",
+    source: "learned",
+    ...extra,
+  });
+
+  it("an edit keeps the id, and keeps the old version as a set-aside copy", async () => {
+    const note = (await memory.save(guess("Captain lives in Boston", { tags: ["home"] }))).memory;
+    const updated = await memory.update(note.id, "Captain lives in Denver");
+    expect(updated?.id).toBe(note.id);
+    expect(updated?.text).toBe("Captain lives in Denver");
+    const copies = memory.allHistory().filter((m) => m.text === "Captain lives in Boston");
+    expect(copies).toHaveLength(1);
+    const copy = copies[0];
+    expect(copy?.id).not.toBe(note.id);
+    expect(copy?.validUntil).toBeTruthy();
+    expect(copy?.setAside).toMatchObject({ by: "owner_edit", how: "edited", causeId: note.id });
+    // The copy is the note as it was: still her reading, with its tags and creation time.
+    expect(copy?.provenanceClass).toBe("agent_inferred");
+    expect(copy?.source).toBe("learned");
+    expect(copy?.tags).toContain("home");
+    expect(copy?.createdAt).toBe(note.createdAt);
+    expect(memory.snapshot()).not.toContain("Boston");
+  });
+
+  it("an edit that changes no words adds no copy", async () => {
+    const note = (await memory.save(told("Captain lives in Boston"))).memory;
+    const before = memory.all().length;
+    await memory.update(note.id, "Captain lives in Boston", { kind: "fact" });
+    expect(memory.all()).toHaveLength(before);
+  });
+
+  it("the copy is forgotten after SET_ASIDE_KEEP_DAYS", async () => {
+    const note = (await memory.save(told("Captain lives in Boston"))).memory;
+    await memory.update(note.id, "Captain lives in Denver");
+    const copy = memory.allHistory().find((m) => m.text === "Captain lives in Boston");
+    if (!copy) throw new Error("no copy");
+    const soon = new Date(Date.now() + (SET_ASIDE_KEEP_DAYS - 1) * 86_400_000);
+    expect(await memory.purgeExpiredSetAside(soon)).toEqual([]);
+    const later = new Date(Date.now() + (SET_ASIDE_KEEP_DAYS + 1) * 86_400_000);
+    expect(await memory.purgeExpiredSetAside(later)).toEqual([copy.id]);
+    expect(memory.get(copy.id)).toBeUndefined();
+    expect(memory.get(note.id)?.text).toBe("Captain lives in Denver");
+  });
+
+  async function chain(): Promise<{ mia: string; mira: string; mina: string }> {
+    const mia = (await memory.save(told("Captain's cat is Mia"))).memory;
+    const a = await memory.correct(mia.id, told("Captain's cat is Mira"));
+    if (a.outcome !== "replaced") throw new Error(`got ${a.outcome}`);
+    const b = await memory.correct(a.memory.id, told("Captain's cat is Mina"));
+    if (b.outcome !== "replaced") throw new Error(`got ${b.outcome}`);
+    return { mia: mia.id, mira: a.memory.id, mina: b.memory.id };
+  }
+
+  it("forget takes the whole correction chain with it", async () => {
+    const { mia, mira, mina } = await chain();
+    expect(await memory.forget(mina)).toBe(true);
+    for (const id of [mia, mira, mina]) expect(memory.get(id)).toBeUndefined();
+  });
+
+  it("forgetIds takes the whole correction chain with it", async () => {
+    const { mia, mira, mina } = await chain();
+    await memory.forgetIds([mina]);
+    for (const id of [mia, mira, mina]) expect(memory.get(id)).toBeUndefined();
+  });
+
+  it("forgetting a note leaves unrelated set-aside notes alone", async () => {
+    const { mia } = await chain();
+    const other = (await memory.save(told("Captain likes tea"))).memory;
+    await memory.forget(other.id);
+    expect(memory.get(mia)).toBeDefined();
+  });
+
+  it("forgetting a dreaming survivor forgets the duplicates merged into it", async () => {
+    const survivor = (await memory.save(told("Captain likes green tea"))).memory;
+    const dup = (await memory.save(told("Captain enjoys green tea a lot"))).memory;
+    await memory.invalidateFact(dup.id, {
+      setAside: { by: "dreaming", how: "merged", causeId: survivor.id },
+    });
+    await memory.forget(survivor.id);
+    expect(memory.get(dup.id)).toBeUndefined();
+  });
+
+  it("a held guess whose told note is forgotten comes back, still her reading", async () => {
+    const old = (await memory.save(told("Captain lives in Boston"))).memory;
+    const r = await memory.correct(old.id, guess("Captain lives in Denver"));
+    if (r.outcome !== "held") throw new Error(`got ${r.outcome}`);
+    expect(memory.snapshot()).not.toContain("Denver");
+    await memory.forget(old.id);
+    const back = memory.get(r.memory.id);
+    expect(back?.heldForReview).not.toBe(true);
+    expect(back?.reviewNeeded).toBeUndefined();
+    expect(inferProvenanceClass(back as NonNullable<typeof back>)).toBe("agent_inferred");
+    expect(memory.snapshot()).toContain("Denver");
+  });
+
+  it("a held guess whose told note is forgotten through forgetIds comes back", async () => {
+    const old = (await memory.save(told("Captain lives in Boston"))).memory;
+    const r = await memory.correct(old.id, guess("Captain lives in Denver"));
+    if (r.outcome !== "held") throw new Error(`got ${r.outcome}`);
+    await memory.forgetIds([old.id]);
+    expect(memory.get(r.memory.id)?.heldForReview).not.toBe(true);
   });
 });

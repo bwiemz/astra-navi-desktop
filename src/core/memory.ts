@@ -2742,6 +2742,7 @@ export class MemoryStore {
       }
       // Editing releases the note's marks and dismissals (see `update`).
       const updated = await this.update(id, decision.text, { ownerConfirmed: true });
+      await this.releaseOrphanedHolds();
       return { resolved: updated !== null, setAside: [] };
     }
     this.clearReviewBetween(id, partners);
@@ -2775,6 +2776,7 @@ export class MemoryStore {
         }
       }
     }
+    await this.releaseOrphanedHolds();
     return { resolved: true, setAside };
   }
 
@@ -3455,7 +3457,15 @@ export class MemoryStore {
         "Blocked updating memory to match ExclusionPolicy.",
       );
     }
-    if (trimmed !== memory.text) this.releaseReviewState(id);
+    if (trimmed !== memory.text) {
+      // Kept as it was, closed, so an edit can be taken back. Inserted directly: `save` would
+      // merge this copy (same words as the note) straight back into the note being edited.
+      const copyId = this.insertEditCopy(memory);
+      await this.invalidateFact(copyId, {
+        setAside: { by: "owner_edit", how: "edited", causeId: id },
+      });
+      this.releaseReviewState(id);
+    }
     memory.text = trimmed;
     if (options.kind) memory.kind = options.kind;
     if (options.points) {
@@ -3474,6 +3484,67 @@ export class MemoryStore {
     this.syncSingleMemory(memory);
     await this.persist();
     return memory;
+  }
+
+  /**
+   * Adds a copy of `memory` as it stands, under a fresh id, and returns that id. The copy keeps
+   * the note's kind, provenance, tags, namespace, pinned state and dates; it carries none of the
+   * note's review or set-aside state. The caller closes it.
+   */
+  private insertEditCopy(memory: Memory): string {
+    const copy: Memory = {
+      ...structuredClone(memory),
+      id: randomBytes(4).toString("hex"),
+      validUntil: null,
+      invalidatedByEpisodeId: null,
+    };
+    delete copy.reviewNeeded;
+    delete copy.reviewDismissed;
+    delete copy.setAside;
+    delete copy.heldForReview;
+    this.memories.push(copy);
+    this.syncSingleMemory(copy);
+    return copy.id;
+  }
+
+  /**
+   * `ids` and every note, active or closed, that was set aside because of one of them (its
+   * `setAside.causeId`), and so on until nothing new is added.
+   */
+  private withSetAsideHistory(ids: readonly string[]): Set<string> {
+    const all = new Set(ids);
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const m of this.memories) {
+        if (all.has(m.id) || m.setAside === undefined || !all.has(m.setAside.causeId)) continue;
+        all.add(m.id);
+        grew = true;
+      }
+    }
+    return all;
+  }
+
+  /**
+   * A held guess waits on the notes it contradicts. When none of them is left active (forgotten,
+   * or closed), it comes back into view; it stays what it was, her reading.
+   */
+  private async releaseOrphanedHolds(): Promise<void> {
+    let changed = false;
+    for (const m of this.memories) {
+      if (m.heldForReview !== true) continue;
+      const partners = m.reviewNeeded?.conflictsWith ?? [];
+      const hasActivePartner = partners.some((pid) => {
+        const partner = this.memories.find((p) => p.id === pid);
+        return partner !== undefined && (partner.validUntil ?? null) === null;
+      });
+      if (hasActivePartner) continue;
+      delete m.heldForReview;
+      delete m.reviewNeeded;
+      this.syncSingleMemory(m);
+      changed = true;
+    }
+    if (changed) await this.persist();
   }
 
   /** Marks or unmarks a stored note as pinned without rewriting its creation time. */
@@ -3502,12 +3573,14 @@ export class MemoryStore {
         "Owner Rules cannot be forgotten via memory tools.",
       );
     }
-    const before = this.memories.length;
-    this.memories = this.memories.filter((m) => m.id !== id);
-    this.edges = this.edges.filter((e) => e.factId !== id);
-    if (this.memories.length === before) return false;
-    this.deleteFactFromStore([id]);
-    this.dropFromReviews([id]);
+    if (!this.memories.some((m) => m.id === id)) return false;
+    const drop = this.withSetAsideHistory([id]);
+    const dropped = [...drop];
+    this.memories = this.memories.filter((m) => !drop.has(m.id));
+    this.edges = this.edges.filter((e) => e.factId === null || !drop.has(e.factId));
+    this.deleteFactFromStore(dropped);
+    this.dropFromReviews(dropped);
+    await this.releaseOrphanedHolds();
     await this.persist();
     await this.purgeBackups();
     return true;
@@ -3524,14 +3597,16 @@ export class MemoryStore {
         );
       }
     }
-    const drop = new Set(ids);
+    const drop = this.withSetAsideHistory(ids);
     const before = this.memories.length;
     this.memories = this.memories.filter((m) => !drop.has(m.id));
     this.edges = this.edges.filter((e) => e.factId === null || !drop.has(e.factId));
     const removed = before - this.memories.length;
     if (removed > 0) {
-      this.deleteFactFromStore(ids);
-      this.dropFromReviews(ids);
+      const dropped = [...drop];
+      this.deleteFactFromStore(dropped);
+      this.dropFromReviews(dropped);
+      await this.releaseOrphanedHolds();
       await this.persist();
       await this.purgeBackups();
     }

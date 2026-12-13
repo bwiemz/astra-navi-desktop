@@ -290,7 +290,8 @@ describe("MemorySyncBridge record ownership, skip-and-report, and durable forget
       await a.mem.update(x.memory.id, "Gym on Mondays and Thursdays", { ownerConfirmed: true });
       const afterEdit = await sendTo(a, b);
       expect(b.mem.get(x.memory.id)).toBeUndefined();
-      expect(afterEdit.applied).toBe(0);
+      // Only the edit's set-aside copy of the old version (a new, closed note) reaches B.
+      expect(afterEdit.applied).toBe(1);
       await new Promise((r) => setTimeout(r, 5));
       await a.mem.update(x.memory.id, "Gym on Mondays, Thursdays and Saturdays", {
         ownerConfirmed: true,
