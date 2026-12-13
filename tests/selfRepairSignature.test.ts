@@ -1,0 +1,155 @@
+import { describe, expect, it } from "vitest";
+import { PinnedDigestMismatchError } from "../src/core/pinnedDigest.ts";
+import { partLabel, partPhrase, targetKey, toolPhrase } from "../src/core/selfRepair/labels.ts";
+import type { TargetId } from "../src/core/selfRepair/labels.ts";
+import {
+  classifyError,
+  ownCodeFrame,
+  signatureKey,
+  targetForTool,
+} from "../src/core/selfRepair/signature.ts";
+import type { RepairChangedEvent } from "../src/shared/repairEvents.ts";
+
+describe("repair labels", () => {
+  it("gives the title form of every part", () => {
+    expect(partLabel({ kind: "brain" })).toBe("Brain");
+    expect(partLabel({ kind: "voice", host: "desktop" })).toBe("Voice (desktop app)");
+    expect(partLabel({ kind: "hearing", host: "desktop" })).toBe("Hearing (desktop app)");
+    expect(partLabel({ kind: "voice", host: "daemon" })).toBe("Voice (background service)");
+    expect(partLabel({ kind: "hearing", host: "daemon" })).toBe("Hearing (background service)");
+  });
+
+  it("gives the sentence form of every part", () => {
+    expect(partPhrase({ kind: "brain" })).toBe("my brain");
+    expect(partPhrase({ kind: "voice", host: "desktop" })).toBe("my voice in the desktop app");
+    expect(partPhrase({ kind: "hearing", host: "desktop" })).toBe("my hearing in the desktop app");
+    expect(partPhrase({ kind: "voice", host: "daemon" })).toBe(
+      "my voice in the background service",
+    );
+    expect(partPhrase({ kind: "hearing", host: "daemon" })).toBe(
+      "my hearing in the background service",
+    );
+  });
+
+  it("names an MCP server from his config, falling back to its id", () => {
+    const t: TargetId = { kind: "mcp", serverId: "gh1" };
+    const names = (id: string): string | undefined => (id === "gh1" ? "github" : undefined);
+    expect(partLabel(t, names)).toBe("github");
+    expect(partPhrase(t, names)).toBe("the github connection");
+    expect(partLabel(t)).toBe("gh1");
+    expect(partPhrase(t, () => undefined)).toBe("the gh1 connection");
+  });
+
+  it("builds target keys", () => {
+    expect(targetKey({ kind: "mcp", serverId: "x" })).toBe("mcp:x");
+    expect(targetKey({ kind: "brain" })).toBe("brain");
+    expect(targetKey({ kind: "voice", host: "desktop" })).toBe("voice:desktop");
+    expect(targetKey({ kind: "hearing", host: "daemon" })).toBe("hearing:daemon");
+  });
+
+  it("phrases tools, with a fallback", () => {
+    expect(toolPhrase("web_search")).toBe("web search");
+    expect(toolPhrase("read_web_page")).toBe("reading a page");
+    expect(toolPhrase("find_files")).toBe("finding files");
+    expect(toolPhrase("read_file")).toBe("reading a file");
+    expect(toolPhrase("run_command")).toBe("running a command");
+    expect(toolPhrase("look_at_screen")).toBe("looking at the screen");
+    expect(toolPhrase("listen_to_pc")).toBe("listening to the PC");
+    expect(toolPhrase("mystery")).toBe("one of my tools");
+  });
+});
+
+describe("classifyError", () => {
+  it("classifies by code and message", () => {
+    expect(classifyError(Object.assign(new Error("x"), { code: "ENOENT" }))).toBe("enoent");
+    expect(classifyError(Object.assign(new Error("x"), { code: "ECONNREFUSED" }))).toBe(
+      "econnrefused",
+    );
+    expect(classifyError(new Error("The speech server stopped (exit 1)."))).toBe("exit");
+    expect(classifyError(new Error("request timed out"))).toBe("timeout");
+    expect(classifyError(new Error("Failed to load model"))).toBe("load");
+    expect(classifyError("nope")).toBe("other");
+  });
+
+  it("classifies a pinned digest mismatch", () => {
+    const err = new PinnedDigestMismatchError("model", { sha256: "a".repeat(64) }, "b", false);
+    expect(classifyError(err)).toBe("digest");
+  });
+
+  it("classifies out-of-memory by constructor name or message", () => {
+    class InsufficientMemoryError extends Error {}
+    expect(classifyError(new InsufficientMemoryError("x"))).toBe("oom");
+    expect(classifyError(new Error("Not enough VRAM to fit the model with the context"))).toBe(
+      "oom",
+    );
+  });
+
+  it("classifies programming errors", () => {
+    expect(classifyError(new TypeError("x"))).toBe("programming");
+    expect(classifyError(new ReferenceError("x"))).toBe("programming");
+    expect(classifyError(new RangeError("x"))).toBe("programming");
+  });
+});
+
+describe("ownCodeFrame", () => {
+  const fail = (stack: string, make: () => Error = () => new TypeError("x")): Error => {
+    const e = make();
+    e.stack = stack;
+    return e;
+  };
+
+  it("returns the top frame under the source root", () => {
+    const e = fail(
+      "TypeError: x\n    at f (/repo/src/core/x.ts:12:5)\n    at g (/repo/src/core/y.ts:3:1)",
+    );
+    expect(ownCodeFrame(e, "/repo/src")).toBe("src/core/x.ts:12");
+  });
+
+  it("handles Windows separators", () => {
+    const e = fail("TypeError: x\n    at f (C:\\repo\\src\\core\\x.ts:7:5)");
+    expect(ownCodeFrame(e, "C:\\repo\\src")).toBe("src/core/x.ts:7");
+  });
+
+  it("is null for node_modules frames and plain errors", () => {
+    expect(
+      ownCodeFrame(fail("TypeError: x\n    at f (/repo/node_modules/a/i.js:1:1)"), "/repo/src"),
+    ).toBeNull();
+    expect(
+      ownCodeFrame(
+        fail("Error: x\n    at f (/repo/src/core/x.ts:12:5)", () => new Error("x")),
+        "/repo/src",
+      ),
+    ).toBeNull();
+    expect(ownCodeFrame("str", "/repo/src")).toBeNull();
+  });
+});
+
+describe("targetForTool and signatures", () => {
+  it("maps tools to targets", () => {
+    expect(targetForTool("mcp:github.search")).toEqual({ kind: "mcp", serverId: "github" });
+    expect(targetForTool("listen_to_pc")).toEqual({ kind: "hearing", host: "desktop" });
+    expect(targetForTool("web_search")).toBeNull();
+  });
+
+  it("builds a signature key", () => {
+    expect(signatureKey({ target: "mcp:github", errorClass: "exit" })).toBe("mcp:github|exit");
+  });
+});
+
+describe("RepairChangedEvent", () => {
+  it("carries no free text beyond the job id", () => {
+    const e = {
+      jobId: "j1",
+      kind: "mcp",
+      phase: "started",
+      attempt: 1,
+      maxAttempts: 3,
+    } satisfies RepairChangedEvent;
+    type StringKeys = {
+      [K in keyof RepairChangedEvent]: string extends RepairChangedEvent[K] ? K : never;
+    }[keyof RepairChangedEvent];
+    const only: StringKeys = "jobId";
+    expect(only).toBe("jobId");
+    expect(e.jobId).toBe("j1");
+  });
+});

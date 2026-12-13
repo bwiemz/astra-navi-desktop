@@ -1,0 +1,90 @@
+/** Failure signatures: what broke (target) and how (error class). */
+import { PinnedDigestMismatchError } from "../pinnedDigest.ts";
+import type { TargetId } from "./labels.ts";
+
+export type ErrorClass =
+  | "exit"
+  | "enoent"
+  | "econnrefused"
+  | "timeout"
+  | "digest"
+  | "oom"
+  | "load"
+  | "programming"
+  | "other";
+
+export type FailureSignature = { target: string; errorClass: ErrorClass };
+
+function errorCode(error: unknown): string | undefined {
+  if (typeof error !== "object" || error === null) return undefined;
+  const { code } = error as { code?: unknown };
+  return typeof code === "string" ? code : undefined;
+}
+
+function errorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  return typeof error === "string" ? error : "";
+}
+
+function isProgrammingError(error: unknown): boolean {
+  return (
+    error instanceof TypeError || error instanceof ReferenceError || error instanceof RangeError
+  );
+}
+
+export function classifyError(error: unknown): ErrorClass {
+  if (error instanceof PinnedDigestMismatchError) return "digest";
+  // node-llama-cpp's InsufficientMemoryError sets no `name`, so read the constructor.
+  const ctor = (error as { constructor?: { name?: string } } | null | undefined)?.constructor?.name;
+  const message = errorMessage(error);
+  if (
+    ctor === "InsufficientMemoryError" ||
+    message.startsWith("Not enough VRAM to fit the model")
+  ) {
+    return "oom";
+  }
+  const code = errorCode(error);
+  if (code === "ENOENT") return "enoent";
+  if (code === "ECONNREFUSED") return "econnrefused";
+  if (code === "ETIMEDOUT") return "timeout";
+  if (isProgrammingError(error)) return "programming";
+  if (/\(exit \d+\)|\bexited\b|exit code/i.test(message)) return "exit";
+  if (/timed out|timeout/i.test(message)) return "timeout";
+  if (/failed to load|could not load|unable to load/i.test(message)) return "load";
+  return "other";
+}
+
+/** `src/...:line` of the top stack frame when it lies under `srcRoot`, for a TypeError, ReferenceError or RangeError. */
+export function ownCodeFrame(error: unknown, srcRoot: string): string | null {
+  if (!isProgrammingError(error)) return null;
+  const stack = (error as Error).stack;
+  if (typeof stack !== "string") return null;
+  const root = srcRoot.replaceAll("\\", "/").replace(/\/+$/, "");
+  const rootName = root.slice(root.lastIndexOf("/") + 1);
+  for (const raw of stack.split("\n").slice(1)) {
+    const match = /(\S+?):(\d+):\d+\)?\s*$/.exec(raw.replaceAll("\\", "/"));
+    if (!match) continue;
+    // Only the top frame counts: if it is not ours, the fault is not ours.
+    const file = (match[1] ?? "").replace(/^\(/, "").replace(/^file:\/\/(?=\/|[A-Za-z]:)/, "");
+    const withSlash = file.startsWith("/") || root.startsWith("/") ? file : `/${file}`;
+    const prefix = `${root}/`;
+    const full =
+      withSlash.startsWith("/") && !root.startsWith("/") && /^\/[A-Za-z]:/.test(withSlash)
+        ? withSlash.slice(1)
+        : withSlash;
+    if (!full.startsWith(prefix)) return null;
+    return `${rootName}/${full.slice(prefix.length)}:${match[2]}`;
+  }
+  return null;
+}
+
+export function targetForTool(tool: string): TargetId | null {
+  const mcp = /^mcp:([^.]+)\..+/.exec(tool);
+  if (mcp) return { kind: "mcp", serverId: mcp[1] ?? "" };
+  if (tool === "listen_to_pc") return { kind: "hearing", host: "desktop" };
+  return null;
+}
+
+export function signatureKey(s: FailureSignature): string {
+  return `${s.target}|${s.errorClass}`;
+}
