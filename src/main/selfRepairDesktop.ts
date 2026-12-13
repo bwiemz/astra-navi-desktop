@@ -1,0 +1,300 @@
+/**
+ * The desktop app's self-repair host: a second repair supervisor (host "desktop") for the voice
+ * and microphone he uses in the desktop app. It keeps nothing of its own. The journal, his
+ * settings and the reports stay in the daemon, reached through a link: the daemon is the journal's
+ * one writer, and it checks every record the desktop sends.
+ */
+import { z } from "zod";
+import { createRealClock, type RepairClock } from "../core/selfRepair/clock.ts";
+import type { JournalRecord, RepairJob } from "../core/selfRepair/journal.ts";
+import { targetKey } from "../core/selfRepair/labels.ts";
+import { jobLabel, plainReport } from "../core/selfRepair/report.ts";
+import type { FailureSignature } from "../core/selfRepair/signature.ts";
+import {
+  RepairSupervisor,
+  type RepairJournalLike,
+  type RepairTarget,
+} from "../core/selfRepair/supervisor.ts";
+import { hearingTarget, voiceTarget } from "../core/selfRepair/targets/voiceAndHearing.ts";
+import type { VoiceController } from "./voiceControl.ts";
+
+/** His repair settings and the gates, as the daemon reads them (`repair.hostState`). */
+export type RepairHostState = {
+  gpuFree: boolean;
+  safeMode: boolean;
+  enabled: boolean;
+  maxAttempts: number;
+  held: boolean;
+};
+
+type FixStats = Map<string, { verified: number; failedInARow: number }>;
+
+/** The daemon, as the desktop host reaches it. */
+export interface DaemonRepairLink {
+  record(r: JournalRecord): Promise<void>;
+  report(job: RepairJob): Promise<void>;
+  hostState(): Promise<RepairHostState>;
+  fixStats(sig: FailureSignature): Promise<FixStats>;
+  barred(sig: FailureSignature): Promise<Set<string>>;
+}
+
+type RpcCall = (method: string, params: Record<string, unknown>) => Promise<unknown>;
+
+const hostStateSchema = z.object({
+  gpuFree: z.boolean(),
+  safeMode: z.boolean(),
+  enabled: z.boolean(),
+  maxAttempts: z.number(),
+  held: z.boolean(),
+});
+// The daemon sends its Map and Set as arrays.
+const fixStatsSchema = z.array(
+  z.tuple([z.string(), z.object({ verified: z.number(), failedInARow: z.number() })]),
+);
+const barredSchema = z.array(z.string());
+
+function rpcLink(call: RpcCall): DaemonRepairLink {
+  return {
+    record: async (record) => {
+      await call("repair.record", { record });
+    },
+    report: async (job) => {
+      await call("repair.report", { job: job.id });
+    },
+    hostState: async () => hostStateSchema.parse(await call("repair.hostState", {})),
+    fixStats: async (signature) =>
+      new Map(fixStatsSchema.parse(await call("repair.fixStats", { signature }))),
+    barred: async (signature) =>
+      new Set(barredSchema.parse(await call("repair.barred", { signature }))),
+  };
+}
+
+/** The daemon in this process: its self-repair RPC handlers, called directly. */
+export function embeddedLink(daemon: {
+  invokeRpc(method: string, params?: Record<string, unknown>): Promise<unknown>;
+}): DaemonRepairLink {
+  return rpcLink((method, params) => daemon.invokeRpc(method, params));
+}
+
+/** The background daemon the app attached to, over its socket. */
+export function attachedLink(client: {
+  call(method: string, params?: Record<string, unknown>): Promise<unknown>;
+}): DaemonRepairLink {
+  return rpcLink((method, params) => client.call(method, params));
+}
+
+/** The main window's end-of-session event (Windows only; elsewhere it never comes). */
+export interface SessionEndSource {
+  on(event: "session-end", listener: () => void): unknown;
+  removeListener(event: "session-end", listener: () => void): unknown;
+}
+
+export interface DesktopSelfRepairDeps {
+  voice: Pick<VoiceController, "repair">;
+  link: DaemonRepairLink;
+  clock?: RepairClock;
+  /** A conversation he holds: voice and hearing repairs wait. The daemon's `held` counts too. */
+  isHeld?: () => boolean;
+  isSpeakerPaused?: () => boolean;
+  /** Shown when a repair gave up and the daemon could not be told. */
+  showNotice: (text: string) => void;
+  mainWindow?: () => SessionEndSource | null;
+}
+
+export interface DesktopSelfRepair {
+  /** A voice or listening error: the kind only. A probe confirms it before anything runs. */
+  hint(kind: "voice-error" | "hearing-error"): void;
+  stop(): Promise<void>;
+}
+
+/** How often his settings are read again, and an unanswered start tried again. */
+const RECONCILE_MS = 60_000;
+const POLL_MS = 60_000;
+const VOICE_KEY = targetKey({ kind: "voice", host: "desktop" });
+const HEARING_KEY = targetKey({ kind: "hearing", host: "desktop" });
+
+export function createDesktopSelfRepair(deps: DesktopSelfRepairDeps): DesktopSelfRepair {
+  const { link } = deps;
+  const clock = deps.clock ?? createRealClock();
+  const { repair } = deps.voice;
+
+  let last: RepairHostState | null = null;
+  let hostStarted = false;
+  let active = false;
+  let stopped = false;
+  let stopping: Promise<void> | null = null;
+  let reconciling: Promise<void> = Promise.resolve();
+  let reporting: Promise<void> = Promise.resolve();
+  const tickCtl = new AbortController();
+
+  /** The daemon's settings now, or the last it gave when it cannot be reached (Task 4, I2). */
+  const state = async (): Promise<RepairHostState | null> => {
+    try {
+      last = await link.hostState();
+    } catch {
+      // Keep the last known state.
+    }
+    return last;
+  };
+
+  // The link is this supervisor's journal: every record goes to the daemon, which writes it.
+  const unsaved = new Set<Promise<void>>();
+  const journal: RepairJournalLike = {
+    append: (record) => {
+      // A stop with no start would make the last run's open attempts read as a clean end.
+      if (record.t === "host-stop" && !hostStarted) return Promise.resolve();
+      const sent = link.record(record);
+      const settled = sent.then(
+        () => undefined,
+        () => undefined,
+      );
+      unsaved.add(settled);
+      void settled.then(() => unsaved.delete(settled));
+      return sent;
+    },
+    whenSaved: async () => {
+      await Promise.all([...unsaved]);
+    },
+    fixStats: (sig) => link.fixStats(sig),
+    barred: (sig) => link.barred(sig),
+  };
+
+  const report = (job: RepairJob): void => {
+    // A stopped repair says nothing, as in the daemon.
+    if (job.outcome === "cancelled") return;
+    reporting = reporting.then(async () => {
+      try {
+        await link.report(job);
+      } catch {
+        // The daemon cannot say it, so a repair that ended badly is shown here.
+        if (job.outcome !== "gave_up" && job.outcome !== "needs_code_fix") return;
+        try {
+          deps.showNotice(plainReport(job, jobLabel(job), last?.maxAttempts));
+        } catch {
+          // Nothing more can be done.
+        }
+      }
+    });
+  };
+
+  const supervisor = new RepairSupervisor({
+    host: "desktop",
+    journal,
+    clock,
+    maxAttempts: () => {
+      if (last === null) throw new Error("The daemon has not said how many attempts to make.");
+      return last.maxAttempts;
+    },
+    gpuFree: async () => (await state())?.gpuFree === true,
+    isHeld: () => deps.isHeld?.() === true || last?.held === true,
+    ...(deps.isSpeakerPaused ? { isSpeakerPaused: deps.isSpeakerPaused } : {}),
+    // With no answer yet the supervisor waits: safe mode never fails open.
+    safeMode: async () => {
+      const now = await state();
+      if (now === null) throw new Error("The daemon has not said whether safe mode is on.");
+      return now.safeMode;
+    },
+    onOutcome: report,
+  });
+
+  /** Task 8's target, plus what only the desktop knows: when a rebuild would cut him off. */
+  const desktopTarget = (target: RepairTarget): RepairTarget => {
+    // Mutated, not spread: the target's GPU flags are getters that must stay live.
+    const probe = target.probe.bind(target);
+    // Turned off in his settings since the last read: nothing new starts.
+    target.probe = async () => ((await state())?.enabled === true ? probe() : { state: "off" });
+    target.inUse = () => repair.inUse();
+    return target;
+  };
+
+  let watched: SessionEndSource | null = null;
+  const onSessionEnd = (): void => {
+    // R4: Windows may end the app before a clean stop finishes. Best effort; nothing relies on it.
+    void journal
+      .append({ t: "host-stop", host: "desktop", at: clock.now() })
+      .catch(() => undefined);
+    void stop();
+  };
+  const watchWindow = (win: SessionEndSource | null): void => {
+    if (win === watched) return;
+    try {
+      watched?.removeListener("session-end", onSessionEnd);
+    } catch {
+      // A window already gone holds no listener.
+    }
+    watched = win;
+    win?.on("session-end", onSessionEnd);
+  };
+
+  /** Starts the run, then matches targets and the poll to his settings. */
+  const reconcile = async (): Promise<void> => {
+    if (stopped) return;
+    watchWindow(deps.mainWindow?.() ?? null);
+    const now = await state();
+    if (stopped) return;
+    if (!hostStarted) {
+      try {
+        // First, before any job: the daemon judges the last run's open attempts by it.
+        await journal.append({ t: "host-start", host: "desktop", at: clock.now() });
+        hostStarted = true;
+      } catch {
+        // The daemon is not answering yet: tried again on the next tick.
+        return;
+      }
+    }
+    if (stopped) return;
+    if (now?.enabled === true) {
+      if (active) return;
+      active = true;
+      supervisor.addTarget(desktopTarget(voiceTarget("desktop", repair.voice, clock)));
+      supervisor.addTarget(
+        desktopTarget(hearingTarget("desktop", repair.hearing, clock, repair.voice)),
+      );
+      supervisor.startPolling(POLL_MS);
+    } else if (active) {
+      active = false;
+      supervisor.stopPolling();
+      supervisor.removeTarget(VOICE_KEY);
+      supervisor.removeTarget(HEARING_KEY);
+    }
+  };
+
+  const runReconcile = (): Promise<void> => {
+    reconciling = reconciling.then(reconcile).catch((error: unknown) => {
+      console.warn("[self-repair] the desktop could not match repairs to the settings:", error);
+    });
+    return reconciling;
+  };
+
+  const tick = async (): Promise<void> => {
+    while (!tickCtl.signal.aborted) {
+      await clock.sleep(RECONCILE_MS, tickCtl.signal);
+      if (tickCtl.signal.aborted) return;
+      await runReconcile();
+    }
+  };
+
+  const stop = (): Promise<void> => {
+    stopping ??= (async () => {
+      stopped = true;
+      tickCtl.abort();
+      watchWindow(null);
+      await reconciling;
+      // Ends any job, then writes host-stop and waits for every record to land.
+      await supervisor.stop();
+      await reporting;
+    })();
+    return stopping;
+  };
+
+  void runReconcile();
+  void tick();
+
+  return {
+    hint: (kind) => {
+      if (stopped || !active) return;
+      supervisor.hint({ kind });
+    },
+    stop,
+  };
+}

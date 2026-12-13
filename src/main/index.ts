@@ -180,6 +180,12 @@ import { createSettingsController } from "./settingsIpc.ts";
 import { programShown } from "./shown.ts";
 import { createTrayMenu } from "./tray.ts";
 import { createHearingTimeline } from "./hearingTimeline.ts";
+import {
+  attachedLink,
+  createDesktopSelfRepair,
+  embeddedLink,
+  type DesktopSelfRepair,
+} from "./selfRepairDesktop.ts";
 import { createVoiceController } from "./voiceControl.ts";
 import {
   applyGpuCompositingEscapeHatch,
@@ -264,6 +270,9 @@ const config = new ConfigStore(configFile());
 let desktopRuntime: DesktopDaemonHandle<AstraDaemon> | null = null;
 let daemon: AstraDaemon | null = null;
 let attachedClient: AttachedDaemonClient | null = null;
+/** Repairs the voice and microphone of this app; its journal stays in the daemon. */
+let desktopSelfRepair: DesktopSelfRepair | null = null;
+const DESKTOP_SELF_REPAIR_STOP_MS = 3_000;
 let attachedMode = false;
 let attachedPresence: AttachedPresenceSnapshot | null = null;
 let unsubscribeAttachedEvents: (() => void) | null = null;
@@ -1613,6 +1622,7 @@ const voice = createVoiceController({
     ttsThisTurn += Math.round(ms);
     if (traceForTurn) traceForTurn.ms.tts = ttsThisTurn;
   },
+  onRepairHint: (kind) => desktopSelfRepair?.hint(kind),
 });
 
 const { runSelfCheck, showSelfCheck, showActions, showLearned } = createReports({
@@ -2595,6 +2605,22 @@ async function forgetConversations(): Promise<void> {
   sendToWindow("chat:forgotten");
 }
 
+/** Waits at most a few seconds: a daemon that stopped answering must not hold up the quit. */
+async function stopDesktopSelfRepair(): Promise<void> {
+  const host = desktopSelfRepair;
+  desktopSelfRepair = null;
+  if (host === null) return;
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([
+    host.stop().catch(() => undefined),
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, DESKTOP_SELF_REPAIR_STOP_MS);
+      timer.unref();
+    }),
+  ]);
+  clearTimeout(timer);
+}
+
 async function shutDown(): Promise<void> {
   if (quietOneHourTimer) {
     clearTimeout(quietOneHourTimer);
@@ -2636,6 +2662,8 @@ async function shutDown(): Promise<void> {
     vmcBridge = null;
     await activeVmcBridge.close().catch(() => undefined);
   }
+  // Before the voice winds down and the daemon stops: it ends any repair and writes host-stop.
+  await stopDesktopSelfRepair();
   voice.beginShutdown();
   globalShortcut.unregisterAll();
   browserDeck?.dispose();
@@ -3301,6 +3329,20 @@ async function main(): Promise<void> {
   }
 
   await voice.createVoice();
+  // After the voice exists, in either mode: the daemon keeps the journal, his settings and reports.
+  const repairLink = attachedClient
+    ? attachedLink(attachedClient)
+    : daemon
+      ? embeddedLink(daemon)
+      : null;
+  if (repairLink !== null && desktopSelfRepair === null && !quitting) {
+    desktopSelfRepair = createDesktopSelfRepair({
+      voice,
+      link: repairLink,
+      showNotice,
+      mainWindow: () => mainWindow,
+    });
+  }
   await loadModelBundle();
   if (config.value.characterBundle && existsSync(config.value.characterBundle)) {
     await modelFiles.switchCharacterBundle(config.value.characterBundle).catch((error: unknown) => {
