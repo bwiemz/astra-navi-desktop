@@ -618,6 +618,53 @@ describe("history", () => {
     expect(memory.get(guessId)?.heldForReview).not.toBe(true);
   });
 
+  describe("taking back the notes made since a time (I3)", () => {
+    const tick = (): Promise<void> => new Promise((r) => setTimeout(r, 5));
+
+    it("brings back a note a correction set aside, as it was, and drops the correction", async () => {
+      const mia = (await memory.save(told("Captain's cat is Mia"))).memory;
+      const before = { ...memory.get(mia.id) };
+      await tick();
+      const since = new Date().toISOString();
+      const r = await memory.correct(mia.id, told("Captain's cat is Mira"));
+      if (r.outcome !== "replaced") throw new Error(`got ${r.outcome}`);
+      expect(memory.get(mia.id)?.setAside?.by).toBe("conversation");
+      expect(await memory.forgetCreatedSince(since)).toEqual([r.memory.id]);
+      expect(memory.get(r.memory.id)).toBeUndefined();
+      const back = memory.get(mia.id);
+      expect(back?.validUntil ?? null).toBeNull();
+      expect(back?.setAside).toBeUndefined();
+      expect(back?.updatedAt).toBe(before.updatedAt);
+      expect(back?.reviewDismissed).toBeUndefined();
+      expect(memory.snapshot()).toContain("Mia");
+    });
+
+    it("leaves a note set aside before the window alone", async () => {
+      const mia = (await memory.save(told("Captain's cat is Mia"))).memory;
+      const r = await memory.correct(mia.id, told("Captain's cat is Mira"));
+      if (r.outcome !== "replaced") throw new Error(`got ${r.outcome}`);
+      await tick();
+      const since = new Date().toISOString();
+      await memory.save(told("Captain likes tea"));
+      await memory.forgetCreatedSince(since);
+      expect(memory.get(mia.id)?.validUntil).toBeTruthy();
+      expect(memory.get(r.memory.id)?.validUntil ?? null).toBeNull();
+    });
+
+    it("a guess held against the corrected note waits on the restored note again", async () => {
+      const { toldId, guessId } = await heldGuess();
+      await tick();
+      const since = new Date().toISOString();
+      const r = await memory.correct(toldId, told("Captain lives in Austin"));
+      if (r.outcome !== "replaced") throw new Error(`got ${r.outcome}`);
+      expectHeldAgainst(guessId, r.memory.id, [toldId]);
+      await memory.forgetCreatedSince(since);
+      expect(memory.get(r.memory.id)).toBeUndefined();
+      expect(memory.get(toldId)?.validUntil ?? null).toBeNull();
+      expectHeldAgainst(guessId, toldId);
+    });
+  });
+
   it("a sweep of orphaned holds cannot release a guess while it is being held", async () => {
     const old = (await memory.save(told("Captain lives in Boston"))).memory;
     const realFlag = memory.flagForReview.bind(memory);

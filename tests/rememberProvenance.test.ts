@@ -208,6 +208,47 @@ describe("remember tells his words from her reading", () => {
     }
   });
 
+  it("taking back a turn that corrected a note brings the old note back (I3)", async () => {
+    let oldId = "";
+    const { brain, memory, dispose } = await brainWithScript(async (tools) => {
+      await tools[TOOLS.remember]?.handler({
+        kind: "profile",
+        text: SISTER_MIRA,
+        replaces: oldId,
+      });
+      return "Noted.";
+    });
+    try {
+      oldId = await seedTold(memory, SISTER_MIA);
+      // A guess she already holds against his note, waiting on his review.
+      const held = await memory.correct(oldId, {
+        kind: "profile",
+        text: "Captain's sister is named Mina",
+        source: "learned",
+        provenanceClass: "agent_inferred",
+      });
+      if (held.outcome !== "held") throw new Error(`got ${held.outcome}`);
+      await new Promise((r) => setTimeout(r, 5));
+      expect(brain.send("no, her name is Mira")).toBe(true);
+      await brain.whenIdle();
+      expect(memory.get(oldId)?.validUntil).toBeTruthy();
+
+      const undone = await brain.forgetLastTurn();
+      expect(undone.removed).toBe(true);
+      expect(memory.get(oldId)?.validUntil ?? null).toBeNull();
+      expect(memory.get(oldId)?.setAside).toBeUndefined();
+      expect(memory.allHistory().some((m) => m.text === SISTER_MIRA)).toBe(false);
+      expect(memory.snapshot()).toContain("Mia");
+      // The held guess is not orphaned: it still waits on his note, out of sight.
+      const guess = memory.get(held.memory.id);
+      expect(guess?.heldForReview).toBe(true);
+      expect(guess?.reviewNeeded?.conflictsWith).toEqual([oldId]);
+      expect(memory.snapshot()).not.toContain("Mina");
+    } finally {
+      await dispose();
+    }
+  });
+
   it("her guessed correction leaves the told note and goes to the review list", async () => {
     let reply = "";
     let oldId = "";

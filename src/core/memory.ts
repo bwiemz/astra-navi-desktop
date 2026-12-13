@@ -3718,13 +3718,42 @@ export class MemoryStore {
     }
     if (removedIds.length === 0) return [];
     const drop = new Set(removedIds);
+    await this.restoreSetAsideBy(drop, cutoff);
     this.memories = kept;
     this.edges = this.edges.filter((e) => e.factId === null || !drop.has(e.factId));
     this.deleteFactFromStore(removedIds);
     this.dropFromReviews(removedIds);
+    await this.releaseOrphanedHolds();
     await this.persist();
     await this.purgeBackups();
     return removedIds;
+  }
+
+  /**
+   * Before notes made since `cutoff` are taken back: every note that one of them set aside since
+   * then (a correction made in that turn: `setAside.by` "conversation") comes back as it was, and
+   * a guess held against the note being taken back waits on the restored note again. An edit's
+   * kept old version (`owner_edit`) is not brought back: it is history, not a replaced note.
+   */
+  private async restoreSetAsideBy(drop: ReadonlySet<string>, cutoff: number): Promise<void> {
+    for (const note of [...this.memories]) {
+      const aside = note.setAside;
+      if (!aside || aside.by === "owner_edit" || drop.has(note.id) || !drop.has(aside.causeId)) {
+        continue;
+      }
+      const at = Date.parse(aside.at);
+      if (!Number.isFinite(at) || at < cutoff) continue;
+      if (!(await this.restoreSetAside(note.id)).restored) continue;
+      for (const guess of this.memories) {
+        if (
+          guess.heldForReview === true &&
+          !drop.has(guess.id) &&
+          guess.reviewNeeded?.conflictsWith.includes(aside.causeId) === true
+        ) {
+          this.repointHold(guess, aside.causeId, note.id);
+        }
+      }
+    }
   }
 
   /** Search by shared words over active trusted memories only. */
