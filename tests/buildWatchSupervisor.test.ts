@@ -467,6 +467,51 @@ describe("BuildWatchSupervisor", () => {
     expect(h.ledger.get(id)?.told).toMatchObject({ run: told?.buildLineage?.run });
   });
 
+  describe("a card the phone can answer", () => {
+    const keyLog = (dir: string): string =>
+      editorLog("09.00.10", "failed", dir).replace(
+        "use of undeclared identifier 'Bar'",
+        "signing key missing",
+      );
+
+    async function failWith(projectName: string, phoneCanAnswer: (p: string) => boolean) {
+      const h = await harness({ deps: { phoneCanAnswer } });
+      const project = await makeProject(h.root, projectName);
+      await h.sup.start();
+      await startWatching(h, project);
+      h.deliver(
+        project,
+        await editorEvent(project, "Orbit.log", keyLog(project.projectDir), T0 + 10),
+      );
+      h.time.now = T0 + 1_000;
+      await h.sup.tick();
+      return h;
+    }
+
+    it("a failure whose text the Station keeps to the PC still gets a card the phone can answer", async () => {
+      const h = await failWith("Orbit", (p) => !/key/i.test(p));
+      expect(h.setNextDecision).toHaveBeenCalledTimes(1);
+      const prompt = h.setNextDecision.mock.calls[0]?.[0].prompt ?? "";
+      expect(prompt).toMatch(/is failing/);
+      expect(prompt).not.toMatch(/key/i);
+      expect(prompt).toBe("The Orbit build is failing. The error is in the watch's details.");
+      const summaries = h.upsertTask.mock.calls.map((c) => c[0].summary ?? "");
+      expect(summaries.some((text) => /signing key missing/.test(text))).toBe(true);
+    });
+
+    it("drops the project name when the name itself is what the phone cannot answer", async () => {
+      const h = await failWith("Recovery Tool", (p) => !/recovery|key/i.test(p));
+      expect(h.setNextDecision.mock.calls[0]?.[0].prompt).toBe(
+        "The build is failing. The error is in the watch's details.",
+      );
+    });
+
+    it("leaves the prompt as it is when the phone can answer it", async () => {
+      const h = await failWith("Orbit", () => true);
+      expect(h.setNextDecision.mock.calls[0]?.[0].prompt).toMatch(/signing key missing/);
+    });
+  });
+
   it("never tells a failure fixed while you were busy", async () => {
     const h = await harness({ moment: "busy" });
     const orbit = await makeProject(h.root, "Orbit");

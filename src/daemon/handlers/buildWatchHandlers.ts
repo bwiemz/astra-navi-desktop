@@ -24,6 +24,7 @@ import { commitmentsFile } from "../../core/paths.ts";
 import { stringField } from "../../core/permissions.ts";
 import type { Reach } from "../../core/reach.ts";
 import type { BuildWatchService } from "../../core/shipTools.ts";
+import { isPcOnlyApprovalCard } from "../../core/station.ts";
 import { ubtLogCandidates } from "../../core/ubtLog.ts";
 import type { DaemonRpcHandler } from "../ipcServer.ts";
 
@@ -104,6 +105,8 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlerDeps): BuildWatc
       holdInDigest: (item) => arbiter?.holdInDigest(item),
       noteBuildResult: (lineage, id) => arbiter?.noteBuildResult(lineage, id),
       moment,
+      // The Station's own test, so a card the phone is shown is one it may answer.
+      phoneCanAnswer: (prompt) => !isPcOnlyApprovalCard({ reason: prompt, title: prompt }),
       ...(deps.showNotice ? { showNotice: deps.showNotice } : {}),
       // Reach is made after the build watch starts, so it is read at each call.
       phone: {

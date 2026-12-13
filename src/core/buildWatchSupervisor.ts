@@ -68,6 +68,12 @@ export interface BuildWatchSupervisorDeps {
     /** True only when the alert was recorded. */
     alert(alert: { title: string; body: string }): boolean;
   };
+  /**
+   * Whether the paired phone may answer a card with this prompt. The Station refuses a decision
+   * whose prompt looks PC-only, so a failure's own words (a "signing key" error) could leave the
+   * card unanswerable there. Absent means every prompt is fine.
+   */
+  phoneCanAnswer?(prompt: string): boolean;
   inbox?: {
     upsertTask(input: UpsertInboxTaskInput): Promise<unknown>;
     setNextDecision(input: SetNextDecisionInput): Promise<unknown>;
@@ -793,6 +799,21 @@ export class BuildWatchSupervisor {
     const c = this.ledger.get(id);
     if (!inbox || !c) return;
     const taskId = `${TASK_PREFIX}${id}`;
+    let { summary, decision } = change;
+    const { phoneCanAnswer } = this.deps;
+    if (
+      decision !== undefined &&
+      phoneCanAnswer &&
+      !this.safelyAnswerable(phoneCanAnswer, decision)
+    ) {
+      // The failure's words would make the Station keep this card to the PC. The card says only
+      // that the build is failing; the error stays in the item's summary.
+      summary = decision;
+      const named = `The ${c.subject.projectName} build is failing. The error is in the watch's details.`;
+      decision = this.safelyAnswerable(phoneCanAnswer, named)
+        ? named
+        : "The build is failing. The error is in the watch's details.";
+    }
     try {
       // A watch's own news never makes it the task "stop", "undo that" or "where were we?"
       // mean: that stays whatever the user was last working on.
@@ -801,14 +822,14 @@ export class BuildWatchSupervisor {
         title: `Watching the ${c.subject.projectName} build`,
         source: "mission",
         status: inboxStatus(c),
-        ...(change.summary !== undefined ? { summary: change.summary } : {}),
+        ...(summary !== undefined ? { summary } : {}),
         makeActionable: false,
       });
-      if (change.decision !== undefined) {
+      if (decision !== undefined) {
         await inbox.setNextDecision({
           taskId,
           kind: "review",
-          prompt: change.decision,
+          prompt: decision,
           options: [...DECISION_OPTIONS],
           makeActionable: false,
         });
@@ -820,6 +841,15 @@ export class BuildWatchSupervisor {
     this.safely("publish the Mission Inbox", () => {
       this.deps.publishInbox?.();
     });
+  }
+
+  /** A check that throws counts as "no": the safe card is the one that always works. */
+  private safelyAnswerable(check: (prompt: string) => boolean, prompt: string): boolean {
+    try {
+      return check(prompt);
+    } catch {
+      return false;
+    }
   }
 
   private async clearInboxDecision(id: string): Promise<void> {
