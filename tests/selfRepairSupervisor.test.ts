@@ -21,6 +21,9 @@ class FakeJournal implements RepairJournalLike {
   saved = 0;
   /** When set, appends of this record type wait for `release()`. */
   holdType: string | null = null;
+  /** Appends of these record types reject. */
+  failTypes = new Set<string>();
+  failStats = false;
   private held: (() => void)[] = [];
   log: string[] = [];
 
@@ -28,6 +31,7 @@ class FakeJournal implements RepairJournalLike {
     if (r.t === this.holdType) {
       await new Promise<void>((resolve) => this.held.push(resolve));
     }
+    if (this.failTypes.has(r.t)) throw new Error(`disk full (${r.t})`);
     this.records.push(r);
     this.log.push(`append:${r.t}`);
   }
@@ -39,6 +43,7 @@ class FakeJournal implements RepairJournalLike {
     this.log.push("saved");
   }
   fixStats(): Promise<Stats> {
+    if (this.failStats) return Promise.reject(new Error("daemon unreachable"));
     return Promise.resolve(this.stats);
   }
   barred(): Promise<Set<string>> {
@@ -371,6 +376,117 @@ describe("RepairSupervisor job loop", () => {
     const b = sup.runJob("brain", SIG, "h");
     expect(b).toBe(a);
     await a;
+  });
+});
+
+describe("RepairSupervisor failure handling", () => {
+  it("an attempt-start write failure never runs the fix and ends gave_up with the reason", async () => {
+    const journal = new FakeJournal();
+    journal.failTypes.add("attempt-start");
+    const { sup, events, outcomes } = setup({ journal });
+    let ran = false;
+    sup.addTarget(
+      makeTarget(
+        [
+          fix("a", {}, () => {
+            ran = true;
+            return Promise.resolve();
+          }),
+        ],
+        always,
+      ),
+    );
+    expect(await sup.runJob("brain", SIG, "h")).toBe("gave_up");
+    expect(ran).toBe(false);
+    expect(outcomes).toHaveLength(1);
+    expect(events.at(-1)?.phase).toBe("gave_up");
+    expect(journal.records.at(-1)).toMatchObject({ t: "job-end", outcome: "gave_up" });
+    expect(outcomes[0]?.detail).toContain("disk full");
+  });
+
+  it("a job-start write failure resolves gave_up with the event and onOutcome, writing nothing", async () => {
+    const journal = new FakeJournal();
+    journal.failTypes.add("job-start");
+    const { sup, events, outcomes } = setup({ journal });
+    sup.addTarget(makeTarget([fix("a")], always));
+    expect(await sup.runJob("brain", SIG, "h")).toBe("gave_up");
+    expect(journal.records).toHaveLength(0);
+    expect(outcomes).toHaveLength(1);
+    expect(events.map((e) => e.phase)).toEqual(["gave_up"]);
+  });
+
+  it("a job-end write failure still sends the event and onOutcome", async () => {
+    const journal = new FakeJournal();
+    journal.failTypes.add("job-end");
+    const { sup, events, outcomes } = setup({ journal });
+    sup.addTarget(makeTarget([fix("a")], always));
+    expect(await sup.runJob("brain", SIG, "h")).toBe("fixed");
+    expect(outcomes).toHaveLength(1);
+    expect(events.at(-1)?.phase).toBe("fixed");
+  });
+
+  it("maxAttempts rejecting mid-job keeps the last good value", async () => {
+    let calls = 0;
+    const { sup, journal, events } = setup({
+      max: () => {
+        calls += 1;
+        if (calls > 2) return Promise.reject(new Error("daemon unreachable"));
+        return 4;
+      },
+    });
+    sup.addTarget(makeTarget([fix("a"), fix("b"), fix("c"), fix("d"), fix("e"), fix("f")], never));
+    expect(await sup.runJob("brain", SIG, "h")).toBe("gave_up");
+    expect(fixOrder(journal)).toHaveLength(4);
+    expect(events.every((e) => e.maxAttempts === 4)).toBe(true);
+  });
+
+  it("maxAttempts failing from the start uses the default of 10", async () => {
+    const { sup, journal } = setup({ max: () => Promise.reject(new Error("down")) });
+    const ids = Array.from({ length: 12 }, (_, k) => `f${k}`);
+    sup.addTarget(
+      makeTarget(
+        ids.map((id) => fix(id)),
+        never,
+      ),
+    );
+    expect(await sup.runJob("brain", SIG, "h")).toBe("gave_up");
+    expect(fixOrder(journal)).toHaveLength(10);
+  });
+
+  it("fixStats rejecting runs the ladder with no learned fix", async () => {
+    const journal = new FakeJournal();
+    journal.failStats = true;
+    journal.stats = new Map([["b", { verified: 9, failedInARow: 0 }]]);
+    const { sup } = setup({ journal });
+    sup.addTarget(makeTarget([fix("a"), fix("b")], never));
+    expect(await sup.runJob("brain", SIG, "h")).toBe("gave_up");
+    expect(fixOrder(journal)).toEqual(["a", "b"]);
+  });
+
+  it("a throwing onOutcome does not affect the job", async () => {
+    const clock = new FakeRepairClock();
+    const journal = new FakeJournal();
+    const sup = new RepairSupervisor({
+      host: "daemon",
+      journal,
+      clock,
+      maxAttempts: () => 10,
+      gpuFree: () => true,
+      onOutcome: () => {
+        throw new Error("handler broke");
+      },
+    });
+    sup.addTarget(makeTarget([fix("a")], always));
+    expect(await sup.runJob("brain", SIG, "h")).toBe("fixed");
+    expect(journal.records.at(-1)).toMatchObject({ t: "job-end", outcome: "fixed" });
+  });
+
+  it("stop() resolves and still flushes when the host-stop append rejects", async () => {
+    const journal = new FakeJournal();
+    journal.failTypes.add("host-stop");
+    const { sup } = setup({ journal });
+    await sup.stop();
+    expect(journal.saved).toBe(1);
   });
 });
 
