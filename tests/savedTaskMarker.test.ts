@@ -6,6 +6,7 @@ import { Brain } from "../src/core/brain.ts";
 import { ConfigStore } from "../src/core/config.ts";
 import type { LocalEngine } from "../src/core/engine.ts";
 import type { EnvironmentFacts } from "../src/core/environment.ts";
+import { compileSafeRegex } from "../src/core/safeRegex.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import {
   FOREIGN_TEXT_TOOLS,
@@ -110,6 +111,29 @@ describe("saved-task marker and offering", () => {
     expect(isOfferableWorkflow(wf)).toBe(expected);
   });
 
+  it("is no longer offerable once a blank's pattern is loosened after approval", () => {
+    const wf = tainted({});
+    const withBlank: WorkflowSpec = {
+      ...wf,
+      params: [
+        {
+          name: "folder",
+          type: "string",
+          description: "where",
+          required: true,
+          pattern: SAVED_TASK_PARAM_PATTERN,
+        },
+      ],
+    };
+    const marked = withSavedTaskMarker(withBlank, true);
+    expect(isOfferableWorkflow(marked)).toBe(true);
+    const loosened: WorkflowSpec = {
+      ...marked,
+      params: marked.params.map((p) => ({ ...p, pattern: "^.*$" })),
+    };
+    expect(isOfferableWorkflow(loosened)).toBe(false);
+  });
+
   it("refuses to mark a workflow he has not approved", () => {
     expect(() => withSavedTaskMarker(base({ ratifiedAt: null }), true)).toThrow();
   });
@@ -131,13 +155,14 @@ describe("saved-task marker and offering", () => {
 
   it("accepts a plain blank and rejects shell syntax and line breaks", () => {
     const re = new RegExp(SAVED_TASK_PARAM_PATTERN);
-    expect(re.source).toBe("^[^'\"`$;&|<>\\\\\\r\\n]{1,200}$");
+    expect(re.source).toBe("^[^'\"`$;&|<>\\\\\\r\\n]+$");
     expect(re.test("My Files/2024")).toBe(true);
     for (const ch of ["'", '"', "`", "$", ";", "&", "|", "<", ">", "\\", "\r", "\n"]) {
       expect(re.test(`a${ch}b`), JSON.stringify(ch)).toBe(false);
     }
     expect(re.test("")).toBe(false);
-    expect(re.test("x".repeat(201))).toBe(false);
+    // The runner compiles every pattern with its own checker, which this one must pass.
+    expect(() => compileSafeRegex(SAVED_TASK_PARAM_PATTERN)).not.toThrow();
   });
 
   it("offers a marked own-machine task to her as workflow:<slug>, and not an unmarked tainted one", async () => {

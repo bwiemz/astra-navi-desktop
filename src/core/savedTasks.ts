@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { TOOLS } from "./permissions.ts";
 import { computeWorkflowDigest, type WorkflowSpec } from "./workflowRecorder.ts";
 
@@ -5,11 +6,13 @@ import { computeWorkflowDigest, type WorkflowSpec } from "./workflowRecorder.ts"
 export type SavedTaskMarker = NonNullable<WorkflowSpec["savedTask"]>;
 
 /**
- * What a blank value may look like when a saved task is re-run: one line of at most 200
- * characters with no quote, backtick, `$`, `;`, `&`, `|`, `<`, `>`, backslash or line break.
- * Blanks go into shell commands, so anything that could end the quoted text is refused.
+ * What a blank value may look like when a saved task is re-run: one line with no quote,
+ * backtick, `$`, `;`, `&`, `|`, `<`, `>`, backslash or line break. Blanks go into shell
+ * commands, so anything that could end the quoted text is refused. No length is written in
+ * the pattern: the runner's regex checker refuses a repeat range above 64, so `{1,200}`
+ * would make every run of a saved task fail before it started.
  */
-export const SAVED_TASK_PARAM_PATTERN = "^[^'\"`$;&|<>\\\\\\r\\n]{1,200}$";
+export const SAVED_TASK_PARAM_PATTERN = "^[^'\"`$;&|<>\\\\\\r\\n]+$";
 
 /**
  * Tools whose text comes from his own machines (his files, his commands, his other
@@ -48,6 +51,24 @@ export const FOREIGN_TEXT_TOOLS: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * What he approved, as one fingerprint: the steps and checks (the workflow digest) plus the
+ * rules for each blank. The workflow digest leaves the blanks' patterns out, yet the pattern
+ * is what keeps shell syntax out of a blank at run time, so loosening one must make an
+ * approved task stale.
+ */
+function savedTaskDigest(wf: WorkflowSpec): string {
+  const blanks = wf.params.map((p) => ({
+    name: p.name,
+    type: p.type,
+    required: p.required,
+    pattern: p.pattern ?? null,
+  }));
+  return createHash("sha256")
+    .update(`${computeWorkflowDigest(wf)}\n${JSON.stringify(blanks)}`)
+    .digest("hex");
+}
+
+/**
  * Marks a ratified workflow as a task he approved in full, bound to the exact steps he
  * saw: the digest is taken now, so a later edit makes the marker stale.
  */
@@ -63,7 +84,7 @@ export function withSavedTaskMarker(
     savedTask: {
       ownMachineOutsideText,
       approvedAt: wf.ratifiedAt,
-      approvedDigest: computeWorkflowDigest(wf),
+      approvedDigest: savedTaskDigest(wf),
     },
   };
 }
@@ -81,6 +102,6 @@ export function isOfferableWorkflow(wf: WorkflowSpec): boolean {
   return (
     marker?.ownMachineOutsideText === true &&
     wf.ratifiedAt === marker.approvedAt &&
-    computeWorkflowDigest(wf) === marker.approvedDigest
+    savedTaskDigest(wf) === marker.approvedDigest
   );
 }

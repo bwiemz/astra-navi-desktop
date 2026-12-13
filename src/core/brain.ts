@@ -109,6 +109,7 @@ import {
   type VisualCaptureTarget,
 } from "./riskRules.ts";
 import { brainLatchState, SavedTaskJournal, type LatchState } from "./savedTaskJournal.ts";
+import { createSaveTaskTool } from "./savedTaskTools.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import { CACHEABLE_SAFE_TOOLS, type SemanticCommandCache } from "./semanticCache.ts";
 import type { SemanticResolver } from "./semanticBridge.ts";
@@ -482,6 +483,7 @@ export const ACTION_TOOLS: ReadonlySet<string> = new Set([
   TOOLS.runCommand,
   TOOLS.writeFile,
   TOOLS.remember,
+  TOOLS.saveTask,
   TOOLS.forget,
   TOOLS.setReminder,
   TOOLS.reminders,
@@ -4530,6 +4532,23 @@ export class Brain {
         });
         (fn as { params?: unknown }).params = schemaObj;
         entries.push([toolKey, fn as ChatSessionModelFunctions[string]]);
+      }
+    }
+
+    if (wfRec && activeRunner) {
+      const saveTask = createSaveTaskTool(host, {
+        journal: () => {
+          // A latch can turn on outside any tool call (audio taint while the turn is set up):
+          // account for it now, so a save cannot slip past on a journal that is a moment stale.
+          this.savedTasks.noteLatches(this.currentLatchState());
+          return this.savedTasks;
+        },
+        recorder: wfRec,
+        runner: activeRunner,
+        policyContext: () => host.policy(),
+      });
+      for (const [key, fn] of Object.entries(saveTask)) {
+        if (!seen.has(key)) entries.push([key, fn]);
       }
     }
 

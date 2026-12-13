@@ -274,6 +274,17 @@ export const HINTS: Readonly<Record<string, Hint>> = {
     ],
     with: [TOOLS.phone],
   },
+  [TOOLS.saveTask]: {
+    words:
+      /\b(?:save (?:that|this|it)(?: as)?|remember how|next time just|one step)\b|(?:これ|それ)を?保存して|次から|记住这个做法|下次直接/i,
+    sayings: [
+      "save that as a task",
+      "remember how you did that",
+      "next time just do it in one step",
+      "save this so I can ask for it again",
+      "次からこれを一発でやって",
+    ],
+  },
   [TOOLS.remote]: {
     words:
       /\b(?:server|servers|nas|proxmox|vm|vms|container|containers|docker|ssh|other machine|homelab|node|cluster|zfs|pool)\b|サーバー|服务器|虚拟机|容器/i,
