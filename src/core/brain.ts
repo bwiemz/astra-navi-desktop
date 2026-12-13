@@ -1856,7 +1856,8 @@ export class Brain {
 
   /**
    * A call that came back once the answer it ran in was stopped was cut off, unless it went
-   * through: a traced call that ended done, or a saved task or skill that ran (8B-1).
+   * through (a traced call that ended done, or a saved task or skill that ran) or never began:
+   * declined or refused, it stays a call not run (8B-1).
    */
   private noteCutCall(
     tool: string,
@@ -1868,7 +1869,9 @@ export class Brain {
     // The answer being written only: a call outliving its answer belongs to none.
     if (!signal.aborted || this.abort?.signal !== signal) return;
     const traced = this.tracedCalls.length > tracedBefore ? this.tracedCalls.at(-1) : undefined;
-    if (traced?.outcome === "done" || this.untracedRuns.length > untracedBefore) return;
+    const ended = traced?.outcome;
+    if (ended === "done" || ended === "declined" || ended === "refused") return;
+    if (this.untracedRuns.length > untracedBefore) return;
     // As the trace keeps it: what may not be written down is blank there.
     this.cutCall = traced
       ? { tool, result: traced.result, traced }
@@ -2912,6 +2915,8 @@ export class Brain {
           nextTurnAudioTaint: this.audioTaint,
           nextTurnOfferedMcp: false,
           priorExchangeNonPulseTaint: this.nonPulseOutsideText,
+          // An edit's record copies her words from the answer he cut in on, pulse and all.
+          nextTurnCarriesTaintedRecord: interrupted?.readOutside === true,
         });
         if (pulseClear.canClear) {
           this.contextPulseTaint = false;

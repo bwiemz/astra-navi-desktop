@@ -371,6 +371,11 @@ export interface NextTurnPulseClearCheckInput {
   nextTurnAudioTaint?: boolean;
   nextTurnOfferedMcp?: boolean;
   priorExchangeNonPulseTaint?: boolean;
+  /**
+   * Turn N+1 is an edit of an answer he cut in on (8B-1) that had read outside text, the pulse
+   * included: its record copies her words from that answer into the edit.
+   */
+  nextTurnCarriesTaintedRecord?: boolean;
 }
 
 /**
@@ -402,6 +407,9 @@ export function canClearContextPulseTaintForNextTurn(
   }
   if (input.priorExchangeNonPulseTaint) {
     reasons.push("prior_exchange_non_pulse_taint");
+  }
+  if (input.nextTurnCarriesTaintedRecord) {
+    reasons.push("next_turn_interruption_record");
   }
   return {
     canClear: reasons.length === 0,

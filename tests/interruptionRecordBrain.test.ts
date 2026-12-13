@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { guarded, type ToolHost } from "../src/core/agentTools.ts";
+import { CONTEXT_PULSE_MARK, SemanticContextPulse } from "../src/core/contextPulse.ts";
 import { INTERRUPTION_MARK } from "../src/core/interruptionRecord.ts";
 import { LOCAL_ONLY_RESULT_TOOLS, TOOLS } from "../src/core/permissions.ts";
 import type { ChatSessionModelFunctions } from "../src/core/toolFunction.ts";
@@ -407,6 +408,118 @@ describe("the record of the answer he cut in on", () => {
     expect(port?.provenanceClass).toBe("owner_direct");
     expect(backup?.provenanceClass).toBe("agent_inferred");
     await rig.brain.dispose();
+  });
+
+  it("a call whose question opens during the hold and is denied by the edit is not run, not running", async () => {
+    // The call reaches its question before he talks, and the question is put only once he is.
+    const asking = deferred();
+    const askNow = deferred();
+    const ran: string[] = [];
+    const rig = await scriptedBrain(dir, {
+      holdTimers: fakeHoldTimers(),
+      tools: (functions, host) => {
+        const real = functions[TOOLS.runCommand];
+        if (!real) throw new Error("no run_command tool");
+        const asksLate: ToolHost = {
+          ...host,
+          ask: async (question) => {
+            asking.resolve();
+            await askNow.promise;
+            return host.ask(question);
+          },
+        };
+        return {
+          ...functions,
+          [TOOLS.runCommand]: {
+            ...real,
+            handler: guarded(
+              asksLate,
+              TOOLS.runCommand,
+              () => "Running",
+              async () => {
+                ran.push(TOOLS.runCommand);
+                return "ran";
+              },
+            ),
+          },
+        };
+      },
+    });
+    rig.script.reply = async (prompt, turn) => {
+      if (turn === 1) {
+        prompt.say("[[thinking]] Making it.");
+        const command = `touch ${join(dir, "marker")}`;
+        await tool(prompt, TOOLS.runCommand)({ command, why: "a trial" });
+        return;
+      }
+      prompt.say("[[happy]] Using the other folder, Captain.");
+    };
+    rig.brain.send("Make the marker.");
+    await asking.promise;
+    expect(rig.brain.holdForWords()).toBe("held");
+    askNow.resolve();
+    await vi.waitFor(() => expect(permissions(rig.events)).toHaveLength(1), { timeout: 4_000 });
+    rig.brain.send("use the other folder");
+    await rig.brain.whenIdle();
+
+    // Closed by his edit, not by the hold: a no, and nothing of it ran.
+    expect(rig.events).toContainEqual({
+      type: "permission-resolved",
+      id: permissions(rig.events)[0]?.request.id,
+      allowed: false,
+    });
+    expect(ran).toEqual([]);
+    expect(rig.prompts).toHaveLength(2);
+    const record = recordOf(rig.prompts[1]?.text);
+    expect(lineStarting(record, "Not run")).toBe(
+      `Not run (not approved or refused): ${TOOLS.runCommand}`,
+    );
+    expect(lineStarting(record, "Done")).toBe(`${DONE_LABEL} nothing yet`);
+    expect(record).not.toContain("Was running");
+    await rig.brain.dispose();
+  });
+
+  it("an edit of an answer whose only outside text was the context pulse keeps the pulse taint", async () => {
+    const pulse = new SemanticContextPulse({
+      enabled: true,
+      browserAllowlist: () => ["https://docs.example.org"],
+      nonceGenerator: () => "deadbeef0002",
+    });
+    pulse.updateBrowserContext({
+      url: "https://docs.example.org/rust-guide",
+      title: "Rust Cargo Guide",
+    });
+    const rig = await scriptedBrain(dir, { holdTimers: fakeHoldTimers(), contextPulse: pulse });
+    const ready = deferred();
+    rig.script.reply = async (prompt, turn) => {
+      if (turn === 1) {
+        prompt.say("[[thinking]] The Cargo guide says to run the release build.");
+        ready.resolve();
+        await whenAborted(prompt.signal);
+        return;
+      }
+      prompt.say("[[happy]] The debug build then, Captain.");
+    };
+    rig.brain.send("Help me finish the release checklist.");
+    await ready.promise;
+    expect(rig.prompts[0]?.text).toContain(CONTEXT_PULSE_MARK);
+    expect(rig.brain.getSessionPrivacyState().contextPulseTaint).toBe(true);
+    // The edit turn brings no pulse of its own.
+    pulse.setEnabled(false);
+    expect(rig.brain.holdForWords()).toBe("held");
+    rig.brain.send("no, the debug build");
+    await rig.brain.whenIdle();
+
+    const edit = rig.prompts[1]?.text ?? "";
+    expect(edit).not.toContain(CONTEXT_PULSE_MARK);
+    // Her words from the pulse turn are copied into the edit turn, so its taint stays.
+    expect(lineStarting(recordOf(edit), SAID_LABEL)).toBe(
+      `${SAID_LABEL}"The Cargo guide says to run the release build."`,
+    );
+    expect(rig.brain.getSessionPrivacyState().contextPulseTaint).toBe(true);
+    expect(rig.brain.getContextTaintState().readOutsideText).toBe(true);
+    await rig.brain.dispose();
+    pulse.dispose();
   });
 
   it("a line of hers that starts with the mark is not shown", async () => {

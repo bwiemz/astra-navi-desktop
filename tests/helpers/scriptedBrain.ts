@@ -4,6 +4,7 @@ import type { ActionLog } from "../../src/core/actionLog.ts";
 import type { ToolHost } from "../../src/core/agentTools.ts";
 import { Brain } from "../../src/core/brain.ts";
 import { ConfigStore } from "../../src/core/config.ts";
+import type { SemanticContextPulse } from "../../src/core/contextPulse.ts";
 import type { LocalEngine } from "../../src/core/engine.ts";
 import type { EnvironmentFacts } from "../../src/core/environment.ts";
 import type { HoldTimers } from "../../src/core/interruptionHold.ts";
@@ -69,6 +70,7 @@ export async function scriptedBrain(
     maxToolSteps?: number;
     /** Changes the tools each segment is offered: a stand-in for a tool, say. */
     tools?: (functions: ChatSessionModelFunctions, host: ToolHost) => ChatSessionModelFunctions;
+    contextPulse?: SemanticContextPulse;
   } = {},
 ): Promise<ScriptedBrain> {
   const budgets = options.budgets ?? true;
@@ -172,6 +174,7 @@ export async function scriptedBrain(
     onTrace: (trace) => traces.push(trace),
     ...(options.maxToolSteps !== undefined ? { maxToolSteps: options.maxToolSteps } : {}),
     ...(options.holdTimers ? { holdTimers: options.holdTimers } : {}),
+    ...(options.contextPulse ? { contextPulse: options.contextPulse } : {}),
     lab: {
       tools: (functions, host) => {
         hosts.push(host);
