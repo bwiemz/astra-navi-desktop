@@ -5,12 +5,14 @@
  * one writer, and it checks every record the desktop sends.
  */
 import { z } from "zod";
+import { HOLD_CAP_MS } from "../core/interruptionHold.ts";
 import { createRealClock, type RepairClock } from "../core/selfRepair/clock.ts";
 import type { JournalRecord, RepairJob } from "../core/selfRepair/journal.ts";
 import { targetKey } from "../core/selfRepair/labels.ts";
 import { jobLabel, plainReport } from "../core/selfRepair/report.ts";
 import type { FailureSignature } from "../core/selfRepair/signature.ts";
 import {
+  GATE_RECHECK_MS,
   RepairSupervisor,
   type RepairJournalLike,
   type RepairTarget,
@@ -107,6 +109,14 @@ export interface DesktopSelfRepair {
 /** How often his settings are read again, and an unanswered start tried again. */
 const RECONCILE_MS = 60_000;
 const POLL_MS = 60_000;
+/**
+ * A hold this app still reads after this long has ended unseen: her brain ends every hold by
+ * `HOLD_CAP_MS`, and 15 s more is room for the word of it to arrive. That word can be lost (a link
+ * that came back without its events), and voice and hearing repairs must not wait on it for ever.
+ */
+const HOLD_BOUND_MS = HOLD_CAP_MS + 15_000;
+/** A hold read again this long after the last reading is a new one: waiting gates read every 5 s. */
+const HOLD_READ_GAP_MS = 3 * GATE_RECHECK_MS;
 const VOICE_KEY = targetKey({ kind: "voice", host: "desktop" });
 const HEARING_KEY = targetKey({ kind: "hearing", host: "desktop" });
 
@@ -134,6 +144,36 @@ export function createDesktopSelfRepair(deps: DesktopSelfRepairDeps): DesktopSel
       // Keep the last known state.
     }
     return last;
+  };
+
+  /**
+   * A hold, as the gates take it: true for at most `HOLD_BOUND_MS` of unbroken readings, then false
+   * (said once in the log) until it reads false, or is read again after a gap, as a new hold.
+   */
+  const boundedHold = (what: string, read: () => boolean): (() => boolean) => {
+    let since: number | null = null;
+    let lastRead = 0;
+    let told = false;
+    return () => {
+      const now = clock.now();
+      if (!read()) {
+        since = null;
+        return false;
+      }
+      if (since === null || now - lastRead > HOLD_READ_GAP_MS) {
+        since = now;
+        told = false;
+      }
+      lastRead = now;
+      if (now - since <= HOLD_BOUND_MS) return true;
+      if (!told) {
+        told = true;
+        console.warn(
+          `[self-repair] ${what} has lasted longer than any hold can: voice and hearing repairs go ahead.`,
+        );
+      }
+      return false;
+    };
   };
 
   // The link is this supervisor's journal: every record goes to the daemon, which writes it.
@@ -186,8 +226,9 @@ export function createDesktopSelfRepair(deps: DesktopSelfRepairDeps): DesktopSel
     },
     gpuFree: async () => (await state())?.gpuFree === true,
     // 8B-1: voice and hearing repairs wait while her brain holds its work for his words (as this
-    // voice asked, or as the daemon says) or her speech is paused for his barge-in.
-    isHeld: () => {
+    // voice asked, or as the daemon says) or her speech is paused for his barge-in, never longer
+    // than a hold can last.
+    isHeld: boundedHold("A hold on her work", () => {
       if (repair.held()) return true;
       if (last?.held !== true) return false;
       // Read again for the next check: a hold that ended is seen then, not at the next tick. One
@@ -196,8 +237,10 @@ export function createDesktopSelfRepair(deps: DesktopSelfRepairDeps): DesktopSel
         refreshing = null;
       });
       return true;
-    },
-    isSpeakerPaused: () => repair.speakerPaused(),
+    }),
+    isSpeakerPaused: boundedHold("Her speech paused for his barge-in", () =>
+      repair.speakerPaused(),
+    ),
     // With no answer yet the supervisor waits: safe mode never fails open.
     safeMode: async () => {
       const now = await state();

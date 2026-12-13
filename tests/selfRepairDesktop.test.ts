@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConfigStore } from "../src/core/config.ts";
 import { HelperModelNotDownloadedError } from "../src/core/helperModels.ts";
+import { HOLD_CAP_MS } from "../src/core/interruptionHold.ts";
 import { FakeRepairClock } from "../src/core/selfRepair/clock.ts";
 import type { JournalRecord, RepairJob } from "../src/core/selfRepair/journal.ts";
 import { plainReport } from "../src/core/selfRepair/report.ts";
@@ -513,6 +514,63 @@ describe("the desktop host over a link", () => {
     await pass(clock, 30_000);
     expect(link.stalled).toBe(1);
     expect(voice.hearingStateReads).toBe(0);
+  });
+
+  it.each([
+    ["a hold", "held"],
+    ["paused speech", "paused"],
+  ] as const)(
+    "%s whose end never arrives holds repairs back no longer than the hold cap and its slack; the wait is no attempt",
+    async (_, flag) => {
+      const clock = new FakeRepairClock(START_MS);
+      const link = new WatchedLink();
+      const voice = new FakeVoice();
+      voice.hearingState = "broken";
+      // Its end is never heard: the flag stays up for the whole test.
+      voice[flag] = true;
+      const warned = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      const { host } = makeHost(voice, link, clock);
+      await started(link);
+      host.hint("hearing-error");
+      // Through the cap and most of its slack: still waiting, nothing probed.
+      await pass(clock, HOLD_CAP_MS + 10_000);
+      expect(voice.hearingStateReads).toBe(0);
+      expect(link.records.filter(isT("job-start"))).toEqual([]);
+      const end = await drive(clock, link.recorded(isT("job-end")));
+      expect(voice.hearingStateReads).toBeGreaterThan(0);
+      expect(end).toMatchObject({ outcome: "fixed" });
+      // The wait was never an attempt: the one attempt is the rebuild that fixed it.
+      expect(link.records.filter(isT("attempt-start"))).toMatchObject([{ n: 1, fix: "rebuild" }]);
+      expect(voice.rebuilds).toEqual(["hearing"]);
+      const said = warned.mock.calls.filter(([line]) =>
+        String(line).includes("longer than any hold"),
+      );
+      expect(said).toHaveLength(1);
+    },
+  );
+
+  it("a hold read again after a gap in the readings is counted from then: one that began unseen is not cut short", async () => {
+    const clock = new FakeRepairClock(START_MS);
+    const link = new WatchedLink();
+    const voice = new FakeVoice();
+    voice.hearingState = "broken";
+    voice.paused = true;
+    const { host } = makeHost(voice, link, clock);
+    await started(link);
+    host.hint("hearing-error");
+    await pass(clock, 10_000);
+    // A brain hold comes too: while it is read as held, the paused speech is not read at all.
+    voice.held = true;
+    await pass(clock, 40_000);
+    voice.held = false;
+    // The pause is read again 45 s after its last reading, so it may be a new one: counted from
+    // now, it still holds the repair back at 90 s, past where the first reading's count would end.
+    await pass(clock, 40_000);
+    expect(voice.hearingStateReads).toBe(0);
+    expect(link.records.filter(isT("job-start"))).toEqual([]);
+    voice.paused = false;
+    const end = await drive(clock, link.recorded(isT("job-end")));
+    expect(end).toMatchObject({ outcome: "fixed" });
   });
 
   it("a session-end on the main window appends host-stop, best effort (R4)", async () => {

@@ -92,7 +92,7 @@ export interface RepairHintSink {
 }
 
 /** A gate re-checks this often. */
-const GATE_RECHECK_MS = 5_000;
+export const GATE_RECHECK_MS = 5_000;
 const MIN_POLL_MS = 1_000;
 const GIVE_UP_LIFTS_MS = 6 * 3_600_000;
 const QUIET_WINDOW_MS = 24 * 3_600_000;
