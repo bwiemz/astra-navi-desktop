@@ -40,7 +40,7 @@ import {
   resolveDefaultEncryptedStoreOptions,
   type LocalSecretBackendProbe,
 } from "../core/secrets.ts";
-import type { GameWatch } from "../core/gameWatch.ts";
+import { isGameRunning, type GameWatch } from "../core/gameWatch.ts";
 import type { Initiative } from "../core/initiative.ts";
 import { type LanguageCode } from "../core/languages.ts";
 import { BRAIN_MODELS, findCatalogEntry, type BrainModel } from "../core/models.ts";
@@ -1584,7 +1584,7 @@ const voice = createVoiceController({
   expressiveGpuTtsConfig: () => config.value.voice.expressiveGpuTts,
   resourceGovernor: () => daemon?.getResourceGovernor() ?? null,
   getFreeVramBytes: () => daemon?.getEngine()?.freeVramBytes() ?? Promise.resolve(null),
-  isGameModeActive: () => daemon?.getGameWatch()?.current() !== null,
+  isGameModeActive: () => isGameRunning(daemon?.getGameWatch()),
   isOffline: () => daemon?.getOfflineCoordinator()?.getState().online === false,
   companionState: () => daemon?.getCompanionState()?.snapshot() ?? null,
   isScreenLocked: () => screenLocked,
