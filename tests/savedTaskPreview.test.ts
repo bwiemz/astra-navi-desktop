@@ -1,3 +1,7 @@
+import { execFileSync } from "node:child_process";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { isReadOnlyCommand } from "../src/core/shell.ts";
 import {
@@ -420,4 +424,55 @@ describe("previewFigures (9j P3)", () => {
     expect(previewFigures({ lines: 1, firstLines: [], totalBytes: null })).toBe("1 item");
     expect(previewFigures({ lines: 0, firstLines: [], totalBytes: null })).toBe("0 items");
   });
+});
+
+describe("the listing and the deletion it stands for, on a real shell (M-f)", () => {
+  /** Every file under `root`, by full path. */
+  const allFiles = async (root: string): Promise<string[]> =>
+    (await readdir(root, { recursive: true, withFileTypes: true }))
+      .filter((e) => e.isFile())
+      .map((e) => join(e.parentPath, e.name))
+      .sort();
+  const sh = (command: string): string => execFileSync("sh", ["-c", command], { encoding: "utf8" });
+
+  it.skipIf(process.platform === "win32")(
+    "lists exactly the files a real find -delete removes, whatever their names hold",
+    async () => {
+      const root = await mkdtemp(join(tmpdir(), "aichan-preview-real-"));
+      try {
+        const names = [
+          "plain.tmp",
+          "with space.tmp",
+          "it's.tmp",
+          'say "hi".tmp',
+          "写真 ü.tmp",
+          "sub dir/inner 'q' \"x\".tmp",
+          "keep.txt",
+          "sub dir/keep me.txt",
+        ];
+        for (const name of names) {
+          await mkdir(dirname(join(root, name)), { recursive: true });
+          await writeFile(join(root, name), "x");
+        }
+        const command = `find '${root}' -type f -name '*.tmp' -delete`;
+        const preview = derive(cmd(command));
+        expect(preview?.kind).toBe("listing");
+        if (preview?.kind !== "listing") return;
+
+        const listed = await summarizeListing(sh(String(preview.args["command"])), {
+          format: "find",
+        });
+        const before = await allFiles(root);
+        sh(command);
+        const after = await allFiles(root);
+        const deleted = before.filter((f) => !after.includes(f));
+
+        expect(deleted).toHaveLength(6);
+        expect([...listed.firstLines].sort()).toEqual(deleted);
+        expect(listed.lines).toBe(deleted.length);
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
 });
