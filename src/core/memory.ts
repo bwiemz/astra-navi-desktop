@@ -1914,16 +1914,23 @@ export class MemoryStore {
           ? tags.filter((t) => t !== "learned")
           : tags;
       existing.tags = [...new Set([...existing.tags, ...nextTags])];
-      // His own words matching a held guess confirm it: it is his now, and the question is settled.
+      // His own words matching her guess make it his: held or not, it becomes a note he told
+      // her (a held one is also released and its question settled).
       if (
-        existing.heldForReview === true &&
+        existingProv === "agent_inferred" &&
         input.heldForReview !== true &&
         provenanceClass === "owner_direct"
       ) {
-        delete existing.heldForReview;
         existing.provenanceClass = "owner_direct";
-        if (existing.reviewNeeded?.code === "inferred_vs_owner") {
-          this.clearReviewBetween(existing.id, [...existing.reviewNeeded.conflictsWith]);
+        existing.source = "explicit";
+        existing.tags = existing.tags.filter((t) => t !== "learned");
+        if (input.reason) existing.reason = oneLine(input.reason).slice(0, 240);
+        else delete existing.reason;
+        if (existing.heldForReview === true) {
+          delete existing.heldForReview;
+          if (existing.reviewNeeded?.code === "inferred_vs_owner") {
+            this.clearReviewBetween(existing.id, [...existing.reviewNeeded.conflictsWith]);
+          }
         }
       }
       if (input.points && input.points.length > 0 && existing.points.length === 0) {

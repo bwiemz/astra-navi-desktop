@@ -3,7 +3,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { Embedder } from "../src/core/embedder.ts";
-import { isCleanAutoSurfaceMemory, MemoryStore, type SaveInput } from "../src/core/memory.ts";
+import {
+  inferProvenanceClass,
+  isCleanAutoSurfaceMemory,
+  MemoryStore,
+  type SaveInput,
+} from "../src/core/memory.ts";
 import { Recall } from "../src/core/recall.ts";
 import { HerStore } from "../src/core/store.ts";
 
@@ -286,6 +291,9 @@ describe("held notes and the existing store paths", () => {
     expect(r.memory.id).toBe(heldId);
     expect(r.memory.heldForReview).not.toBe(true);
     expect(r.memory.provenanceClass).toBe("owner_direct");
+    expect(r.memory.source).toBe("explicit");
+    expect(r.memory.tags).not.toContain("learned");
+    expect(r.memory.reason).toBeUndefined();
     expect(memory.get(oldId)?.validUntil).toBeTruthy();
     expect(memory.snapshot()).toContain("Denver");
     expect(memory.needingReview()).toHaveLength(0);
@@ -362,5 +370,38 @@ describe("held notes and the existing store paths", () => {
     });
     expect(r.outcome).toBe("held");
     expect(memory.get(old.id)?.validUntil ?? null).toBeNull();
+  });
+
+  it("his words matching a visible gathered note make it his (R9)", async () => {
+    const g = (
+      await memory.save(
+        guess("Captain likes green tea", { tags: ["learned"], reason: "Seen in chat" }),
+      )
+    ).memory;
+    const saved = await memory.save(told("Captain likes green tea"));
+    expect(saved.memory.id).toBe(g.id);
+    expect(memory.all().filter((m) => m.text === g.text)).toHaveLength(1);
+    expect(inferProvenanceClass(saved.memory)).toBe("owner_direct");
+    expect(saved.memory.source).toBe("explicit");
+    expect(saved.memory.tags).not.toContain("learned");
+    expect(saved.memory.reason).toBeUndefined();
+  });
+
+  it("correct() onto a visible gathered note's words returns that note, now his (R9)", async () => {
+    const other = (await memory.save(told("Captain likes coffee"))).memory;
+    const g = (await memory.save(guess("Captain likes green tea", { tags: ["learned"] }))).memory;
+    const r = await memory.correct(other.id, told("Captain likes green tea"));
+    if (r.outcome !== "replaced") throw new Error(`got ${r.outcome}`);
+    expect(r.memory.id).toBe(g.id);
+    expect(inferProvenanceClass(r.memory)).toBe("owner_direct");
+  });
+
+  it("a gathered save matching a gathered note changes nothing (R9)", async () => {
+    const g = (await memory.save(guess("Captain likes green tea", { tags: ["learned"] }))).memory;
+    const again = await memory.save(guess("Captain likes green tea", { tags: ["learned"] }));
+    expect(again.memory.id).toBe(g.id);
+    expect(inferProvenanceClass(again.memory)).toBe("agent_inferred");
+    expect(again.memory.source).toBe("learned");
+    expect(again.memory.tags).toContain("learned");
   });
 });
