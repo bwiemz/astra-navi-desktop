@@ -531,11 +531,7 @@ async function withStandaloneDaemon<T>(
   const err = deps.stderr ?? process.stderr;
   const daemon = deps.createDaemon
     ? deps.createDaemon()
-    : new AstraDaemon({
-        startIpcServer: false,
-        skipBackgroundTimers: true,
-        turnBudgets: DEFAULT_TURN_BUDGETS,
-      });
+    : new AstraDaemon({ startIpcServer: false, skipBackgroundTimers: true });
   await daemon.start();
   if (remind) {
     remindOfPendingRecoveryKey(

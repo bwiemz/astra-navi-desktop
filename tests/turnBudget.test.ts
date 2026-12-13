@@ -5,9 +5,13 @@ import {
   OFFER_LAPSE_MS,
   WRAP_UP_LINES,
   budgetKindOf,
+  carryOnTitle,
   createTurnBudget,
+  cutWhole,
   matchesCarryOn,
+  oneLine,
 } from "../src/core/turnBudget";
+import { hasUnseen } from "../src/core/unseen";
 
 function fakeClocks() {
   const t = { mono: 1_000, wall: 1_700_000_000_000 };
@@ -191,5 +195,28 @@ describe("matchesCarryOn", () => {
       expect(matchesCarryOn(no), no).toBe(false);
     }
     expect(matchesCarryOn("Astra, go ahead please")).toBe(false);
+  });
+});
+
+describe("the carry-on job's text", () => {
+  it("cutWhole never parts the halves of an emoji, and counts the mark", () => {
+    const before = "a".repeat(79);
+    expect(cutWhole(`${before}😀 more`, 80)).toBe(`${before}😀`);
+    expect(`${before}😀 more`.slice(0, 80)).not.toBe(`${before}😀`);
+    expect(cutWhole(`${"b".repeat(118)}😀😀 more`, 120, "…")).toBe(`${"b".repeat(118)}😀…`);
+    expect(cutWhole("short", 120, "…")).toBe("short");
+    expect(cutWhole("x".repeat(121), 120, "…")).toHaveLength(120);
+  });
+
+  it("oneLine leaves nothing the queue refuses", () => {
+    expect(oneLine("Check ☀️ the\nforecast\t now")).toBe("Check ☀ the forecast now");
+    expect(oneLine("a\u200db\u202ec")).toBe("a b c");
+    expect(hasUnseen(oneLine("Plan for 👨‍👩‍👧 \ud800 ok"))).toBe(false);
+  });
+
+  it("carryOnTitle is his words on one line, cut at 80 without a space at the end", () => {
+    expect(carryOnTitle("Add up\nthe invoices.")).toBe("Add up the invoices.");
+    expect(carryOnTitle(`${"word ".repeat(16)}and more`)).toBe("word ".repeat(16).trimEnd());
+    expect(Array.from(carryOnTitle("😀".repeat(100)))).toHaveLength(80);
   });
 });

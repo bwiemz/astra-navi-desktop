@@ -4,6 +4,8 @@
  * used up its time, so she can answer with what she has.
  */
 
+import { withoutUnseen } from "./unseen.ts";
+
 export type TurnBudgetKind = "spoken" | "typed" | "event" | "away";
 export type TurnBudgetLimits = Readonly<Record<TurnBudgetKind, number>>;
 
@@ -161,9 +163,31 @@ export const CARRY_ON_CONFIRMATION =
 
 export const CARRY_ON_FAILED = "That failed: I couldn't start it in the background.";
 
-/** The background job "carry on" asks for: his words, what was done, and to carry on. */
+/**
+ * At most `max` characters of `text`, counted whole, so that the two halves of an emoji are
+ * never parted; a cut one ends in `mark`, which counts toward `max`.
+ */
+export function cutWhole(text: string, max: number, mark = ""): string {
+  const chars = Array.from(text);
+  if (chars.length <= max) return text;
+  return `${chars.slice(0, Math.max(0, max - Array.from(mark).length)).join("")}${mark}`;
+}
+
+/** `text` on one line, with nothing in it that does not show: as the queue keeps and shows it. */
+export function oneLine(text: string): string {
+  return withoutUnseen(text, { instead: " " }).replace(/\s+/g, " ").trim();
+}
+
+/** The name of the background job "carry on" starts: his words on one line, cut at 80. */
+export function carryOnTitle(words: string): string {
+  return cutWhole(oneLine(words), 80).trimEnd();
+}
+
+/**
+ * The background job "carry on" asks for: his words, what was done, and to carry on. Its
+ * name is made from his words (`carryOnTitle`) where it is queued.
+ */
 export interface CarryOnJob {
-  title: string;
   /** His words alone: all of the job that the queue may keep, show and tell. */
   words: string;
   /** What the job's turn is given: his words, what was done, and to carry on. */

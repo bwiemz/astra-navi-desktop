@@ -1,6 +1,8 @@
 /**
  * A turn's time budget is opt-in: a daemon built without `turnBudgets` gives its brain none,
- * and only the real app and the CLI's two daemons pass `DEFAULT_TURN_BUDGETS`.
+ * and only the real app and the CLI's serving daemon pass `DEFAULT_TURN_BUDGETS`. The CLI's
+ * one-shot daemon passes none: it ends with its one reply, so "carry on" could never be
+ * taken up, and a job in the background would end with it.
  */
 import { readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -108,7 +110,7 @@ function callAt(file: string, opening: RegExp): string {
   throw new Error(`${file}: unbalanced call at ${String(opening)}`);
 }
 
-describe("each production site passes DEFAULT_TURN_BUDGETS", () => {
+describe("which production sites pass DEFAULT_TURN_BUDGETS", () => {
   it("the app's embedded daemon", () => {
     const call = callAt("src/main/index.ts", /new AstraDaemon\(\{\s*appRoot/);
     expect(call).toMatch(/turnBudgets:\s*DEFAULT_TURN_BUDGETS/);
@@ -117,9 +119,18 @@ describe("each production site passes DEFAULT_TURN_BUDGETS", () => {
     );
   });
 
-  it("the CLI's one-shot daemon", () => {
+  it("not the CLI's one-shot daemon", () => {
     const call = callAt("src/cli/index.ts", /new AstraDaemon\(\{\s*startIpcServer: false/);
-    expect(call).toMatch(/turnBudgets:\s*DEFAULT_TURN_BUDGETS/);
+    expect(call).toMatch(/skipBackgroundTimers: true/);
+    expect(call).not.toMatch(/turnBudgets/);
+  });
+
+  it("no other daemon in the CLI or the app", () => {
+    const sites = (file: string): number =>
+      readFileSync(join(ROOT, file), "utf8").match(/turnBudgets:\s*DEFAULT_TURN_BUDGETS/g)
+        ?.length ?? 0;
+    expect(sites("src/cli/index.ts")).toBe(1);
+    expect(sites("src/main/index.ts")).toBe(1);
   });
 
   it("the CLI's serving daemon", () => {

@@ -40,8 +40,12 @@ import type { Reach } from "../../core/reach.ts";
 import type { ToolSequenceGuard } from "../../core/riskRules.ts";
 import type { BrowserStepUpRequest, LiveSemanticBridgeStack } from "../../core/semanticBridge.ts";
 import { TacticalOfficerController } from "../../core/tacticalOfficer.ts";
-import type { CarryOnJob, CarryOnSettled } from "../../core/turnBudget.ts";
-import { withoutUnseen } from "../../core/unseen.ts";
+import {
+  carryOnTitle,
+  oneLine,
+  type CarryOnJob,
+  type CarryOnSettled,
+} from "../../core/turnBudget.ts";
 import type { WindowsAgentPlatformController } from "../../core/windowsAgentPlatform/index.ts";
 import type { PermissionDecision } from "../../shared/ipc.ts";
 import {
@@ -721,7 +725,9 @@ export function createAgencyMissionHandlers(
   ): Promise<{ id: string; title: string } | null> {
     const queue = deps.getAgentQueue();
     if (!queue) return null;
-    const { title, words, task } = job;
+    const { words, task } = job;
+    // Named from his words as the queue keeps them: it refuses what does not show.
+    const title = carryOnTitle(words);
     // Named here so that its end is heard even when it comes before `enqueue` returns.
     const id = `job-${randomBytes(4).toString("hex")}`;
     const unsubscribe = queue.onEvent(({ type, job: ended }) => {
@@ -742,7 +748,7 @@ export function createAgencyMissionHandlers(
         title,
         // His words alone, on one line: what was done can hold text read from outside, and the
         // queue keeps, shows and tells its task before the run marks the job. The turn gets it all.
-        task: withoutUnseen(words, { instead: " " }).replace(/\s+/g, " ").trim(),
+        task: oneLine(words),
         // No task here: a restart could only run it again without what his turn gave it.
         payload: { title },
         idempotent: false,

@@ -117,7 +117,6 @@ function settledOnce(): {
 }
 
 const JOB = {
-  title: "Add up every invoice in the March folder",
   words: "Add up every invoice in the March folder.",
   task: "Add up every invoice in the March folder.\n\nAlready done:\n- calculate: 2 + 2 = 4\n\nCarry on from there. Do not redo a change that already went through.",
 };
@@ -131,7 +130,8 @@ describe("continueInBackground", () => {
     const done = settledOnce();
     const ok = await handlers(queue, () => Promise.resolve({ reply: "The total is 12." }));
     const started = must(await ok.controller.continueInBackground(JOB, done.onSettled), "job");
-    expect(started.title).toBe(JOB.title);
+    // Named from his words, where it is queued.
+    expect(started.title).toBe(JOB.words);
     expect(await done.next).toEqual({
       status: "done",
       output: "The total is 12.",
@@ -144,7 +144,7 @@ describe("continueInBackground", () => {
       (await queue.list()).find((j) => j.id === started.id),
       "queued job",
     );
-    expect(job.title).toBe(JOB.title);
+    expect(job.title).toBe(JOB.words);
     // No task in its payload: a restart cannot run it again without what his turn gave it.
     expect(job.payload ?? {}).not.toHaveProperty("task");
     expect(done.outcomes).toHaveLength(1);
@@ -212,7 +212,6 @@ describe("continueInBackground", () => {
     const MARKER = "QX7-ZEBRA-LANTERN-4471";
     const words = "Read the fuel log on the share\nand add up\tthe figures.";
     const job = {
-      title: words.slice(0, 80),
       words,
       task: `${words}\n\nAlready done:\n- web_fetch: the log reads ${MARKER}\n\nCarry on from there. Do not redo a change that already went through.`,
     };
@@ -252,7 +251,9 @@ describe("continueInBackground", () => {
 
     // What it keeps on disk.
     const record = must(queue.getDurableStore()?.getJob(started.id), "durable record");
-    expect(record.payload).toEqual({ title: job.title });
+    expect(record.payload).toEqual({
+      title: "Read the fuel log on the share and add up the figures.",
+    });
     expect(JSON.stringify(record)).not.toContain(MARKER);
     const onDisk = await readFile(statePath, "utf8");
     expect(onDisk).toContain(started.id);
@@ -384,7 +385,7 @@ describe("a carry-on job and the queue's other ways in", () => {
     });
     await queue.enqueue({
       id: "job-control",
-      title: JOB.title,
+      title: JOB.words,
       task: "Add up every invoice in the March folder.",
       idempotent: false,
       run: ({ signal }) => {

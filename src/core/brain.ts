@@ -138,15 +138,17 @@ import {
   CARRY_ON_FAILED,
   type CarryOnJob,
   type CarryOnSettled,
+  carryOnTitle,
   createTurnBudget,
+  cutWhole,
   matchesCarryOn,
   OFFER_LAPSE_MS,
+  oneLine,
   type TurnBudget,
   type TurnBudgetLimits,
   WRAP_UP_LINES,
 } from "./turnBudget.ts";
 import { clipForTrace, type TracedCall, type TracedCheck, type TurnTrace } from "./trace.ts";
-import { withoutUnseen } from "./unseen.ts";
 import {
   applyTurnOutcomeHonesty,
   isDeterministicReadOnlyCacheDispatch,
@@ -508,15 +510,26 @@ function mergeTaint(a: TaintSnapshot, b: TaintSnapshot): TaintSnapshot {
   };
 }
 
+/** What was read includes text from outside: a page, a screen, a sound, the pulse, a server. */
+function readFromOutside(taint: TaintSnapshot): boolean {
+  return (
+    taint.readOutsideText ||
+    taint.nonPulseOutsideText ||
+    taint.visualTaint ||
+    taint.audioTaint ||
+    taint.contextPulseTaint ||
+    taint.mcpTaint ||
+    taint.untrustedLocalOnly
+  );
+}
+
 /**
  * A call of hers that ran, as one line of what was already done: the tool and what it said.
- * `withheld` (her turn read what is never written down) keeps only the tool, as the trace does.
+ * `withheld` (her turn read what is never written down, or text from outside) keeps only the
+ * tool: the job's turn reads that line as his message, and so as his to vouch for.
  */
 function doneLine(call: TracedCall, withheld: boolean): string {
-  const said = withheld
-    ? ""
-    : withoutUnseen(call.result, { instead: " " }).replace(/\s+/g, " ").trim();
-  const summary = said.length > 120 ? `${said.slice(0, 119)}…` : said;
+  const summary = withheld ? "" : cutWhole(oneLine(call.result), 120, "…");
   const failed = call.outcome === "failed" ? " (failed)" : "";
   return `- ${call.tool}${failed}${summary ? `: ${summary}` : ""}`;
 }
@@ -2258,9 +2271,11 @@ export class Brain {
     const meterBefore = this.deps.engine.meter();
     this.replyText = "";
     deps.learner?.busy();
-    // Only what the user wrote can vouch for a web address; an event's text cannot.
+    // Only what the user wrote can vouch for a web address; an event's text cannot, nor can
+    // what was done in the text of a job "carry on" started: only his words in it.
     if (!message.event) {
-      for (const url of message.text.match(/https?:\/\/[^\s<>"')\]]+/gi) ?? []) {
+      const vouched = this.continuationOf(message)?.ownerWords ?? message.text;
+      for (const url of vouched.match(/https?:\/\/[^\s<>"')\]]+/gi) ?? []) {
         this.learnAddress(url);
       }
     }
@@ -4048,7 +4063,9 @@ export class Brain {
           console.warn("[brain] the record of that reply could not be kept:", error);
         }
       }
-      const withheldFromJob = this.turnReadUnsaved;
+      // Judged as each turn ends, the offer's own turn last: once anything from outside was
+      // read, what a call said may hold it, so only the tool is named.
+      const withheldFromJob = this.turnReadUnsaved || readFromOutside(this.taintSnapshot());
       this.turnAsk?.done.push(
         ...this.tracedCalls
           .filter((call) => call.outcome === "done" || call.outcome === "failed")
@@ -4781,6 +4798,8 @@ export class Brain {
     if (
       signal.aborted ||
       wrapUpQueued ||
+      // A preview did nothing for real, so there is nothing to carry on from.
+      this.turnDryRun ||
       ask === null ||
       budget?.isStopped() !== true ||
       (budget.kind !== "spoken" && budget.kind !== "typed") ||
@@ -4827,7 +4846,7 @@ export class Brain {
     }
     // What his turn had read when she offered, and anything read since.
     const taint = mergeTaint(offer.taint, this.taintSnapshot());
-    const title = offer.words.slice(0, 80);
+    const title = carryOnTitle(offer.words);
     const job: { id: string | null; settled: boolean } = { id: null, settled: false };
     const onSettled = (outcome: CarryOnSettled): void => {
       job.settled = true;
@@ -4839,7 +4858,6 @@ export class Brain {
       started =
         (await this.deps.continueInBackground?.(
           {
-            title,
             words: offer.words,
             task: `${offer.words}\n\nAlready done:\n${offer.done}\n\nCarry on from there. Do not redo a change that already went through.`,
           },
@@ -4866,12 +4884,19 @@ export class Brain {
    * conversation since cleared that from this one), and carries his words.
    */
   private carryOverContinuation(message: QueuedMessage): void {
-    const taskId = message.taskId;
-    if (!taskId?.startsWith("queue:")) return;
-    const carried = this.continuations.get(taskId.slice("queue:".length));
+    const carried = this.continuationOf(message);
     if (!carried) return;
     this.latchTaint(carried.taint);
     message.ownerWords = carried.ownerWords;
+  }
+
+  /** What is kept for the turn of a background job "carry on" started, when this is one. */
+  private continuationOf(
+    message: QueuedMessage,
+  ): { ownerWords: string; taint: TaintSnapshot } | undefined {
+    const taskId = message.taskId;
+    if (!taskId?.startsWith("queue:")) return undefined;
+    return this.continuations.get(taskId.slice("queue:".length));
   }
 
   /** A job "carry on" started has ended: she is told how a finished or failed one went. */
@@ -4881,7 +4906,7 @@ export class Brain {
       outcome.status === "done"
         ? `The background job "${title}" is finished. What it found: ${outcome.output || "nothing was said"}`
         : `The background job "${title}" failed: ${outcome.error || "no reason was given"}`;
-    this.announce(report.replace(/\s+/g, " ").trim().slice(0, 300), {
+    this.announce(cutWhole(report.replace(/\s+/g, " ").trim(), 300), {
       outsideText: outcome.readOutsideText || taint.readOutsideText,
     });
   }
