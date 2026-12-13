@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import { createToolPresence, type ToolPresenceDeps } from "../src/core/workPresenceHost.ts";
+import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
+import {
+  createToolPresence,
+  presenceWindowExcluded,
+  type ToolPresenceDeps,
+} from "../src/core/workPresenceHost.ts";
 import type { WorkPresencePort, WorkTargetRequest } from "../src/shared/workPresence.ts";
 
 import { layoutOf, pwin } from "./helpers/presenceWindows.ts";
@@ -221,5 +226,42 @@ describe("subject and launch", () => {
     const { presence } = build({ getLayout, port: { show, canShow: () => true } });
     await presence.subject({ kind: "ide" });
     expect(show).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("presenceWindowExcluded", () => {
+  const OWN = ["Astra Navi", "astra-navi-desktop"];
+  const plain = pwin({ id: "k", app: "org.kde.kate", title: "notes.txt — Kate" });
+
+  it("lets an ordinary window through, with or without a policy", () => {
+    expect(presenceWindowExcluded(plain, OWN, null)).toBe(false);
+    expect(presenceWindowExcluded(plain, OWN, new ExclusionPolicy({ apps: ["gimp"] }))).toBe(false);
+  });
+
+  it("excludes her own windows, whatever the case of the app name", () => {
+    expect(presenceWindowExcluded(pwin({ id: "me", app: "ASTRA-NAVI-DESKTOP" }), OWN, null)).toBe(
+      true,
+    );
+    expect(presenceWindowExcluded(pwin({ id: "me2", app: "astra navi" }), OWN, null)).toBe(true);
+  });
+
+  it("excludes private and banking windows by their titles", () => {
+    const privateTab = pwin({ id: "p", app: "firefox", title: "Sign in - Private Browsing" });
+    const incognito = pwin({ id: "i", app: "chromium", title: "New Tab - Incognito" });
+    const bank = pwin({ id: "b", app: "firefox", title: "Online Banking - My Bank" });
+    for (const w of [privateTab, incognito, bank]) {
+      expect(presenceWindowExcluded(w, OWN, null), w.title).toBe(true);
+    }
+  });
+
+  it("excludes what the user's rules exclude", () => {
+    const policy = new ExclusionPolicy({ apps: ["org.kde.kate"] });
+    expect(presenceWindowExcluded(plain, OWN, policy)).toBe(true);
+  });
+
+  it("needs only a window's app and title", () => {
+    expect(presenceWindowExcluded({ app: "firefox", title: "Private Browsing" }, OWN, null)).toBe(
+      true,
+    );
   });
 });

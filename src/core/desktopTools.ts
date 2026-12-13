@@ -54,7 +54,12 @@ import { ShipEars, SHIP_EARS_RATE, trimSilence } from "./shipEars.ts";
 import type { Sight } from "./sight.ts";
 import { describeSomMarks } from "./som.ts";
 import { describeTimeline, type ScreenWatch } from "./watch.ts";
-import { mayHaveMoved, ownWindowRects, windowRectOf } from "./workPresenceHost.ts";
+import {
+  mayHaveMoved,
+  ownWindowRects,
+  presenceWindowExcluded,
+  windowRectOf,
+} from "./workPresenceHost.ts";
 import type { WorkTargetKind, WorkTargetOutcome } from "../shared/workPresence.ts";
 
 /**
@@ -670,7 +675,15 @@ export function createDesktopTools(
           }
           const activeWindow = windows.find((window) => window.active) ?? null;
           assertDesktopAntiCheat(`window:${input.action}`, target, activeWindow);
-          if (host.presence) {
+          const ownApps = services.ownApps ?? ["ai-chan-desktop"];
+          const excluded = presenceWindowExcluded(
+            target,
+            ownApps,
+            services.exclusionPolicy ?? null,
+          );
+          // Never toward a private, banking, excluded or her own window, and no layout query
+          // when nothing could move her.
+          if (host.presence?.canShow() && !excluded) {
             // The plain window list carries no geometry; the layout does.
             const placed = (await getLayout().catch(() => null))?.windows.find(
               (window) => window.id === target.id,

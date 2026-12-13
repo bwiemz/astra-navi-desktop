@@ -9,6 +9,7 @@ import {
   type Hands,
 } from "../src/core/hands.ts";
 import { createDesktopTools } from "../src/core/desktopTools.ts";
+import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
 import type { ToolPresence } from "../src/core/workPresenceHost.ts";
 import type { WorkTargetOutcome, WorkTargetRequest } from "../src/shared/workPresence.ts";
 import type { PlatformAdapter } from "../src/core/platform/adapter.ts";
@@ -836,6 +837,7 @@ describe("clicking on words she can see", () => {
       coverKate();
       const order: string[] = [];
       const presence: ToolPresence = {
+        canShow: () => true,
         target: async (req) => {
           order.push(`presence:${req.kind}`);
           return null;
@@ -880,6 +882,7 @@ describe("clicking on words she can see", () => {
           layoutOf([kate, konsole, game, moved ? { ...hers, ...corner } : herOver()]),
         );
         const presence: ToolPresence = {
+          canShow: () => true,
           target: async (req) => {
             if (req.kind === "look") moved = true;
             return req.kind === "look" ? outcome : null;
@@ -1474,6 +1477,7 @@ describe("telling where she is about to act", () => {
   ): { presence: ToolPresence; calls: WorkTargetRequest[] } {
     const calls: WorkTargetRequest[] = [];
     const presence: ToolPresence = {
+      canShow: () => true,
       target: async (req) => {
         calls.push(req);
         order.push(`presence:${req.kind}`);
@@ -1775,8 +1779,10 @@ describe("window tools telling where they act", () => {
     order: string[],
     calls: WorkTargetRequest[],
     outcome: WorkTargetOutcome | null = null,
+    extra: { exclusionPolicy?: ExclusionPolicy; canShow?: boolean } = {},
   ) {
     const presence: ToolPresence = {
+      canShow: () => extra.canShow ?? true,
       target: async (req) => {
         calls.push(req);
         order.push(`presence:${req.kind}`);
@@ -1810,6 +1816,7 @@ describe("window tools telling where they act", () => {
         hands: { controls: vi.fn(async () => ({ controls: [] })) } as unknown as Hands,
         ownApps: OWN,
         scriptDir: SCRIPTS,
+        ...(extra.exclusionPolicy ? { exclusionPolicy: extra.exclusionPolicy } : {}),
       },
     );
     return {
@@ -1876,6 +1883,36 @@ describe("window tools telling where they act", () => {
       expect(calls).toEqual([{ kind: "window", windowRect: KATE_RECT }]);
       expect(order).toEqual(["presence:window", "act"]);
     }
+  });
+
+  it("says nothing about a private, banking, excluded or her own window, with no layout query", async () => {
+    const privateTab = win({ id: "{p}", app: "firefox", title: "Sign in - Private Browsing" });
+    const bank = win({ id: "{b}", app: "chromium", title: "Online Banking - Some Bank" });
+    const gimp = win({ id: "{g}", app: "gimp", title: "Untitled - GIMP" });
+    const policy = new ExclusionPolicy({ apps: ["gimp"] });
+    for (const wanted of ["private browsing", "online banking", "gimp", "ai-chan-desktop"]) {
+      const calls: WorkTargetRequest[] = [];
+      const { windows } = desktopRig([], calls, null, { exclusionPolicy: policy });
+      desk.listWindows.mockResolvedValue([kate, privateTab, bank, gimp, hers]);
+      desk.desktopLayout.mockClear();
+      desk.actOnWindow.mockClear();
+      await windows.handler({ action: "minimize", window: wanted });
+      expect(calls, wanted).toEqual([]);
+      expect(desk.desktopLayout, wanted).not.toHaveBeenCalled();
+      // The action itself is not presence's to refuse.
+      expect(desk.actOnWindow, wanted).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("asks for no layout when presence cannot show anything", async () => {
+    const calls: WorkTargetRequest[] = [];
+    const { windows } = desktopRig([], calls, null, { canShow: false });
+    desk.listWindows.mockResolvedValue([kate, konsole, game, hers]);
+    desk.desktopLayout.mockClear();
+    await windows.handler({ action: "focus", window: "kate" });
+    expect(calls).toEqual([]);
+    expect(desk.desktopLayout).not.toHaveBeenCalled();
+    expect(desk.actOnWindow).toHaveBeenCalledTimes(1);
   });
 
   it("says nothing when no window matches", async () => {

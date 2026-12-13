@@ -37,6 +37,8 @@ function isBrowserClass(appClass: string): boolean {
 export type WorkSubject = { kind: "path"; path: string } | { kind: "ide" } | { kind: "browser" };
 
 export interface ToolPresence {
+  /** Cheap, no waiting: false when nothing a tool says could move her (away, setting, no app). */
+  canShow(): boolean;
   /** The port's answer, or null when nothing was sent or it failed. */
   target(req: WorkTargetRequest): Promise<WorkTargetOutcome | null>;
   subject(s: WorkSubject): Promise<void>;
@@ -94,6 +96,7 @@ export function createToolPresence(deps: ToolPresenceDeps): ToolPresence {
   }
 
   return {
+    canShow: mayShow,
     target,
     async subject(s) {
       try {
@@ -141,7 +144,7 @@ export function createToolPresence(deps: ToolPresenceDeps): ToolPresence {
  * Titles are read here to decide and go no further.
  */
 export function presenceWindowExcluded(
-  w: WindowDetail,
+  w: Pick<WindowDetail, "app" | "title">,
   ownApps: readonly string[],
   policy: ExclusionPolicy | null,
 ): boolean {

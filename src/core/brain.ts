@@ -4796,7 +4796,16 @@ export class Brain {
           }
         : {}),
       ideClients: () => this.deps.directHands?.ide?.ideBridge?.listClients() ?? [],
-      isExcluded: (w) => presenceWindowExcluded(w, ownApps, this.exclusionPolicy),
+      // The same rules, looked up the same way, as the turn's own exclusion check.
+      isExcluded: (w) =>
+        presenceWindowExcluded(
+          w,
+          ownApps,
+          this.exclusionPolicy ??
+            this.deps.memory?.getExclusionPolicy?.() ??
+            this.deps.engine.getExclusionPolicy?.() ??
+            null,
+        ),
       turnSignal: () => this.presenceTurn.signal,
     });
     return this.toolPresenceMember;

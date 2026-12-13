@@ -12,6 +12,7 @@ import { ConfigStore } from "../src/core/config.ts";
 import type { DesktopLayout } from "../src/core/desktop.ts";
 import type { LocalEngine } from "../src/core/engine.ts";
 import type { EnvironmentFacts } from "../src/core/environment.ts";
+import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { TOOLS } from "../src/core/permissions.ts";
 import type { PlatformAdapter } from "../src/core/platform/adapter.ts";
@@ -23,6 +24,7 @@ type Handler = { handler(input: unknown): Promise<string> };
 
 interface Rig {
   brain: Brain;
+  memory: MemoryStore;
   events: BrainEvent[];
   show: ReturnType<typeof vi.fn>;
   layout: ReturnType<typeof vi.fn>;
@@ -89,9 +91,10 @@ async function rig(dir: string): Promise<Rig> {
   const layout = vi.fn(() => Promise.resolve(layoutResult));
   const show = vi.fn(() => Promise.resolve("ready" as const));
   const presence = { canShow: () => true, show } as unknown as WorkPresencePort;
+  const memory = new MemoryStore(join(dir, "memory.json"));
   const brain = new Brain({
     config,
-    memory: new MemoryStore(join(dir, "memory.json")),
+    memory,
     environment,
     engine: engine as unknown as LocalEngine,
     historyFile: join(dir, "conversation.json"),
@@ -113,7 +116,7 @@ async function rig(dir: string): Promise<Rig> {
     emit: (event) => events.push(event),
   });
   made.push(brain);
-  return { brain, events, show, layout, file, script };
+  return { brain, memory, events, show, layout, file, script };
 }
 
 const NEEDS_ASKING = { command: "touch /nonexistent-ai-chan-test/marker", why: "a trial" };
@@ -162,6 +165,15 @@ describe("presence in a queued background job", () => {
     await readFileIn(r, "queue:job-1");
     await readFileIn(r);
     expect(r.show).toHaveBeenCalledTimes(1);
+  });
+
+  it("I2: never goes to a window the memory's exclusion rules cover, set after she started", async () => {
+    const r = await rig(dir);
+    // The brain was built with no rules; they arrive later, as the runtime sets them.
+    r.memory.setExclusionPolicy(new ExclusionPolicy({ apps: ["code"] }));
+    expect(await readFileIn(r)).toContain("hello");
+    expect(r.layout).toHaveBeenCalledTimes(1);
+    expect(r.show).not.toHaveBeenCalled();
   });
 
   it("still asks the user to approve inside a queued job: it is not an away turn", async () => {
