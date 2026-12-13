@@ -439,3 +439,45 @@ export function awayAfterCue(
   if (cue.phase === "done" || cue.phase === "return" || cue.phase === "home") return false;
   return cue.targetId !== null ? true : away;
 }
+
+/** RB46: the renderer opens her folded balloon above her by this long after `return` at most. */
+export const BALLOON_FOLD_CAP_MS = 4000;
+
+/**
+ * RB45: whether her balloon is wanted below her after a cue. A visit's cue (non-null `targetId`)
+ * says so with `balloonBelow`, `home` wants it above, and every other cue leaves it as it was.
+ */
+export function balloonBelowAfterCue(
+  wanted: boolean,
+  cue: Pick<StageWorkPresence, "phase" | "targetId" | "balloonBelow">,
+): boolean {
+  if (cue.targetId !== null) return cue.balloonBelow === true;
+  return cue.phase === "home" ? false : wanted;
+}
+
+/**
+ * RB45: the side her body is drawn on follows what is wanted only while her window is really
+ * compact, where the top and the bottom of it are the same place; otherwise it waits.
+ */
+export function balloonBelowNow(applied: boolean, wanted: boolean, compact: boolean): boolean {
+  return compact ? wanted : applied;
+}
+
+/**
+ * RB46: what a cue, or the renderer's own cap, does to her balloon's fold for the flight home
+ * after a visit with it below her: it starts at `return` when the balloon opens below her, a new
+ * visit's cue calls it off, and `home` or the cap lets her balloon open above her.
+ */
+export type BalloonFold = "start" | "release" | "cancel" | "keep";
+
+export function balloonFoldStep(
+  folding: boolean,
+  belowApplied: boolean,
+  event: Pick<StageWorkPresence, "phase" | "targetId"> | "cap",
+): BalloonFold {
+  if (event === "cap") return folding ? "release" : "keep";
+  if (event.targetId !== null) return folding ? "cancel" : "keep";
+  if (event.phase === "return") return belowApplied ? "start" : "keep";
+  if (event.phase === "home") return folding ? "release" : "keep";
+  return "keep";
+}

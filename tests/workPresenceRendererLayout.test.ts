@@ -74,6 +74,31 @@ function layout(companion: CompanionPage): unknown {
   return companion.calls("window:layout").at(-1)?.args[0];
 }
 
+/** The corner her window was last asked to keep as it resizes (RB45). */
+function anchor(companion: CompanionPage): unknown {
+  return companion.calls("window:layout").at(-1)?.args[1];
+}
+
+/** Her window as the app has sized it: the harness's window does not resize on its own. */
+async function windowIs(
+  companion: CompanionPage,
+  size: { width: number; height: number },
+): Promise<void> {
+  const page = companion.window as unknown as {
+    happyDOM: { setViewport(viewport: { width: number; height: number }): void };
+  };
+  page.happyDOM.setViewport(size);
+  await companion.settle();
+}
+
+/** Her body is drawn at the top of her window: her balloon opens below her (RB45). */
+function drawnAtTop(companion: CompanionPage): boolean {
+  return companion.document.body.dataset["balloonBelow"] === "true";
+}
+
+const COMPACT = { width: 280, height: 430 };
+const GROWN = { width: 440, height: 820 };
+
 function reports(companion: CompanionPage): StageUiOpenState[] {
   return companion.calls("stage:ui-open-state").map((call) => call.args[0] as StageUiOpenState);
 }
@@ -211,5 +236,106 @@ describe("her window while she works away from home", () => {
     for (let i = 1; i < states.length; i += 1) {
       expect(states[i]).not.toEqual(states[i - 1]);
     }
+  }, testLimit(30_000));
+});
+
+describe("her balloon below her at a spot near the top (RB45, RB46)", () => {
+  const BELOW = { targetId: "t-top", kind: "press" as const, balloonBelow: true };
+
+  it("moves her body up only once her window is compact, and grows downward at 'done'", async () => {
+    const companion = await open();
+    await brain(companion, { type: "status", state: "thinking", spoken: false, initiated: false });
+    expect(layout(companion)).toBe("balloon");
+    await windowIs(companion, GROWN);
+
+    await presence(companion, cue("travel", BELOW));
+    // Her window shrinks about its bottom, where her body is still drawn.
+    expect(layout(companion)).toBe("compact");
+    expect(anchor(companion)).toBe("bottom");
+    expect(drawnAtTop(companion)).toBe(false);
+    await windowIs(companion, COMPACT);
+    expect(drawnAtTop(companion)).toBe(true);
+    // The page's CSS draws her at the top and opens the balloon downward. (happy-dom leaves a
+    // `var()` inside `calc()` unresolved, so the balloon's exact `top` is not read here.)
+    const stageWrap = companion.window.getComputedStyle(companion.byId("stage-wrap"));
+    expect(stageWrap.top).toBe("0px");
+    expect(stageWrap.bottom).toBe("auto");
+    const panel = companion.window.getComputedStyle(companion.byId("balloon"));
+    expect(panel.bottom).toBe("auto");
+    expect(panel.transformOrigin).toBe("70% 0%");
+
+    await brain(companion, { type: "text", delta: "I pressed it." });
+    for (const phase of ["arrive", "reach", "work"] as const) {
+      await presence(companion, cue(phase, BELOW));
+    }
+    expect(layout(companion)).toBe("compact");
+    await brain(companion, { type: "reply-end" });
+    await presence(companion, cue("done"));
+    expect(balloonShown(companion)).toBe(true);
+    expect(layout(companion)).toBe("balloon");
+    expect(anchor(companion)).toBe("top");
+    await windowIs(companion, GROWN);
+    expect(drawnAtTop(companion)).toBe(true);
+  }, testLimit(30_000));
+
+  it("folds her balloon for the flight home, and opens it above her at 'home'", async () => {
+    const companion = await open();
+    await windowIs(companion, COMPACT);
+    await presence(companion, cue("travel", BELOW));
+    expect(drawnAtTop(companion)).toBe(true);
+    await brain(companion, { type: "status", state: "thinking", spoken: false, initiated: false });
+    await brain(companion, { type: "text", delta: "Done there." });
+    await presence(companion, cue("done"));
+    expect(anchor(companion)).toBe("top");
+    await windowIs(companion, GROWN);
+
+    await presence(companion, cue("return"));
+    // Held for the flight, and her window shrinks about its top, where her body is drawn.
+    expect(balloonShown(companion)).toBe(false);
+    expect(layout(companion)).toBe("compact");
+    expect(anchor(companion)).toBe("top");
+    await windowIs(companion, COMPACT);
+    expect(drawnAtTop(companion)).toBe(true);
+
+    await presence(companion, cue("home"));
+    expect(drawnAtTop(companion)).toBe(false);
+    expect(balloonShown(companion)).toBe(true);
+    expect(layout(companion)).toBe("balloon");
+    expect(anchor(companion)).toBe("bottom");
+    await companion.until(() => companion.text("reply").includes("Done there."), "the reply");
+  }, testLimit(30_000));
+
+  it("a new visit during the fold calls it off and takes over", async () => {
+    const companion = await open();
+    await windowIs(companion, COMPACT);
+    await presence(companion, cue("travel", BELOW));
+    await brain(companion, { type: "status", state: "thinking", spoken: false, initiated: false });
+    await presence(companion, cue("done"));
+    await presence(companion, cue("return"));
+    expect(balloonShown(companion)).toBe(false);
+
+    // An above visit: her window is compact, so her body goes back to the bottom at once.
+    await presence(companion, cue("travel", { targetId: "t-low", kind: "type" }));
+    expect(drawnAtTop(companion)).toBe(false);
+    expect(balloonShown(companion)).toBe(false);
+    await presence(companion, cue("done"));
+    expect(balloonShown(companion)).toBe(true);
+    expect(layout(companion)).toBe("balloon");
+    expect(anchor(companion)).toBe("bottom");
+  }, testLimit(30_000));
+
+  it("leaves a visit with her balloon above her as it was: it opens at 'done' and rides home", async () => {
+    const companion = await open();
+    await windowIs(companion, COMPACT);
+    await presence(companion, cue("travel", { targetId: "t-low", kind: "type" }));
+    expect(drawnAtTop(companion)).toBe(false);
+    await brain(companion, { type: "status", state: "thinking", spoken: false, initiated: false });
+    await presence(companion, cue("done"));
+    expect(anchor(companion)).toBe("bottom");
+    const asked = companion.calls("window:layout").length;
+    await presence(companion, cue("return"));
+    expect(balloonShown(companion)).toBe(true);
+    expect(companion.calls("window:layout")).toHaveLength(asked);
+    for (const call of companion.calls("window:layout")) expect(call.args[1]).toBe("bottom");
   }, testLimit(30_000));
 });

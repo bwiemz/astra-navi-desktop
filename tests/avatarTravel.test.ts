@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   awayAfterCue,
+  BALLOON_FOLD_CAP_MS,
+  balloonBelowAfterCue,
+  balloonBelowNow,
+  balloonFoldStep,
   computeTravelPose,
   computeWorkArms,
   TRAVEL_FADE_SEC,
@@ -458,5 +462,55 @@ describe("awayAfterCue (RB21)", () => {
     expect(awayAfterCue(false, cue("done"))).toBe(false);
     // ...and a datapad shown in place mid-visit does not end the visit either.
     expect(awayAfterCue(true, cue("work", { kind: "datapad" }))).toBe(true);
+  });
+});
+
+describe("her balloon below her at a spot near the top (RB45, RB46)", () => {
+  const below = { targetId: "t-1", kind: "press" as const, balloonBelow: true };
+  const above = { targetId: "t-2", kind: "press" as const };
+
+  it("wants it below from a below visit's cues, above from any other visit's cues and from home", () => {
+    expect(balloonBelowAfterCue(false, cue("travel", below))).toBe(true);
+    for (const phase of ["arrive", "reach", "work", "look"] as const) {
+      expect(balloonBelowAfterCue(true, cue(phase, below))).toBe(true);
+      expect(balloonBelowAfterCue(true, cue(phase, above))).toBe(false);
+    }
+    expect(balloonBelowAfterCue(true, cue("home"))).toBe(false);
+    // `done`, `return` and work shown in place leave it as it was.
+    for (const wanted of [true, false]) {
+      expect(balloonBelowAfterCue(wanted, cue("done"))).toBe(wanted);
+      expect(balloonBelowAfterCue(wanted, cue("return"))).toBe(wanted);
+      expect(balloonBelowAfterCue(wanted, cue("work", { kind: "datapad" }))).toBe(wanted);
+    }
+  });
+
+  it("moves her body to the wanted side only while her window is really compact", () => {
+    expect(balloonBelowNow(false, true, true)).toBe(true);
+    expect(balloonBelowNow(true, false, true)).toBe(false);
+    expect(balloonBelowNow(false, true, false)).toBe(false);
+    expect(balloonBelowNow(true, false, false)).toBe(true);
+  });
+
+  it("folds her balloon at return only when it opens below her", () => {
+    expect(balloonFoldStep(false, true, cue("return"))).toBe("start");
+    expect(balloonFoldStep(false, false, cue("return"))).toBe("keep");
+    expect(balloonFoldStep(false, true, cue("done"))).toBe("keep");
+  });
+
+  it("lets it open above her at home or at the renderer's own 4,000 ms cap", () => {
+    expect(BALLOON_FOLD_CAP_MS).toBe(4000);
+    expect(balloonFoldStep(true, true, cue("home"))).toBe("release");
+    expect(balloonFoldStep(true, true, "cap")).toBe("release");
+    // Nothing is folded: nothing to let go of.
+    expect(balloonFoldStep(false, true, cue("home"))).toBe("keep");
+    expect(balloonFoldStep(false, true, "cap")).toBe("keep");
+    // Work shown in place while she flies home keeps it folded.
+    expect(balloonFoldStep(true, true, cue("work", { kind: "datapad" }))).toBe("keep");
+  });
+
+  it("a new visit's cue during the fold calls it off", () => {
+    expect(balloonFoldStep(true, true, cue("travel", above))).toBe("cancel");
+    expect(balloonFoldStep(true, true, cue("travel", below))).toBe("cancel");
+    expect(balloonFoldStep(false, true, cue("travel", below))).toBe("keep");
   });
 });

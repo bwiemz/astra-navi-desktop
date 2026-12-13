@@ -86,7 +86,13 @@ import {
   Stage,
   type StageCompanionStateEnums,
 } from "./stage.ts";
-import { awayAfterCue } from "./avatarTravel.ts";
+import {
+  awayAfterCue,
+  BALLOON_FOLD_CAP_MS,
+  balloonBelowAfterCue,
+  balloonBelowNow,
+  balloonFoldStep,
+} from "./avatarTravel.ts";
 import type { StageUiOpenState, StageWorkPresence } from "../../shared/workPresence.ts";
 import { UserAttention } from "./userAttention.ts";
 import { VoiceIO } from "./voice.ts";
@@ -398,11 +404,38 @@ let workingAway = false;
 /** Her balloon had something to show while she was away: it opens where she is at `done`. */
 let balloonHeld = false;
 let reportedUiOpen: StageUiOpenState | null = null;
+/** The CSS `--stage-height`: her body's box, and her window's height while compact. */
+const STAGE_HEIGHT_PX = 430;
+/** RB45: the app wants her balloon below her at this visit spot; `home` wants it above again. */
+let balloonBelowWanted = false;
+/** RB46: after a visit with her balloon below her, it stays folded until `home` or the cap. */
+let foldingHome = false;
+let foldTimer: number | null = null;
 
 /** Away, her reply waits; an approval question never does, as her turn waits on his answer. */
 function holdingBalloon(): boolean {
-  return workingAway && permissionQueue.length === 0;
+  return (workingAway || foldingHome) && permissionQueue.length === 0;
 }
+
+/** RB45: her body is drawn at the top of her window, and her balloon opens below her. */
+function balloonBelowApplied(): boolean {
+  return document.body.dataset["balloonBelow"] === "true";
+}
+
+/**
+ * RB45: her body changes side only while her window is really compact (its size, and no larger
+ * size asked for since), where the top and the bottom of it are the same place.
+ */
+function syncBalloonSide(): void {
+  const compact =
+    (layout === null || layout === "compact") && window.innerHeight <= STAGE_HEIGHT_PX + 1;
+  if (balloonBelowNow(balloonBelowApplied(), balloonBelowWanted, compact)) {
+    document.body.dataset["balloonBelow"] = "true";
+  } else {
+    delete document.body.dataset["balloonBelow"];
+  }
+}
+window.addEventListener("resize", syncBalloonSide);
 
 function updateLayout(): void {
   if (holdingBalloon() && !balloon.hidden) {
@@ -429,9 +462,11 @@ function updateLayout(): void {
     floating ? `${askForm.offsetHeight + 24}px` : "0px",
   );
   reportUiOpen();
+  // Before asking for a new size: the request names the corner her body is drawn at.
+  syncBalloonSide();
   if (wanted === layout) return;
   layout = wanted;
-  bridge.setLayout(wanted);
+  bridge.setLayout(wanted, balloonBelowApplied() ? "top" : "bottom");
 }
 
 /** What he can see open; in avatar-only mode none of them shows (style.css hides them). */
@@ -458,12 +493,21 @@ function reportUiOpen(force = false): void {
   bridge.reportUiOpenState?.(state);
 }
 
-/** A work-presence cue: away from a visit's first cue; what she held back opens when it ends. */
+/**
+ * A work-presence cue: away from a visit's first cue; what she held back opens when it ends.
+ * After a visit with her balloon below her, it stays folded for the flight home (RB46).
+ */
 function onWorkPresenceCue(msg: StageWorkPresence): void {
   const wasAway = workingAway;
   const before = reportedUiOpen;
   workingAway = awayAfterCue(workingAway, msg);
-  if (wasAway && !workingAway && balloonHeld) {
+  balloonBelowWanted = balloonBelowAfterCue(balloonBelowWanted, msg);
+  const fold = balloonFoldStep(foldingHome, balloonBelowApplied(), msg);
+  if (fold === "start") startFold();
+  else if (fold === "cancel") stopFold();
+  if (fold === "release") {
+    releaseFold();
+  } else if (wasAway && !workingAway && balloonHeld && !foldingHome) {
     balloonHeld = false;
     if (liveHasContent()) showBalloon();
   }
@@ -472,6 +516,37 @@ function onWorkPresenceCue(msg: StageWorkPresence): void {
   // open balloon then, even when nothing changed.
   if (msg.phase === "done" && uiOpenState().balloonOpen && reportedUiOpen === before) {
     reportUiOpen(true);
+  }
+}
+
+/** RB46: folds her balloon for the flight home, until `home` or the renderer's own cap. */
+function startFold(): void {
+  stopFold();
+  foldingHome = true;
+  foldTimer = window.setTimeout(() => {
+    foldTimer = null;
+    if (balloonFoldStep(foldingHome, balloonBelowApplied(), "cap") !== "release") return;
+    releaseFold();
+    updateLayout();
+  }, BALLOON_FOLD_CAP_MS);
+}
+
+function stopFold(): void {
+  foldingHome = false;
+  if (foldTimer !== null) {
+    window.clearTimeout(foldTimer);
+    foldTimer = null;
+  }
+}
+
+/** RB46: she has landed: her body goes back to the bottom, and what was held opens above her. */
+function releaseFold(): void {
+  stopFold();
+  balloonBelowWanted = false;
+  syncBalloonSide();
+  if (balloonHeld) {
+    balloonHeld = false;
+    if (liveHasContent()) showBalloon();
   }
 }
 
