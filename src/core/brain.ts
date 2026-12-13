@@ -72,7 +72,7 @@ import {
   type MemoryStore,
   type ProvenanceClass,
 } from "./memory.ts";
-import { OWNER_MESSAGES_KEPT, ownerWordsOf } from "./memoryProvenance.ts";
+import { OWNER_MESSAGES_KEPT, carriesFiles, ownerWordsOf } from "./memoryProvenance.ts";
 import type { MemoryConnectorManager } from "./memoryConnectors/index.ts";
 import { EscalationRefusedError } from "./cascade.ts";
 import { MoodStream } from "./moodStream.ts";
@@ -5210,7 +5210,9 @@ export class Brain {
       dryRun ||
       this.offerClock() - offer.endedAt > OFFER_LAPSE_MS ||
       // His words alone: cutting in on the offer line, or pointing as he says "do it", adds text.
-      !matchesCarryOn(ownerWordsOf(message.text), this.herName())
+      !matchesCarryOn(ownerWordsOf(message.text), this.herName()) ||
+      // Files sent with it are for her to read: the job would go on without them.
+      carriesFiles(message.text)
     ) {
       return false;
     }

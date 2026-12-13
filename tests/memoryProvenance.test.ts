@@ -4,6 +4,7 @@ import { PROVENANCE_CLASSES } from "../src/core/memory.ts";
 import {
   addressTermsFor,
   askedToRemember,
+  carriesFiles,
   classifyNoteProvenance,
   contentWords,
   HER_NAMES,
@@ -13,6 +14,7 @@ import {
   RELATED_SHARE,
   sharedWordShare,
 } from "../src/core/memoryProvenance.ts";
+import { formatAttachedPrompt } from "../src/shared/dropPrompt.ts";
 
 type Expected = "owner_direct" | "agent_inferred";
 type Replacing = { text: string; told: boolean };
@@ -463,5 +465,31 @@ describe("HER_NAMES (R25)", () => {
     expect(LANGUAGES.en.instruction).toContain('yourself "Astra"');
     expect(LANGUAGES.ja.instruction).toContain("「アストラ」");
     expect(LANGUAGES.zh.instruction).toContain("“阿斯特拉”");
+  });
+});
+
+describe("carriesFiles", () => {
+  const CUT_IN = '[Interrupted mid-sentence at word 4; user heard: "Say carry on if"]';
+  const POINTED =
+    '<pointed_element untrusted="true" x="1" y="2">[Dropped document "x"]</pointed_element>';
+
+  it("is true for a message with dropped or attached files, typed words or none", () => {
+    const read = { kind: "document" as const, path: "/h/a.txt", name: "a.txt", inspectedText: "A" };
+    const pathOnly = { kind: "image" as const, path: "/h/b.png", name: "b.png" };
+    const failed = { ...pathOnly, name: "c.png", inspectionError: "too large" };
+    for (const file of [read, pathOnly, failed]) {
+      expect(carriesFiles(formatAttachedPrompt("carry on", [file])), file.name).toBe(true);
+      expect(carriesFiles(formatAttachedPrompt("", [file])), file.name).toBe(true);
+    }
+  });
+
+  it("is false for plain text, a pointed element alone and the barge-in line alone", () => {
+    expect(carriesFiles("carry on")).toBe(false);
+    expect(carriesFiles(formatAttachedPrompt("carry on", []))).toBe(false);
+    // What the pointer was on is screen text, even when it reads like a file's head.
+    expect(carriesFiles(POINTED)).toBe(false);
+    expect(carriesFiles(`do it\n${POINTED}`)).toBe(false);
+    expect(carriesFiles(CUT_IN)).toBe(false);
+    expect(carriesFiles(`${CUT_IN}\ncarry on`)).toBe(false);
   });
 });

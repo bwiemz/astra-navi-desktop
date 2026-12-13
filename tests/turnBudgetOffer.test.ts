@@ -880,6 +880,60 @@ describe("carry on", () => {
     await brain.dispose();
   });
 
+  it("carry on sent with a file is put to her with the file, and the offer goes", async () => {
+    // One dropped and read, one attached by its path alone: either way the message carries it.
+    const files = [
+      {
+        file: {
+          kind: "document" as const,
+          path: join(dir, "april.txt"),
+          name: "april.txt",
+          inspectedText: "April invoices: QZ-FILE-58",
+        },
+        seen: "QZ-FILE-58",
+      },
+      {
+        file: { kind: "document" as const, path: join(dir, "may.txt"), name: "may.txt" },
+        seen: join(dir, "may.txt"),
+      },
+    ];
+    const { brain, events, prompts, script, clock, started } = await rig(dir);
+    const stop = (): void => {
+      script.reply = (prompt) => obeyTheDecline(prompt, clock, DEFAULT_TURN_BUDGETS.typed);
+    };
+    for (const { file, seen } of files) {
+      stop();
+      brain.send(WORDS);
+      await brain.whenIdle();
+      expect(replies(events).at(-1)).toContain(BUDGET_OFFER_LINE);
+      script.reply = (prompt) => prompt.say("[[neutral]] I have the file, Captain.");
+      const before = prompts.length;
+      brain.send(formatAttachedPrompt("carry on", [file]));
+      await brain.whenIdle();
+      // An ordinary turn, with the file in it: a job would have gone on without it.
+      expect(started, file.name).toHaveLength(0);
+      expect(prompts, file.name).toHaveLength(before + 1);
+      expect(prompts.at(-1)?.text, file.name).toContain(seen);
+      expect(prompts.at(-1)?.text, file.name).toContain("carry on");
+      expect(replies(events).at(-1), file.name).toBe("I have the file, Captain.");
+      // It was his next message, so the offer went with it.
+      brain.send("carry on");
+      await brain.whenIdle();
+      expect(started, file.name).toHaveLength(0);
+      expect(prompts, file.name).toHaveLength(before + 2);
+    }
+
+    // The control: "carry on" alone takes up the offer.
+    stop();
+    brain.send(WORDS);
+    await brain.whenIdle();
+    brain.send("carry on");
+    await brain.whenIdle();
+    expect(started.map((s) => s.job.words)).toEqual([WORDS]);
+    expect(replies(events).at(-1)).toBe(CARRY_ON_CONFIRMATION);
+    await brain.dispose();
+  });
+
   it("a typed carry on still takes it up, and anything else is put to her as usual", async () => {
     const { brain, events, prompts, script, clock, started } = await rig(dir);
     script.reply = (prompt) => obeyTheDecline(prompt, clock, DEFAULT_TURN_BUDGETS.typed);
