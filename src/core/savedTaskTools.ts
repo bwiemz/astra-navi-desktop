@@ -191,6 +191,12 @@ export function checkSaveDraft(
       `a saved task can have at most ${MAX_BLANKS} blanks, and this has ${blanks.length}.`,
     );
   }
+  const squash = (text: string): string => text.toLowerCase().replace(/[\s_-]+/g, "");
+  if (blanks.some((p) => squash(p.name) === squash(name))) {
+    return refuse(
+      `the name "${name}" is a blank's name. Name the job the way he would ask for it, like "Tidy Downloads".`,
+    );
+  }
   const declared = new Set<string>();
   for (const p of blanks) {
     if (!BLANK_NAME.test(p.name) || p.name.length > 60 || FORBIDDEN_PARAM_NAMES.has(p.name)) {
@@ -284,6 +290,16 @@ export interface SaveTaskToolDeps {
 }
 
 /**
+ * Required arguments a tool's own handler fills in when they are absent, so a draft may
+ * leave them out. Read from the handlers: `run_command` shows `input.why || "Running a
+ * command"`. Every other required argument of an own-machine tool (`remote.action`,
+ * `read_file.path`) is used as given, and a draft without it would fail on every re-run.
+ */
+const TOOL_FILLS_ITSELF: Readonly<Record<string, ReadonlySet<string>>> = {
+  [TOOLS.runCommand]: new Set(["why"]),
+};
+
+/**
  * Whether each step's arguments fit that tool's own parameter schema, with every `{{blank}}`
  * filled by its example (or a stand-in of its declared type). Without this a draft can carry
  * a key the tool ignores or a number where text belongs, and only fail when it is re-run.
@@ -322,8 +338,14 @@ export function checkStepArguments(
       const m = /^params\.([^:]+): (.*)$/.exec(error);
       const key = m?.[1] ?? "";
       const what = m?.[2] ?? error;
-      // A missing argument is not refused here: the tool fills its own default, as before.
-      if (what.startsWith("required parameter is missing")) continue;
+      if (what.startsWith("required parameter is missing")) {
+        // Only an argument the tool's own handler fills in when it is absent may be left out.
+        if (TOOL_FILLS_ITSELF[step.tool]?.has(key)) continue;
+        return {
+          ok: false,
+          reason: `step ${i + 1} (${step.tool}) is missing "${key}", which ${step.tool} needs.`,
+        };
+      }
       if (what.startsWith("unknown parameter")) {
         return {
           ok: false,
@@ -469,14 +491,22 @@ async function runListings(
   values: Record<string, BlankValue>,
 ): Promise<string[]> {
   const changing = wf.steps.filter((s) => deriveStepPreview(s) !== null);
-  if (changing.length === 0) return ["Nothing in it changes anything."];
+  const original = await deps.runner
+    .previewSpec(wf, values, { policyContext: deps.policyContext })
+    .catch(() => null);
+  if (changing.length === 0) {
+    // A step that could not be checked might still change something; never say it does not.
+    const unchecked = original === null || original.steps.some((p) => !p.ok);
+    return [
+      unchecked
+        ? "Some steps could not be checked, so read each command."
+        : "Nothing in it changes anything.",
+    ];
+  }
   const { spec, previewOf } = buildPreviewWorkflow(wf);
   const notes: string[] = [];
   const items: PreviewSummaryItem[] = [];
   const exactOf = new Map<string, string>();
-  const original = await deps.runner
-    .previewSpec(wf, values, { policyContext: deps.policyContext })
-    .catch(() => null);
   original?.steps.forEach((p) => {
     if (p.exactAction) exactOf.set(p.stepId, p.exactAction);
   });
@@ -538,7 +568,11 @@ export function createSaveTaskTool(
       params: {
         type: "object",
         properties: {
-          name: { type: "string", description: "A short name for the task." },
+          name: {
+            type: "string",
+            description:
+              'What the job is, the way he would ask for it (e.g. "Tidy Downloads"); never a blank\'s name.',
+          },
           description: {
             type: "string",
             description: "What it does, in his words, so you can recognise 'do that again'.",

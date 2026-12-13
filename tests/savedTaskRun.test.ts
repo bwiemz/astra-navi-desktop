@@ -8,10 +8,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createFleetTools } from "../src/core/fleetTools.ts";
+import { looksLikeFailedResult } from "../src/core/agentTools.ts";
 import { createTools, guarded, type ToolHost } from "../src/core/agentTools.ts";
 import { type PolicyContext } from "../src/core/permissions.ts";
 import { SavedTaskJournal, type LatchState } from "../src/core/savedTaskJournal.ts";
 import {
+  describeSavedTaskFailure,
   describeSavedTaskRun,
   runSavedTask,
   type RunSavedTaskDeps,
@@ -574,5 +576,47 @@ describe("describeSavedTaskRun", () => {
     const text = describeSavedTaskRun(spec(60), result(steps));
     expect(text.length).toBeLessThanOrEqual(1500);
     expect(text).toMatch(/…and \d+ more steps\.$/);
+  });
+});
+
+describe("a failing check stops the task, and he is told so (N6)", () => {
+  async function checkThenDelete(): Promise<WorkflowSpec> {
+    did("run_command", { command: "df -h" }, OUTSIDE);
+    return saveTask(
+      cleanup({
+        name: "Check then clean",
+        steps: [
+          { tool: "run_command", args: { command: "df -h '{{folder}}'" } },
+          { tool: "run_command", args: { command: "find '{{folder}}' -name '*.tmp' -delete" } },
+        ],
+      }),
+    );
+  }
+
+  it("lists every step in order and marks the one that only looks", async () => {
+    const wf = await checkThenDelete();
+    await runSavedTask(wf, { folder }, deps());
+    const detail = asks.find((a) => a.title.startsWith("Run "))?.detail ?? "";
+    const check = detail.indexOf("df -h");
+    const del = detail.indexOf("-delete");
+    expect(check).toBeGreaterThan(-1);
+    expect(del).toBeGreaterThan(check);
+    expect(detail).toContain("(only looks; if it fails, the task stops here)");
+    // Only the check carries the marker.
+    expect(detail.match(/only looks/g)).toHaveLength(1);
+    expect(detail).toMatch(/3 items/);
+  });
+
+  it("names the failed step and the one that did not run, and still reads as failed", async () => {
+    const wf = await checkThenDelete();
+    failOn = "df -h";
+    const out = await runSavedTask(wf, { folder }, deps());
+    if (!out.ran) throw new Error("expected a run");
+    expect(out.result.ok).toBe(false);
+    const text = describeSavedTaskFailure(wf, { folder }, out.result);
+    expect(text).toMatch(/^That failed at step 1 of 2 \(run_command: df -h /);
+    expect(text).toMatch(/: it broke\. Not run: step 2 \(run_command: find /);
+    expect(looksLikeFailedResult(text)).toBe(true);
+    expect(deletions()).toHaveLength(0);
   });
 });

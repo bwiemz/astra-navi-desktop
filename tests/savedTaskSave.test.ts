@@ -450,6 +450,42 @@ describe("checkSaveDraft", () => {
     });
   });
 
+  describe("several -delete: the -o reason does not apply (N9)", () => {
+    it("falls through to the unpreviewable-delete hint, not the -o reason", () => {
+      const reason = reasonOf(
+        cmdDraft(
+          "find '{{folder}}' -name '*.tmp' -delete -o -name '*.part' -delete -o -name '*.iso' -delete",
+        ),
+      );
+      expect(reason).not.toMatch(/uses -o without/);
+      expect(reason).toMatch(/in a form I can't preview/);
+    });
+    it("keeps the -o reason for exactly one -delete", () => {
+      expect(
+        reasonOf(cmdDraft("find '{{folder}}' -name '*.tmp' -o -name '*.part' -delete")),
+      ).toMatch(/uses -o without/);
+    });
+  });
+
+  describe("a name that is a blank's name (N3)", () => {
+    const refusal = (name: string): string =>
+      `the name "${name}" is a blank's name. Name the job the way he would ask for it, like "Tidy Downloads".`;
+    it("refuses a name equal to a blank", () => {
+      expect(reasonOf(cleanDrives({ name: "folder" }))).toBe(refusal("folder"));
+    });
+    it("ignores case, underscores, hyphens and spaces", () => {
+      const draft = cleanDrives({
+        name: "Service Name",
+        params: [{ name: "service_name", type: "string", description: "Which", example: "sshd" }],
+        steps: [{ tool: "run_command", args: { command: "systemctl restart '{{service_name}}'" } }],
+      });
+      expect(reasonOf(draft)).toBe(refusal("Service Name"));
+    });
+    it("passes a name that describes the job", () => {
+      expect(check(cleanDrives({ name: "Tidy Downloads" }))).toEqual({ ok: true });
+    });
+  });
+
   it("refuses a name already saved, ignoring case", () => {
     expect(reasonOf(cleanDrives(), ["clean DRIVES"])).toMatch(/already/);
   });
@@ -594,6 +630,37 @@ describe("save_task: each step's arguments fit that tool's own schema (B1)", () 
     );
     expect(out).toMatch(/^Saved /);
     expect(seen).toContain("run_command");
+  });
+
+  it("refuses a missing required argument the tool does not fill in (N5)", async () => {
+    didCleanup();
+    did("remote", { action: "run", machine: "pve", command: "uptime" });
+    const out = await makeTool()(
+      stepDraft(
+        { machine: "pve", command: "find '{{folder}}' -mtime +30 -delete", why: "x" },
+        "remote",
+      ),
+    );
+    expect(out).toBe(`That failed: step 1 (remote) is missing "action", which remote needs.`);
+  });
+
+  it("lets a run_command step go without why, which the tool fills itself (N5)", async () => {
+    didCleanup();
+    expect(await makeTool()(stepDraft({ command: okArgs.command }))).toMatch(/^Saved /);
+  });
+
+  it("never says nothing changes when a step could not be checked (N5)", async () => {
+    didCleanup();
+    did("remote", { action: "run", machine: "pve", command: "uptime" });
+    // The machine is not known to the runner, so the step cannot be checked.
+    const out = await makeTool()(
+      stepDraft({ action: "run", machine: "pve", command: "ls '{{folder}}'", why: "x" }, "remote"),
+    );
+    expect(out).toMatch(/^Saved |^Not saved/);
+    const detail = (ask.mock.calls[0]?.[0] as { detail: string }).detail;
+    expect(detail).toContain("could not be checked");
+    expect(detail).not.toContain("Nothing in it changes anything.");
+    expect(detail).toContain("Some steps could not be checked, so read each command.");
   });
 
   it("refuses a tool whose schema it cannot see", async () => {

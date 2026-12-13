@@ -117,9 +117,19 @@ import type { SemanticResolver } from "./semanticBridge.ts";
 import type { CompiledSkillStore } from "./skillCompiler.ts";
 import type { SkillMdLoader } from "./skillMdLoader.ts";
 import type { SnapshotUndoManager } from "./snapshotUndo.ts";
-import { ToolRouter, type CompiledWorkflowRouteDescriptor } from "./toolRouter.ts";
-import { describeSavedTaskRun, runSavedTask, type SavedTaskFailure } from "./savedTaskRun.ts";
-import { isOfferableWorkflow, saveOfferLine, shouldOfferSave } from "./savedTasks.ts";
+import { HINTS, ToolRouter, type CompiledWorkflowRouteDescriptor } from "./toolRouter.ts";
+import {
+  describeSavedTaskFailure,
+  describeSavedTaskRun,
+  runSavedTask,
+  type SavedTaskFailure,
+} from "./savedTaskRun.ts";
+import {
+  hasWorkedOnOwnMachine,
+  isOfferableWorkflow,
+  saveOfferLine,
+  shouldOfferSave,
+} from "./savedTasks.ts";
 import { WorkflowRecorder } from "./workflowRecorder.ts";
 import { WorkflowRunner } from "./workflowRunner.ts";
 import {
@@ -515,6 +525,16 @@ export const ACTION_TOOLS: ReadonlySet<string> = new Set([
   TOOLS.clipboardQuickAction,
 ]);
 /** Looking in her own memory is not something she did for the user; it stays out of her journal. */
+/** The text without the full stops at its end, so a sentence built round it does not end in two. */
+function withoutClosingPeriods(text: string): string {
+  let end = text.length;
+  while (end > 0 && text[end - 1] === ".") end -= 1;
+  return text.slice(0, end);
+}
+
+/** What `recall` says, when it finds nothing and a saved task exists, in place of "Nothing saved matches that." */
+const SAVED_TASKS_ARE_NOT_NOTES =
+  "Nothing in my notes matches that. Saved tasks are not notes: each is its own tool, named workflow:<slug>.";
 const NOT_JOURNALLED: ReadonlySet<string> = new Set([TOOLS.remember, TOOLS.recall, TOOLS.forget]);
 /** Messages shorter than this ("hi", "thanks") skip standalone recall, or query with `saidBefore + text` (`S-5`). */
 const MIN_CHARS_FOR_NOTES = 12;
@@ -879,6 +899,8 @@ export class Brain {
   private firstWordAt: number | null = null;
   private offeredNow: string[] = [];
   private pickedFor: Record<string, string> | null = null;
+  /** The saved tasks the router offered this turn by his words or a back-reference, first two. */
+  private savedTaskPicks: { name: string; toolName: string }[] = [];
   /** The abilities her current instructions were written for; null before the first reply. */
   private instructedFor: string | null = null;
   /** Set when memory/persona changed outside a turn so the next turn refreshes instructions in-place. */
@@ -915,6 +937,8 @@ export class Brain {
   private saveOfferPending = false;
   /** Set by the saved-task branch of a `workflow:` call so the journal counts that call as his own machine's. */
   private savedTaskRanOwnMachine = false;
+  /** A `save_task` call worked in this reply (read by the follow-through check). */
+  private turnSavedTask = false;
   /** Watches the order of her calls across every kind of tool; see `BrainDeps.sequenceGuard`. */
   private readonly sequenceGuard: ToolSequenceGuard;
 
@@ -2025,6 +2049,14 @@ export class Brain {
           ),
         );
     this.offeredFewer = offered.size < allNames.length;
+    // "workflow exact" is a task he named, described or referred back to, never "used just now".
+    this.savedTaskPicks = route.offered
+      .filter((tool) => offered.has(tool) && route.why[tool] === "workflow exact")
+      .flatMap((tool) => {
+        const desc = compiledSkillDescriptors.find((d) => d.toolName === tool && d.savedTask);
+        return desc ? [{ name: desc.name, toolName: tool }] : [];
+      })
+      .slice(0, 2);
     if (wanted) {
       deps.lab?.onOffered?.([...offered], route.why);
     }
@@ -2103,6 +2135,7 @@ export class Brain {
     this.turnReadLocalOnly = false;
     this.actionsRun = 0;
     this.turnTools = [];
+    this.turnSavedTask = false;
     this.tracedCalls = [];
     // Only a real new message from him starts a new request; events, corrections and
     // empty-retries continue the one before.
@@ -2119,6 +2152,7 @@ export class Brain {
     this.firstWordAt = null;
     this.offeredNow = [];
     this.pickedFor = null;
+    this.savedTaskPicks = [];
     const traceBegan = Date.now();
     const meterBefore = this.deps.engine.meter();
     this.replyText = "";
@@ -2791,10 +2825,22 @@ export class Brain {
           : fitted;
       // After an offer to save, his next message gets `save_task` whatever the routing said.
       const saveTaskFn = everyTool[TOOLS.saveTask];
-      const selectedTools =
-        offerSaveTask && saveTaskFn && !Object.hasOwn(routedTools, TOOLS.saveTask)
+      // `save_task` costs about 400 tokens of every turn's window, so it is on offer only when
+      // it may be wanted: after her offer, for his words ("save that"), once two calls on his
+      // own machines worked, and for a correction that sends her to save.
+      const saveTaskWanted =
+        offerSaveTask ||
+        message.correction === true ||
+        (HINTS[TOOLS.saveTask]?.words?.test(message.text) ?? false) ||
+        hasWorkedOnOwnMachine(this.savedTasks);
+      const routedWithoutSave = Object.fromEntries(
+        Object.entries(routedTools).filter(([name]) => name !== TOOLS.saveTask),
+      );
+      const selectedTools: ChatSessionModelFunctions = saveTaskWanted
+        ? saveTaskFn && !Object.hasOwn(routedTools, TOOLS.saveTask)
           ? { ...routedTools, [TOOLS.saveTask]: saveTaskFn }
-          : routedTools;
+          : routedTools
+        : routedWithoutSave;
       const wrappedSelectedTools: ChatSessionModelFunctions = Object.fromEntries(
         Object.entries(selectedTools).map(([toolName, def]) => {
           if (!def || typeof def.handler !== "function") return [toolName, def];
@@ -2842,6 +2888,15 @@ export class Brain {
                     after: this.currentLatchState(),
                   });
                   throw error;
+                }
+                // She believes saved tasks live in her notes. When a recall finds nothing and
+                // a task is saved, point her at the tool it is, never at "not saved".
+                if (
+                  toolName === TOOLS.recall &&
+                  result === "Nothing saved matches that." &&
+                  (await this.hasSavedTask())
+                ) {
+                  result = SAVED_TASKS_ARE_NOT_NOTES;
                 }
                 {
                   const tracedNow =
@@ -3060,9 +3115,20 @@ export class Brain {
         });
       }
       // Lines from the ship itself, beside the message: the time, where Captain is, local rapport, vocal tone, and gated context pulse.
+      // A line for her, not for him: the router offered a task he saved, so she uses it.
+      const savedTaskAside =
+        !message.event && !activeLocality?.leavesMachine
+          ? this.savedTaskPicks
+              .map(
+                (pick) =>
+                  `He may mean the task he saved, "${pick.name}" (tool ${pick.toolName}). Use it rather than redoing the steps.`,
+              )
+              .join("\n")
+          : "";
       const aside = [
         this.clock.next(deps.lab?.now?.()),
         onScreen,
+        savedTaskAside,
         rapportAside,
         toneAside,
         contextPulseAside?.text ?? null,
@@ -3292,6 +3358,7 @@ export class Brain {
         toolsDone: this.toolsDone,
         actionsRun: this.actionsRun,
         refused: this.turnRefused,
+        taskSaved: this.turnSavedTask,
         handsOff: deps.config.value.handsOff,
         hadNotes: notes !== null,
         onScreen,
@@ -4430,6 +4497,14 @@ export class Brain {
     };
   }
 
+  /** Whether any task he saved is on offer, as the `workflow:` tools are built. */
+  private async hasSavedTask(): Promise<boolean> {
+    const workflows = await this.resolveWorkflowRecorder()
+      ?.list()
+      .catch(() => []);
+    return (workflows ?? []).some((wf) => Boolean(wf.savedTask) && isOfferableWorkflow(wf));
+  }
+
   private resolveWorkflowRecorder(): WorkflowRecorder | undefined {
     const raw = this.deps.workflowRecorder;
     return typeof raw === "function" ? raw() : raw;
@@ -4577,7 +4652,9 @@ export class Brain {
             ? wf.paramsSchema
             : { type: "object", properties: {}, required: [] };
         const fn = defineChatSessionFunction({
-          description: wf.description || `Run workflow "${wf.name}"`,
+          description: wf.savedTask
+            ? `A task he saved, "${wf.name}": ${withoutClosingPeriods(wf.description || wf.name)}. When he asks for this job again, call this instead of doing the steps yourself. It shows him what it will do and asks first.`
+            : wf.description || `Run workflow "${wf.name}"`,
           params: { type: "object", properties: {} },
           handler: async (input: Record<string, unknown>) => {
             host.ran(toolKey);
@@ -4605,9 +4682,7 @@ export class Brain {
                   load: (id) => wfRec.load(id),
                 });
                 if (!run.ran) return `Not run: ${run.reason}`;
-                if (!run.result.ok) {
-                  return `That failed: ${run.result.reason ?? `Workflow "${wf.id}" failed.`}`;
-                }
+                if (!run.result.ok) return describeSavedTaskFailure(wf, input ?? {}, run.result);
                 return describeSavedTaskRun(wf, run.result);
               }
               const res = await activeRunner.execute(wf.id, input ?? {}, {
@@ -4875,6 +4950,7 @@ export class Brain {
         // An action that did not work is no action: a reminder whose time could not be
         // understood set nothing, and "timer set!" after it is as empty as with no call.
         if (record.ok) this.toolsDone += 1;
+        if (record.ok && record.tool === TOOLS.saveTask) this.turnSavedTask = true;
         if (
           !record.ok &&
           record.started &&

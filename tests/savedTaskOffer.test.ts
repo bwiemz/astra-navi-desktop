@@ -21,7 +21,8 @@ import {
   type TaintLatch,
 } from "../src/core/savedTaskJournal.ts";
 import { SAVE_OFFER_LINES, saveOfferLine, shouldOfferSave } from "../src/core/savedTasks.ts";
-import { claimsAnAction } from "../src/core/claims.ts";
+import { checkReply, type FinishedReply } from "../src/core/followThrough.ts";
+import { claimsAnAction, claimsTaskSaved } from "../src/core/claims.ts";
 import { looksLikeFailedResult } from "../src/core/agentTools.ts";
 import { DAEMON_STEP_FAILED_RE } from "../src/core/workflowRunner.ts";
 import { WorkflowRecorder } from "../src/core/workflowRecorder.ts";
@@ -117,6 +118,69 @@ describe("the offer in her words", () => {
   });
 });
 
+describe("a false 'saved' claim in the present tense (N4)", () => {
+  it.each([
+    "Astra saves the rule: delete .tmp files in Downloads. Next time you say 'tidy Downloads', Astra will do exactly this.",
+    "Saved it as a task.",
+    "I saved it as a task, so next time just say tidy Downloads.",
+    "I've saved this. Next time it's one step.",
+  ])("is caught: %s", (said) => {
+    expect(claimsTaskSaved(said)).toBe(true);
+  });
+
+  it.each([
+    SAVE_OFFER_LINES.en,
+    SAVE_OFFER_LINES.ja,
+    SAVE_OFFER_LINES.zh,
+    "Tidied up, Captain. " + SAVE_OFFER_LINES.en,
+    "I can save it as a task if you like.",
+    "Want me to save that?",
+    "Okay, I deleted the temp files.",
+  ])("is not caught: %s", (said) => {
+    expect(claimsTaskSaved(said)).toBe(false);
+  });
+});
+
+describe("follow-through on a saved-task claim (N4)", () => {
+  const turn = (over: Partial<FinishedReply> = {}): FinishedReply => ({
+    message: { text: "yes", spoken: false, event: false },
+    reply: "Saved it as a task.",
+    saidBeforeLastTool: 0,
+    steps: 0,
+    toolsDone: 0,
+    actionsRun: 0,
+    refused: false,
+    hadNotes: false,
+    onScreen: "",
+    turnsSinceTool: 0,
+    offeredFewer: false,
+    has: () => true,
+    offered: () => true,
+    aborted: () => false,
+    userWentOn: () => false,
+    secondLook: async () => 0.05,
+    ...over,
+  });
+  it("corrects a claim with no save_task call, even when the second look would let it pass", async () => {
+    const out = await checkReply(turn());
+    expect(out.falseClaim).toBe(true);
+    expect(out.followUps.map((f) => f.did)).toEqual(["again"]);
+  });
+  it("corrects it even when another action tool worked in the reply", async () => {
+    const out = await checkReply(turn({ actionsRun: 1, toolsDone: 1, steps: 1 }));
+    expect(out.falseClaim).toBe(true);
+  });
+  it("leaves it alone when save_task worked in this reply", async () => {
+    const out = await checkReply(turn({ actionsRun: 1, toolsDone: 1, steps: 1, taskSaved: true }));
+    expect(out.falseClaim).toBe(false);
+    expect(out.followUps).toEqual([]);
+  });
+  it("leaves the offer line alone", async () => {
+    const out = await checkReply(turn({ reply: `Tidied up. ${SAVE_OFFER_LINES.en}` }));
+    expect(out.followUps).toEqual([]);
+  });
+});
+
 describe("the claims check still stands", () => {
   it("still catches 'Saved it!' with no save_task call", () => {
     expect(claimsAnAction("Saved it, Captain.")).toBe(true);
@@ -133,6 +197,10 @@ interface Harness {
   brain: Brain;
   events: BrainEvent[];
   offeredPerTurn: string[][];
+  /** The description of every tool offered, per turn. */
+  describedPerTurn: Record<string, string>[];
+  /** The text handed to the model each turn. */
+  promptsPerTurn: string[];
   historyAtPrompt: unknown[][];
   history: () => ChatHistoryItem[];
   text: () => string;
@@ -147,7 +215,12 @@ async function harness(
       say: (s: string) => void;
     },
   ) => Promise<void>,
-  options: { latchAfterCalls?: (b: Brain) => void; stepOutput?: string } = {},
+  options: {
+    latchAfterCalls?: (b: Brain) => void;
+    stepOutput?: string;
+    /** Tool routing; on by default here, off is the default config. */
+    fitting?: boolean;
+  } = {},
 ): Promise<Harness> {
   const root = await mkdtemp(join(tmpdir(), "aichan-offer-"));
   cleanups.push(() => rm(root, { recursive: true, force: true }));
@@ -159,7 +232,7 @@ async function harness(
   const config = new ConfigStore(join(dataDir, "config.json"));
   await config.load();
   // With routing on, save_task is only offered when asked for or when the offer made it so.
-  await config.update({ fittingTools: true });
+  await config.update({ fittingTools: options.fitting ?? true });
   const memory = new MemoryStore(join(dataDir, "memories.json"));
   await memory.load();
   const recorder = new WorkflowRecorder({ dataDir });
@@ -177,19 +250,30 @@ async function harness(
   });
   const events: BrainEvent[] = [];
   const offeredPerTurn: string[][] = [];
+  const describedPerTurn: Record<string, string>[] = [];
+  const promptsPerTurn: string[] = [];
   const historyAtPrompt: unknown[][] = [];
   let history: ChatHistoryItem[] = [];
   let turn = 0;
   const session = {
     prompt: async (
-      _t: string,
+      promptText: string,
       opts: {
-        functions: Record<string, { handler: (a: unknown) => Promise<unknown> }>;
+        functions: Record<
+          string,
+          { handler: (a: unknown) => Promise<unknown>; description?: string }
+        >;
         onTextChunk?: (c: string) => void;
       },
     ) => {
       turn += 1;
       offeredPerTurn.push(Object.keys(opts.functions));
+      promptsPerTurn.push(promptText);
+      describedPerTurn.push(
+        Object.fromEntries(
+          Object.entries(opts.functions).map(([name, fn]) => [name, fn.description ?? ""]),
+        ),
+      );
       historyAtPrompt.push([...history]);
       let said = "";
       await script(turn, {
@@ -249,6 +333,8 @@ async function harness(
     brain,
     events,
     offeredPerTurn,
+    describedPerTurn,
+    promptsPerTurn,
     historyAtPrompt,
     history: () => history,
     config,
@@ -286,7 +372,9 @@ describe("Brain ends the reply with the offer", () => {
     h.brain.send("and again");
     await h.brain.whenIdle();
     expect(h.offeredPerTurn[1]).toContain("save_task");
-    expect(h.offeredPerTurn[2]).not.toContain("save_task");
+    // From the third turn on it is offered because the conversation holds worked calls on his
+    // machine (N11), no longer because of the one-turn flag.
+    expect(h.offeredPerTurn[2]).toContain("save_task");
     // And exactly once: the later replies carry no offer.
     expect(h.text().match(/one step\./g)).toHaveLength(1);
   });
@@ -504,5 +592,141 @@ describe("re-running a saved task through the brain", () => {
     expect(rerun?.ok).toBe(true);
     // Three own-machine calls, one of them a change, after the re-run: still no offer.
     expect(h.text().match(/one step\./g)?.length ?? 0).toBe(1);
+  });
+});
+
+describe("save_task is on offer only when it may be wanted (N11)", () => {
+  const twoCalls = async (
+    fns: Record<string, { handler: (a: unknown) => Promise<unknown> }>,
+  ): Promise<void> => {
+    const run = fns[TOOLS.runCommand];
+    await run?.handler({ command: "ls", why: "look" });
+    await run?.handler({ command: "pwd", why: "check" });
+  };
+
+  it("is not offered in a fresh conversation for a greeting, with routing off", async () => {
+    const h = await harness(async (_turn, { say }) => say("Hello."), { fitting: false });
+    h.brain.send("hello");
+    await h.brain.whenIdle();
+    expect(h.offeredPerTurn[0]).not.toContain("save_task");
+    expect(h.offeredPerTurn[0]).toContain("run_command");
+  });
+
+  it("is offered when his words ask for it, routing on or off", async () => {
+    for (const fitting of [false, true]) {
+      const h = await harness(async (_turn, { say }) => say("Okay."), { fitting });
+      h.brain.send("save that as a task");
+      await h.brain.whenIdle();
+      expect(h.offeredPerTurn[0], `fitting ${String(fitting)}`).toContain("save_task");
+    }
+  });
+
+  it("is offered once the conversation holds two worked own-machine calls", async () => {
+    const h = await harness(
+      async (turn, { fns, say }) => {
+        if (turn === 1) await twoCalls(fns);
+        say("Okay.");
+      },
+      { fitting: false },
+    );
+    h.brain.send("look around");
+    await h.brain.whenIdle();
+    h.brain.send("thanks");
+    await h.brain.whenIdle();
+    expect(h.offeredPerTurn[0]).not.toContain("save_task");
+    expect(h.offeredPerTurn[1]).toContain("save_task");
+  });
+
+  it("is offered the turn after her offer", async () => {
+    const h = await harness(
+      async (turn, { fns, say }) => {
+        if (turn === 1) await threeCalls(fns);
+        say("Okay.");
+      },
+      { fitting: false },
+    );
+    h.brain.send("tidy the workspace");
+    await h.brain.whenIdle();
+    h.brain.send("yes");
+    await h.brain.whenIdle();
+    expect(h.offeredPerTurn[1]).toContain("save_task");
+  });
+});
+
+describe("she is pointed at the saved task (N2)", () => {
+  const draft = {
+    name: "Tidy tmp",
+    description: "Delete temp files in a folder",
+    params: [{ name: "folder", type: "string", description: "Where", example: "/tmp/astra-x" }],
+    steps: [
+      {
+        tool: "run_command",
+        args: { command: "find '{{folder}}' -name '*.tmp' -delete", why: "clean" },
+      },
+    ],
+  };
+  const NOTE =
+    'He may mean the task he saved, "Tidy tmp" (tool workflow:tidy-tmp). Use it rather than redoing the steps.';
+  const MISSING = "Nothing saved matches that.";
+  const RECALL_REWRITE =
+    "Nothing in my notes matches that. Saved tasks are not notes: each is its own tool, named workflow:<slug>.";
+
+  /** Turn 1 works, turn 2 saves, turns 3 and 4 are his; turn 3's recall result is kept. */
+  async function withSavedTask(
+    third: string,
+    fourth: string,
+  ): Promise<{ h: Harness; recalls: string[] }> {
+    const recalls: string[] = [];
+    const h = await harness(
+      async (turn, { fns, say }) => {
+        if (turn === 1) {
+          recalls.push(String(await fns[TOOLS.recall]?.handler({ query: "tidy tmp task" })));
+          await threeCalls(fns);
+        } else if (turn === 2) {
+          await fns[TOOLS.saveTask]?.handler(draft);
+        } else {
+          recalls.push(String(await fns[TOOLS.recall]?.handler({ query: "tidy tmp task" })));
+        }
+        say("Okay.");
+      },
+      { fitting: false },
+    );
+    h.brain.send("tidy the workspace");
+    await h.brain.whenIdle();
+    h.brain.send("save that as a task");
+    await h.brain.whenIdle();
+    h.brain.send(third);
+    await h.brain.whenIdle();
+    h.brain.send(fourth);
+    await h.brain.whenIdle();
+    return { h, recalls };
+  }
+
+  it("describes a saved task's tool as one he saved", async () => {
+    const { h } = await withSavedTask("run Tidy tmp again", "hello");
+    expect(h.describedPerTurn[2]?.["workflow:tidy-tmp"]).toBe(
+      'A task he saved, "Tidy tmp": Delete temp files in a folder. When he asks for this job again, call this instead of doing the steps yourself. It shows him what it will do and asks first.',
+    );
+  });
+
+  it("adds the one line when the router picked it by his words, and not otherwise", async () => {
+    const { h } = await withSavedTask("run Tidy tmp again", "what time is it");
+    expect(h.promptsPerTurn[2]).toContain(NOTE);
+    expect(h.promptsPerTurn[3]).not.toContain("He may mean the task he saved");
+    expect(h.promptsPerTurn[0]).not.toContain("He may mean the task he saved");
+  });
+
+  it("names at most two tasks", async () => {
+    const { h } = await withSavedTask("do it like last time", "hello");
+    const lines = h.promptsPerTurn[2]?.match(/He may mean the task he saved/g) ?? [];
+    expect(lines.length).toBeLessThanOrEqual(2);
+    expect(lines.length).toBeGreaterThan(0);
+  });
+
+  it("tells her saved tasks are not notes only when one exists", async () => {
+    const { recalls } = await withSavedTask("hello", "hello again");
+    // Before anything was saved the recall handler's own answer stands.
+    expect(recalls[0]).toBe(MISSING);
+    expect(recalls[1]).toBe(RECALL_REWRITE);
   });
 });

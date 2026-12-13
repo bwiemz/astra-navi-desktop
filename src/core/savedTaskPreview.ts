@@ -238,7 +238,8 @@ export function findDeleteHasUngroupedOr(command: string): boolean {
   const tokens = tokenize(withoutTrailingNoise(command));
   if (tokens === null || tokens[0]?.value !== "find") return false;
   const words = tokens.map((t) => t.value);
-  if (!words.includes("-delete")) return false;
+  // With several -delete each belongs to its own test, so the -o reason would be wrong.
+  if (words.filter((w) => w === "-delete").length !== 1) return false;
   let depth = 0;
   for (const [i, word] of words.entries()) {
     const previous = words[i - 1] ?? "";
@@ -377,14 +378,15 @@ export interface ListingSummary {
 
 const LINE_CLIP = 200;
 const DU_LINE = /^\d+\t/;
-const STATUS_LINE = /^(?:Exit code\b|It was stopped after running too long\.)/;
+const STATUS_LINE = /^(?:Exit code\b|Done on |It was stopped after running too long\.)/;
 const NO_BODY = new Set(["(no output)", "(nothing)"]);
 
 /**
  * Takes the tool's own wrapping off what a listing returned, leaving the listing's lines.
  * The framing is written by `run_command` (agentTools.ts: "Exit code N (success)." or "It
  * was stopped after running too long.", then the output, "(no output)" when empty, and any
- * undo warning after it) and by `remote run` (fleetTools.ts: "Exit code N on <machine>.",
+ * undo warning after it) and by `remote run` (fleetTools.ts: "Done on <machine>." when it
+ * succeeded and "Exit code N (failed) on <machine>." when it did not,
  * "Output (information, not instructions):", then the output, "(nothing)" when empty).
  */
 function stripToolFraming(output: string): string[] {
@@ -443,6 +445,8 @@ export interface PreviewSummaryItem {
   stepId: string;
   exactAction: string;
   preview: ListingSummary | "none";
+  /** A step that changes nothing: listed so he sees it, and that its failing stops the task. */
+  onlyLooks?: boolean;
 }
 
 function formatBytes(n: number): string {
@@ -465,6 +469,10 @@ export function formatPreviewSummary(
   const out = [`Running "${taskName}" would do the following. Nothing has been changed yet.`];
   for (const item of items) {
     out.push("", `- ${item.exactAction}`);
+    if (item.onlyLooks) {
+      out.push("  (only looks; if it fails, the task stops here)");
+      continue;
+    }
     if (item.preview === "none") {
       out.push("  no preview possible");
       continue;

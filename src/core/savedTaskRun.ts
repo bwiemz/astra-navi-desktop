@@ -242,9 +242,23 @@ export async function runSavedTask(
     if (prompts >= MAX_SUMMARIES) {
       return notRun("what it would change kept growing while I checked");
     }
+    // Every step, in order: a step that only looks can still stop the task, so he sees it too.
+    const everyStep: PreviewSummaryItem[] = wf.steps.flatMap((step) => {
+      const item = shown.items.find((i) => i.stepId === step.id);
+      if (item) return [item];
+      if (changing.some((c) => c.id === step.id)) return [];
+      return [
+        {
+          stepId: step.id,
+          exactAction: exactOf.get(step.id) ?? step.tool ?? step.id,
+          preview: "none" as const,
+          onlyLooks: true,
+        },
+      ];
+    });
     const detail = [
       shown.items.length > 0
-        ? formatPreviewSummary(wf.name, shown.items)
+        ? formatPreviewSummary(wf.name, everyStep)
         : `Running "${wf.name}" would change things. Nothing has been changed yet.`,
       ...shown.failures.map((f) => `\n${f.text}`),
     ].join("\n");
@@ -305,4 +319,45 @@ export function describeSavedTaskRun(wf: WorkflowSpec, result: WorkflowExecution
     size += 1 + line.length;
   }
   return [head, ...lines].join("\n").slice(0, MAX_RESULT_CHARS);
+}
+
+const STEP_TEXT_CHARS = 120;
+
+/** What a step does, in a few words: its tool and the start of its command or action, blanks filled in. */
+function stepText(
+  step: WorkflowSpec["steps"][number],
+  params: Readonly<Record<string, unknown>>,
+): string {
+  const tool = step.tool ?? "run_command";
+  const raw = step.args["command"] ?? step.args["action"] ?? step.command ?? step.action ?? "";
+  const filled = String(raw).replace(/\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}/g, (whole, name: string) =>
+    Object.hasOwn(params, name) ? String(params[name]) : whole,
+  );
+  return `${tool}: ${oneLine(filled, STEP_TEXT_CHARS)}`;
+}
+
+/**
+ * What she is told when a saved task stopped on a failing step: which step failed and why,
+ * and which steps never ran. A failing check ends the task on purpose (it may be a guard
+ * before a delete), so she must be able to say that the later steps did not happen. It starts
+ * with "That failed", so every check that decides a result failed reads it as one.
+ */
+export function describeSavedTaskFailure(
+  wf: WorkflowSpec,
+  params: Readonly<Record<string, unknown>>,
+  result: WorkflowExecutionResult,
+): string {
+  const failedResult = result.stepResults.find((r) => !r.ok);
+  const reason = oneLine(
+    result.reason ?? failedResult?.reason ?? `Workflow "${wf.id}" failed.`,
+    MAX_STEP_OUTPUT_CHARS,
+  ).replace(/\.$/, "");
+  const failedAt = failedResult ? wf.steps.findIndex((s) => s.id === failedResult.stepId) : -1;
+  const failedStep = wf.steps[failedAt];
+  if (failedAt < 0 || !failedStep) return `That failed: ${reason}.`;
+  const notRun = wf.steps.flatMap((s, i) =>
+    i > failedAt ? [`step ${i + 1} (${stepText(s, params)})`] : [],
+  );
+  const head = `That failed at step ${failedAt + 1} of ${wf.steps.length} (${stepText(failedStep, params)}): ${reason}.`;
+  return notRun.length > 0 ? `${head} Not run: ${notRun.join(", ")}.` : head;
 }

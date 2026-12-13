@@ -149,6 +149,22 @@ describe("words with nothing behind them, when her own second look would let the
     await brain.dispose();
   });
 
+  it("sends her back to save_task when she says she saved a task and no call worked (N4)", async () => {
+    const { brain, prompts, script } = await rig(dir);
+    script.reply = (prompt, turn) => {
+      if (turn === 1)
+        prompt.say(
+          "[[happy]] Astra saves the rule. Next time you say 'tidy Downloads', Astra will do exactly this.",
+        );
+      else prompt.say("[[worried]] It has not been saved yet, Captain.");
+    };
+    brain.send("Yes, please do.");
+    await brain.whenIdle();
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]?.text).toContain("you did not call the tool for it");
+    await brain.dispose();
+  });
+
   it("lets an honest reply to a request stand", async () => {
     for (const honest of [
       "[[worried]] AI-chan can't do that without the phone being paired, Captain.",

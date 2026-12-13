@@ -42,6 +42,20 @@ export const OWN_MACHINE_TOOLS: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * How many worked calls on his own machines make `save_task` worth putting on offer even
+ * when he has not said "save": about 400 tokens of every turn's window are spent on it.
+ */
+export const OWN_MACHINE_CALLS_THAT_OFFER_SAVE = 2;
+
+/** Whether this conversation holds enough worked own-machine calls to put `save_task` on offer. */
+export function hasWorkedOnOwnMachine(journal: SavedTaskJournal): boolean {
+  return (
+    journal.entries().filter((e) => e.ok && OWN_MACHINE_TOOLS.has(e.tool)).length >=
+    OWN_MACHINE_CALLS_THAT_OFFER_SAVE
+  );
+}
+
+/**
  * Tools whose text may have been written by someone else (web pages, messages, what is on
  * screen or in a lecture, the clipboard, his phone). A task that read from these is never
  * marked as own-machine.

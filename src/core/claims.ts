@@ -694,3 +694,28 @@ export function claimsAnAction(said: string): boolean {
       CLAIMS.some((pattern) => pattern.test(sentence)),
   );
 }
+
+/**
+ * What a reply says when it tells him a task was saved: "Astra saves the rule", "I saved it as
+ * a task", "Saved it as a task.", "next time ... will do exactly this". Kept narrow on purpose:
+ * an offer ("I can save it so next time it's one step") is no claim, and a sentence that
+ * offers, asks or speaks of ability is skipped as it is for every other claim.
+ */
+const CLAIMS_TASK_SAVED: readonly RegExp[] = [
+  new RegExp(
+    String.raw`\b(?:i(?:'ve| have)?|${NAVI_NAME}(?: has|'s)?)\s+(?:just |already |now )?(?:saved|saves|save)\s+(?:it|this|that|the (?:rule|rules|task|steps?))\b`,
+    "i",
+  ),
+  /^\W*(?:captain,? )?saved\s+(?:it|this|that|the (?:rule|rules|task|steps?))\b/i,
+  /\bnext time\b[^.!?]{0,80}?\b(?:one step|just say|will do exactly)\b/i,
+];
+
+/** True when the reply tells him a task was saved (see `CLAIMS_TASK_SAVED`). */
+export function claimsTaskSaved(said: string): boolean {
+  return sentencesOf(said).some(
+    (sentence) =>
+      !NOT_A_CLAIM.test(sentence) &&
+      !NEGATED_CAPABILITY.test(sentence) &&
+      CLAIMS_TASK_SAVED.some((pattern) => pattern.test(sentence)),
+  );
+}
