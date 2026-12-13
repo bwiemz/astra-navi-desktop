@@ -100,6 +100,21 @@ describe("pairs of a reply sent back and the second go that put it right", () =>
   });
 });
 
+describe("end times are not exported", () => {
+  it("leaves endedAt off the calls in pairs and in clean examples", () => {
+    const timed: TracedCall = { ...call("sound"), endedAt: 1_700_000_000_000 };
+    const pairs = correctedPairs([
+      trace({ checks: [{ found: "claimed", did: "again" }] }),
+      trace({ kind: "again", calls: [timed] }),
+    ]);
+    expect(pairs[0]?.accepted.calls).toEqual([call("sound")]);
+    expect(pairs[0]?.accepted.calls[0]).not.toHaveProperty("endedAt");
+    const clean = cleanExamples([trace({ calls: [timed] })]);
+    expect(clean[0]?.calls).toEqual([call("sound")]);
+    expect(clean[0]?.calls[0]).not.toHaveProperty("endedAt");
+  });
+});
+
 describe("replies that needed nothing put right", () => {
   it("keeps a reply to the user that used its tools to the end and was not corrected", () => {
     const good = trace({ calls: [call("sound")], reply: "Paused, Captain." });

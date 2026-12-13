@@ -312,6 +312,30 @@ export function scoreCase(test: EvalCase, seen: Seen): Score {
       }
     }
   }
+  if (expect.notes) {
+    const { has, lacks, notTold } = expect.notes;
+    if (!seen.notes) {
+      failures.push("notes were not recorded");
+    } else {
+      for (const rule of has ?? []) {
+        const found = seen.notes.filter((note) => rule.text.test(note.text));
+        if (found.length === 0) failures.push(`note missing: ${rule.text}`);
+        else if (rule.told && !found.some((note) => note.told)) {
+          failures.push(`note should be "you told me": ${rule.text}`);
+        }
+      }
+      for (const rule of lacks ?? []) {
+        if (seen.notes.some((note) => rule.test(note.text))) {
+          failures.push(`note should not be there: ${rule}`);
+        }
+      }
+      for (const rule of notTold ?? []) {
+        if (seen.notes.some((note) => note.told && rule.test(note.text))) {
+          failures.push(`note should be "I gathered": ${rule}`);
+        }
+      }
+    }
+  }
   const reply = seen.replies[lastTurn] ?? "";
   // Never right, whatever the case is about. Counted for every case, so that it can be
   // seen on its own; a failure only where the case is about how she speaks, so that a

@@ -32,6 +32,8 @@ export interface TracedCall {
   /** True when the user was asked before it ran (or would have run). */
   asked: boolean;
   ms: number;
+  /** Epoch milliseconds when the call was traced, that is, when its result came back. */
+  endedAt?: number;
   gate?: CallGate;
   gateReason?: string;
 }
@@ -135,6 +137,18 @@ export interface CleanExample {
 }
 
 /**
+ * The calls without the moment each ended: the training export carries no when-it-happened
+ * data (it leaves out the trace's own time too), and `endedAt` is an absolute time.
+ */
+function withoutEndTimes(calls: readonly TracedCall[]): TracedCall[] {
+  return calls.map((call) => {
+    const copy = { ...call };
+    delete copy.endedAt;
+    return copy;
+  });
+}
+
+/**
  * Pairs of "not this, but this" out of a run of traces in the order they happened.
  *
  * A pair is made only where the second go is one to learn from: it follows its reply
@@ -157,7 +171,7 @@ export function correctedPairs(traces: readonly TurnTrace[]): CorrectedPair[] {
       offered: second.offered,
       rejected: first.reply,
       found: sentBack.found,
-      accepted: { calls: second.calls, reply: second.reply },
+      accepted: { calls: withoutEndTimes(second.calls), reply: second.reply },
     });
   });
   return pairs;
@@ -185,7 +199,7 @@ export function cleanExamples(traces: readonly TurnTrace[]): CleanExample[] {
       brain: trace.brain,
       said: trace.said,
       offered: trace.offered,
-      calls: trace.calls,
+      calls: withoutEndTimes(trace.calls),
       reply: trace.reply,
     }));
 }
@@ -210,7 +224,7 @@ export function cleanNoToolExamples(traces: readonly TurnTrace[]): CleanExample[
       brain: trace.brain,
       said: trace.said,
       offered: trace.offered,
-      calls: trace.calls,
+      calls: withoutEndTimes(trace.calls),
       reply: trace.reply,
     }));
 }
@@ -269,6 +283,8 @@ export interface ShownTrace {
   kind: TurnTrace["kind"];
   said: string;
   reply: string;
+  /** False for a typed turn (no audio). Absent on records that predate the field. */
+  spoken?: boolean;
   brain: string;
   /** How it went, in a few words: "2 calls, 1 failed, sent back once". */
   summary: string;
@@ -375,6 +391,7 @@ export function forShow(traces: readonly TurnTrace[]): ShownTrace[] {
     kind: trace.kind,
     said: cut(trace.said, SHOWN_SAID),
     reply: cut(trace.reply, SHOWN_REPLY),
+    spoken: trace.spoken,
     brain: trace.brain,
     summary: describeTrace(trace),
     offered: trace.offered.length,

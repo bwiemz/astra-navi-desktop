@@ -28,6 +28,13 @@ const env: EnvironmentFacts = {
 };
 
 describe("buildSystemPrompt", () => {
+  it("tells her what the provenance marks on her notes mean", () => {
+    const prompt = buildSystemPrompt(env, "(none)");
+    expect(prompt).toMatch(
+      /Notes marked "you told me" are (\S+)'s own words\. Notes marked "I gathered" are your reading of what \1 said; if \1 says otherwise, believe them and fix the note with remember, naming the note it replaces\./,
+    );
+  });
+
   it("tells her which language to speak, with examples in that language", () => {
     for (const code of LANGUAGE_CODES) {
       const prompt = buildSystemPrompt(env, "(none)", code);

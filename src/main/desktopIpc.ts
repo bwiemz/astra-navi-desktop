@@ -196,12 +196,21 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
         ? Math.trunc(rec["chunkId"])
         : undefined;
     const text = typeof rec["text"] === "string" ? rec["text"].slice(0, 500) : undefined;
+    const phase =
+      rec["phase"] === "scheduled" || rec["phase"] === "started" ? rec["phase"] : undefined;
     deps.voice.ackPlaybackStart({
       ...(chunkId !== undefined ? { chunkId } : {}),
       ...(text !== undefined ? { text } : {}),
+      ...(phase !== undefined ? { phase } : {}),
       startedAtMs,
       durationMs,
     });
+  });
+  ipcMain.on("voice:playback-stopped", (event, raw: unknown) => {
+    if (!fromMainWindow(event) || typeof raw !== "object" || raw === null) return;
+    const at = (raw as Record<string, unknown>)["at"];
+    if (typeof at !== "number" || !Number.isFinite(at)) return;
+    deps.voice.playbackStopped(at);
   });
 
   ipcMain.on("window:layout", (event, layout: unknown) => {

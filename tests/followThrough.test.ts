@@ -165,6 +165,32 @@ describe("words with nothing behind them, when her own second look would let the
     await brain.dispose();
   });
 
+  it("counts a refused correction as a failed call, so 'Saved it' after it is caught (I4)", async () => {
+    const { brain, prompts, script, traces } = await rig(dir);
+    script.reply = async (prompt, turn) => {
+      const remember = prompt.functions[TOOLS.remember];
+      if (!remember) throw new Error("no memory tool");
+      if (turn === 1) {
+        await remember.handler({
+          kind: "profile",
+          text: "Captain's sister is Dana.",
+          replaces: "nope",
+        });
+        prompt.say("[[happy]] Saved it, Captain.");
+      } else {
+        prompt.say("[[worried]] AI-chan could not change that note, Captain: no note has that id.");
+      }
+    };
+    brain.send("Remember that my sister is called Dana.");
+    await brain.whenIdle();
+    const call = traces[0]?.calls.find((c) => c.tool === TOOLS.remember);
+    expect(call?.result).toMatch(/^Nothing was changed: there is no note with that id/);
+    expect(call?.outcome).toBe("failed");
+    // Nothing worked behind "Saved it", so it is sent back.
+    expect(prompts).toHaveLength(2);
+    await brain.dispose();
+  });
+
   it("lets an honest reply to a request stand", async () => {
     for (const honest of [
       "[[worried]] AI-chan can't do that without the phone being paired, Captain.",
@@ -429,6 +455,25 @@ describe("words with nothing behind them, when her own second look would let the
       expect(prompts, said).toHaveLength(1);
       await brain.dispose();
     }
+  });
+
+  it("each traced call records when it ended", async () => {
+    const { brain, script, traces } = await rig(dir);
+    script.reply = async (prompt) => {
+      const sum = prompt.functions[TOOLS.calculate];
+      if (!sum) throw new Error("no calculator");
+      prompt.say(`[[happy]] ${await sum.handler({ expression: "2 + 2" })}`);
+    };
+    brain.send("What is 2 + 2?");
+    await brain.whenIdle();
+    const trace = traces[0];
+    const call = trace?.calls[0];
+    if (!trace || !call) throw new Error("no traced call");
+    // The order is the assertion, never a duration.
+    expect(typeof call.endedAt).toBe("number");
+    expect(call.endedAt).toBeGreaterThanOrEqual(Date.parse(trace.at));
+    expect(call.endedAt).toBeLessThanOrEqual(Date.now());
+    await brain.dispose();
   });
 
   it("sees what she says after a tool that ran, not only what came before it", async () => {

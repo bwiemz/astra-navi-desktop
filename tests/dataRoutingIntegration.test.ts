@@ -955,6 +955,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
               subject: "CASCADE_NOTES_CANARY_654",
               text: "CASCADE_NOTES_CANARY_654 secret note",
               points: [],
+              tags: [],
               hits: 0,
               createdAt: new Date().toISOString(),
               updatedAt: new Date().toISOString(),
