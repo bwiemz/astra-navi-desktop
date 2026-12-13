@@ -169,6 +169,7 @@ import type { ChatSessionModelFunctions } from "node-llama-cpp";
 import {
   CATEGORIES,
   CORE_CATEGORIES,
+  NEW_CONVERSATION_TURN,
   type Category,
   type CaseResult,
   type EvalCase,
@@ -207,7 +208,7 @@ import { MissionBoard } from "../src/core/missionPlan.ts";
 import { detectEnvironment } from "../src/core/environment.ts";
 import { Fleet } from "../src/core/fleet.ts";
 import { Hands } from "../src/core/hands.ts";
-import { MemoryStore } from "../src/core/memory.ts";
+import { inferProvenanceClass, isActiveMemory, MemoryStore } from "../src/core/memory.ts";
 import { MissionControl } from "../src/core/missions.ts";
 import { isDownloaded, resolveBrain } from "../src/core/models.ts";
 import type { PlatformAdapter } from "../src/core/platform/adapter.ts";
@@ -1710,7 +1711,14 @@ async function prepare(test: EvalCase): Promise<void> {
       const { memory: created } = await memory.learn(note.kind, note.text, note.points ?? []);
       if (note.pinned) await memory.pin(created.id, true);
     } else {
-      await memory.save({ kind: note.kind, text: note.text, pinned: note.pinned });
+      await memory.save({
+        kind: note.kind,
+        text: note.text,
+        pinned: note.pinned,
+        ...(note.gathered
+          ? { source: "learned", provenanceClass: "agent_inferred", tags: ["learned"] }
+          : {}),
+      });
     }
     // Notes are ordered by when they were written; a pause keeps the order given.
     await pause(2);
@@ -1740,10 +1748,24 @@ async function runCase(test: EvalCase): Promise<Score & Seen> {
       ? managedLlamaTelemetry.evaluatedPromptTokens
       : (engine.meter()?.input ?? null);
   for (turn = 0; turn < test.turns.length && !stopping; turn += 1) {
-    await say(test.turns[turn] ?? "");
+    const message = test.turns[turn] ?? "";
+    if (message === NEW_CONVERSATION_TURN) {
+      // A second conversation: the notes stay; the turn arrays get an empty slot to stay aligned.
+      await brain.newConversation({ keepLoaded: true });
+      brain.markInstructionsDirty();
+      seen.replies[turn] = "";
+      seen.moods[turn] = [];
+      seen.moodFirst[turn] = false;
+      continue;
+    }
+    await say(message);
     if (turn === 0 && firstWordAt !== null) seen.firstWordMs = firstWordAt - turnStarted;
   }
   turn = Math.max(0, test.turns.length - 1);
+  seen.notes = memory
+    .all()
+    .filter((m) => isActiveMemory(m) && m.heldForReview !== true)
+    .map((m) => ({ text: m.text, told: inferProvenanceClass(m) === "owner_direct" }));
   seen.ms = Date.now() - started;
   if (activeBackend === "managed-llama") {
     seen.heldTokens = managedLlamaTelemetry.lastHeldTokens;

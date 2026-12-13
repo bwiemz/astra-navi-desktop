@@ -71,6 +71,7 @@ import {
   type MemoryStore,
   type ProvenanceClass,
 } from "./memory.ts";
+import { OWNER_MESSAGES_KEPT, ownerWordsOf } from "./memoryProvenance.ts";
 import type { MemoryConnectorManager } from "./memoryConnectors/index.ts";
 import { EscalationRefusedError } from "./cascade.ts";
 import { MoodStream } from "./moodStream.ts";
@@ -831,6 +832,8 @@ export class Brain {
   private makingRoom: AbortController | null = null;
   /** How much of the reply had been written when her last tool call in it began. */
   private saidBeforeLastTool = 0;
+  /** What he has said in this conversation, oldest first, for telling his words from her reading. */
+  private ownerWordsThisConversation: string[] = [];
   /** How many of her replies ago a tool last worked in this conversation; large when none has. */
   private turnsSinceTool = 99;
   /** A step of the reply being written was put to the user and refused, or could not be put. */
@@ -1607,6 +1610,7 @@ export class Brain {
     this.usedMcpOfLate.length = 0;
     this.pickedMcpLastTurn = [];
     this.saidBefore = undefined;
+    this.ownerWordsThisConversation = [];
     if (keptTaints.length === 0) {
       this.sequenceGuard.clear(CONVERSATION_SEQUENCE_SESSION);
     }
@@ -1652,6 +1656,7 @@ export class Brain {
     this.pickedMcpLastTurn = [];
     this.exchangeTaints = [];
     this.saidBefore = undefined;
+    this.ownerWordsThisConversation = [];
     this.lastTurnRecord = null;
     this.clock.reset();
     this.deps.screen?.reset();
@@ -2067,6 +2072,22 @@ export class Brain {
     let historyBeforeDryRun: ChatHistoryItem[] | null = null;
     this.steps = 0;
     this.saidBeforeLastTool = 0;
+    if (
+      !message.event &&
+      !message.correction &&
+      !message.lookup &&
+      !message.emptyRetry &&
+      !message.omniAudio &&
+      // A queued background job's text is written by a planner, not said by him.
+      !/^queue(?::|$)/.test(message.taskId ?? "")
+    ) {
+      const ownWords = ownerWordsOf(message.text);
+      if (ownWords.length > 0) {
+        this.ownerWordsThisConversation = [...this.ownerWordsThisConversation, ownWords].slice(
+          -OWNER_MESSAGES_KEPT,
+        );
+      }
+    }
     this.toolsDone = 0;
     this.turnRefused = false;
     this.turnReadUnsaved = false;
@@ -4747,6 +4768,7 @@ export class Brain {
         deps.config.value.character.userAddress,
       ),
       userAddress: () => deps.config.value.character.userAddress,
+      ownerWords: () => [...this.ownerWordsThisConversation],
       ask: async (request) => {
         const allowed = this.turnAway ? false : await this.askUser(request);
         if (!allowed) this.turnRefused = true;

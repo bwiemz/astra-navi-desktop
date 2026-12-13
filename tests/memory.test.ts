@@ -115,6 +115,21 @@ describe("MemoryStore", () => {
     expect(snapshot).toContain("recall");
   });
 
+  it("marks each note in the snapshot with whose words it rests on", async () => {
+    const store = new MemoryStore(file);
+    await store.save({ kind: "profile", text: "Captain is a game developer.", source: "explicit" });
+    await store.save({
+      kind: "preference",
+      text: "Captain likes short answers.",
+      source: "learned",
+    });
+    await store.save({ kind: "fact", text: "Captain uses KDE.", source: "explicit", pinned: true });
+    const snapshot = store.snapshot();
+    expect(snapshot).toMatch(/- \[\w+\] \(profile, you told me\) Captain is a game developer\./);
+    expect(snapshot).toMatch(/- \[\w+\] \(preference, I gathered\) Captain likes short answers\./);
+    expect(snapshot).toMatch(/- \[\w+\] \(fact, you told me, pinned\) Captain uses KDE\./);
+  });
+
   it("preserves case for file:/UNC/device path tags while lowercasing normal tags", async () => {
     const store = new MemoryStore(file);
     const { memory } = await store.save({
