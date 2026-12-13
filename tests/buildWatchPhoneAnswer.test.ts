@@ -1,5 +1,4 @@
 import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
-import { request } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -9,6 +8,7 @@ import type { MissionInboxStore } from "../src/core/missionInbox.ts";
 import { writeSelfSignedCertFiles } from "../src/core/selfSignedCert.ts";
 import { Station } from "../src/core/station.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { httpsCall } from "./helpers/stationHttps.ts";
 
 /**
  * The paired phone answers the watch's decision card through a real loopback Station, wired to the
@@ -29,54 +29,6 @@ async function tempDir(): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), "astra-build-watch-phone-"));
   cleanups.push(() => rm(dir, { recursive: true, force: true }));
   return dir;
-}
-
-interface HttpRes {
-  status: number;
-  json: Record<string, unknown>;
-}
-
-function httpsCall(
-  port: number,
-  method: "GET" | "POST",
-  path: string,
-  options: { token?: string; session?: string; body?: unknown } = {},
-): Promise<HttpRes> {
-  return new Promise((resolve, reject) => {
-    const payload = options.body !== undefined ? JSON.stringify(options.body) : undefined;
-    const req = request(
-      {
-        hostname: "127.0.0.1",
-        port,
-        method,
-        path,
-        rejectUnauthorized: false,
-        headers: {
-          ...(options.token ? { Authorization: `Bearer ${options.token}` } : {}),
-          ...(options.session ? { "X-Session": options.session } : {}),
-          ...(payload !== undefined
-            ? { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload) }
-            : {}),
-        },
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on("data", (c: Buffer) => chunks.push(c));
-        res.on("end", () => {
-          let json: Record<string, unknown> = {};
-          try {
-            json = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
-          } catch {
-            // a non-JSON reply leaves json empty
-          }
-          resolve({ status: res.statusCode ?? 0, json });
-        });
-      },
-    );
-    req.on("error", reject);
-    if (payload !== undefined) req.write(payload);
-    req.end();
-  });
 }
 
 function makeDaemon(root: string): AstraDaemon {
