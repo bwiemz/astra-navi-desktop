@@ -74,8 +74,8 @@ describe("Data-only emote packs & VMD/VRMA motion clip validation", () => {
 
     const validPack = parseEmotePackJson({
       schemaVersion: 1,
-      id: "supporter-dance-pack",
-      name: "Supporter Emote Pack",
+      id: "extra-dance-pack",
+      name: "Extra Emote Pack",
       author: "Astra Studio",
       version: "1.0.0",
       emotes: [

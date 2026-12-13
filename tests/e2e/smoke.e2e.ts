@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { chmod, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -222,63 +222,61 @@ describe("EM1 Opaque-Box E2E Harness Smoke Suite", () => {
 
     const grandchildPidFile = join(sb.tmpDir, "grandchild.pid");
     const grandchildParentScript = join(sb.tmpDir, "grandchild-parent.mjs");
+    const grandchildScript = join(sb.tmpDir, "grandchild.mjs");
+    const grandchildWrote = join(sb.tmpDir, "grandchild.wrote");
+    // The parent starts a grandchild that shares its stdout, waits until the grandchild has
+    // written to it, then exits.
+    //
+    // On Linux the grandchild ignores SIGTERM and lives on holding the pipe open, so the harness's
+    // timeout has to end the whole process group, escalating to SIGKILL. The group is signalled
+    // when the timeout fires, so the timeout must outlast the start-up of both processes: a
+    // grandchild signalled before it has set its SIGTERM handler is ended before it writes. With a
+    // 250 ms timeout that happened on loaded CI runners (stdout was '').
+    //
     // On Windows a process Node starts ends with the process that started it: libuv puts it in a
     // job object that ends everything in it when its starter exits. So a grandchild cannot
     // outlive its parent and hold the pipe open there; it was ended before it could write (stdout
-    // was ''). There the parent waits until the grandchild has written, then exits, and what is
+    // was ''). There the parent's own exit ends things, not the harness's timeout, and what is
     // checked is that the grandchild's output is kept and that it does not live on.
     const onWindows = process.platform === "win32";
-    if (onWindows) {
-      const grandchildScript = join(sb.tmpDir, "grandchild.mjs");
-      const grandchildWrote = join(sb.tmpDir, "grandchild.wrote");
-      await writeFile(
-        grandchildScript,
-        [
-          'import { writeFileSync } from "node:fs";',
-          `process.stdout.write("gc-alive\\n", () => writeFileSync(${JSON.stringify(grandchildWrote)}, ""));`,
-          "setInterval(() => {}, 30000);",
-        ].join("\n"),
-        "utf8",
-      );
-      await writeFile(
-        grandchildParentScript,
-        [
-          'import { spawn } from "node:child_process";',
-          'import { existsSync, writeFileSync } from "node:fs";',
-          `const gc = spawn(process.execPath, [${JSON.stringify(grandchildScript)}], {`,
-          '  stdio: ["ignore", "inherit", "ignore"],',
-          "});",
-          `writeFileSync(${JSON.stringify(grandchildPidFile)}, String(gc.pid), "utf8");`,
-          "const deadline = Date.now() + 10_000;",
-          `while (!existsSync(${JSON.stringify(grandchildWrote)}) && Date.now() < deadline) {`,
-          "  await new Promise((done) => setTimeout(done, 20));",
-          "}",
-          "process.exit(0);",
-        ].join("\n"),
-        "utf8",
-      );
-    } else {
-      await writeFile(
-        grandchildParentScript,
-        [
-          'import { spawn } from "node:child_process";',
-          'import { writeFileSync } from "node:fs";',
-          "const gc = spawn(process.execPath, [",
-          '  "-e",',
-          "  \"process.on('SIGTERM', () => {}); process.stdout.write('gc-alive\\\\n'); setInterval(() => {}, 30000);\",",
-          '], { stdio: ["ignore", "inherit", "ignore"] });',
-          `writeFileSync(${JSON.stringify(grandchildPidFile)}, String(gc.pid), "utf8");`,
-          "process.exit(0);",
-        ].join("\n"),
-        "utf8",
-      );
-    }
+    await writeFile(
+      grandchildScript,
+      [
+        'import { writeFileSync } from "node:fs";',
+        ...(onWindows ? [] : ["process.on('SIGTERM', () => {});"]),
+        `process.stdout.write("gc-alive\\n", () => writeFileSync(${JSON.stringify(grandchildWrote)}, ""));`,
+        "setInterval(() => {}, 30000);",
+      ].join("\n"),
+      "utf8",
+    );
+    await writeFile(
+      grandchildParentScript,
+      [
+        'import { spawn } from "node:child_process";',
+        'import { existsSync, writeFileSync } from "node:fs";',
+        `const gc = spawn(process.execPath, [${JSON.stringify(grandchildScript)}], {`,
+        '  stdio: ["ignore", "inherit", "ignore"],',
+        "});",
+        `writeFileSync(${JSON.stringify(grandchildPidFile)}, String(gc.pid), "utf8");`,
+        "const deadline = Date.now() + 10_000;",
+        `while (!existsSync(${JSON.stringify(grandchildWrote)}) && Date.now() < deadline) {`,
+        "  await new Promise((done) => setTimeout(done, 20));",
+        "}",
+        "process.exit(0);",
+      ].join("\n"),
+      "utf8",
+    );
 
-    // On Windows the parent's own exit ends things, not the harness's timeout (see above).
+    // Linux: room for both processes to start on a loaded runner. The run then lasts about this
+    // plus the harness's 1.5 s SIGTERM-to-SIGKILL escalation.
+    const gcTimeoutMs = onWindows ? 15_000 : 2_000;
     const gcResult = await spawnNodeScript(sb, grandchildParentScript, [], {
-      timeoutMs: onWindows ? 15_000 : 250,
+      timeoutMs: gcTimeoutMs,
     });
-    expect(gcResult.durationMs).toBeLessThan(5_000);
+    // Checked first, so a start-up that outlasts the timeout says so instead of showing up as an
+    // empty stdout below.
+    expect(existsSync(grandchildWrote), "the grandchild wrote before the timeout").toBe(true);
+    expect(gcResult.durationMs).toBeLessThan(onWindows ? 5_000 : gcTimeoutMs + 5_000);
     expect(gcResult.stdout).toContain("gc-alive");
 
     const gcPid = Number((await readFile(grandchildPidFile, "utf8")).trim());

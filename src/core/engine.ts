@@ -74,6 +74,7 @@ import {
   findExclusionPolicyViolation,
 } from "./exclusionPolicy.ts";
 import { scrubTextForCloud } from "./hybridPipeline.ts";
+import { withToolAwareContextFit } from "./contextFit.ts";
 import { ensureFileMatchesPin } from "./pinnedDigest.ts";
 import type { ModelBinding, ModelRouter, TaskRoutingContext } from "./modelRouter.ts";
 import type { OfflineCoordinator } from "./offlineCoordinator.ts";
@@ -2322,10 +2323,11 @@ export class LocalEngine {
       if (this.loaded.stale) {
         // Started over with the model kept in memory: same working space, new instructions.
         const { LlamaChatSession } = this.loaded.llamaMod;
-        this.loaded.session = new LlamaChatSession({
-          contextSequence: this.loaded.sequence,
-          systemPrompt,
-        });
+        const { sequence } = this.loaded;
+        this.loaded.session = withToolAwareContextFit(
+          (contextShift) =>
+            new LlamaChatSession({ contextSequence: sequence, systemPrompt, contextShift }),
+        );
         this.loaded.stale = false;
         if (this.history.length > 0) {
           const system = this.loaded.session
@@ -2953,10 +2955,14 @@ export class LocalEngine {
         });
       }
       const { LlamaChatSession } = loaded.llamaMod;
-      const session = new LlamaChatSession({
-        contextSequence: context.getSequence(),
-        systemPrompt: instructions,
-      });
+      const session = withToolAwareContextFit(
+        (contextShift) =>
+          new LlamaChatSession({
+            contextSequence: context.getSequence(),
+            systemPrompt: instructions,
+            contextShift,
+          }),
+      );
       let closed = false;
       return {
         session,
@@ -3358,7 +3364,10 @@ export class LocalEngine {
       evictable: false,
     });
     const sequence = context.getSequence();
-    const session = new llamaMod.LlamaChatSession({ contextSequence: sequence, systemPrompt });
+    const session = withToolAwareContextFit(
+      (contextShift) =>
+        new llamaMod.LlamaChatSession({ contextSequence: sequence, systemPrompt, contextShift }),
+    );
     if (this.history.length > 0) {
       const system = session.getChatHistory().filter((item) => item.type === "system");
       session.setChatHistory([...system, ...this.history]);

@@ -4,7 +4,7 @@ import {
   detectDistributionChannel,
   shouldCheckGithubUpdates,
   type UpdateCheckResult,
-} from "../shared/edition.ts";
+} from "../shared/distribution.ts";
 import {
   DEFAULT_PINNED_MANIFEST_ORIGINS,
   DEFAULT_SIGNED_MANIFEST_URL,
