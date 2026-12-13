@@ -204,5 +204,5 @@ The tests need Node.js 24 or newer. The plugin sandbox tests need `bwrap` with u
 | `browser-bridge/` | Read-only WebExtension + Native Messaging host (`app.astranavi.dom_bridge`) + cross-platform installer |
 | `phone-app/` & `ios-app/` | Android companion APK (`app.astranavi.station`, built by `scripts/build-android.sh`) + iOS PWA & SwiftUI sources |
 | `docs/` | Claims ledger (`CLAIMS.md`), architecture blueprint (`ARCHITECTURE_UPGRADE_PLAN.md`), Open Ecosystem Spec (`OPEN_SPEC.md`), OpenAPI 3.1 (`api/openapi.yaml`), distribution & triage playbooks |
-| `train/` & `evals/` | Local LoRA SFT/embedder trainer (`train/lora.py`), 212-case live eval suite, 500-case fuzz gate, and `BENCHMARKS.md` |
+| `train/` & `evals/` | Local LoRA SFT/embedder trainer (`train/lora.py`), 226-case live eval suite, 500-case fuzz gate, and `BENCHMARKS.md` |
 | `tests/` | <!-- counts:unit -->640<!-- /counts --> Vitest unit files + `tests/e2e/` 5-tier opaque-box & adversarial security suites (<!-- counts:e2e -->80<!-- /counts --> E2E files); `tests/noUnreferencedModules.test.ts` fails CI on any `src/` module no production entrypoint reaches |
