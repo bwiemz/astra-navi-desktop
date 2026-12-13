@@ -1,6 +1,6 @@
 # Phase 7b: a per-turn time budget — design
 
-Status: proposed to the sessions' group (G5), 2026-12-13; revised with the G5 answers. Brandon is away; under his standing rule,
+Status: proposed to the sessions' group (G5), 2026-12-13; revised with the G5 answers. The owner is away; under his standing rule,
 design calls are made by the sessions as a group (board rule 7). G4 on the coordination board holds the
 13 agreed conditions this design implements; each is cited as (G4.n).
 
