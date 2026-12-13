@@ -243,3 +243,33 @@ For the offer to continue:
 - The affirmative list's exact entries and how her name is stripped.
 - How the five shared-loop callers receive the budget (an option beside `maxToolSteps`).
 - Whether `TurnBudget` is a class or a closure (no parameter properties: `erasableSyntaxOnly`).
+
+## Decisions made while building
+
+These calls were made during the build, where the design left room. Each says what was decided and why.
+
+- **Aborted-turn test is split (R1).** The "no wrap-up after an aborted turn" check stays with the budget stop. The "no offer, no pending offer" half moved to the offer task, because the offer does not exist before then.
+- **Every task that adds a test file regenerates the README counts (R2).** The doc-count checks stay green between tasks, at the price of the README changing in several commits.
+- **Absence of a budget is tested by behaviour (R3).** If a daemon-level test cannot see the budget without a test-only hook, it checks that every call runs and the trace has no budget key. No time passes and no hook is added.
+- **The "carry on" matcher is tolerant but exact about "yes" (R4).** It trims, lowercases, collapses spaces, drops commas and trailing `.`/`!`, and accepts her name or "please" before and "please"/"thanks" after. "yes" or "yeah" may precede a phrase. A bare yes, yeah, sure or ok never matches, so a "yes" to some other question cannot start a job.
+- **Stop handling details (R5).** Every "stop" result fires the stop listeners, listening returns an unsubscribe, and used time never goes negative when the clock steps backward.
+- **One red intermediate state is accepted (R6).** The unreferenced-module check fails until the second task imports the new module. The PR is squash-merged, so no red commit reaches `next`.
+- **The saved-task test moves later (R7).** The check that a saved task's second step runs although the turn's budget ran out in the first needs a real daemon with limits, which arrives with the daemon option.
+- **A budget stop folds follow-through corrections into the one wrap-up, without tools (R8).** The wrap-up prompt forbids tools, so a lookup flag is dropped. After a stop she answers from what she has instead of looking something up.
+- **A wrap-up never queues another wrap-up (R9).** This bounds the case where a stopped turn ends with an empty reply, which could otherwise queue wrap-ups forever.
+- **Follow-through findings become tool-free lines in the wrap-up (R10).** Folding the normal correction text would tell her to use tools while another line forbids them, which confuses small models. Each finding (claimed, looked, unchecked, stopped, sum) has its own short line. "No way to check" folds nothing, since it is moot when out of time.
+- **The wrap-up stays when a typed message is waiting (R11).** It only closes what was done, briefly and without tools. Skipping it, as the empty-reply retry does, would leave the stopped turn without an honest ending.
+- **The wrap-up also covers a budget stop that follow-through wants to correct (R12).** It replaces a tool-allowed correction that would be stopped anyway, with the retraction line. It adds no extra turn, so she does not answer twice.
+- **A new "wrap-up" check value in the trace (R13).** Turn X-Ray describes it as "out of time, so she was told to say plainly what was not done". Replay accepts the value, and budget wrap-ups never become training pairs.
+- **The stop listener is written in Prettier's form (R14).** The one-line `.finally` chain was not Prettier output, so it was split into a named run and an await.
+- **The daemon option adds as few lines as possible to the large runtime file (R15).** It reuses the existing brain import and types the option from the brain's own dependencies, which keeps the file under its line cap.
+- **The saved-task workflow test prefers a real turn (R16).** Failing that, it runs a two-step workflow on a daemon with 0 ms limits and checks both steps ran and neither was declined, which shows structurally that saved tasks have no budget.
+- **She offers to carry on only when she declined a call (R17).** On backends where the model asks for each next call (llama-server, cloud), the loop stops before the model asks for its next call, so nothing proves work was left. There she rarely offers. The default in-process engine does decline a real call.
+- **A background job keeps the restrictions the conversation earned (R18).** The job's turn copies every per-conversation restriction that starting a new conversation would reset (outside-text reading, pulse and LAN limits, and the visual, audio, context-pulse and MCP taints). A job must not shed a restriction the conversation had.
+- **The saved job text is only his words (R19).** The "Already done" list lives only in memory and reaches only the job's turn. Done-lines can carry outside text, and the queued event and record are visible to local listeners before the job is marked tainted.
+- **A forged `queue:` task id is tolerated (R20).** A chat send with such an id could pick up a continuation, but it only adds restrictions and his own offer-time words, and ids are random. The session building the "own words" consumer (3a98d3) was told as a note.
+- **The one-shot CLI has no budget (R21).** `astra chat` with no daemon running exits after one reply, so "carry on" could never be taken up and a job would die with the process. The app and `astra daemon start --foreground` keep budgets. This overrides the plan for that one site.
+- **Done-lines and web addresses are guarded (R22).** A done-line keeps a result only for calls that read no outside text, and a continuation learns web addresses only from his words, never from the task text. The cost is that a job may redo a lookup it could have reused.
+- **Titles and cuts are by code point (R23).** The job title is built from the cleaned words, and the done-line (120) and job report (300) cuts use the same code-point cut instead of a plain slice, so no character is split.
+- **No offer on a dry run (R24).** A dry-run turn changes nothing, so offering to carry it on would be wrong. This has a test.
+- **Turn X-Ray does not link the stopped turn to its job.** The spec's `continuedAs` field and its "Carried on in the background" line are not built in v1. The carry-on message is a short-circuit turn that emits no trace, so linking would need new plumbing. The job is still listed in Background jobs under his words.

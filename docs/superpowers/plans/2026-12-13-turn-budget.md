@@ -47,7 +47,8 @@ on `.claude/coordination/BOARD.md` (untracked, primary checkout) are binding; th
   **not** match (my call, building on d9bb79's G5 condition that the offer names its words: a "yes" to
   some other question can never start a job).
 - Budgets are opt-in: Brain default none; `AstraDaemonOptions.turnBudgets?: TurnBudgetLimits`, absent =
-  none; only main/index.ts ~2757 and cli/index.ts ~533 and ~2775 pass `DEFAULT_TURN_BUDGETS`.
+  none; only main/index.ts (~2768) and cli/index.ts (~2778, the `astra daemon start --foreground` site) pass
+  `DEFAULT_TURN_BUDGETS`. The standalone one-shot CLI daemon (`withStandaloneDaemon`) gets none (Ruling R21).
 - src/daemon/runtime.ts: at most 4 new lines (5,493 now; cap 5,500 in noUnreferencedModules.test.ts:34
   and p3ArchitectureBoundaries.test.ts:16). Handler modules stay under 1,750 lines.
 - `ownerWords` and the taint snapshot are never on `SendOptions`, `AgentJobSpec` or any wire type; only
