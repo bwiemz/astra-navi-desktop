@@ -9,6 +9,9 @@ import {
   type Hands,
 } from "../src/core/hands.ts";
 import { createDesktopTools } from "../src/core/desktopTools.ts";
+import type { ToolPresence } from "../src/core/workPresenceHost.ts";
+import type { WorkTargetRequest } from "../src/shared/workPresence.ts";
+import { SemanticResolver } from "../src/core/semanticBridge.ts";
 import { createHandsTools } from "../src/core/handsTools.ts";
 import { rememberSomMarks } from "../src/core/operateRules.ts";
 import { TOOLS, type PolicyContext, type RequestSummary } from "../src/core/permissions.ts";
@@ -23,6 +26,7 @@ const desk = vi.hoisted(() => ({
   readClipboard: vi.fn(),
   writeClipboard: vi.fn(),
   rehearsing: vi.fn(),
+  listWindows: vi.fn(),
 }));
 vi.mock("../src/core/desktop.ts", async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
@@ -103,7 +107,17 @@ interface Rig {
   state: { tainted: number; answer: boolean; policy: Partial<PolicyContext> };
 }
 
-function rig(options: { sight?: boolean } = {}): Rig {
+interface RigOptions {
+  sight?: boolean;
+  presence?: ToolPresence;
+  handsOff?: boolean;
+  /** Routes clicks through the structured resolver, as the real brain does. */
+  resolver?: boolean;
+  /** Extra eyes: what a grounding sight adds to the stand-in. */
+  sightExtras?: Record<string, unknown>;
+}
+
+function rig(options: RigOptions = {}): Rig {
   const state: Rig["state"] = { tainted: 0, answer: true, policy: {} };
   const asked: Asked[] = [];
   const audited: string[] = [];
@@ -126,6 +140,7 @@ function rig(options: { sight?: boolean } = {}): Rig {
           signal,
         )
       ).map((spot) => ({ ...spot, near: spot.near ?? spot.line })),
+    ...options.sightExtras,
   };
   const host: ToolHost = {
     policy: () => ({
@@ -151,8 +166,11 @@ function rig(options: { sight?: boolean } = {}): Rig {
       return Promise.resolve(state.answer);
     },
     step: () => (steps += 1),
+    ...(options.presence ? { presence: options.presence } : {}),
   };
   const tools = createHandsTools(host, {
+    ...(options.handsOff ? { isHandsOff: () => true } : {}),
+    ...(options.resolver ? { semanticResolver: new SemanticResolver() } : {}),
     hands: hands as unknown as Hands,
     sight: options.sight === false ? undefined : (sightStandIn as unknown as Sight),
     scriptDir: SCRIPTS,
@@ -1261,5 +1279,332 @@ describe("Set-of-Mark visual grounding & clicking", () => {
     expect(await operate({ action: "click", window: "kate", which: 1 })).toContain(
       "Call look_at_screen first",
     );
+  });
+});
+
+describe("telling where she is about to act", () => {
+  const KATE_RECT = { x: 100, y: 100, width: 800, height: 600 };
+  const SAVE_RECT = { x: 140, y: 150, width: 80, height: 30 };
+
+  /** A presence stand-in that writes into a log shared with the fake hands. */
+  function recorder(order: string[]): { presence: ToolPresence; calls: WorkTargetRequest[] } {
+    const calls: WorkTargetRequest[] = [];
+    const presence: ToolPresence = {
+      target: async (req) => {
+        calls.push(req);
+        order.push(`presence:${req.kind}`);
+      },
+      subject: async () => undefined,
+      launch: (_hint, run) => run(),
+    };
+    return { presence, calls };
+  }
+
+  function listing(rect?: { x: number; y: number; width: number; height: number }) {
+    return {
+      window: "notes.txt",
+      controls: [{ n: 1, kind: "button", name: "Save", ...(rect ? { rect } : {}) }],
+      more: 0,
+      text: [],
+    };
+  }
+
+  beforeEach(() => {
+    desk.rehearsing.mockReturnValue(true);
+  });
+
+  it("says where a pressed control is, before the press", async () => {
+    const order: string[] = [];
+    const { presence, calls } = recorder(order);
+    const { operate, hands } = rig({ presence });
+    hands.controls.mockResolvedValue(listing(SAVE_RECT));
+    hands.press.mockImplementation(async () => {
+      order.push("press");
+      return { kind: "button", name: "Save" };
+    });
+    await operate({ action: "press", window: "kate", name: "Save" });
+    expect(calls).toEqual([{ kind: "press", windowRect: KATE_RECT, elementRect: SAVE_RECT }]);
+    expect(order).toEqual(["presence:press", "press"]);
+  });
+
+  it("leaves out a control rect whose centre is not inside the window", async () => {
+    const order: string[] = [];
+    const { presence, calls } = recorder(order);
+    const { operate, hands } = rig({ presence });
+    // Window-relative numbers, as some toolkits report them: the centre is at 50, 25.
+    hands.controls.mockResolvedValue(listing({ x: 10, y: 10, width: 80, height: 30 }));
+    hands.press.mockResolvedValue({ kind: "button", name: "Save" });
+    await operate({ action: "press", window: "kate", name: "Save" });
+    expect(calls).toEqual([{ kind: "press", windowRect: KATE_RECT }]);
+  });
+
+  it("describes the window alone when the control has no rect", async () => {
+    const { presence, calls } = recorder([]);
+    const { operate, hands } = rig({ presence });
+    hands.controls.mockResolvedValue(listing());
+    hands.press.mockResolvedValue({ kind: "button", name: "Save" });
+    await operate({ action: "press", window: "kate", name: "Save" });
+    expect(calls).toEqual([{ kind: "press", windowRect: KATE_RECT }]);
+  });
+
+  it("describes a filled field like a press", async () => {
+    const order: string[] = [];
+    const { presence, calls } = recorder(order);
+    const { operate, hands } = rig({ presence });
+    hands.controls.mockResolvedValue(listing(SAVE_RECT));
+    hands.fill.mockImplementation(async () => {
+      order.push("fill");
+      return { field: "Save", now: "x" };
+    });
+    await operate({ action: "fill", window: "kate", name: "Save", text: "x" });
+    expect(calls).toEqual([{ kind: "press", windowRect: KATE_RECT, elementRect: SAVE_RECT }]);
+    expect(order).toEqual(["presence:press", "fill"]);
+  });
+
+  it("gives the exact point of a double click on a control, before the click", async () => {
+    const order: string[] = [];
+    const { presence, calls } = recorder(order);
+    const { operate, hands } = rig({ presence, resolver: true });
+    hands.controls.mockResolvedValue(listing(SAVE_RECT));
+    hands.pointer.mockImplementation(async () => {
+      order.push("pointer");
+    });
+    await operate({ action: "click", window: "kate", name: "Save", how: "double" });
+    expect(calls).toEqual([
+      { kind: "pointer", windowRect: KATE_RECT, clickPoint: { x: 180, y: 165 }, elementRect: SAVE_RECT },
+    ]);
+    expect(order).toEqual(["presence:pointer", "pointer"]);
+  });
+
+  it("gives the point where words were found, before the click", async () => {
+    const order: string[] = [];
+    const { presence, calls } = recorder(order);
+    const { operate, hands, findOnScreen } = rig({ presence });
+    findOnScreen.mockImplementation(async () => {
+      order.push("capture");
+      return [{ line: "File Edit View", x: 0.25, y: 0.3 }];
+    });
+    hands.pointer.mockImplementation(async () => {
+      order.push("pointer");
+    });
+    await operate({ action: "click", window: "kate", name: "Edit" });
+    expect(calls).toEqual([
+      { kind: "look", windowRect: KATE_RECT },
+      { kind: "pointer", windowRect: KATE_RECT, clickPoint: { x: 500, y: 300 } },
+    ]);
+    expect(order).toEqual(["presence:look", "capture", "presence:pointer", "pointer"]);
+  });
+
+  it("gives the point the visual grounder chose, before the click", async () => {
+    const order: string[] = [];
+    const { presence, calls } = recorder(order);
+    const { operate, hands } = rig({
+      presence,
+      sightExtras: {
+        hasVisualGrounder: () => true,
+        groundTargetInWindow: async () => ({
+          grounded: true,
+          coordinate: { normX: 0.3, normY: 0.4 },
+          modelUsed: "test",
+        }),
+      },
+    });
+    hands.controls.mockResolvedValue(listing());
+    hands.pointer.mockImplementation(async () => {
+      order.push("pointer");
+    });
+    await operate({ action: "click", window: "kate", name: "Nowhere" });
+    expect(calls.at(-1)).toEqual({
+      kind: "pointer",
+      windowRect: KATE_RECT,
+      clickPoint: { x: 600, y: 400 },
+    });
+    expect(order.slice(-2)).toEqual(["presence:pointer", "pointer"]);
+  });
+
+  it("gives the point of a numbered mark, before the click", async () => {
+    const order: string[] = [];
+    const { presence, calls } = recorder(order);
+    const { operate, hands } = rig({ presence });
+    hands.pointer.mockImplementation(async () => {
+      order.push("pointer");
+    });
+    rememberSomMarks(
+      "{kate}",
+      buildSomMarks({
+        window: KATE_RECT,
+        desktop: { width: 2000, height: 1000 },
+        controls: [],
+        ocrBoxes: [
+          { text: "View", line: "File Edit View", near: "File Edit View", left: 16, top: 8, right: 48, bottom: 24, confidence: 0.92 },
+        ],
+      }),
+    );
+    await operate({ action: "click", window: "kate", which: 1 });
+    rememberSomMarks("{kate}", []);
+    expect(calls).toEqual([
+      { kind: "pointer", windowRect: KATE_RECT, clickPoint: { x: 132, y: 116 } },
+    ]);
+    expect(order).toEqual(["presence:pointer", "pointer"]);
+  });
+
+  it("says typing, keys and scrolling happen in the window, before they happen", async () => {
+    for (const [input, real] of [
+      [{ action: "type", text: "hello" }, "clipboard"],
+      [{ action: "key", keys: "enter" }, "keys"],
+      [{ action: "scroll" }, "pointer"],
+    ] as const) {
+      const order: string[] = [];
+      const { presence, calls } = recorder(order);
+      const { operate, hands } = rig({ presence });
+      desk.writeClipboard.mockImplementation(async () => {
+        order.push("clipboard");
+      });
+      hands.keys.mockImplementation(async () => {
+        order.push("keys");
+      });
+      hands.pointer.mockImplementation(async () => {
+        order.push("pointer");
+      });
+      await operate({ ...input, window: "kate" });
+      expect(calls).toEqual([{ kind: "type", windowRect: KATE_RECT }]);
+      expect(order[0]).toBe("presence:type");
+      expect(order).toContain(real);
+    }
+  });
+
+  it("never carries a title, a name or text", async () => {
+    const { presence, calls } = recorder([]);
+    const { operate, hands } = rig({ presence });
+    hands.controls.mockResolvedValue(listing(SAVE_RECT));
+    hands.press.mockResolvedValue({ kind: "button", name: "Save" });
+    await operate({ action: "press", window: "kate", name: "Save" });
+    await operate({ action: "type", window: "kate", text: "my secret words" });
+    const wire = JSON.stringify(calls);
+    for (const word of ["Kate", "kate", "notes", "Save", "secret", "4242"]) {
+      expect(wire).not.toContain(word);
+    }
+  });
+
+  it("says nothing when hands are off", async () => {
+    const { presence, calls } = recorder([]);
+    const { operate } = rig({ presence, handsOff: true });
+    expect(await operate({ action: "type", window: "kate", text: "hello" })).toMatch(/^That failed/);
+    expect(calls).toEqual([]);
+  });
+
+  it("says nothing when a protected game is the target", async () => {
+    desk.desktopLayout.mockResolvedValue(
+      layoutOf([win({ id: "{val}", app: "valorant", title: "VALORANT", active: true }), hers]),
+    );
+    const { presence, calls } = recorder([]);
+    const { operate } = rig({ presence });
+    expect(await operate({ action: "key", window: "valorant", keys: "enter" })).toMatch(/^That failed/);
+    expect(calls).toEqual([]);
+  });
+
+  it("says nothing about a private window", async () => {
+    desk.desktopLayout.mockResolvedValue(
+      layoutOf([
+        win({ id: "{p}", app: "firefox", title: "Sign in - Private Browsing", active: true }),
+        hers,
+      ]),
+    );
+    const { presence, calls } = recorder([]);
+    const { operate } = rig({ presence });
+    expect(await operate({ action: "type", window: "firefox", text: "hello" })).toMatch(/^That failed/);
+    expect(calls).toEqual([]);
+  });
+
+  it("works exactly as before when nothing listens", async () => {
+    const { operate, hands } = rig();
+    hands.controls.mockResolvedValue(listing(SAVE_RECT));
+    hands.press.mockResolvedValue({ kind: "button", name: "Save" });
+    expect(await operate({ action: "press", window: "kate", name: "Save" })).toContain(
+      'Pressed the button "Save"',
+    );
+    expect(hands.controls).not.toHaveBeenCalled();
+  });
+});
+
+describe("window tools telling where they act", () => {
+  const KATE_RECT = { x: 100, y: 100, width: 800, height: 600 };
+
+  function desktopRig(order: string[], calls: WorkTargetRequest[]) {
+    const presence: ToolPresence = {
+      target: async (req) => {
+        calls.push(req);
+        order.push(`presence:${req.kind}`);
+      },
+      subject: async () => undefined,
+      launch: (_hint, run) => run(),
+    };
+    const lookAtWindowWithSom = vi.fn(async () => {
+      order.push("capture");
+      return { description: "", text: "", marks: [] };
+    });
+    const tools = createDesktopTools(
+      {
+        policy: () => ({ workspace: SCRIPTS, home: SCRIPTS, ownApps: OWN }),
+        memory: undefined as never,
+        learnAddresses: () => undefined,
+        noteOutsideText: () => undefined,
+        noteChange: () => undefined,
+        signal: () => undefined,
+        activity: () => undefined,
+        ran: () => undefined,
+        ask: async () => true,
+        step: () => 0,
+        presence,
+      },
+      {
+        sight: { lookAtWindowWithSom, lookAtScreen: vi.fn() } as unknown as Sight,
+        hands: { controls: vi.fn(async () => ({ controls: [] })) } as unknown as Hands,
+        ownApps: OWN,
+        scriptDir: SCRIPTS,
+      },
+    );
+    return {
+      look: tools[TOOLS.lookAtScreen] as unknown as {
+        handler(input: { window?: string }): Promise<string>;
+      },
+      windows: tools[TOOLS.windows] as unknown as {
+        handler(input: { action: string; window?: string }): Promise<string>;
+      },
+    };
+  }
+
+  it("says which window she is about to look at, before the picture", async () => {
+    const order: string[] = [];
+    const calls: WorkTargetRequest[] = [];
+    const { look } = desktopRig(order, calls);
+    await look.handler({ window: "kate" });
+    expect(calls).toEqual([{ kind: "look", windowRect: KATE_RECT }]);
+    expect(order).toEqual(["presence:look", "capture"]);
+  });
+
+  it("says which window she is about to move, before moving it", async () => {
+    for (const action of ["focus", "minimize", "maximize", "close"]) {
+      const order: string[] = [];
+      const calls: WorkTargetRequest[] = [];
+      const { windows } = desktopRig(order, calls);
+      desk.listWindows.mockResolvedValue([kate, konsole, game, hers]);
+      desk.actOnWindow.mockImplementation(async () => {
+        order.push("act");
+        return true;
+      });
+      await windows.handler({ action, window: "kate" });
+      expect(calls).toEqual([{ kind: "window", windowRect: KATE_RECT }]);
+      expect(order).toEqual(["presence:window", "act"]);
+    }
+  });
+
+  it("says nothing when no window matches", async () => {
+    const calls: WorkTargetRequest[] = [];
+    const { windows } = desktopRig([], calls);
+    desk.listWindows.mockResolvedValue([kate, konsole, game, hers]);
+    await windows.handler({ action: "focus", window: "nothing-like-this" });
+    await windows.handler({ action: "list" });
+    expect(calls).toEqual([]);
   });
 });

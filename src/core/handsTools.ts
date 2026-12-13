@@ -37,6 +37,7 @@ import {
   type OperateInput,
 } from "./operateRules.ts";
 import { TOOLS } from "./permissions.ts";
+import { rectInsideWindow, windowRectOf } from "./workPresenceHost.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
 import { assertSafeDesktopDispatch, matchControlExact } from "./platform/safety.ts";
 import {
@@ -50,6 +51,7 @@ import {
 } from "./semanticBridge.ts";
 import type { Sight, TextSpot } from "./sight.ts";
 import type { HybridVisualGrounder } from "./visualGrounder.ts";
+import type { PresenceRect, WorkTargetKind } from "../shared/workPresence.ts";
 
 /** What working inside other programs needs. */
 export interface HandsServices {
@@ -135,6 +137,33 @@ export function createHandsTools(
       guard: antiCheatGuard,
       targets: [target?.app, target?.title, active?.app, active?.title],
     });
+  };
+
+  /** Tells the desktop app where she is about to act (geometry only); a no-op without one. */
+  const showAt = async (
+    kind: WorkTargetKind,
+    target: WindowDetail,
+    extra: { elementRect?: PresenceRect; clickPoint?: { x: number; y: number } } = {},
+  ): Promise<void> => {
+    const windowRect = windowRectOf(target);
+    const elementRect = rectInsideWindow(extra.elementRect, windowRect);
+    await host.presence?.target({
+      kind,
+      windowRect,
+      ...(elementRect ? { elementRect } : {}),
+      ...(extra.clickPoint ? { clickPoint: extra.clickPoint } : {}),
+    });
+  };
+
+  /** Where a named control is, for the presence call only; looked up only when someone listens. */
+  const controlRectOf = async (
+    where: { pid: number; title: string },
+    wanted: { name?: string; which?: number },
+  ): Promise<PresenceRect | undefined> => {
+    if (!host.presence) return undefined;
+    const list = await a11y.controls(where, wanted.name ?? "").catch(() => null);
+    const matched = list ? matchControlExact(list.controls, wanted) : null;
+    return matched?.kind === "match" ? matched.control.rect : undefined;
   };
 
   /** True while the window is still the one in front: checked right before keys are sent. */
@@ -225,6 +254,7 @@ export function createHandsTools(
         }
         const button = step.how === "right" ? "right" : "left";
         assertAntiCheatSafe("click", target, under);
+        await showAt("pointer", target, { clickPoint: { x, y } });
         await injector.pointer(mark.center.x, mark.center.y, {
           button,
           clicks: step.how === "double" ? 2 : 1,
@@ -253,6 +283,7 @@ export function createHandsTools(
     // The screen is read afresh every time, even when she is picking from a list she was
     // just shown: where the words were a moment ago is not where a click may go now.
     let found: TextSpot[];
+    await showAt("look", target);
     try {
       found = await sight.findOnScreen(phrase, host.signal(), {
         left: target.x / layout.width,
@@ -320,6 +351,7 @@ export function createHandsTools(
           }
           const button = step.how === "right" ? "right" : "left";
           assertAntiCheatSafe("click", target, underGrounded);
+          await showAt("pointer", target, { clickPoint: { x: gx, y: gy } });
           await injector.pointer(grounded.coordinate.normX, grounded.coordinate.normY, {
             button,
             clicks: step.how === "double" ? 2 : 1,
@@ -385,6 +417,7 @@ export function createHandsTools(
     }
     const button = step.how === "right" ? "right" : "left";
     assertAntiCheatSafe("click", target, under);
+    await showAt("pointer", target, { clickPoint: { x, y } });
     await injector.pointer(spot.x, spot.y, { button, clicks: step.how === "double" ? 2 : 1 });
     return `Clicked on "${phrase}" in ${target.app}${rehearsing() ? " (rehearsal: nothing was really clicked)" : ""}.${NEXT}`;
   };
@@ -466,11 +499,11 @@ export function createHandsTools(
           const control = { name: step.name, which: step.which };
           const hasStructuredRouting = Boolean(
             services.semanticResolver ||
-              services.mcpBridge ||
-              services.editorLsp ||
-              services.browserDom ||
-              services.pipeWire ||
-              services.visualGrounder,
+            services.mcpBridge ||
+            services.editorLsp ||
+            services.browserDom ||
+            services.pipeWire ||
+            services.visualGrounder,
           );
           const resolver = hasStructuredRouting
             ? (services.semanticResolver ?? new SemanticResolver())
@@ -492,7 +525,10 @@ export function createHandsTools(
                       });
                       if (mcpRes) {
                         host.noteOutsideText();
-                        const text = mcpRes.content.map((c) => c.text ?? "").filter(Boolean).join("\n");
+                        const text = mcpRes.content
+                          .map((c) => c.text ?? "")
+                          .filter(Boolean)
+                          .join("\n");
                         return `Controls via MCP connector (${target.app}):\n${text}`;
                       }
                     }
@@ -593,6 +629,9 @@ export function createHandsTools(
                 }
               }
               try {
+                await showAt("press", target, {
+                  elementRect: await controlRectOf(where, pressing),
+                });
                 const pressed = await a11y.press(where, pressing);
                 const state =
                   pressed.on === undefined ? "" : ` It is now ${pressed.on ? "on" : "off"}.`;
@@ -641,8 +680,13 @@ export function createHandsTools(
                       });
                       if (mcpRes) {
                         host.noteOutsideText();
-                        const text = mcpRes.content.map((c) => c.text ?? "").filter(Boolean).join("\n");
-                        return text || `Clicked "${step.name}" via MCP connector (${target.app}).${NEXT}`;
+                        const text = mcpRes.content
+                          .map((c) => c.text ?? "")
+                          .filter(Boolean)
+                          .join("\n");
+                        return (
+                          text || `Clicked "${step.name}" via MCP connector (${target.app}).${NEXT}`
+                        );
                       }
                     }
                     return null;
@@ -697,9 +741,17 @@ export function createHandsTools(
                       assertAntiCheatSafe("click", target, under);
                       const button = step.how === "right" ? "right" : "left";
                       const clicks = step.how === "double" ? 2 : 1;
-                      await injector.pointer(px / layout.width, py / layout.height, { button, clicks });
+                      await showAt("pointer", target, {
+                        clickPoint: { x: px, y: py },
+                        elementRect: rect,
+                      });
+                      await injector.pointer(px / layout.width, py / layout.height, {
+                        button,
+                        clicks,
+                      });
                       return `Clicked (${step.how}) the ${matched.control.kind} "${matched.control.name}" in ${target.app}${rehearsing() ? " (rehearsal: nothing was really clicked)" : ""}.${NEXT}`;
                     }
+                    await showAt("press", target, { elementRect: matched.control.rect });
                     const pressed = await a11y.press(where, { name: matched.control.name });
                     const state =
                       pressed.on === undefined ? "" : ` It is now ${pressed.on ? "on" : "off"}.`;
@@ -726,6 +778,7 @@ export function createHandsTools(
                 return "Nothing was filled in: say which field (name). To add text where the cursor is, use type.";
               }
               try {
+                await showAt("press", target, { elementRect: await controlRectOf(where, control) });
                 const filled = await a11y.fill(where, control, step.text);
                 return `Filled in the field${filled.field ? ` "${filled.field}"` : ""} in ${target.app}${rehearsing() ? " (rehearsal: nothing was really changed)" : `. It now reads: "${filled.now.slice(0, 200)}"`}.${NEXT}`;
               } catch (error) {
@@ -748,6 +801,7 @@ export function createHandsTools(
                 return "Nothing was typed: that window could not be brought to the front.";
               }
               if (adapter) {
+                await showAt("type", target);
                 await wait(120);
                 if (!(await stillInFront(target))) {
                   return "Nothing was typed: another window came to the front just then.";
@@ -759,6 +813,7 @@ export function createHandsTools(
               // Typed by pasting, which carries any language's letters. What Captain had
               // copied is put back afterwards.
               assertAntiCheatSafe("type", target, activeForeground);
+              await showAt("type", target);
               const writePasteClip = (clipText: string) =>
                 antiCheatGuard
                   ? writeClipboard(clipText, undefined, {
@@ -799,6 +854,7 @@ export function createHandsTools(
                 return "Nothing was pressed: that window could not be brought to the front.";
               }
               const times = Math.min(30, Math.max(1, step.amount ?? 1));
+              await showAt("type", target);
               if (!(await stillInFront(target))) {
                 return "Nothing was pressed: another window came to the front just then.";
               }
@@ -827,6 +883,7 @@ export function createHandsTools(
                 return "Nothing was scrolled: another window is covering the middle of that one.";
               }
               assertAntiCheatSafe("scroll", target, under);
+              await showAt("type", target);
               await injector.pointer(x / layout.width, y / layout.height);
               const notches = Math.min(40, Math.max(-40, step.amount ?? 3));
               await injector.scroll(notches);

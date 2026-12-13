@@ -79,6 +79,42 @@ describe("createDaemonWorkPresence", () => {
     expect(Object.keys(seen[0] ?? {}).sort()).toEqual(["kind", "targetId", "windowRect"]);
   });
 
+  it("keeps only the known keys of a request carrying extras, and only geometry", async () => {
+    const seen: WorkTarget[] = [];
+    const port = createDaemonWorkPresence({
+      uiBridge: () => ({
+        onWorkTarget: async (t) => {
+          seen.push(t);
+          return { outcome: "ready" };
+        },
+      }),
+      ipc: () => null,
+      enabled: () => true,
+      newId: () => "id-2",
+    });
+    const sneaky = { ...REQ, title: "secret" } as WorkTargetRequest;
+    await expect(port.show(sneaky, { away: false })).resolves.toBe("ready");
+    expect(Object.keys(seen[0] ?? {}).sort()).toEqual(["kind", "targetId", "windowRect"]);
+    expect(JSON.stringify(seen[0])).not.toContain("secret");
+  });
+
+  it("is gated without asking anyone when the geometry is not finite", async () => {
+    const onWorkTarget = vi.fn(async () => ({ outcome: "ready" as const }));
+    const ipc = fakeIpc(true);
+    const port = createDaemonWorkPresence({
+      uiBridge: () => ({ onWorkTarget }),
+      ipc: () => ipc,
+      enabled: () => true,
+    });
+    const bad: WorkTargetRequest = {
+      kind: "press",
+      windowRect: { x: Number.NaN, y: 0, width: 10, height: 10 },
+    };
+    await expect(port.show(bad, { away: false })).resolves.toBe("gated");
+    expect(onWorkTarget).not.toHaveBeenCalled();
+    expect(ipc.callMock).not.toHaveBeenCalled();
+  });
+
   it("generates a different id per call by default", async () => {
     const ids: string[] = [];
     const port = createDaemonWorkPresence({

@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import {
   WORK_PRESENCE_CAPABILITY,
   WORK_PRESENCE_DAEMON_CAP_MS,
+  parseWorkTarget,
   type WorkPresencePort,
   type WorkTarget,
   type WorkTargetOutcome,
@@ -67,7 +68,9 @@ export function createDaemonWorkPresence(deps: DaemonWorkPresenceDeps): WorkPres
     async show(req: WorkTargetRequest, opts): Promise<WorkTargetOutcome> {
       try {
         if (!deps.enabled() || opts.away) return "gated";
-        const target: WorkTarget = { ...req, targetId: newId() };
+        // Rebuilt through the strict parser: only known geometry keys survive, bad geometry stops.
+        const target: WorkTarget | null = parseWorkTarget({ ...req, targetId: newId() });
+        if (!target) return "gated";
         const onWorkTarget = deps.uiBridge().onWorkTarget;
         if (onWorkTarget) {
           return await withinCap(Promise.resolve().then(() => onWorkTarget(target)));
