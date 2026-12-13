@@ -34,6 +34,7 @@ let runner: WorkflowRunner;
 let journal: SavedTaskJournal;
 let ask: ReturnType<typeof vi.fn>;
 let executed: string[];
+let finishedLog: boolean[];
 
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), "astra-save-task-"));
@@ -42,6 +43,7 @@ beforeEach(async () => {
   await mkdir(join(root, "ws"), { recursive: true });
   recorder = new WorkflowRecorder({ dataDir: join(root, "data") });
   executed = [];
+  finishedLog = [];
   runner = new WorkflowRunner({
     recorder,
     workspaceDir: join(root, "ws"),
@@ -74,6 +76,7 @@ function fakeHost(): ToolHost {
     ran: () => undefined,
     ask: ask as unknown as ToolHost["ask"],
     step: () => 1,
+    finished: (done) => finishedLog.push(done.ok),
   };
 }
 
@@ -138,6 +141,40 @@ describe("save_task", () => {
     ask.mockResolvedValueOnce(false);
     expect(await makeTool()(cleanDrives())).toBe("Not saved: the user said no.");
     expect(await recorder.list()).toEqual([]);
+  });
+
+  it("reads as not done to the follow-through check after his no and after a refusal", async () => {
+    didCleanup();
+    ask.mockResolvedValueOnce(false);
+    await makeTool()(cleanDrives());
+    await makeTool()(cleanDrives({ name: "   " }));
+    expect(finishedLog).toEqual([false, false]);
+    await makeTool()(cleanDrives());
+    expect(finishedLog).toEqual([false, false, true]);
+  });
+
+  it("shows the machine and the command template when a blank has no example", async () => {
+    didCleanup();
+    did("remote", { action: "run", machine: "pve", command: "uptime" });
+    await makeTool()(
+      cleanDrives({
+        params: [{ name: "folder", type: "string", description: "Where" }],
+        steps: [
+          {
+            tool: "remote",
+            args: {
+              action: "run",
+              machine: "pve",
+              command: "find '{{folder}}' -name '*.zst' -delete",
+              why: "old",
+            },
+          },
+        ],
+      }),
+    );
+    const detail = (ask.mock.calls[0]?.[0] as { detail: string }).detail;
+    expect(detail).toContain('machine="pve"');
+    expect(detail).toContain("find '{{folder}}' -name '*.zst' -delete");
   });
 
   it("removes the proposal when the question itself fails", async () => {
@@ -264,6 +301,18 @@ describe("checkSaveDraft", () => {
       /nas/,
     ],
     ["unquoted blank", cmdDraft("find {{folder}} -delete"), /'\{\{folder\}\}'/],
+    [
+      "blank between empty quotes",
+      cmdDraft("find ''{{folder}}'' -name x -delete"),
+      /single quotes/,
+    ],
+    [
+      "blank between two quoted pieces",
+      cmdDraft("find '/a/'{{folder}}'/b' -delete"),
+      /single quotes/,
+    ],
+    ["blank in double quotes", cmdDraft('find "{{folder}}" -delete'), /single quotes/],
+    ["blank after an escaped quote", cmdDraft("find \\'{{folder}}' -delete"), /single quotes/],
     ["undeclared blank", cmdDraft("find '{{x}}' -delete", { params: [] }), /x/],
     ["declared but unused", cmdDraft("echo hi"), /folder/],
     [

@@ -20,7 +20,7 @@ import {
   type WorkflowRecorder,
   type WorkflowSpec,
 } from "./workflowRecorder.ts";
-import type { WorkflowRunner } from "./workflowRunner.ts";
+import { describeWorkflowInvocation, type WorkflowRunner } from "./workflowRunner.ts";
 
 /** Steps and blanks a saved task may have, and the longest any text in it may be. */
 const MAX_STEPS = 60;
@@ -67,6 +67,37 @@ function draftStrings(draft: SaveTaskDraft): { where: string; text: string }[] {
     }
   });
   return out;
+}
+
+/**
+ * Whether the blank at `at` is the entire content of a single-quoted span, as in
+ * `'{{folder}}'`. Walks the shell's own quoting (backslash escapes outside single quotes,
+ * double quotes, single quotes) so that `''{{x}}''`, `'/a/'{{x}}'/b'`, `"{{x}}"` and
+ * `\'{{x}}'` are all refused: in each the filled-in text would sit outside single quotes,
+ * where a space or a wildcard in it would split or widen the command.
+ */
+function isWholeSingleQuotedWord(command: string, at: number, length: number): boolean {
+  let state: "none" | "single" | "double" = "none";
+  let opened = -1;
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    if (state === "single") {
+      if (ch === "'") {
+        if (opened === at - 1 && i === at + length) return true;
+        state = "none";
+      }
+    } else if (ch === "\\") {
+      i += 1;
+    } else if (state === "double") {
+      if (ch === '"') state = "none";
+    } else if (ch === "'") {
+      state = "single";
+      opened = i;
+    } else if (ch === '"') {
+      state = "double";
+    }
+  }
+  return false;
 }
 
 /**
@@ -164,7 +195,7 @@ export function checkSaveDraft(
         const isCommand =
           key === "command" && (step.tool === TOOLS.runCommand || step.tool === TOOLS.remote);
         const at = m.index;
-        if (isCommand && !(value[at - 1] === "'" && value[at + m[0].length] === "'")) {
+        if (isCommand && !isWholeSingleQuotedWord(value, at, m[0].length)) {
           return refuse(
             `step ${i + 1} must write the blank inside single quotes, as '{{${blank}}}', so what is filled in cannot change the command.`,
           );
@@ -298,7 +329,11 @@ async function describeForApproval(
   lines.push("Exact steps:");
   wf.steps.forEach((s, i) => {
     const p = exact?.steps[i];
-    const text = p?.ok && p.exactAction ? p.exactAction : `${s.tool}: ${stepTemplateText(s.args)}`;
+    // The template keeps every field (the machine too) with {{blank}} left in.
+    const text =
+      p?.ok && p.exactAction
+        ? p.exactAction
+        : describeWorkflowInvocation({ tool: s.tool ?? "", input: s.args });
     lines.push(
       `${i + 1}. ${text}${p && !p.ok && p.reason ? ` (could not be checked: ${p.reason})` : ""}`,
     );
@@ -311,11 +346,6 @@ async function describeForApproval(
     lines.push(...(await runListings(deps, wf, values)));
   }
   return lines.join("\n");
-}
-
-function stepTemplateText(args: Record<string, unknown>): string {
-  const command = args["command"];
-  return typeof command === "string" ? command : JSON.stringify(args);
 }
 
 /** Runs the read-only listings the gate allows without asking, and says what each found. */
