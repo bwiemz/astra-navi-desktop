@@ -615,6 +615,8 @@ export interface HerStoreOpened {
 interface EarlierTries {
   /** Whether a try was made: the look before opening is not taken again (see `HerStore.open`). */
   tried: boolean;
+  /** The key store a try checked her key with: not checked again by a later try given it too. */
+  keyChecked: EncryptedStore | null;
   /** The layouts a copy of the file was set aside for: not set aside a second time. */
   backedUp: Set<number>;
   /** What a try that brought the file forward did, when that try did not open it. */
@@ -694,7 +696,14 @@ export class HerStore {
       );
     }
     this.encryptedStoreRef = resolvedEncryptedStore;
-    this.encryptedStoreRef?.verifyKeyAccess();
+    // Her key is checked once per open, before it waits, as `new HerStore` checks it: in
+    // `HerStore.open`, by the first try given this key store. With the side file holding anything
+    // (as it does while another program reads her.db) the check reads a copy of the whole file,
+    // so not at every try.
+    if (this.encryptedStoreRef && earlier?.keyChecked !== this.encryptedStoreRef) {
+      this.encryptedStoreRef.verifyKeyAccess();
+      if (earlier) earlier.keyChecked = this.encryptedStoreRef;
+    }
     // Looked at before anything is written to the file, as it was found.
     this.unmarkedRowsAreHers =
       earlier?.unmarkedRowsAreHers ??
@@ -822,6 +831,7 @@ export class HerStore {
     const pauseMs = Math.max(0, wait.pauseMs ?? YIELDING_PAUSE_MS);
     const earlier: EarlierTries = {
       tried: false,
+      keyChecked: null,
       backedUp: new Set<number>(),
       opened: null,
       sideFileHeld: null,
