@@ -62,6 +62,21 @@ The steps below are the order of delivery. Each step must work end to end on its
 - A standing failure also reaches the phone (`reach.recordAlert`) when you are away from the desk.
 - A "needs you" decision card in the Mission Inbox can be answered from the phone.
 
+**Step 2 as built.** The owner approved these six decisions, and the build settled three more behaviours.
+
+1. A phone alert counts as the tell. On return she does not interrupt again; the failure is a digest line ("...; I sent it to your phone"), and the inbox card waits for an answer. "Green again" and the end line are not sent to the phone.
+2. A bare hour means the next one on a 12-hour clock ("until 6" at 15:00 is 18:00; at 19:00 it is 06:00 tomorrow). The confirmation names the exact time and says "tomorrow" when the date differs.
+3. A deadline runs from 2 minutes to 24 hours. Outside that she refuses and records nothing.
+4. Do-not-disturb while away sends nothing to the phone. It counts as busy, so only the deadline break-through applies.
+5. Inside the deadline window the 30-minute gap between failure tells becomes 5 minutes.
+6. If the failure text would make the Station keep the decision card PC-only (`isPcOnlyApprovalCard`), the prompt becomes a fixed neutral sentence and the error goes in the item summary.
+
+Settled while building:
+
+- While you are away with a reachable phone, a failure in the deadline's last 15 minutes goes to the phone, not spoken to an empty desk.
+- The digest says "I sent it to your phone" only when the Station recorded the alert; otherwise it holds the plain failure line.
+- If the project's own name would make the neutral card prompt PC-only, the name is dropped.
+
 **Step 3: other kinds of promise.**
 - The same record carries other kinds of promise (the review's commitment tracking).
 - This design keeps the record generic, but step 3 is designed separately.
@@ -266,7 +281,7 @@ The policy lives in the supervisor and is pure and clock-injected, so it can be 
 - **On start, the ledger loads:**
   - Active watches whose end has passed are ended, and the end line is held in the digest ("While you were away: I stopped watching…").
   - The rest resume, re-baselining their logs. A failure that happened while the daemon was down is reported in the resume line, not as an interruption.
-- **Line budget:** stopping a watch from the inbox and answering its decision card need the inbox hooks (`onStopTask`, and `onDecisionResolved`, which isn't wired yet). Both are written inline in `runtime.ts`. The plan must either move those hook bodies into the factory, which frees lines, or measure that they fit the roughly 40 spare lines. Exceeding the cap fails CI.
+- **Line budget:** stopping a watch from the inbox and answering its decision card need the inbox hooks (`onStopTask`, and `onDecisionResolved`, which is now wired). Both are written inline in `runtime.ts`. As built, `runtime.ts` is 5,493 of its 5,500-line cap by the cap test's count (`split("\n").length`), so about 7 lines are spare. Exceeding the cap fails CI.
 - **No feature flag (my call).** The feature only acts when asked, and `next` is the place for it to bake.
 
 ### 8. Testing
