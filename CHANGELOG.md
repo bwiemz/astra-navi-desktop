@@ -11,6 +11,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **A new look: her hologram.** Every window of hers (her window, settings, the workbench, live captions and the "Show me how" guide) is redrawn as deep-space glass in place of the comic-page look. Cyan marks what can be pressed or is on, her pink marks what is hers (listening, her mood, links), amber marks what waits on you, and red warns. What she says appears on a projected panel whose corner brackets and beam take the colour of her mood, and the stand under her feet is a glowing orbit ring. The dark glass keeps text readable on bright and dark wallpapers alike. Settings open wider (1000×820), so the categories stand in a rail on the left from 900 px up instead of a strip that scrolls sideways. The "Show me how" guide in her window, which had no styling, is now a panel. Headings and buttons use Chakra Petch (SIL OFL 1.1, bundled like the body font, which stays M PLUS Rounded 1c). Layout, controls and wording are unchanged. The colours live in one file, `src/renderer/src/theme.css`.
 - **Memory search no longer slows down with the square of her memories.** The word-match scorer (`MemoryStore.scored`, used by everyday recall) counted how many memories contain a query word again for every memory that matched it. It now counts once per word per search. Results, scores and order are unchanged; on 4,000 short notes that all contain the searched word, a search went from about 137 ms to 4 ms.
 
 ### Fixed
