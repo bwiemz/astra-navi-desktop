@@ -3,6 +3,7 @@ import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
 import {
   createToolPresence,
   presenceWindowExcluded,
+  rectInsideWindow,
   type ToolPresenceDeps,
 } from "../src/core/workPresenceHost.ts";
 import type { WorkPresencePort, WorkTargetRequest } from "../src/shared/workPresence.ts";
@@ -121,6 +122,27 @@ describe("subject and launch", () => {
     const noIde = build({ ideClients: () => [] });
     await noIde.presence.subject({ kind: "ide" });
     expect(noIde.show).not.toHaveBeenCalled();
+  });
+
+  it("I5: asks for no layout when no connected IDE could hold the file", async () => {
+    const outside = build();
+    await outside.presence.subject({ kind: "path", path: "/elsewhere/a.ts" });
+    expect(outside.getLayout).not.toHaveBeenCalled();
+    const noIde = build({ ideClients: () => [] });
+    await noIde.presence.subject({ kind: "ide" });
+    await noIde.presence.subject({ kind: "path", path: "/p/proj/src/a.ts" });
+    expect(noIde.getLayout).not.toHaveBeenCalled();
+    const noClients = build({ ideClients: undefined });
+    await noClients.presence.subject({ kind: "ide" });
+    expect(noClients.getLayout).not.toHaveBeenCalled();
+    // A file inside a workspace, any IDE, and browsers still look.
+    const inside = build();
+    await inside.presence.subject({ kind: "path", path: "/p/proj/src/a.ts" });
+    await inside.presence.subject({ kind: "browser" });
+    expect(inside.getLayout).toHaveBeenCalledTimes(1);
+    const anyIde = build();
+    await anyIde.presence.subject({ kind: "ide" });
+    expect(anyIde.getLayout).toHaveBeenCalledTimes(1);
   });
 
   it("goes to the one browser window, and to none when there are two or none", async () => {
@@ -276,5 +298,34 @@ describe("presenceWindowExcluded", () => {
     expect(presenceWindowExcluded({ app: "firefox", title: "Private Browsing" }, OWN, null)).toBe(
       true,
     );
+  });
+});
+
+describe("rectInsideWindow", () => {
+  const WINDOW = { x: 100, y: 100, width: 800, height: 600 };
+
+  it("keeps a box whose centre lies inside the window, as four numbers", () => {
+    expect(rectInsideWindow({ x: 140, y: 150, width: 80, height: 30 }, WINDOW)).toEqual({
+      x: 140,
+      y: 150,
+      width: 80,
+      height: 30,
+    });
+  });
+
+  it("drops a box whose centre is outside, and a missing one", () => {
+    expect(rectInsideWindow({ x: 10, y: 10, width: 80, height: 30 }, WINDOW)).toBeUndefined();
+    expect(rectInsideWindow(undefined, WINDOW)).toBeUndefined();
+  });
+
+  it("drops a box with no area, or an unreadable one, so the target is not refused for it", () => {
+    for (const rect of [
+      { x: 140, y: 150, width: 0, height: 30 },
+      { x: 140, y: 150, width: 80, height: 0 },
+      { x: 140, y: 150, width: -5, height: 30 },
+      { x: 140, y: 150, width: Number.NaN, height: 30 },
+    ]) {
+      expect(rectInsideWindow(rect, WINDOW), JSON.stringify(rect)).toBeUndefined();
+    }
   });
 });

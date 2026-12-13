@@ -66,6 +66,11 @@ function candidatesFor(clients: readonly ClientView[], path: string | null): Can
   );
 }
 
+/** Whether any connected IDE could hold `path` (any IDE at all for a null path): no layout needed. */
+export function hasIdeCandidate(clients: readonly ClientView[], path: string | null): boolean {
+  return candidatesFor(clients, path).length > 0;
+}
+
 export function findIdeWindow(
   layout: DesktopLayout,
   clients: readonly ClientView[],

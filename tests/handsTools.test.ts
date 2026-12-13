@@ -1529,6 +1529,15 @@ describe("telling where she is about to act", () => {
     expect(calls).toEqual([{ kind: "press", windowRect: KATE_RECT }]);
   });
 
+  it("leaves out a control rect with no area, so the press is still shown", async () => {
+    const { presence, calls } = recorder([]);
+    const { operate, hands } = rig({ presence, adapter: true });
+    hands.controls.mockResolvedValue(listing({ x: 140, y: 150, width: 0, height: 0 }));
+    hands.press.mockResolvedValue({ kind: "button", name: "Save" });
+    await operate({ action: "press", window: "kate", name: "Save" });
+    expect(calls).toEqual([{ kind: "press", windowRect: KATE_RECT }]);
+  });
+
   it("describes the window alone when the control has no rect", async () => {
     const { presence, calls } = recorder([]);
     const { operate, hands } = rig({ presence, adapter: true });

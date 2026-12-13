@@ -10,7 +10,7 @@ import type {
 } from "../shared/workPresence.ts";
 import type { DesktopLayout, WindowDetail } from "./desktop.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
-import { findIdeWindow } from "./ideWindowMatch.ts";
+import { findIdeWindow, hasIdeCandidate } from "./ideWindowMatch.ts";
 import type { IdeConnectedClientView } from "./ideBridge.ts";
 import { isBankingWindowTitle, isPrivateWindowTitle } from "./privacyDefaults.ts";
 import { watchForNewWindow } from "./workPresenceWatch.ts";
@@ -95,14 +95,17 @@ export function createToolPresence(deps: ToolPresenceDeps): ToolPresence {
     }
   }
 
-  function findSubjectWindow(layout: DesktopLayout, s: WorkSubject): WindowDetail | null {
+  function findSubjectWindow(
+    layout: DesktopLayout,
+    s: WorkSubject,
+    clients: readonly Pick<IdeConnectedClientView, "ide" | "workspaces" | "lastSeenAt">[],
+  ): WindowDetail | null {
     if (s.kind === "browser") {
       const browsers = layout.windows.filter(
         (w) => !w.minimized && !isExcluded(w) && isBrowserClass(w.app),
       );
       return browsers.length === 1 ? (browsers[0] ?? null) : null;
     }
-    const clients = deps.ideClients?.() ?? [];
     return findIdeWindow(layout, clients, s.kind === "path" ? s.path : null, isExcluded);
   }
 
@@ -112,9 +115,14 @@ export function createToolPresence(deps: ToolPresenceDeps): ToolPresence {
     async subject(s) {
       try {
         if (!mayShow()) return;
+        const clients = s.kind === "browser" ? [] : (deps.ideClients?.() ?? []);
+        // I5: no IDE could hold it, so there is no window to find and no layout to ask for.
+        if (s.kind !== "browser" && !hasIdeCandidate(clients, s.kind === "path" ? s.path : null)) {
+          return;
+        }
         const layout = await cachedLayout();
         if (!layout) return;
-        const found = findSubjectWindow(layout, s);
+        const found = findSubjectWindow(layout, s, clients);
         if (found) await target({ kind: "datapad", windowRect: windowRectOf(found) });
       } catch {
         // Looking for the window is part of the decoration too.
@@ -202,14 +210,16 @@ export function ownWindowRects(
 }
 
 /**
- * A control's box, but only when its centre lies inside the window. Some toolkits still report
+ * A control's box, but only when it has an area and its centre lies inside the window. Some toolkits still report
  * boxes relative to the window; such a box would send her to the wrong place, so it is dropped.
  */
 export function rectInsideWindow(
   rect: PresenceRect | undefined,
   window: PresenceRect,
 ): PresenceRect | undefined {
-  if (!rect) return undefined;
+  // A box with no area says nothing about where the control is, and a target carrying one would
+  // be refused whole.
+  if (!rect || !(rect.width > 0) || !(rect.height > 0)) return undefined;
   const cx = rect.x + rect.width / 2;
   const cy = rect.y + rect.height / 2;
   const inside =
