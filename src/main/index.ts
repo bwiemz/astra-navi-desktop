@@ -82,7 +82,6 @@ import {
   type AppState,
   type BrainEvent,
   type HeldCorner,
-  type HoldForWordsResult,
   type LiveSubtitlesMode,
   type LiveSubtitlesStatus,
   type LiveSubtitlesTelemetry,
@@ -182,6 +181,7 @@ import { programShown } from "./shown.ts";
 import { createTrayMenu } from "./tray.ts";
 import { createHearingTimeline } from "./hearingTimeline.ts";
 import { createVoiceController } from "./voiceControl.ts";
+import { createVoiceHoldDeps } from "./voiceHoldWiring.ts";
 import {
   applyGpuCompositingEscapeHatch,
   resolveRecreateShowBehavior,
@@ -1605,16 +1605,9 @@ const voice = createVoiceController({
     sendToWindow(channel, ...args);
   },
   interruptBrain,
-  holdBrain: holdBrainForWords,
-  // Attached, her daemon keeps the hold: these reach it on chat.send's link, in call order.
-  releaseHold: (how) => {
-    brain?.releaseHold(how);
-    if (!brain && attachedClient) void attachedClient.releaseHold(how).catch(() => undefined);
-  },
-  holdListenerState: (state) => {
-    brain?.holdListenerState(state);
-    if (!brain && attachedClient) void attachedClient.holdListener(state).catch(() => undefined);
-  },
+  // He talked over her (8B-1): her brain holds its work until his words are known; attached,
+  // her daemon's brain does.
+  ...createVoiceHoldDeps({ brain: () => brain, attached: () => attachedClient, toldStopped }),
   rebuildTrayMenu: () => rebuildTrayMenu(),
   onCallHushingChange: (_sig, state) => {
     syncUpdaterInhibitor("call-hushing", Boolean(state?.active), state?.appName ?? undefined);
@@ -2407,25 +2400,6 @@ function interruptBrain(): void {
   if (!brain && attachedClient) {
     void attachedClient.interruptChat().catch(() => undefined);
   }
-}
-
-/**
- * He talked over her (8B-1): her brain holds its work until his words are known. Attached to her
- * daemon, the daemon's brain holds it, and stops it there when there is nothing of his to hold.
- */
-function holdBrainForWords(): Promise<HoldForWordsResult> {
-  if (brain) {
-    const result = brain.holdForWords();
-    if (result === "interrupted") toldStopped();
-    return Promise.resolve(result);
-  }
-  if (attachedClient) {
-    return attachedClient.holdChat().then((result) => {
-      if (result === "interrupted") toldStopped();
-      return result;
-    });
-  }
-  return Promise.resolve("none");
 }
 
 function onEngineStatus(status: EngineStatus): void {
