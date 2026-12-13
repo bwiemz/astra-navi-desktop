@@ -38,6 +38,8 @@ export type WorkTargetOutcome = WorkTargetReplyOutcome | "timeout" | "no-app";
 
 /** What the daemon-side port offers the brain; implemented in src/daemon, consumed by core. */
 export interface WorkPresencePort {
+  /** Cheap, no waiting: whether `show` could reach a desktop app at all right now. */
+  canShow?(): boolean;
   show(
     req: WorkTargetRequest,
     opts: { away: boolean; signal?: AbortSignal },

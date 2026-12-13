@@ -56,6 +56,9 @@ export function createToolPresence(deps: ToolPresenceDeps): ToolPresence {
   const isExcluded = deps.isExcluded ?? (() => false);
   let cached: { at: number; layout: DesktopLayout } | null = null;
 
+  /** No layout query unless a tool's answer could change anything: setting, app, away. */
+  const mayShow = (): boolean => !deps.away() && deps.port.canShow?.() !== false;
+
   async function cachedLayout(): Promise<DesktopLayout | null> {
     if (!deps.getLayout) return null;
     if (cached && now() - cached.at <= LAYOUT_CACHE_MS) return cached.layout;
@@ -87,6 +90,7 @@ export function createToolPresence(deps: ToolPresenceDeps): ToolPresence {
     target,
     async subject(s) {
       try {
+        if (!mayShow()) return;
         const layout = await cachedLayout();
         if (!layout) return;
         const found = findSubjectWindow(layout, s);
@@ -96,7 +100,7 @@ export function createToolPresence(deps: ToolPresenceDeps): ToolPresence {
       }
     },
     async launch(hint, run) {
-      const getLayout = deps.getLayout;
+      const getLayout = mayShow() ? deps.getLayout : undefined;
       let before: Set<string> | null = null;
       if (getLayout) {
         try {

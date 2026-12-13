@@ -193,4 +193,33 @@ describe("subject and launch", () => {
       vi.useRealTimers();
     }
   });
+
+  it("never queries the layout when away or when the port says it cannot show", async () => {
+    vi.useFakeTimers();
+    try {
+      const cases: Partial<ToolPresenceDeps>[] = [
+        { away: () => true },
+        { port: { show: async () => "ready", canShow: () => false } },
+      ];
+      for (const over of cases) {
+        const getLayout = vi.fn(async () => layoutOf(ide));
+        const { presence, show } = build({ getLayout, ...over });
+        await presence.subject({ kind: "ide" });
+        await expect(presence.launch({}, async () => "ran")).resolves.toBe("ran");
+        await vi.advanceTimersByTimeAsync(5000);
+        expect(getLayout).not.toHaveBeenCalled();
+        expect(show).not.toHaveBeenCalled();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("still asks when the port says it can show", async () => {
+    const getLayout = vi.fn(async () => layoutOf(ide));
+    const show = vi.fn<WorkPresencePort["show"]>(async () => "ready");
+    const { presence } = build({ getLayout, port: { show, canShow: () => true } });
+    await presence.subject({ kind: "ide" });
+    expect(show).toHaveBeenCalledTimes(1);
+  });
 });

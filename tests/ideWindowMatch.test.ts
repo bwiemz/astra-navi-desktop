@@ -115,3 +115,18 @@ describe("findIdeWindow", () => {
     expect(findIdeWindow(layoutOf(a), [client("neovim", ["/p"])], "/p/x", none)).toBeNull();
   });
 });
+
+describe("findIdeWindow on Windows paths", () => {
+  it("matches a lowercase-drive workspace to an uppercase-drive path, and not a sibling", () => {
+    const original = process.platform;
+    Object.defineProperty(process, "platform", { value: "win32" });
+    try {
+      const w = pwin({ id: "w", app: "code", title: "AI Chan - Code" });
+      const c = [client("vscode", ["c:\\p\\AI Chan"])];
+      expect(findIdeWindow(layoutOf(w), c, "C:\\p\\AI Chan\\src\\x.ts", none)?.id).toBe("w");
+      expect(findIdeWindow(layoutOf(w), c, "C:\\p\\AI Chan2\\x.ts", none)).toBeNull();
+    } finally {
+      Object.defineProperty(process, "platform", { value: original });
+    }
+  });
+});

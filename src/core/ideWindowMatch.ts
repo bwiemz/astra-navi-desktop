@@ -4,7 +4,7 @@
  * payload, logged, or passed on.
  */
 import type { DesktopLayout, WindowDetail } from "./desktop.ts";
-import type { IdeConnectedClientView } from "./ideBridge.ts";
+import { isNormalizedInside, normalizeCompare, type IdeConnectedClientView } from "./ideBridge.ts";
 
 const VSCODE_FAMILY = [
   "code",
@@ -34,20 +34,8 @@ export function ideFamilyMatches(ide: string, appClass: string): boolean {
   return false;
 }
 
-function normalizePath(path: string): string {
-  const slashed = path.replace(/\\/g, "/");
-  return slashed.length > 1 ? slashed.replace(/\/+$/, "") : slashed;
-}
-
-/** `workspace` is `path` or a folder above it, matched on whole path segments. */
-function containsPath(workspace: string, path: string): boolean {
-  const base = normalizePath(workspace);
-  const target = normalizePath(path);
-  return target === base || target.startsWith(base.endsWith("/") ? base : `${base}/`);
-}
-
 function baseName(path: string): string {
-  const parts = normalizePath(path).split("/");
+  const parts = normalizeCompare(path).split("/");
   return parts[parts.length - 1] ?? "";
 }
 
@@ -67,8 +55,9 @@ function candidatesFor(clients: readonly ClientView[], path: string | null): Can
       continue;
     }
     for (const workspace of client.workspaces) {
-      if (containsPath(workspace, path)) {
-        found.push({ client, workspace, length: normalizePath(workspace).length });
+      const folder = normalizeCompare(workspace);
+      if (isNormalizedInside(normalizeCompare(path), folder)) {
+        found.push({ client, workspace, length: folder.length });
       }
     }
   }

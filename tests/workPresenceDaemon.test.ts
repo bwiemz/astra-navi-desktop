@@ -228,6 +228,49 @@ describe("createDaemonWorkPresence", () => {
   });
 });
 
+describe("canShow", () => {
+  const bridge = { onWorkTarget: async () => ({ outcome: "ready" as const }) };
+
+  it("is true with the setting on and an in-process bridge or an attached client", () => {
+    const viaBridge = createDaemonWorkPresence({
+      uiBridge: () => bridge,
+      ipc: () => null,
+      enabled: () => true,
+    });
+    expect(viaBridge.canShow?.()).toBe(true);
+    const viaIpc = createDaemonWorkPresence({
+      uiBridge: () => ({}),
+      ipc: () => fakeIpc(true),
+      enabled: () => true,
+    });
+    expect(viaIpc.canShow?.()).toBe(true);
+  });
+
+  it("is false when the setting is off, nobody is attached, or the ipc lacks the capability", () => {
+    expect(
+      createDaemonWorkPresence({
+        uiBridge: () => bridge,
+        ipc: () => null,
+        enabled: () => false,
+      }).canShow?.(),
+    ).toBe(false);
+    expect(
+      createDaemonWorkPresence({
+        uiBridge: () => ({}),
+        ipc: () => null,
+        enabled: () => true,
+      }).canShow?.(),
+    ).toBe(false);
+    expect(
+      createDaemonWorkPresence({
+        uiBridge: () => ({}),
+        ipc: () => fakeIpc(false),
+        enabled: () => true,
+      }).canShow?.(),
+    ).toBe(false);
+  });
+});
+
 describe("daemonWorkPresence", () => {
   it("reads the setting on every call", async () => {
     const onWorkTarget = vi.fn(async () => ({ outcome: "ready" as const }));

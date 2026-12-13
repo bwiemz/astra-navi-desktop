@@ -64,7 +64,16 @@ async function withinCap(work: Promise<unknown>): Promise<WorkTargetOutcome> {
 
 export function createDaemonWorkPresence(deps: DaemonWorkPresenceDeps): WorkPresencePort {
   const newId = deps.newId ?? randomUUID;
+  const ipcAttached = (): boolean =>
+    deps.ipc()?.hasReverseRpcClient(WORK_PRESENCE_CAPABILITY) === true;
   return {
+    canShow(): boolean {
+      try {
+        return deps.enabled() && (deps.uiBridge().onWorkTarget !== undefined || ipcAttached());
+      } catch {
+        return false;
+      }
+    },
     async show(req: WorkTargetRequest, opts): Promise<WorkTargetOutcome> {
       try {
         if (!deps.enabled() || opts.away) return "gated";
@@ -76,7 +85,7 @@ export function createDaemonWorkPresence(deps: DaemonWorkPresenceDeps): WorkPres
           return await withinCap(Promise.resolve().then(() => onWorkTarget(target)));
         }
         const ipc = deps.ipc();
-        if (ipc?.hasReverseRpcClient(WORK_PRESENCE_CAPABILITY)) {
+        if (ipc && ipcAttached()) {
           return await withinCap(
             ipc.callClient<unknown>(
               "ui.workTarget",
