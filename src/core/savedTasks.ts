@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { posix, win32 } from "node:path";
 import { TOOLS } from "./permissions.ts";
 import type { SavedTaskJournal } from "./savedTaskJournal.ts";
 import { computeWorkflowDigest, type WorkflowSpec } from "./workflowRecorder.ts";
@@ -17,12 +18,21 @@ export const SAVED_TASK_PARAM_PATTERN = "^[^'\"`$;&|<>\\\\\\r\\n]+$";
 
 /**
  * Whether a blank's value is a whole drive or folder root: `/`, `\`, `.`, `..`, or a drive
- * letter with or without its slash. A saved `find` filled in with one would act on the whole
+ * letter with or without its slash, however it is spelled (`//`, `/.`, `/home/..`, and on
+ * Windows `C:/.` or `C:\..`). A saved `find` filled in with one would act on the whole
  * system, and the pattern above lets all of these through (or would, but for the backslash).
  */
-export function isWholeRootValue(value: string): boolean {
+export function isWholeRootValue(value: string, windows = process.platform === "win32"): boolean {
   const v = value.trim();
-  return v === "/" || v === "\\" || v === "." || v === ".." || /^[A-Za-z]:[\\/]?$/.test(v);
+  if (v === "") return false;
+  if (v === "/" || v === "\\" || v === "." || v === ".." || /^[A-Za-z]:[\\/]?$/.test(v)) {
+    return true;
+  }
+  const rootish = (n: string): boolean => n === "/" || n === "." || n === "..";
+  if (rootish(posix.normalize(v))) return true;
+  if (!windows) return false;
+  const n = win32.normalize(v);
+  return rootish(n) || n === win32.parse(n).root;
 }
 
 /**

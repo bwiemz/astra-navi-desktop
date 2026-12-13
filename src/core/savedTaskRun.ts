@@ -112,14 +112,20 @@ function grewSince(before: Look, after: Look): boolean {
   return false;
 }
 
-function blankTooLong(wf: WorkflowSpec, params: Readonly<Record<string, unknown>>): string | null {
+function blankTooLong(
+  wf: WorkflowSpec,
+  params: Readonly<Record<string, unknown>>,
+  windows: boolean | undefined,
+): string | null {
   for (const p of wf.params) {
     if (p.type !== "string") continue;
     const value = Object.hasOwn(params, p.name) ? params[p.name] : p.defaultValue;
     if (typeof value === "string" && value.length > MAX_BLANK_CHARS) {
       return `the blank "${p.name}" is longer than ${MAX_BLANK_CHARS} characters`;
     }
-    if (typeof value === "string" && isWholeRootValue(value)) return rootBlankReason(p.name);
+    if (typeof value === "string" && isWholeRootValue(value, windows)) {
+      return rootBlankReason(p.name);
+    }
   }
   return null;
 }
@@ -184,7 +190,7 @@ export async function runSavedTask(
   if (!wf || !isSavedTask(wf) || !isOfferableWorkflow(wf)) {
     return notRun("this saved task changed since you approved it");
   }
-  const tooLong = blankTooLong(wf, given);
+  const tooLong = blankTooLong(wf, given, deps.windows);
   if (tooLong) return notRun(tooLong);
   const notFull = blankNotFullPath(wf, given, deps.windows);
   if (notFull) return notRun(notFull);

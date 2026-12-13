@@ -4,7 +4,7 @@
  * with a re-check that the listing did not grow while he read it.
  */
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDesktopTools } from "../src/core/desktopTools.ts";
@@ -411,6 +411,41 @@ describe("running a saved task", () => {
     it("still runs a real folder", async () => {
       const wf = await savedCleanup();
       const out = await runSavedTask(wf, { folder: "/srv/downloads" }, deps());
+      expect(out.ran).toBe(true);
+    });
+
+    const rootReason =
+      /^the value for "folder" is a whole drive or folder root, which a saved task won't act on\.$/;
+    it.each(["//", "/.", "/..", "/home/..", "/./"])(
+      "refuses %j, another way of writing the root, before anything runs (I4)",
+      async (value) => {
+        const wf = await savedCleanup();
+        const out = await runSavedTask(wf, { folder: value }, deps({ windows: false }));
+        expect(out).toEqual({ ran: false, reason: expect.stringMatching(rootReason) });
+        expect(ran).toEqual([]);
+        expect(asks).toHaveLength(0);
+      },
+    );
+
+    it.each(["C:/.", "C:\\.."])(
+      "refuses %j, another way of writing a drive's root on Windows (I4)",
+      async (value) => {
+        const wf = await savedCleanup();
+        const out = await runSavedTask(wf, { folder: value }, deps({ windows: true }));
+        expect(out).toEqual({ ran: false, reason: expect.stringMatching(rootReason) });
+        expect(ran).toEqual([]);
+        expect(asks).toHaveLength(0);
+      },
+    );
+
+    it("still runs a folder under his home (I4)", async () => {
+      const wf = await savedCleanup();
+      const out = await runSavedTask(
+        wf,
+        // A folder like /home/brandon/Downloads; tests have a home of their own.
+        { folder: join(homedir(), "Downloads") },
+        deps({ windows: false }),
+      );
       expect(out.ran).toBe(true);
     });
   });
