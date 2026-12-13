@@ -739,14 +739,14 @@ function deniesSave(sentence: string): boolean {
 /** "Next time ... one step": a promise about the task, counted only as the answer to her offer. */
 const PROMISES_NEXT_TIME = /\bnext time\b[^.!?]{0,80}?\b(?:one step|just say|will do exactly)\b/i;
 /**
- * "Astra will save this cleanup as a task", "I'm saving it as a saved task": a save she says
- * is coming or under way, still task-worded within 40 characters. Counted only as the answer
- * to her offer, where he has just said yes and the promise with no `save_task` behind it
- * leaves him believing it is done. "I'll save that as a task" also covers "save it" / "save
- * that" before the task wording.
+ * "Astra will save this cleanup as a task", "Astra's going to save that as a task", "I'm saving
+ * it as a saved task": a save she says is coming or under way, still task-worded within 40
+ * characters. Counted only as the answer to her offer, where he has just said yes and the
+ * promise with no `save_task` behind it leaves him believing it is done. "I'll save that as a
+ * task" also covers "save it" / "save that" before the task wording.
  */
 const PROMISES_TO_SAVE = new RegExp(
-  String.raw`\b(?:i|${NAVI_NAME})(?:'ll| will| am going to|'m going to|'m| am| is|'s)\s+(?:now\s+)?sav(?:e|ing)\b[^.!?]{0,40}?${TASK_WORDING}`,
+  String.raw`\b(?:i|${NAVI_NAME})(?:'ll| will| am going to|'m going to| is going to|'s going to|'m| am| is|'s)\s+(?:now\s+)?sav(?:e|ing)\b[^.!?]{0,40}?${TASK_WORDING}`,
   "i",
 );
 

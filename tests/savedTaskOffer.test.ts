@@ -194,6 +194,9 @@ describe("a promise to save, as the answer to her offer (K2a)", () => {
     "Astra will save this cleanup as a task",
     "I'll save that as a task now.",
     "I'm saving it as a saved task.",
+    // "going to" after Astra, as after "I" (F5).
+    "Astra is going to save this as a task",
+    "Astra's going to save that as a task",
   ];
   it.each(promises)("is caught when answering: %s", (said) => {
     expect(claimsTaskSaved(said, { answeringOffer: true })).toBe(true);
