@@ -3900,6 +3900,7 @@ export class Brain {
         !turnDryRun &&
         !message.event &&
         !isQueuedBackgroundTask && // a queued job's turn is no conversation with him
+        !this.turnBudget?.isStopped() && // a turn stopped by its time budget did not finish the job
         !message.correction &&
         !message.emptyRetry &&
         !falseClaim &&

@@ -9,6 +9,7 @@ import { join } from "node:path";
 import type { ChatHistoryItem } from "node-llama-cpp";
 import { afterEach, describe, expect, it } from "vitest";
 import { Brain } from "../src/core/brain.ts";
+import { BUDGET_OFFER_LINE } from "../src/core/turnBudget.ts";
 import type { BrainEvent } from "../src/shared/ipc.ts";
 import { ConfigStore } from "../src/core/config.ts";
 import type { LocalEngine } from "../src/core/engine.ts";
@@ -380,6 +381,8 @@ async function harness(
     stepOutput?: string;
     /** Tool routing; on by default here, off is the default config. */
     fitting?: boolean;
+    /** A time budget on every turn, run by a clock the test holds (7b). */
+    budget?: { clock: { t: number }; limitMs: number };
   } = {},
 ): Promise<Harness> {
   const root = await mkdtemp(join(tmpdir(), "aichan-offer-"));
@@ -482,6 +485,24 @@ async function harness(
     historyFile: join(dataDir, "history.json"),
     workflowRecorder: () => recorder,
     workflowRunner: () => runner,
+    ...(options.budget
+      ? {
+          turnBudgets: {
+            spoken: options.budget.limitMs,
+            typed: options.budget.limitMs,
+            event: options.budget.limitMs,
+            away: options.budget.limitMs,
+          },
+          budgetClock: {
+            now: () => options.budget?.clock.t ?? 0,
+            wallNow: () => options.budget?.clock.t ?? 0,
+          },
+          continueInBackground: {
+            ready: () => true,
+            start: () => Promise.resolve({ id: "job-1", title: "tidy" }),
+          },
+        }
+      : {}),
     emit: (e) => {
       events.push(e);
       if (e.type === "permission") brainRef?.answerPermission(e.request.id, "allow");
@@ -537,6 +558,55 @@ describe("Brain ends the reply with the offer", () => {
     expect(h.offeredPerTurn[2]).toContain("save_task");
     // And exactly once: the later replies carry no offer.
     expect(h.text().match(/one step\./g)).toHaveLength(1);
+  });
+
+  describe("with a time budget (7b)", () => {
+    const limitMs = 20_000;
+    // Three worked calls that change something, then time runs out and the fourth is declined.
+    const stoppedTurn =
+      (clock: { t: number }) =>
+      async (
+        turn: number,
+        {
+          fns,
+          say,
+        }: {
+          fns: Record<string, { handler: (a: unknown) => Promise<unknown> }>;
+          say: (s: string) => void;
+        },
+      ): Promise<void> => {
+        if (turn !== 1) return say("Okay.");
+        await threeCalls(fns);
+        clock.t += limitMs + 1;
+        await fns[TOOLS.runCommand]?.handler({ command: "ls", why: "once more" });
+        say("Tidied what I got to, Captain.");
+      };
+
+    it("a turn stopped by its time budget gets the carry-on offer and no save offer", async () => {
+      const clock = { t: 1_000 };
+      const h = await harness(stoppedTurn(clock), { budget: { clock, limitMs } });
+      h.brain.send("tidy the workspace");
+      await h.brain.whenIdle();
+      expect(h.text()).toContain("Tidied what I got to, Captain.");
+      expect(h.text()).toContain(BUDGET_OFFER_LINE);
+      expect(h.text()).not.toContain(SAVE_OFFER_LINES.en);
+    });
+
+    it("control: the same turn inside its budget still gets the save offer", async () => {
+      const clock = { t: 1_000 };
+      const h = await harness(
+        async (turn, { fns, say }) => {
+          if (turn !== 1) return say("Okay.");
+          await threeCalls(fns);
+          say("Tidied up, Captain.");
+        },
+        { budget: { clock, limitMs } },
+      );
+      h.brain.send("tidy the workspace");
+      await h.brain.whenIdle();
+      expect(h.text()).toContain(SAVE_OFFER_LINES.en);
+      expect(h.text()).not.toContain(BUDGET_OFFER_LINE);
+    });
   });
 
   it("puts the offer into the history the model holds, so his yes has something to answer", async () => {
