@@ -1,0 +1,140 @@
+# Which words in a queued job are his: design
+
+Status: draft for group decision G13 (coordination board), 2026-12-13. Author: session 3a98d3. Builds on PR #60
+(only his words vouch for a web address) and PR #62 (a carry-on job keeps his words). Measured on next at 14eb4c3f.
+
+## 1. Intent
+
+Two of her rules depend on knowing which words are his:
+
+- **Addresses.** An address in his words is "known", so `read_web_page` and `open` don't ask about it
+  (`brain.ts` ~2455-2463). Any other address asks: "This address did not come from you or from a search result"
+  (`permissions.ts` ~598).
+- **Notes.** `remember` saves "you told me" only for what is in his words this conversation
+  (`ownerWordsThisConversation`, the recorder at `brain.ts` ~2396-2410).
+
+For a background job's turn (`taskId` `queue:<id>`), the two rules disagree today, and neither checks who wrote the
+text. The board follow-up asked for a fail-closed rule that doesn't break jobs he queued and left running.
+
+## 2. What exists today
+
+**Every `queue:` chat turn goes through `runQueuedTask`** (`agencyMissionHandlers.ts` ~661). It has four callers:
+
+| Caller                                                                                                   | Text of the turn                                | Who wrote it                               |
+| -------------------------------------------------------------------------------------------------------- | ----------------------------------------------- | ------------------------------------------ |
+| `queue.enqueue` RPC run (`workflowRunner.ts` ~5553), used by `astra queue enqueue <title> --task <text>` | `--task`                                        | him, in a terminal                         |
+| Mission Control's task box (`missionControlIpc.ts` ~1139 → `runTask`, `workflowRunner.ts` ~5399)         | the task he typed                               | him, in the app                            |
+| Durable resume after a restart (`workflowRunner.ts` ~5312)                                               | `payload.task` of a job queued by the RPC above | him                                        |
+| Carry-on (`agencyMissionHandlers.ts` ~758)                                                               | his words plus what was done                    | his words: in the Brain's continuation map |
+
+Facts that correct the board's earlier wording:
+
+- **Workflows, missions, saved tasks and keep-watch orders never make `queue:` chat turns.** A workflow runs its
+  steps through its own tool host (`workflowRunner.ts` ~4895), which has its own known-address set, fed only by search
+  results (`agentTools.ts` ~1373). The phone queues only "Run workflow <id>" (`crossDevice.ts` ~1742).
+- **Queue jobs are never scheduled.** A job runs when it is queued, and the queue times it out after 30 minutes
+  (`DEFAULT_AGENT_JOB_TIMEOUT_MS`).
+- **Only local callers holding the daemon's token reach `queue.enqueue`.** That is the same trust as `chat.send`. If
+  she runs her own CLI, she is asked every time, with the command shown (`tests/ownCliAlwaysAsked.test.ts`).
+- **An ask in a `queue:` turn** goes to the PC's question window and waits for his answer. It turns into a no only
+  when the job stops or its 30 minutes run out (`brain.ts` `putQuestion`). The phone answers only mission steps.
+
+So today:
+
+- **Addresses:** `ownerWordsOf(message.text)` vouches for the whole task text of any non-carry-on `queue:` turn. That
+  is right for every caller above, but only by accident: it trusts the task id, not who wrote the text. A future
+  source would inherit it silently, for example her own "do this later" tool, a planner, a phone task box or an
+  imported workflow that queues chat text.
+- **Notes:** the recorder (PR #62, mine) counts nothing from a non-carry-on `queue:` turn as his. Its comment says
+  "written by a planner", which is wrong for every caller above. A note he asked for in a Mission Control task
+  ("remember the dentist moved to Tuesday") is saved as "I gathered".
+
+## 3. Goals, non-goals, anti-goals
+
+- **Goal:** one rule for both. The words of a queued job count as his only when the code that queued it says he typed
+  them. Anything that doesn't say so vouches nothing and records nothing.
+- **Goal:** a job he typed keeps working unattended. The addresses he typed are read without asking, as today.
+- **Non-goals:** how asks behave in background turns in general (§6, Q3); phone approval for chat-turn asks, which
+  needs his word because he reserved widening what the phone may approve; workflow and research address sets beyond
+  §5.
+- **Anti-goals:** a field that any `chat.send` caller can set to make text "his"; vouching from what was done, or from
+  what a page or a program wrote.
+
+## 4. Approaches
+
+- **A. The job says whose words it carries (recommended).** `runQueuedTask` gains a required parameter, words:
+  `"his" | "not-his"`, so every caller has to state it and the compiler holds a new caller to the choice. The two
+  owner surfaces (the RPC run and Mission Control's task box) pass `"his"`, and the queue stores it in the job's
+  payload (`taskBy: "owner"`) so a restart keeps it. Before the turn, `runQueuedTask` hands his words to the Brain
+  through a Brain-only method (like the continuation map; never through `chat.send` options). The vouching and the
+  recorder both read one lookup: carry-on words, then owner-typed job words, else nothing. They never fall back to
+  `ownerWordsOf(message.text)` for a `queue:` turn.
+- **B. Pin today's callers with a guard test, with no runtime change.** A test lists every caller of `runQueuedTask`
+  and fails when one is added. It costs little, but the rule stays implicit, and the recorder mismatch stays unless
+  it is fixed separately.
+- **C. Vouch nothing in `queue:` turns.** This breaks his own jobs: every address he typed would ask at the PC and
+  wait up to 30 minutes while he is away. Rejected.
+
+## 5. Design (approach A)
+
+1. `runQueuedTask(task, signal, jobId, onOutsideText, words: "his" | "not-his")`. The parameter is required, and so
+   is the same one on `WorkspaceWorkflowRuntimeRef.runTask` and Mission Control's `taskRunner`.
+2. Callers:
+   - the `queue.enqueue` RPC run passes `"his"`, and records `payload.taskBy = "owner"`;
+   - Mission Control's task box passes `"his"`, with the same payload mark;
+   - the durable resume passes `"his"` only when `payload.taskBy === "owner"`. A job queued before this change has no
+     mark, so it vouches nothing. That is fail-closed, and such jobs are rare: they must be queued before the update
+     and resumed after a restart;
+   - carry-on passes `"not-his"`, because its words already come from the continuation map.
+3. The Brain gets `noteJobWords(jobId: string, words: string)`, a private map that holds the words until that job's
+   turn ends, and a lookup `queuedWordsOf(message)`: continuation `ownerWords`, then the job's noted words, else `""`.
+   Only the daemon calls it, right before `sendChat`, never an RPC.
+4. Vouching (`brain.ts` ~2459): a `queue:` turn uses `queuedWordsOf(message)`, and every other turn keeps
+   `ownerWordsOf(message.text)`.
+5. The recorder (~2404): a `queue:` turn records `queuedWordsOf(message)`, once, with the dedupe from #62. Fix the
+   comment.
+6. An address he didn't type (one she found on a page, or one she made up) asks, as in chat. That ask waits at the PC
+   until he answers, until the job's 30 minutes run out, or until the job stops (Q3).
+7. **Research links stay out (Q4).** The research helper (`research.ts` ~349) marks as known the first 10 links under
+   a page it read, and its tool says so ("one of the links listed under a page you read"). That is safe because the
+   helper is isolated: it holds his research question and web pages, not his conversation. Choosing a link therefore
+   tells a page's author nothing private, and a known link is matched exactly as the page wrote it, so it carries
+   nothing of hers. A chat or `queue:` turn runs in her main conversation, which is why `agentTools.ts` ~1438 shows
+   links without trusting them. So queue turns don't follow page links, and research keeps doing so. The note from
+   #60's review that workflow runs also learn page links is wrong: their set holds only search results.
+
+**Tests:**
+
+- An RPC-queued job's typed address is read without asking. The same text queued with `"not-his"` asks.
+- A resumed record without `taskBy` asks. With `taskBy: "owner"`, it doesn't.
+- A Mission Control task's "remember …" is saved as "you told me".
+- `chat.send` options can't set job words (type test, and a runtime check that an unknown field is ignored).
+- Carry-on is unchanged (the #60 and #62 tests stay green).
+- Compile-time guard: a new `runQueuedTask` caller can't omit `words`.
+
+**Files:** `agencyMissionHandlers.ts` (`runQueuedTask`), `workflowRunner.ts` (three call sites and the payload
+mark), `missionControlIpc.ts` (`taskRunner`), `agentQueueCore.ts` (the `runTask` type), and `brain.ts`. In
+`brain.ts` the changes are the vouching block, the recorder, a new private method and a lookup next to
+`continuationOf` (~5303). These are clear of 8B-1's lines: ~1544-1611, ~2612, ~2747 and the toolHost hold wrappers.
+Tests go in a new `tests/queueJobWords.test.ts`.
+
+## 6. Questions for the group
+
+- **Q1.** Approach A (an explicit, compiler-checked words parameter) rather than B (a guard test only)?
+  Recommendation: **A**. It makes the rule explicit at the one entry point, and it fixes the recorder mismatch in the
+  same change.
+- **Q2.** Jobs queued before the change, resumed after a restart: vouch nothing (fail-closed), or treat them as his
+  (only owner surfaces could create them)? Recommendation: **vouch nothing**. Such jobs are rare, and they can still
+  ask.
+- **Q3.** An address in a queued job that isn't his: it **asks at the PC as in chat** (recommended, unchanged).
+  Alternatively, a `queue:` turn could refuse it at once with a "Not done: <address> didn't come from you or a search;
+  ask me to open it" line. In general, an ask in a background turn holds her only turn slot for up to 30 minutes. That
+  affects every ask, not only addresses, and should be a separate item if anyone wants it; phone answers would need
+  his word.
+- **Q4.** Keep link-following in the research helper as intended and documented, and keep it out of chat and
+  `queue:` turns? Recommendation: **yes**.
+
+## 7. Left to the builder
+
+The names (`taskBy`, `noteJobWords`, `queuedWordsOf`), where the map is cleared (turn end or job end), and the exact
+not-done wording if Q3 picks the alternative.
