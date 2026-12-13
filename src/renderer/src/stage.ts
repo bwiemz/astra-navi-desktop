@@ -3078,6 +3078,10 @@ export class Stage {
       activeWindowRect: telemetry.activeWindowRect ? { ...telemetry.activeWindowRect } : null,
     };
     this.perchTelemetry = next;
+    // On her way home only her window's motion wakes her lean (RB31).
+    const travelResting = !this.travel.active;
+    this.travel.observe(next.velocity);
+    if (travelResting && this.travel.active) this.stir();
 
     const active = next.enabled && (next.state === "perched" || next.state === "dodging");
     if (active) {
@@ -3934,6 +3938,12 @@ export class Stage {
   private stepTravel(rig: Rig | null, dt: number): void {
     if (!this.travel.active) {
       this.travelFrame = TRAVEL_IDLE_FRAME;
+      // A flight that ended while a 2D picture stood in for her (a GPU yield) left her up with her
+      // leg IK off: put both back (two comparisons at rest).
+      if (rig && (this.travelLiftWorld !== 0 || this.mmdIkBeforeFlight !== null)) {
+        this.liftModel(rig, 0);
+        this.holdMmdIk(rig, false);
+      }
       return;
     }
     const velocity = this.perchTelemetry.velocity;

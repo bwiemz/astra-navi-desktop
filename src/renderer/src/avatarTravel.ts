@@ -5,8 +5,9 @@
  * which phase she is in (`stage:work-presence`). This module turns a phase, her window's spring
  * velocity (`PerchTelemetry.velocity`, px/s) and the time spent in the phase into pose terms the
  * stage adds to its procedural sums: a crouch-and-lift take-off, a lean and yaw into the motion
- * with feet trailing and arms back, a soft landing, a small perk with the "done" nod, the arms
- * that hold a datapad or type, and (under reduced motion) a fade out and in instead of flying.
+ * with feet trailing and arms back (on the way there and, RB31, on the way home), a soft landing,
+ * a small perk with the "done" nod, the arms that hold a datapad or type, and (under reduced
+ * motion) a fade out and in instead of flying there.
  *
  * No Babylon, DOM or Electron: the stage applies the numbers to bones. Sign conventions: a
  * positive pitch leans her forward, a positive roll or yaw tilts or turns her toward screen
@@ -46,6 +47,8 @@ export const TRAVEL_LANDING_SEC = 0.3;
 export const TRAVEL_FADE_SEC = 0.15;
 /** Her lean is full at this window speed. */
 export const TRAVEL_FULL_SPEED_PX_S = 1200;
+/** Below this window speed she is still: the perch spring's own settle speed (windowPerching.ts). */
+const STILL_PX_S = 4;
 const PITCH_MAX_DEG = 18;
 const ROLL_MAX_DEG = 12;
 const YAW_MAX_DEG = 20;
@@ -94,24 +97,36 @@ function rest(opacity = 1): TravelPose {
   return { ...TRAVEL_REST, opacity };
 }
 
-function flight(seconds: number, velocity: { x: number; y: number }): TravelPose {
+function isMoving(velocity: { x: number; y: number }): boolean {
+  return Math.hypot(finiteOr(velocity.x, 0), finiteOr(velocity.y, 0)) >= STILL_PX_S;
+}
+
+/** The lean into her motion, with feet trailing and arms back: all of it scales with speed. */
+function cruise(velocity: { x: number; y: number }): TravelPose {
+  if (!isMoving(velocity)) return rest();
   const vx = finiteOr(velocity.x, 0);
-  const vy = finiteOr(velocity.y, 0);
-  const lean = Math.min(1, Math.hypot(vx, vy) / TRAVEL_FULL_SPEED_PX_S);
+  const lean = Math.min(1, Math.hypot(vx, finiteOr(velocity.y, 0)) / TRAVEL_FULL_SPEED_PX_S);
   const toward = clamp(vx / TRAVEL_FULL_SPEED_PX_S, -1, 1);
-  const u = clamp(seconds / TRAVEL_TAKEOFF_SEC, 0, 1);
-  const crouch = u < CROUCH_SHARE ? Math.sin((u / CROUCH_SHARE) * Math.PI) : 0;
-  const rise = u <= CROUCH_SHARE ? 0 : easeOut((u - CROUCH_SHARE) / (1 - CROUCH_SHARE));
   return {
-    hipsPitchDeg: PITCH_MAX_DEG * lean + CROUCH_PITCH_DEG * crouch,
+    hipsPitchDeg: PITCH_MAX_DEG * lean,
     hipsRollDeg: ROLL_MAX_DEG * toward,
     upperPitchDeg: UPPER_PITCH_MAX_DEG * lean,
     bodyYawDeg: YAW_MAX_DEG * toward,
     legTrailDeg: LEG_TRAIL_MAX_DEG * lean,
     armsBackDeg: ARMS_BACK_MAX_DEG * lean,
-    liftPx: HOVER_PX * rise - CROUCH_PX * crouch,
+    liftPx: 0,
     opacity: 1,
   };
+}
+
+function flight(seconds: number, velocity: { x: number; y: number }): TravelPose {
+  const pose = cruise(velocity);
+  const u = clamp(seconds / TRAVEL_TAKEOFF_SEC, 0, 1);
+  const crouch = u < CROUCH_SHARE ? Math.sin((u / CROUCH_SHARE) * Math.PI) : 0;
+  const rise = u <= CROUCH_SHARE ? 0 : easeOut((u - CROUCH_SHARE) / (1 - CROUCH_SHARE));
+  pose.hipsPitchDeg += CROUCH_PITCH_DEG * crouch;
+  pose.liftPx = HOVER_PX * rise - CROUCH_PX * crouch;
+  return pose;
 }
 
 function landing(seconds: number): TravelPose {
@@ -132,7 +147,11 @@ function perk(seconds: number): TravelPose {
   return { ...rest(), upperPitchDeg: -DONE_PERK_DEG * bell };
 }
 
-/** Her flight pose for one moment of one phase. Every phase without a flight is at rest. */
+/**
+ * Her flight pose for one moment of one phase. Every phase without a flight is at rest. `return`
+ * (RB31) is the flight home: only the cruise, from her window's velocity, with no take-off, no
+ * lift and no fade (no cue comes at landing to fade her back in), at rest once her window stops.
+ */
 export function computeTravelPose(input: TravelPoseInput): TravelPose {
   const seconds = Math.max(0, finiteOr(input.secondsInPhase, 0));
   const { phase } = input;
@@ -142,6 +161,7 @@ export function computeTravelPose(input: TravelPoseInput): TravelPose {
     return rest();
   }
   if (phase === "travel") return flight(seconds, input.velocity);
+  if (phase === "return") return cruise(input.velocity);
   if (phase === "arrive") return landing(seconds);
   if (phase === "done") return perk(seconds);
   return rest();
@@ -334,8 +354,14 @@ export class TravelChoreography {
     this.handover = handover;
   }
 
+  /** Her window's velocity as it changes (px/s): on the way home it alone wakes her lean. */
+  observe(velocity: { x: number; y: number }): void {
+    this.velocity = { x: velocity.x, y: velocity.y };
+  }
+
   get active(): boolean {
     if (this.phase === "travel" || workWanted(this.phase, this.kind) !== null) return true;
+    if (this.phase === "return" && isMoving(this.velocity)) return true;
     if (this.seconds < phaseSpan(this.phase)) return true;
     if (this.pad > 0 || this.typing > 0 || this.pose.opacity < 1) return true;
     const handingOver = this.seconds < HANDOVER_SEC;

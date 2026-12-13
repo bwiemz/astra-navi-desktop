@@ -41,6 +41,8 @@ vi.mock("babylon-mmd/esm/Runtime/Optimized/mmdWasmInstance", () => ({
 
 interface TravelStage extends HeadlessStage {
   getReachGeometry(): StageReachGeometry | null;
+  yieldGpuTo2D(options?: { ctx?: null; portraitSnapshot?: string | null }): Promise<unknown>;
+  restoreGpuFrom2D(): unknown;
 }
 
 interface Internals {
@@ -298,6 +300,70 @@ describe("her flight and work on the real stage with her bundled MMD model", () 
     expect(Number(canvas?.style.opacity)).toBeGreaterThan(0);
     frames(s, 0.2);
     expect(canvas?.style.opacity).toBe("");
+  });
+
+  it("comes down with her leg IK on when her flight ends while a 2D picture stands in for her", async () => {
+    const s = stage as TravelStage;
+    const r = rest as Pose;
+    s.setWorkPresence(cue("travel"));
+    velocity(1200, 0);
+    frames(s, 0.6);
+    expect(ikStates(s).every((state) => state === 0)).toBe(true);
+    // The desktop app asks for the GPU back mid-flight, and presence pauses while it has it.
+    await s.yieldGpuTo2D({ ctx: null, portraitSnapshot: null });
+    s.setWorkPresence(cue("home", { targetId: null, kind: null }));
+    velocity(0, 0);
+    frames(s, 1);
+    expect(travelInfo(s)["liftPx"]).toBe(0);
+    s.restoreGpuFrom2D();
+    frames(s, 0.1);
+    const back = measure(s);
+    expect(distance(back.px.centre, r.px.centre)).toBeLessThan(0.5);
+    expect(ikStates(s).every((state) => state === 1)).toBe(true);
+  });
+
+  it("leans on the way home while her window moves, and stands with her IK on once it stops", () => {
+    const s = stage as TravelStage;
+    const r = rest as Pose;
+    s.setWorkPresence(cue("travel"));
+    velocity(1200, 0);
+    frames(s, 0.6);
+    velocity(0, 0);
+    s.setWorkPresence(cue("arrive"));
+    frames(s, 0.7);
+    s.setWorkPresence(cue("done", { targetId: null, kind: null }));
+    frames(s, 1.5);
+    // `return` comes as the flight home starts, before her window moves.
+    s.setWorkPresence(cue("return", { targetId: null, kind: null }));
+    frames(s, 0.1);
+    expect(travelInfo(s)["hipsPitchDeg"]).toBe(0);
+    velocity(-1200, 0);
+    frames(s, 0.4);
+    const flying = measure(s);
+    // Toward screen left: her head goes left, her left shoulder (screen right) comes forward,
+    // her feet trail with her leg IK off; and she does not lift on the way home.
+    expect(flying.px.head.x).toBeLessThan(r.px.head.x - 6);
+    expect(flying.z.leftShoulder).toBeLessThan(flying.z.rightShoulder - 0.3);
+    expect(flying.z.leftAnkle).toBeGreaterThan(r.z.leftAnkle + 1);
+    expect(ikStates(s).every((state) => state === 0)).toBe(true);
+    expect(Math.abs(flying.px.centre.y - r.px.centre.y)).toBeLessThan(1.5);
+    expect(canvas?.style.opacity).toBe("");
+
+    // Her window slows as the spring settles; she is home, standing where she stood.
+    for (const x of [-800, -400, -150, -40, -3, 0]) {
+      velocity(x, 0);
+      frames(s, 0.1);
+    }
+    frames(s, 0.3);
+    const landed = measure(s);
+    for (const key of ["head", "centre", "leftAnkle", "rightAnkle", "leftWrist"] as const) {
+      expect(distance(landed.px[key], r.px[key])).toBeLessThan(1.5);
+    }
+    expect(ikStates(s).every((state) => state === 1)).toBe(true);
+    const info = travelInfo(s);
+    for (const key of ["hipsPitchDeg", "hipsRollDeg", "bodyYawDeg", "liftPx"]) {
+      expect(info[key]).toBe(0);
+    }
   });
 
   it("nods and perks at 'done', then is still again", () => {

@@ -44,7 +44,7 @@ function expectRest(p: TravelPose): void {
 
 describe("computeTravelPose", () => {
   it("is all zero, fully shown, at home and in every phase without a flight", () => {
-    const phases: WorkPresencePhase[] = ["home", "return", "reach", "work", "look"];
+    const phases: WorkPresencePhase[] = ["home", "reach", "work", "look"];
     for (const phase of phases) {
       for (const secondsInPhase of [0, 0.1, 0.3, 5]) {
         expectRest(pose({ phase, secondsInPhase, velocity: { x: 900, y: -300 } }));
@@ -106,6 +106,40 @@ describe("computeTravelPose", () => {
     expect(at(2).liftPx).toBe(hover);
     // After the take-off, standing still in the air, she does not lean.
     expect(at(2).hipsPitchDeg).toBe(0);
+  });
+
+  it("flies home leaning into the motion as she cruises there, with no take-off, lift or fade (RB31)", () => {
+    const home = (patch: Partial<TravelPoseInput>): TravelPose =>
+      pose({ phase: "return", velocity: { x: 800, y: 0 }, ...patch });
+    const cruising = pose({ velocity: { x: 800, y: 0 }, secondsInPhase: 2 });
+    for (const secondsInPhase of [0, 0.05, 0.1, 0.2, 2]) {
+      const p = home({ secondsInPhase });
+      // No crouch at the start: the same lean as cruising there, from the first moment.
+      for (const key of ANGLES) expect(p[key]).toBeCloseTo(cruising[key], 9);
+      expect(p.liftPx).toBe(0);
+      expect(p.opacity).toBe(1);
+    }
+    // Toward screen right: forward, rolled and turned right, feet and arms trailing.
+    const right = home({});
+    expect(right.hipsPitchDeg).toBeCloseTo(18 * (800 / 1200), 9);
+    expect(right.hipsRollDeg).toBeCloseTo(12 * (800 / 1200), 9);
+    expect(right.bodyYawDeg).toBeGreaterThan(0);
+    expect(right.legTrailDeg).toBeGreaterThan(0);
+    expect(right.armsBackDeg).toBeGreaterThan(0);
+    const left = home({ velocity: { x: -800, y: 0 } });
+    expect(left.hipsPitchDeg).toBeCloseTo(right.hipsPitchDeg, 9);
+    expect(left.hipsRollDeg).toBeCloseTo(-right.hipsRollDeg, 9);
+    expect(left.bodyYawDeg).toBeCloseTo(-right.bodyYawDeg, 9);
+  });
+
+  it("is at rest on the way home once her window stops, and stays shown under reduced motion", () => {
+    expectRest(pose({ phase: "return", velocity: { x: 0, y: 0 } }));
+    // Below the perch spring's own settle speed (4 px/s) her window counts as still.
+    expectRest(pose({ phase: "return", velocity: { x: 3, y: -2 } }));
+    for (const secondsInPhase of [0, 0.05, 0.15, 1]) {
+      const reduced = { phase: "return", secondsInPhase, reducedMotion: true } as const;
+      expectRest(pose({ ...reduced, velocity: { x: 800, y: 0 } }));
+    }
   });
 
   it("lands softly and settles to zero by 0.3 s", () => {
@@ -339,6 +373,54 @@ describe("TravelChoreography", () => {
     expect(travel.active).toBe(false);
     // Work on anything else (a window, a press) brings no datapad.
     travel.cue(cue("work", { targetId: "t-4", kind: "window" }));
+    expect(travel.active).toBe(false);
+  });
+
+  it("on the way home wakes to her window's motion, leans with it, and goes quiet once it stops", () => {
+    const travel = new TravelChoreography();
+    travel.cue(cue("travel", { targetId: "t-1", kind: "window" }));
+    run(travel, 0.6, { x: 1200, y: 0 });
+    travel.cue(cue("arrive", { targetId: "t-1", kind: "window" }));
+    run(travel, 1);
+    travel.cue(cue("done"));
+    run(travel, 1.5);
+    expect(travel.active).toBe(false);
+    // `return` comes as the flight home starts, before her window has moved.
+    travel.observe({ x: 0, y: 0 });
+    travel.cue(cue("return"));
+    expect(travel.active).toBe(false);
+    travel.observe({ x: -900, y: 0 });
+    expect(travel.active).toBe(true);
+    // Her window's speed rises, then decays as the spring settles; her lean follows it to zero.
+    const speeds = [-900, -1200, -1000, -700, -400, -200, -80, -20, -2, 0];
+    const home = speeds.map((x) => {
+      travel.observe({ x, y: 0 });
+      return travel.step(FRAME, { velocity: { x, y: 0 }, reducedMotion: false }).pose;
+    });
+    expect(home[1]?.hipsRollDeg).toBeCloseTo(-12, 9);
+    expect(home[1]?.hipsPitchDeg).toBeCloseTo(18, 9);
+    for (const p of home) {
+      expect(p.liftPx).toBe(0);
+      expect(p.opacity).toBe(1);
+    }
+    for (let i = 2; i < home.length; i += 1) {
+      expect(home[i]?.hipsPitchDeg ?? 1).toBeLessThanOrEqual(home[i - 1]?.hipsPitchDeg ?? 0);
+    }
+    expect(home.at(-1)).toEqual({ ...TRAVEL_REST });
+    expect(travel.active).toBe(false);
+  });
+
+  it("stays shown on the way home under reduced motion: a hop cut short by 'return' fades back in", () => {
+    const travel = new TravelChoreography();
+    travel.cue(cue("travel", { targetId: "t-1", kind: "window" }));
+    expect(run(travel, 0.3, { x: 800, y: 0 }, true).at(-1)?.pose.opacity).toBe(0);
+    travel.cue(cue("return"));
+    travel.observe({ x: -800, y: 0 });
+    const home = run(travel, 0.5, { x: -800, y: 0 }, true);
+    expect(home.at(-1)?.pose.opacity).toBe(1);
+    for (const frame of home) for (const key of ANGLES) expect(frame.pose[key]).toBe(0);
+    travel.observe({ x: 0, y: 0 });
+    run(travel, 0.5, { x: 0, y: 0 }, true);
     expect(travel.active).toBe(false);
   });
 
