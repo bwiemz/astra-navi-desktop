@@ -140,6 +140,55 @@ const rows: Row[] = [
   ],
   ["Captain owns blue road bicycle", ["remember that I like bicycle"], undefined, undefined, AI],
   ["Captain owns blue road bicycle", ["I own a red bicycle"], undefined, undefined, AI],
+  // Every key detail must be his, under either bar (R23): names, numbers, katakana.
+  [
+    "Captain's sister is named Mia",
+    ["Remember that my sister's name is Mira."],
+    undefined,
+    undefined,
+    AI,
+  ],
+  [
+    "Captain's garage code is 4471",
+    ["remember that my garage code is 4417"],
+    undefined,
+    undefined,
+    AI,
+  ],
+  ["Captain's sister is Mira", ["remember my sister is mira"], undefined, undefined, OD],
+  ["艦長の妹の名前はミア", ["妹の名前はミラだよ。覚えておいて。"], undefined, PROD, AI],
+  ["艦長の妹の名前はミラ", ["妹の名前はミラだよ。覚えておいて。"], undefined, PROD, OD],
+  // Unasked: 4 of 5 words are his (0.8), but the company is not.
+  [WORK_NOTE, ["I work at Hexa Corp as a tools programmer"], undefined, undefined, AI],
+  ["Captain works at IBM", ["remember I work at Google"], undefined, undefined, AI],
+  ["Captain works at IBM", ["remember I work at ibm"], undefined, undefined, OD],
+  // Separators inside a number do not matter; a different number does.
+  [
+    "Captain's garage code is 4,417",
+    ["remember that my garage code is 4417"],
+    undefined,
+    undefined,
+    OD,
+  ],
+  ["Captain's phone is 555-1234", ["remember my phone is 555 1234"], undefined, undefined, OD],
+  ["Captain's phone is 555-1234", ["remember my phone is 555 1243"], undefined, undefined, AI],
+  // A capital that starts a sentence names nothing; one after "Dr." does.
+  [
+    "Captain's sister is Mira. Lovely name",
+    ["remember that my sister is Mira"],
+    undefined,
+    undefined,
+    OD,
+  ],
+  [
+    "Captain's sister is Mira, a Lovely name",
+    ["remember that my sister is Mira"],
+    undefined,
+    undefined,
+    AI,
+  ],
+  ["Captain's doctor is Dr. Okafor", ["remember my doctor is Dr. Smith"], undefined, undefined, AI],
+  ["Captain's doctor is Dr. Okafor", ["remember my doctor is dr okafor"], undefined, undefined, OD],
   // The ask must be in one of the last two counted messages.
   [
     "Captain garage code opens shed 4417",

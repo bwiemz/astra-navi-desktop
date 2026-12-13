@@ -4,7 +4,8 @@
  *
  * The check is deliberately conservative. A note counts as his only when most of its
  * content words appear in what he recently said, or when he asked her to remember it
- * and a reasonable share of the words appear. Anything else is "I gathered".
+ * and a reasonable share of the words appear; and, either way, only when every name and
+ * number in it is one he said. Anything else is "I gathered".
  */
 
 import type { ProvenanceClass } from "./memory.ts";
@@ -117,17 +118,24 @@ function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-/** Remove each address term from the text. CJK terms go as substrings; others as whole words. */
-function stripAddressTerms(text: string, addressTerms: readonly string[]): string {
+/**
+ * Replace each address term in the text, in any case, with `replacement`. CJK terms go as
+ * substrings; others as whole words.
+ */
+function stripAddressTerms(
+  text: string,
+  addressTerms: readonly string[],
+  replacement = " ",
+): string {
   let out = text;
   for (const term of addressTerms) {
     const needle = term.trim().toLowerCase();
     if (needle === "") continue;
     const source = escapeRegExp(needle);
     const pattern = CJK_ANY.test(needle)
-      ? new RegExp(source, "gu")
-      : new RegExp(`(?<![\\p{L}\\p{N}])${source}(?![\\p{L}\\p{N}])`, "gu");
-    out = out.replace(pattern, " ");
+      ? new RegExp(source, "giu")
+      : new RegExp(`(?<![\\p{L}\\p{N}])${source}(?![\\p{L}\\p{N}])`, "giu");
+    out = out.replace(pattern, replacement);
   }
   return out;
 }
@@ -150,6 +158,16 @@ function addCjkTokens(run: string, out: Set<string>): void {
   }
 }
 
+/** A lower-case word as `contentWords` keeps it: folded, stemmed, or null when it says nothing. */
+function wordToken(raw: string): string | null {
+  const word = raw.replace(/^'+|'+$/g, "");
+  if (word === "" || CONTRACTION_TAIL.test(word)) return null;
+  const folded = FOLDED.get(word);
+  if (folded !== undefined) return folded;
+  if (STOP_WORDS.has(word)) return null;
+  return stem(word);
+}
+
 /** The words that carry the meaning of a text. Japanese and Chinese runs become character bigrams. */
 export function contentWords(text: string, addressTerms: readonly string[] = []): Set<string> {
   const lowered = text.toLowerCase().replace(/[’]/g, "'");
@@ -160,17 +178,68 @@ export function contentWords(text: string, addressTerms: readonly string[] = [])
       addCjkTokens(raw, out);
       continue;
     }
-    const word = raw.replace(/^'+|'+$/g, "");
-    if (word === "" || CONTRACTION_TAIL.test(word)) continue;
-    const folded = FOLDED.get(word);
-    if (folded !== undefined) {
-      out.add(folded);
-      continue;
-    }
-    if (STOP_WORDS.has(word)) continue;
-    out.add(stem(word));
+    const token = wordToken(raw);
+    if (token !== null) out.add(token);
   }
   return out;
+}
+
+/** A number: digits, with a single `,` `.` `-` or space between digit groups ("4,417", "555 1234"). */
+const DIGIT_RUN = /\d+(?:[,.\- ]\d+)*/g;
+/** A katakana run of two or more: in Japanese, names and loanwords. */
+const KATAKANA_RUN = /[\p{Script=Katakana}\u30fc]{2,}/gu;
+const LATIN_WORD = new RegExp(`(?:(?![${CJK_CLASS}])[\\p{L}\\p{N}'])+`, "gu");
+/** What ends a sentence, so the next word's capital says nothing; "Dr." and the like do not. */
+const SENTENCE_END = /[.!?。！？]$/u;
+const ABBREVIATION = /\b(?:mr|mrs|ms|dr|st|jr|sr|prof|mt)\.$/i;
+/** Quotes, brackets and dashes between a sentence's end and its first word. */
+const OPENING_MARKS = /[\s"'“”‘’()[\]«»-]+$/u;
+/** Where an address term was, so the word after it is not taken for a sentence's first. */
+const ADDRESS_PLACE = " addr ";
+
+/** The numbers in a text, with what separates digit groups taken out: "4,417" is "4417". */
+function digitRuns(text: string): Set<string> {
+  const runs = text.normalize("NFKC").match(DIGIT_RUN) ?? [];
+  return new Set(runs.map((run) => run.replace(/\D/g, "")));
+}
+
+/** The capitalised words of a text that do not begin a sentence, as `contentWords` keeps them. */
+function namingWords(text: string): Set<string> {
+  const out = new Set<string>();
+  for (const match of text.matchAll(LATIN_WORD)) {
+    const raw = match[0].replace(/^'+/, "");
+    if (!/^\p{Lu}/u.test(raw)) continue;
+    const before = text.slice(0, match.index).replace(OPENING_MARKS, "");
+    if (before === "" || (SENTENCE_END.test(before) && !ABBREVIATION.test(before))) continue;
+    const token = wordToken(raw.toLowerCase());
+    if (token !== null && !token.startsWith("_")) out.add(token);
+  }
+  return out;
+}
+
+/**
+ * True when every detail in the note that names or numbers something exactly is in what he
+ * said: each number (separators aside), each capitalised word that does not begin a sentence,
+ * and each katakana run of two or more. Address terms are not details. A wrong name or number
+ * must not carry his authority, however many other words match.
+ */
+function keyDetailsHeard(
+  noteText: string,
+  counted: readonly string[],
+  heard: ReadonlySet<string>,
+  addressTerms: readonly string[],
+): boolean {
+  const note = stripAddressTerms(
+    noteText.replace(/[’]/g, "'"),
+    addressTerms,
+    ADDRESS_PLACE,
+  ).replace(/'s\b/gi, "");
+  const said = counted.join("\n");
+  const saidNumbers = digitRuns(said);
+  for (const number of digitRuns(note)) if (!saidNumbers.has(number)) return false;
+  for (const run of note.match(KATAKANA_RUN) ?? []) if (!said.includes(run)) return false;
+  for (const word of namingWords(note)) if (!heard.has(word)) return false;
+  return true;
 }
 
 /** His latest messages that count: the last few, without pastes he did not ask her to remember. */
@@ -245,7 +314,8 @@ export function classifyNoteProvenance(
 
   const share = shareFound(noteWords, heard);
   const asked = counted.slice(-2).some(asksAtHead);
-  return (asked && share >= TOLD_SHARE_ASKED) || share >= TOLD_SHARE_UNASKED
+  const enough = (asked && share >= TOLD_SHARE_ASKED) || share >= TOLD_SHARE_UNASKED;
+  return enough && keyDetailsHeard(noteText, counted, heard, addressTerms)
     ? "owner_direct"
     : "agent_inferred";
 }
