@@ -2393,12 +2393,16 @@ export class Brain {
       !message.correction &&
       !message.lookup &&
       !message.emptyRetry &&
-      !message.omniAudio &&
-      // A queued background job's text is written by a planner, not said by him.
-      !/^queue(?::|$)/.test(message.taskId ?? "")
+      !message.omniAudio
     ) {
-      const ownWords = ownerWordsOf(message.text);
-      if (ownWords.length > 0) {
+      // A queued background job's text is written by a planner, not said by him. A job "carry
+      // on" started brings his words along (kept here, never taken from the message), so they
+      // count as his even after a new conversation has forgotten them; once is enough.
+      const queued = /^queue(?::|$)/.test(message.taskId ?? "");
+      const ownWords = queued
+        ? (this.continuationOf(message)?.ownerWords ?? "")
+        : ownerWordsOf(message.text);
+      if (ownWords.length > 0 && !(queued && this.ownerWordsThisConversation.includes(ownWords))) {
         this.ownerWordsThisConversation = [...this.ownerWordsThisConversation, ownWords].slice(
           -OWNER_MESSAGES_KEPT,
         );
