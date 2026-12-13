@@ -976,6 +976,9 @@ describe("WindowPerchController — on-demand visits and travel-only mode", () =
   }
 
   interface Harness {
+    resizeStage(width: number, height: number): void;
+    placeStage(rect: PerchRect): void;
+    deferStop(): () => void;
     controller: WindowPerchController;
     moves: Array<PerchRect & { at: number }>;
     bounds: () => PerchRect;
@@ -992,6 +995,7 @@ describe("WindowPerchController — on-demand visits and travel-only mode", () =
     const bridgeMoves: Array<{ x: number; y: number }> = [];
     const bridgeStops: Array<{ x: number; y: number } | null> = [];
     let bridgeRef: FakeBridge | null = null;
+    let stopGate: Promise<void> | null = null;
     const controller = new WindowPerchController({
       backend,
       getLayout: async () => {
@@ -1040,6 +1044,7 @@ describe("WindowPerchController — on-demand visits and travel-only mode", () =
             sendMove: (x, y) => bridgeMoves.push({ x, y }),
             sendRestore: (x, y) => bridgeMoves.push({ x, y }),
             stop: async (restoreTo) => {
+              if (stopGate) await stopGate;
               bridge.running = false;
               bridgeStops.push(restoreTo ?? null);
             },
@@ -1050,6 +1055,23 @@ describe("WindowPerchController — on-demand visits and travel-only mode", () =
       },
     });
     return {
+      resizeStage: (width, height) => {
+        stage = { ...stage, width, height };
+        controller.notifyStageSize({ width, height });
+      },
+      placeStage: (rect) => {
+        stage = { ...rect };
+      },
+      deferStop: () => {
+        let release: () => void = () => undefined;
+        stopGate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        return () => {
+          stopGate = null;
+          release();
+        };
+      },
       controller,
       moves,
       bounds: () => ({ ...stage }),
@@ -1257,5 +1279,146 @@ describe("WindowPerchController — on-demand visits and travel-only mode", () =
       .map(([k]) => k)
       .sort();
     expect(stringFields).toEqual(["anchor", "backend", "displayId", "state"]);
+  });
+
+  it("does not wipe a visit that starts while the bridge is still stopping", async () => {
+    const h = makeHarness("kwin-wayland");
+    h.controller.syncGate({ ...OPEN_GATE, enabled: false, travel: true });
+    h.controller.visit(SPOT);
+    await startKwinSession(h);
+    await vi.advanceTimersByTimeAsync(4000);
+    const release = h.deferStop();
+    h.controller.endVisit();
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(h.bridgeRunning()).toBe(true);
+
+    expect(h.controller.visit(OTHER_SPOT)).toBe(true);
+    release();
+    await startKwinSession(h);
+    const mark = h.bridgeMoves.length;
+    await vi.advanceTimersByTimeAsync(16 * 2);
+    expect(h.controller.isVisiting()).toBe(true);
+    expect(h.controller.getTelemetry().state).not.toBe("off");
+    const first = h.bridgeMoves[mark];
+    expect(first).toBeDefined();
+    expect(Math.abs((first?.x ?? 0) - OTHER_SPOT.x)).toBeGreaterThan(300);
+
+    await vi.advanceTimersByTimeAsync(4000);
+    h.controller.endVisit();
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(h.bridgeMoves.at(-1)).toEqual({ x: HOME.x, y: HOME.y });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("moves only a small fraction on the first frame after a rest, for a retarget and for the way home", async () => {
+    const h = makeHarness();
+    h.controller.syncGate({ ...OPEN_GATE, enabled: false, travel: true });
+    h.controller.visit(SPOT);
+    await vi.advanceTimersByTimeAsync(4000);
+    await vi.advanceTimersByTimeAsync(3000);
+
+    const mark = h.moves.length;
+    h.controller.visit(OTHER_SPOT);
+    await vi.advanceTimersByTimeAsync(16);
+    const afterRetarget = h.moves.slice(mark).at(-1) ?? h.bounds();
+    expect(Math.abs(afterRetarget.x - SPOT.x)).toBeLessThan(0.25 * Math.abs(OTHER_SPOT.x - SPOT.x));
+
+    await vi.advanceTimersByTimeAsync(4000);
+    await vi.advanceTimersByTimeAsync(3000);
+    h.controller.endVisit();
+    await vi.advanceTimersByTimeAsync(16);
+    const afterHome = h.bounds();
+    expect(Math.abs(afterHome.x - OTHER_SPOT.x)).toBeLessThan(
+      0.25 * Math.abs(HOME.x - OTHER_SPOT.x),
+    );
+  });
+
+  it("starts from where the user left her between KWin visits and returns there", async () => {
+    const h = makeHarness("kwin-wayland");
+    h.controller.syncGate({ ...OPEN_GATE, enabled: false, travel: true });
+    h.controller.visit(SPOT);
+    await startKwinSession(h);
+    await vi.advanceTimersByTimeAsync(4000);
+    h.controller.endVisit();
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(h.bridgeRunning()).toBe(false);
+
+    const moved: PerchRect = { x: 100, y: 900, width: 280, height: 430 };
+    h.placeStage(moved);
+    const mark = h.bridgeMoves.length;
+    h.controller.visit(OTHER_SPOT);
+    await vi.advanceTimersByTimeAsync(0);
+    h.controller.handleKwinEvent({
+      type: "companion",
+      companionRect: { ...moved },
+      userDragging: false,
+      cursor: null,
+      displays: [PRIMARY_DISPLAY],
+      desktopSize: { width: 2560, height: 1440 },
+    });
+    await vi.advanceTimersByTimeAsync(16);
+    const first = h.bridgeMoves[mark];
+    expect(first).toBeDefined();
+    expect(Math.abs((first?.x ?? 0) - moved.x)).toBeLessThan(
+      0.25 * Math.abs(OTHER_SPOT.x - moved.x),
+    );
+
+    await vi.advanceTimersByTimeAsync(4000);
+    h.controller.endVisit();
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(h.bridgeMoves.at(-1)).toEqual({ x: moved.x, y: moved.y });
+  });
+
+  it("keeps her live window size, anchors at the visit's bottom-right, and reports the settled rect", async () => {
+    const h = makeHarness();
+    h.controller.syncGate({ ...OPEN_GATE, enabled: false, travel: true });
+    const settled: PerchRect[] = [];
+    h.controller.onVisitSettled((r) => settled.push({ ...r }));
+    h.controller.visit({ x: 600, y: 700, width: 300, height: 500 });
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(h.moves.every((m) => m.width === 280 && m.height === 430)).toBe(true);
+    expect(h.bounds()).toEqual({ x: 620, y: 770, width: 280, height: 430 });
+    expect(settled).toEqual([{ x: 620, y: 770, width: 280, height: 430 }]);
+
+    // The balloon opens at the spot: the character's bottom-right stays put.
+    const bottomRight = { x: 620 + 280, y: 770 + 430 };
+    const mark = h.moves.length;
+    h.resizeStage(440, 820);
+    await vi.advanceTimersByTimeAsync(2000);
+    const grown = h.bounds();
+    expect({ x: grown.x + grown.width, y: grown.y + grown.height }).toEqual(bottomRight);
+    expect(h.moves.slice(mark).every((m) => m.width === 440 && m.height === 820)).toBe(true);
+  });
+
+  it("ends the visit when the user drags her, and does not fly her back after the drop", async () => {
+    const h = makeHarness("kwin-wayland");
+    h.controller.syncGate({ ...OPEN_GATE, enabled: false, travel: true });
+    h.controller.visit(SPOT);
+    await startKwinSession(h);
+    await vi.advanceTimersByTimeAsync(16 * 4);
+    expect(h.controller.isVisiting()).toBe(true);
+
+    const dropped: PerchRect = { x: 100, y: 900, width: 280, height: 430 };
+    h.controller.handleKwinEvent({
+      type: "user-drag-start",
+      companionRect: { ...dropped },
+      userDragging: true,
+      cursor: null,
+    });
+    expect(h.controller.isVisiting()).toBe(false);
+    h.controller.handleKwinEvent({
+      type: "user-drag-end",
+      companionRect: { ...dropped },
+      userDragging: false,
+      cursor: null,
+    });
+    const mark = h.bridgeMoves.length;
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(h.bridgeMoves.slice(mark).every((m) => m.x === dropped.x && m.y === dropped.y)).toBe(
+      true,
+    );
+    expect(h.bridgeStops.at(-1)).toEqual({ x: dropped.x, y: dropped.y });
+    expect(h.bridgeRunning()).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

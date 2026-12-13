@@ -535,7 +535,10 @@ export class WindowPerchEngine {
     const extraTop = stageH - charH;
 
     if (input.visit && !input.park) {
-      return this.computeVisitTarget(input.visit.stageRect, input.displays, charW, charH);
+      return this.computeVisitTarget(input.visit.stageRect, input.displays, {
+        width: stageW,
+        height: stageH,
+      });
     }
 
     const active = input.park ? null : input.activeWindow;
@@ -785,15 +788,18 @@ export class WindowPerchEngine {
   private computeVisitTarget(
     wanted: PerchRect,
     displays: readonly PerchDisplay[],
-    charW: number,
-    charH: number,
+    stage: { width: number; height: number },
   ): ReturnType<WindowPerchEngine["computeTarget"]> {
     const display = resolveDisplayForRect(displays, wanted);
     const wa = display.workArea;
-    const width = Math.min(wa.width, Math.max(120, Math.round(finite(wanted.width, charW))));
-    const height = Math.min(wa.height, Math.max(160, Math.round(finite(wanted.height, charH))));
-    const x = Math.round(clamp(finite(wanted.x, wa.x), wa.x, wa.x + wa.width - width));
-    const y = Math.round(clamp(finite(wanted.y, wa.y), wa.y, wa.y + wa.height - height));
+    // The window keeps its live size (balloon/log may be open); the visit rect's bottom-right is
+    // where the character stands, like every other target.
+    const width = Math.min(wa.width, stage.width);
+    const height = Math.min(wa.height, stage.height);
+    const rawX = finite(wanted.x, wa.x) + finite(wanted.width, width) - width;
+    const rawY = finite(wanted.y, wa.y) + finite(wanted.height, height) - height;
+    const x = Math.round(clamp(rawX, wa.x, wa.x + wa.width - width));
+    const y = Math.round(clamp(rawY, wa.y, wa.y + wa.height - height));
     const targetRect: PerchRect = { x, y, width, height };
     const cw = Math.min(width, this.charWidth);
     const ch = Math.min(height, this.charHeight);

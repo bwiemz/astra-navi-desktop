@@ -418,6 +418,8 @@ export class WindowPerchController {
   private visitMotion = false;
   /** Travel-only mode (perching off): she is flying home and the session ends when she lands. */
   private visitHoming = false;
+  /** Bumped when a travel session starts, so a stale teardown never wipes a newer session. */
+  private travelSession = 0;
   private readonly visitSettledListeners = new Set<(stageRect: PerchRect) => void>();
 
   private dodgePassThrough = false;
@@ -586,6 +588,7 @@ export class WindowPerchController {
     this.visitMotion = true;
     this.visitHoming = false;
     if (!wasActive) this.beginTravelSession();
+    this.refreshStepClockIfIdle();
     if (this.isWaylandBridgeBackend()) {
       void this.ensureKwinBridgeStarted();
       // The bridge's start step restarts the flight once she can actually be moved.
@@ -601,12 +604,21 @@ export class WindowPerchController {
     this.visitRect = null;
     this.visitArrivedNotified = false;
     if (!this.gate.enabled) this.visitHoming = true;
+    this.refreshStepClockIfIdle();
     this.ensureAnimTimer();
   }
 
+  /** After a rest nothing has stepped: start the clock one frame back so the first frame is small. */
+  private refreshStepClockIfIdle(): void {
+    if (this.animTimer === null) {
+      this.lastStepAtMs = this.now() - VISIT_ANIMATION_INTERVAL_MS;
+    }
+  }
+
   /**
-   * Calls `listener` with the visit rect each time she reaches a visit target (within 1.5 px),
-   * once per target. Returns an unsubscribe function.
+   * Calls `listener` with the rect she actually settled at (clamped, at her live stage size) each
+   * time she reaches a visit target (within 1.5 px), once per target. Returns an unsubscribe
+   * function.
    */
   onVisitSettled(listener: (stageRect: PerchRect) => void): () => void {
     this.visitSettledListeners.add(listener);
@@ -617,6 +629,14 @@ export class WindowPerchController {
 
   /** Travel-only start: remember home and seed the spring where she stands, with no polling. */
   private beginTravelSession(): void {
+    this.travelSession += 1;
+    if (this.isWaylandBridgeBackend()) {
+      // She may have been moved while no events reached us: the session's first companion event
+      // sets home and seeds the spring.
+      this.kwinCompanionRect = null;
+      this.savedStageRect = null;
+      this.lastAppliedRect = null;
+    }
     this.captureSavedPositionIfNeeded();
     this.engine.reset();
     const seed = this.currentStageBounds();
@@ -733,6 +753,12 @@ export class WindowPerchController {
 
     const wasDragging = this.kwinUserDragging;
     this.kwinUserDragging = event.userDragging === true;
+    if (!wasDragging && this.kwinUserDragging && this.visitRect !== null) {
+      // The user took hold of her: the visit is over and the drop becomes her spot.
+      this.visitRect = null;
+      this.visitArrivedNotified = false;
+      if (!this.gate.enabled) this.visitHoming = true;
+    }
     if (event.type === "user-drag-end" && event.companionRect) {
       this.savedStageRect = { ...event.companionRect };
       this.lastAppliedRect = { ...event.companionRect };
@@ -831,6 +857,7 @@ export class WindowPerchController {
 
     // A zero-length step would snap the spring to its target; never let that cut a flight short.
     if (this.visitMotion && this.lastStepAtMs > 0 && nowMs <= this.lastStepAtMs) {
+      this.ensureAnimTimer();
       return this.getTelemetry();
     }
     const dtSec =
@@ -934,21 +961,17 @@ export class WindowPerchController {
       // Travel-only: she is home, so give back the bridge and every timer.
       void this.deactivateAndRestore();
     }
-    this.notifyVisitArrival(visit?.stageRect ?? null, result.rect, result.targetRect);
+    this.notifyVisitArrival(visit !== null, result.rect, result.targetRect);
     return this.getTelemetry();
   }
 
-  private notifyVisitArrival(
-    visitRect: PerchRect | null,
-    rect: PerchRect,
-    targetRect: PerchRect,
-  ): void {
-    if (!visitRect || this.visitArrivedNotified) return;
+  private notifyVisitArrival(visiting: boolean, rect: PerchRect, targetRect: PerchRect): void {
+    if (!visiting || this.visitArrivedNotified) return;
     if (Math.hypot(rect.x - targetRect.x, rect.y - targetRect.y) > VISIT_ARRIVED_PX) return;
     this.visitArrivedNotified = true;
     for (const listener of [...this.visitSettledListeners]) {
       try {
-        listener({ ...visitRect });
+        listener({ ...targetRect });
       } catch {
         // A faulty listener must never stall her animation loop.
       }
@@ -1369,6 +1392,7 @@ export class WindowPerchController {
     opts: { emitOff?: boolean; moveHome?: boolean } = {},
   ): Promise<void> {
     const moveHome = opts.moveHome !== false;
+    const session = this.travelSession;
     this.clearVisit();
     this.stopTimers();
     this.setDodgePassThrough(false);
@@ -1408,6 +1432,8 @@ export class WindowPerchController {
       this.options.setStageBounds(restore);
     }
 
+    // A visit started while the bridge was stopping owns the state now.
+    if (session !== this.travelSession) return;
     this.lastAppliedRect = restore ? { ...restore } : null;
     this.lastStageSize = null;
     this.savedStageRect = null;
