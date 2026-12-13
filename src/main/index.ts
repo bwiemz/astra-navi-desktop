@@ -719,10 +719,13 @@ function perchTravelOn(): boolean {
   return config.value.goWhereSheWorks !== false && !quitting;
 }
 
-/** The perch controller may move her window: perching is on, or visits are. */
+/**
+ * The perch controller is moving her window: perching is on, or a visit or travel trip is under
+ * way. Not merely because "go where she works" is on: at rest with perching off, resizing is as
+ * it always was.
+ */
 function perchMayMoveStage(): boolean {
-  const perch = windowPerchController;
-  return perch !== null && (perch.getStatus().enabled || perchTravelOn());
+  return windowPerchController?.isMovingStage() === true;
 }
 
 /** The safety inputs perching and work presence both pause on. */

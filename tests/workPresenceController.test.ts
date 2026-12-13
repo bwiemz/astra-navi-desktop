@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   WorkPresenceController,
@@ -299,7 +301,12 @@ describe("WorkPresenceController: no wait", () => {
       expect(reply.value).toEqual({ outcome: "gated" });
       expectNoPerchCalls(h.perch);
       expect(h.sent).toHaveLength(1);
-      expect(h.last()).toMatchObject({ phase: "work", kind: "datapad", handTarget: null });
+      expect(h.last()).toMatchObject({
+        phase: "work",
+        kind: "datapad",
+        targetId: null,
+        handTarget: null,
+      });
     });
   }
 
@@ -313,7 +320,7 @@ describe("WorkPresenceController: no wait", () => {
     await flush();
     expect(reply.value).toEqual({ outcome: "gated" });
     expectNoPerchCalls(h.perch);
-    expect(h.last()).toMatchObject({ phase: "work", kind: "datapad" });
+    expect(h.last()).toMatchObject({ phase: "work", kind: "datapad", targetId: null });
   });
 
   it("RB19(a): within 1 px of the bounds still counts as fullscreen", async () => {
@@ -357,6 +364,7 @@ describe("WorkPresenceController: no wait", () => {
     expect(h.sent).toHaveLength(1);
     const look = h.last();
     expect(look?.phase).toBe("look");
+    expect(look?.targetId).toBeNull();
     expect(look?.lookDir).not.toBeNull();
     const { dx, dy } = look?.lookDir ?? { dx: 0, dy: 0 };
     expect(Math.hypot(dx, dy)).toBeCloseTo(1, 6);
@@ -420,7 +428,7 @@ describe("WorkPresenceController: one continuous visit", () => {
     expect(held.value).toEqual({ outcome: "gated" });
     h.perch.settle();
     expect(h.phases()).toEqual(["travel", "work"]);
-    expect(h.last()).toMatchObject({ kind: "datapad", targetId: "t-type" });
+    expect(h.last()).toMatchObject({ kind: "datapad", targetId: null });
   });
 
   it("ten presses in a second: every earlier wait is answered at once", async () => {
@@ -471,26 +479,51 @@ describe("WorkPresenceController: pause", () => {
 });
 
 describe("WorkPresenceController: done, linger and home", () => {
-  it("with reply text: done, then no return until the balloon closes plus 2,500 ms", async () => {
+  it("RB20: with reply text she stays while the balloon is open, 30 s and more, then returns 2,500 ms after it closes", async () => {
     const h = harness();
     void h.controller.handle(PRESS);
     h.perch.settle();
     h.controller.onStageReady("t-press");
+    await vi.advanceTimersByTimeAsync(3_000);
     h.controller.onTurnEnded(true);
     expect(h.last()?.phase).toBe("done");
-    await vi.advanceTimersByTimeAsync(10_000);
-    expect(h.phases()).not.toContain("return");
+    await vi.advanceTimersByTimeAsync(100);
     h.controller.onUiOpenState({ askOpen: false, logOpen: false, balloonOpen: true });
-    await vi.advanceTimersByTimeAsync(3_000);
+    // Past both the stale-home span from the last target and 20 s from the turn end.
+    await vi.advanceTimersByTimeAsync(30_000);
     expect(h.phases()).not.toContain("return");
+    expect(h.perch.endVisit).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
     h.controller.onUiOpenState({ askOpen: false, logOpen: false, balloonOpen: false });
     await vi.advanceTimersByTimeAsync(2_499);
     expect(h.phases()).not.toContain("return");
-    expect(h.perch.endVisit).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
     expect(h.last()?.phase).toBe("return");
     expect(h.perch.endVisit).toHaveBeenCalledTimes(1);
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("RB20: with reply text and no balloon report at all, she returns 20 s after the turn end", async () => {
+    const h = harness();
+    void h.controller.handle(TYPE);
+    h.perch.settle();
+    await vi.advanceTimersByTimeAsync(5_000);
+    h.controller.onTurnEnded(true);
+    await vi.advanceTimersByTimeAsync(19_999);
+    expect(h.phases()).not.toContain("return");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.last()?.phase).toBe("return");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("RB20: a balloon close reported before it was ever open starts no linger", async () => {
+    const h = harness();
+    void h.controller.handle(TYPE);
+    h.perch.settle();
+    h.controller.onTurnEnded(true);
+    h.controller.onUiOpenState({ askOpen: false, logOpen: false, balloonOpen: false });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(h.phases()).not.toContain("return");
   });
 
   it("the balloon opening again during the linger holds her there until it closes", async () => {
@@ -498,10 +531,11 @@ describe("WorkPresenceController: done, linger and home", () => {
     void h.controller.handle(TYPE);
     h.perch.settle();
     h.controller.onTurnEnded(true);
+    h.controller.onUiOpenState({ askOpen: false, logOpen: false, balloonOpen: true });
     h.controller.onUiOpenState({ askOpen: false, logOpen: false, balloonOpen: false });
     await vi.advanceTimersByTimeAsync(2_000);
     h.controller.onUiOpenState({ askOpen: false, logOpen: false, balloonOpen: true });
-    await vi.advanceTimersByTimeAsync(5_000);
+    await vi.advanceTimersByTimeAsync(30_000);
     expect(h.phases()).not.toContain("return");
     h.controller.onUiOpenState({ askOpen: false, logOpen: false, balloonOpen: false });
     await vi.advanceTimersByTimeAsync(2_500);
@@ -662,23 +696,33 @@ describe("WorkPresenceController: what reaches the stage", () => {
     void h.controller.handle(LOOK);
     h.perch.settle();
     h.controller.onTurnEnded(true);
+    h.controller.onUiOpenState({ askOpen: false, logOpen: false, balloonOpen: true });
     h.controller.onUiOpenState({ askOpen: false, logOpen: false, balloonOpen: false });
     await vi.advanceTimersByTimeAsync(2_500);
     h.setUi({ askOpen: true });
     void h.controller.handle(PRESS);
+    const datapadHere = h.last();
     h.controller.onPause();
     const portal = harness({ canTravel: false });
     void portal.controller.handle(PRESS);
+    const lookFromHere = portal.last();
 
+    // RB21: cues shown where she stands carry no id, so the renderer never takes them for a trip.
+    expect(datapadHere).toMatchObject({ phase: "work", kind: "datapad", targetId: null });
+    expect(lookFromHere).toMatchObject({ phase: "look", targetId: null });
     const all = [...h.sent, ...portal.sent];
     expect(new Set(all.map((m) => m.phase))).toEqual(new Set(PHASES));
     const ids = new Set(["t-press", "t-pointer", "t-type", "t-look"]);
+    const visitPhases = ["travel", "arrive", "reach", "work", "look"];
     for (const msg of all) {
       expect(Object.keys(msg).sort()).toEqual(MESSAGE_KEYS);
       expect(PHASES).toContain(msg.phase);
       expect(["left", "right"]).toContain(msg.side);
       if (msg.kind !== null) expect(KINDS).toContain(msg.kind);
-      if (msg.targetId !== null) expect(ids.has(msg.targetId)).toBe(true);
+      if (msg.targetId !== null) {
+        expect(ids.has(msg.targetId)).toBe(true);
+        expect(visitPhases).toContain(msg.phase);
+      }
       expect(Number.isFinite(msg.modelShiftPx)).toBe(true);
       for (const [point, keys] of [
         [msg.handTarget, ["x", "y"]],
@@ -717,6 +761,27 @@ describe("WorkPresenceController: timers and teardown", () => {
     await flush();
     expect(after.value).toEqual({ outcome: "gated" });
     expect(h.perch.visit).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("RB22: her window resizes as before at rest", () => {
+  /** A top-level function's body in src/main/index.ts, as written. */
+  function body(source: string, name: string): string {
+    const start = source.indexOf(`\nfunction ${name}(`);
+    expect(start, name).toBeGreaterThan(-1);
+    const end = source.indexOf("\n}\n", start);
+    return source.slice(start, end);
+  }
+
+  it("the KDE setSize path and notifyStageSize follow the perch moving her, not the setting", () => {
+    const source = readFileSync(join(import.meta.dirname, "../src/main/index.ts"), "utf8");
+    const gate = body(source, "perchMayMoveStage");
+    expect(gate).toContain("isMovingStage()");
+    expect(gate).not.toContain("perchTravelOn");
+    expect(gate).not.toContain("goWhereSheWorks");
+    const resize = body(source, "resizeWindow");
+    expect(resize).toContain("linuxDesktopEnv?.isKdeWayland && perchMayMoveStage()");
+    expect(resize).toContain("if (perchMayMoveStage()) windowPerchController?.notifyStageSize");
   });
 });
 

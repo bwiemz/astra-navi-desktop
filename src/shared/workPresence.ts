@@ -49,6 +49,14 @@ export interface WorkPresencePort {
 export type WorkPresencePhase =
   "home" | "travel" | "arrive" | "reach" | "work" | "look" | "done" | "return";
 
+/**
+ * One cue from the desktop app to the renderer about where she is in her work.
+ *
+ * She is "away" (compact window, balloon held) only for cues with a non-null `targetId`: those
+ * belong to a visit, from `travel` until `return` / `home`. Work shown where she stands (a
+ * datapad while held, or a look toward a target she cannot go to) and `done` / `return` / `home`
+ * carry `targetId: null` and never make her away.
+ */
 export interface StageWorkPresence {
   phase: WorkPresencePhase;
   targetId: string | null;

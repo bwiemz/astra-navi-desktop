@@ -1138,6 +1138,30 @@ describe("WindowPerchController — on-demand visits and travel-only mode", () =
     expect(h.layoutCalls()).toBe(0);
   });
 
+  it("RB22: moves her window only while perching or on a trip, never merely because travel is on", async () => {
+    const h = makeHarness();
+    h.controller.syncGate({ ...OPEN_GATE, enabled: false, travel: true });
+    expect(h.controller.isMovingStage()).toBe(false);
+
+    expect(h.controller.visit(SPOT)).toBe(true);
+    expect(h.controller.isMovingStage()).toBe(true);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(h.controller.isMovingStage()).toBe(true);
+
+    h.controller.endVisit();
+    // Still hers to move while she flies home.
+    expect(h.controller.isMovingStage()).toBe(true);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(h.bounds()).toEqual(HOME);
+    expect(h.controller.isMovingStage()).toBe(false);
+
+    h.controller.syncGate({ ...OPEN_GATE, enabled: true, travel: true });
+    expect(h.controller.isMovingStage()).toBe(true);
+    h.controller.syncGate({ ...OPEN_GATE, enabled: false, travel: true });
+    expect(h.controller.isMovingStage()).toBe(false);
+    await h.controller.dispose();
+  });
+
   it("refuses a visit when travel is off and starts nothing", async () => {
     const h = makeHarness();
     h.controller.syncGate({ ...OPEN_GATE, enabled: false, travel: false });

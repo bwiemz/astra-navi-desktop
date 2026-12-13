@@ -151,9 +151,12 @@ export class WorkPresenceController {
   private pending: PendingReply | null = null;
   private side: Side = "right";
   private turnEnded = false;
-  private awaitingBalloonClose = false;
+  /** After the turn: her balloon was reported open, so she waits for it to close. */
+  private balloonSeenOpen = false;
   private lastActivityAt = 0;
-  private lingerTimer: Timer | null = null;
+  /** After the turn: the linger, or the wait for a first report of her balloon. */
+  private homeTimer: Timer | null = null;
+  /** Until a turn end arrives: home once no target has come for the stale-home span. */
   private staleTimer: Timer | null = null;
   private disposed = false;
 
@@ -180,27 +183,32 @@ export class WorkPresenceController {
     this.settlePending("ready", targetId);
   }
 
-  /** Her turn is over: "done", then home after the balloon closes plus the linger. */
+  /**
+   * Her turn is over: "done". Without reply text she goes home after the linger. With text she
+   * waits for her balloon: once it is reported open she stays, with no time limit, until it
+   * closes plus the linger; if it is never reported open she goes home after the stale-home span
+   * (a renderer that does not report it).
+   */
   onTurnEnded(hasReplyText: boolean): void {
     if (this.disposed || !this.active || this.turnEnded) return;
     this.turnEnded = true;
     this.settlePending("ready");
     this.send("done", {});
-    this.armStaleHome();
-    if (hasReplyText) this.awaitingBalloonClose = true;
-    else this.startLinger();
+    // A turn end did arrive: the stale-home backstop is only for one that never does.
+    this.clearStaleHome();
+    this.goHomeIn(hasReplyText ? WORK_PRESENCE_STALE_HOME_MS : WORK_PRESENCE_LINGER_MS);
   }
 
   /** Her ask box, log or balloon opened or closed; once her turn is over the balloon decides. */
   onUiOpenState(state: StageUiOpenState): void {
     if (this.disposed || !this.active || !this.turnEnded) return;
     if (state.balloonOpen) {
-      // Her reply is showing: she stays until it closes.
-      this.clearLinger();
-      this.awaitingBalloonClose = true;
-    } else if (this.awaitingBalloonClose) {
-      this.awaitingBalloonClose = false;
-      this.startLinger();
+      // He is reading her reply: she stays, however long, until it closes.
+      this.clearHomeTimer();
+      this.balloonSeenOpen = true;
+    } else if (this.balloonSeenOpen) {
+      this.balloonSeenOpen = false;
+      this.goHomeIn(WORK_PRESENCE_LINGER_MS);
     }
   }
 
@@ -225,11 +233,9 @@ export class WorkPresenceController {
     const paused = this.deps.pauseReason() !== null;
     if (paused) this.onPause();
     const ui = this.deps.uiOpen();
-    if (paused || !this.deps.enabled() || ui.askOpen || ui.logOpen) {
-      return this.datapadHere(raw.targetId);
-    }
+    if (paused || !this.deps.enabled() || ui.askOpen || ui.logOpen) return this.datapadHere();
     const target = this.logical(raw);
-    if (this.isFullscreen(target)) return this.datapadHere(target.targetId);
+    if (this.isFullscreen(target)) return this.datapadHere();
     if (!this.deps.perch.canTravel()) return this.lookFromHere(target);
     const stageSize = this.deps.stageSize();
     const reach = this.reachFor(target, stageSize);
@@ -258,10 +264,13 @@ export class WorkPresenceController {
     );
   }
 
-  /** Held where she is: she shows a datapad, and the tool does not wait. */
-  private datapadHere(targetId: string): Promise<WorkTargetReply> {
+  /**
+   * Held where she is: she shows a datapad, and the tool does not wait. Cues shown in place carry
+   * no `targetId`, so the renderer never takes them for a trip (she is not away).
+   */
+  private datapadHere(): Promise<WorkTargetReply> {
     this.noteActivity(true);
-    this.send("work", { targetId, kind: "datapad" });
+    this.send("work", { kind: "datapad" });
     return answer("gated");
   }
 
@@ -270,7 +279,7 @@ export class WorkPresenceController {
     const lookDir = this.directionFromHere(targetPoint(target));
     this.noteActivity(true);
     if (lookDir.dx !== 0) this.side = lookDir.dx < 0 ? "left" : "right";
-    this.send("look", { targetId: target.targetId, kind: target.kind, lookDir });
+    this.send("look", { kind: target.kind, lookDir });
     return answer("cannot-move");
   }
 
@@ -374,8 +383,8 @@ export class WorkPresenceController {
     if (inPlace && this.trip !== null) this.trip.settled = true;
     this.active = true;
     this.turnEnded = false;
-    this.awaitingBalloonClose = false;
-    this.clearLinger();
+    this.balloonSeenOpen = false;
+    this.clearHomeTimer();
     this.armStaleHome();
   }
 
@@ -394,21 +403,21 @@ export class WorkPresenceController {
     pending.resolve({ outcome });
   }
 
-  private startLinger(): void {
-    this.clearLinger();
-    this.lingerTimer = this.schedule(() => {
-      this.lingerTimer = null;
+  private goHomeIn(delayMs: number): void {
+    this.clearHomeTimer();
+    this.homeTimer = this.schedule(() => {
+      this.homeTimer = null;
       this.goHome();
-    }, WORK_PRESENCE_LINGER_MS);
+    }, delayMs);
   }
 
-  private clearLinger(): void {
-    if (this.lingerTimer === null) return;
-    this.cancel(this.lingerTimer);
-    this.lingerTimer = null;
+  private clearHomeTimer(): void {
+    if (this.homeTimer === null) return;
+    this.cancel(this.homeTimer);
+    this.homeTimer = null;
   }
 
-  /** One timer for the whole session, pushed back by activity instead of re-armed per target. */
+  /** One timer until the turn end, pushed back by each target instead of re-armed per target. */
   private armStaleHome(): void {
     this.lastActivityAt = this.deps.now();
     if (this.staleTimer === null) this.scheduleStaleHome(WORK_PRESENCE_STALE_HOME_MS);
@@ -432,16 +441,19 @@ export class WorkPresenceController {
     this.reset();
   }
 
+  private clearStaleHome(): void {
+    if (this.staleTimer === null) return;
+    this.cancel(this.staleTimer);
+    this.staleTimer = null;
+  }
+
   private reset(): void {
-    this.clearLinger();
-    if (this.staleTimer !== null) {
-      this.cancel(this.staleTimer);
-      this.staleTimer = null;
-    }
+    this.clearHomeTimer();
+    this.clearStaleHome();
     this.active = false;
     this.trip = null;
     this.turnEnded = false;
-    this.awaitingBalloonClose = false;
+    this.balloonSeenOpen = false;
   }
 
   /** Exactly the `StageWorkPresence` keys, numbers copied: nothing else can ride along. */

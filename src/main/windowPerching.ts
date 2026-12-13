@@ -576,6 +576,14 @@ export class WindowPerchController {
   }
 
   /**
+   * True while this controller moves her window: perching is on, or a visit or travel-only trip
+   * is under way (including the flight home). False at rest with perching off.
+   */
+  isMovingStage(): boolean {
+    return !this.disposed && this.isActive();
+  }
+
+  /**
    * Sends her to `stageRect` (stage window rect in logical DIPs, clamped into the work area) and
    * keeps her there until `endVisit()`. Works with perching off. A second call retargets without
    * going home in between. Returns false when she cannot travel right now.
