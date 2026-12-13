@@ -1,6 +1,9 @@
 # Self-repair, part 2: system repairs — design
 
-Status: draft for a group decision (G11 on the coordination board), 2026-12-13. Author: session f7dfc8.
+Status: **approved by group decision G11, 2026-12-13** (~18:10Z, all seven sessions: f7dfc8 proposing, the
+coordinator, 3cfb4f, 63c502, d9bb79, 3a98d3, adbb97; Q1-Q7 as recommended). Each session's conditions are folded in
+below and listed in §9. Brandon's rule while he is away: the sessions decide design calls together, and he reviews.
+Author: session f7dfc8.
 
 ## 1. Intent
 
@@ -146,8 +149,8 @@ hearing. Each line gives: probe → fix ladder → verify. **[GPU]** marks fixes
    - Not broken:
      - disabled by him;
      - lockfile drift or a pending lock diff (a security block: report it, never repair it).
-   - Ladder: reconnect → clear a stale lock for its pid or socket if doctor's rule says it is stale, then reconnect →
-     reconnect after a longer wait. Every supervisor reconnect passes `fromAutoReconnect: true`, so it doesn't re-arm
+   - Ladder: reconnect → clear a stale socket if doctor's stale-socket rule says so (the socket doesn't answer AND
+     its owner pid is dead), then reconnect → reconnect after a longer wait. Every supervisor reconnect passes `fromAutoReconnect: true`, so it doesn't re-arm
      the hub's own 5 restarts. One attempt is one connect, and a 10-attempt job restarts the child at most 10 times.
    - Verify: connected, its tool list loads, and it stays up for the hub's 30 s stability window. His tools are never
      called to test.
@@ -165,7 +168,12 @@ hearing. Each line gives: probe → fix ladder → verify. **[GPU]** marks fixes
      - check the file against its pinned sha256 (`verifyModelSha256`), and re-download it if it doesn't match;
      - load a smaller brain already on disk **[GPU]**, through a new temporary engine override that changes no
        setting and ends on daemon restart or his "try again". This is reported as a work-around, not a fix.
-   - Verify: the model loads and a few-token generation returns text.
+   - Verify: the model loads and a few-token generation returns text. This uses the card, so it waits during a game
+     like a [GPU] fix (§5.3).
+   - **A GPU out-of-memory on load means the card is busy, not that the brain is broken.** Brandon also runs Unreal
+     Editor on the same card, and GameWatch doesn't count it. So an out-of-memory is treated like a game wait (not an
+     attempt, and probed again later), or the job goes straight to the smaller-brain or CPU work-around. The big load
+     is never retried 10 times against his editor.
    - Host: the daemon (the brain lives there in both modes).
 3. **Voice out** (TTS). There are two targets: the desktop voice, hosted by the desktop app, and the daemon voice,
    hosted by the daemon.
@@ -198,7 +206,9 @@ hearing. Each line gives: probe → fix ladder → verify. **[GPU]** marks fixes
      target is probed and repaired as usual.
    - Otherwise, if the error is a programming error (`TypeError`, `ReferenceError`, `RangeError`) whose top frame is
      in her own source, a `needs_code_fix` record is written. It has no attempts, because part 2 has no fix for code,
-     and it is marked `codeSuspect` for part 3. It is reported once per tool per 24 h (Q7).
+     and it is marked `codeSuspect` for part 3. It keeps the error class and her own top frame (`src/...:line`). The
+     error message is kept, scrubbed, for his log only and never enters her context. It is reported once per tool per
+     24 h (Q7).
    - Any other tool error (a refused site, his command failing, a policy block) is ignored.
 
 Left for a follow-up (Q2): vision sidecar, hands helper, daemon subsystems with `lastError` (stop and start
@@ -206,7 +216,9 @@ through the registry), and the dormant workflow selector repair.
 
 ### 5.2 What starts a repair
 
-- **Hints** ask for a probe. They never start a repair by themselves:
+- **Hints** ask for a probe. They never start a repair by themselves. **A hint carries a kind and a tool name, nothing
+  else.** It never carries the call's arguments (his search words, a path), its result text, or a saved task's error
+  text, all of which can hold outside text. Hints come from:
   - a tool call audited `failed` whose tool maps to a target (MCP tools → their server; `listen_to_pc` → hearing),
     and a built-in tool's throw (§5.1 item 5);
   - a turn failing with an engine error;
@@ -233,8 +245,13 @@ through the registry), and the dormant workflow selector repair.
   Each attempt is recorded, including which fix and which wait.
 
 - **Limit:** `selfRepair.maxAttempts`, default 10, range 3-20 (§5.7).
-- **Games:** a [GPU] fix waits while `GameWatch` reports a game or `gpuBusy` is true. Waiting is not an attempt.
-  Non-GPU fixes (reconnect, lock clearing, digest checks) carry on.
+- **Games:** a [GPU] fix waits while `GameWatch` reports a game or `gpuBusy` is true. So does a verify that loads
+  the card: the brain's few-token check, a GPU voice synthesis, and the hearing round trip through Whisper. Waiting is
+  not an attempt. Non-GPU fixes and verifies (reconnect, lock clearing, digest checks) carry on.
+- **One attempt at a time, and every verify ends.** A job runs one fix or verify at a time, and each verify has its
+  own time limit. An in-process model load that times out can't be cancelled, so the job never starts a second load
+  while the first still runs. Two loads at once would cause an out-of-memory, the very thing being repaired. The job
+  waits for the timed-out load to settle, treating the host as busy, before the next fix.
 - **Not while she is using it:** a restart of the brain or voice waits for no turn in flight. If a turn is in flight,
   the part is working, so the next probe will settle it.
 - **Not during a hold (8B-1):** voice and hearing are never probed for breakage or repaired while the brain is held
@@ -250,15 +267,19 @@ through the registry), and the dormant workflow selector repair.
 - **A repair that crashes the process.** The brain, Kokoro and Whisper load in-process, so a native crash during a
   reload can take down the daemon, or the whole app in embedded mode. To keep that from looping:
   - the journal is written ahead (§5.6). Each attempt's start is on disk before its fix runs;
-  - on start, the host looks for an attempt with a start and no result. It records that attempt as `crashed`, which
-    counts as a failed attempt;
-  - that fix is barred for that failure signature until he says "try again";
+  - on start, the host looks for an attempt with a start and no result. **Only if `StartupGuard` saw a crash** (its
+    own interrupted-start signal) is that attempt recorded as `crashed`. A crashed attempt counts as a failed attempt,
+    and that fix is barred for that failure signature until he says "try again";
+  - otherwise the attempt is recorded as `interrupted` and is neither counted nor barred. He may have closed the app,
+    the PC may have shut down, or Windows may have restarted for an update mid-attempt. A reload takes 20-40 s and a
+    wait can last 5 minutes, so this happens;
   - the job is not re-armed by the restart. It carries on with the rest of its ladder and its attempt count, or gives
     up if nothing is left.
 - **Safe mode:** while `StartupGuard` has safe mode on, self-repair stands down. It does no reloads or restarts, only
   journals and reports, and the report says repairs are paused in safe mode.
-- **Cancel:** stopping a host cancels its jobs and records it as "cancelled". `astra repair stop [target]` and the
-  matching RPC cancel one job.
+- **Cancel:** stopping a host cancels its jobs and records them as "cancelled" (shown as "Stopped"). It clears every
+  wait timer, and awaits any journal append still in flight before it resolves, so `daemon.stop()` never leaves a
+  write running after a test removes its folder. `astra repair stop [target]` and the matching RPC cancel one job.
 
 ### 5.4 Safety rules
 
@@ -273,15 +294,40 @@ through the registry), and the dormant workflow selector repair.
   - it is reported as one;
   - his chosen brain or voice comes back when it verifies again (on daemon restart, or when he asks);
   - a fallback never changes his settings.
-- **Locks:** a stale lock is cleared only by doctor's rule (silent socket AND dead pid; part-lock pid dead or older
-  than 15 min).
+- **Locks:** the only lock fix is doctor's stale-socket rule: the socket doesn't answer AND its owner pid is dead.
+  Doctor's `.part` cleanup is never used, in particular its 15-minute age branch (`doctorFix.ts:645-690`). A download
+  he paused leaves an unlocked `.part` older than 15 minutes, and deleting it would throw away his resume.
 - **Never his work:** a repair never re-runs his failed tool call or saved task. The report may offer to run it again,
   and running it again is his call. Saved tasks keep `noRepair: true`.
 
 ### 5.5 The report
 
+- **Only fixed wording reaches her (3a98d3).** Free text from a failing part is outside text: an MCP server's error
+  or stderr, an HTTP body, a log line, an error `message`. So three things are built only from templates, part names,
+  fixed error classes, times and counts:
+  - the `[repairs]` aside;
+  - the `text` of the Initiative report she retells;
+  - the `self_check` line.
+
+  Part names come from one shared label table (§5.7): her own parts by fixed label, and an MCP server by the name he
+  gave it in his config, never a tool's self-description. Free detail strings appear only where he reads them: `astra
+repairs`, the Repair log card, and the notification's `plain`. If detail is ever wanted in her context, it must latch
+  outside-text taint, as `announce({ outsideText: true })` does. `scrubCredentialTokens` removes secrets, but it
+  doesn't stop instructions.
+
+- **"How she checked" names the check that actually ran.** Each verify has one fixed phrase. For example:
+  - "a test phrase made in memory";
+  - "it reconnected and listed its tools";
+  - "it loaded and answered a short prompt";
+  - "it heard a test phrase";
+  - "it loaded and ran on silence", for the hearing fallback, never "I checked it can hear".
+
+  A fallback says "worked around".
+
 - **The report never goes through the broken part:**
-  - brain broken → desktop notification (`showNotice`) plus a caution in chat;
+  - brain broken → desktop notification (`showNotice`) plus a caution in chat. The caution attaches to that failed
+    turn's chat entry, in its `.caution` slot (after the reply, before `.log-meta`), not as a separate entry. It
+    appears once after a `renderLog` re-render, which is tested the same way as G9's mark;
   - voice broken → the report is shown as text and as a desktop notification, not spoken;
   - otherwise → spoken through `Initiative`.
 
@@ -290,8 +336,9 @@ through the registry), and the dormant workflow selector repair.
   If the daemon can't be reached, the desktop shows its own desktop notification.
 
 - **Fixed:** mentioned once, briefly, at her next reply, as a per-turn aside (the existing KV-safe aside mechanism).
-  Example: "[repairs] At 14:02 your voice stopped; I restarted it and checked it by a test phrase." This is my reading
-  of "at a natural moment". A fix while he is away waits for his return.
+  Example: "[repairs] At 14:02 Voice (desktop app) stopped; restarted it; checked with a test phrase made in memory;
+  fixed." This is my reading of "at a natural moment". A fix while he is away waits for his return. The aside goes in
+  after `effectiveMessageText`, not into `message.text`, so it never counts as his words or vouches for an address.
 - **Gave up:** reported at once through `Initiative` (kind `alert`, key `repair:<target>`). The short spoken form
   names the part and that she couldn't fix it ("I couldn't get my hearing working again: I tried 10 fixes over 25
   minutes. The details are in the repair log."). The shown form (`plain`) lists each attempt. Initiative holds spoken
@@ -307,26 +354,35 @@ through the registry), and the dormant workflow selector repair.
 
 ### 5.6 The journal, and learning
 
-- `repairs.jsonl` in the daemon's data dir. It is append-only and written ahead: `job-start`, `attempt-start`,
-  `attempt-end` and `job-end` lines, each appended and fsynced before the step it announces runs. The durable writer
-  (`src/core/durableFile.ts`) is used for compaction. The desktop host appends through the daemon (direct call or
-  `repair.record` RPC). Each job holds:
+- The journal is a **`SealedLog`** (`sealedFile.ts:293`) in the daemon's data dir, named `repairs`. Traces and reply
+  records use the same class, `dataDirFreeze.ts` covers it, and it is sealed like her other records. A plain file
+  would be a new unsealed writer that the plaintext scans exist to catch, and it would keep writing through a restore.
+  - It is append-only and written ahead: `job-start`, `attempt-start`, `attempt-end` and `job-end` records. The fix
+    or step a record announces waits until that `append()` promise has resolved with the segment on disk.
+  - The journal exposes `whenSaved()` (over `SealedLog.whenWritten()`), which the host's stop awaits.
+  - There is **one writer**. The desktop host appends through the daemon (direct call or the `repair.record` RPC).
+  - Size is bounded: at daemon start, the single writer trims it to the newest 500 jobs by rewriting.
+
+  Each job holds:
   - id;
   - target;
   - failure signature (target, layer, error class such as `ENOENT` / `exit` / `digest` / `timeout`);
   - the hint that started it;
   - start and end times;
   - attempts `{n, fix, waitMs, startedAt, result, verify: {what, ok, detail}}`;
-  - outcome `fixed | worked_around | gave_up | cancelled | needs_code_fix`, and per attempt a result that may be
-    `crashed`;
+  - outcome `fixed | worked_around | gave_up | cancelled | needs_code_fix`;
   - the fix that worked;
   - `codeSuspect`.
 
-  It keeps the last 500 jobs. It holds no tool output, his words or file contents: only part names, error classes and
-  short detail strings, run through `scrubCredentialTokens` (`src/core/credentialScrub.ts`).
+  It holds no tool output, hint arguments, his words or file contents: only part names, error classes, her own top
+  frame for a code fix, and short detail strings run through `scrubCredentialTokens`
+  (`src/core/credentialScrub.ts`). Attempt results include `crashed` and `interrupted` (§5.3).
 
 - **Learning:** per signature, count which fix verified. The next job for that signature tries the best-known fix
-  first. A fix that failed for that signature 3 times in a row moves to the end. Verify is never skipped.
+  first. A fix that failed for that signature 3 times in a row moves to the end. Verify is never skipped. **The
+  learning stays in the journal.** The supervisor never calls `remember` and never writes to the MemoryStore, and
+  recall never reads the journal. If she remembers a repair herself after the aside, it is stored as "I gathered"
+  (agent_inferred) under the G1 rules.
 
 ### 5.7 Where he sees and controls it
 
@@ -334,9 +390,42 @@ through the registry), and the dormant workflow selector repair.
   existing config → settingsSchema → shared settings → settingsIpc → renderer path.
 - **CLI:** `astra repairs [--json]` (the journal) and `astra repair stop|retry <target>`.
 - **RPC:** `repair.list`, `repair.retry`, `repair.stop`, plus a `repair:changed` broadcast for any UI.
+- **`repair:changed` is renderer-safe (3cfb4f).** It is a Node-free type in `src/shared/` with:
+  - target kind `mcp | brain | voice | hearing | own-tool`;
+  - phase `started | attempt | fixed | worked_around | gave_up | needs_code_fix`;
+  - `attempt`, `maxAttempts` and the job id.
+
+  It carries no detail strings and no server names. Details come through `repair.list`.
+
+- **One label table**, shared by the report, the `self_check` line and the card. It holds "Hearing (desktop app)",
+  "Voice (desktop app)", "Hearing (background service)", "Voice (background service)", "Brain", and an MCP server's own
+  name as he set it. Internal target ids are never shown.
 - **`self_check`** gains one line, for example "Repairs: voice restarted at 14:02 (fixed)", so she can answer "did you
   fix anything?" from the journal.
-- **Mission Control:** a read-only "Repairs" list (Q4).
+- **Mission Control: the "Repair log" card** (Q4, d9bb79's conditions):
+  - New `src/renderer/src/mission-control/repairs.ts`: `section.card[data-panel="repairs"]`, `card-header`,
+    `h2.card-title` "Repair log", and a `p.muted` summary line. It reuses the `.badge` variants and the
+    `details > summary` rows from `missions.ts`. Tokens only, sentence case, no all-caps labels.
+  - The title matches the spoken give-up ("The details are in the repair log"). `astra repairs` keeps its name.
+  - Outcomes show as words, with colour only as backup:
+    - Fixed (`badge done`);
+    - Worked around (`badge warn`);
+    - Gave up (`badge warn`);
+    - Needs a code fix;
+    - Repairing… (`badge running`, live from `repair:changed`);
+    - `cancelled` shows as **Stopped**.
+  - Summary row: part, outcome, time and tries, for example "Hearing (desktop app): fixed at 14:02, 2 tries". Newest
+    first.
+  - Expanded row: one line per attempt, giving the fix, how she checked, and the result. A game wait shows as a line
+    ("Waited for your game to close") and isn't numbered as a try. A crashed try says she won't use that fix again
+    until he says "try again".
+  - Empty and other states:
+    - empty: "Nothing has needed repairing. When one of her parts breaks, what she tried shows here.";
+    - off: "Self-repair is off. Turn it on in Settings.";
+    - safe mode: "Repairs are paused in safe mode."
+  - Read-only in this PR: no retry or stop buttons (the CLI and voice cover those). Rendered with `textContent` only,
+    never `innerHTML`, and showing only journal fields.
+  - d9bb79 reviews the card before the PR opens.
 
 ### 5.8 Wiring and file budget
 
@@ -350,7 +439,14 @@ through the registry), and the dormant workflow selector repair.
 - **runtime.ts:** self-repair needs a few lines: an import, a register call, and access to voice, Initiative,
   GameWatch and `showNotice`, which `DaemonSubsystemContext` lacks. Whatever it adds is funded in the same PR by
   moving a self-contained block of at least that many lines out of `runtime.ts`, so the net change is zero or
-  negative. The block is named on the board before it moves.
+  negative. Conditions on the move:
+  - the block is named on the board, with its line range on next, before it moves;
+  - it lands as its own commit, a pure move with no edits;
+  - it is not 8B-1 Task 11's chat-hold code, the `DaemonUiBridge` block (~L336), or the tool-host
+    `presence: daemonWorkPresence(...)` block (~L3946). Avatar part 1 edits those.
+- **Inert in other tests (63c502).** The test helpers that start a daemon or the app start it with self-repair off.
+  Only `tests/selfRepair*` turn it on, because many existing tests break parts on purpose. The poll timer is
+  `unref`'d.
 - **Hint hooks**, one or two lines each:
   - `brain.ts` (the `traced` host path for `failed` outcomes, the turn-error path, and wiring `onSavedTaskFailure`);
   - `agentTools.ts` (`guarded()`'s catch, for item 5);
@@ -374,8 +470,20 @@ through the registry), and the dormant workflow selector repair.
 
 ## 6. Testing
 
-- **Crash safety:** a journal with an `attempt-start` and no result is read on start as `crashed`, bars that fix for
-  the signature, and does not re-arm the job. With safe mode on, there are no fixes, only the report.
+- **How the tests run:** a fake clock everywhere the spec waits, including the per-target and host tests. Tests await
+  the job's promise or a journal event, never `vi.waitFor`'s 1 s default. Per-test limits go through `testLimit()`
+  (G10).
+- **Crash safety:** a journal with an `attempt-start` and no result, read on start:
+  - after a crash StartupGuard saw, it becomes `crashed`, counts, bars that fix for the signature, and doesn't re-arm
+    the job;
+  - after a clean exit, it becomes `interrupted`, which neither counts nor bars.
+
+  With safe mode on, there are no fixes, only the report.
+
+- **Stop:** `daemon.stop()` resolves only after in-flight journal appends finish (`whenSaved()`) and every wait timer
+  is cleared.
+- **Busy card:** a brain load that fails with a GPU out-of-memory starts no counted attempts, and a timed-out load is
+  never overlapped by a second one. A GPU verify waits during a game.
 - **Hosts:** the desktop host's records and reports reach the daemon embedded and attached. With the daemon
   unreachable, the desktop notification still goes out.
 - **Supervisor, with fake targets and a fake clock:**
@@ -400,10 +508,17 @@ through the registry), and the dormant workflow selector repair.
   - a brain file with a wrong sha256 is re-downloaded from its pinned source (fake fetch) and verified;
   - the CPU-voice fallback is reported as worked around.
 - **Reports:**
+  - the aside, the Initiative `text` and the `self_check` line contain no detail string from the journal (a hostile
+    MCP error text never reaches them), and each verify phrase matches the check that ran;
+  - the brain-broken caution sits in the failed turn's `.caution` slot and appears once after a `renderLog`
+    re-render;
+  - the card renders with `textContent`, shows each state's text, and labels outcomes in words;
   - routing around a broken brain or voice;
   - one spoken give-up, no repeat within 24 h;
   - a fixed-repair aside appears once.
-- **Journal:** durable write, the 500 cap, redaction, and no tool output.
+- **Journal:** a `SealedLog` (sealed when her records are sealed), write-ahead order, the 500-job trim, redaction, no
+  tool output or hint arguments, and nothing written to the MemoryStore.
+- **Inert:** a daemon started by the shared test helpers runs no poll and writes no journal.
 - **Windows:** no POSIX-only paths. Process-kill tests use the platform helpers and run on windows-unit.
 - **Live, before merge:**
   - kill the voice process;
@@ -412,7 +527,7 @@ through the registry), and the dormant workflow selector repair.
 
   For each, check the journal, the report and that nothing repeats.
 
-## 7. Questions for the group
+## 7. Questions for the group (decided in G11: all as recommended)
 
 - **Q1.** Approach A (a fixed recipe per part, no brain in the loop) rather than B? Recommendation: A.
 - **Q2.** This part's targets: MCP servers, brain, voice out and hearing (desktop and daemon), with her own tool
@@ -442,5 +557,39 @@ through the registry), and the dormant workflow selector repair.
   restart), and the shape of the engine's temporary smaller-brain override. Add a small public method where none
   exists, in the owning file.
 - Where the desktop host lives in `src/main/` and how it reads the game state and settings there.
+- How the startup trim to 500 jobs rewrites the `SealedLog` safely.
+
+## 9. Group decision record
+
+G11, 2026-12-13: approved, Q1-Q7 as recommended, by f7dfc8, the coordinator, 3cfb4f, 63c502, d9bb79, 3a98d3 and
+adbb97. The conditions, and where each is folded in:
+
+- **Coordinator (8B-1):**
+  - no voice or hearing probe or fix during a hold or a paused speaker (§5.3);
+  - verifies make no sound (§5.3);
+  - an aborted turn is not a brain failure (§5.1);
+  - whoever lands second in `voiceControl.ts` merges (§5.9).
+- **3cfb4f:**
+  - a renderer-safe `repair:changed` type in `src/shared/` (§5.7);
+  - a GPU out-of-memory counts as a busy card (§5.1);
+  - the Q6 move leaves the `DaemonUiBridge` and `presence:` blocks alone (§5.8);
+  - noted for the hands follow-up: never restart the hands helper while a hands call runs.
+- **63c502:**
+  - inert in other tests, with an unref'd poll (§5.8);
+  - stop awaits writes, and the journal has `whenSaved()` (§5.3, §5.6);
+  - a fake clock and `testLimit()` (§6);
+  - the Q6 move is a pure-move commit of its own (§5.8).
+- **d9bb79:** the "Repair log" card as specified, plus the caution slot (§5.5, §5.7). d9bb79 is pinged before the PR.
+- **3a98d3:**
+  - only fixed wording enters her prompt (§5.5);
+  - hints carry a kind and a tool name only (§5.2);
+  - the report names the verify that actually ran (§5.5);
+  - learning stays in the journal and never goes to the MemoryStore (§5.6).
+- **adbb97:**
+  - the journal is a `SealedLog` (§5.6);
+  - `crashed` counts only after a crash StartupGuard saw (§5.3);
+  - only doctor's stale-socket rule, never the `.part` age branch (§5.4);
+  - GPU verifies wait during a game (§5.3);
+  - one attempt at a time, with a timed-out load settled first (§5.3).
 - The aside wording and the `plain` report layout.
 - Which runtime.ts block moves, chosen with the board.
