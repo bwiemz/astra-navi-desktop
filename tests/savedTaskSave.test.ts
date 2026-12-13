@@ -1117,6 +1117,19 @@ describe("save_task: blanks inside commands (I2, M-c)", () => {
     // A redirection glued to the program ends its word, as the shell reads it (F4).
     ["sudo>/dev/null du -sh '{{folder}}'", "sudo"],
     ["'ssh'>/dev/null pve du -sh '{{folder}}'", "ssh"],
+    // A shell or interpreter reading its program from stdin (G2).
+    ["echo du -sh '{{folder}}' | sh", "sh"],
+    ["echo x | python3 - '{{folder}}'", "python3 -"],
+    ["echo x | bash /dev/stdin '{{folder}}'", "bash /dev/stdin"],
+    // fish takes its code glued to the flag (G2).
+    ["fish -c'eval du -sh $argv' '{{folder}}'", "fish -c"],
+    ["fish --command='eval du -sh $argv' '{{folder}}'", "fish -c"],
+    // A runner behind `builtin` or `coproc` (G2).
+    ["builtin eval du -sh '{{folder}}'", "builtin"],
+    ["coproc ssh pve du -sh '{{folder}}'", "ssh"],
+    // A program named by a variable (G2).
+    ["$SHELL -c 'eval \"du -sh $1\"' _ '{{folder}}'", "$SHELL"],
+    ["${SHELL} -c 'eval \"du -sh $1\"' _ '{{folder}}'", "${SHELL}"],
   ])("refuses a blank in %s", (command, word) => {
     expect(reasonOn(local(command), false)).toBe(runsAnother(word));
     expect(reasonOn(remote(command), false)).toBe(runsAnother(word));
@@ -1143,6 +1156,12 @@ describe("save_task: blanks inside commands (I2, M-c)", () => {
     "python3 '{{folder}}'/tidy.py",
     "du -sh '{{folder}}'>/tmp/x",
     "echo 'a>b' '{{folder}}'",
+    // A named script file is a script, not text it runs (G2).
+    "sh ./script.sh '{{folder}}'",
+    "python3 /opt/x.py '{{folder}}'",
+    "du -sh '{{folder}}'",
+    "find '{{folder}}' -name '*.tmp' -delete",
+    "du -sh '{{folder}}'; echo hi | wc -l",
   ])("does not take a redirection or a script for a runner: %s", (command) => {
     expect(reasonOn(local(command), false)).toBe("OK");
   });

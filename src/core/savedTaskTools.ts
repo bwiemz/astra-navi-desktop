@@ -142,6 +142,7 @@ const RUNS_ANOTHER: ReadonlySet<string> = new Set([
   "flock",
   "parallel",
   "busybox",
+  "builtin",
 ]);
 /** Words of the shell's own that come before a command (`if sudo …`, `{ sudo …; }`). */
 const BEFORE_A_COMMAND: ReadonlySet<string> = new Set([
@@ -154,6 +155,7 @@ const BEFORE_A_COMMAND: ReadonlySet<string> = new Set([
   "do",
   "!",
   "{",
+  "coproc",
 ]);
 /** Shells, which run the text after `-c` as a new command line. */
 const SHELLS: ReadonlySet<string> = new Set([
@@ -181,6 +183,14 @@ const RUNS_CODE: ReadonlyMap<string, RegExp> = new Map([
   ["ruby", /^-[A-Za-z]*?[eE]/],
   ["node", /^(?:-[A-Za-z]*?[eEp]|--eval(?==|$)|--print(?==|$))/],
 ]);
+/** The script a shell or interpreter is given: its first word that is not an option, if any. */
+function scriptWord(args: readonly string[]): string | undefined {
+  for (const [i, arg] of args.entries()) {
+    if (arg === "--") return args[i + 1];
+    if (arg === "-" || !arg.startsWith("-")) return arg;
+  }
+  return undefined;
+}
 /** A program's family: its name without a version (`python3.12`, `pypy3`), and `nodejs` as `node`. */
 function programFamily(program: string): string {
   const family = /^([A-Za-z]+?)\d+(?:\.\d+)*$/.exec(program)?.[1] ?? program;
@@ -288,10 +298,11 @@ function simpleCommands(line: string): ShellWord[][] {
  * The program in a command line that runs another command, as it is named in a refusal
  * ("sudo", "bash -c", "find -exec"), or null. Such a program re-reads or hands on the words
  * it is given (`ssh` joins them into a remote command line, `xargs` splits its input at
- * spaces, a shell runs the text after `-c`), so single quotes no longer keep a blank's value
- * to one word. Read where a program stands: first in each simple command, after any
- * `NAME=value`, redirection (`2>/dev/null`, `> log`) and the shell's own words such as `if` or
- * `{`, by the last part of its path.
+ * spaces, a shell runs the text after `-c` or the text on its input), so single quotes no
+ * longer keep a blank's value to one word. Read where a program stands: first in each simple
+ * command, after any `NAME=value`, redirection (`2>/dev/null`, `> log`) and the shell's own
+ * words such as `if` or `{`, by the last part of its path. A program named by a variable
+ * (`$SHELL`) could be any of them, so it counts as one.
  */
 function commandThatRunsAnother(command: string): string | null {
   for (const commandWords of simpleCommands(command)) {
@@ -309,9 +320,16 @@ function commandThatRunsAnother(command: string): string | null {
       }
     }
     const words = commandWords.map((w) => w.text);
-    const program = (words[at] ?? "").split("/").pop() ?? "";
+    const programWord = words[at] ?? "";
+    if (programWord.startsWith("$")) return programWord;
+    const program = programWord.split("/").pop() ?? "";
     const rest = words.slice(at + 1);
-    const runsText = (w: string): boolean => w === "--command" || /^-[A-Za-z]*c[A-Za-z]*$/.test(w);
+    // fish alone takes its code glued to the flag (`-c'…'`, `--command=…`): a POSIX shell
+    // reads `-cfoo` as more option letters.
+    const runsText = (w: string): boolean =>
+      program === "fish"
+        ? /^(?:-[A-Za-z]*?c|--command(?:=|$))/.test(w)
+        : w === "--command" || /^-[A-Za-z]*c[A-Za-z]*$/.test(w);
     if (program === "su") return rest.some(runsText) ? "su -c" : "su";
     if (RUNS_ANOTHER.has(program)) return program;
     if (SHELLS.has(program) && rest.some(runsText)) return `${program} -c`;
@@ -325,6 +343,13 @@ function commandThatRunsAnother(command: string): string | null {
         ? undefined
         : rest.map((w) => codeFlag.exec(w)?.[0]).find((f) => f !== undefined);
     if (flag !== undefined) return `${program} ${flag}`;
+    // With no script file, or `-` or `/dev/stdin` for one, a shell or interpreter runs the text
+    // on its input (`echo … | sh`). A named script file is a script, not text it runs.
+    if (SHELLS.has(program) || codeFlag !== undefined) {
+      const script = scriptWord(rest);
+      if (script === undefined) return program;
+      if (script === "-" || script === "/dev/stdin") return `${program} ${script}`;
+    }
     if (program === "find") {
       const action = rest.find((w) => FIND_RUNS.has(w));
       if (action !== undefined) return `find ${action}`;
