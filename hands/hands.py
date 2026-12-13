@@ -600,13 +600,21 @@ class Controls:
                         text_chars += len(text[:400])
             except GLib.Error:
                 continue
-        return {
+        answer: dict[str, Any] = {
             "window": (window.get_name() or "")[:160],
             "controls": controls,
             "more": max(0, total - len(controls)),
             "text": texts,
             "nodes": len(nodes),
         }
+        # Where the window's own accessible puts its corner. On KDE Wayland that is
+        # (0, 0) while the controls are window-relative; the caller needs both.
+        with contextlib.suppress(GLib.Error):
+            if window.get_component_iface() is not None:
+                ext = Atspi.Component.get_extents(window, Atspi.CoordType.SCREEN)
+                if ext.width > 0 and ext.height > 0:
+                    answer["frame"] = {"x": int(ext.x), "y": int(ext.y)}
+        return answer
 
     def _find(
         self, pid: int, title: str, name: str, number: int | None, fields: bool

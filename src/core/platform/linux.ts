@@ -36,6 +36,7 @@ import {
   type ControlList,
   type ControlRect,
   type HandsAbilities,
+  readFrameOrigin,
 } from "../hands.ts";
 import { startMonitor } from "../notices.ts";
 import { resolveBundledRoot } from "../paths.ts";
@@ -521,6 +522,7 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
             name: words ?? "",
           });
           if (raw && typeof raw === "object") {
+            const frame = readFrameOrigin(raw["frame"]);
             return {
               window: typeof raw["window"] === "string" ? raw["window"] : target.title,
               controls: normalizeNativeLinuxControls(raw["controls"]),
@@ -528,6 +530,7 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
               text: Array.isArray(raw["text"])
                 ? raw["text"].filter((line): line is string => typeof line === "string")
                 : [],
+              ...(frame ? { frame } : {}),
             };
           }
         } catch (err) {

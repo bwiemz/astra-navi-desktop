@@ -284,6 +284,7 @@ describe("Phase 5 P5-3b: LinuxPlatformAdapter native-first AT-SPI2 routing & Pyt
               ],
               more: 0,
               text: ["Ready"],
+              frame: { x: 0, y: 0 },
             },
           };
         }
@@ -335,6 +336,8 @@ describe("Phase 5 P5-3b: LinuxPlatformAdapter native-first AT-SPI2 routing & Pyt
       scriptDir: "/tmp/s",
       hands: pythonFallback,
       nativeSubstrate: sup,
+      // No Wayland variables: this test is about the native result, not rect conversion.
+      env: {},
     });
 
     try {
@@ -343,6 +346,7 @@ describe("Phase 5 P5-3b: LinuxPlatformAdapter native-first AT-SPI2 routing & Pyt
       // 1) Native-first controls/press/fill with ZERO Python calls
       const list = await adapter.accessibilityTree.controls({ pid: 4242, title: "Editor" });
       expect(list.window).toBe("Editor");
+      expect(list.frame).toEqual({ x: 0, y: 0 });
       expect(list.controls).toHaveLength(3);
       expect(list.controls[1]).toEqual({ n: 2, kind: "password field", name: "[REDACTED]" });
       expect(list.controls[2]).toMatchObject({ name: "Document Title", value: "draft.md", focused: true });

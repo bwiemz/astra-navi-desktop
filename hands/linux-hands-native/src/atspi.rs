@@ -1172,6 +1172,8 @@ pub struct ControlsListResult {
     pub controls: Vec<ControlEntry>,
     pub more: usize,
     pub text: Vec<String>,
+    /// Where the window's own accessible puts its top-left corner (screen extents).
+    pub frame: Option<(i32, i32)>,
     pub redacted_any: bool,
 }
 
@@ -1179,12 +1181,17 @@ impl ControlsListResult {
     pub fn to_json_fields(&self) -> String {
         let controls_json: Vec<String> = self.controls.iter().map(|c| c.to_json()).collect();
         let text_json: Vec<String> = self.text.iter().map(|t| json_escape(t)).collect();
+        let frame_json = match self.frame {
+            Some((x, y)) => format!(",\"frame\":{{\"x\":{x},\"y\":{y}}}"),
+            None => String::new(),
+        };
         format!(
-            "\"window\":{},\"controls\":[{}],\"more\":{},\"text\":[{}]",
+            "\"window\":{},\"controls\":[{}],\"more\":{},\"text\":[{}]{}",
             json_escape(&self.window),
             controls_json.join(","),
             self.more,
-            text_json.join(",")
+            text_json.join(","),
+            frame_json
         )
     }
 }
@@ -1879,6 +1886,7 @@ impl AtspiSession {
             more: total_matched.saturating_sub(controls.len()),
             controls,
             text: texts,
+            frame: atspi_get_extents(conn, root_bus, root_path).map(|r| (r.x, r.y)),
             redacted_any,
         };
         (res, refs)
@@ -2338,6 +2346,26 @@ pub fn probe_atspi_registry_app_count(address: &str) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn empty_list(frame: Option<(i32, i32)>) -> ControlsListResult {
+        ControlsListResult {
+            window: "w".to_string(),
+            controls: Vec::new(),
+            more: 0,
+            text: Vec::new(),
+            frame,
+            redacted_any: false,
+        }
+    }
+
+    #[test]
+    fn controls_list_json_carries_the_window_origin_only_when_known() {
+        let with = empty_list(Some((0, 0))).to_json_fields();
+        assert!(with.contains("\"frame\":{\"x\":0,\"y\":0}"), "{with}");
+        assert!(with.find("\"text\"") < with.find("\"frame\""), "{with}");
+        let without = empty_list(None).to_json_fields();
+        assert!(!without.contains("\"frame\""), "{without}");
+    }
     use std::io;
     use std::os::unix::net::UnixListener;
     use std::sync::{Arc, Mutex};

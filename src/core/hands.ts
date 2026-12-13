@@ -250,6 +250,15 @@ function readControlRect(value: unknown): ControlRect | undefined {
   return { x, y, width, height };
 }
 
+/** The window's own origin as a helper reports it; anything but two finite numbers is dropped. */
+export function readFrameOrigin(value: unknown): { x: number; y: number } | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const { x, y } = value as Record<string, unknown>;
+  if (typeof x !== "number" || typeof y !== "number") return undefined;
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return undefined;
+  return { x, y };
+}
+
 function controlsIn(value: unknown): Control[] {
   if (!Array.isArray(value)) return [];
   const out: Control[] = [];
@@ -549,6 +558,7 @@ export class Hands {
       return this.options.adapter.accessibilityTree.controls(target, words);
     }
     const answer = await this.ask("controls", { ...target, name: words });
+    const frame = readFrameOrigin(answer["frame"]);
     return {
       window: typeof answer["window"] === "string" ? answer["window"] : "",
       controls: controlsIn(answer["controls"]),
@@ -556,6 +566,7 @@ export class Hands {
       text: Array.isArray(answer["text"])
         ? answer["text"].filter((line): line is string => typeof line === "string")
         : [],
+      ...(frame ? { frame } : {}),
     };
   }
 
