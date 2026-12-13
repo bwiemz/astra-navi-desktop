@@ -941,10 +941,11 @@ describe("re-running a saved task through the brain", () => {
   );
 
   it("stops a recorded workflow between its steps when he stops the turn", async () => {
+    let result = "";
     const h = await harness(
       async (turn, { fns, say }) => {
         if (turn === 1) {
-          await fns["workflow:two-looks"]?.handler({});
+          result = String(await fns["workflow:two-looks"]?.handler({}));
           say("Okay.");
         }
       },
@@ -962,6 +963,11 @@ describe("re-running a saved task through the brain", () => {
     h.brain.send("run Two looks");
     await h.brain.whenIdle();
     expect(h.stepCommands).toEqual(["ls"]);
+    expect(result).toBe(
+      'Stopped before it finished: 1 of 2 steps of "Two looks" done; nothing ran after the stop.\n' +
+        "1. run_command: ls — done — ok\n" +
+        "2. run_command: pwd — not started",
+    );
   });
 
   it("stops a compiled skill between its steps when he stops the turn", async () => {
@@ -987,10 +993,11 @@ describe("re-running a saved task through the brain", () => {
       driftReason: null,
       sayings: [],
     };
+    let result = "";
     const h = await harness(
       async (turn, { fns, say }) => {
         if (turn === 1) {
-          await fns["skill:two-looks"]?.handler({});
+          result = String(await fns["skill:two-looks"]?.handler({}));
           say("Okay.");
         }
       },
@@ -1005,6 +1012,8 @@ describe("re-running a saved task through the brain", () => {
     h.brain.send("run Two looks");
     await h.brain.whenIdle();
     expect(h.stepCommands).toEqual(["ls"]);
+    expect(result).toMatch(/^Stopped before it finished: 1 of 2 steps of "Two looks" done;/);
+    expect(result).toContain("2. run_command: pwd — not started");
   });
 
   it("counts no action in a turn that calls no tool", async () => {
