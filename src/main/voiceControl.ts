@@ -760,6 +760,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   let toldListenerState: HoldListenerState | null = null;
   /** Ends a pause kept for her name alone when nothing holds, as a hold's called limit would. */
   let calledTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Her name alone was the last thing routed, and nothing has ended the wait for his words. */
+  let calledWait = false;
+  /** His words being routed: they settle the hold themselves, so no sound without words does. */
+  let routingUtterances = 0;
   let pendingSpatialContext: SpatialContext | null = null;
   let pendingSpatialPromise: Promise<SpatialContext | null> | null = null;
   let spatialCaptureGen = 0;
@@ -953,17 +957,29 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         if (ask !== holdAsks) return;
         holdInFlight = false;
         brainHeld = result === "held" && !settledWhileInFlight;
+        timeCalledPause();
       },
-      () => {
+      (error: unknown) => {
+        console.error("[voice] hold failed:", error);
         // Not known to hold anything: nothing is waited on.
         if (ask !== holdAsks) return;
         holdInFlight = false;
         brainHeld = false;
+        timeCalledPause();
       },
     );
   }
 
+  /** His words can no longer come: held work goes on, unless words already said are routed. */
+  function noWordsComing(): void {
+    if (routingUtterances > 0) return;
+    release("no-words");
+    reportListener("idle");
+  }
+
+  /** The wait after her name alone is over, or his words are coming: it is no longer timed. */
   function cancelCalledTimer(): void {
+    calledWait = false;
     if (calledTimer !== null) {
       clearTimeout(calledTimer);
       calledTimer = null;
@@ -972,13 +988,23 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
 
   /** Her name alone, with nothing held to time out: the pause ends after the called limit. */
   function startCalledTimer(): void {
-    cancelCalledTimer();
+    if (calledTimer !== null) clearTimeout(calledTimer);
     calledTimer = setTimeout(() => {
       calledTimer = null;
       if (speaker?.paused) stopSpeaking();
     }, HOLD_CALLED_LIMIT_MS);
     if (typeof calledTimer === "object" && "unref" in calledTimer) {
       calledTimer.unref();
+    }
+  }
+
+  /**
+   * Her name alone was routed while the hold was still being asked, and the answer holds
+   * nothing: no hold's called limit will end the pause, so this one does.
+   */
+  function timeCalledPause(): void {
+    if (calledWait && speaker?.paused && calledTimer === null && !heldNow()) {
+      startCalledTimer();
     }
   }
 
@@ -989,6 +1015,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       return;
     }
     reportListener("called");
+    calledWait = true;
     if (!heldNow()) startCalledTimer();
   }
 
@@ -1249,6 +1276,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     audioStats?: ListenerUtteranceAudioStats,
     speechEndAt?: number,
   ): Promise<UtteranceRoute> {
+    // Lowered where `onUtterance` hears the route (or the failure).
+    routingUtterances += 1;
     cancelCalledTimer();
     reportListener("busy");
     if (!listening) return "not-for-her";
@@ -1635,6 +1664,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       listener.reset();
       clearUtterancePcm();
       stopSpeaking();
+      noWordsComing();
       sendVoice({ type: "state", state: "off" });
       if (deps.config.value.voice.speak === "never") {
         void OnnxVoice.disposeSharedEngines().catch(() => undefined);
@@ -1856,28 +1886,39 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         return false;
       },
       onUtterance: (text, sttMs, _speaker, audioStats, meta) => {
-        // Failed routing still tells the hold, or it waits on a busy listener until its cap.
-        void handleUtterance(text, sttMs, audioStats, meta?.speechEndAt).then(afterRouting, () =>
-          reportListener("idle"),
+        void handleUtterance(text, sttMs, audioStats, meta?.speechEndAt).then(
+          (route) => {
+            routingUtterances -= 1;
+            afterRouting(route);
+          },
+          (error: unknown) => {
+            routingUtterances -= 1;
+            // Failed routing still tells the hold, or it waits on a busy listener until its cap.
+            reportListener("idle");
+            console.error("[voice] routing failed:", error);
+          },
         );
       },
       onEndedWithoutWords: () => {
-        // A cough or a click: no words to wait for, so held work goes on. Paused speech: the
-        // first picks it up again from the next sentence; a second in the same reply drops it.
-        release("no-words");
+        // A cough or a click: no words to wait for, so held work goes on, unless words he said
+        // before it are still being routed (they settle it). Paused speech: the first picks it
+        // up again from the next sentence; a second in the same reply drops it.
+        const routing = routingUtterances > 0;
+        if (!routing) release("no-words");
         if (speaker?.paused) {
           noWordResumes += 1;
           lastBargeInSnapshot = null;
           if (noWordResumes >= 2) stopSpeaking();
           else resumeSpeaking();
         }
-        reportListener("idle");
+        if (!routing) reportListener("idle");
       },
       onError: (message) => {
         // No words will come to end a pause.
         if (speaker?.paused) stopSpeaking();
         sendVoice({ type: "error", message: `Listening failed: ${message}` });
-        reportListener("idle");
+        // Words still being routed report the listener once they are.
+        if (routingUtterances === 0) reportListener("idle");
       },
     });
   }
@@ -1935,8 +1976,9 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     if (typeof state.mic === "boolean") {
       if (state.mic && !micMuted) {
         micMuted = true;
-        // No words will come to end a pause.
+        // No words will come to end a pause, or a hold.
         if (speaker?.paused) stopSpeaking();
+        noWordsComing();
         listeningBeforeMicMute = listening;
         if (listening) {
           listening = false;
@@ -2079,6 +2121,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         }
         break;
       case "hold":
+        // A new hold, or none: what the listener was last said to be doing is not about it.
+        toldListenerState = null;
         if (event.state === "held") {
           brainHeld = true;
           settledWhileInFlight = false;

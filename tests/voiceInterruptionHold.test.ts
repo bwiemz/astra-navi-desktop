@@ -10,7 +10,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConfigStore, type Config } from "../src/core/config.ts";
 import type { FastVoiceCommandResult } from "../src/core/fastVoiceCommands.ts";
 import { HOLD_CALLED_LIMIT_MS } from "../src/core/interruptionHold.ts";
-import { SpatialContextBinder } from "../src/core/spatialBinding.ts";
+import { SpatialContextBinder, type SpatialContext } from "../src/core/spatialBinding.ts";
 import type { BargeInEvent } from "../src/core/voice/aec.ts";
 import type { ListenerOptions } from "../src/core/voice/listener.ts";
 import { createHearingTimeline, type HearingTimeline } from "../src/main/hearingTimeline.ts";
@@ -66,6 +66,8 @@ interface HoldVoiceOptions {
   hearing?: HearingTimeline;
   /** Runs before the brain takes his words; throwing makes routing fail. */
   send?: (text: string) => void;
+  /** What the pointer capture at each speech start comes to. */
+  capture?: Promise<SpatialContext>;
 }
 
 interface HoldVoice {
@@ -110,6 +112,14 @@ async function holdVoice(options: HoldVoiceOptions = {}): Promise<HoldVoice> {
   const log: string[] = [];
   const holds: Deferred<HoldForWordsResult>[] = [];
   let interrupts = 0;
+  // Where the pointer is, without asking the desktop: no process is started.
+  const spatialBinder = new SpatialContextBinder({
+    getCursorPosition: async () => ({ x: 10, y: 10 }),
+    getWindowAt: async () => null,
+    getElementAtPoint: async () => null,
+    runner: () => Promise.reject(new Error("no desktop queries in this test")),
+  });
+  if (options.capture) vi.spyOn(spatialBinder, "capture").mockReturnValue(options.capture);
   const controller = createVoiceController({
     config,
     mainWindow: () => null,
@@ -147,13 +157,7 @@ async function holdVoice(options: HoldVoiceOptions = {}): Promise<HoldVoice> {
     },
     rebuildTrayMenu: () => undefined,
     fastVoice: { onResult: (result) => fastResults.push(result) },
-    // Where the pointer is, without asking the desktop: no process is started.
-    spatialBinder: new SpatialContextBinder({
-      getCursorPosition: async () => ({ x: 10, y: 10 }),
-      getWindowAt: async () => null,
-      getElementAtPoint: async () => null,
-      runner: () => Promise.reject(new Error("no desktop queries in this test")),
-    }),
+    spatialBinder,
     createBackendOverride: () => ({
       label: "mock-voice",
       supports: () => true,
@@ -255,6 +259,54 @@ function releases(v: HoldVoice): string[] {
 /** Lets pending work run: a sentence that was going to be synthesised would have been by now. */
 async function flush(): Promise<void> {
   for (let i = 0; i < 3; i += 1) await new Promise((resolve) => setImmediate(resolve));
+}
+
+/** Errors the controller logs, kept out of the test output. */
+function quietErrors() {
+  const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  cleanups.push(() => {
+    logged.mockRestore();
+  });
+  return logged;
+}
+
+/** Only the timers the controller sets are faked: everything else runs as it would. */
+function useFakeTimeouts(): void {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  cleanups.push(() => {
+    vi.useRealTimers();
+  });
+}
+
+/** What a barge-in report says he heard: a pause the listener reports without speech starting. */
+const BARGE_REPORT: BargeInEvent = {
+  fullText: `${S1} ${S2} ${S3}`,
+  heardText: S1,
+  spokenWordOffset: 4,
+  elapsedMs: 900,
+  ratio: 0.3,
+};
+
+/** She is paused again through the listener's barge-in report alone, and nothing is held. */
+async function pauseByReport(v: HoldVoice): Promise<void> {
+  bargeIn(v, BARGE_REPORT);
+  await answer(v, "none");
+  expect(paused(v)).toBe(true);
+}
+
+/** Her name alone, with nothing held: the voice side's called limit is running. */
+async function calledWithNothingHeld(): Promise<HoldVoice> {
+  const v = await holdVoice({ voice: { needsName: true } });
+  await speaking(v, "r1", { initiated: true });
+  bargeIn(v);
+  await answer(v, "none");
+  useFakeTimeouts();
+  v.listener.options.onUtterance("Astra");
+  await flush();
+  // Nothing is held, so the hold hears nothing.
+  expect(v.log).toEqual(["hold", "busy"]);
+  expect(paused(v)).toBe(true);
+  return v;
 }
 
 describe("a barge-in holds her work until his words are known", () => {
@@ -404,6 +456,7 @@ describe("a barge-in holds her work until his words are known", () => {
   });
 
   it("a rejected handleUtterance still reports idle", async () => {
+    const logged = quietErrors();
     const v = await holdVoice({
       send: () => {
         throw new Error("the brain went away");
@@ -417,6 +470,7 @@ describe("a barge-in holds her work until his words are known", () => {
     await vi.waitFor(() => expect(v.log.at(-1)).toBe("idle"), WAIT);
     expect(v.log).toEqual(["hold", "busy", "idle"]);
     expect(v.sentToBrain).toEqual([]);
+    expect(logged).toHaveBeenCalledWith("[voice] routing failed:", expect.any(Error));
   });
 
   it("a settled event that arrives before the chat.hold reply wins", async () => {
@@ -505,6 +559,7 @@ describe("a barge-in holds her work until his words are known", () => {
   });
 
   it("a rejected chat.hold leaves nothing held", async () => {
+    const logged = quietErrors();
     const v = await holdVoice({ hasPendingApproval: () => true });
     await speaking(v, "r1");
     bargeIn(v);
@@ -513,6 +568,7 @@ describe("a barge-in holds her work until his words are known", () => {
     await flush();
     v.listener.options.onEndedWithoutWords?.();
 
+    expect(logged).toHaveBeenCalledWith("[voice] hold failed:", expect.any(Error));
     expect(v.log).toEqual(["hold", "busy"]);
     // Nothing held: a stop under a waiting question leaves her work alone, as before 8B-1.
     v.listener.options.onUtterance("stop");
@@ -637,17 +693,114 @@ describe("a stop while held always stops", () => {
   });
 });
 
+describe("words still being routed settle the hold, not a sound after them", () => {
+  it("a click while hands off is still being saved does not release the hold", async () => {
+    const v = await holdVoice();
+    const save = v.config.update.bind(v.config);
+    const saving = deferred<undefined>();
+    vi.spyOn(v.config, "update").mockImplementation(async (patch) => {
+      await saving.promise;
+      await save(patch);
+      v.log.push(`saved handsOff=${String(patch.handsOff)}`);
+    });
+    await speaking(v, "r1");
+    await heldBargeIn(v);
+    v.listener.options.onUtterance("hands off");
+    await flush();
+
+    v.listener.options.onEndedWithoutWords?.();
+
+    expect(v.log).toEqual(["hold", "busy"]);
+    saving.resolve(undefined);
+    await vi.waitFor(() => expect(v.log.at(-1)).toBe("idle"), WAIT);
+    expect(v.log).toEqual([
+      "hold",
+      "busy",
+      "saved handsOff=true",
+      "release(answered-here)",
+      "idle",
+    ]);
+  });
+
+  it("a click or the microphone going off while pointing words wait on the pointer leaves them to settle the hold", async () => {
+    const meanwhile: [string, (v: HoldVoice) => void][] = [
+      ["a click", (v) => v.listener.options.onEndedWithoutWords?.()],
+      ["the microphone off", (v) => v.controller.setMuted({ mic: true })],
+    ];
+    for (const [what, happen] of meanwhile) {
+      const pointer = deferred<SpatialContext>();
+      const v = await holdVoice({ capture: pointer.promise });
+      await speaking(v, "r1");
+      await heldBargeIn(v);
+      // Pointing words wait for where the pointer was when he started talking.
+      v.listener.options.onUtterance("no, use this one instead");
+      await flush();
+      expect(v.sentToBrain, what).toEqual([]);
+
+      happen(v);
+
+      expect(v.log, what).toEqual(["hold", "busy"]);
+      pointer.reject(new Error("no pointer"));
+      await vi.waitFor(() => expect(v.log.at(-1), what).toBe("idle"), WAIT);
+      expect(v.log, what).toEqual(["hold", "busy", "sent", "idle"]);
+      expect(v.sentToBrain[0], what).toContain("no, use this one instead");
+    }
+  });
+});
+
+describe("the hold hears when his words can no longer come", () => {
+  it("turning listening or the microphone off while held releases with no-words; muting her voice does not", async () => {
+    const v = await holdVoice();
+    await speaking(v, "r1");
+    await heldBargeIn(v);
+
+    v.controller.setMuted({ voice: true });
+    expect(v.log).toEqual(["hold", "busy"]);
+    v.controller.setMuted({ voice: false });
+    v.controller.setListening(false);
+    expect(v.log).toEqual(["hold", "busy", "release(no-words)", "idle"]);
+
+    v.controller.setListening(true);
+    await vi.waitFor(() => expect(v.controller.listening()).toBe(true), WAIT);
+    brain(v, settled("no-words"));
+    await speaking(v, "r2");
+    await heldBargeIn(v);
+    v.controller.setMuted({ mic: true });
+    expect(v.log.slice(4)).toEqual(["hold", "busy", "release(no-words)", "idle"]);
+  });
+
+  it("a listener error while held reports idle", async () => {
+    const v = await holdVoice();
+    await speaking(v, "r1");
+    await heldBargeIn(v);
+
+    v.listener.options.onError("the microphone went away");
+
+    expect(v.log).toEqual(["hold", "busy", "idle"]);
+    expect(paused(v)).toBe(false);
+  });
+
+  it("a hold the brain starts without an ask still hears the listener's first state", async () => {
+    const v = await holdVoice();
+    await speaking(v, "r1");
+    await heldBargeIn(v);
+    brain(v, settled("turn-ended"));
+
+    // The brain holds again on its own: its first report is not a repeat of the last hold's.
+    brain(v, { type: "hold", state: "held" });
+    v.listener.options.onState("hearing");
+
+    expect(v.log).toEqual(["hold", "busy", "busy"]);
+  });
+});
+
 describe("her name alone with nothing held", () => {
   it("a bare wake word with nothing held ends the pause after the called limit", async () => {
     const v = await holdVoice({ voice: { needsName: true } });
     await speaking(v, "r1", { initiated: true });
     const mark = bargeIn(v);
     await answer(v, "none");
-    // Only the timers the controller sets: everything else runs as it would.
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    cleanups.push(() => {
-      vi.useRealTimers();
-    });
+    useFakeTimeouts();
 
     v.listener.options.onUtterance("Astra");
     await flush();
@@ -675,17 +828,104 @@ describe("her name alone with nothing held", () => {
     expect(unspoken(v)).toEqual(["r1", "r2"]);
     await speaking(v, "r3", { initiated: true });
     // Through the listener's barge-in report alone: speech starting would end the limit itself.
-    bargeIn(v, {
-      fullText: `${S1} ${S2} ${S3}`,
-      heardText: S1,
-      spokenWordOffset: 4,
-      elapsedMs: 900,
-      ratio: 0.3,
-    });
-    await answer(v, "none");
-    expect(paused(v)).toBe(true);
+    await pauseByReport(v);
     vi.advanceTimersByTime(HOLD_CALLED_LIMIT_MS);
     expect(paused(v)).toBe(true);
     expect(unspoken(v)).toEqual(["r1", "r2"]);
+  });
+
+  it("a new reply ends the called limit", async () => {
+    const v = await calledWithNothingHeld();
+
+    await speaking(v, "r2", { initiated: true });
+
+    expect(unspoken(v)).toEqual(["r1"]);
+    await pauseByReport(v);
+    vi.advanceTimersByTime(HOLD_CALLED_LIMIT_MS);
+    expect(paused(v)).toBe(true);
+    expect(unspoken(v)).toEqual(["r1"]);
+  });
+
+  it("speech starting ends the called limit", async () => {
+    const starts: [string, (v: HoldVoice) => void][] = [
+      ["hearing", (v) => v.listener.options.onState("hearing")],
+      ["speech start", (v) => v.listener.options.onSpeechStart()],
+    ];
+    for (const [how, start] of starts) {
+      const v = await calledWithNothingHeld();
+
+      start(v);
+
+      vi.advanceTimersByTime(HOLD_CALLED_LIMIT_MS);
+      expect(paused(v), how).toBe(true);
+      expect(unspoken(v), how).toEqual([]);
+      vi.useRealTimers();
+    }
+  });
+
+  it("speech picking up again ends the called limit", async () => {
+    const v = await calledWithNothingHeld();
+
+    // A cough: she picks up again.
+    v.listener.options.onEndedWithoutWords?.();
+
+    expect(paused(v)).toBe(false);
+    await pauseByReport(v);
+    vi.advanceTimersByTime(HOLD_CALLED_LIMIT_MS);
+    expect(paused(v)).toBe(true);
+    expect(unspoken(v)).toEqual([]);
+  });
+
+  it("dispose ends the called limit", async () => {
+    const v = await calledWithNothingHeld();
+
+    await v.controller.dispose();
+
+    vi.advanceTimersByTime(HOLD_CALLED_LIMIT_MS);
+    expect(unspoken(v)).toEqual([]);
+  });
+
+  it("her name alone routed while the hold is asked ends the pause after the called limit when the answer holds nothing", async () => {
+    const logged = quietErrors();
+    const outcomes = ["none", "interrupted", "rejected"] as const;
+    for (const outcome of outcomes) {
+      const v = await holdVoice({ voice: { needsName: true } });
+      await speaking(v, "r1", { initiated: true });
+      bargeIn(v);
+      useFakeTimeouts();
+      v.listener.options.onUtterance("Astra");
+      await flush();
+      expect(v.log, outcome).toEqual(["hold", "busy", "called"]);
+
+      if (outcome === "rejected") v.holds[0]?.reject(new Error("the daemon link closed"));
+      else v.holds[0]?.resolve(outcome);
+      await flush();
+
+      vi.advanceTimersByTime(HOLD_CALLED_LIMIT_MS - 1);
+      expect(paused(v), outcome).toBe(true);
+      vi.advanceTimersByTime(1);
+      expect(paused(v), outcome).toBe(false);
+      expect(unspoken(v), outcome).toEqual(["r1"]);
+      vi.useRealTimers();
+    }
+    expect(logged).toHaveBeenCalledTimes(1);
+  });
+
+  it("her name alone routed while the hold is asked, answered held, leaves the pause to the brain's called limit", async () => {
+    const v = await holdVoice({ voice: { needsName: true } });
+    await speaking(v, "r1", { initiated: true });
+    bargeIn(v);
+    useFakeTimeouts();
+    v.listener.options.onUtterance("Astra");
+    await flush();
+
+    await answer(v, "held");
+
+    vi.advanceTimersByTime(HOLD_CALLED_LIMIT_MS);
+    expect(paused(v)).toBe(true);
+    expect(unspoken(v)).toEqual([]);
+    brain(v, settled("limit"));
+    expect(paused(v)).toBe(false);
+    expect(unspoken(v)).toEqual(["r1"]);
   });
 });

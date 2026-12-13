@@ -1609,7 +1609,9 @@ const voice = createVoiceController({
   releaseHold: (how) => {
     brain?.releaseHold(how);
   },
-  holdListenerState: (state) => brain?.holdListenerState(state),
+  holdListenerState: (state) => {
+    brain?.holdListenerState(state);
+  },
   rebuildTrayMenu: () => rebuildTrayMenu(),
   onCallHushingChange: (_sig, state) => {
     syncUpdaterInhibitor("call-hushing", Boolean(state?.active), state?.appName ?? undefined);
