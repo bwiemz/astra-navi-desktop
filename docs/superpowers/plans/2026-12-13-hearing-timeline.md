@@ -23,7 +23,7 @@ Turn X-Ray reads the recorder instead of the daemon's fast-command telemetry.
 - **Clock:** `Date.now()` epoch ms is the cross-process base. The record stores whole ms after its base.
 - **Tests:** no wall-clock speed bounds. Inject the clock, and test the 10 s silence window and the 2-minute idle close by moving it (adbb97, G2).
 - **Line budgets:** `src/daemon/runtime.ts` gets **0** lines. `src/core/brain.ts` gets one field, in the `traced:` callback only (~L4702-4713).
-- **Shapes:** `VoiceEvent` and `sendVoice` are unchanged. Don't insert beside the avatar's Task 8 additions: the `stage:*` handlers in desktopIpc, `onWorkPresence`/`report*` in preload and AichanBridge, and `onWorkTarget`, "ui.workTarget", the turn-end calls and `syncWindowPerching` in `main/index.ts`.
+- **Shapes:** `VoiceEvent` and `sendVoice` are unchanged, and so are voiceControl's `[Interrupted mid-sentence … user heard: "…"]` prefix and the `<pointed_element …>` wrappers (3a98d3 parses them). Don't insert beside the avatar's Task 8 additions: the `stage:*` handlers in desktopIpc, `onWorkPresence`/`report*` in preload and AichanBridge, and `onWorkTarget`, "ui.workTarget", the turn-end calls and `syncWindowPerching` in `main/index.ts`.
 - **UI:** use the `theme.css` tokens `--holo`, `--hull` and `--font-code` (for numbers), and no all-caps labels.
 - **Formatting:** Prettier on our own lines only, never a whole-file `--write` on a file that was unformatted on `next`.
 - **New modules:** must be reachable from a production entrypoint (`tests/noUnreferencedModules.test.ts`).
