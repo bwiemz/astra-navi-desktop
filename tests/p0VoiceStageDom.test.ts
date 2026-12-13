@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { openCompanionPage, type CompanionPage } from "./helpers/rendererHarness.ts";
 import { standInStage } from "./helpers/stageStandIn.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
 vi.mock("../src/renderer/src/stage.ts", async () =>
@@ -61,7 +62,7 @@ describe("P0 Stage DOM: Tactile Touch, Controls Island Quiet 1h, Reply Overflow 
     canvas.dispatchEvent(new win.MouseEvent("click", { bubbles: true }));
 
     expect(companion.isShown("ask")).toBe(true);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("toggles Quiet 1h / Tuck, ⋯ overflow menu, T-1 screen-info pill, and Day-1 Wake-Up card on the live stage", async () => {
     const companion = await openCompanionPage({
@@ -133,5 +134,5 @@ describe("P0 Stage DOM: Tactile Touch, Controls Island Quiet 1h, Reply Overflow 
     expect(companion.text("wakeup-status")).toContain("42%");
     companion.click("wakeup-dismiss");
     expect(companion.isShown("wakeup-card")).toBe(false);
-  }, 30_000);
+  }, testLimit(30_000));
 });

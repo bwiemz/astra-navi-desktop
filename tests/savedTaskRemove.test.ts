@@ -11,6 +11,7 @@ import { runCli } from "../src/cli/index.ts";
 import { getDefaultWorkspaceWorkflowRuntime } from "../src/core/agentQueue.ts";
 import { TraceKeeper } from "../src/core/trace.ts";
 import { DaemonIpcClient } from "../src/daemon/ipcServer.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 import { must, saveWorkflow, startWorkflowDaemon } from "./helpers/workflowDaemonRig.ts";
 
 const ipcHandlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
@@ -115,7 +116,7 @@ describe("astra workflow remove", () => {
     const second = await run(["workflow", "remove", wf.id]);
     expect(second.code).toBe(1);
     expect(second.out).toContain(`No workflow ${wf.id}.`);
-  }, 30_000);
+  }, testLimit(30_000));
 });
 
 /** The slice of a button these tests use; the renderer's DOM types are not in the test config. */

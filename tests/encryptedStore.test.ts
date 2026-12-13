@@ -29,6 +29,7 @@ import { lookupKey, openMeta, sealMeta } from "../src/core/sealedColumns.ts";
 import { resolveLocalSecretBackend, withoutSecrets } from "../src/core/secrets.ts";
 import { HerStore, LAYOUT_VERSION } from "../src/core/store.ts";
 import { expectModeSync } from "./helpers/posixModes.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const tempDirs: string[] = [];
 
@@ -811,7 +812,7 @@ describe("F2.1 Secrets Hardening, EncryptedStore, and At-Rest Store Integration"
 
   it(
     "verifies sealed her.db rows per table, detects her.db-wal without creating her.db-shm, and rejects whitespace-only passphrases",
-    { timeout: 15_000 },
+    { timeout: testLimit(15_000) },
     async () => {
     // 1. Whitespace-only passphrases rejected in constructor & rotateKey()
     const wsDir = await makeTempDir("astra-ws-pass-");

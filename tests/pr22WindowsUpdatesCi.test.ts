@@ -91,6 +91,7 @@ vi.mock("electron", () => {
 });
 
 import { createSettingsController, type SettingsIpcDeps } from "../src/main/settingsIpc.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const REPO_ROOT = resolve(dirname(import.meta.dirname), ".");
 const SYSTEM32_ODR = "C:\\Windows\\System32\\odr.exe";
@@ -494,7 +495,7 @@ describe("PR22 P1: Signed runtime-manifest.json CLI, release workflow, and CI Lu
     ]);
     expect(missingRes.code, missingRes.out).toBe(1);
     expect(missingRes.out).toContain("is not there");
-  }, 45_000);
+  }, testLimit(45_000));
 
   it("verifies .github/workflows/release.yml publishes & verifies runtime-manifest.json and .github/workflows/ci.yml installs luajit", () => {
     const releaseYml = readFileSync(join(REPO_ROOT, ".github", "workflows", "release.yml"), "utf8");

@@ -30,6 +30,7 @@ import {
 } from "../src/core/sync/memorySyncBridge.ts";
 import { DaemonIpcClient } from "../src/daemon/ipcServer.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const tempDirs: string[] = [];
 let prevDataDir: string | undefined;
@@ -1158,7 +1159,7 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
     } finally {
       await daemonA.stop();
     }
-  }, 15_000);
+  }, testLimit(15_000));
 
   it("coalesces concurrent GET /sync/state beforeExport hooks while running sequential polls immediately", async () => {
     const kp = generatePeerKeypair("coalesce-node");

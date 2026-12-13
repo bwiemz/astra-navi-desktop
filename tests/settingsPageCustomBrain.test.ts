@@ -21,6 +21,7 @@ import {
   type CustomBrainSetActiveRequest,
   type HardwareRecommendProfileRequest,
 } from "../src/shared/customBrainIpc.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
 
@@ -429,5 +430,5 @@ describe("Settings -> Mind — Custom & HuggingFace Models (BYO) & VRAM Budget P
     } finally {
       await page.close();
     }
-  }, 20_000);
+  }, testLimit(20_000));
 });

@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runCli } from "../src/cli/index.ts";
 import { DaemonIpcClient, DaemonNotRunningError } from "../src/daemon/ipcServer.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const tempDirs: string[] = [];
 let prevDataDir: string | undefined;
@@ -195,7 +196,7 @@ describe("CLI Off-Machine Consent & Single-Turn --model Override (F03.1 & F03.4)
 
   it(
     "tracks per-target consent in interactive CLI REPL across mid-session route switches and /new",
-    { timeout: 30_000 },
+    { timeout: testLimit(30_000) },
     async () => {
       const dir = await makeTempDir();
       process.env["ASTRA_NAVI_DATA_DIR"] = dir;
@@ -341,7 +342,7 @@ describe("CLI Off-Machine Consent & Single-Turn --model Override (F03.1 & F03.4)
 
   it(
     "does not send to a model the task was rebound to while the CLI consent question waited",
-    { timeout: 30_000 },
+    { timeout: testLimit(30_000) },
     async () => {
       const dir = await makeTempDir();
       process.env["ASTRA_NAVI_DATA_DIR"] = dir;
@@ -443,7 +444,7 @@ describe("CLI Off-Machine Consent & Single-Turn --model Override (F03.1 & F03.4)
 
   it(
     "keeps lines typed ahead in the interactive CLI, and takes a consent answer only once the question is shown",
-    { timeout: 30_000 },
+    { timeout: testLimit(30_000) },
     async () => {
       const dir = await makeTempDir();
       process.env["ASTRA_NAVI_DATA_DIR"] = dir;

@@ -54,6 +54,7 @@ import {
   generateFuzzCases,
   runDeterministicFuzzGate,
 } from "../evals/fuzz.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const tempDirs: string[] = [];
 const MINIMAL_VALID_WASM = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
@@ -943,5 +944,5 @@ describe("Phase 3 Track 3: Adversarial Phase 0–2 Hardening", () => {
     expect(report.failed).toBe(0);
     expect(report.unauthorizedAllows).toBe(0);
     expect(report.unseenLeaks).toBe(0);
-  }, 30_000);
+  }, testLimit(30_000));
 });

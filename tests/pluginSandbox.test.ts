@@ -32,6 +32,7 @@ import {
 } from "../src/core/pluginSdk.ts";
 import { requireBwrap } from "./helpers/bwrap.ts";
 import { generateSelfSignedCertPem } from "../src/core/selfSignedCert.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const tempDirs: string[] = [];
 const sandboxes: PluginSandbox[] = [];
@@ -1071,7 +1072,7 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
       if (prevLdPreload === undefined) delete process.env["LD_PRELOAD"];
       else process.env["LD_PRELOAD"] = prevLdPreload;
     }
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("probeBwrapNodeAllowsNet retries transient timeouts/signals/spawn errors without poisoning cache and coalesces concurrent callers", async () => {
     resetBwrapNodeAllowsNetCacheForTest();

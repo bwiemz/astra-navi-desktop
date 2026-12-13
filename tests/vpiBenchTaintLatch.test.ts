@@ -15,6 +15,7 @@ import {
   Sight,
 } from "../src/core/sight.ts";
 import { buildSomMarks, evaluateSomWindowTaint } from "../src/core/som.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const tempDirs: string[] = [];
 
@@ -454,7 +455,7 @@ describe("Visual Prompt Injection (VPI-Bench) Taint Latch", () => {
     } finally {
       await hub.closeAll();
     }
-  }, 20_000);
+  }, testLimit(20_000));
 
   it("wires Sight.readFrontWindow and Sight.findOnScreen to trip visual taint latch automatically", async () => {
     const dir = await makeTempDir();

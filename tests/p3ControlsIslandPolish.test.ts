@@ -4,6 +4,7 @@ import { Window } from "happy-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { openCompanionPage, type CompanionPage } from "./helpers/rendererHarness.ts";
 import { standInStage } from "./helpers/stageStandIn.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
 vi.mock("../src/renderer/src/stage.ts", async () =>
@@ -285,5 +286,5 @@ describe("Phase 3 Controls Island & Stage Living Companion Polish", () => {
     expect(activeCompanionPage.document.body.getAttribute("data-lighting-mood")).toBe("warm");
 
     expect(activeCompanionPage.strayErrors).toEqual([]);
-  }, 20_000);
+  }, testLimit(20_000));
 });

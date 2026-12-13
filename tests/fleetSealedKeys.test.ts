@@ -10,6 +10,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { Fleet, type HostKeys, type Machine } from "../src/core/fleet.ts";
 import { findSshTools, requireSshd, shouldRunRealSsh } from "./helpers/sshd.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 /**
  * Her SSH keys kept sealed, against a real SSH server on this computer: `ssh` is a program of
@@ -112,7 +113,7 @@ describe.skipIf(!runRealSsh)("reaching a real machine over SSH with her keys sea
       );
     }
     hostKeys = found;
-  }, 30_000);
+  }, testLimit(30_000));
 
   afterEach(async () => {
     while (dataDirs.length > 0) {
