@@ -15,7 +15,9 @@
  * her, and a positive lift raises her up the screen in canvas px.
  */
 
+import type { WindowLayout } from "../../shared/ipc.ts";
 import type {
+  StageAnchor,
   StageWorkPresence,
   WorkPresencePhase,
   WorkTargetKind,
@@ -480,4 +482,38 @@ export function balloonFoldStep(
   if (event.phase === "return") return belowApplied ? "start" : "keep";
   if (event.phase === "home") return folding ? "release" : "keep";
   return "keep";
+}
+
+/**
+ * RB52: the corner her window keeps as it resizes. Its top-right only while her body is drawn at
+ * the top and still wanted there; once she is wanted home, its bottom-right, where the app puts
+ * her home, so a window that shrinks there never leaves her above it.
+ */
+export function stageAnchorFor(belowApplied: boolean, belowWanted: boolean): StageAnchor {
+  return belowApplied && belowWanted ? "top" : "bottom";
+}
+
+/** RB52: what her window, about to be sized, needs from her balloon's fold. */
+export interface BalloonFoldWindow {
+  folding: boolean;
+  belowApplied: boolean;
+  belowWanted: boolean;
+  /** The size her window was last asked to be. */
+  layout: WindowLayout | null;
+  /** A question waits, or the ask box or the log is open: her window grows for it. */
+  opensWindow: boolean;
+  balloonOpen: boolean;
+}
+
+/**
+ * RB52: a question, the ask box or the log that would grow her compact window during the fold
+ * ends the fold first, so her body is back at the bottom before the window grows about it. At
+ * home with her body still drawn atop a grown window that only her balloon keeps open, the
+ * balloon folds, so the window shrinks about its bottom (her home) and it opens above her after.
+ */
+export function balloonFoldForWindow(w: BalloonFoldWindow): "start" | "release" | "keep" {
+  if (w.folding) return w.layout === "compact" && w.opensWindow ? "release" : "keep";
+  const grown = w.layout === "balloon" || w.layout === "log";
+  const atopHome = w.belowApplied && !w.belowWanted;
+  return atopHome && grown && w.balloonOpen && !w.opensWindow ? "start" : "keep";
 }

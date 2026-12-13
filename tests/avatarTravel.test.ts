@@ -4,6 +4,7 @@ import {
   BALLOON_FOLD_CAP_MS,
   balloonBelowAfterCue,
   balloonBelowNow,
+  balloonFoldForWindow,
   balloonFoldStep,
   computeTravelPose,
   computeWorkArms,
@@ -14,6 +15,7 @@ import {
   TravelChoreography,
   type TravelPose,
   type TravelPoseInput,
+  stageAnchorFor,
 } from "../src/renderer/src/avatarTravel.ts";
 import type { StageWorkPresence, WorkPresencePhase } from "../src/shared/workPresence.ts";
 
@@ -512,5 +514,54 @@ describe("her balloon below her at a spot near the top (RB45, RB46)", () => {
     expect(balloonFoldStep(true, true, cue("travel", above))).toBe("cancel");
     expect(balloonFoldStep(true, true, cue("travel", below))).toBe("cancel");
     expect(balloonFoldStep(false, true, cue("travel", below))).toBe("keep");
+  });
+});
+
+describe("her window's corner and fold on the way home (RB52)", () => {
+  it("keeps her top-right corner only while her body is drawn at the top and wanted there", () => {
+    expect(stageAnchorFor(true, true)).toBe("top");
+    // Home is wanted: the window shrinks about its bottom, where her home is.
+    expect(stageAnchorFor(true, false)).toBe("bottom");
+    // Not drawn at the top yet: the window still keeps the corner her body is at.
+    expect(stageAnchorFor(false, true)).toBe("bottom");
+    expect(stageAnchorFor(false, false)).toBe("bottom");
+  });
+
+  const folding = {
+    folding: true,
+    belowApplied: true,
+    belowWanted: true,
+    layout: "compact" as const,
+    opensWindow: false,
+    balloonOpen: false,
+  };
+  const home = {
+    folding: false,
+    belowApplied: true,
+    belowWanted: false,
+    layout: "balloon" as const,
+    opensWindow: false,
+    balloonOpen: true,
+  };
+
+  it("ends the fold when a question, the ask box or the log would grow her compact window", () => {
+    expect(balloonFoldForWindow({ ...folding, opensWindow: true })).toBe("release");
+    expect(balloonFoldForWindow(folding)).toBe("keep");
+    // Already grown (the ask box was open at `return`): the fold keeps her balloon held.
+    expect(balloonFoldForWindow({ ...folding, layout: "balloon", opensWindow: true })).toBe("keep");
+    expect(balloonFoldForWindow({ ...folding, folding: false, opensWindow: true })).toBe("keep");
+  });
+
+  it("folds her balloon at home while only it keeps her body drawn atop a grown window", () => {
+    expect(balloonFoldForWindow(home)).toBe("start");
+    // A question, the ask box or the log holds her window open: she waits for it to close.
+    expect(balloonFoldForWindow({ ...home, opensWindow: true })).toBe("keep");
+    // Nothing open: the window shrinks about its bottom without a fold.
+    expect(balloonFoldForWindow({ ...home, balloonOpen: false })).toBe("keep");
+    // Compact already, or her body is wanted at the top, or drawn at the bottom: no fold.
+    expect(balloonFoldForWindow({ ...home, layout: "compact" })).toBe("keep");
+    expect(balloonFoldForWindow({ ...home, belowWanted: true })).toBe("keep");
+    expect(balloonFoldForWindow({ ...home, belowApplied: false })).toBe("keep");
+    expect(balloonFoldForWindow({ ...home, folding: true })).toBe("keep");
   });
 });

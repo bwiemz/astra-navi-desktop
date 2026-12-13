@@ -91,7 +91,9 @@ import {
   BALLOON_FOLD_CAP_MS,
   balloonBelowAfterCue,
   balloonBelowNow,
+  balloonFoldForWindow,
   balloonFoldStep,
+  stageAnchorFor,
 } from "./avatarTravel.ts";
 import type { StageUiOpenState, StageWorkPresence } from "../../shared/workPresence.ts";
 import { UserAttention } from "./userAttention.ts";
@@ -408,7 +410,10 @@ let reportedUiOpen: StageUiOpenState | null = null;
 const STAGE_HEIGHT_PX = 430;
 /** RB45: the app wants her balloon below her at this visit spot; `home` wants it above again. */
 let balloonBelowWanted = false;
-/** RB46: after a visit with her balloon below her, it stays folded until `home` or the cap. */
+/**
+ * RB46: after a visit with her balloon below her, it stays folded until `home` or the cap; RB52:
+ * at home, also while her window shrinks about its bottom with her body still drawn at the top.
+ */
 let foldingHome = false;
 let foldTimer: number | null = null;
 
@@ -435,9 +440,28 @@ function syncBalloonSide(): void {
     delete document.body.dataset["balloonBelow"];
   }
 }
-window.addEventListener("resize", syncBalloonSide);
+
+/** RB52: a fold kept for the shrink home ends once her body is back at the bottom of it. */
+function onWindowResize(): void {
+  syncBalloonSide();
+  if (!foldingHome || balloonBelowWanted || balloonBelowApplied()) return;
+  releaseFold();
+  updateLayout();
+}
+window.addEventListener("resize", onWindowResize);
 
 function updateLayout(): void {
+  // RB52: she always lands at her real home, drawn at the bottom of her window.
+  const fold = balloonFoldForWindow({
+    folding: foldingHome,
+    belowApplied: balloonBelowApplied(),
+    belowWanted: balloonBelowWanted,
+    layout,
+    opensWindow: !avatarOnly && (permissionQueue.length > 0 || !askForm.hidden || logOpen),
+    balloonOpen: !balloon.hidden,
+  });
+  if (fold === "release") releaseFold();
+  else if (fold === "start") startFold();
   if (holdingBalloon() && !balloon.hidden) {
     // What was up when she set off, or after a question was answered, waits for `done` too.
     balloon.hidden = true;
@@ -466,7 +490,7 @@ function updateLayout(): void {
   syncBalloonSide();
   if (wanted === layout) return;
   layout = wanted;
-  bridge.setLayout(wanted, balloonBelowApplied() ? "top" : "bottom");
+  bridge.setLayout(wanted, stageAnchorFor(balloonBelowApplied(), balloonBelowWanted));
 }
 
 /** What he can see open; in avatar-only mode none of them shows (style.css hides them). */
@@ -506,7 +530,7 @@ function onWorkPresenceCue(msg: StageWorkPresence): void {
   if (fold === "start") startFold();
   else if (fold === "cancel") stopFold();
   if (fold === "release") {
-    releaseFold();
+    releaseFoldOnceCompact();
   } else if (wasAway && !workingAway && balloonHeld && !foldingHome) {
     balloonHeld = false;
     if (liveHasContent()) showBalloon();
@@ -519,7 +543,7 @@ function onWorkPresenceCue(msg: StageWorkPresence): void {
   }
 }
 
-/** RB46: folds her balloon for the flight home, until `home` or the renderer's own cap. */
+/** RB46, RB52: folds her balloon for the way home, until she is home or the renderer's cap. */
 function startFold(): void {
   stopFold();
   foldingHome = true;
@@ -537,6 +561,15 @@ function stopFold(): void {
     window.clearTimeout(foldTimer);
     foldTimer = null;
   }
+}
+
+/**
+ * RB46, RB52: at `home` her body goes back to the bottom of a compact window, and what was folded
+ * opens above her; a window not compact yet keeps it folded until it is (or the cap).
+ */
+function releaseFoldOnceCompact(): void {
+  syncBalloonSide();
+  if (!balloonBelowApplied()) releaseFold();
 }
 
 /** RB46: she has landed: her body goes back to the bottom, and what was held opens above her. */

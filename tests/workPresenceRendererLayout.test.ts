@@ -339,3 +339,150 @@ describe("her balloon below her at a spot near the top (RB45, RB46)", () => {
     for (const call of companion.calls("window:layout")) expect(call.args[1]).toBe("bottom");
   }, testLimit(30_000));
 });
+
+describe("she always lands at her real home, drawn at the bottom of her window (RB52)", () => {
+  const BELOW = { targetId: "t-top", kind: "press" as const, balloonBelow: true };
+
+  /** A visit with her balloon below her, then the flight home with it folded. */
+  async function foldedOnTheWayHome(companion: CompanionPage): Promise<void> {
+    await windowIs(companion, COMPACT);
+    await presence(companion, cue("travel", BELOW));
+    await brain(companion, { type: "status", state: "thinking", spoken: false, initiated: false });
+    await brain(companion, { type: "text", delta: "Done there." });
+    await presence(companion, cue("done"));
+    await windowIs(companion, GROWN);
+    await presence(companion, cue("return"));
+    expect(layout(companion)).toBe("compact");
+    expect(anchor(companion)).toBe("top");
+    await windowIs(companion, COMPACT);
+    expect(drawnAtTop(companion)).toBe(true);
+    expect(balloonShown(companion)).toBe(false);
+  }
+
+  /** The window sizes asked for since `from`, with the corner each one keeps. */
+  function askedSince(companion: CompanionPage, from: number): unknown[][] {
+    return companion
+      .calls("window:layout")
+      .slice(from)
+      .map((call) => call.args);
+  }
+
+  it("ends the fold for an approval question while her window is compact, and grows it about its bottom", async () => {
+    const companion = await open();
+    await foldedOnTheWayHome(companion);
+
+    await brain(companion, { type: "permission", request: QUESTION });
+    // Her body went back to the bottom while her window was still compact.
+    expect(drawnAtTop(companion)).toBe(false);
+    expect(companion.isShown("permission")).toBe(true);
+    expect(layout(companion)).toBe("balloon");
+    expect(anchor(companion)).toBe("bottom");
+    await windowIs(companion, GROWN);
+    expect(drawnAtTop(companion)).toBe(false);
+
+    // She lands at home with the card above her: nothing changes side.
+    await presence(companion, cue("home"));
+    expect(drawnAtTop(companion)).toBe(false);
+    expect(companion.isShown("permission")).toBe(true);
+  }, testLimit(30_000));
+
+  it("ends the fold for the ask box he opens on the way home, and grows about its bottom", async () => {
+    const companion = await open();
+    await foldedOnTheWayHome(companion);
+
+    companion.push("ui:focus-input");
+    await companion.settle();
+    expect(companion.isShown("ask")).toBe(true);
+    expect(drawnAtTop(companion)).toBe(false);
+    expect(layout(companion)).toBe("balloon");
+    expect(anchor(companion)).toBe("bottom");
+    // What was folded opens above her with it.
+    expect(balloonShown(companion)).toBe(true);
+    await companion.until(() => companion.text("reply").includes("Done there."), "the reply");
+  }, testLimit(30_000));
+
+  it("at 'home' with her body atop a grown window, folds her balloon so it shrinks about its bottom", async () => {
+    const companion = await open();
+    await windowIs(companion, COMPACT);
+    await presence(companion, cue("travel", BELOW));
+    await brain(companion, { type: "status", state: "thinking", spoken: false, initiated: false });
+    await brain(companion, { type: "text", delta: "Pressed it." });
+    await presence(companion, cue("done"));
+    expect(anchor(companion)).toBe("top");
+    await windowIs(companion, GROWN);
+    expect(drawnAtTop(companion)).toBe(true);
+    const asked = companion.calls("window:layout").length;
+
+    // A pause sends her home at once: the app put her window's bottom-right at her home.
+    await presence(companion, cue("home"));
+    expect(balloonShown(companion)).toBe(false);
+    expect(askedSince(companion, asked)).toEqual([["compact", "bottom"]]);
+    // Her body changes side only once the window is compact.
+    expect(drawnAtTop(companion)).toBe(true);
+
+    await windowIs(companion, COMPACT);
+    expect(drawnAtTop(companion)).toBe(false);
+    expect(balloonShown(companion)).toBe(true);
+    expect(askedSince(companion, asked)).toEqual([
+      ["compact", "bottom"],
+      ["balloon", "bottom"],
+    ]);
+    await companion.until(() => companion.text("reply").includes("Pressed it."), "the reply");
+  }, testLimit(30_000));
+
+  it("at 'home' with a question open, waits for his answer, then shrinks about its bottom", async () => {
+    const companion = await open();
+    await windowIs(companion, COMPACT);
+    await presence(companion, cue("travel", BELOW));
+    await presence(companion, cue("arrive", BELOW));
+    await brain(companion, { type: "permission", request: QUESTION });
+    expect(layout(companion)).toBe("balloon");
+    expect(anchor(companion)).toBe("top");
+    await windowIs(companion, GROWN);
+    const asked = companion.calls("window:layout").length;
+
+    await presence(companion, cue("home"));
+    // The question holds her window open: she stays drawn at the top until it is answered.
+    expect(askedSince(companion, asked)).toEqual([]);
+    expect(drawnAtTop(companion)).toBe(true);
+    expect(companion.isShown("permission")).toBe(true);
+
+    await brain(companion, { type: "permission-resolved", id: QUESTION.id, allowed: true });
+    expect(askedSince(companion, asked)[0]).toEqual(["compact", "bottom"]);
+    await windowIs(companion, COMPACT);
+    expect(drawnAtTop(companion)).toBe(false);
+  }, testLimit(30_000));
+
+  it("at 'home' with the ask box open since 'done', keeps the fold until it closes", async () => {
+    const companion = await open();
+    await windowIs(companion, COMPACT);
+    await presence(companion, cue("travel", BELOW));
+    await brain(companion, { type: "status", state: "thinking", spoken: false, initiated: false });
+    await brain(companion, { type: "text", delta: "Done there." });
+    await presence(companion, cue("done"));
+    await windowIs(companion, GROWN);
+    companion.push("ui:focus-input");
+    await companion.settle();
+    await presence(companion, cue("return"));
+    // The ask box keeps her window grown; her reply is folded.
+    expect(balloonShown(companion)).toBe(false);
+    expect(layout(companion)).toBe("balloon");
+
+    await presence(companion, cue("home"));
+    expect(drawnAtTop(companion)).toBe(true);
+    expect(balloonShown(companion)).toBe(false);
+    await brain(companion, { type: "status", state: "idle" });
+    const asked = companion.calls("window:layout").length;
+
+    companion.press("ask-input", "Escape");
+    await companion.settle();
+    expect(askedSince(companion, asked)).toEqual([["compact", "bottom"]]);
+    await windowIs(companion, COMPACT);
+    expect(drawnAtTop(companion)).toBe(false);
+    expect(balloonShown(companion)).toBe(true);
+    expect(askedSince(companion, asked)).toEqual([
+      ["compact", "bottom"],
+      ["balloon", "bottom"],
+    ]);
+  }, testLimit(30_000));
+});
