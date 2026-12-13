@@ -2,12 +2,17 @@
  * The PowerShell that tells a client who serves the daemon's pipe on Windows. It compiles a small
  * C# type to ask, which takes seconds, and once took more than the 20 s limit on a busy CI
  * runner. It used to be started and compiled again for every connect; now one per process
- * answers every check over stdin/stdout. These tests stand in for PowerShell
- * (tests/helpers/fakePipeOwnerPowerShell.ts); the real script runs in the Windows CI job, through
- * the daemon tests that connect to a pipe.
+ * answers every check over stdin/stdout. Most of these tests stand in for PowerShell
+ * (tests/helpers/fakePipeOwnerPowerShell.ts). The last runs the real script against a real pipe,
+ * on Windows only (the Windows CI unit job runs it).
  */
+import { randomBytes } from "node:crypto";
+import { createServer } from "node:net";
+import { performance } from "node:perf_hooks";
 import { setTimeout as sleep } from "node:timers/promises";
 import { describe, expect, it } from "vitest";
+import { windowsSystemProgram } from "../src/core/windowsPrograms.ts";
+import { resolveCurrentWindowsUserSid } from "../src/daemon/ipcServer.ts";
 import {
   PIPE_OWNER_HELPER_SCRIPT,
   queryWindowsPipeServerOwnerSid,
@@ -259,4 +264,35 @@ describe("queryWindowsPipeServerOwnerSid", () => {
     ).rejects.toThrow(/SystemRoot/);
     expect(fake.started).toEqual([]);
   });
+});
+
+describe.runIf(process.platform === "win32")("the pipe owner helper, on this Windows", () => {
+  it("gives this account's SID for a pipe this process serves, starting PowerShell once for three checks", async () => {
+    const pipe = `\\\\.\\pipe\\astranavi-owner-test-${String(process.pid)}-${randomBytes(4).toString("hex")}`;
+    // Each check opens the pipe for its attributes and closes it again.
+    const server = createServer((socket) => socket.on("error", () => undefined));
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(pipe, () => resolve());
+    });
+    const helper = new WindowsPipeOwnerHelper(windowsSystemProgram("powershell.exe", process.env));
+    try {
+      const expected = resolveCurrentWindowsUserSid().toUpperCase();
+      const took: number[] = [];
+      for (let i = 0; i < 3; i += 1) {
+        const started = performance.now();
+        expect((await helper.ownerSid(pipe)).toUpperCase()).toBe(expected);
+        took.push(Math.round(performance.now() - started));
+      }
+      // Shown in the CI log: the first includes starting PowerShell and compiling the type.
+      console.log(`pipe owner checks took ${took.join(" ms, ")} ms`);
+      // Still the PowerShell that answered the first: it did not end after answering.
+      expect(helper.startedCount).toBe(1);
+      // The later checks skip the compile; a busy runner still gets plenty of room.
+      expect(Math.max(took[1] ?? Infinity, took[2] ?? Infinity)).toBeLessThan(5_000);
+    } finally {
+      helper.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }, 60_000);
 });
