@@ -1,7 +1,8 @@
 # 8B-2 "make that fifteen": fast edits — design
 
-Status: approach A and questions Q1-Q8 decided by all six sessions (board G14, 2026-12-14), with every condition below.
-This document goes to the board as G15. Base: `next` at 0552e093 (8B-1 merged).
+Status: approach A and questions Q1-Q8 decided by all six sessions (board G14, 2026-12-14). This design was approved
+by all six as G15, with the conditions folded in below (3cfb4f, f7dfc8, d9bb79 W1, adbb97 a-c, 63c502 D1-D4,
+3a98d3 E1-E3). Base: `next` at 0552e093 (8B-1 merged).
 
 ## Intent
 
@@ -98,9 +99,13 @@ What changes it (decided as Q1; the per-command detail is my call, marked †):
 - **Every turn he sends to the brain clears it** (Q1: "a turn to the brain replaces it"): a spoken miss, text typed in
   the window, typed `chat.send` while attached, and phone turns. Otherwise "set a pasta timer", a typed "set the font
   to 12", then "make that fifteen" would change the timer. † Turns the brain starts itself (a reminder firing, a
-  proactive line) do not clear it. The hooks sit where his sends start (the `chat.send` handler in
-  chatHoldHandlers.ts, the embedded window's send in index.ts, the station's phone turn), not in brain.ts. One test per
-  entry.
+  proactive line) do not clear it, and neither do self-repair's reports, retries and stops (f7dfc8). **The clear sits
+  where his words are handed to the brain, after the fast miss, never at a handler's entry** (63c502 D2): the
+  `chat.send` handler tries the fast path first in both branches (chatHoldHandlers ~200, runtime sendChat ~4884), so a
+  clear at its entry would wipe the binding before the attached bound read. The same goes for the embedded window's
+  send in index.ts and the station's phone turn. No brain.ts hunk. One test per entry, through the real `chat.send`
+  RPC held and not held.
+- A dry-run brain turn leaves the memory (63c502 D3).
 - † A stop ("stop", "never mind", a bare "cancel") is a matched fast command, so it clears the memory, including an
   open question.
 - An answered or dropped question clears the question.
@@ -114,7 +119,10 @@ Read only when `parseFastVoiceCommand` returns null and a binding is live:
 
 - **An edit marker is required:** "make that …", "make it …", "actually …", "change it to …", "… instead", "no, …".
   A lone number never binds.
-- **"no, …"** binds only when what follows is a time value or a timer edit (3cfb4f). "No, cancel it" never becomes a
+- **After the marker, only a pure time value binds** (63c502 D1): a time ("15 minutes"), a bare number, or "N more".
+  "Actually, make it shorter" or "make it three paragraphs" is not a bound edit. It reads as null and goes on: while
+  she is held for words, it is an edit of her work, not a fast answer. Tests pin both cases in a held state.
+- **"no, …"** binds only when what follows is a time value (3cfb4f, D1). "No, cancel it" never becomes a
   replace (test).
 - **The time:** "15 minutes" is used as said. A bare "fifteen" takes the binding's unit through the existing
   `bareTimeFrom` (ratio 0.1-10x). Null (no unit, or out of ratio) gets the existing `UNCLEAR_CORRECTION_REPLY` and
@@ -129,8 +137,13 @@ Read only when `parseFastVoiceCommand` returns null and a binding is live:
 - † **After an extend, a bare edit fixes the amount added.** "Add 5 minutes to the pasta timer" (25 left), then
   "actually, make that ten" means ten instead of five: 30 left, counted from the expiry before the extend. It is not a
   10-minute timer. A bare number takes the unit of the added amount, and the ratio is checked against it. Reply: "Added
-  10 minutes to the pasta timer instead of 5. 30 minutes left." How the expiry is set (extend by the difference, or set
-  it directly) is the builder's choice. Tests: +5 then "make that ten" gives 30 left, and "make that two" gives 22 left.
+  10 minutes to the pasta timer, not 5. 30 minutes left." There is no "instead": her own line must never carry an edit
+  marker (3a98d3 E1). When the units differ ("make that 90 seconds" after "add a minute"), the old amount is said in full
+  words with `formatDurationWords`: "…, not 1 minute." (d9bb79 W1, one test). "30 minutes left" comes from
+  `remainingMsOf` after the change, not from the parse (E2). How the expiry is set (extend by the difference, or set it
+  directly) is the builder's choice. Tests: +5 then "make that ten" gives 30 left, and "make that two" gives 22 left.
+- **Her own words never bind** (3a98d3 E1). An echo can leak past the canceller. With a binding live, each of her
+  timer reply lines fed back as his words is taken by no bound read (test over every timer reply line).
 - † **Implicit extend with a live binding:** "give it 5 more minutes" today targets the only running timer and asks
   when there are several. With a live binding it extends the bound timer instead of asking.
 
@@ -185,8 +198,10 @@ and finishes as `buildWatch.cancel(id)` or `standingOrders.cancel(id)` by the st
 
 - `ShipServices` gains an optional `timers` (read-only: `listActive` and `remainingMsOf`). It is wired only where
   ShipServices is built in runtime.ts (~2891, ~3965). No brain.ts hunk.
-- The `reminders` tool's list adds one line per running voice timer, with its name and time left and no id. For
-  example: "Voice timer (pasta): 4 minutes left".
+- The `reminders` tool's list adds one line per running voice timer, with its name and time left and no id. Each line
+  says how it is changed (3a98d3 E3), for example: "Voice timer (pasta): 4 minutes left (change or cancel it by
+  voice)". Without that hint the model may set a new reminder and call it "changed". The claim check cannot catch that,
+  because a tool did run.
 - "No reminders or standing orders are set." is said only when there are no voice timers either. Cancelling a voice
   timer through this tool stays out (read-only).
 
@@ -218,7 +233,9 @@ same outcome.
 - **One injected clock across the whole store** (C5): a `now` option used by `fire()`, `schedule()`, `add()`
   (`createdAt`) and `reschedule()`.
 - **The file format stays `version: 1`.** Anything new is optional (C4).
-- Tests await `flush()` before removing the folder.
+- `reschedule`'s new time is settled against the store's injected clock, never `new Date()` (adbb97 c).
+- Tests await `flush()`, including the catch-up save after a failed one, before removing the folder. Schedule tests use
+  fake timers or a scheduler seam, never a real wait (63c502 D4).
 
 The `reminders` tool:
 
@@ -227,13 +244,19 @@ The `reminders` tool:
   repetition means cancel and set again. `at` is read through `settleWhen` with the reminder's own `daily` (C3). † An
   ambiguous clock is handled as in `set_reminder`: moved to the 24-hour reading, with the same note asking the model to
   say which half of the day it used.
-- The reply carries the time stored after the save: "Moved reminder [id] to 18:00: take the bins out" (H3). A
+- The reply carries the time stored after the save, and ", repeating daily" for a daily reminder, as `set_reminder`'s
+  does: "Moved reminder [id] to 18:00, repeating daily: take the bins out" (H3, adbb97 b). A daily reminder moved by
+  `in_minutes` changes its time of day for every later day, and he should hear that if he meant a snooze.
+- `settleWhen`'s problem texts say "Call set_reminder again…". From `move`, they name `move` or are worded neutrally,
+  so a small model never makes a second reminder and leaves the old one (adbb97 a, test). A
   standing-order or build-watch id gets "That one can't be moved; cancel it and set a new one." A missing id gets
   "No reminder has the id …".
 - **Permissions:** `move` is a lasting change, gated by cancel's rule. permissions.ts ~581 counts it as changing
   something. In the ~1852 block it is allowed in a clean conversation, and it asks when outside text was read or MCP
   schemas were offered (~1929), as cancel does. The approval card (requestWords.ts ~190) reads "Move this reminder?"
-  with the id and the time asked for. `describeRequest` is pure on the input; adding the reminder's text is optional.
+  with the id. Its note follows the set card's "For …": "New time: at 18:00." plus "New words: …" when text is given
+  (d9bb79). `describeRequest` is pure on the input; showing the reminder's own words on the cancel and move cards is a
+  follow-up.
 - A bare "move it to 6" after `set_reminder` reaches the model, which has the exchange in its history and uses
   `move`. No fast-path change for reminders.
 
@@ -252,6 +275,10 @@ The `reminders` tool:
   - every marker binds;
   - a lone number doesn't;
   - "no, 20" binds and "no, cancel it" doesn't replace;
+  - held for words, "actually, make it shorter" with a binding live is an edit of her work, while "make that fifteen"
+    is a fast answer that releases `answered-here`;
+  - every timer reply line of hers, fed back, binds nothing;
+  - mixed units say the old amount in full words; "N minutes left" comes from the timer after the change;
   - unit from the binding, and "15 minutes" as said;
   - out of ratio is unclear and out of range is refused, neither changing anything;
   - gone id → "isn't running any more", no other timer touched;
@@ -284,7 +311,9 @@ The `reminders` tool:
   - schedule() after a move fires on time;
   - a fired one-off is not found;
   - version stays 1;
-  - `move` replies with the stored time;
+  - `move` replies with the stored time, plus ", repeating daily" for a daily one;
+  - a `settleWhen` problem from `move` never says "set_reminder";
+  - the voice-timer lines carry "(change or cancel it by voice)";
   - a standing-order/watch id can't be moved;
   - `move` asks after outside text was read, and not in a clean conversation (cancel's rule);
   - `move` carries no `daily`, so a daily reminder stays daily;
@@ -313,3 +342,11 @@ A fresh builder read this document against the code and raised seven questions. 
 6. Every turn he sends to the brain clears the memory, typed and phone included (Q1 as written). Turns the brain starts
    itself do not. No brain.ts hunk.
 7. An ambiguous clock on `move` is handled as `set_reminder` handles it: the 24-hour reading plus a note.
+
+## Follow-ups (not in this work)
+
+- Attached, a bound "make that …" first pays voiceControl's spatial wait (up to 800 ms, ~1385) before it reaches the
+  daemon. If that is noticeable, skip the wait when the words carry an edit marker plus a time value (3cfb4f).
+- Show the reminder's own words on the cancel and move approval cards, not only its id (d9bb79).
+- Edit a watch's settings (Q5); typed edits of voice timers (Q6).
+- A suite case for false "changed it" claims, measured on all three brains (3a98d3, after this lands).
