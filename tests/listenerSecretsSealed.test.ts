@@ -10,6 +10,7 @@ import { CONFIG_SEALED_FILE } from "../src/core/sealedConfig.ts";
 import { generateSelfSignedCertPem } from "../src/core/selfSignedCert.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { topLevelFilesHolding } from "./helpers/sealedConfig.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const API_TOKEN = generateListenerToken();
 const MCP_TOKEN = generateListenerToken();
@@ -182,5 +183,5 @@ describe("Listener tokens and the A2A TLS key are sealed, never left in plain te
     expect(existsSync(join(dir, "a2a"))).toBe(false);
     expect(existsSync(join(dir, "config.json"))).toBe(false);
     expect(topLevelFilesHolding(dir, A2A_TOKEN)).toEqual([]);
-  }, 30_000);
+  }, testLimit(30_000));
 });

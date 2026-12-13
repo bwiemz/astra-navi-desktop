@@ -3,6 +3,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -610,7 +611,7 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
       );
       expect(stdout).toContain("Native Android 16 KB ELF layout check OK");
     },
-    NATIVE_CHECK_TEST_MS,
+    testLimit(NATIVE_CHECK_TEST_MS),
   );
 
   it("enforces Phase 5 C-5 Android 16 Live Updates, opt-in BubbleMetadata, Wear ProtoLayout/Complication/Ambient, and Phone Relay pcOnly refusal", async () => {

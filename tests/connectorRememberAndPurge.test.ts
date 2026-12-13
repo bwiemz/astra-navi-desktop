@@ -22,6 +22,7 @@ import { HerStore, packVector } from "../src/core/store.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import type { BrainEvent } from "../src/shared/ipc.ts";
 import { useScriptedLocalModel } from "./helpers/scriptedLocalModel.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const tempDirs: string[] = [];
 
@@ -467,7 +468,7 @@ describe("purging connector data removes it from every store and index", () => {
     expect(confirmed.code).toBe(0);
     expect((JSON.parse(confirmed.out) as { memoryIds: string[] }).memoryIds).toEqual([chatNoteId]);
     // Several standalone CLI runs each open the store: ~3 s idle, past 5 s on a loaded machine.
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("through the daemon, remember after search_connectors saves an untrusted local-only note, leaves the owner's matching note theirs, and connectors.purge removes only the connector's", async () => {
     const root = await makeTempDir("astra-conn-remember-daemon-");
