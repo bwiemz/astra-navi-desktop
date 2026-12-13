@@ -17,7 +17,7 @@
  *
  * Layout: Prettier keeps `it("…", async () => {` on one line, with `}, 30_000);` at the end, only
  * when that last argument is a plain number. With `testLimit(30_000)` there it would split the call
- * and re-indent the whole body. The sweep that brought this in (110 limits in 61 files) left each
+ * and re-indent the whole body. The sweep that brought this in (111 limits in 62 files) left each
  * test's layout as it was, so `prettier --check` reports 82 of those calls, in 47 files. That is
  * expected. Never `prettier --write` those files, which re-indents every swept test: format only
  * your own hunks, as the house rule already says.
