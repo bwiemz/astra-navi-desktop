@@ -2494,6 +2494,8 @@ export class MemoryStore {
       });
       db.settle();
     }
+    // Closing this note may leave a held guess with nothing it is waiting on.
+    await this.releaseOrphanedHolds();
     await this.persist();
     return true;
   }
@@ -2804,9 +2806,16 @@ export class MemoryStore {
    * it. Both notes are put on the review list (`inferred_vs_owner`). The told note is untouched.
    */
   async holdConflictingGuess(input: SaveInput, conflictsWithId: string): Promise<Memory> {
-    const { memory } = await this.save({ ...input, heldForReview: true });
-    await this.flagForReview([conflictsWithId, memory.id], "inferred_vs_owner");
-    return memory;
+    // Between the save and the review marks the new note is held with no partner on file; a
+    // sweep of orphaned holds must not read that gap as "nothing left to wait for".
+    this.holdsInFlight += 1;
+    try {
+      const { memory } = await this.save({ ...input, heldForReview: true });
+      await this.flagForReview([conflictsWithId, memory.id], "inferred_vs_owner");
+      return memory;
+    } finally {
+      this.holdsInFlight -= 1;
+    }
   }
 
   /**
@@ -3482,6 +3491,8 @@ export class MemoryStore {
     }
     memory.updatedAt = new Date().toISOString();
     this.syncSingleMemory(memory);
+    // Editing a note he told her can leave a held guess with no note to wait on.
+    await this.releaseOrphanedHolds();
     await this.persist();
     return memory;
   }
@@ -3491,6 +3502,9 @@ export class MemoryStore {
    * the note's kind, provenance, tags, namespace, pinned state and dates; it carries none of the
    * note's review or set-aside state. The caller closes it.
    */
+  /** Number of `holdConflictingGuess` calls between saving the guess and marking the review. */
+  private holdsInFlight = 0;
+
   private insertEditCopy(memory: Memory): string {
     const copy: Memory = {
       ...structuredClone(memory),
@@ -3530,6 +3544,7 @@ export class MemoryStore {
    * or closed), it comes back into view; it stays what it was, her reading.
    */
   private async releaseOrphanedHolds(): Promise<void> {
+    if (this.holdsInFlight > 0) return;
     let changed = false;
     for (const m of this.memories) {
       if (m.heldForReview !== true) continue;

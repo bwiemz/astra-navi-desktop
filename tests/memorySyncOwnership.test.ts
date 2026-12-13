@@ -235,6 +235,28 @@ describe("MemorySyncBridge record ownership, skip-and-report, and durable forget
     }
   });
 
+  it("an edit on one device does not send its old version to a peer", async () => {
+    const a = await openDevice("node-a");
+    const b = await openDevice("node-b");
+    try {
+      const x = await a.mem.save({
+        kind: "fact",
+        text: "Gym on Mondays",
+        provenanceClass: "owner_direct",
+      });
+      await sendTo(a, b);
+      await new Promise((r) => setTimeout(r, 5));
+      await a.mem.update(x.memory.id, "Gym on Tuesdays", { ownerConfirmed: true });
+      await sendTo(a, b);
+      expect(b.mem.get(x.memory.id)?.text).toBe("Gym on Tuesdays");
+      expect(b.mem.allHistory().filter((m) => m.text === "Gym on Mondays")).toHaveLength(0);
+      expect(a.mem.allHistory().filter((m) => m.text === "Gym on Mondays")).toHaveLength(1);
+    } finally {
+      a.store.close();
+      b.store.close();
+    }
+  });
+
   it("refuses a record with an impossible time and holds back one dated far ahead, without halting the rest", async () => {
     const a = await openDevice("node-a");
     const b = await openDevice("node-b");
@@ -290,8 +312,8 @@ describe("MemorySyncBridge record ownership, skip-and-report, and durable forget
       await a.mem.update(x.memory.id, "Gym on Mondays and Thursdays", { ownerConfirmed: true });
       const afterEdit = await sendTo(a, b);
       expect(b.mem.get(x.memory.id)).toBeUndefined();
-      // Only the edit's set-aside copy of the old version (a new, closed note) reaches B.
-      expect(afterEdit.applied).toBe(1);
+      // The edit's set-aside copy of the old version stays on A: it is undo history.
+      expect(afterEdit.applied).toBe(0);
       await new Promise((r) => setTimeout(r, 5));
       await a.mem.update(x.memory.id, "Gym on Mondays, Thursdays and Saturdays", {
         ownerConfirmed: true,

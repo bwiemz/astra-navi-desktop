@@ -1,7 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Embedder } from "../src/core/embedder.ts";
 import {
   inferProvenanceClass,
@@ -459,9 +459,9 @@ describe("history", () => {
 
   it("an edit that changes no words adds no copy", async () => {
     const note = (await memory.save(told("Captain lives in Boston"))).memory;
-    const before = memory.all().length;
+    const before = memory.allHistory().length;
     await memory.update(note.id, "Captain lives in Boston", { kind: "fact" });
-    expect(memory.all()).toHaveLength(before);
+    expect(memory.allHistory()).toHaveLength(before);
   });
 
   it("the copy is forgotten after SET_ASIDE_KEEP_DAYS", async () => {
@@ -534,5 +534,46 @@ describe("history", () => {
     if (r.outcome !== "held") throw new Error(`got ${r.outcome}`);
     await memory.forgetIds([old.id]);
     expect(memory.get(r.memory.id)?.heldForReview).not.toBe(true);
+  });
+
+  async function heldGuess(): Promise<{ toldId: string; guessId: string }> {
+    const old = (await memory.save(told("Captain lives in Boston"))).memory;
+    const r = await memory.correct(old.id, guess("Captain lives in Denver"));
+    if (r.outcome !== "held") throw new Error(`got ${r.outcome}`);
+    return { toldId: old.id, guessId: r.memory.id };
+  }
+
+  it("editing the told note brings the held guess back, still her reading", async () => {
+    const { toldId, guessId } = await heldGuess();
+    await memory.update(toldId, "Captain lives in Austin");
+    const back = memory.get(guessId);
+    expect(back?.heldForReview).not.toBe(true);
+    expect(inferProvenanceClass(back as NonNullable<typeof back>)).toBe("agent_inferred");
+    expect(memory.snapshot()).toContain("Denver");
+  });
+
+  it("correcting the told note brings the held guess back", async () => {
+    const { toldId, guessId } = await heldGuess();
+    const r = await memory.correct(toldId, told("Captain lives in Austin"));
+    expect(r.outcome).toBe("replaced");
+    expect(memory.get(guessId)?.heldForReview).not.toBe(true);
+    expect(memory.snapshot()).toContain("Denver");
+  });
+
+  it("a sweep of orphaned holds cannot release a guess while it is being held", async () => {
+    const old = (await memory.save(told("Captain lives in Boston"))).memory;
+    const realFlag = memory.flagForReview.bind(memory);
+    let heldDuringSweep: boolean | undefined;
+    vi.spyOn(memory, "flagForReview").mockImplementation(async (ids, code) => {
+      // The gap: the guess is saved held, its review marks are not on file yet.
+      await (memory as unknown as { releaseOrphanedHolds(): Promise<void> }).releaseOrphanedHolds();
+      const id = ids[1];
+      heldDuringSweep = id === undefined ? undefined : memory.get(id)?.heldForReview;
+      return realFlag(ids, code);
+    });
+    const held = await memory.holdConflictingGuess(guess("Captain lives in Denver"), old.id);
+    expect(heldDuringSweep).toBe(true);
+    expect(memory.get(held.id)?.heldForReview).toBe(true);
+    expect(memory.snapshot()).not.toContain("Denver");
   });
 });
