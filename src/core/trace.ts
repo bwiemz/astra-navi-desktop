@@ -137,6 +137,18 @@ export interface CleanExample {
 }
 
 /**
+ * The calls without the moment each ended: the training export carries no when-it-happened
+ * data (it leaves out the trace's own time too), and `endedAt` is an absolute time.
+ */
+function withoutEndTimes(calls: readonly TracedCall[]): TracedCall[] {
+  return calls.map((call) => {
+    const copy = { ...call };
+    delete copy.endedAt;
+    return copy;
+  });
+}
+
+/**
  * Pairs of "not this, but this" out of a run of traces in the order they happened.
  *
  * A pair is made only where the second go is one to learn from: it follows its reply
@@ -159,7 +171,7 @@ export function correctedPairs(traces: readonly TurnTrace[]): CorrectedPair[] {
       offered: second.offered,
       rejected: first.reply,
       found: sentBack.found,
-      accepted: { calls: second.calls, reply: second.reply },
+      accepted: { calls: withoutEndTimes(second.calls), reply: second.reply },
     });
   });
   return pairs;
@@ -187,7 +199,7 @@ export function cleanExamples(traces: readonly TurnTrace[]): CleanExample[] {
       brain: trace.brain,
       said: trace.said,
       offered: trace.offered,
-      calls: trace.calls,
+      calls: withoutEndTimes(trace.calls),
       reply: trace.reply,
     }));
 }
@@ -212,7 +224,7 @@ export function cleanNoToolExamples(traces: readonly TurnTrace[]): CleanExample[
       brain: trace.brain,
       said: trace.said,
       offered: trace.offered,
-      calls: trace.calls,
+      calls: withoutEndTimes(trace.calls),
       reply: trace.reply,
     }));
 }
