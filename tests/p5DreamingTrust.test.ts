@@ -401,6 +401,123 @@ describe("SA-4: Dreaming 2.0 — Granular Taint, MINJA Ban, Triples, ACT-R Decay
     store.close();
   });
 
+  it("phase 1b holds a triple that contradicts his note in another namespace too (Task 6 regression)", async () => {
+    const dir = await makeTempDir("p5-triple-ns-");
+    const enc = makeEncrypted(dir);
+    const store = await HerStore.open(join(dir, "her.db"), { encryptedStore: enc });
+    const memory = new MemoryStore(join(dir, "memory.enc"), store, { encryptedStore: enc });
+    await memory.load();
+    const recall = new Recall(memory, stubEmbedder, store);
+    const archive = new ConversationArchive(
+      join(dir, "conversations.enc"),
+      stubEmbedder,
+      4000,
+      store,
+      {
+        encryptedStore: enc,
+      },
+    );
+    await archive.load();
+    const told = await memory.save({
+      kind: "fact",
+      text: "Owner favorite editor: Vim",
+      subject: "owner",
+      field: "favorite_editor",
+      value: "Vim",
+      source: "explicit",
+      namespace: "work",
+    });
+    await archive.add({
+      at: "2026-06-01T10:00:00.000Z",
+      said: "My favorite editor is Helix.",
+      reply: "Got it!",
+      outside: false,
+      sourceKind: "owner_chat",
+    });
+    await new MemoryDreamer({ memory, recall, archive, db: store }).dream(READY_DREAM_WINDOW);
+
+    const guess = memory.allHistory().find((m) => m.value === "Helix");
+    expect(guess?.heldForReview).toBe(true);
+    expect(memory.get(told.memory.id)?.reviewNeeded?.conflictsWith).toContain(guess?.id);
+    expect(memory.snapshot()).not.toContain("Helix");
+    store.close();
+  });
+
+  it("phase 3 neither settles nor merges a held guess (R13)", async () => {
+    const dir = await makeTempDir("p5-held-phase3-");
+    const enc = makeEncrypted(dir);
+    const store = await HerStore.open(join(dir, "her.db"), { encryptedStore: enc });
+    const memory = new MemoryStore(join(dir, "memory.enc"), store, { encryptedStore: enc });
+    await memory.load();
+    const recall = new Recall(memory, stubEmbedder, store);
+    const archive = new ConversationArchive(
+      join(dir, "conversations.enc"),
+      stubEmbedder,
+      4000,
+      store,
+      {
+        encryptedStore: enc,
+      },
+    );
+    await archive.load();
+    const editor = { subject: "owner", field: "favorite_editor" };
+    const shell = { subject: "owner", field: "favorite_shell" };
+    const guess = {
+      kind: "fact" as const,
+      source: "learned" as const,
+      provenanceClass: "agent_inferred" as const,
+      tags: ["learned"],
+    };
+    const told = await memory.save({
+      kind: "fact",
+      text: "Owner favorite editor: Vim",
+      ...editor,
+      value: "Vim",
+      source: "explicit",
+      validFrom: "2026-06-02T10:00:00.000Z",
+    });
+    // Older than his word in the same slot: phase 3 closes a visible guess like this as
+    // replaced by him, which would settle his review question for him.
+    const settled = await memory.holdConflictingGuess(
+      {
+        ...guess,
+        text: "Owner favorite editor: Helix",
+        ...editor,
+        value: "Helix",
+        validFrom: "2026-06-01T10:00:00.000Z",
+      },
+      told.memory.id,
+    );
+    // In a slot of guesses only, with a newer visible twin: phase 3 merges the older one away.
+    const merged = await memory.holdConflictingGuess(
+      {
+        ...guess,
+        text: "Owner favorite shell: fish",
+        ...shell,
+        value: "fish",
+        validFrom: "2026-06-01T10:00:00.000Z",
+      },
+      told.memory.id,
+    );
+    await memory.save({
+      ...guess,
+      text: "Owner favourite shell: fish",
+      ...shell,
+      value: "fish",
+      validFrom: "2026-06-03T10:00:00.000Z",
+    });
+    await new MemoryDreamer({ memory, recall, archive, db: store }).dream(READY_DREAM_WINDOW);
+
+    for (const held of [settled, merged]) {
+      const after = memory.get(held.id);
+      expect(after?.validUntil ?? null, held.text).toBeNull();
+      expect(after?.setAside, held.text).toBeUndefined();
+      expect(after?.heldForReview, held.text).toBe(true);
+      expect(after?.reviewNeeded?.conflictsWith, held.text).toContain(told.memory.id);
+    }
+    store.close();
+  });
+
   describe.each([
     ["he keeps his own note", "keep"],
     ["he forgets the held guess", "forget"],

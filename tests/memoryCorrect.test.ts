@@ -6,6 +6,7 @@ import type { Embedder } from "../src/core/embedder.ts";
 import {
   inferProvenanceClass,
   isCleanAutoSurfaceMemory,
+  isProtectedNote,
   MemoryStore,
   SET_ASIDE_KEEP_DAYS,
   type SaveInput,
@@ -220,6 +221,44 @@ describe("MemoryStore.correct and held notes", () => {
       expect(snap).toContain("Denver");
     });
 
+    it("keep on the held note makes it his, so the learned-fact cap cannot take it (Minor 3)", async () => {
+      const old = (await memory.save(told("Captain lives in Boston"))).memory;
+      const r = await memory.correct(
+        old.id,
+        gathered("Captain lives in Denver", {
+          tags: ["learned"],
+          reason: "I gathered this from what you said.",
+        }),
+      );
+      if (r.outcome !== "held") throw new Error(`got ${r.outcome}`);
+      await memory.resolveReview(r.memory.id, { choice: "keep" });
+      const kept = memory.get(r.memory.id);
+      if (!kept) throw new Error("kept note is gone");
+      expect(inferProvenanceClass(kept)).toBe("owner_direct");
+      expect(isProtectedNote(kept)).toBe(true);
+      expect(kept.source).toBe("explicit");
+      expect(kept.tags).not.toContain("learned");
+      expect(kept.reason).not.toBe("I gathered this from what you said.");
+      expect(memory.snapshot()).toMatch(/you told me[^\n]*Denver/);
+    });
+
+    it("keep on the told note leaves it as it was (Minor 3)", async () => {
+      const { oldId } = await heldCase(told("Captain lives in Boston"));
+      const before = memory.get(oldId);
+      await memory.resolveReview(oldId, { choice: "keep" });
+      expect(memory.get(oldId)?.source).toBe(before?.source);
+      expect(memory.get(oldId)?.provenanceClass).toBe("owner_direct");
+    });
+
+    it("keep on a question that is not about a guess changes no tier (Minor 3)", async () => {
+      const a = (await memory.save(gathered("Captain likes tea", { tags: ["learned"] }))).memory;
+      const b = (await memory.save(gathered("Captain dislikes tea", { tags: ["learned"] }))).memory;
+      await memory.flagForReview([a.id, b.id], "opposite_polarity");
+      await memory.resolveReview(a.id, { choice: "keep" });
+      expect(memory.get(a.id)?.provenanceClass).toBe("agent_inferred");
+      expect(memory.get(a.id)?.tags).toContain("learned");
+    });
+
     it("keep on the told note sets the held guess aside", async () => {
       const { oldId, heldId } = await heldCase(told("Captain lives in Boston"));
       const out = await memory.resolveReview(oldId, { choice: "keep" });
@@ -241,6 +280,21 @@ describe("MemoryStore.correct and held notes", () => {
       ).memory;
       expect(memory.protectedSlotHolder("captain", "city")?.id).toBe(a.id);
       expect(memory.protectedSlotHolder("Captain", "drink")?.id).toBe(b.id);
+    });
+
+    it("an omitted namespace on either side matches any namespace (Task 6 regression)", async () => {
+      const work = (
+        await memory.save(
+          told("Captain lives in Boston", { subject: "Captain", field: "city", namespace: "work" }),
+        )
+      ).memory;
+      expect(memory.protectedSlotHolder("Captain", "city")?.id).toBe(work.id);
+      expect(memory.protectedSlotHolder("Captain", "city", "work")?.id).toBe(work.id);
+      expect(memory.protectedSlotHolder("Captain", "city", "home")).toBeUndefined();
+      const plain = (
+        await memory.save(told("Captain owns a cat", { subject: "Captain", field: "pet" }))
+      ).memory;
+      expect(memory.protectedSlotHolder("Captain", "pet", "work")?.id).toBe(plain.id);
     });
 
     it("ignores gathered notes and closed ones", async () => {

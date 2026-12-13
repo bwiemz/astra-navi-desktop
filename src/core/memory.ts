@@ -2740,6 +2740,13 @@ export class MemoryStore {
     const memory = this.memories.find((m) => m.id === id);
     if (!memory?.reviewNeeded) return { resolved: false, setAside: [] };
     const partners = [...memory.reviewNeeded.conflictsWith];
+    // The question "a newer guess disagrees with what you said": whichever note he keeps is his.
+    const aboutAGuess =
+      memory.reviewNeeded.code === "inferred_vs_owner" ||
+      [memory.id, ...partners].some((pid) => {
+        const note = this.memories.find((m) => m.id === pid);
+        return note !== undefined && isHeldForReview(note);
+      });
     if (decision.choice === "edit") {
       // The same words again would settle nothing: the next pass would ask the same question.
       if (oneLine(decision.text) === memory.text) {
@@ -2769,6 +2776,9 @@ export class MemoryStore {
       }
       await this.persist();
     } else {
+      // Kept over his word, her guess is his word now: the cap on what she picked up herself,
+      // and with it the forget that takes his set-aside note along, can no longer remove it.
+      if (aboutAGuess) this.adoptAsHis(memory);
       await this.persist();
       const at = new Date().toISOString();
       for (const partnerId of partners) {
@@ -2787,9 +2797,20 @@ export class MemoryStore {
     return { resolved: true, setAside };
   }
 
+  /** A guess of hers that he chose on the review list becomes a note he told her. */
+  private adoptAsHis(memory: Memory): void {
+    if (inferProvenanceClass(memory) !== "agent_inferred") return;
+    memory.provenanceClass = "owner_direct";
+    memory.source = "explicit";
+    memory.tags = memory.tags.filter((t) => t !== "learned");
+    memory.reason = "You chose this on your review list.";
+    this.syncSingleMemory(memory);
+  }
+
   /**
    * The active note he told her (or pinned) that holds the slot `subject` + `field`, if any.
-   * Gathered notes, closed notes, held notes and the like are ignored.
+   * Gathered notes, closed notes, held notes and the like are ignored. A namespace left out, on
+   * either side, matches any: a guess with none is checked against his notes in every namespace.
    */
   protectedSlotHolder(subject: string, field: string, namespace?: string): Memory | undefined {
     const wantSubject = normalizeEntity(subject);
@@ -2800,7 +2821,7 @@ export class MemoryStore {
         isActiveMemory(m) &&
         !isHeldForReview(m) &&
         isProtectedNote(m) &&
-        m.namespace === namespace &&
+        (namespace === undefined || m.namespace === undefined || m.namespace === namespace) &&
         m.subject === wantSubject &&
         m.field === wantField,
     );
@@ -3522,14 +3543,14 @@ export class MemoryStore {
     return memory;
   }
 
+  /** Number of `holdConflictingGuess` calls between saving the guess and marking the review. */
+  private holdsInFlight = 0;
+
   /**
    * Adds a copy of `memory` as it stands, under a fresh id, and returns that id. The copy keeps
    * the note's kind, provenance, tags, namespace, pinned state and dates; it carries none of the
    * note's review or set-aside state. The caller closes it.
    */
-  /** Number of `holdConflictingGuess` calls between saving the guess and marking the review. */
-  private holdsInFlight = 0;
-
   private insertEditCopy(memory: Memory): string {
     const copy: Memory = {
       ...structuredClone(memory),
