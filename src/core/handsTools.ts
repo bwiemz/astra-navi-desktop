@@ -515,11 +515,11 @@ export function createHandsTools(
           const control = { name: step.name, which: step.which };
           const hasStructuredRouting = Boolean(
             services.semanticResolver ||
-            services.mcpBridge ||
-            services.editorLsp ||
-            services.browserDom ||
-            services.pipeWire ||
-            services.visualGrounder,
+              services.mcpBridge ||
+              services.editorLsp ||
+              services.browserDom ||
+              services.pipeWire ||
+              services.visualGrounder,
           );
           const resolver = hasStructuredRouting
             ? (services.semanticResolver ?? new SemanticResolver())
@@ -541,10 +541,7 @@ export function createHandsTools(
                       });
                       if (mcpRes) {
                         host.noteOutsideText();
-                        const text = mcpRes.content
-                          .map((c) => c.text ?? "")
-                          .filter(Boolean)
-                          .join("\n");
+                        const text = mcpRes.content.map((c) => c.text ?? "").filter(Boolean).join("\n");
                         return `Controls via MCP connector (${target.app}):\n${text}`;
                       }
                     }
@@ -698,13 +695,8 @@ export function createHandsTools(
                       });
                       if (mcpRes) {
                         host.noteOutsideText();
-                        const text = mcpRes.content
-                          .map((c) => c.text ?? "")
-                          .filter(Boolean)
-                          .join("\n");
-                        return (
-                          text || `Clicked "${step.name}" via MCP connector (${target.app}).${NEXT}`
-                        );
+                        const text = mcpRes.content.map((c) => c.text ?? "").filter(Boolean).join("\n");
+                        return text || `Clicked "${step.name}" via MCP connector (${target.app}).${NEXT}`;
                       }
                     }
                     return null;
@@ -763,10 +755,7 @@ export function createHandsTools(
                       assertAntiCheatSafe("click", target, under);
                       const button = step.how === "right" ? "right" : "left";
                       const clicks = step.how === "double" ? 2 : 1;
-                      await injector.pointer(px / layout.width, py / layout.height, {
-                        button,
-                        clicks,
-                      });
+                      await injector.pointer(px / layout.width, py / layout.height, { button, clicks });
                       return `Clicked (${step.how}) the ${matched.control.kind} "${matched.control.name}" in ${target.app}${rehearsing() ? " (rehearsal: nothing was really clicked)" : ""}.${NEXT}`;
                     }
                     await showAt("press", target, { elementRect: matched.control.rect });
