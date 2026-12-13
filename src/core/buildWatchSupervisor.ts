@@ -179,6 +179,8 @@ interface WatchRuntime {
   /** The UnrealBuildTool runs already in the log when it began are marked seen. */
   ubtBaselined: boolean;
   ended: boolean;
+  /** The promise last written to the Mission Inbox as its summary, while that is the summary. */
+  promiseShown?: string;
 }
 
 interface ResultInput {
@@ -296,9 +298,21 @@ export class BuildWatchSupervisor {
       status: c.status,
       endsAt: c.endsAt,
       ...(c.deadline === undefined ? {} : { deadline: c.deadline }),
-      promise: c.promise,
+      promise: this.promiseNow(c),
       ...(c.last ? { last: c.last } : {}),
     }));
+  }
+
+  /**
+   * The promise as it reads now. Stored at the start, "until 06:00 tomorrow" is wrong after
+   * midnight, so a deadline's end is worded again from the stored time.
+   */
+  private promiseNow(c: Commitment): string {
+    if (c.deadline === undefined) return c.promise;
+    const at = new Date(c.deadline);
+    if (Number.isNaN(at.getTime())) return c.promise;
+    const words = deadlineWords(at, new Date(this.now()));
+    return c.promise.replace(/I'll watch until \d\d:\d\d(?: tomorrow)?\.$/, `I'll watch ${words}.`);
   }
 
   describe(): string {
@@ -608,6 +622,7 @@ export class BuildWatchSupervisor {
       if (this.phase !== "running") return;
       const rt = this.runtimeFor(c.id);
       if (ubtReadable || (await isDirectory(c.subject.logsDir))) rt.sourceSeenAt = now;
+      await this.refreshPromiseSummary(c, rt);
       const step = onTick(parsePolicyState(c.policy), this.policyWatch(c), {
         now,
         moment,
@@ -630,6 +645,18 @@ export class BuildWatchSupervisor {
       });
       if (step.effects.length > 0) await this.apply(c, step, { moment });
     }
+  }
+
+  /**
+   * Until a build result replaces it, the inbox summary is the promise, and a deadline's
+   * "tomorrow" in it goes stale at midnight: word it again when it would read differently.
+   */
+  private async refreshPromiseSummary(c: Commitment, rt: WatchRuntime): Promise<void> {
+    if (c.deadline === undefined || c.history.length > 0) return;
+    const fresh = this.promiseNow(c);
+    if (fresh === (rt.promiseShown ?? c.promise)) return;
+    rt.promiseShown = fresh;
+    await this.syncInbox(c.id, { changed: true, summary: fresh });
   }
 
   private async cancelWatch(

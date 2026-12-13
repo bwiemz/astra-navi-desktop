@@ -963,6 +963,24 @@ describe("BuildWatchSupervisor", () => {
     });
   });
 
+  it("renders a deadline's end fresh after midnight, not as the stored 'tomorrow'", async () => {
+    const at23 = new Date(2026, 11, 11, 23, 0).getTime();
+    const h = await harness({ now: at23 });
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+    const id = await startWatching(h, orbit, { until: "6" });
+    expect(h.ledger.get(id)?.promise).toMatch(/I'll watch until 06:00 tomorrow\.$/);
+    expect(h.upsertTask.mock.calls.at(-1)?.[0].summary).toMatch(/until 06:00 tomorrow\.$/);
+
+    // The same watch, listed after midnight: 06:00 is today now.
+    h.time.now = new Date(2026, 11, 12, 1, 0).getTime();
+    expect(h.sup.list()[0]?.promise).toMatch(/I'll watch until 06:00\.$/);
+    expect(h.sup.list()[0]?.promise).not.toMatch(/tomorrow/);
+    await h.sup.tick();
+    expect(h.upsertTask.mock.calls.at(-1)?.[0].summary).toMatch(/until 06:00\.$/);
+    expect(h.upsertTask.mock.calls.at(-1)?.[0].summary).not.toMatch(/tomorrow/);
+  });
+
   it("refuses an unclear until and records nothing", async () => {
     const h = await harness();
     const orbit = await makeProject(h.root, "Orbit");

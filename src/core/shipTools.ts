@@ -48,6 +48,7 @@ import {
   type StandingOrders,
 } from "./standingOrders.ts";
 import { describeShipStatus, findAlerts, readShipStatus } from "./status.ts";
+import { parseWatchUntil } from "./watchDeadline.ts";
 
 /** Her promises to keep an eye on Unreal builds. */
 export interface BuildWatchService {
@@ -322,7 +323,8 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
                 },
                 until: {
                   type: "string",
-                  description: 'When to stop, in Captain\'s words ("until 6", "for an hour"). Else empty.',
+                  description:
+                    'When to stop, in Captain\'s words ("until 6", "for an hour"). Else empty.',
                 },
               },
             },
@@ -333,6 +335,12 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
               async (input) => {
                 const buildWatch = services.buildWatch;
                 if (!buildWatch) return "Nothing is watched: build watches are not available.";
+                // An end that cannot be read is refused before any folder is approved.
+                const wanted = typeof input.until === "string" ? input.until.trim() : "";
+                if (wanted !== "") {
+                  const parsed = parseWatchUntil(wanted, new Date());
+                  if (!parsed.ok) return parsed.message;
+                }
                 // The project the user was shown and said yes to, not one found a second time.
                 const settled = watchFor(input);
                 const target = settled ?? (await buildWatch.preview(input));
@@ -349,10 +357,9 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
                   }
                   await buildWatch.approve(target.projectDir);
                 }
-                const until = typeof input.until === "string" ? input.until.trim() : "";
                 const outcome = await buildWatch.watch(
                   watchSubject(target),
-                  until === "" ? undefined : until,
+                  wanted === "" ? undefined : wanted,
                 );
                 if (!outcome.ok) return outcome.message;
                 const { lastBuild } = outcome;
