@@ -4819,6 +4819,7 @@ export class Brain {
         (await this.deps.continueInBackground?.(
           {
             title,
+            words: offer.words,
             task: `${offer.words}\n\nAlready done:\n${offer.done}\n\nCarry on from there. Do not redo a change that already went through.`,
           },
           onSettled,

@@ -164,6 +164,9 @@ export const CARRY_ON_FAILED = "That failed: I couldn't start it in the backgrou
 /** The background job "carry on" asks for: his words, what was done, and to carry on. */
 export interface CarryOnJob {
   title: string;
+  /** His words alone: all of the job that the queue may keep, show and tell. */
+  words: string;
+  /** What the job's turn is given: his words, what was done, and to carry on. */
   task: string;
 }
 

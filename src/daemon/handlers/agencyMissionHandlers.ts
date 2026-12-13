@@ -721,7 +721,7 @@ export function createAgencyMissionHandlers(
   ): Promise<{ id: string; title: string } | null> {
     const queue = deps.getAgentQueue();
     if (!queue) return null;
-    const { title, task } = job;
+    const { title, words, task } = job;
     // Named here so that its end is heard even when it comes before `enqueue` returns.
     const id = `job-${randomBytes(4).toString("hex")}`;
     const unsubscribe = queue.onEvent(({ type, job: ended }) => {
@@ -740,8 +740,9 @@ export function createAgencyMissionHandlers(
       const queued = await queue.enqueue({
         id,
         title,
-        // The queue keeps no line breaks in what it shows; the turn is given the task whole.
-        task: withoutUnseen(task, { instead: " " }).replace(/\s+/g, " ").trim(),
+        // His words alone, on one line: what was done can hold text read from outside, and the
+        // queue keeps, shows and tells its task before the run marks the job. The turn gets it all.
+        task: withoutUnseen(words, { instead: " " }).replace(/\s+/g, " ").trim(),
         // No task here: a restart could only run it again without what his turn gave it.
         payload: { title },
         idempotent: false,

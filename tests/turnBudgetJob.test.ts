@@ -3,7 +3,7 @@
  * queued and reported, that nothing from outside can hand a job his words, and that after a
  * restart the job is not run again without what his turn had given it.
  */
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -118,6 +118,7 @@ function settledOnce(): {
 
 const JOB = {
   title: "Add up every invoice in the March folder",
+  words: "Add up every invoice in the March folder.",
   task: "Add up every invoice in the March folder.\n\nAlready done:\n- calculate: 2 + 2 = 4\n\nCarry on from there. Do not redo a change that already went through.",
 };
 
@@ -197,6 +198,66 @@ describe("continueInBackground", () => {
     expect(await refused.controller.continueInBackground(JOB, settled.onSettled)).toBeNull();
     expect(refused.chats).toHaveLength(0);
     expect(settled.outcomes).toHaveLength(0);
+  });
+
+  it("what was done reaches only the job's turn, never what the queue keeps, shows or tells", async () => {
+    const dir = await tempDir("astra-carry-on-state-");
+    const statePath = join(dir, "durable-execution.json");
+    const queue = new AgentQueueManager({ statePath });
+    cleanups.push(() => queue.dispose());
+    const told: string[] = [];
+    queue.onEvent((event) => told.push(JSON.stringify(event)));
+
+    // His words, typed over two lines; what was done holds text read from outside.
+    const MARKER = "QX7-ZEBRA-LANTERN-4471";
+    const words = "Read the fuel log on the share\nand add up\tthe figures.";
+    const job = {
+      title: words.slice(0, 80),
+      words,
+      task: `${words}\n\nAlready done:\n- web_fetch: the log reads ${MARKER}\n\nCarry on from there. Do not redo a change that already went through.`,
+    };
+    const settled = settledOnce();
+    const { controller, chats } = await handlers(
+      queue,
+      () => Promise.resolve({ reply: "The fuel adds up to 12." }),
+      { outside: true },
+    );
+    const started = must(await controller.continueInBackground(job, settled.onSettled), "job");
+    expect(await settled.next).toMatchObject({ status: "done", readOutsideText: true });
+    await queue.flush();
+
+    // The job's turn is given all of it.
+    expect(chats.map((chat) => chat.text)).toEqual([job.task]);
+    expect(chats[0]?.text).toContain(MARKER);
+
+    // What the queue tells its listeners, from the moment it is queued.
+    const enqueued = told.map((line) => JSON.parse(line) as { type: string; job: AgentJob });
+    expect(enqueued.find((event) => event.type === "enqueued")?.job.task).toBe(
+      "Read the fuel log on the share and add up the figures.",
+    );
+    expect(told.length).toBeGreaterThan(1);
+    for (const line of told) {
+      expect(line).not.toContain(MARKER);
+      expect(line).not.toContain("Already done");
+    }
+
+    // What it shows.
+    const shown = must(
+      queue.listSync().find((j) => j.id === started.id),
+      "listed job",
+    );
+    expect(shown.task).toBe("Read the fuel log on the share and add up the figures.");
+    expect(JSON.stringify(queue.listSync())).not.toContain(MARKER);
+    expect(JSON.stringify(await queue.list())).not.toContain(MARKER);
+
+    // What it keeps on disk.
+    const record = must(queue.getDurableStore()?.getJob(started.id), "durable record");
+    expect(record.payload).toEqual({ title: job.title });
+    expect(JSON.stringify(record)).not.toContain(MARKER);
+    const onDisk = await readFile(statePath, "utf8");
+    expect(onDisk).toContain(started.id);
+    expect(onDisk).not.toContain(MARKER);
+    expect(onDisk).not.toContain("Already done");
   });
 });
 

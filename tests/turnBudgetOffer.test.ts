@@ -3,7 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BrainEvent } from "../src/shared/ipc.ts";
-import { Brain } from "../src/core/brain.ts";
+import { AgentQueueManager } from "../src/core/agentQueueCore.ts";
+import { Brain, type BrainDeps } from "../src/core/brain.ts";
 import { ConfigStore } from "../src/core/config.ts";
 import type { LocalEngine } from "../src/core/engine.ts";
 import type { ToolHost } from "../src/core/agentTools.ts";
@@ -21,6 +22,10 @@ import {
   type CarryOnJob,
   type CarryOnSettled,
 } from "../src/core/turnBudget.ts";
+import {
+  createAgencyMissionHandlers,
+  type AgencyMissionHandlerDeps,
+} from "../src/daemon/handlers/agencyMissionHandlers.ts";
 
 interface Prompted {
   text: string;
@@ -50,7 +55,13 @@ interface TurnMessage {
 /** A brain whose model says whatever the test scripts, and whose clock the test holds. */
 async function rig(
   dir: string,
-  options: { carryOn?: boolean; displayName?: string; notices?: NoticeWatch } = {},
+  options: {
+    carryOn?: boolean;
+    displayName?: string;
+    notices?: NoticeWatch;
+    /** Where "carry on" is handed on to once recorded, in place of the fake queue's answer. */
+    forward?: NonNullable<BrainDeps["continueInBackground"]>;
+  } = {},
 ): Promise<{
   brain: Brain;
   prompts: Prompted[];
@@ -156,6 +167,7 @@ async function rig(
       : {
           continueInBackground: (job: CarryOnJob, onSettled: (o: CarryOnSettled) => void) => {
             started.push({ job, onSettled });
+            if (options.forward) return options.forward(job, onSettled);
             const how = answer.next;
             if (how === "throw") return Promise.reject(new Error("the queue fell over"));
             return Promise.resolve(
@@ -190,6 +202,54 @@ function tool(prompt: Prompted, name: string): (input: unknown) => Promise<strin
   const found = prompt.functions[name];
   if (!found) throw new Error(`no ${name} tool`);
   return (input) => found.handler(input);
+}
+
+/** What a queued job's turn was asked. */
+interface Chat {
+  taskId?: string;
+  text: string;
+  signal?: AbortSignal;
+}
+
+/**
+ * The real background queue, and the handler that queues "carry on" on it. The job's turn is
+ * only recorded: it never answers until the job is stopped.
+ */
+async function realQueue(
+  dir: string,
+  brain: () => Brain | null,
+): Promise<{
+  queue: AgentQueueManager;
+  forward: NonNullable<BrainDeps["continueInBackground"]>;
+  /** Resolves once the job's turn has begun. */
+  firstChat: Promise<Chat>;
+}> {
+  const config = new ConfigStore(join(dir, "queue-config.json"));
+  await config.load();
+  const queue = new AgentQueueManager();
+  let began: (chat: Chat) => void = () => undefined;
+  const firstChat = new Promise<Chat>((resolve) => {
+    began = resolve;
+  });
+  const deps = {
+    config,
+    getAgentQueue: () => queue,
+    getBrain: brain,
+    getEngine: () => ({ isDownloaded: () => Promise.resolve(true) }) as unknown as LocalEngine,
+    getModelRouter: () => null,
+    sendChat: (chat: Chat) => {
+      began(chat);
+      return new Promise<never>((_, reject) => {
+        chat.signal?.addEventListener("abort", () => reject(new Error("stopped")), { once: true });
+      });
+    },
+  } as unknown as AgencyMissionHandlerDeps;
+  const controller = createAgencyMissionHandlers(deps);
+  return {
+    queue,
+    forward: (job, onSettled) => controller.continueInBackground(job, onSettled),
+    firstChat,
+  };
 }
 
 const SUM = { expression: "2 + 2" };
@@ -365,7 +425,12 @@ describe("carry on", () => {
     "Add up every invoice in the March folder, then the April folder, and tell me the total of both.";
 
   it("carry on queues one job with his words and what was done", async () => {
-    const { brain, events, prompts, script, clock, traces, started } = await rig(dir);
+    let brainNow: Brain | null = null;
+    const background = await realQueue(dir, () => brainNow);
+    const { brain, events, prompts, script, clock, traces, started } = await rig(dir, {
+      forward: background.forward,
+    });
+    brainNow = brain;
     script.reply = (prompt) => obeyTheDecline(prompt, clock, DEFAULT_TURN_BUDGETS.spoken);
     brain.send(WORDS, { spoken: true });
     await brain.whenIdle();
@@ -378,7 +443,21 @@ describe("carry on", () => {
     expect(started).toHaveLength(1);
     const job = started[0]?.job;
     expect(job?.title).toBe(WORDS.slice(0, 80));
-    const task = job?.task ?? "";
+    expect(job?.words).toBe(WORDS);
+
+    // What the queue keeps, shows and tells is his words alone, on one line.
+    const queued = background.queue.listSync();
+    expect(queued).toHaveLength(1);
+    expect(queued[0]?.title).toBe(WORDS.slice(0, 80));
+    expect(queued[0]?.task).toBe(WORDS);
+    expect(JSON.stringify(queued)).not.toContain("Already done");
+    expect(JSON.stringify(queued)).not.toContain(TOOLS.calculate);
+
+    // The job's turn is given all of it, line breaks and all.
+    const chat = await background.firstChat;
+    expect(chat.taskId).toBe(`queue:${queued[0]?.id ?? "missing"}`);
+    const task = chat.text;
+    expect(task).toBe(job?.task);
     expect(task.startsWith(`${WORDS}\n\nAlready done:\n`)).toBe(true);
     expect(task.endsWith(DONE_LINE_END)).toBe(true);
     // One line for the one call that ran, naming the tool and what it answered; the declined
@@ -390,6 +469,7 @@ describe("carry on", () => {
     // Answered without the model.
     expect(prompts).toHaveLength(1);
     expect(replies(events).at(-1)).toBe(CARRY_ON_CONFIRMATION);
+    await background.queue.dispose();
     await brain.dispose();
   });
 
