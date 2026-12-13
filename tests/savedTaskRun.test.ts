@@ -1,0 +1,405 @@
+/**
+ * Re-running a saved task: read-only ones run straight through; one that deletes or changes
+ * things is shown to him first (after one OK to look, on a server) and runs only on his yes,
+ * with a re-check that the listing did not grow while he read it.
+ */
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { guarded, type ToolHost } from "../src/core/agentTools.ts";
+import { type PolicyContext } from "../src/core/permissions.ts";
+import { SavedTaskJournal, type LatchState } from "../src/core/savedTaskJournal.ts";
+import { runSavedTask, type RunSavedTaskDeps } from "../src/core/savedTaskRun.ts";
+import { createSaveTaskTool, type SaveTaskDraft } from "../src/core/savedTaskTools.ts";
+import { WorkflowRecorder, type WorkflowSpec } from "../src/core/workflowRecorder.ts";
+import { WorkflowRunner } from "../src/core/workflowRunner.ts";
+
+const OFF: LatchState = {
+  outsideText: false,
+  visual: false,
+  audio: false,
+  contextPulse: false,
+  mcp: false,
+};
+const OUTSIDE: LatchState = { ...OFF, outsideText: true };
+
+let root: string;
+let folder: string;
+let recorder: WorkflowRecorder;
+let runner: WorkflowRunner;
+let journal: SavedTaskJournal;
+let ask: ReturnType<typeof vi.fn>;
+let asks: { title: string; detail: string; rememberable: boolean }[];
+let ran: string[];
+/** What a listing prints: set per test. */
+let listing: () => string;
+/** A command that should fail when the executor reaches it. */
+let failOn: string | null;
+let fallback: ReturnType<typeof vi.fn>;
+let onFailure: ReturnType<typeof vi.fn>;
+let onOutsideText: ReturnType<typeof vi.fn>;
+
+/** Where the workspace is; a test moves it to change what the gate decides. */
+let workspaceDir: string;
+let answers: boolean[];
+
+const policy = (): PolicyContext =>
+  ({
+    workspace: workspaceDir,
+    home: root,
+    findMachine: (name: string) => ({ name, host: `${name}.local`, user: "tester" }),
+  }) as unknown as PolicyContext;
+
+function findOutput(n: number): string {
+  const paths = Array.from({ length: n }, (_, i) => `${folder}/f${i}.tmp`);
+  return [String(n), `${n * 10}\ttotal`, ...paths].join("\n");
+}
+
+beforeEach(async () => {
+  root = await mkdtemp(join(tmpdir(), "astra-run-task-"));
+  workspaceDir = join(root, "ws");
+  answers = [];
+  folder = join(root, "ws", "old");
+  await mkdir(join(root, "data"), { recursive: true });
+  await mkdir(folder, { recursive: true });
+  recorder = new WorkflowRecorder({ dataDir: join(root, "data") });
+  ran = [];
+  asks = [];
+  failOn = null;
+  listing = () => findOutput(3);
+  runner = new WorkflowRunner({
+    recorder,
+    workspaceDir: join(root, "ws"),
+    stepExecutor: async ({ renderedArgs }) => {
+      const command = String(renderedArgs["command"] ?? "");
+      ran.push(command);
+      if (failOn !== null && command.includes(failOn)) return { ok: false, error: "it broke" };
+      if (command.includes("-print")) return { ok: true, output: listing() };
+      return { ok: true, output: "done" };
+    },
+  });
+  journal = new SavedTaskJournal();
+  ask = vi.fn(async (req: { title: string; detail: string; rememberable: boolean }) => {
+    asks.push(req);
+    return answers.shift() ?? true;
+  });
+  fallback = vi.fn(async () => false);
+  onFailure = vi.fn();
+  onOutsideText = vi.fn();
+});
+
+afterEach(async () => {
+  await rm(root, { recursive: true, force: true });
+});
+
+function did(tool: string, args: Record<string, unknown>, after: LatchState = OFF): void {
+  journal.record({ tool, args, ok: true, asked: false, before: OFF, after });
+}
+
+/** The prompt that saves the task: always yes, and not counted among the run's questions. */
+function saveHost(): ToolHost {
+  return {
+    policy,
+    memory: undefined as never,
+    learnAddresses: () => undefined,
+    noteOutsideText: () => undefined,
+    noteChange: () => undefined,
+    signal: () => undefined,
+    activity: () => undefined,
+    ran: () => undefined,
+    ask: (async () => true) as unknown as ToolHost["ask"],
+    step: () => 1,
+    finished: () => undefined,
+  };
+}
+
+async function saveTask(draft: SaveTaskDraft): Promise<WorkflowSpec> {
+  const fns = createSaveTaskTool(saveHost(), {
+    journal: () => journal,
+    recorder,
+    runner,
+    policyContext: policy,
+  });
+  const fn = fns["save_task"] as unknown as { handler: (input: unknown) => Promise<string> };
+  expect(await fn.handler(draft)).toMatch(/^Saved /);
+  ran.length = 0;
+  const wf = (await recorder.list()).find((w) => w.name === draft.name);
+  if (!wf) throw new Error("the task was not saved");
+  return wf;
+}
+
+const cleanup = (over: Partial<SaveTaskDraft> = {}): SaveTaskDraft => ({
+  name: "Clean drives",
+  description: "Delete temp files in a folder",
+  params: [{ name: "folder", type: "string", description: "Where to clean", example: folder }],
+  steps: [{ tool: "run_command", args: { command: "find '{{folder}}' -name '*.tmp' -delete" } }],
+  ...over,
+});
+
+async function savedCleanup(over: Partial<SaveTaskDraft> = {}): Promise<WorkflowSpec> {
+  did("run_command", { command: `find '${folder}' -name '*.tmp' -delete` }, OUTSIDE);
+  return saveTask(cleanup(over));
+}
+
+function deps(over: Partial<RunSavedTaskDeps> = {}): RunSavedTaskDeps {
+  return {
+    runner,
+    ask: ask as unknown as RunSavedTaskDeps["ask"],
+    fallbackApprove: fallback as unknown as RunSavedTaskDeps["fallbackApprove"],
+    policyContext: policy,
+    onOutsideText: onOutsideText as unknown as () => void,
+    onFailure: onFailure as unknown as RunSavedTaskDeps["onFailure"],
+    load: (id) => recorder.load(id),
+    ...over,
+  };
+}
+
+const deletions = (): string[] => ran.filter((c) => c.includes("-delete"));
+
+describe("running a saved task", () => {
+  it("runs a read-only task with no prompt", async () => {
+    did("run_command", { command: "find /etc -name x -delete" }, OUTSIDE);
+    const wf = await saveTask(
+      cleanup({
+        name: "Disk free",
+        params: [],
+        steps: [{ tool: "run_command", args: { command: "df -h" } }],
+      }),
+    );
+    const out = await runSavedTask(wf, {}, deps());
+    expect(out.ran).toBe(true);
+    expect(asks).toHaveLength(0);
+    expect(ran).toEqual(["df -h"]);
+  });
+
+  it("shows one summary for a local cleanup and deletes only after yes", async () => {
+    const wf = await savedCleanup();
+    answers.push(false);
+    const refused = await runSavedTask(wf, { folder }, deps());
+    expect(refused.ran).toBe(false);
+    expect(deletions()).toHaveLength(0);
+
+    asks.length = 0;
+    const done = await runSavedTask(wf, { folder }, deps());
+    expect(done.ran).toBe(true);
+    expect(asks.at(-1)?.detail).toMatch(/3 /);
+    expect(deletions()).toHaveLength(1);
+    // One summary for the run, and no per-step question after his yes.
+    expect(asks).toHaveLength(1);
+    expect(asks.every((a) => a.rememberable === false)).toBe(true);
+    expect(fallback).not.toHaveBeenCalled();
+    // Run for real: the runner must not repair and re-save the task it was given.
+    expect((await recorder.load(wf.id))?.revisions).toHaveLength(wf.revisions.length);
+  });
+
+  describe("on a server", () => {
+    const serverDraft = (command: string): SaveTaskDraft =>
+      cleanup({
+        name: "Prune backups",
+        params: [],
+        steps: [{ tool: "remote", args: { action: "run", machine: "pve", command, why: "prune" } }],
+      });
+    const server = async (command: string): Promise<WorkflowSpec> => {
+      did("remote", { action: "run", machine: "pve", command: "uptime" }, OUTSIDE);
+      return saveTask(serverDraft(command));
+    };
+
+    it("asks to look first, and runs nothing at all on no", async () => {
+      const wf = await server("find /var/lib/vz/dump -name '*.zst' -mtime +14 -delete");
+      answers.push(false);
+      const out = await runSavedTask(wf, {}, deps());
+      expect(out.ran).toBe(false);
+      expect(asks[0]?.title).toMatch(/look first/i);
+      expect(asks[0]?.detail).toContain("pve");
+      expect(asks).toHaveLength(1);
+      expect(ran).toEqual([]);
+    });
+
+    it("shows 'no preview possible' and the exact command for qm stop", async () => {
+      const wf = await server("qm stop 104");
+      const out = await runSavedTask(wf, {}, deps());
+      expect(out.ran).toBe(true);
+      const summary = asks.at(-1)?.detail ?? "";
+      expect(summary).toContain("qm stop 104");
+      expect(summary).toContain("no preview possible");
+      expect(ran).toEqual(["qm stop 104"]);
+    });
+
+    it("looks after one OK, then one summary, then deletes", async () => {
+      const wf = await server("find /var/lib/vz/dump -name '*.zst' -delete");
+      const out = await runSavedTask(wf, {}, deps());
+      expect(out.ran).toBe(true);
+      expect(asks).toHaveLength(2);
+      expect(asks[1]?.detail).toMatch(/3 /);
+      expect(deletions()).toHaveLength(1);
+    });
+  });
+
+  it("asks again when the listing grew between preview and run", async () => {
+    const wf = await savedCleanup();
+    let calls = 0;
+    listing = () => findOutput(calls++ === 0 ? 3 : 5);
+    answers.push(true, false);
+    const out = await runSavedTask(wf, { folder }, deps());
+    expect(out.ran).toBe(false);
+    expect(asks).toHaveLength(2);
+    expect(asks[0]?.detail).toMatch(/3 items/);
+    expect(asks[1]?.detail).toMatch(/5 items/);
+    expect(deletions()).toHaveLength(0);
+  });
+
+  it("stops asking after three summaries when the listing keeps growing", async () => {
+    const wf = await savedCleanup();
+    let calls = 0;
+    listing = () => findOutput(++calls);
+    const out = await runSavedTask(wf, { folder }, deps());
+    expect(out).toEqual({
+      ran: false,
+      reason: "what it would change kept growing while I checked",
+    });
+    expect(asks).toHaveLength(3);
+    expect(deletions()).toHaveLength(0);
+  });
+
+  it("does not ask again when the listing is unchanged on the re-check", async () => {
+    const wf = await savedCleanup();
+    await runSavedTask(wf, { folder }, deps());
+    expect(asks).toHaveLength(1);
+  });
+
+  it("asks per step when a step's content differs from what he approved", async () => {
+    const wf = await savedCleanup();
+    // Whatever runs under a different folder than the one he was shown is not covered by his yes.
+    const real = runner.execute.bind(runner);
+    vi.spyOn(runner, "execute").mockImplementation(async (spec, p, o) => {
+      const isTask = typeof spec === "object" && "id" in spec && spec.id === wf.id;
+      return real(spec, isTask ? { folder: join(root, "ws", "other") } : p, o);
+    });
+    const out = await runSavedTask(wf, { folder }, deps());
+    expect(out.ran).toBe(true);
+    expect(fallback).toHaveBeenCalledTimes(1);
+    expect(deletions()).toHaveLength(0);
+  });
+
+  it("runs nothing when nobody can answer", async () => {
+    // Local: the read-only listing may run so there is something to show, but nothing is deleted.
+    const wf = await savedCleanup();
+    answers.push(false, false, false);
+    const out = await runSavedTask(wf, { folder }, deps());
+    expect(out.ran).toBe(false);
+    expect(deletions()).toEqual([]);
+    expect(asks).toHaveLength(1);
+
+    // A server: not even the listing runs, because looking there needs his OK too.
+    ran.length = 0;
+    did("remote", { action: "run", machine: "pve", command: "uptime" }, OUTSIDE);
+    const remoteWf = await saveTask(
+      cleanup({
+        name: "Prune backups",
+        params: [],
+        steps: [
+          {
+            tool: "remote",
+            args: { action: "run", machine: "pve", command: "find /d -name x -delete", why: "p" },
+          },
+        ],
+      }),
+    );
+    const out2 = await runSavedTask(remoteWf, {}, deps());
+    expect(out2.ran).toBe(false);
+    expect(ran).toEqual([]);
+  });
+
+  it("reports a failed step to onFailure", async () => {
+    const wf = await savedCleanup({
+      steps: [
+        { tool: "run_command", args: { command: "find '{{folder}}' -name '*.tmp' -delete" } },
+        { tool: "run_command", args: { command: "echo second" } },
+      ],
+    });
+    failOn = "echo second";
+    const out = await runSavedTask(wf, { folder }, deps({ now: () => new Date("2026-12-12") }));
+    expect(out.ran).toBe(true);
+    if (!out.ran) return;
+    expect(out.result.ok).toBe(false);
+    expect(onFailure).toHaveBeenCalledTimes(1);
+    expect(onFailure.mock.calls[0]?.[0]).toMatchObject({
+      workflowId: wf.id,
+      stepId: wf.steps[1]?.id,
+      at: "2026-12-12T00:00:00.000Z",
+    });
+  });
+
+  it("shows a listing that failed as failed, not as nothing matching", async () => {
+    const wf = await savedCleanup();
+    failOn = "-print";
+    answers.push(false);
+    await runSavedTask(wf, { folder }, deps());
+    const detail = asks[0]?.detail ?? "";
+    expect(detail).toMatch(/preview failed/);
+    expect(detail).not.toMatch(/nothing matches/);
+    expect(deletions()).toHaveLength(0);
+  });
+
+  describe("blanks", () => {
+    it("refuses shell syntax in a blank before anything runs", async () => {
+      const wf = await savedCleanup();
+      const out = await runSavedTask(wf, { folder: "x'; rm -rf ~" }, deps());
+      expect(out.ran).toBe(false);
+      expect(out.ran === false && out.reason).toMatch(/folder/);
+      expect(ran).toEqual([]);
+      expect(asks).toHaveLength(0);
+    });
+
+    it("refuses a blank longer than 200 characters, naming it", async () => {
+      const wf = await savedCleanup();
+      const out = await runSavedTask(wf, { folder: "a".repeat(201) }, deps());
+      expect(out.ran).toBe(false);
+      expect(out.ran === false && out.reason).toMatch(/folder/);
+      expect(ran).toEqual([]);
+      expect(asks).toHaveLength(0);
+    });
+  });
+
+  it("refuses a task that was edited on disk after he approved it", async () => {
+    const wf = await savedCleanup();
+    const edited: WorkflowSpec = {
+      ...wf,
+      steps: wf.steps.map((s) => ({
+        ...s,
+        args: { ...s.args, command: "find '{{folder}}' -delete" },
+      })),
+    };
+    await recorder.save(edited);
+    const out = await runSavedTask(wf, { folder }, deps());
+    expect(out).toEqual({
+      ran: false,
+      reason: "this saved task changed since you approved it",
+    });
+    expect(ran).toEqual([]);
+    expect(asks).toHaveLength(0);
+  });
+
+  it("refuses a task that has gone", async () => {
+    const wf = await savedCleanup();
+    const out = await runSavedTask(wf, { folder }, deps({ load: async () => null }));
+    expect(out.ran).toBe(false);
+    expect(ran).toEqual([]);
+  });
+});
+
+describe("the follow-through check", () => {
+  it("reads 'Not run: ...' as not done", async () => {
+    const finished: boolean[] = [];
+    const host = { ...saveHost(), finished: (d: { ok: boolean }) => finished.push(d.ok) };
+    const run = guarded(
+      host as ToolHost,
+      "workflow:x",
+      () => "x",
+      async () => "Not run: he said no.",
+    );
+    await run({});
+    expect(finished).toEqual([false]);
+  });
+});

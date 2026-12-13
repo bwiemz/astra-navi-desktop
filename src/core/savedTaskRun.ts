@@ -1,0 +1,246 @@
+import type { ToolHost } from "./agentTools.ts";
+import type { PolicyContext } from "./permissions.ts";
+import {
+  buildPreviewWorkflow,
+  deriveStepPreview,
+  formatPreviewSummary,
+  runPreviewListings,
+  type ListingSummary,
+  type PreviewSummaryItem,
+} from "./savedTaskPreview.ts";
+import { isOfferableWorkflow } from "./savedTasks.ts";
+import type { WorkflowSpec } from "./workflowRecorder.ts";
+import {
+  approveStepForKeys,
+  type ExecuteWorkflowOptions,
+  type StepApprovalFn,
+  type WorkflowExecutionResult,
+  type WorkflowRunner,
+} from "./workflowRunner.ts";
+
+/*
+ * Running a saved task again. He said that when one deletes or changes things she must show
+ * what it would do first and wait for his OK, and that for a server she asks before even
+ * looking. So: a task that only reads runs straight through; otherwise she asks to look
+ * (servers), runs the read-only listings made from the commands themselves, shows one
+ * summary, and runs only on his yes. The listings are run again after his yes: if what the
+ * task would change grew while he read, he is asked again, up to a few times, then it stops.
+ */
+
+/** One failed run of a saved task, handed on so a later step can offer to repair it. */
+export interface SavedTaskFailure {
+  workflowId: string;
+  stepId: string | null;
+  reason: string;
+  at: string;
+}
+
+export interface RunSavedTaskDeps {
+  runner: WorkflowRunner;
+  /** Puts a question to him; false when he says no or nobody can answer. */
+  ask: ToolHost["ask"];
+  /** Asked about any step he was not shown a summary of, as every other workflow does. */
+  fallbackApprove: StepApprovalFn;
+  policyContext: () => PolicyContext;
+  onOutsideText: () => void;
+  onVisualTaint?: ExecuteWorkflowOptions["onVisualTaint"];
+  onFailure?: (failure: SavedTaskFailure) => void;
+  dryRun?: boolean;
+  /** Reads the task again, so what runs is what is on disk now, not what was listed earlier. */
+  load: (id: string) => Promise<WorkflowSpec | null>;
+  now?: () => Date;
+}
+
+export type SavedTaskRunResult =
+  { ran: true; result: WorkflowExecutionResult } | { ran: false; reason: string };
+
+/** The longest text a blank may hold when the task runs. */
+const MAX_BLANK_CHARS = 200;
+/** How many times he is shown a summary before she gives up on a listing that keeps growing. */
+const MAX_SUMMARIES = 3;
+
+const notRun = (reason: string): SavedTaskRunResult => ({ ran: false, reason });
+
+/** What one look at the task's changing steps found, for the summary and the re-check. */
+interface Look {
+  items: PreviewSummaryItem[];
+  failures: { stepId: string; text: string }[];
+}
+
+function summaryOf(look: Look): Map<string, ListingSummary | "failed"> {
+  const out = new Map<string, ListingSummary | "failed">();
+  for (const item of look.items) if (item.preview !== "none") out.set(item.stepId, item.preview);
+  for (const f of look.failures) out.set(f.stepId, "failed");
+  return out;
+}
+
+/** True when anything he would be shown now is larger than, or a different kind of answer from, what he saw. */
+function grewSince(before: Look, after: Look): boolean {
+  const was = summaryOf(before);
+  for (const [stepId, now] of summaryOf(after)) {
+    const then = was.get(stepId);
+    if (then === undefined) continue;
+    if (then === "failed" || now === "failed") {
+      if (then !== now) return true;
+      continue;
+    }
+    if (now.lines > then.lines) return true;
+    if (now.totalBytes !== null && then.totalBytes !== null && now.totalBytes > then.totalBytes) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function blankTooLong(wf: WorkflowSpec, params: Readonly<Record<string, unknown>>): string | null {
+  for (const p of wf.params) {
+    if (p.type !== "string") continue;
+    const value = Object.hasOwn(params, p.name) ? params[p.name] : p.defaultValue;
+    if (typeof value === "string" && value.length > MAX_BLANK_CHARS) {
+      return `the blank "${p.name}" is longer than ${MAX_BLANK_CHARS} characters`;
+    }
+  }
+  return null;
+}
+
+/**
+ * Runs a saved task as he approved it. `listed` only names the task: it is read again from
+ * disk and must still be exactly what he approved, and that one copy is what is previewed
+ * and run. Nothing runs, listings included, until he has said yes to what would run.
+ */
+export async function runSavedTask(
+  listed: WorkflowSpec,
+  params: Readonly<Record<string, unknown>>,
+  deps: RunSavedTaskDeps,
+): Promise<SavedTaskRunResult> {
+  const given = params ?? {};
+  const wf = await deps.load(listed.id).catch(() => null);
+  if (!wf || !wf.savedTask || !isOfferableWorkflow(wf)) {
+    return notRun("this saved task changed since you approved it");
+  }
+  const tooLong = blankTooLong(wf, given);
+  if (tooLong) return notRun(tooLong);
+
+  // Checks every blank against its pattern before anything runs, and says what each step does.
+  const policy = { policyContext: deps.policyContext };
+  let plan: Awaited<ReturnType<WorkflowRunner["previewSpec"]>>;
+  try {
+    plan = await deps.runner.previewSpec(wf, given, policy);
+  } catch (err) {
+    return notRun(err instanceof Error ? err.message : String(err));
+  }
+
+  const asking = plan.steps.filter((s) => s.ok && s.decision === "ask");
+  const taskKeys = asking.flatMap((s) => (s.approvalKey ? [s.approvalKey] : []));
+  const exactOf = new Map(plan.steps.map((s) => [s.stepId, s.exactAction ?? s.stepId]));
+  const execute = async (): Promise<SavedTaskRunResult> => {
+    // No repair: a patched step would run unseen and re-save the task under a new digest.
+    const result = await deps.runner.execute(wf, given, {
+      approveStep: approveStepForKeys(taskKeys, deps.fallbackApprove),
+      policyContext: deps.policyContext,
+      onOutsideText: deps.onOutsideText,
+      ...(deps.onVisualTaint ? { onVisualTaint: deps.onVisualTaint } : {}),
+      ...(deps.dryRun !== undefined ? { dryRun: deps.dryRun } : {}),
+      noRepair: true,
+    });
+    if (!result.ok) {
+      const failed = result.stepResults.find((r) => !r.ok);
+      deps.onFailure?.({
+        workflowId: wf.id,
+        stepId: failed?.stepId ?? null,
+        reason: result.reason ?? failed?.reason ?? `Workflow "${wf.id}" failed.`,
+        at: (deps.now?.() ?? new Date()).toISOString(),
+      });
+    }
+    return { ran: true, result };
+  };
+
+  if (asking.length === 0) return execute();
+
+  const changing = wf.steps.filter((s) => deriveStepPreview(s) !== null);
+  const preview = buildPreviewWorkflow(wf);
+  let previewPlan: typeof plan | null = null;
+  if (preview.spec.steps.length > 0) {
+    try {
+      previewPlan = await deps.runner.previewSpec(preview.spec, given, policy);
+    } catch (err) {
+      return notRun(err instanceof Error ? err.message : String(err));
+    }
+  }
+  // Listings that would ask, and read-only steps that ask: looking first covers both.
+  const lookSteps = (previewPlan?.steps ?? []).filter((s) => s.ok && s.decision === "ask");
+  const lookKeys = lookSteps.flatMap((s) => (s.approvalKey ? [s.approvalKey] : []));
+  const lookActions = [
+    ...lookSteps.map((s) => s.exactAction ?? s.stepId),
+    ...asking
+      .filter((s) => changing.every((c) => c.id !== s.stepId))
+      .map((s) => exactOf.get(s.stepId) ?? s.stepId),
+  ];
+  if (lookActions.length > 0) {
+    const yes = await deps.ask({
+      title: "Let Astra look first?",
+      detail: ["To check this task she would run:", ...lookActions.map((a) => `- ${a}`)].join("\n"),
+      note: null,
+      sensitive: false,
+      rememberable: false,
+      risk: "read-only",
+    });
+    if (!yes) return notRun("you did not want me to look first");
+  }
+  if (changing.length === 0) return execute();
+
+  const look = async (): Promise<Look> => {
+    const outcomes = await runPreviewListings({
+      runner: deps.runner,
+      task: wf,
+      preview,
+      params: given,
+      policyContext: deps.policyContext,
+      approveStep: approveStepForKeys(lookKeys, async () => false),
+    });
+    const items: PreviewSummaryItem[] = [];
+    const failures: Look["failures"] = [];
+    for (const step of changing) {
+      const exactAction = exactOf.get(step.id) ?? step.tool ?? step.id;
+      const outcome = outcomes.find((o) => o.taskStepId === step.id);
+      if (deriveStepPreview(step)?.kind === "none" || !outcome) {
+        items.push({ stepId: step.id, exactAction, preview: "none" });
+      } else if (outcome.ok) {
+        items.push({ stepId: step.id, exactAction, preview: outcome.summary });
+      } else {
+        failures.push({
+          stepId: step.id,
+          text: `- ${exactAction}\n  the preview failed (${outcome.reason}), so what it would change is not known`,
+        });
+      }
+    }
+    return { items, failures };
+  };
+
+  let shown = await look();
+  for (let prompts = 0; ; prompts += 1) {
+    if (prompts >= MAX_SUMMARIES) {
+      return notRun("what it would change kept growing while I checked");
+    }
+    const detail = [
+      shown.items.length > 0
+        ? formatPreviewSummary(wf.name, shown.items)
+        : `Running "${wf.name}" would change things. Nothing has been changed yet.`,
+      ...shown.failures.map((f) => `\n${f.text}`),
+    ].join("\n");
+    const yes = await deps.ask({
+      title: `Run "${wf.name}"?`,
+      detail,
+      note: null,
+      sensitive: false,
+      rememberable: false,
+      risk: "modify",
+    });
+    if (!yes) return notRun("you did not say yes to what it would do");
+    // Look again now that he has said yes: it may have grown while he was reading.
+    const again = await look();
+    if (!grewSince(shown, again)) break;
+    shown = again;
+  }
+  return execute();
+}

@@ -117,6 +117,7 @@ import type { CompiledSkillStore } from "./skillCompiler.ts";
 import type { SkillMdLoader } from "./skillMdLoader.ts";
 import type { SnapshotUndoManager } from "./snapshotUndo.ts";
 import { ToolRouter, type CompiledWorkflowRouteDescriptor } from "./toolRouter.ts";
+import { runSavedTask, type SavedTaskFailure } from "./savedTaskRun.ts";
 import { isOfferableWorkflow } from "./savedTasks.ts";
 import { WorkflowRecorder } from "./workflowRecorder.ts";
 import { WorkflowRunner } from "./workflowRunner.ts";
@@ -276,6 +277,8 @@ export interface BrainDeps {
   compiledSkills?: CompiledSkillStore;
   /** Workflow recorder providing ratified deterministic workflows for `workflow:*` tools. */
   workflowRecorder?: WorkflowRecorder | (() => WorkflowRecorder | undefined);
+  /** Told when a saved task fails on a step, so a later step can offer to repair it. */
+  onSavedTaskFailure?: (failure: SavedTaskFailure) => void;
   /** Workflow runner executing ratified `skill:*` and `workflow:*` tools. */
   workflowRunner?: WorkflowRunner | (() => WorkflowRunner | undefined);
   /** Strict-priority semantic UI resolver (OS API -> connector/MCP -> accessibility -> screenshot). */
@@ -4513,6 +4516,27 @@ export class Brain {
               host.noteOutsideText();
             }
             try {
+              if (wf.savedTask) {
+                // A task he saved: look first, one OK, re-check, then run (see savedTaskRun.ts).
+                const run = await runSavedTask(wf, input ?? {}, {
+                  runner: activeRunner,
+                  ask: (request) => host.ask(request),
+                  fallbackApprove: makeApproveStep(wf.name),
+                  policyContext: () => host.policy(),
+                  onOutsideText: () => host.noteOutsideText(),
+                  onVisualTaint: (seen) => host.noteVisualTaint?.(seen),
+                  ...(this.deps.onSavedTaskFailure
+                    ? { onFailure: this.deps.onSavedTaskFailure }
+                    : {}),
+                  dryRun: Boolean(host.dryRun),
+                  load: (id) => wfRec.load(id),
+                });
+                if (!run.ran) return `Not run: ${run.reason}`;
+                if (!run.result.ok) {
+                  return `That failed: ${run.result.reason ?? `Workflow "${wf.id}" failed.`}`;
+                }
+                return JSON.stringify(run.result);
+              }
               const res = await activeRunner.execute(wf.id, input ?? {}, {
                 dryRun: Boolean(host.dryRun),
                 approveStep: makeApproveStep(wf.name),

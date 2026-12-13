@@ -1,7 +1,8 @@
 import { TOOLS } from "./permissions.ts";
 import { callChangedSomething } from "./savedTaskJournal.ts";
 import { isReadOnlyCommand } from "./shell.ts";
-import type { ExecuteWorkflowOptions } from "./workflowRunner.ts";
+import type { ExecuteWorkflowOptions, StepApprovalFn, WorkflowRunner } from "./workflowRunner.ts";
+import type { PolicyContext } from "./permissions.ts";
 import {
   computeWorkflowDigest,
   WorkflowStepSchema,
@@ -433,4 +434,68 @@ export function formatPreviewSummary(
     if (lines > firstLines.length) out.push(`    ... and ${lines - firstLines.length} more`);
   }
   return out.join("\n");
+}
+
+/** What one listing of a preview run came to: what it found, or why it did not run. */
+export type ListingOutcome =
+  | { ok: true; previewStepId: string; taskStepId: string; summary: ListingSummary }
+  | { ok: false; previewStepId: string; taskStepId: string; reason: string };
+
+/**
+ * Runs a preview spec made by `buildPreviewWorkflow` and says, for each listing in it, what
+ * it found. A listing that failed, was refused, or never ran (the run stopped, or threw) is
+ * reported as failed with the reason: never as a listing that found nothing. `approveStep`
+ * decides which listings may ask-and-run; pass one that allows only what he agreed to look at.
+ */
+export async function runPreviewListings(args: {
+  runner: WorkflowRunner;
+  task: WorkflowSpec;
+  preview: { spec: WorkflowSpec; previewOf: ReadonlyMap<string, string> };
+  params: Readonly<Record<string, unknown>>;
+  policyContext: () => PolicyContext;
+  approveStep: StepApprovalFn;
+  maxLines?: number;
+}): Promise<ListingOutcome[]> {
+  const { runner, task, preview, params } = args;
+  const { spec, previewOf } = preview;
+  if (spec.steps.length === 0) return [];
+  const taskIdOf = (id: string): string => previewOf.get(id) ?? id;
+  let result: Awaited<ReturnType<WorkflowRunner["execute"]>>;
+  try {
+    result = await runner.execute(spec, params, {
+      ...PREVIEW_RUN_OPTIONS,
+      approveStep: args.approveStep,
+      policyContext: args.policyContext,
+    });
+  } catch (err) {
+    const reason = `the preview could not be run (${err instanceof Error ? err.message : String(err)})`;
+    return spec.steps.map((ps) => ({
+      ok: false,
+      previewStepId: ps.id,
+      taskStepId: taskIdOf(ps.id),
+      reason,
+    }));
+  }
+  const outcomes: ListingOutcome[] = [];
+  for (const ps of spec.steps) {
+    const taskStepId = taskIdOf(ps.id);
+    const ran = result.stepResults.find((r) => r.stepId === ps.id);
+    if (!ran || !ran.ok) {
+      outcomes.push({
+        ok: false,
+        previewStepId: ps.id,
+        taskStepId,
+        reason: ran?.reason ?? result.reason ?? "no answer",
+      });
+      continue;
+    }
+    const original = task.steps.find((x) => x.id === taskStepId);
+    const derived = original ? deriveStepPreview(original) : null;
+    const summary = await summarizeListing(ran.output ?? "", {
+      format: derived?.kind === "listing" ? derived.format : "dry-run",
+      ...(args.maxLines !== undefined ? { maxLines: args.maxLines } : {}),
+    });
+    outcomes.push({ ok: true, previewStepId: ps.id, taskStepId, summary });
+  }
+  return outcomes;
 }

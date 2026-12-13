@@ -8,8 +8,7 @@ import {
   buildPreviewWorkflow,
   deriveStepPreview,
   formatPreviewSummary,
-  PREVIEW_RUN_OPTIONS,
-  summarizeListing,
+  runPreviewListings,
   type PreviewSummaryItem,
 } from "./savedTaskPreview.ts";
 import { OWN_MACHINE_TOOLS, SAVED_TASK_PARAM_PATTERN, withSavedTaskMarker } from "./savedTasks.ts";
@@ -376,39 +375,26 @@ async function runListings(
     }
   }
   if (spec.steps.length > 0) {
-    try {
-      const asks = await deps.runner.previewSpec(spec, values, {
-        policyContext: deps.policyContext,
-      });
-      const result = await deps.runner.execute(spec, values, {
-        ...PREVIEW_RUN_OPTIONS,
-        approveStep: async () => false,
-        policyContext: deps.policyContext,
-      });
-      for (const [idx, ps] of spec.steps.entries()) {
-        const taskStepId = previewOf.get(ps.id) ?? ps.id;
-        const exactAction = exactOf.get(taskStepId) ?? taskStepId;
-        const ran = result.stepResults.find((r) => r.stepId === ps.id);
-        if (asks.steps[idx]?.decision === "ask") {
-          notes.push(`${exactAction}: not run: looking there needs your OK`);
-        } else if (!ran || !ran.ok) {
-          notes.push(
-            `${exactAction}: the preview failed (${ran?.reason ?? result.reason ?? "no answer"})`,
-          );
-        } else {
-          const output = ran.output ?? "";
-          const original = wf.steps.find((x) => x.id === taskStepId);
-          const derived = original ? deriveStepPreview(original) : null;
-          const summary = await summarizeListing(output, {
-            format: derived?.kind === "listing" ? derived.format : "dry-run",
-          });
-          items.push({ stepId: taskStepId, exactAction, preview: summary });
-        }
+    const asks = await deps.runner
+      .previewSpec(spec, values, { policyContext: deps.policyContext })
+      .catch(() => null);
+    const outcomes = await runPreviewListings({
+      runner: deps.runner,
+      task: wf,
+      preview: { spec, previewOf },
+      params: values,
+      policyContext: deps.policyContext,
+      approveStep: async () => false,
+    });
+    for (const [idx, outcome] of outcomes.entries()) {
+      const exactAction = exactOf.get(outcome.taskStepId) ?? outcome.taskStepId;
+      if (asks?.steps[idx]?.decision === "ask") {
+        notes.push(`${exactAction}: not run: looking there needs your OK`);
+      } else if (!outcome.ok) {
+        notes.push(`${exactAction}: the preview failed (${outcome.reason})`);
+      } else {
+        items.push({ stepId: outcome.taskStepId, exactAction, preview: outcome.summary });
       }
-    } catch (err) {
-      notes.push(
-        `the preview could not be run (${err instanceof Error ? err.message : String(err)})`,
-      );
     }
   }
   const out: string[] = [];
