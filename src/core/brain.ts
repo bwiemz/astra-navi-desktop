@@ -3523,6 +3523,23 @@ export class Brain {
           this.replyHasText = true;
           this.replyText += line;
           deps.emit({ type: "text", delta: line });
+          // The model's own record of the conversation gets it too, so that when he answers
+          // "yes" she knows what she asked, and the saved conversation carries it.
+          try {
+            const history = deps.engine.getHistory();
+            const last = history.at(-1);
+            if (last?.type === "model") {
+              const parts = last.response;
+              const tail = parts.at(-1);
+              const response =
+                typeof tail === "string"
+                  ? [...parts.slice(0, -1), `${tail}${line}`]
+                  : [...parts, line.trimStart()];
+              deps.engine.setHistory([...history.slice(0, -1), { ...last, response }]);
+            }
+          } catch (error) {
+            console.warn("[brain] could not put the offer into the conversation:", error);
+          }
           this.savedTasks.markOffered();
           this.saveOfferPending = true;
         }

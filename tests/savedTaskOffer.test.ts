@@ -6,6 +6,7 @@
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { ChatHistoryItem } from "node-llama-cpp";
 import { afterEach, describe, expect, it } from "vitest";
 import { Brain } from "../src/core/brain.ts";
 import type { BrainEvent } from "../src/shared/ipc.ts";
@@ -130,6 +131,8 @@ interface Harness {
   brain: Brain;
   events: BrainEvent[];
   offeredPerTurn: string[][];
+  historyAtPrompt: unknown[][];
+  history: () => ChatHistoryItem[];
   text: () => string;
   config: ConfigStore;
 }
@@ -173,6 +176,8 @@ async function harness(
   });
   const events: BrainEvent[] = [];
   const offeredPerTurn: string[][] = [];
+  const historyAtPrompt: unknown[][] = [];
+  let history: ChatHistoryItem[] = [];
   let turn = 0;
   const session = {
     prompt: async (
@@ -184,13 +189,32 @@ async function harness(
     ) => {
       turn += 1;
       offeredPerTurn.push(Object.keys(opts.functions));
-      await script(turn, { fns: opts.functions, say: (s) => opts.onTextChunk?.(s) });
+      historyAtPrompt.push([...history]);
+      let said = "";
+      await script(turn, {
+        fns: opts.functions,
+        say: (s) => {
+          said += s;
+          opts.onTextChunk?.(s);
+        },
+      });
+      history = [
+        ...history,
+        { type: "user", text: "his message" },
+        { type: "model", response: said ? [said] : [] },
+      ];
       return "";
     },
     decide: async () => ({ claimed: { value: 0 } }),
   };
   const engine = new Proxy(
-    { getHistory: () => [], session: () => Promise.resolve(session) } as Record<string, unknown>,
+    {
+      getHistory: () => history,
+      setHistory: (items: ChatHistoryItem[]) => {
+        history = items;
+      },
+      session: () => Promise.resolve(session),
+    } as Record<string, unknown>,
     {
       get: (target, key: string) =>
         key === "then" ? undefined : (target[key] ?? ((): undefined => undefined)),
@@ -224,6 +248,8 @@ async function harness(
     brain,
     events,
     offeredPerTurn,
+    historyAtPrompt,
+    history: () => history,
     config,
     text: () =>
       events
@@ -262,6 +288,25 @@ describe("Brain ends the reply with the offer", () => {
     expect(h.offeredPerTurn[2]).not.toContain("save_task");
     // And exactly once: the later replies carry no offer.
     expect(h.text().match(/one step\./g)).toHaveLength(1);
+  });
+
+  it("puts the offer into the history the model holds, so his yes has something to answer", async () => {
+    const h = await harness(async (turn, { fns, say }) => {
+      if (turn === 1) {
+        await threeCalls(fns);
+        say("Tidied up, Captain.");
+      } else say("Saving.");
+    });
+    h.brain.send("tidy the workspace");
+    await h.brain.whenIdle();
+    const last = h.history().at(-1);
+    expect(last?.type).toBe("model");
+    const said =
+      last?.type === "model" ? last.response.filter((p) => typeof p === "string").join("") : "";
+    expect(said).toBe(`Tidied up, Captain.\n\n${SAVE_OFFER_LINES.en}`);
+    h.brain.send("yes, save it");
+    await h.brain.whenIdle();
+    expect(JSON.stringify(h.historyAtPrompt[1])).toContain("so next time it's one step.");
   });
 
   it("offers in Japanese in a Japanese conversation", async () => {
