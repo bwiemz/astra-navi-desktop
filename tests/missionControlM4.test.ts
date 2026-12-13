@@ -685,13 +685,13 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
       createMissionControlIpc,
     } = await import("../src/main/missionControlIpc.ts");
 
-    const taskCalls: Array<{ task: string; jobId: string }> = [];
+    const taskCalls: Array<{ task: string; jobId: string; words: string }> = [];
     attachMissionControlRuntime({
       workspaces,
       agentQueue,
       workflows: null,
-      runTask: async (task, _signal, jobId) => {
-        taskCalls.push({ task, jobId });
+      runTask: async (task, _signal, jobId, _onOutsideText, words) => {
+        taskCalls.push({ task, jobId, words });
         if (task === "fail-me") throw new Error("Simulated task failure");
         return `completed:${task}`;
       },
@@ -764,9 +764,10 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
     expect(okJob?.output).toBe("completed:summarize repo");
     expect(failJob?.state).toBe("failed");
     expect(failJob?.error).toContain("Simulated task failure");
+    // No window control sends a task here, so nothing vouches that he typed it (G13 C5).
     expect(taskCalls).toEqual([
-      { task: "summarize repo", jobId: "q-task-ok" },
-      { task: "fail-me", jobId: "q-task-fail" },
+      { task: "summarize repo", jobId: "q-task-ok", words: "not-his" },
+      { task: "fail-me", jobId: "q-task-fail", words: "not-his" },
     ]);
 
     // 3. req.task without runTask fails closed without enqueueing a stuck placeholder

@@ -896,6 +896,11 @@ function offersNoTools(message: QueuedMessage): boolean {
   );
 }
 
+/** Whether this is a background job's turn (`queue`, or `queue:<job id>`). */
+function isQueuedTurn(message: QueuedMessage): boolean {
+  return /^queue(?::|$)/.test(message.taskId ?? "");
+}
+
 /** True for built-in tools eligible for monotonically additive prefix pinning (strictly excludes `mcp:*`, `plugin:*`, `skill:*`, `workflow:*`). */
 function isBuiltinToolName(name: string): boolean {
   return (
@@ -1041,6 +1046,8 @@ export class Brain {
   private sent = 0;
   /** Background jobs "carry on" started, by job id, until each ends: his words and what his turn had read. */
   private readonly continuations = new Map<string, { ownerWords: string; taint: TaintSnapshot }>();
+  /** His words in background jobs he typed himself, by job id, until each ends (`noteJobWords`). */
+  private readonly jobWords = new Map<string, string>();
   /** How many tools that do something lasting ran in the reply being written. */
   private actionsRun = 0;
   /** What her tools did in the reply being written, for her journal. */
@@ -2251,6 +2258,7 @@ export class Brain {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.jobWords.clear();
     this.makingRoom?.abort();
     this.interrupt();
     await this.whenIdle(); // lets the interrupted reply save what it had
@@ -2670,13 +2678,11 @@ export class Brain {
       !message.emptyRetry &&
       !message.omniAudio
     ) {
-      // A queued background job's text is written by a planner, not said by him. A job "carry
-      // on" started brings his words along (kept here, never taken from the message), so they
-      // count as his even after a new conversation has forgotten them; once is enough.
-      const queued = /^queue(?::|$)/.test(message.taskId ?? "");
-      const ownWords = queued
-        ? (this.continuationOf(message)?.ownerWords ?? "")
-        : ownerWordsOf(message.text);
+      // A queued background job's text counts as his only when the code that queued it says he
+      // typed it, or a job "carry on" started brings his words along: kept here, never taken
+      // from the message, they count even after a new conversation has forgotten them; once is enough.
+      const queued = isQueuedTurn(message);
+      const ownWords = queued ? this.queuedWordsOf(message) : ownerWordsOf(message.text);
       if (ownWords.length > 0 && !(queued && this.ownerWordsThisConversation.includes(ownWords))) {
         this.ownerWordsThisConversation = [...this.ownerWordsThisConversation, ownWords].slice(
           -OWNER_MESSAGES_KEPT,
@@ -2729,9 +2735,12 @@ export class Brain {
     // Only what the user wrote can vouch for a web address; an event's text cannot, nor can
     // what was done in the text of a job "carry on" started: only his words in it. Nor can
     // what rides along with his words (what was under his pointer, what she was saying when
-    // he cut in, a dropped file's text): an address there is read only once he says yes.
+    // he cut in, a dropped file's text): an address there is read only once he says yes. A
+    // queued job's text vouches only as `queuedWordsOf` allows, whoever wrote it.
     if (!message.event) {
-      const vouched = this.continuationOf(message)?.ownerWords ?? ownerWordsOf(message.text);
+      const vouched = isQueuedTurn(message)
+        ? this.queuedWordsOf(message)
+        : ownerWordsOf(message.text);
       for (const url of vouched.match(/https?:\/\/[^\s<>"')\]]+/gi) ?? []) {
         this.learnAddress(url);
       }
@@ -5632,6 +5641,32 @@ export class Brain {
     const taskId = message.taskId;
     if (!taskId?.startsWith("queue:")) return undefined;
     return this.continuations.get(taskId.slice("queue:".length));
+  }
+
+  /**
+   * A background job he typed himself is about to run (the daemon says so, from how it was
+   * queued): its words count as his in its turns, corrections included, until `forgetJobWords`.
+   * Nothing a message carries can do this.
+   */
+  noteJobWords(jobId: string, task: string): void {
+    const words = ownerWordsOf(task);
+    if (words.length > 0) this.jobWords.set(jobId, words);
+  }
+
+  /** The job has ended, however it ended: its words count for nothing from now on. */
+  forgetJobWords(jobId: string): void {
+    this.jobWords.delete(jobId);
+  }
+
+  /** His words in a background job's turn: what "carry on" kept, else a job he typed; else none. */
+  private queuedWordsOf(message: QueuedMessage): string {
+    const taskId = message.taskId ?? "";
+    if (!taskId.startsWith("queue:")) return "";
+    return (
+      this.continuationOf(message)?.ownerWords ??
+      this.jobWords.get(taskId.slice("queue:".length)) ??
+      ""
+    );
   }
 
   /** A job "carry on" started has ended: she is told how a finished or failed one went. */
