@@ -31,6 +31,11 @@ import type {
   MicDevicePreference,
   MicHotplugState,
 } from "../shared/nativeVoiceIpc.ts";
+import type {
+  StageReachGeometry,
+  StageUiOpenState,
+  StageWorkPresence,
+} from "../shared/workPresence.ts";
 
 const bridge: AichanBridge = {
   ready: () => ipcRenderer.invoke("app:ready") as Promise<AppState>,
@@ -245,6 +250,14 @@ const bridge: AichanBridge = {
       (_event, payload: { activeCount: number; reason?: string }) => listener(payload),
     );
   },
+  onWorkPresence: (listener) => {
+    ipcRenderer.on("stage:work-presence", (_event, msg: StageWorkPresence) => listener(msg));
+  },
+  reportWorkPresenceReady: (targetId: string) =>
+    ipcRenderer.send("stage:work-presence-ready", { targetId }),
+  reportReachGeometry: (geometry: StageReachGeometry) =>
+    ipcRenderer.send("stage:reach-geometry", geometry),
+  reportUiOpenState: (state: StageUiOpenState) => ipcRenderer.send("stage:ui-open-state", state),
 };
 
 contextBridge.exposeInMainWorld("aichan", bridge);

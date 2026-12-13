@@ -35,6 +35,12 @@ import type {
 } from "../shared/ipc.ts";
 import { detectMotionClipFormat } from "../shared/avatarMotion.ts";
 import { clampModelFraming } from "../shared/spatialStage.ts";
+import {
+  parseStageReachGeometry,
+  parseStageUiOpenState,
+  type StageReachGeometry,
+  type StageUiOpenState,
+} from "../shared/workPresence.ts";
 import type { VoiceController } from "./voiceControl.ts";
 import { sanitizeExternalOpenUrl } from "./windowSecurity.ts";
 
@@ -89,6 +95,10 @@ export interface DesktopIpcDeps {
     | Promise<{ ok: boolean; revokedCount: number; activeCount: number; elapsedMs: number }>
     | { ok: boolean; revokedCount: number; activeCount: number; elapsedMs: number };
   missionAction?(action: "pause" | "resume" | "cancel", missionId: string): Promise<void>;
+  /** Work presence: her hand is in place, her arm geometry, and what of her window is open. */
+  onWorkPresenceReady?(targetId: string): void;
+  onReachGeometry?(geometry: StageReachGeometry): void;
+  onUiOpenState?(state: StageUiOpenState): void;
   openSettings(): void;
   importModel(): Promise<void>;
   importModelFile?(
@@ -422,6 +432,23 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
     void Promise.resolve(deps.setLiveSubtitlesEnabled?.(enabled)).catch((error: unknown) =>
       console.warn("[stage] live-subtitles update failed:", error),
     );
+  });
+  // Work presence: geometry and booleans only; anything that does not parse is dropped.
+  ipcMain.on("stage:work-presence-ready", (event, raw: unknown) => {
+    if (!fromMainWindow(event) || typeof raw !== "object" || raw === null) return;
+    const { targetId } = raw as { targetId?: unknown };
+    if (typeof targetId !== "string" || targetId.length === 0 || targetId.length > 64) return;
+    deps.onWorkPresenceReady?.(targetId);
+  });
+  ipcMain.on("stage:reach-geometry", (event, raw: unknown) => {
+    if (!fromMainWindow(event)) return;
+    const geometry = parseStageReachGeometry(raw);
+    if (geometry) deps.onReachGeometry?.(geometry);
+  });
+  ipcMain.on("stage:ui-open-state", (event, raw: unknown) => {
+    if (!fromMainWindow(event)) return;
+    const state = parseStageUiOpenState(raw);
+    if (state) deps.onUiOpenState?.(state);
   });
   ipcMain.handle("chat:clear-context-taint", async (event): Promise<{ cleared: boolean }> => {
     if (!fromMainWindow(event)) throw new Error("Not allowed from here.");

@@ -31,6 +31,7 @@ import type {
   PerchStatus,
   PerchTelemetry,
 } from "./windowPerching.ts";
+import type { StageReachGeometry, StageUiOpenState, StageWorkPresence } from "./workPresence.ts";
 import type {
   TacticalCalloutView,
   TacticalGameId,
@@ -816,6 +817,14 @@ export interface AichanBridge {
   }>;
   /** Receives live active scoped grant count updates for the `#status-pill` shield dot (`SA-5b`). */
   onGrantsChanged?(listener: (payload: { activeCount: number; reason?: string }) => void): void;
+  /** Where she is in going to her work and back (geometry and enums only). */
+  onWorkPresence?(listener: (msg: StageWorkPresence) => void): void;
+  /** Her hand is in place for the work target `targetId`. */
+  reportWorkPresenceReady?(targetId: string): void;
+  /** Her shoulders and arm reach on the canvas, after a model load or framing change. */
+  reportReachGeometry?(geometry: StageReachGeometry): void;
+  /** Whether her ask box, log and reply balloon are open, on every change. */
+  reportUiOpenState?(state: StageUiOpenState): void;
 }
 
 export interface MainWindowClickThroughInput {

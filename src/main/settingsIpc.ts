@@ -1746,7 +1746,8 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       patch.lowPowerStage !== undefined ||
       patch.webcamPresence !== undefined ||
       patch.hologramMode !== undefined ||
-      patch.windowPerching !== undefined
+      patch.windowPerching !== undefined ||
+      patch.goWhereSheWorks !== undefined
     ) {
       deps.applyStageOptions?.();
     }

@@ -1,0 +1,771 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  WorkPresenceController,
+  watchTurnEnd,
+  type WorkPresenceDeps,
+} from "../src/main/workPresence.ts";
+import type { BrainEvent } from "../src/shared/ipc.ts";
+import type { PerchDisplay, PerchPauseReason, PerchRect } from "../src/shared/windowPerching.ts";
+import type {
+  PresenceRect,
+  StageReachGeometry,
+  StageUiOpenState,
+  StageWorkPresence,
+  WorkTarget,
+  WorkTargetReply,
+} from "../src/shared/workPresence.ts";
+import { placeForTarget, type WorkPlacement } from "../src/shared/workPresenceGeometry.ts";
+
+const STAGE = { width: 280, height: 430 };
+const REACH: StageReachGeometry = {
+  canvas: { width: 280, height: 430 },
+  leftShoulder: { x: 100, y: 200 },
+  rightShoulder: { x: 180, y: 200 },
+  radiusPx: 120,
+  shiftMaxPx: 30,
+};
+/** The same arm on a canvas twice the window size (HiDPI canvas). */
+const REACH_2X: StageReachGeometry = {
+  canvas: { width: 560, height: 860 },
+  leftShoulder: { x: 200, y: 400 },
+  rightShoulder: { x: 360, y: 400 },
+  radiusPx: 240,
+  shiftMaxPx: 60,
+};
+const MAIN: PerchDisplay = {
+  id: "main",
+  workArea: { x: 0, y: 0, width: 1600, height: 860 },
+  bounds: { x: 0, y: 0, width: 1600, height: 900 },
+  scaleFactor: 1,
+  primary: true,
+};
+/** Her home corner, far from the calculator. */
+const HOME: PresenceRect = { x: 1296, y: 422, width: 280, height: 430 };
+const KCALC_WINDOW = { x: 500, y: 200, width: 400, height: 520 };
+const SIX = { x: 696, y: 498, width: 99, height: 55 };
+
+const PRESS: WorkTarget = {
+  targetId: "t-press",
+  kind: "press",
+  windowRect: KCALC_WINDOW,
+  elementRect: SIX,
+};
+const TYPE: WorkTarget = { targetId: "t-type", kind: "type", windowRect: KCALC_WINDOW };
+const LOOK: WorkTarget = { targetId: "t-look", kind: "look", windowRect: KCALC_WINDOW };
+const POINTER: WorkTarget = {
+  targetId: "t-pointer",
+  kind: "pointer",
+  windowRect: KCALC_WINDOW,
+  clickPoint: { x: 700, y: 400 },
+};
+
+const PHASES = ["home", "travel", "arrive", "reach", "work", "look", "done", "return"];
+const KINDS = ["press", "pointer", "type", "window", "look", "datapad"];
+const MESSAGE_KEYS = [
+  "handTarget",
+  "kind",
+  "lookDir",
+  "modelShiftPx",
+  "phase",
+  "side",
+  "targetId",
+].sort();
+
+interface FakePerch {
+  visit: ReturnType<typeof vi.fn<(rect: PerchRect) => boolean>>;
+  endVisit: ReturnType<typeof vi.fn<() => void>>;
+  isVisiting: ReturnType<typeof vi.fn<() => boolean>>;
+  canTravel: ReturnType<typeof vi.fn<() => boolean>>;
+  onVisitSettled(listener: (rect: PerchRect) => void): () => void;
+  /** She reaches the visit target: listeners get `rect` (default: the rect asked for). */
+  settle(rect?: PerchRect): void;
+  listenerCount(): number;
+}
+
+function fakePerch(canTravel = true): FakePerch {
+  const listeners = new Set<(rect: PerchRect) => void>();
+  let visiting: PerchRect | null = null;
+  const perch: FakePerch = {
+    visit: vi.fn((rect: PerchRect) => {
+      if (!canTravel) return false;
+      visiting = { ...rect };
+      return true;
+    }),
+    endVisit: vi.fn(() => {
+      visiting = null;
+    }),
+    isVisiting: vi.fn(() => visiting !== null),
+    canTravel: vi.fn(() => canTravel),
+    onVisitSettled(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    settle(rect) {
+      const at = rect ?? visiting;
+      if (at === null) throw new Error("not visiting");
+      for (const listener of [...listeners]) listener({ ...at });
+    },
+    listenerCount: () => listeners.size,
+  };
+  return perch;
+}
+
+interface Harness {
+  controller: WorkPresenceController;
+  perch: FakePerch;
+  sent: StageWorkPresence[];
+  phases(): string[];
+  last(): StageWorkPresence | undefined;
+  setHere(rect: PresenceRect | null): void;
+  setUi(state: Partial<StageUiOpenState>): void;
+}
+
+function harness(
+  over: Partial<Omit<WorkPresenceDeps, "perch">> & { canTravel?: boolean } = {},
+): Harness {
+  const { canTravel, ...depsOver } = over;
+  const perch = fakePerch(canTravel ?? true);
+  const sent: StageWorkPresence[] = [];
+  let here: PresenceRect | null = { ...HOME };
+  let ui: StageUiOpenState = { askOpen: false, logOpen: false, balloonOpen: false };
+  const controller = new WorkPresenceController({
+    enabled: () => true,
+    perch,
+    pauseReason: () => null,
+    displays: () => [MAIN],
+    toLogical: (rect) => rect,
+    stageSize: () => STAGE,
+    currentStageRect: () => here,
+    reach: () => REACH,
+    uiOpen: () => ui,
+    sendToStage: (msg) => sent.push(msg),
+    now: () => Date.now(),
+    setTimeout,
+    clearTimeout,
+    ...depsOver,
+  });
+  return {
+    controller,
+    perch,
+    sent,
+    phases: () => sent.map((m) => m.phase),
+    last: () => sent.at(-1),
+    setHere: (rect) => {
+      here = rect;
+    },
+    setUi: (state) => {
+      ui = { ...ui, ...state };
+    },
+  };
+}
+
+/** Records a reply as soon as it settles, so a test can tell "not yet" from "ready". */
+function track(reply: Promise<WorkTargetReply>): { value: WorkTargetReply | null } {
+  const box: { value: WorkTargetReply | null } = { value: null };
+  void reply.then((value) => {
+    box.value = value;
+  });
+  return box;
+}
+
+function placementFor(target: WorkTarget, reach = REACH): WorkPlacement {
+  const placed = placeForTarget({ target, stageSize: STAGE, reach, displays: [MAIN] });
+  if (placed === null) throw new Error("expected a placement");
+  return placed;
+}
+
+async function flush(): Promise<void> {
+  await vi.advanceTimersByTimeAsync(0);
+}
+
+beforeEach(() => {
+  vi.useFakeTimers();
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+describe("WorkPresenceController: a trip", () => {
+  it("press: travel, then arrive and reach in order; ready once the stage says the hand is there", async () => {
+    const h = harness();
+    const reply = track(h.controller.handle(PRESS));
+    const placed = placementFor(PRESS);
+    expect(h.perch.visit).toHaveBeenCalledTimes(1);
+    expect(h.perch.visit).toHaveBeenCalledWith(placed.stageRect);
+    expect(h.phases()).toEqual(["travel"]);
+    expect(h.last()).toMatchObject({ targetId: "t-press", kind: "press", side: placed.side });
+
+    h.perch.settle();
+    expect(h.phases()).toEqual(["travel", "arrive", "reach"]);
+    const reach = h.last();
+    expect(reach?.handTarget).toEqual(placed.handTarget);
+    expect(reach?.modelShiftPx).toBe(placed.modelShiftPx);
+    await flush();
+    expect(reply.value).toBeNull();
+
+    h.controller.onStageReady("t-press");
+    await flush();
+    expect(reply.value).toEqual({ outcome: "ready" });
+  });
+
+  it("answers ready at 1,200 ms when the stage never reports, for a flight to a new window", async () => {
+    const h = harness();
+    const reply = track(h.controller.handle(PRESS));
+    h.perch.settle();
+    await vi.advanceTimersByTimeAsync(1199);
+    expect(reply.value).toBeNull();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(reply.value).toEqual({ outcome: "ready" });
+  });
+
+  it("answers ready by 400 ms for a reach in the window she is already at", async () => {
+    const h = harness();
+    h.setHere(placementFor(PRESS).stageRect);
+    const reply = track(h.controller.handle(PRESS));
+    await vi.advanceTimersByTimeAsync(399);
+    expect(reply.value).toBeNull();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(reply.value).toEqual({ outcome: "ready" });
+  });
+
+  it("ignores a ready report for another target", async () => {
+    const h = harness();
+    const reply = track(h.controller.handle(PRESS));
+    h.perch.settle();
+    h.controller.onStageReady("someone-else");
+    await flush();
+    expect(reply.value).toBeNull();
+  });
+
+  it("type: arrive, then work, and ready as soon as her window has settled", async () => {
+    const h = harness();
+    const reply = track(h.controller.handle(TYPE));
+    await flush();
+    expect(reply.value).toBeNull();
+    h.perch.settle();
+    expect(h.phases()).toEqual(["travel", "arrive", "work"]);
+    expect(h.last()?.handTarget).toBeNull();
+    await flush();
+    expect(reply.value).toEqual({ outcome: "ready" });
+  });
+
+  it("look: arrive, then look toward the window, and ready once settled", async () => {
+    const h = harness();
+    const reply = track(h.controller.handle(LOOK));
+    h.perch.settle();
+    expect(h.phases()).toEqual(["travel", "arrive", "look"]);
+    expect(h.last()?.lookDir).not.toBeNull();
+    await flush();
+    expect(reply.value).toEqual({ outcome: "ready" });
+  });
+
+  it("pointer: reaches toward the click with the placement's model shift", () => {
+    const h = harness();
+    void h.controller.handle(POINTER);
+    const placed = placementFor(POINTER);
+    h.perch.settle();
+    expect(h.phases()).toEqual(["travel", "arrive", "reach"]);
+    expect(h.last()?.handTarget).toEqual(placed.handTarget);
+    expect(h.last()?.modelShiftPx).toBe(placed.modelShiftPx);
+  });
+});
+
+describe("WorkPresenceController: no wait", () => {
+  function expectNoPerchCalls(perch: FakePerch): void {
+    expect(perch.visit).not.toHaveBeenCalled();
+    expect(perch.endVisit).not.toHaveBeenCalled();
+    expect(perch.canTravel).not.toHaveBeenCalled();
+    expect(perch.isVisiting).not.toHaveBeenCalled();
+  }
+
+  const gatedCases: [string, Partial<Omit<WorkPresenceDeps, "perch">>][] = [
+    ["the setting is off", { enabled: () => false }],
+    ["presence is paused", { pauseReason: (): PerchPauseReason => "game-mode" }],
+    [
+      "the message box is open",
+      { uiOpen: () => ({ askOpen: true, logOpen: false, balloonOpen: false }) },
+    ],
+    ["the log is open", { uiOpen: () => ({ askOpen: false, logOpen: true, balloonOpen: false }) }],
+  ];
+
+  for (const [why, over] of gatedCases) {
+    it(`is gated at once with zero perch calls when ${why}, and shows the datapad in place`, async () => {
+      const h = harness(over);
+      const reply = track(h.controller.handle(PRESS));
+      await flush();
+      expect(reply.value).toEqual({ outcome: "gated" });
+      expectNoPerchCalls(h.perch);
+      expect(h.sent).toHaveLength(1);
+      expect(h.last()).toMatchObject({ phase: "work", kind: "datapad", handTarget: null });
+    });
+  }
+
+  it("RB19(a): a fullscreen target (covers its display's full bounds) is gated", async () => {
+    const h = harness();
+    const fullscreen: WorkTarget = {
+      ...TYPE,
+      windowRect: { x: 0, y: 0, width: 1600, height: 900 },
+    };
+    const reply = track(h.controller.handle(fullscreen));
+    await flush();
+    expect(reply.value).toEqual({ outcome: "gated" });
+    expectNoPerchCalls(h.perch);
+    expect(h.last()).toMatchObject({ phase: "work", kind: "datapad" });
+  });
+
+  it("RB19(a): within 1 px of the bounds still counts as fullscreen", async () => {
+    const h = harness();
+    const nearly: WorkTarget = {
+      ...TYPE,
+      windowRect: { x: 0.5, y: 1, width: 1599, height: 898.5 },
+    };
+    const reply = track(h.controller.handle(nearly));
+    await flush();
+    expect(reply.value).toEqual({ outcome: "gated" });
+  });
+
+  it("RB19(a): a maximized window (covers only the work area) is not fullscreen", () => {
+    const h = harness();
+    const maximized: WorkTarget = { ...TYPE, windowRect: { ...MAIN.workArea } };
+    void h.controller.handle(maximized);
+    expect(h.perch.visit).toHaveBeenCalledTimes(1);
+    expect(h.phases()).toEqual(["travel"]);
+  });
+
+  it("RB19(a): with display bounds unknown there is no fullscreen check", () => {
+    const noBounds: PerchDisplay = {
+      id: "main",
+      workArea: { ...MAIN.workArea },
+      scaleFactor: 1,
+      primary: true,
+    };
+    const h = harness({ displays: () => [noBounds] });
+    const covering: WorkTarget = { ...TYPE, windowRect: { x: 0, y: 0, width: 1600, height: 900 } };
+    void h.controller.handle(covering);
+    expect(h.perch.visit).toHaveBeenCalledTimes(1);
+  });
+
+  it("portal-only (cannot travel): cannot-move at once and she looks toward the target", async () => {
+    const h = harness({ canTravel: false });
+    const reply = track(h.controller.handle(PRESS));
+    await flush();
+    expect(reply.value).toEqual({ outcome: "cannot-move" });
+    expect(h.perch.visit).not.toHaveBeenCalled();
+    expect(h.sent).toHaveLength(1);
+    const look = h.last();
+    expect(look?.phase).toBe("look");
+    expect(look?.lookDir).not.toBeNull();
+    const { dx, dy } = look?.lookDir ?? { dx: 0, dy: 0 };
+    expect(Math.hypot(dx, dy)).toBeCloseTo(1, 6);
+    // The calculator is up and to the left of her home corner.
+    expect(dx).toBeLessThan(0);
+    expect(dy).toBeLessThan(0);
+    expect(look?.side).toBe("left");
+  });
+
+  it("cannot-move when no placement fits (no shoulder can reach)", async () => {
+    const h = harness({ reach: () => ({ ...REACH, radiusPx: 0 }) });
+    const reply = track(h.controller.handle(PRESS));
+    await flush();
+    expect(reply.value).toEqual({ outcome: "cannot-move" });
+    expect(h.perch.visit).not.toHaveBeenCalled();
+    expect(h.last()?.phase).toBe("look");
+  });
+
+  it("before the renderer reports her arm: a press cannot be placed, a window-side kind can", async () => {
+    const h = harness({ reach: () => null });
+    const press = track(h.controller.handle(PRESS));
+    await flush();
+    expect(press.value).toEqual({ outcome: "cannot-move" });
+    void h.controller.handle(TYPE);
+    expect(h.perch.visit).toHaveBeenCalledTimes(1);
+    expect(h.perch.visit).toHaveBeenCalledWith(placementFor(TYPE).stageRect);
+  });
+});
+
+describe("WorkPresenceController: one continuous visit", () => {
+  it("a second target 50 ms later answers the first ready at once and retargets without going home", async () => {
+    const h = harness();
+    const first = track(h.controller.handle(PRESS));
+    await vi.advanceTimersByTimeAsync(50);
+    expect(first.value).toBeNull();
+    const second = track(h.controller.handle(POINTER));
+    await flush();
+    expect(first.value).toEqual({ outcome: "ready" });
+    expect(second.value).toBeNull();
+    expect(h.perch.visit).toHaveBeenCalledTimes(2);
+    expect(h.perch.endVisit).not.toHaveBeenCalled();
+    expect(h.phases()).not.toContain("return");
+    expect(h.phases()).not.toContain("home");
+
+    h.perch.settle();
+    expect(h.last()).toMatchObject({ phase: "reach", targetId: "t-pointer" });
+    h.controller.onStageReady("t-press");
+    await flush();
+    expect(second.value).toBeNull();
+    h.controller.onStageReady("t-pointer");
+    await flush();
+    expect(second.value).toEqual({ outcome: "ready" });
+  });
+
+  it("a target held in place mid-flight: the earlier visit's arrival sends no stale cues", async () => {
+    const h = harness();
+    void h.controller.handle(PRESS);
+    h.setUi({ askOpen: true });
+    const held = track(h.controller.handle(TYPE));
+    await flush();
+    expect(held.value).toEqual({ outcome: "gated" });
+    h.perch.settle();
+    expect(h.phases()).toEqual(["travel", "work"]);
+    expect(h.last()).toMatchObject({ kind: "datapad", targetId: "t-type" });
+  });
+
+  it("ten presses in a second: every earlier wait is answered at once", async () => {
+    const h = harness();
+    const replies = [];
+    for (let i = 0; i < 10; i += 1) {
+      replies.push(track(h.controller.handle({ ...PRESS, targetId: `p${i}` })));
+      await vi.advanceTimersByTimeAsync(100);
+    }
+    expect(replies.slice(0, 9).map((r) => r.value)).toEqual(
+      Array.from({ length: 9 }, () => ({ outcome: "ready" })),
+    );
+    expect(h.perch.endVisit).not.toHaveBeenCalled();
+  });
+});
+
+describe("WorkPresenceController: pause", () => {
+  it("a pause mid-flight answers the pending wait gated, ends the visit and sends her home", async () => {
+    const h = harness();
+    const reply = track(h.controller.handle(PRESS));
+    await vi.advanceTimersByTimeAsync(200);
+    h.controller.onPause();
+    await flush();
+    expect(reply.value).toEqual({ outcome: "gated" });
+    expect(h.perch.endVisit).toHaveBeenCalledTimes(1);
+    expect(h.last()?.phase).toBe("home");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("a pause while she works at the window ends the visit too", async () => {
+    const h = harness();
+    void h.controller.handle(TYPE);
+    h.perch.settle();
+    await flush();
+    h.controller.onPause();
+    expect(h.perch.endVisit).toHaveBeenCalledTimes(1);
+    expect(h.last()?.phase).toBe("home");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("a pause with nothing shown does nothing", () => {
+    const h = harness();
+    h.controller.onPause();
+    expect(h.sent).toEqual([]);
+    expect(h.perch.endVisit).not.toHaveBeenCalled();
+    expect(h.perch.isVisiting).not.toHaveBeenCalled();
+  });
+});
+
+describe("WorkPresenceController: done, linger and home", () => {
+  it("with reply text: done, then no return until the balloon closes plus 2,500 ms", async () => {
+    const h = harness();
+    void h.controller.handle(PRESS);
+    h.perch.settle();
+    h.controller.onStageReady("t-press");
+    h.controller.onTurnEnded(true);
+    expect(h.last()?.phase).toBe("done");
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(h.phases()).not.toContain("return");
+    h.controller.onUiOpenState({ askOpen: false, logOpen: false, balloonOpen: true });
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(h.phases()).not.toContain("return");
+    h.controller.onUiOpenState({ askOpen: false, logOpen: false, balloonOpen: false });
+    await vi.advanceTimersByTimeAsync(2_499);
+    expect(h.phases()).not.toContain("return");
+    expect(h.perch.endVisit).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.last()?.phase).toBe("return");
+    expect(h.perch.endVisit).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("the balloon opening again during the linger holds her there until it closes", async () => {
+    const h = harness();
+    void h.controller.handle(TYPE);
+    h.perch.settle();
+    h.controller.onTurnEnded(true);
+    h.controller.onUiOpenState({ askOpen: false, logOpen: false, balloonOpen: false });
+    await vi.advanceTimersByTimeAsync(2_000);
+    h.controller.onUiOpenState({ askOpen: false, logOpen: false, balloonOpen: true });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(h.phases()).not.toContain("return");
+    h.controller.onUiOpenState({ askOpen: false, logOpen: false, balloonOpen: false });
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(h.last()?.phase).toBe("return");
+  });
+
+  it("without reply text: return 2,500 ms after the turn ends", async () => {
+    const h = harness();
+    void h.controller.handle(TYPE);
+    h.perch.settle();
+    h.controller.onTurnEnded(false);
+    expect(h.last()?.phase).toBe("done");
+    await vi.advanceTimersByTimeAsync(2_499);
+    expect(h.phases()).not.toContain("return");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.last()?.phase).toBe("return");
+    expect(h.perch.endVisit).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("a target during the linger cancels the return", async () => {
+    const h = harness();
+    void h.controller.handle(TYPE);
+    h.perch.settle();
+    h.controller.onTurnEnded(false);
+    await vi.advanceTimersByTimeAsync(2_000);
+    void h.controller.handle(PRESS);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.phases()).not.toContain("return");
+    expect(h.perch.endVisit).not.toHaveBeenCalled();
+    expect(h.perch.visit).toHaveBeenCalledTimes(2);
+  });
+
+  it("a second turn end in the same turn changes nothing", async () => {
+    const h = harness();
+    void h.controller.handle(TYPE);
+    h.perch.settle();
+    h.controller.onTurnEnded(false);
+    await vi.advanceTimersByTimeAsync(2_000);
+    h.controller.onTurnEnded(false);
+    expect(h.phases().filter((p) => p === "done")).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(h.last()?.phase).toBe("return");
+  });
+
+  it("a turn end with nothing shown does nothing and starts no timer", () => {
+    const h = harness();
+    h.controller.onTurnEnded(true);
+    h.controller.onUiOpenState({ askOpen: false, logOpen: false, balloonOpen: false });
+    expect(h.sent).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("no turn end at all: home 20 s after the last target", async () => {
+    const h = harness();
+    void h.controller.handle(TYPE);
+    h.perch.settle();
+    await vi.advanceTimersByTimeAsync(5_000);
+    void h.controller.handle(PRESS);
+    h.perch.settle();
+    await vi.advanceTimersByTimeAsync(19_999);
+    expect(h.phases()).not.toContain("return");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.last()?.phase).toBe("return");
+    expect(h.perch.endVisit).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("in place (datapad, or a look from home): done at the turn end, then home with no visit to end", async () => {
+    const h = harness({ canTravel: false });
+    void h.controller.handle(PRESS);
+    h.controller.onTurnEnded(false);
+    expect(h.last()?.phase).toBe("done");
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(h.last()?.phase).toBe("home");
+    expect(h.perch.endVisit).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("a visit the perch ended on its own (a drag) ends at home, not with a return", async () => {
+    const h = harness();
+    void h.controller.handle(TYPE);
+    h.perch.settle();
+    h.perch.endVisit();
+    h.perch.endVisit.mockClear();
+    h.controller.onTurnEnded(false);
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(h.last()?.phase).toBe("home");
+    expect(h.perch.endVisit).not.toHaveBeenCalled();
+  });
+});
+
+describe("WorkPresenceController: geometry", () => {
+  it("Windows mixed-DPI: toLogical converts windowRect, elementRect and clickPoint before placement", () => {
+    const scale = 1.5;
+    const toLogical = vi.fn((r: PresenceRect): PresenceRect => ({
+      x: r.x / scale,
+      y: r.y / scale,
+      width: r.width / scale,
+      height: r.height / scale,
+    }));
+    const h = harness({ toLogical });
+    const physical: WorkTarget = {
+      targetId: "t-dpi",
+      kind: "press",
+      windowRect: { x: 750, y: 300, width: 600, height: 780 },
+      elementRect: { x: 1044, y: 747, width: 148.5, height: 82.5 },
+      clickPoint: { x: 1118, y: 788 },
+    };
+    void h.controller.handle(physical);
+    expect(toLogical).toHaveBeenCalledWith(physical.windowRect);
+    expect(toLogical).toHaveBeenCalledWith(physical.elementRect);
+    expect(toLogical).toHaveBeenCalledWith({ x: 1118, y: 788, width: 1, height: 1 });
+    // At 150% the physical rects are the calculator and its Six button in DIP.
+    const logical: WorkTarget = {
+      targetId: "t-dpi",
+      kind: "press",
+      windowRect: KCALC_WINDOW,
+      elementRect: SIX,
+      clickPoint: { x: 1118 / scale, y: 788 / scale },
+    };
+    expect(h.perch.visit).toHaveBeenCalledWith(placementFor(logical).stageRect);
+  });
+
+  it("RB19(d): the hand target follows the rect she actually settled at (canvas == stage)", () => {
+    const h = harness();
+    void h.controller.handle(PRESS);
+    const placed = placementFor(PRESS);
+    const asked = placed.stageRect;
+    h.perch.settle({ ...asked, x: asked.x + 30, y: asked.y - 20 });
+    const hand = placed.handTarget ?? { x: Number.NaN, y: Number.NaN };
+    expect(h.last()?.phase).toBe("reach");
+    expect(h.last()?.handTarget?.x).toBeCloseTo(hand.x - 30, 9);
+    expect(h.last()?.handTarget?.y).toBeCloseTo(hand.y + 20, 9);
+  });
+
+  it("RB19(d): with a canvas twice the window size the offset is scaled into canvas px", () => {
+    const h = harness({ reach: () => REACH_2X });
+    void h.controller.handle(PRESS);
+    const placed = placementFor(PRESS, REACH_2X);
+    const asked = placed.stageRect;
+    h.perch.settle({ ...asked, x: asked.x + 30, y: asked.y - 20 });
+    const hand = placed.handTarget ?? { x: Number.NaN, y: Number.NaN };
+    expect(h.last()?.handTarget?.x).toBeCloseTo(hand.x - 60, 9);
+    expect(h.last()?.handTarget?.y).toBeCloseTo(hand.y + 40, 9);
+  });
+});
+
+describe("WorkPresenceController: what reaches the stage", () => {
+  it("every payload has only the StageWorkPresence keys, and no strings beyond enums and the id", async () => {
+    const h = harness();
+    void h.controller.handle(PRESS);
+    h.perch.settle();
+    void h.controller.handle(POINTER);
+    h.perch.settle({ x: 10, y: 20, width: 280, height: 430 });
+    void h.controller.handle(TYPE);
+    h.perch.settle();
+    void h.controller.handle(LOOK);
+    h.perch.settle();
+    h.controller.onTurnEnded(true);
+    h.controller.onUiOpenState({ askOpen: false, logOpen: false, balloonOpen: false });
+    await vi.advanceTimersByTimeAsync(2_500);
+    h.setUi({ askOpen: true });
+    void h.controller.handle(PRESS);
+    h.controller.onPause();
+    const portal = harness({ canTravel: false });
+    void portal.controller.handle(PRESS);
+
+    const all = [...h.sent, ...portal.sent];
+    expect(new Set(all.map((m) => m.phase))).toEqual(new Set(PHASES));
+    const ids = new Set(["t-press", "t-pointer", "t-type", "t-look"]);
+    for (const msg of all) {
+      expect(Object.keys(msg).sort()).toEqual(MESSAGE_KEYS);
+      expect(PHASES).toContain(msg.phase);
+      expect(["left", "right"]).toContain(msg.side);
+      if (msg.kind !== null) expect(KINDS).toContain(msg.kind);
+      if (msg.targetId !== null) expect(ids.has(msg.targetId)).toBe(true);
+      expect(Number.isFinite(msg.modelShiftPx)).toBe(true);
+      for (const [point, keys] of [
+        [msg.handTarget, ["x", "y"]],
+        [msg.lookDir, ["dx", "dy"]],
+      ] as const) {
+        if (point === null) continue;
+        expect(Object.keys(point).sort()).toEqual([...keys]);
+        for (const value of Object.values(point)) expect(Number.isFinite(value)).toBe(true);
+      }
+    }
+  });
+});
+
+describe("WorkPresenceController: timers and teardown", () => {
+  it("starts no timers at rest, and none are left once she is home", async () => {
+    const h = harness();
+    expect(vi.getTimerCount()).toBe(0);
+    void h.controller.handle(TYPE);
+    h.perch.settle();
+    h.controller.onTurnEnded(false);
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(h.last()?.phase).toBe("return");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("dispose answers a pending wait gated, clears every timer and stops listening", async () => {
+    const h = harness();
+    const reply = track(h.controller.handle(PRESS));
+    expect(h.perch.listenerCount()).toBe(1);
+    h.controller.dispose();
+    await flush();
+    expect(reply.value).toEqual({ outcome: "gated" });
+    expect(vi.getTimerCount()).toBe(0);
+    expect(h.perch.listenerCount()).toBe(0);
+    const after = track(h.controller.handle(PRESS));
+    await flush();
+    expect(after.value).toEqual({ outcome: "gated" });
+    expect(h.perch.visit).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("watchTurnEnd", () => {
+  function run(events: BrainEvent[]): boolean[] {
+    const told: boolean[] = [];
+    const watch = watchTurnEnd((hasReplyText) => told.push(hasReplyText));
+    for (const event of events) watch(event);
+    return told;
+  }
+
+  const thinking: BrainEvent = {
+    type: "status",
+    state: "thinking",
+    spoken: false,
+    initiated: false,
+  };
+  const idle: BrainEvent = { type: "status", state: "idle" };
+
+  it("tells once per turn, at reply-end, whether the reply had words", () => {
+    expect(
+      run([
+        thinking,
+        { type: "reply-start" },
+        { type: "text", delta: "Done." },
+        { type: "reply-end" },
+        idle,
+      ]),
+    ).toEqual([true]);
+  });
+
+  it("a turn with no words ends at status idle with no text", () => {
+    expect(run([thinking, idle])).toEqual([false]);
+  });
+
+  it("an error ends the turn", () => {
+    expect(run([thinking, { type: "error", message: "x" }, idle])).toEqual([false]);
+  });
+
+  it("each turn is told on its own", () => {
+    expect(
+      run([
+        thinking,
+        { type: "text", delta: "One." },
+        { type: "reply-end" },
+        thinking,
+        { type: "reply-end" },
+        idle,
+      ]),
+    ).toEqual([true, false]);
+  });
+});
