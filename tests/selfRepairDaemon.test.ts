@@ -5,6 +5,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ConfigSchema } from "../src/core/config.ts";
 import { Initiative } from "../src/core/initiative.ts";
 import type { ResolvedModel } from "../src/core/models.ts";
 import { SealedLog } from "../src/core/sealedFile.ts";
@@ -19,7 +20,7 @@ import {
   spokenReport,
 } from "../src/core/selfRepair/report.ts";
 import type { ProbeResult, RepairTarget } from "../src/core/selfRepair/supervisor.ts";
-import type { EngineForRepair } from "../src/daemon/selfRepairSubsystem.ts";
+import type { EngineForRepair, ManagedServerForRepair } from "../src/daemon/selfRepairSubsystem.ts";
 import {
   cleanUpRigs,
   driveUntil,
@@ -124,7 +125,11 @@ async function readRecords(rig: Rig): Promise<JournalRecord[]> {
   return (await log.readAll()) as JournalRecord[];
 }
 
-const desktopStart = (jobId: string, target: string, at: number): JournalRecord => ({
+const desktopStart = (
+  jobId: string,
+  target: string,
+  at: number,
+): Extract<JournalRecord, { t: "job-start" }> => ({
   t: "job-start",
   jobId,
   target,
@@ -502,6 +507,107 @@ describe("where a give-up is reported", () => {
   });
 });
 
+describe("which brain is hers to repair", () => {
+  /** His inference settings with `change` applied. */
+  async function setInference(
+    rig: Rig,
+    change: { provider?: "local" | "openai-compatible"; managed?: boolean },
+  ): Promise<void> {
+    const { inference } = rig.config.value;
+    const next = ConfigSchema.parse({
+      inference: {
+        ...inference,
+        ...(change.provider === undefined ? {} : { provider: change.provider }),
+        ...(change.managed === undefined
+          ? {}
+          : { managedLlamaServer: { ...inference.managedLlamaServer, enabled: change.managed } }),
+      },
+    }).inference;
+    await rig.config.update({ inference: next });
+  }
+
+  it("an outside provider's replies are not hers: no brain target, and its errors are not kept", async () => {
+    const engine = new FakeEngine();
+    const rig = await makeRig({ engine });
+    await setInference(rig, { provider: "openai-compatible" });
+    await rig.start();
+    rig.handle.hint({ kind: "turn-error", errorClass: "load" });
+    await rig.clock.advance(2 * HOUR);
+    await rig.handle.journal.whenSaved();
+    await rig.handle.whenReported();
+    expect(await rig.handle.journal.jobs()).toEqual([]);
+    expect(engine.calls).toEqual([]);
+    expect(rig.events()).toEqual([]);
+
+    // Back on her own brain, the outside server's error is not taken for its own: polls find nothing.
+    await setInference(rig, { provider: "local" });
+    await rig.clock.advance(2 * HOUR);
+    await rig.handle.journal.whenSaved();
+    expect(await rig.handle.journal.jobs()).toEqual([]);
+    expect(engine.calls).toEqual([]);
+    // Its own error is.
+    const started = nextEvent(rig, (e) => e.kind === "brain" && e.phase === "started");
+    rig.handle.hint({ kind: "turn-error", errorClass: "load" });
+    await driveUntil(rig, started);
+  });
+
+  it("with the managed server writing her replies, only restart-llama-server is tried", async () => {
+    const engine = new FakeEngine();
+    engine.smaller = SMALLER;
+    const managed = new FakeManaged();
+    const rig = await makeRig({ engine, managed });
+    await rig.config.update({ selfRepair: { enabled: true, maxAttempts: 3 } });
+    await setInference(rig, { managed: true });
+    await rig.start();
+    const ended = nextEvent(rig, (e) => e.kind === "brain" && e.phase === "gave_up");
+    rig.handle.hint({ kind: "turn-error", errorClass: "load" });
+    await settle(rig, ended);
+    const [job] = await rig.handle.journal.jobs();
+    expect(job?.attempts.map((a) => a.fix)).toEqual([
+      "restart-llama-server",
+      "restart-llama-server",
+      "restart-llama-server",
+    ]);
+    // Nothing reloaded, rehashed or replaced the in-process brain; each check asked the server.
+    expect(engine.calls.filter((c) => c !== "end-override")).toEqual([]);
+    expect(engine.override).toBeNull();
+    expect(managed.calls).toEqual(Array(3).fill(["stop", "start", "complete"]).flat());
+  });
+
+  it("a change of which brain writes her replies cancels the old brain's job", async () => {
+    const engine = new FakeEngine();
+    let loaded: () => void = () => undefined;
+    engine.reloadGate = new Promise<void>((resolve) => {
+      loaded = resolve;
+    });
+    const managed = new FakeManaged();
+    managed.reply = "Hi.";
+    const rig = await makeRig({ engine, managed });
+    await rig.start();
+    rig.handle.hint({ kind: "turn-error", errorClass: "load" });
+    await engine.reloading;
+    const cancelled = nextEvent(rig, (e) => e.kind === "brain" && e.phase === "cancelled");
+    await setInference(rig, { managed: true });
+    // At once, with no time passing: the settings change is read live.
+    await cancelled;
+    await rig.handle.whenReported();
+    expect(rig.notices).toEqual([]);
+    // The cut-short reload ends in time, as a load does, and frees the card.
+    loaded();
+    // The in-process brain's error is not the server's: the new target starts clean.
+    await rig.clock.advance(2 * HOUR);
+    await rig.handle.journal.whenSaved();
+    expect((await rig.handle.journal.jobs()).map((j) => j.outcome)).toEqual(["cancelled"]);
+    // Its own error starts its own job, unlatched by the cancel, on the server alone.
+    const fixed = nextEvent(rig, (e) => e.kind === "brain" && e.phase === "fixed");
+    rig.handle.hint({ kind: "turn-error", errorClass: "load" });
+    await settle(rig, fixed);
+    const jobs = await rig.handle.journal.jobs();
+    expect(jobs.at(-1)?.attempts.map((a) => a.fix)).toEqual(["restart-llama-server"]);
+    expect(engine.calls.filter((c) => c === "reload")).toHaveLength(1);
+  });
+});
+
 describe("her own code", () => {
   it("Q7: a bug in her code is shown at once and told at her next reply, once a day per tool", async () => {
     const rig = await makeRig();
@@ -727,6 +833,71 @@ describe("the RPCs", () => {
     expect((await readRecords(rig)).map((r) => r.t)).toEqual(["host-start", "job-start"]);
   });
 
+  it("repair.record refuses a job-start that reuses a daemon job's id, so its job stays the daemon's", async () => {
+    const rig = await makeRig();
+    await rig.start();
+    // The desktop learns the daemon's job ids from repair.changed.
+    const found = nextEvent(rig, (e) => e.phase === "needs_code_fix");
+    rig.handle.hint({
+      kind: "own-code",
+      tool: "web_search",
+      codeSuspect: { errorClass: "programming", topFrame: "src/core/web.ts:12" },
+    });
+    const { jobId } = await settle(rig, found);
+    const t = rig.clock.now();
+    await rig.rpc("repair.record", { record: desktopStart("d1", "voice:desktop", t) });
+    const before = await readRecords(rig);
+    const refused: JournalRecord[] = [
+      desktopStart(jobId, "voice:desktop", t + 1),
+      desktopStart("d1", "voice:desktop", t + 1),
+      { t: "attempt-start", jobId, n: 1, fix: "restart", waitMs: 0, at: t + 2 },
+      { t: "job-end", jobId, outcome: "fixed", fixThatWorked: null, at: t + 3 },
+    ];
+    for (const record of refused) {
+      await expect(rig.rpc("repair.record", { record })).rejects.toThrow();
+    }
+    expect(await readRecords(rig)).toEqual(before);
+    const job = (await rig.handle.journal.jobs()).find((j) => j.id === jobId);
+    expect(job).toMatchObject({ host: "daemon", outcome: "needs_code_fix" });
+    // The daemon still takes records: a refusal ends only that call.
+    await rig.rpc("repair.record", {
+      record: { t: "job-end", jobId: "d1", outcome: "fixed", fixThatWorked: null, at: t + 4 },
+    });
+    expect(await readRecords(rig)).toHaveLength(before.length + 1);
+  });
+
+  it("repair.record refuses a job-start whose signature names another part", async () => {
+    const rig = await notesRig();
+    await rig.start();
+    const t = rig.clock.now();
+    const before = await readRecords(rig);
+    // Fix stats and bars go by the signature: this one would bar or poison the brain's fixes.
+    const record: JournalRecord = {
+      ...desktopStart("d1", "voice:desktop", t),
+      signature: { target: "brain", errorClass: "exit" },
+    };
+    await expect(rig.rpc("repair.record", { record })).rejects.toThrow();
+    expect(await readRecords(rig)).toEqual(before);
+    expect(await rig.handle.journal.jobs()).toEqual([]);
+  });
+
+  it("repair.record refuses a job id holding the journal's key separator", async () => {
+    const rig = await notesRig();
+    await rig.start();
+    const t = rig.clock.now();
+    const before = await readRecords(rig);
+    const refused: JournalRecord[] = [
+      desktopStart("d1\u00001", "voice:desktop", t),
+      desktopStart("\u0000", "hearing:desktop", t),
+      desktopStart("", "hearing:desktop", t),
+    ];
+    for (const record of refused) {
+      await expect(rig.rpc("repair.record", { record })).rejects.toThrow();
+    }
+    expect(await readRecords(rig)).toEqual(before);
+    expect(await rig.handle.journal.jobs()).toEqual([]);
+  });
+
   it("repair.record judges crashes across desktop runs, which repair.barred then names", async () => {
     const rig = await notesRig();
     await rig.start();
@@ -927,9 +1098,16 @@ class FakeEngine implements EngineForRepair {
   override: ResolvedModel | null = null;
   smaller: ResolvedModel | null = null;
   restingForGame = false;
+  /** When set, a reload is held here; `reloading` resolves as one begins. */
+  reloadGate: Promise<void> | null = null;
+  private reloadBegan: () => void = () => undefined;
+  readonly reloading = new Promise<void>((resolve) => {
+    this.reloadBegan = resolve;
+  });
   repairReload(): Promise<void> {
     this.calls.push("reload");
-    return Promise.resolve();
+    this.reloadBegan();
+    return this.reloadGate ?? Promise.resolve();
   }
   repairVerify(): Promise<boolean> {
     // His chosen brain stays broken; a smaller one, when there is one, answers.
@@ -949,5 +1127,23 @@ class FakeEngine implements EngineForRepair {
     this.calls.push("end-override");
     this.override = null;
     return Promise.resolve();
+  }
+}
+
+/** The managed llama-server, counting what the repair asks of it; its replies say if it answers. */
+class FakeManaged implements ManagedServerForRepair {
+  calls: string[] = [];
+  reply = "";
+  stop(): Promise<void> {
+    this.calls.push("stop");
+    return Promise.resolve();
+  }
+  ensureStarted(): Promise<void> {
+    this.calls.push("start");
+    return Promise.resolve();
+  }
+  complete(): Promise<{ text: string }> {
+    this.calls.push("complete");
+    return Promise.resolve({ text: this.reply });
   }
 }

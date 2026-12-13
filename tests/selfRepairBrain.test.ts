@@ -644,6 +644,33 @@ describe("LocalEngine.endRepairOverride", () => {
   });
 });
 
+describe("LocalEngine.endRepairOverride while his own brain loads", () => {
+  it("does not wait for it (a download, say), and leaves it loading", async () => {
+    const { engine, chosenPath } = await engineOnFile();
+    let release: () => void = () => undefined;
+    llm.state.gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const started = new Promise<void>((resolve) => {
+      llm.state.loadStarted = resolve;
+    });
+    const reload = engine.repairReload();
+    await started;
+    let ended = false;
+    const ending = engine.endRepairOverride().then(() => {
+      ended = true;
+    });
+    // Its load is still held at the gate: the call returns all the same.
+    await ending;
+    expect(ended).toBe(true);
+    expect(loadedOf(engine)).toBeNull();
+    release();
+    await reload;
+    expect(loadedOf(engine)?.path).toBe(chosenPath);
+    expect(llm.state.modelsDisposed).toBe(0);
+  });
+});
+
 describe("LocalEngine.smallerOnDisk", () => {
   it("finds a downloaded brain smaller than the chosen one, never a bigger one", async () => {
     const { engine, options } = await makeEngine({ choice: "standard" });
@@ -1126,5 +1153,62 @@ describe("the daemon's host over a real engine", () => {
     // Her next turn loads his chosen brain.
     await engine.session("Her instructions");
     expect(llm.state.loads.at(-1)?.modelPath).toBe(chosenPath);
+  });
+
+  /** A brain job whose first fix (a reload of his own brain) is held at llama's load for good. */
+  async function jobStuckInReload(): Promise<{
+    rig: Awaited<ReturnType<typeof makeRig>>;
+    release: () => void;
+  }> {
+    const { engine } = await engineOnFile();
+    let release: () => void = () => undefined;
+    llm.state.gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const started = new Promise<void>((resolve) => {
+      llm.state.loadStarted = resolve;
+    });
+    const rig = await makeRig({ engine });
+    await rig.start();
+    rig.handle.hint({ kind: "turn-error", errorClass: "load" });
+    await started;
+    return { rig, release };
+  }
+
+  it("a brain job stopped during his own brain's reload holds up no later report", async () => {
+    const { rig, release } = await jobStuckInReload();
+    try {
+      const cancelled = nextEvent(rig, (e) => e.kind === "brain" && e.phase === "cancelled");
+      await rig.rpc("repair.stop", { target: "brain" });
+      await cancelled;
+      const found = nextEvent(rig, (e) => e.phase === "needs_code_fix");
+      rig.handle.hint({
+        kind: "own-code",
+        tool: "web_search",
+        codeSuspect: { errorClass: "programming", topFrame: "src/core/web.ts:3" },
+      });
+      await found;
+      // The load is still held: the reports queued behind the cancelled job are made anyway.
+      await rig.handle.whenReported();
+      expect(rig.notices).toHaveLength(1);
+      expect(llm.state.loads).toHaveLength(1);
+      await rig.stop();
+    } finally {
+      release();
+    }
+  });
+
+  it("stop() during his own brain's reload finishes without waiting for the load", async () => {
+    const { rig, release } = await jobStuckInReload();
+    try {
+      const cancelled = nextEvent(rig, (e) => e.kind === "brain" && e.phase === "cancelled");
+      await rig.stop();
+      await cancelled;
+      expect(llm.state.loads).toHaveLength(1);
+      const records = (await rig.handle.journal.jobs()).map((j) => j.outcome);
+      expect(records).toEqual(["cancelled"]);
+    } finally {
+      release();
+    }
   });
 });

@@ -64,6 +64,8 @@ const STILL_BROKEN_MS = 6 * 3_600_000;
 const BRAIN_KEYS: readonly string[] = ["brain"];
 const VOICE_KEYS: readonly string[] = ["voice:daemon", "voice:desktop"];
 const DAEMON_KEYS: readonly string[] = ["brain", "voice:daemon", "hearing:daemon"];
+/** A job id the desktop may write: a UUID or the like, never holding the journal's key separator. */
+const DESKTOP_JOB_ID = /^[A-Za-z0-9_-]{1,128}$/;
 /** The check of a managed llama-server: a short prompt, and any reply at all. */
 const MANAGED_CHECK: Omit<ProviderCompletionRequest, "signal"> = {
   taskId: "self-repair-check",
@@ -340,6 +342,8 @@ export function registerSelfRepairSubsystem(
     if (mode === brainMode) return;
     if (brainMode !== "none") supervisor.removeTarget("brain");
     brainMode = mode;
+    // An error from the replies' old source (an outside server, say) is not this one's to repair.
+    lastTurnError = null;
     const engine = daemon.getEngine();
     if (mode === "none" || engine === null) return;
     supervisor.addTarget(
@@ -438,8 +442,17 @@ export function registerSelfRepairSubsystem(
     return job?.host === "desktop";
   };
 
+  /** True when any job, the daemon's or the desktop's, already has this id. */
+  const jobIdTaken = async (jobId: string): Promise<boolean> =>
+    desktopJobs.has(jobId) ||
+    supervisor.state().jobs.some((j) => j.id === jobId) ||
+    (await journal.jobs()).some((j) => j.id === jobId);
+
   /** Refuses a record the desktop may not write. */
   const checkDesktopRecord = async (record: JournalRecord): Promise<void> => {
+    if ("jobId" in record && !DESKTOP_JOB_ID.test(record.jobId)) {
+      throw new Error("That is not a job id the desktop app writes.");
+    }
     switch (record.t) {
       case "host-start":
       case "host-stop":
@@ -449,6 +462,12 @@ export function registerSelfRepairSubsystem(
         if (record.host !== "desktop" || !isDesktopPart(record.target)) {
           throw new Error("The desktop app writes only its own jobs.");
         }
+        // Fix stats and bars go by the signature: it must name the job's own part.
+        if (record.signature.target !== record.target) {
+          throw new Error("A job's signature names the part it repairs.");
+        }
+        // A reused id would make another job, the daemon's say, read as the desktop's.
+        if (await jobIdTaken(record.jobId)) throw new Error("That job id is already in use.");
         return;
       case "retry":
         if (!isDesktopPart(record.target)) {

@@ -768,6 +768,8 @@ export class LocalEngine {
   private llama: Llama | null = null;
   private loaded: Loaded | null = null;
   private loading: Promise<Loaded> | null = null;
+  /** The load under way is a repair's work-around (set as `load` begins; see `endRepairOverride`). */
+  private loadingWorkAround = false;
   /** Active OpenAI-compatible session when `options.inference.provider === "openai-compatible"`. */
   private remoteSession: OpenAiCompatibleSession | null = null;
   private remoteStale = false;
@@ -3232,13 +3234,16 @@ export class LocalEngine {
 
   /**
    * Ends a repair's work-around: clears the override, and puts away a model loaded through it
-   * (once a load still under way has finished), so the next turn loads his chosen brain. His own
-   * model, loaded as his choice, stays in memory.
+   * (once a work-around still loading has finished), so the next turn loads his chosen brain. His
+   * own model, loaded or loading as his choice, is left as it is.
    */
   async endRepairOverride(): Promise<void> {
     this.repairOverride = null;
     await this.inUnloadLine(async () => {
-      if (this.loading) await this.loading.catch(() => undefined);
+      // Only a load through the override ends as a work-around, and that one never downloads
+      // (`smallerOnDisk` names downloaded brains only). His own brain's load, which may be a
+      // whole download, is never waited for: it is no work-around.
+      if (this.loading && this.loadingWorkAround) await this.loading.catch(() => undefined);
       if (this.loaded?.workAround === true) await this.unloadNow();
     });
   }
@@ -3303,6 +3308,9 @@ export class LocalEngine {
   /** With `systemPrompt` null (a repair's reload) it comes back with no session of its own. */
   private async load(systemPrompt: string | null, mayDownload = true): Promise<Loaded> {
     const { options } = this;
+    // Read before the first wait, so what is loading is known while it loads.
+    const override = this.repairOverride;
+    this.loadingWorkAround = override !== null;
     this.restedForGame = false;
     const llamaMod = await loadNodeLlamaCpp();
     this.llama ??= options.processorOnly
@@ -3312,7 +3320,6 @@ export class LocalEngine {
     const card = llama.gpu === false ? null : await llama.getVramState();
     if (card) this.lastTotalVramBytes = card.total;
     // A repair's work-around takes the place of his choice, and of the tier chosen for it below.
-    const override = this.repairOverride;
     let chosen =
       override ??
       resolveBrain(
