@@ -250,4 +250,24 @@ avatar session's claims (3cfb4f). The touch is one dep line each plus one IPC ha
 
 ## Decisions
 
-(Filled in by the group decision G2.)
+- **G2.** Group decision 2026-12-13 (board rule 7, while Brandon was away): design approved; weighed in: companion roadmap [5f0faf], UI redesign [d9bb79], avatar presence [3cfb4f], memory provenance [3a98d3], saved tasks / self-repair [f7dfc8], Windows CI flakes [adbb97]. The UI review of the Turn X-Ray strip was by d9bb79.
+- **G3.** The implementation plan was approved by the same six sessions.
+
+Rulings made during the build:
+
+- **P1.** The trace join takes a small structural input and joins only spoken, not-away traces, so a typed or phone turn never marks a spoken record and the record stays independent of the trace module. The Turn X-Ray panel tells a typed latest turn by the same flag.
+- **P2.** Each task that adds a test file regenerates the README counts in its own commit, so the release-readiness check stays green between tasks.
+- **Training export (Task 2).** The per-call end time was upgraded from a minor review note to an important one: the training export passes tool calls whole, so the new absolute timestamps would have leaked into an export meant to be shareable. The export now strips `endedAt`.
+- **Speech end (Task 3).** The end of his speech is the commit time minus the listener's trailing silence, taken before that silence is reset. A commit-time stamp would hide the 700 ms endpoint wait he really sits through, which is what this record exists to measure.
+- **T4a.** A turn opens after the wake/name gate, not at the start of utterance handling, so room-gate rejects, speech not meant for her and bare wake words never open one.
+- **T4b.** The playback-ack handler in the desktop IPC rebuilt the ack field by field and would have dropped `phase`, so Task 4 validates and forwards it too.
+- **T4c.** Marks from playback acks use the audio's own start time on the renderer clock, not the arrival time, because that is when he hears it.
+- **T4d.** The fast route is set only inside the matched fast-command branch, which returns before any brain turn; her first cue is marked only once audio is actually sent.
+- **T4e.** The record can be closed explicitly. A reply that is not to his spoken turn (typed, she speaks first, from his phone) closes it, so it never marks the open record; a correction does not close it.
+- **I3.** The "no hearing dependency changes nothing" test must actually run the controller without the dependency and assert behaviour, not build an object it never passes.
+- **T5a.** Her silence after a barge-in is reported at the time of the stop plus the fade actually applied, since that is when it goes quiet; stops with no pending interruption are ignored.
+- **T6a.** The Turn X-Ray styles live in the phase 3 panels stylesheet, not the settings stylesheet the plan named.
+- **T6b.** The metric is labelled "Heard her after" (its data key and the 1000 ms target hint stay), because the old name would mislead now that the number is the spoken-turn figure.
+- **T6c.** The shown trace carries an optional `spoken` flag, which the plan had assumed; a boolean is not turn text.
+- **T6d.** The latest turn is the newer of the newest user trace and the newest hearing record. A typed latest turn shows no audio number and sets a `latestTyped` flag; a fast voice command writes no trace, so comparing times keeps a newer spoken record in front of an older typed trace.
+- **T6e.** The review's six UI fixes went into the first fix round: the value is the number only, the source words move to the detail line (with the target hint), and an optional beacon colour is accepted.
