@@ -4789,7 +4789,7 @@ export class Brain {
     const adapter = this.deps.desktop?.adapter;
     this.toolPresenceMember ??= createToolPresence({
       port,
-      away: () => this.turnAway,
+      away: () => this.turnAway || this.activeTaskId.startsWith("queue:"),
       ...(adapter || hands
         ? {
             getLayout: () =>
