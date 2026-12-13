@@ -100,7 +100,12 @@ export interface SelfRepairDaemon {
   getMcpHub(): McpHubLike | null;
   getEngine(): EngineForRepair | null;
   getManagedLlamaServer(): ManagedServerForRepair | null;
-  getBrain(): { isTurnActive(): boolean; setRepairHints(sink: RepairHintSink | null): void } | null;
+  getBrain(): {
+    isTurnActive(): boolean;
+    /** 8B-1: her brain holds its work while he talks over her, until his words are known. */
+    isHeldForWords(): boolean;
+    setRepairHints(sink: RepairHintSink | null): void;
+  } | null;
   getGameWatch(): { current(): { game: string } | null } | null;
   getSafeModeStatus(): { safeMode: boolean };
   getInitiative(): Pick<Initiative, "raise" | "holding"> | null;
@@ -230,6 +235,8 @@ export function registerSelfRepairSubsystem(
   const maxAttempts = (): number => config.value.selfRepair.maxAttempts;
   const gpuFree = (): boolean => (daemon.getGameWatch()?.current() ?? null) === null;
   const safeMode = (): boolean => daemon.getSafeModeStatus().safeMode;
+  /** 8B-1's hold: while her brain waits for his words, no voice or hearing check or fix runs. */
+  const held = (): boolean => daemon.getBrain()?.isHeldForWords() === true;
   const mcpNames: McpNameLookup = (id) =>
     config.value.mcp.servers.find((server) => server.id === id)?.name;
   const phraseFor = (job: RepairJob): string => jobPhrase(job, mcpNames);
@@ -364,8 +371,8 @@ export function registerSelfRepairSubsystem(
     clock,
     maxAttempts,
     gpuFree,
-    // The daemon's voice and ears serve the phone and `voice.say`, never a held conversation (R8).
-    isHeld: () => false,
+    isHeld: held,
+    // Her speech pauses for a barge-in only in the desktop app's voice, which its own host gates.
     isSpeakerPaused: () => false,
     safeMode,
     onOutcome: (job) => queueReport(() => afterOutcome(job)),
@@ -704,7 +711,7 @@ export function registerSelfRepairSubsystem(
         safeMode: safeMode(),
         enabled: enabled(),
         maxAttempts: maxAttempts(),
-        held: false,
+        held: held(),
       }),
       "repair.fixStats": async (params) => {
         ready();

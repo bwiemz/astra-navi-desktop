@@ -154,6 +154,8 @@ export type Rig = {
     stationRunning: boolean;
     pairedDevices: number;
     turnActive: boolean;
+    /** 8B-1: her brain holds its work for his words. */
+    heldForWords: boolean;
     engine: EngineForRepair | null;
     managed: ManagedServerForRepair | null;
     /** A desktop app is attached to this daemon over IPC. */
@@ -224,6 +226,7 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
     stationRunning: false,
     pairedDevices: 0,
     turnActive: false,
+    heldForWords: false,
     engine: options.engine ?? null,
     managed: options.managed ?? null,
     desktopAttached: false,
@@ -269,6 +272,7 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
     getManagedLlamaServer: () => state.managed,
     getBrain: () => ({
       isTurnActive: () => state.turnActive,
+      isHeldForWords: () => state.heldForWords,
       setRepairHints: (sink) => {
         brainSinks.push(sink);
       },

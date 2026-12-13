@@ -694,6 +694,13 @@ export interface DesktopVoiceRepair {
    * or played), his speech is being captured or turned into words, or a repair check runs.
    */
   inUse(): boolean;
+  /**
+   * True while her brain holds its work for his words (8B-1), or is being asked to: a listener
+   * rebuilt now would lose them.
+   */
+  held(): boolean;
+  /** True while her speech is paused for his barge-in (8B-1), to go on or be dropped. */
+  speakerPaused(): boolean;
 }
 
 export interface VoiceController {
@@ -2461,6 +2468,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       // A spoken reply still being written: a rebuild in a gap would leave the rest unspoken.
       (replyOpen && speakThisReply) ||
       listener?.busy() === true,
+    held: heldNow,
+    speakerPaused: () => speaker?.paused === true,
   };
 
   return {

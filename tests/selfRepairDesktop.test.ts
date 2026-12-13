@@ -21,7 +21,7 @@ import { TEST_PHRASE } from "../src/core/selfRepair/targets/voiceAndHearing.ts";
 import type { SpatialContextBinder } from "../src/core/spatialBinding.ts";
 import type { SpokenAudio, VoiceBackend } from "../src/core/voice/backend.ts";
 import { ExpressiveGpuTtsBackend } from "../src/core/voice/expressiveGpuTts.ts";
-import { Listener } from "../src/core/voice/listener.ts";
+import { Listener, type ListenerOptions } from "../src/core/voice/listener.ts";
 import {
   attachedLink,
   createDesktopSelfRepair,
@@ -207,9 +207,14 @@ class FakeVoice {
   rebuildHeals = true;
   gpu = false;
   busy = false;
+  /** 8B-1: her brain holds its work for his words, as this voice asked. */
+  held = false;
+  /** 8B-1: her speech is paused for his barge-in. */
+  paused = false;
   readonly rebuilds: string[] = [];
   synths = 0;
   readonly heard: Float32Array[] = [];
+  voiceStateReads = 0;
   hearingStateReads = 0;
 
   readonly repair: DesktopVoiceRepair = {
@@ -227,7 +232,10 @@ class FakeVoice {
           sampleRate: 24_000,
         });
       },
-      state: () => this.voiceState,
+      state: () => {
+        this.voiceStateReads += 1;
+        return this.voiceState;
+      },
       lastErrorClass: () => this.errorClass,
       usesGpu: () => this.gpu,
     },
@@ -248,6 +256,8 @@ class FakeVoice {
       lastErrorClass: () => this.errorClass,
     },
     inUse: () => this.busy,
+    held: () => this.held,
+    speakerPaused: () => this.paused,
   };
 }
 
@@ -414,21 +424,66 @@ describe("the desktop host over a link", () => {
     const link = new WatchedLink();
     const voice = new FakeVoice();
     voice.hearingState = "broken";
-    let held = true;
-    if (by === "daemon") link.state.held = true;
-    const { host } = makeHost(voice, link, clock, by === "desktop" ? { isHeld: () => held } : {});
+    if (by === "desktop") voice.held = true;
+    else link.state.held = true;
+    const { host } = makeHost(voice, link, clock);
     await started(link);
     host.hint("hearing-error");
     await pass(clock, 30_000);
     expect(voice.hearingStateReads).toBe(0);
     expect(voice.rebuilds).toEqual([]);
     expect(link.records.filter(isT("job-start"))).toEqual([]);
-    held = false;
+    voice.held = false;
     link.state.held = false;
     const end = await drive(clock, link.recorded(isT("job-end")));
     expect(end).toMatchObject({ outcome: "fixed" });
     expect(voice.hearingStateReads).toBeGreaterThan(0);
     expect(voice.rebuilds).toEqual(["hearing"]);
+  });
+
+  it.each(["voice", "hearing"] as const)(
+    "while her speech is paused for his barge-in, a %s job neither probes nor fixes until it goes on",
+    async (part) => {
+      const clock = new FakeRepairClock(START_MS);
+      const link = new WatchedLink();
+      const voice = new FakeVoice();
+      if (part === "voice") voice.voiceState = "broken";
+      else voice.hearingState = "broken";
+      voice.paused = true;
+      const reads = (): number =>
+        part === "voice" ? voice.voiceStateReads : voice.hearingStateReads;
+      const { host } = makeHost(voice, link, clock);
+      await started(link);
+      host.hint(part === "voice" ? "voice-error" : "hearing-error");
+      await pass(clock, 30_000);
+      expect(reads()).toBe(0);
+      expect(voice.rebuilds).toEqual([]);
+      expect(link.records.filter(isT("job-start"))).toEqual([]);
+      voice.paused = false;
+      const end = await drive(clock, link.recorded(isT("job-end")));
+      expect(end).toMatchObject({ outcome: "fixed" });
+      expect(reads()).toBeGreaterThan(0);
+      expect(voice.rebuilds).toEqual([part]);
+    },
+  );
+
+  it("a hold the daemon reports is read again while it lasts: its end is seen at the next check, not the next minute", async () => {
+    const clock = new FakeRepairClock(START_MS);
+    const link = new WatchedLink();
+    const voice = new FakeVoice();
+    voice.hearingState = "broken";
+    link.state.held = true;
+    const { host } = makeHost(voice, link, clock);
+    await started(link);
+    host.hint("hearing-error");
+    await pass(clock, 30_000);
+    expect(voice.hearingStateReads).toBe(0);
+    link.state.held = false;
+    // Two 5 s checks: the first reads the daemon again, the second sees the hold is over. Its
+    // settings are next read at the minute.
+    await pass(clock, 15_000);
+    expect(voice.hearingStateReads).toBeGreaterThan(0);
+    expect(link.records.filter(isT("job-start"))).toHaveLength(1);
   });
 
   it("a session-end on the main window appends host-stop, best effort (R4)", async () => {
@@ -874,6 +929,60 @@ describe("the desktop voice controller's repair API", () => {
     expect(v.controller.repair.inUse()).toBe(false);
     const end = await drive(v.clock, v.link.recorded(isT("job-end")));
     expect(end).toMatchObject({ outcome: "fixed" });
+    expect(v.backends).toHaveLength(2);
+  });
+
+  it("reads 8B-1's hold from her brain's hold events, and her speech paused by his barge-in", async () => {
+    const v = await realVoice([{}]);
+    const { repair } = v.controller;
+    expect(repair.held()).toBe(false);
+    v.controller.onBrainEvent({ type: "hold", state: "held" });
+    expect(repair.held()).toBe(true);
+    v.controller.onBrainEvent({ type: "hold", state: "settled", how: "edit" });
+    expect(repair.held()).toBe(false);
+
+    expect(repair.speakerPaused()).toBe(false);
+    // He talks over her while her audio plays: the listener hears his speech start.
+    v.controller.setSpeakerPlaying(true);
+    const ears = v.controller.listener() as unknown as { options: ListenerOptions } | null;
+    ears?.options.onSpeechStart();
+    expect(repair.speakerPaused()).toBe(true);
+    v.controller.stopSpeaking();
+    expect(repair.speakerPaused()).toBe(false);
+  });
+
+  it("a voice error while her brain is held for his words is probed and fixed only once the hold settles", async () => {
+    const v = await realVoice([{ fails: ENGINE_DIED }, {}]);
+    v.controller.onBrainEvent({ type: "hold", state: "held" });
+    v.controller.speaker()?.say("Hello there.");
+    await vi.waitFor(() => expect(v.hints).toEqual([["voice-error"]]));
+    await pass(v.clock, 30_000);
+    expect(v.link.records.filter(isT("job-start"))).toEqual([]);
+    expect(v.backends).toHaveLength(1);
+    v.controller.onBrainEvent({ type: "hold", state: "settled", how: "words" });
+    const end = await drive(v.clock, v.link.recorded(isT("job-end")));
+    expect(end).toMatchObject({ outcome: "fixed", fixThatWorked: "rebuild" });
+    expect(v.backends).toHaveLength(2);
+  });
+
+  it("a voice found broken while her speech is paused for his barge-in waits until the pause ends", async () => {
+    const v = await realVoice([{ fails: ENGINE_DIED }, {}]);
+    v.controller.setSpeakerPlaying(true);
+    const ears = v.controller.listener() as unknown as { options: ListenerOptions } | null;
+    ears?.options.onSpeechStart();
+    expect(v.controller.repair.speakerPaused()).toBe(true);
+    // Her check finds the voice broken while she is paused; nothing she says is played meanwhile.
+    await expect(v.controller.repair.voice.synthTest()).rejects.toBe(ENGINE_DIED);
+    expect(v.controller.repair.voice.state()).toBe("broken");
+    v.host.hint("voice-error");
+    await pass(v.clock, 30_000);
+    expect(v.link.records.filter(isT("job-start"))).toEqual([]);
+    expect(v.backends).toHaveLength(1);
+    // His words drop what she had left to say: the pause is over.
+    v.controller.stopSpeaking();
+    v.controller.setSpeakerPlaying(false);
+    const end = await drive(v.clock, v.link.recorded(isT("job-end")));
+    expect(end).toMatchObject({ outcome: "fixed", fixThatWorked: "rebuild" });
     expect(v.backends).toHaveLength(2);
   });
 

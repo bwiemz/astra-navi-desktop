@@ -93,9 +93,6 @@ export interface DesktopSelfRepairDeps {
   voice: Pick<VoiceController, "repair">;
   link: DaemonRepairLink;
   clock?: RepairClock;
-  /** A conversation he holds: voice and hearing repairs wait. The daemon's `held` counts too. */
-  isHeld?: () => boolean;
-  isSpeakerPaused?: () => boolean;
   /** Shown when a repair gave up and the daemon could not be told. */
   showNotice: (text: string) => void;
   mainWindow?: () => SessionEndSource | null;
@@ -186,8 +183,16 @@ export function createDesktopSelfRepair(deps: DesktopSelfRepairDeps): DesktopSel
       return last.maxAttempts;
     },
     gpuFree: async () => (await state())?.gpuFree === true,
-    isHeld: () => deps.isHeld?.() === true || last?.held === true,
-    ...(deps.isSpeakerPaused ? { isSpeakerPaused: deps.isSpeakerPaused } : {}),
+    // 8B-1: voice and hearing repairs wait while her brain holds its work for his words (as this
+    // voice asked, or as the daemon says) or her speech is paused for his barge-in.
+    isHeld: () => {
+      if (repair.held()) return true;
+      if (last?.held !== true) return false;
+      // Read again for the next check: a hold that ended is seen then, not at the next tick.
+      void state();
+      return true;
+    },
+    isSpeakerPaused: () => repair.speakerPaused(),
     // With no answer yet the supervisor waits: safe mode never fails open.
     safeMode: async () => {
       const now = await state();

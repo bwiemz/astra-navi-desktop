@@ -1105,6 +1105,46 @@ describe("hints", () => {
   });
 });
 
+describe("8B-1's hold", () => {
+  it("while her brain holds its work for his words, a daemon voice job neither probes nor rebuilds, and runs once it settles", async () => {
+    const rig = await makeRig();
+    rig.voiceAudio.voiceState = "broken";
+    rig.state.heldForWords = true;
+    const probes = vi.spyOn(rig.voiceAudio.repair.voice, "state");
+    await rig.start();
+    rig.voiceAudio.emit("voice-error");
+    // Half a minute of checks: the hold is read again every 5 s, and nothing else happens.
+    for (let i = 0; i < 6; i += 1) {
+      await rig.handle.journal.whenSaved();
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      await rig.clock.advance(5_000);
+    }
+    expect(probes).not.toHaveBeenCalled();
+    expect(rig.voiceAudio.rebuilds).toEqual([]);
+    expect(await rig.handle.journal.jobs()).toEqual([]);
+    // The desktop app reads the same hold for its own voice and hearing.
+    expect(await rig.rpc("repair.hostState")).toMatchObject({ held: true });
+
+    const fixed = nextEvent(rig, (e) => e.kind === "voice" && e.phase === "fixed");
+    rig.state.heldForWords = false;
+    await settle(rig, fixed);
+    expect(probes).toHaveBeenCalled();
+    expect(rig.voiceAudio.rebuilds).toEqual(["voice"]);
+    expect(await rig.rpc("repair.hostState")).toMatchObject({ held: false });
+  });
+
+  it("a hold starts no wait for a part that is not voice or hearing", async () => {
+    const rig = await notesRig();
+    rig.state.heldForWords = true;
+    const part = brokenPart(NOTES, { verifies: true });
+    await rig.start();
+    rig.handle.supervisor.addTarget(part);
+    const job = await runToEnd(rig, part, "fixed");
+    expect(job.outcome).toBe("fixed");
+    expect(part.runs).toBe(1);
+  });
+});
+
 describe("Initiative passes a report's part to deliver", () => {
   it("as targets, only when an event names one", async () => {
     const told: { text: string; targets?: readonly string[] }[] = [];
