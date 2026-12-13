@@ -6,6 +6,7 @@ import type { DoctorReport } from "../src/core/doctorFix.ts";
 import type { ShownTrace } from "../src/core/trace.ts";
 import type { DailyRitualsStatusView, SettingsBridge, SettingsPatch, SettingsView } from "../src/shared/settings.ts";
 import { openSettingsPage, type SettingsPage } from "./helpers/rendererHarness.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
 
@@ -1390,5 +1391,5 @@ describe("Phase 3 Control Center UIs — anchors, DOM safety, panels, and lock/o
     activeSettingsPage.click("cc-tab-memory");
     expect(activeSettingsPage.isShown("scrapbook-timeline-root")).toBe(true);
     expect(activeSettingsPage.isShown("cloud-cascade-root")).toBe(false);
-  }, 20_000);
+  }, testLimit(20_000));
 });

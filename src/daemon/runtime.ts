@@ -177,11 +177,7 @@ import {
 } from "../core/skillMdLoader.ts";
 import { dataWasSetAside, openImportedSkillRecordAtStart, type ImportedSkillEntry, type ImportedSkillRecord } from "../core/importedSkillRecord.ts";
 import { ensureLocalCopyKey } from "../core/snapshotVault.ts";
-import {
-  formatRawPointerContext,
-  SpatialContextBinder,
-  type SpatialContext,
-} from "../core/spatialBinding.ts";
+import { SpatialContextBinder } from "../core/spatialBinding.ts";
 import { excerpt, StandingOrders } from "../core/standingOrders.ts";
 import { CharacterStateMachine } from "../core/characterState.ts";
 import { CompanionSenses } from "../core/companionSenses.ts";
@@ -226,7 +222,6 @@ import {
   LinuxPactlCallProbe,
   type NativeSubstrateMediaStateLike,
 } from "../core/voice/callHushing.ts";
-import { USER_VOCAL_TONES, type UserVocalTone } from "../core/voice/expressiveAudio.ts";
 import { NATIVE_VOICE_IPC_CHANNELS } from "../shared/nativeVoiceIpc.ts";
 import { type HeardAudioFormat } from "../core/voice/heardAudio.ts";
 import type { KokoroLikeEngine } from "../core/voice/onnxVoice.ts";
@@ -271,6 +266,14 @@ import {
   type BuildWatchHandlers,
   type BuildWatchOverrides,
 } from "./handlers/buildWatchHandlers.ts";
+import {
+  answerFastVoiceFirst,
+  createChatHoldHandlers,
+  withPointerText,
+  type ChatHoldController,
+  type ChatSendInput,
+  type ChatSendResult,
+} from "./handlers/chatHoldHandlers.ts";
 import {
   createCompanionHandlers,
   type CompanionController,
@@ -733,6 +736,7 @@ export class AstraDaemon {
   private readonly cloudCascade: CloudCascadeController;
   private readonly syncConnectors: SyncConnectorsController;
   private readonly companion: CompanionController;
+  private readonly chatHold: ChatHoldController;
   private readonly buildWatch: BuildWatchHandlers;
   private readonly voiceAudio: VoiceAudioController;
   private readonly configRecovery: ConfigRecoveryController;
@@ -911,6 +915,12 @@ export class AstraDaemon {
       forgetPastExchanges: () => this.forgetPastExchanges(),
       briefingDayEnd: this.options.briefingDayEnd,
       formatAgendaBriefing: this.options.formatAgendaBriefing,
+    });
+    this.chatHold = createChatHoldHandlers({
+      getBrain: () => this.brain,
+      getSpatialBinder: () => this.spatialBinder,
+      sendChat: (input, onEvent) => this.sendChat(input, onEvent),
+      handleFastVoiceUtterance: (text, options) => this.handleFastVoiceUtterance(text, options),
     });
     this.buildWatch = createBuildWatchHandlers({
       dataPath: this.dataPath,
@@ -1786,12 +1796,9 @@ export class AstraDaemon {
     await this.pauseActiveQueueJobs("hands-off enabled");
   }
   async runQueuedTask(
-    task: string,
-    signal?: AbortSignal,
-    jobId?: string,
-    onOutsideText?: () => void,
+    ...args: Parameters<AgencyMissionController["runQueuedTask"]>
   ): Promise<string> {
-    return this.agencyMission.runQueuedTask(task, signal, jobId, onOutsideText);
+    return this.agencyMission.runQueuedTask(...args);
   }
   getPluginRegistry(): PluginRegistry | null {
     return this.pluginLifecycle.getPluginRegistry();
@@ -4851,28 +4858,9 @@ export class AstraDaemon {
   }
 
   async sendChat(
-    params: {
-      taskId?: string;
-      text: string;
-      modelOverride?: string;
-      spoken?: boolean;
-      vocalTone?: UserVocalTone;
-      vocalToneConfidence?: number;
-      away?: boolean;
-      dryRun?: boolean;
-      cloudConsent?: boolean;
-      /**
-       * The off-machine model (`offMachineConsentKey`) the user saw when consenting. Consent
-       * covers that model only: a turn that would go elsewhere is refused, not sent.
-       */
-      cloudConsentTarget?: string;
-      allowHistoryTransfer?: boolean;
-      pointerContext?: SpatialContext | string;
-      /** Once aborted, the turn is not begun (stopping a begun one is `Brain.cancelTask`). */
-      signal?: AbortSignal;
-    },
+    params: ChatSendInput,
     onEvent?: (event: string, params: unknown) => void,
-  ): Promise<{ ok: true; taskId: string; reply: string; dryRun?: boolean }> {
+  ): Promise<ChatSendResult> {
     if (!this.brain) throw new Error("Brain is not initialized.");
     const text = typeof params.text === "string" ? params.text : "";
     if (!text.trim()) throw new Error("chat.send requires non-empty text.");
@@ -4881,26 +4869,13 @@ export class AstraDaemon {
     // Resolve preview / dry-run mode BEFORE fast voice dispatch or any action runs.
     const dryRun = params.dryRun === true || this.brain.isDryRunMode();
     if (params.spoken === true) {
-      const fast = await this.handleFastVoiceUtterance(text, {
-        source: params.away === true ? "phone" : "voice",
-        dryRun,
-        onAudioFrame: (frame) => {
-          onEvent?.("voice.audio", {
-            earcon: frame.earcon,
-            sampleRate: frame.sampleRate,
-            channels: frame.channels,
-            pcm16le: frame.pcm16le.toString("base64"),
-          });
-        },
-      });
-      if (fast.matched) {
-        onEvent?.("text", { delta: fast.reply });
-        return {
-          ok: true,
-          taskId,
-          reply: fast.reply,
-          ...(dryRun || fast.dryRun ? { dryRun: true } : {}),
-        };
+      const fast = await answerFastVoiceFirst(
+        (utterance, options) => this.handleFastVoiceUtterance(utterance, options),
+        { text, away: params.away === true, dryRun },
+        onEvent,
+      );
+      if (fast) {
+        return { ok: true, taskId, reply: fast.reply, ...(fast.dryRun ? { dryRun: true } : {}) };
       }
     }
     let parsedOverride: TurnModelOverride | undefined;
@@ -4929,19 +4904,7 @@ export class AstraDaemon {
       parsedOverride = { provider: providerRaw, modelId };
     }
 
-    let effectiveText = text;
-    if (params.pointerContext !== undefined) {
-      let formattedPointer = "";
-      if (typeof params.pointerContext === "string") {
-        formattedPointer = formatRawPointerContext(params.pointerContext);
-      } else if (typeof params.pointerContext === "object" && params.pointerContext !== null) {
-        const binder = this.spatialBinder ?? new SpatialContextBinder();
-        formattedPointer = binder.formatForPrompt(params.pointerContext);
-      }
-      if (formattedPointer) {
-        effectiveText = `${effectiveText}\n${formattedPointer}`;
-      }
-    }
+    const effectiveText = withPointerText(text, params.pointerContext, this.spatialBinder);
 
     // The model consent was given for: the one the caller names, else where the message
     // would go now, as it is received. Fixed here, not when the turn runs: a message that
@@ -4957,12 +4920,7 @@ export class AstraDaemon {
               : this.routeLocality(taskId),
           );
 
-    const executeTurn = async (): Promise<{
-      ok: true;
-      taskId: string;
-      reply: string;
-      dryRun?: boolean;
-    }> => {
+    const executeTurn = async (): Promise<ChatSendResult> => {
       const brain = this.brain;
       if (!brain) throw new Error("Brain is not initialized.");
 
@@ -5198,44 +5156,6 @@ export class AstraDaemon {
         }, 10);
         return { ok: true };
       },
-      "chat.send": (params, ctx) => {
-        const rawPointer = params["pointerContext"];
-        const pointerContext =
-          typeof rawPointer === "string" ||
-          (typeof rawPointer === "object" && rawPointer !== null && !Array.isArray(rawPointer))
-            ? (rawPointer as SpatialContext | string)
-            : undefined;
-        const rawTone = typeof params["vocalTone"] === "string" ? params["vocalTone"] : undefined;
-        const vocalTone =
-          rawTone && (USER_VOCAL_TONES as readonly string[]).includes(rawTone)
-            ? (rawTone as UserVocalTone)
-            : undefined;
-        const vocalToneConfidence =
-          typeof params["vocalToneConfidence"] === "number" &&
-          Number.isFinite(params["vocalToneConfidence"])
-            ? Math.max(0, Math.min(1, params["vocalToneConfidence"]))
-            : undefined;
-        return this.sendChat(
-          {
-            taskId: typeof params["taskId"] === "string" ? params["taskId"] : undefined,
-            text: typeof params["text"] === "string" ? params["text"] : "",
-            modelOverride:
-              typeof params["modelOverride"] === "string" ? params["modelOverride"] : undefined,
-            spoken: params["spoken"] === true,
-            ...(vocalTone ? { vocalTone } : {}),
-            ...(vocalToneConfidence !== undefined ? { vocalToneConfidence } : {}),
-            away: params["away"] === true,
-            dryRun: params["dryRun"] === true,
-            cloudConsent: params["cloudConsent"] === true,
-            ...(typeof params["cloudConsentTarget"] === "string"
-              ? { cloudConsentTarget: params["cloudConsentTarget"] }
-              : {}),
-            allowHistoryTransfer: params["allowHistoryTransfer"] === true,
-            ...(pointerContext !== undefined ? { pointerContext } : {}),
-          },
-          (event, evParams) => ctx.emitEvent(event, evParams),
-        );
-      },
       "devices.revokeEverywhere": async (params) => {
         const deviceId = typeof params["deviceId"] === "string" ? params["deviceId"].trim() : "";
         if (!deviceId) {
@@ -5248,6 +5168,7 @@ export class AstraDaemon {
         return this.revokeDeviceEverywhere(deviceId, reason ? { reason } : undefined);
       },
       ...this.companion.buildRpcHandlers(),
+      ...this.chatHold.buildRpcHandlers(),
       ...this.buildWatch.buildRpcHandlers(),
       ...this.cloudCascade.buildRpcHandlers(),
       ...this.agencyMission.buildRpcHandlers(),

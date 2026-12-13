@@ -17,6 +17,7 @@ import type { ActionOutcome } from "./actionLog.ts";
 import {
   AgentQueueManager,
   setDefaultWorkspaceWorkflowRuntime,
+  type QueuedTaskWords,
 } from "./agentQueueCore.ts";
 import { createTools, pluginExecutorKey, type ToolHost } from "./agentTools.ts";
 import {
@@ -471,6 +472,11 @@ export interface ExecuteWorkflowOptions {
   onVisualTaint?: (seen: VisualCaptureTarget) => void;
   /** Stops the run: checked before every step and repair, and handed to the step being run. */
   signal?: AbortSignal;
+  /**
+   * Awaited before every step and every repair attempt, before the stop check. A hold for his
+   * words waits here: the step in flight finishes, and none starts until this resolves.
+   */
+  beforeStep?: (index: number) => Promise<void>;
   /**
    * First step to run (0-based). Without `resumeFrom` what the earlier steps read is not known,
    * so a run that starts past step 0 is judged as having read outside text and seen the screen.
@@ -3951,7 +3957,8 @@ export class WorkflowRunner {
         saveCheckpoint();
         continue;
       }
-      // Nothing new starts once the run has been told to stop.
+      // Nothing new starts once the run has been told to stop, or while a hold waits for his words.
+      await options.beforeStep?.(idx);
       if (signal?.aborted) return stopped(idx);
 
       const firstTry = await this.runSingleStep(
@@ -4040,6 +4047,7 @@ export class WorkflowRunner {
       // is stopped now, what that call did may have partly happened.
       let reachedTool = firstTry.reachedTool === true;
       for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        await options.beforeStep?.(idx);
         if (signal?.aborted) return stopped(idx, undefined, reachedTool);
         llmCalls += 1;
         try {
@@ -5308,8 +5316,12 @@ export function registerWorkspaceWorkflowSubsystem(
               ? record.payload["task"].trim()
               : undefined;
           if (taskStr) {
+            // His only when the daemon marked it so as it was queued: an unmarked record (queued
+            // by anyone else, or before the mark existed) vouches for nothing.
+            const words: QueuedTaskWords =
+              record.payload?.["taskBy"] === "owner" ? "his" : "not-his";
             return async ({ job, signal, noteOutsideText }) =>
-              daemon.runQueuedTask(taskStr, signal, job.id, noteOutsideText);
+              daemon.runQueuedTask(taskStr, signal, job.id, noteOutsideText, words);
           }
           // A job "carry on" started kept its task in memory only: it fails rather than hang.
           return carryOnRunAfterRestart(record.payload);
@@ -5395,8 +5407,8 @@ export function registerWorkspaceWorkflowSubsystem(
           exportWorkflow: (workflowId) => ready.runner.exportWorkflow(workflowId),
           importWorkflow: (rawOrPath) => ready.runner.importWorkflow(rawOrPath),
         },
-        runTask: (task, signal, jobId, onOutsideText) =>
-          daemon.runQueuedTask(task, signal, jobId, onOutsideText),
+        runTask: (task, signal, jobId, onOutsideText, words) =>
+          daemon.runQueuedTask(task, signal, jobId, onOutsideText, words),
       });
     },
     stop: async () => {
@@ -5499,6 +5511,15 @@ export function registerWorkspaceWorkflowSubsystem(
             ? await r.bindStepApprovals(workflowId, wfParams, rawApprovals)
             : undefined;
         const principal = rpcCtx?.principal;
+        // A chat task is his only from the person who owns this daemon (the brain holds the
+        // principal the local socket stamps on each of its requests), and never when she ran the
+        // command herself: `notHis` can only lower trust, so any caller may send it.
+        const typedByOwner =
+          !workflowId &&
+          taskStr !== undefined &&
+          principal !== undefined &&
+          principal === daemon.getBrain()?.getPrincipal() &&
+          params["notHis"] !== true;
 
         // Where an earlier run of this job got to, with what it had read: a resume after a
         // pause or a takeover carries on from the next step, judged as the unbroken run.
@@ -5550,7 +5571,14 @@ export function registerWorkspaceWorkflowSubsystem(
                 job: { id: string };
                 signal: AbortSignal;
                 noteOutsideText: () => void;
-              }) => daemon.runQueuedTask(taskStr, signal, job.id, noteOutsideText)
+              }) =>
+                daemon.runQueuedTask(
+                  taskStr,
+                  signal,
+                  job.id,
+                  noteOutsideText,
+                  typedByOwner ? "his" : "not-his",
+                )
             : undefined;
 
         return q.enqueue({
@@ -5569,6 +5597,8 @@ export function registerWorkspaceWorkflowSubsystem(
             ...(workflowId ? { workflowId, params: wfParams, dryRun } : {}),
             ...(approvedStepIds ? { approvedStepIds } : {}),
             ...(principal ? { principal } : {}),
+            // Written here only: a restart reads it to know the job is still his.
+            ...(typedByOwner ? { taskBy: "owner" } : {}),
           },
           ...(params["requiresApproval"] === true ? { requiresApproval: true } : {}),
           ...(typeof params["timeoutMs"] === "number" ? { timeoutMs: params["timeoutMs"] } : {}),

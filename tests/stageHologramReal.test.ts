@@ -3,6 +3,7 @@ import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { HologramTelemetry } from "../src/shared/hologramCamera.ts";
 import type { ActiveWindowDirection, WebcamPresenceStatus } from "../src/shared/ipc.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 /**
  * Real Babylon `NullEngine` `Stage` integration test for Hologram Mode:
@@ -383,5 +384,5 @@ describe("Real Babylon NullEngine Stage — Hologram Mode off-axis frustum, VRM 
     expect(Math.abs(offProj[8] ?? 0)).toBeLessThan(1e-6);
     expect(Math.abs(offProj[9] ?? 0)).toBeLessThan(1e-6);
     expect(fetchSpy).not.toHaveBeenCalled();
-  }, 20_000);
+  }, testLimit(20_000));
 });

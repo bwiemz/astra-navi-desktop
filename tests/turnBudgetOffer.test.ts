@@ -810,6 +810,32 @@ describe("carry on", () => {
     await brain.dispose();
   });
 
+  it('a stopped budget returns none, and then "carry on" over the offer line starts the job', async () => {
+    const { brain, events, prompts, script, clock, started } = await rig(dir);
+    let held = "";
+    script.reply = async (prompt) => {
+      const sum = tool(prompt, TOOLS.calculate);
+      await sum(SUM);
+      clock.t += DEFAULT_TURN_BUDGETS.spoken + 1;
+      await sum(SUM);
+      // Out of time: nothing more can start, so there is no work to hold.
+      held = brain.holdForWords();
+      prompt.say("[[neutral]] Four, Captain. That is all I got to.");
+    };
+    brain.send(WORDS, { spoken: true });
+    await brain.whenIdle();
+    expect(held).toBe("none");
+    expect(events.filter((event) => event.type === "hold")).toEqual([]);
+    expect(replies(events).at(-1)).toContain(BUDGET_OFFER_LINE);
+    brain.send(`${CUT_IN}\ncarry on`, { spoken: true });
+    await brain.whenIdle();
+    expect(started).toHaveLength(1);
+    expect(started[0]?.job.words).toBe(WORDS);
+    expect(prompts).toHaveLength(1);
+    expect(replies(events).at(-1)).toBe(CARRY_ON_CONFIRMATION);
+    await brain.dispose();
+  });
+
   it("finish it said while pointing takes it up", async () => {
     const { brain, events, prompts, script, clock, started } = await rig(dir);
     script.reply = (prompt) => obeyTheDecline(prompt, clock, DEFAULT_TURN_BUDGETS.spoken);

@@ -4,7 +4,13 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { ToolHost } from "../src/core/agentTools.ts";
 import { ConfigStore } from "../src/core/config.ts";
-import { cleanGameName, GameWatch, playTime, type PlaySession } from "../src/core/gameWatch.ts";
+import {
+  cleanGameName,
+  GameWatch,
+  isGameRunning,
+  playTime,
+  type PlaySession,
+} from "../src/core/gameWatch.ts";
 import { Initiative, type ShipEvent } from "../src/core/initiative.ts";
 import { TOOLS } from "../src/core/permissions.ts";
 import { buildSystemPrompt } from "../src/core/persona.ts";
@@ -682,5 +688,25 @@ describe("the setting for staying quiet in games", () => {
     const notice = main.slice(main.indexOf("function showNotice("));
     expect(notice.slice(0, notice.indexOf("\n}\n"))).toContain("const message = excerpt(text);");
     expect(main).not.toMatch(/new Notification\(\{[^}]*body: text/);
+  });
+});
+
+describe("whether a game is running, asked of a watch that may not be there", () => {
+  it("is a game only when a watch exists and says one is on", () => {
+    const playing = { current: () => ({ game: CIV, since: new Date(0) }) };
+    const idle = { current: () => null };
+    expect(isGameRunning(playing)).toBe(true);
+    expect(isGameRunning(idle)).toBe(false);
+    // No local daemon (the app attached to one, or started before its own): no watch, no game.
+    // `daemon?.getGameWatch()?.current() !== null` read this as a game (`undefined !== null`), so
+    // the expressive GPU voice never ran and said it had yielded to a game.
+    expect(isGameRunning(null)).toBe(false);
+    expect(isGameRunning(undefined)).toBe(false);
+  });
+
+  it("is what the desktop app's voice is told", async () => {
+    const main = await readFile(join(import.meta.dirname, "..", "src", "main", "index.ts"), "utf8");
+    expect(main).toContain("isGameModeActive: () => isGameRunning(daemon?.getGameWatch()),");
+    expect(main).not.toMatch(/getGameWatch\(\)\?\.current\(\) !== null/);
   });
 });

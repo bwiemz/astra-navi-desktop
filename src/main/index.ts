@@ -40,7 +40,7 @@ import {
   resolveDefaultEncryptedStoreOptions,
   type LocalSecretBackendProbe,
 } from "../core/secrets.ts";
-import type { GameWatch } from "../core/gameWatch.ts";
+import { isGameRunning, type GameWatch } from "../core/gameWatch.ts";
 import type { Initiative } from "../core/initiative.ts";
 import { type LanguageCode } from "../core/languages.ts";
 import { BRAIN_MODELS, findCatalogEntry, type BrainModel } from "../core/models.ts";
@@ -188,6 +188,7 @@ import {
   type DesktopSelfRepair,
 } from "./selfRepairDesktop.ts";
 import { createVoiceController } from "./voiceControl.ts";
+import { createVoiceHoldDeps } from "./voiceHoldWiring.ts";
 import {
   applyGpuCompositingEscapeHatch,
   resolveRecreateShowBehavior,
@@ -1594,7 +1595,7 @@ const voice = createVoiceController({
   expressiveGpuTtsConfig: () => config.value.voice.expressiveGpuTts,
   resourceGovernor: () => daemon?.getResourceGovernor() ?? null,
   getFreeVramBytes: () => daemon?.getEngine()?.freeVramBytes() ?? Promise.resolve(null),
-  isGameModeActive: () => daemon?.getGameWatch()?.current() !== null,
+  isGameModeActive: () => isGameRunning(daemon?.getGameWatch()),
   isOffline: () => daemon?.getOfflineCoordinator()?.getState().online === false,
   companionState: () => daemon?.getCompanionState()?.snapshot() ?? null,
   isScreenLocked: () => screenLocked,
@@ -1614,6 +1615,9 @@ const voice = createVoiceController({
     sendToWindow(channel, ...args);
   },
   interruptBrain,
+  // He talked over her (8B-1): her brain holds its work until his words are known; attached,
+  // her daemon's brain does.
+  ...createVoiceHoldDeps({ brain: () => brain, attached: () => attachedClient, toldStopped }),
   rebuildTrayMenu: () => rebuildTrayMenu(),
   onCallHushingChange: (_sig, state) => {
     syncUpdaterInhibitor("call-hushing", Boolean(state?.active), state?.appName ?? undefined);
@@ -2321,6 +2325,7 @@ function sendPresence(): void {
     activeJobs,
     activeGrants,
     contextTainted,
+    attached: attachedMode,
     senses: {
       watching: attachedMode ? (attachedPresence?.watching ?? config.value.sight.watch) : config.value.sight.watch,
       hearingPc: attachedMode ? (attachedPresence?.hearingPc ?? config.value.hearing.pcAudio) : config.value.hearing.pcAudio,

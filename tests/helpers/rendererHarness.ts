@@ -1555,6 +1555,7 @@ export async function openCompanionPage(
         ...(overrides?.contextTainted !== undefined
           ? { contextTainted: overrides.contextTainted }
           : {}),
+        ...(overrides?.attached !== undefined ? { attached: overrides.attached } : {}),
         webcamPausedReason: basePausedReason,
         activeJobs: overrides?.activeJobs ?? activeJobs,
         senses: {

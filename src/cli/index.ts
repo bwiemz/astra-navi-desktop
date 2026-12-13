@@ -2741,6 +2741,8 @@ export async function runCli(
           ...(paramsObj ? { params: paramsObj } : {}),
           ...(flags["dry-run"] === true ? { dryRun: true } : {}),
           ...(approvedStepIds && approvedStepIds.length > 0 ? { approvedStepIds } : {}),
+          // Run by her own shell, the text is hers even once he lets the command run.
+          ...(process.env[HER_COMMAND_ENV] !== undefined ? { notHis: true } : {}),
         });
         out.write(`${JSON.stringify(result, null, 2)}\n`);
         return 0;

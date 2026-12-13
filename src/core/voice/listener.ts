@@ -1004,6 +1004,11 @@ export interface ListenerOptions {
     /** `speechEndAt` is when his speech ended (epoch ms), not when the endpoint was committed. */
     meta?: { speechEndAt?: number },
   ): void;
+  /**
+   * Something heard ended without words: too short to count as speech (a click, a cough), or
+   * the recogniser found no words in it. Not called for an utterance handled natively.
+   */
+  onEndedWithoutWords?: () => void;
   /** `error` is what was thrown, so a fixed class can be read from it (never its words). */
   onError(message: string, error?: unknown): void;
 }
@@ -1477,6 +1482,7 @@ export class Listener {
     this.announcedStart = false;
     if (!wasSpeech) {
       this.options.streamingAsrGate?.reset();
+      this.options.onEndedWithoutWords?.();
       return;
     }
 
@@ -1535,6 +1541,8 @@ export class Listener {
         noiseFloorRms: this.noiseFloorRms,
       };
       this.options.onUtterance(text, sttMs, speaker, audioStats, { speechEndAt });
+    } else {
+      this.options.onEndedWithoutWords?.();
     }
   }
 }

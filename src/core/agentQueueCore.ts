@@ -1241,9 +1241,16 @@ export interface WorkspaceWorkflowRuntimeRef {
     task: string,
     signal: AbortSignal,
     jobId: string,
-    onOutsideText?: () => void,
+    onOutsideText: (() => void) | undefined,
+    words: QueuedTaskWords,
   ): Promise<string>;
 }
+
+/**
+ * Whether a queued chat task's words are his: "his" only when the code that queued it knows he
+ * typed them (the daemon's own owner, through `queue.enqueue`); anything else vouches nothing.
+ */
+export type QueuedTaskWords = "his" | "not-his";
 
 let activeWorkspaceWorkflowRuntime: WorkspaceWorkflowRuntimeRef | null = null;
 

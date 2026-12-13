@@ -583,6 +583,24 @@ describe("P4-4 / v2-panel-security-qa: Strict contextPulseTaint, history excisio
       }).canClear,
     ).toBe(false);
   });
+
+  it("keeps contextPulseTaint for an edit turn whose record copies a pulse-tainted answer", () => {
+    // The record of the answer he cut in on carries her pulse-influenced words into the edit.
+    expect(
+      canClearContextPulseTaintForNextTurn({
+        history: [],
+        nextTurnHasPulse: false,
+        nextTurnCarriesTaintedRecord: true,
+      }),
+    ).toEqual({ canClear: false, reasons: ["next_turn_interruption_record"] });
+    expect(
+      canClearContextPulseTaintForNextTurn({
+        history: [],
+        nextTurnHasPulse: false,
+        nextTurnCarriesTaintedRecord: false,
+      }),
+    ).toEqual({ canClear: true, reasons: [] });
+  });
 });
 
 describe("P4-4 / SA-3: Calm Proactivity Fabric, Backoff, Quiet Category & 3 Calm Tactical Whispers", () => {

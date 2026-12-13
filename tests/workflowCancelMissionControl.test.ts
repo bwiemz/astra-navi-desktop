@@ -18,6 +18,7 @@ import {
   startNotesMcpServer,
   startWorkflowDaemon,
 } from "./helpers/workflowDaemonRig.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const ipcHandlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
 vi.mock("electron", () => ({
@@ -100,7 +101,7 @@ describe("Mission Control's Stop for a workflow run", () => {
     // With nothing running, Stop says so.
     const idle = (await action(event, wf.id, "workflow:cancel")) as { ok: boolean };
     expect(idle.ok).toBe(false);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("the panel's Stop button is live only while a run started there is going", async () => {
     const { Window } = await import("happy-dom");

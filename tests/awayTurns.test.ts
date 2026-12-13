@@ -559,6 +559,7 @@ describe("a message from another device", () => {
       spoken: false,
       initiated: false,
       away: true,
+      reply: expect.any(String) as string,
     });
     expect(results).toHaveLength(3);
     for (const result of results) {

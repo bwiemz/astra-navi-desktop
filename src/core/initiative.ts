@@ -1029,6 +1029,10 @@ export class Initiative {
             summary,
             actionKey: event.key ?? `${event.kind}:${channel}`,
             provenanceClass: "agent_inferred",
+            // What a program, a page or a window wrote is filed as outside text, which recall
+            // never brings back to her; otherwise it would return as something she gathered.
+            ...(event.outsideText === true ? { readOutsideText: true } : {}),
+            ...(event.seenOnScreen && event.seenOnScreen.length > 0 ? { visualTaint: true } : {}),
           });
         } catch {
           // Episodic store may be closed during teardown; never disrupt delivery.

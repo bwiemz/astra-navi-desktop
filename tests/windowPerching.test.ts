@@ -72,13 +72,20 @@ const LEFT_NEG_DISPLAY: PerchDisplay = {
   primary: false,
 };
 
-async function waitFor(predicate: () => boolean, timeoutMs = 4000, label = "condition"): Promise<void> {
+async function waitFor(
+  predicate: () => boolean,
+  timeoutMs = 4000,
+  label = "condition",
+  state?: () => string,
+): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (predicate()) return;
     await new Promise((resolve) => setTimeout(resolve, 15));
   }
-  throw new Error(`Timed out waiting for ${label}`);
+  // A stalled runner can carry the clock past the deadline between two looks: look once more.
+  if (predicate()) return;
+  throw new Error(`Timed out waiting for ${label}${state ? ` (${state()})` : ""}`);
 }
 
 describe("WindowPerchEngine — geometry, clamping, multi-monitor, carry & cursor dodging", () => {
@@ -738,6 +745,19 @@ describe.skipIf(!shouldRunPrivateBus())(
         if (!found) throw new Error("Astra stage window missing");
         return found.frameGeometry;
       };
+      // What a wait that runs out reports. A failed KWin call matters most: a failed NextCmd
+      // ends the script's polling, and no move reaches the stage after it.
+      const kwinState = (): string => {
+        const stage = kwin?.windows().find((w) => w.internalId === "{astra-stage}")?.frameGeometry;
+        const { targetRect, carryUpdates } = controller.getTelemetry();
+        return [
+          `stage ${stage ? `${stage.x},${stage.y} ${stage.width}x${stage.height}` : "missing"}`,
+          `target ${targetRect ? `${targetRect.x},${targetRect.y}` : "none"}`,
+          `state ${controller.getStatus().state}`,
+          `carryUpdates ${carryUpdates}`,
+          `failed KWin calls ${JSON.stringify(kwin?.failedCalls ?? [])}`,
+        ].join("; ");
+      };
 
       // 1. Wait until KWin actually moves Astra's stage window onto Kate's title bar (y = 540 - 430 + 32 = 142).
       await waitFor(
@@ -746,6 +766,7 @@ describe.skipIf(!shouldRunPrivateBus())(
           Math.abs(stageWin().y - (540 - 430 + 32)) <= 2,
         4000,
         "initial KWin Wayland perch on Kate",
+        kwinState,
       );
       expect(kwin.printed).toEqual([]);
       // Zero focus theft: active window is still Kate, never Astra!
@@ -781,6 +802,7 @@ describe.skipIf(!shouldRunPrivateBus())(
           Math.abs(stageWin().y - (600 - 430 + 32)) <= 3,
         4000,
         "KWin Wayland drag carry",
+        kwinState,
       );
       expect(controller.getTelemetry().carryUpdates).toBeGreaterThanOrEqual(1);
 
@@ -794,6 +816,7 @@ describe.skipIf(!shouldRunPrivateBus())(
           controller.getTelemetry().stageRect?.height === 820,
         4000,
         "KWin Wayland balloon expand while perched",
+        kwinState,
       );
       kwin.moveWindow("{astra-stage}", { x: stageWin().x, y: stageWin().y, width: 280, height: 430 });
       await waitFor(
@@ -804,6 +827,7 @@ describe.skipIf(!shouldRunPrivateBus())(
           Math.abs(stageWin().y - (600 - 430 + 32)) <= 3,
         4000,
         "KWin Wayland compact shrink re-anchor to titlebar-top",
+        kwinState,
       );
 
       // 4. Cursor approaches right-center of Astra's perch on Wayland -> she steps left out of the cursor's way!
@@ -813,6 +837,7 @@ describe.skipIf(!shouldRunPrivateBus())(
         () => controller.getStatus().state === "dodging" && stageWin().x < perchedX - 140,
         4000,
         "KWin Wayland cursor dodge",
+        kwinState,
       );
       expect(controller.getTelemetry().dodgeCount).toBeGreaterThanOrEqual(1);
 
@@ -822,6 +847,7 @@ describe.skipIf(!shouldRunPrivateBus())(
         () => controller.getStatus().state === "perched" && Math.abs(stageWin().x - perchedX) <= 3,
         4000,
         "KWin Wayland dodge return",
+        kwinState,
       );
 
       // 5. Switch to Konsole on the second monitor (HDMI-1, x >= 2560, 2x DPR) -> hops monitors cleanly!
@@ -830,6 +856,7 @@ describe.skipIf(!shouldRunPrivateBus())(
         () => stageWin().x >= 2560 && controller.getTelemetry().monitorHops >= 1,
         4000,
         "KWin Wayland multi-monitor hop",
+        kwinState,
       );
       expect(controller.getTelemetry().displayId).toBe("HDMI-1");
       expect(controller.getTelemetry().scaleFactor).toBe(2);
@@ -844,6 +871,7 @@ describe.skipIf(!shouldRunPrivateBus())(
           Math.abs(stageWin().y - 960) <= 2,
         4000,
         "KWin private window pause & restore",
+        kwinState,
       );
 
       kwin.activate("{bank-3}");
@@ -855,20 +883,23 @@ describe.skipIf(!shouldRunPrivateBus())(
           ),
         2000,
         "KWin banking window scrubbed inside KWin",
+        kwinState,
       );
       const allSentPayloads = kwin.sent.map((c) => c.args.join(" ")).join("\n");
       expect(allSentPayloads).not.toContain("canary-secret-vault-99");
       expect(allSentPayloads).not.toContain("canary-acct-77");
       expect(kwin.printed).toEqual([]);
+      expect(kwin.failedCalls).toEqual([]);
 
       // 7. Disable perching -> stops KWin perch bridge, restores saved corner, and reinstalls corner helper.
       controller.syncGate({ enabled: false });
-      await waitFor(() => restoredCalls === 1, 4000, "corner helper restoration");
+      await waitFor(() => restoredCalls === 1, 4000, "corner helper restoration", kwinState);
       expect(restoredCorner).toEqual({ right: 2260 + 280, bottom: 960 + 430 });
       expect(kwin.loadedNames()).toEqual([]);
 
       await controller.dispose();
-    });
+      // Each wait above has its own 4 s bound; the whole run needs room for a busy runner on top.
+    }, 60_000);
 
     it("never emits print or console calls inside perchHelperScript", () => {
       const script = perchHelperScript({
