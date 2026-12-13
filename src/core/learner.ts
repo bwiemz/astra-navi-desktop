@@ -891,4 +891,9 @@ export class Learner {
       .catch((error: unknown) => console.warn("[learner] could not save the journal:", error));
     return this.saveChain;
   }
+
+  /** Settles once every journal save asked for so far is written (or has failed and been said). */
+  flush(): Promise<void> {
+    return this.saveChain;
+  }
 }
