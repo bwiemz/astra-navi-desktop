@@ -960,6 +960,8 @@ describe("Phase 3 Control Center UIs — anchors, DOM safety, panels, and lock/o
       diagnostics: Record<string, unknown>,
       traces: ShownTrace[] = [],
     ): Promise<{ root: DomLike; text: () => string }> => {
+      // A test may mount more than once: end the earlier sandbox so its globals are not leaked.
+      activeSandbox?.cleanup();
       activeSandbox = createHappyDomSandbox();
       const root = activeSandbox.window.document.createElement("div");
       activeSandbox.window.document.body.append(root);
