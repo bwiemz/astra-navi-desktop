@@ -683,7 +683,7 @@ describe("Phase 4 Unified QA Regression Suite (9 P1 Blockers + 7 Minors)", () =>
       localAddresses: () => ["127.0.0.1"],
       onSay: () => true,
       onStop: () => undefined,
-      passwordCost: 4,
+      passwordCost: 1 << 14,
     });
     await station.start();
     cleanups.push(async () => station.stop());
@@ -945,7 +945,7 @@ describe("Phase 4 Unified QA Regression Suite (9 P1 Blockers + 7 Minors)", () =>
       port: 0,
       mdns: false,
       localAddresses: () => ["127.0.0.1"],
-      passwordCost: 4,
+      passwordCost: 1 << 14,
       onSay: () => true,
       onStop: () => undefined,
       decodeOpusFrames: async (packets) => {
@@ -1227,7 +1227,7 @@ describe("Phase 4 Unified QA Regression Suite (9 P1 Blockers + 7 Minors)", () =>
       port: 0,
       mdns: false,
       localAddresses: () => ["127.0.0.1"],
-      passwordCost: 4,
+      passwordCost: 1 << 14,
       onSay: () => true,
       onStop: () => undefined,
       onDeviceRevoked: (ev) => {

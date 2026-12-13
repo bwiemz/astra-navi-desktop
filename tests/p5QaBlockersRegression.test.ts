@@ -282,7 +282,7 @@ describe("Phase 5 Unified QA Regression Suite (Blockers 1-7 & Minors 1-8)", () =
       port: 0,
       mdns: false,
       localAddresses: () => ["127.0.0.1"],
-      passwordCost: 1024,
+      passwordCost: 1 << 14,
       onSay: (text, _device, options) => {
         receivedSayOpts.push({ text, audioTaint: options?.audioTaint });
         return takeAwayMessage(brain, text, () => undefined, options);
@@ -427,7 +427,7 @@ describe("Phase 5 Unified QA Regression Suite (Blockers 1-7 & Minors 1-8)", () =
       port: 0,
       mdns: false,
       localAddresses: () => ["127.0.0.1"],
-      passwordCost: 1024,
+      passwordCost: 1 << 14,
       onSay: () => true,
       onStop: () => undefined,
     });
