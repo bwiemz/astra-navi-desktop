@@ -586,6 +586,7 @@ export class Recall {
     const pool = rawPool.filter(
       (m) =>
         !skip.has(m.kind) &&
+        m.heldForReview !== true &&
         (options.includeQuarantined === true || m.quarantined !== true) &&
         (options.includeOutsideTainted === true ||
           !isUntrustedOrLocalOnlyMemory({ ...m, quarantined: false })) &&

@@ -1764,7 +1764,7 @@ async function runCase(test: EvalCase): Promise<Score & Seen> {
   turn = Math.max(0, test.turns.length - 1);
   seen.notes = memory
     .all()
-    .filter((m) => isActiveMemory(m))
+    .filter((m) => isActiveMemory(m) && m.heldForReview !== true)
     .map((m) => ({ text: m.text, told: inferProvenanceClass(m) === "owner_direct" }));
   seen.ms = Date.now() - started;
   if (activeBackend === "managed-llama") {

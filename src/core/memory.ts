@@ -16,6 +16,7 @@ import {
   readFileNoFollow,
   UnsealedFileRefusedError,
 } from "./encryptedStore.ts";
+import { RELATED_SHARE, sharedWordShare } from "./memoryProvenance.ts";
 import { searchableText, tokenize } from "./memoryText.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import {
@@ -159,6 +160,7 @@ export const SET_ASIDE_REASONS = [
   "replaced_by_owner",
   "owner_kept_other",
   "actr_decay",
+  "edited",
 ] as const;
 export type SetAsideReason = (typeof SET_ASIDE_REASONS)[number];
 
@@ -183,13 +185,22 @@ function setAsideExpired(memory: Memory, now: Date): boolean {
 
 /** What setting a note aside records (see `MemoryStore.invalidateFact`). */
 export interface SetAsideInput {
-  by: "dreaming" | "review";
+  by: "dreaming" | "review" | "conversation" | "owner_edit";
   how: SetAsideReason;
   /** The note that took its place. */
   causeId: string;
   /** For a merge: what the surviving note took over from this one, given back on restore. */
   gaveCause?: { hits: number; tags: string[] };
 }
+
+/** What `MemoryStore.correct` did, or why it did nothing. */
+export type CorrectionResult =
+  | { outcome: "replaced"; memory: Memory; replacedId: string }
+  | { outcome: "held"; memory: Memory; keptId: string }
+  | {
+      outcome: "refused";
+      reason: "unknown" | "owner_rule" | "untrusted" | "unrelated" | "same";
+    };
 
 /** How the owner settled a flagged note (see `MemoryStore.resolveReview`). */
 export type ReviewDecision =
@@ -305,7 +316,7 @@ const MemorySchema = z.object({
   // imported id, a `url:` tag can be long): the notes file must still load after any pass.
   setAside: z
     .object({
-      by: z.enum(["dreaming", "review"]),
+      by: z.enum(["dreaming", "review", "conversation", "owner_edit"]),
       how: z.enum(SET_ASIDE_REASONS),
       causeId: z.string(),
       at: z.string(),
@@ -316,6 +327,11 @@ const MemorySchema = z.object({
       gaveCause: z.object({ hits: z.number(), tags: z.array(z.string()) }).optional(),
     })
     .optional(),
+  /**
+   * True for a guess saved while it contradicts something the owner told her: invisible to her
+   * (instructions, recall, auto-surfacing) until he settles it through the review list.
+   */
+  heldForReview: z.boolean().optional(),
   /** ISO timestamp of the last proactive surfacing of this memory (enforces 7-day cooldown, `S-5`). */
   proactiveSurfacedAt: z.string().optional(),
 });
@@ -573,6 +589,16 @@ export function isUntrustedOrLocalOnlyMemory(
   );
 }
 
+/** True for a guess held back until the owner settles it against something he told her. */
+export function isHeldForReview(m: Memory): boolean {
+  return m.heldForReview === true;
+}
+
+/** True for a note resting on his own word or pinned by him: a guess may not overwrite it. */
+export function isProtectedNote(m: Memory): boolean {
+  return m.pinned === true || inferProvenanceClass(m) === "owner_direct";
+}
+
 /** True when a memory is active (not invalidated, not quarantined, not untrusted/local-only, and not outside_tainted). */
 export function isActiveMemory(memory: Memory): boolean {
   if (memory.validUntil !== undefined && memory.validUntil !== null) return false;
@@ -792,6 +818,8 @@ export interface SaveInput {
   pinned?: boolean;
   source?: MemorySource;
   provenanceClass?: ProvenanceClass;
+  /** Saved held: invisible to her until the owner settles it (see `holdConflictingGuess`). */
+  heldForReview?: boolean;
   reason?: string;
   sourceExcerpt?: string;
   subject?: string;
@@ -1935,6 +1963,7 @@ export class MemoryStore {
       invalidatedByEpisodeId: input.invalidatedByEpisodeId ?? null,
       ...(input.sourceTurnId !== undefined ? { sourceTurnId: input.sourceTurnId } : {}),
       ...(input.pinned !== undefined ? { pinned: input.pinned } : {}),
+      ...(input.heldForReview === true ? { heldForReview: true } : {}),
       ...(input.source ? { source: input.source } : {}),
       ...(cleanReason ? { reason: cleanReason } : {}),
       ...(cleanExcerpt ? { sourceExcerpt: cleanExcerpt } : {}),
@@ -2695,6 +2724,8 @@ export class MemoryStore {
       return { resolved: updated !== null, setAside: [] };
     }
     this.clearReviewBetween(id, partners);
+    // Whatever stays active is no longer held back: he has seen it and decided.
+    delete memory.heldForReview;
     const setAside: string[] = [];
     if (decision.choice === "both") {
       const dismiss = (note: Memory, other: string): void => {
@@ -2705,6 +2736,7 @@ export class MemoryStore {
         if (!partner) continue;
         dismiss(memory, partnerId);
         dismiss(partner, id);
+        delete partner.heldForReview;
       }
       await this.persist();
     } else {
@@ -2723,6 +2755,72 @@ export class MemoryStore {
       }
     }
     return { resolved: true, setAside };
+  }
+
+  /**
+   * The active note he told her (or pinned) that holds the slot `subject` + `field`, if any.
+   * Gathered notes, closed notes, held notes and the like are ignored.
+   */
+  protectedSlotHolder(subject: string, field: string, namespace?: string): Memory | undefined {
+    const wantSubject = normalizeEntity(subject);
+    const wantField = normalizeField(field);
+    if (!wantSubject || !wantField) return undefined;
+    return this.memories.find(
+      (m) =>
+        isActiveMemory(m) &&
+        !isHeldForReview(m) &&
+        isProtectedNote(m) &&
+        m.namespace === namespace &&
+        m.subject === wantSubject &&
+        m.field === wantField,
+    );
+  }
+
+  /**
+   * Saves a guess that contradicts a note he told her, held: she cannot see it until he settles
+   * it. Both notes are put on the review list (`inferred_vs_owner`). The told note is untouched.
+   */
+  async holdConflictingGuess(input: SaveInput, conflictsWithId: string): Promise<Memory> {
+    const { memory } = await this.save({ ...input, heldForReview: true });
+    await this.flagForReview([conflictsWithId, memory.id], "inferred_vs_owner");
+    return memory;
+  }
+
+  /**
+   * Corrects a note: the old one is closed onto the set-aside list (restorable for
+   * `SET_ASIDE_KEEP_DAYS`) and the new text takes its place. When the old note rests on his word
+   * and the new one is only a guess, the guess is saved held instead and the old note stays.
+   */
+  async correct(
+    oldId: string,
+    input: SaveInput,
+    options: { relatedByMeaning?: boolean; addressTerms?: readonly string[] } = {},
+  ): Promise<CorrectionResult> {
+    this.assertWritable();
+    if (this.rules.some((r) => r.id === oldId)) return { outcome: "refused", reason: "owner_rule" };
+    const old = this.memories.find((m) => m.id === oldId);
+    if (!old || (old.validUntil ?? null) !== null) return { outcome: "refused", reason: "unknown" };
+    if (isUntrustedOrLocalOnlyMemory(old)) return { outcome: "refused", reason: "untrusted" };
+    if (old.kind !== input.kind) return { outcome: "refused", reason: "unrelated" };
+    if (oneLine(input.text) === old.text) return { outcome: "refused", reason: "same" };
+    const related =
+      options.relatedByMeaning === true ||
+      sharedWordShare(old.text, input.text, options.addressTerms ?? ["Captain"]) >= RELATED_SHARE;
+    if (!related) return { outcome: "refused", reason: "unrelated" };
+
+    const inputIsTold = inferProvenanceClass({ ...input, tags: input.tags ?? [] }) === "owner_direct";
+    if (isProtectedNote(old) && !inputIsTold) {
+      const held = await this.holdConflictingGuess(input, oldId);
+      return { outcome: "held", memory: held, keptId: oldId };
+    }
+    const { memory } = await this.save(input);
+    if (memory.id === oldId) return { outcome: "refused", reason: "same" };
+    const how: SetAsideReason = inputIsTold ? "replaced_by_owner" : "superseded";
+    await this.invalidateFact(oldId, {
+      ownerConfirmed: true,
+      setAside: { by: "conversation", how, causeId: memory.id },
+    });
+    return { outcome: "replaced", memory, replacedId: oldId };
   }
 
   /** Takes `id` and `partners` off each other's review marks; a mark left empty goes. */
@@ -3512,7 +3610,9 @@ export class MemoryStore {
   ): string {
     const nowMs = options.nowMs ?? Date.now();
     const lambda = options.actrLambda ?? ACT_R_DECAY_LAMBDA;
-    const list = this.scoped(namespace).filter((m) => !isUntrustedOrLocalOnlyMemory(m));
+    const list = this.scoped(namespace).filter(
+      (m) => !isUntrustedOrLocalOnlyMemory(m) && !isHeldForReview(m),
+    );
     const byRecent = (a: Memory, b: Memory): number => b.updatedAt.localeCompare(a.updatedAt);
     const byUse = (a: Memory, b: Memory): number => b.hits - a.hits || byRecent(a, b);
     const byActr = (a: Memory, b: Memory): number =>
@@ -3783,7 +3883,7 @@ export class MemoryStore {
  * tainted, untrusted, connector/local-only, `outside_tainted`, `imported`, and poisoned notes.
  */
 export function isCleanAutoSurfaceMemory(memory: Memory): boolean {
-  if (!isActiveMemory(memory)) return false;
+  if (!isActiveMemory(memory) || isHeldForReview(memory)) return false;
   const provenance = inferProvenanceClass(memory);
   if (provenance === "outside_tainted" || provenance === "imported") return false;
   if (memory.source === "imported") return false;
