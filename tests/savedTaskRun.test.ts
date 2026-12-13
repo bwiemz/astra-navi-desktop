@@ -440,7 +440,7 @@ describe("running a saved task", () => {
 
     const rootReason =
       /^the value for "folder" is a whole drive or folder root, which a saved task won't act on\.$/;
-    it.each(["//", "/.", "/..", "/home/..", "/./"])(
+    it.each(["//", "/.", "/..", "/home/..", "/./", "./", "../", ".//", "/home/../"])(
       "refuses %j, another way of writing the root, before anything runs (I4)",
       async (value) => {
         const wf = await savedCleanup();
@@ -451,8 +451,8 @@ describe("running a saved task", () => {
       },
     );
 
-    it.each(["C:/.", "C:\\.."])(
-      "refuses %j, another way of writing a drive's root on Windows (I4)",
+    it.each(["C:/.", "C:\\..", "C:\\.\\", ".\\", "..\\", "./"])(
+      "refuses %j, another way of writing a root under Windows rules (I4)",
       async (value) => {
         const wf = await savedCleanup();
         const out = await runSavedTask(wf, { folder: value }, deps({ windows: true }));
@@ -462,16 +462,15 @@ describe("running a saved task", () => {
       },
     );
 
-    it("still runs a folder under his home (I4)", async () => {
-      const wf = await savedCleanup();
-      const out = await runSavedTask(
-        wf,
-        // A folder like /home/brandon/Downloads; tests have a home of their own.
-        { folder: join(homedir(), "Downloads") },
-        deps({ windows: false }),
-      );
-      expect(out.ran).toBe(true);
-    });
+    // A folder like /home/brandon/Downloads; tests have a home of their own.
+    it.each([join(homedir(), "Downloads"), `${join(homedir(), "Downloads")}/`])(
+      "still runs a folder under his home: %j (I4)",
+      async (value) => {
+        const wf = await savedCleanup();
+        const out = await runSavedTask(wf, { folder: value }, deps({ windows: false }));
+        expect(out.ran).toBe(true);
+      },
+    );
   });
 
   it("refuses a task that was edited on disk after he approved it", async () => {

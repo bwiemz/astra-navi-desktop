@@ -18,9 +18,10 @@ export const SAVED_TASK_PARAM_PATTERN = "^[^'\"`$;&|<>\\\\\\r\\n]+$";
 
 /**
  * Whether a blank's value is a whole drive or folder root: `/`, `\`, `.`, `..`, or a drive
- * letter with or without its slash, however it is spelled (`//`, `/.`, `/home/..`, and on
- * Windows `C:/.` or `C:\..`). A saved `find` filled in with one would act on the whole
- * system, and the pattern above lets all of these through (or would, but for the backslash).
+ * letter with or without its slash, however it is spelled (`//`, `/.`, `/home/..`, `./`,
+ * `../`, and on Windows `C:/.`, `C:\..` or `.\`). A saved `find` filled in with one would act
+ * on the whole system, and the pattern above lets all of these through (or would, but for the
+ * backslash).
  */
 export function isWholeRootValue(value: string, windows = process.platform === "win32"): boolean {
   const v = value.trim();
@@ -29,10 +30,16 @@ export function isWholeRootValue(value: string, windows = process.platform === "
     return true;
   }
   const rootish = (n: string): boolean => n === "/" || n === "." || n === "..";
-  if (rootish(posix.normalize(v))) return true;
+  // `normalize` keeps a separator at the end (`./`, `../`): it is taken off before comparing,
+  // from after the root only, so `/` and `C:\` stay themselves.
+  const p = posix.normalize(v);
+  const pRoot = p.startsWith("/") ? "/" : "";
+  if (rootish(pRoot + p.slice(pRoot.length).replace(/(?<!\/)\/+$/, ""))) return true;
   if (!windows) return false;
   const n = win32.normalize(v);
-  return rootish(n) || n === win32.parse(n).root;
+  const { root } = win32.parse(n);
+  const trimmed = root + n.slice(root.length).replace(/(?<![\\/])[\\/]+$/, "");
+  return rootish(trimmed) || trimmed === root;
 }
 
 /**
