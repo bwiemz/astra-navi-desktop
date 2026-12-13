@@ -16,6 +16,7 @@ import {
   describeSavedTaskFailure,
   describeSavedTaskRun,
   runSavedTask,
+  savedTaskParamsSchema,
   type RunSavedTaskDeps,
 } from "../src/core/savedTaskRun.ts";
 import { createSaveTaskTool, type SaveTaskDraft } from "../src/core/savedTaskTools.ts";
@@ -659,5 +660,123 @@ describe("a failing check stops the task, and he is told so (N6)", () => {
     expect(text).toMatch(/: it broke\. Not run: step 2 \(run_command: find /);
     expect(looksLikeFailedResult(text)).toBe(true);
     expect(deletions()).toHaveLength(0);
+  });
+});
+
+describe("a blank that fills a path must be a full path (9j P1)", () => {
+  const notRunReason = (out: Awaited<ReturnType<typeof runSavedTask>>): string =>
+    out.ran ? "RAN" : out.reason;
+
+  it("refuses a relative folder with nothing listed or asked", async () => {
+    const wf = await savedCleanup();
+    const out = await runSavedTask(wf, { folder: "Downloads" }, deps());
+    expect(notRunReason(out)).toBe(
+      `the value for "folder" must be a full path, like ${folder}, not "Downloads".`,
+    );
+    expect(ran).toEqual([]);
+    expect(asks).toEqual([]);
+  });
+
+  it("uses a stock example when the blank has none", async () => {
+    const wf = await savedCleanup({
+      params: [{ name: "folder", type: "string", description: "Where to clean" }],
+    });
+    const out = await runSavedTask(wf, { folder: "Downloads" }, deps());
+    expect(notRunReason(out)).toBe(
+      'the value for "folder" must be a full path, like /home/brandon/Downloads, not "Downloads".',
+    );
+  });
+
+  it("refuses ~ as a start, since single quotes keep it from being expanded", async () => {
+    const wf = await savedCleanup();
+    const out = await runSavedTask(wf, { folder: "~/Downloads" }, deps());
+    expect(notRunReason(out)).toMatch(/must be a full path.*not "~\/Downloads"/);
+    expect(ran).toEqual([]);
+  });
+
+  it("refuses a value with a leading space", async () => {
+    const wf = await savedCleanup();
+    expect(notRunReason(await runSavedTask(wf, { folder: ` ${folder}` }, deps()))).toMatch(
+      /must be a full path/,
+    );
+  });
+
+  it("runs a full path as before", async () => {
+    const wf = await savedCleanup();
+    const out = await runSavedTask(wf, { folder }, deps());
+    expect(out.ran).toBe(true);
+    expect(deletions()).toHaveLength(1);
+  });
+
+  it("does not ask a blank that is no path to be one", async () => {
+    did("run_command", { command: "echo hi" }, OUTSIDE);
+    const wf = await saveTask(
+      cleanup({
+        name: "Say it",
+        params: [{ name: "word", type: "string", description: "What", example: "hi" }],
+        steps: [{ tool: "run_command", args: { command: "echo '{{word}}'" } }],
+      }),
+    );
+    expect((await runSavedTask(wf, { word: "hello" }, deps())).ran).toBe(true);
+  });
+
+  it("shows her what a blank looked like last time in the tool's schema", async () => {
+    const wf = await savedCleanup();
+    const schema = savedTaskParamsSchema(wf) as {
+      properties: Record<string, { description: string }>;
+    };
+    expect(schema.properties["folder"]?.description).toBe(`Where to clean (last time: ${folder})`);
+  });
+
+  it("leaves a task saved before examples were kept as it was", async () => {
+    const wf = await savedCleanup();
+    const old = {
+      ...wf,
+      params: wf.params.map((p) => {
+        const copy: Record<string, unknown> = { ...p };
+        delete copy["example"];
+        return copy;
+      }),
+    } as WorkflowSpec;
+    const schema = savedTaskParamsSchema(old) as {
+      properties: Record<string, { description: string }>;
+    };
+    expect(schema.properties["folder"]?.description).toBe("Where to clean");
+  });
+});
+
+describe("the result carries what the preview showed (9j P3)", () => {
+  it("puts the preview's figures on the step that had one, and none on a step without", async () => {
+    did("run_command", { command: "df -h" }, OUTSIDE);
+    const wf = await saveTask(
+      cleanup({
+        name: "Check then clean",
+        steps: [
+          { tool: "run_command", args: { command: "df -h '{{folder}}'" } },
+          { tool: "run_command", args: { command: "find '{{folder}}' -name '*.tmp' -delete" } },
+        ],
+      }),
+    );
+    listing = () => `107\n${44_300_000_000}\ttotal\n${folder}/a.tmp`;
+    const out = await runSavedTask(wf, { folder }, deps());
+    if (!out.ran) throw new Error(out.reason);
+    const text = describeSavedTaskRun(wf, out.result, out.previews);
+    const lines = text.split("\n");
+    expect(lines[1]).not.toContain("preview");
+    expect(lines[2]).toContain("done — the preview had shown 107 items, 41.3 GB");
+    expect(text.length).toBeLessThanOrEqual(1500);
+  });
+
+  it("keeps the step's own output after the figures", () => {
+    const spec = {
+      name: "C",
+      steps: [{ id: "s0", tool: "run_command" }],
+    } as unknown as WorkflowSpec;
+    const result = {
+      ok: true,
+      stepResults: [{ stepId: "s0", index: 0, repaired: false, ok: true, output: "removed" }],
+    } as unknown as Parameters<typeof describeSavedTaskRun>[1];
+    const text = describeSavedTaskRun(spec, result, new Map([["s0", "3 items, 30 B"]]));
+    expect(text).toContain("1. run_command: done — the preview had shown 3 items, 30 B; removed");
   });
 });

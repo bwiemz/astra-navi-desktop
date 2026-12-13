@@ -275,7 +275,12 @@ export const WorkflowSpecSchema = z.object({
   revisions: z.array(WorkflowRevisionSchema).min(1),
   preChecks: z.array(WorkflowPreCheckSchema),
   steps: z.array(WorkflowStepSchema).min(1).max(60),
-  params: z.array(SkillParamSchema).max(24).default([]),
+  // `example` is what a saved task's blank held when it was saved ("last time: ..."). Optional:
+  // a spec saved before it existed has none, and still loads.
+  params: z
+    .array(SkillParamSchema.extend({ example: z.string().max(400).optional() }))
+    .max(24)
+    .default([]),
   paramsSchema: z
     .record(z.string(), z.unknown())
     .default({ type: "object", properties: {}, required: [] }),

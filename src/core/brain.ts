@@ -122,6 +122,7 @@ import {
   describeSavedTaskFailure,
   describeSavedTaskRun,
   runSavedTask,
+  savedTaskParamsSchema,
   type SavedTaskFailure,
 } from "./savedTaskRun.ts";
 import {
@@ -2921,6 +2922,16 @@ export class Brain {
                       : {}),
                   });
                 }
+                // A saved task or skill that ran did something, as an action tool does. These
+                // handlers write no trace record, so it is counted here, by how the reply reads:
+                // one that did not run ("Not run: ...", "That failed: ...") adds nothing.
+                if (
+                  (toolName.startsWith("workflow:") || toolName.startsWith("skill:")) &&
+                  typeof result === "string" &&
+                  !looksLikeFailedResult(result)
+                ) {
+                  this.actionsRun += 1;
+                }
                 collectPrivacySignalsFromValue(result, privacyBuckets, {
                   scanAppsInStrings: true,
                   scanDomainCandidates: true,
@@ -4650,10 +4661,11 @@ export class Brain {
         const toolKey = seen.has(candidateKey) ? `workflow:${wf.id}` : candidateKey;
         if (seen.has(toolKey)) continue;
         seen.add(toolKey);
-        const schemaObj =
-          wf.paramsSchema &&
-          typeof wf.paramsSchema === "object" &&
-          wf.paramsSchema["type"] === "object"
+        const schemaObj = wf.savedTask
+          ? savedTaskParamsSchema(wf)
+          : wf.paramsSchema &&
+              typeof wf.paramsSchema === "object" &&
+              wf.paramsSchema["type"] === "object"
             ? wf.paramsSchema
             : { type: "object", properties: {}, required: [] };
         const fn = defineChatSessionFunction({
@@ -4688,7 +4700,7 @@ export class Brain {
                 });
                 if (!run.ran) return `Not run: ${run.reason}`;
                 if (!run.result.ok) return describeSavedTaskFailure(wf, input ?? {}, run.result);
-                return describeSavedTaskRun(wf, run.result);
+                return describeSavedTaskRun(wf, run.result, run.previews);
               }
               const res = await activeRunner.execute(wf.id, input ?? {}, {
                 dryRun: Boolean(host.dryRun),

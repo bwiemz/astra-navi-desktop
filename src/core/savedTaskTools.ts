@@ -11,10 +11,13 @@ import {
   deriveStepPreview,
   findDeleteHasUngroupedOr,
   formatPreviewSummary,
+  pathPositionBlanks,
   runPreviewListings,
   type PreviewSummaryItem,
 } from "./savedTaskPreview.ts";
 import {
+  EXAMPLE_FULL_PATH,
+  isFullPath,
   isWholeRootValue,
   OWN_MACHINE_TOOLS,
   SAVED_TASK_PARAM_PATTERN,
@@ -227,7 +230,7 @@ export function checkSaveDraft(
         const at = m.index;
         if (isCommand && !isWholeSingleQuotedWord(value, at, m[0].length)) {
           return refuse(
-            `step ${i + 1} must write the blank inside single quotes, as '{{${blank}}}', so what is filled in cannot change the command.`,
+            `step ${i + 1} must write the blank inside single quotes, as '{{${blank}}}', so what is filled in cannot change the command. To add to it, put the extra part outside the quotes: '{{${blank}}}'/sub, not '{{${blank}}}/sub'.`,
           );
         }
       }
@@ -245,6 +248,14 @@ export function checkSaveDraft(
       (step.tool === TOOLS.runCommand ||
         (step.tool === TOOLS.remote && step.args["action"] === "run"));
     if (!runsCommand) continue;
+    // A blank that starts a path is used inside single quotes, where `~` and a relative
+    // folder would mean something else (the daemon's own folder), so its example must be full.
+    for (const name of pathPositionBlanks(command)) {
+      const example = blanks.find((p) => p.name === name && p.type === "string")?.example;
+      if (example !== undefined && !isFullPath(example)) {
+        return refuse(`the example for "${name}" must be a full path, like ${EXAMPLE_FULL_PATH}.`);
+      }
+    }
     if (findDeleteHasUngroupedOr(command)) {
       return refuse(
         `step ${i + 1}'s find uses -o without \\( … \\) around the tests, so -delete would apply only to the last one. Put the tests inside \\( … \\).`,
@@ -414,6 +425,8 @@ function buildSpec(draft: SaveTaskDraft, base: WorkflowSpec): WorkflowSpec {
     description: p.description,
     required: true,
     ...(p.type === "string" ? { pattern: SAVED_TASK_PARAM_PATTERN } : {}),
+    // Kept so the tool she calls later can show what the blank looked like this time.
+    ...(p.example !== undefined ? { example: p.example } : {}),
   }));
   const properties = Object.fromEntries(
     params.map((p) => [
@@ -633,9 +646,15 @@ export function createSaveTaskTool(
 
           const name = draft.name.trim();
           const outsideText = journal.anyOutsideText();
+          // A command step with no why would show him the runner's internal id; give it a plain one.
+          const steps = draft.steps.map((s) =>
+            (s.tool === TOOLS.runCommand || s.tool === TOOLS.remote) && !s.args["why"]
+              ? { ...s, args: { ...s.args, why: `Part of the saved task "${name}".` } }
+              : s,
+          );
           const compiled = await deps.recorder.compileLiveTraceToWorkflow(
             { name, description: draft.description, mode: "agent_run" },
-            draft.steps.map((s) => ({
+            steps.map((s) => ({
               tool: s.tool,
               args: s.args,
               ok: true,
@@ -646,7 +665,7 @@ export function createSaveTaskTool(
             return "That failed: some steps cannot be part of a saved task (the recorder skips them), so nothing was saved.";
           }
           const changedArgs = compiled.spec.steps.findIndex((s, i) =>
-            Object.entries(draft.steps[i]?.args ?? {}).some(([k, v]) => s.args[k] !== v),
+            Object.entries(steps[i]?.args ?? {}).some(([k, v]) => s.args[k] !== v),
           );
           if (changedArgs >= 0) {
             return `That failed: step ${changedArgs + 1} would have been changed in saving (something was cut or hidden), so nothing was saved.`;

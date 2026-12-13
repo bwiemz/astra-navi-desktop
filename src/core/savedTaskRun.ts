@@ -4,11 +4,19 @@ import {
   buildPreviewWorkflow,
   deriveStepPreview,
   formatPreviewSummary,
+  pathPositionBlanks,
+  previewFigures,
   runPreviewListings,
   type ListingSummary,
   type PreviewSummaryItem,
 } from "./savedTaskPreview.ts";
-import { isOfferableWorkflow, isWholeRootValue, rootBlankReason } from "./savedTasks.ts";
+import {
+  EXAMPLE_FULL_PATH,
+  isFullPath,
+  isOfferableWorkflow,
+  isWholeRootValue,
+  rootBlankReason,
+} from "./savedTasks.ts";
 import type { WorkflowSpec } from "./workflowRecorder.ts";
 import {
   approveStepForKeys,
@@ -54,7 +62,13 @@ export interface RunSavedTaskDeps {
 }
 
 export type SavedTaskRunResult =
-  { ran: true; result: WorkflowExecutionResult } | { ran: false; reason: string };
+  | {
+      ran: true;
+      result: WorkflowExecutionResult;
+      /** For each step he was shown a preview of, what it showed ("107 items, 41.3 GB"). */
+      previews?: ReadonlyMap<string, string>;
+    }
+  | { ran: false; reason: string };
 
 /** The longest text a blank may hold when the task runs. */
 const MAX_BLANK_CHARS = 200;
@@ -107,6 +121,60 @@ function blankTooLong(wf: WorkflowSpec, params: Readonly<Record<string, unknown>
 }
 
 /**
+ * A blank that fills a path (where a `find` starts, an operand of `rm` or `du`) must hold a
+ * full path. Inside the single quotes it sits in, `~` is not expanded and a relative folder
+ * means the daemon's own folder: the preview would find nothing, or the run would clean a
+ * different one. Returns the reason, or null.
+ */
+function blankNotFullPath(
+  wf: WorkflowSpec,
+  params: Readonly<Record<string, unknown>>,
+): string | null {
+  const pathBlanks = new Set<string>();
+  for (const step of wf.steps) {
+    const tool = step.tool ?? "run_command";
+    const command = step.args["command"] ?? step.command;
+    const runs =
+      tool === "run_command" ||
+      (tool === "remote" && (step.args["action"] ?? step.action) === "run");
+    if (runs && typeof command === "string") {
+      for (const name of pathPositionBlanks(command)) pathBlanks.add(name);
+    }
+  }
+  for (const p of wf.params) {
+    if (p.type !== "string" || !pathBlanks.has(p.name)) continue;
+    const value = Object.hasOwn(params, p.name) ? params[p.name] : p.defaultValue;
+    if (typeof value === "string" && !isFullPath(value)) {
+      return `the value for "${p.name}" must be a full path, like ${p.example ?? EXAMPLE_FULL_PATH}, not "${value}".`;
+    }
+  }
+  return null;
+}
+
+/**
+ * The parameter schema of a saved task's tool, with what each blank held when it was saved
+ * added to its description ("... (last time: /home/brandon/Downloads)"), so she can see what
+ * a value looks like. A task saved before examples were kept is shown as it was.
+ */
+export function savedTaskParamsSchema(wf: WorkflowSpec): Record<string, unknown> {
+  const schema = (
+    wf.paramsSchema && typeof wf.paramsSchema === "object" && wf.paramsSchema["type"] === "object"
+      ? structuredClone(wf.paramsSchema)
+      : { type: "object", properties: {}, required: [] }
+  ) as Record<string, unknown>;
+  const properties = schema["properties"];
+  if (typeof properties !== "object" || properties === null) return schema;
+  for (const p of wf.params) {
+    const prop = (properties as Record<string, unknown>)[p.name];
+    if (p.example === undefined || typeof prop !== "object" || prop === null) continue;
+    const prior = (prop as { description?: unknown }).description;
+    const description = typeof prior === "string" && prior !== "" ? prior : p.description;
+    (prop as Record<string, unknown>)["description"] = `${description} (last time: ${p.example})`;
+  }
+  return schema;
+}
+
+/**
  * Runs a saved task as he approved it. `listed` only names the task: it is read again from
  * disk and must still be exactly what he approved, and that one copy is what is previewed
  * and run. Nothing runs, listings included, until he has said yes to what would run.
@@ -123,6 +191,8 @@ export async function runSavedTask(
   }
   const tooLong = blankTooLong(wf, given);
   if (tooLong) return notRun(tooLong);
+  const notFull = blankNotFullPath(wf, given);
+  if (notFull) return notRun(notFull);
 
   // Checks every blank against its pattern before anything runs, and says what each step does.
   // Before he has said OK to look, the gate must not read a server's files or kept copies
@@ -143,6 +213,8 @@ export async function runSavedTask(
   const asking = plan.steps.filter((s) => s.ok && s.decision === "ask");
   const taskKeys = asking.flatMap((s) => (s.approvalKey ? [s.approvalKey] : []));
   const exactOf = new Map(plan.steps.map((s) => [s.stepId, s.exactAction ?? s.stepId]));
+  /** What the summary he said yes to showed for each step: carried into the result she is handed. */
+  const previews = new Map<string, string>();
   const execute = async (): Promise<SavedTaskRunResult> => {
     // No repair: a patched step would run unseen and re-save the task under a new digest.
     const result = await deps.runner.execute(wf, given, {
@@ -162,7 +234,7 @@ export async function runSavedTask(
         at: (deps.now?.() ?? new Date()).toISOString(),
       });
     }
-    return { ran: true, result };
+    return { ran: true, result, previews };
   };
 
   const changing = wf.steps.filter((s) => deriveStepPreview(s) !== null);
@@ -280,6 +352,9 @@ export async function runSavedTask(
     if (!grewSince(shown, again)) break;
     shown = again;
   }
+  for (const item of shown.items) {
+    if (item.preview !== "none") previews.set(item.stepId, previewFigures(item.preview));
+  }
   return execute();
 }
 
@@ -298,17 +373,28 @@ const oneLine = (text: string, limit: number): string => {
  * and, in a 16k window, helped push the next reply out. It starts with "Ran", so no check
  * that reads a reply for failure can take its step output ("0 failed") for a failed run.
  */
-export function describeSavedTaskRun(wf: WorkflowSpec, result: WorkflowExecutionResult): string {
+export function describeSavedTaskRun(
+  wf: WorkflowSpec,
+  result: WorkflowExecutionResult,
+  previews?: ReadonlyMap<string, string>,
+): string {
   const toolOf = new Map(wf.steps.map((s) => [s.id, s.tool ?? s.id]));
   const done = result.stepResults.filter((s) => s.ok).length;
   const head = `Ran the saved task "${wf.name}": ${done} of ${wf.steps.length} steps done.`;
   const lines: string[] = [];
   let size = head.length;
   for (const [i, step] of result.stepResults.entries()) {
-    const text = oneLine(
+    const shownFigures = step.ok ? previews?.get(step.stepId) : undefined;
+    const said = oneLine(
       step.ok ? (step.output ?? "") : (step.reason ?? step.output ?? ""),
       MAX_STEP_OUTPUT_CHARS,
     );
+    // What the preview showed is what she may say about the amount: the step's own output
+    // (often nothing, for a delete) says none, and she would invent one.
+    const text =
+      shownFigures === undefined
+        ? said
+        : `the preview had shown ${shownFigures}${said ? `; ${said}` : ""}`;
     const what = step.ok ? "done" : "failed";
     const line = `${i + 1}. ${toolOf.get(step.stepId) ?? step.stepId}: ${what}${text ? ` — ${text}` : ""}`;
     const left = result.stepResults.length - i - 1;

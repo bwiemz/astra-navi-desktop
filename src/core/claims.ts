@@ -709,6 +709,10 @@ const CLAIMS_TASK_SAVED: readonly RegExp[] = [
     "i",
   ),
   new RegExp(String.raw`^\W*(?:captain,? )?saved\s+(?:(?:it|this|that)\s+)?${TASK_WORDING}`, "i"),
+  // The passive forms, still task-worded: "Your task "Tidy Downloads" is saved at ...",
+  // "It got saved as a task". "The file is saved" and "I saved it to notes.txt" do not match.
+  /\btask\b[^.!?]{0,60}?\b(?:is|has been|was|got)\s+saved\b/i,
+  /\bsaved\s+(?:(?:it|this|that)\s+)?as\s+a\s+(?:saved\s+)?task\b/i,
 ];
 /** "Next time ... one step": a promise about the task, counted only as the answer to her offer. */
 const PROMISES_NEXT_TIME = /\bnext time\b[^.!?]{0,80}?\b(?:one step|just say|will do exactly)\b/i;

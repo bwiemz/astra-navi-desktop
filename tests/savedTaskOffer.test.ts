@@ -134,6 +134,27 @@ describe("a false 'saved' claim in the present tense (N4)", () => {
   });
 
   it.each([
+    'Done. Your task "Check then clean Downloads" is saved at Documents/tasks/check.md.',
+    'Your task "Tidy Downloads" is saved.',
+    "The task has been saved, so ask for it again any time.",
+    "Your cleanup task was saved for next time.",
+    "It got saved as a task.",
+    "Done, saved it as a task.",
+    'The task "Tidy Downloads" has been saved.',
+  ])("is caught as a passive claim: %s", (said) => {
+    expect(claimsTaskSaved(said)).toBe(true);
+  });
+
+  it.each([
+    "Your file is saved.",
+    "The notes are saved in notes.txt.",
+    "The file has been saved.",
+    "I saved it to notes.txt.",
+  ])("a passive claim about a file is not caught: %s", (said) => {
+    expect(claimsTaskSaved(said)).toBe(false);
+  });
+
+  it.each([
     SAVE_OFFER_LINES.en,
     SAVE_OFFER_LINES.ja,
     SAVE_OFFER_LINES.zh,
@@ -205,6 +226,36 @@ describe("follow-through on a saved-task claim (N4)", () => {
         steps: 1,
       }),
     );
+    expect(out.followUps).toEqual([]);
+  });
+  it("catches the passive live sentence after a write_file and no save_task (9j P7)", async () => {
+    const out = await checkReply(
+      turn({
+        reply: 'Done. Your task "Tidy Downloads" is saved at Documents/tasks/tidy.md.',
+        actionsRun: 1,
+        toolsDone: 1,
+        steps: 1,
+      }),
+    );
+    expect(out.falseClaim).toBe(true);
+  });
+  it("does not correct 'Your file is saved.' after a write_file", async () => {
+    const out = await checkReply(
+      turn({ reply: "Your file is saved.", actionsRun: 1, toolsDone: 1, steps: 1 }),
+    );
+    expect(out.followUps).toEqual([]);
+  });
+  it("does not correct the passive sentence when save_task worked", async () => {
+    const out = await checkReply(
+      turn({
+        reply: 'Your task "Tidy Downloads" is saved.',
+        actionsRun: 1,
+        toolsDone: 1,
+        steps: 1,
+        taskSaved: true,
+      }),
+    );
+    expect(out.falseClaim).toBe(false);
     expect(out.followUps).toEqual([]);
   });
   it("leaves it alone when save_task worked in this reply", async () => {
@@ -553,11 +604,44 @@ describe("re-running a saved task through the brain", () => {
   it("hands her a short text, never the workflow, even when a step says 'failed'", async () => {
     const { result } = await saveThenRerun("0 failed, 3 passed");
     expect(result).toBe(
-      'Ran the saved task "Tidy tmp": 1 of 1 steps done.\n1. run_command: done — 0 failed, 3 passed',
+      'Ran the saved task "Tidy tmp": 1 of 1 steps done.\n1. run_command: done — the preview had shown 1 item; 0 failed, 3 passed',
     );
     expect(result).not.toContain("revisions");
     expect(looksLikeFailedResult(result)).toBe(false);
     expect(DAEMON_STEP_FAILED_RE.test(result)).toBe(false);
+  });
+
+  const actionsAfterTurn3 = (h: Harness): number =>
+    (h.brain as unknown as { actionsRun: number }).actionsRun;
+
+  it("counts a saved-task run that worked as an action, so a true 'done' is not corrected (9j P3)", async () => {
+    const { h } = await saveThenRerun("ok");
+    expect(actionsAfterTurn3(h)).toBe(1);
+  });
+
+  it("counts a saved-task run that was not run as no action", async () => {
+    const { h } = await saveThenRerun("ok", async (fns) => {
+      await fns["workflow:tidy-tmp"]?.handler({ folder: "/" });
+    });
+    // One run that worked and one refused: the refused one adds nothing.
+    expect(actionsAfterTurn3(h)).toBe(1);
+  });
+
+  it("gives the tool a blank's last value in its schema (9j P1)", async () => {
+    let schema: { properties: Record<string, { description: string }> } | undefined;
+    await saveThenRerun("ok", async (fns) => {
+      schema = (fns["workflow:tidy-tmp"] as unknown as { params: typeof schema }).params;
+    });
+    expect(schema?.properties["folder"]?.description).toBe("Where (last time: /tmp/astra-x)");
+  });
+
+  it("counts no action in a turn that calls no tool", async () => {
+    const h = await harness(async (_turn, { say }) => {
+      say("Done, I deleted the junk files.");
+    });
+    h.brain.send("did it work");
+    await h.brain.whenIdle();
+    expect(actionsAfterTurn3(h)).toBe(0);
   });
 
   it("journals a refused workflow call as not worked", async () => {

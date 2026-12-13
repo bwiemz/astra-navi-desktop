@@ -176,14 +176,19 @@ function deriveFind(command: string, tokens: readonly Token[]): string | null {
 
 const RM_FLAGS = new Set(["-r", "-R", "-f", "-rf", "-fr", "-Rf", "-fR", "--"]);
 
-/** `du -sb --` of the paths `rm` was given, as written. */
-function deriveRm(command: string, tokens: readonly Token[]): string | null {
+/** The words after `rm` that are paths: what is left once its flags are taken off. */
+function rmOperands(tokens: readonly Token[]): Token[] {
   let i = 1;
   while (i < tokens.length && RM_FLAGS.has(tokens[i]?.value ?? "")) {
     i += 1;
     if (tokens[i - 1]?.value === "--") break;
   }
-  const paths = tokens.slice(i);
+  return tokens.slice(i);
+}
+
+/** `du -sb --` of the paths `rm` was given, as written. */
+function deriveRm(command: string, tokens: readonly Token[]): string | null {
+  const paths = rmOperands(tokens);
   const first = paths[0];
   const last = paths[paths.length - 1];
   if (!first || !last) return null;
@@ -218,6 +223,54 @@ function deriveCommand(written: string): { text: string; format: ListingFormat }
         ? deriveRm(command, tokens)
         : null;
   return text === null ? null : { text, format: program === "find" ? "find" : "du" };
+}
+
+/** The words of a `find` that are where it starts: after its leading -H/-L/-P, before the first test. */
+function findRoots(tokens: readonly Token[]): Token[] {
+  const roots: Token[] = [];
+  for (const t of tokens.slice(1)) {
+    if (["-H", "-L", "-P"].includes(t.value) && roots.length === 0) continue;
+    if (t.value.startsWith("-") || ["(", ")", "!", ","].includes(t.value)) break;
+    roots.push(t);
+  }
+  return roots;
+}
+
+/** The operands of a `du`: every word that is not a flag, and all after `--`. */
+function duOperands(tokens: readonly Token[]): Token[] {
+  const out: Token[] = [];
+  let flags = true;
+  for (const t of tokens.slice(1)) {
+    if (flags && t.value === "--") flags = false;
+    else if (!flags || !t.value.startsWith("-")) out.push(t);
+  }
+  return out;
+}
+
+/**
+ * The blanks that stand where a path starts in one simple command: the starting point of a
+ * `find`, an operand of `rm` or `du`. These are the same words `deriveFind` and `deriveRm`
+ * hand to the listing, so a blank here is one whose value picks which files are touched. A
+ * blank counts only when the word begins with it (`'{{folder}}'` or `'{{folder}}'/sub`): one
+ * that sits in the middle of a path leaves the start to the text before it. Empty for a
+ * command that is not one simple command.
+ */
+export function pathPositionBlanks(command: string): Set<string> {
+  const tokens = tokenize(withoutTrailingNoise(command));
+  const found = new Set<string>();
+  const program = tokens?.[0]?.value;
+  if (!tokens || (program !== "find" && program !== "rm" && program !== "du")) return found;
+  const words =
+    program === "find"
+      ? findRoots(tokens)
+      : program === "rm"
+        ? rmOperands(tokens)
+        : duOperands(tokens);
+  for (const word of words) {
+    const name = /^\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}/.exec(word.value)?.[1];
+    if (name !== undefined) found.add(name);
+  }
+  return found;
 }
 
 /** A command word that removes files: `rm`, `rmdir`, `unlink`, `shred`, `-delete`, or a Windows delete. */
@@ -461,6 +514,12 @@ function formatBytes(n: number): string {
     unit += 1;
   }
   return `${value.toFixed(1)} ${units[unit]}`;
+}
+
+/** What a listing found, in the words the summary used ("107 items, 41.3 GB"), for the result she is handed after the run. */
+export function previewFigures(summary: ListingSummary): string {
+  const size = summary.totalBytes === null ? "" : `, ${formatBytes(summary.totalBytes)}`;
+  return `${summary.lines} item${summary.lines === 1 ? "" : "s"}${size}`;
 }
 
 /** Plain text for his OK: each changing step's exact action with its count and size, or that none is possible. */

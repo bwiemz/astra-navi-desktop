@@ -25,6 +25,19 @@ export function isWholeRootValue(value: string): boolean {
   return v === "/" || v === "\\" || v === "." || v === ".." || /^[A-Za-z]:[\\/]?$/.test(v);
 }
 
+/**
+ * Whether a path is written in full: from `/`, or from a drive (`C:\`, `C:/`) or `\\` on
+ * Windows. `~` is not: inside the single quotes a blank sits in, the shell does not expand it,
+ * and a relative path would mean the daemon's own folder, not the one he meant. Not trimmed:
+ * a leading space inside the quotes makes the path relative.
+ */
+export function isFullPath(value: string): boolean {
+  return /^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(value);
+}
+
+/** The example of a full path used in the messages that ask for one. */
+export const EXAMPLE_FULL_PATH = "/home/brandon/Downloads";
+
 /** The reason given when a blank is filled in with one. */
 export const rootBlankReason = (blank: string): string =>
   `the value for "${blank}" is a whole drive or folder root, which a saved task won't act on.`;

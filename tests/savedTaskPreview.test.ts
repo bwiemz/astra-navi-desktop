@@ -4,6 +4,8 @@ import {
   buildPreviewWorkflow,
   deriveStepPreview,
   formatPreviewSummary,
+  pathPositionBlanks,
+  previewFigures,
   summarizeListing,
 } from "../src/core/savedTaskPreview.ts";
 import {
@@ -360,5 +362,33 @@ describe("her own way of writing a command (F4)", () => {
     expect(isReadOnlyCommand(String(out.args["command"]), false)).toBe(true);
     expect(String(out.args["command"])).toContain("-o -name '*.part'");
     expect(String(out.args["command"])).not.toContain("-delete");
+  });
+});
+
+describe("pathPositionBlanks (9j P1)", () => {
+  it.each([
+    ["find '{{folder}}' -name '*.tmp' -delete", ["folder"]],
+    ["find '{{folder}}'/sub -type f -delete", ["folder"]],
+    ["find -L '{{a}}' '{{b}}' -name x -print", ["a", "b"]],
+    ["rm -rf -- '{{target}}' '{{other}}'", ["target", "other"]],
+    ["du -sh '{{folder}}'", ["folder"]],
+    ["find '/data' -name '{{pattern}}' -delete", []],
+    ["find '/data/{{x}}' -delete", []],
+    ["echo '{{folder}}'", []],
+    ["df -h '{{folder}}'", []],
+    ["find '{{folder}}' -name x -delete 2>/dev/null || true", ["folder"]],
+    ["not a simple command; rm '{{x}}'", []],
+  ])("%s -> %j", (command, expected) => {
+    expect([...pathPositionBlanks(command)].sort()).toEqual([...expected].sort());
+  });
+});
+
+describe("previewFigures (9j P3)", () => {
+  it("states the count and size as the summary showed them", () => {
+    expect(previewFigures({ lines: 107, firstLines: [], totalBytes: 44_300_000_000 })).toBe(
+      "107 items, 41.3 GB",
+    );
+    expect(previewFigures({ lines: 1, firstLines: [], totalBytes: null })).toBe("1 item");
+    expect(previewFigures({ lines: 0, firstLines: [], totalBytes: null })).toBe("0 items");
   });
 });

@@ -276,7 +276,7 @@ export const HINTS: Readonly<Record<string, Hint>> = {
   },
   [TOOLS.saveTask]: {
     words:
-      /\b(?:save (?:that|this|it)(?: as)?|remember how|next time just|one step)\b|(?:これ|それ)を?保存して|次から|记住这个做法|下次直接/i,
+      /\b(?:save (?:that|this|it)(?: as)?|save (?:a |the )?(?:new )?task|save (?:it|this|that) as a task|make (?:it|this|that) a (?:saved )?task|remember how|next time just|one step)\b|(?:これ|それ)を?保存して|次から|记住这个做法|下次直接|新しいタスクとして保存|保存为任务/i,
     // Words only: with sayings, ordinary cleanup turns brought it in by meaning and cost about
     // 400 tokens of a 16k window. The one-turn flag after her own offer covers "yes".
     sayings: [],

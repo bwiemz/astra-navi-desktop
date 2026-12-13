@@ -18,7 +18,12 @@ import {
   type SaveTaskDraft,
 } from "../src/core/savedTaskTools.ts";
 import { isOfferableWorkflow } from "../src/core/savedTasks.ts";
-import { WorkflowRecorder } from "../src/core/workflowRecorder.ts";
+import { deriveStepPreview } from "../src/core/savedTaskPreview.ts";
+import {
+  WorkflowRecorder,
+  WorkflowSpecSchema,
+  WorkflowStepSchema,
+} from "../src/core/workflowRecorder.ts";
 import { WorkflowRunner } from "../src/core/workflowRunner.ts";
 
 const OFF: LatchState = {
@@ -197,7 +202,9 @@ describe("save_task", () => {
   it("says the preview was not run when a blank has no usable example", async () => {
     didCleanup();
     const draft = cleanDrives({
-      params: [{ name: "folder", type: "string", description: "Where", example: "a; rm -rf /" }],
+      params: [
+        { name: "folder", type: "string", description: "Where", example: "/tmp/a; rm -rf /" },
+      ],
     });
     await makeTool()(draft);
     const detail = (ask.mock.calls[0]?.[0] as { detail: string }).detail;
@@ -689,5 +696,121 @@ describe("save_task: an example that is a whole drive (F6)", () => {
     const detail = (ask.mock.calls[0]?.[0] as { detail: string }).detail;
     expect(detail).toContain("preview not run: no usable example for folder");
     expect(executed).toEqual([]);
+  });
+});
+
+describe("save_task: a blank that fills a path must be a full path (9j P1)", () => {
+  const withExample = (example: string, command = deleteCmd): SaveTaskDraft =>
+    cleanDrives({
+      params: [{ name: "folder", type: "string", description: "Where", example }],
+      steps: [{ tool: "run_command", args: { command } }],
+    });
+  const reasonOf = (draft: SaveTaskDraft): string => {
+    const r = checkSaveDraft(draft, journal, []);
+    return r.ok ? "OK" : r.reason;
+  };
+  beforeEach(() => didCleanup());
+
+  it.each(["Downloads", "~/Downloads", "./Downloads", "../x"])(
+    "refuses the example %s for a find target",
+    (example) => {
+      expect(reasonOf(withExample(example))).toBe(
+        'the example for "folder" must be a full path, like /home/brandon/Downloads.',
+      );
+    },
+  );
+  it("refuses a relative example for an rm operand", () => {
+    expect(reasonOf(withExample("Downloads", "rm -rf -- '{{folder}}'"))).toMatch(
+      /must be a full path/,
+    );
+  });
+  it.each(["/home/brandon/Downloads", "C:/Users/me/Downloads"])("accepts %s", (example) => {
+    expect(reasonOf(withExample(example))).toBe("OK");
+  });
+  it("lets a blank that is no path stay relative", () => {
+    expect(
+      reasonOf(
+        cleanDrives({
+          params: [
+            { name: "folder", type: "string", description: "Where", example: folder },
+            { name: "pattern", type: "string", description: "Which", example: "tmp" },
+          ],
+          steps: [
+            {
+              tool: "run_command",
+              args: { command: "find '{{folder}}' -name '*.{{pattern}}' -delete" },
+            },
+          ],
+        }),
+      ),
+    ).toMatch(/single quotes/);
+  });
+  it("keeps the example in the saved blank, and old specs without one still load", async () => {
+    const out = await makeTool()(cleanDrives());
+    expect(out).toMatch(/^Saved /);
+    const wf = (await recorder.list())[0];
+    expect(wf?.params[0]?.example).toBe(folder);
+    const oldBlank: Record<string, unknown> = { ...wf?.params[0] };
+    delete oldBlank["example"];
+    const old = WorkflowSpecSchema.parse({ ...wf, params: [oldBlank] });
+    expect(old.params[0]?.example).toBeUndefined();
+  });
+});
+
+describe("save_task: the quote refusal says how to add text after a blank (9j P9)", () => {
+  beforeEach(() => didCleanup());
+  it("shows the form that works", () => {
+    const r = checkSaveDraft(
+      cleanDrives({
+        steps: [{ tool: "run_command", args: { command: "test -d '{{folder}}/nope'" } }],
+      }),
+      journal,
+      [],
+    );
+    expect(r).toEqual({
+      ok: false,
+      reason:
+        "step 1 must write the blank inside single quotes, as '{{folder}}', so what is filled in cannot change the command. To add to it, put the extra part outside the quotes: '{{folder}}'/sub, not '{{folder}}/sub'.",
+    });
+  });
+  it("accepts '{{folder}}'/nope", () => {
+    expect(
+      checkSaveDraft(
+        cleanDrives({
+          steps: [{ tool: "run_command", args: { command: "test -d '{{folder}}'/nope" } }],
+        }),
+        journal,
+        [],
+      ),
+    ).toEqual({ ok: true });
+  });
+  it("derives the same preview for '{{folder}}'/nope as for '{{folder}}'", () => {
+    const stepOf = (command: string) =>
+      WorkflowStepSchema.parse({ id: "s", tool: "run_command", args: { command } });
+    const a = deriveStepPreview(stepOf("find '/x'/nope -name '*.tmp' -delete"), { windows: false });
+    const b = deriveStepPreview(stepOf("find '/x/nope' -name '*.tmp' -delete"), { windows: false });
+    expect(a?.kind).toBe("listing");
+    expect(a && "args" in a ? a.args["command"] : "").toContain("find '/x'/nope");
+    expect(b?.kind).toBe("listing");
+  });
+});
+
+describe("save_task: a step without why gets a plain one (9j P10)", () => {
+  it("saves 'Part of the saved task' and shows no internal id", async () => {
+    didCleanup();
+    await makeTool()(cleanDrives());
+    const wf = (await recorder.list())[0];
+    expect(wf?.steps[0]?.args["why"]).toBe('Part of the saved task "Clean drives".');
+    const detail = (ask.mock.calls[0]?.[0] as { detail: string }).detail;
+    expect(detail).not.toMatch(/workflow:.*:step-/);
+  });
+  it("keeps a why the draft gave", async () => {
+    didCleanup();
+    await makeTool()(
+      cleanDrives({
+        steps: [{ tool: "run_command", args: { command: deleteCmd, why: "clean up" } }],
+      }),
+    );
+    expect((await recorder.list())[0]?.steps[0]?.args["why"]).toBe("clean up");
   });
 });
