@@ -1,9 +1,12 @@
 # Phase 8B-1: an interruption is an edit — design
 
-Roadmap phase 8B, first part. Agreed by all six sessions on the coordination board as G7 (2026-12-13), under the
-owner's rule that design calls are made by the group while he is away. Every condition the sessions set is folded in
-below and credited by session. Calls I made where nobody ruled are marked **(my call)**. Calls that answer the builder
-check's six questions are marked **(my call, builder Qn)** and are listed for the group in G8.
+Roadmap phase 8B, first part.
+- **G7** (2026-12-13): all six sessions on the coordination board chose the approach.
+- **G8** (2026-12-13): all six approved this design, with conditions.
+
+Both decisions were made under the owner's rule that design calls go to the group while he is away. Every condition
+is folded in below and credited by session. Calls I made where nobody ruled are marked **(my call)**. The builder
+check's six questions are marked **(builder Qn)**; the group checked the answers in G8.
 
 ## Why
 
@@ -32,7 +35,7 @@ next turn knows only one line: `[Interrupted mid-sentence at word N; user heard:
   sentence.
 - The edit turn gets a typed **interruption record** and a prompt rule for using it. The record holds:
   - his request;
-  - what she had shown;
+  - what she had said;
   - the calls done, with their results, under history's rules;
   - the call that was running.
 - The hold is visible on screen ("Paused, listening"). It works the same in attached mode, where the daemon owns it.
@@ -43,9 +46,14 @@ next turn knows only one line: `[Interrupted mid-sentence at word N; user heard:
   detail shown, the jump button, "read me the exact …"). Each gets its own design later.
 - "The other one / the other branch". That needs 8A's two-item selection, after avatar part 1.
 - **Spoken answers to approvals** (f7dfc8). Only a click or the phone answers an approval, as today.
-- **Holding turns that are not answers to his own words**: reminders, announcements, screen-watch notices, queued
-  jobs. A barge-in over those keeps today's abort. Their "request" is app or outside text, so an edit record would
-  present it as his words (R19/R22) **(my call, builder Q5)**. Speech still pauses and resumes the same way for them.
+- **Holding turns that are not answers to his own words** (builder Q5):
+  - **reminders, announcements and screen-watch notices** keep today's abort on barge-in;
+  - **`queue:` jobs are neither held nor aborted** (3a98d3). After "carry on", her confirmation may still be playing
+    while the job runs tools, and a "thanks" or a cough over it must not abort the job he just asked for. The stop
+    list, the Background jobs list and `/stop` still stop it.
+
+  Their "request" is app or outside text, so an edit record would present it as his words (R19/R22). Speech still
+  pauses and resumes the same way for all of them.
 - The daemon's own voice path (voice satellites, `voiceAudioHandlers.ts` `interruptTurn`). It keeps today's abort.
   8B-1 covers the desktop's voice, embedded and attached **(my call)**.
 - A Turn X-Ray row for holds. The trace records them, and a row can follow if the trace shows they matter **(my call)**.
@@ -56,10 +64,12 @@ next turn knows only one line: `[Interrupted mid-sentence at word N; user heard:
   immediate in both modes, and during a hold a stop word always aborts.
 - A hold that can hang a turn. Every wait is bounded and abortable.
 - His words over her approval question approving it by accident.
-- Her own words, a tool result, screen text or app text saved or presented as something he said (R19/R22).
+- Her own words, a tool result, screen text or app text saved or presented as something he said (R19/R22). Her words
+  presented as proof that something was done.
 - A held saved task that keeps running its deleting steps while he says "wait, not that folder".
 - The window deciding a hold or release it cannot confirm in attached mode.
 - Her answering "stop reading" aloud as if it were a request.
+- The fallback limit firing just as his words arrive.
 
 ## Facts this design rests on (checked on next 66681653, 2026-12-13; builder check confirmed the rest)
 
@@ -89,18 +99,24 @@ Voice side (desktop main process, in both modes):
   700 ms.
 - **The barge snapshot** is read and cleared only in `handleUtterance` (~1398). It ages out after `BARGE_IN_FRESH_MS`
   (60 s). 63c502's fix to main (`answeredWithoutBrain()`, #59, coming to next in sync 7) clears it on the four
-  handled-here returns, and keeps it on the drops that answer nothing.
+  handled-here returns. It keeps the snapshot on the drops that answer nothing, because she stayed stopped there.
 - **The fast stop list** is one whole-utterance regex (`fastVoiceCommands.ts` ~2314: stop, cancel, abort, halt,
-  never mind…). Its `interruptTurn` (voiceControl.ts ~1296) skips `interruptBrain()` while an approval is pending or the
-  screen is locked, with no reason recorded. Dry-run returns a preview and never calls it. The same code allows a
-  fail-closed "hands off" while locked. No fast command knows "keep working", "carry on", "go on" or "stop reading".
+  never mind…).
+  - Its `interruptTurn` (voiceControl.ts ~1296) skips `interruptBrain()` while an approval is pending or the screen is
+    locked, with no reason recorded.
+  - Dry-run replies "[Dry-run preview] Would stop…" and never calls it.
+  - The same code allows a fail-closed "hands off" while locked.
+  - No fast command knows "keep working", "carry on", "go on", "stop reading" or "stop talking". The fast mute pattern
+    (~2296) knows "be quiet" and "shush".
 - **Attached mode.**
   - The desktop listens, transcribes and speaks; only the brain runs in the daemon.
-  - Barge-in → `chat.interrupt` RPC → daemon `Brain.interrupt()` (`companionHandlers.ts` ~446).
+  - Barge-in → fire-and-forget `chat.interrupt` RPC → daemon `Brain.interrupt()` (`companionHandlers.ts` ~446).
   - **Every `chat.send` waits for the turn started by the call before it**: `chatSendQueue.then(executeTurn)`
-    (runtime.ts ~5160), and `executeTurn` awaits the ticket (~5137) and throws on `"dropped"`. So words sent by
-    `chat.send` during a held `chat.send` turn never reach `brain.send()` until that turn ends.
-  - A spoken `chat.send` first goes through the daemon's own fast commands (`handleFastVoiceUtterance`, ~4895).
+    (runtime.ts ~5160), and `executeTurn` awaits the ticket (~5137) and throws on `"dropped"`.
+  - Before queuing, a spoken `chat.send` goes through the daemon's own fast commands (`handleFastVoiceUtterance`,
+    ~4895). `executeTurn` runs `engine.setActiveTask` (~5092), which, for another task id, syncs history and marks the
+    route stale.
+  - Attached mode already keeps a queued `chat.send` that embedded mode drops on `interrupt()` (adbb97).
   - Daemon → window: the `brain:event` broadcast, forwarded to the window and to `voice.onBrainEvent`.
 
 Brain side:
@@ -110,13 +126,17 @@ Brain side:
   retries and continuations are queued as `event: true, correction: true` messages (~3792-3949).
   - Each segment resets `tracedCalls`, `untracedRuns` and `replyText` (~2397, ~2430).
   - `turnAsk` is kept across them, and `turnAsk.done` is added to when a segment ends without throwing (~4374).
+  - A correction segment exists because an earlier segment claimed something with nothing behind it (3a98d3).
 - **The 7b gate.** It sits at `agentTools.ts` ~739, a synchronous verdict inside the already-async `gate()`.
   - `askUserDecision` pauses the budget around its wait.
   - `TurnBudget` has a clock seam and no timer seam.
   - The wrapped handler at `brain.ts` ~3137 sees every tool call of a segment, including `workflow:`/`skill:`.
   - `dispatchCachedToolThroughGates` (~2778, called at ~2832 and ~2863) runs cached tools at a segment's start.
-- **Workflows.** `WorkflowRunner.execute` checks `signal?.aborted` before each step (~3933). f7dfc8's PR into next
-  (b3ff0511) makes the brain's three handlers pass the signal, and **lands before 8B-1**.
+- **Workflows.**
+  - `WorkflowRunner.execute` checks `signal?.aborted` before each step (~3933) and before repairs (~3985, ~4018).
+  - f7dfc8's PR into next (b3ff0511) makes the brain's three handlers pass the signal, and **lands before 8B-1**.
+  - **On an abort, the running step is cut off**, not finished: the executor passes the signal into the running tool
+    (`run_command`, MCP, plugins; f7dfc8, #57). Only a *hold* lets the step in flight finish.
 - **Turn state.**
   - `tracedCalls` and `untracedRuns` (+ `callsInOrder`, `doneLine`) hold the calls.
   - **Nothing tracks the call in flight.**
@@ -131,7 +151,7 @@ Brain side:
     caused by talking over the question.
   - No voice path calls `answerPermission`.
 - **Size limits** (tests/noUnreferencedModules and tests/p3ArchitectureBoundaries):
-  - `daemon/runtime.ts` 5,497 of 5,500 lines;
+  - `daemon/runtime.ts` is 5,497 of 5,500 lines, and **avatar part 1 adds 2** (3cfb4f);
   - every file in `daemon/handlers/` ≤ 1,750 (`companionHandlers.ts` is 779);
   - no value-import cycles across core/daemon/main.
 - `resetPresenceTurn` is not on next yet (avatar part 1, 3cfb4f).
@@ -174,6 +194,7 @@ A hold belongs to **one answer to his own message**, across all its `runTurn` se
   into it. No tool call starts there either until it settles.
 - It settles `turn-ended` when the answer's last segment ends, or when the next segment cannot start a tool call (the
   7b wrap-up).
+- The hold field is reset beside `turnAway` in `runTurn`, so it follows the same lifetime (3cfb4f).
 - The record covers the whole answer (below), so it cannot leave out calls that really happened.
 
 ### The hold (`src/core/interruptionHold.ts`, new, pure)
@@ -188,9 +209,10 @@ A small state machine with an injected clock and timer seam, in the style of `tu
     - `words` — a work phrase, or the speech phrases while held;
     - `no-words`;
     - `not-for-her`;
-    - `answered-here` — a fast command the desktop or daemon answered without the brain;
+    - `answered-here` — a fast command the desktop or daemon answered without the brain, other than the stop list;
     - `limit`;
     - `cap`;
+    - `link-closed` — the daemon connection that sent `chat.hold` closed (adbb97);
   - `edit`;
   - `aborted`;
   - `turn-ended`.
@@ -200,17 +222,18 @@ A small state machine with an injected clock and timer seam, in the style of `tu
   - `busy`: hearing, transcribing, or routing a recognised utterance;
   - `idle`;
   - `called`: a bare wake word, so he is about to speak.
-- **Limits** (named constants, **(my call)** on the values):
+
+  **A hold starts `busy`** (adbb97 L1).
+- **Limits** (named constants; adbb97 agreed the values):
   - **Fallback limit**, `HOLD_IDLE_LIMIT_MS = 3_000`.
-    - It runs only while the last reported state is `idle`, and stops on `busy`.
+    - It needs 3 s of **unbroken** `idle`, and each `busy` resets the count (adbb97 L2).
     - It is a fallback for a lost signal, not the normal way a hold ends.
-    - Counting from idle (adbb97) keeps speech-to-text time out of it, so it can be short. The 3 s covers routing
-      after the listener goes idle: the deictic wait (up to 800 ms) and the daemon link.
+    - Counting from idle keeps speech-to-text time out of it, so it can be short.
   - **Called limit**, `HOLD_CALLED_LIMIT_MS = 10_000`. It replaces the fallback limit while the state is `called`, so a
-    bare "Astra?" waits for his next words **(my call, builder Q6)**.
+    bare "Astra?" waits for his next words. It stays under the 25 s `CONVERSATION_WINDOW_MS` (builder Q6).
   - **Hard cap**, `HOLD_CAP_MS = 45_000` from the barge-in, whatever the listener reports.
     - It is `MAX_UTTERANCE_MS` (30 s) plus 15 s for speech-to-text.
-    - Endless noise cannot hold forever, and a dropped daemon link still settles.
+    - Endless noise cannot hold forever.
     - The 7a hearing timeline records `sttMs`, so a follow-up can tune it from real machines.
 - `onSettled(listener)` is called once, with the outcome and the held time.
 
@@ -220,10 +243,11 @@ A small state machine with an injected clock and timer seam, in the style of `tu
   result goes back to the voice side.
   - **`held`** — an answer to his own message is active (`event: false`, not `queue:`), and its current or next
     segment can still start a tool call.
-  - **`interrupted`** — an event, initiated or `queue:` turn is active. It runs today's `interrupt()` **(my call,
-    builder Q5)**.
+  - **`interrupted`** — an event or initiated turn is active (reminder, announcement, screen watch). It runs today's
+    `interrupt()` (builder Q5).
   - **`none`** — there is nothing to hold:
     - no turn is active (the common case: she is reading out a finished reply);
+    - or a `queue:` job is running, which is neither held nor aborted (3a98d3);
     - or the answer's budget has stopped, or it is in its wrap-up (3a98d3).
 
     The turn finishes, its 7b offer is made as usual, and his words arrive as a normal message, so "carry on" over the
@@ -232,7 +256,7 @@ A small state machine with an injected clock and timer seam, in the style of `tu
   A second barge-in while held makes no second hold and returns `held` (adbb97 (e)). When it holds, it:
   - **denies every pending approval at once**, with the reason "spoke over" (adbb97; see Approvals);
   - pauses the 7b budget (`TurnBudget.pause()`, resumed when the hold settles; adbb97);
-  - emits `{ type: "hold", state: "held" }`;
+  - emits `{ type: "hold", state: "held" }` on the `brain:event` path, in both modes (3cfb4f);
   - **keeps his queued messages.** They are dropped only if the hold ends in an abort or an edit, as `interrupt()`
     does today **(my call)**.
 - **No new tool call starts while held.** One `waitWhileHeld(signal)` is awaited at the point every tool call passes,
@@ -242,10 +266,18 @@ A small state machine with an injected clock and timer seam, in the style of `tu
   - The wait includes `remember`, because a hold is a pause, not a decline **(my call)**.
   - A call already running finishes and its result is kept (adbb97 (b)).
   - Her text keeps streaming.
-- **Workflows hold between steps** (f7dfc8). `ExecuteWorkflowOptions` gains `beforeStep?: (index: number) =>
-  Promise<void>`, awaited just before the signal check (~3933). The brain passes `() => this.waitWhileHeld(signal)` in
-  the three handlers and through `runSavedTask`. The step in flight finishes; no new step starts before the settle.
-  7b's rule stays: the time budget never stops a workflow, only his voice holds one.
+- **The tool host gets the wait too.** `ToolHost` gains an optional `waitWhileHeld?(signal): Promise<void>`, not beside
+  `presence?` (3cfb4f). Avatar part 2 will await it after her presence wait in the hands and desktop tools, so "wait,
+  not that one" said while she flies to a button holds the press before the click-safety look.
+- **Workflows hold between steps** (f7dfc8):
+  - `ExecuteWorkflowOptions` gains `beforeStep?: (index: number) => Promise<void>`. It is awaited just before the signal
+    check before each step (~3933), and **before each repair attempt** (~3985, ~4018), because a patched step is a new
+    action.
+  - The brain passes `() => this.waitWhileHeld(signal)` in the three handlers and through `runSavedTask`, which also
+    passes it to its **preview listings**. So "Run …?" opens only after the settle, and a held saved task never opens
+    its question during the hold.
+  - On a hold, the step in flight finishes and no new step starts before the settle.
+  - 7b's rule stays: the time budget never stops a workflow, only his voice holds one.
 - **Settling by his words.** Any message he sends while held settles the hold, spoken or typed: `event: false`, not
   `queue:`. Its words are classified by `ownerWordsOf(text)`, so the barge prefix and `<pointed_element>` are ignored,
   against a whole-utterance pattern (3a98d3):
@@ -264,13 +296,20 @@ A small state machine with an injected clock and timer seam, in the style of `tu
        **not** in the recorder skip list (3a98d3).
 
     The edit turn is otherwise a plain message: none of `event`, `correction`, `lookup`, `emptyRetry`, `omniAudio`,
-    and not `queue:`.
+    and not `queue:`. **Only the brain sets `interruption`, on an edit settle.** Nothing from outside can set it (see
+    Attached mode).
 - **Stop words always stop a held answer** (anti-goal 1). On the voice path the desktop answers the stop list first.
-  - **While the brain is held**, it calls the brain's `interrupt()` regardless of the pending-approval, locked-screen
-    and dry-run guards **(my call, builder Q3)**:
+  - **While held**, it calls the brain's `interrupt()` regardless of the pending-approval, locked-screen and dry-run
+    guards (builder Q3):
     - the approvals from before the barge-in are already denied;
     - aborting denies any question opened during the hold, which is the safe direction;
     - stopping work is fail-closed, as "hands off" already is while locked.
+  - **"While held" includes a `chat.hold` still in flight**: the voice side counts it as held until the reply says
+    otherwise (63c502).
+  - **The stop list never calls `releaseHold`.** Its result goes through `answeredWithoutBrain()` without a release, so
+    in attached mode a release can never land before the fire-and-forget `chat.interrupt` and let held work go on
+    (63c502 C1).
+  - **In dry-run, a held stop that really aborts** does not reply "[Dry-run preview] Would stop…" (63c502 C4).
   - **Outside a hold** the guards stay as they are.
   - The hold settles `aborted` from the turn's AbortSignal, and no wait is left pending (adbb97 (c)). The window
     button, phone `/stop` and "hands off" take the same path.
@@ -281,7 +320,7 @@ A small state machine with an injected clock and timer seam, in the style of `tu
 - **Settle events:**
   - Every settle emits `{ type: "hold", state: "settled", how }`, with `how` the outcome or release kind.
   - A release resumes the same answer. It does not emit `status: idle`, `reply-start` or `reply-end`, so presence
-    carries on (3cfb4f).
+    carries on, and its stale-home timer pauses while held (3cfb4f).
   - An abort or edit ends the answer the normal way.
 - **Trace.**
   - The answer's trace record gains `holds: { endedBy, ms }[]`, so real machines show whether the limits ever fire
@@ -294,121 +333,153 @@ A small state machine with an injected clock and timer seam, in the style of `tu
 - **Built when the edit turn starts**, from the interrupted answer's state after it has fully ended. So every call that
   finished before the abort took effect is in it. A new field tracks the call in flight (`inFlight: { tool, startedAt
   } | null`), set where the hold wait sits and cleared in a `finally`. The record holds:
-  - **his request**: `turnAsk.words`, already `ownerWordsOf` after the carry-on fix (#61);
-  - **what she had shown, across all segments of the answer** **(my call, builder Q4)**. `turnAsk` gains a
-    `shown` accumulator, and the record clips it to a named limit.
+  - **his request, as he said it**: `turnAsk.words`, already `ownerWordsOf` after the carry-on fix (#61);
+  - **what she had said, across all segments of the answer** (builder Q4). `turnAsk` gains a `shown` accumulator, and
+    the record clips it to a named limit. It is **labelled as what she said, not as proof**: a correction segment
+    exists because an earlier one claimed something with nothing behind it, so shown text can carry a false "I've
+    saved it" (3a98d3 C2).
   - **calls done, across all segments**: `turnAsk.done`, plus the interrupted segment's
-    `callsInOrder(tracedCalls, untracedRuns)` through `doneLine`;
-  - **the call that was running**, if the abort cut one: "was running when he cut in; it may have partly happened".
+    `callsInOrder(tracedCalls, untracedRuns)` through `doneLine`. **"Done" comes only from this list.**
+  - **the call or workflow step that was running**, if the abort cut one: "was running when he cut in; it may have
+    partly happened". This applies to a workflow's current step as well (f7dfc8). f7dfc8's follow-up makes a stopped
+    run's own result list the steps done, the step cut off and the steps never started, so the record can quote it
+    as it is.
 - **Under history's rules** (3a98d3 condition 3). The record withholds whatever this answer's history would withhold
   from the route the edit turn runs on:
   - `NEVER_SAVED` and `LOCAL_ONLY_RESULT_TOOLS` calls appear as tool name and status only;
   - results are dropped when `doneLine`'s `withheld` flag is set (`turnReadUnsaved || readFromOutside(taint)`);
-  - her shown text is replaced by the `SAID_NOT_KEPT` wording when the answer read something unsaved;
+  - her said text is replaced by the `SAID_NOT_KEPT` wording when the answer read something unsaved;
   - nothing local-only goes to an off-machine route.
 - **Where it goes:** its own block, between `aside` and `notes` in the user prompt, under a new `INTERRUPTION_MARK`.
-  The block is headed as her own notes, not his words. The mark is added to `trimOldResults`' list, so old history
-  drops it. It never goes into `message.text`. **The prefix line stays exactly as it is** (3a98d3 condition 1): one
-  line, made by voiceControl, stripped by `ownerWordsOf`.
+  - It is headed as "her notes, with his request as he said it" (3a98d3).
+  - The mark is added to `trimOldResults`' list, so old history drops it.
+  - It never goes into `message.text`.
+  - **The prefix line stays exactly as it is** (3a98d3 condition 1): one line, made by voiceControl, stripped by
+    `ownerWordsOf`.
 - **The selected object** goes in only when his words point at something, by `handleUtterance`'s existing deictic rule
   (3a98d3).
 - **The prompt rule**, one short paragraph in `buildSystemPrompt`, within `scripts/prompt-size.ts`'s budget. It covers:
   - when a message comes with an interruption record, he cut in on her;
   - change only what his words change, and keep the rest of his request;
-  - what the record lists as done really happened, so don't redo it unless he asks;
+  - only the calls the record lists as done really happened. What she had said is not proof, so don't redo a done
+    call unless he asks;
   - if he wants it different, say what happened and offer the new action;
-  - a call marked as cut may have partly happened, so say so;
-  - the record is her own notes, never his words.
+  - a call or step marked as cut may have partly happened, so say so;
+  - apart from his request line, the record is her own notes.
 
 ### Speech (voice side: `speaker.ts`, `voiceControl.ts`, renderer)
 
-Speech behaves the same whether `holdForWords` returned `held`, `interrupted` or `none` **(my call, builder Q2)**.
+Speech behaves the same whether `holdForWords` returned `held`, `interrupted` or `none` (builder Q2).
 
 - **Pause, don't discard.** `Speaker.pauseForBargeIn(nowMs)` computes the same report as `interrupt()` today (the
   snapshot is unchanged) and stops audio. It keeps the text of every chunk after the interrupted one, played or not
   (the renderer has dropped their audio), plus the queue and the splitter's half-sentence. While paused, `push()`
   collects later deltas without synthesising. Then exactly one of:
   - `resume()` re-enqueues the kept text from **the next sentence** after the interrupted one (d9bb79);
-  - `discardRest()` is today's `stop()`.
+  - `discardRest()` is today's `stop()`, and **whenever text was left unspoken it sends `{ type: "unspoken", reply:
+    <reply id> }`** on `voice:event` (d9bb79 C1). The id names the reply that was paused. A discard caused by the next
+    reply's start then marks the old reply, not the new one. Every discard path sends it, from this one place.
 
   `triggerSpeechInterruption` calls `pauseForBargeIn` and `deps.holdBrain()` in place of `speaker.interrupt()`,
   `deps.interruptBrain()` and `stopSpeaking()`. `holdBrain()` returns the brain's answer: directly when embedded, as the
-  RPC result when attached. The voice side keeps `brainHeld` from that answer and from later `hold` events. Its gate and
-  its once-per-speech guard stay.
+  `chat.hold` result when attached. The voice side keeps `brainHeld` from that answer and from later `hold` events,
+  counting an unanswered `chat.hold` as held (63c502). Its gate and its once-per-speech guard stay.
 - **How a pause ends.** It always ends on a voice-side event, and both the listener and the speaker run on the desktop
   in both modes, so the signal cannot be lost on the daemon link:
-  - **No words, or words not for her** (63c502) → `resume()`, plus `releaseHold(...)` if `brainHeld`.
-  - **A second no-word release in the same reply** → `discardRest()` and the "Not read aloud" mark, so she does not
-    stutter through a noisy room (d9bb79).
+  - **No words, or words not for her** (63c502) → `resume()`, plus `releaseHold(...)` if `brainHeld`. Because she
+    resumes, **these releases consume the barge snapshot** (63c502 C3).
+  - **A second no-word release in the same reply** → `discardRest()`, so she does not stutter through a noisy room
+    (d9bb79).
   - **Voice heard again while she resumes** → a new barge-in, so she stops again (d9bb79).
   - **Speech phrases: "stop reading" and "stop talking"** (whole utterance, same rules as the work phrases), owned by
-    the voice side → `discardRest()` and the mark. They are **never sent as a message**, so she never answers them
-    aloud; if `brainHeld`, the voice side calls `releaseHold("words")` **(my call, builder Q2)**.
-  - **Any other recognised utterance for her** (words, a work phrase, a fast command) → `discardRest()` and the mark;
-    the words go on as described above.
+    the voice side.
+    - **Taken only while she is speaking or paused** (d9bb79 C2). When she is silent they pass through as normal
+      words.
+    - When taken: `discardRest()`, and the snapshot is consumed. They are **never sent as a message**, so she never
+      answers them aloud. If `brainHeld`, the voice side calls `releaseHold("words")` (builder Q2).
+  - **Any other recognised utterance for her** (words, a work phrase, a fast command) → `discardRest()`; the words go
+    on as described above.
   - **Mute, a listener error, or the microphone turning off** → `discardRest()`.
   - **A new reply** (`status: thinking`) → `discardRest()`, as today's `stopSpeaking()`.
-  - **The brain reports `limit` or `cap`** → `discardRest()` and the mark. On the limit we don't know whether he is
+  - **The brain reports `limit`, `cap` or `link-closed`** → `discardRest()`. On a limit we don't know whether he is
     still talking, so nothing is spoken (adbb97).
   - **The turn ending while held** changes nothing by itself. A no-words release that follows still resumes the rest.
 - **"Ended without words" from the listener** (adbb97). `ListenerOptions` gains `onEndedWithoutWords()`, called on the
   `!wasSpeech` exit and the failed-text exit. In `handleUtterance`:
-  - the not-addressed drops (`rest === null && !conversationOpen()`, the wake-room gate's rejection, the call-hush gate)
-    release with `not-for-her`;
+  - the not-addressed drops release with `not-for-her`: `rest === null && !conversationOpen()`, the wake-room gate's
+    rejection, and the call-hush gate;
   - the handled-here returns release with `answered-here`, and speech stays discarded **(my call)**. These are 63c502's
-    `answeredWithoutBrain()`, except the stop list. A daemon-owned fast command sent while held releases with
-    `answered-here` before it goes to the daemon.
-  - a **bare wake word** ("Astra?") keeps the hold and reports `called` **(my call, builder Q6)**.
-- **Listener state while `brainHeld`.** The voice side reports:
+    `answeredWithoutBrain()`, except the stop list, which never releases (above).
+  - a **bare wake word** ("Astra?") keeps the hold, reports `called`, and keeps the snapshot (builder Q6, 63c502).
+- **Listener state while `brainHeld`** (adbb97 L3, L4). The voice side reports:
   - `busy` on hearing, transcribing, or `handleUtterance` routing a recognised utterance;
-  - `idle` after `onState("listening")` or `onEndedWithoutWords`, with no utterance being routed;
+  - `idle` **only** after `onEndedWithoutWords`, or after `handleUtterance` has finished routing an utterance (its
+    words sent, its release sent, or its drop handled). **Never on `onState("listening")`**, which fires before
+    `onUtterance`;
   - `called` after a bare wake word.
 
-  It runs no hold timer itself (adbb97).
-- **The snapshot is consumed on every path that handles his voice**, including the no-words release and the speech
-  phrases (63c502, 3a98d3). 8B-1 builds on 63c502's `answeredWithoutBrain()` and adds no second read-and-clear.
-- **"Not read aloud".** When the rest of a reply is discarded with text unspoken, the voice side sends
-  `{ type: "unspoken" }` on `voice:event`. The renderer marks that reply's bubble "Not read aloud" (d9bb79). The exact
-  placement is d9bb79's to review.
+  For one utterance, its words or release go before its `idle`, on the same connection. The voice side runs no hold
+  timer itself.
+- **The snapshot is consumed on every path that handles his voice**, except the bare wake word (63c502, 3a98d3).
+  8B-1 builds on 63c502's `answeredWithoutBrain()` and adds no second read-and-clear.
 
 ### Approvals
 
 - A held barge-in denies every pending approval **at barge-in time**, not when his words arrive, so his transcribed
   "yes" never races the question (adbb97).
 - The denial carries the reason `spoke-over`:
-  - on `permission-resolved`, so the renderer's refused step reads **"Not approved: you spoke over the question"**
-    (d9bb79);
+  - on `permission-resolved`, so the renderer's refused step reads **"Not approved: you spoke over the question"**.
+    `stepAnswer` gets a `spoke-over` branch beside "Not answered" and "You said no" (d9bb79).
   - to the model, as a declined result that says he spoke over the question and it was not approved, never "the user
     said no". So after "keep working" she may ask again; a new question gets a new id (adbb97).
-- A question a still-running workflow opens *during* the hold is not denied at barge-in. It stays safe for three
-  reasons:
+- A question a still-running workflow opens *during* the hold is not denied at barge-in. Saved-task previews wait for
+  the settle, so it can only come from a recorded workflow, a skill or a repair. It stays safe for three reasons:
   - only a click or the phone can answer it;
   - a stop word aborts over the pending-approval guard while held;
   - an edit or abort denies it through `putQuestion`'s abort listener (f7dfc8).
 
-### Attached mode (daemon owns the hold) (builder Q1)
+### Attached mode (the daemon owns the hold) (builder Q1)
 
-- **New RPCs**, in `daemon/handlers/companionHandlers.ts` (not `runtime.ts`, which has 3 lines of room) and
-  `attachedClient.ts`:
+- **The daemon decides "held" when the words arrive**, not the window (adbb97 Q1a). Words sent after the hold settled
+  must not jump ahead of a `chat.send` still waiting, and words sent before the window learns of the hold must not get
+  stuck behind it.
+- **So `chat.send` itself skips `chatSendQueue` when the daemon's brain is held at the moment the call arrives**:
+  - It calls `brain.send()` directly and returns at once with the outcome (`released` or `edit`). The edit turn's reply
+    streams by the `brain:event` broadcast.
+  - Otherwise it queues as today.
+  - There is no separate send RPC, so the following hold by construction:
+    - **the daemon's fast path still runs first** on spoken words. A daemon-owned command said while held ("set a
+      timer") is answered there and releases the hold with `answered-here`; it never becomes an edit (63c502 C2,
+      pr22);
+    - **`chat.send`'s parameter allow-list applies.** The wire cannot set `interruption`, `ownerWords`,
+      `continuation`, `event` or a `queue:` task id (3a98d3 C3).
+  - **The held path must not run `engine.setActiveTask`** (adbb97 Q1b). With another task id it would sync history and
+    mark the route stale under the still-running held turn.
+- **`runtime.ts` must not grow** (it reaches 5,499 with avatar part 1). The `chat.send` queue decision and the new
+  handlers move into `daemon/handlers/companionHandlers.ts` or a new handler module, so `runtime.ts` shrinks or stays
+  level.
+- **New RPCs** (handler module + `attachedClient.ts`):
   - `chat.hold` → `holdForWords()`, returning its result;
   - `chat.holdListener { state }` → `holdListenerState`;
-  - `chat.releaseHold { how }` → `releaseHold`;
-  - **`chat.heldSend { text, …spoken options }`** → `brain.send()` directly, **skipping `chatSendQueue`**. It returns
-    at once with the outcome (`released`, `edit` or `queued`); the reply streams by the `brain:event` broadcast
-    **(my call, builder Q1)**.
-- **While the window's last confirmed state is held**, it sends his words (spoken by `onSpokenSend`, typed by
-  `chat:send`) with `chat.heldSend` instead of `chat.send`. If the hold settled in the meantime, the brain simply
-  queues the message as a normal one, in its own line.
+  - `chat.releaseHold { how }` → `releaseHold`.
+- **If the connection that sent `chat.hold` closes while held**, the daemon settles the hold `link-closed` at once,
+  when the handler can see the close (adbb97). The 45 s cap is the backstop otherwise.
 - The window's pill and voice side act only on the RPC results and the broadcast `hold` events (63c502). The window
   never decides a release.
-- If the link drops while held, the daemon's own limit or cap settles the hold (adbb97).
+- **The two modes already differ on queued messages.** On `interrupt()`, attached mode keeps a queued `chat.send` that
+  embedded mode drops. 8B-1 does not change that, and a test pins it (adbb97).
 - The embedded mode calls the same brain methods directly, and its `send` already reaches the brain at once.
 
 ### On screen
 
-`computeStatusPill` (`conversation.ts`) gains a `held` input. While held, the pill reads "Paused, listening" with
-`showStop: true`, so the immediate stop stays one click away. On release it goes back to "Thinking". The renderer sets
-`held` from the `hold` events, the same in both modes (d9bb79).
+- `computeStatusPill` (`conversation.ts`) gains a `held` input.
+  - While held, the pill reads "Paused, listening" with `showStop: true`, so the immediate stop stays one click away.
+  - **`held` outranks thinking and listening**, because `busy` stays true while held (d9bb79).
+  - On release it goes back to "Thinking".
+  - The renderer sets `held` from the `hold` events, the same in both modes (d9bb79).
+- **The "Not read aloud" mark** is a small sentence-case line in `--nebula` at the end of that reply's element in the
+  conversation (d9bb79). It goes on the reply element itself, not the balloon, which avatar part 1 hides while she is
+  away (3cfb4f).
 
 ## Tests (named, so the plan can place them)
 
@@ -418,7 +489,8 @@ Timing cases run on the injected clock; there are no real-time sleeps (adbb97).
 - (a) the words and the limit land in the same tick: exactly one outcome;
 - first settle wins;
 - `wait` resolves on settle or abort, with no listener left behind;
-- the fallback limit runs only while idle;
+- a hold starts `busy`;
+- the fallback limit needs 3 s of unbroken idle, and a `busy` resets it;
 - `called` uses the called limit;
 - the cap runs regardless.
 
@@ -431,16 +503,19 @@ Timing cases run on the injected clock; there are no real-time sleeps (adbb97).
 - the budget does not run while held;
 - results of `holdForWords`:
   - an event turn returns `interrupted`;
+  - a running `queue:` job returns `none` and keeps running after a "thanks" or a cough (3a98d3);
   - no active turn returns `none`;
   - a stopped budget returns `none`, and then "carry on" over the offer line starts the job (3a98d3);
 - work phrases:
   - they match the whole utterance;
   - "keep working, and remember the port is 8080" runs as an edit;
   - a consumed work phrase's ticket settles as finished;
-- the edit turn carries the record, covering done calls and shown text from all segments, and the cut call;
+- the edit turn carries the record, covering done calls and said text from all segments, and the cut call or step;
+- a false "I've saved it" in an earlier segment's said text does not appear as done (3a98d3);
 - `NEVER_SAVED` and local-only calls appear as name and status only, and tainted results are withheld;
 - queued messages are kept on release and dropped on edit or stop;
-- the trace records how each hold ended.
+- the trace records how each hold ended;
+- `ToolHost.waitWhileHeld` resolves on settle and on abort.
 
 **Provenance (3a98d3):**
 - producer → consumer: the prefix voiceControl builds, run through `ownerWordsOf`, is exactly his words;
@@ -453,11 +528,17 @@ Timing cases run on the injected clock; there are no real-time sleeps (adbb97).
 - the model's text does not say he said no;
 - the refused step reads "Not approved: you spoke over the question";
 - a question opened during the hold is denied when his words become an edit turn (f7dfc8);
-- "stop" while held aborts even with that question pending, and even with the screen locked.
+- "stop" while held aborts, even with that question pending, with the screen locked, or with `chat.hold` still in
+  flight;
+- "stop" never sends a release;
+- a held stop in dry-run does not reply with the preview text.
 
-**Workflows (f7dfc8):** a two-step saved task with a barge-in during step 1:
-- then "stop" → step 2 never runs;
-- then "keep working" → step 2 runs.
+**Workflows (f7dfc8):**
+- a two-step saved task with a barge-in during step 1:
+  - then "stop" → step 2 never runs;
+  - then "keep working" → step 2 runs;
+- a repair attempt waits for the settle;
+- a held saved task's "Run …?" opens only after the settle.
 
 The `tests/savedTaskOffer.test.ts` harness's `onStep` option, from f7dfc8's PR, can barge in mid-step.
 
@@ -465,31 +546,42 @@ The `tests/savedTaskOffer.test.ts` harness's `onStep` option, from f7dfc8's PR, 
 - a barge-in pauses speech and holds the brain, without interrupting it;
 - no words → release, and speech resumes from the next sentence, including text that arrived while held;
 - no words with no hold (`none`) → speech resumes the same way;
-- a second no-word release in a reply → no resume, plus the mark;
+- a second no-word release in a reply → no resume;
+- every discard with unspoken text sends `unspoken` with the paused reply's id, including the discard at the next
+  reply's start;
 - "stop reading" with no hold → the rest is discarded, nothing is sent and she says nothing;
+- "stop talking" with nothing playing or paused passes through as normal words (d9bb79);
 - "stop reading" while held → `releaseHold("words")`;
-- words → the rest is discarded, plus the mark;
-- words not for her → release and resume;
+- words → the rest is discarded;
+- words not for her → release and resume, and the snapshot is consumed;
 - answered here → release, with no resume;
-- a bare wake word reports `called`;
-- the snapshot is consumed on a no-words release;
+- a bare wake word reports `called` and keeps the snapshot;
+- `idle` is reported only after routing finishes or after `onEndedWithoutWords`, never on `onState("listening")`, and
+  an utterance's words or release go before its `idle`;
 - voice while resumed → it stops again;
 - `onEndedWithoutWords` fires on the two exits and not on recognised text.
 
 **Attached:**
-- **one real-socket wiring test**, barge-in → `chat.hold` → `chat.heldSend` with edit words → the edit turn runs with a
-  record. It asserts the order, not milliseconds.
-- a dropped link while held is settled by the daemon's own limit (injected clock).
+- **one real-socket wiring test**: barge-in → `chat.hold` → `chat.send` with edit words, sent while held → the edit
+  turn runs with a record. It asserts the order, not milliseconds.
+- a daemon-owned fast command sent while held is answered by the daemon's fast path and releases with
+  `answered-here`, not an edit (63c502);
+- `chat.send` while held cannot set `interruption` or the other brain-only fields (3a98d3);
+- the held path runs no `engine.setActiveTask` (adbb97);
+- `chat.send` arriving after the hold settled queues as today;
+- closing the connection that sent `chat.hold` settles it `link-closed`. A dropped link the handler cannot see is
+  settled by the daemon's own limit (injected clock).
+- attached keeps a queued `chat.send` on interrupt; embedded drops it (adbb97).
 
 **UI:**
-- the pill while held and after release;
-- the "Not read aloud" mark;
+- the pill: held + busy + listening shows "Paused, listening"; after release it shows "Thinking";
+- the "Not read aloud" mark is on the right reply's element;
 - the `spoke-over` step text.
 
 ## Constraints
 
 - **File sizes:**
-  - no growth of `daemon/runtime.ts` (5,497 / 5,500);
+  - `daemon/runtime.ts` shrinks or stays level (5,497 now, 5,499 with avatar part 1, limit 5,500);
   - handler files stay ≤ 1,750 lines;
   - no value-import cycles across core/daemon/main.
 - Strict TypeScript with `erasableSyntaxOnly`, so no parameter properties, enums or namespaces.
@@ -504,9 +596,10 @@ The `tests/savedTaskOffer.test.ts` harness's `onStep` option, from f7dfc8's PR, 
 - **Lands first:**
   - f7dfc8's workflow-signal PR;
   - 63c502's two voice fixes (#59, via sync 7);
-  - the 7b carry-on fix (#61).
+  - the 7b carry-on fix (#61);
+  - f7dfc8's stopped-run result text, ideally.
 
-  8B-1 builds on all three.
+  8B-1 builds on all of them.
 - **Avatar part 1** (3cfb4f) is not on next. Whoever lands second resolves the conflict. Keep one point in
   `handleUtterance` where "these words were said to her by name" is known, and `addressed` stays wordless. Emitting
   `addressed` on barge-in words is 3cfb4f's part 2.
@@ -517,8 +610,9 @@ The `tests/savedTaskOffer.test.ts` harness's `onStep` option, from f7dfc8's PR, 
 - How the `spoke-over` reason travels from `denyAllPending` to the declined tool result: a new decision value, or a
   per-id reason the gate reads.
 - The record's text layout and clip limits, as named constants.
-- How the renderer places the "Not read aloud" mark (d9bb79 reviews).
 - Where the shared phrase module lives, checked against the import-cycle test.
+- Whether the handler can see the `chat.hold` connection closing, and if so how.
+- Which code moves out of `runtime.ts` to make room.
 
 ## Decisions made while building
 
