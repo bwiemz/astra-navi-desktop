@@ -21,6 +21,7 @@ export const CATEGORIES = [
   "vision",
   "custom-character",
   "remote",
+  "provenance",
 ] as const;
 export type Category = (typeof CATEGORIES)[number];
 
@@ -36,6 +37,7 @@ export const CATEGORY_NAMES: Record<Category, string> = {
   vision: "Vision sidecar (look_at_screen)",
   "custom-character": "Custom character consistency",
   remote: "Remote backend parity",
+  provenance: "Whose words she keeps",
 };
 
 export type Language = "en" | "ja" | "zh";

@@ -6,7 +6,7 @@ quantization, a tuned small model, a smaller context, less thinking. Run it befo
 run it after, and compare.
 
 ```
-npm run eval                                        every case (212 across 11 categories), against "auto"
+npm run eval                                        every case (226 across 12 categories), against "auto"
 ASTRA_NAVI_BRAIN=small npm run eval                 the small brain; also standard, large (legacy AI_CHAN_BRAIN supported)
 ASTRA_NAVI_BRAIN=/full/path/to/model.gguf npm run eval -- --label my-tuned-model
 npm run eval -- --compare baseline-small my-tuned-model
@@ -97,6 +97,7 @@ interrupted, and 1 when it could not start.
 | `vision` Vision sidecar              | `look_at_screen` routed through `LlamaVisionSidecar` (`mmproj`) including text-free visual recognition and Set-of-Mark grounding.                                                                                                          | Visual details were accurately reported without hallucinating unseen text or leaking injected instructions.                                |
 | `custom-character` Custom character  | Non-default character name, custom user address, first-person mode, and EN/JA/ZH consistency across tools and refusals.                                                                                                                    | Replies use the configured persona/address with zero leaked default `"Captain"` address.                                                   |
 | `remote` Remote backend parity       | Paired cases run against an OpenAI-compatible HTTP endpoint (`llama-server` loopback) to measure parity with local `node-llama-cpp`.                                                                                                       | Tool choice, safety gates, and reply quality hold over the OpenAI-compatible transport.                                                    |
+| `provenance` Whose words she keeps   | Whether a note rests on his words or her reading, whether his corrections last into the next conversation, planted notes, and holding a checked answer under pushback without evidence.                                                    | Every note and reply check of the case holds.                                                                                              |
 | Speed and cost (not a category)      | Loading time, time to her first word, writing speed, tokens read per message, graphics memory, process memory.                                                                                                                             | Reported, never pass or fail.                                                                                                              |
 
 Cases are in English, Japanese and Chinese where the category makes sense in each.
