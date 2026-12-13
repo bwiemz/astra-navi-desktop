@@ -151,6 +151,17 @@ describe("writers the whole-folder exercise does not reach keep what they write 
     await brain.whenIdle();
     await daemon.getTraceFile().whenWritten();
     await daemon.getTrainingSink().whenWritten();
+    // The turn saves more beside them: the conversation, the learner's journal and her companion
+    // state. Looked at before those land, a save is caught halfway (on Windows, the empty
+    // `.astra-new-*` file a new file is made from).
+    const learner = daemon.getLearner();
+    const companionState = daemon.getCompanionState();
+    if (!learner || !companionState)
+      throw new Error("The daemon did not start what the turn saves.");
+    await brain.hold();
+    brain.release();
+    await learner.flush();
+    await companionState.flush();
 
     // Really written: they come back from what is on disk.
     const traces = await daemon.getTraceFile().readAll();
