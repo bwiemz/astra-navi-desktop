@@ -155,7 +155,8 @@ hearing. Each line gives: probe → fix ladder → verify. **[GPU]** marks fixes
    - Broken: loading throws, or a turn fails with an engine error.
    - Not broken:
      - a context overflow (`plainTurnError` / `TOO_LONG_TO_HOLD`);
-     - his stop;
+     - an aborted turn: his stop, 8B-1's edit abort when he speaks over her, and the "Not done: the reply was stopped
+       before this call started." results;
      - the brain resting for a game;
      - a download he paused.
    - Ladder:
@@ -236,6 +237,11 @@ through the registry), and the dormant workflow selector repair.
   Non-GPU fixes (reconnect, lock clearing, digest checks) carry on.
 - **Not while she is using it:** a restart of the brain or voice waits for no turn in flight. If a turn is in flight,
   the part is working, so the next probe will settle it.
+- **Not during a hold (8B-1):** voice and hearing are never probed for breakage or repaired while the brain is held
+  for his words or the speaker is paused for a barge-in. A paused speaker is healthy, and a listener restart mid-hold
+  would lose his words. The step is skipped (not an attempt) and retried after the hold settles.
+- **No sound:** a voice-out verify synthesises into memory and never plays. Nothing self-repair does makes a sound,
+  except the report.
 - **Flapping:** if a target breaks again within 10 minutes of a verified fix, the old job resumes with its attempt
   count. A part that keeps falling over therefore still reaches the limit and a report.
 - **Giving up** marks the target "given up". It is not tried again until he asks ("try fixing your hearing again"), the
@@ -360,7 +366,9 @@ through the registry), and the dormant workflow selector repair.
 ### 5.9 Interplay with other work
 
 - **Saved tasks:** a saved-task failure is a hint only. `noRepair` stays. A repaired part never re-runs his task.
-- **7b turn budget, 8B hold:** none. Repairs run outside turns and never hold or abort one.
+- **7b turn budget:** none. Repairs run outside turns.
+- **8B hold:** repairs never hold or abort a turn. Voice and hearing repairs wait while a hold is on or the speaker
+  is paused (§5.3). Whoever lands second in `voiceControl.ts` merges the other's lines.
 - **63c502's overflow fix:** a context overflow is excluded from triggers (§5.1).
 - **Part 3:** reads `codeSuspect` records. Code changes still need his OK.
 
@@ -380,7 +388,9 @@ through the registry), and the dormant workflow selector repair.
   - give-up and re-arm;
   - cancel on daemon stop.
 - **Trigger rules:** each "not broken" case in §5.1 starts no job, in particular lockfile drift, a disabled server,
-  voice off, overflow, his stop, a policy-blocked MCP call and a web refusal.
+  voice off, overflow, his stop, 8B-1's edit abort, a "Not done: the reply was stopped…" result, a policy-blocked MCP
+  call and a web refusal. While a hold is on or the speaker is paused, no voice or hearing probe or fix runs, and the
+  step runs after the hold settles.
 - **Per target, with fakes at the process and hub boundary:**
   - a killed MCP child is reconnected and verified, and a 10-attempt job starts the child at most 10 times (no
     hub re-arm);
