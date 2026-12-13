@@ -28,6 +28,13 @@ import {
 } from "../src/core/workflowRecorder.ts";
 import { WorkflowRunner } from "../src/core/workflowRunner.ts";
 
+/**
+ * On Windows the temp folder these tests use as a blank's value is a `C:\...` path, and the
+ * tests read their blanks by POSIX rules. Such a task (a local command with a blank) can't
+ * be saved on a Windows PC at all: a blank in a local Windows command is refused (I2).
+ */
+const WINDOWS_TEMP_PATHS = process.platform === "win32";
+
 const OFF: LatchState = {
   outsideText: false,
   visual: false,
@@ -166,49 +173,55 @@ describe("save_task", () => {
     },
   );
 
-  it("saves nothing on no", async () => {
+  it.skipIf(WINDOWS_TEMP_PATHS)("saves nothing on no", async () => {
     didCleanup();
     ask.mockResolvedValueOnce(false);
     expect(await makeTool()(cleanDrives())).toBe("Not saved: the user said no.");
     expect(await recorder.list()).toEqual([]);
   });
 
-  it("does not say he said no when nobody could answer (M-a)", async () => {
-    const save = async (host: ToolHost, canAsk: (() => boolean) | undefined): Promise<string> => {
-      const fns = createSaveTaskTool(host, {
-        journal: () => journal,
-        recorder,
-        runner,
-        policyContext: () => ({ workspace: join(root, "ws"), home: root }) as PolicyContext,
-        toolParams: realToolParams,
-        windows: false,
-        ...(canAsk ? { canAsk } : {}),
-      });
-      const fn = fns[TOOLS.saveTask] as unknown as {
-        handler: (input: unknown) => Promise<string>;
+  it.skipIf(WINDOWS_TEMP_PATHS)(
+    "does not say he said no when nobody could answer (M-a)",
+    async () => {
+      const save = async (host: ToolHost, canAsk: (() => boolean) | undefined): Promise<string> => {
+        const fns = createSaveTaskTool(host, {
+          journal: () => journal,
+          recorder,
+          runner,
+          policyContext: () => ({ workspace: join(root, "ws"), home: root }) as PolicyContext,
+          toolParams: realToolParams,
+          windows: false,
+          ...(canAsk ? { canAsk } : {}),
+        });
+        const fn = fns[TOOLS.saveTask] as unknown as {
+          handler: (input: unknown) => Promise<string>;
+        };
+        return fn.handler(cleanDrives());
       };
-      return fn.handler(cleanDrives());
-    };
-    didCleanup();
-    ask.mockResolvedValue(false);
-    const nobody = await save({ ...fakeHost(), nobodyToAsk: true }, undefined);
-    expect(nobody).toBe("Not saved: nobody could answer at the PC.");
-    expect(looksLikeFailedResult(nobody)).toBe(true);
-    // He had walked away from this turn: the brain says so through canAsk.
-    expect(await save(fakeHost(), () => false)).toBe("Not saved: nobody could answer at the PC.");
-    expect(await save(fakeHost(), () => true)).toBe("Not saved: the user said no.");
-    expect(await recorder.list()).toEqual([]);
-  });
+      didCleanup();
+      ask.mockResolvedValue(false);
+      const nobody = await save({ ...fakeHost(), nobodyToAsk: true }, undefined);
+      expect(nobody).toBe("Not saved: nobody could answer at the PC.");
+      expect(looksLikeFailedResult(nobody)).toBe(true);
+      // He had walked away from this turn: the brain says so through canAsk.
+      expect(await save(fakeHost(), () => false)).toBe("Not saved: nobody could answer at the PC.");
+      expect(await save(fakeHost(), () => true)).toBe("Not saved: the user said no.");
+      expect(await recorder.list()).toEqual([]);
+    },
+  );
 
-  it("reads as not done to the follow-through check after his no and after a refusal", async () => {
-    didCleanup();
-    ask.mockResolvedValueOnce(false);
-    await makeTool()(cleanDrives());
-    await makeTool()(cleanDrives({ name: "   " }));
-    expect(finishedLog).toEqual([false, false]);
-    await makeTool()(cleanDrives());
-    expect(finishedLog).toEqual([false, false, true]);
-  });
+  it.skipIf(WINDOWS_TEMP_PATHS)(
+    "reads as not done to the follow-through check after his no and after a refusal",
+    async () => {
+      didCleanup();
+      ask.mockResolvedValueOnce(false);
+      await makeTool()(cleanDrives());
+      await makeTool()(cleanDrives({ name: "   " }));
+      expect(finishedLog).toEqual([false, false]);
+      await makeTool()(cleanDrives());
+      expect(finishedLog).toEqual([false, false, true]);
+    },
+  );
 
   it("shows the machine and the command template when a blank has no example", async () => {
     didCleanup();
@@ -287,13 +300,16 @@ describe("save_task", () => {
     },
   );
 
-  it("names the own-machine sources the outside text came from", async () => {
-    didCleanup();
-    did("remote", { action: "run", machine: "pve", command: "uptime" });
-    await makeTool()(cleanDrives());
-    const detail = (ask.mock.calls[0]?.[0] as { detail: string }).detail;
-    expect(detail).toContain("It read output from: run_command, remote on pve.");
-  });
+  it.skipIf(WINDOWS_TEMP_PATHS)(
+    "names the own-machine sources the outside text came from",
+    async () => {
+      didCleanup();
+      did("remote", { action: "run", machine: "pve", command: "uptime" });
+      await makeTool()(cleanDrives());
+      const detail = (ask.mock.calls[0]?.[0] as { detail: string }).detail;
+      expect(detail).toContain("It read output from: run_command, remote on pve.");
+    },
+  );
 
   it("refuses a latch with no own-machine call to blame, read at call time", async () => {
     did("run_command", { command: `find '${folder}' -name '*.tmp' -delete` });
@@ -317,15 +333,18 @@ describe("save_task", () => {
     expect(await recorder.list()).toEqual([]);
   });
 
-  it("refuses a blank value that carries shell syntax at run time", async () => {
-    didCleanup();
-    await makeTool()(cleanDrives());
-    const wf = (await recorder.list())[0];
-    expect(wf).toBeDefined();
-    if (!wf) return;
-    await expect(runner.preview(wf.id, { folder: "x'; rm -rf ~" })).rejects.toThrow();
-    await expect(runner.preview(wf.id, { folder: "/ok/path" })).resolves.toBeDefined();
-  });
+  it.skipIf(WINDOWS_TEMP_PATHS)(
+    "refuses a blank value that carries shell syntax at run time",
+    async () => {
+      didCleanup();
+      await makeTool()(cleanDrives());
+      const wf = (await recorder.list())[0];
+      expect(wf).toBeDefined();
+      if (!wf) return;
+      await expect(runner.preview(wf.id, { folder: "x'; rm -rf ~" })).rejects.toThrow();
+      await expect(runner.preview(wf.id, { folder: "/ok/path" })).resolves.toBeDefined();
+    },
+  );
 });
 
 describe("checkSaveDraft", () => {
@@ -343,7 +362,7 @@ describe("checkSaveDraft", () => {
     did("remote", { action: "run", machine: "pve", command: "uptime" });
   });
 
-  it("accepts the clean draft", () => {
+  it.skipIf(WINDOWS_TEMP_PATHS)("accepts the clean draft", () => {
     expect(check(cleanDrives())).toEqual({ ok: true });
   });
 
@@ -353,7 +372,7 @@ describe("checkSaveDraft", () => {
       /^this conversation read text from outside your own machines \(web_search\).*fresh conversation/,
     );
   });
-  it.each([
+  it.skipIf(WINDOWS_TEMP_PATHS).each([
     [
       "tool never used",
       cleanDrives({ steps: [{ tool: "write_file", args: { path: "a" } }], params: [] }),
@@ -451,7 +470,7 @@ describe("checkSaveDraft", () => {
       expect(reasonOf(cmdDraft(command))).toBe(cantPreview(1));
     });
 
-    it("names the step number, and applies to a remote step too", () => {
+    it.skipIf(WINDOWS_TEMP_PATHS)("names the step number, and applies to a remote step too", () => {
       const draft = cleanDrives({
         steps: [
           { tool: "run_command", args: { command: deleteCmd } },
@@ -469,13 +488,16 @@ describe("checkSaveDraft", () => {
       expect(reasonOf(draft)).toBe(cantPreview(2));
     });
 
-    it("still accepts a plain delete, a delete with her trailing noise, and other changes", () => {
-      expect(check(cmdDraft(deleteCmd))).toEqual({ ok: true });
-      expect(check(cmdDraft(`${deleteCmd} 2>/dev/null || true`))).toEqual({ ok: true });
-      expect(check(cmdDraft("rm -rf -- '{{folder}}'"))).toEqual({ ok: true });
-      const restart = cmdDraft("systemctl restart nginx", { params: [] });
-      expect(check(restart)).toEqual({ ok: true });
-    });
+    it.skipIf(WINDOWS_TEMP_PATHS)(
+      "still accepts a plain delete, a delete with her trailing noise, and other changes",
+      () => {
+        expect(check(cmdDraft(deleteCmd))).toEqual({ ok: true });
+        expect(check(cmdDraft(`${deleteCmd} 2>/dev/null || true`))).toEqual({ ok: true });
+        expect(check(cmdDraft("rm -rf -- '{{folder}}'"))).toEqual({ ok: true });
+        const restart = cmdDraft("systemctl restart nginx", { params: [] });
+        expect(check(restart)).toEqual({ ok: true });
+      },
+    );
   });
 
   describe("find with -o and no parentheses (F5)", () => {
@@ -495,28 +517,33 @@ describe("checkSaveDraft", () => {
       );
     });
 
-    it.each([
-      "find '{{folder}}' \\( -name '*.tmp' -o -name '*.part' \\) -delete",
-      "find '{{folder}}' '(' -name '*.tmp' -o -name '*.part' ')' -delete",
-    ])("accepts the grouped form: %s", (command) => {
+    it
+      .skipIf(WINDOWS_TEMP_PATHS)
+      .each([
+        "find '{{folder}}' \\( -name '*.tmp' -o -name '*.part' \\) -delete",
+        "find '{{folder}}' '(' -name '*.tmp' -o -name '*.part' ')' -delete",
+      ])("accepts the grouped form: %s", (command) => {
       expect(check(cmdDraft(command))).toEqual({ ok: true });
     });
 
-    it("does not read -o inside a quoted pattern as an operator", () => {
+    it.skipIf(WINDOWS_TEMP_PATHS)("does not read -o inside a quoted pattern as an operator", () => {
       expect(check(cmdDraft("find '{{folder}}' -name '-o' -delete"))).toEqual({ ok: true });
     });
   });
 
   describe("several -delete: the -o reason does not apply (N9)", () => {
-    it("falls through to the unpreviewable-delete hint, not the -o reason", () => {
-      const reason = reasonOf(
-        cmdDraft(
-          "find '{{folder}}' -name '*.tmp' -delete -o -name '*.part' -delete -o -name '*.iso' -delete",
-        ),
-      );
-      expect(reason).not.toMatch(/uses -o without/);
-      expect(reason).toMatch(/in a form I can't preview/);
-    });
+    it.skipIf(WINDOWS_TEMP_PATHS)(
+      "falls through to the unpreviewable-delete hint, not the -o reason",
+      () => {
+        const reason = reasonOf(
+          cmdDraft(
+            "find '{{folder}}' -name '*.tmp' -delete -o -name '*.part' -delete -o -name '*.iso' -delete",
+          ),
+        );
+        expect(reason).not.toMatch(/uses -o without/);
+        expect(reason).toMatch(/in a form I can't preview/);
+      },
+    );
     it("keeps the -o reason for exactly one -delete", () => {
       expect(
         reasonOf(cmdDraft("find '{{folder}}' -name '*.tmp' -o -name '*.part' -delete")),
@@ -538,7 +565,7 @@ describe("checkSaveDraft", () => {
       });
       expect(reasonOf(draft)).toBe(refusal("Service Name"));
     });
-    it("passes a name that describes the job", () => {
+    it.skipIf(WINDOWS_TEMP_PATHS)("passes a name that describes the job", () => {
       expect(check(cleanDrives({ name: "Tidy Downloads" }))).toEqual({ ok: true });
     });
   });
@@ -639,59 +666,65 @@ describe("save_task: each step's arguments fit that tool's own schema (B1)", () 
     });
   const okArgs = { command: "find '{{folder}}' -name '*.tmp' -delete", why: "clean" };
 
-  it("passes a correct draft", async () => {
+  it.skipIf(WINDOWS_TEMP_PATHS)("passes a correct draft", async () => {
     didCleanup();
     expect(await makeTool()(stepDraft(okArgs))).toMatch(/^Saved /);
   });
 
-  it("refuses an argument the tool does not take, saving nothing", async () => {
-    didCleanup();
-    const out = await makeTool()(stepDraft({ ...okArgs, description: "x" }));
-    expect(out).toBe(
-      `That failed: step 1 (run_command) has an argument "description" that run_command doesn't take.`,
-    );
-    expect(await recorder.list()).toEqual([]);
-  });
+  it.skipIf(WINDOWS_TEMP_PATHS)(
+    "refuses an argument the tool does not take, saving nothing",
+    async () => {
+      didCleanup();
+      const out = await makeTool()(stepDraft({ ...okArgs, description: "x" }));
+      expect(out).toBe(
+        `That failed: step 1 (run_command) has an argument "description" that run_command doesn't take.`,
+      );
+      expect(await recorder.list()).toEqual([]);
+    },
+  );
 
-  it("refuses a value of the wrong type", async () => {
+  it.skipIf(WINDOWS_TEMP_PATHS)("refuses a value of the wrong type", async () => {
     didCleanup();
     const out = await makeTool()(stepDraft({ ...okArgs, why: 5 }));
     expect(out).toBe(`That failed: step 1 (run_command): "why" must be a string.`);
   });
 
-  it("fills a blank as text before checking, as the runner will fill it (M-b)", async () => {
-    didCleanup();
-    const seen: unknown[] = [];
-    const toolWith = (count: { type: string }): { handler: (i: unknown) => Promise<string> } =>
-      createSaveTaskTool(fakeHost(), {
-        journal: () => journal,
-        recorder,
-        runner,
-        policyContext: () => ({ workspace: join(root, "ws"), home: root }) as PolicyContext,
-        windows: false,
-        toolParams: (t) => {
-          seen.push(t);
-          return {
-            type: "object",
-            properties: { command: { type: "string" }, count },
-            required: ["command", "count"],
-          };
-        },
-      })[TOOLS.saveTask] as unknown as { handler: (i: unknown) => Promise<string> };
-    const draft = cleanDrives({
-      params: [
-        { name: "folder", type: "string", description: "Where", example: folder },
-        { name: "n", type: "number", description: "How many", example: "3" },
-      ],
-      steps: [{ tool: "run_command", args: { command: deleteCmd, count: "{{n}}" } }],
-    });
-    // The runner fills "{{n}}" with the text "3", so a number field would fail on every run.
-    expect(await toolWith({ type: "number" }).handler(draft)).toBe(
-      'That failed: step 1 (run_command): "count" must be a number.',
-    );
-    expect(await toolWith({ type: "string" }).handler(draft)).toMatch(/^Saved /);
-    expect(seen).toContain("run_command");
-  });
+  it.skipIf(WINDOWS_TEMP_PATHS)(
+    "fills a blank as text before checking, as the runner will fill it (M-b)",
+    async () => {
+      didCleanup();
+      const seen: unknown[] = [];
+      const toolWith = (count: { type: string }): { handler: (i: unknown) => Promise<string> } =>
+        createSaveTaskTool(fakeHost(), {
+          journal: () => journal,
+          recorder,
+          runner,
+          policyContext: () => ({ workspace: join(root, "ws"), home: root }) as PolicyContext,
+          windows: false,
+          toolParams: (t) => {
+            seen.push(t);
+            return {
+              type: "object",
+              properties: { command: { type: "string" }, count },
+              required: ["command", "count"],
+            };
+          },
+        })[TOOLS.saveTask] as unknown as { handler: (i: unknown) => Promise<string> };
+      const draft = cleanDrives({
+        params: [
+          { name: "folder", type: "string", description: "Where", example: folder },
+          { name: "n", type: "number", description: "How many", example: "3" },
+        ],
+        steps: [{ tool: "run_command", args: { command: deleteCmd, count: "{{n}}" } }],
+      });
+      // The runner fills "{{n}}" with the text "3", so a number field would fail on every run.
+      expect(await toolWith({ type: "number" }).handler(draft)).toBe(
+        'That failed: step 1 (run_command): "count" must be a number.',
+      );
+      expect(await toolWith({ type: "string" }).handler(draft)).toMatch(/^Saved /);
+      expect(seen).toContain("run_command");
+    },
+  );
 
   it("refuses a missing required argument the tool does not fill in (N5)", async () => {
     didCleanup();
@@ -705,26 +738,35 @@ describe("save_task: each step's arguments fit that tool's own schema (B1)", () 
     expect(out).toBe(`That failed: step 1 (remote) is missing "action", which remote needs.`);
   });
 
-  it("lets a run_command step go without why, which the tool fills itself (N5)", async () => {
-    didCleanup();
-    expect(await makeTool()(stepDraft({ command: okArgs.command }))).toMatch(/^Saved /);
-  });
+  it.skipIf(WINDOWS_TEMP_PATHS)(
+    "lets a run_command step go without why, which the tool fills itself (N5)",
+    async () => {
+      didCleanup();
+      expect(await makeTool()(stepDraft({ command: okArgs.command }))).toMatch(/^Saved /);
+    },
+  );
 
-  it("never says nothing changes when a step could not be checked (N5)", async () => {
-    didCleanup();
-    did("remote", { action: "run", machine: "pve", command: "uptime" });
-    // The machine is not known to the runner, so the step cannot be checked.
-    const out = await makeTool()(
-      stepDraft({ action: "run", machine: "pve", command: "ls '{{folder}}'", why: "x" }, "remote"),
-    );
-    expect(out).toMatch(/^Saved |^Not saved/);
-    const detail = (ask.mock.calls[0]?.[0] as { detail: string }).detail;
-    expect(detail).toContain("could not be checked");
-    expect(detail).not.toContain("Nothing in it changes anything.");
-    expect(detail).toContain("Some steps could not be checked, so read each command.");
-  });
+  it.skipIf(WINDOWS_TEMP_PATHS)(
+    "never says nothing changes when a step could not be checked (N5)",
+    async () => {
+      didCleanup();
+      did("remote", { action: "run", machine: "pve", command: "uptime" });
+      // The machine is not known to the runner, so the step cannot be checked.
+      const out = await makeTool()(
+        stepDraft(
+          { action: "run", machine: "pve", command: "ls '{{folder}}'", why: "x" },
+          "remote",
+        ),
+      );
+      expect(out).toMatch(/^Saved |^Not saved/);
+      const detail = (ask.mock.calls[0]?.[0] as { detail: string }).detail;
+      expect(detail).toContain("could not be checked");
+      expect(detail).not.toContain("Nothing in it changes anything.");
+      expect(detail).toContain("Some steps could not be checked, so read each command.");
+    },
+  );
 
-  it("refuses a tool whose schema it cannot see", async () => {
+  it.skipIf(WINDOWS_TEMP_PATHS)("refuses a tool whose schema it cannot see", async () => {
     didCleanup();
     const tool = createSaveTaskTool(fakeHost(), {
       journal: () => journal,
@@ -824,16 +866,19 @@ describe("save_task: a blank that fills a path must be a full path (9j P1)", () 
       ),
     ).toMatch(/single quotes/);
   });
-  it("keeps the example in the saved blank, and old specs without one still load", async () => {
-    const out = await makeTool()(cleanDrives());
-    expect(out).toMatch(/^Saved /);
-    const wf = (await recorder.list())[0];
-    expect(wf?.params[0]?.example).toBe(folder);
-    const oldBlank: Record<string, unknown> = { ...wf?.params[0] };
-    delete oldBlank["example"];
-    const old = WorkflowSpecSchema.parse({ ...wf, params: [oldBlank] });
-    expect(old.params[0]?.example).toBeUndefined();
-  });
+  it.skipIf(WINDOWS_TEMP_PATHS)(
+    "keeps the example in the saved blank, and old specs without one still load",
+    async () => {
+      const out = await makeTool()(cleanDrives());
+      expect(out).toMatch(/^Saved /);
+      const wf = (await recorder.list())[0];
+      expect(wf?.params[0]?.example).toBe(folder);
+      const oldBlank: Record<string, unknown> = { ...wf?.params[0] };
+      delete oldBlank["example"];
+      const old = WorkflowSpecSchema.parse({ ...wf, params: [oldBlank] });
+      expect(old.params[0]?.example).toBeUndefined();
+    },
+  );
 });
 
 describe("save_task: the quote refusal says how to add text after a blank (9j P9)", () => {
@@ -877,15 +922,18 @@ describe("save_task: the quote refusal says how to add text after a blank (9j P9
 });
 
 describe("save_task: a step without why gets a plain one (9j P10)", () => {
-  it("saves 'Part of the saved task' and shows no internal id", async () => {
-    didCleanup();
-    await makeTool()(cleanDrives());
-    const wf = (await recorder.list())[0];
-    expect(wf?.steps[0]?.args["why"]).toBe('Part of the saved task "Clean drives".');
-    const detail = (ask.mock.calls[0]?.[0] as { detail: string }).detail;
-    expect(detail).not.toMatch(/workflow:.*:step-/);
-  });
-  it("keeps a why the draft gave", async () => {
+  it.skipIf(WINDOWS_TEMP_PATHS)(
+    "saves 'Part of the saved task' and shows no internal id",
+    async () => {
+      didCleanup();
+      await makeTool()(cleanDrives());
+      const wf = (await recorder.list())[0];
+      expect(wf?.steps[0]?.args["why"]).toBe('Part of the saved task "Clean drives".');
+      const detail = (ask.mock.calls[0]?.[0] as { detail: string }).detail;
+      expect(detail).not.toMatch(/workflow:.*:step-/);
+    },
+  );
+  it.skipIf(WINDOWS_TEMP_PATHS)("keeps a why the draft gave", async () => {
     didCleanup();
     await makeTool()(
       cleanDrives({
@@ -1031,13 +1079,16 @@ describe("save_task: blanks inside commands (I2, M-c)", () => {
     did("remote", { action: "run", machine: "pve", command: "uptime" });
   });
 
-  it("refuses a blank in a local command on Windows, and allows it on Linux and for a remote step", () => {
-    const windowsText =
-      "on Windows a blank can't be used inside a command yet, so this step can't vary. Write the value itself.";
-    expect(reasonOn(local(deleteCmd), true)).toBe(windowsText);
-    expect(reasonOn(local(deleteCmd), false)).toBe("OK");
-    expect(reasonOn(remote(deleteCmd), true)).toBe("OK");
-  });
+  it.skipIf(WINDOWS_TEMP_PATHS)(
+    "refuses a blank in a local command on Windows, and allows it on Linux and for a remote step",
+    () => {
+      const windowsText =
+        "on Windows a blank can't be used inside a command yet, so this step can't vary. Write the value itself.";
+      expect(reasonOn(local(deleteCmd), true)).toBe(windowsText);
+      expect(reasonOn(local(deleteCmd), false)).toBe("OK");
+      expect(reasonOn(remote(deleteCmd), true)).toBe("OK");
+    },
+  );
 
   it("still lets a Windows local command without a blank be saved", () => {
     expect(
@@ -1051,7 +1102,7 @@ describe("save_task: blanks inside commands (I2, M-c)", () => {
   const runsAnother = (word: string): string =>
     `step 1 puts a blank inside a command that runs another command (${word}), where quotes don't protect it.`;
 
-  it.each([
+  it.skipIf(WINDOWS_TEMP_PATHS).each([
     ["sh -c 'du -sh \"$1\"' sh '{{folder}}'", "sh -c"],
     ["bash -c 'ls' '{{folder}}'", "bash -c"],
     ["bash -lc 'ls' '{{folder}}'", "bash -c"],
@@ -1148,7 +1199,7 @@ describe("save_task: blanks inside commands (I2, M-c)", () => {
     );
   });
 
-  it.each([
+  it.skipIf(WINDOWS_TEMP_PATHS).each([
     "du -sh '{{folder}}' 2>&1",
     "du -sh '{{folder}}' >/tmp/x",
     "ls -la '{{folder}}' 2>/dev/null | wc -l",
@@ -1179,11 +1230,13 @@ describe("save_task: blanks inside commands (I2, M-c)", () => {
     );
   });
 
-  it.each([
-    "find '{{folder}}' -name 'env' -delete",
-    "du -sh '{{folder}}' --exclude=sudo",
-    "ls -la '{{folder}}'",
-  ])("does not mistake a word in another place for a runner: %s", (command) => {
+  it
+    .skipIf(WINDOWS_TEMP_PATHS)
+    .each([
+      "find '{{folder}}' -name 'env' -delete",
+      "du -sh '{{folder}}' --exclude=sudo",
+      "ls -la '{{folder}}'",
+    ])("does not mistake a word in another place for a runner: %s", (command) => {
     expect(reasonOn(local(command), false)).toBe("OK");
   });
 

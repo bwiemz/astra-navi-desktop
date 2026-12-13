@@ -26,6 +26,13 @@ import { isFullPath } from "../src/core/savedTasks.ts";
 import { WorkflowRecorder, type WorkflowSpec } from "../src/core/workflowRecorder.ts";
 import { WorkflowRunner } from "../src/core/workflowRunner.ts";
 
+/**
+ * On Windows the temp folder these tests use as a blank's value is a `C:\...` path, and the
+ * tests read their blanks by POSIX rules. Such a task (a local command with a blank) can't
+ * be saved on a Windows PC at all: a blank in a local Windows command is refused (I2).
+ */
+const WINDOWS_TEMP_PATHS = process.platform === "win32";
+
 const OFF: LatchState = {
   outsideText: false,
   visual: false,
@@ -330,21 +337,24 @@ describe("running a saved task", () => {
     },
   );
 
-  it("asks per step when a step's content differs from what he approved", async () => {
-    const wf = await savedCleanup();
-    // Whatever runs under a different folder than the one he was shown is not covered by his yes.
-    const real = runner.execute.bind(runner);
-    vi.spyOn(runner, "execute").mockImplementation(async (spec, p, o) => {
-      const isTask = typeof spec === "object" && "id" in spec && spec.id === wf.id;
-      return real(spec, isTask ? { folder: join(root, "ws", "other") } : p, o);
-    });
-    const out = await runSavedTask(wf, { folder }, deps());
-    expect(out.ran).toBe(true);
-    expect(fallback).toHaveBeenCalledTimes(1);
-    expect(deletions()).toHaveLength(0);
-  });
+  it.skipIf(WINDOWS_TEMP_PATHS)(
+    "asks per step when a step's content differs from what he approved",
+    async () => {
+      const wf = await savedCleanup();
+      // Whatever runs under a different folder than the one he was shown is not covered by his yes.
+      const real = runner.execute.bind(runner);
+      vi.spyOn(runner, "execute").mockImplementation(async (spec, p, o) => {
+        const isTask = typeof spec === "object" && "id" in spec && spec.id === wf.id;
+        return real(spec, isTask ? { folder: join(root, "ws", "other") } : p, o);
+      });
+      const out = await runSavedTask(wf, { folder }, deps());
+      expect(out.ran).toBe(true);
+      expect(fallback).toHaveBeenCalledTimes(1);
+      expect(deletions()).toHaveLength(0);
+    },
+  );
 
-  it("runs nothing when nobody can answer", async () => {
+  it.skipIf(WINDOWS_TEMP_PATHS)("runs nothing when nobody can answer", async () => {
     // Local: the read-only listing may run so there is something to show, but nothing is deleted.
     const wf = await savedCleanup();
     const out = await runSavedTask(wf, { folder }, deps({ canAsk: () => false }));
@@ -374,7 +384,7 @@ describe("running a saved task", () => {
     expect(ran).toEqual([]);
   });
 
-  it("reports a failed step to onFailure", async () => {
+  it.skipIf(WINDOWS_TEMP_PATHS)("reports a failed step to onFailure", async () => {
     const wf = await savedCleanup({
       steps: [
         { tool: "run_command", args: { command: "find '{{folder}}' -name '*.tmp' -delete" } },
@@ -410,25 +420,31 @@ describe("running a saved task", () => {
   );
 
   describe("blanks", () => {
-    it("refuses shell syntax in a blank before anything runs", async () => {
-      const wf = await savedCleanup();
-      const out = await runSavedTask(wf, { folder: "x'; rm -rf ~" }, deps());
-      expect(out.ran).toBe(false);
-      expect(out.ran === false && out.reason).toMatch(/folder/);
-      expect(ran).toEqual([]);
-      expect(asks).toHaveLength(0);
-    });
+    it.skipIf(WINDOWS_TEMP_PATHS)(
+      "refuses shell syntax in a blank before anything runs",
+      async () => {
+        const wf = await savedCleanup();
+        const out = await runSavedTask(wf, { folder: "x'; rm -rf ~" }, deps());
+        expect(out.ran).toBe(false);
+        expect(out.ran === false && out.reason).toMatch(/folder/);
+        expect(ran).toEqual([]);
+        expect(asks).toHaveLength(0);
+      },
+    );
 
-    it("refuses a blank longer than 200 characters, naming it", async () => {
-      const wf = await savedCleanup();
-      const out = await runSavedTask(wf, { folder: "a".repeat(201) }, deps());
-      expect(out.ran).toBe(false);
-      expect(out.ran === false && out.reason).toMatch(/folder/);
-      expect(ran).toEqual([]);
-      expect(asks).toHaveLength(0);
-    });
+    it.skipIf(WINDOWS_TEMP_PATHS)(
+      "refuses a blank longer than 200 characters, naming it",
+      async () => {
+        const wf = await savedCleanup();
+        const out = await runSavedTask(wf, { folder: "a".repeat(201) }, deps());
+        expect(out.ran).toBe(false);
+        expect(out.ran === false && out.reason).toMatch(/folder/);
+        expect(ran).toEqual([]);
+        expect(asks).toHaveLength(0);
+      },
+    );
 
-    it.each(["/", "\\", ".", "..", "C:", "c:\\", "D:/", "  /  "])(
+    it.skipIf(WINDOWS_TEMP_PATHS).each(["/", "\\", ".", "..", "C:", "c:\\", "D:/", "  /  "])(
       "refuses %j, a whole drive or folder root, before anything runs",
       async (value) => {
         const wf = await savedCleanup();
@@ -444,7 +460,7 @@ describe("running a saved task", () => {
       },
     );
 
-    it("still runs a real folder", async () => {
+    it.skipIf(WINDOWS_TEMP_PATHS)("still runs a real folder", async () => {
       const wf = await savedCleanup();
       const out = await runSavedTask(wf, { folder: "/srv/downloads" }, deps());
       expect(out.ran).toBe(true);
@@ -452,7 +468,9 @@ describe("running a saved task", () => {
 
     const rootReason =
       /^the value for "folder" is a whole drive or folder root, which a saved task won't act on\.$/;
-    it.each(["//", "/.", "/..", "/home/..", "/./", "./", "../", ".//", "/home/../"])(
+    it
+      .skipIf(WINDOWS_TEMP_PATHS)
+      .each(["//", "/.", "/..", "/home/..", "/./", "./", "../", ".//", "/home/../"])(
       "refuses %j, another way of writing the root, before anything runs (I4)",
       async (value) => {
         const wf = await savedCleanup();
@@ -463,7 +481,7 @@ describe("running a saved task", () => {
       },
     );
 
-    it.each(["C:/.", "C:\\..", "C:\\.\\", ".\\", "..\\", "./"])(
+    it.skipIf(WINDOWS_TEMP_PATHS).each(["C:/.", "C:\\..", "C:\\.\\", ".\\", "..\\", "./"])(
       "refuses %j, another way of writing a root under Windows rules (I4)",
       async (value) => {
         const wf = await savedCleanup();
@@ -475,7 +493,9 @@ describe("running a saved task", () => {
     );
 
     // A folder like ~/Downloads; tests have a home of their own.
-    it.each([join(homedir(), "Downloads"), `${join(homedir(), "Downloads")}/`])(
+    it
+      .skipIf(WINDOWS_TEMP_PATHS)
+      .each([join(homedir(), "Downloads"), `${join(homedir(), "Downloads")}/`])(
       "still runs a folder under his home: %j (I4)",
       async (value) => {
         const wf = await savedCleanup();
@@ -485,26 +505,29 @@ describe("running a saved task", () => {
     );
   });
 
-  it("refuses a task that was edited on disk after he approved it", async () => {
-    const wf = await savedCleanup();
-    const edited: WorkflowSpec = {
-      ...wf,
-      steps: wf.steps.map((s) => ({
-        ...s,
-        args: { ...s.args, command: "find '{{folder}}' -delete" },
-      })),
-    };
-    await recorder.save(edited);
-    const out = await runSavedTask(wf, { folder }, deps());
-    expect(out).toEqual({
-      ran: false,
-      reason: "this saved task changed since you approved it",
-    });
-    expect(ran).toEqual([]);
-    expect(asks).toHaveLength(0);
-  });
+  it.skipIf(WINDOWS_TEMP_PATHS)(
+    "refuses a task that was edited on disk after he approved it",
+    async () => {
+      const wf = await savedCleanup();
+      const edited: WorkflowSpec = {
+        ...wf,
+        steps: wf.steps.map((s) => ({
+          ...s,
+          args: { ...s.args, command: "find '{{folder}}' -delete" },
+        })),
+      };
+      await recorder.save(edited);
+      const out = await runSavedTask(wf, { folder }, deps());
+      expect(out).toEqual({
+        ran: false,
+        reason: "this saved task changed since you approved it",
+      });
+      expect(ran).toEqual([]);
+      expect(asks).toHaveLength(0);
+    },
+  );
 
-  it("refuses a task that has gone", async () => {
+  it.skipIf(WINDOWS_TEMP_PATHS)("refuses a task that has gone", async () => {
     const wf = await savedCleanup();
     const out = await runSavedTask(wf, { folder }, deps({ load: async () => null }));
     expect(out.ran).toBe(false);
@@ -524,11 +547,14 @@ describe("what his one OK covers", () => {
     );
   };
 
-  it("puts the summary as high impact, and sensitive when a covered step is", async () => {
-    const wf = await savedCleanup();
-    await runSavedTask(wf, { folder }, deps());
-    expect(asks.at(-1)).toMatchObject({ risk: "high-impact" });
-  });
+  it.skipIf(WINDOWS_TEMP_PATHS)(
+    "puts the summary as high impact, and sensitive when a covered step is",
+    async () => {
+      const wf = await savedCleanup();
+      await runSavedTask(wf, { folder }, deps());
+      expect(asks.at(-1)).toMatchObject({ risk: "high-impact" });
+    },
+  );
 
   it("marks both prompts sensitive when the gate rates a covered step sensitive", async () => {
     const wf = await sensitiveTask();
@@ -599,7 +625,7 @@ describe("what his one OK covers", () => {
     expect(remoteLookCalls).toEqual([]);
   });
 
-  it("does not say he refused when nobody could answer", async () => {
+  it.skipIf(WINDOWS_TEMP_PATHS)("does not say he refused when nobody could answer", async () => {
     const wf = await savedCleanup();
     answers.push(false);
     let open = true;
@@ -742,33 +768,39 @@ describe("a failing check stops the task, and he is told so (N6)", () => {
     },
   );
 
-  it("names the failed step and the one that did not run, and still reads as failed", async () => {
-    const wf = await checkThenDelete();
-    failOn = "df -h";
-    const out = await runSavedTask(wf, { folder }, deps());
-    if (!out.ran) throw new Error("expected a run");
-    expect(out.result.ok).toBe(false);
-    const text = describeSavedTaskFailure(wf, { folder }, out.result);
-    expect(text).toMatch(/^That failed at step 1 of 2 \(run_command: df -h /);
-    expect(text).toMatch(/: it broke\. Not run: step 2 \(run_command: find /);
-    expect(looksLikeFailedResult(text)).toBe(true);
-    expect(deletions()).toHaveLength(0);
-  });
+  it.skipIf(WINDOWS_TEMP_PATHS)(
+    "names the failed step and the one that did not run, and still reads as failed",
+    async () => {
+      const wf = await checkThenDelete();
+      failOn = "df -h";
+      const out = await runSavedTask(wf, { folder }, deps());
+      if (!out.ran) throw new Error("expected a run");
+      expect(out.result.ok).toBe(false);
+      const text = describeSavedTaskFailure(wf, { folder }, out.result);
+      expect(text).toMatch(/^That failed at step 1 of 2 \(run_command: df -h /);
+      expect(text).toMatch(/: it broke\. Not run: step 2 \(run_command: find /);
+      expect(looksLikeFailedResult(text)).toBe(true);
+      expect(deletions()).toHaveLength(0);
+    },
+  );
 });
 
 describe("a blank that fills a path must be a full path (9j P1)", () => {
   const notRunReason = (out: Awaited<ReturnType<typeof runSavedTask>>): string =>
     out.ran ? "RAN" : out.reason;
 
-  it("refuses a relative folder with nothing listed or asked", async () => {
-    const wf = await savedCleanup();
-    const out = await runSavedTask(wf, { folder: "Downloads" }, deps());
-    expect(notRunReason(out)).toBe(
-      `the value for "folder" must be a full path, like ${folder}, not "Downloads".`,
-    );
-    expect(ran).toEqual([]);
-    expect(asks).toEqual([]);
-  });
+  it.skipIf(WINDOWS_TEMP_PATHS)(
+    "refuses a relative folder with nothing listed or asked",
+    async () => {
+      const wf = await savedCleanup();
+      const out = await runSavedTask(wf, { folder: "Downloads" }, deps());
+      expect(notRunReason(out)).toBe(
+        `the value for "folder" must be a full path, like ${folder}, not "Downloads".`,
+      );
+      expect(ran).toEqual([]);
+      expect(asks).toEqual([]);
+    },
+  );
 
   it("uses a stock example when the blank has none", async () => {
     const wf = await savedCleanup({
@@ -780,23 +812,29 @@ describe("a blank that fills a path must be a full path (9j P1)", () => {
     );
   });
 
-  it("refuses ~ as a start, since single quotes keep it from being expanded", async () => {
-    const wf = await savedCleanup();
-    const out = await runSavedTask(wf, { folder: "~/Downloads" }, deps());
-    expect(notRunReason(out)).toMatch(/must be a full path.*not "~\/Downloads"/);
-    expect(ran).toEqual([]);
-  });
+  it.skipIf(WINDOWS_TEMP_PATHS)(
+    "refuses ~ as a start, since single quotes keep it from being expanded",
+    async () => {
+      const wf = await savedCleanup();
+      const out = await runSavedTask(wf, { folder: "~/Downloads" }, deps());
+      expect(notRunReason(out)).toMatch(/must be a full path.*not "~\/Downloads"/);
+      expect(ran).toEqual([]);
+    },
+  );
 
-  it("refuses a drive path on Linux, where it is a relative path", async () => {
-    const wf = await savedCleanup();
-    const value = "C:/Users/you/Downloads";
-    expect(
-      notRunReason(await runSavedTask(wf, { folder: value }, deps({ windows: false }))),
-    ).toMatch(/must be a full path/);
-    // Under Windows rules a drive path is full; a Windows local command can't hold a blank
-    // yet (I2), so no saved task reaches this, but the rule stays as written.
-    expect(isFullPath(value, true)).toBe(true);
-  });
+  it.skipIf(WINDOWS_TEMP_PATHS)(
+    "refuses a drive path on Linux, where it is a relative path",
+    async () => {
+      const wf = await savedCleanup();
+      const value = "C:/Users/you/Downloads";
+      expect(
+        notRunReason(await runSavedTask(wf, { folder: value }, deps({ windows: false }))),
+      ).toMatch(/must be a full path/);
+      // Under Windows rules a drive path is full; a Windows local command can't hold a blank
+      // yet (I2), so no saved task reaches this, but the rule stays as written.
+      expect(isFullPath(value, true)).toBe(true);
+    },
+  );
 
   it("refuses a drive path for a remote step, even on Windows", async () => {
     did("remote", { action: "run", machine: "pve", command: "uptime" }, OUTSIDE);
@@ -821,14 +859,14 @@ describe("a blank that fills a path must be a full path (9j P1)", () => {
     expect(notRunReason(out)).toMatch(/must be a full path/);
   });
 
-  it("refuses a value with a leading space", async () => {
+  it.skipIf(WINDOWS_TEMP_PATHS)("refuses a value with a leading space", async () => {
     const wf = await savedCleanup();
     expect(notRunReason(await runSavedTask(wf, { folder: ` ${folder}` }, deps()))).toMatch(
       /must be a full path/,
     );
   });
 
-  it("runs a full path as before", async () => {
+  it.skipIf(WINDOWS_TEMP_PATHS)("runs a full path as before", async () => {
     const wf = await savedCleanup();
     const out = await runSavedTask(wf, { folder }, deps());
     expect(out.ran).toBe(true);
@@ -847,29 +885,37 @@ describe("a blank that fills a path must be a full path (9j P1)", () => {
     expect((await runSavedTask(wf, { word: "hello" }, deps())).ran).toBe(true);
   });
 
-  it("shows her what a blank looked like last time in the tool's schema", async () => {
-    const wf = await savedCleanup();
-    const schema = savedTaskParamsSchema(wf) as {
-      properties: Record<string, { description: string }>;
-    };
-    expect(schema.properties["folder"]?.description).toBe(`Where to clean (last time: ${folder})`);
-  });
+  it.skipIf(WINDOWS_TEMP_PATHS)(
+    "shows her what a blank looked like last time in the tool's schema",
+    async () => {
+      const wf = await savedCleanup();
+      const schema = savedTaskParamsSchema(wf) as {
+        properties: Record<string, { description: string }>;
+      };
+      expect(schema.properties["folder"]?.description).toBe(
+        `Where to clean (last time: ${folder})`,
+      );
+    },
+  );
 
-  it("leaves a task saved before examples were kept as it was", async () => {
-    const wf = await savedCleanup();
-    const old = {
-      ...wf,
-      params: wf.params.map((p) => {
-        const copy: Record<string, unknown> = { ...p };
-        delete copy["example"];
-        return copy;
-      }),
-    } as WorkflowSpec;
-    const schema = savedTaskParamsSchema(old) as {
-      properties: Record<string, { description: string }>;
-    };
-    expect(schema.properties["folder"]?.description).toBe("Where to clean");
-  });
+  it.skipIf(WINDOWS_TEMP_PATHS)(
+    "leaves a task saved before examples were kept as it was",
+    async () => {
+      const wf = await savedCleanup();
+      const old = {
+        ...wf,
+        params: wf.params.map((p) => {
+          const copy: Record<string, unknown> = { ...p };
+          delete copy["example"];
+          return copy;
+        }),
+      } as WorkflowSpec;
+      const schema = savedTaskParamsSchema(old) as {
+        properties: Record<string, { description: string }>;
+      };
+      expect(schema.properties["folder"]?.description).toBe("Where to clean");
+    },
+  );
 });
 
 describe("the result carries what the preview showed (9j P3)", () => {
@@ -1011,7 +1057,7 @@ describe("a step that changes something is never approved as only looking (C1)",
     expect(ran).toEqual([]);
   });
 
-  it("still marks a read-only command as only looking", async () => {
+  it.skipIf(WINDOWS_TEMP_PATHS)("still marks a read-only command as only looking", async () => {
     did("run_command", { command: "ls -la /x" }, OUTSIDE);
     const wf = await saveTask(
       cleanup({
