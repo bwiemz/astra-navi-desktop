@@ -437,12 +437,13 @@ function describeCorrection(
     case "refused": {
       const why = {
         unknown: "there is no note with that id",
-        unrelated: "that note is about something else",
+        unrelated: "that note is about something else; check the id",
         same: "that note already says this",
         owner_rule: `that is one of ${address}'s rules; only ${address} can change it`,
         untrusted: "that note came from outside text",
       }[result.reason];
-      return `Not saved: ${why}.`;
+      // Worded as `FAILED_RESULT` reads a failure, so a refused correction is no tool that worked.
+      return `Nothing was changed: ${why}.`;
     }
   }
 }

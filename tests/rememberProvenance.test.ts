@@ -293,7 +293,7 @@ describe("remember tells his words from her reading", () => {
       const before = memory.allHistory().length;
       expect(brain.send("no, her name is Mira")).toBe(true);
       await brain.whenIdle();
-      expect(reply.startsWith("Not saved:")).toBe(true);
+      expect(reply).toBe("Nothing was changed: that note is about something else; check the id.");
       expect(memory.allHistory().length).toBe(before);
       expect(memory.get(otherId)?.validUntil ?? null).toBeNull();
     } finally {
@@ -519,6 +519,27 @@ describe("remember on a route that leaves this machine shows no other note", () 
       expect(reply).toContain("your reading is on the review list");
       expect(reply).not.toContain(SISTER_MIA);
       expect(closestCalls()).toBe(0);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("every refusal reads Nothing was changed, so the call counts as failed (I4)", async () => {
+    const { memory, call, dispose } = await rememberOn(false);
+    try {
+      const miaId = await seedTold(memory, SISTER_MIA);
+      const nurseId = await seedTold(memory, "Captain works as a night nurse");
+      const before = memory.allHistory().length;
+      expect(await call({ kind: "profile", text: SISTER_MIRA, replaces: "nope" })).toBe(
+        "Nothing was changed: there is no note with that id.",
+      );
+      expect(await call({ kind: "profile", text: SISTER_MIRA, replaces: nurseId })).toBe(
+        "Nothing was changed: that note is about something else; check the id.",
+      );
+      expect(await call({ kind: "profile", text: SISTER_MIA, replaces: miaId })).toBe(
+        "Nothing was changed: that note already says this.",
+      );
+      expect(memory.allHistory().length).toBe(before);
     } finally {
       await dispose();
     }
