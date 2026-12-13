@@ -655,10 +655,26 @@ export class WindowPerchController {
     }
     this.captureSavedPositionIfNeeded();
     this.engine.reset();
+    // Travel-only on a Wayland bridge: Electron's bounds say (0, 0), so she stays put until the
+    // compositor reports her real spot (the first companion event seeds the spring).
+    if (this.awaitsCompositorReport()) {
+      this.lastStepAtMs = this.now();
+      return;
+    }
     const seed = this.currentStageBounds();
     if (seed) this.engine.seedPosition(seed);
     this.lastAppliedRect = seed ? { ...seed } : null;
     this.lastStepAtMs = this.now();
+  }
+
+  /** True while a travel-only Wayland visit has no compositor-reported position to move from. */
+  private awaitsCompositorReport(): boolean {
+    return (
+      !this.gate.enabled &&
+      this.isWaylandBridgeBackend() &&
+      this.kwinCompanionRect === null &&
+      this.lastAppliedRect === null
+    );
   }
 
   /** Perching is off but a visit is under way: apply the pause gates, or keep flying. */
@@ -744,6 +760,8 @@ export class WindowPerchController {
       if (!this.savedStageRect) {
         this.savedStageRect = { ...event.companionRect };
         this.engine.seedPosition(event.companionRect);
+        // The flight starts one frame in, not as one long leap over the time spent waiting.
+        if (this.visitRect !== null) this.lastStepAtMs = this.now() - VISIT_ANIMATION_INTERVAL_MS;
       }
       if (!this.lastAppliedRect || event.type === "companion") {
         this.lastAppliedRect = { ...event.companionRect };
@@ -844,6 +862,9 @@ export class WindowPerchController {
       activeWindowPrivate: this.activeWindowPrivate,
     });
 
+    // Never move her before the compositor has said where she is.
+    if (this.awaitsCompositorReport()) return this.getTelemetry();
+
     const displays = this.currentDisplays();
     const stageBounds = this.currentStageBounds();
     const stageSize = stageBounds
@@ -892,7 +913,11 @@ export class WindowPerchController {
       (this.lastStageSize.width !== stageSize.width ||
         this.lastStageSize.height !== stageSize.height);
     this.lastStageSize = { width: stageSize.width, height: stageSize.height };
-    if (stageSizeChanged) {
+    if (stageSizeChanged && this.visitMotion && this.lastAppliedRect) {
+      // Mid-trip the target is the destination: keep her where she is and let the spring go on.
+      const here = this.reanchoredAt(this.lastAppliedRect, stageSize, displays, "bottom-right");
+      this.engine.seedPosition(here);
+    } else if (stageSizeChanged) {
       const snapped = this.engine.computeTarget({
         displays,
         stageSize,
@@ -1013,6 +1038,29 @@ export class WindowPerchController {
     }
     this.cachedLayout = null;
     this.activeTarget = null;
+  }
+
+  /**
+   * Her rect at a new window size with one corner of the old rect kept fixed, clamped into the
+   * work area of the display she is on. Her body is drawn in the window's bottom-right.
+   */
+  private reanchoredAt(
+    from: PerchRect,
+    size: { width: number; height: number },
+    displays: readonly PerchDisplay[],
+    corner: "bottom-right",
+  ): PerchRect {
+    const wa = resolveDisplayForRect(displays, from).workArea;
+    const width = Math.min(wa.width, size.width);
+    const height = Math.min(wa.height, size.height);
+    const rawX = corner === "bottom-right" ? from.x + from.width - width : from.x;
+    const rawY = corner === "bottom-right" ? from.y + from.height - height : from.y;
+    return {
+      x: Math.min(Math.max(rawX, wa.x), wa.x + wa.width - width),
+      y: Math.min(Math.max(rawY, wa.y), wa.y + wa.height - height),
+      width,
+      height,
+    };
   }
 
   private captureSavedPositionIfNeeded(): void {

@@ -1473,6 +1473,65 @@ describe("WindowPerchController — on-demand visits and travel-only mode", () =
     expect(h.moves.slice(mark).every((m) => m.width === 440 && m.height === 820)).toBe(true);
   });
 
+  it("does not move her on Wayland before the compositor says where she is", async () => {
+    const h = makeHarness("kwin-wayland");
+    h.controller.syncGate({ ...OPEN_GATE, enabled: false, travel: true });
+    // Electron reports (0, 0) on Wayland; her real spot is HOME.
+    h.placeStage({ x: 0, y: 0, width: 280, height: 430 });
+    expect(h.controller.visit(SPOT)).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.bridgeRunning()).toBe(true);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(h.bridgeMoves).toHaveLength(0);
+
+    h.controller.handleKwinEvent({
+      type: "companion",
+      companionRect: { ...HOME },
+      userDragging: false,
+      cursor: null,
+      displays: [PRIMARY_DISPLAY],
+      desktopSize: { width: 2560, height: 1440 },
+    });
+    expect(h.bridgeMoves.length).toBeGreaterThan(0);
+    const first = h.bridgeMoves[0] ?? { x: 0, y: 0 };
+    // One visit frame of travel from where she really is: nowhere near (0, 0) or the spot.
+    expect(Math.hypot(first.x - HOME.x, first.y - HOME.y)).toBeLessThan(60);
+    expect(first.x).toBeGreaterThan(HOME.x - 60);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(h.bridgeMoves.at(-1)).toEqual({ x: SPOT.x, y: SPOT.y });
+  });
+
+  it("a size change mid-flight keeps her where she is instead of jumping to the destination", async () => {
+    const h = makeHarness();
+    h.controller.syncGate({ ...OPEN_GATE, enabled: false, travel: true });
+    h.controller.visit(SPOT);
+    await vi.advanceTimersByTimeAsync(16 * 3);
+    const before = h.bounds();
+    expect(Math.hypot(before.x - SPOT.x, before.y - SPOT.y)).toBeGreaterThan(500);
+    const mark = h.moves.length;
+
+    h.resizeStage(440, 820);
+    await vi.advanceTimersByTimeAsync(16);
+    const after = h.moves.slice(mark);
+    expect(after.length).toBeGreaterThan(0);
+    const next = after[0] ?? before;
+    expect(next.width).toBe(440);
+    expect(Math.abs(next.x + next.width - (before.x + before.width))).toBeLessThan(40);
+    expect(Math.abs(next.y + next.height - (before.y + before.height))).toBeLessThan(40);
+    expect(Math.hypot(next.x - SPOT.x, next.y - SPOT.y)).toBeGreaterThan(300);
+
+    await vi.advanceTimersByTimeAsync(16 * 4);
+    const later = h.bounds();
+    expect(Math.hypot(later.x - SPOT.x, later.y - SPOT.y)).toBeLessThan(
+      Math.hypot(next.x - SPOT.x, next.y - SPOT.y),
+    );
+    await vi.advanceTimersByTimeAsync(4000);
+    const settled = h.bounds();
+    expect(settled.x + settled.width).toBe(SPOT.x + SPOT.width);
+    // The taller window cannot keep the spot's bottom edge without leaving the work area: clamped.
+    expect(settled.y).toBe(PRIMARY_DISPLAY.workArea.y);
+  });
+
   it("ends the visit when the user drags her, and does not fly her back after the drop", async () => {
     const h = makeHarness("kwin-wayland");
     h.controller.syncGate({ ...OPEN_GATE, enabled: false, travel: true });
