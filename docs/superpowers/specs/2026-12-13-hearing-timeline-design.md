@@ -129,6 +129,7 @@ export interface HearingTurn {
   interruptions: HearingInterruption[];
   heardAfterMs?: number;             // derived: answerStarted ?? answerScheduled ?? firstCue
   heardFrom?: "answerStarted" | "answerScheduled" | "firstCue";
+  waitedOnHim?: boolean;              // a call up to the first result asked him first (TracedCall.asked)
 }
 ```
 
@@ -151,6 +152,10 @@ export interface HearingTurn {
     while open.
   - sets `firstResult` from the first call with outcome `done` and an `endedAt`, if that turn has
     none yet.
+  - sets `waitedOnHim` when any call up to and including that one has `asked: true`. His thinking
+    time is then inside `firstResult`, and the table marks the turn so the time isn't read as her
+    latency (f7dfc8, G2). Summing the time spent waiting on him needs per-ask timing in the tool loop;
+    that is left for 7b.
   - ignores a trace that matches no turn.
 - `latest()` and `recent(n)`.
 
