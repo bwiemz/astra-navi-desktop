@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { Brain } from "../src/core/brain.ts";
-import type { WebAccess } from "../src/core/agentTools.ts";
+import { createTools, type ToolHost, type WebAccess } from "../src/core/agentTools.ts";
 import { ConfigStore } from "../src/core/config.ts";
 import type { Embedder } from "../src/core/embedder.ts";
 import { LocalEngine } from "../src/core/engine.ts";
@@ -15,7 +15,7 @@ import {
   MemoryConnectorManager,
   ScreenTimelineConnector,
 } from "../src/core/memoryConnectors/index.ts";
-import { TOOLS } from "../src/core/permissions.ts";
+import { TOOLS, type PolicyContext } from "../src/core/permissions.ts";
 import { Recall } from "../src/core/recall.ts";
 import { HerStore } from "../src/core/store.ts";
 
@@ -399,6 +399,96 @@ describe("remember tells his words from her reading", () => {
       const guess = memory.allHistory().find((m) => m.text === SISTER_MIRA);
       expect(guess?.heldForReview).toBe(true);
       expect(memory.all().some((m) => m.text === SISTER_MIRA && !m.heldForReview)).toBe(false);
+    } finally {
+      await dispose();
+    }
+  });
+});
+
+describe("remember on a route that leaves this machine shows no other note", () => {
+  /** The real remember tool on a small host, so the route can be chosen. */
+  async function rememberOn(offMachine: boolean): Promise<{
+    memory: MemoryStore;
+    call: (input: Record<string, unknown>) => Promise<string>;
+    closestCalls: () => number;
+    dispose: () => Promise<void>;
+  }> {
+    const root = await mkdtemp(join(tmpdir(), "astra-remember-route-"));
+    tempDirs.push(root);
+    const store = new HerStore(join(root, "her.db"));
+    const memory = new MemoryStore(join(root, "memory.json"), store);
+    await memory.load();
+    let closestCalls = 0;
+    const recall = {
+      closest: async () => {
+        closestCalls += 1;
+        return null;
+      },
+    };
+    const policy: PolicyContext = { workspace: root, home: root };
+    const host = {
+      policy: () => policy,
+      memory,
+      recall,
+      learnAddresses: () => undefined,
+      noteOutsideText: () => undefined,
+      noteChange: () => undefined,
+      signal: () => undefined,
+      activity: () => undefined,
+      audit: () => undefined,
+      ran: () => undefined,
+      ask: () => Promise.resolve(true),
+      step: () => 1,
+      ownerWords: () => ["hmm"],
+      isOffMachineRoute: () => offMachine,
+    } as unknown as ToolHost;
+    const tool = createTools(host)[TOOLS.remember] as unknown as {
+      handler: (p: unknown) => Promise<string>;
+    };
+    return {
+      memory,
+      call: (input) => tool.handler(input),
+      closestCalls: () => closestCalls,
+      dispose: async () => store.close(),
+    };
+  }
+
+  it("a plain save next to a similar note carries neither its text nor its id, and never looks it up", async () => {
+    const { memory, call, closestCalls, dispose } = await rememberOn(true);
+    try {
+      const oldId = await seedTold(memory, SISTER_MIA);
+      const reply = await call({ kind: "profile", text: SISTER_MIRA });
+      expect(reply).toContain("Saved");
+      expect(reply).not.toContain(SISTER_MIA);
+      expect(reply).not.toContain(oldId);
+      expect(reply).not.toContain("replaces:");
+      expect(closestCalls()).toBe(0);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("a guess that conflicts with his note is held without quoting his note", async () => {
+    const { memory, call, closestCalls, dispose } = await rememberOn(true);
+    try {
+      const oldId = await seedTold(memory, SISTER_MIA);
+      const reply = await call({ kind: "profile", text: SISTER_MIRA, replaces: oldId });
+      // He said nothing about the name, so the correction is only her guess: it is held.
+      expect(reply).toContain("your reading is on the review list");
+      expect(reply).not.toContain(SISTER_MIA);
+      expect(closestCalls()).toBe(0);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("on a local route the same near note still gets the nudge, after one lookup", async () => {
+    const { memory, call, closestCalls, dispose } = await rememberOn(false);
+    try {
+      const oldId = await seedTold(memory, SISTER_MIA);
+      const reply = await call({ kind: "profile", text: SISTER_MIRA });
+      expect(reply).toContain(`replaces: "${oldId}"`);
+      expect(closestCalls()).toBe(1);
     } finally {
       await dispose();
     }

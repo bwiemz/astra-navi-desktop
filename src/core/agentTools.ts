@@ -425,12 +425,13 @@ function describeCorrection(
   result: CorrectionResult,
   address: string,
   lookup: (id: string) => Memory | undefined,
+  hideKept = false,
 ): string {
   switch (result.outcome) {
     case "replaced":
       return `Corrected: ${formatMemory(result.memory)} (the old note is kept for 30 days in case this was wrong)`;
     case "held": {
-      const kept = lookup(result.keptId);
+      const kept = hideKept ? undefined : lookup(result.keptId);
       return `Kept what ${address} told you; your reading is on the review list.${kept ? ` ${formatMemory(kept)}` : ""}`;
     }
     case "refused": {
@@ -1482,7 +1483,12 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
           const addressTerms = [...new Set([address, "Captain"])];
           // The closest note by meaning, looked up once: it can say which note a correction
           // means, and whether a plain save is about to sit beside a near-copy.
-          const closest = (await host.recall?.closest(input.text, [input.kind])) ?? null;
+          // On a route that leaves this machine her reply may not carry another saved note's
+          // text, so nothing is looked up to compare against: words alone decide the relation.
+          const offMachine = host.isOffMachineRoute?.() === true;
+          const closest = offMachine
+            ? null
+            : ((await host.recall?.closest(input.text, [input.kind])) ?? null);
           const ownerMessages = host.ownerWords?.() ?? [];
           const old = input.replaces ? host.memory.get(input.replaces) : undefined;
           const provenanceClass = classifyNoteProvenance({
@@ -1516,10 +1522,10 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
                 closest?.memory.id === input.replaces && closest.score >= RELATED_MEANING,
               addressTerms,
             });
-            return describeCorrection(result, address, (id) => host.memory.get(id));
+            return describeCorrection(result, address, (id) => host.memory.get(id), offMachine);
           }
 
-          const near = nearNote(host, input, closest, addressTerms);
+          const near = offMachine ? null : nearNote(host, input, closest, addressTerms);
           const { memory, merged } = await host.memory.save(note);
           const saved = `${merged ? "Already knew that; refreshed" : "Saved"} ${formatMemory(memory)}`;
           if (!near || near.id === memory.id) return saved;

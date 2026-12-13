@@ -19,6 +19,17 @@ const LOCAL_ONLY_SOURCES: readonly { pattern: RegExp; what: string }[] = [
 /** Files every tool of which reads what other people wrote (notifications, calendars). */
 const WHOLLY_LOCAL_ONLY_FILES: ReadonlySet<string> = new Set(["noticeTools.ts", "agendaTools.ts"]);
 
+/**
+ * Tools that read saved notes yet are deliberately not in LOCAL_ONLY_RESULT_TOOLS, with why.
+ * Listing `remember` there would mark every session that saves a note as local-only.
+ */
+const READS_NOTES_BUT_SHOWS_NONE: ReadonlyMap<string, string> = new Map([
+  [
+    TOOLS.remember,
+    "reads saved notes only to compare; on an off-machine route its reply shows none of them",
+  ],
+]);
+
 interface ToolSource {
   file: string;
   tool: string;
@@ -84,7 +95,11 @@ describe("LOCAL_ONLY_RESULT_TOOLS: one list of the tools whose results stay on t
         ({ what }) => what,
       );
       if (WHOLLY_LOCAL_ONLY_FILES.has(file)) reasons.push(`is defined in ${file}`);
-      if (reasons.length > 0 && !LOCAL_ONLY_RESULT_TOOLS.has(tool)) {
+      if (
+        reasons.length > 0 &&
+        !LOCAL_ONLY_RESULT_TOOLS.has(tool) &&
+        !READS_NOTES_BUT_SHOWS_NONE.has(tool)
+      ) {
         missing.push(`${tool} (${file}): ${reasons.join(", ")}`);
       }
     }
