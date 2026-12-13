@@ -449,6 +449,17 @@ function describeCorrection(
   }
 }
 
+const PLACEHOLDER_REPLACES = new Set(["null", "none", "undefined", "nil", "n/a", "-"]);
+
+/**
+ * The note id `remember` was told to replace, or undefined. Small models fill an optional
+ * field with a placeholder ("null", "none", blank); that means no note, not an unknown id.
+ */
+function replacesId(raw: string | undefined): string | undefined {
+  const id = raw?.trim();
+  return id && !PLACEHOLDER_REPLACES.has(id.toLowerCase()) ? id : undefined;
+}
+
 /** A trusted, active note of the same kind that says nearly what this one does, if any. */
 function nearNote(
   host: ToolHost,
@@ -1449,6 +1460,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
           // some of it: it keeps that data's marks, so it stays on this machine, out of her
           // standing instructions, and goes when that connector's data is purged.
           const localOnly = host.localOnlyRead?.() ?? null;
+          const replaces = replacesId(input.replaces);
           const connectorKinds = [
             ...new Set(
               (localOnly ?? [])
@@ -1476,7 +1488,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
             });
             const kept = !merged ? " (kept untrusted and local-only)" : "";
             const saved = `${merged ? "Already knew that; refreshed" : "Saved"}${kept} ${formatMemory(memory)}`;
-            return input.replaces
+            return replaces
               ? `${saved} Not replaced: a note saved after reading local-only data can't replace another note.`
               : saved;
           }
@@ -1492,7 +1504,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
             ? null
             : ((await host.recall?.closest(input.text, [input.kind])) ?? null);
           const ownerMessages = host.ownerWords?.() ?? [];
-          const old = input.replaces ? host.memory.get(input.replaces) : undefined;
+          const old = replaces ? host.memory.get(replaces) : undefined;
           const provenanceClass = classifyNoteProvenance({
             noteText: input.text,
             ownerMessages,
@@ -1518,10 +1530,10 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
             reason,
           };
 
-          if (input.replaces) {
-            const result = await host.memory.correct(input.replaces, note, {
+          if (replaces) {
+            const result = await host.memory.correct(replaces, note, {
               relatedByMeaning:
-                closest?.memory.id === input.replaces && closest.score >= RELATED_MEANING,
+                closest?.memory.id === replaces && closest.score >= RELATED_MEANING,
               addressTerms,
             });
             return describeCorrection(result, address, (id) => host.memory.get(id), offMachine);

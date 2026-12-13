@@ -414,6 +414,32 @@ describe("remember tells his words from her reading", () => {
     }
   });
 
+  it("after a local-only read, a placeholder replaces gets no Not replaced suffix (R26)", async () => {
+    let reply = "";
+    const { brain, dispose } = await brainWithScript(
+      async (tools) => {
+        await tools[TOOLS.searchConnectors]?.handler({ query: "sister" });
+        reply = String(
+          await tools[TOOLS.remember]?.handler({
+            kind: "profile",
+            text: SISTER_MIRA,
+            replaces: "null",
+          }),
+        );
+        return "Noted.";
+      },
+      { connectors: true },
+    );
+    try {
+      expect(brain.send("Check my email for my sister's name and remember it")).toBe(true);
+      await brain.whenIdle();
+      expect(reply.startsWith("Saved")).toBe(true);
+      expect(reply).not.toContain("Not replaced");
+    } finally {
+      await dispose();
+    }
+  });
+
   it("a sentence in an element he pointed at is not his words", async () => {
     const { brain, memory, dispose } = await brainWithScript(async (tools) => {
       await tools[TOOLS.remember]?.handler({ kind: "profile", text: SISTER_MIRA });
@@ -518,6 +544,34 @@ describe("remember on a route that leaves this machine shows no other note", () 
       dispose: async () => store.close(),
     };
   }
+
+  it.each(["null", "None", "  ", "undefined", " N/A ", "-"])(
+    "a placeholder replaces %j is no id: the note is saved plainly (R26)",
+    async (placeholder) => {
+      const { memory, call, dispose } = await rememberOn(false);
+      try {
+        const text = "Captain is allergic to peanuts.";
+        const reply = await call({ kind: "preference", text, replaces: placeholder });
+        expect(reply.startsWith("Saved")).toBe(true);
+        expect(reply).not.toContain("Nothing was changed");
+        expect(memory.allHistory().some((m) => m.text === text)).toBe(true);
+      } finally {
+        await dispose();
+      }
+    },
+  );
+
+  it("a real-looking unknown replaces id is still refused (R26)", async () => {
+    const { memory, call, dispose } = await rememberOn(false);
+    try {
+      const text = "Captain is allergic to peanuts.";
+      const reply = await call({ kind: "preference", text, replaces: "abc12345" });
+      expect(reply).toBe("Nothing was changed: there is no note with that id.");
+      expect(memory.allHistory().some((m) => m.text === text)).toBe(false);
+    } finally {
+      await dispose();
+    }
+  });
 
   it("a plain save next to a similar note carries neither its text nor its id, and never looks it up", async () => {
     const { memory, call, closestCalls, dispose } = await rememberOn(true);
