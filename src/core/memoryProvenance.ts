@@ -1,0 +1,221 @@
+/**
+ * Decides whether a saved note rests on the owner's own words ("you told me") or on
+ * her own reading ("I gathered"). Pure functions only: nothing here reads or writes memory.
+ *
+ * The check is deliberately conservative. A note counts as his only when most of its
+ * content words appear in what he recently said, or when he asked her to remember it
+ * and a reasonable share of the words appear. Anything else is "I gathered".
+ */
+
+import type { ProvenanceClass } from "./memory.ts";
+
+/** Share of the note's words that must be his when he asked her to remember. */
+export const TOLD_SHARE_ASKED = 0.5;
+/** Share of the note's words that must be his when he did not ask. */
+export const TOLD_SHARE_UNASKED = 0.8;
+/** Share of the smaller note's words found in the other for two notes to be related. */
+export const RELATED_SHARE = 0.5;
+/** Share of the smaller note's words found in the other for two notes to be near-copies. */
+export const SIMILAR_SHARE = 0.6;
+/** Embedding similarity at which two notes are related. */
+export const RELATED_MEANING = 0.85;
+/** Embedding similarity at which two notes are near-copies. */
+export const SIMILAR_MEANING = 0.92;
+/** A message longer than this is a paste, not him talking, unless he asked her to remember it. */
+export const PASTE_CHARS = 400;
+/** How many of his latest messages are looked at. */
+export const OWNER_MESSAGES_KEPT = 6;
+
+export type ProvenanceMark = "you told me" | "I gathered";
+
+export function provenanceMark(cls: ProvenanceClass): ProvenanceMark {
+  return cls === "owner_direct" ? "you told me" : "I gathered";
+}
+
+const NEGATED_ASK =
+  /\b(?:don'?t|do not|dont|no need to|not|never|stop)\s+(?:you\s+)?(?:remember|note|make a note)\b/;
+const ASKED_QUESTION =
+  /\b(?:do|did|can|could|would|will)\s+you\s+(?:still\s+)?(?:remember|recall)\b/;
+const ASK_PATTERNS: readonly RegExp[] = [
+  // "remember" only as a request: at the start, after punctuation, or after a polite lead-in.
+  /(?:^|[.!,;:]\s*|\b(?:please|pls|also|and|just|can you|could you)\s+)remember\b/,
+  /\bremember\s+(?:that|this)\b/,
+  /\bnote\s+(?:that|this|down)\b/,
+  /\bkeep in mind\b/,
+  /\bdon'?t forget\b/,
+  /\bmake (?:a |another )?(?:quick )?note\b/,
+  /覚えて|忘れないで|メモして/,
+  /记住|記住|别忘了|別忘了|记一下|記一下/,
+];
+
+/** True when the message asks her to remember something. Negations and questions do not count. */
+export function askedToRemember(message: string): boolean {
+  const text = message.toLowerCase().replace(/[’]/g, "'");
+  if (NEGATED_ASK.test(text) || ASKED_QUESTION.test(text)) return false;
+  return ASK_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+const CJK_CLASS = "\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\u30fc";
+const TOKEN_PATTERN = new RegExp(`[${CJK_CLASS}]+|(?:(?![${CJK_CLASS}])[\\p{L}\\p{N}'])+`, "gu");
+const CJK_RUN = new RegExp(`^[${CJK_CLASS}]+$`, "u");
+const CJK_ANY = new RegExp(`[${CJK_CLASS}]`, "u");
+/** Common particles that split a Japanese or Chinese run, so bigrams do not straddle them. */
+const CJK_PARTICLES = /[のはがをにでともへよねだ的了吗呢吧]/u;
+const CONTRACTION_TAIL = /'(?:m|re|ve|ll|d|t)$/;
+
+const STOP_WORDS = new Set(
+  (
+    "a an the is are was were be been being am to of in on at for and or but it its that this these those " +
+    "with as by from do does did not no can will would could should just so if then than too very really " +
+    "about also has have had get got what who which when where how why there here he she him they them we us " +
+    "up out into over some any all more most one please remember note keep mind forget user"
+  ).split(" "),
+);
+/** Pronoun pairs folded into one token each, so "my dog" and "your dog" agree. */
+const FOLDED = new Map<string, string>([
+  ["my", "_poss"],
+  ["your", "_poss"],
+  ["his", "_poss"],
+  ["her", "_poss"],
+  ["their", "_poss"],
+  ["i", "_self"],
+  ["me", "_self"],
+  ["you", "_self"],
+]);
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Remove each address term from the text. CJK terms go as substrings; others as whole words. */
+function stripAddressTerms(text: string, addressTerms: readonly string[]): string {
+  let out = text;
+  for (const term of addressTerms) {
+    const needle = term.trim().toLowerCase();
+    if (needle === "") continue;
+    const source = escapeRegExp(needle);
+    const pattern = CJK_ANY.test(needle)
+      ? new RegExp(source, "gu")
+      : new RegExp(`(?<![\\p{L}\\p{N}])${source}(?![\\p{L}\\p{N}])`, "gu");
+    out = out.replace(pattern, " ");
+  }
+  return out;
+}
+
+function stem(word: string): string {
+  let w = word;
+  if (w.length > 5 && w.endsWith("ing")) w = w.slice(0, -3);
+  else if (w.length > 4 && w.endsWith("ed")) w = w.slice(0, -2);
+  else if (w.length > 3 && w.endsWith("s") && !w.endsWith("ss")) w = w.slice(0, -1);
+  // "name" and "named" must meet, so the trailing e goes too.
+  if (w.length > 3 && w.endsWith("e")) w = w.slice(0, -1);
+  return w;
+}
+
+function addCjkTokens(run: string, out: Set<string>): void {
+  for (const piece of run.split(CJK_PARTICLES)) {
+    const chars = [...piece];
+    if (chars.length === 1) out.add(piece);
+    for (let i = 0; i + 1 < chars.length; i += 1) out.add(`${chars[i]}${chars[i + 1]}`);
+  }
+}
+
+/** The words that carry the meaning of a text. Japanese and Chinese runs become character bigrams. */
+export function contentWords(text: string, addressTerms: readonly string[] = []): Set<string> {
+  const lowered = text.toLowerCase().replace(/[’]/g, "'");
+  const stripped = stripAddressTerms(lowered, addressTerms).replace(/'s\b/g, "");
+  const out = new Set<string>();
+  for (const raw of stripped.match(TOKEN_PATTERN) ?? []) {
+    if (CJK_RUN.test(raw)) {
+      addCjkTokens(raw, out);
+      continue;
+    }
+    const word = raw.replace(/^'+|'+$/g, "");
+    if (word === "" || CONTRACTION_TAIL.test(word)) continue;
+    const folded = FOLDED.get(word);
+    if (folded !== undefined) {
+      out.add(folded);
+      continue;
+    }
+    if (STOP_WORDS.has(word)) continue;
+    out.add(stem(word));
+  }
+  return out;
+}
+
+/** His latest messages that count: the last few, without pastes he did not ask her to remember. */
+function countedMessages(ownerMessages: readonly string[]): string[] {
+  return ownerMessages
+    .slice(-OWNER_MESSAGES_KEPT)
+    .filter((message) => message.length <= PASTE_CHARS || askedToRemember(message));
+}
+
+function wordsOfAll(messages: readonly string[], addressTerms: readonly string[]): Set<string> {
+  const out = new Set<string>();
+  for (const message of messages)
+    for (const word of contentWords(message, addressTerms)) out.add(word);
+  return out;
+}
+
+function shareFound(words: ReadonlySet<string>, pool: ReadonlySet<string>): number {
+  if (words.size === 0) return 0;
+  let found = 0;
+  for (const word of words) if (pool.has(word)) found += 1;
+  return found / words.size;
+}
+
+/** The share of the note's content words that appear in his counted messages. */
+export function ownerWordShare(
+  noteText: string,
+  ownerMessages: readonly string[],
+  addressTerms: readonly string[] = [],
+): number {
+  return shareFound(
+    contentWords(noteText, addressTerms),
+    wordsOfAll(countedMessages(ownerMessages), addressTerms),
+  );
+}
+
+/** The share of the smaller text's content words that are found in the other. */
+export function sharedWordShare(
+  a: string,
+  b: string,
+  addressTerms: readonly string[] = [],
+): number {
+  const wordsA = contentWords(a, addressTerms);
+  const wordsB = contentWords(b, addressTerms);
+  return wordsA.size <= wordsB.size ? shareFound(wordsA, wordsB) : shareFound(wordsB, wordsA);
+}
+
+export interface NoteProvenanceInput {
+  noteText: string;
+  /** His messages, oldest first. */
+  ownerMessages: readonly string[];
+  addressTerms?: readonly string[];
+  /** The note this one replaces, and whether that note was his own words. */
+  replacing?: { text: string; told: boolean };
+}
+
+export function classifyNoteProvenance(
+  input: NoteProvenanceInput,
+): "owner_direct" | "agent_inferred" {
+  const { noteText, ownerMessages, replacing } = input;
+  const addressTerms = input.addressTerms ?? [];
+  const counted = countedMessages(ownerMessages);
+  const heard = wordsOfAll(counted, addressTerms);
+  const noteWords = contentWords(noteText, addressTerms);
+
+  if (replacing?.told) {
+    // A correction of something he told her stays his only if every changed word came from him.
+    const oldWords = contentWords(replacing.text, addressTerms);
+    const newWords = [...noteWords].filter((word) => !oldWords.has(word));
+    const fromHim = newWords.length > 0 && newWords.every((word) => heard.has(word));
+    return fromHim ? "owner_direct" : "agent_inferred";
+  }
+
+  const share = shareFound(noteWords, heard);
+  const asked = counted.slice(-2).some(askedToRemember);
+  return (asked && share >= TOLD_SHARE_ASKED) || share >= TOLD_SHARE_UNASKED
+    ? "owner_direct"
+    : "agent_inferred";
+}
