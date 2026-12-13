@@ -77,6 +77,15 @@ export type RepairHint = {
   codeSuspect?: { errorClass: ErrorClass; topFrame: string; message?: string };
 };
 
+/** What her brain is handed (Task 10): hints in, and the fixed words it may add to a reply. */
+export interface RepairHintSink {
+  hint(h: RepairHint): void;
+  /** The one pending repair aside for her next reply, given out once; null when there is none. */
+  takeFixedAside(): string | null;
+  /** The repairs of the last day, in one line for `self_check`; null when there were none. */
+  selfCheckLine(): { ok: boolean; detail: string } | null;
+}
+
 /** A gate re-checks this often. */
 const GATE_RECHECK_MS = 5_000;
 const MIN_POLL_MS = 1_000;

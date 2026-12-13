@@ -40,7 +40,11 @@ import {
   targetOf,
 } from "../core/selfRepair/report.ts";
 import type { ErrorClass, FailureSignature } from "../core/selfRepair/signature.ts";
-import { RepairSupervisor, type RepairHint } from "../core/selfRepair/supervisor.ts";
+import {
+  RepairSupervisor,
+  type RepairHint,
+  type RepairHintSink,
+} from "../core/selfRepair/supervisor.ts";
 import {
   brainTarget,
   type EngineLike,
@@ -114,15 +118,6 @@ export interface SelfRepairDeps {
   showNotice(text: string): void;
   /** Left out, real time, with every timer unref'd so it never holds the process open. */
   clock?: RepairClock;
-}
-
-/** What her brain is handed (Task 10): hints in, and the fixed words it may add to a reply. */
-export interface RepairHintSink {
-  hint(h: RepairHint): void;
-  /** The one pending repair aside for her next reply, given out once; null when there is none. */
-  takeFixedAside(): string | null;
-  /** The repairs of the last day, in one line for `self_check`; null when there were none. */
-  selfCheckLine(): { ok: boolean; detail: string } | null;
 }
 
 export interface SelfRepairHandle extends RepairHintSink {
