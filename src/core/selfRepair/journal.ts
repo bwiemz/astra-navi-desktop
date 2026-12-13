@@ -181,10 +181,18 @@ type HostState = {
   prevUnclean: Map<string, string[]>;
   /** Keys open at the latest unclean end. */
   lastUncleanKeys: string[];
+  /** Jobs started in the current run. */
+  runJobs: Set<string>;
 };
 
 function newHostState(): HostState {
-  return { open: new Map(), stopped: false, prevUnclean: new Map(), lastUncleanKeys: [] };
+  return {
+    open: new Map(),
+    stopped: false,
+    prevUnclean: new Map(),
+    lastUncleanKeys: [],
+    runJobs: new Set(),
+  };
 }
 
 function fold(records: JournalRecord[]): Fold {
@@ -195,6 +203,8 @@ function fold(records: JournalRecord[]): Fold {
   const attemptIndex = new Map<string, number>();
   const attemptByKey = new Map<string, RepairAttempt>();
   const protectedJobs = new Set<string>();
+  /** Jobs whose host run has ended (a later `host-start`): none of them is still running. */
+  const judgedJobs = new Set<string>();
   const hosts: Record<JournalHost, HostState> = {
     daemon: newHostState(),
     desktop: newHostState(),
@@ -204,15 +214,12 @@ function fold(records: JournalRecord[]): Fold {
     const state = hosts[host];
     const clean = state.stopped;
     const nextPrev = new Map<string, string[]>();
-    for (const [key, { jobId, pair }] of state.open) {
+    for (const [key, { pair }] of state.open) {
       let result: Judged = "interrupted";
       if (!clean) {
         const before = state.prevUnclean.get(pair);
         if (before) {
           result = "crashed";
-          // The crash rests on the earlier open attempt: trimming must not take it away.
-          protectedJobs.add(jobId);
-          for (const earlier of before) protectedJobs.add(earlier.split("\u0000")[0] ?? "");
         }
         nextPrev.set(pair, [...(nextPrev.get(pair) ?? []), key]);
       }
@@ -222,6 +229,8 @@ function fold(records: JournalRecord[]): Fold {
     state.lastUncleanKeys = clean ? [] : [...state.open.keys()];
     state.open = new Map();
     state.stopped = false;
+    for (const jobId of state.runJobs) judgedJobs.add(jobId);
+    state.runJobs = new Set();
   };
 
   records.forEach((record, index) => {
@@ -243,6 +252,7 @@ function fold(records: JournalRecord[]): Fold {
         jobById.set(record.jobId, job);
         jobs.push(job);
         firstIndex.set(record.jobId, index);
+        hosts[record.host].runJobs.add(record.jobId);
         return;
       }
       case "attempt-start": {
@@ -301,19 +311,26 @@ function fold(records: JournalRecord[]): Fold {
         judgeRun(record.host);
         return;
       case "retry":
+        // "Try again" starts the count afresh: one unclean end never re-bars on its own.
+        for (const state of Object.values(hosts)) {
+          for (const [pair, keys] of state.prevUnclean) {
+            const jobId = (keys[0] ?? "").split("\u0000")[0] ?? "";
+            if (jobById.get(jobId)?.signature.target === record.target) {
+              state.prevUnclean.delete(pair);
+            }
+          }
+        }
         return;
     }
   });
 
-  // What the judged attempts came to; a job whose attempt was judged and that never ended was cut short.
+  // What the judged attempts came to; a job that never ended, in a run that has ended, was cut short.
   for (const [key, result] of judged) {
     const attempt = attemptByKey.get(key);
     if (attempt && attempt.result === null) attempt.result = result;
   }
   for (const job of jobs) {
-    if (job.outcome === null && job.attempts.some((a) => judged.has(attemptKey(job.id, a.n)))) {
-      job.outcome = "cancelled";
-    }
+    if (job.outcome === null && judgedJobs.has(job.id)) job.outcome = "cancelled";
   }
   // Attempts a later trim must keep: still open in a live run, or open at the latest unclean end.
   for (const state of Object.values(hosts)) {
@@ -334,18 +351,36 @@ export class RepairJournal {
     return this.log.useEncryptedStore(enc);
   }
 
-  /** Resolves once the record is written. A failure to write is the caller's to know. */
-  append(record: JournalRecord): Promise<void> {
-    return this.log.append(`${JSON.stringify(scrubbed(record))}\n`);
+  /**
+   * Appends and the rewrite of `trim` run one after another through this chain, so a record
+   * issued while a trim is reading is never erased by its `clear()`, and two trims never
+   * overlap.
+   */
+  private chain: Promise<void> = Promise.resolve();
+
+  private enqueue<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.chain.then(work);
+    this.chain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
-  /** Resolves once every append issued before this call has been written (or has failed). */
-  whenSaved(): Promise<void> {
-    return this.log.whenWritten();
+  /** Resolves once the record is written. A failure to write is the caller's to know. */
+  append(record: JournalRecord): Promise<void> {
+    const line = `${JSON.stringify(scrubbed(record))}\n`;
+    return this.enqueue(() => this.log.append(line));
+  }
+
+  /** Resolves once every append and trim issued before this call has been written (or has failed). */
+  async whenSaved(): Promise<void> {
+    await this.chain;
+    await this.log.whenWritten();
   }
 
   /** Every valid record, in file order; nothing when the log cannot be read. */
-  private async read(): Promise<JournalRecord[]> {
+  private async readRecords(): Promise<JournalRecord[]> {
     let raw: unknown[];
     try {
       raw = await this.log.readAll();
@@ -358,6 +393,12 @@ export class RepairJournal {
       if (parsed.success) records.push(parsed.data);
     }
     return records;
+  }
+
+  /** Reads after every append and trim issued so far, so never a half-cleared log. */
+  private async read(): Promise<JournalRecord[]> {
+    await this.chain;
+    return this.readRecords();
   }
 
   async jobs(): Promise<RepairJob[]> {
@@ -422,27 +463,38 @@ export class RepairJournal {
   }
 
   /**
-   * Keeps the newest `maxJobs` jobs, and any older one the crash rule still needs (an attempt
-   * open in a live run, open at its host's latest unclean end, or a crash and the earlier open
-   * attempt it rests on), with every host and retry record from the oldest kept job on.
+   * Once there are more than `maxJobs + 100` jobs, keeps the newest `maxJobs` of them, and any
+   * older one with an attempt still open in a live run or open at its host's latest unclean
+   * end, with every host and retry record from the oldest kept job on. Below that it does
+   * nothing, so the rewrite is rare.
+   *
+   * The rewrite is `clear()` then one `append`, and a stop between the two loses the journal.
+   * That window is accepted: losing history never makes a fix run (nothing is barred without
+   * a record of a crash), and the window is small and rare. Run as one link of the chain,
+   * so no append or other trim lands inside it.
    */
-  async trim(maxJobs: number): Promise<void> {
-    const records = await this.read();
-    const { jobs, protectedJobs, firstIndex } = fold(records);
-    const keep = new Set<string>(maxJobs > 0 ? jobs.slice(-maxJobs).map((j) => j.id) : []);
-    for (const id of protectedJobs) if (firstIndex.has(id)) keep.add(id);
-    let cutoff = Infinity;
-    for (const id of keep) cutoff = Math.min(cutoff, firstIndex.get(id) ?? Infinity);
-    const kept = records.filter((record, index) => {
-      if (record.t === "host-start" || record.t === "host-stop" || record.t === "retry") {
-        return index > cutoff;
+  trim(maxJobs: number): Promise<void> {
+    return this.enqueue(async () => {
+      const records = await this.readRecords();
+      const { jobs, protectedJobs, firstIndex } = fold(records);
+      if (jobs.length <= maxJobs + TRIM_SLACK_JOBS) return;
+      const keep = new Set<string>(maxJobs > 0 ? jobs.slice(-maxJobs).map((j) => j.id) : []);
+      for (const id of protectedJobs) if (firstIndex.has(id)) keep.add(id);
+      let cutoff = Infinity;
+      for (const id of keep) cutoff = Math.min(cutoff, firstIndex.get(id) ?? Infinity);
+      const kept = records.filter((record, index) => {
+        if (record.t === "host-start" || record.t === "host-stop" || record.t === "retry") {
+          return index > cutoff;
+        }
+        return keep.has(record.jobId);
+      });
+      await this.log.clear();
+      if (kept.length > 0) {
+        await this.log.append(kept.map((r) => `${JSON.stringify(r)}\n`).join(""));
       }
-      return keep.has(record.jobId);
     });
-    if (kept.length === records.length) return;
-    await this.log.clear();
-    if (kept.length > 0) {
-      await this.log.append(kept.map((r) => `${JSON.stringify(r)}\n`).join(""));
-    }
   }
 }
+
+/** How far past `maxJobs` the journal may grow before `trim` rewrites it. */
+const TRIM_SLACK_JOBS = 100;

@@ -307,6 +307,54 @@ describe("RepairJournal recovery", () => {
     expect((await journal.barred(SIG)).size).toBe(0);
   });
 
+  it("does not count a desktop host-start as a daemon unclean end", async () => {
+    const { journal } = await makeJournal();
+    await put(journal, [
+      hostStart("daemon"),
+      ...openAttempt("j1", "restart", "daemon"),
+      hostStart("desktop"),
+      ...openAttempt("j2", "restart", "daemon"),
+      hostStart("daemon"),
+    ]);
+    const result = Object.fromEntries(
+      (await journal.recoverOpenAttempts()).map((r) => [r.jobId, r.result]),
+    );
+    expect(result).toEqual({ j1: "interrupted", j2: "interrupted" });
+    expect((await journal.barred(SIG)).size).toBe(0);
+  });
+
+  it("folds a job cut short, with no attempt open, as cancelled once its run has ended", async () => {
+    const { journal } = await makeJournal();
+    await put(journal, [
+      hostStart("daemon"),
+      jobStart("bare"),
+      jobStart("between"),
+      attemptStart("between", 1, "restart"),
+      attemptEnd("between", 1, "failed"),
+      hostStart("daemon"),
+      jobStart("live"),
+    ]);
+    const outcomes = Object.fromEntries((await journal.jobs()).map((j) => [j.id, j.outcome]));
+    expect(outcomes).toEqual({ bare: "cancelled", between: "cancelled", live: null });
+  });
+
+  it("lets one unclean end after a retry stand alone, not bar again", async () => {
+    const { journal } = await makeJournal();
+    await put(journal, [
+      hostStart("daemon"),
+      ...openAttempt("a", "restart"),
+      hostStart("daemon"),
+      { t: "retry", target: SIG.target, at: tick() },
+      ...openAttempt("b", "restart"),
+      hostStart("daemon"),
+    ]);
+    expect((await journal.recoverOpenAttempts()).map((r) => [r.jobId, r.result])).toEqual([
+      ["a", "interrupted"],
+      ["b", "interrupted"],
+    ]);
+    expect((await journal.barred(SIG)).size).toBe(0);
+  });
+
   it("resets the count at a clean end of that host", async () => {
     const { journal } = await makeJournal();
     await put(journal, [
@@ -399,41 +447,46 @@ describe("RepairJournal fixStats", () => {
   });
 });
 
+/** Finished jobs that failed, for padding a journal past the trim threshold. */
+function fillers(prefix: string, count: number, fix = "other"): JournalRecord[] {
+  const records: JournalRecord[] = [];
+  for (let i = 0; i < count; i += 1) {
+    records.push(
+      jobStart(`${prefix}${i}`),
+      attemptStart(`${prefix}${i}`, 1, fix),
+      attemptEnd(`${prefix}${i}`, 1, "failed"),
+    );
+  }
+  return records;
+}
+
 describe("RepairJournal trim", () => {
-  it("keeps the newest maxJobs jobs", async () => {
+  it("does nothing until the jobs pass maxJobs + 100", async () => {
     const { journal } = await makeJournal();
-    const records: JournalRecord[] = [hostStart("daemon")];
-    for (let i = 0; i < 510; i += 1) {
-      records.push(
-        jobStart(`j${i}`),
-        attemptStart(`j${i}`, 1, "restart"),
-        attemptEnd(`j${i}`, 1, "failed"),
-      );
-    }
-    await put(journal, records);
+    await put(journal, [hostStart("daemon"), ...fillers("j", 550)]);
+    await journal.trim(500);
+    expect(await journal.jobs()).toHaveLength(550);
+  });
+
+  it("keeps the newest maxJobs jobs once past the threshold", async () => {
+    const { journal } = await makeJournal();
+    await put(journal, [hostStart("daemon"), ...fillers("j", 601)]);
     await journal.trim(500);
     const jobs = await journal.jobs();
     expect(jobs).toHaveLength(500);
-    expect(jobs[0]?.id).toBe("j10");
-    expect(jobs[499]?.id).toBe("j509");
+    expect(jobs[0]?.id).toBe("j101");
+    expect(jobs[499]?.id).toBe("j600");
   });
 
   it("keeps an old job with an open attempt and its later host records, so recovery still works", async () => {
     const { dir, journal } = await makeJournal();
-    const records: JournalRecord[] = [
+    await put(journal, [
       hostStart("daemon"),
       ...openAttempt("old", "restart"),
       hostStart("daemon"),
-    ];
-    for (let i = 0; i < 520; i += 1) {
-      records.push(
-        jobStart(`j${i}`),
-        attemptStart(`j${i}`, 1, "other"),
-        attemptEnd(`j${i}`, 1, "failed"),
-      );
-    }
-    records.push(hostStop("daemon"));
-    await put(journal, records);
+      ...fillers("j", 620),
+      hostStop("daemon"),
+    ]);
     expect(await journal.recoverOpenAttempts()).toEqual([
       { jobId: "old", n: 1, result: "interrupted" },
     ]);
@@ -452,36 +505,64 @@ describe("RepairJournal trim", () => {
     ]);
   });
 
-  it("keeps the earlier attempt a crash rests on, so a bar survives the trim", async () => {
+  it("lets a bar lapse when its crash lies outside the kept window, and invents none", async () => {
     const { journal } = await makeJournal();
-    const records: JournalRecord[] = [
+    await put(journal, [
       hostStart("daemon"),
-      ...openAttempt("first", "restart"),
+      ...fillers("f", 100),
+      ...openAttempt("P", "restart"),
       hostStart("daemon"),
-      ...openAttempt("second", "restart"),
+      ...openAttempt("C", "restart"),
       hostStart("daemon"),
-    ];
-    for (let i = 0; i < 20; i += 1) {
-      records.push(
-        jobStart(`j${i}`),
-        attemptStart(`j${i}`, 1, "other"),
-        attemptEnd(`j${i}`, 1, "failed"),
-      );
-    }
-    await put(journal, records);
+      jobStart("V"),
+      attemptStart("V", 1, "restart"),
+      attemptEnd("V", 1, "verified"),
+      ...openAttempt("D", "restart"),
+      hostStart("daemon"),
+      ...fillers("E", 2),
+    ]);
     expect([...(await journal.barred(SIG))]).toEqual(["restart"]);
-    await journal.trim(5);
-    expect([...(await journal.barred(SIG))]).toEqual(["restart"]);
-    expect((await journal.jobs()).map((j) => j.id)).toContain("first");
+    await journal.trim(3);
+    expect((await journal.jobs()).map((j) => j.id)).toEqual(["D", "E0", "E1"]);
+    const d = (await journal.jobs())[0];
+    expect(d?.attempts[0]?.result).toBe("interrupted");
+    expect((await journal.barred(SIG)).size).toBe(0);
+    expect((await journal.fixStats(SIG)).get("restart")).toEqual({ verified: 0, failedInARow: 0 });
   });
 
-  it("drops what it need not keep and leaves an empty journal empty", async () => {
-    const { dir, journal } = await makeJournal();
+  it("leaves an empty journal alone", async () => {
+    const { journal } = await makeJournal();
     await journal.trim(500);
     expect(await journal.jobs()).toEqual([]);
-    await put(journal, [hostStart("daemon"), hostStop("daemon")]);
-    await journal.trim(500);
-    expect(await readFile(join(dir, "repairs.jsonl"), "utf8").catch(() => "")).toBe("");
+  });
+
+  it("keeps an append issued while a trim runs, after the kept records", async () => {
+    const { journal } = await makeJournal();
+    await put(journal, [hostStart("daemon"), ...fillers("j", 610)]);
+    const trimmed = journal.trim(500);
+    const late = journal.append(jobStart("late"));
+    await Promise.all([trimmed, late]);
+    const ids = (await journal.jobs()).map((j) => j.id);
+    expect(ids).toHaveLength(501);
+    expect(ids.at(-1)).toBe("late");
+    expect(ids[0]).toBe("j110");
+  });
+
+  it("does not duplicate records when two trims run at once", async () => {
+    const { journal } = await makeJournal();
+    await put(journal, [hostStart("daemon"), ...fillers("j", 610)]);
+    await Promise.all([journal.trim(500), journal.trim(500)]);
+    const ids = (await journal.jobs()).map((j) => j.id);
+    expect(ids).toHaveLength(500);
+    expect(new Set(ids).size).toBe(500);
+  });
+
+  it("makes reads wait for a trim in progress", async () => {
+    const { journal } = await makeJournal();
+    await put(journal, [hostStart("daemon"), ...fillers("j", 610)]);
+    const trimmed = journal.trim(500);
+    expect(await journal.jobs()).toHaveLength(500);
+    await trimmed;
   });
 });
 
