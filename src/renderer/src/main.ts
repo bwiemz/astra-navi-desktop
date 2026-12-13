@@ -56,6 +56,7 @@ import {
   trimOldest,
   worthLogging,
 } from "./conversation.ts";
+import { herItem } from "./logEntry.ts";
 import { renderMarkdown } from "./markdown.ts";
 import {
   deserializeMagneticChatState,
@@ -998,18 +999,10 @@ function entryElements(entry: LogEntry): HTMLLIElement[] {
     items.push(holder);
   }
   if (entry.reply !== "" || entry.caution !== null) {
-    const her = logItem("log-her");
     const words = document.createElement("div");
     words.className = entry.isError ? "reply is-error" : "reply";
     words.innerHTML = renderMarkdown(entry.reply);
     enhanceCodeBlocks(words, (code) => bridge.copyText(code));
-    her.append(words);
-    if (entry.caution !== null) {
-      const note = document.createElement("p");
-      note.className = "caution";
-      note.textContent = entry.caution;
-      her.append(note);
-    }
     const meta = document.createElement("div");
     meta.className = "log-meta";
     const time = document.createElement("time");
@@ -1025,8 +1018,7 @@ function entryElements(entry: LogEntry): HTMLLIElement[] {
       window.setTimeout(() => (copy.textContent = "Copy"), 1400);
     });
     meta.append(time, copy);
-    her.append(meta);
-    items.push(her);
+    items.push(herItem(words, entry.caution, meta));
   }
   return items;
 }

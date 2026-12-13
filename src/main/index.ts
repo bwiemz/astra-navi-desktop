@@ -172,6 +172,7 @@ import {
 import { startsAtLogin } from "./loginStart.ts";
 import { registerMcpDirectoryIpc } from "./mcpDirectoryIpc.ts";
 import { registerMcpIpc } from "./mcpIpc.ts";
+import { repairNotice } from "./missionControlIpc.ts";
 import { createModelFiles } from "./modelFiles.ts";
 import { registerPluginConnectionsIpc } from "./pluginConnectionsIpc.ts";
 import { createReports } from "./reports.ts";
@@ -2234,6 +2235,10 @@ const workbench = createWorkbenchController({
   recall: () => daemon?.getRecall() ?? null,
   brain: () => daemon?.getBrain() ?? null,
   attachedClient: () => attachedClient,
+  repairList: () =>
+    attachedClient
+      ? attachedClient.call("repair.list")
+      : (daemon?.invokeRpc("repair.list") ?? Promise.resolve(null)),
 });
 
 const { rebuildTrayMenu, createTray } = createTrayMenu({
@@ -2445,6 +2450,35 @@ function showNotice(text: string): void {
   const message = excerpt(text);
   if (message === "") return;
   sendToWindow("brain:event", { type: "caution", message } satisfies BrainEvent);
+  desktopNotification(message);
+}
+
+/** A desktop notification, and nothing in chat: her self-repair's reports. */
+function notifyOnly(text: string): void {
+  const message = excerpt(text);
+  if (message !== "") desktopNotification(message);
+}
+
+/**
+ * Her repair log changed: the Workbench's Repair log card reads it again. Attached, her daemon has
+ * no desktop to notify, so a job that gave up or needs a code fix is reported here, from her log.
+ */
+function repairChanged(change: unknown): void {
+  workbench.repairsChanged();
+  const remote = attachedClient;
+  if (!remote || typeof change !== "object" || change === null) return;
+  const { jobId, phase } = change as { jobId?: unknown; phase?: unknown };
+  if (typeof jobId !== "string" || (phase !== "gave_up" && phase !== "needs_code_fix")) return;
+  void remote
+    .call("repair.list")
+    .then((list) => {
+      const text = repairNotice(list, jobId);
+      if (text !== null) notifyOnly(text);
+    })
+    .catch(() => undefined);
+}
+
+function desktopNotification(message: string): void {
   if (Notification.isSupported()) {
     const body = message.replace(/</g, "‹").replace(/>/g, "›");
     const notice = new Notification({ title: "Astra Navi", body });
@@ -2802,7 +2836,7 @@ async function main(): Promise<void> {
       // Her daemon runs in this process: a wait for her.db must not stop it (or the app) here.
       herStoreOpen: APP_HER_STORE_OPEN,
       turnBudgets: DEFAULT_TURN_BUDGETS,
-      selfRepair: {},
+      selfRepair: { notify: notifyOnly, onChanged: repairChanged },
       companionOverlay: linuxDesktopEnv?.isKdeWayland ? createLinuxCompanionOverlay() : undefined,
       noticeWatchConfig: { startManually: true },
       agendaConfig: {
@@ -3144,6 +3178,8 @@ async function main(): Promise<void> {
         voice.setMuted(next);
       } else if (ev.event === "chat:forgotten") {
         sendToWindow("chat:forgotten");
+      } else if (ev.event === "repair:changed") {
+        repairChanged(ev.params);
       } else if (
         ev.event === "presence:changed" ||
         ev.event === "mission:changed" ||

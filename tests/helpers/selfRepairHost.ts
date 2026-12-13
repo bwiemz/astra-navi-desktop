@@ -132,7 +132,12 @@ export type Rig = {
   delivered: Delivery[];
   /** Resolves at Initiative's next delivery (after it has recorded the episode). */
   nextDelivery(): Promise<Delivery>;
+  /** Desktop notifications (`notify`): a finished job's report. */
   notices: string[];
+  /** Cautions in chat (`caution`): only on a turn her broken brain failed. */
+  cautions: string[];
+  /** What the hosting app's `onChanged` heard. */
+  changes: RepairChangedEvent[];
   broadcasts: { event: string; params: unknown }[];
   phone: PhoneAlert[];
   /** Raise calls made on the Initiative. */
@@ -197,6 +202,8 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
   const delivered: Delivery[] = [];
   const deliveryWaiters: ((d: Delivery) => void)[] = [];
   const notices: string[] = [];
+  const cautions: string[] = [];
+  const changes: RepairChangedEvent[] = [];
   const broadcasts: Rig["broadcasts"] = [];
   const phone: PhoneAlert[] = [];
   const raised: ShipEvent[] = [];
@@ -281,7 +288,9 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
   };
   const handle = registerSelfRepairSubsystem(daemon, {
     voiceAudio,
-    showNotice: (text) => notices.push(text),
+    notify: (text) => notices.push(text),
+    caution: (text) => cautions.push(text),
+    onChanged: (event) => changes.push(event),
     clock,
   });
   if (hooks === null) throw new Error("the self-repair subsystem did not register");
@@ -304,6 +313,8 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
         deliveryWaiters.push(resolve);
       }),
     notices,
+    cautions,
+    changes,
     broadcasts,
     phone,
     raised,

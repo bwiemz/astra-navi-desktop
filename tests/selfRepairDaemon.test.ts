@@ -370,9 +370,11 @@ describe("where a give-up is reported", () => {
     expect(rig.handle.sink.selfCheckLine()?.detail).not.toContain(HOSTILE);
     expect(rig.handle.takeFixedAside()).toBeNull();
     expect(rig.phone).toEqual([]);
+    // A desktop notification only: no caution lands on whatever turn is on screen.
+    expect(rig.cautions).toEqual([]);
   });
 
-  it("while her brain is broken: shown with a caution, never raised", async () => {
+  it("while her brain is broken: a desktop notification, never raised, no caution", async () => {
     const rig = await notesRig();
     await rig.start();
     // A brain job is running.
@@ -389,6 +391,7 @@ describe("where a give-up is reported", () => {
     rig.handle.supervisor.addTarget(part);
     const job = await runToEnd(rig, part);
     expect(rig.notices).toEqual([plainReport(job, "Notes", 3)]);
+    expect(rig.cautions).toEqual([]);
     expect(rig.raised).toEqual([]);
     expect(rig.delivered).toEqual([]);
   });

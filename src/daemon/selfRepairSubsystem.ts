@@ -7,9 +7,10 @@
  * daemon pass it, nothing else does. `selfRepair.enabled` and `selfRepair.maxAttempts` in her
  * settings are read live.
  *
- * Only fixed wording reaches her: the aside, the Initiative `text` and `plain`, and the
- * self-check line come from `report.ts`'s templates. The detailed report, which carries what a
- * failing part said, goes only to the desktop notice, the phone, the card and the CLI.
+ * Only fixed wording reaches her: the aside, the Initiative `text` and `plain`, the self-check
+ * line and the caution on a turn her broken brain failed come from `report.ts`'s templates. The
+ * detailed report, which carries what a failing part said, goes only to the desktop notification,
+ * the phone, the card and the CLI.
  */
 import { join } from "node:path";
 import type { AttentionState } from "../core/attention.ts";
@@ -114,10 +115,19 @@ export interface SelfRepairDaemon {
 
 export interface SelfRepairDeps {
   voiceAudio: Pick<VoiceAudioController, "repair">;
-  /** A desktop notification, with a caution in chat. */
-  showNotice(text: string): void;
+  /** A caution on the turn in progress, in chat: only ever fixed wording. */
+  caution(text: string): void;
+  /** A desktop notification, nothing in chat: a finished job's report. Left out, none. */
+  notify?(text: string): void;
+  /** Hears every `repair:changed`, as the app that hosts the daemon (its Repair log card). */
+  onChanged?(event: RepairChangedEvent): void;
   /** Left out, real time, with every timer unref'd so it never holds the process open. */
   clock?: RepairClock;
+}
+
+/** What the app that builds the daemon passes for her self-repair host. */
+export interface SelfRepairOptions extends Pick<SelfRepairDeps, "notify" | "onChanged"> {
+  enabled?: boolean;
 }
 
 export interface SelfRepairHandle extends RepairHintSink {
@@ -232,6 +242,11 @@ export function registerSelfRepairSubsystem(
 
   const broadcast = (event: RepairChangedEvent): void => {
     daemon.getIpcServer()?.broadcastEvent("repair:changed", event);
+    try {
+      deps.onChanged?.(event);
+    } catch (error) {
+      console.warn("[self-repair] the app could not hear a repair change:", error);
+    }
   };
 
   const refreshJobs = async (): Promise<void> => {
@@ -263,13 +278,13 @@ export function registerSelfRepairSubsystem(
         pendingAside = fixedAside(job, phrase);
         return;
       case "needs_code_fix":
-        deps.showNotice(plainReport(job, label, maxAttempts()));
+        deps.notify?.(plainReport(job, label, maxAttempts()));
         pendingAside = codeFixAside(job, phrase);
         return;
       case "gave_up": {
         const detail = plainReport(job, label, maxAttempts());
         // At once, game or not (Q3); Initiative holds the spoken part itself.
-        deps.showNotice(detail);
+        deps.notify?.(detail);
         if (job.quiet === true) return;
         tellPhone(label, detail);
         const now = clock.now();
@@ -277,7 +292,8 @@ export function registerSelfRepairSubsystem(
           brain: brokenNow(jobs, BRAIN_KEYS, now),
           voice: brokenNow(jobs, VOICE_KEYS, now),
         });
-        // A broken brain or voice: the notice above is the report (it carries the caution).
+        // A broken brain or voice: the notification above is the report, and a turn her broken
+        // brain fails says so in its own entry (`cautionFailedTurn`).
         if (route !== "speak") return;
         daemon.getInitiative()?.raise({
           kind: "alert",
@@ -401,12 +417,26 @@ export function registerSelfRepairSubsystem(
     }
   };
 
+  /**
+   * A turn her brain failed while it is being repaired, or after its repair gave up or was
+   * stopped: that turn's entry says so, in fixed wording. Before any repair, nothing is known yet.
+   */
+  const cautionFailedTurn = (): void => {
+    const job =
+      supervisor.state().jobs.find((j) => j.target === "brain") ??
+      jobs.findLast((j) => j.target === "brain");
+    if (job !== undefined && brokenNow([job], BRAIN_KEYS, clock.now())) {
+      deps.caution(plainSummary(job, phraseFor(job)));
+    }
+  };
+
   const hint = (h: RepairHint): void => {
     if (!started || stopped || !enabled()) return;
     if (h.kind === "turn-error") {
       // No brain target is registered: nothing of hers to repair, and nothing kept for later.
       if (brainMode === "none") return;
       lastTurnError = h.errorClass ?? "other";
+      cautionFailedTurn();
     }
     supervisor.hint(h);
   };

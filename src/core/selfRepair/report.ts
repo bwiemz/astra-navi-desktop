@@ -1,9 +1,10 @@
 /**
  * Turns a finished repair job into words. Pure: no I/O.
  *
- * Safety rule: the aside, the spoken report, the plain summary and the self-check line are built only from fixed
- * wording, labels, counts and times. Nothing a job carries as free text (detail, verify detail, top frame, hint
- * kind, an unknown fix id) can reach them. Only plainReport carries journal detail, and it never goes to her prompt.
+ * Safety rule: the aside, the spoken report, the plain summary, the self-check line and the
+ * card's attempt lines are built only from fixed wording, labels, counts and times. Nothing a job
+ * carries as free text (detail, verify detail, top frame, hint kind, an unknown fix id) can reach
+ * them. Only plainReport carries journal detail, and it never goes to her prompt.
  */
 
 import type { JobOutcome, RepairJob } from "./journal.ts";
@@ -94,11 +95,15 @@ export function jobPhrase(job: RepairJob, mcpNames?: McpNameLookup): string {
   return partPhrase(t, mcpNames);
 }
 
+/** "checked with ..." / "checked that ..." for one of the known verify phrases; null for any other. */
+function knownCheck(what: string | undefined): string | null {
+  if (what === undefined || !KNOWN_VERIFY_PHRASES.has(what)) return null;
+  return what.startsWith("it ") ? `checked that ${what}` : `checked with ${what}`;
+}
+
 function checkedClause(job: RepairJob): string {
   const verified = job.attempts.find((a) => a.result === "verified" && a.verify?.ok === true);
-  const what = verified?.verify?.what;
-  if (what === undefined || !KNOWN_VERIFY_PHRASES.has(what)) return "checked it works";
-  return what.startsWith("it ") ? `checked that ${what}` : `checked with ${what}`;
+  return knownCheck(verified?.verify?.what) ?? "checked it works";
 }
 
 export function fixedAside(job: RepairJob, phrase: string): string {
@@ -164,7 +169,56 @@ export function summaryRow(job: RepairJob, label: string, now: number, maxAttemp
   }
 }
 
-/** The detailed form. For showNotice, the phone, the card and the CLI only: it carries journal detail. */
+/** The line for a try whose fix crashed her: that fix is barred for the signature until he asks. */
+export const CRASHED_TRY_LINE = 'She won\'t use this fix again until you say "try again".';
+
+function waitText(ms: number): string {
+  const seconds = Math.max(1, Math.round(ms / 1000));
+  if (seconds < 60) return plural(seconds, "second", "seconds");
+  return plural(Math.round(seconds / 60), "minute", "minutes");
+}
+
+/**
+ * What she tried, one fixed sentence per wait and per try, in order, for the Repair log card.
+ * Built from the fix-verb table, the result and the wait only: a try is not numbered, a wait is
+ * a line of its own and no try, and nothing a job holds as free text (a verify's detail or own
+ * words, an unknown fix id) reaches it.
+ */
+export function attemptLines(job: RepairJob): string[] {
+  const lines: string[] = [];
+  for (const a of job.attempts) {
+    if (a.waitMs > 0) lines.push(`Waited ${waitText(a.waitMs)} before trying again`);
+    const did = upperFirst(verbsFor(a.fix).active);
+    switch (a.result) {
+      case "verified":
+        lines.push(`${did}; ${knownCheck(a.verify?.what) ?? "checked it"}; it worked`);
+        break;
+      case "failed":
+        lines.push(
+          a.verify === null ? `${did}; the fix itself failed` : `${did}; it still didn't work`,
+        );
+        break;
+      case "crashed":
+        lines.push(`${did}; she crashed during it`, CRASHED_TRY_LINE);
+        break;
+      case "interrupted":
+        lines.push(`${did}; cut off before it finished`);
+        break;
+      case "skipped":
+        lines.push(`${did}; skipped`);
+        break;
+      case null:
+        lines.push(`${did}; still checking`);
+        break;
+    }
+  }
+  return lines;
+}
+
+/**
+ * The detailed form. For the desktop notification, the phone, the card and the CLI only: it
+ * carries journal detail.
+ */
 export function plainReport(job: RepairJob, label: string, maxAttempts = 10): string {
   const lines = [summaryRow(job, label, job.endedAt ?? job.startedAt, maxAttempts)];
   for (const a of job.attempts) {

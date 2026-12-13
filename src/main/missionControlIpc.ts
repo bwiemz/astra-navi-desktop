@@ -44,6 +44,8 @@ import {
 } from "../core/replay.ts";
 import { isInside } from "../core/riskRules.ts";
 import { auditSecurityRules } from "../core/ruleAudit.ts";
+import type { RepairJob } from "../core/selfRepair/journal.ts";
+import { attemptLines, jobLabel, plainReport, summaryRow } from "../core/selfRepair/report.ts";
 import type { CompiledSkillStore } from "../core/skillCompiler.ts";
 import {
   describeCheck,
@@ -54,6 +56,7 @@ import {
 import { compareText } from "../core/textDiff.ts";
 import type { CallGate, TraceKeeper, TurnTrace } from "../core/trace.ts";
 import type { MissionInboxActRequest, MissionInboxSnapshot } from "../shared/missionInbox.ts";
+import type { RepairLogView } from "../shared/repairEvents.ts";
 import {
   buildMissionDagEdges,
   buildPolicyConflictGraph,
@@ -197,6 +200,133 @@ export function getAttachedMissionControlRuntime(): MissionControlRuntimeBridge 
   return attachedRuntime;
 }
 
+/** `repair.list`'s answer, as the Repair log card and the notice read it: newest job first. */
+export interface RepairListAnswer {
+  jobs: (RepairJob & { label: string })[];
+  enabled: boolean;
+  safeMode: boolean;
+  maxAttempts: number;
+}
+
+const JOB_OUTCOMES: ReadonlySet<unknown> = new Set([
+  null,
+  "fixed",
+  "worked_around",
+  "gave_up",
+  "cancelled",
+  "needs_code_fix",
+]);
+const ATTEMPT_RESULTS: ReadonlySet<unknown> = new Set([
+  null,
+  "verified",
+  "failed",
+  "crashed",
+  "interrupted",
+  "skipped",
+]);
+
+function isListedAttempt(raw: unknown): boolean {
+  if (typeof raw !== "object" || raw === null) return false;
+  const a = raw as Record<string, unknown>;
+  return (
+    typeof a.fix === "string" &&
+    typeof a.waitMs === "number" &&
+    typeof a.startedAt === "number" &&
+    ATTEMPT_RESULTS.has(a.result) &&
+    typeof a.verify === "object"
+  );
+}
+
+/** A job as `repair.list` sends it. One from a daemon of another version may not be: left out. */
+function isListedJob(raw: unknown): raw is RepairJob & { label?: unknown } {
+  if (typeof raw !== "object" || raw === null) return false;
+  const j = raw as Record<string, unknown>;
+  return (
+    typeof j.id === "string" &&
+    typeof j.target === "string" &&
+    typeof j.startedAt === "number" &&
+    (j.endedAt === null || typeof j.endedAt === "number") &&
+    JOB_OUTCOMES.has(j.outcome) &&
+    (j.detail === undefined || typeof j.detail === "string") &&
+    Array.isArray(j.attempts) &&
+    j.attempts.every(isListedAttempt)
+  );
+}
+
+/** The daemon's `repair.list` answer, or null when it is not one. */
+export function readRepairList(raw: unknown): RepairListAnswer | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const { jobs, enabled, safeMode, maxAttempts } = raw as Record<string, unknown>;
+  if (
+    !Array.isArray(jobs) ||
+    typeof enabled !== "boolean" ||
+    typeof safeMode !== "boolean" ||
+    typeof maxAttempts !== "number"
+  ) {
+    return null;
+  }
+  return {
+    // The daemon labels each job from his live config; one that did not is labelled here.
+    jobs: jobs
+      .filter(isListedJob)
+      .map((job) => ({ ...job, label: typeof job.label === "string" ? job.label : jobLabel(job) })),
+    enabled,
+    safeMode,
+    maxAttempts,
+  };
+}
+
+/** Jobs the Repair log card shows; it points at `astra repairs` for the rest. */
+const REPAIR_LOG_JOBS = 20;
+
+/**
+ * The Repair log card's view of the newest jobs, prepared here from journal fields only: the
+ * summary row and the attempt lines are fixed wording, and `detail` is the only free text, for
+ * the card to show as text. Older jobs are only counted, so their detail never reaches the page.
+ */
+export function repairLogView(list: RepairListAnswer, now: number): RepairLogView {
+  return {
+    enabled: list.enabled,
+    safeMode: list.safeMode,
+    older: Math.max(0, list.jobs.length - REPAIR_LOG_JOBS),
+    jobs: list.jobs.slice(0, REPAIR_LOG_JOBS).map((job) => ({
+      id: job.id,
+      label: job.label,
+      outcome: job.outcome ?? "running",
+      summary: summaryRow(job, job.label, now, list.maxAttempts),
+      startedAt: job.startedAt,
+      endedAt: job.endedAt,
+      tries: job.attempts.length,
+      lines: attemptLines(job),
+      ...(job.detail ? { detail: job.detail } : {}),
+    })),
+  };
+}
+
+/**
+ * The desktop notification for one job in `repair.list`, as her daemon's own report makes it: the
+ * plainReport of a job that gave up or needs a code fix; null for any other job or none.
+ */
+export function repairNotice(raw: unknown, jobId: string): string | null {
+  const list = readRepairList(raw);
+  const job = list?.jobs.find((j) => j.id === jobId);
+  if (!list || !job || (job.outcome !== "gave_up" && job.outcome !== "needs_code_fix")) return null;
+  return plainReport(job, job.label, list.maxAttempts);
+}
+
+/** Her repair log for a snapshot; left out when there is none to read (no self-repair host). */
+async function readRepairLog(
+  repairList: (() => Promise<unknown>) | undefined,
+): Promise<RepairLogView | undefined> {
+  if (!repairList) return undefined;
+  try {
+    const list = readRepairList(await repairList());
+    return list === null ? undefined : repairLogView(list, Date.now());
+  } catch {
+    return undefined;
+  }
+}
+
 export interface MissionControlSnapshotDeps {
   config: ConfigStore;
   board(): MissionBoard | null;
@@ -221,6 +351,8 @@ export interface MissionControlDeps extends MissionControlSnapshotDeps {
   recall(): Recall | null;
   brain(): Brain | null;
   attachedClient?(): AttachedDaemonClient | null;
+  /** Her daemon's `repair.list` answer, for the Repair log card; no card without it. */
+  repairList?(): Promise<unknown>;
   runTask?(task: string, signal: AbortSignal, jobId: string): Promise<string>;
   /** External sender-authorization guard provided by the single Workbench window controller. */
   isAuthorizedSender?(event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent): boolean;
@@ -584,6 +716,15 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
       getDefaultWorkspaceWorkflowRuntime()?.runTask ??
       null;
 
+    const withRepairs = (
+      snapshot: MissionControlM4Snapshot | Promise<MissionControlM4Snapshot>,
+    ): MissionControlM4Snapshot | Promise<MissionControlM4Snapshot> =>
+      deps.repairList
+        ? Promise.all([snapshot, readRepairLog(deps.repairList)]).then(([built, repairs]) =>
+            repairs ? { ...built, repairs } : built,
+          )
+        : snapshot;
+
     ipcMain.handle(
       "mc:snapshot",
       (event): MissionControlM4Snapshot | Promise<MissionControlM4Snapshot> => {
@@ -618,7 +759,7 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
         if (!deps.board() && remote) {
           const localInbox =
             deps.missionInbox?.() ?? attachedRuntime?.missionInbox ?? getDefaultMissionInbox();
-          return Promise.all([
+          const remoteSnapshot = Promise.all([
             remote.listMissions().catch(() => null),
             localInbox ? Promise.resolve(null) : remote.getMissionInbox().catch(() => null),
           ]).then(([remoteMissions, remoteInbox]) =>
@@ -639,8 +780,9 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
                 : undefined,
             ),
           );
+          return withRepairs(remoteSnapshot);
         }
-        return buildMissionControlSnapshot(deps, new Date(), cachedWorkflowViews);
+        return withRepairs(buildMissionControlSnapshot(deps, new Date(), cachedWorkflowViews));
       },
     );
 

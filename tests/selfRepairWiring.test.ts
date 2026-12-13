@@ -164,9 +164,9 @@ function callAt(file: string, opening: RegExp): string {
 }
 
 describe("which production sites pass selfRepair", () => {
-  it("the app's embedded daemon", () => {
+  it("the app's embedded daemon, with its notification and repair-change hooks", () => {
     expect(callAt("src/main/index.ts", /new AstraDaemon\(\{\s*appRoot/)).toMatch(
-      /selfRepair:\s*\{\}/,
+      /selfRepair:\s*\{ notify: notifyOnly, onChanged: repairChanged \}/,
     );
   });
 
@@ -184,7 +184,7 @@ describe("which production sites pass selfRepair", () => {
 
   it("no other daemon in the CLI or the app", () => {
     const sites = (file: string): number =>
-      readFileSync(join(ROOT, file), "utf8").match(/selfRepair:\s*\{\}/g)?.length ?? 0;
+      readFileSync(join(ROOT, file), "utf8").match(/selfRepair:\s*\{/g)?.length ?? 0;
     expect(sites("src/cli/index.ts")).toBe(1);
     expect(sites("src/main/index.ts")).toBe(1);
   });
