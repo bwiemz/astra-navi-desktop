@@ -156,6 +156,10 @@ export interface HearingTurn {
     time is then inside `firstResult`, and the table marks the turn so the time isn't read as her
     latency (f7dfc8, G2). Summing the time spent waiting on him needs per-ask timing in the tool loop;
     that is left for 7b.
+  - `waited()` also sets it, called by voiceControl when a `permission` brain event arrives during the open
+    turn. Saved-task re-runs (`workflow:` calls) aren't `guarded()` and write no trace record, so
+    `TracedCall.asked` alone misses them (f7dfc8, G3). Brain events reach main in both modes. An ask
+    that sends no permission event is left for 7b's per-ask timing.
   - ignores a trace that matches no turn.
 - `latest()` and `recent(n)`.
 

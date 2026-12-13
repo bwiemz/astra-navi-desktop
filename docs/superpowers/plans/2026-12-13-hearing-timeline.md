@@ -53,7 +53,7 @@ Turn X-Ray reads the recorder instead of the daemon's fast-command telemetry.
   - `HearingTurn { seq; route: "voice" | "fast"; base: "speech-end" | "transcript"; startedAt; marks: Partial<Record<HearingMoment, number>>; interruptions; heardAfterMs?; heardFrom?: "answerStarted" | "answerScheduled" | "firstCue"; waitedOnHim?: boolean }`
   - `heardAfter(marks): { ms: number; from: … } | undefined`
 - Produces, in `src/main/hearingTimeline.ts`:
-  - `export interface HearingTimeline { begin(o: { speechEndAt?: number }): void; setRoute(r: "fast"): void; mark(m: Exclude<HearingMoment, "firstResult">, at: number): void; interrupted(at: number): void; silent(at: number): void; attachTrace(t: Pick<TurnTrace, "at" | "calls">): void; latest(): HearingTurn | undefined; recent(n: number): HearingTurn[]; transcriptAt(): number | undefined }`
+  - `export interface HearingTimeline { begin(o: { speechEndAt?: number }): void; setRoute(r: "fast"): void; mark(m: Exclude<HearingMoment, "firstResult">, at: number): void; interrupted(at: number): void; silent(at: number): void; waited(): void; attachTrace(t: Pick<TurnTrace, "at" | "calls">): void; latest(): HearingTurn | undefined; recent(n: number): HearingTurn[]; transcriptAt(): number | undefined }`
   - `export function createHearingTimeline(o?: { now?: () => number; capacity?: number }): HearingTimeline`
   - The values: capacity 50, idle close 120_000 ms, silence window 10_000 ms.
 
@@ -79,6 +79,7 @@ Turn X-Ray reads the recorder instead of the daemon's fast-command telemetry.
     - a trace with `at` = ISO(3000) and calls `[failed endedAt 3500, done endedAt 4200, done endedAt 4800]`;
     - turn 1 gets `firstResult` 3200, and turn 2 is untouched.
   - `"attachTrace sets waitedOnHim when a call up to the first result asked him"`.
+  - `"waited() flags the open turn, and does nothing with no open turn"`. This covers asks that write no trace record: saved-task `workflow:` re-runs aren't `guarded()` (f7dfc8, G3).
   - `"a trace matching no turn is ignored"`.
 - [ ] **Step 2: Run the tests to verify they fail.** Run `npx vitest run tests/hearingTimeline.test.ts`. Expected: FAIL, because the modules don't exist.
 - [ ] **Step 3: Implement both files to the interfaces above.**
@@ -133,6 +134,7 @@ Turn X-Ray reads the recorder instead of the daemon's fast-command telemetry.
   - just before the cue `sendVoice` (~L1311-1314): `mark("firstCue", Date.now())`;
   - `ackPlaybackStart` (~L1025): when `ack.chunkId !== undefined` and `ack.startedAtMs ≥ hearing.transcriptAt()`, mark `answerStarted` if `phase === "started"`, else `answerScheduled`;
   - `triggerSpeechInterruption` (~L1047): `interrupted(Date.now())`.
+  - `onBrainEvent`: a `{ type: "permission" }` event during the open turn calls `hearing.waited()`. Brain events reach main in both embedded and attached modes, so this works in both.
 - Test: `tests/hearingVoiceControl.test.ts` (new), modelled on `tests/buildWatchVoiceControl.test.ts`'s setup (electron stand-in, ConfigStore in a temp dir, listener internals).
 
 **Interfaces:**
@@ -146,6 +148,7 @@ Turn X-Ray reads the recorder instead of the daemon's fast-command telemetry.
   - `"an ack for audio scheduled before this turn's transcript is ignored"` (review focus 2).
   - `"an ack without a chunkId is ignored"`.
   - `"a barge-in records an interruption"`.
+  - `"a permission request during the turn marks that it waited on him"`.
   - `"with no hearing dep nothing changes"`: the existing behaviour, with no throw.
 - [ ] **Step 2: Run them to verify they fail.**
 - [ ] **Step 3: Implement the edits listed under Files.** Keep each to one or two lines at the named spots, away from the avatar's ~L1114-1117.
