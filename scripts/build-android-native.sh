@@ -99,6 +99,10 @@ if [[ "${check_layout}" == "true" ]]; then
   grep -q -- 'Java_app_astranavi_station_EdgeRuntimeBridge_nativeUnload' "${native_src}/astra_edge_jni.cpp"
 
   # Host smoke compile + readelf PT_LOAD >= 0x4000 verification when C++ compiler & JDK jni.h are available.
+  # Linux hosts only: the check builds and reads an ELF .so with -z page-size flags and the JDK's
+  # include/linux headers. On Windows (Git Bash + MinGW g++) the compiler emits a PE DLL and the JDK
+  # keeps jni_md.h in include/win32; macOS emits Mach-O. The layout checks above still run there.
+  host_os="$(uname -s)"
   cxx_bin=""
   command -v g++ >/dev/null 2>&1 && cxx_bin="g++"
   [[ -z "${cxx_bin}" ]] && command -v clang++ >/dev/null 2>&1 && cxx_bin="clang++"
@@ -108,7 +112,9 @@ if [[ "${check_layout}" == "true" ]]; then
   elif [[ -n "${JAVA_HOME:-}" && -f "${JAVA_HOME}/include/jni.h" ]]; then
     jni_inc="${JAVA_HOME}/include"
   fi
-  if [[ -n "${cxx_bin}" && -n "${jni_inc}" ]]; then
+  if [[ "${host_os}" != "Linux" ]]; then
+    echo "Skipping host ELF smoke compile on ${host_os} (needs a Linux host)."
+  elif [[ -n "${cxx_bin}" && -n "${jni_inc}" ]]; then
     smoke_dir="$(mktemp -d)"
     trap 'rm -rf "${smoke_dir}"' EXIT
     "${cxx_bin}" -std=c++17 -O2 -Wall -Wextra -Werror -fPIC -shared \

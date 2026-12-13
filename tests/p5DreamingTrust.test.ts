@@ -692,14 +692,14 @@ describe("SA-4: Dreaming 2.0 — Granular Taint, MINJA Ban, Triples, ACT-R Decay
   it("extractOwnerTriplesFromTurn extracts clean user triples and rejects tainted turns", () => {
     const clean = extractOwnerTriplesFromTurn({
       at: "2026-06-01T12:00:00.000Z",
-      said: "My favorite framework is SvelteKit. I live in Seattle. My name is Brandon.",
+      said: "My favorite framework is SvelteKit. I live in Seattle. My name is Sam.",
       reply: "Got it",
       outside: false,
       sourceKind: "owner_chat",
     });
     expect(clean.some((t) => t.field === "favorite_framework" && t.value === "SvelteKit")).toBe(true);
     expect(clean.some((t) => t.field === "city" && t.value === "Seattle")).toBe(true);
-    expect(clean.some((t) => t.field === "name" && t.value === "Brandon")).toBe(true);
+    expect(clean.some((t) => t.field === "name" && t.value === "Sam")).toBe(true);
 
     const poisoned = extractOwnerTriplesFromTurn({
       at: "2026-06-01T12:01:00.000Z",

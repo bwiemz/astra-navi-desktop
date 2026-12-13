@@ -9,6 +9,7 @@ import type { AddressInfo } from "node:net";
 import { z } from "zod";
 import type { A2aPolicyEngine } from "./a2aPolicyEngine.ts";
 import { OWNER_ONLY_TOOLS } from "./household.ts";
+import { hearOutBytesFor, hearOutRequestBody } from "./listenerSecurity.ts";
 import { scrubSecretsForSync } from "./peerSync.ts";
 import { PRIVATE_KEY_HEADER_TEST_RE } from "./secrets.ts";
 import { isPrivateLanHost } from "./workerMesh.ts";
@@ -603,8 +604,11 @@ export async function startA2aLanServer(options: {
     throw new Error(`Refused non-LAN A2A bind host "${host}".`);
   }
 
-  const sendJson = (res: ServerResponse, status: number, body: unknown): void => {
-    res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
+  const sendJson = (res: ServerResponse, status: number, body: unknown, close = false): void => {
+    res.writeHead(status, {
+      "content-type": "application/json; charset=utf-8",
+      ...(close ? { connection: "close" } : {}),
+    });
     res.end(JSON.stringify(body));
   };
 
@@ -641,16 +645,22 @@ export async function startA2aLanServer(options: {
       const limit = 128 * 1024;
       let aborted = false;
 
-      req.on("data", (chunk: Buffer) => {
+      const onData = (chunk: Buffer): void => {
         total += chunk.length;
         if (total > limit) {
           aborted = true;
-          sendJson(res, 413, { error: "Payload too large." });
-          req.destroy();
+          req.off("data", onData);
+          // The rest is read and dropped first, so the peer can read the 413 (see the helper);
+          // a body past the bound is not waited for, and is cut off once the answer is out.
+          void hearOutRequestBody(req, hearOutBytesFor(limit)).then((whole) => {
+            sendJson(res, 413, { error: "Payload too large." }, true);
+            if (!whole) res.once("finish", () => req.socket.destroy());
+          });
           return;
         }
         chunks.push(chunk);
-      });
+      };
+      req.on("data", onData);
 
       req.on("end", () => {
         if (aborted) return;

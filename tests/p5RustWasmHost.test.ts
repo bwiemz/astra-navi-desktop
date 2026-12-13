@@ -587,12 +587,13 @@ describe("Phase 5 P5-5 — Lean Rust astra-wasm-host Sidecar, WIT v0.4.0 & Stage
         expect(overflow["ok"]).toBe(false);
         expect(overflow["code"]).toBe("BACKPRESSURE_FULL");
 
-        // Reject external .cwasm path unconditionally
+        // Reject external .cwasm path unconditionally. The path must be absolute on this OS
+        // ("/tmp/..." has no drive letter, so on Windows it fails the absolute-path check first).
         sess.send({
           kind: "exec",
           runId: "ext-cwasm",
           pluginId: "evil",
-          wasmFilePath: "/tmp/external-untrusted.cwasm",
+          wasmFilePath: join(tmpdir(), "external-untrusted.cwasm"),
           preopens: [],
         });
         const cwasmRefused = await sess.nextMessage();
