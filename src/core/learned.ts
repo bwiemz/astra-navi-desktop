@@ -81,7 +81,7 @@ export interface MemorySetAsideEntry {
   id: string;
   kind: MemoryKind;
   text: string;
-  by: "dreaming" | "review";
+  by: "dreaming" | "review" | "conversation" | "owner_edit";
   how: SetAsideReason;
   causeId: string;
   setAsideAt: string;

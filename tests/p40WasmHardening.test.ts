@@ -59,6 +59,7 @@ import {
 } from "../src/core/wasmtimeLocator.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { COMMUNITY_PUBLISHER_RPC_METHODS } from "../src/shared/wasmCommunityIpc.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
 
@@ -670,7 +671,7 @@ describe("Phase 4.0 H-3 — WASM Zero-Raw---dir VFS Write, Locator Pre-Spawn Re-
     expect(overRunQuota.ok).toBe(false);
     expect(overRunQuota.blocked).toBe(true);
     expect(overRunQuota.error).toMatch(/quota/i);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("drops write_workspace from dev-unsigned across capability lock, keyring verifier, sandbox, and live VFS host", async ({
     skip,
@@ -898,7 +899,7 @@ describe("Phase 4.0 H-3 — WASM Zero-Raw---dir VFS Write, Locator Pre-Spawn Re-
     expect(hugeRes.ok).toBe(false);
     expect(hugeRes.blocked).toBe(true);
     expect(hugeRes.reason).toMatch(/line size|524288/i);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("pins trustTier, publisherFingerprintSha256, wasiTarget, and wasmMaxMemoryMb in pluginApproval so first-party -> community-publisher swaps NEVER remain approved", async () => {
     const root = await makeTempDir("astra-p40-approval-pin-");
@@ -1010,7 +1011,7 @@ describe("Phase 4.0 H-3 — WASM Zero-Raw---dir VFS Write, Locator Pre-Spawn Re-
     expect(daemon.getPluginRegistry()?.isPluginApproved("p40-trust-swap")).toBe(false);
     const pending = await daemon.pendingPluginApprovals();
     expect(pending.pending.find((p) => p.pluginId === "p40-trust-swap")?.state).toBe("changed");
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("enforces openNoFollow pre-spawn SHA-256 verification (stat-cached, re-hashes on tamper, rejects symlinks), supports WASI 0.2 on Wasmtime 24..45, and stages scratch under TransientDirs.scratch (never dataDir)", async ({
     skip,
@@ -1486,5 +1487,5 @@ describe("Phase 4.0 H-3 — WASM Zero-Raw---dir VFS Write, Locator Pre-Spawn Re-
     expect(execRes.cancelled).toBe(true);
     expect(registry.size).toBe(0);
     expect(lstatSync(dataDir).isDirectory()).toBe(true);
-  }, 30_000);
+  }, testLimit(30_000));
 });

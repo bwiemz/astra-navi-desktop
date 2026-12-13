@@ -241,6 +241,8 @@ export function claimsFlatly(reply: string): boolean {
  * earlier, so in a reply in which no tool was so much as tried it is untrue however
  * the request was worded ("I can't find my phone, can you make it ring?").
  */
+/** Words that put what follows at a later time: "next time I'm running …" is no claim. */
+const LATER_RUN = "next time|when|whenever|while|once|if|after|until";
 /** Doing words for the things she has tools for. Writing, explaining and thinking are not among them. */
 const TOOL_DOING =
   "ringing|pausing|resuming|muting|unmuting|locking|opening|launching|closing|setting|starting|installing|uninstalling|downloading|saving|copying|deleting|removing|sending|scheduling|playing|stopping|skipping|turning|lowering|raising|dimming|minimi[sz]ing|maximi[sz]ing|restarting|shutting|cancell?ing|reminding|pinging";
@@ -251,6 +253,17 @@ const HAPPENING_NOW: readonly RegExp[] = [
   ),
   new RegExp(
     `\\b(?:i'm|i am|${NAVI_NAME}\\s+is|${NAVI_NAME}'s)\\s+(?:${TOOL_DOING})\\s+[^.!?]{1,40}?\\b(?:now|right now|right away|for you)\\b`,
+    "i",
+  ),
+  // "Astra's running that saved cleanup job on Downloads…": a saved task said to be under way.
+  // Not right after "next time", "when" and the like ("Next time I'm running the saved task,
+  // I'll show you first"), nor after a clause that opens the sentence with one and ends in a
+  // comma ("When you're ready, I'm starting the saved cleanup"): those are about a later run,
+  // and none of the guards below knows that wording. A guard word anywhere else ("I looked
+  // when you asked and I'm running …") excuses nothing. Each sentence is tested on its own,
+  // so `^` is where it starts.
+  new RegExp(
+    String.raw`(?<!\b(?:${LATER_RUN})\s+)(?<!^\W*(?:${LATER_RUN})\b[^,.!?]{0,40},\s*)\b(?:i'm|i am|${NAVI_NAME}'s|${NAVI_NAME}\s+is)\s+(?:now\s+)?(?:running|doing|starting)\s+(?:that|the|your|this)\s+saved\b`,
     "i",
   ),
 ];
@@ -692,5 +705,71 @@ export function claimsAnAction(said: string): boolean {
       !NOT_A_CLAIM.test(sentence) &&
       !NEGATED_CAPABILITY.test(sentence) &&
       CLAIMS.some((pattern) => pattern.test(sentence)),
+  );
+}
+
+/**
+ * What a reply says when it tells him a task was saved, always naming the task: "Astra saves
+ * the rule", "I saved it as a task", "Saved it as a task.". "I saved that" alone is no match:
+ * it is as often true of a note or a file. Kept narrow on purpose: an offer ("I can save it so
+ * next time it's one step") is no claim, and a sentence that offers, asks or speaks of ability
+ * is skipped as it is for every other claim.
+ */
+const TASK_WORDING = String.raw`(?:as\s+(?:a|the|your)\s+(?:saved\s+)?task\b|the\s+(?:rule|rules|task|steps?)\b|(?:a|the)\s+saved\s+task\b)`;
+const CLAIMS_TASK_SAVED: readonly RegExp[] = [
+  new RegExp(
+    String.raw`\b(?:i(?:'ve| have)?|${NAVI_NAME}(?: has|'s)?)\s+(?:just |already |now )?(?:saved|saves|save)\s+(?:(?:it|this|that)\s+)?${TASK_WORDING}`,
+    "i",
+  ),
+  new RegExp(String.raw`^\W*(?:captain,? )?saved\s+(?:(?:it|this|that)\s+)?${TASK_WORDING}`, "i"),
+  // The passive forms, still task-worded: "Your task "Tidy Downloads" is saved at ...",
+  // "It got saved as a task". "The file is saved" and "I saved it to notes.txt" do not match.
+  /\btask\b[^.!?]{0,60}?\b(?:is|has been|was|got)\s+saved\b/i,
+  /\bsaved\s+(?:(?:it|this|that)\s+)?as\s+a\s+(?:saved\s+)?task\b/i,
+];
+/** A negation within three words before save/saved, with no punctuation between: "wasn't saved", "No task has been saved". */
+const NEGATES_SAVE =
+  /(?:\b(?:not|never|no|nothing|none)\b|n't\b)(?:\s+[\w']+){0,3}?\s+sav(?:e|es|ed)\b/i;
+
+/**
+ * Whether a sentence denies the saving ("it wasn't saved as a task") rather than claims it.
+ * Quoted text (a task named "Do not disturb") and an opening "No problem," / "Not to worry,"
+ * do not count as a denial, and neither does a negation in another clause.
+ */
+function deniesSave(sentence: string): boolean {
+  const plain = sentence
+    .replace(/["\u201c][^"\u201d]*["\u201d]|(?<![A-Za-z])'[^']*'(?![A-Za-z])/g, " ")
+    .replace(/^\W*(?:no problem|no worries|not to worry|no(?=\s*,))\b/i, " ");
+  return NEGATES_SAVE.test(plain);
+}
+/** "Next time ... one step": a promise about the task, counted only as the answer to her offer. */
+const PROMISES_NEXT_TIME = /\bnext time\b[^.!?]{0,80}?\b(?:one step|just say|will do exactly)\b/i;
+/**
+ * "Astra will save this cleanup as a task", "Astra's going to save that as a task", "I'm saving
+ * it as a saved task": a save she says is coming or under way, still task-worded within 40
+ * characters. Counted only as the answer to her offer, where he has just said yes and the
+ * promise with no `save_task` behind it leaves him believing it is done. "I'll save that as a
+ * task" also covers "save it" / "save that" before the task wording.
+ */
+const PROMISES_TO_SAVE = new RegExp(
+  String.raw`\b(?:i|${NAVI_NAME})(?:'ll| will| am going to|'m going to| is going to|'s going to|'m| am| is|'s)\s+(?:now\s+)?sav(?:e|ing)\b[^.!?]{0,40}?${TASK_WORDING}`,
+  "i",
+);
+
+/**
+ * True when the reply tells him a task was saved (see `CLAIMS_TASK_SAVED`). The "next time"
+ * promise and a save said to be coming (`PROMISES_TO_SAVE`) count only when `answeringOffer`:
+ * his message answered her offer to save. After a real re-run, "Next time just say ..." is
+ * true.
+ */
+export function claimsTaskSaved(said: string, options: { answeringOffer?: boolean } = {}): boolean {
+  return sentencesOf(said).some(
+    (sentence) =>
+      !NOT_A_CLAIM.test(sentence) &&
+      !NEGATED_CAPABILITY.test(sentence) &&
+      (CLAIMS_TASK_SAVED.some((pattern) => pattern.test(sentence) && !deniesSave(sentence)) ||
+        (options.answeringOffer === true &&
+          (PROMISES_NEXT_TIME.test(sentence) ||
+            (PROMISES_TO_SAVE.test(sentence) && !deniesSave(sentence))))),
   );
 }

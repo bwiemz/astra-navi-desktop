@@ -1,6 +1,7 @@
 import type { AttentionState } from "../../../core/attention.ts";
 import type { DoctorReport } from "../../../core/doctorFix.ts";
 import type { ShownTrace } from "../../../core/trace.ts";
+import type { TurnBudgetKind } from "../../../core/turnBudget.ts";
 import type { HearingHeardFrom, HearingTurn } from "../../../shared/hearingTimeline.ts";
 import type { SettingsBridge, SettingsView } from "../../../shared/settings.ts";
 
@@ -34,6 +35,13 @@ export interface TurnXrayDiagnosticsSnapshot {
   firstTextMs?: number | null;
   /** The latest turn was typed: never show a spoken number for it. */
   latestTyped?: boolean;
+  /** The latest turn ran out of its time budget (absent or null: it did not). */
+  budgetStop?: {
+    kind: TurnBudgetKind;
+    limitMs: number;
+    usedMs: number;
+    notStarted: string[];
+  } | null;
   /** Attached mode: first result is not measured, so say why instead of a bare dash. */
   firstResultUnmeasured?: true;
   vramUsedMb: number | null;
@@ -103,6 +111,13 @@ function formatGibFromMb(mb: number | null): string {
   if (typeof mb !== "number" || !Number.isFinite(mb) || mb < 0) return "—";
   return `${(mb / 1024).toFixed(1)} GiB`;
 }
+
+const BUDGET_KIND_WORDS: Record<TurnBudgetKind, string> = {
+  spoken: "spoken turn",
+  typed: "typed turn",
+  event: "turn she started",
+  away: "turn while you were away",
+};
 
 const HEARD_FROM_LABEL: Record<HearingHeardFrom, string> = {
   answerStarted: "her first audio",
@@ -219,12 +234,17 @@ export function mountTurnXrayPanel(
   statusLine.setAttribute("role", "status");
   statusLine.setAttribute("aria-live", "polite");
 
+  // One collapsed line when the latest turn ran out of its time budget; empty and hidden otherwise.
+  const budgetLine = el("details", "p3-budget-stop");
+  budgetLine.dataset["budgetStop"] = "";
+  budgetLine.hidden = true;
+
   const hearingList = el("ul", "p3-hearing-list");
   hearingList.setAttribute("aria-label", "Recent spoken turns");
 
   const tracesList = el("ul", "p3-list");
 
-  card.append(head, metricsGrid, actionsRow, statusLine, hearingList, tracesList);
+  card.append(head, metricsGrid, actionsRow, statusLine, budgetLine, hearingList, tracesList);
   container.append(card);
   root.replaceChildren(container);
 
@@ -305,7 +325,33 @@ export function mountTurnXrayPanel(
     hearingList.append(header, ...turns.map(hearingRow));
   };
 
+  const renderBudget = (): void => {
+    const stop = diag.budgetStop;
+    budgetLine.replaceChildren();
+    budgetLine.hidden = !stop;
+    if (!stop) return;
+    const summary = el("summary", "p3-budget-summary");
+    summary.append(
+      "Stopped at the time budget: ",
+      el("span", "p3-budget-num", `${Math.round(stop.limitMs / 1000)} s`),
+      ` for a ${BUDGET_KIND_WORDS[stop.kind] ?? "turn"}, `,
+      el("span", "p3-budget-num", `${(stop.usedMs / 1000).toFixed(1)} s`),
+      " used",
+    );
+    budgetLine.append(summary);
+    budgetLine.append(
+      el(
+        "p",
+        "p3-budget-detail",
+        stop.notStarted.length > 0
+          ? `Not started: ${stop.notStarted.join(", ")}`
+          : "Wrapped up before her next step.",
+      ),
+    );
+  };
+
   const render = (): void => {
+    renderBudget();
     const heardAfter = diag.ttfaMs;
     if (diag.latestTyped === true) {
       if (typeof diag.firstTextMs === "number") {

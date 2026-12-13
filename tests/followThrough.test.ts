@@ -149,6 +149,48 @@ describe("words with nothing behind them, when her own second look would let the
     await brain.dispose();
   });
 
+  it("sends her back to save_task when she says she saved a task and no call worked (N4)", async () => {
+    const { brain, prompts, script } = await rig(dir);
+    script.reply = (prompt, turn) => {
+      if (turn === 1)
+        prompt.say(
+          "[[happy]] Astra saves the rule. Next time you say 'tidy Downloads', Astra will do exactly this.",
+        );
+      else prompt.say("[[worried]] It has not been saved yet, Captain.");
+    };
+    brain.send("Yes, please do.");
+    await brain.whenIdle();
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]?.text).toContain("you did not call the tool for it");
+    await brain.dispose();
+  });
+
+  it("counts a refused correction as a failed call, so 'Saved it' after it is caught (I4)", async () => {
+    const { brain, prompts, script, traces } = await rig(dir);
+    script.reply = async (prompt, turn) => {
+      const remember = prompt.functions[TOOLS.remember];
+      if (!remember) throw new Error("no memory tool");
+      if (turn === 1) {
+        await remember.handler({
+          kind: "profile",
+          text: "Captain's sister is Dana.",
+          replaces: "nope",
+        });
+        prompt.say("[[happy]] Saved it, Captain.");
+      } else {
+        prompt.say("[[worried]] AI-chan could not change that note, Captain: no note has that id.");
+      }
+    };
+    brain.send("Remember that my sister is called Dana.");
+    await brain.whenIdle();
+    const call = traces[0]?.calls.find((c) => c.tool === TOOLS.remember);
+    expect(call?.result).toMatch(/^Nothing was changed: there is no note with that id/);
+    expect(call?.outcome).toBe("failed");
+    // Nothing worked behind "Saved it", so it is sent back.
+    expect(prompts).toHaveLength(2);
+    await brain.dispose();
+  });
+
   it("lets an honest reply to a request stand", async () => {
     for (const honest of [
       "[[worried]] AI-chan can't do that without the phone being paired, Captain.",

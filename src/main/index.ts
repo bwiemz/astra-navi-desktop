@@ -40,7 +40,7 @@ import {
   resolveDefaultEncryptedStoreOptions,
   type LocalSecretBackendProbe,
 } from "../core/secrets.ts";
-import type { GameWatch } from "../core/gameWatch.ts";
+import { isGameRunning, type GameWatch } from "../core/gameWatch.ts";
 import type { Initiative } from "../core/initiative.ts";
 import { type LanguageCode } from "../core/languages.ts";
 import { BRAIN_MODELS, findCatalogEntry, type BrainModel } from "../core/models.ts";
@@ -75,6 +75,7 @@ import {
   type AttachedPresenceSnapshot,
   type DesktopDaemonHandle,
 } from "../daemon/attachedClient.ts";
+import { DEFAULT_TURN_BUDGETS } from "../core/turnBudget.ts";
 import { APP_HER_STORE_OPEN, AstraDaemon } from "../daemon/runtime.ts";
 import {
   UNOFFICIAL_NOTICE,
@@ -1667,13 +1668,21 @@ const voice = createVoiceController({
   spatialBinder: () => daemon?.getSpatialBinder() ?? null,
   fastVoiceTimers: () => daemon?.getFastVoiceTimers() ?? null,
   missionInbox: () => daemon?.getMissionInbox() ?? null,
+  stopAttachedTask: (actionCtx) => {
+    const remote = attachedClient;
+    if (!remote) return Promise.reject(new Error("Not attached to her daemon."));
+    return remote.actMissionInbox(
+      { action: "stop" },
+      actionCtx.source ? { source: actionCtx.source } : {},
+    );
+  },
   gameWatch: () => daemon?.getGameWatch() ?? null,
   buildWatch: () => daemon?.getBuildWatch() ?? null,
   standingOrders: () => daemon?.getStandingOrders() ?? null,
   expressiveGpuTtsConfig: () => config.value.voice.expressiveGpuTts,
   resourceGovernor: () => daemon?.getResourceGovernor() ?? null,
   getFreeVramBytes: () => daemon?.getEngine()?.freeVramBytes() ?? Promise.resolve(null),
-  isGameModeActive: () => daemon?.getGameWatch()?.current() !== null,
+  isGameModeActive: () => isGameRunning(daemon?.getGameWatch()),
   isOffline: () => daemon?.getOfflineCoordinator()?.getState().online === false,
   companionState: () => daemon?.getCompanionState()?.snapshot() ?? null,
   isScreenLocked: () => screenLocked,
@@ -2864,6 +2873,7 @@ async function main(): Promise<void> {
       secretBackend: unifiedKeyring.secretBackend,
       // Her daemon runs in this process: a wait for her.db must not stop it (or the app) here.
       herStoreOpen: APP_HER_STORE_OPEN,
+      turnBudgets: DEFAULT_TURN_BUDGETS,
       companionOverlay: linuxDesktopEnv?.isKdeWayland ? createLinuxCompanionOverlay() : undefined,
       noticeWatchConfig: { startManually: true },
       agendaConfig: {

@@ -114,6 +114,7 @@ import { supportBundlesDir } from "../src/core/paths.ts";
 import { TraceKeeper } from "../src/core/trace.ts";
 import { registerPluginConnectionsIpc } from "../src/main/pluginConnectionsIpc.ts";
 import { createSettingsController } from "../src/main/settingsIpc.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const ROOT = join(import.meta.dirname, "..");
 
@@ -214,7 +215,7 @@ let opened: OpenPage | null = null;
 
 beforeAll(async () => {
   opened = await openSettingsPage();
-}, 30_000);
+}, testLimit(30_000));
 
 // The test setup points the data directory at its own temp dir before each test; this page's
 // controller writes into the directory it was opened with.
@@ -224,7 +225,7 @@ beforeEach(() => {
 
 afterAll(async () => {
   await opened?.close();
-}, 40_000);
+}, testLimit(40_000));
 
 function settingsPage(): OpenPage {
   if (!opened) throw new Error("the Settings page did not open");
@@ -346,5 +347,5 @@ describe("CLM-47: senses switches and the support bundle button on the real Sett
     expect(bundle).not.toContain(sshHost);
     expect(bundle).not.toContain("blue flowerpot");
     expect(status.textContent).toMatch(/\(\d+ B, [1-9]\d* secrets\/paths scrubbed\)/);
-  }, 40_000);
+  }, testLimit(40_000));
 });

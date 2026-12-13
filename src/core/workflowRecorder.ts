@@ -252,6 +252,17 @@ export const WorkflowRevisionSchema = z.object({
 });
 export type WorkflowRevision = z.infer<typeof WorkflowRevisionSchema>;
 
+/**
+ * Set when he approved a workflow in full in a save prompt (see `savedTasks.ts`). It binds
+ * that approval to the exact steps he saw: `approvedDigest` is the digest at the moment of
+ * approval, so any later edit to the steps makes the marker stale and the task not offered.
+ */
+export const SavedTaskMarkerSchema = z.object({
+  ownMachineOutsideText: z.boolean(),
+  approvedAt: z.string(),
+  approvedDigest: z.string().regex(/^[0-9a-f]{64}$/),
+});
+
 export const WorkflowSpecSchema = z.object({
   schemaVersion: z.literal(2).default(2),
   id: z.string().regex(WORKFLOW_ID_RE),
@@ -264,7 +275,12 @@ export const WorkflowSpecSchema = z.object({
   revisions: z.array(WorkflowRevisionSchema).min(1),
   preChecks: z.array(WorkflowPreCheckSchema),
   steps: z.array(WorkflowStepSchema).min(1).max(60),
-  params: z.array(SkillParamSchema).max(24).default([]),
+  // `example` is what a saved task's blank held when it was saved ("last time: ..."). Optional:
+  // a spec saved before it existed has none, and still loads.
+  params: z
+    .array(SkillParamSchema.extend({ example: z.string().max(400).optional() }))
+    .max(24)
+    .default([]),
   paramsSchema: z
     .record(z.string(), z.unknown())
     .default({ type: "object", properties: {}, required: [] }),
@@ -273,6 +289,7 @@ export const WorkflowSpecSchema = z.object({
   imported: z.boolean().optional(),
   untrusted: z.boolean().optional(),
   ratifiedAt: z.string().nullable().optional(),
+  savedTask: SavedTaskMarkerSchema.optional(),
   signature: z.string().max(512).optional(),
   createdAt: z.string(),
   updatedAt: z.string(),

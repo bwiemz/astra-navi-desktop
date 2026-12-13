@@ -9,6 +9,7 @@ import {
   type SettingsPage,
   type SettingsPageOptions,
 } from "./helpers/rendererHarness.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
 
@@ -220,7 +221,7 @@ describe("Settings: character and persona", () => {
       "the answer",
     );
     expect(settings.text("migration-status")).not.toMatch(/^Preview \(openclaw\): 1 clean/);
-  }, 30_000);
+  }, testLimit(30_000));
 });
 
 describe("Settings: the record of her replies", () => {

@@ -949,6 +949,11 @@ export interface ChatSessionPromptOptions {
   topK?: number;
   tokenBias?: unknown;
   budgets?: unknown;
+  /**
+   * The turn's time budget (not `budgets`, the thought-token budget): once it says wrap up, the
+   * shared tool loop starts no further tool step and finishes with a tool-free wrap-up.
+   */
+  turnTimeBudget?: { shouldWrapUp(): boolean };
   beforeModelStep?: BeforeModelStepHook;
   onResponseChunk?: (chunk: { type: string; segmentType?: string; segmentEndTime?: number }) => void;
   onFunctionCallParamsChunk?: (chunk: {
@@ -1462,6 +1467,9 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
         maxParallelFunctionCalls: options.maxParallelFunctionCalls,
         maxTokens: options.maxTokens,
         signal: options.signal,
+        ...(options.turnTimeBudget
+          ? { shouldWrapUp: () => options.turnTimeBudget?.shouldWrapUp() === true }
+          : {}),
         onTextChunk: options.onTextChunk,
         modelResponseParts,
         resolveToolName: (wireName) => nameMap.wireToReal.get(wireName) ?? wireName,

@@ -3,6 +3,7 @@ import type { VoiceEvent } from "../src/shared/ipc.ts";
 import { UserAttention } from "../src/renderer/src/userAttention.ts";
 import { openCompanionPage, type CompanionPage } from "./helpers/rendererHarness.ts";
 import { standInStage } from "./helpers/stageStandIn.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
 vi.mock("../src/renderer/src/stage.ts", async () =>
@@ -156,5 +157,5 @@ describe("her page tells the stage when he speaks or types to her", () => {
     expect(attentionCalls().at(-1)).toEqual(["typing", true]);
     companion.fire(box, "blur");
     expect(attentionCalls().at(-1)).toEqual(["typing", false]);
-  }, 30_000);
+  }, testLimit(30_000));
 });

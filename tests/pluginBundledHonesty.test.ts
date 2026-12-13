@@ -16,6 +16,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { bwrapReadyForSuite } from "./helpers/bwrap.ts";
 import { PluginSandbox, type PluginSettingValue } from "../src/core/pluginSandbox.ts";
 import { signPluginManifest, type PluginManifest } from "../src/core/pluginSdk.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const bwrapReady = await bwrapReadyForSuite();
 const cleanups: Array<() => Promise<void>> = [];
@@ -293,7 +294,7 @@ describe.skipIf(!bwrapReady)("bundled plugin tools report what really happened",
     );
     expect(res["ok"]).toBe(false);
     expect(String(res["reason"])).toMatch(/Could not reach OBS|closed the connection/);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("home-assistant-mqtt: call_service POSTs /api/services/<domain>/<service> with the token", async () => {
     const calls: Array<{ method: string; url: string; auth: string; body: string }> = [];
@@ -386,7 +387,7 @@ describe.skipIf(!bwrapReady)("bundled plugin tools report what really happened",
     });
     expect(res["ok"]).toBe(false);
     expect(String(res["reason"])).toMatch(/not configured/);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("homelab-ops: health_summary probes the configured hosts and reports the dead one", async () => {
     let hits = 0;

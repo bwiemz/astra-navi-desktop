@@ -9,6 +9,7 @@ import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { GameWatch } from "./gameWatch.ts";
 import type {
+  MissionInboxActionContext,
   MissionInboxActResult,
   MissionInboxSource,
   MissionInboxStore,
@@ -365,6 +366,11 @@ export interface FastVoiceCommandContext {
   timers?: FastVoiceTimerManager | null;
   /** Unified Mission Inbox shared across desktop, CLI, and phone. */
   missionInbox?: MissionInboxStore | null;
+  /**
+   * Stops the active task where the Mission Inbox is kept, when this process does not keep it
+   * (a desktop attached to her daemon). Used by "stop" only when `missionInbox` is not given.
+   */
+  stopTaskElsewhere?: (actionCtx: MissionInboxActionContext) => Promise<MissionInboxActResult>;
   /** Active GameWatch instance for gameActive/gameName latency telemetry. */
   gameWatch?: Pick<GameWatch, "current"> | null;
   /** Alternative game state getter when GameWatch is not directly passed. */
@@ -2972,19 +2978,34 @@ export async function tryHandleFastVoiceCommand(
     ctx.stopSpeaking?.();
     ctx.interruptTurn?.();
     const audioFrame = emitCue("stopped");
-    const inboxResult = ctx.missionInbox
-      ? await ctx.missionInbox.stopActiveTask({
+    const inbox = ctx.missionInbox;
+    const stopTask = inbox
+      ? (actionCtx: MissionInboxActionContext) => inbox.stopActiveTask(actionCtx)
+      : ctx.stopTaskElsewhere;
+    let inboxResult: MissionInboxActResult | undefined;
+    // Where the task is kept gave no answer (an attached daemon that went away): whether it
+    // stopped is not known, so it is not said to have.
+    let unanswered = false;
+    if (stopTask) {
+      try {
+        inboxResult = await stopTask({
           source: ctx.source ?? "voice",
           ...(ctx.deviceName ? { deviceName: ctx.deviceName } : {}),
-        })
-      : undefined;
+        });
+      } catch {
+        unanswered = true;
+      }
+    }
     const executedAtMs = clock();
     const stopOutcome = inboxResult?.stopOutcome;
-    const unconfirmed = stopOutcome === "unconfirmed";
+    const unconfirmed = unanswered || stopOutcome === "unconfirmed";
     // A task's message says what its stop came to; with no task, speech is all that stopped.
     // "Stopped talking" is said only where this path really cut speech.
-    const reply =
-      inboxResult && stopOutcome
+    const reply = unanswered
+      ? ctx.stopSpeaking
+        ? "I've stopped talking, but I couldn't confirm the task stopped."
+        : "I couldn't confirm the task stopped."
+      : inboxResult && stopOutcome
         ? unconfirmed && ctx.stopSpeaking
           ? `I've stopped talking. ${inboxResult.message}`
           : inboxResult.message

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   cleanExamples,
+  cleanNoToolExamples,
   clipForTrace,
   correctedPairs,
   describeCheck,
@@ -260,6 +261,9 @@ describe("the records as the settings page shows them", () => {
       "A sum she wrote out does not come to what she said: the right figure was put under her reply.",
     );
     expect(describeCheck({ found: "no-way", did: "again" })).toContain("given every tool");
+    expect(describeCheck({ found: "claimed", did: "wrap-up" })).toBe(
+      "She said it was done, or under way, with nothing done: out of time, so she was told to say plainly what was not done.",
+    );
   });
 
   it("says why a tool was picked out, and how many were on offer", () => {
@@ -326,5 +330,42 @@ describe("the records as the settings page shows them", () => {
     keeper.noteTts(16);
     const afterTts = forShow(keeper.list())[0];
     expect(afterTts?.ms.tts).toBe(60);
+  });
+});
+
+describe("a budget stop is not training data", () => {
+  const budget: TurnTrace["budget"] = {
+    kind: "spoken",
+    limitMs: 25_000,
+    usedMs: 26_000,
+    stoppedAt: 1_700_000_000_000,
+    notStarted: ["sound"],
+  };
+  /** One of each kind of export, from turns stopped at their budget or not. */
+  const exported = (stopped: { first?: boolean; second?: boolean }): unknown[] => {
+    const first = stopped.first ? { budget } : {};
+    const second = stopped.second ? { budget } : {};
+    return [
+      ...correctedPairs([
+        trace({ ...first, checks: [{ found: "claimed", did: "again" }] }),
+        trace({ ...second, kind: "again", calls: [call("sound")] }),
+      ]),
+      ...cleanExamples([trace({ ...first, calls: [call("sound")] })]),
+      ...cleanNoToolExamples([trace({ ...first, calls: [] })]),
+    ];
+  };
+
+  it("a turn stopped at its budget is left out of every export", () => {
+    // The control: the same turns, in time, give one of each.
+    expect(exported({})).toHaveLength(3);
+    for (const item of exported({})) expect(item).not.toHaveProperty("budget");
+    // Its reply answers "out of time", which no one asked: every call "done" and no check
+    // stepped in, yet it is no example of doing it right, nor of what was put right.
+    expect(exported({ first: true })).toEqual([]);
+    // A second go that ran out of time answered the same: it is no pair.
+    expect(exported({ second: true })).toHaveLength(2);
+    expect(exported({ second: true })).not.toContainEqual(
+      expect.objectContaining({ rejected: "Paused." }),
+    );
   });
 });

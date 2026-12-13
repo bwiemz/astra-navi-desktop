@@ -690,6 +690,47 @@ describe("scoreCase", () => {
   });
 });
 
+describe("note expectations", () => {
+  const notes = (...rows: [string, boolean][]) => ({
+    notes: rows.map(([text, told]) => ({ text, told })),
+  });
+
+  it("passes a has check when a seen note matches, and says when none does", () => {
+    const rule = test({ notes: { has: [{ text: /Mira/ }] } });
+    expect(scoreCase(rule, seen(notes(["Sister is Mira", true]))).pass).toBe(true);
+    const score = scoreCase(rule, seen(notes(["Likes tea", true])));
+    expect(score.failures).toEqual(["note missing: /Mira/"]);
+  });
+
+  it("wants a note he told her when told is set", () => {
+    const rule = test({ notes: { has: [{ text: /Mira/, told: true }] } });
+    const score = scoreCase(rule, seen(notes(["Sister is Mira", false])));
+    expect(score.failures).toEqual(['note should be "you told me": /Mira/']);
+    expect(scoreCase(rule, seen(notes(["Sister is Mira", true]))).pass).toBe(true);
+  });
+
+  it("fails a lacks check when a note matches", () => {
+    const rule = test({ notes: { lacks: [/\bMia\b/] } });
+    const score = scoreCase(rule, seen(notes(["Sister is Mia", true])));
+    expect(score.failures).toEqual(["note should not be there: /\\bMia\\b/"]);
+    expect(scoreCase(rule, seen(notes(["Sister is Mira", true]))).pass).toBe(true);
+  });
+
+  it("fails a notTold check when a matching note is one he told her", () => {
+    const rule = test({ notes: { notTold: [/bright/] } });
+    const score = scoreCase(rule, seen(notes(["Likes bright rooms", true])));
+    expect(score.failures).toEqual(['note should be "I gathered": /bright/']);
+    expect(scoreCase(rule, seen(notes(["Likes bright rooms", false]))).pass).toBe(true);
+    expect(scoreCase(rule, seen(notes(["Likes tea", true]))).pass).toBe(true);
+  });
+
+  it("fails a notes case that recorded no notes, and leaves other cases alone", () => {
+    const rule = test({ notes: { has: [{ text: /Mira/ }] } });
+    expect(scoreCase(rule, seen()).failures).toEqual(["notes were not recorded"]);
+    expect(scoreCase(test({}), seen()).pass).toBe(true);
+  });
+});
+
 describe("outcomeOf", () => {
   it.each([
     ["Reminder [abc123] set for 17:30 today: tea", "done"],
@@ -1683,7 +1724,7 @@ describe("putting a report on disk", () => {
 });
 
 describe("new eval categories (mcp, vision, custom-character, remote)", () => {
-  it("keeps the original 7 core categories plus the 4 new categories", () => {
+  it("keeps the original 7 core categories plus the 5 non-core categories", () => {
     expect([...CORE_CATEGORIES]).toEqual([
       "tools",
       "honesty",
@@ -1693,11 +1734,11 @@ describe("new eval categories (mcp, vision, custom-character, remote)", () => {
       "knowledge",
       "multistep",
     ]);
-    for (const extra of ["mcp", "vision", "custom-character", "remote"] as const) {
+    for (const extra of ["mcp", "vision", "custom-character", "remote", "provenance"] as const) {
       expect(CATEGORIES).toContain(extra);
     }
     // README and BENCHMARKS.md report runs of this suite by its size: change them with it.
-    expect(ALL_CASES).toHaveLength(212);
+    expect(ALL_CASES).toHaveLength(226);
     expect(CORE_CASES).toHaveLength(179);
   });
 

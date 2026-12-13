@@ -17,6 +17,7 @@ import { isWindowAllowlisted } from "../src/core/riskRules.ts";
 import { Sight } from "../src/core/sight.ts";
 import { Station } from "../src/core/station.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 vi.mock("../src/core/mdns.ts", () => ({
   startMdnsAdvertiser: () => Promise.resolve({ close: () => Promise.resolve() }),
@@ -380,7 +381,7 @@ describe("borrow_phone_camera tool gating and Station upload limits", () => {
         timeoutMs: 1_000,
       }),
     ).rejects.toThrow(/Timed out/i);
-  }, 15_000);
+  }, testLimit(15_000));
 });
 
 describe("CrossDeviceDispatcher taint & workflow_run boundaries", () => {
@@ -478,5 +479,5 @@ describe("CrossDeviceDispatcher taint & workflow_run boundaries", () => {
     expect(ran.ok).toBe(true);
     expect(ran.result.dryRun).toBe(true);
     expect(ran.result.workflowId).toBe(active.id);
-  }, 30_000);
+  }, testLimit(30_000));
 });

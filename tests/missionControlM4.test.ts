@@ -12,6 +12,7 @@ import { AstraDaemon } from "../src/daemon/runtime.ts";
 import type { MissionControlM4Snapshot } from "../src/main/missionControlIpc.ts";
 import { useScriptedLocalModel } from "./helpers/scriptedLocalModel.ts";
 import { testDoubleDriver } from "./helpers/workspaceTestDouble.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const ipcHandlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
 
@@ -295,6 +296,23 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
     expect(pauseBtn).toBeDefined();
     pauseBtn?.listeners.get("click")?.forEach((fn) => fn({}));
     expect(pausedIds).toEqual(["q1"]);
+    expect(queueRoot.findAll((el) => el.className === "card-title")[0]?.textContent).toBe(
+      "Background jobs",
+    );
+    const formRoot = new FakeElement("div");
+    renderAgentQueuePanel(formRoot, [], {
+      onPause: async () => undefined,
+      onResume: async () => undefined,
+      onCancel: async () => undefined,
+      onEnqueue: async () => undefined,
+    });
+    const jobInput = formRoot.findAll((el) => el.tagName === "input" && el.type === "text")[0];
+    expect(jobInput?.placeholder).toBe("New background job...");
+    expect(jobInput?.attributes.get("aria-label")).toBe("New background job title");
+    expect(formRoot.findAll((el) => el.tagName === "button")[0]?.textContent).toBe("Add job");
+    expect(
+      formRoot.findAll((el) => el.attributes.get("aria-label") === "Job priority"),
+    ).toHaveLength(1);
 
     const wsRoot = new FakeElement("div");
     const sentInputs: unknown[] = [];
@@ -667,13 +685,13 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
       createMissionControlIpc,
     } = await import("../src/main/missionControlIpc.ts");
 
-    const taskCalls: Array<{ task: string; jobId: string }> = [];
+    const taskCalls: Array<{ task: string; jobId: string; words: string }> = [];
     attachMissionControlRuntime({
       workspaces,
       agentQueue,
       workflows: null,
-      runTask: async (task, _signal, jobId) => {
-        taskCalls.push({ task, jobId });
+      runTask: async (task, _signal, jobId, _onOutsideText, words) => {
+        taskCalls.push({ task, jobId, words });
         if (task === "fail-me") throw new Error("Simulated task failure");
         return `completed:${task}`;
       },
@@ -746,9 +764,10 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
     expect(okJob?.output).toBe("completed:summarize repo");
     expect(failJob?.state).toBe("failed");
     expect(failJob?.error).toContain("Simulated task failure");
+    // No window control sends a task here, so nothing vouches that he typed it (G13 C5).
     expect(taskCalls).toEqual([
-      { task: "summarize repo", jobId: "q-task-ok" },
-      { task: "fail-me", jobId: "q-task-fail" },
+      { task: "summarize repo", jobId: "q-task-ok", words: "not-his" },
+      { task: "fail-me", jobId: "q-task-fail", words: "not-his" },
     ]);
 
     // 3. req.task without runTask fails closed without enqueueing a stuck placeholder
@@ -896,7 +915,7 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
         ["mc-slow", "cancelled"],
       ]),
     );
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("drives the daemon's own isolated workspaces from Mission Control: watch, takeover with input, handback, stop", async () => {
     const root = await makeTempDir("astra-mc-ws-");
@@ -989,7 +1008,7 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
 
     // Another window gets nothing.
     expect(await action({ sender: { id: 8 } }, { action: "create" })).toMatchObject({ ok: false });
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("tells the user why, and makes nothing, when this computer cannot run an isolated workspace", async () => {
     const root = await makeTempDir("astra-mc-ws-none-");
@@ -1058,7 +1077,7 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
       expect(refused.message).toContain("sudo apt install xvfb libxtst6 python3");
     }
     expect(await manager.list({ includeStopped: true })).toEqual([]);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("renders Policy Replay panel with Ratification-Gated Compiled Skills copy instead of Preview Only (F16d/F17f)", async () => {
     (globalThis as Record<string, unknown>)["document"] = {

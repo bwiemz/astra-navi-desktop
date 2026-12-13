@@ -7,6 +7,7 @@ import type {
 } from "../src/shared/workPresence.ts";
 import { openCompanionPage, type CompanionPage } from "./helpers/rendererHarness.ts";
 import { standInStage } from "./helpers/stageStandIn.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
 vi.mock("../src/renderer/src/stage.ts", async () =>
@@ -147,7 +148,7 @@ describe("her window while she works away from home", () => {
         .callsOf("setWorkPresence")
         .map(([msg]) => (msg as StageWorkPresence).phase),
     ).toEqual(["travel", "arrive", "reach", "work", "done", "return"]);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("shows an approval question at once while she is away, and holds the reply again after", async () => {
     const companion = await open();
@@ -172,7 +173,7 @@ describe("her window while she works away from home", () => {
     await presence(companion, cue("done"));
     expect(balloonShown(companion)).toBe(true);
     expect(reports(companion).at(-1)?.balloonOpen).toBe(true);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("keeps the ask box open and the window as it is for a datapad shown in place (RB21)", async () => {
     const companion = await open();
@@ -194,7 +195,7 @@ describe("her window while she works away from home", () => {
     expect(balloonShown(companion)).toBe(true);
     expect(layout(companion)).toBe("balloon");
     expect(standInStage().callsOf("setWorkPresence")).toHaveLength(1);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("gives back a held reply when she comes home without a 'done', and reports each change once", async () => {
     const companion = await open();
@@ -210,5 +211,5 @@ describe("her window while she works away from home", () => {
     for (let i = 1; i < states.length; i += 1) {
       expect(states[i]).not.toEqual(states[i - 1]);
     }
-  }, 30_000);
+  }, testLimit(30_000));
 });

@@ -398,6 +398,48 @@
   content: "";
 }
 
+.p3-budget-stop {
+  margin: 0;
+  font-size: 13px;
+}
+
+.p3-budget-stop > .p3-budget-summary {
+  cursor: pointer;
+  list-style: none;
+  font-weight: 800;
+  color: var(--beacon);
+}
+
+.p3-budget-summary::-webkit-details-marker {
+  display: none;
+}
+
+.p3-budget-summary::before {
+  content: "▸";
+  margin-right: 6px;
+  color: var(--holo);
+}
+
+.p3-budget-stop[open] > .p3-budget-summary::before {
+  content: "▾";
+}
+
+.p3-budget-stop > .p3-budget-summary:focus-visible {
+  outline: 2px solid var(--holo);
+  outline-offset: 2px;
+}
+
+.p3-budget-num {
+  font-family: var(--font-code);
+  font-variant-numeric: tabular-nums;
+}
+
+.p3-budget-detail {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--nebula);
+}
+
 .p3-hearing-num.p3-hearing-slow {
   color: var(--beacon);
 }

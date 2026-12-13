@@ -79,6 +79,14 @@ export function cleanGameName(name: string): string {
   return clean.trim() === "" ? "a game" : clean.trim();
 }
 
+/**
+ * Whether a game is on, asked of a watch that may not exist. With no watch (no daemon in this
+ * process: the app attached to one, or started before its own) the answer is no.
+ */
+export function isGameRunning(watch: Pick<GameWatch, "current"> | null | undefined): boolean {
+  return (watch?.current() ?? null) !== null;
+}
+
 /** A length of time in the words she would use: "45 min", "2 h", "1 h 12 min". */
 export function playTime(minutes: number): string {
   const whole = Math.max(0, Math.round(minutes));

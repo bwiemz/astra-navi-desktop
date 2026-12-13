@@ -1,4 +1,5 @@
 import type { ChatModelResponse, ChatSessionModelFunctions } from "node-llama-cpp";
+import { BUDGET_WRAP_UP_PROMPT } from "./turnBudget.ts";
 
 /**
  * Canonical shared agentic tool loop across every inference backend (OpenAI-compatible,
@@ -146,6 +147,11 @@ export interface SharedToolLoopOptions {
   ) => void;
   /** Appends the concise tool-free closing wrap-up nudge before the final wrap-up step. */
   appendWrapUpPrompt: (wrapUpPrompt: string) => void;
+  /**
+   * Asked before every step after the first: true means the turn's time budget is spent, so the
+   * loop starts no further tool step and runs the tool-free wrap-up with `BUDGET_WRAP_UP_PROMPT`.
+   */
+  shouldWrapUp?: () => boolean;
 }
 
 export interface SharedToolLoopResult {
@@ -155,6 +161,8 @@ export interface SharedToolLoopResult {
   toolStepsExecuted: number;
   usedWrapUp: boolean;
   usedEmptyReplyRecovery: boolean;
+  /** Set to "budget" when the turn's time budget, not the step ceiling or the model, ended the loop. */
+  endedBy?: "budget";
 }
 
 /** Validates an optional step-ceiling override, defaulting to `DEFAULT_MAX_TOOL_STEPS` (14). */
@@ -300,6 +308,7 @@ export async function runSharedToolLoop(
   let usedWrapUp = false;
   let usedEmptyReplyRecovery = false;
   let exhaustedToolSteps = false;
+  let endedByBudget = false;
 
   const recordStepText = (stepResult: SharedModelStepResult): void => {
     if (!stepResult.text) return;
@@ -339,6 +348,10 @@ export async function runSharedToolLoop(
 
   for (let step = 0; step < maxToolSteps; step += 1) {
     if (options.signal?.aborted) break;
+    if (step > 0 && options.shouldWrapUp?.()) {
+      endedByBudget = true;
+      break;
+    }
 
     const stepResult = await invokeStepWithBoundedEmptyRecovery({
       step,
@@ -434,9 +447,9 @@ export async function runSharedToolLoop(
 
   // Mandatory tool-free closing wrap-up turn when all tool steps are consumed without a final
   // text reply so no backend ever exits silently with an empty string "".
-  if (exhaustedToolSteps && !options.signal?.aborted) {
+  if ((exhaustedToolSteps || endedByBudget) && !options.signal?.aborted) {
     usedWrapUp = true;
-    options.appendWrapUpPrompt(CLOSING_WRAP_UP_PROMPT);
+    options.appendWrapUpPrompt(endedByBudget ? BUDGET_WRAP_UP_PROMPT : CLOSING_WRAP_UP_PROMPT);
     const wrapUpResult = await invokeStepWithBoundedEmptyRecovery({
       step: maxToolSteps,
       isWrapUp: true,
@@ -454,5 +467,6 @@ export async function runSharedToolLoop(
     toolStepsExecuted,
     usedWrapUp,
     usedEmptyReplyRecovery,
+    ...(endedByBudget ? { endedBy: "budget" as const } : {}),
   };
 }

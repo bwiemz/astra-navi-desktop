@@ -18,12 +18,46 @@ export interface Growth {
   readonly sizeRatio: number;
 }
 
+/** What `superLinear` allows by default: see there. */
+const SLACK = 2.5;
+const FLOOR_MS = 2;
+/** The most rounds `measureGrowth` takes while a growth still looks faster than linear. */
+const MOST_REPEATS = 50;
+/**
+ * How long `measureGrowth` may have taken and still measure on: room for all 50 rounds of runs of
+ * a few ms, the length that waiting for a core distorts. Slow work gets no more: its input is a
+ * little larger each round, so a cost that doubles with each step of the input would otherwise
+ * stop the run instead of failing.
+ */
+const MOST_MEASURING_MS = 1_000;
+
+/** True when `largeMs` is past `floorMs` and grew from `smallMs` by more than `slack` times `sizeRatio`. */
+function fasterThanLinear(
+  smallMs: number,
+  largeMs: number,
+  sizeRatio: number,
+  slack: number,
+  floorMs: number,
+): boolean {
+  return largeMs >= floorMs && largeMs / Math.max(smallMs, 1e-3) > slack * sizeRatio;
+}
+
 /**
  * Times `work` on inputs `make` builds for the `small` size and for the `large` one, `repeats`
  * times each, alternating, and keeps the fastest run of each size: a pause for garbage collection
  * or for another process is not the code's. Each run gets an input of its own, one character
  * apart in size (`small + i`), so a memo of earlier answers (the exclusion checks keep one) cannot
  * answer a run that is timed. Inputs are built before the clock starts.
+ *
+ * While the growth so far looks faster than linear (by `superLinear`'s defaults) it measures on,
+ * up to 50 rounds and for as long as it has taken under a second. On a machine with more work
+ * than cores, a run longer than the scheduler's slice is held up waiting for a core far more
+ * often than a short one, in every round alike: five
+ * rounds of a check that takes 0.5 ms and 1.7 ms once read 0.5 ms and 9 ms, faster than linear,
+ * while the thread's CPU time grew about as the input did. More rounds only bring each size nearer
+ * its own cost, never below it, so work that does grow faster than linear is still reported. (The
+ * thread's CPU time, which does not count the waiting, is read too coarsely for runs this short:
+ * Linux read 0 for them, and Windows counts it in ticks of about 16 ms.)
  */
 export function measureGrowth<T>(
   label: string,
@@ -32,9 +66,16 @@ export function measureGrowth<T>(
   sizes: { readonly small: number; readonly large: number },
   repeats = 5,
 ): Growth {
+  const sizeRatio = sizes.large / sizes.small;
+  const mostRepeats = Math.max(repeats, MOST_REPEATS);
   let smallMs = Number.POSITIVE_INFINITY;
   let largeMs = Number.POSITIVE_INFINITY;
-  for (let i = 0; i < repeats; i += 1) {
+  const started = performance.now();
+  for (let i = 0; i < mostRepeats; i += 1) {
+    const measureOn =
+      fasterThanLinear(smallMs, largeMs, sizeRatio, SLACK, FLOOR_MS) &&
+      performance.now() - started < MOST_MEASURING_MS;
+    if (i >= repeats && !measureOn) break;
     const smallInput = make(sizes.small + i);
     const largeInput = make(sizes.large + i);
     const t0 = performance.now();
@@ -50,7 +91,7 @@ export function measureGrowth<T>(
     smallMs,
     largeMs,
     ratio: largeMs / Math.max(smallMs, 1e-3),
-    sizeRatio: sizes.large / sizes.small,
+    sizeRatio,
   };
 }
 
@@ -66,10 +107,10 @@ export function superLinear(
   growths: readonly Growth[],
   options: { readonly slack?: number; readonly floorMs?: number } = {},
 ): string[] {
-  const slack = options.slack ?? 2.5;
-  const floorMs = options.floorMs ?? 2;
+  const slack = options.slack ?? SLACK;
+  const floorMs = options.floorMs ?? FLOOR_MS;
   return growths
-    .filter((g) => g.largeMs >= floorMs && g.ratio > slack * g.sizeRatio)
+    .filter((g) => fasterThanLinear(g.smallMs, g.largeMs, g.sizeRatio, slack, floorMs))
     .map(
       (g) =>
         `${g.label}: ${g.smallMs.toFixed(2)} ms -> ${g.largeMs.toFixed(2)} ms, ` +

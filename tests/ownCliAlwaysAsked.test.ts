@@ -19,6 +19,7 @@ import {
 } from "../src/core/permissions.ts";
 import { OWN_CLI_REASON } from "../src/core/riskRules.ts";
 import { judgeStep } from "../src/core/missionRules.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const OWN_ROOT = resolve(import.meta.dirname, "..");
 const OWN_ENTRY = join(OWN_ROOT, "src", "cli", "index.ts");
@@ -63,7 +64,7 @@ async function context(): Promise<PolicyContext & { root: string }> {
   return { root, workspace: join(root, "ws"), home: join(root, "home") };
 }
 
-describe("her own command-line program, run by her", { timeout: MANY_VERDICTS_MS }, () => {
+describe("her own command-line program, run by her", { timeout: testLimit(MANY_VERDICTS_MS) }, () => {
   it("is always asked about, with what it can change, and never on an earlier yes, however it is wrapped", async () => {
     const ctx = await context();
     const commands = [

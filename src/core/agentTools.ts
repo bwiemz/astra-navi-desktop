@@ -32,7 +32,25 @@ import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import { isNetworkPath } from "./pathIdentity.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
 import type { SnapshotUndoManager, UndoResult } from "./snapshotUndo.ts";
-import { NOTE_KINDS, tokenize, type Memory, type MemoryStore } from "./memory.ts";
+import {
+  inferProvenanceClass,
+  isActiveMemory,
+  isHeldForReview,
+  NOTE_KINDS,
+  tokenize,
+  type CorrectionResult,
+  type Memory,
+  type MemoryStore,
+} from "./memory.ts";
+import {
+  addressTermsFor,
+  classifyNoteProvenance,
+  provenanceMark,
+  RELATED_MEANING,
+  sharedWordShare,
+  SIMILAR_MEANING,
+  SIMILAR_SHARE,
+} from "./memoryProvenance.ts";
 import {
   frameUntrustedConnectorRecords,
   normalizeConnectorKind,
@@ -85,6 +103,7 @@ import { clip, mayPrintOutsideText, runCommand } from "./shell.ts";
 import { DEFAULT_MAX_TOOL_STEPS, TOOL_STEP_LIMIT_REFUSAL } from "./sharedToolLoop.ts";
 import type { CommandSnapshotTargetPlan } from "./shellSnapshotTargets.ts";
 import type { CallGate, CallOutcome, TracedCall } from "./trace.ts";
+import { BUDGET_DECLINE_RESULT, type TurnBudget } from "./turnBudget.ts";
 import { readWebPage, webSearch, type PageLink, type SearchResult } from "./web.ts";
 import { resolvePluginTool, type PluginRegistry } from "./pluginSdk.ts";
 
@@ -203,7 +222,12 @@ function ownSequenceGuardOf(host: ToolHost): ToolSequenceGuard {
 
 /** How a tool's own report reads when the thing it tried did not work. */
 const FAILED_RESULT =
-  /^(?:That failed:|Exit code \S+ \(failed\)|It was stopped after running too long|No open window matches|That window is gone|Nothing was (?:set|added|removed|listed|closed|changed|copied|pressed|clicked|typed|filled in|sent|scrolled|heard)|That time could not be understood|No player is open|No running mission|Nothing running has the id|No memory has the id|No installed application matches|There is nothing unused|No phone is (?:paired|in reach)|No machine is called|No other machines have been added|No control matches|Several controls match|This program does not describe)/;
+  /^(?:That failed(?::| at step \d+ of \d+)|Stopped before it finished\b|Not saved\b|Not run\b|Exit code \S+ \(failed\)|It was stopped after running too long|No open window matches|That window is gone|Nothing was (?:set|added|removed|listed|closed|changed|copied|pressed|clicked|typed|filled in|sent|scrolled|heard)|That time could not be understood|No player is open|No running mission|Nothing running has the id|No memory has the id|No installed application matches|There is nothing unused|No phone is (?:paired|in reach)|No machine is called|No other machines have been added|No control matches|Several controls match|This program does not describe)/;
+
+/** Whether a tool's reply reads as the thing it tried not having worked. */
+export function looksLikeFailedResult(text: string): boolean {
+  return FAILED_RESULT.test(text);
+}
 
 /** A way of searching the web and reading a page. */
 export interface WebAccess {
@@ -354,6 +378,8 @@ export interface ToolHost {
   nobodyToAsk?: boolean;
   /** Optional custom user form of address so internal tool replies avoid "Captain" when customized. */
   userAddress?(): string;
+  /** What the owner has said in this conversation, oldest first; events and retries are left out. */
+  ownerWords?(): readonly string[];
   /** What she is told when a question could not be put to anyone, in place of "the user said no". */
   nobodyToAskReply?: string;
   /** Asks the user to approve one action. Resolves to true when they allow it. */
@@ -369,6 +395,8 @@ export interface ToolHost {
   step(): number;
   /** Optional per-reply tool-step ceiling override (defaults to `DEFAULT_MAX_TOOL_STEPS`). */
   maxSteps?(): number;
+  /** This reply's time budget, when it has one: past it, no new tool call is started. */
+  turnBudget?(): TurnBudget | undefined;
   /**
    * How many web searches one reply may make. A small model that cannot open a page
    * will otherwise reword the same search until its steps run out. Left out: no limit,
@@ -400,7 +428,73 @@ export function noteScreenSeen(
 function formatMemory(memory: Memory): string {
   const tags = memory.tags.length > 0 ? ` #${memory.tags.join(" #")}` : "";
   const points = memory.points.length > 0 ? `: ${memory.points.join("; ")}` : "";
-  return `[${memory.id}] (${memory.kind}, ${memory.updatedAt.slice(0, 10)}) ${memory.text}${points}${tags}`;
+  const mark = provenanceMark(inferProvenanceClass(memory));
+  return `[${memory.id}] (${memory.kind}, ${mark}, ${memory.updatedAt.slice(0, 10)}) ${memory.text}${points}${tags}`;
+}
+
+/** What she is told after `remember` named a note to correct. */
+function describeCorrection(
+  result: CorrectionResult,
+  address: string,
+  lookup: (id: string) => Memory | undefined,
+  hideKept = false,
+): string {
+  switch (result.outcome) {
+    case "replaced":
+      return `Corrected: ${formatMemory(result.memory)} (the old note is kept for 30 days in case this was wrong)`;
+    case "held": {
+      const kept = hideKept ? undefined : lookup(result.keptId);
+      return `Kept what ${address} told you; your reading is on the review list.${kept ? ` ${formatMemory(kept)}` : ""}`;
+    }
+    case "refused": {
+      const why = {
+        unknown: "there is no note with that id",
+        unrelated: "that note is about something else; check the id",
+        same: "that note already says this",
+        owner_rule: `that is one of ${address}'s rules; only ${address} can change it`,
+        untrusted: "that note came from outside text",
+      }[result.reason];
+      // Worded as `FAILED_RESULT` reads a failure, so a refused correction is no tool that worked.
+      return `Nothing was changed: ${why}.`;
+    }
+  }
+}
+
+const PLACEHOLDER_REPLACES = new Set(["null", "none", "undefined", "nil", "n/a", "-"]);
+
+/**
+ * The note id `remember` was told to replace, or undefined. Small models fill an optional
+ * field with a placeholder ("null", "none", blank); that means no note, not an unknown id.
+ */
+function replacesId(raw: string | undefined): string | undefined {
+  const id = raw?.trim();
+  return id && !PLACEHOLDER_REPLACES.has(id.toLowerCase()) ? id : undefined;
+}
+
+/** A trusted, active note of the same kind that says nearly what this one does, if any. */
+function nearNote(
+  host: ToolHost,
+  input: { kind: Memory["kind"]; text: string },
+  closest: { memory: Memory; score: number } | null,
+  addressTerms: readonly string[],
+): Memory | null {
+  const usable = (m: Memory): boolean =>
+    m.kind === input.kind && isActiveMemory(m) && !isHeldForReview(m);
+  if (closest && closest.score >= SIMILAR_MEANING) {
+    const found = host.memory.get(closest.memory.id);
+    if (found && usable(found)) return found;
+  }
+  let best: Memory | null = null;
+  let bestShare = SIMILAR_SHARE;
+  for (const m of host.memory.all()) {
+    if (!usable(m)) continue;
+    const share = sharedWordShare(m.text, input.text, addressTerms);
+    if (share >= bestShare) {
+      best = m;
+      bestShare = share;
+    }
+  }
+  return best;
 }
 
 /**
@@ -642,6 +736,15 @@ function gate<Input>(
     const adapt = (msg: string): string => replaceInternalCaptain(msg, userAddr);
     /** Set once the call is known to be going ahead; see the ledger's `lastCall`. */
     let noteAnswer: (answer: string) => void = () => undefined;
+    // Saving a note is how she keeps what she learned when time is up: it is never
+    // declined, and it does not start the clock.
+    if (toolName !== TOOLS.remember) {
+      const verdict = host.turnBudget?.()?.noteCallStarting(toolName);
+      if (verdict === "decline" || verdict === "stop") {
+        audit("refused", "refused", "turn time budget reached");
+        return BUDGET_DECLINE_RESULT;
+      }
+    }
     const maxSteps = host.maxSteps?.() ?? MAX_STEPS_PER_REPLY;
     if (host.step() > maxSteps) {
       audit("refused", "refused", "reply step limit reached");
@@ -1364,10 +1467,14 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
               "profile: who the user is. preference: how they like things. project: what they are working on. fact: about their computer or world. episode: something you did together, with the date.",
           },
           text: { type: "string" },
+          replaces: {
+            type: "string",
+            description: "The id of a note this one corrects. The old note is kept as history.",
+          },
         },
         required: ["kind", "text"],
       },
-      handler: guarded<{ kind: (typeof NOTE_KINDS)[number]; text: string }>(
+      handler: guarded<{ kind: (typeof NOTE_KINDS)[number]; text: string; replaces?: string }>(
         host,
         TOOLS.remember,
         () => "Making a note",
@@ -1376,6 +1483,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
           // some of it: it keeps that data's marks, so it stays on this machine, out of her
           // standing instructions, and goes when that connector's data is purged.
           const localOnly = host.localOnlyRead?.() ?? null;
+          const replaces = replacesId(input.replaces);
           const connectorKinds = [
             ...new Set(
               (localOnly ?? [])
@@ -1386,26 +1494,79 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
           const connectorItemIds = (localOnly ?? [])
             .filter((source) => source.startsWith(CONNECTOR_ITEM_SOURCE))
             .map((source) => source.slice(CONNECTOR_ITEM_SOURCE.length));
-          const { memory, merged } = await host.memory.save({
+          if (localOnly) {
+            const { memory, merged } = await host.memory.save({
+              kind: input.kind,
+              text: input.text,
+              source: "explicit",
+              provenanceClass: "imported" as const,
+              trust: "untrusted" as const,
+              tainted: true,
+              classification: "local-only" as const,
+              tags: ["local-only", ...connectorKinds.map((kind) => `connector:${kind}`)],
+              ...(connectorKinds.length === 1 ? { connectorKind: connectorKinds[0] } : {}),
+              ...(connectorItemIds.length > 0 ? { connectorItemIds } : {}),
+              reason:
+                "Saved when you asked, after she read local-only data; kept untrusted and on this machine.",
+            });
+            const kept = !merged ? " (kept untrusted and local-only)" : "";
+            const saved = `${merged ? "Already knew that; refreshed" : "Saved"}${kept} ${formatMemory(memory)}`;
+            return replaces
+              ? `${saved} Not replaced: a note saved after reading local-only data can't replace another note.`
+              : saved;
+          }
+
+          const address = host.userAddress?.()?.trim() || "Captain";
+          const addressTerms = addressTermsFor(address);
+          // The closest note by meaning, looked up once: it can say which note a correction
+          // means, and whether a plain save is about to sit beside a near-copy.
+          // On a route that leaves this machine her reply may not carry another saved note's
+          // text, so nothing is looked up to compare against: words alone decide the relation.
+          const offMachine = host.isOffMachineRoute?.() === true;
+          const closest = offMachine
+            ? null
+            : ((await host.recall?.closest(input.text, [input.kind])) ?? null);
+          const ownerMessages = host.ownerWords?.() ?? [];
+          const old = replaces ? host.memory.get(replaces) : undefined;
+          const provenanceClass = classifyNoteProvenance({
+            noteText: input.text,
+            ownerMessages,
+            addressTerms,
+            ...(old
+              ? {
+                  replacing: {
+                    text: old.text,
+                    told: inferProvenanceClass(old) === "owner_direct",
+                  },
+                }
+              : {}),
+          });
+          const reason =
+            provenanceClass === "owner_direct"
+              ? "You said this."
+              : "I gathered this from what you said.";
+          const note = {
             kind: input.kind,
             text: input.text,
-            source: "explicit",
-            ...(localOnly
-              ? {
-                  provenanceClass: "imported" as const,
-                  trust: "untrusted" as const,
-                  tainted: true,
-                  classification: "local-only" as const,
-                  tags: ["local-only", ...connectorKinds.map((kind) => `connector:${kind}`)],
-                  ...(connectorKinds.length === 1 ? { connectorKind: connectorKinds[0] } : {}),
-                  ...(connectorItemIds.length > 0 ? { connectorItemIds } : {}),
-                  reason:
-                    "Saved when you asked, after she read local-only data; kept untrusted and on this machine.",
-                }
-              : { reason: "Saved during conversation when you asked her to remember this." }),
-          });
-          const kept = localOnly && !merged ? " (kept untrusted and local-only)" : "";
-          return `${merged ? "Already knew that; refreshed" : "Saved"}${kept} ${formatMemory(memory)}`;
+            source: "explicit" as const,
+            provenanceClass,
+            reason,
+          };
+
+          if (replaces) {
+            const result = await host.memory.correct(replaces, note, {
+              relatedByMeaning:
+                closest?.memory.id === replaces && closest.score >= RELATED_MEANING,
+              addressTerms,
+            });
+            return describeCorrection(result, address, (id) => host.memory.get(id), offMachine);
+          }
+
+          const near = offMachine ? null : nearNote(host, input, closest, addressTerms);
+          const { memory, merged } = await host.memory.save(note);
+          const saved = `${merged ? "Already knew that; refreshed" : "Saved"} ${formatMemory(memory)}`;
+          if (!near || near.id === memory.id) return saved;
+          return `${saved} A similar note is already there: ${formatMemory(near)}. If this corrects it, call remember again with replaces: "${near.id}".`;
         },
       ),
     }),

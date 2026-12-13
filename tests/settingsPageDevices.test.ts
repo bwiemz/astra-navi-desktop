@@ -18,6 +18,7 @@ import {
   type SettingsPageOptions,
 } from "./helpers/rendererHarness.ts";
 import { findSshTools, requireSshd, shouldRunRealSsh } from "./helpers/sshd.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
 
@@ -448,7 +449,7 @@ describe.skipIf(!shouldRunRealSsh(sshTools))("Settings: your other machines, ove
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
     throw new Error(`The test SSH server (${sshd}) did not answer on 127.0.0.1:${port}.`);
-  }, 30_000);
+  }, testLimit(30_000));
 
   afterAll(async () => {
     // Waited for: a server still ending holds its folder, and outlives this file.

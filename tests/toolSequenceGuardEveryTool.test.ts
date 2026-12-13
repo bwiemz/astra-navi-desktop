@@ -139,6 +139,7 @@ const EVERY_TOOL: Record<ToolName, Row> = {
   // visual-taint latch's, which is stricter than this guard.
   [TOOLS.writeFile]: { call: { path: "notes.txt", content: "x" }, role: "neutral" },
   [TOOLS.remember]: { call: { text: "likes tea" }, role: "neutral" },
+  [TOOLS.saveTask]: { call: { name: "x" }, role: "neutral" },
   [TOOLS.recall]: { call: { query: "tea" }, role: "neutral" },
   [TOOLS.forget]: { call: { id: "m1" }, role: "neutral" },
   [TOOLS.findApps]: { call: { query: "editor" }, role: "neutral" },

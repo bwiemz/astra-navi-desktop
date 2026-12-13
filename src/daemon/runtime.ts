@@ -19,7 +19,7 @@ import type { BuildWatchSupervisor } from "../core/buildWatchSupervisor.ts";
 import { ConversationArchive } from "../core/archive.ts";
 import { takeAwayMessage } from "../core/awayMessage.ts";
 import { BackgroundBrowserHands } from "../core/backgroundBrowserHands.ts";
-import { Brain, TurnTicket, type TurnModelOverride } from "../core/brain.ts";
+import { Brain, TurnTicket, type BrainDeps, type TurnModelOverride } from "../core/brain.ts";
 import { gameOnCard as cardGameOnCard, gpuUtilization } from "../core/cardWatch.ts";
 import { CloudProfileCardStore } from "../core/cloudProfileCard.ts";
 import { CommunityPublisherKeyStore, type CommunityPublisherKeyring } from "../core/communityPublisherKeys.ts";
@@ -386,6 +386,7 @@ export interface AstraDaemonOptions {
   config?: ConfigStore;
   dataDirOverride?: string;
   workspaceDirOverride?: string;
+  turnBudgets?: BrainDeps["turnBudgets"]; // per-turn time limits; off unless given
   /** Where files of the moment go instead of the system's runtime folder (never the data folder). */
   runtimeDirOverride?: string;
   /** Optional dependency overrides for Windows Agent Platform (ODR / Agent Workspace tests). */
@@ -802,6 +803,7 @@ export class AstraDaemon {
       getMissions: () => this.missions,
       getApprovalDesk: () => this.approvalDesk,
       getMissionInbox: () => this.missionInbox,
+      getAgentQueue: () => this.agentQueue,
       getGuidedCoach: () => this.guidedCoach,
       getTacticalOfficer: () => this.tacticalOfficer,
       getTacticalOfficerStatus: () => this.getTacticalOfficerStatus(),
@@ -1784,12 +1786,9 @@ export class AstraDaemon {
     await this.pauseActiveQueueJobs("hands-off enabled");
   }
   async runQueuedTask(
-    task: string,
-    signal?: AbortSignal,
-    jobId?: string,
-    onOutsideText?: () => void,
+    ...args: Parameters<AgencyMissionController["runQueuedTask"]>
   ): Promise<string> {
-    return this.agencyMission.runQueuedTask(task, signal, jobId, onOutsideText);
+    return this.agencyMission.runQueuedTask(...args);
   }
   getPluginRegistry(): PluginRegistry | null {
     return this.pluginLifecycle.getPluginRegistry();
@@ -3808,6 +3807,8 @@ export class AstraDaemon {
       ...(this.companionState ? { companionState: this.companionState } : {}),
       ...(this.openLoops ? { openLoops: this.openLoops } : {}),
       weatherAllowedPlaces: () => this.getWeatherAllowedPlaces(),
+      turnBudgets: this.options.turnBudgets,
+      continueInBackground: this.agencyMission.continueInBackground,
       actions: this.actions,
       principal: localPrincipal,
       privateDirs: this.herPrivateDirs(),

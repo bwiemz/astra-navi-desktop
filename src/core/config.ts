@@ -1660,4 +1660,12 @@ export class ConfigStore {
       });
     return this.writeChain;
   }
+
+  /**
+   * Resolves once every change made so far has been written down, or has failed: a failed
+   * write is reported to whoever made that change, not here.
+   */
+  whenSaved(): Promise<void> {
+    return this.writeChain.catch(() => undefined);
+  }
 }

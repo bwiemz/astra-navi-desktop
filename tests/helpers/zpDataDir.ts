@@ -1517,14 +1517,43 @@ export async function auditDataDir(dataDir: string, options: AuditOptions): Prom
 }
 
 /**
+ * How long the name a new file is made at on Windows (`isMadeBeside`) may still be there before
+ * it is reported. She removes it straight after linking the file to its own name, but on a busy
+ * machine, or with a virus scanner holding it open, that can take a while.
+ */
+const MADE_BESIDE_GONE_WITHIN_MS = 2_000;
+
+/** True once nothing is at `path` (looked at without following), looking until `withinMs` is up. */
+async function goneWithin(path: string, withinMs: number): Promise<boolean> {
+  const deadline = Date.now() + withinMs;
+  for (;;) {
+    try {
+      if (lstatSync(path, { throwIfNoEntry: false }) === undefined) return true;
+    } catch {
+      // There but not to be looked at, as a file being deleted on Windows is: still there.
+    }
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolveWait) => setTimeout(resolveWait, 20));
+  }
+}
+
+/**
  * `auditDataDir` while she runs. A temporary file may be read in the middle of being written:
  * one that fails is read again a moment later, and dropped if it then passes or is gone (its
  * bytes were judged as they were written by `watchDataDirWrites`, which must be watching).
+ * The name a new file is made at on Windows is dropped once it is gone: the file is empty
+ * there, and it is judged under the name it is given. One that stays is reported.
  */
 export async function auditDataDirLive(dataDir: string, options: AuditOptions): Promise<Finding[]> {
   const found = await auditDataDir(dataDir, options);
   const kept: Finding[] = [];
   for (const finding of found) {
+    if (isMadeBeside(finding.rel)) {
+      if (!(await goneWithin(join(dataDir, finding.rel), MADE_BESIDE_GONE_WITHIN_MS))) {
+        kept.push(finding);
+      }
+      continue;
+    }
     if (tempTargetOf(finding.rel) === null) {
       kept.push(finding);
       continue;

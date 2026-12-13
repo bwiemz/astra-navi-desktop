@@ -30,6 +30,7 @@ import {
   XImageHeaderSchema,
 } from "../src/core/workspaceXDisplay.ts";
 import { decodeRgbPng } from "./helpers/workspaceRealDisplay.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const tempDirs: string[] = [];
 /** Processes this file started, ended by PID afterwards whatever the test did. */
@@ -447,7 +448,7 @@ describe.skipIf(!onLinux)("the watchdog of a workspace", () => {
     expect(existsSync(socketDir)).toBe(false);
     expect(existsSync(profileDir)).toBe(false);
     expect(existsSync(join(keep, "file"))).toBe(true);
-  }, 20_000);
+  }, testLimit(20_000));
 
   it("leaves a named PID alone when its start time no longer matches, as after the PID was reused", async () => {
     const root = await makeTempDir("astra-ws-dog-reuse-");
@@ -470,7 +471,7 @@ describe.skipIf(!onLinux)("the watchdog of a workspace", () => {
     expect(bystander.exitCode).toBeNull();
     expect(bystander.signalCode).toBeNull();
     expect(existsSync(socketDir)).toBe(false);
-  }, 20_000);
+  }, testLimit(20_000));
 
   it("refuses to run on anything but two absolute folders", async () => {
     const root = await makeTempDir("astra-ws-dog-args-");
@@ -487,5 +488,5 @@ describe.skipIf(!onLinux)("the watchdog of a workspace", () => {
       expect(watchdog.exitCode).toBe(64);
     }
     expect(existsSync(join(root, "real"))).toBe(true);
-  }, 20_000);
+  }, testLimit(20_000));
 });

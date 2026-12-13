@@ -128,7 +128,7 @@ export interface MissionControlRuntimeBridge {
   agentQueue?: AgentQueueManager | null;
   workspaces?: IsolatedWorkspaceManager | null;
   workflows?: WorkspaceWorkflowRuntimeRef["workflows"] | null;
-  runTask?: ((task: string, signal: AbortSignal, jobId: string) => Promise<string>) | null;
+  runTask?: WorkspaceWorkflowRuntimeRef["runTask"] | null;
 }
 
 let attachedRuntime: MissionControlRuntimeBridge | null = null;
@@ -221,7 +221,7 @@ export interface MissionControlDeps extends MissionControlSnapshotDeps {
   recall(): Recall | null;
   brain(): Brain | null;
   attachedClient?(): AttachedDaemonClient | null;
-  runTask?(task: string, signal: AbortSignal, jobId: string): Promise<string>;
+  runTask?: WorkspaceWorkflowRuntimeRef["runTask"];
   /** External sender-authorization guard provided by the single Workbench window controller. */
   isAuthorizedSender?(event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent): boolean;
 }
@@ -571,14 +571,7 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
       attachedRuntime?.workflows ??
       getDefaultWorkspaceWorkflowRuntime()?.workflows ??
       null;
-    const resolveTaskRunner = ():
-      | ((
-          task: string,
-          signal: AbortSignal,
-          jobId: string,
-          onOutsideText?: () => void,
-        ) => Promise<string>)
-      | null =>
+    const resolveTaskRunner = (): NonNullable<WorkspaceWorkflowRuntimeRef["runTask"]> | null =>
       deps.runTask ??
       attachedRuntime?.runTask ??
       getDefaultWorkspaceWorkflowRuntime()?.runTask ??
@@ -820,6 +813,20 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
                 // ignore refresh failure
               }
               return { ok: true, message: `Ratified workflow ${id}.`, result: spec };
+            }
+            if (sub === "remove") {
+              // Removal deletes the saved task; an older runtime that cannot remove says so.
+              if (!wf.removeWorkflow)
+                return { ok: false, message: "Workflow removal unavailable." };
+              const removed = await wf.removeWorkflow(id);
+              try {
+                cachedWorkflowViews = (await wf.list()).map((w) => ({ ...w }));
+              } catch {
+                // ignore refresh failure
+              }
+              return removed
+                ? { ok: true, message: `Removed workflow ${id}.` }
+                : { ok: false, message: `No workflow ${id}.` };
             }
             if (sub === "export") {
               const bundleJson = await wf.exportWorkflow(id);
@@ -1121,7 +1128,10 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
                       job: { id: string };
                       signal: AbortSignal;
                       noteOutsideText: () => void;
-                    }) => taskRunner(taskStr, signal, job.id, noteOutsideText)
+                    }) =>
+                      // No window control sends a task here: nothing says he typed it (G13 C5).
+                      // A real task box would pass "his" from its own action, with a test.
+                      taskRunner(taskStr, signal, job.id, noteOutsideText, "not-his")
                   : undefined;
             const job = await q.enqueue({
               ...(req.id ? { id: req.id } : {}),

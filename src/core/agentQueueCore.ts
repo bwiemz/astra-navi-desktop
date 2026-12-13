@@ -1216,6 +1216,8 @@ export interface WorkspaceWorkflowRuntimeRef {
       },
     ): Promise<unknown>;
     ratifyWorkflow?(workflowId: string): Promise<unknown>;
+    /** Deletes a saved workflow; false when there is none with that id. */
+    removeWorkflow?(id: string): Promise<boolean>;
     /**
      * Cancels the runs `run` started without a signal of the caller's, by run id or workflow
      * id: the step running is stopped and no later step runs. Queued jobs are cancelled
@@ -1239,9 +1241,16 @@ export interface WorkspaceWorkflowRuntimeRef {
     task: string,
     signal: AbortSignal,
     jobId: string,
-    onOutsideText?: () => void,
+    onOutsideText: (() => void) | undefined,
+    words: QueuedTaskWords,
   ): Promise<string>;
 }
+
+/**
+ * Whether a queued chat task's words are his: "his" only when the code that queued it knows he
+ * typed them (the daemon's own owner, through `queue.enqueue`); anything else vouches nothing.
+ */
+export type QueuedTaskWords = "his" | "not-his";
 
 let activeWorkspaceWorkflowRuntime: WorkspaceWorkflowRuntimeRef | null = null;
 

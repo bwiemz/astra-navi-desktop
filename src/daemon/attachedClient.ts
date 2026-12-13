@@ -11,6 +11,7 @@ import type {
   MissionInboxActRequest,
   MissionInboxActResult,
   MissionInboxSnapshot,
+  MissionInboxSource,
   WhereWereWeReport,
 } from "../shared/missionInbox.ts";
 import type { PluginSandboxPlatformSummary } from "../shared/wasmPluginSandbox.ts";
@@ -603,8 +604,13 @@ export class AttachedDaemonClient {
     return this.call("mission.inbox.get", taskId ? { taskId } : {});
   }
 
-  actMissionInbox(req: MissionInboxActRequest): Promise<MissionInboxActResult> {
+  /** `source` is who asked, for the inbox's record: "voice", "desktop" or "cli" (the default). */
+  actMissionInbox(
+    req: MissionInboxActRequest,
+    options: { readonly source?: MissionInboxSource } = {},
+  ): Promise<MissionInboxActResult> {
     const payload: Record<string, unknown> = { action: req.action };
+    if (options.source !== undefined) payload["source"] = options.source;
     if (req.taskId !== undefined) payload["taskId"] = req.taskId;
     if (req.decisionId !== undefined) payload["decisionId"] = req.decisionId;
     if (req.allow !== undefined) payload["allow"] = req.allow;
