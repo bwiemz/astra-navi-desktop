@@ -59,7 +59,8 @@ export function ownCodeFrame(error: unknown, srcRoot: string): string | null {
   if (!isProgrammingError(error)) return null;
   const stack = (error as Error).stack;
   if (typeof stack !== "string") return null;
-  const root = srcRoot.replaceAll("\\", "/").replace(/\/+$/, "");
+  let root = srcRoot.replaceAll("\\", "/");
+  while (root.endsWith("/")) root = root.slice(0, -1);
   const rootName = root.slice(root.lastIndexOf("/") + 1);
   for (const raw of stack.split("\n").slice(1)) {
     const match = /^\s*at\s+(?:.*?\()?(.+?):(\d+):\d+\)?\s*$/.exec(raw.replaceAll("\\", "/"));
