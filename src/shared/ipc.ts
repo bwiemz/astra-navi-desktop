@@ -206,6 +206,22 @@ export type Mood = (typeof MOODS)[number];
 
 export type PermissionDecision = "allow" | "allow-session" | "deny";
 
+/** What a voice-side "hold for his words" request answers (phase 8B-1). */
+export type HoldForWordsResult = "held" | "interrupted" | "none";
+/** What the listener is doing while a hold is open. */
+export type HoldListenerState = "busy" | "idle" | "called";
+/** How the voice side releases a hold. */
+export type VoiceHoldRelease = "words" | "no-words" | "not-for-her" | "answered-here";
+/** Every way a hold can end. */
+export type HoldEnd =
+  | VoiceHoldRelease
+  | "limit"
+  | "cap"
+  | "link-closed"
+  | "edit"
+  | "aborted"
+  | "turn-ended";
+
 export interface PermissionRequest {
   id: string;
   /** Plain question shown to the user, e.g. "Run this command?" */
