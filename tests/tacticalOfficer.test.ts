@@ -1,9 +1,9 @@
 import { createSocket } from "node:dgram";
 import { appendFile, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
-import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { chunkedPieces, plainSocket, postInPieces } from "./helpers/rawHttpPost.ts";
 import {
   createLanGameCopilotPlugin,
   execute as executeLanGameCopilot,
@@ -191,53 +191,6 @@ async function waitForCondition(check: () => boolean, timeoutMs = 2000): Promise
     await new Promise((r) => setTimeout(r, 15));
   }
   throw new Error("Timed out waiting for condition.");
-}
-
-interface RawPostEnd {
-  /** The response's status line, or "" if none was read. */
-  statusLine: string;
-  /** What the connection ended with, if it was an error (a reset shows as ECONNRESET or EPIPE). */
-  error: string | null;
-  /** Whether every piece of the body was written before the connection went. */
-  sentAll: boolean;
-}
-
-/**
- * Sends one request over a plain TCP connection: `head`, then the body's `pieces` with a pause
- * before each, so that the server decides while the body is still arriving.
- */
-async function postInPieces(
-  port: number,
-  head: string,
-  pieces: readonly string[],
-): Promise<RawPostEnd> {
-  return await new Promise((resolveEnd) => {
-    const socket = connect(port, "127.0.0.1");
-    let received = "";
-    let error: string | null = null;
-    let sentAll = false;
-    socket.setEncoding("utf8");
-    socket.on("data", (text: string) => {
-      received += text;
-    });
-    socket.on("error", (err: NodeJS.ErrnoException) => {
-      error = err.code ?? err.message;
-    });
-    socket.on("close", () => {
-      resolveEnd({ statusLine: received.split("\r\n")[0] ?? "", error, sentAll });
-    });
-    socket.on("connect", () => {
-      void (async () => {
-        socket.write(head);
-        for (const piece of pieces) {
-          await new Promise((r) => setTimeout(r, 10));
-          if (!socket.writable) return;
-          socket.write(piece);
-        }
-        sentAll = true;
-      })();
-    });
-  });
 }
 
 async function invokeDaemonRpc(
@@ -1002,24 +955,25 @@ describe("Tactical Officer — Multi-Game Telemetry & Between-Fights Initiative"
       const head = "POST /gsi HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n";
 
       const declared = await postInPieces(
-        port,
+        plainSocket(port),
         `${head}Content-Length: ${bodyLength}\r\n\r\n`,
         pieces,
       );
       expect(declared.statusLine).toMatch(/^HTTP\/1\.1 413 /);
       expect(declared).toMatchObject({ error: null, sentAll: true });
 
-      const chunked = await postInPieces(port, `${head}Transfer-Encoding: chunked\r\n\r\n`, [
-        ...pieces.map((piece) => `${piece.length.toString(16)}\r\n${piece}\r\n`),
-        "0\r\n\r\n",
-      ]);
+      const chunked = await postInPieces(
+        plainSocket(port),
+        `${head}Transfer-Encoding: chunked\r\n\r\n`,
+        chunkedPieces(pieces),
+      );
       expect(chunked.statusLine).toMatch(/^HTTP\/1\.1 413 /);
       expect(chunked).toMatchObject({ error: null, sentAll: true });
 
       // What is read for a refusal is bounded: a body declared past the bound is cut off at once.
       const huge = Array.from({ length: 40 }, () => "x".repeat(64 * 1024));
       const cut = await postInPieces(
-        port,
+        plainSocket(port),
         `${head}Content-Length: ${40 * 64 * 1024}\r\n\r\n`,
         huge,
       );

@@ -1,7 +1,7 @@
 # Supporter Edition Open-Core Boundary Alignment Audit
 
 - **Audit Date:** 2026-11-30
-- **Audited Companion Repo:** `/home/brandon/Projects/astra-navi-supporter` (branch `experimental` @ `40e7f78`, read-only audit, `git status` clean)
+- **Audited Companion Repo:** `~/Projects/astra-navi-supporter` (branch `experimental` @ `40e7f78`, read-only audit, `git status` clean)
 - **Public Runtime Repo:** `astra-navi-desktop` (branch `experimental`)
 - **Overlay Verification:** `npm run verify` in `astra-navi-supporter` -> **PASS** (`3` PMX variants, `1` 2D layered-sprite fallback rig with `11` RGBA sprites, `7` synthetic voices, Blender source rig, `10` Steam/itch assets, `8` 1920×1080 screenshots, trailer, localized store copy, and publish planner).
 
@@ -11,7 +11,7 @@
 
 **PASS — Clean Open-Core vs. Supporter Boundary Confirmed.**
 
-1. **Zero Runtime Code Overrides or DRM:** `/home/brandon/Projects/astra-navi-supporter/overlay/` contains **only** visual/voice asset files (`overlay/assets/models/variants/`, `overlay/assets/avatar2d/astral-midnight/`, `overlay/assets/voice/`). There are zero files under `overlay/src/`, zero license-key validators, zero feature-paywall booleans, and zero overrides of `astra-navi-desktop` runtime code.
+1. **Zero Runtime Code Overrides or DRM:** `~/Projects/astra-navi-supporter/overlay/` contains **only** visual/voice asset files (`overlay/assets/models/variants/`, `overlay/assets/avatar2d/astral-midnight/`, `overlay/assets/voice/`). There are zero files under `overlay/src/`, zero license-key validators, zero feature-paywall booleans, and zero overrides of `astra-navi-desktop` runtime code.
 2. **Zero Empty/Unverified LoRA Placeholders:** `overlay/assets/lora/` remains absent and gated by `scripts/verify-overlay.ts` until a checkpoint clears regression evals.
 3. **100% Free Core Capabilities Preserved:** `src/shared/edition.ts` enforces `coreRuntime: true`, `securityGating: true`, `defaultAstraAvatar: true`, `byoMmdImport: true`, `offlineEvalSuite: true`, `localLoraTrainer: true`, and `mobileStation: true` identically for both `"community"` and `"supporter"` builds (`tests/editionSplit.test.ts`).
 
@@ -33,7 +33,7 @@
 
 ## 3. Non-Blocking Alignment Notes (For Next Storefront Refresh)
 
-These observations do **not** breach the open-core boundary and required no mutation to `/home/brandon/Projects/astra-navi-supporter` during this read-only audit:
+These observations do **not** breach the open-core boundary and required no mutation to `~/Projects/astra-navi-supporter` during this read-only audit:
 
 1. **Storefront Comparison Copy (`store/STORE_COPY.md`, `.ja.md`, `.zh-CN.md`):** Before cutting the next post-v1 store refresh, expand the Community-vs-Supporter comparison table to explicitly list `.glb`/`.gltf` + open 2D layered-sprite modding, MTP/MoE inference, OpenClaw/Hermes migration + `SKILL.md`, OWASP MCP hardening, and Anti-Cheat Safe Game Mode + Read-Only Official Telemetry as included 100% free in Community Edition.
 2. **Legacy Variant Manifest Author Field (`overlay/assets/models/variants/*/manifest.json`):** All three variant manifests still carry `"author": "AI-chan Desktop Contributors"`; update to `"Astra Navi Contributors"` during the next variant rebuild pass.

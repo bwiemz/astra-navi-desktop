@@ -87,9 +87,9 @@ afterEach(async () => {
 });
 
 const TEST_ENV: EnvironmentFacts = {
-  userName: "brandon",
-  home: "/home/brandon",
-  workspace: "/home/brandon/Documents/Astra-Navi",
+  userName: "sam",
+  home: "/home/dev",
+  workspace: "/home/dev/Documents/Astra-Navi",
   osName: "Arch Linux",
   desktop: "KDE (wayland)",
   commands: new Set(["pacman", "pkexec", "ffmpeg", "ffprobe"]),
@@ -1041,8 +1041,8 @@ describe("P4-4 / SA-5a: Pure SnapshotCapturedEvent Contract", () => {
       snapshotId: "snap-20261208-abc123",
       tool: "write_file",
       targets: [
-        { path: "/home/brandon/Documents/Astra-Navi/notes.md" },
-        { path: "/home/brandon/Documents/Astra-Navi/notes.md" }, // deduped
+        { path: "/home/dev/Documents/Astra-Navi/notes.md" },
+        { path: "/home/dev/Documents/Astra-Navi/notes.md" }, // deduped
       ],
       backend: "btrfs-reflink",
       createdAt: "2026-12-08T15:10:00.000Z",
@@ -1052,7 +1052,7 @@ describe("P4-4 / SA-5a: Pure SnapshotCapturedEvent Contract", () => {
       type: SNAPSHOT_CAPTURED_EVENT_TYPE,
       snapshotId: "snap-20261208-abc123",
       tool: "write_file",
-      paths: ["/home/brandon/Documents/Astra-Navi/notes.md"],
+      paths: ["/home/dev/Documents/Astra-Navi/notes.md"],
       backend: "btrfs-reflink",
       createdAt: "2026-12-08T15:10:00.000Z",
       reason: "Update notes.md",

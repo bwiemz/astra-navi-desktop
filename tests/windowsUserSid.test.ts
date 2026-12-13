@@ -23,6 +23,8 @@ import {
   resolveDaemonSocketPath,
   verifyWindowsPipeServerOwner,
 } from "../src/daemon/ipcServer.ts";
+import type { PipeOwnerSpawn } from "../src/daemon/windowsPipeOwner.ts";
+import { FakePipeOwnerPowerShell } from "./helpers/fakePipeOwnerPowerShell.ts";
 
 const REAL_SID = "S-1-5-21-1111111111-2222222222-3333333333-1001";
 const FORGED_SID = "S-1-5-21-9999999999-8888888888-7777777777-500";
@@ -58,7 +60,8 @@ interface Machine {
   /** The full path of each program started, in order. */
   ran: string[];
   execSyncFn: (file: string, args: string[]) => string;
-  execFileFn: (file: string, args: string[]) => Promise<string>;
+  /** Starts the PowerShell that answers pipe-owner checks: the program found answers each one. */
+  spawnFn: PipeOwnerSpawn;
 }
 
 /** Starts programs as Windows would: a bare name from each PATH folder in turn, a full path as itself. */
@@ -83,12 +86,17 @@ function machine(env: NodeJS.ProcessEnv, installed: Record<string, Program>): Ma
   return {
     ran,
     execSyncFn,
-    execFileFn: (file, args) => {
-      try {
-        return Promise.resolve(execSyncFn(file, args));
-      } catch (error) {
-        return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+    spawnFn: (file, args) => {
+      const found = find(file);
+      ran.push(found ?? file);
+      const program = found === null ? undefined : installed[found];
+      const child = new FakePipeOwnerPowerShell(() => ({
+        sid: program ? program([...args]).trim() : "",
+      }));
+      if (!program) {
+        setImmediate(() => child.emit("error", new Error(`spawn ${file} ENOENT`)));
       }
+      return child;
     },
   };
 }
@@ -240,13 +248,13 @@ describe("the pipe server's owner", () => {
       [`${GIT_BIN}\\powershell.exe`]: () => `${REAL_SID}\r\n`,
     });
     await expect(
-      verifyWindowsPipeServerOwner(pipe, REAL_SID, { env, execFileFn: theirs.execFileFn }),
+      verifyWindowsPipeServerOwner(pipe, REAL_SID, { env, spawnFn: theirs.spawnFn }),
     ).rejects.toThrow(/does not match/);
     expect(theirs.ran).toEqual([POWERSHELL]);
 
     const ours = machine(env, programs());
     await expect(
-      verifyWindowsPipeServerOwner(pipe, REAL_SID, { env, execFileFn: ours.execFileFn }),
+      verifyWindowsPipeServerOwner(pipe, REAL_SID, { env, spawnFn: ours.spawnFn }),
     ).resolves.toBeUndefined();
     expect(ours.ran).toEqual([POWERSHELL]);
   });
@@ -255,7 +263,7 @@ describe("the pipe server's owner", () => {
     const env = { SystemRoot: "\\\\fileserver\\share\\Windows", PATH: GIT_FIRST_PATH };
     const pc = machine(env, programs());
     await expect(
-      verifyWindowsPipeServerOwner(pipe, REAL_SID, { env, execFileFn: pc.execFileFn }),
+      verifyWindowsPipeServerOwner(pipe, REAL_SID, { env, spawnFn: pc.spawnFn }),
     ).rejects.toThrow(/SystemRoot/);
     expect(pc.ran).toEqual([]);
   });

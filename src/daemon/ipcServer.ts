@@ -1,4 +1,4 @@
-import { execFile, execFileSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   constants as fsConstants,
@@ -11,7 +11,6 @@ import { chmod, mkdir, readFile, rm, stat, unlink } from "node:fs/promises";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { promisify } from "node:util";
 import type {
   DaemonAuthUnlockController,
   DaemonUnlockStatus,
@@ -29,6 +28,7 @@ import {
   windowsSystemProgram,
   windowsSystemRoot as checkedWindowsSystemRoot,
 } from "../core/windowsPrograms.ts";
+import { queryWindowsPipeServerOwnerSid, type PipeOwnerSpawn } from "./windowsPipeOwner.ts";
 
 /**
  * The SystemRoot the account behind her pipe is read under: a local drive path, never a
@@ -38,7 +38,6 @@ import {
  */
 export const windowsSystemRoot = checkedWindowsSystemRoot;
 
-const execFileAsync = promisify(execFile);
 const MAX_FRAME_BYTES = 1024 * 1024; // 1 MiB NDJSON line cap
 const WINDOWS_PIPE_RE = /^(?:\\\\\.\\pipe\\|\/\/\.\/pipe\/)/i;
 /** The SID in `whoami /user /fo csv /nh`'s one line: `"domain\\user","S-1-5-21-…"`. */
@@ -173,8 +172,8 @@ export async function verifyWindowsPipeServerOwner(
     queryOwnerSid?: (pipePath: string) => Promise<string>;
     /** Where `SystemRoot` is read from, for the PowerShell that asks; by default this process's. */
     env?: NodeJS.ProcessEnv;
-    /** Starts a program and gives its output; by default, for real. */
-    execFileFn?: (file: string, args: string[]) => Promise<string>;
+    /** Starts PowerShell; by default, for real, and one answers every check in this process. */
+    spawnFn?: PipeOwnerSpawn;
   },
 ): Promise<void> {
   const cleanExpected = expectedSid.trim();
@@ -189,80 +188,6 @@ export async function verifyWindowsPipeServerOwner(
       `Refused Windows IPC named pipe ${pipePath}: server owner SID "${actualSid || "unknown"}" does not match current user "${cleanExpected}".`,
     );
   }
-}
-
-/**
- * How long the PowerShell that checks who serves her pipe may take. It starts PowerShell and
- * compiles a small C# type (Add-Type) every time, which takes seconds, so the 5 s it had left
- * little room on a slow or busy PC. A client that runs out of time does not connect, and the
- * CLI then stops rather than start a second of her on the same data.
- */
-const PIPE_OWNER_CHECK_TIMEOUT_MS = 20_000;
-
-/**
- * The SID of the account the pipe's server runs as, asked of Windows' own PowerShell by full
- * path (see `windowsSystemProgram`): a `powershell.exe` found first on PATH could answer with the
- * SID the check wants to hear.
- */
-async function queryWindowsPipeServerOwnerSid(
-  pipePath: string,
-  options?: {
-    env?: NodeJS.ProcessEnv;
-    execFileFn?: (file: string, args: string[]) => Promise<string>;
-  },
-): Promise<string> {
-  const powershell = windowsSystemProgram("powershell.exe", options?.env ?? process.env);
-  const run =
-    options?.execFileFn ??
-    (async (file: string, args: string[]): Promise<string> => {
-      const { stdout } = await execFileAsync(file, args, {
-        encoding: "utf8",
-        windowsHide: true,
-        timeout: PIPE_OWNER_CHECK_TIMEOUT_MS,
-      });
-      return stdout;
-    });
-  const pipeB64 = Buffer.from(pipePath, "utf8").toString("base64");
-  const script = `
-$pipePath = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${pipeB64}'))
-Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-using System.Security.Principal;
-using Microsoft.Win32.SafeHandles;
-public static class AstraPipeOwner {
-  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-  public static extern SafeFileHandle CreateFile(string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
-  [DllImport("kernel32.dll", SetLastError = true)]
-  public static extern bool GetNamedPipeServerProcessId(SafeFileHandle Pipe, out uint ServerProcessId);
-  [DllImport("kernel32.dll", SetLastError = true)]
-  public static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
-  [DllImport("advapi32.dll", SetLastError = true)]
-  public static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
-  [DllImport("kernel32.dll", SetLastError = true)]
-  public static extern bool CloseHandle(IntPtr hObject);
-  public static string GetOwnerSid(string path) {
-    using (var hPipe = CreateFile(path, 0x00000080, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
-      if (hPipe.IsInvalid) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
-      uint pid;
-      if (!GetNamedPipeServerProcessId(hPipe, out pid)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
-      IntPtr hProc = OpenProcess(0x1000, false, pid);
-      if (hProc == IntPtr.Zero) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
-      try {
-        IntPtr hTok;
-        if (!OpenProcessToken(hProc, 0x0008, out hTok)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
-        try {
-          using (var id = new WindowsIdentity(hTok)) { return id.User != null ? id.User.Value : ""; }
-        } finally { CloseHandle(hTok); }
-      } finally { CloseHandle(hProc); }
-    }
-  }
-}
-"@
-[AstraPipeOwner]::GetOwnerSid($pipePath)
-`;
-  const stdout = await run(powershell, ["-NoProfile", "-NonInteractive", "-Command", script]);
-  return stdout.trim();
 }
 
 /**

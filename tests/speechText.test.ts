@@ -17,7 +17,7 @@ describe("cleanForSpeech", () => {
   });
 
   it("says a file's name instead of its whole path", () => {
-    expect(cleanForSpeech("Saved to /home/brandon/Documents/AI-chan/notes.md for you.")).toBe(
+    expect(cleanForSpeech("Saved to /home/dev/Documents/AI-chan/notes.md for you.")).toBe(
       "Saved to notes.md for you.",
     );
   });

@@ -62,7 +62,7 @@ afterEach(async () => {
 
 function makeEnv(root: string): EnvironmentFacts {
   return {
-    userName: "brandon_os",
+    userName: "sam_os",
     home: join(root, "home"),
     workspace: join(root, "workspace"),
     osName: "Arch Linux",
@@ -950,11 +950,11 @@ describe("S-1: Hardened CompanionStateStore, [rapport] aside, persona.ts, and su
     // 2. Custom userAddress with default name "Astra Navi" MUST NOT leak env.userName into identityIntro
     const customAddrOverride = characterOverrideFromConfig({
       ...defaultCharacterConfig(),
-      userAddress: "Brandon",
+      userAddress: "Sam",
       source: "custom",
     });
     const localCustomAddr = buildSystemPrompt(env, "(none)", "en", 1, EVERY_ABILITY, customAddrOverride);
-    expect(localCustomAddr).toContain("on Brandon's screen");
+    expect(localCustomAddr).toContain("on Sam's screen");
     expect(localCustomAddr).not.toContain(`on ${env.userName}'s screen`);
 
     const remoteCustomAddr = buildSystemPrompt(
@@ -966,7 +966,7 @@ describe("S-1: Hardened CompanionStateStore, [rapport] aside, persona.ts, and su
       customAddrOverride,
       { provider: "openai", scope: "cloud", host: "api.openai.com", leavesMachine: true },
     );
-    expect(remoteCustomAddr).toContain("on Brandon's screen");
+    expect(remoteCustomAddr).toContain("on Sam's screen");
     expect(remoteCustomAddr).not.toContain(`on ${env.userName}'s screen`);
 
     // 3. Custom persona card scopes Astra's ship-navigator lore away while preserving core safety rules

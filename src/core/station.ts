@@ -72,6 +72,7 @@ import {
   type StationFederation,
 } from "./federation.ts";
 import type { HouseholdIsolationManager, HouseholdRole } from "./household.ts";
+import { hearOutRequestBody } from "./listenerSecurity.ts";
 import { detectMemoryPoisoning } from "./memory.ts";
 import type { ApprovalCard } from "./missionApproval.ts";
 import {
@@ -796,7 +797,8 @@ const MAX_CAMERA_UPLOAD_BYTES = 4 * 1024 * 1024;
 const MAX_CAMERA_JSON_BYTES = Math.ceil(MAX_CAMERA_UPLOAD_BYTES * 1.4) + 16 * 1024;
 /**
  * How much of a refused request's body is read and thrown away before it is answered, and
- * for how long at most (see `hearOut`): a little more than the largest body taken at all.
+ * for how long at most (see `hearOutRequestBody` in listenerSecurity.ts): a little more than
+ * the largest body taken at all.
  */
 const HEAR_OUT_MAX_BYTES = MAX_CAMERA_JSON_BYTES + 64 * 1024;
 const HEAR_OUT_MAX_MS = 5_000;
@@ -1501,52 +1503,9 @@ function readJson(request: IncomingMessage): Promise<unknown> {
 }
 
 /**
- * Reads what is still arriving of a request's body and throws it away; true once all of it
- * is in. A request is often refused (too long, too many, not signed in) before its body has
- * been read. Hanging up on a caller that is still sending makes the system reset the
- * connection, and on Windows a reset also throws away the answer the caller has not read
- * yet: it saw a reset, not the 413 or 429. So the rest is heard out first, up to
- * `HEAR_OUT_MAX_BYTES` and `HEAR_OUT_MAX_MS`; a body larger than that, or one that has not
- * all arrived by then, is not waited for, and the caller is hung up on after the answer.
- */
-function hearOut(request: IncomingMessage): Promise<boolean> {
-  if (request.complete) return Promise.resolve(true);
-  if (request.destroyed || Number(request.headers["content-length"] ?? 0) > HEAR_OUT_MAX_BYTES) {
-    return Promise.resolve(false);
-  }
-  return new Promise((resolve) => {
-    let heard = 0;
-    let settled = false;
-    const finish = (whole: boolean): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      request.off("data", onData);
-      request.off("end", onEnd);
-      request.off("close", onGone);
-      request.off("error", onGone);
-      if (!whole) request.pause();
-      resolve(whole);
-    };
-    const onData = (chunk: Buffer): void => {
-      heard += chunk.length;
-      if (heard > HEAR_OUT_MAX_BYTES) finish(false);
-    };
-    const onEnd = (): void => finish(true);
-    const onGone = (): void => finish(request.complete);
-    const timer = setTimeout(() => finish(false), HEAR_OUT_MAX_MS);
-    request.on("data", onData);
-    request.once("end", onEnd);
-    request.once("close", onGone);
-    request.once("error", onGone);
-    request.resume();
-  });
-}
-
-/**
  * Answers a request that was refused or failed. The rest of its body is heard out first
- * (see `hearOut`); when it could not all be, the answer says the connection closes, and it
- * is closed once the answer is out.
+ * (see `hearOutRequestBody`); when it could not all be, the answer says the connection
+ * closes, and it is closed once the answer is out.
  */
 async function answerFailure(
   request: IncomingMessage,
@@ -1555,7 +1514,7 @@ async function answerFailure(
 ): Promise<void> {
   const refusal = error instanceof Refusal ? error : null;
   if (!refusal) console.warn("[station] a request failed:", error);
-  const whole = await hearOut(request);
+  const whole = await hearOutRequestBody(request, HEAR_OUT_MAX_BYTES, HEAR_OUT_MAX_MS);
   const status = refusal?.status ?? 500;
   sendJson(
     response,

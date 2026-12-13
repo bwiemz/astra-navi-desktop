@@ -2,7 +2,7 @@
 
 This staging directory contains the cross-OS **WASI 0.2 (`wasm32-wasip2`)** Rust ports of Astra Navi's three flagship companion plugins, built to run identically across **Linux, Windows, and macOS** inside `astra-wasm-host` / Wasmtime with **zero raw `--dir` preopens**, **zero ambient authority**, and **strict fail-closed manifests (`defaultEnabled: false`)**.
 
-> **Important:** `plugins/**` is intentionally untouched (**0 bytes diff**) so all 7 currently shipped Ed25519-signed plugins remain `7/7 PASS` (`npm run verify:plugins`) until Brandon's single coordinated offline Ed25519 release signing pass.
+> **Important:** `plugins/**` is intentionally untouched (**0 bytes diff**) so all 7 currently shipped Ed25519-signed plugins remain `7/7 PASS` (`npm run verify:plugins`) until the release owner's single coordinated offline Ed25519 release signing pass.
 
 ## Staged Flagship Plugins
 

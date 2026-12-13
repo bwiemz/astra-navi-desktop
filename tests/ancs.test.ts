@@ -43,7 +43,7 @@ class VirtualIosAncsPeripheral {
     this.mtuChunkBytes = mtuChunkBytes;
   }
 
-  createTransport(deviceId = "ios-dev-1", deviceName = "Brandon's iPhone"): AncsGattTransport {
+  createTransport(deviceId = "ios-dev-1", deviceName = "Sam's iPhone"): AncsGattTransport {
     return {
       deviceId,
       deviceName,

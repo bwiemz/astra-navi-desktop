@@ -431,7 +431,7 @@ export async function stageWindowsSandboxDirectory(options: {
 }
 
 export interface WindowsSandboxOptions {
-  /** Absolute Windows host path (e.g. `C:\Users\brandon\Projects\AI Chan`) mapped into the Sandbox. */
+  /** Absolute Windows host path (e.g. `C:\Users\you\Projects\AI Chan`) mapped into the Sandbox. */
   repoPath: string;
   /** Keep host files immutable by default so integration tests cannot write outside Sandbox RAM. */
   readOnly?: boolean;

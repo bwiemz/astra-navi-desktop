@@ -24,6 +24,8 @@ import {
   applyHardenedHttpServerTimeouts,
   buildHardenedHttpServerOptions,
   extractBearerToken,
+  hearOutBytesFor,
+  hearOutRequestBody,
   isStrictLoopbackHost,
   normalizeClientIp,
   scrubSecretsRecursive,
@@ -1049,8 +1051,10 @@ export class A2aTransport {
         if (total > this.maxPayloadBytes) {
           done = true;
           cleanup();
-          req.pause();
-          resolveBody({ ok: false, status: 413, error: "A2A payload too large." });
+          // The rest is read and dropped first, so the peer can read the 413 (see the helper).
+          void hearOutRequestBody(req, hearOutBytesFor(this.maxPayloadBytes)).then(() =>
+            resolveBody({ ok: false, status: 413, error: "A2A payload too large." }),
+          );
           return;
         }
         chunks.push(chunk);
