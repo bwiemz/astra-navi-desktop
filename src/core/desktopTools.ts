@@ -51,7 +51,7 @@ import { ShipEars, SHIP_EARS_RATE, trimSilence } from "./shipEars.ts";
 import type { Sight } from "./sight.ts";
 import { describeSomMarks } from "./som.ts";
 import { describeTimeline, type ScreenWatch } from "./watch.ts";
-import { windowRectOf } from "./workPresenceHost.ts";
+import { ownWindowRects, windowRectOf } from "./workPresenceHost.ts";
 import type { WorkTargetKind } from "../shared/workPresence.ts";
 
 /**
@@ -369,6 +369,7 @@ export function createDesktopTools(
                             window: chosen,
                             desktop: { width: layout.width, height: layout.height },
                             controls,
+                            excludeRects: ownWindowRects(layout.windows, ownApps),
                             ...(input.question ? { question: input.question } : {}),
                             signal: host.signal(),
                           });

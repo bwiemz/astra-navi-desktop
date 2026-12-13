@@ -556,9 +556,11 @@ describe("clicking on words she can see", () => {
 
   it("never clicks on her own window, even where it lies over the one she is working in", async () => {
     const { operate, hands, findOnScreen } = rig();
-    // The editor fills the desktop; her window sits on top of its bottom-right corner.
+    // The editor fills the desktop; her window sits on top of its bottom-right corner but is
+    // missing from the listing the spot was masked against (it moved since), so only the look
+    // right before the click, which is never relaxed, can still stop it.
     const wide = { ...kate, x: 0, y: 0, width: 2000, height: 1000 };
-    desk.desktopLayout.mockResolvedValue(layoutOf([wide, hers]));
+    desk.desktopLayout.mockResolvedValue(layoutOf([wide]));
     findOnScreen.mockResolvedValue([{ line: "Allow", x: 0.9, y: 0.8 }]);
     desk.windowAt.mockResolvedValue({
       id: "{me}",
@@ -777,6 +779,87 @@ describe("clicking on words she can see", () => {
     );
     expect(hands.pointer).not.toHaveBeenCalled();
     expect(blind.hands.pointer).not.toHaveBeenCalled();
+  });
+
+  describe("her own window is not something she finds on screen", () => {
+    // Her window over the editor: 400..680 across, 200..630 down.
+    const over = { x: 400, y: 200, width: 280, height: 430 };
+    const herOver = (): WindowDetail => ({ ...hers, ...over });
+    const coverKate = (): void => {
+      desk.desktopLayout.mockResolvedValue(layoutOf([kate, konsole, game, herOver()]));
+    };
+
+    it("skips a spot under her window and clicks the next one", async () => {
+      coverKate();
+      const { operate, hands, findOnScreen } = rig();
+      findOnScreen.mockResolvedValue([
+        { line: "Play now", x: 0.25, y: 0.3 },
+        { line: "Play later", x: 0.15, y: 0.3 },
+      ]);
+      expect(await operate({ action: "click", window: "kate", name: "Play" })).toBe(
+        'Clicked on "Play" in org.kde.kate. Check what changed before the next step.',
+      );
+      expect(hands.pointer).toHaveBeenCalledTimes(1);
+      expect(hands.pointer).toHaveBeenCalledWith(0.15, 0.3, { button: "left", clicks: 1 });
+    });
+
+    it("counts words only under her window as not found", async () => {
+      coverKate();
+      const { operate, hands, findOnScreen } = rig();
+      findOnScreen.mockResolvedValue([{ line: "Play", x: 0.25, y: 0.3 }]);
+      expect(await operate({ action: "click", window: "kate", name: "Play" })).toContain(
+        "is not written anywhere she can see in that window",
+      );
+      expect(hands.pointer).not.toHaveBeenCalled();
+    });
+
+    it("does not click a grounder hit inside her window", async () => {
+      coverKate();
+      const { operate, hands } = rig({
+        sightExtras: {
+          hasVisualGrounder: () => true,
+          groundTargetInWindow: async () => ({
+            grounded: true,
+            coordinate: { normX: 0.25, normY: 0.3 },
+            modelUsed: "test",
+          }),
+        },
+      });
+      hands.controls.mockResolvedValue({ window: "", controls: [], more: 0, text: [] });
+      expect(await operate({ action: "click", window: "kate", name: "Nowhere" })).toContain(
+        "is not written anywhere she can see in that window",
+      );
+      expect(hands.pointer).not.toHaveBeenCalled();
+    });
+
+    it("does not click a numbered mark inside her window", async () => {
+      coverKate();
+      const { operate, hands } = rig();
+      rememberSomMarks(
+        "{kate}",
+        buildSomMarks({
+          window: { x: 100, y: 100, width: 800, height: 600 },
+          desktop: { width: 2000, height: 1000 },
+          controls: [],
+          ocrBoxes: [
+            {
+              text: "Hers",
+              line: "Hers",
+              near: "Hers",
+              left: 350,
+              top: 150,
+              right: 450,
+              bottom: 190,
+              confidence: 0.9,
+            },
+          ],
+        }),
+      );
+      const result = await operate({ action: "click", window: "kate", which: 1 });
+      rememberSomMarks("{kate}", []);
+      expect(result).toContain("Nothing was clicked");
+      expect(hands.pointer).not.toHaveBeenCalled();
+    });
   });
 });
 

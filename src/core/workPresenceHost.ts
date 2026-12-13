@@ -149,6 +149,16 @@ export function windowRectOf(w: PresenceRect): PresenceRect {
   return { x: w.x, y: w.y, width: w.width, height: w.height };
 }
 
+/** The boxes of her own windows (matched by app, as everywhere): geometry only, no titles. */
+export function ownWindowRects(
+  windows: readonly WindowDetail[],
+  ownApps: readonly string[],
+): PresenceRect[] {
+  return windows
+    .filter((w) => ownApps.some((own) => own.toLowerCase() === w.app.toLowerCase()))
+    .map(windowRectOf);
+}
+
 /**
  * A control's box, but only when its centre lies inside the window. Some toolkits still report
  * boxes relative to the window; such a box would send her to the wrong place, so it is dropped.

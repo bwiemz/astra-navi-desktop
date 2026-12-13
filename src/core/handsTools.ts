@@ -37,7 +37,7 @@ import {
   type OperateInput,
 } from "./operateRules.ts";
 import { TOOLS } from "./permissions.ts";
-import { rectInsideWindow, windowRectOf } from "./workPresenceHost.ts";
+import { ownWindowRects, rectInsideWindow, windowRectOf } from "./workPresenceHost.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
 import { assertSafeDesktopDispatch, matchControlExact } from "./platform/safety.ts";
 import {
@@ -198,6 +198,13 @@ export function createHandsTools(
     layout: DesktopLayout,
   ): Promise<string> => {
     const phrase = (step.name ?? "").trim();
+    // Her own windows are not part of what she finds: neither words nor marks on them count.
+    const hers = ownWindowRects(layout.windows, ownApps);
+    const overHers = (x: number, y: number): boolean =>
+      hers.some(
+        (rect) =>
+          x >= rect.x && x <= rect.x + rect.width && y >= rect.y && y <= rect.y + rect.height,
+      );
     if (step.which !== undefined && !lastSpots) {
       const mark = somMark(target.id, step.which);
       if (mark) {
@@ -219,11 +226,14 @@ export function createHandsTools(
           );
           return `Nothing was clicked: target [${mark.id}] is "${riskText}", which may be hard to undo. ${tail}`;
         }
+        const x = mark.center.x * layout.width;
+        const y = mark.center.y * layout.height;
+        if (overHers(x, y)) {
+          return `Nothing was clicked: target [${mark.id}] is on her own window, not on ${target.app}. Call look_at_screen again before clicking.`;
+        }
         if (!(await bringForward(target))) {
           return "Nothing was clicked: that window could not be brought to the front.";
         }
-        const x = mark.center.x * layout.width;
-        const y = mark.center.y * layout.height;
         // Shown before the safety look below, so the look stays right before the click.
         await showAt("pointer", target, { clickPoint: { x, y } });
         const under = rehearsing()
@@ -267,7 +277,8 @@ export function createHandsTools(
         x >= target.x &&
         x < target.x + target.width &&
         y >= target.y &&
-        y < target.y + target.height
+        y < target.y + target.height &&
+        !overHers(x, y)
       );
     };
     // The screen is read afresh every time, even when she is picking from a list she was
@@ -316,7 +327,13 @@ export function createHandsTools(
         if (grounded.outsideTextTainted) {
           host.noteOutsideText();
         }
-        if (grounded.grounded && grounded.coordinate) {
+        const groundedOnHers = grounded.coordinate
+          ? overHers(
+              grounded.coordinate.normX * layout.width,
+              grounded.coordinate.normY * layout.height,
+            )
+          : false;
+        if (grounded.grounded && grounded.coordinate && !groundedOnHers) {
           if (isRiskyName(phrase)) {
             host.noteOutsideText();
           }
