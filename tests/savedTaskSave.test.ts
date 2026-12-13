@@ -1102,9 +1102,28 @@ describe("save_task: blanks inside commands (I2, M-c)", () => {
     ["perl -E 'say 1' '{{folder}}'", "perl -E"],
     ["ruby -e 'p 1' '{{folder}}'", "ruby -e"],
     ["node -e 'console.log(1)' '{{folder}}'", "node -e"],
+    // Code glued to its flag, versioned names, and a shell reading its script from stdin (F1).
+    ["perl -e'exec \"du -sh $ARGV[0]\"' '{{folder}}'", "perl -e"],
+    ["python3 -c'import os,sys; os.system(\"du -sh \"+sys.argv[1])' '{{folder}}'", "python3 -c"],
+    ["ruby -e'system \"du -sh \"+ARGV[0]' '{{folder}}'", "ruby -e"],
+    [
+      "node --eval='require(\"child_process\").execSync(\"du -sh \"+process.argv[1])' '{{folder}}'",
+      "node --eval",
+    ],
+    ["python3.12 -c 'print(1)' '{{folder}}'", "python3.12 -c"],
+    ["pypy3 -c 'print(1)' '{{folder}}'", "pypy3 -c"],
+    ["nodejs -e '1' '{{folder}}'", "nodejs -e"],
+    ["echo 'du -sh $1' | sh -s '{{folder}}'", "sh -s"],
   ])("refuses a blank in %s", (command, word) => {
     expect(reasonOn(local(command), false)).toBe(runsAnother(word));
     expect(reasonOn(remote(command), false)).toBe(runsAnother(word));
+  });
+
+  it("refuses node with -p after its script, a known false positive (F1)", () => {
+    // Stopping the scan at the first plain word would let `python3 -W x -c …` through.
+    expect(reasonOn(local("node '{{folder}}'/server.js -p 3000"), false)).toBe(
+      runsAnother("node -p"),
+    );
   });
 
   it("refuses ksh -c with the blank inside double quotes, by the quote rule that comes first", () => {

@@ -168,15 +168,24 @@ const SHELLS: ReadonlySet<string> = new Set([
   "csh",
   "tcsh",
 ]);
-/** Interpreters that run code handed to them as an argument, by the word that hands it over. */
+/**
+ * Interpreters that run code handed to them as an argument, by family (see `programFamily`),
+ * and the start of the word that hands it over. The code may be glued on (`-e'…'`,
+ * `--eval=…`), so only the start is matched, and only as far as the flag: that much is named
+ * in a refusal, never the code.
+ */
 const RUNS_CODE: ReadonlyMap<string, RegExp> = new Map([
-  ["python", /^-[A-Za-z]*c[A-Za-z]*$/],
-  ["python2", /^-[A-Za-z]*c[A-Za-z]*$/],
-  ["python3", /^-[A-Za-z]*c[A-Za-z]*$/],
-  ["perl", /^-[A-Za-z]*[eE][A-Za-z]*$/],
-  ["ruby", /^-[A-Za-z]*[eE][A-Za-z]*$/],
-  ["node", /^(?:-[A-Za-z]*[eE][A-Za-z]*|--eval|--print|-p)$/],
+  ["python", /^-[A-Za-z]*?c/],
+  ["pypy", /^-[A-Za-z]*?c/],
+  ["perl", /^-[A-Za-z]*?[eE]/],
+  ["ruby", /^-[A-Za-z]*?[eE]/],
+  ["node", /^(?:-[A-Za-z]*?[eEp]|--eval(?==|$)|--print(?==|$))/],
 ]);
+/** A program's family: its name without a version (`python3.12`, `pypy3`), and `nodejs` as `node`. */
+function programFamily(program: string): string {
+  const family = /^([A-Za-z]+?)\d+(?:\.\d+)*$/.exec(program)?.[1] ?? program;
+  return family === "nodejs" ? "node" : family;
+}
 /** `find` actions that run a program on what it found. */
 const FIND_RUNS: ReadonlySet<string> = new Set(["-exec", "-execdir", "-ok", "-okdir"]);
 /**
@@ -292,9 +301,16 @@ function commandThatRunsAnother(command: string): string | null {
     if (program === "su") return rest.some(runsText) ? "su -c" : "su";
     if (RUNS_ANOTHER.has(program)) return program;
     if (SHELLS.has(program) && rest.some(runsText)) return `${program} -c`;
-    const codeFlag = RUNS_CODE.get(program);
-    const code = codeFlag === undefined ? undefined : rest.find((w) => codeFlag.test(w));
-    if (code !== undefined) return `${program} ${code}`;
+    // `-s`: the shell reads its script from its input (`echo '…' | sh -s '{{x}}'`).
+    if (SHELLS.has(program) && rest.some((w) => /^-[A-Za-z]*s[A-Za-z]*$/.test(w))) {
+      return `${program} -s`;
+    }
+    const codeFlag = RUNS_CODE.get(programFamily(program));
+    const flag =
+      codeFlag === undefined
+        ? undefined
+        : rest.map((w) => codeFlag.exec(w)?.[0]).find((f) => f !== undefined);
+    if (flag !== undefined) return `${program} ${flag}`;
     if (program === "find") {
       const action = rest.find((w) => FIND_RUNS.has(w));
       if (action !== undefined) return `find ${action}`;
