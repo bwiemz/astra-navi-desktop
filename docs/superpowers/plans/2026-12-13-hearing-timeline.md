@@ -27,7 +27,7 @@ Turn X-Ray reads the recorder instead of the daemon's fast-command telemetry.
 - **UI:** use the `theme.css` tokens `--holo`, `--hull` and `--font-code` (for numbers), and no all-caps labels.
 - **Formatting:** Prettier on our own lines only, never a whole-file `--write` on a file that was unformatted on `next`.
 - **New modules:** must be reachable from a production entrypoint (`tests/noUnreferencedModules.test.ts`).
-- **README:** regenerate the counts with `node scripts/check-doc-counts.mjs --write` after adding test files.
+- **README:** every task that adds a test file regenerates the counts in its own commit with `node scripts/check-doc-counts.mjs --write` (pre-flight ruling P2). Only `noUnreferencedModules` may be red between tasks, until Task 5 wires the module in.
 
 ## Review Focus
 
@@ -53,9 +53,10 @@ Turn X-Ray reads the recorder instead of the daemon's fast-command telemetry.
   - `HearingTurn { seq; route: "voice" | "fast"; base: "speech-end" | "transcript"; startedAt; marks: Partial<Record<HearingMoment, number>>; interruptions; heardAfterMs?; heardFrom?: "answerStarted" | "answerScheduled" | "firstCue"; waitedOnHim?: boolean }`
   - `heardAfter(marks): { ms: number; from: … } | undefined`
 - Produces, in `src/main/hearingTimeline.ts`:
-  - `export interface HearingTimeline { begin(o: { speechEndAt?: number }): void; setRoute(r: "fast"): void; mark(m: Exclude<HearingMoment, "firstResult">, at: number): void; interrupted(at: number): void; silent(at: number): void; waited(): void; attachTrace(t: Pick<TurnTrace, "at" | "calls">): void; latest(): HearingTurn | undefined; recent(n: number): HearingTurn[]; transcriptAt(): number | undefined }`
+  - `export interface HearingTimeline { begin(o: { speechEndAt?: number }): void; setRoute(r: "fast"): void; mark(m: Exclude<HearingMoment, "firstResult">, at: number): void; interrupted(at: number): void; silent(at: number): void; waited(): void; attachTrace(t: HearingTraceInput): void; latest(): HearingTurn | undefined; recent(n: number): HearingTurn[]; transcriptAt(): number | undefined }`
   - `export function createHearingTimeline(o?: { now?: () => number; capacity?: number }): HearingTimeline`
   - The values: capacity 50, idle close 120_000 ms, silence window 10_000 ms.
+  - `export interface HearingTraceInput { at: string; spoken: boolean; away?: boolean; calls: readonly { outcome: string; asked: boolean; endedAt?: number }[] }`. This is structural, so Task 1 doesn't depend on Task 2's field, and a `TurnTrace` fits it once Task 2 lands. Only `spoken && !away` traces are joined, so a typed turn or a phone turn is never joined to a spoken record (pre-flight ruling P1).
 
 - [ ] **Step 1: Write the failing tests** in `tests/hearingTimeline.test.ts`, with an injected `now`:
   - `"marks are ms after the end of his speech, and the first value wins"`:
@@ -81,6 +82,7 @@ Turn X-Ray reads the recorder instead of the daemon's fast-command telemetry.
   - `"attachTrace sets waitedOnHim when a call up to the first result asked him"`.
   - `"waited() flags the open turn, and does nothing with no open turn"`. This covers asks that write no trace record: saved-task `workflow:` re-runs aren't `guarded()` (f7dfc8, G3).
   - `"a trace matching no turn is ignored"`.
+  - `"a typed or away trace is never joined"` (`spoken: false`; `away: true`).
 - [ ] **Step 2: Run the tests to verify they fail.** Run `npx vitest run tests/hearingTimeline.test.ts`. Expected: FAIL, because the modules don't exist.
 - [ ] **Step 3: Implement both files to the interfaces above.**
   - The ring is an array trimmed from the front.
@@ -190,7 +192,7 @@ Turn X-Ray reads the recorder instead of the daemon's fast-command telemetry.
 - Modify: `src/main/settingsHandlers/companionSoulIpc.ts` (L725-761):
   - remove the firstWord + tts fallback;
   - fill `heardFrom` and `recentHearing` from a new dep `hearing?: () => { latest; recent }`;
-  - set `firstTextMs` from the latest trace's `ms.firstWord` only when that trace joined no spoken turn (a typed turn).
+  - set `firstTextMs` from the latest trace's `ms.firstWord` only when that trace has `spoken === false` (a typed turn, P1).
 - Modify: `src/main/settingsIpc.ts` (L358, L2397): pass the new dep through.
 - Modify: `src/main/index.ts`: supply the `hearing` dep (one line beside `latestTtfaMs`).
 - Modify: `src/renderer/src/settings/turnXrayPanel.ts`:
