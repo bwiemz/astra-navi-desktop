@@ -217,3 +217,14 @@ export function classifyNoteProvenance(
     ? "owner_direct"
     : "agent_inferred";
 }
+
+/**
+ * The part of a message that is his own: outside text that rides along with it (an element he
+ * pointed at on screen, what she was saying aloud when he cut in) is taken out.
+ */
+export function ownerWordsOf(text: string): string {
+  return text
+    .replace(/<pointed_element\b[^>]*>[\s\S]*?<\/pointed_element>/gi, " ")
+    .replace(/^\s*\[Interrupted mid-sentence[^\n]*\]\s*\n?/i, "")
+    .trim();
+}

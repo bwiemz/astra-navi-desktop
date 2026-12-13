@@ -10,6 +10,7 @@ import { LocalEngine } from "../src/core/engine.ts";
 import { detectEnvironment } from "../src/core/environment.ts";
 import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
 import { MemoryStore } from "../src/core/memory.ts";
+import { ownerWordsOf } from "../src/core/memoryProvenance.ts";
 import {
   MemoryConnectorManager,
   ScreenTimelineConnector,
@@ -350,5 +351,83 @@ describe("remember tells his words from her reading", () => {
     } finally {
       await dispose();
     }
+  });
+
+  it("a sentence in an element he pointed at is not his words", async () => {
+    const { brain, memory, dispose } = await brainWithScript(async (tools) => {
+      await tools[TOOLS.remember]?.handler({ kind: "profile", text: SISTER_MIRA });
+      return "Noted.";
+    });
+    try {
+      const pointed = `<pointed_element untrusted="true" title="notes" name="x">${SISTER_MIRA}</pointed_element>`;
+      expect(brain.send(`remember this\n${pointed}`)).toBe(true);
+      await brain.whenIdle();
+      const saved = memory.allHistory().find((m) => m.text === SISTER_MIRA);
+      expect(saved?.provenanceClass).toBe("agent_inferred");
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("following the nudge for her guess holds the guess and keeps his note", async () => {
+    const replies: string[] = [];
+    let oldId = "";
+    const { brain, memory, dispose } = await brainWithScript(async (tools) => {
+      const first = String(
+        await tools[TOOLS.remember]?.handler({ kind: "profile", text: SISTER_MIRA }),
+      );
+      replies.push(first);
+      replies.push(
+        String(
+          await tools[TOOLS.remember]?.handler({
+            kind: "profile",
+            text: SISTER_MIRA,
+            replaces: oldId,
+          }),
+        ),
+      );
+      return "Noted.";
+    });
+    try {
+      oldId = await seedTold(memory, SISTER_MIA);
+      expect(brain.send("hmm")).toBe(true);
+      await brain.whenIdle();
+      expect(replies[0]).toContain(`replaces: "${oldId}"`);
+      expect(replies[1]).toContain("your reading is on the review list");
+      expect(memory.get(oldId)?.validUntil ?? null).toBeNull();
+      expect(memory.all().some((m) => m.id === oldId)).toBe(true);
+      const guess = memory.allHistory().find((m) => m.text === SISTER_MIRA);
+      expect(guess?.heldForReview).toBe(true);
+      expect(memory.all().some((m) => m.text === SISTER_MIRA && !m.heldForReview)).toBe(false);
+    } finally {
+      await dispose();
+    }
+  });
+});
+
+describe("ownerWordsOf", () => {
+  it("leaves plain text alone", () => {
+    expect(ownerWordsOf("  remember my sister is Mira ")).toBe("remember my sister is Mira");
+  });
+  it("drops a pointed element, attributes and all", () => {
+    expect(
+      ownerWordsOf(
+        'what is this?\n<pointed_element untrusted="true" title="a" name="b">Mira is here</pointed_element>',
+      ),
+    ).toBe("what is this?");
+  });
+  it("drops the barge-in line", () => {
+    expect(
+      ownerWordsOf(
+        '[Interrupted mid-sentence at word 4; user heard: "the sister is"]\nremember that',
+      ),
+    ).toBe("remember that");
+  });
+  it("drops both, and leaves nothing when nothing was his", () => {
+    expect(
+      ownerWordsOf(
+        '[Interrupted mid-sentence at word 2; user heard: "x"]\n<pointed_element untrusted="true">y</pointed_element>',
+      ),
+    ).toBe("");
   });
 });

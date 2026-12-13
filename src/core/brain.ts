@@ -71,7 +71,7 @@ import {
   type MemoryStore,
   type ProvenanceClass,
 } from "./memory.ts";
-import { OWNER_MESSAGES_KEPT } from "./memoryProvenance.ts";
+import { OWNER_MESSAGES_KEPT, ownerWordsOf } from "./memoryProvenance.ts";
 import type { MemoryConnectorManager } from "./memoryConnectors/index.ts";
 import { EscalationRefusedError } from "./cascade.ts";
 import { MoodStream } from "./moodStream.ts";
@@ -2076,12 +2076,16 @@ export class Brain {
       !message.correction &&
       !message.lookup &&
       !message.emptyRetry &&
-      !message.omniAudio
+      !message.omniAudio &&
+      // A queued background job's text is written by a planner, not said by him.
+      message.taskId?.startsWith("queue:") !== true
     ) {
-      this.ownerWordsThisConversation = [
-        ...this.ownerWordsThisConversation,
-        message.text,
-      ].slice(-OWNER_MESSAGES_KEPT);
+      const ownWords = ownerWordsOf(message.text);
+      if (ownWords.length > 0) {
+        this.ownerWordsThisConversation = [...this.ownerWordsThisConversation, ownWords].slice(
+          -OWNER_MESSAGES_KEPT,
+        );
+      }
     }
     this.toolsDone = 0;
     this.turnRefused = false;

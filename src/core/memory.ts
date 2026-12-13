@@ -2810,9 +2810,19 @@ export class MemoryStore {
     // sweep of orphaned holds must not read that gap as "nothing left to wait for".
     this.holdsInFlight += 1;
     try {
-      const { memory } = await this.save({ ...input, heldForReview: true });
+      const { memory, merged } = await this.save({ ...input, heldForReview: true });
+      if (merged && !isHeldForReview(memory)) {
+        // The guess matched a note already on file. His own (or a pinned) note is left as it
+        // is, neither held nor flagged; the caller can tell by the note it gets back.
+        if (isProtectedNote(memory)) return memory;
+        const stored = this.memories.find((m) => m.id === memory.id);
+        if (stored) {
+          stored.heldForReview = true;
+          await this.persist();
+        }
+      }
       await this.flagForReview([conflictsWithId, memory.id], "inferred_vs_owner");
-      return memory;
+      return this.memories.find((m) => m.id === memory.id) ?? memory;
     } finally {
       this.holdsInFlight -= 1;
     }
@@ -2853,6 +2863,8 @@ export class MemoryStore {
         { ...input, namespace: input.namespace ?? old.namespace },
         oldId,
       );
+      // A guess that merged into a note of his own is not held: that note already says it.
+      if (!isHeldForReview(held)) return { outcome: "refused", reason: "same" };
       return { outcome: "held", memory: held, keptId: oldId };
     }
     const { memory } = await this.save({ ...input, namespace: input.namespace ?? old.namespace });
