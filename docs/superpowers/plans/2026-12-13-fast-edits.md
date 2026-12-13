@@ -23,8 +23,9 @@ gains `move` and lists voice timers.
 - **Window: `FOLLOW_UP_WINDOW_MS = 60_000`,** for a binding and for an open question alike. Expiry is checked at read time
   against the injected `now`. The memory starts no timers.
 - **Tests step the clock** (59 s binds, 61 s does not). They await the handler's promise and use no real sleeps and no
-  `vi.waitFor`. Reminder schedule tests use fake timers or a scheduler seam and await `flush()` (and the catch-up save)
-  before `rm`.
+  `vi.waitFor`. Reminder tests never await a real save while `setTimeout` is faked (G16 F1: the durable writer's
+  Windows retry sleeps on `setTimeout`, so it would hang at the test limit). Tests that need firing use the injected
+  writer; tests that read the real file use real timers. Every test awaits `flush()` before `rm`.
 - **Bind by id.** A gone id binds nothing and never falls through to another timer. Ordinals count only the timers she
   spoke (at most 4).
 - **Edit markers:** "make that …", "make it …", "actually …", "change it to …", "… instead", "no, …". After the
@@ -200,8 +201,9 @@ timer")`, each test with `const followUps = new FastFollowUps({ now: () => clock
     false. "no, cancel it" → not a replace (it parses or misses as today, and never changes the length).
   - `"binds at 59 s and not at 61 s"`: step `clock.now`.
   - `"a timer that fired is not running any more"`: "set a 30 second timer for pasta" and a 10-minute tea timer.
-    Step 31 s (the binding is still live), then "make that 45" → "The pasta timer isn't running any more."; the tea
-    timer is untouched.
+    Step 31 s (the binding is still live) and assert pasta is gone from `listActive()`, then "make that 45" → "The
+    pasta timer isn't running any more."; the tea timer is untouched. (The `listActive()` check proves the gone-id
+    path, not one that merely looks the same; G16.)
   - `"unclear and out of range change nothing"`: "make that 900" after 10 minutes → `UNCLEAR_CORRECTION_REPLY`. "make
     that 30 hours" → the range refusal "Timers can run from 1 second to 24 hours, so I left your timers as they were.".
   - `"after an extend, a bare edit fixes the amount added"`: set 20 minutes, "add 5 minutes to the pasta timer" (25
@@ -210,10 +212,14 @@ timer")`, each test with `const followUps = new FastFollowUps({ now: () => clock
   - `"N more extends the bound timer"` (Review Focus 3): "make that five more" → 5 minutes added, not replaced.
   - `"give it 5 more minutes goes to the bound timer when several run"`: two timers, the second just set → it extends
     the second, with no question.
-  - `"her own lines never bind"`: with a live binding, feed each of her timer reply lines back as his words ("Timer set
-    for 10 minutes.", "Changed the pasta timer to 15 minutes.", "Added 10 minutes to the pasta timer, not 5. 30 minutes
-    left.", "The pasta timer isn't running any more.", "I couldn't tell which time you meant, so I didn't change
-    anything. Please say it again.") → each `matched` false or not a timer change.
+  - `"her own lines never bind"`: once with a live binding and once with an open timer question, assert
+    `followUps.read(line, timers) === null` for each of her lines: "Timer set for 10 minutes.", "Changed the pasta
+    timer to 15 minutes.", "Added 10 minutes to the pasta timer, not 5. 30 minutes left.", "The pasta timer isn't
+    running any more.", "I couldn't tell which time you meant, so I didn't change anything. Please say it again.",
+    "Timers can run from 1 second to 24 hours, so I left your timers as they were.", "Okay, I left them as they
+    are." and "Okay, I'm still watching them.". Assert on `read()`, not on the whole handler: "Timer set for 10
+    minutes." already parses as an explicit set on next (the echo follow-up 3a98d3 takes after 8B-2), which is not
+    this task's to change. (G16.)
   - `"what binds and what clears"`: set one → bound. `set_many`, cancel, undo and stop → cleared. Status ("how long is
     left on the timer") → still bound. A dry run of a bare edit replies "[Dry-run preview] Would change the pasta timer
     to 15 minutes." and leaves the memory as it was.
@@ -318,15 +324,20 @@ pasta", { source: "phone" })`, then `chat.send { text: "make that fifteen", spok
     → a following spoken "make that fifteen" is not a fast answer. With `dryRun: true` on the typed turn → it still
     binds.
   - `"a phone message to the brain clears the memory"`: via `onAwayMessage`.
-  - `"a brain-started turn does not clear it"`: a reminder firing (`initiative`) between the set and the edit → still
-    binds.
+  - `"a brain-started turn does not clear it"`: between the set and the edit, start a brain turn directly through the
+    entry a firing reminder uses (its `onDue` callback, or the brain's own proactive send) and await that promise,
+    then assert the binding is still live and "make that fifteen" binds. Do not go through `Initiative`'s drain
+    (`MIN_GAP_MS` 20 s plus `whenIdle`, the #77 flake path) and do not use `vi.waitFor`. (G16 F2.)
   - `"locked: the daemon treats a bound edit like the explicit one"`: with `isScreenLocked` true, a PC-source
     `handleFastVoiceUtterance("make that fifteen")` and `("change my timer to 15 minutes")` both refuse ("Cannot use
     timers while the screen is locked."). From `source: "phone"` both are carried out (PR #36's phone rule).
 - [ ] **Step 2: Run** `npx vitest run tests/fastEditsDaemon.test.ts`. Expected: FAIL.
 - [ ] **Step 3: Implement** the wiring above. Keep the ctx line apart from any self-repair hook (merge order with
-      feat/self-repair). Self-repair is not on next. If it is when this runs, add a test that a failed bound edit sends
-      no repair hint; otherwise note it in the report for the merge.
+      feat/self-repair). If self-repair is on next when this runs, add
+      `"a failed bound edit starts no repair"`: for a gone timer, an out-of-range edit and an unclear "which one?"
+      answer, no listener given to `voiceAudio.repair.onError(...)` is called and the subsystem's `RepairHintSink.hint`
+      receives nothing (a spy on each). If it is not, say so in the report; whichever of 8B-2 and self-repair lands
+      second writes it (G16, f7dfc8).
 - [ ] **Step 4: Run** the new file, `tests/chatHoldHandlers.test.ts`, `tests/attachedInterruptionHold.test.ts`,
       `tests/noUnreferencedModules.test.ts` and `tests/p3ArchitectureBoundaries.test.ts`, plus typecheck. Expected:
       PASS; runtime.ts ≤ 5,500.
@@ -366,7 +377,8 @@ pasta", { source: "phone" })`, then `chat.send { text: "make that fifteen", spok
     `onSpokenSend` unchanged.
 - [ ] **Step 2: Run** the file. Expected: FAIL.
 - [ ] **Step 3: Implement** the wiring. With the parsed fallback, the existing lock gate (~1388), `blockedMutation`
-      (~1456) and step 7 (~1454) see the bound form unchanged.
+      (~1456) and step 7 (~1454) see the bound form unchanged. If self-repair is on next, add the embedded side of
+      Task 4's no-repair test: a failed bound edit does not call voiceControl's `deps.onRepairHint`.
 - [ ] **Step 4: Run** the new file, `tests/hearingVoiceControl.test.ts`, `tests/voiceStopAfterBargeIn.test.ts` and
       `tests/pr22VoiceDelegation.test.ts`, plus typecheck. Expected: PASS.
 - [ ] **Step 5: Commit** `feat(8b-2): embedded voice reads the same memory, behind the same gates`.
@@ -403,8 +415,11 @@ pasta", { source: "phone" })`, then `chat.send { text: "make that fifteen", spok
   - constructor options (~168) gain `now?: () => number`, used in `fire()`, `schedule()` and `add()`;
   - `reschedule`;
   - `settleWhen` takes an optional tool word for its problem text.
-- Test: `tests/reminderReschedule.test.ts` (new; doc-counts `--write`). Use the fake-timer pattern of
-  tests/ship.test.ts ~216-295.
+  - constructor options also gain `write?: (payload: string) => Promise<void>`, the save seam; the default writes the
+    file (sealed or plain) as `persist()` does today. Tests inject it; nothing in src passes it.
+- Test: `tests/reminderReschedule.test.ts` (new; doc-counts `--write`). Firing tests follow the fake-timer pattern of
+  tests/ship.test.ts ~216-295 but with the injected writer, never the real one (G16 F1). In `afterEach`,
+  `vi.useRealTimers()` comes before `flush()`, as ship.test.ts does.
 
 **Interfaces:**
 
@@ -412,7 +427,8 @@ pasta", { source: "phone" })`, then `chat.send { text: "make that fifteen", spok
 
 ```ts
 constructor(file: string, onDue: (reminder: Reminder, lateByMs: number) => void,
-            options?: { encryptedStore?: EncryptedStore; now?: () => number });
+            options?: { encryptedStore?: EncryptedStore; now?: () => number;
+                        write?: (payload: string) => Promise<void> });
 reschedule(id: string, change: { due?: Date; text?: string }):
   Promise<{ ok: true; reminder: Reminder } | { ok: false; reason: "not-found" | "not-saved" }>;
 now(): Date; // the store's clock, for callers that settle a time
@@ -423,14 +439,21 @@ export function settleWhen(when: WhenInput & { daily?: boolean }, now: Date,
 - [ ] **Step 1: Write the failing tests:**
   - `"reschedule keeps the id, createdAt and what isn't changed"`: blank `text` keeps the old text; `daily` is
     untouched.
-  - `"a moved reminder fires at its new time"`: move earlier than the next 30 s check → it fires on time (the
-    `schedule()` re-arm), with `advanceTimersByTimeAsync`.
-  - `"not saved means not moved"`: make `persist` fail once (an unwritable path or an injected writer) → `{ ok: false,
-reason: "not-saved" }`, the old due time is back, and a catch-up save follows. Await `flush()`. If the reminder
-    fired during the write, it is not resurrected.
+  - `"a moved reminder fires at its new time"`: with the injected writer and fake timers, move earlier than the next
+    30 s check → it fires on time (the `schedule()` re-arm), with `advanceTimersByTimeAsync`.
+  - `"not saved means not moved"`: an injected writer that rejects once (never an unwritable path: chmod does nothing
+    on Windows or for root, so the test would pass without testing anything) → `{ ok: false, reason: "not-saved" }`
+    and the old due time is back. The catch-up save is queued before `reschedule` resolves, so after `await
+store.reschedule(…); await store.flush()` the writer holds no pending call and has been called for the catch-up
+    (adbb97 (b): a save queued after the caller's `flush()` is #87's ENOTEMPTY race).
+  - `"fired during the write is not resurrected"`: hold the injected writer on a deferred; while the reschedule's
+    write is pending, advance the fake clock past the new due time (it fires and the one-off is gone), then reject
+    the write → `not-saved`, and the reminder is not put back. (adbb97 (a): the only deterministic way.)
   - `"a fired one-off is not found"`.
   - `"the file stays version 1"`: read the JSON → `version` 1.
   - `"one injected clock"`: `now` drives `createdAt` and firing.
+  - Tests that read the real file ("keeps the id", "version 1", "a fired one-off is not found") use the injected
+    `now` with real timers and no fakes at all (G16 F1).
   - `"settleWhen names move when asked"`: the mismatch problem with `"move"` says "Nothing was moved" and does not
     contain "set_reminder". The default keeps today's text (tests/watchDeadline.test.ts unchanged).
 - [ ] **Step 2: Run.** Expected: FAIL.

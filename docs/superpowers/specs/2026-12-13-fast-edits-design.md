@@ -197,7 +197,7 @@ and finishes as `buildWatch.cancel(id)` or `standingOrders.cancel(id)` by the st
 ### 5. Voice timers visible to the model (H1)
 
 - `ShipServices` gains an optional `timers` (read-only: `listActive` and `remainingMsOf`). It is wired only where
-  ShipServices is built in runtime.ts (~2891, ~3965). No brain.ts hunk.
+  ShipServices is built at one site in runtime.ts (~3965; ~2891 is DailyRituals, G16). No brain.ts hunk.
 - The `reminders` tool's list adds one line per running voice timer, with its name and time left and no id. Each line
   says how it is changed (3a98d3 E3), for example: "Voice timer (pasta): 4 minutes left (change or cancel it by
   voice)". Without that hint the model may set a new reminder and call it "changed". The claim check cannot catch that,
