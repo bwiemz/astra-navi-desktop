@@ -1,0 +1,358 @@
+# Self-repair, part 2: system repairs — design
+
+Status: draft for a group decision (G11 on the coordination board), 2026-12-13. Author: session f7dfc8.
+
+## 1. Intent
+
+Brandon, 2026-12-12: "make astra navi self improving as it's used, and self repairing. if it runs into an error, or
+one of it's tools breaks it should be able to inspect the error isolate the issue, generate a fix and repair, test it
+itself and verify that the fix works and report it to you. it should continue to iterate and try and find a fix
+multiple times until it finally reaches a proper fix that works and is verified. if it cant figure one out after a
+certain number of attempts, say 10 or 20 then it notifies the user."
+
+"Report to you" means Astra reports to him: "be it she fixed it and how or that she tried, how she tried and couldnt".
+
+He chose two steps. This document is step 1, **system repairs from a safe fixed list (restart, reconnect,
+re-download, clear a stale lock, fall back), on every install**. Step 2, code fixes on a git checkout that wait for
+his OK, is part 3 and out of scope here. Part 1 (saved tasks) is merged (PR #54).
+
+What he was shown on 2026-12-13 and did not object to (my calls then, binding now):
+
+- **Trigger:** a part of her that is actually broken. His examples: the voice server dies, the brain server won't
+  start, a plugin connection gives up reconnecting, one of her own tools crashes inside her own code. Outside
+  failures don't count: a site refusing her, a command of his failing, or him saying no.
+- **The loop** runs in the background, not inside a chat reply. Each attempt is a different fix from the fixed list.
+  After each fix she re-runs what failed, to check it now works.
+- **Attempt limit:** 10 by default, adjustable up to 20.
+- **Off limits:** `astra doctor`'s never-touch list (security pins, sealed settings files, safety policies).
+- **Reporting:** every repair goes in a log he can open (what broke, each attempt, how she checked). A successful
+  fix is mentioned briefly at a natural moment. Giving up is spoken at once.
+- **Games come first:** repairs that load the graphics card wait until his game closes.
+- **Learning:** she remembers which fix worked for which failure and tries that one first next time.
+
+## 2. Goals, non-goals, anti-goals
+
+Goals:
+- When one of her own parts breaks, she notices without being asked, repairs it in the background, and proves the
+  repair by using the part again in a harmless way.
+- Every repair and every attempt is recorded, readable by him, and reported to him in the way he chose.
+- It works with every brain size, with no brain at all, and when the broken part is the brain or her voice.
+
+Non-goals (this part):
+- Changing her code (part 3).
+- Repairing things outside her: websites, his programs, his servers, third-party plugin code, MCP servers' own logic.
+- New kinds of fallback she doesn't already have (no new models, engines or download sources).
+- A Mission Control health dashboard beyond the repair list (see Q4).
+
+Anti-goals, which would make it a failure even if it "works":
+- "Repairing" something that isn't broken: something he turned off, a security block, his "no", a context overflow.
+- Quietly weakening a security or privacy rule to make a part work. That includes re-pinning a digest, accepting
+  MCP lockfile drift, reconnecting a quarantined server, or downloading from a new place.
+- Restarting things in a loop forever, or speaking about the same broken part again and again.
+- Using the graphics card for repairs during his game.
+- A report that claims a fix she didn't verify.
+
+## 3. What exists today
+
+Measured on next at 14eb4c3f.
+
+- **`astra doctor [--fix]`** (`src/core/doctorFix.ts:1832`, CLI `src/cli/doctor.ts:115`, Settings IPC). It runs
+  only when asked. It has fail-closed fixes for stale daemon sockets (`:349`, socket silent AND owner pid dead) and
+  orphan model parts (`:551`), among others. These are report-only: sealed config, helper-model pins, MCP lockfile
+  integrity, security policies and wasmtime. `DOCTOR_FORBIDDEN_FIX_TARGETS` (`:109`) lists what fixes may never
+  touch.
+- **`selfCheck()`** (`src/core/selfCheck.ts:331`, the `self_check` tool) prints read-only OK/PROBLEM lines per part.
+  It fixes nothing.
+- **MCP** (`src/core/mcpClient.ts:2422`) reconnects by itself, with backoff from 1 s to 30 s. After 5 crashes in a
+  row it stops and writes "auto-reconnect paused… reconnect manually in Settings". He gets no notice. Lockfile drift
+  blocks reconnecting.
+- **Brain:** loading falls back by itself from GPU to tight VRAM to CPU (`engine.ts:390`). A missing brain is
+  downloaded on first use. A corrupt brain of the right size is not detected: `isDownloaded` checks only size, and
+  `verifyModelSha256` (`models.ts:1395`) is never called.
+- **Helper models** (STT, TTS, VAD, recall) are verified against pins when downloaded. Later checks compare size
+  only, and doctor finds digest mismatches only when he runs it.
+- **Voice out:** GPU expressive TTS falls back to CPU Kokoro by itself (`expressiveGpuTts.ts:952`). A failed voice
+  build is dropped silently (`voiceAudioHandlers.ts:135`).
+- **Hearing** has no engine failover. Some helpers (`fullVoice.ts:274`, `hands.ts:407`, `llamaServerBackend.ts:3565`,
+  `visionSidecar.ts:1005`) restart on next use, but nothing watches them.
+- **Daemon subsystems** (`registerSubsystem`, `runtime.ts:2049`): one whose start fails keeps `lastError` and is
+  never restarted.
+- **Workflow repair** (`workflowRunner.ts`, selector repair, at most 3 attempts) is dormant in the daemon: no repair
+  model is set. **`BrainDeps.onSavedTaskFailure`** (`brain.ts:329`) exists but nothing sets it.
+- **No failure or repair journal** exists.
+- **Reporting paths:** `Initiative.raise` (`initiative.ts:1089`; dedupes by key for 6 h, holds while a game runs,
+  respects do-not-disturb) delivers via `brain.announce`, falling back to a caution only when *no brain is
+  downloaded*. That means a downloaded-but-broken brain would swallow the report. `showNotice` shows a desktop
+  notification. `reach.recordAlert` reaches the phone.
+- **Games:** `GameWatch` (`gameWatch.ts:163`) and the daemon's `gpuBusy` predicate (`runtime.ts:2971`).
+- **Tool failures** reach the model as plain text ("That failed: …"). The audit outcome (`CallOutcome` in
+  `trace.ts:22`) is structured. However, policy blocks (MCP scope, lockfile drift, plugin not approved) are audited
+  `failed` even though nothing is broken. A tool result is therefore a hint, never proof of breakage.
+- **runtime.ts** is at 5,497 of its 5,500-line cap (`tests/noUnreferencedModules.test.ts:34`). Avatar part 1 takes 2
+  of the 3 free lines.
+
+## 4. Approaches
+
+- **A. A repair supervisor with a fixed recipe per part (recommended).** A daemon module keeps a short list of
+  repair targets. Each target has:
+  - a **probe** that answers "is it broken, and at which layer";
+  - an ordered **ladder of fixes** taken only from the fixed list;
+  - a **verify** step that uses the part again harmlessly.
+
+  Hints (a failed tool call, a saved-task failure, a dropped voice build) and a light in-memory health poll ask for a
+  probe. Only a probe that confirms breakage starts a repair. No brain is involved in choosing or running fixes, so
+  it works with the 4B brain, with no brain, and when the brain is what broke. The brain only retells the report.
+- **B. Brain-driven repair turns.** A background turn gets repair tools (restart, reconnect, re-download) and decides
+  from the error text. It sounds closer to "inspect and isolate", but:
+  - it can't run when the brain is the broken part;
+  - the small brains are unreliable at multi-step diagnosis;
+  - it uses the GPU during games;
+  - it lets a model choose actions that this part promises are fixed.
+
+  Reasoning is what part 3 (code fixes) needs. Part 2 doesn't need it.
+- **C. Run `astra doctor --fix` automatically.** Doctor checks install health (sockets, permissions, part files),
+  not runtime breakage (a crashed server, a failing load). It has no verify-by-use and no attempts. Its fail-closed
+  fixes are reused as steps inside A instead.
+
+## 5. Design (approach A)
+
+### 5.1 Repair targets in this part
+
+Four targets, which match his examples. Each line gives: probe → fix ladder → verify. **[GPU]** marks fixes that wait
+while a game runs.
+
+1. **MCP server** (one target per enabled server).
+   - Broken: enabled, not connected, and auto-reconnect paused, or not connected for more than 2 minutes.
+   - Not broken:
+     - disabled by him;
+     - lockfile drift or a pending lock diff (a security block: report it, never repair it).
+   - Ladder: reconnect → clear a stale lock for its pid or socket if doctor's rule says it is stale, then reconnect →
+     reconnect after a longer wait.
+   - Verify: connected, its tool list loads, and it stays up for the hub's 30 s stability window. His tools are never
+     called to test.
+2. **Brain** (the local engine).
+   - Broken: loading throws, or a turn fails with an engine error.
+   - Not broken:
+     - a context overflow (`plainTurnError` / `TOO_LONG_TO_HOLD`);
+     - his stop;
+     - the brain resting for a game;
+     - a download he paused.
+   - Ladder:
+     - reload **[GPU]**;
+     - restart the managed llama-server **[GPU]**;
+     - check the file against its pinned sha256, and re-download it if it doesn't match;
+     - fall back to a smaller brain already on disk **[GPU]**. This is temporary and is reported as a work-around,
+       not a fix.
+   - Verify: the model loads and a few-token generation returns text.
+3. **Voice out** (TTS).
+   - Broken: a voice build fails with an engine error, or the voice process exits.
+   - Not broken:
+     - voice turned off;
+     - `model_not_downloaded` when he never allowed that download (that is a setting, not a breakage);
+     - busy.
+   - Ladder:
+     - restart the voice engine;
+     - check its helper model against the pin, and re-download if it doesn't match;
+     - the existing GPU→CPU voice fallback, as a work-around.
+   - Verify: synthesise a fixed short phrase into memory, **not played**, and check the audio is non-empty and not
+     silent.
+4. **Hearing** (STT).
+   - Broken: the listener or transcriber throws or its process exits.
+   - Not broken: hearing off, or the model not allowed.
+   - Ladder: restart the listener → check the model against the pin, and re-download if it doesn't match → restart
+     after a longer wait.
+   - Verify: if voice out works, synthesise a fixed phrase and transcribe it, expecting words back (a round trip, so no
+     audio file has to ship). Otherwise, transcribe a second of silence without error.
+
+Left for a follow-up (Q2): vision sidecar, hands helper, daemon subsystems with `lastError` (stop and start
+through the registry), and the dormant workflow selector repair.
+
+### 5.2 What starts a repair
+
+- **Hints** ask for a probe. They never start a repair by themselves:
+  - a tool call audited `failed` whose tool maps to a target (MCP tools → their server; `listen_to_pc` → hearing);
+  - a turn failing with an engine error;
+  - a dropped voice build (`voiceAudioHandlers.ts:135`);
+  - `onSavedTaskFailure`.
+- **The poll:** every 60 s, read each target's in-memory status (`McpHub.statusFor`, engine state, voice and
+  listener state). The poll never loads the GPU and never opens the network.
+- **The probe** is what confirms breakage, so a security block, his "no", an outside refusal or a policy refusal never
+  starts a repair. The probe of an MCP server sees "lockfile drift", not "down".
+- **Off is not broken.** A part he turned off, a download he never allowed, or a part resting for a game is reported
+  as healthy-and-off.
+
+### 5.3 The loop
+
+- **One job per target.** A hint for a target already being repaired joins that job. Jobs for different targets run
+  independently.
+- **An attempt** is one fix from the ladder followed by its verify. Attempts are counted across the whole job.
+- **Order:**
+  1. the fix that worked last time for this failure signature (§5.6);
+  2. the ladder in order;
+  3. then the restart-type fixes again, with longer waits (10 s, 30 s, 1 min, 2 min, 5 min, capped at 5 min). Many
+     breakages are transient, such as a busy driver or a port still held.
+
+  Each attempt is recorded, including which fix and which wait.
+- **Limit:** `selfRepair.maxAttempts`, default 10, range 3-20 (§5.7).
+- **Games:** a [GPU] fix waits while `GameWatch` reports a game or `gpuBusy` is true. Waiting is not an attempt.
+  Non-GPU fixes (reconnect, lock clearing, digest checks) carry on.
+- **Not while she is using it:** a restart of the brain or voice waits for no turn in flight. If a turn is in flight,
+  the part is working, so the next probe will settle it.
+- **Flapping:** if a target breaks again within 10 minutes of a verified fix, the old job resumes with its attempt
+  count. A part that keeps falling over therefore still reaches the limit and a report.
+- **Giving up** marks the target "given up". It is not tried again until he asks ("try fixing your hearing again"), the
+  daemon restarts, or 6 hours pass. A second give-up for the same target within 24 hours is logged and shown, not
+  spoken again.
+- **Cancel:** daemon stop cancels every job and records it as "cancelled". `astra repair stop [target]` and the
+  matching RPC cancel one job.
+
+### 5.4 Safety rules
+
+- Fixes come only from the fixed list in §5.1. No fix runs a command built from error text, and no model chooses a fix.
+- `DOCTOR_FORBIDDEN_FIX_TARGETS` and every doctor report-only check stay untouched. A digest mismatch on a security
+  pin is reported, never "fixed" by changing the pin.
+- **Re-download** applies only to a file with a pinned sha256 and size, from the same source as its original download,
+  and only when he already allowed that download. It uses `downloadModelResumable` / `downloadHelperModel`, which
+  verify the file before it replaces the old one. There are no new destinations, so the local-only rule holds.
+- **Fall back** only to what is already on disk and already used as a fallback (a smaller brain, the CPU voice). A
+  fallback is a work-around:
+  - it is reported as one;
+  - his chosen brain or voice comes back when it verifies again (on daemon restart, or when he asks);
+  - a fallback never changes his settings.
+- **Locks:** a stale lock is cleared only by doctor's rule (silent socket AND dead pid; part-lock pid dead or older
+  than 15 min).
+- **Never his work:** a repair never re-runs his failed tool call or saved task. The report may offer to run it again,
+  and running it again is his call. Saved tasks keep `noRepair: true`.
+
+### 5.5 The report
+
+- **The report never goes through the broken part:**
+  - brain broken → desktop notification (`showNotice`) plus a caution in chat;
+  - voice broken → the report is shown as text and as a desktop notification, not spoken;
+  - otherwise → spoken through `Initiative`.
+
+  Today `Initiative.deliver` checks only whether the brain is downloaded, so this part adds a `target` field it can
+  route on.
+- **Fixed:** mentioned once, briefly, at her next reply, as a per-turn aside (the existing KV-safe aside mechanism).
+  Example: "[repairs] At 14:02 your voice stopped; I restarted it and checked it by a test phrase." This is my reading
+  of "at a natural moment". A fix while he is away waits for his return.
+- **Gave up:** reported at once through `Initiative` (kind `alert`, key `repair:<target>`). The short spoken form
+  names the part and that she couldn't fix it ("I couldn't get my hearing working again: I tried 10 fixes over 25
+  minutes. The details are in the repair log."). The shown form (`plain`) lists each attempt. Initiative holds spoken
+  alerts during a game and in do-not-disturb, so the desktop notification goes out at once regardless (Q3). If he is
+  away, the existing `reach.recordAlert` path reaches the phone and honours do-not-disturb.
+- **Content, for both outcomes:**
+  - what broke, and the layer the probe found;
+  - each attempt in one line;
+  - how she checked;
+  - the outcome: fixed / worked around / gave up.
+- **Part 3 hand-off:** a give-up whose failures came from her own source (a TypeError or similar from `src/`) is marked
+  `codeSuspect` in the journal. Part 2 does nothing more with it.
+
+### 5.6 The journal, and learning
+
+- `repairs.jsonl` in the data dir, written with the durable writer (`src/core/durableFile.ts`). One record per job:
+  - id;
+  - target;
+  - failure signature (target, layer, error class such as `ENOENT` / `exit` / `digest` / `timeout`);
+  - the hint that started it;
+  - start and end times;
+  - attempts `{n, fix, waitMs, startedAt, result, verify: {what, ok, detail}}`;
+  - outcome `fixed | worked_around | gave_up | cancelled`;
+  - the fix that worked;
+  - `codeSuspect`.
+
+  It keeps the last 500 jobs. It holds no tool output, his words or file contents: only part names, error classes and
+  short detail strings, run through `scrubCredentialTokens` (`src/core/credentialScrub.ts`).
+- **Learning:** per signature, count which fix verified. The next job for that signature tries the best-known fix
+  first. A fix that failed for that signature 3 times in a row moves to the end. Verify is never skipped.
+
+### 5.7 Where he sees and controls it
+
+- **Settings:** `selfRepair.enabled` (default on) and `selfRepair.maxAttempts` (default 10, 3-20). These follow the
+  existing config → settingsSchema → shared settings → settingsIpc → renderer path.
+- **CLI:** `astra repairs [--json]` (the journal) and `astra repair stop|retry <target>`.
+- **RPC:** `repair.list`, `repair.retry`, `repair.stop`, plus a `repair:changed` broadcast for any UI.
+- **`self_check`** gains one line, for example "Repairs: voice restarted at 14:02 (fixed)", so she can answer "did you
+  fix anything?" from the journal.
+- **Mission Control:** a read-only "Repairs" list (Q4).
+
+### 5.8 Wiring and file budget
+
+- **New:** `src/core/selfRepair/` (supervisor, targets, journal, signatures) and `src/daemon/selfRepairSubsystem.ts`,
+  registered through `registerSubsystem`, with tests `tests/selfRepair*.test.ts`.
+- **runtime.ts:** at most 2 lines (one import, one register call). They are funded in the same PR by moving at least
+  2 lines of a self-contained block out of `runtime.ts`, so the net change is zero or negative. The block is named on
+  the board before it moves.
+- **Hint hooks**, one or two lines each:
+  - `brain.ts` (the `traced` host path for `failed` outcomes, the turn-error path, and wiring `onSavedTaskFailure`);
+  - `voiceAudioHandlers.ts:135`;
+  - `initiative.ts` (the `target` routing field).
+
+  There are no edits to `sharedToolLoop.ts` or `mcpClient.ts`. The MCP target reads `statusFor` and calls the public
+  `connectServer`.
+- **ToolLifecycleEvent:** background repairs are not tool calls, so this part does not add the agreed tool event.
+  `repair:changed` carries repair state for any UI, including the avatar (Q5).
+
+### 5.9 Interplay with other work
+
+- **Saved tasks:** a saved-task failure is a hint only. `noRepair` stays. A repaired part never re-runs his task.
+- **7b turn budget, 8B hold:** none. Repairs run outside turns and never hold or abort one.
+- **63c502's overflow fix:** a context overflow is excluded from triggers (§5.1).
+- **Part 3:** reads `codeSuspect` records. Code changes still need his OK.
+
+## 6. Testing
+
+- **Supervisor, with fake targets and a fake clock:**
+  - attempt counting;
+  - ladder order and learned order;
+  - waits;
+  - the limit at 3, 10 and 20;
+  - game waits that don't count;
+  - flapping resume;
+  - give-up and re-arm;
+  - cancel on daemon stop.
+- **Trigger rules:** each "not broken" case in §5.1 starts no job, in particular lockfile drift, a disabled server,
+  voice off, overflow, his stop, a policy-blocked MCP call and a web refusal.
+- **Per target, with fakes at the process and hub boundary:**
+  - a killed MCP child is reconnected and verified;
+  - a brain load that throws twice then loads is fixed on attempt 3;
+  - a helper model with a wrong digest is re-downloaded from its pinned source (fake fetch) and verified;
+  - the CPU-voice fallback is reported as worked around.
+- **Reports:**
+  - routing around a broken brain or voice;
+  - one spoken give-up, no repeat within 24 h;
+  - a fixed-repair aside appears once.
+- **Journal:** durable write, the 500 cap, redaction, and no tool output.
+- **Windows:** no POSIX-only paths. Process-kill tests use the platform helpers and run on windows-unit.
+- **Live, before merge:**
+  - kill the voice process;
+  - kill an MCP server's child process six times;
+  - corrupt a copy of a helper model in a throw-away test home.
+
+  For each, check the journal, the report and that nothing repeats.
+
+## 7. Questions for the group
+
+- **Q1.** Approach A (a fixed recipe per part, no brain in the loop) rather than B? Recommendation: A.
+- **Q2.** This part's targets: MCP servers, brain, voice out and hearing, with the vision sidecar, hands helper and
+  daemon subsystems in a follow-up? Recommendation: yes. These four are his examples, and they keep the first PR
+  reviewable.
+- **Q3.** Give-up during a game or do-not-disturb: send the desktop notification at once and the spoken report when
+  Initiative allows (after the game)? Or speak at once despite the game? Recommendation: notification at once,
+  spoken after. That matches "games come first", and he still learns at once.
+- **Q4.** Should the first PR include a read-only Mission Control "Repairs" list, styled with d9bb79? Or CLI,
+  `self_check` and RPC only? Recommendation: include it. He was promised "a log you can open", and he uses the app.
+- **Q5.** Avatar (3cfb4f): is `repair:changed` enough for any repair look on the avatar? Or do you want the agreed
+  `ToolLifecycleEvent` repair phases emitted too? Recommendation: `repair:changed` only, for now.
+- **Q6.** runtime.ts: does anyone object to self-repair moving one self-contained block out of `runtime.ts` to fund
+  its 2 lines? The block is named on the board before the move, and it is not the chat-hold code 8B-1 Task 11 moves.
+
+## 8. Left to the builder
+
+- Exact probe reads per target, the module split under `src/core/selfRepair/`, and how hints reach the supervisor
+  without new runtime.ts lines.
+- Which existing restart entry points each target calls (engine reload, llama-server restart, voice and listener
+  restart). Add a small public method where none exists, in the owning file.
+- The aside wording and the `plain` report layout.
+- Which runtime.ts block moves, chosen with the board.
