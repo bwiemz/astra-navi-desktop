@@ -10,6 +10,8 @@
  *   geometric coordinates and state enums — never window titles, app names, PIDs, or IDs.
  */
 
+import type { StageAnchor } from "./workPresence.ts";
+
 export interface PerchRect {
   x: number;
   y: number;
@@ -389,9 +391,10 @@ export interface PerchStepInput {
   dtSec: number;
   /**
    * On-demand visit: fly to this stage rect (clamped into the work area), with no cursor dodge.
-   * Ignored while `park` is set.
+   * Ignored while `park` is set. `anchor` is the edge of her window her body is drawn at (RB45):
+   * "top" keeps the visit rect's top-right, "bottom" (the default) its bottom-right.
    */
-  visit?: { stageRect: PerchRect } | null;
+  visit?: { stageRect: PerchRect; anchor?: StageAnchor } | null;
 }
 
 export interface PerchStepResult {
@@ -535,10 +538,12 @@ export class WindowPerchEngine {
     const extraTop = stageH - charH;
 
     if (input.visit && !input.park) {
-      return this.computeVisitTarget(input.visit.stageRect, input.displays, {
-        width: stageW,
-        height: stageH,
-      });
+      return this.computeVisitTarget(
+        input.visit.stageRect,
+        input.displays,
+        { width: stageW, height: stageH },
+        input.visit.anchor ?? "bottom",
+      );
     }
 
     const active = input.park ? null : input.activeWindow;
@@ -789,15 +794,20 @@ export class WindowPerchEngine {
     wanted: PerchRect,
     displays: readonly PerchDisplay[],
     stage: { width: number; height: number },
+    anchor: StageAnchor,
   ): ReturnType<WindowPerchEngine["computeTarget"]> {
     const display = resolveDisplayForRect(displays, wanted);
     const wa = display.workArea;
     // The window keeps its live size (balloon/log may be open); the visit rect's bottom-right is
-    // where the character stands, like every other target.
+    // where the character stands, like every other target. With her balloon below her (RB45)
+    // she is drawn at the window's top, so the visit rect's top-right is kept instead.
     const width = Math.min(wa.width, stage.width);
     const height = Math.min(wa.height, stage.height);
     const rawX = finite(wanted.x, wa.x) + finite(wanted.width, width) - width;
-    const rawY = finite(wanted.y, wa.y) + finite(wanted.height, height) - height;
+    const rawY =
+      anchor === "top"
+        ? finite(wanted.y, wa.y)
+        : finite(wanted.y, wa.y) + finite(wanted.height, height) - height;
     const x = Math.round(clamp(rawX, wa.x, wa.x + wa.width - width));
     const y = Math.round(clamp(rawY, wa.y, wa.y + wa.height - height));
     const targetRect: PerchRect = { x, y, width, height };
@@ -805,7 +815,7 @@ export class WindowPerchEngine {
     const ch = Math.min(height, this.charHeight);
     const characterRect: PerchRect = {
       x: x + (width - cw),
-      y: y + (height - ch),
+      y: anchor === "top" ? y : y + (height - ch),
       width: cw,
       height: ch,
     };

@@ -21,6 +21,7 @@ import {
   type PerchTargetWindow,
   type PerchTelemetry,
 } from "../src/shared/windowPerching.ts";
+import type { StageAnchor } from "../src/shared/workPresence.ts";
 import { startKwinStandIn, type FakeWindow, type KwinStandIn } from "./helpers/kwinStandIn.ts";
 import { shouldRunPrivateBus, startPrivateBus, type PrivateBus } from "./helpers/privateBus.ts";
 import {
@@ -193,6 +194,31 @@ describe("WindowPerchEngine — geometry, clamping, multi-monitor, carry & curso
     expect(maximized.targetRect.x + maximized.targetRect.width).toBeLessThanOrEqual(
       PRIMARY_DISPLAY.workArea.x + PRIMARY_DISPLAY.workArea.width,
     );
+  });
+
+  it("RB45: a visit anchored at the top keeps the visit rect's top-right; at the bottom, its bottom-right", () => {
+    const engine = new WindowPerchEngine();
+    const spot: PerchRect = { x: 600, y: 100, width: 280, height: 430 };
+    const input = {
+      displays: [PRIMARY_DISPLAY],
+      stageSize: { width: 440, height: 820 },
+      activeWindow: null,
+      cursor: null,
+      nowMs: 1000,
+    };
+    const top = engine.computeTarget({ ...input, visit: { stageRect: spot, anchor: "top" } });
+    expect(top.anchor).toBe("work-visit");
+    expect(top.targetRect).toEqual({ x: 440, y: 100, width: 440, height: 820 });
+    // Her body is drawn at the top of the window: exactly where the visit rect is.
+    expect(top.characterRect).toEqual(spot);
+
+    const bottom = engine.computeTarget({ ...input, visit: { stageRect: spot, anchor: "bottom" } });
+    // Grown upward from the spot's bottom edge, the top clamp pushes her 290 px down.
+    expect(bottom.targetRect).toEqual({ x: 440, y: 0, width: 440, height: 820 });
+    expect(bottom.characterRect).toEqual({ x: 600, y: 390, width: 280, height: 430 });
+    const unsaid = engine.computeTarget({ ...input, visit: { stageRect: spot } });
+    expect(unsaid.targetRect).toEqual(bottom.targetRect);
+    expect(unsaid.characterRect).toEqual(bottom.characterRect);
   });
 
   it("steps smoothly out of the cursor's way along the title bar with hysteresis and returns after cursor leaves", () => {
@@ -1007,7 +1033,7 @@ describe("WindowPerchController — on-demand visits and travel-only mode", () =
   }
 
   interface Harness {
-    resizeStage(width: number, height: number): void;
+    resizeStage(width: number, height: number, anchor?: StageAnchor): void;
     placeStage(rect: PerchRect): void;
     deferStop(): () => void;
     controller: WindowPerchController;
@@ -1086,9 +1112,9 @@ describe("WindowPerchController — on-demand visits and travel-only mode", () =
       },
     });
     return {
-      resizeStage: (width, height) => {
+      resizeStage: (width, height, anchor) => {
         stage = { ...stage, width, height };
-        controller.notifyStageSize({ width, height });
+        controller.notifyStageSize({ width, height }, anchor);
       },
       placeStage: (rect) => {
         stage = { ...rect };
@@ -1532,9 +1558,145 @@ describe("WindowPerchController — on-demand visits and travel-only mode", () =
     expect(settled.y).toBe(PRIMARY_DISPLAY.workArea.y);
   });
 
+  it("RB45: her balloon opening below her at a visit spot keeps her window's top-right corner", async () => {
+    const h = makeHarness();
+    h.controller.syncGate({ ...OPEN_GATE, enabled: false, travel: true });
+    h.controller.visit(SPOT);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(h.bounds()).toEqual(SPOT);
+
+    const mark = h.moves.length;
+    h.resizeStage(440, 820, "top");
+    await vi.advanceTimersByTimeAsync(2000);
+    // Anchored at the bottom the top clamp would have pushed her body 90 px down (y = 0).
+    expect(h.bounds()).toEqual({ x: 440, y: 300, width: 440, height: 820 });
+    const after = h.moves.slice(mark);
+    expect(after.length).toBeGreaterThan(0);
+    expect(after.every((m) => m.x + m.width === SPOT.x + SPOT.width && m.y === SPOT.y)).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("RB45: a size change mid-flight anchored at the top keeps her current top-right", async () => {
+    const h = makeHarness();
+    h.controller.syncGate({ ...OPEN_GATE, enabled: false, travel: true });
+    h.controller.visit(SPOT);
+    await vi.advanceTimersByTimeAsync(4000);
+    h.controller.visit(OTHER_SPOT);
+    await vi.advanceTimersByTimeAsync(16 * 3);
+    const before = h.bounds();
+    expect(Math.hypot(before.x - OTHER_SPOT.x, before.y - OTHER_SPOT.y)).toBeGreaterThan(300);
+    const mark = h.moves.length;
+
+    h.resizeStage(440, 820, "top");
+    await vi.advanceTimersByTimeAsync(16);
+    const next = h.moves.slice(mark)[0] ?? before;
+    expect(next.width).toBe(440);
+    expect(Math.abs(next.x + next.width - (before.x + before.width))).toBeLessThan(40);
+    expect(Math.abs(next.y - before.y)).toBeLessThan(40);
+    expect(Math.hypot(next.x - OTHER_SPOT.x, next.y - OTHER_SPOT.y)).toBeGreaterThan(200);
+
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(h.bounds()).toEqual({
+      x: OTHER_SPOT.x + OTHER_SPOT.width - 440,
+      y: OTHER_SPOT.y,
+      width: 440,
+      height: 820,
+    });
+  });
+
+  it("RB45: once she is home the anchor is the bottom again for the next visit", async () => {
+    const h = makeHarness();
+    h.controller.syncGate({ ...OPEN_GATE, enabled: false, travel: true });
+    h.controller.visit(SPOT);
+    await vi.advanceTimersByTimeAsync(4000);
+    h.resizeStage(440, 820, "top");
+    await vi.advanceTimersByTimeAsync(2000);
+    h.resizeStage(280, 430, "top");
+    h.controller.endVisit();
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(h.controller.isMovingStage()).toBe(false);
+
+    // At home her balloon opens above her; nobody tells the idle perch about that resize.
+    h.placeStage({ x: HOME.x - 160, y: HOME.y - 390, width: 440, height: 820 });
+    const low: PerchRect = { x: 600, y: 700, width: 280, height: 430 };
+    h.controller.visit(low);
+    await vi.advanceTimersByTimeAsync(16);
+    // Her body is drawn at the bottom again: the spot's bottom edge is where the window ends.
+    expect(h.controller.getTelemetry().targetRect).toEqual({
+      x: 440,
+      y: 310,
+      width: 440,
+      height: 820,
+    });
+  });
+
+  it("RB46: tells once that she has landed after a visit, and not when a new visit comes first", async () => {
+    const h = makeHarness();
+    h.controller.syncGate({ ...OPEN_GATE, enabled: false, travel: true });
+    const landed: PerchRect[] = [];
+    h.controller.onReturnSettled(() => landed.push(h.bounds()));
+    h.controller.onReturnSettled(() => {
+      throw new Error("a faulty listener");
+    });
+    h.controller.visit(SPOT);
+    await vi.advanceTimersByTimeAsync(4000);
+    // Reaching the visit spot is not a return.
+    expect(landed).toEqual([]);
+
+    h.controller.endVisit();
+    await vi.advanceTimersByTimeAsync(16 * 3);
+    expect(landed).toEqual([]);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(landed).toEqual([HOME]);
+    expect(vi.getTimerCount()).toBe(0);
+
+    // A new visit before she lands calls the pending one off; its own return is told once.
+    h.controller.visit(SPOT);
+    await vi.advanceTimersByTimeAsync(4000);
+    h.controller.endVisit();
+    await vi.advanceTimersByTimeAsync(16 * 3);
+    h.controller.visit(OTHER_SPOT);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(landed).toHaveLength(1);
+    h.controller.endVisit();
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(landed).toEqual([HOME, HOME]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("RB46: with perching on, tells once when she has settled back on the active window", async () => {
+    const h = makeHarness();
+    h.controller.syncGate({ ...OPEN_GATE, enabled: true, travel: true });
+    await h.controller.pollLayoutOnce();
+    await vi.advanceTimersByTimeAsync(2000);
+    const perched = h.bounds();
+    let landed = 0;
+    const off = h.controller.onReturnSettled(() => {
+      landed += 1;
+    });
+    h.controller.visit(SPOT);
+    await vi.advanceTimersByTimeAsync(4000);
+    h.controller.endVisit();
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(h.bounds()).toEqual(perched);
+    expect(landed).toBe(1);
+
+    off();
+    h.controller.visit(SPOT);
+    await vi.advanceTimersByTimeAsync(4000);
+    h.controller.endVisit();
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(landed).toBe(1);
+    await h.controller.dispose();
+  });
+
   it("ends the visit when the user drags her, and does not fly her back after the drop", async () => {
     const h = makeHarness("kwin-wayland");
     h.controller.syncGate({ ...OPEN_GATE, enabled: false, travel: true });
+    let landed = 0;
+    h.controller.onReturnSettled(() => {
+      landed += 1;
+    });
     h.controller.visit(SPOT);
     await startKwinSession(h);
     await vi.advanceTimersByTimeAsync(16 * 4);
@@ -1562,5 +1724,7 @@ describe("WindowPerchController — on-demand visits and travel-only mode", () =
     expect(h.bridgeStops.at(-1)).toEqual({ x: dropped.x, y: dropped.y });
     expect(h.bridgeRunning()).toBe(false);
     expect(vi.getTimerCount()).toBe(0);
+    // RB46: the drag ended the visit, so settling at the drop is her return.
+    expect(landed).toBe(1);
   });
 });

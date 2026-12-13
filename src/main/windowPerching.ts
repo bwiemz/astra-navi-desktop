@@ -23,6 +23,7 @@ import {
   type PerchTelemetry,
   type WindowPerchEngineOptions,
 } from "../shared/windowPerching.ts";
+import type { StageAnchor } from "../shared/workPresence.ts";
 import { KwinPerchBridge, type KwinPerchActiveWindow, type KwinPerchEvent } from "./kwin.ts";
 import type { LinuxInputRegionController } from "./linuxInputRegion.ts";
 import {
@@ -398,6 +399,8 @@ export class WindowPerchController {
   private activeWindowPrivate = false;
   private lastAppliedRect: PerchRect | null = null;
   private lastStageSize: { width: number; height: number } | null = null;
+  /** RB45: the edge of her window her body is drawn at, as her last resize said. */
+  private stageAnchor: StageAnchor = "bottom";
   private lastStepAtMs = 0;
   private lastCarryAtMs = -Infinity;
 
@@ -421,6 +424,9 @@ export class WindowPerchController {
   /** Bumped when a travel session starts, so a stale teardown never wipes a newer session. */
   private travelSession = 0;
   private readonly visitSettledListeners = new Set<(stageRect: PerchRect) => void>();
+  /** RB46: a visit has ended and she has not settled since; told once to `onReturnSettled`. */
+  private returnPending = false;
+  private readonly returnSettledListeners = new Set<() => void>();
 
   private dodgePassThrough = false;
   private monitorHops = 0;
@@ -517,10 +523,12 @@ export class WindowPerchController {
   /**
    * Notifies the controller that Astra's stage window layout size changed (e.g. compact 280x430
    * <-> expanded 440x820 <-> log 760x820) so bottom-right character anchoring updates immediately
-   * without waiting for a delayed compositor event or spring bounce.
+   * without waiting for a delayed compositor event or spring bounce. `anchor` is the edge her body
+   * is drawn at (RB45): "top" while her balloon opens below her at a visit, else "bottom".
    */
-  notifyStageSize(size: { width: number; height: number }): void {
+  notifyStageSize(size: { width: number; height: number }, anchor: StageAnchor = "bottom"): void {
     if (this.disposed) return;
+    this.stageAnchor = anchor;
     const width = Math.max(120, Math.round(size.width));
     const height = Math.max(160, Math.round(size.height));
     if (this.kwinCompanionRect) {
@@ -541,6 +549,7 @@ export class WindowPerchController {
     this.visitHoming = false;
     this.visitMotion = false;
     this.visitArrivedNotified = false;
+    this.returnPending = false;
   }
 
   private currentPauseReason(extra?: {
@@ -603,6 +612,7 @@ export class WindowPerchController {
     this.visitArrivedNotified = false;
     this.visitMotion = true;
     this.visitHoming = false;
+    this.returnPending = false;
     if (!wasActive) this.beginTravelSession();
     this.refreshStepClockIfIdle();
     if (this.isWaylandBridgeBackend()) {
@@ -619,6 +629,7 @@ export class WindowPerchController {
     if (this.visitRect === null) return;
     this.visitRect = null;
     this.visitArrivedNotified = false;
+    this.returnPending = true;
     if (!this.gate.enabled) this.visitHoming = true;
     this.refreshStepClockIfIdle();
     this.ensureAnimTimer();
@@ -640,6 +651,19 @@ export class WindowPerchController {
     this.visitSettledListeners.add(listener);
     return () => {
       this.visitSettledListeners.delete(listener);
+    };
+  }
+
+  /**
+   * RB46: calls `listener` once per ended visit (`endVisit()`, or the user dragging her off it),
+   * on the first settled step after that while no visit is set: home in travel-only mode, back on
+   * her perch with perching on. A new visit before then calls it off. Returns an unsubscribe
+   * function.
+   */
+  onReturnSettled(listener: () => void): () => void {
+    this.returnSettledListeners.add(listener);
+    return () => {
+      this.returnSettledListeners.delete(listener);
     };
   }
 
@@ -791,6 +815,7 @@ export class WindowPerchController {
       // The user took hold of her: the visit is over and the drop becomes her spot.
       this.visitRect = null;
       this.visitArrivedNotified = false;
+      this.returnPending = true;
       if (!this.gate.enabled) this.visitHoming = true;
     }
     if (event.type === "user-drag-end" && event.companionRect) {
@@ -901,7 +926,10 @@ export class WindowPerchController {
       this.lastStepAtMs > 0 ? Math.max(0, Math.min(0.25, (nowMs - this.lastStepAtMs) / 1000)) : 0;
     this.lastStepAtMs = nowMs;
 
-    const visit = pauseReason === null && this.visitRect ? { stageRect: this.visitRect } : null;
+    const visit =
+      pauseReason === null && this.visitRect
+        ? { stageRect: this.visitRect, anchor: this.stageAnchor }
+        : null;
     const cursor = visit || !this.gate.enabled ? null : this.currentCursorPoint();
     const shouldPark = pauseReason !== null || (this.activeTarget === null && visit === null);
 
@@ -915,7 +943,8 @@ export class WindowPerchController {
     this.lastStageSize = { width: stageSize.width, height: stageSize.height };
     if (stageSizeChanged && this.visitMotion && this.lastAppliedRect) {
       // Mid-trip the target is the destination: keep her where she is and let the spring go on.
-      const here = this.reanchoredAt(this.lastAppliedRect, stageSize, displays, "bottom-right");
+      const corner = this.stageAnchor === "top" ? "top-right" : "bottom-right";
+      const here = this.reanchoredAt(this.lastAppliedRect, stageSize, displays, corner);
       this.engine.seedPosition(here);
     } else if (stageSizeChanged) {
       const snapped = this.engine.computeTarget({
@@ -998,12 +1027,26 @@ export class WindowPerchController {
       result.velocity,
     );
 
+    // RB46: the first settle after a visit ended is her return, told before the session ends.
+    if (result.settled && this.visitRect === null) this.notifyReturnSettled();
     if (this.visitHoming && result.settled && this.visitRect === null) {
       // Travel-only: she is home, so give back the bridge and every timer.
       void this.deactivateAndRestore();
     }
     this.notifyVisitArrival(visit !== null, result.rect, result.targetRect);
     return this.getTelemetry();
+  }
+
+  private notifyReturnSettled(): void {
+    if (!this.returnPending) return;
+    this.returnPending = false;
+    for (const listener of [...this.returnSettledListeners]) {
+      try {
+        listener();
+      } catch {
+        // A faulty listener must never stall her animation loop.
+      }
+    }
   }
 
   private notifyVisitArrival(visiting: boolean, rect: PerchRect, targetRect: PerchRect): void {
@@ -1042,18 +1085,19 @@ export class WindowPerchController {
 
   /**
    * Her rect at a new window size with one corner of the old rect kept fixed, clamped into the
-   * work area of the display she is on. Her body is drawn in the window's bottom-right.
+   * work area of the display she is on. Her body is drawn in the window's bottom-right, or in its
+   * top-right while her balloon opens below her (RB45).
    */
   private reanchoredAt(
     from: PerchRect,
     size: { width: number; height: number },
     displays: readonly PerchDisplay[],
-    corner: "bottom-right",
+    corner: "bottom-right" | "top-right",
   ): PerchRect {
     const wa = resolveDisplayForRect(displays, from).workArea;
     const width = Math.min(wa.width, size.width);
     const height = Math.min(wa.height, size.height);
-    const rawX = corner === "bottom-right" ? from.x + from.width - width : from.x;
+    const rawX = from.x + from.width - width;
     const rawY = corner === "bottom-right" ? from.y + from.height - height : from.y;
     return {
       x: Math.min(Math.max(rawX, wa.x), wa.x + wa.width - width),
@@ -1500,6 +1544,8 @@ export class WindowPerchController {
     if (session !== this.travelSession) return;
     this.lastAppliedRect = restore ? { ...restore } : null;
     this.lastStageSize = null;
+    // At rest her window is resized without telling this controller: her body is at the bottom.
+    this.stageAnchor = "bottom";
     this.savedStageRect = null;
     this.engine.reset();
     if (opts.emitOff !== false) {
