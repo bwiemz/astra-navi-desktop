@@ -83,10 +83,10 @@ describe("Phase 4.2: Household CPU-Only CAM++ Speaker ID & Hard Auth-Escalation 
       ambiguityMargin: 0.08,
       extractor: async (pcm) => {
         const marker = Math.round((pcm[0] ?? 0) * 100);
-        if (marker === 10) return makeEmbeddingForFreq(10); // Owner (Brandon)
+        if (marker === 10) return makeEmbeddingForFreq(10); // Owner (Sam)
         if (marker === 40) return makeEmbeddingForFreq(40); // Member (Alex)
         if (marker === 99) {
-          // Ambiguous blend between Brandon and Alex
+          // Ambiguous blend between Sam and Alex
           const mixed = new Float32Array(192);
           mixed[10] = 0.71;
           mixed[40] = 0.7;
@@ -98,12 +98,12 @@ describe("Phase 4.2: Household CPU-Only CAM++ Speaker ID & Hard Auth-Escalation 
 
     const mgr = new HouseholdIsolationManager({ enabled: true, campp: matcher });
     const ownerProfile = {
-      userId: "u-brandon",
-      displayName: "Brandon",
+      userId: "u-sam",
+      displayName: "Sam",
       role: "owner" as const,
       deviceIds: ["dev-pixel-paired"],
-      memoryNamespace: "ns-brandon",
-      calendarIds: ["cal-brandon"],
+      memoryNamespace: "ns-sam",
+      calendarIds: ["cal-sam"],
     };
     const alexProfile = {
       userId: "u-alex",
@@ -122,9 +122,9 @@ describe("Phase 4.2: Household CPU-Only CAM++ Speaker ID & Hard Auth-Escalation 
       return arr;
     };
 
-    const brandonEnroll = await mgr.enrollCamppVoice("u-brandon", [makeClip(10)]);
+    const samEnroll = await mgr.enrollCamppVoice("u-sam", [makeClip(10)]);
     const alexEnroll = await mgr.enrollCamppVoice("u-alex", [makeClip(40)]);
-    expect(brandonEnroll).toEqual({ ok: true, dimension: 192, method: "campp-sherpa-onnx" });
+    expect(samEnroll).toEqual({ ok: true, dimension: 192, method: "campp-sherpa-onnx" });
     expect(alexEnroll).toEqual({ ok: true, dimension: 192, method: "campp-sherpa-onnx" });
 
     // Convenience personalization with explicit spoken uncertainty ("probably Alex")
@@ -144,8 +144,8 @@ describe("Phase 4.2: Household CPU-Only CAM++ Speaker ID & Hard Auth-Escalation 
     // authorize ANY privileged or destructive tool!
     const ownerMatch = await mgr.identifySpeakerWithCampp(makeClip(10));
     expect(ownerMatch.matched).toBe(true);
-    expect(ownerMatch.userId).toBe("u-brandon");
-    expect(ownerMatch.spokenIdentity).toBe("probably Brandon");
+    expect(ownerMatch.userId).toBe("u-sam");
+    expect(ownerMatch.spokenIdentity).toBe("probably Sam");
     expect(ownerMatch.authEligible).toBe(false);
 
     for (const privTool of OWNER_ONLY_TOOLS) {

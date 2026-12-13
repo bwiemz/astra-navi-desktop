@@ -374,7 +374,7 @@ describe("Signed Plugin SDK & Character .bundle Packs", () => {
 
     const prompt = buildSystemPrompt(
       {
-        userName: "Brandon",
+        userName: "Sam",
         home: dir,
         workspace: dir,
         osName: "Linux",

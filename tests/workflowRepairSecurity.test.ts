@@ -350,7 +350,7 @@ describe("O-5: WorkflowRunner repair-injection lockdown, unconditional approveRe
       dataDir,
       workspaceDir: wsDir,
       home: root,
-      userName: "brandon",
+      userName: "sam",
       endpointUrl: "https://api.example.com/v1",
       modelCallGate: gate,
       dataRoutingPolicy: new DataRoutingPolicy({ home: root, workspace: wsDir }),

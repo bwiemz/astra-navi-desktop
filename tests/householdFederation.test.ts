@@ -21,7 +21,7 @@ describe("Multi-User Household Isolation & Station-to-Station Federation", () =>
     const mgr = new HouseholdIsolationManager();
     const owner = {
       userId: "u-owner",
-      displayName: "Brandon",
+      displayName: "Sam",
       role: "owner" as const,
       voiceEmbedding: [1, 0, 0, 0],
       deviceIds: ["dev-pixel"],
@@ -119,7 +119,7 @@ describe("Multi-User Household Isolation & Station-to-Station Federation", () =>
         kind: "task_handoff",
         title: "Check 3D print",
         summary: "Layer check data:image/png;base64,AAAA Bearer secret-token-123456",
-        requestedBy: "Brandon",
+        requestedBy: "Sam",
         screenCapture: "secret pixels",
         desktopChat: "private chat",
         notifications: ["msg"],
@@ -161,19 +161,19 @@ describe("Multi-User Household Isolation & Station-to-Station Federation", () =>
       return buf;
     };
 
-    const brandonRef = extractVoicePrint(synthVoice(140, 280));
+    const samRef = extractVoicePrint(synthVoice(140, 280));
     const alexRef = extractVoicePrint(synthVoice(620, 1860));
-    expect(brandonRef).toHaveLength(24);
+    expect(samRef).toHaveLength(24);
     expect(alexRef).toHaveLength(24);
 
     const mgr = new HouseholdIsolationManager({ enabled: true });
     mgr.registerProfile({
-      userId: "brandon",
-      displayName: "Brandon",
+      userId: "sam",
+      displayName: "Sam",
       role: "owner",
-      voiceEmbedding: brandonRef,
+      voiceEmbedding: samRef,
       deviceIds: ["dev-1"],
-      memoryNamespace: "brandon",
+      memoryNamespace: "sam",
       calendarIds: [],
     });
     mgr.registerProfile({
@@ -186,7 +186,7 @@ describe("Multi-User Household Isolation & Station-to-Station Federation", () =>
       calendarIds: [],
     });
 
-    expect(mgr.identifySpeaker(extractVoicePrint(synthVoice(142, 284)))?.userId).toBe("brandon");
+    expect(mgr.identifySpeaker(extractVoicePrint(synthVoice(142, 284)))?.userId).toBe("sam");
     expect(mgr.identifySpeaker(extractVoicePrint(synthVoice(615, 1845)))?.userId).toBe("alex");
 
     const dir = await mkdtemp(join(tmpdir(), "aichan-mem-vault-"));
@@ -194,8 +194,8 @@ describe("Multi-User Household Isolation & Station-to-Station Federation", () =>
       const store = new MemoryStore(join(dir, "memories.json"));
       await store.save({
         kind: "fact",
-        text: "Brandon SSH server is 192.168.1.50",
-        namespace: "brandon",
+        text: "Sam SSH server is 192.168.1.50",
+        namespace: "sam",
       });
       await store.save({
         kind: "fact",

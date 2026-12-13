@@ -255,7 +255,7 @@ describe("Expanded memory eval suite & Settings UI safety", () => {
       environment: {
         osName: "Linux",
         desktop: "KDE",
-        userName: "brandon",
+        userName: "sam",
         home: dir,
         workspace: join(dir, "ws"),
         commands: new Set(),

@@ -1087,3 +1087,62 @@ export function scrubSecretsRecursive(
   }
   return value;
 }
+
+/** How long a refused request's body is read for, at most, before the connection is closed. */
+export const HEAR_OUT_MAX_MS = 5_000;
+
+/**
+ * The most of a body over a `capBytes` limit that is still read and thrown away so that the
+ * refusal can reach the client (see `hearOutRequestBody`): four times the cap, at least 1 MiB.
+ */
+export function hearOutBytesFor(capBytes: number): number {
+  return Math.max(1024 * 1024, 4 * capBytes);
+}
+
+/**
+ * Reads what is still arriving of a request's body and throws it away; true once all of it
+ * is in. A request is often refused (too long, too many, not signed in) before its body has
+ * been read. Hanging up on a caller that is still sending makes the system reset the
+ * connection, and a reset also throws away the answer the caller has not read yet (RFC 9112
+ * section 9.6); Windows does so at once, so the caller saw a reset, not the 413 or 429. So the
+ * rest is heard out first, up to `maxBytes` more and `maxMs`. A body declared larger than
+ * `maxBytes`, or one that has not all arrived by then, is not waited for (false), and the
+ * caller should be answered with `Connection: close` and hung up on after the answer.
+ */
+export function hearOutRequestBody(
+  request: IncomingMessage,
+  maxBytes: number,
+  maxMs: number = HEAR_OUT_MAX_MS,
+): Promise<boolean> {
+  if (request.complete) return Promise.resolve(true);
+  if (request.destroyed || Number(request.headers["content-length"] ?? 0) > maxBytes) {
+    return Promise.resolve(false);
+  }
+  return new Promise((resolve) => {
+    let heard = 0;
+    let settled = false;
+    const finish = (whole: boolean): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      request.off("data", onData);
+      request.off("end", onEnd);
+      request.off("close", onGone);
+      request.off("error", onGone);
+      if (!whole) request.pause();
+      resolve(whole);
+    };
+    const onData = (chunk: Buffer): void => {
+      heard += chunk.length;
+      if (heard > maxBytes) finish(false);
+    };
+    const onEnd = (): void => finish(true);
+    const onGone = (): void => finish(request.complete);
+    const timer = setTimeout(() => finish(false), maxMs);
+    request.on("data", onData);
+    request.once("end", onEnd);
+    request.once("close", onGone);
+    request.once("error", onGone);
+    request.resume();
+  });
+}

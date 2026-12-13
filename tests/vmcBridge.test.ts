@@ -148,6 +148,9 @@ async function startMockLoopbackVtsServer(options: {
       activeSockets.delete(socket);
       disconnectCount += 1;
     });
+    // The bridge's hard stop destroys its socket at once, possibly with this server's replies
+    // still unread; on Windows that arrives here as ECONNRESET. "close" still follows.
+    socket.on("error", () => {});
 
     socket.on("data", (chunk: Buffer) => {
       buf = buf.byteLength === 0 ? chunk : Buffer.concat([buf, chunk]);
