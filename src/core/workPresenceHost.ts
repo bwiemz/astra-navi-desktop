@@ -3,6 +3,31 @@
  * never changes what the tool does, so every failure is swallowed here.
  */
 import type { PresenceRect, WorkPresencePort, WorkTargetRequest } from "../shared/workPresence.ts";
+import type { DesktopLayout, WindowDetail } from "./desktop.ts";
+import type { ExclusionPolicy } from "./exclusionPolicy.ts";
+import { findIdeWindow } from "./ideWindowMatch.ts";
+import type { IdeConnectedClientView } from "./ideBridge.ts";
+import { isBankingWindowTitle, isPrivateWindowTitle } from "./privacyDefaults.ts";
+import { watchForNewWindow } from "./workPresenceWatch.ts";
+
+/** How long a window list is reused; looking at files in a row asks the desktop once. */
+const LAYOUT_CACHE_MS = 2000;
+
+const BROWSER_CLASSES: ReadonlySet<string> = new Set([
+  "firefox",
+  "chromium",
+  "google-chrome",
+  "brave-browser",
+  "microsoft-edge",
+  "vivaldi",
+  "opera",
+]);
+
+function isBrowserClass(appClass: string): boolean {
+  const lower = appClass.trim().toLowerCase();
+  const tail = lower.slice(lower.lastIndexOf(".") + 1);
+  return BROWSER_CLASSES.has(lower) || BROWSER_CLASSES.has(tail);
+}
 
 export type WorkSubject = { kind: "path"; path: string } | { kind: "ide" } | { kind: "browser" };
 
@@ -16,21 +41,103 @@ export interface ToolPresenceDeps {
   port: WorkPresencePort;
   /** Read at call time: the reply being written may be from another device. */
   away: () => boolean;
+  /** The desktop's windows; without it subjects and launches say nothing. */
+  getLayout?: () => Promise<DesktopLayout>;
+  ideClients?: () => readonly Pick<IdeConnectedClientView, "ide" | "workspaces" | "lastSeenAt">[];
+  /** Windows she must not go to: her own, minimized-private, excluded by the user's rules. */
+  isExcluded?: (w: WindowDetail) => boolean;
+  /** Aborted when the turn starts or ends; stops a late-window watch. */
+  turnSignal?: () => AbortSignal;
+  now?: () => number;
 }
 
 export function createToolPresence(deps: ToolPresenceDeps): ToolPresence {
+  const now = deps.now ?? Date.now;
+  const isExcluded = deps.isExcluded ?? (() => false);
+  let cached: { at: number; layout: DesktopLayout } | null = null;
+
+  async function cachedLayout(): Promise<DesktopLayout | null> {
+    if (!deps.getLayout) return null;
+    if (cached && now() - cached.at <= LAYOUT_CACHE_MS) return cached.layout;
+    const layout = await deps.getLayout();
+    cached = { at: now(), layout };
+    return layout;
+  }
+
+  async function target(req: WorkTargetRequest): Promise<void> {
+    try {
+      await deps.port.show(req, { away: deps.away() });
+    } catch {
+      // Presence is decoration; a failure must never reach the tool.
+    }
+  }
+
+  function findSubjectWindow(layout: DesktopLayout, s: WorkSubject): WindowDetail | null {
+    if (s.kind === "browser") {
+      const browsers = layout.windows.filter(
+        (w) => !w.minimized && !isExcluded(w) && isBrowserClass(w.app),
+      );
+      return browsers.length === 1 ? (browsers[0] ?? null) : null;
+    }
+    const clients = deps.ideClients?.() ?? [];
+    return findIdeWindow(layout, clients, s.kind === "path" ? s.path : null, isExcluded);
+  }
+
   return {
-    async target(req) {
+    target,
+    async subject(s) {
       try {
-        await deps.port.show(req, { away: deps.away() });
+        const layout = await cachedLayout();
+        if (!layout) return;
+        const found = findSubjectWindow(layout, s);
+        if (found) await target({ kind: "datapad", windowRect: windowRectOf(found) });
       } catch {
-        // Presence is decoration; a failure must never reach the tool.
+        // Looking for the window is part of the decoration too.
       }
     },
-    // Filled in by a later step: subject-driven targets and launch tracking.
-    async subject() {},
-    launch: (_hint, run) => run(),
+    async launch(hint, run) {
+      const getLayout = deps.getLayout;
+      let before: Set<string> | null = null;
+      if (getLayout) {
+        try {
+          const layout = await getLayout();
+          cached = { at: now(), layout };
+          before = new Set(layout.windows.map((w) => w.id));
+        } catch {
+          before = null;
+        }
+      }
+      const result = await run();
+      if (getLayout && before) {
+        const signal = deps.turnSignal?.() ?? new AbortController().signal;
+        watchForNewWindow({
+          getLayout,
+          before,
+          ...(hint.appId ? { appId: hint.appId } : {}),
+          isExcluded,
+          // Not awaited: she goes to the window while the tool carries on.
+          onWindow: (w) => void target({ kind: "window", windowRect: windowRectOf(w) }),
+          signal,
+        }).catch(() => undefined);
+      }
+      return result;
+    },
   };
+}
+
+/**
+ * Windows she never goes to: her own, private or banking ones, and any the user's rules exclude.
+ * Titles are read here to decide and go no further.
+ */
+export function presenceWindowExcluded(
+  w: WindowDetail,
+  ownApps: readonly string[],
+  policy: ExclusionPolicy | null,
+): boolean {
+  const app = w.app.toLowerCase();
+  if (ownApps.some((own) => own.toLowerCase() === app)) return true;
+  if (isPrivateWindowTitle(w.title) || isBankingWindowTitle(w.title)) return true;
+  return policy?.isExcluded({ app: w.app, title: w.title }) === true;
 }
 
 /** The four numbers of a window's box and nothing else: never spread a window, it has a title. */

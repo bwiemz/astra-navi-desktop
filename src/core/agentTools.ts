@@ -960,6 +960,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
           const policy = host.policy();
           if (policy.workspace) {
             await mkdir(policy.workspace, { recursive: true, mode: 0o700 });
+            await host.presence?.subject({ kind: "path", path: policy.workspace });
           }
           let capturedSnapshotId: string | undefined;
           let undoWarning = "";
@@ -1104,6 +1105,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
         async (input) => {
           const policy = host.policy();
           const path = await resolveToolPath(input.path, policy);
+          await host.presence?.subject({ kind: "path", path });
           const info = await stat(path);
           if (!info.isFile()) return `${path} is not a file.`;
           const workspaceCanon = policy.workspace ? await canonical(policy.workspace) : "";
@@ -1209,6 +1211,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
         async (input) => {
           const policy = host.policy();
           const path = await resolveToolPath(input.path, policy);
+          await host.presence?.subject({ kind: "path", path });
           let capturedSnapshotId: string | undefined;
           let undoWarning = "";
           let partialSnapWarning = "";
@@ -1699,7 +1702,11 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
         host,
         TOOLS.openApp,
         () => "Opening an app",
-        async (input) => `Started ${(await openApp(input.id)).name}.`,
+        async (input) => {
+          const run = () => openApp(input.id);
+          const app = await (host.presence?.launch({ appId: input.id }, run) ?? run());
+          return `Started ${app.name}.`;
+        },
       ),
     }),
 
@@ -1721,7 +1728,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
           const resolved = /^https?:\/\//i.test(input.target)
             ? input.target
             : await resolveToolPath(input.target, host.policy());
-          await openTarget(resolved);
+          await (host.presence?.launch({}, () => openTarget(resolved)) ?? openTarget(resolved));
           return `Opened ${resolved}.`;
         },
       ),

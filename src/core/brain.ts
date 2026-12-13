@@ -7,7 +7,11 @@ import type {
 } from "node-llama-cpp";
 import type { BrainEvent, InferenceLocalityView, PermissionDecision } from "../shared/ipc.ts";
 import type { WorkPresencePort } from "../shared/workPresence.ts";
-import { createToolPresence, type ToolPresence } from "./workPresenceHost.ts";
+import {
+  createToolPresence,
+  presenceWindowExcluded,
+  type ToolPresence,
+} from "./workPresenceHost.ts";
 import { buildSnapshotCapturedEvent } from "../shared/snapshotUndoEvents.ts";
 import { defineChatSessionFunction } from "./toolFunction.ts";
 import {
@@ -778,6 +782,8 @@ export class Brain {
   /** The reply being written answers a message from another device: nobody is at the PC. */
   private turnAway = false;
   private toolPresenceMember: ToolPresence | undefined;
+  /** Stops a late-window watch when the turn that started it is over. */
+  private presenceTurn = new AbortController();
   /** How many tools that do something lasting ran in the reply being written. */
   private actionsRun = 0;
   /** What her tools did in the reply being written, for her journal. */
@@ -2093,6 +2099,7 @@ export class Brain {
       }
     }
     this.abort = new AbortController();
+    this.resetPresenceTurn();
     const { signal } = this.abort;
     deps.emit({
       type: "status",
@@ -3848,6 +3855,7 @@ export class Brain {
       if (untold && !message.retold && !this.disposed)
         this.backlog.unshift({ ...message, retold: true });
       this.abort = null;
+      this.resetPresenceTurn();
       this.turnConsent = null;
       this.denyAllPending();
       if (turnDryRun && historyBeforeDryRun !== null) {
@@ -4769,9 +4777,29 @@ export class Brain {
     };
   }
 
+  private resetPresenceTurn(): void {
+    this.presenceTurn.abort();
+    this.presenceTurn = new AbortController();
+  }
+
   /** One per brain; reads `turnAway` live so a reply from another device is never copied stale. */
   private toolPresence(port: WorkPresencePort): ToolPresence {
-    this.toolPresenceMember ??= createToolPresence({ port, away: () => this.turnAway });
+    const hands = this.deps.hands;
+    const ownApps = hands?.ownApps ?? ["Astra Navi", "astra-navi-desktop", "ai-chan-desktop"];
+    const adapter = this.deps.desktop?.adapter;
+    this.toolPresenceMember ??= createToolPresence({
+      port,
+      away: () => this.turnAway,
+      ...(adapter || hands
+        ? {
+            getLayout: () =>
+              adapter ? adapter.windowManager.layout() : desktopLayout(hands?.scriptDir ?? ""),
+          }
+        : {}),
+      ideClients: () => this.deps.directHands?.ide?.ideBridge?.listClients() ?? [],
+      isExcluded: (w) => presenceWindowExcluded(w, ownApps, this.exclusionPolicy),
+      turnSignal: () => this.presenceTurn.signal,
+    });
     return this.toolPresenceMember;
   }
 

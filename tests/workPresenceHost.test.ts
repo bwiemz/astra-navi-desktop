@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
-import { createToolPresence } from "../src/core/workPresenceHost.ts";
+import { createToolPresence, type ToolPresenceDeps } from "../src/core/workPresenceHost.ts";
 import type { WorkPresencePort, WorkTargetRequest } from "../src/shared/workPresence.ts";
+
+import { layoutOf, pwin } from "./helpers/presenceWindows.ts";
 
 const REQ: WorkTargetRequest = {
   kind: "type",
@@ -37,9 +39,158 @@ describe("createToolPresence", () => {
     await expect(presence.target(REQ)).resolves.toBeUndefined();
   });
 
-  it("subject resolves and launch just runs", async () => {
+  it("subject resolves and launch just runs without a layout source", async () => {
     const presence = createToolPresence({ port: { show: async () => "ready" }, away: () => false });
     await expect(presence.subject({ kind: "ide" })).resolves.toBeUndefined();
     await expect(presence.launch({}, async () => 7)).resolves.toBe(7);
+  });
+});
+
+describe("subject and launch", () => {
+  const ide = pwin({
+    id: "i",
+    app: "code",
+    title: "secret title",
+    x: 5,
+    y: 6,
+    width: 700,
+    height: 500,
+  });
+  const clients = [{ ide: "vscode", workspaces: ["/p/proj"], lastSeenAt: "2026-12-12T10:00:00Z" }];
+
+  function build(over: Partial<ToolPresenceDeps> = {}) {
+    const show = vi.fn<WorkPresencePort["show"]>(async () => "ready");
+    const getLayout = vi.fn(async () => layoutOf(ide));
+    const presence = createToolPresence({
+      port: { show },
+      away: () => false,
+      getLayout,
+      ideClients: () => clients,
+      isExcluded: () => false,
+      turnSignal: () => new AbortController().signal,
+      ...over,
+    });
+    return { presence, show, getLayout };
+  }
+
+  it("sends one datapad with the IDE window's rect and nothing else", async () => {
+    const { presence, show } = build();
+    await presence.subject({ kind: "path", path: "/p/proj/src/a.ts" });
+    expect(show).toHaveBeenCalledTimes(1);
+    expect(show.mock.calls[0]?.[0]).toEqual({
+      kind: "datapad",
+      windowRect: { x: 5, y: 6, width: 700, height: 500 },
+    });
+    expect(JSON.stringify(show.mock.calls)).not.toContain("secret");
+  });
+
+  it("reuses the layout for two seconds", async () => {
+    let t = 1000;
+    const { presence, getLayout } = build({ now: () => t });
+    await presence.subject({ kind: "ide" });
+    t += 1900;
+    await presence.subject({ kind: "ide" });
+    expect(getLayout).toHaveBeenCalledTimes(1);
+    t += 200;
+    await presence.subject({ kind: "ide" });
+    expect(getLayout).toHaveBeenCalledTimes(2);
+  });
+
+  it("sends nothing for a path outside every workspace or with no IDE connected", async () => {
+    const outside = build();
+    await outside.presence.subject({ kind: "path", path: "/elsewhere/a.ts" });
+    expect(outside.show).not.toHaveBeenCalled();
+    const noIde = build({ ideClients: () => [] });
+    await noIde.presence.subject({ kind: "ide" });
+    expect(noIde.show).not.toHaveBeenCalled();
+  });
+
+  it("goes to the one browser window, and to none when there are two or none", async () => {
+    const ff = pwin({ id: "f", app: "org.mozilla.firefox", x: 1, y: 2, width: 3, height: 4 });
+    const one = build({ getLayout: async () => layoutOf(ide, ff) });
+    await one.presence.subject({ kind: "browser" });
+    expect(one.show.mock.calls[0]?.[0]).toEqual({
+      kind: "datapad",
+      windowRect: { x: 1, y: 2, width: 3, height: 4 },
+    });
+    const two = build({
+      getLayout: async () => layoutOf(ff, pwin({ id: "g", app: "Google-Chrome" })),
+    });
+    await two.presence.subject({ kind: "browser" });
+    expect(two.show).not.toHaveBeenCalled();
+    const zero = build();
+    await zero.presence.subject({ kind: "browser" });
+    expect(zero.show).not.toHaveBeenCalled();
+  });
+
+  it("swallows a failing layout", async () => {
+    const { presence, show } = build({ getLayout: async () => Promise.reject(new Error("x")) });
+    await expect(presence.subject({ kind: "ide" })).resolves.toBeUndefined();
+    expect(show).not.toHaveBeenCalled();
+  });
+
+  it("launch returns run()'s value even when the watcher finds nothing", async () => {
+    vi.useFakeTimers();
+    try {
+      const { presence, show } = build();
+      await expect(presence.launch({ appId: "gimp.desktop" }, async () => "ok")).resolves.toBe(
+        "ok",
+      );
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(show).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("launch announces a window that appears later, without waiting for the reply", async () => {
+    vi.useFakeTimers();
+    try {
+      let opened = false;
+      const fresh = pwin({ id: "new", app: "gimp", x: 9, y: 8, width: 7, height: 6 });
+      const show = vi.fn<WorkPresencePort["show"]>(() => new Promise<never>(() => undefined));
+      const { presence } = build({
+        getLayout: async () => (opened ? layoutOf(ide, fresh) : layoutOf(ide)),
+        port: { show },
+      });
+      const result = await presence.launch({ appId: "gimp.desktop" }, async () => {
+        opened = true;
+        return 3;
+      });
+      expect(result).toBe(3);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(show).toHaveBeenCalledTimes(1);
+      expect(show.mock.calls[0]?.[0]).toEqual({
+        kind: "window",
+        windowRect: { x: 9, y: 8, width: 7, height: 6 },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("launch runs and returns when the snapshot fails, with no watcher", async () => {
+    const getLayout = vi.fn(async () => Promise.reject(new Error("no layout")));
+    const { presence, show } = build({ getLayout });
+    await expect(presence.launch({}, async () => "ran")).resolves.toBe("ran");
+    expect(getLayout).toHaveBeenCalledTimes(1);
+    expect(show).not.toHaveBeenCalled();
+  });
+
+  it("launch stops watching when the turn signal aborts", async () => {
+    vi.useFakeTimers();
+    try {
+      const abort = new AbortController();
+      const getLayout = vi.fn(async () => layoutOf(ide));
+      const { presence } = build({ getLayout, turnSignal: () => abort.signal });
+      await presence.launch({}, async () => 1);
+      abort.abort();
+      await vi.advanceTimersByTimeAsync(100);
+      const calls = getLayout.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(getLayout.mock.calls.length).toBe(calls);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

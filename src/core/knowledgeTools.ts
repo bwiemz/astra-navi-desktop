@@ -68,6 +68,7 @@ export function createKnowledgeTools(host: ToolHost): ChatSessionModelFunctions 
             input.folder?.trim() || (policy.home ?? homedir()),
             policy,
           );
+          await host.presence?.subject({ kind: "path", path: folder });
           const found = await findFiles(
             { name: input.name, content: input.content, folder, skipDirs: policy.privateDirs },
             host.signal(),

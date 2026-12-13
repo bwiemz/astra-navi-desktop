@@ -900,6 +900,7 @@ export function createDirectHandTools(
         DIRECT_HAND_TOOLS.ideContext,
         () => "Reading active IDE context",
         async (input) => {
+          await host.presence?.subject({ kind: "ide" });
           const policy = host.policy();
           const result = await readIdeContext(
             {
@@ -948,6 +949,7 @@ export function createDirectHandTools(
           // ALWAYS latch outside-text taint because web page titles/URLs/DOM are untrusted.
           host.noteOutsideText();
           host.noteLocalOnly?.(["direct-hand:browser_tab"]);
+          await host.presence?.subject({ kind: "browser" });
           const result = await readBrowserTab(
             {
               ...(input.browser ? { browser: input.browser } : {}),
