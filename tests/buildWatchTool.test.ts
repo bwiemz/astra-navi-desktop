@@ -620,27 +620,59 @@ describe("asking her to watch a build", () => {
     expect(items).toHaveLength(1);
   });
 
-  it("says it can't take a deadline yet", async () => {
+  it("takes an end Captain gives and confirms the exact time", async () => {
     const r = await rig({ ubtApproved: true });
     await makeProject(r.workspace, "Orbit");
-    const before = Date.now();
 
-    const reply = await r.tool(TOOLS.watchBuild)({ project: "Orbit", until: "18:00" });
+    const reply = await r.tool(TOOLS.watchBuild)({ project: "Orbit", until: "for the next hour" });
+
+    expect(reply).toMatch(/I'll watch until \d\d:\d\d/);
+    expect(reply).not.toMatch(/can't take a deadline/);
     const [watch] = activeWatches(r);
-    expect(reply).toBe(
-      `${watch?.promise} I can't take a deadline yet, so I'll watch for 12 hours.`,
-    );
-    const lifetime = Date.parse(watch?.endsAt ?? "") - before;
-    expect(lifetime).toBeGreaterThanOrEqual(12 * 3_600_000);
-    expect(lifetime).toBeLessThan(12 * 3_600_000 + 60_000);
+    expect(watch?.deadline).toBeDefined();
+    expect(watch?.deadline).toBe(watch?.endsAt);
+  });
+
+  it.each(["whenever", "for 30 hours"])(
+    "refuses until %j before asking at the PC, and approves nothing",
+    async (until) => {
+      const r = await rig({ ubtApproved: true });
+      const elsewhere = join(r.root, "elsewhere");
+      await makeProject(elsewhere, "Orbit");
+      r.ideFolders.push(elsewhere);
+
+      // The verdict puts no question, and the tool says what is wrong with the end.
+      expect(await toolVerdict(TOOLS.watchBuild, { project: "Orbit", until }, r.policy)).toEqual({
+        decision: "allow",
+      });
+      const reply = await r.tool(TOOLS.watchBuild)({ project: "Orbit", until });
+      expect(reply).toMatch(/I didn't understand when to stop|up to 24 hours/);
+      expect(r.asked).toEqual([]);
+      expect(activeWatches(r)).toEqual([]);
+      const record = JSON.parse(await readFile(join(r.dataDir, "commitments.json"), "utf8")) as {
+        approvedWatchRoots: string[];
+      };
+      expect(record.approvedWatchRoots).toEqual([]);
+    },
+  );
+
+  it("says why when until is unclear", async () => {
+    const r = await rig({ ubtApproved: true });
+    await makeProject(r.workspace, "Orbit");
+
+    const reply = await r.tool(TOOLS.watchBuild)({ project: "Orbit", until: "whenever" });
+
+    expect(reply).toContain("I didn't understand when to stop");
+    expect(activeWatches(r)).toEqual([]);
   });
 
   it("the reminders tool lists and cancels build watches", async () => {
     const r = await rig({ ubtApproved: true });
     await makeProject(r.workspace, "Orbit");
-    await r.tool(TOOLS.watchBuild)({ project: "Orbit" });
+    await r.tool(TOOLS.watchBuild)({ project: "Orbit", until: "for the next hour" });
     const [watch] = activeWatches(r);
     if (!watch) throw new Error("expected a watch");
+    expect(watch.promise).toMatch(/I'll watch until \d\d:\d\d( tomorrow)?\.$/);
 
     expect(await r.tool(TOOLS.reminders)({})).toBe(`Build watch [${watch.id}] ${watch.promise}`);
 
