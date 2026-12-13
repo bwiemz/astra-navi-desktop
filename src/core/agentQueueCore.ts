@@ -1216,6 +1216,8 @@ export interface WorkspaceWorkflowRuntimeRef {
       },
     ): Promise<unknown>;
     ratifyWorkflow?(workflowId: string): Promise<unknown>;
+    /** Deletes a saved workflow; false when there is none with that id. */
+    removeWorkflow?(id: string): Promise<boolean>;
     /**
      * Cancels the runs `run` started without a signal of the caller's, by run id or workflow
      * id: the step running is stopped and no later step runs. Queued jobs are cancelled

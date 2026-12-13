@@ -778,6 +778,19 @@ function invocationFingerprint(invocation: WorkflowStepInvocation): string {
  * as what it would run changes (other parameters, an edited or repaired step).
  */
 /** True for a key from `workflow.preview` (`<index>:<stepId>@<digest>`), not a bare step id. */
+/**
+ * An approval function that allows exactly the steps whose content-bound key is listed, and
+ * asks `fallback` about every other step. A step's `approvalKey` is always a content-bound
+ * key, so a bare step id in the list matches nothing.
+ */
+export function approveStepForKeys(
+  keys: readonly string[],
+  fallback: StepApprovalFn,
+): StepApprovalFn {
+  const allowedKeys = new Set(keys);
+  return async (ctx) => (allowedKeys.has(ctx.approvalKey) ? true : fallback(ctx));
+}
+
 export function isStepApprovalKey(value: string): boolean {
   return /^\d+:.+@[0-9a-f]{24}$/.test(value);
 }
@@ -3490,6 +3503,19 @@ export class WorkflowRunner {
   ): Promise<{ workflowId: string; version: number; steps: WorkflowStepPreview[] }> {
     const workflow = await this.recorder.load(workflowId);
     if (!workflow) throw new Error(`Unknown workflow "${workflowId}".`);
+    return this.previewSpec(workflow, params, options);
+  }
+
+  /**
+   * The same preview for a spec that is not saved yet, in any status, so a task can be shown
+   * to the user (and approved by its keys) before anything is written to disk. Nothing is
+   * run and nobody is asked.
+   */
+  async previewSpec(
+    workflow: WorkflowSpec,
+    params: Readonly<Record<string, unknown>> = {},
+    options: Pick<ExecuteWorkflowOptions, "policyContext"> = {},
+  ): Promise<{ workflowId: string; version: number; steps: WorkflowStepPreview[] }> {
     validateWorkflowParams(workflow, params);
     const steps: WorkflowStepPreview[] = [];
     for (let idx = 0; idx < workflow.steps.length; idx += 1) {
@@ -3520,6 +3546,11 @@ export class WorkflowRunner {
       }
     }
     return { workflowId: workflow.id, version: workflow.version, steps };
+  }
+
+  /** Deletes a saved workflow; false when there is no workflow with that id. */
+  async removeWorkflow(workflowId: string): Promise<boolean> {
+    return this.recorder.delete(workflowId);
   }
 
   async getWorkflow(workflowId: string): Promise<WorkflowSpec | null> {
@@ -5080,8 +5111,7 @@ export function registerWorkspaceWorkflowSubsystem(
     }
     // Only keys count here: a bare id must be bound to the step's content first
     // (`bindStepApprovals`), when the approval is given rather than when the step runs.
-    const allowedKeys = new Set(approvedStepIds.filter(isStepApprovalKey));
-    return async (ctx) => (allowedKeys.has(ctx.approvalKey) ? true : fallback(ctx));
+    return approveStepForKeys(approvedStepIds.filter(isStepApprovalKey), fallback);
   };
 
   // Runs started directly (the workflow.run RPC, Run in Mission Control), so a cancel can
@@ -5312,6 +5342,7 @@ export function registerWorkspaceWorkflowSubsystem(
           bindStepApprovals: (workflowId, params, approvals) =>
             ready.runner.bindStepApprovals(workflowId, params ?? {}, approvals),
           ratifyWorkflow: (workflowId) => ready.runner.ratifyWorkflow(workflowId),
+          removeWorkflow: (workflowId) => ready.runner.removeWorkflow(workflowId),
           diff: (workflowId, fromVersion, toVersion) =>
             ready.runner.diff(workflowId, fromVersion, toVersion),
           exportWorkflow: (workflowId) => ready.runner.exportWorkflow(workflowId),
@@ -5597,6 +5628,11 @@ export function registerWorkspaceWorkflowSubsystem(
         return principalContextStore.run({ principal: rpcCtx?.principal }, () =>
           r.preview(wfId, wfParams),
         );
+      },
+      "workflow.remove": async (params) => {
+        const { runner: r } = ensureReady();
+        const wfId = requireStringId(params);
+        return { removed: await r.removeWorkflow(wfId) };
       },
       "workflow.ratify": async (params) => {
         const { runner: r } = ensureReady();
