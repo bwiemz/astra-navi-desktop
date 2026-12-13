@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Brain } from "../src/core/brain.ts";
 import { TOOLS } from "../src/core/permissions.ts";
+import type { TurnTrace } from "../src/core/trace.ts";
 import type { BrainEvent } from "../src/shared/ipc.ts";
 import { fakeHoldTimers } from "./helpers/fakeHoldTimers.ts";
 import { expectNoThrownErrors, scriptedBrain, type Prompted } from "./helpers/scriptedBrain.ts";
@@ -60,6 +61,7 @@ describe("approvals he spoke over", () => {
     brain: Brain;
     events: BrainEvent[];
     audited: { tool: string; outcome: string }[];
+    traces: TurnTrace[];
     run(script: (prompt: Prompted, brain: Brain) => Promise<void>): Promise<void>;
   }> {
     const rig = await scriptedBrain(dir, { holdTimers: fakeHoldTimers() });
@@ -67,6 +69,7 @@ describe("approvals he spoke over", () => {
       brain: rig.brain,
       events: rig.events,
       audited: rig.audited,
+      traces: rig.traces,
       run: async (script) => {
         rig.script.reply = (prompt) => script(prompt, rig.brain);
         rig.brain.send("Make the marker.");
@@ -106,7 +109,7 @@ describe("approvals he spoke over", () => {
   });
 
   it("the model's text does not say he said no", async () => {
-    const { brain, events, audited, run } = await setup();
+    const { brain, events, audited, traces, run } = await setup();
     let result = "";
     await run(async (prompt, b) => {
       const call = tool(prompt, TOOLS.runCommand)(touch("two"));
@@ -121,6 +124,14 @@ describe("approvals he spoke over", () => {
     expect(result).not.toContain("The user said no");
     expect(audited).toContainEqual(
       expect.objectContaining({ tool: TOOLS.runCommand, outcome: "declined" }),
+    );
+    // The turn's trace carries the gate and why: he spoke over it, no one refused it.
+    expect(traces.flatMap((trace) => trace.calls)).toContainEqual(
+      expect.objectContaining({
+        tool: TOOLS.runCommand,
+        gate: "ask-declined",
+        gateReason: "he spoke over the question",
+      }),
     );
     await brain.dispose();
   });
@@ -167,6 +178,28 @@ describe("approvals he spoke over", () => {
     await brain.dispose();
   });
 
-  // Task 6 turns it on: the edit turn is what denies a question opened during the hold.
-  it.todo("a question opened during the hold is denied when his words become an edit turn");
+  it("a question opened during the hold is denied when his words become an edit turn", async () => {
+    const { brain, events, run } = await setup();
+    let turns = 0;
+    const said: string[] = [];
+    await run(async (prompt, b) => {
+      turns += 1;
+      if (turns > 1) {
+        said.push(prompt.text);
+        prompt.say("[[neutral]] Using the other folder, Captain.");
+        return;
+      }
+      b.holdForWords();
+      // Asked while held: it waits for his words, and his words are an edit of this answer.
+      const call = tool(prompt, TOOLS.runCommand)(touch("five"));
+      b.send("use the other folder");
+      await call.catch(() => undefined);
+    });
+    expect(said).toHaveLength(1);
+    expect(said[0]).toContain("use the other folder");
+    expect(questions(events)).toEqual([]);
+    expect(resolved(events)).toEqual([]);
+    await expect(access(join(dir, "five"))).rejects.toThrow();
+    await brain.dispose();
+  });
 });

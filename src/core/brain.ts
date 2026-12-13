@@ -14,6 +14,7 @@ import type {
   PermissionDecision,
   VoiceHoldRelease,
 } from "../shared/ipc.ts";
+import { isWorkPhrase } from "../shared/interruptionPhrases.ts";
 import { buildSnapshotCapturedEvent } from "../shared/snapshotUndoEvents.ts";
 import { defineChatSessionFunction } from "./toolFunction.ts";
 import {
@@ -484,6 +485,11 @@ interface QueuedMessage {
   wrapUp?: boolean;
   /** True when queued automatically after a productive turn hit the per-segment step ceiling. */
   continuation?: boolean;
+  /**
+   * His words that settled a hold as an edit of her answer. Set only by `send`, on that settle:
+   * never from `SendOptions` or the wire.
+   */
+  interruption?: boolean;
   /** 1-based auto-continuation segment index (`1..maxAutoContinuations`). */
   continuationIndex?: number;
   /** Announcement carrying untrusted external text (e.g. email/notice) requiring quarantine (F6.2). */
@@ -1535,7 +1541,7 @@ export class Brain {
   send(text: string, options: SendOptions = {}): boolean {
     const trimmed = text.trim();
     if (!this.wouldTake(text, options)) return false;
-    this.enqueue({
+    const message: QueuedMessage = {
       text: trimmed,
       spoken: options.spoken === true,
       ...(options.sttMs === undefined ? {} : { sttMs: options.sttMs }),
@@ -1559,8 +1565,44 @@ export class Brain {
       ...(options.audioTaint === true ? { audioTaint: true } : {}),
       ...(options.ticket ? { ticket: options.ticket } : {}),
       seq: (this.sent += 1),
-    });
+    };
+    const settle = this.holdSettleFor(trimmed, options);
+    if (settle === "released") {
+      // "Keep working": the hold ends and the words are not a message of their own.
+      this.wordsHold?.settle("words");
+      options.ticket?.settle("finished");
+      return true;
+    }
+    if (settle === "edit") {
+      // His messages waiting behind her answer go; her own continuation segments are not his.
+      this.dropWaiting((m) => !m.event && !m.correction);
+      // A correction segment belongs to the held answer: its ticket settles when that answer ends.
+      this.backlog = this.backlog.filter((m) => !m.correction);
+      this.denyAllPending();
+      this.wordsHold?.settle("edit");
+      this.backlog.unshift({
+        ...message,
+        interruption: true,
+        taskId: options.taskId ?? this.activeTaskId,
+      });
+      this.abort?.abort();
+      return true;
+    }
+    this.enqueue(message);
     return true;
+  }
+
+  /**
+   * The settle `send(text, …)` would make for these words now, without making it: "released"
+   * for a work phrase while a hold is open, "edit" for anything else, null with no hold open.
+   * Asked synchronously right before `send`.
+   */
+  holdSettleFor(
+    text: string,
+    options: Pick<SendOptions, "taskId"> = {},
+  ): "released" | "edit" | null {
+    if (!this.wordsHold?.isHeld() || options.taskId?.startsWith("queue:")) return null;
+    return isWorkPhrase(ownerWordsOf(text.trim()), this.herName()) ? "released" : "edit";
   }
 
   /**

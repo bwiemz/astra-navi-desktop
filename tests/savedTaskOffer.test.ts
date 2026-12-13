@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChatHistoryItem } from "node-llama-cpp";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { Brain } from "../src/core/brain.ts";
+import { Brain, TurnTicket } from "../src/core/brain.ts";
 import type { Fleet, Machine } from "../src/core/fleet.ts";
 import type { InterruptionHold } from "../src/core/interruptionHold.ts";
 import {
@@ -1097,6 +1097,40 @@ describe("re-running a saved task through the brain", () => {
         { type: "hold", state: "settled", how: "aborted" },
       ]);
       expect(ran.result).not.toMatch(/2 of 2 steps done/);
+    });
+
+    it('a barge-in during step 1 of a saved task, then "keep working": step 2 runs', async () => {
+      let armed = false;
+      let held: HoldForWordsResult | null = null;
+      const ran = { result: "" };
+      const h = await harness(saveThenRun(noBlank, "workflow:tidy-old", ran), {
+        // He talks over her while step 1 runs; step 2 waits for his words.
+        onStep: (command, brain) => {
+          if (!armed || command !== "rm tidy/old.tmp") return;
+          armed = false;
+          held = brain.holdForWords();
+        },
+      });
+      h.brain.send("tidy the workspace");
+      await h.brain.whenIdle();
+      h.brain.send("save that as a task");
+      await h.brain.whenIdle();
+      armed = true;
+      h.brain.send("run Tidy old again");
+      await vi.waitFor(() => expect(pendingWaits(h.brain)).toBe(1), { timeout: 4_000 });
+      expect(held).toBe("held");
+      expect(h.stepCommands).not.toContain("touch tidy/second");
+      // His words are "keep working": the hold ends, and "keep working" is not a message.
+      const keep = new TurnTicket();
+      expect(h.brain.send("keep working", { ticket: keep })).toBe(true);
+      await h.brain.whenIdle();
+      await expect(keep.settled).resolves.toBe("finished");
+      expect(h.stepCommands).toContain("touch tidy/second");
+      expect(h.events.filter((e) => e.type === "hold")).toEqual([
+        HELD,
+        { type: "hold", state: "settled", how: "words" },
+      ]);
+      expect(ran.result).toMatch(/^Ran the saved task "Tidy old": 2 of 2 steps done\./);
     });
 
     it('a held saved task\'s "Run …?" opens only after the settle', async () => {
