@@ -414,6 +414,86 @@ describe("Phase 5 P5-3b: LinuxPlatformAdapter native-first AT-SPI2 routing & Pyt
   });
 });
 
+describe("Wayland: LinuxPlatformAdapter puts native and Python-fallback control rects in screen space", () => {
+  const kcalc = {
+    id: "w1",
+    title: "Editor",
+    app: "kcalc",
+    active: true,
+    minimized: false,
+    pid: 4242,
+    fullScreen: false,
+    dialog: false,
+    x: 480,
+    y: 196,
+    width: 640,
+    height: 508,
+    clientX: 480,
+    clientY: 224,
+  };
+  const save = {
+    n: 1,
+    kind: "button",
+    name: "Save",
+    rect: { x: 10, y: 20, width: 80, height: 30 },
+  };
+
+  it("converts the native result, and the Python fallback result exactly once", async () => {
+    let unavailable = false;
+    const sup = createMockAnhfSupervisor(
+      "linux",
+      "/opt/astra/hands/linux-hands",
+      (method) =>
+        unavailable
+          ? { ok: false, error: "ATSPI_UNAVAILABLE: bus disconnected" }
+          : method === "controls"
+            ? {
+                ok: true,
+                result: {
+                  window: "Editor",
+                  controls: [save],
+                  more: 0,
+                  text: [],
+                  frame: { x: 0, y: 0 },
+                },
+              }
+            : { ok: true, result: {} },
+      [],
+    );
+    const python = {
+      hasAntiCheatGuard: () => false,
+      setAntiCheatGuard: () => undefined,
+      controls: vi.fn(async () => ({
+        window: "Editor",
+        controls: [{ ...save }],
+        more: 0,
+        text: [],
+        frame: { x: 0, y: 0 },
+      })),
+      dispose: vi.fn(async () => undefined),
+    } as unknown as Hands;
+    const adapter = new LinuxPlatformAdapter({
+      scriptDir: "/tmp/s",
+      hands: python,
+      nativeSubstrate: sup,
+      env: { WAYLAND_DISPLAY: "wayland-0" },
+      getDesktopLayout: async () => ({ windows: [kcalc], width: 1920, height: 1080 }),
+    });
+    try {
+      const expected = { x: 490, y: 244, width: 80, height: 30 };
+      const viaNative = await adapter.accessibilityTree.controls({ pid: 4242, title: "Editor" });
+      expect(viaNative.controls[0]?.rect).toEqual(expected);
+      unavailable = true;
+      const viaPython = await adapter.accessibilityTree.controls({ pid: 4242, title: "Editor" });
+      expect(python.controls).toHaveBeenCalledTimes(1);
+      expect(viaPython.controls[0]?.rect).toEqual(expected);
+    } finally {
+      adapter.dispose();
+      sup.dispose();
+    }
+  });
+});
+
 describe("Phase 5 P5-3b: MacOsPlatformAdapter persistent darwin-hands ANHF routing vs JXA fallback", () => {
   it("routes layout/controls/press/fill/pointer/keys/scroll through persistent darwin-hands with ZERO osascript spawns and fail-closed AXSecureTextField refusal", async () => {
     const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];

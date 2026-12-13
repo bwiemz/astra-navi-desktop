@@ -36,8 +36,10 @@ const nearOrigin = (p: { x: number; y: number }): boolean =>
   Math.abs(p.x) <= 1 && Math.abs(p.y) <= 1;
 
 /**
- * Returns a new list with rects offset into screen space when the list is
- * window-relative (frame at the origin while the client area is not). Never mutates.
+ * Returns the input unchanged, or a converted copy with rects offset into screen
+ * space when the list is window-relative (frame at the origin while the client area
+ * is not); never mutates. The copy's `frame` is the client origin it used, so
+ * converting it again is a no-op.
  */
 export function controlsToScreen(
   list: ControlList,
@@ -58,5 +60,9 @@ export function controlsToScreen(
         }
       : { ...c },
   );
-  return { ...list, controls };
+  return {
+    ...list,
+    controls,
+    frame: { x: Math.round(clientOrigin.x), y: Math.round(clientOrigin.y) },
+  };
 }

@@ -1240,6 +1240,7 @@ const LIST_DETAIL = `
     var w = all[i];
     if (!w.normalWindow && !w.dialog) continue;
     var g = w.frameGeometry;
+    var c = w.clientGeometry;
     out.push({
       id: String(w.internalId),
       title: shownTitle(w, 160),
@@ -1250,7 +1251,8 @@ const LIST_DETAIL = `
       fullScreen: !!w.fullScreen,
       dialog: !!w.dialog || !!w.transient,
       order: pile.indexOf(w),
-      x: g.x, y: g.y, width: g.width, height: g.height
+      x: g.x, y: g.y, width: g.width, height: g.height,
+      clientX: c ? c.x : g.x, clientY: c ? c.y : g.y
     });
   }
   var size = workspace.virtualScreenSize;
@@ -1262,7 +1264,10 @@ function isDetail(value: unknown): value is WindowDetail {
   const window = value as unknown as Record<string, unknown>;
   return (
     typeof window["pid"] === "number" &&
-    ["x", "y", "width", "height"].every((key) => typeof window[key] === "number")
+    ["x", "y", "width", "height"].every((key) => typeof window[key] === "number") &&
+    ["clientX", "clientY"].every(
+      (key) => window[key] === undefined || typeof window[key] === "number",
+    )
   );
 }
 
