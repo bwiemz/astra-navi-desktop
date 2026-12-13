@@ -169,6 +169,10 @@ For the offer to continue:
   his original words, a short note of what was done (the calls that ran, by tool name and a one-line
   summary of each result; my call), and the time her wrap-up reply ended. It lapses at his next message
   that is not a yes, or 2 minutes after that time.
+- The offer itself is fixed text the brain adds after her wrap-up, naming the words that work, for
+  example "Say “carry on” if you want me to finish it in the background." The wrap-up prompt tells her
+  not to end with a question of her own, so a "yes" to her own question ("Want me to open it?") can
+  never start a job he did not mean, and he never has to guess which words count (d9bb79, G5).
 - Only his own next message at the PC can answer it, spoken or typed (my call). Events, `queue:` tasks
   and away or phone messages neither answer nor clear it. The match runs in the brain where a message
   is taken in, not in the voice layer.
@@ -180,7 +184,16 @@ For the offer to continue:
   - the job's task is his original words plus the note of what was done, with the instruction to carry
     on from there and not redo a change that already went through (my call: re-running his request
     verbatim could repeat writes or sends);
-  - says one short line that it is carrying on, and that he can see or cancel it in the jobs list.
+  - says one short line that it is carrying on, and that he can see or cancel it in "Background jobs".
+- One name for where the job is: the mission-control panel title ("Concurrent Background Agents",
+  mission-control/agentQueue.ts ~48) and the conversation chip ("Background Job", conversation.ts ~377)
+  both become "Background jobs", in sentence case, and her confirmation line uses the same words
+  (d9bb79, G5).
+- Reporting back (G4 (c), d9bb79's G5 question). Nothing does this today: the queue emits `done` and
+  `failed`, but no listener tells her. For a job the offer started, the daemon listens for that job's
+  `done` or `failed` and calls the brain's existing `announce()` ("a job finished … so she can tell the
+  user in her own words"), with `outsideText` set when the job read outside text. A cancelled job
+  announces nothing: he stopped it himself. Jobs started any other way keep today's behaviour.
 - The job runs as today's chat jobs do (`queue:<id>`, `runQueuedTask`):
   - it inherits no approval: each changing step asks again through `guarded()` → `host.ask` (G4.8);
   - the turn's taint latches go with the job (G4.8). The Brain-wide latches alone are not enough, because
