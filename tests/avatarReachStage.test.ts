@@ -111,6 +111,7 @@ interface ReachStage {
   ): Promise<boolean>;
   rigKind(): string | null;
   setReducedMotion(reduced: boolean): void;
+  lookAt(x: number, y: number): void;
   setWorkPresence(msg: StageWorkPresence): void;
   getReachGeometry(): StageReachGeometry | null;
   onReachReady(listener: (targetId: string) => void): () => void;
@@ -461,6 +462,82 @@ describe("avatar reach on rigs other than her MMD model", () => {
     } finally {
       stage.dispose();
     }
+  });
+});
+
+describe("work gaze on a 2D sprite rig", () => {
+  let stage: ReachStage | null = null;
+
+  beforeEach(async () => {
+    stage = await createStage();
+    const loaded = await stage.load2DSpriteRig(SPRITE_RIG, {
+      ctx: mock2DCtx,
+      loadAsset: async (assetPath) => ({ src: assetPath }),
+    });
+    expect(loaded).toBe(true);
+    expect(stage.rigKind()).toBe("sprite2d");
+  });
+
+  afterEach(() => {
+    stage?.dispose();
+    stage = null;
+    restoreGlobals();
+  });
+
+  function eyeGaze(s: ReachStage): [number, number] {
+    return s.debugSnapshot().info["eyeGaze"] as [number, number];
+  }
+
+  it("turns her eyes toward a look cue's direction, with screen-down as down", () => {
+    const s = stage as ReachStage;
+    frames(s, 0.3);
+    s.setWorkPresence(cue({ phase: "look", lookDir: { dx: 1, dy: 0.5 } }));
+    frames(s, 0.5);
+    const [x, y] = eyeGaze(s);
+    expect(x).toBeCloseTo(1, 2);
+    expect(y).toBeCloseTo(-0.5, 2);
+
+    s.setWorkPresence(cue({ phase: "look", lookDir: { dx: -0.6, dy: -0.4 } }));
+    frames(s, 0.5);
+    const [x2, y2] = eyeGaze(s);
+    expect(x2).toBeCloseTo(-0.6, 2);
+    expect(y2).toBeCloseTo(0.4, 2);
+  });
+
+  it("turns her eyes toward the side of a reach and is still ready at once", () => {
+    const s = stage as ReachStage;
+    const ready: string[] = [];
+    s.onReachReady((id) => ready.push(id));
+    s.setWorkPresence(cue({ targetId: "s-left", side: "left", handTarget: { x: 20, y: 200 } }));
+    expect(ready).toEqual(["s-left"]);
+    frames(s, 0.5);
+    const [x, y] = eyeGaze(s);
+    expect(x).toBeCloseTo(-0.8, 2);
+    expect(y).toBeCloseTo(0, 2);
+
+    s.setWorkPresence(cue({ targetId: "s-right", side: "right", handTarget: { x: 260, y: 200 } }));
+    expect(ready).toEqual(["s-left", "s-right"]);
+    frames(s, 0.5);
+    expect(eyeGaze(s)[0]).toBeCloseTo(0.8, 2);
+  });
+
+  it("leaves her gaze as it was when there is no work cue, and returns to it after one", () => {
+    const s = stage as ReachStage;
+    s.lookAt(0.4, -0.3);
+    frames(s, 0.5);
+    const [x, y] = eyeGaze(s);
+    expect(x).toBeCloseTo(0.4, 2);
+    expect(y).toBeCloseTo(-0.3, 2);
+
+    s.setWorkPresence(cue({ phase: "look", lookDir: { dx: -1, dy: 0 } }));
+    frames(s, 0.5);
+    expect(eyeGaze(s)[0]).toBeLessThan(-0.5);
+
+    s.setWorkPresence(cue({ phase: "done" }));
+    frames(s, 0.5);
+    const [x2, y2] = eyeGaze(s);
+    expect(x2).toBeCloseTo(0.4, 2);
+    expect(y2).toBeCloseTo(-0.3, 2);
   });
 });
 

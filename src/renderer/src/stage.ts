@@ -794,6 +794,18 @@ const REACH_CHILD: Partial<Record<RigBoneKey, RigBoneKey>> = {
   rightElbow: "rightHand",
 };
 
+/** Where her work wants her eyes (x right, y up, -1..1) and how strongly, 0..1. */
+interface WorkGaze {
+  x: number;
+  y: number;
+  w: number;
+}
+
+/** `base` moved toward the work gaze on one axis by its weight; `base` itself with no work cue. */
+function towardWorkGaze(base: number, work: WorkGaze | null, axis: "x" | "y"): number {
+  return work ? base + (work[axis] - base) * work.w : base;
+}
+
 /** MMD: babylon-mmd bone world matrices are model space, and PMX rest rotations are identity. */
 function mmdReachAccess(
   model: MmdModel,
@@ -3876,7 +3888,7 @@ export class Stage {
   }
 
   /** Where her eyes go for her work, with how strongly: her hand while reaching, else a look. */
-  private workGaze(): { x: number; y: number; w: number } | null {
+  private workGaze(): WorkGaze | null {
     const frame = this.reachFrame;
     if (frame?.gaze && frame.weight > 0) return { ...frame.gaze, w: Math.min(1, frame.weight) };
     return this.workLook ? { ...this.workLook, w: 1 } : null;
@@ -5127,11 +5139,15 @@ export class Stage {
     const desiredEyeY = useDesktopCursor
       ? (this.desktopCursorDir?.dy ?? 0) * 0.5
       : this.gazeTarget.y;
+    // Work presence comes first, mixed as in 3D: toward a look cue, or the side she points to.
+    const work = this.workGaze();
+    const eyeX = towardWorkGaze(desiredEyeX, work, "x");
+    const eyeY = towardWorkGaze(desiredEyeY, work, "y");
 
-    this.eyeGaze.x = approach(this.eyeGaze.x, desiredEyeX * awake, 26, safeDt);
-    this.eyeGaze.y = approach(this.eyeGaze.y, desiredEyeY * awake, 26, safeDt);
-    this.gaze.x = approach(this.gaze.x, desiredEyeX * awake, 7.5, safeDt);
-    this.gaze.y = approach(this.gaze.y, desiredEyeY * awake, 7.5, safeDt);
+    this.eyeGaze.x = approach(this.eyeGaze.x, eyeX * awake, 26, safeDt);
+    this.eyeGaze.y = approach(this.eyeGaze.y, eyeY * awake, 26, safeDt);
+    this.gaze.x = approach(this.gaze.x, eyeX * awake, 7.5, safeDt);
+    this.gaze.y = approach(this.gaze.y, eyeY * awake, 7.5, safeDt);
     this.touchSquishDeg = approach(this.touchSquishDeg, 0, 8.5, safeDt);
     this.paralinguistic.leanForward = approach(
       this.paralinguistic.leanForward,
@@ -5508,12 +5524,10 @@ export class Stage {
     const saccadeScale = hologramGazeActive ? 0.3 : 1;
     // Work presence comes first: eyes on her hand while she reaches, or toward a look cue.
     const work = this.workGaze();
-    const toWork = (base: number, aim: number): number =>
-      work ? base + (aim - base) * work.w : base;
-    const eyeX = toWork(desiredEyeX, work?.x ?? 0);
-    const eyeY = toWork(desiredEyeY, work?.y ?? 0);
-    const headX = toWork(desiredHeadX, work?.x ?? 0);
-    const headY = toWork(desiredHeadY, work?.y ?? 0);
+    const eyeX = towardWorkGaze(desiredEyeX, work, "x");
+    const eyeY = towardWorkGaze(desiredEyeY, work, "y");
+    const headX = towardWorkGaze(desiredHeadX, work, "x");
+    const headY = towardWorkGaze(desiredHeadY, work, "y");
 
     const perchSeated =
       this.perchTelemetry.enabled &&
