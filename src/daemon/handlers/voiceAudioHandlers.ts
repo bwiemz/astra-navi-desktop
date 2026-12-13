@@ -141,7 +141,18 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
   let voiceBroken = false;
   let voiceNeedsModel = false;
   let voiceErrorClass: ErrorClass | null = null;
-  let voiceGpu = false;
+  /** Whether the voice last ran on the graphics card, ignoring a game yield; kept across a rebuild. */
+  let voiceGpuLastSeen = false;
+  /** The built voice once it has built, so `usesGpu` reads its live state. */
+  let builtVoice: DaemonVoice | null = null;
+
+  function gpuBackendActive(built: DaemonVoice): { active: boolean; yielded: boolean } {
+    const expressive = built.status().expressiveTts;
+    return {
+      active: expressive?.enabled === true && expressive.activeBackend === "expressive-gpu",
+      yielded: expressive?.gameModeYielded === true,
+    };
+  }
   let hearingBroken = false;
   let hearingErrorClass: ErrorClass | null = null;
 
@@ -178,11 +189,16 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
     voiceBroken = false;
     voiceNeedsModel = false;
     voiceErrorClass = null;
-    const expressive = built.status().expressiveTts;
-    voiceGpu =
-      expressive?.enabled === true &&
-      expressive.activeBackend === "expressive-gpu" &&
-      !expressive.gameModeYielded;
+    const { active, yielded } = gpuBackendActive(built);
+    // A game yield is not evidence the voice stopped being a GPU voice.
+    if (!yielded) voiceGpuLastSeen = active;
+  }
+
+  /** True while her speech may use the card: live once built, else what it last did. */
+  function voiceUsesGpu(): boolean {
+    if (builtVoice === null) return voiceGpuLastSeen;
+    const { active, yielded } = gpuBackendActive(builtVoice);
+    return active && !yielded;
   }
 
   function herVoice(): Promise<DaemonVoice> {
@@ -204,6 +220,12 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
           }),
       );
       voice = building;
+      building.then(
+        (built) => {
+          if (voice === building) builtVoice = built;
+        },
+        () => undefined,
+      );
       building.catch((error: unknown) => {
         if (voice === building) voice = null;
         noteVoiceError(error);
@@ -390,7 +412,7 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
       async rebuild(): Promise<void> {
         const current = voice;
         voice = null;
-        voiceGpu = false;
+        builtVoice = null;
         if (current) await current.then((built) => built.dispose()).catch(() => undefined);
       },
       async synthTest(): Promise<{ samples: Float32Array; sampleRate: number }> {
@@ -414,12 +436,11 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
         return voiceBroken ? "broken" : "ok";
       },
       lastErrorClass: () => voiceErrorClass,
-      usesGpu: () => voiceGpu,
+      usesGpu: voiceUsesGpu,
       async cpuFallback(): Promise<void> {
         // In memory only: no setting changes, and it ends with the next rebuild or after a game.
         const built = await herVoice();
         built.yieldForGame();
-        voiceGpu = false;
       },
     },
     hearing: {
@@ -456,6 +477,7 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
     voiceOpen = false;
     const currentVoice = voice;
     voice = null;
+    builtVoice = null;
     const voiceClosed = currentVoice
       ? currentVoice.then((built) => built.dispose()).catch(() => undefined)
       : Promise.resolve();

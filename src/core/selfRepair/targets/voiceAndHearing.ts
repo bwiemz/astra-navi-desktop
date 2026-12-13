@@ -187,7 +187,10 @@ export function hearingTarget(
         };
       }
     },
-    verifyUsesGpu: false,
+    // The round trip speaks through the voice, which may be on the card; read when a check starts.
+    get verifyUsesGpu() {
+      return voice?.usesGpu?.() === true;
+    },
     verifyTimeoutMs: VERIFY_TIMEOUT_MS,
     voiceOrHearing: true,
   };
