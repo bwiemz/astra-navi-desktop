@@ -348,7 +348,7 @@ describe("BuildWatchSupervisor", () => {
     }
 
     it("sends a standing failure to the phone while you are away, and puts it in the digest", async () => {
-      const alert = vi.fn<(a: { title: string; body: string }) => void>();
+      const alert = vi.fn<(a: { title: string; body: string }) => boolean>(() => true);
       const h = await failAway({ reachable: () => true, alert });
       expect(alert).toHaveBeenCalledTimes(1);
       const sent = alert.mock.calls[0]?.[0];
@@ -366,8 +366,28 @@ describe("BuildWatchSupervisor", () => {
       expect(alert).toHaveBeenCalledTimes(1);
     });
 
+    it.each([
+      [
+        "throws",
+        () =>
+          vi.fn(() => {
+            throw new Error("station down");
+          }),
+      ],
+      ["returns false", () => vi.fn(() => false)],
+    ])("when the alert %s, the digest does not claim a send", async (_name, make) => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      const h = await failAway({ reachable: () => true, alert: make() });
+      const digest = h.holdInDigest.mock.calls.map((c) => c[0].text);
+      expect(digest.some((text) => /use of undeclared identifier/.test(text))).toBe(true);
+      expect(digest.some((text) => /sent it to your phone/.test(text))).toBe(false);
+      expect(h.setNextDecision).toHaveBeenCalledTimes(1);
+      expect(h.raise).not.toHaveBeenCalled();
+      warn.mockRestore();
+    });
+
     it("with no reachable phone, a failure while away waits for your return", async () => {
-      const alert = vi.fn<(a: { title: string; body: string }) => void>();
+      const alert = vi.fn<(a: { title: string; body: string }) => boolean>(() => true);
       const h = await failAway({ reachable: () => false, alert });
       expect(alert).not.toHaveBeenCalled();
       expect(h.raise).not.toHaveBeenCalled();

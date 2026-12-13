@@ -112,7 +112,10 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlerDeps): BuildWatc
           return station?.running === true && station.devices().length > 0;
         },
         alert: (alert) => {
-          deps.getReach()?.recordAlert({ ...alert, kind: "order" });
+          const reach = deps.getReach();
+          if (!reach) return false;
+          reach.recordAlert({ ...alert, kind: "order" });
+          return true;
         },
       },
       inbox: inbox && {

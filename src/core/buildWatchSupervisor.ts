@@ -65,7 +65,8 @@ export interface BuildWatchSupervisorDeps {
   /** The paired phone on the Station: a standing failure goes there while Captain is away. */
   phone?: {
     reachable(): boolean;
-    alert(alert: { title: string; body: string }): void;
+    /** True only when the alert was recorded. */
+    alert(alert: { title: string; body: string }): boolean;
   };
   inbox?: {
     upsertTask(input: UpsertInboxTaskInput): Promise<unknown>;
@@ -720,13 +721,16 @@ export class BuildWatchSupervisor {
   /** The failure goes to the phone, and a line in the digest tells Captain on return. */
   private sendToPhone(id: string, tell: PendingTell, label: string): void {
     const lineage = tell.lineage ? { ...tell.lineage, label } : undefined;
+    let sent = false;
     this.safely("send a build failure to the phone", () => {
-      this.deps.phone?.alert({
-        title: `The ${label} build failed`,
-        body: tell.text.slice(0, PHONE_BODY_MAX),
-      });
+      sent =
+        this.deps.phone?.alert({
+          title: `The ${label} build failed`,
+          body: tell.text.slice(0, PHONE_BODY_MAX),
+        }) === true;
     });
-    const text = `${tell.text} I sent it to your phone.`;
+    // Only claim the send when it happened; otherwise the plain line still reaches him on return.
+    const text = sent ? `${tell.text} I sent it to your phone.` : tell.text;
     this.safely("keep a line for the digest", () => {
       this.deps.holdInDigest({
         id: lineage ? lineageId(id, lineage) : `${TASK_PREFIX}${id}:phone`,
