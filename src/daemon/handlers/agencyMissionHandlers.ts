@@ -4,7 +4,7 @@ import {
   assertAntiCheatBoundary,
   type AntiCheatBoundaryGuard,
 } from "../../core/antiCheatGuard.ts";
-import type { AgentQueueManager } from "../../core/agentQueueCore.ts";
+import type { AgentQueueManager, QueuedTaskWords } from "../../core/agentQueueCore.ts";
 import type {
   BackgroundBrowserActionKind,
   BackgroundBrowserHands,
@@ -134,9 +134,10 @@ export interface AgencyMissionController {
   ): Promise<MissionRecoveryProposalInput | null>;
   runQueuedTask(
     task: string,
-    signal?: AbortSignal,
-    jobId?: string,
-    onOutsideText?: () => void,
+    signal: AbortSignal | undefined,
+    jobId: string | undefined,
+    onOutsideText: (() => void) | undefined,
+    words: QueuedTaskWords,
   ): Promise<string>;
   /** Where the background job "carry on" starts is queued: the agent queue, when there is one. */
   continueInBackground: CarryOnQueue;
@@ -660,9 +661,10 @@ export function createAgencyMissionHandlers(
 
   async function runQueuedTask(
     task: string,
-    signal?: AbortSignal,
-    jobId?: string,
-    onOutsideText?: () => void,
+    signal: AbortSignal | undefined,
+    jobId: string | undefined,
+    onOutsideText: (() => void) | undefined,
+    words: QueuedTaskWords,
   ): Promise<string> {
     if (deps.config.value.handsOff) {
       throw new Error("Queued task refused: hands-off mode is enabled.");
@@ -696,6 +698,10 @@ export function createAgencyMissionHandlers(
     const stop = (): void => deps.getBrain()?.cancelTask(taskId);
     signal?.addEventListener("abort", stop, { once: true });
     if (brain.hasReadOutsideText()) onOutsideText?.();
+    // His words in a job he typed count as his in its turns until the job ends, however it ends:
+    // a correction of its reply runs under the same task id after the first turn is over.
+    const hisJob = words === "his" ? jobId : undefined;
+    if (hisJob) brain.noteJobWords(hisJob, cleanTask);
     try {
       const res = await unlessAborted(
         deps.sendChat({
@@ -709,6 +715,7 @@ export function createAgencyMissionHandlers(
       if (signal?.aborted) throw new Error("Queued task stopped.");
       return res.reply;
     } finally {
+      if (hisJob) brain.forgetJobWords(hisJob);
       if (deps.getBrain()?.hasReadOutsideText()) onOutsideText?.();
       signal?.removeEventListener("abort", stop);
     }
@@ -754,8 +761,9 @@ export function createAgencyMissionHandlers(
         // `carryOn` has it fail then (`carryOnRunAfterRestart`) instead of hang as running.
         payload: { title, carryOn: true },
         idempotent: false,
+        // His words ride in the brain's continuation map, not in this text of what was done.
         run: ({ job: running, signal, noteOutsideText }) =>
-          runQueuedTask(task, signal, running.id, noteOutsideText),
+          runQueuedTask(task, signal, running.id, noteOutsideText, "not-his"),
       });
       return { id: queued.id, title: queued.title };
     } catch (error) {
