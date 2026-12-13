@@ -136,6 +136,8 @@ export class RepairSupervisor {
   private readonly stopCtl = new AbortController();
   private readonly gpu = new AsyncMutex();
   private polling: Promise<void> | null = null;
+  /** Ends the current poll loop without stopping the supervisor (see `stopPolling`). */
+  private pollCtl: AbortController | null = null;
   /** Targets with a probe in flight or waiting on a gate. */
   private readonly probing = new Set<string>();
   /** Key -> when the last give-up happened; lifts after 6 h, a retry or a restart. */
@@ -186,7 +188,16 @@ export class RepairSupervisor {
   startPolling(intervalMs = 60_000): void {
     if (this.polling !== null || this.stopped) return;
     const every = Math.max(MIN_POLL_MS, intervalMs);
-    this.polling = this.pollLoop(every);
+    const ctl = new AbortController();
+    this.pollCtl = ctl;
+    this.polling = this.pollLoop(every, AbortSignal.any([this.stopCtl.signal, ctl.signal]));
+  }
+
+  /** Ends the poll at once; `startPolling` starts it again. Running jobs and hints carry on. */
+  stopPolling(): void {
+    this.pollCtl?.abort();
+    this.pollCtl = null;
+    this.polling = null;
   }
 
   /** Lifts the give-up for a target, then probes it at once. */
@@ -326,11 +337,10 @@ export class RepairSupervisor {
     }
   }
 
-  private async pollLoop(everyMs: number): Promise<void> {
-    const signal = this.stopCtl.signal;
-    while (!this.stopped) {
+  private async pollLoop(everyMs: number, signal: AbortSignal): Promise<void> {
+    while (!this.stopped && !signal.aborted) {
       await this.opts.clock.sleep(everyMs, signal);
-      if (this.stopped) break;
+      if (this.stopped || signal.aborted) break;
       this.pollOnce("poll");
     }
   }

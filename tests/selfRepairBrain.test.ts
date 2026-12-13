@@ -600,6 +600,48 @@ describe("LocalEngine.repairReload and the repair override", () => {
   });
 });
 
+describe("LocalEngine.endRepairOverride", () => {
+  it("clears the override and puts away a work-around, so the next turn loads his chosen brain", async () => {
+    const { engine, chosenPath, smallerPath } = await engineOnFile();
+    engine.setRepairOverride({ label: "Smaller brain", path: smallerPath, download: null });
+    await engine.repairReload();
+    expect(loadedOf(engine)?.path).toBe(smallerPath);
+    await engine.endRepairOverride();
+    expect(loadedOf(engine)).toBeNull();
+    expect(llm.state.modelsDisposed).toBe(1);
+    await engine.session("Her instructions");
+    expect(llm.state.loads.at(-1)?.modelPath).toBe(chosenPath);
+  });
+
+  it("leaves his own brain loaded", async () => {
+    const { engine, chosenPath } = await engineOnFile();
+    await engine.repairReload();
+    await engine.endRepairOverride();
+    expect(loadedOf(engine)?.path).toBe(chosenPath);
+    expect(llm.state.modelsDisposed).toBe(0);
+  });
+
+  it("waits for a work-around that is still loading, then puts it away", async () => {
+    const { engine, smallerPath } = await engineOnFile();
+    let release: () => void = () => undefined;
+    llm.state.gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const started = new Promise<void>((resolve) => {
+      llm.state.loadStarted = resolve;
+    });
+    engine.setRepairOverride({ label: "Smaller brain", path: smallerPath, download: null });
+    const reload = engine.repairReload();
+    await started;
+    const ending = engine.endRepairOverride();
+    release();
+    await reload;
+    await ending;
+    expect(llm.state.loads.map((l) => l.modelPath)).toEqual([smallerPath]);
+    expect(loadedOf(engine)).toBeNull();
+  });
+});
+
 describe("LocalEngine.smallerOnDisk", () => {
   it("finds a downloaded brain smaller than the chosen one, never a bigger one", async () => {
     const { engine, options } = await makeEngine({ choice: "standard" });
@@ -793,12 +835,93 @@ describe("brainTarget", () => {
     expect(engine.reloadsWith).toEqual([null]);
   });
 
-  it("restart-llama-server stops the server, then starts it", async () => {
+  it("restart-llama-server calls off any work-around, stops the server, then starts it", async () => {
     const server = fakeServer();
     const engine = new FakeEngine();
+    engine.override = SMALLER;
     await fixById(target(engine, { managedServer: server }), "restart-llama-server").run(signal());
     expect(server.calls).toEqual(["stop", "start"]);
-    expect(engine.calls).toEqual([]);
+    // Its check must prove his chosen brain, never a smaller one a failed work-around left set.
+    expect(engine.calls).toEqual(["override:none"]);
+    expect(engine.override).toBeNull();
+  });
+
+  describe("when the managed server writes her replies (inProcess: false)", () => {
+    function serverThatAnswers(answer: boolean): ServerCalls & { answers: () => Promise<boolean> } {
+      const server = fakeServer();
+      return {
+        ...server,
+        answers: () => {
+          server.calls.push("answers");
+          return Promise.resolve(answer);
+        },
+      };
+    }
+
+    it("offers only restart-llama-server: nothing reloads or replaces the in-process brain", () => {
+      const t = brainTarget(new FakeEngine(), {
+        lastTurnError: () => "load",
+        turnInFlight: () => false,
+        managedServer: serverThatAnswers(true),
+        inProcess: false,
+      });
+      expect(t.fixes().map((f) => [f.id, f.gpu, f.restartType, f.workaround === true])).toEqual([
+        ["restart-llama-server", true, true, false],
+      ]);
+    });
+
+    it("checks that the server answers a short prompt, never the in-process model", async () => {
+      for (const answer of [true, false]) {
+        const engine = new FakeEngine();
+        const server = serverThatAnswers(answer);
+        const t = brainTarget(engine, {
+          lastTurnError: () => "load",
+          turnInFlight: () => false,
+          managedServer: server,
+          inProcess: false,
+        });
+        expect(await t.verify(signal())).toEqual({
+          ok: answer,
+          what: "it loaded and answered a short prompt",
+        });
+        expect(server.calls).toEqual(["answers"]);
+        expect(engine.calls).toEqual([]);
+      }
+    });
+
+    it("with no server to restart, offers nothing and its check fails", async () => {
+      const engine = new FakeEngine();
+      const t = brainTarget(engine, {
+        lastTurnError: () => "load",
+        turnInFlight: () => false,
+        inProcess: false,
+      });
+      expect(t.fixes()).toEqual([]);
+      expect((await t.verify(signal())).ok).toBe(false);
+      expect(engine.calls).toEqual([]);
+    });
+
+    it("under a supervisor, only restarts the server, and never loads in-process", async () => {
+      const { clock, sup } = supervisor();
+      const engine = new FakeEngine();
+      const server = serverThatAnswers(false);
+      sup.addTarget(
+        brainTarget(engine, {
+          lastTurnError: () => "load",
+          turnInFlight: () => false,
+          managedServer: server,
+          inProcess: false,
+        }),
+      );
+      const outcome = await settle(
+        clock,
+        sup.runJob("brain", { target: "brain", errorClass: "load" }, "turn-error"),
+      );
+      expect(outcome).toBe("gave_up");
+      const [job] = sup.state().jobs;
+      expect(new Set(job?.attempts.map((a) => a.fix))).toEqual(new Set(["restart-llama-server"]));
+      expect(engine.calls.filter((c) => c.startsWith("reload") || c === "verify")).toEqual([]);
+    });
   });
 
   it("rehash calls off any work-around, checks the file, then reloads so the attempt can verify", async () => {

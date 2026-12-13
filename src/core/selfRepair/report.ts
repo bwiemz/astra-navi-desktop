@@ -110,6 +110,12 @@ export function fixedAside(job: RepairJob, phrase: string): string {
 
 const plural = (n: number, one: string, many: string): string => `${n} ${n === 1 ? one : many}`;
 
+/** The aside for a bug in her own code, at her next reply. Empty for any other outcome. */
+export function codeFixAside(job: RepairJob, phrase: string): string {
+  if (job.outcome !== "needs_code_fix") return "";
+  return `[repairs] ${spokenReport(job, phrase)}`;
+}
+
 export function spokenReport(job: RepairJob, phrase: string): string {
   const verb = verbsFor(job.fixThatWorked).active;
   switch (job.outcome) {

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { RepairAttempt, RepairJob } from "../src/core/selfRepair/journal.ts";
 import {
+  codeFixAside,
   fixedAside,
   hhmm,
   jobLabel,
@@ -143,6 +144,21 @@ describe("fixedAside", () => {
   it("is empty for other outcomes and is one line", () => {
     expect(fixedAside(job({ outcome: "gave_up" }), "x")).toBe("");
     expect(fixedAside(job(), "x")).not.toContain("\n");
+  });
+});
+
+describe("codeFixAside", () => {
+  it("says a tool hit a bug in her own code, in fixed words", () => {
+    const j = job({ target: "tool:web_search", outcome: "needs_code_fix", attempts: [] });
+    expect(codeFixAside(j, jobPhrase(j))).toBe(
+      "[repairs] Web search hit a bug in my own code, and I can't fix code yet. The details are in the repair log.",
+    );
+  });
+
+  it("is empty for every other outcome", () => {
+    for (const outcome of ["fixed", "worked_around", "gave_up", "cancelled", null] as const) {
+      expect(codeFixAside(job({ outcome }), "my voice")).toBe("");
+    }
   });
 });
 
@@ -308,6 +324,7 @@ describe("hostile text never reaches her prompt", () => {
       const j = { ...hostile, outcome };
       const outs = [
         fixedAside(j, "my voice"),
+        codeFixAside(j, "my voice"),
         spokenReport(j, "my voice"),
         plainSummary(j, "my voice"),
         selfCheckLine([j], jobPhrase, now)?.detail ?? "",

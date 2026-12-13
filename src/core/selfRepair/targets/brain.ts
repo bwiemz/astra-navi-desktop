@@ -15,10 +15,21 @@ export type EngineLike = Pick<
 >;
 
 /** The managed llama-server, given only when he turned it on. */
-export type ManagedServerLike = { stop(): Promise<void>; ensureStarted(): Promise<unknown> };
+export type ManagedServerLike = {
+  stop(): Promise<void>;
+  ensureStarted(): Promise<unknown>;
+  /** True when the server answers a short prompt. Never throws. The check without `inProcess`. */
+  answers?(signal: AbortSignal): Promise<boolean>;
+};
 
 export type BrainTargetDeps = {
   managedServer?: ManagedServerLike | null;
+  /**
+   * False when her replies come from the managed server, not the model in this process: then
+   * nothing reloads, rehashes or replaces the in-process model (a reload may download one she
+   * does not use), and the check asks the server. Left out, true.
+   */
+  inProcess?: boolean;
   /**
    * The class of the newest turn error, or null. The brain sends one only after leaving out
    * aborted and overflowed turns, so a class here is an engine failure.
@@ -33,8 +44,10 @@ const REPLY_RUNNING = "A reply began during the check; the brain was left loaded
 
 export function brainTarget(engine: EngineLike, deps: BrainTargetDeps): RepairTarget {
   const { managedServer } = deps;
-  const fixes: RepairFix[] = [
-    {
+  const inProcess = deps.inProcess !== false;
+  const fixes: RepairFix[] = [];
+  if (inProcess) {
+    fixes.push({
       id: "reload",
       gpu: true,
       restartType: true,
@@ -43,20 +56,51 @@ export function brainTarget(engine: EngineLike, deps: BrainTargetDeps): RepairTa
         engine.setRepairOverride(null);
         await engine.repairReload();
       },
-    },
-  ];
+    });
+  }
   if (managedServer !== undefined && managedServer !== null) {
     fixes.push({
       id: "restart-llama-server",
       gpu: true,
       restartType: true,
       run: async () => {
+        // Its check, too, must prove his chosen brain, not a work-around left set.
+        engine.setRepairOverride(null);
         await managedServer.stop();
         await managedServer.ensureStarted();
       },
     });
   }
-  fixes.push(
+  if (inProcess) fixes.push(...inProcessFallbacks(engine, deps));
+
+  const verify = async (signal: AbortSignal): Promise<boolean> => {
+    if (inProcess) return engine.repairVerify(signal);
+    return (await managedServer?.answers?.(signal)) === true;
+  };
+
+  return {
+    id: { kind: "brain" },
+    probe(): Promise<ProbeResult> {
+      if (engine.restingForGame) return Promise.resolve({ state: "off" });
+      const errorClass = deps.lastTurnError();
+      if (errorClass === null) return Promise.resolve({ state: "ok" });
+      // An out-of-memory means the card is busy (a game, his editor), not that the brain is broken.
+      if (errorClass === "oom") return Promise.resolve({ state: "busy" });
+      return Promise.resolve({ state: "broken", errorClass });
+    },
+    fixes: () => fixes,
+    async verify(signal) {
+      return { ok: await verify(signal), what: VERIFIED_WHAT };
+    },
+    verifyUsesGpu: true,
+    verifyTimeoutMs: VERIFY_TIMEOUT_MS,
+    inUse: () => deps.turnInFlight(),
+  };
+}
+
+/** Checking the in-process model's file, and falling back to a smaller one on disk. */
+function inProcessFallbacks(engine: EngineLike, deps: BrainTargetDeps): RepairFix[] {
+  return [
     {
       id: "rehash",
       // It reloads afterwards so the attempt can verify, and a reload uses the card.
@@ -90,24 +134,5 @@ export function brainTarget(engine: EngineLike, deps: BrainTargetDeps): RepairTa
         }
       },
     },
-  );
-
-  return {
-    id: { kind: "brain" },
-    probe(): Promise<ProbeResult> {
-      if (engine.restingForGame) return Promise.resolve({ state: "off" });
-      const errorClass = deps.lastTurnError();
-      if (errorClass === null) return Promise.resolve({ state: "ok" });
-      // An out-of-memory means the card is busy (a game, his editor), not that the brain is broken.
-      if (errorClass === "oom") return Promise.resolve({ state: "busy" });
-      return Promise.resolve({ state: "broken", errorClass });
-    },
-    fixes: () => fixes,
-    async verify(signal) {
-      return { ok: await engine.repairVerify(signal), what: VERIFIED_WHAT };
-    },
-    verifyUsesGpu: true,
-    verifyTimeoutMs: VERIFY_TIMEOUT_MS,
-    inUse: () => deps.turnInFlight(),
-  };
+  ];
 }

@@ -270,6 +270,26 @@ describe("polling", () => {
     expect(clock.pendingSleeps()).toBe(0);
   });
 
+  it("stopPolling() ends the loop at once, and startPolling() starts it again", async () => {
+    const { sup, clock } = setup();
+    const a = makeTarget(MCP_A, (x) => [recFix(x, "a")]);
+    a.state = { state: "ok" };
+    sup.addTarget(a);
+    sup.startPolling();
+    await clock.advance(MIN);
+    expect(a.probeCalls).toBe(1);
+    sup.stopPolling();
+    await settled(clock);
+    expect(clock.pendingSleeps()).toBe(0);
+    await clock.advance(10 * MIN);
+    expect(a.probeCalls).toBe(1);
+    sup.startPolling();
+    await clock.advance(MIN);
+    expect(a.probeCalls).toBe(2);
+    await sup.stop();
+    expect(clock.pendingSleeps()).toBe(0);
+  });
+
   it("its real-clock timer is unref'd", async () => {
     const timers: NodeJS.Timeout[] = [];
     const { sup } = setup({ clock: createRealClock((t) => timers.push(t)) });

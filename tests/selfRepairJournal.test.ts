@@ -8,6 +8,7 @@ import { isSelfCheckedSealedFile } from "../src/core/cryptoPrimitives.ts";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { SealedLog } from "../src/core/sealedFile.ts";
 import {
+  parseJournalRecord,
   RepairJournal,
   type JournalHost,
   type JournalRecord,
@@ -599,5 +600,38 @@ describe("RepairJournal and her start", () => {
     const check = (enc as unknown as { verifyExistingCiphertextAccess(): void })
       .verifyExistingCiphertextAccess;
     expect(() => check.call(enc)).not.toThrow();
+  });
+});
+
+describe("parseJournalRecord", () => {
+  it("returns a valid record as it is", () => {
+    const start = jobStart("j1", "desktop", OTHER_SIG);
+    expect(parseJournalRecord(start)).toEqual(start);
+    expect(parseJournalRecord({ t: "retry", target: "voice:desktop", at: 5 })).toEqual({
+      t: "retry",
+      target: "voice:desktop",
+      at: 5,
+    });
+  });
+
+  it("drops fields a record does not have", () => {
+    expect(parseJournalRecord({ t: "host-stop", host: "desktop", at: 3, note: "x" })).toEqual({
+      t: "host-stop",
+      host: "desktop",
+      at: 3,
+    });
+  });
+
+  it("refuses anything that is not a record", () => {
+    for (const value of [
+      null,
+      "host-start",
+      { t: "job-start", jobId: 7 },
+      { t: "host-start", host: "phone", at: 1 },
+      { t: "attempt-end", jobId: "j1", n: 1, result: "maybe", verify: null, at: 1 },
+      { t: "unknown", at: 1 },
+    ]) {
+      expect(parseJournalRecord(value)).toBeNull();
+    }
   });
 });

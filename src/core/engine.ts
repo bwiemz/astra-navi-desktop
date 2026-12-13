@@ -3230,6 +3230,19 @@ export class LocalEngine {
     this.repairOverride = model;
   }
 
+  /**
+   * Ends a repair's work-around: clears the override, and puts away a model loaded through it
+   * (once a load still under way has finished), so the next turn loads his chosen brain. His own
+   * model, loaded as his choice, stays in memory.
+   */
+  async endRepairOverride(): Promise<void> {
+    this.repairOverride = null;
+    await this.inUnloadLine(async () => {
+      if (this.loading) await this.loading.catch(() => undefined);
+      if (this.loaded?.workAround === true) await this.unloadNow();
+    });
+  }
+
   /** A downloaded brain smaller than the one in use (or about to be), or null. */
   async smallerOnDisk(): Promise<ResolvedModel | null> {
     const current = await this.brainForRepair();

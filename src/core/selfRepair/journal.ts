@@ -140,6 +140,12 @@ const recordSchema: z.ZodType<JournalRecord> = z.discriminatedUnion("t", [
   z.object({ t: z.literal("retry"), target: z.string(), at }),
 ]) as z.ZodType<JournalRecord>;
 
+/** The record, with only the fields a record has, or null when it is not one (a desktop append). */
+export function parseJournalRecord(value: unknown): JournalRecord | null {
+  const parsed = recordSchema.safeParse(value);
+  return parsed.success ? parsed.data : null;
+}
+
 function scrubbed(record: JournalRecord): JournalRecord {
   if (record.t === "attempt-end" && record.verify?.detail !== undefined) {
     return {
