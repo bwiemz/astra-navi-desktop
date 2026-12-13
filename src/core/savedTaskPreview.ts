@@ -606,6 +606,8 @@ export async function runPreviewListings(args: {
   maxLines?: number;
   /** The turn's stop: no listing starts once it has fired. */
   signal?: AbortSignal;
+  /** Awaited before every listing step: a hold for his words waits here. */
+  beforeStep?: (index: number) => Promise<void>;
 }): Promise<ListingOutcome[]> {
   const { runner, task, preview, params } = args;
   const { spec, previewOf } = preview;
@@ -618,6 +620,7 @@ export async function runPreviewListings(args: {
       approveStep: args.approveStep,
       policyContext: args.policyContext,
       ...(args.signal ? { signal: args.signal } : {}),
+      ...(args.beforeStep ? { beforeStep: args.beforeStep } : {}),
     });
   } catch (err) {
     const reason = `the preview could not be run (${err instanceof Error ? err.message : String(err)})`;

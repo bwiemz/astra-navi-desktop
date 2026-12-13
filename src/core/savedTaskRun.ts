@@ -69,6 +69,8 @@ export interface RunSavedTaskDeps {
    * finishes, and no other starts once he has said stop.
    */
   signal?: AbortSignal;
+  /** Awaited before every step of the listings and of the run: a hold for his words waits here. */
+  beforeStep?: (index: number) => Promise<void>;
 }
 
 export type SavedTaskRunResult =
@@ -231,6 +233,7 @@ export async function runSavedTask(
       ...(deps.onVisualTaint ? { onVisualTaint: deps.onVisualTaint } : {}),
       ...(deps.dryRun !== undefined ? { dryRun: deps.dryRun } : {}),
       ...(deps.signal ? { signal: deps.signal } : {}),
+      ...(deps.beforeStep ? { beforeStep: deps.beforeStep } : {}),
       noRepair: true,
     });
     // A run he stopped is not a broken tool: nothing is handed on to repair.
@@ -313,6 +316,7 @@ export async function runSavedTask(
       policyContext: deps.policyContext,
       approveStep: approveStepForKeys(lookKeys, async () => false),
       ...(deps.signal ? { signal: deps.signal } : {}),
+      ...(deps.beforeStep ? { beforeStep: deps.beforeStep } : {}),
     });
     const items: PreviewSummaryItem[] = [];
     const failures: Look["failures"] = [];
