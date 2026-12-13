@@ -105,6 +105,16 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlerDeps): BuildWatc
       noteBuildResult: (lineage, id) => arbiter?.noteBuildResult(lineage, id),
       moment,
       ...(deps.showNotice ? { showNotice: deps.showNotice } : {}),
+      // Reach is made after the build watch starts, so it is read at each call.
+      phone: {
+        reachable: () => {
+          const station = deps.getReach()?.station;
+          return station?.running === true && station.devices().length > 0;
+        },
+        alert: (alert) => {
+          deps.getReach()?.recordAlert({ ...alert, kind: "order" });
+        },
+      },
       inbox: inbox && {
         upsertTask: (input) => inbox.upsertTask(input),
         setNextDecision: (input) => inbox.setNextDecision(input),

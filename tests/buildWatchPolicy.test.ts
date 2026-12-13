@@ -1086,6 +1086,60 @@ describe("the last 15 minutes before a deadline", () => {
   });
 });
 
+describe("a standing failure while away from the desk", () => {
+  function phoneTick(state: WatchPolicyState, now: number, moment: TellMoment, phone: boolean) {
+    return onTick(state, WATCH, { now, moment, phone, sourceSeenAt: now });
+  }
+  const phonesIn = (effects: readonly PolicyEffect[]) =>
+    effects.flatMap((effect) => (effect.kind === "phone" ? [effect.tell] : []));
+
+  it("away with a reachable phone, a standing failure is sent to the phone once", () => {
+    const held = play([{ result: failure(T0) }]).state;
+    const first = phoneTick(held, T0 + GRACE_MS, "away", true);
+    expect(phonesIn(first.effects)).toHaveLength(1);
+    expect(phonesIn(first.effects)[0]?.reason).toBe("failure");
+    expect(tellsIn(first.effects)).toEqual([]);
+    expect(first.state.pendingTell).toBeUndefined();
+    expect(first.state.told).toMatchObject({ at: T0 + GRACE_MS });
+    expect(first.state.lastFailureTellAt).toBe(T0 + GRACE_MS);
+    const second = phoneTick(first.state, T0 + GRACE_MS + MIN, "away", true);
+    expect(second.effects).toEqual([]);
+  });
+
+  it("away with a reachable phone, green-again waits for your return", () => {
+    const told = phoneTick(pendingFailure(), T0 + GRACE_MS, "away", true).state;
+    const green = onResult(told, success(T0 + 5 * MIN), WATCH).state;
+    expect(green.pendingTell?.reason).toBe("green_again");
+    const away = phoneTick(green, T0 + 6 * MIN, "away", true);
+    expect(away.effects).toEqual([]);
+    expect(away.state.pendingTell?.reason).toBe("green_again");
+    expect(tellsIn(phoneTick(away.state, T0 + 7 * MIN, "free", true).effects)).toHaveLength(1);
+  });
+
+  it("away with no phone, a standing failure waits as it did before", () => {
+    const out = phoneTick(pendingFailure(), T0 + GRACE_MS, "away", false);
+    expect(out.effects).toEqual([]);
+    expect(out.state.pendingTell?.reason).toBe("failure");
+  });
+
+  it("the failure gap holds back a second phone send", () => {
+    const first = phoneTick(pendingFailure(), T0 + GRACE_MS, "away", true).state;
+    const next = onResult(first, failure(T0 + 5 * MIN, { firstError: OTHER_ERR }), WATCH).state;
+    const held = phoneTick(next, T0 + 5 * MIN + GRACE_MS, "away", true);
+    expect(phonesIn(held.effects)).toEqual([]);
+    expect(held.state.pendingTell?.reason).toBe("failure");
+    const later = phoneTick(held.state, T0 + GRACE_MS + 30 * MIN, "away", true);
+    expect(phonesIn(later.effects)).toHaveLength(1);
+  });
+
+  it("decision 4: do-not-disturb sends nothing to the phone", () => {
+    const out = phoneTick(pendingFailure(), T0 + GRACE_MS, "busy", true);
+    expect(phonesIn(out.effects)).toEqual([]);
+    expect(tellsIn(out.effects)).toEqual([]);
+    expect(out.state.pendingTell?.reason).toBe("failure");
+  });
+});
+
 describe("parsePolicyState", () => {
   it("round-trips every kind of state through JSON", () => {
     const busy = play(

@@ -62,6 +62,11 @@ export interface BuildWatchSupervisorDeps {
   moment(): TellMoment;
   /** Shows a line on screen without speaking. A deadline break-through in a game uses it. */
   showNotice?(text: string): void;
+  /** The paired phone on the Station: a standing failure goes there while Captain is away. */
+  phone?: {
+    reachable(): boolean;
+    alert(alert: { title: string; body: string }): void;
+  };
   inbox?: {
     upsertTask(input: UpsertInboxTaskInput): Promise<unknown>;
     setNextDecision(input: SetNextDecisionInput): Promise<unknown>;
@@ -136,6 +141,8 @@ const EDITOR_OPEN_MS = 10 * 60_000;
 const DECISION_OPTIONS = ["Got it", "Stop"];
 const STOP_OPTION = "stop";
 const TASK_PREFIX = "watch:";
+/** The most of a failure line the phone alert carries; the Station cuts at 500 too. */
+const PHONE_BODY_MAX = 500;
 const TRAILING_STOPS = /(?<![\s.!?])[\s.!?]+$/;
 /**
  * A date and a time in a log line: the editor's `[2026.12.11-09.00.10:000]` prefix, or an ISO-like
@@ -588,6 +595,7 @@ export class BuildWatchSupervisor {
     if (this.phase !== "running") return;
     const now = this.now();
     const moment = this.currentMoment();
+    const phone = this.phoneReachable();
     const ubtReadable = this.ledger.ubtLogApproved() && this.ubtReadable;
     for (const c of this.ledger.list({ active: true })) {
       if (this.phase !== "running") return;
@@ -596,7 +604,7 @@ export class BuildWatchSupervisor {
       const step = onTick(parsePolicyState(c.policy), this.policyWatch(c), {
         now,
         moment,
-        phone: false,
+        phone,
         sourceSeenAt: rt.sourceSeenAt,
       });
       // No effect means no change: nothing to save.
@@ -610,7 +618,7 @@ export class BuildWatchSupervisor {
       const step = onTick(state, this.policyWatch(c), {
         now,
         moment,
-        phone: false,
+        phone,
         sourceSeenAt: null,
       });
       if (step.effects.length > 0) await this.apply(c, step, { moment });
@@ -687,6 +695,10 @@ export class BuildWatchSupervisor {
           this.tell(effect.tell, label, effect.breakThrough === true && options.moment === "game");
           if (effect.tell.reason === "failure") inbox.decision = effect.tell.text;
           break;
+        case "phone":
+          this.sendToPhone(id, effect.tell, label);
+          inbox.decision = effect.tell.text;
+          break;
         case "status":
           inbox.changed = true;
           if (effect.status === "watching") inbox.clearDecision = true;
@@ -703,6 +715,37 @@ export class BuildWatchSupervisor {
     if (inbox.clearDecision) await this.clearInboxDecision(id);
     if (options.leaveInboxItem) return;
     if (inbox.changed || inbox.decision !== undefined) await this.syncInbox(id, inbox);
+  }
+
+  /** The failure goes to the phone, and a line in the digest tells Captain on return. */
+  private sendToPhone(id: string, tell: PendingTell, label: string): void {
+    const lineage = tell.lineage ? { ...tell.lineage, label } : undefined;
+    this.safely("send a build failure to the phone", () => {
+      this.deps.phone?.alert({
+        title: `The ${label} build failed`,
+        body: tell.text.slice(0, PHONE_BODY_MAX),
+      });
+    });
+    const text = `${tell.text} I sent it to your phone.`;
+    this.safely("keep a line for the digest", () => {
+      this.deps.holdInDigest({
+        id: lineage ? lineageId(id, lineage) : `${TASK_PREFIX}${id}:phone`,
+        kind: "mission",
+        urgency: "digestible",
+        text,
+        plain: text,
+        ...(lineage ? { buildLineage: lineage } : {}),
+      });
+    });
+  }
+
+  private phoneReachable(): boolean {
+    try {
+      return this.deps.phone?.reachable() === true;
+    } catch (error) {
+      this.warnOnce("phone", "could not tell whether the phone is reachable", error);
+      return false;
+    }
   }
 
   private tell(tell: PendingTell, label: string, asNotice = false): void {

@@ -83,6 +83,8 @@ export type PolicyEffect =
   | { kind: "record"; record: WatchResultRecord; lineage: BuildLineage }
   | { kind: "quiet"; text: string; lineage?: BuildLineage }
   | { kind: "tell"; tell: PendingTell; breakThrough?: true }
+  /** A standing failure sent to the phone because Captain is away; it counts as the tell. */
+  | { kind: "phone"; tell: PendingTell }
   | { kind: "status"; status: "watching" | "needs_you" }
   | { kind: "end"; reason: EndReason };
 
@@ -343,7 +345,8 @@ function openFailure(
  * Called every re-check and on every attention change. Ends the watch when its time is up or its
  * sources are gone, turns an expired hold into a tell, and tells what is waiting when now is a
  * good moment. In the last 15 minutes before a deadline a failure breaks through a game,
- * do-not-disturb or deep focus; nothing else does.
+ * do-not-disturb or deep focus; nothing else does. While away with a reachable phone, a standing
+ * failure goes to the phone instead (it counts as told); do-not-disturb sends nothing there.
  */
 export function onTick(
   state: WatchPolicyState,
@@ -368,16 +371,20 @@ export function onTick(
     const isFailure = tell.reason === "failure";
     const inWindow = inDeadlineWindow(watch, ctx.now);
     const free = ctx.moment === "free";
+    // Away with a reachable phone: a standing failure goes there, whatever the window says.
+    const toPhone = isFailure && ctx.moment === "away" && ctx.phone;
     // Only a failure in the window breaks through a moment that is not free.
-    const breakThrough = !free && isFailure && inWindow;
-    if (free || breakThrough) {
+    const breakThrough = !free && !toPhone && isFailure && inWindow;
+    if (free || breakThrough || toPhone) {
       const gap = inWindow ? WINDOW_FAILURE_GAP_MS : MIN_FAILURE_GAP_MS;
       const gapPassed = s.lastFailureTellAt === undefined || ctx.now - s.lastFailureTellAt >= gap;
       if (!isFailure || gapPassed) {
         delete s.pendingTell;
-        effects.push(
-          breakThrough ? { kind: "tell", tell, breakThrough: true } : { kind: "tell", tell },
-        );
+        if (toPhone) effects.push({ kind: "phone", tell });
+        else
+          effects.push(
+            breakThrough ? { kind: "tell", tell, breakThrough: true } : { kind: "tell", tell },
+          );
         if (isFailure) {
           s.told = { chain: tell.chain ?? "", errorKey: tell.errorKey ?? "", at: ctx.now };
           s.lastFailureTellAt = ctx.now;

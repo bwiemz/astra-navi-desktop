@@ -327,6 +327,64 @@ describe("BuildWatchSupervisor", () => {
     expect(watch?.status).toBe("watching");
   });
 
+  describe("a standing failure while away from the desk", () => {
+    async function failAway(phone?: BuildWatchSupervisorDeps["phone"]) {
+      const h = await harness({ moment: "away", ...(phone ? { deps: { phone } } : {}) });
+      const orbit = await makeProject(h.root, "Orbit");
+      await h.sup.start();
+      await startWatching(h, orbit);
+      h.deliver(
+        orbit,
+        await editorEvent(
+          orbit,
+          "Orbit.log",
+          editorLog("09.00.10", "failed", orbit.projectDir),
+          T0 + 10,
+        ),
+      );
+      h.time.now = T0 + 1_000;
+      await h.sup.tick();
+      return h;
+    }
+
+    it("sends a standing failure to the phone while you are away, and puts it in the digest", async () => {
+      const alert = vi.fn<(a: { title: string; body: string }) => void>();
+      const h = await failAway({ reachable: () => true, alert });
+      expect(alert).toHaveBeenCalledTimes(1);
+      const sent = alert.mock.calls[0]?.[0];
+      expect(sent?.title).toMatch(/Orbit build failed/);
+      expect(sent?.body).toMatch(/use of undeclared identifier/);
+      expect(sent?.body.length).toBeLessThanOrEqual(500);
+      const digest = h.holdInDigest.mock.calls.map((c) => c[0]);
+      expect(digest.some((i) => /sent it to your phone/.test(i.text))).toBe(true);
+      expect(h.raise).not.toHaveBeenCalled();
+      expect(h.setNextDecision).toHaveBeenCalledTimes(1);
+
+      h.attention.moment = "free";
+      await h.sup.tick();
+      expect(h.raise).not.toHaveBeenCalled();
+      expect(alert).toHaveBeenCalledTimes(1);
+    });
+
+    it("with no reachable phone, a failure while away waits for your return", async () => {
+      const alert = vi.fn<(a: { title: string; body: string }) => void>();
+      const h = await failAway({ reachable: () => false, alert });
+      expect(alert).not.toHaveBeenCalled();
+      expect(h.raise).not.toHaveBeenCalled();
+      h.attention.moment = "free";
+      await h.sup.tick();
+      expect(h.raise).toHaveBeenCalledTimes(1);
+    });
+
+    it("with no phone dep at all, a failure while away waits for your return", async () => {
+      const h = await failAway();
+      expect(h.raise).not.toHaveBeenCalled();
+      h.attention.moment = "free";
+      await h.sup.tick();
+      expect(h.raise).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it("tells a standing failure once, at a good moment", async () => {
     const h = await harness();
     const orbit = await makeProject(h.root, "Orbit");

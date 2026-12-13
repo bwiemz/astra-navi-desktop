@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CommitmentSubject } from "../src/core/commitments.ts";
 import { BuildWatchSupervisor, type WatchSummary } from "../src/core/buildWatchSupervisor.ts";
 import type { MissionInboxStore } from "../src/core/missionInbox.ts";
+import type { Station } from "../src/core/station.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -262,6 +263,38 @@ describe("build watches in the daemon", () => {
     state.mockReturnValue("idle_at_desk");
     await daemon.getBuildWatch()?.tick();
     expect(raise).toHaveBeenCalledTimes(1);
+  });
+
+  it("a standing failure while away is recorded as a Station alert", async () => {
+    const root = await tempDir();
+    const daemon = makeDaemon(root);
+    await daemon.start();
+    const initiative = daemon.getInitiative();
+    const arbiter = initiative?.attentionArbiter;
+    const reach = daemon.getReach();
+    if (!initiative || !arbiter || !reach) throw new Error("expected the initiative and reach");
+    const raise = vi.spyOn(initiative, "raise").mockReturnValue(true);
+    // A stand-in station: running, with one paired device. No real pairing happens.
+    const station = { running: true, devices: () => [{ id: "phone" }] };
+    vi.spyOn(reach, "station", "get").mockReturnValue(station as unknown as Station);
+    const state = vi.spyOn(arbiter, "currentState").mockReturnValue("away_from_desk");
+    const subject = await makeProject(root, "Orbit");
+    const started = await daemon.getBuildWatch()?.watch({ subject, until: untilIn(180) });
+    if (!started?.ok) throw new Error("expected the watch to start");
+
+    await failBuild(subject);
+    await daemon.getBuildWatch()?.tick();
+    const alerts = reach.alertsSince();
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toMatchObject({ kind: "order" });
+    expect(alerts[0]?.title).toMatch(/Orbit/);
+    expect(raise).not.toHaveBeenCalled();
+
+    // Back at the desk: she does not tell it again.
+    state.mockReturnValue("idle_at_desk");
+    await daemon.getBuildWatch()?.tick();
+    expect(raise).not.toHaveBeenCalled();
+    expect(reach.alertsSince()).toHaveLength(1);
   });
 
   it("a failure in the last 15 minutes before the deadline is shown on screen in a game, not spoken", async () => {
