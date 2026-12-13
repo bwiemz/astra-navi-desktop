@@ -135,6 +135,7 @@ import {
   createTurnBudget,
   type TurnBudget,
   type TurnBudgetLimits,
+  WRAP_UP_LINES,
 } from "./turnBudget.ts";
 import { clipForTrace, type TracedCall, type TracedCheck, type TurnTrace } from "./trace.ts";
 import {
@@ -3341,7 +3342,10 @@ export class Brain {
           deps.emit({ type: "caution", message: followUp.notice });
         }
         if (followUp.correction && wrapUp) {
-          foldedCorrections.push(followUp.correction.text);
+          // Its own text tells her to call a tool, and the wrap-up has none: fold a line
+          // that asks for no tool instead.
+          const line = WRAP_UP_LINES[followUp.found];
+          if (line !== undefined && !foldedCorrections.includes(line)) foldedCorrections.push(line);
         } else if (followUp.correction) {
           // Part of the same message: it runs under the message's task (so stopping the task
           // drops it), and the message's ticket settles only once the correction is done.

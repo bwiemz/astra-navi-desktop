@@ -16,6 +16,7 @@ import {
   BUDGET_DECLINE_RESULT,
   BUDGET_WRAP_UP_PROMPT,
   DEFAULT_TURN_BUDGETS,
+  WRAP_UP_LINES,
   type TurnBudgetKind,
 } from "../src/core/turnBudget.ts";
 
@@ -479,10 +480,11 @@ describe("a turn that ignores the decline", () => {
     expect(prompts).toHaveLength(2);
     const text = prompts[1]?.text ?? "";
     expect(text).toContain(BUDGET_WRAP_UP_PROMPT);
-    // The follow-through correction comes first, then the wrap-up, in the one message.
-    const correctionAt = text.indexOf("so nothing actually happened");
-    expect(correctionAt).toBeGreaterThan(-1);
-    expect(text.indexOf(BUDGET_WRAP_UP_PROMPT)).toBeGreaterThan(correctionAt);
+    // The tool-free line for the finding comes first, then the wrap-up, in the one message.
+    const lineAt = text.indexOf(WRAP_UP_LINES["claimed"] ?? "missing");
+    expect(lineAt).toBeGreaterThan(-1);
+    expect(text.indexOf(BUDGET_WRAP_UP_PROMPT)).toBeGreaterThan(lineAt);
+    expect(text).not.toContain("tools are allowed");
     expect(Object.keys(prompts[1]?.functions ?? { x: 1 })).toHaveLength(0);
     await brain.dispose();
   });

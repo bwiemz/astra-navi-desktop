@@ -3,6 +3,7 @@ import {
   BUDGET_DECLINE_RESULT,
   DEFAULT_TURN_BUDGETS,
   OFFER_LAPSE_MS,
+  WRAP_UP_LINES,
   budgetKindOf,
   createTurnBudget,
   matchesCarryOn,
@@ -151,6 +152,15 @@ describe("constants", () => {
     expect(BUDGET_DECLINE_RESULT).toBe(
       "That failed: there is no time left in this reply to start this. Stop using tools now and answer with what you have: say what you found and what you did not get to. Do not end with a question.",
     );
+  });
+
+  it("the wrap-up has a tool-free line for each finding it folds, none asking for a tool", () => {
+    for (const found of ["claimed", "looked", "unchecked", "stopped", "sum"]) {
+      const line = WRAP_UP_LINES[found];
+      expect(line, found).toBeTruthy();
+      expect(line).not.toMatch(/tools? (are|is) allowed|call (the|a|any) tool/i);
+    }
+    expect(WRAP_UP_LINES["no-way"]).toBeUndefined();
   });
 });
 

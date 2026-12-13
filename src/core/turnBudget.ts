@@ -137,6 +137,23 @@ export const BUDGET_DECLINE_RESULT =
 export const BUDGET_WRAP_UP_PROMPT =
   "You are out of time for this reply. Do not call any more tools. Say briefly what you found and what you did not get to. Do not end with a question.";
 
+const NOT_CHECKED_LINE =
+  "Your last reply said you had checked or worked something out, but no tool did, so it was not checked. Say plainly that you have not checked it.";
+
+/**
+ * What the wrap-up says for a follow-through finding, in words that ask for no tool (the
+ * wrap-up offers none). Keyed by the finding; one with no line here folds nothing.
+ */
+export const WRAP_UP_LINES: Readonly<Partial<Record<string, string>>> = {
+  claimed:
+    "Your last reply said something was done, but no tool did it, so it has not happened. Say plainly that it has not been done.",
+  looked: NOT_CHECKED_LINE,
+  unchecked: NOT_CHECKED_LINE,
+  stopped:
+    "Your last reply said you were about to check or find something, and you did not. Say plainly that you did not get to it.",
+  sum: "Your last reply gave a figure without the calculator. Say plainly that the figure is not checked.",
+};
+
 export const BUDGET_OFFER_LINE = "Say “carry on” if you want me to finish it in the background.";
 
 export const CARRY_ON_CONFIRMATION =
