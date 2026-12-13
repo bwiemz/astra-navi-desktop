@@ -452,6 +452,96 @@ describe("WorkPresenceController: one continuous visit", () => {
   });
 });
 
+describe("WorkPresenceController: in the way of a click or look she cannot move for (I4)", () => {
+  /** She stands at the calculator for a typing trip; returns where she stands. */
+  function atWork(h: Harness): PresenceRect {
+    const at = placementFor(TYPE).stageRect;
+    void h.controller.handle(TYPE);
+    h.perch.settle();
+    h.setHere(at);
+    return at;
+  }
+
+  function pointerAt(x: number, y: number): WorkTarget {
+    return { targetId: "t-click", kind: "pointer", windowRect: KCALC_WINDOW, clickPoint: { x, y } };
+  }
+
+  it("a pointer held in place with the click within 8 px of her window: she goes home first", async () => {
+    const h = harness();
+    const at = atWork(h);
+    h.setUi({ askOpen: true });
+    // 6 px left of her window: inside the 8 px clearance.
+    const reply = track(h.controller.handle(pointerAt(at.x - 6, at.y + 40)));
+    await flush();
+    expect(reply.value).toEqual({ outcome: "gated" });
+    expect(h.perch.endVisit).toHaveBeenCalledTimes(1);
+    expect(h.phases()).toEqual(["travel", "arrive", "work", "return", "work"]);
+    expect(h.last()).toMatchObject({ kind: "datapad", targetId: null });
+    // Home and showing the datapad in place: the turn end sends her nowhere else.
+    h.controller.onTurnEnded(false);
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(h.last()?.phase).toBe("home");
+    expect(h.perch.endVisit).toHaveBeenCalledTimes(1);
+  });
+
+  it("a pointer held in place with the click clear of her window: she stays", async () => {
+    const h = harness();
+    const at = atWork(h);
+    h.setUi({ askOpen: true });
+    void h.controller.handle(pointerAt(at.x - 9, at.y + 40));
+    expect(h.perch.endVisit).not.toHaveBeenCalled();
+    expect(h.phases()).toEqual(["travel", "arrive", "work", "work"]);
+  });
+
+  it("a look she cannot go to (no travel now), over the window she stands by: she goes home", async () => {
+    const h = harness();
+    const at = atWork(h);
+    h.perch.canTravel.mockReturnValue(false);
+    const overlapping: WorkTarget = {
+      targetId: "t-look2",
+      kind: "look",
+      windowRect: { x: at.x + at.width - 20, y: at.y, width: 300, height: 300 },
+    };
+    const reply = track(h.controller.handle(overlapping));
+    await flush();
+    expect(reply.value).toEqual({ outcome: "cannot-move" });
+    expect(h.perch.endVisit).toHaveBeenCalledTimes(1);
+    expect(h.phases().slice(-2)).toEqual(["return", "look"]);
+  });
+
+  it("a look she cannot go to, at a window clear of her (by more than 8 px): she stays", () => {
+    const h = harness();
+    const at = atWork(h);
+    h.perch.canTravel.mockReturnValue(false);
+    const clear: WorkTarget = {
+      targetId: "t-look3",
+      kind: "look",
+      windowRect: { x: at.x + at.width + 9, y: at.y, width: 300, height: 300 },
+    };
+    void h.controller.handle(clear);
+    expect(h.perch.endVisit).not.toHaveBeenCalled();
+    expect(h.last()?.phase).toBe("look");
+  });
+
+  it("a press or typing held in place never sends her home, even over her", () => {
+    const h = harness();
+    const at = atWork(h);
+    h.setUi({ askOpen: true });
+    void h.controller.handle({ ...TYPE, targetId: "t-type2", windowRect: { ...at } });
+    void h.controller.handle({ ...PRESS, targetId: "t-press2", elementRect: { ...at } });
+    expect(h.perch.endVisit).not.toHaveBeenCalled();
+  });
+
+  it("with no trip the check reads nothing from the perch or her window", () => {
+    const currentStageRect = vi.fn(() => HOME);
+    const h = harness({ currentStageRect });
+    h.setUi({ askOpen: true });
+    void h.controller.handle(pointerAt(HOME.x + 10, HOME.y + 10));
+    expect(currentStageRect).not.toHaveBeenCalled();
+    expect(h.perch.endVisit).not.toHaveBeenCalled();
+  });
+});
+
 describe("WorkPresenceController: pause", () => {
   it("a pause mid-flight answers the pending wait gated, ends the visit and sends her home", async () => {
     const h = harness();

@@ -23,6 +23,7 @@ import type {
   PerchStatus,
 } from "../shared/windowPerching.ts";
 import {
+  POINTER_CLEARANCE_PX,
   WORK_PRESENCE_LINGER_MS,
   WORK_PRESENCE_REACH_CAP_MS,
   WORK_PRESENCE_READ_MS,
@@ -128,6 +129,25 @@ function needsArm(target: WorkTarget): boolean {
     (target.kind === "press" && target.elementRect !== undefined) ||
     (target.kind === "pointer" && target.clickPoint !== undefined)
   );
+}
+
+/**
+ * I4: whether her window, with the pointer clearance around it, covers a click's point or
+ * overlaps a window she is about to look at. Press, typing and the rest do not need her clear.
+ */
+function inTheWay(here: PresenceRect, target: WorkTarget): boolean {
+  const pad = POINTER_CLEARANCE_PX;
+  const left = here.x - pad;
+  const top = here.y - pad;
+  const right = here.x + here.width + pad;
+  const bottom = here.y + here.height + pad;
+  if (target.kind === "pointer" && target.clickPoint !== undefined) {
+    const { x, y } = target.clickPoint;
+    return x >= left && x <= right && y >= top && y <= bottom;
+  }
+  if (target.kind !== "look") return false;
+  const w = target.windowRect;
+  return w.x < right && w.x + w.width > left && w.y < bottom && w.y + w.height > top;
 }
 
 /**
@@ -246,10 +266,12 @@ export class WorkPresenceController {
   private show(raw: WorkTarget): Promise<WorkTargetReply> {
     const paused = this.deps.pauseReason() !== null;
     if (paused) this.onPause();
-    const ui = this.deps.uiOpen();
-    if (paused || !this.deps.enabled() || ui.askOpen || ui.logOpen) return this.datapadHere();
     const target = this.logical(raw);
-    if (this.isFullscreen(target)) return this.datapadHere();
+    const ui = this.deps.uiOpen();
+    if (paused || !this.deps.enabled() || ui.askOpen || ui.logOpen) {
+      return this.datapadHere(target);
+    }
+    if (this.isFullscreen(target)) return this.datapadHere(target);
     if (!this.deps.perch.canTravel()) return this.lookFromHere(target);
     const stageSize = this.deps.stageSize();
     const reach = this.reachFor(target, stageSize);
@@ -282,7 +304,8 @@ export class WorkPresenceController {
    * Held where she is: she shows a datapad, and the tool does not wait. Cues shown in place carry
    * no `targetId`, so the renderer never takes them for a trip (she is not away).
    */
-  private datapadHere(): Promise<WorkTargetReply> {
+  private datapadHere(target: WorkTarget): Promise<WorkTargetReply> {
+    this.standClear(target);
     this.noteActivity(true);
     this.send("work", { kind: "datapad" });
     return answer("gated");
@@ -290,11 +313,23 @@ export class WorkPresenceController {
 
   /** She cannot go there: she looks (and points) toward it from where she is, with no wait. */
   private lookFromHere(target: WorkTarget): Promise<WorkTargetReply> {
+    this.standClear(target);
     const lookDir = this.directionFromHere(targetPoint(target));
     this.noteActivity(true);
     if (lookDir.dx !== 0) this.side = lookDir.dx < 0 ? "left" : "right";
     this.send("look", { kind: target.kind, lookDir });
     return answer("cannot-move");
+  }
+
+  /**
+   * I4: a click or a look she cannot move for, while she stands at a visit. If she is in its
+   * way she goes home first: the click-safety look would refuse a click on her own window, and a
+   * capture under her would find only her mask. Otherwise she stays where she is.
+   */
+  private standClear(target: WorkTarget): void {
+    if (this.trip === null) return;
+    const here = this.deps.currentStageRect();
+    if (here !== null && inTheWay(here, target)) this.goHome();
   }
 
   private onSettled(rect: PerchRect): void {
