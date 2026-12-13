@@ -48,24 +48,13 @@ describe("the watch for games", () => {
     onCard = seen;
     await games.look();
   };
-  const saved = async (
-    predicate?: (data: { sessions: PlaySession[]; open?: unknown }) => boolean,
-  ): Promise<{ sessions: PlaySession[]; open?: unknown }> => {
-    const deadline = Date.now() + 2_000;
-    let lastError: unknown;
-    while (Date.now() < deadline) {
-      try {
-        const parsed = JSON.parse(await readFile(file, "utf8")) as {
-          sessions: PlaySession[];
-          open?: unknown;
-        };
-        if (!predicate || predicate(parsed)) return parsed;
-      } catch (err) {
-        lastError = err;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-    if (lastError) throw lastError;
+  /**
+   * The play log as written once every save `games` was asked for is done. Read once, after
+   * them, never while one is under way: an open reader makes Windows refuse a save's rename over
+   * the file (EPERM), and on a busy PC for longer than the save tries again.
+   */
+  const saved = async (games: GameWatch): Promise<{ sessions: PlaySession[]; open?: unknown }> => {
+    await games.flush();
     return JSON.parse(await readFile(file, "utf8")) as { sessions: PlaySession[]; open?: unknown };
   };
 
@@ -238,7 +227,7 @@ describe("the watch for games", () => {
     await lookAfter(first, 44.5, CIV);
     await lookAfter(first, 0.5, null);
     await lookAfter(first, 0.5, null);
-    const onDisk = await saved((d) => d.sessions.length === 1 && d.open === undefined);
+    const onDisk = await saved(first);
     expect(onDisk.sessions).toHaveLength(1);
     expect(onDisk.open).toBeUndefined();
     await expectMode(file, 0o600);
@@ -255,7 +244,7 @@ describe("the watch for games", () => {
     await lookAfter(first, 0.5, CIV);
     await lookAfter(first, 39.5, CIV);
     // Killed here: the file holds the sitting as still open.
-    const killed = await saved((d) => Boolean(d.open));
+    const killed = await saved(first);
     expect(killed.sessions).toEqual([]);
     expect(killed.open).toMatchObject({ game: CIV });
     await first.stop();
@@ -279,7 +268,7 @@ describe("the watch for games", () => {
     await second.stop();
     expect(second.current()).toBeNull();
     expect(ended).toEqual([]);
-    const finalSaved = await saved((d) => d.sessions.length === 2 && d.open === undefined);
+    const finalSaved = await saved(second);
     expect(finalSaved.sessions.map((session) => session.game)).toEqual([CIV, "Hades.x86_64"]);
     expect(finalSaved.open).toBeUndefined();
   });

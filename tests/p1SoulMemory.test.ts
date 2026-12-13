@@ -1019,8 +1019,10 @@ describe("S-4: DailyRitualsManager, Shared Scrapbook, Game-Lull Banter & OpenLoo
 
     // Sealed file contains ZERO plaintext!
     const sealed = readFileSync(join(dir, OPEN_LOOPS_SEALED_FILE), "utf8");
+    // Phrases with a space: a bare word like "Luna" turns up in ~4,300 chars of base64
+    // ciphertext by chance about once in 4,000 runs.
     expect(sealed).not.toContain("shader refactor");
-    expect(sealed).not.toContain("Luna");
+    expect(sealed).not.toContain("vet checkup for Luna");
 
     // Proactive check-in blocked during deep_focus, fires <=1/day strictly during idle_at_desk!
     now = new Date(now.getTime() + 8 * 3_600_000); // +8h so loops are due

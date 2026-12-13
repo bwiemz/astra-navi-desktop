@@ -1816,13 +1816,15 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       return;
     }
     const window = new BrowserWindow({
-      width: 760,
-      height: 800,
+      // Wide enough for the category rail beside the panels (settings.css, 900px and up).
+      width: 1000,
+      height: 820,
       minWidth: 380,
       minHeight: 420,
       show: false,
       autoHideMenuBar: true,
-      backgroundColor: "#59c8f5",
+      // The page's own deep-space colour (theme.css --void), so opening it does not flash.
+      backgroundColor: "#071225",
       title: "Astra Navi Desktop settings",
       webPreferences: buildHardenedWebPreferences({
         preload: join(import.meta.dirname, "../preload/settings.cjs"),
