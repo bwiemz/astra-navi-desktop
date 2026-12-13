@@ -129,6 +129,11 @@ export interface ShipEvent {
   tactical?: TacticalEventMeta;
   /** For a build result whose producer knows the build's full lineage: lets the digest settle it. */
   buildLineage?: BuildLineage;
+  /**
+   * The part a self-repair report is about (`"brain"`, `"voice:desktop"`, ...), passed on to
+   * `deliver`, so a report about her brain or voice is never told through that part.
+   */
+  target?: string;
 }
 
 export interface InitiativeDeps {
@@ -139,7 +144,13 @@ export interface InitiativeDeps {
    */
   deliver(
     text: string,
-    options: { outsideText: boolean; plain: string; seenOnScreen?: readonly VisualCaptureTarget[] },
+    options: {
+      outsideText: boolean;
+      plain: string;
+      seenOnScreen?: readonly VisualCaptureTarget[];
+      /** The parts the events are about, when any names one (`ShipEvent.target`). */
+      targets?: readonly string[];
+    },
   ): void;
   /** Resolves when no reply is being written. */
   whenFree(): Promise<void>;
@@ -1479,10 +1490,12 @@ export class Initiative {
         const hasNormal = batch.some((event) => event.kind !== "tactical");
         if (hasNormal) this.lastDeliveredAt = performance.now();
         try {
+          const targets = batch.flatMap((event) => (event.target ? [event.target] : []));
           this.deps.deliver(text, {
             outsideText: batch.some((event) => event.outsideText),
             plain: batch.map((event) => event.plain ?? event.text).join("\n"),
             ...seenOnScreenOf(batch),
+            ...(targets.length > 0 ? { targets } : {}),
           });
           this.told(batch);
           this.logProactiveDeliveries(batch, "desktop");

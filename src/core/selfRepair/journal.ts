@@ -96,13 +96,14 @@ const hostSchema = z.enum(["daemon", "desktop"]);
 const at = z.number().finite();
 const attemptResultSchema = z.enum(["verified", "failed", "crashed", "interrupted", "skipped"]);
 const outcomeSchema = z.enum(["fixed", "worked_around", "gave_up", "cancelled", "needs_code_fix"]);
+const signatureSchema = z.object({ target: z.string(), errorClass: errorClassSchema });
 
 const recordSchema: z.ZodType<JournalRecord> = z.discriminatedUnion("t", [
   z.object({
     t: z.literal("job-start"),
     jobId: z.string(),
     target: z.string(),
-    signature: z.object({ target: z.string(), errorClass: errorClassSchema }),
+    signature: signatureSchema,
     hintKind: z.string(),
     host: hostSchema,
     at,
@@ -139,6 +140,12 @@ const recordSchema: z.ZodType<JournalRecord> = z.discriminatedUnion("t", [
   z.object({ t: z.literal("host-stop"), host: hostSchema, at }),
   z.object({ t: z.literal("retry"), target: z.string(), at }),
 ]) as z.ZodType<JournalRecord>;
+
+/** The signature, with only its two fields, or null when it is not one (a desktop question). */
+export function parseSignature(value: unknown): FailureSignature | null {
+  const parsed = signatureSchema.safeParse(value);
+  return parsed.success ? parsed.data : null;
+}
 
 /** The record, with only the fields a record has, or null when it is not one (a desktop append). */
 export function parseJournalRecord(value: unknown): JournalRecord | null {

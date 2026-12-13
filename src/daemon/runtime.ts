@@ -248,6 +248,7 @@ import {
 } from "./ipcServer.ts";
 import { generateServiceUnit, type ServiceUnitOptions } from "./serviceUnits.ts";
 import { sealLegacyKeysAndState } from "./sealLegacyKeys.ts";
+import { registerSelfRepairSubsystem } from "./selfRepairSubsystem.ts";
 import {
   createAgencyMissionHandlers,
   type AgencyMissionController,
@@ -385,6 +386,7 @@ export interface AstraDaemonOptions {
   dataDirOverride?: string;
   workspaceDirOverride?: string;
   turnBudgets?: BrainDeps["turnBudgets"]; // per-turn time limits; off unless given
+  selfRepair?: { enabled?: boolean }; // her self-repair host; off unless given (R5)
   /** Where files of the moment go instead of the system's runtime folder (never the data folder). */
   runtimeDirOverride?: string;
   /** Optional dependency overrides for Windows Agent Platform (ODR / Agent Workspace tests). */
@@ -4058,6 +4060,11 @@ export class AstraDaemon {
         pluginSandbox: this.pluginLifecycle.getPluginSandbox() ?? undefined,
       });
     }
+    const selfRepair = this.options.selfRepair;
+    if (selfRepair && selfRepair.enabled !== false && !this.subsystems.has("self-repair")) {
+      const showNotice = (text: string): void => this.showNotice(text);
+      registerSelfRepairSubsystem(this, { voiceAudio: this.voiceAudio, showNotice });
+    }
 
     // From here her voice may be asked for (a listener started below can ask at once).
     this.voiceAudio.open();
@@ -4206,7 +4213,10 @@ export class AstraDaemon {
     this.initiative = new Initiative({
       deliver: (text, options) => {
         void (async () => {
-          if (this.engine && (await this.engine.isDownloaded())) {
+          // A report about her brain or voice is never told through it (self-repair): shown.
+          if (options.targets?.some((t) => t === "brain" || t.startsWith("voice:"))) {
+            this.showNotice(options.plain);
+          } else if (this.engine && (await this.engine.isDownloaded())) {
             this.brain?.announce(text, {
               outsideText: options.outsideText,
               ...(options.seenOnScreen ? { seenOnScreen: options.seenOnScreen } : {}),

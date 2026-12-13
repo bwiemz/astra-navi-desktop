@@ -19,6 +19,7 @@ import {
   type RepairTarget,
 } from "../src/core/selfRepair/supervisor.ts";
 import { brainTarget, type EngineLike } from "../src/core/selfRepair/targets/brain.ts";
+import { cleanUpRigs, makeRig, nextEvent } from "./helpers/selfRepairHost.ts";
 
 /**
  * llama.cpp is replaced by stand-ins: a model that "loads" at once (or, while `vramBusy`, fails on
@@ -149,6 +150,7 @@ vi.mock("../src/core/pinnedDigest.ts", async (importOriginal) => {
 const cleanups: (() => Promise<void>)[] = [];
 
 afterEach(async () => {
+  await cleanUpRigs();
   while (cleanups.length > 0)
     await cleanups
       .pop()?.()
@@ -1095,5 +1097,34 @@ describe("the brain target under a supervisor", () => {
     // The reload that verified loaded his chosen brain, not the smaller one.
     expect(engine.reloadsWith).toEqual([null, null, SMALLER, null]);
     expect(engine.override).toBeNull();
+  });
+});
+
+describe("the daemon's host over a real engine", () => {
+  it("a brain job that gives up right after a failed smaller brain leaves no work-around behind", async () => {
+    const { engine, chosenPath, smallerPath } = await engineOnFile();
+    const smaller: ResolvedModel = { label: "Smaller brain", path: smallerPath, download: null };
+    vi.spyOn(engine, "smallerOnDisk").mockResolvedValue(smaller);
+    // Every check fails: his brain and the smaller one load, and neither answers.
+    llm.state.answer = "  ";
+    const rig = await makeRig({ engine });
+    await rig.config.update({ selfRepair: { enabled: true, maxAttempts: 3 } });
+    await rig.start();
+    const ended = nextEvent(rig, (e) => e.phase === "gave_up");
+    rig.handle.hint({ kind: "turn-error", errorClass: "load" });
+    // No time needs to pass: the first three fixes run back to back, and the engine's own work
+    // is real. The clock is left alone so a slow check never reads as a timed-out one.
+    await ended;
+    await rig.handle.whenReported();
+
+    const [job] = await rig.handle.journal.jobs();
+    expect(job?.attempts.map((a) => a.fix)).toEqual(["reload", "rehash", "smaller-brain"]);
+    expect(llm.state.loads.map((l) => l.modelPath)).toEqual([chosenPath, chosenPath, smallerPath]);
+    // The smaller brain is put away and the override is gone.
+    expect(loadedOf(engine)).toBeNull();
+    expect((engine as unknown as { repairOverride: unknown }).repairOverride).toBeNull();
+    // Her next turn loads his chosen brain.
+    await engine.session("Her instructions");
+    expect(llm.state.loads.at(-1)?.modelPath).toBe(chosenPath);
   });
 });

@@ -9,6 +9,7 @@ import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { SealedLog } from "../src/core/sealedFile.ts";
 import {
   parseJournalRecord,
+  parseSignature,
   RepairJournal,
   type JournalHost,
   type JournalRecord,
@@ -632,6 +633,27 @@ describe("parseJournalRecord", () => {
       { t: "unknown", at: 1 },
     ]) {
       expect(parseJournalRecord(value)).toBeNull();
+    }
+  });
+});
+
+describe("parseSignature", () => {
+  it("returns a valid signature with only its two fields", () => {
+    expect(parseSignature({ target: "voice:desktop", errorClass: "exit", note: "x" })).toEqual({
+      target: "voice:desktop",
+      errorClass: "exit",
+    });
+  });
+
+  it("refuses anything that is not a signature", () => {
+    for (const value of [
+      null,
+      "brain|exit",
+      { target: "brain" },
+      { target: 7, errorClass: "exit" },
+      { target: "brain", errorClass: "the model said so" },
+    ]) {
+      expect(parseSignature(value)).toBeNull();
     }
   });
 });

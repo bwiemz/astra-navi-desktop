@@ -2790,6 +2790,7 @@ export async function runCli(
             : new AstraDaemon({
                 serveIpcWhileLocked: true,
                 turnBudgets: DEFAULT_TURN_BUDGETS,
+                selfRepair: {},
               });
           await daemon.start();
           remindOfPendingRecoveryKey(

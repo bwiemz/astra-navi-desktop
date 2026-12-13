@@ -2774,6 +2774,7 @@ async function main(): Promise<void> {
       // Her daemon runs in this process: a wait for her.db must not stop it (or the app) here.
       herStoreOpen: APP_HER_STORE_OPEN,
       turnBudgets: DEFAULT_TURN_BUDGETS,
+      selfRepair: {},
       companionOverlay: linuxDesktopEnv?.isKdeWayland ? createLinuxCompanionOverlay() : undefined,
       noticeWatchConfig: { startManually: true },
       agendaConfig: {
