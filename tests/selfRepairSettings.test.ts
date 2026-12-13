@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigStore } from "../src/core/config.ts";
 import { SettingsPatchSchema } from "../src/main/settingsSchema.ts";
+import type { SettingsView } from "../src/shared/settings.ts";
 import { openSettingsPage, type SettingsPage } from "./helpers/rendererHarness.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
@@ -42,6 +43,20 @@ describe("the self-repair controls on the settings page", () => {
     const closing = page;
     page = null;
     await closing?.close();
+  });
+
+  it("are carried by the settings view the main process sends, not filled in by the page", async () => {
+    page = await openSettingsPage({
+      seed: async ({ config }) => {
+        await config.update({ selfRepair: { enabled: false, maxAttempts: 7 } });
+      },
+    });
+    const bridge = (page.window as unknown as { aichanSettings: { load(): Promise<SettingsView> } })
+      .aichanSettings;
+    const view = await bridge.load();
+    expect(view.selfRepair).toEqual({ enabled: false, maxAttempts: 7 });
+    expect(page.input("selfRepair").checked).toBe(false);
+    expect(page.input("selfRepair-maxAttempts").value).toBe("7");
   });
 
   it("show the saved values under the right words", async () => {
