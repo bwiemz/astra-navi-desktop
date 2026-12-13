@@ -654,6 +654,43 @@ describe("carry on", () => {
     await brain.dispose();
   });
 
+  it("the job's turn counts his words as his for her notes, even after a fresh start, and never what was done", async () => {
+    const words =
+      "Remember that my sister is called Mira, then sort the photo folders by year for me, please.";
+    const { brain, script, clock, started, hosts } = await rig(dir);
+    script.reply = (prompt) => obeyTheDecline(prompt, clock, DEFAULT_TURN_BUDGETS.spoken);
+    brain.send(words, { spoken: true });
+    await brain.whenIdle();
+    brain.send("carry on", { spoken: true });
+    await brain.whenIdle();
+    expect(started).toHaveLength(1);
+    // What `remember` weighs a note against: the words he said in this conversation.
+    const heard = (): readonly string[] => hosts.at(-1)?.ownerWords?.() ?? [];
+    expect(heard()).toEqual([words, "carry on"]);
+    const task = started[0]?.job.task ?? "";
+    expect(task).toContain("Already done:");
+    script.reply = (prompt) => prompt.say("[[neutral]] Which year first, Captain?");
+
+    // The job's turn adds no second copy of words he already said here.
+    brain.send(task, { taskId: "queue:job-1" });
+    await brain.whenIdle();
+    expect(heard()).toEqual([words, "carry on"]);
+
+    // A fresh start forgets what he said; the job's turn brings back his words, and only them.
+    await brain.newConversation({ keepLoaded: true });
+    expect(heard()).toEqual([]);
+    brain.send(task, { taskId: "queue:job-1" });
+    await brain.whenIdle();
+    expect(heard()).toEqual([words]);
+
+    // Another queued turn, not one "carry on" started, adds nothing: its text is a planner's.
+    await brain.newConversation({ keepLoaded: true });
+    brain.send(task, { taskId: "queue:job-other" });
+    await brain.whenIdle();
+    expect(heard()).toEqual([]);
+    await brain.dispose();
+  });
+
   it("a dry-run turn the budget stops makes no offer", async () => {
     const { brain, events, prompts, script, clock, started } = await rig(dir);
     script.reply = (prompt) => obeyTheDecline(prompt, clock, DEFAULT_TURN_BUDGETS.spoken);
