@@ -196,9 +196,12 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
         ? Math.trunc(rec["chunkId"])
         : undefined;
     const text = typeof rec["text"] === "string" ? rec["text"].slice(0, 500) : undefined;
+    const phase =
+      rec["phase"] === "scheduled" || rec["phase"] === "started" ? rec["phase"] : undefined;
     deps.voice.ackPlaybackStart({
       ...(chunkId !== undefined ? { chunkId } : {}),
       ...(text !== undefined ? { text } : {}),
+      ...(phase !== undefined ? { phase } : {}),
       startedAtMs,
       durationMs,
     });

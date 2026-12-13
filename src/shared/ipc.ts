@@ -268,6 +268,8 @@ export interface VoicePlaybackAck {
   text?: string;
   startedAtMs: number;
   durationMs: number;
+  /** "scheduled" when queued for playback, "started" when the audio really began. */
+  phase?: "scheduled" | "started";
 }
 
 export type VoiceEvent =

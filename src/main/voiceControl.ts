@@ -68,6 +68,7 @@ import { configuredVoice } from "../core/voice/daemonVoice.ts";
 import { OnnxVoice } from "../core/voice/onnxVoice.ts";
 import { Speaker } from "../core/voice/speaker.ts";
 import { afterWakeName } from "../core/wakeName.ts";
+import type { HearingTimeline } from "./hearingTimeline.ts";
 import type { BrainEvent, Mood, VoiceEvent, VoicePlaybackAck } from "../shared/ipc.ts";
 import type {
   CallHushingSignal,
@@ -579,6 +580,8 @@ export interface VoiceControllerDeps {
   isScreenLocked?: () => boolean;
   /** Optional pending-approval predicate preserving approval invariants on voice commands. */
   hasPendingApproval?: () => boolean;
+  /** Timing-only record of when he heard her; absent in tests and when not wired. */
+  hearing?: HearingTimeline;
   /** Optional overrides and observers for desktop `tryHandleFastVoiceCommand` wiring. */
   fastVoice?: {
     listApps?: () => Promise<DesktopApp[]>;
@@ -1026,6 +1029,13 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     if (ack.chunkId !== undefined) {
       speaker?.ackChunkPlaybackStart(ack.chunkId, ack.startedAtMs, ack.durationMs);
     }
+    const turnStart = deps.hearing?.transcriptAt();
+    if (ack.chunkId !== undefined && turnStart !== undefined && ack.startedAtMs >= turnStart) {
+      deps.hearing?.mark(
+        ack.phase === "started" ? "answerStarted" : "answerScheduled",
+        ack.startedAtMs,
+      );
+    }
     bargeIn.ackPlaybackStart(ack);
   }
 
@@ -1050,6 +1060,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     // Permit interrupting proactive/initiated replies (`replyWasInitiated`) even when name is required.
     if (nameRequired() && !conversationOpen() && !replyWasInitiated) return;
     interruptedForCurrentSpeech = true;
+    deps.hearing?.interrupted(Date.now());
     const report = speaker?.interrupt();
     const chosen = report ?? bargeEvent;
     if (chosen) {
@@ -1069,6 +1080,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     text: string,
     sttMs?: number,
     audioStats?: ListenerUtteranceAudioStats,
+    speechEndAt?: number,
   ): Promise<void> {
     if (!listening) return;
     // A-3b: During an active OS call (Discord, Zoom, Meet, Teams, etc.), automatically hush
@@ -1140,6 +1152,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
 
     // Snapshot VAD-trimmed utterance PCM synchronously before any await so a subsequent
     // utterance cannot overwrite or bleed into this turn's vocal tone classification.
+    deps.hearing?.begin(speechEndAt !== undefined ? { speechEndAt } : {});
+    deps.hearing?.mark("transcript", Date.now());
     const capturedPcm = takeUtteranceTonePcm();
 
     // O-3a: Do NOT intercept "show me how to ..." before Brain — let Brain answer directly.
@@ -1248,6 +1262,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       const fastResult = await tryHandleFastVoiceCommand(said, {
         source: "voice",
         dryRun: isDryRun,
+        nowMs: Date.now,
+        ...(speechEndAt !== undefined ? { eosAtMs: speechEndAt } : {}),
         isScreenLocked: () => isLocked,
         setHandsOff: (enabled) => {
           if (isLocked && !enabled) return;
@@ -1311,6 +1327,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         onAudioFrame: (frame) => {
           deps.fastVoice?.onAudioFrame?.(frame);
           if (!canEmitFastAudio) return;
+          deps.hearing?.mark("firstCue", Date.now());
           sendVoice({
             type: "audio",
             samples: frame.samples,
@@ -1328,6 +1345,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       });
 
       if (fastResult.matched) {
+        deps.hearing?.setRoute("fast");
         deps.fastVoice?.onResult?.(fastResult);
         spatialCaptureGen += 1;
         pendingSpatialPromise = null;
@@ -1641,8 +1659,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         pendingVadTrimmedAudio = audio;
         return false;
       },
-      onUtterance: (text, sttMs, _speaker, audioStats) => {
-        void handleUtterance(text, sttMs, audioStats);
+      onUtterance: (text, sttMs, _speaker, audioStats, meta) => {
+        void handleUtterance(text, sttMs, audioStats, meta?.speechEndAt);
       },
       onError: (message) => sendVoice({ type: "error", message: `Listening failed: ${message}` }),
     });
@@ -1796,6 +1814,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         }
         break;
       case "permission":
+        deps.hearing?.waited();
         pendingPermissionIds.add(event.request.id);
         break;
       case "permission-resolved":

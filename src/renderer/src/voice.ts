@@ -326,6 +326,7 @@ export class VoiceIO {
         ...(msg.text ? { text: msg.text } : {}),
         startedAtMs: startAtWallMs,
         durationMs: (msg.durationSec ?? 0) * 1000,
+        phase: "started",
       });
       return;
     }
@@ -504,6 +505,7 @@ export class VoiceIO {
         ...(options.text ? { text: options.text } : {}),
         startedAtMs: startAtWallMs,
         durationMs: durationSec * 1000,
+        phase: "scheduled",
       });
       this.setSpeaking(true);
 
@@ -567,6 +569,7 @@ export class VoiceIO {
       ...(options.text ? { text: options.text } : {}),
       startedAtMs: startAtWallMs,
       durationMs: buffer.duration * 1000,
+      phase: "scheduled",
     });
 
     source.onended = () => {
