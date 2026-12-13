@@ -5142,7 +5142,7 @@ export class AstraDaemon {
         pid: process.pid,
         uptimeMs: this.startedAtMs ? Date.now() - this.startedAtMs : 0,
       }),
-      health: () => this.health(),
+      health: async () => ({ ...(await this.health()), locked: this.isLocked() }),
       status: () => this.status(),
       "handsOff.set": async (params) => {
         const off = params["off"] === true;
