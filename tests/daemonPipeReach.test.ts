@@ -113,7 +113,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  resetWindowsPipeOwnerHelperForTest();
+  await resetWindowsPipeOwnerHelperForTest();
   if (realPlatform) Object.defineProperty(process, "platform", realPlatform);
   for (const [key, value] of savedEnv) {
     if (value === undefined) Reflect.deleteProperty(process.env, key);

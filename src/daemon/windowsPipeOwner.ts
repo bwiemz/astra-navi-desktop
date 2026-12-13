@@ -15,6 +15,7 @@
  * would run as this one.
  */
 import { spawn } from "node:child_process";
+import { win32 } from "node:path";
 import { windowsSystemProgram } from "../core/windowsPrograms.ts";
 
 /** The C# that asks: open the pipe (attributes only), its server's process id, its token's user. */
@@ -86,6 +87,9 @@ export const PIPE_OWNER_CHECK_TIMEOUT_MS = 20_000;
 /** How long PowerShell is kept after its last answer before it is let go. */
 export const PIPE_OWNER_HELPER_IDLE_MS = 30_000;
 
+/** How long `close()` waits for a PowerShell it let go to end before it kills it. */
+export const PIPE_OWNER_HELPER_CLOSE_WAIT_MS = 5_000;
+
 /** What is used of a started PowerShell; `child_process.spawn` gives one. */
 export interface PipeOwnerChild {
   readonly stdin: NodeJS.WritableStream;
@@ -99,9 +103,30 @@ export interface PipeOwnerChild {
 
 export type PipeOwnerSpawn = (file: string, args: readonly string[]) => PipeOwnerChild;
 
-/** How PowerShell is started for real (exported so a Windows test can watch the very child). */
-export const spawnPipeOwnerPowerShell: PipeOwnerSpawn = (file, args) =>
-  spawn(file, [...args], { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+/**
+ * How PowerShell is started for real (exported so a Windows test can watch the very child). It
+ * works in its own folder: it lives on for a while after its last check, and on Windows a
+ * process's working folder cannot be removed while it runs.
+ */
+export function spawnPipeOwnerPowerShell(
+  file: string,
+  args: readonly string[],
+  start: StartPipeOwnerProcess = (program, programArgs, options) =>
+    spawn(program, [...programArgs], options),
+): PipeOwnerChild {
+  return start(file, args, {
+    cwd: win32.dirname(file),
+    windowsHide: true,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+}
+
+/** How a process is started, given to `spawnPipeOwnerPowerShell` by a test that checks how. */
+export type StartPipeOwnerProcess = (
+  file: string,
+  args: readonly string[],
+  options: { cwd: string; windowsHide: boolean; stdio: ["pipe", "pipe", "pipe"] },
+) => PipeOwnerChild;
 
 const SID_RE = /^S-1-\d+(?:-\d+)*$/;
 const STDERR_KEEP = 2048;
@@ -132,6 +157,8 @@ export class WindowsPipeOwnerHelper {
   private readonly waiting: Ask[] = [];
   private asking: Ask | null = null;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Each PowerShell let go that has not ended yet, with when it ends. */
+  private readonly leaving = new Map<PipeOwnerChild, Promise<void>>();
   private spawned = 0;
   private readonly program: string;
   private readonly options: { spawnFn?: PipeOwnerSpawn; timeoutMs?: number; idleMs?: number };
@@ -165,8 +192,11 @@ export class WindowsPipeOwnerHelper {
     });
   }
 
-  /** Lets PowerShell go and refuses every check not yet answered. */
-  close(): void {
+  /**
+   * Lets PowerShell go and refuses every check not yet answered. Resolves once every PowerShell
+   * this helper let go has ended, killing any still running after `waitMs`; never rejects.
+   */
+  async close(waitMs = PIPE_OWNER_HELPER_CLOSE_WAIT_MS): Promise<void> {
     this.clearIdle();
     // A PowerShell still working on a check may be stuck, so it is killed rather than told to end.
     const stuck = this.asking !== null;
@@ -176,6 +206,16 @@ export class WindowsPipeOwnerHelper {
       this.settle(ask, new Error("The pipe owner check was stopped before it answered."));
     }
     this.letGo(stuck);
+    if (this.leaving.size === 0) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      Promise.all(this.leaving.values()),
+      new Promise<void>((done) => {
+        timer = setTimeout(done, waitMs);
+      }),
+    ]);
+    clearTimeout(timer);
+    for (const child of this.leaving.keys()) child.kill();
   }
 
   private next(): void {
@@ -336,6 +376,16 @@ export class WindowsPipeOwnerHelper {
     this.child = null;
     this.stdoutBuf = "";
     if (!child) return;
+    // Its "close" has not come yet: the one that did would have cleared `this.child`.
+    this.leaving.set(
+      child,
+      new Promise<void>((done) => {
+        child.on("close", () => {
+          this.leaving.delete(child);
+          done();
+        });
+      }),
+    );
     if (kill) child.kill();
     else child.stdin.end();
   }
@@ -373,7 +423,7 @@ export async function queryWindowsPipeServerOwnerSid(
     try {
       return await own.ownerSid(pipePath);
     } finally {
-      own.close();
+      void own.close();
     }
   }
   let helper = shared.get(powershell);
@@ -384,8 +434,12 @@ export async function queryWindowsPipeServerOwnerSid(
   return helper.ownerSid(pipePath);
 }
 
-/** Lets go of the shared PowerShell, so a test starts from none. */
-export function resetWindowsPipeOwnerHelperForTest(): void {
-  for (const helper of shared.values()) helper.close();
+/**
+ * Lets go of the shared PowerShell and waits for it to end, so a test starts from none and a
+ * test file does not leave it running.
+ */
+export async function resetWindowsPipeOwnerHelperForTest(): Promise<void> {
+  const helpers = [...shared.values()];
   shared.clear();
+  await Promise.all(helpers.map((helper) => helper.close()));
 }

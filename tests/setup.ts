@@ -218,3 +218,18 @@ afterAll(async () => {
     process.env["ASTRA_NAVI_PASSPHRASE"] = rawCallerPassphrase;
   }
 }, 30_000);
+
+// Registered last, so it runs first. Connecting to the daemon on Windows keeps one PowerShell for
+// pipe-owner checks for a while after the last (src/daemon/windowsPipeOwner.ts); it is let go
+// here, and waited for, before the home's cleanup above would stop it as something left running.
+afterAll(async () => {
+  if (process.platform !== "win32") return;
+  try {
+    const { resetWindowsPipeOwnerHelperForTest } =
+      await import("../src/daemon/windowsPipeOwner.ts");
+    await resetWindowsPipeOwnerHelperForTest();
+  } catch (error) {
+    // Never throws, for the cleanups after it; the home's cleanup stops what is left and says so.
+    process.stderr.write(`\nThe pipe-owner PowerShell was not let go: ${String(error)}\n`);
+  }
+}, 30_000);

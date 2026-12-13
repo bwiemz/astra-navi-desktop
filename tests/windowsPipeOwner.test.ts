@@ -243,6 +243,80 @@ describe("the pipe owner helper", () => {
     await expect(waiting).rejects.toThrow(/stopped before it answered/);
     expect(fake.children[0]?.killed).toBe(true);
   });
+
+  it("resolves close() once the PowerShell it let go has ended, not before", async () => {
+    const fake = fakePipeOwnerSpawn(owner);
+    const helper = new WindowsPipeOwnerHelper(POWERSHELL, { spawnFn: fake.spawnFn });
+    await expect(helper.ownerSid(PIPE_A)).resolves.toBe(SID);
+    const child = fake.children[0];
+    let closed = false;
+    child?.on("close", () => {
+      closed = true;
+    });
+    await helper.close();
+    expect(child?.ended).toBe(true);
+    expect(closed).toBe(true);
+    expect(child?.killed).toBe(false);
+  });
+
+  it("also waits for a PowerShell let go before close(), as after a timeout", async () => {
+    const fake = fakePipeOwnerSpawn(() => "silent");
+    const helper = new WindowsPipeOwnerHelper(POWERSHELL, { spawnFn: fake.spawnFn, timeoutMs: 20 });
+    await expect(helper.ownerSid(PIPE_A)).rejects.toThrow(/longer than/);
+    const child = fake.children[0];
+    let closed = false;
+    child?.on("close", () => {
+      closed = true;
+    });
+    // Killed on the timeout; its "close" is still to come when close() is called.
+    expect(child?.killed).toBe(true);
+    expect(closed).toBe(false);
+    await helper.close();
+    expect(closed).toBe(true);
+  });
+
+  it("kills a PowerShell that has not ended when close() has waited long enough", async () => {
+    const fake = fakePipeOwnerSpawn(owner);
+    const helper = new WindowsPipeOwnerHelper(POWERSHELL, { spawnFn: fake.spawnFn });
+    await expect(helper.ownerSid(PIPE_A)).resolves.toBe(SID);
+    const child = fake.children[0];
+    // Deaf to its stdin closing, as a PowerShell hung somewhere would be.
+    child?.stdin.removeAllListeners("end");
+    const started = performance.now();
+    await helper.close(50);
+    expect(performance.now() - started).toBeGreaterThanOrEqual(40);
+    expect(child?.ended).toBe(false);
+    expect(child?.killed).toBe(true);
+  });
+
+  it("resolves close() at once when it never started PowerShell", async () => {
+    const helper = new WindowsPipeOwnerHelper(POWERSHELL, {
+      spawnFn: fakePipeOwnerSpawn(owner).spawnFn,
+    });
+    await expect(helper.close(60_000)).resolves.toBeUndefined();
+  });
+});
+
+describe("starting PowerShell for real", () => {
+  it("starts it in its own folder, hidden, with all three streams piped", () => {
+    const calls: { file: string; args: readonly string[]; options: unknown }[] = [];
+    const child = spawnPipeOwnerPowerShell(POWERSHELL, ["-NoProfile"], (file, args, options) => {
+      calls.push({ file, args, options });
+      return fakePipeOwnerSpawn(owner).spawnFn(file, args);
+    });
+    expect(child).toBeDefined();
+    expect(calls).toEqual([
+      {
+        file: POWERSHELL,
+        args: ["-NoProfile"],
+        options: {
+          cwd: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0",
+          windowsHide: true,
+          stdio: ["pipe", "pipe", "pipe"],
+        },
+      },
+    ]);
+  });
 });
 
 describe("queryWindowsPipeServerOwnerSid", () => {
@@ -305,16 +379,18 @@ describe.runIf(process.platform === "win32")("the pipe owner helper, on this Win
       // The later checks skip the compile; a busy runner still gets plenty of room.
       expect(Math.max(took[1] ?? Infinity, took[2] ?? Infinity)).toBeLessThan(5_000);
       // Let go while idle, it is told to end by closing its stdin, and it must: the same is how
-      // it ends after 30 s idle, and when this process exits.
-      helper.close();
+      // it ends after 30 s idle, and when this process exits. close() would kill it only after
+      // longer than the 15 s it is given here, so an end by a signal means it did not end.
+      const closing = helper.close(20_000);
       const end = await Promise.race([
         ended[0],
         sleep(15_000).then(() => "still running 15 s after its stdin closed" as const),
       ]);
       expect(end).toEqual({ code: 0, signal: null });
+      await closing;
       expect(children).toHaveLength(1);
     } finally {
-      helper.close();
+      await helper.close();
       for (const child of children) child.kill();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
