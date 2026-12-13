@@ -16,7 +16,12 @@
  */
 
 import type { BrainEvent } from "../shared/ipc.ts";
-import type { PerchDisplay, PerchPauseReason, PerchRect } from "../shared/windowPerching.ts";
+import type {
+  PerchDisplay,
+  PerchPauseReason,
+  PerchRect,
+  PerchStatus,
+} from "../shared/windowPerching.ts";
 import {
   WORK_PRESENCE_LINGER_MS,
   WORK_PRESENCE_REACH_CAP_MS,
@@ -399,9 +404,25 @@ export class WorkPresenceController {
 
   private wait(targetId: string, capMs: number): Promise<WorkTargetReply> {
     return new Promise((resolve) => {
-      const cap = this.schedule(() => this.settlePending("ready", targetId), capMs);
+      const cap = this.schedule(() => this.onCap(targetId), capMs);
       this.pending = { targetId, resolve, cap };
     });
+  }
+
+  /**
+   * The answer cap. I1: when the perch dropped the visit on its own meanwhile (its bridge failed
+   * to start, the setting went off), she is not on her way anywhere: home, and the tool is told
+   * `gated`. Otherwise the tool goes ahead.
+   */
+  private onCap(targetId: string): void {
+    if (this.trip !== null && !this.deps.perch.isVisiting()) {
+      // There is no visit left to end.
+      this.settlePending("gated");
+      this.send("home", {});
+      this.reset();
+      return;
+    }
+    this.settlePending("ready", targetId);
   }
 
   private settlePending(outcome: WorkTargetReplyOutcome, targetId?: string): void {
@@ -493,6 +514,14 @@ export class WorkPresenceController {
     const { clearTimeout: cancel } = this.deps;
     cancel(timer);
   }
+}
+
+/**
+ * I1: perch statuses after which nothing may wait on a visit: paused (or he is dragging her), or
+ * the backend can no longer move her window (its bridge failed to start).
+ */
+export function perchStatusEndsPresence(status: Pick<PerchStatus, "state">): boolean {
+  return status.state === "paused" || status.state === "unsupported";
 }
 
 /**

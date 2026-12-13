@@ -3,11 +3,18 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   WorkPresenceController,
+  perchStatusEndsPresence,
   watchTurnEnd,
   type WorkPresenceDeps,
 } from "../src/main/workPresence.ts";
+import { WindowPerchController } from "../src/main/windowPerching.ts";
 import type { BrainEvent } from "../src/shared/ipc.ts";
-import type { PerchDisplay, PerchPauseReason, PerchRect } from "../src/shared/windowPerching.ts";
+import type {
+  PerchDisplay,
+  PerchPauseReason,
+  PerchRect,
+  PerchStatus,
+} from "../src/shared/windowPerching.ts";
 import type {
   PresenceRect,
   StageReachGeometry,
@@ -478,6 +485,117 @@ describe("WorkPresenceController: pause", () => {
   });
 });
 
+describe("WorkPresenceController: the perch drops her visit (I1)", () => {
+  it("the visit ending under a waiting trip: home at the cap, the wait answered gated", async () => {
+    const h = harness();
+    const reply = track(h.controller.handle(PRESS));
+    // The perch dropped the visit on its own (its bridge failed, the setting went off).
+    h.perch.endVisit();
+    h.perch.endVisit.mockClear();
+    await vi.advanceTimersByTimeAsync(1_199);
+    expect(reply.value).toBeNull();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(reply.value).toEqual({ outcome: "gated" });
+    expect(h.phases()).toEqual(["travel", "home"]);
+    expect(h.last()).toMatchObject({ targetId: null });
+    expect(h.perch.endVisit).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+    // The trip is over: a turn end afterwards has nothing to finish.
+    h.controller.onTurnEnded(true);
+    expect(h.phases()).toEqual(["travel", "home"]);
+  });
+
+  it("a visit still under way at the cap answers ready, as before", async () => {
+    const h = harness();
+    const reply = track(h.controller.handle(PRESS));
+    await vi.advanceTimersByTimeAsync(1_200);
+    expect(reply.value).toEqual({ outcome: "ready" });
+    expect(h.phases()).toEqual(["travel"]);
+  });
+
+  it("perch statuses that end presence: paused and unsupported", () => {
+    const states: PerchStatus["state"][] = [
+      "off",
+      "idle",
+      "perched",
+      "dodging",
+      "paused",
+      "unsupported",
+    ];
+    expect(states.filter((state) => perchStatusEndsPresence({ state }))).toEqual([
+      "paused",
+      "unsupported",
+    ]);
+  });
+
+  it("the bridge failing to start on her first trip: home, and the wait answered gated", async () => {
+    let presence: WorkPresenceController | null = null;
+    const perch = new WindowPerchController({
+      backend: "kwin-wayland",
+      platform: "linux",
+      getLayout: async () => null,
+      getDisplays: () => [MAIN],
+      getCursorPoint: () => null,
+      getStageBounds: () => ({ ...HOME }),
+      setStageBounds: () => undefined,
+      now: () => Date.now(),
+      kwin: {
+        appId: "astra-navi-desktop",
+        title: "Astra Navi",
+        scriptDir: "/nonexistent",
+        createBridge: () => ({
+          running: false,
+          start: async () => false,
+          sendMove: () => undefined,
+          sendRestore: () => undefined,
+          stop: async () => undefined,
+        }),
+      },
+      // As src/main/index.ts wires it.
+      onStatusChange: (status) => {
+        if (perchStatusEndsPresence(status)) presence?.onPause();
+      },
+    });
+    perch.syncGate({
+      enabled: false,
+      travel: true,
+      windowVisible: true,
+      windowMode: "floating",
+      handsOff: false,
+      gameActive: false,
+      screenLocked: false,
+    });
+    expect(perch.canTravel()).toBe(true);
+    const sent: StageWorkPresence[] = [];
+    presence = new WorkPresenceController({
+      enabled: () => true,
+      perch,
+      pauseReason: () => null,
+      displays: () => [MAIN],
+      toLogical: (rect) => rect,
+      stageSize: () => STAGE,
+      currentStageRect: () => perch.getLiveStageBounds(),
+      reach: () => REACH,
+      uiOpen: () => ({ askOpen: false, logOpen: false, balloonOpen: false }),
+      sendToStage: (msg) => sent.push(msg),
+      now: () => Date.now(),
+      setTimeout,
+      clearTimeout,
+    });
+    try {
+      const reply = track(presence.handle(TYPE));
+      await flush();
+      expect(reply.value).toEqual({ outcome: "gated" });
+      expect(sent.map((m) => m.phase)).toEqual(["travel", "home"]);
+      expect(perch.isVisiting()).toBe(false);
+      expect(perch.canTravel()).toBe(false);
+    } finally {
+      presence.dispose();
+      await perch.dispose();
+    }
+  });
+});
+
 describe("WorkPresenceController: done, linger and home", () => {
   const OPEN = { askOpen: false, logOpen: false, balloonOpen: true };
   const CLOSED = { askOpen: false, logOpen: false, balloonOpen: false };
@@ -816,7 +934,7 @@ describe("WorkPresenceController: timers and teardown", () => {
   });
 });
 
-describe("RB22: her window resizes as before at rest", () => {
+describe("src/main/index.ts wiring", () => {
   /** A top-level function's body in src/main/index.ts, as written. */
   function body(source: string, name: string): string {
     const start = source.indexOf(`\nfunction ${name}(`);
@@ -825,7 +943,7 @@ describe("RB22: her window resizes as before at rest", () => {
     return source.slice(start, end);
   }
 
-  it("the KDE setSize path and notifyStageSize follow the perch moving her, not the setting", () => {
+  it("RB22: the KDE setSize path and notifyStageSize follow the perch moving her, not the setting", () => {
     const source = readFileSync(join(import.meta.dirname, "../src/main/index.ts"), "utf8");
     const gate = body(source, "perchMayMoveStage");
     expect(gate).toContain("isMovingStage()");
@@ -834,6 +952,19 @@ describe("RB22: her window resizes as before at rest", () => {
     const resize = body(source, "resizeWindow");
     expect(resize).toContain("linuxDesktopEnv?.isKdeWayland && perchMayMoveStage()");
     expect(resize).toContain("if (perchMayMoveStage()) windowPerchController?.notifyStageSize");
+  });
+
+  it("I1: a paused or unsupported perch, or the setting off mid-visit, sends her home", () => {
+    const source = readFileSync(join(import.meta.dirname, "../src/main/index.ts"), "utf8");
+    const sync = body(source, "syncWindowPerching");
+    expect(sync).toContain("if (perchStatusEndsPresence(status)) workPresence?.onPause();");
+    expect(sync).not.toContain('status.state === "paused") workPresence');
+    const wasVisiting = sync.indexOf("const wasVisiting = windowPerchController.isVisiting();");
+    const gate = sync.indexOf("windowPerchController.syncGate({ enabled, travel");
+    const home = sync.indexOf("if (!travel && wasVisiting) workPresence?.onPause();");
+    expect(wasVisiting).toBeGreaterThan(-1);
+    expect(gate).toBeGreaterThan(wasVisiting);
+    expect(home).toBeGreaterThan(gate);
   });
 });
 

@@ -198,7 +198,7 @@ import {
   type WindowShowBehavior,
 } from "./win32MpoGuard.ts";
 import { createWorkbenchController } from "./workbenchIpc.ts";
-import { WorkPresenceController, watchTurnEnd } from "./workPresence.ts";
+import { WorkPresenceController, perchStatusEndsPresence, watchTurnEnd } from "./workPresence.ts";
 import {
   attachNavigationGuards,
   buildHardenedWebPreferences,
@@ -809,8 +809,9 @@ function syncWindowPerching(): void {
         settings?.sendPerchStatus(status);
         rebuildTrayMenu();
         sendPresence();
-        // Paused, or he is dragging her: she comes home and nothing waits on her.
-        if (status.state === "paused") workPresence?.onPause();
+        // Paused, he is dragging her, or her bridge failed to start: she comes home and nothing
+        // waits on her.
+        if (perchStatusEndsPresence(status)) workPresence?.onPause();
       },
       onTelemetryChange: (telemetry) => {
         latestPerchTelemetry = telemetry;
@@ -819,7 +820,10 @@ function syncWindowPerching(): void {
     });
     workPresence = createWorkPresence(windowPerchController);
   }
+  const wasVisiting = windowPerchController.isVisiting();
   windowPerchController.syncGate({ enabled, travel, ...perchGateNow() });
+  // "Go where she works" turned off mid-visit: she comes home and nothing waits on her.
+  if (!travel && wasVisiting) workPresence?.onPause();
 }
 
 /** Work presence on the perch controller's visits; geometry only (see workPresence.ts). */
