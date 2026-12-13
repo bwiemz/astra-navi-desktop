@@ -63,7 +63,7 @@ afterEach(async () => {
 
 function makeEnv(root: string): EnvironmentFacts {
   return {
-    userName: "brandon_os",
+    userName: "sam_os",
     home: join(root, "home"),
     workspace: join(root, "workspace"),
     osName: "Arch Linux",

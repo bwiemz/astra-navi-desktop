@@ -60,7 +60,7 @@ import { Station } from "../src/core/station.ts";
 import { FRESH_AUTH_MAX_AGE_MS } from "../src/core/stationAccount.ts";
 
 const execFileAsync = promisify(execFile);
-const ADB = process.env.ADB || "/home/brandon/Android/Sdk/platform-tools/adb";
+const ADB = process.env.ADB || join(homedir(), "Android", "Sdk", "platform-tools", "adb");
 const SERIAL = process.env.ANDROID_SERIAL || "emulator-5554";
 const PHONE_PKG = "app.astranavi.station";
 const WATCH_PKG = "app.astranavi.watch";

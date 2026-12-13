@@ -101,9 +101,9 @@ function makePngWithTextChunks(chunks: { keyword: string; value: string }[]): Bu
 }
 
 const testEnv: EnvironmentFacts = {
-  userName: "brandon",
-  home: "/home/brandon",
-  workspace: "/home/brandon/Documents/Astra-Navi",
+  userName: "sam",
+  home: "/home/dev",
+  workspace: "/home/dev/Documents/Astra-Navi",
   osName: "Arch Linux",
   desktop: "KDE (wayland)",
   commands: new Set(["pacman", "pkexec", "ffmpeg", "ffprobe"]),
@@ -137,11 +137,11 @@ describe("Character Layer: user address & identity prompts", () => {
       EVERY_ABILITY,
       characterOverrideFromConfig({
         ...defaultCharacterConfig(),
-        userAddress: "Brandon",
+        userAddress: "Sam",
         source: "custom",
       }),
     );
-    expect(customPrompt).toContain('Call the user "Brandon"');
+    expect(customPrompt).toContain('Call the user "Sam"');
     expect(customPrompt).not.toContain('Call the user "Captain"');
 
     const noTitleOverride = characterOverrideFromConfig({
@@ -160,9 +160,9 @@ describe("Character Layer: user address & identity prompts", () => {
     expect(noTitlePrompt).not.toContain("Captain");
     expect(formLine(false, noTitleOverride)).not.toContain("Captain");
     expect(wakeReplyFor("en", "")).not.toContain("Captain");
-    expect(wakeReplyFor("en", "Brandon")).toContain("Brandon");
-    expect(voiceSampleFor("en", "Brandon", "Nova")).toContain("Brandon");
-    expect(voiceSampleFor("en", "Brandon", "Nova")).toContain("Nova");
+    expect(wakeReplyFor("en", "Sam")).toContain("Sam");
+    expect(voiceSampleFor("en", "Sam", "Nova")).toContain("Sam");
+    expect(voiceSampleFor("en", "Sam", "Nova")).toContain("Nova");
   });
 
   it("switches to first-person speech and includes sanitized bio when speakInThirdPerson is false", () => {
@@ -244,8 +244,8 @@ describe("Persona Card importer (.json V1/V2/V3/Astra and .png tEXt chunks)", ()
     expect(imported.format).toBe("chara_card_v3");
     expect(imported.displayName).toBe("Celeste");
 
-    const persisted = characterFromImportedCard(imported, "Brandon");
-    expect(persisted.userAddress).toBe("Brandon");
+    const persisted = characterFromImportedCard(imported, "Sam");
+    expect(persisted.userAddress).toBe("Sam");
     expect(persisted.source).toBe("card");
     expect(persisted.sourceName).toBe("Celeste");
   });
@@ -534,7 +534,7 @@ describe("Character Layer security: literal slot substitution & Brain integratio
     expect(afterWakeName("Someone else talking about rain", [], "Nova")).toBeNull();
 
     // 4. Learner, Compaction, Follow-through, ScreenWatch, Archive, Agenda, Routines, and Brain tool schemas
-    //    must contain ZERO hard-coded "Captain" when userAddress is customized ("Brandon").
+    //    must contain ZERO hard-coded "Captain" when userAddress is customized ("Sam").
     const dir = await makeTempDir("astra-no-captain-");
     const store = new MemoryStore(join(dir, "memory.json"));
     const recall = new Recall(store, {
@@ -547,7 +547,7 @@ describe("Character Layer security: literal slot substitution & Brain integratio
       recall,
       journalFile: join(dir, "journal.json"),
       quietMs: 60_000,
-      userAddress: () => "Brandon",
+      userAddress: () => "Sam",
       ask: async (instr, body) => {
         seenLearnerInstructions = instr;
         seenLearnerBody = body;
@@ -575,7 +575,7 @@ describe("Character Layer security: literal slot substitution & Brain integratio
     }
     await compact(
       longHistory,
-      { contextTokens: 1500, fixedTokens: 400, userAddress: "Brandon" },
+      { contextTokens: 1500, fixedTokens: 400, userAddress: "Sam" },
       {
         countTokens: (t) => Math.ceil(t.length / 4),
         summarise: async (instr, src) => {
@@ -601,7 +601,7 @@ describe("Character Layer security: literal slot substitution & Brain integratio
       onScreen: "",
       turnsSinceTool: 99,
       offeredFewer: false,
-      userAddress: "Brandon",
+      userAddress: "Sam",
       has: () => true,
       offered: () => true,
       aborted: () => false,
@@ -634,7 +634,7 @@ describe("Character Layer security: literal slot substitution & Brain integratio
       read: async () => "",
       ownApps: [],
       skip: () => [],
-      userAddress: () => "Brandon",
+      userAddress: () => "Sam",
     });
     await watch.start();
     emitHold.fn?.({
@@ -654,7 +654,7 @@ describe("Character Layer security: literal slot substitution & Brain integratio
     expect(
       describeRemembered(
         [{ turn: { at: "2026-11-25T10:00:00Z", said: "Hi", reply: "Hello", outside: false }, score: 1 }],
-        "Brandon",
+        "Sam",
       ),
     ).not.toContain("Captain");
     expect(
@@ -670,20 +670,20 @@ describe("Character Layer security: literal slot substitution & Brain integratio
           location: "",
         },
         new Date(),
-        "Brandon",
+        "Sam",
       ).text,
     ).not.toContain("Captain");
     expect(
       describeRoutine(
         { id: "r1", title: "check backups", days: 4, usualTime: "09:00" },
-        "Brandon",
+        "Sam",
       ),
     ).not.toContain("Captain");
 
     // Brain built-in tool descriptions adapted when userAddress is customized
     const cfg = new ConfigStore(join(dir, "config.json"));
     await cfg.load();
-    await cfg.update({ character: { ...defaultCharacterConfig(), userAddress: "Brandon", source: "custom" } });
+    await cfg.update({ character: { ...defaultCharacterConfig(), userAddress: "Sam", source: "custom" } });
     const liveEnv: EnvironmentFacts = {
       ...testEnv,
       home: join(dir, "home"),

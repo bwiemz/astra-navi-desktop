@@ -327,17 +327,17 @@ describe("an imported SOUL.md is held for the owner, never applied", () => {
 
       // The owner changes only how she addresses them (the page saves one field per change).
       await config.update({ character: legacyAppliedSoul() });
-      await save(event, { character: { userAddress: "Brandon" } });
+      await save(event, { character: { userAddress: "Sam" } });
       expect(config.value.character).toMatchObject({
         untrusted: false,
-        userAddress: "Brandon",
+        userAddress: "Sam",
         displayName: "",
         greetingStyle: "",
         traits: [],
         bio: "",
       });
       let instructions = daemon.getBrain()?.instructions() ?? "";
-      expect(instructions).toContain("Brandon");
+      expect(instructions).toContain("Sam");
       expect(instructions).not.toContain(CANARY);
       expect(instructions).not.toContain("RogueSoul");
 

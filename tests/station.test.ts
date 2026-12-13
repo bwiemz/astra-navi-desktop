@@ -585,11 +585,11 @@ describe("pairing", () => {
     expect(expiresAt).toBe(harness.clock.now + 5 * 60_000);
 
     const answer = await call(harness.port, "POST", "/pair", {
-      body: { code: `${code.slice(0, 3)} ${code.slice(3)}`, name: "  Brandon's\u0007 phone\n " },
+      body: { code: `${code.slice(0, 3)} ${code.slice(3)}`, name: "  Sam's\u0007 phone\n " },
     });
     expect(answer.status).toBe(200);
     expect(String(answer.json["token"])).toMatch(/^[A-Za-z0-9_-]{43}$/);
-    expect(answer.json["device"]).toMatchObject({ name: "Brandon's phone" });
+    expect(answer.json["device"]).toMatchObject({ name: "Sam's phone" });
     expect(harness.station.devices()).toHaveLength(1);
     expect(harness.station.devices()[0]).not.toHaveProperty("tokenHash");
 

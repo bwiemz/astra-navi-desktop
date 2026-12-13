@@ -15,6 +15,7 @@ import { generateListenerToken } from "../src/core/listenerSecurity.ts";
 import { createMcpServer, McpServer } from "../src/core/mcpServer.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { HerStore } from "../src/core/store.ts";
+import { chunkedPieces, filler, plainSocket, postInPieces } from "./helpers/rawHttpPost.ts";
 
 const tempDirs: string[] = [];
 const closers: (() => Promise<void>)[] = [];
@@ -403,6 +404,49 @@ describe("Outbound Authorized McpServer (F8.1 & F2.4-MCP)", () => {
       body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/list", params: {} }),
     });
     expect(postAbortHealth.status).toBe(200);
+  });
+
+  it("reads a refused body to its end before the 413, so the client gets the 413 rather than a reset", async () => {
+    // Answering while the client is still sending, then closing, resets the connection, and a
+    // reset makes the client's system throw away the 413 it has not read yet (at once on Windows).
+    const bearerToken = "mcp-heard-out-token-0123456789abcdef";
+    const srv = new McpServer({ transport: "http", bearerToken, maxBodyBytes: 2048 });
+    await srv.start();
+    closers.push(() => srv.close());
+    const url = new URL(srv.baseUrl);
+    const port = Number(url.port);
+    const head =
+      `POST ${url.pathname} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n` +
+      `Authorization: Bearer ${bearerToken}\r\nContent-Type: application/json\r\n`;
+
+    // 5 KiB: over the 2 KiB cap, well within what is read so that the refusal can be read.
+    const { pieces, length } = filler(5, 1024);
+    const declared = await postInPieces(
+      plainSocket(port),
+      `${head}Content-Length: ${length}\r\n\r\n`,
+      pieces,
+    );
+    expect(declared.statusLine).toMatch(/^HTTP\/1\.1 413 /);
+    expect(declared.received).toMatch(/\r\nconnection: close\r\n/i);
+    expect(declared).toMatchObject({ error: null, sentAll: true });
+
+    const chunked = await postInPieces(
+      plainSocket(port),
+      `${head}Transfer-Encoding: chunked\r\n\r\n`,
+      chunkedPieces(pieces),
+    );
+    expect(chunked.statusLine).toMatch(/^HTTP\/1\.1 413 /);
+    expect(chunked).toMatchObject({ error: null, sentAll: true });
+
+    // What is read for a refusal is bounded: a body declared past the bound is cut off.
+    const huge = filler(40, 64 * 1024);
+    const cut = await postInPieces(
+      plainSocket(port),
+      `${head}Content-Length: ${huge.length}\r\n\r\n`,
+      huge.pieces,
+    );
+    // Its 413 may be lost to the reset (on Windows it is), so only the cut itself is checked.
+    expect(cut.sentAll).toBe(false);
   });
 
   it("F04: rejects client-supplied taskId at initialize and enforces server-configured tokenBindings principal isolation", async () => {

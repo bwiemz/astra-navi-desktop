@@ -7,6 +7,7 @@ import {
 } from "node:https";
 import { isIP, type AddressInfo } from "node:net";
 import type { TLSSocket } from "node:tls";
+import { hearOutBytesFor, hearOutRequestBody } from "./listenerSecurity.ts";
 import { isPrivateLanIpv4 } from "./mdns.ts";
 import {
   isStrictTailscaleIp,
@@ -1232,19 +1233,23 @@ export async function startPairMtlsServer(options: {
         const chunks: Buffer[] = [];
         let receivedBytes = 0;
         let overflowed = false;
-        req.on("data", (c: Buffer) => {
+        const onData = (c: Buffer): void => {
           receivedBytes += c.length;
           if (receivedBytes > maxBodyBytes) {
-            if (!overflowed) {
-              overflowed = true;
-              res.writeHead(413, { "content-type": "application/json" });
+            overflowed = true;
+            req.off("data", onData);
+            // The rest is read and dropped first, so the client can read the 413 (see the
+            // helper); a body past the bound is not waited for, and is cut off after the answer.
+            void hearOutRequestBody(req, hearOutBytesFor(maxBodyBytes)).then((whole) => {
+              res.writeHead(413, { "content-type": "application/json", connection: "close" });
               res.end(JSON.stringify({ error: `PAIR request body exceeded ${maxBodyBytes} bytes.` }));
-              req.destroy();
-            }
+              if (!whole) res.once("finish", () => req.socket.destroy());
+            });
             return;
           }
           chunks.push(c);
-        });
+        };
+        req.on("data", onData);
         req.on("end", () => {
           if (overflowed) return;
           let parsed: { model?: string; messages?: { role: string; content: string }[] };
