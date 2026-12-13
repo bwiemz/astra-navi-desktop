@@ -189,6 +189,26 @@ describe("a false 'saved' claim in the present tense (N4)", () => {
   });
 });
 
+describe("a promise to save, as the answer to her offer (K2a)", () => {
+  const promises = [
+    "Astra will save this cleanup as a task",
+    "I'll save that as a task now.",
+    "I'm saving it as a saved task.",
+  ];
+  it.each(promises)("is caught when answering: %s", (said) => {
+    expect(claimsTaskSaved(said, { answeringOffer: true })).toBe(true);
+  });
+  it.each(promises)("is not caught otherwise: %s", (said) => {
+    expect(claimsTaskSaved(said)).toBe(false);
+  });
+  it.each(["Shall I save this as a task?", "I can save it as a task."])(
+    "an offer or a question is no claim, even when answering: %s",
+    (said) => {
+      expect(claimsTaskSaved(said, { answeringOffer: true })).toBe(false);
+    },
+  );
+});
+
 describe("follow-through on a saved-task claim (N4)", () => {
   const turn = (over: Partial<FinishedReply> = {}): FinishedReply => ({
     message: { text: "yes", spoken: false, event: false },
@@ -223,6 +243,14 @@ describe("follow-through on a saved-task claim (N4)", () => {
   it("still catches the live sentence after his yes to the offer", async () => {
     const out = await checkReply(turn({ reply: live, answeredSaveOffer: true }));
     expect(out.falseClaim).toBe(true);
+  });
+  it("corrects a promise to save with no save_task call, after his yes to the offer (K2a)", async () => {
+    const promise = "Astra will save this cleanup as a task.";
+    const out = await checkReply(turn({ reply: promise, answeredSaveOffer: true }));
+    expect(out.falseClaim).toBe(true);
+    expect(out.followUps.map((f) => f.did)).toEqual(["again"]);
+    // Not on a turn that answered no offer: there it is put to the second look.
+    expect((await checkReply(turn({ reply: promise }))).falseClaim).toBe(false);
   });
   it("does not correct 'I've saved that' after a worked remember", async () => {
     const out = await checkReply(

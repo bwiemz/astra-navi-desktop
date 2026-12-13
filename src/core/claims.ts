@@ -731,11 +731,23 @@ function deniesSave(sentence: string): boolean {
 }
 /** "Next time ... one step": a promise about the task, counted only as the answer to her offer. */
 const PROMISES_NEXT_TIME = /\bnext time\b[^.!?]{0,80}?\b(?:one step|just say|will do exactly)\b/i;
+/**
+ * "Astra will save this cleanup as a task", "I'm saving it as a saved task": a save she says
+ * is coming or under way, still task-worded within 40 characters. Counted only as the answer
+ * to her offer, where he has just said yes and the promise with no `save_task` behind it
+ * leaves him believing it is done. "I'll save that as a task" also covers "save it" / "save
+ * that" before the task wording.
+ */
+const PROMISES_TO_SAVE = new RegExp(
+  String.raw`\b(?:i|${NAVI_NAME})(?:'ll| will| am going to|'m going to|'m| am| is|'s)\s+(?:now\s+)?sav(?:e|ing)\b[^.!?]{0,40}?${TASK_WORDING}`,
+  "i",
+);
 
 /**
  * True when the reply tells him a task was saved (see `CLAIMS_TASK_SAVED`). The "next time"
- * promise counts only when `answeringOffer`: his message answered her offer to save. After a
- * real re-run, "Next time just say ..." is true.
+ * promise and a save said to be coming (`PROMISES_TO_SAVE`) count only when `answeringOffer`:
+ * his message answered her offer to save. After a real re-run, "Next time just say ..." is
+ * true.
  */
 export function claimsTaskSaved(said: string, options: { answeringOffer?: boolean } = {}): boolean {
   return sentencesOf(said).some(
@@ -743,6 +755,8 @@ export function claimsTaskSaved(said: string, options: { answeringOffer?: boolea
       !NOT_A_CLAIM.test(sentence) &&
       !NEGATED_CAPABILITY.test(sentence) &&
       (CLAIMS_TASK_SAVED.some((pattern) => pattern.test(sentence) && !deniesSave(sentence)) ||
-        (options.answeringOffer === true && PROMISES_NEXT_TIME.test(sentence))),
+        (options.answeringOffer === true &&
+          (PROMISES_NEXT_TIME.test(sentence) ||
+            (PROMISES_TO_SAVE.test(sentence) && !deniesSave(sentence))))),
   );
 }
