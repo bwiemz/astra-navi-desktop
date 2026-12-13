@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
 import { defineChatSessionFunction } from "./toolFunction.ts";
+import type { ToolPresence } from "./workPresenceHost.ts";
 import type { AntiCheatBoundaryGuard } from "./antiCheatGuard.ts";
 import { listApps, openApp, openTarget, rankApps } from "./apps.ts";
 import { describeRemembered, type ConversationArchive } from "./archive.ts";
@@ -374,6 +375,8 @@ export interface ToolHost {
    * as for her research process, whose whole job is searching.
    */
   searchesPerReply?: number;
+  /** Tells the desktop app where a tool is about to act, so she can go there. */
+  presence?: ToolPresence;
 }
 
 /**

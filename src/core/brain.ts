@@ -6,6 +6,8 @@ import type {
   ChatSessionModelFunctions,
 } from "node-llama-cpp";
 import type { BrainEvent, InferenceLocalityView, PermissionDecision } from "../shared/ipc.ts";
+import type { WorkPresencePort } from "../shared/workPresence.ts";
+import { createToolPresence, type ToolPresence } from "./workPresenceHost.ts";
 import { buildSnapshotCapturedEvent } from "../shared/snapshotUndoEvents.ts";
 import { defineChatSessionFunction } from "./toolFunction.ts";
 import {
@@ -295,6 +297,8 @@ export interface BrainDeps {
   offlineCoordinator?: OfflineCoordinator;
   /** For her test suite only; the app never sets it. */
   lab?: BrainLab;
+  /** Lets tools tell the desktop app where they are about to act. Left out: they do not. */
+  presence?: WorkPresencePort;
   /**
    * Called once a reply is finished with the record of it: what was asked, the tools on
    * offer, each call and its ending, what she said, which checks stepped in. See `trace.ts`.
@@ -773,6 +777,7 @@ export class Brain {
   private steps = 0;
   /** The reply being written answers a message from another device: nobody is at the PC. */
   private turnAway = false;
+  private toolPresenceMember: ToolPresence | undefined;
   /** How many tools that do something lasting ran in the reply being written. */
   private actionsRun = 0;
   /** What her tools did in the reply being written, for her journal. */
@@ -4760,7 +4765,14 @@ export class Brain {
         return (this.steps += 1);
       },
       ...(maxToolSteps !== undefined ? { maxSteps: () => maxToolSteps } : {}),
+      ...(deps.presence ? { presence: this.toolPresence(deps.presence) } : {}),
     };
+  }
+
+  /** One per brain; reads `turnAway` live so a reply from another device is never copied stale. */
+  private toolPresence(port: WorkPresencePort): ToolPresence {
+    this.toolPresenceMember ??= createToolPresence({ port, away: () => this.turnAway });
+    return this.toolPresenceMember;
   }
 
   /** How an approved command is remembered: by the exact question the user answered. */
