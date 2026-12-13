@@ -118,7 +118,7 @@ import type { SkillMdLoader } from "./skillMdLoader.ts";
 import type { SnapshotUndoManager } from "./snapshotUndo.ts";
 import { ToolRouter, type CompiledWorkflowRouteDescriptor } from "./toolRouter.ts";
 import { runSavedTask, type SavedTaskFailure } from "./savedTaskRun.ts";
-import { isOfferableWorkflow } from "./savedTasks.ts";
+import { isOfferableWorkflow, saveOfferLine, shouldOfferSave } from "./savedTasks.ts";
 import { WorkflowRecorder } from "./workflowRecorder.ts";
 import { WorkflowRunner } from "./workflowRunner.ts";
 import {
@@ -910,6 +910,8 @@ export class Brain {
   /** Set while a turn is being written; see `TurnConsent`. */
   private turnConsent: TurnConsent | null = null;
   private turnDryRun = false;
+  /** She offered to save a task at the end of her last reply: `save_task` is on offer for his next message. */
+  private saveOfferPending = false;
   /** Watches the order of her calls across every kind of tool; see `BrainDeps.sequenceGuard`. */
   private readonly sequenceGuard: ToolSequenceGuard;
 
@@ -1646,6 +1648,7 @@ export class Brain {
     this.interrupt();
     await this.whenIdle(); // the model must not be let go from under a reply still winding down
     this.savedTasks.clear();
+    this.saveOfferPending = false;
     // Anything being worked out about the old conversation no longer applies.
     this.turnsBegun += 1;
     this.makingRoom?.abort();
@@ -2094,9 +2097,14 @@ export class Brain {
     this.tracedCalls = [];
     // Only a real new message from him starts a new request; events, corrections and
     // empty-retries continue the one before.
+    // The offer at the end of her last reply puts `save_task` on offer for this one message
+    // of his, so his "yes" can be acted on, and for no other.
+    let offerSaveTask = false;
     if (!message.event && !message.correction && !message.emptyRetry) {
       this.savedTasks.noteUserRequest();
       this.savedTasks.noteLatches(this.currentLatchState());
+      offerSaveTask = this.saveOfferPending;
+      this.saveOfferPending = false;
     }
     this.tracedChecks = [];
     this.firstWordAt = null;
@@ -2766,12 +2774,18 @@ export class Brain {
       const everyTool = deps.lab?.tools ? deps.lab.tools(usual, host) : usual;
       const loopGuard = new ToolLoopGuard({ maxCallsPerTurn: effectiveMaxToolSteps });
       const fitted = await this.fitting(everyTool, message);
-      const selectedTools =
+      const routedTools =
         routedOfferedOverride && !message.event
           ? Object.fromEntries(
               Object.entries(fitted).filter(([name]) => routedOfferedOverride.includes(name)),
             )
           : fitted;
+      // After an offer to save, his next message gets `save_task` whatever the routing said.
+      const saveTaskFn = everyTool[TOOLS.saveTask];
+      const selectedTools =
+        offerSaveTask && saveTaskFn && !Object.hasOwn(routedTools, TOOLS.saveTask)
+          ? { ...routedTools, [TOOLS.saveTask]: saveTaskFn }
+          : routedTools;
       const wrappedSelectedTools: ChatSessionModelFunctions = Object.fromEntries(
         Object.entries(selectedTools).map(([toolName, def]) => {
           if (!def || typeof def.handler !== "function") return [toolName, def];
@@ -3490,6 +3504,28 @@ export class Brain {
             : {}),
           ...(message.dryRun !== undefined ? { dryRun: message.dryRun } : {}),
         });
+      }
+      // After every check of this reply is settled, so the offer is never read as a claim.
+      if (
+        !signal.aborted &&
+        !turnDryRun &&
+        !message.event &&
+        !message.correction &&
+        !message.emptyRetry &&
+        !falseClaim &&
+        !followUps.some((followUp) => followUp.correction !== undefined) &&
+        !this.backlog.some((waiting) => waiting.correction === true)
+      ) {
+        // A latch can turn on outside any call, after the journal's last record.
+        this.savedTasks.noteLatches(this.currentLatchState());
+        if (shouldOfferSave(this.savedTasks)) {
+          const line = `\n\n${saveOfferLine(deps.config.value.language)}`;
+          this.replyHasText = true;
+          this.replyText += line;
+          deps.emit({ type: "text", delta: line });
+          this.savedTasks.markOffered();
+          this.saveOfferPending = true;
+        }
       }
       // What this reply used stays on offer for the next few, and so does what was
       // picked out for it: "and the other one?" names nothing.

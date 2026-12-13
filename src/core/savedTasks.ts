@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { TOOLS } from "./permissions.ts";
+import type { SavedTaskJournal } from "./savedTaskJournal.ts";
 import { computeWorkflowDigest, type WorkflowSpec } from "./workflowRecorder.ts";
 
 /** The marker a saved task carries (the schema lives with the workflow spec). */
@@ -104,4 +105,33 @@ export function isOfferableWorkflow(wf: WorkflowSpec): boolean {
     wf.ratifiedAt === marker.approvedAt &&
     savedTaskDigest(wf) === marker.approvedDigest
   );
+}
+
+/**
+ * Whether the reply just given should end with an offer to save what she did. Once per
+ * request, only after at least three calls that worked and at least one that changed
+ * something, never after she ran a saved task, skill or `save_task` itself, and never when
+ * any of it rested on text from outside his own machines.
+ */
+export function shouldOfferSave(journal: SavedTaskJournal): boolean {
+  if (journal.offeredForRequest()) return false;
+  const worked = journal.sinceLastRequest().filter((e) => e.ok);
+  if (worked.length < 3 || !worked.some((e) => e.changed)) return false;
+  const rerun = worked.some(
+    (e) =>
+      e.tool === TOOLS.saveTask || e.tool.startsWith("workflow:") || e.tool.startsWith("skill:"),
+  );
+  return !rerun && journal.foreignTaintSources().length === 0;
+}
+
+/** Her offer, in the language the conversation is in. */
+export const SAVE_OFFER_LINES: Readonly<Record<"en" | "ja" | "zh", string>> = {
+  en: "Did I get that right? If so, I can save it so next time it's one step.",
+  ja: "これで合っていましたか？よければ保存して、次からはワンステップでできるようにします。",
+  zh: "我做得对吗？如果对，我可以把它保存下来，下次一步就能完成。",
+};
+
+/** The offer for a conversation language code; English for any she has no line for. */
+export function saveOfferLine(language: string): string {
+  return language === "ja" || language === "zh" ? SAVE_OFFER_LINES[language] : SAVE_OFFER_LINES.en;
 }
