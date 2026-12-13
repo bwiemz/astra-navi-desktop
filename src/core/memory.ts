@@ -994,6 +994,13 @@ interface LeftoverImport {
   edges: BiTemporalEdge[];
 }
 
+/** A set-aside note made current again in memory, with the rows its store copy still needs. */
+interface ReopenedNote {
+  memory: Memory;
+  cause: Memory | undefined;
+  edges: BiTemporalEdge[];
+}
+
 export interface EpisodeRecorder {
   recordEpisode(entry: {
     at?: string;
@@ -1635,7 +1642,11 @@ export class MemoryStore {
     );
   }
 
-  private deleteFactFromStore(ids: readonly string[]): void {
+  /** `reopened`: notes brought back by the same step, written in the deletion's transaction. */
+  private deleteFactFromStore(
+    ids: readonly string[],
+    reopened: readonly ReopenedNote[] = [],
+  ): void {
     if (ids.length === 0) return;
     const db = this.db && this.db.isOpen ? this.db : null;
     if (!db) return;
@@ -1644,7 +1655,9 @@ export class MemoryStore {
     const hasWords = db.hasTable("memory_words");
     const hasTrigrams = db.hasTable("memory_trigrams");
     const hasVectors = db.hasTable("memory_vectors");
+    const graph = reopened.length > 0 ? this.graphDb() : null;
     db.together(() => {
+      if (graph) for (const note of reopened) this.writeReopened(graph, note);
       for (const id of ids) {
         if (hasFacts) db.run("DELETE FROM memory_facts WHERE id = ?", id);
         if (hasEdges) db.run("DELETE FROM memory_edges WHERE fact_id = ?", id);
@@ -2997,12 +3010,26 @@ export class MemoryStore {
     now: Date = new Date(),
   ): Promise<{ restored: boolean; causeId: string | null }> {
     this.assertWritable();
+    const reopened = this.reopenSetAside(id, now);
+    if (!reopened) return { restored: false, causeId: null };
+    const db = this.graphDb();
+    if (db) {
+      db.together(() => this.writeReopened(db, reopened));
+      db.settle();
+    }
+    await this.persist();
+    return { restored: true, causeId: reopened.cause?.id ?? null };
+  }
+
+  /**
+   * `restoreSetAside` in memory only, with no wait: the caller writes the store rows (with
+   * `writeReopened`) and the file. Null when the note is not set aside or its time is over.
+   */
+  private reopenSetAside(id: string, now: Date): ReopenedNote | null {
     const memory = this.memories.find((m) => m.id === id);
     const record = memory?.setAside;
-    if (!memory || !record || (memory.validUntil ?? null) === null) {
-      return { restored: false, causeId: null };
-    }
-    if (setAsideExpired(memory, now)) return { restored: false, causeId: null };
+    if (!memory || !record || (memory.validUntil ?? null) === null) return null;
+    if (setAsideExpired(memory, now)) return null;
     memory.validUntil = null;
     memory.invalidatedByEpisodeId = record.priorInvalidatedByEpisodeId;
     memory.updatedAt = record.priorUpdatedAt;
@@ -3036,20 +3063,16 @@ export class MemoryStore {
         ...new Set([...(memory.reviewDismissed ?? []), ACTR_RESTORED_SENTINEL]),
       ].slice(-64);
     }
+    return { memory, cause, edges: touchedEdges };
+  }
 
-    const db = this.graphDb();
-    if (db) {
-      const hasWords = db.hasTable("memory_words");
-      const hasTrigrams = db.hasTable("memory_trigrams");
-      db.together(() => {
-        this.upsertFactRow(db, memory, hasWords, hasTrigrams);
-        if (cause) this.upsertFactRow(db, cause, hasWords, hasTrigrams);
-        for (const edge of touchedEdges) this.upsertEdgeRow(db, edge);
-      });
-      db.settle();
-    }
-    await this.persist();
-    return { restored: true, causeId: cause?.id ?? null };
+  /** The store rows of a reopened note; inside the caller's transaction. */
+  private writeReopened(db: HerStore, reopened: ReopenedNote): void {
+    const hasWords = db.hasTable("memory_words");
+    const hasTrigrams = db.hasTable("memory_trigrams");
+    this.upsertFactRow(db, reopened.memory, hasWords, hasTrigrams);
+    if (reopened.cause) this.upsertFactRow(db, reopened.cause, hasWords, hasTrigrams);
+    for (const edge of reopened.edges) this.upsertEdgeRow(db, edge);
   }
 
   /**
@@ -3733,22 +3756,20 @@ export class MemoryStore {
     this.assertWritable();
     const cutoff = Date.parse(sinceIso);
     if (!Number.isFinite(cutoff)) return [];
-    const removedIds: string[] = [];
-    const kept: Memory[] = [];
-    for (const mem of this.memories) {
-      const createdMs = Date.parse(mem.createdAt);
-      if (Number.isFinite(createdMs) && createdMs >= cutoff) {
-        removedIds.push(mem.id);
-      } else {
-        kept.push(mem);
-      }
-    }
+    const removedIds = this.memories
+      .filter((mem) => {
+        const createdMs = Date.parse(mem.createdAt);
+        return Number.isFinite(createdMs) && createdMs >= cutoff;
+      })
+      .map((mem) => mem.id);
     if (removedIds.length === 0) return [];
     const drop = new Set(removedIds);
-    await this.restoreSetAsideBy(drop, cutoff);
-    this.memories = kept;
+    // The restore and the drop happen together, with no wait between them: a save or a forget
+    // made meanwhile is neither lost nor undone, and no write has both notes standing.
+    const reopened = this.restoreSetAsideBy(drop, cutoff);
+    this.memories = this.memories.filter((m) => !drop.has(m.id));
     this.edges = this.edges.filter((e) => e.factId === null || !drop.has(e.factId));
-    this.deleteFactFromStore(removedIds);
+    this.deleteFactFromStore(removedIds, reopened);
     this.dropFromReviews(removedIds);
     await this.releaseOrphanedHolds();
     await this.persist();
@@ -3761,8 +3782,11 @@ export class MemoryStore {
    * then (a correction made in that turn: `setAside.by` "conversation") comes back as it was, and
    * a guess held against the note being taken back waits on the restored note again. An edit's
    * kept old version (`owner_edit`) is not brought back: it is history, not a replaced note.
+   * In memory only; returns what came back, for the caller to write with the drop.
    */
-  private async restoreSetAsideBy(drop: ReadonlySet<string>, cutoff: number): Promise<void> {
+  private restoreSetAsideBy(drop: ReadonlySet<string>, cutoff: number): ReopenedNote[] {
+    const reopened: ReopenedNote[] = [];
+    const now = new Date();
     for (const note of [...this.memories]) {
       const aside = note.setAside;
       if (!aside || aside.by === "owner_edit" || drop.has(note.id) || !drop.has(aside.causeId)) {
@@ -3770,7 +3794,9 @@ export class MemoryStore {
       }
       const at = Date.parse(aside.at);
       if (!Number.isFinite(at) || at < cutoff) continue;
-      if (!(await this.restoreSetAside(note.id)).restored) continue;
+      const back = this.reopenSetAside(note.id, now);
+      if (!back) continue;
+      reopened.push(back);
       for (const guess of this.memories) {
         if (
           guess.heldForReview === true &&
@@ -3781,6 +3807,7 @@ export class MemoryStore {
         }
       }
     }
+    return reopened;
   }
 
   /** Search by shared words over active trusted memories only. */

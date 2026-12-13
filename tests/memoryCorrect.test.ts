@@ -725,6 +725,64 @@ describe("history", () => {
       expect(memory.get(toldId)?.validUntil ?? null).toBeNull();
       expectHeldAgainst(guessId, toldId);
     });
+
+    /** A take-back that brings Mia back, with the correction to Mira as the note it drops. */
+    async function correctedSince(): Promise<{ since: string; miaId: string; miraId: string }> {
+      const mia = (await memory.save(told("Captain's cat is Mia"))).memory;
+      await tick();
+      const since = new Date().toISOString();
+      const r = await memory.correct(mia.id, told("Captain's cat is Mira"));
+      if (r.outcome !== "replaced") throw new Error(`got ${r.outcome}`);
+      return { since, miaId: mia.id, miraId: r.memory.id };
+    }
+
+    async function reloaded(): Promise<MemoryStore> {
+      const fresh = new MemoryStore(join(dir, "memory.json"));
+      await fresh.load();
+      return fresh;
+    }
+
+    it("a save started during a take-back that restores a note survives (R24)", async () => {
+      const { since, miaId } = await correctedSince();
+      const takingBack = memory.forgetCreatedSince(since);
+      const saving = memory.save(told("Captain likes tea"));
+      const [, saved] = await Promise.all([takingBack, saving]);
+      expect(memory.get(saved.memory.id)?.text).toBe("Captain likes tea");
+      expect(memory.get(miaId)?.validUntil ?? null).toBeNull();
+      expect((await reloaded()).get(saved.memory.id)?.text).toBe("Captain likes tea");
+    });
+
+    it("a forget started during a take-back that restores a note stays forgotten (R24)", async () => {
+      const tea = (await memory.save(told("Captain likes tea"))).memory;
+      const { since, miaId } = await correctedSince();
+      const takingBack = memory.forgetCreatedSince(since);
+      const forgetting = memory.forget(tea.id);
+      await Promise.all([takingBack, forgetting]);
+      expect(memory.get(tea.id)).toBeUndefined();
+      expect(memory.get(miaId)?.validUntil ?? null).toBeNull();
+      expect((await reloaded()).get(tea.id)).toBeUndefined();
+    });
+
+    it("every state a take-back writes has the restored note back only with the drop (R24)", async () => {
+      const { since, miaId, miraId } = await correctedSince();
+      const store = memory as unknown as { persist(): Promise<void> };
+      const realPersist = store.persist.bind(memory);
+      const written: { miaStanding: boolean; miraKept: boolean }[] = [];
+      vi.spyOn(store, "persist").mockImplementation(() => {
+        written.push({
+          miaStanding: (memory.get(miaId)?.validUntil ?? null) === null,
+          miraKept: memory.get(miraId) !== undefined,
+        });
+        return realPersist();
+      });
+      await memory.forgetCreatedSince(since);
+      expect(written.length).toBeGreaterThan(0);
+      expect(written.filter((w) => w.miaStanding && w.miraKept)).toEqual([]);
+      const fresh = await reloaded();
+      expect(fresh.get(miaId)?.validUntil ?? null).toBeNull();
+      expect(fresh.get(miaId)?.setAside).toBeUndefined();
+      expect(fresh.get(miraId)).toBeUndefined();
+    });
   });
 
   it("a sweep of orphaned holds cannot release a guess while it is being held", async () => {
