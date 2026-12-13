@@ -12,6 +12,7 @@ import {
   createBridgeOfficerTools,
   createTools,
   createPluginTools,
+  looksLikeFailedResult,
   noteScreenSeen,
   type PluginToolExecutor,
   type ToolHost,
@@ -117,7 +118,7 @@ import type { CompiledSkillStore } from "./skillCompiler.ts";
 import type { SkillMdLoader } from "./skillMdLoader.ts";
 import type { SnapshotUndoManager } from "./snapshotUndo.ts";
 import { ToolRouter, type CompiledWorkflowRouteDescriptor } from "./toolRouter.ts";
-import { runSavedTask, type SavedTaskFailure } from "./savedTaskRun.ts";
+import { describeSavedTaskRun, runSavedTask, type SavedTaskFailure } from "./savedTaskRun.ts";
 import { isOfferableWorkflow, saveOfferLine, shouldOfferSave } from "./savedTasks.ts";
 import { WorkflowRecorder } from "./workflowRecorder.ts";
 import { WorkflowRunner } from "./workflowRunner.ts";
@@ -1901,11 +1902,17 @@ export class Brain {
       const wfList = await rec.list();
       for (const wf of wfList) {
         if (!isOfferableWorkflow(wf)) continue;
+        const savedTask = Boolean(wf.savedTask);
+        const description = wf.description || `Run deterministic workflow "${wf.name}"`;
         compiledSkillDescriptors.push({
           toolName: `workflow:${wf.slug}`,
           name: wf.name,
-          description: wf.description || `Run deterministic workflow "${wf.name}"`,
-          sayings: [wf.name, wf.slug],
+          description,
+          // A saved task is also known by what it does, so "my downloads filled up again" finds it.
+          sayings: savedTask ? [wf.name, wf.slug, description] : [wf.name, wf.slug],
+          ...(savedTask
+            ? { savedTask, approvedAt: wf.savedTask?.approvedAt ?? wf.ratifiedAt ?? "" }
+            : {}),
         });
       }
     }
@@ -2841,7 +2848,11 @@ export class Brain {
                   this.savedTasks.record({
                     tool: toolName,
                     args: params,
-                    ok: tracedNow?.outcome === "done",
+                    // Only `guarded()` tools write a trace record. A call with none (a
+                    // `workflow:` run) is judged by how its reply reads, not always failed.
+                    ok: tracedNow
+                      ? tracedNow.outcome === "done"
+                      : typeof result === "string" && !looksLikeFailedResult(result),
                     asked: tracedNow?.asked === true,
                     before: latchesBefore,
                     after: this.currentLatchState(),
@@ -4590,7 +4601,7 @@ export class Brain {
                 if (!run.result.ok) {
                   return `That failed: ${run.result.reason ?? `Workflow "${wf.id}" failed.`}`;
                 }
-                return JSON.stringify(run.result);
+                return describeSavedTaskRun(wf, run.result);
               }
               const res = await activeRunner.execute(wf.id, input ?? {}, {
                 dryRun: Boolean(host.dryRun),
@@ -4625,6 +4636,7 @@ export class Brain {
         recorder: wfRec,
         runner: activeRunner,
         policyContext: () => host.policy(),
+        toolParams: (tool) => (builtInTools[tool] as { params?: unknown } | undefined)?.params,
       });
       for (const [key, fn] of Object.entries(saveTask)) {
         if (!seen.has(key)) entries.push([key, fn]);

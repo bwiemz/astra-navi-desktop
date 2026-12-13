@@ -16,6 +16,20 @@ export type SavedTaskMarker = NonNullable<WorkflowSpec["savedTask"]>;
 export const SAVED_TASK_PARAM_PATTERN = "^[^'\"`$;&|<>\\\\\\r\\n]+$";
 
 /**
+ * Whether a blank's value is a whole drive or folder root: `/`, `\`, `.`, `..`, or a drive
+ * letter with or without its slash. A saved `find` filled in with one would act on the whole
+ * system, and the pattern above lets all of these through (or would, but for the backslash).
+ */
+export function isWholeRootValue(value: string): boolean {
+  const v = value.trim();
+  return v === "/" || v === "\\" || v === "." || v === ".." || /^[A-Za-z]:[\\/]?$/.test(v);
+}
+
+/** The reason given when a blank is filled in with one. */
+export const rootBlankReason = (blank: string): string =>
+  `the value for "${blank}" is a whole drive or folder root, which a saved task won't act on.`;
+
+/**
  * Tools whose text comes from his own machines (his files, his commands, his other
  * computers). Outside text from these may be saved: he wrote or owns all of it.
  */

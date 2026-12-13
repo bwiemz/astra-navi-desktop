@@ -6,7 +6,10 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ToolHost } from "../src/core/agentTools.ts";
+import { createTools, type ToolHost } from "../src/core/agentTools.ts";
+import { createFleetTools } from "../src/core/fleetTools.ts";
+import { hardenFunctionsForGrammar } from "../src/core/grammarGuard.ts";
+import { LlamaJsonSchemaGrammar } from "node-llama-cpp";
 import { TOOLS, type PolicyContext } from "../src/core/permissions.ts";
 import { SavedTaskJournal, type LatchState } from "../src/core/savedTaskJournal.ts";
 import {
@@ -80,12 +83,19 @@ function fakeHost(): ToolHost {
   };
 }
 
+/** The tools' own parameter schemas, as the brain hands them over. */
+function realToolParams(tool: string): unknown {
+  const tools = { ...createTools(fakeHost()), ...createFleetTools(fakeHost(), {} as never) };
+  return (tools[tool] as { params?: unknown } | undefined)?.params;
+}
+
 function makeTool(getJournal: () => SavedTaskJournal = () => journal) {
   const fns = createSaveTaskTool(fakeHost(), {
     journal: getJournal,
     recorder,
     runner,
     policyContext: () => ({ workspace: join(root, "ws"), home: root }) as PolicyContext,
+    toolParams: realToolParams,
   });
   const fn = fns[TOOLS.saveTask] as unknown as { handler: (input: unknown) => Promise<string> };
   return (draft: unknown) => fn.handler(draft);
@@ -359,11 +369,258 @@ describe("checkSaveDraft", () => {
     expect(reasonOf(draft)).toMatch(reason);
   });
 
+  describe("a deletion she writes in a form that defeats the preview (F4)", () => {
+    const cantPreview = (n: number): string =>
+      `step ${n} deletes files in a form I can't preview. Write it as one plain command, find '<folder>' <tests> -delete, or rm -- '<path>' …, with no pipes, ";" or "&&", so the preview can count what it would remove.`;
+
+    it("refuses the live 4B draft with the exact text", () => {
+      expect(
+        reasonOf(
+          cmdDraft("rm -rf '{{folder}}'/*.iso; find '{{folder}}' -name '*.part' | xargs rm -f"),
+        ),
+      ).toBe(cantPreview(1));
+    });
+
+    it.each([
+      "find '{{folder}}' -name '*.tmp' -delete | tee x",
+      "cd /tmp && rm -rf '{{folder}}'",
+      "rmdir '{{folder}}'; true; echo",
+      "shred '{{folder}}' && echo",
+      "unlink '{{folder}}'; echo",
+      "find '{{folder}}' -name '*.tmp' -exec rm {} +",
+      "Remove-Item '{{folder}}' -Recurse; echo",
+      "del '{{folder}}'; echo",
+    ])("refuses: %s", (command) => {
+      expect(reasonOf(cmdDraft(command))).toBe(cantPreview(1));
+    });
+
+    it("names the step number, and applies to a remote step too", () => {
+      const draft = cleanDrives({
+        steps: [
+          { tool: "run_command", args: { command: deleteCmd } },
+          {
+            tool: "remote",
+            args: {
+              action: "run",
+              machine: "pve",
+              command: "rm -rf '{{folder}}'/a; ls",
+              why: "x",
+            },
+          },
+        ],
+      });
+      expect(reasonOf(draft)).toBe(cantPreview(2));
+    });
+
+    it("still accepts a plain delete, a delete with her trailing noise, and other changes", () => {
+      expect(check(cmdDraft(deleteCmd))).toEqual({ ok: true });
+      expect(check(cmdDraft(`${deleteCmd} 2>/dev/null || true`))).toEqual({ ok: true });
+      expect(check(cmdDraft("rm -rf -- '{{folder}}'"))).toEqual({ ok: true });
+      const restart = cmdDraft("systemctl restart nginx", { params: [] });
+      expect(check(restart)).toEqual({ ok: true });
+    });
+  });
+
+  describe("find with -o and no parentheses (F5)", () => {
+    const ungrouped = (n: number): string =>
+      `step ${n}'s find uses -o without \\( … \\) around the tests, so -delete would apply only to the last one. Put the tests inside \\( … \\).`;
+
+    it("refuses the live 4B rule with the exact text", () => {
+      expect(
+        reasonOf(
+          cmdDraft(
+            "find '{{folder}}' -name '*.tmp' -o -name '*.part' -o -name '*.iso' -delete -print",
+          ),
+        ),
+      ).toBe(ungrouped(1));
+      expect(reasonOf(cmdDraft("find '{{folder}}' -name '*.tmp' -o -name '*.part' -delete"))).toBe(
+        ungrouped(1),
+      );
+    });
+
+    it.each([
+      "find '{{folder}}' \\( -name '*.tmp' -o -name '*.part' \\) -delete",
+      "find '{{folder}}' '(' -name '*.tmp' -o -name '*.part' ')' -delete",
+    ])("accepts the grouped form: %s", (command) => {
+      expect(check(cmdDraft(command))).toEqual({ ok: true });
+    });
+
+    it("does not read -o inside a quoted pattern as an operator", () => {
+      expect(check(cmdDraft("find '{{folder}}' -name '-o' -delete"))).toEqual({ ok: true });
+    });
+  });
+
   it("refuses a name already saved, ignoring case", () => {
     expect(reasonOf(cleanDrives(), ["clean DRIVES"])).toMatch(/already/);
   });
   it("refuses a name that is empty or a description that is too long", () => {
     expect(reasonOf(cleanDrives({ name: "  " }))).toMatch(/name/);
     expect(reasonOf(cleanDrives({ description: "d".repeat(401) }))).toMatch(/description/);
+  });
+});
+
+describe("a refusal never shows an internal token (B4)", () => {
+  it("says the source cannot be traced, in plain words", () => {
+    const restored = new SavedTaskJournal();
+    restored.noteLatches(OUTSIDE);
+    restored.record({
+      tool: "run_command",
+      args: { command: "ls" },
+      ok: true,
+      asked: false,
+      before: OUTSIDE,
+      after: OUTSIDE,
+    });
+    const r = checkSaveDraft(cleanDrives(), restored, []);
+    expect(r.ok).toBe(false);
+    const reason = r.ok ? "" : r.reason;
+    expect(reason).toContain(
+      "something earlier in this conversation whose source I can't trace (for example, from before a restart)",
+    );
+    expect(reason).not.toMatch(/unattributed/i);
+    expect(reason).toMatch(/fresh conversation/);
+  });
+
+  it("keeps naming a real tool by its name", () => {
+    did("web_search", { query: "x" });
+    const r = checkSaveDraft(cleanDrives(), journal, []);
+    expect(r.ok ? "" : r.reason).toContain("(web_search)");
+  });
+
+  it("names both when both are there", () => {
+    did("web_search", { query: "x" });
+    journal.noteLatches(OUTSIDE);
+    const r = checkSaveDraft(cleanDrives(), journal, []);
+    const reason = r.ok ? "" : r.reason;
+    expect(reason).toContain("web_search");
+    expect(reason).not.toMatch(/unattributed/i);
+  });
+});
+
+describe("save_task: the grammar lets her write real arguments (B1)", () => {
+  /** node-llama-cpp's own grammar and validator, on a stand-in for the native binding. */
+  function grammarFor(schema: unknown): LlamaJsonSchemaGrammar<never> {
+    // The native grammar object is never used: only the schema compile and parse() run.
+    const llama = { _bindings: { AddonGrammar: function AddonGrammar() {} } };
+    return new LlamaJsonSchemaGrammar(llama as never, schema as never) as never;
+  }
+  const hardenedSaveTaskParams = (): unknown => {
+    const fns = createSaveTaskTool(fakeHost(), {
+      journal: () => journal,
+      recorder,
+      runner,
+      policyContext: () => ({ workspace: join(root, "ws"), home: root }) as PolicyContext,
+      toolParams: realToolParams,
+    });
+    return (hardenFunctionsForGrammar(fns)[TOOLS.saveTask] as { params?: unknown }).params;
+  };
+  const draftJson = (args: Record<string, unknown>): string =>
+    JSON.stringify({
+      name: "Clean",
+      description: "d",
+      params: [],
+      steps: [{ tool: "run_command", args }],
+    });
+
+  it("accepts a step whose args hold the command", () => {
+    const grammar = grammarFor(hardenedSaveTaskParams());
+    expect(() =>
+      grammar.parse(draftJson({ command: "find '{{folder}}' -name '*.tmp' -delete" })),
+    ).not.toThrow();
+    expect(() =>
+      grammar.parse(draftJson({ command: "x", timeout: 5, background: true })),
+    ).not.toThrow();
+  });
+
+  it("still refuses a nested object as an argument value", () => {
+    const grammar = grammarFor(hardenedSaveTaskParams());
+    expect(() => grammar.parse(draftJson({ command: { a: 1 } }))).toThrow();
+  });
+});
+
+describe("save_task: each step's arguments fit that tool's own schema (B1)", () => {
+  const stepDraft = (args: Record<string, string | number | boolean>, tool = "run_command") =>
+    cleanDrives({
+      params: [{ name: "folder", type: "string", description: "Where", example: folder }],
+      steps: [{ tool, args }],
+    });
+  const okArgs = { command: "find '{{folder}}' -name '*.tmp' -delete", why: "clean" };
+
+  it("passes a correct draft", async () => {
+    didCleanup();
+    expect(await makeTool()(stepDraft(okArgs))).toMatch(/^Saved /);
+  });
+
+  it("refuses an argument the tool does not take, saving nothing", async () => {
+    didCleanup();
+    const out = await makeTool()(stepDraft({ ...okArgs, description: "x" }));
+    expect(out).toBe(
+      `That failed: step 1 (run_command) has an argument "description" that run_command doesn't take.`,
+    );
+    expect(await recorder.list()).toEqual([]);
+  });
+
+  it("refuses a value of the wrong type", async () => {
+    didCleanup();
+    const out = await makeTool()(stepDraft({ ...okArgs, why: 5 }));
+    expect(out).toBe(`That failed: step 1 (run_command): "why" must be a string.`);
+  });
+
+  it("fills a blank with its example before checking, and with a typed stand-in without one", async () => {
+    didCleanup();
+    const seen: unknown[] = [];
+    const tool = createSaveTaskTool(fakeHost(), {
+      journal: () => journal,
+      recorder,
+      runner,
+      policyContext: () => ({ workspace: join(root, "ws"), home: root }) as PolicyContext,
+      toolParams: (t) => {
+        seen.push(t);
+        return {
+          type: "object",
+          properties: { command: { type: "string" }, count: { type: "number" } },
+          required: ["command", "count"],
+        };
+      },
+    })[TOOLS.saveTask] as unknown as { handler: (i: unknown) => Promise<string> };
+    const out = await tool.handler(
+      cleanDrives({
+        params: [
+          { name: "folder", type: "string", description: "Where", example: folder },
+          { name: "n", type: "number", description: "How many" },
+        ],
+        steps: [{ tool: "run_command", args: { command: deleteCmd, count: "{{n}}" } }],
+      }),
+    );
+    expect(out).toMatch(/^Saved /);
+    expect(seen).toContain("run_command");
+  });
+
+  it("refuses a tool whose schema it cannot see", async () => {
+    didCleanup();
+    const tool = createSaveTaskTool(fakeHost(), {
+      journal: () => journal,
+      recorder,
+      runner,
+      policyContext: () => ({ workspace: join(root, "ws"), home: root }) as PolicyContext,
+      toolParams: () => undefined,
+    })[TOOLS.saveTask] as unknown as { handler: (i: unknown) => Promise<string> };
+    expect(await tool.handler(stepDraft(okArgs))).toBe(
+      `That failed: step 1 uses "run_command", which I can't check, so it can't be saved.`,
+    );
+  });
+});
+
+describe("save_task: an example that is a whole drive (F6)", () => {
+  it("does not list it at save time", async () => {
+    didCleanup();
+    await makeTool()(
+      cleanDrives({
+        params: [{ name: "folder", type: "string", description: "Where", example: "/" }],
+      }),
+    );
+    const detail = (ask.mock.calls[0]?.[0] as { detail: string }).detail;
+    expect(detail).toContain("preview not run: no usable example for folder");
+    expect(executed).toEqual([]);
   });
 });

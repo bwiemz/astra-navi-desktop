@@ -1,23 +1,32 @@
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
 import { z } from "zod";
 import { guarded, type ToolHost } from "./agentTools.ts";
+import { hardenJsonSchema, validateToolArguments } from "./grammarGuard.ts";
 import { TOOLS, type PolicyContext } from "./permissions.ts";
 import { withoutSecrets } from "./secrets.ts";
 import type { SavedTaskJournal } from "./savedTaskJournal.ts";
 import {
   buildPreviewWorkflow,
+  commandDeletes,
   deriveStepPreview,
+  findDeleteHasUngroupedOr,
   formatPreviewSummary,
   runPreviewListings,
   type PreviewSummaryItem,
 } from "./savedTaskPreview.ts";
-import { OWN_MACHINE_TOOLS, SAVED_TASK_PARAM_PATTERN, withSavedTaskMarker } from "./savedTasks.ts";
+import {
+  isWholeRootValue,
+  OWN_MACHINE_TOOLS,
+  SAVED_TASK_PARAM_PATTERN,
+  withSavedTaskMarker,
+} from "./savedTasks.ts";
 import { defineChatSessionFunction } from "./toolFunction.ts";
 import {
   FORBIDDEN_PARAM_NAMES,
   WorkflowSpecSchema,
   type WorkflowRecorder,
   type WorkflowSpec,
+  type WorkflowStep,
 } from "./workflowRecorder.ts";
 import { describeWorkflowInvocation, type WorkflowRunner } from "./workflowRunner.ts";
 
@@ -100,6 +109,22 @@ function isWholeSingleQuotedWord(command: string, at: number, length: number): b
 }
 
 /**
+ * The sources of foreign text as he may read them. The journal keeps an internal
+ * `unattributed:<latch>` token for a latch with no tool to blame (after a restart, for one);
+ * that stays in the journal and is told in plain words here. Tools keep their names.
+ */
+function plainSources(sources: readonly string[]): string {
+  const named = sources.filter((s) => !s.startsWith("unattributed:"));
+  const parts = [...new Set(named)];
+  if (named.length < sources.length) {
+    parts.push(
+      "something earlier in this conversation whose source I can't trace (for example, from before a restart)",
+    );
+  }
+  return parts.join(", ");
+}
+
+/**
  * Checks a draft before anything is built. Each refusal is a plain reason she can act on:
  * correct the draft, or tell him she could not save it. The tool-and-machine check is a
  * sanity bound, not proof (a command can run anything); the real safeguard is that he reads
@@ -115,7 +140,7 @@ export function checkSaveDraft(
   const sources = journal.foreignTaintSources();
   if (sources.length > 0) {
     return refuse(
-      `this conversation read text from outside your own machines (${sources.join(", ")}), so it can't be saved here. Do it again in a fresh conversation and save it then.`,
+      `this conversation read text from outside your own machines (${plainSources(sources)}), so it can't be saved here. Do it again in a fresh conversation and save it then.`,
     );
   }
   const name = draft.name.trim();
@@ -207,6 +232,32 @@ export function checkSaveDraft(
       return refuse(`the blank "${blank}" is declared but no step uses it.`);
   }
 
+  for (const [i, step] of draft.steps.entries()) {
+    const command = step.args["command"];
+    const runsCommand =
+      typeof command === "string" &&
+      (step.tool === TOOLS.runCommand ||
+        (step.tool === TOOLS.remote && step.args["action"] === "run"));
+    if (!runsCommand) continue;
+    if (findDeleteHasUngroupedOr(command)) {
+      return refuse(
+        `step ${i + 1}'s find uses -o without \\( … \\) around the tests, so -delete would apply only to the last one. Put the tests inside \\( … \\).`,
+      );
+    }
+    const asStep: WorkflowStep = {
+      id: `draft-${i + 1}`,
+      tier: "os_api",
+      tool: step.tool,
+      args: step.args,
+      capability: "workflow.step",
+    };
+    if (commandDeletes(command) && deriveStepPreview(asStep)?.kind === "none") {
+      return refuse(
+        `step ${i + 1} deletes files in a form I can't preview. Write it as one plain command, find '<folder>' <tests> -delete, or rm -- '<path>' …, with no pipes, ";" or "&&", so the preview can count what it would remove.`,
+      );
+    }
+  }
+
   for (const { where, text } of draftStrings(draft)) {
     if (text.length > MAX_TEXT) {
       return refuse(
@@ -228,6 +279,67 @@ export interface SaveTaskToolDeps {
   recorder: WorkflowRecorder;
   runner: WorkflowRunner;
   policyContext: () => PolicyContext;
+  /** The `params` JSON schema of a tool she can call, or undefined if there is no such tool. */
+  toolParams: (tool: string) => unknown;
+}
+
+/**
+ * Whether each step's arguments fit that tool's own parameter schema, with every `{{blank}}`
+ * filled by its example (or a stand-in of its declared type). Without this a draft can carry
+ * a key the tool ignores or a number where text belongs, and only fail when it is re-run.
+ */
+export function checkStepArguments(
+  draft: SaveTaskDraft,
+  toolParams: (tool: string) => unknown,
+): { ok: true } | { ok: false; reason: string } {
+  const blanks = new Map((draft.params ?? []).map((p) => [p.name, p]));
+  const standIn = (name: string): string | number | boolean => {
+    const p = blanks.get(name);
+    if (p?.type === "number") {
+      const n = Number(p.example);
+      return p.example !== undefined && p.example.trim() !== "" && Number.isFinite(n) ? n : 1;
+    }
+    if (p?.type === "boolean") return p.example === "false" ? false : true;
+    return p?.example ?? "x";
+  };
+  const fill = (value: string | number | boolean): string | number | boolean => {
+    if (typeof value !== "string") return value;
+    const whole = /^\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}$/.exec(value);
+    if (whole) return standIn(whole[1] ?? "");
+    return value.replace(BLANK_USE, (_m, name: string) => String(standIn(name)));
+  };
+  for (const [i, step] of draft.steps.entries()) {
+    const params = toolParams(step.tool);
+    if (params === undefined) {
+      return {
+        ok: false,
+        reason: `step ${i + 1} uses "${step.tool}", which I can't check, so it can't be saved.`,
+      };
+    }
+    const filled = Object.fromEntries(Object.entries(step.args).map(([k, v]) => [k, fill(v)]));
+    const result = validateToolArguments(hardenJsonSchema(params), filled);
+    for (const error of result.errors) {
+      const m = /^params\.([^:]+): (.*)$/.exec(error);
+      const key = m?.[1] ?? "";
+      const what = m?.[2] ?? error;
+      // A missing argument is not refused here: the tool fills its own default, as before.
+      if (what.startsWith("required parameter is missing")) continue;
+      if (what.startsWith("unknown parameter")) {
+        return {
+          ok: false,
+          reason: `step ${i + 1} (${step.tool}) has an argument "${key}" that ${step.tool} doesn't take.`,
+        };
+      }
+      const expected = /^expected ([a-z|]+),/.exec(what)?.[1];
+      return {
+        ok: false,
+        reason: expected
+          ? `step ${i + 1} (${step.tool}): "${key}" must be ${expected === "integer" || expected === "array" || expected === "object" ? "an" : "a"} ${expected}.`
+          : `step ${i + 1} (${step.tool}): "${key}" is not an allowed value (${what}).`,
+      };
+    }
+  }
+  return { ok: true };
 }
 
 /** Which of his own machines' tools produced text in this conversation, e.g. "run_command, remote on pve". */
@@ -255,7 +367,10 @@ function exampleValues(
     const raw = p.example;
     if (raw === undefined) return { missing: p.name };
     if (p.type === "string") {
-      if (raw.length > 200 || !pattern.test(raw)) return { missing: p.name };
+      // A root as the example would make the save-time listing read a whole drive.
+      if (raw.length > 200 || !pattern.test(raw) || isWholeRootValue(raw)) {
+        return { missing: p.name };
+      }
       values[p.name] = raw;
     } else if (p.type === "number") {
       const n = Number(raw);
@@ -451,6 +566,11 @@ export function createSaveTaskTool(
                 args: {
                   type: "object",
                   description: "The tool's arguments, with {{blank}} where it varies.",
+                  // Without this the grammar admits only `{}`: node-llama-cpp reads a missing
+                  // additionalProperties as "no keys allowed". Same values as `ArgValue` (node-llama-cpp spells a union oneOf, not anyOf).
+                  additionalProperties: {
+                    oneOf: [{ type: "string" }, { type: "number" }, { type: "boolean" }],
+                  },
                 },
               },
               required: ["tool", "args"],
@@ -474,6 +594,8 @@ export function createSaveTaskTool(
           const existing = (await deps.recorder.list()).map((w) => w.name);
           const checked = checkSaveDraft(draft, journal, existing);
           if (!checked.ok) return `That failed: ${checked.reason}`;
+          const argsChecked = checkStepArguments(draft, deps.toolParams);
+          if (!argsChecked.ok) return `That failed: ${argsChecked.reason}`;
 
           const name = draft.name.trim();
           const outsideText = journal.anyOutsideText();

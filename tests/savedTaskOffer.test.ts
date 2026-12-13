@@ -22,6 +22,8 @@ import {
 } from "../src/core/savedTaskJournal.ts";
 import { SAVE_OFFER_LINES, saveOfferLine, shouldOfferSave } from "../src/core/savedTasks.ts";
 import { claimsAnAction } from "../src/core/claims.ts";
+import { looksLikeFailedResult } from "../src/core/agentTools.ts";
+import { DAEMON_STEP_FAILED_RE } from "../src/core/workflowRunner.ts";
 import { WorkflowRecorder } from "../src/core/workflowRecorder.ts";
 import { WorkflowRunner } from "../src/core/workflowRunner.ts";
 
@@ -145,9 +147,8 @@ async function harness(
       say: (s: string) => void;
     },
   ) => Promise<void>,
-  options: { latchAfterCalls?: (b: Brain) => void } = {},
+  options: { latchAfterCalls?: (b: Brain) => void; stepOutput?: string } = {},
 ): Promise<Harness> {
-  void options;
   const root = await mkdtemp(join(tmpdir(), "aichan-offer-"));
   cleanups.push(() => rm(root, { recursive: true, force: true }));
   const dataDir = join(root, "data");
@@ -172,7 +173,7 @@ async function harness(
       privateDirs: [dataDir],
       handsOff: config.value.handsOff,
     }),
-    stepExecutor: async () => ({ ok: true, output: "ok" }),
+    stepExecutor: async () => ({ ok: true, output: options.stepOutput ?? "ok" }),
   });
   const events: BrainEvent[] = [];
   const offeredPerTurn: string[][] = [];
@@ -376,5 +377,72 @@ describe("Brain ends the reply with the offer", () => {
     h.brain.send("hello");
     await h.brain.whenIdle();
     expect(h.offeredPerTurn[1]).not.toContain("save_task");
+  });
+});
+
+describe("re-running a saved task through the brain", () => {
+  const draft = {
+    name: "Tidy tmp",
+    description: "Delete temp files in a folder",
+    params: [{ name: "folder", type: "string", description: "Where", example: "/tmp/astra-x" }],
+    steps: [
+      {
+        tool: "run_command",
+        args: { command: "find '{{folder}}' -name '*.tmp' -delete", why: "clean" },
+      },
+    ],
+  };
+
+  /** Turn 1 does three calls, turn 2 saves, turn 3 re-runs; `after` adds to turn 3. */
+  async function saveThenRerun(
+    stepOutput: string,
+    after?: (fns: Record<string, { handler: (a: unknown) => Promise<unknown> }>) => Promise<void>,
+  ): Promise<{ h: Harness; result: string }> {
+    let result = "";
+    const h = await harness(
+      async (turn, { fns, say }) => {
+        if (turn === 1) {
+          await threeCalls(fns);
+          say("Tidied up, Captain.");
+        } else if (turn === 2) {
+          const saved = await fns[TOOLS.saveTask]?.handler(draft);
+          say(String(saved));
+        } else if (turn === 3) {
+          const run = fns["workflow:tidy-tmp"];
+          result = String(await run?.handler({ folder: "/tmp/astra-x" }));
+          await after?.(fns);
+          say("Done.");
+        }
+      },
+      { stepOutput },
+    );
+    h.brain.send("tidy the workspace");
+    await h.brain.whenIdle();
+    h.brain.send("save that as a task");
+    await h.brain.whenIdle();
+    h.brain.send("run Tidy tmp again");
+    await h.brain.whenIdle();
+    return { h, result };
+  }
+
+  it("hands her a short text, never the workflow, even when a step says 'failed'", async () => {
+    const { result } = await saveThenRerun("0 failed, 3 passed");
+    expect(result).toBe(
+      'Ran the saved task "Tidy tmp": 1 of 1 steps done.\n1. run_command: done — 0 failed, 3 passed',
+    );
+    expect(result).not.toContain("revisions");
+    expect(looksLikeFailedResult(result)).toBe(false);
+    expect(DAEMON_STEP_FAILED_RE.test(result)).toBe(false);
+  });
+
+  it("journals a successful workflow call as worked, and makes no offer after a re-run", async () => {
+    const { h } = await saveThenRerun("ok", async (fns) => {
+      await threeCalls(fns);
+    });
+    const journal = (h.brain as unknown as { savedTasks: SavedTaskJournal }).savedTasks;
+    const rerun = journal.entries().find((e) => e.tool === "workflow:tidy-tmp");
+    expect(rerun?.ok).toBe(true);
+    // Three own-machine calls, one of them a change, after the re-run: still no offer.
+    expect(h.text().match(/one step\./g)?.length ?? 0).toBe(1);
   });
 });

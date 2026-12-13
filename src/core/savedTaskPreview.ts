@@ -192,7 +192,22 @@ function deriveRm(command: string, tokens: readonly Token[]): string | null {
   return `du -sb -- ${command.slice(first.start, last.end)}`;
 }
 
-function deriveCommand(command: string): { text: string; format: ListingFormat } | null {
+/** What she tacks on the end of a command so it never errors or prints noise; it changes no selection. */
+const TRAILING_NOISE = /(?:\s+2>\/dev\/null|\s*\|\|\s*true|\s*;\s*true)\s*$/;
+
+/**
+ * Takes a trailing ` 2>/dev/null`, ` || true` or `; true` (any run of them) off the end, and
+ * only the end. The preview is derived from what is left; the real run still executes her
+ * command exactly as saved.
+ */
+function withoutTrailingNoise(command: string): string {
+  let text = command.trimEnd();
+  while (TRAILING_NOISE.test(text)) text = text.replace(TRAILING_NOISE, "").trimEnd();
+  return text;
+}
+
+function deriveCommand(written: string): { text: string; format: ListingFormat } | null {
+  const command = withoutTrailingNoise(written);
   const tokens = tokenize(command);
   if (tokens === null || tokens.length === 0) return null;
   const program = tokens[0]?.value;
@@ -203,6 +218,37 @@ function deriveCommand(command: string): { text: string; format: ListingFormat }
         ? deriveRm(command, tokens)
         : null;
   return text === null ? null : { text, format: program === "find" ? "find" : "du" };
+}
+
+/** A command word that removes files: `rm`, `rmdir`, `unlink`, `shred`, `-delete`, or a Windows delete. */
+const DELETING_WORD =
+  /(?:^|[\s;|&(])(?:rm|rmdir|unlink|shred|Remove-Item|del|erase|rd)(?=[\s;|&)]|$)|(?:^|\s)-delete(?=\s|$)/i;
+
+/** Whether the command text deletes files (an `xargs rm` counts: the `rm` is a word of it). */
+export function commandDeletes(command: string): boolean {
+  return DELETING_WORD.test(command);
+}
+
+/**
+ * Whether a `find ... -delete` joins tests with `-o` outside parentheses. `-delete` then
+ * applies only to the last test, so the rule deletes less than what he saw confirmed.
+ * Grouping is `\(` and `\)`, or the same quoted as `'('` and `')'`.
+ */
+export function findDeleteHasUngroupedOr(command: string): boolean {
+  const tokens = tokenize(withoutTrailingNoise(command));
+  if (tokens === null || tokens[0]?.value !== "find") return false;
+  const words = tokens.map((t) => t.value);
+  if (!words.includes("-delete")) return false;
+  let depth = 0;
+  for (const [i, word] of words.entries()) {
+    const previous = words[i - 1] ?? "";
+    // A "(" that is the value of -name or the like is a pattern, not a group.
+    if (FIND_TAKES_VALUE.has(previous)) continue;
+    if (word === "(") depth += 1;
+    else if (word === ")") depth = Math.max(0, depth - 1);
+    else if ((word === "-o" || word === "-or") && depth === 0) return true;
+  }
+  return false;
 }
 
 /**

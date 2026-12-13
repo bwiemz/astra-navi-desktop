@@ -4439,7 +4439,7 @@ export interface WorkspaceWorkflowSubsystemDeps {
 
 const principalContextStore = new AsyncLocalStorage<{ principal?: string }>();
 
-const DAEMON_STEP_FAILED_RE =
+export const DAEMON_STEP_FAILED_RE =
   /^(?:That failed:|Not saved\b|Not run\b|Not done\.|The user said no|Too many steps|Refused\b|Exit code \S+ \(failed\)|It was stopped after running too long|No open window matches|That window is gone|Nothing was (?:set|added|removed|listed|closed|changed|copied|pressed|clicked|typed|filled in|sent|scrolled|heard)|That time could not be understood|No player is open|No running mission|Nothing running has the id|No memory has the id|No installed application matches|There is nothing unused|No phone is (?:paired|in reach)|No machine is called|No other machines have been added|No control matches|Several controls match|This program does not describe)/;
 
 function buildDaemonPolicyContext(daemon: AstraDaemon): PolicyContext {

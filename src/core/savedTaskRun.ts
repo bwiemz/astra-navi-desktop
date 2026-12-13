@@ -8,7 +8,7 @@ import {
   type ListingSummary,
   type PreviewSummaryItem,
 } from "./savedTaskPreview.ts";
-import { isOfferableWorkflow } from "./savedTasks.ts";
+import { isOfferableWorkflow, isWholeRootValue, rootBlankReason } from "./savedTasks.ts";
 import type { WorkflowSpec } from "./workflowRecorder.ts";
 import {
   approveStepForKeys,
@@ -101,6 +101,7 @@ function blankTooLong(wf: WorkflowSpec, params: Readonly<Record<string, unknown>
     if (typeof value === "string" && value.length > MAX_BLANK_CHARS) {
       return `the blank "${p.name}" is longer than ${MAX_BLANK_CHARS} characters`;
     }
+    if (typeof value === "string" && isWholeRootValue(value)) return rootBlankReason(p.name);
   }
   return null;
 }
@@ -263,4 +264,45 @@ export async function runSavedTask(
     shown = again;
   }
   return execute();
+}
+
+/** The longest reply a finished saved task hands back, and the most of one step's output in it. */
+const MAX_RESULT_CHARS = 1500;
+const MAX_STEP_OUTPUT_CHARS = 300;
+
+const oneLine = (text: string, limit: number): string => {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > limit ? `${flat.slice(0, limit - 1)}…` : flat;
+};
+
+/**
+ * What she is told after a saved task ran: how many steps were done and what each said,
+ * short. Never the workflow itself: its spec and revisions came to about 3,500 characters
+ * and, in a 16k window, helped push the next reply out. It starts with "Ran", so no check
+ * that reads a reply for failure can take its step output ("0 failed") for a failed run.
+ */
+export function describeSavedTaskRun(wf: WorkflowSpec, result: WorkflowExecutionResult): string {
+  const toolOf = new Map(wf.steps.map((s) => [s.id, s.tool ?? s.id]));
+  const done = result.stepResults.filter((s) => s.ok).length;
+  const head = `Ran the saved task "${wf.name}": ${done} of ${wf.steps.length} steps done.`;
+  const lines: string[] = [];
+  let size = head.length;
+  for (const [i, step] of result.stepResults.entries()) {
+    const text = oneLine(
+      step.ok ? (step.output ?? "") : (step.reason ?? step.output ?? ""),
+      MAX_STEP_OUTPUT_CHARS,
+    );
+    const what = step.ok ? "done" : "failed";
+    const line = `${i + 1}. ${toolOf.get(step.stepId) ?? step.stepId}: ${what}${text ? ` — ${text}` : ""}`;
+    const left = result.stepResults.length - i - 1;
+    // Leave room for the "more steps" line, so the whole reply stays inside the cap.
+    if (size + 1 + line.length > MAX_RESULT_CHARS - (left > 0 ? 40 : 0)) {
+      const more = result.stepResults.length - i;
+      lines.push(`…and ${more} more step${more === 1 ? "" : "s"}.`);
+      break;
+    }
+    lines.push(line);
+    size += 1 + line.length;
+  }
+  return [head, ...lines].join("\n").slice(0, MAX_RESULT_CHARS);
 }

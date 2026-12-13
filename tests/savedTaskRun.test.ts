@@ -7,10 +7,15 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { guarded, type ToolHost } from "../src/core/agentTools.ts";
+import { createFleetTools } from "../src/core/fleetTools.ts";
+import { createTools, guarded, type ToolHost } from "../src/core/agentTools.ts";
 import { type PolicyContext } from "../src/core/permissions.ts";
 import { SavedTaskJournal, type LatchState } from "../src/core/savedTaskJournal.ts";
-import { runSavedTask, type RunSavedTaskDeps } from "../src/core/savedTaskRun.ts";
+import {
+  describeSavedTaskRun,
+  runSavedTask,
+  type RunSavedTaskDeps,
+} from "../src/core/savedTaskRun.ts";
 import { createSaveTaskTool, type SaveTaskDraft } from "../src/core/savedTaskTools.ts";
 import { WorkflowRecorder, type WorkflowSpec } from "../src/core/workflowRecorder.ts";
 import { WorkflowRunner } from "../src/core/workflowRunner.ts";
@@ -127,6 +132,10 @@ async function saveTask(draft: SaveTaskDraft): Promise<WorkflowSpec> {
     recorder,
     runner,
     policyContext: policy,
+    toolParams: (tool) => {
+      const tools = { ...createTools(saveHost()), ...createFleetTools(saveHost(), {} as never) };
+      return (tools[tool] as { params?: unknown } | undefined)?.params;
+    },
   });
   const fn = fns["save_task"] as unknown as { handler: (input: unknown) => Promise<string> };
   expect(await fn.handler(draft)).toMatch(/^Saved /);
@@ -368,6 +377,28 @@ describe("running a saved task", () => {
       expect(ran).toEqual([]);
       expect(asks).toHaveLength(0);
     });
+
+    it.each(["/", "\\", ".", "..", "C:", "c:\\", "D:/", "  /  "])(
+      "refuses %j, a whole drive or folder root, before anything runs",
+      async (value) => {
+        const wf = await savedCleanup();
+        const out = await runSavedTask(wf, { folder: value }, deps());
+        expect(out).toEqual({
+          ran: false,
+          reason: expect.stringMatching(
+            /^the value for "folder" is a whole drive or folder root, which a saved task won't act on\.$/,
+          ),
+        });
+        expect(ran).toEqual([]);
+        expect(asks).toHaveLength(0);
+      },
+    );
+
+    it("still runs a real folder", async () => {
+      const wf = await savedCleanup();
+      const out = await runSavedTask(wf, { folder: "/srv/downloads" }, deps());
+      expect(out.ran).toBe(true);
+    });
   });
 
   it("refuses a task that was edited on disk after he approved it", async () => {
@@ -506,5 +537,42 @@ describe("the follow-through check", () => {
     );
     await run({});
     expect(finished).toEqual([false]);
+  });
+});
+
+describe("describeSavedTaskRun", () => {
+  const spec = (n: number): WorkflowSpec =>
+    ({
+      name: "Clean",
+      steps: Array.from({ length: n }, (_v, i) => ({ id: `s${i}`, tool: "run_command" })),
+    }) as unknown as WorkflowSpec;
+  const result = (
+    steps: { ok: boolean; output?: string; reason?: string }[],
+  ): Parameters<typeof describeSavedTaskRun>[1] =>
+    ({
+      ok: true,
+      stepResults: steps.map((s, i) => ({ stepId: `s${i}`, index: i, repaired: false, ...s })),
+    }) as unknown as Parameters<typeof describeSavedTaskRun>[1];
+
+  it("collapses newlines, cuts one output at 300 characters and marks a failed step", () => {
+    const text = describeSavedTaskRun(
+      spec(2),
+      result([
+        { ok: true, output: `line one\nline two ${"x".repeat(400)}` },
+        { ok: false, reason: "it broke" },
+      ]),
+    );
+    const [head, first, second] = text.split("\n");
+    expect(head).toBe('Ran the saved task "Clean": 1 of 2 steps done.');
+    expect(first?.startsWith("1. run_command: done — line one line two xxx")).toBe(true);
+    expect((first ?? "").length).toBeLessThanOrEqual("1. run_command: done — ".length + 300);
+    expect(second).toBe("2. run_command: failed — it broke");
+  });
+
+  it("never exceeds 1,500 characters, whatever the number of steps", () => {
+    const steps = Array.from({ length: 60 }, () => ({ ok: true, output: "y".repeat(500) }));
+    const text = describeSavedTaskRun(spec(60), result(steps));
+    expect(text.length).toBeLessThanOrEqual(1500);
+    expect(text).toMatch(/…and \d+ more steps\.$/);
   });
 });

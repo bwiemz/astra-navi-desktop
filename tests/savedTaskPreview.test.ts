@@ -320,3 +320,36 @@ describe("formatPreviewSummary", () => {
     expect(text).toContain("no preview possible");
   });
 });
+
+describe("her own way of writing a command (F4)", () => {
+  const plain = "find '{{folder}}' -name '*.tmp' -delete";
+
+  it.each([
+    `${plain} 2>/dev/null || true`,
+    `${plain} 2>/dev/null`,
+    `${plain} || true`,
+    `${plain} ; true`,
+    `${plain}; true`,
+    `${plain} 2>/dev/null; true`,
+  ])("derives the same preview as the plain form for: %s", (written) => {
+    expect(derive(cmd(written))).toEqual(derive(cmd(plain)));
+    expect(derive(cmd(written))?.kind).toBe("listing");
+  });
+
+  it("strips only at the very end, never from the middle", () => {
+    expect(derive(cmd("find '/a' -name x 2>/dev/null -delete"))?.kind).toBe("none");
+    expect(derive(cmd("rm -rf '/a' || true; ls"))?.kind).toBe("none");
+  });
+
+  it.each([
+    "find '{{folder}}' \\( -name '*.tmp' -o -name '*.part' \\) -delete",
+    "find '{{folder}}' '(' -name '*.tmp' -o -name '*.part' ')' -delete",
+  ])("derives a listing, passing its own read-only check, for a grouped find: %s", (written) => {
+    const out = derive(cmd(written));
+    expect(out?.kind).toBe("listing");
+    if (out?.kind !== "listing") return;
+    expect(isReadOnlyCommand(String(out.args["command"]), false)).toBe(true);
+    expect(String(out.args["command"])).toContain("-o -name '*.part'");
+    expect(String(out.args["command"])).not.toContain("-delete");
+  });
+});

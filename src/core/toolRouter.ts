@@ -277,13 +277,9 @@ export const HINTS: Readonly<Record<string, Hint>> = {
   [TOOLS.saveTask]: {
     words:
       /\b(?:save (?:that|this|it)(?: as)?|remember how|next time just|one step)\b|(?:これ|それ)を?保存して|次から|记住这个做法|下次直接/i,
-    sayings: [
-      "save that as a task",
-      "remember how you did that",
-      "next time just do it in one step",
-      "save this so I can ask for it again",
-      "次からこれを一発でやって",
-    ],
+    // Words only: with sayings, ordinary cleanup turns brought it in by meaning and cost about
+    // 400 tokens of a 16k window. The one-turn flag after her own offer covers "yes".
+    sayings: [],
   },
   [TOOLS.remote]: {
     words:
@@ -633,7 +629,18 @@ export interface CompiledWorkflowRouteDescriptor {
   description: string;
   sayings: readonly string[];
   embeddings?: readonly Float32Array[];
+  /** A task he saved: offered also by words from its description, and by "the one you saved". */
+  savedTask?: boolean;
+  /** When he approved it (ISO text); decides which saved tasks come first when too many match. */
+  approvedAt?: string;
 }
+
+/**
+ * A message that refers back to a task she saved, whatever it was called. Saved tasks are
+ * offered on it, most recently approved first.
+ */
+export const SAVED_TASK_BACK_REFERENCE =
+  /\b(?:saved task|you saved|the task you saved|last time|like before|same as before|do it again)\b|保存した|前と同じ|上次|保存的/i;
 
 export interface RouteOptions {
   /** Every tool she could be offered right now, by name. */
@@ -815,11 +822,36 @@ function matchDeterministicPluginTool(
   return null;
 }
 
+/**
+ * A saved task is offered when the message shares two distinct words with its name and
+ * description together, at least one of them from the name: he describes the job, he does
+ * not recite its title.
+ */
+function sharesSavedTaskWords(
+  msgTokens: ReadonlySet<string>,
+  descriptor: CompiledWorkflowRouteDescriptor,
+): boolean {
+  const nameTokens = extractMatchTokens(descriptor.name);
+  const allTokens = new Set([...nameTokens, ...extractMatchTokens(descriptor.description)]);
+  let shared = 0;
+  let fromName = 0;
+  for (const token of allTokens) {
+    if (!msgTokens.has(token)) continue;
+    shared += 1;
+    if (nameTokens.has(token)) fromName += 1;
+  }
+  return shared >= 2 && fromName >= 1;
+}
+
 function matchCompiledWorkflowTool(
   rawLower: string,
   msgTokens: ReadonlySet<string>,
   descriptor: CompiledWorkflowRouteDescriptor,
+  backReference = false,
 ): boolean {
+  if (descriptor.savedTask && (backReference || sharesSavedTaskWords(msgTokens, descriptor))) {
+    return true;
+  }
   const slug = descriptor.toolName.replace(/^(?:skill|workflow):/, "").toLowerCase();
   if (slug.length >= 3 && rawLower.includes(slug)) return true;
   const nameLower = descriptor.name.trim().toLowerCase();
@@ -1012,10 +1044,15 @@ export class ToolRouter {
       const msgTokens = extractMatchTokens(message);
       const workflowSet = new Set(workflowTools);
       let addedWorkflows = 0;
-      for (const desc of options.compiledSkills) {
+      const backReference = SAVED_TASK_BACK_REFERENCE.test(message);
+      // Only matters when more match than the cap: the newest approvals come first.
+      const inOrder = [...options.compiledSkills].sort((a, b) =>
+        a.savedTask && b.savedTask ? (b.approvedAt ?? "").localeCompare(a.approvedAt ?? "") : 0,
+      );
+      for (const desc of inOrder) {
         if (addedWorkflows >= MAX_ROUTED_WORKFLOW_TOOLS) break;
         if (!workflowSet.has(desc.toolName)) continue;
-        if (matchCompiledWorkflowTool(rawLower, msgTokens, desc)) {
+        if (matchCompiledWorkflowTool(rawLower, msgTokens, desc, backReference)) {
           add(desc.toolName, "workflow exact");
           addedWorkflows += 1;
         }
