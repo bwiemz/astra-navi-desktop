@@ -5,7 +5,15 @@ import type {
   ChatModelResponse,
   ChatSessionModelFunctions,
 } from "node-llama-cpp";
-import type { BrainEvent, InferenceLocalityView, PermissionDecision } from "../shared/ipc.ts";
+import type {
+  BrainEvent,
+  HoldEnd,
+  HoldForWordsResult,
+  HoldListenerState,
+  InferenceLocalityView,
+  PermissionDecision,
+  VoiceHoldRelease,
+} from "../shared/ipc.ts";
 import { buildSnapshotCapturedEvent } from "../shared/snapshotUndoEvents.ts";
 import { defineChatSessionFunction } from "./toolFunction.ts";
 import {
@@ -57,6 +65,11 @@ import {
   findExclusionPolicyViolation,
 } from "./exclusionPolicy.ts";
 import { scrubTextForCloud } from "./hybridPipeline.ts";
+import {
+  createInterruptionHold,
+  type HoldTimers,
+  type InterruptionHold,
+} from "./interruptionHold.ts";
 import { withoutSecrets, type Learner, type ToolRecord } from "./learner.ts";
 import type { OmniAudioTransportEnvelope } from "./llamaServerBackend.ts";
 import {
@@ -223,6 +236,8 @@ import { createMcpTools, MAX_EXPOSED_MCP_TOOLS } from "./mcpTools.ts";
 /** How many past messages are kept on disk for the next launch. */
 const SAVED_HISTORY_ITEMS = 60;
 const MAX_REPLY_TOKENS = 8192;
+/** What a call answers that was to start after the reply was stopped: nothing of it ran. */
+const NOT_STARTED_AFTER_STOP = "Not done: the reply was stopped before this call started.";
 
 export interface BrainDeps {
   config: ConfigStore;
@@ -262,6 +277,8 @@ export interface BrainDeps {
   turnBudgets?: TurnBudgetLimits;
   /** Clocks for the turn budget; tests only, production omits it. */
   budgetClock?: { now(): number; wallNow(): number };
+  /** Timers for the hold for his words; tests only, production omits it. */
+  holdTimers?: Partial<HoldTimers>;
   /**
    * Where the background job "carry on" starts after a budget stop is queued. Without it, or
    * while it has no queue, she does not offer to carry on.
@@ -967,6 +984,19 @@ export class Brain {
   /** The reply's time budget; kept for its corrections and continuations, as `turnAway` is. */
   private turnBudget: TurnBudget | null = null;
   /**
+   * The hold for his words while one is open (8B-1): no call, step or question starts until it
+   * settles. It may carry into a correction of the same answer, never past the answer.
+   */
+  private wordsHold: InterruptionHold | null = null;
+  /** Ends the open hold's tie to the segment being written (see `linkHoldToSegment`). */
+  private unlinkHoldSegment: (() => void) | null = null;
+  /** Whether the answer being written is to his own words, so his talking over it may hold it. */
+  private answerIsHis = false;
+  /** The message the segment being written answers. */
+  private currentMessage: QueuedMessage | null = null;
+  /** How each hold ended in the segment being written, for its trace record. */
+  private segmentHolds: { endedBy: HoldEnd; ms: number }[] = [];
+  /**
    * His own words in the message being answered (`ownerWordsOf`), a line for each call that ran
    * for it, and whether files or something he pointed at came with it, which a job "carry on"
    * starts could not take along: kept as `turnBudget` is.
@@ -1659,7 +1689,102 @@ export class Brain {
   interrupt(): void {
     this.dropWaiting((message) => !message.event || message.continuation === true);
     this.denyAllPending();
+    // Before the abort, so the hold ends as stopped even when no segment's stop is tied to it.
+    this.wordsHold?.settle("aborted");
     this.abort?.abort();
+  }
+
+  /**
+   * He started talking over her (8B-1). An answer to his own words is held: what has not
+   * started waits until his words are known, and the reply is not thrown away. An answer to
+   * an event is stopped instead, and a queued job, or a reply that can start nothing more,
+   * goes on. `link` is the connection the voice side asks over: closing it settles the hold.
+   */
+  holdForWords(link?: AbortSignal): HoldForWordsResult {
+    if (!this.turnActive) return "none";
+    if (this.activeTaskId.startsWith("queue:")) return "none";
+    if (!this.answerIsHis) {
+      this.interrupt();
+      return "interrupted";
+    }
+    if (this.wordsHold) return "held";
+    const message = this.currentMessage;
+    if (this.turnBudget?.isStopped() || !message || offersNoTools(message)) return "none";
+    const hold = createInterruptionHold(this.deps.holdTimers);
+    this.wordsHold = hold;
+    this.denyAllPending();
+    // Its time is his, not the reply's: the budget it captured waits with it.
+    const budget = this.turnBudget;
+    budget?.pause();
+    this.deps.emit({ type: "hold", state: "held" });
+    const linkClosed = (): void => void hold.settle("link-closed");
+    hold.onSettled((end, ms) => {
+      budget?.resume();
+      this.unlinkHoldSegment?.();
+      this.unlinkHoldSegment = null;
+      link?.removeEventListener("abort", linkClosed);
+      this.deps.emit({ type: "hold", state: "settled", how: end });
+      this.segmentHolds.push({ endedBy: end, ms });
+      this.wordsHold = null;
+    });
+    this.linkHoldToSegment(hold, this.abort?.signal);
+    if (link?.aborted) hold.settle("link-closed");
+    else if (hold.isHeld()) link?.addEventListener("abort", linkClosed, { once: true });
+    return "held";
+  }
+
+  /** Whether a hold for his words is open. */
+  isHeldForWords(): boolean {
+    return this.wordsHold !== null;
+  }
+
+  /** Ends the open hold as the voice side found it ended; false when none was open. */
+  releaseHold(how: VoiceHoldRelease | "link-closed"): boolean {
+    return this.wordsHold?.settle(how) ?? false;
+  }
+
+  /** What the listener is doing while a hold is open: it sets the hold's limits. */
+  holdListenerState(state: HoldListenerState): void {
+    this.wordsHold?.setListener(state);
+  }
+
+  /** Ties the hold to the segment being written, in place of the one before: its stop settles it. */
+  private linkHoldToSegment(hold: InterruptionHold, signal: AbortSignal | undefined): void {
+    this.unlinkHoldSegment?.();
+    this.unlinkHoldSegment = null;
+    if (!signal) return;
+    const stopped = (): void => void hold.settle("aborted");
+    if (signal.aborted) {
+      stopped();
+      return;
+    }
+    signal.addEventListener("abort", stopped, { once: true });
+    this.unlinkHoldSegment = () => signal.removeEventListener("abort", stopped);
+  }
+
+  /**
+   * Resolves once no hold for his words is open, or once `signal` is aborted. Never rejects: a
+   * workflow awaits it before each step, and a rejection would fail the run.
+   */
+  private async waitWhileHeld(signal: AbortSignal | undefined): Promise<void> {
+    for (
+      let hold = this.wordsHold;
+      hold?.isHeld() === true && signal?.aborted !== true;
+      hold = this.wordsHold
+    ) {
+      await hold.wait(signal);
+    }
+  }
+
+  /**
+   * As the answer ends, so does a hold still open: unless a correction of it that can still
+   * start a tool call is next, which the hold carries into. Only this answer puts corrections
+   * at the front of the line, so one there belongs to it.
+   */
+  private settleHoldAtAnswerEnd(): void {
+    const next = this.backlog[0];
+    if (next?.correction === true && !offersNoTools(next)) return;
+    this.wordsHold?.settle("turn-ended");
   }
 
   /** True while the turn being written is the one for the message sent with `ticket`. */
@@ -1682,6 +1807,7 @@ export class Brain {
     this.dropWaiting((message) => message.taskId === taskId);
     if (this.turnActive && this.activeTaskId === taskId) {
       this.denyAllPending();
+      this.wordsHold?.settle("aborted");
       this.abort?.abort();
     }
   }
@@ -2368,6 +2494,12 @@ export class Brain {
     // A correction keeps the standing of the message it corrects.
     if (!message.correction) this.turnAway = message.away === true;
     if (!message.correction) this.turnBudget = this.freshTurnBudget(message);
+    // Only an answer to his own words is held when he talks over it: never an event's, nor a
+    // queued job's, whose text a planner wrote.
+    if (!message.correction) {
+      this.answerIsHis = !message.event && !(message.taskId ?? "").startsWith("queue:");
+    }
+    this.currentMessage = message;
     // Only his words: what he heard her say as he cut in, what he pointed at and a dropped
     // file's text ride along with them, and a job "carry on" starts keeps and shows them (R19).
     if (!message.correction) {
@@ -2417,6 +2549,7 @@ export class Brain {
     this.turnTools = [];
     this.turnSavedTask = false;
     this.tracedCalls = [];
+    this.segmentHolds = [];
     this.untracedRuns = [];
     // Only a real new message from him starts a new request; events, corrections and
     // empty-retries continue the one before.
@@ -2463,6 +2596,8 @@ export class Brain {
     }
     this.abort = new AbortController();
     const { signal } = this.abort;
+    // A hold carried over from the segment before now ends with this one's stop.
+    if (this.wordsHold) this.linkHoldToSegment(this.wordsHold, signal);
     deps.emit({
       type: "status",
       state: "thinking",
@@ -2803,6 +2938,8 @@ export class Brain {
         toolName: string,
         args: Record<string, unknown>,
       ): Promise<string | null> => {
+        await this.waitWhileHeld(signal);
+        if (signal.aborted) return null;
         if (cacheBypassActive || !CACHEABLE_SAFE_TOOLS.has(toolName)) return null;
         const cacheHost = this.toolHost();
         const builtIns = buildBuiltInTools(cacheHost);
@@ -3159,6 +3296,9 @@ export class Brain {
             {
               ...def,
               handler: async (params: unknown) => {
+                // While he is talking over her, a call that has not begun waits for his words.
+                await this.waitWhileHeld(signal);
+                if (signal.aborted) return NOT_STARTED_AFTER_STOP;
                 for (const k of disclosedKindsForTool(toolName)) turnDataKinds.add(k);
                 collectPrivacySignalsFromValue(params, privacyBuckets, {
                   scanAppsInStrings: true,
@@ -4325,6 +4465,7 @@ export class Brain {
         // Its entry is the turn's own `model_call` above.
         if (offMachine.first) offMachine.first.settled = true;
       }
+      this.settleHoldAtAnswerEnd();
       if (!signal.aborted && deps.onTrace) {
         const budget = this.turnBudget;
         const budgetStoppedAt = budget?.stoppedAt() ?? null;
@@ -4387,6 +4528,7 @@ export class Brain {
                   },
                 }
               : {}),
+            ...(this.segmentHolds.length > 0 ? { holds: [...this.segmentHolds] } : {}),
           });
         } catch (error) {
           console.warn("[brain] the record of that reply could not be kept:", error);
@@ -4477,6 +4619,9 @@ export class Brain {
         message.omniAudio = undefined;
       }
       this.turnDryRun = false;
+      // A safety net for an answer that ended before its trace was written.
+      this.settleHoldAtAnswerEnd();
+      this.currentMessage = null;
       this.finishReply(turnDryRun);
     }
   }
@@ -5037,6 +5182,8 @@ export class Brain {
                 onVisualTaint: (seen) => host.noteVisualTaint?.(seen),
                 // His stop reaches it: no step starts after the turn is stopped.
                 ...(stop ? { signal: stop } : {}),
+                // Nor while he is talking over her: the next step waits for his words.
+                beforeStep: () => this.waitWhileHeld(stop),
               });
               if (!res.ok) {
                 if (res.cancelled === true)
@@ -5091,7 +5238,11 @@ export class Brain {
                 this.savedTaskRanOwnMachine = isOfferableWorkflow(wf);
                 const run = await runSavedTask(wf, input ?? {}, {
                   runner: activeRunner,
-                  ask: (request) => host.ask(request),
+                  // A question waits for his words too: some open before any step runs.
+                  ask: async (request) => {
+                    await this.waitWhileHeld(stop);
+                    return stop?.aborted ? false : host.ask(request);
+                  },
                   fallbackApprove: makeApproveStep(wf.name),
                   policyContext: () => host.policy(),
                   onOutsideText: () => host.noteOutsideText(),
@@ -5104,6 +5255,7 @@ export class Brain {
                   canAsk: () => !host.nobodyToAsk && !this.turnAway,
                   load: (id) => wfRec.load(id),
                   ...(stop ? { signal: stop } : {}),
+                  beforeStep: () => this.waitWhileHeld(stop),
                 });
                 if (!run.ran) return `Not run: ${run.reason}`;
                 if (!run.result.ok)
@@ -5118,6 +5270,7 @@ export class Brain {
                 // A step that pictured the screen latches her too: its output comes back here.
                 onVisualTaint: (seen) => host.noteVisualTaint?.(seen),
                 ...(stop ? { signal: stop } : {}),
+                beforeStep: () => this.waitWhileHeld(stop),
               });
               if (!res.ok) {
                 // Stopped: say which steps ran, so she never says it all happened, or none of it.
@@ -5493,6 +5646,7 @@ export class Brain {
         if (keep && own !== null) this.allowedForChat.add(own);
       },
       signal: () => this.abort?.signal,
+      waitWhileHeld: (signal) => this.waitWhileHeld(signal),
       ran: (toolName) => {
         // What it returns stays on this computer (a memory, a notification, an agenda entry):
         // from now on every turn of this conversation stays on this machine, whatever model

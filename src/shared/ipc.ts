@@ -275,6 +275,9 @@ export type BrainEvent =
   | { type: "caution"; message: string }
   /** Pre-change snapshot captured for 1-click Quick-Undo chips in `#live-footer`. */
   | SnapshotCapturedEvent
+  /** Her work paused while his words are made out (8B-1), and how that pause ended. */
+  | { type: "hold"; state: "held" }
+  | { type: "hold"; state: "settled"; how: HoldEnd }
   | { type: "error"; message: string };
 
 export type VoiceState = "off" | "starting" | "listening" | "hearing" | "transcribing";

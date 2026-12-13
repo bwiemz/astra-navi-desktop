@@ -16,6 +16,7 @@
  * promises never to write down (a notification's text) is not in it at all.
  */
 
+import type { HoldEnd } from "../shared/ipc.ts";
 import type { TurnBudgetKind } from "./turnBudget.ts";
 
 /** How a tool call ended, as the gate recorded it. */
@@ -117,6 +118,8 @@ export interface TurnTrace {
     stoppedAt: number;
     notStarted: string[];
   };
+  /** How each hold for his words in this reply ended, and how long it held; absent when none. */
+  holds?: { endedBy: HoldEnd; ms: number }[];
 }
 
 /** Long inputs and answers are cut to this many characters in a trace. */

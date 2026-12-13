@@ -322,6 +322,8 @@ export interface ToolHost {
   noteChange(byCommand?: string): void;
   /** Stops the running tool when the user interrupts. */
   signal(): AbortSignal | undefined;
+  /** Resolves once no hold for his words is open, or on `signal`'s abort; never rejects. */
+  waitWhileHeld?(signal?: AbortSignal): Promise<void>;
   /** Shows the user what is happening right now. */
   activity(label: string): void;
   /** Records that a tool was let through and is about to run. */

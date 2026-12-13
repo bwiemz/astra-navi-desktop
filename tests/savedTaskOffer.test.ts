@@ -7,14 +7,16 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChatHistoryItem } from "node-llama-cpp";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Brain } from "../src/core/brain.ts";
+import type { Fleet, Machine } from "../src/core/fleet.ts";
+import type { InterruptionHold } from "../src/core/interruptionHold.ts";
 import {
   BUDGET_OFFER_LINE,
   CARRY_ON_CONFIRMATION,
   type CarryOnJob,
 } from "../src/core/turnBudget.ts";
-import type { BrainEvent } from "../src/shared/ipc.ts";
+import type { BrainEvent, HoldForWordsResult } from "../src/shared/ipc.ts";
 import { ConfigStore } from "../src/core/config.ts";
 import type { LocalEngine } from "../src/core/engine.ts";
 import type { EnvironmentFacts } from "../src/core/environment.ts";
@@ -404,6 +406,10 @@ async function harness(
     onStep?: (command: string, brain: Brain) => void;
     /** Compiled skills she is offered as `skill:<slug>` tools. */
     skills?: CompiledSkill[];
+    /** Other machines she can reach with `remote`; none by default. */
+    fleet?: Fleet;
+    /** Called with each event the brain emits, after it is recorded, with the brain. */
+    onEvent?: (event: BrainEvent, brain: Brain) => void;
   } = {},
 ): Promise<Harness> {
   const root = await mkdtemp(join(tmpdir(), "aichan-offer-"));
@@ -531,6 +537,7 @@ async function harness(
           } as unknown as CompiledSkillStore,
         }
       : {}),
+    ...(options.fleet ? { fleet: options.fleet } : {}),
     ...(options.budget
       ? {
           turnBudgets: {
@@ -554,6 +561,7 @@ async function harness(
       : {}),
     emit: (e) => {
       events.push(e);
+      if (brainRef) options.onEvent?.(e, brainRef);
       if (e.type !== "permission") return;
       const answer = options.answer ? options.answer(e.request) : "allow";
       if (answer !== null) brainRef?.answerPermission(e.request.id, answer);
@@ -1014,6 +1022,193 @@ describe("re-running a saved task through the brain", () => {
     expect(h.stepCommands).toEqual(["ls"]);
     expect(result).toMatch(/^Stopped before it finished: 1 of 2 steps of "Two looks" done;/);
     expect(result).toContain("2. run_command: pwd — not started");
+  });
+
+  describe("while he talks over her (8B-1)", () => {
+    // No blank in its commands, so it is saved and run on Windows too. Step 1 is previewed by
+    // a listing (`du`) on both; step 2 has no listing.
+    const noBlank = {
+      name: "Tidy old",
+      description: "Remove the old temp file and mark the folder",
+      params: [],
+      steps: [
+        { tool: "run_command", args: { command: "rm tidy/old.tmp", why: "clean" } },
+        { tool: "run_command", args: { command: "touch tidy/second", why: "mark" } },
+      ],
+    };
+    const HELD: BrainEvent = { type: "hold", state: "held" };
+
+    const pendingWaits = (brain: Brain): number =>
+      (brain as unknown as { wordsHold: InterruptionHold | null }).wordsHold?.pendingWaits() ?? 0;
+
+    /** The questions put to him since the hold began. */
+    const askedSinceHold = (events: readonly BrainEvent[]): BrainEvent[] => {
+      const from = events.findIndex((e) => e.type === "hold");
+      return from === -1 ? [] : events.slice(from).filter((e) => e.type === "permission");
+    };
+
+    type Fns = Record<string, { handler: (a: unknown) => Promise<unknown> }>;
+
+    /** Turn 1 does `first` and turn 2 saves `draft`; turn 3 runs `tool`, its result kept in `ran`. */
+    function saveThenRun(
+      draft: unknown,
+      tool: string,
+      ran: { result: string },
+      first: (fns: Fns) => Promise<void> = threeCalls,
+    ): Parameters<typeof harness>[0] {
+      return async (turn, { fns, say }) => {
+        if (turn === 1) {
+          await first(fns);
+          say("Done, Captain.");
+        } else if (turn === 2) {
+          say(String(await fns[TOOLS.saveTask]?.handler(draft)));
+        } else if (turn === 3) {
+          ran.result = String(await fns[tool]?.handler({}));
+          say("Okay.");
+        }
+      };
+    }
+
+    it("a barge-in during step 1 of a saved task, then stop: step 2 never runs", async () => {
+      let armed = false;
+      let held: HoldForWordsResult | null = null;
+      const ran = { result: "" };
+      const h = await harness(saveThenRun(noBlank, "workflow:tidy-old", ran), {
+        // He talks over her while step 1 runs, then says stop.
+        onStep: (command, brain) => {
+          if (!armed || command !== "rm tidy/old.tmp") return;
+          armed = false;
+          held = brain.holdForWords();
+          brain.interrupt();
+        },
+      });
+      h.brain.send("tidy the workspace");
+      await h.brain.whenIdle();
+      h.brain.send("save that as a task");
+      await h.brain.whenIdle();
+      armed = true;
+      h.brain.send("run Tidy old again");
+      await h.brain.whenIdle();
+      expect(held).toBe("held");
+      expect(h.stepCommands.filter((c) => c === "rm tidy/old.tmp")).toHaveLength(1);
+      expect(h.stepCommands).not.toContain("touch tidy/second");
+      expect(h.events.filter((e) => e.type === "hold")).toEqual([
+        HELD,
+        { type: "hold", state: "settled", how: "aborted" },
+      ]);
+      expect(ran.result).not.toMatch(/2 of 2 steps done/);
+    });
+
+    it('a held saved task\'s "Run …?" opens only after the settle', async () => {
+      let armed = false;
+      let held: HoldForWordsResult | null = null;
+      const ran = { result: "" };
+      const h = await harness(saveThenRun(noBlank, "workflow:tidy-old", ran), {
+        // He talks over her while the listing that previews step 1 runs.
+        onStep: (command, brain) => {
+          if (!armed || !command.startsWith("du ")) return;
+          armed = false;
+          held = brain.holdForWords();
+        },
+      });
+      h.brain.send("tidy the workspace");
+      await h.brain.whenIdle();
+      h.brain.send("save that as a task");
+      await h.brain.whenIdle();
+      armed = true;
+      h.brain.send("run Tidy old again");
+      // The listing is done, and what comes next waits for the settle.
+      await vi.waitFor(() => expect(pendingWaits(h.brain)).toBe(1), { timeout: 4_000 });
+      expect(held).toBe("held");
+      expect(askedSinceHold(h.events)).toEqual([]);
+      expect(h.brain.releaseHold("no-words")).toBe(true);
+      await h.brain.whenIdle();
+      const asked = askedSinceHold(h.events);
+      expect(asked).toHaveLength(1);
+      expect(asked[0]?.type === "permission" && asked[0].request.title).toBe('Run "Tidy old"?');
+      expect(ran.result).toMatch(/^Ran the saved task "Tidy old": 2 of 2 steps done\./);
+    });
+
+    it('a held server task\'s "Let Astra look first?" opens only after the settle', async () => {
+      const pve: Machine = {
+        id: "machine-pve",
+        name: "pve",
+        host: "pve.local",
+        port: 22,
+        user: "tester",
+        lookWithoutAsking: false,
+      };
+      const fleet = {
+        machines: () => [pve],
+        find: () => pve,
+        same: (machine: Machine) => machine,
+        run: () => Promise.resolve({ code: 0, output: "up 3 days", timedOut: false }),
+        readFile: () => Promise.resolve(""),
+        backups: () => Promise.resolve([]),
+        backupText: () => Promise.resolve(null),
+      } as unknown as Fleet;
+      const onServer = {
+        name: "Clean logs",
+        description: "Delete old logs on pve",
+        params: [],
+        steps: [
+          {
+            tool: "remote",
+            args: {
+              action: "run",
+              machine: "pve",
+              command: "find /var/log -name '*.gz' -delete",
+              why: "clean",
+            },
+          },
+        ],
+      };
+      let armed = false;
+      let held: HoldForWordsResult | null = null;
+      const ran = { result: "" };
+      const h = await harness(
+        saveThenRun(onServer, "workflow:clean-logs", ran, async (fns) => {
+          await fns[TOOLS.remote]?.handler({
+            action: "run",
+            machine: "pve",
+            command: "uptime",
+            why: "look",
+          });
+        }),
+        {
+          fitting: false,
+          fleet,
+          // His no to looking ends it: the one question is all there is to count.
+          answer: (request) => (request.title === "Let Astra look first?" ? "deny" : "allow"),
+          // He talks over her as the run begins: past the call's own wait, before the
+          // question, with no step before it.
+          onEvent: (event, brain) => {
+            if (!armed || event.type !== "activity" || !event.label.includes("Clean logs")) return;
+            armed = false;
+            held = brain.holdForWords();
+          },
+        },
+      );
+      h.brain.send("check the server");
+      await h.brain.whenIdle();
+      h.brain.send("save that as a task");
+      await h.brain.whenIdle();
+      const stepsBefore = h.stepCommands.length;
+      armed = true;
+      h.brain.send("run Clean logs again");
+      await vi.waitFor(() => expect(pendingWaits(h.brain)).toBe(1), { timeout: 4_000 });
+      expect(held).toBe("held");
+      expect(askedSinceHold(h.events)).toEqual([]);
+      expect(h.brain.releaseHold("no-words")).toBe(true);
+      await h.brain.whenIdle();
+      const asked = askedSinceHold(h.events);
+      expect(asked).toHaveLength(1);
+      expect(asked[0]?.type === "permission" && asked[0].request.title).toBe(
+        "Let Astra look first?",
+      );
+      expect(ran.result).toMatch(/^Not run: /);
+      expect(h.stepCommands).toHaveLength(stepsBefore);
+    });
   });
 
   it("counts no action in a turn that calls no tool", async () => {
