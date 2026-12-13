@@ -32,7 +32,7 @@ import {
   verifySignedUpdateManifest,
   verifyUpdateArtifactBytes,
 } from "../src/core/updateCheck.ts";
-import { detectDistributionChannel } from "../src/shared/edition.ts";
+import { detectDistributionChannel } from "../src/shared/distribution.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const GIB = 1024 ** 3;
@@ -200,7 +200,7 @@ describe("pre-launch release hardening, mobile QR/mDNS, profile backup, variants
     }
   });
 
-  it("suppresses GitHub release update checks on Steam, itch, Flatpak, and Supporter editions", async () => {
+  it("suppresses GitHub release update checks on Steam, itch, and Flatpak builds", async () => {
     expect(detectDistributionChannel({ SteamAppId: "12345" })).toBe("steam");
     expect(detectDistributionChannel({ WHARF_CHANNEL: "win-64" })).toBe("itch");
     expect(detectDistributionChannel({ FLATPAK_ID: "app.astranavi.desktop" })).toBe("flatpak");
@@ -209,14 +209,13 @@ describe("pre-launch release hardening, mobile QR/mDNS, profile backup, variants
       { SteamAppId: "12345" },
       { BUTLER_INSTALL: "1" },
       { FLATPAK_ID: "app.astranavi.desktop" },
-      { ASTRA_NAVI_EDITION: "supporter" },
     ]) {
       const res = await checkGithubReleaseUpdate({
         currentVersion: "0.1.0",
         env,
         exists: () => false,
         fetchImpl: vi.fn(() => {
-          throw new Error("Should never fetch on managed storefront/edition");
+          throw new Error("Should never fetch on a managed storefront");
         }) as unknown as typeof fetch,
       });
       expect(res.status).toBe("disabled");
@@ -511,7 +510,7 @@ describe("pre-launch release hardening, mobile QR/mDNS, profile backup, variants
     }
   });
 
-  it("enforces two-repo open-core boundary and .gitignore secret/checkpoint hygiene", async () => {
+  it("keeps private source assets out of the public repo and .gitignore secret/checkpoint hygiene", async () => {
     for (const privatePath of [
       "assets/models/variants",
       "assets/models/ai-navigator/ai-navigator.blend",
