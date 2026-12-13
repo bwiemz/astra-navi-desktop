@@ -314,6 +314,8 @@ export interface ShownTrace {
   withheld: boolean;
   ms: TurnTrace["ms"];
   tokens: TurnTrace["tokens"];
+  /** Present only when the turn's time budget ran out. */
+  budget?: TurnTrace["budget"];
 }
 
 /** How much of each kind of text the page is given. */
@@ -430,5 +432,6 @@ export function forShow(traces: readonly TurnTrace[]): ShownTrace[] {
     withheld: trace.withheld,
     ms: trace.ms,
     tokens: trace.tokens,
+    ...(trace.budget ? { budget: trace.budget } : {}),
   }));
 }

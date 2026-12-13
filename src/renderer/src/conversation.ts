@@ -374,7 +374,7 @@ export function computeStatusPill(input: {
   if (input.activeJobs > 0) {
     return {
       kind: "job",
-      label: input.activeJobs === 1 ? "Background Job" : `${input.activeJobs} Background Jobs`,
+      label: input.activeJobs === 1 ? "Background job" : `${input.activeJobs} background jobs`,
       showStop: false,
     };
   }

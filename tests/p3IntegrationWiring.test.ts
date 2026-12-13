@@ -534,6 +534,29 @@ describe("Phase 3 Cross-Track Integration Wiring (Tracks 1, 2, 3, 4, 5)", () => 
     expect(attachedSpoken["latestTyped"]).toBe(false);
     notedTypedAt = undefined;
 
+    // a budget stop shows only while its turn is the latest turn
+    const budget = { kind: "typed", limitMs: 30000, usedMs: 31200, stoppedAt: 1, notStarted: ["a", "b"] };
+    traces = [{ ...(trace("user", false, 5000, 350) as object), budget }];
+    const typedStop = await call();
+    expect(typedStop["budgetStop"]).toEqual({
+      kind: "typed",
+      limitMs: 30000,
+      usedMs: 31200,
+      notStarted: ["a", "b"],
+    });
+    // a newer typed turn without a budget hides the older stopped one
+    traces = [trace("user", false, 6000, 350), { ...(trace("user", false, 5000, 350) as object), budget }];
+    expect((await call())["budgetStop"] ?? null).toBeNull();
+    // a stopped spoken turn older than the newest spoken record is hidden ...
+    traces = [{ ...(trace("user", true, 500, 410) as object), budget: { ...budget, kind: "spoken" } }];
+    expect((await call())["budgetStop"] ?? null).toBeNull();
+    // ... and one at or after it shows
+    traces = [{ ...(trace("user", true, 1011, 410) as object), budget: { ...budget, kind: "spoken" } }];
+    expect(((await call())["budgetStop"] as { kind: string }).kind).toBe("spoken");
+    // a stopped typed turn older than the newest spoken record is not the latest
+    traces = [{ ...(trace("user", false, 500, 350) as object), budget }];
+    expect((await call())["budgetStop"] ?? null).toBeNull();
+
     // no record and a fallback-able trace: the old firstWord + tts sum is gone
     const bare = { ...deps, latestTtfaMs: () => null, hearing: () => ({ latest: () => undefined, recent: () => [], latestTypedAt: () => undefined }) };
     handlers.clear();
