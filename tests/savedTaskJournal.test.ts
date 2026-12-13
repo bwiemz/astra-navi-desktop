@@ -114,13 +114,29 @@ describe("SavedTaskJournal", () => {
 
   it.each([
     ["run_command", { command: "ls -la" }, false],
+    ["run_command", { command: "ls -la '/x'" }, false],
     ["run_command", { command: "rm -rf old" }, true],
+    ["run_command", {}, true],
     ["remote", { action: "run", machine: "pve", command: "uptime" }, false],
+    ["remote", { action: "run", machine: "pve", command: "qm stop 104" }, true],
     ["remote", { action: "write_file", machine: "pve", path: "/etc/x" }, true],
-    ["batch_organize", { dryRun: true }, false],
+    ["remote", { action: "list" }, false],
+    ["remote", { action: "read_file", machine: "pve", path: "/etc/x" }, false],
+    ["remote", { action: "backups", machine: "pve" }, false],
+    // C1: everything not provably read-only is a change.
+    ["remote", { action: "fetch_file", machine: "pve", path: "/etc/x" }, true],
+    ["remote", { action: "{{what}}", machine: "pve", command: "uptime" }, true],
+    ["tidy_storage", {}, true],
+    ["windows", { action: "close", window: "Notes" }, true],
+    ["mystery_tool", {}, true],
+    ["read_file", { path: "/etc/x" }, false],
+    ["find_files", { name: "tax" }, false],
+    ["recall", { query: "x" }, false],
+    ["self_check", {}, false],
+    ["batch_organize", { dryRun: true }, true],
     ["batch_organize", { dryRun: false }, true],
   ])("callChangedSomething(%s, %o) = %s", (tool, args, want) => {
-    expect(callChangedSomething(tool, args)).toBe(want);
+    expect(callChangedSomething(tool, args, { windows: false })).toBe(want);
   });
 
   it("brainLatchState reads each latch", () => {

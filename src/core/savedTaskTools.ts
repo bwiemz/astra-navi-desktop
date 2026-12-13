@@ -4,7 +4,7 @@ import { guarded, type ToolHost } from "./agentTools.ts";
 import { hardenJsonSchema, validateToolArguments } from "./grammarGuard.ts";
 import { TOOLS, type PolicyContext } from "./permissions.ts";
 import { withoutSecrets } from "./secrets.ts";
-import type { SavedTaskJournal } from "./savedTaskJournal.ts";
+import { callOnlyLooks, type SavedTaskJournal } from "./savedTaskJournal.ts";
 import {
   buildPreviewWorkflow,
   commandDeletes,
@@ -40,6 +40,8 @@ const MAX_TEXT = 400;
 const BLANK_NAME = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 /** The same spelling the runner fills in at run time. */
 const BLANK_USE = /\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}/g;
+/** The same, for a yes-or-no test (no `g`, so no position is carried from one test to the next). */
+const HAS_BLANK = /\{\{[a-zA-Z_][a-zA-Z0-9_]*\}\}/;
 const FOREIGN_STEP_PREFIXES = ["workflow:", "skill:", "mcp:", "plugin:"];
 
 const ArgValue = z.union([z.string(), z.number(), z.boolean()]);
@@ -165,6 +167,26 @@ export function checkSaveDraft(
 
   const used = journal.entries().filter((e) => e.ok);
   for (const [i, step] of draft.steps.entries()) {
+    // What a step is, and where it runs, is part of what he approves: a blank may fill in a
+    // command or a path, never the tool, the action or the machine. Of a remote step only the
+    // command and the path may vary. Checked first, so the reason is this one.
+    const fixedKey = [
+      ...(HAS_BLANK.test(step.tool) ? ["tool"] : []),
+      ...Object.entries(step.args).flatMap(([key, value]) =>
+        typeof value === "string" &&
+        HAS_BLANK.test(value) &&
+        (key === "action" ||
+          key === "machine" ||
+          (step.tool === TOOLS.remote && key !== "command" && key !== "path"))
+          ? [key]
+          : [],
+      ),
+    ][0];
+    if (fixedKey !== undefined) {
+      return refuse(
+        `step ${i + 1} uses a blank for "${fixedKey}", which a saved task can't vary. Write the value itself.`,
+      );
+    }
     const label = `step ${i + 1} (${step.tool})`;
     if (
       FOREIGN_STEP_PREFIXES.some((p) => step.tool.startsWith(p)) ||
@@ -269,7 +291,10 @@ export function checkSaveDraft(
         return refuse(`the example for "${name}" must be a full path, like ${EXAMPLE_FULL_PATH}.`);
       }
     }
-    if (commandDeletes(command) && deriveStepPreview(asStep)?.kind === "none") {
+    if (
+      commandDeletes(command) &&
+      deriveStepPreview(asStep, { windows: options.windows })?.kind === "none"
+    ) {
       return refuse(
         `step ${i + 1} deletes files in a form I can't preview. Write it as one plain command, find '<folder>' <tests> -delete, or rm -- '<path>' …, with no pipes, ";" or "&&", so the preview can count what it would remove.`,
       );
@@ -299,6 +324,8 @@ export interface SaveTaskToolDeps {
   policyContext: () => PolicyContext;
   /** The `params` JSON schema of a tool she can call, or undefined if there is no such tool. */
   toolParams: (tool: string) => unknown;
+  /** Whether a local command runs under Windows rules (default: this PC). A remote one never does. */
+  windows?: boolean;
 }
 
 /**
@@ -504,28 +531,34 @@ async function runListings(
   wf: WorkflowSpec,
   values: Record<string, BlankValue>,
 ): Promise<string[]> {
-  const changing = wf.steps.filter((s) => deriveStepPreview(s) !== null);
+  const windows = deps.windows ?? process.platform === "win32";
   const original = await deps.runner
     .previewSpec(wf, values, { policyContext: deps.policyContext })
     .catch(() => null);
-  if (changing.length === 0) {
-    // A step that could not be checked might still change something; never say it does not.
-    const unchecked = original === null || original.steps.some((p) => !p.ok);
-    return [
-      unchecked
-        ? "Some steps could not be checked, so read each command."
-        : "Nothing in it changes anything.",
-    ];
-  }
-  const { spec, previewOf } = buildPreviewWorkflow(wf);
+  // Judged on what each step would run with this time's values filled in, as at run time: a
+  // step only looks when that is provably read-only (`callOnlyLooks`). One that could not be
+  // planned may change something.
+  const onlyLooks = new Set(
+    (original?.steps ?? []).flatMap((p) =>
+      p.ok && p.invocation && callOnlyLooks(p.invocation.tool, p.invocation.input, { windows })
+        ? [p.stepId]
+        : [],
+    ),
+  );
+  const changing = wf.steps.filter((s) => !onlyLooks.has(s.id));
+  if (changing.length === 0) return ["Nothing in it changes anything."];
+  const changingIds = new Set(changing.map((s) => s.id));
+  const { spec, previewOf } = buildPreviewWorkflow(wf, { windows });
+  const listed = new Set(previewOf.values());
   const notes: string[] = [];
   const items: PreviewSummaryItem[] = [];
   const exactOf = new Map<string, string>();
   original?.steps.forEach((p) => {
     if (p.exactAction) exactOf.set(p.stepId, p.exactAction);
   });
+  // A step that may change something and has no listing is shown with "no preview possible".
   for (const s of changing) {
-    if (deriveStepPreview(s)?.kind === "none") {
+    if (!listed.has(s.id)) {
       items.push({
         stepId: s.id,
         exactAction: exactOf.get(s.id) ?? s.tool ?? s.id,
@@ -546,6 +579,7 @@ async function runListings(
       approveStep: async () => false,
     });
     for (const [idx, outcome] of outcomes.entries()) {
+      if (!changingIds.has(outcome.taskStepId)) continue;
       const exactAction = exactOf.get(outcome.taskStepId) ?? outcome.taskStepId;
       if (asks?.steps[idx]?.decision === "ask") {
         notes.push(`${exactAction}: not run: looking there needs your OK`);
@@ -563,6 +597,10 @@ async function runListings(
     out.push("nothing matches now (expected right after doing it)");
   }
   out.push(...notes);
+  // A step that could not be checked might still change something; never say it does not.
+  if (original === null || original.steps.some((p) => !p.ok)) {
+    out.push("Some steps could not be checked, so read each command.");
+  }
   return out;
 }
 
@@ -640,7 +678,7 @@ export function createSaveTaskTool(
           // Read now, not earlier: a latch may have turned on since this tool was built.
           const journal = deps.journal();
           const existing = (await deps.recorder.list()).map((w) => w.name);
-          const checked = checkSaveDraft(draft, journal, existing);
+          const checked = checkSaveDraft(draft, journal, existing, { windows: deps.windows });
           if (!checked.ok) return `That failed: ${checked.reason}`;
           const argsChecked = checkStepArguments(draft, deps.toolParams);
           if (!argsChecked.ok) return `That failed: ${argsChecked.reason}`;

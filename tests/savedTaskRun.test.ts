@@ -7,7 +7,9 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createDesktopTools } from "../src/core/desktopTools.ts";
 import { createFleetTools } from "../src/core/fleetTools.ts";
+import { createShipTools } from "../src/core/shipTools.ts";
 import { looksLikeFailedResult } from "../src/core/agentTools.ts";
 import { createTools, guarded, type ToolHost } from "../src/core/agentTools.ts";
 import { type PolicyContext } from "../src/core/permissions.ts";
@@ -86,8 +88,9 @@ beforeEach(async () => {
   runner = new WorkflowRunner({
     recorder,
     workspaceDir: join(root, "ws"),
-    stepExecutor: async ({ renderedArgs }) => {
-      const command = String(renderedArgs["command"] ?? "");
+    stepExecutor: async ({ renderedArgs, step }) => {
+      // A step with no command (tidy_storage, windows) is written down by its tool.
+      const command = String(renderedArgs["command"] ?? step.tool ?? "");
       ran.push(command);
       if (failOn !== null && command.includes(failOn)) return { ok: false, error: "it broke" };
       if (command.includes("-print")) return { ok: true, output: listing() };
@@ -136,7 +139,14 @@ async function saveTask(draft: SaveTaskDraft): Promise<WorkflowSpec> {
     runner,
     policyContext: policy,
     toolParams: (tool) => {
-      const tools = { ...createTools(saveHost()), ...createFleetTools(saveHost(), {} as never) };
+      const tools = {
+        ...createTools(saveHost()),
+        ...createFleetTools(saveHost(), {} as never),
+        ...createShipTools(saveHost(), {
+          selfCheck: async () => ({ lines: [], storage: [], freeBytes: null }),
+        } as never),
+        ...createDesktopTools(saveHost(), {} as never),
+      };
       return (tools[tool] as { params?: unknown } | undefined)?.params;
     },
   });
@@ -810,5 +820,106 @@ describe("the result carries what the preview showed (9j P3)", () => {
     } as unknown as Parameters<typeof describeSavedTaskRun>[1];
     const text = describeSavedTaskRun(spec, result, new Map([["s0", "3 items, 30 B"]]));
     expect(text).toContain("1. run_command: done — the preview had shown 3 items, 30 B; removed");
+  });
+});
+
+describe("a step that changes something is never approved as only looking (C1)", () => {
+  const lookPrompts = (): typeof asks => asks.filter((a) => a.title === "Let Astra look first?");
+  const summaryAsk = (): (typeof asks)[number] & { risk?: string } =>
+    asks.find((a) => a.title.startsWith("Run ")) ?? { title: "", detail: "", rememberable: true };
+  /** One step's lines in the summary: its "- " line and what is said under it. */
+  const itemOf = (detail: string, action: string): string =>
+    detail.split("\n\n").find((block) => block.startsWith(`- ${action}`)) ?? "";
+
+  it("keeps tidy_storage out of the look prompt and covers it by the one high-impact OK", async () => {
+    did("self_check", {});
+    did("tidy_storage", {});
+    const wf = await saveTask(
+      cleanup({
+        name: "Check and tidy",
+        params: [],
+        steps: [
+          { tool: "self_check", args: {} },
+          { tool: "tidy_storage", args: {} },
+        ],
+      }),
+    );
+    answers.push(false);
+    const refused = await runSavedTask(wf, {}, deps({ windows: false }));
+    expect(refused.ran).toBe(false);
+    expect(ran).not.toContain("tidy_storage");
+    expect(lookPrompts().some((a) => a.detail.includes("tidy_storage"))).toBe(false);
+    const summary = summaryAsk();
+    expect(summary).toMatchObject({ risk: "high-impact", rememberable: false });
+    expect(itemOf(summary.detail, "tidy_storage")).toContain("no preview possible");
+    expect(itemOf(summary.detail, "tidy_storage")).not.toContain("only looks");
+    expect(itemOf(summary.detail, "self_check")).toContain("only looks");
+
+    // On his yes it runs, with no other question.
+    asks.length = 0;
+    const done = await runSavedTask(wf, {}, deps({ windows: false }));
+    expect(done.ran).toBe(true);
+    expect(ran).toContain("tidy_storage");
+    expect(asks).toHaveLength(1);
+    expect(fallback).not.toHaveBeenCalled();
+  });
+
+  it("treats closing a window as a change", async () => {
+    did("windows", { action: "close", window: "Notes" });
+    const wf = await saveTask(
+      cleanup({
+        name: "Close notes",
+        params: [],
+        steps: [{ tool: "windows", args: { action: "close", window: "Notes" } }],
+      }),
+    );
+    answers.push(false);
+    const out = await runSavedTask(wf, {}, deps({ windows: false }));
+    expect(out.ran).toBe(false);
+    expect(lookPrompts()).toHaveLength(0);
+    const summary = summaryAsk();
+    expect(summary.risk).toBe("high-impact");
+    expect(itemOf(summary.detail, "windows")).toContain("no preview possible");
+    expect(summary.detail).not.toContain("only looks");
+    expect(ran).toEqual([]);
+  });
+
+  it("treats a remote fetch_file as a change", async () => {
+    did("remote", { action: "fetch_file", machine: "pve", path: "/etc/hosts" });
+    const wf = await saveTask(
+      cleanup({
+        name: "Fetch hosts",
+        params: [],
+        steps: [
+          { tool: "remote", args: { action: "fetch_file", machine: "pve", path: "/etc/hosts" } },
+        ],
+      }),
+    );
+    answers.push(false);
+    const out = await runSavedTask(wf, {}, deps({ windows: false }));
+    expect(out.ran).toBe(false);
+    expect(lookPrompts()).toHaveLength(0);
+    const summary = summaryAsk();
+    expect(summary.risk).toBe("high-impact");
+    expect(itemOf(summary.detail, "remote")).toContain("no preview possible");
+    expect(summary.detail).not.toContain("only looks");
+    expect(ran).toEqual([]);
+  });
+
+  it("still marks a read-only command as only looking", async () => {
+    did("run_command", { command: "ls -la /x" }, OUTSIDE);
+    const wf = await saveTask(
+      cleanup({
+        name: "List then clean",
+        steps: [
+          { tool: "run_command", args: { command: "ls -la '{{folder}}'" } },
+          { tool: "run_command", args: { command: "find '{{folder}}' -name '*.tmp' -delete" } },
+        ],
+      }),
+    );
+    await runSavedTask(wf, { folder }, deps({ windows: false }));
+    const detail = summaryAsk().detail;
+    expect(itemOf(detail, 'run_command: command="ls -la')).toContain("only looks");
+    expect(detail.match(/only looks/g)).toHaveLength(1);
   });
 });

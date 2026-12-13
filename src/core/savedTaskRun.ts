@@ -10,6 +10,7 @@ import {
   type ListingSummary,
   type PreviewSummaryItem,
 } from "./savedTaskPreview.ts";
+import { callOnlyLooks } from "./savedTaskJournal.ts";
 import {
   EXAMPLE_FULL_PATH,
   isFullPath,
@@ -29,9 +30,9 @@ import {
 /*
  * Running a saved task again. He said that when one deletes or changes things she must show
  * what it would do first and wait for his OK, and that for a server she asks before even
- * looking. So: a task that only reads runs straight through; otherwise she asks to look
- * (servers), runs the read-only listings made from the commands themselves, shows one
- * summary, and runs only on his yes. The listings are run again after his yes: if what the
+ * looking. So: a task whose every step is provably read-only runs straight through;
+ * otherwise she asks to look (servers), runs the read-only listings made from the commands
+ * themselves, shows one summary, and runs only on his yes. The listings are run again after his yes: if what the
  * task would change grew while he read, he is asked again, up to a few times, then it stops.
  */
 
@@ -230,7 +231,19 @@ export async function runSavedTask(
     return { ran: true, result, previews };
   };
 
-  const changing = wf.steps.filter((s) => deriveStepPreview(s) !== null);
+  const windows = deps.windows ?? process.platform === "win32";
+  // A step only looks when what it would run, with these blanks filled in, is provably
+  // read-only (see `callOnlyLooks`). Every other step, one that could not be planned
+  // included, may change something: it is never pre-approved by the look prompt, never
+  // marked "only looks", and is covered by his one high-impact OK below.
+  const onlyLooks = new Set(
+    plan.steps.flatMap((s) =>
+      s.ok && s.invocation && callOnlyLooks(s.invocation.tool, s.invocation.input, { windows })
+        ? [s.stepId]
+        : [],
+    ),
+  );
+  const changing = wf.steps.filter((s) => !onlyLooks.has(s.id));
   // His words: whatever deletes or changes things is shown and waits for his OK, even when
   // the gate would let it through. Only a task with nothing to ask and nothing to change runs at once.
   if (asking.length === 0 && changing.length === 0) return execute();
@@ -242,7 +255,7 @@ export async function runSavedTask(
         ? "I didn't get a yes, so I changed nothing"
         : "nobody was there to answer, so I changed nothing",
     );
-  const preview = buildPreviewWorkflow(wf);
+  const preview = buildPreviewWorkflow(wf, { windows });
   let previewPlan: typeof plan | null = null;
   if (preview.spec.steps.length > 0) {
     try {
@@ -251,10 +264,11 @@ export async function runSavedTask(
       return notRun(err instanceof Error ? err.message : String(err));
     }
   }
-  // Listings that would ask, and read-only steps that ask: looking first covers both.
+  // Listings that would ask, and provably read-only steps that ask: looking first covers
+  // both. A step that may change something is never put here, whatever the gate said.
   const lookSteps = (previewPlan?.steps ?? []).filter((s) => s.ok && s.decision === "ask");
   const lookKeys = lookSteps.flatMap((s) => (s.approvalKey ? [s.approvalKey] : []));
-  const readOnlyAsking = asking.filter((s) => changing.every((c) => c.id !== s.stepId));
+  const readOnlyAsking = asking.filter((s) => onlyLooks.has(s.stepId));
   const lookSensitive = [...lookSteps, ...readOnlyAsking].some((s) => s.sensitive === true);
   const lookActions = [
     ...lookSteps.map((s) => s.exactAction ?? s.stepId),
@@ -272,6 +286,7 @@ export async function runSavedTask(
     });
     if (!yes) return noYes();
   }
+  // Every step that asks only looks here (the rest are `changing`), so the look OK covers them.
   if (changing.length === 0) return execute();
 
   const look = async (): Promise<Look> => {
@@ -288,7 +303,9 @@ export async function runSavedTask(
     for (const step of changing) {
       const exactAction = exactOf.get(step.id) ?? step.tool ?? step.id;
       const outcome = outcomes.find((o) => o.taskStepId === step.id);
-      if (deriveStepPreview(step)?.kind === "none" || !outcome) {
+      // No listing (a tidy_storage, a window closed, a remote fetch): its exact action and
+      // "no preview possible", still under the one high-impact OK.
+      if (deriveStepPreview(step, { windows })?.kind !== "listing" || !outcome) {
         items.push({ stepId: step.id, exactAction, preview: "none" });
       } else if (outcome.ok) {
         items.push({ stepId: step.id, exactAction, preview: outcome.summary });
@@ -325,7 +342,8 @@ export async function runSavedTask(
           stepId: step.id,
           exactAction: exactOf.get(step.id) ?? step.tool ?? step.id,
           preview: "none" as const,
-          onlyLooks: true,
+          // Only a provably read-only step carries the marker; any other says "no preview possible".
+          ...(onlyLooks.has(step.id) ? { onlyLooks: true } : {}),
         },
       ];
     });

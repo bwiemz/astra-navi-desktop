@@ -25,31 +25,69 @@ export interface JournalEntry {
 const FOREIGN_PREFIXES = ["mcp:", "plugin:", "workflow:", "skill:"];
 
 /**
- * Whether a call changes anything on his machines. Reads and dry runs do not. Used to
- * decide if a run of calls is worth offering to save.
+ * Tools that only read, whatever they are given. A saved task's step may be approved under
+ * "let her look first" and marked "only looks" only when it is provably read-only, so this
+ * list holds only tools whose handlers were read for it; any tool not here counts as one
+ * that changes something, and is covered by his one high-impact OK.
+ * - read_file: opens the file read-only and returns its start (an audit line is logged).
+ * - find_files: runs `fd` / `rg` with `--` before the user's words, then `stat`s what they list.
+ * - recall: searches her notes, past conversations or episodes; it writes nothing.
+ * - self_check: looks for installed programs, the disk and whether the web answers.
+ * - calculate: works out a sum in memory.
+ * - find_apps: lists the installed applications and ranks them by name.
+ * - ship_status: reads processor, memory, disk, graphics and battery figures.
+ * Left off on purpose: `weather` (asks a server on the web), `windows`, `remote`, `reminders`,
+ * `missions` (some of their actions change things) and every other tool.
+ */
+export const ONLY_LOOKS_TOOLS: ReadonlySet<string> = new Set([
+  TOOLS.readFile,
+  TOOLS.findFiles,
+  TOOLS.recall,
+  TOOLS.selfCheck,
+  TOOLS.calculate,
+  TOOLS.findApps,
+  TOOLS.shipStatus,
+]);
+
+/** Remote actions that only read: which machines there are, a file there, the kept copies. */
+const REMOTE_ONLY_LOOKS: ReadonlySet<unknown> = new Set(["list", "read_file", "backups"]);
+
+/**
+ * Whether a call is provably read-only: a tool on `ONLY_LOOKS_TOOLS`, a `run_command` whose
+ * command only reads by the shell's own rule (read the way the machine that runs it will:
+ * `windows`, default this PC), or a `remote` step that lists, reads a file, lists the kept
+ * copies, or runs a command that only reads (by POSIX rules: remote machines run a POSIX
+ * shell, whatever this PC runs). Everything else may change something.
+ */
+export function callOnlyLooks(
+  tool: string,
+  args: Readonly<Record<string, unknown>>,
+  options: { windows?: boolean } = {},
+): boolean {
+  if (ONLY_LOOKS_TOOLS.has(tool)) return true;
+  const command = typeof args["command"] === "string" ? args["command"] : "";
+  if (tool === TOOLS.runCommand) {
+    return command.trim() !== "" && isReadOnlyCommand(command, options.windows);
+  }
+  if (tool === TOOLS.remote) {
+    const action = args["action"];
+    if (REMOTE_ONLY_LOOKS.has(action)) return true;
+    return action === "run" && command.trim() !== "" && isReadOnlyCommand(command, false);
+  }
+  return false;
+}
+
+/**
+ * Whether a call may change anything on his machines: anything not provably read-only (see
+ * `callOnlyLooks`), a dry run included. Used to decide if a run of calls is worth offering
+ * to save, and which of a saved task's steps need his OK.
  */
 export function callChangedSomething(
   tool: string,
   args: Readonly<Record<string, unknown>>,
+  options: { windows?: boolean } = {},
 ): boolean {
-  const command = typeof args["command"] === "string" ? args["command"] : "";
-  switch (tool) {
-    case TOOLS.runCommand:
-      return !isReadOnlyCommand(command);
-    case TOOLS.remote: {
-      const action = args["action"];
-      if (action === "write_file" || action === "send_file" || action === "restore") return true;
-      // A remote machine runs a POSIX shell, whatever this PC runs.
-      return action === "run" && !isReadOnlyCommand(command, false);
-    }
-    case TOOLS.writeFile:
-    case TOOLS.operate:
-      return true;
-    case TOOLS.batchOrganize:
-      return args["dryRun"] === false;
-    default:
-      return false;
-  }
+  return !callOnlyLooks(tool, args, options);
 }
 
 /** Reads her taint latches into one plain record. */

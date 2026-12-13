@@ -307,10 +307,10 @@ export function findDeleteHasUngroupedOr(command: string): boolean {
 
 /**
  * What the preview of one saved step is: a listing that selects what the step would change,
- * `none` when the step changes things but no safe listing can be made, or null when the step
- * changes nothing. Reads the command and action as the runner does: `args.command` when it
- * is a string, else `step.command`; a step with no tool but a command runs as `run_command`;
- * `remote` reads `args.action`, else `step.action`.
+ * `none` when the step may change things but no safe listing can be made, or null when the
+ * step is provably read-only (`callOnlyLooks`). Reads the command and action as the runner
+ * does: `args.command` when it is a string, else `step.command`; a step with no tool but a
+ * command runs as `run_command`; `remote` reads `args.action`, else `step.action`.
  */
 export function deriveStepPreview(
   step: WorkflowStep,
@@ -326,7 +326,7 @@ export function deriveStepPreview(
     args["action"] = step.action;
   }
   if (!tool) return null;
-  if (!callChangedSomething(tool, args)) return null;
+  if (!callChangedSomething(tool, args, { windows })) return null;
 
   if (tool === TOOLS.batchOrganize) {
     return {

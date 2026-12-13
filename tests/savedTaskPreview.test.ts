@@ -113,7 +113,12 @@ describe("deriveStepPreview", () => {
       format: "dry-run",
       args: { folder: "/d", dryRun: true },
     });
-    expect(derive(step({ tool: "batch_organize", args: { dryRun: true } }))).toBeNull();
+    // C1: only a provably read-only step gets no preview; batch_organize is not on that list,
+    // so even its dry run is shown (as its own dry run) under his OK.
+    expect(derive(step({ tool: "batch_organize", args: { dryRun: true } }))).toMatchObject({
+      kind: "listing",
+      args: { dryRun: true },
+    });
   });
   it("a changing step with no known preview is none", () => {
     expect(derive(step({ tool: "write_file", args: { path: "/a", content: "x" } }))?.kind).toBe(

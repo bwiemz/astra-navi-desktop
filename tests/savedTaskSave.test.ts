@@ -7,7 +7,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createTools, type ToolHost } from "../src/core/agentTools.ts";
+import { createDesktopTools } from "../src/core/desktopTools.ts";
 import { createFleetTools } from "../src/core/fleetTools.ts";
+import { createShipTools } from "../src/core/shipTools.ts";
 import { hardenFunctionsForGrammar } from "../src/core/grammarGuard.ts";
 import { LlamaJsonSchemaGrammar } from "node-llama-cpp";
 import { TOOLS, type PolicyContext } from "../src/core/permissions.ts";
@@ -90,7 +92,14 @@ function fakeHost(): ToolHost {
 
 /** The tools' own parameter schemas, as the brain hands them over. */
 function realToolParams(tool: string): unknown {
-  const tools = { ...createTools(fakeHost()), ...createFleetTools(fakeHost(), {} as never) };
+  const tools = {
+    ...createTools(fakeHost()),
+    ...createFleetTools(fakeHost(), {} as never),
+    ...createShipTools(fakeHost(), {
+      selfCheck: async () => ({ lines: [], storage: [], freeBytes: null }),
+    } as never),
+    ...createDesktopTools(fakeHost(), {} as never),
+  };
   return (tools[tool] as { params?: unknown } | undefined)?.params;
 }
 
@@ -735,7 +744,10 @@ describe("save_task: a blank that fills a path must be a full path (9j P1)", () 
     expect(windowsCheck(withExample("C:/Users/me/Downloads"), false)).toMatch(/full path/);
   });
   it("accepts a drive path for a local step when this PC is Windows", () => {
-    expect(windowsCheck(withExample("C:/Users/me/Downloads"), true)).toBe("OK");
+    // Not a delete: on Windows a local find -delete has no preview (its listing is POSIX).
+    expect(windowsCheck(withExample("C:/Users/me/Downloads", "du -sh '{{folder}}'"), true)).toBe(
+      "OK",
+    );
   });
   it("refuses a drive path for a remote step even on Windows", () => {
     did("remote", { action: "run", machine: "pve", command: "uptime" });
@@ -833,5 +845,124 @@ describe("save_task: a step without why gets a plain one (9j P10)", () => {
       }),
     );
     expect((await recorder.list())[0]?.steps[0]?.args["why"]).toBe("clean up");
+  });
+});
+
+describe("save_task: what can't vary, and what changes (C1)", () => {
+  const reasonOf = (draft: SaveTaskDraft): string => {
+    const r = checkSaveDraft(draft, journal, [], { windows: false });
+    return r.ok ? "OK" : r.reason;
+  };
+  const cantVary = (key: string): string =>
+    `step 1 uses a blank for "${key}", which a saved task can't vary. Write the value itself.`;
+  const blank = (name: string, example: string): NonNullable<SaveTaskDraft["params"]> => [
+    { name, type: "string", description: "d", example },
+  ];
+  beforeEach(() => {
+    did("remote", { action: "run", machine: "pve", command: "uptime" });
+  });
+
+  it("refuses a blank as a remote step's action", () => {
+    expect(
+      reasonOf(
+        cleanDrives({
+          params: blank("act", "run"),
+          steps: [{ tool: "remote", args: { action: "{{act}}", machine: "pve", command: "ls" } }],
+        }),
+      ),
+    ).toBe(cantVary("action"));
+  });
+
+  it("refuses a blank as the machine", () => {
+    expect(
+      reasonOf(
+        cleanDrives({
+          params: blank("box", "pve"),
+          steps: [{ tool: "remote", args: { action: "run", machine: "{{box}}", command: "ls" } }],
+        }),
+      ),
+    ).toBe(cantVary("machine"));
+  });
+
+  it("refuses a blank as the tool", () => {
+    expect(
+      reasonOf(
+        cleanDrives({
+          params: blank("which", "run_command"),
+          steps: [{ tool: "{{which}}", args: { command: "ls" } }],
+        }),
+      ),
+    ).toBe(cantVary("tool"));
+  });
+
+  it("refuses a blank in any remote argument but command and path", () => {
+    expect(
+      reasonOf(
+        cleanDrives({
+          params: blank("text", "a=1"),
+          steps: [
+            {
+              tool: "remote",
+              args: { action: "write_file", machine: "pve", path: "/etc/x", content: "{{text}}" },
+            },
+          ],
+        }),
+      ),
+    ).toBe(cantVary("content"));
+  });
+
+  it("still lets a remote command and path take a blank", () => {
+    expect(
+      reasonOf(
+        cleanDrives({
+          params: blank("folder", "/srv/x"),
+          steps: [
+            {
+              tool: "remote",
+              args: { action: "run", machine: "pve", command: "ls '{{folder}}'", why: "look" },
+            },
+            { tool: "remote", args: { action: "read_file", machine: "pve", path: "{{folder}}" } },
+          ],
+        }),
+      ),
+    ).toBe("OK");
+  });
+
+  it("never says nothing changes for a self_check and tidy_storage task", async () => {
+    did("self_check", {});
+    did("tidy_storage", {});
+    const out = await makeTool()(
+      cleanDrives({
+        name: "Check and tidy",
+        params: [],
+        steps: [
+          { tool: "self_check", args: {} },
+          { tool: "tidy_storage", args: {} },
+        ],
+      }),
+    );
+    expect(out).toMatch(/^Saved /);
+    const detail = (ask.mock.calls[0]?.[0] as { detail: string }).detail;
+    expect(detail).not.toContain("Nothing in it changes anything.");
+    expect(detail).toContain("tidy_storage");
+    expect(detail).toContain("no preview possible");
+  });
+
+  it("says nothing changes for a task that only reads", async () => {
+    const notes = join(root, "ws", "notes.txt");
+    did("self_check", {});
+    did("read_file", { path: notes });
+    await makeTool()(
+      cleanDrives({
+        name: "Check and look",
+        params: [],
+        steps: [
+          { tool: "self_check", args: {} },
+          { tool: "read_file", args: { path: notes } },
+        ],
+      }),
+    );
+    const detail = (ask.mock.calls[0]?.[0] as { detail: string }).detail;
+    expect(detail).toContain("Nothing in it changes anything.");
   });
 });
