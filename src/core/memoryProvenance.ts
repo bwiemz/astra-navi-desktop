@@ -114,6 +114,12 @@ export function addressTermsFor(address: string): string[] {
   return [...new Set([...(own === "" ? [] : [own]), "Captain", ...DEFAULT_CJK_ADDRESS])];
 }
 
+/**
+ * Her own names (see `LANGUAGES` in languages.ts) and her old one. In her note her name stands
+ * for "you" in his words, so the key-detail check leaves it out, in any case.
+ */
+export const HER_NAMES = ["Astra", "アストラ", "阿斯特拉", "AI-chan"] as const;
+
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -223,8 +229,8 @@ function namingWords(text: string): Set<string> {
 /**
  * True when every detail in the note that names or numbers something exactly is in what he
  * said: each number (separators aside), each capitalised word that does not begin a sentence,
- * and each katakana run of two or more. Address terms are not details. A wrong name or number
- * must not carry his authority, however many other words match.
+ * and each katakana run of two or more. Address terms and her own names (`HER_NAMES`) are not
+ * details. A wrong name or number must not carry his authority, however many other words match.
  */
 function keyDetailsHeard(
   noteText: string,
@@ -234,7 +240,7 @@ function keyDetailsHeard(
 ): boolean {
   const note = stripAddressTerms(
     noteText.replace(/[’]/g, "'"),
-    addressTerms,
+    [...addressTerms, ...HER_NAMES],
     ADDRESS_PLACE,
   ).replace(/'s\b/gi, "");
   const said = counted.join("\n");

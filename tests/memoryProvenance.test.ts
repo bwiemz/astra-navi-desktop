@@ -6,6 +6,7 @@ import {
   askedToRemember,
   classifyNoteProvenance,
   contentWords,
+  HER_NAMES,
   OWNER_MESSAGES_KEPT,
   PASTE_CHARS,
   provenanceMark,
@@ -158,6 +159,35 @@ const rows: Row[] = [
   ["Captain's sister is Mira", ["remember my sister is mira"], undefined, undefined, OD],
   ["艦長の妹の名前はミア", ["妹の名前はミラだよ。覚えておいて。"], undefined, PROD, AI],
   ["艦長の妹の名前はミラ", ["妹の名前はミラだよ。覚えておいて。"], undefined, PROD, OD],
+  // Her own name in her note stands for "you" in his words: it is not a detail (R25).
+  [
+    "Captain wants Astra to speak Japanese",
+    ["remember I want you to speak Japanese"],
+    undefined,
+    PROD,
+    OD,
+  ],
+  [
+    "Captain wants Ai-Chan to speak Japanese",
+    ["remember I want you to speak Japanese"],
+    undefined,
+    PROD,
+    OD,
+  ],
+  [
+    "艦長はアストラに日本語で話してほしい",
+    ["日本語で話してほしい、覚えておいて"],
+    undefined,
+    PROD,
+    OD,
+  ],
+  [
+    "Captain wants Astra to call his sister Mia",
+    ["remember I want you to call my sister Mira"],
+    undefined,
+    PROD,
+    AI,
+  ],
   // Unasked: 4 of 5 words are his (0.8), but the company is not.
   [WORK_NOTE, ["I work at Hexa Corp as a tools programmer"], undefined, undefined, AI],
   ["Captain works at IBM", ["remember I work at Google"], undefined, undefined, AI],
@@ -421,5 +451,17 @@ describe("addressTermsFor (I5)", () => {
   it("takes the Japanese and Chinese forms her instructions use", () => {
     expect(LANGUAGES.ja.instruction).toContain("「艦長」");
     expect(LANGUAGES.zh.instruction).toContain("“舰长”");
+  });
+});
+
+describe("HER_NAMES (R25)", () => {
+  it("holds her English, Japanese and Chinese names and AI-chan", () => {
+    expect(HER_NAMES).toEqual(["Astra", "アストラ", "阿斯特拉", "AI-chan"]);
+  });
+
+  it("takes the names her instructions give her", () => {
+    expect(LANGUAGES.en.instruction).toContain('yourself "Astra"');
+    expect(LANGUAGES.ja.instruction).toContain("「アストラ」");
+    expect(LANGUAGES.zh.instruction).toContain("“阿斯特拉”");
   });
 });
