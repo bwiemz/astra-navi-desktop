@@ -294,6 +294,8 @@ export interface SettingsView {
   hologramMode: boolean;
   /** Opt-in Window Perching: sits Astra on the active window's title bar and steps aside from cursor (off by default). */
   windowPerching: boolean;
+  /** She goes to the window her tools work in and reaches for the control (on by default). */
+  goWhereSheWorks: boolean;
   /** Live runtime state/status for Window Perching reported by the main process. */
   windowPerchingStatus?: PerchStatus;
   /** Opt-in click-through live subtitles & translation settings (off by default, RAM-only). */
@@ -747,6 +749,7 @@ export interface SettingsPatch {
   webcamPresence?: boolean;
   hologramMode?: boolean;
   windowPerching?: boolean;
+  goWhereSheWorks?: boolean;
   liveSubtitles?: Partial<LiveSubtitlesConfig>;
   tacticalOfficer?: TacticalOfficerSettingsPatch;
   windowsAgentPlatform?: WindowsAgentPlatformSettingsPatch;

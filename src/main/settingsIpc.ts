@@ -827,6 +827,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       webcamPresence: config.value.webcamPresence,
       hologramMode: config.value.hologramMode,
       windowPerching: config.value.windowPerching,
+      goWhereSheWorks: config.value.goWhereSheWorks,
       windowPerchingStatus:
         deps.windowPerchingStatus?.() ??
         (config.value.windowPerching
@@ -1430,6 +1431,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       ...(patch.webcamPresence !== undefined ? { webcamPresence: patch.webcamPresence } : {}),
       ...(patch.hologramMode !== undefined ? { hologramMode: patch.hologramMode } : {}),
       ...(patch.windowPerching !== undefined ? { windowPerching: patch.windowPerching } : {}),
+      ...(patch.goWhereSheWorks !== undefined ? { goWhereSheWorks: patch.goWhereSheWorks } : {}),
       ...(patch.liveSubtitles !== undefined
         ? {
             liveSubtitles: {
