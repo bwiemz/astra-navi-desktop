@@ -6,14 +6,6 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
-      edition:
-        description: "Release edition (community or supporter)"
-        required: true
-        default: "community"
-        type: choice
-        options:
-          - community
-          - supporter
       signing_mode:
         description: "Windows signing profile mode (auto, public, private, dry-run-self-signed)"
         required: false
@@ -346,36 +338,13 @@ jobs:
       - run: npm run build
       - run: npm run eval -- --fuzz
       - run: npm run eval -- --audit
-      - name: Verify Supporter overlay secret when building Supporter Edition
-        if: ${{ inputs.edition == 'supporter' }}
-        env:
-          SUPPORTER_OVERLAY_TOKEN: ${{ secrets.SUPPORTER_OVERLAY_TOKEN }}
-        run: |
-          if [[ -z "${SUPPORTER_OVERLAY_TOKEN}" ]]; then
-            echo "::error::SUPPORTER_OVERLAY_TOKEN secret is required for edition=supporter to check out bwiemz/astra-navi-supporter."
-            exit 1
-          fi
-      - name: Checkout private Supporter overlay
-        if: ${{ inputs.edition == 'supporter' }}
-        uses: actions/checkout@v4
-        with:
-          repository: bwiemz/astra-navi-supporter
-          path: _supporter
-          token: ${{ secrets.SUPPORTER_OVERLAY_TOKEN }}
-          persist-credentials: false
-      - name: Apply Supporter overlay & clean staging directory
-        if: ${{ inputs.edition == 'supporter' }}
-        run: |
-          cp -a _supporter/overlay/. .
-          rm -rf _supporter
       - name: Package Linux AppImage, .deb & .rpm (${{ matrix.arch }})
         env:
-          ASTRA_NAVI_EDITION: ${{ inputs.edition || 'community' }}
           TARGET_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          node scripts/package-release.ts --edition "${ASTRA_NAVI_EDITION}" --platform linux --arch "${TARGET_ARCH}" --rpm --checksums
-          (cd dist && sha256sum *.AppImage *.deb *.rpm edition-manifest.json > "SHA256SUMS-linux-${TARGET_ARCH}.txt")
+          node scripts/package-release.ts --platform linux --arch "${TARGET_ARCH}" --rpm --checksums
+          (cd dist && sha256sum *.AppImage *.deb *.rpm > "SHA256SUMS-linux-${TARGET_ARCH}.txt")
       - uses: actions/upload-artifact@v4
         with:
           name: dist-linux-${{ matrix.arch }}
@@ -383,7 +352,6 @@ jobs:
             dist/*.AppImage
             dist/*.deb
             dist/*.rpm
-            dist/edition-manifest.json
             dist/SHA256SUMS*.txt
 
   package-windows:
@@ -411,29 +379,6 @@ jobs:
       - run: npm run build
       - run: npm run eval -- --fuzz
       - run: npm run eval -- --audit
-      - name: Verify Supporter overlay secret when building Supporter Edition
-        if: ${{ inputs.edition == 'supporter' }}
-        shell: pwsh
-        env:
-          SUPPORTER_OVERLAY_TOKEN: ${{ secrets.SUPPORTER_OVERLAY_TOKEN }}
-        run: |
-          if (-not $env:SUPPORTER_OVERLAY_TOKEN) {
-            throw "SUPPORTER_OVERLAY_TOKEN secret is required for edition=supporter to check out bwiemz/astra-navi-supporter."
-          }
-      - name: Checkout private Supporter overlay
-        if: ${{ inputs.edition == 'supporter' }}
-        uses: actions/checkout@v4
-        with:
-          repository: bwiemz/astra-navi-supporter
-          path: _supporter
-          token: ${{ secrets.SUPPORTER_OVERLAY_TOKEN }}
-          persist-credentials: false
-      - name: Apply Supporter overlay & clean staging directory
-        if: ${{ inputs.edition == 'supporter' }}
-        shell: pwsh
-        run: |
-          Copy-Item -Path "_supporter/overlay/*" -Destination "." -Recurse -Force
-          Remove-Item -Path "_supporter" -Recurse -Force
 
       - name: Detect Windows signing configuration
         id: signing_env
@@ -520,9 +465,8 @@ jobs:
       - name: Stage 1 - Package Windows unpacked app directory
         shell: pwsh
         env:
-          ASTRA_NAVI_EDITION: ${{ inputs.edition || 'community' }}
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
-        run: node scripts/package-release.ts --edition $env:ASTRA_NAVI_EDITION --platform win --stage unpacked
+        run: node scripts/package-release.ts --platform win --stage unpacked
 
       - name: Verify packaged win-hands.exe exists inside Stage 1 unpacked resources
         shell: pwsh
@@ -562,7 +506,6 @@ jobs:
       - name: Stage 2 - Package Windows NSIS & Portable installers from prepackaged dir
         shell: pwsh
         env:
-          ASTRA_NAVI_EDITION: ${{ inputs.edition || 'community' }}
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
           EFFECTIVE_PROVIDER: ${{ steps.signing_env.outputs.effective_mode }}
           AZURE_CODE_SIGNING_ENDPOINT: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
@@ -576,7 +519,7 @@ jobs:
             Remove-Item Env:AZURE_CODE_SIGNING_CERT_PROFILE -ErrorAction SilentlyContinue
             Remove-Item Env:AZURE_CODE_SIGNING_PUBLISHER -ErrorAction SilentlyContinue
           }
-          node scripts/package-release.ts --edition $env:ASTRA_NAVI_EDITION --platform win --stage installers
+          node scripts/package-release.ts --platform win --stage installers
 
       - name: Sign Stage 2 Windows installers (or enforce require_windows_signing)
         shell: pwsh
@@ -702,31 +645,6 @@ jobs:
       - run: npm run eval -- --fuzz
       - run: npm run eval -- --audit
 
-      - name: Verify Supporter overlay secret when building Supporter Edition
-        if: ${{ inputs.edition == 'supporter' }}
-        env:
-          SUPPORTER_OVERLAY_TOKEN: ${{ secrets.SUPPORTER_OVERLAY_TOKEN }}
-        run: |
-          if [[ -z "${SUPPORTER_OVERLAY_TOKEN}" ]]; then
-            echo "::error::SUPPORTER_OVERLAY_TOKEN secret is required for edition=supporter to check out bwiemz/astra-navi-supporter."
-            exit 1
-          fi
-
-      - name: Checkout private Supporter overlay
-        if: ${{ inputs.edition == 'supporter' }}
-        uses: actions/checkout@v4
-        with:
-          repository: bwiemz/astra-navi-supporter
-          path: _supporter
-          token: ${{ secrets.SUPPORTER_OVERLAY_TOKEN }}
-          persist-credentials: false
-
-      - name: Apply Supporter overlay & clean staging directory
-        if: ${{ inputs.edition == 'supporter' }}
-        run: |
-          cp -a _supporter/overlay/. .
-          rm -rf _supporter
-
       - name: Detect macOS Developer ID & notarization configuration
         id: mac_signing_env
         env:
@@ -772,7 +690,6 @@ jobs:
       - name: Sign darwin-hands & package macOS .app / .dmg / .zip (signed + notarized)
         if: steps.mac_signing_env.outputs.effective_mode == 'signed-notarized'
         env:
-          ASTRA_NAVI_EDITION: ${{ inputs.edition || 'community' }}
           TARGET_ARCH: ${{ matrix.arch }}
           CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
@@ -818,7 +735,7 @@ jobs:
             codesign --verify --strict --verbose=2 hands/darwin-hands-native/bin/darwin-hands
           fi
 
-          node scripts/package-release.ts --edition "${ASTRA_NAVI_EDITION}" --platform mac --arch "${TARGET_ARCH}" --checksums
+          node scripts/package-release.ts --platform mac --arch "${TARGET_ARCH}" --checksums
 
           # Verify packaged .app signature and stapled notarization ticket on .dmg.
           app_bundle="$(find dist -maxdepth 2 -name 'Astra Navi Desktop.app' | head -n 1)"
@@ -834,14 +751,13 @@ jobs:
       - name: Package macOS .app / .dmg / .zip (unsigned dry-run draft fallback)
         if: steps.mac_signing_env.outputs.effective_mode != 'signed-notarized'
         env:
-          ASTRA_NAVI_EDITION: ${{ inputs.edition || 'community' }}
           TARGET_ARCH: ${{ matrix.arch }}
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
           ASTRA_NAVI_MAC_UNSIGNED_DRAFT: "1"
         run: |
           set -euo pipefail
           echo "No macOS Developer ID / notarization secrets configured; building unsigned draft .dmg and .zip for ${TARGET_ARCH}."
-          node scripts/package-release.ts --edition "${ASTRA_NAVI_EDITION}" --platform mac --arch "${TARGET_ARCH}" --checksums
+          node scripts/package-release.ts --platform mac --arch "${TARGET_ARCH}" --checksums
 
       - name: Compute macOS SHA-256 checksums (${{ matrix.arch }})
         env:
@@ -897,7 +813,7 @@ jobs:
       - name: Consolidate artifacts & compute unified SHA256SUMS.txt
         run: |
           mkdir -p upload
-          find release-artifacts -type f \( -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' -o -name '*.exe' -o -name '*.dmg' -o -name '*.blockmap' -o -name '*.zip' -o -name '*.apk' -o -name 'edition-manifest.json' \) -exec cp -v {} upload/ \;
+          find release-artifacts -type f \( -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' -o -name '*.exe' -o -name '*.dmg' -o -name '*.blockmap' -o -name '*.zip' -o -name '*.apk' \) -exec cp -v {} upload/ \;
           (cd upload && sha256sum * > SHA256SUMS.txt)
       # The key goes from the secret to one file under runner.temp that only this user can
       # read, and nowhere else: it is never printed and never passed on a command line.

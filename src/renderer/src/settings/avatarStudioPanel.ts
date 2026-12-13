@@ -36,7 +36,7 @@ import {
  *
  * Security, VRAM & Open-Core Invariants:
  * - Strictly DOM-safe: `document.createElement` + `textContent` ONLY — ZERO raw HTML sinks.
- * - Open-Core §4: 100% MIT Community FREE — ZERO supporter/paywall gates!
+ * - Free for everyone (MIT): no paywall or edition gate.
  * - Single-Context VRAM Invariant (§3A): Opening Studio acquires `stageContextYield` so the
  *   main Stage yields its 3D WebGL/WebGPU context BEFORE Studio creates its 3D canvas, and
  *   closing/unmounting/errors ALWAYS restore main Stage 3D!

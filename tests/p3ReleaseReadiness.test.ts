@@ -106,23 +106,6 @@ async function makeTempRepo(): Promise<{
     'export const SEALED_FILES = [["sample-state", "sample"]] as const;\n',
     "utf8",
   );
-  await writeFile(
-    join(root, "src", "shared", "edition.ts"),
-    [
-      "export function editionFeatures() {",
-      "  return {",
-      "    coreRuntime: true,",
-      "    securityGating: true,",
-      "    defaultAstraAvatar: true,",
-      "    byoMmdImport: true,",
-      "    offlineEvalSuite: true,",
-      "    localLoraTrainer: true,",
-      "    mobileStation: true,",
-      "  };",
-      "}",
-    ].join("\n"),
-    "utf8",
-  );
 
   // Create 7 properly signed synthetic plugins
   for (let i = 1; i <= 7; i += 1) {
@@ -198,7 +181,7 @@ describe("Phase 3 Track 3 (T-3a): Zero-Network Release-Readiness Guardrails", ()
     expect(configured.macHooks.notarizeApiKey).toBe(true);
   });
 
-  it("fails closed on every single release-readiness regression (signing, Playwright, preload chunks, plugin tamper, registry drift, supporter paywall)", async () => {
+  it("fails closed on every single release-readiness regression (signing, Playwright, preload chunks, plugin tamper, registry drift, paid-edition gate)", async () => {
     const { root } = await makeTempRepo();
 
     // Baseline synthetic repo passes 7/7 (doc-counts skip-passes without README/CLAIMS)
@@ -258,7 +241,7 @@ describe("Phase 3 Track 3 (T-3a): Zero-Network Release-Readiness Guardrails", ()
       false,
     );
 
-    // 7. Supporter paywall gate in src/core -> fails open-core-boundary
+    // 7. A paid-edition gate in src/ -> fails open-core-boundary
     await writeFile(
       join(root, "src", "core", "paywallViolation.ts"),
       'export function gate(edition: string) { return edition === "supporter"; }\n',

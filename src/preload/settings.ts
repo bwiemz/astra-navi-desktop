@@ -58,7 +58,7 @@ import type {
   HardwareRecommendProfileRequest,
   HardwareRecommendProfileResponse,
 } from "../shared/customBrainIpc.ts";
-import type { UpdateCheckResult } from "../shared/edition.ts";
+import type { UpdateCheckResult } from "../shared/distribution.ts";
 import type {
   McpDirectoryApproveAndInstallRequest,
   McpDirectoryApproveAndInstallResponse,
