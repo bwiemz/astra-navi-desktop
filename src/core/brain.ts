@@ -130,6 +130,7 @@ import {
   ToolLoopGuard,
 } from "./grammarGuard.ts";
 import {
+  BUDGET_WRAP_UP_PROMPT,
   budgetKindOf,
   createTurnBudget,
   type TurnBudget,
@@ -420,6 +421,8 @@ interface QueuedMessage {
   emptyRetry?: boolean;
   /** True when the original empty user turn already succeeded with a tool call. */
   emptyRetryHadTools?: boolean;
+  /** The one tool-free answer a turn gets after its time budget stopped it. */
+  wrapUp?: boolean;
   /** True when queued automatically after a productive turn hit the per-segment step ceiling. */
   continuation?: boolean;
   /** 1-based auto-continuation segment index (`1..maxAutoContinuations`). */
@@ -700,6 +703,15 @@ function splitHistoryExchanges(items: readonly ChatHistoryItem[]): {
     }
   }
   return { leading, exchanges };
+}
+
+/** Whether this message's turn is offered no tools: an event being told, a retry that already used tools, a wrap-up. */
+function offersNoTools(message: QueuedMessage): boolean {
+  return (
+    (message.event && !message.correction) ||
+    (message.emptyRetry === true && message.emptyRetryHadTools === true) ||
+    message.wrapUp === true
+  );
 }
 
 /** True for built-in tools eligible for monotonically additive prefix pinning (strictly excludes `mcp:*`, `plugin:*`, `skill:*`, `workflow:*`). */
@@ -2301,8 +2313,7 @@ export class Brain {
         antiCheatLockedNow;
       let assertOffMachineClipboardAllowed: ((sanitizedText: string) => Promise<void>) | null = null;
       const buildBuiltInTools = (host: ToolHost): ChatSessionModelFunctions =>
-        (message.event && !message.correction) ||
-        (message.emptyRetry === true && message.emptyRetryHadTools === true)
+        offersNoTools(message)
           ? {}
           : adaptBuiltInToolsForAddress(
               {
@@ -2741,8 +2752,7 @@ export class Brain {
       // cannot be carried out. A correction is the exception: it exists to make her act.
       const builtInUsual = buildBuiltInTools(host);
       const usual: ChatSessionModelFunctions =
-        (message.event && !message.correction) ||
-        (message.emptyRetry === true && message.emptyRetryHadTools === true)
+        offersNoTools(message)
           ? {}
           : {
               ...builtInUsual,
@@ -3145,6 +3155,14 @@ export class Brain {
       const promptController = new AbortController();
       if (signal.aborted) promptController.abort();
       else signal.addEventListener("abort", () => promptController.abort(), { once: true });
+      // A call past the budget that comes after the decline ends the prompt, never the turn:
+      // what she has said so far stays, and she answers once more, with no tools.
+      const budget = this.turnBudget;
+      const budgetStop = { ended: false };
+      const stopListener = budget?.onStop(() => {
+        budgetStop.ended = true;
+        promptController.abort();
+      });
       const promptBegan = Date.now();
       let receivedTextChunk = false;
       let receivedResponseChunk = false;
@@ -3206,7 +3224,7 @@ export class Brain {
           this.openReply();
           this.moodStream.push(chunk);
         },
-      });
+      }).finally(() => stopListener?.());
       const promptWallMs = Date.now() - promptBegan;
       // What she wrote after her last tool call is still being held back, in case it
       // was thinking that slipped out. She has finished: let it go now, so that the
@@ -3302,12 +3320,29 @@ export class Brain {
           deps.emit({ type: "caution", message: decision.cautionNotice });
         }
       }
+      const hasVisibleNonStreamReturn =
+        !receivedTextChunk &&
+        typeof rawPromptReturn === "string" &&
+        stripThinkingBlocks(rawPromptReturn)
+          .replace(/\[\[\s*[a-z]{3,14}\s*\]\]/gi, " ")
+          .trim().length > 0;
+      // Out of time: a stopped prompt, or a declined call answered with nothing, gets one
+      // tool-free answer. It takes the place of the empty-reply retry and carries whatever
+      // follow-through wanted said, so there is one more turn and not two.
+      const wrapUp =
+        !signal.aborted &&
+        !message.wrapUp &&
+        (budgetStop.ended ||
+          (budget?.isStopped() === true && !this.replyHasText && !hasVisibleNonStreamReturn));
+      const foldedCorrections: string[] = [];
       for (const followUp of followUps) {
         this.tracedChecks.push({ found: followUp.found, did: followUp.did });
         if (followUp.notice !== undefined) {
           deps.emit({ type: "caution", message: followUp.notice });
         }
-        if (followUp.correction) {
+        if (followUp.correction && wrapUp) {
+          foldedCorrections.push(followUp.correction.text);
+        } else if (followUp.correction) {
           // Part of the same message: it runs under the message's task (so stopping the task
           // drops it), and the message's ticket settles only once the correction is done.
           // It keeps the message's one-off model, consent and dry-run choice, so the
@@ -3333,6 +3368,26 @@ export class Brain {
           });
         }
       }
+      if (wrapUp) {
+        this.backlog.unshift({
+          text: [...foldedCorrections, BUDGET_WRAP_UP_PROMPT].join("\n\n"),
+          spoken: message.spoken,
+          event: true,
+          correction: true,
+          wrapUp: true,
+          ...(message.taskId !== undefined ? { taskId: message.taskId } : {}),
+          ...(message.ticket ? { ticket: message.ticket } : {}),
+          ...(message.modelOverride ? { modelOverride: message.modelOverride } : {}),
+          ...(message.cloudConsent !== undefined ? { cloudConsent: message.cloudConsent } : {}),
+          ...(message.cloudConsentTarget !== undefined
+            ? { cloudConsentTarget: message.cloudConsentTarget }
+            : {}),
+          ...(message.allowHistoryTransfer !== undefined
+            ? { allowHistoryTransfer: message.allowHistoryTransfer }
+            : {}),
+          ...(message.dryRun !== undefined ? { dryRun: message.dryRun } : {}),
+        });
+      }
       // An event she said nothing readable about (only tool markup, say) must still reach
       // the user: a reminder may not vanish because of how she worded it.
       if (!signal.aborted && message.event && !message.correction) {
@@ -3344,13 +3399,8 @@ export class Brain {
       // P4-1 (3): Bounded 1-shot empty-reply recovery for normal user turns (fixes empty
       // outputs after thinking budget exhaustion or post-tool empty completions without
       // infinite retry loops). Non-streaming test stubs returning visible text are ignored.
-      const hasVisibleNonStreamReturn =
-        !receivedTextChunk &&
-        typeof rawPromptReturn === "string" &&
-        stripThinkingBlocks(rawPromptReturn)
-          .replace(/\[\[\s*[a-z]{3,14}\s*\]\]/gi, " ")
-          .trim().length > 0;
       if (
+        !wrapUp &&
         !signal.aborted &&
         !message.event &&
         !message.correction &&
@@ -3407,6 +3457,7 @@ export class Brain {
           (waiting) => waiting.ticket !== undefined && waiting.ticket === message.ticket,
         );
       if (
+        !budget?.isStopped() &&
         shouldAutoContinueStepLimitedTurn({
           aborted: signal.aborted,
           spoken: message.spoken,
