@@ -158,6 +158,11 @@ interface WaitForDaemonReadyOptions {
  * one (see `daemonAddressFor`) and its token can be read, and returns the token. On POSIX
  * the socket file and the token must also have mode 0o600 first; on Windows there is no
  * socket file to look at (the pipe is not one) and no POSIX mode to read.
+ *
+ * A daemon takes connections and writes its token a few steps before its start() is over, and
+ * until then answers `health` with `ok: false`. For one started in this process the caller has
+ * already awaited start(); for a subprocess the sign is the "AstraDaemon listening on" line
+ * the CLI prints once start() has returned (`isListeningLineSeen`), so that is waited for too.
  */
 export async function waitForDaemonReady(
   socketPath: string,
@@ -185,7 +190,7 @@ export async function waitForDaemonReady(
         ]);
         modesSettled = sockMode === 0o600 && tokMode === 0o600;
       }
-      const readySignal = !options.isSubprocess || listeningReady || modesSettled;
+      const readySignal = !options.isSubprocess || listeningReady;
       if (readySignal && modesSettled && (await tryConnectSocket(address.connectTo))) {
         const token = (await readFile(tokenPath, "utf8")).trim();
         if (token.length > 0) return token;
@@ -194,8 +199,12 @@ export async function waitForDaemonReady(
     await new Promise((r) => setTimeout(r, 50));
   }
   const stderrText = options.getStderr?.().trim() ?? "";
+  const lineNote =
+    options.isSubprocess && !(options.isListeningLineSeen?.() ?? false)
+      ? "; listening line not seen"
+      : "";
   throw new Error(
-    `Timed out after ${timeoutMs}ms waiting for AstraDaemon socket (${address.connectTo}) and token (${tokenPath}).${stderrText ? ` stderr: ${stderrText}` : ""}`,
+    `Timed out after ${timeoutMs}ms waiting for AstraDaemon socket (${address.connectTo}) and token (${tokenPath})${lineNote}.${stderrText ? ` stderr: ${stderrText}` : ""}`,
   );
 }
 
