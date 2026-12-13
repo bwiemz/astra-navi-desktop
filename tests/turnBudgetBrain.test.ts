@@ -38,6 +38,16 @@ interface Audited {
   outcome: string;
 }
 
+/** What each brain made in the running test emitted, and what its scripts threw. */
+const watched: { events: BrainEvent[]; thrown: unknown[] }[] = [];
+afterEach(() => {
+  // A failed expect inside a script is caught by the turn it ran in, and only shows here.
+  for (const { events, thrown } of watched.splice(0)) {
+    expect(thrown).toEqual([]);
+    expect(events.filter((event) => event.type === "error")).toEqual([]);
+  }
+});
+
 /** A brain whose model says whatever the test scripts, and whose clock the test holds. */
 async function rig(
   dir: string,
@@ -61,12 +71,15 @@ async function rig(
   const traces: TurnTrace[] = [];
   const hosts: ToolHost[] = [];
   const clock = { t: 1_000 };
+  const thrown: unknown[] = [];
+  watched.push({ events, thrown });
   const script: { reply(prompt: Prompted, turn: number): Promise<void> | void } = {
     reply: () => undefined,
   };
   // As node-llama-cpp's LlamaChatSession (3.22.3) does when the signal is aborted inside a
   // function handler with stopOnAbortSignal: the call's result is dropped, the prompt
   // resolves with the partial text, and nothing throws (LlamaChatSession.js:206-259).
+  // Without stopOnAbortSignal it throws instead, and so does this.
   const session = {
     prompt: async (
       text: string,
@@ -74,6 +87,7 @@ async function rig(
         functions: Prompted["functions"];
         onTextChunk(chunk: string): void;
         signal: AbortSignal;
+        stopOnAbortSignal?: boolean;
       },
     ): Promise<string> => {
       const functions: Prompted["functions"] = {};
@@ -81,7 +95,10 @@ async function rig(
         functions[name] = {
           handler: async (input) => {
             const result = await found.handler(input);
-            if (options.signal.aborted) throw new PromptStopped();
+            if (options.signal.aborted) {
+              if (options.stopOnAbortSignal !== true) throw new Error("The prompt was aborted.");
+              throw new PromptStopped();
+            }
             return result;
           },
         };
@@ -97,7 +114,10 @@ async function rig(
       try {
         await script.reply(prompt, prompts.length);
       } catch (error) {
-        if (!(error instanceof PromptStopped)) throw error;
+        if (!(error instanceof PromptStopped)) {
+          thrown.push(error);
+          throw error;
+        }
       }
       return "";
     },
