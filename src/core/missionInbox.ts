@@ -1693,29 +1693,39 @@ export class MissionInboxStore {
   /** Mirrors an open `ApprovalDesk` approval card into the unified Mission Inbox. */
   async syncFromApprovalCard(card: ApprovalCard): Promise<void> {
     const taskId = `mission:${card.missionId}`;
-    const existing = this.findItem(taskId);
-    if (!existing) {
-      await this.upsertTask({
-        taskId,
-        missionId: card.missionId,
-        title: card.mission,
-        summary: `${card.title} on ${card.where}`,
-        status: "waiting_decision",
-        progress: `Step ${card.step}/${card.steps}`,
-        source: "mission",
-      });
+    // Both changes are made before anything is awaited (each method changes the inbox before
+    // its save). The daemon neither waits for this nor for the `clearDecision` that follows
+    // an answer, and a phone can answer while the task's save is still under way. Awaiting
+    // that save first let the clear find no question, then put up the question already
+    // answered, and queue its save after a `flush()` had returned.
+    const saves: Promise<unknown>[] = [];
+    if (!this.findItem(taskId)) {
+      saves.push(
+        this.upsertTask({
+          taskId,
+          missionId: card.missionId,
+          title: card.mission,
+          summary: `${card.title} on ${card.where}`,
+          status: "waiting_decision",
+          progress: `Step ${card.step}/${card.steps}`,
+          source: "mission",
+        }),
+      );
     }
-    await this.setNextDecision({
-      taskId,
-      id: `approval:${card.id}`,
-      kind: "approval",
-      prompt: `Allow step ${card.step}/${card.steps} ("${card.title}") on ${card.where}? ${card.reason}`,
-      options: ["Allow", "Deny"],
-      approvalId: card.id,
-      // A sensitive card is the PC's alone to answer; the decision says so on every surface.
-      ...(card.sensitive === true ? { sensitive: true, pcOnly: true } : {}),
-      createdAt: card.askedAt,
-    });
+    saves.push(
+      this.setNextDecision({
+        taskId,
+        id: `approval:${card.id}`,
+        kind: "approval",
+        prompt: `Allow step ${card.step}/${card.steps} ("${card.title}") on ${card.where}? ${card.reason}`,
+        options: ["Allow", "Deny"],
+        approvalId: card.id,
+        // A sensitive card is the PC's alone to answer; the decision says so on every surface.
+        ...(card.sensitive === true ? { sensitive: true, pcOnly: true } : {}),
+        createdAt: card.askedAt,
+      }),
+    );
+    await Promise.all(saves);
   }
 
   /** Expires any pending hybrid recovery proposals for a mission (e.g. on cancel, resume, or rollback). */
