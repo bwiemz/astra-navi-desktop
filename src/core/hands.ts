@@ -1,4 +1,9 @@
-import { execFile, execFileSync, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import {
+  execFile,
+  execFileSync,
+  spawn,
+  type ChildProcessWithoutNullStreams,
+} from "node:child_process";
 import { accessSync, constants, existsSync } from "node:fs";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -145,6 +150,8 @@ export interface ControlList {
   text: string[];
   /** The window accessible's own SCREEN origin as the helper reported it. */
   frame?: { x: number; y: number };
+  /** The application's toolkit as the helper reported it (e.g. GTK 4.24.2). */
+  toolkit?: { name: string; version: string };
 }
 
 /** What the window manager says about the window in front, each time it changes. */
@@ -257,6 +264,15 @@ export function readFrameOrigin(value: unknown): { x: number; y: number } | unde
   if (typeof x !== "number" || typeof y !== "number") return undefined;
   if (!Number.isFinite(x) || !Number.isFinite(y)) return undefined;
   return { x, y };
+}
+
+/** The application's toolkit as a helper reports it; both fields must be non-empty strings. */
+export function readToolkit(value: unknown): { name: string; version: string } | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const { name, version } = value as Record<string, unknown>;
+  if (typeof name !== "string" || typeof version !== "string") return undefined;
+  if (name === "" || version === "") return undefined;
+  return { name, version };
 }
 
 function controlsIn(value: unknown): Control[] {
@@ -521,7 +537,8 @@ export class Hands {
       const controlsImplemented = answer["controlsImplemented"] === true;
       const controls = controlsImplemented && answer["controls"] === true;
       const uinputSupported = answer["uinputSupported"] === true;
-      const input = answer["input"] === true && (uinputSupported || probe.hasXdotool || probe.hasWtype);
+      const input =
+        answer["input"] === true && (uinputSupported || probe.hasXdotool || probe.hasWtype);
       return {
         controls,
         controlsProblem: controls
@@ -559,6 +576,7 @@ export class Hands {
     }
     const answer = await this.ask("controls", { ...target, name: words });
     const frame = readFrameOrigin(answer["frame"]);
+    const toolkit = readToolkit(answer["toolkit"]);
     return {
       window: typeof answer["window"] === "string" ? answer["window"] : "",
       controls: controlsIn(answer["controls"]),
@@ -567,6 +585,7 @@ export class Hands {
         ? answer["text"].filter((line): line is string => typeof line === "string")
         : [],
       ...(frame ? { frame } : {}),
+      ...(toolkit ? { toolkit } : {}),
     };
   }
 

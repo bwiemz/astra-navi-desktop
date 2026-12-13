@@ -7,12 +7,7 @@ import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-  HandsRefusal,
-  NoSuchControl,
-  SeveralControls,
-  type Hands,
-} from "../src/core/hands.ts";
+import { HandsRefusal, NoSuchControl, SeveralControls, type Hands } from "../src/core/hands.ts";
 import { LinuxPlatformAdapter } from "../src/core/platform/linux.ts";
 import { MacOsPlatformAdapter, parseMacOsWindowsObject } from "../src/core/platform/macos.ts";
 import {
@@ -158,9 +153,18 @@ describe("Phase 5 P5-3b: Native Rust Linux AT-SPI2 D-Bus helper & Wayland polish
     const cargoToml = readFileSync(join(ROOT, "hands", "linux-hands-native", "Cargo.toml"), "utf8");
     expect(cargoToml).toMatch(/\[dependencies\]\s*\n\s*\[profile\.release\]/);
 
-    const atspiRs = readFileSync(join(ROOT, "hands", "linux-hands-native", "src", "atspi.rs"), "utf8");
-    const mainRs = readFileSync(join(ROOT, "hands", "linux-hands-native", "src", "main.rs"), "utf8");
-    const subRs = readFileSync(join(ROOT, "hands", "linux-hands-native", "src", "substrate.rs"), "utf8");
+    const atspiRs = readFileSync(
+      join(ROOT, "hands", "linux-hands-native", "src", "atspi.rs"),
+      "utf8",
+    );
+    const mainRs = readFileSync(
+      join(ROOT, "hands", "linux-hands-native", "src", "main.rs"),
+      "utf8",
+    );
+    const subRs = readFileSync(
+      join(ROOT, "hands", "linux-hands-native", "src", "substrate.rs"),
+      "utf8",
+    );
 
     // AT-SPI2 D-Bus discovery, bounded DFS limits, actions & editable text
     expect(atspiRs).toContain("org.a11y.Bus");
@@ -301,7 +305,10 @@ describe("Phase 5 P5-3b: LinuxPlatformAdapter native-first AT-SPI2 routing & Pyt
               error: `SEVERAL ${JSON.stringify([{ n: 1, kind: "button", name: "Dup" }])}`,
             };
           }
-          return { ok: true, result: { kind: "button", name: String(params["name"] ?? ""), on: false } };
+          return {
+            ok: true,
+            result: { kind: "button", name: String(params["name"] ?? ""), on: false },
+          };
         }
         if (method === "fill") {
           if (simulateRefusal) {
@@ -327,7 +334,10 @@ describe("Phase 5 P5-3b: LinuxPlatformAdapter native-first AT-SPI2 routing & Pyt
         text: [],
       })),
       press: vi.fn(async () => ({ kind: "button", name: "PySave" })),
-      fill: vi.fn(async (_t: unknown, _c: unknown, text: string) => ({ field: "PyField", now: text })),
+      fill: vi.fn(async (_t: unknown, _c: unknown, text: string) => ({
+        field: "PyField",
+        now: text,
+      })),
       rest: vi.fn(async () => undefined),
       dispose: vi.fn(async () => undefined),
     } as unknown as Hands;
@@ -349,7 +359,11 @@ describe("Phase 5 P5-3b: LinuxPlatformAdapter native-first AT-SPI2 routing & Pyt
       expect(list.frame).toEqual({ x: 0, y: 0 });
       expect(list.controls).toHaveLength(3);
       expect(list.controls[1]).toEqual({ n: 2, kind: "password field", name: "[REDACTED]" });
-      expect(list.controls[2]).toMatchObject({ name: "Document Title", value: "draft.md", focused: true });
+      expect(list.controls[2]).toMatchObject({
+        name: "Document Title",
+        value: "draft.md",
+        focused: true,
+      });
 
       const pressed = await adapter.accessibilityTree.press(
         { pid: 4242, title: "Editor" },
@@ -437,6 +451,113 @@ describe("Wayland: LinuxPlatformAdapter puts native and Python-fallback control 
     name: "Save",
     rect: { x: 10, y: 20, width: 80, height: 30 },
   };
+
+  it("leaves positions out for GTK 4 on the native path, without asking for the layout", async () => {
+    const sup = createMockAnhfSupervisor(
+      "linux",
+      "/opt/astra/hands/linux-hands",
+      (method) =>
+        method === "controls"
+          ? {
+              ok: true,
+              result: {
+                window: "Editor",
+                controls: [save],
+                more: 0,
+                text: [],
+                frame: { x: 0, y: 0 },
+                toolkit: { name: "GTK", version: "4.24.2" },
+              },
+            }
+          : { ok: true, result: {} },
+      [],
+    );
+    const getDesktopLayout = vi.fn(async () => ({ windows: [kcalc], width: 1920, height: 1080 }));
+    const adapter = new LinuxPlatformAdapter({
+      scriptDir: "/tmp/s",
+      nativeSubstrate: sup,
+      env: { WAYLAND_DISPLAY: "wayland-0" },
+      getDesktopLayout,
+    });
+    try {
+      const out = await adapter.accessibilityTree.controls({ pid: 4242, title: "Editor" });
+      expect(out.toolkit).toEqual({ name: "GTK", version: "4.24.2" });
+      expect(out.controls).toHaveLength(1);
+      expect("rect" in (out.controls[0] ?? {})).toBe(false);
+      expect(getDesktopLayout).not.toHaveBeenCalled();
+    } finally {
+      adapter.dispose();
+      sup.dispose();
+    }
+  });
+
+  it("leaves positions out for GTK 4 through the Python fallback too", async () => {
+    const python = {
+      hasAntiCheatGuard: () => false,
+      setAntiCheatGuard: () => undefined,
+      controls: vi.fn(async () => ({
+        window: "Editor",
+        controls: [{ ...save }],
+        more: 0,
+        text: [],
+        frame: { x: 0, y: 0 },
+        toolkit: { name: "GTK", version: "4.24.2" },
+      })),
+      dispose: vi.fn(async () => undefined),
+    } as unknown as Hands;
+    const getDesktopLayout = vi.fn(async () => ({ windows: [kcalc], width: 1920, height: 1080 }));
+    const adapter = new LinuxPlatformAdapter({
+      scriptDir: "/tmp/s",
+      hands: python,
+      nativeHandsBinaryPath: null,
+      env: { WAYLAND_DISPLAY: "wayland-0" },
+      getDesktopLayout,
+    });
+    try {
+      const out = await adapter.accessibilityTree.controls({ pid: 4242, title: "Editor" });
+      expect("rect" in (out.controls[0] ?? {})).toBe(false);
+      expect(getDesktopLayout).not.toHaveBeenCalled();
+    } finally {
+      adapter.dispose();
+    }
+  });
+
+  it("leaves an XWayland native list alone without asking for the layout, and still converts Qt", async () => {
+    let frame = { x: 480, y: 224 };
+    let toolkit = { name: "Qt", version: "6.12.1" };
+    const sup = createMockAnhfSupervisor(
+      "linux",
+      "/opt/astra/hands/linux-hands",
+      (method) =>
+        method === "controls"
+          ? {
+              ok: true,
+              result: { window: "Editor", controls: [save], more: 0, text: [], frame, toolkit },
+            }
+          : { ok: true, result: {} },
+      [],
+    );
+    const getDesktopLayout = vi.fn(async () => ({ windows: [kcalc], width: 1920, height: 1080 }));
+    const adapter = new LinuxPlatformAdapter({
+      scriptDir: "/tmp/s",
+      nativeSubstrate: sup,
+      env: { WAYLAND_DISPLAY: "wayland-0" },
+      getDesktopLayout,
+    });
+    try {
+      const target = { pid: 4242, title: "Editor" };
+      const xway = await adapter.accessibilityTree.controls(target);
+      expect(xway.controls[0]?.rect).toEqual(save.rect);
+      expect(getDesktopLayout).not.toHaveBeenCalled();
+      frame = { x: 0, y: 0 };
+      toolkit = { name: "Qt", version: "6.12.1" };
+      const qt = await adapter.accessibilityTree.controls(target);
+      expect(qt.controls[0]?.rect).toEqual({ x: 490, y: 244, width: 80, height: 30 });
+    } finally {
+      adapter.dispose();
+      sup.dispose();
+    }
+  });
 
   it("converts the native result, and the Python fallback result exactly once", async () => {
     let unavailable = false;
@@ -571,7 +692,10 @@ describe("Phase 5 P5-3b: MacOsPlatformAdapter persistent darwin-hands ANHF routi
           if (refuseSecure) {
             return { ok: false, error: "Refused AXSecureTextField control." };
           }
-          return { ok: true, result: { kind: "button", name: String(params["name"] ?? ""), on: true } };
+          return {
+            ok: true,
+            result: { kind: "button", name: String(params["name"] ?? ""), on: true },
+          };
         }
         if (method === "fill") {
           if (refuseSecure) {
@@ -631,7 +755,13 @@ describe("Phase 5 P5-3b: MacOsPlatformAdapter persistent darwin-hands ANHF routi
           },
         ],
       });
-      expect(parsedObj.windows[0]).toMatchObject({ x: 5, y: 10, width: 500, height: 400, active: true });
+      expect(parsedObj.windows[0]).toMatchObject({
+        x: 5,
+        y: 10,
+        width: 500,
+        height: 400,
+        active: true,
+      });
 
       // 2) controls via ANHF (defense-in-depth drops AXSecureTextField!)
       const ctrlList = await adapter.accessibilityTree.controls({ pid: 77, title: "Xcode" });
@@ -805,7 +935,9 @@ describe("Phase 5 P5-3b: Swift 6 / macOS 15 SDK contract & AXSecureTextField fai
     expect(swift).toContain("CGGetActiveDisplayList(");
     expect(swift).toContain("CGDisplayBounds(");
     expect(swift).toContain("AXUIElementCopyAttributeValue(");
-    expect(swift).toContain("AXUIElementPerformAction(resolved.element, kAXPressAction as CFString)");
+    expect(swift).toContain(
+      "AXUIElementPerformAction(resolved.element, kAXPressAction as CFString)",
+    );
     expect(swift).toContain("AXUIElementIsAttributeSettable(");
     expect(swift).toContain("var settable: DarwinBoolean = false");
     expect(swift).toContain("AXUIElementSetAttributeValue(");
@@ -820,7 +952,10 @@ describe("Phase 5 P5-3b: Swift 6 / macOS 15 SDK contract & AXSecureTextField fai
 
     // FAIL-CLOSED ORDERING 1: traverseNodes checks isSecureAxRole BEFORE reader.title/description/value
     const traverseStart = swift.indexOf("public static func traverseNodes");
-    const traverseSecureIdx = swift.indexOf("isSecureAxRole(role: role, subrole: subrole)", traverseStart);
+    const traverseSecureIdx = swift.indexOf(
+      "isSecureAxRole(role: role, subrole: subrole)",
+      traverseStart,
+    );
     const traverseTitleIdx = swift.indexOf("reader.title(current.node)", traverseStart);
     const traverseDescIdx = swift.indexOf("reader.description(current.node)", traverseStart);
     const traverseValueIdx = swift.indexOf("reader.value(current.node)", traverseStart);
@@ -832,14 +967,20 @@ describe("Phase 5 P5-3b: Swift 6 / macOS 15 SDK contract & AXSecureTextField fai
 
     // FAIL-CLOSED ORDERING 2: pressControl checks isSecureAxRole BEFORE AXUIElementPerformAction
     const pressStart = swift.indexOf("public static func pressControl");
-    const pressSecureIdx = swift.indexOf("isSecureAxRole(role: liveRole, subrole: liveSubrole)", pressStart);
+    const pressSecureIdx = swift.indexOf(
+      "isSecureAxRole(role: liveRole, subrole: liveSubrole)",
+      pressStart,
+    );
     const pressActionIdx = swift.indexOf("AXUIElementPerformAction(", pressStart);
     expect(pressSecureIdx).toBeGreaterThan(pressStart);
     expect(pressSecureIdx).toBeLessThan(pressActionIdx);
 
     // FAIL-CLOSED ORDERING 3: fillControl checks isSecureAxRole BEFORE AXUIElementSetAttributeValue
     const fillStart = swift.indexOf("public static func fillControl");
-    const fillSecureIdx = swift.indexOf("isSecureAxRole(role: liveRole, subrole: liveSubrole)", fillStart);
+    const fillSecureIdx = swift.indexOf(
+      "isSecureAxRole(role: liveRole, subrole: liveSubrole)",
+      fillStart,
+    );
     const fillSetIdx = swift.indexOf("AXUIElementSetAttributeValue(", fillStart);
     expect(fillSecureIdx).toBeGreaterThan(fillStart);
     expect(fillSecureIdx).toBeLessThan(fillSetIdx);
@@ -875,9 +1016,13 @@ describe("Phase 5 P5-3b: Swift 6 / macOS 15 SDK contract & AXSecureTextField fai
     expect(main.indexOf('case "serve":')).toBeGreaterThan(dyldIdx);
 
     // Swift XCTest coverage
-    expect(swiftTests).toContain("testMacAccessibilityPasswordRedactionNeverReadsTitleDescriptionOrValue");
+    expect(swiftTests).toContain(
+      "testMacAccessibilityPasswordRedactionNeverReadsTitleDescriptionOrValue",
+    );
     expect(swiftTests).toContain("testMacAccessibilityBoundedDfsLimitsDepthAndElements");
-    expect(swiftTests).toContain("testMacAccessibilityLayoutPrivacyRedactionAndKeyPointerValidation");
+    expect(swiftTests).toContain(
+      "testMacAccessibilityLayoutPrivacyRedactionAndKeyPointerValidation",
+    );
     expect(swiftTests).toContain("testServerAccessibilityAndInputRpcsDispatchAndUnescapedJson");
   });
 });

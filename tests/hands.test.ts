@@ -245,6 +245,36 @@ describe("her hands' helper", () => {
     await hands.dispose();
   });
 
+  it("keeps the toolkit the helper names, and drops one that is malformed", async () => {
+    const { hands, current } = setup();
+    const listing = hands.controls(TARGET, "");
+    await flush();
+    current().say({
+      id: current().last()["id"],
+      ok: true,
+      window: "w",
+      controls: [],
+      more: 0,
+      text: [],
+      toolkit: { name: "GTK", version: "4.24.2" },
+    });
+    expect((await listing).toolkit).toEqual({ name: "GTK", version: "4.24.2" });
+    const second = hands.controls(TARGET, "");
+    await flush();
+    current().say({
+      id: current().last()["id"],
+      ok: true,
+      window: "w",
+      controls: [],
+      more: 0,
+      text: [],
+      toolkit: { name: 3, version: "1" },
+    });
+    const list = await second;
+    expect("toolkit" in list).toBe(false);
+    await hands.dispose();
+  });
+
   it("reads back what a field holds after filling it", async () => {
     const { hands, current } = setup();
     const filling = hands.fill(TARGET, { name: "Name" }, "Bo");

@@ -4,6 +4,9 @@ import {
   controlsToScreen,
   findLayoutWindow,
   isWaylandSession,
+  mayBeWindowRelative,
+  positionsUntrustworthy,
+  withoutPositions,
 } from "../src/core/a11yScreenRects.ts";
 import type { DesktopLayout, WindowDetail } from "../src/core/desktop.ts";
 import type { ControlList, Hands } from "../src/core/hands.ts";
@@ -105,6 +108,56 @@ describe("controlsToScreen idempotence", () => {
     expect(twice.controls[0]?.rect).toEqual(once.controls[0]?.rect);
     expect(once.controls[0]?.rect?.x).toBe(696);
   });
+  it("keeps the client origin unrounded, so a fractional origin is a no-op the second time", () => {
+    const origin = { x: 1.2, y: 0 };
+    const once = controlsToScreen(rel, origin, true);
+    expect(once.frame).toEqual(origin);
+    const twice = controlsToScreen(once, origin, true);
+    expect(twice.controls[0]?.rect).toEqual(once.controls[0]?.rect);
+  });
+});
+
+describe("positionsUntrustworthy", () => {
+  const withToolkit = (name: string, version: string): ControlList => ({
+    ...rel,
+    toolkit: { name, version },
+  });
+  it("is true only for GTK 4 or newer on Wayland", () => {
+    expect(positionsUntrustworthy(withToolkit("GTK", "4.24.2"), true)).toBe(true);
+    expect(positionsUntrustworthy(withToolkit("gtk", "4"), true)).toBe(true);
+    expect(positionsUntrustworthy(withToolkit("GTK", "3.24.43"), true)).toBe(false);
+    expect(positionsUntrustworthy(withToolkit("Qt", "6.12.1"), true)).toBe(false);
+    expect(positionsUntrustworthy(withToolkit("GTK", "4.24.2"), false)).toBe(false);
+    expect(positionsUntrustworthy(rel, true)).toBe(false);
+    expect(positionsUntrustworthy(withToolkit("GTK", ""), true)).toBe(false);
+    expect(positionsUntrustworthy(withToolkit("GTK", "abc"), true)).toBe(false);
+  });
+});
+
+describe("withoutPositions", () => {
+  it("removes every rect, keeps the rest, and never mutates", () => {
+    const out = withoutPositions(rel);
+    expect(out.controls.some((c) => "rect" in c)).toBe(false);
+    expect(out.controls.map((c) => c.name)).toEqual(["Six", "NoRect"]);
+    expect(out.frame).toEqual({ x: 0, y: 0 });
+    expect(out.window).toBe("KCalc");
+    expect(rel.controls[0]?.rect).toEqual({ x: 216, y: 274, width: 99, height: 55 });
+  });
+  it("returns the input itself when nothing has a rect", () => {
+    const bare: ControlList = { ...rel, controls: [{ n: 1, kind: "button", name: "A" }] };
+    expect(withoutPositions(bare)).toBe(bare);
+  });
+});
+
+describe("mayBeWindowRelative", () => {
+  it("needs a frame at the origin and at least one rect", () => {
+    expect(mayBeWindowRelative(rel)).toBe(true);
+    expect(mayBeWindowRelative({ ...rel, frame: { x: 480, y: 224 } })).toBe(false);
+    expect(mayBeWindowRelative({ ...rel, frame: undefined })).toBe(false);
+    expect(mayBeWindowRelative({ ...rel, controls: [{ n: 1, kind: "button", name: "A" }] })).toBe(
+      false,
+    );
+  });
 });
 
 describe("LinuxPlatformAdapter accessibilityTree.controls on Wayland (Python path)", () => {
@@ -204,5 +257,28 @@ describe("LinuxPlatformAdapter accessibilityTree.controls on Wayland (Python pat
     const { adapter } = build(listFor({ x: 0, y: 0 }, false), wayland, layout);
     await adapter.accessibilityTree.controls(target);
     expect(layout).not.toHaveBeenCalled();
+  });
+
+  const gtk4 = { name: "GTK", version: "4.24.2" };
+  it("leaves positions out for GTK 4, without asking for the layout", async () => {
+    const layout = vi.fn(one);
+    const { adapter } = build({ ...listFor({ x: 0, y: 0 }), toolkit: gtk4 }, wayland, layout);
+    const out = await adapter.accessibilityTree.controls(target);
+    expect(out.controls).toHaveLength(1);
+    expect("rect" in (out.controls[0] ?? {})).toBe(false);
+    expect(layout).not.toHaveBeenCalled();
+  });
+  it("does not ask for the layout when the frame is not at the origin", async () => {
+    const layout = vi.fn(one);
+    const { adapter } = build(listFor({ x: 480, y: 224 }), wayland, layout);
+    const out = await adapter.accessibilityTree.controls(target);
+    expect(out.controls[0]?.rect?.x).toBe(10);
+    expect(layout).not.toHaveBeenCalled();
+  });
+  it("still converts a Qt list", async () => {
+    const qt = { ...listFor({ x: 0, y: 0 }), toolkit: { name: "Qt", version: "6.12.1" } };
+    const { adapter } = build(qt, wayland, one);
+    const out = await adapter.accessibilityTree.controls(target);
+    expect(out.controls[0]?.rect).toEqual({ x: 490, y: 244, width: 80, height: 30 });
   });
 });

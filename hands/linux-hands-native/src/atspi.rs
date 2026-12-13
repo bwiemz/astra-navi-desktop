@@ -1174,6 +1174,8 @@ pub struct ControlsListResult {
     pub text: Vec<String>,
     /// Where the window's own accessible puts its top-left corner (screen extents).
     pub frame: Option<(i32, i32)>,
+    /// The application's toolkit name and version, when both are known.
+    pub toolkit: Option<(String, String)>,
     pub redacted_any: bool,
 }
 
@@ -1185,13 +1187,22 @@ impl ControlsListResult {
             Some((x, y)) => format!(",\"frame\":{{\"x\":{x},\"y\":{y}}}"),
             None => String::new(),
         };
+        let toolkit_json = match &self.toolkit {
+            Some((name, version)) => format!(
+                ",\"toolkit\":{{\"name\":{},\"version\":{}}}",
+                json_escape(name),
+                json_escape(version)
+            ),
+            None => String::new(),
+        };
         format!(
-            "\"window\":{},\"controls\":[{}],\"more\":{},\"text\":[{}]{}",
+            "\"window\":{},\"controls\":[{}],\"more\":{},\"text\":[{}]{}{}",
             json_escape(&self.window),
             controls_json.join(","),
             self.more,
             text_json.join(","),
-            frame_json
+            frame_json,
+            toolkit_json
         )
     }
 }
@@ -1251,6 +1262,29 @@ fn atspi_get_name(conn: &mut DbusConnection, bus: &str, path: &str) -> String {
             .unwrap_or_default(),
         Err(_) => String::new(),
     }
+}
+
+/// The application's toolkit name and version, read from its `Application` interface at the
+/// registry root path on the window's own bus. `None` unless both are non-empty.
+fn atspi_get_toolkit(conn: &mut DbusConnection, bus: &str) -> Option<(String, String)> {
+    let mut read = |prop: &str| -> Option<String> {
+        let reply = conn
+            .get_property(
+                bus,
+                "/org/a11y/atspi/accessible/root",
+                "org.a11y.atspi.Application",
+                prop,
+            )
+            .ok()?;
+        let value = DbusReader::new(&reply.body, reply.is_be)
+            .read_variant_string()
+            .ok()?;
+        let value = value.trim().to_string();
+        if value.is_empty() { None } else { Some(value) }
+    };
+    let name = read("ToolkitName")?;
+    let version = read("Version")?;
+    Some((name, version))
 }
 
 fn atspi_get_description(conn: &mut DbusConnection, bus: &str, path: &str) -> String {
@@ -1887,6 +1921,7 @@ impl AtspiSession {
             controls,
             text: texts,
             frame: atspi_get_extents(conn, root_bus, root_path).map(|r| (r.x, r.y)),
+            toolkit: atspi_get_toolkit(conn, root_bus),
             redacted_any,
         };
         (res, refs)
@@ -2348,12 +2383,20 @@ mod tests {
     use super::*;
 
     fn empty_list(frame: Option<(i32, i32)>) -> ControlsListResult {
+        empty_list_with(frame, None)
+    }
+
+    fn empty_list_with(
+        frame: Option<(i32, i32)>,
+        toolkit: Option<(String, String)>,
+    ) -> ControlsListResult {
         ControlsListResult {
             window: "w".to_string(),
             controls: Vec::new(),
             more: 0,
             text: Vec::new(),
             frame,
+            toolkit,
             redacted_any: false,
         }
     }
@@ -2365,6 +2408,22 @@ mod tests {
         assert!(with.find("\"text\"") < with.find("\"frame\""), "{with}");
         let without = empty_list(None).to_json_fields();
         assert!(!without.contains("\"frame\""), "{without}");
+    }
+
+    #[test]
+    fn controls_list_json_names_the_toolkit_only_when_known() {
+        let with = empty_list_with(
+            Some((0, 0)),
+            Some(("GTK".to_string(), "4.24.2".to_string())),
+        )
+        .to_json_fields();
+        assert!(
+            with.contains("\"toolkit\":{\"name\":\"GTK\",\"version\":\"4.24.2\"}"),
+            "{with}"
+        );
+        assert!(with.find("\"frame\"") < with.find("\"toolkit\""), "{with}");
+        let without = empty_list_with(Some((0, 0)), None).to_json_fields();
+        assert!(!without.contains("\"toolkit\""), "{without}");
     }
     use std::io;
     use std::os::unix::net::UnixListener;

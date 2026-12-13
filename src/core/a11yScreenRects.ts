@@ -39,7 +39,7 @@ const nearOrigin = (p: { x: number; y: number }): boolean =>
  * Returns the input unchanged, or a converted copy with rects offset into screen
  * space when the list is window-relative (frame at the origin while the client area
  * is not); never mutates. The copy's `frame` is the client origin it used, so
- * converting it again is a no-op.
+ * converting it again is a no-op (the origin is kept exactly, not rounded).
  */
 export function controlsToScreen(
   list: ControlList,
@@ -63,6 +63,35 @@ export function controlsToScreen(
   return {
     ...list,
     controls,
-    frame: { x: Math.round(clientOrigin.x), y: Math.round(clientOrigin.y) },
+    frame: { x: clientOrigin.x, y: clientOrigin.y },
   };
+}
+
+/**
+ * True only on Wayland for a GTK 4 (or newer) list: its accessibility positions are wrong
+ * in every coordinate type there, so none of them can be used.
+ */
+export function positionsUntrustworthy(list: ControlList, wayland: boolean): boolean {
+  if (!wayland || !list.toolkit) return false;
+  if (list.toolkit.name.trim().toLowerCase() !== "gtk") return false;
+  const major = /^\s*(\d+)/.exec(list.toolkit.version);
+  return major !== null && Number(major[1]) >= 4;
+}
+
+/** A copy without any control's `rect`; the input itself when no control has one. Never mutates. */
+export function withoutPositions(list: ControlList): ControlList {
+  if (!list.controls.some((c) => c.rect)) return list;
+  return {
+    ...list,
+    controls: list.controls.map((c) => {
+      const copy = { ...c };
+      delete copy.rect;
+      return copy;
+    }),
+  };
+}
+
+/** True when the list's frame sits at the screen origin and some control has a rect to move. */
+export function mayBeWindowRelative(list: ControlList): boolean {
+  return !!list.frame && nearOrigin(list.frame) && list.controls.some((c) => c.rect);
 }
