@@ -470,6 +470,11 @@ export interface SaveTaskToolDeps {
   toolParams: (tool: string) => unknown;
   /** Whether a local command runs under Windows rules (default: this PC). A remote one never does. */
   windows?: boolean;
+  /**
+   * Whether anyone could answer the save prompt (default: the host has someone to ask). Her
+   * `ask` answers no at once when nobody can, and that no is not his.
+   */
+  canAsk?: () => boolean;
 }
 
 /**
@@ -484,8 +489,9 @@ const TOOL_FILLS_ITSELF: Readonly<Record<string, ReadonlySet<string>>> = {
 
 /**
  * Whether each step's arguments fit that tool's own parameter schema, with every `{{blank}}`
- * filled by its example (or a stand-in of its declared type). Without this a draft can carry
- * a key the tool ignores or a number where text belongs, and only fail when it is re-run.
+ * filled by its example (or a stand-in of its declared type), as text, the way the runner
+ * fills it. Without this a draft can carry a key the tool ignores or a number where text
+ * belongs, and only fail when it is re-run.
  */
 export function checkStepArguments(
   draft: SaveTaskDraft,
@@ -501,12 +507,12 @@ export function checkStepArguments(
     if (p?.type === "boolean") return p.example === "false" ? false : true;
     return p?.example ?? "x";
   };
-  const fill = (value: string | number | boolean): string | number | boolean => {
-    if (typeof value !== "string") return value;
-    const whole = /^\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}$/.exec(value);
-    if (whole) return standIn(whole[1] ?? "");
-    return value.replace(BLANK_USE, (_m, name: string) => String(standIn(name)));
-  };
+  // Always as text, even a whole-value blank of a number type: that is how the runner fills
+  // it, so a step that needs a number there would fail on every run.
+  const fill = (value: string | number | boolean): string | number | boolean =>
+    typeof value === "string"
+      ? value.replace(BLANK_USE, (_m, name: string) => String(standIn(name)))
+      : value;
   for (const [i, step] of draft.steps.entries()) {
     const params = toolParams(step.tool);
     if (params === undefined) {
@@ -874,7 +880,12 @@ export function createSaveTaskTool(
               rememberable: false,
               risk: "modify",
             });
-            if (!yes) return "Not saved: the user said no.";
+            if (!yes) {
+              const canAsk = deps.canAsk ?? ((): boolean => !host.nobodyToAsk);
+              return canAsk()
+                ? "Not saved: the user said no."
+                : "Not saved: nobody could answer at the PC.";
+            }
             const updated = await deps.runner.ratifyWorkflow(proposed.id);
             const marked = withSavedTaskMarker(
               updated,

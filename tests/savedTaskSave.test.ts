@@ -6,7 +6,7 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createTools, type ToolHost } from "../src/core/agentTools.ts";
+import { createTools, looksLikeFailedResult, type ToolHost } from "../src/core/agentTools.ts";
 import { createDesktopTools } from "../src/core/desktopTools.ts";
 import { createFleetTools } from "../src/core/fleetTools.ts";
 import { createShipTools } from "../src/core/shipTools.ts";
@@ -164,6 +164,32 @@ describe("save_task", () => {
     didCleanup();
     ask.mockResolvedValueOnce(false);
     expect(await makeTool()(cleanDrives())).toBe("Not saved: the user said no.");
+    expect(await recorder.list()).toEqual([]);
+  });
+
+  it("does not say he said no when nobody could answer (M-a)", async () => {
+    const save = async (host: ToolHost, canAsk: (() => boolean) | undefined): Promise<string> => {
+      const fns = createSaveTaskTool(host, {
+        journal: () => journal,
+        recorder,
+        runner,
+        policyContext: () => ({ workspace: join(root, "ws"), home: root }) as PolicyContext,
+        toolParams: realToolParams,
+        ...(canAsk ? { canAsk } : {}),
+      });
+      const fn = fns[TOOLS.saveTask] as unknown as {
+        handler: (input: unknown) => Promise<string>;
+      };
+      return fn.handler(cleanDrives());
+    };
+    didCleanup();
+    ask.mockResolvedValue(false);
+    const nobody = await save({ ...fakeHost(), nobodyToAsk: true }, undefined);
+    expect(nobody).toBe("Not saved: nobody could answer at the PC.");
+    expect(looksLikeFailedResult(nobody)).toBe(true);
+    // He had walked away from this turn: the brain says so through canAsk.
+    expect(await save(fakeHost(), () => false)).toBe("Not saved: nobody could answer at the PC.");
+    expect(await save(fakeHost(), () => true)).toBe("Not saved: the user said no.");
     expect(await recorder.list()).toEqual([]);
   });
 
@@ -618,33 +644,36 @@ describe("save_task: each step's arguments fit that tool's own schema (B1)", () 
     expect(out).toBe(`That failed: step 1 (run_command): "why" must be a string.`);
   });
 
-  it("fills a blank with its example before checking, and with a typed stand-in without one", async () => {
+  it("fills a blank as text before checking, as the runner will fill it (M-b)", async () => {
     didCleanup();
     const seen: unknown[] = [];
-    const tool = createSaveTaskTool(fakeHost(), {
-      journal: () => journal,
-      recorder,
-      runner,
-      policyContext: () => ({ workspace: join(root, "ws"), home: root }) as PolicyContext,
-      toolParams: (t) => {
-        seen.push(t);
-        return {
-          type: "object",
-          properties: { command: { type: "string" }, count: { type: "number" } },
-          required: ["command", "count"],
-        };
-      },
-    })[TOOLS.saveTask] as unknown as { handler: (i: unknown) => Promise<string> };
-    const out = await tool.handler(
-      cleanDrives({
-        params: [
-          { name: "folder", type: "string", description: "Where", example: folder },
-          { name: "n", type: "number", description: "How many" },
-        ],
-        steps: [{ tool: "run_command", args: { command: deleteCmd, count: "{{n}}" } }],
-      }),
+    const toolWith = (count: { type: string }): { handler: (i: unknown) => Promise<string> } =>
+      createSaveTaskTool(fakeHost(), {
+        journal: () => journal,
+        recorder,
+        runner,
+        policyContext: () => ({ workspace: join(root, "ws"), home: root }) as PolicyContext,
+        toolParams: (t) => {
+          seen.push(t);
+          return {
+            type: "object",
+            properties: { command: { type: "string" }, count },
+            required: ["command", "count"],
+          };
+        },
+      })[TOOLS.saveTask] as unknown as { handler: (i: unknown) => Promise<string> };
+    const draft = cleanDrives({
+      params: [
+        { name: "folder", type: "string", description: "Where", example: folder },
+        { name: "n", type: "number", description: "How many", example: "3" },
+      ],
+      steps: [{ tool: "run_command", args: { command: deleteCmd, count: "{{n}}" } }],
+    });
+    // The runner fills "{{n}}" with the text "3", so a number field would fail on every run.
+    expect(await toolWith({ type: "number" }).handler(draft)).toBe(
+      'That failed: step 1 (run_command): "count" must be a number.',
     );
-    expect(out).toMatch(/^Saved /);
+    expect(await toolWith({ type: "string" }).handler(draft)).toMatch(/^Saved /);
     expect(seen).toContain("run_command");
   });
 

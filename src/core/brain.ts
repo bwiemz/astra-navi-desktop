@@ -4771,6 +4771,8 @@ export class Brain {
         runner: activeRunner,
         policyContext: () => host.policy(),
         toolParams: (tool) => (builtInTools[tool] as { params?: unknown } | undefined)?.params,
+        // The same condition under which her `ask` answers no at once.
+        canAsk: () => !host.nobodyToAsk && !this.turnAway,
       });
       for (const [key, fn] of Object.entries(saveTask)) {
         if (!seen.has(key)) entries.push([key, fn]);
