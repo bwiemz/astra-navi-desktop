@@ -435,6 +435,66 @@ describe("re-running a saved task through the brain", () => {
     expect(DAEMON_STEP_FAILED_RE.test(result)).toBe(false);
   });
 
+  it("journals a refused workflow call as not worked", async () => {
+    const { h, result } = await saveThenRerun("ok", async (fns) => {
+      await fns["workflow:tidy-tmp"]?.handler({ folder: "/" });
+    });
+    expect(result).toContain("Ran the saved task");
+    const journal = (h.brain as unknown as { savedTasks: SavedTaskJournal }).savedTasks;
+    const reruns = journal.entries().filter((e) => e.tool === "workflow:tidy-tmp");
+    expect(reruns.map((e) => e.ok)).toEqual([true, false]);
+  });
+
+  it("does not count a saved-task re-run as outside text, and still makes no offer in its request", async () => {
+    const { h } = await saveThenRerun("ok", async (fns) => {
+      await threeCalls(fns);
+    });
+    const journal = (h.brain as unknown as { savedTasks: SavedTaskJournal }).savedTasks;
+    expect(journal.foreignTaintSources()).toEqual([]);
+    // Only the offer after turn 1: the re-run guard alone stops a second one.
+    expect(h.text().match(/one step\./g)?.length ?? 0).toBe(1);
+  });
+
+  it("lets a later request in the same conversation be saved after a re-run", async () => {
+    let saved = "";
+    const h = await harness(async (turn, { fns, say }) => {
+      if (turn === 1) {
+        await threeCalls(fns);
+        say("Tidied up, Captain.");
+      } else if (turn === 2) {
+        say(String(await fns[TOOLS.saveTask]?.handler(draft)));
+      } else if (turn === 3) {
+        expect(fns["workflow:tidy-tmp"]).toBeDefined();
+        await fns["workflow:tidy-tmp"]?.handler({ folder: "/tmp/astra-x" });
+      } else if (turn === 4) {
+        await threeCalls(fns);
+      } else if (turn === 5) {
+        saved = String(await fns[TOOLS.saveTask]?.handler({ ...draft, name: "Tidy again" }));
+      }
+    });
+    for (const said of [
+      "tidy the workspace",
+      "save that as a task",
+      "run Tidy tmp again",
+      "tidy more",
+      "save that as a task",
+    ]) {
+      h.brain.send(said);
+      await h.brain.whenIdle();
+    }
+    expect(saved).toMatch(/^Saved /);
+  });
+
+  it("still records a workflow call that is not a saved task as foreign", () => {
+    const j = new SavedTaskJournal();
+    const call = { args: {}, ok: true, asked: false, before: off, after: off };
+    j.record({ ...call, tool: "workflow:other" });
+    expect(j.foreignTaintSources()).toEqual(["workflow:other"]);
+    const k = new SavedTaskJournal();
+    k.record({ ...call, tool: "workflow:tidy-tmp", ownMachine: true });
+    expect(k.foreignTaintSources()).toEqual([]);
+  });
+
   it("journals a successful workflow call as worked, and makes no offer after a re-run", async () => {
     const { h } = await saveThenRerun("ok", async (fns) => {
       await threeCalls(fns);

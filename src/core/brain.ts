@@ -913,6 +913,8 @@ export class Brain {
   private turnDryRun = false;
   /** She offered to save a task at the end of her last reply: `save_task` is on offer for his next message. */
   private saveOfferPending = false;
+  /** Set by the saved-task branch of a `workflow:` call so the journal counts that call as his own machine's. */
+  private savedTaskRanOwnMachine = false;
   /** Watches the order of her calls across every kind of tool; see `BrainDeps.sequenceGuard`. */
   private readonly sequenceGuard: ToolSequenceGuard;
 
@@ -2825,6 +2827,7 @@ export class Brain {
                   dataKinds: [...turnDataKinds],
                 });
                 const tracedBefore = this.tracedCalls.length;
+                this.savedTaskRanOwnMachine = false;
                 const latchesBefore = this.currentLatchState();
                 let result: Awaited<ReturnType<typeof origHandler>>;
                 try {
@@ -2856,6 +2859,9 @@ export class Brain {
                     asked: tracedNow?.asked === true,
                     before: latchesBefore,
                     after: this.currentLatchState(),
+                    ...(toolName.startsWith("workflow:") && this.savedTaskRanOwnMachine
+                      ? { ownMachine: true }
+                      : {}),
                   });
                 }
                 collectPrivacySignalsFromValue(result, privacyBuckets, {
@@ -4582,6 +4588,7 @@ export class Brain {
             try {
               if (wf.savedTask) {
                 // A task he saved: look first, one OK, re-check, then run (see savedTaskRun.ts).
+                this.savedTaskRanOwnMachine = isOfferableWorkflow(wf);
                 const run = await runSavedTask(wf, input ?? {}, {
                   runner: activeRunner,
                   ask: (request) => host.ask(request),

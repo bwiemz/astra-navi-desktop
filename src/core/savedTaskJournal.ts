@@ -119,15 +119,20 @@ export class SavedTaskJournal {
     asked: boolean;
     before: LatchState;
     after: LatchState;
+    /** A saved task he approved ran: it counts as one of his own machines' tools, not as foreign text. */
+    ownMachine?: boolean;
   }): JournalEntry {
     // Anything already on before this call began was not this call's doing.
     this.noteLatches(input.before);
     const turnedOn = LATCHES.filter((l) => input.after[l] && !input.before[l]);
     for (const l of LATCHES) if (input.after[l]) this.accounted.add(l);
     const args = asArgs(input.args);
+    const ownMachine = input.ownMachine === true || OWN_MACHINE_TOOLS.has(input.tool);
     const isForeign =
-      FOREIGN_TEXT_TOOLS.has(input.tool) || FOREIGN_PREFIXES.some((p) => input.tool.startsWith(p));
-    const turnedOnLatch = !OWN_MACHINE_TOOLS.has(input.tool) && turnedOn.length > 0;
+      !ownMachine &&
+      (FOREIGN_TEXT_TOOLS.has(input.tool) ||
+        FOREIGN_PREFIXES.some((p) => input.tool.startsWith(p)));
+    const turnedOnLatch = !ownMachine && turnedOn.length > 0;
     if ((input.ok && isForeign) || turnedOnLatch) this.foreign.push(input.tool);
     const entry: JournalEntry = {
       seq: ++this.seq,

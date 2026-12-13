@@ -847,11 +847,8 @@ function matchCompiledWorkflowTool(
   rawLower: string,
   msgTokens: ReadonlySet<string>,
   descriptor: CompiledWorkflowRouteDescriptor,
-  backReference = false,
 ): boolean {
-  if (descriptor.savedTask && (backReference || sharesSavedTaskWords(msgTokens, descriptor))) {
-    return true;
-  }
+  if (descriptor.savedTask && sharesSavedTaskWords(msgTokens, descriptor)) return true;
   const slug = descriptor.toolName.replace(/^(?:skill|workflow):/, "").toLowerCase();
   if (slug.length >= 3 && rawLower.includes(slug)) return true;
   const nameLower = descriptor.name.trim().toLowerCase();
@@ -1044,15 +1041,25 @@ export class ToolRouter {
       const msgTokens = extractMatchTokens(message);
       const workflowSet = new Set(workflowTools);
       let addedWorkflows = 0;
-      const backReference = SAVED_TASK_BACK_REFERENCE.test(message);
-      // Only matters when more match than the cap: the newest approvals come first.
-      const inOrder = [...options.compiledSkills].sort((a, b) =>
-        a.savedTask && b.savedTask ? (b.approvedAt ?? "").localeCompare(a.approvedAt ?? "") : 0,
-      );
-      for (const desc of inOrder) {
+      // First the tasks he named or described (every rule but the back-reference), in the
+      // order given. Then the free slots go to saved tasks he only referred back to, newest
+      // approval first, so a named task is never crowded out by newer ones.
+      const picked = new Set<string>();
+      for (const desc of options.compiledSkills) {
         if (addedWorkflows >= MAX_ROUTED_WORKFLOW_TOOLS) break;
         if (!workflowSet.has(desc.toolName)) continue;
-        if (matchCompiledWorkflowTool(rawLower, msgTokens, desc, backReference)) {
+        if (matchCompiledWorkflowTool(rawLower, msgTokens, desc)) {
+          add(desc.toolName, "workflow exact");
+          picked.add(desc.toolName);
+          addedWorkflows += 1;
+        }
+      }
+      if (SAVED_TASK_BACK_REFERENCE.test(message)) {
+        const referred = options.compiledSkills
+          .filter((d) => d.savedTask && workflowSet.has(d.toolName) && !picked.has(d.toolName))
+          .sort((x, y) => (y.approvedAt ?? "").localeCompare(x.approvedAt ?? ""));
+        for (const desc of referred) {
+          if (addedWorkflows >= MAX_ROUTED_WORKFLOW_TOOLS) break;
           add(desc.toolName, "workflow exact");
           addedWorkflows += 1;
         }

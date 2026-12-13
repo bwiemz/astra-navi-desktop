@@ -152,3 +152,46 @@ describe("save_task is offered by words, never by meaning (O2)", () => {
     expect(route.why[TOOLS.saveTask]).toBeUndefined();
   });
 });
+
+describe("a named task is not crowded out by a back-reference", () => {
+  const saved = (i: number, name: string): CompiledWorkflowRouteDescriptor =>
+    descriptor({
+      toolName: `workflow:${name.toLowerCase().replace(/ /g, "-")}`,
+      name,
+      description: `Does thing ${i}`,
+      sayings: [name],
+      approvedAt: `2026-12-0${i}T10:00:00.000Z`,
+    });
+
+  it("offers the oldest saved task when he names it with 'like last time'", async () => {
+    const tasks = [
+      saved(1, "Downloads folder"),
+      saved(2, "Alpha job"),
+      saved(3, "Beta job"),
+      saved(4, "Gamma job"),
+      saved(5, "Delta job"),
+    ];
+    const got = await offered("run Downloads folder like last time", tasks);
+    expect(got).toContain("workflow:downloads-folder");
+    expect(got.filter((t) => t.startsWith("workflow:"))).toHaveLength(4);
+    // The rest of the slots go to the newest.
+    expect(got).toContain("workflow:delta-job");
+    expect(got).not.toContain("workflow:alpha-job");
+  });
+
+  it("offers a named non-saved workflow listed after four saved tasks", async () => {
+    const plain: CompiledWorkflowRouteDescriptor = {
+      toolName: "workflow:nas-backup",
+      name: "NAS backup",
+      description: "Back up the NAS",
+      sayings: ["NAS backup"],
+    };
+    const tasks = [1, 2, 3, 4].map((i) => saved(i, `Job ${i}x`));
+    const got = await offered("do the NAS backup like last time", [...tasks, plain]);
+    expect(got).toContain("workflow:nas-backup");
+    expect(got.filter((t) => t.startsWith("workflow:"))).toHaveLength(4);
+    // Newest saved tasks fill the other three.
+    expect(got).toContain("workflow:job-4x");
+    expect(got).not.toContain("workflow:job-1x");
+  });
+});
