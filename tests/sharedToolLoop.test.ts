@@ -15,6 +15,7 @@ import {
   TOOL_STEP_LIMIT_REFUSAL as ENGINE_STEP_LIMIT_REFUSAL,
 } from "../src/core/engine.ts";
 import { ToolLoopGuard } from "../src/core/grammarGuard.ts";
+import { BUDGET_WRAP_UP_PROMPT } from "../src/core/turnBudget.ts";
 import {
   CHAT_SLOT_ID,
   clearLlamaServerCapabilityCache,
@@ -248,6 +249,98 @@ describe("Shared Tool Loop Core & Local Engine Alignment", () => {
   });
 });
 
+describe("Shared Tool Loop turn time budget", () => {
+  const probeFunctions = (handler: () => Promise<string>): ChatSessionModelFunctions => ({
+    probe: defineChatSessionFunction({
+      description: "Probe step",
+      params: { type: "object", properties: {} },
+      handler,
+    }),
+  });
+  const toolStep = (req: SharedModelStepRequest) => ({
+    text: "",
+    toolCalls: [{ id: `c_${req.step}`, wireName: "probe", argumentsJson: "{}" }],
+    textAlreadyStreamed: false,
+  });
+
+  it("wraps up with the budget prompt once shouldWrapUp is true", async () => {
+    const requests: SharedModelStepRequest[] = [];
+    const wrapUpPrompts: string[] = [];
+    let toolRuns = 0;
+    let consulted = 0;
+    const result = await runSharedToolLoop({
+      functions: probeFunctions(async () => {
+        toolRuns += 1;
+        return "ok";
+      }),
+      shouldWrapUp: () => {
+        consulted += 1;
+        return toolRuns >= 1;
+      },
+      executeStep: async (req) => {
+        requests.push(req);
+        if (req.isWrapUp) return { text: "Out of time.", toolCalls: [], textAlreadyStreamed: false };
+        return toolStep(req);
+      },
+      appendToolTurn: () => undefined,
+      appendWrapUpPrompt: (prompt) => wrapUpPrompts.push(prompt),
+    });
+
+    expect(toolRuns).toBe(1);
+    expect(consulted).toBe(1);
+    expect(requests.filter((r) => !r.isWrapUp)).toHaveLength(1);
+    const wrapReqs = requests.filter((r) => r.isWrapUp);
+    expect(wrapReqs).toHaveLength(1);
+    expect(wrapReqs[0]?.allowTools).toBe(false);
+    expect(wrapUpPrompts).toEqual([BUDGET_WRAP_UP_PROMPT]);
+    expect(result.usedWrapUp).toBe(true);
+    expect(result.endedBy).toBe("budget");
+    expect(result.text).toBe("Out of time.");
+  });
+
+  it("does not consult shouldWrapUp before the first step", async () => {
+    const events: string[] = [];
+    await runSharedToolLoop({
+      functions: probeFunctions(async () => "ok"),
+      shouldWrapUp: () => {
+        events.push("consulted");
+        return false;
+      },
+      executeStep: async (req) => {
+        events.push(`step-${req.step}`);
+        return req.step === 0
+          ? toolStep(req)
+          : { text: "Done.", toolCalls: [], textAlreadyStreamed: false };
+      },
+      appendToolTurn: () => undefined,
+      appendWrapUpPrompt: () => undefined,
+    });
+    expect(events).toEqual(["step-0", "consulted", "step-1"]);
+  });
+
+  it("a tool error still goes through the error branch unchanged", async () => {
+    const result = await runSharedToolLoop({
+      functions: probeFunctions(async () => {
+        throw new Error("boom");
+      }),
+      shouldWrapUp: () => false,
+      executeStep: async (req) =>
+        req.step === 0
+          ? toolStep(req)
+          : { text: "Done.", toolCalls: [], textAlreadyStreamed: false },
+      appendToolTurn: () => undefined,
+      appendWrapUpPrompt: () => undefined,
+    });
+    const fnParts = result.modelResponseParts.filter(
+      (p): p is Exclude<typeof p, string> & { type: "functionCall" } =>
+        typeof p === "object" && p.type === "functionCall",
+    );
+    expect(fnParts[0]?.result).toBe("That failed: boom");
+    expect(result.usedWrapUp).toBe(false);
+    expect(result.endedBy).toBeUndefined();
+  });
+});
+
 describe("OpenAiCompatibleSession Shared Tool Loop Parity", () => {
   const cfg: InferenceBackendConfig = {
     provider: "openai-compatible",
@@ -431,6 +524,48 @@ describe("OpenAiCompatibleSession Shared Tool Loop Parity", () => {
     expect(abortedReply).toBe("");
     expect(abortFetchCalls).toBe(1);
     expect(JSON.stringify(abortSession.getChatHistory())).toContain("cancel_me");
+  });
+
+  it("forwards turnTimeBudget so the loop wraps up with the budget prompt", async () => {
+    const bodies: Record<string, unknown>[] = [];
+    const budgetFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      bodies.push(body);
+      if (bodies.length === 1) {
+        return makeSseStream([
+          {
+            choices: [
+              {
+                delta: {
+                  tool_calls: [
+                    { index: 0, id: "call_1", function: { name: "lookup", arguments: "{}" } },
+                  ],
+                },
+              },
+            ],
+          },
+        ]);
+      }
+      return makeSseStream([{ choices: [{ delta: { content: "Wrapped up." } }] }]);
+    }) as typeof fetch;
+
+    const session = new OpenAiCompatibleSession(cfg, "You are Astra.", budgetFetch);
+    const reply = await session.prompt("Look it up", {
+      turnTimeBudget: { shouldWrapUp: () => true },
+      functions: {
+        lookup: defineChatSessionFunction({
+          description: "Lookup record",
+          params: { type: "object", properties: {} },
+          handler: async () => "record",
+        }),
+      },
+    });
+
+    expect(reply).toBe("Wrapped up.");
+    expect(bodies).toHaveLength(2);
+    expect(bodies[1]?.["tools"]).toBeUndefined();
+    const msgs = bodies[1]?.["messages"] as Record<string, unknown>[];
+    expect(msgs.at(-1)).toEqual({ role: "user", content: BUDGET_WRAP_UP_PROMPT });
   });
 });
 

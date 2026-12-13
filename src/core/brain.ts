@@ -3203,6 +3203,7 @@ export class Brain {
         },
         ...({
           beforeModelStep,
+          ...(budget ? { turnTimeBudget: budget } : {}),
           ...(message.omniAudio && !activeLocality?.leavesMachine
             ? {
                 omniAudio: message.omniAudio,
