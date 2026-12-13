@@ -226,6 +226,17 @@ describe("the name and password for her station", () => {
     },
   );
 
+  it("refuses a cost it would not use instead of quietly hashing at the full one", () => {
+    // Two test suites once asked for 4 and 1024, were given PASSWORD_COST without a word,
+    // and timed out on a busy machine paying 128 MB a hash.
+    for (const cost of [4, 1024, (1 << 14) - 1, (1 << 14) + 1, 1 << 21, 0.5, Number.NaN]) {
+      expect(() => new StationAccount({ dir, cost }), String(cost)).toThrow(RangeError);
+    }
+    expect(() => new StationAccount({ dir, cost: CHEAP })).not.toThrow();
+    expect(() => new StationAccount({ dir, cost: 1 << 20 })).not.toThrow();
+    expect(() => new StationAccount({ dir })).not.toThrow();
+  });
+
   it("takes no cost from the file that is not one", async () => {
     await account.set("captain", PASSWORD);
     const file = join(dir, "account.json");

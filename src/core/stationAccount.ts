@@ -167,6 +167,13 @@ export class StationAccount {
   private readonly document: SealedDocument;
 
   constructor(deps: AccountDeps) {
+    // Refused rather than quietly replaced by the full cost: a caller asking for a cheap
+    // test hash would otherwise pay a third of a second and 128 MB a try without knowing.
+    if (deps.cost !== undefined && !isACost(deps.cost)) {
+      throw new RangeError(
+        `scrypt's cost must be a power of two from ${LEAST_COST} to ${MOST_COST}, not ${deps.cost}.`,
+      );
+    }
     this.deps = deps;
     this.document = new SealedDocument(
       join(deps.dir, ACCOUNT_FILE),

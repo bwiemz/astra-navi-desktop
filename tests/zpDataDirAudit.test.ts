@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { writeFileSync } from "node:fs";
-import { mkdir, mkdtemp, rename, rm, unlink, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -415,5 +415,29 @@ describe("the write watch judges each file the moment it is written", () => {
     expect(detailsOf(await auditDataDir(dataDir, options), "agenda.enc", "not-sealed")).toEqual([
       "not JSON",
     ]);
+  });
+
+  it("drops the name a new file is made at on Windows once it is linked to its own and gone", async () => {
+    // As openNoFollow makes a file on Windows: empty at a name beside its own, linked to its
+    // own, and the beside name removed. Removed here later than a temporary file is read
+    // again, as on a busy machine.
+    const beside = join(dataDir, ".astra-new-0123456789abcdef01234567");
+    await writeFile(beside, "", { mode: 0o600 });
+    const reading = auditDataDirLive(dataDir, options);
+    await new Promise((resolveWait) => setTimeout(resolveWait, 300));
+    await link(beside, join(dataDir, "agenda.enc"));
+    await unlink(beside);
+    expect(await reading).toEqual([]);
+  });
+
+  it("still reports the name a new file is made at when it stays", async () => {
+    await plant(".astra-new-0123456789abcdef01234567", "");
+    expect(
+      detailsOf(
+        await auditDataDirLive(dataDir, options),
+        ".astra-new-0123456789abcdef01234567",
+        "unexpected-entry",
+      ),
+    ).toEqual(["no entry of the closed list names it"]);
   });
 });
