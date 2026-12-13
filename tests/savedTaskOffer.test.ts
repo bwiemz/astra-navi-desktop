@@ -559,6 +559,35 @@ describe("Brain ends the reply with the offer", () => {
     expect(h.text()).not.toContain("one step");
   });
 
+  it("makes no offer on a queued background job's turn (Q)", async () => {
+    const h = await harness(async (turn, { fns, say }) => {
+      if (turn === 1) {
+        await threeCalls(fns);
+        say("Tidied up.");
+      }
+    });
+    h.brain.send("tidy the workspace", { taskId: "queue:job-1" });
+    await h.brain.whenIdle();
+    expect(h.text()).toBe("Tidied up.");
+  });
+
+  it("leaves no offer for his next message to answer after a queued job's turn (Q)", async () => {
+    const h = await harness(async (turn, { fns, say }) => {
+      if (turn === 1) {
+        await threeCalls(fns);
+        say("Tidied up.");
+      } else say("Done. Next time just say 'tidy the workspace'.");
+    });
+    h.brain.send("tidy the workspace", { taskId: "queue:job-1" });
+    await h.brain.whenIdle();
+    expect((h.brain as unknown as { saveOfferPending: boolean }).saveOfferPending).toBe(false);
+    // Read as the answer to an offer, this reply would be a claim to have saved the task, and
+    // she would be sent back to correct it. Nothing was offered, so it stands.
+    h.brain.send("thanks");
+    await h.brain.whenIdle();
+    expect(h.promptsPerTurn).toHaveLength(2);
+  });
+
   it("forgets the pending offer on a new conversation", async () => {
     const h = await harness(async (turn, { fns, say }) => {
       if (turn === 1) {

@@ -3642,6 +3642,7 @@ export class Brain {
         !signal.aborted &&
         !turnDryRun &&
         !message.event &&
+        !isQueuedBackgroundTask && // a queued job's turn is no conversation with him
         !message.correction &&
         !message.emptyRetry &&
         !falseClaim &&
