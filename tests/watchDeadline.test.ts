@@ -23,6 +23,37 @@ describe("parseWatchUntil", () => {
     ["by midnight", at(20), at(0, 0, 13)],
     ["8:00", at(9), at(20)],
     ["07:30", at(9), at(19, 30)],
+    // A day word before or after, with am/pm, a bare hour, noon or midnight.
+    ["tomorrow at 9am", at(20), at(9, 0, 13)],
+    ["9am tomorrow", at(20), at(9, 0, 13)],
+    ["until 6 tomorrow", at(20), at(6, 0, 13)],
+    ["noon tomorrow", at(20), at(12, 0, 13)],
+    ["tomorrow noon", at(20), at(12, 0, 13)],
+    ["midnight tomorrow", at(20), at(0, 0, 13)],
+    ["6pm today", at(9), at(18)],
+    ["tomorrow at 6", at(20), at(6, 0, 13)],
+    // A trailing part of the day sets the half.
+    ["9 in the morning", at(20), at(9, 0, 13)],
+    ["until 6 tonight", at(3), at(18)],
+    ["5 in the afternoon", at(9), at(17)],
+    ["8 in the evening", at(9), at(20)],
+    ["10 at night", at(9), at(22)],
+    ["9 in the morning tomorrow", at(20), at(9, 0, 13)],
+    // The en-GB "5.30" and "17.30".
+    ["5.30", at(9), at(17, 30)],
+    ["until 17.30", at(9), at(17, 30)],
+    ["5.30pm", at(9), at(17, 30)],
+    // Compound lengths sum.
+    ["an hour and a half", at(9), at(10, 30)],
+    ["for 2 hours and a half", at(9), at(11, 30)],
+    ["half an hour", at(9), at(9, 30)],
+    ["for half an hour", at(9), at(9, 30)],
+    ["for 2 hours 15 minutes", at(9), at(11, 15)],
+    ["in 1 hour and 20 minutes", at(9), at(10, 20)],
+    // Words that carry no time still pass.
+    ["until 6 for the release", at(9), at(18)],
+    ["until 6pm for the release", at(9), at(18)],
+    ["until 6.", at(9), at(18)],
   ])("reads %j said at %s", (input, now, due) => {
     expect(parseWatchUntil(input, now)).toEqual({ ok: true, at: due });
   });
@@ -39,12 +70,35 @@ describe("parseWatchUntil", () => {
     });
   });
 
-  it.each(["whenever", "", "soonish", "25:00", "for 6", "today at 8"])(
-    "refuses %j as unclear",
-    (input) => {
-      expect(parseWatchUntil(input, at(9))).toMatchObject({ ok: false, reason: "unclear" });
-    },
-  );
+  it("refuses tomorrow evening from the morning as too far, like any end over 24 hours", () => {
+    expect(parseWatchUntil("until tomorrow at 6pm", at(8))).toMatchObject({
+      ok: false,
+      reason: "too_far",
+    });
+  });
+
+  it.each([
+    "whenever",
+    "",
+    "soonish",
+    "25:00",
+    "for 6",
+    "today at 8",
+    "6 apples",
+    "6 tomorrow tomorrow",
+    "tomorrow at 6 tomorrow",
+    "6am in the afternoon",
+    "until 6 and then 7",
+    "for an hour and 5 apples",
+    "an hour and a quarter",
+    "2 hours and a half and 5 minutes",
+    "for 30 minutes and a half",
+    "for 2 hours 30",
+    "until 6 friday",
+    "until 6 at noon",
+  ])("refuses %j as unclear", (input) => {
+    expect(parseWatchUntil(input, at(9))).toMatchObject({ ok: false, reason: "unclear" });
+  });
 
   it("never words a refusal for set_reminder", () => {
     const r = parseWatchUntil("25:00", at(9));

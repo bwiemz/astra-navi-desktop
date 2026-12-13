@@ -28,7 +28,18 @@ const TOO_FAR: WatchDeadline = {
 const LEADING = /^(until|till|by|before(?: my)?|for(?: the next)?|in)\s+/;
 const DURATION =
   /^(?:(?:the\s+)?next\s+)?(?:(an?|\d+(?:\.\d+)?)\s*)?(hours?|hrs?|minutes?|mins?)\b/;
-const CLOCK = /^(?:(today|tomorrow)\s+(?:at\s+)?)?(\d{1,2})(?::(\d{2}))?\s*(am|pm|o'?clock)?(?!\w)/;
+const HALF_AN_HOUR = /^half an hour\b/;
+const AND_A_HALF = /^(?:and\s+)?a half\b/;
+const AND_MINUTES = /^(?:and\s+)?(\d+)\s*(?:minutes?|mins?)\b/;
+const DAY_LEAD = /^(today|tomorrow)\s+(?:at\s+)?/;
+const CLOCK = /^(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm|o'?clock)?(?!\w)/;
+const DAY_TRAIL = /^(today|tomorrow)\b/;
+const PART_TRAIL = /^(?:in the (morning)|in the (afternoon|evening)|(tonight)|at (night))\b/;
+/** Words a lone hour may be followed by without changing what it means. */
+const CONNECTOR = /^(?:for|to|so|because|while|when|as|then)\b/;
+/** What is left after a time or a length must not carry a second time: it would be lost. */
+const MEANING_LEFT =
+  /[\d.:]|\b(?:and|half|today|tomorrow|tonight|monday|tuesday|wednesday|thursday|friday|saturday|sunday|morning|afternoon|evening|night|noon|midnight)\b/;
 
 function two(value: number): string {
   return String(value).padStart(2, "0");
@@ -50,51 +61,127 @@ function nextAmong(now: Date, hourChoices: number[], minutes: number): Date {
   return ahead.reduce((a, b) => (a.getTime() <= b.getTime() ? a : b));
 }
 
-/** The clock time in `text` as a local moment, or null when it is not a clock time. */
+/** A "today" or "tomorrow" and a part of the day after a time, each once, in either order. */
+function readTrailing(text: string): { day?: string; half?: "am" | "pm"; rest: string } {
+  let rest = text.trim();
+  let day: string | undefined;
+  let half: "am" | "pm" | undefined;
+  for (let i = 0; i < 2; i++) {
+    const dayMatch = day === undefined ? DAY_TRAIL.exec(rest) : null;
+    if (dayMatch) {
+      day = dayMatch[1];
+      rest = rest.slice(dayMatch[0].length).trim();
+      continue;
+    }
+    const part = half === undefined ? PART_TRAIL.exec(rest) : null;
+    if (!part) break;
+    half = part[1] ? "am" : "pm";
+    rest = rest.slice(part[0].length).trim();
+  }
+  return { ...(day === undefined ? {} : { day }), ...(half === undefined ? {} : { half }), rest };
+}
+
+/** The clock time in `text` as a local moment, or null when it is not, or not wholly, one. */
 function readClock(text: string, now: Date, bare: boolean): Date | null {
-  if (text === "noon" || text.startsWith("noon ")) return nextAmong(now, [12], 0);
-  if (text === "midnight" || text.startsWith("midnight ")) return nextAmong(now, [0], 0);
-  const match = CLOCK.exec(text);
+  const lead = DAY_LEAD.exec(text);
+  let day = lead?.[1];
+  const afterLead = lead ? text.slice(lead[0].length) : text;
+  const word = /^(noon|midnight)\b/.exec(afterLead);
+  const match = word ? null : CLOCK.exec(afterLead);
+  if (!word && !match) return null;
+  const consumed = (word ?? match)?.[0].length ?? 0;
+  const trailing = readTrailing(afterLead.slice(consumed));
+  if (trailing.day !== undefined) {
+    if (day !== undefined) return null;
+    day = trailing.day;
+  }
+  if (MEANING_LEFT.test(trailing.rest)) return null;
+  const offset = day === "tomorrow" ? 1 : 0;
+
+  if (word) {
+    const hours = word[1] === "noon" ? 12 : 0;
+    if (day !== undefined) return ahead(atTime(now, offset, hours, 0), now);
+    return nextAmong(now, [hours], 0);
+  }
   if (!match) return null;
-  const day = match[1];
-  const hours = Number(match[2]);
-  const minutes = Number(match[3] ?? "0");
-  const suffix = match[4];
+  const hours = Number(match[1]);
+  const minutes = Number(match[2] ?? "0");
+  const marker = match[3];
+  const suffix = marker === "am" || marker === "pm" ? marker : undefined;
+  const half = trailing.half;
   // A lone number after "for" or "in" is a length with the unit left out, not a time.
-  if (bare && match[3] === undefined && suffix === undefined && day === undefined) return null;
+  if (bare && match[2] === undefined && marker === undefined && day === undefined && !half) {
+    return null;
+  }
+  // "6 apples" is not a time; "6 for the release" is.
+  const lone = match[2] === undefined && marker === undefined && day === undefined && !half;
+  if (lone && trailing.rest !== "" && !CONNECTOR.test(trailing.rest)) return null;
   if (hours > 23 || minutes > 59) return null;
-  if (suffix === "am" || suffix === "pm") {
+  if (suffix !== undefined && half !== undefined && suffix !== half) return null;
+  const meridiem = suffix ?? half;
+  if (meridiem !== undefined) {
     if (hours < 1 || hours > 12) return null;
-    return nextAmong(now, [(hours % 12) + (suffix === "pm" ? 12 : 0)], minutes);
+    const hour24 = (hours % 12) + (meridiem === "pm" ? 12 : 0);
+    if (day !== undefined) return ahead(atTime(now, offset, hour24, minutes), now);
+    return nextAmong(now, [hour24], minutes);
   }
-  if (day !== undefined) {
-    const due = atTime(now, day === "tomorrow" ? 1 : 0, hours, minutes);
-    return due.getTime() > now.getTime() ? due : null;
-  }
+  if (day !== undefined) return ahead(atTime(now, offset, hours, minutes), now);
   // "6" or "o'clock" on a 12-hour clock: the sooner of the morning and evening one.
   if (hours >= 1 && hours <= 12) return nextAmong(now, [hours % 12, (hours % 12) + 12], minutes);
   return nextAmong(now, [hours], minutes);
 }
 
+function ahead(due: Date, now: Date): Date | null {
+  return due.getTime() > now.getTime() ? due : null;
+}
+
+/** The length in `text` in minutes, null when it is not one, or "unclear" when it is not wholly one. */
+function readLength(text: string): number | "unclear" | null {
+  const half = HALF_AN_HOUR.exec(text);
+  if (half) return MEANING_LEFT.test(text.slice(half[0].length)) ? "unclear" : 30;
+  const duration = DURATION.exec(text);
+  if (!duration) return null;
+  const quantity = duration[1];
+  const count = quantity === undefined || quantity.startsWith("a") ? 1 : Number(quantity);
+  const inHours = duration[2]?.startsWith("h") === true;
+  let minutes = inHours ? count * 60 : count;
+  let rest = text.slice(duration[0].length).trim();
+  if (inHours) {
+    const more = AND_A_HALF.exec(rest);
+    const plus = more ? null : AND_MINUTES.exec(rest);
+    if (more) {
+      minutes += 30;
+      rest = rest.slice(more[0].length).trim();
+    } else if (plus) {
+      minutes += Number(plus[1]);
+      rest = rest.slice(plus[0].length).trim();
+    }
+  }
+  if (MEANING_LEFT.test(rest)) return "unclear";
+  return minutes;
+}
+
 /**
  * Reads when a watch should end: a clock time ("until 6", "by noon", "tomorrow at 9") or
  * a length ("for the next hour", "in 45 minutes"). A bare hour from 1 to 12 means the
- * sooner of that hour in the morning and in the evening.
+ * sooner of that hour in the morning and in the evening. The whole text must be the time or
+ * the length: leftover words that carry a second time make it unclear, never an earlier end.
  */
 export function parseWatchUntil(until: string, now: Date): WatchDeadline {
-  const lowered = until.toLowerCase().trim();
+  const lowered = until
+    .toLowerCase()
+    .trim()
+    .replace(/[.!]+$/, "");
   const leading = LEADING.exec(lowered);
   const text = leading ? lowered.slice(leading[0].length) : lowered;
   const lengthWord = leading?.[1]?.startsWith("for") || leading?.[1] === "in";
 
-  const duration = DURATION.exec(text);
-  if (duration) {
-    const quantity = duration[1];
-    const count = quantity === undefined || quantity.startsWith("a") ? 1 : Number(quantity);
-    const minutes = duration[2]?.startsWith("h") ? count * 60 : count;
-    if (!Number.isFinite(minutes) || minutes <= 0) return UNCLEAR;
-    if (minutes * 60_000 > MAX_WATCH_DEADLINE_MS) return TOO_FAR;
-    return settled(settleWhen({ in_minutes: minutes }, now), now);
+  const length = readLength(text);
+  if (length === "unclear") return UNCLEAR;
+  if (length !== null) {
+    if (!Number.isFinite(length) || length <= 0) return UNCLEAR;
+    if (length * 60_000 > MAX_WATCH_DEADLINE_MS) return TOO_FAR;
+    return settled(settleWhen({ in_minutes: length }, now), now);
   }
 
   const due = readClock(text, now, lengthWord === true);
