@@ -617,4 +617,62 @@ The `tests/savedTaskOffer.test.ts` harness's `onStep` option, from f7dfc8's PR, 
 
 ## Decisions made while building
 
-(Filled in as the plan runs.)
+Grouped by the task that settled them.
+
+**Start**
+
+- The branch started on `next` before sync #58 landed and merged it between tasks, never while a task was being written, because only the voice tasks use #58's changes.
+- Socket tests set an explicit per-test limit (`testLimit(30_000)`) and keep waits at 20 s or less, because the attach tests set none and the 5 s default would kill them.
+- `noUnreferencedModules` is expected red between the first appearance of a new module and its first production importer, and no stray import quiets it. The final check proves it green.
+
+**Hold (Tasks 1-4)**
+
+- The hold and the model's record both use a neutral prompt text: the mark is `[when you were interrupted]`, and "Captain" or "they" comes in through a callback on fixed lines only. This matches every other mark in the prompt.
+- The record reuses `cutWhole` and `oneLine` from `turnBudget.ts`, and `doneLine` moves into the record module. That keeps one copy of the logic, and the stripping of unseen text.
+- The record's limits (400, 600, 120, 600 characters and 12 calls) count the closing "…".
+- The line for what she said that is withheld has its own neutral constant. The history's wording speaks of notifications, which would make her claim a read she never did.
+- The record's quoting of an answer that had context taint keeps that taint, so a later "clear context taint" cannot leave a copy behind.
+- A call that was cut off but whose outcome was declined or refused goes under "Not run", never "Was running", because nothing of it ran and a hedge would be false.
+- A dropped-by-edit step is told as "not started after the stop", with the same text a stopped run uses.
+- Work that waits for his words never rejects: it resolves on a settle or an abort, so a step waiting inside it cannot throw the whole run.
+- An edit drops his queued messages and any waiting correction, but not a waiting `queue:` job, because that is not his words and does not settle the hold.
+- A held message that carries files is always an edit, never a release, so the files are not thrown away.
+- The hold is not started for a turn that offers no tools or is a `queue:` job, since there is nothing to pause.
+- Denied approvals at barge-in read "Not approved: you spoke over the question", and the edit path denies pending approvals the way `interrupt()` does.
+- After an edit settles, the next thinking step finishes the earlier log entry first, so the edited reply has an element to carry its mark.
+
+**Phrases (Task 2)**
+
+- The whole utterance must be the phrase, apart from "please", "just", "thanks" or "thank you" and her name, each stripped at most once. Anything longer is an edit.
+- Her short name is resolved the same way as for wake handling, so "Astra, stop reading" is a speech phrase for the default character.
+
+**Speaker (Task 8)**
+
+- A pause that cuts a sentence before its end counts as unspoken text, including a streamed sentence still being synthesised or with a chunk still to play, so a one-sentence reply cut early still gets "Not read aloud".
+- The speaker's sequence number is monotonic for its whole life instead of resetting for each reply, so nothing depends on discarding before a new reply begins.
+- Speech from `say()` belongs to no reply (wake replies, fast-command answers, voice changes), so a cut one cannot mark a heard reply as unspoken.
+- While paused the speaker is not quiet. A second pause returns null, and `stop()` clears the pause and the kept sentences.
+- A reply ending also tells the speaker, and flushes the segment's tail, so the last sentence starts speaking without waiting for idle.
+
+**Voice (Tasks 9-10)**
+
+- A corrected reply's unplayed speech is lost as before (a new reply replaces whatever she was still saying), and is now marked "Not read aloud", which is accurate.
+- A cough (no words) resumes the speech from the next sentence and lets held work go on; a second one in the same reply drops what she had left to say. The work is released either time.
+- A no-words release never fires while an utterance is still being routed, because those words should edit the work, not let it go on.
+- Routing and hold failures are logged, not swallowed, and still report the listener as idle so the hold does not wait for its cap.
+- Turning listening or the mic off releases the hold as "no words", since his words can no longer come. A voice-only mute does not.
+- When he calls her by name and nothing is held, a timer of the called limit still ends the pause by dropping what she had left to say.
+- "Stop reading" and "stop talking" are answered only while she is speaking or paused, never go to the brain, and only silence her.
+- Her voice stop is sent to the renderer's audio when she is silenced, so queued audio does not play on.
+
+**Attached mode (Tasks 11-12)**
+
+- Attached works the same as embedded: the daemon owns the hold, queues the work and decides when the words arrive. A hello check refuses a daemon that does not know the new calls.
+- The daemon client writes each call after the previous call's frame, so a call made just after the socket comes up cannot overtake calls still waiting to connect. This is shared by every client.
+- The held path returns `taskId: "default"`, because no caller reads it and the held answer's id stays inside the brain.
+- No extra timeout is put on the attached hold call: the client already rejects pending calls when the connection closes, and a daemon that is stuck on a live connection is out of scope.
+- `Presence` carries `attached`, set where the desktop knows its mode, because the renderer cannot tell by itself.
+- Attached, an edit reorders each waiting caption list so the edit's own captions go first and the older ones follow, because the daemon answers the edit before the chat messages it still holds. Captions of those messages stay; trimming them would drop words the daemon still runs.
+- The renderer settles its waiting captions only after it saw a hold begin, so a window reloaded during a hold does not empty its lists.
+- A settle after a reload keeps the captions, and a repeated "unspoken" mark for one reply leaves one mark.
+- The log is rebuilt from history only in `loadHistory`, so that is where the mark is re-applied.
