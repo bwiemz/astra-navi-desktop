@@ -536,12 +536,36 @@ describe("what is waiting when a pause for his words ends", () => {
     expect(takeSaid(edit, { initiated: false }, HELD_AT + 1000).said).toBe("his words");
   });
 
-  it("changes nothing on an edit while attached, nor on any other ending", () => {
-    // Attached, her daemon keeps the messages queued before the pause, so their captions stay.
+  it("attached, puts his edit first and keeps what was queued before the pause behind it", () => {
+    // Her daemon keeps the messages queued before the pause, and her brain answers his edit
+    // before them: the edit's caption goes first, and each queued reply keeps its own.
     const attached = lists();
     settleWaiting(attached, "edit", HELD_AT, true);
-    expect(attached).toEqual(lists());
+    expect(attached.here.map((said) => said.text)).toEqual(["his words", "typed before"]);
+    expect(attached.away.map((said) => said.text)).toEqual(["phone during", "phone before"]);
+    expect(takeSaid(attached, { initiated: false }, HELD_AT + 1000).said).toBe("his words");
+    expect(takeSaid(attached, { initiated: false }, HELD_AT + 2000).said).toBe("typed before");
 
+    // Each part keeps its own order.
+    const many: SaidWaiting = {
+      here: [
+        { text: "first queued", at: HELD_AT - 2000 },
+        { text: "second queued", at: HELD_AT - 1000 },
+        { text: "first edit words", at: HELD_AT + 100 },
+        { text: "second edit words", at: HELD_AT + 200 },
+      ],
+      away: [],
+    };
+    settleWaiting(many, "edit", HELD_AT, true);
+    expect(many.here.map((said) => said.text)).toEqual([
+      "first edit words",
+      "second edit words",
+      "first queued",
+      "second queued",
+    ]);
+  });
+
+  it("changes nothing on any other ending", () => {
     for (const how of [
       "no-words",
       "not-for-her",

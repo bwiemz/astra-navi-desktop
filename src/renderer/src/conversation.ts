@@ -186,9 +186,10 @@ export function dropWaiting(waiting: SaidWaiting, typedTaken: number): void {
 /**
  * Her work was paused for his words from `heldSince`, and the pause has ended `how`. On
  * `words` what he said then was a work phrase for the held work, which no reply answers,
- * so it goes. On `edit` her brain dropped what was queued before the pause and answers
- * his new words next, so only those stay. Attached to her daemon, an edit keeps the
- * queued messages there, and their captions stay too. Any other ending changes nothing.
+ * so it goes. On `edit` her brain answers his new words next. It dropped what was queued
+ * before the pause, so only his words stay. Attached to her daemon, those queued messages
+ * stay queued there and are answered after his edit, so his words go first and theirs
+ * follow, each in their own order. Any other ending changes nothing.
  */
 export function settleWaiting(
   waiting: SaidWaiting,
@@ -196,12 +197,16 @@ export function settleWaiting(
   heldSince: number,
   attached = false,
 ): void {
+  const during = (said: Said): boolean => said.at >= heldSince;
+  const before = (said: Said): boolean => said.at < heldSince;
   if (how === "words") {
-    waiting.here = waiting.here.filter((said) => said.at < heldSince);
-    waiting.away = waiting.away.filter((said) => said.at < heldSince);
-  } else if (how === "edit" && !attached) {
-    waiting.here = waiting.here.filter((said) => said.at >= heldSince);
-    waiting.away = waiting.away.filter((said) => said.at >= heldSince);
+    waiting.here = waiting.here.filter(before);
+    waiting.away = waiting.away.filter(before);
+  } else if (how === "edit") {
+    for (const list of ["here", "away"] as const) {
+      const queued = attached ? waiting[list].filter(before) : [];
+      waiting[list] = [...waiting[list].filter(during), ...queued];
+    }
   }
 }
 

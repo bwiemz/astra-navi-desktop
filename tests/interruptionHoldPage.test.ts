@@ -230,7 +230,7 @@ describe("the window while her work waits for his words", () => {
     expect(steps("#log-list")).toEqual(spokenOver);
   });
 
-  it("after an edit the next caption is his new words, and attached the queued one stays", async () => {
+  it("after an edit the next caption is his new words, and attached the queued one follows", async () => {
     const companion = await open();
     // The page's clock only: each thing is said at a known moment, before or during the pause.
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -264,10 +264,50 @@ describe("the window while her work waits for his words", () => {
     await editOver("one");
     expect(captions()).toEqual(["Book a flight one", "Make it Paris one"]);
 
-    // Attached, her daemon keeps what was queued before the pause, and so its caption stays.
+    // Attached, her daemon keeps what was queued before the pause and answers it after the edit.
     companion.pushPresence({ attached: true });
     await companion.settle();
     await editOver("two");
-    expect(captions().slice(2)).toEqual(["Book a flight two", "Queued before two"]);
+    brain(companion, thinking("two-3"));
+    brain(companion, { type: "text", delta: "And the queued one." });
+    brain(companion, IDLE);
+    await companion.settle();
+    expect(captions().slice(2)).toEqual([
+      "Book a flight two",
+      "Make it Paris two",
+      "Queued before two",
+    ]);
+  });
+
+  it("a pause that ends without having begun here leaves the captions as they were", async () => {
+    // The window was reloaded while her work was held: it saw the end of the pause, not its start.
+    const companion = await open();
+    voice(companion, { type: "heard", text: "What is the weather" });
+    await companion.settle();
+    brain(companion, { type: "hold", state: "settled", how: "words" });
+    brain(companion, thinking("r1"));
+    brain(companion, { type: "text", delta: "Sunny." });
+    brain(companion, IDLE);
+    await companion.settle();
+    expect(
+      companion.queryAll<HTMLElement>("#log-list .log-said").map((said) => said.textContent),
+    ).toEqual(["What is the weather"]);
+  });
+
+  it("remembers the newest 50 replies not read aloud, and lets the oldest go", async () => {
+    const companion = await open();
+    // Their speech was dropped before any of their entries was drawn.
+    for (let index = 0; index <= 50; index++) {
+      voice(companion, { type: "unspoken", reply: `u${index}` });
+    }
+    await companion.settle();
+    for (const reply of ["u0", "u1", "u50"]) {
+      startReply(companion, reply, `Answer ${reply}.`);
+      brain(companion, IDLE);
+    }
+    await companion.settle();
+    expect(marksIn(herElement(companion, "u0"))).toEqual([]);
+    expect(marksIn(herElement(companion, "u1"))).toHaveLength(1);
+    expect(marksIn(herElement(companion, "u50"))).toHaveLength(1);
   });
 });

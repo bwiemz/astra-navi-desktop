@@ -2006,8 +2006,9 @@ function onBrainEvent(event: BrainEvent): void {
         held = true;
         heldSince = Date.now();
       } else {
+        // A window reloaded while held never saw the pause begin, so it has no start to go by.
+        if (held) settleWaiting(saidWaiting, event.how, heldSince, attachedToDaemon);
         held = false;
-        settleWaiting(saidWaiting, event.how, heldSince, attachedToDaemon);
         if (event.how === "edit") editCutIn = true;
       }
       updateStatusPill();
