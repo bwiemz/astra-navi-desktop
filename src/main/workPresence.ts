@@ -20,6 +20,7 @@ import type { PerchDisplay, PerchPauseReason, PerchRect } from "../shared/window
 import {
   WORK_PRESENCE_LINGER_MS,
   WORK_PRESENCE_REACH_CAP_MS,
+  WORK_PRESENCE_READ_MS,
   WORK_PRESENCE_STALE_HOME_MS,
   WORK_PRESENCE_TRIP_CAP_MS,
   type PresenceRect,
@@ -151,8 +152,11 @@ export class WorkPresenceController {
   private pending: PendingReply | null = null;
   private side: Side = "right";
   private turnEnded = false;
-  /** After the turn: her balloon was reported open, so she waits for it to close. */
-  private balloonSeenOpen = false;
+  /**
+   * After the turn: when her reading cap runs out, set the first time her balloon is reported
+   * open (RB34); null until then.
+   */
+  private readUntil: number | null = null;
   private lastActivityAt = 0;
   /** After the turn: the linger, or the wait for a first report of her balloon. */
   private homeTimer: Timer | null = null;
@@ -185,9 +189,10 @@ export class WorkPresenceController {
 
   /**
    * Her turn is over: "done". Without reply text she goes home after the linger. With text she
-   * waits for her balloon: once it is reported open she stays, with no time limit, until it
-   * closes plus the linger; if it is never reported open she goes home after the stale-home span
-   * (a renderer that does not report it).
+   * waits for her balloon: once it is reported open she stays until it closes plus the linger, or
+   * until the reading cap, whichever comes first (RB34), and goes home with the balloon still
+   * showing; if it is never reported open she goes home after the stale-home span (a renderer
+   * that does not report it).
    */
   onTurnEnded(hasReplyText: boolean): void {
     if (this.disposed || !this.active || this.turnEnded) return;
@@ -199,16 +204,20 @@ export class WorkPresenceController {
     this.goHomeIn(hasReplyText ? WORK_PRESENCE_STALE_HOME_MS : WORK_PRESENCE_LINGER_MS);
   }
 
-  /** Her ask box, log or balloon opened or closed; once her turn is over the balloon decides. */
+  /**
+   * Her ask box, log or balloon opened or closed; once her turn is over the balloon decides. On
+   * Linux her whole window takes clicks, so she never stays over his work longer than the
+   * reading cap: the balloon is part of her window and goes home with her, never hidden.
+   */
   onUiOpenState(state: StageUiOpenState): void {
     if (this.disposed || !this.active || !this.turnEnded) return;
+    const now = this.deps.now();
     if (state.balloonOpen) {
-      // He is reading her reply: she stays, however long, until it closes.
-      this.clearHomeTimer();
-      this.balloonSeenOpen = true;
-    } else if (this.balloonSeenOpen) {
-      this.balloonSeenOpen = false;
-      this.goHomeIn(WORK_PRESENCE_LINGER_MS);
+      // He is reading her reply: she stays until it closes, or until the reading cap.
+      this.readUntil ??= now + WORK_PRESENCE_READ_MS;
+      this.goHomeIn(Math.max(0, this.readUntil - now));
+    } else if (this.readUntil !== null) {
+      this.goHomeIn(Math.max(0, Math.min(WORK_PRESENCE_LINGER_MS, this.readUntil - now)));
     }
   }
 
@@ -383,7 +392,7 @@ export class WorkPresenceController {
     if (inPlace && this.trip !== null) this.trip.settled = true;
     this.active = true;
     this.turnEnded = false;
-    this.balloonSeenOpen = false;
+    this.readUntil = null;
     this.clearHomeTimer();
     this.armStaleHome();
   }
@@ -453,7 +462,7 @@ export class WorkPresenceController {
     this.active = false;
     this.trip = null;
     this.turnEnded = false;
-    this.balloonSeenOpen = false;
+    this.readUntil = null;
   }
 
   /** Exactly the `StageWorkPresence` keys, numbers copied: nothing else can ride along. */

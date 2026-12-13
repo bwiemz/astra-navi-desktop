@@ -92,6 +92,11 @@ export const WORK_PRESENCE_REACH_CAP_MS = 400;
 export const WORK_PRESENCE_DAEMON_CAP_MS = 1500;
 /** How long she lingers at a work window after the last target. */
 export const WORK_PRESENCE_LINGER_MS = 2500;
+/**
+ * After her turn she stays at the work window for at most this long once her reply balloon is
+ * seen open, then goes home with the balloon still showing (RB34).
+ */
+export const WORK_PRESENCE_READ_MS = 8000;
 /** She goes home this long after the last target even if no turn end arrives. */
 export const WORK_PRESENCE_STALE_HOME_MS = 20000;
 /** How long a window that has not appeared yet is watched for. */

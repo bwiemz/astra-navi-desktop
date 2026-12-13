@@ -479,7 +479,10 @@ describe("WorkPresenceController: pause", () => {
 });
 
 describe("WorkPresenceController: done, linger and home", () => {
-  it("RB20: with reply text she stays while the balloon is open, 30 s and more, then returns 2,500 ms after it closes", async () => {
+  const OPEN = { askOpen: false, logOpen: false, balloonOpen: true };
+  const CLOSED = { askOpen: false, logOpen: false, balloonOpen: false };
+
+  it("RB34: with the balloon still open she returns 8 s after it was first reported open, balloon and all", async () => {
     const h = harness();
     void h.controller.handle(PRESS);
     h.perch.settle();
@@ -488,19 +491,66 @@ describe("WorkPresenceController: done, linger and home", () => {
     h.controller.onTurnEnded(true);
     expect(h.last()?.phase).toBe("done");
     await vi.advanceTimersByTimeAsync(100);
-    h.controller.onUiOpenState({ askOpen: false, logOpen: false, balloonOpen: true });
-    // Past both the stale-home span from the last target and 20 s from the turn end.
-    await vi.advanceTimersByTimeAsync(30_000);
+    h.controller.onUiOpenState(OPEN);
+    const afterDone = h.sent.length;
+    await vi.advanceTimersByTimeAsync(7_999);
     expect(h.phases()).not.toContain("return");
     expect(h.perch.endVisit).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    // Only `return`: main never asks the renderer to hide the reply; it rides home with her.
+    expect(h.phases().slice(afterDone)).toEqual(["return"]);
+    expect(h.last()).toMatchObject({ phase: "return", targetId: null, kind: null });
+    expect(h.perch.endVisit).toHaveBeenCalledTimes(1);
     expect(vi.getTimerCount()).toBe(0);
-    h.controller.onUiOpenState({ askOpen: false, logOpen: false, balloonOpen: false });
+    // The balloon closing later, at home, changes nothing.
+    h.controller.onUiOpenState(CLOSED);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(h.phases().slice(afterDone)).toEqual(["return"]);
+  });
+
+  it("RB34: the balloon closed 3 s after it opened: return 2,500 ms later, at 5.5 s", async () => {
+    const h = harness();
+    void h.controller.handle(TYPE);
+    h.perch.settle();
+    h.controller.onTurnEnded(true);
+    h.controller.onUiOpenState(OPEN);
+    await vi.advanceTimersByTimeAsync(3_000);
+    h.controller.onUiOpenState(CLOSED);
     await vi.advanceTimersByTimeAsync(2_499);
     expect(h.phases()).not.toContain("return");
     await vi.advanceTimersByTimeAsync(1);
     expect(h.last()?.phase).toBe("return");
     expect(h.perch.endVisit).toHaveBeenCalledTimes(1);
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("RB34: the balloon closed at 7 s: the reading cap at 8 s comes first", async () => {
+    const h = harness();
+    void h.controller.handle(TYPE);
+    h.perch.settle();
+    h.controller.onTurnEnded(true);
+    h.controller.onUiOpenState(OPEN);
+    await vi.advanceTimersByTimeAsync(7_000);
+    h.controller.onUiOpenState(CLOSED);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(h.phases()).not.toContain("return");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.last()?.phase).toBe("return");
+  });
+
+  it("RB34: a new target 6 s into the reading cancels the pending return", async () => {
+    const h = harness();
+    void h.controller.handle(TYPE);
+    h.perch.settle();
+    h.controller.onTurnEnded(true);
+    h.controller.onUiOpenState(OPEN);
+    await vi.advanceTimersByTimeAsync(6_000);
+    void h.controller.handle(POINTER);
+    expect(h.last()).toMatchObject({ phase: "travel", targetId: "t-pointer" });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(h.phases()).not.toContain("return");
+    expect(h.perch.endVisit).not.toHaveBeenCalled();
+    expect(h.perch.visit).toHaveBeenCalledTimes(2);
   });
 
   it("RB20: with reply text and no balloon report at all, she returns 20 s after the turn end", async () => {
@@ -526,20 +576,22 @@ describe("WorkPresenceController: done, linger and home", () => {
     expect(h.phases()).not.toContain("return");
   });
 
-  it("the balloon opening again during the linger holds her there until it closes", async () => {
+  it("the balloon opening again during the linger holds her until the reading cap from its first opening", async () => {
     const h = harness();
     void h.controller.handle(TYPE);
     h.perch.settle();
     h.controller.onTurnEnded(true);
-    h.controller.onUiOpenState({ askOpen: false, logOpen: false, balloonOpen: true });
-    h.controller.onUiOpenState({ askOpen: false, logOpen: false, balloonOpen: false });
+    h.controller.onUiOpenState(OPEN);
+    h.controller.onUiOpenState(CLOSED);
     await vi.advanceTimersByTimeAsync(2_000);
-    h.controller.onUiOpenState({ askOpen: false, logOpen: false, balloonOpen: true });
-    await vi.advanceTimersByTimeAsync(30_000);
+    h.controller.onUiOpenState(OPEN);
+    // Past the linger from the close: the open balloon keeps her.
+    await vi.advanceTimersByTimeAsync(5_999);
     expect(h.phases()).not.toContain("return");
-    h.controller.onUiOpenState({ askOpen: false, logOpen: false, balloonOpen: false });
-    await vi.advanceTimersByTimeAsync(2_500);
+    // 8 s after the balloon was first seen open, not after it opened again.
+    await vi.advanceTimersByTimeAsync(1);
     expect(h.last()?.phase).toBe("return");
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("without reply text: return 2,500 ms after the turn ends", async () => {
