@@ -171,7 +171,7 @@ export function parseWatchUntil(until: string, now: Date): WatchDeadline {
   const lowered = until
     .toLowerCase()
     .trim()
-    .replace(/[.!]+$/, "");
+    .replace(/(?<![.!])[.!]+$/, "");
   const leading = LEADING.exec(lowered);
   const text = leading ? lowered.slice(leading[0].length) : lowered;
   const lengthWord = leading?.[1]?.startsWith("for") || leading?.[1] === "in";
