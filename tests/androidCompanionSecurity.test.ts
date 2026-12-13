@@ -6,6 +6,15 @@ import { describe, expect, it } from "vitest";
 
 const execFileAsync = promisify(execFile);
 
+/**
+ * `build-android-native.sh --check-layout` compiles the JNI library with the host g++ and reads
+ * its ELF segments wherever a JDK's headers are found (CI's runners set JAVA_HOME). That cold
+ * compile takes about 3 s there, most of the 5 s a test gets by default, so it runs in a test of
+ * its own with room for a busy runner, and one that hangs fails with the command's own error.
+ */
+const NATIVE_CHECK_TEST_MS = 30_000;
+const NATIVE_CHECK_KILL_MS = 25_000;
+
 const PHONE_DIR = join(process.cwd(), "phone-app");
 const PHONE_JAVA = join(PHONE_DIR, "java", "app", "astranavi", "station");
 const WEAR_DIR = join(process.cwd(), "wear-app");
@@ -589,12 +598,20 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     expect(nativeSh).toContain("readelf -lW");
     expect(nativeSh).toContain("astra-navi-edge-arm64.apk");
     await execFileAsync("bash", ["-n", join(process.cwd(), "scripts", "build-android-native.sh")]);
-    const { stdout } = await execFileAsync("bash", [
-      join(process.cwd(), "scripts", "build-android-native.sh"),
-      "--check-layout",
-    ]);
-    expect(stdout).toContain("Native Android 16 KB ELF layout check OK");
   });
+
+  it(
+    "passes the native layout check, compiling the edge library with 16 KB ELF segments where a JDK is present",
+    async () => {
+      const { stdout } = await execFileAsync(
+        "bash",
+        [join(process.cwd(), "scripts", "build-android-native.sh"), "--check-layout"],
+        { timeout: NATIVE_CHECK_KILL_MS },
+      );
+      expect(stdout).toContain("Native Android 16 KB ELF layout check OK");
+    },
+    NATIVE_CHECK_TEST_MS,
+  );
 
   it("enforces Phase 5 C-5 Android 16 Live Updates, opt-in BubbleMetadata, Wear ProtoLayout/Complication/Ambient, and Phone Relay pcOnly refusal", async () => {
     const manifest = await readFile(join(PHONE_DIR, "AndroidManifest.xml"), "utf8");
