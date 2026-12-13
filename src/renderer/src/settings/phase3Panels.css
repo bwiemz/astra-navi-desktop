@@ -350,7 +350,7 @@
 .p3-hearing-head,
 .p3-hearing-summary {
   display: grid;
-  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-columns: 1.1em minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr);
   gap: 8px;
   align-items: center;
 }
@@ -372,7 +372,34 @@
 .p3-hearing-summary {
   padding: 6px 10px;
   cursor: pointer;
+  list-style: none;
   color: var(--starlight);
+}
+
+.p3-hearing-summary::-webkit-details-marker {
+  display: none;
+}
+
+.p3-hearing-summary::before {
+  content: "▸";
+  color: var(--holo);
+}
+
+.p3-hearing-details[open] > .p3-hearing-summary::before {
+  content: "▾";
+}
+
+.p3-hearing-summary:focus-visible {
+  outline: 2px solid var(--holo);
+  outline-offset: 2px;
+}
+
+.p3-hearing-head::before {
+  content: "";
+}
+
+.p3-hearing-slow {
+  color: var(--beacon);
 }
 
 .p3-hearing-num {

@@ -130,6 +130,8 @@ export interface TurnXrayDiagnosticsSnapshot {
   firstTextMs?: number | null;
   /** True when the latest turn was typed, so `ttfaMs` is null and there is no audio time. */
   latestTyped?: boolean;
+  /** Attached to a separate service: the first result is not measured here. */
+  firstResultUnmeasured?: true;
   vramUsedMb: number | null;
   vramTotalMb: number | null;
   cpuRamUsedMb: number | null;

@@ -764,6 +764,7 @@ export function registerCompanionSoulIpc(deps: CompanionSoulIpcDeps): void {
         ttfaMs,
         heardFrom: latestTyped ? undefined : latestSpoken?.heardFrom,
         latestTyped,
+        ...(deps.attachedClient?.() ? { firstResultUnmeasured: true as const } : {}),
         recentHearing,
         firstTextMs,
         vramUsedMb: toMb(govSnap?.allocatedVramBytes),

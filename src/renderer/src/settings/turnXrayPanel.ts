@@ -34,6 +34,8 @@ export interface TurnXrayDiagnosticsSnapshot {
   firstTextMs?: number | null;
   /** The latest turn was typed: never show a spoken number for it. */
   latestTyped?: boolean;
+  /** Attached mode: first result is not measured, so say why instead of a bare dash. */
+  firstResultUnmeasured?: true;
   vramUsedMb: number | null;
   vramTotalMb: number | null;
   cpuRamUsedMb: number | null;
@@ -108,6 +110,17 @@ const HEARD_FROM_LABEL: Record<HearingHeardFrom, string> = {
   firstCue: "cue",
 };
 
+const HEARD_FROM_DETAIL: Record<HearingHeardFrom, string> = {
+  answerStarted: "From her first audio",
+  answerScheduled: "From scheduled audio",
+  firstCue: "From the cue",
+};
+
+const ROUTE_LABEL: Record<HearingTurn["route"], string> = {
+  voice: "Voice",
+  fast: "Fast command",
+};
+
 const MAX_HEARING_ROWS = 10;
 
 function ms(value: number | undefined): string {
@@ -116,7 +129,11 @@ function ms(value: number | undefined): string {
 
 function clockTime(startedAt: number): string {
   if (!Number.isFinite(startedAt)) return "—";
-  return new Date(startedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return new Date(startedAt).toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
 }
 
 export function mountTurnXrayPanel(
@@ -133,6 +150,7 @@ export function mountTurnXrayPanel(
     recentHearing: options.initialDiagnostics?.recentHearing ?? [],
     firstTextMs: options.initialDiagnostics?.firstTextMs ?? null,
     latestTyped: options.initialDiagnostics?.latestTyped ?? false,
+    firstResultUnmeasured: options.initialDiagnostics?.firstResultUnmeasured,
     vramUsedMb: options.initialDiagnostics?.vramUsedMb ?? null,
     vramTotalMb: options.initialDiagnostics?.vramTotalMb ?? null,
     cpuRamUsedMb: options.initialDiagnostics?.cpuRamUsedMb ?? null,
@@ -216,14 +234,24 @@ export function mountTurnXrayPanel(
     const details = el("details", "p3-hearing-details");
     const summary = el("summary", "p3-hearing-summary");
     const source = turn.heardFrom ? ` (${HEARD_FROM_LABEL[turn.heardFrom]})` : "";
+    const when = clockTime(turn.startedAt);
+    summary.setAttribute(
+      "aria-label",
+      `Heard after ${ms(turn.heardAfterMs)}${turn.heardFrom ? `, from ${HEARD_FROM_LABEL[turn.heardFrom]}` : ""}, at ${when}, ${ROUTE_LABEL[turn.route].toLowerCase()}`,
+    );
+    const heard = el("span", "p3-hearing-num", `${ms(turn.heardAfterMs)}${source}`);
+    if (typeof turn.heardAfterMs === "number" && turn.heardAfterMs > 1000) {
+      heard.classList.add("p3-hearing-slow");
+    }
     summary.append(
-      el("span", "p3-hearing-num", `${ms(turn.heardAfterMs)}${source}`),
-      el("span", "p3-hearing-when", clockTime(turn.startedAt)),
-      el("span", "p3-hearing-route", turn.route),
+      heard,
+      el("span", "p3-hearing-when", when),
+      el("span", "p3-hearing-route", ROUTE_LABEL[turn.route]),
     );
     const fields = el("dl", "p3-hearing-fields");
-    const field = (key: string, label: string, value: string): void => {
+    const field = (key: string, label: string, value: string, hint?: string): void => {
       const dt = el("dt", "p3-hearing-label", label);
+      if (hint) dt.title = hint;
       const dd = el("dd", "p3-hearing-num", value);
       dd.dataset["hearingField"] = key;
       fields.append(dt, dd);
@@ -235,9 +263,12 @@ export function mountTurnXrayPanel(
     field(
       "firstResult",
       "First result",
-      turn.waitedOnHim === true
-        ? `${ms(turn.marks.firstResult)} · waited on you`
-        : ms(turn.marks.firstResult),
+      turn.marks.firstResult === undefined && diag.firstResultUnmeasured === true
+        ? "Not measured when attached"
+        : turn.waitedOnHim === true
+          ? `${ms(turn.marks.firstResult)} · waited on you`
+          : ms(turn.marks.firstResult),
+      "Not measured when the app is attached to a separate background service",
     );
     field(
       "interruptions",
@@ -259,6 +290,7 @@ export function mountTurnXrayPanel(
       return;
     }
     const header = el("li", "p3-hearing-head");
+    header.setAttribute("aria-hidden", "true");
     header.append(
       el("span", "", "Heard after"),
       el("span", "", "When"),
@@ -270,18 +302,21 @@ export function mountTurnXrayPanel(
   const render = (): void => {
     const heardAfter = diag.ttfaMs;
     if (diag.latestTyped === true) {
-      ttfaMetric.valueEl.textContent =
-        typeof diag.firstTextMs === "number"
-          ? `first words on screen after ${Math.round(diag.firstTextMs)} ms`
-          : "— (latest turn was typed)";
-      ttfaMetric.detailEl.textContent = "Typed turn, no audio";
+      if (typeof diag.firstTextMs === "number") {
+        ttfaMetric.valueEl.textContent = `${Math.round(diag.firstTextMs)} ms`;
+        ttfaMetric.detailEl.textContent = "First words on screen (typed turn, no audio)";
+      } else {
+        ttfaMetric.valueEl.textContent = "—";
+        ttfaMetric.detailEl.textContent = "Latest turn was typed";
+      }
     } else if (heardAfter !== null) {
-      const source = diag.heardFrom ? ` (from ${HEARD_FROM_LABEL[diag.heardFrom]})` : "";
-      ttfaMetric.valueEl.textContent = `${Math.round(heardAfter)} ms${source}`;
-      ttfaMetric.detailEl.textContent =
-        heardAfter <= 1000 ? "Within < 1000 ms target" : "Above 1000 ms target";
+      ttfaMetric.valueEl.textContent = `${Math.round(heardAfter)} ms`;
+      const from = diag.heardFrom ? `${HEARD_FROM_DETAIL[diag.heardFrom]} · ` : "";
+      ttfaMetric.detailEl.textContent = `${from}${
+        heardAfter <= 1000 ? "within target < 1000 ms" : "above target < 1000 ms"
+      }`;
     } else {
-      ttfaMetric.valueEl.textContent = "— ms";
+      ttfaMetric.valueEl.textContent = "—";
       ttfaMetric.detailEl.textContent = "Awaiting spoken turn telemetry";
     }
 

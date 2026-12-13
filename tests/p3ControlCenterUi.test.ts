@@ -989,14 +989,19 @@ describe("Phase 3 Control Center UIs — anchors, DOM safety, panels, and lock/o
       });
       const metric = root.querySelector('[data-metric="ttfa"]');
       expect(metric?.textContent).toContain("Heard her after");
-      expect(metric?.textContent).toContain("1010 ms (from her first audio)");
+      expect(metric?.textContent).toContain("1010 ms");
+      expect(metric?.textContent).toContain("From her first audio");
+      expect(root.querySelector('[data-metric="ttfa"] .p3-metric-value')?.textContent).toBe("1010 ms");
       expect(text()).not.toContain("Time-to-First-Audio");
       const rows = root.querySelectorAll("[data-hearing-row]");
       expect(rows).toHaveLength(2);
       expect(rows[1]?.textContent).toContain("640 ms");
       expect(rows[1]?.textContent).toContain("cue");
-      expect(rows[1]?.textContent).toContain("fast");
-      expect(rows[0]?.textContent).toContain("voice");
+      expect(rows[1]?.textContent).toContain("Fast command");
+      expect(rows[0]?.textContent).toContain("Voice");
+      const label = (rows[0]?.querySelector("summary") as unknown as { getAttribute: (n: string) => string | null }).getAttribute("aria-label");
+      expect(label).toMatch(/^Heard after 1010 ms, from her first audio, at .+, voice$/);
+      expect(root.querySelector(".p3-hearing-head")?.textContent).toContain("Route");
       expect(rows[0]?.textContent).toContain("2000 ms");
       expect(rows[0]?.textContent).toContain("130 ms");
       expect(rows[1]?.textContent).toContain("waited on you");
@@ -1005,20 +1010,21 @@ describe("Phase 3 Control Center UIs — anchors, DOM safety, panels, and lock/o
 
     it("names scheduled audio as the source and shows the empty state", async () => {
       const sched = await mountWith({ ttfaMs: 900, heardFrom: "answerScheduled", recentHearing: [] });
-      expect(sched.text()).toContain("900 ms (from scheduled audio)");
+      expect(sched.text()).toContain("From scheduled audio · within target");
       expect(sched.text()).toContain("No spoken turns yet since the app started");
     });
 
     it("names a cue as the source when nothing else played", async () => {
       const cue = await mountWith({ ttfaMs: 420, heardFrom: "firstCue", recentHearing: [] });
-      expect(cue.text()).toContain("420 ms (from cue)");
+      expect(cue.text()).toContain("From the cue");
     });
 
     it("a typed latest turn is shown as text, not audio", async () => {
       const { root } = await mountWith({ ttfaMs: null, latestTyped: true, firstTextMs: 350, recentHearing: [] });
       const metric = root.querySelector('[data-metric="ttfa"]');
-      expect(metric?.textContent).toContain("first words on screen after 350 ms");
-      expect(metric?.textContent).not.toContain("from her first audio");
+      expect(metric?.textContent).toContain("350 ms");
+      expect(metric?.textContent).toContain("First words on screen (typed turn, no audio)");
+      expect(metric?.textContent).not.toContain("first audio");
     });
 
     it("a typed latest turn without a first word never shows a spoken number", async () => {
@@ -1030,8 +1036,22 @@ describe("Phase 3 Control Center UIs — anchors, DOM safety, panels, and lock/o
         recentHearing: [],
       });
       const text = root.querySelector('[data-metric="ttfa"]')?.textContent ?? "";
-      expect(text).toContain("— (latest turn was typed)");
+      expect(text).toContain("Latest turn was typed");
+      expect(root.querySelector('[data-metric="ttfa"] .p3-metric-value')?.textContent).toBe("—");
       expect(text).not.toContain("777");
+    });
+
+    it("attached mode says why the first result is missing", async () => {
+      const { root } = await mountWith({
+        ttfaMs: 640,
+        heardFrom: "firstCue",
+        firstResultUnmeasured: true,
+        recentHearing: [hearingTurn({ marks: { transcript: 200, firstCue: 640 }, interruptions: [] })],
+      });
+      const row = root.querySelector("[data-hearing-row]");
+      expect(row?.querySelector('[data-hearing-field="firstResult"]')?.textContent).toBe(
+        "Not measured when attached",
+      );
     });
 
     it("a missing first result shows a dash", async () => {
