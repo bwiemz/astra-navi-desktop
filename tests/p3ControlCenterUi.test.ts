@@ -939,6 +939,8 @@ describe("Phase 3 Control Center UIs — anchors, DOM safety, panels, and lock/o
   describe("Turn X-Ray hearing timeline", () => {
     interface DomLike {
       textContent: string | null;
+      hidden?: boolean;
+      classList: { contains: (name: string) => boolean };
       querySelector: (selector: string) => DomLike | null;
       querySelectorAll: (selector: string) => ArrayLike<DomLike>;
     }
@@ -958,6 +960,8 @@ describe("Phase 3 Control Center UIs — anchors, DOM safety, panels, and lock/o
       diagnostics: Record<string, unknown>,
       traces: ShownTrace[] = [],
     ): Promise<{ root: DomLike; text: () => string }> => {
+      // A test may mount more than once: end the earlier sandbox so its globals are not leaked.
+      activeSandbox?.cleanup();
       activeSandbox = createHappyDomSandbox();
       const root = activeSandbox.window.document.createElement("div");
       activeSandbox.window.document.body.append(root);
@@ -1006,6 +1010,73 @@ describe("Phase 3 Control Center UIs — anchors, DOM safety, panels, and lock/o
       expect(rows[0]?.textContent).toContain("130 ms");
       expect(rows[1]?.textContent).toContain("waited on you");
       expect(rows[0]?.textContent).not.toContain("waited on you");
+    });
+
+    describe("the budget line", () => {
+      const lineOf = (root: DomLike): DomLike | null =>
+        root.querySelector("[data-budget-stop]");
+
+      it("shows only on a budget-stopped latest turn, with seconds in the code font", async () => {
+        const { root } = await mountWith({
+          recentHearing: [],
+          budgetStop: { kind: "spoken", limitMs: 20_000, usedMs: 21_400, notStarted: ["web_search", "read_file"] },
+        });
+        const line = lineOf(root);
+        expect(line).not.toBeNull();
+        expect(line?.querySelector("summary")?.textContent).toBe(
+          "Stopped at the time budget: 20 s for a spoken turn, 21.4 s used",
+        );
+        const nums = line?.querySelectorAll("summary .p3-budget-num") ?? [];
+        expect(Array.from(nums).map((n) => n.textContent)).toEqual(["20 s", "21.4 s"]);
+        expect(line?.classList.contains("p3-budget-stop")).toBe(true);
+        expect(line?.textContent).toContain("Not started: web_search, read_file");
+      });
+
+      it("uses the kind words for typed, event and away turns", async () => {
+        const words: Array<[string, string]> = [
+          ["typed", "typed turn"],
+          ["event", "turn she started"],
+          ["away", "turn while you were away"],
+        ];
+        for (const [kind, phrase] of words) {
+          const { root } = await mountWith({
+            recentHearing: [],
+            budgetStop: { kind, limitMs: 30_000, usedMs: 30_040, notStarted: [] },
+          });
+          expect(lineOf(root)?.querySelector("summary")?.textContent).toBe(
+            `Stopped at the time budget: 30 s for a ${phrase}, 30.0 s used`,
+          );
+          expect(lineOf(root)?.textContent).not.toContain("Not started");
+        }
+      });
+
+      it("always opens to something, even with nothing declined", async () => {
+        const { root } = await mountWith({
+          recentHearing: [],
+          budgetStop: { kind: "spoken", limitMs: 20_000, usedMs: 20_100, notStarted: [] },
+        });
+        expect(lineOf(root)?.querySelector(".p3-budget-detail")?.textContent).toBe(
+          "Wrapped up before her next step.",
+        );
+      });
+
+      it("says turn for a kind it does not know", async () => {
+        const { root } = await mountWith({
+          recentHearing: [],
+          budgetStop: { kind: "mystery", limitMs: 20_000, usedMs: 21_400, notStarted: [] },
+        });
+        const text = lineOf(root)?.querySelector("summary")?.textContent;
+        expect(text).toBe("Stopped at the time budget: 20 s for a turn, 21.4 s used");
+        expect(lineOf(root)?.textContent).not.toContain("undefined");
+      });
+
+      it("is absent when budgetStop is null or missing", async () => {
+        for (const diag of [{ recentHearing: [], budgetStop: null }, { recentHearing: [] }]) {
+          const line = lineOf((await mountWith(diag)).root);
+          expect(line?.hidden).toBe(true);
+          expect(line?.textContent).toBe("");
+        }
+      });
     });
 
     it("names scheduled audio as the source and shows the empty state", async () => {

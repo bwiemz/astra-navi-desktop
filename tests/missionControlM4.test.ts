@@ -295,6 +295,23 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
     expect(pauseBtn).toBeDefined();
     pauseBtn?.listeners.get("click")?.forEach((fn) => fn({}));
     expect(pausedIds).toEqual(["q1"]);
+    expect(queueRoot.findAll((el) => el.className === "card-title")[0]?.textContent).toBe(
+      "Background jobs",
+    );
+    const formRoot = new FakeElement("div");
+    renderAgentQueuePanel(formRoot, [], {
+      onPause: async () => undefined,
+      onResume: async () => undefined,
+      onCancel: async () => undefined,
+      onEnqueue: async () => undefined,
+    });
+    const jobInput = formRoot.findAll((el) => el.tagName === "input" && el.type === "text")[0];
+    expect(jobInput?.placeholder).toBe("New background job...");
+    expect(jobInput?.attributes.get("aria-label")).toBe("New background job title");
+    expect(formRoot.findAll((el) => el.tagName === "button")[0]?.textContent).toBe("Add job");
+    expect(
+      formRoot.findAll((el) => el.attributes.get("aria-label") === "Job priority"),
+    ).toHaveLength(1);
 
     const wsRoot = new FakeElement("div");
     const sentInputs: unknown[] = [];

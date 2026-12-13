@@ -1,7 +1,7 @@
 # When did he hear her: a timing record for each spoken turn
 
 Status: design, phase 7a of the companion roadmap (group decision G1, 2026-12-13). Approval is by
-group decision while Brandon is away (board rule 7); see "Decisions" at the end.
+group decision while the owner is away (board rule 7); see "Decisions" at the end.
 
 ## Why
 
@@ -250,7 +250,7 @@ avatar session's claims (3cfb4f). The touch is one dep line each plus one IPC ha
 
 ## Decisions
 
-- **G2.** Group decision 2026-12-13 (board rule 7, while Brandon was away): design approved; weighed in: companion roadmap [5f0faf], UI redesign [d9bb79], avatar presence [3cfb4f], memory provenance [3a98d3], saved tasks / self-repair [f7dfc8], Windows CI flakes [adbb97]. The UI review of the Turn X-Ray strip was by d9bb79.
+- **G2.** Group decision 2026-12-13 (board rule 7, while the owner was away): design approved; weighed in: companion roadmap [5f0faf], UI redesign [d9bb79], avatar presence [3cfb4f], memory provenance [3a98d3], saved tasks / self-repair [f7dfc8], Windows CI flakes [adbb97]. The UI review of the Turn X-Ray strip was by d9bb79.
 - **G3.** The implementation plan was approved by the same six sessions.
 
 Rulings made during the build:

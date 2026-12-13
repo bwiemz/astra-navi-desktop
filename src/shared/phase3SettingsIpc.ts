@@ -8,6 +8,7 @@ import type {
 } from "../core/cloudProfileCard.ts";
 import type { SemanticContextPulseSnapshot } from "../core/contextPulse.ts";
 import type { EpisodeKind } from "../core/episodic.ts";
+import type { TurnBudgetKind } from "../core/turnBudget.ts";
 import type { GuidedCoachSession } from "../core/guidedCoachCore.ts";
 import type { ManagedLlamaServerStatus } from "../core/llamaServerBackend.ts";
 import type { HearingHeardFrom, HearingTurn } from "./hearingTimeline.ts";
@@ -132,6 +133,13 @@ export interface TurnXrayDiagnosticsSnapshot {
   latestTyped?: boolean;
   /** Attached to a separate service: the first result is not measured here. */
   firstResultUnmeasured?: true;
+  /** The latest turn ran out of its time budget (null or absent: it did not). */
+  budgetStop?: {
+    kind: TurnBudgetKind;
+    limitMs: number;
+    usedMs: number;
+    notStarted: string[];
+  } | null;
   vramUsedMb: number | null;
   vramTotalMb: number | null;
   cpuRamUsedMb: number | null;

@@ -758,6 +758,24 @@ export function registerCompanionSoulIpc(deps: CompanionSoulIpcDeps): void {
         latestTyped && typedTrace !== undefined && typeof typedTrace.ms.firstWord === "number"
           ? Math.round(typedTrace.ms.firstWord)
           : null;
+      // A budget stop shows only while its turn is still the latest turn: a newer typed turn, or a
+      // newer spoken record (a fast voice command writes no trace), hides it.
+      const stoppedTurn = userTrace?.budget;
+      const stoppedIsLatest =
+        userTrace !== undefined &&
+        (latestTyped
+          ? typedTrace === userTrace
+          : userTrace.spoken === true &&
+            (latestSpoken === undefined || Date.parse(userTrace.at) >= latestSpoken.startedAt));
+      const budgetStop =
+        stoppedTurn !== undefined && stoppedIsLatest
+          ? {
+              kind: stoppedTurn.kind,
+              limitMs: stoppedTurn.limitMs,
+              usedMs: stoppedTurn.usedMs,
+              notStarted: stoppedTurn.notStarted,
+            }
+          : null;
       const toMb = (bytes: number | null | undefined): number | null =>
         typeof bytes === "number" && Number.isFinite(bytes) && bytes >= 0
           ? Math.round(bytes / (1024 * 1024))
@@ -775,6 +793,7 @@ export function registerCompanionSoulIpc(deps: CompanionSoulIpcDeps): void {
         ...(deps.attachedClient?.() ? { firstResultUnmeasured: true as const } : {}),
         recentHearing,
         firstTextMs,
+        budgetStop,
         vramUsedMb: toMb(govSnap?.allocatedVramBytes),
         vramTotalMb: govSnap && govSnap.totalVramBytes > 0 ? toMb(govSnap.totalVramBytes) : null,
         cpuRamUsedMb: toMb(govSnap?.currentRssBytes),

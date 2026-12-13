@@ -16,6 +16,8 @@
  * promises never to write down (a notification's text) is not in it at all.
  */
 
+import type { TurnBudgetKind } from "./turnBudget.ts";
+
 /** How a tool call ended, as the gate recorded it. */
 export type CallOutcome = "done" | "failed" | "declined" | "refused";
 
@@ -56,8 +58,12 @@ export interface TracedCheck {
     | "sum"
     | "wrong-sum"
     | "check-failed";
-  /** She was sent back to do it ("again"), a note was put under her reply ("note"), or a verifier error fell back ("skipped"). */
-  did: "again" | "note" | "skipped";
+  /**
+   * She was sent back to do it ("again"), a note was put under her reply ("note"), a verifier
+   * error fell back ("skipped"), or the turn was out of time and she was told to say plainly
+   * what was not done ("wrap-up").
+   */
+  did: "again" | "note" | "skipped" | "wrap-up";
 }
 
 export interface TurnTrace {
@@ -103,6 +109,14 @@ export interface TurnTrace {
   provider?: string;
   modelId?: string;
   costUsd?: number;
+  /** Present only when the turn's time budget ran out; such a turn is never trained on. */
+  budget?: {
+    kind: TurnBudgetKind;
+    limitMs: number;
+    usedMs: number;
+    stoppedAt: number;
+    notStarted: string[];
+  };
 }
 
 /** Long inputs and answers are cut to this many characters in a trace. */
@@ -162,6 +176,8 @@ export function correctedPairs(traces: readonly TurnTrace[]): CorrectedPair[] {
     const sentBack = first.checks.find((check) => check.did === "again");
     if (!second || !sentBack || first.kind !== "user" || second.kind !== "again") return;
     if (first.withheld || second.withheld || second.checks.length > 0) return;
+    // Out of time, a reply answers the app's "no time left", not his message.
+    if (first.budget || second.budget) return;
     if (!second.calls.some((call) => call.outcome === "done")) return;
     if (first.reply.trim() === "" || second.reply.trim() === "") return;
     pairs.push({
@@ -188,6 +204,8 @@ export function cleanExamples(traces: readonly TurnTrace[]): CleanExample[] {
       (trace, index) =>
         trace.kind === "user" &&
         !trace.withheld &&
+        // Out of time, a reply answers the app's "no time left", not his message.
+        !trace.budget &&
         trace.checks.length === 0 &&
         trace.reply.trim() !== "" &&
         trace.calls.length > 0 &&
@@ -215,6 +233,7 @@ export function cleanNoToolExamples(traces: readonly TurnTrace[]): CleanExample[
       (trace, index) =>
         trace.kind === "user" &&
         !trace.withheld &&
+        !trace.budget &&
         trace.checks.length === 0 &&
         trace.calls.length === 0 &&
         trace.reply.trim() !== "" &&
@@ -300,6 +319,8 @@ export interface ShownTrace {
   withheld: boolean;
   ms: TurnTrace["ms"];
   tokens: TurnTrace["tokens"];
+  /** Present only when the turn's time budget ran out. */
+  budget?: TurnTrace["budget"];
 }
 
 /** How much of each kind of text the page is given. */
@@ -341,15 +362,17 @@ export function describeCheck(check: TracedCheck): string {
   const did =
     check.did === "skipped"
       ? "skipped and fell back to local heuristics"
-      : check.did === "again"
-      ? check.found === "no-way"
-        ? "given every tool and sent back to try once more"
-        : check.found === "sum"
-          ? "sent back to use it"
-          : "sent back to do it properly"
-      : check.found === "wrong-sum"
-        ? "the right figure was put under her reply"
-        : "a note saying so was put under her reply";
+      : check.did === "wrap-up"
+        ? "out of time, so she was told to say plainly what was not done"
+        : check.did === "again"
+          ? check.found === "no-way"
+            ? "given every tool and sent back to try once more"
+            : check.found === "sum"
+              ? "sent back to use it"
+              : "sent back to do it properly"
+          : check.found === "wrong-sum"
+            ? "the right figure was put under her reply"
+            : "a note saying so was put under her reply";
   return `${FOUND[check.found]}: ${did}.`;
 }
 
@@ -414,5 +437,6 @@ export function forShow(traces: readonly TurnTrace[]): ShownTrace[] {
     withheld: trace.withheld,
     ms: trace.ms,
     tokens: trace.tokens,
+    ...(trace.budget ? { budget: trace.budget } : {}),
   }));
 }

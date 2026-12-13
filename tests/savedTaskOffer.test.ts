@@ -9,6 +9,11 @@ import { join } from "node:path";
 import type { ChatHistoryItem } from "node-llama-cpp";
 import { afterEach, describe, expect, it } from "vitest";
 import { Brain } from "../src/core/brain.ts";
+import {
+  BUDGET_OFFER_LINE,
+  CARRY_ON_CONFIRMATION,
+  type CarryOnJob,
+} from "../src/core/turnBudget.ts";
 import type { BrainEvent } from "../src/shared/ipc.ts";
 import { ConfigStore } from "../src/core/config.ts";
 import type { LocalEngine } from "../src/core/engine.ts";
@@ -365,7 +370,14 @@ interface Harness {
   history: () => ChatHistoryItem[];
   text: () => string;
   config: ConfigStore;
+  /** Each job "carry on" started, as the background queue was handed it (7b). */
+  started: CarryOnJob[];
+  /** The command of each step the runner really ran, listings and the task's own steps alike. */
+  stepCommands: string[];
 }
+
+/** How the test answers a question put to him: yes, no, or not at all (it waits). */
+type Answer = "allow" | "deny" | null;
 
 async function harness(
   script: (
@@ -380,6 +392,12 @@ async function harness(
     stepOutput?: string;
     /** Tool routing; on by default here, off is the default config. */
     fitting?: boolean;
+    /** A time budget on every turn, run by a clock the test holds (7b). */
+    budget?: { clock: { t: number }; limitMs: number };
+    /** How each question is answered; yes to all of them by default. */
+    answer?: (request: { id: string; title: string }) => Answer;
+    /** Which commands the runner's steps fail on; none by default. */
+    stepFails?: (command: string) => boolean;
   } = {},
 ): Promise<Harness> {
   const root = await mkdtemp(join(tmpdir(), "aichan-offer-"));
@@ -395,6 +413,8 @@ async function harness(
   await config.update({ fittingTools: options.fitting ?? true });
   const memory = new MemoryStore(join(dataDir, "memories.json"));
   await memory.load();
+  const started: CarryOnJob[] = [];
+  const stepCommands: string[] = [];
   const recorder = new WorkflowRecorder({ dataDir });
   const runner = new WorkflowRunner({
     dataDir,
@@ -406,7 +426,12 @@ async function harness(
       privateDirs: [dataDir],
       handsOff: config.value.handsOff,
     }),
-    stepExecutor: async () => ({ ok: true, output: options.stepOutput ?? "ok" }),
+    stepExecutor: async ({ renderedArgs }) => {
+      const command = String(renderedArgs["command"]);
+      stepCommands.push(command);
+      if (options.stepFails?.(command)) return { ok: false, error: "the disk was busy" };
+      return { ok: true, output: options.stepOutput ?? "ok" };
+    },
   });
   const events: BrainEvent[] = [];
   const offeredPerTurn: string[][] = [];
@@ -482,9 +507,32 @@ async function harness(
     historyFile: join(dataDir, "history.json"),
     workflowRecorder: () => recorder,
     workflowRunner: () => runner,
+    ...(options.budget
+      ? {
+          turnBudgets: {
+            spoken: options.budget.limitMs,
+            typed: options.budget.limitMs,
+            event: options.budget.limitMs,
+            away: options.budget.limitMs,
+          },
+          budgetClock: {
+            now: () => options.budget?.clock.t ?? 0,
+            wallNow: () => options.budget?.clock.t ?? 0,
+          },
+          continueInBackground: {
+            ready: () => true,
+            start: (job: CarryOnJob) => {
+              started.push(job);
+              return Promise.resolve({ id: "job-1", title: "tidy" });
+            },
+          },
+        }
+      : {}),
     emit: (e) => {
       events.push(e);
-      if (e.type === "permission") brainRef?.answerPermission(e.request.id, "allow");
+      if (e.type !== "permission") return;
+      const answer = options.answer ? options.answer(e.request) : "allow";
+      if (answer !== null) brainRef?.answerPermission(e.request.id, answer);
     },
   });
   brainRef = brain;
@@ -498,6 +546,8 @@ async function harness(
     historyAtPrompt,
     history: () => history,
     config,
+    started,
+    stepCommands,
     text: () =>
       events
         .filter((e): e is Extract<BrainEvent, { type: "text" }> => e.type === "text")
@@ -537,6 +587,55 @@ describe("Brain ends the reply with the offer", () => {
     expect(h.offeredPerTurn[2]).toContain("save_task");
     // And exactly once: the later replies carry no offer.
     expect(h.text().match(/one step\./g)).toHaveLength(1);
+  });
+
+  describe("with a time budget (7b)", () => {
+    const limitMs = 20_000;
+    // Three worked calls that change something, then time runs out and the fourth is declined.
+    const stoppedTurn =
+      (clock: { t: number }) =>
+      async (
+        turn: number,
+        {
+          fns,
+          say,
+        }: {
+          fns: Record<string, { handler: (a: unknown) => Promise<unknown> }>;
+          say: (s: string) => void;
+        },
+      ): Promise<void> => {
+        if (turn !== 1) return say("Okay.");
+        await threeCalls(fns);
+        clock.t += limitMs + 1;
+        await fns[TOOLS.runCommand]?.handler({ command: "ls", why: "once more" });
+        say("Tidied what I got to, Captain.");
+      };
+
+    it("a turn stopped by its time budget gets the carry-on offer and no save offer", async () => {
+      const clock = { t: 1_000 };
+      const h = await harness(stoppedTurn(clock), { budget: { clock, limitMs } });
+      h.brain.send("tidy the workspace");
+      await h.brain.whenIdle();
+      expect(h.text()).toContain("Tidied what I got to, Captain.");
+      expect(h.text()).toContain(BUDGET_OFFER_LINE);
+      expect(h.text()).not.toContain(SAVE_OFFER_LINES.en);
+    });
+
+    it("control: the same turn inside its budget still gets the save offer", async () => {
+      const clock = { t: 1_000 };
+      const h = await harness(
+        async (turn, { fns, say }) => {
+          if (turn !== 1) return say("Okay.");
+          await threeCalls(fns);
+          say("Tidied up, Captain.");
+        },
+        { budget: { clock, limitMs } },
+      );
+      h.brain.send("tidy the workspace");
+      await h.brain.whenIdle();
+      expect(h.text()).toContain(SAVE_OFFER_LINES.en);
+      expect(h.text()).not.toContain(BUDGET_OFFER_LINE);
+    });
   });
 
   it("puts the offer into the history the model holds, so his yes has something to answer", async () => {
@@ -1032,3 +1131,237 @@ describe.skipIf(process.platform === "win32")("she is pointed at the saved task 
     expect(recalls[0]?.match(/workflow:[a-z-]+/g)).toHaveLength(2);
   });
 });
+
+// On Windows a local command can't hold a blank (I2): the POSIX task saved here is refused there.
+describe.skipIf(process.platform === "win32")(
+  "a carry-on job and the saved task his turn already ran (7b)",
+  () => {
+    type Fns = Record<string, { handler: (a: unknown) => Promise<unknown> }>;
+    const draft = {
+      name: "Tidy tmp",
+      description: "Delete temp files in a folder",
+      params: [{ name: "folder", type: "string", description: "Where", example: "/tmp/astra-x" }],
+      steps: [
+        {
+          tool: "run_command",
+          args: { command: "find '{{folder}}' -name '*.tmp' -delete", why: "clean" },
+        },
+      ],
+    };
+    const NOTE =
+      'He may mean the task he saved, "Tidy tmp" (tool workflow:tidy-tmp). Use it rather than redoing the steps.';
+    const WORDS = "Run Tidy tmp again on /tmp/astra-x, then look over the workspace for me.";
+    const DONE_START = "\n\nAlready done:\n";
+    const DONE_END = "\n\nCarry on from there. Do not redo a change that already went through.";
+    const limitMs = 20_000;
+    const SUM = { expression: "2 + 2" };
+    const runTidy = async (fns: Fns): Promise<string> =>
+      String(await fns["workflow:tidy-tmp"]?.handler({ folder: "/tmp/astra-x" }));
+
+    /** What the job was told was already done, one line per call. */
+    function doneLines(task: string): string[] {
+      expect(task.startsWith(`${WORDS}${DONE_START}`)).toBe(true);
+      expect(task.endsWith(DONE_END)).toBe(true);
+      return task.slice(`${WORDS}${DONE_START}`.length, -DONE_END.length).split("\n");
+    }
+
+    /** How many times the task's own deleting step really ran, its listings left out. */
+    const deletions = (h: Harness): number =>
+      h.stepCommands.filter((command) => command.includes("-delete")).length;
+
+    /**
+     * Turn 1 works and turn 2 saves the task. Turn 3, in a new conversation, is his typed
+     * request: one gated call, then `third`, then time runs out and the next gated call is
+     * declined. He says "carry on". The job's turn is left to the test; on it, the model does
+     * `job`.
+     */
+    async function carriedOn(
+      third: (fns: Fns, brain: Brain) => Promise<void>,
+      options: {
+        job?: (fns: Fns) => Promise<void>;
+        answer?: (request: { id: string; title: string }) => Answer;
+        stepFails?: (command: string) => boolean;
+      } = {},
+    ): Promise<Harness> {
+      const clock = { t: 1_000 };
+      let made: Harness | null = null;
+      const self = (): Harness => {
+        if (!made) throw new Error("no harness yet");
+        return made;
+      };
+      made = await harness(
+        async (turn, { fns, say }) => {
+          if (turn === 1) {
+            await threeCalls(fns);
+            say("Tidied up, Captain.");
+          } else if (turn === 2) {
+            say(String(await fns[TOOLS.saveTask]?.handler(draft)));
+          } else if (turn === 3) {
+            await fns[TOOLS.calculate]?.handler(SUM);
+            await third(fns, self().brain);
+            clock.t += limitMs + 1;
+            await fns[TOOLS.calculate]?.handler(SUM);
+            say("That is as far as I got, Captain.");
+          } else {
+            await options.job?.(fns);
+            say("Okay.");
+          }
+        },
+        {
+          fitting: false,
+          budget: { clock, limitMs },
+          ...(options.answer ? { answer: options.answer } : {}),
+          ...(options.stepFails ? { stepFails: options.stepFails } : {}),
+        },
+      );
+      const h = made;
+      h.brain.send("tidy the workspace");
+      await h.brain.whenIdle();
+      h.brain.send("save that as a task");
+      await h.brain.whenIdle();
+      // What the commands of turn 1 printed latched the conversation; his request comes in a
+      // fresh one, so what each call said may be kept for the job.
+      await h.brain.newConversation({ keepLoaded: true });
+      h.brain.send(WORDS);
+      await h.brain.whenIdle();
+      expect(h.text()).toContain(BUDGET_OFFER_LINE);
+      h.brain.send("carry on");
+      await h.brain.whenIdle();
+      expect(h.text()).toContain(CARRY_ON_CONFIRMATION);
+      expect(h.started).toHaveLength(1);
+      return h;
+    }
+
+    /**
+     * The job's turn, as the background queue would send it, after he started a new
+     * conversation. Within a few turns of his, the task is still on offer as "used just now" and
+     * no line points at it; once that has passed (or a new conversation has), his words in the
+     * job's text are what the router goes by.
+     */
+    async function laterJobTurn(h: Harness): Promise<void> {
+      await h.brain.newConversation({ keepLoaded: true });
+      h.brain.send(h.started[0]?.task ?? "", { taskId: "queue:job-1" });
+      await h.brain.whenIdle();
+    }
+
+    it("the job is told the saved task already ran, in order with the other calls", async () => {
+      let ran = "";
+      const h = await carriedOn(async (fns) => {
+        ran = await runTidy(fns);
+      });
+      expect(ran).toMatch(/^Ran the saved task "Tidy tmp": 1 of 1 steps done\./);
+      expect(deletions(h)).toBe(1);
+      const lines = doneLines(h.started[0]?.task ?? "");
+      // The declined call is not among what was done.
+      expect(lines).toHaveLength(2);
+      expect(lines[0]).toMatch(/^- calculate: /);
+      expect(lines[1]).toMatch(
+        /^- workflow:tidy-tmp: Ran the saved task "Tidy tmp": 1 of 1 steps done\./,
+      );
+    });
+
+    it("names only the saved task once the turn read something from outside", async () => {
+      const h = await carriedOn(async (fns, brain) => {
+        await runTidy(fns);
+        (brain as unknown as { audioTaint: boolean }).audioTaint = true;
+      });
+      expect(doneLines(h.started[0]?.task ?? "")).toEqual(["- calculate", "- workflow:tidy-tmp"]);
+    });
+
+    it("a run he said no to is not among what was done", async () => {
+      let ran = "";
+      const h = await carriedOn(
+        async (fns) => {
+          ran = await runTidy(fns);
+        },
+        { answer: (request) => (request.title === 'Run "Tidy tmp"?' ? "deny" : "allow") },
+      );
+      expect(ran).toMatch(/^Not run: /);
+      expect(deletions(h)).toBe(0);
+      const lines = doneLines(h.started[0]?.task ?? "");
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toMatch(/^- calculate: /);
+    });
+
+    it("a run that failed is not among what was done", async () => {
+      let ran = "";
+      const h = await carriedOn(
+        async (fns) => {
+          ran = await runTidy(fns);
+        },
+        { stepFails: (command) => command.includes("-delete") },
+      );
+      expect(ran).toMatch(/^That failed at step 1 of 1 /);
+      expect(deletions(h)).toBe(1);
+      const lines = doneLines(h.started[0]?.task ?? "");
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toMatch(/^- calculate: /);
+    });
+
+    it("the job's turn is not pointed at the saved task its done list says already ran", async () => {
+      const h = await carriedOn(async (fns) => {
+        await runTidy(fns);
+      });
+      await laterJobTurn(h);
+      // His own turn, which asked for it, was pointed at it.
+      expect(h.promptsPerTurn[2]).toContain(NOTE);
+      expect(h.promptsPerTurn).toHaveLength(4);
+      expect(h.promptsPerTurn[3]).toContain("workflow:tidy-tmp: Ran the saved task");
+      expect(h.promptsPerTurn[3]).not.toContain("He may mean the task he saved");
+    });
+
+    it("control: a job whose done list does not name the saved task is still pointed at it", async () => {
+      const h = await carriedOn(async () => undefined);
+      expect(h.started[0]?.task).not.toContain("workflow:tidy-tmp");
+      await laterJobTurn(h);
+      expect(h.promptsPerTurn).toHaveLength(4);
+      expect(h.promptsPerTurn[3]).toContain(NOTE);
+    });
+
+    it("a repeat on the job's turn asks again, and runs nothing without his yes", async () => {
+      for (const reply of ["deny", null] as const) {
+        let onJob = false;
+        let again = "";
+        const asked: { id: string; title: string }[] = [];
+        let heard: () => void = () => undefined;
+        const askedAgain = new Promise<void>((resolve) => {
+          heard = resolve;
+        });
+        const h = await carriedOn(
+          async (fns) => {
+            await runTidy(fns);
+          },
+          {
+            job: async (fns) => {
+              again = await runTidy(fns);
+            },
+            answer: (request) => {
+              if (!onJob) return "allow";
+              asked.push(request);
+              if (request.title !== 'Run "Tidy tmp"?') return "allow";
+              heard();
+              return reply;
+            },
+          },
+        );
+        expect(deletions(h)).toBe(1);
+        onJob = true;
+        h.brain.send(h.started[0]?.task ?? "", { taskId: "queue:job-1" });
+        await askedAgain;
+        // Asked again, and as the high-impact question, before anything ran.
+        const run = h.events.find(
+          (e): e is Extract<BrainEvent, { type: "permission" }> =>
+            e.type === "permission" && e.request.id === asked.at(-1)?.id,
+        );
+        expect(run?.request.title).toBe('Run "Tidy tmp"?');
+        expect(run?.request.risk).toBe("high-impact");
+        expect(deletions(h), `answer ${String(reply)}`).toBe(1);
+        // No answer at all: he walks away, and the job is stopped.
+        if (reply === null) h.brain.interrupt();
+        await h.brain.whenIdle();
+        expect(again, `answer ${String(reply)}`).toMatch(/^Not run: /);
+        expect(deletions(h), `answer ${String(reply)}`).toBe(1);
+      }
+    });
+  },
+);
