@@ -62,16 +62,11 @@ export function ownCodeFrame(error: unknown, srcRoot: string): string | null {
   const root = srcRoot.replaceAll("\\", "/").replace(/\/+$/, "");
   const rootName = root.slice(root.lastIndexOf("/") + 1);
   for (const raw of stack.split("\n").slice(1)) {
-    const match = /(\S+?):(\d+):\d+\)?\s*$/.exec(raw.replaceAll("\\", "/"));
+    const match = /^\s*at\s+(?:.*?\()?(.+?):(\d+):\d+\)?\s*$/.exec(raw.replaceAll("\\", "/"));
     if (!match) continue;
     // Only the top frame counts: if it is not ours, the fault is not ours.
-    const file = (match[1] ?? "").replace(/^\(/, "").replace(/^file:\/\/(?=\/|[A-Za-z]:)/, "");
-    const withSlash = file.startsWith("/") || root.startsWith("/") ? file : `/${file}`;
+    const full = (match[1] ?? "").replace(/^file:\/\//, "").replace(/^\/(?=[A-Za-z]:)/, "");
     const prefix = `${root}/`;
-    const full =
-      withSlash.startsWith("/") && !root.startsWith("/") && /^\/[A-Za-z]:/.test(withSlash)
-        ? withSlash.slice(1)
-        : withSlash;
     if (!full.startsWith(prefix)) return null;
     return `${rootName}/${full.slice(prefix.length)}:${match[2]}`;
   }

@@ -110,6 +110,20 @@ describe("ownCodeFrame", () => {
     expect(ownCodeFrame(e, "C:\\repo\\src")).toBe("src/core/x.ts:7");
   });
 
+  it("handles a space in the root", () => {
+    const e = fail("TypeError: x\n    at f (C:\\Users\\Jane Doe\\app\\src\\core\\x.ts:7:5)");
+    expect(ownCodeFrame(e, "C:\\Users\\Jane Doe\\app\\src")).toBe("src/core/x.ts:7");
+    const p = fail("TypeError: x\n    at f (/home/a b/AI Chan/src/core/x.ts:9:1)");
+    expect(ownCodeFrame(p, "/home/a b/AI Chan/src")).toBe("src/core/x.ts:9");
+  });
+
+  it("handles file URLs and bare frames", () => {
+    const e = fail("TypeError: x\n    at file:///C:/Users/Jane Doe/app/src/core/x.ts:4:2");
+    expect(ownCodeFrame(e, "C:\\Users\\Jane Doe\\app\\src")).toBe("src/core/x.ts:4");
+    const u = fail("TypeError: x\n    at async f (file:///home/me/src/core/y.ts:5:3)");
+    expect(ownCodeFrame(u, "/home/me/src")).toBe("src/core/y.ts:5");
+  });
+
   it("is null for node_modules frames and plain errors", () => {
     expect(
       ownCodeFrame(fail("TypeError: x\n    at f (/repo/node_modules/a/i.js:1:1)"), "/repo/src"),
