@@ -477,9 +477,10 @@ Speech behaves the same whether `holdForWords` returned `held`, `interrupted` or
   - **`held` outranks thinking and listening**, because `busy` stays true while held (d9bb79).
   - On release it goes back to "Thinking".
   - The renderer sets `held` from the `hold` events, the same in both modes (d9bb79).
-- **The "Not read aloud" mark** is a small sentence-case line in `--nebula` at the end of that reply's element in the
-  conversation (d9bb79). It goes on the reply element itself, not the balloon, which avatar part 1 hides while she is
-  away (3cfb4f).
+- **The "Not read aloud" mark** is a small sentence-case line in `--nebula` under the reply text in that reply's
+  element in the conversation, placed as the caution note is: before the time and Copy line, not after it (d9bb79;
+  placement amended at G9). It goes on the reply element itself, not the balloon, which avatar part 1 hides while she
+  is away (3cfb4f).
 
 ## Tests (named, so the plan can place them)
 

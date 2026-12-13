@@ -48,6 +48,10 @@ decisions G7 and G8 are on the coordination board.
   - Loopback only.
   - No real-time sleeps for timing: use injected timers or the clock. `vi.waitFor` polling for async
     work to land is fine; a `setTimeout` delay to wait time out is not.
+  - Every `vi.waitFor` passes an explicit `timeout` below its own test's limit: at most `4_000` in
+    an in-process test, since the test limit on Linux is 5 s. The default 1 s is too tight on a
+    loaded runner. The two real-socket tests in Task 11 set their own test limit, copied from
+    `tests/desktopDaemonAttach.test.ts`, and may wait up to ~20 s inside it. [G9, adbb97]
   - Windows CI stays deterministic: no timer-granularity or path-separator assumptions, and copy
     22fd3e39's `it.skipIf(process.platform === "win32")` only where that harness already needs it.
   - Never touch real user data directories or the real OS keyring. Use temp dirs, `dataDirOverride`,
@@ -147,7 +151,8 @@ decisions G7 and G8 are on the coordination board.
 - Produces, in `tests/helpers/fakeHoldTimers.ts`:
   `fakeHoldTimers(start?: number): HoldTimers & { advance(ms: number): void; active(): number }`.
   `advance` fires due timers in due order, `active()` counts timers not yet fired or cleared, and
-  there are no real timers.
+  there are no real timers. As each timer fires, `now()` reads that timer's due time, and timers due
+  at the same time fire in the order they were created. [G9, adbb97]
 
 The behaviour this signature does not determine:
 - The hold starts `busy`, and the cap timer (`HOLD_CAP_MS`) starts when the hold is created.
@@ -157,9 +162,10 @@ The behaviour this signature does not determine:
   the idle limit, and `busy` clears it.
 - A limit timer settles `limit`; the cap settles `cap`.
 - `settle` clears every timer, resolves every pending `wait`, removes each wait's abort listener, and
-  calls the `onSettled` listeners once with `heldMs = now() - createdAt`.
+  calls the `onSettled` listeners once with `heldMs = Math.max(0, now() - createdAt)`.
 - `wait` with an already aborted signal, or after the settle, resolves at once and registers nothing.
-- Default timers are `Date.now`, plus `setTimeout` with `unref()` when available, and `clearTimeout`.
+- Default timers are `performance.now()` for the clock (a monotonic clock, because `heldMs` goes into
+  the trace), plus `setTimeout` with `unref()` when available, and `clearTimeout`. [G9, adbb97]
 
 - [ ] **Step 1: Write the failing tests** in `tests/interruptionHold.test.ts`, every one on
   `fakeHoldTimers()`:
@@ -183,6 +189,11 @@ The behaviour this signature does not determine:
     - `idle` at 0 and again at 2_000 → it settles at 3_000.
   - `called uses the called limit`: `called`, advance 9_999, still held; `advance(1)` → `"limit"`.
     `called` then `idle` uses 3_000.
+  - `called, then idle, counts the idle limit from the idle` [G9, adbb97]: `called` at 0, `idle` at
+    5_000; still held at 7_999; it settles `"limit"` at 8_000, with `heldMs` 8_000.
+  - `timers due together fire in creation order, at their due time`: on `fakeHoldTimers()` alone,
+    two timers due at 100 fire in creation order, and each callback reads `now()` as 100 even after
+    `advance(250)`.
   - `the cap runs regardless`: `busy` throughout; advance 45_000 → `"cap"`, and `heldMs` is 45_000.
   - `settling clears every timer`: `active()` is 0 after any settle, and `setListener` after the
     settle changes nothing.
@@ -245,8 +256,9 @@ that this task sits beside.
 **Files:**
 - Modify: `src/core/workflowRunner.ts`:
   - `ExecuteWorkflowOptions` (~446, beside `signal?` ~468);
-  - `execute`: the step check `if (signal?.aborted) return stopped(idx);` (~3933), the check after a
-    failed first try (~3985), and the check inside the repair-attempt loop (~4018).
+  - `execute`: the step check `if (signal?.aborted) return stopped(idx);` at the top of each step
+    (~3933), and the check at the top of each repair attempt inside the repair loop (~4018). Anchor
+    on the text, not the line numbers: #63 moves this region. [G9, f7dfc8]
 - Modify: `src/core/savedTaskRun.ts` (`RunSavedTaskDeps`, the `runner.execute` call, and the
   `runPreviewListings` call) and `src/core/savedTaskPreview.ts` (`runPreviewListings` args, beside
   the `signal?` that 22fd3e39 added).
@@ -272,13 +284,20 @@ that this task sits beside.
   - `an abort while beforeStep waits stops the run before the next step`: abort, then resolve. The
     result is the stopped result, and step 1 never ran.
   - `a repair attempt waits for beforeStep`: a failing step with `repairModel`, and `beforeStep`
-    pending at that index after the first try. `repairModel` is not called until it resolves.
+    pending at that index after the first try. `repairModel` is not called until it resolves. With
+    one failed try and one repair attempt, `beforeStep` was called exactly twice at that index (the
+    step's top and the attempt's top, never after the failed try).
   - In `tests/savedTaskRun.test.ts`, `the preview listings and the run both get beforeStep`: the fake
     runner records each `execute` options object, and both the listing run and the real run received
     the same `beforeStep`.
 - [ ] **Step 2: Run** both files. They must FAIL.
-- [ ] **Step 3: Implement.** `await options.beforeStep?.(idx)` goes immediately before each of the
-  three signal checks. The step in flight is never awaited on.
+- [ ] **Step 3: Implement.** `await options.beforeStep?.(idx)` goes immediately before those two
+  signal checks, the only two places where the runner starts new work. The step in flight is never
+  awaited on. Two checks get no `beforeStep`, because each only reports and a wait there would just
+  delay a failure report [G9, f7dfc8]:
+  - the check after a failed first try (~3985), which is followed either by a repair attempt that
+    waits at its own top, or by a failure return;
+  - #63's check after the repair loop, `if (!stepRepaired && signal?.aborted) return stopped(…)`.
 - [ ] **Step 4: Run** both files, and also `tests/savedTaskOffer.test.ts`,
   `tests/workflowRepairSecurity.test.ts` and `tests/durableCheckpoints.test.ts` (all PASS). Then
   typecheck and lint.
@@ -418,12 +437,27 @@ Where calls wait:
     - call A is running; held; `holdListenerState("idle")`; `timers.advance(3_000)` → settled
       `limit`;
     - A resolves; the script calls B → B runs with no further release.
-  - In `tests/savedTaskOffer.test.ts` (`harness({ onStep })`, marked `skipIf(win32)` like 22fd3e39's
-    tests):
+  - `the link's abort listener is removed on every settle` [G9, adbb97]: the daemon passes its
+    long-lived connection signal, so a listener left behind would leak one per hold. For each of
+    `releaseHold("no-words")`, an edit, `interrupt()`, `turn-ended` and the cap,
+    `getEventListeners(link, "abort")` (from `node:events`) has length 0 after the settle.
+  - In `tests/savedTaskOffer.test.ts` (`harness({ onStep })`). Build both tests on a saved task whose
+    local command holds no blank, so they run on Windows too, with no `skipIf` (22fd3e39's skip
+    exists only because a Windows command can't hold a blank) [G9, adbb97]:
     - `a barge-in during step 1 of a saved task, then stop: step 2 never runs`: `onStep` on step 1
       calls `brain.holdForWords()` then `brain.interrupt()`.
     - `a held saved task's "Run …?" opens only after the settle`: hold during a preview listing
       step; no `permission` event until `releaseHold("no-words")`, then exactly one.
+    - `a held server task's "Let Astra look first?" opens only after the settle` [G9, f7dfc8]: in a
+      server task that question opens before any listing runs, so no `beforeStep` precedes it, and
+      only the ask wrapper keeps it out of a hold. Hold before the question; no `permission` event
+      until `releaseHold("no-words")`, then exactly one. If a remote saved task is awkward in this
+      harness, make the wrapper a named export,
+      `askAfterHold(wait: () => Promise<void>, signal: AbortSignal | undefined, ask: (r: AskRequest) => Promise<boolean>): (r: AskRequest) => Promise<boolean>`,
+      and unit-test it instead in `tests/interruptionHoldBrain.test.ts`: it waits for `wait()`; after
+      an abort it answers false without calling `ask`; otherwise it passes the request to `ask`
+      unchanged and returns its answer. (`AskRequest` is whatever type `runSavedTask`'s `ask`
+      parameter already takes.)
   - In `tests/turnBudgetOffer.test.ts`:
     `a stopped budget returns none, and then "carry on" over the offer line starts the job`.
 - [ ] **Step 2: Run** the three files. They must FAIL.
@@ -629,12 +663,22 @@ keep returning plain `"deny"`.
     `offMachine && readLocalOnly`.
   - **Every result** is dropped when `readUnsaved || readOutside`, which is `doneLine`'s `withheld`
     flag, or when `offMachine && readLocalOnly`.
+  - **One exception: a done `remember` keeps its note id** when results are dropped, on every route.
+    Its line reads `- remember: saved [<id>]`, where `<id>` is the first match of
+    `/\[([0-9a-f]{8})\]/` in its result (the app makes note ids as `randomBytes(4)` hex, and
+    `formatMemory` puts the id first). Without a match, the line is plain `- remember`. Nothing else
+    of the result appears. The id carries no outside text, and without it an edit like "no, 8081"
+    after "the port is 8080" has no id to pass as `replaces`, so she would save a second, conflicting
+    "you told me" note. The 8-hex pattern also keeps out an imported or synced id that could carry
+    text. [G9, 3a98d3]
   - A tool in `nameOnly` shows its name and status only.
   - **The Done list** shows outcomes `done` and `failed`, the second marked ` (failed)`.
   - Outcomes `declined` and `refused` go on a separate "Not run" line, never under Done.
   - Beyond `RECORD_CALLS_MAX` lines, the list ends `- …and N more`.
   - The cut call's result is quoted, clipped to `RECORD_CUT_RESULT_MAX`, under the same withholding.
-    A stopped workflow's own text (#63) is quoted as it is.
+    A stopped workflow's own text (#63) is quoted without rewording, but still under the same
+    withholding as any result: workflow steps read pages and files, so it is dropped under
+    `readUnsaved`/`readOutside`, and off-machine after a local-only read. [G9, 3a98d3]
 - Exact layout. Lines are joined with `\n`, and the block starts with `\n\n` so that `withoutTails`
   cuts it:
   ```text
@@ -684,7 +728,14 @@ keep returning plain `"deny"`.
     does not appear.
   - `only done and failed calls are listed as done; declined and refused are listed as not run`.
   - `NEVER_SAVED and local-only calls appear as name and status only`.
-  - `results are withheld after outside text or an unsaved read`.
+  - `results are withheld after outside text or an unsaved read`, including a stopped workflow's
+    own text as a done call and as the cut call.
+  - `under withholding a done remember shows only its note id`: `readOutside`, and a done
+    `remember` whose result is
+    `Saved [a1b2c3d4] (fact, you told me, 2026-12-13) the port is 8080` → the line is exactly
+    `- remember: saved [a1b2c3d4]`, and "8080" and "port" appear nowhere in the record. A result
+    whose bracket is not 8 hex characters (`Saved [imported-note] …`) gives plain `- remember`. A
+    failed `remember` under withholding shows no id.
   - `what she said is replaced after an unsaved read, and after a local-only read on an off-machine route`.
   - `the cut call may have partly happened, and a stopped workflow's own text is quoted`.
   - `more calls than the limit end with a count of the rest`.
@@ -710,7 +761,14 @@ keep returning plain `"deny"`.
     - an order log shows `A resolved` → `old answer finished` → `edit prompt started`;
     - A is under Done in the record, and nothing is under "Was running".
   - `the edit turn's trace carries afterInterruption`.
+  - `after an outside read, the record keeps a done remember's note id and none of its text` [G9,
+    3a98d3]: the held answer reads outside text (setting the taint), then `remember("the port is
+    8080")` is done; hold, then the edit "no, 8081". The edit prompt's record has
+    `- remember: saved [<the saved note's id>]`, and "8080" does not appear in the record block.
   - `after a barge-in, the edit turn's remember of his words saves you told me, and a note from her heard line saves I gathered`:
+    - the held answer's request is "tidy my downloads". It must share no content words with "the
+      backup is done", or the note could fairly be "you told me" from the request and the "I
+      gathered" check would stop isolating the heard line [G9, 3a98d3];
     - the edit text is `[Interrupted mid-sentence at word 2; user heard: "the backup is"]\nremember the port is 8080`;
     - `remember("the port is 8080")` → `owner_direct`;
     - `remember("the backup is done")` → `agent_inferred`.
@@ -746,7 +804,9 @@ as it is.
 - Modify: `src/shared/ipc.ts`: `reply?` on `status thinking`, and the new `VoiceEvent`.
 - Test: `tests/speakerPause.test.ts`, new. Copy the `new Speaker({ backend })` construction from
   `tests/voiceBargeInWiring.test.ts:48`, with `synthesize` resolving at once. Drive playback with
-  `ackChunkPlaybackStart`, and wait with `vi.waitFor`, never `setTimeout`.
+  `ackChunkPlaybackStart`, and wait with `vi.waitFor` (explicit `timeout`, at most 4_000), never
+  `setTimeout`. Every test passes `nowMs` to `pauseForBargeIn` explicitly, never relying on its
+  `Date.now()` default. [G9, adbb97]
 - Test: `tests/interruptionHoldBrain.test.ts`, extended for the reply id.
 
 **Interfaces:**
@@ -969,7 +1029,12 @@ Task 10 swaps that call.
     - `called` for `"called"`;
     - never on `onState("listening")`.
     `onUtterance` becomes
-    `void handleUtterance(...).then((route) => { if (route !== "called") report("idle"); })`.
+    `void handleUtterance(...).then((route) => { if (route !== "called") report("idle"); }, () => report("idle"))`.
+    A rejected `handleUtterance` must still report `idle`, or the hold sits `busy` until the 45 s cap.
+    [G9, adbb97]
+  - The listener-state reports hook beside the existing `state` handling and never replace it: every
+    `state` event still reaches the window through `sendVoice()`, never a direct `sendToWindow`.
+    Avatar part 1 adds `forHer` to each state event inside `sendVoice()`. [G9, 3cfb4f]
   - **`index.ts` (embedded):**
     - `holdBrain` returns `brain.holdForWords()`, and calls `toldStopped()` when the result is
       `"interrupted"`;
@@ -990,6 +1055,8 @@ Task 10 swaps that call.
   - `a bare wake word reports called and keeps the snapshot`: the next words carry the prefix.
   - `idle is reported only after routing finishes or after onEndedWithoutWords, never on listening`.
     The order log is `busy` → words sent → `idle`, and `onState("listening")` alone sends nothing.
+  - `a rejected handleUtterance still reports idle`: while held, make routing throw (for example
+    `sendToBrain` rejects); the order log ends with `idle`.
   - `stop while held aborts, even with a question pending, the screen locked, or chat.hold still in flight`:
     three cases, each with `interruptBrain` called.
   - `stop never sends a release`.
@@ -1097,7 +1164,10 @@ The handler **can** see the `chat.hold` connection close. `DaemonRpcContext.sign
   - `holdBrain` → `attachedClient.holdChat()`, calling `toldStopped()` on `"interrupted"`;
   - `releaseHold` and `holdListenerState` are fire-and-forget, with `.catch(() => undefined)`.
   - `chat.send`, `chat.holdListener` and `chat.releaseHold` must reach the daemon in call order on
-    the one connection. Confirm that `call()` writes frames in call order; the socket test asserts it.
+    the one connection. Confirm by reading `call()` that it writes frames in call order, not only
+    through the socket test: a shape that awaits `connect()` only when disconnected can let a later
+    call's frame overtake an earlier one. If it can reorder, fix it so frames are written in call
+    order, and say so in the report. [G9, adbb97]
 
 - [ ] **Step 1: Write the failing tests.**
   `tests/chatHoldHandlers.test.ts`:
@@ -1119,9 +1189,15 @@ The handler **can** see the `chat.hold` connection close. `DaemonRpcContext.sign
     no `ctx.signal`, then `timers.advance(45_000)` → settled `cap`.
   - `chat.holdListener and chat.releaseHold refuse values outside their lists`.
 
-  `tests/attachedInterruptionHold.test.ts`:
+  `tests/attachedInterruptionHold.test.ts`. Each test sets its own test limit, copied from
+  `tests/desktopDaemonAttach.test.ts`, and its `vi.waitFor` timeouts stay under it (up to ~20 s).
+  The fake endpoint holds only requests that contain `USER-HOLD` and not `[when he cut in]`: the
+  record quotes "USER-HOLD", so without that exclusion the edit turn's own request would be held
+  too. [G9, adbb97]
   - `barge-in, chat.hold, then chat.send with edit words while held: the edit turn runs with a record`:
     - `chat.send "USER-HOLD list my notes"` is in flight;
+    - wait until the fake endpoint has received the USER-HOLD request, and only then send
+      `chat.hold`: before `brain.send` has started the turn, `holdForWords` returns `"none"`;
     - `chat.hold` → `"held"`;
     - `chat.send "no, the other folder"` → `held: "edit"`;
     - the next request the fake endpoint gets contains `[when he cut in]` and
@@ -1183,11 +1259,14 @@ The handler **can** see the `chat.hold` connection close. `DaemonRpcContext.sign
   - `entryInProgress.replyId = event.reply`;
   - the `.log-her` element gets `dataset.replyId`;
   - `unspokenReplies: Set<string>` is capped at the newest 50.
-  - The `unspoken` voice event adds the id to the set, and appends
-    `<p class="not-read-aloud">Not read aloud</p>` at the end of the matching `.log-her` element
-    (found by iterating and comparing `dataset.replyId`), once only.
-  - `entryElements` appends the mark when its id is already in the set. The mark goes on the reply
-    element itself, never on the balloon.
+  - The mark sits under the reply text, placed as the `.caution` note is: after the reply div and
+    any `.caution`, and before `.log-meta` (the time and Copy button), never after them. [G9, d9bb79]
+  - The `unspoken` voice event adds the id to the set, and inserts
+    `<p class="not-read-aloud">Not read aloud</p>` before the `.log-meta` of the matching `.log-her`
+    element (found by iterating and comparing `dataset.replyId`), once only.
+  - `entryElements` adds the mark, after the caution and before `meta`, when its id is already in
+    the set. `renderLog` rebuilds through `entryElements`, so the live path and the rebuild path
+    must never both add it. The mark goes only on the `.log-her` element, never on the balloon.
 
 - [ ] **Step 1: Write the failing tests.**
   `tests/conversation.test.ts`:
@@ -1203,6 +1282,10 @@ The handler **can** see the `chat.hold` connection close. `DaemonRpcContext.sign
     - replies `r1` and `r2` (thinking with `reply`, text, idle), then `unspoken r1` → the mark is only
       inside `r1`'s `.log-her`;
     - `unspoken r3` arriving before `r3`'s entry is finished → the mark is on `r3` once it renders.
+  - `the mark sits right before the time and Copy line, and appears once after a re-render`
+    [G9, d9bb79]: after `unspoken r1`, the mark is the element immediately before `r1`'s
+    `.log-meta` (also when `r1` has a `.caution`); after a `renderLog` re-render, `r1`'s `.log-her`
+    holds exactly one `.not-read-aloud`.
   - `the pill reads Paused, listening while held and Thinking after release`.
   - `a spoken-over approval shows its step text`.
 - [ ] **Step 2: Run** both files. They must FAIL.
