@@ -75,6 +75,7 @@ import {
   type AttachedPresenceSnapshot,
   type DesktopDaemonHandle,
 } from "../daemon/attachedClient.ts";
+import { DEFAULT_TURN_BUDGETS } from "../core/turnBudget.ts";
 import { APP_HER_STORE_OPEN, AstraDaemon } from "../daemon/runtime.ts";
 import {
   UNOFFICIAL_NOTICE,
@@ -2764,6 +2765,7 @@ async function main(): Promise<void> {
       secretBackend: unifiedKeyring.secretBackend,
       // Her daemon runs in this process: a wait for her.db must not stop it (or the app) here.
       herStoreOpen: APP_HER_STORE_OPEN,
+      turnBudgets: DEFAULT_TURN_BUDGETS,
       companionOverlay: linuxDesktopEnv?.isKdeWayland ? createLinuxCompanionOverlay() : undefined,
       noticeWatchConfig: { startManually: true },
       agendaConfig: {

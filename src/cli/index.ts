@@ -54,6 +54,7 @@ import {
   isHelperModelKey,
   type HelperModelStatus,
 } from "../core/helperModels.ts";
+import { DEFAULT_TURN_BUDGETS } from "../core/turnBudget.ts";
 import { AstraDaemon, type RecallModelStatus } from "../daemon/runtime.ts";
 import {
   generateServiceUnit,
@@ -530,7 +531,11 @@ async function withStandaloneDaemon<T>(
   const err = deps.stderr ?? process.stderr;
   const daemon = deps.createDaemon
     ? deps.createDaemon()
-    : new AstraDaemon({ startIpcServer: false, skipBackgroundTimers: true });
+    : new AstraDaemon({
+        startIpcServer: false,
+        skipBackgroundTimers: true,
+        turnBudgets: DEFAULT_TURN_BUDGETS,
+      });
   await daemon.start();
   if (remind) {
     remindOfPendingRecoveryKey(
@@ -2772,7 +2777,10 @@ export async function runCli(
         if (flags["foreground"] === true) {
           const daemon = deps.createDaemon
             ? deps.createDaemon()
-            : new AstraDaemon({ serveIpcWhileLocked: true });
+            : new AstraDaemon({
+                serveIpcWhileLocked: true,
+                turnBudgets: DEFAULT_TURN_BUDGETS,
+              });
           await daemon.start();
           remindOfPendingRecoveryKey(
             shouldPromptRecoveryKey(daemon.hasSavedUserData(), {

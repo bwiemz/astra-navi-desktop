@@ -16,6 +16,8 @@
  * promises never to write down (a notification's text) is not in it at all.
  */
 
+import type { TurnBudgetKind } from "./turnBudget.ts";
+
 /** How a tool call ended, as the gate recorded it. */
 export type CallOutcome = "done" | "failed" | "declined" | "refused";
 
@@ -107,6 +109,14 @@ export interface TurnTrace {
   provider?: string;
   modelId?: string;
   costUsd?: number;
+  /** Present only when the turn's time budget ran out; never carried into training exports. */
+  budget?: {
+    kind: TurnBudgetKind;
+    limitMs: number;
+    usedMs: number;
+    stoppedAt: number;
+    notStarted: string[];
+  };
 }
 
 /** Long inputs and answers are cut to this many characters in a trace. */

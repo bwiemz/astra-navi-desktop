@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   cleanExamples,
+  cleanNoToolExamples,
   clipForTrace,
   correctedPairs,
   describeCheck,
@@ -329,5 +330,28 @@ describe("the records as the settings page shows them", () => {
     keeper.noteTts(16);
     const afterTts = forShow(keeper.list())[0];
     expect(afterTts?.ms.tts).toBe(60);
+  });
+});
+
+describe("a budget stop is not training data", () => {
+  it("training export never carries the budget", () => {
+    const budget: TurnTrace["budget"] = {
+      kind: "spoken",
+      limitMs: 25_000,
+      usedMs: 26_000,
+      stoppedAt: 1_700_000_000_000,
+      notStarted: ["sound"],
+    };
+    const sentBack = trace({ budget, checks: [{ found: "claimed", did: "again" }] });
+    const again = trace({ kind: "again", calls: [call("sound")], budget });
+    const withTool = trace({ calls: [call("sound")], budget });
+    const noTool = trace({ calls: [], budget });
+    const exported = [
+      ...correctedPairs([sentBack, again]),
+      ...cleanExamples([withTool]),
+      ...cleanNoToolExamples([noTool]),
+    ];
+    expect(exported).toHaveLength(3);
+    for (const item of exported) expect(item).not.toHaveProperty("budget");
   });
 });

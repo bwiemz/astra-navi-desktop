@@ -555,3 +555,67 @@ describe("a turn that ignores the decline", () => {
     await brain.dispose();
   });
 });
+
+describe("a budget-stopped turn in the trace", () => {
+  let dir: string;
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), "aichan-budget-trace-"));
+  });
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  function sum(prompt: Prompted): Promise<string> {
+    const found = prompt.functions[TOOLS.calculate];
+    if (!found) throw new Error("no calculate tool");
+    return found.handler(SUM);
+  }
+
+  it("a budget-stopped turn's trace says so", async () => {
+    const { brain, script, clock, traces } = await rig(dir);
+    clock.t = 5_000;
+    script.reply = async (prompt) => {
+      await sum(prompt);
+      clock.t += DEFAULT_TURN_BUDGETS.spoken + 1;
+      await sum(prompt);
+      prompt.say("Only the first, Captain.");
+    };
+    brain.send("Add it up.", { spoken: true });
+    await brain.whenIdle();
+    const budget = traces[0]?.budget;
+    expect(budget?.kind).toBe("spoken");
+    expect(budget?.limitMs).toBe(DEFAULT_TURN_BUDGETS.spoken);
+    expect(budget?.usedMs).toBeGreaterThanOrEqual(DEFAULT_TURN_BUDGETS.spoken);
+    expect(budget?.stoppedAt).toBe(clock.t);
+    expect(budget?.notStarted).toEqual([TOOLS.calculate]);
+    await brain.dispose();
+  });
+
+  it("an unbudgeted turn's trace has no budget key", async () => {
+    const { brain, script, clock, traces } = await rig(dir, false);
+    script.reply = async (prompt) => {
+      await sum(prompt);
+      clock.t += 1_000_000;
+      await sum(prompt);
+      prompt.say("Done, Captain.");
+    };
+    brain.send("Add it up.", { spoken: true });
+    await brain.whenIdle();
+    expect(traces).toHaveLength(1);
+    expect(traces[0]).not.toHaveProperty("budget");
+    await brain.dispose();
+  });
+
+  it("a budgeted turn that stayed in time has no budget key", async () => {
+    const { brain, script, traces } = await rig(dir);
+    script.reply = async (prompt) => {
+      await sum(prompt);
+      prompt.say("Four, Captain.");
+    };
+    brain.send("Add it up.", { spoken: true });
+    await brain.whenIdle();
+    expect(traces).toHaveLength(1);
+    expect(traces[0]).not.toHaveProperty("budget");
+    await brain.dispose();
+  });
+});

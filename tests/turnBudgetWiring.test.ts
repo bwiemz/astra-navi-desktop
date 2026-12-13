@@ -1,0 +1,132 @@
+/**
+ * A turn's time budget is opt-in: a daemon built without `turnBudgets` gives its brain none,
+ * and only the real app and the CLI's two daemons pass `DEFAULT_TURN_BUDGETS`.
+ */
+import { readFileSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ChatHistoryItem } from "node-llama-cpp";
+import { afterEach, describe, expect, it } from "vitest";
+import { TOOLS } from "../src/core/permissions.ts";
+import type { ChatSessionLike, ChatSessionPromptOptions } from "../src/core/openaiBackend.ts";
+import { AstraDaemon } from "../src/daemon/runtime.ts";
+
+const ROOT = process.cwd();
+const cleanups: (() => Promise<void>)[] = [];
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop();
+    if (fn) await fn().catch(() => undefined);
+  }
+});
+
+/** A stand-in local model that calls the calculator three times, then answers. */
+class ThreeSumsSession implements ChatSessionLike {
+  private history: ChatHistoryItem[];
+  readonly results: string[];
+  constructor(results: string[], systemPrompt: string) {
+    this.results = results;
+    this.history = [{ type: "system", text: systemPrompt }];
+  }
+  getChatHistory(): ChatHistoryItem[] {
+    return [...this.history];
+  }
+  setChatHistory(items: ChatHistoryItem[]): void {
+    this.history = [...items];
+  }
+  async prompt(text: string, options?: ChatSessionPromptOptions): Promise<string> {
+    const calculate = options?.functions?.[TOOLS.calculate];
+    if (calculate) {
+      for (let i = 0; i < 3; i += 1) {
+        this.results.push(String(await calculate.handler({ expression: `2 + ${i}` })));
+      }
+    }
+    const reply = "[[neutral]] Four, Captain.";
+    options?.onTextChunk?.(reply);
+    this.history.push({ type: "user", text }, { type: "model", response: [reply] });
+    return reply;
+  }
+  decide(): Promise<{ claimed: { value: number } }> {
+    return Promise.resolve({ claimed: { value: 0 } });
+  }
+  dispose(): void {
+    // nothing held
+  }
+}
+
+describe("turn budgets are opt-in at the daemon", () => {
+  it("a daemon built without turnBudgets gives its brain none", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "astra-budget-wiring-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const daemon = new AstraDaemon({
+      dataDirOverride: dir,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+    });
+    await daemon.start();
+    cleanups.push(() => daemon.stop());
+    const results: string[] = [];
+    const engine = daemon.getEngine() as unknown as {
+      nativeLocalSession: (systemPrompt: string) => Promise<ChatSessionLike>;
+      isDownloaded: () => Promise<boolean>;
+      hasLocalModelSync: () => boolean;
+    };
+    engine.nativeLocalSession = (systemPrompt) =>
+      Promise.resolve(new ThreeSumsSession(results, systemPrompt));
+    engine.isDownloaded = () => Promise.resolve(true);
+    engine.hasLocalModelSync = () => true;
+    const brain = daemon.getBrain();
+    if (!brain) throw new Error("no brain");
+
+    brain.send("Add it up three times.", { spoken: true });
+    await brain.whenIdle();
+
+    expect(results).toHaveLength(3);
+    for (const result of results) expect(result).not.toMatch(/ran out of time|out of time/i);
+    const traces = daemon.traces.list();
+    expect(traces.length).toBeGreaterThan(0);
+    for (const trace of traces) expect(trace).not.toHaveProperty("budget");
+    expect(traces[0]?.calls.filter((call) => call.outcome === "done")).toHaveLength(3);
+  });
+});
+
+/** The text of the one `new AstraDaemon({...})` call that opens as `opening` says. */
+function callAt(file: string, opening: RegExp): string {
+  const src = readFileSync(join(ROOT, file), "utf8");
+  const start = src.search(opening);
+  if (start < 0) throw new Error(`${file} has no ${String(opening)}`);
+  let depth = 0;
+  for (let i = src.indexOf("(", start); i < src.length; i += 1) {
+    if (src[i] === "(") depth += 1;
+    if (src[i] === ")") {
+      depth -= 1;
+      if (depth === 0) return src.slice(start, i + 1);
+    }
+  }
+  throw new Error(`${file}: unbalanced call at ${String(opening)}`);
+}
+
+describe("each production site passes DEFAULT_TURN_BUDGETS", () => {
+  it("the app's embedded daemon", () => {
+    const call = callAt("src/main/index.ts", /new AstraDaemon\(\{\s*appRoot/);
+    expect(call).toMatch(/turnBudgets:\s*DEFAULT_TURN_BUDGETS/);
+    expect(readFileSync(join(ROOT, "src/main/index.ts"), "utf8")).toMatch(
+      /import \{[^}]*\bDEFAULT_TURN_BUDGETS\b[^}]*\} from "\.\.\/core\/turnBudget\.ts"/,
+    );
+  });
+
+  it("the CLI's one-shot daemon", () => {
+    const call = callAt("src/cli/index.ts", /new AstraDaemon\(\{\s*startIpcServer: false/);
+    expect(call).toMatch(/turnBudgets:\s*DEFAULT_TURN_BUDGETS/);
+  });
+
+  it("the CLI's serving daemon", () => {
+    const call = callAt("src/cli/index.ts", /new AstraDaemon\(\{\s*serveIpcWhileLocked/);
+    expect(call).toMatch(/turnBudgets:\s*DEFAULT_TURN_BUDGETS/);
+    expect(readFileSync(join(ROOT, "src/cli/index.ts"), "utf8")).toMatch(
+      /import \{[^}]*\bDEFAULT_TURN_BUDGETS\b[^}]*\} from "\.\.\/core\/turnBudget\.ts"/,
+    );
+  });
+});

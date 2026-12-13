@@ -3829,6 +3829,8 @@ export class Brain {
         if (offMachine.first) offMachine.first.settled = true;
       }
       if (!signal.aborted && deps.onTrace) {
+        const budget = this.turnBudget;
+        const budgetStoppedAt = budget?.stoppedAt() ?? null;
         const withheld = this.turnReadUnsaved;
         const toolsMs = this.tracedCalls.reduce((sum, call) => sum + call.ms, 0);
         const llmMs = Math.max(0, promptWallMs - toolsMs);
@@ -3877,6 +3879,17 @@ export class Brain {
             provider: traceProvider,
             modelId: traceModelId,
             costUsd: turnCostUsd,
+            ...(budget && budgetStoppedAt !== null
+              ? {
+                  budget: {
+                    kind: budget.kind,
+                    limitMs: budget.limitMs,
+                    usedMs: budget.usedMs(),
+                    stoppedAt: budgetStoppedAt,
+                    notStarted: [...budget.notStarted()],
+                  },
+                }
+              : {}),
           });
         } catch (error) {
           console.warn("[brain] the record of that reply could not be kept:", error);
