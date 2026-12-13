@@ -143,6 +143,18 @@ const RUNS_ANOTHER: ReadonlySet<string> = new Set([
   "parallel",
   "busybox",
 ]);
+/** Words of the shell's own that come before a command (`if sudo …`, `{ sudo …; }`). */
+const BEFORE_A_COMMAND: ReadonlySet<string> = new Set([
+  "if",
+  "then",
+  "else",
+  "elif",
+  "while",
+  "until",
+  "do",
+  "!",
+  "{",
+]);
 /** Shells, which run the text after `-c` as a new command line. */
 const SHELLS: ReadonlySet<string> = new Set(["sh", "bash", "zsh", "dash", "fish"]);
 /** `find` actions that run a program on what it found. */
@@ -203,12 +215,17 @@ function simpleCommands(line: string): string[][] {
  * it is given (`ssh` joins them into a remote command line, `xargs` splits its input at
  * spaces, a shell runs the text after `-c`), so single quotes no longer keep a blank's value
  * to one word. Read where a program stands: first in each simple command, after any
- * `NAME=value`, by the last part of its path.
+ * `NAME=value` and the shell's own words such as `if` or `{`, by the last part of its path.
  */
 function commandThatRunsAnother(command: string): string | null {
   for (const words of simpleCommands(command)) {
     let at = 0;
-    while (at < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[at] ?? "")) at += 1;
+    while (
+      at < words.length &&
+      (BEFORE_A_COMMAND.has(words[at] ?? "") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[at] ?? ""))
+    ) {
+      at += 1;
+    }
     const program = (words[at] ?? "").split("/").pop() ?? "";
     const rest = words.slice(at + 1);
     const runsText = (w: string): boolean => w === "--command" || /^-[A-Za-z]*c[A-Za-z]*$/.test(w);
