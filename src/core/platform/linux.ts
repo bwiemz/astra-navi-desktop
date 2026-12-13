@@ -3,6 +3,16 @@ import { randomBytes } from "node:crypto";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import {
+  clientOriginOf,
+  clientRelativeOnWayland,
+  controlsToScreen,
+  findLayoutWindow,
+  isWaylandSession,
+  mayBeWindowRelative,
+  positionsUntrustworthy,
+  withoutPositions,
+} from "../a11yScreenRects.ts";
 import { loadSharp } from "../lazySharp.ts";
 import {
   assertAntiCheatBoundary,
@@ -36,15 +46,13 @@ import {
   type ControlList,
   type ControlRect,
   type HandsAbilities,
+  readFrameOrigin,
+  readToolkit,
 } from "../hands.ts";
 import { startMonitor } from "../notices.ts";
 import { resolveBundledRoot } from "../paths.ts";
 import { SHIP_EARS_RATE } from "../shipEars.ts";
-import type {
-  PlatformAdapter,
-  PlatformAudioStream,
-  PlatformCompanionOverlay,
-} from "./adapter.ts";
+import type { PlatformAdapter, PlatformAudioStream, PlatformCompanionOverlay } from "./adapter.ts";
 import {
   NativeSubstrateSupervisor,
   resolveNativeHelperBinary,
@@ -128,14 +136,8 @@ export function scaleLinuxWindowCrop(
       : 1;
   const left = Math.max(0, Math.min(imgW - 1, Math.round(window.x * scaleX)));
   const top = Math.max(0, Math.min(imgH - 1, Math.round(window.y * scaleY)));
-  const right = Math.max(
-    left + 1,
-    Math.min(imgW, Math.round((window.x + window.width) * scaleX)),
-  );
-  const bottom = Math.max(
-    top + 1,
-    Math.min(imgH, Math.round((window.y + window.height) * scaleY)),
-  );
+  const right = Math.max(left + 1, Math.min(imgW, Math.round((window.x + window.width) * scaleX)));
+  const bottom = Math.max(top + 1, Math.min(imgH, Math.round((window.y + window.height) * scaleY)));
   return {
     left,
     top,
@@ -196,7 +198,11 @@ function normalizeNativeLinuxControls(raw: unknown): Control[] {
   for (const item of raw) {
     if (typeof item !== "object" || item === null) continue;
     const c = item as Record<string, unknown>;
-    if (typeof c["n"] !== "number" || typeof c["kind"] !== "string" || typeof c["name"] !== "string") {
+    if (
+      typeof c["n"] !== "number" ||
+      typeof c["kind"] !== "string" ||
+      typeof c["name"] !== "string"
+    ) {
       continue;
     }
     const rect = parseNativeControlRect(c["rect"]);
@@ -450,6 +456,28 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
     return sup;
   }
 
+  /**
+   * On Wayland, AT-SPI rects are relative to the window's client area. Offsets them
+   * into screen space using the compositor's layout. Never throws: any failure
+   * returns the list as it came.
+   */
+  private async toScreenSpace(
+    list: ControlList,
+    target: { pid: number; title: string },
+  ): Promise<ControlList> {
+    try {
+      if (!isWaylandSession(this.env)) return list;
+      // GTK 4 reports no usable positions here; a wrong aim is worse than none.
+      if (positionsUntrustworthy(list, true)) return withoutPositions(list);
+      if (!mayBeWindowRelative(list) || !clientRelativeOnWayland(list)) return list;
+      const layout = await this.windowManager.layout();
+      const w = findLayoutWindow(layout, { pid: target.pid, title: target.title || list.window });
+      return controlsToScreen(list, w ? clientOriginOf(w) : null, true);
+    } catch {
+      return list;
+    }
+  }
+
   private assertHidAllowed(action: string, ...targets: (string | undefined)[]): void {
     assertAntiCheatBoundary(action, { guard: this.antiCheatGuard, targets });
   }
@@ -471,9 +499,7 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
       return base;
     }
     const extra = caps.notices[0];
-    const problem = base.controlsProblem
-      ? `${base.controlsProblem} (${extra})`
-      : (extra ?? "");
+    const problem = base.controlsProblem ? `${base.controlsProblem} (${extra})` : (extra ?? "");
     return {
       controls: base.controls,
       controlsProblem: problem,
@@ -521,21 +547,28 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
             name: words ?? "",
           });
           if (raw && typeof raw === "object") {
-            return {
-              window: typeof raw["window"] === "string" ? raw["window"] : target.title,
-              controls: normalizeNativeLinuxControls(raw["controls"]),
-              more: typeof raw["more"] === "number" ? raw["more"] : 0,
-              text: Array.isArray(raw["text"])
-                ? raw["text"].filter((line): line is string => typeof line === "string")
-                : [],
-            };
+            const frame = readFrameOrigin(raw["frame"]);
+            const toolkit = readToolkit(raw["toolkit"]);
+            return this.toScreenSpace(
+              {
+                window: typeof raw["window"] === "string" ? raw["window"] : target.title,
+                controls: normalizeNativeLinuxControls(raw["controls"]),
+                more: typeof raw["more"] === "number" ? raw["more"] : 0,
+                text: Array.isArray(raw["text"])
+                  ? raw["text"].filter((line): line is string => typeof line === "string")
+                  : [],
+                ...(frame ? { frame } : {}),
+                ...(toolkit ? { toolkit } : {}),
+              },
+              target,
+            );
           }
         } catch (err) {
           rethrowIfNativeLinuxRefusal(err);
           // Native helper unavailable / AT-SPI2 bus unreachable / BARE -> clean fallback to Python AT-SPI2.
         }
       }
-      return this.requireHands().controls(target, words);
+      return this.toScreenSpace(await this.requireHands().controls(target, words), target);
     },
     press: async (target, control) => {
       this.assertHidAllowed("press", target.app, target.title);
@@ -679,25 +712,14 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
       if (await tryCmd("scrot", [outPath])) return;
       if (display) {
         if (
-          await tryCmd("ffmpeg", [
-            "-y",
-            "-f",
-            "x11grab",
-            "-i",
-            display,
-            "-frames:v",
-            "1",
-            outPath,
-          ])
+          await tryCmd("ffmpeg", ["-y", "-f", "x11grab", "-i", display, "-frames:v", "1", outPath])
         ) {
           return;
         }
       }
     }
 
-    throw new Error(
-      `Linux screen capture failed; tried: ${attempted.join(", ") || "none"}.`,
-    );
+    throw new Error(`Linux screen capture failed; tried: ${attempted.join(", ") || "none"}.`);
   }
 
   readonly screenCapture: PlatformAdapter["screenCapture"] = {
@@ -783,7 +805,9 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
       return {
         totalBytes: snap.totalVramBytes,
         freeBytes: snap.freeVramBytes,
-        ...(snap.utilizationPercent !== null ? { utilizationPercent: snap.utilizationPercent } : {}),
+        ...(snap.utilizationPercent !== null
+          ? { utilizationPercent: snap.utilizationPercent }
+          : {}),
         source: snap.source,
       };
     },

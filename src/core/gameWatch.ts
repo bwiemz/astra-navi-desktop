@@ -274,6 +274,11 @@ export class GameWatch {
     await this.save();
   }
 
+  /** Settles once every save asked for so far is written (or has failed and been reported). */
+  flush(): Promise<void> {
+    return this.writeChain;
+  }
+
   /** The game being played right now and since when, or null. */
   current(): { game: string; since: Date } | null {
     return this.playing ? { game: this.playing.game, since: this.playing.since } : null;
