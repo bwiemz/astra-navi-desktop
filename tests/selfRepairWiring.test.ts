@@ -170,9 +170,9 @@ describe("which production sites pass selfRepair", () => {
     );
   });
 
-  it("the CLI's serving daemon", () => {
+  it("the CLI's serving daemon, whose reports go to the phone while no desktop is attached", () => {
     expect(callAt("src/cli/index.ts", /new AstraDaemon\(\{\s*serveIpcWhileLocked/)).toMatch(
-      /selfRepair:\s*\{\}/,
+      /selfRepair:\s*\{ phoneWhenNoDesktop: true \}/,
     );
   });
 

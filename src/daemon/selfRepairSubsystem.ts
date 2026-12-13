@@ -110,7 +110,11 @@ export interface SelfRepairDaemon {
       })
     | null;
   getAttentionArbiter(): { currentState(): AttentionState | null } | null;
-  getIpcServer(): { broadcastEvent(event: string, params: unknown): void } | null;
+  getIpcServer(): {
+    broadcastEvent(event: string, params: unknown): void;
+    /** A desktop app is attached: only it advertises reverse RPC (`AttachedDaemonClient`). */
+    hasReverseRpcClient(): boolean;
+  } | null;
 }
 
 export interface SelfRepairDeps {
@@ -119,14 +123,22 @@ export interface SelfRepairDeps {
   caution(text: string): void;
   /** A desktop notification, nothing in chat: a finished job's report. Left out, none. */
   notify?(text: string): void;
+  /**
+   * For a daemon with no desktop of its own (the CLI's): while no desktop app is attached, a
+   * report goes to his phone instead, behind do-not-disturb. An attached app notifies itself.
+   */
+  phoneWhenNoDesktop?: boolean;
   /** Hears every `repair:changed`, as the app that hosts the daemon (its Repair log card). */
   onChanged?(event: RepairChangedEvent): void;
   /** Left out, real time, with every timer unref'd so it never holds the process open. */
   clock?: RepairClock;
 }
 
-/** What the app that builds the daemon passes for her self-repair host. */
-export interface SelfRepairOptions extends Pick<SelfRepairDeps, "notify" | "onChanged"> {
+/** The deps the app or CLI that builds the daemon chooses. */
+type HostChoices = "notify" | "onChanged" | "phoneWhenNoDesktop";
+
+/** What the app or CLI that builds the daemon passes for her self-repair host. */
+export interface SelfRepairOptions extends Pick<SelfRepairDeps, HostChoices> {
   enabled?: boolean;
 }
 
@@ -261,11 +273,32 @@ export function registerSelfRepairSubsystem(
     }
   };
 
-  const tellPhone = (label: string, detail: string): void => {
-    if (daemon.getAttentionArbiter()?.currentState() !== "away_from_desk") return;
+  /** Jobs whose report his phone already has: it is never told one report twice. */
+  const phonedJobs = new Set<string>();
+
+  const sendToPhone = (job: RepairJob, label: string, detail: string): void => {
+    if (phonedJobs.has(job.id)) return;
     const reach = daemon.getReach();
     if (!phoneReachable(daemon.getInitiative(), reach)) return;
+    phonedJobs.add(job.id);
     reach?.recordAlert({ title: `Repair log: ${label}`, body: detail, kind: "order" });
+  };
+
+  /** Away from his desk, a give-up also reaches his phone. */
+  const tellPhone = (job: RepairJob, label: string, detail: string): void => {
+    if (daemon.getAttentionArbiter()?.currentState() !== "away_from_desk") return;
+    sendToPhone(job, label, detail);
+  };
+
+  /**
+   * A finished job's report as a notification, never a chat caution: the hosting app's, or, on a
+   * daemon with no desktop of its own and none attached, his phone (an attached app notifies).
+   */
+  const notify = (job: RepairJob, label: string, detail: string): void => {
+    if (deps.notify) deps.notify(detail);
+    else if (deps.phoneWhenNoDesktop === true && !daemon.getIpcServer()?.hasReverseRpcClient()) {
+      sendToPhone(job, label, detail);
+    }
   };
 
   /** Where one finished job's report goes (spec §5.5). Cancelled jobs are never told. */
@@ -278,15 +311,15 @@ export function registerSelfRepairSubsystem(
         pendingAside = fixedAside(job, phrase);
         return;
       case "needs_code_fix":
-        deps.notify?.(plainReport(job, label, maxAttempts()));
+        notify(job, label, plainReport(job, label, maxAttempts()));
         pendingAside = codeFixAside(job, phrase);
         return;
       case "gave_up": {
         const detail = plainReport(job, label, maxAttempts());
         // At once, game or not (Q3); Initiative holds the spoken part itself.
-        deps.notify?.(detail);
+        notify(job, label, detail);
         if (job.quiet === true) return;
-        tellPhone(label, detail);
+        tellPhone(job, label, detail);
         const now = clock.now();
         const route = routeReport(job, {
           brain: brokenNow(jobs, BRAIN_KEYS, now),

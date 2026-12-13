@@ -3375,7 +3375,8 @@ async function main(): Promise<void> {
     desktopSelfRepair = createDesktopSelfRepair({
       voice,
       link: repairLink,
-      showNotice,
+      // Its own report, when the daemon cannot take it: a notification, never a chat caution.
+      showNotice: notifyOnly,
       mainWindow: () => mainWindow,
     });
   }

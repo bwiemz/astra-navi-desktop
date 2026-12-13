@@ -2864,7 +2864,8 @@ export async function runCli(
             : new AstraDaemon({
                 serveIpcWhileLocked: true,
                 turnBudgets: DEFAULT_TURN_BUDGETS,
-                selfRepair: {},
+                // No desktop of its own: with none attached, a repair report goes to his phone.
+                selfRepair: { phoneWhenNoDesktop: true },
               });
           await daemon.start();
           remindOfPendingRecoveryKey(

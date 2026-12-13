@@ -383,7 +383,7 @@ describe("the Repair log card", () => {
         job({ outcome: "gave_up", detail: HOSTILE, label: "<b>Notes</b>", target: "mcp:notes" }),
       ]),
     );
-    expect(container.textContent).toContain(`Detail: ${HOSTILE}`);
+    expect(container.textContent).toContain(`Last error: ${HOSTILE}`);
     expect(container.textContent).toContain("<b>Notes</b>: gave up");
     expect(container.querySelector("img")).toBeNull();
     expect(container.querySelector("b")).toBeNull();
@@ -458,6 +458,37 @@ describe("the view main builds from repair.list", () => {
       lines: ["Reloaded it; it still didn't work", "Repaired it; the fix itself failed"],
       detail: "THE DETAIL",
     });
+  });
+
+  it("caps the always-shown Last error to its first line, about 200 characters; the rest stays in the report", async () => {
+    const long = `${"x".repeat(150)} ${"y".repeat(150)}`;
+    const loader = `${long}\n    at load (src/core/engine.ts:120)\n    at run (src/core/engine.ts:300)`;
+    const jobs = [
+      job({ id: "long", outcome: "gave_up", detail: loader }),
+      job({ id: "two-lines", outcome: "gave_up", detail: "\nError: it exited\r\nexit code 3" }),
+      job({ id: "short", outcome: "gave_up", detail: "Error: it exited" }),
+      job({ id: "blank", outcome: "gave_up", detail: " \n " }),
+    ];
+    const built = repairLogView({ jobs, enabled: true, safeMode: false, maxAttempts: 5 }, NOW);
+    const [cut, firstLine, short, blank] = built.jobs;
+    expect(cut?.detail).toBe(`${long.slice(0, 199)}…`);
+    expect([...(cut?.detail ?? "")]).toHaveLength(200);
+    expect(firstLine?.detail).toBe("Error: it exited…");
+    expect(short?.detail).toBe("Error: it exited");
+    expect(blank).not.toHaveProperty("detail");
+    // All of it is still in the notification (and `astra repairs`).
+    expect(repairNotice(answer(jobs), "long")).toContain("at run (src/core/engine.ts:300)");
+
+    const { container } = newPage();
+    await renderRepairLog(container, built);
+    const shown = [...container.querySelectorAll(".step-item > div.muted")].map(
+      (d) => d.textContent,
+    );
+    expect(shown).toEqual([
+      `Last error: ${long.slice(0, 199)}…`,
+      "Last error: Error: it exited…",
+      "Last error: Error: it exited",
+    ]);
   });
 
   it("sends the page the newest 20 jobs and only a count of the rest: their detail stays in main", () => {

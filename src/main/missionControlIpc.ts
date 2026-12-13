@@ -278,11 +278,35 @@ export function readRepairList(raw: unknown): RepairListAnswer | null {
 
 /** Jobs the Repair log card shows; it points at `astra repairs` for the rest. */
 const REPAIR_LOG_JOBS = 20;
+/** Characters of a job's last error the card shows, always in sight; all of it is elsewhere. */
+const LAST_ERROR_CHARS = 200;
+
+/**
+ * A job's detail as the card's "Last error" line: its first line, cut to `LAST_ERROR_CHARS`, with
+ * "…" where anything was left off. The whole text stays in `astra repairs` and the notification.
+ * None for a job with no detail.
+ */
+function lastErrorField(detail: string | undefined): { detail?: string } {
+  const lines = (detail ?? "")
+    .split(/\r\n|[\r\n\u2028\u2029]/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  const [first] = lines;
+  if (first === undefined) return {};
+  // Cut by code point, so a character outside the BMP is never split.
+  const chars = [...first];
+  if (chars.length > LAST_ERROR_CHARS) {
+    const kept = chars.slice(0, LAST_ERROR_CHARS - 1).join("");
+    return { detail: `${kept.trimEnd()}…` };
+  }
+  return { detail: lines.length > 1 ? `${first}…` : first };
+}
 
 /**
  * The Repair log card's view of the newest jobs, prepared here from journal fields only: the
- * summary row and the attempt lines are fixed wording, and `detail` is the only free text, for
- * the card to show as text. Older jobs are only counted, so their detail never reaches the page.
+ * summary row and the attempt lines are fixed wording, and `detail` (one capped line) is the only
+ * free text, for the card to show as text. Older jobs are only counted, so their detail never
+ * reaches the page.
  */
 export function repairLogView(list: RepairListAnswer, now: number): RepairLogView {
   return {
@@ -298,7 +322,7 @@ export function repairLogView(list: RepairListAnswer, now: number): RepairLogVie
       endedAt: job.endedAt,
       tries: job.attempts.length,
       lines: attemptLines(job),
-      ...(job.detail ? { detail: job.detail } : {}),
+      ...lastErrorField(job.detail),
     })),
   };
 }

@@ -456,6 +456,53 @@ describe("where a give-up is reported", () => {
     }
   });
 
+  describe("served by the CLI, with no desktop of its own", () => {
+    /** Her brain gives up on a daemon the CLI serves, with a phone paired to a running Station. */
+    async function brainGivesUp(
+      over: Partial<Rig["state"]>,
+    ): Promise<{ rig: Rig; job: RepairJob }> {
+      const rig = await makeRig({ host: "cli", engine: new FakeEngine() });
+      Object.assign(rig.state, { stationRunning: true, pairedDevices: 1 }, over);
+      await rig.config.update({ selfRepair: { enabled: true, maxAttempts: 3 } });
+      await rig.start();
+      const ended = nextEvent(rig, (e) => e.phase === "gave_up");
+      rig.handle.hint({ kind: "turn-error", errorClass: "load" });
+      await settle(rig, ended);
+      const job = (await rig.handle.journal.jobs()).find((j) => j.target === "brain");
+      if (job === undefined) throw new Error("no brain job");
+      return { rig, job };
+    }
+
+    it("a give-up of her broken brain, at the desk: one phone alert, and no caution", async () => {
+      const { rig, job } = await brainGivesUp({ away: false });
+      expect(rig.phone).toEqual([
+        { title: "Repair log: Brain", body: plainReport(job, "Brain", 3), kind: "order" },
+      ]);
+      // Nothing an attaching desktop could forward into his chat.
+      expect(rig.cautions).toEqual([]);
+      expect(rig.broadcasts.map((b) => b.event).filter((e) => e !== "repair:changed")).toEqual([]);
+      expect(rig.raised).toEqual([]);
+    });
+
+    it("with a desktop app attached, the daemon sends none: that app notifies", async () => {
+      const { rig } = await brainGivesUp({ desktopAttached: true });
+      expect(rig.phone).toEqual([]);
+      expect(rig.cautions).toEqual([]);
+    });
+
+    it("away from the desk, where tellPhone sends it too: still one alert for the one report", async () => {
+      const { rig, job } = await brainGivesUp({ away: true });
+      expect(rig.phone).toEqual([
+        { title: "Repair log: Brain", body: plainReport(job, "Brain", 3), kind: "order" },
+      ]);
+    });
+
+    it("in do-not-disturb, or with no phone to tell: none", async () => {
+      expect((await brainGivesUp({ dnd: true })).rig.phone).toEqual([]);
+      expect((await brainGivesUp({ pairedDevices: 0 })).rig.phone).toEqual([]);
+    });
+  });
+
   it("a give-up of her brain is shown, not raised, and puts any work-around away", async () => {
     const rig = await makeRig({ engine: new FakeEngine() });
     await rig.config.update({ selfRepair: { enabled: true, maxAttempts: 3 } });

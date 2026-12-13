@@ -38,7 +38,10 @@ export interface RepairJobView {
   tries: number;
   /** One fixed sentence per wait and per try, in order; not numbered. */
   lines: string[];
-  /** What the failing part said, run through the journal's credential scrub. */
+  /**
+   * The first line of what the failing part said (scrubbed by the journal), cut to about 200
+   * characters with "…" where anything was left off. The card shows it as "Last error".
+   */
   detail?: string;
 }
 

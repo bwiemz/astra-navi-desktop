@@ -156,6 +156,8 @@ export type Rig = {
     turnActive: boolean;
     engine: EngineForRepair | null;
     managed: ManagedServerForRepair | null;
+    /** A desktop app is attached to this daemon over IPC. */
+    desktopAttached: boolean;
   };
   hooks: SubsystemLifecycleHooks;
   handle: SelfRepairHandle;
@@ -166,6 +168,11 @@ export type Rig = {
 };
 
 export type RigOptions = {
+  /**
+   * Who hosts the daemon: the app (its notifications are `notices`, the default) or the CLI (no
+   * notifications; with no desktop attached, reports go to the phone).
+   */
+  host?: "app" | "cli";
   engine?: EngineForRepair | null;
   managed?: ManagedServerForRepair | null;
   /** MCP servers in his settings (and so in the hub), with the names he gave them. */
@@ -219,6 +226,7 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
     turnActive: false,
     engine: options.engine ?? null,
     managed: options.managed ?? null,
+    desktopAttached: false,
   };
   const initiative = new Initiative({
     deliver: (text, opts) => {
@@ -284,11 +292,14 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
       broadcastEvent: (event: string, params: unknown) => {
         broadcasts.push({ event, params });
       },
+      hasReverseRpcClient: () => state.desktopAttached,
     }),
   };
   const handle = registerSelfRepairSubsystem(daemon, {
     voiceAudio,
-    notify: (text) => notices.push(text),
+    ...(options.host === "cli"
+      ? { phoneWhenNoDesktop: true }
+      : { notify: (text: string) => notices.push(text) }),
     caution: (text) => cautions.push(text),
     onChanged: (event) => changes.push(event),
     clock,

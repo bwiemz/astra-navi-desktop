@@ -371,6 +371,19 @@ describe("the desktop host over a link", () => {
     expect(notices).toEqual([plainReport(job, "Voice (desktop app)", 10)]);
   });
 
+  it("that fallback report makes no chat caution: the app hands the host notifyOnly", () => {
+    // src/main/index.ts is the whole Electron main process and cannot run here, so its two
+    // pieces are checked by their text: the host's `showNotice` is `notifyOnly`, and
+    // `notifyOnly` raises a desktop notification and sends nothing to her window.
+    const main = readFileSync(join(process.cwd(), "src/main/index.ts"), "utf8");
+    const call = /createDesktopSelfRepair\(\{[\s\S]*?\n {4}\}\);/.exec(main)?.[0] ?? "";
+    expect(call).toMatch(/\n {6}showNotice: notifyOnly,\n/);
+    const notifyOnly =
+      /function notifyOnly\(text: string\): void \{[\s\S]*?\n\}/.exec(main)?.[0] ?? "";
+    expect(notifyOnly).toContain("desktopNotification(message)");
+    expect(notifyOnly).not.toMatch(/sendToWindow|caution|showNotice\(/);
+  });
+
   it("asks the daemon whether the card is free before a GPU step, and waits while it is not", async () => {
     const clock = new FakeRepairClock(START_MS);
     const link = new WatchedLink();

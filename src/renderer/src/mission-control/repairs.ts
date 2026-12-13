@@ -62,7 +62,7 @@ function jobRow(job: RepairJobView, opened: ReadonlySet<string>): HTMLElement {
     for (const line of job.lines) details.appendChild(el("div", "muted", line));
     row.appendChild(details);
   }
-  if (job.detail) row.appendChild(el("div", "muted", `Detail: ${job.detail}`));
+  if (job.detail) row.appendChild(el("div", "muted", `Last error: ${job.detail}`));
   return row;
 }
 
