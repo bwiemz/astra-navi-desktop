@@ -156,24 +156,66 @@ const BEFORE_A_COMMAND: ReadonlySet<string> = new Set([
   "{",
 ]);
 /** Shells, which run the text after `-c` as a new command line. */
-const SHELLS: ReadonlySet<string> = new Set(["sh", "bash", "zsh", "dash", "fish"]);
+const SHELLS: ReadonlySet<string> = new Set([
+  "sh",
+  "bash",
+  "zsh",
+  "dash",
+  "fish",
+  "ksh",
+  "mksh",
+  "ash",
+  "csh",
+  "tcsh",
+]);
+/** Interpreters that run code handed to them as an argument, by the word that hands it over. */
+const RUNS_CODE: ReadonlyMap<string, RegExp> = new Map([
+  ["python", /^-[A-Za-z]*c[A-Za-z]*$/],
+  ["python2", /^-[A-Za-z]*c[A-Za-z]*$/],
+  ["python3", /^-[A-Za-z]*c[A-Za-z]*$/],
+  ["perl", /^-[A-Za-z]*[eE][A-Za-z]*$/],
+  ["ruby", /^-[A-Za-z]*[eE][A-Za-z]*$/],
+  ["node", /^(?:-[A-Za-z]*[eE][A-Za-z]*|--eval|--print|-p)$/],
+]);
 /** `find` actions that run a program on what it found. */
 const FIND_RUNS: ReadonlySet<string> = new Set(["-exec", "-execdir", "-ok", "-okdir"]);
+/**
+ * The operator of a redirection at the start of a word (`>`, `2>>`, `2>&1`, `<<EOF`, `{fd}>`),
+ * longest first, so that a word that is only the operator can be told from one with its target
+ * attached.
+ */
+const REDIRECTION = /^(?:\d*|\{[A-Za-z_][A-Za-z0-9_]*\})(?:&>>|&>|>>|>&|>\||>|<<<|<<-|<<|<&|<>|<)/;
+
+/** A word as the program gets it, and its start up to the first quote or escape. */
+interface ShellWord {
+  text: string;
+  /** Only here can `>` or `<` be a redirection: a quoted one is an ordinary character. */
+  bare: string;
+}
 
 /**
  * The words of each simple command in a line, as the shell would hand them on: quotes and
- * escapes taken off, split at an unquoted `;`, `|`, `&`, `(`, `)`, backtick or line break.
- * Only for finding which programs a line starts; it runs nothing.
+ * escapes taken off, split at an unquoted `;`, `|`, `&`, `(`, `)`, backtick or line break. An
+ * `&` right after a bare `>` or `<`, or a `|` right after a bare `>`, is part of a redirection
+ * (`2>&1`, `<&3`, `>|`) and splits nothing. An `&` before `>` still splits: bash reads `x &>y`
+ * as a redirection, but a POSIX sh runs `x` in the background and `>y …` as a command of its
+ * own, so both are looked at. Only for finding which programs a line starts; it runs nothing.
  */
-function simpleCommands(line: string): string[][] {
-  const commands: string[][] = [];
-  let words: string[] = [];
+function simpleCommands(line: string): ShellWord[][] {
+  const commands: ShellWord[][] = [];
+  let words: ShellWord[] = [];
   let word = "";
+  let bare = "";
+  let quoted = false;
+  /** The last character added outside quotes and escapes, or "" when anything else came since. */
+  let lastBare = "";
   let inWord = false;
   let quote: "'" | '"' | null = null;
   const endWord = (): void => {
-    if (inWord) words.push(word);
+    if (inWord) words.push({ text: word, bare });
     word = "";
+    bare = "";
+    quoted = false;
     inWord = false;
   };
   const endCommand = (): void => {
@@ -183,6 +225,8 @@ function simpleCommands(line: string): string[][] {
   };
   for (let i = 0; i < line.length; i += 1) {
     const ch = line[i] ?? "";
+    const after = lastBare;
+    lastBare = "";
     if (quote === "'") {
       if (ch === "'") quote = null;
       else word += ch;
@@ -192,16 +236,24 @@ function simpleCommands(line: string): string[][] {
       else word += ch;
     } else if (ch === "'" || ch === '"') {
       quote = ch;
+      quoted = true;
       inWord = true;
     } else if (ch === "\\" && i + 1 < line.length) {
       word += line[++i] ?? "";
+      quoted = true;
       inWord = true;
     } else if (ch === " " || ch === "\t") {
       endWord();
+    } else if ((ch === "&" && (after === ">" || after === "<")) || (ch === "|" && after === ">")) {
+      word += ch;
+      if (!quoted) bare += ch;
+      lastBare = ch;
     } else if (";|&()`\n\r".includes(ch)) {
       endCommand();
     } else {
       word += ch;
+      if (!quoted) bare += ch;
+      lastBare = ch;
       inWord = true;
     }
   }
@@ -215,23 +267,34 @@ function simpleCommands(line: string): string[][] {
  * it is given (`ssh` joins them into a remote command line, `xargs` splits its input at
  * spaces, a shell runs the text after `-c`), so single quotes no longer keep a blank's value
  * to one word. Read where a program stands: first in each simple command, after any
- * `NAME=value` and the shell's own words such as `if` or `{`, by the last part of its path.
+ * `NAME=value`, redirection (`2>/dev/null`, `> log`) and the shell's own words such as `if` or
+ * `{`, by the last part of its path.
  */
 function commandThatRunsAnother(command: string): string | null {
-  for (const words of simpleCommands(command)) {
+  for (const commandWords of simpleCommands(command)) {
     let at = 0;
-    while (
-      at < words.length &&
-      (BEFORE_A_COMMAND.has(words[at] ?? "") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[at] ?? ""))
-    ) {
-      at += 1;
+    while (at < commandWords.length) {
+      const { text, bare } = commandWords[at] ?? { text: "", bare: "" };
+      const redirection = REDIRECTION.exec(bare)?.[0];
+      if (redirection !== undefined) {
+        // A word that is only the operator (`>`, `2>`, `<<`) takes the next word as its target.
+        at += redirection === text ? 2 : 1;
+      } else if (BEFORE_A_COMMAND.has(text) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(text)) {
+        at += 1;
+      } else {
+        break;
+      }
     }
+    const words = commandWords.map((w) => w.text);
     const program = (words[at] ?? "").split("/").pop() ?? "";
     const rest = words.slice(at + 1);
     const runsText = (w: string): boolean => w === "--command" || /^-[A-Za-z]*c[A-Za-z]*$/.test(w);
     if (program === "su") return rest.some(runsText) ? "su -c" : "su";
     if (RUNS_ANOTHER.has(program)) return program;
     if (SHELLS.has(program) && rest.some(runsText)) return `${program} -c`;
+    const codeFlag = RUNS_CODE.get(program);
+    const code = codeFlag === undefined ? undefined : rest.find((w) => codeFlag.test(w));
+    if (code !== undefined) return `${program} ${code}`;
     if (program === "find") {
       const action = rest.find((w) => FIND_RUNS.has(w));
       if (action !== undefined) return `find ${action}`;

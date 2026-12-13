@@ -1083,22 +1083,64 @@ describe("save_task: blanks inside commands (I2, M-c)", () => {
     ["find '{{folder}}' -name '*.tmp' -exec ls -l {} +", "find -exec"],
     ["find '{{folder}}' -name '*.tmp' -execdir ls -l {} +", "find -execdir"],
     ["find '{{folder}}' -name '*.tmp' -ok ls -l {} \\;", "find -ok"],
+    // A redirection before the program does not hide it (R1).
+    [">/dev/null ssh pve du -sh '{{folder}}'", "ssh"],
+    ["2>/dev/null xargs -a '{{folder}}' du -sh", "xargs"],
+    ["2>&1 ssh pve du -sh '{{folder}}'", "ssh"],
+    [">> /tmp/log ssh pve du -sh '{{folder}}'", "ssh"],
+    ["2> /tmp/log >/dev/null LANG=C sudo du -sh '{{folder}}'", "sudo"],
+    ["<<EOF ssh pve du -sh '{{folder}}'", "ssh"],
+    [">| /tmp/log sudo du -sh '{{folder}}'", "sudo"],
+    // POSIX sh reads `x &>y` as `x &` and then `>y …`, a command of its own.
+    ["true &>/dev/null ssh pve du -sh '{{folder}}'", "ssh"],
+    // Only a bare `>` makes `>&` one word: a quoted one leaves `&` to end the command.
+    ["echo '>'& sudo du -sh '{{folder}}'", "sudo"],
+    // More shells and interpreters that run the text they are handed (R1).
+    ["ksh -c 'du -sh \"$1\"' ksh '{{folder}}'", "ksh -c"],
+    ["mksh -c 'ls' '{{folder}}'", "mksh -c"],
+    ["ash -c 'ls' '{{folder}}'", "ash -c"],
+    ["csh -c 'ls' '{{folder}}'", "csh -c"],
+    ["tcsh -c 'ls' '{{folder}}'", "tcsh -c"],
+    ["python3 -c 'print(1)' '{{folder}}'", "python3 -c"],
+    ["python -c 'print(1)' '{{folder}}'", "python -c"],
+    ["python2 -c 'print(1)' '{{folder}}'", "python2 -c"],
+    ["perl -e 'print 1' '{{folder}}'", "perl -e"],
+    ["perl -E 'say 1' '{{folder}}'", "perl -E"],
+    ["ruby -e 'p 1' '{{folder}}'", "ruby -e"],
+    ["node -e 'console.log(1)' '{{folder}}'", "node -e"],
   ])("refuses a blank in %s", (command, word) => {
     expect(reasonOn(local(command), false)).toBe(runsAnother(word));
     expect(reasonOn(remote(command), false)).toBe(runsAnother(word));
   });
 
-  it.each(["sudo rm -rf '{{folder}}'", "echo '{{folder}}' | xargs rm -rf"])(
-    "gives a deletion through a runner the reason that says how to write it: %s",
-    (command) => {
-      expect(reasonOn(local(command), false)).toMatch(
-        /^step 1 deletes files in a form I can't preview\./,
-      );
-      expect(reasonOn(remote(command), false)).toMatch(
-        /^step 1 deletes files in a form I can't preview\./,
-      );
-    },
-  );
+  it("refuses ksh -c with the blank inside double quotes, by the quote rule that comes first", () => {
+    expect(reasonOn(local(`ksh -c "du -sh '{{folder}}'"`), false)).toMatch(
+      /^step 1 must write the blank inside single quotes/,
+    );
+  });
+
+  it.each([
+    "du -sh '{{folder}}' 2>&1",
+    "du -sh '{{folder}}' >/tmp/x",
+    "ls -la '{{folder}}' 2>/dev/null | wc -l",
+    "du -sh '{{folder}}' >&2",
+    "python3 '{{folder}}'/tidy.py",
+  ])("does not take a redirection or a script for a runner: %s", (command) => {
+    expect(reasonOn(local(command), false)).toBe("OK");
+  });
+
+  it.each([
+    "sudo rm -rf '{{folder}}'",
+    "echo '{{folder}}' | xargs rm -rf",
+    "2>/dev/null sudo rm -rf '{{folder}}'",
+  ])("gives a deletion through a runner the reason that says how to write it: %s", (command) => {
+    expect(reasonOn(local(command), false)).toMatch(
+      /^step 1 deletes files in a form I can't preview\./,
+    );
+    expect(reasonOn(remote(command), false)).toMatch(
+      /^step 1 deletes files in a form I can't preview\./,
+    );
+  });
 
   it.each([
     "find '{{folder}}' -name 'env' -delete",
