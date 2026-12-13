@@ -1527,6 +1527,50 @@ describe("WindowPerchController — on-demand visits and travel-only mode", () =
     expect(h.bridgeMoves.at(-1)).toEqual({ x: SPOT.x, y: SPOT.y });
   });
 
+  it("runs no animation timer while waiting for the compositor's first report, and the report still starts her", async () => {
+    const h = makeHarness("kwin-wayland");
+    h.controller.syncGate({ ...OPEN_GATE, enabled: false, travel: true });
+    h.placeStage({ x: 0, y: 0, width: 280, height: 430 });
+    expect(h.controller.visit(SPOT)).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.bridgeRunning()).toBe(true);
+    // A retarget while the bridge already runs asks for frames; none may tick for ever.
+    expect(h.controller.visit(OTHER_SPOT)).toBe(true);
+    await vi.advanceTimersByTimeAsync(16 * 4);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(h.bridgeMoves).toHaveLength(0);
+
+    h.controller.handleKwinEvent({
+      type: "companion",
+      companionRect: { ...HOME },
+      userDragging: false,
+      cursor: null,
+      displays: [PRIMARY_DISPLAY],
+      desktopSize: { width: 2560, height: 1440 },
+    });
+    expect(h.bridgeMoves.length).toBeGreaterThan(0);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(h.bridgeMoves.at(-1)).toEqual({ x: OTHER_SPOT.x, y: OTHER_SPOT.y });
+  });
+
+  it("ending a visit before the compositor's first report ends the trip at once, moving her nowhere", async () => {
+    const h = makeHarness("kwin-wayland");
+    h.controller.syncGate({ ...OPEN_GATE, enabled: false, travel: true });
+    h.placeStage({ x: 0, y: 0, width: 280, height: 430 });
+    expect(h.controller.visit(SPOT)).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.bridgeRunning()).toBe(true);
+
+    h.controller.endVisit();
+    await vi.advanceTimersByTimeAsync(0);
+    // She never left home: the bridge is given back and she is not sent anywhere.
+    expect(h.bridgeRunning()).toBe(false);
+    expect(h.bridgeStops).toEqual([null]);
+    expect(h.bridgeMoves).toHaveLength(0);
+    expect(h.controller.isMovingStage()).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("a size change mid-flight keeps her where she is instead of jumping to the destination", async () => {
     const h = makeHarness();
     h.controller.syncGate({ ...OPEN_GATE, enabled: false, travel: true });

@@ -629,6 +629,11 @@ export class WindowPerchController {
     if (this.visitRect === null) return;
     this.visitRect = null;
     this.visitArrivedNotified = false;
+    if (this.awaitsCompositorReport()) {
+      // The compositor never said where she is, so she never left: end the trip where she stands.
+      void this.deactivateAndRestore({ moveHome: false });
+      return;
+    }
     this.returnPending = true;
     if (!this.gate.enabled) this.visitHoming = true;
     this.refreshStepClockIfIdle();
@@ -785,7 +790,9 @@ export class WindowPerchController {
         this.savedStageRect = { ...event.companionRect };
         this.engine.seedPosition(event.companionRect);
         // The flight starts one frame in, not as one long leap over the time spent waiting.
-        if (this.visitRect !== null) this.lastStepAtMs = this.now() - VISIT_ANIMATION_INTERVAL_MS;
+        if (!this.gate.enabled && this.visitRect !== null) {
+          this.lastStepAtMs = this.now() - VISIT_ANIMATION_INTERVAL_MS;
+        }
       }
       if (!this.lastAppliedRect || event.type === "companion") {
         this.lastAppliedRect = { ...event.companionRect };
@@ -887,8 +894,12 @@ export class WindowPerchController {
       activeWindowPrivate: this.activeWindowPrivate,
     });
 
-    // Never move her before the compositor has said where she is.
-    if (this.awaitsCompositorReport()) return this.getTelemetry();
+    // Never move her before the compositor has said where she is, and never tick while waiting:
+    // its first companion event steps her again.
+    if (this.awaitsCompositorReport()) {
+      this.stopAnimTimer();
+      return this.getTelemetry();
+    }
 
     const displays = this.currentDisplays();
     const stageBounds = this.currentStageBounds();
