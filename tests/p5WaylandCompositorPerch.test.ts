@@ -533,11 +533,24 @@ describe("P5-3a Hyprland IPC (.socket2.sock + .socket.sock) live Unix-socket tes
       ).toBe(true);
 
       // 2. Verify 0% idle polling: wait 180ms after settling and verify zero extra socket commands!
-      await waitFor(() => {
-        const rect = controller.getTelemetry().stageRect;
-        const target = controller.getTelemetry().targetRect;
-        return rect !== null && target !== null && rect.x === target.x && rect.y === target.y;
-      }, 4000, "Hyprland spring settle");
+      // Settled means the compositor has the last move too: the bridge sends moves from a queue,
+      // so the stage reaches its target a moment before that move arrives.
+      await waitFor(
+        () => {
+          const rect = controller.getTelemetry().stageRect;
+          const target = controller.getTelemetry().targetRect;
+          return (
+            rect !== null &&
+            target !== null &&
+            rect.x === target.x &&
+            rect.y === target.y &&
+            companionClient.at[0] === rect.x &&
+            companionClient.at[1] === rect.y
+          );
+        },
+        4000,
+        "Hyprland spring settle",
+      );
       const cmdCountWhileIdle = receivedCommands.length;
       await new Promise((r) => setTimeout(r, 180));
       expect(receivedCommands.length).toBe(cmdCountWhileIdle);

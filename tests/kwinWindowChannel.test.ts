@@ -279,6 +279,35 @@ describe.runIf(shouldRunPrivateBus())("reading windows from KWin over the sessio
     for (const script of kwin.scripts) expect(script).not.toMatch(/\bprint\s*\(|console\./);
   }, 30_000);
 
+  it("carries each window's client-area origin, and drops a window whose origin is not a number", async () => {
+    const framed: FakeWindow = {
+      ...KATE,
+      clientGeometry: { x: 480, y: 224, width: 900, height: 672 },
+    };
+    kwin = await startKwinStandIn(bus.address, [framed, KONSOLE], { activeId: KATE.internalId });
+    const dir = await scriptDir();
+    const layout = await desktopLayout(dir, { env: kde() });
+    expect(layout.windows.find((w) => w.id === KATE.internalId)).toMatchObject({
+      clientX: 480,
+      clientY: 224,
+    });
+    // KWin without a client geometry falls back to the frame's own corner.
+    expect(layout.windows.find((w) => w.id === KONSOLE.internalId)).toMatchObject({
+      clientX: 1000,
+      clientY: 0,
+    });
+    kwin.stop();
+    kwin = null;
+
+    const bad: FakeWindow = {
+      ...KATE,
+      clientGeometry: { x: "a" as unknown as number, y: 0, width: 900, height: 700 },
+    };
+    kwin = await startKwinStandIn(bus.address, [bad, KONSOLE], { activeId: KONSOLE.internalId });
+    const dropped = await desktopLayout(await scriptDir(), { env: kde() });
+    expect(dropped.windows.map((w) => w.id)).toEqual([KONSOLE.internalId]);
+  }, 30_000);
+
   it("replaces a private window's title inside KWin, so it never leaves it", async () => {
     kwin = await startKwinStandIn(bus.address, [KATE, ...PRIVATE_WINDOWS], {
       activeId: KATE.internalId,

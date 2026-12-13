@@ -211,6 +211,7 @@ describe("her hands' helper", () => {
       ],
       more: 4,
       text: ["Ready", 7, "Line 1"],
+      frame: { x: 0, y: 0 },
     });
     expect(await listing).toEqual({
       window: "notes.txt — Kate",
@@ -220,7 +221,57 @@ describe("her hands' helper", () => {
       ],
       more: 4,
       text: ["Ready", "Line 1"],
+      frame: { x: 0, y: 0 },
     });
+    await hands.dispose();
+  });
+
+  it("leaves out a window origin that is malformed", async () => {
+    const { hands, current } = setup();
+    const listing = hands.controls(TARGET, "");
+    await flush();
+    current().say({
+      id: current().last()["id"],
+      ok: true,
+      window: "w",
+      controls: [],
+      more: 0,
+      text: [],
+      frame: { x: "a" },
+    });
+    const list = await listing;
+    expect(list.frame).toBeUndefined();
+    expect("frame" in list).toBe(false);
+    await hands.dispose();
+  });
+
+  it("keeps the toolkit the helper names, and drops one that is malformed", async () => {
+    const { hands, current } = setup();
+    const listing = hands.controls(TARGET, "");
+    await flush();
+    current().say({
+      id: current().last()["id"],
+      ok: true,
+      window: "w",
+      controls: [],
+      more: 0,
+      text: [],
+      toolkit: { name: "GTK", version: "4.24.2" },
+    });
+    expect((await listing).toolkit).toEqual({ name: "GTK", version: "4.24.2" });
+    const second = hands.controls(TARGET, "");
+    await flush();
+    current().say({
+      id: current().last()["id"],
+      ok: true,
+      window: "w",
+      controls: [],
+      more: 0,
+      text: [],
+      toolkit: { name: 3, version: "1" },
+    });
+    const list = await second;
+    expect("toolkit" in list).toBe(false);
     await hands.dispose();
   });
 
