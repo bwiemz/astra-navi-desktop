@@ -1,16 +1,21 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
+import type { AttentionArbiter, AttentionRouteDecision } from "../src/core/attention.ts";
 import type { CoachOverlayPayload } from "../src/core/guidedCoach.ts";
 import type { DaemonRpcContext } from "../src/daemon/ipcServer.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 /**
  * README (R7): low-urgency suggestions are batched into a digest while a fullscreen editor,
  * game or meeting is in front, and "Show Me How" (`GuidedCoach`) highlights steps without
  * doing them. These drive the daemon's own `Initiative` (with the `AttentionArbiter` the
  * daemon attaches at start) and its own coach; only the desktop is a stand-in.
+ *
+ * Each test starts a whole daemon, which takes several times as long on a loaded runner as on
+ * an idle PC, so each has its own limit (`testLimit`, so Windows keeps 60 s).
  */
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -21,6 +26,22 @@ afterEach(async () => {
     if (fn) await fn().catch(() => undefined);
   }
 });
+
+/**
+ * Resolves with the arbiter's decision on the first item whose text contains `text`. The
+ * daemon routes an event after it has read the desktop, on its own time, so a test waits for
+ * the decision itself; a poll under a fixed bound gave up first on a slow runner.
+ */
+function decisionOn(arbiter: AttentionArbiter, text: string): Promise<AttentionRouteDecision> {
+  const route = arbiter.route.bind(arbiter);
+  return new Promise((resolve) => {
+    arbiter.route = (item, signals) => {
+      const decision = route(item, signals);
+      if (item.text.includes(text)) resolve(decision);
+      return decision;
+    };
+  });
+}
 
 function frontWindow(app: string, title: string, fullScreen: boolean): Record<string, unknown> {
   return {
@@ -45,6 +66,14 @@ describe("attention digest through AstraDaemon", () => {
     const dir = await mkdtemp(join(tmpdir(), "astra-attention-"));
     cleanups.push(() => rm(dir, { recursive: true, force: true }));
     const told: string[] = [];
+    const awaited: { text: string; resolve: () => void }[] = [];
+    const tell = (message: string): void => {
+      told.push(message);
+      for (const wait of awaited) if (message.includes(wait.text)) wait.resolve();
+    };
+    /** Resolves once something containing `text` has been told. */
+    const toldOf = (text: string): Promise<void> =>
+      new Promise((resolve) => awaited.push({ text, resolve }));
     const daemon = new AstraDaemon({
       dataDirOverride: dir,
       encryptionPassphrase: "attention-test",
@@ -52,8 +81,8 @@ describe("attention digest through AstraDaemon", () => {
       skipBackgroundTimers: true,
       uiBridge: {
         // With no model downloaded, what she would say is shown to the user instead.
-        onDeliverAlertFallback: (options) => told.push(options.plain),
-        onShowNotice: (message) => told.push(message),
+        onDeliverAlertFallback: (options) => tell(options.plain),
+        onShowNotice: (message) => tell(message),
       },
     });
     await daemon.start();
@@ -80,20 +109,28 @@ describe("attention digest through AstraDaemon", () => {
     };
 
     // The daemon attached its own arbiter, the one attention.status reports on.
-    expect(initiative.attentionArbiter).not.toBeNull();
+    const arbiter = initiative.attentionArbiter;
+    if (!arbiter) throw new Error("Expected the daemon to attach its AttentionArbiter");
 
+    const weekly = decisionOn(arbiter, "weekly summary");
     initiative.raise({ kind: "briefing", text: "Your weekly summary is ready.", requested: false });
-    await vi.waitFor(async () => expect((await status()).queuedCount).toBe(1));
+    expect((await weekly).action).toBe("queue_digest");
+    expect((await status()).queuedCount).toBe(1);
     expect(JSON.stringify((await status()).queuedDigest)).toContain("weekly summary");
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(told).toEqual([]);
 
-    // The same kind of news with a browser in front is told, not held.
+    // The same kind of news with a browser in front is told, not held. Telling it is still
+    // a step after the decision (her model is looked for on disk first), so that is awaited too.
     front = frontWindow("firefox", "News - Mozilla Firefox", false);
+    const backup = decisionOn(arbiter, "backup finished");
+    const backupTold = toldOf("backup finished");
     initiative.raise({ kind: "briefing", text: "The backup finished.", requested: false });
-    await vi.waitFor(() => expect(told.join(" ")).toContain("backup finished"));
+    expect((await backup).action).toBe("deliver_desktop");
+    await backupTold;
+    expect(told.join(" ")).toContain("backup finished");
     expect((await status()).queuedCount).toBe(1);
-  });
+  }, testLimit(30_000));
 
   it("runs a Show Me How session through the daemon's own coach RPCs and hands each step to the screen", async () => {
     const dir = await mkdtemp(join(tmpdir(), "astra-coach-"));
@@ -108,6 +145,25 @@ describe("attention digest through AstraDaemon", () => {
     });
     await daemon.start();
     cleanups.push(() => daemon.stop());
+    // The desktop is a stand-in here too: a settings window in front, the pointer over it and
+    // no controls to read. The real one costs a window manager call and a program or two for
+    // each step, which on a loaded runner took longer than the test. On Linux the binder still
+    // asks AT-SPI what is under the pointer, through a program given 0.75 s; it looks only in
+    // the stand-in's process (4242), so on a real desktop it normally finds nothing.
+    const adapter = daemon.getPlatformAdapter();
+    const binder = daemon.getSpatialBinder();
+    if (!adapter || !binder) throw new Error("Expected the daemon's adapter and spatial binder");
+    const settings = frontWindow("systemsettings", "Firewall - System Settings", false);
+    const desktop = adapter as unknown as {
+      windowManager: { layout: () => Promise<unknown>; windowAt: () => Promise<unknown> };
+      accessibilityTree: { controls: () => Promise<unknown> };
+    };
+    desktop.windowManager.layout = () =>
+      Promise.resolve({ width: 1920, height: 1080, windows: [settings] });
+    desktop.windowManager.windowAt = () => Promise.resolve(settings);
+    desktop.accessibilityTree.controls = () =>
+      Promise.resolve({ window: "Firewall - System Settings", controls: [], more: 0, text: [] });
+    binder.setCursorProvider(() => ({ x: 960, y: 540 }));
     const ctx: DaemonRpcContext = { emitEvent: () => undefined, principal: "test" };
     const rpc = async (method: string, params: Record<string, unknown>): Promise<unknown> => {
       const handler = daemon.getRegisteredRpcHandler(method);
@@ -132,5 +188,5 @@ describe("attention digest through AstraDaemon", () => {
     expect(steps.map((step) => step.stepIndex)).toEqual([0, 1]);
     for (const step of steps) expect(step.ariaAnnouncement.length).toBeGreaterThan(0);
     expect(shown.at(-1)).toBeNull();
-  });
+  }, testLimit(30_000));
 });
