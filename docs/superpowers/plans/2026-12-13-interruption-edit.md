@@ -670,13 +670,19 @@ keep returning plain `"deny"`.
   - **Every result** is dropped when `readUnsaved || readOutside`, which is `doneLine`'s `withheld`
     flag, or when `offMachine && readLocalOnly`.
   - **One exception: a done `remember` keeps its note id** when results are dropped, on every route.
-    Its line reads `- remember: saved [<id>]`, where `<id>` is the first match of
-    `/\[([0-9a-f]{8})\]/` in its result (the app makes note ids as `randomBytes(4)` hex, and
-    `formatMemory` puts the id first). Without a match, the line is plain `- remember`. Nothing else
-    of the result appears. The id carries no outside text, and without it an edit like "no, 8081"
-    after "the port is 8080" has no id to pass as `replaces`, so she would save a second, conflicting
-    "you told me" note. The 8-hex pattern also keeps out an imported or synced id that could carry
-    text. [G9, 3a98d3]
+    The id carries no outside text, and without it an edit like "no, 8081" after "the port is 8080"
+    has no id to pass as `replaces`, so she would save a second, conflicting "you told me" note.
+    [G9, 3a98d3] The match is anchored to the reply's head, because a reply can name a second note
+    (the similar-note tail, or his kept note):
+    - `/^(?:Saved(?: \(kept untrusted and local-only\))?|Already knew that; refreshed|Corrected:) \[([0-9a-f]{8})\]/`
+      → `- remember: saved [<id>]`. These are the heads `agentTools.ts` writes for a note she saved,
+      refreshed or corrected; `formatMemory` puts the id right after the head.
+    - `/^Kept what .{1,80}? told you; your reading is on the review list\./` (the `held` correction
+      outcome: she saved nothing, and the id there is his kept note) → `- remember: held for his
+      review`, with no id.
+    - Anything else, including a head whose id is not 8 lowercase hex characters (an imported or
+      synced note can carry another id), → plain `- remember`.
+    Nothing else of the result appears.
   - A tool in `nameOnly` shows its name and status only.
   - **The Done list** shows outcomes `done` and `failed`, the second marked ` (failed)`.
   - Outcomes `declined` and `refused` go on a separate "Not run" line, never under Done.
@@ -741,7 +747,15 @@ keep returning plain `"deny"`.
     `Saved [a1b2c3d4] (fact, you told me, 2026-12-13) the port is 8080` → the line is exactly
     `- remember: saved [a1b2c3d4]`, and "8080" and "port" appear nowhere in the record. A result
     whose bracket is not 8 hex characters (`Saved [imported-note] …`) gives plain `- remember`. A
-    failed `remember` under withholding shows no id.
+    failed `remember` under withholding shows no id. `Saved (kept untrusted and local-only)
+    [a1b2c3d4] …` and `Corrected: [a1b2c3d4] …` each give `- remember: saved [a1b2c3d4]`.
+  - `a held correction shows no id and never says saved` [G9, 3a98d3]: result
+    `Kept what Captain told you; your reading is on the review list. [b2c3d4e5] (fact, you told me, 2026-12-13) …`
+    → the line is exactly `- remember: held for his review`, and neither "b2c3d4e5" nor "saved"
+    appears.
+  - `a Saved reply with a non-hex id and a hex similar-note id shows no id`: result
+    `Saved [imported-note] (fact, …) … A similar note is already there: [c3d4e5f6] …` → plain
+    `- remember`, and "c3d4e5f6" does not appear.
   - `what she said is replaced after an unsaved read, and after a local-only read on an off-machine route`.
   - `the cut call may have partly happened, and a stopped workflow's own text is quoted`.
   - `more calls than the limit end with a count of the rest`.
