@@ -260,14 +260,31 @@ async function startSettingsIpc(): Promise<{
   config: ConfigStore;
   configFile: string;
   invoke: (channel: string, ...args: unknown[]) => Promise<unknown>;
+  settled: () => Promise<void>;
   bridge: Record<string, unknown>;
   calls: string[];
 }> {
   const dir = await mkdtemp(join(tmpdir(), "astra-wizard-ipc-"));
-  cleanups.push(() => rm(dir, { recursive: true, force: true }));
   process.env["ASTRA_NAVI_DATA_DIR"] = dir;
   const configFile = join(dir, "config.json");
   const config = new ConfigStore(configFile);
+  // Every Settings IPC call still running. A save writes the settings file durably first, and
+  // on a slow disk that takes longer than any fixed wait: the tests wait for the calls instead.
+  const inFlight = new Set<Promise<unknown>>();
+  /** Resolves once no Settings IPC call is running and the page has taken in every answer. */
+  const settled = async (): Promise<void> => {
+    do {
+      await Promise.allSettled([...inFlight]);
+      // The page acts on an answer after it arrives, and may make another call then.
+      await new Promise((resolveTurn) => setImmediate(resolveTurn));
+    } while (inFlight.size > 0);
+  };
+  // A call or a write that outlived a failed test must not have its folder removed under it.
+  cleanups.push(async () => {
+    await settled();
+    await config.whenSaved();
+    await rm(dir, { recursive: true, force: true });
+  });
   await config.load();
   const memory = new MemoryStore(join(dir, "memory.json"));
   await memory.load();
@@ -307,11 +324,19 @@ async function startSettingsIpc(): Promise<{
   controller.registerSettingsIpc();
 
   const calls: string[] = [];
-  const invoke = async (channel: string, ...args: unknown[]): Promise<unknown> => {
-    const handler = invokeHandlers.get(channel);
-    if (!handler) throw new Error(`No IPC handler for ${channel}`);
-    calls.push(channel);
-    return handler({ sender: mockWebContents }, ...args);
+  const invoke = (channel: string, ...args: unknown[]): Promise<unknown> => {
+    const call = (async () => {
+      const handler = invokeHandlers.get(channel);
+      if (!handler) throw new Error(`No IPC handler for ${channel}`);
+      calls.push(channel);
+      return handler({ sender: mockWebContents }, ...args);
+    })();
+    inFlight.add(call);
+    void call.then(
+      () => inFlight.delete(call),
+      () => inFlight.delete(call),
+    );
+    return call;
   };
   // The preload bridge's methods, each sent to the channel the real preload uses.
   const bridge: Record<string, unknown> = {
@@ -332,12 +357,12 @@ async function startSettingsIpc(): Promise<{
     }),
     onDownloadProgress: () => undefined,
   };
-  return { config, configFile, invoke, bridge, calls };
+  return { config, configFile, invoke, settled, bridge, calls };
 }
 
 describe("Setup wizard and posture presets, Settings page to settings file (CLM-07)", () => {
   it("opens the setup wizard while onboarding is incomplete, walks its four steps, and Finish saves onboardingComplete through Settings IPC", async () => {
-    const { config, invoke, bridge, calls } = await startSettingsIpc();
+    const { config, invoke, settled, bridge, calls } = await startSettingsIpc();
     const page = installSettingsPage(bridge);
     const onboarding = await importRenderer<OnboardingModule>(
       "src/renderer/src/settings/onboarding.ts",
@@ -358,10 +383,9 @@ describe("Setup wizard and posture presets, Settings page to settings file (CLM-
     expect(wizard.hidden).toBe(false);
     expect(page.byId("wiz-step-indicator").textContent).toBe("Step 1 of 4");
     expect(page.byId("wiz-step-1").hidden).toBe(false);
-    await vi.waitFor(() => {
-      expect(page.byId("wiz-hw-summary").textContent).toContain("Test GPU");
-      expect(page.byId("wiz-disk-status").textContent).toMatch(/^Disk space: /);
-    });
+    await settled();
+    expect(page.byId("wiz-hw-summary").textContent).toContain("Test GPU");
+    expect(page.byId("wiz-disk-status").textContent).toMatch(/^Disk space: /);
     expect(calls).toContain("settings:disk-space");
 
     const goTo = (step: number): void => {
@@ -381,17 +405,17 @@ describe("Setup wizard and posture presets, Settings page to settings file (CLM-
     if (!otherLanguage) throw new Error("Only one language on offer");
     language.value = otherLanguage;
     language.fire("change");
-    await vi.waitFor(() => expect(config.value.language).toBe(otherLanguage));
+    await settled();
+    expect(config.value.language).toBe(otherLanguage);
 
     // Step 3: the wake word switch is saved, and the optional local helpers are listed.
     goTo(3);
     const wake = page.byId("wiz-always-listening");
     wake.checked = !firstView.alwaysListening;
     wake.fire("change");
-    await vi.waitFor(async () =>
-      expect(((await invoke("settings:load")) as SettingsView).alwaysListening).toBe(
-        !firstView.alwaysListening,
-      ),
+    await settled();
+    expect(((await invoke("settings:load")) as SettingsView).alwaysListening).toBe(
+      !firstView.alwaysListening,
     );
     const helpers = page
       .byId("wiz-bootstrap-list")
@@ -405,15 +429,15 @@ describe("Setup wizard and posture presets, Settings page to settings file (CLM-
 
     goTo(4);
     // Step 4 runs the static policy audit through the main process.
-    await vi.waitFor(() =>
-      expect(page.byId("wiz-audit-badge").textContent).toMatch(/^(PASS|REVIEW) \(/),
-    );
+    await settled();
+    expect(page.byId("wiz-audit-badge").textContent).toMatch(/^(PASS|REVIEW) \(/);
     expect(calls).toContain("settings:run-policy-audit");
     expect(page.byId("wiz-next").hidden).toBe(true);
     expect(page.byId("wiz-finish").hidden).toBe(false);
 
     page.byId("wiz-finish").click();
-    await vi.waitFor(() => expect(wizard.hidden).toBe(true));
+    await settled();
+    expect(wizard.hidden).toBe(true);
     expect(config.value.onboardingComplete).toBe(true);
 
     // The next time Settings opens, the finished wizard stays closed.
@@ -429,7 +453,7 @@ describe("Setup wizard and posture presets, Settings page to settings file (CLM-
   });
 
   it("applies each one-click posture preset from its Settings button through Settings IPC and shows it as active", async () => {
-    const { configFile, invoke, bridge } = await startSettingsIpc();
+    const { configFile, invoke, settled, bridge } = await startSettingsIpc();
     const page = installSettingsPage(bridge);
     const presets = await importRenderer<PresetsModule>(
       "src/renderer/src/settings/searchAndPresets.ts",
@@ -448,9 +472,8 @@ describe("Setup wizard and posture presets, Settings page to settings file (CLM-
       const button = page.postureButtons.find((b) => b.dataset["posture"] === preset.id);
       if (!button) throw new Error(`No button for ${preset.id}`);
       button.click();
-      await vi.waitFor(() =>
-        expect(page.byId("posture-active-label").textContent).toBe(`Active: ${preset.label}`),
-      );
+      await settled();
+      expect(page.byId("posture-active-label").textContent).toBe(`Active: ${preset.label}`);
       expect(saved.at(-1)).toEqual(preset.patch);
       for (const other of page.postureButtons) {
         const on = other === button;
@@ -473,10 +496,8 @@ describe("Setup wizard and posture presets, Settings page to settings file (CLM-
       expect(onDisk.value.handsOff).toBe(preset.patch.handsOff);
       expect(onDisk.value.sight.watch).toBe(preset.patch.watch);
     }
-    await vi.waitFor(() =>
-      expect(page.byId("saved").textContent).toBe(
-        `Applied "${POSTURE_PRESETS.at(-1)?.label ?? ""}" posture`,
-      ),
+    expect(page.byId("saved").textContent).toBe(
+      `Applied "${POSTURE_PRESETS.at(-1)?.label ?? ""}" posture`,
     );
   });
 });
