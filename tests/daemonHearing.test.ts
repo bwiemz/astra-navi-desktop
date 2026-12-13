@@ -307,4 +307,28 @@ describe("her hearing in the headless daemon", () => {
     expect(ears.rests).toBe(1);
     expect(ears.restsWhileHearing).toBe(0);
   }, 60_000);
+
+  // Stopping writes a file before most of it closes, and on a busy Windows PC that took
+  // longer than the 50 ms the test above waits. Her ears close the moment stop() is called,
+  // however long the rest takes: the stretch she is on finishes, the next one is not heard.
+  it("stops hearing the ones waiting the moment it is told to stop, before any of stopping is done", async () => {
+    const ears = standInEars();
+    ears.hold = true;
+    const daemon = await startDaemon({ hearingOverrides: { transcriber: ears } });
+    const sound = { rate: 16_000, width: 2, channels: 1 };
+
+    const beingHeard = daemon.hearSpeech(tone(1, 16_000), sound);
+    const waiting = daemon.hearSpeech(tone(1, 16_000), sound);
+    waiting.catch(() => undefined);
+    await vi.waitFor(() => expect(ears.heard.length).toBe(1));
+
+    const stopping = daemon.stop();
+    ears.release();
+    expect((await beingHeard).text).toBe("turn on the hangar lights");
+    await expect(waiting).rejects.toThrow(/not running/);
+    expect(ears.heard.length).toBe(1);
+    await stopping;
+    expect(ears.rests).toBe(1);
+    expect(ears.restsWhileHearing).toBe(0);
+  }, 60_000);
 });

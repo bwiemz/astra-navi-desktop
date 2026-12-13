@@ -1759,10 +1759,30 @@ describe("fast voice: what she is watching, and stopping a watch", () => {
     for (const phrase of ["what are you watching", "stop watching orbit"]) {
       const res = await say(phrase, ctx);
       expect(res.ok).toBe(false);
+      expect(res.reply).toMatch(/^Cannot (?:read out what I'm watching|stop a watch) while/);
       expect(res.reply).not.toContain("Orbit");
     }
     expect(cancel).not.toHaveBeenCalled();
     expect(cancelOrder).not.toHaveBeenCalled();
+  });
+
+  it("from the paired phone, both still work on a locked screen", async () => {
+    const { watch, cancel } = stubWatch(["Orbit"]);
+    const { orders } = stubOrders([]);
+    const ctx = {
+      buildWatch: watch,
+      standingOrders: orders,
+      isScreenLocked: () => true,
+      source: "phone" as const,
+    };
+    const listed = await say("what are you watching", ctx);
+    expect(listed).toEqual({
+      reply: "I'm watching the Orbit build on main until 18:00.",
+      ok: true,
+    });
+    const stopped = await say("stop watching orbit", ctx);
+    expect(stopped).toEqual({ reply: "Stopped watching the Orbit build.", ok: true });
+    expect(cancel).toHaveBeenCalledTimes(1);
   });
 
   it("a dry run gives the same replies and cancels nothing", async () => {
@@ -1796,5 +1816,255 @@ describe("fast voice: what she is watching, and stopping a watch", () => {
     });
     if (!res.matched) throw new Error("expected a watch match");
     expect(res.reply).toBe("I'm not watching any builds or standing orders.");
+  });
+});
+
+describe("fast voice commands on a locked screen", () => {
+  /** Everything a fast command could touch, as stand-ins that record what was asked of them. */
+  async function lockedScene(locked: { value: boolean }) {
+    const dir = await tempDir("astra-voice-locked-");
+    const timers = new FastVoiceTimerManager({ file: join(dir, "voice-timers.json") });
+    await timers.start();
+    cleanups.push(async () => timers.stop());
+    const inbox = new MissionInboxStore({ file: join(dir, "inbox.json") });
+    const effects: string[] = [];
+    const spoken: string[] = [];
+    const frames: FastVoiceAudioFrame[] = [];
+    const undoSpy = vi.spyOn(inbox, "undoActiveTask");
+    const statusSpy = vi.spyOn(inbox, "whereWereWe");
+    const ctx = {
+      isScreenLocked: () => locked.value,
+      timers,
+      missionInbox: inbox,
+      listApps: async () => {
+        effects.push("listApps");
+        return [...TEST_APPS];
+      },
+      openApp: async (id: string) => {
+        effects.push(`openApp:${id}`);
+        return TEST_APPS.find((a) => a.id === id) as DesktopApp;
+      },
+      checkAppPermission: () => ({ decision: "allow" as const }),
+      setMuted: (muted: boolean, target: "mic" | "voice" | "all") => {
+        effects.push(`setMuted:${String(muted)}:${target}`);
+      },
+      setHandsOff: (enabled: boolean) => {
+        effects.push(`setHandsOff:${String(enabled)}`);
+      },
+      stopSpeaking: () => {
+        effects.push("stopSpeaking");
+      },
+      speakShortPhrase: (text: string) => {
+        spoken.push(text);
+      },
+      onAudioFrame: (frame: FastVoiceAudioFrame) => frames.push(frame),
+    };
+    return { timers, effects, spoken, frames, undoSpy, statusSpy, ctx };
+  }
+
+  /** Commands the lock screen forbids, one per kind and variant the executor runs. */
+  const FORBIDDEN_WHEN_LOCKED = [
+    "set a 5 minute timer for tea",
+    "cancel timer",
+    "how much time left",
+    "add 5 minutes to my timer",
+    "undo that",
+    "task status",
+    "where were we?",
+    "open VS Code",
+    "unmute voice",
+    "unmute",
+    "resume hands",
+  ];
+
+  it("refuses, aloud and with no side effect, every command the lock screen forbids", async () => {
+    const scene = await lockedScene({ value: true });
+    for (const utterance of FORBIDDEN_WHEN_LOCKED) {
+      const parsed = parseFastVoiceCommand(utterance);
+      expect(parsed, utterance).not.toBeNull();
+      if (!parsed) continue;
+      expect(classifyVoiceCommandOwnership(parsed).allowedWhenScreenLocked, utterance).toBe(false);
+
+      scene.spoken.length = 0;
+      const framesBefore = scene.frames.length;
+      const res = expectMatched(await tryHandleFastVoiceCommand(utterance, scene.ctx));
+      expect(res.ok, utterance).toBe(false);
+      expect(res.commandKind, utterance).toBe(parsed.kind);
+      expect(res.reply, utterance).toMatch(/^Cannot .+ while the screen is locked\.$/);
+      expect(res.earcon, utterance).toBe("stopped");
+      // Said, not dropped: the refusal is spoken and a cue sounds.
+      expect(scene.spoken, utterance).toEqual([res.reply]);
+      expect(scene.frames.length, utterance).toBe(framesBefore + 1);
+    }
+    expect(scene.effects).toEqual([]);
+    expect(scene.timers.listActive()).toEqual([]);
+    expect(scene.undoSpy).not.toHaveBeenCalled();
+    expect(scene.statusSpy).not.toHaveBeenCalled();
+  });
+
+  it("still runs what the lock screen allows: mute, stop and hands off", async () => {
+    const scene = await lockedScene({ value: true });
+    for (const utterance of ["mute voice", "stop", "hands off"]) {
+      const parsed = parseFastVoiceCommand(utterance);
+      if (!parsed) throw new Error(`expected "${utterance}" to parse`);
+      expect(classifyVoiceCommandOwnership(parsed).allowedWhenScreenLocked, utterance).toBe(true);
+      const res = expectMatched(await tryHandleFastVoiceCommand(utterance, scene.ctx));
+      expect(res.reply, utterance).not.toMatch(/screen is locked/);
+    }
+    expect(scene.effects).toEqual(["setMuted:true:voice", "stopSpeaking", "setHandsOff:true"]);
+  });
+
+  it("runs the same commands normally once the screen is unlocked, reading the lock per command", async () => {
+    const locked = { value: true };
+    const scene = await lockedScene(locked);
+    const refused = expectMatched(
+      await tryHandleFastVoiceCommand("set a 5 minute timer for tea", scene.ctx),
+    );
+    expect(refused.ok).toBe(false);
+    expect(scene.timers.listActive()).toEqual([]);
+
+    locked.value = false;
+    const timer = expectMatched(
+      await tryHandleFastVoiceCommand("set a 5 minute timer for tea", scene.ctx),
+    );
+    expect(timer.ok).toBe(true);
+    expect(scene.timers.listActive().map((t) => t.label)).toEqual(["tea"]);
+
+    const launch = expectMatched(await tryHandleFastVoiceCommand("open VS Code", scene.ctx));
+    expect(launch.ok).toBe(true);
+    const unmute = expectMatched(await tryHandleFastVoiceCommand("unmute voice", scene.ctx));
+    expect(unmute.ok).toBe(true);
+    const resume = expectMatched(await tryHandleFastVoiceCommand("resume hands", scene.ctx));
+    expect(resume.ok).toBe(true);
+    expect(scene.effects).toEqual([
+      "listApps",
+      "openApp:code",
+      "setMuted:false:voice",
+      "setHandsOff:false",
+    ]);
+  });
+
+  it("lets a paired phone keep working while the PC is locked, except turning hands-off off", async () => {
+    const scene = await lockedScene({ value: true });
+    const phone = { ...scene.ctx, source: "phone" as const };
+    for (const utterance of [
+      "set a 5 minute timer for tea",
+      "how much time left",
+      "where were we?",
+      "open VS Code",
+      "unmute voice",
+    ]) {
+      const res = expectMatched(await tryHandleFastVoiceCommand(utterance, phone));
+      expect(res.ok, utterance).toBe(true);
+      expect(res.reply, utterance).not.toMatch(/screen is locked/);
+    }
+    expect(scene.timers.listActive().map((t) => t.label)).toEqual(["tea"]);
+    expect(scene.statusSpy).toHaveBeenCalled();
+    expect(scene.effects).toEqual(["listApps", "openApp:code", "setMuted:false:voice"]);
+
+    const resume = expectMatched(await tryHandleFastVoiceCommand("resume hands", phone));
+    expect(resume.ok).toBe(false);
+    expect(resume.reply).toBe("Cannot disable hands-off mode while the screen is locked.");
+    expect(scene.effects).not.toContain("setHandsOff:false");
+
+    // Any other source is the PC's own, and stays locked out.
+    for (const source of ["voice", "desktop", "cli", "mission"] as const) {
+      const res = expectMatched(
+        await tryHandleFastVoiceCommand("how much time left", { ...scene.ctx, source }),
+      );
+      expect(res.ok, source).toBe(false);
+      expect(res.reply, source).toBe("Cannot use timers while the screen is locked.");
+    }
+  });
+
+  it("previews the refusal in dry-run instead of previewing the command", async () => {
+    const scene = await lockedScene({ value: true });
+    for (const utterance of ["set a 5 minute timer for tea", "open VS Code", "resume hands"]) {
+      const res = expectMatched(
+        await tryHandleFastVoiceCommand(utterance, { ...scene.ctx, dryRun: true }),
+      );
+      expect(res.ok, utterance).toBe(false);
+      expect(res.dryRun, utterance).toBe(true);
+      expect(res.reply, utterance).toMatch(
+        /^\[Dry-run preview\] Would refuse .+ while the screen is locked\.$/,
+      );
+    }
+    expect(scene.effects).toEqual([]);
+    expect(scene.timers.listActive()).toEqual([]);
+  });
+
+  it("enforces the lock on the daemon's PC routes and leaves the phone working", async () => {
+    const dataDir = await tempDir("astra-daemon-locked-voice-");
+    const daemon = new AstraDaemon({
+      dataDirOverride: dataDir,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+    });
+    cleanups.push(() => daemon.stop());
+    await daemon.start();
+    const screenLock = daemon.getRegisteredRpcHandler("screenLock.set");
+    const fastCommand = daemon.getRegisteredRpcHandler("voice.fastCommand");
+    if (!screenLock || !fastCommand) {
+      throw new Error("Expected the screenLock.set and voice.fastCommand RPC handlers");
+    }
+    const rpc = { emitEvent: () => undefined };
+
+    await screenLock({ locked: true }, rpc);
+    const viaRpc = (await fastCommand({ utterance: "set a 2 minute timer for tea" }, rpc)) as {
+      matched: boolean;
+      ok?: boolean;
+      reply?: string;
+    };
+    expect(viaRpc.matched).toBe(true);
+    expect(viaRpc.ok).toBe(false);
+    expect(viaRpc.reply).toMatch(/while the screen is locked/);
+
+    const chatEvents: { event: string; params: unknown }[] = [];
+    const viaChat = await daemon.sendChat(
+      { text: "set a 2 minute timer for tea", spoken: true },
+      (event, params) => chatEvents.push({ event, params }),
+    );
+    expect(viaChat.reply).toMatch(/while the screen is locked/);
+    expect(chatEvents).toContainEqual({ event: "text", params: { delta: viaChat.reply } });
+    expect(daemon.getFastVoiceTimers()?.listActive()).toEqual([]);
+
+    // A paired phone, and an away turn sent on its behalf, still work while the PC is locked...
+    const viaPhone = expectMatched(
+      await daemon.handleFastVoiceUtterance("set a 2 minute timer for coffee", {
+        source: "phone",
+        deviceName: "Test phone",
+      }),
+    );
+    expect(viaPhone.ok).toBe(true);
+    expect(
+      daemon
+        .getFastVoiceTimers()
+        ?.listActive()
+        .map((t) => t.label),
+    ).toEqual(["coffee"]);
+    const viaAway = await daemon.sendChat({ text: "how much time left", spoken: true, away: true });
+    expect(viaAway.reply).not.toMatch(/screen is locked/);
+    expect(viaAway.reply).toMatch(/coffee/);
+    // ...but may not turn hands-off mode off.
+    const phoneResume = expectMatched(
+      await daemon.handleFastVoiceUtterance("resume hands", { source: "phone" }),
+    );
+    expect(phoneResume.ok).toBe(false);
+    expect(phoneResume.reply).toBe("Cannot disable hands-off mode while the screen is locked.");
+
+    // Muting is allowed while locked; unmuting is not.
+    expect(expectMatched(await daemon.handleFastVoiceUtterance("mute mic")).ok).toBe(true);
+    const unmute = expectMatched(await daemon.handleFastVoiceUtterance("unmute mic"));
+    expect(unmute.ok).toBe(false);
+    expect(daemon.getVoiceMuteState().mic).toBe(true);
+
+    await screenLock({ locked: false }, rpc);
+    const unlocked = (await fastCommand({ utterance: "set a 2 minute timer for tea" }, rpc)) as {
+      ok?: boolean;
+    };
+    expect(unlocked.ok).toBe(true);
+    expect(daemon.getFastVoiceTimers()?.listActive()).toHaveLength(2);
+    expect(expectMatched(await daemon.handleFastVoiceUtterance("unmute mic")).ok).toBe(true);
+    expect(daemon.getVoiceMuteState().mic).toBe(false);
   });
 });
