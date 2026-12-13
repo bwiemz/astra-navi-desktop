@@ -833,7 +833,8 @@ function createWorkPresence(perch: WindowPerchController): WorkPresenceControlle
     enabled: perchTravelOn,
     perch,
     pauseReason: workPresencePauseReason,
-    displays: perchDisplaysNow,
+    // M2: the displays the perch clamps her into, so a placement is never shifted by a panel.
+    displays: () => perch.placementDisplays(),
     // The perch controller's conversion of layout rects; a null window scales each rect by the
     // display nearest to it, which is right for a target on another monitor.
     toLogical: (rect) =>

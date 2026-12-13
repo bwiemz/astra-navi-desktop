@@ -1393,6 +1393,34 @@ describe("WindowPerchController — on-demand visits and travel-only mode", () =
     expect(h.bridgeMoves.at(-1)).toEqual({ x: moved.x, y: moved.y });
   });
 
+  it("M2: placement uses the displays the perch clamps into: the compositor's on Wayland bridges", async () => {
+    const electron = makeHarness();
+    electron.controller.syncGate({ ...OPEN_GATE, enabled: false, travel: true });
+    expect(electron.controller.placementDisplays()).toEqual([PRIMARY_DISPLAY]);
+
+    const kwin = makeHarness("kwin-wayland");
+    kwin.controller.syncGate({ ...OPEN_GATE, enabled: false, travel: true });
+    // Before the compositor has said anything, Electron's list stands in.
+    expect(kwin.controller.placementDisplays()).toEqual([PRIMARY_DISPLAY]);
+    kwin.controller.visit(SPOT);
+    await vi.advanceTimersByTimeAsync(0);
+    // KWin knows the panel: its work area is not the whole screen.
+    const withPanel: PerchDisplay = {
+      ...PRIMARY_DISPLAY,
+      workArea: { x: 0, y: 0, width: 2560, height: 1380 },
+    };
+    kwin.controller.handleKwinEvent({
+      type: "companion",
+      companionRect: { ...HOME },
+      userDragging: false,
+      cursor: null,
+      displays: [withPanel],
+      desktopSize: { width: 2560, height: 1440 },
+    });
+    expect(kwin.controller.placementDisplays()).toEqual([withPanel]);
+    kwin.controller.endVisit();
+  });
+
   it("keeps her live window size, anchors at the visit's bottom-right, and reports the settled rect", async () => {
     const h = makeHarness();
     h.controller.syncGate({ ...OPEN_GATE, enabled: false, travel: true });

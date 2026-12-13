@@ -570,6 +570,14 @@ export class WindowPerchController {
     return this.currentPauseReason() === null;
   }
 
+  /**
+   * The displays a visit is clamped into: the compositor's own list on Wayland bridges (its work
+   * areas know the panels), else Electron's. Work presence places her with the same list.
+   */
+  placementDisplays(): readonly PerchDisplay[] {
+    return this.currentDisplays();
+  }
+
   /** True while she is flying to, or standing at, an on-demand visit spot. */
   isVisiting(): boolean {
     return this.visitRect !== null;
