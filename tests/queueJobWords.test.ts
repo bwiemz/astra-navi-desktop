@@ -7,6 +7,7 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { runCli } from "../src/cli/index.ts";
 import { Brain, type SendOptions } from "../src/core/brain.ts";
 import type { ToolHost, WebAccess } from "../src/core/agentTools.ts";
 import { ConfigStore } from "../src/core/config.ts";
@@ -17,9 +18,10 @@ import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { TOOLS } from "../src/core/permissions.ts";
 import { Recall } from "../src/core/recall.ts";
+import { HER_COMMAND_ENV } from "../src/core/shell.ts";
 import { HerStore } from "../src/core/store.ts";
 import { registerWorkspaceWorkflowSubsystem } from "../src/core/workflowRunner.ts";
-import type { DaemonRpcContext } from "../src/daemon/ipcServer.ts";
+import type { DaemonIpcClient, DaemonRpcContext } from "../src/daemon/ipcServer.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import type { PermissionRequest } from "../src/shared/ipc.ts";
 
@@ -463,5 +465,50 @@ describe("a queued job is his only when the daemon's owner queued it", () => {
     await rpc("queue.enqueue")({ id: "job-off", title: "off", task: READ_IT }, asCaller(OWNER));
     expect((await ended(rpc, "job-off")).state).toBe("failed");
     expect(noted).not.toHaveBeenCalled();
+  });
+});
+
+// ---- Her own `astra queue enqueue` (run through her shell) never queues words as his ----
+
+/** What `astra queue enqueue` sends the daemon, with `ASTRA_NAVI_HER_COMMAND` set or not. */
+async function enqueueSent(herCommand: boolean): Promise<Record<string, unknown>> {
+  const prev = process.env[HER_COMMAND_ENV];
+  if (herCommand) process.env[HER_COMMAND_ENV] = "1";
+  else Reflect.deleteProperty(process.env, HER_COMMAND_ENV);
+  const sent: { method: string; params: Record<string, unknown> }[] = [];
+  const client = {
+    connect: async () => undefined,
+    close: async () => undefined,
+    call: async (method: string, params: Record<string, unknown> = {}) => {
+      sent.push({ method, params });
+      return { id: "job-cli", title: "T", state: "queued" };
+    },
+  };
+  try {
+    const code = await runCli(["queue", "enqueue", "T", "--task", READ_IT, "--json"], {
+      stdout: { write: () => undefined },
+      stderr: { write: () => undefined },
+      createClient: () => client as unknown as DaemonIpcClient,
+    });
+    expect(code).toBe(0);
+  } finally {
+    if (prev === undefined) Reflect.deleteProperty(process.env, HER_COMMAND_ENV);
+    else process.env[HER_COMMAND_ENV] = prev;
+  }
+  return must(
+    sent.find((s) => s.method === "queue.enqueue"),
+    "queue.enqueue call",
+  ).params;
+}
+
+describe("astra queue enqueue", () => {
+  it("run in a command she started, says the words are not his (C4)", async () => {
+    expect(await enqueueSent(true)).toMatchObject({ task: READ_IT, notHis: true });
+  });
+
+  it("typed by him, adds nothing: the daemon decides from who is asking", async () => {
+    const params = await enqueueSent(false);
+    expect(params).toMatchObject({ task: READ_IT });
+    expect(params).not.toHaveProperty("notHis");
   });
 });
