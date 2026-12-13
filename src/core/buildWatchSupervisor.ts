@@ -308,7 +308,8 @@ export class BuildWatchSupervisor {
    * midnight, so a deadline's end is worded again from the stored time.
    */
   private promiseNow(c: Commitment): string {
-    if (c.deadline === undefined) return c.promise;
+    // An ended watch keeps the words it was given.
+    if (c.deadline === undefined || c.status === "ended") return c.promise;
     const at = new Date(c.deadline);
     if (Number.isNaN(at.getTime())) return c.promise;
     const words = deadlineWords(at, new Date(this.now()));
@@ -769,7 +770,9 @@ export class BuildWatchSupervisor {
     const named = `The ${label} build failed${onBranch(tell.lineage?.branch ?? "-")}${when}`;
     const text = sent
       ? `${named}. I sent it to your phone.`
-      : `${named}; the error is on its Mission Inbox item.`;
+      : this.deps.inbox
+        ? `${named}; the error is on its Mission Inbox item.`
+        : `${named}.`;
     this.safely("keep a line for the digest", () => {
       this.deps.holdInDigest({
         id: lineage ? lineageId(id, lineage) : `${TASK_PREFIX}${id}:phone`,

@@ -64,19 +64,19 @@ The steps below are the order of delivery. Each step must work end to end on its
 
 **Step 2 as built.** The owner approved these six decisions, and the build settled three more behaviours.
 
-1. A phone alert counts as the tell. On return she does not interrupt again; the failure is a digest line ("...; I sent it to your phone"), naming the build, branch and time but never the compiler text, and the inbox card waits for an answer. "Green again" and the end line are not sent to the phone.
+1. A phone alert counts as the tell. On return she does not interrupt again; the failure is a digest line ("The Orbit build failed on main at 09:41. I sent it to your phone."), naming the build, branch and time but never the compiler text, and the inbox card waits for an answer. "Green again" and the end line are not sent to the phone.
 2. A bare hour means the next one on a 12-hour clock ("until 6" at 15:00 is 18:00; at 19:00 it is 06:00 tomorrow). The confirmation names the exact time and says "tomorrow" when the date differs.
 3. A deadline runs from 2 minutes to 24 hours. Outside that she refuses and records nothing.
 4. Do-not-disturb while away sends nothing to the phone. While away it waits for your return, like away without a reachable phone; otherwise it counts as busy, so only the deadline break-through applies.
 5. Inside the deadline window the 30-minute gap between failure tells becomes 5 minutes.
-6. If the failure text would make the Station keep the decision card PC-only (`isPcOnlyApprovalCard`), the prompt becomes a neutral sentence that names the project (a nameless one when the name itself is what the Station keeps to the PC) and the error goes in the item summary.
+6. If the failure text would make the Station keep the decision card PC-only (`isPcOnlyApprovalCard`), the prompt becomes a neutral sentence that names the project and the error goes in the item summary.
 
 Settled while building:
 
 - While you are away with a reachable phone, a failure in the deadline's last 15 minutes goes to the phone, not spoken to an empty desk.
-- The digest says "I sent it to your phone" only when the Station recorded the alert; otherwise it holds the plain failure line.
+- The digest says "I sent it to your phone" only when the Station recorded the alert; otherwise it holds "...; the error is on its Mission Inbox item" (just the build, branch and time when there is no inbox). Neither line carries compiler text.
 - Away waits: away without a reachable phone, or with do-not-disturb or a quiet game on, nothing is spoken to the empty desk, even in the deadline's last 15 minutes; the failure waits and is told when you are back. The phone is not reachable while do-not-disturb holds.
-- If the project's own name would make the neutral card prompt PC-only, the name is dropped.
+- If the project's own name is what would make the neutral card prompt PC-only, the name is dropped and the sentence is nameless.
 
 **Step 3: other kinds of promise.**
 - The same record carries other kinds of promise (the review's commitment tracking).

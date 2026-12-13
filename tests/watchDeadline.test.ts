@@ -39,6 +39,24 @@ describe("parseWatchUntil", () => {
     ["8 in the evening", at(9), at(20)],
     ["10 at night", at(9), at(22)],
     ["9 in the morning tomorrow", at(20), at(9, 0, 13)],
+    // Tonight is today's coming night: it is never moved to another day.
+    ["until 12 tonight", at(13), at(0, 0, 13)],
+    ["until 12 tonight", at(21), at(0, 0, 13)],
+    ["1 tonight", at(21), at(1, 0, 13)],
+    ["2 at night", at(21), at(2, 0, 13)],
+    ["6 tonight", at(15), at(18)],
+    ["11 at night", at(20), at(23)],
+    ["6 this evening", at(15), at(18)],
+    // A bare hour with today is the 12-hour reading, limited to today.
+    ["until 6 today", at(15), at(18)],
+    ["until 6 today", at(3), at(6)],
+    // Dotted am and pm, and o'clock.
+    ["6 p.m.", at(9), at(18)],
+    ["6:30 p.m.", at(9), at(18, 30)],
+    ["6 p.m", at(9), at(18)],
+    ["9 a.m.", at(20), at(9, 0, 13)],
+    ["6 o'clock", at(15), at(18)],
+    ["6 o clock", at(15), at(18)],
     // The en-GB "5.30" and "17.30".
     ["5.30", at(9), at(17, 30)],
     ["until 17.30", at(9), at(17, 30)],
@@ -70,6 +88,17 @@ describe("parseWatchUntil", () => {
     });
   });
 
+  it.each([
+    ["6 tonight", at(21)],
+    ["6 this evening", at(21)],
+    ["12 this evening", at(15)],
+    ["until 6 today", at(19)],
+    ["today at 8", at(21)],
+    ["6 tomorrow tonight", at(15)],
+  ])("refuses %j said at %s as passed or unclear", (input, now) => {
+    expect(parseWatchUntil(input, now)).toMatchObject({ ok: false, reason: "unclear" });
+  });
+
   it("refuses tomorrow evening from the morning as too far, like any end over 24 hours", () => {
     expect(parseWatchUntil("until tomorrow at 6pm", at(8))).toMatchObject({
       ok: false,
@@ -83,7 +112,9 @@ describe("parseWatchUntil", () => {
     "soonish",
     "25:00",
     "for 6",
-    "today at 8",
+    "6 or so",
+    "6 at the latest",
+    "6 please",
     "6 apples",
     "6 tomorrow tomorrow",
     "tomorrow at 6 tomorrow",

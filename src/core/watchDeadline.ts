@@ -32,9 +32,10 @@ const HALF_AN_HOUR = /^half an hour\b/;
 const AND_A_HALF = /^(?:and\s+)?a half\b/;
 const AND_MINUTES = /^(?:and\s+)?(\d+)\s*(?:minutes?|mins?)\b/;
 const DAY_LEAD = /^(today|tomorrow)\s+(?:at\s+)?/;
-const CLOCK = /^(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm|o'?clock)?(?!\w)/;
+const CLOCK = /^(\d{1,2})(?:[:.](\d{2}))?\s*(a\.?m\.?|p\.?m\.?|o(?:'|\s)?clock)?(?!\w)/;
 const DAY_TRAIL = /^(today|tomorrow)\b/;
-const PART_TRAIL = /^(?:in the (morning)|in the (afternoon|evening)|(tonight)|at (night))\b/;
+const PART_TRAIL =
+  /^(?:in the (morning)|in the (afternoon|evening)|(tonight|at night)|(this evening))\b/;
 /** Words a lone hour may be followed by without changing what it means. */
 const CONNECTOR = /^(?:for|to|so|because|while|when|as|then)\b/;
 /** What is left after a time or a length must not carry a second time: it would be lost. */
@@ -61,11 +62,13 @@ function nextAmong(now: Date, hourChoices: number[], minutes: number): Date {
   return ahead.reduce((a, b) => (a.getTime() <= b.getTime() ? a : b));
 }
 
+type Part = "am" | "pm" | "night" | "evening";
+
 /** A "today" or "tomorrow" and a part of the day after a time, each once, in either order. */
-function readTrailing(text: string): { day?: string; half?: "am" | "pm"; rest: string } {
+function readTrailing(text: string): { day?: string; part?: Part; rest: string } {
   let rest = text.trim();
   let day: string | undefined;
-  let half: "am" | "pm" | undefined;
+  let part: Part | undefined;
   for (let i = 0; i < 2; i++) {
     const dayMatch = day === undefined ? DAY_TRAIL.exec(rest) : null;
     if (dayMatch) {
@@ -73,12 +76,28 @@ function readTrailing(text: string): { day?: string; half?: "am" | "pm"; rest: s
       rest = rest.slice(dayMatch[0].length).trim();
       continue;
     }
-    const part = half === undefined ? PART_TRAIL.exec(rest) : null;
-    if (!part) break;
-    half = part[1] ? "am" : "pm";
-    rest = rest.slice(part[0].length).trim();
+    const found = part === undefined ? PART_TRAIL.exec(rest) : null;
+    if (!found) break;
+    part = found[1] ? "am" : found[2] ? "pm" : found[3] ? "night" : "evening";
+    rest = rest.slice(found[0].length).trim();
   }
-  return { ...(day === undefined ? {} : { day }), ...(half === undefined ? {} : { half }), rest };
+  return { ...(day === undefined ? {} : { day }), ...(part === undefined ? {} : { part }), rest };
+}
+
+/**
+ * "Tonight" and "at night" are today's coming night: 5 to 11 is this evening, 12 is the
+ * midnight that ends today, 1 to 4 is the small hours after it. "This evening" is today's pm.
+ * One that has passed is refused, never moved to another day.
+ */
+function readNight(now: Date, hours: number, minutes: number, evening: boolean): Date | null {
+  if (hours < 1 || hours > 12) return null;
+  if (evening) {
+    return hours === 12 ? null : ahead(atTime(now, 0, hours + 12, minutes), now);
+  }
+  if (hours >= 5 && hours <= 11) return ahead(atTime(now, 0, hours + 12, minutes), now);
+  if (hours === 12) return ahead(atTime(now, 1, 0, minutes), now);
+  if (hours <= 4) return ahead(atTime(now, 1, hours, minutes), now);
+  return null;
 }
 
 /** The clock time in `text` as a local moment, or null when it is not, or not wholly, one. */
@@ -107,23 +126,38 @@ function readClock(text: string, now: Date, bare: boolean): Date | null {
   const hours = Number(match[1]);
   const minutes = Number(match[2] ?? "0");
   const marker = match[3];
-  const suffix = marker === "am" || marker === "pm" ? marker : undefined;
-  const half = trailing.half;
+  const dotless = marker?.replace(/\./g, "");
+  const suffix = dotless === "am" || dotless === "pm" ? dotless : undefined;
+  const part = trailing.part;
+  const half = part === "am" || part === "pm" ? part : undefined;
+  const night = part === "night" || part === "evening";
   // A lone number after "for" or "in" is a length with the unit left out, not a time.
-  if (bare && match[2] === undefined && marker === undefined && day === undefined && !half) {
-    return null;
-  }
+  const timeless = match[2] === undefined && marker === undefined && day === undefined;
+  if (bare && timeless && part === undefined) return null;
   // "6 apples" is not a time; "6 for the release" is.
-  const lone = match[2] === undefined && marker === undefined && day === undefined && !half;
+  const lone = timeless && part === undefined;
   if (lone && trailing.rest !== "" && !CONNECTOR.test(trailing.rest)) return null;
   if (hours > 23 || minutes > 59) return null;
   if (suffix !== undefined && half !== undefined && suffix !== half) return null;
+  if (night) {
+    if (day !== undefined && day !== "today") return null;
+    if (marker !== undefined && suffix !== "pm") return null;
+    if (suffix === "pm") return readNight(now, hours, minutes, true);
+    return readNight(now, hours, minutes, part === "evening");
+  }
   const meridiem = suffix ?? half;
   if (meridiem !== undefined) {
     if (hours < 1 || hours > 12) return null;
     const hour24 = (hours % 12) + (meridiem === "pm" ? 12 : 0);
     if (day !== undefined) return ahead(atTime(now, offset, hour24, minutes), now);
     return nextAmong(now, [hour24], minutes);
+  }
+  if (day === "today" && hours >= 1 && hours <= 12) {
+    // The 12-hour reading of a bare hour, limited to today.
+    const ahead12 = [hours % 12, (hours % 12) + 12]
+      .map((h) => atTime(now, 0, h, minutes))
+      .filter((d) => d.getTime() > now.getTime());
+    return ahead12.length === 0 ? null : (ahead12[0] ?? null);
   }
   if (day !== undefined) return ahead(atTime(now, offset, hours, minutes), now);
   // "6" or "o'clock" on a 12-hour clock: the sooner of the morning and evening one.
