@@ -86,8 +86,10 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlerDeps): BuildWatc
     if (initiative === null) return "busy";
     const state = initiative.attentionArbiter?.currentState() ?? null;
     if (state === "gaming") return "game";
-    if (initiative.holding) return "busy";
+    // Away comes before do-not-disturb: an empty desk is not spoken to, and do-not-disturb while
+    // away sends nothing to the phone either (see `reachable`), so the failure waits for you.
     if (state === "away_from_desk") return "away";
+    if (initiative.holding) return "busy";
     if (state === "deep_focus") return "busy";
     return "free";
   };
@@ -111,6 +113,8 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlerDeps): BuildWatc
       // Reach is made after the build watch starts, so it is read at each call.
       phone: {
         reachable: () => {
+          // Do-not-disturb sends nothing to the phone.
+          if (deps.getInitiative()?.holding === true) return false;
           const station = deps.getReach()?.station;
           return station?.running === true && station.devices().length > 0;
         },

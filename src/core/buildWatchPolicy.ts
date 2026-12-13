@@ -346,7 +346,8 @@ function openFailure(
  * sources are gone, turns an expired hold into a tell, and tells what is waiting when now is a
  * good moment. In the last 15 minutes before a deadline a failure breaks through a game,
  * do-not-disturb or deep focus; nothing else does. While away with a reachable phone, a standing
- * failure goes to the phone instead (it counts as told); do-not-disturb sends nothing there.
+ * failure goes to the phone instead (it counts as told); do-not-disturb sends nothing there. Away
+ * without a reachable phone, nothing breaks through: it waits for your return.
  */
 export function onTick(
   state: WatchPolicyState,
@@ -373,8 +374,9 @@ export function onTick(
     const free = ctx.moment === "free";
     // Away with a reachable phone: a standing failure goes there, whatever the window says.
     const toPhone = isFailure && ctx.moment === "away" && ctx.phone;
-    // Only a failure in the window breaks through a moment that is not free.
-    const breakThrough = !free && !toPhone && isFailure && inWindow;
+    // Only a failure in the window breaks through a moment that is not free, and never an empty
+    // desk: away without a reachable phone, it waits for your return.
+    const breakThrough = !free && !toPhone && isFailure && inWindow && ctx.moment !== "away";
     if (free || breakThrough || toPhone) {
       const gap = inWindow ? WINDOW_FAILURE_GAP_MS : MIN_FAILURE_GAP_MS;
       const gapPassed = s.lastFailureTellAt === undefined || ctx.now - s.lastFailureTellAt >= gap;

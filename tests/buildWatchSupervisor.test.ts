@@ -357,6 +357,14 @@ describe("BuildWatchSupervisor", () => {
       expect(sent?.body.length).toBeLessThanOrEqual(500);
       const digest = h.holdInDigest.mock.calls.map((c) => c[0]);
       expect(digest.some((i) => /sent it to your phone/.test(i.text))).toBe(true);
+      // The digest goes to the brain: no compiler text in it, and no outside-text claim to make.
+      for (const item of digest) {
+        expect(item.text).not.toMatch(/undeclared|Foo\.cpp|Bar/);
+        expect(item.plain).not.toMatch(/undeclared|Foo\.cpp|Bar/);
+      }
+      expect(
+        digest.some((i) => /^The Orbit build failed on main at \d\d:\d\d\. I sent it/.test(i.text)),
+      ).toBe(true);
       expect(h.raise).not.toHaveBeenCalled();
       expect(h.setNextDecision).toHaveBeenCalledTimes(1);
 
@@ -379,7 +387,14 @@ describe("BuildWatchSupervisor", () => {
       const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
       const h = await failAway({ reachable: () => true, alert: make() });
       const digest = h.holdInDigest.mock.calls.map((c) => c[0].text);
-      expect(digest.some((text) => /use of undeclared identifier/.test(text))).toBe(true);
+      expect(digest.some((text) => /undeclared|Foo\.cpp|Bar/.test(text))).toBe(false);
+      expect(
+        digest.some((text) =>
+          /^The Orbit build failed on main at \d\d:\d\d; the error is on its Mission Inbox item\.$/.test(
+            text,
+          ),
+        ),
+      ).toBe(true);
       expect(digest.some((text) => /sent it to your phone/.test(text))).toBe(false);
       expect(h.setNextDecision).toHaveBeenCalledTimes(1);
       expect(h.raise).not.toHaveBeenCalled();
@@ -883,12 +898,18 @@ describe("BuildWatchSupervisor", () => {
   });
 
   describe("a failure in the last 15 minutes of a deadline", () => {
-    async function failInWindow(moment: TellMoment, showNotice?: Mock<(text: string) => void>) {
+    async function failInWindow(
+      moment: TellMoment,
+      showNotice?: Mock<(text: string) => void>,
+      phone?: BuildWatchSupervisorDeps["phone"],
+    ) {
       const at17 = new Date(2026, 11, 11, 17, 0).getTime();
       const h = await harness({
         now: at17,
         moment,
-        ...(showNotice ? { deps: { showNotice } } : {}),
+        ...(showNotice || phone
+          ? { deps: { ...(showNotice ? { showNotice } : {}), ...(phone ? { phone } : {}) } }
+          : {}),
       });
       const orbit = await makeProject(h.root, "Orbit");
       await h.sup.start();
@@ -917,6 +938,20 @@ describe("BuildWatchSupervisor", () => {
 
     it("in a game with no notice to show is raised instead", async () => {
       const h = await failInWindow("game");
+      await vi.waitFor(() => expect(h.raise).toHaveBeenCalledTimes(1));
+    });
+
+    it("while away with no reachable phone waits for your return, with no voice and no notice", async () => {
+      const showNotice = vi.fn<(text: string) => void>();
+      const alert = vi.fn<(a: { title: string; body: string }) => boolean>(() => true);
+      const h = await failInWindow("away", showNotice, { reachable: () => false, alert });
+      await h.sup.tick();
+      await h.sup.tick();
+      expect(h.raise).not.toHaveBeenCalled();
+      expect(showNotice).not.toHaveBeenCalled();
+      expect(alert).not.toHaveBeenCalled();
+      h.attention.moment = "free";
+      await h.sup.tick();
       await vi.waitFor(() => expect(h.raise).toHaveBeenCalledTimes(1));
     });
 

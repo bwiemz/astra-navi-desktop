@@ -1074,6 +1074,20 @@ describe("the last 15 minutes before a deadline", () => {
     expect(out.state.pendingTell?.reason).toBe("green_again");
   });
 
+  it("away with no reachable phone, even in the window, a failure waits for your return", () => {
+    const failed = onResult(initialPolicyState(), failure(T0 + 50 * MIN), DL).state;
+    const away = onTick(failed, DL, {
+      now: T0 + 50 * MIN,
+      moment: "away",
+      phone: false,
+      sourceSeenAt: T0 + 50 * MIN,
+    });
+    expect(away.effects).toEqual([]);
+    expect(away.state.pendingTell?.reason).toBe("failure");
+    expect(away.state.told).toBeUndefined();
+    expect(tellsIn(momentTick(away.state, T0 + 51 * MIN, "free").effects)).toHaveLength(1);
+  });
+
   it("in the window, a new error after a break-through waits 5 minutes", () => {
     const a = onResult(initialPolicyState(), failure(T0 + 46 * MIN), DL).state;
     const toldA = momentTick(a, T0 + 46 * MIN, "busy");

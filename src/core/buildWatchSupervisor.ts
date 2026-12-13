@@ -735,8 +735,14 @@ export class BuildWatchSupervisor {
           body: tell.text.slice(0, PHONE_BODY_MAX),
         }) === true;
     });
-    // Only claim the send when it happened; otherwise the plain line still reaches him on return.
-    const text = sent ? `${tell.text} I sent it to your phone.` : tell.text;
+    // The digest reaches the brain untainted, and the failure line quotes the compiler, which
+    // quotes the project's source: so the line names the build, never the error. Only claim the
+    // send when it happened.
+    const when = tell.lineage ? ` at ${clockTime(tell.lineage.sequence)}` : "";
+    const named = `The ${label} build failed${onBranch(tell.lineage?.branch ?? "-")}${when}`;
+    const text = sent
+      ? `${named}. I sent it to your phone.`
+      : `${named}; the error is on its Mission Inbox item.`;
     this.safely("keep a line for the digest", () => {
       this.deps.holdInDigest({
         id: lineage ? lineageId(id, lineage) : `${TASK_PREFIX}${id}:phone`,

@@ -297,6 +297,35 @@ describe("build watches in the daemon", () => {
     expect(reach.alertsSince()).toHaveLength(1);
   });
 
+  it("away with do-not-disturb on, a failure in the last 15 minutes waits and sends nothing to the phone", async () => {
+    const root = await tempDir();
+    const daemon = makeDaemon(root);
+    await daemon.start();
+    const initiative = daemon.getInitiative();
+    const arbiter = initiative?.attentionArbiter;
+    const reach = daemon.getReach();
+    if (!initiative || !arbiter || !reach) throw new Error("expected the initiative and reach");
+    const raise = vi.spyOn(initiative, "raise").mockReturnValue(true);
+    const station = { running: true, devices: () => [{ id: "phone" }] };
+    vi.spyOn(reach, "station", "get").mockReturnValue(station as unknown as Station);
+    vi.spyOn(initiative, "holding", "get").mockReturnValue(true);
+    const state = vi.spyOn(arbiter, "currentState").mockReturnValue("away_from_desk");
+    const subject = await makeProject(root, "Orbit");
+    const started = await daemon.getBuildWatch()?.watch({ subject, until: untilIn(10) });
+    if (!started?.ok) throw new Error("expected the watch to start");
+
+    await failBuild(subject);
+    await daemon.getBuildWatch()?.tick();
+    expect(raise).not.toHaveBeenCalled();
+    expect(reach.alertsSince()).toHaveLength(0);
+
+    // Back at the desk and free: it is told once.
+    vi.spyOn(initiative, "holding", "get").mockReturnValue(false);
+    state.mockReturnValue("idle_at_desk");
+    await daemon.getBuildWatch()?.tick();
+    expect(raise).toHaveBeenCalledTimes(1);
+  });
+
   it("a failure in the last 15 minutes before the deadline is shown on screen in a game, not spoken", async () => {
     const root = await tempDir();
     const daemon = makeDaemon(root);
