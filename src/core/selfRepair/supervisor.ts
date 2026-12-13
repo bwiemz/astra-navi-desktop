@@ -294,7 +294,7 @@ export class RepairSupervisor {
         at: job.startedAt,
       });
     } catch (error) {
-      return finish("gave_up", null, messageOf(error));
+      return finish(signal.aborted ? "cancelled" : "gave_up", null, messageOf(error));
     }
     started = true;
 
@@ -322,7 +322,8 @@ export class RepairSupervisor {
         }
       }
     } catch (error) {
-      return finish("gave_up", null, messageOf(error));
+      // A stop or a removed part wins over a failed write: it must never read as a give-up.
+      return finish(signal.aborted ? "cancelled" : "gave_up", null, messageOf(error));
     }
   }
 

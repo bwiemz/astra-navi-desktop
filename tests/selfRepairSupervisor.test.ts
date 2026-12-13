@@ -404,6 +404,35 @@ describe("RepairSupervisor failure handling", () => {
     expect(outcomes[0]?.detail).toContain("disk full");
   });
 
+  it("a write that fails after stop() aborted the job ends cancelled, never gave_up", async () => {
+    const journal = new FakeJournal();
+    journal.holdType = "attempt-start";
+    journal.failTypes.add("attempt-start");
+    const { sup, clock, events, outcomes } = setup({ journal });
+    let ran = false;
+    sup.addTarget(
+      makeTarget(
+        [
+          fix("a", {}, () => {
+            ran = true;
+            return Promise.resolve();
+          }),
+        ],
+        always,
+      ),
+    );
+    const p = sup.runJob("brain", SIG, "h");
+    await clock.advance(0);
+    const stopped = sup.stop();
+    journal.release();
+    await stopped;
+    expect(await p).toBe("cancelled");
+    expect(ran).toBe(false);
+    expect(outcomes[0]?.outcome).toBe("cancelled");
+    expect(outcomes[0]?.detail).toContain("disk full");
+    expect(events.at(-1)?.phase).toBe("cancelled");
+  });
+
   it("a job-start write failure resolves gave_up with the event and onOutcome, writing nothing", async () => {
     const journal = new FakeJournal();
     journal.failTypes.add("job-start");
