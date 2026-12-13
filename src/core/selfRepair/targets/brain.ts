@@ -29,11 +29,21 @@ export type BrainTargetDeps = {
 
 const VERIFY_TIMEOUT_MS = 60_000;
 const VERIFIED_WHAT = "it loaded and answered a short prompt";
+const REPLY_RUNNING = "A reply began during the check; the brain was left loaded.";
 
 export function brainTarget(engine: EngineLike, deps: BrainTargetDeps): RepairTarget {
   const { managedServer } = deps;
   const fixes: RepairFix[] = [
-    { id: "reload", gpu: true, restartType: true, run: () => engine.repairReload() },
+    {
+      id: "reload",
+      gpu: true,
+      restartType: true,
+      run: async () => {
+        // Only the work-around may verify a smaller brain: this one proves his chosen brain.
+        engine.setRepairOverride(null);
+        await engine.repairReload();
+      },
+    },
   ];
   if (managedServer !== undefined && managedServer !== null) {
     fixes.push({
@@ -53,8 +63,11 @@ export function brainTarget(engine: EngineLike, deps: BrainTargetDeps): RepairTa
       gpu: true,
       restartType: false,
       run: async (signal) => {
-        await engine.rehashBrainFile();
+        engine.setRepairOverride(null);
+        await engine.rehashBrainFile(deps.turnInFlight);
         if (signal.aborted) return;
+        // The hash takes a while: a reply that began meanwhile keeps its model.
+        if (deps.turnInFlight()) throw new Error(REPLY_RUNNING);
         await engine.repairReload();
       },
     },
@@ -68,7 +81,13 @@ export function brainTarget(engine: EngineLike, deps: BrainTargetDeps): RepairTa
         if (smaller === null) throw new Error("No smaller brain is downloaded.");
         if (signal.aborted) return;
         engine.setRepairOverride(smaller);
-        await engine.repairReload();
+        try {
+          await engine.repairReload();
+        } catch (error) {
+          // It never loaded, so it is no work-around: the next load is his chosen brain again.
+          engine.setRepairOverride(null);
+          throw error;
+        }
       },
     },
   );

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChatHistoryItem } from "node-llama-cpp";
@@ -8,7 +8,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { LocalEngine, type EngineOptions, type EngineStatus } from "../src/core/engine.ts";
 import type * as models from "../src/core/models.ts";
 import { BRAIN_MODELS, resolveBrain, type ResolvedModel } from "../src/core/models.ts";
-import { verifiedMarkerPath } from "../src/core/pinnedDigest.ts";
+import type * as pinnedDigest from "../src/core/pinnedDigest.ts";
+import { verifiedMarkerPath, type PinnedDigest } from "../src/core/pinnedDigest.ts";
 import { FakeRepairClock } from "../src/core/selfRepair/clock.ts";
 import type { JournalRecord } from "../src/core/selfRepair/journal.ts";
 import type { ErrorClass } from "../src/core/selfRepair/signature.ts";
@@ -127,6 +128,24 @@ vi.mock("../src/core/models.ts", async (importOriginal) => {
   };
 });
 
+/** Lets a test hold the brain file's hash open, to start a reply while it runs. */
+const hashing = vi.hoisted(() => ({
+  gate: null as Promise<void> | null,
+  started: null as (() => void) | null,
+}));
+
+vi.mock("../src/core/pinnedDigest.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof pinnedDigest>();
+  return {
+    ...actual,
+    fileMatchesPin: async (path: string, digest: PinnedDigest) => {
+      hashing.started?.();
+      if (hashing.gate) await hashing.gate;
+      return actual.fileMatchesPin(path, digest);
+    },
+  };
+});
+
 const cleanups: (() => Promise<void>)[] = [];
 
 afterEach(async () => {
@@ -143,6 +162,8 @@ afterEach(async () => {
   llm.state.prompts = [];
   llm.FakeChatSession.made = [];
   disk.onDisk.clear();
+  hashing.gate = null;
+  hashing.started = null;
   vi.restoreAllMocks();
 });
 
@@ -194,6 +215,8 @@ type FakeLoadedOptions = {
   path: string;
   download?: ResolvedModel["download"];
   createContext?: () => Promise<unknown>;
+  /** Called when the engine lets the stand-in model go. */
+  onModelDispose?: () => void;
 };
 
 /** Puts a stand-in loaded model into the engine, as other engine tests do. */
@@ -208,7 +231,10 @@ function setLoaded(engine: LocalEngine, opts: FakeLoadedOptions): { session: unk
       createContext:
         opts.createContext ??
         (() => Promise.resolve({ getSequence: () => ({}), dispose: () => Promise.resolve() })),
-      dispose: () => Promise.resolve(),
+      dispose: () => {
+        opts.onModelDispose?.();
+        return Promise.resolve();
+      },
     },
     context: { dispose: () => Promise.resolve() },
     sequence: {},
@@ -288,12 +314,14 @@ describe("LocalEngine.rehashBrainFile", () => {
     sha256: sha,
   });
 
+  const noReply = (): boolean => false;
+
   it("is no-pin for a brain without a pinned digest, and leaves the file", async () => {
     const { engine, dir } = await makeEngine();
     const path = join(dir, "own.gguf");
     await writeFile(path, "his own file");
     setLoaded(engine, { path, download: null });
-    expect(await engine.rehashBrainFile()).toBe("no-pin");
+    expect(await engine.rehashBrainFile(noReply)).toBe("no-pin");
     expect(existsSync(path)).toBe(true);
   });
 
@@ -302,7 +330,7 @@ describe("LocalEngine.rehashBrainFile", () => {
     const path = join(dir, "m.gguf");
     await writeFile(path, "bytes");
     setLoaded(engine, { path, download: pinned("not-a-digest") });
-    expect(await engine.rehashBrainFile()).toBe("no-pin");
+    expect(await engine.rehashBrainFile(noReply)).toBe("no-pin");
     expect(existsSync(path)).toBe(true);
   });
 
@@ -310,11 +338,17 @@ describe("LocalEngine.rehashBrainFile", () => {
     const { engine, dir } = await makeEngine();
     const path = join(dir, "m.gguf");
     await writeFile(path, "the pinned bytes");
-    setLoaded(engine, { path, download: pinned(sha256("the pinned bytes")) });
-    const unload = vi.spyOn(engine, "unload");
-    expect(await engine.rehashBrainFile()).toBe("match");
+    let disposed = false;
+    setLoaded(engine, {
+      path,
+      download: pinned(sha256("the pinned bytes")),
+      onModelDispose: () => {
+        disposed = true;
+      },
+    });
+    expect(await engine.rehashBrainFile(noReply)).toBe("match");
     expect(existsSync(path)).toBe(true);
-    expect(unload).not.toHaveBeenCalled();
+    expect(disposed).toBe(false);
     expect(loadedOf(engine)).not.toBeNull();
   });
 
@@ -330,7 +364,7 @@ describe("LocalEngine.rehashBrainFile", () => {
       `${JSON.stringify({ digest: pin, size: info.size, mtimeMs: info.mtimeMs })}\n`,
     );
     setLoaded(engine, { path, download: pinned(pin) });
-    expect(await engine.rehashBrainFile()).toBe("mismatch-removed");
+    expect(await engine.rehashBrainFile(noReply)).toBe("mismatch-removed");
   });
 
   it("on a mismatch lets the loaded model go first, then removes the file and its marker", async () => {
@@ -338,21 +372,22 @@ describe("LocalEngine.rehashBrainFile", () => {
     const path = join(dir, "m.gguf");
     await writeFile(path, "not the pinned bytes");
     await writeFile(verifiedMarkerPath(path), "{}\n");
-    setLoaded(engine, { path, download: pinned(sha256("the pinned bytes")) });
     const order: string[] = [];
-    const realUnload = engine.unload.bind(engine);
-    vi.spyOn(engine, "unload").mockImplementation(async (forGame?: string) => {
-      order.push(existsSync(path) ? "unload (file still there)" : "unload (file already gone)");
-      await realUnload(forGame);
+    setLoaded(engine, {
+      path,
+      download: pinned(sha256("the pinned bytes")),
+      onModelDispose: () => {
+        order.push(existsSync(path) ? "let go (file still there)" : "let go (file already gone)");
+      },
     });
-    expect(await engine.rehashBrainFile()).toBe("mismatch-removed");
-    expect(order).toEqual(["unload (file still there)"]);
+    expect(await engine.rehashBrainFile(noReply)).toBe("mismatch-removed");
+    expect(order).toEqual(["let go (file still there)"]);
     expect(loadedOf(engine)).toBeNull();
     expect(existsSync(path)).toBe(false);
     expect(existsSync(verifiedMarkerPath(path))).toBe(false);
   });
 
-  it("with nothing loaded checks the brain load would choose, and unloads nothing", async () => {
+  it("with nothing loaded checks the brain load would choose, and lets nothing go", async () => {
     const { engine, dir } = await makeEngine();
     const path = join(dir, "next.gguf");
     await writeFile(path, "not the pinned bytes");
@@ -362,11 +397,78 @@ describe("LocalEngine.rehashBrainFile", () => {
       path,
       download: pinned(sha256("the pinned bytes")),
     });
-    const unload = vi.spyOn(engine, "unload");
-    expect(await engine.rehashBrainFile()).toBe("mismatch-removed");
-    expect(unload).not.toHaveBeenCalled();
+    expect(await engine.rehashBrainFile(noReply)).toBe("mismatch-removed");
+    expect(llm.state.modelsDisposed).toBe(0);
     expect(existsSync(path)).toBe(false);
     expect(existsSync(verifiedMarkerPath(path))).toBe(false);
+  });
+
+  it("refuses, removing and unloading nothing, when a reply began during the hash", async () => {
+    const { engine, dir } = await makeEngine();
+    const path = join(dir, "m.gguf");
+    await writeFile(path, "not the pinned bytes");
+    await writeFile(verifiedMarkerPath(path), "{}\n");
+    let disposed = false;
+    setLoaded(engine, {
+      path,
+      download: pinned(sha256("the pinned bytes")),
+      onModelDispose: () => {
+        disposed = true;
+      },
+    });
+    let release: () => void = () => undefined;
+    hashing.gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const started = new Promise<void>((resolve) => {
+      hashing.started = resolve;
+    });
+    let replying = false;
+    const rehash = engine.rehashBrainFile(() => replying);
+    await started;
+    replying = true;
+    release();
+    await expect(rehash).rejects.toThrow("A reply is running; the brain file was left alone.");
+    expect(disposed).toBe(false);
+    expect(loadedOf(engine)).not.toBeNull();
+    expect(existsSync(path)).toBe(true);
+    expect(existsSync(verifiedMarkerPath(path))).toBe(true);
+  });
+
+  it("a message that arrives while the file goes waits, then never loads the old file", async () => {
+    const { engine, dir } = await makeEngine();
+    const path = join(dir, "m.gguf");
+    await writeFile(path, "not the pinned bytes");
+    // His setting names the same file, so a load would take it if it were still there.
+    await engine.setChoice(path);
+    let turn: Promise<unknown> | null = null;
+    setLoaded(engine, {
+      path,
+      download: pinned(sha256("the pinned bytes")),
+      onModelDispose: () => {
+        turn ??= engine.session("Her instructions");
+      },
+    });
+    expect(await engine.rehashBrainFile(noReply)).toBe("mismatch-removed");
+    expect(turn).not.toBeNull();
+    await expect(turn).rejects.toThrow("does not exist");
+    expect(llm.state.loads).toEqual([]);
+  });
+
+  it("after a work-around is called off, checks his chosen brain, not the smaller one loaded", async () => {
+    const { engine, options, dir } = await makeEngine({ choice: "standard" });
+    await mkdir(options.modelsDir, { recursive: true });
+    const chosen = resolveBrain("standard", options.modelsDir, null);
+    await writeFile(chosen.path, "not the standard brain's pinned bytes");
+    const smallerPath = join(dir, "smaller.gguf");
+    await writeFile(smallerPath, "smaller brain bytes");
+    engine.setRepairOverride({ label: "Smaller brain", path: smallerPath, download: null });
+    await engine.repairReload();
+    expect(loadedOf(engine)?.path).toBe(smallerPath);
+    engine.setRepairOverride(null);
+    expect(await engine.rehashBrainFile(noReply)).toBe("mismatch-removed");
+    expect(existsSync(chosen.path)).toBe(false);
+    expect(existsSync(smallerPath)).toBe(true);
   });
 });
 
@@ -440,6 +542,18 @@ describe("LocalEngine.repairReload and the repair override", () => {
     // No setting changed, in the engine or in what it was given.
     expect((engine as unknown as { options: EngineOptions }).options).toEqual(optionsBefore);
     expect(options).toEqual(before);
+  });
+
+  it("a brain he picks in Settings ends the work-around", async () => {
+    const { engine, dir, smallerPath } = await engineOnFile();
+    const pickedPath = join(dir, "picked-brain.gguf");
+    await writeFile(pickedPath, "picked brain bytes");
+    engine.setRepairOverride({ label: "Smaller brain", path: smallerPath, download: null });
+    await engine.repairReload();
+    expect(llm.state.loads.at(-1)?.modelPath).toBe(smallerPath);
+    await engine.setChoice(pickedPath);
+    await engine.session("Her instructions");
+    expect(llm.state.loads.at(-1)?.modelPath).toBe(pickedPath);
   });
 
   it("under auto, the override is not replaced by the tier chosen for the card", async () => {
@@ -533,20 +647,34 @@ const SMALLER: ResolvedModel = { label: "Small", path: "/models/small.gguf", dow
 class FakeEngine implements EngineLike {
   calls: string[] = [];
   restingForGame = false;
-  verifyOk = true;
+  /**
+   * Decides each verify from the override its reload was given. All pass unless a test says
+   * otherwise.
+   */
+  verifies: (loadedWith: ResolvedModel | null) => boolean = () => true;
+  reloadFails = false;
+  /** The override each reload was given: null means his chosen brain. */
+  reloadsWith: (ResolvedModel | null)[] = [];
+  /** When set, the hash waits on it, after resolving `hashStarted`. */
+  hashGate: Promise<void> | null = null;
+  hashStarted: (() => void) | null = null;
   smaller: ResolvedModel | null = SMALLER;
   override: ResolvedModel | null = null;
   repairReload(): Promise<void> {
     this.calls.push(this.override === null ? "reload" : `reload:${this.override.label}`);
+    this.reloadsWith.push(this.override);
+    if (this.reloadFails) return Promise.reject(new Error("the load failed"));
     return Promise.resolve();
   }
   repairVerify(): Promise<boolean> {
     this.calls.push("verify");
-    return Promise.resolve(this.verifyOk && this.override !== null);
+    return Promise.resolve(this.verifies(this.reloadsWith.at(-1) ?? null));
   }
-  rehashBrainFile(): Promise<"match" | "mismatch-removed" | "no-pin"> {
+  async rehashBrainFile(): Promise<"match" | "mismatch-removed" | "no-pin"> {
     this.calls.push("rehash");
-    return Promise.resolve("mismatch-removed");
+    this.hashStarted?.();
+    if (this.hashGate) await this.hashGate;
+    return "match";
   }
   setRepairOverride(model: ResolvedModel | null): void {
     this.calls.push(`override:${model?.label ?? "none"}`);
@@ -657,10 +785,12 @@ describe("brainTarget", () => {
     ]);
   });
 
-  it("reload reloads the engine", async () => {
+  it("reload calls off any work-around, then reloads his chosen brain", async () => {
     const engine = new FakeEngine();
+    engine.override = SMALLER;
     await fixById(target(engine), "reload").run(signal());
-    expect(engine.calls).toEqual(["reload"]);
+    expect(engine.calls).toEqual(["override:none", "reload"]);
+    expect(engine.reloadsWith).toEqual([null]);
   });
 
   it("restart-llama-server stops the server, then starts it", async () => {
@@ -671,16 +801,47 @@ describe("brainTarget", () => {
     expect(engine.calls).toEqual([]);
   });
 
-  it("rehash checks the file, then reloads so the attempt can verify", async () => {
+  it("rehash calls off any work-around, checks the file, then reloads so the attempt can verify", async () => {
     const engine = new FakeEngine();
+    engine.override = SMALLER;
     await fixById(target(engine), "rehash").run(signal());
-    expect(engine.calls).toEqual(["rehash", "reload"]);
+    expect(engine.calls).toEqual(["override:none", "rehash", "reload"]);
+    expect(engine.reloadsWith).toEqual([null]);
+  });
+
+  it("rehash fails, and reloads nothing, when a reply began during the hash", async () => {
+    const engine = new FakeEngine();
+    let replying = false;
+    let release: () => void = () => undefined;
+    engine.hashGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const started = new Promise<void>((resolve) => {
+      engine.hashStarted = resolve;
+    });
+    const t = brainTarget(engine, { lastTurnError: () => "load", turnInFlight: () => replying });
+    const run = fixById(t, "rehash").run(signal());
+    await started;
+    replying = true;
+    release();
+    await expect(run).rejects.toThrow("A reply began during the check; the brain was left loaded.");
+    expect(engine.calls).toEqual(["override:none", "rehash"]);
   });
 
   it("smaller-brain sets the override to a smaller brain on disk, then reloads", async () => {
     const engine = new FakeEngine();
     await fixById(target(engine), "smaller-brain").run(signal());
     expect(engine.calls).toEqual(["smaller", "override:Small", "reload:Small"]);
+  });
+
+  it("a smaller-brain fix whose load fails leaves no override behind", async () => {
+    const engine = new FakeEngine();
+    engine.reloadFails = true;
+    await expect(fixById(target(engine), "smaller-brain").run(signal())).rejects.toThrow(
+      "the load failed",
+    );
+    expect(engine.calls).toEqual(["smaller", "override:Small", "reload:Small", "override:none"]);
+    expect(engine.override).toBeNull();
   });
 
   it("smaller-brain fails, changing nothing, when no smaller brain is downloaded", async () => {
@@ -695,12 +856,11 @@ describe("brainTarget", () => {
 
   it("verify passes through the engine's short prompt", async () => {
     const engine = new FakeEngine();
-    engine.override = SMALLER;
     expect(await target(engine).verify(signal())).toEqual({
       ok: true,
       what: "it loaded and answered a short prompt",
     });
-    engine.verifyOk = false;
+    engine.verifies = () => false;
     expect(await target(engine).verify(signal())).toEqual({
       ok: false,
       what: "it loaded and answered a short prompt",
@@ -759,18 +919,24 @@ async function settle<T>(clock: FakeRepairClock, p: Promise<T>, steps = 400): Pr
   return value as T;
 }
 
+function supervisor(): { clock: FakeRepairClock; sup: RepairSupervisor } {
+  const clock = new FakeRepairClock();
+  const sup = new RepairSupervisor({
+    host: "daemon",
+    journal: new FakeJournal(),
+    clock,
+    maxAttempts: () => 10,
+    gpuFree: () => true,
+  });
+  return { clock, sup };
+}
+
 describe("the brain target under a supervisor", () => {
   it("a smaller brain that verifies is reported as a work-around", async () => {
-    const clock = new FakeRepairClock();
-    const journal = new FakeJournal();
-    const sup = new RepairSupervisor({
-      host: "daemon",
-      journal,
-      clock,
-      maxAttempts: () => 10,
-      gpuFree: () => true,
-    });
+    const { clock, sup } = supervisor();
     const engine = new FakeEngine();
+    // His chosen brain stays broken; only the smaller one answers.
+    engine.verifies = (loadedWith) => loadedWith !== null;
     sup.addTarget(target(engine, { lastTurnError: "load" }));
     const outcome = await settle(
       clock,
@@ -781,5 +947,30 @@ describe("the brain target under a supervisor", () => {
     expect(job?.fixThatWorked).toBe("smaller-brain");
     expect(job?.attempts.map((a) => a.fix)).toEqual(["reload", "rehash", "smaller-brain"]);
     expect(engine.override).toBe(SMALLER);
+  });
+
+  it("after a smaller brain fails its check, a repeated reload that verifies proves his chosen brain", async () => {
+    const { clock, sup } = supervisor();
+    const engine = new FakeEngine();
+    // Three checks fail (reload, rehash, smaller-brain), then the brain comes back.
+    const results = [false, false, false];
+    engine.verifies = () => results.shift() ?? true;
+    sup.addTarget(target(engine, { lastTurnError: "load" }));
+    const outcome = await settle(
+      clock,
+      sup.runJob("brain", { target: "brain", errorClass: "load" }, "turn-error"),
+    );
+    expect(outcome).toBe("fixed");
+    const [job] = sup.state().jobs;
+    expect(job?.fixThatWorked).toBe("reload");
+    expect(job?.attempts.map((a) => a.fix)).toEqual([
+      "reload",
+      "rehash",
+      "smaller-brain",
+      "reload",
+    ]);
+    // The reload that verified loaded his chosen brain, not the smaller one.
+    expect(engine.reloadsWith).toEqual([null, null, SMALLER, null]);
+    expect(engine.override).toBeNull();
   });
 });

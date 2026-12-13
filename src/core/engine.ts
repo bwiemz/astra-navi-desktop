@@ -122,6 +122,7 @@ const LOCAL_MODEL_NOT_HERE =
 const REPAIR_VERIFY_INSTRUCTIONS = "Answer with one word.";
 const REPAIR_VERIFY_PROMPT = "Say OK.";
 const REPAIR_VERIFY_MAX_TOKENS = 8;
+const REPAIR_REPLY_RUNNING = "A reply is running; the brain file was left alone.";
 
 export type EngineStatus =
   | {
@@ -630,6 +631,8 @@ interface Loaded {
   path: string;
   /** Its catalog entry, with the pinned digest, or null for a file of his own. */
   download: BrainModel | null;
+  /** Loaded as a repair's work-around (`setRepairOverride`), not as his choice. */
+  workAround: boolean;
   model: LlamaModel;
   context: LlamaContext;
   /** The conversation's place in the model's working memory. A session is built on it. */
@@ -1625,6 +1628,8 @@ export class LocalEngine {
     if (choice === this.options.choice) return;
     // Set first: a message arriving while the old model is being let go must load the new one.
     this.options = { ...this.options, choice };
+    // A brain he picks now replaces a repair's work-around too.
+    this.repairOverride = null;
     await this.unload();
   }
 
@@ -3089,10 +3094,15 @@ export class LocalEngine {
    * @param forGame The game the memory is being given back to, when that is why.
    */
   async unload(forGame?: string): Promise<void> {
+    await this.inUnloadLine(() => this.unloadNow(forGame));
+  }
+
+  /** Runs `step` in the line of unloads. */
+  private async inUnloadLine(step: () => Promise<void>): Promise<void> {
     // One at a time, and a message that arrives meanwhile waits for all of them: the
     // model must not be taken from under a reply that began while it was being let go.
     const before = this.unloading ?? Promise.resolve();
-    const mine = before.catch(() => undefined).then(() => this.unloadNow(forGame));
+    const mine = before.catch(() => undefined).then(step);
     this.unloading = mine;
     try {
       await mine;
@@ -3185,9 +3195,12 @@ export class LocalEngine {
   /**
    * For a repair: hashes the brain file against its pinned digest, whatever its `.verified`
    * marker says. A mismatch removes the file and its marker, so the next load downloads the
-   * pinned one. A file of his own has no pin and is never touched.
+   * pinned one. A file of his own has no pin and is never touched. Throws, removing nothing,
+   * when `turnInFlight` says a reply began during the hash.
    */
-  async rehashBrainFile(): Promise<"match" | "mismatch-removed" | "no-pin"> {
+  async rehashBrainFile(
+    turnInFlight: () => boolean,
+  ): Promise<"match" | "mismatch-removed" | "no-pin"> {
     const brain = await this.brainForRepair();
     const sha256 = brain.download?.sha256;
     const pin = sha256 === undefined ? null : { sha256 };
@@ -3197,11 +3210,15 @@ export class LocalEngine {
       await recordPinVerified(brain.path, pin);
       return "match";
     }
+    if (turnInFlight()) throw new Error(REPAIR_REPLY_RUNNING);
     // Windows cannot delete a file that is mapped into memory: the model goes first, and so
-    // does a load still under way.
-    if (this.loaded || this.loading) await this.unload();
-    await rm(brain.path, { force: true });
-    await rm(verifiedMarkerPath(brain.path), { force: true });
+    // does a load still under way. In the unload line, so a message that arrives meanwhile
+    // waits and then loads afresh, never the file being removed.
+    await this.inUnloadLine(async () => {
+      if (this.loaded || this.loading) await this.unloadNow();
+      await rm(brain.path, { force: true });
+      await rm(verifiedMarkerPath(brain.path), { force: true });
+    });
     return "mismatch-removed";
   }
 
@@ -3233,10 +3250,15 @@ export class LocalEngine {
     });
   }
 
-  /** The brain a repair is about: the one in memory, else the one `load` would choose now. */
+  /**
+   * The brain a repair is about: the one in memory, unless a work-around since called off loaded
+   * it, else the one `load` would choose now.
+   */
   private async brainForRepair(): Promise<ResolvedModel> {
     const { loaded } = this;
-    if (loaded) return { label: loaded.label, path: loaded.path, download: loaded.download };
+    if (loaded && (!loaded.workAround || this.repairOverride !== null)) {
+      return { label: loaded.label, path: loaded.path, download: loaded.download };
+    }
     if (this.repairOverride) return this.repairOverride;
     const chosen = await this.resolveModelForSetup();
     if (this.options.choice !== "auto" || (await isDownloaded(chosen))) return chosen;
@@ -3521,6 +3543,7 @@ export class LocalEngine {
       llamaMod,
       path: chosen.path,
       download: chosen.download,
+      workAround: override !== null,
       model,
       context,
       sequence,
