@@ -7,6 +7,7 @@ import {
   pathPositionBlanks,
   previewFigures,
   summarizeListing,
+  withoutTrailingNoise,
 } from "../src/core/savedTaskPreview.ts";
 import {
   WORKFLOW_ID_RE,
@@ -355,6 +356,29 @@ describe("her own way of writing a command (F4)", () => {
   it("strips only at the very end, never from the middle", () => {
     expect(derive(cmd("find '/a' -name x 2>/dev/null -delete"))?.kind).toBe("none");
     expect(derive(cmd("rm -rf '/a' || true; ls"))?.kind).toBe("none");
+  });
+
+  it.each([
+    "rm -f -- /data/a\\ 2>/dev/null",
+    "rm -f -- /data/a\\ || true",
+    "rm -f -- /data/a\\ ; true",
+    "rm -f -- /data/a\\ ",
+  ])(
+    "keeps the command whole when what it would take off follows a backslash (M-d): %s",
+    (written) => {
+      // The backslash escapes the space: the run deletes "/data/a ", so a listing of what is
+      // left ("/data/a\\") would read a different path.
+      expect(withoutTrailingNoise(written)).toBe(written);
+      expect(derive(cmd(written))?.kind).toBe("none");
+    },
+  );
+
+  it("takes the end off only when no backslash comes before it (M-d)", () => {
+    expect(withoutTrailingNoise("rm -f -- '/data/a' 2>/dev/null")).toBe("rm -f -- '/data/a'");
+    // Even a backslash that is itself escaped keeps it whole: no preview is the safe side.
+    expect(withoutTrailingNoise("rm -f -- /data/a\\\\ 2>/dev/null")).toBe(
+      "rm -f -- /data/a\\\\ 2>/dev/null",
+    );
   });
 
   it.each([

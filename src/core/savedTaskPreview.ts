@@ -203,12 +203,14 @@ const TRAILING_NOISE = /(?:\s+2>\/dev\/null|\s*\|\|\s*true|\s*;\s*true)\s*$/;
 /**
  * Takes a trailing ` 2>/dev/null`, ` || true` or `; true` (any run of them) off the end, and
  * only the end. The preview is derived from what is left; the real run still executes her
- * command exactly as saved.
+ * command exactly as saved. When what is left ends in a backslash, that backslash escaped the
+ * space taken off with it (`/data/a\ 2>/dev/null` deletes "/data/a "), so the command is kept
+ * whole and no listing reads a different path. Exported for its tests.
  */
-function withoutTrailingNoise(command: string): string {
+export function withoutTrailingNoise(command: string): string {
   let text = command.trimEnd();
   while (TRAILING_NOISE.test(text)) text = text.replace(TRAILING_NOISE, "").trimEnd();
-  return text;
+  return text.endsWith("\\") ? command : text;
 }
 
 function deriveCommand(written: string): { text: string; format: ListingFormat } | null {
