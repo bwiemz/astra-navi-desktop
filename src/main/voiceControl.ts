@@ -29,7 +29,8 @@ import {
   type MayDownloadHelper,
 } from "../core/helperModels.ts";
 import { LANGUAGES, type LanguageCode } from "../core/languages.ts";
-import type { MissionInboxStore } from "../core/missionInbox.ts";
+import type { MissionInboxActionContext, MissionInboxStore } from "../core/missionInbox.ts";
+import type { MissionInboxActResult } from "../shared/missionInbox.ts";
 import { modelsDir, resolveBundledRoot, voiceEnvPython } from "../core/paths.ts";
 import { TOOLS, toolVerdict } from "../core/permissions.ts";
 import type { ResourceGovernor } from "../core/resourceGovernor.ts";
@@ -569,6 +570,12 @@ export interface VoiceControllerDeps {
   fastVoiceTimers?: FastVoiceTimerManager | (() => FastVoiceTimerManager | null);
   /** Optional Mission Inbox store for zero-LLM fast voice status/stop/undo commands. */
   missionInbox?: MissionInboxStore | (() => MissionInboxStore | null);
+  /**
+   * Attached to her daemon, which keeps the Mission Inbox: asks it to stop its active task, as
+   * "stop" does with `missionInbox` where she runs in this process. Its answer says what the
+   * stop came to; a rejection means it is not known.
+   */
+  stopAttachedTask?: (actionCtx: MissionInboxActionContext) => Promise<MissionInboxActResult>;
   /** Optional GameWatch instance for fast-voice latency telemetry. */
   gameWatch?: Pick<GameWatch, "current"> | (() => Pick<GameWatch, "current"> | null);
   /** Optional lock-screen predicate preserving locked-screen security invariants on voice commands. */
@@ -1061,6 +1068,19 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     stopSpeaking();
   }
 
+  /**
+   * His words were answered here, without the brain: a fast or voice command, or one refused
+   * here. What she was saying when they cut her off is spent with them. Kept, it would go with
+   * his next sentence as though that one had interrupted her.
+   */
+  function answeredWithoutBrain(said: string): void {
+    spatialCaptureGen += 1;
+    pendingSpatialPromise = null;
+    pendingSpatialContext = null;
+    lastBargeInSnapshot = null;
+    sendVoice({ type: "heard", text: said, noReply: true });
+  }
+
   async function handleUtterance(
     text: string,
     sttMs?: number,
@@ -1154,10 +1174,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
 
     // Fail-closed lock-screen gate BEFORE either local execution or forwarding to an attached daemon.
     if (parsedFast && fastOwnership && isLocked && !fastOwnership.allowedWhenScreenLocked) {
-      spatialCaptureGen += 1;
-      pendingSpatialPromise = null;
-      pendingSpatialContext = null;
-      sendVoice({ type: "heard", text: said, noReply: true });
+      answeredWithoutBrain(said);
       return;
     }
 
@@ -1199,10 +1216,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       };
       const cmdResult = await dispatchVoiceCommand(said, commandHandlers, { dryRun: isDryRun });
       if (cmdResult.handled) {
-        spatialCaptureGen += 1;
-        pendingSpatialPromise = null;
-        pendingSpatialContext = null;
-        sendVoice({ type: "heard", text: said, noReply: true });
+        answeredWithoutBrain(said);
         return;
       }
     }
@@ -1216,18 +1230,16 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         ((parsedFast.kind === "undo" && (isHandsOff || pendingApproval)) ||
           (parsedFast.kind === "timer" && fastOwnership?.mutating === true && pendingApproval));
       if (blockedMutation) {
-        spatialCaptureGen += 1;
-        pendingSpatialPromise = null;
-        pendingSpatialContext = null;
-        sendVoice({ type: "heard", text: said, noReply: true });
+        answeredWithoutBrain(said);
         return;
       }
 
       const timers = resolveFastVoiceTimers();
-      const missionInbox =
-        isLocked || (pendingApproval && parsedFast.kind !== "task_status")
-          ? null
-          : resolveMissionInbox();
+      const inboxWithheld = isLocked || (pendingApproval && parsedFast.kind !== "task_status");
+      const missionInbox = inboxWithheld ? null : resolveMissionInbox();
+      // Attached, the inbox is the daemon's: "stop" asks it there, under the same conditions.
+      const stopTaskElsewhere =
+        !inboxWithheld && missionInbox === null && isAttached ? deps.stopAttachedTask : undefined;
       const gameWatch = resolveGameWatch();
       const canEmitFastAudio =
         !voiceMuted &&
@@ -1252,6 +1264,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         },
         timers,
         missionInbox,
+        ...(stopTaskElsewhere ? { stopTaskElsewhere } : {}),
         gameWatch,
         setMuted: (muted, target) => {
           setMuted({
@@ -1321,10 +1334,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
 
       if (fastResult.matched) {
         deps.fastVoice?.onResult?.(fastResult);
-        spatialCaptureGen += 1;
-        pendingSpatialPromise = null;
-        pendingSpatialContext = null;
-        sendVoice({ type: "heard", text: said, noReply: true });
+        answeredWithoutBrain(said);
         return;
       }
     }
