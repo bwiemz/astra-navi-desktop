@@ -466,9 +466,18 @@ export class StreamingJsonParamGuard {
 export interface ToolLoopGuardOptions {
   maxExactRepeats?: number;
   maxConsecutiveFailures?: number;
+  /**
+   * Tools whose consecutive-failure limit differs from the default. `save_task`'s refusals are
+   * corrections she is meant to act on, so she gets more drafts before the breaker stops her.
+   */
+  perToolMaxConsecutiveFailures?: Readonly<Record<string, number>>;
   maxSchemaFailures?: number;
   maxCallsPerTurn?: number;
 }
+
+const DEFAULT_PER_TOOL_MAX_CONSECUTIVE_FAILURES: Readonly<Record<string, number>> = {
+  save_task: 6,
+};
 
 export interface LoopCheckDecision {
   allowed: boolean;
@@ -490,6 +499,7 @@ interface RecordedCall {
 export class ToolLoopGuard {
   private readonly maxExactRepeats: number;
   private readonly maxConsecutiveFailures: number;
+  private readonly perToolMaxConsecutiveFailures: Readonly<Record<string, number>>;
   private readonly maxSchemaFailures: number;
   private readonly maxCallsPerTurn: number;
   private readonly history: RecordedCall[] = [];
@@ -500,6 +510,8 @@ export class ToolLoopGuard {
   constructor(options: ToolLoopGuardOptions = {}) {
     this.maxExactRepeats = Math.max(2, options.maxExactRepeats ?? 3);
     this.maxConsecutiveFailures = Math.max(2, options.maxConsecutiveFailures ?? 3);
+    this.perToolMaxConsecutiveFailures =
+      options.perToolMaxConsecutiveFailures ?? DEFAULT_PER_TOOL_MAX_CONSECUTIVE_FAILURES;
     this.maxSchemaFailures = Math.max(1, options.maxSchemaFailures ?? 2);
     this.maxCallsPerTurn = Math.max(4, options.maxCallsPerTurn ?? DEFAULT_MAX_TOOL_STEPS);
   }
@@ -545,7 +557,8 @@ export class ToolLoopGuard {
       if (!h || h.tool !== tool || h.ok) break;
       tailFailCount += 1;
     }
-    if (tailFailCount >= this.maxConsecutiveFailures) {
+    const failureLimit = this.perToolMaxConsecutiveFailures[tool] ?? this.maxConsecutiveFailures;
+    if (tailFailCount >= failureLimit) {
       return this.trip(
         `Loop guard halted "${tool}": failed ${tailFailCount} consecutive times without recovery.`,
       );

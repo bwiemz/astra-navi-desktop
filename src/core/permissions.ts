@@ -317,6 +317,7 @@ export const TOOLS = {
   webSearch: "web_search",
   readWebPage: "read_web_page",
   remember: "remember",
+  saveTask: "save_task",
   recall: "recall",
   forget: "forget",
   findApps: "find_apps",
@@ -393,6 +394,8 @@ const ALWAYS_ALLOWED: ReadonlySet<string> = new Set([
   // Reading them is switched on by the user; the switch is the consent.
   TOOLS.notifications,
   TOOLS.searchConnectors,
+  // It puts one question of its own, with every exact action, and saves only on his yes.
+  TOOLS.saveTask,
 ]);
 /** Tools that never change anything, whatever they are given. */
 const ONLY_LOOKS: ReadonlySet<string> = new Set([
