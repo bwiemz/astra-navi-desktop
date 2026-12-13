@@ -64,6 +64,11 @@ export interface RunSavedTaskDeps {
   /** Reads the task again, so what runs is what is on disk now, not what was listed earlier. */
   load: (id: string) => Promise<WorkflowSpec | null>;
   now?: () => Date;
+  /**
+   * The turn's stop. The listings and the run check it before every step: the step in flight
+   * finishes, and no other starts once he has said stop.
+   */
+  signal?: AbortSignal;
 }
 
 export type SavedTaskRunResult =
@@ -225,9 +230,11 @@ export async function runSavedTask(
       onOutsideText: deps.onOutsideText,
       ...(deps.onVisualTaint ? { onVisualTaint: deps.onVisualTaint } : {}),
       ...(deps.dryRun !== undefined ? { dryRun: deps.dryRun } : {}),
+      ...(deps.signal ? { signal: deps.signal } : {}),
       noRepair: true,
     });
-    if (!result.ok) {
+    // A run he stopped is not a broken tool: nothing is handed on to repair.
+    if (!result.ok && deps.signal?.aborted !== true) {
       const failed = result.stepResults.find((r) => !r.ok);
       deps.onFailure?.({
         workflowId: wf.id,
@@ -305,6 +312,7 @@ export async function runSavedTask(
       params: given,
       policyContext: deps.policyContext,
       approveStep: approveStepForKeys(lookKeys, async () => false),
+      ...(deps.signal ? { signal: deps.signal } : {}),
     });
     const items: PreviewSummaryItem[] = [];
     const failures: Look["failures"] = [];
