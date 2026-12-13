@@ -84,6 +84,7 @@ import { clip, mayPrintOutsideText, runCommand } from "./shell.ts";
 import { DEFAULT_MAX_TOOL_STEPS, TOOL_STEP_LIMIT_REFUSAL } from "./sharedToolLoop.ts";
 import type { CommandSnapshotTargetPlan } from "./shellSnapshotTargets.ts";
 import type { CallGate, CallOutcome, TracedCall } from "./trace.ts";
+import { BUDGET_DECLINE_RESULT, type TurnBudget } from "./turnBudget.ts";
 import { readWebPage, webSearch, type PageLink, type SearchResult } from "./web.ts";
 import { resolvePluginTool, type PluginRegistry } from "./pluginSdk.ts";
 
@@ -368,6 +369,8 @@ export interface ToolHost {
   step(): number;
   /** Optional per-reply tool-step ceiling override (defaults to `DEFAULT_MAX_TOOL_STEPS`). */
   maxSteps?(): number;
+  /** This reply's time budget, when it has one: past it, no new tool call is started. */
+  turnBudget?(): TurnBudget | undefined;
   /**
    * How many web searches one reply may make. A small model that cannot open a page
    * will otherwise reword the same search until its steps run out. Left out: no limit,
@@ -639,6 +642,15 @@ function gate<Input>(
     const adapt = (msg: string): string => replaceInternalCaptain(msg, userAddr);
     /** Set once the call is known to be going ahead; see the ledger's `lastCall`. */
     let noteAnswer: (answer: string) => void = () => undefined;
+    // Saving a note is how she keeps what she learned when time is up: it is never
+    // declined, and it does not start the clock.
+    if (toolName !== TOOLS.remember) {
+      const verdict = host.turnBudget?.()?.noteCallStarting(toolName);
+      if (verdict === "decline" || verdict === "stop") {
+        audit("refused", "refused", "turn time budget reached");
+        return BUDGET_DECLINE_RESULT;
+      }
+    }
     const maxSteps = host.maxSteps?.() ?? MAX_STEPS_PER_REPLY;
     if (host.step() > maxSteps) {
       audit("refused", "refused", "reply step limit reached");

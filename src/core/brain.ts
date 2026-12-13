@@ -129,6 +129,12 @@ import {
   StreamingJsonParamGuard,
   ToolLoopGuard,
 } from "./grammarGuard.ts";
+import {
+  budgetKindOf,
+  createTurnBudget,
+  type TurnBudget,
+  type TurnBudgetLimits,
+} from "./turnBudget.ts";
 import { clipForTrace, type TracedCall, type TracedCheck, type TurnTrace } from "./trace.ts";
 import {
   applyTurnOutcomeHonesty,
@@ -216,6 +222,10 @@ export interface BrainDeps {
   weatherAllowedPlaces?: () => readonly string[];
   /** Optional per-segment tool-step ceiling override (defaults to `DEFAULT_MAX_TOOL_STEPS = 14`). */
   maxToolSteps?: number;
+  /** Time a reply may spend before it declines to start new tool calls; absent means no budget. */
+  turnBudgets?: TurnBudgetLimits;
+  /** Clocks for the turn budget; tests only, production omits it. */
+  budgetClock?: { now(): number; wallNow(): number };
   /** Optional cap on bounded automatic continuation segments (`0` disables; defaults to `4`). */
   maxAutoContinuations?: number;
   /** The record of every tool call. */
@@ -774,6 +784,8 @@ export class Brain {
   private steps = 0;
   /** The reply being written answers a message from another device: nobody is at the PC. */
   private turnAway = false;
+  /** The reply's time budget; kept for its corrections and continuations, as `turnAway` is. */
+  private turnBudget: TurnBudget | null = null;
   /** How many tools that do something lasting ran in the reply being written. */
   private actionsRun = 0;
   /** What her tools did in the reply being written, for her journal. */
@@ -2055,6 +2067,7 @@ export class Brain {
     this.makingRoom?.abort();
     // A correction keeps the standing of the message it corrects.
     if (!message.correction) this.turnAway = message.away === true;
+    if (!message.correction) this.turnBudget = this.freshTurnBudget(message);
     const turnTaskId =
       message.taskId ?? this.deps.engine.routeSummary?.()?.activeTaskId ?? "default";
     this.activeTaskId = turnTaskId;
@@ -4493,6 +4506,14 @@ export class Brain {
     return Object.fromEntries(entries) as ChatSessionModelFunctions;
   }
 
+  /** A new budget for a turn the user or the app started, or none when budgets are off. */
+  private freshTurnBudget(message: QueuedMessage): TurnBudget | null {
+    const { turnBudgets, budgetClock } = this.deps;
+    const kind = turnBudgets ? budgetKindOf(message) : null;
+    if (!turnBudgets || !kind) return null;
+    return createTurnBudget({ kind, limitMs: turnBudgets[kind], ...budgetClock });
+  }
+
   private toolHost(maxToolSteps?: number): ToolHost {
     const { deps } = this;
     const mcp = deps.mcp;
@@ -4752,6 +4773,7 @@ export class Brain {
         if (!allowed) this.turnRefused = true;
         return allowed;
       },
+      turnBudget: () => this.turnBudget ?? undefined,
       step: () => {
         // What she writes from here on comes after this call; what came before it was
         // said before she knew how it would go.
@@ -4784,6 +4806,21 @@ export class Brain {
 
   /** Puts one question in front of the user and waits for the full decision. */
   private askUserDecision(
+    request: Parameters<Brain["putQuestion"]>[0],
+  ): Promise<PermissionDecision> {
+    // Time spent waiting on his answer is not hers to spend; the budget captured here is
+    // the one resumed, even if a new turn replaces it meanwhile.
+    const budget = this.turnBudget;
+    budget?.pause();
+    try {
+      return this.putQuestion(request).finally(() => budget?.resume());
+    } catch (error) {
+      budget?.resume();
+      throw error;
+    }
+  }
+
+  private putQuestion(
     request: RequestSummary & {
       sensitive: boolean;
       rememberable: boolean;
