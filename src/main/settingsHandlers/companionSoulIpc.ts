@@ -25,6 +25,7 @@ import { importPersonaCardFile } from "../../core/personaCard.ts";
 import type { Recall } from "../../core/recall.ts";
 import type { ResourceGovernor } from "../../core/resourceGovernor.ts";
 import type { ShownTrace } from "../../core/trace.ts";
+import type { HearingTimeline } from "../hearingTimeline.ts";
 import { installCommunityAnpack } from "../../core/workshopPack.ts";
 import type {
   PassiveEpisodeTimelineItem,
@@ -58,6 +59,7 @@ export interface CompanionSoulIpcDeps {
   modelRouter?: () => ModelRouter | null;
   traces?: () => ShownTrace[];
   latestTtfaMs?: () => number | null;
+  hearing?: () => Pick<HearingTimeline, "latest" | "recent"> | null;
   latestAecErleDb?: () => number | null;
   attachedClient?: () => {
     call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
@@ -732,21 +734,16 @@ export function registerCompanionSoulIpc(deps: CompanionSoulIpcDeps): void {
       const cascadeCfg = router?.getCascadeConfig() ?? null;
       const cascadeTarget = router?.getEscalationTarget() ?? null;
       const traces = deps.traces?.() ?? [];
-      let ttfaMs: number | null = deps.latestTtfaMs?.() ?? null;
-      if (ttfaMs === null) {
-        for (const trace of traces) {
-          const firstWord = typeof trace.ms.firstWord === "number" ? trace.ms.firstWord : null;
-          const tts = typeof trace.ms.tts === "number" ? trace.ms.tts : null;
-          if (firstWord !== null && tts !== null) {
-            ttfaMs = Math.round(firstWord + tts);
-            break;
-          }
-          if (firstWord !== null) {
-            ttfaMs = Math.round(firstWord);
-            break;
-          }
-        }
-      }
+      const ttfaMs: number | null = deps.latestTtfaMs?.() ?? null;
+      const hearing = deps.hearing?.() ?? null;
+      // Newest first, at most 10; the timeline hands them back oldest first.
+      const recentHearing = (hearing?.recent(10) ?? []).slice().reverse();
+      // `traces` is shown newest first. A typed turn has no audio, so show when words appeared.
+      const latestTrace = traces[0];
+      const firstTextMs =
+        latestTrace?.spoken === false && typeof latestTrace.ms.firstWord === "number"
+          ? Math.round(latestTrace.ms.firstWord)
+          : null;
       const toMb = (bytes: number | null | undefined): number | null =>
         typeof bytes === "number" && Number.isFinite(bytes) && bytes >= 0
           ? Math.round(bytes / (1024 * 1024))
@@ -759,6 +756,9 @@ export function registerCompanionSoulIpc(deps: CompanionSoulIpcDeps): void {
             : "local";
       return {
         ttfaMs,
+        heardFrom: hearing?.latest()?.heardFrom,
+        recentHearing,
+        firstTextMs,
         vramUsedMb: toMb(govSnap?.allocatedVramBytes),
         vramTotalMb: govSnap && govSnap.totalVramBytes > 0 ? toMb(govSnap.totalVramBytes) : null,
         cpuRamUsedMb: toMb(govSnap?.currentRssBytes),

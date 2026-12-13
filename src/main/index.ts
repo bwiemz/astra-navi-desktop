@@ -2166,6 +2166,7 @@ const settings = createSettingsController({
     };
   },
   latestTtfaMs: () => hearing.latest()?.heardAfterMs ?? null,
+  hearing: () => hearing,
   attachedClient: () => attachedClient,
   micHotplugState: () => latestMicHotplugState,
   selectMicDevice: (pref) => {

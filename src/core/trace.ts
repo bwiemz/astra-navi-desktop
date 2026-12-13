@@ -283,6 +283,8 @@ export interface ShownTrace {
   kind: TurnTrace["kind"];
   said: string;
   reply: string;
+  /** False for a typed turn (no audio). Absent on records that predate the field. */
+  spoken?: boolean;
   brain: string;
   /** How it went, in a few words: "2 calls, 1 failed, sent back once". */
   summary: string;
@@ -389,6 +391,7 @@ export function forShow(traces: readonly TurnTrace[]): ShownTrace[] {
     kind: trace.kind,
     said: cut(trace.said, SHOWN_SAID),
     reply: cut(trace.reply, SHOWN_REPLY),
+    spoken: trace.spoken,
     brain: trace.brain,
     summary: describeTrace(trace),
     offered: trace.offered.length,

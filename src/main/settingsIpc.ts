@@ -17,6 +17,7 @@ import {
   type ConfigStore,
 } from "../core/config.ts";
 import { MASKED_SECRET } from "../core/configSecrets.ts";
+import type { HearingTimeline } from "./hearingTimeline.ts";
 import { registerTailscaleMeshIpc } from "./tailscaleMeshIpc.ts";
 import { type WindowsAgentPlatformController } from "../core/windowsAgentPlatform/index.ts";
 import { createOffTacticalOfficerStatus, MIN_TACTICAL_GSI_TOKEN_LENGTH, toTacticalOfficerSettingsView, type TacticalOfficerStatus } from "../shared/tacticalOfficer.ts";
@@ -356,6 +357,7 @@ export interface SettingsIpcDeps {
   /** Phase 6 (`EM-9`): yields/restores main Stage 3D WebGL/WebGPU context for Avatar Studio. */
   onAvatarStudioStageYield?(req: { yield: boolean; reason: string }): void;
   latestTtfaMs?(): number | null;
+  hearing?(): Pick<HearingTimeline, "latest" | "recent"> | null;
   latestAecErleDb?(): number | null;
   approveMissionRecovery?(
     missionId: string,
@@ -2395,6 +2397,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       modelRouter: deps.modelRouter,
       traces: () => forShow(deps.traces.list()),
       latestTtfaMs: deps.latestTtfaMs,
+      hearing: deps.hearing,
       latestAecErleDb: deps.latestAecErleDb,
       attachedClient: deps.attachedClient,
       encryptedStore: deps.encryptedStore,

@@ -936,6 +936,141 @@ describe("Phase 3 Control Center UIs — anchors, DOM safety, panels, and lock/o
     handle.unmount();
   });
 
+  describe("Turn X-Ray hearing timeline", () => {
+    interface DomLike {
+      textContent: string | null;
+      querySelector: (selector: string) => DomLike | null;
+      querySelectorAll: (selector: string) => ArrayLike<DomLike>;
+    }
+    const hearingTurn = (over: Record<string, unknown> = {}): Record<string, unknown> => ({
+      seq: 1,
+      route: "voice",
+      base: "speech-end",
+      startedAt: Date.UTC(2026, 11, 13, 10, 0, 0),
+      marks: { transcript: 300, firstCue: 420, answerScheduled: 900, answerStarted: 1010, firstResult: 1400 },
+      interruptions: [{ atMs: 2000, silentAfterMs: 130 }],
+      heardAfterMs: 1010,
+      heardFrom: "answerStarted",
+      ...over,
+    });
+
+    const mountWith = async (
+      diagnostics: Record<string, unknown>,
+      traces: ShownTrace[] = [],
+    ): Promise<{ root: DomLike; text: () => string }> => {
+      activeSandbox = createHappyDomSandbox();
+      const root = activeSandbox.window.document.createElement("div");
+      activeSandbox.window.document.body.append(root);
+      const mod = (await import(
+        /* @vite-ignore */ join(ROOT, "src/renderer/src/settings/turnXrayPanel.ts")
+      )) as {
+        mountTurnXrayPanel: (
+          rootEl: unknown,
+          bridge: SettingsBridge,
+          opts?: Record<string, unknown>,
+        ) => { refresh: () => Promise<void> };
+      };
+      const { bridge } = makeMockBridge({ traces: vi.fn(async () => traces) });
+      const handle = mod.mountTurnXrayPanel(root, bridge, {
+        getDiagnostics: async () => ({ ttfaMs: null, ...diagnostics }),
+      });
+      await handle.refresh();
+      return { root, text: () => root.textContent ?? "" };
+    };
+
+    it("the panel shows heard-her-after with its source and a row per turn", async () => {
+      const { root, text } = await mountWith({
+        ttfaMs: 1010,
+        heardFrom: "answerStarted",
+        recentHearing: [
+          hearingTurn(),
+          hearingTurn({ seq: 2, route: "fast", heardAfterMs: 640, heardFrom: "firstCue", waitedOnHim: true }),
+        ],
+      });
+      const metric = root.querySelector('[data-metric="ttfa"]');
+      expect(metric?.textContent).toContain("Heard her after");
+      expect(metric?.textContent).toContain("1010 ms (from her first audio)");
+      expect(text()).not.toContain("Time-to-First-Audio");
+      const rows = root.querySelectorAll("[data-hearing-row]");
+      expect(rows).toHaveLength(2);
+      expect(rows[1]?.textContent).toContain("640 ms");
+      expect(rows[1]?.textContent).toContain("cue");
+      expect(rows[1]?.textContent).toContain("fast");
+      expect(rows[0]?.textContent).toContain("voice");
+      expect(rows[0]?.textContent).toContain("2000 ms");
+      expect(rows[0]?.textContent).toContain("130 ms");
+      expect(rows[1]?.textContent).toContain("waited on you");
+      expect(rows[0]?.textContent).not.toContain("waited on you");
+    });
+
+    it("names scheduled audio as the source and shows the empty state", async () => {
+      const sched = await mountWith({ ttfaMs: 900, heardFrom: "answerScheduled", recentHearing: [] });
+      expect(sched.text()).toContain("900 ms (from scheduled audio)");
+      expect(sched.text()).toContain("No spoken turns yet since the app started");
+    });
+
+    it("names a cue as the source when nothing else played", async () => {
+      const cue = await mountWith({ ttfaMs: 420, heardFrom: "firstCue", recentHearing: [] });
+      expect(cue.text()).toContain("420 ms (from cue)");
+    });
+
+    it("a typed latest turn is shown as text, not audio", async () => {
+      const { root } = await mountWith({ ttfaMs: null, firstTextMs: 350, recentHearing: [] });
+      const metric = root.querySelector('[data-metric="ttfa"]');
+      expect(metric?.textContent).toContain("first words on screen after 350 ms");
+      expect(metric?.textContent).not.toContain("from her first audio");
+    });
+
+    it("a missing first result shows a dash", async () => {
+      const { root } = await mountWith({
+        ttfaMs: 640,
+        heardFrom: "firstCue",
+        recentHearing: [
+          hearingTurn({
+            marks: { transcript: 200, firstCue: 640 },
+            interruptions: [],
+            heardAfterMs: 640,
+            heardFrom: "firstCue",
+          }),
+        ],
+      });
+      const row = root.querySelector("[data-hearing-row]");
+      const result = row?.querySelector('[data-hearing-field="firstResult"]');
+      expect(result?.textContent).toContain("—");
+      expect(row?.querySelector('[data-hearing-field="answerStarted"]')?.textContent).toContain("—");
+      expect(row?.querySelector('[data-hearing-field="transcript"]')?.textContent).toContain("200 ms");
+    });
+
+    it("no text from the turn appears in the panel", async () => {
+      const secret = "SECRET-SAID-PHRASE";
+      const reply = "SECRET-REPLY-PREVIEW";
+      const trace = {
+        at: "2026-12-13T10:00:00.000Z",
+        kind: "user",
+        said: secret,
+        reply,
+        brain: "standard-9b",
+        summary: "no tools used",
+        offered: 1,
+        offeredTools: [],
+        picked: [],
+        calls: [],
+        checks: [],
+        withheld: false,
+        spoken: true,
+        ms: { whole: 780, firstWord: 410, tts: 140 },
+        tokens: { read: 1, written: 1, held: 2 },
+      } as unknown as ShownTrace;
+      const { root, text } = await mountWith(
+        { ttfaMs: 1010, heardFrom: "answerStarted", recentHearing: [hearingTurn()] },
+        [trace],
+      );
+      expect(text()).not.toContain(secret);
+      expect(text()).not.toContain(reply);
+      expect(root.querySelector('[data-metric="ttfa"]')?.textContent).not.toContain("410");
+    });
+  });
+
   it("mounts Turn X-Ray diagnostics strip and fail-closed Run Doctor Fix enhancement in #doctor-status-root", async () => {
     activeSandbox = createHappyDomSandbox();
     const xrayRoot = activeSandbox.window.document.createElement("div");
