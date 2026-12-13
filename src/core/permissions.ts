@@ -15,6 +15,7 @@ import { operateVerdict } from "./operateRules.ts";
 import type { Backup, Machine } from "./fleet.ts";
 import { remoteChangesSomething, remoteVerdict, shown } from "./fleetRules.ts";
 import { compareText } from "./textDiff.ts";
+import { parseWatchUntil } from "./watchDeadline.ts";
 import {
   describeWake,
   planMission,
@@ -2001,6 +2002,12 @@ async function evaluateRuleVerdict(
     case TOOLS.watchBuild: {
       // Only the question being asked now may stand for this call.
       if (typeof input === "object" && input !== null) settledWatches.delete(input);
+      // An end that cannot be read is refused by the tool: no folder is put to the user for it.
+      const until =
+        typeof input === "object" && input !== null ? (input as { until?: unknown }).until : "";
+      if (typeof until === "string" && until.trim() !== "") {
+        if (!parseWatchUntil(until.trim(), new Date()).ok) return { decision: "allow" };
+      }
       const preview = await context.buildWatchPreview?.(input);
       if (preview?.kind !== "ready" || (!preview.needsApproval && !preview.needsUbtApproval)) {
         return { decision: "allow" };

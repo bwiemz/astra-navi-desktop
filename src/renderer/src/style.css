@@ -1,30 +1,21 @@
-@import "@fontsource/m-plus-rounded-1c/latin-500.css";
-@import "@fontsource/m-plus-rounded-1c/latin-800.css";
+@import "./theme.css";
 
 /*
-  A comic speech balloon: paper white, one ink colour for every outline, and a hard
-  offset shadow instead of a soft one, so it stays readable on any wallpaper.
+  Her window: a hologram she projects. What she says appears on a panel of deep-space
+  glass framed by corner brackets, with a beam down to her; the brackets and the beam
+  take the colour of her mood. Under her feet, a glowing orbit ring is the stand that
+  drags the window. Every other control is quiet glass, so the panel is what you see.
 */
 :root {
-  --paper: #fffdf6;
-  --ink: #1b1f3b;
-  --blush: #ff6fa3;
-  --sky: #59c8f5;
-  --lemon: #ffe27a;
-  --ink-soft: #5c6187;
-  --outline: 2.5px solid var(--ink);
-  --drop: 4px 4px 0 var(--ink);
   --stage-width: 280px;
   --stage-height: 430px;
-  /* Her mood, as one block of colour peeking out behind the balloon. None when neutral. */
-  --mood: transparent;
-  --mood-edge: transparent;
-  --dots: radial-gradient(rgb(27 31 59 / 8%) 1px, transparent 1.4px);
-  font-family: "M PLUS Rounded 1c", "Noto Sans CJK JP", "Noto Sans", system-ui, sans-serif;
+  /* Her mood, as the colour of the panel's frame and beam. Cyan when neutral. */
+  --mood-line: var(--holo);
+  font-family: var(--font-body);
   font-weight: 500;
   font-size: 14.5px;
   line-height: 1.5;
-  color: var(--ink);
+  color: var(--starlight);
 }
 
 * {
@@ -59,28 +50,25 @@ body {
 }
 
 body[data-mood="happy"] {
-  --mood: var(--lemon);
+  --mood-line: #ffd36b;
 }
 body[data-mood="excited"] {
-  --mood: var(--blush);
+  --mood-line: var(--aurora);
 }
 body[data-mood="thinking"] {
-  --mood: var(--sky);
+  --mood-line: #7fb6ff;
 }
 body[data-mood="surprised"] {
-  --mood: #c9b8ff;
+  --mood-line: #c4a8ff;
 }
 body[data-mood="worried"] {
-  --mood: #ffc2a1;
+  --mood-line: #ffad8a;
 }
 body[data-mood="smug"] {
-  --mood: #a6ecc4;
+  --mood-line: #7ff0c0;
 }
 body[data-mood="sad"] {
-  --mood: #b9c4e8;
-}
-body:not([data-mood="neutral"]) {
-  --mood-edge: var(--ink);
+  --mood-line: #93a6d6;
 }
 
 /* ---------- the character ---------- */
@@ -111,19 +99,46 @@ body:not([data-mood="neutral"]) {
   background: transparent;
 }
 
-/* The stand under her feet: the one part of the window that drags it around. */
+/* The orbit ring under her feet: the one part of the window that drags it around. */
 .grip {
   position: absolute;
   right: calc(var(--stage-width) / 2 - 66px);
   bottom: 6px;
   width: 132px;
   height: 20px;
-  border: var(--outline);
+  border: 1.5px solid rgb(98 227 255 / 80%);
   border-radius: 50%;
-  background: var(--paper);
-  box-shadow: 0 3px 0 var(--ink);
-  opacity: 0.85;
+  /* A dark core and outline keep the ring visible on a bright wallpaper too. */
+  background: radial-gradient(
+    ellipse at center,
+    rgb(98 227 255 / 34%),
+    rgb(7 18 37 / 55%) 62%,
+    rgb(7 18 37 / 40%)
+  );
+  box-shadow:
+    0 0 0 1px rgb(3 19 31 / 55%),
+    0 0 14px rgb(98 227 255 / 38%),
+    inset 0 0 8px rgb(98 227 255 / 32%);
+  opacity: 0.92;
+  cursor: grab;
   -webkit-app-region: drag;
+}
+
+/* A second, inner orbit. */
+.grip::before {
+  content: "";
+  position: absolute;
+  inset: 4px 20px;
+  border: 1px solid rgb(98 227 255 / 48%);
+  border-radius: 50%;
+}
+
+.grip:hover {
+  opacity: 1;
+  box-shadow:
+    0 0 0 1px rgb(3 19 31 / 55%),
+    0 0 20px rgb(98 227 255 / 55%),
+    inset 0 0 10px rgb(98 227 255 / 40%);
 }
 
 /* Shown until a character model has been imported. Deliberately not a likeness of anyone. */
@@ -143,34 +158,43 @@ body:not([data-mood="neutral"]) {
 /* First run: what to do is said right where she will stand. */
 .first-run {
   width: 236px;
-  padding: 12px 14px 14px;
-  border: var(--outline);
-  border-radius: 16px;
-  background: var(--paper);
-  box-shadow: var(--drop);
+  padding: 13px 15px 15px;
+  border: 1px solid var(--edge);
+  border-radius: 12px;
+  background: var(--void-glass);
+  box-shadow: var(--lift);
   text-align: center;
   pointer-events: auto;
 }
 
 .first-run-title {
   margin: 0 0 4px;
-  font-weight: 800;
-  font-size: 1.08em;
+  font-family: var(--font-display);
+  font-weight: 700;
+  font-size: 1.12em;
 }
 
 .first-run-words {
-  margin: 0 0 10px;
+  margin: 0 0 11px;
   font-size: 0.9em;
-  color: var(--ink-soft);
+  color: var(--nebula);
 }
 
+/* A small hologram orb stands in for her until there is a model. */
 .stand-in-body {
   width: 132px;
   height: 132px;
-  border: var(--outline);
+  border: 1.5px solid rgb(98 227 255 / 70%);
   border-radius: 46% 46% 42% 42%;
-  background: var(--blush);
-  box-shadow: var(--drop);
+  background: radial-gradient(
+    circle at 50% 38%,
+    rgb(142 235 255 / 55%),
+    rgb(98 227 255 / 18%) 58%,
+    rgb(98 227 255 / 6%)
+  );
+  box-shadow:
+    0 0 26px rgb(98 227 255 / 40%),
+    inset 0 0 18px rgb(98 227 255 / 35%);
   display: flex;
   justify-content: center;
   align-items: center;
@@ -182,7 +206,8 @@ body:not([data-mood="neutral"]) {
   width: 14px;
   height: 22px;
   border-radius: 50%;
-  background: var(--ink);
+  background: var(--starlight);
+  box-shadow: 0 0 8px rgb(234 246 255 / 70%);
   animation: blink 4.6s infinite;
 }
 
@@ -213,12 +238,17 @@ body:not([data-mood="neutral"]) {
   display: grid;
   place-items: center;
   padding: 0;
-  border: var(--outline);
+  border: 1px solid var(--edge);
   border-radius: 50%;
-  background: var(--paper);
-  color: var(--ink);
-  box-shadow: 2px 2px 0 var(--ink);
+  background: var(--void-glass);
+  color: var(--starlight);
+  box-shadow: var(--lift-small);
   cursor: pointer;
+  transition:
+    border-color 0.12s,
+    color 0.12s,
+    background 0.12s,
+    box-shadow 0.12s;
 }
 
 /* The microphone: off, listening, and hearing you are three clearly different looks. */
@@ -230,12 +260,17 @@ body:not([data-mood="neutral"]) {
   right: 10px;
 }
 
-.log-toggle:hover {
-  background: var(--lemon);
+.log-toggle:hover,
+.mic:hover {
+  border-color: var(--holo);
+  color: var(--holo);
 }
 
 .log-toggle[aria-pressed="true"] {
-  background: var(--sky);
+  border-color: var(--holo);
+  background: var(--hull);
+  color: var(--holo);
+  box-shadow: var(--lift-small), var(--glow);
 }
 
 /* What she is taking in right now, stacked above the microphone. Nothing is drawn for
@@ -256,24 +291,27 @@ body:not([data-mood="neutral"]) {
   display: grid;
   place-items: center;
   padding: 0;
-  border: 2px solid var(--ink);
+  border: 1px solid var(--edge);
   border-radius: 50%;
-  background: var(--paper);
-  color: var(--ink);
-  box-shadow: 1.5px 1.5px 0 var(--ink);
+  background: var(--void-glass);
+  color: var(--holo);
+  box-shadow: var(--lift-small);
   cursor: pointer;
 }
 
 .badge:hover {
-  background: var(--lemon);
+  border-color: var(--holo);
+  background: var(--hull);
 }
 
 .badge[data-kind="hands-off"] {
-  background: #ffc2cf;
+  border-color: rgb(255 107 139 / 60%);
+  color: var(--flare);
 }
 
 .badge[data-kind="asleep"] {
-  background: #dfe3f7;
+  border-color: var(--hull-line);
+  color: var(--nebula-dim);
 }
 
 .badge-count {
@@ -286,32 +324,34 @@ body:not([data-mood="neutral"]) {
   display: grid;
   place-items: center;
   border-radius: 7px;
-  background: var(--ink);
-  color: var(--paper);
+  background: var(--aurora);
+  color: var(--holo-ink);
+  font-family: var(--font-display);
   font-size: 9px;
-  font-weight: 800;
+  font-weight: 700;
   line-height: 1;
 }
 
-.mic:hover {
-  background: var(--lemon);
-}
-
 .mic[data-state="starting"] {
-  background: var(--lemon);
+  border-color: var(--beacon);
+  color: var(--beacon);
   animation: mic-wait 1s ease-in-out infinite;
 }
 
 .mic[data-state="listening"],
 .mic[data-state="transcribing"] {
-  background: var(--blush);
+  border-color: var(--aurora);
+  background: var(--hull);
+  color: var(--aurora);
 }
 
 .mic[data-state="hearing"] {
-  background: var(--blush);
+  border-color: var(--aurora);
+  background: var(--hull);
+  color: var(--aurora);
   box-shadow:
-    2px 2px 0 var(--ink),
-    0 0 0 5px rgb(255 111 163 / 45%);
+    0 0 0 5px rgb(255 138 194 / 28%),
+    0 0 18px rgb(255 138 194 / 55%);
 }
 
 @keyframes mic-wait {
@@ -322,6 +362,7 @@ body:not([data-mood="neutral"]) {
 
 /* ---------- the speech balloon ---------- */
 
+/* Her projected panel. It appears with a short rise when she starts to speak. */
 .balloon {
   position: absolute;
   right: 20px;
@@ -331,30 +372,61 @@ body:not([data-mood="neutral"]) {
   max-height: calc(100vh - var(--stage-height) - 4px);
   display: flex;
   flex-direction: column;
-  background: var(--paper);
-  border: var(--outline);
-  border-radius: 20px;
-  /* The ink shadow, then her mood as a second block behind it, itself edged in ink. */
+  background: linear-gradient(180deg, rgb(98 227 255 / 8%), transparent 42%), var(--void-glass);
+  border: 1px solid var(--edge);
+  border-radius: 6px;
+  /* The lift, then her mood as a line along the top edge. */
   box-shadow:
-    var(--drop),
-    8px 8px 0 var(--mood),
-    8px 8px 0 2.5px var(--mood-edge);
+    var(--lift),
+    inset 0 2px 0 var(--mood-line);
   user-select: text;
+  transform-origin: 70% 100%;
+  animation: project-in 0.24s var(--ease-out);
 }
 
-/* The tail: a square turned on its corner, with only its two lower edges inked. */
+/* Corner brackets, just outside the glass, in her mood's colour. */
+.balloon::before {
+  content: "";
+  position: absolute;
+  inset: -5px;
+  pointer-events: none;
+  background:
+    linear-gradient(var(--mood-line), var(--mood-line)) top left / 16px 2px,
+    linear-gradient(var(--mood-line), var(--mood-line)) top left / 2px 16px,
+    linear-gradient(var(--mood-line), var(--mood-line)) top right / 16px 2px,
+    linear-gradient(var(--mood-line), var(--mood-line)) top right / 2px 16px,
+    linear-gradient(var(--mood-line), var(--mood-line)) bottom left / 16px 2px,
+    linear-gradient(var(--mood-line), var(--mood-line)) bottom left / 2px 16px,
+    linear-gradient(var(--mood-line), var(--mood-line)) bottom right / 16px 2px,
+    linear-gradient(var(--mood-line), var(--mood-line)) bottom right / 2px 16px;
+  background-repeat: no-repeat;
+  filter: drop-shadow(0 0 3px var(--mood-line));
+}
+
+/* The beam: a fading line from the panel down towards her head, ending in a point of light. */
 .balloon::after {
   content: "";
   position: absolute;
-  right: 114px;
-  bottom: -11px;
-  width: 18px;
-  height: 18px;
-  background: var(--paper);
-  border-right: var(--outline);
-  border-bottom: var(--outline);
-  transform: rotate(45deg);
-  box-shadow: 4px 4px 0 -1px var(--ink);
+  right: 118px;
+  bottom: -19px;
+  width: 10px;
+  height: 19px;
+  pointer-events: none;
+  background:
+    radial-gradient(circle at 50% calc(100% - 4px), var(--mood-line) 0 2.5px, transparent 3.5px),
+    linear-gradient(var(--mood-line), rgb(98 227 255 / 0%)) 50% 0 / 2px calc(100% - 6px) no-repeat;
+  filter: drop-shadow(0 0 4px var(--mood-line));
+}
+
+@keyframes project-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
 }
 
 /* What she is saying and doing right now. It sits in the balloon, or at the foot of the
@@ -371,12 +443,12 @@ body:not([data-mood="neutral"]) {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
-  /* The margin keeps the scrollbar clear of the balloon's rounded corner. */
+  /* The margin keeps the scrollbar clear of the balloon's edge. */
   margin: 8px 4px 0 0;
-  padding: 6px 10px 12px 16px;
+  padding: 8px 12px 12px 16px;
 }
 
-/* One quiet scrollbar for everything that scrolls in her window: a thin ink pill, no arrows. */
+/* One quiet scrollbar for everything that scrolls in her window: a thin pill, no arrows. */
 .live-scroll::-webkit-scrollbar,
 .log-list::-webkit-scrollbar,
 .permission::-webkit-scrollbar,
@@ -394,7 +466,7 @@ body:not([data-mood="neutral"]) {
 .permission-note::-webkit-scrollbar-thumb,
 .ask-input::-webkit-scrollbar-thumb {
   border-radius: 4px;
-  background: rgb(92 97 135 / 55%);
+  background: rgb(156 184 218 / 32%);
 }
 
 .live-scroll::-webkit-scrollbar-thumb:hover,
@@ -402,7 +474,7 @@ body:not([data-mood="neutral"]) {
 .permission::-webkit-scrollbar-thumb:hover,
 .permission-detail::-webkit-scrollbar-thumb:hover,
 .permission-note::-webkit-scrollbar-thumb:hover {
-  background: var(--ink-soft);
+  background: var(--nebula);
 }
 
 .live-scroll:has(> :not([hidden]):not(:empty)) {
@@ -422,7 +494,7 @@ body:not([data-mood="neutral"]) {
   border: 0;
   border-radius: 50%;
   background: transparent;
-  color: var(--ink-soft);
+  color: var(--nebula);
   font: inherit;
   font-size: 18px;
   line-height: 1;
@@ -430,20 +502,20 @@ body:not([data-mood="neutral"]) {
 }
 
 .round-button:hover {
-  background: var(--lemon);
-  color: var(--ink);
+  background: var(--holo-soft);
+  color: var(--holo);
 }
 
-/* The balloon's close button rides its corner like a sticker, out of the way of the words. */
+/* The balloon's close button sits on its corner bracket, out of the way of the words. */
 .balloon-close {
   position: absolute;
   top: -11px;
   right: -11px;
   z-index: 1;
-  border: 2px solid var(--ink);
-  background: var(--paper);
-  color: var(--ink);
-  box-shadow: 1.5px 1.5px 0 var(--ink);
+  border: 1px solid var(--edge-strong);
+  background: var(--void);
+  color: var(--starlight);
+  box-shadow: var(--lift-small);
 }
 
 /* A question cannot be closed away, so the button is not offered while one is open. */
@@ -455,27 +527,27 @@ body:not([data-mood="neutral"]) {
 .heard {
   margin: 0 0 8px;
   padding-bottom: 7px;
-  border-bottom: 1.5px dashed var(--ink-soft);
-  color: var(--ink-soft);
+  border-bottom: 1px solid var(--hull-line);
+  color: var(--nebula);
   font-size: 0.9em;
   overflow-wrap: anywhere;
 }
 
 .heard::before {
   content: "You said: ";
+  color: var(--aurora);
 }
 
-/* In the conversation panel what was said is a caption box, as it will be in the list. */
+/* In the conversation panel what was said is a message of its own, as it will be in the list. */
 .log-live .heard {
   align-self: flex-end;
   max-width: 86%;
   margin: 0 0 10px;
   padding: 6px 11px 7px;
-  border: 2px solid var(--ink);
-  border-radius: 4px;
-  background: var(--lemon);
-  box-shadow: 2px 2px 0 var(--ink);
-  color: var(--ink);
+  border: 1px solid rgb(255 138 194 / 34%);
+  border-radius: 10px 10px 3px;
+  background: var(--aurora-soft);
+  color: var(--starlight);
   font-size: 1em;
   white-space: pre-wrap;
 }
@@ -507,7 +579,8 @@ body:not([data-mood="neutral"]) {
   height: 1em;
   margin-left: 2px;
   vertical-align: -0.12em;
-  background: var(--ink);
+  background: var(--holo);
+  box-shadow: 0 0 6px rgb(98 227 255 / 70%);
   animation: caret 1s steps(2, jump-none) infinite;
 }
 
@@ -521,12 +594,12 @@ body:not([data-mood="neutral"]) {
 .trail {
   margin: 10px 0 0;
   padding: 8px 0 0;
-  border-top: 1.5px dashed var(--ink-soft);
+  border-top: 1px solid var(--hull-line);
   list-style: none;
   display: flex;
   flex-direction: column;
   gap: 2px;
-  color: var(--ink-soft);
+  color: var(--nebula);
   font-size: 0.86em;
 }
 
@@ -547,37 +620,39 @@ body:not([data-mood="neutral"]) {
   content: "✓";
   flex: none;
   font-weight: 800;
-  color: var(--ink);
+  color: var(--signal);
 }
 
 .step[data-kind="refused"]::before {
   content: "✕";
-  color: #a3123f;
+  color: var(--flare);
 }
 
 .step-label {
   min-width: 0;
 }
 
-/* How a question ended. It is a mark the page draws, boxed in ink, so that words in a
-   step (which her tools and the model write) can never pass for it. */
+/* How a question ended. It is a mark the page draws, boxed, so that words in a step
+   (which her tools and the model write) can never pass for it. */
 .step-answer {
   flex: none;
   align-self: flex-start;
   margin-left: auto;
-  padding: 0 7px;
-  border: 1.5px solid var(--ink);
+  padding: 0 8px;
+  border: 1px solid var(--edge);
   border-radius: 999px;
-  background: var(--lemon);
-  color: var(--ink);
+  background: var(--hull);
+  color: var(--starlight);
+  font-family: var(--font-display);
   font-size: 0.92em;
-  font-weight: 800;
+  font-weight: 600;
   white-space: nowrap;
   user-select: none;
 }
 
 .step[data-kind="refused"] .step-answer {
-  background: #ffc2cf;
+  border-color: rgb(255 107 139 / 50%);
+  background: var(--flare-soft);
 }
 
 .reply p {
@@ -597,46 +672,56 @@ body:not([data-mood="neutral"]) {
   padding-left: 1.25em;
 }
 
+.reply li::marker {
+  color: var(--holo);
+}
+
 .reply strong {
   font-weight: 800;
+  color: #ffffff;
 }
 
 .reply a {
   color: inherit;
   text-decoration: underline;
-  text-decoration-color: var(--blush);
+  text-decoration-color: var(--aurora);
   text-decoration-thickness: 2px;
   text-underline-offset: 2px;
   cursor: pointer;
+}
+
+.reply a:hover {
+  color: var(--aurora);
 }
 
 /* The site a link's words lead to, named beside them. */
 .link-host {
   /* The site's name keeps its own direction, whatever the words around it do. */
   unicode-bidi: isolate;
-  color: var(--ink-soft);
+  color: var(--nebula);
   font-size: 0.9em;
   overflow-wrap: anywhere;
 }
 
 .reply code,
 .permission-detail {
-  font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
+  font-family: var(--font-code);
   font-size: 0.86em;
 }
 
 .reply code {
   padding: 0.08em 0.36em;
-  border-radius: 6px;
-  background: #eef0fb;
+  border-radius: 5px;
+  background: var(--hull-hi);
+  color: var(--holo-hi);
 }
 
 .reply pre {
   margin: 0 0 0.6em;
   padding: 9px 11px;
-  border: 1.5px solid var(--ink);
-  border-radius: 10px;
-  background: #f4f5fd;
+  border: 1px solid var(--hull-line);
+  border-radius: 8px;
+  background: var(--void);
   overflow-x: auto;
   white-space: pre;
 }
@@ -644,20 +729,23 @@ body:not([data-mood="neutral"]) {
 .reply pre code {
   padding: 0;
   background: none;
+  color: var(--starlight);
 }
 
 /* When what she said and what actually happened do not match. */
 .caution {
   margin: 10px 0 0;
   padding: 8px 10px;
-  border: 2px solid var(--ink);
-  border-radius: 10px;
-  background: #ffc2cf;
+  border: 1px solid rgb(255 107 139 / 40%);
+  border-left: 3px solid var(--flare);
+  border-radius: 6px;
+  background: var(--flare-soft);
+  color: var(--starlight);
   font-size: 0.92em;
 }
 
 .reply.is-error {
-  color: #a3123f;
+  color: var(--flare);
 }
 
 /* ---------- what she is doing right now ---------- */
@@ -666,9 +754,9 @@ body:not([data-mood="neutral"]) {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 7px 10px 7px 14px;
-  border-top: 1.5px dashed var(--ink-soft);
-  color: var(--ink-soft);
+  padding: 7px 10px 7px 16px;
+  border-top: 1px solid var(--hull-line);
+  color: var(--nebula);
   font-size: 0.9em;
   user-select: none;
 }
@@ -690,7 +778,8 @@ body:not([data-mood="neutral"]) {
   width: 5px;
   height: 5px;
   border-radius: 50%;
-  background: var(--blush);
+  background: var(--aurora);
+  box-shadow: 0 0 5px rgb(255 138 194 / 70%);
   animation: hop 1s ease-in-out infinite;
 }
 
@@ -712,18 +801,20 @@ body:not([data-mood="neutral"]) {
 }
 
 .activity-stop {
-  border: 0;
-  padding: 2px 8px;
+  border: 1px solid transparent;
+  padding: 2px 9px;
   border-radius: 999px;
   background: transparent;
-  color: var(--ink);
+  color: var(--starlight);
   font: inherit;
-  font-weight: 800;
+  font-family: var(--font-display);
+  font-weight: 600;
   cursor: pointer;
 }
 
 .activity-stop:hover {
-  background: var(--lemon);
+  border-color: rgb(255 107 139 / 50%);
+  background: var(--flare-soft);
 }
 
 /* ---------- asking before she changes something ---------- */
@@ -731,17 +822,19 @@ body:not([data-mood="neutral"]) {
 /* Never inside the scrolling part, and never taller than the room there is: the command
    and the reason each scroll inside a box of their own, so the three buttons are always
    in the window. Where even that is too much (a very short screen), the card itself
-   scrolls and the buttons stay pinned to its foot. */
+   scrolls and the buttons stay pinned to its foot. The amber rail says: this waits on you. */
 .permission {
   flex: 0 1 auto;
   min-height: 0;
   display: flex;
   flex-direction: column;
   margin: 0 12px 12px;
-  padding: 11px 12px 0;
-  border: var(--outline);
-  border-radius: 14px;
-  background: var(--lemon);
+  padding: 11px 12px 0 14px;
+  border: 1px solid rgb(255 194 102 / 34%);
+  border-left: 3px solid var(--beacon);
+  border-radius: 6px;
+  /* Solid, so the sticky buttons below can hide what scrolls beneath them. */
+  background: #1b2943;
   overflow-y: auto;
   overscroll-behavior: contain;
 }
@@ -751,7 +844,9 @@ body:not([data-mood="neutral"]) {
 }
 
 .permission.is-sensitive {
-  background: #ffc2cf;
+  border-color: rgb(255 107 139 / 40%);
+  border-left-color: var(--flare);
+  background: #22223f;
 }
 
 .permission-head {
@@ -759,22 +854,26 @@ body:not([data-mood="neutral"]) {
   align-items: baseline;
   justify-content: space-between;
   gap: 10px;
-  margin: 0 0 6px;
+  margin: 0 0 7px;
 }
 
 .permission-title {
-  font-weight: 800;
+  font-family: var(--font-display);
+  font-size: 1.05em;
+  font-weight: 700;
 }
 
 /* A request that reaches passwords, keys or sign-in data says so in words, not only in colour. */
 .permission-flag {
   flex: none;
   padding: 1px 8px;
-  border: 2px solid var(--ink);
+  border: 1px solid rgb(255 107 139 / 60%);
   border-radius: 999px;
-  background: var(--paper);
+  background: var(--flare-soft);
+  color: #ffd0da;
+  font-family: var(--font-display);
   font-size: 0.8em;
-  font-weight: 800;
+  font-weight: 600;
 }
 
 .permission .permission-detail {
@@ -785,9 +884,10 @@ body:not([data-mood="neutral"]) {
   padding: 7px 9px;
   max-height: 132px;
   overflow: auto;
-  border: 1.5px solid var(--ink);
-  border-radius: 8px;
-  background: var(--paper);
+  border: 1px solid var(--hull-line);
+  border-radius: 6px;
+  background: var(--void);
+  color: var(--starlight);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -799,8 +899,9 @@ body:not([data-mood="neutral"]) {
   flex: 0 3 auto;
   min-height: 3em;
   max-height: 6.4em;
-  margin: 6px 0 0;
+  margin: 7px 0 0;
   overflow-y: auto;
+  color: var(--nebula);
   font-size: 0.9em;
   white-space: pre-line;
   overflow-wrap: anywhere;
@@ -812,13 +913,14 @@ body:not([data-mood="neutral"]) {
 
 .permission-detail:focus-visible,
 .permission-note:focus-visible {
-  outline: 2px solid var(--ink);
+  outline: 2px solid var(--holo);
   outline-offset: 1px;
 }
 
 /* Says in words that a box holds more than it shows. */
 .permission-more {
   margin: 2px 0 0;
+  color: var(--beacon);
   font-size: 0.8em;
   font-weight: 800;
   user-select: none;
@@ -835,7 +937,7 @@ body:not([data-mood="neutral"]) {
   gap: 7px;
   /* The card's own colour, so what scrolls under the buttons does not show through. */
   margin: 0 -4px;
-  padding: 9px 4px 12px;
+  padding: 10px 4px 12px;
   background: inherit;
 }
 
@@ -865,10 +967,10 @@ body:not([data-mood="neutral"]) {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  background: var(--paper);
-  border: var(--outline);
-  border-radius: 18px;
-  box-shadow: var(--drop);
+  background: var(--void-glass);
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+  box-shadow: var(--lift);
   user-select: text;
 }
 
@@ -885,19 +987,20 @@ body[data-fixed="true"] .log {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 9px 10px 8px 16px;
-  border-bottom: var(--outline);
-  background: var(--sky);
+  padding: 10px 10px 9px 16px;
+  border-bottom: 1px solid var(--hull-line);
+  background: linear-gradient(90deg, rgb(98 227 255 / 12%), transparent 70%);
 }
 
 .log-title {
   margin: 0;
-  font-size: 1.02em;
-  font-weight: 800;
+  font-family: var(--font-display);
+  font-size: 1.05em;
+  font-weight: 700;
 }
 
 .log-head .round-button {
-  color: var(--ink);
+  color: var(--starlight);
 }
 
 .log-list {
@@ -910,8 +1013,7 @@ body[data-fixed="true"] .log {
   display: flex;
   flex-direction: column;
   gap: 9px;
-  background-image: var(--dots);
-  background-size: 11px 11px;
+  background: var(--starfield);
 }
 
 .log-list:empty {
@@ -922,10 +1024,9 @@ body[data-fixed="true"] .log {
   flex: 1 1 auto;
   margin: 0;
   padding: 28px 22px;
-  color: var(--ink-soft);
+  color: var(--nebula);
   text-align: center;
-  background-image: var(--dots);
-  background-size: 11px 11px;
+  background: var(--starfield);
 }
 
 .log-list:not(:empty) + .log-empty {
@@ -937,22 +1038,23 @@ body[data-fixed="true"] .log {
   align-self: center;
   margin: 4px 0 2px;
   padding: 1px 12px;
+  border: 1px solid var(--hull-line);
   border-radius: 999px;
-  background: var(--paper);
-  color: var(--ink-soft);
+  background: var(--void);
+  color: var(--nebula);
+  font-family: var(--font-display);
   font-size: 0.8em;
-  font-weight: 800;
+  font-weight: 600;
 }
 
-/* What Captain said: a caption box, squared off, where her words are rounded. */
+/* What Captain said: on the right, in her pink, squared at the corner nearest them. */
 .log-said {
   align-self: flex-end;
   max-width: 86%;
   padding: 6px 11px 7px;
-  border: 2px solid var(--ink);
-  border-radius: 4px;
-  background: var(--lemon);
-  box-shadow: 2px 2px 0 var(--ink);
+  border: 1px solid rgb(255 138 194 / 34%);
+  border-radius: 10px 10px 3px;
+  background: var(--aurora-soft);
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
@@ -960,25 +1062,26 @@ body[data-fixed="true"] .log {
 /* Which of the user's devices it came from. */
 .log-from {
   display: block;
-  color: var(--ink-soft);
+  color: var(--aurora);
+  font-family: var(--font-display);
   font-size: 0.8em;
-  font-weight: 800;
+  font-weight: 600;
 }
 
 /* Something about an exchange that is neither side's words. */
 .log-note {
   align-self: flex-start;
   padding: 0 0 0 8px;
-  color: var(--ink-soft);
+  color: var(--nebula);
   font-size: 0.84em;
 }
 
 .log-said.is-event {
-  background: var(--paper);
-  color: var(--ink-soft);
-  font-size: 0.88em;
-  box-shadow: none;
   border-style: dashed;
+  border-color: var(--hull-line);
+  background: transparent;
+  color: var(--nebula);
+  font-size: 0.88em;
 }
 
 .log-steps {
@@ -990,18 +1093,18 @@ body[data-fixed="true"] .log {
   display: flex;
   flex-direction: column;
   gap: 1px;
-  color: var(--ink-soft);
+  color: var(--nebula);
   font-size: 0.84em;
 }
 
+/* What she said: on the left, cyan-edged glass, squared at the corner nearest her. */
 .log-her {
   align-self: flex-start;
   max-width: 94%;
   padding: 9px 13px 6px;
-  border: 2px solid var(--ink);
-  border-radius: 16px 16px 16px 4px;
-  background: var(--paper);
-  box-shadow: 2px 2px 0 var(--ink);
+  border: 1px solid var(--edge);
+  border-radius: 10px 10px 10px 3px;
+  background: var(--hull);
 }
 
 .log-her .caution {
@@ -1013,7 +1116,7 @@ body[data-fixed="true"] .log {
   align-items: center;
   gap: 4px;
   margin-top: 4px;
-  color: var(--ink-soft);
+  color: var(--nebula-dim);
   font-size: 0.78em;
   user-select: none;
 }
@@ -1023,19 +1126,20 @@ body[data-fixed="true"] .log {
 }
 
 .copy {
-  padding: 0 7px;
+  padding: 0 8px;
   border: 0;
   border-radius: 999px;
   background: transparent;
-  color: var(--ink-soft);
+  color: var(--nebula);
   font: inherit;
-  font-weight: 800;
+  font-family: var(--font-display);
+  font-weight: 600;
   cursor: pointer;
 }
 
 .copy:hover {
-  background: var(--lemon);
-  color: var(--ink);
+  background: var(--holo-soft);
+  color: var(--holo);
 }
 
 .log-live {
@@ -1043,8 +1147,8 @@ body[data-fixed="true"] .log {
   max-height: 48%;
   display: flex;
   flex-direction: column;
-  border-top: var(--outline);
-  background: var(--paper);
+  border-top: 1px solid var(--edge);
+  background: var(--void);
 }
 
 /* A question needs its room more than the list above it does: while one is up, what is
@@ -1092,7 +1196,7 @@ body[data-fixed="true"] .log:has(.permission:not([hidden])) .log-empty {
 .log-ask {
   flex: none;
   padding: 9px 10px 10px;
-  border-top: 1.5px dashed var(--ink-soft);
+  border-top: 1px solid var(--hull-line);
 }
 
 .log-live:not([hidden]) + .log-ask {
@@ -1103,29 +1207,40 @@ body[data-fixed="true"] .log:has(.permission:not([hidden])) .log-empty {
 /* ---------- buttons and the message box ---------- */
 
 .button {
-  padding: 5px 12px;
-  border: 2px solid var(--ink);
-  border-radius: 999px;
-  background: var(--paper);
-  color: var(--ink);
+  padding: 5px 13px;
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  background: var(--hull);
+  color: var(--starlight);
   font: inherit;
-  font-weight: 800;
+  font-family: var(--font-display);
+  font-weight: 600;
   cursor: pointer;
-  box-shadow: 2px 2px 0 var(--ink);
+  transition:
+    background 0.12s,
+    border-color 0.12s,
+    box-shadow 0.12s;
 }
 
 .button:hover {
-  transform: translate(-1px, -1px);
-  box-shadow: 3px 3px 0 var(--ink);
+  border-color: var(--edge-strong);
+  background: var(--hull-hi);
 }
 
 .button:active {
-  transform: translate(2px, 2px);
-  box-shadow: none;
+  transform: translateY(1px);
 }
 
 .button-primary {
-  background: var(--blush);
+  border-color: var(--holo);
+  background: var(--holo);
+  color: var(--holo-ink);
+}
+
+.button-primary:hover {
+  border-color: var(--holo-hi);
+  background: var(--holo-hi);
+  box-shadow: var(--glow);
 }
 
 /* The message box. It floats over the stand at her feet, or sits at the foot of the
@@ -1150,14 +1265,18 @@ body[data-fixed="true"] .log:has(.permission:not([hidden])) .log-empty {
   align-items: flex-end;
   gap: 8px;
   padding: 6px 6px 6px 16px;
-  background: var(--paper);
-  border: var(--outline);
-  border-radius: 22px;
-  box-shadow: var(--drop);
+  background: var(--void-glass);
+  border: 1px solid var(--edge);
+  border-radius: 12px;
+  box-shadow: var(--lift);
+  transition:
+    border-color 0.12s,
+    box-shadow 0.12s;
 }
 
 .log-ask .ask-row {
-  box-shadow: 2px 2px 0 var(--ink);
+  background: var(--hull);
+  box-shadow: none;
 }
 
 .ask-input {
@@ -1170,25 +1289,24 @@ body[data-fixed="true"] .log:has(.permission:not([hidden])) .log-empty {
   resize: none;
   overflow-y: auto;
   background: transparent;
-  color: var(--ink);
+  color: var(--starlight);
+  caret-color: var(--holo);
   font: inherit;
 }
 
 .ask-input::placeholder {
-  color: var(--ink-soft);
+  color: var(--nebula-dim);
 }
 
 .ask-row:focus-within {
-  border-color: var(--ink);
+  border-color: var(--holo);
   box-shadow:
-    var(--drop),
-    0 0 0 3px var(--sky);
+    var(--lift),
+    0 0 0 3px rgb(98 227 255 / 20%);
 }
 
 .log-ask .ask-row:focus-within {
-  box-shadow:
-    2px 2px 0 var(--ink),
-    0 0 0 3px var(--sky);
+  box-shadow: 0 0 0 3px rgb(98 227 255 / 20%);
 }
 
 .ask-send {
@@ -1196,9 +1314,7 @@ body[data-fixed="true"] .log:has(.permission:not([hidden])) .log-empty {
 }
 
 .ask-send:hover {
-  transform: none;
-  box-shadow: none;
-  background: #ff86b2;
+  box-shadow: var(--glow);
 }
 
 /* A few things she really does, offered while the box is empty. */
@@ -1215,20 +1331,23 @@ body[data-fixed="true"] .log:has(.permission:not([hidden])) .log-empty {
 }
 
 .chip {
-  padding: 3px 11px;
-  border: 2px solid var(--ink);
+  padding: 3px 12px;
+  border: 1px solid var(--edge);
   border-radius: 999px;
-  background: var(--paper);
-  color: var(--ink);
+  background: var(--void-glass);
+  color: var(--starlight);
   font: inherit;
   font-size: 0.88em;
-  font-weight: 800;
   cursor: pointer;
-  box-shadow: 2px 2px 0 var(--ink);
+  box-shadow: var(--lift-small);
+  transition:
+    border-color 0.12s,
+    color 0.12s;
 }
 
 .chip:hover {
-  background: var(--lemon);
+  border-color: var(--holo);
+  color: var(--holo);
 }
 
 /* A file held over the window: the whole window says it can be dropped. */
@@ -1238,10 +1357,12 @@ body[data-dropping="true"] .stage-wrap::after {
   inset: 14px;
   display: grid;
   place-items: center;
-  border: 3px dashed var(--ink);
-  border-radius: 18px;
-  background: rgb(255 226 122 / 82%);
-  font-weight: 800;
+  border: 2px dashed var(--holo);
+  border-radius: 14px;
+  background: rgb(7 18 37 / 86%);
+  color: var(--holo);
+  font-family: var(--font-display);
+  font-weight: 700;
   text-align: center;
   pointer-events: none;
 }
@@ -1249,16 +1370,18 @@ body[data-dropping="true"] .stage-wrap::after {
 button:focus-visible,
 a:focus-visible,
 .permission-detail:focus-visible {
-  outline: 3px solid var(--sky);
+  outline: 2px solid var(--holo);
   outline-offset: 2px;
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .balloon,
   .stand-in-body,
   .stand-in-body span,
   .activity-dots i,
   .reply.is-streaming > :last-child::after,
-  .mic[data-state="starting"] {
+  .mic[data-state="starting"],
+  .status-pill[data-kind="thinking"] .status-dot {
     animation: none;
   }
   .button:hover,
@@ -1332,47 +1455,55 @@ body[data-click-through="true"] .controls-island:focus-within {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  padding: 2px 5px;
-  border: 1.5px solid var(--ink);
+  padding: 2px 7px;
+  border: 1px solid var(--edge);
   border-radius: 999px;
-  background: var(--paper);
-  color: var(--ink);
+  background: var(--void-glass);
+  color: var(--starlight);
   font: inherit;
-  font-size: 10px;
-  font-weight: 800;
+  font-family: var(--font-display);
+  font-size: 10.5px;
+  font-weight: 600;
   line-height: 1.25;
   cursor: pointer;
-  box-shadow: 1.5px 1.5px 0 var(--ink);
 }
 
 .ci-pill:hover:not(:disabled) {
-  background: var(--lemon);
+  border-color: var(--holo);
+  color: var(--holo);
 }
 
 .ci-pill[aria-pressed="true"] {
-  background: var(--sky);
+  border-color: var(--holo);
+  background: var(--hull);
+  color: var(--holo);
 }
 
 .ci-pill[data-lighting-mood="warm"] {
-  background: var(--lemon);
+  border-color: rgb(255 194 102 / 60%);
+  color: var(--beacon);
 }
 
 .ci-pill[data-lighting-mood="hologram"] {
-  background: #ccf4ff;
+  border-color: var(--holo);
+  color: var(--holo);
+  box-shadow: 0 0 8px rgb(98 227 255 / 35%);
 }
 
 .ci-pill[data-lighting-mood="focus"] {
-  background: #dfe3f7;
+  border-color: var(--hull-line);
+  color: var(--nebula);
 }
 
 .ci-pill[data-blocked="true"] {
-  background: #ffe0ea;
+  border-color: rgb(255 107 139 / 45%);
+  color: var(--flare);
   opacity: 0.85;
 }
 
 .ci-pill:disabled {
   cursor: default;
-  opacity: 0.65;
+  opacity: 0.6;
 }
 
 .mini-toolbar {
@@ -1380,10 +1511,10 @@ body[data-click-through="true"] .controls-island:focus-within {
   align-items: center;
   gap: 5px;
   padding: 4px 7px;
-  border: 2px solid var(--ink);
+  border: 1px solid var(--edge);
   border-radius: 999px;
-  background: var(--paper);
-  box-shadow: 2px 2px 0 var(--ink);
+  background: var(--void-glass);
+  box-shadow: var(--lift-small);
 }
 
 .mini-tb-btn {
@@ -1392,31 +1523,40 @@ body[data-click-through="true"] .controls-island:focus-within {
   display: grid;
   place-items: center;
   padding: 0;
-  border: 1.5px solid var(--ink);
+  border: 1px solid var(--hull-line);
   border-radius: 50%;
-  background: var(--paper);
-  color: var(--ink);
+  background: transparent;
+  color: var(--nebula);
   cursor: pointer;
 }
 
 .mini-tb-btn:hover {
-  background: var(--lemon);
+  border-color: var(--holo);
+  color: var(--holo);
 }
 
 .mini-tb-btn[aria-pressed="true"] {
-  background: var(--blush);
+  border-color: var(--aurora);
+  background: var(--aurora-soft);
+  color: var(--aurora);
 }
 
 #tb-quiet-tuck[aria-pressed="true"] {
-  background: #dfe3f7;
+  border-color: var(--nebula);
+  background: rgb(156 184 218 / 16%);
+  color: var(--starlight);
 }
 
 #tb-click-through[aria-pressed="true"] {
-  background: var(--sky);
+  border-color: var(--holo);
+  background: var(--holo-soft);
+  color: var(--holo);
 }
 
 #tb-hands-off[aria-pressed="true"] {
-  background: #ffb0c2;
+  border-color: var(--flare);
+  background: var(--flare-soft);
+  color: var(--flare);
 }
 
 .framing-controls {
@@ -1425,20 +1565,22 @@ body[data-click-through="true"] .controls-island:focus-within {
 }
 
 .framing-btn {
-  padding: 2px 8px;
-  border: 1.5px solid var(--ink);
+  padding: 2px 9px;
+  border: 1px solid var(--edge);
   border-radius: 999px;
-  background: var(--paper);
-  color: var(--ink);
+  background: var(--void-glass);
+  color: var(--starlight);
   font: inherit;
+  font-family: var(--font-display);
   font-size: 11px;
-  font-weight: 800;
+  font-weight: 600;
   cursor: pointer;
-  box-shadow: 1.5px 1.5px 0 var(--ink);
 }
 
-.framing-btn:hover {
-  background: var(--lemon);
+.framing-btn:hover,
+.framing-btn[aria-expanded="true"] {
+  border-color: var(--holo);
+  color: var(--holo);
 }
 
 .framing-popover {
@@ -1449,15 +1591,16 @@ body[data-click-through="true"] .controls-island:focus-within {
   transform: translateX(-50%);
   z-index: 6;
   width: 210px;
-  padding: 9px 11px;
-  border: var(--outline);
-  border-radius: 12px;
-  background: var(--paper);
-  box-shadow: var(--drop);
+  padding: 10px 12px;
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+  background: var(--void-glass);
+  box-shadow: var(--lift);
   display: grid;
   gap: 7px;
+  font-family: var(--font-display);
   font-size: 12px;
-  font-weight: 800;
+  font-weight: 600;
 }
 
 .framing-slider {
@@ -1469,19 +1612,25 @@ body[data-click-through="true"] .controls-island:focus-within {
 
 .framing-slider input[type="range"] {
   width: 100%;
-  accent-color: var(--blush);
+  accent-color: var(--holo);
 }
 
 .framing-reset {
-  padding: 3px 8px;
-  border: 1.5px solid var(--ink);
+  padding: 3px 9px;
+  border: 1px solid var(--edge);
   border-radius: 999px;
-  background: var(--lemon);
-  color: var(--ink);
+  background: var(--hull);
+  color: var(--starlight);
   font: inherit;
+  font-family: var(--font-display);
   font-size: 11.5px;
-  font-weight: 800;
+  font-weight: 600;
   cursor: pointer;
+}
+
+.framing-reset:hover {
+  border-color: var(--holo);
+  color: var(--holo);
 }
 
 .status-pill {
@@ -1497,35 +1646,40 @@ body[data-click-through="true"] .controls-island:focus-within {
   width: fit-content;
   max-width: 188px;
   padding: 2px 10px;
-  border: 2px solid var(--ink);
+  border: 1px solid var(--edge);
   border-radius: 999px;
-  background: var(--paper);
-  color: var(--ink);
+  background: var(--void-glass);
+  color: var(--starlight);
+  font-family: var(--font-display);
   font-size: 11px;
-  font-weight: 800;
-  box-shadow: 2px 2px 0 var(--ink);
+  font-weight: 600;
+  box-shadow: var(--lift-small);
   pointer-events: auto;
 }
 
 .status-pill[data-kind="listening"] {
-  background: #ffd8e8;
+  border-color: rgb(255 138 194 / 60%);
 }
 
 .status-pill[data-kind="thinking"] {
-  background: var(--sky);
+  border-color: var(--holo);
+  box-shadow:
+    var(--lift-small),
+    0 0 10px rgb(98 227 255 / 30%);
 }
 
 .status-pill[data-kind="job"] {
-  background: var(--lemon);
+  border-color: rgb(255 194 102 / 60%);
 }
 
 .status-pill[data-kind="vram-yielded"],
 .status-pill[data-kind="quiet"] {
-  background: #dfe3f7;
+  border-color: var(--hull-line);
+  color: var(--nebula);
 }
 
 .status-pill[data-kind="hands-off"] {
-  background: #ffb0c2;
+  border-color: rgb(255 107 139 / 65%);
 }
 
 .status-dot {
@@ -1533,25 +1687,35 @@ body[data-click-through="true"] .controls-island:focus-within {
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: #23a559;
-  border: 1px solid var(--ink);
+  background: var(--signal);
+  box-shadow: 0 0 6px var(--signal);
 }
 
 .status-pill[data-kind="thinking"] .status-dot {
-  background: var(--paper);
+  background: var(--holo);
+  box-shadow: 0 0 6px var(--holo);
+  animation: mic-wait 1.2s ease-in-out infinite;
 }
 
 .status-pill[data-kind="listening"] .status-dot {
-  background: var(--blush);
+  background: var(--aurora);
+  box-shadow: 0 0 6px var(--aurora);
+}
+
+.status-pill[data-kind="job"] .status-dot {
+  background: var(--beacon);
+  box-shadow: 0 0 6px var(--beacon);
 }
 
 .status-pill[data-kind="hands-off"] .status-dot {
-  background: #b5173d;
+  background: var(--flare);
+  box-shadow: 0 0 6px var(--flare);
 }
 
 .status-pill[data-kind="vram-yielded"] .status-dot,
 .status-pill[data-kind="quiet"] .status-dot {
-  background: #6a72a6;
+  background: var(--nebula-dim);
+  box-shadow: none;
 }
 
 .status-pill-label {
@@ -1562,19 +1726,20 @@ body[data-click-through="true"] .controls-island:focus-within {
 
 .status-stop {
   flex: none;
-  padding: 0 6px;
-  border: 1.5px solid var(--ink);
+  padding: 0 7px;
+  border: 1px solid var(--edge);
   border-radius: 999px;
-  background: var(--paper);
-  color: var(--ink);
+  background: var(--hull);
+  color: var(--starlight);
   font: inherit;
   font-size: 10.5px;
-  font-weight: 800;
+  font-weight: 600;
   cursor: pointer;
 }
 
 .status-stop:hover {
-  background: var(--lemon);
+  border-color: var(--flare);
+  background: var(--flare-soft);
 }
 
 .status-grant-revoke {
@@ -1585,9 +1750,9 @@ body[data-click-through="true"] .controls-island:focus-within {
   width: 15px;
   height: 15px;
   padding: 0;
-  border: 1.5px solid var(--ink);
+  border: 1px solid rgb(255 194 102 / 60%);
   border-radius: 999px;
-  background: #fff3c4;
+  background: var(--beacon-soft);
   cursor: pointer;
 }
 
@@ -1596,15 +1761,15 @@ body[data-click-through="true"] .controls-island:focus-within {
 }
 
 .status-grant-revoke:hover {
-  background: #ffb0c2;
+  border-color: var(--flare);
+  background: var(--flare-soft);
 }
 
 .status-grant-dot {
   width: 7px;
   height: 7px;
   border-radius: 2px 2px 4px 4px;
-  background: #d97706;
-  border: 1px solid var(--ink);
+  background: var(--beacon);
 }
 
 /* Active-only collapsible Mission Progress HUD pill (ZERO permanent chrome when idle). */
@@ -1618,14 +1783,15 @@ body[data-click-through="true"] .controls-island:focus-within {
   align-items: center;
   gap: 5px;
   max-width: calc(var(--stage-width) - 12px);
-  padding: 3px 8px;
-  border: 2px solid var(--ink);
+  padding: 3px 9px;
+  border: 1px solid var(--edge);
   border-radius: 999px;
-  background: var(--paper);
-  color: var(--ink);
+  background: var(--void-glass);
+  color: var(--starlight);
+  font-family: var(--font-display);
   font-size: 10.5px;
-  font-weight: 800;
-  box-shadow: 2px 2px 0 var(--ink);
+  font-weight: 600;
+  box-shadow: var(--lift-small);
   pointer-events: auto;
 }
 
@@ -1634,11 +1800,11 @@ body[data-click-through="true"] .controls-island:focus-within {
 }
 
 .mission-hud-pill[data-status="paused"] {
-  background: var(--lemon);
+  border-color: rgb(255 194 102 / 60%);
 }
 
 .mission-hud-pill[data-status="completed"] {
-  background: #dafbe1;
+  border-color: rgb(108 245 194 / 60%);
 }
 
 .mission-hud-toggle {
@@ -1646,9 +1812,9 @@ body[data-click-through="true"] .controls-island:focus-within {
   border: 0;
   padding: 0 2px;
   background: transparent;
-  color: var(--ink);
+  color: var(--holo);
   font: inherit;
-  font-weight: 800;
+  font-weight: 700;
   cursor: pointer;
 }
 
@@ -1671,19 +1837,20 @@ body[data-click-through="true"] .controls-island:focus-within {
 }
 
 .mission-hud-btn {
-  padding: 0 6px;
-  border: 1.5px solid var(--ink);
+  padding: 0 7px;
+  border: 1px solid var(--edge);
   border-radius: 999px;
-  background: var(--paper);
-  color: var(--ink);
+  background: var(--hull);
+  color: var(--starlight);
   font: inherit;
   font-size: 10px;
-  font-weight: 800;
+  font-weight: 600;
   cursor: pointer;
 }
 
 .mission-hud-btn:hover {
-  background: var(--lemon);
+  border-color: var(--holo);
+  color: var(--holo);
 }
 
 /* ---------- Avatar-Only collapsed mode ---------- */
@@ -1699,38 +1866,48 @@ body[data-avatar-only="true"] .ask {
 .permission-risk {
   flex: none;
   padding: 1px 8px;
-  border: 2px solid var(--ink);
+  border: 1px solid rgb(255 194 102 / 60%);
   border-radius: 999px;
-  background: var(--lemon);
+  background: var(--beacon-soft);
+  color: var(--beacon);
+  font-family: var(--font-display);
   font-size: 0.78em;
-  font-weight: 800;
+  font-weight: 600;
   margin-left: auto;
 }
 
 .permission-risk[data-risk="read-only"] {
-  background: #c8f1ff;
+  border-color: var(--edge-strong);
+  background: var(--holo-soft);
+  color: var(--holo);
 }
 
 .permission-risk[data-risk="modify"] {
-  background: var(--lemon);
+  border-color: rgb(255 194 102 / 60%);
+  background: var(--beacon-soft);
+  color: var(--beacon);
 }
 
 .permission-risk[data-risk="high-impact"] {
-  background: #ff9eb5;
+  border-color: rgb(255 107 139 / 65%);
+  background: var(--flare-soft);
+  color: var(--flare);
 }
 
 .permission-preview {
-  margin-top: 6px;
-  border: 1.5px solid var(--ink);
-  border-radius: 8px;
-  background: var(--paper);
+  margin-top: 7px;
+  border: 1px solid var(--hull-line);
+  border-radius: 6px;
+  background: var(--void);
   padding: 4px 8px;
 }
 
 .permission-preview summary {
   cursor: pointer;
+  color: var(--holo);
+  font-family: var(--font-display);
   font-size: 0.84em;
-  font-weight: 800;
+  font-weight: 600;
   user-select: none;
 }
 
@@ -1738,7 +1915,7 @@ body[data-avatar-only="true"] .ask {
   margin-top: 6px;
   max-height: 150px;
   overflow: auto;
-  font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
+  font-family: var(--font-code);
   font-size: 0.8em;
   white-space: pre;
 }
@@ -1748,15 +1925,18 @@ body[data-avatar-only="true"] .ask {
 }
 
 .diff-add {
-  background: #dafbe1;
+  background: var(--signal-soft);
+  color: #c9ffe9;
 }
 
 .diff-del {
-  background: #ffebe9;
+  background: var(--flare-soft);
+  color: #ffd0da;
 }
 
 .diff-hunk {
-  background: #ddf4ff;
+  background: var(--holo-soft);
+  color: var(--holo);
   font-weight: 700;
 }
 
@@ -1764,7 +1944,7 @@ body[data-avatar-only="true"] .ask {
   margin: 5px 0 0;
   font-size: 0.82em;
   font-weight: 800;
-  color: #8f1436;
+  color: var(--beacon);
 }
 
 /* ---------- Code block Copy button, attachments & chat turn actions ---------- */
@@ -1784,18 +1964,20 @@ body[data-avatar-only="true"] .ask {
   top: 6px;
   right: 6px;
   padding: 1px 8px;
-  border: 1.5px solid var(--ink);
+  border: 1px solid var(--edge);
   border-radius: 999px;
-  background: var(--paper);
-  color: var(--ink);
+  background: var(--hull);
+  color: var(--starlight);
   font: inherit;
+  font-family: var(--font-display);
   font-size: 11px;
-  font-weight: 800;
+  font-weight: 600;
   cursor: pointer;
 }
 
 .code-copy-btn:hover {
-  background: var(--lemon);
+  border-color: var(--holo);
+  color: var(--holo);
 }
 
 .attachments {
@@ -1809,9 +1991,10 @@ body[data-avatar-only="true"] .ask {
   align-items: center;
   gap: 5px;
   padding: 2px 8px;
-  border: 1.5px solid var(--ink);
+  border: 1px solid var(--edge);
   border-radius: 999px;
-  background: var(--lemon);
+  background: var(--void-glass);
+  color: var(--starlight);
   font-size: 12px;
   font-weight: 800;
 }
@@ -1819,10 +2002,14 @@ body[data-avatar-only="true"] .ask {
 .attachment-remove {
   border: 0;
   background: transparent;
-  color: var(--ink);
+  color: var(--nebula);
   font-weight: 800;
   cursor: pointer;
   padding: 0 2px;
+}
+
+.attachment-remove:hover {
+  color: var(--flare);
 }
 
 .live-footer {
@@ -1847,35 +2034,39 @@ body[data-avatar-only="true"] .ask {
 }
 
 .live-undo-chip {
-  padding: 1px 8px;
-  border: 1.5px solid var(--ink);
+  padding: 1px 9px;
+  border: 1px solid var(--edge);
   border-radius: 999px;
-  background: #eef4ff;
-  color: var(--ink);
+  background: var(--hull);
+  color: var(--starlight);
+  font-family: var(--font-display);
   font-size: 11px;
-  font-weight: 800;
+  font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
 }
 
 .live-undo-chip:hover:not(:disabled) {
-  background: var(--lemon);
+  border-color: var(--holo);
+  color: var(--holo);
 }
 
 .live-undo-chip[data-state="done"] {
-  background: #dafbe1;
+  border-color: rgb(108 245 194 / 55%);
+  background: var(--signal-soft);
 }
 
 .live-undo-chip[data-state="error"] {
-  background: #ffe0e8;
+  border-color: rgb(255 107 139 / 55%);
+  background: var(--flare-soft);
 }
 
 .ai-report-dialog {
   margin-top: 8px;
   padding: 10px;
-  border: 2px solid var(--ink);
-  border-radius: 12px;
-  background: var(--paper);
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  background: var(--hull);
   display: grid;
   gap: 6px;
 }
@@ -1886,14 +2077,15 @@ body[data-avatar-only="true"] .ask {
 
 .ai-report-title {
   margin: 0;
-  font-size: 12.5px;
-  font-weight: 800;
+  font-family: var(--font-display);
+  font-size: 13px;
+  font-weight: 700;
 }
 
 .ai-report-note {
   margin: 0;
   font-size: 11px;
-  color: var(--ink-soft);
+  color: var(--nebula);
 }
 
 .ai-report-dialog select,
@@ -1902,10 +2094,16 @@ body[data-avatar-only="true"] .ask {
   font: inherit;
   font-size: 12px;
   padding: 4px 7px;
-  border: 1.5px solid var(--ink);
-  border-radius: 7px;
-  background: #ffffff;
-  color: var(--ink);
+  border: 1px solid var(--hull-line);
+  border-radius: 6px;
+  background: var(--void);
+  color: var(--starlight);
+}
+
+.ai-report-dialog select:focus-visible,
+.ai-report-dialog textarea:focus-visible {
+  outline: 2px solid var(--holo);
+  outline-offset: 1px;
 }
 
 .log-turn-actions {
@@ -1922,15 +2120,17 @@ body[data-avatar-only="true"] .ask {
   transform: translateX(-50%);
   z-index: 12;
   padding: 3px 10px;
-  border: 2px solid var(--ink);
+  border: 1px solid var(--edge);
   border-radius: 999px;
+  background: var(--void-glass);
+  font-family: var(--font-display);
   font-size: 11px;
-  font-weight: 800;
+  font-weight: 600;
   white-space: nowrap;
   max-width: calc(100% - 24px);
   overflow: hidden;
   text-overflow: ellipsis;
-  box-shadow: 2px 2px 0 var(--ink);
+  box-shadow: var(--lift-small);
   pointer-events: auto;
 }
 
@@ -1939,13 +2139,13 @@ body[data-avatar-only="true"] .ask {
 }
 
 .remote-inference-badge[data-scope="private-lan"] {
-  background: #fff3bf;
-  color: #7c3a00;
+  border-color: rgb(255 194 102 / 60%);
+  color: var(--beacon);
 }
 
 .remote-inference-badge[data-scope="remote-internet"] {
-  background: #ffe0e8;
-  color: #8f1436;
+  border-color: rgb(255 107 139 / 65%);
+  color: var(--flare);
 }
 
 .emote-popover {
@@ -1956,12 +2156,14 @@ body[data-avatar-only="true"] .ask {
 .emote-popover select {
   width: 100%;
   font: inherit;
+  font-family: var(--font-body);
   font-size: 12px;
+  font-weight: 500;
   padding: 3px 6px;
-  border: 1.5px solid var(--ink);
-  border-radius: 7px;
-  background: var(--paper);
-  color: var(--ink);
+  border: 1px solid var(--hull-line);
+  border-radius: 6px;
+  background: var(--void);
+  color: var(--starlight);
 }
 
 .emote-grid {
@@ -1972,18 +2174,19 @@ body[data-avatar-only="true"] .ask {
 
 .emote-btn {
   padding: 4px 6px;
-  border: 1.5px solid var(--ink);
-  border-radius: 8px;
-  background: var(--paper);
-  color: var(--ink);
+  border: 1px solid var(--hull-line);
+  border-radius: 6px;
+  background: var(--hull);
+  color: var(--starlight);
   font: inherit;
   font-size: 11.5px;
-  font-weight: 800;
+  font-weight: 600;
   cursor: pointer;
 }
 
 .emote-btn:hover {
-  background: var(--lemon);
+  border-color: var(--holo);
+  color: var(--holo);
 }
 
 .emote-motion-row {
@@ -1996,13 +2199,19 @@ body[data-avatar-only="true"] .ask {
   align-items: center;
   gap: 6px;
   font-size: 11.5px;
-  font-weight: 700;
+  font-weight: 600;
+}
+
+.emote-loop-toggle input {
+  accent-color: var(--holo);
 }
 
 .emote-status {
   margin: 0;
+  font-family: var(--font-body);
   font-size: 11px;
-  color: var(--ink-soft);
+  font-weight: 500;
+  color: var(--nebula);
 }
 
 /* ---------- Subtle ⋯ reply overflow menu, T-1 screen-info pill & Day-1 Wake-Up card ---------- */
@@ -2017,14 +2226,14 @@ body[data-avatar-only="true"] .ask {
   padding: 0 8px;
   font-size: 14px;
   line-height: 1.2;
-  opacity: 0.65;
+  opacity: 0.7;
 }
 
 .reply-overflow-btn:hover,
 .reply-overflow-btn[aria-expanded="true"] {
   opacity: 1;
-  background: var(--lemon);
-  color: var(--ink);
+  background: var(--holo-soft);
+  color: var(--holo);
 }
 
 .reply-overflow-menu {
@@ -2034,10 +2243,10 @@ body[data-avatar-only="true"] .ask {
   z-index: 8;
   min-width: 152px;
   padding: 4px;
-  border: 2px solid var(--ink);
-  border-radius: 10px;
-  background: var(--paper);
-  box-shadow: 2px 2px 0 var(--ink);
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  background: var(--void);
+  box-shadow: var(--lift);
   display: flex;
   flex-direction: column;
   align-items: stretch;
@@ -2047,7 +2256,7 @@ body[data-avatar-only="true"] .ask {
 .reply-overflow-menu .copy {
   text-align: left;
   padding: 4px 8px;
-  border-radius: 6px;
+  border-radius: 5px;
   font-size: 12px;
 }
 
@@ -2058,57 +2267,58 @@ body[data-avatar-only="true"] .ask {
   gap: 6px;
   margin: 8px 12px 0;
   padding: 4px 10px;
-  border: 1.5px solid var(--ink);
+  border: 1px solid var(--edge);
   border-radius: 999px;
-  background: #eef4ff;
-  color: var(--ink);
+  background: var(--holo-soft);
+  color: var(--starlight);
   font-size: 11.5px;
-  font-weight: 700;
+  font-weight: 800;
 }
 
 .taint-fresh-btn {
-  border: 0;
-  padding: 1px 7px;
+  padding: 1px 8px;
+  border: 1px solid var(--edge);
   border-radius: 999px;
-  background: var(--paper);
-  color: var(--ink);
+  background: var(--hull);
+  color: var(--starlight);
   font: inherit;
-  font-weight: 800;
+  font-family: var(--font-display);
+  font-weight: 600;
   cursor: pointer;
-  border: 1px solid var(--ink);
 }
 
 .taint-fresh-btn:hover {
-  background: var(--lemon);
+  border-color: var(--holo);
+  color: var(--holo);
 }
 
 .wakeup-card {
   margin: 10px 12px 4px;
-  padding: 10px 12px;
-  border: 2px solid var(--ink);
-  border-radius: 14px;
-  background: #fff9e6;
-  box-shadow: 2px 2px 0 var(--ink);
+  padding: 11px 13px;
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  background: linear-gradient(135deg, rgb(98 227 255 / 10%), rgb(255 138 194 / 6%)), var(--hull);
   display: grid;
   gap: 6px;
 }
 
 .wakeup-title {
   margin: 0;
-  font-size: 13.5px;
-  font-weight: 800;
+  font-family: var(--font-display);
+  font-size: 14px;
+  font-weight: 700;
 }
 
 .wakeup-body {
   margin: 0;
   font-size: 12px;
-  color: var(--ink-soft);
+  color: var(--nebula);
 }
 
 .wakeup-progress {
   width: 100%;
   height: 8px;
-  accent-color: var(--blush);
+  accent-color: var(--holo);
 }
 
 .wakeup-foot {
@@ -2117,6 +2327,59 @@ body[data-avatar-only="true"] .ask {
   justify-content: space-between;
   gap: 8px;
   font-size: 11px;
-  color: var(--ink-soft);
+  color: var(--nebula);
+  font-weight: 800;
+}
+
+/* ---------- "Show me how" guide, while she walks you through a program ---------- */
+
+.coach-overlay {
+  position: absolute;
+  top: 12px;
+  right: 20px;
+  z-index: 9;
+  width: 404px;
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--edge);
+  border-left: 3px solid var(--holo);
+  border-radius: 6px;
+  background: var(--void-glass);
+  box-shadow: var(--lift);
+  user-select: text;
+}
+
+.coach-overlay-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.coach-step-counter {
+  flex: none;
+  color: var(--holo);
+  font-family: var(--font-display);
+  font-size: 0.85em;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.coach-step-title {
+  font-family: var(--font-display);
   font-weight: 700;
+}
+
+.coach-step-instruction {
+  margin: 0;
+  color: var(--starlight);
+}
+
+.coach-overlay-actions {
+  display: flex;
+  gap: 7px;
+}
+
+.coach-overlay-actions .button:last-child {
+  margin-left: auto;
 }

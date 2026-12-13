@@ -48,6 +48,7 @@ All direct production npm packages, native helpers, and optional runtimes redist
 | Model Context Protocol (MCP `2026-07-28`) JSON-RPC 2.0 | Pure-TS two-way stdio & Streamable HTTP/SSE client (`mcpClient.ts`) and loopback server (`mcpServer.ts`, **planned M3**) | MIT (original implementation; Linux Foundation / Agentic AI Foundation spec) |
 | Agent-to-Agent (A2A `v1.0`) & OpenAPI `3.1` | Pure-TS Agent Card, policy engine, Ed25519/mTLS transport (`a2a*.ts`), and Local Developer API (`localApiServer.ts`, `docs/api/openapi.yaml`) (**planned M3**) | MIT (original implementation; open specs) |
 | `@fontsource/m-plus-rounded-1c` | Bundled UI typography (`SIL Open Font License 1.1`) | OFL-1.1 |
+| `@fontsource/chakra-petch` | Bundled UI typography for headings and buttons (`SIL Open Font License 1.1`) | OFL-1.1 |
 | `node-llama-cpp` | Local GGUF LLM inference bindings & GBNF grammar engine (`llama.cpp`) | MIT |
 | `@huggingface/transformers` | Local embeddings, STT, and vision pipelines | Apache-2.0 |
 | `kokoro-js` | Built-in zero-Python ONNX neural TTS | Apache-2.0 |

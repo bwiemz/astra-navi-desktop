@@ -371,7 +371,12 @@ export interface FastVoiceCommandContext {
   getGameState?: () => { active: boolean; name: string | null };
   /** Preview / dry-run mode: resolved BEFORE any command mutates timers, handsOff, undo, or apps. */
   dryRun?: boolean;
-  /** Optional screen-lock predicate preserving fail-closed lock-screen security invariants. */
+  /**
+   * Optional screen-lock predicate, read once per command. While it returns true, a command that
+   * `classifyVoiceCommandOwnership` does not mark `allowedWhenScreenLocked` is refused aloud and
+   * changes nothing. From a paired phone (`source: "phone"`) only turning hands-off mode off is
+   * refused (see `forbiddenWhileLocked`).
+   */
   isScreenLocked?: () => boolean;
   /** Toggles hands-off mode on the owning service (and local kill-switches when present). */
   setHandsOff?: (enabled: boolean) => Promise<unknown> | unknown;
@@ -2469,9 +2474,6 @@ async function runWatchCommand(
   dryRun: boolean,
 ): Promise<{ reply: string; ok: boolean } | null> {
   const refused = (reply: string) => ({ reply, ok: false });
-  if (ctx.isScreenLocked?.() === true) {
-    return refused("I can't do that while the screen is locked.");
-  }
   const supervisor = ctx.buildWatch;
   if (!supervisor) return refused(WATCH_UNAVAILABLE_REPLY);
   const orders = ctx.standingOrders?.list() ?? [];
@@ -2526,6 +2528,54 @@ async function runWatchCommand(
   }
   const order = orderNamed(orders, target);
   return order ? stopOrder(order) : null;
+}
+
+/**
+ * Whether a locked screen forbids `parsed` when it comes from `source`. The lock guards the PC's
+ * own microphone and routes. A paired phone signs in on its own and is how she is used away from
+ * a locked desk, so it keeps working, except that it may not turn hands-off mode off.
+ *
+ * The daemon passes "phone" for the station's paired-device route and for `chat.send` with
+ * `away: true`. That flag is the IPC client's own claim, but only a signed-in local process can
+ * send it, and one already runs as the user: the lock stops whoever is at the PC, not IPC.
+ */
+function forbiddenWhileLocked(
+  parsed: ParsedFastVoiceCommand,
+  source: MissionInboxSource | undefined,
+): boolean {
+  if (source === "phone") return parsed.kind === "hands_off" && !parsed.enabled;
+  return !classifyVoiceCommandOwnership(parsed).allowedWhenScreenLocked;
+}
+
+/**
+ * How a refusal on the lock screen names the command: as an action ("Cannot unmute while ...")
+ * and, for a dry-run preview, as a gerund ("Would refuse unmuting while ...").
+ */
+function lockedRefusalWording(parsed: ParsedFastVoiceCommand): { action: string; gerund: string } {
+  switch (parsed.kind) {
+    case "timer":
+      return { action: "use timers", gerund: "using timers" };
+    case "undo":
+      return { action: "undo the last action", gerund: "undoing the last action" };
+    case "task_status":
+      return { action: "read out task status", gerund: "reading out task status" };
+    case "app_launch":
+      return { action: "open apps", gerund: "opening apps" };
+    case "mute":
+      return parsed.muted
+        ? { action: "mute", gerund: "muting" }
+        : { action: "unmute", gerund: "unmuting" };
+    case "hands_off":
+      return parsed.enabled
+        ? { action: "enable hands-off mode", gerund: "enabling hands-off mode" }
+        : { action: "disable hands-off mode", gerund: "disabling hands-off mode" };
+    case "stop":
+      return { action: "stop", gerund: "stopping" };
+    case "watch":
+      return parsed.subcommand === "list"
+        ? { action: "read out what I'm watching", gerund: "reading out what I'm watching" }
+        : { action: "stop a watch", gerund: "stopping a watch" };
+  }
 }
 
 // ---------- Main zero-LLM fast-path handler ----------
@@ -2604,27 +2654,31 @@ export async function tryHandleFastVoiceCommand(
 
   const dryRun = ctx.dryRun === true;
 
+  // --- LOCK SCREEN --- Fail closed, by the same rule `voiceControl.ts` applies before it runs or
+  // forwards a command. It is enforced here too because the daemon's routes (`voice.fastCommand`,
+  // spoken `chat.send`, the phone) and `DaemonVoice` reach this function with no gate of their own.
+  if (ctx.isScreenLocked?.() === true && forbiddenWhileLocked(parsed, ctx.source)) {
+    const audioFrame = emitCue("stopped");
+    const executedAtMs = clock();
+    const { action, gerund } = lockedRefusalWording(parsed);
+    const reply = dryRun
+      ? `[Dry-run preview] Would refuse ${gerund} while the screen is locked.`
+      : `Cannot ${action} while the screen is locked.`;
+    dispatchShortPhrase(reply, "stopped");
+    return {
+      matched: true,
+      ok: false,
+      commandKind: parsed.kind,
+      reply,
+      earcon: "stopped",
+      audioFrame,
+      telemetry: buildTelemetry(executedAtMs),
+      ...(dryRun ? { dryRun: true } : {}),
+    };
+  }
+
   // --- 0. HANDS-OFF ---
   if (parsed.kind === "hands_off") {
-    const locked = ctx.isScreenLocked?.() === true;
-    if (locked && !parsed.enabled) {
-      const audioFrame = emitCue("stopped");
-      const executedAtMs = clock();
-      const reply = dryRun
-        ? "[Dry-run preview] Would refuse disabling hands-off mode while the screen is locked."
-        : "Cannot disable hands-off mode while the screen is locked.";
-      dispatchShortPhrase(reply, "stopped");
-      return {
-        matched: true,
-        ok: false,
-        commandKind: "hands_off",
-        reply,
-        earcon: "stopped",
-        audioFrame,
-        telemetry: buildTelemetry(executedAtMs),
-        ...(dryRun ? { dryRun: true } : {}),
-      };
-    }
     if (dryRun) {
       const audioFrame = emitCue("status");
       const executedAtMs = clock();

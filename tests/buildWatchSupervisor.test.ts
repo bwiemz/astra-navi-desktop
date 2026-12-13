@@ -16,6 +16,7 @@ import {
   BuildWatchSupervisor,
   type BuildWatchSupervisorDeps,
 } from "../src/core/buildWatchSupervisor.ts";
+import type { TellMoment } from "../src/core/buildWatchPolicy.ts";
 import { CommitmentLedger, type CommitmentSubject } from "../src/core/commitments.ts";
 import type { ShipEvent } from "../src/core/initiative.ts";
 import type { SetNextDecisionInput, UpsertInboxTaskInput } from "../src/core/missionInbox.ts";
@@ -98,7 +99,7 @@ interface Harness {
   ledger: CommitmentLedger;
   sup: BuildWatchSupervisor;
   time: { now: number };
-  attention: { interruptible: boolean };
+  attention: { moment: TellMoment };
   raise: Mock<(event: ShipEvent) => boolean>;
   holdInDigest: Mock<(item: AttentionItem) => void>;
   noteBuildResult: Mock<(lineage: BuildLineage, id: string) => void>;
@@ -117,7 +118,7 @@ async function harness(
     now?: number;
     ubtFolder?: boolean;
     ubtApproved?: boolean;
-    interruptible?: boolean;
+    moment?: TellMoment;
     deps?: Partial<BuildWatchSupervisorDeps>;
   } = {},
 ): Promise<Harness> {
@@ -127,7 +128,7 @@ async function harness(
   if (options.ubtFolder !== false) await mkdir(ubtDir, { recursive: true });
   const ubtLog = join(ubtDir, "Log.txt");
   const time = { now: options.now ?? T0 };
-  const attention = { interruptible: options.interruptible ?? true };
+  const attention = { moment: options.moment ?? "free" };
   const ledger = new CommitmentLedger({ file: ledgerFile, now: () => new Date(time.now) });
   if (options.ubtApproved) await ledger.approveUbtLog();
   const editors: FakeEditor[] = [];
@@ -145,7 +146,7 @@ async function harness(
     raise,
     holdInDigest,
     noteBuildResult,
-    interruptible: () => attention.interruptible,
+    moment: () => attention.moment,
     inbox: { upsertTask, setNextDecision, clearTaskDecision },
     publishInbox,
     ubtLogPaths: () => [ubtLog],
@@ -271,9 +272,15 @@ async function writeUbtLog(path: string, lines: string[], mtimeMs: number): Prom
 async function startWatching(
   h: Harness,
   subject: CommitmentSubject,
-  endsAt?: Date,
+  given: { endsAt?: Date; until?: string } | Date = {},
 ): Promise<string> {
-  const outcome = await h.sup.watch({ subject, ...(endsAt ? { endsAt } : {}) });
+  // A bare Date is the end the older tests give.
+  const { endsAt, until } = given instanceof Date ? { endsAt: given, until: undefined } : given;
+  const outcome = await h.sup.watch({
+    subject,
+    ...(endsAt ? { endsAt } : {}),
+    ...(until === undefined ? {} : { until }),
+  });
   if (!outcome.ok) throw new Error(`watch refused: ${outcome.message}`);
   return outcome.commitment.id;
 }
@@ -320,6 +327,99 @@ describe("BuildWatchSupervisor", () => {
     expect(watch?.status).toBe("watching");
   });
 
+  describe("a standing failure while away from the desk", () => {
+    async function failAway(phone?: BuildWatchSupervisorDeps["phone"]) {
+      const h = await harness({ moment: "away", ...(phone ? { deps: { phone } } : {}) });
+      const orbit = await makeProject(h.root, "Orbit");
+      await h.sup.start();
+      await startWatching(h, orbit);
+      h.deliver(
+        orbit,
+        await editorEvent(
+          orbit,
+          "Orbit.log",
+          editorLog("09.00.10", "failed", orbit.projectDir),
+          T0 + 10,
+        ),
+      );
+      h.time.now = T0 + 1_000;
+      await h.sup.tick();
+      return h;
+    }
+
+    it("sends a standing failure to the phone while you are away, and puts it in the digest", async () => {
+      const alert = vi.fn<(a: { title: string; body: string }) => boolean>(() => true);
+      const h = await failAway({ reachable: () => true, alert });
+      expect(alert).toHaveBeenCalledTimes(1);
+      const sent = alert.mock.calls[0]?.[0];
+      expect(sent?.title).toMatch(/Orbit build failed/);
+      expect(sent?.body).toMatch(/use of undeclared identifier/);
+      expect(sent?.body.length).toBeLessThanOrEqual(500);
+      const digest = h.holdInDigest.mock.calls.map((c) => c[0]);
+      expect(digest.some((i) => /sent it to your phone/.test(i.text))).toBe(true);
+      // The digest goes to the brain: no compiler text in it, and no outside-text claim to make.
+      for (const item of digest) {
+        expect(item.text).not.toMatch(/undeclared|Foo\.cpp|Bar/);
+        expect(item.plain).not.toMatch(/undeclared|Foo\.cpp|Bar/);
+      }
+      expect(
+        digest.some((i) => /^The Orbit build failed on main at \d\d:\d\d\. I sent it/.test(i.text)),
+      ).toBe(true);
+      expect(h.raise).not.toHaveBeenCalled();
+      expect(h.setNextDecision).toHaveBeenCalledTimes(1);
+
+      h.attention.moment = "free";
+      await h.sup.tick();
+      expect(h.raise).not.toHaveBeenCalled();
+      expect(alert).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      [
+        "throws",
+        () =>
+          vi.fn(() => {
+            throw new Error("station down");
+          }),
+      ],
+      ["returns false", () => vi.fn(() => false)],
+    ])("when the alert %s, the digest does not claim a send", async (_name, make) => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      const h = await failAway({ reachable: () => true, alert: make() });
+      const digest = h.holdInDigest.mock.calls.map((c) => c[0].text);
+      expect(digest.some((text) => /undeclared|Foo\.cpp|Bar/.test(text))).toBe(false);
+      expect(
+        digest.some((text) =>
+          /^The Orbit build failed on main at \d\d:\d\d; the error is on its Mission Inbox item\.$/.test(
+            text,
+          ),
+        ),
+      ).toBe(true);
+      expect(digest.some((text) => /sent it to your phone/.test(text))).toBe(false);
+      expect(h.setNextDecision).toHaveBeenCalledTimes(1);
+      expect(h.raise).not.toHaveBeenCalled();
+      warn.mockRestore();
+    });
+
+    it("with no reachable phone, a failure while away waits for your return", async () => {
+      const alert = vi.fn<(a: { title: string; body: string }) => boolean>(() => true);
+      const h = await failAway({ reachable: () => false, alert });
+      expect(alert).not.toHaveBeenCalled();
+      expect(h.raise).not.toHaveBeenCalled();
+      h.attention.moment = "free";
+      await h.sup.tick();
+      expect(h.raise).toHaveBeenCalledTimes(1);
+    });
+
+    it("with no phone dep at all, a failure while away waits for your return", async () => {
+      const h = await failAway();
+      expect(h.raise).not.toHaveBeenCalled();
+      h.attention.moment = "free";
+      await h.sup.tick();
+      expect(h.raise).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it("tells a standing failure once, at a good moment", async () => {
     const h = await harness();
     const orbit = await makeProject(h.root, "Orbit");
@@ -335,7 +435,7 @@ describe("BuildWatchSupervisor", () => {
       ),
     );
 
-    h.attention.interruptible = false;
+    h.attention.moment = "busy";
     h.time.now = T0 + 1_000;
     await h.sup.tick();
     expect(h.raise).not.toHaveBeenCalled();
@@ -344,7 +444,7 @@ describe("BuildWatchSupervisor", () => {
       expect.objectContaining({ taskId: `watch:${id}`, status: "waiting_decision" }),
     );
 
-    h.attention.interruptible = true;
+    h.attention.moment = "free";
     await h.sup.tick();
     await h.sup.tick();
     expect(h.raise).toHaveBeenCalledTimes(1);
@@ -382,8 +482,53 @@ describe("BuildWatchSupervisor", () => {
     expect(h.ledger.get(id)?.told).toMatchObject({ run: told?.buildLineage?.run });
   });
 
+  describe("a card the phone can answer", () => {
+    const keyLog = (dir: string): string =>
+      editorLog("09.00.10", "failed", dir).replace(
+        "use of undeclared identifier 'Bar'",
+        "signing key missing",
+      );
+
+    async function failWith(projectName: string, phoneCanAnswer: (p: string) => boolean) {
+      const h = await harness({ deps: { phoneCanAnswer } });
+      const project = await makeProject(h.root, projectName);
+      await h.sup.start();
+      await startWatching(h, project);
+      h.deliver(
+        project,
+        await editorEvent(project, "Orbit.log", keyLog(project.projectDir), T0 + 10),
+      );
+      h.time.now = T0 + 1_000;
+      await h.sup.tick();
+      return h;
+    }
+
+    it("a failure whose text the Station keeps to the PC still gets a card the phone can answer", async () => {
+      const h = await failWith("Orbit", (p) => !/key/i.test(p));
+      expect(h.setNextDecision).toHaveBeenCalledTimes(1);
+      const prompt = h.setNextDecision.mock.calls[0]?.[0].prompt ?? "";
+      expect(prompt).toMatch(/is failing/);
+      expect(prompt).not.toMatch(/key/i);
+      expect(prompt).toBe("The Orbit build is failing. The error is in the watch's details.");
+      const summaries = h.upsertTask.mock.calls.map((c) => c[0].summary ?? "");
+      expect(summaries.some((text) => /signing key missing/.test(text))).toBe(true);
+    });
+
+    it("drops the project name when the name itself is what the phone cannot answer", async () => {
+      const h = await failWith("Recovery Tool", (p) => !/recovery|key/i.test(p));
+      expect(h.setNextDecision.mock.calls[0]?.[0].prompt).toBe(
+        "The build is failing. The error is in the watch's details.",
+      );
+    });
+
+    it("leaves the prompt as it is when the phone can answer it", async () => {
+      const h = await failWith("Orbit", () => true);
+      expect(h.setNextDecision.mock.calls[0]?.[0].prompt).toMatch(/signing key missing/);
+    });
+  });
+
   it("never tells a failure fixed while you were busy", async () => {
-    const h = await harness({ interruptible: false });
+    const h = await harness({ moment: "busy" });
     const orbit = await makeProject(h.root, "Orbit");
     await h.sup.start();
     const id = await startWatching(h, orbit);
@@ -411,7 +556,7 @@ describe("BuildWatchSupervisor", () => {
     );
     h.time.now = T0 + 3_000;
     await h.sup.tick();
-    h.attention.interruptible = true;
+    h.attention.moment = "free";
     await h.sup.tick();
 
     expect(h.raise).not.toHaveBeenCalled();
@@ -709,6 +854,206 @@ describe("BuildWatchSupervisor", () => {
     expect(outcome).not.toHaveProperty("lastBuild");
   });
 
+  it('a watch given "until 18:00" ends at 18:00 with the end line, told when free', async () => {
+    const at17 = new Date(2026, 11, 11, 17, 0).getTime();
+    const h = await harness({ now: at17, moment: "free" });
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+    const id = await startWatching(h, orbit, { until: "18:00" });
+    const watch = h.ledger.get(id);
+    expect(watch?.endsAt).toBe(new Date(2026, 11, 11, 18, 0).toISOString());
+    expect(watch?.deadline).toBe(watch?.endsAt);
+    expect(watch?.promise).toMatch(/I'll watch until 18:00\.$/);
+    expect(h.sup.describe()).toBe(
+      "I'm watching the Orbit build on main until 18:00 (your deadline).",
+    );
+    expect(h.sup.list()[0]?.deadline).toBe(watch?.endsAt);
+
+    h.time.now = new Date(2026, 11, 11, 18, 5).getTime();
+    await h.sup.tick();
+
+    expect(h.raise).toHaveBeenCalledTimes(1);
+    expect(h.raise.mock.calls[0]?.[0].text).toMatch(/stopped watching/);
+    expect(h.ledger.get(id)).toMatchObject({ status: "ended", endReason: "deadline" });
+  });
+
+  it("a failure 10 minutes before the deadline is told without waiting for the next tick", async () => {
+    const at17 = new Date(2026, 11, 11, 17, 0).getTime();
+    const h = await harness({ now: at17 });
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+    await startWatching(h, orbit, { until: "18:00" });
+    h.time.now = new Date(2026, 11, 11, 17, 50).getTime();
+    h.deliver(
+      orbit,
+      await editorEvent(
+        orbit,
+        "Orbit.log",
+        editorLog("09.00.10", "failed", orbit.projectDir),
+        h.time.now,
+      ),
+    );
+    await vi.waitFor(() => expect(h.raise).toHaveBeenCalledTimes(1));
+    expect(h.raise.mock.calls[0]?.[0].text).toMatch(/failed/);
+  });
+
+  describe("a failure in the last 15 minutes of a deadline", () => {
+    async function failInWindow(
+      moment: TellMoment,
+      showNotice?: Mock<(text: string) => void>,
+      phone?: BuildWatchSupervisorDeps["phone"],
+    ) {
+      const at17 = new Date(2026, 11, 11, 17, 0).getTime();
+      const h = await harness({
+        now: at17,
+        moment,
+        ...(showNotice || phone
+          ? { deps: { ...(showNotice ? { showNotice } : {}), ...(phone ? { phone } : {}) } }
+          : {}),
+      });
+      const orbit = await makeProject(h.root, "Orbit");
+      await h.sup.start();
+      await startWatching(h, orbit, { until: "18:00" });
+      h.time.now = new Date(2026, 11, 11, 17, 50).getTime();
+      h.deliver(
+        orbit,
+        await editorEvent(
+          orbit,
+          "Orbit.log",
+          editorLog("09.00.10", "failed", orbit.projectDir),
+          h.time.now,
+        ),
+      );
+      return h;
+    }
+
+    it("in a game is an overlay notice, not voice", async () => {
+      const showNotice = vi.fn<(text: string) => void>();
+      const h = await failInWindow("game", showNotice);
+      await vi.waitFor(() => expect(showNotice).toHaveBeenCalledTimes(1));
+      expect(showNotice.mock.calls[0]?.[0]).toMatch(/Orbit.*failed|failed.*Orbit/s);
+      expect(h.raise).not.toHaveBeenCalled();
+      await vi.waitFor(() => expect(h.setNextDecision).toHaveBeenCalledTimes(1));
+    });
+
+    it("in a game with no notice to show is raised instead", async () => {
+      const h = await failInWindow("game");
+      await vi.waitFor(() => expect(h.raise).toHaveBeenCalledTimes(1));
+    });
+
+    it("while away with no reachable phone waits for your return, with no voice and no notice", async () => {
+      const showNotice = vi.fn<(text: string) => void>();
+      const alert = vi.fn<(a: { title: string; body: string }) => boolean>(() => true);
+      const h = await failInWindow("away", showNotice, { reachable: () => false, alert });
+      await h.sup.tick();
+      await h.sup.tick();
+      expect(h.raise).not.toHaveBeenCalled();
+      expect(showNotice).not.toHaveBeenCalled();
+      expect(alert).not.toHaveBeenCalled();
+      h.attention.moment = "free";
+      await h.sup.tick();
+      await vi.waitFor(() => expect(h.raise).toHaveBeenCalledTimes(1));
+    });
+
+    it("while free is raised, and shows no notice", async () => {
+      const showNotice = vi.fn<(text: string) => void>();
+      const h = await failInWindow("free", showNotice);
+      await vi.waitFor(() => expect(h.raise).toHaveBeenCalledTimes(1));
+      expect(showNotice).not.toHaveBeenCalled();
+    });
+  });
+
+  it("renders a deadline's end fresh after midnight, not as the stored 'tomorrow'", async () => {
+    const at23 = new Date(2026, 11, 11, 23, 0).getTime();
+    const h = await harness({ now: at23 });
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+    const id = await startWatching(h, orbit, { until: "6" });
+    expect(h.ledger.get(id)?.promise).toMatch(/I'll watch until 06:00 tomorrow\.$/);
+    expect(h.upsertTask.mock.calls.at(-1)?.[0].summary).toMatch(/until 06:00 tomorrow\.$/);
+
+    // The same watch, listed after midnight: 06:00 is today now.
+    h.time.now = new Date(2026, 11, 12, 1, 0).getTime();
+    expect(h.sup.list()[0]?.promise).toMatch(/I'll watch until 06:00\.$/);
+    expect(h.sup.list()[0]?.promise).not.toMatch(/tomorrow/);
+    await h.sup.tick();
+    expect(h.upsertTask.mock.calls.at(-1)?.[0].summary).toMatch(/until 06:00\.$/);
+    expect(h.upsertTask.mock.calls.at(-1)?.[0].summary).not.toMatch(/tomorrow/);
+  });
+
+  it("an ended watch keeps the words it was given, even after midnight", async () => {
+    const at23 = new Date(2026, 11, 11, 23, 0).getTime();
+    const h = await harness({ now: at23 });
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+    const id = await startWatching(h, orbit, { until: "6" });
+    await h.sup.cancel(id);
+    h.time.now = new Date(2026, 11, 12, 1, 0).getTime();
+    const [listed] = h.sup.list();
+    expect(listed?.status).toBe("ended");
+    expect(listed?.promise).toMatch(/I'll watch until 06:00 tomorrow\.$/);
+  });
+
+  it("the phone line names no Mission Inbox item when there is no inbox", async () => {
+    const alert = vi.fn(() => false);
+    const h = await harness({
+      moment: "away",
+      deps: { phone: { reachable: () => true, alert }, inbox: undefined as never },
+    });
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+    await startWatching(h, orbit);
+    h.deliver(
+      orbit,
+      await editorEvent(
+        orbit,
+        "Orbit.log",
+        editorLog("09.00.10", "failed", orbit.projectDir),
+        T0 + 10,
+      ),
+    );
+    h.time.now = T0 + 1_000;
+    await h.sup.tick();
+    const digest = h.holdInDigest.mock.calls.map((c) => c[0].text);
+    expect(digest.some((t) => /^The Orbit build failed on main at \d\d:\d\d\.$/.test(t))).toBe(
+      true,
+    );
+    expect(digest.some((t) => /Mission Inbox/.test(t))).toBe(false);
+  });
+
+  it("refuses an unclear until and records nothing", async () => {
+    const h = await harness();
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+
+    const outcome = await h.sup.watch({ subject: orbit, until: "when it feels right" });
+
+    expect(outcome).toMatchObject({ ok: false, reason: "deadline" });
+    expect(h.ledger.list()).toEqual([]);
+  });
+
+  it("ends a watch whose deadline passed while the daemon was down, in the digest", async () => {
+    const root = await tempRoot();
+    const at17 = new Date(2026, 11, 11, 17, 0).getTime();
+    const before = await harness({ root, now: at17 });
+    const orbit = await makeProject(root, "Orbit");
+    await before.sup.start();
+    const id = await startWatching(before, orbit, { until: "18:00" });
+    await before.sup.stop();
+
+    const after = await harness({
+      root,
+      ledgerFile: before.ledgerFile,
+      now: new Date(2026, 11, 11, 19, 0).getTime(),
+    });
+    await after.sup.start();
+
+    expect(after.holdInDigest).toHaveBeenCalledTimes(1);
+    expect(after.holdInDigest.mock.calls[0]?.[0].text).toMatch(/stopped watching/);
+    expect(after.raise).not.toHaveBeenCalled();
+    expect(after.ledger.get(id)).toMatchObject({ status: "ended", endReason: "deadline" });
+  });
+
   it("resumes after a restart and closes overdue watches", async () => {
     const root = await tempRoot();
     const before = await harness({ root });
@@ -740,7 +1085,7 @@ describe("BuildWatchSupervisor", () => {
 
   it("an overdue watch's end is read out with the digest even when a failure stands", async () => {
     const root = await tempRoot();
-    const before = await harness({ root, interruptible: false });
+    const before = await harness({ root, moment: "busy" });
     const comet = await makeProject(root, "Comet");
     await before.sup.start();
     const id = await startWatching(before, comet, new Date(T0 + HOUR));
@@ -836,7 +1181,7 @@ describe("BuildWatchSupervisor", () => {
 
   it("a fix while she was off means a failure held from before is never told", async () => {
     const root = await tempRoot();
-    const before = await harness({ root, interruptible: false, ubtApproved: true });
+    const before = await harness({ root, moment: "busy", ubtApproved: true });
     const orbit = await makeProject(root, "Orbit");
     await before.sup.start();
     const id = await startWatching(before, orbit);
@@ -1080,7 +1425,7 @@ describe("BuildWatchSupervisor", () => {
   });
 
   it("Stop in the inbox cancels the watch", async () => {
-    const h = await harness({ interruptible: false });
+    const h = await harness({ moment: "busy" });
     const orbit = await makeProject(h.root, "Orbit");
     await h.sup.start();
     const id = await startWatching(h, orbit);
@@ -1105,7 +1450,7 @@ describe("BuildWatchSupervisor", () => {
       expect.objectContaining({ taskId: `watch:${id}`, status: "stopped" }),
     );
 
-    h.attention.interruptible = true;
+    h.attention.moment = "free";
     await h.sup.tick();
     expect(h.raise).not.toHaveBeenCalled();
     expect(h.holdInDigest).not.toHaveBeenCalled();
@@ -1353,7 +1698,7 @@ describe("BuildWatchSupervisor", () => {
 
   // Ruling 10: an ended watch can still owe a line.
   it("tells a lost source once, at the next good moment after the watch ended", async () => {
-    const h = await harness({ interruptible: false });
+    const h = await harness({ moment: "busy" });
     const orbit = await makeProject(h.root, "Orbit");
     await h.sup.start();
     const id = await startWatching(h, orbit);
@@ -1365,7 +1710,7 @@ describe("BuildWatchSupervisor", () => {
     expect(h.editors[0]?.stopped).toBe(true);
     expect(h.raise).not.toHaveBeenCalled();
 
-    h.attention.interruptible = true;
+    h.attention.moment = "free";
     h.time.now = T0 + 12 * MINUTE;
     await h.sup.tick();
     await h.sup.tick();
@@ -1386,7 +1731,7 @@ describe("BuildWatchSupervisor", () => {
 
   it("a line still owed at a restart goes to the digest", async () => {
     const root = await tempRoot();
-    const before = await harness({ root, interruptible: false });
+    const before = await harness({ root, moment: "busy" });
     const orbit = await makeProject(root, "Orbit");
     await before.sup.start();
     const id = await startWatching(before, orbit);

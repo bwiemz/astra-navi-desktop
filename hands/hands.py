@@ -600,13 +600,32 @@ class Controls:
                         text_chars += len(text[:400])
             except GLib.Error:
                 continue
-        return {
+        answer: dict[str, Any] = {
             "window": (window.get_name() or "")[:160],
             "controls": controls,
             "more": max(0, total - len(controls)),
             "text": texts,
             "nodes": len(nodes),
         }
+        # Where the window's own accessible puts its corner. On KDE Wayland that is
+        # (0, 0) while the controls are window-relative; the caller needs both.
+        with contextlib.suppress(GLib.Error):
+            if window.get_component_iface() is not None:
+                ext = Atspi.Component.get_extents(window, Atspi.CoordType.SCREEN)
+                if ext.width > 0 and ext.height > 0:
+                    answer["frame"] = {"x": int(ext.x), "y": int(ext.y)}
+        # Which toolkit drew the window: GTK 4 reports no usable positions on Wayland.
+        with contextlib.suppress(Exception):  # any failure just omits toolkit
+            app = window.get_application()
+            if app is not None:
+                tk_name = app.get_toolkit_name() or ""
+                tk_version = app.get_toolkit_version() or ""
+                if tk_name and tk_version:
+                    answer["toolkit"] = {
+                        "name": str(tk_name),
+                        "version": str(tk_version),
+                    }
+        return answer
 
     def _find(
         self, pid: int, title: str, name: str, number: int | None, fields: bool

@@ -38,6 +38,8 @@ export interface FakeWindow {
   keepAbove?: boolean;
   outputName?: string;
   frameGeometry?: { x: number; y: number; width: number; height: number };
+  /** Where the client area is; real KWin always has it, so a window without it is the odd one. */
+  clientGeometry?: { x: number; y: number; width: number; height: number };
   /** Reading its place throws an error that quotes its title, as a failing script might. */
   broken?: boolean;
 }
@@ -95,6 +97,7 @@ interface KwinWindow {
   desktops: unknown[];
   output: { name: string } | null;
   frameGeometry: { x: number; y: number; width: number; height: number };
+  clientGeometry?: { x: number; y: number; width: number; height: number };
   captionChanged: Signal;
   frameGeometryChanged: Signal;
   interactiveMoveResizeStarted: Signal;
@@ -251,6 +254,7 @@ export async function startKwinStandIn(
         };
         geomChanged.fire(prev);
       },
+      ...(w.clientGeometry ? { clientGeometry: { ...w.clientGeometry } } : {}),
       captionChanged: signal(scriptError),
       frameGeometryChanged: geomChanged,
       interactiveMoveResizeStarted: signal(scriptError),
@@ -275,14 +279,8 @@ export async function startKwinStandIn(
   let active: KwinWindow | null =
     windows.find((w) => w.internalId === options.activeId) ?? windows[0] ?? null;
 
-  const virtualWidth = Math.max(
-    1920,
-    ...screens.map((s) => s.geometry.x + s.geometry.width),
-  );
-  const virtualHeight = Math.max(
-    1080,
-    ...screens.map((s) => s.geometry.y + s.geometry.height),
-  );
+  const virtualWidth = Math.max(1920, ...screens.map((s) => s.geometry.x + s.geometry.width));
+  const virtualHeight = Math.max(1080, ...screens.map((s) => s.geometry.y + s.geometry.height));
 
   const workspace = {
     windowList: () => windows,

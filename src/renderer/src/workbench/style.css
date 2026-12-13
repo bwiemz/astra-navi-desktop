@@ -1,16 +1,19 @@
+@import "../theme.css";
+
+/* The workbench's own names, pointed at Astra Navi's holographic tokens (theme.css). */
 :root {
   color-scheme: dark;
-  --bg: #0f172a;
-  --surface: #1e293b;
-  --surface-alt: #0b1220;
-  --border: #334155;
-  --text: #e2e8f0;
-  --muted: #94a3b8;
-  --accent: #38bdf8;
-  --ok: #22c55e;
-  --warn: #f59e0b;
-  --danger: #ef4444;
-  --pinned: #c084fc;
+  --bg: var(--void);
+  --surface: var(--hull);
+  --surface-alt: #040b18;
+  --border: rgb(120 200 255 / 20%);
+  --text: var(--starlight);
+  --muted: var(--nebula);
+  --accent: var(--holo);
+  --ok: var(--signal);
+  --warn: var(--beacon);
+  --danger: var(--flare);
+  --pinned: #c4a8ff;
 }
 
 * {
@@ -19,8 +22,8 @@
 
 body {
   margin: 0;
-  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
-  background: var(--bg);
+  font-family: var(--font-body);
+  background: var(--starfield), var(--bg);
   color: var(--text);
   font-size: 13px;
   line-height: 1.45;
@@ -49,7 +52,9 @@ body {
 }
 
 .wb-brand strong {
-  font-size: 14px;
+  font-family: var(--font-display);
+  font-size: 15px;
+  font-weight: 700;
 }
 
 .wb-brand span {
@@ -79,16 +84,18 @@ body {
 }
 
 .wb-nav-btn:hover {
-  background: rgba(51, 65, 85, 0.35);
+  background: var(--hull);
 }
 
 .wb-nav-btn.active {
-  background: var(--surface);
-  border-color: var(--accent);
+  background: var(--holo-soft);
+  border-color: var(--edge-strong);
+  box-shadow: inset 2px 0 0 var(--accent);
 }
 
 .wb-nav-title {
-  font-size: 13px;
+  font-family: var(--font-display);
+  font-size: 13.5px;
   font-weight: 600;
 }
 
@@ -115,7 +122,9 @@ body {
 
 .wb-header h1 {
   margin: 0;
-  font-size: 16px;
+  font-family: var(--font-display);
+  font-size: 17px;
+  font-weight: 700;
 }
 
 .wb-subtitle,
@@ -141,9 +150,9 @@ body {
 }
 
 .card {
-  background: var(--surface);
+  background: linear-gradient(180deg, rgb(98 227 255 / 5%), transparent 40%), var(--surface);
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: 10px;
   padding: 14px;
   margin-bottom: 14px;
 }
@@ -159,8 +168,9 @@ body {
 .card-title,
 .card h2 {
   margin: 0 0 8px;
-  font-size: 14px;
-  font-weight: 600;
+  font-family: var(--font-display);
+  font-size: 14.5px;
+  font-weight: 700;
 }
 
 .muted {
@@ -171,23 +181,24 @@ body {
   display: inline-block;
   padding: 2px 8px;
   border-radius: 999px;
+  font-family: var(--font-display);
   font-size: 11px;
   font-weight: 600;
-  background: #334155;
+  background: var(--hull-hi);
   color: var(--text);
 }
 
 .badge.done,
 .badge.active,
 .badge.ok {
-  background: rgba(34, 197, 94, 0.16);
-  color: #86efac;
+  background: var(--signal-soft);
+  color: var(--signal);
 }
 
 .badge.running,
 .badge.planned {
-  background: rgba(56, 189, 248, 0.18);
-  color: #7dd3fc;
+  background: var(--holo-soft);
+  color: var(--holo);
 }
 
 .badge.awaiting_approval,
@@ -196,8 +207,8 @@ body {
 .badge.warn,
 .badge.needs_recalibration,
 .badge.proposed {
-  background: rgba(245, 158, 11, 0.18);
-  color: #fcd34d;
+  background: var(--beacon-soft);
+  color: var(--beacon);
 }
 
 .badge.blocked,
@@ -206,13 +217,13 @@ body {
 .badge.cancelled,
 .badge.critical,
 .badge.revoked {
-  background: rgba(239, 68, 68, 0.18);
-  color: #fca5a5;
+  background: var(--flare-soft);
+  color: var(--flare);
 }
 
 .badge.pinned {
-  background: rgba(192, 132, 252, 0.2);
-  color: #e9d5ff;
+  background: rgb(196 168 255 / 18%);
+  color: var(--pinned);
 }
 
 .btn-row,
@@ -229,17 +240,28 @@ body {
 }
 
 button {
-  background: #334155;
+  background: var(--hull-hi);
   color: var(--text);
-  border: 1px solid #475569;
-  border-radius: 6px;
+  border: 1px solid var(--edge);
+  border-radius: 7px;
   padding: 6px 10px;
+  font-family: var(--font-display);
   font-size: 12px;
+  font-weight: 600;
   cursor: pointer;
 }
 
 button:hover:not(:disabled) {
-  background: #475569;
+  background: var(--hull);
+  border-color: var(--edge-strong);
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--holo);
+  outline-offset: 2px;
 }
 
 button:disabled {
@@ -248,22 +270,28 @@ button:disabled {
 }
 
 button.btn-primary {
-  background: #0284c7;
-  border-color: #38bdf8;
-  color: #fff;
-  font-weight: 600;
+  background: var(--holo);
+  border-color: var(--holo);
+  color: var(--holo-ink);
+  font-weight: 700;
+}
+
+button.btn-primary:hover:not(:disabled) {
+  background: var(--holo-hi);
+  border-color: var(--holo-hi);
+  box-shadow: var(--glow);
 }
 
 button.btn-ok {
-  background: #15803d;
-  border-color: #166534;
-  color: #fff;
+  background: var(--signal-soft);
+  border-color: rgb(108 245 194 / 60%);
+  color: var(--signal);
 }
 
 button.btn-danger {
-  background: #b91c1c;
-  border-color: #991b1b;
-  color: #fff;
+  background: var(--flare-soft);
+  border-color: rgb(255 107 139 / 65%);
+  color: var(--flare);
 }
 
 input[type="text"],
@@ -282,6 +310,11 @@ textarea {
 
 input[type="checkbox"] {
   width: auto;
+}
+
+input[type="checkbox"],
+input[type="range"] {
+  accent-color: var(--holo);
 }
 
 input[type="range"] {
@@ -350,16 +383,16 @@ input[type="range"] {
 pre.code-box,
 .mono,
 .mono-readout {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--font-code);
   font-size: 11px;
 }
 
 pre.code-box {
   margin: 6px 0 0;
   padding: 8px;
-  background: #020617;
-  border: 1px solid #1e293b;
-  border-radius: 4px;
+  background: #040b18;
+  border: 1px solid var(--hull-line);
+  border-radius: 6px;
   white-space: pre-wrap;
   word-break: break-word;
   max-height: 180px;
@@ -429,11 +462,21 @@ pre.code-box {
   border: 1px solid var(--border);
 }
 
-.seg-stt { background: #38bdf8; }
-.seg-llm { background: #a855f7; }
-.seg-tools { background: #f59e0b; }
-.seg-tts { background: #22c55e; }
-.seg-overhead { background: #64748b; }
+.seg-stt {
+  background: var(--holo);
+}
+.seg-llm {
+  background: #c4a8ff;
+}
+.seg-tools {
+  background: var(--beacon);
+}
+.seg-tts {
+  background: var(--signal);
+}
+.seg-overhead {
+  background: var(--nebula-dim);
+}
 
 .budget-meter {
   height: 12px;
@@ -459,7 +502,7 @@ pre.code-box {
   width: 100%;
   border-radius: 8px;
   border: 1px solid var(--border);
-  background: #090e1a;
+  background: #040b18;
 }
 
 .mono-readout {

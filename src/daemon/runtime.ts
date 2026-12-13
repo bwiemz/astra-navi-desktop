@@ -917,6 +917,7 @@ export class AstraDaemon {
       getReach: () => this.reach,
       getWorkspace: () => this.getWorkspaceDir(),
       getIdeBridgeServer: () => this.ideBridgeServer,
+      showNotice: (text) => this.showNotice(text),
       overrides: this.options.buildWatchOverrides,
     });
     this.voiceAudio = createVoiceAudioHandlers({
@@ -5171,7 +5172,7 @@ export class AstraDaemon {
         pid: process.pid,
         uptimeMs: this.startedAtMs ? Date.now() - this.startedAtMs : 0,
       }),
-      health: () => this.health(),
+      health: async () => ({ ...(await this.health()), locked: this.isLocked() }),
       status: () => this.status(),
       "handsOff.set": async (params) => {
         const off = params["off"] === true;
@@ -5309,6 +5310,8 @@ export class AstraDaemon {
       clearTimeout(this.healthyTimer);
       this.healthyTimer = null;
     }
+    // Her voice and ears too, before the first wait: what is waiting to be heard is not heard.
+    const { voiceClosed, earsClosed } = this.voiceAudio.beginClose();
     await this.startupGuard?.markBootHealthy().catch(() => undefined);
 
     if (this.watchTimer) {
@@ -5353,7 +5356,6 @@ export class AstraDaemon {
     this.noticeWatch?.dispose();
     this.agendaWatch?.stop();
     void this.sight?.rest();
-    const { voiceClosed, earsClosed } = this.voiceAudio.beginClose();
 
     const closing = (async () => {
       // Stop registered subsystems in reverse registration order.
