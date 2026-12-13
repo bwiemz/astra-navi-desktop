@@ -1114,6 +1114,9 @@ describe("save_task: blanks inside commands (I2, M-c)", () => {
     ["pypy3 -c 'print(1)' '{{folder}}'", "pypy3 -c"],
     ["nodejs -e '1' '{{folder}}'", "nodejs -e"],
     ["echo 'du -sh $1' | sh -s '{{folder}}'", "sh -s"],
+    // A redirection glued to the program ends its word, as the shell reads it (F4).
+    ["sudo>/dev/null du -sh '{{folder}}'", "sudo"],
+    ["'ssh'>/dev/null pve du -sh '{{folder}}'", "ssh"],
   ])("refuses a blank in %s", (command, word) => {
     expect(reasonOn(local(command), false)).toBe(runsAnother(word));
     expect(reasonOn(remote(command), false)).toBe(runsAnother(word));
@@ -1138,6 +1141,8 @@ describe("save_task: blanks inside commands (I2, M-c)", () => {
     "ls -la '{{folder}}' 2>/dev/null | wc -l",
     "du -sh '{{folder}}' >&2",
     "python3 '{{folder}}'/tidy.py",
+    "du -sh '{{folder}}'>/tmp/x",
+    "echo 'a>b' '{{folder}}'",
   ])("does not take a redirection or a script for a runner: %s", (command) => {
     expect(reasonOn(local(command), false)).toBe("OK");
   });

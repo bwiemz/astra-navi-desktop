@@ -204,7 +204,8 @@ interface ShellWord {
 
 /**
  * The words of each simple command in a line, as the shell would hand them on: quotes and
- * escapes taken off, split at an unquoted `;`, `|`, `&`, `(`, `)`, backtick or line break. An
+ * escapes taken off, split at an unquoted `;`, `|`, `&`, `(`, `)`, backtick or line break, and
+ * a word ended where an unquoted `>` or `<` starts a redirection (`sudo>/dev/null`). An
  * `&` right after a bare `>` or `<`, or a `|` right after a bare `>`, is part of a redirection
  * (`2>&1`, `<&3`, `>|`) and splits nothing. An `&` before `>` still splits: bash reads `x &>y`
  * as a redirection, but a POSIX sh runs `x` in the background and `>y …` as a command of its
@@ -257,6 +258,19 @@ function simpleCommands(line: string): ShellWord[][] {
       word += ch;
       if (!quoted) bare += ch;
       lastBare = ch;
+    } else if (
+      (ch === ">" || ch === "<") &&
+      inWord &&
+      (quoted || !/^(?:\d*|\{[A-Za-z_][A-Za-z0-9_]*\})[<>]*$/.test(bare))
+    ) {
+      // An unquoted `>` or `<` ends the word before it and starts a redirection, as the shell
+      // reads `sudo>/dev/null`. Bare digits or `{fd}` just before it are the redirection's own
+      // (`2>`), and so is the rest of its operator (`>>`, `<>`).
+      endWord();
+      word = ch;
+      bare = ch;
+      lastBare = ch;
+      inWord = true;
     } else if (";|&()`\n\r".includes(ch)) {
       endCommand();
     } else {
