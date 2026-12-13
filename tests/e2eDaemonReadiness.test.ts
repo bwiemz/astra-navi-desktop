@@ -152,4 +152,52 @@ describe("waiting for a daemon to be ready", () => {
       }),
     ).resolves.toBe("abc123");
   });
+
+  // The daemon takes connections, and its token is readable, before its start() is over: a
+  // `health` asked in between answers `ok: false`. The CLI says "AstraDaemon listening on"
+  // only once start() has returned, so for a daemon in another process that line, not a
+  // socket that answers, is what says it is ready (as `await start()` is for one in this one).
+  async function expectSubprocessWaitsForListeningLine(
+    socketPath: string,
+    tokenPath: string,
+    normalize: IpcAddressNormalizer,
+  ): Promise<void> {
+    let listeningLineSeen = false;
+    const options = {
+      isSubprocess: true,
+      isListeningLineSeen: () => listeningLineSeen,
+      normalize,
+    };
+    await expect(waitForDaemonReady(socketPath, tokenPath, 400, options)).rejects.toThrow(
+      /Timed out.*listening line not seen/,
+    );
+    const ready = waitForDaemonReady(socketPath, tokenPath, 3_000, options);
+    setTimeout(() => {
+      listeningLineSeen = true;
+    }, 100);
+    await expect(ready).resolves.toBe("abc123");
+  }
+
+  onAPosixHost(
+    "on POSIX, waits for a subprocess daemon's listening line, not only a socket that answers",
+    async () => {
+      forcePlatform("linux");
+      const socketPath = join(dir, "daemon.sock");
+      const tokenPath = join(dir, "daemon.token");
+      writeFileSync(tokenPath, "abc123\n", { mode: 0o600 });
+      chmodSync(tokenPath, 0o600);
+      await listenAt(socketPath, 0o600);
+      await expectSubprocessWaitsForListeningLine(socketPath, tokenPath, normalizeIpcSocketPath);
+    },
+  );
+
+  it("on Windows, waits for a subprocess daemon's listening line, not only a pipe that answers", async () => {
+    forcePlatform("win32");
+    const socketPath = join(dir, "daemon.sock");
+    const pipe = pipeStandIn(socketPath);
+    const tokenPath = join(dir, "daemon.token");
+    writeFileSync(tokenPath, "abc123\n");
+    await listenAt(pipe.listenOn, 0o755);
+    await expectSubprocessWaitsForListeningLine(socketPath, tokenPath, pipe.normalize);
+  });
 });

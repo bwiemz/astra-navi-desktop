@@ -5282,6 +5282,8 @@ export class AstraDaemon {
       clearTimeout(this.healthyTimer);
       this.healthyTimer = null;
     }
+    // Her voice and ears too, before the first wait: what is waiting to be heard is not heard.
+    const { voiceClosed, earsClosed } = this.voiceAudio.beginClose();
     await this.startupGuard?.markBootHealthy().catch(() => undefined);
 
     if (this.watchTimer) {
@@ -5326,7 +5328,6 @@ export class AstraDaemon {
     this.noticeWatch?.dispose();
     this.agendaWatch?.stop();
     void this.sight?.rest();
-    const { voiceClosed, earsClosed } = this.voiceAudio.beginClose();
 
     const closing = (async () => {
       // Stop registered subsystems in reverse registration order.
