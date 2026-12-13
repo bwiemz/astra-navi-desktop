@@ -194,6 +194,22 @@ export interface CarryOnJob {
   task: string;
 }
 
+/** Why a job "carry on" started fails after a restart: what his turn gave it was not kept. */
+export const CARRY_ON_STOPPED_BY_RESTART =
+  "Stopped when the app closed; ask her again to finish it.";
+
+/**
+ * The run a restart gives back to a job "carry on" started (its payload says `carryOn`): it
+ * fails at once, as the task his turn gave the job was kept in memory only. Without a run the
+ * job would show as running for good and hold a slot. Undefined for every other job.
+ */
+export function carryOnRunAfterRestart(
+  payload: Readonly<Record<string, unknown>> | undefined,
+): (() => Promise<never>) | undefined {
+  if (payload?.["carryOn"] !== true) return undefined;
+  return () => Promise.reject(new Error(CARRY_ON_STOPPED_BY_RESTART));
+}
+
 /** How a background job "carry on" started ended. */
 export interface CarryOnSettled {
   status: "done" | "failed" | "cancelled";

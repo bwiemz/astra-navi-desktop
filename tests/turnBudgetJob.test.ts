@@ -1,13 +1,17 @@
 /**
  * The background job "carry on" starts (phase 7b), through the real agent queue: how it is
  * queued and reported, that nothing from outside can hand a job his words, and that after a
- * restart the job is not run again without what his turn had given it.
+ * restart the job is not run again without what his turn had given it: it fails and says why.
  */
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AgentQueueManager, type AgentJob } from "../src/core/agentQueueCore.ts";
+import {
+  AgentQueueManager,
+  TERMINAL_AGENT_STATES,
+  type AgentJob,
+} from "../src/core/agentQueueCore.ts";
 import type { Brain } from "../src/core/brain.ts";
 import { ConfigStore } from "../src/core/config.ts";
 import type { LocalEngine } from "../src/core/engine.ts";
@@ -253,6 +257,7 @@ describe("continueInBackground", () => {
     const record = must(queue.getDurableStore()?.getJob(started.id), "durable record");
     expect(record.payload).toEqual({
       title: "Read the fuel log on the share and add up the figures.",
+      carryOn: true,
     });
     expect(JSON.stringify(record)).not.toContain(MARKER);
     const onDisk = await readFile(statePath, "utf8");
@@ -336,6 +341,16 @@ function whenEnded(queue: AgentQueueManager, id: string): Promise<AgentJob> {
   });
 }
 
+/** The job once it has ended, whether that was before this was asked or after. */
+async function endOf(queue: AgentQueueManager, id: string): Promise<AgentJob> {
+  const ended = whenEnded(queue, id);
+  const now = (await queue.list()).find((j) => j.id === id);
+  return now && TERMINAL_AGENT_STATES.has(now.state) ? now : ended;
+}
+
+/** What a carry-on job says once a restart has lost the task his turn gave it. */
+const STOPPED_BY_RESTART = "Stopped when the app closed; ask her again to finish it.";
+
 describe("a carry-on job and the queue's other ways in", () => {
   it("an external job spec carrying ownerWords arrives without it", async () => {
     const root = await tempDir("astra-carry-on-rpc-");
@@ -369,7 +384,7 @@ describe("a carry-on job and the queue's other ways in", () => {
     expect(turn).not.toHaveProperty("ownerWords");
   });
 
-  it("an offer job is not re-run after a restart", async () => {
+  it("an offer job running at shutdown is not re-run after a restart: told to go ahead, it fails", async () => {
     const root = await tempDir("astra-carry-on-restart-");
     const dataDir = join(root, "data");
     const workspace = join(root, "workspace");
@@ -409,12 +424,62 @@ describe("a carry-on job and the queue's other ways in", () => {
     expect(offerJob.payload ?? {}).not.toHaveProperty("task");
     expect(listed.find((j) => j.id === "job-control")?.state).toBe("waiting_approval");
 
-    // Told to go ahead, the control runs its task again; the offer job has nothing to run.
+    // Told to go ahead, the control runs its task again; the offer job has nothing to run, so
+    // it fails and says why, rather than hold a slot as "running" for good.
+    const offerEnded = whenEnded(recovered, offer.id);
     await recovered.resume(offer.id);
     const controlEnded = whenEnded(recovered, "job-control");
     await recovered.resume("job-control");
     expect((await controlEnded).state).toBe("done");
     expect(reran.mock.calls.map((call) => call[2])).toEqual(["job-control"]);
-    expect((await recovered.list()).find((j) => j.id === offer.id)?.state).toBe("running");
+    expect(await offerEnded).toMatchObject({ state: "failed", error: STOPPED_BY_RESTART });
+    expect(recovered.listSync().filter((j) => j.state === "running")).toEqual([]);
+  });
+
+  it("an offer job still queued at shutdown fails after a restart, and frees its slot", async () => {
+    const root = await tempDir("astra-carry-on-queued-");
+    const dataDir = join(root, "data");
+    const workspace = join(root, "workspace");
+    const first = await startDaemon(dataDir, workspace);
+    const queue = must(first.getAgentQueue(), "agentQueue");
+    // Every slot is taken, so the offer job waits in line.
+    const busy: Promise<void>[] = [];
+    for (let i = 0; i < queue.maxConcurrency; i += 1) {
+      busy.push(
+        new Promise<void>((began) => {
+          void queue.enqueue({
+            id: `job-busy-${i}`,
+            title: `Busy ${i}`,
+            idempotent: false,
+            run: ({ signal }) => {
+              began();
+              return held({ text: "", signal });
+            },
+          });
+        }),
+      );
+    }
+    await Promise.all(busy);
+    const { controller, chats } = await handlers(queue, held);
+    const offer = must(await controller.continueInBackground(JOB, () => undefined), "offer job");
+    expect(queue.listSync().find((j) => j.id === offer.id)?.state).toBe("queued");
+    await first.stop();
+    expect(chats).toHaveLength(0);
+
+    // The busy jobs come back waiting for a yes, so the offer job is started at once, and fails.
+    const second = await startDaemon(dataDir, workspace);
+    const recovered = must(second.getAgentQueue(), "agentQueue");
+    const reran = vi.spyOn(second, "runQueuedTask").mockResolvedValue("ran again");
+    const ended = await endOf(recovered, offer.id);
+    expect(ended).toMatchObject({ state: "failed", error: STOPPED_BY_RESTART });
+    expect(reran).not.toHaveBeenCalled();
+    const listed = await recovered.list();
+    expect(listed.filter((j) => j.state === "running")).toEqual([]);
+    expect(
+      listed
+        .filter((j) => j.state === "waiting_approval")
+        .map((j) => j.id)
+        .sort(),
+    ).toEqual(["job-busy-0", "job-busy-1", "job-busy-2"]);
   });
 });

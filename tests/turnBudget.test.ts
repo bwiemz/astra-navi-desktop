@@ -4,7 +4,9 @@ import {
   DEFAULT_TURN_BUDGETS,
   OFFER_LAPSE_MS,
   WRAP_UP_LINES,
+  CARRY_ON_STOPPED_BY_RESTART,
   budgetKindOf,
+  carryOnRunAfterRestart,
   carryOnTitle,
   createTurnBudget,
   cutWhole,
@@ -218,5 +220,16 @@ describe("the carry-on job's text", () => {
     expect(carryOnTitle("Add up\nthe invoices.")).toBe("Add up the invoices.");
     expect(carryOnTitle(`${"word ".repeat(16)}and more`)).toBe("word ".repeat(16).trimEnd());
     expect(Array.from(carryOnTitle("😀".repeat(100)))).toHaveLength(80);
+  });
+});
+
+describe("a carry-on job after a restart", () => {
+  it("fails at once, saying why, and only for a job marked carryOn", async () => {
+    const run = carryOnRunAfterRestart({ title: "Add up the invoices.", carryOn: true });
+    if (!run) throw new Error("no run for a carry-on job");
+    await expect(run()).rejects.toThrow(CARRY_ON_STOPPED_BY_RESTART);
+    expect(carryOnRunAfterRestart({ title: "Add up the invoices." })).toBeUndefined();
+    expect(carryOnRunAfterRestart({ carryOn: "true" })).toBeUndefined();
+    expect(carryOnRunAfterRestart(undefined)).toBeUndefined();
   });
 });

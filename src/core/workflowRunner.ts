@@ -118,6 +118,7 @@ import {
 } from "./semanticBridge.ts";
 import { createShipTools } from "./shipTools.ts";
 import { diffWorkflows, type WorkflowDiffResult } from "./textDiff.ts";
+import { carryOnRunAfterRestart } from "./turnBudget.ts";
 import { hasUnseen } from "./unseen.ts";
 import { sanitizeVisionOutput } from "./visionSidecar.ts";
 import { readWebPage } from "./web.ts";
@@ -5235,7 +5236,8 @@ export function registerWorkspaceWorkflowSubsystem(
             return async ({ job, signal, noteOutsideText }) =>
               daemon.runQueuedTask(taskStr, signal, job.id, noteOutsideText);
           }
-          return undefined;
+          // A job "carry on" started kept its task in memory only: it fails rather than hang.
+          return carryOnRunAfterRestart(record.payload);
         },
       });
     }

@@ -749,8 +749,9 @@ export function createAgencyMissionHandlers(
         // His words alone, on one line: what was done can hold text read from outside, and the
         // queue keeps, shows and tells its task before the run marks the job. The turn gets it all.
         task: oneLine(words),
-        // No task here: a restart could only run it again without what his turn gave it.
-        payload: { title },
+        // No task here: a restart could only run it again without what his turn gave it, so
+        // `carryOn` has it fail then (`carryOnRunAfterRestart`) instead of hang as running.
+        payload: { title, carryOn: true },
         idempotent: false,
         run: ({ job: running, signal, noteOutsideText }) =>
           runQueuedTask(task, signal, running.id, noteOutsideText),
