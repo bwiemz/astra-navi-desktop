@@ -99,7 +99,8 @@ export interface PipeOwnerChild {
 
 export type PipeOwnerSpawn = (file: string, args: readonly string[]) => PipeOwnerChild;
 
-const realSpawn: PipeOwnerSpawn = (file, args) =>
+/** How PowerShell is started for real (exported so a Windows test can watch the very child). */
+export const spawnPipeOwnerPowerShell: PipeOwnerSpawn = (file, args) =>
   spawn(file, [...args], { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
 
 const SID_RE = /^S-1-\d+(?:-\d+)*$/;
@@ -198,7 +199,7 @@ export class WindowsPipeOwnerHelper {
   }
 
   private start(): PipeOwnerChild {
-    const spawnFn = this.options.spawnFn ?? realSpawn;
+    const spawnFn = this.options.spawnFn ?? spawnPipeOwnerPowerShell;
     const child = spawnFn(this.program, [
       "-NoProfile",
       "-NonInteractive",

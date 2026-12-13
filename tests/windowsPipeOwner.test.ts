@@ -16,7 +16,9 @@ import { resolveCurrentWindowsUserSid } from "../src/daemon/ipcServer.ts";
 import {
   PIPE_OWNER_HELPER_SCRIPT,
   queryWindowsPipeServerOwnerSid,
+  spawnPipeOwnerPowerShell,
   WindowsPipeOwnerHelper,
+  type PipeOwnerChild,
 } from "../src/daemon/windowsPipeOwner.ts";
 import { fakePipeOwnerSpawn, type FakeAnswer } from "./helpers/fakePipeOwnerPowerShell.ts";
 
@@ -267,7 +269,7 @@ describe("queryWindowsPipeServerOwnerSid", () => {
 });
 
 describe.runIf(process.platform === "win32")("the pipe owner helper, on this Windows", () => {
-  it("gives this account's SID for a pipe this process serves, starting PowerShell once for three checks", async () => {
+  it("gives this account's SID for a pipe this process serves, starting PowerShell once for three checks, and ends it when let go", async () => {
     const pipe = `\\\\.\\pipe\\astranavi-owner-test-${String(process.pid)}-${randomBytes(4).toString("hex")}`;
     // Each check opens the pipe for its attributes and closes it again.
     const server = createServer((socket) => socket.on("error", () => undefined));
@@ -275,7 +277,19 @@ describe.runIf(process.platform === "win32")("the pipe owner helper, on this Win
       server.once("error", reject);
       server.listen(pipe, () => resolve());
     });
-    const helper = new WindowsPipeOwnerHelper(windowsSystemProgram("powershell.exe", process.env));
+    const children: PipeOwnerChild[] = [];
+    const ended: Promise<{ code: number | null; signal: string | null }>[] = [];
+    const helper = new WindowsPipeOwnerHelper(windowsSystemProgram("powershell.exe", process.env), {
+      // Started exactly as for real; kept, to see it end.
+      spawnFn: (file, args) => {
+        const child = spawnPipeOwnerPowerShell(file, args);
+        children.push(child);
+        ended.push(
+          new Promise((resolve) => child.on("close", (code, signal) => resolve({ code, signal }))),
+        );
+        return child;
+      },
+    });
     try {
       const expected = resolveCurrentWindowsUserSid().toUpperCase();
       const took: number[] = [];
@@ -290,8 +304,18 @@ describe.runIf(process.platform === "win32")("the pipe owner helper, on this Win
       expect(helper.startedCount).toBe(1);
       // The later checks skip the compile; a busy runner still gets plenty of room.
       expect(Math.max(took[1] ?? Infinity, took[2] ?? Infinity)).toBeLessThan(5_000);
+      // Let go while idle, it is told to end by closing its stdin, and it must: the same is how
+      // it ends after 30 s idle, and when this process exits.
+      helper.close();
+      const end = await Promise.race([
+        ended[0],
+        sleep(15_000).then(() => "still running 15 s after its stdin closed" as const),
+      ]);
+      expect(end).toEqual({ code: 0, signal: null });
+      expect(children).toHaveLength(1);
     } finally {
       helper.close();
+      for (const child of children) child.kill();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   }, 60_000);
