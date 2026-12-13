@@ -372,7 +372,7 @@ describe("checkSaveDraft", () => {
       /^this conversation read text from outside your own machines \(web_search\).*fresh conversation/,
     );
   });
-  it.skipIf(WINDOWS_TEMP_PATHS).each([
+  it.each([
     [
       "tool never used",
       cleanDrives({ steps: [{ tool: "write_file", args: { path: "a" } }], params: [] }),
@@ -457,16 +457,18 @@ describe("checkSaveDraft", () => {
       ).toBe(cantPreview(1));
     });
 
-    it.each([
-      "find '{{folder}}' -name '*.tmp' -delete | tee x",
-      "cd /tmp && rm -rf '{{folder}}'",
-      "rmdir '{{folder}}'; true; echo",
-      "shred '{{folder}}' && echo",
-      "unlink '{{folder}}'; echo",
-      "find '{{folder}}' -name '*.tmp' -exec rm {} +",
-      "Remove-Item '{{folder}}' -Recurse; echo",
-      "del '{{folder}}'; echo",
-    ])("refuses: %s", (command) => {
+    it
+      .skipIf(WINDOWS_TEMP_PATHS)
+      .each([
+        "find '{{folder}}' -name '*.tmp' -delete | tee x",
+        "cd /tmp && rm -rf '{{folder}}'",
+        "rmdir '{{folder}}'; true; echo",
+        "shred '{{folder}}' && echo",
+        "unlink '{{folder}}'; echo",
+        "find '{{folder}}' -name '*.tmp' -exec rm {} +",
+        "Remove-Item '{{folder}}' -Recurse; echo",
+        "del '{{folder}}'; echo",
+      ])("refuses: %s", (command) => {
       expect(reasonOf(cmdDraft(command))).toBe(cantPreview(1));
     });
 
