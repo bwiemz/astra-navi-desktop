@@ -336,6 +336,25 @@ describe("remember tells his words from her reading", () => {
     }
   });
 
+  it.each(["queue", "queue:job-1"])(
+    "a queued job's text (task %s) is not his words (Minor 6)",
+    async (taskId) => {
+      const { brain, memory, dispose } = await brainWithScript(async (tools) => {
+        await tools[TOOLS.remember]?.handler({ kind: "profile", text: SISTER_MIRA });
+        return "Noted.";
+      });
+      try {
+        expect(brain.send("Remember that my sister's name is Mira", { taskId })).toBe(true);
+        await brain.whenIdle();
+        const saved = memory.allHistory().find((m) => m.text === SISTER_MIRA);
+        expect(saved).toBeDefined();
+        expect(saved?.provenanceClass).toBe("agent_inferred");
+      } finally {
+        await dispose();
+      }
+    },
+  );
+
   it("a sentence from a web page she read is her reading, not his", async () => {
     const web: WebAccess = {
       search: async () => [],
@@ -452,6 +471,7 @@ describe("remember on a route that leaves this machine shows no other note", () 
   async function rememberOn(
     offMachine: boolean,
     words: readonly string[] = ["hmm"],
+    address?: string,
   ): Promise<{
     memory: MemoryStore;
     call: (input: Record<string, unknown>) => Promise<string>;
@@ -486,6 +506,7 @@ describe("remember on a route that leaves this machine shows no other note", () 
       step: () => 1,
       ownerWords: () => [...words],
       isOffMachineRoute: () => offMachine,
+      ...(address === undefined ? {} : { userAddress: () => address }),
     } as unknown as ToolHost;
     const tool = createTools(host)[TOOLS.remember] as unknown as {
       handler: (p: unknown) => Promise<string>;
@@ -522,6 +543,17 @@ describe("remember on a route that leaves this machine shows no other note", () 
       expect(reply).toContain("your reading is on the review list");
       expect(reply).not.toContain(SISTER_MIA);
       expect(closestCalls()).toBe(0);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("an empty address reads as Captain in her reply (Minor 5)", async () => {
+    const { memory, call, dispose } = await rememberOn(false, ["hmm"], "  ");
+    try {
+      const oldId = await seedTold(memory, SISTER_MIA);
+      const reply = await call({ kind: "profile", text: SISTER_MIRA, replaces: oldId });
+      expect(reply).toContain("Kept what Captain told you");
     } finally {
       await dispose();
     }

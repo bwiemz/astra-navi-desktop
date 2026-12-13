@@ -375,6 +375,30 @@ describe("Learner", () => {
     );
   });
 
+  it("does not show a guess held for his review as already known (Minor 4)", async () => {
+    const told = await store.save({
+      kind: "profile",
+      text: "Captain lives in Boston.",
+      source: "explicit",
+      provenanceClass: "owner_direct",
+    });
+    await store.holdConflictingGuess(
+      {
+        kind: "profile",
+        text: "Captain lives in Denver.",
+        source: "learned",
+        provenanceClass: "agent_inferred",
+        tags: ["learned"],
+      },
+      told.memory.id,
+    );
+    const { learner, asked } = makeLearner("NOTHING");
+    learner.record(LIGHTING);
+    await learner.reflect();
+    expect(asked[0]).toContain("Captain lives in Boston.");
+    expect(asked[0]).not.toContain("Denver");
+  });
+
   it("keeps the journal for next time when the model is not available", async () => {
     const { learner } = makeLearner(null);
     learner.record(LIGHTING);

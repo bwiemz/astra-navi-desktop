@@ -1481,7 +1481,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
               : saved;
           }
 
-          const address = host.userAddress?.() ?? "Captain";
+          const address = host.userAddress?.()?.trim() || "Captain";
           const addressTerms = addressTermsFor(address);
           // The closest note by meaning, looked up once: it can say which note a correction
           // means, and whether a plain save is about to sit beside a near-copy.

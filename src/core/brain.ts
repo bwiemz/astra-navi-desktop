@@ -2078,7 +2078,7 @@ export class Brain {
       !message.emptyRetry &&
       !message.omniAudio &&
       // A queued background job's text is written by a planner, not said by him.
-      message.taskId?.startsWith("queue:") !== true
+      !/^queue(?::|$)/.test(message.taskId ?? "")
     ) {
       const ownWords = ownerWordsOf(message.text);
       if (ownWords.length > 0) {

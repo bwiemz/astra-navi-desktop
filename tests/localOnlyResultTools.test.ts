@@ -6,10 +6,12 @@ import { LOCAL_ONLY_RESULT_TOOLS, TOOLS, type PolicyContext } from "../src/core/
 
 const CORE = join(import.meta.dirname, "..", "src", "core");
 
+const READS_SAVED_MEMORIES = "reads saved memories";
+
 /** What in a tool's own source shows that what it returns is local-only data. */
 const LOCAL_ONLY_SOURCES: readonly { pattern: RegExp; what: string }[] = [
   { pattern: /\bnoteLocalOnly\b/, what: "calls noteLocalOnly" },
-  { pattern: /\bhost\.recall\b/, what: "reads saved memories" },
+  { pattern: /\bhost\.recall\b/, what: READS_SAVED_MEMORIES },
   { pattern: /\bhost\.archive\b/, what: "reads past conversations" },
   { pattern: /\bhost\.connectors\b/, what: "reads connector records" },
   { pattern: /\bhost\.skillLoader\b/, what: "reads SKILL.md text" },
@@ -21,7 +23,8 @@ const WHOLLY_LOCAL_ONLY_FILES: ReadonlySet<string> = new Set(["noticeTools.ts", 
 
 /**
  * Tools that read saved notes yet are deliberately not in LOCAL_ONLY_RESULT_TOOLS, with why.
- * Listing `remember` there would mark every session that saves a note as local-only.
+ * Listing `remember` there would mark every session that saves a note as local-only. Only
+ * reading saved notes is excused: anything else such a tool reads must still be listed.
  */
 const READS_NOTES_BUT_SHOWS_NONE: ReadonlyMap<string, string> = new Map([
   [
@@ -51,6 +54,24 @@ async function toolSources(): Promise<ToolSource[]> {
     });
   }
   return found;
+}
+
+/** The tools whose source reads local-only data yet are not in LOCAL_ONLY_RESULT_TOOLS, with why. */
+function unlisted(sources: readonly ToolSource[]): string[] {
+  const missing: string[] = [];
+  for (const { file, tool, source } of sources) {
+    const reasons = LOCAL_ONLY_SOURCES.filter(({ pattern }) => pattern.test(source)).map(
+      ({ what }) => what,
+    );
+    if (WHOLLY_LOCAL_ONLY_FILES.has(file)) reasons.push(`is defined in ${file}`);
+    const unexcused = READS_NOTES_BUT_SHOWS_NONE.has(tool)
+      ? reasons.filter((reason) => reason !== READS_SAVED_MEMORIES)
+      : reasons;
+    if (unexcused.length > 0 && !LOCAL_ONLY_RESULT_TOOLS.has(tool)) {
+      missing.push(`${tool} (${file}): ${unexcused.join(", ")}`);
+    }
+  }
+  return missing;
 }
 
 function offMachineHost(offMachine: boolean): { host: ToolHost; audited: string[] } {
@@ -89,21 +110,27 @@ describe("LOCAL_ONLY_RESULT_TOOLS: one list of the tools whose results stay on t
     expect(sources.length).toBeGreaterThan(30);
     expect(sources.some((entry) => entry.tool === TOOLS.recall)).toBe(true);
 
-    const missing: string[] = [];
-    for (const { file, tool, source } of sources) {
-      const reasons = LOCAL_ONLY_SOURCES.filter(({ pattern }) => pattern.test(source)).map(
-        ({ what }) => what,
+    expect(unlisted(sources)).toEqual([]);
+  });
+
+  it("excuses remember only for reading notes, not for any other local-only source (Minor 9)", () => {
+    const remember = (source: string, file = "agentTools.ts"): ToolSource => ({
+      file,
+      tool: TOOLS.remember,
+      source,
+    });
+    expect(unlisted([remember("await host.recall?.closest(text, [kind])")])).toEqual([]);
+    for (const more of [
+      "await host.archive.search(query, 4)",
+      "await host.connectors?.search(query)",
+      "await host.skillLoader?.load(name)",
+      'host.noteLocalOnly?.(["episodes"])',
+    ]) {
+      expect(unlisted([remember(`await host.recall?.closest(text); ${more}`)]), more).toHaveLength(
+        1,
       );
-      if (WHOLLY_LOCAL_ONLY_FILES.has(file)) reasons.push(`is defined in ${file}`);
-      if (
-        reasons.length > 0 &&
-        !LOCAL_ONLY_RESULT_TOOLS.has(tool) &&
-        !READS_NOTES_BUT_SHOWS_NONE.has(tool)
-      ) {
-        missing.push(`${tool} (${file}): ${reasons.join(", ")}`);
-      }
     }
-    expect(missing).toEqual([]);
+    expect(unlisted([remember("", "noticeTools.ts")])).toHaveLength(1);
   });
 
   it.each([...LOCAL_ONLY_RESULT_TOOLS])(

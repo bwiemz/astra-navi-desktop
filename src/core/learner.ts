@@ -4,6 +4,7 @@ import type { EpisodicGraph } from "./episodic.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import {
+  isHeldForReview,
   isProtectedNote,
   isUntrustedOrLocalOnlyMemory,
   MemoryContractError,
@@ -881,7 +882,10 @@ export class Learner {
 
   /** The text the model is given: what is already known, then the conversation. */
   private async describe(batch: readonly JournalTurn[], said: string): Promise<string> {
-    const all = this.deps.memory.all().filter((m) => !isUntrustedOrLocalOnlyMemory(m));
+    // A guess held for his review is out of her sight here too.
+    const all = this.deps.memory
+      .all()
+      .filter((m) => !isUntrustedOrLocalOnlyMemory(m) && !isHeldForReview(m));
     const byUse = (a: Memory, b: Memory): number => b.hits - a.hits;
     const names = (kind: Memory["kind"]): string =>
       all
