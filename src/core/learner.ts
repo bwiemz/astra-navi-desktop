@@ -647,6 +647,7 @@ export class Learner {
                 enforcePoisonCheck: true,
                 reason: "Learned structured preference update after a quiet pause in conversation.",
                 validFrom: learned.when,
+                ...(sourceTurnId ? { sourceTurnId } : {}),
               },
               holder.id,
             );

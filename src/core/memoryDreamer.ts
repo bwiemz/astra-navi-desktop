@@ -856,7 +856,14 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
       if (holder && conflictsWithOwner) {
         try {
           // Held, so not promoted: no journal entry or promoted-triple record for it.
-          await memory.holdConflictingGuess(tripleInput, holder.id);
+          const held = await memory.holdConflictingGuess(tripleInput, holder.id);
+          // Offered once: whatever he decides, this triple is not put before him again.
+          // Only the keyed fingerprint is kept, never the note's words.
+          journal?.addTombstone(triple.fingerprint, {
+            memoryId: held.id,
+            reason: "held-for-review",
+            at: nowIso,
+          });
         } catch {
           // Policy / exclusion / poison contract rejected the guess: fail closed silently.
         }

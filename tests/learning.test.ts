@@ -448,9 +448,12 @@ describe("Learner", () => {
     it("is held for review, not counted as a blocked poison write", async () => {
       const toldId = await told();
       const { learner } = makeLearner("TRIPLE: sister | name | Mira | fact");
-      learner.record({ ...LIGHTING, said: SAID });
+      learner.record({ ...LIGHTING, said: SAID, turnId: "turn-held-1" });
       const learned = await learner.reflect();
       expect(learned?.blockedPoisonWrites).toBeUndefined();
+      expect(store.all().find((memory) => memory.value === "Mira")?.sourceTurnId).toBe(
+        "turn-held-1",
+      );
       expect(store.get(toldId)?.value).toBe("Mia");
       expect(store.get(toldId)?.validUntil ?? null).toBeNull();
       expect(store.get(toldId)?.reviewNeeded?.code).toBe("inferred_vs_owner");
