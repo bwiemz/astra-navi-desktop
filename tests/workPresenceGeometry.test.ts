@@ -229,6 +229,36 @@ describe("pointer", () => {
     expect(stageRect.y + shoulderY).toBeCloseTo(click.y, 6);
   });
 
+  it("RB48: the hand lands on the click point when the clamp moved her window off the shoulder", () => {
+    const click = { x: 800, y: 60 };
+    const placed = place({ kind: "pointer", windowRect: KCALC_WINDOW, clickPoint: click });
+    if (placed === null || placed.handTarget === null) throw new Error("expected a placement");
+    expect(placed.stageRect.y).toBe(MAIN.workArea.y);
+    const sy = REACH.canvas.height / STAGE.height;
+    expect(placed.handTarget.y * sy).toBeCloseTo(click.y - placed.stageRect.y, 0);
+    expect(Math.abs(placed.handTarget.y - REACH.rightShoulder.y)).toBeGreaterThan(50);
+  });
+
+  it("RB48: whole-pixel rects keep the clearance for fractional click points, even after rounding", () => {
+    for (const x of [1000.4, 1000.6, 1000.0001, 700.5]) {
+      for (const clickX of [x, MAIN.workArea.width - x]) {
+        const click = { x: clickX, y: 450.3 };
+        const placed = place({ kind: "pointer", windowRect: KCALC_WINDOW, clickPoint: click });
+        if (placed === null) throw new Error("expected a placement");
+        const { stageRect, side } = placed;
+        expect(Number.isInteger(stageRect.x), `x ${clickX}`).toBe(true);
+        expect(Number.isInteger(stageRect.y), `y ${clickX}`).toBe(true);
+        const distance = (rectX: number): number =>
+          side === "right" ? click.x - (rectX + stageRect.width) : rectX - click.x;
+        expect(distance(stageRect.x), `side ${side} ${clickX}`).toBeGreaterThanOrEqual(
+          POINTER_CLEARANCE_PX,
+        );
+        // The engine rounds the position it applies: that must not eat the clearance.
+        expect(distance(Math.round(stageRect.x))).toBeGreaterThanOrEqual(POINTER_CLEARANCE_PX);
+      }
+    }
+  });
+
   it("tries the other side when clamping would put the click inside the rect", () => {
     // Click in the top-left corner: the left-hand stage cannot fit, so the stage goes right of it.
     const click = { x: 5, y: 450 };

@@ -53,8 +53,6 @@ const PRESS_RAISE_MAX_PX = 6;
 const POINTER_EDGE_INSET_PX = 4;
 /** Standing beside a window she may overlap its nearer edge by this share of her width. */
 const MAX_EDGE_OVERLAP = 0.4;
-/** Added to the pointer clearance so float rounding can never leave it short. */
-const CLEARANCE_EPSILON_PX = 0.001;
 /** Share of the window height, from its top, where she stands. */
 const UPPER_THIRD = 1 / 3;
 
@@ -227,15 +225,19 @@ function placePointer(
 ): WorkPlacement | null {
   const { sy, shoulders } = stageScale(reach, stageSize);
   const shiftMax = Number.isFinite(reach.shiftMaxPx) ? Math.abs(reach.shiftMaxPx) : 0;
-  const gap = POINTER_CLEARANCE_PX + CLEARANCE_EPSILON_PX;
   const roomRight = clickPoint.x - area.x;
   const roomLeft = area.x + area.width - clickPoint.x;
   const order: Side[] = roomRight >= roomLeft ? ["right", "left"] : ["left", "right"];
   for (const side of order) {
     const shoulder = shoulders[side];
     const wanted: PerchRect = {
-      x: side === "right" ? clickPoint.x - gap - stageSize.width : clickPoint.x + gap,
-      y: clickPoint.y - shoulder.y,
+      // Whole pixels, rounded away from the click point: the perch engine rounds the window's
+      // position, and that must never move her toward it.
+      x:
+        side === "right"
+          ? Math.floor(clickPoint.x - POINTER_CLEARANCE_PX - stageSize.width)
+          : Math.ceil(clickPoint.x + POINTER_CLEARANCE_PX),
+      y: Math.round(clickPoint.y - shoulder.y),
       width: stageSize.width,
       height: stageSize.height,
     };
@@ -250,7 +252,15 @@ function placePointer(
     return finish(
       rect,
       side,
-      { x: edgeX, y: shoulder.y / sy },
+      // The click point's own height in her window: the clamp may have moved her off the shoulder.
+      {
+        x: edgeX,
+        y: clamp(
+          (clickPoint.y - rect.y) / sy,
+          POINTER_EDGE_INSET_PX,
+          reach.canvas.height - POINTER_EDGE_INSET_PX,
+        ),
+      },
       side === "right" ? shiftMax : -shiftMax,
       clickPoint,
     );
