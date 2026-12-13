@@ -1,4 +1,4 @@
-import type { PermissionRiskLevel, VoiceState } from "../../shared/ipc.ts";
+import type { HoldEnd, PermissionRiskLevel, VoiceState } from "../../shared/ipc.ts";
 
 /**
  * The parts of her window's conversation view that are plain reckoning, kept apart from
@@ -15,8 +15,8 @@ export interface Step {
   kind: "did" | "asking" | "allowed" | "refused";
   /** The question this step is about, for a step that began as one. */
   question?: string;
-  /** For a question that did not end in a yes: the user said no, or nobody answered. */
-  refusal?: "said-no" | "not-answered";
+  /** For a question not ended in a yes: the user said no, nobody answered, or he spoke over it. */
+  refusal?: "said-no" | "not-answered" | "spoke-over";
   /** True once an allowed question's step carries the name of what she then did. */
   named?: boolean;
 }
@@ -28,6 +28,7 @@ export interface Step {
 export function stepAnswer(step: Step): string | null {
   if (step.kind === "allowed") return "You allowed it";
   if (step.kind !== "refused") return null;
+  if (step.refusal === "spoke-over") return "Not approved: you spoke over the question";
   return step.refusal === "not-answered" ? "Not answered" : "You said no";
 }
 
@@ -75,13 +76,15 @@ export function stepAsked(steps: Step[], id: string, title: string): void {
  * Records how a question ended, on the step that was made for it. `allowed` is how it
  * really ended, as her brain reports it; what was pressed in the window only tells a
  * no the user gave from one nobody gave. A yes pressed just as the reply was stopped
- * never reached her, so it is not shown as one.
+ * never reached her, so it is not shown as one. `reason` is her brain's word that he
+ * talked over the question, which closed it unapproved.
  */
 export function stepAnswered(
   steps: Step[],
   id: string,
   allowed: boolean,
   pressed: "allow" | "allow-session" | "deny" | undefined,
+  reason?: "spoke-over",
 ): void {
   const step = steps.find((candidate) => candidate.question === id);
   if (!step || step.kind !== "asking") return;
@@ -89,7 +92,8 @@ export function stepAnswered(
     step.kind = "allowed";
   } else {
     step.kind = "refused";
-    step.refusal = pressed === "deny" ? "said-no" : "not-answered";
+    step.refusal =
+      reason === "spoke-over" ? "spoke-over" : pressed === "deny" ? "said-no" : "not-answered";
   }
 }
 
@@ -177,6 +181,33 @@ export function takeSaid(
 export function dropWaiting(waiting: SaidWaiting, typedTaken: number): void {
   waiting.here = waiting.here.filter((said) => said.typed !== undefined && said.typed > typedTaken);
   waiting.away = [];
+}
+
+/**
+ * Her work was paused for his words from `heldSince`, and the pause has ended `how`. On
+ * `words` what he said then was a work phrase for the held work, which no reply answers,
+ * so it goes. On `edit` her brain answers his new words next. It dropped what was queued
+ * before the pause, so only his words stay. Attached to her daemon, those queued messages
+ * stay queued there and are answered after his edit, so his words go first and theirs
+ * follow, each in their own order. Any other ending changes nothing.
+ */
+export function settleWaiting(
+  waiting: SaidWaiting,
+  how: HoldEnd,
+  heldSince: number,
+  attached = false,
+): void {
+  const during = (said: Said): boolean => said.at >= heldSince;
+  const before = (said: Said): boolean => said.at < heldSince;
+  if (how === "words") {
+    waiting.here = waiting.here.filter(before);
+    waiting.away = waiting.away.filter(before);
+  } else if (how === "edit") {
+    for (const list of ["here", "away"] as const) {
+      const queued = attached ? waiting[list].filter(before) : [];
+      waiting[list] = [...waiting[list].filter(during), ...queued];
+    }
+  }
 }
 
 /** The caption above a reply in the log: what was said, or why there is nothing to quote. */
@@ -345,6 +376,8 @@ export function computeStatusPill(input: {
   /** True while the user activated 1-click "Quiet 1h / Tuck" from the Controls Island. */
   quietMode?: boolean;
   quietLabel?: string | null;
+  /** True while her work waits for his words; she stays busy all the while. */
+  held?: boolean;
 }): StatusPillState {
   if (input.handsOff) {
     return {
@@ -352,6 +385,9 @@ export function computeStatusPill(input: {
       label: "Hands Off",
       showStop: input.busy || input.voiceState !== "off",
     };
+  }
+  if (input.held === true) {
+    return { kind: "listening", label: "Paused, listening", showStop: true };
   }
   if (input.busy) {
     return {

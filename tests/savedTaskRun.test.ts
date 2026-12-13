@@ -404,6 +404,26 @@ describe("running a saved task", () => {
     });
   });
 
+  it.skipIf(WINDOWS_TEMP_PATHS)(
+    "the preview listings and the run both get beforeStep",
+    async () => {
+      const wf = await savedCleanup();
+      const seen: (((index: number) => Promise<void>) | undefined)[] = [];
+      const real = runner.execute.bind(runner);
+      vi.spyOn(runner, "execute").mockImplementation(async (spec, p, o) => {
+        seen.push(o?.beforeStep);
+        return real(spec, p, o);
+      });
+      const beforeStep = vi.fn(async () => undefined);
+      const out = await runSavedTask(wf, { folder }, deps({ beforeStep }));
+      expect(out.ran).toBe(true);
+      // The listings and the real run: every execute got the same hook.
+      expect(seen.length).toBeGreaterThanOrEqual(2);
+      for (const hook of seen) expect(hook).toBe(beforeStep);
+      expect(beforeStep).toHaveBeenCalled();
+    },
+  );
+
   describe("when the turn is stopped", () => {
     /**
      * The same runner, except that reaching a command containing `stopAt` stops the turn. With

@@ -130,6 +130,9 @@ const MAX_FILE_CHARS = 20_000;
 const MAX_STEPS_PER_REPLY = DEFAULT_MAX_TOOL_STEPS;
 const HANDS_OFF =
   'Not done. Captain has switched on "Hands off the controls" in your tray menu, which stops you from changing anything on the PC. You can still look things up and answer questions. Tell Captain it was not done because that switch is on, and that they can switch it off there whenever they want you to act again.';
+/** He talked over the question: closed unanswered, which is neither a no nor a failure. */
+const SPOKE_OVER_DECLINED =
+  "Not done, and not approved: Captain spoke over this question, so it was closed unanswered. No one refused it and nothing failed. If it is still wanted after you hear what they say, you may ask again.";
 const DECLINED =
   "The user said no to this. Nothing was run or sent. It was Captain who said no: no machine or program refused, and nothing failed. Do not try another way of doing the same thing. Tell them it was not done because they said no, and ask what they would like instead.";
 /**
@@ -322,6 +325,8 @@ export interface ToolHost {
   noteChange(byCommand?: string): void;
   /** Stops the running tool when the user interrupts. */
   signal(): AbortSignal | undefined;
+  /** Resolves once no hold for his words is open, or on `signal`'s abort; never rejects. */
+  waitWhileHeld?(signal?: AbortSignal): Promise<void>;
   /** Shows the user what is happening right now. */
   activity(label: string): void;
   /** Records that a tool was let through and is about to run. */
@@ -381,6 +386,8 @@ export interface ToolHost {
   ownerWords?(): readonly string[];
   /** What she is told when a question could not be put to anyone, in place of "the user said no". */
   nobodyToAskReply?: string;
+  /** Whether this question was closed because the user spoke over it, not because they said no. */
+  wasSpokenOver?(request: object): boolean;
   /** Asks the user to approve one action. Resolves to true when they allow it. */
   ask(
     request: RequestSummary & {
@@ -824,7 +831,7 @@ function gate<Input>(
         const previewNote = actionPreview.irreversible
           ? `[IRREVERSIBLE: ${actionPreview.actionType}, blastRadius=${actionPreview.blastRadius}] ${actionPreview.summary}`
           : null;
-        const allowed = await host.ask({
+        const question = {
           ...summary,
           note: [previewNote, summary.note, verdict.reason].filter(Boolean).join("\n") || null,
           sensitive: verdict.sensitive,
@@ -840,7 +847,13 @@ function gate<Input>(
               // Looking and reading the clipboard are the same question every time.
               toolName === TOOLS.lookAtScreen ||
               (toolName === TOOLS.clipboard && summary.title.startsWith("Let her read"))),
-        });
+        };
+        const allowed = await host.ask(question);
+        if (!allowed && !host.nobodyToAsk && host.wasSpokenOver?.(question)) {
+          // Not a no: it is not remembered as declined, so the same call may be asked again.
+          audit("declined", "ask-declined", "he spoke over the question");
+          return adapt(SPOKE_OVER_DECLINED);
+        }
         if (!allowed) {
           if (!host.nobodyToAsk) {
             ledger.declined.add(asking);

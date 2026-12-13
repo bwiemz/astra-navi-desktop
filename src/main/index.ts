@@ -181,6 +181,7 @@ import { programShown } from "./shown.ts";
 import { createTrayMenu } from "./tray.ts";
 import { createHearingTimeline } from "./hearingTimeline.ts";
 import { createVoiceController } from "./voiceControl.ts";
+import { createVoiceHoldDeps } from "./voiceHoldWiring.ts";
 import {
   applyGpuCompositingEscapeHatch,
   resolveRecreateShowBehavior,
@@ -1604,6 +1605,9 @@ const voice = createVoiceController({
     sendToWindow(channel, ...args);
   },
   interruptBrain,
+  // He talked over her (8B-1): her brain holds its work until his words are known; attached,
+  // her daemon's brain does.
+  ...createVoiceHoldDeps({ brain: () => brain, attached: () => attachedClient, toldStopped }),
   rebuildTrayMenu: () => rebuildTrayMenu(),
   onCallHushingChange: (_sig, state) => {
     syncUpdaterInhibitor("call-hushing", Boolean(state?.active), state?.appName ?? undefined);
@@ -2306,6 +2310,7 @@ function sendPresence(): void {
     activeJobs,
     activeGrants,
     contextTainted,
+    attached: attachedMode,
     senses: {
       watching: attachedMode ? (attachedPresence?.watching ?? config.value.sight.watch) : config.value.sight.watch,
       hearingPc: attachedMode ? (attachedPresence?.hearingPc ?? config.value.hearing.pcAudio) : config.value.hearing.pcAudio,
