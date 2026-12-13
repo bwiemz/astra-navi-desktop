@@ -253,6 +253,13 @@ const HAPPENING_NOW: readonly RegExp[] = [
     `\\b(?:i'm|i am|${NAVI_NAME}\\s+is|${NAVI_NAME}'s)\\s+(?:${TOOL_DOING})\\s+[^.!?]{1,40}?\\b(?:now|right now|right away|for you)\\b`,
     "i",
   ),
+  // "Astra's running that saved cleanup job on Downloads…": a saved task said to be under way.
+  // Not after "next time", "when" and the like: "Next time I'm running the saved task, I'll
+  // show you first" is about a later run, and none of the guards below knows that wording.
+  new RegExp(
+    String.raw`(?<!\b(?:next time|when|whenever|while|once|if|after|until)\s+)\b(?:i'm|i am|${NAVI_NAME}'s|${NAVI_NAME}\s+is)\s+(?:now\s+)?(?:running|doing|starting)\s+(?:that|the|your|this)\s+saved\b`,
+    "i",
+  ),
 ];
 /** "Installing it now takes two minutes": advice about doing it now, not a report of doing it. */
 const NOW_AS_ADVICE =

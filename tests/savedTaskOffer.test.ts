@@ -22,7 +22,7 @@ import {
 } from "../src/core/savedTaskJournal.ts";
 import { SAVE_OFFER_LINES, saveOfferLine, shouldOfferSave } from "../src/core/savedTasks.ts";
 import { checkReply, type FinishedReply } from "../src/core/followThrough.ts";
-import { claimsAnAction, claimsTaskSaved } from "../src/core/claims.ts";
+import { claimsAnAction, claimsTaskSaved, saysItIsHappeningNow } from "../src/core/claims.ts";
 import { looksLikeFailedResult } from "../src/core/agentTools.ts";
 import { DAEMON_STEP_FAILED_RE } from "../src/core/workflowRunner.ts";
 import { WorkflowRecorder } from "../src/core/workflowRecorder.ts";
@@ -207,6 +207,22 @@ describe("a promise to save, as the answer to her offer (K2a)", () => {
       expect(claimsTaskSaved(said, { answeringOffer: true })).toBe(false);
     },
   );
+});
+
+describe("she says a saved task is running now (K2b)", () => {
+  it.each([
+    "Astra's running that saved cleanup job on Downloads…",
+    "I'm running the saved task now.",
+  ])("is caught: %s", (said) => {
+    expect(saysItIsHappeningNow(said)).toBe(true);
+  });
+  it.each([
+    "Want me to run the saved task?",
+    "I'm running low on ideas.",
+    "Next time I'm running the saved task, I'll show you first.",
+  ])("is not caught: %s", (said) => {
+    expect(saysItIsHappeningNow(said)).toBe(false);
+  });
 });
 
 describe("follow-through on a saved-task claim (N4)", () => {
