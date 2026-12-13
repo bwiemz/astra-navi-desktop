@@ -6,7 +6,7 @@
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Brain, type SendOptions } from "../src/core/brain.ts";
 import type { ToolHost, WebAccess } from "../src/core/agentTools.ts";
 import { ConfigStore } from "../src/core/config.ts";
@@ -18,6 +18,9 @@ import { MemoryStore } from "../src/core/memory.ts";
 import { TOOLS } from "../src/core/permissions.ts";
 import { Recall } from "../src/core/recall.ts";
 import { HerStore } from "../src/core/store.ts";
+import { registerWorkspaceWorkflowSubsystem } from "../src/core/workflowRunner.ts";
+import type { DaemonRpcContext } from "../src/daemon/ipcServer.ts";
+import { AstraDaemon } from "../src/daemon/runtime.ts";
 import type { PermissionRequest } from "../src/shared/ipc.ts";
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -223,5 +226,242 @@ describe("a queued job's words count as his only when he typed them", () => {
     await brain.dispose();
     const kept = (brain as unknown as { jobWords: Map<string, string> }).jobWords;
     expect(kept.size).toBe(0);
+  });
+});
+
+// ---- Through the daemon: who queued the job decides whether its words are his ----
+
+const OWNER = "owner";
+const asCaller = (principal?: string): DaemonRpcContext => ({
+  emitEvent: () => undefined,
+  ...(principal !== undefined ? { principal } : {}),
+});
+type Rpc = (params: Record<string, unknown>, ctx: DaemonRpcContext) => Promise<unknown>;
+type Listed = { jobs: { id: string; state: string; output?: unknown; payload?: unknown }[] };
+
+function must<T>(value: T | null | undefined, label: string): T {
+  if (value === null || value === undefined) throw new Error(`Expected ${label} to be defined`);
+  return value;
+}
+
+/** The text of the last user message in an OpenAI-style request body. */
+function lastUserText(body: string): string {
+  try {
+    const parsed = JSON.parse(body) as { messages?: { role?: string; content?: unknown }[] };
+    const users = (parsed.messages ?? []).filter((m) => m.role === "user");
+    return JSON.stringify(users[users.length - 1]?.content ?? "");
+  } catch {
+    return "";
+  }
+}
+
+function sse(text: string): Response {
+  const chunk = JSON.stringify({ choices: [{ delta: { content: text } }] });
+  return new Response(`data: ${chunk}\n\ndata: [DONE]\n\n`, {
+    status: 200,
+    headers: { "content-type": "text/event-stream" },
+  });
+}
+
+/**
+ * A daemon whose owner is `owner`, with a loopback model: "HOLD-TASK" waits until its turn is
+ * stopped, "18 percent" claims a sum it never worked out (so the follow-through check sends it
+ * back once), and anything else is answered at once. Each streamed request's user text is kept.
+ */
+async function startDaemon(dataDir: string): Promise<{
+  daemon: AstraDaemon;
+  rpc: (name: string) => Rpc;
+  streamed: string[];
+}> {
+  const prev = process.env["ASTRA_NAVI_WORKSPACE"];
+  process.env["ASTRA_NAVI_WORKSPACE"] = join(dataDir, "..", "workspace");
+  cleanups.push(async () => {
+    if (prev === undefined) Reflect.deleteProperty(process.env, "ASTRA_NAVI_WORKSPACE");
+    else process.env["ASTRA_NAVI_WORKSPACE"] = prev;
+  });
+  const streamed: string[] = [];
+  const daemon = new AstraDaemon({
+    dataDirOverride: dataDir,
+    principal: OWNER,
+    startIpcServer: false,
+    skipBackgroundTimers: true,
+    fetchImpl: async (_input, init) => {
+      const body = typeof init?.body === "string" ? init.body : "";
+      if (body.includes('"stream":false')) {
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: '{"claimed":0.0}' } }] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      const user = lastUserText(body);
+      streamed.push(user);
+      if (user.includes("HOLD-TASK")) {
+        await new Promise<void>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            "abort",
+            () => reject(new DOMException("The turn was stopped.", "AbortError")),
+            { once: true },
+          );
+        });
+      }
+      if (user.includes("called no tool")) {
+        return sse("[[neutral]] CORRECTED: worked out properly this time.");
+      }
+      if (user.includes("18 percent")) {
+        return sse("[[happy]] Let me calculate that for you. 18% of 240 is 44.");
+      }
+      return sse("[[neutral]] Task reply.");
+    },
+  });
+  registerWorkspaceWorkflowSubsystem(daemon);
+  cleanups.push(() => daemon.stop());
+  await daemon.start();
+  await daemon.getConfigStore().update({
+    inference: {
+      provider: "openai-compatible",
+      preset: "ollama",
+      baseUrl: "http://127.0.0.1:11434/v1",
+      model: "test-model",
+      apiKey: "",
+    },
+  });
+  await daemon.getEngine()?.setInferenceBackend(daemon.getConfigStore().value.inference);
+  daemon.syncRoutingAndOfflineFromConfig();
+  return {
+    daemon,
+    rpc: (name) => must(daemon.getRegisteredRpcHandler(name), name) as Rpc,
+    streamed,
+  };
+}
+
+async function freshDataDir(): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), "astra-job-words-daemon-"));
+  cleanups.push(() => rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }));
+  return join(root, "data");
+}
+
+async function listed(rpc: (name: string) => Rpc, id: string): Promise<Listed["jobs"][number]> {
+  const { jobs } = (await rpc("queue.list")({}, asCaller(OWNER))) as Listed;
+  return must(
+    jobs.find((j) => j.id === id),
+    id,
+  );
+}
+
+async function ended(rpc: (name: string) => Rpc, id: string): Promise<Listed["jobs"][number]> {
+  await vi.waitFor(
+    async () => expect(["done", "failed", "cancelled"]).toContain((await listed(rpc, id)).state),
+    { timeout: 4_000 },
+  );
+  return listed(rpc, id);
+}
+
+describe("a queued job is his only when the daemon's owner queued it", () => {
+  it("the owner's task is his: noted for its turn, and marked on the job", async () => {
+    const { daemon, rpc } = await startDaemon(await freshDataDir());
+    const brain = must(daemon.getBrain(), "brain");
+    const noted = vi.spyOn(brain, "noteJobWords");
+    await rpc("queue.enqueue")({ id: "job-mine", title: "mine", task: READ_IT }, asCaller(OWNER));
+    expect((await ended(rpc, "job-mine")).state).toBe("done");
+    expect(noted.mock.calls).toEqual([["job-mine", READ_IT]]);
+    expect((await listed(rpc, "job-mine")).payload).toMatchObject({ taskBy: "owner" });
+  });
+
+  it("a caller's params cannot mark a job his, nor can a caller who is not the owner (C3)", async () => {
+    const { daemon, rpc } = await startDaemon(await freshDataDir());
+    const noted = vi.spyOn(must(daemon.getBrain(), "brain"), "noteJobWords");
+    const smuggled = { title: "smuggled", task: READ_IT, taskBy: "owner" };
+    await rpc("queue.enqueue")({ ...smuggled, id: "job-client" }, asCaller("client:abc"));
+    await rpc("queue.enqueue")({ ...smuggled, id: "job-nobody" }, asCaller());
+    for (const id of ["job-client", "job-nobody"]) {
+      expect((await ended(rpc, id)).state).toBe("done");
+      expect((await listed(rpc, id)).payload).not.toHaveProperty("taskBy");
+    }
+    expect(noted).not.toHaveBeenCalled();
+  });
+
+  it("notHis lowers even the owner's job (C4)", async () => {
+    const { daemon, rpc } = await startDaemon(await freshDataDir());
+    const noted = vi.spyOn(must(daemon.getBrain(), "brain"), "noteJobWords");
+    await rpc("queue.enqueue")(
+      { id: "job-hers", title: "hers", task: READ_IT, notHis: true },
+      asCaller(OWNER),
+    );
+    expect((await ended(rpc, "job-hers")).state).toBe("done");
+    expect((await listed(rpc, "job-hers")).payload).not.toHaveProperty("taskBy");
+    expect(noted).not.toHaveBeenCalled();
+  });
+
+  it("a restart keeps the mark: his job resumes as his, an unmarked one vouches nothing (Q2)", async () => {
+    const dataDir = await freshDataDir();
+    const first = await startDaemon(dataDir);
+    const waiting = { title: "later", task: READ_IT, requiresApproval: true };
+    await first.rpc("queue.enqueue")({ ...waiting, id: "job-mine" }, asCaller(OWNER));
+    await first.rpc("queue.enqueue")({ ...waiting, id: "job-theirs" }, asCaller("client:abc"));
+    expect((await listed(first.rpc, "job-mine")).state).toBe("waiting_approval");
+    await first.daemon.stop();
+
+    const second = await startDaemon(dataDir);
+    const reran = vi.spyOn(second.daemon, "runQueuedTask").mockResolvedValue("ran again");
+    const queue = must(second.daemon.getAgentQueue(), "agentQueue");
+    await queue.resume("job-mine");
+    await queue.resume("job-theirs");
+    expect((await ended(second.rpc, "job-mine")).state).toBe("done");
+    expect((await ended(second.rpc, "job-theirs")).state).toBe("done");
+    const wordsOf = (id: string): unknown => reran.mock.calls.find((c) => c[2] === id)?.[4];
+    expect(wordsOf("job-mine")).toBe("his");
+    expect(wordsOf("job-theirs")).toBe("not-his");
+  });
+
+  it("his words last through the correction of a queued reply, and are forgotten after (C1)", async () => {
+    const { daemon, rpc, streamed } = await startDaemon(await freshDataDir());
+    const brain = must(daemon.getBrain(), "brain");
+    const streamedWhenForgotten: number[] = [];
+    const forget = brain.forgetJobWords.bind(brain);
+    const forgot = vi.spyOn(brain, "forgetJobWords").mockImplementation((jobId) => {
+      streamedWhenForgotten.push(streamed.length);
+      forget(jobId);
+    });
+    const task = "What is 18 percent of 240?";
+    await rpc("queue.enqueue")({ id: "job-sum", title: "sum", task }, asCaller(OWNER));
+    const job = await ended(rpc, "job-sum");
+    expect(String(job.output)).toContain("CORRECTED");
+    expect(forgot.mock.calls).toEqual([["job-sum"]]);
+    const correction = streamed.findIndex((user) => user.includes("called no tool"));
+    expect(correction).toBeGreaterThan(0);
+    expect(streamedWhenForgotten[0]).toBeGreaterThan(correction);
+  });
+
+  it("his words are forgotten when the job is stopped, or runs out of time (C2)", async () => {
+    const { daemon, rpc, streamed } = await startDaemon(await freshDataDir());
+    const brain = must(daemon.getBrain(), "brain");
+    const forgot = vi.spyOn(brain, "forgetJobWords");
+    await rpc("queue.enqueue")(
+      { id: "job-stop", title: "stop", task: `HOLD-TASK ${READ_IT}` },
+      asCaller(OWNER),
+    );
+    await vi.waitFor(() => expect(streamed.some((u) => u.includes("HOLD-TASK"))).toBe(true), {
+      timeout: 4_000,
+    });
+    await rpc("queue.cancel")({ id: "job-stop" }, asCaller(OWNER));
+    expect((await ended(rpc, "job-stop")).state).toBe("cancelled");
+    await vi.waitFor(() => expect(forgot).toHaveBeenCalledWith("job-stop"), { timeout: 4_000 });
+
+    await rpc("queue.enqueue")(
+      { id: "job-late", title: "late", task: `HOLD-TASK ${READ_IT}`, timeoutMs: 300 },
+      asCaller(OWNER),
+    );
+    expect((await ended(rpc, "job-late")).state).toBe("failed");
+    await vi.waitFor(() => expect(forgot).toHaveBeenCalledWith("job-late"), { timeout: 4_000 });
+  });
+
+  it("a job refused before its turn begins notes nothing (C2)", async () => {
+    const { daemon, rpc } = await startDaemon(await freshDataDir());
+    const brain = must(daemon.getBrain(), "brain");
+    const noted = vi.spyOn(brain, "noteJobWords");
+    await daemon.getConfigStore().update({ handsOff: true });
+    await rpc("queue.enqueue")({ id: "job-off", title: "off", task: READ_IT }, asCaller(OWNER));
+    expect((await ended(rpc, "job-off")).state).toBe("failed");
+    expect(noted).not.toHaveBeenCalled();
   });
 });

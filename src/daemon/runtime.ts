@@ -1785,12 +1785,9 @@ export class AstraDaemon {
     await this.pauseActiveQueueJobs("hands-off enabled");
   }
   async runQueuedTask(
-    task: string,
-    signal?: AbortSignal,
-    jobId?: string,
-    onOutsideText?: () => void,
+    ...args: Parameters<AgencyMissionController["runQueuedTask"]>
   ): Promise<string> {
-    return this.agencyMission.runQueuedTask(task, signal, jobId, onOutsideText);
+    return this.agencyMission.runQueuedTask(...args);
   }
   getPluginRegistry(): PluginRegistry | null {
     return this.pluginLifecycle.getPluginRegistry();
