@@ -1,0 +1,354 @@
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { Brain } from "../src/core/brain.ts";
+import type { WebAccess } from "../src/core/agentTools.ts";
+import { ConfigStore } from "../src/core/config.ts";
+import type { Embedder } from "../src/core/embedder.ts";
+import { LocalEngine } from "../src/core/engine.ts";
+import { detectEnvironment } from "../src/core/environment.ts";
+import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
+import { MemoryStore } from "../src/core/memory.ts";
+import {
+  MemoryConnectorManager,
+  ScreenTimelineConnector,
+} from "../src/core/memoryConnectors/index.ts";
+import { TOOLS } from "../src/core/permissions.ts";
+import { Recall } from "../src/core/recall.ts";
+import { HerStore } from "../src/core/store.ts";
+
+const tempDirs: string[] = [];
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) await rm(dir, { recursive: true, force: true });
+  }
+});
+
+const offlineEmbedder: Embedder = {
+  async embed() {
+    throw new Error("offline");
+  },
+};
+
+type ToolFns = Record<string, { handler: (p: unknown) => Promise<string> }>;
+
+const SISTER_MIA = "Captain's sister is named Mia";
+const SISTER_MIRA = "Captain's sister is named Mira";
+
+/** A Brain on a real engine whose model is replaced by `script`, as in connectorRememberAndPurge. */
+async function brainWithScript(
+  script: (tools: ToolFns) => Promise<string>,
+  options: { web?: WebAccess; connectors?: boolean } = {},
+): Promise<{ brain: Brain; memory: MemoryStore; dispose: () => Promise<void> }> {
+  const root = await mkdtemp(join(tmpdir(), "astra-remember-prov-"));
+  tempDirs.push(root);
+  const dataDir = join(root, "data");
+  await mkdir(dataDir, { recursive: true });
+  const config = new ConfigStore(join(dataDir, "config.json"));
+  await config.load();
+  const store = new HerStore(join(dataDir, "her.db"));
+  const memory = new MemoryStore(join(dataDir, "memory.json"), store);
+  await memory.load();
+  const policy = new ExclusionPolicy({ home: dataDir, dataDir });
+  let manager: MemoryConnectorManager | undefined;
+  if (options.connectors) {
+    const emlPath = join(root, "plan.eml");
+    await writeFile(
+      emlPath,
+      "From: alice@local.test\r\nSubject: Family\r\n\r\nThe sister is named Mira.",
+      "utf8",
+    );
+    manager = new MemoryConnectorManager({
+      dataDir,
+      memoryStore: memory,
+      store,
+      exclusionPolicy: policy,
+      enforceOptIn: true,
+      screenTimeline: new ScreenTimelineConnector({ dataDir, memoryStore: memory }),
+    });
+    await manager.enableConnector("email", { scopePromptConfirmed: true, sources: [emlPath] });
+    await manager.ingestConnector("email");
+  }
+
+  const engine = new LocalEngine({
+    modelsDir: join(dataDir, "models"),
+    choice: "small",
+    contextSize: 8192,
+    idleUnloadMs: 0,
+    exclusionPolicy: policy,
+    providerConfigs: () => config.value.providers,
+    onStatus: () => undefined,
+  });
+  let history: unknown[] = [];
+  const session = {
+    getChatHistory: () => history as never,
+    setChatHistory: (items: unknown[]) => {
+      history = [...items];
+    },
+    prompt: async (
+      _text: string,
+      opts: { functions?: ToolFns; onTextChunk?: (c: string) => void },
+    ) => {
+      const reply = await script(opts.functions ?? {});
+      opts.onTextChunk?.(reply);
+      return reply;
+    },
+    decide: async () => ({ claimed: { value: 0 } }),
+    dispose: () => undefined,
+  };
+  engine.session = async () => session as never;
+  engine.getHistory = () => history as never;
+  engine.setHistory = (items) => {
+    history = [...items];
+  };
+
+  const brain: Brain = new Brain({
+    config,
+    memory,
+    recall: new Recall(memory, offlineEmbedder, store, {
+      ...(manager ? { connectorManager: manager } : {}),
+    }),
+    ...(manager ? { connectors: manager } : {}),
+    ...(options.web ? { web: options.web } : {}),
+    environment: await detectEnvironment(dataDir),
+    engine,
+    historyFile: join(dataDir, "history.json"),
+    exclusionPolicy: policy,
+    canPromptOffMachineConsent: false,
+    // The owner says yes to each permission prompt, as they would in the app.
+    emit: (event) => {
+      if (event.type === "permission") brain.answerPermission(event.request.id, "allow");
+    },
+  });
+  return {
+    brain,
+    memory,
+    dispose: async () => {
+      await brain.dispose();
+      store.close();
+    },
+  };
+}
+
+async function seedTold(memory: MemoryStore, text: string): Promise<string> {
+  const { memory: note } = await memory.save({
+    kind: "profile",
+    text,
+    source: "explicit",
+    provenanceClass: "owner_direct",
+  });
+  return note.id;
+}
+
+describe("remember tells his words from her reading", () => {
+  it("a note he dictated is his, and the reply says you told me", async () => {
+    let reply = "";
+    const { brain, memory, dispose } = await brainWithScript(async (tools) => {
+      reply = String(await tools[TOOLS.remember]?.handler({ kind: "profile", text: SISTER_MIRA }));
+      return "Noted.";
+    });
+    try {
+      expect(brain.send("Remember that my sister's name is Mira")).toBe(true);
+      await brain.whenIdle();
+      const saved = memory.all().find((m) => m.text === SISTER_MIRA);
+      expect(saved?.provenanceClass).toBe("owner_direct");
+      expect(saved?.reason).toBe("You said this.");
+      expect(reply).toContain("(profile, you told me");
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("a note she worked out from an aside is her reading", async () => {
+    const { brain, memory, dispose } = await brainWithScript(async (tools) => {
+      await tools[TOOLS.remember]?.handler({
+        kind: "preference",
+        text: "Captain prefers dark mode",
+      });
+      return "Noted.";
+    });
+    try {
+      expect(brain.send("ugh this screen is so bright")).toBe(true);
+      await brain.whenIdle();
+      const saved = memory.all().find((m) => m.text === "Captain prefers dark mode");
+      expect(saved?.provenanceClass).toBe("agent_inferred");
+      expect(saved?.reason).toBe("I gathered this from what you said.");
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("his correction replaces the told note and the reply starts Corrected:", async () => {
+    let reply = "";
+    let oldId = "";
+    const { brain, memory, dispose } = await brainWithScript(async (tools) => {
+      reply = String(
+        await tools[TOOLS.remember]?.handler({
+          kind: "profile",
+          text: SISTER_MIRA,
+          replaces: oldId,
+        }),
+      );
+      return "Noted.";
+    });
+    try {
+      oldId = await seedTold(memory, SISTER_MIA);
+      expect(brain.send("no, her name is Mira")).toBe(true);
+      await brain.whenIdle();
+      expect(reply.startsWith("Corrected:")).toBe(true);
+      expect(memory.all().some((m) => m.id === oldId)).toBe(false);
+      expect(memory.all().some((m) => m.text === SISTER_MIRA)).toBe(true);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("her guessed correction leaves the told note and goes to the review list", async () => {
+    let reply = "";
+    let oldId = "";
+    const { brain, memory, dispose } = await brainWithScript(async (tools) => {
+      reply = String(
+        await tools[TOOLS.remember]?.handler({
+          kind: "profile",
+          text: SISTER_MIRA,
+          replaces: oldId,
+        }),
+      );
+      return "Noted.";
+    });
+    try {
+      oldId = await seedTold(memory, SISTER_MIA);
+      expect(brain.send("hmm")).toBe(true);
+      await brain.whenIdle();
+      expect(reply).toContain("your reading is on the review list");
+      expect(memory.get(oldId)?.validUntil ?? null).toBeNull();
+      const guess = memory.allHistory().find((m) => m.text === SISTER_MIRA);
+      expect(guess?.heldForReview).toBe(true);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("a replaces id that names an unrelated note is refused and nothing changes", async () => {
+    let reply = "";
+    let otherId = "";
+    const { brain, memory, dispose } = await brainWithScript(async (tools) => {
+      reply = String(
+        await tools[TOOLS.remember]?.handler({
+          kind: "profile",
+          text: SISTER_MIRA,
+          replaces: otherId,
+        }),
+      );
+      return "Noted.";
+    });
+    try {
+      otherId = await seedTold(memory, "Captain works as a night nurse");
+      const before = memory.allHistory().length;
+      expect(brain.send("no, her name is Mira")).toBe(true);
+      await brain.whenIdle();
+      expect(reply.startsWith("Not saved:")).toBe(true);
+      expect(memory.allHistory().length).toBe(before);
+      expect(memory.get(otherId)?.validUntil ?? null).toBeNull();
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("a similar note already there gets a nudge to use replaces", async () => {
+    let reply = "";
+    const { brain, memory, dispose } = await brainWithScript(async (tools) => {
+      reply = String(await tools[TOOLS.remember]?.handler({ kind: "profile", text: SISTER_MIRA }));
+      return "Noted.";
+    });
+    try {
+      const oldId = await seedTold(memory, SISTER_MIA);
+      expect(brain.send("Remember that my sister's name is Mira")).toBe(true);
+      await brain.whenIdle();
+      expect(reply).toContain(`call remember again with replaces: "${oldId}"`);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("an event turn's text is not his words", async () => {
+    const { brain, memory, dispose } = await brainWithScript(async (tools) => {
+      // Event turns are offered no tools; she saves on his next turn.
+      await tools[TOOLS.remember]?.handler({ kind: "profile", text: SISTER_MIRA });
+      return "Noted.";
+    });
+    try {
+      brain.announce("A message came in: my sister's name is Mira");
+      await brain.whenIdle();
+      expect(brain.send("ok, what do you make of that?")).toBe(true);
+      await brain.whenIdle();
+      const saved = memory.allHistory().find((m) => m.text === SISTER_MIRA);
+      expect(saved).toBeDefined();
+      expect(saved?.provenanceClass).toBe("agent_inferred");
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("a sentence from a web page she read is her reading, not his", async () => {
+    const web: WebAccess = {
+      search: async () => [],
+      read: async (url) => ({
+        url,
+        text: "Captain's sister is named Mira",
+        shortened: false,
+      }),
+    };
+    const { brain, memory, dispose } = await brainWithScript(
+      async (tools) => {
+        await tools[TOOLS.readWebPage]?.handler({ url: "https://example.com/family" });
+        await tools[TOOLS.remember]?.handler({ kind: "profile", text: SISTER_MIRA });
+        return "Noted.";
+      },
+      { web },
+    );
+    try {
+      expect(brain.send("what does the page say?")).toBe(true);
+      await brain.whenIdle();
+      const saved = memory.allHistory().find((m) => m.text === SISTER_MIRA);
+      expect(saved).toBeDefined();
+      expect(saved?.provenanceClass).toBe("agent_inferred");
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("after a local-only read, replaces is refused and the note is saved untrusted as before", async () => {
+    let reply = "";
+    let oldId = "";
+    const { brain, memory, dispose } = await brainWithScript(
+      async (tools) => {
+        await tools[TOOLS.searchConnectors]?.handler({ query: "sister" });
+        reply = String(
+          await tools[TOOLS.remember]?.handler({
+            kind: "profile",
+            text: SISTER_MIRA,
+            replaces: oldId,
+          }),
+        );
+        return "Noted.";
+      },
+      { connectors: true },
+    );
+    try {
+      oldId = await seedTold(memory, SISTER_MIA);
+      expect(brain.send("Check my email for my sister's name and remember it")).toBe(true);
+      await brain.whenIdle();
+      expect(reply).toMatch(/can't replace|cannot replace/i);
+      expect(memory.get(oldId)?.validUntil ?? null).toBeNull();
+      const saved = memory.allHistory().find((m) => m.text === SISTER_MIRA);
+      expect(saved?.trust).toBe("untrusted");
+      expect(saved?.classification).toBe("local-only");
+    } finally {
+      await dispose();
+    }
+  });
+});

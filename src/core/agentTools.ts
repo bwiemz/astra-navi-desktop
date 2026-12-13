@@ -33,12 +33,22 @@ import type { PlatformAdapter } from "./platform/adapter.ts";
 import type { SnapshotUndoManager, UndoResult } from "./snapshotUndo.ts";
 import {
   inferProvenanceClass,
+  isActiveMemory,
+  isHeldForReview,
   NOTE_KINDS,
   tokenize,
+  type CorrectionResult,
   type Memory,
   type MemoryStore,
 } from "./memory.ts";
-import { provenanceMark } from "./memoryProvenance.ts";
+import {
+  classifyNoteProvenance,
+  provenanceMark,
+  RELATED_MEANING,
+  sharedWordShare,
+  SIMILAR_MEANING,
+  SIMILAR_SHARE,
+} from "./memoryProvenance.ts";
 import {
   frameUntrustedConnectorRecords,
   normalizeConnectorKind,
@@ -360,6 +370,8 @@ export interface ToolHost {
   nobodyToAsk?: boolean;
   /** Optional custom user form of address so internal tool replies avoid "Captain" when customized. */
   userAddress?(): string;
+  /** What the owner has said in this conversation, oldest first; events and retries are left out. */
+  ownerWords?(): readonly string[];
   /** What she is told when a question could not be put to anyone, in place of "the user said no". */
   nobodyToAskReply?: string;
   /** Asks the user to approve one action. Resolves to true when they allow it. */
@@ -406,6 +418,58 @@ function formatMemory(memory: Memory): string {
   const points = memory.points.length > 0 ? `: ${memory.points.join("; ")}` : "";
   const mark = provenanceMark(inferProvenanceClass(memory));
   return `[${memory.id}] (${memory.kind}, ${mark}, ${memory.updatedAt.slice(0, 10)}) ${memory.text}${points}${tags}`;
+}
+
+/** What she is told after `remember` named a note to correct. */
+function describeCorrection(
+  result: CorrectionResult,
+  address: string,
+  lookup: (id: string) => Memory | undefined,
+): string {
+  switch (result.outcome) {
+    case "replaced":
+      return `Corrected: ${formatMemory(result.memory)} (the old note is kept for 30 days in case this was wrong)`;
+    case "held": {
+      const kept = lookup(result.keptId);
+      return `Kept what ${address} told you; your reading is on the review list.${kept ? ` ${formatMemory(kept)}` : ""}`;
+    }
+    case "refused": {
+      const why = {
+        unknown: "there is no note with that id",
+        unrelated: "that note is about something else",
+        same: "that note already says this",
+        owner_rule: `that is one of ${address}'s rules; only ${address} can change it`,
+        untrusted: "that note came from outside text",
+      }[result.reason];
+      return `Not saved: ${why}.`;
+    }
+  }
+}
+
+/** A trusted, active note of the same kind that says nearly what this one does, if any. */
+function nearNote(
+  host: ToolHost,
+  input: { kind: Memory["kind"]; text: string },
+  closest: { memory: Memory; score: number } | null,
+  addressTerms: readonly string[],
+): Memory | null {
+  const usable = (m: Memory): boolean =>
+    m.kind === input.kind && isActiveMemory(m) && !isHeldForReview(m);
+  if (closest && closest.score >= SIMILAR_MEANING) {
+    const found = host.memory.get(closest.memory.id);
+    if (found && usable(found)) return found;
+  }
+  let best: Memory | null = null;
+  let bestShare = SIMILAR_SHARE;
+  for (const m of host.memory.all()) {
+    if (!usable(m)) continue;
+    const share = sharedWordShare(m.text, input.text, addressTerms);
+    if (share >= bestShare) {
+      best = m;
+      bestShare = share;
+    }
+  }
+  return best;
 }
 
 /**
@@ -1366,10 +1430,14 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
               "profile: who the user is. preference: how they like things. project: what they are working on. fact: about their computer or world. episode: something you did together, with the date.",
           },
           text: { type: "string" },
+          replaces: {
+            type: "string",
+            description: "The id of a note this one corrects. The old note is kept as history.",
+          },
         },
         required: ["kind", "text"],
       },
-      handler: guarded<{ kind: (typeof NOTE_KINDS)[number]; text: string }>(
+      handler: guarded<{ kind: (typeof NOTE_KINDS)[number]; text: string; replaces?: string }>(
         host,
         TOOLS.remember,
         () => "Making a note",
@@ -1388,26 +1456,74 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
           const connectorItemIds = (localOnly ?? [])
             .filter((source) => source.startsWith(CONNECTOR_ITEM_SOURCE))
             .map((source) => source.slice(CONNECTOR_ITEM_SOURCE.length));
-          const { memory, merged } = await host.memory.save({
+          if (localOnly) {
+            const { memory, merged } = await host.memory.save({
+              kind: input.kind,
+              text: input.text,
+              source: "explicit",
+              provenanceClass: "imported" as const,
+              trust: "untrusted" as const,
+              tainted: true,
+              classification: "local-only" as const,
+              tags: ["local-only", ...connectorKinds.map((kind) => `connector:${kind}`)],
+              ...(connectorKinds.length === 1 ? { connectorKind: connectorKinds[0] } : {}),
+              ...(connectorItemIds.length > 0 ? { connectorItemIds } : {}),
+              reason:
+                "Saved when you asked, after she read local-only data; kept untrusted and on this machine.",
+            });
+            const kept = !merged ? " (kept untrusted and local-only)" : "";
+            const saved = `${merged ? "Already knew that; refreshed" : "Saved"}${kept} ${formatMemory(memory)}`;
+            return input.replaces
+              ? `${saved} Not replaced: a note saved after reading local-only data can't replace another note.`
+              : saved;
+          }
+
+          const address = host.userAddress?.() ?? "Captain";
+          const addressTerms = [...new Set([address, "Captain"])];
+          // The closest note by meaning, looked up once: it can say which note a correction
+          // means, and whether a plain save is about to sit beside a near-copy.
+          const closest = (await host.recall?.closest(input.text, [input.kind])) ?? null;
+          const ownerMessages = host.ownerWords?.() ?? [];
+          const old = input.replaces ? host.memory.get(input.replaces) : undefined;
+          const provenanceClass = classifyNoteProvenance({
+            noteText: input.text,
+            ownerMessages,
+            addressTerms,
+            ...(old
+              ? {
+                  replacing: {
+                    text: old.text,
+                    told: inferProvenanceClass(old) === "owner_direct",
+                  },
+                }
+              : {}),
+          });
+          const reason =
+            provenanceClass === "owner_direct"
+              ? "You said this."
+              : "I gathered this from what you said.";
+          const note = {
             kind: input.kind,
             text: input.text,
-            source: "explicit",
-            ...(localOnly
-              ? {
-                  provenanceClass: "imported" as const,
-                  trust: "untrusted" as const,
-                  tainted: true,
-                  classification: "local-only" as const,
-                  tags: ["local-only", ...connectorKinds.map((kind) => `connector:${kind}`)],
-                  ...(connectorKinds.length === 1 ? { connectorKind: connectorKinds[0] } : {}),
-                  ...(connectorItemIds.length > 0 ? { connectorItemIds } : {}),
-                  reason:
-                    "Saved when you asked, after she read local-only data; kept untrusted and on this machine.",
-                }
-              : { reason: "Saved during conversation when you asked her to remember this." }),
-          });
-          const kept = localOnly && !merged ? " (kept untrusted and local-only)" : "";
-          return `${merged ? "Already knew that; refreshed" : "Saved"}${kept} ${formatMemory(memory)}`;
+            source: "explicit" as const,
+            provenanceClass,
+            reason,
+          };
+
+          if (input.replaces) {
+            const result = await host.memory.correct(input.replaces, note, {
+              relatedByMeaning:
+                closest?.memory.id === input.replaces && closest.score >= RELATED_MEANING,
+              addressTerms,
+            });
+            return describeCorrection(result, address, (id) => host.memory.get(id));
+          }
+
+          const near = nearNote(host, input, closest, addressTerms);
+          const { memory, merged } = await host.memory.save(note);
+          const saved = `${merged ? "Already knew that; refreshed" : "Saved"} ${formatMemory(memory)}`;
+          if (!near || near.id === memory.id) return saved;
+          return `${saved} A similar note is already there: ${formatMemory(near)}. If this corrects it, call remember again with replaces: "${near.id}".`;
         },
       ),
     }),
