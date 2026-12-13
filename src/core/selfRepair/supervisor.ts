@@ -10,6 +10,7 @@ import type {
   RepairTargetKind,
 } from "../../shared/repairEvents.ts";
 import type { RepairClock } from "./clock.ts";
+import { AsyncMutex, waitUntil } from "./gates.ts";
 import type {
   AttemptResult,
   JobOutcome,
@@ -18,7 +19,7 @@ import type {
   RepairJournal,
 } from "./journal.ts";
 import { targetKey, type TargetId } from "./labels.ts";
-import type { ErrorClass, FailureSignature } from "./signature.ts";
+import { targetForTool, type ErrorClass, type FailureSignature } from "./signature.ts";
 
 export type RepairJournalLike = Pick<RepairJournal, "append" | "whenSaved" | "fixStats" | "barred">;
 
@@ -60,6 +61,32 @@ export type SupervisorOptions = {
   onOutcome?: (job: RepairJob) => void;
 };
 
+/** What may start a repair. It carries a kind and a name, never a message, argument or result. */
+export type RepairHint = {
+  kind:
+    | "tool-failed"
+    | "turn-error"
+    | "voice-error"
+    | "hearing-error"
+    | "saved-task-failed"
+    | "own-code";
+  tool?: string;
+  target?: TargetId;
+  /** A fixed class, never text. */
+  errorClass?: ErrorClass;
+  codeSuspect?: { errorClass: ErrorClass; topFrame: string; message?: string };
+};
+
+/** A gate re-checks this often. */
+const GATE_RECHECK_MS = 5_000;
+const MIN_POLL_MS = 1_000;
+const GIVE_UP_LIFTS_MS = 6 * 3_600_000;
+const QUIET_WINDOW_MS = 24 * 3_600_000;
+const FLAP_WINDOW_MS = 10 * 60_000;
+const OWN_CODE_ONCE_MS = 24 * 3_600_000;
+const SAFE_MODE_NOTE = "Repairs are paused in safe mode.";
+const KEPT_JOBS = 200;
+
 const MIN_ATTEMPTS = 3;
 const MAX_ATTEMPTS = 20;
 const DEFAULT_ATTEMPTS = 10;
@@ -71,6 +98,8 @@ type Step = { fix: RepairFix; waitMs: number };
 type VerifyResult = { ok: boolean; what: string; detail?: string };
 type Raced<T> = { aborted: true } | { aborted: false; value: T };
 type RunningJob = { controller: AbortController; promise: Promise<JobOutcome> };
+/** Holds the GPU lock (if the step needs it) until the step's own promise settles. */
+type Lease = { release(): void; handedOff: boolean };
 
 /** Settles with the promise, or at once when the signal aborts, without ever awaiting the promise. */
 function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<Raced<T>> {
@@ -104,6 +133,18 @@ export class RepairSupervisor {
   private readonly listeners = new Set<(e: RepairChangedEvent) => void>();
   private stopped = false;
   private lastLimit = DEFAULT_ATTEMPTS;
+  private readonly stopCtl = new AbortController();
+  private readonly gpu = new AsyncMutex();
+  private polling: Promise<void> | null = null;
+  /** Targets with a probe in flight or waiting on a gate. */
+  private readonly probing = new Set<string>();
+  /** Key -> when the last give-up happened; lifts after 6 h, a retry or a restart. */
+  private readonly givenUp = new Map<string, number>();
+  private readonly lastGaveUp = new Map<string, number>();
+  /** Key -> when its job last ended fixed, and the total attempts so far. */
+  private readonly lastFixed = new Map<string, { at: number; attempts: number }>();
+  private readonly ownCodeSeen = new Map<string, number>();
+  private readonly jobs: RepairJob[] = [];
 
   private readonly opts: SupervisorOptions;
 
@@ -127,6 +168,47 @@ export class RepairSupervisor {
     };
   }
 
+  /** A failure hint. A probe confirms it; nothing here throws. */
+  hint(h: RepairHint): void {
+    try {
+      if (this.stopped) return;
+      void this.handleHint(h).catch(() => undefined);
+    } catch {
+      // A hint must never break the caller.
+    }
+  }
+
+  startPolling(intervalMs = 60_000): void {
+    if (this.polling !== null || this.stopped) return;
+    const every = Math.max(MIN_POLL_MS, intervalMs);
+    this.polling = this.pollLoop(every);
+  }
+
+  /** Lifts the give-up for a target, then probes it at once. */
+  retry(key: string): void {
+    this.givenUp.delete(key);
+    this.lastFixed.delete(key);
+    void (async () => {
+      try {
+        await this.opts.journal.append({ t: "retry", target: key, at: this.opts.clock.now() });
+      } catch {
+        // Best effort: his "try again" still tries.
+      }
+      await this.probeAndStart(key, "retry");
+    })().catch(() => undefined);
+  }
+
+  cancel(key: string): void {
+    this.running.get(key)?.controller.abort();
+  }
+
+  state(): { jobs: RepairJob[]; givenUp: string[] } {
+    return {
+      jobs: [...this.jobs].reverse().map((j) => ({ ...j, attempts: [...j.attempts] })),
+      givenUp: [...this.givenUp.keys()].filter((k) => this.isGivenUp(k)),
+    };
+  }
+
   runJob(key: string, signature: FailureSignature, hintKind: string): Promise<JobOutcome> {
     const target = this.targets.get(key);
     if (target === undefined) throw new Error(`unknown repair target: ${key}`);
@@ -143,9 +225,10 @@ export class RepairSupervisor {
 
   async stop(): Promise<void> {
     this.stopped = true;
+    this.stopCtl.abort();
     const jobs = [...this.running.values()];
     for (const job of jobs) job.controller.abort();
-    await Promise.allSettled(jobs.map((job) => job.promise));
+    await Promise.allSettled([...jobs.map((job) => job.promise), this.polling]);
     try {
       await this.opts.journal.append({
         t: "host-stop",
@@ -185,10 +268,206 @@ export class RepairSupervisor {
     return this.lastLimit;
   }
 
-  /** Where a gate (GPU free, held, safe mode) can wait before a step. None are applied yet. */
-  private beforeStep(): Promise<void> {
-    // Intentionally empty: later gates plug in here (they will take the job's signal).
-    return Promise.resolve();
+  private async handleHint(h: RepairHint): Promise<void> {
+    const host = this.opts.host;
+    switch (h.kind) {
+      case "turn-error":
+        return this.probeAndStart("brain", h.kind);
+      case "voice-error":
+      case "hearing-error":
+        return this.probeAndStart(
+          targetKey({ kind: h.kind === "voice-error" ? "voice" : "hearing", host }),
+          h.kind,
+        );
+      case "saved-task-failed":
+        return this.pollOnce(h.kind);
+      case "tool-failed":
+      case "own-code": {
+        const id = h.target ?? (h.tool === undefined ? null : targetForTool(h.tool));
+        if (id !== null) return this.probeAndStart(targetKey(id), h.kind);
+        if (h.kind === "own-code") await this.recordOwnCode(h);
+        return;
+      }
+    }
+  }
+
+  private isGivenUp(key: string): boolean {
+    const at = this.givenUp.get(key);
+    if (at === undefined) return false;
+    if (this.opts.clock.now() - at >= GIVE_UP_LIFTS_MS) {
+      this.givenUp.delete(key);
+      return false;
+    }
+    return true;
+  }
+
+  private isHeldNow(): boolean {
+    return (this.opts.isHeld?.() ?? false) || (this.opts.isSpeakerPaused?.() ?? false);
+  }
+
+  private pollOnce(hintKind: string): void {
+    for (const key of [...this.targets.keys()]) {
+      void this.probeAndStart(key, hintKind).catch(() => undefined);
+    }
+  }
+
+  private async pollLoop(everyMs: number): Promise<void> {
+    const signal = this.stopCtl.signal;
+    while (!this.stopped) {
+      await this.opts.clock.sleep(everyMs, signal);
+      if (this.stopped) break;
+      this.pollOnce("poll");
+    }
+  }
+
+  /** Probes one target (waiting out a hold first) and starts a job only for `broken`. */
+  private async probeAndStart(key: string, hintKind: string): Promise<void> {
+    if (this.stopped || this.running.has(key) || this.probing.has(key) || this.isGivenUp(key)) {
+      return;
+    }
+    const target = this.targets.get(key);
+    if (target === undefined) return;
+    this.probing.add(key);
+    try {
+      if (target.voiceOrHearing === true) {
+        const clear = await waitUntil(
+          () => !this.isHeldNow(),
+          this.opts.clock,
+          this.stopCtl.signal,
+          GATE_RECHECK_MS,
+        );
+        if (!clear) return;
+      }
+      let result: ProbeResult;
+      try {
+        result = await target.probe();
+      } catch {
+        return;
+      }
+      if (result.state !== "broken") return;
+      if (
+        this.stopped ||
+        this.targets.get(key) !== target ||
+        this.running.has(key) ||
+        this.isGivenUp(key)
+      ) {
+        return;
+      }
+      void this.runJob(key, { target: key, errorClass: result.errorClass }, hintKind);
+    } catch {
+      // A probe or a start that fails counts as nothing.
+    } finally {
+      this.probing.delete(key);
+    }
+  }
+
+  /** A failure in her own code: no fix exists, so say so once a day per tool. */
+  private async recordOwnCode(h: RepairHint): Promise<void> {
+    const { tool, codeSuspect } = h;
+    if (tool === undefined || codeSuspect === undefined) return;
+    const { clock, journal, host } = this.opts;
+    const now = clock.now();
+    const seen = this.ownCodeSeen.get(tool);
+    if (seen !== undefined && now - seen < OWN_CODE_ONCE_MS) return;
+    this.ownCodeSeen.set(tool, now);
+    const key = `tool:${tool}`;
+    const signature: FailureSignature = { target: key, errorClass: codeSuspect.errorClass };
+    const suspect = { errorClass: codeSuspect.errorClass, topFrame: codeSuspect.topFrame };
+    const job: RepairJob = {
+      id: randomUUID(),
+      target: key,
+      signature,
+      hintKind: "own-code",
+      host,
+      startedAt: now,
+      endedAt: now,
+      attempts: [],
+      outcome: "needs_code_fix",
+      fixThatWorked: null,
+      codeSuspect: suspect,
+      ...(codeSuspect.message === undefined ? {} : { detail: codeSuspect.message }),
+    };
+    this.remember(job);
+    try {
+      await journal.append({
+        t: "job-start",
+        jobId: job.id,
+        target: key,
+        signature,
+        hintKind: "own-code",
+        host,
+        at: now,
+      });
+      await journal.append({
+        t: "job-end",
+        jobId: job.id,
+        outcome: "needs_code_fix",
+        fixThatWorked: null,
+        codeSuspect: suspect,
+        ...(job.detail === undefined ? {} : { detail: job.detail }),
+        at: now,
+      });
+    } catch {
+      // Best effort: the event and the outcome still go out.
+    }
+    this.emit({
+      jobId: job.id,
+      kind: "own-tool",
+      phase: "needs_code_fix",
+      attempt: 0,
+      maxAttempts: this.lastLimit,
+    });
+    try {
+      this.opts.onOutcome?.(job);
+    } catch {
+      // A broken outcome handler must not affect anything.
+    }
+  }
+
+  private remember(job: RepairJob): void {
+    this.jobs.push(job);
+    if (this.jobs.length > KEPT_JOBS) this.jobs.splice(0, this.jobs.length - KEPT_JOBS);
+  }
+
+  private async paused(): Promise<boolean> {
+    try {
+      return (await this.opts.safeMode?.()) === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * The gates before a step: hold (voice and hearing), in use (a fix only), then the one host-wide
+   * GPU lock and a free GPU. Waiting is never an attempt. Null means the job's signal aborted.
+   */
+  private async enter(
+    target: RepairTarget,
+    signal: AbortSignal,
+    step: { gpu: boolean; checkInUse: boolean },
+  ): Promise<Lease | null> {
+    const { clock } = this.opts;
+    if (
+      target.voiceOrHearing === true &&
+      !(await waitUntil(() => !this.isHeldNow(), clock, signal, GATE_RECHECK_MS))
+    ) {
+      return null;
+    }
+    if (
+      step.checkInUse &&
+      !(await waitUntil(() => target.inUse?.() !== true, clock, signal, GATE_RECHECK_MS))
+    ) {
+      return null;
+    }
+    if (!step.gpu) return { release: () => undefined, handedOff: false };
+    const release = await this.gpu.acquire(signal);
+    if (release === null) return null;
+    const free = await waitUntil(() => this.opts.gpuFree(), clock, signal, GATE_RECHECK_MS);
+    if (!free) {
+      release();
+      return null;
+    }
+    return { release, handedOff: false };
   }
 
   /** The learned best fix, then the ladder, then restart-type fixes again with growing waits. */
@@ -244,6 +523,13 @@ export class RepairSupervisor {
       outcome: null,
       fixThatWorked: null,
     };
+    this.remember(job);
+    const key = job.target;
+    // A break soon after a fix is the same trouble coming back: its attempts keep counting.
+    const prior = this.lastFixed.get(key);
+    const base =
+      prior !== undefined && clock.now() - prior.at <= FLAP_WINDOW_MS ? prior.attempts : 0;
+    this.lastFixed.delete(key);
     // Uses the last good limit, never a fresh (possibly remote, possibly failing) read.
     const event = (phase: RepairPhase, attempt: number): void => {
       this.emit({ jobId: job.id, kind, phase, attempt, maxAttempts: this.lastLimit });
@@ -260,6 +546,14 @@ export class RepairSupervisor {
       job.fixThatWorked = fixId;
       job.endedAt = clock.now();
       if (detail !== undefined) job.detail = detail;
+      if (outcome === "gave_up") {
+        const before = this.lastGaveUp.get(key);
+        if (before !== undefined && job.endedAt - before <= QUIET_WINDOW_MS) job.quiet = true;
+        this.lastGaveUp.set(key, job.endedAt);
+        this.givenUp.set(key, job.endedAt);
+      } else if (outcome === "fixed") {
+        this.lastFixed.set(key, { at: job.endedAt, attempts: base + job.attempts.length });
+      }
       if (started) {
         try {
           await journal.append({
@@ -268,6 +562,7 @@ export class RepairSupervisor {
             outcome,
             fixThatWorked: fixId,
             ...(detail === undefined ? {} : { detail }),
+            ...(job.quiet === true ? { quiet: true } : {}),
             at: job.endedAt,
           });
         } catch {
@@ -302,23 +597,33 @@ export class RepairSupervisor {
       await this.limit();
       event("started", 0);
       const stepAt = await this.plan(target, signature);
-      let n = 0;
+      let done = 0;
       for (;;) {
         if (signal.aborted) return await finish("cancelled", null);
-        if (n >= (await this.limit())) return await finish("gave_up", null);
-        const step = stepAt(n);
+        if (base + done >= (await this.limit())) return await finish("gave_up", null);
+        const step = stepAt(done);
         if (step === undefined) return await finish("gave_up", null);
-        await this.beforeStep();
-        if (step.waitMs > 0) await clock.sleep(step.waitMs, signal);
+        await clock.sleep(step.waitMs, signal);
         if (signal.aborted) return await finish("cancelled", null);
-        n += 1;
-        const attempt = await this.attempt(target, job, n, step, signal, event);
-        if (attempt === "cancelled") return await finish("cancelled", null);
-        if (attempt === "verified") {
-          return await finish(
-            step.fix.workaround === true ? "worked_around" : "fixed",
-            step.fix.id,
-          );
+        // After the wait, so a gate passed before a long wait is never stale.
+        const lease = await this.enter(target, signal, { gpu: step.fix.gpu, checkInUse: true });
+        if (lease === null) return await finish("cancelled", null);
+        try {
+          // The limit may have been lowered during the wait.
+          if (base + done >= (await this.limit())) return await finish("gave_up", null);
+          if (await this.paused()) return await finish("cancelled", null, SAFE_MODE_NOTE);
+          if (signal.aborted) return await finish("cancelled", null);
+          done += 1;
+          const attempt = await this.attempt(target, job, base + done, step, signal, event, lease);
+          if (attempt === "cancelled") return await finish("cancelled", null);
+          if (attempt === "verified") {
+            return await finish(
+              step.fix.workaround === true ? "worked_around" : "fixed",
+              step.fix.id,
+            );
+          }
+        } finally {
+          if (!lease.handedOff) lease.release();
         }
       }
     } catch (error) {
@@ -334,6 +639,7 @@ export class RepairSupervisor {
     step: Step,
     signal: AbortSignal,
     event: (phase: RepairPhase, attempt: number) => void,
+    lease: Lease,
   ): Promise<"verified" | "failed" | "cancelled"> {
     const { journal, clock } = this.opts;
     const record: RepairAttempt = {
@@ -376,7 +682,12 @@ export class RepairSupervisor {
       return "cancelled";
     }
     try {
-      const ran = await raceAbort((async () => step.fix.run(signal))(), signal);
+      const runPromise = (async () => step.fix.run(signal))();
+      // The GPU lock goes back only when the fix itself has let go, aborted or not.
+      lease.handedOff = true;
+      const free = (): void => lease.release();
+      runPromise.then(free, free);
+      const ran = await raceAbort(runPromise, signal);
       if (ran.aborted) {
         await end("interrupted", null);
         return "cancelled";
@@ -390,6 +701,14 @@ export class RepairSupervisor {
       return "failed";
     }
 
+    const verifyLease = await this.enter(target, signal, {
+      gpu: target.verifyUsesGpu,
+      checkInUse: false,
+    });
+    if (verifyLease === null) {
+      await end("interrupted", null);
+      return "cancelled";
+    }
     const verifyCtl = new AbortController();
     const timerCtl = new AbortController();
     const link = (): void => {
@@ -397,12 +716,21 @@ export class RepairSupervisor {
       timerCtl.abort();
     };
     signal.addEventListener("abort", link, { once: true });
+    // Checked in the same tick as the link is added, so no stop can slip between them.
+    if (signal.aborted) {
+      signal.removeEventListener("abort", link);
+      verifyLease.release();
+      await end("interrupted", null);
+      return "cancelled";
+    }
     const verifyPromise: Promise<VerifyResult> = (async () =>
       target.verify(verifyCtl.signal))().catch((error: unknown): VerifyResult => ({
       ok: false,
       what: "verify threw",
       detail: messageOf(error),
     }));
+    // Never settles with an error, so the GPU lock always goes back.
+    void verifyPromise.then(() => verifyLease.release());
     try {
       const winner = await Promise.race([
         verifyPromise.then((value) => ({ timedOut: false as const, value })),

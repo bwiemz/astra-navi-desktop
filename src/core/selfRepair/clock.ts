@@ -12,7 +12,7 @@ export function createRealClock(onTimer?: (timer: NodeJS.Timeout) => void): Repa
     now: () => Date.now(),
     sleep: (ms, signal) =>
       new Promise<void>((resolve) => {
-        if (signal.aborted) {
+        if (signal.aborted || ms <= 0) {
           resolve();
           return;
         }
@@ -48,7 +48,7 @@ export class FakeRepairClock implements RepairClock {
 
   sleep(ms: number, signal: AbortSignal): Promise<void> {
     return new Promise<void>((resolve) => {
-      if (signal.aborted) {
+      if (signal.aborted || ms <= 0) {
         resolve();
         return;
       }
@@ -73,7 +73,11 @@ export class FakeRepairClock implements RepairClock {
     return this.sleepers.length;
   }
 
-  /** Steps through due sleepers in time order, letting woken work run (and sleep again) between them. */
+  /**
+   * Steps through due sleepers in time order, letting woken work run (and sleep again) between them.
+   * It flushes once with `setImmediate` between wake-ups, so a woken chain that reaches its next
+   * sleep only after real I/O needs a further `advance`.
+   */
   async advance(ms: number): Promise<void> {
     const target = this.time + Math.max(0, ms);
     await flush();
