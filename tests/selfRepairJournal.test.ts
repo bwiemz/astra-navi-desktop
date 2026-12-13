@@ -3,6 +3,8 @@ import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { writeFile } from "node:fs/promises";
+import { isSelfCheckedSealedFile } from "../src/core/cryptoPrimitives.ts";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { SealedLog } from "../src/core/sealedFile.ts";
 import {
@@ -496,5 +498,25 @@ describe("RepairJournal sealed", () => {
     const again = new RepairJournal(join(dir, "repairs.jsonl"));
     await again.useEncryptedStore(enc);
     expect((await again.jobs()).map((j) => j.id)).toEqual(["j1"]);
+  });
+});
+
+describe("RepairJournal and her start", () => {
+  it("is a self-checked sealed file, in its open name and its segments", () => {
+    expect(isSelfCheckedSealedFile("repairs.enc")).toBe(true);
+    expect(isSelfCheckedSealedFile("repairs-0000000001.enc")).toBe(true);
+    expect(isSelfCheckedSealedFile("repairs-1.enc")).toBe(false);
+  });
+
+  it("does not stop the start-time key check when its file is damaged", async () => {
+    const dir = await makeDir();
+    const enc = new EncryptedStore({ dataDir: dir, key: randomBytes(32) });
+    // One of her own files that opens, so the key is told by that and not by the damaged one.
+    await enc.writeEncrypted("exclusions.enc", "{}");
+    await writeFile(join(dir, "repairs.enc"), "not sealed at all");
+    await writeFile(join(dir, "repairs-0000000001.enc"), "not sealed either");
+    const check = (enc as unknown as { verifyExistingCiphertextAccess(): void })
+      .verifyExistingCiphertextAccess;
+    expect(() => check.call(enc)).not.toThrow();
   });
 });
