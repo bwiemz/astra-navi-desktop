@@ -404,6 +404,60 @@ describe("running a saved task", () => {
     });
   });
 
+  describe("when the turn is stopped", () => {
+    /** The same runner, except that reaching a command containing `stopAt` stops the turn. */
+    function stoppingRunner(stop: AbortController, stopAt: string): WorkflowRunner {
+      return new WorkflowRunner({
+        recorder,
+        workspaceDir: join(root, "ws"),
+        stepExecutor: async ({ renderedArgs, step }) => {
+          const command = String(renderedArgs["command"] ?? step.tool ?? "");
+          ran.push(command);
+          if (command.includes(stopAt)) stop.abort(new Error("he said stop"));
+          if (command.includes("-print")) return { ok: true, output: listing() };
+          return { ok: true, output: "done" };
+        },
+      });
+    }
+
+    it.skipIf(WINDOWS_TEMP_PATHS)(
+      "finishes the step in flight and starts no other, and reports no failure to repair",
+      async () => {
+        const wf = await savedCleanup({
+          steps: [
+            { tool: "run_command", args: { command: "find '{{folder}}' -name '*.tmp' -delete" } },
+            { tool: "run_command", args: { command: "echo second" } },
+          ],
+        });
+        const stop = new AbortController();
+        runner = stoppingRunner(stop, "-delete");
+        const out = await runSavedTask(wf, { folder }, deps({ signal: stop.signal }));
+        expect(deletions()).toHaveLength(1);
+        expect(ran).not.toContain("echo second");
+        expect(out.ran).toBe(true);
+        if (!out.ran) return;
+        expect(out.result.ok).toBe(false);
+        expect(out.result.reason).toMatch(/^Stopped/);
+        // He stopped it: that is not a broken tool for self-repair to work on.
+        expect(onFailure).not.toHaveBeenCalled();
+      },
+    );
+
+    it.skipIf(WINDOWS_TEMP_PATHS)(
+      "runs no listing and no change once the turn was stopped",
+      async () => {
+        const wf = await savedCleanup();
+        const stop = new AbortController();
+        stop.abort(new Error("he said stop"));
+        // The test's ask says yes; the real one says no once the turn is stopped.
+        const out = await runSavedTask(wf, { folder }, deps({ signal: stop.signal }));
+        expect(ran).toEqual([]);
+        expect(onFailure).not.toHaveBeenCalled();
+        if (out.ran) expect(out.result.ok).toBe(false);
+      },
+    );
+  });
+
   // On Windows the gate reads this local POSIX listing by cmd.exe rules and asks first, by design.
   it.skipIf(process.platform === "win32")(
     "shows a listing that failed as failed, not as nothing matching",

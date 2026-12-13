@@ -604,6 +604,8 @@ export async function runPreviewListings(args: {
   policyContext: () => PolicyContext;
   approveStep: StepApprovalFn;
   maxLines?: number;
+  /** The turn's stop: no listing starts once it has fired. */
+  signal?: AbortSignal;
 }): Promise<ListingOutcome[]> {
   const { runner, task, preview, params } = args;
   const { spec, previewOf } = preview;
@@ -615,6 +617,7 @@ export async function runPreviewListings(args: {
       ...PREVIEW_RUN_OPTIONS,
       approveStep: args.approveStep,
       policyContext: args.policyContext,
+      ...(args.signal ? { signal: args.signal } : {}),
     });
   } catch (err) {
     const reason = `the preview could not be run (${err instanceof Error ? err.message : String(err)})`;

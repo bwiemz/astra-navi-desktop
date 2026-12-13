@@ -5004,12 +5004,15 @@ export class Brain {
             host.activity(`Running skill ${skill.name}`);
             try {
               const spec = converter.fromCompiledSkill(skill);
+              const stop = host.signal();
               const res = await fallbackRunner.execute(spec, input ?? {}, {
                 dryRun: Boolean(host.dryRun),
                 approveStep: makeApproveStep(skill.name),
                 policyContext: () => host.policy(),
                 onOutsideText: () => host.noteOutsideText(),
                 onVisualTaint: (seen) => host.noteVisualTaint?.(seen),
+                // His stop reaches it: no step starts after the turn is stopped.
+                ...(stop ? { signal: stop } : {}),
               });
               if (!res.ok) {
                 return `That failed: ${res.reason ?? `Skill "${skill.slug}" failed.`}`;
@@ -5054,6 +5057,8 @@ export class Brain {
             if (wf.imported === true || wf.provenanceClass === "imported") {
               host.noteOutsideText();
             }
+            // His stop reaches the run: no step starts after the turn is stopped.
+            const stop = host.signal();
             try {
               if (savedTask) {
                 // A task he saved: look first, one OK, re-check, then run (see savedTaskRun.ts).
@@ -5072,6 +5077,7 @@ export class Brain {
                   // The same condition under which her `ask` answers no at once.
                   canAsk: () => !host.nobodyToAsk && !this.turnAway,
                   load: (id) => wfRec.load(id),
+                  ...(stop ? { signal: stop } : {}),
                 });
                 if (!run.ran) return `Not run: ${run.reason}`;
                 if (!run.result.ok) return describeSavedTaskFailure(wf, input ?? {}, run.result);
@@ -5084,6 +5090,7 @@ export class Brain {
                 onOutsideText: () => host.noteOutsideText(),
                 // A step that pictured the screen latches her too: its output comes back here.
                 onVisualTaint: (seen) => host.noteVisualTaint?.(seen),
+                ...(stop ? { signal: stop } : {}),
               });
               if (!res.ok) {
                 return `That failed: ${res.reason ?? `Workflow "${wf.id}" failed.`}`;
