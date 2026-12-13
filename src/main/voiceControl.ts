@@ -655,6 +655,8 @@ export interface VoiceController {
   setSpeakerPlaying(speaking: boolean): void;
   /** Locks `BargeInController` and `Speaker` playback timelines to renderer `source.start()` ACKs. */
   ackPlaybackStart(ack: VoicePlaybackAck): void;
+  /** Her audio went silent at `at` (epoch ms); pairs with a barge-in in the hearing record. */
+  playbackStopped(at: number): void;
   /** Plays a pre-cached `<50ms` soft harmonic earcon from RAM (`V-4a`). */
   playMicroFiller(kind: MicroFillerKind): boolean;
   /** Plays a character-matched voiced micro-filler variant subject to `>= 15 s` cooldown (`VO-2`). */
@@ -1906,6 +1908,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     feedAudio,
     setSpeakerPlaying,
     ackPlaybackStart,
+    playbackStopped: (at: number) => deps.hearing?.silent(at),
     playMicroFiller,
     playVoicedFiller,
     onBrainEvent,

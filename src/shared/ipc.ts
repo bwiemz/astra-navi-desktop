@@ -705,6 +705,7 @@ export interface AichanBridge {
   setSpeaking(speaking: boolean): void;
   /** Reports exact `AudioContext` `source.start()` wall-clock scheduling ACK to sync `BargeInController`. */
   reportPlaybackAck?(ack: VoicePlaybackAck): void;
+  reportPlaybackStopped?(s: { at: number }): void;
   /** Updates automatic CPU silhouette click-through without altering the user's Click-Through Lock. */
   setSilhouettePassThrough?(passThrough: boolean): void;
   /** Toggles calm 1-hour Quiet / Tuck posture from the hover Controls Island. */

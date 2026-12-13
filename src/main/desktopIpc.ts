@@ -206,6 +206,12 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
       durationMs,
     });
   });
+  ipcMain.on("voice:playback-stopped", (event, raw: unknown) => {
+    if (!fromMainWindow(event) || typeof raw !== "object" || raw === null) return;
+    const at = (raw as Record<string, unknown>)["at"];
+    if (typeof at !== "number" || !Number.isFinite(at)) return;
+    deps.voice.playbackStopped(at);
+  });
 
   ipcMain.on("window:layout", (event, layout: unknown) => {
     if (!fromMainWindow(event)) return;

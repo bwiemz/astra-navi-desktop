@@ -70,6 +70,7 @@ const bridge: AichanBridge = {
   sendAudio: (samples) => ipcRenderer.send("voice:audio", samples),
   setSpeaking: (speaking) => ipcRenderer.send("voice:speaking", speaking),
   reportPlaybackAck: (ack: VoicePlaybackAck) => ipcRenderer.send("voice:playback-ack", ack),
+  reportPlaybackStopped: (s: { at: number }) => ipcRenderer.send("voice:playback-stopped", s),
   setSilhouettePassThrough: (passThrough: boolean) =>
     ipcRenderer.send("window:silhouette-pass-through", passThrough),
   setQuietForOneHour: (active: boolean) => ipcRenderer.send("stage:quiet-1h", active),
