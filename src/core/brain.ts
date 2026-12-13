@@ -123,6 +123,7 @@ import {
   shouldAutoContinueStepLimitedTurn,
   STEP_LIMIT_CONTINUATION_PROMPT,
 } from "./sharedToolLoop.ts";
+import { plainTurnError } from "./contextFit.ts";
 import {
   hardenFunctionsForGrammar,
   StreamingJsonParamGuard,
@@ -3816,10 +3817,7 @@ export class Brain {
       }
       if (!signal.aborted) {
         console.error("[brain]", error);
-        deps.emit({
-          type: "error",
-          message: error instanceof Error ? error.message : String(error),
-        });
+        deps.emit({ type: "error", message: plainTurnError(error) });
       }
     } finally {
       // The call the turn started on, and the one it escalated to if any: each that went out
@@ -4702,6 +4700,7 @@ export class Brain {
       traced: (call) =>
         this.tracedCalls.push({
           ...call,
+          endedAt: Date.now(),
           // Secrets are taken out of the whole text first, then it is cut short: cut
           // first, and a secret that straddles the cut would keep its beginning.
           input: clipForTrace(withoutSecrets(call.input)),

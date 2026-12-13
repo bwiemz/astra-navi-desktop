@@ -10,6 +10,7 @@ import type { SemanticContextPulseSnapshot } from "../core/contextPulse.ts";
 import type { EpisodeKind } from "../core/episodic.ts";
 import type { GuidedCoachSession } from "../core/guidedCoachCore.ts";
 import type { ManagedLlamaServerStatus } from "../core/llamaServerBackend.ts";
+import type { HearingHeardFrom, HearingTurn } from "./hearingTimeline.ts";
 
 /**
  * Pure renderer/preload-safe shared IPC types and channel constants for Phase 3 Control Center
@@ -119,7 +120,18 @@ export interface PassiveEpisodeTimelineItem {
 }
 
 export interface TurnXrayDiagnosticsSnapshot {
+  /** Heard-her-after for the latest spoken turn (ms), from the hearing record. */
   ttfaMs: number | null;
+  /** Which moment `ttfaMs` was measured at. */
+  heardFrom?: HearingHeardFrom;
+  /** Up to the last 10 spoken turns, newest first. Numbers and route only, no text. */
+  recentHearing?: HearingTurn[];
+  /** First words on screen (ms) when the latest turn was typed, not spoken. */
+  firstTextMs?: number | null;
+  /** True when the latest turn was typed, so `ttfaMs` is null and there is no audio time. */
+  latestTyped?: boolean;
+  /** Attached to a separate service: the first result is not measured here. */
+  firstResultUnmeasured?: true;
   vramUsedMb: number | null;
   vramTotalMb: number | null;
   cpuRamUsedMb: number | null;

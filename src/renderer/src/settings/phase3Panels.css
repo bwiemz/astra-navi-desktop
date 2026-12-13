@@ -337,3 +337,95 @@
   font-size: 12px;
   color: var(--nebula);
 }
+
+/* Hearing timeline: the last spoken turns, one compact row each. */
+.p3-hearing-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 4px;
+}
+
+.p3-hearing-head,
+.p3-hearing-summary {
+  display: grid;
+  grid-template-columns: 1.1em minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr);
+  gap: 8px;
+  align-items: center;
+}
+
+.p3-hearing-head {
+  padding: 0 10px;
+  font-family: var(--font-display);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--nebula);
+}
+
+.p3-hearing-row {
+  border: 1px solid var(--hull-line);
+  border-radius: 10px;
+  background: var(--void);
+}
+
+.p3-hearing-summary {
+  padding: 6px 10px;
+  cursor: pointer;
+  list-style: none;
+  color: var(--starlight);
+}
+
+.p3-hearing-summary::-webkit-details-marker {
+  display: none;
+}
+
+.p3-hearing-summary::before {
+  content: "▸";
+  color: var(--holo);
+}
+
+.p3-hearing-details[open] > .p3-hearing-summary::before {
+  content: "▾";
+}
+
+.p3-hearing-summary:focus-visible {
+  outline: 2px solid var(--holo);
+  outline-offset: 2px;
+}
+
+.p3-hearing-head::before {
+  content: "";
+}
+
+.p3-hearing-num.p3-hearing-slow {
+  color: var(--beacon);
+}
+
+.p3-hearing-num {
+  font-family: var(--font-code);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--holo);
+}
+
+.p3-hearing-when,
+.p3-hearing-route,
+.p3-hearing-label {
+  font-size: 11.5px;
+  color: var(--nebula);
+}
+
+.p3-hearing-fields {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 3px 12px;
+  margin: 0;
+  padding: 6px 10px 8px;
+  border-top: 1px solid var(--hull-line);
+  background: var(--hull);
+}
+
+.p3-hearing-fields dd {
+  margin: 0;
+}
