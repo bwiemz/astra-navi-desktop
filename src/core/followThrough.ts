@@ -6,6 +6,7 @@ import {
   asksForSomething,
   claimsAnAction,
   claimsFlatly,
+  claimsTaskSaved,
   declinesToSay,
   onlySaysSheWill,
   PLAY_TIME,
@@ -112,6 +113,10 @@ export interface FinishedReply {
   actionsRun: number;
   /** A step was put to the user and refused. */
   refused: boolean;
+  /** A `save_task` call worked in this reply. */
+  taskSaved?: boolean;
+  /** His message answered her offer to save (the one-turn flag was consumed by it). */
+  answeredSaveOffer?: boolean;
   /** Hands-Off mode is active: she must not be pushed to retry with more tools. */
   handsOff?: boolean;
   /** Her notes on the subject were handed to her with the message. */
@@ -196,11 +201,19 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
   // "Ringing your phone now", with no tool so much as tried, is untrue however the
   // request was worded.
   const happeningNow = !message.event && turn.steps === 0 && saysItIsHappeningNow(said);
-  const worthChecking =
+  // "Astra saves the rule" with no `save_task` behind it: said of a task, so another action
+  // tool having worked in the reply does not make it true.
+  const falseSaved =
     !turn.aborted() &&
-    turn.actionsRun === 0 &&
     (!message.event || message.correction === true) &&
-    (claimsAnAction(said) || (asked && claimsFlatly(said)) || happeningNow);
+    turn.taskSaved !== true &&
+    claimsTaskSaved(said, { answeringOffer: turn.answeredSaveOffer === true });
+  const worthChecking =
+    (!turn.aborted() &&
+      turn.actionsRun === 0 &&
+      (!message.event || message.correction === true) &&
+      (claimsAnAction(said) || (asked && claimsFlatly(said)) || happeningNow)) ||
+    falseSaved;
   let falseClaim = false;
   // A plain "it is done" (or "doing it", or "will do") in answer to a plain request for
   // one of her actions, with nothing done, needs no second opinion. The model's own
@@ -212,6 +225,8 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
   const untrue =
     worthChecking &&
     (happeningNow ||
+      // A claim that a task was saved is narrow enough to need no second opinion.
+      falseSaved ||
       (claimsFlatly(said) &&
         ((turn.refused && !acknowledgesNo(said)) ||
           (nothingBehindIt && (message.correction === true || asked)))));

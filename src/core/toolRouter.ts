@@ -274,6 +274,13 @@ export const HINTS: Readonly<Record<string, Hint>> = {
     ],
     with: [TOOLS.phone],
   },
+  [TOOLS.saveTask]: {
+    words:
+      /\b(?:save (?:that|this|it)(?: as)?|save (?:a |the )?(?:new )?task|save (?:it|this|that) as a task|make (?:it|this|that) a (?:saved )?task|remember how|next time just|one step)\b|(?:これ|それ)を?保存して|次から|记住这个做法|下次直接|新しいタスクとして保存|保存为任务/i,
+    // Words only: with sayings, ordinary cleanup turns brought it in by meaning and cost about
+    // 400 tokens of a 16k window. The one-turn flag after her own offer covers "yes".
+    sayings: [],
+  },
   [TOOLS.remote]: {
     words:
       /\b(?:server|servers|nas|proxmox|vm|vms|container|containers|docker|ssh|other machine|homelab|node|cluster|zfs|pool)\b|サーバー|服务器|虚拟机|容器/i,
@@ -622,7 +629,18 @@ export interface CompiledWorkflowRouteDescriptor {
   description: string;
   sayings: readonly string[];
   embeddings?: readonly Float32Array[];
+  /** A task he saved: offered also by words from its description, and by "the one you saved". */
+  savedTask?: boolean;
+  /** When he approved it (ISO text); decides which saved tasks come first when too many match. */
+  approvedAt?: string;
 }
+
+/**
+ * A message that refers back to a task she saved, whatever it was called. Saved tasks are
+ * offered on it, most recently approved first.
+ */
+export const SAVED_TASK_BACK_REFERENCE =
+  /\b(?:saved task|you saved|the task you saved|last time|like before|same as before|do it again)\b|保存した|前と同じ|上次|保存的/i;
 
 export interface RouteOptions {
   /** Every tool she could be offered right now, by name. */
@@ -804,11 +822,33 @@ function matchDeterministicPluginTool(
   return null;
 }
 
+/**
+ * A saved task is offered when the message shares two distinct words with its name and
+ * description together, at least one of them from the name: he describes the job, he does
+ * not recite its title.
+ */
+function sharesSavedTaskWords(
+  msgTokens: ReadonlySet<string>,
+  descriptor: CompiledWorkflowRouteDescriptor,
+): boolean {
+  const nameTokens = extractMatchTokens(descriptor.name);
+  const allTokens = new Set([...nameTokens, ...extractMatchTokens(descriptor.description)]);
+  let shared = 0;
+  let fromName = 0;
+  for (const token of allTokens) {
+    if (!msgTokens.has(token)) continue;
+    shared += 1;
+    if (nameTokens.has(token)) fromName += 1;
+  }
+  return shared >= 2 && fromName >= 1;
+}
+
 function matchCompiledWorkflowTool(
   rawLower: string,
   msgTokens: ReadonlySet<string>,
   descriptor: CompiledWorkflowRouteDescriptor,
 ): boolean {
+  if (descriptor.savedTask && sharesSavedTaskWords(msgTokens, descriptor)) return true;
   const slug = descriptor.toolName.replace(/^(?:skill|workflow):/, "").toLowerCase();
   if (slug.length >= 3 && rawLower.includes(slug)) return true;
   const nameLower = descriptor.name.trim().toLowerCase();
@@ -1001,10 +1041,25 @@ export class ToolRouter {
       const msgTokens = extractMatchTokens(message);
       const workflowSet = new Set(workflowTools);
       let addedWorkflows = 0;
+      // First the tasks he named or described (every rule but the back-reference), in the
+      // order given. Then the free slots go to saved tasks he only referred back to, newest
+      // approval first, so a named task is never crowded out by newer ones.
+      const picked = new Set<string>();
       for (const desc of options.compiledSkills) {
         if (addedWorkflows >= MAX_ROUTED_WORKFLOW_TOOLS) break;
         if (!workflowSet.has(desc.toolName)) continue;
         if (matchCompiledWorkflowTool(rawLower, msgTokens, desc)) {
+          add(desc.toolName, "workflow exact");
+          picked.add(desc.toolName);
+          addedWorkflows += 1;
+        }
+      }
+      if (SAVED_TASK_BACK_REFERENCE.test(message)) {
+        const referred = options.compiledSkills
+          .filter((d) => d.savedTask && workflowSet.has(d.toolName) && !picked.has(d.toolName))
+          .sort((x, y) => (y.approvedAt ?? "").localeCompare(x.approvedAt ?? ""));
+        for (const desc of referred) {
+          if (addedWorkflows >= MAX_ROUTED_WORKFLOW_TOOLS) break;
           add(desc.toolName, "workflow exact");
           addedWorkflows += 1;
         }

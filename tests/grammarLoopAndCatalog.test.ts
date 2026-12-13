@@ -176,3 +176,38 @@ describe("Pillar 3 & 4: Strict Grammar-Constrained Tool Decoding, Loop Guards, a
     ).toBe(false);
   });
 });
+
+function failDifferent(guard: ToolLoopGuard, tool: string, n: number): void {
+  for (let i = 0; i < n; i += 1) {
+    guard.recordOutcome(tool, { draft: i }, { ok: false });
+  }
+}
+
+describe("loop guard: save_task has its own consecutive-failure limit", () => {
+  it("lets a 5th differing save_task draft through after 4 refusals", () => {
+    const guard = new ToolLoopGuard();
+    failDifferent(guard, "save_task", 4);
+    expect(guard.checkBeforeCall("save_task", { draft: 99 }).allowed).toBe(true);
+  });
+
+  it("halts after 6 differing refusals", () => {
+    const guard = new ToolLoopGuard();
+    failDifferent(guard, "save_task", 6);
+    const d = guard.checkBeforeCall("save_task", { draft: 99 });
+    expect(d.allowed).toBe(false);
+    expect(d.reason).toContain("failed 6 consecutive times");
+  });
+
+  it("keeps the default of 3 for another tool", () => {
+    const guard = new ToolLoopGuard();
+    failDifferent(guard, "find_files", 3);
+    expect(guard.checkBeforeCall("find_files", { draft: 99 }).allowed).toBe(false);
+  });
+
+  it("still halts save_task on two identical failures in a row", () => {
+    const guard = new ToolLoopGuard();
+    guard.recordOutcome("save_task", { a: 1 }, { ok: false });
+    guard.recordOutcome("save_task", { a: 1 }, { ok: false });
+    expect(guard.checkBeforeCall("save_task", { a: 1 }).allowed).toBe(false);
+  });
+});

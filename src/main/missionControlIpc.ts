@@ -821,6 +821,20 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
               }
               return { ok: true, message: `Ratified workflow ${id}.`, result: spec };
             }
+            if (sub === "remove") {
+              // Removal deletes the saved task; an older runtime that cannot remove says so.
+              if (!wf.removeWorkflow)
+                return { ok: false, message: "Workflow removal unavailable." };
+              const removed = await wf.removeWorkflow(id);
+              try {
+                cachedWorkflowViews = (await wf.list()).map((w) => ({ ...w }));
+              } catch {
+                // ignore refresh failure
+              }
+              return removed
+                ? { ok: true, message: `Removed workflow ${id}.` }
+                : { ok: false, message: `No workflow ${id}.` };
+            }
             if (sub === "export") {
               const bundleJson = await wf.exportWorkflow(id);
               return {

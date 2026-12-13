@@ -200,7 +200,7 @@ function printHelp(out: CliOutputStream): void {
       "  astra sync status | run [--json]",
       "  astra sync pair-code | pair --endpoint <url> --code <code> [--label <name>] | unpair <nodeId>",
       "  astra import --from <openclaw|hermes> [--source <dir>] [--target <dir>] [--dry-run] [--apply-soul] [--apply-memories] [--strict] [--json]",
-      "  astra workflow list | diff <id> [vA] [vB] | export <id> [out] | run <id> [--params <json>] [--dry-run] [--approve-steps <ids>] | cancel <id|runId> | ratify <id> | import <path> [--json]",
+      "  astra workflow list | diff <id> [vA] [vB] | export <id> [out] | run <id> [--params <json>] [--dry-run] [--approve-steps <ids>] | cancel <id|runId> | ratify <id> | remove <id> | import <path> [--json]",
       "  astra queue list | enqueue <title> [--task <text>] [--workflow <id>] [--priority <n>] [--workspace <id>] [--params <json>] [--dry-run] | pause <id> | resume <id> | cancel <id> [--json]",
       "  astra config show [--show-secrets] | get <path> [--show-secrets] | set <path> <json> | rejected [--show-secrets]",
       "  astra recovery-key new [--ack]   (shows a new recovery key, in a terminal only)",
@@ -2556,6 +2556,20 @@ export async function runCli(
         const result = await invokeWorkflow("workflow.ratify", { workflowId });
         out.write(`${JSON.stringify(result, null, 2)}\n`);
         return 0;
+      }
+
+      if (sub === "remove") {
+        // Explicit, so it does not ask again; it deletes the saved task (it does not revoke it).
+        const workflowId = positional[2] ?? "";
+        if (!workflowId) throw new Error("Usage: astra workflow remove <workflowId>");
+        const result = (await invokeWorkflow("workflow.remove", { workflowId })) as {
+          removed?: boolean;
+        };
+        const removed = result.removed === true;
+        if (asJson) out.write(`${JSON.stringify(result, null, 2)}\n`);
+        else
+          out.write(removed ? `Removed workflow ${workflowId}.\n` : `No workflow ${workflowId}.\n`);
+        return removed ? 0 : 1;
       }
 
       if (sub === "import") {
