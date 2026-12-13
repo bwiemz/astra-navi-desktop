@@ -128,6 +128,7 @@ import {
 import {
   hasWorkedOnOwnMachine,
   isOfferableWorkflow,
+  isSavedTask,
   saveOfferLine,
   shouldOfferSave,
 } from "./savedTasks.ts";
@@ -1947,7 +1948,7 @@ export class Brain {
       const wfList = await rec.list();
       for (const wf of wfList) {
         if (!isOfferableWorkflow(wf)) continue;
-        const savedTask = Boolean(wf.savedTask);
+        const savedTask = isSavedTask(wf);
         const description = wf.description || `Run deterministic workflow "${wf.name}"`;
         compiledSkillDescriptors.push({
           toolName: `workflow:${wf.slug}`,
@@ -4549,7 +4550,7 @@ export class Brain {
       ?.list()
       .catch(() => []);
     return (workflows ?? [])
-      .filter((wf) => Boolean(wf.savedTask) && isOfferableWorkflow(wf))
+      .filter((wf) => isSavedTask(wf) && isOfferableWorkflow(wf))
       .map((wf) => ({ toolName: `workflow:${wf.slug}`, name: wf.name }));
   }
 
@@ -4693,7 +4694,9 @@ export class Brain {
         const toolKey = seen.has(candidateKey) ? `workflow:${wf.id}` : candidateKey;
         if (seen.has(toolKey)) continue;
         seen.add(toolKey);
-        const schemaObj = wf.savedTask
+        // Only a marker that still holds makes it "a task he saved" (see savedTasks.ts).
+        const savedTask = isSavedTask(wf);
+        const schemaObj = savedTask
           ? savedTaskParamsSchema(wf)
           : wf.paramsSchema &&
               typeof wf.paramsSchema === "object" &&
@@ -4701,7 +4704,7 @@ export class Brain {
             ? wf.paramsSchema
             : { type: "object", properties: {}, required: [] };
         const fn = defineChatSessionFunction({
-          description: wf.savedTask
+          description: savedTask
             ? `A task he saved, "${wf.name}": ${withoutClosingPeriods(wf.description || wf.name)}. When he asks for this job again, call this instead of doing the steps yourself. It shows him what it will do and asks first.`
             : wf.description || `Run workflow "${wf.name}"`,
           params: { type: "object", properties: {} },
@@ -4712,7 +4715,7 @@ export class Brain {
               host.noteOutsideText();
             }
             try {
-              if (wf.savedTask) {
+              if (savedTask) {
                 // A task he saved: look first, one OK, re-check, then run (see savedTaskRun.ts).
                 this.savedTaskRanOwnMachine = isOfferableWorkflow(wf);
                 const run = await runSavedTask(wf, input ?? {}, {

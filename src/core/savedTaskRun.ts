@@ -15,6 +15,7 @@ import {
   EXAMPLE_FULL_PATH,
   isFullPath,
   isOfferableWorkflow,
+  isSavedTask,
   isWholeRootValue,
   rootBlankReason,
 } from "./savedTasks.ts";
@@ -180,7 +181,7 @@ export async function runSavedTask(
 ): Promise<SavedTaskRunResult> {
   const given = params ?? {};
   const wf = await deps.load(listed.id).catch(() => null);
-  if (!wf || !wf.savedTask || !isOfferableWorkflow(wf)) {
+  if (!wf || !isSavedTask(wf) || !isOfferableWorkflow(wf)) {
     return notRun("this saved task changed since you approved it");
   }
   const tooLong = blankTooLong(wf, given);

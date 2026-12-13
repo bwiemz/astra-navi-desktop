@@ -4348,6 +4348,9 @@ export class WorkflowRunner {
     }
 
     const restoredWorkflow = restoreImportedDigests(bundle.workflow) as Record<string, unknown>;
+    // "A task he saved" is something he approved here, in a save prompt; a bundle from anywhere
+    // else cannot carry that approval in, so its marker is dropped (see savedTasks.ts).
+    delete restoredWorkflow["savedTask"];
     const validatedSpec = WorkflowSpecSchema.parse({
       ...restoredWorkflow,
       status: "proposed",

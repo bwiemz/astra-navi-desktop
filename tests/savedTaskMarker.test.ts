@@ -88,6 +88,44 @@ function editedAfterMarking(wf: WorkflowSpec): WorkflowSpec {
   return { ...wf, steps };
 }
 
+/** A data folder, a workspace, and the recorder and runner over them. */
+async function runnerIn(root: string): Promise<{
+  dataDir: string;
+  workspaceDir: string;
+  recorder: WorkflowRecorder;
+  runner: WorkflowRunner;
+}> {
+  const dataDir = join(root, "data");
+  const workspaceDir = join(root, "workspace");
+  await mkdir(dataDir, { recursive: true });
+  await mkdir(workspaceDir, { recursive: true });
+  const recorder = new WorkflowRecorder({ dataDir });
+  const runner = new WorkflowRunner({
+    dataDir,
+    workspaceDir,
+    recorder,
+    policyContext: () => ({
+      workspace: workspaceDir,
+      home: dataDir,
+      privateDirs: [dataDir],
+      handsOff: false,
+    }),
+    stepExecutor: async () => ({ ok: true, output: "ok" }),
+  });
+  return { dataDir, workspaceDir, recorder, runner };
+}
+
+/** An engine whose every session is `session`, and whose other members do nothing. */
+function stubEngine(session: Record<string, unknown>): LocalEngine {
+  return new Proxy(
+    { getHistory: () => [], session: () => Promise.resolve(session) } as Record<string, unknown>,
+    {
+      get: (target, key: string) =>
+        key === "then" ? undefined : (target[key] ?? ((): undefined => undefined)),
+    },
+  ) as unknown as LocalEngine;
+}
+
 describe("saved-task marker and offering", () => {
   it.each([
     ["owner_direct active", base({}), true],
@@ -107,6 +145,24 @@ describe("saved-task marker and offering", () => {
     ["proposed", base({ status: "proposed" }), false],
     ["untrusted", base({ untrusted: true }), false],
     ["imported and unratified", base({ imported: true, ratifiedAt: null }), false],
+    [
+      "owner_direct saved task, as approved",
+      withSavedTaskMarker(base({ ratifiedAt: RATIFIED }), false),
+      true,
+    ],
+    [
+      "owner_direct saved task, edited by hand after approval",
+      editedAfterMarking(withSavedTaskMarker(base({ ratifiedAt: RATIFIED }), false)),
+      false,
+    ],
+    [
+      "imported and ratified, carrying a marker",
+      withSavedTaskMarker(
+        base({ imported: true, provenanceClass: "imported", ratifiedAt: RATIFIED }),
+        false,
+      ),
+      false,
+    ],
   ])("%s -> offerable %s", (_n, wf, expected) => {
     expect(isOfferableWorkflow(wf)).toBe(expected);
   });
@@ -145,6 +201,95 @@ describe("saved-task marker and offering", () => {
     const wf = withSavedTaskMarker(tainted({}), true);
     await recorder.saveNew(wf);
     expect((await recorder.load(wf.id))?.savedTask).toEqual(wf.savedTask);
+  });
+
+  it("drops the marker of a workflow brought in from a bundle (I3)", async () => {
+    const root = await mkdtemp(join(tmpdir(), "aichan-savedtask-import-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const { recorder, runner } = await runnerIn(join(root, "here"));
+    const elsewhere = await runnerIn(join(root, "elsewhere"));
+    const original = withSavedTaskMarker(base({ id: "wf-shared", ratifiedAt: RATIFIED }), false);
+    await elsewhere.recorder.saveNew(original);
+    const bundle = await elsewhere.runner.exportWorkflow(original.id);
+    expect(bundle).toContain("approvedDigest");
+
+    const imported = await runner.importWorkflow(bundle);
+    expect(imported.savedTask).toBeUndefined();
+    expect((await recorder.load(imported.id))?.savedTask).toBeUndefined();
+  });
+
+  it("offers an imported task he ratified as a plain workflow whose run counts as outside text (I3)", async () => {
+    const root = await mkdtemp(join(tmpdir(), "aichan-savedtask-import-brain-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const { dataDir, workspaceDir, recorder, runner } = await runnerIn(join(root, "here"));
+    const elsewhere = await runnerIn(join(root, "elsewhere"));
+    const original = withSavedTaskMarker(base({ id: "wf-shared", ratifiedAt: RATIFIED }), false);
+    await elsewhere.recorder.saveNew(original);
+    const imported = await runner.importWorkflow(
+      await elsewhere.runner.exportWorkflow(original.id),
+    );
+    await runner.ratifyWorkflow(imported.id);
+    const toolName = `workflow:${imported.slug}`;
+    // The only way an imported workflow could still hold a marker: one written into the folder.
+    const placed = withSavedTaskMarker(
+      base({ id: "wf-placed", imported: true, provenanceClass: "imported", ratifiedAt: RATIFIED }),
+      false,
+    );
+    await recorder.saveNew(placed);
+
+    let description: string | undefined;
+    let placedDescription: string | undefined;
+    const session = {
+      prompt: async (
+        _text: string,
+        opts: {
+          functions: Record<
+            string,
+            { description?: string; handler: (a: unknown) => Promise<unknown> }
+          >;
+          onTextChunk?: (text: string) => void;
+        },
+      ) => {
+        const fn = opts.functions[toolName];
+        description = fn?.description;
+        placedDescription = opts.functions[`workflow:${placed.slug}`]?.description;
+        await fn?.handler({});
+        opts.onTextChunk?.("Okay.");
+        return "Okay.";
+      },
+      decide: async () => ({ claimed: { value: 0 } }),
+    };
+    const config = new ConfigStore(join(dataDir, "config.json"));
+    const memory = new MemoryStore(join(dataDir, "memory.json"));
+    await memory.load();
+    let brainRef: Brain | null = null;
+    brainRef = new Brain({
+      config,
+      memory,
+      environment: {
+        userName: "tester",
+        home: dataDir,
+        workspace: workspaceDir,
+        osName: "Linux",
+        desktop: "none",
+        commands: new Set(),
+      },
+      engine: stubEngine(session),
+      historyFile: join(dataDir, "history.json"),
+      workflowRecorder: () => recorder,
+      workflowRunner: () => runner,
+      emit: (e) => {
+        if (e.type === "permission") brainRef?.answerPermission(e.request.id, "deny");
+      },
+    });
+    const brain = brainRef;
+    cleanups.unshift(() => brain.dispose());
+    brain.send("run read brain note shared, or read brain note placed");
+    await brain.whenIdle();
+    expect(description).toBeDefined();
+    expect(description).not.toMatch(/^A task he saved/);
+    expect(placedDescription ?? "").not.toMatch(/^A task he saved/);
+    expect(brain.savedTaskJournal().foreignTaintSources()).toContain(toolName);
   });
 
   it("keeps the own-machine and foreign tool lists apart", () => {

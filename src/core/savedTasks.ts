@@ -133,20 +133,36 @@ export function withSavedTaskMarker(
 }
 
 /**
- * Whether she may offer this workflow as a tool. An outside-tainted one stays out unless
- * it is a saved task whose outside text came only from his own machines and it is still
- * exactly what he approved (same approval time, same steps).
+ * Whether this is a task he saved here and it is still exactly what he approved: it carries
+ * the marker, was not brought in from elsewhere, and its approval time and steps are the
+ * ones the marker was taken over. Only then is she told "a task he saved", does it run
+ * through the look-first path, and do its own-machine reads count as his. The digest is not
+ * keyed, so it catches an edit, not a forgery; a marker can only come from a save prompt,
+ * since import drops it.
+ */
+export function isSavedTask(wf: WorkflowSpec): boolean {
+  const marker = wf.savedTask;
+  return (
+    marker !== undefined &&
+    wf.imported !== true &&
+    wf.provenanceClass !== "imported" &&
+    wf.ratifiedAt === marker.approvedAt &&
+    savedTaskDigest(wf) === marker.approvedDigest
+  );
+}
+
+/**
+ * Whether she may offer this workflow as a tool. One carrying a marker that no longer
+ * holds (edited by hand after he approved it, or brought in from elsewhere) stays out
+ * altogether. An outside-tainted one stays out unless it is a saved task whose outside text
+ * came only from his own machines.
  */
 export function isOfferableWorkflow(wf: WorkflowSpec): boolean {
   if (wf.status !== "active" || wf.untrusted === true) return false;
   if (wf.imported === true && !wf.ratifiedAt) return false;
+  if (wf.savedTask !== undefined && !isSavedTask(wf)) return false;
   if (wf.provenanceClass !== "outside_tainted") return true;
-  const marker = wf.savedTask;
-  return (
-    marker?.ownMachineOutsideText === true &&
-    wf.ratifiedAt === marker.approvedAt &&
-    savedTaskDigest(wf) === marker.approvedDigest
-  );
+  return isSavedTask(wf) && wf.savedTask?.ownMachineOutsideText === true;
 }
 
 /**
