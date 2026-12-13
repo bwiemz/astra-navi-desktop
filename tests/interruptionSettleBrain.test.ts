@@ -365,6 +365,35 @@ describe("his words settle the hold", () => {
     await rig.brain.dispose();
   });
 
+  it("the default character answers to Astra Navi whole, and to Astra", async () => {
+    const rig = await heldRig();
+    rig.brain.send("Add two and two.", { spoken: true });
+    await rig.ready;
+    const said = ["Astra Navi, keep going", "Astra, keep going", "carry on, Astra Navi"];
+    // No name of her own: the default character, as a new install has it.
+    expect(rig.config.value.character.displayName).toBe("");
+    expect(said.map((words) => rig.brain.holdSettleFor(words))).toEqual([
+      "released",
+      "released",
+      "released",
+    ]);
+    // Her default name set by hand is the same name.
+    await rig.config.update({
+      character: { ...rig.config.value.character, displayName: "Astra Navi" },
+    });
+    expect(said.map((words) => rig.brain.holdSettleFor(words))).toEqual([
+      "released",
+      "released",
+      "released",
+    ]);
+    expect(rig.brain.holdSettleFor("Navi, keep going")).toBe("edit");
+    expect(rig.brain.releaseHold("no-words")).toBe(true);
+    rig.proceed();
+    await rig.brain.whenIdle();
+    await rig.config.whenSaved();
+    await rig.brain.dispose();
+  });
+
   it("holdSettleFor matches what send() does", async () => {
     const rig = await heldRig();
     rig.brain.send("Add two and two.", { spoken: true });

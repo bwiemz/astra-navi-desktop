@@ -645,7 +645,7 @@ Grouped by the task that settled them.
 **Phrases (Task 2)**
 
 - The whole utterance must be the phrase, apart from "please", "just", "thanks" or "thank you" and her name, each stripped at most once. Anything longer is an edit.
-- Her short name is resolved by one shared function (`herShortName`) on the voice side and in the brain, as the brain resolved it before: an untrusted import's name is not used, and "Astra Navi" answers to "Astra". Her name counts whole or by its first word, each at most once, so "Astra, stop reading" is a speech phrase for the default character and "Kira, keep going" a work phrase for "Kira Moon".
+- Her name is resolved by one shared function (`herFullName`) on the voice side and in the brain: an untrusted import's name is not used, and with no name of her own she is "Astra Navi". The phrases are given her whole name, and it counts whole or by its first word, each at most once, so "Astra Navi, keep going" and "Astra, stop reading" are phrases for the default character and "Kira, keep going" a work phrase for "Kira Moon". The short form (`herShortName`, "Astra Navi" answers to "Astra") is left to 7b's carry-on matching, which does not change.
 
 **Speaker (Task 8)**
 

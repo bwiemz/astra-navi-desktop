@@ -412,12 +412,17 @@ describe("his words end the pause", () => {
     expect(spokenSince(v, mark)).toEqual([]);
   });
 
-  it("her name counts as the brain resolves it: by its first word, and never an untrusted import's", async () => {
+  it("her name counts as the brain resolves it: whole or by its first word, and never an untrusted import's", async () => {
     const cases: [string, Partial<Config["character"]>][] = [
       ["Kira, stop reading", { displayName: "Kira Moon" }],
+      ["Kira Moon, stop reading", { displayName: "Kira Moon" }],
+      // The default character, with no name of her own, answers to her whole name too.
+      ["Astra Navi, stop reading", {}],
+      ["Astra Navi, stop reading", { displayName: "Astra Navi" }],
       ["Astra, stop reading", { displayName: "Astra Navi" }],
       // An untrusted import's name is not hers to answer to: the brain uses the default.
       ["Astra, stop reading", { displayName: "Kira Moon", untrusted: true }],
+      ["Astra Navi, stop reading", { displayName: "Kira Moon", untrusted: true }],
     ];
     for (const [words, character] of cases) {
       const v = await standaloneVoice({}, character);

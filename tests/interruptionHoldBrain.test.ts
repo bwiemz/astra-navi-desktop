@@ -644,6 +644,38 @@ describe("the hold in the brain", () => {
       await brain.dispose();
     });
 
+    it("a hold whose held emit throws still ends when its link had already closed", async () => {
+      const { brain, script, events } = await scriptedBrain(dir, {
+        holdTimers: fakeHoldTimers(),
+        onEmit: (event) => {
+          if (event.type === "hold" && event.state === "held") {
+            throw new Error("the window is gone");
+          }
+        },
+      });
+      const waiting = deferred();
+      let threw = false;
+      let heldAfter: boolean | null = null;
+      script.reply = async (prompt) => {
+        try {
+          brain.holdForWords(AbortSignal.abort());
+        } catch {
+          threw = true;
+        }
+        heldAfter = brain.isHeldForWords();
+        waiting.resolve();
+        prompt.say("[[happy]] Done, Captain.");
+      };
+      brain.send("Tidy my downloads folder.", { spoken: true });
+      await waiting.promise;
+
+      expect(threw).toBe(true);
+      expect(heldAfter).toBe(false);
+      await brain.whenIdle();
+      expect(holdEvents(events)).toEqual([HELD, settled("link-closed")]);
+      await brain.dispose();
+    });
+
     it("an edit during the hold is still queued and answered", async () => {
       const logged = quietErrors();
       try {

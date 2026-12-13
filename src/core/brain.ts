@@ -14,7 +14,7 @@ import type {
   PermissionDecision,
   VoiceHoldRelease,
 } from "../shared/ipc.ts";
-import { herShortName, isWorkPhrase } from "../shared/interruptionPhrases.ts";
+import { herFullName, herShortName, isWorkPhrase } from "../shared/interruptionPhrases.ts";
 import { buildSnapshotCapturedEvent } from "../shared/snapshotUndoEvents.ts";
 import { defineChatSessionFunction } from "./toolFunction.ts";
 import {
@@ -1621,7 +1621,9 @@ export class Brain {
     const trimmed = text.trim();
     // Files he attached are part of what he means: they are never dropped as a release.
     if (carriesFiles(trimmed)) return "edit";
-    return isWorkPhrase(ownerWordsOf(trimmed), this.herName()) ? "released" : "edit";
+    // Her whole name, as the voice side reads "stop reading": "Astra Navi, keep going" counts.
+    const name = herFullName(this.deps.config.value.character);
+    return isWorkPhrase(ownerWordsOf(trimmed), name) ? "released" : "edit";
   }
 
   /**
@@ -1803,11 +1805,15 @@ export class Brain {
     });
     this.linkHoldToSegment(hold, this.abort?.signal);
     // Told once the hold can end, by a stop or by the link closing.
-    if (hold.isHeld()) {
-      link?.addEventListener("abort", linkClosed, { once: true });
-      this.deps.emit({ type: "hold", state: "held" });
+    try {
+      if (hold.isHeld()) {
+        link?.addEventListener("abort", linkClosed, { once: true });
+        this.deps.emit({ type: "hold", state: "held" });
+      }
+    } finally {
+      // A link already closed fires no abort: even when telling the windows threw.
+      if (link?.aborted) hold.settle("link-closed");
     }
-    if (link?.aborted) hold.settle("link-closed");
     return "held";
   }
 

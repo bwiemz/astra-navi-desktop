@@ -32,11 +32,17 @@ function normalise(words: string): string {
 }
 
 /**
- * The name she answers to, for "Astra, keep going": the voice side and the brain both read it
- * here. An untrusted import's name is not used, and "Astra Navi" answers to "Astra".
+ * Her whole name, for "Astra Navi, keep going" while her work is held: the voice side and the
+ * brain both read it here, and the phrases count it whole or by its first word. An untrusted
+ * import's name is not used.
  */
+export function herFullName(character: { displayName?: string; untrusted?: boolean }): string {
+  return (character.untrusted ? "" : (character.displayName ?? "").trim()) || "Astra Navi";
+}
+
+/** The name she answers to elsewhere: "Astra Navi" answers to "Astra". */
 export function herShortName(character: { displayName?: string; untrusted?: boolean }): string {
-  const name = (character.untrusted ? "" : (character.displayName ?? "").trim()) || "Astra Navi";
+  const name = herFullName(character);
   return name === "Astra Navi" ? "Astra" : name;
 }
 

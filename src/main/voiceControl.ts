@@ -71,7 +71,7 @@ import { OnnxVoice } from "../core/voice/onnxVoice.ts";
 import { Speaker } from "../core/voice/speaker.ts";
 import { afterWakeName } from "../core/wakeName.ts";
 import type { HearingTimeline } from "./hearingTimeline.ts";
-import { herShortName, isSpeechPhrase } from "../shared/interruptionPhrases.ts";
+import { herFullName, isSpeechPhrase } from "../shared/interruptionPhrases.ts";
 import type {
   BrainEvent,
   HoldForWordsResult,
@@ -1241,6 +1241,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     // Permit interrupting proactive/initiated replies (`replyWasInitiated`) even when name is required.
     if (nameRequired() && !conversationOpen() && !replyWasInitiated) return;
     interruptedForCurrentSpeech = true;
+    // A pause of its own: a wait after her name alone, from before this speech, is over.
+    cancelCalledTimer();
     deps.hearing?.interrupted(Date.now());
     // Paused, not dropped: his words, once known, pick her speech up again or discard it.
     const report = speaker?.pauseForBargeIn();
@@ -1349,8 +1351,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
 
     // "Stop reading" silences her voice and nothing else; it is never sent to the brain. Her
     // name is the one the brain reads "keep going" with, so the two never disagree.
-    const shortName = herShortName(deps.config.value.character);
-    if ((speakerPlaying || speaker?.paused) && isSpeechPhrase(said, shortName)) {
+    const herName = herFullName(deps.config.value.character);
+    if ((speakerPlaying || speaker?.paused) && isSpeechPhrase(said, herName)) {
       clearUtterancePcm();
       stopSpeaking();
       answeredWithoutBrain(said, "words");

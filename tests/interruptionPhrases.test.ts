@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { herShortName, isSpeechPhrase, isWorkPhrase } from "../src/shared/interruptionPhrases";
+import {
+  herFullName,
+  herShortName,
+  isSpeechPhrase,
+  isWorkPhrase,
+} from "../src/shared/interruptionPhrases";
 
 describe("interruption phrases", () => {
   it("work phrases match the whole utterance", () => {
@@ -74,14 +79,11 @@ describe("interruption phrases", () => {
       ["Kira Moon, keep going", "Kira Moon"],
       ["keep going, Kira", "Kira Moon"],
       ["carry on, Kira Moon", "Kira Moon"],
-      ["Astra, keep going", "Astra Navi"],
     ];
     for (const [words, name] of work) {
       expect(isWorkPhrase(words, name), words).toBe(true);
     }
     const speech: [string, string][] = [
-      ["Astra, stop reading", "Astra Navi"],
-      ["Astra Navi, stop reading", "Astra Navi"],
       ["Kira, stop talking", "Kira Moon"],
       ["stop talking, Kira Moon", "Kira Moon"],
     ];
@@ -93,12 +95,32 @@ describe("interruption phrases", () => {
       "Kira Kira Moon keep going",
       "Kira Moon Kira keep going",
       "Moon, keep going",
-      "Navi, keep going",
     ]) {
-      expect(isWorkPhrase(words, words.includes("Navi") ? "Astra Navi" : "Kira Moon"), words).toBe(
-        false,
-      );
+      expect(isWorkPhrase(words, "Kira Moon"), words).toBe(false);
     }
+  });
+
+  it("the default character's name, as the resolver gives it, counts whole or as Astra", () => {
+    const characters: { displayName?: string; untrusted?: boolean }[] = [
+      {},
+      { displayName: "" },
+      { displayName: " Astra Navi " },
+      // An untrusted import's name is not hers: she answers to the default.
+      { displayName: "Kira Moon", untrusted: true },
+    ];
+    for (const character of characters) {
+      const name = herFullName(character);
+      expect(name).toBe("Astra Navi");
+      for (const words of ["Astra Navi, keep going", "Astra, keep going", "carry on, Astra Navi"]) {
+        expect(isWorkPhrase(words, name), words).toBe(true);
+      }
+      for (const words of ["Astra Navi, stop reading", "Astra, stop talking"]) {
+        expect(isSpeechPhrase(words, name), words).toBe(true);
+      }
+      expect(isWorkPhrase("Navi, keep going", name)).toBe(false);
+      expect(isWorkPhrase("Kira, keep going", name)).toBe(false);
+    }
+    expect(herFullName({ displayName: " Kira Moon " })).toBe("Kira Moon");
   });
 
   it("each trailing word counts once for its kind", () => {

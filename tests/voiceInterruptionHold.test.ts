@@ -932,6 +932,30 @@ describe("her name alone with nothing held", () => {
     expect(unspoken(v)).toEqual([]);
   });
 
+  it("a wait after her name alone that ran out with nothing paused does not reach a later barge-in", async () => {
+    const v = await holdVoice({ voice: { needsName: true } });
+    // She works on his request without a word said yet: the reply has begun.
+    brain(v, { type: "status", state: "thinking", spoken: true, initiated: false, reply: "r1" });
+    useFakeTimeouts();
+    v.listener.options.onUtterance("Astra");
+    await flush();
+    // Nothing is paused, so the called limit runs out on nothing.
+    vi.advanceTimersByTime(HOLD_CALLED_LIMIT_MS);
+    const mark = v.events.length;
+    brain(v, { type: "text", delta: `${S1} ${S2} ${S3}` });
+    await vi.waitFor(() => expect(spokenSince(v, mark)).toContain(S2), WAIT);
+
+    // A cough over her answer: like any sound with no words, it picks her speech up again.
+    bargeIn(v);
+    await answer(v, "none");
+    expect(paused(v)).toBe(true);
+    v.listener.options.onEndedWithoutWords?.();
+
+    expect(paused(v)).toBe(false);
+    vi.advanceTimersByTime(HOLD_CALLED_LIMIT_MS);
+    expect(unspoken(v)).toEqual([]);
+  });
+
   it("her name alone routed while the hold is asked ends the pause after the called limit when the answer holds nothing", async () => {
     const logged = quietErrors();
     const outcomes = ["none", "interrupted", "rejected"] as const;
