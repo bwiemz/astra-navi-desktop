@@ -1,0 +1,86 @@
+import { TOOLS } from "./permissions.ts";
+import { computeWorkflowDigest, type WorkflowSpec } from "./workflowRecorder.ts";
+
+/** The marker a saved task carries (the schema lives with the workflow spec). */
+export type SavedTaskMarker = NonNullable<WorkflowSpec["savedTask"]>;
+
+/**
+ * What a blank value may look like when a saved task is re-run: one line of at most 200
+ * characters with no quote, backtick, `$`, `;`, `&`, `|`, `<`, `>`, backslash or line break.
+ * Blanks go into shell commands, so anything that could end the quoted text is refused.
+ */
+export const SAVED_TASK_PARAM_PATTERN = "^[^'\"`$;&|<>\\\\\\r\\n]{1,200}$";
+
+/**
+ * Tools whose text comes from his own machines (his files, his commands, his other
+ * computers). Outside text from these may be saved: he wrote or owns all of it.
+ */
+export const OWN_MACHINE_TOOLS: ReadonlySet<string> = new Set([
+  TOOLS.runCommand,
+  TOOLS.findFiles,
+  TOOLS.readFile,
+  TOOLS.batchOrganize,
+  TOOLS.remote,
+]);
+
+/**
+ * Tools whose text may have been written by someone else (web pages, messages, what is on
+ * screen or in a lecture, the clipboard, his phone). A task that read from these is never
+ * marked as own-machine.
+ */
+export const FOREIGN_TEXT_TOOLS: ReadonlySet<string> = new Set([
+  TOOLS.webSearch,
+  TOOLS.readWebPage,
+  TOOLS.research,
+  TOOLS.notifications,
+  TOOLS.lookAtScreen,
+  TOOLS.listenToPc,
+  TOOLS.browserTab,
+  TOOLS.searchConnectors,
+  TOOLS.summarizeLecture,
+  TOOLS.activateSkill,
+  TOOLS.clipboard,
+  TOOLS.clipboardQuickAction,
+  TOOLS.ideContext,
+  TOOLS.phone,
+  TOOLS.borrowPhoneCamera,
+  TOOLS.agenda,
+]);
+
+/**
+ * Marks a ratified workflow as a task he approved in full, bound to the exact steps he
+ * saw: the digest is taken now, so a later edit makes the marker stale.
+ */
+export function withSavedTaskMarker(
+  wf: WorkflowSpec,
+  ownMachineOutsideText: boolean,
+): WorkflowSpec {
+  if (!wf.ratifiedAt) {
+    throw new Error("A task can be marked as saved only after he has approved it.");
+  }
+  return {
+    ...wf,
+    savedTask: {
+      ownMachineOutsideText,
+      approvedAt: wf.ratifiedAt,
+      approvedDigest: computeWorkflowDigest(wf),
+    },
+  };
+}
+
+/**
+ * Whether she may offer this workflow as a tool. An outside-tainted one stays out unless
+ * it is a saved task whose outside text came only from his own machines and it is still
+ * exactly what he approved (same approval time, same steps).
+ */
+export function isOfferableWorkflow(wf: WorkflowSpec): boolean {
+  if (wf.status !== "active" || wf.untrusted === true) return false;
+  if (wf.imported === true && !wf.ratifiedAt) return false;
+  if (wf.provenanceClass !== "outside_tainted") return true;
+  const marker = wf.savedTask;
+  return (
+    marker?.ownMachineOutsideText === true &&
+    wf.ratifiedAt === marker.approvedAt &&
+    computeWorkflowDigest(wf) === marker.approvedDigest
+  );
+}

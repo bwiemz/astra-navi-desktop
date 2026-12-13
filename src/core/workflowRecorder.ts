@@ -252,6 +252,17 @@ export const WorkflowRevisionSchema = z.object({
 });
 export type WorkflowRevision = z.infer<typeof WorkflowRevisionSchema>;
 
+/**
+ * Set when he approved a workflow in full in a save prompt (see `savedTasks.ts`). It binds
+ * that approval to the exact steps he saw: `approvedDigest` is the digest at the moment of
+ * approval, so any later edit to the steps makes the marker stale and the task not offered.
+ */
+export const SavedTaskMarkerSchema = z.object({
+  ownMachineOutsideText: z.boolean(),
+  approvedAt: z.string(),
+  approvedDigest: z.string().regex(/^[0-9a-f]{64}$/),
+});
+
 export const WorkflowSpecSchema = z.object({
   schemaVersion: z.literal(2).default(2),
   id: z.string().regex(WORKFLOW_ID_RE),
@@ -273,6 +284,7 @@ export const WorkflowSpecSchema = z.object({
   imported: z.boolean().optional(),
   untrusted: z.boolean().optional(),
   ratifiedAt: z.string().nullable().optional(),
+  savedTask: SavedTaskMarkerSchema.optional(),
   signature: z.string().max(512).optional(),
   createdAt: z.string(),
   updatedAt: z.string(),

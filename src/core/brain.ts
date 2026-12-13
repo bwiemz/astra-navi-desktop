@@ -115,6 +115,7 @@ import type { CompiledSkillStore } from "./skillCompiler.ts";
 import type { SkillMdLoader } from "./skillMdLoader.ts";
 import type { SnapshotUndoManager } from "./snapshotUndo.ts";
 import { ToolRouter, type CompiledWorkflowRouteDescriptor } from "./toolRouter.ts";
+import { isOfferableWorkflow } from "./savedTasks.ts";
 import { WorkflowRecorder } from "./workflowRecorder.ts";
 import { WorkflowRunner } from "./workflowRunner.ts";
 import {
@@ -1886,14 +1887,7 @@ export class Brain {
     if (rec && (wanted || hasWorkflowTools)) {
       const wfList = await rec.list();
       for (const wf of wfList) {
-        if (
-          wf.status !== "active" ||
-          wf.untrusted === true ||
-          wf.provenanceClass === "outside_tainted" ||
-          (wf.imported === true && !wf.ratifiedAt)
-        ) {
-          continue;
-        }
+        if (!isOfferableWorkflow(wf)) continue;
         compiledSkillDescriptors.push({
           toolName: `workflow:${wf.slug}`,
           name: wf.name,
@@ -4442,14 +4436,7 @@ export class Brain {
     if (wfRec && activeRunner) {
       const workflows = await wfRec.list();
       for (const wf of workflows) {
-        if (
-          wf.status !== "active" ||
-          wf.untrusted === true ||
-          wf.provenanceClass === "outside_tainted" ||
-          (wf.imported === true && !wf.ratifiedAt)
-        ) {
-          continue;
-        }
+        if (!isOfferableWorkflow(wf)) continue;
         const candidateKey = `workflow:${wf.slug}`;
         const toolKey = seen.has(candidateKey) ? `workflow:${wf.id}` : candidateKey;
         if (seen.has(toolKey)) continue;
