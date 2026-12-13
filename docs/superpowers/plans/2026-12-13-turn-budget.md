@@ -44,8 +44,8 @@ on `.claude/coordination/BOARD.md` (untracked, primary checkout) are binding; th
 - Carry-on phrases (whole message, case-insensitive, trailing `.!,` ignored, optional leading her name
   and/or "please", optional trailing "please"/"thanks"): `carry on`, `keep going`, `go ahead`,
   `continue`, `finish it`, `do it`, each also with a leading `yes`/`yeah`. Bare "yes"/"sure"/"ok" do
-  **not** match (ruling from d9bb79's G5 condition: the offer names its words, so a "yes" to some other
-  question can never start a job).
+  **not** match (my call, building on d9bb79's G5 condition that the offer names its words: a "yes" to
+  some other question can never start a job).
 - Budgets are opt-in: Brain default none; `AstraDaemonOptions.turnBudgets?: TurnBudgetLimits`, absent =
   none; only main/index.ts ~2757 and cli/index.ts ~533 and ~2775 pass `DEFAULT_TURN_BUDGETS`.
 - src/daemon/runtime.ts: at most 4 new lines (5,493 now; cap 5,500 in noUnreferencedModules.test.ts:34
@@ -56,6 +56,11 @@ on `.claude/coordination/BOARD.md` (untracked, primary checkout) are binding; th
   `${n} background jobs`.
 - Local only; no new outside services. Never touch voiceCloneStudio.ts or `setReferenceClip`. Tests
   reach loopback only and never read real user data dirs or the OS keyring.
+- runTurn placement (3cfb4f, 3a98d3, G6): set `turnBudget` beside `turnAway` (~2055); never insert
+  between `this.abort = new AbortController();` and the line after it, or between `this.abort = null;`
+  and the line after it (avatar part 1 puts `resetPresenceTurn()` there); keep it outside memory
+  provenance's turn-start push `if`. Expect textual conflicts with `feat/memory-provenance` beside
+  `userAddress` in `ToolHost` and `toolHost()`; the second branch to land resolves them.
 - Prettier: only lines you change (several touched files are unformatted on next). Lint, typecheck,
   focused tests, then the full unit suite. README counts via `node scripts/check-doc-counts.mjs --write`
   when the number of test files changes.
@@ -204,6 +209,11 @@ stopped → record the tool in `notStarted`, fire `onStop` listeners, return "st
   (`plainTurnError`, from #50) words it.
 
 - [ ] **Step 1: Write the failing tests:**
+  - The fake session behaves as LlamaChatSession 3.22.3 does on an abort inside a handler with
+    `stopOnAbortSignal`: it resolves with the partial text, drops the in-flight call's result, and does
+    not throw (63c502, G6).
+  - `a model that obeys the decline answers once: no wrap-up correction` — after the decline the model
+    answers in text and the prompt returns normally: no correction is queued (d9bb79, G6).
   - `a model that ignores the decline ends within one extra generation` — the fake session calls a
     second and a third tool after the decline: the third call returns the decline, the prompt's signal is
     aborted (the turn's own signal is not), exactly one wrap-up correction runs, and it is offered no
@@ -221,9 +231,10 @@ stopped → record the tool in `notStarted`, fire `onStop` listeners, return "st
     limit queues no continuation.
   - `an aborted turn after a stop queues no wrap-up and no offer` (Review Focus 4).
 - [ ] **Step 2: Run** — FAIL.
-- [ ] **Step 3: Implement.** Register `this.turnBudget?.onStop(() => promptController.abort())` for the
-  prompt's lifetime (unsubscribe after it returns), the same prompt-only abort as the malformed-parameter
-  guard (~3185). After the prompt, if the budget is stopped and `!signal.aborted`: queue one correction
+- [ ] **Step 3: Implement.** Register `this.turnBudget?.onStop(() => { endedByBudget = true;
+  promptController.abort(); })` for the prompt's lifetime (unsubscribe after it returns), the same
+  prompt-only abort as the malformed-parameter guard (~3185). After the prompt, if `!signal.aborted` and
+  either `endedByBudget` or the budget is stopped with an empty reply: queue one correction
   (`event: true, correction: true, wrapUp: true`, spoken, taskId, ticket and the same copied fields as
   the empty-retry push ~3362) with text `BUDGET_WRAP_UP_PROMPT`, merged with any follow-through
   correction text; skip the empty-retry. Add `&& !this.turnBudget?.isStopped()` to the continuation gate.
@@ -286,8 +297,9 @@ stopped → record the tool in `notStarted`, fire `onStop` listeners, return "st
   - `training export never carries the budget` (`tests/trace.test.ts`) — `correctedPairs`,
     `cleanExamples`, `cleanNoToolExamples` outputs have no `budget` key.
   - `tests/turnBudgetWiring.test.ts`: `a daemon built without turnBudgets gives its brain none` (construct
-    `new AstraDaemon({...})` as existing daemon tests do, drive one spoken multi-tool turn with a fake
-    engine past 20 s of injected time, all calls run); `each production site passes DEFAULT_TURN_BUDGETS`
+    `new AstraDaemon({...})` as existing daemon tests do and drive one spoken multi-tool turn: the host's
+    `turnBudget?.()` is undefined during the turn, every call runs, the trace has no `budget` key; no
+    time passes and no test-only hook is added (adbb97, G6)); `each production site passes DEFAULT_TURN_BUDGETS`
     — source-text checks on main/index.ts and both cli/index.ts sites (no importable seam, as in 7a's
     hearingWiring test).
 - [ ] **Step 2: Run** — FAIL.
@@ -323,8 +335,9 @@ stopped → record the tool in `notStarted`, fire `onStop` listeners, return "st
   Brain fields: `pendingOffer: { words: string; done: string; endedAt: number } | null`;
   `continuations: Map<string, { ownerWords: string; taint: TaintSnapshot }>`.
 
-Behaviour: at the end of the turn that finishes a budget-stopped spoken or typed message (the wrap-up
-correction on the in-process path; the turn itself when the shared loop wrapped up) with
+Behaviour: at the end of the turn that gives the final answer to a budget-stopped spoken or typed
+message (the wrap-up correction when one ran; otherwise the stopped turn itself — the model obeyed the
+decline, or the shared loop wrapped up) with
 `notStarted().length > 0` and `!signal.aborted`: push `BUDGET_OFFER_LINE` into the reply stream and set
 `pendingOffer` (his original words; `done` = the calls that ran, one line each: tool name and a short
 result summary; `endedAt` = wall clock). At the start of `runTurn` for a non-event, non-correction,
@@ -347,7 +360,10 @@ done/failed/cancelled and unsubscribes; returns null when the queue is null or e
 - [ ] **Step 1: Write the failing tests** (`tests/turnBudgetOffer.test.ts`, fake clock and a fake
   `continueInBackground`):
   - `a spoken stop ends with the offer line` and `a typed stop ends with the offer line`; `an event or
-    away stop has no offer`.
+    away stop has no offer`; `a model that obeys the decline answers once and its reply ends with the
+    offer line` (d9bb79, G6).
+  - `no save offer on a budget-stopped turn` — only if saved tasks (`shouldOfferSave(` in brain.ts) is on
+    next when this task runs; otherwise f7dfc8 adds the guard and its test in their merge (G6).
   - `carry on queues one job with his words and what was done` — title and task as specified; the reply
     is `CARRY_ON_CONFIRMATION`; no model generation ran for that message.
   - `yes without a pending offer is a normal turn` (Review Focus 2).
@@ -399,7 +415,9 @@ done/failed/cancelled and unsubscribes; returns null when the queue is null or e
     title is `Background jobs`.
 - [ ] **Step 2: Run** — FAIL.
 - [ ] **Step 3: Implement** with theme.css tokens only, sentence case, no all-caps (d9bb79's 7a
-  conventions). Ruling (to G6): v1 does not show "Carried on in the background" in the row. The
+  conventions). The `--beacon` rule must not lose to a later rule of equal specificity: use a compound
+  selector (the 7a lesson). The panel's "New background agent task..." placeholder and its aria-label
+  say "background job" instead (d9bb79, G6). Ruling (to G6): v1 does not show "Carried on in the background" in the row. The
   carry-on message is a short-circuit turn that emits no trace, so there is nothing to link the stopped
   turn to its job without new plumbing. The job is still listed in Background jobs under his words.
 - [ ] **Step 4: Run** the three files — PASS; typecheck and lint clean.
