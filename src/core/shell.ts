@@ -988,9 +988,15 @@ function isReadOnlyWords(words: string[]): boolean {
  * Git is the exception words cannot settle: what `git status` runs depends on the
  * repository it is run in. Whoever lets a command run unasked on this answer uses
  * `isReadOnlyCommandIn`, which also reads that repository.
+ *
+ * `windows` is the system the command will run on (by default this one): a command for a
+ * remote machine, reached over SSH, is read by POSIX rules whatever this PC runs.
  */
-export function isReadOnlyCommand(command: string): boolean {
-  const parsed = parseSimpleCommandLine(command.trim());
+export function isReadOnlyCommand(
+  command: string,
+  windows: boolean = process.platform === "win32",
+): boolean {
+  const parsed = parseSimpleCommandLine(command.trim(), windows);
   return parsed !== null && parsed.commands.every(isReadOnlyWords);
 }
 

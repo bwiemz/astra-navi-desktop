@@ -1,0 +1,343 @@
+import { lstat } from "node:fs/promises";
+import { TOOLS } from "./permissions.ts";
+import { callChangedSomething } from "./savedTaskJournal.ts";
+import { isReadOnlyCommand } from "./shell.ts";
+import { WorkflowStepSchema, type WorkflowSpec, type WorkflowStep } from "./workflowRecorder.ts";
+
+/*
+ * When he re-runs a saved task that deletes or changes things, she first shows what it would
+ * do. The preview is made here, by code, from the very command that would delete: the model
+ * never writes it, so the count he sees comes from the same selection that is then deleted.
+ * Anything that cannot be turned into a listing with certainty gets no preview, and the
+ * summary says so, rather than a guess.
+ */
+
+export type DerivedPreview =
+  | {
+      kind: "listing";
+      tool: "run_command" | "remote" | "batch_organize";
+      args: Record<string, string | number | boolean>;
+    }
+  | { kind: "none"; reason: string };
+
+export interface PreviewOptions {
+  /**
+   * Whether a `run_command` runs under Windows rules (default: this PC). A `remote` command
+   * is always read by POSIX rules, because remote machines are reached over SSH.
+   */
+  windows?: boolean;
+}
+
+interface Token {
+  /** The word as the shell would hand it on (quotes and escapes taken off). */
+  value: string;
+  /** Where the word's text starts and ends in the original line. */
+  start: number;
+  end: number;
+}
+
+/**
+ * Splits a line into words with their positions, aware of single and double quotes and of
+ * backslash escapes (outside single quotes). Null when the line is not one simple command:
+ * an unquoted `; | & > <`, a `$(` or backtick anywhere outside single quotes, a line break,
+ * or a quote left open.
+ */
+function tokenize(line: string): Token[] | null {
+  const tokens: Token[] = [];
+  let value = "";
+  let start = -1;
+  let quote: "'" | '"' | null = null;
+  const flush = (end: number): void => {
+    if (start >= 0) tokens.push({ value, start, end });
+    value = "";
+    start = -1;
+  };
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i] ?? "";
+    if (ch === "\n" || ch === "\r") return null;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      else value += ch;
+      continue;
+    }
+    if (ch === "`" || (ch === "$" && line[i + 1] === "(")) return null;
+    if (quote === '"') {
+      if (ch === "\\" && i + 1 < line.length) {
+        i += 1;
+        value += line[i] ?? "";
+      } else if (ch === '"') quote = null;
+      else value += ch;
+      continue;
+    }
+    if (ch === " " || ch === "\t") {
+      flush(i);
+      continue;
+    }
+    if (";|&<>".includes(ch)) return null;
+    if (start < 0) start = i;
+    if (ch === "'" || ch === '"') quote = ch;
+    else if (ch === "\\" && i + 1 < line.length) {
+      i += 1;
+      value += line[i] ?? "";
+    } else value += ch;
+  }
+  if (quote !== null) return null;
+  flush(line.length);
+  return tokens;
+}
+
+/** `find` words that make `-delete` -> `-print` unsafe: they run, write or list something else. */
+const FIND_REFUSED = new Set([
+  "-exec",
+  "-execdir",
+  "-ok",
+  "-okdir",
+  "-fprint",
+  "-fprint0",
+  "-fprintf",
+  "-fls",
+  "-printf",
+  "-ls",
+  // `-delete` turns on `-depth`, which makes `-prune` do nothing; `-print` would not.
+  "-prune",
+  // Under `-depth` a folder is tested after its contents are gone, so it may match only then.
+  "-empty",
+]);
+
+/** `find` tests that take the next word as a value, so `-delete` after one is not the action. */
+const FIND_TAKES_VALUE = new Set([
+  "-name",
+  "-iname",
+  "-path",
+  "-ipath",
+  "-wholename",
+  "-iwholename",
+  "-regex",
+  "-iregex",
+  "-lname",
+  "-ilname",
+  "-type",
+  "-xtype",
+  "-user",
+  "-group",
+  "-perm",
+  "-newer",
+  "-mtime",
+  "-mmin",
+  "-atime",
+  "-amin",
+  "-ctime",
+  "-cmin",
+  "-size",
+  "-links",
+  "-inum",
+  "-uid",
+  "-gid",
+  "-samefile",
+  "-maxdepth",
+  "-mindepth",
+  "-fstype",
+  "-regextype",
+  "-context",
+  "-used",
+]);
+
+/** The same `find` with its final `-delete` written `-print`, other bytes untouched. */
+function deriveFind(command: string, tokens: readonly Token[]): string | null {
+  const last = tokens[tokens.length - 1];
+  const before = tokens[tokens.length - 2];
+  if (!last || last.value !== "-delete" || !before) return null;
+  const words = tokens.map((t) => t.value);
+  if (words.filter((w) => w === "-delete").length !== 1) return null;
+  if (words.some((w) => FIND_REFUSED.has(w))) return null;
+  if (FIND_TAKES_VALUE.has(before.value)) return null;
+  return `${command.slice(0, last.start)}-print${command.slice(last.end)}`;
+}
+
+const RM_FLAGS = new Set(["-r", "-R", "-f", "-rf", "-fr", "-Rf", "-fR", "--"]);
+
+/** `du -sb --` of the paths `rm` was given, as written. */
+function deriveRm(command: string, tokens: readonly Token[]): string | null {
+  let i = 1;
+  while (i < tokens.length && RM_FLAGS.has(tokens[i]?.value ?? "")) {
+    i += 1;
+    if (tokens[i - 1]?.value === "--") break;
+  }
+  const paths = tokens.slice(i);
+  const first = paths[0];
+  const last = paths[paths.length - 1];
+  if (!first || !last) return null;
+  // A flag after a path (`rm /a -rf`) is read as a flag by rm but as a path by du.
+  if (paths.some((p) => p.value.startsWith("-"))) return null;
+  return `du -sb -- ${command.slice(first.start, last.end)}`;
+}
+
+function deriveCommand(command: string): string | null {
+  const tokens = tokenize(command);
+  if (tokens === null || tokens.length === 0) return null;
+  const program = tokens[0]?.value;
+  if (program === "find") return deriveFind(command, tokens);
+  if (program === "rm") return deriveRm(command, tokens);
+  return null;
+}
+
+/**
+ * What the preview of one saved step is: a listing that selects what the step would change,
+ * `none` when the step changes things but no safe listing can be made, or null when the step
+ * changes nothing. Reads the command and action as the runner does: `args.command` when it
+ * is a string, else `step.command`; a step with no tool but a command runs as `run_command`;
+ * `remote` reads `args.action`, else `step.action`.
+ */
+export function deriveStepPreview(
+  step: WorkflowStep,
+  options: PreviewOptions = {},
+): DerivedPreview | null {
+  const windows = options.windows ?? process.platform === "win32";
+  const tool = step.tool ?? (step.command ? TOOLS.runCommand : undefined);
+  const args: Record<string, string | number | boolean> = { ...step.args };
+  if (tool === TOOLS.runCommand && typeof args["command"] !== "string" && step.command) {
+    args["command"] = step.command;
+  }
+  if (tool === TOOLS.remote && typeof args["action"] !== "string" && step.action) {
+    args["action"] = step.action;
+  }
+  if (!tool) return null;
+  if (!callChangedSomething(tool, args)) return null;
+
+  if (tool === TOOLS.batchOrganize) {
+    return { kind: "listing", tool: "batch_organize", args: { ...args, dryRun: true } };
+  }
+  const isRemote = tool === TOOLS.remote;
+  const isLocal = tool === TOOLS.runCommand;
+  if ((isLocal || (isRemote && args["action"] === "run")) && typeof args["command"] === "string") {
+    const derived = deriveCommand(args["command"]);
+    // Remote commands run in a POSIX shell, whatever this PC runs.
+    if (derived !== null && isReadOnlyCommand(derived, isRemote ? false : windows)) {
+      const out: Record<string, string | number | boolean> = { ...args, command: derived };
+      if (typeof args["why"] === "string") out["why"] = `Preview: ${args["why"]}`;
+      if (isRemote) out["action"] = "run";
+      return { kind: "listing", tool: isRemote ? "remote" : "run_command", args: out };
+    }
+    return { kind: "none", reason: "No read-only listing can stand in for this command." };
+  }
+  return { kind: "none", reason: `A ${tool} step has no read-only preview.` };
+}
+
+/**
+ * The preview of a whole task, in memory only: one listing step for each step that would
+ * change something and can be previewed. Its steps carry only `id`, `tool` and `args`
+ * (plus schema defaults), so nothing can fall back to the deleting text. `previewOf` maps
+ * each preview step to the task step it stands for.
+ */
+export function buildPreviewWorkflow(
+  wf: WorkflowSpec,
+  options: PreviewOptions = {},
+): { spec: WorkflowSpec; previewOf: ReadonlyMap<string, string> } {
+  const previewOf = new Map<string, string>();
+  const steps: WorkflowStep[] = [];
+  for (const original of wf.steps) {
+    const preview = deriveStepPreview(original, options);
+    if (preview?.kind !== "listing") continue;
+    const id = `preview-${steps.length + 1}`;
+    steps.push(WorkflowStepSchema.parse({ id, tool: preview.tool, args: preview.args }));
+    previewOf.set(id, original.id);
+  }
+  // The approval marker and signature belong to the task as saved, not to this listing.
+  const spec: WorkflowSpec = { ...wf, status: "active", steps };
+  delete spec.savedTask;
+  delete spec.signature;
+  return { spec, previewOf };
+}
+
+export interface ListingSummary {
+  lines: number;
+  firstLines: string[];
+  totalBytes: number | null;
+}
+
+const LINE_CLIP = 200;
+const DU_LINE = /^\d+\t/;
+
+/**
+ * Counts a listing and keeps its first lines. The size is the sum when every line is `du`
+ * output; else, when `localSizes`, the sizes of the regular files named (never following a
+ * link; a path that cannot be read is skipped); else unknown. Whether to stat at all is
+ * decided from the line count first, so a huge listing costs one pass and no file lookups.
+ */
+export async function summarizeListing(
+  output: string,
+  options: { maxLines?: number; localSizes?: boolean; statCap?: number } = {},
+): Promise<ListingSummary> {
+  const maxLines = options.maxLines ?? 20;
+  const statCap = options.statCap ?? 20_000;
+  const lines: string[] = [];
+  for (const raw of output.split("\n")) {
+    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    if (line.length > 0) lines.push(line);
+  }
+  const firstLines = lines.slice(0, maxLines).map((l) => l.slice(0, LINE_CLIP));
+  let totalBytes: number | null = null;
+  if (lines.length > 0 && lines.every((l) => DU_LINE.test(l))) {
+    totalBytes = lines.reduce((sum, l) => sum + Number(l.slice(0, l.indexOf("\t"))), 0);
+  } else if (options.localSizes === true && lines.length > 0 && lines.length <= statCap) {
+    totalBytes = 0;
+    const batch = 64;
+    for (let at = 0; at < lines.length; at += batch) {
+      const sizes = await Promise.all(
+        lines.slice(at, at + batch).map(async (path) => {
+          try {
+            const info = await lstat(path);
+            return info.isFile() ? info.size : 0;
+          } catch {
+            return 0;
+          }
+        }),
+      );
+      for (const size of sizes) totalBytes += size;
+    }
+  }
+  return { lines: lines.length, firstLines, totalBytes };
+}
+
+export interface PreviewSummaryItem {
+  stepId: string;
+  exactAction: string;
+  preview: ListingSummary | "none";
+}
+
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let value = n / 1024;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return `${value.toFixed(1)} ${units[unit]}`;
+}
+
+/** Plain text for his OK: each changing step's exact action with its count and size, or that none is possible. */
+export function formatPreviewSummary(
+  taskName: string,
+  items: readonly PreviewSummaryItem[],
+): string {
+  const out = [`Running "${taskName}" would do the following. Nothing has been changed yet.`];
+  for (const item of items) {
+    out.push("", `- ${item.exactAction}`);
+    if (item.preview === "none") {
+      out.push("  no preview possible");
+      continue;
+    }
+    const { lines, firstLines, totalBytes } = item.preview;
+    const size = totalBytes === null ? "" : `, ${formatBytes(totalBytes)}`;
+    out.push(
+      lines === 0
+        ? "  nothing matches right now"
+        : `  ${lines} item${lines === 1 ? "" : "s"}${size}`,
+    );
+    for (const line of firstLines) out.push(`    ${line}`);
+    if (lines > firstLines.length) out.push(`    ... and ${lines - firstLines.length} more`);
+  }
+  return out.join("\n");
+}

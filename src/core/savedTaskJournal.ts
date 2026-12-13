@@ -39,7 +39,8 @@ export function callChangedSomething(
     case TOOLS.remote: {
       const action = args["action"];
       if (action === "write_file" || action === "send_file" || action === "restore") return true;
-      return action === "run" && !isReadOnlyCommand(command);
+      // A remote machine runs a POSIX shell, whatever this PC runs.
+      return action === "run" && !isReadOnlyCommand(command, false);
     }
     case TOOLS.writeFile:
     case TOOLS.operate:
