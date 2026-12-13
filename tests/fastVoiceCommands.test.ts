@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DesktopApp } from "../src/core/apps.ts";
+import { FastFollowUps } from "../src/core/fastFollowUps.ts";
 import {
   classifyVoiceCommandOwnership,
   clearFastVoiceTelemetry,
@@ -15,6 +16,7 @@ import {
   warmFastVoiceEarcons,
   type ActiveVoiceTimer,
   type FastVoiceAudioFrame,
+  type FastVoiceCommandContext,
   type FastVoiceCommandResult,
   type FastVoiceLatencyTelemetry,
 } from "../src/core/fastVoiceCommands.ts";
@@ -1519,6 +1521,330 @@ describe("fast voice timers: corrections, fractions, several timers and edits", 
     expect(nowActive.size).toBe(32);
     // The overdue timer was announced, not dropped in silence.
     expect(expired.map((t) => t.label)).toEqual(["short"]);
+  });
+
+  describe("bare edits after a fast timer", () => {
+    const UNCLEAR =
+      "I couldn't tell which time you meant, so I didn't change anything. Please say it again.";
+    const RANGE = "Timers can run from 1 second to 24 hours, so I left your timers as they were.";
+
+    async function editRig(): Promise<{
+      mgr: FastVoiceTimerManager;
+      clock: { now: number };
+      followUps: FastFollowUps;
+      say: (words: string, extra?: FastVoiceCommandContext) => Promise<FastVoiceCommandResult>;
+    }> {
+      const { mgr, clock } = await timerRig();
+      const followUps = new FastFollowUps({ now: () => clock.now });
+      const say = (words: string, extra: FastVoiceCommandContext = {}) =>
+        tryHandleFastVoiceCommand(words, { timers: mgr, followUps, ...extra });
+      return { mgr, clock, followUps, say };
+    }
+
+    function named(mgr: FastVoiceTimerManager, label: string): ActiveVoiceTimer | undefined {
+      return mgr.listActive().find((t) => t.label === label);
+    }
+
+    function leftOn(mgr: FastVoiceTimerManager, id: string | undefined): number | null {
+      const timer = mgr.listActive().find((t) => t.id === id);
+      return timer ? mgr.remainingMsOf(timer) : null;
+    }
+
+    it("make that fifteen changes the timer just set, by id", async () => {
+      for (const words of ["make that fifteen", "make that 15"]) {
+        const { mgr, clock, say } = await editRig();
+        await say("set a 10 minute timer for pasta");
+        const pasta = named(mgr, "pasta");
+        clock.now += 5_000;
+        const edit = expectMatched(await say(words));
+        expect(edit.ok, words).toBe(true);
+        expect(edit.reply, words).toBe("Changed the pasta timer to 15 minutes.");
+        expect(mgr.listActive().map((t) => t.id)).toEqual([pasta?.id]);
+        expect(Date.parse(mgr.listActive()[0]?.expiresAt ?? "")).toBe(clock.now + 15 * MINUTE);
+      }
+    });
+
+    it("every edit marker binds", async () => {
+      const { mgr, clock, say } = await editRig();
+      await say("set a 10 minute timer for pasta");
+      const pasta = named(mgr, "pasta");
+      const cases: readonly (readonly [string, number])[] = [
+        ["make it 12", 12],
+        ["actually 20", 20],
+        ["change it to 8 minutes", 8],
+        ["25 minutes instead", 25],
+        ["no, 20", 20],
+      ];
+      for (const [words, minutes] of cases) {
+        clock.now += 2_000;
+        const edit = expectMatched(await say(words));
+        expect(edit.reply, words).toBe(`Changed the pasta timer to ${minutes} minutes.`);
+        expect(
+          mgr.listActive().map((t) => t.id),
+          words,
+        ).toEqual([pasta?.id]);
+        expect(leftOn(mgr, pasta?.id), words).toBe(minutes * MINUTE);
+      }
+    });
+
+    it("takes a bare number in the unit he said, not the largest that fits", async () => {
+      const { mgr, say } = await editRig();
+      await say("set a 60 minute timer for pasta");
+      const pasta = named(mgr, "pasta");
+      const edit = expectMatched(await say("make that 90"));
+      expect(edit.reply).toBe("Changed the pasta timer to 1 hour 30 minutes.");
+      expect(leftOn(mgr, pasta?.id)).toBe(90 * MINUTE);
+      // A mixed time ("a minute and a half") gives no unit, so a bare number after it is unclear.
+      await say("set a timer for a minute and a half for tea");
+      const tea = named(mgr, "tea");
+      expect(expectMatched(await say("make that two")).reply).toBe(UNCLEAR);
+      expect(leftOn(mgr, tea?.id)).toBe(1.5 * MINUTE);
+    });
+
+    it("a lone number never binds", async () => {
+      const { mgr, say } = await editRig();
+      await say("set a 10 minute timer for pasta");
+      const before = mgr.listActive();
+      expect((await say("fifteen")).matched).toBe(false);
+      expect(mgr.listActive()).toEqual(before);
+    });
+
+    it("only a pure time binds after a marker", async () => {
+      const { mgr, followUps, say } = await editRig();
+      await say("set a 10 minute timer for pasta");
+      const before = mgr.listActive();
+      for (const words of ["actually, make it shorter", "make it three paragraphs"]) {
+        expect((await say(words)).matched, words).toBe(false);
+      }
+      // "No, cancel it" is never taken as a new length: the bound read leaves it alone, and it
+      // parses or misses exactly as it does without the memory.
+      expect(followUps.read("no, cancel it", mgr)).toBeNull();
+      const noCancel = await say("no, cancel it");
+      expect(noCancel.matched).toBe(parseFastVoiceCommand("no, cancel it") !== null);
+      expect(noCancel.matched ? noCancel.timerPlan?.action : null).not.toBe("replace");
+      expect(mgr.listActive()).toEqual(before);
+    });
+
+    it("binds at 59 s and not at 61 s", async () => {
+      const { mgr, clock, say } = await editRig();
+      await say("set a 10 minute timer for pasta");
+      const pasta = named(mgr, "pasta");
+      clock.now += 59_000;
+      const edit = expectMatched(await say("make that fifteen"));
+      expect(edit.reply).toBe("Changed the pasta timer to 15 minutes.");
+      expect(leftOn(mgr, pasta?.id)).toBe(15 * MINUTE);
+      // The edit renewed the window: 89 s after the set, 30 s after the edit, it still binds.
+      clock.now += 30_000;
+      expect(expectMatched(await say("make that twenty")).reply).toBe(
+        "Changed the pasta timer to 20 minutes.",
+      );
+      // 61 s after the last edit, nothing is bound any more.
+      clock.now += 61_000;
+      const before = mgr.listActive();
+      expect((await say("make that twelve")).matched).toBe(false);
+      expect(mgr.listActive()).toEqual(before);
+    });
+
+    it("a timer that fired is not running any more", async () => {
+      const { mgr, clock, followUps, say } = await editRig();
+      await say("set a 10 minute timer for tea");
+      await say("set a 30 second timer for pasta");
+      const tea = named(mgr, "tea");
+      const pasta = named(mgr, "pasta");
+      clock.now += 31_000;
+      // Still bound to pasta, which is no longer running: the gone-id path, not a lookalike.
+      expect(followUps.binding()?.timerId).toBe(pasta?.id);
+      expect(mgr.listActive().map((t) => t.id)).toEqual([tea?.id]);
+      const res = expectMatched(await say("make that 45"));
+      expect(res.ok).toBe(false);
+      expect(res.reply).toBe("The pasta timer isn't running any more.");
+      expect(mgr.listActive()).toEqual([tea]);
+      expect(followUps.binding()).toBeNull();
+    });
+
+    it("unclear and out of range change nothing", async () => {
+      const { mgr, clock, followUps, say } = await editRig();
+      await say("set a 10 minute timer for pasta");
+      const before = mgr.listActive();
+      const bound = followUps.binding();
+      expect(bound).not.toBeNull();
+      clock.now += 10_000;
+      const unclear = expectMatched(await say("make that 900"));
+      expect(unclear.ok).toBe(false);
+      expect(unclear.reply).toBe(UNCLEAR);
+      expect(mgr.listActive()).toEqual(before);
+      // A reply that asks him to try again keeps the binding exactly as it was, not renewed.
+      expect(followUps.binding()).toEqual(bound);
+      const range = expectMatched(await say("make that 30 hours"));
+      expect(range.ok).toBe(false);
+      expect(range.reply).toBe(RANGE);
+      expect(mgr.listActive()).toEqual(before);
+      expect(followUps.binding()).toEqual(bound);
+    });
+
+    it("after an extend, a bare edit fixes the amount added", async () => {
+      {
+        const { mgr, say } = await editRig();
+        await say("set a 20 minute timer for pasta");
+        const pasta = named(mgr, "pasta");
+        const extended = expectMatched(await say("add 5 minutes to the pasta timer"));
+        expect(extended.reply).toBe("Added 5 minutes to the pasta timer. 25 minutes left.");
+        const fixed = expectMatched(await say("actually, make that ten"));
+        expect(fixed.ok).toBe(true);
+        expect(fixed.reply).toBe("Added 10 minutes to the pasta timer, not 5. 30 minutes left.");
+        expect(mgr.listActive().map((t) => t.id)).toEqual([pasta?.id]);
+        expect(leftOn(mgr, pasta?.id)).toBe(30 * MINUTE);
+      }
+      {
+        const { mgr, say } = await editRig();
+        await say("set a 20 minute timer for pasta");
+        const pasta = named(mgr, "pasta");
+        await say("add 5 minutes to the pasta timer");
+        const fewer = expectMatched(await say("make that two"));
+        expect(fewer.reply).toBe("Added 2 minutes to the pasta timer, not 5. 22 minutes left.");
+        expect(mgr.listActive().map((t) => t.id)).toEqual([pasta?.id]);
+        expect(leftOn(mgr, pasta?.id)).toBe(22 * MINUTE);
+      }
+      {
+        const { mgr, say } = await editRig();
+        await say("set a 10 minute timer for pasta");
+        const pasta = named(mgr, "pasta");
+        await say("add a minute to the pasta timer");
+        const seconds = expectMatched(await say("make that 90 seconds"));
+        expect(seconds.reply).toBe(
+          "Added 1 minute 30 seconds to the pasta timer, not 1 minute. 11 minutes 30 seconds left.",
+        );
+        expect(leftOn(mgr, pasta?.id)).toBe(11.5 * MINUTE);
+      }
+    });
+
+    it("N more extends the bound timer", async () => {
+      const { mgr, say } = await editRig();
+      await say("set a 10 minute timer for pasta");
+      const pasta = named(mgr, "pasta");
+      const more = expectMatched(await say("make that five more"));
+      expect(more.ok).toBe(true);
+      expect(more.reply).toBe("Added 5 minutes to the pasta timer. 15 minutes left.");
+      expect(leftOn(mgr, pasta?.id)).toBe(15 * MINUTE);
+    });
+
+    it("give it 5 more minutes goes to the bound timer when several run", async () => {
+      const { mgr, say } = await editRig();
+      await say("set a 10 minute timer for pasta");
+      await say("set a 20 minute timer for tea");
+      const pasta = named(mgr, "pasta");
+      const tea = named(mgr, "tea");
+      // Without the memory it asks which one.
+      const asked = expectMatched(
+        await tryHandleFastVoiceCommand("give it 5 more minutes", { timers: mgr }),
+      );
+      expect(asked.needsClarification).toBe(true);
+      const res = expectMatched(await say("give it 5 more minutes"));
+      expect(res.needsClarification).toBeUndefined();
+      expect(res.reply).toBe("Added 5 minutes to the tea timer. 25 minutes left.");
+      expect(leftOn(mgr, tea?.id)).toBe(25 * MINUTE);
+      expect(leftOn(mgr, pasta?.id)).toBe(10 * MINUTE);
+    });
+
+    it("her own lines never bind", async () => {
+      const { mgr, followUps, say } = await editRig();
+      await say("set a 10 minute timer for pasta");
+      const pasta = named(mgr, "pasta");
+      const lines = [
+        "Timer set for 10 minutes.",
+        "Changed the pasta timer to 15 minutes.",
+        "Added 10 minutes to the pasta timer, not 5. 30 minutes left.",
+        "The pasta timer isn't running any more.",
+        UNCLEAR,
+        RANGE,
+        "Okay, I left them as they are.",
+        "Okay, I'm still watching them.",
+      ];
+      // The read is live, so a null below is the line's doing.
+      expect(followUps.read("make that fifteen", mgr)).not.toBeNull();
+      for (const line of lines) expect(followUps.read(line, mgr), line).toBeNull();
+      followUps.ask({
+        kind: "timer",
+        command: { kind: "cancel" },
+        candidateIds: [pasta?.id ?? ""],
+        spokenCount: 1,
+      });
+      expect(followUps.question()).not.toBeNull();
+      for (const line of lines) expect(followUps.read(line, mgr), line).toBeNull();
+    });
+
+    it("what binds and what clears", async () => {
+      const { mgr, clock, followUps, say } = await editRig();
+      await say("set a 10 minute timer for pasta");
+      const pasta = named(mgr, "pasta");
+      expect(followUps.binding()?.timerId).toBe(pasta?.id);
+
+      expectMatched(await say("how long is left on the timer"));
+      expect(followUps.binding()?.timerId).toBe(pasta?.id);
+
+      const held = followUps.binding();
+      clock.now += 1_000;
+      const preview = expectMatched(await say("make that fifteen", { dryRun: true }));
+      expect(preview.reply).toBe("[Dry-run preview] Would change the pasta timer to 15 minutes.");
+      expect(followUps.binding()).toEqual(held);
+      expect(named(mgr, "pasta")).toEqual(pasta);
+
+      expectMatched(await say("change the pasta timer to 12 minutes"));
+      expect(followUps.binding()).toMatchObject({
+        timerId: pasta?.id,
+        action: "replace",
+        durationMs: 12 * MINUTE,
+        unit: "m",
+        at: clock.now,
+      });
+
+      expectMatched(await say("set a timer for five minutes and another for ten minutes"));
+      expect(followUps.isLive()).toBe(false);
+
+      await say("set a 10 minute timer for tea");
+      expect(followUps.binding()?.timerId).toBe(named(mgr, "tea")?.id);
+      expectMatched(await say("cancel the tea timer"));
+      expect(followUps.isLive()).toBe(false);
+
+      await say("set a 10 minute timer for rice");
+      expect(followUps.binding()?.timerId).toBe(named(mgr, "rice")?.id);
+      expectMatched(await say("undo"));
+      expect(followUps.isLive()).toBe(false);
+
+      await say("set a 10 minute timer for eggs");
+      expect(followUps.binding()?.timerId).toBe(named(mgr, "eggs")?.id);
+      expectMatched(await say("stop"));
+      expect(followUps.isLive()).toBe(false);
+    });
+
+    it("a bound edit meets the lock screen as the explicit one does", async () => {
+      const { mgr, say } = await editRig();
+      await say("set a 10 minute timer for pasta");
+      const before = mgr.listActive();
+      const locked = { isScreenLocked: () => true };
+      const bound = expectMatched(await say("make that fifteen", locked));
+      const explicit = expectMatched(await say("change the pasta timer to 15 minutes", locked));
+      expect(bound.ok).toBe(false);
+      expect(bound.reply).toBe(explicit.reply);
+      expect(mgr.listActive()).toEqual(before);
+    });
+
+    it("decorated words still bind", async () => {
+      const decorations: readonly ((words: string) => string)[] = [
+        (words) =>
+          `${words} <pointed_element untrusted="true" x="10" y="20">Kitchen timer</pointed_element>`,
+        (words) => `[Interrupted mid-sentence at word 3; user heard: "Timer set for"]\n${words}`,
+      ];
+      for (const decorate of decorations) {
+        const { mgr, say } = await editRig();
+        await say("set a 10 minute timer for pasta");
+        const pasta = named(mgr, "pasta");
+        const words = decorate("make that fifteen");
+        const edit = expectMatched(await say(words));
+        expect(edit.reply, words).toBe("Changed the pasta timer to 15 minutes.");
+        expect(leftOn(mgr, pasta?.id), words).toBe(15 * MINUTE);
+      }
+    });
   });
 });
 

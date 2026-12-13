@@ -7,6 +7,7 @@ import { listApps, openApp, rankApps, type DesktopApp } from "./apps.ts";
 import type { BuildWatchSupervisor } from "./buildWatchSupervisor.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
+import type { FastFollowUps, FollowUpReading } from "./fastFollowUps.ts";
 import type { GameWatch } from "./gameWatch.ts";
 import type {
   MissionInboxActionContext,
@@ -364,6 +365,11 @@ export interface FastVoiceCommandContext {
   deviceName?: string;
   /** Durable active timer manager. */
   timers?: FastVoiceTimerManager | null;
+  /**
+   * The short-lived memory of her last fast timer action. With it, a bare "make that fifteen"
+   * changes that timer by its id; every matched command updates it (see `FastFollowUps`).
+   */
+  followUps?: FastFollowUps | null;
   /** Unified Mission Inbox shared across desktop, CLI, and phone. */
   missionInbox?: MissionInboxStore | null;
   /**
@@ -426,6 +432,20 @@ export type FastVoiceTimerPlan =
   /** `remainingMs`: time left on the timer once `addMs` is added. */
   | { action: "extend"; timerId: string; label: string; addMs: number; remainingMs: number }
   | { action: "replace"; timerId: string; label: string; durationMs: number }
+  /**
+   * A bare edit just after an extend: `addMs` is added instead of `oldAddMs`, counted from the
+   * expiry before that extend, leaving `remainingMs`. `sharedUnit`: the unit both amounts were
+   * said in, or null when they differ (the old amount is then said in full words).
+   */
+  | {
+      action: "amend_extend";
+      timerId: string;
+      label: string;
+      oldAddMs: number;
+      addMs: number;
+      remainingMs: number;
+      sharedUnit: TimerUnit | null;
+    }
   | { action: "cancel"; timerIds: string[]; labels: string[]; all: boolean }
   | { action: "status"; labelQuery: string | null }
   | { action: "ask"; reply: string; candidateIds: string[] }
@@ -1632,7 +1652,7 @@ function clarifyTimer(reason: FastVoiceTimerClarifyReason, reply: string): Parse
   return { kind: "timer", subcommand: "clarify", reason, reply };
 }
 
-const UNCLEAR_CORRECTION_REPLY =
+export const UNCLEAR_CORRECTION_REPLY =
   "I couldn't tell which time you meant, so I didn't change anything. Please say it again.";
 
 function unclearSplitReply(heard: readonly number[]): string {
@@ -1668,6 +1688,58 @@ function bareTimeFrom(amount: number, reference: TimerReference): number | null 
   const ms = amount * TIMER_UNIT_MS[reference.unit];
   const ratio = ms / reference.ms;
   return ratio >= 0.1 && ratio <= 10 ? ms : null;
+}
+
+/** "five more", "5 minutes extra": time added, not a new length. */
+const TIMER_MORE_WORDS: ReadonlySet<string> = new Set(["more", "extra"]);
+
+/** The unit a time was said in, or null when it is not a whole number of it ("a minute and a half"). */
+function wholeUnitOf(ms: number, unit: TimerUnit | null): TimerUnit | null {
+  return unit !== null && Number.isInteger(ms / TIMER_UNIT_MS[unit]) ? unit : null;
+}
+
+/**
+ * Reads `text` as nothing but a time value: a time ("15 minutes", used as said), a bare number
+ * ("fifteen", in the unit of `reference`; see `bareTimeFrom`), either one with "more" ("five
+ * more", "5 more minutes"). `unit` is the unit it was said in, or null when mixed. Null when the
+ * text is anything else; `{ unclear: true }` for a bare number that cannot be placed.
+ */
+export function readTimeValue(
+  text: string,
+  reference?: { ms: number; unit: TimerUnit | null },
+): { ms: number; unit: TimerUnit | null; more: boolean } | { unclear: true } | null {
+  const tokens = tokenizeTimerText(text);
+  while (tokens.at(-1)?.punct) tokens.pop();
+  if (tokens.length === 0) return null;
+  const time = readTimerDuration(tokens, 0);
+  if (time) {
+    const trailingMore = !time.more && TIMER_MORE_WORDS.has(lowAt(tokens, time.end));
+    if (time.end + (trailingMore ? 1 : 0) !== tokens.length) return null;
+    return {
+      ms: Math.round(time.ms),
+      unit: wholeUnitOf(time.ms, time.unit),
+      more: time.more || trailingMore,
+    };
+  }
+  const bare = readBareAmount(tokens, 0);
+  if (!bare) return null;
+  const more = TIMER_MORE_WORDS.has(lowAt(tokens, bare.end));
+  if (bare.end + (more ? 1 : 0) !== tokens.length) return null;
+  const ms = reference ? bareTimeFrom(bare.amount, reference) : null;
+  if (ms === null || !reference) return { unclear: true };
+  return { ms: Math.round(ms), unit: reference.unit, more };
+}
+
+/**
+ * The unit of the one time said in `text`, kept for a later bare number. Null when it says no
+ * time, more than one (a corrected time counts as another), or a mixed one.
+ */
+export function spokenTimeUnit(text: string): TimerUnit | null {
+  const times = scanTimerItems(tokenizeTimerText(text), false).filter(
+    (item) => item.kind === "time" || item.kind === "bare",
+  );
+  const [only] = times;
+  return times.length === 1 && only?.kind === "time" ? wholeUnitOf(only.ms, only.unit) : null;
 }
 
 type TimerSegmentReading =
@@ -1776,9 +1848,9 @@ function statedTimerCount(tokens: readonly TimerToken[]): number | null {
   return null;
 }
 
-const TIMER_RANGE_WORDS = "Timers can run from 1 second to 24 hours";
+export const TIMER_RANGE_WORDS = "Timers can run from 1 second to 24 hours";
 
-function timerInRange(ms: number): boolean {
+export function timerInRange(ms: number): boolean {
   return ms >= MIN_TIMER_DURATION_MS && ms <= MAX_TIMER_DURATION_MS;
 }
 
@@ -1951,8 +2023,13 @@ type TimerCommand = Extract<ParsedFastVoiceCommand, { kind: "timer" }>;
 const NO_TIMER_RUNNING = "No timer is running.";
 const TIMERS_UNAVAILABLE = "Timers are not active right now.";
 
-function timerName(label: string): string {
+export function timerName(label: string): string {
   return label === "timer" ? "the timer" : `the ${label} timer`;
+}
+
+/** The refusal of an extend that would leave more than 24 hours on the timer. */
+export function extendTooLongReply(label: string): string {
+  return `Timers can't run longer than 24 hours, so I left ${timerName(label)} as it was.`;
 }
 
 function describeTimerSpecs(specs: readonly FastVoiceTimerSpec[]): string {
@@ -2077,10 +2154,7 @@ function planTimerCommand(
       if ("plan" in target) return target.plan;
       const remainingMs = timers.remainingMsOf(target.timer) + cmd.addMs;
       if (remainingMs > MAX_TIMER_DURATION_MS) {
-        return {
-          action: "decline",
-          reply: `Timers can't run longer than 24 hours, so I left ${timerName(target.timer.label)} as it was.`,
-        };
+        return { action: "decline", reply: extendTooLongReply(target.timer.label) };
       }
       return {
         action: "extend",
@@ -2109,9 +2183,35 @@ function timerPlanSucceeds(plan: FastVoiceTimerPlan): boolean {
     plan.action === "set" ||
     plan.action === "extend" ||
     plan.action === "replace" ||
+    plan.action === "amend_extend" ||
     plan.action === "cancel" ||
     plan.action === "status"
   );
+}
+
+/** The amount an amended extend replaces: "5" when both were said in minutes, else "1 minute". */
+function amendedFromWords(plan: Extract<FastVoiceTimerPlan, { action: "amend_extend" }>): string {
+  const unitMs = plan.sharedUnit === null ? null : TIMER_UNIT_MS[plan.sharedUnit];
+  return unitMs !== null && plan.oldAddMs % unitMs === 0
+    ? String(plan.oldAddMs / unitMs)
+    : formatDurationWords(plan.oldAddMs);
+}
+
+/**
+ * Leaves `plan.remainingMs` on a just-extended timer: by extending it by the difference when that
+ * adds time, else by restarting it with that time left (no manager method shortens a timer in
+ * place). Null, changing nothing, when the timer is gone or the time is out of range.
+ */
+function amendExtend(
+  timers: FastVoiceTimerManager,
+  plan: Extract<FastVoiceTimerPlan, { action: "amend_extend" }>,
+): ActiveVoiceTimer | null {
+  const current = timers.listActive().find((t) => t.id === plan.timerId);
+  if (!current) return null;
+  const moreMs = plan.remainingMs - timers.remainingMsOf(current);
+  return moreMs >= MIN_TIMER_DURATION_MS
+    ? timers.extendTimer(plan.timerId, moreMs)
+    : timers.replaceTimer(plan.timerId, plan.remainingMs);
 }
 
 /** The dry-run wording of a plan, completing "[Dry-run preview] Would ...". */
@@ -2129,6 +2229,8 @@ function previewTimerPlan(plan: FastVoiceTimerPlan, timers: FastVoiceTimerManage
       return `add ${formatDurationWords(plan.addMs)} to ${timerName(plan.label)} (${formatDurationWords(plan.remainingMs)} left).`;
     case "replace":
       return `change ${timerName(plan.label)} to ${formatDurationWords(plan.durationMs)}.`;
+    case "amend_extend":
+      return `add ${formatDurationWords(plan.addMs)} to ${timerName(plan.label)}, not ${amendedFromWords(plan)} (${formatDurationWords(plan.remainingMs)} left).`;
     case "cancel": {
       const [only] = plan.labels;
       if (plan.all) return "cancel all active timers.";
@@ -2204,7 +2306,7 @@ function parseWatchCommand(text: string): ParsedFastVoiceCommand | null {
   return { kind: "watch", subcommand: "cancel", target };
 }
 
-function cleanUtterance(raw: string): string {
+export function cleanUtterance(raw: string): string {
   const withoutWake = raw.replace(/\s+/g, " ").trim().replace(WAKE_PREFIX_RE, "");
   return stripTrailingPunctuation(withoutWake).trim();
 }
@@ -2598,10 +2700,37 @@ export async function tryHandleFastVoiceCommand(
   const clock = ctx.nowMs ?? (() => performance.now());
   const eosAtMs = ctx.eosAtMs ?? clock();
 
-  const parsed = parseFastVoiceCommand(utterance);
+  const explicit = parseFastVoiceCommand(utterance);
+  // A bare follow-up ("make that fifteen") parses to nothing, and "give it 5 more minutes" names
+  // no timer. Just after a fast timer action, the memory reads both as that timer, by its id.
+  const implicitExtend =
+    explicit?.kind === "timer" && explicit.subcommand === "extend" && explicit.implicit;
+  const reading =
+    explicit === null || implicitExtend
+      ? (ctx.followUps?.read(utterance, ctx.timers ?? null) ?? null)
+      : null;
+  const parsed = reading?.parsed ?? explicit;
   if (!parsed) {
     return { matched: false };
   }
+  const result = await runFastVoiceCommand(parsed, reading, ctx, clock, eosAtMs);
+  if (result.matched) {
+    ctx.followUps?.noteOutcome(result, reading, ctx.dryRun === true, { parsed, utterance });
+  }
+  return result;
+}
+
+/**
+ * Carries out one command: as parsed, or as the memory read a follow-up (`reading`), in which
+ * case it is gated as the command it stands for and its plan names the timer by id.
+ */
+async function runFastVoiceCommand(
+  parsed: ParsedFastVoiceCommand,
+  reading: FollowUpReading | null,
+  ctx: FastVoiceCommandContext,
+  clock: () => number,
+  eosAtMs: number,
+): Promise<FastVoiceCommandResult> {
   const matchedAtMs = clock();
 
   const gameState = ctx.getGameState
@@ -2740,7 +2869,8 @@ export async function tryHandleFastVoiceCommand(
   // --- 1. TIMERS ---
   if (parsed.kind === "timer") {
     // Resolved once, against the timers running now: the preview and the live path act on it alike.
-    const plan = planTimerCommand(parsed, ctx.timers ?? null);
+    // A follow-up the memory read comes with its plan, made by the bound timer's id.
+    const plan = reading?.plan ?? planTimerCommand(parsed, ctx.timers ?? null);
     if (plan.action === "fall_through") {
       return { matched: false };
     }
@@ -2837,20 +2967,25 @@ export async function tryHandleFastVoiceCommand(
       };
     }
 
-    if (plan.action === "extend" || plan.action === "replace") {
+    if (plan.action === "extend" || plan.action === "replace" || plan.action === "amend_extend") {
       const updated =
         plan.action === "extend"
           ? timers.extendTimer(plan.timerId, plan.addMs)
-          : timers.replaceTimer(plan.timerId, plan.durationMs);
+          : plan.action === "replace"
+            ? timers.replaceTimer(plan.timerId, plan.durationMs)
+            : amendExtend(timers, plan);
       const earconKind: EarconKind = updated ? "timer_set" : "status";
       const audioFrame = emitCue(earconKind);
       const executedAtMs = clock();
       const name = timerName(plan.label);
+      const left = updated ? `${formatDurationWords(timers.remainingMsOf(updated))} left.` : "";
       const reply = !updated
         ? `${name.charAt(0).toUpperCase()}${name.slice(1)} has already finished.`
         : plan.action === "extend"
-          ? `Added ${formatDurationWords(plan.addMs)} to ${name}. ${formatDurationWords(timers.remainingMsOf(updated))} left.`
-          : `Changed ${name} to ${formatDurationWords(updated.durationMs)}.`;
+          ? `Added ${formatDurationWords(plan.addMs)} to ${name}. ${left}`
+          : plan.action === "replace"
+            ? `Changed ${name} to ${formatDurationWords(updated.durationMs)}.`
+            : `Added ${formatDurationWords(plan.addMs)} to ${name}, not ${amendedFromWords(plan)}. ${left}`;
       dispatchShortPhrase(reply, earconKind);
       const telemetry = buildTelemetry(executedAtMs);
       await timers.flush();

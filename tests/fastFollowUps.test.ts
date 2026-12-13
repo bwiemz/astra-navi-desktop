@@ -1,5 +1,9 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { FastFollowUps } from "../src/core/fastFollowUps.ts";
+import { FastVoiceTimerManager, readTimeValue } from "../src/core/fastVoiceCommands.ts";
 
 const BINDING = {
   timerId: "t1",
@@ -95,5 +99,105 @@ describe("FastFollowUps", () => {
     memory.isLive();
     memory.clear();
     expect(spy).not.toHaveBeenCalled();
+  });
+});
+
+describe("readTimeValue", () => {
+  const TEN_MINUTES = { ms: 600_000, unit: "m" as const };
+
+  it("reads a time as said, a bare number in the reference's unit, and N more", () => {
+    expect(readTimeValue("15 minutes")).toEqual({ ms: 900_000, unit: "m", more: false });
+    expect(readTimeValue("90 seconds", TEN_MINUTES)).toEqual({
+      ms: 90_000,
+      unit: "s",
+      more: false,
+    });
+    // Mixed: not a whole number of the unit it was said in, so no unit for a bare number.
+    expect(readTimeValue("a minute and a half")).toEqual({ ms: 90_000, unit: null, more: false });
+    expect(readTimeValue("an hour and twenty minutes")).toEqual({
+      ms: 80 * 60_000,
+      unit: null,
+      more: false,
+    });
+    expect(readTimeValue("fifteen", TEN_MINUTES)).toEqual({ ms: 900_000, unit: "m", more: false });
+    expect(readTimeValue("15", TEN_MINUTES)).toEqual({ ms: 900_000, unit: "m", more: false });
+    expect(readTimeValue("five more", TEN_MINUTES)).toEqual({ ms: 300_000, unit: "m", more: true });
+    expect(readTimeValue("5 more minutes")).toEqual({ ms: 300_000, unit: "m", more: true });
+  });
+
+  it("is unclear for a bare number it cannot place", () => {
+    expect(readTimeValue("fifteen")).toEqual({ unclear: true });
+    expect(readTimeValue("900", TEN_MINUTES)).toEqual({ unclear: true });
+    expect(readTimeValue("fifteen", { ms: 90_000, unit: null })).toEqual({ unclear: true });
+  });
+
+  it("is null for anything but a pure time value", () => {
+    for (const text of ["", "shorter", "three paragraphs", "cancel it", "the pasta one", "a"]) {
+      expect(readTimeValue(text, TEN_MINUTES), text).toBeNull();
+    }
+  });
+});
+
+describe("FastFollowUps.read", () => {
+  const dirs: string[] = [];
+
+  afterEach(async () => {
+    for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true });
+  });
+
+  async function rig(): Promise<{
+    clock: { now: number };
+    memory: FastFollowUps;
+    timers: FastVoiceTimerManager;
+    id: string;
+  }> {
+    const dir = await mkdtemp(join(tmpdir(), "astra-follow-ups-"));
+    dirs.push(dir);
+    const clock = { now: 1_700_000_000_000 };
+    const timers = new FastVoiceTimerManager({
+      file: join(dir, "voice-timers.json"),
+      now: () => clock.now,
+    });
+    const { id } = timers.setTimer(600_000, "pasta");
+    timers.stop();
+    await timers.flush();
+    const memory = new FastFollowUps({ now: () => clock.now });
+    return { clock, memory, timers, id };
+  }
+
+  it("reads nothing with nothing held, or without the timers", async () => {
+    const { memory, timers, id } = await rig();
+    expect(memory.read("make that fifteen", timers)).toBeNull();
+    memory.bind({ ...BINDING, timerId: id });
+    expect(memory.read("make that fifteen", null)).toBeNull();
+  });
+
+  it("reads a bare edit as a change to the bound timer by id, and changes nothing", async () => {
+    const { clock, memory, timers, id } = await rig();
+    memory.bind({ ...BINDING, timerId: id });
+    const held = memory.binding();
+    clock.now += 1_000;
+    const reading = memory.read("make that fifteen", timers);
+    expect(reading?.parsed).toEqual({
+      kind: "timer",
+      subcommand: "replace",
+      durationMs: 900_000,
+      labelQuery: "pasta",
+    });
+    expect(reading?.plan).toEqual({
+      action: "replace",
+      timerId: id,
+      label: "pasta",
+      durationMs: 900_000,
+    });
+    expect(memory.binding()).toEqual(held);
+    expect(timers.listActive()[0]?.durationMs).toBe(600_000);
+  });
+
+  it("never reads words past the parser's 180 characters", async () => {
+    const { memory, timers, id } = await rig();
+    memory.bind({ ...BINDING, timerId: id });
+    expect(memory.read(`${"um, ".repeat(10)}make that fifteen`, timers)).not.toBeNull();
+    expect(memory.read(`${"um, ".repeat(46)}make that fifteen`, timers)).toBeNull();
   });
 });
