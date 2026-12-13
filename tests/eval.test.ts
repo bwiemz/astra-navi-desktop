@@ -1724,7 +1724,7 @@ describe("putting a report on disk", () => {
 });
 
 describe("new eval categories (mcp, vision, custom-character, remote)", () => {
-  it("keeps the original 7 core categories plus the 4 new categories", () => {
+  it("keeps the original 7 core categories plus the 5 non-core categories", () => {
     expect([...CORE_CATEGORIES]).toEqual([
       "tools",
       "honesty",

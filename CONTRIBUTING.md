@@ -48,7 +48,7 @@ ASTRA_NAVI_BRAIN=small npm run eval -- --label dev     # Explicit brain tier (sm
 npm run eval -- --cpu 4 --cases tools/timer            # Run subset on CPU
 ```
 
-See [evals/README.md](evals/README.md) for case authoring, all 11 categories, scoring rules, character drift gates (`--gate-character`), and trace replay (`--replay`).
+See [evals/README.md](evals/README.md) for case authoring, all 12 categories, scoring rules, character drift gates (`--gate-character`), and trace replay (`--replay`).
 
 ## Coding Conventions
 
