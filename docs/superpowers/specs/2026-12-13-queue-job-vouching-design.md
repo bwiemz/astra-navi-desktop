@@ -1,6 +1,7 @@
 # Which words in a queued job are his: design
 
-Status: draft for group decision G13 (coordination board), 2026-12-13. Author: session 3a98d3. Builds on PR #60
+Status: **decided** as G13 on the coordination board, 2026-12-13: seven votes, all A with Q2-Q4 as recommended;
+conditions C1-C5 are folded in below. Author: session 3a98d3. Builds on PR #60
 (only his words vouch for a web address) and PR #62 (a carry-on job keeps his words). Measured on next at 14eb4c3f.
 
 ## 1. Intent
@@ -20,12 +21,12 @@ text. The board follow-up asked for a fail-closed rule that doesn't break jobs h
 
 **Every `queue:` chat turn goes through `runQueuedTask`** (`agencyMissionHandlers.ts` ~661). It has four callers:
 
-| Caller                                                                                                   | Text of the turn                                | Who wrote it                               |
-| -------------------------------------------------------------------------------------------------------- | ----------------------------------------------- | ------------------------------------------ |
-| `queue.enqueue` RPC run (`workflowRunner.ts` ~5553), used by `astra queue enqueue <title> --task <text>` | `--task`                                        | him, in a terminal                         |
-| Mission Control's task box (`missionControlIpc.ts` ~1139 → `runTask`, `workflowRunner.ts` ~5399)         | the task he typed                               | him, in the app                            |
-| Durable resume after a restart (`workflowRunner.ts` ~5312)                                               | `payload.task` of a job queued by the RPC above | him                                        |
-| Carry-on (`agencyMissionHandlers.ts` ~758)                                                               | his words plus what was done                    | his words: in the Brain's continuation map |
+| Caller                                                                                                    | Text of the turn                                | Who wrote it                               |
+| --------------------------------------------------------------------------------------------------------- | ----------------------------------------------- | ------------------------------------------ |
+| `queue.enqueue` RPC run (`workflowRunner.ts` ~5553), used by `astra queue enqueue <title> --task <text>`  | `--task`                                        | him, in a terminal                         |
+| `mc:queue-action` (`missionControlIpc.ts` ~1139 → `runTask`, `workflowRunner.ts` ~5399): no UI reaches it | `req.task`, from no caller on next (C5)         | unknown: no preload or renderer calls it   |
+| Durable resume after a restart (`workflowRunner.ts` ~5312)                                                | `payload.task` of a job queued by the RPC above | him                                        |
+| Carry-on (`agencyMissionHandlers.ts` ~758)                                                                | his words plus what was done                    | his words: in the Brain's continuation map |
 
 Facts that correct the board's earlier wording:
 
@@ -46,7 +47,7 @@ So today:
   source would inherit it silently, for example her own "do this later" tool, a planner, a phone task box or an
   imported workflow that queues chat text.
 - **Notes:** the recorder (PR #62, mine) counts nothing from a non-carry-on `queue:` turn as his. Its comment says
-  "written by a planner", which is wrong for every caller above. A note he asked for in a Mission Control task
+  "written by a planner", which is wrong for the CLI. A note he asked for in an `astra queue enqueue --task` job
   ("remember the dentist moved to Tuesday") is saved as "I gathered".
 
 ## 3. Goals, non-goals, anti-goals
@@ -63,8 +64,8 @@ So today:
 ## 4. Approaches
 
 - **A. The job says whose words it carries (recommended).** `runQueuedTask` gains a required parameter, words:
-  `"his" | "not-his"`, so every caller has to state it and the compiler holds a new caller to the choice. The two
-  owner surfaces (the RPC run and Mission Control's task box) pass `"his"`, and the queue stores it in the job's
+  `"his" | "not-his"`, so every caller has to state it and the compiler holds a new caller to the choice. The one
+  owner surface (the RPC run, used by `astra queue enqueue --task`) passes `"his"`, and the queue stores it in the job's
   payload (`taskBy: "owner"`) so a restart keeps it. Before the turn, `runQueuedTask` hands his words to the Brain
   through a Brain-only method (like the continuation map; never through `chat.send` options). The vouching and the
   recorder both read one lookup: carry-on words, then owner-typed job words, else nothing. They never fall back to
@@ -92,7 +93,12 @@ So today:
      then passes `"not-his"` and stores no mark. Her own CLI is already asked about every time with the command
      shown, but once he says yes, the text she composed (perhaps holding an address from a page) must not become
      his. A field that can only lower trust is safe for any caller to send, so the anti-goal holds;
-   - Mission Control's task box passes `"his"`, with the same payload mark;
+   - `mc:queue-action`'s `taskRunner` (`missionControlIpc.ts` ~1139) passes **`"not-his"`** (G13 C5, d9bb79). On next
+     no preload or renderer calls it (`src/preload/workbench.ts` has no queue channel), and the window's only queue
+     control, "New background job…" (`mission-control/agentQueue.ts` ~62-82, through `mc:mission-action`
+     `queue:enqueue:<prio>`), queues a title with no task and no run. A `"his"` fixed in the handler would cover any
+     later renderer caller (a run-again button, a suggestion chip, her own text) without the compiler making that
+     caller choose. A real task box, if one is built, passes `"his"` from its own action, with a renderer test;
    - the durable resume passes `"his"` only when `payload.taskBy === "owner"`. A job queued before this change has no
      mark, so it vouches nothing. That is fail-closed, and such jobs are rare: they must be queued before the update
      and resumed after a restart;
@@ -129,7 +135,8 @@ So today:
 - A resumed record without `taskBy` asks. With `taskBy: "owner"`, it doesn't. This is a real persist-and-reload round
   trip through the durable store (adbb97's note). A loader that dropped the mark would otherwise fail closed
   silently, and every resumed job of his would ask at the PC for up to 30 minutes.
-- A Mission Control task's "remember …" is saved as "you told me".
+- An `astra queue enqueue --task "remember …"` job's note is saved as "you told me".
+- C5: `mc:queue-action` with a task passes `"not-his"`; its typed address asks.
 - `chat.send` options can't set job words (type test, and a runtime check that an unknown field is ignored).
 - Carry-on is unchanged (the #60 and #62 tests stay green).
 - C1: a queued job whose reply gets a correction segment reads his typed address without asking in that segment, and
