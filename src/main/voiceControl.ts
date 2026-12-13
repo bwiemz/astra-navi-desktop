@@ -70,6 +70,7 @@ import { OnnxVoice } from "../core/voice/onnxVoice.ts";
 import { Speaker } from "../core/voice/speaker.ts";
 import { afterWakeName } from "../core/wakeName.ts";
 import type { HearingTimeline } from "./hearingTimeline.ts";
+import { isSpeechPhrase } from "../shared/interruptionPhrases.ts";
 import type { BrainEvent, Mood, VoiceEvent, VoicePlaybackAck } from "../shared/ipc.ts";
 import type {
   CallHushingSignal,
@@ -499,6 +500,12 @@ export interface BargeInSnapshot {
   atMs: number;
 }
 
+/**
+ * Where his words went (8B-1): to the brain, answered here, not meant for her, her name alone,
+ * or a speech phrase ("stop reading") that only silences her.
+ */
+type UtteranceRoute = "to-brain" | "answered-here" | "not-for-her" | "called" | "speech-phrase";
+
 /** What she says when only her name is called, adapting to the configured user address. */
 export function wakeReplyFor(language: LanguageCode, userAddress: string): string {
   const addr = userAddress.trim();
@@ -721,6 +728,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   let debugAudioBlocks = 0;
   let lastBargeInSnapshot: BargeInSnapshot | null = null;
   let interruptedForCurrentSpeech = false;
+  /** How often this reply's paused speech picked up again after a sound with no words. */
+  let noWordResumes = 0;
   let pendingSpatialContext: SpatialContext | null = null;
   let pendingSpatialPromise: Promise<SpatialContext | null> | null = null;
   let spatialCaptureGen = 0;
@@ -850,17 +859,41 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     }
   }
 
-  function stopSpeaking(): void {
-    // Also for the rest of this reply: text still arriving after a stop must stay unspoken.
+  /** Her audio stops now; what she had still to say is not touched (paused or not). */
+  function silenceNow(): void {
     cancelVoicedActivityFiller();
     activeFillerEndMs = 0;
-    speakThisReply = false;
-    trackTts = false;
-    speaker?.stop();
     bargeIn.endSpeaking();
     legacyAec?.reset();
     legacyRefRing?.clear();
     sendVoice({ type: "stop" });
+  }
+
+  function stopSpeaking(): void {
+    // Also for the rest of this reply: text still arriving after a stop must stay unspoken.
+    speakThisReply = false;
+    trackTts = false;
+    // Paused speech goes too; a reply left with words unsaid is reported as not read aloud.
+    speaker?.discardRest();
+    silenceNow();
+  }
+
+  /** Paused speech picks up again from the sentence after the one he cut into. */
+  function resumeSpeaking(): void {
+    if (!speaker?.paused) return;
+    // Talking over her again interrupts her again.
+    interruptedForCurrentSpeech = false;
+    speaker.resume();
+  }
+
+  /** Words that were not for her: paused speech picks up again, and what he heard is spent. */
+  function notForHer(): UtteranceRoute {
+    clearUtterancePcm();
+    if (speaker?.paused) {
+      lastBargeInSnapshot = null;
+      resumeSpeaking();
+    }
+    return "not-for-her";
   }
 
   function applyCallHushing(signal: CallHushingSignal, state: CallHushingState | null): void {
@@ -1070,7 +1103,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     if (nameRequired() && !conversationOpen() && !replyWasInitiated) return;
     interruptedForCurrentSpeech = true;
     deps.hearing?.interrupted(Date.now());
-    const report = speaker?.interrupt();
+    // Paused, not dropped: his words, once known, pick her speech up again or discard it.
+    const report = speaker?.pauseForBargeIn();
     const chosen = report ?? bargeEvent;
     if (chosen) {
       lastBargeInSnapshot = {
@@ -1082,7 +1116,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       };
     }
     deps.interruptBrain();
-    stopSpeaking();
+    silenceNow();
   }
 
   /**
@@ -1103,13 +1137,12 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     sttMs?: number,
     audioStats?: ListenerUtteranceAudioStats,
     speechEndAt?: number,
-  ): Promise<void> {
-    if (!listening) return;
+  ): Promise<UtteranceRoute> {
+    if (!listening) return "not-for-her";
     // A-3b: During an active OS call (Discord, Zoom, Meet, Teams, etc.), automatically hush
     // always-listening / wake-word interruptions while still allowing explicit push-to-talk / click.
     if (callHushingSignalState.active && nameRequired() && !explicitPushToTalk) {
-      clearUtterancePcm();
-      return;
+      return notForHer();
     }
     if (process.env["AI_CHAN_DEBUG"]) console.log(`[debug] heard: ${JSON.stringify(text)}`);
     let said = text;
@@ -1128,10 +1161,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
             : {}),
           ...(deps.minWakeSnrDb !== undefined ? { minSnrDb: deps.minWakeSnrDb } : {}),
         });
-        if (!gate.accepted) {
-          clearUtterancePcm();
-          return;
-        }
+        if (!gate.accepted) return notForHer();
         rest = gate.remainder;
       } else {
         rest = afterWakeName(
@@ -1141,10 +1171,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         );
       }
       // Not addressed to her, and not a follow-up to what she just said: not for her.
-      if (rest === null && !conversationOpen()) {
-        clearUtterancePcm();
-        return;
-      }
+      if (rest === null && !conversationOpen()) return notForHer();
       if (rest !== null) {
         // Her name was said: come forward, wherever she was.
         const window = deps.mainWindow();
@@ -1155,6 +1182,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           // Standalone wake (`"Hey Astra"`): play a pre-cached character-matched voiced filler
           // REPLACING `speaker.say(wakeReplyFor(...))` (NEVER BOTH — zero double-speak!).
           // If voiced cooldown is active, emit only the soft harmonic earcon.
+          // Paused speech stays paused, and what he heard stays kept: his words are still to come.
           clearUtterancePcm();
           sendVoice({ type: "heard", text, noReply: true });
           if (!voiceMuted && deps.config.value.voice.speak !== "never") {
@@ -1163,7 +1191,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
               playMicroFiller("wake");
             }
           }
-          return;
+          return "called";
         }
         // Inline wake (`"Hey Astra, what time is it?"`): soft harmonic earcon ONLY (never voiced filler).
         playMicroFiller("wake");
@@ -1171,6 +1199,18 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       }
     }
     conversationOpenUntil = Date.now() + CONVERSATION_WINDOW_MS;
+
+    // "Stop reading" silences her voice and nothing else; it is never sent to the brain. Her
+    // name is the one the wake handling answers to ("Astra" while none is set).
+    const shortName = (deps.config.value.character.displayName ?? "").trim() || "Astra";
+    if ((speakerPlaying || speaker?.paused) && isSpeechPhrase(said, shortName)) {
+      clearUtterancePcm();
+      stopSpeaking();
+      answeredWithoutBrain(said);
+      return "speech-phrase";
+    }
+    // Any other words to her end the pause: what she had still to say is dropped.
+    if (speaker?.paused) stopSpeaking();
 
     // Snapshot VAD-trimmed utterance PCM synchronously before any await so a subsequent
     // utterance cannot overwrite or bleed into this turn's vocal tone classification.
@@ -1196,7 +1236,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     if (parsedFast && fastOwnership && isLocked && !fastOwnership.allowedWhenScreenLocked) {
       deps.hearing?.setRoute("fast");
       answeredWithoutBrain(said);
-      return;
+      return "answered-here";
     }
 
     // Unified Voice Command Contract across standalone & attached modes:
@@ -1239,7 +1279,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       if (cmdResult.handled) {
         deps.hearing?.setRoute("fast");
         answeredWithoutBrain(said);
-        return;
+        return "answered-here";
       }
     }
 
@@ -1254,7 +1294,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       if (blockedMutation) {
         deps.hearing?.setRoute("fast");
         answeredWithoutBrain(said);
-        return;
+        return "answered-here";
       }
 
       const timers = resolveFastVoiceTimers();
@@ -1370,7 +1410,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         deps.hearing?.setRoute("fast");
         deps.fastVoice?.onResult?.(fastResult);
         answeredWithoutBrain(said);
-        return;
+        return "answered-here";
       }
     }
 
@@ -1410,7 +1450,9 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
 
     let promptText = said;
     if (!routeFastToAttachedDaemon && barge && now - barge.atMs <= BARGE_IN_FRESH_MS) {
-      promptText = `[Interrupted mid-sentence at word ${barge.spokenWordOffset}; user heard: "${barge.heardText}"]\n${promptText}`;
+      // On one line, so taking the prefix out (`ownerWordsOf`) leaves exactly his words.
+      const heard = barge.heardText.replace(/\s+/g, " ");
+      promptText = `[Interrupted mid-sentence at word ${barge.spokenWordOffset}; user heard: "${heard}"]\n${promptText}`;
     }
     // What the pointer was on goes with the words only when the words point at something
     // ("this", "that", "here", "fix it"). It names a window and what is in it, and with a
@@ -1447,6 +1489,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     } else {
       deps.onSpokenSend?.(promptText, spokenOpts);
     }
+    return "to-brain";
   }
 
   function setListening(on: boolean): void {
@@ -1623,6 +1666,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           atMs: Date.now(),
         };
       },
+      // The window marks that reply as not read aloud.
+      onUnspoken: (reply) => sendVoice({ type: "unspoken", reply }),
       onSynthesized: (ms) => {
         if (trackTts) deps.onTtsMs?.(ms);
       },
@@ -1681,7 +1726,20 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       onUtterance: (text, sttMs, _speaker, audioStats, meta) => {
         void handleUtterance(text, sttMs, audioStats, meta?.speechEndAt);
       },
-      onError: (message) => sendVoice({ type: "error", message: `Listening failed: ${message}` }),
+      onEndedWithoutWords: () => {
+        // A cough or a click while she is paused: no words to wait for. The first picks her
+        // speech up again from the next sentence; a second in the same reply drops the rest.
+        if (!speaker?.paused) return;
+        noWordResumes += 1;
+        lastBargeInSnapshot = null;
+        if (noWordResumes >= 2) stopSpeaking();
+        else resumeSpeaking();
+      },
+      onError: (message) => {
+        // No words will come to end a pause.
+        if (speaker?.paused) stopSpeaking();
+        sendVoice({ type: "error", message: `Listening failed: ${message}` });
+      },
     });
   }
 
@@ -1738,6 +1796,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     if (typeof state.mic === "boolean") {
       if (state.mic && !micMuted) {
         micMuted = true;
+        // No words will come to end a pause.
+        if (speaker?.paused) stopSpeaking();
         listeningBeforeMicMute = listening;
         if (listening) {
           listening = false;
@@ -1806,8 +1866,11 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
             }
           }
           interruptedForCurrentSpeech = false;
+          noWordResumes = 0;
           hasEmittedAudioForTurn = false;
-          stopSpeaking(); // a new reply replaces whatever she was still saying
+          // A new reply replaces whatever she was still saying. Before it is named: a discard
+          // here names the reply it drops.
+          stopSpeaking();
           const policy = deps.config.value.voice.speak;
           const hushedProactive = callHushingSignalState.active && event.initiated;
           // When she speaks first, she says it aloud if a voice conversation is going on,
@@ -1826,6 +1889,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
             tellVoiceNeedsDownload(missing);
           }
           trackTts = speakThisReply;
+          speaker?.beginReply(speakThisReply ? (event.reply ?? null) : null);
           // Something to tell: make sure she can be seen, without taking the keyboard away.
           const window = deps.mainWindow();
           if (event.initiated && !hushedProactive && window && !window.isVisible()) {
@@ -1841,6 +1905,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           cancelVoicedActivityFiller();
           pendingPermissionIds.clear();
           if (speakThisReply) speaker?.end();
+          speaker?.endReply();
           // After she spoke first, speech in the room is not a reply to her until her name is said.
           if (!replyWasInitiated) conversationOpenUntil = Date.now() + CONVERSATION_WINDOW_MS;
         }
@@ -1857,6 +1922,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         break;
       case "text":
         if (speakThisReply) speaker?.push(event.delta);
+        break;
+      case "reply-end":
+        // Every segment ends with one: a segment counts as unspoken only when text remained.
+        speaker?.endReply();
         break;
       case "activity":
         // A tool is about to run: flush spoken prefix, and arm the `>= 650 ms` grace timer so
