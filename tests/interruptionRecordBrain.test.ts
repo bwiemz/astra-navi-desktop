@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { guarded, type ToolHost } from "../src/core/agentTools.ts";
 import { CONTEXT_PULSE_MARK, SemanticContextPulse } from "../src/core/contextPulse.ts";
-import { INTERRUPTION_MARK } from "../src/core/interruptionRecord.ts";
+import { INTERRUPTION_MARK, RECORD_SAID_WITHHELD } from "../src/core/interruptionRecord.ts";
 import { LOCAL_ONLY_RESULT_TOOLS, TOOLS } from "../src/core/permissions.ts";
 import type { ChatSessionModelFunctions } from "../src/core/toolFunction.ts";
 import type { BrainEvent } from "../src/shared/ipc.ts";
@@ -266,6 +266,68 @@ describe("the record of the answer he cut in on", () => {
     for (const secret of ["7290", "Juniper", "= 4"]) expect(record).not.toContain(secret);
     // Her own words are history's already, on this PC's own route.
     expect(lineStarting(record, SAID_LABEL)).toBe(`${SAID_LABEL}"Found them."`);
+    await rig.brain.dispose();
+  });
+
+  it("with no outside read, a recall shows by name and its value stays out", async () => {
+    const rig = await scriptedBrain(dir, { holdTimers: fakeHoldTimers() });
+    await rig.memory.save({
+      kind: "fact",
+      text: "The locker combination is 5168",
+      source: "explicit",
+      provenanceClass: "owner_direct",
+    });
+    const results: string[] = [];
+    const ready = deferred();
+    rig.script.reply = async (prompt, turn) => {
+      if (turn === 1) {
+        results.push(await tool(prompt, TOOLS.recall)({ query: "locker combination" }));
+        prompt.say("[[thinking]] Found it.");
+        ready.resolve();
+        await whenAborted(prompt.signal);
+        return;
+      }
+      prompt.say("[[happy]] Done, Captain.");
+    };
+    rig.brain.send("What is my locker combination?");
+    await ready.promise;
+    expect(results[0]).toContain("5168");
+    expect(rig.brain.holdForWords()).toBe("held");
+    rig.brain.send("never mind the locker");
+    await rig.brain.whenIdle();
+
+    const record = recordOf(rig.prompts.at(-1)?.text);
+    expect(doneList(record)).toEqual(["- recall"]);
+    expect(record).not.toContain("5168");
+    // Her words are kept: nothing unsaved was read, and the route stays on this PC.
+    expect(lineStarting(record, SAID_LABEL)).toBe(`${SAID_LABEL}"Found it."`);
+    await rig.brain.dispose();
+  });
+
+  it("an answer that only activated a skill gets the plain withheld note, with no word of notifications", async () => {
+    const rig = await scriptedBrain(dir, { holdTimers: fakeHoldTimers() });
+    const ready = deferred();
+    rig.script.reply = async (prompt, turn) => {
+      if (turn === 1) {
+        await tool(prompt, TOOLS.activateSkill)({ action: "list" });
+        prompt.say("[[thinking]] The tidy skill can do it.");
+        ready.resolve();
+        await whenAborted(prompt.signal);
+        return;
+      }
+      prompt.say("[[happy]] The other folder then, Captain.");
+    };
+    rig.brain.send("Use a skill to clean up my downloads.");
+    await ready.promise;
+    expect(rig.brain.holdForWords()).toBe("held");
+    rig.brain.send("use the other folder");
+    await rig.brain.whenIdle();
+
+    const record = recordOf(rig.prompts.at(-1)?.text);
+    expect(lineStarting(record, SAID_LABEL)).toBe(`${SAID_LABEL}${RECORD_SAID_WITHHELD}`);
+    expect(doneList(record)).toEqual([`- ${TOOLS.activateSkill}`]);
+    expect(record).not.toContain("tidy skill");
+    expect(record.toLowerCase()).not.toContain("notification");
     await rig.brain.dispose();
   });
 

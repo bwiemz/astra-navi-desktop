@@ -12,9 +12,13 @@ import { cutWhole, oneLine } from "./turnBudget.ts";
 export const INTERRUPTION_MARK = "[when you were interrupted]";
 export const RECORD_REQUEST_MAX = 400;
 export const RECORD_SAID_MAX = 600;
-export const RECORD_RESULT_MAX = 120;
+/** How much of a call's result one line of what was done keeps (`doneLine`). */
+export const DONE_LINE_RESULT_MAX = 120;
 export const RECORD_CUT_RESULT_MAX = 600;
 export const RECORD_CALLS_MAX = 12;
+/** Stands in for what she had said when it repeated what may not be kept or leave this PC. */
+export const RECORD_SAID_WITHHELD =
+  "(not kept: it repeated something you read that is not written down here)";
 
 type Call = Pick<TracedCall, "tool" | "result" | "outcome">;
 
@@ -23,8 +27,6 @@ export interface InterruptionRecordInput {
   request: string;
   /** What she had said in it, across all its segments. */
   said: string;
-  /** What stands in for what she said when it may not be kept. */
-  saidWithheldNote: string;
   /** Its calls in the order they ran, the cut call left out. */
   calls: readonly Call[];
   /** The call that was running when he cut in, and what it said if it came back. */
@@ -53,11 +55,13 @@ const HELD_FOR_REVIEW = /^Kept what .{1,80}? told you; your reading is on the re
 
 /**
  * A call of hers that ran, as one line of what was already done: the tool and what it said.
- * `withheld` (her turn read what is never written down, or text from outside) keeps only the
- * tool: the job's turn reads that line as his message, and so as his to vouch for.
+ * `withheld` keeps only the tool, for a result that may not be repeated where the line goes:
+ * in a job's "already done" list (7b), any result once her turn read what is never written
+ * down or text from outside, as the job's turn reads the line as his message and so as his to
+ * vouch for; in the record, any result the record drops, and the result of a `nameOnly` tool.
  */
 export function doneLine(call: Call, withheld: boolean): string {
-  const summary = withheld ? "" : cutWhole(oneLine(call.result), RECORD_RESULT_MAX, "…");
+  const summary = withheld ? "" : cutWhole(oneLine(call.result), DONE_LINE_RESULT_MAX, "…");
   const failed = call.outcome === "failed" ? " (failed)" : "";
   return `- ${call.tool}${failed}${summary ? `: ${summary}` : ""}`;
 }
@@ -93,7 +97,7 @@ export function buildInterruptionRecord(input: InterruptionRecordInput): string 
     ),
     `${fixed("Captain's request, as they said it:")} ${quoted(input.request, RECORD_REQUEST_MAX)}`,
     `${fixed("What you had said so far (your words, not proof that anything was done):")} ${
-      saidWithheld ? input.saidWithheldNote : quoted(input.said, RECORD_SAID_MAX)
+      saidWithheld ? RECORD_SAID_WITHHELD : quoted(input.said, RECORD_SAID_MAX)
     }`,
   ];
 

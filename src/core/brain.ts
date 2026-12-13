@@ -2609,10 +2609,6 @@ export class Brain {
     return {
       request: ask.words,
       said: ask.shown,
-      saidWithheldNote: replaceInternalCaptain(SAID_NOT_KEPT, userAddress).replace(
-        /^\[\[[^\]]*\]\]\s*/,
-        "",
-      ),
       calls: [...ask.calls],
       cut: cut ? { tool: cut.tool, result: cut.result } : null,
       readUnsaved: ask.readUnsaved,

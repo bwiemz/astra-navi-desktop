@@ -9,12 +9,13 @@ import { replaceInternalCaptain } from "../src/core/characterLayer.ts";
 import { trimOldResults } from "../src/core/compaction.ts";
 import {
   buildInterruptionRecord,
+  DONE_LINE_RESULT_MAX,
   INTERRUPTION_MARK,
   RECORD_CALLS_MAX,
   RECORD_CUT_RESULT_MAX,
   RECORD_REQUEST_MAX,
-  RECORD_RESULT_MAX,
   RECORD_SAID_MAX,
+  RECORD_SAID_WITHHELD,
   type InterruptionRecordInput,
 } from "../src/core/interruptionRecord.ts";
 import { LOCAL_ONLY_RESULT_TOOLS, TOOLS } from "../src/core/permissions.ts";
@@ -22,7 +23,6 @@ import type { TracedCall } from "../src/core/trace.ts";
 
 type Call = Pick<TracedCall, "tool" | "result" | "outcome">;
 
-const WITHHELD = "(her words about what she read are not kept)";
 const NAME_ONLY: ReadonlySet<string> = new Set([
   TOOLS.notifications,
   TOOLS.searchConnectors,
@@ -42,7 +42,6 @@ function record(input: Partial<InterruptionRecordInput> = {}): string {
   return buildInterruptionRecord({
     request: "tidy my downloads",
     said: "",
-    saidWithheldNote: WITHHELD,
     calls: [],
     cut: null,
     readUnsaved: false,
@@ -121,9 +120,9 @@ describe("the interruption record", () => {
 
   it("every quoted value is one line, with nothing in it that does not show", () => {
     const text = record({
-      request: "tidy\nmy​ downloads",
-      said: "Looking\n\nnow.‮",
-      calls: [done(TOOLS.calculate, "2 + 2\n= 4⁦")],
+      request: "tidy\nmy\u200b downloads",
+      said: "Looking\n\nnow.\u202e",
+      calls: [done(TOOLS.calculate, "2 + 2\n= 4\u2066")],
       cut: { tool: TOOLS.findFiles, result: "half\nway" },
     });
     expect(linesOf(text)).toEqual([
@@ -333,11 +332,15 @@ describe("the interruption record", () => {
   });
 
   it("what she said is replaced after an unsaved read, and after a local-only read on an off-machine route", () => {
+    // Speaks to her, and names no source: notifications are only one thing it stands in for.
+    expect(RECORD_SAID_WITHHELD).toBe(
+      "(not kept: it repeated something you read that is not written down here)",
+    );
     const said = "Dana says the code is 4411.";
     for (const withheld of [{ readUnsaved: true }, { offMachine: true, readLocalOnly: true }]) {
       const text = record({ said, ...withheld });
       expect(lineStarting(text, "What you had said"), JSON.stringify(withheld)).toBe(
-        `${SAID_LABEL}${WITHHELD}`,
+        `${SAID_LABEL}${RECORD_SAID_WITHHELD}`,
       );
       expect(text).not.toContain("4411");
     }
@@ -366,7 +369,7 @@ describe("the interruption record", () => {
 
   it("a done call's result is clipped as the list of what was done clips it", () => {
     const text = record({ calls: [done(TOOLS.calculate, "q".repeat(300))] });
-    expect(doneList(text)).toEqual([`- calculate: ${"q".repeat(RECORD_RESULT_MAX - 1)}…`]);
+    expect(doneList(text)).toEqual([`- calculate: ${"q".repeat(DONE_LINE_RESULT_MAX - 1)}…`]);
   });
 
   it("more calls than the limit end with a count of the rest", () => {
