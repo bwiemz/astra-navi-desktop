@@ -2278,9 +2278,13 @@ export class Brain {
     this.repairHints = sink;
   }
 
-  /** Tells self-repair of a failure, by kind and tool name only; nothing from a stopped turn. */
-  private repairHint(hint: RepairHint): void {
-    if (this.abort?.signal.aborted === true) return;
+  /**
+   * Tells self-repair of a failure, by kind and tool name only; nothing from a stopped turn.
+   * `turn` is the stop of the turn the failure came from: a call can come back after its turn was
+   * stopped and the next has begun (his edit, 8B-1), and it is still from a stopped turn.
+   */
+  private repairHint(hint: RepairHint, turn?: AbortSignal): void {
+    if (turn?.aborted === true || this.abort?.signal.aborted === true) return;
     this.toRepairs((sink) => sink.hint(hint));
   }
 
@@ -5518,7 +5522,7 @@ export class Brain {
                   onVisualTaint: (seen) => host.noteVisualTaint?.(seen),
                   onFailure: (failure) => {
                     // A hint only, with no reason text; a repair never runs his task again.
-                    this.repairHint({ kind: "saved-task-failed" });
+                    this.repairHint({ kind: "saved-task-failed" }, stop);
                     this.deps.onSavedTaskFailure?.(failure);
                   },
                   dryRun: Boolean(host.dryRun),
@@ -5769,6 +5773,8 @@ export class Brain {
 
   private toolHost(maxToolSteps?: number): ToolHost {
     const { deps } = this;
+    // The stop of the turn this host serves: a call outliving that turn tells self-repair nothing.
+    const turnStop = this.abort?.signal;
     const mcp = deps.mcp;
     const buildWatch = deps.ship?.buildWatch;
     return {
@@ -5992,9 +5998,11 @@ export class Brain {
             : {}),
         });
         // Self-repair hears of it by the tool's name only, never what it was asked or said.
-        if (call.outcome === "failed") this.repairHint({ kind: "tool-failed", tool: call.tool });
+        if (call.outcome === "failed") {
+          this.repairHint({ kind: "tool-failed", tool: call.tool }, turnStop);
+        }
       },
-      repairHint: (hint) => this.repairHint(hint),
+      repairHint: (hint) => this.repairHint(hint, turnStop),
       finished: (record) => {
         if (record.tool.startsWith("mcp:")) this.mcpTaint = true;
         if (NEVER_SAVED.has(record.tool)) this.turnReadUnsaved = true;

@@ -409,6 +409,57 @@ describe("hints from her tools", () => {
     expect(sink.hints).toEqual([]);
     expect(sink.turnOks).toBe(0);
   });
+  it("a call cut off by his edit (8B-1) that fails once the edit's turn is under way sends nothing", async () => {
+    const sink = new RecordingSink();
+    let answer: (words: string) => void = () => undefined;
+    const answered = new Promise<string>((resolve) => {
+      answer = resolve;
+    });
+    let host: ToolHost | null = null;
+    let cut: Promise<string> | null = null;
+    const began = signal();
+    const rig = await brainRig(
+      async ({ signal: stopped }) => {
+        if (cut === null) {
+          if (host === null) throw new Error("no host yet");
+          // Already running when he cuts in, so it outlives its answer, as a real call does: the
+          // stopped answer ends at once, without waiting for it.
+          cut = guarded<unknown>(
+            host,
+            "mcp:x.y",
+            () => "Running x: y",
+            () => {
+              began.fire();
+              return answered;
+            },
+          )({});
+          await new Promise<void>((_resolve, reject) => {
+            stopped?.addEventListener("abort", () =>
+              reject(new Error("The operation was aborted.")),
+            );
+          });
+          return;
+        }
+        // His edit's own turn: only now does the cut call come back, failed.
+        answer(`That failed: ${THEIR_ANSWER}`);
+        await cut;
+      },
+      {
+        sink,
+        tools: (fns, given) => {
+          host = given;
+          return fns;
+        },
+      },
+    );
+    expect(rig.brain.send("look it up on x")).toBe(true);
+    await began.promise;
+    expect(rig.brain.holdForWords()).toBe("held");
+    expect(rig.brain.send("no, look it up on y")).toBe(true);
+    await rig.brain.whenIdle();
+    expect(rig.prompts.length).toBeGreaterThanOrEqual(2);
+    expect(sink.hints).toEqual([]);
+  });
 });
 
 describe("hints from her turns", () => {
