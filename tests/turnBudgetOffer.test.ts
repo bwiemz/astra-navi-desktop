@@ -750,6 +750,50 @@ describe("carry on", () => {
     await brain.dispose();
   });
 
+  it("a message he sent before the offer cannot take it up", async () => {
+    const { brain, events, prompts, script, clock, started } = await rig(dir);
+    script.reply = async (prompt, turn) => {
+      if (turn !== 1) {
+        prompt.say("[[neutral]] Go ahead with what, Captain?");
+        return;
+      }
+      const sum = tool(prompt, TOOLS.calculate);
+      await sum(SUM);
+      // Typed while she works, before there is any offer: it waits in line behind her answer.
+      brain.send("go ahead");
+      clock.t += DEFAULT_TURN_BUDGETS.typed + 1;
+      await sum(SUM);
+      prompt.say("[[neutral]] Four, Captain. That is all I got to.");
+    };
+    brain.send("Add up the March invoices.");
+    await brain.whenIdle();
+    // The offer was made after it, so it is put to her as any message is, and starts nothing.
+    expect(started).toHaveLength(0);
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]?.text).toContain("go ahead");
+    expect(replies(events)).toEqual([
+      `Four, Captain. That is all I got to.\n\n${BUDGET_OFFER_LINE}`,
+      "Go ahead with what, Captain?",
+    ]);
+    // It was his next message, so the offer went with it.
+    brain.send("carry on");
+    await brain.whenIdle();
+    expect(prompts).toHaveLength(3);
+    expect(started).toHaveLength(0);
+
+    // The control: "carry on" sent once the offer stands does start the job.
+    script.reply = (prompt) => obeyTheDecline(prompt, clock, DEFAULT_TURN_BUDGETS.typed);
+    brain.send("Add up the April invoices.");
+    await brain.whenIdle();
+    expect(replies(events).at(-1)).toContain(BUDGET_OFFER_LINE);
+    brain.send("carry on");
+    await brain.whenIdle();
+    expect(prompts).toHaveLength(4);
+    expect(started.map((s) => s.job.words)).toEqual(["Add up the April invoices."]);
+    expect(replies(events).at(-1)).toBe(CARRY_ON_CONFIRMATION);
+    await brain.dispose();
+  });
+
   it("a lapsed offer starts nothing", async () => {
     const { brain, prompts, script, clock, started } = await rig(dir);
     const stop = (): void => {

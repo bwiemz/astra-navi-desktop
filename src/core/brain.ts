@@ -468,6 +468,11 @@ interface QueuedMessage {
    */
   ownerWords?: string;
   ticket?: TurnTicket;
+  /**
+   * Which of the messages `send` took this is, counted from 1; the brain's own messages have
+   * none. Only one sent after her offer to carry on was made can answer it.
+   */
+  seq?: number;
 }
 
 /**
@@ -898,7 +903,11 @@ export class Brain {
     done: string;
     endedAt: number;
     taint: TaintSnapshot;
+    /** How many messages `send` had taken when she offered: one of those cannot answer it. */
+    after: number;
   } | null = null;
+  /** How many messages `send` has taken: the number of the last one (`QueuedMessage.seq`). */
+  private sent = 0;
   /** Background jobs "carry on" started, by job id, until each ends: his words and what his turn had read. */
   private readonly continuations = new Map<string, { ownerWords: string; taint: TaintSnapshot }>();
   /** How many tools that do something lasting ran in the reply being written. */
@@ -1407,6 +1416,7 @@ export class Brain {
       ...(options.omniAudio ? { omniAudio: options.omniAudio } : {}),
       ...(options.audioTaint === true ? { audioTaint: true } : {}),
       ...(options.ticket ? { ticket: options.ticket } : {}),
+      seq: (this.sent += 1),
     });
     return true;
   }
@@ -4816,13 +4826,16 @@ export class Brain {
       done: ask.done.join("\n"),
       endedAt: this.offerClock(),
       taint: this.taintSnapshot(),
+      after: this.sent,
     };
   }
 
   /**
    * His next message of his own after her offer: "carry on" within the lapse starts the
    * background job and is answered here (true); anything else drops the offer and goes on as
-   * usual. Events, messages from another device and background jobs' turns leave it alone.
+   * usual. A message he sent before she offered (it waited in line) cannot have answered it,
+   * so it is put to her as usual too. Events, messages from another device and background
+   * jobs' turns leave it alone.
    */
   private async takeUpOffer(message: QueuedMessage, dryRun: boolean): Promise<boolean> {
     if (
@@ -4837,6 +4850,8 @@ export class Brain {
     this.pendingOffer = null;
     if (
       offer === null ||
+      // Sent before she offered, and waiting in line since: not an answer to it.
+      (message.seq ?? 0) <= offer.after ||
       // A preview does nothing for real, and a job in the background would.
       dryRun ||
       this.offerClock() - offer.endedAt > OFFER_LAPSE_MS ||
