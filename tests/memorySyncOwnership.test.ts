@@ -257,6 +257,80 @@ describe("MemorySyncBridge record ownership, skip-and-report, and durable forget
     }
   });
 
+  it("a held guess stays on this device until he settles it, then reaches the peer", async () => {
+    const a = await openDevice("node-a");
+    const b = await openDevice("node-b");
+    try {
+      const told = await a.mem.save({
+        kind: "fact",
+        text: "Captain lives in Boston",
+        provenanceClass: "owner_direct",
+        source: "explicit",
+      });
+      const result = await a.mem.correct(told.memory.id, {
+        kind: "fact",
+        text: "Captain lives in Denver",
+        provenanceClass: "agent_inferred",
+        source: "learned",
+      });
+      if (result.outcome !== "held") throw new Error(`got ${result.outcome}`);
+      const guessId = result.memory.id;
+      await sendTo(a, b);
+      expect(b.mem.get(told.memory.id)).toBeDefined();
+      expect(b.mem.get(guessId)).toBeUndefined();
+
+      await new Promise((r) => setTimeout(r, 5));
+      await a.mem.resolveReview(guessId, { choice: "keep" });
+      await sendTo(a, b);
+      expect(b.mem.get(guessId)?.text).toBe("Captain lives in Denver");
+      expect(b.mem.get(guessId)?.validUntil ?? null).toBeNull();
+    } finally {
+      a.store.close();
+      b.store.close();
+    }
+  });
+
+  it("a guess already sent, then held, leaves the peer until he settles it", async () => {
+    const a = await openDevice("node-a");
+    const b = await openDevice("node-b");
+    try {
+      const guess = await a.mem.save({
+        kind: "fact",
+        text: "Captain lives in Denver",
+        provenanceClass: "agent_inferred",
+        source: "learned",
+      });
+      await sendTo(a, b);
+      expect(b.mem.get(guess.memory.id)).toBeDefined();
+
+      const told = await a.mem.save({
+        kind: "fact",
+        text: "Captain lives in Boston",
+        provenanceClass: "owner_direct",
+        source: "explicit",
+      });
+      // Her guess again, against his word: the visible guess is now held for his review.
+      const result = await a.mem.correct(told.memory.id, {
+        kind: "fact",
+        text: "Captain lives in Denver",
+        provenanceClass: "agent_inferred",
+        source: "learned",
+      });
+      if (result.outcome !== "held") throw new Error(`got ${result.outcome}`);
+      expect(result.memory.id).toBe(guess.memory.id);
+      await sendTo(a, b);
+      expect(b.mem.get(guess.memory.id)).toBeUndefined();
+
+      await new Promise((r) => setTimeout(r, 5));
+      await a.mem.resolveReview(guess.memory.id, { choice: "keep" });
+      await sendTo(a, b);
+      expect(b.mem.get(guess.memory.id)?.text).toBe("Captain lives in Denver");
+    } finally {
+      a.store.close();
+      b.store.close();
+    }
+  });
+
   it("refuses a record with an impossible time and holds back one dated far ahead, without halting the rest", async () => {
     const a = await openDevice("node-a");
     const b = await openDevice("node-b");
