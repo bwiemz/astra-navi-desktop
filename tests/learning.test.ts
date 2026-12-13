@@ -235,6 +235,32 @@ describe("Recall", () => {
     );
     expect(text).toContain('done "Trim a video clip" for Captain 1 time. What worked: ffmpeg -t');
   });
+
+  it("shows the id and whose words each plain note rests on", () => {
+    const told = {
+      id: "ab12",
+      kind: "profile" as const,
+      text: "Likes tea.",
+      points: [],
+      tags: [],
+      source: "explicit" as const,
+      hits: 0,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    const guessed = {
+      ...told,
+      id: "cd34",
+      kind: "preference" as const,
+      source: "learned" as const,
+    };
+    const text = describeRecalled([
+      { memory: told, score: 0.9 },
+      { memory: guessed, score: 0.9 },
+    ]);
+    expect(text).toContain("- [ab12] (profile, you told me) Likes tea.");
+    expect(text).toContain("- [cd34] (preference, I gathered) Likes tea.");
+  });
 });
 
 describe("parseWriteUp", () => {

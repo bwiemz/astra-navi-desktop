@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { replaceInternalCaptain } from "./characterLayer.ts";
+import { provenanceMark } from "./memoryProvenance.ts";
 import type { Embedder } from "./embedder.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
@@ -983,7 +984,7 @@ export function describeRecalled(recalled: readonly Recalled[], userAddress?: st
         case "skill":
           return `- You have done "${memory.text}" ${forUser} ${memory.hits} time${memory.hits === 1 ? "" : "s"}. What worked: ${points || "(no steps noted)"}`;
         default:
-          return `- (${memory.kind}) ${memory.text}`;
+          return `- [${memory.id}] (${memory.kind}, ${provenanceMark(inferProvenanceClass(memory))}) ${memory.text}`;
       }
     })
     .join("\n");

@@ -31,7 +31,14 @@ import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import { isNetworkPath } from "./pathIdentity.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
 import type { SnapshotUndoManager, UndoResult } from "./snapshotUndo.ts";
-import { NOTE_KINDS, tokenize, type Memory, type MemoryStore } from "./memory.ts";
+import {
+  inferProvenanceClass,
+  NOTE_KINDS,
+  tokenize,
+  type Memory,
+  type MemoryStore,
+} from "./memory.ts";
+import { provenanceMark } from "./memoryProvenance.ts";
 import {
   frameUntrustedConnectorRecords,
   normalizeConnectorKind,
@@ -397,7 +404,8 @@ export function noteScreenSeen(
 function formatMemory(memory: Memory): string {
   const tags = memory.tags.length > 0 ? ` #${memory.tags.join(" #")}` : "";
   const points = memory.points.length > 0 ? `: ${memory.points.join("; ")}` : "";
-  return `[${memory.id}] (${memory.kind}, ${memory.updatedAt.slice(0, 10)}) ${memory.text}${points}${tags}`;
+  const mark = provenanceMark(inferProvenanceClass(memory));
+  return `[${memory.id}] (${memory.kind}, ${mark}, ${memory.updatedAt.slice(0, 10)}) ${memory.text}${points}${tags}`;
 }
 
 /**

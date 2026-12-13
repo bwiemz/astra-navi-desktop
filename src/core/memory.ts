@@ -16,7 +16,7 @@ import {
   readFileNoFollow,
   UnsealedFileRefusedError,
 } from "./encryptedStore.ts";
-import { RELATED_SHARE, sharedWordShare } from "./memoryProvenance.ts";
+import { provenanceMark, RELATED_SHARE, sharedWordShare } from "./memoryProvenance.ts";
 import { searchableText, tokenize } from "./memoryText.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import {
@@ -3789,7 +3789,8 @@ export class MemoryStore {
     for (const memory of [...pinned, ...always, ...recent]) {
       const pointsSuffix =
         memory.pinned && memory.points.length > 0 ? ` — ${memory.points.join("; ")}` : "";
-      const line = `- [${memory.id}] (${memory.kind}${memory.pinned ? ", pinned" : ""}) ${memory.text}${pointsSuffix}`;
+      const mark = provenanceMark(inferProvenanceClass(memory));
+      const line = `- [${memory.id}] (${memory.kind}, ${mark}${memory.pinned ? ", pinned" : ""}) ${memory.text}${pointsSuffix}`;
       if (used + line.length > maxChars) break;
       lines.push(line);
       used += line.length + 1;
