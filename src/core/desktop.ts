@@ -1218,6 +1218,9 @@ export interface WindowDetail extends DesktopWindow {
   y: number;
   width: number;
   height: number;
+  /** Where the client area starts, in the same units as `x`/`y` (differs from them under a title bar). */
+  clientX?: number;
+  clientY?: number;
   /** Optional DPI scaling factor reported by high-DPI / mixed-DPI compositors (e.g. Windows). */
   dpiScale?: number;
 }

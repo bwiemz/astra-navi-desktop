@@ -143,6 +143,8 @@ export interface ControlList {
   more: number;
   /** Text the window shows that is not a control: labels, status lines. */
   text: string[];
+  /** The window accessible's own SCREEN origin as the helper reported it. */
+  frame?: { x: number; y: number };
 }
 
 /** What the window manager says about the window in front, each time it changes. */
