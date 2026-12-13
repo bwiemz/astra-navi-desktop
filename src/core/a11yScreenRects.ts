@@ -95,3 +95,11 @@ export function withoutPositions(list: ControlList): ControlList {
 export function mayBeWindowRelative(list: ControlList): boolean {
   return !!list.frame && nearOrigin(list.frame) && list.controls.some((c) => c.rect);
 }
+
+/**
+ * Toolkits whose Wayland rects were verified to be client-area-relative (Qt 6.12.1: KCalc,
+ * KWrite, 2026-12-12). Every other toolkit's rects are left as they come.
+ */
+export function clientRelativeOnWayland(list: ControlList): boolean {
+  return list.toolkit?.name.trim().toLowerCase() === "qt";
+}

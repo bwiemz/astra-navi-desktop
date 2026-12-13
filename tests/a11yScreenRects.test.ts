@@ -3,6 +3,7 @@ import {
   clientOriginOf,
   controlsToScreen,
   findLayoutWindow,
+  clientRelativeOnWayland,
   isWaylandSession,
   mayBeWindowRelative,
   positionsUntrustworthy,
@@ -17,6 +18,7 @@ const rel: ControlList = {
   more: 0,
   text: [],
   frame: { x: 0, y: 0 },
+  toolkit: { name: "Qt", version: "6.12.1" },
   controls: [
     { n: 1, kind: "button", name: "Six", rect: { x: 216, y: 274, width: 99, height: 55 } },
     { n: 2, kind: "button", name: "NoRect" },
@@ -134,6 +136,20 @@ describe("positionsUntrustworthy", () => {
   });
 });
 
+describe("clientRelativeOnWayland", () => {
+  const named = (name?: string): ControlList => ({
+    ...rel,
+    toolkit: name === undefined ? undefined : { name, version: "1" },
+  });
+  it("is true only for Qt", () => {
+    expect(clientRelativeOnWayland(named("Qt"))).toBe(true);
+    expect(clientRelativeOnWayland(named(" qt "))).toBe(true);
+    expect(clientRelativeOnWayland(named("GTK"))).toBe(false);
+    expect(clientRelativeOnWayland(named("Gecko"))).toBe(false);
+    expect(clientRelativeOnWayland(named())).toBe(false);
+  });
+});
+
 describe("withoutPositions", () => {
   it("removes every rect, keeps the rest, and never mutates", () => {
     const out = withoutPositions(rel);
@@ -177,6 +193,7 @@ describe("LinuxPlatformAdapter accessibilityTree.controls on Wayland (Python pat
     more: 0,
     text: [],
     frame,
+    toolkit: { name: "Qt", version: "6.12.1" },
     controls: [
       withRect
         ? { n: 1, kind: "button", name: "Save", rect: { x: 10, y: 20, width: 80, height: 30 } }

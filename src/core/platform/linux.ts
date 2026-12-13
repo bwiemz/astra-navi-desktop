@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import {
   clientOriginOf,
+  clientRelativeOnWayland,
   controlsToScreen,
   findLayoutWindow,
   isWaylandSession,
@@ -468,7 +469,7 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
       if (!isWaylandSession(this.env)) return list;
       // GTK 4 reports no usable positions here; a wrong aim is worse than none.
       if (positionsUntrustworthy(list, true)) return withoutPositions(list);
-      if (!mayBeWindowRelative(list)) return list;
+      if (!mayBeWindowRelative(list) || !clientRelativeOnWayland(list)) return list;
       const layout = await this.windowManager.layout();
       const w = findLayoutWindow(layout, { pid: target.pid, title: target.title || list.window });
       return controlsToScreen(list, w ? clientOriginOf(w) : null, true);

@@ -559,6 +559,41 @@ describe("Wayland: LinuxPlatformAdapter puts native and Python-fallback control 
     }
   });
 
+  it.each([
+    ["GTK 3", { name: "GTK", version: "3.24.43" }],
+    ["no toolkit", undefined],
+    ["Gecko", { name: "Gecko", version: "130" }],
+  ])("leaves a %s list alone without asking for the layout", async (_label, toolkit) => {
+    const python = {
+      hasAntiCheatGuard: () => false,
+      setAntiCheatGuard: () => undefined,
+      controls: vi.fn(async () => ({
+        window: "Editor",
+        controls: [{ ...save }],
+        more: 0,
+        text: [],
+        frame: { x: 0, y: 0 },
+        ...(toolkit ? { toolkit } : {}),
+      })),
+      dispose: vi.fn(async () => undefined),
+    } as unknown as Hands;
+    const getDesktopLayout = vi.fn(async () => ({ windows: [kcalc], width: 1920, height: 1080 }));
+    const adapter = new LinuxPlatformAdapter({
+      scriptDir: "/tmp/s",
+      hands: python,
+      nativeHandsBinaryPath: null,
+      env: { WAYLAND_DISPLAY: "wayland-0" },
+      getDesktopLayout,
+    });
+    try {
+      const out = await adapter.accessibilityTree.controls({ pid: 4242, title: "Editor" });
+      expect(out.controls[0]?.rect).toEqual(save.rect);
+      expect(getDesktopLayout).not.toHaveBeenCalled();
+    } finally {
+      adapter.dispose();
+    }
+  });
+
   it("converts the native result, and the Python fallback result exactly once", async () => {
     let unavailable = false;
     const sup = createMockAnhfSupervisor(
@@ -576,6 +611,7 @@ describe("Wayland: LinuxPlatformAdapter puts native and Python-fallback control 
                   more: 0,
                   text: [],
                   frame: { x: 0, y: 0 },
+                  toolkit: { name: "Qt", version: "6.12.1" },
                 },
               }
             : { ok: true, result: {} },
@@ -590,6 +626,7 @@ describe("Wayland: LinuxPlatformAdapter puts native and Python-fallback control 
         more: 0,
         text: [],
         frame: { x: 0, y: 0 },
+        toolkit: { name: "Qt", version: "6.12.1" },
       })),
       dispose: vi.fn(async () => undefined),
     } as unknown as Hands;

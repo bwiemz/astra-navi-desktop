@@ -148,7 +148,7 @@ export interface ControlList {
   more: number;
   /** Text the window shows that is not a control: labels, status lines. */
   text: string[];
-  /** The window accessible's own SCREEN origin as the helper reported it. */
+  /** The window's own screen origin as the helper reported it; after conversion to screen space, the client origin that was added. */
   frame?: { x: number; y: number };
   /** The application's toolkit as the helper reported it (e.g. GTK 4.24.2). */
   toolkit?: { name: string; version: string };
