@@ -15,6 +15,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { inspectWasmBinary } from "../src/core/wasmPluginHost.ts";
 
@@ -45,6 +46,13 @@ export async function buildWasmPluginExample(options: { checkOnly?: boolean } = 
         "lto=yes",
         "-C",
         "panic=abort",
+        // Paths compiled into the binary (panic locations) would name the home folder and the
+        // checkout; these make them `~/...` and `./...`. rustc applies the last mapping that
+        // matches, so the checkout, usually inside the home folder, comes second.
+        "--remap-path-prefix",
+        `${homedir()}=~`,
+        "--remap-path-prefix",
+        `${ROOT}=.`,
         SOURCE_PATH,
         "-o",
         WASM_PATH,

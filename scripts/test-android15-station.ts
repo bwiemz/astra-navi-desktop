@@ -15,13 +15,13 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { request as httpsRequest } from "node:https";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { Station, type PairedDevice, type StationAlert } from "../src/core/station.ts";
 
 const execFileAsync = promisify(execFile);
-const ADB = process.env.ADB || "/home/brandon/Android/Sdk/platform-tools/adb";
+const ADB = process.env.ADB || join(homedir(), "Android", "Sdk", "platform-tools", "adb");
 const SERIAL = process.env.ANDROID_SERIAL || "emulator-5554";
 const PKG = "app.astranavi.station";
 

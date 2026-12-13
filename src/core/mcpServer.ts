@@ -35,6 +35,8 @@ import {
   buildHardenedHttpServerOptions,
   disableSocketTimeoutForSse,
   extractBearerToken,
+  hearOutBytesFor,
+  hearOutRequestBody,
   isMemoryInAccessScope,
   normalizeClientIp,
   normalizeMemoryAccessScope,
@@ -1976,8 +1978,10 @@ export class McpServer {
         if (total > this.maxBodyBytes) {
           done = true;
           cleanup();
-          req.pause();
-          resolveBody({ ok: false, status: 413, error: "Payload too large" });
+          // The rest is read and dropped first, so the client can read the 413 (see the helper).
+          void hearOutRequestBody(req, hearOutBytesFor(this.maxBodyBytes)).then(() =>
+            resolveBody({ ok: false, status: 413, error: "Payload too large" }),
+          );
           return;
         }
         chunks.push(chunk);

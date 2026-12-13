@@ -85,9 +85,9 @@ afterEach(() => {
 
 describe("reading KDE Connect's list of devices", () => {
   it("reads id and name from each line", () => {
-    expect(parsePhoneLines(`${PIXEL} Pixel 8\n${TABLET} Brandon's Tablet\n`)).toEqual([
+    expect(parsePhoneLines(`${PIXEL} Pixel 8\n${TABLET} Sam's Tablet\n`)).toEqual([
       { id: PIXEL, name: "Pixel 8" },
-      { id: TABLET, name: "Brandon's Tablet" },
+      { id: TABLET, name: "Sam's Tablet" },
     ]);
   });
 
