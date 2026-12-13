@@ -759,11 +759,23 @@ describe.skipIf(!shouldRunPrivateBus())(
         ].join("; ");
       };
 
-      // 1. Wait until KWin actually moves Astra's stage window onto Kate's title bar (y = 540 - 430 + 32 = 142).
+      // 1. Wait until KWin actually moves Astra's stage window onto Kate's title bar (y = 540 - 430 + 32 = 142),
+      // and until she has finished getting there. When perching turns on she may jump straight there or glide
+      // (she glides when the start-up events reach her in different milliseconds, as on a busy runner). Her glide
+      // moves x and y on one spring, and x has farther to go (2260 -> 868 against 960 -> 142), so y reaches the
+      // bar while x is still 3-4 px short. Step 3 measures the drag from the x read here.
       await waitFor(
-        () =>
-          controller.getStatus().state === "perched" &&
-          Math.abs(stageWin().y - (540 - 430 + 32)) <= 2,
+        () => {
+          const target = controller.getTelemetry().targetRect;
+          const stage = stageWin();
+          return (
+            controller.getStatus().state === "perched" &&
+            Math.abs(stage.y - (540 - 430 + 32)) <= 2 &&
+            target !== null &&
+            stage.x === target.x &&
+            stage.y === target.y
+          );
+        },
         4000,
         "initial KWin Wayland perch on Kate",
         kwinState,
