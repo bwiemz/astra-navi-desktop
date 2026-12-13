@@ -993,7 +993,11 @@ export function createAgencyMissionHandlers(
           ...(typeof params["allow"] === "boolean" ? { allow: params["allow"] } : {}),
           ...(typeof params["option"] === "string" ? { option: params["option"] } : {}),
         };
-        return missionInbox.act(req, { source: "cli" });
+        // Who asked, for the record: a client on this computer is a voice, the desktop or the
+        // command line. A phone or a mission never comes through here.
+        const asked = params["source"];
+        const source = asked === "voice" || asked === "desktop" ? asked : "cli";
+        return missionInbox.act(req, { source });
       },
       "approval.pending": () => ({
         cards: deps.getApprovalDesk()?.allCards() ?? [],
