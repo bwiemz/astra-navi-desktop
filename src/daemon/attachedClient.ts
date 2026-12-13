@@ -40,6 +40,8 @@ export interface AttachedDaemonHealth {
   safeMode: boolean;
   offline: unknown;
   subsystems: Record<string, { ok: boolean; detail?: string }>;
+  /** True while her data is locked (absent from daemons older than this field). */
+  locked?: boolean;
 }
 
 export interface AttachedPresenceSnapshot {
@@ -138,6 +140,11 @@ export interface AttachOrStartDaemonOptions<
   /** Delay between attach retries in milliseconds. */
   raceRetryDelayMs?: number;
   /**
+   * How long attaching waits for a daemon that answers but has not finished starting (its
+   * socket opens a few steps before `start()` completes). Default 5000 ms.
+   */
+  notReadyWaitMs?: number;
+  /**
    * Called when `daemon.hello` detects a protocol/app-version/build-hash mismatch (e.g.
    * after an app upgrade). Return `"reconnect"` to retry attaching to a freshly restarted
    * service daemon, `"restart"` to wait for shutdown or boot the new embedded daemon, or
@@ -153,6 +160,26 @@ export interface AttachOrStartDaemonOptions<
 }
 
 const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** How long attaching waits, by default, for a daemon that answers but has not finished starting. */
+const DEFAULT_NOT_READY_WAIT_MS = 5_000;
+/** The first pause before asking a starting daemon again; it doubles up to the cap below. */
+const NOT_READY_FIRST_PAUSE_MS = 25;
+const NOT_READY_MAX_PAUSE_MS = 250;
+
+/**
+ * The daemon answered `health` but is not ready: still starting (its socket opens a few steps
+ * before `start()` finishes), stopping, or, with `locked`, waiting for its data to be unlocked.
+ */
+export class DaemonNotReadyError extends Error {
+  readonly locked: boolean;
+
+  constructor(message: string, locked: boolean, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "DaemonNotReadyError";
+    this.locked = locked;
+  }
+}
 
 /**
  * Returns true when `daemon.start()` failed because another `AstraDaemon` is already bound
@@ -358,8 +385,19 @@ export class AttachedDaemonClient {
       }
 
       const rawHealth = await this.ipc.call<unknown>("health");
-      if (!isValidHealthPayload(rawHealth) || !rawHealth.ok) {
+      if (!isValidHealthPayload(rawHealth)) {
         throw new Error("AstraDaemon responded to health check without healthy status.");
+      }
+      if (!rawHealth.ok) {
+        throw rawHealth.locked === true
+          ? new DaemonNotReadyError(
+              "AstraDaemon is running, but her data is locked. Unlock it (auth.unlockWithPassphrase), then try again.",
+              true,
+            )
+          : new DaemonNotReadyError(
+              "AstraDaemon responded to health check without healthy status: it is not ready yet (still starting, or shutting down).",
+              false,
+            );
       }
       this.cachedHealth = rawHealth;
 
@@ -707,16 +745,53 @@ export class AttachedDaemonClient {
   }
 }
 
+/**
+ * Paces asking again while a daemon answers that it is not ready (and not because its data is
+ * locked, which does not pass by itself): growing pauses until `waitMs` from now have passed.
+ * The returned function pauses and resolves true when it is worth asking again, else false.
+ */
+function notReadyPacer(waitMs: number): (error: unknown) => Promise<boolean> {
+  const deadline = Date.now() + Math.max(0, waitMs);
+  let pauseMs = NOT_READY_FIRST_PAUSE_MS;
+  return async (error) => {
+    if (!(error instanceof DaemonNotReadyError) || error.locked) return false;
+    const left = deadline - Date.now();
+    if (left <= 0) return false;
+    await pause(Math.min(pauseMs, left));
+    pauseMs = Math.min(pauseMs * 2, NOT_READY_MAX_PAUSE_MS);
+    return true;
+  };
+}
+
+/** What attaching says once a daemon has answered "not ready" for all of `waitMs`. */
+function notReadyAfterWait(waitMs: number, last: DaemonNotReadyError): DaemonNotReadyError {
+  const waited = Number((Math.max(0, waitMs) / 1000).toFixed(1));
+  return new DaemonNotReadyError(
+    `AstraDaemon is listening but has not become ready after ${waited} s (it may still be starting, or shutting down). Try again in a moment, or restart it if this keeps happening.`,
+    false,
+    { cause: last },
+  );
+}
+
+/**
+ * Attaches to the daemon on the socket, if one is listening. Two waits, each bounded: a token
+ * that looks stale is retried `retries` times in all, and a daemon that answers but is not ready
+ * is asked again, with growing pauses, until `notReadyWaitMs` have passed.
+ * Anything else (wrong owner, refused, locked data) fails at once.
+ */
 async function tryAttachWithTokenRetries(
   clientOptions: AttachedDaemonClientOptions,
   retries: number,
   retryDelayMs: number,
+  notReadyWaitMs: number,
 ): Promise<
   | { state: "attached"; client: AttachedDaemonClient; health: AttachedDaemonHealth }
   | { state: "not-running" }
 > {
   const attempts = Math.max(1, retries);
-  for (let attempt = 0; attempt < attempts; attempt += 1) {
+  const askAgainIfNotReady = notReadyPacer(notReadyWaitMs);
+  let tokenAttempts = 0;
+  for (;;) {
     const client = new AttachedDaemonClient(clientOptions);
     try {
       const health = await client.connectAndVerify();
@@ -726,14 +801,18 @@ async function tryAttachWithTokenRetries(
       if (error instanceof DaemonNotRunningError) {
         return { state: "not-running" };
       }
-      if (isTransientAttachTokenError(error) && attempt + 1 < attempts) {
+      if (await askAgainIfNotReady(error)) continue;
+      if (error instanceof DaemonNotReadyError && !error.locked) {
+        throw notReadyAfterWait(notReadyWaitMs, error);
+      }
+      tokenAttempts += 1;
+      if (isTransientAttachTokenError(error) && tokenAttempts < attempts) {
         await pause(retryDelayMs);
         continue;
       }
       throw error;
     }
   }
-  return { state: "not-running" };
 }
 
 /**
@@ -755,6 +834,7 @@ export async function attachOrStartDaemon<
     createEmbeddedDaemon,
     raceRetries = 6,
     raceRetryDelayMs = 80,
+    notReadyWaitMs = DEFAULT_NOT_READY_WAIT_MS,
     onVersionMismatch,
     versionMismatchRetries = 3,
     versionMismatchRetryDelayMs = 150,
@@ -767,7 +847,7 @@ export async function attachOrStartDaemon<
     | { state: "not-running" };
 
   try {
-    probe = await tryAttachWithTokenRetries(clientOptions, 3, raceRetryDelayMs);
+    probe = await tryAttachWithTokenRetries(clientOptions, 3, raceRetryDelayMs, notReadyWaitMs);
   } catch (probeError) {
     if (!(probeError instanceof DaemonVersionMismatchError) || !onVersionMismatch) {
       throw probeError;
@@ -785,7 +865,13 @@ export async function attachOrStartDaemon<
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       if (attempt > 0) await pause(versionMismatchRetryDelayMs);
       try {
-        const next = await tryAttachWithTokenRetries(clientOptions, 2, raceRetryDelayMs);
+        // A service daemon restarted for the new version is in its own startup window here.
+        const next = await tryAttachWithTokenRetries(
+          clientOptions,
+          2,
+          raceRetryDelayMs,
+          notReadyWaitMs,
+        );
         if (next.state === "attached") {
           recovered = next;
           break;
@@ -841,8 +927,11 @@ export async function attachOrStartDaemon<
     await embedded.stop().catch(() => undefined);
 
     // Step 3: Lost a simultaneous bind race — attach to the daemon that won the socket/pipe.
+    // Having just bound it, the winner is still starting: its "not ready" answers are waited
+    // out (bounded) without spending the race retries, which cover everything else.
     let lastAttachError: unknown = startError;
-    for (let attempt = 0; attempt < Math.max(1, raceRetries); attempt += 1) {
+    const askAgainIfNotReady = notReadyPacer(notReadyWaitMs);
+    for (let attempt = 0; attempt < Math.max(1, raceRetries);) {
       const client = new AttachedDaemonClient(clientOptions);
       try {
         const health = await client.connectAndVerify();
@@ -858,7 +947,14 @@ export async function attachOrStartDaemon<
       } catch (attachErr) {
         lastAttachError = attachErr;
         await client.detach().catch(() => undefined);
-        if (attempt + 1 < raceRetries) {
+        if (await askAgainIfNotReady(attachErr)) continue;
+        // Past the wait, or locked (which does not pass by itself): more retries will not help.
+        if (attachErr instanceof DaemonNotReadyError) {
+          if (!attachErr.locked) lastAttachError = notReadyAfterWait(notReadyWaitMs, attachErr);
+          break;
+        }
+        attempt += 1;
+        if (attempt < raceRetries) {
           await pause(raceRetryDelayMs);
         }
       }
