@@ -759,6 +759,52 @@ describe("BuildWatchSupervisor", () => {
     expect(h.raise.mock.calls[0]?.[0].text).toMatch(/failed/);
   });
 
+  describe("a failure in the last 15 minutes of a deadline", () => {
+    async function failInWindow(moment: TellMoment, showNotice?: Mock<(text: string) => void>) {
+      const at17 = new Date(2026, 11, 11, 17, 0).getTime();
+      const h = await harness({
+        now: at17,
+        moment,
+        ...(showNotice ? { deps: { showNotice } } : {}),
+      });
+      const orbit = await makeProject(h.root, "Orbit");
+      await h.sup.start();
+      await startWatching(h, orbit, { until: "18:00" });
+      h.time.now = new Date(2026, 11, 11, 17, 50).getTime();
+      h.deliver(
+        orbit,
+        await editorEvent(
+          orbit,
+          "Orbit.log",
+          editorLog("09.00.10", "failed", orbit.projectDir),
+          h.time.now,
+        ),
+      );
+      return h;
+    }
+
+    it("in a game is an overlay notice, not voice", async () => {
+      const showNotice = vi.fn<(text: string) => void>();
+      const h = await failInWindow("game", showNotice);
+      await vi.waitFor(() => expect(showNotice).toHaveBeenCalledTimes(1));
+      expect(showNotice.mock.calls[0]?.[0]).toMatch(/Orbit.*failed|failed.*Orbit/s);
+      expect(h.raise).not.toHaveBeenCalled();
+      await vi.waitFor(() => expect(h.setNextDecision).toHaveBeenCalledTimes(1));
+    });
+
+    it("in a game with no notice to show is raised instead", async () => {
+      const h = await failInWindow("game");
+      await vi.waitFor(() => expect(h.raise).toHaveBeenCalledTimes(1));
+    });
+
+    it("while free is raised, and shows no notice", async () => {
+      const showNotice = vi.fn<(text: string) => void>();
+      const h = await failInWindow("free", showNotice);
+      await vi.waitFor(() => expect(h.raise).toHaveBeenCalledTimes(1));
+      expect(showNotice).not.toHaveBeenCalled();
+    });
+  });
+
   it("refuses an unclear until and records nothing", async () => {
     const h = await harness();
     const orbit = await makeProject(h.root, "Orbit");

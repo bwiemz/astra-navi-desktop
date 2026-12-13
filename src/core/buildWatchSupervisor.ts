@@ -55,8 +55,13 @@ export interface BuildWatchSupervisorDeps {
   raise(event: ShipEvent): boolean;
   holdInDigest(item: AttentionItem): void;
   noteBuildResult(lineage: BuildLineage, id: string): void;
-  /** Idle at the desk or talking to her, and not on do-not-disturb, in a game or in deep focus. */
+  /**
+   * What the person is doing now: "free" (idle at the desk or talking to her), "busy" (on
+   * do-not-disturb or in deep focus), "game" or "away". Fails closed to "busy".
+   */
   moment(): TellMoment;
+  /** Shows a line on screen without speaking. A deadline break-through in a game uses it. */
+  showNotice?(text: string): void;
   inbox?: {
     upsertTask(input: UpsertInboxTaskInput): Promise<unknown>;
     setNextDecision(input: SetNextDecisionInput): Promise<unknown>;
@@ -679,7 +684,7 @@ export class BuildWatchSupervisor {
           break;
         }
         case "tell":
-          this.tell(effect.tell, label);
+          this.tell(effect.tell, label, effect.breakThrough === true && options.moment === "game");
           if (effect.tell.reason === "failure") inbox.decision = effect.tell.text;
           break;
         case "status":
@@ -700,8 +705,16 @@ export class BuildWatchSupervisor {
     if (inbox.changed || inbox.decision !== undefined) await this.syncInbox(id, inbox);
   }
 
-  private tell(tell: PendingTell, label: string): void {
+  private tell(tell: PendingTell, label: string, asNotice = false): void {
     const lineage = tell.lineage ? { ...tell.lineage, label } : undefined;
+    const showNotice = this.deps.showNotice;
+    if (asNotice && showNotice) {
+      // In a game a voice would talk over it: the line goes on screen, and the card is in the inbox.
+      this.safely("show a build result", () => {
+        showNotice.call(this.deps, tell.text);
+      });
+      return;
+    }
     this.safely("tell a build result", () => {
       const told = this.deps.raise({
         kind: "mission",

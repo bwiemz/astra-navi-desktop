@@ -264,7 +264,7 @@ describe("build watches in the daemon", () => {
     expect(raise).toHaveBeenCalledTimes(1);
   });
 
-  it("a failure in the last 15 minutes before the deadline is told even in a game", async () => {
+  it("a failure in the last 15 minutes before the deadline is shown on screen in a game, not spoken", async () => {
     const root = await tempDir();
     const daemon = makeDaemon(root);
     await daemon.start();
@@ -272,6 +272,10 @@ describe("build watches in the daemon", () => {
     const arbiter = initiative?.attentionArbiter;
     if (!initiative || !arbiter) throw new Error("expected the initiative and its arbiter");
     const raise = vi.spyOn(initiative, "raise").mockReturnValue(true);
+    // The daemon's own on-screen notice (private), reached through the handler's dep.
+    const showNotice = vi
+      .spyOn(daemon as unknown as { showNotice(text: string): void }, "showNotice")
+      .mockImplementation(() => undefined);
     vi.spyOn(arbiter, "currentState").mockReturnValue("gaming");
     const subject = await makeProject(root, "Orbit");
     const started = await daemon.getBuildWatch()?.watch({ subject, until: untilIn(10) });
@@ -279,7 +283,9 @@ describe("build watches in the daemon", () => {
 
     await failBuild(subject);
     await daemon.getBuildWatch()?.tick();
-    expect(raise).toHaveBeenCalledTimes(1);
+    expect(showNotice).toHaveBeenCalledTimes(1);
+    expect(showNotice.mock.calls[0]?.[0]).toMatch(/failed/);
+    expect(raise).not.toHaveBeenCalled();
   });
 
   it("watches resume after the daemon restarts", async () => {

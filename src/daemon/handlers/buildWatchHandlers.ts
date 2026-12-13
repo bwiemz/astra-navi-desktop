@@ -44,6 +44,8 @@ export interface BuildWatchHandlerDeps {
   getWorkspace: () => string;
   /** The folders the IDE has open, where "the build" may be. */
   getIdeBridgeServer: () => Pick<IdeBridgeServer, "listWorkspaces"> | null;
+  /** Shows a line on screen without speaking, for a deadline break-through in a game. */
+  showNotice?: (text: string) => void;
   overrides?: BuildWatchOverrides;
 }
 
@@ -102,6 +104,7 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlerDeps): BuildWatc
       holdInDigest: (item) => arbiter?.holdInDigest(item),
       noteBuildResult: (lineage, id) => arbiter?.noteBuildResult(lineage, id),
       moment,
+      ...(deps.showNotice ? { showNotice: deps.showNotice } : {}),
       inbox: inbox && {
         upsertTask: (input) => inbox.upsertTask(input),
         setNextDecision: (input) => inbox.setNextDecision(input),
