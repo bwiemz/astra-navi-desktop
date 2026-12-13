@@ -566,6 +566,8 @@ export interface Presence {
   activeGrants?: number;
   /** True when the active conversation context carries untrusted screen/outside text (`T-1`). */
   contextTainted?: boolean;
+  /** True when the window's brain runs in her daemon, which the desktop is attached to. */
+  attached?: boolean;
   senses: Senses;
 }
 

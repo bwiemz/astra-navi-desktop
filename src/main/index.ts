@@ -2317,6 +2317,7 @@ function sendPresence(): void {
     activeJobs,
     activeGrants,
     contextTainted,
+    attached: attachedMode,
     senses: {
       watching: attachedMode ? (attachedPresence?.watching ?? config.value.sight.watch) : config.value.sight.watch,
       hearingPc: attachedMode ? (attachedPresence?.hearingPc ?? config.value.hearing.pcAudio) : config.value.hearing.pcAudio,

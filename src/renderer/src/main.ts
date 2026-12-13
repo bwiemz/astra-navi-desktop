@@ -48,6 +48,7 @@ import {
   mayAnswer,
   saidCaption,
   scrollHint,
+  settleWaiting,
   stepAnswer,
   stepAnswered,
   stepAsked,
@@ -209,6 +210,10 @@ let stage: Stage | null = null;
 let replyText = "";
 let renderQueued = false;
 let busy = false;
+/** Her work waits for his words (8B-1): since when, and whether her brain runs in her daemon. */
+let held = false;
+let heldSince = 0;
+let attachedToDaemon = false;
 let notice = "";
 let faceResetTimer: number | undefined;
 const permissionQueue: PermissionRequest[] = [];
@@ -419,6 +424,7 @@ function updateStatusPill(): void {
     asleepFor,
     quietMode,
     quietLabel: "Quiet for 1h",
+    held,
   });
   statusPill.dataset["kind"] = pill.kind;
   statusPillLabel.textContent = pill.label;
@@ -845,11 +851,23 @@ interface LogEntry {
   steps: Step[];
   caution: string | null;
   isError: boolean;
+  /** Names her reply, as her brain and voice do, so a reply not read aloud can be marked. */
+  replyId?: string;
 }
 
 /** Things said to her that she has not started answering yet. */
 const saidWaiting: SaidWaiting = { here: [], away: [] };
-let entryInProgress: { at: number; said: string | null; origin: Origin } | null = null;
+let entryInProgress: {
+  at: number;
+  said: string | null;
+  origin: Origin;
+  replyId?: string;
+} | null = null;
+/** An edit cut her answer off: its entry is made when the edit's turn starts, as no idle comes. */
+let editCutIn = false;
+/** Replies whose speech was dropped before its end, newest last, kept for entries not drawn yet. */
+const unspokenReplies = new Set<string>();
+const MAX_UNSPOKEN_REPLIES = 50;
 let entriesShown = 0;
 /** The day of the newest exchange in the list, as a calendar day and never as a label. */
 let lastDayKey = "";
@@ -1010,6 +1028,10 @@ function entryElements(entry: LogEntry): HTMLLIElement[] {
       note.textContent = entry.caution;
       her.append(note);
     }
+    if (entry.replyId !== undefined) {
+      her.dataset["replyId"] = entry.replyId;
+      if (unspokenReplies.has(entry.replyId)) her.append(notReadAloudMark());
+    }
     const meta = document.createElement("div");
     meta.className = "log-meta";
     const time = document.createElement("time");
@@ -1029,6 +1051,27 @@ function entryElements(entry: LogEntry): HTMLLIElement[] {
     items.push(her);
   }
   return items;
+}
+
+function notReadAloudMark(): HTMLParagraphElement {
+  const mark = document.createElement("p");
+  mark.className = "not-read-aloud";
+  mark.textContent = "Not read aloud";
+  return mark;
+}
+
+/** Her speech for a reply was dropped before its end: its entry says so, under the reply, once. */
+function markNotReadAloud(replyId: string): void {
+  unspokenReplies.add(replyId);
+  for (const oldest of unspokenReplies) {
+    if (unspokenReplies.size <= MAX_UNSPOKEN_REPLIES) break;
+    unspokenReplies.delete(oldest);
+  }
+  const her = [...logList.querySelectorAll<HTMLElement>(".log-her")].find(
+    (element) => element.dataset["replyId"] === replyId,
+  );
+  if (!her || her.querySelector(":scope > .not-read-aloud")) return;
+  her.insertBefore(notReadAloudMark(), her.querySelector(":scope > .log-meta"));
 }
 
 function attachLatestTurnActions(nodes: HTMLLIElement[]): void {
@@ -1228,6 +1271,7 @@ function finishEntry(): void {
     steps: settled,
     caution: cautionText,
     isError: reply.classList.contains("is-error"),
+    replyId: started.replyId,
   });
   liveIsLogged = true;
 }
@@ -1803,6 +1847,7 @@ function onPresence(presence: Presence): void {
   if (presence.contextTainted !== undefined) {
     setContextTainted(presence.contextTainted);
   }
+  attachedToDaemon = presence.attached === true;
   senses = presence.senses;
   liveSubtitlesActive = presence.senses.liveSubtitles === true;
   voice.setHotplugBlockedState({ handsOff: presence.senses.handsOff });
@@ -1826,6 +1871,8 @@ function onBrainEvent(event: BrainEvent): void {
       busy = event.state === "thinking";
       stage?.setThinking(busy && replyText === "");
       if (event.state === "thinking") {
+        if (editCutIn) finishEntry();
+        editCutIn = false;
         lastProactiveReplyAt = event.initiated ? Date.now() : null;
         toolStepsThisTurn = false;
         stage?.resetSpeechChoreography?.();
@@ -1834,13 +1881,19 @@ function onBrainEvent(event: BrainEvent): void {
         window.clearTimeout(faceResetTimer);
         // What was said to her is matched to this reply: from the PC or from another device,
         // each from its own list. A thing she brings up herself has none.
-        entryInProgress = { at: Date.now(), ...takeSaid(saidWaiting, event, Date.now()) };
+        entryInProgress = {
+          at: Date.now(),
+          ...takeSaid(saidWaiting, event, Date.now()),
+          replyId: event.reply,
+        };
         replyAloud.textContent = "";
         setReply("");
         clearSteps();
         if (logOpen) setHeard(heardLine(entryInProgress.said, entryInProgress.origin));
         setActivity("Thinking");
       } else {
+        held = false;
+        editCutIn = false;
         toolStepsThisTurn = false;
         stage?.resetSpeechChoreography?.();
         setActivity(null);
@@ -1934,7 +1987,13 @@ function onBrainEvent(event: BrainEvent): void {
       const [resolved] = index === -1 ? [] : permissionQueue.splice(index, 1);
       if (resolved) {
         // How it ended is her brain's word; what was pressed here only tells a no from silence.
-        stepAnswered(steps, resolved.id, event.allowed, answeredPermissions.get(resolved.id));
+        stepAnswered(
+          steps,
+          resolved.id,
+          event.allowed,
+          answeredPermissions.get(resolved.id),
+          event.reason,
+        );
         answeredPermissions.delete(resolved.id);
         stepsChanged();
       }
@@ -1942,6 +2001,17 @@ function onBrainEvent(event: BrainEvent): void {
       showNextPermission();
       break;
     }
+    case "hold":
+      if (event.state === "held") {
+        held = true;
+        heldSince = Date.now();
+      } else {
+        held = false;
+        settleWaiting(saidWaiting, event.how, heldSince, attachedToDaemon);
+        if (event.how === "edit") editCutIn = true;
+      }
+      updateStatusPill();
+      break;
     case "caution":
       caution.textContent = event.message;
       caution.hidden = false;
@@ -2072,6 +2142,9 @@ function onVoiceEvent(event: VoiceEvent): void {
       voice.stopPlayback();
       stage?.clearVisemes?.();
       stage?.setWhisperPeek?.(false);
+      break;
+    case "unspoken":
+      markNotReadAloud(event.reply);
       break;
     case "error":
       setReply(event.message, true);

@@ -18,7 +18,9 @@ import {
   worthLogging,
   Latest,
   type LogItemKind,
+  computeStatusPill,
   dropWaiting,
+  settleWaiting,
   trimOldest,
 } from "../src/renderer/src/conversation.ts";
 
@@ -147,6 +149,19 @@ describe("how a question is shown to have ended", () => {
     expect(shown(steps)).toEqual([
       ["Run this command", "You said no"],
       ["Save this file", "Not answered"],
+    ]);
+  });
+
+  it("a step denied because he spoke over it reads Not approved: you spoke over the question", () => {
+    const steps: Step[] = [];
+    stepAsked(steps, "q1", "Run this command?");
+    stepAsked(steps, "q2", "Save this file?");
+    stepAnswered(steps, "q1", false, undefined, "spoke-over");
+    // Her brain's word on how it ended goes before a press in the window.
+    stepAnswered(steps, "q2", false, "deny", "spoke-over");
+    expect(shown(steps)).toEqual([
+      ["Run this command", "Not approved: you spoke over the question"],
+      ["Save this file", "Not approved: you spoke over the question"],
     ]);
   });
 });
@@ -486,6 +501,96 @@ describe("what stops waiting for an answer when her reply is stopped", () => {
     const lists: SaidWaiting = { here: [], away: [] };
     dropWaiting(lists, 7);
     expect(lists).toEqual({ here: [], away: [] });
+  });
+});
+
+describe("what is waiting when a pause for his words ends", () => {
+  const HELD_AT = Date.parse("2026-12-13T12:00:00");
+
+  /** Typed before the pause, from the phone before it, and his words during it, here and away. */
+  function lists(): SaidWaiting {
+    return {
+      here: [
+        { text: "typed before", at: HELD_AT - 5000, typed: 1 },
+        { text: "his words", at: HELD_AT + 800 },
+      ],
+      away: [
+        { text: "phone before", at: HELD_AT - 3000, from: "Pixel" },
+        { text: "phone during", at: HELD_AT, from: "Pixel" },
+      ],
+    };
+  }
+
+  it("settleWaiting drops the consumed work phrase on words and keeps only the edit on edit", () => {
+    // "Keep working" was for the held work, not a message: no reply will answer it.
+    const words = lists();
+    settleWaiting(words, "words", HELD_AT);
+    expect(words.here.map((said) => said.text)).toEqual(["typed before"]);
+    expect(words.away.map((said) => said.text)).toEqual(["phone before"]);
+
+    // Her brain dropped what was queued before the pause; his words are the next turn.
+    const edit = lists();
+    settleWaiting(edit, "edit", HELD_AT);
+    expect(edit.here.map((said) => said.text)).toEqual(["his words"]);
+    expect(edit.away.map((said) => said.text)).toEqual(["phone during"]);
+    expect(takeSaid(edit, { initiated: false }, HELD_AT + 1000).said).toBe("his words");
+  });
+
+  it("changes nothing on an edit while attached, nor on any other ending", () => {
+    // Attached, her daemon keeps the messages queued before the pause, so their captions stay.
+    const attached = lists();
+    settleWaiting(attached, "edit", HELD_AT, true);
+    expect(attached).toEqual(lists());
+
+    for (const how of [
+      "no-words",
+      "not-for-her",
+      "answered-here",
+      "limit",
+      "cap",
+      "link-closed",
+      "aborted",
+      "turn-ended",
+    ] as const) {
+      const other = lists();
+      settleWaiting(other, how, HELD_AT);
+      expect(other, how).toEqual(lists());
+    }
+  });
+});
+
+describe("the status pill while her work waits for his words", () => {
+  const BASE = {
+    handsOff: false,
+    busy: true,
+    activityLabel: null,
+    voiceState: "hearing",
+    activeJobs: 0,
+    asleep: false,
+    asleepFor: null,
+  } as const;
+
+  it("the pill shows Paused, listening while held, over thinking and listening", () => {
+    expect(computeStatusPill({ ...BASE, held: true })).toEqual({
+      kind: "listening",
+      label: "Paused, listening",
+      showStop: true,
+    });
+  });
+
+  it("after release the pill shows Thinking", () => {
+    expect(computeStatusPill({ ...BASE, held: false })).toEqual({
+      kind: "thinking",
+      label: "Thinking",
+      showStop: true,
+    });
+  });
+
+  it("hands off still outranks held", () => {
+    expect(computeStatusPill({ ...BASE, handsOff: true, held: true })).toMatchObject({
+      kind: "hands-off",
+      label: "Hands Off",
+    });
   });
 });
 
