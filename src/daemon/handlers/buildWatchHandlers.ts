@@ -1,5 +1,6 @@
 import { homedir } from "node:os";
 import { dirname } from "node:path";
+import type { TellMoment } from "../../core/buildWatchPolicy.ts";
 import {
   BuildWatchSupervisor,
   type BuildWatchSupervisorDeps,
@@ -77,14 +78,15 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlerDeps): BuildWatc
       localAppData: process.env["LOCALAPPDATA"],
     });
 
-  const interruptible = (): boolean => {
+  const moment = (): TellMoment => {
     const initiative = deps.getInitiative();
-    const state = initiative?.attentionArbiter?.currentState() ?? null;
-    return (
-      initiative !== null &&
-      (state === null || state === "idle_at_desk" || state === "conversational") &&
-      !initiative.holding
-    );
+    if (initiative === null) return "busy";
+    const state = initiative.attentionArbiter?.currentState() ?? null;
+    if (state === "gaming") return "game";
+    if (initiative.holding) return "busy";
+    if (state === "away_from_desk") return "away";
+    if (state === "deep_focus") return "busy";
+    return "free";
   };
 
   async function start(): Promise<void> {
@@ -99,7 +101,7 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlerDeps): BuildWatc
       raise: (event) => initiative?.raise(event) ?? false,
       holdInDigest: (item) => arbiter?.holdInDigest(item),
       noteBuildResult: (lineage, id) => arbiter?.noteBuildResult(lineage, id),
-      interruptible,
+      moment,
       inbox: inbox && {
         upsertTask: (input) => inbox.upsertTask(input),
         setNextDecision: (input) => inbox.setNextDecision(input),

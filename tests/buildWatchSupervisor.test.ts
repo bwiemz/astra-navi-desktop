@@ -16,6 +16,7 @@ import {
   BuildWatchSupervisor,
   type BuildWatchSupervisorDeps,
 } from "../src/core/buildWatchSupervisor.ts";
+import type { TellMoment } from "../src/core/buildWatchPolicy.ts";
 import { CommitmentLedger, type CommitmentSubject } from "../src/core/commitments.ts";
 import type { ShipEvent } from "../src/core/initiative.ts";
 import type { SetNextDecisionInput, UpsertInboxTaskInput } from "../src/core/missionInbox.ts";
@@ -98,7 +99,7 @@ interface Harness {
   ledger: CommitmentLedger;
   sup: BuildWatchSupervisor;
   time: { now: number };
-  attention: { interruptible: boolean };
+  attention: { moment: TellMoment };
   raise: Mock<(event: ShipEvent) => boolean>;
   holdInDigest: Mock<(item: AttentionItem) => void>;
   noteBuildResult: Mock<(lineage: BuildLineage, id: string) => void>;
@@ -117,7 +118,7 @@ async function harness(
     now?: number;
     ubtFolder?: boolean;
     ubtApproved?: boolean;
-    interruptible?: boolean;
+    moment?: TellMoment;
     deps?: Partial<BuildWatchSupervisorDeps>;
   } = {},
 ): Promise<Harness> {
@@ -127,7 +128,7 @@ async function harness(
   if (options.ubtFolder !== false) await mkdir(ubtDir, { recursive: true });
   const ubtLog = join(ubtDir, "Log.txt");
   const time = { now: options.now ?? T0 };
-  const attention = { interruptible: options.interruptible ?? true };
+  const attention = { moment: options.moment ?? "free" };
   const ledger = new CommitmentLedger({ file: ledgerFile, now: () => new Date(time.now) });
   if (options.ubtApproved) await ledger.approveUbtLog();
   const editors: FakeEditor[] = [];
@@ -145,7 +146,7 @@ async function harness(
     raise,
     holdInDigest,
     noteBuildResult,
-    interruptible: () => attention.interruptible,
+    moment: () => attention.moment,
     inbox: { upsertTask, setNextDecision, clearTaskDecision },
     publishInbox,
     ubtLogPaths: () => [ubtLog],
@@ -341,7 +342,7 @@ describe("BuildWatchSupervisor", () => {
       ),
     );
 
-    h.attention.interruptible = false;
+    h.attention.moment = "busy";
     h.time.now = T0 + 1_000;
     await h.sup.tick();
     expect(h.raise).not.toHaveBeenCalled();
@@ -350,7 +351,7 @@ describe("BuildWatchSupervisor", () => {
       expect.objectContaining({ taskId: `watch:${id}`, status: "waiting_decision" }),
     );
 
-    h.attention.interruptible = true;
+    h.attention.moment = "free";
     await h.sup.tick();
     await h.sup.tick();
     expect(h.raise).toHaveBeenCalledTimes(1);
@@ -389,7 +390,7 @@ describe("BuildWatchSupervisor", () => {
   });
 
   it("never tells a failure fixed while you were busy", async () => {
-    const h = await harness({ interruptible: false });
+    const h = await harness({ moment: "busy" });
     const orbit = await makeProject(h.root, "Orbit");
     await h.sup.start();
     const id = await startWatching(h, orbit);
@@ -417,7 +418,7 @@ describe("BuildWatchSupervisor", () => {
     );
     h.time.now = T0 + 3_000;
     await h.sup.tick();
-    h.attention.interruptible = true;
+    h.attention.moment = "free";
     await h.sup.tick();
 
     expect(h.raise).not.toHaveBeenCalled();
@@ -717,7 +718,7 @@ describe("BuildWatchSupervisor", () => {
 
   it('a watch given "until 18:00" ends at 18:00 with the end line, told when free', async () => {
     const at17 = new Date(2026, 11, 11, 17, 0).getTime();
-    const h = await harness({ now: at17, interruptible: true });
+    const h = await harness({ now: at17, moment: "free" });
     const orbit = await makeProject(h.root, "Orbit");
     await h.sup.start();
     const id = await startWatching(h, orbit, { until: "18:00" });
@@ -736,6 +737,26 @@ describe("BuildWatchSupervisor", () => {
     expect(h.raise).toHaveBeenCalledTimes(1);
     expect(h.raise.mock.calls[0]?.[0].text).toMatch(/stopped watching/);
     expect(h.ledger.get(id)).toMatchObject({ status: "ended", endReason: "deadline" });
+  });
+
+  it("a failure 10 minutes before the deadline is told without waiting for the next tick", async () => {
+    const at17 = new Date(2026, 11, 11, 17, 0).getTime();
+    const h = await harness({ now: at17 });
+    const orbit = await makeProject(h.root, "Orbit");
+    await h.sup.start();
+    await startWatching(h, orbit, { until: "18:00" });
+    h.time.now = new Date(2026, 11, 11, 17, 50).getTime();
+    h.deliver(
+      orbit,
+      await editorEvent(
+        orbit,
+        "Orbit.log",
+        editorLog("09.00.10", "failed", orbit.projectDir),
+        h.time.now,
+      ),
+    );
+    await vi.waitFor(() => expect(h.raise).toHaveBeenCalledTimes(1));
+    expect(h.raise.mock.calls[0]?.[0].text).toMatch(/failed/);
   });
 
   it("refuses an unclear until and records nothing", async () => {
@@ -802,7 +823,7 @@ describe("BuildWatchSupervisor", () => {
 
   it("an overdue watch's end is read out with the digest even when a failure stands", async () => {
     const root = await tempRoot();
-    const before = await harness({ root, interruptible: false });
+    const before = await harness({ root, moment: "busy" });
     const comet = await makeProject(root, "Comet");
     await before.sup.start();
     const id = await startWatching(before, comet, new Date(T0 + HOUR));
@@ -898,7 +919,7 @@ describe("BuildWatchSupervisor", () => {
 
   it("a fix while she was off means a failure held from before is never told", async () => {
     const root = await tempRoot();
-    const before = await harness({ root, interruptible: false, ubtApproved: true });
+    const before = await harness({ root, moment: "busy", ubtApproved: true });
     const orbit = await makeProject(root, "Orbit");
     await before.sup.start();
     const id = await startWatching(before, orbit);
@@ -1142,7 +1163,7 @@ describe("BuildWatchSupervisor", () => {
   });
 
   it("Stop in the inbox cancels the watch", async () => {
-    const h = await harness({ interruptible: false });
+    const h = await harness({ moment: "busy" });
     const orbit = await makeProject(h.root, "Orbit");
     await h.sup.start();
     const id = await startWatching(h, orbit);
@@ -1167,7 +1188,7 @@ describe("BuildWatchSupervisor", () => {
       expect.objectContaining({ taskId: `watch:${id}`, status: "stopped" }),
     );
 
-    h.attention.interruptible = true;
+    h.attention.moment = "free";
     await h.sup.tick();
     expect(h.raise).not.toHaveBeenCalled();
     expect(h.holdInDigest).not.toHaveBeenCalled();
@@ -1415,7 +1436,7 @@ describe("BuildWatchSupervisor", () => {
 
   // Ruling 10: an ended watch can still owe a line.
   it("tells a lost source once, at the next good moment after the watch ended", async () => {
-    const h = await harness({ interruptible: false });
+    const h = await harness({ moment: "busy" });
     const orbit = await makeProject(h.root, "Orbit");
     await h.sup.start();
     const id = await startWatching(h, orbit);
@@ -1427,7 +1448,7 @@ describe("BuildWatchSupervisor", () => {
     expect(h.editors[0]?.stopped).toBe(true);
     expect(h.raise).not.toHaveBeenCalled();
 
-    h.attention.interruptible = true;
+    h.attention.moment = "free";
     h.time.now = T0 + 12 * MINUTE;
     await h.sup.tick();
     await h.sup.tick();
@@ -1448,7 +1469,7 @@ describe("BuildWatchSupervisor", () => {
 
   it("a line still owed at a restart goes to the digest", async () => {
     const root = await tempRoot();
-    const before = await harness({ root, interruptible: false });
+    const before = await harness({ root, moment: "busy" });
     const orbit = await makeProject(root, "Orbit");
     await before.sup.start();
     const id = await startWatching(before, orbit);

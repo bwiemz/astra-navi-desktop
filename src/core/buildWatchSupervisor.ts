@@ -16,6 +16,7 @@ import {
   type PolicyEffect,
   type PolicyStep,
   type PolicyWatch,
+  type TellMoment,
   type WatchPolicyState,
 } from "./buildWatchPolicy.ts";
 import {
@@ -55,7 +56,7 @@ export interface BuildWatchSupervisorDeps {
   holdInDigest(item: AttentionItem): void;
   noteBuildResult(lineage: BuildLineage, id: string): void;
   /** Idle at the desk or talking to her, and not on do-not-disturb, in a game or in deep focus. */
-  interruptible(): boolean;
+  moment(): TellMoment;
   inbox?: {
     upsertTask(input: UpsertInboxTaskInput): Promise<unknown>;
     setNextDecision(input: SetNextDecisionInput): Promise<unknown>;
@@ -393,7 +394,8 @@ export class BuildWatchSupervisor {
       if (now >= Date.parse(c.endsAt)) {
         const step = onTick(parsePolicyState(c.policy), this.policyWatch(c), {
           now,
-          interruptible: false,
+          moment: "busy",
+          phone: false,
           sourceSeenAt: now,
         });
         await this.apply(c, toDigest(step));
@@ -570,13 +572,17 @@ export class BuildWatchSupervisor {
       ...(input.firstError ? { firstError: input.firstError } : {}),
     };
     const step = options.whileOff ? onResumeResult : onResult;
-    await this.apply(c, step(parsePolicyState(c.policy), result, this.policyWatch(c)));
+    const next = step(parsePolicyState(c.policy), result, this.policyWatch(c));
+    await this.apply(c, next);
+    // A failure with no grace (the last 15 minutes) is waiting now: tell it without waiting for
+    // the next tick.
+    if (!options.whileOff && next.state.pendingTell) await this.tickStep();
   }
 
   private async tickStep(): Promise<void> {
     if (this.phase !== "running") return;
     const now = this.now();
-    const interruptible = this.isInterruptible();
+    const moment = this.currentMoment();
     const ubtReadable = this.ledger.ubtLogApproved() && this.ubtReadable;
     for (const c of this.ledger.list({ active: true })) {
       if (this.phase !== "running") return;
@@ -584,19 +590,25 @@ export class BuildWatchSupervisor {
       if (ubtReadable || (await isDirectory(c.subject.logsDir))) rt.sourceSeenAt = now;
       const step = onTick(parsePolicyState(c.policy), this.policyWatch(c), {
         now,
-        interruptible,
+        moment,
+        phone: false,
         sourceSeenAt: rt.sourceSeenAt,
       });
       // No effect means no change: nothing to save.
-      if (step.effects.length > 0) await this.apply(c, step);
+      if (step.effects.length > 0) await this.apply(c, step, { moment });
     }
     // An ended watch can still owe its end or lost-source line until it is told.
     for (const c of this.ledger.list({ active: false })) {
       if (this.phase !== "running") return;
       const state = parsePolicyState(c.policy);
       if (!state.pendingTell) continue;
-      const step = onTick(state, this.policyWatch(c), { now, interruptible, sourceSeenAt: null });
-      if (step.effects.length > 0) await this.apply(c, step);
+      const step = onTick(state, this.policyWatch(c), {
+        now,
+        moment,
+        phone: false,
+        sourceSeenAt: null,
+      });
+      if (step.effects.length > 0) await this.apply(c, step, { moment });
     }
   }
 
@@ -612,7 +624,7 @@ export class BuildWatchSupervisor {
   private async apply(
     c: Commitment,
     step: PolicyStep,
-    options: { leaveInboxItem?: boolean } = {},
+    options: { leaveInboxItem?: boolean; moment?: TellMoment } = {},
   ): Promise<void> {
     const { state, effects } = step;
     const { id } = c;
@@ -1053,12 +1065,12 @@ export class BuildWatchSupervisor {
     };
   }
 
-  private isInterruptible(): boolean {
+  private currentMoment(): TellMoment {
     try {
-      return this.deps.interruptible();
+      return this.deps.moment();
     } catch (error) {
-      this.warnOnce("interruptible", "could not tell whether now is a good moment", error);
-      return false;
+      this.warnOnce("moment", "could not tell whether now is a good moment", error);
+      return "busy";
     }
   }
 

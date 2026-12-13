@@ -5,6 +5,7 @@ import {
   cancelled,
   errorKey,
   GRACE_MS,
+  graceFor,
   initialPolicyState,
   onResult,
   onResumeResult,
@@ -15,6 +16,7 @@ import {
   type PendingTell,
   type PolicyEffect,
   type PolicyWatch,
+  type TellMoment,
   type WatchPolicyState,
 } from "../src/core/buildWatchPolicy.ts";
 
@@ -89,7 +91,7 @@ function lineage(result: BuildResult, run: string): BuildLineage {
 }
 
 type Step =
-  { result: BuildResult } | { tick: number; interruptible?: boolean; sourceSeenAt?: number | null };
+  { result: BuildResult } | { tick: number; moment?: TellMoment; sourceSeenAt?: number | null };
 
 /** Feeds results and ticks in order. A tick sees its sources as readable unless told otherwise. */
 function play(
@@ -105,7 +107,8 @@ function play(
         ? onResult(state, step.result, watch)
         : onTick(state, watch, {
             now: step.tick,
-            interruptible: step.interruptible ?? false,
+            moment: step.moment ?? "busy",
+            phone: false,
             sourceSeenAt: step.sourceSeenAt === undefined ? step.tick : step.sourceSeenAt,
           });
     state = out.state;
@@ -120,7 +123,12 @@ function tick(
   interruptible: boolean,
   watch: PolicyWatch = WATCH,
 ): { state: WatchPolicyState; effects: PolicyEffect[] } {
-  return onTick(state, watch, { now, interruptible, sourceSeenAt: now });
+  return onTick(state, watch, {
+    now,
+    moment: interruptible ? "free" : "busy",
+    phone: false,
+    sourceSeenAt: now,
+  });
 }
 
 function kinds(effects: readonly PolicyEffect[]): PolicyEffect["kind"][] {
@@ -146,7 +154,7 @@ function pendingFailure(): WatchPolicyState {
 
 /** A failure on main at T0, told the moment its grace ended (T0 + GRACE_MS). */
 function toldFailure(): WatchPolicyState {
-  return play([{ result: failure(T0) }, { tick: T0 + GRACE_MS, interruptible: true }]).state;
+  return play([{ result: failure(T0) }, { tick: T0 + GRACE_MS, moment: "free" }]).state;
 }
 
 /** The failure line she would say for a failure on main carrying `firstError`. */
@@ -219,9 +227,9 @@ describe("build watch policy rules", () => {
     expect(out.state.status).toBe("watching");
 
     // When the grace would have ended, there is nothing to tell.
-    expect(
-      play([{ tick: T0 + GRACE_MS, interruptible: true }], { state: out.state }).effects,
-    ).toEqual([]);
+    expect(play([{ tick: T0 + GRACE_MS, moment: "free" }], { state: out.state }).effects).toEqual(
+      [],
+    );
   });
 
   it("tick: hold expired, errorKey !== told?.errorKey", () => {
@@ -248,10 +256,9 @@ describe("build watch policy rules", () => {
 
   it("tick: hold expired, same errorKey as told", () => {
     const againAt = T0 + 10 * MIN;
-    const out = play(
-      [{ result: failure(againAt) }, { tick: againAt + GRACE_MS, interruptible: true }],
-      { state: toldFailure() },
-    );
+    const out = play([{ result: failure(againAt) }, { tick: againAt + GRACE_MS, moment: "free" }], {
+      state: toldFailure(),
+    });
     expect(kinds(out.effects)).toEqual(["record", "quiet"]);
     expect(quietsIn(out.effects)).toEqual([
       {
@@ -278,7 +285,7 @@ describe("build watch policy rules", () => {
     expect(tick(out.state, at + 20_000, true).effects).toEqual([]);
 
     // A grace that ends at a good moment is told in that same check.
-    const direct = play([{ result: failure(T0) }, { tick: T0 + GRACE_MS, interruptible: true }]);
+    const direct = play([{ result: failure(T0) }, { tick: T0 + GRACE_MS, moment: "free" }]);
     expect(kinds(direct.effects)).toEqual(["record", "status", "tell"]);
   });
 
@@ -286,7 +293,7 @@ describe("build watch policy rules", () => {
     const pending = pendingFailure();
     const steps: Step[] = Array.from({ length: 30 }, (_, i) => ({
       tick: T0 + GRACE_MS + (i + 1) * 20_000,
-      interruptible: false,
+      moment: "busy",
     }));
     const out = play(steps, { state: pending });
     expect(out.effects).toEqual([]);
@@ -308,8 +315,8 @@ describe("build watch policy rules", () => {
     // It is never told, however good the moments that follow.
     const later = play(
       [
-        { tick: T0 + 5 * MIN + 20_000, interruptible: true },
-        { tick: T0 + 60 * MIN, interruptible: true },
+        { tick: T0 + 5 * MIN + 20_000, moment: "free" },
+        { tick: T0 + 60 * MIN, moment: "free" },
       ],
       { state: out.state },
     );
@@ -338,8 +345,8 @@ describe("build watch policy rules", () => {
     expect(tick(out.state, passAt + 20_000, false).effects).toEqual([]);
     const said = play(
       [
-        { tick: passAt + 40_000, interruptible: true },
-        { tick: passAt + 60_000, interruptible: true },
+        { tick: passAt + 40_000, moment: "free" },
+        { tick: passAt + 60_000, moment: "free" },
       ],
       { state: out.state },
     );
@@ -381,7 +388,7 @@ describe("build watch policy rules", () => {
     const moved = play([
       { result: failure(T0) },
       { result: failure(T0 + MIN, { branch: "feature/rings", runKey: "feat-3" }) },
-      { tick: T0 + GRACE_MS, interruptible: true },
+      { tick: T0 + GRACE_MS, moment: "free" },
     ]);
     expect(tellsIn(moved.effects)).toEqual([]);
     expect(moved.state.hold?.chainKey).toBe("feature/rings\u0000OrbitEditor");
@@ -458,14 +465,16 @@ describe("build watch policy rules", () => {
     const seen = T0;
     const quietTick = onTick(initialPolicyState(), WATCH, {
       now: seen + SOURCE_LOST_MS - 1,
-      interruptible: true,
+      moment: "free",
+      phone: false,
       sourceSeenAt: seen,
     });
     expect(quietTick.effects).toEqual([]);
 
     const lost = onTick(initialPolicyState(), WATCH, {
       now: seen + SOURCE_LOST_MS,
-      interruptible: false,
+      moment: "busy",
+      phone: false,
       sourceSeenAt: seen,
     });
     expect(lost.effects).toEqual([{ kind: "end", reason: "source_lost" }]);
@@ -477,8 +486,8 @@ describe("build watch policy rules", () => {
     expect(lost.state.ended).toBe(true);
     const said = play(
       [
-        { tick: seen + SOURCE_LOST_MS + 20_000, interruptible: true, sourceSeenAt: seen },
-        { tick: seen + SOURCE_LOST_MS + 40_000, interruptible: true, sourceSeenAt: seen },
+        { tick: seen + SOURCE_LOST_MS + 20_000, moment: "free", sourceSeenAt: seen },
+        { tick: seen + SOURCE_LOST_MS + 40_000, moment: "free", sourceSeenAt: seen },
       ],
       { state: lost.state },
     );
@@ -487,13 +496,15 @@ describe("build watch policy rules", () => {
     // Never readable since the watch began: counted from its start.
     const neverEarly = onTick(initialPolicyState(), WATCH, {
       now: WATCH.startedAt + SOURCE_LOST_MS - 1,
-      interruptible: true,
+      moment: "free",
+      phone: false,
       sourceSeenAt: null,
     });
     expect(neverEarly.effects).toEqual([]);
     const never = onTick(initialPolicyState(), WATCH, {
       now: WATCH.startedAt + SOURCE_LOST_MS,
-      interruptible: true,
+      moment: "free",
+      phone: false,
       sourceSeenAt: null,
     });
     expect(kinds(never.effects)).toEqual(["end", "tell"]);
@@ -502,7 +513,8 @@ describe("build watch policy rules", () => {
     const held = play([{ result: failure(T0) }]).state;
     const heldLost = onTick(held, WATCH, {
       now: T0 + SOURCE_LOST_MS,
-      interruptible: true,
+      moment: "free",
+      phone: false,
       sourceSeenAt: T0,
     });
     expect(tellsIn(heldLost.effects).map((t) => t.reason)).toEqual(["source_lost"]);
@@ -521,7 +533,8 @@ describe("build watch policy rules", () => {
     expect(
       onTick(ended, WATCH, {
         now: WATCH.endsAt + 60 * MIN,
-        interruptible: true,
+        moment: "free",
+        phone: false,
         sourceSeenAt: null,
       }),
     ).toEqual({ state: ended, effects: [] });
@@ -552,7 +565,7 @@ describe("build watch policy scenarios", () => {
     const out = play([
       { result: failure(T0) },
       { result: success(T0 + MIN) },
-      { tick: T0 + 10 * MIN, interruptible: true },
+      { tick: T0 + 10 * MIN, moment: "free" },
     ]);
     expect(tellsIn(out.effects)).toEqual([]);
     expect(quietsIn(out.effects).map((q) => q.text)).toEqual([FIXED_TEXT]);
@@ -564,7 +577,8 @@ describe("build watch policy scenarios", () => {
     // The sources were last read before the sleep; the watch's end, not lost logs, is the reason.
     const steps: Step[] = Array.from({ length: 50 }, (_, i) => ({
       tick: wake + i * 20_000,
-      interruptible: true,
+      moment: "free",
+      phone: false,
       sourceSeenAt: T0 + 20 * MIN,
     }));
 
@@ -590,7 +604,7 @@ describe("build watch policy scenarios", () => {
     const newErrorAt = t + 5 * MIN;
     const steps: Step[] = [{ result: failure(newErrorAt, { firstError: OTHER_ERR }) }];
     for (let now = newErrorAt + 20_000; now <= t + 29 * MIN; now += 20_000) {
-      steps.push({ tick: now, interruptible: true });
+      steps.push({ tick: now, moment: "free" });
     }
     const waiting = play(steps, { state: told });
     expect(tellsIn(waiting.effects)).toEqual([]);
@@ -642,11 +656,11 @@ describe("build watch policy scenarios", () => {
     const out = play(
       [
         { result: failure(T0 + 5 * MIN, { firstError: OTHER_ERR }) },
-        { tick: T0 + 5 * MIN + GRACE_MS, interruptible: true },
+        { tick: T0 + 5 * MIN + GRACE_MS, moment: "free" },
         { result: failure(T0 + 10 * MIN) },
-        { tick: T0 + 10 * MIN + GRACE_MS, interruptible: true },
-        { tick: T0 + GRACE_MS + 30 * MIN, interruptible: true },
-        { tick: T0 + GRACE_MS + 40 * MIN, interruptible: true },
+        { tick: T0 + 10 * MIN + GRACE_MS, moment: "free" },
+        { tick: T0 + GRACE_MS + 30 * MIN, moment: "free" },
+        { tick: T0 + GRACE_MS + 40 * MIN, moment: "free" },
       ],
       { state: toldFailure() },
     );
@@ -704,15 +718,15 @@ describe("build watch policy scenarios", () => {
     // E1 told; then E2 told after the gap; then E1 again, told after the next gap.
     const out = play([
       { result: failure(T0) },
-      { tick: T0 + GRACE_MS, interruptible: true },
+      { tick: T0 + GRACE_MS, moment: "free" },
       { result: failure(T0 + 10 * MIN, { firstError: OTHER_ERR }) },
-      { tick: T0 + 10 * MIN + GRACE_MS, interruptible: true },
-      { tick: T0 + GRACE_MS + 30 * MIN, interruptible: true },
+      { tick: T0 + 10 * MIN + GRACE_MS, moment: "free" },
+      { tick: T0 + GRACE_MS + 30 * MIN, moment: "free" },
       { result: failure(T0 + 40 * MIN) },
-      { tick: T0 + 40 * MIN + GRACE_MS, interruptible: true },
-      { tick: T0 + GRACE_MS + 60 * MIN, interruptible: true },
+      { tick: T0 + 40 * MIN + GRACE_MS, moment: "free" },
+      { tick: T0 + GRACE_MS + 60 * MIN, moment: "free" },
       { result: success(T0 + 70 * MIN) },
-      { tick: T0 + 70 * MIN, interruptible: true },
+      { tick: T0 + 70 * MIN, moment: "free" },
     ]);
     const tells = tellsIn(out.effects);
     expect(tells.map((t) => t.reason)).toEqual(["failure", "failure", "failure", "green_again"]);
@@ -745,7 +759,7 @@ describe("build watch policy scenarios", () => {
     const waiting = play(
       [
         { result: failure(T0 + 10 * MIN, { firstError: OTHER_ERR }) },
-        { tick: T0 + 10 * MIN + GRACE_MS, interruptible: true },
+        { tick: T0 + 10 * MIN + GRACE_MS, moment: "free" },
       ],
       { state: toldFailure() },
     ).state;
@@ -770,7 +784,8 @@ describe("build watch policy scenarios", () => {
     // An end line still waiting is dropped too: you asked her to stop.
     const lost = onTick(initialPolicyState(), WATCH, {
       now: WATCH.startedAt + SOURCE_LOST_MS,
-      interruptible: false,
+      moment: "busy",
+      phone: false,
       sourceSeenAt: null,
     }).state;
     const afterLost = cancelled(lost, WATCH);
@@ -815,7 +830,7 @@ describe("build watch policy scenarios", () => {
     const out = play(
       [
         { result: success(T0 + 10 * MIN, { branch: "feature/rings", runKey: "feat-1" }) },
-        { tick: end, interruptible: false },
+        { tick: end, moment: "busy" },
       ],
       { state: toldFailure() },
     );
@@ -829,8 +844,8 @@ describe("build watch policy scenarios", () => {
       { result: failure(T0 + 5 * MIN, { target: "OrbitServer", runKey: "server-1" }) },
       { result: failure(T0 + 9 * MIN, { branch: "feature/rings", runKey: "feat-2" }) },
       { result: success(T0 + 12 * MIN, { branch: "feature/rings", runKey: "feat-3" }) },
-      { tick: T0 + 20 * MIN, interruptible: true },
-      { tick: end, interruptible: false },
+      { tick: T0 + 20 * MIN, moment: "free" },
+      { tick: end, moment: "busy" },
     ]);
     // (The one hold went to the newest failure, which a pass fixed: the end line is quiet.)
     expect(quietsIn(two.effects).at(-1)?.text).toBe(
@@ -841,7 +856,7 @@ describe("build watch policy scenarios", () => {
     const green = play([
       { result: failure(T0) },
       { result: success(T0 + MIN) },
-      { tick: end, interruptible: false },
+      { tick: end, moment: "busy" },
     ]);
     expect(quietsIn(green.effects).at(-1)?.text).toBe(
       `I've stopped watching the Orbit build. The last build passed at ${hhmm(T0 + MIN)}.`,
@@ -924,8 +939,8 @@ describe("a build that ran while she was off", () => {
 
     const later = play(
       [
-        { tick: T0 + GRACE_MS, interruptible: true },
-        { tick: T0 + 60 * MIN, interruptible: true },
+        { tick: T0 + GRACE_MS, moment: "free" },
+        { tick: T0 + 60 * MIN, moment: "free" },
       ],
       { state: out.state },
     );
@@ -952,9 +967,7 @@ describe("a build that ran while she was off", () => {
     expect(overHeld.state.hold).toBeUndefined();
     expect(recordsIn(overHeld.effects)[0]?.lineage.run).toBe(`run-${T0}`);
     expect(
-      tellsIn(
-        play([{ tick: T0 + 60 * MIN, interruptible: true }], { state: overHeld.state }).effects,
-      ),
+      tellsIn(play([{ tick: T0 + 60 * MIN, moment: "free" }], { state: overHeld.state }).effects),
     ).toEqual([]);
 
     const overWaiting = onResumeResult(pendingFailure(), later, WATCH);
@@ -1015,12 +1028,70 @@ describe("a build that ran while she was off", () => {
   });
 });
 
+describe("the last 15 minutes before a deadline", () => {
+  const DL: PolicyWatch = { ...WATCH, deadline: T0 + 60 * MIN, endsAt: T0 + 60 * MIN };
+
+  function momentTick(state: WatchPolicyState, now: number, moment: TellMoment) {
+    return onTick(state, DL, { now, moment, phone: false, sourceSeenAt: now });
+  }
+
+  it("grace is 3 minutes with no deadline", () => {
+    expect(graceFor(WATCH, T0)).toBe(GRACE_MS);
+  });
+
+  it("grace is a tenth of the time left when that is under 3 minutes", () => {
+    expect(graceFor({ ...DL, deadline: T0 + 20 * MIN }, T0)).toBe(2 * MIN);
+  });
+
+  it("grace is zero in the last 15 minutes", () => {
+    expect(graceFor(DL, T0 + 46 * MIN)).toBe(0);
+  });
+
+  it("a failure in the window is pending at once", () => {
+    const out = onResult(initialPolicyState(), failure(T0 + 50 * MIN), DL);
+    expect(out.state.pendingTell?.reason).toBe("failure");
+    expect(out.state.hold).toBeUndefined();
+  });
+
+  it("in a game, a failure waits, unless it is in the window", () => {
+    const early = play([{ result: failure(T0 + 10 * MIN) }], { watch: DL }).state;
+    const earlyTick = momentTick(early, T0 + 10 * MIN + GRACE_MS, "game");
+    expect(tellsIn(earlyTick.effects)).toEqual([]);
+
+    const late = onResult(initialPolicyState(), failure(T0 + 50 * MIN), DL).state;
+    const lateTick = momentTick(late, T0 + 50 * MIN, "game");
+    expect(tellsIn(lateTick.effects)).toHaveLength(1);
+    expect(lateTick.effects.find((e) => e.kind === "tell")).toMatchObject({ breakThrough: true });
+  });
+
+  it("on do-not-disturb, green-again and the end line never break through", () => {
+    const failed = onResult(initialPolicyState(), failure(T0 + 46 * MIN), DL).state;
+    const told = momentTick(failed, T0 + 46 * MIN, "free").state;
+    const green = onResult(told, success(T0 + 48 * MIN), DL).state;
+    expect(green.pendingTell?.reason).toBe("green_again");
+    const out = momentTick(green, T0 + 49 * MIN, "busy");
+    expect(tellsIn(out.effects)).toEqual([]);
+    expect(out.state.pendingTell?.reason).toBe("green_again");
+  });
+
+  it("in the window, a new error after a break-through waits 5 minutes", () => {
+    const a = onResult(initialPolicyState(), failure(T0 + 46 * MIN), DL).state;
+    const toldA = momentTick(a, T0 + 46 * MIN, "busy");
+    expect(tellsIn(toldA.effects)).toHaveLength(1);
+    const b = onResult(toldA.state, failure(T0 + 48 * MIN, { firstError: OTHER_ERR }), DL).state;
+    expect(b.pendingTell?.reason).toBe("failure");
+    expect(tellsIn(momentTick(b, T0 + 48 * MIN, "free").effects)).toEqual([]);
+    expect(tellsIn(momentTick(b, T0 + 50 * MIN, "free").effects)).toEqual([]);
+    expect(tellsIn(momentTick(b, T0 + 51 * MIN, "free").effects)).toHaveLength(1);
+  });
+});
+
 describe("parsePolicyState", () => {
   it("round-trips every kind of state through JSON", () => {
     const busy = play(
       [
         { result: failure(T0 + 10 * MIN, { firstError: OTHER_ERR }) },
-        { tick: T0 + 10 * MIN + GRACE_MS, interruptible: true },
+        { tick: T0 + 10 * MIN + GRACE_MS, moment: "free" },
         { result: failure(T0 + 14 * MIN, { branch: "feature/rings", runKey: "feat-1" }) },
       ],
       { state: toldFailure() },

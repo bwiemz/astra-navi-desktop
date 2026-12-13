@@ -225,6 +225,63 @@ describe("build watches in the daemon", () => {
     expect(raise.mock.calls[0]?.[0]).toMatchObject({ requested: true });
   });
 
+  /** An `until` clock reading `minutes` ahead of now, as the user would say it. */
+  function untilIn(minutes: number): string {
+    const at = new Date(Date.now() + minutes * 60_000);
+    return `${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}`;
+  }
+
+  async function failBuild(subject: CommitmentSubject): Promise<void> {
+    const log = join(subject.logsDir, "Orbit.log");
+    await writeFile(log, failedBuild(subject.projectDir));
+    const now = new Date();
+    await utimes(log, now, now);
+    await new Promise((r) => setTimeout(r, 200));
+  }
+
+  it("the handler's moment follows the arbiter", async () => {
+    const root = await tempDir();
+    const daemon = makeDaemon(root);
+    await daemon.start();
+    const initiative = daemon.getInitiative();
+    const arbiter = initiative?.attentionArbiter;
+    if (!initiative || !arbiter) throw new Error("expected the initiative and its arbiter");
+    const raise = vi.spyOn(initiative, "raise").mockReturnValue(true);
+    const state = vi.spyOn(arbiter, "currentState");
+    const subject = await makeProject(root, "Orbit");
+    const started = await daemon.getBuildWatch()?.watch({ subject, until: untilIn(180) });
+    if (!started?.ok) throw new Error("expected the watch to start");
+
+    await failBuild(subject);
+    // Hours from the deadline, a failure waits unless she is free.
+    for (const waiting of ["gaming", "away_from_desk", "deep_focus"] as const) {
+      state.mockReturnValue(waiting);
+      await daemon.getBuildWatch()?.tick();
+      expect(raise).not.toHaveBeenCalled();
+    }
+    state.mockReturnValue("idle_at_desk");
+    await daemon.getBuildWatch()?.tick();
+    expect(raise).toHaveBeenCalledTimes(1);
+  });
+
+  it("a failure in the last 15 minutes before the deadline is told even in a game", async () => {
+    const root = await tempDir();
+    const daemon = makeDaemon(root);
+    await daemon.start();
+    const initiative = daemon.getInitiative();
+    const arbiter = initiative?.attentionArbiter;
+    if (!initiative || !arbiter) throw new Error("expected the initiative and its arbiter");
+    const raise = vi.spyOn(initiative, "raise").mockReturnValue(true);
+    vi.spyOn(arbiter, "currentState").mockReturnValue("gaming");
+    const subject = await makeProject(root, "Orbit");
+    const started = await daemon.getBuildWatch()?.watch({ subject, until: untilIn(10) });
+    if (!started?.ok) throw new Error("expected the watch to start");
+
+    await failBuild(subject);
+    await daemon.getBuildWatch()?.tick();
+    expect(raise).toHaveBeenCalledTimes(1);
+  });
+
   it("watches resume after the daemon restarts", async () => {
     const root = await tempDir();
     const first = makeDaemon(root);

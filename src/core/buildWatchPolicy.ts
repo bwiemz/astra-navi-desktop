@@ -13,6 +13,10 @@ import type { EndReason, WatchResultRecord } from "./commitments.ts";
 export const GRACE_MS = 3 * 60_000;
 /** The least time between two failure interruptions for one watch. */
 export const MIN_FAILURE_GAP_MS = 30 * 60_000;
+/** The last stretch before a deadline the user gave: no grace, and a failure breaks through. */
+export const DEADLINE_WINDOW_MS = 15 * 60_000;
+/** The least time between two failure interruptions inside that window. */
+export const WINDOW_FAILURE_GAP_MS = 5 * 60_000;
 /** How long the sources may stay unreadable before she stops claiming to watch. */
 export const SOURCE_LOST_MS = 10 * 60_000;
 
@@ -22,6 +26,13 @@ const MAX_FAILURE_TEXT = 160;
 const KNOWN_RUNS = 20;
 /** A run of spaces and stops at the end, tried only where such a run starts. */
 const TRAILING_STOPS = /(?<![\s.!?])[\s.!?]+$/;
+
+/**
+ * How well now suits an interruption. `free`: idle at the desk or talking, and not holding.
+ * `busy`: do-not-disturb or deep focus, or held while away. `game`: in a game. `away`: away
+ * from the desk, not holding.
+ */
+export type TellMoment = "free" | "busy" | "game" | "away";
 
 export interface BuildResult {
   /** Epoch ms the build happened. */
@@ -71,7 +82,7 @@ export interface WatchPolicyState {
 export type PolicyEffect =
   | { kind: "record"; record: WatchResultRecord; lineage: BuildLineage }
   | { kind: "quiet"; text: string; lineage?: BuildLineage }
-  | { kind: "tell"; tell: PendingTell }
+  | { kind: "tell"; tell: PendingTell; breakThrough?: true }
   | { kind: "status"; status: "watching" | "needs_you" }
   | { kind: "end"; reason: EndReason };
 
@@ -85,6 +96,22 @@ export interface PolicyWatch {
   /** Set only when the user gave a deadline. */
   deadline?: number;
   graceMs?: number;
+}
+
+/** How long a failure is held before it is told: shorter near the end, and none in the window. */
+export function graceFor(watch: PolicyWatch, at: number): number {
+  const grace = watch.graceMs ?? GRACE_MS;
+  if (watch.deadline === undefined) return grace;
+  const left = watch.deadline - at;
+  if (left <= DEADLINE_WINDOW_MS) return 0;
+  return Math.min(grace, Math.floor(left / 10));
+}
+
+/** True in the last 15 minutes before a deadline the user gave, until the watch ends. */
+export function inDeadlineWindow(watch: PolicyWatch, now: number): boolean {
+  return (
+    watch.deadline !== undefined && now < watch.endsAt && watch.deadline - now <= DEADLINE_WINDOW_MS
+  );
 }
 
 export interface PolicyStep {
@@ -196,8 +223,10 @@ export function onResult(
       chainKey,
       chain,
       result: plainResult(result),
-      until: result.at + (watch.graceMs ?? GRACE_MS),
+      until: result.at + graceFor(watch, result.at),
     };
+    // No grace: the failure is waiting to be told in this very step.
+    if (graceFor(watch, result.at) === 0) expireHold(s, watch, effects);
     return { state: s, effects };
   }
 
@@ -313,12 +342,13 @@ function openFailure(
 /**
  * Called every re-check and on every attention change. Ends the watch when its time is up or its
  * sources are gone, turns an expired hold into a tell, and tells what is waiting when now is a
- * good moment (`interruptible`).
+ * good moment. In the last 15 minutes before a deadline a failure breaks through a game,
+ * do-not-disturb or deep focus; nothing else does.
  */
 export function onTick(
   state: WatchPolicyState,
   watch: PolicyWatch,
-  ctx: { now: number; interruptible: boolean; sourceSeenAt: number | null },
+  ctx: { now: number; moment: TellMoment; phone: boolean; sourceSeenAt: number | null },
 ): PolicyStep {
   const s = structuredClone(state);
   const effects: PolicyEffect[] = [];
@@ -334,16 +364,24 @@ export function onTick(
     }
   }
   const tell = s.pendingTell;
-  if (tell && ctx.interruptible) {
+  if (tell) {
     const isFailure = tell.reason === "failure";
-    const gapPassed =
-      s.lastFailureTellAt === undefined || ctx.now - s.lastFailureTellAt >= MIN_FAILURE_GAP_MS;
-    if (!isFailure || gapPassed) {
-      delete s.pendingTell;
-      effects.push({ kind: "tell", tell });
-      if (isFailure) {
-        s.told = { chain: tell.chain ?? "", errorKey: tell.errorKey ?? "", at: ctx.now };
-        s.lastFailureTellAt = ctx.now;
+    const inWindow = inDeadlineWindow(watch, ctx.now);
+    const free = ctx.moment === "free";
+    // Only a failure in the window breaks through a moment that is not free.
+    const breakThrough = !free && isFailure && inWindow;
+    if (free || breakThrough) {
+      const gap = inWindow ? WINDOW_FAILURE_GAP_MS : MIN_FAILURE_GAP_MS;
+      const gapPassed = s.lastFailureTellAt === undefined || ctx.now - s.lastFailureTellAt >= gap;
+      if (!isFailure || gapPassed) {
+        delete s.pendingTell;
+        effects.push(
+          breakThrough ? { kind: "tell", tell, breakThrough: true } : { kind: "tell", tell },
+        );
+        if (isFailure) {
+          s.told = { chain: tell.chain ?? "", errorKey: tell.errorKey ?? "", at: ctx.now };
+          s.lastFailureTellAt = ctx.now;
+        }
       }
     }
   }
