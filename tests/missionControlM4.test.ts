@@ -12,6 +12,7 @@ import { AstraDaemon } from "../src/daemon/runtime.ts";
 import type { MissionControlM4Snapshot } from "../src/main/missionControlIpc.ts";
 import { useScriptedLocalModel } from "./helpers/scriptedLocalModel.ts";
 import { testDoubleDriver } from "./helpers/workspaceTestDouble.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const ipcHandlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
 
@@ -896,7 +897,7 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
         ["mc-slow", "cancelled"],
       ]),
     );
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("drives the daemon's own isolated workspaces from Mission Control: watch, takeover with input, handback, stop", async () => {
     const root = await makeTempDir("astra-mc-ws-");
@@ -989,7 +990,7 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
 
     // Another window gets nothing.
     expect(await action({ sender: { id: 8 } }, { action: "create" })).toMatchObject({ ok: false });
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("tells the user why, and makes nothing, when this computer cannot run an isolated workspace", async () => {
     const root = await makeTempDir("astra-mc-ws-none-");
@@ -1058,7 +1059,7 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
       expect(refused.message).toContain("sudo apt install xvfb libxtst6 python3");
     }
     expect(await manager.list({ includeStopped: true })).toEqual([]);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("renders Policy Replay panel with Ratification-Gated Compiled Skills copy instead of Preview Only (F16d/F17f)", async () => {
     (globalThis as Record<string, unknown>)["document"] = {

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { openCompanionPage, type CompanionPage } from "./helpers/rendererHarness.ts";
 import { standInStage } from "./helpers/stageStandIn.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
 vi.mock("../src/renderer/src/stage.ts", async () =>
@@ -69,5 +70,5 @@ describe("Phase 1 Embodiment DOM Wiring: #stage-2d, Semantic Tool/Speech Choreog
     stage2d.hidden = false;
     stage2d.dispatchEvent(new win.MouseEvent("click", { bubbles: true }));
     expect(companion.isShown("ask")).toBe(true);
-  }, 30_000);
+  }, testLimit(30_000));
 });

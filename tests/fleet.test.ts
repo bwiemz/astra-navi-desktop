@@ -46,6 +46,7 @@ import {
 } from "../src/core/permissions.ts";
 import { describeRequest } from "../src/core/requestWords.ts";
 import { findSshTools, requireSshd, shouldRunRealSsh, sshdRequired } from "./helpers/sshd.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const proxmox: Machine = {
   id: "aaaaaaaaaaaaaaaa",
@@ -874,7 +875,7 @@ describe.skipIf(!runRealSsh)("reaching a real machine over SSH", () => {
         }`,
       );
     }
-  }, 30_000);
+  }, testLimit(30_000));
 
   afterAll(async () => {
     server?.kill();
@@ -932,7 +933,7 @@ describe.skipIf(!runRealSsh)("reaching a real machine over SSH", () => {
     }
     expect(existsSync(join(base, "home", "PWNED"))).toBe(false);
     await expect(fleet.readFile(machine, "/usr/bin/true")).rejects.toThrow("not text");
-  }, 15_000);
+  }, testLimit(15_000));
 
   it("leaves the old file whole when a send cannot be read here after all", async () => {
     const there = join(base, "files", "precious");

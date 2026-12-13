@@ -23,6 +23,7 @@ import {
   type SettingsPage,
 } from "./helpers/rendererHarness.ts";
 import { standInStage } from "./helpers/stageStandIn.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
 vi.mock("../src/renderer/src/stage.ts", async () =>
@@ -648,5 +649,5 @@ describe("Hologram Mode — off-axis projection camera, head pose, gaze & Settin
     expect(settingsPage.config.value.hologramMode).toBe(false);
     expect(settingsPage.input("hologramMode").checked).toBe(false);
     expect(holoStatus.dataset["state"]).toBe("off");
-  }, 25_000);
+  }, testLimit(25_000));
 });

@@ -9,6 +9,7 @@ import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { startHttpMcpServer, type HttpMcpServer } from "./helpers/httpMcpServer.ts";
 import { startRecordingCloud } from "./helpers/recordingCloud.ts";
 import { useScriptedLocalModel } from "./helpers/scriptedLocalModel.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 /**
  * Offline reduced mode through the daemon and the `astra` CLI: what `astra offline on` does
@@ -324,5 +325,5 @@ describe("astra offline on: cloud-bound turns run locally and recall falls back 
     expect(await runCli(["offline", "off"], io)).toBe(0);
     expect(await runCli(["offline", "replay"], io)).toBe(0);
     expect(cloud.requests()).toEqual([]);
-  }, 30_000);
+  }, testLimit(30_000));
 });

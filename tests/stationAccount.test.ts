@@ -14,6 +14,7 @@ import {
   whyNotThese,
 } from "../src/core/stationAccount.ts";
 import { expectOwnerOnly } from "./helpers/posixModes.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const PASSWORD = "correct horse battery";
 /** The least cost the account takes, so that these tests do not take a third of a second a try. */
@@ -168,7 +169,7 @@ describe("the name and password for her station", () => {
     expect(account.mustWait("phone")).toBeGreaterThan(0);
   });
 
-  it("hashes at PASSWORD_COST when no cost is given", { timeout: 20_000 }, async () => {
+  it("hashes at PASSWORD_COST when no cost is given", { timeout: testLimit(20_000) }, async () => {
     // The one place these tests pay the real cost (about a third of a second and 128 MB),
     // once, so that the tests below can raise to a cheaper "today's cost" and still show
     // that today's cost, left alone, is PASSWORD_COST.
@@ -184,7 +185,7 @@ describe("the name and password for her station", () => {
 
   it(
     "keeps the cost the password was hashed at, and raises an old one at the next sign-in",
-    { timeout: 15_000 },
+    { timeout: testLimit(15_000) },
     async () => {
       await account.set("captain", PASSWORD);
       const file = join(dir, "account.json");

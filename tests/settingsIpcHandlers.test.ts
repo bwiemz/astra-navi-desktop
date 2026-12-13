@@ -88,6 +88,7 @@ import {
 } from "../src/main/settingsIpc.ts";
 import type { Brain } from "../src/core/brain.ts";
 import type { SettingsView } from "../src/shared/settings.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const tempDirs: string[] = [];
 const prevDataDir = process.env["ASTRA_NAVI_DATA_DIR"];
@@ -773,7 +774,7 @@ describe("Real Settings IPC Handlers (createSettingsController)", () => {
 
   it(
     "refuses locked-boot settings:import-profile without quarantining when OS keyring is unavailable, target has symlink trap, keyring write fails, or archive is raw encrypted, and succeeds cleanly on valid portable .anprof",
-    { timeout: 15_000 },
+    { timeout: testLimit(15_000) },
     async () => {
     const root = await makeTempDir("astra-ipc-locked-import-");
     const sourceDir = join(root, "source");

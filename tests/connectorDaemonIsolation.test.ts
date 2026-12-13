@@ -13,6 +13,7 @@ import { AstraDaemon } from "../src/daemon/runtime.ts";
 import type { BrainEvent } from "../src/shared/ipc.ts";
 import { startRecordingCloud } from "./helpers/recordingCloud.ts";
 import { useScriptedLocalModel } from "./helpers/scriptedLocalModel.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 /**
  * Connector data through the running daemon, as the app and the `astra` CLI use it: what a
@@ -132,7 +133,7 @@ describe("connector data through the daemon", () => {
     await daemon.sendChat({ taskId: "default", text: "Plan a picnic.", cloudConsent: true });
     expect(cloud.modelRequests().length).toBeGreaterThan(0);
     expect(cloud.requests().filter((r) => r.body.includes(CANARY))).toEqual([]);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("astra connectors forget <item> removes the note saved from that item and leaves the owner's note", async () => {
     const root = await tempDir("astra-conn-forget-");
@@ -194,7 +195,7 @@ describe("connector data through the daemon", () => {
         .results,
     ).toEqual([]);
     expect(memory.get(owners.id)?.text).toBe("The rollout is on Thursday");
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("between two paired daemons, each of untrusted, tainted, local-only, connector and screen-timeline keeps a note home on its own", async () => {
     const workspace = await tempDir("astra-conn-sync-ws-");

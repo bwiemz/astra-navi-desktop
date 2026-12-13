@@ -36,6 +36,7 @@ import {
   verifyAstraWasmHostBinaryPreSpawn,
   type WasmtimeExecFileFn,
 } from "../src/core/wasmtimeLocator.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 const ROOT = resolve(import.meta.dirname, "..");
 const RUST_CRATE_DIR = join(ROOT, "hands", "astra-wasm-host");
 const WIT_PATH = join(ROOT, "wit", "astra-plugin.wit");
@@ -833,7 +834,7 @@ describe("Phase 5 P5-5 — Lean Rust astra-wasm-host Sidecar, WIT v0.4.0 & Stage
         expect(abortedOutcome.ok).toBe(false);
         expect(abortedOutcome.cancelled).toBe(true);
       },
-      20_000,
+      testLimit(20_000),
     );
   });
 
@@ -998,7 +999,7 @@ describe("Phase 5 P5-5 — Lean Rust astra-wasm-host Sidecar, WIT v0.4.0 & Stage
         expect(tRead.ok, tRead.reason).toBe(true);
         expect(tRead.result).toMatchObject({ label: "roshan", status: "running", remainingSec: 240, sealed: true });
       },
-      25_000,
+      testLimit(25_000),
     );
 
     it.skipIf(!HAS_REAL_WASMTIME)(
@@ -1122,7 +1123,7 @@ describe("Phase 5 P5-5 — Lean Rust astra-wasm-host Sidecar, WIT v0.4.0 & Stage
           httpStatus: 200,
         });
       },
-      25_000,
+      testLimit(25_000),
     );
 
     it.skipIf(!HAS_REAL_WASMTIME)(
@@ -1284,7 +1285,7 @@ describe("Phase 5 P5-5 — Lean Rust astra-wasm-host Sidecar, WIT v0.4.0 & Stage
         const jobDisk = await readFile(join(ws, "renders", "shot01", "shot01.render-job.json"), "utf8");
         expect(JSON.parse(jobDisk)).toMatchObject({ jobId: "shot01", totalFrames: 120, state: "queued" });
       },
-      25_000,
+      testLimit(25_000),
     );
   });
 });

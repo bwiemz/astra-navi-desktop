@@ -1,6 +1,7 @@
 // First: every other module, and everything it works out from the home folder, must see the
 // test's own home, never the real one (see the file).
 import { assertNoRealHomeTouches, removeOwnFolder, removeTestHome } from "./helpers/testHome.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -167,7 +168,7 @@ afterAll(async () => {
   } finally {
     await removeTestHome(file === undefined ? undefined : relative(process.cwd(), file));
   }
-}, 30_000);
+}, testLimit(30_000));
 
 // Never throws: Vitest runs no further cleanup once one throws, and the one above is the
 // home's. The folders made in the home go with it, after what holds them is stopped.
@@ -217,7 +218,7 @@ afterAll(async () => {
   } else {
     process.env["ASTRA_NAVI_PASSPHRASE"] = rawCallerPassphrase;
   }
-}, 30_000);
+}, testLimit(30_000));
 
 // Registered last, so it runs first. Connecting to the daemon on Windows keeps one PowerShell for
 // pipe-owner checks for a while after the last (src/daemon/windowsPipeOwner.ts); it is let go
@@ -232,4 +233,4 @@ afterAll(async () => {
     // Never throws, for the cleanups after it; the home's cleanup stops what is left and says so.
     process.stderr.write(`\nThe pipe-owner PowerShell was not let go: ${String(error)}\n`);
   }
-}, 30_000);
+}, testLimit(30_000));

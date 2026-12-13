@@ -16,6 +16,7 @@ import {
 } from "../src/core/semanticBridge.ts";
 import { fetchJson, readWebPage } from "../src/core/web.ts";
 import { isListening, localIpcPath } from "./helpers/localIpc.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 /**
  * PRIVACY.md §3.3 and §5: web lookups only read public pages, and the browser extension
@@ -192,7 +193,7 @@ describe("browser-bridge: desktop app -> native host (stdio) -> extension", () =
       expect(rig.extractions).toEqual([]);
       expect(rig.connectedHosts).toEqual([NATIVE_HOST_NAME]);
     },
-    BRIDGE_TEST_MS,
+    testLimit(BRIDGE_TEST_MS),
   );
 
   it(
@@ -204,7 +205,7 @@ describe("browser-bridge: desktop app -> native host (stdio) -> extension", () =
       expect(rig.extractions).toEqual([{ tabId: 7, message: { type: "extract" } }]);
       expect(rig.connectedHosts).toEqual([NATIVE_HOST_NAME]);
     },
-    BRIDGE_TEST_MS,
+    testLimit(BRIDGE_TEST_MS),
   );
 
   it("uses no network API in the extension's scripts", () => {

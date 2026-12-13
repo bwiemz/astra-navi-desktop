@@ -8,6 +8,7 @@ import {
 } from "../src/core/hubModelPins.ts";
 import { isWellFormedPin } from "../src/core/pinnedDigest.ts";
 import type { HeadPose, HologramTelemetry, OffAxisCameraInput, OffAxisCameraResult } from "../src/shared/hologramCamera.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 interface OnnxTensorLike {
   readonly data: Float32Array;
@@ -569,7 +570,7 @@ describe("Phase 2 Track 2 (A-6): Renderer WebWorker RAM-only ONNX webcam head tr
     expect((pressuredSnap["hologram"] as HologramTelemetry).active).toBe(false);
     expect(Math.abs(pressuredProj[8] ?? 0)).toBeLessThan(1e-6);
     expect(Math.abs(pressuredProj[9] ?? 0)).toBeLessThan(1e-6);
-  }, 20_000);
+  }, testLimit(20_000));
 
   it("handles pure box-width Z-depth and NMS face selection cleanly", async () => {
     const { decodePrimaryFaceBox, faceBoxToHeadPose } = await loadFaceWorkerMod();

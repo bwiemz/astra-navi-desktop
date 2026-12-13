@@ -31,6 +31,7 @@ import {
 } from "../src/core/workflowRunner.ts";
 import type { CrashWorkerConfig } from "./helpers/durableCrashWorker.ts";
 import { howItEnded, type ChildEnd } from "./helpers/killedChild.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const execFileAsync = promisify(execFile);
 const WORKER_SCRIPT = join(import.meta.dirname, "helpers", "durableCrashWorker.ts");
@@ -294,7 +295,7 @@ describe("Live SIGKILL crash-recovery physical tests (real Node subprocesses)", 
     expect(ledger).toHaveLength(1);
     expect(ledger[0]?.["idempotencyKey"]).toBe(step2Key);
     expect(ledger[0]?.["pid"]).toBe(resumed.pid);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("Case B: SIGKILL AFTER Step 2 wrote external side effect, BEFORE durable verification -> probe discovers receipt, skips re-execution (ZERO duplicates!), finishes Step 3", async () => {
     const dir = await makeTempDir("astra-sigkill-case-b-");
@@ -403,7 +404,7 @@ describe("Live SIGKILL crash-recovery physical tests (real Node subprocesses)", 
       recoveredByProbe: true,
       idempotencyKey: step2Key,
     });
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("Case C: SIGKILL mid-external action with no probe or indeterminate probe -> transitions to waiting_approval instead of blind retry, then honors explicit user decision", async () => {
     const dir = await makeTempDir("astra-sigkill-case-c-");
@@ -504,7 +505,7 @@ describe("Live SIGKILL crash-recovery physical tests (real Node subprocesses)", 
       "step-finalize",
     ]);
     expect(await readJsonLines(ledgerPath)).toHaveLength(1);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("Case C (indeterminate custom probe) -> escalates to waiting_approval and honors mark_verified without re-running Step 2", async () => {
     const dir = await makeTempDir("astra-sigkill-case-c2-");
@@ -575,7 +576,7 @@ describe("Live SIGKILL crash-recovery physical tests (real Node subprocesses)", 
       confirmedByUser: true,
       externalRef: "ext-999",
     });
-  }, 30_000);
+  }, testLimit(30_000));
 });
 
 describe("Durable AgentQueueManager persistence & crash-safe recovery", () => {
