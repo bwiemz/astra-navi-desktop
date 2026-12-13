@@ -780,12 +780,6 @@ function invocationFingerprint(invocation: WorkflowStepInvocation): string {
 }
 
 /**
- * Names one step of one workflow with one exact content: `<index>:<stepId>@<digest>`. An
- * approval given with this key covers that step and no other, and stops covering it as soon
- * as what it would run changes (other parameters, an edited or repaired step).
- */
-/** True for a key from `workflow.preview` (`<index>:<stepId>@<digest>`), not a bare step id. */
-/**
  * An approval function that allows exactly the steps whose content-bound key is listed, and
  * asks `fallback` about every other step. A step's `approvalKey` is always a content-bound
  * key, so a bare step id in the list matches nothing.
@@ -798,6 +792,7 @@ export function approveStepForKeys(
   return async (ctx) => (allowedKeys.has(ctx.approvalKey) ? true : fallback(ctx));
 }
 
+/** True for a key from `workflow.preview` (`<index>:<stepId>@<digest>`), not a bare step id. */
 export function isStepApprovalKey(value: string): boolean {
   return /^\d+:.+@[0-9a-f]{24}$/.test(value);
 }
@@ -846,6 +841,11 @@ function renderStepPlan(
   };
 }
 
+/**
+ * Names one step of one workflow with one exact content: `<index>:<stepId>@<digest>`. An
+ * approval given with this key covers that step and no other, and stops covering it as soon
+ * as what it would run changes (other parameters, an edited or repaired step).
+ */
 export function workflowStepApprovalKey(
   workflowId: string,
   stepIndex: number,
