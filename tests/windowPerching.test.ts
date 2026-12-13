@@ -1648,6 +1648,32 @@ describe("WindowPerchController — on-demand visits and travel-only mode", () =
     });
   });
 
+  it("RB46: the shrink for the flight home keeps her top-right, then she lands home compact", async () => {
+    const h = makeHarness();
+    h.controller.syncGate({ ...OPEN_GATE, enabled: false, travel: true });
+    h.controller.visit(SPOT);
+    await vi.advanceTimersByTimeAsync(4000);
+    h.resizeStage(440, 820, "top");
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(h.bounds()).toEqual({ x: 440, y: 300, width: 440, height: 820 });
+
+    // `return`: main ends the visit first, then the renderer folds her balloon.
+    h.controller.endVisit();
+    await vi.advanceTimersByTimeAsync(16 * 2);
+    const before = h.bounds();
+    const mark = h.moves.length;
+    h.resizeStage(280, 430, "top");
+    await vi.advanceTimersByTimeAsync(16);
+    const next = h.moves.slice(mark)[0] ?? before;
+    expect(next.height).toBe(430);
+    expect(Math.abs(next.x + next.width - (before.x + before.width))).toBeLessThan(40);
+    expect(Math.abs(next.y - before.y)).toBeLessThan(40);
+
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(h.bounds()).toEqual(HOME);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("RB45: once she is home the anchor is the bottom again for the next visit", async () => {
     const h = makeHarness();
     h.controller.syncGate({ ...OPEN_GATE, enabled: false, travel: true });
