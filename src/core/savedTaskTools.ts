@@ -113,15 +113,31 @@ function isWholeSingleQuotedWord(command: string, at: number, length: number): b
   return false;
 }
 
+/** What came in as an event, by the kind the journal records (`event:<kind>`), in plain words. */
+const EVENT_KINDS: Readonly<Record<string, string>> = {
+  text: "a message or a job's output",
+  screen: "a picture of the screen",
+  audio: "sound",
+  file: "a file dropped in",
+  browser: "a web page",
+  helper: "what a background helper read",
+};
+
 /**
- * The sources of foreign text as he may read them. The journal keeps an internal
- * `unattributed:<latch>` token for a latch with no tool to blame (after a restart, for one);
- * that stays in the journal and is told in plain words here. Tools keep their names.
+ * The sources of foreign text as he may read them. The journal keeps internal tokens:
+ * `unattributed:<latch>` for a latch with no tool to blame (after a restart, for one) and
+ * `event:<kind>` for something that came in while no tool ran (a notification). Those stay
+ * in the journal and are told in plain words here. Tools keep their names.
  */
 function plainSources(sources: readonly string[]): string {
-  const named = sources.filter((s) => !s.startsWith("unattributed:"));
+  const named = sources.flatMap((s) => {
+    if (s.startsWith("unattributed:")) return [];
+    if (!s.startsWith("event:")) return [s];
+    const words = EVENT_KINDS[s.slice("event:".length)];
+    return [words ? `something that came in (${words})` : "something that came in"];
+  });
   const parts = [...new Set(named)];
-  if (named.length < sources.length) {
+  if (sources.some((s) => s.startsWith("unattributed:"))) {
     parts.push(
       "something earlier in this conversation whose source I can't trace (for example, from before a restart)",
     );

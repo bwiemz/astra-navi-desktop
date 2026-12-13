@@ -150,6 +150,15 @@ export class SavedTaskJournal {
     }
   }
 
+  /**
+   * Something that came in while no tool ran (a notification, a job's output, a picture of
+   * the screen, sound) was told to her. Whatever the latches already say, it is text from
+   * outside his own machines: recorded as `event:<kind>`, told to him in plain words.
+   */
+  noteEvent(kind: string): void {
+    this.foreign.push(`event:${kind}`);
+  }
+
   record(input: {
     tool: string;
     args: unknown;
@@ -159,6 +168,11 @@ export class SavedTaskJournal {
     after: LatchState;
     /** A saved task he approved ran: it counts as one of his own machines' tools, not as foreign text. */
     ownMachine?: boolean;
+    /**
+     * This call itself noted outside text, a picture of the screen or sound. A latch turns on
+     * only once, so after the first read the latches alone cannot tell a later call's text.
+     */
+    notedOutside?: boolean;
   }): JournalEntry {
     // Anything already on before this call began was not this call's doing.
     this.noteLatches(input.before);
@@ -171,7 +185,8 @@ export class SavedTaskJournal {
       (FOREIGN_TEXT_TOOLS.has(input.tool) ||
         FOREIGN_PREFIXES.some((p) => input.tool.startsWith(p)));
     const turnedOnLatch = !ownMachine && turnedOn.length > 0;
-    if ((input.ok && isForeign) || turnedOnLatch) this.foreign.push(input.tool);
+    const notedOutside = !ownMachine && input.notedOutside === true;
+    if ((input.ok && isForeign) || turnedOnLatch || notedOutside) this.foreign.push(input.tool);
     const entry: JournalEntry = {
       seq: ++this.seq,
       tool: input.tool,

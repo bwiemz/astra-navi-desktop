@@ -938,8 +938,19 @@ export class Brain {
   private turnDryRun = false;
   /** She offered to save a task at the end of her last reply: `save_task` is on offer for his next message. */
   private saveOfferPending = false;
-  /** Set by the saved-task branch of a `workflow:` call so the journal counts that call as his own machine's. */
+  /**
+   * Set by the saved-task branch of a `workflow:` call so the journal counts that call as his
+   * own machine's. One flag serves every call: her calls run one at a time
+   * (`maxParallelFunctionCalls: 1`), and the journal wrapper clears it before each call.
+   */
   private savedTaskRanOwnMachine = false;
+  /**
+   * How many times her tools noted outside text, a picture of the screen or sound. The journal
+   * wrapper compares it before and after each call to tell whether that call brought any in,
+   * since a latch turns on only once. Calls run one at a time (`maxParallelFunctionCalls: 1`),
+   * so a change between the two readings is that call's.
+   */
+  private outsideNotes = 0;
   /** A `save_task` call worked in this reply (read by the follow-through check). */
   private turnSavedTask = false;
   /** Watches the order of her calls across every kind of tool; see `BrainDeps.sequenceGuard`. */
@@ -1334,6 +1345,8 @@ export class Brain {
     this.readOutsideText = true;
     this.nonPulseOutsideText = true;
     this.nonPulseLanHandoffBlocked = true;
+    // Recorded each time, not only when the latch first turns on (see `SavedTaskJournal.noteEvent`).
+    this.savedTasks.noteEvent("file");
   }
 
   /** Latches untrusted outside-text taint from an external browser DOM or background browser read (`O-1b`/`O-6`). */
@@ -1341,6 +1354,7 @@ export class Brain {
     this.readOutsideText = true;
     this.nonPulseOutsideText = true;
     this.nonPulseLanHandoffBlocked = true;
+    this.savedTasks.noteEvent("browser");
   }
 
   /** Latches visual + outside-text taint from a dropped image / OCR inspection (`O-7`). */
@@ -1349,6 +1363,7 @@ export class Brain {
     this.nonPulseOutsideText = true;
     this.nonPulseLanHandoffBlocked = true;
     this.visualTaint = { source: target.app ?? target.source };
+    this.savedTasks.noteEvent("file");
   }
 
   /** Latches upward-propagated untrusted taint from a Phase 6 `SA-7b` bounded sub-worker. */
@@ -1372,6 +1387,7 @@ export class Brain {
       this.readOutsideText = true;
       this.nonPulseOutsideText = true;
       this.nonPulseLanHandoffBlocked = true;
+      this.savedTasks.noteEvent("helper");
     }
     if (taint.visualTaint && !this.visualTaint) {
       this.visualTaint = { source: source || "sub-worker" };
@@ -2151,6 +2167,15 @@ export class Brain {
       offerSaveTask = this.saveOfferPending;
       this.saveOfferPending = false;
     }
+    // Something that came in (a notification, a job's output, what was on screen, sound) is
+    // text from outside his own machines, whatever the latches already say.
+    if (message.event) {
+      if (message.outsideText) this.savedTasks.noteEvent("text");
+      if (message.seenOnScreen && message.seenOnScreen.length > 0) {
+        this.savedTasks.noteEvent("screen");
+      }
+      if (message.audioTaint === true || message.omniAudio) this.savedTasks.noteEvent("audio");
+    }
     this.tracedChecks = [];
     this.firstWordAt = null;
     this.offeredNow = [];
@@ -2488,6 +2513,7 @@ export class Brain {
                   ? createDirectHandTools(host, {
                       ...deps.directHands,
                       onAudioTaint: (taint) => {
+                        this.outsideNotes += 1;
                         this.audioTaint = true;
                         this.readOutsideText = true;
                         this.nonPulseOutsideText = true;
@@ -2878,6 +2904,8 @@ export class Brain {
                 const tracedBefore = this.tracedCalls.length;
                 this.savedTaskRanOwnMachine = false;
                 const latchesBefore = this.currentLatchState();
+                // Whether this call itself brings outside text in, even once the latches are on.
+                const notesBefore = this.outsideNotes;
                 let result: Awaited<ReturnType<typeof origHandler>>;
                 try {
                   result = await origHandler(params as never);
@@ -2889,6 +2917,7 @@ export class Brain {
                     asked: false,
                     before: latchesBefore,
                     after: this.currentLatchState(),
+                    notedOutside: this.outsideNotes > notesBefore,
                   });
                   throw error;
                 }
@@ -2917,6 +2946,9 @@ export class Brain {
                     asked: tracedNow?.asked === true,
                     before: latchesBefore,
                     after: this.currentLatchState(),
+                    notedOutside: this.outsideNotes > notesBefore,
+                    // Read for this call alone: calls run one at a time
+                    // (`maxParallelFunctionCalls: 1`), and the flag was cleared before it began.
                     ...(toolName.startsWith("workflow:") && this.savedTaskRanOwnMachine
                       ? { ownMachine: true }
                       : {}),
@@ -4873,6 +4905,7 @@ export class Brain {
         : {}),
       learnAddresses: (urls) => urls.forEach((url) => this.learnAddress(url)),
       noteOutsideText: () => {
+        this.outsideNotes += 1;
         this.readOutsideText = true;
         this.nonPulseOutsideText = true;
         this.lanOwnerHandoffBlocked = true;
@@ -4881,6 +4914,7 @@ export class Brain {
       // Every tool that pictures the screen (looking, finding words to click, grounding a
       // click, a workflow step that does either) latches here, through `noteScreenSeen`.
       noteVisualTaint: (seen) => {
+        this.outsideNotes += 1;
         this.readOutsideText = true;
         this.visualTaint = { source: seen.app ?? seen.source };
         this.lanOwnerHandoffBlocked = true;
@@ -4892,7 +4926,10 @@ export class Brain {
         this.lanOwnerHandoffBlocked = true;
         for (const source of sources ?? []) {
           this.sessionLocalOnlySources.add(source);
-          if (/(?:audio|listen)/i.test(source)) this.audioTaint = true;
+          if (/(?:audio|listen)/i.test(source)) {
+            this.outsideNotes += 1;
+            this.audioTaint = true;
+          }
         }
         deps.engine.markSessionLocalOnly?.();
       },
