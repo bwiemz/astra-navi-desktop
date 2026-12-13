@@ -215,7 +215,11 @@ import {
   type ReachFrame,
 } from "./avatarReach.ts";
 import { TRAVEL_IDLE_FRAME, TravelChoreography, type TravelFrame } from "./avatarTravel.ts";
-import type { StageReachGeometry, StageWorkPresence } from "../../shared/workPresence.ts";
+import {
+  LOOK_AT_USER_TAIL_MS,
+  type StageReachGeometry,
+  type StageWorkPresence,
+} from "../../shared/workPresence.ts";
 import {
   computeCompanionStateModulation,
   computeSeatedAndPeekBones,
@@ -707,6 +711,8 @@ const VRM_VISEME_CANDIDATES: Record<VowelViseme, readonly string[]> = {
 
 /** After something happens she stays at the lively rate this long, so easing finishes smoothly. */
 const LIVELY_FOR_MS = 2500;
+/** Looking at him: straight out of the screen at the camera, a little up (gaze y is up). */
+const LOOK_AT_USER_UP = 0.05;
 
 const TALK_MORPHS = ["あ", "aa", "a", "A", "jawOpen", "mouthOpen"] as const;
 const DEG = Math.PI / 180;
@@ -797,16 +803,18 @@ const REACH_CHILD: Partial<Record<RigBoneKey, RigBoneKey>> = {
   rightElbow: "rightHand",
 };
 
-/** Where her work wants her eyes (x right, y up, -1..1) and how strongly, 0..1. */
-interface WorkGaze {
+/** Where something wants her eyes (x right, y up, -1..1) and how strongly, 0..1. */
+interface GazeLayer {
   x: number;
   y: number;
   w: number;
 }
 
-/** `base` moved toward the work gaze on one axis by its weight; `base` itself with no work cue. */
-function towardWorkGaze(base: number, work: WorkGaze | null, axis: "x" | "y"): number {
-  return work ? base + (work[axis] - base) * work.w : base;
+/** `base` moved toward each layer by its weight on one axis, lowest first: the last has the say. */
+function towardGaze(base: number, layers: readonly (GazeLayer | null)[], axis: "x" | "y"): number {
+  let at = base;
+  for (const layer of layers) if (layer) at += (layer[axis] - at) * layer.w;
+  return at;
 }
 
 /** MMD: babylon-mmd bone world matrices are model space, and PMX rest rotations are identity. */
@@ -1253,8 +1261,16 @@ export class Stage {
   private reachOwed: string | null = null;
   private reachReported: string | null = null;
   private readonly reachReadyListeners = new Set<(targetId: string) => void>();
-  /** Eyes toward a look cue (x right, y up), held until the next cue. */
-  private workLook: { x: number; y: number } | null = null;
+  /**
+   * Eyes toward a look cue (x right, y up), held until the next cue; `pointing` when it is a
+   * reach on a rig with no arm bones, which ranks as the reach.
+   */
+  private workLook: { x: number; y: number; pointing: boolean } | null = null;
+  /** He is speaking or typing to her, by source, and when the last of it stopped (stage clock, s). */
+  private readonly userAttention = new Set<"voice" | "typing">();
+  private userAttentionEndedAt = -Infinity;
+  /** His face as webcam presence last saw it (x right, y up), without hologram mode. */
+  private webcamFaceDir: { x: number; y: number } | null = null;
   /** Sideways shift while reaching: goal and eased value in canvas px, applied in world units. */
   private workShift = { goalPx: 0, px: 0, world: 0 };
   private workFingers: ArmSide | null = null;
@@ -3382,8 +3398,10 @@ export class Stage {
     } else if (update.present && update.gazeTarget) {
       this.webcamParallaxTarget = computeWebcamParallaxOffset(update.gazeTarget);
       this.lookAt(update.gazeTarget.x, update.gazeTarget.y);
+      this.webcamFaceDir = { ...this.gazeTarget };
       this.stir();
     } else if (!update.present) {
+      this.webcamFaceDir = null;
       if (
         this.webcamParallaxTarget.offsetX !== 0 ||
         this.webcamParallaxTarget.offsetY !== 0 ||
@@ -3764,6 +3782,19 @@ export class Stage {
   }
 
   /**
+   * He is speaking (`voice`) or typing (`typing`) to her, or has stopped: she looks at him while
+   * either is on and for `LOOK_AT_USER_TAIL_MS` after the last stops, timed on her own frames.
+   */
+  setUserAttention(source: "voice" | "typing", active: boolean): void {
+    const was = this.userAttention.size > 0;
+    if (active) this.userAttention.add(source);
+    else this.userAttention.delete(source);
+    const now = this.userAttention.size > 0;
+    if (was && !now) this.userAttentionEndedAt = this.clock;
+    if (was !== now) this.stir();
+  }
+
+  /**
    * Asleep is how she looks while her brain is put away to give the graphics card back:
    * eyes closed, head down, breathing slowly. Waking is a small start, then herself again.
    */
@@ -3805,11 +3836,15 @@ export class Stage {
     this.workShift.goalPx = 0;
     const look = msg.phase === "look" ? msg.lookDir : null;
     this.workLook = look
-      ? { x: Math.max(-1, Math.min(1, look.dx)), y: Math.max(-1, Math.min(1, -look.dy)) }
+      ? {
+          x: Math.max(-1, Math.min(1, look.dx)),
+          y: Math.max(-1, Math.min(1, -look.dy)),
+          pointing: false,
+        }
       : null;
     if (msg.phase === "reach") {
       this.play("point");
-      this.workLook = { x: msg.side === "left" ? -0.8 : 0.8, y: 0 };
+      this.workLook = { x: msg.side === "left" ? -0.8 : 0.8, y: 0, pointing: true };
       if (msg.targetId !== null && msg.targetId !== this.reachReported) {
         this.reportReachReady(msg.targetId);
       }
@@ -4015,11 +4050,37 @@ export class Stage {
     }
   }
 
-  /** Where her eyes go for her work, with how strongly: her hand while reaching, else a look. */
-  private workGaze(): WorkGaze | null {
+  /**
+   * What wants her eyes over the cursor and idle gaze, lowest first (RB32): a work look cue, then
+   * him while he speaks or types to her, then her hand while it reaches (or, with no arm bones,
+   * the side she points to for a reach).
+   */
+  private gazeLayers(): readonly (GazeLayer | null)[] {
     const frame = this.reachFrame;
-    if (frame?.gaze && frame.weight > 0) return { ...frame.gaze, w: Math.min(1, frame.weight) };
-    return this.workLook ? { ...this.workLook, w: 1 } : null;
+    const hand =
+      frame?.gaze && frame.weight > 0 ? { ...frame.gaze, w: Math.min(1, frame.weight) } : null;
+    const look = this.workLook ? { x: this.workLook.x, y: this.workLook.y, w: 1 } : null;
+    const pointing = this.workLook?.pointing === true;
+    return [pointing ? null : look, this.userGaze(), pointing ? look : hand];
+  }
+
+  /** Him, while he speaks or types to her and for the tail after: his face if seen, else ahead. */
+  private userGaze(): GazeLayer | null {
+    const tailSec = LOOK_AT_USER_TAIL_MS / 1000;
+    if (this.userAttention.size === 0 && this.clock - this.userAttentionEndedAt >= tailSec) {
+      return null;
+    }
+    const face = this.trackedFaceDir();
+    return face ? { ...face, w: 1 } : { x: 0, y: LOOK_AT_USER_UP, w: 1 };
+  }
+
+  /** Where the webcam sees his face (x right, y up, -1..1), while hologram or presence tracks it. */
+  private trackedFaceDir(): { x: number; y: number } | null {
+    if (this.isHologramActive() && this.lastHologramGaze.gazeTarget !== "idle") {
+      return { x: this.hologramHead.headX, y: this.hologramHead.headY };
+    }
+    const tracking = this.presenceTracker.enabled && this.presenceTracker.present;
+    return tracking ? this.webcamFaceDir : null;
   }
 
   /** The stage canvas in CSS px, as the silhouette hit test measures it. */
@@ -5279,10 +5340,10 @@ export class Stage {
     const desiredEyeY = useDesktopCursor
       ? (this.desktopCursorDir?.dy ?? 0) * 0.5
       : this.gazeTarget.y;
-    // Work presence comes first, mixed as in 3D: toward a look cue, or the side she points to.
-    const work = this.workGaze();
-    const eyeX = towardWorkGaze(desiredEyeX, work, "x");
-    const eyeY = towardWorkGaze(desiredEyeY, work, "y");
+    // Over that, mixed as in 3D: a look cue, then him while he speaks or types, then a reach.
+    const layers = this.gazeLayers();
+    const eyeX = towardGaze(desiredEyeX, layers, "x");
+    const eyeY = towardGaze(desiredEyeY, layers, "y");
 
     this.eyeGaze.x = approach(this.eyeGaze.x, eyeX * awake, 26, safeDt);
     this.eyeGaze.y = approach(this.eyeGaze.y, eyeY * awake, 26, safeDt);
@@ -5665,12 +5726,12 @@ export class Stage {
         ? (this.desktopCursorDir?.dy ?? 0) * 0.35
         : this.gazeTarget.y;
     const saccadeScale = hologramGazeActive ? 0.3 : 1;
-    // Work presence comes first: eyes on her hand while she reaches, or toward a look cue.
-    const work = this.workGaze();
-    const eyeX = towardWorkGaze(desiredEyeX, work, "x");
-    const eyeY = towardWorkGaze(desiredEyeY, work, "y");
-    const headX = towardWorkGaze(desiredHeadX, work, "x");
-    const headY = towardWorkGaze(desiredHeadY, work, "y");
+    // Over that (RB32): a look cue, then him while he speaks or types, then her reaching hand.
+    const layers = this.gazeLayers();
+    const eyeX = towardGaze(desiredEyeX, layers, "x");
+    const eyeY = towardGaze(desiredEyeY, layers, "y");
+    const headX = towardGaze(desiredHeadX, layers, "x");
+    const headY = towardGaze(desiredHeadY, layers, "y");
 
     const perchSeated =
       this.perchTelemetry.enabled &&

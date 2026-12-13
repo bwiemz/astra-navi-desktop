@@ -88,6 +88,7 @@ import {
 } from "./stage.ts";
 import { awayAfterCue } from "./avatarTravel.ts";
 import type { StageUiOpenState, StageWorkPresence } from "../../shared/workPresence.ts";
+import { UserAttention } from "./userAttention.ts";
 import { VoiceIO } from "./voice.ts";
 
 /**
@@ -224,6 +225,10 @@ let shownPermissionId: string | null = null;
 let lastTypedAt: number | null = null;
 let lastPermissionKey: string | undefined;
 let voiceState: VoiceState = "off";
+/** When he speaks or types to her, so she looks at him (booleans only, never his words). */
+const userAttention = new UserAttention((source, active) =>
+  stage?.setUserAttention?.(source, active),
+);
 let fixedSize = false;
 let senses: Senses | null = null;
 let asleep = false;
@@ -1483,7 +1488,9 @@ askInput.addEventListener("input", () => {
   lastTypedAt = performance.now();
   recallIndex = -1;
   growInput();
+  userAttention.typed();
 });
+askInput.addEventListener("blur", () => userAttention.typingEnded());
 
 askInput.addEventListener("keydown", (event) => {
   if (event.key !== "Enter" && event.key !== "Escape") lastTypedAt = performance.now();
@@ -2047,14 +2054,15 @@ const MIC_LABELS: Record<VoiceState, string> = {
   transcribing: "Working out what you said",
 };
 
-function setVoiceState(state: VoiceState): void {
+function setVoiceState(state: VoiceState, forHer = false): void {
   voiceState = state;
   micButton.dataset["state"] = state;
   micButton.title = MIC_LABELS[state];
   micButton.setAttribute("aria-label", MIC_LABELS[state]);
   micButton.setAttribute("aria-pressed", String(state !== "off"));
-  // She leans in while someone is speaking to her.
+  // She leans in while someone is speaking to her, and looks at him when it is for her.
   stage?.setListening(state === "hearing");
+  userAttention.voiceState(state, forHer);
   updateStatusPill();
 }
 
@@ -2089,7 +2097,10 @@ function onVoiceEvent(event: VoiceEvent): void {
     case "state":
       // The app may switch voice off by itself, for example when it fails to start.
       if (event.state === "off" && voice.micOn) voice.stopMic();
-      setVoiceState(event.state);
+      setVoiceState(event.state, event.forHer === true);
+      break;
+    case "addressed":
+      userAttention.addressed();
       break;
     case "heard": {
       setHeard(event.from === undefined ? event.text : `${event.from}: ${event.text}`);

@@ -339,6 +339,7 @@ function show(view: SettingsView): void {
   element<HTMLInputElement>("webcamPresence").checked = view.webcamPresence;
   element<HTMLInputElement>("hologramMode").checked = view.hologramMode;
   element<HTMLInputElement>("windowPerching").checked = view.windowPerching;
+  element<HTMLInputElement>("goWhereSheWorks").checked = view.goWhereSheWorks;
   showWebcamStatus(view.webcamPresenceStatus);
   showPerchStatus(view.windowPerchingStatus);
   element<HTMLInputElement>("workInPrograms").checked = view.workInPrograms;
@@ -496,6 +497,7 @@ const toggles = [
   "webcamPresence",
   "hologramMode",
   "windowPerching",
+  "goWhereSheWorks",
   "station",
   "pingPhone",
   "yieldToGames",

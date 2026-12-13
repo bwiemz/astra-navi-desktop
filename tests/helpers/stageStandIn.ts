@@ -152,6 +152,9 @@ export class StandInStage {
   setListening(...args: unknown[]): void {
     this.note("setListening", ...args);
   }
+  setUserAttention(...args: unknown[]): void {
+    this.note("setUserAttention", ...args);
+  }
   setLowPowerMode(...args: unknown[]): void {
     this.note("setLowPowerMode", ...args);
   }

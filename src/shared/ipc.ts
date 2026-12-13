@@ -274,7 +274,10 @@ export interface VoicePlaybackAck {
 }
 
 export type VoiceEvent =
-  | { type: "state"; state: VoiceState }
+  /** `forHer`: speech heard now counts as said to her (no name needed, or a talk is open). */
+  | { type: "state"; state: VoiceState; forHer?: boolean }
+  /** What was just heard began with her name. Carries no text: it only turns her gaze. */
+  | { type: "addressed" }
   /** What the user was understood to have said. */
   /** `from` names the device, for a message sent from one of the user's other devices. */
   /** `noReply` is true for something heard that she will not answer (her name alone). */
