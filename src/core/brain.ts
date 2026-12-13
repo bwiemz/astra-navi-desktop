@@ -549,10 +549,49 @@ function readFromOutside(taint: TaintSnapshot): boolean {
  * `withheld` (her turn read what is never written down, or text from outside) keeps only the
  * tool: the job's turn reads that line as his message, and so as his to vouch for.
  */
-function doneLine(call: TracedCall, withheld: boolean): string {
+function doneLine(
+  call: Pick<TracedCall, "tool" | "result" | "outcome">,
+  withheld: boolean,
+): string {
   const summary = withheld ? "" : cutWhole(oneLine(call.result), 120, "…");
   const failed = call.outcome === "failed" ? " (failed)" : "";
   return `- ${call.tool}${failed}${summary ? `: ${summary}` : ""}`;
+}
+
+/** A saved task or skill that went through in a turn. Its handler writes no trace record. */
+type UntracedRun = Pick<TracedCall, "tool" | "result" | "outcome"> & {
+  /** How many traced calls of the turn came before it. */
+  after: number;
+};
+
+/** A turn's calls in the order they ran: the traced ones, with the untraced runs among them. */
+function callsInOrder(
+  traced: readonly TracedCall[],
+  runs: readonly UntracedRun[],
+): Pick<TracedCall, "tool" | "result" | "outcome">[] {
+  return [
+    ...traced.map((call, index) => ({ call, at: index + 0.5 })),
+    ...runs.map((run) => ({ call: run, at: run.after })),
+  ]
+    .sort((a, b) => a.at - b.at)
+    .map(({ call }) => call);
+}
+
+/** In the task of a job "carry on" starts: what comes between his words and what was done. */
+const ALREADY_DONE = "\n\nAlready done:\n";
+
+/** Whether the list of what was done, in the task of a job "carry on" started, names `tool`. */
+function alreadyDone(task: string, tool: string): boolean {
+  const at = task.lastIndexOf(ALREADY_DONE);
+  if (at < 0) return false;
+  // One line per call (see `doneLine`); a blank line ends the list.
+  const list = task.slice(at + ALREADY_DONE.length).split("\n\n")[0] ?? "";
+  return list
+    .split("\n")
+    .some(
+      (line) =>
+        line === `- ${tool}` || line.startsWith(`- ${tool}: `) || line.startsWith(`- ${tool} (`),
+    );
 }
 
 /** A model to use for one turn instead of the task's binding. */
@@ -1033,6 +1072,8 @@ export class Brain {
   private readonly sessionLocalOnlySources = new Set<string>();
   /** For the record of the reply being written: its calls, the checks that stepped in, its first word. */
   private tracedCalls: TracedCall[] = [];
+  /** The saved tasks and skills that went through this turn, for what a job is told was done. */
+  private untracedRuns: UntracedRun[] = [];
   /** Every tool call of this conversation in full, kept in memory only (never written to disk). */
   private readonly savedTasks = new SavedTaskJournal();
   private tracedChecks: TracedCheck[] = [];
@@ -2354,6 +2395,7 @@ export class Brain {
     this.turnTools = [];
     this.turnSavedTask = false;
     this.tracedCalls = [];
+    this.untracedRuns = [];
     // Only a real new message from him starts a new request; events, corrections and
     // empty-retries continue the one before.
     // The offer at the end of her last reply puts `save_task` on offer for this one message
@@ -3170,6 +3212,13 @@ export class Brain {
                   !looksLikeFailedResult(result)
                 ) {
                   this.actionsRun += 1;
+                  // And it went through: a job "carry on" starts is told so, and does not redo it.
+                  this.untracedRuns.push({
+                    tool: toolName,
+                    result: clipForTrace(withoutSecrets(result)),
+                    outcome: "done",
+                    after: this.tracedCalls.length,
+                  });
                 }
                 collectPrivacySignalsFromValue(result, privacyBuckets, {
                   scanAppsInStrings: true,
@@ -3367,10 +3416,14 @@ export class Brain {
         });
       }
       // Lines from the ship itself, beside the message: the time, where Captain is, local rapport, vocal tone, and gated context pulse.
-      // A line for her, not for him: the router offered a task he saved, so she uses it.
+      // A line for her, not for him: the router offered a task he saved, so she uses it. Not
+      // on the turn of a job "carry on" started for a task its list of what was done names:
+      // it ran already, and the line would have it run again.
+      const carriedTask = this.continuationOf(message) ? message.text : null;
       const savedTaskAside =
         !message.event && !activeLocality?.leavesMachine
           ? this.savedTaskPicks
+              .filter((pick) => carriedTask === null || !alreadyDone(carriedTask, pick.toolName))
               .map(
                 (pick) =>
                   `He may mean the task he saved, "${pick.name}" (tool ${pick.toolName}). Use it rather than redoing the steps.`,
@@ -4319,7 +4372,7 @@ export class Brain {
       // read, what a call said may hold it, so only the tool is named.
       const withheldFromJob = this.turnReadUnsaved || readFromOutside(this.taintSnapshot());
       this.turnAsk?.done.push(
-        ...this.tracedCalls
+        ...callsInOrder(this.tracedCalls, this.untracedRuns)
           .filter((call) => call.outcome === "done" || call.outcome === "failed")
           .map((call) => doneLine(call, withheldFromJob)),
       );
@@ -5168,7 +5221,7 @@ export class Brain {
         (await this.deps.continueInBackground?.start(
           {
             words: offer.words,
-            task: `${offer.words}\n\nAlready done:\n${offer.done}\n\nCarry on from there. Do not redo a change that already went through.`,
+            task: `${offer.words}${ALREADY_DONE}${offer.done}\n\nCarry on from there. Do not redo a change that already went through.`,
           },
           onSettled,
         )) ?? null;
