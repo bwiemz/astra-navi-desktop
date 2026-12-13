@@ -237,6 +237,13 @@ These are decided here and put to the group in G12.
     - a different fix open at the earlier unclean end → still `interrupted`;
     - one unclean end of a host (a Windows shutdown: `host-start`, attempt, no `host-stop`, then `host-start`) never
       bars anything.
+    - **Unclean ends are judged per host** (adbb97, G12). In attached mode both hosts write one journal. A desktop
+      `host-start` is not the daemon's unclean end. Test with interleaved desktop and daemon records: a desktop
+      restart between two daemon starts doesn't make the daemon's attempt `crashed`.
+    - **"Previous unclean end" means in a row.** A clean end of that host, or that fix verifying for that signature
+      in between, resets the count. Test both resets.
+  - `trim(500)` keeps every host record after the newest open attempt, so recovery still works after a trim. Test:
+    trim with an open attempt older than the 500th job keeps its later `host-start` and `host-stop` records.
   - `trim(500)` keeps the newest 500 jobs.
   - `fixStats` counts `verified` and resets `failedInARow` on success.
   - A malformed line is skipped, and `jobs()` still returns the rest (Review focus 3).
@@ -631,7 +638,7 @@ tests/engine*.test.ts`). Expected: PASS.
   - `self_check` output includes `OK Repairs: …` when a job finished in the last 24 h.
 - [ ] **Step 2:** Run the tests. Expected: FAIL.
 - [ ] **Step 3:** Implement the hints. On his own turns only (`!message.event && !correction && !lookup && !emptyRetry
-    && !omniAudio`, not a `queue:` taskId, `!activeLocality?.leavesMachine`, the same gate `savedTaskAside` uses),
+  && !omniAudio`, not a `queue:` taskId, `!activeLocality?.leavesMachine`, the same gate `savedTaskAside` uses),
       insert `this.repairHints?.takeFixedAside() ?? null` into the aside array at
       :3458, after `savedTaskAside`. The `gate` catch calls the sink through a new optional `ToolHost.repairHint?` that
       brain.ts implements, so agentTools stays free of daemon imports.
