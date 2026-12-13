@@ -157,6 +157,8 @@ describe("Phase 2 Live Hardware QA Audit Regressions (Blockers 1-5, Medium 1, Mi
         statusCode: 403,
       }),
     });
+    // Runs before afterEach removes the folder: a save still writing then fails its rename.
+    cleanups.push(() => inbox.flush());
 
     const prop = await inbox.proposeHybridRecovery({
       proposalId: "prop-unpinned-1",
@@ -226,6 +228,9 @@ describe("Phase 2 Live Hardware QA Audit Regressions (Blockers 1-5, Medium 1, Mi
 
     // BLOCKER-2 lifecycle cleanup: MissionBoard.cancel / resume / rollback invoke onRecoveryCleared -> expires inbox proposals!
     const clearedEvents: Array<{ missionId: string; reason: string }> = [];
+    // The inbox marks a mission's proposals expired at once and writes that down after; each
+    // write is kept here so the test waits for it and a failed one fails the test.
+    const expiring: Promise<number>[] = [];
     const board = new MissionBoard({
       file: join(dir, "missions.json"),
       retryAfterMs: 1,
@@ -242,7 +247,7 @@ describe("Phase 2 Live Hardware QA Audit Regressions (Blockers 1-5, Medium 1, Mi
       }),
       onRecoveryCleared: (missionId, reason) => {
         clearedEvents.push({ missionId, reason });
-        void inbox.expireRecoveryProposalsForMission(missionId, `mission:${reason}`);
+        expiring.push(inbox.expireRecoveryProposalsForMission(missionId, `mission:${reason}`));
       },
     });
     await board.load();
@@ -289,13 +294,15 @@ describe("Phase 2 Live Hardware QA Audit Regressions (Blockers 1-5, Medium 1, Mi
       if (action === "cancel") await board.cancel(m.id);
       else if (action === "resume") await board.resume(m.id);
       else await board.rollback(m.id);
-      await new Promise((r) => setTimeout(r, 40));
+      // The board tells the inbox before cancel, resume or rollback resolves.
+      await Promise.all(expiring);
       const pendingLeft = (inbox.snapshot().recoveryProposals ?? []).filter(
         (p) => p.missionId === m.id && p.status === "pending",
       );
       expect(pendingLeft).toHaveLength(0);
     }
     expect(clearedEvents.map((e) => e.reason)).toEqual(["cancelled", "resumed", "rolled_back"]);
+    expect(await Promise.all(expiring)).toEqual([1, 1, 1]);
     await board.dispose();
   });
 
