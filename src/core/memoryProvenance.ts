@@ -192,8 +192,11 @@ const LATIN_WORD = new RegExp(`(?:(?![${CJK_CLASS}])[\\p{L}\\p{N}'])+`, "gu");
 /** What ends a sentence, so the next word's capital says nothing; "Dr." and the like do not. */
 const SENTENCE_END = /[.!?。！？]$/u;
 const ABBREVIATION = /\b(?:mr|mrs|ms|dr|st|jr|sr|prof|mt)\.$/i;
-/** Quotes, brackets and dashes between a sentence's end and its first word. */
-const OPENING_MARKS = /[\s"'“”‘’()[\]«»-]+$/u;
+/**
+ * Quotes, brackets and dashes between a sentence's end and its first word. Anchored where the
+ * run starts, so it is tried once per run, not from each of its characters.
+ */
+const OPENING_MARKS = /(?<![\s"'“”‘’()[\]«»-])[\s"'“”‘’()[\]«»-]+$/u;
 /** Where an address term was, so the word after it is not taken for a sentence's first. */
 const ADDRESS_PLACE = " addr ";
 
