@@ -221,7 +221,7 @@ function ownSequenceGuardOf(host: ToolHost): ToolSequenceGuard {
 
 /** How a tool's own report reads when the thing it tried did not work. */
 const FAILED_RESULT =
-  /^(?:That failed(?::| at step \d+ of \d+)|Not saved\b|Not run\b|Exit code \S+ \(failed\)|It was stopped after running too long|No open window matches|That window is gone|Nothing was (?:set|added|removed|listed|closed|changed|copied|pressed|clicked|typed|filled in|sent|scrolled|heard)|That time could not be understood|No player is open|No running mission|Nothing running has the id|No memory has the id|No installed application matches|There is nothing unused|No phone is (?:paired|in reach)|No machine is called|No other machines have been added|No control matches|Several controls match|This program does not describe)/;
+  /^(?:That failed(?::| at step \d+ of \d+)|Stopped before it finished\b|Not saved\b|Not run\b|Exit code \S+ \(failed\)|It was stopped after running too long|No open window matches|That window is gone|Nothing was (?:set|added|removed|listed|closed|changed|copied|pressed|clicked|typed|filled in|sent|scrolled|heard)|That time could not be understood|No player is open|No running mission|Nothing running has the id|No memory has the id|No installed application matches|There is nothing unused|No phone is (?:paired|in reach)|No machine is called|No other machines have been added|No control matches|Several controls match|This program does not describe)/;
 
 /** Whether a tool's reply reads as the thing it tried not having worked. */
 export function looksLikeFailedResult(text: string): boolean {

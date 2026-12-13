@@ -72,7 +72,12 @@ import {
   type MemoryStore,
   type ProvenanceClass,
 } from "./memory.ts";
-import { OWNER_MESSAGES_KEPT, ownerWordsOf } from "./memoryProvenance.ts";
+import {
+  OWNER_MESSAGES_KEPT,
+  carriesFiles,
+  ownerWordsOf,
+  pointsAtScreen,
+} from "./memoryProvenance.ts";
 import type { MemoryConnectorManager } from "./memoryConnectors/index.ts";
 import { EscalationRefusedError } from "./cascade.ts";
 import { MoodStream } from "./moodStream.ts";
@@ -122,6 +127,7 @@ import { HINTS, ToolRouter, type CompiledWorkflowRouteDescriptor } from "./toolR
 import {
   describeSavedTaskFailure,
   describeSavedTaskRun,
+  describeStoppedRun,
   runSavedTask,
   savedTaskParamsSchema,
   type SavedTaskFailure,
@@ -960,8 +966,12 @@ export class Brain {
   private turnAway = false;
   /** The reply's time budget; kept for its corrections and continuations, as `turnAway` is. */
   private turnBudget: TurnBudget | null = null;
-  /** What the message being answered said, and a line for each call that ran for it: kept as `turnBudget` is. */
-  private turnAsk: { words: string; done: string[] } | null = null;
+  /**
+   * His own words in the message being answered (`ownerWordsOf`), a line for each call that ran
+   * for it, and whether files or something he pointed at came with it, which a job "carry on"
+   * starts could not take along: kept as `turnBudget` is.
+   */
+  private turnAsk: { words: string; done: string[]; keptOut: boolean } | null = null;
   /**
    * Her offer to finish a budget-stopped message in the background, until his next message
    * of his own: his words, what was done, when the answer ended, and what had been read by then.
@@ -2358,7 +2368,15 @@ export class Brain {
     // A correction keeps the standing of the message it corrects.
     if (!message.correction) this.turnAway = message.away === true;
     if (!message.correction) this.turnBudget = this.freshTurnBudget(message);
-    if (!message.correction) this.turnAsk = { words: message.text, done: [] };
+    // Only his words: what he heard her say as he cut in, what he pointed at and a dropped
+    // file's text ride along with them, and a job "carry on" starts keeps and shows them (R19).
+    if (!message.correction) {
+      this.turnAsk = {
+        words: ownerWordsOf(message.text),
+        done: [],
+        keptOut: carriesFiles(message.text) || pointsAtScreen(message.text),
+      };
+    }
     const turnTaskId =
       message.taskId ?? this.deps.engine.routeSummary?.()?.activeTaskId ?? "default";
     this.activeTaskId = turnTaskId;
@@ -2430,9 +2448,11 @@ export class Brain {
     this.replyText = "";
     deps.learner?.busy();
     // Only what the user wrote can vouch for a web address; an event's text cannot, nor can
-    // what was done in the text of a job "carry on" started: only his words in it.
+    // what was done in the text of a job "carry on" started: only his words in it. Nor can
+    // what rides along with his words (what was under his pointer, what she was saying when
+    // he cut in, a dropped file's text): an address there is read only once he says yes.
     if (!message.event) {
-      const vouched = this.continuationOf(message)?.ownerWords ?? message.text;
+      const vouched = this.continuationOf(message)?.ownerWords ?? ownerWordsOf(message.text);
       for (const url of vouched.match(/https?:\/\/[^\s<>"')\]]+/gi) ?? []) {
         this.learnAddress(url);
       }
@@ -5004,14 +5024,19 @@ export class Brain {
             host.activity(`Running skill ${skill.name}`);
             try {
               const spec = converter.fromCompiledSkill(skill);
+              const stop = host.signal();
               const res = await fallbackRunner.execute(spec, input ?? {}, {
                 dryRun: Boolean(host.dryRun),
                 approveStep: makeApproveStep(skill.name),
                 policyContext: () => host.policy(),
                 onOutsideText: () => host.noteOutsideText(),
                 onVisualTaint: (seen) => host.noteVisualTaint?.(seen),
+                // His stop reaches it: no step starts after the turn is stopped.
+                ...(stop ? { signal: stop } : {}),
               });
               if (!res.ok) {
+                if (res.cancelled === true)
+                  return describeStoppedRun(res.workflow ?? spec, input ?? {}, res);
                 return `That failed: ${res.reason ?? `Skill "${skill.slug}" failed.`}`;
               }
               return JSON.stringify(res);
@@ -5054,6 +5079,8 @@ export class Brain {
             if (wf.imported === true || wf.provenanceClass === "imported") {
               host.noteOutsideText();
             }
+            // His stop reaches the run: no step starts after the turn is stopped.
+            const stop = host.signal();
             try {
               if (savedTask) {
                 // A task he saved: look first, one OK, re-check, then run (see savedTaskRun.ts).
@@ -5072,9 +5099,11 @@ export class Brain {
                   // The same condition under which her `ask` answers no at once.
                   canAsk: () => !host.nobodyToAsk && !this.turnAway,
                   load: (id) => wfRec.load(id),
+                  ...(stop ? { signal: stop } : {}),
                 });
                 if (!run.ran) return `Not run: ${run.reason}`;
-                if (!run.result.ok) return describeSavedTaskFailure(wf, input ?? {}, run.result);
+                if (!run.result.ok)
+                  return describeSavedTaskFailure(wf, input ?? {}, run.result, run.previews);
                 return describeSavedTaskRun(wf, run.result, run.previews);
               }
               const res = await activeRunner.execute(wf.id, input ?? {}, {
@@ -5084,8 +5113,12 @@ export class Brain {
                 onOutsideText: () => host.noteOutsideText(),
                 // A step that pictured the screen latches her too: its output comes back here.
                 onVisualTaint: (seen) => host.noteVisualTaint?.(seen),
+                ...(stop ? { signal: stop } : {}),
               });
               if (!res.ok) {
+                // Stopped: say which steps ran, so she never says it all happened, or none of it.
+                if (res.cancelled === true)
+                  return describeStoppedRun(res.workflow ?? wf, input ?? {}, res);
                 return `That failed: ${res.reason ?? `Workflow "${wf.id}" failed.`}`;
               }
               return JSON.stringify(res);
@@ -5156,6 +5189,11 @@ export class Brain {
       // A preview did nothing for real, so there is nothing to carry on from.
       this.turnDryRun ||
       ask === null ||
+      // No words of his own: no job to name or carry on.
+      ask.words === "" ||
+      // Files are outside text, and "that page" means nothing without the pointer: a job could
+      // take neither along. What she was saying when he cut in is not needed, and does not count.
+      ask.keptOut ||
       budget?.isStopped() !== true ||
       (budget.kind !== "spoken" && budget.kind !== "typed") ||
       budget.notStarted().length === 0 ||
@@ -5202,7 +5240,10 @@ export class Brain {
       // A preview does nothing for real, and a job in the background would.
       dryRun ||
       this.offerClock() - offer.endedAt > OFFER_LAPSE_MS ||
-      !matchesCarryOn(message.text, this.herName())
+      // His words alone: cutting in on the offer line, or pointing as he says "do it", adds text.
+      !matchesCarryOn(ownerWordsOf(message.text), this.herName()) ||
+      // Files sent with it are for her to read: the job would go on without them.
+      carriesFiles(message.text)
     ) {
       return false;
     }

@@ -161,6 +161,11 @@ export interface WorkflowStepExecutionResult {
   reason?: string;
   /** The run was stopped (cancelled, paused or timed out) while this step ran or before it. */
   cancelled?: boolean;
+  /**
+   * With `cancelled`: this step's tool had been called when the run stopped, so what it does
+   * may have partly happened. Without it, a cancelled step never started.
+   */
+  reachedTool?: boolean;
   /** True when crash-recovery probe confirmed this external step was already applied before restart. */
   recoveredByProbe?: boolean;
   /** External completion receipt recorded or recovered for this step. */
@@ -3123,6 +3128,8 @@ export class WorkflowRunner {
     externalEffect?: ExternalStepEffectDescriptor | null;
     reason?: string;
     nonRepairable?: boolean;
+    /** The step's tool was called (whatever came of it). */
+    reachedTool?: boolean;
   }> {
     const gate = await this.gateStep(workflow, step, params, options, turnState);
     // An MCP or plugin step that ends before its executor runs it is written down here; one
@@ -3412,6 +3419,7 @@ export class WorkflowRunner {
       return {
         ok: false,
         externalEffect,
+        reachedTool: true,
         reason: execRes.error ?? `Step "${step.id}" failed.`,
         ...(options.signal?.aborted ? { nonRepairable: true } : {}),
       };
@@ -3432,6 +3440,7 @@ export class WorkflowRunner {
           ok: false,
           nonRepairable: true,
           externalEffect,
+          reachedTool: true,
           reason: err instanceof Error ? err.message : String(err),
         };
       }
@@ -3439,6 +3448,7 @@ export class WorkflowRunner {
         return {
           ok: false,
           externalEffect,
+          reachedTool: true,
           reason: `Step "${step.id}" output did not match expectedOutputPattern "${step.expectedOutputPattern}".`,
         };
       }
@@ -3454,7 +3464,12 @@ export class WorkflowRunner {
         (turnState?.noteOutsideText ?? options.onOutsideText)?.();
       }
       if (!postRes.ok) {
-        return { ok: false, externalEffect, reason: postRes.reason ?? "PostCheck failed." };
+        return {
+          ok: false,
+          externalEffect,
+          reachedTool: true,
+          reason: postRes.reason ?? "PostCheck failed.",
+        };
       }
     }
 
@@ -3463,6 +3478,7 @@ export class WorkflowRunner {
       output: execRes.output,
       ...(execRes.receipt !== undefined ? { receipt: execRes.receipt } : {}),
       externalEffect,
+      reachedTool: true,
     };
   }
 
@@ -3849,7 +3865,12 @@ export class WorkflowRunner {
       );
     }
     // Ends the run at step `idx`, which was cut off (`detail` says how) or never started.
-    const stopped = async (idx: number, detail?: string): Promise<WorkflowExecutionResult> => {
+    // `reachedTool`: that step's tool had been called, so it may have partly happened.
+    const stopped = async (
+      idx: number,
+      detail?: string,
+      reachedTool = false,
+    ): Promise<WorkflowExecutionResult> => {
       const reason = signal ? stoppedReason(signal) : "Stopped.";
       const isPauseOrTakeover = /\b(?:paused|took over)\b/i.test(reason);
       if (this.durableStore && runId) {
@@ -3868,6 +3889,7 @@ export class WorkflowRunner {
           repaired: false,
           reason: detail ?? reason,
           cancelled: true,
+          ...(reachedTool ? { reachedTool: true } : {}),
         });
       }
       const latestRun = this.durableStore && runId ? this.durableStore.getWorkflowRun(runId) : undefined;
@@ -3982,7 +4004,7 @@ export class WorkflowRunner {
         options.onStepComplete?.(idx);
         continue;
       }
-      if (signal?.aborted) return stopped(idx, firstTry.reason);
+      if (signal?.aborted) return stopped(idx, firstTry.reason, firstTry.reachedTool === true);
 
       if (!hasRepair || firstTry.nonRepairable) {
         const failReason = scrubDurableText(firstTry.reason ?? `Step "${step.id}" failed.`);
@@ -4014,8 +4036,11 @@ export class WorkflowRunner {
 
       let lastFailure = firstTry.reason ?? "Step check failed.";
       let stepRepaired = false;
+      // Whether any try of this step (the first, or a patched one) called its tool: if the run
+      // is stopped now, what that call did may have partly happened.
+      let reachedTool = firstTry.reachedTool === true;
       for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-        if (signal?.aborted) return stopped(idx);
+        if (signal?.aborted) return stopped(idx, undefined, reachedTool);
         llmCalls += 1;
         try {
           const patch = await this.invokeRepairModel(
@@ -4047,6 +4072,7 @@ export class WorkflowRunner {
             turnState,
             runId,
           );
+          if (recheck.reachedTool === true) reachedTool = true;
           if (recheck.ok) {
             const nowIso = this.now().toISOString();
             const nextSteps = activeWorkflow.steps.map((s, sIdx) =>
@@ -4142,6 +4168,10 @@ export class WorkflowRunner {
           }
         }
       }
+
+      // Stopped during a repair (the patched step, or the repair model's answer, was cut off):
+      // a stop, not a failure, whichever ended the loop.
+      if (!stepRepaired && signal?.aborted) return stopped(idx, lastFailure, reachedTool);
 
       if (!stepRepaired) {
         const safeLastFailure = scrubDurableText(lastFailure);

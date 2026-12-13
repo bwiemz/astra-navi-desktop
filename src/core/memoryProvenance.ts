@@ -334,16 +334,36 @@ const ATTACHED_HEAD = /^\[(?:Dropped|Attached) /;
 /** What `formatAttachedPrompt` sends as his request when he typed nothing with the files. */
 const DEFAULT_ATTACHED_BODY = "Please inspect the attached file(s) and help me with them.";
 
+/** An element he pointed at on screen, as it rides along with his words (`formatForPrompt`). */
+const POINTED_ELEMENT = /<pointed_element\b[^>]*>[\s\S]*?<\/pointed_element>/i;
+/** Every one of them, to take out: `replace` starts a global one from the beginning each time. */
+const POINTED_ELEMENTS = new RegExp(POINTED_ELEMENT.source, "gi");
+
+/** A message without an element he pointed at on screen, or what she was saying when he cut in. */
+function withoutPointedOrHeard(text: string): string {
+  return text
+    .replace(POINTED_ELEMENTS, " ")
+    .replace(/^\s*\[Interrupted mid-sentence[^\n]*\]\s*\n?/i, "")
+    .trim();
+}
+
+/** Whether a message comes with files he dropped or attached (see `formatAttachedPrompt`). */
+export function carriesFiles(text: string): boolean {
+  return ATTACHED_HEAD.test(withoutPointedOrHeard(text));
+}
+
+/** Whether an element he pointed at on screen rides along with a message. */
+export function pointsAtScreen(text: string): boolean {
+  return POINTED_ELEMENT.test(text);
+}
+
 /**
  * The part of a message that is his own: outside text that rides along with it (an element he
  * pointed at on screen, what she was saying aloud when he cut in, the text read from a file he
  * dropped) is taken out.
  */
 export function ownerWordsOf(text: string): string {
-  const own = text
-    .replace(/<pointed_element\b[^>]*>[\s\S]*?<\/pointed_element>/gi, " ")
-    .replace(/^\s*\[Interrupted mid-sentence[^\n]*\]\s*\n?/i, "")
-    .trim();
+  const own = withoutPointedOrHeard(text);
   if (!ATTACHED_HEAD.test(own)) return own;
   // `formatAttachedPrompt` puts the files first and what he typed last, trimmed, after a blank
   // line; a file's own text may hold blank lines, so only what follows the last one is his.

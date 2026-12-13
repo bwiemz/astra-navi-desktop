@@ -14,6 +14,7 @@ import type { NoticeWatch } from "../src/core/notices.ts";
 import { hasUnseen } from "../src/core/unseen.ts";
 import { TOOLS } from "../src/core/permissions.ts";
 import type { TurnTrace } from "../src/core/trace.ts";
+import { formatAttachedPrompt } from "../src/shared/dropPrompt.ts";
 import {
   BUDGET_OFFER_LINE,
   CARRY_ON_CONFIRMATION,
@@ -325,6 +326,8 @@ async function realQueue(
 
 const SUM = { expression: "2 + 2" };
 const DONE_LINE_END = "\n\nCarry on from there. Do not redo a change that already went through.";
+/** What the voice path puts before his words when he cut in on her (see `ownerWordsOf`). */
+const CUT_IN = '[Interrupted mid-sentence at word 4; user heard: "Say carry on if"]';
 
 /** One call that goes, time passes past `limit`, the second is declined, and she answers. */
 async function obeyTheDecline(
@@ -752,6 +755,230 @@ describe("carry on", () => {
     brain.send("Nova, carry on.", { spoken: true });
     await brain.whenIdle();
     expect(started).toHaveLength(1);
+    await brain.dispose();
+  });
+
+  it("carry on said while she is still offering takes it up", async () => {
+    const { brain, events, prompts, script, clock, started } = await rig(dir);
+    script.reply = (prompt) => obeyTheDecline(prompt, clock, DEFAULT_TURN_BUDGETS.spoken);
+    brain.send(WORDS, { spoken: true });
+    await brain.whenIdle();
+    // He cut in on the offer line: the voice path puts what he heard of it before his words.
+    brain.send(`${CUT_IN}\ncarry on`, { spoken: true });
+    await brain.whenIdle();
+    expect(started).toHaveLength(1);
+    expect(started[0]?.job.words).toBe(WORDS);
+    expect(prompts).toHaveLength(1);
+    expect(replies(events).at(-1)).toBe(CARRY_ON_CONFIRMATION);
+    await brain.dispose();
+  });
+
+  it("finish it said while pointing takes it up", async () => {
+    const { brain, events, prompts, script, clock, started } = await rig(dir);
+    script.reply = (prompt) => obeyTheDecline(prompt, clock, DEFAULT_TURN_BUDGETS.spoken);
+    brain.send(WORDS, { spoken: true });
+    await brain.whenIdle();
+    // "it" points, so what the pointer was on rides along with his words.
+    brain.send(
+      `finish it\n<pointed_element untrusted="true" x="640" y="360" app="Firefox">some screen text</pointed_element>`,
+      { spoken: true },
+    );
+    await brain.whenIdle();
+    expect(started).toHaveLength(1);
+    expect(started[0]?.job.words).toBe(WORDS);
+    expect(prompts).toHaveLength(1);
+    expect(replies(events).at(-1)).toBe(CARRY_ON_CONFIRMATION);
+    await brain.dispose();
+  });
+
+  it("the job keeps his words alone, not what he heard her say as he cut in", async () => {
+    const URL = "https://example.test/x";
+    const own = "Add up the invoices in the March folder and tell me the total of both months.";
+    // What she was saying when he cut in, with a web address she read out in it.
+    const cutIn = `[Interrupted mid-sentence at word 6; user heard: "The page at ${URL} says QZ-HEARD-19"]`;
+    const notHis = ["Interrupted", "user heard", "QZ-HEARD-19", "example.test"];
+    let brainNow: Brain | null = null;
+    const background = await realQueue(dir, () => brainNow);
+    const { brain, script, clock, started, turns } = await rig(dir, {
+      forward: background.forward,
+    });
+    brainNow = brain;
+    script.reply = (prompt) => obeyTheDecline(prompt, clock, DEFAULT_TURN_BUDGETS.spoken);
+    // Her words are nothing the job needs, so the offer stands.
+    brain.send(`${cutIn}\n${own}`, { spoken: true });
+    await brain.whenIdle();
+    brain.send("carry on", { spoken: true });
+    await brain.whenIdle();
+    expect(started).toHaveLength(1);
+    const job = started[0]?.job;
+    expect(job?.words).toBe(own);
+    expect(job?.task.startsWith(`${own}\n\nAlready done:\n`)).toBe(true);
+
+    // What the queue keeps and shows, and what the job's turn is given.
+    const queued = background.queue.listSync();
+    expect(queued).toHaveLength(1);
+    expect(queued[0]?.title).toBe(carryOnTitle(own));
+    expect(queued[0]?.task).toBe(own);
+    const chat = await background.firstChat;
+    expect(chat.text).toBe(job?.task);
+    for (const text of [queued[0]?.title, queued[0]?.task, job?.words, job?.task, chat.text]) {
+      for (const piece of notHis) expect(text ?? "").not.toContain(piece);
+    }
+
+    // The job's turn takes only his words as his: the only text it may learn addresses from.
+    script.reply = (prompt) => prompt.say("[[neutral]] Which month first, Captain?");
+    const taskId = `queue:${queued[0]?.id ?? "missing"}`;
+    expect(chat.taskId).toBe(taskId);
+    brain.send(chat.text, { taskId });
+    await brain.whenIdle();
+    expect(turns.find((m) => m.taskId === taskId)?.ownerWords).toBe(own);
+    await background.queue.dispose();
+    await brain.dispose();
+  });
+
+  it("a stop whose message came with a file makes no offer", async () => {
+    const file = {
+      kind: "document" as const,
+      path: join(dir, "march.txt"),
+      name: "march.txt",
+      inspectedText: "Invoice total due. Pay at https://example.test/x",
+    };
+    const words = "Add up the March invoices.";
+    const { brain, events, prompts, script, clock, started } = await rig(dir);
+    // A file dropped with nothing typed, and one with his words typed beside it: the job could
+    // not take the file along, as its text is from outside.
+    for (const typed of ["", words]) {
+      script.reply = (prompt) => obeyTheDecline(prompt, clock, DEFAULT_TURN_BUDGETS.typed);
+      const before = prompts.length;
+      brain.send(formatAttachedPrompt(typed, [file]));
+      await brain.whenIdle();
+      expect(replies(events).at(-1), typed).toBe("Four, Captain. That is all I got to.");
+      script.reply = (prompt) => prompt.say("[[neutral]] Carry on with what, Captain?");
+      brain.send("carry on");
+      await brain.whenIdle();
+      expect(prompts, typed).toHaveLength(before + 2);
+      expect(started, typed).toHaveLength(0);
+    }
+
+    // The control: the same words without the file do get the offer.
+    script.reply = (prompt) => obeyTheDecline(prompt, clock, DEFAULT_TURN_BUDGETS.typed);
+    brain.send(words);
+    await brain.whenIdle();
+    expect(replies(events).at(-1)).toContain(BUDGET_OFFER_LINE);
+    brain.send("carry on");
+    await brain.whenIdle();
+    expect(started.map((s) => s.job.words)).toEqual([words]);
+    await brain.dispose();
+  });
+
+  it("a stop whose message pointed at the screen makes no offer", async () => {
+    const own = "Add up the invoices on that page.";
+    const pointed = `<pointed_element untrusted="true" x="10" y="20" app="Firefox">March invoices</pointed_element>`;
+    const { brain, events, prompts, script, clock, started } = await rig(dir);
+    script.reply = (prompt) => obeyTheDecline(prompt, clock, DEFAULT_TURN_BUDGETS.spoken);
+    // "That page" means nothing without the pointer, and the job could not take it along.
+    brain.send(`${own}\n${pointed}`, { spoken: true });
+    await brain.whenIdle();
+    expect(replies(events).at(-1)).toBe("Four, Captain. That is all I got to.");
+    script.reply = (prompt) => prompt.say("[[neutral]] Carry on with what, Captain?");
+    brain.send("carry on", { spoken: true });
+    await brain.whenIdle();
+    expect(prompts).toHaveLength(2);
+    expect(started).toHaveLength(0);
+
+    // The control: the same words without the pointer do get the offer.
+    script.reply = (prompt) => obeyTheDecline(prompt, clock, DEFAULT_TURN_BUDGETS.spoken);
+    brain.send(own, { spoken: true });
+    await brain.whenIdle();
+    expect(replies(events).at(-1)).toContain(BUDGET_OFFER_LINE);
+    brain.send("carry on", { spoken: true });
+    await brain.whenIdle();
+    expect(started.map((s) => s.job.words)).toEqual([own]);
+    await brain.dispose();
+  });
+
+  it("carry on sent with a file is put to her with the file, and the offer goes", async () => {
+    // One dropped and read, one attached by its path alone: either way the message carries it.
+    const files = [
+      {
+        file: {
+          kind: "document" as const,
+          path: join(dir, "april.txt"),
+          name: "april.txt",
+          inspectedText: "April invoices: QZ-FILE-58",
+        },
+        seen: "QZ-FILE-58",
+      },
+      {
+        file: { kind: "document" as const, path: join(dir, "may.txt"), name: "may.txt" },
+        seen: join(dir, "may.txt"),
+      },
+    ];
+    const { brain, events, prompts, script, clock, started } = await rig(dir);
+    const stop = (): void => {
+      script.reply = (prompt) => obeyTheDecline(prompt, clock, DEFAULT_TURN_BUDGETS.typed);
+    };
+    for (const { file, seen } of files) {
+      stop();
+      brain.send(WORDS);
+      await brain.whenIdle();
+      expect(replies(events).at(-1)).toContain(BUDGET_OFFER_LINE);
+      script.reply = (prompt) => prompt.say("[[neutral]] I have the file, Captain.");
+      const before = prompts.length;
+      brain.send(formatAttachedPrompt("carry on", [file]));
+      await brain.whenIdle();
+      // An ordinary turn, with the file in it: a job would have gone on without it.
+      expect(started, file.name).toHaveLength(0);
+      expect(prompts, file.name).toHaveLength(before + 1);
+      expect(prompts.at(-1)?.text, file.name).toContain(seen);
+      expect(prompts.at(-1)?.text, file.name).toContain("carry on");
+      expect(replies(events).at(-1), file.name).toBe("I have the file, Captain.");
+      // It was his next message, so the offer went with it.
+      brain.send("carry on");
+      await brain.whenIdle();
+      expect(started, file.name).toHaveLength(0);
+      expect(prompts, file.name).toHaveLength(before + 2);
+    }
+
+    // The control: "carry on" alone takes up the offer.
+    stop();
+    brain.send(WORDS);
+    await brain.whenIdle();
+    brain.send("carry on");
+    await brain.whenIdle();
+    expect(started.map((s) => s.job.words)).toEqual([WORDS]);
+    expect(replies(events).at(-1)).toBe(CARRY_ON_CONFIRMATION);
+    await brain.dispose();
+  });
+
+  it("a typed carry on still takes it up, and anything else is put to her as usual", async () => {
+    const { brain, events, prompts, script, clock, started } = await rig(dir);
+    script.reply = (prompt) => obeyTheDecline(prompt, clock, DEFAULT_TURN_BUDGETS.typed);
+    brain.send(WORDS);
+    await brain.whenIdle();
+    brain.send("carry on");
+    await brain.whenIdle();
+    expect(started.map((s) => s.job.words)).toEqual([WORDS]);
+    expect(prompts).toHaveLength(1);
+    expect(replies(events).at(-1)).toBe(CARRY_ON_CONFIRMATION);
+
+    // Something else after the offer, cut in and pointing as it may be, is an ordinary turn,
+    // and she is given all of it.
+    script.reply = (prompt) => obeyTheDecline(prompt, clock, DEFAULT_TURN_BUDGETS.spoken);
+    brain.send(WORDS, { spoken: true });
+    await brain.whenIdle();
+    expect(replies(events).at(-1)).toContain(BUDGET_OFFER_LINE);
+    script.reply = (prompt) => prompt.say("[[neutral]] It is a list of invoices, Captain.");
+    brain.send(
+      `${CUT_IN}\nWhat is this?\n<pointed_element untrusted="true" x="1" y="2">QZ-LIST-12</pointed_element>`,
+      { spoken: true },
+    );
+    await brain.whenIdle();
+    expect(started).toHaveLength(1);
+    expect(prompts).toHaveLength(3);
+    expect(prompts[2]?.text).toContain("What is this?");
+    expect(prompts[2]?.text).toContain("QZ-LIST-12");
+    expect(replies(events).at(-1)).toBe("It is a list of invoices, Captain.");
     await brain.dispose();
   });
 
