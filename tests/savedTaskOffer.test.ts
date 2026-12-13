@@ -146,6 +146,16 @@ describe("a false 'saved' claim in the present tense (N4)", () => {
   });
 
   it.each([
+    "Not to worry, I saved it as a task.",
+    "No problem, the task is saved.",
+    "No worries, I've saved it as a task.",
+    "No worries I saved it as a task.",
+    'Your task "Do not disturb" is saved.',
+  ])("a false claim after an interjection or a quoted name is still caught: %s", (said) => {
+    expect(claimsTaskSaved(said)).toBe(true);
+  });
+
+  it.each([
     "Okay, it wasn't saved as a task.",
     "I haven't saved it as a task.",
     "No task has been saved yet.",
