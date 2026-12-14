@@ -3653,22 +3653,21 @@ export class Brain {
                 // A saved task or skill that ran did something, as an action tool does. These
                 // handlers write no trace record, so it is counted here, by how the reply reads:
                 // one that did not run ("Not run: ...", "That failed: ...") adds nothing.
+                // Only while its own answer is the one being written, as for a traced call.
                 if (
                   (toolName.startsWith("workflow:") || toolName.startsWith("skill:")) &&
                   typeof result === "string" &&
-                  !looksLikeFailedResult(result)
+                  !looksLikeFailedResult(result) &&
+                  this.isBeingWritten(signal)
                 ) {
                   this.actionsRun += 1;
                   // And it went through: a job "carry on" starts is told so, and does not redo it.
-                  // Only while its own answer is the one being written, as for a traced call.
-                  if (this.abort?.signal === signal) {
-                    this.untracedRuns.push({
-                      tool: toolName,
-                      result: clipForTrace(withoutSecrets(result)),
-                      outcome: "done",
-                      after: this.tracedCalls.length,
-                    });
-                  }
+                  this.untracedRuns.push({
+                    tool: toolName,
+                    result: clipForTrace(withoutSecrets(result)),
+                    outcome: "done",
+                    after: this.tracedCalls.length,
+                  });
                 }
                 if (stoppedUnderIt) {
                   this.noteCutCall(toolName, signal, tracedBefore, untracedBefore, result);
@@ -5815,6 +5814,15 @@ export class Brain {
     });
   }
 
+  /**
+   * Whether the answer begun under `turn` is still the one being written. A call that outlives
+   * its answer, cut off by his edit and back during the edit's turn, belongs to neither (8B-1):
+   * it goes in no trace and counts for no turn. Its taint still stands.
+   */
+  private isBeingWritten(turn: AbortSignal | undefined): boolean {
+    return turn === undefined || this.abort?.signal === turn;
+  }
+
   private toolHost(maxToolSteps?: number): ToolHost {
     const { deps } = this;
     // The stop of the turn this host serves: a call outliving that turn tells self-repair nothing.
@@ -6014,8 +6022,9 @@ export class Brain {
           deps.engine.markSessionLocalOnly?.();
         }
         if (
-          ACTION_TOOLS.has(toolName) ||
-          (toolName.startsWith("mcp:") && !deps.mcp?.isReadOnlyTool(toolName))
+          this.isBeingWritten(turnStop) &&
+          (ACTION_TOOLS.has(toolName) ||
+            (toolName.startsWith("mcp:") && !deps.mcp?.isReadOnlyTool(toolName)))
         ) {
           this.actionsRun += 1;
         }
@@ -6031,7 +6040,7 @@ export class Brain {
       traced: (call) => {
         // A call outliving its answer belongs to none (8B-1): one that comes back once another
         // answer is being written (his edit's) is not that answer's call.
-        if (turnStop === undefined || this.abort?.signal === turnStop) {
+        if (this.isBeingWritten(turnStop)) {
           this.tracedCalls.push({
             ...call,
             endedAt: Date.now(),
@@ -6054,6 +6063,8 @@ export class Brain {
       finished: (record) => {
         if (record.tool.startsWith("mcp:")) this.mcpTaint = true;
         if (NEVER_SAVED.has(record.tool)) this.turnReadUnsaved = true;
+        // Back after his edit cut it off: it did nothing for the answer now being written.
+        if (!this.isBeingWritten(turnStop)) return;
         // An action that did not work is no action: a reminder whose time could not be
         // understood set nothing, and "timer set!" after it is as empty as with no call.
         if (record.ok) this.toolsDone += 1;
