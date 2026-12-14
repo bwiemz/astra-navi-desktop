@@ -256,6 +256,8 @@ export function registerSelfRepairSubsystem(
   let brainMode: BrainMode = "none";
   /** The class of her newest turn error, never its text; cleared when a brain job ends. */
   let lastTurnError: ErrorClass | null = null;
+  /** When a reply her own brain wrote last worked (`turnOk`), or null. */
+  let lastTurnOkAt: number | null = null;
   let pendingAside: string | null = null;
   /** The journal's jobs, oldest first, as of the last read: for the sync self-check line. */
   let jobs: RepairJob[] = [];
@@ -437,6 +439,7 @@ export function registerSelfRepairSubsystem(
         inProcess: mode === "in-process",
         ...(mode === "managed" ? { managedServer: liveManagedServer(daemon) } : {}),
         lastTurnError: () => lastTurnError,
+        lastTurnOkAt: () => lastTurnOkAt,
         turnInFlight: () => daemon.getBrain()?.isTurnActive() === true,
       }),
     );
@@ -527,6 +530,7 @@ export function registerSelfRepairSubsystem(
     // A reply her brain wrote: a kept error would have a lifted latch repair a working brain.
     turnOk: () => {
       lastTurnError = null;
+      lastTurnOkAt = clock.now();
     },
   };
 

@@ -1211,6 +1211,91 @@ describe("the brain target under a supervisor", () => {
     expect(sup.state().givenUp).toEqual([]);
   });
 
+  it("a good turn during a try ends the job before its next fix: no rehash, no smaller brain, no latch", async () => {
+    const { clock, sup } = supervisor();
+    const engine = new FakeEngine();
+    engine.verifies = () => false;
+    let lastTurnError: ErrorClass | null = "load";
+    let okAt: number | null = null;
+    let letGo: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => {
+      letGo = resolve;
+    });
+    const reload = engine.repairReload.bind(engine);
+    engine.repairReload = async () => {
+      await held;
+      return reload();
+    };
+    sup.addTarget(
+      brainTarget(engine, {
+        lastTurnError: () => lastTurnError,
+        lastTurnOkAt: () => okAt,
+        turnInFlight: () => false,
+      }),
+    );
+    const job = sup.runJob("brain", { target: "brain", errorClass: "load" }, "turn-error");
+    await clock.advance(1_000);
+    // While the reload runs, a turn of hers goes well (never seen as a use: it fell between reads).
+    lastTurnError = null;
+    okAt = clock.now();
+    letGo();
+    expect(await settle(clock, job)).toBe("cancelled");
+    const [ended] = sup.state().jobs;
+    expect(ended?.detail).toBe(WORKS_NOW_NOTE);
+    expect(ended?.attempts.map((a) => a.fix)).toEqual(["reload"]);
+    expect(engine.calls).toEqual(["override:none", "reload", "verify"]);
+    expect(sup.state().givenUp).toEqual([]);
+  });
+
+  it("a good turn followed by a failed one does not end the job: its next fix runs", async () => {
+    const { clock, sup } = supervisor();
+    const engine = new FakeEngine();
+    engine.verifies = () => false;
+    let lastTurnError: ErrorClass | null = "load";
+    let okAt: number | null = null;
+    let letGo: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => {
+      letGo = resolve;
+    });
+    const reload = engine.repairReload.bind(engine);
+    engine.repairReload = async () => {
+      await held;
+      return reload();
+    };
+    sup.addTarget(
+      brainTarget(engine, {
+        lastTurnError: () => lastTurnError,
+        lastTurnOkAt: () => okAt,
+        turnInFlight: () => false,
+      }),
+    );
+    const job = sup.runJob("brain", { target: "brain", errorClass: "load" }, "turn-error");
+    await clock.advance(1_000);
+    okAt = clock.now();
+    // The next turn fails again: the brain is still broken.
+    lastTurnError = "load";
+    letGo();
+    await settle(clock, job);
+    expect(engine.calls).toContain("rehash");
+  });
+
+  it("a good turn from before the job began does not end it", async () => {
+    const { clock, sup } = supervisor();
+    const engine = new FakeEngine();
+    engine.verifies = () => false;
+    await clock.advance(1_000);
+    const okAt = clock.now() - 500;
+    sup.addTarget(
+      brainTarget(engine, {
+        lastTurnError: () => null,
+        lastTurnOkAt: () => okAt,
+        turnInFlight: () => false,
+      }),
+    );
+    await settle(clock, sup.runJob("brain", { target: "brain", errorClass: "load" }, "turn-error"));
+    expect(engine.calls).toContain("rehash");
+  });
+
   it("a job waiting behind a turn longer than 5 min ends with no give-up when the turn succeeds (NB3)", async () => {
     const { clock, sup } = supervisor();
     const engine = new FakeEngine();

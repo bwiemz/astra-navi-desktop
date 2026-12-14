@@ -783,6 +783,32 @@ describe("the caution: only a turn her broken brain failed carries one", () => {
     expect(rig.cautions).toEqual([]);
   });
 
+  it("a good turn while a brain repair's try runs ends the job before its next fix, unreported", async () => {
+    const engine = new FakeEngine();
+    let release: () => void = () => undefined;
+    engine.reloadGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const rig = await makeRig({ engine });
+    await rig.config.update({ selfRepair: { enabled: true, maxAttempts: 3 } });
+    await rig.start();
+    const reloading = nextEvent(rig, (e) => e.kind === "brain" && e.phase === "attempt");
+    rig.handle.hint({ kind: "turn-error", errorClass: "load" });
+    await driveUntil(rig, reloading);
+    await rig.clock.advance(1_000);
+    // Her next reply works while the reload is still under way.
+    rig.brainSinks.at(-1)?.turnOk();
+    const ended = nextEvent(rig, (e) => e.kind === "brain" && e.phase === "cancelled");
+    release();
+    await settle(rig, ended);
+    const job = rig.handle.supervisor.state().jobs.find((j) => j.target === "brain");
+    expect(job?.detail).toBe(WORKS_NOW_NOTE);
+    expect(job?.attempts).toHaveLength(1);
+    expect(rig.notices).toEqual([]);
+    rig.handle.hint({ kind: "turn-error", errorClass: "load" });
+    expect(rig.cautions).toEqual([]);
+  });
+
   it("a turn error with self-repair off, or from a brain that is not hers, raises none", async () => {
     const rig = await makeRig({ engine: new FakeEngine() });
     await rig.config.update({ selfRepair: { enabled: true, maxAttempts: 3 } });

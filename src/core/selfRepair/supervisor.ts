@@ -74,9 +74,10 @@ export interface RepairTarget {
   voiceOrHearing?: boolean;
   /**
    * Why the part must not be repaired now, after a choice of his made during the job (a download
-   * he paused), or null. Read before each try: the job then ends as stopped, with no report.
+   * he paused) or proof it works since the job began at `since` (a good turn of her brain), or
+   * null. Read before each try: the job then ends as stopped, with no report.
    */
-  standDown?(): string | null;
+  standDown?(since?: number): string | null;
 }
 
 export type SupervisorOptions = {
@@ -685,9 +686,13 @@ export class RepairSupervisor {
    * Why a job ends untried once its part reads as not broken after a use (NB3): a healthy part is
    * "no longer broken"; one off or busy keeps its own stand-down note, if it has one.
    */
-  private notBrokenNote(target: RepairTarget, state: ProbeResult["state"]): string | undefined {
+  private notBrokenNote(
+    target: RepairTarget,
+    state: ProbeResult["state"],
+    since: number,
+  ): string | undefined {
     if (state === "ok") return WORKS_NOW_NOTE;
-    return target.standDown?.() ?? undefined;
+    return target.standDown?.(since) ?? undefined;
   }
 
   /**
@@ -928,13 +933,17 @@ export class RepairSupervisor {
         if (lease === "in-use") {
           const now = await this.probeAgain(target);
           if (now === "broken") return await finish("gave_up", null, IN_USE_NOTE);
-          return await finish("cancelled", null, this.notBrokenNote(target, now));
+          return await finish("cancelled", null, this.notBrokenNote(target, now, job.startedAt));
         }
         try {
           if (lease.wasInUse) {
             const now = await this.probeAgain(target);
             if (now !== "broken") {
-              return await finish("cancelled", null, this.notBrokenNote(target, now));
+              return await finish(
+                "cancelled",
+                null,
+                this.notBrokenNote(target, now, job.startedAt),
+              );
             }
           }
           // The limit may have been lowered during the wait.
@@ -943,7 +952,7 @@ export class RepairSupervisor {
           if (safe === null) return await finish("cancelled", null);
           if (safe) return await finish("cancelled", null, SAFE_MODE_NOTE);
           if (signal.aborted) return await finish("cancelled", null);
-          const why = target.standDown?.() ?? null;
+          const why = target.standDown?.(job.startedAt) ?? null;
           if (why !== null) return await finish("cancelled", null, why);
           done += 1;
           seq += 1;

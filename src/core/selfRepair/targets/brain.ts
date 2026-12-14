@@ -4,6 +4,7 @@ import type { LocalEngine } from "../../engine.ts";
 import type { ErrorClass } from "../signature.ts";
 import {
   RepairStepSkipped,
+  WORKS_NOW_NOTE,
   type ProbeResult,
   type RepairFix,
   type RepairTarget,
@@ -42,6 +43,11 @@ export type BrainTargetDeps = {
    * aborted and overflowed turns, so a class here is an engine failure.
    */
   lastTurnError: () => ErrorClass | null;
+  /**
+   * When a reply her own brain wrote last worked (the host's `turnOk`), or null. A good turn
+   * since a job began, with no turn error after it, ends the job before its next fix.
+   */
+  lastTurnOkAt?: () => number | null;
   turnInFlight: () => boolean;
 };
 
@@ -127,10 +133,16 @@ export function brainTarget(engine: EngineLike, deps: BrainTargetDeps): RepairTa
     inUseCapMs: DOWNLOAD_STEP_TIMEOUT_MS,
     // Paused during a job, or a load refused for want of a card: every fix here would load, so
     // the job ends rather than fail its tries.
-    standDown: () => {
-      if (!inProcess) return null;
-      if (engine.downloadPaused) return DOWNLOAD_PAUSED_NOTE;
-      return engine.needsGraphicsCard ? NEEDS_CARD_NOTE : null;
+    standDown: (since) => {
+      if (inProcess && engine.downloadPaused) return DOWNLOAD_PAUSED_NOTE;
+      if (inProcess && engine.needsGraphicsCard) return NEEDS_CARD_NOTE;
+      // A good turn since the job began, and no failed one after it: she works, so the next fix
+      // would only reload a working brain (a turn wholly inside a wait is never seen as a use).
+      const okAt = deps.lastTurnOkAt?.() ?? null;
+      if (since !== undefined && okAt !== null && okAt > since && deps.lastTurnError() === null) {
+        return WORKS_NOW_NOTE;
+      }
+      return null;
     },
   };
 }
