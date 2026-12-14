@@ -7,6 +7,7 @@ import type { CompanionStateData } from "../core/companionState.ts";
 import type { Config, ConfigStore } from "../core/config.ts";
 import {
   classifyVoiceCommandOwnership,
+  isLockScreenRefusal,
   parseFastVoiceCommand,
   tryHandleFastVoiceCommand,
   warmFastVoiceEarcons,
@@ -16,6 +17,7 @@ import {
   type FastVoiceLatencyTelemetry,
   type FastVoiceTimerManager,
 } from "../core/fastVoiceCommands.ts";
+import type { FastFollowUps } from "../core/fastFollowUps.ts";
 import type { GameWatch } from "../core/gameWatch.ts";
 import {
   dispatchVoiceCommand,
@@ -551,6 +553,54 @@ export function toSamples(value: unknown): Float32Array | null {
   return null;
 }
 
+/** One event of the stream her daemon answers forwarded words with, as the attached client gives it. */
+export interface ForwardedStreamEvent {
+  event: string;
+  params: unknown;
+}
+
+/**
+ * Plays the fast-path cues her daemon streams back for words this desktop forwarded to it, with one
+ * exception. While this PC is locked, the "stopped" cue that comes with the daemon's lock-screen
+ * refusal is dropped: the PC swallows the explicit form of such a command without a sound, and a
+ * follow-up it cannot read ("make that fifteen") must not make one either. The refusal's reply
+ * follows its cue on the stream, so while locked a "stopped" cue waits for that reply. "Hands
+ * off", allowed on a locked screen, has the same cue. Every other cue, and every cue while
+ * unlocked, plays at once.
+ */
+export function forwardedCuePlayer(
+  isScreenLocked: () => boolean,
+  play: (cue: VoiceEvent) => void,
+): (ev: ForwardedStreamEvent) => void {
+  let held: VoiceEvent | null = null;
+  return (ev) => {
+    if (ev.event === "text") {
+      const cue = held;
+      held = null;
+      const delta = (ev.params as { delta?: unknown } | null)?.delta;
+      if (cue && !(typeof delta === "string" && isLockScreenRefusal(delta))) play(cue);
+      return;
+    }
+    if (ev.event !== "voice.audio" || !ev.params || typeof ev.params !== "object") return;
+    const p = ev.params as { pcm16le?: unknown; sampleRate?: unknown; earcon?: unknown };
+    if (typeof p.pcm16le !== "string" || typeof p.sampleRate !== "number") return;
+    const buf = Buffer.from(p.pcm16le, "base64");
+    const samples = new Float32Array(Math.floor(buf.byteLength / 2));
+    for (let i = 0; i < samples.length; i += 1) {
+      samples[i] = buf.readInt16LE(i * 2) / 32768;
+    }
+    const cue: VoiceEvent = {
+      type: "audio",
+      samples,
+      sampleRate: p.sampleRate,
+      cues: [],
+      isFiller: true,
+    };
+    if (p.earcon === "stopped" && isScreenLocked()) held = cue;
+    else play(cue);
+  };
+}
+
 export interface VoiceControllerDeps {
   config: ConfigStore;
   mainWindow(): BrowserWindow | null;
@@ -594,6 +644,17 @@ export interface VoiceControllerDeps {
   voiceCommandHandlers?: Partial<VoiceCommandHandlers>;
   /** Optional durable timer manager for zero-LLM fast voice timer commands. */
   fastVoiceTimers?: FastVoiceTimerManager | (() => FastVoiceTimerManager | null);
+  /**
+   * The fast path's short memory of its last timer action, which reads "make that fifteen".
+   * Embedded it is her daemon's own; attached it is null, and the daemon reads its own.
+   */
+  fastFollowUps?: FastFollowUps | (() => FastFollowUps | null);
+  /**
+   * Attached: a fast command was carried out here (a stop is this desktop's), so her daemon's
+   * fast memory drops what it held, as it does for one carried out in her own process: "never
+   * mind" ends her "which one?". Not called for a preview.
+   */
+  clearAttachedFollowUps?: () => void;
   /** Optional Mission Inbox store for zero-LLM fast voice status/stop/undo commands. */
   missionInbox?: MissionInboxStore | (() => MissionInboxStore | null);
   /**
@@ -823,6 +884,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     (typeof deps.fastVoiceTimers === "function"
       ? deps.fastVoiceTimers()
       : deps.fastVoiceTimers) ?? null;
+  const resolveFastFollowUps = (): FastFollowUps | null =>
+    (typeof deps.fastFollowUps === "function" ? deps.fastFollowUps() : deps.fastFollowUps) ?? null;
   const resolveMissionInbox = (): MissionInboxStore | null =>
     (typeof deps.missionInbox === "function" ? deps.missionInbox() : deps.missionInbox) ?? null;
   const resolveGameWatch = (): Pick<GameWatch, "current"> | null =>
@@ -1378,7 +1441,11 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       (deps.brain() === null && typeof deps.onSpokenSend === "function");
     const pendingApproval =
       pendingPermissionIds.size > 0 || deps.hasPendingApproval?.() === true;
-    const parsedFast = parseFastVoiceCommand(said);
+    const timers = resolveFastVoiceTimers();
+    const followUps = resolveFastFollowUps();
+    // A bare follow-up ("make that fifteen") parses to nothing. The memory reads it as the command
+    // it stands for, so every gate below meets it as that command. Reading changes nothing.
+    const parsedFast = parseFastVoiceCommand(said) ?? followUps?.read(said, timers)?.parsed ?? null;
     const fastOwnership = parsedFast ? classifyVoiceCommandOwnership(parsedFast) : null;
     // Answered here, his words release a hold on her work; a stop ends that work instead.
     const stopWord = parsedFast?.kind === "stop";
@@ -1459,7 +1526,6 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         return "answered-here";
       }
 
-      const timers = resolveFastVoiceTimers();
       const inboxWithheld = isLocked || (pendingApproval && parsedFast.kind !== "task_status");
       const missionInbox = inboxWithheld ? null : resolveMissionInbox();
       // Attached, the inbox is the daemon's: "stop" asks it there, under the same conditions.
@@ -1494,6 +1560,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           return deps.config.update({ handsOff: enabled });
         },
         timers,
+        followUps,
         missionInbox,
         ...(stopTaskElsewhere ? { stopTaskElsewhere } : {}),
         gameWatch,
@@ -1572,6 +1639,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       } else {
         deps.hearing?.setRoute("fast");
         deps.fastVoice?.onResult?.(fastResult);
+        // Attached, this desktop holds no fast memory: her daemon's must hear of it too.
+        if (isAttached && !isDryRun) deps.clearAttachedFollowUps?.();
         answeredWithoutBrain(said, hereRelease);
         return "answered-here";
       }
@@ -1648,6 +1717,9 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         : {}),
     };
     if (localBrain) {
+      // His words are the brain's now: what the fast memory held is not what he is talking
+      // about. A preview is not his turn, so it leaves the memory.
+      if (!isDryRun) followUps?.clear();
       localBrain.send(promptText, spokenOpts);
     } else {
       deps.onSpokenSend?.(promptText, spokenOpts);

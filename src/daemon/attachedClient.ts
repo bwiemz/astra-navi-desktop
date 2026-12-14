@@ -607,6 +607,14 @@ export class AttachedDaemonClient {
   }
 
   /**
+   * A fast command ("never mind", "mute") was carried out on this desktop: her daemon's fast
+   * memory drops the timer it held or her open "which one?", as one carried out there would.
+   */
+  clearFollowUps(): Promise<{ ok: boolean }> {
+    return this.call("voice.clearFollowUps");
+  }
+
+  /**
    * He started talking over her (8B-1): asks her daemon to hold its work until his words are
    * known. Closing this connection settles the hold. An answer it does not know is "none".
    */
