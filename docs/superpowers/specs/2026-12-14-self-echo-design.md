@@ -80,8 +80,14 @@ A small class with an injected clock (`{ now?: () => number }`). It starts no ti
   filler with `clip.text`.
 - **A chunk counts only from its playback-start ack** (`ackPlaybackStart`, matched by `chunkId`). A chunk that is sent
   but never acked is not audible and finds no echo, which is the safe direction (adbb97 a).
-- **One clock** (63c502): every time in the history and in the check is main-process time through the injected `now`.
-  A renderer ack is stamped with its receipt time in main. Its `startedAtMs` is never mixed with main times.
+- **One clock** (63c502): epoch ms of the OS wall clock. In main, the history reads it only through voiceControl's
+  `nowMs()` (`deps.now`, a `Date` in production). The listener stamps `speechStartAt` and `speechEndAt` with `Date.now()`
+  in main. The renderer stamps a playback ack's `startedAtMs` with its own `Date.now()` (renderer voice.ts ~325, ~504),
+  which is the same OS clock. The ack keeps its own time, because a scheduled chunk can start seconds after the ack
+  arrives, and receipt time would misplace every word. An ack whose `startedAtMs` is more than 5 s before or 60 s after
+  `nowMs()` is treated as skewed and stamped `nowMs()` instead. Tests supply every time on the injected clock.
+  _(Corrected while planning: the receipt-time stamping first written here would be wrong by seconds for scheduled
+  chunks.)_
 - **Clipped on every playback cut** (f7dfc8 C1): stop, the barge-in pause, a backend rebuild or dispose
   (`rebuildVoice`), a backend error, and anything else that ends her audio early. The segment's end becomes the cut
   time, so his words just after a cut are never "while she was audible".
@@ -119,8 +125,10 @@ An utterance is her echo when **all** of these hold:
 - **What an echo does:** `return notForHer()` (voiceControl ~1091). Paused speech resumes, a hold is released with
   `not-for-her`, and the barge-in snapshot is spent. Nothing is sent to the daemon, so attached mode needs no daemon
   change and the daemon's fast memory and open question are untouched. A debug line logs it under `AI_CHAN_DEBUG`.
-  The hearing record keeps the not-for-her route and adds the reason `self-echo` as a field, so a dropped utterance can
-  be traced (Q4, adbb97 b). The window shows nothing (d9bb79).
+  It is traced by one log line, `[voice] self-echo: dropped N words`, always on and with no words in it; the words
+  themselves are logged only under `AI_CHAN_DEBUG` (Q4, adbb97 b). _(Corrected while planning: words that are not for
+  her never open a hearing turn, since `notForHer()` returns before `hearing.begin`, so there is no record to carry a
+  reason field. Adding turns for them would change the hearing panel.)_ The window shows nothing (d9bb79).
 - **Never breakage** (f7dfc8 C2): a dropped echo sends no repair hint and no hearing error. The check stays in
   `handleUtterance` and never moves into the listener, because self-repair's hearing round-trip check feeds a test
   phrase through `Listener.transcribeQueued` and must hear it.
@@ -143,7 +151,7 @@ Nothing on the brain side changes, and there are **no brain.ts, runtime.ts or fa
   behave exactly as for words that were not for her. A new route label would only add telemetry.
 - **Q5 accepted miss:** he says the very words she is saying, at the same moment (a chorus), and they are dropped.
   **Accept.** It is not a command he meant her to act on. The same goes for him cutting in with at least 3 of her
-  words while she is saying them (adbb97 b). Both are traceable through the `self-echo` reason.
+  words while she is saying them (adbb97 b). Both are traceable through the `self-echo` log line.
 - **Q6 base:** **next only** (see Non-goals).
 
 ## Tests (by behaviour)
@@ -210,6 +218,6 @@ Conditions folded in above:
 - word-level times within a chunk (5f0faf C1, 63c502, d9bb79);
 - one clock (63c502);
 - clip on every playback cut, and no repair hint, with the check never in the listener (f7dfc8 C1, C2);
-- a chunk counts from its ack, and the `self-echo` reason on the hearing record (adbb97 a, b);
+- a chunk counts from its ack, and a `self-echo` trace (adbb97 a, b; a log line, see §3);
 - main's timer echo as an open item (adbb97 c);
 - short replies don't parse, satellites are a non-goal, and no value-import cycle (5f0faf C2-C4).
