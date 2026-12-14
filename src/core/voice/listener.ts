@@ -1001,8 +1001,12 @@ export interface ListenerOptions {
     sttMs?: number,
     speaker?: HouseholdProfile | null,
     audioStats?: ListenerUtteranceAudioStats,
-    /** `speechEndAt` is when his speech ended (epoch ms), not when the endpoint was committed. */
-    meta?: { speechEndAt?: number },
+    /**
+     * `speechStartAt` is when the first voiced frame was detected (epoch ms); the pre-roll before it
+     * is not counted. `speechEndAt` is when his speech ended (epoch ms), not when the endpoint was
+     * committed.
+     */
+    meta?: { speechStartAt?: number; speechEndAt?: number },
   ): void;
   /**
    * Something heard ended without words: too short to count as speech (a click, a cough), or
@@ -1047,6 +1051,8 @@ export class Listener {
   private preRoll: Float32Array[] = [];
   private utterance: Float32Array[] = [];
   private recording = false;
+  /** Epoch ms when this utterance's recording began; set at both recording starts. */
+  private speechStartedAt = 0;
   private speechMs = 0;
   private silenceMs = 0;
   private announcedStart = false;
@@ -1389,6 +1395,7 @@ export class Listener {
       if (bargeEvent !== null) {
         if (!this.recording) {
           this.recording = true;
+          this.speechStartedAt = Date.now();
           this.utterance = [...this.preRoll, frame];
           this.preRoll = [];
           this.speechMs = FRAME_MS;
@@ -1418,6 +1425,7 @@ export class Listener {
       if (this.preRoll.length > PRE_ROLL_FRAMES) this.preRoll.shift();
       if (speechProbability < startAt) return;
       this.recording = true;
+      this.speechStartedAt = Date.now();
       this.utterance = [...this.preRoll];
       this.preRoll = [];
       this.speechMs = FRAME_MS;
@@ -1446,6 +1454,7 @@ export class Listener {
     // The time now minus the trailing silence so far: when his speech actually ended. Taken before
     // the endpoint detector runs, so its load or inference time is not counted as silence.
     const speechEndAt = Date.now() - this.silenceMs;
+    const speechStartAt = this.speechStartedAt;
     const tooLong = this.utterance.length * FRAME_MS >= MAX_UTTERANCE_MS;
     if (!tooLong) {
       const detector = this.options.endpointDetector;
@@ -1476,6 +1485,7 @@ export class Listener {
     const frames = this.utterance;
     const wasSpeech = this.announcedStart;
     this.recording = false;
+    this.speechStartedAt = 0;
     this.utterance = [];
     this.speechMs = 0;
     this.silenceMs = 0;
@@ -1540,7 +1550,7 @@ export class Listener {
         signalRms: computeRms(audio),
         noiseFloorRms: this.noiseFloorRms,
       };
-      this.options.onUtterance(text, sttMs, speaker, audioStats, { speechEndAt });
+      this.options.onUtterance(text, sttMs, speaker, audioStats, { speechStartAt, speechEndAt });
     } else {
       this.options.onEndedWithoutWords?.();
     }
