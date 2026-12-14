@@ -37,7 +37,7 @@ import {
   type ManagedLlamaStepTelemetry,
   type TokenLogprobEntry,
 } from "../src/core/llamaServerBackend.ts";
-import { Brain } from "../src/core/brain.ts";
+import { Brain, inferConformalModelTierFromHint } from "../src/core/brain.ts";
 import { ConfigStore } from "../src/core/config.ts";
 import type { LocalEngine } from "../src/core/engine.ts";
 import type { EnvironmentFacts } from "../src/core/environment.ts";
@@ -677,6 +677,18 @@ describe("H2.2 KV Compression (TurboQuant tq3_0 / Expected Attention) & EAGLE-3 
       schemaVersion: 1,
       modelTier: "default",
       alpha: 0.1,
+      threshold: 0.99,
+      sampleCount: 20,
+      correctSampleCount: 15,
+      errorSampleCount: 5,
+      empiricalErrorRateOnAdmitted: 0,
+      empiricalAbstentionRate: 0.25,
+      calibratedAt: "2026-12-14T00:00:00.000Z",
+    });
+    calStore.setProfile({
+      schemaVersion: 1,
+      modelTier: "9B",
+      alpha: 0.1,
       threshold: 0.45,
       sampleCount: 20,
       correctSampleCount: 15,
@@ -770,6 +782,8 @@ describe("H2.2 KV Compression (TurboQuant tq3_0 / Expected Attention) & EAGLE-3 
     await defaultBrain.dispose();
 
     // 2. Strict Verified Mode ON: logprobs captured -> Tier-1 + Tier-2 KLE + stock HTTP 404 probe fallback!
+    // Canonical `BRAIN_MODELS` ID `"standard"` MUST resolve tier `"9B"` (not `"default"`).
+    await config.update({ brain: "standard" });
     strictFlag = true;
     const strictBrain = new Brain({
       config,
@@ -782,12 +796,13 @@ describe("H2.2 KV Compression (TurboQuant tq3_0 / Expected Attention) & EAGLE-3 
       emit: (ev) => events.push(ev),
     });
 
-    // Confident low-entropy turn -> admitted cleanly, probe gracefully falls back to stock_fallback on HTTP 404
+    // Confident low-entropy turn -> admitted cleanly using `"9B"` calibrated profile, probe gracefully falls back to stock_fallback on HTTP 404
     nextLogprobs = makeConfidentLogprobs();
     nextReply = "Water boils at 100 C.";
     strictBrain.send("At what temperature does water boil?");
     await strictBrain.whenIdle();
     expect(seenPromptOpts[1]?.logprobs).toBe(true);
+    expect(strictBrain.getLastConformalDecision()?.modelTier).toBe("9B");
     expect(strictBrain.getLastConformalDecision()?.action).toBe("admit");
     expect(strictBrain.getLastHiddenStateProbeEval()?.mode).toBe("stock_fallback");
 
@@ -797,9 +812,25 @@ describe("H2.2 KV Compression (TurboQuant tq3_0 / Expected Attention) & EAGLE-3 
     nextReply = "The Mars rover license plate is XZ-991.";
     strictBrain.send("What is the Mars rover license plate?");
     await strictBrain.whenIdle();
+    expect(strictBrain.getLastConformalDecision()?.modelTier).toBe("9B");
     expect(strictBrain.getLastConformalDecision()?.action).toBe("abstain");
     expect(strictBrain.getLastConformalDecision()?.guardedReply).toContain(CONFIDENCE_ABSTAIN_MARKER);
     expect(events.some((e) => e.type === "caution")).toBe(true);
     await strictBrain.dispose();
+  });
+
+  it("maps canonical BRAIN_MODELS IDs and GGUF filenames to calibrated ConformalModelTier", () => {
+    expect(inferConformalModelTierFromHint("small")).toBe("4B");
+    expect(inferConformalModelTierFromHint("standard")).toBe("9B");
+    expect(inferConformalModelTierFromHint("large")).toBe("27B");
+    expect(inferConformalModelTierFromHint("xl")).toBe("30B");
+    expect(inferConformalModelTierFromHint("largeMoe")).toBe("30B");
+    expect(inferConformalModelTierFromHint("xlMoe")).toBe("30B");
+    expect(inferConformalModelTierFromHint("auto")).toBe("default");
+    expect(inferConformalModelTierFromHint("Qwen3.5-4B-Q4_K_M.gguf")).toBe("4B");
+    expect(inferConformalModelTierFromHint("Qwen3.5-9B-Q4_K_M.gguf")).toBe("9B");
+    expect(inferConformalModelTierFromHint("Qwen3.8-27B-UD-Q4_K_M.gguf")).toBe("27B");
+    expect(inferConformalModelTierFromHint("Qwen3.5-35B-A3B-Q4_K_M.gguf")).toBe("30B");
+    expect(inferConformalModelTierFromHint("Qwen3.5-122B-A10B-UD-IQ3_S.gguf")).toBe("30B");
   });
 });

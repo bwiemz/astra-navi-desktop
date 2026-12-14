@@ -4672,6 +4672,10 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         ? prependNoThinkRecoveryInstruction(input.messages)
         : input.messages;
 
+    // Real CUDA `llama-server` rejects `stream: true` combined with `logprobs: true` + `tools`
+    // (HTTP 400: "logprobs is not supported with tools + stream"). Switch to non-streaming JSON
+    // for that exact combination; all other turns remain SSE-streaming.
+    const useStream = !(input.options.logprobs === true && input.tools.length > 0);
     const bodyPayload: Record<string, unknown> = {
       model: input.model,
       messages: effectiveMessages,
@@ -4679,10 +4683,10 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       max_tokens: input.options.maxTokens ?? 4096,
       repeat_penalty: DEFAULT_LLAMA_REPEAT_PENALTY,
       repeat_last_n: DEFAULT_LLAMA_REPEAT_LAST_N,
-      stream: true,
+      stream: useStream,
       // A `prompt_progress` chunk per batch read: what the step's limit follows (see
       // `llamaStreamDeadline.ts`). A server without it sends none, and the flat limits apply.
-      return_progress: true,
+      ...(useStream ? { return_progress: true } : {}),
     };
     if (input.options.topP !== undefined) bodyPayload["top_p"] = input.options.topP;
     if (input.options.topK !== undefined) bodyPayload["top_k"] = input.options.topK;
@@ -4702,13 +4706,14 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     }
 
     const deadline = this.newStreamDeadline();
+    let actualStream = useStream;
     let res: Response;
     try {
       res = await this.postChatCompletion(
         conn,
         bodyPayload,
         input.options.signal,
-        "text/event-stream",
+        useStream ? "text/event-stream" : "application/json",
         {
           enableThinking,
           slotId: CHAT_SLOT_ID,
@@ -4718,12 +4723,49 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         },
       );
     } catch (err) {
-      deadline.dispose();
-      throw err;
+      const msg = err instanceof Error ? err.message : String(err);
+      const canFallbackWithoutLogprobs =
+        input.options.logprobs === true &&
+        !input.options.signal?.aborted &&
+        !deadline.signal.aborted &&
+        /HTTP (?:400|422)\b/i.test(msg) &&
+        /\blogprobs?\b|top_logprobs/i.test(msg);
+      if (!canFallbackWithoutLogprobs) {
+        deadline.dispose();
+        throw err;
+      }
+      // Graceful fallback if a server build still rejects `logprobs` (e.g. with tools):
+      // drop `logprobs`/`top_logprobs` and retry with SSE streaming so the turn completes.
+      const fallbackPayload: Record<string, unknown> = {
+        ...bodyPayload,
+        stream: true,
+        return_progress: true,
+      };
+      delete fallbackPayload["logprobs"];
+      delete fallbackPayload["top_logprobs"];
+      actualStream = true;
+      try {
+        res = await this.postChatCompletion(
+          conn,
+          fallbackPayload,
+          input.options.signal,
+          "text/event-stream",
+          {
+            enableThinking,
+            slotId: CHAT_SLOT_ID,
+            cachePrompt: true,
+            logitBias,
+            deadline,
+          },
+        );
+      } catch (retryErr) {
+        deadline.dispose();
+        throw retryErr;
+      }
     }
     deadline.responded();
     const contentType = res.headers.get("content-type") ?? "";
-    if (!res.body || contentType.includes("application/json")) {
+    if (!actualStream || !res.body || contentType.includes("application/json")) {
       const data = (await res.json().finally(() => deadline.dispose())) as {
         choices?: {
           message?: {
@@ -4749,11 +4791,13 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
               logprob: item.logprob,
               ...(Array.isArray(item.top_logprobs)
                 ? {
-                    topLogprobs: item.top_logprobs
-                      .filter(
-                        (t): t is { token: string; logprob: number } =>
-                          typeof t.token === "string" && typeof t.logprob === "number",
-                      ),
+                    topLogprobs: item.top_logprobs.filter(
+                      (t): t is { token: string; logprob: number } =>
+                        typeof t === "object" &&
+                        t !== null &&
+                        typeof t.token === "string" &&
+                        typeof t.logprob === "number",
+                    ),
                   }
                 : {}),
             });

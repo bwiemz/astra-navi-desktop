@@ -381,6 +381,8 @@ export interface ToolHost {
   quarantinedReader?: QuarantinedReader;
   /** Optional verbatim current-turn evidence (user turns + tool outputs) for H1.2 write-time memory entailment. */
   turnEvidenceText?: () => string | null;
+  /** His words alone in that evidence (his message and his last few): only these can ask her to remember. */
+  turnOwnerText?: () => string | null;
   /** Optional loopback HTTP health probes checked by CoAct-1 `verifyPostActionHealth` after mutating commands. */
   postActionHealthProbes?: () => readonly LoopbackHttpHealthProbe[] | null;
   /** Optional observer notified with each post-action health verification report. */
@@ -1618,15 +1620,18 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
               old.kind === input.kind
                 ? old
                 : undefined;
-            const inTurn = verifyMemoryWriteEntailment(input.text, verbatimEvidence);
+            // Her prompt gives her today's date, and an episode note is asked to carry it.
+            const today = new Date();
+            const inTurn = verifyMemoryWriteEntailment(input.text, verbatimEvidence, { today });
             const { missingNumbers } = corrected
-              ? verifyMemoryWriteEntailment(input.text, `${verbatimEvidence}\n${corrected.text}`)
+              ? verifyMemoryWriteEntailment(input.text, `${verbatimEvidence}\n${corrected.text}`, {
+                  today,
+                })
               : inTurn;
             if (missingNumbers.length > 0) {
-              const normalizedCand = input.text.trim().toLowerCase();
-              const alreadyStored = host.memory
-                .allHistory()
-                .some((existing) => existing.text.trim().toLowerCase() === normalizedCand);
+              // Only a note this save would refresh: a current one of the same kind, matched
+              // as the save matches it. A note he corrected away lends nothing.
+              const alreadyStored = host.memory.restates(input.kind, input.text);
               if (!alreadyStored) {
                 const detail = `unverified numbers: ${missingNumbers.join(", ")}`;
                 return `That failed: write-time memory entailment check rejected this note because it is not grounded in the current turn (${detail}).`;
@@ -1634,9 +1639,13 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
             }
             const isTaintedTurn =
               host.policy().readOutsideText === true || (localOnly !== null && localOnly.length > 0);
+            // Only his words can ask: "note" in what a tool said, or in her own reply to a
+            // refused note, is not him asking.
             const explicitRememberAsk =
               !isTaintedTurn &&
-              /\b(?:remember|note|save\s+(?:this|that))\b|覚え|记住/i.test(verbatimEvidence);
+              /\b(?:remember|note|save\s+(?:this|that))\b|覚え|记住/i.test(
+                host.turnOwnerText?.() ?? "",
+              );
             // Words as the classifier counts them too: Japanese and Chinese in pairs of
             // characters, her name for him left out. A correction is measured by the words it
             // changes; the rest came from the note it corrects.

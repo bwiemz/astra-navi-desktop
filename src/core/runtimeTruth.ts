@@ -700,25 +700,164 @@ function significantTokens(text: string): string[] {
   return [...new Set(tokens)];
 }
 
+const SPOKEN_UNITS = [
+  "zero",
+  "one",
+  "two",
+  "three",
+  "four",
+  "five",
+  "six",
+  "seven",
+  "eight",
+  "nine",
+  "ten",
+  "eleven",
+  "twelve",
+  "thirteen",
+  "fourteen",
+  "fifteen",
+  "sixteen",
+  "seventeen",
+  "eighteen",
+  "nineteen",
+] as const;
+const SPOKEN_TENS = [
+  "",
+  "",
+  "twenty",
+  "thirty",
+  "forty",
+  "fifty",
+  "sixty",
+  "seventy",
+  "eighty",
+  "ninety",
+] as const;
+
+/** The ways a whole number from 0 to 100 is said in English words ("25" → "twenty-five", "twenty five"). */
+function spokenForms(num: string): string[] {
+  if (!/^\d{1,3}$/.test(num)) return [];
+  const n = Number(num);
+  if (n < 20) return [SPOKEN_UNITS[n] ?? ""].filter(Boolean);
+  if (n < 100) {
+    const tens = SPOKEN_TENS[Math.floor(n / 10)] ?? "";
+    const unit = SPOKEN_UNITS[n % 10] ?? "";
+    return n % 10 === 0 ? [tens] : [`${tens}-${unit}`, `${tens} ${unit}`];
+  }
+  return n === 100 ? ["a hundred", "one hundred"] : [];
+}
+
+/**
+ * True when `sourceLower` says `num` in words, as a whole word: "three", but not the "one" in "someone",
+ * nor the "five" or "twenty" in "twenty-five".
+ */
+function saidInWords(num: string, sourceLower: string): boolean {
+  return spokenForms(num).some((form) =>
+    new RegExp(`(?<![\\w-])${form}(?![\\w-])`).test(sourceLower),
+  );
+}
+
+/**
+ * True when `sourceLower` holds `num` as a whole number: "4" is in "4 monitors", but not in "2024", "14"
+ * or "1.4". A plain substring test found almost any single digit in the dates and ids tool output prints.
+ */
+function saidInDigits(num: string, sourceLower: string): boolean {
+  const escaped = num.replace(".", "\\.");
+  return new RegExp(`(?<!\\d)(?<!\\d\\.)${escaped}(?!\\d)(?!\\.\\d)`).test(sourceLower);
+}
+
+const MONTH_NAME =
+  "(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)";
+const MONTH_PREFIXES = [
+  "jan",
+  "feb",
+  "mar",
+  "apr",
+  "may",
+  "jun",
+  "jul",
+  "aug",
+  "sep",
+  "oct",
+  "nov",
+  "dec",
+];
+
+/**
+ * `text` with every writing of `today` (its local date) taken out: 2026-12-14, 12/14/2026, 14/12,
+ * December 14, 2026, Dec 14, 14 December, the 14th of December and 2026年12月14日. Her prompt tells her
+ * "Today is <local date>" and the remember tool asks for the date on an episode note, so that date is
+ * not a number he never said. Any other date stays in and still has to be in his words.
+ */
+function withoutTodaysDate(text: string, today: Date): string {
+  const year = today.getFullYear();
+  const month = today.getMonth() + 1;
+  const day = today.getDate();
+  const isToday = (y: string | undefined, m: number, d: number): boolean =>
+    m === month &&
+    d === day &&
+    (y === undefined || Number(y) === year || (y.length === 2 && Number(y) === year % 100));
+  const monthOf = (name: string): number =>
+    MONTH_PREFIXES.indexOf(name.slice(0, 3).toLowerCase()) + 1;
+  return text
+    .replace(/\b(\d{4})-(\d{1,2})-(\d{1,2})\b/g, (all, y: string, m: string, d: string) =>
+      Number(y) === year && isToday(undefined, Number(m), Number(d)) ? " " : all,
+    )
+    .replace(
+      /\b(\d{1,2})\/(\d{1,2})(?:\/(\d{4}|\d{2}))?\b/g,
+      (all, a: string, b: string, y?: string) =>
+        isToday(y, Number(a), Number(b)) || isToday(y, Number(b), Number(a)) ? " " : all,
+    )
+    .replace(
+      new RegExp(`\\b${MONTH_NAME}\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s+(\\d{4}))?\\b`, "gi"),
+      (all, name: string, d: string, y?: string) =>
+        isToday(y, monthOf(name), Number(d)) ? " " : all,
+    )
+    .replace(
+      new RegExp(
+        `\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?${MONTH_NAME}\\.?(?:,?\\s+(\\d{4}))?\\b`,
+        "gi",
+      ),
+      (all, d: string, name: string, y?: string) =>
+        isToday(y, monthOf(name), Number(d)) ? " " : all,
+    )
+    .replace(
+      /(?:(\d{4})年)?(\d{1,2})月(\d{1,2})日/g,
+      (all, y: string | undefined, m: string, d: string) =>
+        isToday(y, Number(m), Number(d)) ? " " : all,
+    );
+}
+
 /**
  * Write-time provenance entailment check (Zep / HippoRAG 2 anti-memory-hallucination gate):
  * verifies that extracted memory values and numeric tokens actually appear in the immutable
  * verbatim source turn BEFORE writing to long-term memory.
+ *
+ * A number he said in words ("three") counts for its digits. With `options.today`, that date (the one
+ * her prompt gives her) counts as said wherever the note writes it; leave it out where the note is not
+ * hers to date, as the overnight memory pass does.
  */
 export function verifyMemoryWriteEntailment(
   candidateValue: string,
   verbatimSourceTurn: string,
+  options: { today?: Date } = {},
 ): { entailed: boolean; overlapRatio: number; missingNumbers: string[] } {
   const sourceLower = verbatimSourceTurn.toLowerCase();
-  const candNumbers = [...new Set(candidateValue.match(/\b\d+(?:\.\d+)?\b/g) ?? [])];
-  const missingNumbers = candNumbers.filter((num) => !sourceLower.includes(num));
+  const candidate = options.today
+    ? withoutTodaysDate(candidateValue, options.today)
+    : candidateValue;
+  const candNumbers = [...new Set(candidate.match(/\b\d+(?:\.\d+)?\b/g) ?? [])];
+  const missingNumbers = candNumbers.filter(
+    (num) => !saidInDigits(num, sourceLower) && !saidInWords(num, sourceLower),
+  );
   if (missingNumbers.length > 0) {
     return { entailed: false, overlapRatio: 0, missingNumbers };
   }
 
-  const candTokens = significantTokens(candidateValue);
+  const candTokens = significantTokens(candidate);
   if (candTokens.length === 0) {
-    const trimmed = candidateValue.trim().toLowerCase();
+    const trimmed = candidate.trim().toLowerCase();
     const ok = trimmed.length > 0 && sourceLower.includes(trimmed);
     return { entailed: ok, overlapRatio: ok ? 1 : 0, missingNumbers: [] };
   }

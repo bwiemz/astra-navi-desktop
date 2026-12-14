@@ -92,7 +92,7 @@ import {
 } from "./sentinelFabricSeam.ts";
 import { CLAIM_CHECK, checkReply } from "./followThrough.ts";
 import { CLOCK_MARK, ClockTeller, daysAboard } from "./clock.ts";
-import { compact, EARLIER_MARK, historyText, trimOldResults } from "./compaction.ts";
+import { compact, EARLIER_MARK, historyText, trimOldResults, withoutTails } from "./compaction.ts";
 import { RAPPORT_MARK, type CompanionStateStore } from "./companionState.ts";
 import { CONTEXT_PULSE_MARK, type SemanticContextPulse } from "./contextPulse.ts";
 import {
@@ -833,6 +833,16 @@ const savedTasksAreNotNotes = (tasks: readonly { toolName: string; name: string 
 const NOT_JOURNALLED: ReadonlySet<string> = new Set([TOOLS.remember, TOOLS.recall, TOOLS.forget]);
 /** Messages shorter than this ("hi", "thanks") skip standalone recall, or query with `saidBefore + text` (`S-5`). */
 const MIN_CHARS_FOR_NOTES = 12;
+/** What the app puts after his message, each on a line of its own after a blank one: not his words. */
+const OWNER_TAIL_MARKS: readonly string[] = [
+  CLOCK_MARK,
+  SCREEN_MARK,
+  NOTES_MARK,
+  RAPPORT_MARK,
+  TONE_MARK,
+  CONTEXT_PULSE_MARK,
+  FORM_MARK,
+];
 const SHORT_TURN_CHITCHAT_RE =
   /^(?:hi|hey|hello|yo|sup|ok|okay|k|cool|nice|great|awesome|thanks?|thank\s+you|thx|ty|lol|lmao|haha+|yes|no|yep|nope|sure|bye|goodbye|gn|gm|alright|cheers)[\s!?.…,]*$/i;
 /** How long a reply may be held up waiting for her notes to be found. */
@@ -1090,6 +1100,25 @@ function isHistory(value: unknown): value is ChatHistoryItem[] {
  * computer, which can use tools here. Everything it wants shown or asked goes out
  * through `deps.emit`.
  */
+/**
+ * Maps canonical `BRAIN_MODELS` / `MOE_WORKSTATION_MODELS` identifiers (`"small"`, `"standard"`,
+ * `"large"`, `"largeMoe"`, `"xl"`, `"xlMoe"`) and GGUF filenames / model IDs to their calibrated
+ * `ConformalModelTier` (`"4B" | "9B" | "27B" | "30B" | "default"`).
+ */
+export function inferConformalModelTierFromHint(hint: string): ConformalModelTier {
+  const raw = hint.trim().toLowerCase();
+  if (!raw || raw === "auto") return "default";
+  if (raw === "small") return "4B";
+  if (raw === "standard") return "9B";
+  if (raw === "large") return "27B";
+  if (raw === "xl" || raw === "largemoe" || raw === "xlmoe") return "30B";
+  if (/\b4b\b|qwen3\.[58]-4b/.test(raw)) return "4B";
+  if (/\b9b\b|qwen3\.[58]-9b/.test(raw)) return "9B";
+  if (/\b27b\b|qwen3\.[58]-27b/.test(raw)) return "27B";
+  if (/\b(?:30|32|35|70|72|122)b\b|qwen3\.[58]-(?:30|32|35|122)b/.test(raw)) return "30B";
+  return "default";
+}
+
 // Kept here for those who read it from the brain (the suite checks its own copy against it).
 export { CLAIM_THRESHOLD } from "./followThrough.ts";
 
@@ -1366,7 +1395,10 @@ export class Brain {
   private turnProbeClient: LlamaHiddenStateProbeClient | null = null;
   private activeTurnLeavesMachine = false;
   private currentTurnMessageText = "";
-  private readonly turnEphemeralToolOutputs: string[] = [];
+  /** The turn's message when it is his, not an event the ship sent: "" otherwise. */
+  private currentTurnOwnerText = "";
+  /** What each tool answered this turn, with the tool's name (#165's memory-write evidence). */
+  private readonly turnEphemeralToolOutputs: { tool: string; text: string }[] = [];
   private lastTurnReceipts: VerifiedToolReceipt[] = [];
   private lastConformalDecision: ConformalAbstentionDecision | null = null;
   private lastHiddenStateProbeEval: HiddenStateProbeEvaluation | null = null;
@@ -1638,11 +1670,23 @@ export class Brain {
   }
 
   private inferConformalModelTier(): ConformalModelTier {
-    const raw = (this.deps.config.value.brain || "").toLowerCase();
-    if (/\b4b\b|qwen3\.5-4b/.test(raw)) return "4B";
-    if (/\b9b\b|qwen3\.5-9b/.test(raw)) return "9B";
-    if (/\b27b\b|qwen3\.5-27b/.test(raw)) return "27B";
-    if (/\b30b\b|\b35b\b/.test(raw)) return "30B";
+    const candidates: Array<string | undefined> = [
+      this.deps.config.value.brain,
+      this.deps.config.value.inference?.model,
+      this.deps.config.value.inference?.managedLlamaServer?.modelId,
+      this.deps.config.value.inference?.managedLlamaServer?.modelPath,
+    ];
+    try {
+      const loc = this.deps.engine.effectiveLocality?.(this.activeTaskId);
+      if (loc?.label) candidates.push(loc.label);
+    } catch {
+      // Minimal engine test stubs may omit effectiveLocality.
+    }
+    for (const candidate of candidates) {
+      if (!candidate) continue;
+      const tier = inferConformalModelTierFromHint(candidate);
+      if (tier !== "default") return tier;
+    }
     return "default";
   }
 
@@ -1693,22 +1737,55 @@ export class Brain {
     }
   }
 
-  private buildTurnEvidenceText(currentMessage: string): string {
-    const parts: string[] = [];
-    if (currentMessage.trim()) parts.push(currentMessage);
+  /** The last three user items of the conversation, as it holds them: the app's additions too. */
+  private recentUserItems(): Extract<ChatHistoryItem, { type: "user" }>[] {
     const history = this.deps.engine.getHistory?.() ?? [];
-    const recentUsers = history
+    return history
       .filter((item): item is Extract<ChatHistoryItem, { type: "user" }> => item.type === "user")
       .slice(-3);
-    for (const u of recentUsers) {
+  }
+
+  /**
+   * His own words in the turn, which alone can ask her to remember: his message, unless the
+   * ship sent it, and his last three before it. Events and summaries are left out, and so is
+   * what the app put after each message (the time, the screen, her notes, the rapport line).
+   */
+  private turnOwnerWords(): string {
+    const parts: string[] = [];
+    if (this.currentTurnOwnerText.trim()) parts.push(this.currentTurnOwnerText);
+    for (const item of this.recentUserItems()) {
+      const head = item.text.trimStart();
+      if (head.startsWith(EVENT_MARK) || head.startsWith(EARLIER_MARK)) continue;
+      const own = withoutTails(item.text, OWNER_TAIL_MARKS);
+      if (own.trim()) parts.push(own);
+    }
+    return parts.join("\n");
+  }
+
+  /**
+   * The turn as evidence: his words, then her calls and what the tools answered. For a note she
+   * is writing (`forMemoryWrite`), her own words are no evidence for it: what she asked a tool
+   * for is left out, and so is everything `remember` itself took or answered, or a refused note
+   * tried again would find itself there.
+   */
+  private buildTurnEvidenceText(
+    currentMessage: string,
+    options: { forMemoryWrite?: boolean } = {},
+  ): string {
+    const forMemoryWrite = options.forMemoryWrite === true;
+    const parts: string[] = [];
+    if (currentMessage.trim()) parts.push(currentMessage);
+    for (const u of this.recentUserItems()) {
       if (u.text?.trim()) parts.push(u.text);
     }
     for (const call of this.tracedCalls) {
-      if (call.input) parts.push(call.input);
+      if (forMemoryWrite && call.tool === TOOLS.remember) continue;
+      if (call.input && !forMemoryWrite) parts.push(call.input);
       if (call.result) parts.push(call.result);
     }
     for (const out of this.turnEphemeralToolOutputs) {
-      if (out) parts.push(out);
+      if (forMemoryWrite && out.tool === TOOLS.remember) continue;
+      if (out.text) parts.push(out.text);
     }
     return parts.join("\n");
   }
@@ -3884,6 +3961,9 @@ export class Brain {
 
       const effectiveMaxToolSteps = resolveMaxToolSteps(deps.maxToolSteps);
       this.currentTurnMessageText = effectiveMessageText;
+      // An event, or a queued job's task (written by a mission or workflow), is not his typing.
+      this.currentTurnOwnerText =
+        message.event || turnTaskId.startsWith("queue:") ? "" : effectiveMessageText;
       this.turnEphemeralToolOutputs.length = 0;
       this.activeTurnLeavesMachine = activeLocality?.leavesMachine === true;
       this.turnProbeClient = null;
@@ -4059,7 +4139,10 @@ export class Brain {
                   if (this.inFlight === running) this.inFlight = null;
                 }
                 if (typeof result === "string" && result.length > 0 && this.turnEphemeralToolOutputs.length < 32) {
-                  this.turnEphemeralToolOutputs.push(result.slice(0, 8_000));
+                  this.turnEphemeralToolOutputs.push({
+                    tool: toolName,
+                    text: result.slice(0, 8_000),
+                  });
                 }
                 const stoppedUnderIt = signal.aborted;
                 // She believes saved tasks live in her notes. When a recall finds nothing and
@@ -5535,6 +5618,7 @@ export class Brain {
       }
     } finally {
       this.currentTurnMessageText = "";
+      this.currentTurnOwnerText = "";
       this.turnEphemeralToolOutputs.length = 0;
       this.turnProbeClient = null;
       // The call the turn started on, and the one it escalated to if any: each that went out
@@ -6592,7 +6676,9 @@ export class Brain {
       dryRun: this.turnDryRun,
       ...(this.dryRunner ? { dryRunner: this.dryRunner } : {}),
       ...(this.quarantinedReader ? { quarantinedReader: this.quarantinedReader } : {}),
-      turnEvidenceText: () => this.buildTurnEvidenceText(this.currentTurnMessageText),
+      turnEvidenceText: () =>
+        this.buildTurnEvidenceText(this.currentTurnMessageText, { forMemoryWrite: true }),
+      turnOwnerText: () => this.turnOwnerWords(),
       ...(deps.postActionHealthProbes
         ? {
             postActionHealthProbes: deps.postActionHealthProbes,
