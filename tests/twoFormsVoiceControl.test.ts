@@ -401,6 +401,7 @@ describe('"read me the exact …" is answered here, from her latest reply', () =
       await blockReply(v, "r1");
       const discard = vi.spyOn(v.speaker, "discardRest");
       const say = vi.spyOn(v.speaker, "say");
+      const arm = vi.spyOn(v.hearing, "arm");
       const mark = v.events.length;
 
       expectAnsweredHere(v, await v.say(ASK_COMMAND), ASK_COMMAND);
@@ -415,6 +416,21 @@ describe('"read me the exact …" is answered here, from her latest reply', () =
       expect(stopsSince(v, mark)).toBe(1);
       await vi.waitFor(() => expect(spokenSince(v, mark)).toEqual(["x"]), WAIT);
       expect(v.reachedBrain).toEqual([]);
+      // Armed before the read-out speaks, so its playback is when he heard this turn's answer.
+      expect(arm).toHaveBeenCalledTimes(1);
+      expect(arm.mock.invocationCallOrder[0]).toBeLessThan(say.mock.invocationCallOrder[0] ?? 0);
+      const readOut = v.events.find(
+        (event, i) => i >= mark && event.type === "audio" && event.text === "x",
+      );
+      const chunkId = readOut?.type === "audio" ? readOut.chunkId : undefined;
+      expect(chunkId).toBeDefined();
+      v.controller.ackPlaybackStart({
+        chunkId,
+        startedAtMs: Date.now(),
+        durationMs: 1_000,
+        phase: "started",
+      });
+      expect(v.hearing.latest()?.marks.answerStarted).toBeDefined();
     },
     testLimit(20_000),
   );
@@ -581,6 +597,7 @@ describe('"read me the exact …" is answered here, from her latest reply', () =
       await blockReply(v, "r1");
       v.controller.setMuted({ voice: true });
       const say = vi.spyOn(v.speaker, "say");
+      const arm = vi.spyOn(v.hearing, "arm");
       const mark = v.events.length;
 
       expectAnsweredHere(v, await v.say(ASK_COMMAND), ASK_COMMAND);
@@ -588,6 +605,8 @@ describe('"read me the exact …" is answered here, from her latest reply', () =
 
       expect(say).not.toHaveBeenCalled();
       expect(spokenSince(v, mark)).toEqual([]);
+      // Nothing plays, so there is no hearing of it to time.
+      expect(arm).not.toHaveBeenCalled();
     },
     testLimit(20_000),
   );

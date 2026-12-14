@@ -1682,7 +1682,11 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     if (readOut !== null) {
       // What she was saying goes first; a reply left with words unsaid is marked so.
       stopSpeaking();
-      if (canSpeakHere(isLocked)) speakReadOut(readOut);
+      if (canSpeakHere(isLocked)) {
+        // The read-out is this turn's answer, so when he heard it is this turn's.
+        deps.hearing?.arm();
+        speakReadOut(readOut);
+      }
       deps.hearing?.setRoute("fast");
       answeredWithoutBrain(said, "answered-here");
       return "answered-here";
