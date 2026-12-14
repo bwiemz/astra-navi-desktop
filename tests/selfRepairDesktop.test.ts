@@ -1155,7 +1155,9 @@ describe("the desktop voice controller's repair API", () => {
     const v = await realVoice([{ fails: ENGINE_DIED }, {}]);
     v.controller.onBrainEvent({ type: "hold", state: "held" });
     v.controller.speaker()?.say("Hello there.");
-    await vi.waitFor(() => expect(v.hints).toEqual([["voice-error"]]));
+    // The error event goes out in the same call that hints, just before it (Minor 7).
+    await v.nextSent((e) => e.type === "error");
+    expect(v.hints).toEqual([["voice-error"]]);
     await pass(v.clock, 30_000);
     expect(v.link.records.filter(isT("job-start"))).toEqual([]);
     expect(v.backends).toHaveLength(1);
