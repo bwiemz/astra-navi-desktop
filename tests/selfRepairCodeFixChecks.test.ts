@@ -1,0 +1,268 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { findImportingTests } from "../src/core/selfRepair/codeFix/importScan.ts";
+import { reproduces, runChecks, type CheckResult } from "../src/core/selfRepair/codeFix/checks.ts";
+import {
+  createSandboxRunner,
+  type SandboxResult,
+  type SandboxRunner,
+} from "../src/core/selfRepair/codeFix/sandbox.ts";
+
+const cleanups: string[] = [];
+afterEach(() => {
+  for (const dir of cleanups.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function scratch(): string {
+  const dir = mkdtempSync(path.join(tmpdir(), "codefix-checks-"));
+  cleanups.push(dir);
+  return dir;
+}
+
+const OK: SandboxResult = { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+const FAIL: SandboxResult = { exitCode: 1, timedOut: false, stdout: "boom", stderr: "" };
+
+type Assertion = { status: string; failureMessages?: string[] };
+function vitestJson(assertions: Assertion[], extra: Record<string, unknown> = {}): unknown {
+  const count = (s: string): number => assertions.filter((a) => a.status === s).length;
+  return {
+    numTotalTests: assertions.length,
+    numPassedTests: count("passed"),
+    numFailedTests: count("failed"),
+    numPendingTests: count("skipped") + count("pending"),
+    numTodoTests: count("todo"),
+    testResults: [
+      {
+        name: "/work/tests/new.test.ts",
+        status: count("failed") > 0 ? "failed" : "passed",
+        assertionResults: assertions.map((a) => ({
+          status: a.status,
+          failureMessages: a.failureMessages ?? [],
+        })),
+      },
+    ],
+    ...extra,
+  };
+}
+
+const FAULT = { errorName: "TypeError" as const, topFrame: "src/core/calc.ts:42" };
+const typeErrorAt = (where: string): Assertion => ({
+  status: "failed",
+  failureMessages: [
+    `TypeError: cannot read x\n    at f (${where})\n    at g (/work/tests/new.test.ts:5:1)`,
+  ],
+});
+
+describe("createSandboxRunner", () => {
+  it("mounts node_modules and the CI node read-only and sets PATH", async () => {
+    let seen: readonly string[] = [];
+    let seenOpts: { scratchDir: string; wallMs: number } | undefined;
+    const runner = createSandboxRunner(
+      { checkoutRoot: "/repo", nodeBinary: "/opt/node24/bin/node" },
+      (args, opts) => {
+        seen = args;
+        seenOpts = opts;
+        return Promise.resolve(OK);
+      },
+    );
+    await runner(["a.js", "--x"], { worktree: "/tmp/wt", wallMs: 5000 });
+    const has = (...seq: string[]): boolean =>
+      seen.some((_, i) => seq.every((s, j) => seen[i + j] === s));
+    expect(has("--ro-bind", "/repo/node_modules", "/work/node_modules")).toBe(true);
+    expect(has("--ro-bind", "/opt/node24/bin/node", "/mounts/node/bin/node")).toBe(true);
+    expect(has("--bind", "/tmp/wt", "/work")).toBe(true);
+    expect(has("--unshare-net")).toBe(true);
+    expect(has("--setenv", "PATH", "/mounts/node/bin:/usr/bin:/bin")).toBe(true);
+    expect(seen.slice(-4)).toEqual(["--", "node", "a.js", "--x"]);
+    expect(seenOpts).toEqual({ scratchDir: "/tmp/wt", wallMs: 5000 });
+  });
+});
+
+describe("reproduces", () => {
+  it("is ok only for the recorded error name at the recorded file and line", () => {
+    expect(reproduces(vitestJson([typeErrorAt("/work/src/core/calc.ts:42:7")]), FAULT)).toEqual({
+      ok: true,
+    });
+    expect(reproduces(vitestJson([typeErrorAt("/work/src/core/calc.ts:43:7")]), FAULT).ok).toBe(
+      false,
+    );
+    expect(
+      reproduces(vitestJson([typeErrorAt("/work/src/core/othercalc.ts:42:7")]), FAULT).ok,
+    ).toBe(false);
+    expect(
+      reproduces(vitestJson([typeErrorAt("/work/othersrc/core/calc.ts:42:7")]), FAULT).ok,
+    ).toBe(false);
+    expect(
+      reproduces(
+        vitestJson([
+          {
+            status: "failed",
+            failureMessages: [
+              "AssertionError: expected 1 to be 2\n    at /work/src/core/calc.ts:42:7",
+            ],
+          },
+        ]),
+        FAULT,
+      ).ok,
+    ).toBe(false);
+    expect(reproduces(vitestJson([{ status: "passed" }]), FAULT).ok).toBe(false);
+  });
+
+  it("refuses a run whose test file failed to load", () => {
+    const json = {
+      numFailedTests: 0,
+      testResults: [{ name: "/work/tests/new.test.ts", status: "failed", assertionResults: [] }],
+    };
+    const r = reproduces(json, FAULT);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.reason).toMatch(/did not run|failed to load/i);
+    expect(reproduces("nonsense", FAULT).ok).toBe(false);
+  });
+});
+
+describe("findImportingTests", () => {
+  it("finds direct imports and vi.mock specifiers", () => {
+    const wt = scratch();
+    mkdirSync(path.join(wt, "tests", "nested"), { recursive: true });
+    writeFileSync(
+      path.join(wt, "tests", "a.test.ts"),
+      `import { x } from "../src/core/calc.ts";\n`,
+    );
+    writeFileSync(path.join(wt, "tests", "b.test.ts"), `vi.mock("../src/core/calc");\n`);
+    writeFileSync(
+      path.join(wt, "tests", "c.test.ts"),
+      `const m = await import("../src/core/calc.ts");\n`,
+    );
+    writeFileSync(
+      path.join(wt, "tests", "d.test.ts"),
+      `import { y } from "../src/core/other.ts";\n`,
+    );
+    writeFileSync(
+      path.join(wt, "tests", "nested", "e.test.ts"),
+      `import { x } from "../../src/core/calc.ts";\n`,
+    );
+    writeFileSync(path.join(wt, "tests", "f.ts"), `import { x } from "../src/core/calc.ts";\n`);
+    expect(findImportingTests(wt, ["src/core/calc.ts"])).toEqual([
+      "tests/a.test.ts",
+      "tests/b.test.ts",
+      "tests/c.test.ts",
+    ]);
+  });
+});
+
+function ctxWith(run: SandboxRunner, wt: string, extra: Record<string, unknown> = {}) {
+  return {
+    run,
+    worktree: wt,
+    testPath: "tests/new.test.ts",
+    changed: ["src/core/calc.ts"],
+    changedLines: new Map<string, readonly number[]>([["src/core/calc.ts", [1]]]),
+    wallMs: 1000,
+    ...extra,
+  };
+}
+
+function writeReport(wt: string, name: string, json: unknown): void {
+  mkdirSync(path.join(wt, ".codefix"), { recursive: true });
+  writeFileSync(path.join(wt, ".codefix", `${name}.json`), JSON.stringify(json));
+}
+
+describe("runChecks", () => {
+  it("stops at the first failing check", async () => {
+    const wt = scratch();
+    writeFileSync(path.join(wt, "x"), "");
+    const calls: string[][] = [];
+    const run: SandboxRunner = (argv) => {
+      calls.push([...argv]);
+      const isTsc = argv.some((a) => a.endsWith("tsc.js"));
+      if (isTsc) return Promise.resolve({ ...FAIL, stdout: "error TS2322" });
+      if (argv.some((a) => a.includes("vitest"))) {
+        writeReport(wt, "new-test", vitestJson([{ status: "passed" }]));
+      }
+      return Promise.resolve(OK);
+    };
+    const results = await runChecks(ctxWith(run, wt));
+    expect(results.map((r: CheckResult) => [r.name, r.ok])).toEqual([
+      ["new test", true],
+      ["typecheck", false],
+    ]);
+    expect(results[1]?.output).toContain("TS2322");
+    expect(calls.some((c) => c.some((a) => a.includes("eslint")))).toBe(false);
+    expect(calls.filter((c) => c.some((a) => a.endsWith("tsc.js")))).toHaveLength(1);
+  });
+
+  it("fails the new-test check when any test in the file was skipped", async () => {
+    const wt = scratch();
+    const run: SandboxRunner = () => {
+      writeReport(wt, "new-test", vitestJson([{ status: "passed" }, { status: "skipped" }]));
+      return Promise.resolve(OK);
+    };
+    const results = await runChecks(ctxWith(run, wt));
+    expect(results).toHaveLength(1);
+    expect(results[0]?.ok).toBe(false);
+    expect(results[0]?.output).toMatch(/skipped|did not run/i);
+  });
+
+  it("fails the new-test check when no report was written", async () => {
+    const wt = scratch();
+    const results = await runChecks(ctxWith(() => Promise.resolve(OK), wt));
+    expect(results[0]).toMatchObject({ name: "new test", ok: false });
+  });
+
+  it("cuts output to the last 4000 characters", async () => {
+    const wt = scratch();
+    const run: SandboxRunner = (argv) => {
+      if (argv.some((a) => a.includes("vitest"))) {
+        writeReport(wt, "new-test", vitestJson([{ status: "passed" }]));
+        return Promise.resolve(OK);
+      }
+      return Promise.resolve({ ...FAIL, stdout: `${"x".repeat(9000)}TAIL` });
+    };
+    const results = await runChecks(ctxWith(run, wt));
+    const last = results[results.length - 1];
+    expect(last?.output.length).toBe(4000);
+    expect(last?.output.endsWith("TAIL")).toBe(true);
+  });
+
+  it("the prettier check ignores lines the patch did not touch", async () => {
+    const wt = scratch();
+    mkdirSync(path.join(wt, "src", "core"), { recursive: true });
+    // Line 1 is badly formatted but untouched; line 3 is badly formatted and was changed.
+    const patched = "const a  =  1;\nconst b = 2;\nconst c  =  3;\n";
+    const formatted = "const a = 1;\nconst b = 2;\nconst c = 3;\n";
+    writeFileSync(path.join(wt, "src", "core", "calc.ts"), patched);
+    const make =
+      (touched: number[]): SandboxRunner =>
+      (argv) => {
+        if (argv.some((a) => a.includes("vitest"))) {
+          writeReport(wt, "new-test", vitestJson([{ status: "passed" }]));
+        }
+        if (argv.some((a) => a.includes("prettier"))) {
+          return Promise.resolve({ ...OK, stdout: formatted });
+        }
+        void touched;
+        return Promise.resolve(OK);
+      };
+    const untouched = await runChecks(
+      ctxWith(make([2]), wt, {
+        changedLines: new Map([["src/core/calc.ts", [2]]]),
+      }),
+    );
+    expect(untouched.map((r) => [r.name, r.ok])).toEqual([
+      ["new test", true],
+      ["typecheck", true],
+      ["eslint", true],
+      ["prettier", true],
+    ]);
+    const touched = await runChecks(
+      ctxWith(make([3]), wt, {
+        changedLines: new Map([["src/core/calc.ts", [3]]]),
+      }),
+    );
+    const last = touched[touched.length - 1];
+    expect(last).toMatchObject({ name: "prettier", ok: false });
+    expect(last?.output).toContain("src/core/calc.ts");
+  });
+});
