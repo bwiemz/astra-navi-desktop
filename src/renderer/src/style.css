@@ -2411,3 +2411,47 @@ body[data-avatar-only="true"] .ask {
 .coach-overlay-actions .button:last-child {
   margin-left: auto;
 }
+
+/* ---------- her balloon below her (RB45) ---------- */
+
+/* At a work spot near the top of the screen her grown window cannot fit above her, so her
+   balloon opens below her: her body is drawn at the top of the window, which grows downward.
+   What is placed against her body from outside her stage moves up with it; what is inside her
+   stage (the controls island, the pills, the popovers) moves with the stage itself. */
+body[data-balloon-below="true"] .stage-wrap {
+  top: 0;
+  bottom: auto;
+}
+
+body[data-balloon-below="true"] .grip {
+  bottom: calc(6px + 100vh - var(--stage-height));
+}
+
+body[data-balloon-below="true"] .corner-button {
+  bottom: calc(max(8px, calc(var(--ask-clear, 0px) - 2px)) + 100vh - var(--stage-height));
+}
+
+body[data-balloon-below="true"] .badges {
+  bottom: calc(max(52px, calc(var(--ask-clear, 0px) + 42px)) + 100vh - var(--stage-height));
+}
+
+body[data-balloon-below="true"] .ask {
+  bottom: calc(14px + 100vh - var(--stage-height));
+}
+
+/* The panel opens just under her feet; its height is still the room beside her body. */
+body[data-balloon-below="true"] .balloon {
+  bottom: auto;
+  top: calc(var(--stage-height) - 10px);
+  transform-origin: 70% 0%;
+}
+
+/* The beam, mirrored: from the panel's top edge up towards her, ending in a point of light. */
+body[data-balloon-below="true"] .balloon::after {
+  bottom: auto;
+  top: -19px;
+  background:
+    radial-gradient(circle at 50% 4px, var(--mood-line) 0 2.5px, transparent 3.5px),
+    linear-gradient(rgb(98 227 255 / 0%), var(--mood-line)) 50% 100% / 2px calc(100% - 6px)
+      no-repeat;
+}

@@ -135,6 +135,7 @@ function makeMinimalSettingsView(overrides: Partial<SettingsView> = {}): Setting
     webcamPresence: false,
     hologramMode: false,
     windowPerching: false,
+    goWhereSheWorks: true,
     liveSubtitles: {
       enabled: false,
       mode: "ja-en",

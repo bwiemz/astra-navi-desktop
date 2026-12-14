@@ -96,6 +96,7 @@ import {
   WINDOW_LOG,
   fitWindow,
   resizeAboutCorner,
+  resizeAboutTopRight,
   resolveMainWindowIgnoreMouseEvents,
 } from "../shared/ipc.ts";
 import {
@@ -112,9 +113,19 @@ import {
 import {
   DEFAULT_PERCH_STATUS,
   DEFAULT_PERCH_TELEMETRY,
+  resolvePerchPauseReason,
   type PerchBackend,
   type PerchDisplay,
+  type PerchPauseReason,
 } from "../shared/windowPerching.ts";
+import {
+  WORK_PRESENCE_CAPABILITY,
+  parseWorkTarget,
+  type StageAnchor,
+  type StageReachGeometry,
+  type StageUiOpenState,
+  type WorkTargetReply,
+} from "../shared/workPresence.ts";
 import { createOffTacticalOfficerStatus } from "../shared/tacticalOfficer.ts";
 import { createOffWindowsAgentPlatformStatus } from "../shared/windowsAgentPlatform.ts";
 import {
@@ -142,9 +153,11 @@ import type { PinnedMissionView } from "../core/missionPlan.ts";
 import { SubtitlesOverlayWindow } from "./subtitlesOverlay.ts";
 import {
   WindowPerchController,
+  convertPhysicalWindowRectToDip,
   resolvePerchBackend as resolveMultiCompositorPerchBackend,
   toSharedPerchBackend,
   type MultiCompositorPerchBackend,
+  type PerchGateState,
 } from "./windowPerching.ts";
 import type { CoachOverlayPayload } from "../core/guidedCoach.ts";
 import { registerAgendaIpc } from "./agendaIpc.ts";
@@ -197,6 +210,7 @@ import {
   type WindowShowBehavior,
 } from "./win32MpoGuard.ts";
 import { createWorkbenchController } from "./workbenchIpc.ts";
+import { WorkPresenceController, perchStatusEndsPresence, watchTurnEnd } from "./workPresence.ts";
 import {
   attachNavigationGuards,
   buildHardenedWebPreferences,
@@ -319,6 +333,13 @@ const updaterInhibitors = new Map<UpdateInhibitorKind, UpdateInhibitorLease>();
 const desiredUpdaterInhibitors = new Map<UpdateInhibitorKind, string | undefined>();
 let linuxInputRegion: LinuxInputRegionController | null = null;
 let windowPerchController: WindowPerchController | null = null;
+let workPresence: WorkPresenceController | null = null;
+let latestReachGeometry: StageReachGeometry | null = null;
+let latestUiOpenState: StageUiOpenState = { askOpen: false, logOpen: false, balloonOpen: false };
+const noteTurnForPresence = watchTurnEnd(
+  (hasReplyText) => workPresence?.onTurnEnded(hasReplyText),
+  () => workPresence?.onTurnActivity(),
+);
 let perchTempClickThrough = false;
 let latestPerchStatus: PerchStatus = { ...DEFAULT_PERCH_STATUS };
 let latestPerchTelemetry: PerchTelemetry = { ...DEFAULT_PERCH_TELEMETRY };
@@ -712,9 +733,40 @@ function sendCustomBrainTelemetry(): void {
   sendToWindow("stage:custom-brain-telemetry", telemetry);
 }
 
+/** Layout rects are physical pixels on Windows and X11; perching and work presence agree. */
+const LAYOUT_IS_PHYSICAL =
+  process.platform === "win32" ||
+  (process.platform === "linux" && linuxDesktopEnv?.sessionType === "x11");
+
+/** "Go where she works": she can be sent on visits, even with perching off. */
+function perchTravelOn(): boolean {
+  return config.value.goWhereSheWorks !== false && !quitting;
+}
+
+/**
+ * The perch controller is moving her window: perching is on, or a visit or travel trip is under
+ * way. Not merely because "go where she works" is on: at rest with perching off, resizing is as
+ * it always was.
+ */
+function perchMayMoveStage(): boolean {
+  return windowPerchController?.isMovingStage() === true;
+}
+
+/** The safety inputs perching and work presence both pause on. */
+function perchGateNow(): Omit<PerchGateState, "enabled" | "travel"> {
+  return {
+    windowVisible: Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()),
+    windowMode: win32MpoGuard.effectiveWindowMode(),
+    handsOff: config.value.handsOff,
+    gameActive: fullscreenGameActive || Boolean(gameWatch?.current()),
+    screenLocked,
+  };
+}
+
 function syncWindowPerching(): void {
   const enabled = config.value.windowPerching === true && !quitting;
-  if (!enabled && !windowPerchController) {
+  const travel = perchTravelOn();
+  if (!enabled && !travel && !windowPerchController) {
     const backend = resolvePerchBackend();
     const offStatus: PerchStatus = { ...DEFAULT_PERCH_STATUS, backend };
     latestPerchStatus = offStatus;
@@ -726,9 +778,7 @@ function syncWindowPerching(): void {
     const compositorBackend = resolveCompositorPerchBackend();
     windowPerchController = new WindowPerchController({
       backend: compositorBackend,
-      sourceIsPhysicalPixels:
-        process.platform === "win32" ||
-        (process.platform === "linux" && linuxDesktopEnv?.sessionType === "x11"),
+      sourceIsPhysicalPixels: LAYOUT_IS_PHYSICAL,
       kwin: linuxDesktopEnv?.isKdeWayland
         ? {
             appId: app.getName(),
@@ -782,21 +832,70 @@ function syncWindowPerching(): void {
         settings?.sendPerchStatus(status);
         rebuildTrayMenu();
         sendPresence();
+        // Paused, he is dragging her, or her bridge failed to start: she comes home and nothing
+        // waits on her.
+        if (perchStatusEndsPresence(status)) workPresence?.onPause();
       },
       onTelemetryChange: (telemetry) => {
         latestPerchTelemetry = telemetry;
         sendToWindow("stage:perch-telemetry", telemetry);
       },
     });
+    workPresence = createWorkPresence(windowPerchController);
   }
-  windowPerchController.syncGate({
-    enabled,
-    windowVisible: Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()),
-    windowMode: win32MpoGuard.effectiveWindowMode(),
-    handsOff: config.value.handsOff,
-    gameActive: fullscreenGameActive || Boolean(gameWatch?.current()),
-    screenLocked,
+  const wasVisiting = windowPerchController.isVisiting();
+  windowPerchController.syncGate({ enabled, travel, ...perchGateNow() });
+  // "Go where she works" turned off mid-visit: she comes home and nothing waits on her.
+  if (!travel && wasVisiting) workPresence?.onPause();
+}
+
+/** Work presence on the perch controller's visits; geometry only (see workPresence.ts). */
+function createWorkPresence(perch: WindowPerchController): WorkPresenceController {
+  return new WorkPresenceController({
+    enabled: perchTravelOn,
+    perch,
+    pauseReason: workPresencePauseReason,
+    // M2: the displays the perch clamps her into, so a placement is never shifted by a panel.
+    displays: () => perch.placementDisplays(),
+    // The perch controller's conversion of layout rects; a null window scales each rect by the
+    // display nearest to it, which is right for a target on another monitor.
+    toLogical: (rect) =>
+      convertPhysicalWindowRectToDip(rect, {
+        sourceIsPhysicalPixels: LAYOUT_IS_PHYSICAL,
+        displays: perchDisplaysNow(),
+        getMainWindow: () => null,
+      }).dipRect,
+    stageSize: workPresenceStageSize,
+    // RB45: fixed-size windows are already big, so her balloon never opens below her in them.
+    grownSize: () => (canResize ? { ...WINDOW_EXPANDED } : workPresenceStageSize()),
+    currentStageRect: () => perch.getLiveStageBounds(),
+    reach: () => latestReachGeometry,
+    uiOpen: () => latestUiOpenState,
+    sendToStage: (msg) => sendToWindow("stage:work-presence", msg),
+    now: () => Date.now(),
+    setTimeout,
+    clearTimeout,
   });
+}
+
+function workPresencePauseReason(): PerchPauseReason {
+  const gated = resolvePerchPauseReason({ ...perchGateNow(), enabled: true });
+  if (gated !== null) return gated;
+  return latestPerchStatus.state === "paused" ? latestPerchStatus.pauseReason : null;
+}
+
+/** Her window is compact during a trip (the renderer holds the balloon back) if it can resize. */
+function workPresenceStageSize(): { width: number; height: number } {
+  const bounds = mainWindow && !mainWindow.isDestroyed() ? mainWindow.getBounds() : null;
+  if (canResize || bounds === null) return { ...WINDOW_COMPACT };
+  return { width: bounds.width, height: bounds.height };
+}
+
+/** A work target from the daemon (in-process or attached), parsed again here: geometry only. */
+function handleWorkTarget(raw: unknown): Promise<WorkTargetReply> {
+  const target = parseWorkTarget(raw);
+  if (target === null || workPresence === null) return Promise.resolve({ outcome: "gated" });
+  return workPresence.handle(target);
 }
 
 function resolveSubtitlesOverlayBackend(): LiveSubtitlesStatus["overlayBackend"] {
@@ -1110,7 +1209,11 @@ export function snapWindowToNearestEdge(thresholdPx = 36): DockEdge | null {
   return snapped.edge;
 }
 
-function resizeWindow(layout: WindowLayout): void {
+/**
+ * `anchor` is the edge her body is drawn at (RB45): the window keeps its bottom-right corner, or
+ * its top-right while her balloon opens below her at a work spot.
+ */
+function resizeWindow(layout: WindowLayout, anchor: StageAnchor = "bottom"): void {
   if (!mainWindow || !canResize) return;
   const bounds = mainWindow.getBounds();
   const display = screen.getDisplayMatching(bounds);
@@ -1126,11 +1229,15 @@ function resizeWindow(layout: WindowLayout): void {
     mainWindow.setMaximumSize(0, 0);
   }
   try {
-    if (
-      removeKwinHelper ||
-      (linuxDesktopEnv?.isKdeWayland && windowPerchController?.getStatus().enabled)
-    ) {
+    if (removeKwinHelper || (linuxDesktopEnv?.isKdeWayland && perchMayMoveStage())) {
+      // RB67: KWin's perch script keeps her corner when the new size lands, so it must know which
+      // corner before Electron commits that size. A commit takes at least one frame, so telling it
+      // first is in time.
+      windowPerchController?.beforeStageResize(anchor);
       mainWindow.setSize(size.width, size.height);
+    } else if (anchor === "top") {
+      heldCorner = null;
+      mainWindow.setBounds(resizeAboutTopRight(bounds, size, display.workArea));
     } else {
       const next = resizeAboutCorner(bounds, size, display.workArea, heldCorner);
       heldCorner = next.held;
@@ -1143,9 +1250,7 @@ function resizeWindow(layout: WindowLayout): void {
       mainWindow.setResizable(false);
     }
   }
-  if (windowPerchController?.getStatus().enabled) {
-    windowPerchController.notifyStageSize(size);
-  }
+  if (perchMayMoveStage()) windowPerchController?.notifyStageSize(size, anchor);
 }
 
 function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWindow {
@@ -1217,6 +1322,14 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWi
     syncMainWebcamStatus();
     syncDesktopCursorGazeTimer();
     sendPresence();
+  });
+  window.on("will-move", () => {
+    // Only a move by the user, and only on Windows and macOS (KWin reports a drag itself; X11
+    // has no such event). He took hold of her mid-visit: with perching off, she stays put.
+    const perch = windowPerchController;
+    if (!perch?.isVisiting()) return;
+    if (!perch.getStatus().enabled) perch.noteSavedPosition(window.getBounds());
+    workPresence?.onPause();
   });
   window.on("minimize", () => {
     syncDesktopCursorGazeTimer();
@@ -2685,6 +2798,8 @@ async function shutDown(): Promise<void> {
   linuxInputRegion = null;
   activeWindowDirectionTracker?.dispose();
   activeWindowDirectionTracker = null;
+  workPresence?.dispose();
+  workPresence = null;
   if (windowPerchController) {
     const perch = windowPerchController;
     windowPerchController = null;
@@ -2893,6 +3008,7 @@ async function main(): Promise<void> {
             sendToWindow("stage:snapshot-captured", event);
           }
           voice.onBrainEvent(event);
+          noteTurnForPresence(event);
           if (
             event.type === "reply-end" ||
             (event.type === "status" && event.state === "idle") ||
@@ -3041,6 +3157,7 @@ async function main(): Promise<void> {
           settings.sendTacticalStatus(status);
           sendToWindow("stage:tactical-telemetry", status);
         },
+        onWorkTarget: (target) => handleWorkTarget(target),
         onWindowsAgentStatusChange: (status) => {
           settings.sendWindowsAgentStatus(status);
           sendToWindow("stage:windows-agent-telemetry", status);
@@ -3052,6 +3169,8 @@ async function main(): Promise<void> {
     desktopRuntime = await attachOrStartDaemon({
       dataDir: dataDir(),
       createEmbeddedDaemon,
+      // Advertised here, not in the shared defaults: only this app can place her window.
+      capabilities: [WORK_PRESENCE_CAPABILITY],
       reverseHandlers: {
         "ui.askPermission": async (params, ctx) => {
           const card = params["card"] as
@@ -3079,6 +3198,7 @@ async function main(): Promise<void> {
           if (!browserDeck || !words) return [];
           return browserDeck.search(words, ctx.signal);
         },
+        "ui.workTarget": (params) => handleWorkTarget(params),
       },
       onVersionMismatch: (err) => {
         console.warn("[desktop] Daemon protocol/build mismatch detected:", err.message);
@@ -3143,6 +3263,7 @@ async function main(): Promise<void> {
           sendToWindow("stage:snapshot-captured", brainEv);
         }
         voice.onBrainEvent(brainEv);
+        noteTurnForPresence(brainEv);
       } else if (ev.event === "chat:context-taint" && ev.params && typeof ev.params === "object") {
         const p = ev.params as { tainted?: unknown };
         const tainted = p.tainted === true;
@@ -3567,6 +3688,14 @@ async function main(): Promise<void> {
       if (action === "pause") await board.pause(missionId);
       else if (action === "resume") await board.resume(missionId);
       else if (action === "cancel") await board.cancel(missionId, { from: "pc" });
+    },
+    onWorkPresenceReady: (targetId) => workPresence?.onStageReady(targetId),
+    onReachGeometry: (geometry) => {
+      latestReachGeometry = geometry;
+    },
+    onUiOpenState: (state) => {
+      latestUiOpenState = state;
+      workPresence?.onUiOpenState(state);
     },
     openSettings: () => settings.openSettings(),
     importModel,

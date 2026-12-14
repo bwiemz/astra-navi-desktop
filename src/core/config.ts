@@ -490,6 +490,8 @@ export const ConfigSchema = z.object({
    * Strictly off by default; pauses & restores on Hands-Off, Game Mode, fullscreen, lock, or private windows.
    */
   windowPerching: z.boolean().default(false),
+  /** She flies to the window her tools are working in, and reaches for the control. On by default; off keeps her where she is. */
+  goWhereSheWorks: z.boolean().default(true),
   /** Per-model camera zoom/offset and lighting/outline framing keyed by model hash. */
   avatarFraming: z
     .record(

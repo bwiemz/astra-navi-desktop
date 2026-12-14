@@ -31,13 +31,18 @@ import type {
   MicDevicePreference,
   MicHotplugState,
 } from "../shared/nativeVoiceIpc.ts";
+import type {
+  StageReachGeometry,
+  StageUiOpenState,
+  StageWorkPresence,
+} from "../shared/workPresence.ts";
 
 const bridge: AichanBridge = {
   ready: () => ipcRenderer.invoke("app:ready") as Promise<AppState>,
   send: (text) => ipcRenderer.send("chat:send", text),
   interrupt: () => ipcRenderer.send("chat:interrupt"),
   answerPermission: (id, decision) => ipcRenderer.send("permission:answer", id, decision),
-  setLayout: (layout) => ipcRenderer.send("window:layout", layout),
+  setLayout: (layout, anchor) => ipcRenderer.send("window:layout", layout, anchor),
   history: () => ipcRenderer.invoke("chat:history") as Promise<PastExchange[]>,
   copyText: (text) => ipcRenderer.send("clipboard:copy", text),
   openSettings: () => ipcRenderer.send("ui:open-settings"),
@@ -246,6 +251,14 @@ const bridge: AichanBridge = {
       (_event, payload: { activeCount: number; reason?: string }) => listener(payload),
     );
   },
+  onWorkPresence: (listener) => {
+    ipcRenderer.on("stage:work-presence", (_event, msg: StageWorkPresence) => listener(msg));
+  },
+  reportWorkPresenceReady: (targetId: string) =>
+    ipcRenderer.send("stage:work-presence-ready", { targetId }),
+  reportReachGeometry: (geometry: StageReachGeometry) =>
+    ipcRenderer.send("stage:reach-geometry", geometry),
+  reportUiOpenState: (state: StageUiOpenState) => ipcRenderer.send("stage:ui-open-state", state),
 };
 
 contextBridge.exposeInMainWorld("aichan", bridge);

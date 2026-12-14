@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runInNewContext } from "node:vm";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ConfigStore } from "../src/core/config.ts";
 import { helperScript } from "../src/main/kwin.ts";
 import { oneAtATime } from "../src/main/once.ts";
@@ -14,7 +14,9 @@ import {
   fitWindow,
   placeByCorner,
   resizeAboutCorner,
+  resizeAboutTopRight,
 } from "../src/shared/ipc.ts";
+import type { IpcMainHandler } from "./helpers/electronStandIn.ts";
 
 describe("the size her window takes", () => {
   it("is the layout's own size where the screen has room for it", () => {
@@ -148,6 +150,45 @@ describe("growing and shrinking her window about its corner", () => {
     expect(grown.held).toBeNull();
     expect(grown.bounds.x + grown.bounds.width).toBe(2540);
     expect(grown.bounds.y + grown.bounds.height).toBe(1380);
+  });
+});
+
+describe("growing and shrinking her window about its top-right corner (RB45)", () => {
+  const atTheTop: Box = { x: 840, y: 104, ...WINDOW_COMPACT };
+
+  it("keeps the top-right corner where there is room, both ways", () => {
+    const grown = resizeAboutTopRight(atTheTop, WINDOW_EXPANDED, SCREEN);
+    expect(grown).toEqual({ x: 680, y: 104, ...WINDOW_EXPANDED });
+    expect(resizeAboutTopRight(grown, WINDOW_COMPACT, SCREEN)).toEqual(atTheTop);
+  });
+
+  it("moves in from an edge just far enough to be whole", () => {
+    // Its bottom would be at 1,720 px: up to the work area's bottom edge.
+    expect(resizeAboutTopRight({ ...atTheTop, y: 900 }, WINDOW_EXPANDED, SCREEN)).toEqual({
+      x: 680,
+      y: 576,
+      ...WINDOW_EXPANDED,
+    });
+    expect(resizeAboutTopRight({ ...atTheTop, x: 20 }, WINDOW_EXPANDED, SCREEN)).toEqual({
+      x: 0,
+      y: 104,
+      ...WINDOW_EXPANDED,
+    });
+    const panelAbove: Box = { x: 0, y: 40, width: 2560, height: 1356 };
+    expect(resizeAboutTopRight({ ...atTheTop, y: 10 }, WINDOW_EXPANDED, panelAbove)).toEqual({
+      x: 680,
+      y: 40,
+      ...WINDOW_EXPANDED,
+    });
+  });
+
+  it("keeps the left and top edges in view on a screen smaller than the window", () => {
+    const small: Box = { x: 0, y: 0, width: 400, height: 600 };
+    expect(resizeAboutTopRight({ ...atTheTop, x: 100, y: 100 }, WINDOW_EXPANDED, small)).toEqual({
+      x: 0,
+      y: 0,
+      ...WINDOW_EXPANDED,
+    });
   });
 });
 
@@ -397,6 +438,57 @@ describe("what her window's page may ask of the app", () => {
       const body = await handler(channel);
       expect(body, `no handler found for ${channel}`).not.toBe("");
       expect(body, `${channel} does not check who is asking`).toContain("fromMainWindow(event)");
+    }
+  });
+
+  it('resizes her window about the corner the page names: "top" exactly, else "bottom" (RB45)', async () => {
+    vi.doMock("electron", async () =>
+      (await import("./helpers/electronStandIn.ts")).electronStandIn(),
+    );
+    try {
+      const { resetElectronBus } = await import("./helpers/electronStandIn.ts");
+      const bus = resetElectronBus();
+      const { registerDesktopIpc } = await import("../src/main/desktopIpc.ts");
+      const own = { id: 1 };
+      const resized: unknown[][] = [];
+      registerDesktopIpc({
+        config: { value: { avatarFraming: {} } } as never,
+        fromMainWindow: (event) => (event.sender as unknown) === own,
+        appState: () => ({}) as never,
+        sendPresence: () => undefined,
+        resetTyped: () => undefined,
+        noteTyped: () => undefined,
+        brain: () => null,
+        archive: () => null,
+        voice: { stopSpeaking: () => undefined } as never,
+        interruptBrain: () => undefined,
+        resizeWindow: (...args: unknown[]) => {
+          resized.push(args);
+        },
+        openSettings: () => undefined,
+        importModel: async () => undefined,
+      });
+      const handlers = bus.onHandlers.get("window:layout") ?? [];
+      expect(handlers).toHaveLength(1);
+      const send = (sender: object, ...args: unknown[]): void => {
+        handlers[0]?.({ sender } as unknown as Parameters<IpcMainHandler>[0], ...args);
+      };
+      send({ id: 2 }, "balloon", "top");
+      send(own, "balloon", "top");
+      send(own, "compact", "bottom");
+      send(own, "compact");
+      send(own, "log", "TOP");
+      send(own, "log", { anchor: "top" });
+      send(own, "huge", "top");
+      expect(resized).toEqual([
+        ["balloon", "top"],
+        ["compact", "bottom"],
+        ["compact", "bottom"],
+        ["log", "bottom"],
+        ["log", "bottom"],
+      ]);
+    } finally {
+      vi.doUnmock("electron");
     }
   });
 

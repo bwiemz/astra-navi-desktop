@@ -547,12 +547,12 @@ export function resolveCanonicalPathSync(inputPath: string): { path: string; loo
   return { path: withSystemSeparators(buildPath(resolvedSegs)), loop: false };
 }
 
-function normalizeCompare(input: string): string {
+export function normalizeCompare(input: string): string {
   const norm = input.replace(/\\/g, "/").replace(/(?<!\/)\/+$/, "") || "/";
   return process.platform === "win32" ? norm.toLowerCase() : norm;
 }
 
-function isNormalizedInside(pathNorm: string, folderNorm: string): boolean {
+export function isNormalizedInside(pathNorm: string, folderNorm: string): boolean {
   return (
     pathNorm === folderNorm ||
     pathNorm.startsWith(folderNorm.endsWith("/") ? folderNorm : `${folderNorm}/`)

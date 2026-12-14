@@ -303,6 +303,7 @@ import {
   type VoiceAudioController,
 } from "./handlers/voiceAudioHandlers.ts";
 
+import { daemonWorkPresence, type WorkPresenceUiBridge } from "./workPresence.ts";
 export type { HearingTranscriber, RecallModelStatus };
 
 const WATCH_EVERY_MS = 2 * 60 * 1000;
@@ -340,7 +341,7 @@ interface RegisteredSubsystem {
   lastError?: string;
 }
 
-export interface DaemonUiBridge {
+export interface DaemonUiBridge extends WorkPresenceUiBridge {
   onBrainEvent?: (event: BrainEvent) => void;
   onEngineStatus?: (status: EngineStatus) => void;
   onDownloadUpdate?: (state: ReturnType<LocalEngine["downloadState"]>) => void;
@@ -3962,6 +3963,7 @@ export class AstraDaemon {
         }
       },
       emit: (ev) => this.emitBrainEvent(ev),
+      presence: daemonWorkPresence(this.uiBridge, () => this.ipcServer, this.config),
       ship:
         this.reminders && this.missions
           ? {
