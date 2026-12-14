@@ -271,10 +271,8 @@ describe("her window: where she stands in it", () => {
       "the framing to be saved",
     );
     expect(companion.config.value.avatarFraming[MODEL.hash]).toEqual(zoomed);
-    await companion.until(
-      async () => Object.keys((await companion.savedConfig())["avatarFraming"] ?? {}).length > 0,
-      "the settings file to be written",
-    );
+    // The file is read once its save is done, never polled while it is written (see savedConfig).
+    await companion.config.whenSaved();
     expect((await companion.savedConfig())["avatarFraming"]).toEqual({ [MODEL.hash]: zoomed });
 
     // A drag to the right moves her right; a press without a move does not.
