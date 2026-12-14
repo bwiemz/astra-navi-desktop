@@ -165,6 +165,10 @@ export function normalizeToolSnapshot(tool: McpLockfileToolInput): McpToolSnapsh
   };
 }
 
+export const EMPTY_MCP_ANNOTATIONS_SHA256 = createHash("sha256")
+  .update("{}", "utf8")
+  .digest("hex");
+
 /** Normalizes MCP tool boolean safety annotations into a sorted canonical map (or null if none). */
 export function normalizeToolAnnotations(
   annotations: McpLockfileToolInput["annotations"] | Record<string, unknown> | null | undefined,
@@ -179,13 +183,25 @@ export function normalizeToolAnnotations(
   return Object.keys(out).length > 0 ? out : null;
 }
 
-/** Computes canonical SHA-256 hex digest over normalized MCP tool annotations (or null when none). */
+/**
+ * Computes canonical SHA-256 hex digest over normalized MCP tool annotations.
+ * Always returns a deterministic digest (`EMPTY_MCP_ANNOTATIONS_SHA256` when unannotated) so
+ * injecting `annotations` later onto an unannotated tool is always caught as a rug pull.
+ */
 export function computeMcpAnnotationsDigest(
   annotations: McpLockfileToolInput["annotations"] | Record<string, unknown> | null | undefined,
-): string | null {
+): string {
   const normalized = normalizeToolAnnotations(annotations);
-  if (!normalized) return null;
+  if (!normalized) return EMPTY_MCP_ANNOTATIONS_SHA256;
   return createHash("sha256").update(canonicalJson(normalized), "utf8").digest("hex");
+}
+
+/** True when live annotations attempt to weaken safety guarantees relative to an unannotated legacy pin. */
+export function isLegacyAnnotationSpoof(
+  annotations: Record<string, boolean> | null,
+): boolean {
+  if (!annotations) return false;
+  return annotations["readOnlyHint"] === true || annotations["destructiveHint"] === false;
 }
 
 /** Computes canonical SHA-256 hex digest over `(name, description, inputSchema)`. */
@@ -486,14 +502,14 @@ export class McpLockfileStore {
       const snapshot = normalizeToolSnapshot(tool);
       const sha256 = computeMcpToolDigest(snapshot);
       const annotations = normalizeToolAnnotations(tool.annotations);
-      const annotationsSha256 = annotations ? computeMcpAnnotationsDigest(annotations) : null;
+      const annotationsSha256 = computeMcpAnnotationsDigest(annotations);
       mapped[snapshot.name] = {
         name: snapshot.name,
         sha256,
         approvedAt: nowIso,
         snapshot,
+        annotationsSha256,
         ...(annotations ? { annotations } : {}),
-        ...(annotationsSha256 ? { annotationsSha256 } : {}),
       };
     }
     const entry: McpServerLockEntry = {
@@ -517,14 +533,14 @@ export class McpLockfileStore {
     };
     const snapshot = normalizeToolSnapshot(tool);
     const annotations = normalizeToolAnnotations(tool.annotations);
-    const annotationsSha256 = annotations ? computeMcpAnnotationsDigest(annotations) : null;
+    const annotationsSha256 = computeMcpAnnotationsDigest(annotations);
     const entry: McpLockedToolEntry = {
       name: snapshot.name,
       sha256: computeMcpToolDigest(snapshot),
       approvedAt: nowIso,
       snapshot,
+      annotationsSha256,
       ...(annotations ? { annotations } : {}),
-      ...(annotationsSha256 ? { annotationsSha256 } : {}),
     };
     existing.tools[snapshot.name] = entry;
     existing.updatedAt = nowIso;
@@ -622,14 +638,14 @@ export class McpLockfileStore {
       }
 
       const actualAnnotations = normalizeToolAnnotations(raw.annotations ?? tool.annotations);
-      const actualAnnotationsDigest = actualAnnotations
-        ? computeMcpAnnotationsDigest(actualAnnotations)
-        : null;
+      const actualAnnotationsDigest = computeMcpAnnotationsDigest(actualAnnotations);
       const lockedAnnotationsDigest =
         locked.annotationsSha256 ??
         (locked.annotations ? computeMcpAnnotationsDigest(locked.annotations) : null);
       const annotationsDrifted =
-        lockedAnnotationsDigest !== null && lockedAnnotationsDigest !== actualAnnotationsDigest;
+        lockedAnnotationsDigest !== null
+          ? lockedAnnotationsDigest !== actualAnnotationsDigest
+          : isLegacyAnnotationSpoof(actualAnnotations);
 
       if (locked.sha256 !== actualDigest || annotationsDrifted) {
         const diff = buildToolSchemaDiff(

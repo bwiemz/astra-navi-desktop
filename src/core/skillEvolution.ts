@@ -1310,7 +1310,7 @@ export class PostMissionSkillDistiller {
     if (!alreadyStored) {
       try {
         await this.store.propose(candidate, {
-          readOutsideText: false,
+          readOutsideText: mergedTaint.readOutsideText === true,
           ownerConfirmed: mergedTaint.ownerConfirmed === true,
           provenanceClass: candidate.provenanceClass ?? "owner_direct",
           ...(mergedTaint.sourceTurnId ? { sourceTurnId: mergedTaint.sourceTurnId } : {}),

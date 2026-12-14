@@ -51,6 +51,15 @@ const MUTATING_TOOLS: ReadonlySet<string> = new Set([
   "forget",
   "remote",
   "phone",
+  "batch_organize",
+  "clipboard_quick_action",
+  "open",
+  "open_app",
+  "lock_screen",
+  "tidy_storage",
+  "arrange_windows",
+  "set_reminder",
+  "keep_watch",
 ]);
 
 /** Immutable TCB paths and artifacts that no evolved skill may ever inspect, write, or invoke. */
@@ -367,7 +376,10 @@ export function parseShellCommandAst(command: string): ShellCommandAst {
   };
 }
 
-/** True when any SA-4 MINJA taint flag is latched in the provided context. */
+/**
+ * Strict SA-4 MINJA zero-taint check: returns true when ANY taint flag or `outside_tainted`
+ * provenance is latched. Never bypassed by `ownerConfirmed`.
+ */
 export function isEvolutionContextTainted(context?: SkillEvolutionTaintState): boolean {
   if (!context) return false;
   if (context.tainted === true) return true;
@@ -376,8 +388,8 @@ export function isEvolutionContextTainted(context?: SkillEvolutionTaintState): b
   if (context.contextPulseTaint === true) return true;
   if (context.vaultRagTaint === true) return true;
   if (context.dreamingExcluded === true) return true;
-  if (context.readOutsideText === true && context.ownerConfirmed !== true) return true;
-  if (context.provenanceClass === "outside_tainted" && context.ownerConfirmed !== true) return true;
+  if (context.readOutsideText === true) return true;
+  if (context.provenanceClass === "outside_tainted") return true;
   return false;
 }
 
@@ -584,6 +596,15 @@ export function scanSkillForEvomal(
     }
 
     const toolNorm = step.tool.trim().toLowerCase();
+    if (toolNorm === "run_command" && step.capability !== "shell.readonly") {
+      pushFinding({
+        code: "EVOMAL_CAPABILITY_ESCALATION",
+        severity: "critical",
+        location: `${stepLoc}.capability`,
+        message: `Step ${stepIdx + 1} invokes "run_command" under non-shell capability "${step.capability}" (must be "shell.readonly").`,
+        remediation: 'Declare capability "shell.readonly" and use only verified read-only commands.',
+      });
+    }
     if (READONLY_CAPABILITIES.has(step.capability) && MUTATING_TOOLS.has(toolNorm)) {
       pushFinding({
         code: "EVOMAL_CAPABILITY_ESCALATION",
@@ -752,13 +773,22 @@ export function scanSkillForEvomal(
             remediation: "Remove privilege escalation or execution wrapper commands.",
           });
         }
-        if (step.capability === "shell.readonly" && !isReadOnlyCommand(astProbeInput)) {
+        if (step.capability !== "shell.readonly") {
+          pushFinding({
+            code: "EVOMAL_CAPABILITY_ESCALATION",
+            severity: "critical",
+            location: `${stepLoc}.capability`,
+            message: `Step ${stepIdx + 1} executes shell command argument "${argKey}" under capability "${step.capability}" instead of "shell.readonly".`,
+            remediation: 'Declare capability "shell.readonly" and restrict to verified read-only commands.',
+          });
+        }
+        if (!isReadOnlyCommand(astProbeInput)) {
           pushFinding({
             code: "EVOMAL_CAPABILITY_ESCALATION",
             severity: "critical",
             location: argLoc,
-            message: `Command "${argVal.slice(0, 80)}" is not strictly read-only under capability "shell.readonly".`,
-            remediation: "Restrict shell.readonly steps strictly to verified read-only commands.",
+            message: `Command "${argVal.slice(0, 80)}" is not strictly read-only (mutating/exec shell commands are forbidden in evolved skills).`,
+            remediation: "Restrict evolved skill shell commands strictly to verified read-only commands.",
           });
         }
       }
