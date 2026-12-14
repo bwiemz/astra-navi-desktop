@@ -718,6 +718,7 @@ export const ACTION_TOOLS: ReadonlySet<string> = new Set([
   TOOLS.open,
   TOOLS.research,
   TOOLS.tidyStorage,
+  TOOLS.repairPart,
   TOOLS.windows,
   TOOLS.sound,
   TOOLS.clipboard,
@@ -1150,6 +1151,12 @@ export class Brain {
   private saidBeforeLastTool = 0;
   /** What he has said in this conversation, oldest first, for telling his words from her reading. */
   private ownerWordsThisConversation: string[] = [];
+  /**
+   * His own words in the request being answered, kept through her second goes at it (which are
+   * `correction` turns); "" for an event or a clip of audio. What `repair_part` acts on (G24):
+   * unlike `ownerWordsThisConversation`, nothing he said earlier counts.
+   */
+  private requestOwnWords = "";
   /** Self-repair's hints in and fixed words out; null when it does not run. */
   private repairHints: RepairHintSink | null = null;
   /** The repair aside the segment being written took, until that segment ends. */
@@ -1253,6 +1260,8 @@ export class Brain {
   private outsideNotes = 0;
   /** A `save_task` call worked in this reply (read by the follow-through check). */
   private turnSavedTask = false;
+  /** A `repair_part` call went through in this reply (read by the follow-through check). */
+  private turnRepairAsked = false;
   /** Watches the order of her calls across every kind of tool; see `BrainDeps.sequenceGuard`. */
   private readonly sequenceGuard: ToolSequenceGuard;
 
@@ -2802,18 +2811,23 @@ export class Brain {
       !message.lookup &&
       !message.emptyRetry &&
       !message.omniAudio;
+    let ownWords = "";
     if (ownTurn) {
       // A queued background job's text counts as his only when the code that queued it says he
       // typed it, or a job "carry on" started brings his words along: kept here, never taken
       // from the message, they count even after a new conversation has forgotten them; once is enough.
       const queued = isQueuedTurn(message);
-      const ownWords = queued ? this.queuedWordsOf(message) : ownerWordsOf(message.text);
+      ownWords = queued ? this.queuedWordsOf(message) : ownerWordsOf(message.text);
       if (ownWords.length > 0 && !(queued && this.ownerWordsThisConversation.includes(ownWords))) {
         this.ownerWordsThisConversation = [...this.ownerWordsThisConversation, ownWords].slice(
           -OWNER_MESSAGES_KEPT,
         );
       }
     }
+    // Her second goes (a correction, a look done properly, an empty or cut-short reply tried
+    // again, a continuation) carry on his request, so his words for it stand; anything else
+    // starts a request of its own, which an event or a clip of audio makes without words of his.
+    if (!message.correction) this.requestOwnWords = ownWords;
     this.toolsDone = 0;
     this.turnRefused = false;
     this.turnReadUnsaved = false;
@@ -2821,6 +2835,7 @@ export class Brain {
     this.actionsRun = 0;
     this.turnTools = [];
     this.turnSavedTask = false;
+    this.turnRepairAsked = false;
     this.tracedCalls = [];
     this.segmentHolds = [];
     this.untracedRuns = [];
@@ -3199,6 +3214,7 @@ export class Brain {
                   ? createShipTools(host, {
                       ...deps.ship,
                       repairs: () => this.toRepairs((sink) => sink.selfCheckLine()),
+                      repairControl: () => this.toRepairs((sink) => sink.control ?? null),
                     })
                   : {}),
                 ...(deps.directHands
@@ -4249,6 +4265,7 @@ export class Brain {
         actionsRun: this.actionsRun,
         refused: this.turnRefused,
         taskSaved: this.turnSavedTask,
+        repairAsked: this.turnRepairAsked,
         answeredSaveOffer: offerSaveTask,
         handsOff: deps.config.value.handsOff,
         hadNotes: notes !== null,
@@ -6001,6 +6018,7 @@ export class Brain {
         ...(buildWatch ? { buildWatchPreview: (input: unknown) => buildWatch.preview(input) } : {}),
         taskId: this.activeTaskId,
         principal: this.principal,
+        ownTurnWords: this.requestOwnWords,
         ...(this.capabilityGrants ? { capabilityGrants: this.capabilityGrants } : {}),
         ...(deps.weatherAllowedPlaces
           ? { weatherAllowedPlaces: deps.weatherAllowedPlaces() }
@@ -6189,6 +6207,8 @@ export class Brain {
         // understood set nothing, and "timer set!" after it is as empty as with no call.
         if (record.ok) this.toolsDone += 1;
         if (record.ok && record.tool === TOOLS.saveTask) this.turnSavedTask = true;
+        // Not ok when it refused: those answers begin "Nothing was changed" (G24).
+        if (record.ok && record.tool === TOOLS.repairPart) this.turnRepairAsked = true;
         if (
           !record.ok &&
           record.started &&

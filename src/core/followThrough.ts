@@ -6,6 +6,7 @@ import {
   asksForSomething,
   claimsAnAction,
   claimsFlatly,
+  claimsRepairDone,
   claimsTaskSaved,
   declinesToSay,
   onlySaysSheWill,
@@ -82,6 +83,8 @@ const GUESSED_NOTICE =
   "She said she had checked, but nothing was looked up. Treat what she reported as a guess, or ask her again.";
 const UNDONE_NOTICE =
   "She said that was done, but no action was actually carried out. Nothing was set, saved or started. Ask her again or do it another way.";
+const REPAIR_ASKED_NOTICE =
+  "She has only asked for that repair to start or stop, so nothing says yet that the part works.";
 
 /** For this many of her replies after a tool was used, what it found counts as still in front of her. */
 const TURNS_A_LOOK_STAYS_FRESH = 2;
@@ -115,6 +118,8 @@ export interface FinishedReply {
   refused: boolean;
   /** A `save_task` call worked in this reply. */
   taskSaved?: boolean;
+  /** A `repair_part` call went through in this reply: a repair was asked to start or stop (G24). */
+  repairAsked?: boolean;
   /** His message answered her offer to save (the one-turn flag was consumed by it). */
   answeredSaveOffer?: boolean;
   /** Hands-Off mode is active: she must not be pushed to retry with more tools. */
@@ -255,6 +260,15 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
         again("claimed", CORRECTION, false);
       }
     }
+  }
+
+  // "It's fixed!" off a repair she only asked for (G24): a retry checks the part and starts a
+  // repair, a stop ends one, and only that repair's own report can say the part works. A note, not
+  // a second go: there is nothing more for her to do, and the report comes on its own.
+  if (!turn.aborted() && !falseClaim && turn.repairAsked === true && claimsRepairDone(said)) {
+    falseClaim = true;
+    debug(`said a repair worked that was only asked for: ${start(reply)}`);
+    note("claimed", REPAIR_ASKED_NOTICE);
   }
 
   // The same for looking: "AI-chan checked the notifications: one from Spotify…", said

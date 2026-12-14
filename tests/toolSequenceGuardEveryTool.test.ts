@@ -161,6 +161,12 @@ const EVERY_TOOL: Record<ToolName, Row> = {
   [TOOLS.lockScreen]: { call: {}, role: "neutral" },
   [TOOLS.selfCheck]: { call: {}, role: "neutral" },
   [TOOLS.tidyStorage]: { call: {}, role: "neutral" },
+  // G24: a retry or a stop of a repair reads nothing private and sends nothing out.
+  [TOOLS.repairPart]: {
+    call: { action: "stop", part: "Voice (background service)" },
+    role: "neutral",
+    also: [[{ action: "retry", part: "Brain" }, "neutral"]],
+  },
   [TOOLS.operate]: { call: { action: "controls", window: "Editor" }, role: "neutral" },
   [TOOLS.borrowPhoneCamera]: { call: { purpose: "read a label" }, role: "neutral" },
   [TOOLS.activateSkill]: { call: { action: "list" }, role: "neutral" },

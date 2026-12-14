@@ -68,6 +68,7 @@ import {
 } from "./riskRules.ts";
 import { isGitControlPath, isInGitControlArea } from "./gitRepoSafety.ts";
 import { isNetworkPath, withLinkMemo } from "./pathIdentity.ts";
+import { BRAIN_RETRY_ASK, isBrainPart, namesBrain } from "./selfRepair/chatControl.ts";
 import { gitRunsProgramIn, isReadOnlyCommand, parseSimpleCommandLine } from "./shell.ts";
 import {
   auditSecurityRules,
@@ -217,6 +218,12 @@ export interface PolicyContext {
   /** Optional custom user address so internal refusal strings avoid "Captain" when customized. */
   userAddress?: string;
   /**
+   * His own words in the request being answered (`ownerWordsOf`; for a queued job, the words he
+   * gave it), kept through her second goes at it. Empty for an event, a clip of audio, or anything
+   * else he did not type or say; left out, none. `repair_part` acts only on what these name (G24).
+   */
+  ownTurnWords?: string;
+  /**
    * Files she may only change through their own tool (the Deck Log), even though they
    * sit in her folder. Otherwise writing the file directly would dodge that tool's check.
    */
@@ -355,6 +362,7 @@ export const TOOLS = {
   research: "research",
   selfCheck: "self_check",
   tidyStorage: "tidy_storage",
+  repairPart: "repair_part",
   operate: "operate",
   listenToPc: "listen_to_pc",
   phone: "phone",
@@ -1802,6 +1810,19 @@ async function evaluateRuleVerdict(
         reason:
           "This deletes the brain models she is not using and the voice designer. All of it can be downloaded again later.",
       };
+    // G24: a retry of her brain moves her replies back to the server that was failing, so it is
+    // put to him first, and never covered by a standing grant or "for this chat". Everything else
+    // the tool refuses itself unless his own words name the part (`chatControl.ts`), so a question
+    // is put only for a call that would then go ahead.
+    case TOOLS.repairPart:
+      if (
+        stringField(input, "action") === "retry" &&
+        isBrainPart(stringField(input, "part")) &&
+        namesBrain(effectiveContext.ownTurnWords ?? "")
+      ) {
+        return { decision: "ask", sensitive: false, rememberable: false, reason: BRAIN_RETRY_ASK };
+      }
+      return { decision: "allow" };
     case TOOLS.lookAtScreen:
       // Thinking back over what she saw while keeping watch takes no new picture; the
       // user allowed that seeing when they switched the watch on.

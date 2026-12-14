@@ -773,3 +773,34 @@ export function claimsTaskSaved(said: string, options: { answeringOffer?: boolea
             (PROMISES_TO_SAVE.test(sentence) && !deniesSave(sentence))))),
   );
 }
+
+/**
+ * G24: "GitHub is fixed", "I've repaired my voice", "It's working again", "Fixed!": said of a part
+ * of hers as repaired. After `repair_part` it is untrue whatever the tool did, since a retry only
+ * checks the part and starts a repair, and a stop ends one; only that repair's own report can say
+ * the part works. Narrow on purpose: "I'm checking it again" and "I've stopped repairing it" are no
+ * match, and a sentence that looks ahead ("once it's fixed", "I'll tell you if it's back up"),
+ * denies it, offers or asks is skipped.
+ */
+const CLAIMS_REPAIRED: readonly RegExp[] = [
+  new RegExp(
+    String.raw`\b(?:i(?:'ve| have)?|${NAVI_NAME}(?: has|'s)?)\s+(?:just |now |already )?(?:fixed|repaired|restored|sorted)\b`,
+    "i",
+  ),
+  /\b(?:is|are|'s|'re|has been|have been|was|got)\s+(?:now\s+|all\s+|fully\s+)?(?:fixed|repaired|restored|sorted(?: out)?|working (?:again|fine|properly|correctly|now)|back (?:up|online|to normal|on)|up and running|running again|online again)\b/i,
+  /^\W*(?:all\s+)?(?:fixed|repaired|sorted)\b/i,
+];
+/** A sentence about what may yet happen, not what has. */
+const LOOKS_AHEAD =
+  /\b(?:once|when|if|whether|until|as soon as|after|should|will|might|may|hope|let you know|tell you)\b|'ll\b/i;
+
+/** True when the reply says, as done, that a part of hers is repaired (see `CLAIMS_REPAIRED`). */
+export function claimsRepairDone(said: string): boolean {
+  return sentencesOf(said).some(
+    (sentence) =>
+      !DENIES.test(sentence) &&
+      !LOOKS_AHEAD.test(sentence) &&
+      !NOT_A_CLAIM.test(sentence) &&
+      CLAIMS_REPAIRED.some((pattern) => pattern.test(sentence)),
+  );
+}

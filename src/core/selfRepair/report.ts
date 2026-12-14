@@ -7,6 +7,7 @@
  * them. Only plainReport carries journal detail, and it never goes to her prompt.
  */
 
+import type { RepairChatOutcome } from "./chatControl.ts";
 import type { JobOutcome, RepairJob } from "./journal.ts";
 import { partLabel, partPhrase, toolPhrase } from "./labels.ts";
 import type { McpNameLookup, TargetId } from "./labels.ts";
@@ -322,4 +323,44 @@ export function selfCheckLine(
   const ok = recent.every((j) => j.outcome !== "gave_up" && j.outcome !== "needs_code_fix");
   const more = recent.length > 1 ? ` (and ${recent.length - 1} more)` : "";
   return { ok, detail: `${describeForCheck(newest, phraseFor(newest), now)}${more}` };
+}
+
+// ---------- G24: her answers to `repair_part` ----------
+
+/**
+ * What a call that changed nothing begins with. The tool gate reads a result that starts so as not
+ * done (`FAILED_RESULT` in agentTools.ts), so a refusal never counts as a repair she carried out.
+ */
+const UNCHANGED = "Nothing was changed:";
+
+/** Her answer when the part was not named in his own words; nothing was started or stopped. */
+export const CHAT_REPAIR_NOT_HIS_WORDS = `${UNCHANGED} I start or stop a repair only when you ask me yourself and name the part, in your own words. Ask me again and say which part.`;
+
+/**
+ * Her answer to `repair_part`, from fixed words, the part's label and counts only. A retry checks
+ * the part first, and starts a repair only if it is still broken: her words say no more than that.
+ */
+export function chatRepairReply(outcome: RepairChatOutcome, label: string): string {
+  switch (outcome.kind) {
+    case "retrying":
+      return `I'm checking ${label} again now. If it's still broken, I'll start fixing it and tell you how it goes.`;
+    case "already":
+      return `${UNCHANGED} I'm already trying to fix ${label} (attempt ${Math.max(1, outcome.attempt)} of ${outcome.maxAttempts}). I'll tell you how it goes.`;
+    case "stopped":
+      return `I've stopped repairing ${label}. If it breaks again, I'll start again.`;
+    case "not-running":
+      return `${UNCHANGED} I'm not repairing ${label} right now, so there was nothing to stop.`;
+    case "off":
+      return `${UNCHANGED} self-repair is turned off. You can turn it on in Settings → Self-repair.`;
+    case "safe-mode":
+      return `${UNCHANGED} ${SAFE_MODE_DETAIL} They start again when I'm restarted normally.`;
+    case "desktop":
+      return `${UNCHANGED} ${label} is repaired by the desktop app. To stop it, turn off Settings → Self-repair (it stops within a minute); to try again, restart the desktop app.`;
+    case "host-down":
+      return `${UNCHANGED} my repairs aren't running just now.`;
+    case "unknown":
+      return `${UNCHANGED} that isn't one of the parts I repair. From chat I can only check or stop repairs of my own parts; code fixes aren't something I can make from here.`;
+    case "failed":
+      return "That failed: I couldn't move my replies back to my brain's server just now. The Repair log shows how it stands.";
+  }
 }

@@ -102,6 +102,17 @@ export function describeRequest(
         detail: `${stringField(input, "query") ?? ""}${stringField(input, "where") === "conversations" ? " (in past conversations)" : ""}`,
         note: null,
       };
+    case TOOLS.repairPart:
+      return stringField(input, "action") === "retry"
+        ? {
+            title:
+              (stringField(input, "part") ?? "").trim().toLowerCase() === "brain"
+                ? "Try her brain's server again?"
+                : "Try repairing this again?",
+            detail: stringField(input, "part") ?? "",
+            note: null,
+          }
+        : { title: "Stop this repair?", detail: stringField(input, "part") ?? "", note: null };
     case TOOLS.tidyStorage:
       return {
         title: "Delete what she keeps but does not use?",
