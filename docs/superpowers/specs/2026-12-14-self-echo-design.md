@@ -87,10 +87,13 @@ A small class with an injected clock (`{ now?: () => number }`). It starts no ti
   `nowMs()` (`deps.now`, a `Date` in production). The listener stamps `speechStartAt` and `speechEndAt` with `Date.now()`
   in main. The renderer stamps a playback ack's `startedAtMs` with its own `Date.now()` (renderer voice.ts ~325, ~504),
   which is the same OS clock. The ack keeps its own time, because a scheduled chunk can start seconds after the ack
-  arrives, and receipt time would misplace every word. An ack whose `startedAtMs` is more than 5 s before or 60 s after
+  arrives, and receipt time would misplace every word. An ack whose `startedAtMs` is more than 5 s before or 30 min after
   `nowMs()` is treated as skewed and stamped `nowMs()` instead. Tests supply every time on the injected clock.
   _(Corrected while planning: the receipt-time stamping first written here would be wrong by seconds for scheduled
   chunks.)_
+  _(Changed in the final review: the bound was 60 s. The speaker has no backpressure, so a reply longer than about a
+  minute schedules later chunks more than 60 s ahead; both processes read the same OS clock, so far ahead means a long
+  queue, not skew.)_
 - **Clipped on every playback cut** (f7dfc8 C1): stop, the barge-in pause, a backend rebuild or dispose
   (`rebuildVoice`), a backend error, and anything else that ends her audio early. The segment's end becomes the cut
   time, so his words just after a cut are never "while she was audible".
@@ -235,7 +238,9 @@ alone. Conditions folded in above:
   only hold her last words. The case now uses a chunk ending "... right now ok" with the utterance "right now ok": true
   at 1850, false at 1900. The rule is unchanged.
 - Every playback ack, "scheduled" or "started", goes to the matcher. The first ack for a chunk sets its start time, and
-  later acks for it change nothing.
+  a started ack re-times its segment unless a cut had clipped it.
+- The skew bound ahead is 30 min, not 60 s: a long reply queues its later chunks minutes out, and the same OS clock
+  means a far-ahead time is a queue, not skew. The text fallback for an ack runs only when the ack names no chunk.
 - Speech resumed after a barge-in pause comes back through `onAudio` as a new chunk with a new id. It becomes matchable
   once acked, so no new hook was needed.
 - Apostrophes inside words are dropped when normalising ("it's" becomes "its").

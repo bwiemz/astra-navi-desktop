@@ -20,6 +20,70 @@ function setup() {
   return { clock, echo, play };
 }
 
+describe("SelfEcho acks", () => {
+  const LINE = "Okay then here we go again my friend";
+
+  it("a chunk scheduled 90 s ahead keeps its time and matches once it starts", () => {
+    const { clock, echo } = setup();
+    echo.noteSent(1, LINE, 3600);
+    echo.ack({ chunkId: 1, startedAtMs: 90_000, durationMs: 3600, phase: "scheduled" });
+    // Not stamped now(): nothing of it is audible before 90 s, so an early utterance is his.
+    clock.t = 20_000;
+    expect(echo.isEcho("okay then here", 20_000, 21_000)).toBe(false);
+    clock.t = 89_000;
+    expect(echo.isEcho("okay then here", 89_000, 89_900)).toBe(false);
+    // It was not pruned while it waited, and an echo that starts inside it matches.
+    clock.t = 91_100;
+    expect(echo.isEcho("okay then here", 90_050, 91_100)).toBe(true);
+  });
+
+  it("a started ack re-times a scheduled segment; the echo matches at the new time", () => {
+    const { clock, echo } = setup();
+    echo.noteSent(1, LINE, 3600);
+    echo.ack({ chunkId: 1, startedAtMs: 1000, durationMs: 3600, phase: "scheduled" });
+    clock.t = 1200;
+    echo.ack({ chunkId: 1, startedAtMs: 2000, durationMs: 3600, phase: "started" });
+    clock.t = 3000;
+    // At the old time the words would match (they start at 1000, 1500 and 2000)...
+    expect(echo.isEcho("okay then here", 1100, 2000)).toBe(false);
+    // ...at the re-timed start they begin at 2000.
+    expect(echo.isEcho("okay then here", 2050, 3000)).toBe(true);
+  });
+
+  it("a started ack after cut() dropped the segment changes nothing", () => {
+    const { clock, echo } = setup();
+    echo.noteSent(1, LINE, 3600);
+    echo.ack({ chunkId: 1, startedAtMs: 1000, durationMs: 3600, phase: "scheduled" });
+    clock.t = 500;
+    echo.cut();
+    echo.ack({ chunkId: 1, startedAtMs: 1000, durationMs: 3600, phase: "started" });
+    clock.t = 3000;
+    expect(echo.isEcho("okay then here", 1050, 3000)).toBe(false);
+  });
+
+  it("a started ack on a clipped segment keeps its times", () => {
+    const { clock, echo } = setup();
+    echo.noteSent(1, LINE, 3600);
+    echo.ack({ chunkId: 1, startedAtMs: 0, durationMs: 3600, phase: "scheduled" });
+    clock.t = 1100;
+    echo.playbackIdle();
+    echo.ack({ chunkId: 1, startedAtMs: 1000, durationMs: 3600, phase: "started" });
+    // Kept at its first start (0), clipped at 1100: its first three words still match.
+    expect(echo.isEcho("okay then here", 50, 1100)).toBe(true);
+  });
+
+  it("a second ack for an acked chunk does not move another chunk with the same text", () => {
+    const { clock, echo } = setup();
+    echo.noteSent(1, "Okay then here we go.", 1600);
+    echo.noteSent(2, "Okay then here we go.", 1600);
+    echo.ack({ chunkId: 1, startedAtMs: 0, durationMs: 1600, phase: "scheduled" });
+    clock.t = 4000;
+    // A repeat for chunk 1 (it has its id, but is already a segment) must not claim chunk 2.
+    echo.ack({ chunkId: 1, text: "Okay then here we go.", startedAtMs: 4000, durationMs: 1600 });
+    expect(echo.isEcho("okay then here", 4050, 4900)).toBe(false);
+  });
+});
+
 describe("echoWords", () => {
   it("lower-cases, drops punctuation and reads number words as digits", () => {
     expect(echoWords("Timer set for TEN minutes.")).toEqual([
@@ -169,9 +233,9 @@ describe("SelfEcho", () => {
   it("a skewed ack time is replaced by now()", () => {
     const { clock, echo, play } = setup();
     clock.t = 10_000;
-    play("Timer set for 10 minutes.", 10_000 + 120_000, 1600, 1);
+    play("Timer set for 10 minutes.", 10_000 + 3_600_000, 1600, 1);
     expect(echo.isEcho("Timer set for 10 minutes", 10_300, 11_000)).toBe(true);
-    expect(echo.isEcho("Timer set for 10 minutes", 130_300, 131_000)).toBe(false);
+    expect(echo.isEcho("Timer set for 10 minutes", 3_610_300, 3_611_000)).toBe(false);
   });
 
   it("segments are gone 15 s after they end", () => {

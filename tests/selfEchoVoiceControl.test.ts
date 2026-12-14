@@ -74,6 +74,8 @@ interface EchoVoice {
   fastResults: FastVoiceCommandResult[];
   /** Moves the stepped clock to `BASE + ms`. */
   at(ms: number): void;
+  /** The stepped clock's current epoch ms. */
+  clockMs(): number;
   /** Her line as the renderer reports it: sent, then acked as playing from `fromMs`. */
   herLine(chunkId: number, text: string, fromMs: number, durationMs: number): void;
   /**
@@ -176,6 +178,7 @@ async function echoVoice(
     at: (ms) => {
       clock = BASE + ms;
     },
+    clockMs: () => clock,
     herLine: (chunkId, text, fromMs, durationMs) => {
       selfEcho.noteSent(chunkId, text, durationMs);
       selfEcho.ack({ chunkId, text, startedAtMs: BASE + fromMs, durationMs });
@@ -449,7 +452,7 @@ describe("her echo is dropped before routing", () => {
 
 describe("a spoken line reaches the history end to end", () => {
   it(
-    "is matched after its ack, through a barge-in pause and resume, and across a drain",
+    "is matched after its ack, and a drain between two sentences keeps the second matchable",
     async () => {
       const v = await echoVoice({}, { speak: "always" });
       const speaker = v.controller.speaker();
@@ -487,7 +490,8 @@ describe("a spoken line reaches the history end to end", () => {
   it(
     "a resumed chunk is matchable once acked",
     async () => {
-      // Long audio keeps the first sentence playing in real time, so the pause leaves the second.
+      // The Speaker reads Date.now() for the pause; pin it to the stepped clock so the outcome
+      // does not depend on the real date.
       const v = await echoVoice(
         {
           createBackendOverride: () => ({
@@ -501,36 +505,46 @@ describe("a spoken line reaches the history end to end", () => {
         },
         { speak: "always" },
       );
-      const speaker = v.controller.speaker();
-      if (!speaker) throw new Error("expected a speaker");
-      speaker.say("The first sentence is playing now. The second sentence waits for him.");
-      const first = await v.audio(1);
-      v.at(0);
-      v.controller.ackPlaybackStart({
-        chunkId: first.chunkId,
-        startedAtMs: BASE,
-        durationMs: 600,
-        phase: "started",
-      });
-      v.at(700);
+      const pinned = vi.spyOn(Date, "now").mockImplementation(() => v.clockMs());
+      try {
+        const speaker = v.controller.speaker();
+        if (!speaker) throw new Error("expected a speaker");
+        speaker.say("The first sentence is playing now. The second sentence waits for him.");
+        const first = await v.audio(1);
+        v.at(0);
+        v.controller.ackPlaybackStart({
+          chunkId: first.chunkId,
+          startedAtMs: BASE,
+          durationMs: 600,
+          phase: "started",
+        });
+        // The first sentence started at 0 and ended at 600: it had played in full when he cut in
+        // at 700, so the pause keeps only the second sentence.
+        v.at(700);
 
-      // He talks over her: paused, then his cough ends without words and she picks up again.
-      v.controller.setSpeakerPlaying(true);
-      v.listener.options.onSpeechStart();
-      expect(speaker.paused).toBe(true);
-      v.listener.options.onEndedWithoutWords();
-      const resumed = await v.audio(3);
-      expect(resumed.chunkId).not.toBe(first.chunkId);
+        // He talks over her: paused, then his cough ends without words and she picks up again.
+        v.controller.setSpeakerPlaying(true);
+        v.listener.options.onSpeechStart();
+        expect(speaker.paused).toBe(true);
+        const seen = v.events.filter((e) => e.type === "audio" && e.chunkId !== undefined).length;
+        v.listener.options.onEndedWithoutWords();
+        const resumed = await v.audio(seen + 1);
+        expect(resumed.chunkId).not.toBe(first.chunkId);
+        expect(resumed.text).toContain("second sentence");
+        expect(resumed.text).not.toContain("first sentence");
 
-      // The resumed chunk, acked later, matches its words.
-      v.at(5000);
-      v.controller.ackPlaybackStart({
-        chunkId: resumed.chunkId,
-        startedAtMs: BASE + 5000,
-        durationMs: 600,
-        phase: "started",
-      });
-      await v.sayAndWaitForDrop(resumed.text ?? "", 5100, 5800);
+        // The resumed chunk, acked later, matches its words.
+        v.at(5000);
+        v.controller.ackPlaybackStart({
+          chunkId: resumed.chunkId,
+          startedAtMs: BASE + 5000,
+          durationMs: 600,
+          phase: "started",
+        });
+        await v.sayAndWaitForDrop(resumed.text ?? "", 5100, 5800);
+      } finally {
+        pinned.mockRestore();
+      }
     },
     testLimit(20_000),
   );

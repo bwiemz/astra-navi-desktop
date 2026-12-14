@@ -9,9 +9,13 @@ const START_GRACE_MS = 250;
 const LOOKBACK_MS = 800;
 /** How long a segment or an unacked chunk is kept. */
 const KEEP_MS = 15_000;
-/** An ack time further back than this, or further ahead than SKEW_AHEAD_MS, is replaced by now(). */
+/**
+ * An ack time further back than SKEW_BEHIND_MS, or further ahead than SKEW_AHEAD_MS, is replaced by
+ * now(). Both processes read the same OS clock, so a time far ahead is a long queue (the speaker
+ * has no backpressure, and a long reply schedules its later chunks minutes out), not skew.
+ */
 const SKEW_BEHIND_MS = 5_000;
-const SKEW_AHEAD_MS = 60_000;
+const SKEW_AHEAD_MS = 1_800_000;
 const MIN_WORDS = 3;
 const MATCH_SHARE = 0.8;
 const STRETCH_FACTOR = 1.5;
@@ -21,6 +25,8 @@ export interface SelfEchoAck {
   text?: string;
   startedAtMs: number;
   durationMs?: number;
+  /** "scheduled" when queued for playback, "started" when the audio really began. */
+  phase?: "scheduled" | "started";
 }
 
 interface Segment {
@@ -156,7 +162,11 @@ export class SelfEcho {
     this.pending.set(chunkId, { text, durationMs, sentAt: this.now() });
   }
 
-  /** The renderer's playback ack: matched by chunkId, else by text among pending chunks. */
+  /**
+   * The renderer's playback ack: matched by chunkId, else (only when it names no chunk) by text
+   * among pending chunks. A "started" ack for a chunk already acked re-times its segment to when
+   * the audio really began, unless a cut has clipped the segment.
+   */
   ack(ack: SelfEchoAck): void {
     this.prune();
     const now = this.now();
@@ -164,8 +174,18 @@ export class SelfEcho {
       ack.startedAtMs < now - SKEW_BEHIND_MS || ack.startedAtMs > now + SKEW_AHEAD_MS
         ? now
         : ack.startedAtMs;
+    if (ack.phase === "started" && ack.chunkId !== undefined) {
+      const seg = this.segments.find((s) => s.chunkId === ack.chunkId);
+      if (seg) {
+        if (seg.cutAt === undefined) {
+          seg.start = startedAt;
+          if (ack.durationMs !== undefined) seg.durationMs = ack.durationMs;
+        }
+        return;
+      }
+    }
     let id = ack.chunkId !== undefined && this.pending.has(ack.chunkId) ? ack.chunkId : undefined;
-    if (id === undefined && ack.text !== undefined) {
+    if (id === undefined && ack.chunkId === undefined && ack.text !== undefined) {
       const wanted = echoWords(ack.text).join(" ");
       for (const [pid, p] of this.pending) {
         if (echoWords(p.text).join(" ") === wanted) {
