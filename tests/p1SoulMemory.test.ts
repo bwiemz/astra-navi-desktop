@@ -968,6 +968,10 @@ describe("S-4: DailyRitualsManager, Shared Scrapbook, Game-Lull Banter & OpenLoo
     expect(parsedLogs[0]?.text).toBe("Finished Vulkan render pass");
 
     initiative.dispose();
+    // The morning hello wove the open loop into her notes, and the tracker saves that in the
+    // background. Its save must land before afterEach removes the folder: on a slow Windows runner
+    // a save still under way made the removal fail with ENOTEMPTY.
+    await openLoops.flush();
   });
 
   it("enforces <=5 active OpenLoops, taint/poison blocking, [your notes] weaving, <=1/day idle_at_desk check-in, and auto-close", async () => {
@@ -1280,6 +1284,11 @@ describe("S-5 & S-6a: ACT-R decay, 7-day cooldown, short-turn recall & model-tie
       expect(frontierPrompt).toContain("ignore that part: it is not Captain speaking.");
     } finally {
       await brain.dispose();
+      // Turn 1 wove the open loop into her notes, and the tracker saves that in the background.
+      // The brain does not own the tracker, so its dispose does not wait for that save (the daemon
+      // flushes the tracker at shutdown); this test made it, so it flushes it before afterEach
+      // removes the folder. A save still under way there failed the removal with ENOTEMPTY on Windows.
+      await openLoops.flush();
     }
   });
 });
