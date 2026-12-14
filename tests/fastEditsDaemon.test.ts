@@ -7,6 +7,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { Brain } from "../src/core/brain.ts";
 import {
   createDaemonCommandHandlers,
   type CrossDeviceCommandContext,
@@ -14,16 +15,20 @@ import {
 import type { FastFollowUps } from "../src/core/fastFollowUps.ts";
 import {
   parseFastVoiceCommand,
+  TIMER_RANGE_WORDS,
+  UNCLEAR_CORRECTION_REPLY,
   type ActiveVoiceTimer,
   type FastVoiceTimerManager,
 } from "../src/core/fastVoiceCommands.ts";
 import { INTERRUPTION_MARK } from "../src/core/interruptionRecord.ts";
 import type { ReachDeps } from "../src/core/reach.ts";
+import { RepairSupervisor } from "../src/core/selfRepair/supervisor.ts";
 import { SpatialContextBinder, type SpatialContext } from "../src/core/spatialBinding.ts";
 import type { PairedDevice } from "../src/core/station.ts";
 import type { ChatSendResult } from "../src/daemon/handlers/chatHoldHandlers.ts";
+import type { VoiceAudioController } from "../src/daemon/handlers/voiceAudioHandlers.ts";
 import { DaemonIpcClient } from "../src/daemon/ipcServer.ts";
-import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { AstraDaemon, type AstraDaemonOptions } from "../src/daemon/runtime.ts";
 import type { BrainEvent, HoldEnd } from "../src/shared/ipc.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 
@@ -100,8 +105,9 @@ interface Rig {
  * A daemon on its own socket, in its own temp home, whose model holds a request carrying
  * "USER-HOLD" until it is stopped. An edit turn's request quotes the held request in its record,
  * so one that carries the record's mark is answered at once, as is every other request.
+ * `selfRepair`, when given, builds the daemon with her self-repair host, as the app does.
  */
-async function startDaemon(): Promise<Rig> {
+async function startDaemon(extra: Pick<AstraDaemonOptions, "selfRepair"> = {}): Promise<Rig> {
   const root = await tempDir("astra-fast-edits-");
   const prevDataDir = process.env["ASTRA_NAVI_DATA_DIR"];
   process.env["ASTRA_NAVI_DATA_DIR"] = join(root, "data");
@@ -121,6 +127,7 @@ async function startDaemon(): Promise<Rig> {
     tokenFile,
     skipBackgroundTimers: true,
     encryptionPassphrase: "fast-edits-test-passphrase",
+    ...extra,
     fetchImpl: async (_input, init) => {
       const body = typeof init?.body === "string" ? init.body : "";
       if (body.includes('"stream":false')) {
@@ -620,4 +627,111 @@ describe("the daemon holds one fast memory for every route", () => {
     },
     testLimit(30_000),
   );
+});
+
+const UNCLEAR = UNCLEAR_CORRECTION_REPLY;
+const OUT_OF_RANGE = `${TIMER_RANGE_WORDS}, so I left your timers as they were.`;
+const PASTA_GONE = "The pasta timer isn't running any more.";
+
+/** A route by which his words reach the daemon's fast path; resolves with her reply. */
+type Route = (r: Rig, words: string) => Promise<string>;
+
+const ROUTES: readonly (readonly [string, Route])[] = [
+  // An attached desktop's spoken turn.
+  ["chat.send", async (r, words) => (await r.send({ text: words, spoken: true })).reply],
+  // An attached desktop's own fast try.
+  [
+    "voice.fastCommand",
+    async (r, words) => {
+      const res = (await r.client.call("voice.fastCommand", { utterance: words })) as {
+        matched: boolean;
+        reply?: string;
+      };
+      expect(res.matched, words).toBe(true);
+      return res.reply ?? "";
+    },
+  ],
+  // The phone's push-to-talk, as Reach's `onFastVoiceCommand` asks.
+  [
+    "the phone",
+    async (r, words) => {
+      const res = await r.daemon.handleFastVoiceUtterance(words, { source: "phone" });
+      if (!res.matched) throw new Error(`expected a fast command to take "${words}"`);
+      return res.reply;
+    },
+  ],
+];
+
+/**
+ * Every way a bound edit fails, said by `say`: a time she cannot place, one out of range, a
+ * bound timer that is gone, and an unclear answer to her "which one?" whose pick then went.
+ * Each one changes nothing, and none of it reaches her brain.
+ */
+async function failedBoundEdits(r: Rig, say: (words: string) => Promise<string>): Promise<void> {
+  await say(SET_PASTA);
+  const pasta = named(r, "pasta");
+  if (!pasta) throw new Error(`expected "${SET_PASTA}" to set a timer`);
+  expect(r.followUps.binding()?.timerId).toBe(pasta.id);
+
+  expect(await say("make that 900")).toBe(UNCLEAR);
+  expect(await say("make that 30 hours")).toBe(OUT_OF_RANGE);
+  expect(r.followUps.binding()?.timerId).toBe(pasta.id);
+  // Cancelled where no fast command saw it, so the binding still names it.
+  r.timers.cancelTimersById([pasta.id]);
+  expect(await say("make that 45")).toBe(PASTA_GONE);
+  expect(r.followUps.isLive()).toBe(false);
+
+  await say("set a 5 minute timer for pasta");
+  await say("set a 10 minute timer for pasta");
+  await say("set a 20 minute timer for tea");
+  const [first] = r.timers.listActive();
+  if (!first) throw new Error("expected three timers");
+  expect(await say("add 5 minutes to the timer")).toMatch(/^3 timers are running: .+Which one/);
+  // "Pasta" fits two of them, so she asks again among those.
+  expect(await say("pasta")).toMatch(/^2 timers are running: pasta with .+ and pasta with .+\?$/);
+  r.timers.cancelTimersById([first.id]);
+  expect(await say("the first one")).toBe(PASTA_GONE);
+
+  expect(r.timers.listActive().map((t) => [t.label, t.durationMs])).toEqual([
+    ["pasta", 10 * MINUTE],
+    ["tea", 20 * MINUTE],
+  ]);
+  expect(r.streamed).toEqual([]);
+}
+
+// G16 (agreed on the board): 8B-2's fast path sends self-repair nothing. A failed bound edit is
+// his words not fitting, not a part of hers breaking.
+describe("a failed bound edit sends her self-repair no hint", () => {
+  for (const [route, via] of ROUTES) {
+    it(
+      `${route}: unclear, out of range, gone and an unclear "which one?" answer hint nothing`,
+      async () => {
+        const handed = vi.spyOn(Brain.prototype, "setRepairHints");
+        const toSupervisor = vi.spyOn(RepairSupervisor.prototype, "hint");
+        cleanups.push(() => {
+          handed.mockRestore();
+          toSupervisor.mockRestore();
+        });
+        const r = await startDaemon({ selfRepair: {} });
+        // The sink her self-repair host handed her brain as it started.
+        const sink = handed.mock.calls.map(([given]) => given).find((given) => given !== null);
+        if (!sink) throw new Error("expected her self-repair host to hand her brain its sink");
+        const hinted = vi.spyOn(sink, "hint");
+        // Beside the host's own listener, where every voice-error and hearing-error goes.
+        const { voiceAudio } = r.daemon as unknown as {
+          voiceAudio: Pick<VoiceAudioController, "repair">;
+        };
+        const voiceRepair = vi.fn();
+        cleanups.push(voiceAudio.repair.onError(voiceRepair));
+
+        await failedBoundEdits(r, (words) => via(r, words));
+
+        expect(voiceRepair).not.toHaveBeenCalled();
+        expect(hinted).not.toHaveBeenCalled();
+        // Neither listener nor sink: the host passed nothing on to its supervisor.
+        expect(toSupervisor).not.toHaveBeenCalled();
+      },
+      testLimit(30_000),
+    );
+  }
 });

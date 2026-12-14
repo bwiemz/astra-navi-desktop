@@ -14,6 +14,8 @@ import { FastFollowUps } from "../src/core/fastFollowUps.ts";
 import {
   FastVoiceTimerManager,
   parseFastVoiceCommand,
+  TIMER_RANGE_WORDS,
+  UNCLEAR_CORRECTION_REPLY,
   type FastVoiceCommandResult,
 } from "../src/core/fastVoiceCommands.ts";
 import type { SpatialContextBinder } from "../src/core/spatialBinding.ts";
@@ -140,9 +142,13 @@ interface EmbeddedVoice extends ListeningVoice {
   brainCalls: string[];
 }
 
-/** She runs in this process: the voice is given her daemon's timers and fast memory. */
+/**
+ * She runs in this process: the voice is given her daemon's timers and fast memory. `more`: any
+ * other deps, as index.ts passes them.
+ */
 async function embeddedVoice(
   gates: { locked?: () => boolean; pendingApproval?: () => boolean; dryRun?: () => boolean } = {},
+  more: Partial<VoiceControllerDeps> = {},
 ): Promise<EmbeddedVoice> {
   const dir = await tempDir("astra-fast-edits-timers-");
   const timers = new FastVoiceTimerManager({ file: join(dir, "voice-timers.json") });
@@ -168,6 +174,7 @@ async function embeddedVoice(
     fastFollowUps: () => followUps,
     ...(gates.locked ? { isScreenLocked: gates.locked } : {}),
     ...(gates.pendingApproval ? { hasPendingApproval: gates.pendingApproval } : {}),
+    ...more,
   });
   return { ...voice, timers, followUps, brainCalls };
 }
@@ -698,5 +705,56 @@ describe("attached, the desktop holds no fast memory: her daemon reads its own",
       expect(forwarded).toHaveLength(2);
     },
     testLimit(30_000),
+  );
+});
+
+// G16 (agreed on the board): 8B-2's fast path sends self-repair nothing. A failed bound edit is
+// his words not fitting, not a part of hers breaking.
+describe("embedded, a failed bound edit sends her self-repair no hint", () => {
+  it(
+    'unclear, out of range, gone and an unclear "which one?" answer hint nothing',
+    async () => {
+      const onRepairHint = vi.fn();
+      const v = await embeddedVoice({}, { onRepairHint });
+      /** Says his words, which the fast path answers here, and returns her reply. */
+      const reply = async (words: string): Promise<string> => {
+        const answered = v.fastResults.length;
+        expect(await v.say(words)).toEqual({ type: "heard", text: words, noReply: true });
+        expect(v.fastResults, words).toHaveLength(answered + 1);
+        const result = v.fastResults.at(-1);
+        return result?.matched === true ? result.reply : "";
+      };
+      const PASTA_GONE = "The pasta timer isn't running any more.";
+      const pasta = await setPasta(v);
+
+      expect(await reply("make that 900")).toBe(UNCLEAR_CORRECTION_REPLY);
+      expect(await reply("make that 30 hours")).toBe(
+        `${TIMER_RANGE_WORDS}, so I left your timers as they were.`,
+      );
+      expect(v.followUps.binding()?.timerId).toBe(pasta);
+      // Cancelled where no fast command saw it, so the binding still names it.
+      v.timers.cancelTimersById([pasta]);
+      expect(await reply("make that 45")).toBe(PASTA_GONE);
+      expect(v.followUps.isLive()).toBe(false);
+
+      await reply("set a 5 minute timer for pasta");
+      await reply("set a 10 minute timer for pasta");
+      await reply("set a 20 minute timer for tea");
+      const [first] = v.timers.listActive();
+      if (!first) throw new Error("expected three timers");
+      expect(await reply("add 5 minutes to the timer")).toMatch(/^3 timers are running: .+Which/);
+      // "Pasta" fits two of them, so she asks again among those.
+      expect(await reply("pasta")).toMatch(/^2 timers are running: pasta with .+ and pasta with/);
+      v.timers.cancelTimersById([first.id]);
+      expect(await reply("the first one")).toBe(PASTA_GONE);
+
+      expect(v.timers.listActive().map((t) => [t.label, t.durationMs])).toEqual([
+        ["pasta", 10 * MINUTE],
+        ["tea", 20 * MINUTE],
+      ]);
+      expect(v.brainCalls).toEqual([]);
+      expect(onRepairHint).not.toHaveBeenCalled();
+    },
+    testLimit(20_000),
   );
 });
