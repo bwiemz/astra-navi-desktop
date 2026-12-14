@@ -76,6 +76,7 @@ import {
 } from "../core/voice/listener.ts";
 import { configuredVoice } from "../core/voice/daemonVoice.ts";
 import { OnnxVoice } from "../core/voice/onnxVoice.ts";
+import { echoWords, SelfEcho } from "../core/voice/selfEcho.ts";
 import { Speaker } from "../core/voice/speaker.ts";
 import { afterWakeName } from "../core/wakeName.ts";
 import type { HearingTimeline } from "./hearingTimeline.ts";
@@ -625,6 +626,8 @@ export function forwardedCuePlayer(
 
 export interface VoiceControllerDeps {
   config: ConfigStore;
+  /** What she said and when, to spot her own voice heard back; defaults to one on this clock. */
+  selfEcho?: SelfEcho;
   mainWindow(): BrowserWindow | null;
   brain(): Brain | null;
   /** Optional fallback when Electron is attached to a headless AstraDaemon over IPC. */
@@ -927,6 +930,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   warmFastVoiceEarcons();
   const nowDate = deps.now ?? (() => new Date());
   const nowMs = (): number => nowDate().getTime();
+  const selfEcho = deps.selfEcho ?? new SelfEcho({ now: nowMs });
   const resolveResourceGovernor = (): ResourceGovernor | null =>
     (typeof deps.resourceGovernor === "function"
       ? deps.resourceGovernor()
@@ -1027,6 +1031,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     bargeIn.endSpeaking();
     legacyAec?.reset();
     legacyRefRing?.clear();
+    // A real stop: what had not played yet never will.
+    selfEcho.cut();
     sendVoice({ type: "stop" });
   }
 
@@ -1318,6 +1324,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     lastVoicedFillerAtMs = currentTime;
     const durationMs = (clip.samples.length / Math.max(1, clip.sampleRate)) * 1000;
     activeFillerEndMs = currentTime + durationMs;
+    if (clip.text) selfEcho.noteHeardNow(clip.text, durationMs);
     const { gainScale } = currentProsody();
     sendVoice({
       type: "audio",
@@ -1334,6 +1341,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   }
 
   function ackPlaybackStart(ack: VoicePlaybackAck): void {
+    selfEcho.ack(ack);
     if (ack.chunkId !== undefined) {
       speaker?.ackChunkPlaybackStart(ack.chunkId, ack.startedAtMs, ack.durationMs);
     }
@@ -1409,6 +1417,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     sttMs?: number,
     audioStats?: ListenerUtteranceAudioStats,
     speechEndAt?: number,
+    speechStartAt?: number,
   ): Promise<UtteranceRoute> {
     // Lowered where `onUtterance` hears the route (or the failure).
     routingUtterances += 1;
@@ -1418,6 +1427,12 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     // A-3b: During an active OS call (Discord, Zoom, Meet, Teams, etc.), automatically hush
     // always-listening / wake-word interruptions while still allowing explicit push-to-talk / click.
     if (callHushingSignalState.active && nameRequired() && !explicitPushToTalk) {
+      return notForHer();
+    }
+    // Her own voice heard back through the mic is not his: dropped before anything routes it.
+    if (selfEcho.isEcho(text, speechStartAt, speechEndAt)) {
+      console.log(`[voice] self-echo: dropped ${echoWords(text).length} words`);
+      if (process.env["AI_CHAN_DEBUG"]) console.log(`[debug] self-echo: ${JSON.stringify(text)}`);
       return notForHer();
     }
     if (process.env["AI_CHAN_DEBUG"]) console.log(`[debug] heard: ${JSON.stringify(text)}`);
@@ -1964,6 +1979,9 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         }
         const durationMs = (samples.length / Math.max(1, sampleRate)) * 1000;
         legacyRefRing?.push(samples, sampleRate);
+        if (meta?.chunkId !== undefined && meta.text) {
+          selfEcho.noteSent(meta.chunkId, meta.text, durationMs);
+        }
         if (meta?.text) {
           bargeIn.enqueueSpeaking({
             chunkId: meta.chunkId,
@@ -2055,7 +2073,13 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       },
       onUtterance: (text, sttMs, _speaker, audioStats, meta) => {
         noteHearingOk();
-        void handleUtterance(text, sttMs, audioStats, meta?.speechEndAt).then(
+        void handleUtterance(
+          text,
+          sttMs,
+          audioStats,
+          meta?.speechEndAt,
+          meta?.speechStartAt,
+        ).then(
           (route) => {
             routingUtterances -= 1;
             afterRouting(route);
@@ -2217,6 +2241,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     } else {
       interruptedForCurrentSpeech = false;
       speaker?.clearPlaybackState();
+      // A drain, often the gap between two sentences: only what already played is closed.
+      selfEcho.playbackIdle();
       bargeIn.endSpeaking();
       legacyAec?.reset();
       legacyRefRing?.clear();
