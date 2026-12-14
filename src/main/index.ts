@@ -3275,8 +3275,9 @@ async function main(): Promise<void> {
     screenLocked = false;
     const stillLocked = lockedEncryptionError !== null || (daemon?.isLocked() ?? false);
     settings.notifyVaultLocked(stillLocked);
-    daemon?.setP6Locked(stillLocked);
-    daemon?.getOsEventBus()?.setScreenLocked(false);
+    // Waking is not unlocking where the bus reads the lock screen itself (Linux).
+    const busLocked = daemon?.getOsEventBus()?.setScreenLocked(false).screenLocked ?? false;
+    daemon?.setP6Locked(stillLocked || busLocked);
     if (attachedMode && attachedClient) {
       void attachedClient.setScreenLocked(false);
     }
