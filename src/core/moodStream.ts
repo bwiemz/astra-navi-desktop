@@ -391,10 +391,17 @@ export class MoodStream {
     this.drain(false);
   }
 
-  /** Call at the end of a reply: releases anything held back and resets for the next one. */
-  flush(): void {
+  /**
+   * Call at the end of a reply: releases anything held back and resets for the next one.
+   * When `transformWatched` is supplied, transforms held post-tool text BEFORE releasing it
+   * to the UI/TTS sink so runtime truth guards can prevent unverified claims from streaming out.
+   */
+  flush(transformWatched?: (watchedText: string) => string): void {
     this.drain(true);
     if (!this.muted) this.send(this.unsure);
+    if (transformWatched && this.watching && this.watched.length > 0) {
+      this.watched = transformWatched(this.watched);
+    }
     this.releaseWatched();
     this.endLine();
     this.stripInline("", true);
