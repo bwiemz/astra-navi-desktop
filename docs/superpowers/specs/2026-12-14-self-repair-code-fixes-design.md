@@ -1,7 +1,9 @@
 # Self-repair, part 3: code fixes — design
 
 Status: **draft, for Brandon's own approval** (he reserved part 3: the design and the plan need his OK, not a group
-vote). Posted on the board for the sessions' technical conditions. Author: session f7dfc8.
+vote). Posted on the board for the sessions' technical conditions. Author: session f7dfc8. A fresh builder check read
+it against the code on 2026-12-14. Its corrections are folded in (§4, §5.1, §5.2, §5.5-§5.8), and none of its
+questions needed Brandon: each answer is marked "my call" where it appears.
 
 ## 1. Intent
 
@@ -88,14 +90,21 @@ Shown to him on 2026-12-14. He chose A (D8).
   ReferenceError, RangeError) whose top frame is her own code. It goes in as a `needs_code_fix` job carrying
   `codeSuspect { errorClass, topFrame }` and a scrubbed message (300 characters at most), once per tool per 24 h.
   Packaged builds never record one.
-- **The isolated copy, his PC-only OK, and the kept branch.** These come from `MissionWorktreeManager`
-  (`missionWorktree.ts`):
+- **The isolated copy and his PC-only OK.** These come from `MissionWorktreeManager` (`missionWorktree.ts`):
   - worktrees live outside the repo, in `TransientDirs.workspaces`;
   - git runs with hooks and fsmonitor off;
-  - the merge needs a single-use, diff-bound, HMAC-signed `pcOnly` token. The merge is refused when he is away,
-    remote, hands-off or tainted, when the base checkout is dirty (`dirty_base_repo`), or when the diff changed after
-    he saw it (`diff_changed`);
-  - `cleanupAfterMerge: false` and `cleanupWorktree({ keepBranch: true })` keep the branch.
+  - a single-use, diff-bound, HMAC-signed `pcOnly` token, refused when he is away, remote, hands-off or tainted.
+
+  Three things in it don't fit part 3, so part 3 has its own apply step (§5.8). It still uses the manager's git
+  safety settings and its token:
+  - worktrees, used tokens and the signing key live only as long as the process (`missionWorktree.ts:338-351`). A
+    worktree is deleted when the daemon stops;
+  - its merge commits as "Astra Mission", flattens the message to one line of at most 200 characters, and runs
+    `git merge` (`missionWorktree.ts:909-922`);
+  - its `dirty_base_repo` check refuses if `git status --porcelain` prints anything, untracked files included
+    (`missionWorktree.ts:885-895`). His shared checkout always has untracked `.claude/` and `.vscode/`, so it
+    would always refuse.
+
 - **The sandbox.** `buildWorkspaceSandboxArgs` (`isolatedWorkspace.ts`) is bubblewrap with no network, its own
   namespaces, system folders read-only, chosen mounts, and a clean environment.
 - **The away-and-no-game slot.** `probeDreamingWindow` (`dreamingProbe.ts`) reports:
@@ -106,11 +115,16 @@ Shown to him on 2026-12-14. He chose A (D8).
 **Found while reading, and it must be handled:**
 
 - **He runs her from the shared checkout,** `/home/brandon/Projects/AI Chan`, on `main`. `scripts/launch.sh` runs at
-  login and rebuilds when `src` is newer than `out/`. So "her next start" picks up an applied fix by itself.
+  login and rebuilds when `src` is newer than `out/`, so a start through `launch.sh` picks up an applied fix. A start
+  through `app.relaunch()` (`src/main/index.ts:1569`, `:1914`) does not rebuild.
 - **In that setup the daemon runs inside the Electron main process, from the bundle** (`src/main/index.ts` imports
-  `AstraDaemon`). Source maps are off. A recorded top frame is therefore `out/main/index.js:<line>`, not a file in
-  `src`. Part 3 translates bundle frames to source (§5.2).
-- **Node is installed under `~/.local`, not `/usr`.** The sandbox must mount the node binary read-only.
+  `AstraDaemon`). Source maps are off.
+  - A recorded top frame is a line in a bundle file: `out/main/index.js`, or a hash-named shared chunk such as
+    `out/chunks/doctorFix-<hash>.js` (the main build has two entry points). It is not a file in `src`.
+  - Bundle line numbers change with every build, so part 3 translates frames when the fault is recorded (§5.2).
+- **Two Nodes:** `/usr/bin/node` is 26.14, already visible inside the sandbox through `/usr`. The one first on his
+  PATH is 24.19 (`~/.local`), the same as CI. The checks must run on the CI version (§5.5).
+- **The TypeScript compiler is a devDependency.** The main bundle must not pull it in (§5.3).
 
 ## 5. How it works
 
@@ -132,21 +146,42 @@ Shown to him on 2026-12-14. He chose A (D8).
 - Every state change is a journal record, written before the step it describes, as in part 2. A restart or a crash
   costs at most the try that was running. That try isn't counted when it was cut off by his return, a game, or a
   restart.
+- **A `ready` fix survives restarts** (my call). Its record holds everything needed to apply it later:
+  - the base commit;
+  - the verified patch, as a unified diff;
+  - the new test;
+  - the note;
+  - the checks that passed.
 
-### 5.2 Where the bug is
+  No worktree and no branch is kept while a fix waits. A declined fix leaves nothing in his repository.
 
-- **A frame in `src/`** is used as it is.
-- **A bundle frame** (`out/main/index.js:<line>:<column>`) is translated to `src/...:<line>` from the bundle's source
-  map, with Node's built-in `module.findSourceMap`.
-  - This needs the electron-vite main build to write map files: `build.sourcemap: true` for main, as separate files.
-    That's a one-line build change.
-  - It does **not** turn on source-mapped stacks at runtime, so it costs nothing while she runs.
-  - The hint must keep the column for bundle frames. Today `ownCodeFrame` keeps only the line.
-  - A frame that can't be translated, or that lands outside `src/`, ends the job as `gave_up` with "I couldn't tell
-    where in my code it broke". That counts as one try.
-- **The callers:** the hint also keeps up to 5 of her own frames below the top one (`file:line` only, no values). The
-  brain sees the path that led to the crash.
-- **The base commit** is the checkout's `HEAD` when the job starts. The fix is made against what she is running.
+### 5.2 Where the bug is, and against which commit
+
+**Translation happens when the fault is recorded** (my call), not when the job starts. The `.map` files on disk
+match the running process until her next start rebuilds `out/`, and a job can wait days.
+
+- **A frame in `src/`** (the daemon or CLI run from source) is used as it is.
+- **A bundle frame** is translated to `src/...:<line>`.
+  - Any file under `out/` can hold it: `out/main/index.js` or a chunk.
+  - The translation reads that file's `.map` and calls `new SourceMap(payload).findEntry(line, column)` from
+    `node:module`. (`module.findSourceMap` returns nothing unless source maps were on when the module loaded, so it
+    is not used.)
+  - This needs the electron-vite main build to write map files: `build.sourcemap: true` for main, as separate files,
+    a one-line build change. Stacks are not source-mapped at runtime, so it costs nothing while she runs.
+  - The hint keeps the column for bundle frames. Today `ownCodeFrame` keeps only the line.
+  - The map is read lazily, cached per file, and never allowed to throw into the tool's error path.
+  - A frame that can't be translated, or that lands outside `src/`, records no code-fix job. Part 2's
+    `needs_code_fix` record still says she hit a bug she can't place.
+- **The callers:** the hint also keeps up to 5 of her own frames below the top one, translated the same way
+  (`file:line` only, no values). The brain sees the path that led to the crash.
+- **The base commit is stamped once, when her daemon starts.** It is the checkout's `HEAD` at that moment, since
+  `launch.sh` built from it.
+  - If any tracked file had uncommitted changes at that moment, the running code matches no commit. No code-fix job
+    is started from faults recorded in that run.
+  - Each code-fix job carries the base commit of the run that recorded it.
+- **Same fault, one job** (§5.1) compares the translated `src` frame, which stays put across builds.
+
+These are changes to part 2's hint and records. Part 2 is also mine, so no other session's files are touched.
 
 ### 5.3 What her brain is given (and never given)
 
@@ -154,8 +189,9 @@ Shown to him on 2026-12-14. He chose A (D8).
 
 - the error class;
 - her own frames, as `src/...:line`;
-- the function around the top frame, found with the TypeScript parser (already a dependency), and the file's
-  imports;
+- the function around the top frame, found with the TypeScript parser, and the file's imports. The parser is a
+  devDependency, so it is loaded at run time from the checkout's `node_modules` (which a git checkout has), marked
+  external in the main build, and never bundled;
 - the source of each caller frame's function, trimmed to a fixed budget;
 - the existing test file for that module when one exists, so her test follows the house style.
 
@@ -214,7 +250,11 @@ Every test run and check runs under `buildWorkspaceSandboxArgs`, with:
 
 - the worktree as `/work`, read-write;
 - the shared checkout's `node_modules` read-only, at `/work/node_modules`;
-- the node binary read-only;
+- **the CI version of Node, read-only, at `/mounts/node`** (my call), with `PATH` putting it first:
+  - this is the `node` first on his PATH when her daemon starts, recorded then, and used only if its major version
+    matches the one in `.github/workflows/ci.yml`;
+  - otherwise there are no code fixes, and the log says why;
+  - `/usr/bin/node` (26.14) is never used for the checks;
 - nothing else: no home, no data folder, no network, no display;
 - vitest's cache pointed into `/work`, because `node_modules` is read-only.
 
@@ -227,10 +267,18 @@ Each run is a process group with its time limit, killed at the limit.
 - `userAway` is true;
 - `gameActive` is false;
 - `conversationActive` is false;
-- the GPU, temperature and power guards of the dreaming window allow it.
+- the GPU, temperature and power guards of the dreaming window allow it. Those guards are checked **only at the
+  start** (my call): her own generating keeps the GPU busy, so checking them during work would stop every job.
 
-**She stops** when any of them stops holding: he comes back, a game starts, or a chat begins. The phone counts too,
-since his phone commands work while the PC is away.
+**She stops** when any of these happens:
+
+- he comes back;
+- a game starts;
+- a chat begins (the phone counts too, since his phone commands work while the PC is away);
+- the GPU passes the dreaming probe's temperature limit.
+
+**Sharing the slot with dreaming** (my call): in a window, memory dreaming runs first, and code fixes start when it
+has finished. Dreaming never starts while a code-fix job is working.
 
 - Stopping cancels the brain's answer and kills the sandbox run. The try is not counted.
 - The job continues in the next window.
@@ -244,8 +292,13 @@ since his phone commands work while the PC is away.
   so a phone turn can still be answered at once.
 - If none fits beside her, her running brain does the work. This is my call; the alternative is not working at all.
   A 4B rarely writes a good fix. The try limit still bounds it, and the report says which brain worked on it.
-- **How it's loaded:** in the daemon, through the same node-llama-cpp `Llama` instance the engine uses, with its own
-  context. It is loaded at the start of a window and unloaded when the window ends. Never while a game runs.
+- **How it's loaded: in its own child process** (my call). Her daemon runs inside the Electron main process, where a
+  CUDA abort would take down the whole app.
+  - It runs as a second llama-server on loopback when the managed llama-server binary is set up.
+  - Otherwise it runs as a small Node child process with node-llama-cpp, asking for JSON by grammar.
+  - It is started at the start of a window, stopped when the window ends, and never started while a game runs.
+- **When her running brain does the work** (nothing bigger fits), it is asked through its own path: the server's
+  JSON schema support, or the grammar when she runs in process.
 
 ### 5.8 His OK and applying the fix (D3, D7)
 
@@ -262,26 +315,36 @@ The buttons work only at the PC. Apply mints the `pcOnly` token for exactly that
 **She tells him at once when he's back** (the 2026-12-12 rule), once per fix. For example: "While you were away I
 fixed a bug in my own code. It's in the Repair log, waiting for your OK."
 
-**Apply:**
+**Apply** is part 3's own step (§4 says why it isn't `mergeWorktreeIntoBase`). It runs in one go, on his click:
 
-1. **Check the base.** If the checkout's `HEAD` is no longer the base commit, the fix is re-made on the new `HEAD`:
-   - the edits are re-applied, and the checks re-run in the next window;
-   - it is offered again. His earlier OK doesn't carry over, because the diff is bound to the token.
-2. **Check the folder.** If a changed file has uncommitted changes in the checkout, Apply is refused, in plain words
-   (`dirty_base_repo`). Nothing is overwritten.
-3. **Commit.** `mergeWorktreeIntoBase` commits onto the checkout's current branch. The author is "Astra Navi
-   (self-repair)" and the committer is his git config. The message carries the note (below).
-4. **Keep the branch** (D7). The worktree's branch, holding the same commit and note, is kept under
-   `astra/fix-<job-id>`. Only the worktree folder is removed.
-5. **Tell him** it takes effect at her next start, with a **Restart now** button (my call).
+1. **The token.** The click mints a `pcOnly` token for exactly the stored diff, and the same call spends it. A token
+   never has to outlive the process.
+2. **Check the base.** If the checkout's `HEAD` is no longer the fix's base commit, nothing is applied:
+   - the stored edits are re-made on the new `HEAD`, and the checks re-run in the next away window;
+   - it is offered again. His earlier OK doesn't carry over to a different diff.
+3. **Check the folder.** A changed file with uncommitted changes refuses Apply, in plain words; nothing is
+   overwritten. Untracked files elsewhere in the checkout don't count.
+4. **Make the kept branch** (D7). A fresh worktree is made from the base commit. The stored patch is applied there
+   and committed:
+   - on `astra/fix-<job-id>`;
+   - with author and committer both "Astra Navi (self-repair)";
+   - with the full note as the message.
+
+   The worktree folder is then removed and the branch kept.
+
+5. **Put it in the folder.** That commit is cherry-picked onto the checkout's current branch, keeping its message, so
+   there is no merge commit. Then he is told it takes effect at her next start.
+6. **Restart now** (my call) runs the build first (`electron-vite build`, as `launch.sh` does) and relaunches only if
+   the build passed. A failed build relaunches nothing, says so, and offers Undo.
 
 **The note** is generated text, but from inputs that hold no outside text (§5.3). It has two parts:
 
 - fixed lines: the error class, the frame, the try count, and the checks run;
 - two or three sentences from the brain on the cause and why the change fixes it.
 
-**Undo:** after Apply, the card offers **Undo**, which reverts her commit (`git revert`, same checks). The kept
-branch stays, for the record.
+**Undo:** after Apply, the card offers **Undo**. It reverts her commit in the checkout with `git revert`, authored
+the same way. That puts back code that was already running, so no checks are needed. The same folder check as
+Apply's step 3 applies. It takes effect at her next start, and the kept branch stays, for the record.
 
 ### 5.9 Reporting
 
@@ -331,8 +394,10 @@ An edit is refused before it is applied, and the try fails with the reason, if i
 
 - Whether code-fix records extend part 2's journal schema or sit in a sibling SealedLog. Either way they are written
   ahead of the step, as in part 2.
-- How `MissionWorktreeManager` takes an `astra/fix-` branch name. Its validator wants `astra/mission-<id>`. Extend it
-  with a prefix option, or name the branch `astra/mission-fix-<id>`.
+- Whether the per-try worktrees come from `MissionWorktreeManager` or from part 3's own small git layer. Either way it
+  uses `withGitSafetySettings` and the same `-c` flags. The kept branch is made by part 3's apply step (§5.8),
+  outside the manager.
+- Which of the two child-process routes in §5.7 comes first, after checking what is set up on his PC.
 - The exact JSON schemas for the brain's two answers, and the prompt wording. Fixed text only, plus the inputs in
   §5.3.
 - How the static import scan finds test files that cover a changed file.
@@ -343,4 +408,9 @@ An edit is refused before it is applied, and the try fails with the reason, if i
 - **Owners of `missionWorktree.ts`, `isolatedWorkspace.ts` and the dreaming scheduler:** any condition on reusing
   them this way?
 - **The electron-vite source-map change (§5.2):** does it conflict with anything in the build or the release
-  pipeline?
+  pipeline? (Packaged builds record no code faults, so their maps are not needed; they could be left out of the
+  package.)
+- **Owner of the managed llama-server (#112):** any condition on starting a second server on loopback for the fix
+  brain (§5.7)?
+- **Changes to part 2's hint** (§5.2: a column, caller frames, translation at record time, a base commit stamped at
+  start). These are mine, but they sit in `agentTools.ts`'s fault path, which 3a98d3 reads closely.
