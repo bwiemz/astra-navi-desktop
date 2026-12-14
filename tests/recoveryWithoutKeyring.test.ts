@@ -10,6 +10,7 @@ import {
 } from "../src/core/keyRecovery.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { fileKeyring } from "./helpers/fileKeyring.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 /**
  * A recovery on a computer with no usable keyring (Linux with only Chromium's `basic_text`
@@ -157,7 +158,12 @@ describe("a recovery on a computer with no usable keyring", () => {
         ...fileKeyring(keystore, "basic_text"),
       });
       again.store.verifyKeyAccess();
-    });
+      // Seven or eight scrypt runs at the strength real slots use (64 MB each, bound by memory
+      // speed), three daemon starts and one that stops at the lock: about 0.7 s here and 1.9-2.4 s
+      // on a CI runner, against Linux's 5 s default. With other work on the runner's cores it runs
+      // about 2.5 times slower (6 scrypt loops on the same 4 cores: 0.65 s became 1.63 s), and on
+      // CI it once ran past 5 s.
+    }, testLimit(15_000));
   }
 
   it("a keyring that takes the key without keeping it is not trusted with it", async () => {

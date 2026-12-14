@@ -11,6 +11,10 @@ import {
   type TurnSourceKind,
 } from "./memory.ts";
 import { episodeTurnKey, insertEpisodeRow } from "./episodeRows.ts";
+import {
+  buildVerbatimPassageNodes,
+  type VerbatimPassageNode,
+} from "./hippoRagPpr.ts";
 import type { OsContextEventBus, OsContextSnapshot } from "./osEventBus.ts";
 import {
   CANONICAL_SENSITIVE_WINDOW_TITLE_RE,
@@ -1577,6 +1581,23 @@ export class EpisodicGraph {
       passiveOnly: options.passiveOnly,
       vacuum: options.vacuum,
     });
+  }
+
+  /**
+   * Returns immutable verbatim passage nodes for clean, non-tainted, non-passive-OS episodes
+   * for HippoRAG-2 Passage-Anchored Dual-Node PPR traversal (`arXiv:2502.14802`).
+   */
+  verbatimPassageNodes(
+    options: { limit?: number; exclusionPolicy?: ExclusionPolicy } = {},
+  ): VerbatimPassageNode[] {
+    const cleanEpisodes = this.queryEpisodes({
+      limit: Math.max(1, options.limit ?? 200),
+      includeInvalidated: false,
+      includeOutsideTainted: false,
+      includeLocalOnly: false,
+      ...(options.exclusionPolicy ? { exclusionPolicy: options.exclusionPolicy } : {}),
+    });
+    return buildVerbatimPassageNodes([], [], cleanEpisodes);
   }
 
   /** Deletes an episodic event and its implicit feedback & context records by ID. */
