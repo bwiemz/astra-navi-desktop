@@ -45,6 +45,7 @@ import {
   RepairSupervisor,
   type RepairHint,
   type RepairHintSink,
+  type RepairJournalLike,
 } from "../core/selfRepair/supervisor.ts";
 import {
   brainTarget,
@@ -162,6 +163,10 @@ const NO_SERVERS: McpHubLike = {
   statusFor: (id) => ({ id, connected: false, tools: [], error: null }),
   connectServer: () => Promise.resolve({ ok: false, tools: [] }),
 };
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
 
 function stringParam(params: Record<string, unknown>, name: string): string {
   const value = params[name];
@@ -365,9 +370,36 @@ export function registerSelfRepairSubsystem(
     });
   };
 
+  /** Whether this run's `host-start` is in the journal: until it is, nothing else of the run is. */
+  let hostStarted = false;
+  const appendHostStart = async (): Promise<void> => {
+    if (hostStarted) return;
+    await journal.append({ t: "host-start", host: "daemon", at: clock.now() });
+    hostStarted = true;
+  };
+  /**
+   * The journal as the supervisor writes it (Minor 4). A `host-start` that failed at start is
+   * tried again before this run's first record, so no record lands without it, and a run whose
+   * `host-start` never landed writes no `host-stop`: else the last run's open attempts would read
+   * as a clean end (R4).
+   */
+  const supervisorJournal: RepairJournalLike = {
+    append: async (record) => {
+      if (record.t === "host-stop") {
+        if (hostStarted) await journal.append(record);
+        return;
+      }
+      await appendHostStart();
+      await journal.append(record);
+    },
+    whenSaved: () => journal.whenSaved(),
+    fixStats: (sig) => journal.fixStats(sig),
+    barred: (sig) => journal.barred(sig),
+  };
+
   const supervisor = new RepairSupervisor({
     host: "daemon",
-    journal,
+    journal: supervisorJournal,
     clock,
     maxAttempts,
     gpuFree,
@@ -634,9 +666,25 @@ export function registerSelfRepairSubsystem(
       if (store === null) throw new Error("Her data is locked, so the repair log stays shut.");
       // Sealed before the first record: until then a SealedLog writes plain text (R-F).
       await journal.useEncryptedStore(store);
-      await journal.append({ t: "host-start", host: "daemon", at: clock.now() });
-      await journal.recoverOpenAttempts();
-      await journal.trim(KEPT_JOBS);
+      // Best effort, both (Minor 4): a log that will not take them must not turn self-repair off
+      // for the session. Each failure is said once.
+      try {
+        await appendHostStart();
+        await journal.recoverOpenAttempts();
+      } catch (error) {
+        console.warn(
+          "[self-repair] the repair log did not take this run's start; it is tried again before the first repair:",
+          errorText(error),
+        );
+      }
+      try {
+        await journal.trim(KEPT_JOBS);
+      } catch (error) {
+        console.warn(
+          "[self-repair] the repair log could not be trimmed; it stays longer:",
+          errorText(error),
+        );
+      }
       await refreshJobs();
       supervisor.seedGiveUps(jobs);
       daemon.getBrain()?.setRepairHints(sink);

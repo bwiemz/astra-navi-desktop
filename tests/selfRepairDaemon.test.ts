@@ -4,7 +4,7 @@
  */
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { ConfigSchema } from "../src/core/config.ts";
 import { Initiative } from "../src/core/initiative.ts";
 import type { ResolvedModel } from "../src/core/models.ts";
@@ -173,6 +173,62 @@ describe("starting and stopping", () => {
     await journal.whenSaved();
     expect(existsSync(join(rig.dir, "repairs.jsonl"))).toBe(false);
     expect(existsSync(join(rig.dir, "repairs.enc"))).toBe(true);
+  });
+
+  it("a trim that fails is said once and repairs still start (Minor 4)", async () => {
+    const rig = await notesRig();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    onTestFinished(() => warn.mockRestore());
+    vi.spyOn(rig.handle.journal, "trim").mockRejectedValue(new Error("disk full"));
+    const part = brokenPart(NOTES, { verifies: true });
+    await rig.start();
+    expect(rig.hooks.health?.()).toMatchObject({ ok: true });
+    rig.handle.supervisor.addTarget(part);
+    const job = await runToEnd(rig, part, "fixed");
+    expect(job.outcome).toBe("fixed");
+    const said = warn.mock.calls.filter((c) => String(c[0]).includes("could not be trimmed"));
+    expect(said).toHaveLength(1);
+  });
+
+  it("a host-start that fails is said once, and tried again before the first repair's record (Minor 4)", async () => {
+    const rig = await notesRig();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    onTestFinished(() => warn.mockRestore());
+    const { journal } = rig.handle;
+    const append = journal.append.bind(journal);
+    let refuse = true;
+    vi.spyOn(journal, "append").mockImplementation((record) =>
+      record.t === "host-start" && refuse ? Promise.reject(new Error("disk full")) : append(record),
+    );
+    await rig.start();
+    expect(rig.hooks.health?.()).toMatchObject({ ok: true });
+    const said = warn.mock.calls.filter((c) =>
+      String(c[0]).includes("did not take this run's start"),
+    );
+    expect(said).toHaveLength(1);
+    expect(await readRecords(rig)).toEqual([]);
+    // The log takes records again: the run's start goes in first, then the repair's.
+    refuse = false;
+    const part = brokenPart(NOTES, { verifies: true });
+    rig.handle.supervisor.addTarget(part);
+    await runToEnd(rig, part, "fixed");
+    const kinds = (await readRecords(rig)).map((r) => r.t);
+    expect(kinds.slice(0, 2)).toEqual(["host-start", "job-start"]);
+    expect(kinds.filter((t) => t === "host-start")).toHaveLength(1);
+  });
+
+  it("a run whose host-start never landed writes no host-stop (Minor 4, R4)", async () => {
+    const rig = await makeRig();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    onTestFinished(() => warn.mockRestore());
+    const { journal } = rig.handle;
+    const append = journal.append.bind(journal);
+    vi.spyOn(journal, "append").mockImplementation((record) =>
+      record.t === "host-start" ? Promise.reject(new Error("disk full")) : append(record),
+    );
+    await rig.start();
+    await rig.stop();
+    expect(await readRecords(rig)).toEqual([]);
   });
 
   it("refuses to start with her data locked, and writes nothing", async () => {
