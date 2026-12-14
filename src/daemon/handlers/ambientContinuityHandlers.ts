@@ -113,6 +113,8 @@ export interface AmbientContinuityController {
   ): Promise<AmbientEvaluationResult | null>;
   /** Evaluates an explicit signal through `AmbientPresenceEngine` (strictly rejects `mood_turn`). */
   forwardSignal(signal: AmbientSignalInput): Promise<AmbientEvaluationResult | null>;
+  /** Registers a synchronous kill-switch observer fired immediately on `setHandsOff` / `setLocked`. */
+  onKillSwitch(listener: (state: { handsOff: boolean; locked: boolean }) => void): () => void;
   /** Synchronizes live `ambientPresence` config changes into `AmbientPresenceEngine` (owner-only). */
   syncFromConfig(): { ok: boolean; reason?: string } | null;
   /** Cleanly stops ANCS, Ambient HA, and cancels tracked long builds. */
@@ -144,6 +146,18 @@ export function createAmbientContinuityController(
   let scheduler: AmbientPresenceScheduler | null = null;
   let handsOff = deps.isHandsOff();
   let locked = deps.isLocked();
+  const killSwitchListeners = new Set<(state: { handsOff: boolean; locked: boolean }) => void>();
+
+  const notifyKillSwitchListeners = (): void => {
+    const state = { handsOff, locked };
+    for (const listener of killSwitchListeners) {
+      try {
+        listener(state);
+      } catch {
+        // Isolate listener failures so kill-switch propagation never stalls.
+      }
+    }
+  };
 
   let gameActive = false;
   let attentionState: AmbientAttentionState = "active";
@@ -400,6 +414,13 @@ export function createAmbientContinuityController(
       };
     },
 
+    onKillSwitch(listener: (state: { handsOff: boolean; locked: boolean }) => void): () => void {
+      killSwitchListeners.add(listener);
+      return () => {
+        killSwitchListeners.delete(listener);
+      };
+    },
+
     setHandsOff(off: boolean): void {
       handsOff = Boolean(off);
       p6Subsystems?.setHandsOff(handsOff);
@@ -407,12 +428,14 @@ export function createAmbientContinuityController(
       if (handsOff) {
         longBuildTracker.cancelAll("hands-off");
       }
+      notifyKillSwitchListeners();
     },
 
     setLocked(nextLocked: boolean): void {
       locked = Boolean(nextLocked);
       p6Subsystems?.setLocked(locked);
       scheduler?.setLocked(locked);
+      notifyKillSwitchListeners();
     },
 
     async onGameTransition(active: boolean): Promise<AmbientEvaluationResult | null> {

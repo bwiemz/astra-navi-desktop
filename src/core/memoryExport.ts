@@ -1493,7 +1493,7 @@ export function registerMemorySubsystem(
           systemPromptText: daemon.getBrain()?.instructions(),
           pinned: true,
         });
-        const drift = diffPersonaVoiceSnapshots(candidate, current);
+        const drift = integrity.valid ? diffPersonaVoiceSnapshots(candidate, current) : null;
         return { integrity, drift, current };
       },
 

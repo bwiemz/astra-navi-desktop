@@ -301,10 +301,64 @@ export function capturePersonaVoiceSnapshot(
   };
 }
 
+function isValidSnapshotShape(candidate: unknown): candidate is PersonaVoiceContinuitySnapshot {
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return false;
+  const obj = candidate as Record<string, unknown>;
+  if (typeof obj["schema"] !== "string" || typeof obj["snapshotHash"] !== "string") return false;
+  const persona = obj["persona"];
+  if (!persona || typeof persona !== "object" || Array.isArray(persona)) return false;
+  const p = persona as Record<string, unknown>;
+  if (
+    typeof p["displayName"] !== "string" ||
+    typeof p["userAddress"] !== "string" ||
+    typeof p["greetingStyle"] !== "string" ||
+    !Array.isArray(p["traits"]) ||
+    !p["traits"].every((t) => typeof t === "string") ||
+    typeof p["speakInThirdPerson"] !== "boolean" ||
+    typeof p["bio"] !== "string" ||
+    typeof p["source"] !== "string" ||
+    typeof p["sourceName"] !== "string" ||
+    typeof p["usesDefaultPersona"] !== "boolean"
+  ) {
+    return false;
+  }
+  const voice = obj["voice"];
+  if (!voice || typeof voice !== "object" || Array.isArray(voice)) return false;
+  const v = voice as Record<string, unknown>;
+  if (
+    typeof v["engine"] !== "string" ||
+    typeof v["voiceDesign"] !== "string" ||
+    typeof v["speed"] !== "number" ||
+    !Number.isFinite(v["speed"]) ||
+    typeof v["language"] !== "string" ||
+    (v["ttsModelPin"] !== null && typeof v["ttsModelPin"] !== "string")
+  ) {
+    return false;
+  }
+  if (obj["promptTemplateHash"] !== null && typeof obj["promptTemplateHash"] !== "string") {
+    return false;
+  }
+  return true;
+}
+
 /** Verifies integrity of a serialized `PersonaVoiceContinuitySnapshot` against its `snapshotHash`. */
 export function verifyPersonaVoiceSnapshot(
   snapshot: PersonaVoiceContinuitySnapshot,
 ): PersonaVoiceSnapshotVerification {
+  if (!isValidSnapshotShape(snapshot)) {
+    const rawHash =
+      snapshot &&
+      typeof snapshot === "object" &&
+      typeof (snapshot as unknown as Record<string, unknown>)["snapshotHash"] === "string"
+        ? String((snapshot as unknown as Record<string, unknown>)["snapshotHash"])
+        : "";
+    return {
+      valid: false,
+      expectedHash: "",
+      actualHash: rawHash,
+      reason: "Malformed persona/voice continuity snapshot (missing or invalid required fields).",
+    };
+  }
   const recomputed = sha256Hex(
     canonicalPayloadForHash({
       schema: snapshot.schema,
@@ -335,6 +389,20 @@ export function diffPersonaVoiceSnapshots(
   pinned: PersonaVoiceContinuitySnapshot,
   current: PersonaVoiceContinuitySnapshot,
 ): PersonaVoiceDriftReport {
+  if (!isValidSnapshotShape(pinned) || !isValidSnapshotShape(current)) {
+    return {
+      drifted: true,
+      changedFields: ["snapshot.malformed"],
+      pinnedHash:
+        pinned && typeof pinned === "object" && typeof (pinned as unknown as Record<string, unknown>)["snapshotHash"] === "string"
+          ? String((pinned as unknown as Record<string, unknown>)["snapshotHash"])
+          : "",
+      currentHash:
+        current && typeof current === "object" && typeof (current as unknown as Record<string, unknown>)["snapshotHash"] === "string"
+          ? String((current as unknown as Record<string, unknown>)["snapshotHash"])
+          : "",
+    };
+  }
   const changedFields: string[] = [];
   const personaKeys: (keyof PersonaVoiceContinuitySnapshot["persona"])[] = [
     "displayName",

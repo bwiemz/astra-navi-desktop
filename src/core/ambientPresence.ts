@@ -21,6 +21,7 @@ import {
   type PinnedTailscaleConnectOptions,
   type TailscaleLookupAllFn,
 } from "./tailscaleMesh.ts";
+import { withoutSecrets } from "./secrets.ts";
 import { isPrivateLanHost, parseIpv6Groups } from "./workerMesh.ts";
 
 /**
@@ -2010,10 +2011,12 @@ export class AmbientPresenceScheduler {
   }): BreakpointTapRouteDecision {
     const now = this.nowMs();
     this.pruneExpiredTaps(now);
+    const safeCategory = withoutSecrets(input.category).trim().slice(0, 64) || "whisper";
+    const safeSummary = withoutSecrets(input.summary).trim().slice(0, 240);
     const tap: ScheduledBreakpointTap = {
       id: input.id?.trim() || `tap-${this.nextTapSeq++}`,
-      category: input.category.trim() || "whisper",
-      summary: input.summary.trim().slice(0, 240),
+      category: safeCategory,
+      summary: safeSummary,
       urgent: input.urgent === true,
       enqueuedAtMs: now,
       expiresAtMs: now + Math.max(5_000, Math.trunc(input.ttlMs ?? 10 * 60_000)),

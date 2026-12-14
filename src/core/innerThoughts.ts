@@ -627,11 +627,19 @@ export class InnerThoughtsProactivityEngine {
     return this.getToM();
   }
 
-  /** Synchronously propagates Hands-Off kill switch (hushes and drops pending breakpoint queue). */
+  /** Synchronously propagates Hands-Off kill switch (hushes and wipes buffered RAM thoughts). */
   setHandsOff(off: boolean): void {
     this.tom.handsOff = Boolean(off);
     if (this.tom.handsOff) {
       this.clearPendingOnKillSwitch("hands-off");
+    }
+  }
+
+  /** Synchronously propagates screen/vault lock kill switch (wipes buffered RAM thoughts). */
+  setLocked(locked: boolean): void {
+    this.tom.screenLocked = Boolean(locked);
+    if (this.tom.screenLocked) {
+      this.clearPendingOnKillSwitch("locked");
     }
   }
 
@@ -683,7 +691,10 @@ export class InnerThoughtsProactivityEngine {
     thought.rationale = decision.rationale;
 
     const dispatched = this.dispatchDecision(thought, decision, now);
-    this.pushThought(thought);
+    // While Hands-Off is active, never retain observation text in the RAM stream.
+    if (!this.tom.handsOff) {
+      this.pushThought(thought);
+    }
     return { thought: { ...thought }, decision, dispatched };
   }
 
@@ -818,10 +829,11 @@ export class InnerThoughtsProactivityEngine {
 
   private clearPendingOnKillSwitch(reason: string): void {
     for (const item of this.stream) {
-      if (item.status === "queued_breakpoint") {
-        item.status = "suppressed";
-        item.rationale = `Suppressed (${reason}).`;
-      }
+      item.observation = "";
+      item.plain = "";
+      item.status = "suppressed";
+      item.rationale = `Suppressed (${reason}).`;
     }
+    this.stream.length = 0;
   }
 }

@@ -1968,6 +1968,20 @@ export function registerContinuityAndUxSubsystem(
   let focusPollingInFlight = false;
   let lastSignals: AttentionSignals | null = null;
   let started = false;
+  let unsubscribeKillSwitch: (() => void) | null = null;
+
+  const syncInnerThoughtsKillSwitch = (state?: { handsOff: boolean; locked?: boolean }): void => {
+    const fabric = daemon.getCalmProactivityFabric();
+    if (!fabric) return;
+    const isHandsOff = state?.handsOff ?? daemon.getConfigStore().value.handsOff;
+    fabric.innerThoughts.setHandsOff(isHandsOff);
+    if (state?.locked !== undefined) {
+      fabric.innerThoughts.setLocked(state.locked);
+    }
+  };
+  unsubscribeKillSwitch = daemon.getAmbientContinuity().onKillSwitch((state) => {
+    syncInnerThoughtsKillSwitch(state);
+  });
 
   const probeSignals = async (): Promise<AttentionSignals> => {
     if (deps.getSignals) {
@@ -1993,6 +2007,13 @@ export function registerContinuityAndUxSubsystem(
       if (initiative) {
         initiative.attachAttentionArbiter(attentionArbiter, probeSignals);
       }
+      // Subscribe synchronously to daemon Hands-Off & lock kill-switches so
+      // `InnerThoughtsProactivityEngine` suppresses peripheral cues & wipes RAM immediately.
+      unsubscribeKillSwitch?.();
+      unsubscribeKillSwitch = ctx.daemon.getAmbientContinuity().onKillSwitch((state) => {
+        syncInnerThoughtsKillSwitch(state);
+      });
+      syncInnerThoughtsKillSwitch({ handsOff: ctx.daemon.getConfigStore().value.handsOff });
       // Wire opt-in ANCS (`BluezAncsManager.start()`) + cross-device `AmbientPresenceScheduler`
       // cleanly into daemon startup with graceful non-Linux/no-BlueZ fallback and default-off silence.
       void ctx.daemon
@@ -2015,6 +2036,8 @@ export function registerContinuityAndUxSubsystem(
     },
     stop: async () => {
       started = false;
+      unsubscribeKillSwitch?.();
+      unsubscribeKillSwitch = null;
       if (focusTimer) {
         clearInterval(focusTimer);
         focusTimer = null;
@@ -2229,6 +2252,7 @@ export function registerContinuityAndUxSubsystem(
         return sanitizeOutboundPayload({ ok: true, result, presence: scheduler.snapshot() });
       },
       "proactivity.innerThoughts.status": (params) => {
+        syncInnerThoughtsKillSwitch();
         const fabric = daemon.getCalmProactivityFabric();
         const limit = typeof params["limit"] === "number" ? params["limit"] : 20;
         return sanitizeOutboundPayload({
@@ -2239,6 +2263,7 @@ export function registerContinuityAndUxSubsystem(
         });
       },
       "proactivity.innerThoughts.record": (params) => {
+        syncInnerThoughtsKillSwitch();
         const fabric = daemon.getCalmProactivityFabric();
         if (!fabric) throw new Error("CalmProactivityFabric is not initialized.");
         const observation = typeof params["observation"] === "string" ? params["observation"] : "";
@@ -2264,6 +2289,7 @@ export function registerContinuityAndUxSubsystem(
         return sanitizeOutboundPayload(result);
       },
       "proactivity.innerThoughts.breakpoint": (params) => {
+        syncInnerThoughtsKillSwitch();
         const fabric = daemon.getCalmProactivityFabric();
         if (!fabric) throw new Error("CalmProactivityFabric is not initialized.");
         const rawKind = params["kind"];
