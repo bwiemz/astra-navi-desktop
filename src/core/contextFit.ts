@@ -225,12 +225,293 @@ export function withToolAwareContextFit<Session extends LlamaChatSession>(
   return session;
 }
 
-/** True for the library's errors that mean the conversation could not be made to fit. */
+/** True for the library's or HTTP backend's errors that mean the conversation could not be made to fit. */
 export function isContextOverflow(error: unknown): boolean {
   const text = error instanceof Error ? error.message : String(error);
-  return /did not return a history that fits the context size|failed to compress chat history|is too small to fit the context shift size/i.test(
+  return /did not return a history that fits the context size|failed to compress chat history|is too small to fit the context shift size|exceed_context_size_error|exceeds the available context size|context_length_exceeded|maximum context length|too many tokens/i.test(
     text,
   );
+}
+
+/** Structural wire message shape shared across OpenAI-compatible and managed `llama-server` sessions. */
+export interface WireContextMessage {
+  role: "system" | "user" | "assistant" | "tool";
+  content: string | readonly unknown[] | null;
+  reasoning_content?: string;
+  tool_calls?: {
+    id: string;
+    type: "function";
+    function: { name: string; arguments: string };
+  }[];
+  tool_call_id?: string;
+}
+
+export interface WireContextFitResult<T extends WireContextMessage = WireContextMessage> {
+  messages: T[];
+  trimmed: boolean;
+  droppedTurns: number;
+  estimatedTokens: number;
+}
+
+/** True when an HTTP wire backend error reports a context-window overflow (e.g. `exceed_context_size_error`). */
+export function isWireContextOverflowError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error);
+  return (
+    /returned HTTP 400/i.test(msg) &&
+    /exceed_context_size_error|exceeds the available context size|context_length_exceeded|maximum context length|too many tokens/i.test(
+      msg,
+    )
+  );
+}
+
+/** Extracts an exact server-reported token context limit from an HTTP 400 error body when present. */
+export function parseReportedContextLimit(error: unknown): number | null {
+  const msg = error instanceof Error ? error.message : String(error);
+  const match =
+    /available context size\s*\(\s*(\d+)\s*tokens?\s*\)|maximum context length is\s*(\d+)\s*tokens/i.exec(
+      msg,
+    );
+  const parsed = Number(match?.[1] ?? match?.[2] ?? 0);
+  return Number.isFinite(parsed) && parsed >= 1_024 ? parsed : null;
+}
+
+function wireContentChars(content: WireContextMessage["content"]): number {
+  if (typeof content === "string") return content.length;
+  if (!Array.isArray(content)) return 0;
+  let total = 0;
+  for (const part of content) {
+    if (typeof part === "object" && part !== null) {
+      const rec = part as Record<string, unknown>;
+      if (typeof rec["text"] === "string") {
+        total += rec["text"].length;
+      } else if (rec["type"] === "image_url") {
+        // Conservative image patch token reservation (~1,024 chars ≈ 340 tokens).
+        total += 1_024;
+      } else if (rec["type"] === "input_audio") {
+        total += 1_536;
+      }
+    }
+  }
+  return total;
+}
+
+/**
+ * Conservative token estimate for wire messages plus offered tool JSON schemas
+ * (code/JSON averages ~3 chars/token).
+ */
+export function estimateWireTokens(
+  messages: readonly WireContextMessage[],
+  tools: readonly unknown[] = [],
+): number {
+  let chars = 0;
+  for (const msg of messages) {
+    chars += 16 + wireContentChars(msg.content);
+    if (typeof msg.reasoning_content === "string") chars += msg.reasoning_content.length;
+    if (Array.isArray(msg.tool_calls)) {
+      for (const tc of msg.tool_calls) {
+        chars += (tc.function?.name?.length ?? 0) + (tc.function?.arguments?.length ?? 0) + 24;
+      }
+    }
+  }
+  if (tools.length > 0) {
+    chars += JSON.stringify(tools).length;
+  }
+  return Math.ceil(chars / 3);
+}
+
+/**
+ * Non-destructively fits OpenAI / managed `llama-server` wire messages into `maxInputTokens`
+ * counting the offered tool schemas. When already within budget, returns a shallow reference
+ * copy with byte-identical prefix so slot KV cache reuse stays untouched.
+ *
+ * Trimming hierarchy matches `fitChatHistory`:
+ *  1. Earlier turns' bulky `role: "tool"` outputs, long assistant `tool_calls` arguments, and reasoning;
+ *  2. Oldest complete non-system turn groups (leaving a concise omission notice);
+ *  3. Current turn's earlier `role: "tool"` outputs and long arguments (keeping the newest tool whole);
+ *  4. Binary-search trim of the newest `role: "tool"` output (down to `LEAST_KEEP_CHARS`);
+ *  5. Binary-search trim of the active `user` message (down to `LEAST_KEEP_CHARS`).
+ */
+export function fitWireMessagesToContext<T extends WireContextMessage>(
+  messages: readonly T[],
+  tools: readonly unknown[],
+  maxInputTokens: number,
+): WireContextFitResult<T> {
+  const budget = Math.max(1_024, Math.floor(maxInputTokens));
+  const initialTokens = estimateWireTokens(messages, tools);
+  if (initialTokens <= budget) {
+    return {
+      messages: [...messages],
+      trimmed: false,
+      droppedTurns: 0,
+      estimatedTokens: initialTokens,
+    };
+  }
+
+  const wire: T[] = messages.map((msg) => structuredClone(msg));
+  const fits = (): boolean => estimateWireTokens(wire, tools) <= budget;
+  let trimmed = false;
+  let droppedTurns = 0;
+
+  const first = wire[0]?.role === "system" ? 1 : 0;
+  const lastUserIdx = (): number => {
+    for (let i = wire.length - 1; i >= first; i -= 1) {
+      if (wire[i]?.role === "user") return i;
+    }
+    return Math.max(first, wire.length - 1);
+  };
+
+  // 1. Earlier turns' verbose tool results, assistant arguments, and reasoning (oldest first).
+  const initialLastUser = lastUserIdx();
+  for (let i = first; i < initialLastUser; i += 1) {
+    const m = wire[i];
+    if (!m) continue;
+    if (m.role === "tool" && typeof m.content === "string" && m.content.length > SHORTEN_ABOVE_CHARS) {
+      m.content = `${m.content.slice(0, EARLIER_KEEP_CHARS)}${EARLIER_RESULT_NOTE}`;
+      trimmed = true;
+      if (fits()) break;
+    } else if (m.role === "assistant") {
+      if (typeof m.reasoning_content === "string" && m.reasoning_content.length > 200) {
+        m.reasoning_content = "";
+        trimmed = true;
+        if (fits()) break;
+      }
+      if (Array.isArray(m.tool_calls)) {
+        for (const tc of m.tool_calls) {
+          if (
+            tc.function &&
+            typeof tc.function.arguments === "string" &&
+            tc.function.arguments.length > SHORTEN_ABOVE_CHARS
+          ) {
+            tc.function.arguments = JSON.stringify(EARLIER_PARAMS);
+            trimmed = true;
+            if (fits()) break;
+          }
+        }
+        if (fits()) break;
+      }
+    }
+  }
+  if (fits()) {
+    return {
+      messages: wire,
+      trimmed,
+      droppedTurns,
+      estimatedTokens: estimateWireTokens(wire, tools),
+    };
+  }
+
+  // 2. Drop oldest complete non-system turn groups (never dropping the active turn).
+  while (!fits()) {
+    const curLastUser = lastUserIdx();
+    if (curLastUser <= first) break;
+    let groupEnd = first + 1;
+    while (groupEnd < curLastUser && wire[groupEnd]?.role !== "user") {
+      groupEnd += 1;
+    }
+    wire.splice(first, groupEnd - first);
+    droppedTurns += 1;
+    trimmed = true;
+  }
+  if (droppedTurns > 0) {
+    wire.splice(first, 0, {
+      role: "user",
+      content: `[Note: ${droppedTurns} earlier turn(s) were compacted to stay within the model context window.]`,
+    } as T);
+  }
+  if (fits()) {
+    return {
+      messages: wire,
+      trimmed,
+      droppedTurns,
+      estimatedTokens: estimateWireTokens(wire, tools),
+    };
+  }
+
+  // 3. Current turn's earlier tool results, reasoning, and long arguments (keep newest tool whole).
+  const activeStart = Math.max(first, lastUserIdx());
+  const inTurnToolIndices: number[] = [];
+  for (let i = activeStart; i < wire.length; i += 1) {
+    if (wire[i]?.role === "tool") inTurnToolIndices.push(i);
+  }
+  const newestToolIdx = inTurnToolIndices.at(-1);
+  for (const idx of inTurnToolIndices.slice(0, -1)) {
+    const m = wire[idx];
+    if (m && typeof m.content === "string" && m.content.length > SHORTEN_ABOVE_CHARS) {
+      m.content = `${m.content.slice(0, EARLIER_KEEP_CHARS)}${EARLIER_RESULT_NOTE}`;
+      trimmed = true;
+      if (fits()) break;
+    }
+  }
+  if (!fits()) {
+    for (let i = activeStart; i < wire.length - 1; i += 1) {
+      const m = wire[i];
+      if (!m || m.role !== "assistant") continue;
+      if (typeof m.reasoning_content === "string" && m.reasoning_content.length > 200) {
+        m.reasoning_content = "";
+        trimmed = true;
+        if (fits()) break;
+      }
+      if (Array.isArray(m.tool_calls)) {
+        for (const tc of m.tool_calls) {
+          if (
+            tc.function &&
+            typeof tc.function.arguments === "string" &&
+            tc.function.arguments.length > SHORTEN_ABOVE_CHARS
+          ) {
+            tc.function.arguments = JSON.stringify(EARLIER_PARAMS);
+            trimmed = true;
+            if (fits()) break;
+          }
+        }
+        if (fits()) break;
+      }
+    }
+  }
+  if (fits()) {
+    return {
+      messages: wire,
+      trimmed,
+      droppedTurns,
+      estimatedTokens: estimateWireTokens(wire, tools),
+    };
+  }
+
+  // 4. Binary-search trim of the newest tool result.
+  if (newestToolIdx !== undefined) {
+    const newestMsg = wire[newestToolIdx];
+    if (newestMsg && typeof newestMsg.content === "string" && newestMsg.content.length > LEAST_KEEP_CHARS) {
+      cutToFit(newestMsg.content, (candidate) => {
+        newestMsg.content = candidate;
+        return fits();
+      });
+      trimmed = true;
+    }
+    if (fits()) {
+      return {
+        messages: wire,
+        trimmed,
+        droppedTurns,
+        estimatedTokens: estimateWireTokens(wire, tools),
+      };
+    }
+  }
+
+  // 5. Binary-search trim of the active user message.
+  const activeUser = wire[lastUserIdx()];
+  if (activeUser?.role === "user" && typeof activeUser.content === "string" && activeUser.content.length > LEAST_KEEP_CHARS) {
+    cutToFit(activeUser.content, (candidate) => {
+      activeUser.content = candidate;
+      return fits();
+    });
+    trimmed = true;
+  }
+
+  return {
+    messages: wire,
+    trimmed,
+    droppedTurns,
+    estimatedTokens: estimateWireTokens(wire, tools),
+  };
 }
 
 /** What he is told instead of the library's words when even the fitting above was not enough. */

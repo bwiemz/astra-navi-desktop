@@ -49,7 +49,12 @@ import {
   type HybridPipelineResult,
 } from "../../core/hybridPipeline.ts";
 import { LlamaRpcTunnelManager } from "../../core/llamaRpcTunnel.ts";
-import { ManagedLlamaServerBackend } from "../../core/llamaServerBackend.ts";
+import {
+  ManagedLlamaServerBackend,
+  resolveManagedLlamaAutoConfig,
+} from "../../core/llamaServerBackend.ts";
+import { BRAIN_MODELS } from "../../core/models.ts";
+import { findLlamaServerBinary } from "../../core/visionSidecar.ts";
 import type { McpHub, McpServerConfig } from "../../core/mcpClient.ts";
 import { validateLocalMlxUrl } from "../../core/mlxEngine.ts";
 import { recordModelCallAttempt } from "../../core/modelCallGate.ts";
@@ -263,8 +268,21 @@ export function createCloudCascadeHandlers(
     const engine = deps.getEngine();
     if (!modelRouter || !engine) return;
     const managedCfg = cfg.inference.managedLlamaServer;
-    if (managedCfg?.enabled && managedCfg.modelPath.trim().length > 0) {
-      const configuredRpcTunnels = managedCfg.rpcTunnels ?? [];
+    const activeBrainMeta = BRAIN_MODELS[cfg.brain as keyof typeof BRAIN_MODELS];
+    const autoBrainModelPath = activeBrainMeta
+      ? join(modelsDir(deps.dataPath), activeBrainMeta.fileName)
+      : null;
+    const extraManagedBinDirs = [join(deps.dataPath, "bin"), "/usr/local/lib/ollama", "/usr/lib/ollama"];
+    const autoDecision = resolveManagedLlamaAutoConfig({
+      localEngine: cfg.inference.localEngine ?? "auto",
+      managedEnabled: managedCfg?.enabled,
+      configuredModelPath: managedCfg?.modelPath,
+      activeBrainModelPath: autoBrainModelPath,
+      configuredBinaryPath: managedCfg?.binaryPath,
+      discoveredBinaryPath: findLlamaServerBinary(managedCfg?.binaryPath, extraManagedBinDirs),
+    });
+    if (autoDecision.useManagedLlama && autoDecision.resolvedModelPath) {
+      const configuredRpcTunnels = managedCfg?.rpcTunnels ?? [];
       const hadRpcManager = rpcTunnelManager !== null;
       if (configuredRpcTunnels.length > 0 && !rpcTunnelManager) {
         rpcTunnelManager = new LlamaRpcTunnelManager();
@@ -283,9 +301,16 @@ export function createCloudCascadeHandlers(
         managedLlamaServer = new ManagedLlamaServerBackend({
           config: () => {
             const cur = deps.config.value.inference.managedLlamaServer;
+            const curBrainMeta = BRAIN_MODELS[deps.config.value.brain as keyof typeof BRAIN_MODELS];
+            const fallbackPath = curBrainMeta
+              ? join(modelsDir(deps.dataPath), curBrainMeta.fileName)
+              : "";
+            const effectiveModelPath = (cur?.modelPath ?? "").trim() || fallbackPath;
             return {
-              enabled: cur?.enabled === true,
-              modelPath: (cur?.modelPath ?? "").trim(),
+              enabled:
+                cur?.enabled === true ||
+                (cur?.enabled !== false && deps.config.value.inference.localEngine !== "node-llama-cpp"),
+              modelPath: effectiveModelPath,
               ...(cur?.modelId?.trim() ? { modelId: cur.modelId.trim() } : {}),
               mmprojPath: cur?.mmprojPath?.trim() || null,
               ...(cur?.binaryPath?.trim() ? { binaryPath: cur.binaryPath.trim() } : {}),
@@ -293,7 +318,7 @@ export function createCloudCascadeHandlers(
               contextSize: deps.config.value.contextSize,
               enableMtp: cur?.enableMtp === true,
               cpuMoeLayers: cur?.cpuMoeLayers ?? null,
-              parallelSlots: cur?.parallelSlots ?? 1,
+              parallelSlots: cur?.parallelSlots ?? 2,
               ...(cur?.rpcTunnels && cur.rpcTunnels.length > 0
                 ? { rpcTunnels: cur.rpcTunnels }
                 : {}),
@@ -305,7 +330,7 @@ export function createCloudCascadeHandlers(
               dataDir: deps.dataPath,
             };
           },
-          extraBinDirs: [join(deps.dataPath, "bin")],
+          extraBinDirs: extraManagedBinDirs,
           idleUnloadMs:
             deps.config.value.idleUnloadMinutes > 0
               ? deps.config.value.idleUnloadMinutes * 60_000
