@@ -7,6 +7,7 @@
  * on Windows only (the Windows CI unit job runs it).
  */
 import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { performance } from "node:perf_hooks";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -395,4 +396,24 @@ describe.runIf(process.platform === "win32")("the pipe owner helper, on this Win
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   }, 60_000);
+});
+
+describe("the Windows PowerShell CI starts before the Windows unit tests", () => {
+  // The first powershell.exe on a fresh runner, and its first Add-Type, take seconds; started
+  // inside a test, that cold start counted against a pipe-owner check's 20 s and ran past it.
+  it("is started, with an Add-Type, in verify-windows-unit before vitest runs", () => {
+    const ci = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
+    const jobStart = ci.indexOf("\n  verify-windows-unit:\n");
+    expect(jobStart, "ci.yml has no verify-windows-unit job").toBeGreaterThan(-1);
+    const nextJob = ci.slice(jobStart + 1).search(/\n {2}[\w-]+:\n/);
+    const job = nextJob === -1 ? ci.slice(jobStart) : ci.slice(jobStart, jobStart + 1 + nextJob);
+    const warmUp = job.search(
+      /run: powershell\.exe -NoProfile -NonInteractive -Command "Add-Type /,
+    );
+    expect(
+      warmUp,
+      "verify-windows-unit no longer starts powershell.exe before the tests",
+    ).toBeGreaterThan(-1);
+    expect(warmUp).toBeLessThan(job.indexOf("npx vitest run"));
+  });
 });
