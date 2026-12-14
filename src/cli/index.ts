@@ -14,6 +14,7 @@ import {
 } from "../core/dataRoutingPolicy.ts";
 import { dataDir } from "../core/paths.ts";
 import type { RepairJob } from "../core/selfRepair/journal.ts";
+import { partLabel } from "../core/selfRepair/labels.ts";
 import { summaryRow, targetOf } from "../core/selfRepair/report.ts";
 import type { ProviderKind } from "../core/providers/types.ts";
 import { floatToPcm16le, wavFromPcm16le } from "../core/voice/pcm16.ts";
@@ -979,9 +980,11 @@ export async function runCli(
         return 1;
       }
       if ((parsed.kind === "voice" || parsed.kind === "hearing") && parsed.host === "desktop") {
-        // The daemon refuses these too: the desktop app runs its own repairs of them.
+        // The daemon refuses these too: the desktop app runs its own repairs of them, and it has
+        // no stop or retry control. What does work: the off switch, which its host reads at its
+        // next 60 s match to the settings, and a restart, which lifts a give-up (I4).
         err.write(
-          `${target} is repaired by the desktop app; ${sub === "stop" ? "stop it" : "retry it"} there.\n`,
+          `${partLabel(parsed)} is repaired by the desktop app. To stop it, turn off Settings → Self-repair (it stops within a minute); to try again, restart the desktop app.\n`,
         );
         return 1;
       }

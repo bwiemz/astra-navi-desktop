@@ -158,15 +158,21 @@ describe("astra repair stop|retry", () => {
     expect(r.calls).toEqual([]);
   });
 
-  it("says plainly that the desktop app repairs its own parts, and sends nothing", async () => {
+  it("says plainly that the desktop app repairs its own parts, and how he can stop or retry them", async () => {
+    const labels: Record<string, string> = {
+      "voice:desktop": "Voice (desktop app)",
+      "hearing:desktop": "Hearing (desktop app)",
+    };
     for (const verb of ["stop", "retry"]) {
       for (const target of ["voice:desktop", "hearing:desktop"]) {
         const r = rig();
         const { code, err } = await r.run(["repair", verb, target]);
         expect(code).toBe(1);
+        // No control "there" exists: the message names only what really works (I4).
         expect(err).toBe(
-          `${target} is repaired by the desktop app; ${verb === "stop" ? "stop it" : "retry it"} there.\n`,
+          `${labels[target]} is repaired by the desktop app. To stop it, turn off Settings → Self-repair (it stops within a minute); to try again, restart the desktop app.\n`,
         );
+        expect(err).not.toMatch(/there\.$/m);
         expect(r.calls).toEqual([]);
       }
     }

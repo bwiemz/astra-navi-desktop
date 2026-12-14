@@ -604,6 +604,24 @@ describe("the desktop host over a link", () => {
     expect(end).toMatchObject({ outcome: "fixed" });
   });
 
+  it("a running job stops within a minute of his turning repairs off, as the CLI tells him (I4)", async () => {
+    const clock = new FakeRepairClock(START_MS);
+    const link = new WatchedLink();
+    const voice = new FakeVoice();
+    voice.voiceState = "broken";
+    voice.rebuildHeals = false;
+    const { host } = makeHost(voice, link, clock);
+    await started(link);
+    host.hint("voice-error");
+    await link.recorded(isT("attempt-start"));
+    link.state.enabled = false;
+    const turnedOffAt = clock.now();
+    const end = await drive(clock, link.recorded(isT("job-end")));
+    expect(end).toMatchObject({ outcome: "cancelled" });
+    expect(clock.now() - turnedOffAt).toBeLessThanOrEqual(60_000);
+    expect(link.reports).toEqual([]);
+  });
+
   it("never writes host-stop for a run whose host-start never landed", async () => {
     // Else the last run's open attempts would read as a clean end, and a crash would never bar.
     const clock = new FakeRepairClock(START_MS);

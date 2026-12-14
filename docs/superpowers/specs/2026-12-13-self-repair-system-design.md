@@ -452,7 +452,8 @@ repairs`, the Repair log card, and the notification's `plain`. If detail is ever
     - empty: "Nothing has needed repairing. When one of her parts breaks, what she tried shows here.";
     - off: "Self-repair is off. Turn it on in Settings.";
     - safe mode: "Repairs are paused in safe mode."
-  - Read-only in this PR: no retry or stop buttons (the CLI and voice cover those). Rendered with `textContent` only,
+  - Read-only in this PR: no retry or stop buttons (the CLI and voice cover those; superseded, §10 "Desktop parts":
+    no voice control is built yet, and the CLI covers only the daemon's parts). Rendered with `textContent` only,
     never `innerHTML`, and showing only journal fields.
   - d9bb79 reviews the card before the PR opens.
 
@@ -670,7 +671,11 @@ From execution:
   `restart-llama-server` only. "Try again" on the brain, or a job ending other than worked around, calls off the
   smaller-brain fallback, so his chosen brain comes back.
 - **Desktop parts.** The desktop app repairs its own voice and microphone. `astra repair stop|retry` refuses the
-  desktop targets with an honest message, because the daemon can't stop or retry the desktop's jobs.
+  desktop targets, because the daemon can't stop or retry the desktop's jobs, and no desktop control exists either.
+  So its message names only what works: "<label> is repaired by the desktop app. To stop it, turn off Settings →
+  Self-repair (it stops within a minute); to try again, restart the desktop app." The off switch reaches an attached
+  daemon too (I3), and the desktop host reads it at its next 60 s match to the settings. A chat or voice "try fixing
+  your X again" / "stop repairing X" tool is not built; it is a follow-up, so until then she has no tool to do either.
 - **Card.** The game-wait reason line is descoped, because gate waits aren't journalled: waits read "Waited N seconds
   before trying again". The "Last error" line shows only the first line, cut at about 200 characters (d9bb79's U1),
   so a long error can't flood the card.
