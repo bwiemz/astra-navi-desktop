@@ -4,6 +4,7 @@ import {
   type FastVoiceAudioFrame,
   type FastVoiceCommandResult,
 } from "../../core/fastVoiceCommands.ts";
+import { isQueueTaskId } from "../../core/queueTaskId.ts";
 import {
   formatRawPointerContext,
   SpatialContextBinder,
@@ -115,7 +116,7 @@ export function parseChatSendParams(params: Record<string, unknown>): ChatSendIn
       : undefined;
   const taskId = typeof params["taskId"] === "string" ? params["taskId"].trim() : "";
   return {
-    ...(taskId && !/^queue(?::|$)/.test(taskId) ? { taskId } : {}),
+    ...(taskId && !isQueueTaskId(taskId) ? { taskId } : {}),
     text: typeof params["text"] === "string" ? params["text"] : "",
     ...(typeof params["modelOverride"] === "string"
       ? { modelOverride: params["modelOverride"] }

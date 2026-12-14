@@ -1206,12 +1206,15 @@ describe("carry on", () => {
     await brain.whenIdle();
     brain.send("carry on", { taskId: "queue:job-elsewhere" });
     await brain.whenIdle();
+    // A job queued with no id runs as bare `queue`: a background job's turn all the same.
+    brain.send("carry on", { taskId: "queue" });
+    await brain.whenIdle();
     // Each of those was put to her, and none of them started anything.
-    expect(prompts).toHaveLength(4);
+    expect(prompts).toHaveLength(5);
     expect(started).toHaveLength(0);
     brain.send("carry on", { spoken: true });
     await brain.whenIdle();
-    expect(prompts).toHaveLength(4);
+    expect(prompts).toHaveLength(5);
     expect(started).toHaveLength(1);
     await brain.dispose();
   });

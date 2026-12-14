@@ -542,14 +542,17 @@ function timerAnswerReading(
   if (fits.length === 1) return finishReading(command, only, timers);
   // Several fit (two pasta timers): ask again among those still running. When fewer than two
   // still run, one he may have meant is gone: say so and change nothing rather than guess. While
-  // one of them runs, "the pasta timer isn't running" would be false, so the reply says "one of".
+  // one of them runs, "the pasta timer isn't running" would be false, so the reply says "one of",
+  // and names them by his words: they fit "pasta" whatever else their names say ("spicy pasta",
+  // "pasta sauce"), and timers with no name fit "timer".
   const active = timers.listActive();
   const running = fits.flatMap((c) => active.filter((t) => t.id === c.id));
   if (running.length < 2) {
     const gone = fits.find((c) => !running.some((t) => t.id === c.id)) ?? only;
     const parsed = askedParsed(command, gone.label);
     if (running.length === 0) return goneReading(parsed, gone.label);
-    const reply = `One of the ${gone.label} timers isn't running any more, so I left them as they are.`;
+    const theyFit = words === "timer" ? "the timers" : `the ${words} timers`;
+    const reply = `One of ${theyFit} isn't running any more, so I left them as they are.`;
     return { parsed, plan: { action: "decline", reply }, unit: null, gone: true };
   }
   return {

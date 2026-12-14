@@ -34,6 +34,7 @@ import {
   type WebAccess,
 } from "./agentTools.ts";
 import type { PluginRegistry } from "./pluginSdk.ts";
+import { isQueueTaskId, queueJobIdOf } from "./queueTaskId.ts";
 import type { ActionLog } from "./actionLog.ts";
 import type { ConversationArchive } from "./archive.ts";
 import {
@@ -906,7 +907,7 @@ function offersNoTools(message: QueuedMessage): boolean {
 
 /** Whether this is a background job's turn (`queue`, or `queue:<job id>`). */
 function isQueuedTurn(message: Pick<QueuedMessage, "taskId">): boolean {
-  return /^queue(?::|$)/.test(message.taskId ?? "");
+  return isQueueTaskId(message.taskId);
 }
 
 /** True for built-in tools eligible for monotonically additive prefix pinning (strictly excludes `mcp:*`, `plugin:*`, `skill:*`, `workflow:*`). */
@@ -1599,8 +1600,8 @@ export class Brain {
       return true;
     }
     if (settle === "edit") {
-      // His messages waiting behind her answer go. A `queue:` job is not his words (and does not
-      // settle the hold either), and her own segments are not his.
+      // His messages waiting behind her answer go. A `queue` / `queue:<id>` job is not his words
+      // (and does not settle the hold either), and her own segments are not his.
       this.dropWaiting((m) => !m.event && !m.correction && !isQueuedTurn(m));
       // A correction segment belongs to the held answer: its ticket settles when that answer ends.
       this.backlog = this.backlog.filter((m) => !m.correction);
@@ -2735,7 +2736,7 @@ export class Brain {
       this.savedTasks.noteLatches(this.currentLatchState());
       // A queued job can run between her offer and his reply: it is not his answer, so the
       // offer stays for his next message.
-      if (!turnTaskId.startsWith("queue:")) {
+      if (!isQueueTaskId(turnTaskId)) {
         offerSaveTask = this.saveOfferPending;
         this.saveOfferPending = false;
       }
@@ -3696,12 +3697,12 @@ export class Brain {
         deps.engine.markSessionLocalOnly?.();
       }
       this.moodStream.hideToolMarkup = Object.keys(functions).length === 0;
-      const isQueuedBackgroundTask = turnTaskId.startsWith("queue:");
+      const isQueuedBackgroundTask = isQueueTaskId(turnTaskId);
       // S-1: Inject `[rapport]` strictly in per-turn user aside on local routes only (KV-safe,
       // never mutating the cached system prompt, never leaving this computer to cloud models).
       // When Cloud Cascade is enabled and the session has not yet read any local-only data,
       // skip `[rapport]` so clean turns remain eligible for cascade escalation.
-      // Queued background task jobs (`queue:*`) are non-conversational and skip `[rapport]`.
+      // Queued background task jobs (`queue`, `queue:*`) are non-conversational and skip `[rapport]`.
       const cascadeMayEscalate =
         deps.engine.getModelRouter?.()?.getCascadeConfig?.()?.enabled === true &&
         !this.sessionReadLocalOnly &&
@@ -5592,12 +5593,7 @@ export class Brain {
    * jobs' turns leave it alone.
    */
   private async takeUpOffer(message: QueuedMessage, dryRun: boolean): Promise<boolean> {
-    if (
-      message.event ||
-      message.correction ||
-      message.away ||
-      message.taskId?.startsWith("queue:")
-    ) {
+    if (message.event || message.correction || message.away || isQueuedTurn(message)) {
       return false;
     }
     const offer = this.pendingOffer;
@@ -5666,9 +5662,8 @@ export class Brain {
   private continuationOf(
     message: QueuedMessage,
   ): { ownerWords: string; taint: TaintSnapshot } | undefined {
-    const taskId = message.taskId;
-    if (!taskId?.startsWith("queue:")) return undefined;
-    return this.continuations.get(taskId.slice("queue:".length));
+    const jobId = queueJobIdOf(message.taskId);
+    return jobId === undefined ? undefined : this.continuations.get(jobId);
   }
 
   /**
@@ -5688,13 +5683,9 @@ export class Brain {
 
   /** His words in a background job's turn: what "carry on" kept, else a job he typed; else none. */
   private queuedWordsOf(message: QueuedMessage): string {
-    const taskId = message.taskId ?? "";
-    if (!taskId.startsWith("queue:")) return "";
-    return (
-      this.continuationOf(message)?.ownerWords ??
-      this.jobWords.get(taskId.slice("queue:".length)) ??
-      ""
-    );
+    const jobId = queueJobIdOf(message.taskId);
+    if (jobId === undefined) return "";
+    return this.continuationOf(message)?.ownerWords ?? this.jobWords.get(jobId) ?? "";
   }
 
   /** A job "carry on" started has ended: she is told how a finished or failed one went. */
