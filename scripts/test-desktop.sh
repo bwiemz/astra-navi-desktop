@@ -49,7 +49,7 @@ exec dbus-run-session -- bash -c '
   if [[ "${AI_CHAN_TEST_NO_NOTIFY:-}" != 1 ]]; then
     exec 8< <(exec python3 "${NOTIFY_STAND_IN}" --log "${AI_CHAN_TEST_NOTIFY_LOG}" 2>"${NEST_LOG}.notify-err")
     notify=$!
-    if ! read -r -t 5 ready <&8 || [[ "${ready}" != ready ]]; then
+    if ! read -r -t 10 ready <&8 || [[ "${ready}" != ready ]]; then
       echo "No notification stand-in; see ${NEST_LOG}.notify-err" >>"${NEST_LOG}.notify-err"
     fi
     exec 8<&- # it says nothing more, and the programs in here need not hold its pipe

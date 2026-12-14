@@ -10,7 +10,9 @@ never is on his screen.
 It shows nothing. Each notification is written as one line of JSON to the file --log names,
 so a live check can read what was sent. It prints "ready" once it owns the name and serves
 until it is stopped. If the name is already owned it says so and exits with status 1 rather
-than wait in line for it. Without GLib's bindings it says so and exits with status 2.
+than wait in line for it. Without GLib's bindings it says so and exits with status 2, and
+with a log it cannot open, with status 3. Every call gets an answer, even when writing it
+down fails: an unanswered call would make its caller wait out those 25 s.
 
 It uses nothing outside the Python standard library except the desktop's own GLib bindings
 (python-gobject), which the test desktop's accessibility helpers already need.
@@ -29,7 +31,7 @@ import importlib
 import json
 import signal
 import sys
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TextIO
 
@@ -101,6 +103,10 @@ class Bindings:
             self.GLib.unix_signal_add(self.GLib.PRIORITY_DEFAULT, signum, handler)
 
 
+class UnknownMethodError(Exception):
+    """A call this stand-in has no answer for."""
+
+
 class StandIn:
     """Answers the notification calls and writes each notification down."""
 
@@ -118,7 +124,8 @@ class StandIn:
             note_id = self.last_id
         if self.log is not None:
             line = {
-                "at": datetime.now(UTC).isoformat(),
+                # timezone.utc, not datetime.UTC: that needs Python 3.11, and older desktops run this.
+                "at": datetime.now(timezone.utc).isoformat(),  # noqa: UP017
                 "id": note_id,
                 "replaces": int(replaces),
                 "app": str(app),
@@ -127,9 +134,29 @@ class StandIn:
                 "actions": [str(action) for action in actions],
                 "timeout": int(timeout),
             }
-            _ = self.log.write(json.dumps(line, ensure_ascii=False) + "\n")
-            self.log.flush()
+            try:
+                _ = self.log.write(json.dumps(line, ensure_ascii=False) + "\n")
+                self.log.flush()
+            except OSError as error:
+                print(
+                    f"Could not write a notification down: {error}",
+                    file=sys.stderr,
+                    flush=True,
+                )
         return note_id
+
+    def answer(self, method: str, params: Any) -> Any:
+        """The reply to `method`, as a GLib.Variant, or None for a reply with no values."""
+        variant = self.glib.Variant
+        if method == "Notify":
+            return variant("(u)", (self.notify(params.unpack()),))
+        if method == "CloseNotification":
+            return None
+        if method == "GetCapabilities":
+            return variant("(as)", (["body"],))
+        if method == "GetServerInformation":
+            return variant("(ssss)", SERVER_INFO)
+        raise UnknownMethodError(method)
 
     def on_call(
         self,
@@ -141,26 +168,30 @@ class StandIn:
         params: Any,
         invocation: Any,
     ) -> None:
-        variant = self.glib.Variant
-        if method == "Notify":
-            invocation.return_value(variant("(u)", (self.notify(params.unpack()),)))
-        elif method == "CloseNotification":
+        # Every call gets an answer, whatever goes wrong here: an unanswered one makes its
+        # caller wait out the 25 s this stand-in exists to spare it.
+        try:
+            reply = self.answer(method, params)
+        except UnknownMethodError:
+            invocation.return_dbus_error(
+                "org.freedesktop.DBus.Error.UnknownMethod", f"No method {method}"
+            )
+            return
+        except Exception as error:  # noqa: BLE001 - any failure at all still gets an answer
+            print(f"{method} failed: {error}", file=sys.stderr, flush=True)
+            invocation.return_dbus_error(
+                "org.freedesktop.DBus.Error.Failed", f"{method} failed: {error}"
+            )
+            return
+        invocation.return_value(reply)
+        if method == "CloseNotification":
             (note_id,) = params.unpack()
-            invocation.return_value(None)
             connection.emit_signal(
                 None,
                 object_path,
                 interface,
                 "NotificationClosed",
-                variant("(uu)", (note_id, CLOSED_BY_CALL)),
-            )
-        elif method == "GetCapabilities":
-            invocation.return_value(variant("(as)", (["body"],)))
-        elif method == "GetServerInformation":
-            invocation.return_value(variant("(ssss)", SERVER_INFO))
-        else:
-            invocation.return_dbus_error(
-                "org.freedesktop.DBus.Error.UnknownMethod", f"No method {method}"
+                self.glib.Variant("(uu)", (note_id, CLOSED_BY_CALL)),
             )
 
 
@@ -180,7 +211,11 @@ def main() -> int:
         return 2
     gio, glib = bindings.Gio, bindings.GLib
 
-    log = log_path.open("a", encoding="utf-8") if log_path is not None else None
+    try:
+        log = log_path.open("a", encoding="utf-8") if log_path is not None else None
+    except OSError as error:
+        print(f"Cannot open the notification log: {error}", file=sys.stderr)
+        return 3
     stand_in = StandIn(glib, log)
     interface = gio.DBusNodeInfo.new_for_xml(INTERFACE).interfaces[0]
     loop = glib.MainLoop()

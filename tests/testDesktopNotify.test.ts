@@ -32,19 +32,31 @@ const usable =
 
 const BUS = "--dest org.freedesktop.DBus --object-path /org/freedesktop/DBus";
 const NOTES = "--dest org.freedesktop.Notifications --object-path /org/freedesktop/Notifications";
+/** Every call is bounded, so a stand-in that never answers fails the test instead of hanging it. */
+const CALL = "gdbus call --session --timeout 5";
 
-/** Runs `script` on a private session bus with the stand-in already serving, and returns its output. */
-async function onPrivateBus(dir: string, script: string): Promise<string> {
+/**
+ * Runs `script` on a private session bus with the stand-in already serving (writing to `log`),
+ * and returns its output. The stand-in is held to 40 s, so nothing it starts outlives a failure.
+ */
+async function onPrivateBus(
+  dir: string,
+  script: string,
+  log = join(dir, "notify.log"),
+): Promise<string> {
   const inner = `
-    python3 "$STUB" --log "$DIR/notify.log" >"$DIR/out" 2>"$DIR/err" &
+    timeout 40 python3 "$STUB" --log "$LOG" >"$DIR/out" 2>"$DIR/err" &
     stub=$!
-    for _ in $(seq 1 100); do grep -qx ready "$DIR/out" 2>/dev/null && break; sleep 0.05; done
+    for _ in $(seq 1 400); do grep -qx ready "$DIR/out" 2>/dev/null && break; sleep 0.05; done
+    if ! grep -qx ready "$DIR/out" 2>/dev/null; then
+      echo "The stand-in never said ready: $(cat "$DIR/err")" >&2; kill "$stub"; exit 97
+    fi
     ${script}
     kill "$stub"; wait "$stub" 2>/dev/null
     true`;
   const { stdout } = await run("dbus-run-session", ["--", "bash", "-c", inner], {
-    env: { ...process.env, STUB, DIR: dir },
-    timeout: 20_000,
+    env: { ...process.env, STUB, DIR: dir, LOG: log },
+    timeout: 45_000,
   });
   return stdout;
 }
@@ -62,17 +74,17 @@ describe.skipIf(!usable)("the test desktop's stand-in notification server", () =
       dir = await mkdtemp(join(tmpdir(), "notify-stub-"));
       const out = await onPrivateBus(
         dir,
-        `gdbus call --session ${BUS} --method org.freedesktop.DBus.NameHasOwner org.freedesktop.Notifications
+        `${CALL} ${BUS} --method org.freedesktop.DBus.NameHasOwner org.freedesktop.Notifications
        # A bare -1 would read as an option to gdbus, so it goes as GVariant text.
-       gdbus call --session ${NOTES} --method org.freedesktop.Notifications.Notify \\
+       ${CALL} ${NOTES} --method org.freedesktop.Notifications.Notify \\
          "Astra Navi" 0 "" "She gave up" "Her voice <b>broke</b>." "[]" "{}" "int32 -1"
-       gdbus call --session ${NOTES} --method org.freedesktop.Notifications.Notify \\
+       ${CALL} ${NOTES} --method org.freedesktop.Notifications.Notify \\
          "Astra Navi" 0 "" "Second" "x" "[]" "{}" 5000
-       gdbus call --session ${NOTES} --method org.freedesktop.Notifications.Notify \\
+       ${CALL} ${NOTES} --method org.freedesktop.Notifications.Notify \\
          "Astra Navi" 1 "" "First, again" "y" "[]" "{}" "int32 -1"
-       gdbus call --session ${NOTES} --method org.freedesktop.Notifications.CloseNotification 2
-       gdbus call --session ${NOTES} --method org.freedesktop.Notifications.GetServerInformation
-       gdbus call --session ${NOTES} --method org.freedesktop.Notifications.GetCapabilities`,
+       ${CALL} ${NOTES} --method org.freedesktop.Notifications.CloseNotification 2
+       ${CALL} ${NOTES} --method org.freedesktop.Notifications.GetServerInformation
+       ${CALL} ${NOTES} --method org.freedesktop.Notifications.GetCapabilities`,
       );
       expect(out.trim().split("\n")).toEqual([
         "(true,)",
@@ -109,7 +121,7 @@ describe.skipIf(!usable)("the test desktop's stand-in notification server", () =
       ]);
       for (const note of sent) expect(Number.isNaN(Date.parse(String(note["at"])))).toBe(false);
     },
-    testLimit(30_000),
+    testLimit(50_000),
   );
 
   it(
@@ -123,6 +135,37 @@ describe.skipIf(!usable)("the test desktop's stand-in notification server", () =
       );
       expect(out).toMatch(/^exit 1$/m);
       expect(out).toContain("org.freedesktop.Notifications is already owned");
+    },
+    testLimit(50_000),
+  );
+  it(
+    "a log it cannot write to never costs a caller its answer",
+    async () => {
+      dir = await mkdtemp(join(tmpdir(), "notify-stub-"));
+      // /dev/full refuses every write as a full disk would.
+      const out = await onPrivateBus(
+        dir,
+        `${CALL} ${NOTES} --method org.freedesktop.Notifications.Notify \\
+         "Astra Navi" 0 "" "Full disk" "x" "[]" "{}" "int32 -1"
+       cat "$DIR/err"`,
+        "/dev/full",
+      );
+      expect(out).toMatch(/^\(uint32 1,\)$/m);
+      expect(out).toContain("Could not write a notification down");
+    },
+    testLimit(50_000),
+  );
+
+  it(
+    "a log it cannot open: it says so and exits with 3, before taking the name",
+    async () => {
+      dir = await mkdtemp(join(tmpdir(), "notify-stub-"));
+      const ran = spawnSync("python3", [STUB, "--log", join(dir, "missing", "notify.log")], {
+        encoding: "utf8",
+        timeout: 20_000,
+      });
+      expect(ran.status).toBe(3);
+      expect(ran.stderr).toContain("Cannot open the notification log");
     },
     testLimit(30_000),
   );
