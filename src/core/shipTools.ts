@@ -86,12 +86,15 @@ export interface ShipServices {
   timers?: Pick<FastVoiceTimerManager, "listActive" | "remainingMsOf">;
 }
 
-/** One line per running voice timer: no id, and how to change it. */
+/**
+ * One line per running voice timer: no id, and how to change it. A timer set with no name has the
+ * label "timer" (the voice timer manager's), which names nothing.
+ */
 function voiceTimerLines(timers: ShipServices["timers"]): string[] {
-  return (timers?.listActive() ?? []).map(
-    (t) =>
-      `Voice timer${t.label ? ` (${t.label})` : ""}: ${formatDurationWords(timers?.remainingMsOf(t) ?? 0)} left (change or cancel it by voice)`,
-  );
+  return (timers?.listActive() ?? []).map((t) => {
+    const name = t.label && t.label !== "timer" ? ` (${t.label})` : "";
+    return `Voice timer${name}: ${formatDurationWords(timers?.remainingMsOf(t) ?? 0)} left (change or cancel it by voice)`;
+  });
 }
 
 function clock(date: Date, now: Date = new Date()): string {

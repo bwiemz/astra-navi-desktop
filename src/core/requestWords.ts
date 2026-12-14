@@ -196,10 +196,11 @@ export function describeRequest(
           unknown
         >;
         const minutes = record["in_minutes"];
+        // An empty at beside in_minutes 0 (local models send every field) names no time.
         const when =
           typeof minutes === "number" && minutes > 0
             ? `in ${minutes} minutes`
-            : `at ${stringField(input, "at") ?? "an unstated time"}`;
+            : `at ${stringField(input, "at")?.trim() || "an unstated time"}`;
         const words = (stringField(input, "text") ?? "").trim();
         return {
           title: "Move this reminder?",

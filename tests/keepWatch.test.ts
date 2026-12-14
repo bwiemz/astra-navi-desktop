@@ -344,11 +344,13 @@ describe("the reminders tool and running voice timers", () => {
   };
 
   it("the reminders list shows voice timers without ids", async () => {
-    const listed = await reminders([timer("tmr-abc123", "pasta"), timer("tmr-def456", "")])({
+    // A timer set with no name carries the label "timer", as the voice timer manager gives it.
+    const listed = await reminders([timer("tmr-abc123", "pasta"), timer("tmr-def456", "timer")])({
       cancel: "",
     });
     expect(listed).toContain("Voice timer (pasta): 4 minutes left (change or cancel it by voice)");
     expect(listed).toContain("Voice timer: 4 minutes left (change or cancel it by voice)");
+    expect(listed).not.toContain("Voice timer (timer)");
     expect(listed).not.toContain("tmr-");
   });
 

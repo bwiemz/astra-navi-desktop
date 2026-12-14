@@ -29,7 +29,7 @@ describe("the reminders tool's move", () => {
   /** How many of the next saves reject. */
   let failures: number;
 
-  const call = (input: unknown): Promise<string> => {
+  const call = (input: unknown, tool: string = TOOLS.reminders): Promise<string> => {
     const host: ToolHost = {
       policy: () => context,
       memory: undefined as never,
@@ -52,7 +52,7 @@ describe("the reminders tool's move", () => {
         cancel: () => Promise.resolve({ ok: false }),
       },
     } as unknown as ShipServices;
-    const handler = createShipTools(host, services)[TOOLS.reminders]?.handler as (
+    const handler = createShipTools(host, services)[tool]?.handler as (
       input: unknown,
     ) => Promise<string>;
     return handler(input);
@@ -120,6 +120,10 @@ describe("the reminders tool's move", () => {
     const cant = "That one can't be moved; cancel it and set a new one.";
     expect(await call({ move: "w-12ab34", at: "18:00" })).toBe(cant);
     expect(await call({ move: "cmt-9f2c11", at: "18:00" })).toBe(cant);
+    // Told by membership, not by the id's look: an order id that is not set is just missing.
+    expect(await call({ move: "w-nothere", at: "18:00" })).toBe(
+      "No reminder has the id w-nothere.",
+    );
   });
 
   it("says so for a missing id", async () => {
@@ -132,6 +136,23 @@ describe("the reminders tool's move", () => {
     expect(reply).toBe(
       `Moved reminder [${set.id}] to 05:30 on 2026-11-21 ("5:30" was read on the 24-hour clock, so that is in the morning; tell Captain which, in case the other was meant): bins`,
     );
+  });
+
+  it("set_reminder gives the ambiguous-clock note it always gave", async () => {
+    // set_reminder settles the time on the machine's clock, so the day it names may vary.
+    const set = (at: string): Promise<string> =>
+      call({ text: "bins", at, in_minutes: 0 }, TOOLS.setReminder);
+    const morning = await set("5:30");
+    expect(morning).toMatch(
+      /^Reminder \[[0-9a-f]+\] set for 05:30 (?:today|on \d{4}-\d\d-\d\d) \(/,
+    );
+    expect(morning).toContain(
+      ' ("5:30" was read on the 24-hour clock, so that is in the morning; tell Captain which, in case the other was meant): bins',
+    );
+    expect(await set("12:15")).toContain(
+      ' ("12:15" was read on the 24-hour clock, so that is after noon; tell Captain which, in case the other was meant): bins',
+    );
+    expect(await set("17:30")).not.toContain("24-hour clock");
   });
 
   it("never tells a small model to call set_reminder when the times disagree", async () => {
@@ -202,6 +223,10 @@ describe("move's permissions and card", () => {
         describeRequest(TOOLS.reminders, { move: "ab12", at: "18:00", in_minutes: 0, text }).note,
       ).toBe("New time: at 18:00.");
     }
+    // Local models send every field: an empty at beside in_minutes 0 names no time.
+    expect(describeRequest(TOOLS.reminders, { move: "ab12", at: "", in_minutes: 0 }).note).toBe(
+      "New time: at an unstated time.",
+    );
   });
 
   it("names what the handler will do when cancel and move both come", () => {
