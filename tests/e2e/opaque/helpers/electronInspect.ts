@@ -949,12 +949,24 @@ export async function inspectBrowserWindowConfigs(): Promise<readonly WindowSecu
     const content = await readFile(absPath, "utf8");
     const cleanContent = stripJsComments(content);
     const bwIdx = cleanContent.indexOf("new BrowserWindow(");
+    // The stage is built by `createStageWindow(classes, { mode, window, webPreferences })`: its
+    // webPreferences sit in the second argument's options object instead of a `new BrowserWindow({`.
+    const stageIdx = cleanContent.indexOf("createStageWindow(");
     let webPrefsBlock = "";
     let usedHardenedHelper = false;
     let hardenedCallOptionsBlock = "";
-    if (bwIdx !== -1) {
-      const braceIdx = cleanContent.indexOf("{", bwIdx);
-      const bwBlock = braceIdx !== -1 ? (extractBalancedBraceBlock(cleanContent, braceIdx) ?? "") : "";
+    if (bwIdx !== -1 || stageIdx !== -1) {
+      const braceIdx = bwIdx !== -1 ? cleanContent.indexOf("{", bwIdx) : -1;
+      const stageArgs =
+        bwIdx === -1
+          ? extractBalancedParenArgs(cleanContent, stageIdx + "createStageWindow".length)
+          : null;
+      const bwBlock =
+        bwIdx !== -1
+          ? braceIdx !== -1
+            ? (extractBalancedBraceBlock(cleanContent, braceIdx) ?? "")
+            : ""
+          : (stageArgs?.[1]?.trim() ?? "");
       const wpExpr = extractObjectPropertyExpression(bwBlock, "webPreferences");
       if (wpExpr?.startsWith("{")) {
         webPrefsBlock = wpExpr;

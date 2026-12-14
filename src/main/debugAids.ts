@@ -1,5 +1,5 @@
 import { readFile, writeFile } from "node:fs/promises";
-import { app, type BrowserWindow } from "electron";
+import { app, type BaseWindow, type BrowserWindow } from "electron";
 import type { Brain } from "../core/brain.ts";
 import type { ConfigStore } from "../core/config.ts";
 import type { BrainEvent } from "../shared/ipc.ts";
@@ -13,7 +13,9 @@ import type { BrowserDeck } from "./browser.ts";
 
 export interface DebugDeps {
   config: ConfigStore;
-  mainWindow(): BrowserWindow | null;
+  mainWindow(): BaseWindow | null;
+  /** The stage's page, or null when it is gone. */
+  mainContents(): Electron.WebContents | null;
   settingsWindow(): BrowserWindow | null;
   brain(): Brain | null;
   browserDeck(): BrowserDeck | null;
@@ -87,9 +89,7 @@ export function scheduleDebugAids(deps: DebugDeps): void {
   }
   if (process.env["AI_CHAN_DEBUG_LISTEN"]) {
     setTimeout(() => {
-      void deps
-        .mainWindow()
-        ?.webContents.executeJavaScript("document.getElementById('mic').click()", true);
+      void deps.mainContents()?.executeJavaScript("document.getElementById('mic').click()", true);
     }, 5000);
     setInterval(() => {
       console.log(
@@ -126,8 +126,8 @@ export function scheduleDebugAids(deps: DebugDeps): void {
     setTimeout(
       () =>
         void deps
-          .mainWindow()
-          ?.webContents.executeJavaScript(debugScript, true)
+          .mainContents()
+          ?.executeJavaScript(debugScript, true)
           .catch((error: unknown) => console.log("[debug] script failed:", String(error))),
       Number(process.env["AI_CHAN_DEBUG_JS_AFTER"] ?? 5000),
     ).unref();
@@ -180,8 +180,9 @@ export function scheduleDebugAids(deps: DebugDeps): void {
     void (async () => {
       // The window as it is when the picture is due.
       const mainWindow = deps.mainWindow();
-      if (mainWindow) {
-        await writeFile(target, (await mainWindow.webContents.capturePage()).toPNG());
+      const mainContents = deps.mainContents();
+      if (mainWindow && mainContents) {
+        await writeFile(target, (await mainContents.capturePage()).toPNG());
         console.log(
           "[debug] window:",
           JSON.stringify({
@@ -190,9 +191,7 @@ export function scheduleDebugAids(deps: DebugDeps): void {
             onTop: mainWindow.isAlwaysOnTop(),
           }),
         );
-        const snapshot = (await mainWindow.webContents.executeJavaScript(
-          "window.aichanDebug?.()",
-        )) as {
+        const snapshot = (await mainContents.executeJavaScript("window.aichanDebug?.()")) as {
           info: unknown;
           image: string;
         } | null;

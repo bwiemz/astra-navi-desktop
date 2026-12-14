@@ -523,4 +523,20 @@ describe("what her window's page may ask of the app", () => {
       "deps.toldStopped()",
     );
   });
+
+  // A late message from a page that is gone must not pass for her window's: the one gate is
+  // the stage's contents, null once the stage or its page is destroyed.
+  it("trusts only the stage's live contents, and never reaches the page through the window", async () => {
+    const source = await main;
+    expect(source).toMatch(
+      /function stageContents\(\): Electron\.WebContents \| null \{[^}]*contents\.isDestroyed\(\)/,
+    );
+    expect(source).toMatch(
+      /function fromMainWindow\([^)]*\): boolean \{\s*const contents = stageContents\(\);\s*return contents !== null && event\.sender === contents;/,
+    );
+    expect(source).toContain("contents !== null && contents === stageContents();");
+    expect(source).toContain("event.sender === stageContents()");
+    expect(source).not.toMatch(/\bmainWindow\??\.webContents/);
+    expect(source).not.toMatch(/\bwindow\??\.webContents/);
+  });
 });

@@ -1,6 +1,6 @@
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
-import { app, type BrowserWindow } from "electron";
+import { app, type BaseWindow } from "electron";
 import type { DesktopApp } from "../core/apps.ts";
 import type { Brain } from "../core/brain.ts";
 import type { CompanionStateData } from "../core/companionState.ts";
@@ -603,7 +603,7 @@ export function forwardedCuePlayer(
 
 export interface VoiceControllerDeps {
   config: ConfigStore;
-  mainWindow(): BrowserWindow | null;
+  mainWindow(): BaseWindow | null;
   brain(): Brain | null;
   /** Optional fallback when Electron is attached to a headless AstraDaemon over IPC. */
   onSpokenSend?(
