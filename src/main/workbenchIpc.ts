@@ -60,6 +60,8 @@ export interface WorkbenchDeps {
   attachedClient?(): AttachedDaemonClient | null;
   /** Her daemon's `repair.list` answer, for Mission Control's Repair log card. */
   repairList?(): Promise<unknown>;
+  /** G23: `repair.retry` of her brain, for the Repair log card's Retry. */
+  retryBrainRepair?(): Promise<unknown>;
 }
 
 export interface WorkbenchController {

@@ -36,6 +36,10 @@ const FIX_VERBS: Readonly<Record<string, { active: string; passive: string }>> =
     active: "switched to a smaller brain",
     passive: "was swapped for a smaller one",
   },
+  "use-built-in-engine": {
+    active: "switched to my built-in engine for now",
+    passive: "was moved to the built-in engine",
+  },
   rebuild: { active: "restarted it", passive: "was restarted" },
   "rebuild-later": { active: "restarted it", passive: "was restarted" },
   "cpu-voice": { active: "moved it to the processor", passive: "was moved to the processor" },
@@ -194,6 +198,15 @@ export function summaryRow(job: RepairJob, label: string, now: number, maxAttemp
       // The limit counts the whole run's tries.
       return `${label}: repairing, try ${Math.max(1, totalTries(job))} of ${maxAttempts}`;
   }
+}
+
+/**
+ * G23: what every surface says while her built-in engine stands in for her brain's server: the
+ * Repair log card, `astra repairs` and the settings page. It names the engine answering and
+ * never a path.
+ */
+export function engineHoldLine(since: number): string {
+  return `Using her built-in engine: her brain's server wouldn't start (since ${hhmm(since)}).`;
 }
 
 /** The line for a try whose fix crashed her: that fix is barred for the signature until he asks. */

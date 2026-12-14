@@ -77,7 +77,7 @@ const DEFAULT_FACE_DETECTOR_PINS: readonly FaceDetectorPinSummary[] = [
   {
     id: "ultraface-rfb-320",
     name: "UltraFace RFB-320 (ONNX)",
-    verifiedUpstreamPin: false,
+    verifiedUpstreamPin: true,
     ramOnly: true,
   },
   {

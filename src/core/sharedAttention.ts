@@ -13,6 +13,7 @@ import {
   type ProjectResolutionVia,
   type SharedAttentionState,
 } from "../shared/sharedAttention.ts";
+import { computeActiveWindowDirection, type ScreenRect } from "../shared/hologramCamera.ts";
 import { assertDataDirWritable } from "./dataDirFreeze.ts";
 import type { DesktopLayout, WindowDetail } from "./desktop.ts";
 import { writeFileDurably } from "./durableFile.ts";
@@ -544,6 +545,8 @@ export class SharedAttention {
   private ideCursorProject: string | null = null;
   /** The pending "which one?" question, if a name fitted several projects. */
   private ambiguity: ProjectAmbiguity | null = null;
+  /** True when the most recently focused desktop window was excluded/private (suppresses gaze). */
+  private lastActiveWindowExcluded = false;
   /** When the pending question was last asked (ms, from the injectable clock). */
   private ambiguityAskedAtMs = 0;
 
@@ -953,7 +956,11 @@ export class SharedAttention {
   observeActiveWindow(signal: ActiveWindowSignal): AttentionTarget | null {
     if (!signal.app && !signal.title) return null;
     if (this.isOwnWindow(signal.app, signal.pid)) return null;
-    if (this.isExcluded({ app: signal.app, title: signal.title })) return null;
+    if (this.isExcluded({ app: signal.app, title: signal.title })) {
+      this.lastActiveWindowExcluded = true;
+      return null;
+    }
+    this.lastActiveWindowExcluded = false;
 
     const appClean = cleanText(signal.app || "Window", 80);
     const titleClean = cleanText(signal.title || appClean, MAX_LABEL_CHARS);
@@ -1782,5 +1789,61 @@ export class SharedAttention {
   /** Settles once every save started so far is done (a pin, correction or unpin starts one). */
   whenSaved(): Promise<void> {
     return this.writeChain;
+  }
+
+  /**
+   * Projects the current non-excluded shared-attention target into a strictly geometry-and-enum-only
+   * gaze signal (`{ targetKind, dx, dy, confidence }`) for the 60 FPS Oculesics controller.
+   * Contains ZERO window titles, file paths, app names, or URLs; returns `"none"` for excluded/private targets.
+   */
+  toGeometryOnlyGazeSignal(
+    stageRect: ScreenRect,
+    targetRect: ScreenRect | null,
+    options: { buildFailing?: boolean } = {},
+  ): {
+    targetKind: "none" | "active_window" | "text_caret" | "failing_terminal";
+    dx: number;
+    dy: number;
+    confidence: number;
+  } {
+    if (this.lastActiveWindowExcluded) {
+      return { targetKind: "none", dx: 0, dy: 0, confidence: 0 };
+    }
+    const active = this.getState().current;
+    if (!active || !targetRect) {
+      return { targetKind: "none", dx: 0, dy: 0, confidence: 0 };
+    }
+    if (
+      this.isExcluded({
+        app: active.app,
+        title: active.label,
+        url: active.url,
+        path: active.file ?? active.projectPath,
+      })
+    ) {
+      return { targetKind: "none", dx: 0, dy: 0, confidence: 0 };
+    }
+    const dir = computeActiveWindowDirection({
+      stageBounds: stageRect,
+      activeWindowBounds: targetRect,
+    });
+    if (!dir) {
+      return { targetKind: "none", dx: 0, dy: 0, confidence: 0 };
+    }
+    const isTerminal = /\b(?:terminal|konsole|alacritty|kitty|wezterm|iterm|powershell|cmd|wt)\b/i.test(
+      active.app,
+    );
+    const targetKind =
+      options.buildFailing === true || (options.buildFailing !== false && isTerminal && /\b(?:error|fail)/i.test(active.label))
+        ? "failing_terminal"
+        : active.kind === "ide_selection" || active.kind === "ide_file"
+          ? "text_caret"
+          : "active_window";
+    return {
+      targetKind,
+      dx: dir.dx,
+      dy: dir.dy,
+      confidence: targetKind === "failing_terminal" ? 0.95 : 0.85,
+    };
   }
 }

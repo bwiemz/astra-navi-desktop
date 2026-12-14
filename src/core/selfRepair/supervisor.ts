@@ -266,6 +266,11 @@ export class RepairSupervisor {
     this.targets.set(targetKey(t.id), t);
   }
 
+  /** True while a job for `key` runs: its target is not to be swapped under it. */
+  isRunning(key: string): boolean {
+    return this.running.has(key);
+  }
+
   removeTarget(key: string): void {
     this.targets.delete(key);
     this.running.get(key)?.controller.abort();
@@ -771,7 +776,10 @@ export class RepairSupervisor {
     }
   }
 
-  /** The learned best fix, then the ladder, then restart-type fixes again with growing waits. */
+  /**
+   * The learned best fix (never a workaround), then the ladder, then restart-type fixes again
+   * with growing waits.
+   */
   private async plan(
     target: RepairTarget,
     signature: FailureSignature,
@@ -799,6 +807,9 @@ export class RepairSupervisor {
     let learned: RepairFix | undefined;
     let bestVerified = 0;
     for (const fix of ladder) {
+      // A workaround never goes first, however often it worked: a passing fault gets a real fix
+      // tried before she settles for less (G23 Q2).
+      if (fix.workaround === true) continue;
       const s = stats.get(fix.id);
       if (s !== undefined && s.failedInARow === 0 && s.verified > bestVerified) {
         learned = fix;

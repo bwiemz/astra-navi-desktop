@@ -345,6 +345,8 @@ export interface SettingsIpcDeps {
   isSessionReadLocalOnly?(): boolean;
   modelRouter?(): ModelRouter | null;
   managedLlamaServer?(): ManagedLlamaServerBackend | null;
+  /** G23: since when her built-in engine stands in for her brain's server; null when it does not. */
+  builtInEngineHold?(): Promise<{ since: number } | null>;
   onCascadeChanged?(): Promise<void> | void;
   contextPulse?(): SemanticContextPulse | null;
   guidedCoach?(): GuidedCoach | null;
@@ -2451,6 +2453,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       isSessionReadLocalOnly: deps.isSessionReadLocalOnly,
       modelRouter: deps.modelRouter,
       managedLlamaServer: deps.managedLlamaServer,
+      builtInEngineHold: deps.builtInEngineHold,
       onInferenceChanged: deps.onInferenceChanged,
       onCascadeChanged: deps.onCascadeChanged,
       attachedClient: deps.attachedClient,

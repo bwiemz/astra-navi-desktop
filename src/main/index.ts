@@ -185,7 +185,7 @@ import {
 import { startsAtLogin } from "./loginStart.ts";
 import { registerMcpDirectoryIpc } from "./mcpDirectoryIpc.ts";
 import { registerMcpIpc } from "./mcpIpc.ts";
-import { repairNotice } from "./missionControlIpc.ts";
+import { readRepairList, repairNotice } from "./missionControlIpc.ts";
 import { createModelFiles } from "./modelFiles.ts";
 import { createNotificationGuard, type NotificationGuard } from "./notificationGuard.ts";
 import { registerPluginConnectionsIpc } from "./pluginConnectionsIpc.ts";
@@ -385,6 +385,13 @@ let recoveryKeyringCtx: {
   keyring?: KeyringSecretBackend;
   secretBackend: LocalSecretBackendProbe;
 } | null = null;
+
+/** Her daemon's `repair.list` answer, over the link when attached; null with no daemon. */
+function readRepairListRpc(): Promise<unknown> {
+  return attachedClient
+    ? attachedClient.call("repair.list")
+    : (daemon?.invokeRpc("repair.list") ?? Promise.resolve(null));
+}
 
 function currentWebcamPauseReason(): WebcamPauseReason {
   return resolveWebcamPauseReason({
@@ -2247,6 +2254,9 @@ const settings = createSettingsController({
   isSessionReadLocalOnly: () => daemon?.getEngine()?.isSessionLocalOnly() === true,
   modelRouter: () => daemon?.getModelRouter() ?? null,
   managedLlamaServer: () => daemon?.getManagedLlamaServer() ?? null,
+  // G23: the settings page names her built-in engine while it stands in for her server.
+  builtInEngineHold: async () =>
+    readRepairList(await readRepairListRpc().catch(() => null))?.engineHold ?? null,
   onCascadeChanged: () => {
     daemon?.syncRoutingAndOfflineFromConfig();
   },
@@ -2344,10 +2354,12 @@ const workbench = createWorkbenchController({
   recall: () => daemon?.getRecall() ?? null,
   brain: () => daemon?.getBrain() ?? null,
   attachedClient: () => attachedClient,
-  repairList: () =>
+  repairList: readRepairListRpc,
+  retryBrainRepair: () =>
     attachedClient
-      ? attachedClient.call("repair.list")
-      : (daemon?.invokeRpc("repair.list") ?? Promise.resolve(null)),
+      ? attachedClient.call("repair.retry", { target: "brain" })
+      : (daemon?.invokeRpc("repair.retry", { target: "brain" }) ??
+        Promise.reject(new Error("AstraDaemon is not running."))),
 });
 
 const { rebuildTrayMenu, createTray } = createTrayMenu({
