@@ -252,6 +252,12 @@ export type BrainEvent =
   | { type: "reply-end" }
   | { type: "mood"; mood: Mood }
   | { type: "activity"; label: string }
+  /**
+   * Her brain is still reading a long request, as one on the processor alone does for a minute or
+   * more before it writes anything: `progress` is the share read, 0 to 1. `label` null: the wait
+   * is over and her reply has begun. Never a step of the trail.
+   */
+  | { type: "waiting"; label: string | null; progress: number | null }
   | { type: "permission"; request: PermissionRequest }
   /** `allowed` is how the question really ended, whatever was pressed in the window. */
   | { type: "permission-resolved"; id: string; allowed: boolean }

@@ -40,6 +40,13 @@ import {
   verifyGpuPluginBeforeLoad,
 } from "./llamaRuntimeProvisioner.ts";
 import {
+  DEFAULT_STREAM_LIMITS,
+  readPromptProgress,
+  StreamDeadline,
+  type PromptReadProgress,
+  type StreamLimits,
+} from "./llamaStreamDeadline.ts";
+import {
   buildLlamaCpp10Args,
   estimateHybridKvCacheBreakdown,
   findCatalogEntry,
@@ -1616,7 +1623,14 @@ export interface ManagedLlamaServerBackendOptions {
   /** Optional explicit `llama-slots` cache directory (strictly outside sealed `dataDir`). */
   slotCacheDir?: string;
   startupTimeoutMs?: number;
+  /**
+   * Limit on a non-streamed request, and on a streamed chat step's wait for its first sign of life
+   * and between its tokens (default 60 s). A streamed step's prompt reading follows the server's
+   * progress instead; see `llamaStreamDeadline.ts`.
+   */
   requestTimeoutMs?: number;
+  /** Overrides for a streamed chat step's limits (tests and tuning). */
+  streamLimits?: Partial<StreamLimits>;
   idleUnloadMs?: number;
   /** GameWatch yield cooldown window in ms (default 4_000 ms, within 3–5 s). */
   yieldCooldownMs?: number;
@@ -2974,6 +2988,11 @@ export interface ManagedLlamaSessionPromptOptions extends ChatSessionPromptOptio
   preserveToolsOnWrapUp?: boolean;
   /** Telemetry hook invoked per step (context-fit stats + optional logprobs for conformal/probe hooks). */
   onStepTelemetry?: (telemetry: ManagedLlamaStepTelemetry) => void;
+  /**
+   * Called with each `prompt_progress` report while the server reads a step's request: on a
+   * processor-only server her first request takes a minute or more to read.
+   */
+  onPromptProgress?: (progress: PromptReadProgress) => void;
 }
 
 export interface ManagedLlamaMultimodalRequest {
@@ -4185,6 +4204,20 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     return resolved;
   }
 
+  /** A streamed chat step's limit (see `llamaStreamDeadline.ts`). */
+  private newStreamDeadline(): StreamDeadline {
+    const flat = Math.max(1_000, this.opts.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
+    return new StreamDeadline(
+      {
+        firstSignMs: flat,
+        quietMs: flat,
+        firmEndMs: Math.max(DEFAULT_STREAM_LIMITS.firmEndMs, flat),
+        ...this.opts.streamLimits,
+      },
+      this.now,
+    );
+  }
+
   /**
    * Sends a `/v1/chat/completions` request authenticated with the random bearer token,
    * pinning `id_slot` / `cache_prompt` for dual-slot isolation, honoring `enableThinking`
@@ -4201,11 +4234,15 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       slotId?: number;
       cachePrompt?: boolean;
       logitBias?: Record<string, number> | null;
+      /** A streamed step's progress-driven limit, in place of the flat request limit. */
+      deadline?: StreamDeadline;
     },
   ): Promise<Response> {
-    const timeoutSignal = AbortSignal.timeout(
-      Math.max(1_000, this.opts.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS),
-    );
+    const timeoutSignal =
+      requestOpts?.deadline?.signal ??
+      AbortSignal.timeout(
+        Math.max(1_000, this.opts.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS),
+      );
     const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
     const headers: Record<string, string> = {
       "content-type": "application/json",
@@ -4329,6 +4366,9 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       repeat_penalty: DEFAULT_LLAMA_REPEAT_PENALTY,
       repeat_last_n: DEFAULT_LLAMA_REPEAT_LAST_N,
       stream: true,
+      // A `prompt_progress` chunk per batch read: what the step's limit follows (see
+      // `llamaStreamDeadline.ts`). A server without it sends none, and the flat limits apply.
+      return_progress: true,
     };
     if (input.options.topP !== undefined) bodyPayload["top_p"] = input.options.topP;
     if (input.options.topK !== undefined) bodyPayload["top_k"] = input.options.topK;
@@ -4347,21 +4387,30 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       }
     }
 
-    const res = await this.postChatCompletion(
-      conn,
-      bodyPayload,
-      input.options.signal,
-      "text/event-stream",
-      {
-        enableThinking,
-        slotId: CHAT_SLOT_ID,
-        cachePrompt: true,
-        logitBias,
-      },
-    );
+    const deadline = this.newStreamDeadline();
+    let res: Response;
+    try {
+      res = await this.postChatCompletion(
+        conn,
+        bodyPayload,
+        input.options.signal,
+        "text/event-stream",
+        {
+          enableThinking,
+          slotId: CHAT_SLOT_ID,
+          cachePrompt: true,
+          logitBias,
+          deadline,
+        },
+      );
+    } catch (err) {
+      deadline.dispose();
+      throw err;
+    }
+    deadline.responded();
     const contentType = res.headers.get("content-type") ?? "";
     if (!res.body || contentType.includes("application/json")) {
-      const data = (await res.json()) as {
+      const data = (await res.json().finally(() => deadline.dispose())) as {
         choices?: {
           message?: {
             content?: string | null;
@@ -4433,6 +4482,8 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     let reasoningText = "";
     let inReasoningSegment = false;
     const toolAcc = new Map<number, { id: string; name: string; args: string }>();
+    /** When this step's reading began, for a server whose progress reports carry no time. */
+    let readStartedAt: number | null = null;
 
     const handleLine = (line: string): void => {
       const trimmed = line.trim();
@@ -4445,6 +4496,14 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       } catch {
         return;
       }
+      const progress = readPromptProgress(chunk["prompt_progress"], readStartedAt, this.now());
+      if (progress !== null) {
+        readStartedAt ??= this.now() - progress.elapsedMs;
+        deadline.promptProgress(progress);
+        input.options.onPromptProgress?.(progress);
+        return;
+      }
+      deadline.token();
       const choices = Array.isArray(chunk["choices"]) ? chunk["choices"] : [];
       const first = choices[0] as Record<string, unknown> | undefined;
       if (input.captureLogprobs) {
@@ -4562,6 +4621,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         input.options.onTextChunk?.(trailing);
       }
     } finally {
+      deadline.dispose();
       reader.releaseLock();
     }
 
