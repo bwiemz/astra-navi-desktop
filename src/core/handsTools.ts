@@ -124,6 +124,17 @@ function withoutRects(choices: readonly Control[]): Control[] {
   return choices.map(({ n, kind, name }) => ({ n, kind, name }));
 }
 
+/**
+ * I1: with words the helper lists hidden controls too, such as a closed menu's "Save". When a
+ * control that is showing has the name, the hidden ones are left out of the match, as the helper's
+ * own search prefers what is showing. When only hidden ones have it, they all stay and the helper
+ * decides. The numbers are kept, so they still stand for the helper's listing.
+ */
+function preferShowing(controls: readonly Control[], name: string): readonly Control[] {
+  const showing = controls.some((control) => !control.hidden && sameName(control.name, name));
+  return showing ? controls.filter((control) => !control.hidden) : controls;
+}
+
 /** Roughly where on the desktop a spot is, in words. */
 function whereabouts(spot: { x: number; y: number }): string {
   const row = spot.y < 0.34 ? "top" : spot.y > 0.66 ? "bottom" : "middle";
@@ -675,7 +686,10 @@ export function createHandsTools(
                   // list cannot hide the control.
                   const listed = await a11y.controls(where, pressing.name).catch(() => null);
                   if (listed && listed.controls.length > 0) {
-                    const matched = matchControlExact(listed.controls, pressing);
+                    const matched = matchControlExact(
+                      preferShowing(listed.controls, pressing.name),
+                      pressing,
+                    );
                     if (matched.kind === "ambiguous") {
                       listedChoices = new SeveralControls(matched.choices, matched.exact);
                       throw listedChoices;

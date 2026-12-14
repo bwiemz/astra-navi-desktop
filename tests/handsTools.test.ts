@@ -523,22 +523,64 @@ describe("pressing a control", () => {
       expect(audited).toEqual(["failed:asked"]);
     });
 
-    it("lists numbered choices when two controls match exactly", async () => {
+    it("lists numbered choices when two visible controls match exactly", async () => {
       const { operate, hands, state } = rig({ adapter: true });
       hands.controls.mockResolvedValue({
         window: "KCalc",
         controls: [
           { n: 1, kind: "button", name: "7" },
-          { n: 2, kind: "menu item", name: "7", hidden: true },
+          { n: 2, kind: "toggle button", name: "7" },
         ],
         more: 0,
         text: [],
       });
-      expect(await operate({ action: "press", window: "kate", name: "7" })).toMatch(
-        /^Several controls match "7"\. Say which by its number \(which\):\n1\. button "7"\n2\. menu item "7"/,
+      expect(await operate({ action: "press", window: "kate", name: "7" })).toBe(
+        'Several controls match "7". Say which by its number (which):\n1. button "7"\n2. toggle button "7"',
       );
       expect(hands.press).not.toHaveBeenCalled();
       expect(state.tainted).toBe(1);
+    });
+
+    it("I1: presses the visible control when a hidden one has the same name", async () => {
+      const { operate, hands } = rig({ adapter: true });
+      // With words the helper lists hidden controls too: a closed File menu's "Save".
+      hands.controls.mockResolvedValue({
+        window: "notes.txt",
+        controls: [
+          { n: 1, kind: "menu item", name: "Save", hidden: true },
+          { n: 2, kind: "button", name: "Save" },
+        ],
+        more: 0,
+        text: [],
+      });
+      hands.press.mockResolvedValue({ kind: "button", name: "Save" });
+      const reply = await operate({ action: "press", window: "kate", name: "Save" });
+      expect(reply).not.toMatch(/Several controls match/);
+      expect(reply).toBe(
+        'Pressed the button "Save" in org.kde.kate. Check what changed before the next step.',
+      );
+      expect(hands.press).toHaveBeenCalledWith(
+        { pid: 4242, title: "notes.txt — Kate" },
+        { name: "Save", which: undefined },
+      );
+    });
+
+    it("I1: leaves the choice to the helper when every control with the name is hidden", async () => {
+      const { operate, hands } = rig({ adapter: true });
+      hands.controls.mockResolvedValue({
+        window: "notes.txt",
+        controls: [
+          { n: 1, kind: "menu item", name: "Save", hidden: true },
+          { n: 2, kind: "menu item", name: "Save", hidden: true },
+          { n: 3, kind: "button", name: "Save as" },
+        ],
+        more: 0,
+        text: [],
+      });
+      expect(await operate({ action: "press", window: "kate", name: "Save" })).toBe(
+        'Several controls match "Save". Say which by its number (which):\n1. menu item "Save" (inside a menu)\n2. menu item "Save" (inside a menu)',
+      );
+      expect(hands.press).not.toHaveBeenCalled();
     });
   });
 
