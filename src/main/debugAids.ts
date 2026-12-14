@@ -3,6 +3,7 @@ import { app, type BaseWindow, type BrowserWindow } from "electron";
 import type { Brain } from "../core/brain.ts";
 import type { ConfigStore } from "../core/config.ts";
 import type { BrainEvent } from "../shared/ipc.ts";
+import { cropFor, type StageCropState } from "../shared/stageCrop.ts";
 import type { BrowserDeck } from "./browser.ts";
 
 /**
@@ -16,6 +17,8 @@ export interface DebugDeps {
   mainWindow(): BaseWindow | null;
   /** The stage's page, or null when it is gone. */
   mainContents(): Electron.WebContents | null;
+  /** The stage's crop, or null when it is gone. */
+  stageCrop(): StageCropState | null;
   settingsWindow(): BrowserWindow | null;
   brain(): Brain | null;
   browserDeck(): BrowserDeck | null;
@@ -24,6 +27,12 @@ export interface DebugDeps {
   audioBlocks(): number;
   sendToWindow(channel: string, payload?: unknown): void;
   openSettings(): void;
+}
+
+/** What a capture should cover: the crop the window shows, or the whole page in fill mode. */
+export function captureRect(crop: StageCropState | null): Electron.Rectangle | undefined {
+  if (!crop || crop.mode !== "crop") return undefined;
+  return cropFor(crop, crop.drawn);
 }
 
 /**
@@ -182,7 +191,8 @@ export function scheduleDebugAids(deps: DebugDeps): void {
       const mainWindow = deps.mainWindow();
       const mainContents = deps.mainContents();
       if (mainWindow && mainContents) {
-        await writeFile(target, (await mainContents.capturePage()).toPNG());
+        const shot = await mainContents.capturePage(captureRect(deps.stageCrop()));
+        await writeFile(target, shot.toPNG());
         console.log(
           "[debug] window:",
           JSON.stringify({

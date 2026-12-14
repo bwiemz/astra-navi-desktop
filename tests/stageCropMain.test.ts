@@ -135,6 +135,22 @@ describe("the rest of the crop wiring", () => {
     expect(body).not.toMatch(/\bawait\b|setTimeout|Promise/);
   });
 
+  it("dockWindowToEdge moves the crop in the same task when the dock changes her size", async () => {
+    const source = await main;
+    const at = source.indexOf("export function dockWindowToEdge(");
+    expect(at).toBeGreaterThan(-1);
+    const body = source.slice(at, source.indexOf("\n}\n", at));
+    const set = body.indexOf("mainWindow.setBounds({");
+    const show = body.indexOf(
+      "stage.showCrop({ width: placement.width, height: placement.height }, crop.drawn);",
+    );
+    expect(set).toBeGreaterThan(-1);
+    expect(show).toBeGreaterThan(set);
+    expect(body).toContain("placement.width !== crop.width || placement.height !== crop.height");
+    expect(body.indexOf("sendStageCrop();")).toBeGreaterThan(show);
+    expect(body).not.toMatch(/\bawait\b|setTimeout|Promise/);
+  });
+
   it("the settle path tells the page through sendStageCrop", async () => {
     expect(bodyOf(await main, "createWindow")).toContain("onCropChange: () => sendStageCrop(),");
   });

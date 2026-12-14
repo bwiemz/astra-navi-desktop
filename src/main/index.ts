@@ -806,7 +806,11 @@ function syncWindowPerching(): void {
       setStageBounds: (rect) => {
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.setBounds(rect, false);
-          // A restore rect can change her size: the crop follows in the same task.
+          // A restore rect can change her size: the crop follows in the same task. Main's `drawn`
+          // can be stale here: the page flips her drawn side while compact without telling main
+          // (both sides give the same compact crop). Her body stays put on the fixed page, but the
+          // box can sit off the window until the page's next layout request. The settle net,
+          // `dockWindowToEdge` and `resetWindowToPrimary` share this.
           const crop = stage?.cropState();
           if (stage && crop && (rect.width !== crop.width || rect.height !== crop.height)) {
             stage.showCrop({ width: rect.width, height: rect.height }, crop.drawn);
@@ -1199,6 +1203,13 @@ export function dockWindowToEdge(targetDisplayId: string | null, edge: DockEdge)
     width: placement.width,
     height: placement.height,
   });
+  // The dock can shrink her to fit the display: the crop follows in the same task. `drawn` is
+  // main's last-known side; see the note at the perch restore.
+  const crop = stage?.cropState();
+  if (stage && crop && (placement.width !== crop.width || placement.height !== crop.height)) {
+    stage.showCrop({ width: placement.width, height: placement.height }, crop.drawn);
+    sendStageCrop();
+  }
 }
 
 export function snapWindowToNearestEdge(thresholdPx = 36): DockEdge | null {
@@ -1216,8 +1227,8 @@ export function snapWindowToNearestEdge(thresholdPx = 36): DockEdge | null {
 }
 
 /**
- * `anchor` is the edge her body is drawn at (RB45): the window keeps its bottom-right corner, or
- * its top-right while her balloon opens below her at a work spot.
+ * `anchor` is the corner the window keeps (RB45): bottom-right, or top-right while her balloon
+ * opens below her at a work spot. `drawn` is the side her body is drawn at, which picks the crop.
  */
 function resizeWindow(
   layout: WindowLayout,
@@ -3860,6 +3871,7 @@ async function main(): Promise<void> {
     config,
     mainWindow: () => mainWindow,
     mainContents: stageContents,
+    stageCrop: () => stage?.cropState() ?? null,
     settingsWindow: () => settings.settingsWindow(),
     brain: () => daemon?.getBrain() ?? null,
     browserDeck: () => browserDeck,

@@ -725,7 +725,11 @@ export interface AichanBridge {
   send(text: string): void;
   interrupt(): void;
   answerPermission(id: string, decision: PermissionDecision): void;
-  /** `anchor`: the edge her body is drawn at, the corner kept as her window resizes (RB45). */
+  /**
+   * `anchor`: the corner the window keeps as it resizes, bottom-right or top-right while her
+   * balloon opens below her at a work spot (RB45). `drawn`: the side her body is drawn at, which
+   * picks the crop of the fixed page.
+   */
   setLayout(layout: WindowLayout, anchor?: StageAnchor, drawn?: StageDrawnSide): void;
   /** The most recent exchanges from earlier sessions, oldest first. Empty when none are kept. */
   history(): Promise<PastExchange[]>;

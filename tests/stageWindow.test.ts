@@ -34,6 +34,10 @@ class Emitter {
 class FakeContents extends Emitter {
   destroyed = false;
   closeCalls = 0;
+  focusCalls = 0;
+  focus(): void {
+    this.focusCalls += 1;
+  }
   isDestroyed(): boolean {
     return this.destroyed;
   }
@@ -259,6 +263,15 @@ describe("createStageWindow in crop mode", () => {
     expect(second.view().webContents.closeCalls).toBe(0);
   });
 
+  it("pushes a window focus into the page, once, unless the page is gone", () => {
+    const h = harness("crop");
+    h.win().emit("focus");
+    expect(h.view().webContents.focusCalls).toBe(1);
+    h.view().webContents.destroyed = true;
+    h.win().emit("focus");
+    expect(h.view().webContents.focusCalls).toBe(1);
+  });
+
   it("onceReadyToShow fires on the first did-finish-load only", () => {
     const h = harness("crop");
     const { stage } = h;
@@ -273,6 +286,12 @@ describe("createStageWindow in crop mode", () => {
 });
 
 describe("createStageWindow in fill mode", () => {
+  it("registers no focus forwarding (BrowserWindow does it itself)", () => {
+    const h = harness("fill");
+    h.browser().emit("focus");
+    expect(h.browser().webContents.focusCalls).toBe(0);
+  });
+
   it("is today's BrowserWindow, with no view", () => {
     const h = harness("fill");
     const { stage, options } = h;

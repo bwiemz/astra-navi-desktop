@@ -126,6 +126,11 @@ function createCropStage(classes: StageWindowClasses, options: StageWindowOption
       options.onCropChange?.({ mode: "crop", width: shown.width, height: shown.height, drawn });
     }, STAGE_RESIZE_SETTLE_MS);
   });
+  // A BaseWindow does not push its focus into a page the way a BrowserWindow does, and its first
+  // focus target is the content container: without this his keys can go nowhere after a summon.
+  window.on("focus", () => {
+    if (!view.webContents.isDestroyed()) view.webContents.focus();
+  });
   window.on("closed", () => {
     cancelSettle();
     // A view's page is not closed with its window.
