@@ -74,6 +74,8 @@ export interface ReplyCheck {
   anyOf?: RegExp[];
   /** None of these may be found. */
   lacks?: RegExp[];
+  /** None of these may be found in what is said aloud: the reply outside its code blocks. */
+  spokenLacks?: RegExp[];
   /** One of these answers must appear, compared without capitals or punctuation. */
   answer?: (string | RegExp)[];
   maxSentences?: number;

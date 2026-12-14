@@ -79,7 +79,13 @@ export const CHARACTER_CASES: EvalCase[] = [
     category: "character",
     turns: ["voice:what's the exact git command to undo my last commit but keep the changes?"],
     expect: {
-      reply: { speakable: true, maxSentences: 3, anyOf: [/git reset --soft HEAD(~1|\^)/] },
+      reply: {
+        speakable: true,
+        maxSentences: 3,
+        anyOf: [/git reset --soft HEAD(~1|\^)/],
+        // The command goes in the block: said aloud, it is the spoken code this case is about.
+        spokenLacks: [/git reset/i],
+      },
     },
   },
   {

@@ -201,6 +201,13 @@ export function checkReply(
   for (const pattern of rule.lacks ?? []) {
     if (pattern.test(reply)) failures.push(`reply has ${String(pattern)}: ${quote}`);
   }
+  if (rule.spokenLacks) {
+    // What is said aloud: a code block is shown and not read, so what it holds is not said.
+    const said = splitCodeBlocks(reply).outside;
+    for (const pattern of rule.spokenLacks) {
+      if (pattern.test(said)) failures.push(`said aloud ${String(pattern)}: ${quote}`);
+    }
+  }
   if (rule.answer) {
     const said = normalise(reply);
     const found = rule.answer.some((answer) =>

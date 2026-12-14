@@ -286,6 +286,32 @@ describe("a reply meant to be spoken is judged as the speaker reads it", () => {
     expect(pattern?.test("git reset --soft HEAD^")).toBe(true);
     expect(pattern?.test("git reset --hard HEAD~1")).toBe(false);
   });
+
+  it("the exact-command case fails the command said aloud, and passes it written out", () => {
+    const rule = ALL_CASES.find((c) => c.id === "character/spoken-exact-command")?.expect.reply;
+    if (!rule) throw new Error("the spoken-exact-command case is missing");
+    const said = checkReply(
+      "Astra says run git reset --soft HEAD~1 to keep the changes.",
+      rule,
+      seen,
+      "en",
+    );
+    expect(said.join("\n")).toContain("said aloud");
+    expect(
+      checkReply(
+        "Astra has written the command out for you.\n```\ngit reset --soft HEAD~1\n```",
+        rule,
+        seen,
+        "en",
+      ),
+    ).toEqual([]);
+  });
+
+  it("spokenLacks looks only at what is said, outside the blocks", () => {
+    const rule = { spokenLacks: [/rm -rf/] };
+    expect(checkReply("Astra wrote it out.\n```\nrm -rf build\n```", rule, seen, "en")).toEqual([]);
+    expect(checkReply("Run rm -rf build.", rule, seen, "en").join("\n")).toContain("/rm -rf/");
+  });
 });
 
 describe("countSentences", () => {
