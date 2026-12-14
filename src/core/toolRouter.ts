@@ -13,6 +13,7 @@ import {
 } from "./grammarGuard.ts";
 import { DIRECT_HAND_HINTS, DIRECT_HAND_TOOLS } from "./directHands.ts";
 import { TOOLS } from "./permissions.ts";
+import { RLM_HINTS } from "./rlmPythonRepl.ts";
 
 export { DIRECT_HAND_HINTS, DIRECT_HAND_TOOLS };
 
@@ -383,6 +384,7 @@ export const HINTS: Readonly<Record<string, Hint>> = {
     sayings: [],
   },
   ...DIRECT_HAND_HINTS,
+  ...RLM_HINTS,
 };
 
 const EXPLICIT_CALENDAR_RE = /\b(?:calendar|agenda)\b|カレンダー|予定表|日历|日程表/i;

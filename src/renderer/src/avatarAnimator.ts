@@ -16,6 +16,18 @@ import {
   type Vec3Tuple,
   type VrmaClip,
 } from "../../shared/vrma.ts";
+import {
+  Audio2Face3DAdapter,
+  StreamingCoSpeechGestureAdapter,
+  type NeuralAdapterEligibilityOptions,
+  type NeuralGestureEngineId,
+} from "./neuralFaceGestureAdapters.ts";
+import {
+  OculesicsGazeController,
+  type OculesicsConversationState,
+  type OculesicsGazeFrame,
+  type SharedAttentionGazeSignal,
+} from "./oculesicsGaze.ts";
 
 /**
  * Standalone Procedural Animation, Clip Crossfader & Damped-Spring Look-At Controller.
@@ -333,6 +345,12 @@ export interface AvatarFramePose {
   saccadeYawDeg: number;
   saccadePitchDeg: number;
   microBlendshapes: CompanionMicroBlendshapes;
+  /** Optional 60 FPS Oculesics frame when an `OculesicsGazeController` is attached. */
+  oculesics?: OculesicsGazeFrame;
+  /** True when idle-settled with zero active motion (`recommendedRenderHz === 0`). */
+  idleSettled?: boolean;
+  /** Recommended render rate (`60` active, `0` when settled idle). */
+  recommendedRenderHz?: 0 | 60;
 }
 
 export interface SpringChannel {
@@ -422,6 +440,10 @@ export class ProceduralAvatarController {
   private touchSquish: SpringChannel = { value: 0, velocity: 0 };
   private touchExpr: { name: string; weight: number; remainingSec: number } | null = null;
   private musicFrame: MusicReactiveFrame | null = null;
+  private oculesicsController: OculesicsGazeController | null = null;
+  private neuralFaceAdapter: Audio2Face3DAdapter | null = null;
+  private neuralGestureAdapter: StreamingCoSpeechGestureAdapter | null = null;
+  private speakingLevel = 0;
 
   private seatedTarget = 0;
   private seatedSpring: SpringChannel = { value: 0, velocity: 0 };
@@ -599,6 +621,69 @@ export class ProceduralAvatarController {
 
   getLastWinkSide(): "left" | "right" | null {
     return this.lastWinkSide;
+  }
+
+  /** Attaches (or detaches) the 60 FPS zero-GPU-overhead `OculesicsGazeController` (`H1.4c`). */
+  attachOculesics(controller: OculesicsGazeController | null): void {
+    this.oculesicsController = controller;
+    if (controller) {
+      controller.setReducedMotion(this.reducedMotion);
+    }
+  }
+
+  /** Convenience helper updating the attached `OculesicsGazeController` turn-taking state. */
+  setOculesicsState(state: OculesicsConversationState): void {
+    if (!this.oculesicsController) {
+      this.oculesicsController = new OculesicsGazeController({ reducedMotion: this.reducedMotion });
+    }
+    this.oculesicsController.setConversationState(state);
+  }
+
+  /** Feeds a strictly geometry-and-enum-only shared-attention glance target into attached oculesics. */
+  setSharedAttentionGaze(signal: SharedAttentionGazeSignal | null): void {
+    if (!this.oculesicsController) {
+      this.oculesicsController = new OculesicsGazeController({ reducedMotion: this.reducedMotion });
+    }
+    this.oculesicsController.setSharedAttentionTarget(signal);
+  }
+
+  /** Attaches optional `Audio2Face-3D v2.3.1` adapter (0-VRAM heuristic default when unopted). */
+  attachNeuralFaceAdapter(adapter: Audio2Face3DAdapter | null): void {
+    this.neuralFaceAdapter = adapter;
+  }
+
+  /** Lazily configures the opt-in `Audio2Face-3D v2.3.1` adapter (stays 0-VRAM heuristic until opted in). */
+  configureNeuralFaceAdapter(eligibility: NeuralAdapterEligibilityOptions): Audio2Face3DAdapter {
+    if (!this.neuralFaceAdapter) {
+      this.neuralFaceAdapter = new Audio2Face3DAdapter({ eligibility });
+    } else {
+      this.neuralFaceAdapter.updateEligibility(eligibility);
+    }
+    return this.neuralFaceAdapter;
+  }
+
+  /** Attaches optional `DiffSHEG`/`GestureLSM` upper-body co-speech gesture adapter. */
+  attachNeuralGestureAdapter(adapter: StreamingCoSpeechGestureAdapter | null): void {
+    this.neuralGestureAdapter = adapter;
+  }
+
+  /** Lazily configures the opt-in `DiffSHEG`/`GestureLSM` upper-body gesture adapter. */
+  configureNeuralGestureAdapter(
+    eligibility: NeuralAdapterEligibilityOptions,
+    engine?: NeuralGestureEngineId,
+  ): StreamingCoSpeechGestureAdapter {
+    if (!this.neuralGestureAdapter) {
+      this.neuralGestureAdapter = new StreamingCoSpeechGestureAdapter({ engine, eligibility });
+    } else {
+      if (engine) this.neuralGestureAdapter.setEngine(engine);
+      this.neuralGestureAdapter.updateEligibility(eligibility);
+    }
+    return this.neuralGestureAdapter;
+  }
+
+  /** Updates current vocal envelope (`[0, 1]`) for co-speech gesture amplitude scaling. */
+  setSpeakingLevel(level: number): void {
+    this.speakingLevel = clamp(Number.isFinite(level) ? level : 0, 0, 1);
   }
 
   step(rawDtSec: number): AvatarFramePose {
@@ -848,6 +933,57 @@ export class ProceduralAvatarController {
       }
     }
 
+    // Layer 60 FPS zero-GPU-overhead Oculesics (micro-saccades, asymmetric blinks, thinking aversion,
+    // turn-yield mutual gaze, shared-attention glancing, and 0 Hz idle settle detection).
+    let oculesicsFrame: OculesicsGazeFrame | undefined;
+    if (this.oculesicsController) {
+      oculesicsFrame = this.oculesicsController.step(dt);
+      boneRotations["leftEye"] = oculesicsFrame.leftEyeQuat;
+      boneRotations["rightEye"] = oculesicsFrame.rightEyeQuat;
+      boneRotations["head"] = mulQuat(
+        boneRotations["head"] ?? [0, 0, 0, 1],
+        oculesicsFrame.headDeltaQuat,
+      );
+      expressions["blinkLeft"] = Math.max(expressions["blinkLeft"] ?? 0, oculesicsFrame.blinkLeft);
+      expressions["blinkRight"] = Math.max(expressions["blinkRight"] ?? 0, oculesicsFrame.blinkRight);
+      if (oculesicsFrame.browLiftWeight > 0.005) {
+        expressions["browInnerUp"] = Math.max(
+          expressions["browInnerUp"] ?? 0,
+          oculesicsFrame.browLiftWeight,
+        );
+      }
+    }
+
+    // Layer opt-in Audio2Face-3D (or 0-VRAM heuristic visemes) morph targets
+    if (this.neuralFaceAdapter) {
+      const morphs = this.neuralFaceAdapter.sampleMorphTargets();
+      for (const [k, v] of Object.entries(morphs.vrm1)) {
+        if (v > 0.001) {
+          expressions[k] = Math.max(expressions[k] ?? 0, v);
+        }
+      }
+    }
+
+    // Layer opt-in DiffSHEG/GestureLSM (or 0-VRAM heuristic) upper-body co-speech bone deltas
+    if (this.neuralGestureAdapter) {
+      const upperPose = this.neuralGestureAdapter.step(dt, {
+        speakingLevel: this.speakingLevel,
+        seatedBlend,
+      });
+      for (const [bone, q] of Object.entries(upperPose.boneRotations)) {
+        if (!q) continue;
+        const base = boneRotations[bone];
+        boneRotations[bone] = base ? mulQuat(base, q) : q;
+      }
+    }
+
+    const idleSettled =
+      oculesicsFrame !== undefined
+        ? oculesicsFrame.idleSettled && !this.activeClip && !this.gestureKind && this.speakingLevel <= 0.01
+        : undefined;
+    const recommendedRenderHz: 0 | 60 | undefined =
+      idleSettled !== undefined ? (idleSettled ? 0 : 60) : undefined;
+
     return {
       clipActive: Boolean(this.activeClip),
       clipBlendWeight: Number(clipBlendWeight.toFixed(4)),
@@ -858,9 +994,19 @@ export class ProceduralAvatarController {
       headPitchDeg: Number(
         clamp(this.headPitch.value, -this.maxHeadPitchDeg, this.maxHeadPitchDeg).toFixed(2),
       ),
-      eyeYawDeg: Number(clamp(this.eyeYaw.value, -this.maxEyeYawDeg, this.maxEyeYawDeg).toFixed(2)),
+      eyeYawDeg: Number(
+        clamp(
+          oculesicsFrame ? oculesicsFrame.eyeYawDeg : this.eyeYaw.value,
+          -this.maxEyeYawDeg,
+          this.maxEyeYawDeg,
+        ).toFixed(2),
+      ),
       eyePitchDeg: Number(
-        clamp(this.eyePitch.value, -this.maxEyePitchDeg, this.maxEyePitchDeg).toFixed(2),
+        clamp(
+          oculesicsFrame ? oculesicsFrame.eyePitchDeg : this.eyePitch.value,
+          -this.maxEyePitchDeg,
+          this.maxEyePitchDeg,
+        ).toFixed(2),
       ),
       spineYawDeg: Number(
         clamp(this.spineYaw.value, -this.maxSpineYawDeg, this.maxSpineYawDeg).toFixed(2),
@@ -875,9 +1021,16 @@ export class ProceduralAvatarController {
       breathPhase,
       seatedBlend: Number(seatedBlend.toFixed(4)),
       edgePeekBlend: Number(edgePeekBlend.toFixed(4)),
-      saccadeYawDeg: Number(this.saccadeYaw.value.toFixed(2)),
-      saccadePitchDeg: Number(this.saccadePitch.value.toFixed(2)),
+      saccadeYawDeg: Number(
+        (oculesicsFrame ? oculesicsFrame.microSaccadeYawDeg : this.saccadeYaw.value).toFixed(2),
+      ),
+      saccadePitchDeg: Number(
+        (oculesicsFrame ? oculesicsFrame.microSaccadePitchDeg : this.saccadePitch.value).toFixed(2),
+      ),
       microBlendshapes: companionMod.microBlendshapes,
+      ...(oculesicsFrame ? { oculesics: oculesicsFrame } : {}),
+      ...(idleSettled !== undefined ? { idleSettled } : {}),
+      ...(recommendedRenderHz !== undefined ? { recommendedRenderHz } : {}),
     };
   }
 }

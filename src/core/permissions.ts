@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
@@ -309,6 +310,19 @@ export interface RequestSummary {
 /** The most text she may put on the clipboard: all of it has to fit in the question the user is shown. */
 export const MAX_CLIPBOARD_CHARS = 600;
 
+/** True iff Linux OS kernel bubblewrap confinement (`bwrap`) is available for RLM Python REPL. */
+export function hasRlmKernelSandbox(
+  platform: NodeJS.Platform = process.platform,
+  checkExists: (p: string) => boolean = existsSync,
+): boolean {
+  if (platform !== "linux") return false;
+  return (
+    checkExists("/usr/bin/bwrap") ||
+    checkExists("/bin/bwrap") ||
+    checkExists("/usr/local/bin/bwrap")
+  );
+}
+
 /** The tools the assistant has. Their names are what the model calls. */
 export const TOOLS = {
   runCommand: "run_command",
@@ -358,6 +372,7 @@ export const TOOLS = {
   ideContext: "ide_context",
   browserTab: "browser_tab",
   summarizeLecture: "summarize_lecture",
+  rlmPythonRepl: "rlm_python_repl",
 } as const;
 
 /**
@@ -377,6 +392,7 @@ export const LOCAL_ONLY_RESULT_TOOLS: ReadonlySet<string> = new Set([
   TOOLS.ideContext,
   TOOLS.browserTab,
   TOOLS.summarizeLecture,
+  TOOLS.rlmPythonRepl,
 ]);
 
 const ALWAYS_ALLOWED: ReadonlySet<string> = new Set([
@@ -417,6 +433,7 @@ const ONLY_LOOKS: ReadonlySet<string> = new Set([
   TOOLS.ideContext,
   TOOLS.browserTab,
   TOOLS.summarizeLecture,
+  TOOLS.rlmPythonRepl,
 ]);
 
 /** The standing order the user was asked about for a keep_watch call, by its arguments object. */
@@ -1477,6 +1494,62 @@ async function evaluateRuleVerdict(
       if (isNetworkPath(target)) return onAnotherMachine();
       if (isPrivatePath(target, effectiveContext)) {
         return { decision: "ask", sensitive: true, reason: SENSITIVE_REASON };
+      }
+      return { decision: "allow" };
+    }
+    case TOOLS.rlmPythonRepl: {
+      if (effectiveContext.locked === true) {
+        return {
+          decision: "ask",
+          sensitive: true,
+          rememberable: false,
+          reason: "The encrypted vault is locked; unlock before running the RLM Python REPL.",
+        };
+      }
+      if (effectiveContext.handsOff === true) {
+        return {
+          decision: "ask",
+          sensitive: true,
+          rememberable: false,
+          reason: '"Hands off the controls" is switched on; turn it off before running the RLM Python REPL.',
+        };
+      }
+      if (effectiveContext.away) {
+        return {
+          decision: "ask",
+          sensitive: false,
+          rememberable: false,
+          reason: AWAY_DEVICE_REASON,
+        };
+      }
+      if (!hasRlmKernelSandbox()) {
+        return {
+          decision: "ask",
+          sensitive: true,
+          rememberable: false,
+          reason:
+            "Linux bubblewrap (bwrap) OS kernel confinement is unavailable on this host; confirm before running the bounded subprocess RLM Python REPL.",
+        };
+      }
+      if (visualTainted) {
+        return {
+          decision: "ask",
+          sensitive: true,
+          rememberable: false,
+          reason: visualTaintReason(effectiveContext, "running the sandboxed RLM Python REPL"),
+        };
+      }
+      const rawFiles =
+        typeof input === "object" && input !== null && Array.isArray((input as Record<string, unknown>)["files"])
+          ? ((input as Record<string, unknown>)["files"] as unknown[])
+          : [];
+      for (const item of rawFiles) {
+        if (typeof item !== "string" || !item.trim()) continue;
+        const target = await resolvePath(item, effectiveContext);
+        if (isNetworkPath(target)) return onAnotherMachine();
+        if (isPrivatePath(target, effectiveContext)) {
+          return { decision: "ask", sensitive: true, rememberable: false, reason: SENSITIVE_REASON };
+        }
       }
       return { decision: "allow" };
     }

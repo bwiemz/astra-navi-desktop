@@ -30,18 +30,32 @@ afterEach(async () => {
 describe("Phase 3 Track 3 (A-6): OPT_IN_FACE_DETECTOR_PINS fail-closed & BYO local ONNX verification", () => {
   it("refuses remote download for every unverified placeholder pin without altering HUB_MODEL_PINS", () => {
     expect(Object.keys(HUB_MODEL_PINS)).toHaveLength(6);
+    // UltraFace RFB-320 is pinned to its verified MIT upstream release commit + SHA-256
+    const ultraface = OPT_IN_FACE_DETECTOR_PINS["ultraface-rfb-320"];
+    expect(ultraface.verifiedUpstreamPin).toBe(true);
+    expect(ultraface.license).toBe("MIT");
+    expect(ultraface.file.sha256).toBe(
+      "34cd7e60aeff28744c657de7a3dc64e872d506741de66987f3426f2b79f88017",
+    );
+    expect(isOptInFaceDetectorPinVerified("ultraface-rfb-320")).toBe(true);
+    expect(assertOptInFaceDetectorPinDownloadAllowed("ultraface-rfb-320").id).toBe(
+      "ultraface-rfb-320",
+    );
+
+    // Unverified placeholder pins still fail closed unconditionally
     for (const [id, pin] of Object.entries(OPT_IN_FACE_DETECTOR_PINS)) {
-      expect(pin.verifiedUpstreamPin).toBe(false);
       expect(pin.defaultEnabled).toBe(false);
       expect(pin.optInOnly).toBe(true);
       expect(pin.rendererWorkerOnly).toBe(true);
       expect(pin.ramOnly).toBe(true);
-      expect(isOptInFaceDetectorPinVerified(id as keyof typeof OPT_IN_FACE_DETECTOR_PINS)).toBe(
-        false,
-      );
-      expect(() =>
-        assertOptInFaceDetectorPinDownloadAllowed(id as keyof typeof OPT_IN_FACE_DETECTOR_PINS),
-      ).toThrow(/verifiedUpstreamPin=false/i);
+      if (!pin.verifiedUpstreamPin) {
+        expect(isOptInFaceDetectorPinVerified(id as keyof typeof OPT_IN_FACE_DETECTOR_PINS)).toBe(
+          false,
+        );
+        expect(() =>
+          assertOptInFaceDetectorPinDownloadAllowed(id as keyof typeof OPT_IN_FACE_DETECTOR_PINS),
+        ).toThrow(/verifiedUpstreamPin=false/i);
+      }
     }
   });
 
@@ -128,7 +142,7 @@ describe("Phase 3 Track 3 (A-6): OPT_IN_FACE_DETECTOR_PINS fail-closed & BYO loc
     if (!noConsent.ok) expect(noConsent.code).toBe("consent-required");
 
     // 2. Placeholder unverified catalog digest explicitly refused
-    const placeholderSha = OPT_IN_FACE_DETECTOR_PINS["ultraface-rfb-320"].file.sha256;
+    const placeholderSha = OPT_IN_FACE_DETECTOR_PINS["blazeface-short-range"].file.sha256;
     const placeholderAttempt = await loadVerifiedByoFaceDetectorOnnx({
       path: modelPath,
       expectedSha256: placeholderSha,
