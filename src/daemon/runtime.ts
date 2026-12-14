@@ -5155,16 +5155,19 @@ export class AstraDaemon {
       },
       "screenLock.set": (params) => {
         const locked = params["locked"] === true;
-        this.setP6Locked(locked);
-        this.osEventBus?.setScreenLocked(locked);
-        this.acousticEventLoop?.setScreenLocked?.(locked);
+        // What the bus holds, not the desktop's word alone: on Linux the bus reads the lock
+        // screen itself, and a desktop's "unlocked" on waking does not end a lock still up.
+        const held = this.osEventBus?.setScreenLocked(locked).screenLocked ?? locked;
+        // As the bus's own transitions do: her locked data keeps the lock on too.
+        this.setP6Locked(held || this.isLocked());
+        this.acousticEventLoop?.setScreenLocked?.(held);
         if (locked) {
           void this.cloudCascade
             .getManagedLlamaServer()
             ?.onPrivacyBoundary("screen-lock")
             .catch(() => undefined);
         }
-        return { ok: true, locked };
+        return { ok: true, locked: held };
       },
       "acoustic.status": () => this.getAcousticClassifierStatus(),
       "acoustic.setEnabled": async (params) => {
