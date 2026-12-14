@@ -339,6 +339,11 @@ function guardFetch(refused: string[]): () => void {
  * file is opened as the next start would open it, with the passphrase the harness gives its
  * daemons. With no daemon (Settings on its stores alone) nothing seals them, and they are the
  * plain file.
+ *
+ * Read it once a save is done (`config.whenSaved()`, or the page saying it saved), never in an
+ * `until` loop: each read holds the file open for a moment, Windows refuses a rename over an open
+ * file, and a read every 10 ms in the same process can outlast every try of the save's rename
+ * (measured on a Windows runner: 40% of renames refused while polled, none without the reader).
  */
 async function settingsOnDisk(
   dataDir: string,
