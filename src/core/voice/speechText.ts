@@ -391,6 +391,15 @@ export class SentenceSplitter {
     this.emittedFirstClause = false;
   }
 
+  /**
+   * Whether a fenced block is open: it has begun and not yet closed. A fence still waiting in the
+   * pending text (no sentence end after it yet) counts, so a closing fence is seen as closing.
+   */
+  get insideBlock(): boolean {
+    const waiting = this.pending.split("```").length - 1;
+    return waiting % 2 === 1 ? !this.insideCode : this.insideCode;
+  }
+
   /** Whether part of a sentence is still waiting for its end. */
   get holdsText(): boolean {
     return this.pending.trim() !== "";

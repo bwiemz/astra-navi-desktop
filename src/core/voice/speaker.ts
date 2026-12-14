@@ -15,6 +15,8 @@ import {
   DualLanguageSegmenter,
   parseProsodyScript,
   SentenceSplitter,
+  splitCodeBlocks,
+  WRITTEN_OUT_LINE,
   type DualLanguageConfig,
   type DualLanguageSubtitlePair,
 } from "./speechText.ts";
@@ -232,6 +234,12 @@ export class Speaker {
   /** The reply being spoken, for a discard to report; null when this reply is not spoken. */
   private currentReply: string | null = null;
   private replyEnded = false;
+  /** The id of the reply being spoken; unlike `currentReply` it survives a discard, for its one mark. */
+  private markId: string | null = null;
+  /** `onUnspoken` has already been told about the reply with `markId`. */
+  private marked = false;
+  /** What the reply has said so far, to tell whether it holds a fenced block. */
+  private replyText = "";
   private prosodyOverride: ProsodyHints = {};
   private activeUtterance: PlaybackTimelineEntry | null = null;
   private playbackTimeline: PlaybackTimelineEntry[] = [];
@@ -300,6 +308,9 @@ export class Speaker {
   /** A new reply begins; `reply` names it, or is null when this reply is not spoken. */
   beginReply(reply: string | null): void {
     this.currentReply = reply;
+    this.markId = reply;
+    this.marked = false;
+    this.replyText = "";
     this.replyEnded = false;
     this.cutShort = false;
   }
@@ -307,12 +318,39 @@ export class Speaker {
   /** The brain's reply is complete: no more of its text will come. */
   endReply(): void {
     this.replyEnded = true;
+    // A fenced block is shown and never read aloud, so a reply holding one is marked at its end.
+    if (this.currentReply !== null && splitCodeBlocks(this.replyText).blocks.length > 0) {
+      this.reportUnspoken();
+    }
+  }
+
+  /** Whether the reply was only a block, so nothing of it is read aloud and a fixed line is due. */
+  writtenLineDue(): boolean {
+    if (this.currentReply === null) return false;
+    const { outside, blocks } = splitCodeBlocks(this.replyText);
+    return blocks.length > 0 && !/[\p{L}\p{N}]/u.test(outside);
+  }
+
+  /**
+   * Queues the fixed "written out" line on the reply's own speech. Call it before `end()`. A fence
+   * the reply left open is closed first: the splitter drops fence-less text while inside one.
+   */
+  pushWrittenOutLine(): void {
+    this.push(this.splitter.insideBlock ? `\n\`\`\`\n${WRITTEN_OUT_LINE}` : ` ${WRITTEN_OUT_LINE}`);
+  }
+
+  /** Tells `onUnspoken` about this reply, once. */
+  private reportUnspoken(): void {
+    if (this.markId === null || this.marked) return;
+    this.marked = true;
+    this.options.onUnspoken?.(this.markId);
   }
 
   /** Adds streamed reply text (stripping `<think>...</think>` blocks before sentence splitting). */
   push(delta: string): void {
     const cleanDelta = this.thinkStripper.push(delta);
     if (!cleanDelta) return;
+    if (this.currentReply !== null) this.replyText += cleanDelta;
     if (this.dualSegmenter && this.options.dualLanguage?.enabled) {
       const pairs = this.dualSegmenter.push(cleanDelta);
       this.enqueueDualPairs(pairs, false);
@@ -439,9 +477,7 @@ export class Speaker {
    * so first, once for the reply.
    */
   discardRest(): void {
-    if (this.currentReply !== null && this.hasUnspokenText()) {
-      this.options.onUnspoken?.(this.currentReply);
-    }
+    if (this.currentReply !== null && this.hasUnspokenText()) this.reportUnspoken();
     this.currentReply = null;
     this.stop();
   }
