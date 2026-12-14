@@ -514,6 +514,7 @@ describe("the view main builds from repair.list", () => {
 /** Her in-process engine for the brain target: a reload can be held; her chosen brain stays broken. */
 class FakeEngine implements EngineForRepair {
   restingForGame = false;
+  downloadPaused = false;
   reloadGate: Promise<void> | null = null;
   repairReload(): Promise<void> {
     return this.reloadGate ?? Promise.resolve();

@@ -47,6 +47,11 @@ export interface RepairTarget {
   verifyTimeoutMs: number;
   inUse?(): boolean;
   voiceOrHearing?: boolean;
+  /**
+   * Why the part must not be repaired now, after a choice of his made during the job (a download
+   * he paused), or null. Read before each try: the job then ends as stopped, with no report.
+   */
+  standDown?(): string | null;
 }
 
 export type SupervisorOptions = {
@@ -673,6 +678,8 @@ export class RepairSupervisor {
           if (safe === null) return await finish("cancelled", null);
           if (safe) return await finish("cancelled", null, SAFE_MODE_NOTE);
           if (signal.aborted) return await finish("cancelled", null);
+          const why = target.standDown?.() ?? null;
+          if (why !== null) return await finish("cancelled", null, why);
           done += 1;
           const attempt = await this.attempt(target, job, base + done, step, signal, event, lease);
           if (attempt === "cancelled") return await finish("cancelled", null);

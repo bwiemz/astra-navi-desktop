@@ -519,6 +519,23 @@ describe("hints from her turns", () => {
     expect(sink.hints).toEqual([{ kind: "turn-error", errorClass: "load" }]);
   });
 
+  it("a download he paused under the turn sends nothing (I1)", async () => {
+    const sink = new RecordingSink();
+    const rig = await brainRig(() => undefined, { sink });
+    // His pause aborts the download's fetch inside the turn's load; the turn's own signal is not.
+    rig.engine.loadError = new DOMException("This operation was aborted", "AbortError");
+    await said(rig, HIS_WORDS);
+    expect(sink.hints).toEqual([]);
+  });
+
+  it("a brain he changed while it loaded sends nothing (I1)", async () => {
+    const sink = new RecordingSink();
+    const rig = await brainRig(() => undefined, { sink });
+    rig.engine.loadError = new Error("Loading was cancelled.");
+    await said(rig, HIS_WORDS);
+    expect(sink.hints).toEqual([]);
+  });
+
   it("her brain failing to load sends turn-error with its fixed class", async () => {
     const sink = new RecordingSink();
     const rig = await brainRig(() => undefined, { sink });
@@ -904,6 +921,7 @@ class RepairEngine implements EngineForRepair {
   works = false;
   override: ResolvedModel | null = null;
   restingForGame = false;
+  downloadPaused = false;
   repairReload(): Promise<void> {
     this.reloads += 1;
     return Promise.resolve();

@@ -12,6 +12,7 @@ export type EngineLike = Pick<
   | "setRepairOverride"
   | "smallerOnDisk"
   | "restingForGame"
+  | "downloadPaused"
 >;
 
 /** The managed llama-server, given only when he turned it on. */
@@ -41,6 +42,8 @@ export type BrainTargetDeps = {
 const VERIFY_TIMEOUT_MS = 60_000;
 const VERIFIED_WHAT = "it loaded and answered a short prompt";
 const REPLY_RUNNING = "A reply began during the check; the brain was left loaded.";
+/** Why a job ends, untried, when he pauses the brain's download during it. */
+const DOWNLOAD_PAUSED_NOTE = "The brain's download was paused, so nothing more was tried.";
 
 export function brainTarget(engine: EngineLike, deps: BrainTargetDeps): RepairTarget {
   const { managedServer } = deps;
@@ -81,7 +84,10 @@ export function brainTarget(engine: EngineLike, deps: BrainTargetDeps): RepairTa
   return {
     id: { kind: "brain" },
     probe(): Promise<ProbeResult> {
-      if (engine.restingForGame) return Promise.resolve({ state: "off" });
+      // A download he paused is his choice, never breakage (spec §5.1): a reload would resume it.
+      if (engine.restingForGame || (inProcess && engine.downloadPaused)) {
+        return Promise.resolve({ state: "off" });
+      }
       const errorClass = deps.lastTurnError();
       if (errorClass === null) return Promise.resolve({ state: "ok" });
       // An out-of-memory means the card is busy (a game, his editor), not that the brain is broken.
@@ -95,6 +101,8 @@ export function brainTarget(engine: EngineLike, deps: BrainTargetDeps): RepairTa
     verifyUsesGpu: true,
     verifyTimeoutMs: VERIFY_TIMEOUT_MS,
     inUse: () => deps.turnInFlight(),
+    // Paused during a job: every fix here would load, so the job ends rather than fail its tries.
+    standDown: () => (inProcess && engine.downloadPaused ? DOWNLOAD_PAUSED_NOTE : null),
   };
 }
 

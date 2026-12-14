@@ -123,6 +123,7 @@ const REPAIR_VERIFY_INSTRUCTIONS = "Answer with one word.";
 const REPAIR_VERIFY_PROMPT = "Say OK.";
 const REPAIR_VERIFY_MAX_TOKENS = 8;
 const REPAIR_REPLY_RUNNING = "A reply is running; the brain file was left alone.";
+const DOWNLOAD_PAUSED = "The brain's download is paused; only he resumes it.";
 
 export type EngineStatus =
   | {
@@ -3160,11 +3161,21 @@ export class LocalEngine {
   }
 
   /**
+   * True while he has paused her brain's download, until he resumes it or starts another. A
+   * repair never resumes it for him (an unload clears the mark, so the state counts too).
+   */
+  get downloadPaused(): boolean {
+    return this.downloadPausedByUser || this.dlState.state === "paused";
+  }
+
+  /**
    * For a repair: puts the model away and loads it again, downloading it if it is missing, and
    * starts no turn. It comes back without instructions of its own; the next turn gives them and
-   * reads the conversation kept meanwhile, without loading again.
+   * reads the conversation kept meanwhile, without loading again. Refused while he has paused
+   * the download: the load would start it again, and the unload would forget his pause.
    */
   async repairReload(): Promise<void> {
+    if (this.downloadPaused) throw new Error(DOWNLOAD_PAUSED);
     await this.unload();
     if (this.disposed) throw new Error("The engine has been shut down.");
     while (this.unloading) await this.unloading.catch(() => undefined);

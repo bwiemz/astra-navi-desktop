@@ -607,12 +607,19 @@ function callsInOrder(
 const SERVER_CONTEXT_OVERFLOW =
   /exceed_context_size_error|exceeds the available context size|context_length_exceeded|maximum context length/;
 
+/** The engine's words when his settings changed brains while one loaded (`engine.ts`). */
+const LOADING_CANCELLED = "Loading was cancelled.";
+
 /**
  * Whether a turn's error may be her brain failing, for self-repair. A conversation too long to
- * hold, a policy block and a refused model off this machine are not breakage.
+ * hold, a policy block and a refused model off this machine are not breakage. Nor is work stopped
+ * under the turn by a choice of his: a download he paused (its fetch aborts) or a brain he
+ * changed mid-load.
  */
 function mayBeHerBrain(error: unknown): boolean {
   return !(
+    (error instanceof Error && error.name === "AbortError") ||
+    (error instanceof Error && error.message === LOADING_CANCELLED) ||
     isContextOverflow(error) ||
     SERVER_CONTEXT_OVERFLOW.test(error instanceof Error ? error.message : String(error)) ||
     error instanceof DataRoutingPolicyViolationError ||

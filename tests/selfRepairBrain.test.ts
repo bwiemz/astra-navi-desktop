@@ -718,6 +718,7 @@ const SMALLER: ResolvedModel = { label: "Small", path: "/models/small.gguf", dow
 class FakeEngine implements EngineLike {
   calls: string[] = [];
   restingForGame = false;
+  downloadPaused = false;
   /**
    * Decides each verify from the override its reload was given. All pass unless a test says
    * otherwise.
@@ -815,6 +816,12 @@ describe("brainTarget", () => {
       engine.restingForGame = true;
       expect(await target(engine, { lastTurnError: "load" }).probe()).toEqual({ state: "off" });
       expect(await target(engine).probe()).toEqual({ state: "off" });
+    });
+
+    it("is off while he has paused the brain's download, whatever the last turn error", async () => {
+      const engine = new FakeEngine();
+      engine.downloadPaused = true;
+      expect(await target(engine, { lastTurnError: "load" }).probe()).toEqual({ state: "off" });
     });
 
     it("is busy, not broken, after an out-of-memory", async () => {
@@ -1124,6 +1131,73 @@ describe("the brain target under a supervisor", () => {
     // The reload that verified loaded his chosen brain, not the smaller one.
     expect(engine.reloadsWith).toEqual([null, null, SMALLER, null]);
     expect(engine.override).toBeNull();
+  });
+});
+
+describe("a download he paused (I1)", () => {
+  it("a job whose download he pauses ends stopped, untried and unreported, with no reload", async () => {
+    const { clock, sup } = supervisor();
+    const engine = new FakeEngine();
+    // The first reload fails as the paused download makes it fail; he paused it meanwhile.
+    engine.repairReload = () => {
+      engine.calls.push("reload");
+      engine.downloadPaused = true;
+      return Promise.reject(new Error("This operation was aborted"));
+    };
+    sup.addTarget(target(engine, { lastTurnError: "load" }));
+    const outcome = await settle(
+      clock,
+      sup.runJob("brain", { target: "brain", errorClass: "load" }, "turn-error"),
+    );
+    expect(outcome).toBe("cancelled");
+    const [job] = sup.state().jobs;
+    expect(job?.attempts.map((a) => a.fix)).toEqual(["reload"]);
+    expect(job?.detail).toMatch(/download was paused/);
+    expect(engine.calls.filter((c) => c === "reload")).toHaveLength(1);
+  });
+
+  it("pausing a download a turn started leaves it paused: no repair reload resumes it", async () => {
+    const { engine } = await makeEngine({ choice: "standard" });
+    let fetches = 0;
+    let fetched: () => void = () => undefined;
+    const downloading = new Promise<void>((resolve) => {
+      fetched = resolve;
+    });
+    vi.spyOn(globalThis, "fetch").mockImplementation((_input, init) => {
+      fetches += 1;
+      fetched();
+      const signal = init?.signal ?? undefined;
+      // A download that sends nothing until it is stopped.
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          signal?.addEventListener("abort", () =>
+            controller.error(new DOMException("This operation was aborted", "AbortError")),
+          );
+        },
+      });
+      return Promise.resolve(
+        new Response(body, { status: 200, headers: { "content-length": "1000" } }),
+      );
+    });
+    const turn = engine.session("Her instructions");
+    turn.catch(() => undefined);
+    await downloading;
+    expect(engine.downloadState().state).toBe("downloading");
+    engine.pauseDownload();
+    const error: unknown = await turn.then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect((error as Error).name).toBe("AbortError");
+    expect(engine.downloadPaused).toBe(true);
+
+    const t = brainTarget(engine, { lastTurnError: () => "load", turnInFlight: () => false });
+    expect(await t.probe()).toEqual({ state: "off" });
+    expect(t.standDown?.()).toMatch(/download was paused/);
+    await expect(engine.repairReload()).rejects.toThrow(/paused/);
+    // Still his pause, and no new download began.
+    expect(engine.downloadPaused).toBe(true);
+    expect(fetches).toBe(1);
   });
 });
 
