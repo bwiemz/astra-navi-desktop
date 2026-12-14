@@ -2706,6 +2706,14 @@ function forbiddenWhileLocked(
   return !classifyVoiceCommandOwnership(parsed).allowedWhenScreenLocked;
 }
 
+/** How every lock-screen refusal reply ends, live or dry run. */
+const LOCK_SCREEN_REFUSAL_END = " while the screen is locked.";
+
+/** Whether a fast reply is the refusal of a command not allowed on a locked screen. */
+export function isLockScreenRefusal(reply: string): boolean {
+  return reply.endsWith(LOCK_SCREEN_REFUSAL_END);
+}
+
 /**
  * How a refusal on the lock screen names the command: as an action ("Cannot unmute while ...")
  * and, for a dry-run preview, as a gerund ("Would refuse unmuting while ...").
@@ -2851,8 +2859,8 @@ async function runFastVoiceCommand(
     const executedAtMs = clock();
     const { action, gerund } = lockedRefusalWording(parsed);
     const reply = dryRun
-      ? `[Dry-run preview] Would refuse ${gerund} while the screen is locked.`
-      : `Cannot ${action} while the screen is locked.`;
+      ? `[Dry-run preview] Would refuse ${gerund}${LOCK_SCREEN_REFUSAL_END}`
+      : `Cannot ${action}${LOCK_SCREEN_REFUSAL_END}`;
     dispatchShortPhrase(reply, "stopped");
     return {
       matched: true,

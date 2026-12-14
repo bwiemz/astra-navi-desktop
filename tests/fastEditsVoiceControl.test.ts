@@ -21,7 +21,11 @@ import { AttachedDaemonClient } from "../src/daemon/attachedClient.ts";
 import type { DaemonIpcEvent } from "../src/daemon/ipcServer.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { createHearingTimeline, type HearingTimeline } from "../src/main/hearingTimeline.ts";
-import { createVoiceController, type VoiceControllerDeps } from "../src/main/voiceControl.ts";
+import {
+  createVoiceController,
+  forwardedCuePlayer,
+  type VoiceControllerDeps,
+} from "../src/main/voiceControl.ts";
 import type { VoiceEvent } from "../src/shared/ipc.ts";
 import { resetElectronBus, type IpcMainHandler } from "./helpers/electronStandIn.ts";
 import { testLimit } from "./helpers/testLimit.ts";
@@ -336,6 +340,124 @@ describe("embedded, the desktop voice reads her daemon's fast memory", () => {
   );
 });
 
+/** Words this desktop forwarded to her daemon, and what came back. */
+interface Forwarded {
+  text: string;
+  /** Everything the daemon streamed back for these words. */
+  events: DaemonIpcEvent[];
+  /** The cues this desktop played from that stream, as index.ts plays them. */
+  played: VoiceEvent[];
+  answer: Promise<{ reply: string }>;
+}
+
+interface AttachedDesktop {
+  voice: ListeningVoice;
+  daemon: AstraDaemon;
+  timers: FastVoiceTimerManager;
+  followUps: FastFollowUps;
+  /** Every model request her daemon made: a turn that reached her brain. */
+  modelRequests: string[];
+  forwarded: Forwarded[];
+  /** Locks or unlocks this PC, and tells her daemon as index.ts does while attached. */
+  setPcLocked(locked: boolean): Promise<void>;
+  /** The reply to the `index`-th forwarded utterance. */
+  answerTo(index: number): Promise<string>;
+}
+
+/**
+ * A desktop attached to her daemon, which runs on its own loopback socket in a temp home. The
+ * desktop holds no memory (index.ts: `daemon` is null while attached), and its `onSpokenSend`
+ * forwards his words through the real attached client, playing the streamed cues with the
+ * player index.ts uses. It has no hands-off hook of its own, so "hands off" is forwarded too.
+ */
+async function attachedDesktop(): Promise<AttachedDesktop> {
+  const root = await tempDir("astra-fast-edits-attached-");
+  const prevDataDir = process.env["ASTRA_NAVI_DATA_DIR"];
+  process.env["ASTRA_NAVI_DATA_DIR"] = join(root, "data");
+  cleanups.push(() => {
+    if (prevDataDir === undefined) Reflect.deleteProperty(process.env, "ASTRA_NAVI_DATA_DIR");
+    else process.env["ASTRA_NAVI_DATA_DIR"] = prevDataDir;
+  });
+  const socketPath = join(root, "daemon.sock");
+  const tokenFile = join(root, "daemon.token");
+  const modelRequests: string[] = [];
+  const daemon = new AstraDaemon({
+    dataDirOverride: join(root, "data"),
+    workspaceDirOverride: join(root, "workspace"),
+    cacheDirOverride: join(root, "cache"),
+    socketPath,
+    tokenFile,
+    skipBackgroundTimers: true,
+    encryptionPassphrase: "fast-edits-voice-test-passphrase",
+    // A model request would be a turn that reached her brain; none should.
+    fetchImpl: async (_input, init) => {
+      modelRequests.push(typeof init?.body === "string" ? init.body : "");
+      return new Response("no model in this test", { status: 503 });
+    },
+  });
+  // Stopping the daemon flushes its voice timers before the temp home goes.
+  cleanups.push(() => daemon.stop());
+  await daemon.start();
+  const timers = daemon.getFastVoiceTimers();
+  const followUps = daemon.getFastFollowUps();
+  if (!timers || !followUps) throw new Error("expected the daemon's timers and fast memory");
+
+  // The desktop's own client, as index.ts attaches it.
+  const attached = new AttachedDaemonClient({ socketPath, tokenFile });
+  cleanups.push(() => attached.detach());
+  await attached.connectAndVerify();
+  let pcLocked = false;
+  const forwarded: Forwarded[] = [];
+  const voice = await listeningVoice({
+    brain: () => null,
+    isAttachedToDaemon: () => true,
+    fastVoiceTimers: () => null,
+    fastFollowUps: () => null,
+    isScreenLocked: () => pcLocked,
+    // As index.ts sends his spoken words to the daemon while attached.
+    onSpokenSend: (text, options) => {
+      const events: DaemonIpcEvent[] = [];
+      const played: VoiceEvent[] = [];
+      const playCue = forwardedCuePlayer(
+        () => pcLocked,
+        (cue) => played.push(cue),
+      );
+      const answer = attached.sendChat(
+        { text, spoken: options.spoken, ...(options.dryRun ? { dryRun: true } : {}) },
+        (ev) => {
+          events.push(ev);
+          playCue(ev);
+        },
+      );
+      answer.catch(() => undefined);
+      forwarded.push({ text, events, played, answer });
+    },
+  });
+  return {
+    voice,
+    daemon,
+    timers,
+    followUps,
+    modelRequests,
+    forwarded,
+    setPcLocked: async (locked) => {
+      pcLocked = locked;
+      await attached.call("screenLock.set", { locked });
+    },
+    answerTo: async (index) => {
+      const sent = forwarded[index];
+      if (!sent) throw new Error(`expected utterance ${index} to reach the daemon`);
+      return (await sent.answer).reply;
+    },
+  };
+}
+
+/** The earcons a forwarded utterance's stream carried, in order. */
+const streamedEarcons = (sent: Forwarded | undefined): (string | undefined)[] =>
+  (sent?.events ?? [])
+    .filter((ev) => ev.event === "voice.audio")
+    .map((ev) => (ev.params as { earcon?: string }).earcon);
+
 describe("attached, the desktop holds no fast memory: her daemon reads its own", () => {
   it(
     "attached: the PC holds no memory and forwards the words",
@@ -362,82 +484,21 @@ describe("attached, the desktop holds no fast memory: her daemon reads its own",
   );
 
   it(
-    "attached and locked: the PC forwards a bound edit, and the daemon it told of the lock refuses it",
+    "attached and locked: the PC forwards a bound edit, the daemon refuses it, and the PC plays no sound",
     async () => {
-      const root = await tempDir("astra-fast-edits-attached-");
-      const prevDataDir = process.env["ASTRA_NAVI_DATA_DIR"];
-      process.env["ASTRA_NAVI_DATA_DIR"] = join(root, "data");
-      cleanups.push(() => {
-        if (prevDataDir === undefined) Reflect.deleteProperty(process.env, "ASTRA_NAVI_DATA_DIR");
-        else process.env["ASTRA_NAVI_DATA_DIR"] = prevDataDir;
-      });
-      const socketPath = join(root, "daemon.sock");
-      const tokenFile = join(root, "daemon.token");
-      const modelRequests: string[] = [];
-      const daemon = new AstraDaemon({
-        dataDirOverride: join(root, "data"),
-        workspaceDirOverride: join(root, "workspace"),
-        cacheDirOverride: join(root, "cache"),
-        socketPath,
-        tokenFile,
-        skipBackgroundTimers: true,
-        encryptionPassphrase: "fast-edits-voice-test-passphrase",
-        // A model request would be a turn that reached her brain; none should.
-        fetchImpl: async (_input, init) => {
-          modelRequests.push(typeof init?.body === "string" ? init.body : "");
-          return new Response("no model in this test", { status: 503 });
-        },
-      });
-      // Stopping the daemon flushes its voice timers before the temp home goes.
-      cleanups.push(() => daemon.stop());
-      await daemon.start();
-      const timers = daemon.getFastVoiceTimers();
-      const followUps = daemon.getFastFollowUps();
-      if (!timers || !followUps) throw new Error("expected the daemon's timers and fast memory");
+      const d = await attachedDesktop();
+      const { voice: v, timers, followUps, forwarded } = d;
 
-      // The desktop's own client, as index.ts attaches it.
-      const attached = new AttachedDaemonClient({ socketPath, tokenFile });
-      cleanups.push(() => attached.detach());
-      await attached.connectAndVerify();
-      let pcLocked = false;
-      const forwarded: {
-        text: string;
-        events: DaemonIpcEvent[];
-        answer: Promise<{ reply: string }>;
-      }[] = [];
-      const v = await listeningVoice({
-        brain: () => null,
-        isAttachedToDaemon: () => true,
-        fastVoiceTimers: () => null,
-        fastFollowUps: () => null,
-        isScreenLocked: () => pcLocked,
-        // As index.ts sends his spoken words to the daemon while attached.
-        onSpokenSend: (text, options) => {
-          const events: DaemonIpcEvent[] = [];
-          const answer = attached.sendChat(
-            { text, spoken: options.spoken, ...(options.dryRun ? { dryRun: true } : {}) },
-            (ev) => events.push(ev),
-          );
-          answer.catch(() => undefined);
-          forwarded.push({ text, events, answer });
-        },
-      });
-      const answerTo = async (index: number): Promise<string> => {
-        const sent = forwarded[index];
-        if (!sent) throw new Error(`expected utterance ${index} to reach the daemon`);
-        return (await sent.answer).reply;
-      };
-
-      // The set is the daemon's to carry out: the desktop forwards it.
+      // The set is the daemon's to carry out: the desktop forwards it, and plays its cue.
       expect(await v.say(SET_PASTA)).toEqual({ type: "heard", text: SET_PASTA });
-      await answerTo(0);
+      await d.answerTo(0);
       const [pasta] = timers.listActive();
       if (!pasta) throw new Error(`expected "${SET_PASTA}" to set a timer`);
       expect(followUps.binding()?.timerId).toBe(pasta.id);
+      expect(streamedEarcons(forwarded[0])).toEqual(["timer_set"]);
+      expect(forwarded[0]?.played).toHaveLength(1);
 
-      // The PC locks, and tells her daemon so, as index.ts does on lock while attached.
-      pcLocked = true;
-      await attached.call("screenLock.set", { locked: true });
+      await d.setPcLocked(true);
 
       // The explicit change is swallowed at the PC, silently: it never reaches the daemon.
       expect(await v.say(EXPLICIT_FIFTEEN)).toEqual({
@@ -447,34 +508,60 @@ describe("attached, the desktop holds no fast memory: her daemon reads its own",
       });
       expect(forwarded).toHaveLength(1);
 
-      // The PC cannot read the bound form, so it forwards it; the daemon refuses it for the lock.
+      // The PC cannot read the bound form, so it forwards it; the daemon refuses it for the lock,
+      // and the PC plays nothing of that refusal (R12): no sound, as for the explicit form.
       expect(await v.say(FIFTEEN)).toEqual({ type: "heard", text: FIFTEEN });
       expect(forwarded[1]?.text).toBe(FIFTEEN);
-      expect(await answerTo(1)).toBe(LOCKED);
-      const streamed = forwarded[1]?.events ?? [];
+      expect(await d.answerTo(1)).toBe(LOCKED);
+      expect(streamedEarcons(forwarded[1])).toEqual(["stopped"]);
       expect(
-        streamed
-          .filter((ev) => ev.event === "voice.audio")
-          .map((ev) => (ev.params as { earcon?: string }).earcon),
-      ).toEqual(["stopped"]);
-      expect(streamed.filter((ev) => ev.event === "text").map((ev) => ev.params)).toEqual([
-        { delta: LOCKED },
-      ]);
+        forwarded[1]?.events.filter((ev) => ev.event === "text").map((ev) => ev.params),
+      ).toEqual([{ delta: LOCKED }]);
+      expect(forwarded[1]?.played).toEqual([]);
       expect(timers.listActive().map((t) => [t.id, t.durationMs])).toEqual([
         [pasta.id, 10 * MINUTE],
       ]);
       expect(followUps.binding()?.timerId).toBe(pasta.id);
-      expect(modelRequests).toEqual([]);
+      expect(d.modelRequests).toEqual([]);
 
-      // Unlocked, the same words carry out: the lock was the only reason.
-      pcLocked = false;
-      await attached.call("screenLock.set", { locked: false });
+      // Unlocked, the same words carry out, with their cue: the lock was the only reason.
+      await d.setPcLocked(false);
       expect(await v.say(FIFTEEN)).toEqual({ type: "heard", text: FIFTEEN });
-      expect(await answerTo(2)).toBe(CHANGED_TO_15);
+      expect(await d.answerTo(2)).toBe(CHANGED_TO_15);
+      expect(forwarded[2]?.played).toHaveLength(1);
       expect(timers.listActive().map((t) => [t.id, t.durationMs])).toEqual([
         [pasta.id, 15 * MINUTE],
       ]);
-      expect(modelRequests).toEqual([]);
+      expect(d.modelRequests).toEqual([]);
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "attached and locked: a forwarded command allowed on a locked screen still plays its cue, the same one",
+    async () => {
+      const d = await attachedDesktop();
+      await d.setPcLocked(true);
+
+      // "Hands off" is allowed on a locked screen. This desktop has no hands-off hook of its
+      // own, so the daemon carries it out, with the "stopped" cue its lock refusal also uses.
+      expect(await d.voice.say("hands off")).toEqual({ type: "heard", text: "hands off" });
+      expect(await d.answerTo(0)).toBe("Hands-off mode enabled.");
+      expect(d.daemon.getConfigStore().value.handsOff).toBe(true);
+      const [sent] = d.forwarded;
+      expect(streamedEarcons(sent)).toEqual(["stopped"]);
+      // Played once its reply showed it was no refusal, decoded as index.ts always did.
+      const audio = sent?.events.find((ev) => ev.event === "voice.audio")?.params as
+        { pcm16le: string; sampleRate: number } | undefined;
+      if (!audio) throw new Error("expected the daemon to stream the cue");
+      expect(sent?.played).toEqual([
+        expect.objectContaining({ type: "audio", sampleRate: audio.sampleRate, isFiller: true }),
+      ]);
+      const [cue] = sent?.played ?? [];
+      expect(cue?.type === "audio" ? cue.samples.length : -1).toBe(
+        Buffer.from(audio.pcm16le, "base64").byteLength / 2,
+      );
+      expect(d.modelRequests).toEqual([]);
     },
     testLimit(30_000),
   );

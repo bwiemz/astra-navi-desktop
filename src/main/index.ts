@@ -180,7 +180,7 @@ import { createSettingsController } from "./settingsIpc.ts";
 import { programShown } from "./shown.ts";
 import { createTrayMenu } from "./tray.ts";
 import { createHearingTimeline } from "./hearingTimeline.ts";
-import { createVoiceController } from "./voiceControl.ts";
+import { createVoiceController, forwardedCuePlayer } from "./voiceControl.ts";
 import { createVoiceHoldDeps } from "./voiceHoldWiring.ts";
 import {
   applyGpuCompositingEscapeHatch,
@@ -1543,25 +1543,11 @@ const voice = createVoiceController({
             ? { vocalToneConfidence: opts.vocalToneConfidence }
             : {}),
         },
-        (ev) => {
-          if (ev.event === "voice.audio" && ev.params && typeof ev.params === "object") {
-            const p = ev.params as { pcm16le?: unknown; sampleRate?: unknown };
-            if (typeof p.pcm16le === "string" && typeof p.sampleRate === "number") {
-              const buf = Buffer.from(p.pcm16le, "base64");
-              const samples = new Float32Array(Math.floor(buf.byteLength / 2));
-              for (let i = 0; i < samples.length; i += 1) {
-                samples[i] = buf.readInt16LE(i * 2) / 32768;
-              }
-              voice.sendVoice({
-                type: "audio",
-                samples,
-                sampleRate: p.sampleRate,
-                cues: [],
-                isFiller: true,
-              });
-            }
-          }
-        },
+        // Her cues for these words, but no sound for her lock-screen refusal while locked.
+        forwardedCuePlayer(
+          () => screenLocked,
+          (cue) => voice.sendVoice(cue),
+        ),
       )
       .catch((error: unknown) => {
         console.warn("[attached-daemon] spoken chat.send failed:", error);

@@ -7,6 +7,7 @@ import type { CompanionStateData } from "../core/companionState.ts";
 import type { Config, ConfigStore } from "../core/config.ts";
 import {
   classifyVoiceCommandOwnership,
+  isLockScreenRefusal,
   parseFastVoiceCommand,
   tryHandleFastVoiceCommand,
   warmFastVoiceEarcons,
@@ -550,6 +551,54 @@ export function toSamples(value: unknown): Float32Array | null {
     return new Float32Array(value.slice().buffer);
   }
   return null;
+}
+
+/** One event of the stream her daemon answers forwarded words with, as the attached client gives it. */
+export interface ForwardedStreamEvent {
+  event: string;
+  params: unknown;
+}
+
+/**
+ * Plays the fast-path cues her daemon streams back for words this desktop forwarded to it, with one
+ * exception. While this PC is locked, the "stopped" cue that comes with the daemon's lock-screen
+ * refusal is dropped: the PC swallows the explicit form of such a command without a sound, and a
+ * follow-up it cannot read ("make that fifteen") must not make one either. The refusal's reply
+ * follows its cue on the stream, so while locked a "stopped" cue waits for that reply. "Hands
+ * off", allowed on a locked screen, has the same cue. Every other cue, and every cue while
+ * unlocked, plays at once.
+ */
+export function forwardedCuePlayer(
+  isScreenLocked: () => boolean,
+  play: (cue: VoiceEvent) => void,
+): (ev: ForwardedStreamEvent) => void {
+  let held: VoiceEvent | null = null;
+  return (ev) => {
+    if (ev.event === "text") {
+      const cue = held;
+      held = null;
+      const delta = (ev.params as { delta?: unknown } | null)?.delta;
+      if (cue && !(typeof delta === "string" && isLockScreenRefusal(delta))) play(cue);
+      return;
+    }
+    if (ev.event !== "voice.audio" || !ev.params || typeof ev.params !== "object") return;
+    const p = ev.params as { pcm16le?: unknown; sampleRate?: unknown; earcon?: unknown };
+    if (typeof p.pcm16le !== "string" || typeof p.sampleRate !== "number") return;
+    const buf = Buffer.from(p.pcm16le, "base64");
+    const samples = new Float32Array(Math.floor(buf.byteLength / 2));
+    for (let i = 0; i < samples.length; i += 1) {
+      samples[i] = buf.readInt16LE(i * 2) / 32768;
+    }
+    const cue: VoiceEvent = {
+      type: "audio",
+      samples,
+      sampleRate: p.sampleRate,
+      cues: [],
+      isFiller: true,
+    };
+    if (p.earcon === "stopped" && isScreenLocked()) held = cue;
+    else play(cue);
+  };
 }
 
 export interface VoiceControllerDeps {
