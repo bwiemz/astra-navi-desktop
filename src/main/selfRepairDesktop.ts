@@ -6,7 +6,8 @@
  */
 import { z } from "zod";
 import { HOLD_CAP_MS } from "../core/interruptionHold.ts";
-import { createRealClock, type RepairClock } from "../core/selfRepair/clock.ts";
+import { createRealClock, realClock, type RepairClock } from "../core/selfRepair/clock.ts";
+import { withRepairDeadline } from "../core/selfRepair/deadline.ts";
 import type { JournalRecord, RepairJob } from "../core/selfRepair/journal.ts";
 import { targetKey } from "../core/selfRepair/labels.ts";
 import { jobLabel, plainReport } from "../core/selfRepair/report.ts";
@@ -65,7 +66,13 @@ const pastJobSchema = z.object({
 });
 const listedSchema = z.object({ jobs: z.array(z.unknown()) });
 
-function rpcLink(call: RpcCall): DaemonRepairLink {
+/**
+ * Every call has a deadline (`withRepairDeadline`): her IPC client waits for an answer as long as
+ * its connection lasts, and one that never comes would hold up this host's settings match, its
+ * gates and its records for good. A late call fails like a dropped link, which the host survives.
+ */
+function rpcLink(raw: RpcCall, clock: RepairClock): DaemonRepairLink {
+  const call: RpcCall = (method, params) => withRepairDeadline(method, raw(method, params), clock);
   return {
     record: async (record) => {
       await call("repair.record", { record });
@@ -90,17 +97,23 @@ function rpcLink(call: RpcCall): DaemonRepairLink {
 }
 
 /** The daemon in this process: its self-repair RPC handlers, called directly. */
-export function embeddedLink(daemon: {
-  invokeRpc(method: string, params?: Record<string, unknown>): Promise<unknown>;
-}): DaemonRepairLink {
-  return rpcLink((method, params) => daemon.invokeRpc(method, params));
+export function embeddedLink(
+  daemon: {
+    invokeRpc(method: string, params?: Record<string, unknown>): Promise<unknown>;
+  },
+  clock: RepairClock = realClock,
+): DaemonRepairLink {
+  return rpcLink((method, params) => daemon.invokeRpc(method, params), clock);
 }
 
 /** The background daemon the app attached to, over its socket. */
-export function attachedLink(client: {
-  call(method: string, params?: Record<string, unknown>): Promise<unknown>;
-}): DaemonRepairLink {
-  return rpcLink((method, params) => client.call(method, params));
+export function attachedLink(
+  client: {
+    call(method: string, params?: Record<string, unknown>): Promise<unknown>;
+  },
+  clock: RepairClock = realClock,
+): DaemonRepairLink {
+  return rpcLink((method, params) => client.call(method, params), clock);
 }
 
 /** The main window's end-of-session event (Windows only; elsewhere it never comes). */

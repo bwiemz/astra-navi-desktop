@@ -44,6 +44,12 @@ import {
 } from "../core/replay.ts";
 import { isInside } from "../core/riskRules.ts";
 import { auditSecurityRules } from "../core/ruleAudit.ts";
+import { realClock, type RepairClock } from "../core/selfRepair/clock.ts";
+import {
+  REPAIR_GLANCE_MS,
+  RepairCallLate,
+  withRepairDeadline,
+} from "../core/selfRepair/deadline.ts";
 import type { RepairJob } from "../core/selfRepair/journal.ts";
 import {
   attemptLines,
@@ -362,12 +368,42 @@ export function repairNotice(raw: unknown, jobId: string): string | null {
   return plainReport(job, job.label, list.maxAttempts);
 }
 
+/** The attached desktop's notice for a repair that needs him, when her repair log can't be read. */
+export const REPAIR_NOTICE_UNREAD =
+  "One of her repairs needs you, but her repair log couldn't be read just now. See it in the Workbench's Repair log, or run astra repairs.";
+
+/**
+ * Attached, the desktop is the one to tell him that a job gave up or needs a code fix: the notice
+ * from her repair log (`repairNotice`), read within its deadline. A log that fails or does not
+ * answer in time still tells him, in fixed words, rather than nothing.
+ */
+export async function attachedRepairNotice(
+  list: () => Promise<unknown>,
+  jobId: string,
+  clock: RepairClock = realClock,
+): Promise<string | null> {
+  let raw: unknown;
+  try {
+    raw = await withRepairDeadline("repair.list", list(), clock);
+  } catch {
+    return REPAIR_NOTICE_UNREAD;
+  }
+  return repairNotice(raw, jobId);
+}
+
 /** G23: the card's Retry did not reach her daemon, or it refused. Fixed words, no paths. */
 export const BRAIN_RETRY_FAILED =
   "Her brain's server couldn't be tried again just now. Try again, or run astra repair retry brain.";
 
+/**
+ * Her daemon did not answer the card's Retry within `REPAIR_RETRY_DEADLINE_MS`. It may still be
+ * doing it, so this says it is not known, and where he will see what came of it.
+ */
+export const BRAIN_RETRY_LATE =
+  "Her daemon didn't answer within a minute, so it isn't known whether her brain's server was tried again. The Repair log will show it.";
+
 /** How long a snapshot waits for her repair log before its card says it is unavailable (Minor 3). */
-export const REPAIR_LOG_WAIT_MS = 2_500;
+export const REPAIR_LOG_WAIT_MS = REPAIR_GLANCE_MS;
 const LATE = Symbol("late");
 
 /**
@@ -426,6 +462,8 @@ export interface MissionControlDeps extends MissionControlSnapshotDeps {
   repairList?(): Promise<unknown>;
   /** G23: `repair.retry` of her brain, the card's Retry: her replies go back to her server. */
   retryBrainRepair?(): Promise<unknown>;
+  /** The clock the Retry's deadline runs on (tests pin it). */
+  repairClock?: RepairClock;
   runTask?: WorkspaceWorkflowRuntimeRef["runTask"];
   /** External sender-authorization guard provided by the single Workbench window controller. */
   isAuthorizedSender?(event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent): boolean;
@@ -1117,9 +1155,13 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
         const retry = deps.retryBrainRepair;
         if (!retry) return { ok: false, message: "Self-repair is not available." };
         try {
-          await retry();
+          await withRepairDeadline("repair.retry", retry(), deps.repairClock ?? realClock);
           return { ok: true, message: "Trying her brain's server again." };
         } catch (error) {
+          if (error instanceof RepairCallLate) {
+            console.warn("[repairs] her daemon did not answer the card's Retry:", error.message);
+            return { ok: false, message: BRAIN_RETRY_LATE };
+          }
           // Fixed words on the card: an error can name a file, and the card shows no paths.
           console.warn("[repairs] her brain's server was not tried again:", error);
           return { ok: false, message: BRAIN_RETRY_FAILED };

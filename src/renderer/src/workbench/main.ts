@@ -5,6 +5,7 @@ import type {
   PolicyComposerSnapshot,
   TurnXraySnapshot,
 } from "../../../shared/studioTools.ts";
+import { BRAIN_RETRY_WAITING } from "../../../shared/repairEvents.ts";
 import type { Wave2Snapshot } from "../../../shared/wave2Control.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../../../shared/workbench.ts";
 import { renderMemoryPanel } from "../mission-control/memory.ts";
@@ -98,6 +99,8 @@ let repairsChanged = false;
 const repairActions = {
   onRetryBrainServer: (): void => {
     void (async () => {
+      // Until main answers, which it does by its deadline: still asking, then what came of it.
+      setStatus(BRAIN_RETRY_WAITING);
       try {
         const res = await window.workbench.missionControl.retryBrainServer();
         setStatus(res.message);

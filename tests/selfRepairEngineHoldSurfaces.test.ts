@@ -12,15 +12,18 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { runCli } from "../src/cli/index.ts";
 import { ConfigStore } from "../src/core/config.ts";
 import type { ManagedLlamaServerStatus } from "../src/core/llamaServerBackend.ts";
+import { FakeRepairClock } from "../src/core/selfRepair/clock.ts";
+import { REPAIR_GLANCE_MS, REPAIR_RETRY_DEADLINE_MS } from "../src/core/selfRepair/deadline.ts";
 import { engineHoldLine } from "../src/core/selfRepair/report.ts";
 import type { DaemonIpcClient } from "../src/daemon/ipcServer.ts";
 import {
   BRAIN_RETRY_FAILED,
+  BRAIN_RETRY_LATE,
   readRepairList,
   repairLogView,
 } from "../src/main/missionControlIpc.ts";
 import { registerCloudCascadeIpc } from "../src/main/settingsHandlers/cloudCascadeIpc.ts";
-import type { RepairLogView } from "../src/shared/repairEvents.ts";
+import { BRAIN_RETRY_WAITING, type RepairLogView } from "../src/shared/repairEvents.ts";
 import { electronBus, resetElectronBus } from "./helpers/electronStandIn.ts";
 import { openWorkbenchPage, type WorkbenchPage } from "./helpers/rendererHarness.ts";
 
@@ -253,11 +256,65 @@ describe("Retry on the Workbench page", () => {
     expect(notice()).toBe("");
     expect(page.calls("mc:brain-server-retry")).toHaveLength(2);
   });
+
+  it("says it is still asking until her daemon answers, and that it is not known once it does not by the deadline", async () => {
+    const clock = new FakeRepairClock(NOW);
+    const answer: { done?: () => void } = {};
+    let retries = 0;
+    page = await openWorkbenchPage({
+      deps: () => ({
+        repairList: async () => listed({ engineHold: { since: SINCE } }),
+        retryBrainRepair: () => {
+          retries += 1;
+          // The first never answers; the second answers when the test says.
+          return new Promise<unknown>((resolve) => {
+            if (retries > 1) answer.done = () => resolve({ ok: true });
+          });
+        },
+        repairClock: clock,
+      }),
+    });
+    const retryButton = (): unknown =>
+      page?.queryAll("#panel-missions [data-notice='engine-hold'] button")[0];
+    const notice = (): string => {
+      const shown = page?.queryAll("#panel-missions [data-notice='engine-hold']")[0];
+      return shown === undefined ? "" : (page?.text(shown) ?? "");
+    };
+    /** Until main has the Retry: its deadline is then on the clock. */
+    const reached = async (n: number): Promise<void> => {
+      for (let turn = 0; retries < n; turn += 1) {
+        if (turn > 1_000) throw new Error("the Retry never reached main");
+        await new Promise<void>((done) => setImmediate(done));
+      }
+    };
+
+    page.click(retryButton() as never);
+    await reached(1);
+    expect(page.status()).toBe(BRAIN_RETRY_WAITING);
+    await clock.advance(REPAIR_RETRY_DEADLINE_MS - 1);
+    expect(page.status()).toBe(BRAIN_RETRY_WAITING);
+    await clock.advance(1);
+    await page.settle();
+    expect(page.status()).toBe(BRAIN_RETRY_LATE);
+    expect(clock.pendingSleeps()).toBe(0);
+    // Drawn again with the hold still on: a fresh Retry he can press.
+    expect(notice()).toContain(LINE);
+
+    page.click(retryButton() as never);
+    await reached(2);
+    await clock.advance(1_000);
+    expect(page.status()).toBe(BRAIN_RETRY_WAITING);
+    answer.done?.();
+    await page.settle();
+    expect(page.status()).toBe("Trying her brain's server again.");
+    expect(clock.pendingSleeps()).toBe(0);
+  });
 });
 
 describe("the settings page's engine line", () => {
   async function managedStatus(
     hold: () => Promise<{ since: number } | null>,
+    clock?: FakeRepairClock,
   ): Promise<ManagedLlamaServerStatus> {
     const dir = await mkdtemp(join(tmpdir(), "astra-g23-settings-"));
     cleanups.push(() => rm(dir, { recursive: true, force: true }));
@@ -271,6 +328,7 @@ describe("the settings page's engine line", () => {
       engine: () => null,
       chooseBrain: () => undefined,
       builtInEngineHold: hold,
+      ...(clock === undefined ? {} : { repairClock: clock }),
       sendDownloadProgress: () => undefined,
       sendCustomBrainDownloadProgress: () => undefined,
       rebuildTrayMenu: () => undefined,
@@ -289,6 +347,24 @@ describe("the settings page's engine line", () => {
         throw new Error("no daemon");
       }),
     ).not.toHaveProperty("standIn");
+  });
+
+  it("a repair log that never answers holds the status up only for a glance, and leaves the line out", async () => {
+    const clock = new FakeRepairClock(NOW);
+    let settled = false;
+    const status = managedStatus(() => new Promise(() => undefined), clock).then((shown) => {
+      settled = true;
+      return shown;
+    });
+    for (let turn = 0; clock.pendingSleeps() === 0; turn += 1) {
+      if (turn > 1_000) throw new Error("the status never asked for the hold");
+      await new Promise<void>((done) => setImmediate(done));
+    }
+    await clock.advance(REPAIR_GLANCE_MS - 1);
+    expect(settled).toBe(false);
+    await clock.advance(1);
+    expect(await status).not.toHaveProperty("standIn");
+    expect(clock.pendingSleeps()).toBe(0);
   });
 
   it("the panel names the built-in engine standing in, ahead of any server state", async () => {

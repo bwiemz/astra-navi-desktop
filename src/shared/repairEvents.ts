@@ -18,6 +18,13 @@ export type RepairPhase =
   /** G23: her built-in engine's hold began or ended; no job, so `jobId` is "". */
   | "engine_hold";
 
+/**
+ * The Workbench's status line from the moment he presses the Repair log card's Retry until main
+ * answers: the answer can take up to a minute (her built-in model leaves the card first).
+ */
+export const BRAIN_RETRY_WAITING =
+  "Asking her daemon to try her brain's server again. This can take up to a minute.";
+
 export interface RepairChangedEvent {
   jobId: string;
   kind: RepairTargetKind;

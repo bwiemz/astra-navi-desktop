@@ -13,6 +13,8 @@ import {
   type RoutingMode,
 } from "../core/dataRoutingPolicy.ts";
 import { dataDir } from "../core/paths.ts";
+import { realClock, type RepairClock } from "../core/selfRepair/clock.ts";
+import { RepairCallLate, withRepairDeadline } from "../core/selfRepair/deadline.ts";
 import type { RepairJob } from "../core/selfRepair/journal.ts";
 import { partLabel } from "../core/selfRepair/labels.ts";
 import { engineHoldLine, summaryRow, targetOf } from "../core/selfRepair/report.ts";
@@ -88,6 +90,8 @@ export interface CliDeps {
   createClient?: () => DaemonIpcClient;
   /** The clock `astra repairs` words its times against (tests pin it). */
   now?: () => number;
+  /** The clock `astra repairs` and `astra repair` wait for her daemon's answer by (tests pin it). */
+  repairClock?: RepairClock;
   createDaemon?: () => AstraDaemon;
   spawnDetachedDaemon?: (cliPath: string) => number | undefined;
   /** Her data folder, for commands that work on it without a daemon (`dataDir()` if not given). */
@@ -174,6 +178,8 @@ const REPAIR_TARGET_FORMS =
   "Targets: brain, voice:daemon, hearing:daemon, mcp:<id> (voice:desktop and hearing:desktop are repaired by the desktop app).";
 /** G23: how to send her replies back to her brain's server, after the hold's line. */
 const RETRY_SERVER_LINE = "To try her brain's server again: astra repair retry brain";
+/** On stderr, once a self-repair call has gone unanswered for a moment. */
+export const REPAIR_STILL_WAITING_LINE = "Still waiting for her daemon to answer…\n";
 /** G23: `astra status`, while her built-in engine stands in for her brain's server. */
 const BUILT_IN_STANDING_IN_LINE = `Her built-in engine is answering in place of her brain's server, which wouldn't start. ${RETRY_SERVER_LINE}`;
 
@@ -931,30 +937,52 @@ export async function runCli(
     }
 
     if (cmd === "repairs" || cmd === "repair") {
+      const clock = deps.repairClock ?? realClock;
+      // Her daemon may never answer (a stalled journal, a hung daemon): each call gives up at its
+      // deadline, and says it is still waiting before then. `late` says what is then not known.
       const callRepair = async (
         method: string,
         rpcParams: Record<string, unknown>,
+        late: string,
       ): Promise<unknown> => {
-        const { result } = await withClientOrStandalone(
-          deps,
-          standalone,
-          (c) => c.call(method, rpcParams),
-          (d) => {
-            const handler = d.getRegisteredRpcHandler(method);
-            if (!handler) throw new Error(`Self-repair is not available (${method}).`);
-            return Promise.resolve(
-              handler(rpcParams, {
-                emitEvent: () => undefined,
-                principal: resolveLocalIpcPrincipal(),
-              }),
-            );
-          },
-        );
-        return result;
+        const timed = (work: Promise<unknown>): Promise<unknown> =>
+          withRepairDeadline(method, work, clock, {
+            onSlow: () => err.write(REPAIR_STILL_WAITING_LINE),
+          });
+        try {
+          const { result } = await withClientOrStandalone(
+            deps,
+            standalone,
+            (c) => timed(c.call(method, rpcParams)),
+            (d) => {
+              const handler = d.getRegisteredRpcHandler(method);
+              if (!handler) throw new Error(`Self-repair is not available (${method}).`);
+              return timed(
+                Promise.resolve(
+                  handler(rpcParams, {
+                    emitEvent: () => undefined,
+                    principal: resolveLocalIpcPrincipal(),
+                  }),
+                ),
+              );
+            },
+          );
+          return result;
+        } catch (error) {
+          if (!(error instanceof RepairCallLate)) throw error;
+          throw new Error(
+            `Her daemon did not answer within ${Math.round(error.afterMs / 1000)} s. ${late}`,
+            { cause: error },
+          );
+        }
       };
 
       if (cmd === "repairs") {
-        const list = (await callRepair("repair.list", {})) as {
+        const list = (await callRepair(
+          "repair.list",
+          {},
+          "Her repair log could not be read. Try again; if this goes on, run astra status.",
+        )) as {
           jobs: (RepairJob & { label: string })[];
           enabled: boolean;
           safeMode: boolean;
@@ -1002,7 +1030,13 @@ export async function runCli(
         );
         return 1;
       }
-      await callRepair(sub === "stop" ? "repair.stop" : "repair.retry", { target });
+      await callRepair(
+        sub === "stop" ? "repair.stop" : "repair.retry",
+        { target },
+        sub === "stop"
+          ? `It is not known whether it stopped repairing ${target}: run astra repairs to see.`
+          : `It is not known whether it is trying ${target} again: run astra repairs to see.`,
+      );
       out.write(sub === "stop" ? `Stopped repairing ${target}.\n` : `Trying ${target} again.\n`);
       return 0;
     }
