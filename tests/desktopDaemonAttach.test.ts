@@ -589,6 +589,7 @@ describe("P1-2: Electron attaches to existing headless AstraDaemon (shared runti
             return {};
           },
           onEvent: () => () => undefined,
+          onReconnect: () => () => undefined,
           close: async () => undefined,
         }) as unknown as DaemonIpcClient,
       createEmbeddedDaemon,
