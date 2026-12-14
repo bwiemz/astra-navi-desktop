@@ -4,6 +4,7 @@ import type { LocalEngine } from "../../engine.ts";
 import type { ErrorClass } from "../signature.ts";
 import {
   RepairStepSkipped,
+  TOO_SLOW_NOTE,
   WORKS_NOW_NOTE,
   type ProbeResult,
   type RepairFix,
@@ -167,6 +168,8 @@ export function brainTarget(engine: EngineLike, deps: BrainTargetDeps): RepairTa
       }
       const errorClass = deps.lastTurnError();
       if (errorClass === null) return Promise.resolve({ state: "ok" });
+      // "too-slow" reads broken, so its job is recorded, and `standDown` ends that job before any
+      // fix: one quiet line in the repair log, and no restart reported as a fix (G25).
       // An out-of-memory means the card is busy (a game, his editor), not that the brain is broken.
       if (errorClass === "oom") return Promise.resolve({ state: "busy" });
       return Promise.resolve({ state: "broken", errorClass });
@@ -186,6 +189,7 @@ export function brainTarget(engine: EngineLike, deps: BrainTargetDeps): RepairTa
     standDown: (since) => {
       if (inProcess && engine.downloadPaused) return DOWNLOAD_PAUSED_NOTE;
       if (inProcess && engine.needsGraphicsCard) return NEEDS_CARD_NOTE;
+      if (deps.lastTurnError() === "too-slow") return TOO_SLOW_NOTE;
       // A good turn since the job began, and no failed one after it: she works, so the next fix
       // would only reload a working brain (a turn wholly inside a wait is never seen as a use).
       const okAt = deps.lastTurnOkAt?.() ?? null;

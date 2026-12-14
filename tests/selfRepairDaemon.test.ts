@@ -23,7 +23,11 @@ import {
   plainSummary,
   spokenReport,
 } from "../src/core/selfRepair/report.ts";
-import type { ProbeResult, RepairTarget } from "../src/core/selfRepair/supervisor.ts";
+import {
+  TOO_SLOW_NOTE,
+  type ProbeResult,
+  type RepairTarget,
+} from "../src/core/selfRepair/supervisor.ts";
 import type { EngineForRepair, ManagedServerForRepair } from "../src/daemon/selfRepairSubsystem.ts";
 import {
   cleanUpRigs,
@@ -1124,6 +1128,58 @@ describe("which brain is hers to repair", () => {
     const jobs = await rig.handle.journal.jobs();
     expect(jobs.at(-1)?.attempts.map((a) => a.fix)).toEqual(["restart-llama-server"]);
     expect(engine.calls.filter((c) => c === "reload")).toHaveLength(1);
+  });
+
+  describe("a brain too slow on this processor (G25)", () => {
+    async function slowRig(): Promise<{ rig: Rig; engine: FakeEngine; managed: FakeManaged }> {
+      const engine = new FakeEngine();
+      const managed = new FakeManaged();
+      managed.reply = "Hi.";
+      const rig = await makeRig({ engine, managed });
+      await setInference(rig, { managed: true });
+      await rig.start();
+      return { rig, engine, managed };
+    }
+
+    async function slowTurn(rig: Rig): Promise<void> {
+      const ended = nextEvent(rig, (e) => e.kind === "brain" && e.phase === "cancelled");
+      rig.handle.hint({ kind: "turn-error", errorClass: "too-slow" });
+      await settle(rig, ended);
+      await rig.handle.whenReported();
+    }
+
+    it("ends its job untried and tells no one: no aside, notice, phone alert, caution or Initiative", async () => {
+      const { rig, engine, managed } = await slowRig();
+      await slowTurn(rig);
+      const [job] = await rig.handle.journal.jobs();
+      expect(job?.outcome).toBe("cancelled");
+      expect(job?.detail).toBe(TOO_SLOW_NOTE);
+      expect(job?.attempts).toEqual([]);
+      expect(managed.calls).toEqual([]);
+      expect(engine.calls.filter((c) => c === "reload" || c === "rehash")).toEqual([]);
+      expect(rig.handle.sink.takeFixedAside()).toBeNull();
+      expect(rig.notices).toEqual([]);
+      expect(rig.phone).toEqual([]);
+      expect(rig.cautions).toEqual([]);
+      expect(rig.raised).toEqual([]);
+    });
+
+    it("is not a broken brain: a later failed turn gets no caution from it, and its own fault is repaired", async () => {
+      const { rig, managed } = await slowRig();
+      await slowTurn(rig);
+      // Another slow turn: its own error already says so, with no caution beside it.
+      await slowTurn(rig);
+      expect(rig.cautions).toEqual([]);
+      // A real fault next: never captioned "too slow", and repaired as any other.
+      const fixed = nextEvent(rig, (e) => e.kind === "brain" && e.phase === "fixed");
+      rig.handle.hint({ kind: "turn-error", errorClass: "load" });
+      expect(rig.cautions).toEqual([]);
+      await settle(rig, fixed);
+      const jobs = await rig.handle.journal.jobs();
+      expect(jobs.map((j) => j.outcome)).toEqual(["cancelled", "cancelled", "fixed"]);
+      expect(jobs.at(-1)?.attempts.map((a) => a.fix)).toEqual(["restart-llama-server"]);
+      expect(managed.calls.filter((c) => c === "stop")).toHaveLength(1);
+    });
   });
 });
 
