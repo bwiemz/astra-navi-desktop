@@ -794,6 +794,27 @@ describe("Brain ends the reply with the offer", () => {
     expect(h.promptsPerTurn[3]).toContain("you did not call the tool for it");
   });
 
+  it("keeps her offer for his answer when a job queued with no id (bare `queue`) runs in between", async () => {
+    const h = await harness(async (turn, { fns, say }) => {
+      if (turn === 1) {
+        await threeCalls(fns);
+        say("Tidied up.");
+      } else if (turn === 2) say("Backups checked.");
+      else say("Astra will save this cleanup as a task.");
+    });
+    h.brain.send("tidy the workspace");
+    await h.brain.whenIdle();
+    expect(h.text()).toMatch(/so next time it's one step\.$/);
+    h.brain.send("check backups", { taskId: "queue" });
+    await h.brain.whenIdle();
+    // His yes still answers her offer: the promise with no save_task call is corrected.
+    h.brain.send("yes");
+    await h.brain.whenIdle();
+    expect(h.offeredPerTurn[2]).toContain("save_task");
+    expect(h.promptsPerTurn).toHaveLength(4);
+    expect(h.promptsPerTurn[3]).toContain("you did not call the tool for it");
+  });
+
   it("forgets the pending offer on a new conversation", async () => {
     const h = await harness(async (turn, { fns, say }) => {
       if (turn === 1) {

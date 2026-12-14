@@ -133,6 +133,9 @@ describe("budgetKindOf", () => {
   it("follows the precedence", () => {
     const base = { event: false, spoken: false };
     expect(budgetKindOf({ ...base, taskId: "queue:abc", spoken: true })).toBeNull();
+    // A job queued with no id runs as bare `queue`, and is just as much a background job.
+    expect(budgetKindOf({ ...base, taskId: "queue", spoken: true })).toBeNull();
+    expect(budgetKindOf({ ...base, taskId: "queued", spoken: true })).toBe("spoken");
     expect(budgetKindOf({ ...base, away: true, spoken: true })).toBe("away");
     expect(budgetKindOf({ ...base, event: true })).toBe("event");
     expect(budgetKindOf({ ...base, spoken: true })).toBe("spoken");
