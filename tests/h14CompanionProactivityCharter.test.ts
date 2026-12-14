@@ -646,9 +646,12 @@ describe("H1.4a: ANCS Startup Wiring (CLM-89) & Cross-Device AmbientPresenceSche
       observation: "Rust borrow-checker error on line 88",
       urgency: "timely",
       salience: 0.72,
-    })) as { decision: { level: number }; thought: { status: string } };
+    })) as { decision: { level: number }; thought: { status: string; outsideText: boolean } };
     expect(thoughtRes.decision.level).toBe(0);
     expect(thoughtRes.thought.status).toBe("queued_breakpoint");
+    // A caller's observation was written by a program, not seen by her: here the compiler's
+    // words. It is outside text unless the caller says it is this app's own.
+    expect(thoughtRes.thought.outsideText).toBe(true);
 
     const statusRes = (await rpc("proactivity.innerThoughts.status")) as {
       available: boolean;
@@ -658,6 +661,13 @@ describe("H1.4a: ANCS Startup Wiring (CLM-89) & Cross-Device AmbientPresenceSche
     expect(statusRes.available).toBe(true);
     expect(statusRes.pendingBreakpoints).toBe(1);
     expect(statusRes.thoughts).toHaveLength(1);
+
+    const ownRes = (await rpc("proactivity.innerThoughts.record", {
+      category: "build_result",
+      observation: "The build passed.",
+      outsideText: false,
+    })) as { thought: { outsideText: boolean } };
+    expect(ownRes.thought.outsideText).toBe(false);
 
     await rpc("ambient.ancs.stop");
   });
