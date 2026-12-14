@@ -203,16 +203,17 @@ describe("probe-confirmed triggers", () => {
     await settled(clock);
     expect([brain.probeCalls, voice.probeCalls, hearingOther.probeCalls]).toEqual([1, 1, 0]);
     sup.hint({ kind: "tool-failed", tool: "mcp:a.search" });
+    // No target hosts what listen_to_pc hears through (Minor 2): dropped on purpose.
     sup.hint({ kind: "tool-failed", tool: "listen_to_pc" });
     sup.hint({ kind: "tool-failed", tool: "web_search" });
     await settled(clock);
-    expect([mcp.probeCalls, hearingOther.probeCalls]).toEqual([1, 1]);
+    expect([mcp.probeCalls, hearingOther.probeCalls]).toEqual([1, 0]);
     sup.hint({ kind: "tool-failed", target: { kind: "mcp", serverId: "nope" } });
     await settled(clock);
     sup.hint({ kind: "saved-task-failed" });
     await settled(clock);
     expect([brain.probeCalls, voice.probeCalls, hearingOther.probeCalls, mcp.probeCalls]).toEqual([
-      2, 2, 2, 2,
+      2, 2, 1, 2,
     ]);
   });
 
@@ -827,15 +828,27 @@ describe("own code", () => {
     expect(journal.of("job-start")).toHaveLength(3);
   });
 
-  it("probes the target instead when the tool maps to a registered one", async () => {
+  it("behind a tool with a part, records the fault once per tool per 24 h and probes the part too (Minor 2)", async () => {
     const { sup, clock, journal } = setup();
     const t = makeTarget(MCP_A, (x) => [recFix(x, "a")]);
     t.state = { state: "ok" };
     sup.addTarget(t);
     sup.hint({ kind: "own-code", tool: "mcp:a.search", codeSuspect: suspect });
     await settled(clock);
-    expect(t.probeCalls).toBe(1);
-    expect(journal.records).toEqual([]);
+    sup.hint({ kind: "own-code", tool: "mcp:a.search", codeSuspect: suspect });
+    await settled(clock);
+    expect(t.probeCalls).toBe(2);
+    expect(journal.records.map((r) => r.t)).toEqual(["job-start", "job-end"]);
+    expect(journal.records[0]).toMatchObject({ target: "tool:mcp:a.search", hintKind: "own-code" });
+    expect(journal.records[1]).toMatchObject({ outcome: "needs_code_fix" });
+    // listen_to_pc, which has no part, is recorded the same way.
+    sup.hint({ kind: "own-code", tool: "listen_to_pc", codeSuspect: suspect });
+    await settled(clock);
+    expect(journal.of("job-end")).toHaveLength(2);
+    await clock.advance(24 * HOUR);
+    sup.hint({ kind: "own-code", tool: "mcp:a.search", codeSuspect: suspect });
+    await settled(clock);
+    expect(journal.of("job-end")).toHaveLength(3);
   });
 
   it("survives a journal that fails", async () => {

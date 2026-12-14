@@ -95,10 +95,16 @@ export function ownCodeFrame(error: unknown, srcRoot: string): string | null {
   return null;
 }
 
+/**
+ * The part a tool depends on, or null. `listen_to_pc` has none on purpose (Minor 2): it hears
+ * through Reach's own clip transcriber in the daemon, which no target hosts. `hearing:desktop` is
+ * the desktop app's microphone listener, never in the daemon, and `hearing:daemon` is the voice
+ * chat's transcriber: a rebuild of either would not touch it. Its failures start no repair; a
+ * fault in her own code behind it is still recorded (`own-code`).
+ */
 export function targetForTool(tool: string): TargetId | null {
   const mcp = /^mcp:([^.]+)\..+/.exec(tool);
   if (mcp) return { kind: "mcp", serverId: mcp[1] ?? "" };
-  if (tool === "listen_to_pc") return { kind: "hearing", host: "desktop" };
   return null;
 }
 

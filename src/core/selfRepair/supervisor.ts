@@ -389,8 +389,10 @@ export class RepairSupervisor {
       case "tool-failed":
       case "own-code": {
         const id = h.target ?? (h.tool === undefined ? null : targetForTool(h.tool));
-        if (id !== null) return this.probeAndStart(targetKey(id), h.kind);
+        // A fault in her own code is recorded even behind a tool with a part (Minor 2): the part
+        // is probed as well, but no fix of it can mend her code.
         if (h.kind === "own-code") await this.recordOwnCode(h);
+        if (id !== null) await this.probeAndStart(targetKey(id), h.kind);
         return;
       }
     }

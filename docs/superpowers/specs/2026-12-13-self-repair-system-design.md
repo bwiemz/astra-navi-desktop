@@ -229,7 +229,7 @@ hearing. Each line gives: probe → fix ladder → verify. **[GPU]** marks fixes
 5. **Her own tool crashing in her own code.** This is a hint, not a target with fixes.
    - When a built-in tool throws, `guarded()` (`agentTools.ts:995-1034`) passes the error to the supervisor.
    - If the tool depends on one of the targets above (MCP tools → their server; `listen_to_pc` → hearing), that
-     target is probed and repaired as usual.
+     target is probed and repaired as usual. (`listen_to_pc` → hearing is superseded, §10 "Tool hints".)
    - Otherwise, if the error is a programming error (`TypeError`, `ReferenceError`, `RangeError`) whose top frame is
      in her own source, a `needs_code_fix` record is written. It has no attempts, because part 2 has no fix for code,
      and it is marked `codeSuspect` for part 3. It keeps the error class and her own top frame (`src/...:line`). The
@@ -245,8 +245,8 @@ through the registry), and the dormant workflow selector repair.
 - **Hints** ask for a probe. They never start a repair by themselves. **A hint carries a kind and a tool name, nothing
   else.** It never carries the call's arguments (his search words, a path), its result text, or a saved task's error
   text, all of which can hold outside text. Hints come from:
-  - a tool call audited `failed` whose tool maps to a target (MCP tools → their server; `listen_to_pc` → hearing),
-    and a built-in tool's throw (§5.1 item 5);
+  - a tool call audited `failed` whose tool maps to a target (MCP tools → their server; `listen_to_pc` → hearing,
+    superseded, §10 "Tool hints"), and a built-in tool's throw (§5.1 item 5);
   - a turn failing with an engine error;
   - a dropped daemon voice build (`voiceAudioHandlers.ts:135`), and a desktop voice or listener error;
   - `onSavedTaskFailure`.
@@ -693,3 +693,10 @@ From execution:
   his stop is not a breakage.
 - **The aside.** If he stops or edits the answer that carried "I fixed X" before any of her words went out, his next
   own message carries it, once, so the fix is still mentioned.
+
+From the fix wave (after the final review):
+
+- **Tool hints.** `listen_to_pc` maps to no target. It hears through Reach's own clip transcriber in the daemon, which
+  no target hosts: `hearing:desktop` is the desktop app's microphone listener, and `hearing:daemon` is the voice chat's
+  transcriber, so a rebuild of either would not touch it. A fault in her own code behind any tool, one with a target
+  included, is recorded as `needs_code_fix` (once per tool per 24 h), and the tool's target is probed as well.

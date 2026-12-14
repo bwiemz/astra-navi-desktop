@@ -170,7 +170,8 @@ describe("ownCodeFrame", () => {
 describe("targetForTool and signatures", () => {
   it("maps tools to targets", () => {
     expect(targetForTool("mcp:github.search")).toEqual({ kind: "mcp", serverId: "github" });
-    expect(targetForTool("listen_to_pc")).toEqual({ kind: "hearing", host: "desktop" });
+    // Reach's own transcriber, which no target hosts (Minor 2).
+    expect(targetForTool("listen_to_pc")).toBeNull();
     expect(targetForTool("web_search")).toBeNull();
   });
 
