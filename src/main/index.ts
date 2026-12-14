@@ -172,15 +172,22 @@ import {
 import { startsAtLogin } from "./loginStart.ts";
 import { registerMcpDirectoryIpc } from "./mcpDirectoryIpc.ts";
 import { registerMcpIpc } from "./mcpIpc.ts";
+import { repairNotice } from "./missionControlIpc.ts";
 import { createModelFiles } from "./modelFiles.ts";
 import { createNotificationGuard, type NotificationGuard } from "./notificationGuard.ts";
 import { registerPluginConnectionsIpc } from "./pluginConnectionsIpc.ts";
 import { createReports } from "./reports.ts";
 import { resolveUnifiedDesktopKeyring } from "./safeStorageKeyring.ts";
-import { createSettingsController } from "./settingsIpc.ts";
+import { createSettingsController, forwardSelfRepair } from "./settingsIpc.ts";
 import { programShown } from "./shown.ts";
 import { createTrayMenu } from "./tray.ts";
 import { createHearingTimeline } from "./hearingTimeline.ts";
+import {
+  attachedLink,
+  createDesktopSelfRepair,
+  embeddedLink,
+  type DesktopSelfRepair,
+} from "./selfRepairDesktop.ts";
 import { createVoiceController, forwardedCuePlayer } from "./voiceControl.ts";
 import { createVoiceHoldDeps } from "./voiceHoldWiring.ts";
 import {
@@ -266,6 +273,9 @@ const config = new ConfigStore(configFile());
 let desktopRuntime: DesktopDaemonHandle<AstraDaemon> | null = null;
 let daemon: AstraDaemon | null = null;
 let attachedClient: AttachedDaemonClient | null = null;
+/** Repairs the voice and microphone of this app; its journal stays in the daemon. */
+let desktopSelfRepair: DesktopSelfRepair | null = null;
+const DESKTOP_SELF_REPAIR_STOP_MS = 3_000;
 let attachedMode = false;
 let attachedPresence: AttachedPresenceSnapshot | null = null;
 let unsubscribeAttachedEvents: (() => void) | null = null;
@@ -1608,6 +1618,7 @@ const voice = createVoiceController({
     ttsThisTurn += Math.round(ms);
     if (traceForTurn) traceForTurn.ms.tts = ttsThisTurn;
   },
+  onRepairHint: (kind) => desktopSelfRepair?.hint(kind),
 });
 
 const { runSelfCheck, showSelfCheck, showActions, showLearned } = createReports({
@@ -1949,6 +1960,7 @@ const settings = createSettingsController({
       });
     }
   },
+  onSelfRepairChanged: () => forwardSelfRepair(attachedMode ? attachedClient : null, config),
   checkConnectivity: async () => {
     const coord = daemon?.getOfflineCoordinator();
     if (coord) return coord.checkConnectivity({ forceProbe: true });
@@ -2219,6 +2231,10 @@ const workbench = createWorkbenchController({
   recall: () => daemon?.getRecall() ?? null,
   brain: () => daemon?.getBrain() ?? null,
   attachedClient: () => attachedClient,
+  repairList: () =>
+    attachedClient
+      ? attachedClient.call("repair.list")
+      : (daemon?.invokeRpc("repair.list") ?? Promise.resolve(null)),
 });
 
 const { rebuildTrayMenu, createTray } = createTrayMenu({
@@ -2434,6 +2450,31 @@ function showNotice(text: string): void {
   desktopNotification(message);
 }
 
+/** A desktop notification, and nothing in chat: her self-repair's reports. */
+function notifyOnly(text: string): void {
+  const message = excerpt(text);
+  if (message !== "") desktopNotification(message);
+}
+
+/**
+ * Her repair log changed: the Workbench's Repair log card reads it again. Attached, her daemon has
+ * no desktop to notify, so a job that gave up or needs a code fix is reported here, from her log.
+ */
+function repairChanged(change: unknown): void {
+  workbench.repairsChanged();
+  const remote = attachedClient;
+  if (!remote || typeof change !== "object" || change === null) return;
+  const { jobId, phase } = change as { jobId?: unknown; phase?: unknown };
+  if (typeof jobId !== "string" || (phase !== "gave_up" && phase !== "needs_code_fix")) return;
+  void remote
+    .call("repair.list")
+    .then((list) => {
+      const text = repairNotice(list, jobId);
+      if (text !== null) notifyOnly(text);
+    })
+    .catch(() => undefined);
+}
+
 let notices: NotificationGuard | null = null;
 
 /** Never blocks: on Linux it goes out only once the notification service is known to answer. */
@@ -2599,6 +2640,22 @@ async function forgetConversations(): Promise<void> {
   sendToWindow("chat:forgotten");
 }
 
+/** Waits at most a few seconds: a daemon that stopped answering must not hold up the quit. */
+async function stopDesktopSelfRepair(): Promise<void> {
+  const host = desktopSelfRepair;
+  desktopSelfRepair = null;
+  if (host === null) return;
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([
+    host.stop().catch(() => undefined),
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, DESKTOP_SELF_REPAIR_STOP_MS);
+      timer.unref();
+    }),
+  ]);
+  clearTimeout(timer);
+}
+
 async function shutDown(): Promise<void> {
   if (quietOneHourTimer) {
     clearTimeout(quietOneHourTimer);
@@ -2640,6 +2697,8 @@ async function shutDown(): Promise<void> {
     vmcBridge = null;
     await activeVmcBridge.close().catch(() => undefined);
   }
+  // Before the voice winds down and the daemon stops: it ends any repair and writes host-stop.
+  await stopDesktopSelfRepair();
   voice.beginShutdown();
   globalShortcut.unregisterAll();
   browserDeck?.dispose();
@@ -2778,6 +2837,7 @@ async function main(): Promise<void> {
       // Her daemon runs in this process: a wait for her.db must not stop it (or the app) here.
       herStoreOpen: APP_HER_STORE_OPEN,
       turnBudgets: DEFAULT_TURN_BUDGETS,
+      selfRepair: { notify: notifyOnly, onChanged: repairChanged },
       companionOverlay: linuxDesktopEnv?.isKdeWayland ? createLinuxCompanionOverlay() : undefined,
       noticeWatchConfig: { startManually: true },
       agendaConfig: {
@@ -3119,6 +3179,8 @@ async function main(): Promise<void> {
         voice.setMuted(next);
       } else if (ev.event === "chat:forgotten") {
         sendToWindow("chat:forgotten");
+      } else if (ev.event === "repair:changed") {
+        repairChanged(ev.params);
       } else if (
         ev.event === "presence:changed" ||
         ev.event === "mission:changed" ||
@@ -3305,6 +3367,21 @@ async function main(): Promise<void> {
   }
 
   await voice.createVoice();
+  // After the voice exists, in either mode: the daemon keeps the journal, his settings and reports.
+  const repairLink = attachedClient
+    ? attachedLink(attachedClient)
+    : daemon
+      ? embeddedLink(daemon)
+      : null;
+  if (repairLink !== null && desktopSelfRepair === null && !quitting) {
+    desktopSelfRepair = createDesktopSelfRepair({
+      voice,
+      link: repairLink,
+      // Its own report, when the daemon cannot take it: a notification, never a chat caution.
+      showNotice: notifyOnly,
+      mainWindow: () => mainWindow,
+    });
+  }
   await loadModelBundle();
   if (config.value.characterBundle && existsSync(config.value.characterBundle)) {
     await modelFiles.switchCharacterBundle(config.value.characterBundle).catch((error: unknown) => {

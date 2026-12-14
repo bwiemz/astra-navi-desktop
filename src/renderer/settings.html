@@ -811,6 +811,23 @@
         <p id="helper-models-note" class="why" role="status" aria-live="polite"></p>
       </section>
 
+      <section id="sec-self-repair" class="panel">
+        <h2>Self-repair</h2>
+        <label class="row switch">
+          <input id="selfRepair" type="checkbox" />
+          <span class="what">Repair her own parts when they break</span>
+          <span class="why"
+            >When her voice, hearing, brain or a tool stops working, she tries to fix it herself
+            and tells you only if she cannot.</span
+          >
+        </label>
+        <label class="row">
+          <span class="what">Tries before she tells you</span>
+          <input id="selfRepair-maxAttempts" type="number" min="3" max="20" step="1" value="10" />
+          <span class="why">From 3 to 20.</span>
+        </label>
+      </section>
+
       <section id="sec-watch" class="panel">
         <h2>Her watch</h2>
         <label class="row switch">

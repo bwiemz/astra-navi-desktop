@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, stat } from "node:fs/promises";
+import { mkdir, rm, stat } from "node:fs/promises";
 import { basename } from "node:path";
 import type * as NodeLlamaCpp from "node-llama-cpp";
 import type {
@@ -80,7 +80,13 @@ import {
 } from "./exclusionPolicy.ts";
 import { scrubTextForCloud } from "./hybridPipeline.ts";
 import { withToolAwareContextFit } from "./contextFit.ts";
-import { ensureFileMatchesPin } from "./pinnedDigest.ts";
+import {
+  ensureFileMatchesPin,
+  fileMatchesPin,
+  isWellFormedPin,
+  recordPinVerified,
+  verifiedMarkerPath,
+} from "./pinnedDigest.ts";
 import type { ModelBinding, ModelRouter, TaskRoutingContext } from "./modelRouter.ts";
 import type { OfflineCoordinator } from "./offlineCoordinator.ts";
 import {
@@ -90,6 +96,7 @@ import {
   type ProviderLocality,
 } from "./providers/types.ts";
 import type { LocalLlamaBridge } from "./providers/localLlama.ts";
+import { brainNeedsGraphicsCard } from "./selfRepair/signature.ts";
 import {
   CLOSING_WRAP_UP_PROMPT,
   DEFAULT_MAX_TOOL_STEPS,
@@ -116,6 +123,13 @@ import {
 /** Why a turn kept on this machine could not run there. */
 const LOCAL_MODEL_NOT_HERE =
   "No local model is on this machine, and a turn kept here instead of where it is bound does not download one.";
+
+/** A repair's check that the loaded model answers: a few tokens, nothing from the conversation. */
+const REPAIR_VERIFY_INSTRUCTIONS = "Answer with one word.";
+const REPAIR_VERIFY_PROMPT = "Say OK.";
+const REPAIR_VERIFY_MAX_TOKENS = 8;
+const REPAIR_REPLY_RUNNING = "A reply is running; the brain file was left alone.";
+const DOWNLOAD_PAUSED = "The brain's download is paused; only he resumes it.";
 
 export type EngineStatus =
   | {
@@ -271,8 +285,10 @@ export function isVramMemoryError(error: unknown): boolean {
   // Not started because too much would stay on the processor: with a card, a smaller working
   // space may put more of it there; without one, nothing will.
   if (error instanceof BrainNeedsGraphicsCardError) return error.reason === "gpu-busy";
+  // node-llama-cpp's InsufficientMemoryError sets no `name`, so its class is read as well.
   if (error.name === "InsufficientMemoryError") return true;
-  return /too large for the available (?:VRAM|RAM|resources)|insufficient.*(?:vram|memory)|out of memory|cuda.*alloc|failed to allocate/i.test(
+  if (error.constructor.name === "InsufficientMemoryError") return true;
+  return /^not enough vram to fit the model|too large for the available (?:VRAM|RAM|resources)|insufficient.*(?:vram|memory)|out of memory|cuda.*alloc|failed to allocate/i.test(
     error.message,
   );
 }
@@ -627,6 +643,10 @@ interface Loaded {
   llamaMod: NodeLlamaCppModule;
   /** The model file in use. */
   path: string;
+  /** Its catalog entry, with the pinned digest, or null for a file of his own. */
+  download: BrainModel | null;
+  /** Loaded as a repair's work-around (`setRepairOverride`), not as his choice. */
+  workAround: boolean;
   model: LlamaModel;
   context: LlamaContext;
   /** The conversation's place in the model's working memory. A session is built on it. */
@@ -762,6 +782,8 @@ export class LocalEngine {
   private llama: Llama | null = null;
   private loaded: Loaded | null = null;
   private loading: Promise<Loaded> | null = null;
+  /** The load under way is a repair's work-around (set as `load` begins; see `endRepairOverride`). */
+  private loadingWorkAround = false;
   /** Active OpenAI-compatible session when `options.inference.provider === "openai-compatible"`. */
   private remoteSession: OpenAiCompatibleSession | null = null;
   private remoteStale = false;
@@ -815,6 +837,12 @@ export class LocalEngine {
   private answering = false;
   /** True between a reply ending and the next one starting. */
   private resting = false;
+  /** True from the model being put away for a game until it next loads. */
+  private restedForGame = false;
+  /** Set by a load refused for want of a usable card, until one loads (`needsGraphicsCard`). */
+  private refusedForCard = false;
+  /** Loaded in place of the chosen brain while set; see `setRepairOverride`. */
+  private repairOverride: ResolvedModel | null = null;
   private disposed = false;
   /** Last observed GPU total VRAM in bytes, shared with vision sidecar `"auto"` resolution. */
   private lastTotalVramBytes: number | null = null;
@@ -1618,6 +1646,10 @@ export class LocalEngine {
     if (choice === this.options.choice) return;
     // Set first: a message arriving while the old model is being let go must load the new one.
     this.options = { ...this.options, choice };
+    // Another brain may fit where this one could not.
+    this.refusedForCard = false;
+    // A brain he picks now replaces a repair's work-around too.
+    this.repairOverride = null;
     await this.unload();
   }
 
@@ -2332,28 +2364,31 @@ export class LocalEngine {
     while (this.unloading) await this.unloading.catch(() => undefined);
     if (this.disposed) throw new Error("The engine has been shut down.");
     if (this.loaded) {
-      if (this.loaded.stale) {
-        // Started over with the model kept in memory: same working space, new instructions.
-        const { LlamaChatSession } = this.loaded.llamaMod;
-        const { sequence } = this.loaded;
-        this.loaded.session = withToolAwareContextFit(
-          (contextShift) =>
-            new LlamaChatSession({ contextSequence: sequence, systemPrompt, contextShift }),
-        );
-        this.loaded.stale = false;
-        if (this.history.length > 0) {
-          const system = this.loaded.session
-            .getChatHistory()
-            .filter((item) => item.type === "system");
-          this.loaded.session.setChatHistory([...system, ...this.history]);
-        }
-      }
+      if (this.loaded.stale) this.instructStale(this.loaded, systemPrompt);
       return this.loaded.session;
     }
-    this.loading ??= this.load(systemPrompt, mayDownload).finally(() => {
+    this.loading ??= this.loadNoting(systemPrompt, mayDownload).finally(() => {
       this.loading = null;
     });
-    return (await this.loading).session;
+    const loaded = await this.loading;
+    // A load begun by a repair brings no instructions of its own: this turn gives them.
+    if (loaded.stale && this.loaded === loaded) this.instructStale(loaded, systemPrompt);
+    return loaded.session;
+  }
+
+  /** Started over with the model kept in memory: same working space, new instructions. */
+  private instructStale(loaded: Loaded, systemPrompt: string): void {
+    const { LlamaChatSession } = loaded.llamaMod;
+    const { sequence } = loaded;
+    loaded.session = withToolAwareContextFit(
+      (contextShift) =>
+        new LlamaChatSession({ contextSequence: sequence, systemPrompt, contextShift }),
+    );
+    loaded.stale = false;
+    if (this.history.length > 0) {
+      const system = loaded.session.getChatHistory().filter((item) => item.type === "system");
+      loaded.session.setChatHistory([...system, ...this.history]);
+    }
   }
 
   /**
@@ -2733,6 +2768,7 @@ export class LocalEngine {
     instructions: string,
     text: string,
     signal?: AbortSignal,
+    maxTokens = 900,
   ): Promise<string | null> {
     const { loaded } = this;
     // Not while the model is being put away: work begun now would lose it half-way.
@@ -2782,7 +2818,7 @@ export class LocalEngine {
             : {}),
         });
         const answer = await session.prompt(text, {
-          maxTokens: 900,
+          maxTokens,
           temperature: 0.2,
           signal: stopSignal,
           stopOnAbortSignal: true,
@@ -3078,10 +3114,15 @@ export class LocalEngine {
    * @param forGame The game the memory is being given back to, when that is why.
    */
   async unload(forGame?: string): Promise<void> {
+    await this.inUnloadLine(() => this.unloadNow(forGame));
+  }
+
+  /** Runs `step` in the line of unloads. */
+  private async inUnloadLine(step: () => Promise<void>): Promise<void> {
     // One at a time, and a message that arrives meanwhile waits for all of them: the
     // model must not be taken from under a reply that began while it was being let go.
     const before = this.unloading ?? Promise.resolve();
-    const mine = before.catch(() => undefined).then(() => this.unloadNow(forGame));
+    const mine = before.catch(() => undefined).then(step);
     this.unloading = mine;
     try {
       await mine;
@@ -3121,6 +3162,7 @@ export class LocalEngine {
     await loaded.context.dispose();
     await loaded.model.dispose();
     await this.options.resourceGovernor?.releaseSlot("llm");
+    this.restedForGame = forGame !== undefined;
     if (!this.disposed) {
       this.options.onStatus({
         stage: "resting",
@@ -3128,6 +3170,162 @@ export class LocalEngine {
         ...(forGame === undefined ? {} : { game: forGame }),
       });
     }
+  }
+
+  /** True while the model is put away because a game wanted the card, until it next loads. */
+  get restingForGame(): boolean {
+    return this.restedForGame;
+  }
+
+  /**
+   * True after her brain's last load was refused because, with no usable graphics card, it can't
+   * run on the processor in this app (`BrainNeedsGraphicsCardError`, "no-gpu"), until a load
+   * works or he picks another brain. Not breakage: no reload, rehash or smaller brain helps.
+   */
+  get needsGraphicsCard(): boolean {
+    return this.refusedForCard;
+  }
+
+  /**
+   * True while he has paused the chosen brain's download, until he resumes it or starts another.
+   * A repair never resumes it for him (an unload clears the mark, so the state counts too). A
+   * download paused for another brain does not count: a repair of this one never touches it.
+   */
+  get downloadPaused(): boolean {
+    const paused = this.downloadPausedByUser || this.dlState.state === "paused";
+    return paused && this.dlState.tier === String(this.options.choice);
+  }
+
+  /**
+   * For a repair: puts the model away and loads it again, downloading it if it is missing, and
+   * starts no turn. It comes back without instructions of its own; the next turn gives them and
+   * reads the conversation kept meanwhile, without loading again. Refused while he has paused
+   * the download: the load would start it again, and the unload would forget his pause.
+   */
+  async repairReload(): Promise<void> {
+    if (this.downloadPaused) throw new Error(DOWNLOAD_PAUSED);
+    await this.unload();
+    if (this.disposed) throw new Error("The engine has been shut down.");
+    while (this.unloading) await this.unloading.catch(() => undefined);
+    // A turn that came in meanwhile may have loaded it already, with its own instructions.
+    if (!this.loaded) {
+      this.loading ??= this.loadNoting(null, true).finally(() => {
+        this.loading = null;
+      });
+      await this.loading;
+    }
+    // No turn began meanwhile: start the countdowns a finished reply would have started.
+    if (this.resting) this.armTimers();
+  }
+
+  /** For a repair: true when the loaded model answers a short prompt. Never throws. */
+  async repairVerify(signal: AbortSignal): Promise<boolean> {
+    try {
+      const answer = await this.localModelSideQuestion(
+        REPAIR_VERIFY_INSTRUCTIONS,
+        REPAIR_VERIFY_PROMPT,
+        signal,
+        REPAIR_VERIFY_MAX_TOKENS,
+      );
+      return (answer ?? "").trim() !== "";
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * For a repair: hashes the brain file against its pinned digest, whatever its `.verified`
+   * marker says. A mismatch removes the file and its marker, so the next load downloads the
+   * pinned one. A file of his own has no pin and is never touched. Throws, removing nothing,
+   * when `turnInFlight` says a reply began during the hash.
+   */
+  async rehashBrainFile(
+    turnInFlight: () => boolean,
+  ): Promise<"match" | "mismatch-removed" | "no-pin"> {
+    const brain = await this.brainForRepair();
+    const sha256 = brain.download?.sha256;
+    const pin = sha256 === undefined ? null : { sha256 };
+    if (!isWellFormedPin(pin)) return "no-pin";
+    const check = await fileMatchesPin(brain.path, pin);
+    if (check.ok) {
+      await recordPinVerified(brain.path, pin);
+      return "match";
+    }
+    if (turnInFlight()) throw new Error(REPAIR_REPLY_RUNNING);
+    // Windows cannot delete a file that is mapped into memory: the model goes first, and so
+    // does a load still under way. In the unload line, so a message that arrives meanwhile
+    // waits and then loads afresh, never the file being removed.
+    await this.inUnloadLine(async () => {
+      if (this.loaded || this.loading) await this.unloadNow();
+      await rm(brain.path, { force: true });
+      await rm(verifiedMarkerPath(brain.path), { force: true });
+    });
+    return "mismatch-removed";
+  }
+
+  /**
+   * For a repair's work-around: loads `model` in place of the chosen brain from the next load on,
+   * until cleared with null. Held in memory only; no setting changes.
+   */
+  setRepairOverride(model: ResolvedModel | null): void {
+    this.repairOverride = model;
+  }
+
+  /**
+   * Ends a repair's work-around: clears the override, and puts away a model loaded through it
+   * (once a work-around still loading has finished), so the next turn loads his chosen brain. His
+   * own model, loaded or loading as his choice, is left as it is.
+   */
+  async endRepairOverride(): Promise<void> {
+    this.repairOverride = null;
+    await this.inUnloadLine(async () => {
+      // Only a load through the override ends as a work-around, and that one never downloads
+      // (`smallerOnDisk` names downloaded brains only). His own brain's load, which may be a
+      // whole download, is never waited for: it is no work-around.
+      if (this.loading && this.loadingWorkAround) await this.loading.catch(() => undefined);
+      if (this.loaded?.workAround === true) await this.unloadNow();
+    });
+  }
+
+  /** A downloaded brain smaller than the one in use (or about to be), or null. */
+  async smallerOnDisk(): Promise<ResolvedModel | null> {
+    const current = await this.brainForRepair();
+    const currentBytes =
+      current.download?.sizeBytes ??
+      (await stat(current.path).then(
+        (s) => s.size,
+        () => null,
+      ));
+    if (currentBytes === null) return null;
+    return pickOnDiskAutoBrainFallback({
+      chosen: current,
+      modelsDir: this.options.modelsDir,
+      totalVramBytes: this.lastTotalVramBytes,
+      customBrains: this.options.customBrains?.(),
+      isDownloadedFn: async (model) =>
+        (model.download?.sizeBytes ?? Infinity) < currentBytes && (await isDownloaded(model)),
+    });
+  }
+
+  /**
+   * The brain a repair is about: the one in memory, unless a work-around since called off loaded
+   * it, else the one `load` would choose now.
+   */
+  private async brainForRepair(): Promise<ResolvedModel> {
+    const { loaded } = this;
+    if (loaded && (!loaded.workAround || this.repairOverride !== null)) {
+      return { label: loaded.label, path: loaded.path, download: loaded.download };
+    }
+    if (this.repairOverride) return this.repairOverride;
+    const chosen = await this.resolveModelForSetup();
+    if (this.options.choice !== "auto" || (await isDownloaded(chosen))) return chosen;
+    const onDisk = await pickOnDiskAutoBrainFallback({
+      chosen,
+      modelsDir: this.options.modelsDir,
+      totalVramBytes: this.lastTotalVramBytes,
+      customBrains: this.options.customBrains?.(),
+    });
+    return onDisk ?? chosen;
   }
 
   async dispose(): Promise<void> {
@@ -3146,8 +3344,25 @@ export class LocalEngine {
     this.gameWatches += 1;
   }
 
-  private async load(systemPrompt: string, mayDownload = true): Promise<Loaded> {
+  /** With `systemPrompt` null (a repair's reload) it comes back with no session of its own. */
+  /** `load`, keeping `needsGraphicsCard` up to date with how it ended. */
+  private async loadNoting(systemPrompt: string | null, mayDownload: boolean): Promise<Loaded> {
+    try {
+      const loaded = await this.load(systemPrompt, mayDownload);
+      this.refusedForCard = false;
+      return loaded;
+    } catch (error) {
+      if (brainNeedsGraphicsCard(error) === "no-gpu") this.refusedForCard = true;
+      throw error;
+    }
+  }
+
+  private async load(systemPrompt: string | null, mayDownload = true): Promise<Loaded> {
     const { options } = this;
+    // Read before the first wait, so what is loading is known while it loads.
+    const override = this.repairOverride;
+    this.loadingWorkAround = override !== null;
+    this.restedForGame = false;
     const llamaMod = await loadNodeLlamaCpp();
     this.llama ??= options.processorOnly
       ? await llamaMod.getLlama({ gpu: false, maxThreads: options.processorOnly.threads })
@@ -3155,12 +3370,15 @@ export class LocalEngine {
     const llama = this.llama;
     const card = llama.gpu === false ? null : await llama.getVramState();
     if (card) this.lastTotalVramBytes = card.total;
-    let chosen = resolveBrain(
-      options.choice,
-      options.modelsDir,
-      card?.total ?? null,
-      options.customBrains?.(),
-    );
+    // A repair's work-around takes the place of his choice, and of the tier chosen for it below.
+    let chosen =
+      override ??
+      resolveBrain(
+        options.choice,
+        options.modelsDir,
+        card?.total ?? null,
+        options.customBrains?.(),
+      );
     let effectiveContextSize = options.contextSize;
     let effectiveLean = Boolean(options.lean);
 
@@ -3196,7 +3414,7 @@ export class LocalEngine {
         } else if (rec.flashAttentionSafe === false && detectedBackend === "vulkan") {
           vulkanFaSupported = false;
         }
-        if (options.choice === "auto" || rec.stepDownFrom) {
+        if (override === null && (options.choice === "auto" || rec.stepDownFrom)) {
           const candidate = resolveBrain(
             rec.tier,
             options.modelsDir,
@@ -3384,22 +3602,32 @@ export class LocalEngine {
     const sequence = context.getSequence();
     const session = withToolAwareContextFit(
       (contextShift) =>
-        new llamaMod.LlamaChatSession({ contextSequence: sequence, systemPrompt, contextShift }),
+        new llamaMod.LlamaChatSession({
+          contextSequence: sequence,
+          systemPrompt: systemPrompt ?? "",
+          contextShift,
+        }),
     );
-    if (this.history.length > 0) {
+    // Without instructions it is stale from the start (see `renew`); the conversation stays kept.
+    const stale = systemPrompt === null;
+    if (stale) {
+      session.dispose();
+    } else if (this.history.length > 0) {
       const system = session.getChatHistory().filter((item) => item.type === "system");
       session.setChatHistory([...system, ...this.history]);
     }
     const loaded: Loaded = {
       llamaMod,
       path: chosen.path,
+      download: chosen.download,
+      workAround: override !== null,
       model,
       context,
       sequence,
       session,
       label: chosen.label,
       adapter,
-      stale: false,
+      stale,
       anchor: null,
       instructionsMark: null,
       computeBackend: detectedBackend,

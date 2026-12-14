@@ -58,6 +58,8 @@ export interface WorkbenchDeps {
   recall(): Recall | null;
   brain(): Brain | null;
   attachedClient?(): AttachedDaemonClient | null;
+  /** Her daemon's `repair.list` answer, for Mission Control's Repair log card. */
+  repairList?(): Promise<unknown>;
 }
 
 export interface WorkbenchController {
@@ -66,6 +68,8 @@ export interface WorkbenchController {
   registerIpc(): void;
   fromWorkbenchWindow(event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent): boolean;
   activeTab(): WorkbenchTab;
+  /** Tells the open page her repair log changed, so its Repair log card reads it again. */
+  repairsChanged(): void;
 }
 
 const VALID_TABS = new Set<string>(WORKBENCH_TABS.map((t) => t.id));
@@ -183,5 +187,10 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     registerIpc,
     fromWorkbenchWindow,
     activeTab: () => currentTab,
+    repairsChanged: () => {
+      if (wbWindow && !wbWindow.isDestroyed() && pageReady) {
+        wbWindow.webContents.send("workbench:repairs-changed");
+      }
+    },
   };
 }

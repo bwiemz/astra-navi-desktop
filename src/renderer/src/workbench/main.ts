@@ -9,6 +9,7 @@ import type { Wave2Snapshot } from "../../../shared/wave2Control.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../../../shared/workbench.ts";
 import { renderMemoryPanel } from "../mission-control/memory.ts";
 import { renderMissionsPanel } from "../mission-control/missions.ts";
+import { renderRepairLog } from "../mission-control/repairs.ts";
 import { renderWorkbenchAudioPanel } from "./audioCalibration.ts";
 import { createWorkbenchAvatarPanel } from "./avatarStudio.ts";
 import { renderWorkbenchPolicyPanel } from "./policyComposer.ts";
@@ -87,6 +88,39 @@ window.workbench.onSelectTab((tab) => {
   void refresh();
 });
 
+// Her repair log changed: only its card is drawn again, so nothing he is doing elsewhere on the
+// page is reset. A change during a read is read once more after it.
+let repairsHost: HTMLElement | null = null;
+let readingRepairs = false;
+let repairsChanged = false;
+
+async function refreshRepairLog(): Promise<void> {
+  if (readingRepairs || refreshBtn.disabled) {
+    repairsChanged = true;
+    return;
+  }
+  readingRepairs = true;
+  try {
+    const mc = await window.workbench.missionControl.getSnapshot();
+    const { repairs } = mc as MissionControlM4Snapshot;
+    if (lastMc) lastMc = { ...lastMc, repairs };
+    if (repairsHost) renderRepairLog(repairsHost, repairs);
+  } catch {
+    // The next change, or Refresh, reads it again.
+  } finally {
+    readingRepairs = false;
+    afterRepairRead();
+  }
+}
+
+function afterRepairRead(): void {
+  if (!repairsChanged) return;
+  repairsChanged = false;
+  void refreshRepairLog();
+}
+
+window.workbench.onRepairsChanged(() => void refreshRepairLog());
+
 function renderAll(): void {
   if (!lastMc || !lastPolicy || !lastXray || !lastAvatar || !lastWave2) return;
 
@@ -115,6 +149,9 @@ function renderAll(): void {
       workflows: lastMc.workflows,
     },
   );
+  repairsHost = document.createElement("div");
+  panelMap.missions.appendChild(repairsHost);
+  renderRepairLog(repairsHost, lastMc.repairs);
 
   renderMemoryPanel(panelMap.memory, lastMc.memories, lastMc.episodes, lastMc.thresholds, {
     onUpsertMemory: async (input) => {
@@ -202,6 +239,7 @@ async function refresh(): Promise<void> {
     setStatus(error instanceof Error ? error.message : String(error));
   } finally {
     refreshBtn.disabled = false;
+    afterRepairRead();
   }
 }
 

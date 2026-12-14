@@ -4,6 +4,7 @@ import type { ReplayReport } from "../core/replay.ts";
 import type { RuleAuditFinding, RuleAuditSeverity } from "../core/ruleAudit.ts";
 import type { CompiledSkillStatus } from "../core/skillCompiler.ts";
 import type { MissionInboxSnapshot } from "./missionInbox.ts";
+import type { RepairLogView } from "./repairEvents.ts";
 
 /**
  * Shared types and pure graph builders for the standalone Mission Control & Memory
@@ -151,6 +152,8 @@ export interface MissionControlSnapshot {
   compiledSkills: CompiledSkillInspectorItem[];
   policyGraph: PolicyConflictGraph;
   recentTurns: ReplayTurnView[];
+  /** Her repair log, when the daemon runs self-repair; left out when it cannot be read. */
+  repairs?: RepairLogView;
   agentQueue?: Array<{
     id: string;
     title: string;

@@ -119,6 +119,11 @@ const workbench: WorkbenchBridge = {
     ipcRenderer.on("workbench:select-tab", listener);
     return () => ipcRenderer.off("workbench:select-tab", listener);
   },
+  onRepairsChanged: (cb: () => void) => {
+    const listener = (): void => cb();
+    ipcRenderer.on("workbench:repairs-changed", listener);
+    return () => ipcRenderer.off("workbench:repairs-changed", listener);
+  },
 };
 
 contextBridge.exposeInMainWorld("workbench", workbench);

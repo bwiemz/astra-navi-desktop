@@ -37,4 +37,6 @@ export interface WorkbenchBridge {
   studioTools: StudioToolsBridge;
   wave2: Wave2Bridge;
   onSelectTab(cb: (tab: WorkbenchTab) => void): () => void;
+  /** Her repair log changed: the Repair log card reads it again. Carries nothing. */
+  onRepairsChanged(cb: () => void): () => void;
 }

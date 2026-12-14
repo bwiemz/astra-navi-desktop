@@ -299,6 +299,16 @@ export const ConfigSchema = z.object({
       fadeSeconds: z.number().min(2).max(20).default(6),
     })
     .prefault({}),
+  /**
+   * Self-repair: the supervisor repairs one of her own parts when it breaks, and tells the
+   * user only after `maxAttempts` tries have failed.
+   */
+  selfRepair: z
+    .object({
+      enabled: z.boolean().default(true),
+      maxAttempts: z.number().int().min(3).max(20).default(10),
+    })
+    .prefault({}),
   notices: z
     .object({
       /**
