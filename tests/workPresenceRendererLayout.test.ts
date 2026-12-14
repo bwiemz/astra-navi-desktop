@@ -79,6 +79,11 @@ function anchor(companion: CompanionPage): unknown {
   return companion.calls("window:layout").at(-1)?.args[1];
 }
 
+/** The side her body was drawn on when her window was last asked for a size: it sets the crop. */
+function drawn(companion: CompanionPage): unknown {
+  return companion.calls("window:layout").at(-1)?.args[2];
+}
+
 /** Her window as the app has sized it: the harness's window does not resize on its own. */
 async function windowIs(
   companion: CompanionPage,
@@ -246,12 +251,14 @@ describe("her balloon below her at a spot near the top (RB45, RB46)", () => {
     const companion = await open();
     await brain(companion, { type: "status", state: "thinking", spoken: false, initiated: false });
     expect(layout(companion)).toBe("balloon");
+    expect(drawn(companion)).toBe("bottom");
     await windowIs(companion, GROWN);
 
     await presence(companion, cue("travel", BELOW));
     // Her window shrinks about its bottom, where her body is still drawn.
     expect(layout(companion)).toBe("compact");
     expect(anchor(companion)).toBe("bottom");
+    expect(drawn(companion)).toBe("bottom");
     expect(drawnAtTop(companion)).toBe(false);
     await windowIs(companion, COMPACT);
     expect(drawnAtTop(companion)).toBe(true);
@@ -274,6 +281,7 @@ describe("her balloon below her at a spot near the top (RB45, RB46)", () => {
     expect(balloonShown(companion)).toBe(true);
     expect(layout(companion)).toBe("balloon");
     expect(anchor(companion)).toBe("top");
+    expect(drawn(companion)).toBe("top");
     await windowIs(companion, GROWN);
     expect(drawnAtTop(companion)).toBe(true);
   }, testLimit(30_000));
@@ -287,6 +295,7 @@ describe("her balloon below her at a spot near the top (RB45, RB46)", () => {
     await brain(companion, { type: "text", delta: "Done there." });
     await presence(companion, cue("done"));
     expect(anchor(companion)).toBe("top");
+    expect(drawn(companion)).toBe("top");
     await windowIs(companion, GROWN);
 
     await presence(companion, cue("return"));
@@ -294,6 +303,7 @@ describe("her balloon below her at a spot near the top (RB45, RB46)", () => {
     expect(balloonShown(companion)).toBe(false);
     expect(layout(companion)).toBe("compact");
     expect(anchor(companion)).toBe("top");
+    expect(drawn(companion)).toBe("top");
     await windowIs(companion, COMPACT);
     expect(drawnAtTop(companion)).toBe(true);
 
@@ -302,6 +312,7 @@ describe("her balloon below her at a spot near the top (RB45, RB46)", () => {
     expect(balloonShown(companion)).toBe(true);
     expect(layout(companion)).toBe("balloon");
     expect(anchor(companion)).toBe("bottom");
+    expect(drawn(companion)).toBe("bottom");
     await companion.until(() => companion.text("reply").includes("Done there."), "the reply");
   }, testLimit(30_000));
 
@@ -322,6 +333,7 @@ describe("her balloon below her at a spot near the top (RB45, RB46)", () => {
     expect(balloonShown(companion)).toBe(true);
     expect(layout(companion)).toBe("balloon");
     expect(anchor(companion)).toBe("bottom");
+    expect(drawn(companion)).toBe("bottom");
   }, testLimit(30_000));
 
   it("leaves a visit with her balloon above her as it was: it opens at 'done' and rides home", async () => {
@@ -336,7 +348,10 @@ describe("her balloon below her at a spot near the top (RB45, RB46)", () => {
     await presence(companion, cue("return"));
     expect(balloonShown(companion)).toBe(true);
     expect(companion.calls("window:layout")).toHaveLength(asked);
-    for (const call of companion.calls("window:layout")) expect(call.args[1]).toBe("bottom");
+    for (const call of companion.calls("window:layout")) {
+      expect(call.args[1]).toBe("bottom");
+      expect(call.args[2]).toBe("bottom");
+    }
   }, testLimit(30_000));
 });
 
@@ -367,6 +382,14 @@ describe("she always lands at her real home, drawn at the bottom of her window (
       .map((call) => call.args.slice(0, 2));
   }
 
+  /** The side her body was drawn on with each size asked for since `from`. */
+  function drawnSince(companion: CompanionPage, from: number): unknown[] {
+    return companion
+      .calls("window:layout")
+      .slice(from)
+      .map((call) => call.args[2]);
+  }
+
   it("ends the fold for an approval question while her window is compact, and grows it about its bottom", async () => {
     const companion = await open();
     await foldedOnTheWayHome(companion);
@@ -377,6 +400,7 @@ describe("she always lands at her real home, drawn at the bottom of her window (
     expect(companion.isShown("permission")).toBe(true);
     expect(layout(companion)).toBe("balloon");
     expect(anchor(companion)).toBe("bottom");
+    expect(drawn(companion)).toBe("bottom");
     await windowIs(companion, GROWN);
     expect(drawnAtTop(companion)).toBe(false);
 
@@ -396,6 +420,7 @@ describe("she always lands at her real home, drawn at the bottom of her window (
     expect(drawnAtTop(companion)).toBe(false);
     expect(layout(companion)).toBe("balloon");
     expect(anchor(companion)).toBe("bottom");
+    expect(drawn(companion)).toBe("bottom");
     // What was folded opens above her with it.
     expect(balloonShown(companion)).toBe(true);
     await companion.until(() => companion.text("reply").includes("Done there."), "the reply");
@@ -419,6 +444,8 @@ describe("she always lands at her real home, drawn at the bottom of her window (
     expect(askedSince(companion, asked)).toEqual([["compact", "bottom"]]);
     // Her body changes side only once the window is compact.
     expect(drawnAtTop(companion)).toBe(true);
+    // The window keeps its bottom corner while her body is still drawn at its top.
+    expect(drawnSince(companion, asked)).toEqual(["top"]);
 
     await windowIs(companion, COMPACT);
     expect(drawnAtTop(companion)).toBe(false);
@@ -427,6 +454,7 @@ describe("she always lands at her real home, drawn at the bottom of her window (
       ["compact", "bottom"],
       ["balloon", "bottom"],
     ]);
+    expect(drawnSince(companion, asked)).toEqual(["top", "bottom"]);
     await companion.until(() => companion.text("reply").includes("Pressed it."), "the reply");
   }, testLimit(30_000));
 
@@ -486,6 +514,7 @@ describe("she always lands at her real home, drawn at the bottom of her window (
       ["compact", "top"],
       ["balloon", "bottom"],
     ]);
+    expect(drawnSince(companion, asked)).toEqual(["top", "bottom"]);
   }, testLimit(30_000));
 
   it("at 'home' with the ask box open since 'done', keeps the fold until it closes", async () => {
@@ -519,5 +548,6 @@ describe("she always lands at her real home, drawn at the bottom of her window (
       ["compact", "bottom"],
       ["balloon", "bottom"],
     ]);
+    expect(drawnSince(companion, asked)).toEqual(["top", "bottom"]);
   }, testLimit(30_000));
 });

@@ -9,6 +9,10 @@
     <title>Astra Navi Desktop</title>
   </head>
   <body data-layout="compact" data-mood="neutral">
+    <!-- The part of her page that her window shows (src/renderer/src/windowBox.ts): everything
+         shown is inside it, down to its closing tag above the script; left unindented so the
+         lines inside keep their history. -->
+    <div id="window-box" class="window-box">
     <!-- The conversation so far, opened on purpose: a panel to the left of her. -->
     <section id="log" class="log" hidden aria-label="Conversation">
       <header class="log-head">
@@ -401,6 +405,8 @@
         <button class="button button-primary ask-send" type="submit">Send</button>
       </div>
     </form>
+    </div>
+    <!-- /window-box -->
 
     <script type="module" src="./src/main.ts"></script>
   </body>

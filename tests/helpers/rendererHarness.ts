@@ -34,6 +34,7 @@ import type {
   Presence,
   WebcamPresenceStatus,
 } from "../../src/shared/ipc.ts";
+import type { StageCropState } from "../../src/shared/stageCrop.ts";
 import type { WorkbenchTab } from "../../src/shared/workbench.ts";
 import {
   electronBus,
@@ -1348,6 +1349,11 @@ export interface CompanionPageOptions {
     SpatialContextBinderOptions,
     "getCursorPosition" | "getWindowAt" | "getElementAtPoint"
   >;
+  /**
+   * The part of her fixed page that her window shows, as `src/main/index.ts` puts it in every
+   * `AppState` (Linux crop mode). Unset, `AppState` carries none, as before crop mode.
+   */
+  stageCrop?: StageCropState;
 }
 
 /** The page's microphone: what a test makes it hear reaches the page's own capture code. */
@@ -1375,6 +1381,8 @@ export interface CompanionPage extends RendererPage {
   pushActiveWindowDirection(dir: ActiveWindowDirection | null): void;
   /** Pushes purely geometric Window Perching telemetry into the companion window. */
   pushPerchTelemetry(telemetry: PerchTelemetry): void;
+  /** Sends `stage:crop`, as main does after a crop change; later `AppState`s carry it too. */
+  pushStageCrop(state: StageCropState): void;
   /** Her settings as they are kept on disk now: see `settingsOnDisk`. */
   savedConfig(): Promise<Record<string, unknown>>;
 }
@@ -1476,6 +1484,7 @@ export async function openCompanionPage(
     let voice: VoiceController | null = null;
     let typedTaken = 0;
     let clickThrough = false;
+    let stageCrop = options.stageCrop;
     const sendToWindow = (channel: string, payload?: unknown): void => {
       if (browserWindow && !browserWindow.isDestroyed()) {
         browserWindow.webContents.send(channel, payload);
@@ -1530,6 +1539,7 @@ export async function openCompanionPage(
         liveSubtitles: config.value.liveSubtitles.enabled,
         clickThrough,
         inferenceBackend: daemon.getEffectiveInferenceLocality(),
+        ...(stageCrop !== undefined ? { stageCrop } : {}),
       };
     }
     const webcamStatuses: WebcamPresenceStatus[] = [];
@@ -1688,6 +1698,10 @@ export async function openCompanionPage(
           sendToWindow("stage:active-window-dir", dir),
         pushPerchTelemetry: (telemetry: PerchTelemetry) =>
           sendToWindow("stage:perch-telemetry", telemetry),
+        pushStageCrop: (state: StageCropState) => {
+          stageCrop = state;
+          sendToWindow("stage:crop", state);
+        },
         savedConfig: () => settingsOnDisk(dataDir, daemon),
       };
     });
