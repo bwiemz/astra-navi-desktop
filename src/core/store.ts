@@ -814,8 +814,9 @@ export class HerStore {
    * Opens the database as `new HerStore` does, for a program whose thread must not stop (the
    * app, which runs her in its main process): while another program holds the file, each try
    * waits for it at most `wait.tryMs`, and between tries the thread is free for `wait.pauseMs`.
-   * After `options.openWaitMs` (two minutes unless told) in all, it gives up with the same
-   * `HerStoreHeldError`; when `wait.signal` aborts, at once, with an `AbortError`. Either way
+   * Once `options.openWaitMs` (two minutes unless told) have passed since the first try that found
+   * the file held gave up, it gives up with the same `HerStoreHeldError`; when `wait.signal`
+   * aborts, at once, with an `AbortError`. Either way
    * nothing is opened. The tries together write what one open writes: a copy of an older file,
    * set aside once, and the vacuum owed since rows were sealed, run once, a later try emptying
    * the side file when the try that ran it had to wait for that. When only the vacuum is still
@@ -846,11 +847,17 @@ export class HerStore {
       error.name = "AbortError";
       return error;
     };
-    const began = Date.now();
+    // The limit counts from the end of the first try that found the file held (at most one try
+    // later than the wait began), as `new HerStore`'s (SQLite's busy timeout) starts only after its
+    // own work: the first try's key check, look and copy of an older file are not waiting. Counted
+    // from before them, they took a short limit's whole length on a busy machine, and she gave up
+    // held "for longer than" a limit she had not waited, never having said she was waiting. Set
+    // once: a try that does not find the file held opens it or fails for its own reason.
+    let heldSince: number | null = null;
     let told = false;
     for (;;) {
       if (wait.signal?.aborted) throw abandoned();
-      const leftMs = limitMs - (Date.now() - began);
+      const leftMs = heldSince === null ? limitMs : limitMs - (Date.now() - heldSince);
       try {
         return new HerStore(
           file,
@@ -859,7 +866,8 @@ export class HerStore {
         );
       } catch (error) {
         if (!(error instanceof HerStoreHeldError)) throw error;
-        if (Date.now() - began >= limitMs) {
+        heldSince ??= Date.now();
+        if (Date.now() - heldSince >= limitMs) {
           if (!earlier.vacuumLeft) throw new HerStoreHeldError(limitMs, error.cause);
           // Everything else is done: one more try opens it, the vacuum still owed.
           earlier.vacuumGivenUp = true;
