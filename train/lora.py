@@ -835,15 +835,15 @@ def train(settings: Settings) -> int:
             "mode": "sdft",
             "run": run,
             "steps": step,
-            "held_out_loss": best,
-            "mean_base_anchor_kl": round(mean_kl, 6),
+            "held_out_loss": best if math.isfinite(best) else None,
+            "mean_base_anchor_kl": round(mean_kl, 6) if math.isfinite(mean_kl) else None,
             "kl_beta": settings.kl_beta,
             "sdft_temp": settings.sdft_temp,
             "sdft_ce_weight": settings.sdft_ce_weight,
             "best_dir": str(best_dir),
         }
         (out / "sdft_report.json").write_text(
-            json.dumps(sdft_report, indent=2), encoding="utf-8"
+            json.dumps(sdft_report, indent=2, allow_nan=False), encoding="utf-8"
         )
     say(f"Finished. The best adapter is in {best_dir} (held-out loss {best:.4f}).")
     return 0
