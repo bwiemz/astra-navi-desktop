@@ -1093,43 +1093,53 @@ describe("H1.3a Manus Static KV Prefix Preservation & Prompt Byte-Identity", () 
     });
     expect(toolFree.tools).toEqual([]);
 
-    // 4b. Multi-turn append-only KV prefix immutability + MoodStream [Session context] stripping (verifier finding #3).
+    // 4b. Multi-turn append-only KV prefix immutability, zero Turn-0 user distortion, midnight rollover & MoodStream [Session context] stripping.
     const mtStabilizer = new SessionKvPrefixStabilizer();
     const sysWithDate = `${defaultPrompt}`;
     const t1 = mtStabilizer.stabilize({
       messages: [
         { role: "system", content: sysWithDate },
-        { role: "user", content: "First question" },
+        { role: "user", content: "Set a timer for 5 minutes." },
       ],
       tools: [tB],
       allowTools: true,
     });
+    // Turn 0 stays 100% verbatim: zero `[Session context]` pollution on user turn 0,
+    // and original tool schema key order (`type`, `properties`) is preserved verbatim by default!
+    expect(t1.messages[0]?.content).toBe(sysWithDate);
+    expect(t1.messages[1]?.content).toBe("Set a timer for 5 minutes.");
+    expect(JSON.stringify(t1.tools[0])).toBe(JSON.stringify(tB));
+
     const t2 = mtStabilizer.stabilize({
       messages: [
         { role: "system", content: sysWithDate },
-        { role: "user", content: "First question" },
-        { role: "assistant", content: "First answer" },
+        { role: "user", content: "Set a timer for 5 minutes." },
+        { role: "assistant", content: "Timer set for 5 minutes." },
         { role: "user", content: "Second question" },
       ],
       tools: [tB],
       allowTools: true,
     });
+    // Turn 3 simulates a midnight date rollover (`Today is ...` changed mid-session):
+    // Turn 1's frozen system prompt AND Turn 1..2 user messages stay 100% byte-identical!
     const t3 = mtStabilizer.stabilize({
       messages: [
-        { role: "system", content: sysWithDate },
-        { role: "user", content: "First question" },
-        { role: "assistant", content: "First answer" },
+        { role: "system", content: day2Prompt },
+        { role: "user", content: "Set a timer for 5 minutes." },
+        { role: "assistant", content: "Timer set for 5 minutes." },
         { role: "user", content: "Second question" },
         { role: "assistant", content: "Second answer" },
-        { role: "user", content: "Third question" },
+        { role: "user", content: "Third question after midnight" },
       ],
       tools: [tB],
       allowTools: true,
     });
     expect(t1.messages[0]).toEqual(t2.messages[0]);
+    expect(t1.messages[0]).toEqual(t3.messages[0]);
     expect(t1.messages[1]).toEqual(t2.messages[1]);
     expect(t2.messages[1]).toEqual(t3.messages[1]);
     expect(t2.messages[3]).toEqual(t3.messages[3]);
+    expect(String(t3.messages[5]?.content)).toContain("Today is 2099-01-02");
     expect(t2.stepReuseRatio).toBeGreaterThanOrEqual(0.8);
     expect(t3.stepReuseRatio).toBeGreaterThanOrEqual(0.8);
 

@@ -945,16 +945,24 @@ const CORE_ORDER_INDEX = new Map<string, number>(
   CANONICAL_CORE_TOOL_ORDER.map((name, idx) => [name, idx]),
 );
 
-/**
- * Lines inside a system prompt that vary over time or per-turn and therefore break prefix KV
- * cache reuse when placed inside `messages[0]`. Relocated deterministically to the prompt tail
- * without mutating `buildSystemPrompt()` defaults.
- */
-const VOLATILE_SYSTEM_LINE_PATTERNS: readonly RegExp[] = [
-  /^\s*-\s*Today is \d{4}-\d{2}-\d{2}\s*$/i,
-  /^\s*-\s*This is day \d+ since you came aboard\b.*$/i,
+/** Sub-day per-step/per-turn volatile lines (always relocated out of `messages[0]`). */
+const SUB_DAY_VOLATILE_LINE_PATTERNS: readonly RegExp[] = [
   /^\s*(?:Current (?:time|date|timestamp)|Timestamp|Now|Clock)\s*:\s*.*$/i,
   /^\s*\[(?:clock|now|timestamp|turn_state|runtime_state|ephemeral)\b[^\]]*\].*$/i,
+];
+
+/** Daily date/day-counter lines (constant all day; kept in `messages[0]` on Turn 1 unless midnight rollover or opt-in). */
+const DAILY_VOLATILE_LINE_PATTERNS: readonly RegExp[] = [
+  /^\s*-\s*Today is \d{4}-\d{2}-\d{2}\s*$/i,
+  /^\s*-\s*This is day \d+ since you came aboard\b.*$/i,
+];
+
+/**
+ * All volatile system prompt line patterns (sub-day + daily) used by `splitStaticSystemPrefix`.
+ */
+const VOLATILE_SYSTEM_LINE_PATTERNS: readonly RegExp[] = [
+  ...DAILY_VOLATILE_LINE_PATTERNS,
+  ...SUB_DAY_VOLATILE_LINE_PATTERNS,
 ];
 
 /** Recursively sorts object keys for byte-identical deterministic JSON serialization. */
@@ -1023,16 +1031,23 @@ export interface StaticSystemSplit {
  * When a prompt contains zero volatile lines, `staticPrefix === systemPrompt` verbatim and
  * `dynamicTail === ""`.
  */
-export function splitStaticSystemPrefix(systemPrompt: string): StaticSystemSplit {
+export function splitStaticSystemPrefix(
+  systemPrompt: string,
+  options?: { includeDailyLines?: boolean },
+): StaticSystemSplit {
   if (!systemPrompt) {
     return { staticPrefix: "", dynamicTail: "", relocatedLines: [] };
   }
+  const patterns =
+    options?.includeDailyLines === false
+      ? SUB_DAY_VOLATILE_LINE_PATTERNS
+      : VOLATILE_SYSTEM_LINE_PATTERNS;
   const lines = systemPrompt.split("\n");
   const staticLines: string[] = [];
   const relocatedLines: string[] = [];
 
   for (const line of lines) {
-    if (VOLATILE_SYSTEM_LINE_PATTERNS.some((re) => re.test(line))) {
+    if (patterns.some((re) => re.test(line))) {
       relocatedLines.push(line.trim());
     } else {
       staticLines.push(line);
@@ -1075,6 +1090,21 @@ export interface StabilizeWireRequestInput<
   messages: readonly TMsg[];
   tools: readonly TTool[];
   allowTools: boolean;
+  /**
+   * When true, recursively sorts tool schema JSON keys and applies `CANONICAL_CORE_TOOL_ORDER`.
+   * Defaults to `false` so default wire requests preserve exact original registry order and
+   * JSON Schema key order (`type`, `properties`, `required`) while still maintaining append-only
+   * tool ordering across turns within a session (never mutating Turn 1's tool order on Turn 2+).
+   */
+  canonicalizeToolSchemas?: boolean;
+  /**
+   * When true, eagerly relocates daily date/day-counter lines (`Today is YYYY-MM-DD`,
+   * `This is day N...`) out of `messages[0]` even on Turn 1. Defaults to `false` so Turn 0
+   * stays 100% byte-identical to `buildSystemPrompt()` (zero user-turn `[Session context]`
+   * distraction) while sub-day timestamps and mid-session midnight date rollovers are still
+   * automatically relocated without invalidating Turn 1's frozen KV prefix.
+   */
+  relocateDailyDateLines?: boolean;
   /**
    * When true, retains previously offered session tool schemas in the append-only table even
    * when omitted from `tools` (for callers applying decode-time GBNF/logit masking, reported in
@@ -1131,6 +1161,9 @@ export class SessionKvPrefixStabilizer<TTool extends KvToolSpecLike = KvToolSpec
    * so moving session context never invalidates KV prefixes retroactively!
    */
   private readonly pinnedTailByUserOrdinal = new Map<number, string>();
+  private frozenBaseSystemPrompt: string | null = null;
+  private frozenNonDailySystemBody: string | null = null;
+  private frozenDailySignature: string | null = null;
   private lastPinnedTail: string | null = null;
   private lastPrefixFingerprint: string | null = null;
   private lastPromptSerialization: string | null = null;
@@ -1147,6 +1180,9 @@ export class SessionKvPrefixStabilizer<TTool extends KvToolSpecLike = KvToolSpec
     this.sessionToolOrder.length = 0;
     this.sessionToolsByName.clear();
     this.pinnedTailByUserOrdinal.clear();
+    this.frozenBaseSystemPrompt = null;
+    this.frozenNonDailySystemBody = null;
+    this.frozenDailySignature = null;
     this.lastPinnedTail = null;
     this.lastPrefixFingerprint = null;
     this.lastPromptSerialization = null;
@@ -1166,16 +1202,19 @@ export class SessionKvPrefixStabilizer<TTool extends KvToolSpecLike = KvToolSpec
   stabilize<TMsg extends FoldableWireMessage>(
     input: StabilizeWireRequestInput<TMsg, TTool>,
   ): StabilizeWireRequestOutput<TMsg, TTool> {
-    // 1. Canonicalize incoming tools and preserve stable append-only ordering.
-    //    Never re-expose a tool omitted by security/routing unless `monotonicAppendOnly: true`
-    //    is explicitly enabled for decode-time GBNF/logit masking.
-    const canonicalIncoming = canonicalizeToolSchemasForKvPrefix(input.tools);
-    const incomingNames = new Set(canonicalIncoming.map((t) => t.function.name));
+    // 1. Preserve exact original tool schema & registry order by default (zero JSON-schema key
+    //    scrambling on Turn 0!), while maintaining append-only ordering across turns in a session.
+    //    Opt-in `canonicalizeToolSchemas: true` enables recursive key sorting + core-first sort.
+    const incomingList: readonly TTool[] =
+      input.canonicalizeToolSchemas === true
+        ? canonicalizeToolSchemasForKvPrefix(input.tools)
+        : input.tools.filter((t) => Boolean(t?.function?.name));
+    const incomingNames = new Set(incomingList.map((t) => t.function.name));
     let addedNewTools = false;
     let mutatedToolSchema = false;
 
-    if (input.allowTools && canonicalIncoming.length > 0) {
-      for (const tool of canonicalIncoming) {
+    if (input.allowTools && incomingList.length > 0) {
+      for (const tool of incomingList) {
         const name = tool.function.name;
         const existing = this.sessionToolsByName.get(name);
         if (!existing) {
@@ -1199,7 +1238,7 @@ export class SessionKvPrefixStabilizer<TTool extends KvToolSpecLike = KvToolSpec
         .map((name) => this.sessionToolsByName.get(name))
         .filter((t): t is TTool => t !== undefined);
       maskedOutToolNames.push(...effectiveTools.map((t) => t.function.name));
-    } else if (!input.allowTools || canonicalIncoming.length === 0) {
+    } else if (!input.allowTools || incomingList.length === 0) {
       effectiveTools = [];
     } else if (retainAll) {
       effectiveTools = this.sessionToolOrder
@@ -1236,54 +1275,94 @@ export class SessionKvPrefixStabilizer<TTool extends KvToolSpecLike = KvToolSpec
 
     const firstMsg = stabilizedMessages[0];
     if (firstMsg && firstMsg.role === "system" && typeof firstMsg.content === "string") {
-      const split = splitStaticSystemPrefix(firstMsg.content);
-      staticSystemContent = split.staticPrefix;
-      if (split.relocatedLines.length > 0) {
-        firstMsg.content = split.staticPrefix;
-        relocatedCount = split.relocatedLines.length;
-        this.dynamicLinesRelocated += relocatedCount;
+      // Sub-day volatile lines (`Current time:`, `Timestamp:`, `[clock]`, etc.) are ALWAYS
+      // relocated so per-turn clocks never invalidate KV prefixes. Daily lines (`Today is ...`,
+      // `This is day N...`) stay untouched in `messages[0]` on Turn 1 (zero Turn-0 user-message
+      // distortion!) and are relocated ONLY if `relocateDailyDateLines: true` OR if midnight
+      // rollover actually changes them mid-session relative to Turn 1's frozen prefix.
+      const subDaySplit = splitStaticSystemPrefix(firstMsg.content, { includeDailyLines: false });
+      const dailySplit = splitStaticSystemPrefix(subDaySplit.staticPrefix, {
+        includeDailyLines: true,
+      });
+      const currentDailyLines = dailySplit.relocatedLines;
+      const currentDailySig = currentDailyLines.join("\n");
+      const relocatedLines: string[] = [...subDaySplit.relocatedLines];
 
-        const userIndices: number[] = [];
-        for (let i = 1; i < stabilizedMessages.length; i += 1) {
-          if (stabilizedMessages[i]?.role === "user") {
-            userIndices.push(i);
+      if (input.relocateDailyDateLines === true) {
+        staticSystemContent = dailySplit.staticPrefix;
+        relocatedLines.push(...currentDailyLines);
+        firstMsg.content = dailySplit.staticPrefix;
+      } else if (this.frozenBaseSystemPrompt === null) {
+        this.frozenBaseSystemPrompt = subDaySplit.staticPrefix;
+        this.frozenNonDailySystemBody = dailySplit.staticPrefix;
+        this.frozenDailySignature = currentDailySig;
+        staticSystemContent = subDaySplit.staticPrefix;
+        firstMsg.content = subDaySplit.staticPrefix;
+      } else if (
+        dailySplit.staticPrefix === this.frozenNonDailySystemBody &&
+        currentDailySig !== this.frozenDailySignature
+      ) {
+        // Midnight date rollover mid-session: keep Turn 1's exact frozen system prefix byte-identical
+        // and relocate ONLY the updated daily line(s) onto the newest user turn!
+        staticSystemContent = this.frozenBaseSystemPrompt;
+        firstMsg.content = this.frozenBaseSystemPrompt;
+        relocatedLines.push(...currentDailyLines);
+      } else {
+        staticSystemContent = subDaySplit.staticPrefix;
+        firstMsg.content = subDaySplit.staticPrefix;
+      }
+
+      const dynamicTail =
+        relocatedLines.length > 0 ? `[Session context] ${relocatedLines.join(" | ")}` : "";
+      if (relocatedLines.length > 0) {
+        relocatedCount = relocatedLines.length;
+        this.dynamicLinesRelocated += relocatedCount;
+      }
+
+      const userIndices: number[] = [];
+      for (let i = 1; i < stabilizedMessages.length; i += 1) {
+        if (stabilizedMessages[i]?.role === "user") {
+          userIndices.push(i);
+        }
+      }
+
+      if (userIndices.length === 0) {
+        if (dynamicTail) {
+          stabilizedMessages.push({
+            role: "user",
+            content: dynamicTail,
+          } as TMsg);
+          this.lastPinnedTail = dynamicTail;
+        }
+      } else {
+        // Re-apply every previously pinned tail to its exact historical user turn
+        // so earlier messages NEVER mutate retroactively on subsequent turns!
+        let currentTailAlreadyPresent = false;
+        for (let ord = 0; ord < userIndices.length; ord += 1) {
+          const pinned = this.pinnedTailByUserOrdinal.get(ord);
+          const msgIdx = userIndices[ord];
+          const msg = msgIdx !== undefined ? stabilizedMessages[msgIdx] : undefined;
+          if (pinned && msg) {
+            appendTailToMessage(msg, pinned);
+            if (dynamicTail && pinned === dynamicTail) {
+              currentTailAlreadyPresent = true;
+            }
           }
         }
 
-        if (userIndices.length === 0) {
-          stabilizedMessages.push({
-            role: "user",
-            content: split.dynamicTail,
-          } as TMsg);
-          this.lastPinnedTail = split.dynamicTail;
-        } else {
-          // Re-apply every previously pinned tail to its exact historical user turn
-          // so earlier messages NEVER mutate retroactively on subsequent turns!
-          let currentTailAlreadyPresent = false;
-          for (let ord = 0; ord < userIndices.length; ord += 1) {
-            const pinned = this.pinnedTailByUserOrdinal.get(ord);
-            const msgIdx = userIndices[ord];
-            const msg = msgIdx !== undefined ? stabilizedMessages[msgIdx] : undefined;
-            if (pinned && msg) {
-              appendTailToMessage(msg, pinned);
-              if (pinned === split.dynamicTail) {
-                currentTailAlreadyPresent = true;
-              }
-            }
-          }
-
-          // Only pin the current dynamic tail onto the newest user turn when it is
-          // new/changed (or was evicted) and that user turn has not already been frozen.
+        // Only pin a new dynamic tail onto the newest user turn when volatile lines actually
+        // exist and differ from the last pinned tail (and that user turn is not already frozen).
+        if (dynamicTail) {
           const newestOrd = userIndices.length - 1;
           const newestIdx = userIndices[newestOrd];
           const newestMsg = newestIdx !== undefined ? stabilizedMessages[newestIdx] : undefined;
           const needsNewPin =
             !currentTailAlreadyPresent &&
-            (this.lastPinnedTail !== split.dynamicTail || this.pinnedTailByUserOrdinal.size === 0);
+            (this.lastPinnedTail !== dynamicTail || this.pinnedTailByUserOrdinal.size === 0);
           if (needsNewPin && newestMsg && !this.pinnedTailByUserOrdinal.has(newestOrd)) {
-            appendTailToMessage(newestMsg, split.dynamicTail);
-            this.pinnedTailByUserOrdinal.set(newestOrd, split.dynamicTail);
-            this.lastPinnedTail = split.dynamicTail;
+            appendTailToMessage(newestMsg, dynamicTail);
+            this.pinnedTailByUserOrdinal.set(newestOrd, dynamicTail);
+            this.lastPinnedTail = dynamicTail;
           }
         }
       }

@@ -3151,7 +3151,10 @@ class ManagedLlamaChatSession implements ChatSessionLike {
             foldTokensSaved: number;
           } => {
             const knownCtx = resolveContextBudget();
-            const reserveOut = Math.min(requestedMaxTokens, Math.floor(knownCtx * 0.35));
+            const reserveOut = Math.min(
+              requestedMaxTokens,
+              Math.max(1_024, Math.floor(knownCtx * 0.15)),
+            );
             const targetInput = Math.max(
               1_024,
               Math.floor(knownCtx * shrinkRatio) - reserveOut,
@@ -3178,7 +3181,7 @@ class ManagedLlamaChatSession implements ChatSessionLike {
           let attemptSource: readonly WireMessage[] = wire;
           let contextRetries = 0;
           let parseRetries = 0;
-          let shrinkRatio = 0.9;
+          let shrinkRatio = 0.95;
           let stepRes: SharedModelStepResult;
           for (;;) {
             const stabilized = this.kvPrefixStabilizer.stabilize({
