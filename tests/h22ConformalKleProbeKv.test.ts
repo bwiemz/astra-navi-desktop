@@ -1,0 +1,518 @@
+import { execFile } from "node:child_process";
+import { createServer, type RequestListener, type Server } from "node:http";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  calibrateConformalThreshold,
+  computeKernelLanguageEntropy,
+  computeStreamingSpanEntropy,
+  CONFIDENCE_ABSTAIN_MARKER,
+  ConformalCalibrationStore,
+  evaluateConformalAbstention,
+  runConditionalKleSampling,
+  StreamingEntropyMonitor,
+  symmetricEigenvaluesJacobi,
+  type ConformalCalibrationSample,
+} from "../src/core/conformalCalibration.ts";
+import type { Embedder } from "../src/core/embedder.ts";
+import {
+  estimateLongHorizonMissionKv,
+  negotiateKvCachePlan,
+  probeKvAndSpeculativeCapabilities,
+  resolveSpeculativeDecodingArgs,
+} from "../src/core/kvCompression.ts";
+import {
+  isLoopbackProbeUrl,
+  LlamaHiddenStateProbeClient,
+  scoreHiddenStateSummarySep,
+  scoreLookbackLensRisk,
+  type HiddenStateProbeAdapterLike,
+} from "../src/core/llamaHiddenStateProbe.ts";
+import {
+  buildManagedLlamaServerArgs,
+  parseLlamaServerHelpOutput,
+  type TokenLogprobEntry,
+} from "../src/core/llamaServerBackend.ts";
+import {
+  createConformalCalibrationTurnHook,
+  TurnHookPipeline,
+  type TurnHookContext,
+} from "../src/core/turnHooks.ts";
+
+const execFileAsync = promisify(execFile);
+const cleanups: (() => Promise<void>)[] = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  cleanups.push(() => rm(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+async function startLoopbackServer(
+  handler: RequestListener,
+): Promise<{ url: string; server: Server }> {
+  const server = createServer(handler);
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  cleanups.push(
+    () =>
+      new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      }),
+  );
+  const addr = server.address();
+  if (!addr || typeof addr !== "object") {
+    throw new Error("Expected loopback TCP address.");
+  }
+  return { url: `http://127.0.0.1:${addr.port}`, server };
+}
+
+const deterministicEmbedder: Embedder = {
+  async embed(texts: readonly string[]): Promise<Float32Array[]> {
+    return texts.map((text) => {
+      const vec = new Float32Array(128);
+      const tokens = text.toLowerCase().match(/[a-z0-9]+/g) ?? [];
+      for (const tok of tokens) {
+        let h = 2166136261;
+        for (let i = 0; i < tok.length; i += 1) {
+          h = Math.imul(h ^ tok.charCodeAt(i), 16777619);
+        }
+        const idx = Math.abs(h) % 128;
+        vec[idx] = (vec[idx] ?? 0) + 1;
+      }
+      return vec;
+    });
+  },
+};
+
+function makeConfidentLogprobs(): TokenLogprobEntry[] {
+  return ["Water", " boils", " at", " 100", " C."].map((token) => ({
+    token,
+    logprob: -0.02,
+    topLogprobs: [
+      { token, logprob: -0.02 },
+      { token: " alt", logprob: -4.2 },
+    ],
+  }));
+}
+
+function makeUncertainLogprobs(): TokenLogprobEntry[] {
+  return ["The", " Mars", " rover", " plate", " is", " XZ-991."].map((token) => ({
+    token,
+    logprob: -2.1,
+    topLogprobs: [
+      { token, logprob: -2.1 },
+      { token: " AB-1", logprob: -2.15 },
+      { token: " CD-2", logprob: -2.2 },
+      { token: " EF-3", logprob: -2.25 },
+      { token: " GH-4", logprob: -2.3 },
+    ],
+  }));
+}
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop();
+    if (fn) await fn();
+  }
+});
+
+describe("H2.2 Tier-1 Streaming n_probs Span Entropy & Tier-2 Conditional KLE", () => {
+  it("keeps confident turns at 0 extra passes and escalates high-entropy spans to exact von Neumann KLE", async () => {
+    const confidentMonitor = new StreamingEntropyMonitor();
+    confidentMonitor.pushBatch(makeConfidentLogprobs());
+    const lowReport = confidentMonitor.snapshot();
+    expect(lowReport.tokenCount).toBe(5);
+    expect(lowReport.shouldEscalateToKle).toBe(false);
+    expect(lowReport.highEntropySpans).toHaveLength(0);
+    expect(lowReport.normalizedUncertainty).toBeLessThan(0.25);
+
+    // Conditional KLE MUST NOT run when Tier-1 is confident
+    let kleSampleCalls = 0;
+    const skippedKle = await runConditionalKleSampling({
+      primaryReply: "Water boils at 100 C.",
+      tier1: lowReport,
+      sampleAlternative: async () => {
+        kleSampleCalls += 1;
+        return "unused";
+      },
+    });
+    expect(skippedKle.ran).toBe(false);
+    expect(kleSampleCalls).toBe(0);
+
+    // High-entropy generation escalates to Tier-2 KLE
+    const highReport = computeStreamingSpanEntropy(makeUncertainLogprobs());
+    expect(highReport.shouldEscalateToKle).toBe(true);
+    expect(highReport.highEntropySpans.length).toBeGreaterThanOrEqual(1);
+    expect(highReport.meanEntropy).toBeGreaterThan(1.5);
+
+    const kleRun = await runConditionalKleSampling({
+      primaryReply: "The Mars rover license plate is XZ-991.",
+      tier1: highReport,
+      embedder: deterministicEmbedder,
+      totalSamples: 3,
+      sampleAlternative: async (idx) => {
+        kleSampleCalls += 1;
+        return idx === 1
+          ? "Bananas grow on tropical palm islands in August."
+          : "Quantum submarines navigate Antarctic glaciers silently.";
+      },
+    });
+    expect(kleRun.ran).toBe(true);
+    expect(kleSampleCalls).toBe(2);
+    expect(kleRun.kle?.kernelBackend).toBe("embedder");
+    expect(kleRun.kle?.normalizedKle).toBeGreaterThan(0.55);
+
+    // Identical samples yield 0 von Neumann entropy; Jacobi eigensolver preserves unit trace
+    const consistentKle = await computeKernelLanguageEntropy([
+      "Water boils at 100 degrees Celsius.",
+      "Water boils at 100 degrees Celsius.",
+      "Water boils at 100 degrees Celsius.",
+    ]);
+    expect(consistentKle.vonNeumannEntropy).toBe(0);
+    expect(consistentKle.normalizedKle).toBe(0);
+    expect(consistentKle.eigenvalues[0]).toBeCloseTo(1, 5);
+
+    const eigs = symmetricEigenvaluesJacobi([
+      [0.5, 0.2],
+      [0.2, 0.5],
+    ]);
+    expect(eigs[0]).toBeCloseTo(0.7, 5);
+    expect(eigs[1]).toBeCloseTo(0.3, 5);
+  });
+
+  it("calibrates split-conformal threshold tau_hat and enforces Strict Verified Mode abstention", async () => {
+    const dir = await makeTempDir("astra-h22-cal-");
+    const samples: ConformalCalibrationSample[] = [
+      ...[0.08, 0.12, 0.16, 0.19, 0.22, 0.25, 0.28, 0.31, 0.34, 0.39, 0.42, 0.46].map((u, i) => ({
+        id: `ok-${i}`,
+        modelTier: "9B" as const,
+        uncertaintyScore: u,
+        isError: false,
+      })),
+      ...[0.56, 0.62, 0.68, 0.75, 0.81, 0.89].map((u, i) => ({
+        id: `err-${i}`,
+        modelTier: "9B" as const,
+        uncertaintyScore: u,
+        isError: true,
+      })),
+    ];
+
+    const profile = calibrateConformalThreshold(samples, { modelTier: "9B", alpha: 0.1 });
+    expect(profile.sampleCount).toBe(18);
+    expect(profile.empiricalErrorRateOnAdmitted).toBeLessThanOrEqual(0.1);
+    expect(profile.threshold).toBeGreaterThan(0.35);
+    expect(profile.threshold).toBeLessThan(0.56);
+
+    // Persist and reload durably via writeFileDurably
+    const storePath = join(dir, "conformal-profiles.json");
+    const store = new ConformalCalibrationStore({ filePath: storePath });
+    store.setProfile(profile);
+    await store.save();
+
+    const reloaded = new ConformalCalibrationStore({ filePath: storePath });
+    await reloaded.load();
+    expect(reloaded.getProfile("9B").threshold).toBe(profile.threshold);
+
+    // Strict Verified Mode abstains on uncertain reply and admits on confident reply
+    const lowTier1 = computeStreamingSpanEntropy(makeConfidentLogprobs());
+    const admitted = evaluateConformalAbstention({
+      replyText: "Water boils at 100 C.",
+      profile,
+      tier1: lowTier1,
+      strictVerifiedMode: true,
+    });
+    expect(admitted.action).toBe("admit");
+    expect(admitted.shouldAbstain).toBe(false);
+
+    const highTier1 = computeStreamingSpanEntropy(makeUncertainLogprobs());
+    const abstained = evaluateConformalAbstention({
+      replyText: "The Mars rover plate is XZ-991.",
+      profile,
+      tier1: highTier1,
+      strictVerifiedMode: true,
+    });
+    expect(abstained.action).toBe("abstain");
+    expect(abstained.shouldAbstain).toBe(true);
+    expect(abstained.marker).toBe(CONFIDENCE_ABSTAIN_MARKER);
+    expect(abstained.guardedReply).toContain(CONFIDENCE_ABSTAIN_MARKER);
+  });
+});
+
+describe("H2.2 Custom llama.cpp Hidden-State Probe Client, Graceful Stock Fallback & TurnHook Wiring", () => {
+  it("refuses non-loopback probe URLs and works end-to-end against both patched and stock loopback llama-server", async () => {
+    expect(isLoopbackProbeUrl("http://127.0.0.1:11435")).toBe(true);
+    expect(isLoopbackProbeUrl("http://[::1]:11435")).toBe(true);
+    expect(isLoopbackProbeUrl("https://evil.example/v1")).toBe(false);
+    expect(() => new LlamaHiddenStateProbeClient({ baseUrl: "http://192.168.1.25:8080" })).toThrow(
+      /loopback-only/i,
+    );
+
+    // 1. Live patched loopback llama-server returning SEPs + Lookback Lens telemetry
+    let sawAuth = "";
+    const patched = await startLoopbackServer((req, res) => {
+      if (req.url?.startsWith("/v1/probe/hidden-state")) {
+        sawAuth = String(req.headers["authorization"] ?? "");
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            schema_version: 1,
+            model: "Qwen3.5-9B-Q4_K_M",
+            slot_id: 0,
+            sep_entropy_score: 0.84,
+            lookback_ratio: 0.14,
+            head_lookback_ratios: [0.12, 0.15, 0.11, 0.18],
+            hidden_state_summary: [0.9, -0.8, 1.1, -0.95],
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const patchedClient = new LlamaHiddenStateProbeClient({
+      baseUrl: patched.url,
+      apiKey: "loopback-secret-token",
+      abstentionThreshold: 0.55,
+    });
+    // Structurally compatible with H1.2 HiddenStateProbeAdapter
+    const asAdapter: HiddenStateProbeAdapterLike = patchedClient;
+    expect(asAdapter.scoreUncertainty({ hiddenStateSummary: [1.5, -1.5, 1.4, -1.4] }).uncertainty).toBeGreaterThan(
+      0.5,
+    );
+    expect(scoreHiddenStateSummarySep([0.5, 0.5], [1, 1], 0)).toBeGreaterThan(0.7);
+    expect(scoreLookbackLensRisk(0.15)).toBeGreaterThan(scoreLookbackLensRisk(0.85));
+
+    const support = await patchedClient.checkEndpointSupport();
+    expect(support.supported).toBe(true);
+    expect(sawAuth).toBe("Bearer loopback-secret-token");
+
+    const patchedEval = await patchedClient.evaluate({
+      tokenLogprobs: makeUncertainLogprobs(),
+      slotId: 0,
+    });
+    expect(patchedEval.mode).toBe("patched_hidden_state");
+    expect(patchedEval.shouldAbstain).toBe(true);
+    expect(patchedEval.sepScore).toBeCloseTo(0.84, 3);
+    expect(patchedEval.lookbackHallucinationRisk).toBeGreaterThan(0.75);
+
+    // 2. Live stock loopback llama-server (returns 404 on /v1/probe/hidden-state) -> clean fallback!
+    const stock = await startLoopbackServer((_req, res) => {
+      res.writeHead(404);
+      res.end("Not Found");
+    });
+    const stockClient = new LlamaHiddenStateProbeClient({
+      baseUrl: stock.url,
+      abstentionThreshold: 0.55,
+    });
+    const stockSupport = await stockClient.checkEndpointSupport();
+    expect(stockSupport.supported).toBe(false);
+    const stockEval = await stockClient.evaluate({
+      tokenLogprobs: makeUncertainLogprobs(),
+    });
+    expect(stockEval.mode).toBe("stock_fallback");
+    expect(stockEval.sepScore).toBeNull();
+    expect(stockEval.uncertainty).toBeGreaterThan(0.5);
+
+    // 3. Full TurnHookPipeline integration (Strict Verified Mode abstains uncertain reply, admits confident reply)
+    const calStore = new ConformalCalibrationStore();
+    calStore.setProfile({
+      schemaVersion: 1,
+      modelTier: "9B",
+      alpha: 0.1,
+      threshold: 0.45,
+      sampleCount: 20,
+      correctSampleCount: 14,
+      errorSampleCount: 6,
+      empiricalErrorRateOnAdmitted: 0,
+      empiricalAbstentionRate: 0.3,
+      calibratedAt: "2026-12-14T00:00:00.000Z",
+    });
+
+    const pipeline = new TurnHookPipeline();
+    pipeline.register(
+      createConformalCalibrationTurnHook({
+        calibrationStore: calStore,
+        modelTier: "9B",
+        strictVerifiedMode: true,
+        probeClient: stockClient,
+        embedder: deterministicEmbedder,
+        sampleAlternative: async (ctx, idx) =>
+          `${ctx.userText} completely different alternative #${idx} penguins desert`,
+      }),
+    );
+
+    const uncertainCtx: TurnHookContext = {
+      userText: "What is the Mars rover plate?",
+      spoken: false,
+      isEvent: false,
+      away: false,
+      readOutsideText: false,
+      handsOff: false,
+      offeredTools: [],
+      usedTools: [],
+      replyText: "The Mars rover license plate is XZ-991.",
+      falseClaim: false,
+      flags: { tokenLogprobs: makeUncertainLogprobs() },
+    };
+    await pipeline.runBeforeCommit(uncertainCtx);
+    expect(uncertainCtx.falseClaim).toBe(true);
+    expect(uncertainCtx.replyText).toContain(CONFIDENCE_ABSTAIN_MARKER);
+
+    const confidentCtx: TurnHookContext = {
+      ...uncertainCtx,
+      userText: "At what temperature does water boil?",
+      replyText: "Water boils at 100 C.",
+      falseClaim: false,
+      flags: { tokenLogprobs: makeConfidentLogprobs() },
+    };
+    await pipeline.runBeforeCommit(confidentCtx);
+    expect(confidentCtx.falseClaim).toBe(false);
+    expect(confidentCtx.replyText).toBe("Water boils at 100 C.");
+  });
+});
+
+describe("H2.2 KV Compression (TurboQuant tq3_0 / Expected Attention) & EAGLE-3 / MTP CLI Flags", () => {
+  it("probes capabilities, negotiates -ctk/-ctv safely, and synthesizes EAGLE-3/MTP flags without removed --draft-max", () => {
+    const legacyEst = estimateLongHorizonMissionKv({
+      totalTokens: 131_072,
+      kvBytesPerToken: 16_384,
+      bits: 3,
+    });
+    expect(legacyEst.compressionRatio).toBeGreaterThan(4.5);
+
+    const patchedHelp = `
+      -fa, --flash-attn [on|off|auto]
+      -ctk, --cache-type-k TYPE (f16, q8_0, q4_0, tq3_0)
+      -ctv, --cache-type-v TYPE (f16, q8_0, q4_0, tq3_0)
+      --kv-compress MODE (expected-attention)
+      --spec-type TYPE (draft-mtp, draft-eagle3)
+      --spec-draft-n-max N
+      --enable-hidden-state-probe
+      --cache-ram N
+    `;
+    const caps = probeKvAndSpeculativeCapabilities(patchedHelp);
+    expect(caps.supportsTurboQuant3).toBe(true);
+    expect(caps.supportsExpectedAttention).toBe(true);
+    expect(caps.supportsEagle3).toBe(true);
+    expect(caps.supportsMtp).toBe(true);
+    expect(caps.supportsSpecDraftNMax).toBe(true);
+    expect(caps.supportsHiddenStateProbe).toBe(true);
+
+    // TurboQuant + Expected Attention negotiated when opted in & FA on
+    const tqPlan = negotiateKvCachePlan({
+      contextSize: 65_536,
+      flashAttention: true,
+      capabilities: caps,
+      preferTurboQuant: true,
+      preferExpectedAttention: true,
+    });
+    expect(tqPlan.turboQuantActive).toBe(true);
+    expect(tqPlan.expectedAttentionActive).toBe(true);
+    expect(tqPlan.cliArgs).toContain("tq3_0");
+    expect(tqPlan.cliArgs).toContain("expected-attention");
+
+    // Vulkan/CUDA safety invariant: flashAttention=false NEVER quantizes Value cache
+    const noFaPlan = negotiateKvCachePlan({
+      contextSize: 65_536,
+      flashAttention: false,
+      capabilities: caps,
+      preferTurboQuant: true,
+    });
+    expect(noFaPlan.turboQuantActive).toBe(false);
+    expect(noFaPlan.valueType).toBe("f16");
+
+    // EAGLE-3 and MTP flags strictly use --spec-draft-n-max (NEVER --draft-max)
+    const eagleArgs = resolveSpeculativeDecodingArgs({
+      mode: "eagle3",
+      draftTokens: 4,
+      draftModelPath: "/models/eagle3-draft.gguf",
+      capabilities: caps,
+    });
+    expect(eagleArgs.activeMode).toBe("eagle3");
+    expect(eagleArgs.cliArgs).toEqual([
+      "--spec-type",
+      "draft-eagle3",
+      "-md",
+      "/models/eagle3-draft.gguf",
+      "--spec-draft-n-max",
+      "4",
+    ]);
+    expect(eagleArgs.cliArgs).not.toContain("--draft-max");
+
+    const mtpArgs = resolveSpeculativeDecodingArgs({
+      mode: "mtp",
+      draftTokens: 3,
+      capabilities: caps,
+    });
+    expect(mtpArgs.activeMode).toBe("mtp");
+    expect(mtpArgs.cliArgs).toContain("--spec-type");
+    expect(mtpArgs.cliArgs).toContain("draft-mtp");
+    expect(mtpArgs.cliArgs).toContain("--spec-draft-n-max");
+    expect(mtpArgs.cliArgs).not.toContain("--draft-max");
+
+    // End-to-end buildManagedLlamaServerArgs + parseLlamaServerHelpOutput wiring
+    const parsedCaps = parseLlamaServerHelpOutput(patchedHelp, "/usr/local/bin/llama-server", 1);
+    const built = buildManagedLlamaServerArgs({
+      config: {
+        enabled: true,
+        modelPath: "/models/Qwen3.5-9B-Q4_K_M.gguf",
+        contextSize: 65_536,
+        flashAttention: true,
+        preferTurboQuant: true,
+        preferExpectedAttention: true,
+        speculativeMode: "eagle3",
+        draftModelPath: "/models/eagle3-draft.gguf",
+        mtpDraftTokens: 4,
+        enableHiddenStateProbe: true,
+      },
+      port: 11435,
+      apiKey: "test-key",
+      capabilities: parsedCaps,
+    });
+    expect(built.turboQuantActive).toBe(true);
+    expect(built.expectedAttentionActive).toBe(true);
+    expect(built.eagle3Enabled).toBe(true);
+    expect(built.hiddenStateProbeEnabled).toBe(true);
+    expect(built.args).toContain("tq3_0");
+    expect(built.args).toContain("expected-attention");
+    expect(built.args).toContain("draft-eagle3");
+    expect(built.args).toContain("--spec-draft-n-max");
+    expect(built.args).toContain("--enable-hidden-state-probe");
+    expect(built.args).not.toContain("--draft-max");
+  });
+
+  it("executes runnable scripts/calibrate-conformal.ts offline and persists durable conformal profiles", async () => {
+    const dir = await makeTempDir("astra-h22-cli-");
+    const outPath = join(dir, "calibrated.json");
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      ["scripts/calibrate-conformal.ts", "--offline", "--alpha", "0.10", "--json", "--out", outPath],
+      { cwd: process.cwd(), timeout: 15_000 },
+    );
+    const parsed = JSON.parse(stdout) as {
+      ok: boolean;
+      strictVerifiedSanityAbstained: boolean;
+      profiles: { modelTier: string; threshold: number; empiricalErrorRateOnAdmitted: number }[];
+    };
+    expect(parsed.ok).toBe(true);
+    expect(parsed.strictVerifiedSanityAbstained).toBe(true);
+    expect(parsed.profiles.some((p) => p.modelTier === "9B")).toBe(true);
+    for (const p of parsed.profiles) {
+      expect(p.empiricalErrorRateOnAdmitted).toBeLessThanOrEqual(0.1);
+    }
+
+    const savedRaw = JSON.parse(await readFile(outPath, "utf8")) as {
+      schemaVersion: number;
+      profiles: Record<string, { threshold: number }>;
+    };
+    expect(savedRaw.schemaVersion).toBe(1);
+    expect(savedRaw.profiles["9B"]?.threshold).toBeGreaterThan(0);
+  });
+});

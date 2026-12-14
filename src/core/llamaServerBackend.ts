@@ -13,6 +13,12 @@ import {
   type WireContextMessage,
 } from "./contextFit.ts";
 import {
+  negotiateKvCachePlan,
+  probeKvAndSpeculativeCapabilities,
+  resolveSpeculativeDecodingArgs,
+  type SpeculativeDecodingMode,
+} from "./kvCompression.ts";
+import {
   buildSafeLlamaRpcArgs,
   parseStrictLoopbackRpcEndpoint,
   probeLlamaServerBuildNumber,
@@ -1521,6 +1527,14 @@ export interface ManagedLlamaServerConfig {
   rpcEndpoints?: readonly string[];
   /** Optional `llama-server --version` string or numeric build number (`>= 12658` required for `--rpc`). */
   llamaCppBuild?: string | number | null;
+  /** Opt-in TurboQuant 3-bit KV cache (`-ctk tq3_0 -ctv tq3_0 -fa on`) when advertised by binary. */
+  preferTurboQuant?: boolean;
+  /** Opt-in Expected Attention KV compression (`--kv-compress expected-attention`) when advertised. */
+  preferExpectedAttention?: boolean;
+  /** Optional explicit speculative decoding mode (`"mtp"` | `"eagle3"` | `"external_draft"` | `"none"`). */
+  speculativeMode?: SpeculativeDecodingMode;
+  /** Opt-in loopback-only custom `llama.cpp` hidden-state / Lookback Lens probe flag (`--enable-hidden-state-probe`). */
+  enableHiddenStateProbe?: boolean;
 }
 
 export const DEFAULT_MANAGED_LLAMA_SERVER_CONFIG: Readonly<ManagedLlamaServerConfig> = {
@@ -1654,6 +1668,16 @@ export interface LlamaServerCapabilities {
   supportsFlashAttn?: boolean;
   /** True when `-ctk`, `-ctv`, AND `-fa` are all advertised by `llama-server --help`. */
   supportsAsymmetricKv?: boolean;
+  /** Probed TurboQuant 3-bit KV (`tq3_0`) capability from `kvCompression.ts`. */
+  supportsTurboQuant3?: boolean;
+  /** Probed Expected Attention KV compression flag support. */
+  supportsExpectedAttention?: boolean;
+  /** Probed `--spec-type draft-eagle3` speculative decoding support. */
+  supportsEagle3?: boolean;
+  /** Probed `--spec-draft-n-max` support (current upstream flag replacing removed `--draft-max`). */
+  supportsSpecDraftNMax?: boolean;
+  /** Probed `--enable-hidden-state-probe` custom loopback SEP/Lookback Lens endpoint support. */
+  supportsHiddenStateProbe?: boolean;
   /** Probed `--rpc` multi-GPU RPC flag support. */
   supportsRpc?: boolean;
 }
@@ -1678,12 +1702,10 @@ export function parseLlamaServerHelpOutput(
       : hasHelpFlag(helpText, "--moe-cache-size")
         ? "--moe-cache-size"
         : null;
-  const supportsCacheTypeK =
-    hasHelpFlag(helpText, "-ctk") || hasHelpFlag(helpText, "--cache-type-k");
-  const supportsCacheTypeV =
-    hasHelpFlag(helpText, "-ctv") || hasHelpFlag(helpText, "--cache-type-v");
-  const supportsFlashAttn =
-    hasHelpFlag(helpText, "-fa") || hasHelpFlag(helpText, "--flash-attn");
+  const kvSpecCaps = probeKvAndSpeculativeCapabilities(helpText);
+  const supportsCacheTypeK = kvSpecCaps.supportsCacheTypeK;
+  const supportsCacheTypeV = kvSpecCaps.supportsCacheTypeV;
+  const supportsFlashAttn = kvSpecCaps.supportsFlashAttn;
   return {
     probed: true,
     binaryPath,
@@ -1693,7 +1715,7 @@ export function parseLlamaServerHelpOutput(
     supportsMoeCacheCpuShare: hasHelpFlag(helpText, "--moe-cache-cpu-share"),
     supportsNCpuMoe: hasHelpFlag(helpText, "--n-cpu-moe"),
     supportsCpuMoe: hasHelpFlag(helpText, "--cpu-moe"),
-    supportsSpecType: hasHelpFlag(helpText, "--spec-type"),
+    supportsSpecType: kvSpecCaps.supportsSpecType,
     supportsMmproj: hasHelpFlag(helpText, "--mmproj"),
     supportsNoMmprojOffload: hasHelpFlag(helpText, "--no-mmproj-offload"),
     supportsKvUnified: hasHelpFlag(helpText, "--kv-unified"),
@@ -1716,7 +1738,12 @@ export function parseLlamaServerHelpOutput(
     supportsCacheTypeK,
     supportsCacheTypeV,
     supportsFlashAttn,
-    supportsAsymmetricKv: supportsCacheTypeK && supportsCacheTypeV && supportsFlashAttn,
+    supportsAsymmetricKv: kvSpecCaps.supportsAsymmetricKv,
+    supportsTurboQuant3: kvSpecCaps.supportsTurboQuant3,
+    supportsExpectedAttention: kvSpecCaps.supportsExpectedAttention,
+    supportsEagle3: kvSpecCaps.supportsEagle3,
+    supportsSpecDraftNMax: kvSpecCaps.supportsSpecDraftNMax,
+    supportsHiddenStateProbe: kvSpecCaps.supportsHiddenStateProbe,
     supportsRpc: hasHelpFlag(helpText, "--rpc"),
   };
 }
@@ -2338,6 +2365,10 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
   modelSupportsThinking: boolean;
   staticBasePrefixCacheActive: boolean;
   staticBasePrefixFileName: string | null;
+  turboQuantActive: boolean;
+  expectedAttentionActive: boolean;
+  eagle3Enabled: boolean;
+  hiddenStateProbeEnabled: boolean;
 } {
   const cfg = input.config;
   const licenseCheck = checkOmniInferenceModelLicense(
@@ -2461,6 +2492,40 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     }
   }
 
+  // H2.2 TurboQuant (`tq3_0`) / Expected Attention capability-gated KV negotiation
+  const negotiatedKv = negotiateKvCachePlan({
+    contextSize: effectiveContextSize,
+    flashAttention,
+    capabilities: caps,
+    preferTurboQuant: cfg.preferTurboQuant,
+    preferExpectedAttention: cfg.preferExpectedAttention,
+    asymmetricKv: cfg.asymmetricKv,
+    requestedKeyType: kvKeyPrecision,
+    requestedValueType: kvValuePrecision,
+  });
+  if (negotiatedKv.turboQuantActive) {
+    baseArgs = stripCliFlagPair(stripCliFlagPair(baseArgs, "-ctk"), "-ctv");
+    baseArgs.push("-ctk", "tq3_0", "-ctv", "tq3_0");
+  }
+  if (negotiatedKv.expectedAttentionActive) {
+    baseArgs.push("--kv-compress", "expected-attention");
+  }
+
+  // H2.2 EAGLE-3 speculative decoding capability-gated CLI flags (when explicitly selected)
+  const eagle3Resolved =
+    !mtpResolved.enabled && cfg.speculativeMode === "eagle3"
+      ? resolveSpeculativeDecodingArgs({
+          mode: "eagle3",
+          draftTokens: cfg.mtpDraftTokens ?? 3,
+          draftModelPath: cfg.draftModelPath ?? null,
+          capabilities: caps,
+        })
+      : null;
+  if (eagle3Resolved && eagle3Resolved.activeMode === "eagle3") {
+    baseArgs = stripCliFlagPair(baseArgs, "-md");
+    baseArgs.push(...eagle3Resolved.cliArgs);
+  }
+
   const args: string[] = [
     ...baseArgs,
     "--host",
@@ -2472,6 +2537,13 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     "-ngl",
     gpuLayers,
   ];
+
+  // H2.2 Loopback-only hidden-state / Lookback Lens probe flag (opt-in + probed supported)
+  const hiddenStateProbeEnabled =
+    cfg.enableHiddenStateProbe === true && caps?.supportsHiddenStateProbe === true;
+  if (hiddenStateProbeEnabled) {
+    args.push("--enable-hidden-state-probe");
+  }
 
   const mmprojPath = cfg.mmprojPath?.trim() || null;
   const unifiedVision = mmprojPath !== null;
@@ -2639,6 +2711,10 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     modelSupportsThinking,
     staticBasePrefixCacheActive,
     staticBasePrefixFileName,
+    turboQuantActive: negotiatedKv.turboQuantActive,
+    expectedAttentionActive: negotiatedKv.expectedAttentionActive,
+    eagle3Enabled: eagle3Resolved?.activeMode === "eagle3",
+    hiddenStateProbeEnabled,
   };
 }
 
