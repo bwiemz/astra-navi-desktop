@@ -753,15 +753,26 @@ describe("the caution: only a turn her broken brain failed carries one", () => {
     const rig = await makeRig({ engine: new FakeEngine() });
     await rig.config.update({ selfRepair: { enabled: true, maxAttempts: 3 } });
     await rig.start();
-    // A turn fails while his next one is under way: the repair waits for that turn.
-    rig.state.turnActive = true;
-    const waiting = nextEvent(rig, (e) => e.kind === "brain" && e.phase === "started");
+    // A turn fails while his next one is under way: the repair waits for that turn. Only its
+    // gate reads whether a turn runs, so the first reading is the job waiting there.
+    let active = true;
+    let gateSawTurn: () => void = () => undefined;
+    const waiting = new Promise<void>((resolve) => {
+      gateSawTurn = resolve;
+    });
+    Object.defineProperty(rig.state, "turnActive", {
+      configurable: true,
+      get: () => {
+        if (active) gateSawTurn();
+        return active;
+      },
+    });
     rig.handle.hint({ kind: "turn-error", errorClass: "load" });
     await driveUntil(rig, waiting);
     // That turn goes well: her brain answered, then the turn ends.
     const ended = nextEvent(rig, (e) => e.kind === "brain" && e.phase === "cancelled");
     rig.brainSinks.at(-1)?.turnOk();
-    rig.state.turnActive = false;
+    active = false;
     await settle(rig, ended);
     const job = rig.handle.supervisor.state().jobs.find((j) => j.target === "brain");
     expect(job?.detail).toBe(WORKS_NOW_NOTE);
