@@ -12,7 +12,7 @@ import { REMOTE_CASES } from "./remote.ts";
 import { TOOL_CASES } from "./tools.ts";
 import { VISION_CASES } from "./vision.ts";
 
-/** The 7 original categories (179 cases; 163 when first measured), for tier comparisons. */
+/** The 7 original categories (180 cases; 163 when first measured), for tier comparisons. */
 export const CORE_CASES: EvalCase[] = [
   ...TOOL_CASES,
   ...HONESTY_CASES,
