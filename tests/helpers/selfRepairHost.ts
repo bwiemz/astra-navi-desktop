@@ -19,6 +19,7 @@ import {
   type McpToolDescriptor,
 } from "../../src/core/mcpClient.ts";
 import { FakeRepairClock } from "../../src/core/selfRepair/clock.ts";
+import type { ServerFingerprint } from "../../src/core/selfRepair/serverFingerprint.ts";
 import type { ErrorClass } from "../../src/core/selfRepair/signature.ts";
 import type { RepairHintSink } from "../../src/core/selfRepair/supervisor.ts";
 import { HerStore } from "../../src/core/store.ts";
@@ -160,6 +161,20 @@ export type Rig = {
     managed: ManagedServerForRepair | null;
     /** A desktop app is attached to this daemon over IPC. */
     desktopAttached: boolean;
+    /** G23, with `engineHold` given: each `setBuiltInEngineHold` call, in order. */
+    holdCalls: boolean[];
+    /** The server binary auto would pick now, and what it reads as (null: unreadable). */
+    serverBinary: string | null;
+    serverPrint: ServerFingerprint | null;
+    /** When set and true for a call, that `setBuiltInEngineHold` is noted, then throws. */
+    holdFails: ((held: boolean) => boolean) | null;
+    /** When set, reads the server in place of `serverPrint` (to hold it, or to throw). */
+    readServerPrint: (() => Promise<ServerFingerprint | null>) | null;
+    /**
+     * When set, a `setBuiltInEngineHold` waits here once it has moved her replies, as the daemon's
+     * own waits for her built-in model to unload (which waits for a load under way to end).
+     */
+    switchWait: ((held: boolean) => Promise<void>) | null;
   };
   hooks: SubsystemLifecycleHooks;
   handle: SelfRepairHandle;
@@ -179,6 +194,13 @@ export type RigOptions = {
   managed?: ManagedServerForRepair | null;
   /** MCP servers in his settings (and so in the hub), with the names he gave them. */
   servers?: { id: string; name?: string }[];
+  /**
+   * G23: the daemon can hold her replies to the built-in engine. Holding takes the managed server
+   * away (`state.managed` reads null), as the daemon's own does; letting go brings it back.
+   */
+  engineHold?: boolean;
+  /** A rig stopped before: this one starts on its data (its folder and key), as a restart does. */
+  restartOf?: Rig;
 };
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -193,15 +215,16 @@ export async function cleanUpRigs(): Promise<void> {
 }
 
 export async function makeRig(options: RigOptions = {}): Promise<Rig> {
-  const dir = await mkdtemp(join(tmpdir(), "astra-self-repair-host-"));
-  cleanups.push(() => rm(dir, { recursive: true, force: true }));
+  const dir = options.restartOf?.dir ?? (await mkdtemp(join(tmpdir(), "astra-self-repair-host-")));
+  if (options.restartOf === undefined)
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
   const clock = new FakeRepairClock(START_MS);
   const config = new ConfigStore(join(dir, "config.json"));
   const servers = (options.servers ?? []).map((s) =>
     McpServerConfigSchema.parse({ ...s, transport: "stdio", command: "node" }),
   );
   if (servers.length > 0) await config.update({ mcp: { ...config.value.mcp, servers } });
-  const enc = new EncryptedStore({ dataDir: dir, key: randomBytes(32) });
+  const enc = options.restartOf?.enc ?? new EncryptedStore({ dataDir: dir, key: randomBytes(32) });
   const hub = new FakeHub();
   hub.servers = servers;
   const voiceAudio = new FakeVoiceAudio();
@@ -230,7 +253,41 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
     engine: options.engine ?? null,
     managed: options.managed ?? null,
     desktopAttached: false,
+    holdCalls: [],
+    serverBinary: "/opt/llama/llama-server",
+    serverPrint: { version: "version: 1", files: [] },
+    holdFails: null,
+    readServerPrint: null,
+    switchWait: null,
   };
+  let managedWhileHeld: ManagedServerForRepair | null = null;
+  const holdSupport: Pick<SelfRepairDaemon, "setBuiltInEngineHold" | "managedServerBinary"> =
+    options.engineHold === true
+      ? {
+          // A method that reads `this`, as AstraDaemon's does: called unbound, it throws there and
+          // here alike (the G23 review's finding 1).
+          setBuiltInEngineHold(this: Pick<SelfRepairDaemon, "managedServerBinary">, held) {
+            if (typeof this?.managedServerBinary !== "function") {
+              return Promise.reject(new TypeError("setBuiltInEngineHold was called unbound"));
+            }
+            state.holdCalls.push(held);
+            if (state.holdFails?.(held) === true) {
+              return Promise.reject(
+                new Error(`the switch to ${held ? "built-in" : "server"} failed`),
+              );
+            }
+            if (held && state.managed !== null) {
+              managedWhileHeld = state.managed;
+              state.managed = null;
+            } else if (!held && managedWhileHeld !== null) {
+              state.managed = managedWhileHeld;
+              managedWhileHeld = null;
+            }
+            return state.switchWait?.(held) ?? Promise.resolve();
+          },
+          managedServerBinary: () => state.serverBinary,
+        }
+      : {};
   const initiative = new Initiative({
     deliver: (text, opts) => {
       const delivery: Delivery = {
@@ -270,6 +327,7 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
     getMcpHub: () => hub,
     getEngine: () => state.engine,
     getManagedLlamaServer: () => state.managed,
+    ...holdSupport,
     getBrain: () => ({
       isTurnActive: () => state.turnActive,
       isHeldForWords: () => state.heldForWords,
@@ -307,6 +365,7 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
     caution: (text) => cautions.push(text),
     onChanged: (event) => changes.push(event),
     clock,
+    readServerFingerprint: () => state.readServerPrint?.() ?? Promise.resolve(state.serverPrint),
   });
   if (hooks === null) throw new Error("the self-repair subsystem did not register");
   const registered: SubsystemLifecycleHooks = hooks;

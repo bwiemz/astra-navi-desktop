@@ -30,8 +30,25 @@ export type ManagedServerLike = {
   answers?(signal: AbortSignal): Promise<boolean>;
 };
 
+/**
+ * G23: her built-in engine standing in for a managed server that would not start. `hold` stops the
+ * server and sends her replies to the built-in engine, kept across restarts while the server reads
+ * the same; `release` sends them back to the server, and with nothing held, or a release already
+ * under way (when `held` reads false), it ends with that one.
+ */
+export type EngineHoldLike = {
+  hold(): Promise<void>;
+  release(): Promise<void>;
+  held(): boolean;
+};
+
 export type BrainTargetDeps = {
   managedServer?: ManagedServerLike | null;
+  /**
+   * Given with the managed server when her built-in engine may stand in for it: then the ladder
+   * ends with `use-built-in-engine`, a workaround. Never with an outside provider.
+   */
+  engineHold?: EngineHoldLike;
   /**
    * False when her replies come from the managed server, not the model in this process: then
    * nothing reloads, rehashes or replaces the in-process model (a reload may download one she
@@ -61,6 +78,10 @@ const DOWNLOAD_STEP_TIMEOUT_MS = 60 * 60_000;
 const GATES_CHANGED = "A game or safe mode began during the check, so the brain was not reloaded.";
 const VERIFIED_WHAT = "it loaded and answered a short prompt";
 const REPLY_RUNNING = "A reply began during the check; the brain was left loaded.";
+const BUILT_IN_SILENT =
+  "Her built-in engine didn't answer a short prompt, so the server is tried again.";
+const HOLD_LET_GO =
+  "The built-in engine was let go during the switch (his Retry, or a change of his settings).";
 /** Why a job ends, untried, when he pauses the brain's download during it. */
 const DOWNLOAD_PAUSED_NOTE = "The brain's download was paused, so nothing more was tried.";
 /** Why a job ends when her brain turns out to need a graphics card this app can't find. */
@@ -68,7 +89,7 @@ const NEEDS_CARD_NOTE =
   "Her brain needs a graphics card in this app, and none was usable, so nothing more was tried.";
 
 export function brainTarget(engine: EngineLike, deps: BrainTargetDeps): RepairTarget {
-  const { managedServer } = deps;
+  const { managedServer, engineHold } = deps;
   const inProcess = deps.inProcess !== false;
   const fixes: RepairFix[] = [];
   if (inProcess) {
@@ -92,15 +113,44 @@ export function brainTarget(engine: EngineLike, deps: BrainTargetDeps): RepairTa
       run: async () => {
         // Its check, too, must prove his chosen brain, not a work-around left set.
         engine.setRepairOverride(null);
+        // Nor the built-in engine standing in: this step proves the server. Awaited even when the
+        // hold reads let go: a release of his settings may still be taking her model off the card.
+        await engineHold?.release();
         await managedServer.stop();
         await managedServer.ensureStarted();
       },
     });
+    if (!inProcess && engineHold !== undefined) {
+      fixes.push({
+        id: "use-built-in-engine",
+        gpu: true,
+        restartType: false,
+        workaround: true,
+        run: async (signal) => {
+          engine.setRepairOverride(null);
+          // The server is stopped first: one model on the card, never two.
+          await engineHold.hold();
+          try {
+            // His settings or Retry let the hold go meanwhile: nothing is loaded for it, nor
+            // worked around. Checked again after each wait.
+            if (!engineHold.held()) throw new Error(HOLD_LET_GO);
+            await engine.repairReload(signal);
+            if (!engineHold.held()) throw new Error(HOLD_LET_GO);
+            // Checked here, so a stand-in that doesn't answer is let go before the server's next try.
+            if (!(await engine.repairVerify(signal))) throw new Error(BUILT_IN_SILENT);
+            if (!engineHold.held()) throw new Error(HOLD_LET_GO);
+          } catch (error) {
+            await engineHold.release();
+            throw error;
+          }
+        },
+      });
+    }
   }
   if (inProcess) fixes.push(...inProcessFallbacks(engine, deps));
 
   const verify = async (signal: AbortSignal): Promise<boolean> => {
-    if (inProcess) return engine.repairVerify(signal);
+    if (inProcess || engineHold?.held() === true) return engine.repairVerify(signal);
     return (await managedServer?.answers?.(signal)) === true;
   };
 

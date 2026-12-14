@@ -211,6 +211,16 @@ describe("spokenReport and plainSummary", () => {
       "I'm repairing my voice.",
     );
   });
+  it("names the built-in engine standing in for her brain's server (G23)", () => {
+    const j = job({
+      target: "brain",
+      outcome: "worked_around",
+      fixThatWorked: "use-built-in-engine",
+    });
+    expect(spokenReport(j, "my brain")).toBe(
+      "At 14:02 my brain stopped. I couldn't fix it, so I worked around it: I switched to my built-in engine for now.",
+    );
+  });
   it("plainSummary equals spokenReport", () => {
     expect(plainSummary(gaveUp, "my hearing")).toBe(spokenReport(gaveUp, "my hearing"));
   });
