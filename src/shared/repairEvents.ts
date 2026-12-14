@@ -54,4 +54,6 @@ export interface RepairLogView {
   older: number;
   /** Her repair log did not answer in time: the card says so and shows no jobs (Minor 3). */
   unavailable?: boolean;
+  /** Her repair log could not be read this session: the card says so, and why (Minor 5). */
+  historyUnreadable?: boolean;
 }

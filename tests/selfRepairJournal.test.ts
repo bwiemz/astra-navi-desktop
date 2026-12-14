@@ -10,6 +10,7 @@ import { SealedLog } from "../src/core/sealedFile.ts";
 import {
   parseJournalRecord,
   parseSignature,
+  RepairHistoryUnreadable,
   RepairJournal,
   type JournalHost,
   type JournalRecord,
@@ -179,15 +180,28 @@ describe("RepairJournal folding", () => {
     expect(jobs.map((j) => j.id)).toEqual(["j1"]);
   });
 
-  it("returns empty results when the log cannot be read", async () => {
+  it("returns empty results when the log cannot be read, but says so: barred refuses to guess (Minor 5)", async () => {
     const dir = await makeDir();
     const log = new SealedLog(join(dir, "repairs.jsonl"));
+    const readAll = log.readAll.bind(log);
     log.readAll = (): Promise<unknown[]> => Promise.reject(new Error("locked"));
     const journal = new RepairJournal(join(dir, "repairs.jsonl"), log);
+    expect(journal.historyUnreadable).toBe(false);
     expect(await journal.jobs()).toEqual([]);
+    expect(journal.historyUnreadable).toBe(true);
     expect(await journal.recoverOpenAttempts()).toEqual([]);
     expect((await journal.fixStats(SIG)).size).toBe(0);
+    await expect(journal.barred(SIG)).rejects.toBeInstanceOf(RepairHistoryUnreadable);
+    // For the rest of the session, even once a read works again.
+    log.readAll = readAll;
+    await expect(journal.barred(SIG)).rejects.toBeInstanceOf(RepairHistoryUnreadable);
+    expect(journal.historyUnreadable).toBe(true);
+  });
+
+  it("a log that reads is not marked, and barred answers as before", async () => {
+    const { journal } = await makeJournal();
     expect((await journal.barred(SIG)).size).toBe(0);
+    expect(journal.historyUnreadable).toBe(false);
   });
 
   it("lets an append error through", async () => {

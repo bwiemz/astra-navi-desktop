@@ -40,7 +40,13 @@ function job(over: Partial<ListedJob> = {}): ListedJob {
   } as ListedJob;
 }
 
-type ListResult = { jobs: ListedJob[]; enabled: boolean; safeMode: boolean; maxAttempts: number };
+type ListResult = {
+  jobs: ListedJob[];
+  enabled: boolean;
+  safeMode: boolean;
+  maxAttempts: number;
+  historyUnreadable?: boolean;
+};
 
 function rig(list: Partial<ListResult> = {}, failWith?: string) {
   const calls: { method: string; params: unknown }[] = [];
@@ -110,6 +116,13 @@ describe("astra repairs", () => {
     const { code, out } = await rig().run(["repairs"]);
     expect(code).toBe(0);
     expect(out).toBe("Nothing has needed repairing.\n");
+  });
+
+  it("with a log that could not be read, says so instead of nothing needed repairing (Minor 5)", async () => {
+    const { out } = await rig({ historyUnreadable: true }).run(["repairs"]);
+    expect(out).toBe(
+      "Her repair log could not be read, so until she restarts she won't try a fix that uses the graphics card.\n",
+    );
   });
 
   it("when switched off, prints the jobs then the off line", async () => {

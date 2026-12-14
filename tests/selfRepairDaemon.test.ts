@@ -879,6 +879,19 @@ describe("on/off, attempts and safe mode, read live", () => {
 });
 
 describe("the RPCs", () => {
+  it("a log that cannot be read says so in repair.list, and repair.barred refuses to guess (Minor 5)", async () => {
+    const rig = await makeRig();
+    await rig.start();
+    expect(await rig.rpc("repair.list")).not.toHaveProperty("historyUnreadable");
+    const readAll = vi
+      .spyOn(SealedLog.prototype, "readAll")
+      .mockRejectedValue(new Error("bad key"));
+    onTestFinished(() => readAll.mockRestore());
+    expect(await rig.rpc("repair.list")).toMatchObject({ jobs: [], historyUnreadable: true });
+    const signature = { target: "voice:desktop", errorClass: "exit" };
+    await expect(rig.rpc("repair.barred", { signature })).rejects.toThrow(/could not be read/);
+  });
+
   it("repair.list gives the newest job first, with the switch and safe mode", async () => {
     const rig = await notesRig();
     await rig.start();

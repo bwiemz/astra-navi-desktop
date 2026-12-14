@@ -131,6 +131,9 @@ const QUIET_WINDOW_MS = 24 * 3_600_000;
 const FLAP_WINDOW_MS = 10 * 60_000;
 const OWN_CODE_ONCE_MS = 24 * 3_600_000;
 const SAFE_MODE_NOTE = "Repairs are paused in safe mode.";
+/** Why a ladder ran out sooner (Minor 5): its GPU fixes were left out. */
+export const GPU_BARRED_NOTE =
+  "Her repair log could not be read, so no fix that uses the graphics card was tried.";
 const KEPT_JOBS = 200;
 /**
  * A fix step's limit (I5): twice the longest wait the spec puts between tries (5 min). A restart
@@ -643,13 +646,16 @@ export class RepairSupervisor {
   private async plan(
     target: RepairTarget,
     signature: FailureSignature,
-  ): Promise<(index: number) => Step | undefined> {
-    // Unknown history (a failed read) is not an error: run the plain ladder.
+  ): Promise<{ stepAt: (index: number) => Step | undefined; gpuBarred: boolean }> {
+    // Unknown history (a failed read): the stats only order the ladder, so it runs plain; but a
+    // fix that crashed her before cannot be ruled out, so no GPU fix runs (R4 fail-safe, Minor 5).
     const [stats, barred] = await Promise.all([
       this.opts.journal.fixStats(signature).catch(() => new Map<string, FixStat>()),
-      this.opts.journal.barred(signature).catch(() => new Set<string>()),
+      this.opts.journal.barred(signature).catch(() => null),
     ]);
-    const ladder = target.fixes().filter((f) => !barred.has(f.id));
+    const all = target.fixes();
+    const ladder = all.filter((f) => (barred === null ? !f.gpu : !barred.has(f.id)));
+    const gpuBarred = barred === null && ladder.length < all.length;
     let learned: RepairFix | undefined;
     let bestVerified = 0;
     for (const fix of ladder) {
@@ -662,7 +668,7 @@ export class RepairSupervisor {
     const firstPass =
       learned === undefined ? ladder : [learned, ...ladder.filter((f) => f !== learned)];
     const repeats = ladder.filter((f) => f.restartType && f.workaround !== true);
-    return (index) => {
+    const stepAt = (index: number): Step | undefined => {
       const first = firstPass[index];
       if (first !== undefined) return { fix: first, waitMs: 0 };
       const r = index - firstPass.length;
@@ -670,6 +676,7 @@ export class RepairSupervisor {
       if (fix === undefined) return undefined;
       return { fix, waitMs: REPEAT_WAITS_MS[Math.min(r, REPEAT_WAITS_MS.length - 1)] ?? 0 };
     };
+    return { stepAt, gpuBarred };
   }
 
   private async execute(
@@ -778,14 +785,16 @@ export class RepairSupervisor {
     try {
       await this.limit();
       event("started", 0);
-      const stepAt = await this.plan(target, signature);
+      const { stepAt, gpuBarred } = await this.plan(target, signature);
       // `done` counts tries toward the limit; `seq` numbers every try, a skipped one too.
       let seq = 0;
       for (;;) {
         if (signal.aborted) return await finish("cancelled", null);
         if (base + done >= (await this.limit())) return await finish("gave_up", null);
         const step = stepAt(done);
-        if (step === undefined) return await finish("gave_up", null);
+        if (step === undefined) {
+          return await finish("gave_up", null, gpuBarred ? GPU_BARRED_NOTE : undefined);
+        }
         await clock.sleep(step.waitMs, signal);
         if (signal.aborted) return await finish("cancelled", null);
         // After the wait, so a gate passed before a long wait is never stale.

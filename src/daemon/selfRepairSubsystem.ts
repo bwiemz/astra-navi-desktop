@@ -726,6 +726,8 @@ export function registerSelfRepairSubsystem(
           enabled: enabled(),
           safeMode: safeMode(),
           maxAttempts: maxAttempts(),
+          // An empty list is then unknown, not empty, and GPU fixes are off (Minor 5).
+          ...(journal.historyUnreadable ? { historyUnreadable: true } : {}),
         };
       },
       "repair.retry": async (params) => {

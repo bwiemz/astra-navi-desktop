@@ -1,10 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { createRealClock, FakeRepairClock } from "../src/core/selfRepair/clock.ts";
-import type { JournalRecord } from "../src/core/selfRepair/journal.ts";
+import { RepairHistoryUnreadable, type JournalRecord } from "../src/core/selfRepair/journal.ts";
 import { spokenReport } from "../src/core/selfRepair/report.ts";
 import {
   FIX_TIMEOUT_MS,
   GATE_RECHECK_MS,
+  GPU_BARRED_NOTE,
   IN_USE_NOTE,
   IN_USE_WAIT_CAP_MS,
   RepairSupervisor,
@@ -36,6 +37,8 @@ class FakeJournal implements RepairJournalLike {
   /** Appends of these record types reject. */
   failTypes = new Set<string>();
   failStats = false;
+  /** `barred` refuses, as the real journal does once its log could not be read (Minor 5). */
+  failBarred = false;
   private held: (() => void)[] = [];
   private waiters: { match: (r: JournalRecord) => boolean; resolve: (r: JournalRecord) => void }[] =
     [];
@@ -72,6 +75,7 @@ class FakeJournal implements RepairJournalLike {
     return Promise.resolve(this.stats);
   }
   barred(): Promise<Set<string>> {
+    if (this.failBarred) return Promise.reject(new RepairHistoryUnreadable());
     return Promise.resolve(this.barredIds);
   }
   types(): string[] {
@@ -275,6 +279,27 @@ describe("RepairSupervisor job loop", () => {
     expect(await sup.runJob("brain", SIG, "h")).toBe("fixed");
     expect(fixOrder(journal)).toEqual(["b"]);
     expect(outcomes[0]?.attempts).toHaveLength(1);
+  });
+
+  it("with the repair log unreadable, leaves every GPU fix out and runs the rest (Minor 5)", async () => {
+    const journal = new FakeJournal();
+    journal.failBarred = true;
+    const { sup } = setup({ journal });
+    sup.addTarget(makeTarget([fix("gpu", { gpu: true }), fix("cpu")], always));
+    expect(await sup.runJob("brain", SIG, "h")).toBe("fixed");
+    expect(fixOrder(journal)).toEqual(["cpu"]);
+  });
+
+  it("with only GPU fixes and the log unreadable, gives up at once and says why (Minor 5)", async () => {
+    const journal = new FakeJournal();
+    journal.failBarred = true;
+    const { sup, outcomes } = setup({ journal });
+    sup.addTarget(makeTarget([fix("gpu", { gpu: true })], always));
+    expect(await sup.runJob("brain", SIG, "h")).toBe("gave_up");
+    expect(fixOrder(journal)).toEqual([]);
+    const [job] = outcomes;
+    expect(job).toMatchObject({ attempts: [], detail: GPU_BARRED_NOTE });
+    expect(spokenReport(job as RepairJob, "my brain")).toContain("there was no fix I could try");
   });
 
   it("awaits attempt-start before the fix runs", async () => {

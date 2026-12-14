@@ -206,6 +206,8 @@ export interface RepairListAnswer {
   enabled: boolean;
   safeMode: boolean;
   maxAttempts: number;
+  /** Her daemon could not read the log this session (Minor 5); unset from one that does not say. */
+  historyUnreadable?: boolean;
 }
 
 const JOB_OUTCOMES: ReadonlySet<unknown> = new Set([
@@ -256,7 +258,10 @@ function isListedJob(raw: unknown): raw is RepairJob & { label?: unknown } {
 /** The daemon's `repair.list` answer, or null when it is not one. */
 export function readRepairList(raw: unknown): RepairListAnswer | null {
   if (typeof raw !== "object" || raw === null) return null;
-  const { jobs, enabled, safeMode, maxAttempts } = raw as Record<string, unknown>;
+  const { jobs, enabled, safeMode, maxAttempts, historyUnreadable } = raw as Record<
+    string,
+    unknown
+  >;
   if (
     !Array.isArray(jobs) ||
     typeof enabled !== "boolean" ||
@@ -273,6 +278,7 @@ export function readRepairList(raw: unknown): RepairListAnswer | null {
     enabled,
     safeMode,
     maxAttempts,
+    ...(historyUnreadable === true ? { historyUnreadable: true } : {}),
   };
 }
 
@@ -312,6 +318,7 @@ export function repairLogView(list: RepairListAnswer, now: number): RepairLogVie
   return {
     enabled: list.enabled,
     safeMode: list.safeMode,
+    ...(list.historyUnreadable === true ? { historyUnreadable: true } : {}),
     older: Math.max(0, list.jobs.length - REPAIR_LOG_JOBS),
     jobs: list.jobs.slice(0, REPAIR_LOG_JOBS).map((job) => ({
       id: job.id,

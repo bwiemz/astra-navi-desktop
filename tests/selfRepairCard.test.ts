@@ -114,6 +114,8 @@ const EMPTY =
 const OFF = "Self-repair is off. Turn it on in Settings.";
 const SAFE = "Repairs are paused in safe mode.";
 const UNAVAILABLE = "Repair log unavailable right now.";
+const UNREADABLE =
+  "Her repair log could not be read, so until she restarts she won't try a fix that uses the graphics card.";
 
 function attempt(
   n: number,
@@ -457,6 +459,31 @@ describe("a repair log that does not answer (Minor 3)", () => {
     const said = [...container.querySelectorAll("article.card p.muted")].map((p) => p.textContent);
     expect(said).toEqual([UNAVAILABLE]);
     expect(rows(container)).toHaveLength(0);
+  });
+});
+
+describe("a repair log that could not be read (Minor 5)", () => {
+  it("the view carries it from repair.list, and the card says why instead of an empty log", async () => {
+    const list = readRepairList({
+      jobs: [],
+      enabled: true,
+      safeMode: false,
+      maxAttempts: 5,
+      historyUnreadable: true,
+    });
+    expect(list?.historyUnreadable).toBe(true);
+    const shown = list === null ? undefined : repairLogView(list, NOW);
+    expect(shown?.historyUnreadable).toBe(true);
+    const { container } = newPage();
+    await renderRepairLog(container, shown);
+    const said = [...container.querySelectorAll("article.card p.muted")].map((p) => p.textContent);
+    expect(said).toEqual([UNREADABLE]);
+  });
+
+  it("a daemon that does not say is read as before", () => {
+    const list = readRepairList({ jobs: [], enabled: true, safeMode: false, maxAttempts: 5 });
+    expect(list).not.toHaveProperty("historyUnreadable");
+    expect(list === null ? null : repairLogView(list, NOW)).not.toHaveProperty("historyUnreadable");
   });
 });
 

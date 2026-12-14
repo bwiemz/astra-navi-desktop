@@ -955,6 +955,7 @@ export async function runCli(
           enabled: boolean;
           safeMode: boolean;
           maxAttempts: number;
+          historyUnreadable?: boolean;
         };
         if (asJson) {
           out.write(`${JSON.stringify(list, null, 2)}\n`);
@@ -963,7 +964,12 @@ export async function runCli(
         const now = (deps.now ?? Date.now)();
         // The daemon sends the newest job first, with the label from its live config.
         const rows = list.jobs.map((j) => summaryRow(j, j.label, now, list.maxAttempts));
-        out.write(`${rows.length > 0 ? rows.join("\n") : "Nothing has needed repairing."}\n`);
+        // An empty list from a log that could not be read is unknown, not empty (Minor 5).
+        const none =
+          list.historyUnreadable === true
+            ? "Her repair log could not be read, so until she restarts she won't try a fix that uses the graphics card."
+            : "Nothing has needed repairing.";
+        out.write(`${rows.length > 0 ? rows.join("\n") : none}\n`);
         if (!list.enabled) out.write("Self-repair is off. Turn it on in Settings.\n");
         if (list.safeMode) out.write("Repairs are paused in safe mode.\n");
         return 0;

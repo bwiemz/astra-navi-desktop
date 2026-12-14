@@ -370,8 +370,20 @@ function fold(records: JournalRecord[]): Fold {
   return { records, jobs, judged, attemptIndex, protectedJobs, firstIndex };
 }
 
+/**
+ * The repair log could not be read this session, so which fixes crashed her is unknown (Minor 5).
+ * `barred` throws it rather than answer "none".
+ */
+export class RepairHistoryUnreadable extends Error {
+  constructor() {
+    super("Her repair log could not be read, so which fixes crashed her is not known.");
+    this.name = "RepairHistoryUnreadable";
+  }
+}
+
 export class RepairJournal {
   private readonly log: SealedLog;
+  private unreadable = false;
 
   constructor(file: string, log?: SealedLog) {
     this.log = log ?? new SealedLog(file);
@@ -409,12 +421,21 @@ export class RepairJournal {
     await this.log.whenWritten();
   }
 
-  /** Every valid record, in file order; nothing when the log cannot be read. */
+  /**
+   * True once a read of the log failed this session (Minor 5): an empty history is then unknown,
+   * not empty, for the rest of the session.
+   */
+  get historyUnreadable(): boolean {
+    return this.unreadable;
+  }
+
+  /** Every valid record, in file order; nothing when the log cannot be read (then marked). */
   private async readRecords(): Promise<JournalRecord[]> {
     let raw: unknown[];
     try {
       raw = await this.log.readAll();
     } catch {
+      this.unreadable = true;
       return [];
     }
     const records: JournalRecord[] = [];
@@ -472,9 +493,13 @@ export class RepairJournal {
     return stats;
   }
 
-  /** The fixes that crashed the process for this signature, unless "try again" came after. */
+  /**
+   * The fixes that crashed the process for this signature, unless "try again" came after. Throws
+   * `RepairHistoryUnreadable` once a read has failed this session: "none" would be a guess.
+   */
   async barred(sig: FailureSignature): Promise<Set<string>> {
     const records = await this.read();
+    if (this.unreadable) throw new RepairHistoryUnreadable();
     const { jobs, attemptIndex } = fold(records);
     let retryAt = -1;
     records.forEach((record, index) => {
