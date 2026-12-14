@@ -542,6 +542,144 @@ describe("pressing a control", () => {
     });
   });
 
+  describe("C1: a press by number goes by the list she was shown, with no listing between", () => {
+    const KATE_RECT = { x: 100, y: 100, width: 800, height: 600 };
+    const ADD = { x: 140, y: 120, width: 60, height: 24 };
+    const REMOVE_1 = { x: 140, y: 160, width: 60, height: 24 };
+    const REMOVE_2 = { x: 140, y: 200, width: 60, height: 24 };
+    // A "Remove" on every row: narrowed to "Remove" the list is R1 R2; in full, Add R1 R2.
+    const ROWS = [
+      { kind: "button", name: "Add", rect: ADD },
+      { kind: "button", name: "Remove", rect: REMOVE_1 },
+      { kind: "button", name: "Remove", rect: REMOVE_2 },
+    ];
+
+    /**
+     * The helper as hands.py behaves: each listing numbers what it lists from 1 and replaces its
+     * map, and a press by number goes to that number in its last listing.
+     */
+    function helperLike(hands: Rig["hands"], rows: { kind: string; name: string }[] = ROWS) {
+      let listed = rows;
+      const pressedRows: number[] = [];
+      hands.controls.mockImplementation(async (_where: unknown, words: string) => {
+        listed = rows.filter(
+          (row) => !words || row.name.toLowerCase().includes(words.toLowerCase()),
+        );
+        return {
+          window: "w",
+          controls: listed.map((row, index) => ({ n: index + 1, ...row })),
+          more: 0,
+          text: [],
+        };
+      });
+      hands.press.mockImplementation(
+        async (_where: unknown, wanted: { name?: string; which?: number }) => {
+          const row = listed[(wanted.which ?? 0) - 1];
+          if (!row) throw new NoSuchControl("NOMATCH");
+          pressedRows.push(rows.indexOf(row));
+          return { kind: row.kind, name: row.name };
+        },
+      );
+      return pressedRows;
+    }
+
+    function presenceLog(): { presence: ToolPresence; calls: WorkTargetRequest[] } {
+      const calls: WorkTargetRequest[] = [];
+      return {
+        calls,
+        presence: {
+          canShow: () => true,
+          target: async (req) => {
+            calls.push(req);
+            return null;
+          },
+          subject: async () => undefined,
+          launch: (_hint, run) => run(),
+        },
+      };
+    }
+
+    it("presses the narrowed number after a press by name offered the choices", async () => {
+      const { operate, hands } = rig({ adapter: true });
+      const pressedRows = helperLike(hands);
+      expect(await operate({ action: "press", window: "kate", name: "Remove" })).toBe(
+        'Several controls match "Remove". Say which by its number (which):\n1. button "Remove"\n2. button "Remove"',
+      );
+      expect(hands.controls).toHaveBeenCalledTimes(1);
+
+      await operate({ action: "press", window: "kate", which: 2 });
+      // No listing between the choices and the press: the helper reads 2 against R1 R2.
+      expect(hands.controls).toHaveBeenCalledTimes(1);
+      expect(hands.press).toHaveBeenCalledWith(
+        { pid: 4242, title: "notes.txt — Kate" },
+        { name: "Remove", which: 2 },
+      );
+      expect(pressedRows).toEqual([2]);
+    });
+
+    it("presses the listed number after a list filtered by words", async () => {
+      const { operate, hands } = rig({ adapter: true });
+      const pressedRows = helperLike(hands);
+      await operate({ action: "controls", window: "kate", name: "remove" });
+      expect(hands.controls).toHaveBeenCalledTimes(1);
+
+      await operate({ action: "press", window: "kate", which: 2 });
+      expect(hands.controls).toHaveBeenCalledTimes(1);
+      expect(hands.press).toHaveBeenCalledWith(
+        { pid: 4242, title: "notes.txt — Kate" },
+        { name: "Remove", which: 2 },
+      );
+      expect(pressedRows).toEqual([2]);
+    });
+
+    it("shows the press at the rect of the list she was shown, else at the window alone", async () => {
+      desk.rehearsing.mockReturnValue(true);
+      const withRects = presenceLog();
+      const shown = rig({ adapter: true, presence: withRects.presence });
+      helperLike(shown.hands);
+      await shown.operate({ action: "controls", window: "kate", name: "remove" });
+      await shown.operate({ action: "press", window: "kate", which: 2 });
+      expect(withRects.calls).toEqual([
+        { kind: "press", windowRect: KATE_RECT, elementRect: REMOVE_2 },
+      ]);
+
+      // The list she was shown had no rects. A fresh full listing, with rects, is not asked for:
+      // her hand goes to the window alone.
+      const bare = presenceLog();
+      const unplaced = rig({ adapter: true, presence: bare.presence });
+      helperLike(unplaced.hands);
+      unplaced.hands.controls.mockResolvedValueOnce({
+        window: "w",
+        controls: [
+          { n: 1, kind: "button", name: "Remove" },
+          { n: 2, kind: "button", name: "Remove" },
+        ],
+        more: 0,
+        text: [],
+      });
+      await unplaced.operate({ action: "controls", window: "kate", name: "remove" });
+      await unplaced.operate({ action: "press", window: "kate", which: 2 });
+      expect(bare.calls).toEqual([{ kind: "press", windowRect: KATE_RECT }]);
+    });
+
+    it("keeps no rect from the helper's own choices, which are not converted to screen space", async () => {
+      desk.rehearsing.mockReturnValue(true);
+      const log = presenceLog();
+      const { operate, hands } = rig({ adapter: true, presence: log.presence });
+      // The narrowed listing failed, so the helper's own search answers with the choices.
+      hands.controls.mockRejectedValue(new Error("listing failed"));
+      hands.press.mockRejectedValueOnce(
+        new SeveralControls(ROWS.slice(1).map((row, index) => ({ n: index + 1, ...row }))),
+      );
+      await operate({ action: "press", window: "kate", name: "Remove" });
+      hands.press.mockResolvedValue({ kind: "button", name: "Remove" });
+      log.calls.length = 0;
+      await operate({ action: "press", window: "kate", which: 2 });
+      expect(log.calls).toEqual([{ kind: "press", windowRect: KATE_RECT }]);
+      expect(hands.press).toHaveBeenLastCalledWith(expect.anything(), { name: "Remove", which: 2 });
+    });
+  });
+
   it("passes on the helper's own refusal in its words", async () => {
     const { operate, hands, audited } = rig();
     hands.press.mockRejectedValue(new HandsRefusal('The button "Save" is greyed out right now.'));

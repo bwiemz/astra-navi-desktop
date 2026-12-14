@@ -220,23 +220,51 @@ export function pickTarget(
   return front;
 }
 
+/** Where a listed control was on screen: geometry only, kept in the daemon's memory. */
+export interface ListedRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** One entry of a numbered list she was shown. */
+export interface ListedControl {
+  kind: string;
+  name: string;
+  /** Where the list said it was, so a press by number can be shown there without a new listing. */
+  rect?: ListedRect;
+}
+
 /** The names behind the numbers she was last shown, per window, so a number can be put into words. */
-const listedNames = new Map<string, Map<number, { kind: string; name: string }>>();
+const listedNames = new Map<string, Map<number, ListedControl>>();
 
 /** Records the numbered list she was just given for a window. */
 export function rememberListed(
   windowId: string,
-  controls: readonly { n: number; kind: string; name: string }[],
+  controls: readonly { n: number; kind: string; name: string; rect?: ListedRect }[],
 ): void {
-  listedNames.set(windowId, new Map(controls.map((c) => [c.n, { kind: c.kind, name: c.name }])));
+  listedNames.set(
+    windowId,
+    new Map(
+      controls.map(({ n, kind, name, rect }) => [
+        n,
+        {
+          kind,
+          name,
+          // Numbers copied: nothing else rides along.
+          ...(rect
+            ? { rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height } }
+            : {}),
+        },
+      ]),
+    ),
+  );
   if (listedNames.size > 20) listedNames.delete(listedNames.keys().next().value ?? "");
 }
 
 /** What a number in the last list for this window stands for, if anything. */
-export function listedControl(
-  windowId: string,
-  which: number,
-): { kind: string; name: string } | undefined {
+export function listedControl(windowId: string, which: number): ListedControl | undefined {
   return listedNames.get(windowId)?.get(which);
 }
 
