@@ -307,6 +307,11 @@ import { daemonWorkPresence, type WorkPresenceUiBridge } from "./workPresence.ts
 export type { HearingTranscriber, RecallModelStatus };
 
 const WATCH_EVERY_MS = 2 * 60 * 1000;
+/**
+ * How long a stop waits for her conversation to be saved before it closes the rest of her: well
+ * inside the 5 s a quit gives her whole closing, so the rest still has time to close.
+ */
+const CONVERSATION_SAVE_WAIT_MS = 3_000;
 const SUBSYSTEM_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 
 export interface DaemonSubsystemContext {
@@ -406,6 +411,8 @@ export interface AstraDaemonOptions {
   cacheDirOverride?: string;
   /** For tests: how often her transient folders are touched and a crash's cleared (ms). */
   transientHeartbeatMs?: number;
+  /** For tests: how long a stop waits for her conversation to be saved (ms; 3 s otherwise). */
+  conversationSaveWaitMs?: number;
   pluginsDir?: string;
   pluginSandboxOptions?: {
     platform?: NodeJS.Platform;
@@ -5320,6 +5327,22 @@ export class AstraDaemon {
     void this.sight?.rest();
 
     const closing = (async () => {
+      // Her conversation first: the reply being written is stopped, and it and every save her
+      // replies queued are written before anything that can be slow to close. A quit gives this
+      // closing 5 s and then the app exits. Saved last, as it was, behind an MCP server that
+      // would not exit, the reply he quit during and his message that started it were lost.
+      // Bounded on its own, so a reply that will not end or a disk that will not write cannot
+      // keep the rest of her from closing.
+      const talking = this.brain;
+      if (talking) {
+        const waitMs = this.options.conversationSaveWaitMs ?? CONVERSATION_SAVE_WAIT_MS;
+        if (!(await settledWithin(talking.hold(), waitMs))) {
+          console.warn(
+            `[daemon] Her conversation was still being saved after ${waitMs} ms. The rest of her closes now, and her last replies may not be kept.`,
+          );
+        }
+      }
+
       // Stop registered subsystems in reverse registration order.
       const reversed = [...this.subsystems.values()].reverse();
       for (const sub of reversed) {
