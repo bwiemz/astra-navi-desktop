@@ -68,7 +68,12 @@ import {
 } from "./riskRules.ts";
 import { isGitControlPath, isInGitControlArea } from "./gitRepoSafety.ts";
 import { isNetworkPath, withLinkMemo } from "./pathIdentity.ts";
-import { BRAIN_RETRY_ASK, isBrainPart, namesBrain } from "./selfRepair/chatControl.ts";
+import {
+  BRAIN_RETRY_ASK,
+  isBrainPart,
+  namesBrain,
+  REPAIR_AFTER_OUTSIDE_TEXT_ASK,
+} from "./selfRepair/chatControl.ts";
 import { gitRunsProgramIn, isReadOnlyCommand, parseSimpleCommandLine } from "./shell.ts";
 import {
   auditSecurityRules,
@@ -1821,6 +1826,23 @@ async function evaluateRuleVerdict(
         namesBrain(effectiveContext.ownTurnWords ?? "")
       ) {
         return { decision: "ask", sensitive: false, rememberable: false, reason: BRAIN_RETRY_ASK };
+      }
+      // Text from outside, read this conversation, could be what named the part and the action
+      // (his words name it too, or the tool refuses). A stop is how such text would switch off a
+      // protection, so his yes is the OK, every time.
+      if (
+        effectiveContext.readOutsideText === true ||
+        effectiveContext.visualTaint === true ||
+        effectiveContext.audioTaint === true ||
+        effectiveContext.mcpTaint === true ||
+        effectiveContext.contextPulseTaint === true
+      ) {
+        return {
+          decision: "ask",
+          sensitive: false,
+          rememberable: false,
+          reason: REPAIR_AFTER_OUTSIDE_TEXT_ASK,
+        };
       }
       return { decision: "allow" };
     case TOOLS.lookAtScreen:

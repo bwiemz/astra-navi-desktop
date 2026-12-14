@@ -1260,7 +1260,10 @@ export class Brain {
   private outsideNotes = 0;
   /** A `save_task` call worked in this reply (read by the follow-through check). */
   private turnSavedTask = false;
-  /** A `repair_part` call went through in this reply (read by the follow-through check). */
+  /**
+   * A `repair_part` call went through for this request (read by the follow-through check). Kept
+   * through her second goes, like his words, so a "fixed" said on the next go is caught too.
+   */
   private turnRepairAsked = false;
   /** Watches the order of her calls across every kind of tool; see `BrainDeps.sequenceGuard`. */
   private readonly sequenceGuard: ToolSequenceGuard;
@@ -2835,7 +2838,7 @@ export class Brain {
     this.actionsRun = 0;
     this.turnTools = [];
     this.turnSavedTask = false;
-    this.turnRepairAsked = false;
+    if (!message.correction) this.turnRepairAsked = false;
     this.tracedCalls = [];
     this.segmentHolds = [];
     this.untracedRuns = [];

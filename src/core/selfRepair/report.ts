@@ -334,20 +334,31 @@ export function selfCheckLine(
 const UNCHANGED = "Nothing was changed:";
 
 /** Her answer when the part was not named in his own words; nothing was started or stopped. */
-export const CHAT_REPAIR_NOT_HIS_WORDS = `${UNCHANGED} I start or stop a repair only when you ask me yourself and name the part, in your own words. Ask me again and say which part.`;
+export const CHAT_REPAIR_NOT_HIS_WORDS = `${UNCHANGED} I try a repair again or stop one only when you ask me to yourself, in your own words, and name the part. Ask me again, and say which part and what to do.`;
+
+/**
+ * How long a stopped repair stays stopped, in her words. It must match the supervisor's
+ * `GIVE_UP_LIFTS_MS`, which a test checks.
+ */
+export const STOPPED_FOR_WORDS = "six hours";
 
 /**
  * Her answer to `repair_part`, from fixed words, the part's label and counts only. A retry checks
  * the part first, and starts a repair only if it is still broken: her words say no more than that.
+ * Her brain is checked by her next reply, not at once, so its retry says that instead. A stop holds
+ * the part as `astra repair stop` does: no repair of it starts by itself until he asks, she is
+ * restarted, or `STOPPED_FOR_WORDS` pass.
  */
 export function chatRepairReply(outcome: RepairChatOutcome, label: string): string {
   switch (outcome.kind) {
     case "retrying":
-      return `I'm checking ${label} again now. If it's still broken, I'll start fixing it and tell you how it goes.`;
+      return outcome.brain === true
+        ? "My replies go to my brain's server again, so my next reply tries it. If it still fails, I'll start fixing it and tell you how it goes."
+        : `I'm checking ${label} again now. If it's still broken, I'll start fixing it and tell you how it goes.`;
     case "already":
-      return `${UNCHANGED} I'm already trying to fix ${label} (attempt ${Math.max(1, outcome.attempt)} of ${outcome.maxAttempts}). I'll tell you how it goes.`;
+      return `${UNCHANGED} I'm already trying to fix ${label} (try ${Math.max(1, outcome.attempt)} of ${outcome.maxAttempts}). I'll tell you how it goes.`;
     case "stopped":
-      return `I've stopped repairing ${label}. If it breaks again, I'll start again.`;
+      return `I've stopped repairing ${label}. I won't start on it again by myself for ${STOPPED_FOR_WORDS}, or until I'm restarted; ask me to try fixing it again if you want me to sooner.`;
     case "not-running":
       return `${UNCHANGED} I'm not repairing ${label} right now, so there was nothing to stop.`;
     case "off":

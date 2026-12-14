@@ -31,6 +31,7 @@ import {
 } from "../core/selfRepair/journal.ts";
 import {
   chatPart,
+  distinctLabels,
   type RepairChatControl,
   type RepairChatOutcome,
   type RepairChatPart,
@@ -47,6 +48,7 @@ import {
   selfCheckLine,
   spokenReport,
   targetOf,
+  totalTries,
 } from "../core/selfRepair/report.ts";
 import type { ServerFingerprint } from "../core/selfRepair/serverFingerprint.ts";
 import type { ErrorClass, FailureSignature } from "../core/selfRepair/signature.ts";
@@ -747,17 +749,21 @@ export function registerSelfRepairSubsystem(
       if (own.length === 0) return [];
       // Named so she can say they are the desktop app's to repair, not so she can repair them.
       const desktop = desktopHere() ? ["voice:desktop", "hearing:desktop"] : [];
-      return [...own, ...desktop].flatMap((key) => {
-        const id = partOf(key);
-        return id === null ? [] : [chatPart(id, mcpNames)];
-      });
+      // A server named like one of her parts, or like another server, is told apart by its id.
+      return distinctLabels(
+        [...own, ...desktop].flatMap((key) => {
+          const id = partOf(key);
+          return id === null ? [] : [chatPart(id, mcpNames)];
+        }),
+      );
     },
     retry: async (key) => {
       const refused = chatRefusal(key);
       if (refused !== null) return refused;
       if (supervisor.isRunning(key)) {
         const job = supervisor.state().jobs.find((j) => j.target === key && j.outcome === null);
-        return { kind: "already", attempt: job?.attempts.length ?? 0, maxAttempts: maxAttempts() };
+        const attempt = job === undefined ? 0 : totalTries(job);
+        return { kind: "already", attempt, maxAttempts: maxAttempts() };
       }
       try {
         await retryPart(key);
@@ -768,7 +774,7 @@ export function registerSelfRepairSubsystem(
         );
         return { kind: "failed" };
       }
-      return { kind: "retrying" };
+      return key === "brain" ? { kind: "retrying", brain: true } : { kind: "retrying" };
     },
     stop: (key) => {
       const refused = chatRefusal(key);

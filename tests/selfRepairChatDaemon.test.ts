@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ResolvedModel } from "../src/core/models.ts";
 import { SealedLog } from "../src/core/sealedFile.ts";
 import type { RepairChatControl } from "../src/core/selfRepair/chatControl.ts";
+import { GIVE_UP_LIFTS_MS } from "../src/core/selfRepair/supervisor.ts";
 import type { JournalRecord } from "../src/core/selfRepair/journal.ts";
 import type { EngineForRepair } from "../src/daemon/selfRepairSubsystem.ts";
 import {
@@ -108,6 +109,20 @@ describe("the parts her chat may name", () => {
     expect(controlOf(rig).parts()).toEqual([]);
   });
 
+  it("a server he named like her brain is told apart by its id, so it is never taken for her brain", async () => {
+    const rig = await makeRig({
+      engine: new FakeEngine(),
+      servers: [{ id: "brainstorm", name: "Brain" }],
+      host: "cli",
+    });
+    await rig.start();
+    const labels = controlOf(rig)
+      .parts()
+      .map((p) => [p.key, p.label]);
+    expect(labels).toContainEqual(["brain", "Brain"]);
+    expect(labels).toContainEqual(["mcp:brainstorm", "Brain (brainstorm)"]);
+  });
+
   it("the desktop app's voice and hearing too, only where a desktop app is there to repair them", async () => {
     const app = await makeRig({ host: "app" });
     await app.start();
@@ -191,7 +206,8 @@ describe("a retry asked for in chat", () => {
       order.push("end-override");
       return Promise.resolve();
     });
-    expect(await controlOf(rig).retry("brain")).toEqual({ kind: "retrying" });
+    // Her answer says her next reply tries it: the brain's probe reads how her last turn went.
+    expect(await controlOf(rig).retry("brain")).toEqual({ kind: "retrying", brain: true });
     expect(order).toEqual(["end-override", "retry"]);
   });
 
@@ -221,10 +237,17 @@ describe("a stop asked for in chat", () => {
     await rig.handle.whenReported();
     expect(rig.notices).toEqual([]);
     expect(rig.handle.supervisor.isRunning("mcp:files")).toBe(false);
-    // Latched: the next poll does not start it again.
+    // Latched: the next poll does not start it again...
     const connects = rig.hub.connects.length;
     await rig.clock.advance(5 * 60_000);
     expect(rig.hub.connects.length).toBe(connects);
+    // ...for the six hours her answer names; then a poll that finds it broken repairs it again.
+    await rig.clock.advance(GIVE_UP_LIFTS_MS - 5 * 60_000 - 60_000);
+    expect(rig.hub.connects.length).toBe(connects);
+    const again = nextEvent(rig, (e) => e.phase === "attempt");
+    await rig.clock.advance(2 * 60_000);
+    await driveUntil(rig, again);
+    expect(rig.handle.supervisor.isRunning("mcp:files")).toBe(true);
   });
 
   it("with nothing running stops nothing", async () => {

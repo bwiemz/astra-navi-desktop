@@ -39,6 +39,7 @@ import {
 } from "./permissions.ts";
 import { isAmbiguousClock, settleWhen, type ReminderStore } from "./reminders.ts";
 import {
+  asksFor,
   namedIn,
   type RepairChatControl,
   type RepairChatOutcome,
@@ -578,7 +579,7 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
       ? {
           [TOOLS.repairPart]: defineChatSessionFunction({
             description:
-              "Check one of your own parts again and repair it if it is still broken (retry), or end the repair of it that is running now (stop). Only when Captain asks you to in their own words and names the part. Nothing else can be repaired with it, and it never changes your settings. self_check tells you how your repairs went.",
+              'For "try fixing X again", "have another go at repairing X" or "stop repairing X", when X is one of your own parts: your brain, your voice, your hearing, or one of your tool connections (part lists them by name). retry checks that part again and repairs it if it is still broken; stop ends the repair of it running now. Only when Captain asks in their own words and names the part. Nothing else can be repaired with it, and it never changes your settings. It only starts or stops a repair: the part is not fixed until a report says so. self_check tells you how your repairs went.',
             params: {
               type: "object",
               properties: {
@@ -591,7 +592,8 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
                 part: {
                   type: "string",
                   enum: repairParts.map((part) => part.label),
-                  description: "Which of your parts.",
+                  description:
+                    "Which of your parts, by its name here. A tool connection is named as Captain set it up.",
                 },
               },
               required: ["action", "part"],
@@ -611,9 +613,11 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
                   .parts()
                   .find((p) => p.label.toLowerCase() === given || p.key === given);
                 if (part === undefined) return chatRepairReply({ kind: "unknown" }, input.part);
-                // His own words for this request must name it: an event, a job's carry-on text, a
-                // web page, an MCP result or her own words read back never start or stop a repair.
-                if (!namedIn(host.policy().ownTurnWords ?? "", part.names)) {
+                // His own words for this request must name it and ask for this action: an event, a
+                // job's carry-on text, a web page, an MCP result or her own words read back never
+                // start or stop a repair.
+                const ownWords = host.policy().ownTurnWords ?? "";
+                if (!namedIn(ownWords, part.names) || !asksFor(input.action, ownWords)) {
                   return CHAT_REPAIR_NOT_HIS_WORDS;
                 }
                 const outcome: RepairChatOutcome =

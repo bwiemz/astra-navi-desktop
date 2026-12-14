@@ -20,9 +20,16 @@ export interface RepairChatPart {
 
 /** What came of a call, as the host reports it. `report.ts` turns it into her fixed words. */
 export type RepairChatOutcome =
-  /** A retry: the part is checked again at once, and repaired if it is still broken. */
-  | { kind: "retrying" }
-  /** A retry of a part whose job is already running: nothing new is started. */
+  /**
+   * A retry: the part is checked again at once, and repaired if it is still broken. Her brain
+   * (`brain`) is checked by her next reply instead: its probe reads how her last turn went.
+   */
+  | { kind: "retrying"; brain?: boolean }
+  /**
+   * A retry of a part whose job is already running: nothing new is started, and nothing else is
+   * done (a brain job's stand-in keeps standing in, unlike `astra repair retry`, which ends it).
+   * `attempt` counts the whole run's tries, as the Repair log does.
+   */
   | { kind: "already"; attempt: number; maxAttempts: number }
   /** A stop: the running job was ended. */
   | { kind: "stopped" }
@@ -55,8 +62,21 @@ export interface RepairChatControl {
 export const BRAIN_RETRY_ASK =
   "This tries her brain's server again: her replies move back to it from her built-in engine or a smaller brain, if one is standing in. If it still won't start, her repairs move them off it again.";
 
-const BRAIN_NAMES: readonly string[] = ["brain", "model", "llama"];
-const VOICE_NAMES: readonly string[] = ["voice", "speech", "speaking", "talking", "tts"];
+/**
+ * The question any repair_part call puts once text from outside has been read in this conversation
+ * (a page, a file, a tool's answer, what the PC showed or played): that text could have asked for
+ * the call, so his yes is the OK. Never remembered.
+ */
+export const REPAIR_AFTER_OUTSIDE_TEXT_ASK =
+  "She has read text from outside in this conversation (a page, a file, a tool's answer, or what the PC showed or played), so she checks with you before she starts or stops a repair.";
+
+/**
+ * Words that name her parts, in her three languages. Japanese and Chinese are matched a character at
+ * a time (see `plain`), since they are written without spaces. "talking" and "speaking" are left
+ * out: "stop talking" is about her reply, not her voice's repair.
+ */
+const BRAIN_NAMES: readonly string[] = ["brain", "model", "llama", "脳", "ブレイン", "脑"];
+const VOICE_NAMES: readonly string[] = ["voice", "speech", "tts", "声", "音声", "语音"];
 const HEARING_NAMES: readonly string[] = [
   "hearing",
   "ears",
@@ -65,6 +85,53 @@ const HEARING_NAMES: readonly string[] = [
   "mic",
   "transcription",
   "whisper",
+  "耳",
+  "聴覚",
+  "マイク",
+  "听力",
+  "听觉",
+  "麦克风",
+];
+/**
+ * Words that ask for each action. His words must hold one for the action called, so text from
+ * elsewhere that names the part cannot turn his "why does Files keep crashing" into a stop. The stop
+ * list is kept narrow on purpose: a stop is the call injected text would want.
+ */
+const STOP_WORDS: readonly string[] = [
+  "stop",
+  "cancel",
+  "quit",
+  "end",
+  "halt",
+  "abort",
+  "やめ",
+  "止め",
+  "中止",
+  "停止",
+  "别修",
+  "别再修",
+  "不要修",
+  "不要再修",
+];
+const RETRY_WORDS: readonly string[] = [
+  "again",
+  "retry",
+  "try",
+  "fix",
+  "fixing",
+  "repair",
+  "repairing",
+  "restart",
+  "reconnect",
+  "another",
+  "もう一度",
+  "直",
+  "修理",
+  "修復",
+  "再",
+  "重试",
+  "修复",
+  "修",
 ];
 /** Words in a server's name that name nothing in particular. */
 const GENERIC_NAME_WORDS: ReadonlySet<string> = new Set([
@@ -80,10 +147,15 @@ const GENERIC_NAME_WORDS: ReadonlySet<string> = new Set([
   "for",
 ]);
 
-/** Lower case, with every run of anything but letters and digits made one space. */
+/**
+ * Lower case, with every run of anything but letters and digits made one space, and each Japanese
+ * or Chinese character made a word of its own: those are written without spaces, so a name of them
+ * is found as the same characters in a row, and a name in Latin letters is found beside them.
+ */
 function plain(text: string): string {
   return ` ${text
     .toLowerCase()
+    .replace(/([\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\u30fc])/gu, " $1 ")
     .replace(/[^\p{L}\p{N}]+/gu, " ")
     .trim()} `;
 }
@@ -129,4 +201,38 @@ export function namesBrain(words: string): boolean {
 export function isBrainPart(part: string | null): boolean {
   const given = (part ?? "").trim().toLowerCase();
   return given === "brain";
+}
+
+/**
+ * True when his own words ask for `action`: a stop word for "stop", a try-again word for "retry".
+ * Like `namedIn`, `words` must be his alone.
+ */
+export function asksFor(action: string, words: string): boolean {
+  if (action === "stop") return namedIn(words, STOP_WORDS);
+  if (action === "retry") return namedIn(words, RETRY_WORDS);
+  return false;
+}
+
+/**
+ * Parts whose title forms are the same (an MCP server he named "Brain", or two servers with one
+ * name) get the server's id after the name, so each label picks out one part and a server is never
+ * taken for her brain. Her own parts keep their names.
+ */
+export function distinctLabels(parts: readonly RepairChatPart[]): RepairChatPart[] {
+  const own = parts.filter((part) => !part.key.startsWith("mcp:"));
+  const taken = new Set(own.map((part) => part.label.trim().toLowerCase()));
+  const servers = parts.filter((part) => part.key.startsWith("mcp:"));
+  const counts = new Map<string, number>();
+  for (const part of servers) {
+    const label = part.label.trim().toLowerCase();
+    counts.set(label, (counts.get(label) ?? 0) + 1);
+  }
+  return [
+    ...own,
+    ...servers.map((part) => {
+      const label = part.label.trim().toLowerCase();
+      if (!taken.has(label) && counts.get(label) === 1) return part;
+      return { ...part, label: `${part.label} (${part.key.slice("mcp:".length)})` };
+    }),
+  ];
 }

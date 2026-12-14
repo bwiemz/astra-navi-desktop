@@ -775,7 +775,7 @@ export function claimsTaskSaved(said: string, options: { answeringOffer?: boolea
 }
 
 /**
- * G24: "GitHub is fixed", "I've repaired my voice", "It's working again", "Fixed!": said of a part
+ * G24: "GitHub is fixed", "I've repaired my voice", "It works now", "Back online!": said of a part
  * of hers as repaired. After `repair_part` it is untrue whatever the tool did, since a retry only
  * checks the part and starts a repair, and a stop ends one; only that repair's own report can say
  * the part works. Narrow on purpose: "I'm checking it again" and "I've stopped repairing it" are no
@@ -789,7 +789,15 @@ const CLAIMS_REPAIRED: readonly RegExp[] = [
   ),
   /\b(?:is|are|'s|'re|has been|have been|was|got)\s+(?:now\s+|all\s+|fully\s+)?(?:fixed|repaired|restored|sorted(?: out)?|working (?:again|fine|properly|correctly|now)|back (?:up|online|to normal|on)|up and running|running again|online again)\b/i,
   /^\W*(?:all\s+)?(?:fixed|repaired|sorted)\b/i,
+  /\b(?:it|that|this|they|everything)\s+works?\s+(?:again|now|fine)\b/i,
+  /\b(?:it|that|this|they|everything)(?:'s|'re| is| are)\s+(?:now\s+)?working\b(?!\s+on\b)/i,
+  /^\W*back (?:up|online|working|to normal)\b/i,
 ];
+/**
+ * A repair the log already holds, in `self_check`'s own words ("…was repaired at 10:42"): a time
+ * of day it ended, which is a true report, not a claim about this request.
+ */
+const FROM_THE_LOG = /\b(?:at|on \d{4}-\d{2}-\d{2} at) \d{1,2}:\d{2}\b/i;
 /** A sentence about what may yet happen, not what has. */
 const LOOKS_AHEAD =
   /\b(?:once|when|if|whether|until|as soon as|after|should|will|might|may|hope|let you know|tell you)\b|'ll\b/i;
@@ -801,6 +809,7 @@ export function claimsRepairDone(said: string): boolean {
       !DENIES.test(sentence) &&
       !LOOKS_AHEAD.test(sentence) &&
       !NOT_A_CLAIM.test(sentence) &&
+      !FROM_THE_LOG.test(sentence) &&
       CLAIMS_REPAIRED.some((pattern) => pattern.test(sentence)),
   );
 }
