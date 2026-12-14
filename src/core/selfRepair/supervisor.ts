@@ -266,6 +266,11 @@ export class RepairSupervisor {
     this.targets.set(targetKey(t.id), t);
   }
 
+  /** True while a job for `key` runs: its target is not to be swapped under it. */
+  isRunning(key: string): boolean {
+    return this.running.has(key);
+  }
+
   removeTarget(key: string): void {
     this.targets.delete(key);
     this.running.get(key)?.controller.abort();

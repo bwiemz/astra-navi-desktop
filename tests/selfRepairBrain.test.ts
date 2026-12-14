@@ -1071,6 +1071,19 @@ describe("brainTarget", () => {
       expect(silentHold.on).toBe(false);
     });
 
+    it("a hold his settings let go during the switch is no workaround", async () => {
+      const engine = new FakeEngine();
+      const hold = holdFor(engine);
+      engine.verifies = () => {
+        hold.on = false;
+        return true;
+      };
+      await expect(
+        fixById(managedTarget(engine, fakeServer(), hold), "use-built-in-engine").run(signal()),
+      ).rejects.toThrow(/settings changed during the switch/);
+      expect(engine.calls).toEqual(["override:none", "hold", "reload", "verify", "release"]);
+    });
+
     it("while held, the check asks the built-in engine, never the server", async () => {
       const engine = new FakeEngine();
       const server = serverThatAnswers(false);

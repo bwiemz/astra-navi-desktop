@@ -716,6 +716,142 @@ describe("which brain is hers to repair", () => {
     expect(managed.calls).toEqual(Array(3).fill(["stop", "start", "complete"]).flat());
   });
 
+  describe("G23: her built-in engine standing in for a managed server that won't start", () => {
+    /** The managed server never answers; the built-in engine does. */
+    async function heldRig(
+      restartOf?: Rig,
+    ): Promise<{ rig: Rig; engine: FakeEngine; managed: FakeManaged }> {
+      const engine = new FakeEngine();
+      engine.answers = true;
+      const managed = new FakeManaged();
+      const rig = await makeRig({
+        engine,
+        managed,
+        engineHold: true,
+        ...(restartOf ? { restartOf } : {}),
+      });
+      await rig.config.update({ selfRepair: { enabled: true, maxAttempts: 3 } });
+      await setInference(rig, { managed: true });
+      return { rig, engine, managed };
+    }
+
+    async function workAround(rig: Rig): Promise<void> {
+      const ended = nextEvent(rig, (e) => e.kind === "brain" && e.phase === "worked_around");
+      rig.handle.hint({ kind: "turn-error", errorClass: "load" });
+      await settle(rig, ended);
+      await rig.handle.whenReported();
+    }
+
+    type Listed = { engineHold?: { since: number } };
+
+    it("ends worked around on the built-in engine, which is then her brain, and says so", async () => {
+      const { rig, engine, managed } = await heldRig();
+      await rig.start();
+      await workAround(rig);
+      const [job] = await rig.handle.journal.jobs();
+      expect(job?.attempts.map((a) => a.fix)).toEqual([
+        "restart-llama-server",
+        "use-built-in-engine",
+      ]);
+      expect(rig.state.holdCalls).toEqual([true]);
+      expect(rig.state.managed).toBeNull();
+      expect(managed.calls.filter((c) => c === "stop")).toHaveLength(1);
+      expect(engine.calls).toContain("reload");
+      // Said at her next reply, as any repair that worked.
+      expect(rig.handle.sink.takeFixedAside()).toContain("switched to my built-in engine for now");
+      const listed = (await rig.rpc("repair.list")) as Listed;
+      expect(listed.engineHold?.since).toBeGreaterThan(0);
+      expect(JSON.stringify(listed)).not.toContain("/opt/llama");
+
+      // Her brain is the in-process one now: its next fault is reloaded, and a fixed job keeps
+      // the hold, which only his Retry or settings end (point 3).
+      const fixed = nextEvent(rig, (e) => e.kind === "brain" && e.phase === "fixed");
+      rig.handle.hint({ kind: "turn-error", errorClass: "load" });
+      await settle(rig, fixed);
+      const jobs = await rig.handle.journal.jobs();
+      expect(jobs.at(-1)?.attempts.map((a) => a.fix)).toEqual(["reload"]);
+      expect(rig.state.holdCalls).toEqual([true]);
+      expect(((await rig.rpc("repair.list")) as Listed).engineHold).toBeDefined();
+    });
+
+    it("its own switch never cancels the job that made it, even if the settings are read meanwhile", async () => {
+      const { rig, engine } = await heldRig();
+      let loaded: () => void = () => undefined;
+      engine.reloadGate = new Promise<void>((resolve) => {
+        loaded = resolve;
+      });
+      await rig.start();
+      const ended = nextEvent(
+        rig,
+        (e) => e.kind === "brain" && (e.phase === "worked_around" || e.phase === "cancelled"),
+      );
+      rig.handle.hint({ kind: "turn-error", errorClass: "load" });
+      await driveUntil(rig, engine.reloading);
+      // Held, mid-load: another of his settings changes, so the targets are matched again.
+      await rig.config.update({ selfRepair: { enabled: true, maxAttempts: 4 } });
+      loaded();
+      expect((await settle(rig, ended)).phase).toBe("worked_around");
+      expect(rig.state.holdCalls).toEqual([true]);
+    });
+
+    it("a restart against the same server holds again at once: no failed turn, no job (B)", async () => {
+      const first = await heldRig();
+      await first.rig.start();
+      await workAround(first.rig);
+      const since = ((await first.rig.rpc("repair.list")) as Listed).engineHold?.since;
+      await first.rig.stop();
+
+      const { rig } = await heldRig(first.rig);
+      await rig.start();
+      expect(rig.state.holdCalls).toEqual([true]);
+      expect(rig.state.managed).toBeNull();
+      expect(((await rig.rpc("repair.list")) as Listed).engineHold?.since).toBe(since);
+      expect(await rig.handle.journal.jobs()).toHaveLength(1);
+    });
+
+    it.each([
+      ["reads differently", { version: "version: 2", files: [] }],
+      ["can't be read", null],
+    ])("a restart against a server that %s tries the server again", async (_what, print) => {
+      const first = await heldRig();
+      await first.rig.start();
+      await workAround(first.rig);
+      await first.rig.stop();
+
+      const { rig, managed } = await heldRig(first.rig);
+      rig.state.serverPrint = print;
+      await rig.start();
+      expect(rig.state.holdCalls).toEqual([]);
+      expect(rig.state.managed).toBe(managed);
+      expect(((await rig.rpc("repair.list")) as Listed).engineHold).toBeUndefined();
+    });
+
+    it("his Retry lets the hold go: her replies, and her brain's repairs, are the server's again", async () => {
+      const { rig, managed } = await heldRig();
+      await rig.start();
+      await workAround(rig);
+      await rig.rpc("repair.retry", { target: "brain" });
+      expect(rig.state.holdCalls).toEqual([true, false]);
+      expect(rig.state.managed).toBe(managed);
+      expect(((await rig.rpc("repair.list")) as Listed).engineHold).toBeUndefined();
+      // The server's next fault is the server's to repair: restarted first.
+      const started = nextEvent(rig, (e) => e.kind === "brain" && e.phase === "worked_around");
+      rig.handle.hint({ kind: "turn-error", errorClass: "load" });
+      await settle(rig, started);
+      const jobs = await rig.handle.journal.jobs();
+      expect(jobs.at(-1)?.attempts[0]?.fix).toBe("restart-llama-server");
+    });
+
+    it("a change of his engine settings ends the hold", async () => {
+      const { rig } = await heldRig();
+      await rig.start();
+      await workAround(rig);
+      await setInference(rig, { managed: false });
+      await vi.waitFor(() => expect(rig.state.holdCalls).toEqual([true, false]));
+      expect(((await rig.rpc("repair.list")) as Listed).engineHold).toBeUndefined();
+    });
+  });
+
   it("a change of which brain writes her replies cancels the old brain's job", async () => {
     const engine = new FakeEngine();
     let loaded: () => void = () => undefined;
@@ -1310,9 +1446,11 @@ class FakeEngine implements EngineForRepair {
     this.reloadBegan();
     return this.reloadGate ?? Promise.resolve();
   }
+  /** G23: his chosen brain answers in-process, standing in for a server that won't start. */
+  answers = false;
   repairVerify(): Promise<boolean> {
     // His chosen brain stays broken; a smaller one, when there is one, answers.
-    return Promise.resolve(this.override !== null);
+    return Promise.resolve(this.answers || this.override !== null);
   }
   rehashBrainFile(): Promise<"match" | "mismatch-removed" | "no-pin"> {
     this.calls.push("rehash");

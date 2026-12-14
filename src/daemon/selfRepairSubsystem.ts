@@ -20,6 +20,7 @@ import type { EncryptedStore } from "../core/encryptedStore.ts";
 import type { Initiative } from "../core/initiative.ts";
 import type { ProviderCompletionRequest } from "../core/providers/types.ts";
 import { createRealClock, type RepairClock } from "../core/selfRepair/clock.ts";
+import { EngineHoldStore } from "../core/selfRepair/engineHold.ts";
 import {
   parseJournalRecord,
   parseSignature,
@@ -40,6 +41,7 @@ import {
   spokenReport,
   targetOf,
 } from "../core/selfRepair/report.ts";
+import type { ServerFingerprint } from "../core/selfRepair/serverFingerprint.ts";
 import type { ErrorClass, FailureSignature } from "../core/selfRepair/signature.ts";
 import {
   RepairSupervisor,
@@ -50,6 +52,7 @@ import {
 } from "../core/selfRepair/supervisor.ts";
 import {
   brainTarget,
+  type EngineHoldLike,
   type EngineLike,
   type ManagedServerLike,
 } from "../core/selfRepair/targets/brain.ts";
@@ -62,6 +65,12 @@ import type { SubsystemLifecycleHooks } from "./runtime.ts";
 
 const SUBSYSTEM = "self-repair";
 const JOURNAL_FILE = "repairs.jsonl";
+/** G23's engine hold, kept sealed beside the journal (it holds the server binary's path). */
+const ENGINE_HOLD_FILE = "repair-engine-hold.json";
+/** Q3: the one line a start that holds again leaves, in the daemon's log only. */
+const STILL_HELD_LINE =
+  "[self-repair] still on her built-in engine: her brain's server has not changed since it would not start.";
+const NO_SERVER_TO_HOLD = "No managed llama-server was found to stand in for.";
 const POLL_MS = 60_000;
 /** How often the parts are matched to his settings again (an MCP server added, say). */
 const RECONCILE_MS = 60_000;
@@ -102,6 +111,14 @@ export interface SelfRepairDaemon {
   getMcpHub(): McpHubLike | null;
   getEngine(): EngineForRepair | null;
   getManagedLlamaServer(): ManagedServerForRepair | null;
+  /**
+   * G23: sends her replies to the built-in engine in place of the managed server (true), stopping
+   * the server first so one model is on the card, or back to the server (false). Left out (with
+   * `managedServerBinary`), her built-in engine never stands in.
+   */
+  setBuiltInEngineHold?(held: boolean): Promise<void>;
+  /** The server binary the managed server would run now, or null: for the hold, never shown. */
+  managedServerBinary?(): string | null;
   getBrain(): {
     isTurnActive(): boolean;
     /** 8B-1: her brain holds its work while he talks over her, until his words are known. */
@@ -139,6 +156,8 @@ export interface SelfRepairDeps {
   onChanged?(event: RepairChangedEvent): void;
   /** Left out, real time, with every timer unref'd so it never holds the process open. */
   clock?: RepairClock;
+  /** Left out, the server's own `--version` and files are read (G23's fingerprint). */
+  readServerFingerprint?: (binaryPath: string) => Promise<ServerFingerprint | null>;
 }
 
 /** The deps the app or CLI that builds the daemon chooses. */
@@ -239,6 +258,10 @@ export function registerSelfRepairSubsystem(
   const clock = deps.clock ?? createRealClock();
   const config = daemon.getConfigStore();
   const journal = new RepairJournal(join(daemon.getDataDir(), JOURNAL_FILE));
+  const engineHolds = new EngineHoldStore(
+    join(daemon.getDataDir(), ENGINE_HOLD_FILE),
+    deps.readServerFingerprint,
+  );
   const enabled = (): boolean => config.value.selfRepair.enabled;
   const maxAttempts = (): number => config.value.selfRepair.maxAttempts;
   const gpuFree = (): boolean => (daemon.getGameWatch()?.current() ?? null) === null;
@@ -280,6 +303,32 @@ export function registerSelfRepairSubsystem(
 
   const refreshJobs = async (): Promise<void> => {
     jobs = await journal.jobs();
+  };
+
+  /** G23: her built-in engine may stand in only on a daemon that can switch her replies to it. */
+  const canHoldEngine = (): boolean =>
+    daemon.setBuiltInEngineHold !== undefined && daemon.managedServerBinary !== undefined;
+
+  const holdEngine = async (): Promise<void> => {
+    const binary = daemon.managedServerBinary?.() ?? null;
+    if (binary === null || daemon.setBuiltInEngineHold === undefined) {
+      throw new Error(NO_SERVER_TO_HOLD);
+    }
+    await daemon.setBuiltInEngineHold(true);
+    await engineHolds.hold(binary, clock.now());
+  };
+
+  /** Lets the hold go, so her replies go back to the server: his Retry or his settings. */
+  const releaseEngineHold = async (): Promise<void> => {
+    if (engineHolds.current() === null) return;
+    await engineHolds.end();
+    await daemon.setBuiltInEngineHold?.(false);
+  };
+
+  const engineHold: EngineHoldLike = {
+    hold: holdEngine,
+    release: releaseEngineHold,
+    held: () => engineHolds.current() !== null,
   };
 
   const endBrainOverride = async (): Promise<void> => {
@@ -363,10 +412,13 @@ export function registerSelfRepairSubsystem(
   const afterOutcome = async (job: RepairJob): Promise<void> => {
     if (job.target === "brain") {
       lastTurnError = null;
+      // The model override only: an engine hold is ended by his Retry or settings (G23 point 3).
       if (job.outcome !== "worked_around") await endBrainOverride();
     }
     await refreshJobs();
     report(job);
+    // A hold this job made swaps her brain's target now that the job is over.
+    if (job.target === "brain") safeReconcile();
   };
 
   const queueReport = (work: () => Promise<void>): void => {
@@ -415,12 +467,18 @@ export function registerSelfRepairSubsystem(
     onOutcome: (job) => queueReport(() => afterOutcome(job)),
   });
 
-  const brainModeNow = (): BrainMode => {
+  /** `withHold` false: the mode his settings alone give, as if no engine hold were on. */
+  const brainModeNow = (withHold = true): BrainMode => {
     const { inference } = config.value;
     // Her replies from an outside or other server are not hers to repair.
     if (inference.provider !== "local" || daemon.getEngine() === null) return "none";
-    // With the managed server set up, her replies come from it, not the in-process model.
-    return inference.managedLlamaServer?.enabled === true && daemon.getManagedLlamaServer() !== null
+    const held = engineHolds.current() !== null;
+    // Held to the built-in engine (G23): her replies come from the in-process model.
+    if (withHold && held) return "in-process";
+    // With the managed server set up, her replies come from it, not the in-process model. A
+    // hold takes the server away; his settings alone still have it.
+    return inference.managedLlamaServer?.enabled === true &&
+      (daemon.getManagedLlamaServer() !== null || held)
       ? "managed"
       : "in-process";
   };
@@ -428,6 +486,10 @@ export function registerSelfRepairSubsystem(
   const syncBrain = (): void => {
     const mode = brainModeNow();
     if (mode === brainMode) return;
+    // The hold's own switch waits for the job that made it (G23 point 1): removing the target
+    // would cancel that job in its check. Its outcome, or the next tick, catches up. A change of
+    // his settings still swaps at once.
+    if (brainModeNow(false) === brainMode && supervisor.isRunning("brain")) return;
     if (brainMode !== "none") supervisor.removeTarget("brain");
     brainMode = mode;
     // An error from the replies' old source (an outside server, say) is not this one's to repair.
@@ -438,6 +500,7 @@ export function registerSelfRepairSubsystem(
       brainTarget(engine, {
         inProcess: mode === "in-process",
         ...(mode === "managed" ? { managedServer: liveManagedServer(daemon) } : {}),
+        ...(mode === "managed" && canHoldEngine() ? { engineHold } : {}),
         lastTurnError: () => lastTurnError,
         lastTurnOkAt: () => lastTurnOkAt,
         turnInFlight: () => daemon.getBrain()?.isTurnActive() === true,
@@ -479,10 +542,45 @@ export function registerSelfRepairSubsystem(
     }
   };
 
+  /** His brain and engine settings, to tell his change of them from any other (G23). */
+  const engineSettings = (): string => {
+    const { brain, inference } = config.value;
+    return JSON.stringify([brain, inference]);
+  };
+  let lastEngineSettings = engineSettings();
+
+  /**
+   * G23 (B): a hold kept from an earlier run holds again before her first turn, when the server
+   * auto would pick reads as it did; otherwise it is forgotten and the server is tried.
+   */
+  const holdAgainAtStart = async (): Promise<void> => {
+    if (!canHoldEngine()) return;
+    try {
+      const found = await engineHolds.loadAtStart(daemon.managedServerBinary?.() ?? null);
+      if (found !== "held") return;
+      await daemon.setBuiltInEngineHold?.(true);
+      console.info(STILL_HELD_LINE);
+    } catch (error) {
+      // Her replies then go to the server, as with no hold: at worst one failed turn.
+      console.warn("[self-repair] the engine hold was not taken up again:", errorText(error));
+      await engineHolds.end().catch(() => undefined);
+    }
+  };
+
   const onConfigChange = (): void => {
     try {
       previousOnChange?.();
     } finally {
+      const now = engineSettings();
+      // A change of his brain or engine settings ends a hold: his choice comes back.
+      if (now !== lastEngineSettings && engineHolds.current() !== null) {
+        void releaseEngineHold()
+          .catch((error: unknown) => {
+            console.warn("[self-repair] the engine hold did not let go:", errorText(error));
+          })
+          .finally(safeReconcile);
+      }
+      lastEngineSettings = now;
       safeReconcile();
     }
   };
@@ -673,6 +771,8 @@ export function registerSelfRepairSubsystem(
       if (store === null) throw new Error("Her data is locked, so the repair log stays shut.");
       // Sealed before the first record: until then a SealedLog writes plain text (R-F).
       await journal.useEncryptedStore(store);
+      engineHolds.useEncryptedStore(store);
+      await holdAgainAtStart();
       // Best effort, both (Minor 4): a log that will not take them must not turn self-repair off
       // for the session. Each failure is said once.
       try {
@@ -700,6 +800,8 @@ export function registerSelfRepairSubsystem(
         supervisor.on(broadcast),
       );
       previousOnChange = config.onChange;
+      // From here on, a change is his: what was set before start is the baseline.
+      lastEngineSettings = engineSettings();
       config.onChange = onConfigChange;
       started = true;
       reconcile();
@@ -735,14 +837,22 @@ export function registerSelfRepairSubsystem(
           maxAttempts: maxAttempts(),
           // An empty list is then unknown, not empty, and GPU fixes are off (Minor 5).
           ...(journal.historyUnreadable ? { historyUnreadable: true } : {}),
+          // G23: since when her built-in engine stands in for the server. Never its path.
+          ...(engineHolds.current() === null
+            ? {}
+            : { engineHold: { since: engineHolds.current()?.since ?? 0 } }),
         };
       },
       "repair.retry": async (params) => {
         ready();
         const target = daemonTarget(params);
         if (!enabled()) throw new Error("Self-repair is turned off in settings.");
-        // His chosen brain is what a retry proves (ruling 6).
-        if (target === "brain") await endBrainOverride();
+        // His chosen brain is what a retry proves (ruling 6), on his chosen engine (G23).
+        if (target === "brain") {
+          await endBrainOverride();
+          await releaseEngineHold();
+          safeReconcile();
+        }
         supervisor.retry(target);
         return { ok: true };
       },

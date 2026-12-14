@@ -219,6 +219,18 @@ describe("RepairSupervisor job loop", () => {
     expect(fixOrder(journal)).toHaveLength(20);
   });
 
+  it("isRunning is true only while the target's job runs", async () => {
+    const { sup, clock } = setup();
+    sup.addTarget(makeTarget([fix("a", { restartType: true })], never));
+    expect(sup.isRunning("brain")).toBe(false);
+    const p = sup.runJob("brain", SIG, "h");
+    expect(sup.isRunning("brain")).toBe(true);
+    await clock.advance(0);
+    for (let i = 0; i < 20 && sup.isRunning("brain"); i++) await clock.advance(300_000);
+    await p;
+    expect(sup.isRunning("brain")).toBe(false);
+  });
+
   it("never puts a workaround first, however often it worked (G23 Q2)", async () => {
     const journal = new FakeJournal();
     journal.stats = new Map([
