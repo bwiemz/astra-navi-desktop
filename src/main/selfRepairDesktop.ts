@@ -7,7 +7,7 @@
 import { z } from "zod";
 import { HOLD_CAP_MS } from "../core/interruptionHold.ts";
 import { createRealClock, realClock, type RepairClock } from "../core/selfRepair/clock.ts";
-import { withRepairDeadline } from "../core/selfRepair/deadline.ts";
+import { RepairCallLate, withRepairDeadline } from "../core/selfRepair/deadline.ts";
 import type { JournalRecord, RepairJob } from "../core/selfRepair/journal.ts";
 import { targetKey } from "../core/selfRepair/labels.ts";
 import { jobLabel, plainReport } from "../core/selfRepair/report.ts";
@@ -67,15 +67,20 @@ const pastJobSchema = z.object({
 const listedSchema = z.object({ jobs: z.array(z.unknown()) });
 
 /**
- * Every call has a deadline (`withRepairDeadline`): her IPC client waits for an answer as long as
- * its connection lasts, and one that never comes would hold up this host's settings match, its
- * gates and its records for good. A late call fails like a dropped link, which the host survives.
+ * Each read and report has a deadline (`withRepairDeadline`): her IPC client waits for an answer
+ * as long as its connection lasts, and one that never comes would hold up this host's settings
+ * match and its gates for good. A late one fails like a dropped link, which the host survives.
+ *
+ * A record has none. It is a write her daemon may still make after any deadline, and the
+ * supervisor acts on a failed write (it ends the job), so a slow one given up on would leave a
+ * fix that worked reported as given up, or a job left open in her log. What waits on records is
+ * bounded where it waits instead: the host's start record and its stop (`createDesktopSelfRepair`).
  */
 function rpcLink(raw: RpcCall, clock: RepairClock): DaemonRepairLink {
   const call: RpcCall = (method, params) => withRepairDeadline(method, raw(method, params), clock);
   return {
     record: async (record) => {
-      await call("repair.record", { record });
+      await raw("repair.record", { record });
     },
     report: async (job) => {
       await call("repair.report", { job: job.id });
@@ -163,6 +168,8 @@ export function createDesktopSelfRepair(deps: DesktopSelfRepairDeps): DesktopSel
   let stopping: Promise<void> | null = null;
   let reconciling: Promise<void> = Promise.resolve();
   let reporting: Promise<void> = Promise.resolve();
+  /** The host-start record, while it is on its way to the daemon. */
+  let starting: Promise<void> | null = null;
   /** The hold check's own read of the daemon, while one is out: never more than one at a time. */
   let refreshing: Promise<unknown> | null = null;
   const tickCtl = new AbortController();
@@ -222,8 +229,14 @@ export function createDesktopSelfRepair(deps: DesktopSelfRepairDeps): DesktopSel
       void settled.then(() => unsaved.delete(settled));
       return sent;
     },
+    // At a stop. Records still out by the deadline are left to land on their own: a daemon that
+    // stopped answering must not hold up the stop (the supervisor goes on to its end).
     whenSaved: async () => {
-      await Promise.all([...unsaved]);
+      await withRepairDeadline(
+        "repair.record",
+        Promise.all([...unsaved]).then(() => undefined),
+        clock,
+      );
     },
     fixStats: (sig) => link.fixStats(sig),
     barred: (sig) => link.barred(sig),
@@ -332,13 +345,20 @@ export function createDesktopSelfRepair(deps: DesktopSelfRepairDeps): DesktopSel
     const now = await state();
     if (stopped) return;
     if (!hostStarted) {
+      // First, before any job: the daemon judges the last run's open attempts by it. Sent once
+      // and waited for again at each match until it lands: a second host-start, landing after a
+      // late first, would wipe what the daemon knows of the last run's unclean end.
+      starting ??= journal.append({ t: "host-start", host: "desktop", at: clock.now() });
       try {
-        // First, before any job: the daemon judges the last run's open attempts by it.
-        await journal.append({ t: "host-start", host: "desktop", at: clock.now() });
+        await withRepairDeadline("repair.record", starting, clock);
         hostStarted = true;
-      } catch {
-        // The daemon is not answering yet: tried again on the next tick.
+      } catch (error) {
+        // Refused, or the link dropped: sent again at the next match. Still on its way: waited
+        // for again then.
+        if (!(error instanceof RepairCallLate)) starting = null;
         return;
+      } finally {
+        if (hostStarted) starting = null;
       }
       // Not waited for: a give-up takes a whole ladder of tries, and a read that never answers
       // must not hold up the run. A seed that lands late never undoes a give-up made since.

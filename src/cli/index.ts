@@ -14,7 +14,11 @@ import {
 } from "../core/dataRoutingPolicy.ts";
 import { dataDir } from "../core/paths.ts";
 import { realClock, type RepairClock } from "../core/selfRepair/clock.ts";
-import { RepairCallLate, withRepairDeadline } from "../core/selfRepair/deadline.ts";
+import {
+  REPAIR_GLANCE_MS,
+  RepairCallLate,
+  withRepairDeadline,
+} from "../core/selfRepair/deadline.ts";
 import type { RepairJob } from "../core/selfRepair/journal.ts";
 import { partLabel } from "../core/selfRepair/labels.ts";
 import { engineHoldLine, summaryRow, targetOf } from "../core/selfRepair/report.ts";
@@ -90,7 +94,10 @@ export interface CliDeps {
   createClient?: () => DaemonIpcClient;
   /** The clock `astra repairs` words its times against (tests pin it). */
   now?: () => number;
-  /** The clock `astra repairs` and `astra repair` wait for her daemon's answer by (tests pin it). */
+  /**
+   * The clock calls to her daemon give up by: the recovery-key reminder's, and those of
+   * `astra repairs` and `astra repair` (tests pin it).
+   */
   repairClock?: RepairClock;
   createDaemon?: () => AstraDaemon;
   spawnDetachedDaemon?: (cliPath: string) => number | undefined;
@@ -274,10 +281,15 @@ function cannotTellWhetherRunning(why: string): string {
 async function remindOfPendingRecoveryKeyVia(
   client: DaemonIpcClient,
   err: CliOutputStream,
+  clock: RepairClock,
 ): Promise<void> {
   if (err.isTTY !== true) return;
   try {
-    const status = (await client.call("recoveryKey.status")) as {
+    // A reminder only: a daemon that does not answer it soon must not hold up the command.
+    const asked = client.call("recoveryKey.status");
+    const status = (await withRepairDeadline("recoveryKey.status", asked, clock, {
+      ms: REPAIR_GLANCE_MS,
+    })) as {
       pending?: unknown;
       hasSavedUserData?: unknown;
       shouldPrompt?: unknown;
@@ -522,7 +534,7 @@ async function withClientOrStandalone<T>(
     }
     if (reached.state === "connected") {
       try {
-        if (remind) await remindOfPendingRecoveryKeyVia(client, err);
+        if (remind) await remindOfPendingRecoveryKeyVia(client, err, deps.repairClock ?? realClock);
         const result = await onClient(client);
         return { via: "daemon", result };
       } finally {
@@ -2873,7 +2885,7 @@ export async function runCli(
         if (reached.state === "connected") {
           try {
             const health = await client.call("health");
-            await remindOfPendingRecoveryKeyVia(client, err);
+            await remindOfPendingRecoveryKeyVia(client, err, deps.repairClock ?? realClock);
             await client.close();
             out.write(
               asJson
