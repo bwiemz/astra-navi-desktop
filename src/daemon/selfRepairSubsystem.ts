@@ -12,6 +12,7 @@
  * detailed report, which carries what a failing part said, goes only to the desktop notification,
  * the phone, the card and the CLI.
  */
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import type { AttentionState } from "../core/attention.ts";
 import type { ConfigStore } from "../core/config.ts";
@@ -70,7 +71,7 @@ const ENGINE_HOLD_FILE = "repair-engine-hold.json";
 /** Q3: the one line a start that holds again leaves, in the daemon's log only. */
 const STILL_HELD_LINE =
   "[self-repair] still on her built-in engine: her brain's server has not changed since it would not start.";
-const NO_SERVER_TO_HOLD = "No managed llama-server was found to stand in for.";
+const NO_SERVER_TO_HOLD = "Her daemon cannot move her replies to her built-in engine.";
 const POLL_MS = 60_000;
 /** How often the parts are matched to his settings again (an MCP server added, say). */
 const RECONCILE_MS = 60_000;
@@ -312,22 +313,40 @@ export function registerSelfRepairSubsystem(
   /** A hold being made: from its switch until it is kept, the server is away on purpose. */
   let holding = false;
 
+  /** Her daemon's switch, called on it: AstraDaemon's own method reads `this`. */
+  const switchEngine = async (held: boolean): Promise<void> => {
+    if (daemon.setBuiltInEngineHold === undefined) throw new Error(NO_SERVER_TO_HOLD);
+    await daemon.setBuiltInEngineHold(held);
+  };
+
+  /** Mission Control's card reads her repair log again: the hold began or ended. */
+  const holdChanged = (): void => {
+    broadcast({
+      jobId: "",
+      kind: "brain",
+      phase: "engine_hold",
+      attempt: 0,
+      maxAttempts: maxAttempts(),
+    });
+  };
+
   const holdEngine = async (): Promise<void> => {
+    // No server binary found at all is the plainest server that won't start: held for this run
+    // only, with nothing to fingerprint.
     const binary = daemon.managedServerBinary?.() ?? null;
-    const switchTo = daemon.setBuiltInEngineHold;
-    if (binary === null || switchTo === undefined) throw new Error(NO_SERVER_TO_HOLD);
     const settingsBefore = engineSettings();
     holding = true;
     try {
-      await switchTo(true);
-      await engineHolds.hold(binary, clock.now());
+      await switchEngine(true);
+      await engineHolds.hold(binary, clock.now(), engineSettingsDigest());
     } catch (error) {
       // Never routed to the built-in engine with no hold to end it: back to the server.
-      await switchTo(false).catch(() => undefined);
+      await switchEngine(false).catch(() => undefined);
       throw error;
     } finally {
       holding = false;
     }
+    holdChanged();
     // His brain or engine settings changed while this held: his choice comes back, and the step
     // finds the hold gone and works nothing around.
     if (engineSettings() !== settingsBefore) await releaseEngineHold();
@@ -339,8 +358,9 @@ export function registerSelfRepairSubsystem(
    */
   const releaseEngineHold = async (): Promise<void> => {
     if (engineHolds.current() === null) return;
-    await daemon.setBuiltInEngineHold?.(false);
+    await switchEngine(false);
     await engineHolds.end();
+    holdChanged();
   };
 
   const engineHold: EngineHoldLike = {
@@ -570,6 +590,9 @@ export function registerSelfRepairSubsystem(
     const { brain, inference } = config.value;
     return JSON.stringify([brain, inference]);
   };
+  /** What the kept hold holds of his settings: a digest only, as they can hold a key. */
+  const engineSettingsDigest = (): string =>
+    createHash("sha256").update(engineSettings()).digest("hex");
   let lastEngineSettings = engineSettings();
 
   /**
@@ -585,21 +608,25 @@ export function registerSelfRepairSubsystem(
     }
     let found: Awaited<ReturnType<EngineHoldStore["loadAtStart"]>>;
     try {
-      found = await engineHolds.loadAtStart(daemon.managedServerBinary?.() ?? null);
+      found = await engineHolds.loadAtStart(
+        daemon.managedServerBinary?.() ?? null,
+        engineSettingsDigest(),
+      );
     } catch (error) {
       console.warn("[self-repair] the kept engine hold could not be read:", errorText(error));
       return;
     }
     if (found !== "held") return;
     try {
-      await daemon.setBuiltInEngineHold?.(true);
+      await switchEngine(true);
       console.info(STILL_HELD_LINE);
+      holdChanged();
     } catch (error) {
       // Her replies then go to the server for this run, as with no hold: at worst one failed
       // turn. The kept hold stays for the next start.
       console.warn("[self-repair] the engine hold was not taken up again:", errorText(error));
       engineHolds.dropForThisRun();
-      await daemon.setBuiltInEngineHold?.(false).catch(() => undefined);
+      await switchEngine(false).catch(() => undefined);
     }
   };
 

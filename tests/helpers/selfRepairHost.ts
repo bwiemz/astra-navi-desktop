@@ -258,7 +258,12 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
   const holdSupport: Pick<SelfRepairDaemon, "setBuiltInEngineHold" | "managedServerBinary"> =
     options.engineHold === true
       ? {
-          setBuiltInEngineHold: (held) => {
+          // A method that reads `this`, as AstraDaemon's does: called unbound, it throws there and
+          // here alike (the G23 review's finding 1).
+          setBuiltInEngineHold(this: Pick<SelfRepairDaemon, "managedServerBinary">, held) {
+            if (typeof this?.managedServerBinary !== "function") {
+              return Promise.reject(new TypeError("setBuiltInEngineHold was called unbound"));
+            }
             state.holdCalls.push(held);
             if (state.holdFails?.(held) === true) {
               return Promise.reject(

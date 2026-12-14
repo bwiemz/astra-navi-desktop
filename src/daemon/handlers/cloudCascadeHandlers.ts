@@ -1660,31 +1660,35 @@ export function createCloudCascadeHandlers(
   }
 
   /**
-   * Her built-in model, loaded while it stood in, makes room for the server: at once when no
-   * reply is running, else once the running one ends (checked each second, up to ten minutes).
-   * A reply is never cut off, and a hold that starts again keeps the model.
+   * Her built-in model, loaded (or loading) while it stood in, makes room for the server: at once
+   * when no reply is running, and the returned promise ends once it is gone; else once the running
+   * reply ends (checked each second, up to ten minutes). A reply is never cut off, and a hold that
+   * starts again, or no server to make room for, keeps the model.
    */
-  function unloadBuiltInForServer(engine: LocalEngine, waitedMs = 0): void {
+  function unloadBuiltInForServer(engine: LocalEngine, waitedMs = 0): Promise<void> {
     unloadWait = null;
-    if (builtInEngineHeld || !engine.isLocalModelLoaded()) return;
+    if (builtInEngineHeld || managedLlamaServer === null) return Promise.resolve();
+    if (!engine.isLocalModelLoadingOrLoaded()) return Promise.resolve();
     if (deps.getBrain()?.isTurnActive() !== true) {
-      void engine
+      return engine
         .unload()
         .catch((error: unknown) => deps.onError?.("built-in-engine-unload", error));
-      return;
     }
-    if (waitedMs >= BUILT_IN_UNLOAD_WAIT_MS) return;
-    unloadWait = setTimeout(
-      () => unloadBuiltInForServer(engine, waitedMs + BUILT_IN_UNLOAD_STEP_MS),
-      BUILT_IN_UNLOAD_STEP_MS,
-    );
-    unloadWait.unref?.();
+    if (waitedMs < BUILT_IN_UNLOAD_WAIT_MS) {
+      unloadWait = setTimeout(
+        () => void unloadBuiltInForServer(engine, waitedMs + BUILT_IN_UNLOAD_STEP_MS),
+        BUILT_IN_UNLOAD_STEP_MS,
+      );
+      unloadWait.unref?.();
+    }
+    return Promise.resolve();
   }
 
   /**
    * G23: her replies go to the built-in engine (true) in place of the managed server, which is
-   * stopped first, or back to the server (false). Her next reply opens a fresh session on the
-   * engine now answering: a session kept from the other engine is never reused.
+   * stopped first, or back to the server (false), once her built-in model is off the card when no
+   * reply is running. Her next reply opens a fresh session on the engine now answering: a session
+   * kept from the other engine is never reused, and one a reply is using now is never disposed.
    */
   async function setBuiltInEngineHold(held: boolean): Promise<void> {
     if (held === builtInEngineHeld) return;
@@ -1706,13 +1710,13 @@ export function createCloudCascadeHandlers(
       }
       throw error;
     }
-    engine.refresh();
+    engine.routeMoved();
     if (held) {
       // The server's model leaves the graphics card before hers loads.
       await serverLeaving;
       return;
     }
-    unloadBuiltInForServer(engine);
+    await unloadBuiltInForServer(engine);
   }
 
   /** The server binary the managed server would run now, held or not; null with no server. */

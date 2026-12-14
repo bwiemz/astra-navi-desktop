@@ -8,7 +8,15 @@
 export type RepairTargetKind = "mcp" | "brain" | "voice" | "hearing" | "own-tool";
 
 export type RepairPhase =
-  "started" | "attempt" | "fixed" | "worked_around" | "gave_up" | "needs_code_fix" | "cancelled";
+  | "started"
+  | "attempt"
+  | "fixed"
+  | "worked_around"
+  | "gave_up"
+  | "needs_code_fix"
+  | "cancelled"
+  /** G23: her built-in engine's hold began or ended; no job, so `jobId` is "". */
+  | "engine_hold";
 
 export interface RepairChangedEvent {
   jobId: string;

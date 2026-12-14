@@ -899,7 +899,7 @@ describe("which brain is hers to repair", () => {
     });
 
     it("a change of his settings while the hold is made lets it go: nothing is worked around", async () => {
-      const { rig, managed } = await heldRig();
+      const { rig, engine, managed } = await heldRig();
       let reading: () => void = () => undefined;
       const read = new Promise<void>((resolve) => {
         reading = resolve;
@@ -924,6 +924,82 @@ describe("which brain is hers to repair", () => {
       release();
       rig.state.readServerPrint = null;
       expect((await settle(rig, ended)).phase).not.toBe("worked_around");
+      expect(rig.state.managed).toBe(managed);
+      expect(((await rig.rpc("repair.list")) as Listed).engineHold).toBeUndefined();
+      // Let go before the load: her built-in model was never loaded beside the server's.
+      expect(engine.calls).not.toContain("reload");
+    });
+
+    it("his Retry while her built-in model loads: nothing is worked around, and the server is back", async () => {
+      const { rig, engine, managed } = await heldRig();
+      let loaded: () => void = () => undefined;
+      engine.reloadGate = new Promise<void>((resolve) => {
+        loaded = resolve;
+      });
+      await rig.start();
+      const ended = nextEvent(
+        rig,
+        (e) =>
+          e.kind === "brain" &&
+          (e.phase === "gave_up" || e.phase === "worked_around" || e.phase === "cancelled"),
+      );
+      rig.handle.hint({ kind: "turn-error", errorClass: "load" });
+      await driveUntil(rig, engine.reloading);
+      await rig.rpc("repair.retry", { target: "brain" });
+      expect(rig.state.holdCalls).toEqual([true, false]);
+      expect(rig.state.managed).toBe(managed);
+      loaded();
+      expect((await settle(rig, ended)).phase).not.toBe("worked_around");
+      const [job] = await rig.handle.journal.jobs();
+      expect(job?.outcome).not.toBe("worked_around");
+      expect(rig.state.holdCalls.slice(0, 2)).toEqual([true, false]);
+      expect(engine.calls.filter((c) => c === "reload")).toHaveLength(1);
+    });
+
+    it("the card hears each change of the hold: made, then let go by his Retry or his settings", async () => {
+      const { rig } = await heldRig();
+      await rig.start();
+      const holdEvents = (): unknown[] => rig.events().filter((e) => e.phase === "engine_hold");
+      await workAround(rig);
+      const told = { jobId: "", kind: "brain", phase: "engine_hold", attempt: 0, maxAttempts: 3 };
+      expect(holdEvents()).toEqual([told]);
+      await rig.rpc("repair.retry", { target: "brain" });
+      expect(holdEvents()).toEqual([told, told]);
+
+      await workAround(rig);
+      expect(holdEvents()).toHaveLength(3);
+      await rig.config.update({ brain: "small" });
+      await vi.waitFor(() => expect(holdEvents()).toHaveLength(4));
+    });
+
+    it("with no server binary found, the built-in engine holds for this run only", async () => {
+      const first = await heldRig();
+      first.rig.state.serverBinary = null;
+      await first.rig.start();
+      await workAround(first.rig);
+      expect(first.rig.state.holdCalls).toEqual([true]);
+      expect(((await first.rig.rpc("repair.list")) as Listed).engineHold?.since).toBeGreaterThan(0);
+      await first.rig.stop();
+
+      // Nothing was kept to tell a fixed server from the broken one: the next start tries it.
+      const { rig, managed } = await heldRig(first.rig);
+      rig.state.serverBinary = null;
+      await rig.start();
+      expect(rig.state.holdCalls).toEqual([]);
+      expect(rig.state.managed).toBe(managed);
+      expect(((await rig.rpc("repair.list")) as Listed).engineHold).toBeUndefined();
+    });
+
+    it("a change of his brain setting while she was off forgets a kept hold", async () => {
+      const first = await heldRig();
+      await first.rig.start();
+      await workAround(first.rig);
+      await first.rig.stop();
+
+      const { rig, managed } = await heldRig(first.rig);
+      await rig.config.update({ brain: "small" });
+      await rig.start();
+      expect(rig.state.holdCalls).toEqual([]);
       expect(rig.state.managed).toBe(managed);
       expect(((await rig.rpc("repair.list")) as Listed).engineHold).toBeUndefined();
     });

@@ -79,7 +79,8 @@ const VERIFIED_WHAT = "it loaded and answered a short prompt";
 const REPLY_RUNNING = "A reply began during the check; the brain was left loaded.";
 const BUILT_IN_SILENT =
   "Her built-in engine didn't answer a short prompt, so the server is tried again.";
-const HOLD_LET_GO = "His settings changed during the switch, so the built-in engine was let go.";
+const HOLD_LET_GO =
+  "The built-in engine was let go during the switch (his Retry, or a change of his settings).";
 /** Why a job ends, untried, when he pauses the brain's download during it. */
 const DOWNLOAD_PAUSED_NOTE = "The brain's download was paused, so nothing more was tried.";
 /** Why a job ends when her brain turns out to need a graphics card this app can't find. */
@@ -128,10 +129,13 @@ export function brainTarget(engine: EngineLike, deps: BrainTargetDeps): RepairTa
           // The server is stopped first: one model on the card, never two.
           await engineHold.hold();
           try {
-            await engine.repairReload();
+            // His settings or Retry let the hold go meanwhile: nothing is loaded for it, nor
+            // worked around. Checked again after each wait.
+            if (!engineHold.held()) throw new Error(HOLD_LET_GO);
+            await engine.repairReload(signal);
+            if (!engineHold.held()) throw new Error(HOLD_LET_GO);
             // Checked here, so a stand-in that doesn't answer is let go before the server's next try.
             if (!(await engine.repairVerify(signal))) throw new Error(BUILT_IN_SILENT);
-            // His settings changed meanwhile and let the hold go: nothing is worked around.
             if (!engineHold.held()) throw new Error(HOLD_LET_GO);
           } catch (error) {
             await engineHold.release();

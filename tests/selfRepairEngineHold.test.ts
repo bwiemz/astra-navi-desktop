@@ -20,6 +20,8 @@ async function folder(): Promise<string> {
 }
 
 const BIN = "/opt/llama/llama-server";
+/** The digest of his brain and engine settings the hold was made under. */
+const SETTINGS = "settings-digest-a";
 
 function print(version: string): ServerFingerprint {
   return {
@@ -54,12 +56,12 @@ describe("EngineHoldStore", () => {
     const server = reads(print("version: 1"));
     const store = new EngineHoldStore(join(dir, "engine-hold.json"), server.read);
     expect(store.current()).toBeNull();
-    const hold = await store.hold(BIN, 5_000);
+    const hold = await store.hold(BIN, 5_000, SETTINGS);
     expect(hold).toMatchObject({ since: 5_000, binaryPath: BIN, remembered: true });
     expect(store.current()?.since).toBe(5_000);
 
     const next = new EngineHoldStore(join(dir, "engine-hold.json"), server.read);
-    expect(await next.loadAtStart(BIN)).toBe("held");
+    expect(await next.loadAtStart(BIN, SETTINGS)).toBe("held");
     expect(next.current()).toMatchObject({ since: 5_000, binaryPath: BIN });
   });
 
@@ -69,7 +71,7 @@ describe("EngineHoldStore", () => {
     const server = reads(print("version: 1"));
     const store = new EngineHoldStore(join(dir, "engine-hold.json"), server.read);
     store.useEncryptedStore(enc);
-    await store.hold(BIN, 5_000);
+    await store.hold(BIN, 5_000, SETTINGS);
     const names = await readdir(dir);
     expect(names).not.toContain("engine-hold.json");
     for (const name of names) {
@@ -80,17 +82,21 @@ describe("EngineHoldStore", () => {
 
     const next = new EngineHoldStore(join(dir, "engine-hold.json"), server.read);
     next.useEncryptedStore(enc);
-    expect(await next.loadAtStart(BIN)).toBe("held");
+    expect(await next.loadAtStart(BIN, SETTINGS)).toBe("held");
   });
 
   it("at start, a server whose fingerprint changed is tried again, and the hold is forgotten", async () => {
     const dir = await folder();
     const server = reads(print("version: 1"));
-    await new EngineHoldStore(join(dir, "engine-hold.json"), server.read).hold(BIN, 5_000);
+    await new EngineHoldStore(join(dir, "engine-hold.json"), server.read).hold(
+      BIN,
+      5_000,
+      SETTINGS,
+    );
 
     server.set(print("version: 2"));
     const next = new EngineHoldStore(join(dir, "engine-hold.json"), server.read);
-    expect(await next.loadAtStart(BIN)).toBe("changed");
+    expect(await next.loadAtStart(BIN, SETTINGS)).toBe("changed");
     expect(next.current()).toBeNull();
     expect(await readdir(dir)).toEqual([]);
   });
@@ -98,23 +104,35 @@ describe("EngineHoldStore", () => {
   it("at start, a server it can't read now counts as changed, never as the same (T2)", async () => {
     const dir = await folder();
     const server = reads(print("version: 1"));
-    await new EngineHoldStore(join(dir, "engine-hold.json"), server.read).hold(BIN, 5_000);
+    await new EngineHoldStore(join(dir, "engine-hold.json"), server.read).hold(
+      BIN,
+      5_000,
+      SETTINGS,
+    );
     server.set(null);
     const next = new EngineHoldStore(join(dir, "engine-hold.json"), server.read);
-    expect(await next.loadAtStart(BIN)).toBe("changed");
+    expect(await next.loadAtStart(BIN, SETTINGS)).toBe("changed");
     expect(next.current()).toBeNull();
   });
 
   it("at start, a different server, or none found, is not the one held against", async () => {
     const dir = await folder();
     const server = reads(print("version: 1"));
-    await new EngineHoldStore(join(dir, "engine-hold.json"), server.read).hold(BIN, 5_000);
+    await new EngineHoldStore(join(dir, "engine-hold.json"), server.read).hold(
+      BIN,
+      5_000,
+      SETTINGS,
+    );
     const other = new EngineHoldStore(join(dir, "engine-hold.json"), server.read);
-    expect(await other.loadAtStart("/usr/bin/llama-server")).toBe("changed");
+    expect(await other.loadAtStart("/usr/bin/llama-server", SETTINGS)).toBe("changed");
 
-    await new EngineHoldStore(join(dir, "engine-hold.json"), server.read).hold(BIN, 6_000);
+    await new EngineHoldStore(join(dir, "engine-hold.json"), server.read).hold(
+      BIN,
+      6_000,
+      SETTINGS,
+    );
     const none = new EngineHoldStore(join(dir, "engine-hold.json"), server.read);
-    expect(await none.loadAtStart(null)).toBe("changed");
+    expect(await none.loadAtStart(null, SETTINGS)).toBe("changed");
     expect(none.current()).toBeNull();
   });
 
@@ -122,7 +140,7 @@ describe("EngineHoldStore", () => {
     const dir = await folder();
     const server = reads(print("version: 1"));
     const store = new EngineHoldStore(join(dir, "engine-hold.json"), server.read);
-    expect(await store.loadAtStart(BIN)).toBe("none");
+    expect(await store.loadAtStart(BIN, SETTINGS)).toBe("none");
     expect(server.asked).toEqual([]);
   });
 
@@ -130,12 +148,15 @@ describe("EngineHoldStore", () => {
     const dir = await folder();
     const server = reads(null);
     const store = new EngineHoldStore(join(dir, "engine-hold.json"), server.read);
-    const hold = await store.hold(BIN, 5_000);
+    const hold = await store.hold(BIN, 5_000, SETTINGS);
     expect(hold.remembered).toBe(false);
     expect(store.current()).not.toBeNull();
     expect(await readdir(dir)).toEqual([]);
     expect(
-      await new EngineHoldStore(join(dir, "engine-hold.json"), server.read).loadAtStart(BIN),
+      await new EngineHoldStore(join(dir, "engine-hold.json"), server.read).loadAtStart(
+        BIN,
+        SETTINGS,
+      ),
     ).toBe("none");
   });
 
@@ -143,12 +164,15 @@ describe("EngineHoldStore", () => {
     const dir = await folder();
     const server = reads(print("version: 1"));
     const store = new EngineHoldStore(join(dir, "engine-hold.json"), server.read);
-    await store.hold(BIN, 5_000);
+    await store.hold(BIN, 5_000, SETTINGS);
     await store.end();
     expect(store.current()).toBeNull();
     expect(await readdir(dir)).toEqual([]);
     expect(
-      await new EngineHoldStore(join(dir, "engine-hold.json"), server.read).loadAtStart(BIN),
+      await new EngineHoldStore(join(dir, "engine-hold.json"), server.read).loadAtStart(
+        BIN,
+        SETTINGS,
+      ),
     ).toBe("none");
   });
 
@@ -158,11 +182,48 @@ describe("EngineHoldStore", () => {
     await writeFile(file, JSON.stringify({ since: "yesterday", binaryPath: BIN }));
     const server = reads(print("version: 1"));
     const store = new EngineHoldStore(file, server.read);
-    expect(await store.loadAtStart(BIN)).toBe("none");
+    expect(await store.loadAtStart(BIN, SETTINGS)).toBe("none");
     expect(store.current()).toBeNull();
     expect(await readdir(dir)).toEqual([]);
 
     await writeFile(file, "{ not json");
-    expect(await new EngineHoldStore(file, server.read).loadAtStart(BIN)).toBe("none");
+    expect(await new EngineHoldStore(file, server.read).loadAtStart(BIN, SETTINGS)).toBe("none");
+  });
+
+  it("a start under other brain or engine settings forgets the hold, even if the server is the same", async () => {
+    const dir = await folder();
+    const server = reads(print("version: 1"));
+    await new EngineHoldStore(join(dir, "engine-hold.json"), server.read).hold(
+      BIN,
+      5_000,
+      SETTINGS,
+    );
+    const next = new EngineHoldStore(join(dir, "engine-hold.json"), server.read);
+    expect(await next.loadAtStart(BIN, "settings-digest-b")).toBe("changed");
+    expect(next.current()).toBeNull();
+    expect(await readdir(dir)).toEqual([]);
+  });
+
+  it("keeps only a digest of his settings, never the settings", async () => {
+    const dir = await folder();
+    const file = join(dir, "engine-hold.json");
+    await new EngineHoldStore(file, reads(print("version: 1")).read).hold(BIN, 5_000, SETTINGS);
+    expect(JSON.parse(await readFile(file, "utf8"))).toMatchObject({ settings: SETTINGS });
+  });
+
+  it("with no server binary found, holds for this run only and keeps nothing", async () => {
+    const dir = await folder();
+    const server = reads(print("version: 1"));
+    const store = new EngineHoldStore(join(dir, "engine-hold.json"), server.read);
+    const hold = await store.hold(null, 5_000, SETTINGS);
+    expect(hold).toEqual({ since: 5_000, binaryPath: null, remembered: false });
+    expect(server.asked).toEqual([]);
+    expect(await readdir(dir)).toEqual([]);
+    expect(
+      await new EngineHoldStore(join(dir, "engine-hold.json"), server.read).loadAtStart(
+        null,
+        SETTINGS,
+      ),
+    ).toBe("none");
   });
 });

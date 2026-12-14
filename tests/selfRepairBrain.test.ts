@@ -1291,8 +1291,40 @@ describe("brainTarget", () => {
       };
       await expect(
         fixById(managedTarget(engine, fakeServer(), hold), "use-built-in-engine").run(signal()),
-      ).rejects.toThrow(/settings changed during the switch/);
+      ).rejects.toThrow(/let go during the switch/);
       expect(engine.calls).toEqual(["override:none", "hold", "reload", "verify", "release"]);
+    });
+
+    it("a hold let go while it was made loads nothing for it (review finding 2)", async () => {
+      const engine = new FakeEngine();
+      const hold = holdFor(engine);
+      hold.hold = () => {
+        engine.calls.push("hold");
+        // His settings changed during the switch: the hold is already gone when it returns.
+        hold.on = false;
+        return Promise.resolve();
+      };
+      await expect(
+        fixById(managedTarget(engine, fakeServer(), hold), "use-built-in-engine").run(signal()),
+      ).rejects.toThrow(/let go during the switch/);
+      expect(engine.calls).toEqual(["override:none", "hold", "release"]);
+    });
+
+    it("a hold let go during the built-in load is not checked or worked around, and the load had the job's signal", async () => {
+      const engine = new FakeEngine();
+      const hold = holdFor(engine);
+      const real = engine.repairReload.bind(engine);
+      engine.repairReload = (given?: AbortSignal) => {
+        // His Retry, pressed while her model loads.
+        hold.on = false;
+        return real(given);
+      };
+      const step = signal();
+      await expect(
+        fixById(managedTarget(engine, fakeServer(), hold), "use-built-in-engine").run(step),
+      ).rejects.toThrow(/let go during the switch/);
+      expect(engine.calls).toEqual(["override:none", "hold", "reload", "release"]);
+      expect(engine.reloadSignals).toEqual([step]);
     });
 
     it("while held, the check asks the built-in engine, never the server", async () => {

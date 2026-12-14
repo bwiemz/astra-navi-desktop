@@ -32,18 +32,32 @@ afterEach(async () => {
 class StandInEngine {
   readonly calls: string[] = [];
   loaded = false;
+  /** A load under way: not loaded yet, but on its way to the card. */
+  loading = false;
+  /** Holds each unload until the test lets it end; unset, an unload ends at once. */
+  unloadGate: Promise<void> | null = null;
   createLocalLlamaBridge(): unknown {
     return { isLoaded: () => this.loaded, prompt: async () => "", getModelLabel: () => "Small" };
   }
+  routeMoved(): void {
+    this.calls.push("routeMoved");
+  }
   refresh(): void {
+    // Disposes the session a running reply is using: the switch must never call it.
     this.calls.push("refresh");
   }
   async unload(): Promise<void> {
     this.calls.push("unload");
+    await this.unloadGate;
     this.loaded = false;
+    this.loading = false;
+    this.calls.push("unloaded");
   }
   isLocalModelLoaded(): boolean {
     return this.loaded;
+  }
+  isLocalModelLoadingOrLoaded(): boolean {
+    return this.loaded || this.loading;
   }
 }
 
@@ -127,7 +141,7 @@ describe("G23: the daemon moves her replies between her server and her built-in 
     expect(answering(s)).toBe("local-gguf");
     expect(s.cascade.isBuiltInEngineHeld()).toBe(true);
     // A session kept from the server is never reused for a held turn.
-    expect(s.engine.calls).toEqual(["refresh"]);
+    expect(s.engine.calls).toEqual(["routeMoved"]);
   });
 
   it("a hold waits until the server has let go, so one model is on the graphics card", async () => {
@@ -162,7 +176,9 @@ describe("G23: the daemon moves her replies between her server and her built-in 
     expect(s.cascade.getManagedLlamaServer()).not.toBeNull();
     expect(answering(s)).toBe("local-loopback");
     expect(s.cascade.isBuiltInEngineHeld()).toBe(false);
-    await vi.waitFor(() => expect(s.engine.calls).toEqual(["refresh", "refresh", "unload"]));
+    await vi.waitFor(() =>
+      expect(s.engine.calls).toEqual(["routeMoved", "routeMoved", "unload", "unloaded"]),
+    );
   });
 
   it("letting go during a reply unloads her model only once the reply ends, never under it", async () => {
@@ -210,7 +226,52 @@ describe("G23: the daemon moves her replies between her server and her built-in 
     expect(s.engine.calls).toEqual([]);
     await s.cascade.setBuiltInEngineHold(true);
     await s.cascade.setBuiltInEngineHold(true);
-    expect(s.engine.calls).toEqual(["refresh"]);
+    expect(s.engine.calls).toEqual(["routeMoved"]);
+  });
+
+  it("letting go waits until her built-in model is off the card, so the server never shares it", async () => {
+    const s = await makeSwitch();
+    await s.cascade.setBuiltInEngineHold(true);
+    s.engine.loaded = true;
+    let unloaded!: () => void;
+    s.engine.unloadGate = new Promise<void>((resolve) => (unloaded = resolve));
+    let back = false;
+    const letGo = s.cascade.setBuiltInEngineHold(false).then(() => (back = true));
+    await vi.waitFor(() => expect(s.engine.calls).toContain("unload"));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(back).toBe(false);
+    unloaded();
+    await letGo;
+    expect(s.engine.calls.at(-1)).toBe("unloaded");
+  });
+
+  it("letting go while her built-in model is still loading unloads it once loaded", async () => {
+    const s = await makeSwitch();
+    await s.cascade.setBuiltInEngineHold(true);
+    s.engine.loading = true;
+    await s.cascade.setBuiltInEngineHold(false);
+    expect(s.engine.calls).toContain("unloaded");
+  });
+
+  it("letting go to his own choice of the built-in engine keeps the model he is about to use", async () => {
+    const s = await makeSwitch();
+    await s.cascade.setBuiltInEngineHold(true);
+    s.engine.loaded = true;
+    await s.config.update({
+      inference: ConfigSchema.parse({ inference: { localEngine: "node-llama-cpp" } }).inference,
+    });
+    await s.cascade.setBuiltInEngineHold(false);
+    expect(s.cascade.getManagedLlamaServer()).toBeNull();
+    expect(s.engine.calls).not.toContain("unload");
+  });
+
+  it("never disposes the session a reply is using: the route is marked moved, nothing more", async () => {
+    const s = await makeSwitch();
+    s.turn.active = true;
+    await s.cascade.setBuiltInEngineHold(true);
+    s.engine.loaded = true;
+    await s.cascade.setBuiltInEngineHold(false);
+    expect(s.engine.calls).toEqual(["routeMoved", "routeMoved"]);
   });
 
   it("refuses with no engine running, and changes nothing", async () => {

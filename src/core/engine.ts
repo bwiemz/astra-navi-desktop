@@ -1175,6 +1175,11 @@ export class LocalEngine {
     return this.loaded !== null;
   }
 
+  /** True while her local model is in memory or on its way there: a load under way counts. */
+  isLocalModelLoadingOrLoaded(): boolean {
+    return this.loaded !== null || this.loading !== null;
+  }
+
   /** Probes current free GPU VRAM in bytes if `llama` has a GPU backend initialized. */
   async freeVramBytes(): Promise<number | null> {
     if (!this.llama || this.llama.gpu === false) return null;
@@ -2439,6 +2444,15 @@ export class LocalEngine {
     if (!this.loaded || this.loaded.stale) return;
     this.loaded.session.dispose();
     this.loaded.stale = true;
+  }
+
+  /**
+   * The engine her replies go to was moved under her (G23's hold, or letting it go): the next
+   * `session` call opens a session on the one answering now, even when both make the same route
+   * key (the cascade). Nothing is disposed here, so a reply running now ends on the session it has.
+   */
+  routeMoved(): void {
+    if (this.routedSession) this.routedStale = true;
   }
 
   /**
