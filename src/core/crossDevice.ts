@@ -2282,7 +2282,9 @@ export function registerContinuityAndUxSubsystem(
           ...(typeof params["plain"] === "string" ? { plain: params["plain"] } : {}),
           ...(urgency ? { urgency } : {}),
           ...(typeof params["salience"] === "number" ? { salience: params["salience"] } : {}),
-          ...(params["outsideText"] === true ? { outsideText: true } : {}),
+          // What a caller hands in was written by a program, not seen by her (a build's
+          // compiler output, say): outside text unless the caller says it is this app's own.
+          outsideText: params["outsideText"] !== false,
           ...(params["destructiveRisk"] === true ? { destructiveRisk: true } : {}),
           ...(params["criticalSystemFault"] === true ? { criticalSystemFault: true } : {}),
         });
