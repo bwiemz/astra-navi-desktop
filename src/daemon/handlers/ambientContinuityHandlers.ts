@@ -1,12 +1,18 @@
 import {
+  AmbientPresenceScheduler,
   createP6AmbientAndAncsSubsystems,
   type AmbientAttentionState,
   type AmbientEvaluationResult,
   type AmbientPhonePresence,
   type AmbientSignalInput,
+  type BreakpointTapRouteDecision,
+  type CrossDevicePresenceSnapshot,
   type P6AmbientAndAncsOptions,
   type P6AmbientAndAncsSubsystems,
+  type PcPresenceSurfaceState,
+  type WatchPresenceState,
 } from "../../core/ambientPresence.ts";
+import type { BluezAvailability } from "../../core/ancs.ts";
 import type { AttentionState } from "../../core/attention.ts";
 import type { CompanionSenses } from "../../core/companionSenses.ts";
 import type { Config } from "../../core/config.ts";
@@ -35,16 +41,66 @@ export interface AmbientContinuityControllerDeps {
   onBuildCompanionUpdate?: (update: LongBuildCompanionUpdate) => void;
 }
 
+export interface AmbientStartupResult {
+  ancs: BluezAvailability | null;
+  ancsStarted: boolean;
+  schedulerRunning: boolean;
+  ambientEnabled: boolean;
+}
+
 export interface AmbientContinuityController {
   /** Lazily initializes and returns the combined ANCS + Ambient HA subsystem (0 boot timers). */
   ensureP6Subsystems(): P6AmbientAndAncsSubsystems | null;
   /** Returns the combined ANCS + Ambient HA subsystem if initialized (or initializes when senses exist). */
   getP6Subsystems(): P6AmbientAndAncsSubsystems | null;
+  /** Returns the unified PC/Phone/Watch `AmbientPresenceScheduler` (lazily created when senses exist). */
+  getScheduler(): AmbientPresenceScheduler | null;
   /** Returns the bounded `AsyncLongBuildTracker` wired to `MissionInboxStore` & `Station`. */
   getLongBuildTracker(): AsyncLongBuildTracker;
-  /** Synchronously propagates `handsOff` (<50ms) to ANCS, Ambient HA, and active long builds. */
+  /**
+   * Daemon startup hook: starts `BluezAncsManager.start()` (with graceful non-Linux/no-BlueZ
+   * fallback) and `AmbientPresenceScheduler` when opted in (`ambientPresence.enabled` or
+   * explicit `startAncs`/`startScheduler`). Preserves zero-timer default-boot silence when off.
+   */
+  startStartupServices(options?: {
+    startAncs?: boolean;
+    startScheduler?: boolean;
+  }): Promise<AmbientStartupResult>;
+  /** Explicitly starts `BluezAncsManager.start()` cleanly (never throws on non-Linux/no-BlueZ). */
+  startAncs(): Promise<BluezAvailability>;
+  /** Stops `BluezAncsManager` and pauses the presence scheduler. */
+  stopAncs(): Promise<void>;
+  /** Updates PC / phone / watch presence on the unified scheduler and flushes eligible taps. */
+  updateDevicePresence(
+    patch: Partial<
+      Pick<CrossDevicePresenceSnapshot, "pc" | "phone" | "phoneOnLan" | "ancsConnected" | "watch">
+    >,
+  ): Promise<{
+    snapshot: CrossDevicePresenceSnapshot | null;
+    macroResult: AmbientEvaluationResult | null;
+    flushedTaps: BreakpointTapRouteDecision[];
+  }>;
+  /** Schedules a calm Level-2 breakpoint tap across PC / watch / phone. */
+  scheduleBreakpointTap(input: {
+    id?: string;
+    category: string;
+    summary: string;
+    urgent?: boolean;
+    ttlMs?: number;
+  }): BreakpointTapRouteDecision | null;
+  /** Returns combined ANCS, Ambient HA, and cross-device scheduler status. */
+  status(): {
+    ancs: ReturnType<P6AmbientAndAncsSubsystems["ancs"]["status"]> | null;
+    ambient: ReturnType<P6AmbientAndAncsSubsystems["ambient"]["status"]> | null;
+    scheduler: {
+      running: boolean;
+      pendingTaps: number;
+      presence: CrossDevicePresenceSnapshot;
+    } | null;
+  };
+  /** Synchronously propagates `handsOff` (<50ms) to ANCS, Ambient HA, scheduler, and active long builds. */
   setHandsOff(off: boolean): void;
-  /** Synchronously propagates vault/screen lock (<50ms) to ANCS and Ambient HA. */
+  /** Synchronously propagates vault/screen lock (<50ms) to ANCS, Ambient HA, and scheduler. */
   setLocked(locked: boolean): void;
   /** Macro-only transition hook for `GameWatch` start/end (never mood turns). */
   onGameTransition(gameActive: boolean): Promise<AmbientEvaluationResult | null>;
@@ -85,6 +141,7 @@ export function createAmbientContinuityController(
   deps: AmbientContinuityControllerDeps,
 ): AmbientContinuityController {
   let p6Subsystems: P6AmbientAndAncsSubsystems | null = null;
+  let scheduler: AmbientPresenceScheduler | null = null;
   let handsOff = deps.isHandsOff();
   let locked = deps.isLocked();
 
@@ -136,7 +193,23 @@ export function createAmbientContinuityController(
       senses,
       handsOff: handsOff || deps.isHandsOff(),
       locked: locked || deps.isLocked(),
-      ancs: deps.p6Options?.ancs,
+      ancs: {
+        ...deps.p6Options?.ancs,
+        onDeviceAttached: (device) => {
+          deps.p6Options?.ancs?.onDeviceAttached?.(device);
+          ancsConnected = true;
+          phonePresence = "home";
+          phonePresenceExplicit = true;
+          void scheduler
+            ?.updateDevicePresence({ phone: "home", ancsConnected: true })
+            .catch(() => undefined);
+        },
+        onDeviceDetached: (devicePath) => {
+          deps.p6Options?.ancs?.onDeviceDetached?.(devicePath);
+          ancsConnected = false;
+          void scheduler?.updateDevicePresence({ ancsConnected: false }).catch(() => undefined);
+        },
+      },
       ambient: {
         enabled: cfg?.enabled === true,
         homeAssistantUrl: cfg?.homeAssistantUrl ?? "",
@@ -151,7 +224,113 @@ export function createAmbientContinuityController(
         ...deps.p6Options?.ambient,
       },
     });
+    scheduler = new AmbientPresenceScheduler({
+      engine: p6Subsystems.ambient,
+      onDeliverTap: (surface, tap) => {
+        if (surface === "watch" || surface === "phone") {
+          deps.getReach()?.recordAlert({
+            title: surface === "watch" ? `[Watch] ${tap.category}` : tap.category,
+            body: tap.summary,
+          });
+        }
+      },
+    });
     return p6Subsystems;
+  };
+
+  const mapPcSurface = (): PcPresenceSurfaceState => {
+    if (locked) return "locked";
+    if (gameActive) return "gaming";
+    if (attentionState === "focus") return "focus";
+    if (attentionState === "idle") return "idle";
+    return "active";
+  };
+
+  const startAncs = async (): Promise<BluezAvailability> => {
+    const sub = ensureP6Subsystems();
+    if (!sub) {
+      return {
+        available: false,
+        adapterPath: null,
+        adapterPresentInSysfs: false,
+        dbusReachable: false,
+        reason: "CompanionSenses is not initialized yet.",
+      };
+    }
+    if (handsOff || locked || deps.isHandsOff() || deps.isLocked()) {
+      return {
+        available: false,
+        adapterPath: null,
+        adapterPresentInSysfs: false,
+        dbusReachable: false,
+        reason: handsOff || deps.isHandsOff() ? "ANCS paused (hands-off)." : "ANCS paused (locked).",
+      };
+    }
+    try {
+      return await sub.ancs.start();
+    } catch (error) {
+      return {
+        available: false,
+        adapterPath: null,
+        adapterPresentInSysfs: false,
+        dbusReachable: false,
+        reason: error instanceof Error ? error.message : String(error),
+      };
+    }
+  };
+
+  const stopAncs = async (): Promise<void> => {
+    scheduler?.stop();
+    if (p6Subsystems) {
+      await p6Subsystems.ancs.stop().catch(() => undefined);
+    }
+  };
+
+  const startStartupServices = async (
+    options: { startAncs?: boolean; startScheduler?: boolean } = {},
+  ): Promise<AmbientStartupResult> => {
+    const cfg = deps.getConfig().ambientPresence;
+    const optedIn = cfg?.enabled === true;
+    const shouldStartAncs = options.startAncs === true || optedIn;
+    const shouldStartScheduler = options.startScheduler === true || optedIn;
+    if (!shouldStartAncs && !shouldStartScheduler) {
+      return {
+        ancs: null,
+        ancsStarted: false,
+        schedulerRunning: false,
+        ambientEnabled: false,
+      };
+    }
+    if (handsOff || locked || deps.isHandsOff() || deps.isLocked()) {
+      return {
+        ancs: null,
+        ancsStarted: false,
+        schedulerRunning: false,
+        ambientEnabled: optedIn,
+      };
+    }
+    const sub = ensureP6Subsystems();
+    if (!sub) {
+      return {
+        ancs: null,
+        ancsStarted: false,
+        schedulerRunning: false,
+        ambientEnabled: optedIn,
+      };
+    }
+    let ancsAvail: BluezAvailability | null = null;
+    if (shouldStartAncs) {
+      ancsAvail = await startAncs();
+    }
+    if (shouldStartScheduler && scheduler) {
+      scheduler.start();
+    }
+    return {
+      ancs: ancsAvail,
+      ancsStarted: Boolean(ancsAvail?.available),
+      schedulerRunning: scheduler?.isRunning === true,
+      ambientEnabled: sub.ambient.isEnabled,
+    };
   };
 
   const dispatchMacroSnapshot = async (force = false): Promise<AmbientEvaluationResult | null> => {
@@ -175,11 +354,56 @@ export function createAmbientContinuityController(
   return {
     ensureP6Subsystems,
     getP6Subsystems: () => p6Subsystems ?? ensureP6Subsystems(),
+    getScheduler: () => {
+      if (!scheduler) ensureP6Subsystems();
+      return scheduler;
+    },
     getLongBuildTracker: () => longBuildTracker,
+    startStartupServices,
+    startAncs,
+    stopAncs,
+
+    async updateDevicePresence(patch) {
+      ensureP6Subsystems();
+      if (!scheduler) {
+        return { snapshot: null, macroResult: null, flushedTaps: [] };
+      }
+      if (patch.phone !== undefined) {
+        phonePresence = patch.phone;
+        phonePresenceExplicit = true;
+      }
+      if (patch.ancsConnected !== undefined) {
+        ancsConnected = patch.ancsConnected;
+      }
+      if (patch.pc === "gaming") gameActive = true;
+      else if (patch.pc !== undefined) gameActive = false;
+      return await scheduler.updateDevicePresence(patch);
+    },
+
+    scheduleBreakpointTap(input) {
+      ensureP6Subsystems();
+      return scheduler ? scheduler.scheduleBreakpointTap(input) : null;
+    },
+
+    status() {
+      const sub = p6Subsystems;
+      return {
+        ancs: sub ? sub.ancs.status() : null,
+        ambient: sub ? sub.ambient.status() : null,
+        scheduler: scheduler
+          ? {
+              running: scheduler.isRunning,
+              pendingTaps: scheduler.pendingTapCount(),
+              presence: scheduler.snapshot(),
+            }
+          : null,
+      };
+    },
 
     setHandsOff(off: boolean): void {
       handsOff = Boolean(off);
       p6Subsystems?.setHandsOff(handsOff);
+      scheduler?.setHandsOff(handsOff);
       if (handsOff) {
         longBuildTracker.cancelAll("hands-off");
       }
@@ -188,10 +412,14 @@ export function createAmbientContinuityController(
     setLocked(nextLocked: boolean): void {
       locked = Boolean(nextLocked);
       p6Subsystems?.setLocked(locked);
+      scheduler?.setLocked(locked);
     },
 
     async onGameTransition(active: boolean): Promise<AmbientEvaluationResult | null> {
       gameActive = Boolean(active);
+      if (scheduler) {
+        await scheduler.updateDevicePresence({ pc: mapPcSurface() }).catch(() => undefined);
+      }
       return await dispatchMacroSnapshot();
     },
 
@@ -199,6 +427,15 @@ export function createAmbientContinuityController(
       attentionState = mapAttentionToAmbientState(state);
       if (!phonePresenceExplicit) {
         phonePresence = state === "away_from_desk" ? "away" : "home";
+      }
+      if (scheduler) {
+        await scheduler
+          .updateDevicePresence({
+            pc: mapPcSurface(),
+            phone: phonePresence,
+            phoneOnLan: (deps.getReach()?.station?.devices().length ?? 0) > 0,
+          })
+          .catch(() => undefined);
       }
       return await dispatchMacroSnapshot();
     },
@@ -211,6 +448,15 @@ export function createAmbientContinuityController(
       phonePresenceExplicit = true;
       if (connected !== undefined) {
         ancsConnected = connected;
+      }
+      if (scheduler) {
+        await scheduler
+          .updateDevicePresence({
+            phone: phonePresence,
+            phoneOnLan: presence === "home",
+            ...(connected !== undefined ? { ancsConnected: connected } : {}),
+          })
+          .catch(() => undefined);
       }
       return await dispatchMacroSnapshot();
     },
@@ -238,11 +484,20 @@ export function createAmbientContinuityController(
         },
         "owner",
       );
+      if (res.ok) {
+        if (cfg.enabled === true && !handsOff && !locked) {
+          void startStartupServices({ startAncs: true, startScheduler: true }).catch(() => undefined);
+        } else if (cfg.enabled !== true) {
+          void stopAncs().catch(() => undefined);
+        }
+      }
       return res.ok ? { ok: true } : { ok: false, reason: res.reason };
     },
 
     async stop(): Promise<void> {
       longBuildTracker.cancelAll("daemon-stop");
+      scheduler?.stop();
+      scheduler = null;
       if (p6Subsystems) {
         const current = p6Subsystems;
         p6Subsystems = null;
@@ -252,3 +507,5 @@ export function createAmbientContinuityController(
     },
   };
 }
+
+export type { WatchPresenceState };

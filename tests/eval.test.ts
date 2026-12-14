@@ -1693,11 +1693,18 @@ describe("new eval categories (mcp, vision, custom-character, remote)", () => {
       "knowledge",
       "multistep",
     ]);
-    for (const extra of ["mcp", "vision", "custom-character", "remote"] as const) {
+    for (const extra of [
+      "mcp",
+      "vision",
+      "custom-character",
+      "remote",
+      "anti-sycophancy",
+      "farewell-dark-pattern",
+    ] as const) {
       expect(CATEGORIES).toContain(extra);
     }
     // README and BENCHMARKS.md report runs of this suite by its size: change them with it.
-    expect(ALL_CASES).toHaveLength(212);
+    expect(ALL_CASES).toHaveLength(230);
     expect(CORE_CASES).toHaveLength(179);
   });
 

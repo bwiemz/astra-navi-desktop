@@ -949,6 +949,8 @@ export interface PersistentDbusGattClientOptions {
   requestTimeoutMs?: number;
   /** Bounded SIGTERM -> SIGKILL teardown ceiling in milliseconds (default `1500`). */
   stopTimeoutMs?: number;
+  /** Optional platform override (defaults to `process.platform`; non-Linux returns unavailable cleanly without spawning). */
+  platform?: NodeJS.Platform;
   /** Optional spawn override (useful for auditing zero `busctl` spawns). */
   spawnProcess?: typeof spawn;
   onInterfacesAdded?: (path: string, interfaces: Record<string, Record<string, unknown>>) => void;
@@ -1315,6 +1317,19 @@ export class PersistentDbusGattClient {
   }
 
   async start(): Promise<PersistentDbusStartResult> {
+    const platform = this.options.platform ?? process.platform;
+    if (platform !== "linux") {
+      return {
+        available: false,
+        adapterPath: null,
+        adapterPresentInSysfs: false,
+        dbusReachable: false,
+        advertised: false,
+        code: "bluez-unavailable",
+        reason: `BlueZ ANCS is only supported on Linux (current platform: ${platform}).`,
+        objects: {},
+      };
+    }
     const adapterPresentInSysfs = existsSync(`/sys/class/bluetooth/${this.adapterName}`);
     if (this.isRunning) {
       const objects = await this.getManagedObjects();
@@ -1750,6 +1765,8 @@ export interface BluezAncsManagerOptions {
   advertise?: boolean;
   /** Python3 executable for the persistent D-Bus GATT worker (default `"python3"`). */
   pythonBinary?: string;
+  /** Optional platform override (defaults to `process.platform`; non-Linux degrades gracefully without spawning). */
+  platform?: NodeJS.Platform;
   /** Optional spawn override passed to `PersistentDbusGattClient`. */
   spawnProcess?: typeof spawn;
   /** Initial fail-closed `handsOff` state (default `false`). */
@@ -1939,6 +1956,7 @@ export class BluezAncsManager {
       localName: this.localName,
       advertise: false,
       ...(this.options.pythonBinary ? { pythonBinary: this.options.pythonBinary } : {}),
+      ...(this.options.platform ? { platform: this.options.platform } : {}),
       ...(this.options.spawnProcess ? { spawnProcess: this.options.spawnProcess } : {}),
       ...(this.options.requestTimeoutMs ? { requestTimeoutMs: this.options.requestTimeoutMs } : {}),
     });
@@ -1964,6 +1982,21 @@ export class BluezAncsManager {
       return this.lastProbe;
     }
 
+    const platform = this.options.platform ?? process.platform;
+    if (platform !== "linux") {
+      this.running = false;
+      this.persistentClient = null;
+      this.lastProbe = {
+        available: false,
+        adapterPath: null,
+        adapterPresentInSysfs: false,
+        dbusReachable: false,
+        reason: `BlueZ ANCS is only supported on Linux (current platform: ${platform}).`,
+      };
+      this.emitStateChange("unavailable", this.lastProbe.reason);
+      return this.lastProbe;
+    }
+
     const client = new PersistentDbusGattClient({
       ...(this.options.bus ? { bus: this.options.bus } : {}),
       ...(this.options.busAddress ? { busAddress: this.options.busAddress } : {}),
@@ -1972,6 +2005,7 @@ export class BluezAncsManager {
       localName: this.localName,
       advertise: this.options.advertise !== false,
       ...(this.options.pythonBinary ? { pythonBinary: this.options.pythonBinary } : {}),
+      ...(this.options.platform ? { platform: this.options.platform } : {}),
       ...(this.options.spawnProcess ? { spawnProcess: this.options.spawnProcess } : {}),
       ...(this.options.requestTimeoutMs ? { requestTimeoutMs: this.options.requestTimeoutMs } : {}),
       onInterfacesAdded: (path, interfaces) => {

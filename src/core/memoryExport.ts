@@ -4,6 +4,18 @@ import { readFile, stat } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import type { AstraDaemon, DaemonSubsystemContext } from "../daemon/runtime.ts";
 import {
+  AUTOBIOGRAPHICAL_MEMORY_SCHEMA,
+  buildAutobiographicalMemoryView,
+  capturePersonaVoiceSnapshot,
+  diffPersonaVoiceSnapshots,
+  renderAutobiographicalMarkdown,
+  verifyPersonaVoiceSnapshot,
+  type AutobiographicalMemoryView,
+  type AutobiographicalRoutineSummary,
+  type PersonaVoiceContinuitySnapshot,
+} from "./autobiographicalMemory.ts";
+import type { CompanionStateData } from "./companionState.ts";
+import {
   detectExistingCiphertextSync,
   EncryptedStore,
   type KeyringSecretBackend,
@@ -63,6 +75,14 @@ export interface ExportMemoryBundleOptions {
   secretBackend?: LocalSecretBackendProbe;
   passphrase?: string;
   includeInvalidated?: boolean;
+  /** Optional transient affective state for the 4th autobiographical layer (`state_responsive`). */
+  companionState?: CompanionStateData | null;
+  /** Optional recurring work-rhythm summaries for the `pattern` autobiographical layer. */
+  routines?: readonly AutobiographicalRoutineSummary[];
+  /** Optional pinned persona/voice snapshot to include for companion identity continuity. */
+  personaVoiceSnapshot?: PersonaVoiceContinuitySnapshot | null;
+  /** When true, includes structured 4-layer `autobiographicalLayers` in JSON-LD / Markdown exports. */
+  includeAutobiographicalLayers?: boolean;
 }
 
 export interface ImportMemoryBundleOptions {
@@ -292,8 +312,35 @@ export async function exportMemoryBundle(
       : [];
 
     const exportedAt = new Date().toISOString();
+    const autobiographicalView: AutobiographicalMemoryView | undefined =
+      options.includeAutobiographicalLayers === true ||
+      options.companionState !== undefined ||
+      options.personaVoiceSnapshot !== undefined ||
+      options.routines !== undefined
+        ? buildAutobiographicalMemoryView({
+            memories: exportedMemories,
+            episodes,
+            edges,
+            ownerRules,
+            routines: options.routines,
+            companionState: options.companionState ?? null,
+            personaVoiceSnapshot: options.personaVoiceSnapshot ?? null,
+            generatedAt: exportedAt,
+          })
+        : undefined;
 
     if (format === "markdown") {
+      if (options.includeAutobiographicalLayers === true && autobiographicalView) {
+        return {
+          schema: AUTOBIOGRAPHICAL_MEMORY_SCHEMA,
+          format: "markdown",
+          exportedAt,
+          markdown: renderAutobiographicalMarkdown(autobiographicalView),
+          memoryCount: exportedMemories.length,
+          episodeCount: episodes.length,
+          layerCounts: autobiographicalView.counts,
+        };
+      }
       const activeOnly = exportedMemories.filter((m) => isActiveMemory(m));
       const baseMd = describeLearned(activeOnly, memPath);
       const epLines =
@@ -340,6 +387,15 @@ export async function exportMemoryBundle(
       edges,
       ownerRules,
       episodes,
+      ...(autobiographicalView
+        ? {
+            autobiographicalLayers: autobiographicalView.layers,
+            autobiographicalCounts: autobiographicalView.counts,
+            ...(autobiographicalView.personaVoiceSnapshot
+              ? { personaVoiceSnapshot: autobiographicalView.personaVoiceSnapshot }
+              : {}),
+          }
+        : {}),
     };
   } finally {
     if (localStore && localStore.isOpen) {
@@ -1293,6 +1349,21 @@ export function registerMemorySubsystem(
         const formatRaw = typeof params["format"] === "string" ? params["format"] : "jsonld";
         const format: MemoryExportFormat =
           formatRaw === "markdown" || formatRaw === "yaml" ? formatRaw : "jsonld";
+        const includeAutobiographicalLayers = params["includeAutobiographicalLayers"] === true;
+        const cfg = daemon.getConfigStore().value;
+        const personaVoiceSnapshot = includeAutobiographicalLayers
+          ? capturePersonaVoiceSnapshot({
+              character: cfg.character,
+              voice: {
+                engine: cfg.voice.engine,
+                voiceDesign: cfg.voice.design,
+                speed: cfg.voice.speed,
+              },
+              language: cfg.language,
+              systemPromptText: daemon.getBrain()?.instructions(),
+              pinned: true,
+            })
+          : undefined;
         return exportMemoryBundle({
           dataDir,
           format,
@@ -1305,7 +1376,125 @@ export function registerMemorySubsystem(
             memory.getEncryptedStore() ??
             deps.encryptedStore ??
             undefined,
+          ...(includeAutobiographicalLayers
+            ? {
+                includeAutobiographicalLayers: true,
+                companionState: daemon.getCompanionState()?.snapshot() ?? null,
+                personaVoiceSnapshot,
+              }
+            : {}),
         });
+      },
+
+      "memory.autobiographical.view": async (params) => {
+        const { store, memory, dataDir } = resolveContext();
+        const cfg = daemon.getConfigStore().value;
+        const personaVoiceSnapshot = capturePersonaVoiceSnapshot({
+          character: cfg.character,
+          voice: {
+            engine: cfg.voice.engine,
+            voiceDesign: cfg.voice.design,
+            speed: cfg.voice.speed,
+          },
+          language: cfg.language,
+          systemPromptText: daemon.getBrain()?.instructions(),
+          pinned: true,
+        });
+        const bundle = await exportMemoryBundle({
+          dataDir,
+          format: "jsonld",
+          store,
+          memoryStore: memory,
+          episodicGraph: getEpisodic(daemon, store),
+          exclusionPolicy: deps.exclusionPolicy,
+          encryptedStore:
+            store.getEncryptedStore() ??
+            memory.getEncryptedStore() ??
+            deps.encryptedStore ??
+            undefined,
+          includeInvalidated: params["includeInvalidated"] === true,
+          includeAutobiographicalLayers: true,
+          companionState: daemon.getCompanionState()?.snapshot() ?? null,
+          personaVoiceSnapshot,
+        });
+        return {
+          schema: AUTOBIOGRAPHICAL_MEMORY_SCHEMA,
+          exportedAt: bundle["exportedAt"],
+          counts: bundle["autobiographicalCounts"],
+          layers: bundle["autobiographicalLayers"],
+          personaVoiceSnapshot,
+        };
+      },
+
+      "memory.autobiographical.export": async (params) => {
+        const { store, memory, dataDir } = resolveContext();
+        const formatRaw = params["format"] === "markdown" ? "markdown" : "jsonld";
+        const cfg = daemon.getConfigStore().value;
+        const personaVoiceSnapshot = capturePersonaVoiceSnapshot({
+          character: cfg.character,
+          voice: {
+            engine: cfg.voice.engine,
+            voiceDesign: cfg.voice.design,
+            speed: cfg.voice.speed,
+          },
+          language: cfg.language,
+          systemPromptText: daemon.getBrain()?.instructions(),
+          pinned: true,
+        });
+        return exportMemoryBundle({
+          dataDir,
+          format: formatRaw,
+          store,
+          memoryStore: memory,
+          episodicGraph: getEpisodic(daemon, store),
+          exclusionPolicy: deps.exclusionPolicy,
+          encryptedStore:
+            store.getEncryptedStore() ??
+            memory.getEncryptedStore() ??
+            deps.encryptedStore ??
+            undefined,
+          includeInvalidated: params["includeInvalidated"] !== false,
+          includeAutobiographicalLayers: true,
+          companionState: daemon.getCompanionState()?.snapshot() ?? null,
+          personaVoiceSnapshot,
+        });
+      },
+
+      "memory.personaSnapshot.capture": () => {
+        const cfg = daemon.getConfigStore().value;
+        return capturePersonaVoiceSnapshot({
+          character: cfg.character,
+          voice: {
+            engine: cfg.voice.engine,
+            voiceDesign: cfg.voice.design,
+            speed: cfg.voice.speed,
+          },
+          language: cfg.language,
+          systemPromptText: daemon.getBrain()?.instructions(),
+          pinned: true,
+        });
+      },
+
+      "memory.personaSnapshot.verify": (params) => {
+        const candidate = params["snapshot"] as PersonaVoiceContinuitySnapshot | undefined;
+        if (!candidate || typeof candidate !== "object") {
+          throw new Error('memory.personaSnapshot.verify requires a "snapshot" object.');
+        }
+        const integrity = verifyPersonaVoiceSnapshot(candidate);
+        const cfg = daemon.getConfigStore().value;
+        const current = capturePersonaVoiceSnapshot({
+          character: cfg.character,
+          voice: {
+            engine: cfg.voice.engine,
+            voiceDesign: cfg.voice.design,
+            speed: cfg.voice.speed,
+          },
+          language: cfg.language,
+          systemPromptText: daemon.getBrain()?.instructions(),
+          pinned: true,
+        });
+        const drift = diffPersonaVoiceSnapshots(candidate, current);
+        return { integrity, drift, current };
       },
 
       // `astra memory import <file>`: what comes in is marked imported and unpinned, nothing here
