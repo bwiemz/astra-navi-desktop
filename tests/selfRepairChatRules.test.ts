@@ -592,9 +592,22 @@ describe("a repair said started or stopped after he said no (follow-through)", (
         .followUps,
     ).toEqual([]);
     // A no, then a yes to the same call asked again: the stop went through, and saying so is true.
-    expect((await checkReply(reply(true, { repairAsked: true, toolsDone: 1 }))).followUps).toEqual(
-      [],
-    );
+    expect(
+      (await checkReply(reply(true, { repairAsked: true, repairActed: ["stop"], toolsDone: 1 })))
+        .followUps,
+    ).toEqual([]);
+    // A no to the stop and a yes to a retry of another part: "stopped" is still untrue.
+    expect(
+      (await checkReply(reply(true, { repairAsked: true, repairActed: ["retry"], toolsDone: 1 })))
+        .followUps,
+    ).toEqual([
+      {
+        found: "claimed",
+        did: "note",
+        notice:
+          "She said that was done, but it was not: the step needed your say-so and did not get it, so nothing was changed.",
+      },
+    ]);
   });
 });
 

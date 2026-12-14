@@ -1275,13 +1275,14 @@ export class Brain {
   /** A `save_task` call worked in this reply (read by the follow-through check). */
   private turnSavedTask = false;
   /**
-   * A `repair_part` call went through for this request (read by the follow-through check). Kept
-   * through her second goes, like his words, so a "fixed" said on the next go is caught too.
+   * What `repair_part` calls that went through asked for in this request ("retry", "stop"), read
+   * by the follow-through check. Kept through her second goes, like his words, so a "fixed" said
+   * on the next go is caught too.
    */
-  private turnRepairAsked = false;
+  private readonly turnRepairActed = new Set<string>();
   /**
-   * What he said no to in `repair_part` calls for this request ("retry", "stop"), kept like
-   * `turnRepairAsked`. A question he spoke over is not a no, and is not counted.
+   * What he said no to in `repair_part` calls for this request, kept like `turnRepairActed`. A
+   * question he spoke over is not a no, and is not counted.
    */
   private readonly turnRepairDeclined = new Set<string>();
   /** Watches the order of her calls across every kind of tool; see `BrainDeps.sequenceGuard`. */
@@ -2858,7 +2859,7 @@ export class Brain {
     this.turnTools = [];
     this.turnSavedTask = false;
     if (!message.correction) {
-      this.turnRepairAsked = false;
+      this.turnRepairActed.clear();
       this.turnRepairDeclined.clear();
     }
     this.tracedCalls = [];
@@ -4290,7 +4291,8 @@ export class Brain {
         actionsRun: this.actionsRun,
         refused: this.turnRefused,
         taskSaved: this.turnSavedTask,
-        repairAsked: this.turnRepairAsked,
+        repairAsked: this.turnRepairActed.size > 0,
+        repairActed: [...this.turnRepairActed],
         repairDeclined: [...this.turnRepairDeclined],
         answeredSaveOffer: offerSaveTask,
         handsOff: deps.config.value.handsOff,
@@ -6212,14 +6214,18 @@ export class Brain {
         // A call outliving its answer belongs to none (8B-1): one that comes back once another
         // answer is being written (his edit's) is not that answer's call.
         if (this.isBeingWritten(turnStop)) {
-          // His no to a repair_part call: what it asked for was not done (G24 follow-through).
-          if (
-            call.outcome === "declined" &&
-            call.tool === TOOLS.repairPart &&
-            call.gateReason !== SPOKE_OVER_GATE_REASON
-          ) {
+          // What a repair_part call asked for went through, or he said no to it (G24
+          // follow-through). Not done when it refused: those answers begin "Nothing was changed".
+          if (call.tool === TOOLS.repairPart) {
             const action = repairActionOf(call.input);
-            if (action !== null) this.turnRepairDeclined.add(action);
+            if (action !== null && call.outcome === "done") this.turnRepairActed.add(action);
+            if (
+              action !== null &&
+              call.outcome === "declined" &&
+              call.gateReason !== SPOKE_OVER_GATE_REASON
+            ) {
+              this.turnRepairDeclined.add(action);
+            }
           }
           this.tracedCalls.push({
             ...call,
@@ -6249,8 +6255,6 @@ export class Brain {
         // understood set nothing, and "timer set!" after it is as empty as with no call.
         if (record.ok) this.toolsDone += 1;
         if (record.ok && record.tool === TOOLS.saveTask) this.turnSavedTask = true;
-        // Not ok when it refused: those answers begin "Nothing was changed" (G24).
-        if (record.ok && record.tool === TOOLS.repairPart) this.turnRepairAsked = true;
         if (
           !record.ok &&
           record.started &&

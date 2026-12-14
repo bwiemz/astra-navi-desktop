@@ -121,6 +121,8 @@ export interface FinishedReply {
   taskSaved?: boolean;
   /** A `repair_part` call went through in this reply: a repair was asked to start or stop (G24). */
   repairAsked?: boolean;
+  /** What `repair_part` calls that went through asked for in this request ("retry", "stop"). */
+  repairActed?: readonly string[];
   /**
    * What he said no to in `repair_part` calls put to him ("retry", "stop"): that was not done (G24).
    * A question he spoke over is not a no and is not here.
@@ -277,16 +279,11 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
     note("claimed", REPAIR_ASKED_NOTICE);
   }
   // "Stopped the repair" after he said no to that stop: the general rule above reads "stopped" as
-  // her taking his no, so this one says it plainly. Only when no repair_part call went through:
-  // with one that did, the claim may be about that one, and the rule above covers "fixed".
-  const declined = turn.repairDeclined ?? [];
-  if (
-    !turn.aborted() &&
-    !falseClaim &&
-    turn.repairAsked !== true &&
-    declined.length > 0 &&
-    claimsRepairActed(said, declined)
-  ) {
+  // her taking his no, so this one says it plainly. Only for what no call that went through asked
+  // for: after a no and then a yes to a stop asked again, "stopped" is true.
+  const acted = turn.repairActed ?? [];
+  const declined = (turn.repairDeclined ?? []).filter((action) => !acted.includes(action));
+  if (!turn.aborted() && !falseClaim && declined.length > 0 && claimsRepairActed(said, declined)) {
     falseClaim = true;
     debug(`said a repair was started or stopped after a no: ${start(reply)}`);
     note("claimed", REFUSED_NOTICE);
