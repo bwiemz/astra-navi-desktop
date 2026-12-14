@@ -339,7 +339,7 @@ export function verifyCommandPostCondition(
   output: string,
 ): { passed: boolean; exitCode: number | null; assertions: PostConditionAssertion[] } {
   const assertions: PostConditionAssertion[] = [];
-  const exitMatch = /\bexit\s+code\s+(-?\d+)\b/i.exec(output);
+  const exitMatch = /^exit\s+code\s+(-?\d+)\b/im.exec(output);
   const exitCode = exitMatch ? Number.parseInt(exitMatch[1] ?? "", 10) : null;
   if (exitCode !== null) {
     assertions.push({
@@ -474,12 +474,14 @@ export function classifyVerifiableSentences(reply: string): ClassifiedSentence[]
     const leadOffset = raw.indexOf(trimmed);
     const start = match.index + Math.max(0, leadOffset);
     const end = start + trimmed.length;
-    if (trimmed.endsWith("?") || QUESTION_OR_BANTER_RE.test(trimmed)) {
+    if (trimmed.endsWith("?")) {
       out.push({ sentence: trimmed, start, end, verifiable: false, kind: "banter_or_question" });
     } else if (ACTION_COMPLETION_CLAIM_RE.test(trimmed)) {
       out.push({ sentence: trimmed, start, end, verifiable: true, kind: "action_claim" });
     } else if (/\b\d+(?:\.\d+)?(?:\s*(?:%|GB|MB|MiB|GiB|ms|s|files?|tests?|errors?))\b|\/[\w.-]+\/[\w.-]+/.test(trimmed)) {
       out.push({ sentence: trimmed, start, end, verifiable: true, kind: "factual_claim" });
+    } else if (QUESTION_OR_BANTER_RE.test(trimmed)) {
+      out.push({ sentence: trimmed, start, end, verifiable: false, kind: "banter_or_question" });
     } else {
       out.push({ sentence: trimmed, start, end, verifiable: false, kind: "banter_or_question" });
     }

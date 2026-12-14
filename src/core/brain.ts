@@ -959,6 +959,7 @@ export class Brain {
           VOICE_MARK,
           EARLIER_MARK,
           FORM_MARK,
+          "[Verified Outcome Ledger",
           // "[deck_log] AI-chan closed Kate." A tool's name in brackets is her writing
           // out a call she did not make.
           ...Object.values(TOOLS).map((name) => `[${name}]`),
@@ -3088,10 +3089,22 @@ export class Brain {
         let stepSystem = effectiveSystem;
         let injectedLedgerDirective = false;
         if (ctx.step > 0 && ctx.kind === "prompt" && this.tracedCalls.length > 0) {
-          const directive = outcomePromptDirective(OutcomeLedger.fromTracedCalls(this.tracedCalls));
-          if (directive.length > 0 && !stepSystem.includes(directive)) {
-            stepSystem = `${stepSystem}\n\n${directive}`;
-            injectedLedgerDirective = true;
+          const ledger = OutcomeLedger.fromTracedCalls(this.tracedCalls);
+          const summary = ledger.summarize();
+          // Only mutate the system prompt when a risky outcome exists (drafted-only, failed,
+          // unverified, or cancelled); on clean succeeding tool steps keep `wire[0]` untouched
+          // so llama-server preserves its slot-0 KV prefix cache.
+          if (
+            summary.hasDraftedOnly ||
+            summary.hasFailures ||
+            summary.executedUnverified.length > 0 ||
+            summary.cancelled.length > 0
+          ) {
+            const directive = outcomePromptDirective(ledger);
+            if (directive.length > 0 && !stepSystem.includes(directive)) {
+              stepSystem = `${stepSystem}\n\n${directive}`;
+              injectedLedgerDirective = true;
+            }
           }
         }
         if (!targetLeavesMachine) {
@@ -3223,10 +3236,12 @@ export class Brain {
       const preFlushVerifier = new CpuSpanVerifier();
       let preFlushCaution: string | null = null;
       let preFlushGuarded = false;
+      let ranPreFlushTransform = false;
       if (!signal.aborted) {
         if (!message.event && this.tracedCalls.length > 0) {
           const preLedger = OutcomeLedger.fromTracedCalls(this.tracedCalls);
           this.moodStream.flush((heldPostToolText) => {
+            ranPreFlushTransform = true;
             const outcomeGuard = enforceOutcomeSpeechHonesty(heldPostToolText, preLedger);
             let guarded = outcomeGuard.replyText;
             if (outcomeGuard.guarded) {
@@ -3245,6 +3260,24 @@ export class Brain {
           });
         } else {
           this.moodStream.flush();
+        }
+      }
+      // Fallback: if MoodStream released early (e.g. `</think>` or >= 600 chars) so
+      // `transformWatched` was skipped, still run `CpuSpanVerifier.verifySync` on `this.replyText`.
+      if (
+        !signal.aborted &&
+        !message.event &&
+        this.tracedCalls.length > 0 &&
+        !ranPreFlushTransform &&
+        this.replyText.trim().length > 0
+      ) {
+        const spanCheck = preFlushVerifier.verifySync(this.replyText, turnReceipts);
+        if (!spanCheck.verified) {
+          preFlushGuarded = true;
+          if (spanCheck.guardedReply) this.replyText = spanCheck.guardedReply;
+          if (!preFlushCaution && spanCheck.cautionNotice) {
+            preFlushCaution = spanCheck.cautionNotice;
+          }
         }
       }
       if (preFlushCaution && !signal.aborted) {
@@ -3306,7 +3339,7 @@ export class Brain {
             this.replyText = afterPlan.guardedReplyText;
             falseClaim = true;
           }
-          if (afterPlan.cautionNotice) {
+          if (afterPlan.cautionNotice && !preFlushCaution) {
             deps.emit({ type: "caution", message: afterPlan.cautionNotice });
           }
         }
@@ -3336,7 +3369,7 @@ export class Brain {
           this.replyText = decision.guardedReplyText;
           falseClaim = true;
         }
-        if (decision.cautionNotice) {
+        if (decision.cautionNotice && !preFlushCaution) {
           deps.emit({ type: "caution", message: decision.cautionNotice });
         }
       }

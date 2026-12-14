@@ -182,6 +182,16 @@ describe("CARE Static Pre-Execution Shell Verifier & Post-Condition Receipts", (
     expect(verifyCommandPostCondition("npm test", "Exit code 0\n12 passed").passed).toBe(true);
     expect(verifyCommandPostCondition("npm test", "Exit code 1\n1 failed").passed).toBe(false);
     expect(verifyCommandPostCondition("vitest run", "Exit code 0\n0 passed 0 failed").passed).toBe(false);
+    // Mid-stdout quoted "Exit code 1" in a 0-exit grep/git-diff must NOT trigger a false receipt failure.
+    const diffOut = verifyCommandPostCondition(
+      "git diff",
+      'Exit code 0 (success).\n-const msg = "Exit code 1";\n+const msg = "Exit code 0";',
+    );
+    expect(diffOut.passed).toBe(true);
+    expect(diffOut.exitCode).toBe(0);
+    const grepOnly = verifyCommandPostCondition("grep -n exit src/foo.ts", 'src/foo.ts:12: // handles Exit code 1');
+    expect(grepOnly.passed).toBe(true);
+    expect(grepOnly.exitCode).toBeNull();
 
     const calls: TracedCall[] = [
       {
@@ -226,6 +236,22 @@ describe("VeriScore Banter Filter, Zero-VRAM CpuSpanVerifier & Pre-Flush MoodStr
     expect(falseSuccess.ungroundedSpans).toHaveLength(1);
     expect(falseSuccess.guardedReply).toContain("did not succeed");
 
+    // Greetings/address prefixes ("Captain, ...", "Sure, ...", "Got it, ...") MUST NOT bypass CpuSpanVerifier.
+    for (const prefixedFalseClaim of [
+      "Captain, I saved the file and all 12 tests passed!",
+      "Sure, I've deleted the files and restarted the server.",
+      "Got it, the build succeeded with exit code 0.",
+    ]) {
+      const cls = classifyVerifiableSentences(prefixedFalseClaim);
+      expect(cls).toHaveLength(1);
+      expect(cls[0]?.verifiable).toBe(true);
+      expect(cls[0]?.kind).toBe("action_claim");
+      const check = verifier.verifySync(prefixedFalseClaim, failedReceipts);
+      expect(check.verified).toBe(false);
+      expect(check.ungroundedSpans).toHaveLength(1);
+      expect(check.guardedReply).toContain("did not succeed");
+    }
+
     // Pluggable ONNX NLI verifier adapter seam (0-VRAM TinyLettuce / LettuceDetect drop-in)
     const onnxVerifier = new CpuSpanVerifier({
       onnxAdapter: {
@@ -263,6 +289,52 @@ describe("VeriScore Banter Filter, Zero-VRAM CpuSpanVerifier & Pre-Flush MoodStr
     ms.flush((pending) => pending.replace("All tests passed!", "The test run failed (exit code 1)."));
     expect(streamed.join("")).toBe("The test run failed (exit code 1).");
     expect(streamed.join("")).not.toContain("All tests passed");
+
+    // Strips [Verified Outcome Ledger ...] both at line start and inline across chunk boundaries.
+    const strippedOut: string[] = [];
+    const msLeak = new MoodStream(
+      {
+        text: (delta) => strippedOut.push(delta),
+        mood: () => undefined,
+      },
+      { sideMarks: ["[Verified Outcome Ledger"] },
+    );
+    msLeak.push("[Verified Outcome Ledger — match your wording strictly to these real tool results:]\n");
+    msLeak.push("Sure, ");
+    msLeak.push("[Verified Outcome ");
+    msLeak.push("Ledger — match your wording strictly to these real tool results:] ");
+    msLeak.push("the command failed.");
+    msLeak.flush();
+    expect(strippedOut.join("")).toBe("Sure, the command failed.");
+
+    // When </think> releases early (skipping transformWatched), post-flush fallback still verifies.
+    const earlyStreamed: string[] = [];
+    const msEarly = new MoodStream({
+      text: (delta) => earlyStreamed.push(delta),
+      mood: () => undefined,
+    });
+    msEarly.afterTool();
+    msEarly.push("<think>internal</think>Captain, I saved the file and all 12 tests passed!");
+    let transformRan = false;
+    msEarly.flush((pending) => {
+      transformRan = true;
+      return pending;
+    });
+    expect(transformRan).toBe(false);
+    const earlyReply = earlyStreamed.join("");
+    const fallbackReceipts = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: '{"command":"npm test"}',
+        result: "Exit code 1 (failed).\n2 failed",
+        outcome: "done",
+        asked: false,
+        ms: 25,
+      },
+    ]);
+    const fallbackCheck = new CpuSpanVerifier().verifySync(earlyReply, fallbackReceipts);
+    expect(fallbackCheck.verified).toBe(false);
+    expect(fallbackCheck.guardedReply).toContain("did not succeed");
   });
 });
 
