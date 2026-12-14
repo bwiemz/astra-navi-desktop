@@ -2600,6 +2600,18 @@ export class Stage {
       energyScale: Math.max(0.6, Math.min(1.6, postureHint.energyScale)),
     };
     this.gazeTarget = { x: gaze.x, y: gaze.y };
+    if (this.oculesicsEnabled && !this.handsOff) {
+      if (cloned.gaze.target === "active_window") {
+        this.procedural.setSharedAttentionGaze({
+          targetKind: "active_window",
+          dx: gaze.x,
+          dy: gaze.y,
+          confidence: 0.8,
+        });
+      } else {
+        this.procedural.setSharedAttentionGaze(null);
+      }
+    }
 
     const canvasDriven = this.visible;
     if (canvasDriven) {
