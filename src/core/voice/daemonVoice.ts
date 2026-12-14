@@ -10,14 +10,20 @@ import {
   type PreRenderedEarcon,
 } from "../fastVoiceCommands.ts";
 import { LANGUAGE_CODES, LANGUAGES, type LanguageCode } from "../languages.ts";
-import type { ResourceGovernor } from "../resourceGovernor.ts";
+import { GIB, type ResourceGovernor } from "../resourceGovernor.ts";
 import { loadFromVerifiedHub } from "../verifiedHub.ts";
 import type {
   ExpressiveGpuTtsConfig,
   ExpressiveGpuTtsStatus,
 } from "../../shared/nativeVoiceIpc.ts";
 import type { VoiceBackend } from "./backend.ts";
-import { ExpressiveGpuTtsBackend } from "./expressiveGpuTts.ts";
+import {
+  ExpressiveGpuTtsBackend,
+  selectStreamingTtsTier,
+  validateExpressiveGpuTtsEndpoint,
+  type StreamingTtsProfileId,
+  type StreamingTtsTierSelectionResult,
+} from "./expressiveGpuTts.ts";
 import { ONNX_VOICE_PRESETS, OnnxVoice, type KokoroLikeEngine } from "./onnxVoice.ts";
 
 /**
@@ -304,6 +310,56 @@ export class DaemonVoice {
   resumeAfterGame(): void {
     this.gameModeYielded = false;
     this.lastExpressiveStatus = null;
+  }
+
+  /**
+   * Resolves the active streaming sentence-incremental TTS tier (`kokoro-82m` CPU default,
+   * Apache-2.0 `qwen3-tts-0.6b`, or opt-in MIT `chatterbox-turbo`) honoring VRAM co-residency,
+   * Game Mode, Hands-Off, and pinned-LAN rules.
+   */
+  async selectStreamingTtsTier(options: {
+    requestedProfile?: StreamingTtsProfileId;
+    coResidentBrainParamsB?: number;
+    handsOff?: boolean;
+  } = {}): Promise<StreamingTtsTierSelectionResult> {
+    const rawCfg = this.options.expressiveGpuTts?.();
+    const rec = this.options.resourceGovernor?.recommendProfile() ?? null;
+    let freeVramGb: number | null = null;
+    if (this.options.getFreeVramBytes) {
+      try {
+        const bytes = await this.options.getFreeVramBytes();
+        if (typeof bytes === "number" && Number.isFinite(bytes) && bytes >= 0) {
+          freeVramGb = bytes / GIB;
+        }
+      } catch {
+        freeVramGb = null;
+      }
+    } else if (rec && rec.freeVramBytes > 0) {
+      freeVramGb = rec.freeVramBytes / GIB;
+    }
+
+    const transport = rawCfg?.mode === "lan-pinned" ? "lan-pinned" : "local";
+    const endpointCheck =
+      transport === "lan-pinned" && rawCfg
+        ? validateExpressiveGpuTtsEndpoint({
+            mode: rawCfg.mode ?? "off",
+            endpointUrl: rawCfg.endpointUrl ?? "",
+            pinnedCertSha256: rawCfg.pinnedCertSha256 ?? "",
+          })
+        : null;
+
+    return selectStreamingTtsTier({
+      requestedProfile: options.requestedProfile,
+      userOptIn: Boolean(rawCfg?.enabled && rawCfg?.userConsented),
+      totalVramGb: rec?.profile.nominalVramGb ?? 0,
+      freeVramGb,
+      coResidentBrainParamsB: options.coResidentBrainParamsB,
+      transport,
+      lanPinnedVerified: endpointCheck?.ok === true,
+      gameModeActive: this.gameModeYielded || this.options.isGameModeActive?.() === true,
+      handsOff: options.handsOff === true,
+      offline: this.options.isOffline?.() === true,
+    });
   }
 
   /**
