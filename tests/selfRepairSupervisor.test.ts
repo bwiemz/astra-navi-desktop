@@ -852,6 +852,43 @@ describe("every step ends (I5)", () => {
     expect(outcomes[0]?.detail).toBe(WORKS_NOW_NOTE);
   });
 
+  it("a part in use past the cap that reads off keeps its own stand-down note, not 'no longer broken'", async () => {
+    const { sup, clock, outcomes } = setup();
+    const t = makeTarget([fix("rebuild")], always);
+    t.inUse = () => true;
+    t.probe = () => Promise.resolve({ state: "off" });
+    t.standDown = () => "He turned it off meanwhile.";
+    sup.addTarget(t);
+    expect(await drive(clock, sup.runJob("brain", SIG, "h"))).toBe("cancelled");
+    expect(outcomes[0]?.detail).toBe("He turned it off meanwhile.");
+    expect(sup.state().givenUp).toEqual([]);
+  });
+
+  it("a part that was in use and reads busy once quiet ends untried, without the 'no longer broken' note", async () => {
+    const { sup, clock, outcomes } = setup();
+    let ran = false;
+    let busy = true;
+    const t = makeTarget(
+      [
+        fix("rebuild", {}, () => {
+          ran = true;
+          return Promise.resolve();
+        }),
+      ],
+      always,
+    );
+    t.inUse = () => busy;
+    t.probe = () =>
+      Promise.resolve(busy ? { state: "broken", errorClass: "load" } : { state: "busy" });
+    sup.addTarget(t);
+    const job = sup.runJob("brain", SIG, "h");
+    await clock.advance(60_000);
+    busy = false;
+    expect(await drive(clock, job)).toBe("cancelled");
+    expect(ran).toBe(false);
+    expect(outcomes[0]?.detail).toBeUndefined();
+  });
+
   it("a part that was in use and still reads broken once quiet gets its fix", async () => {
     const { sup, clock } = setup();
     let busy = true;

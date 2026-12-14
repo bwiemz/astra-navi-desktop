@@ -673,12 +673,21 @@ export class RepairSupervisor {
    * The part's probe read again after it was in use (NB3): a use is proof it works (spec §5.3),
    * and a good turn meanwhile clears her brain's error. A probe that fails reads as still broken.
    */
-  private async stillBroken(target: RepairTarget): Promise<boolean> {
+  private async probeAgain(target: RepairTarget): Promise<ProbeResult["state"]> {
     try {
-      return (await target.probe()).state === "broken";
+      return (await target.probe()).state;
     } catch {
-      return true;
+      return "broken";
     }
+  }
+
+  /**
+   * Why a job ends untried once its part reads as not broken after a use (NB3): a healthy part is
+   * "no longer broken"; one off or busy keeps its own stand-down note, if it has one.
+   */
+  private notBrokenNote(target: RepairTarget, state: ProbeResult["state"]): string | undefined {
+    if (state === "ok") return WORKS_NOW_NOTE;
+    return target.standDown?.() ?? undefined;
   }
 
   /**
@@ -914,15 +923,19 @@ export class RepairSupervisor {
         // After the wait, so a gate passed before a long wait is never stale.
         const lease = await this.enter(target, signal, { gpu: step.fix.gpu, checkInUse: true });
         if (lease === null) return await finish("cancelled", null);
-        // Once the part was in use, the job asks again whether it is broken: one that reads well
-        // now ends the job with no report and no give-up (NB3). Only a part still broken gives up.
+        // Once the part was in use, the job asks again whether it is broken: one that is not now
+        // ends the job with no report and no give-up (NB3). Only a part still broken gives up.
         if (lease === "in-use") {
-          if (await this.stillBroken(target)) return await finish("gave_up", null, IN_USE_NOTE);
-          return await finish("cancelled", null, WORKS_NOW_NOTE);
+          const now = await this.probeAgain(target);
+          if (now === "broken") return await finish("gave_up", null, IN_USE_NOTE);
+          return await finish("cancelled", null, this.notBrokenNote(target, now));
         }
         try {
-          if (lease.wasInUse && !(await this.stillBroken(target))) {
-            return await finish("cancelled", null, WORKS_NOW_NOTE);
+          if (lease.wasInUse) {
+            const now = await this.probeAgain(target);
+            if (now !== "broken") {
+              return await finish("cancelled", null, this.notBrokenNote(target, now));
+            }
           }
           // The limit may have been lowered during the wait.
           if (base + done >= (await this.limit())) return await finish("gave_up", null);

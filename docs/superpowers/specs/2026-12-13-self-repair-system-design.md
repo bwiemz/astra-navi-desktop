@@ -713,7 +713,8 @@ From the fix wave (after the final review):
   and a long tool loop runs for minutes). A hold or a use is waited out without the host's GPU lock, so its other GPU
   repairs go ahead meanwhile; under the lock the gates are read again, and a use that starts then gives it back. A use is proof the part works (§5.3), so once the part was in use it is
   probed again before the step: if it reads well, the job stops with no report and no give-up ("It was no longer
-  broken, so no fix was needed."); her brain reads well after a good turn. Only a part still broken when the gate's
+  broken, so no fix was needed."); her brain reads well after a good turn. One that reads off or busy stops the same
+  way with its own stand-down note, if it has one. Only a part still broken when the gate's
   wait runs out ends the job with "it stayed in use the whole time". After any wait inside a step, the hold, the card
   and safe mode are read again, and a change skips the step. A skipped step is not counted (§5.3).
 - **A download he paused.** A repair never resumes a brain download he paused, and only a pause of the brain he has

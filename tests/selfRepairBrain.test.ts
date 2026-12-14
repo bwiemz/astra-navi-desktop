@@ -1238,6 +1238,23 @@ describe("the brain target under a supervisor", () => {
     expect(sup.state().givenUp).toEqual([]);
   });
 
+  it("a job waiting behind a turn that left her brain needing a card ends with that note, not 'no longer broken'", async () => {
+    const { clock, sup } = supervisor();
+    const engine = new FakeEngine();
+    let turnInFlight = true;
+    sup.addTarget(
+      brainTarget(engine, { lastTurnError: () => "load", turnInFlight: () => turnInFlight }),
+    );
+    const job = sup.runJob("brain", { target: "brain", errorClass: "load" }, "turn-error");
+    await clock.advance(60_000);
+    // That turn's load was refused for want of a usable card.
+    engine.needsGraphicsCard = true;
+    turnInFlight = false;
+    expect(await settle(clock, job)).toBe("cancelled");
+    expect(sup.state().jobs[0]?.detail).toMatch(/needs a graphics card/);
+    expect(engine.calls).toEqual([]);
+  });
+
   it("a turn that never ends still gives up once the turn's cap passes, if the brain still reads broken", async () => {
     const { clock, sup } = supervisor();
     const engine = new FakeEngine();
