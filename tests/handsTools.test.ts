@@ -777,6 +777,122 @@ describe("pressing a control", () => {
       });
     });
 
+    describe("RB60: a number given with a name must stand for that name in the list she was shown", () => {
+      // Shown in full: Add 1, Remove row 2, 3 and 4, Remove 5.
+      const rows = [
+        { kind: "button", name: "Add" },
+        { kind: "button", name: "Remove row" },
+        { kind: "button", name: "Remove row" },
+        { kind: "button", name: "Remove row" },
+        { kind: "button", name: "Remove" },
+      ];
+
+      it("Important 1: presses nothing by name and number after a listing she was not shown", async () => {
+        const { operate, hands } = rig({ adapter: true });
+        const pressedRows = helperLike(hands, rows);
+        await operate({ action: "controls", window: "kate" });
+        // The check before this press lists the window narrowed to "Remove", and she is not shown it.
+        expect(await operate({ action: "press", window: "kate", name: "Remove" })).toContain(
+          'Pressed the button "Remove"',
+        );
+        // She means the second "Remove row" of the list she was shown; the helper's 3 is now the
+        // third. The names agree, so the helper would go by its own number.
+        expect(
+          await operate({ action: "press", window: "kate", name: "Remove row", which: 3 }),
+        ).toBe(
+          "No control matches: there is no number 3 in the last list for that window. List its controls again.",
+        );
+        expect(hands.press).toHaveBeenCalledTimes(1);
+        expect(pressedRows).toEqual([4]);
+      });
+
+      it("presses nothing when the name is not the one at that number in the list she was shown", async () => {
+        const { operate, hands } = rig({ adapter: true });
+        helperLike(hands, rows);
+        await operate({ action: "controls", window: "kate" });
+        const reply = await operate({ action: "press", window: "kate", name: "Remove", which: 2 });
+        expect(reply).toBe(
+          'No control matches: number 2 in the last list for that window is not "Remove". List its controls again.',
+        );
+        // The listed name is not given away in the refusal.
+        expect(reply).not.toContain("Remove row");
+        expect(hands.press).not.toHaveBeenCalled();
+        expect(hands.controls).toHaveBeenCalledTimes(1);
+      });
+
+      it("presses by name and number when they agree with the list she was shown, listing nothing between", async () => {
+        const { operate, hands } = rig({ adapter: true });
+        const pressedRows = helperLike(hands, rows);
+        await operate({ action: "controls", window: "kate" });
+        expect(
+          await operate({ action: "press", window: "kate", name: "Remove row", which: 3 }),
+        ).toContain('Pressed the button "Remove row"');
+        expect(hands.controls).toHaveBeenCalledTimes(1);
+        expect(hands.press).toHaveBeenCalledWith(
+          { pid: 4242, title: "notes.txt — Kate" },
+          { name: "Remove row", which: 3 },
+        );
+        expect(pressedRows).toEqual([2]);
+      });
+
+      describe("a fill by number", () => {
+        // Shown in full: Search 1, Name 2, Go 3.
+        const fields = [
+          { kind: "field", name: "Search" },
+          { kind: "field", name: "Name" },
+          { kind: "button", name: "Go" },
+        ];
+
+        it("fills in nothing after a listing she was not shown", async () => {
+          const { operate, hands } = rig({ adapter: true });
+          helperLike(hands, fields);
+          await operate({ action: "controls", window: "kate" });
+          // The check before this press lists the window narrowed to "Go": Go is now its 1.
+          expect(await operate({ action: "press", window: "kate", name: "Go" })).toContain(
+            'Pressed the button "Go"',
+          );
+          expect(await operate({ action: "fill", window: "kate", which: 2, text: "Bo" })).toBe(
+            "Nothing was filled in: there is no number 2 in the last list for that window. List its controls again.",
+          );
+          expect(hands.fill).not.toHaveBeenCalled();
+        });
+
+        it("fills the field the number stood for in the list she was shown", async () => {
+          const { operate, hands } = rig({ adapter: true });
+          helperLike(hands, fields);
+          hands.fill.mockResolvedValue({ field: "Name", now: "Bo" });
+          await operate({ action: "controls", window: "kate" });
+          expect(await operate({ action: "fill", window: "kate", which: 2, text: "Bo" })).toContain(
+            'Filled in the field "Name" in org.kde.kate.',
+          );
+          expect(hands.fill).toHaveBeenCalledWith(
+            { pid: 4242, title: "notes.txt — Kate" },
+            { name: "Name", which: 2 },
+            "Bo",
+          );
+          expect(hands.controls).toHaveBeenCalledTimes(1);
+        });
+
+        it("fills in nothing when the name is not the one at that number", async () => {
+          const { operate, hands } = rig({ adapter: true });
+          helperLike(hands, fields);
+          await operate({ action: "controls", window: "kate" });
+          const reply = await operate({
+            action: "fill",
+            window: "kate",
+            name: "Search",
+            which: 2,
+            text: "Bo",
+          });
+          expect(reply).toBe(
+            'Nothing was filled in: number 2 in the last list for that window is not "Search". List its controls again.',
+          );
+          expect(reply).not.toContain('"Name"');
+          expect(hands.fill).not.toHaveBeenCalled();
+        });
+      });
+    });
+
     it("keeps no rect from the helper's own choices, which are not converted to screen space", async () => {
       desk.rehearsing.mockReturnValue(true);
       const log = presenceLog();

@@ -118,6 +118,33 @@ function sameName(a: string | undefined, b: string | undefined): boolean {
 }
 
 /**
+ * RB56, RB60: what a press or a fill that gives a number acts on. The helper reads a number against
+ * its own last listing, and when the name given with it is the same, its number decides. So the
+ * number must still stand, in the last list she was shown for that window, for the name she gives.
+ * Gives the control to send, or the rest of a refusal: the caller puts "No control matches:" or
+ * "Nothing was filled in:" before it.
+ */
+function byListedNumber(
+  windowId: string,
+  name: string | undefined,
+  which: number,
+): { name: string; which: number } | { refusal: string } {
+  const shown = listedControl(windowId, which);
+  if (!shown) {
+    return {
+      refusal: `there is no number ${which} in the last list for that window. List its controls again.`,
+    };
+  }
+  if (name !== undefined && !sameName(shown.name, name)) {
+    // The listed name is left out: she is told to list again, not what the number was.
+    return {
+      refusal: `number ${which} in the last list for that window is not "${name}". List its controls again.`,
+    };
+  }
+  return { name: shown.name, which };
+}
+
+/**
  * The choices the helper itself refused with, kept without their rects: unlike a listing's, they
  * do not pass through the adapter's conversion to screen space.
  */
@@ -660,15 +687,14 @@ export function createHandsTools(
                 lastSpots?.window === target.id &&
                 lastSpots.phrase === (step.name ?? "").trim().toLowerCase();
               if (spotChosen) return clickOnWords(step, target, layout);
-              // A bare number is turned back into the name it stood for in the list she was
-              // shown for this window. The helper then presses that name and nothing else.
+              // A number, with or without a name, is turned back into the name it stood for in the
+              // list she was shown for this window (RB60). The helper then presses that name and
+              // nothing else.
               let pressing = control;
-              if (!step.name && step.which !== undefined) {
-                const chosen = listedControl(target.id, step.which);
-                if (!chosen) {
-                  return `No control matches: there is no number ${step.which} in the last list for that window. List its controls again.`;
-                }
-                pressing = { name: chosen.name, which: step.which };
+              if (step.which !== undefined) {
+                const chosen = byListedNumber(target.id, step.name, step.which);
+                if ("refusal" in chosen) return `No control matches: ${chosen.refusal}`;
+                pressing = chosen;
               }
               let pressRect: PresenceRect | undefined;
               // The choices a listing of this step offered: their rects are in screen space.
@@ -852,10 +878,17 @@ export function createHandsTools(
               if (!step.name && step.which === undefined) {
                 return "Nothing was filled in: say which field (name). To add text where the cursor is, use type.";
               }
+              // A number goes by the list she was shown, as a press's does (RB60).
+              let filling = control;
+              if (step.which !== undefined) {
+                const chosen = byListedNumber(target.id, step.name, step.which);
+                if ("refusal" in chosen) return `Nothing was filled in: ${chosen.refusal}`;
+                filling = chosen;
+              }
               try {
                 await showAt("press", target);
                 if (stopped()) return "Nothing was filled in: stopped.";
-                const filled = await a11y.fill(where, control, step.text);
+                const filled = await a11y.fill(where, filling, step.text);
                 return `Filled in the field${filled.field ? ` "${filled.field}"` : ""} in ${target.app}${rehearsing() ? " (rehearsal: nothing was really changed)" : `. It now reads: "${filled.now.slice(0, 200)}"`}.${NEXT}`;
               } catch (error) {
                 if (error instanceof NoControls || error instanceof NoSuchControl) {
