@@ -3219,7 +3219,8 @@ async function main(): Promise<void> {
     daemon?.getSpatialBinder()?.clearCursorPosition();
     if (attachedClient) {
       if (attachedMode) {
-        void attachedClient.call("screenLock.set", { locked: true }).catch(() => undefined);
+        // Kept and sent again by the client until the daemon holds it, across reconnects too.
+        void attachedClient.setScreenLocked(true);
       }
       void attachedClient.call("spatial.clearCursor").catch(() => undefined);
     }
@@ -3260,7 +3261,7 @@ async function main(): Promise<void> {
     daemon?.setP6Locked(stillLocked);
     daemon?.getOsEventBus()?.setScreenLocked(false);
     if (attachedMode && attachedClient) {
-      void attachedClient.call("screenLock.set", { locked: false }).catch(() => undefined);
+      void attachedClient.setScreenLocked(false);
     }
     sendToWindow("stage:suspend", false);
     syncDesktopCursorGazeTimer();

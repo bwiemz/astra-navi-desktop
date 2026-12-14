@@ -1385,6 +1385,7 @@ export class DaemonIpcClient {
   >();
   private readonly eventListeners = new Set<(ev: DaemonIpcEvent) => void>();
   private readonly reconnectListeners = new Set<() => void>();
+  private readonly disconnectListeners = new Set<() => void>();
   /** Set by the first connection: each one after it replaces a connection that dropped. */
   private hasConnected = false;
   private readonly reverseHandlers = new Map<string, ReverseRpcHandler>();
@@ -1612,7 +1613,16 @@ export class DaemonIpcClient {
         ac.abort(new Error("Daemon IPC connection closed."));
       }
       this.activeReverseRpc.clear();
-      if (this.socket === sock) this.socket = null;
+      // Not ours any more: closed by close(), or already replaced. Nothing dropped.
+      if (this.socket !== sock) return;
+      this.socket = null;
+      for (const listener of this.disconnectListeners) {
+        try {
+          listener();
+        } catch {
+          // One listener's failure does not keep the others from hearing it.
+        }
+      }
     });
   }
 
@@ -1749,6 +1759,16 @@ export class DaemonIpcClient {
   onReconnect(listener: () => void): () => void {
     this.reconnectListeners.add(listener);
     return () => this.reconnectListeners.delete(listener);
+  }
+
+  /**
+   * Runs `listener` each time the open connection drops: the daemon stopped or restarted, or the
+   * link broke. Not when this client closes it (`close()`). Nothing reconnects by itself; the next
+   * call does (see `onReconnect`), so whoever must reach the daemon soon calls.
+   */
+  onDisconnect(listener: () => void): () => void {
+    this.disconnectListeners.add(listener);
+    return () => this.disconnectListeners.delete(listener);
   }
 
   async call<T = unknown>(
